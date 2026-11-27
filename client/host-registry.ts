@@ -1,0 +1,459 @@
+import { useSyncExternalStore } from "react";
+import type {
+  TeamCollabSidebarSnapshotOutput,
+  TeamCollabWorkspaceAssignOutput,
+} from "../shared/contracts.js";
+import { readLocalHostIds } from "./web.js";
+
+export interface TeamCollabHostEntry {
+  hostId: string | null;
+  assignWorkspace(
+    workspaceId: string,
+    memberId: string | null,
+  ): Promise<TeamCollabWorkspaceAssignOutput>;
+  fetchSnapshot(workspaceIds?: string[]): Promise<TeamCollabSidebarSnapshotOutput>;
+  openUsageScreen(params?: Record<string, string>): void;
+  openSettingsScreen(): void;
+  latestSnapshot: TeamCollabSidebarSnapshotOutput | null;
+}
+
+export interface RegisterTeamCollabHostInput {
+  hostId: string | null;
+  assignWorkspace(
+    workspaceId: string,
+    memberId: string | null,
+  ): Promise<TeamCollabWorkspaceAssignOutput>;
+  fetchSnapshot(workspaceIds?: string[]): Promise<TeamCollabSidebarSnapshotOutput>;
+  openUsageScreen(params?: Record<string, string>): void;
+  openSettingsScreen(): void;
+  latestSnapshot?: TeamCollabSidebarSnapshotOutput | null;
+}
+
+export interface TeamCollabHostRegistration {
+  readonly instanceId: string;
+  readonly entry: TeamCollabHostEntry;
+  setHostId(hostId: string | null): void;
+  setLatestSnapshot(snapshot: TeamCollabSidebarSnapshotOutput | null): void;
+  dispose(): void;
+}
+
+export interface PlaceTeamCollabSidebarOptions {
+  getHostId: () => string | null;
+  subscribeHost: (listener: () => void) => (() => void) | void;
+  localHosts?: ReadonlySet<string> | readonly string[];
+  addSidebar: () => (() => void) | void;
+  waitMs?: number;
+}
+
+interface InternalHostRecord {
+  instanceId: string;
+  order: number;
+  entry: TeamCollabHostEntry;
+}
+
+interface InternalPlacementParticipant {
+  id: number;
+  getHostId: () => string | null;
+  localHostIds: Set<string>;
+  addSidebar: () => (() => void) | void;
+  waitMs: number;
+  waitExpired: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+  unsubscribeHost: (() => void) | null;
+  removeSidebar: (() => void) | null;
+}
+
+interface GlobalRegistryV1State {
+  version: 1;
+  nextSeq: number;
+  instances: Map<string, InternalHostRecord>;
+  listeners: Set<() => void>;
+  snapshot: readonly TeamCollabHostEntry[];
+  placements: Map<number, InternalPlacementParticipant>;
+  initialWaitSettled: boolean;
+}
+
+interface GlobalRegistryContainer {
+  v1?: GlobalRegistryV1State;
+}
+
+function isValidV1State(candidate: unknown): candidate is GlobalRegistryV1State {
+  if (!candidate || typeof candidate !== "object") {
+    return false;
+  }
+  const obj = candidate as Partial<GlobalRegistryV1State>;
+  return (
+    obj.version === 1 &&
+    obj.instances instanceof Map &&
+    obj.listeners instanceof Set &&
+    obj.placements instanceof Map &&
+    Array.isArray(obj.snapshot)
+  );
+}
+
+function getRegistryState(): GlobalRegistryV1State {
+  const root = globalThis as { __teamCollabHostRegistry?: GlobalRegistryContainer };
+  let container = root.__teamCollabHostRegistry;
+  if (!container || typeof container !== "object") {
+    container = {};
+    root.__teamCollabHostRegistry = container;
+  }
+  if (!isValidV1State(container.v1)) {
+    container.v1 = {
+      version: 1,
+      nextSeq: 0,
+      instances: new Map(),
+      listeners: new Set(),
+      snapshot: Object.freeze([]),
+      placements: new Map(),
+      initialWaitSettled: false,
+    };
+  }
+  return container.v1;
+}
+
+function rebuildAndEmitHostSnapshot(state: GlobalRegistryV1State): void {
+  const nextList: TeamCollabHostEntry[] = [];
+  for (const record of state.instances.values()) {
+    nextList.push(
+      Object.freeze({
+        hostId: record.entry.hostId,
+        assignWorkspace: record.entry.assignWorkspace,
+        fetchSnapshot: record.entry.fetchSnapshot,
+        openUsageScreen: record.entry.openUsageScreen,
+        openSettingsScreen: record.entry.openSettingsScreen,
+        latestSnapshot: record.entry.latestSnapshot,
+      }),
+    );
+  }
+  state.snapshot = Object.freeze(nextList);
+  for (const listener of state.listeners) {
+    listener();
+  }
+}
+
+function mergePartialSnapshot(
+  previous: TeamCollabSidebarSnapshotOutput | null,
+  incoming: TeamCollabSidebarSnapshotOutput,
+  workspaceIds: readonly string[] | undefined,
+): TeamCollabSidebarSnapshotOutput {
+  if (!previous || workspaceIds === undefined) {
+    return incoming;
+  }
+
+  const updatedIds = new Set(workspaceIds);
+  const usageMap = new Map(previous.workspaceUsage.map((u) => [u.workspaceId, u]));
+  const guardMap = new Map(previous.workspaceGuards.map((g) => [g.workspaceId, g]));
+
+  for (const id of updatedIds) {
+    usageMap.delete(id);
+    guardMap.delete(id);
+  }
+  for (const u of incoming.workspaceUsage) {
+    usageMap.set(u.workspaceId, u);
+  }
+  for (const g of incoming.workspaceGuards) {
+    guardMap.set(g.workspaceId, g);
+  }
+
+  return {
+    hostId: incoming.hostId,
+    members: incoming.members,
+    policies: incoming.policies,
+    memberToday: incoming.memberToday,
+    workspaceUsage: Array.from(usageMap.values()),
+    workspaceGuards: Array.from(guardMap.values()),
+  };
+}
+
+export function registerTeamCollabHost(
+  input: RegisterTeamCollabHostInput,
+): TeamCollabHostRegistration {
+  const state = getRegistryState();
+  const order = ++state.nextSeq;
+  const instanceId = `host_inst_${order}`;
+  let disposed = false;
+
+  const entry: TeamCollabHostEntry = {
+    hostId: input.hostId,
+    latestSnapshot: input.latestSnapshot ?? null,
+    assignWorkspace: (workspaceId, memberId) => input.assignWorkspace(workspaceId, memberId),
+    fetchSnapshot: async (workspaceIds) => {
+      const snap = await input.fetchSnapshot(workspaceIds);
+      if (!disposed) {
+        if (entry.hostId === null && snap.hostId) {
+          entry.hostId = snap.hostId;
+        }
+        entry.latestSnapshot = mergePartialSnapshot(entry.latestSnapshot, snap, workspaceIds);
+        rebuildAndEmitHostSnapshot(state);
+      }
+      return snap;
+    },
+    openUsageScreen: (params) => input.openUsageScreen(params),
+    openSettingsScreen: () => input.openSettingsScreen(),
+  };
+
+  state.instances.set(instanceId, { instanceId, order, entry });
+  rebuildAndEmitHostSnapshot(state);
+
+  return {
+    instanceId,
+    entry,
+    setHostId(nextHostId: string | null) {
+      if (disposed || entry.hostId === nextHostId) {
+        return;
+      }
+      entry.hostId = nextHostId;
+      rebuildAndEmitHostSnapshot(state);
+    },
+    setLatestSnapshot(snapshot: TeamCollabSidebarSnapshotOutput | null) {
+      if (disposed) {
+        return;
+      }
+      if (entry.hostId === null && snapshot?.hostId) {
+        entry.hostId = snapshot.hostId;
+      }
+      entry.latestSnapshot = snapshot;
+      rebuildAndEmitHostSnapshot(state);
+    },
+    dispose() {
+      if (disposed) {
+        return;
+      }
+      disposed = true;
+      if (state.instances.delete(instanceId)) {
+        rebuildAndEmitHostSnapshot(state);
+      }
+    },
+  };
+}
+
+export function getTeamCollabHosts(): readonly TeamCollabHostEntry[] {
+  return getRegistryState().snapshot;
+}
+
+export function subscribeTeamCollabHosts(listener: () => void): () => void {
+  const state = getRegistryState();
+  state.listeners.add(listener);
+  return () => {
+    state.listeners.delete(listener);
+  };
+}
+
+export function useTeamCollabHosts(): readonly TeamCollabHostEntry[] {
+  return useSyncExternalStore(subscribeTeamCollabHosts, getTeamCollabHosts, getTeamCollabHosts);
+}
+
+export function getTeamCollabHostEntry(hostId: string): TeamCollabHostEntry | null {
+  if (!hostId) {
+    return null;
+  }
+  const snapshot = getRegistryState().snapshot;
+  let matched: TeamCollabHostEntry | null = null;
+  for (const item of snapshot) {
+    if (item.hostId === hostId) {
+      matched = item;
+    }
+  }
+  return matched;
+}
+
+export async function refreshHostSnapshot(
+  hostId: string,
+  workspaceIds?: string[],
+): Promise<TeamCollabSidebarSnapshotOutput | null> {
+  const entry = getTeamCollabHostEntry(hostId);
+  if (!entry) {
+    return null;
+  }
+  return entry.fetchSnapshot(workspaceIds);
+}
+
+function compareHostIdThenOrder(
+  a: { hostId: string; participant: InternalPlacementParticipant },
+  b: { hostId: string; participant: InternalPlacementParticipant },
+): number {
+  if (a.hostId !== b.hostId) {
+    return a.hostId < b.hostId ? -1 : 1;
+  }
+  return a.participant.id - b.participant.id;
+}
+
+function selectPlacementWinner(state: GlobalRegistryV1State): InternalPlacementParticipant | null {
+  if (state.placements.size === 0) {
+    return null;
+  }
+
+  const localCandidates: Array<{ hostId: string; participant: InternalPlacementParticipant }> = [];
+  const remoteCandidates: Array<{ hostId: string; participant: InternalPlacementParticipant }> = [];
+  let anyWaitExpired = state.initialWaitSettled;
+
+  for (const participant of state.placements.values()) {
+    if (participant.waitExpired) {
+      anyWaitExpired = true;
+    }
+    let resolvedId: string | null = null;
+    try {
+      const raw = participant.getHostId();
+      resolvedId = typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
+    } catch {
+      resolvedId = null;
+    }
+    if (!resolvedId) {
+      continue;
+    }
+    if (participant.localHostIds.has(resolvedId)) {
+      localCandidates.push({ hostId: resolvedId, participant });
+    } else {
+      remoteCandidates.push({ hostId: resolvedId, participant });
+    }
+  }
+
+  if (localCandidates.length > 0) {
+    localCandidates.sort(compareHostIdThenOrder);
+    return localCandidates[0].participant;
+  }
+
+  if (anyWaitExpired && remoteCandidates.length > 0) {
+    remoteCandidates.sort(compareHostIdThenOrder);
+    return remoteCandidates[0].participant;
+  }
+
+  return null;
+}
+
+function reconcileSidebarPlacement(state: GlobalRegistryV1State): void {
+  const desiredWinner = selectPlacementWinner(state);
+  if (desiredWinner) {
+    state.initialWaitSettled = true;
+  }
+
+  // First tear down any participant that is no longer the winner so two sidebars never coexist
+  for (const participant of state.placements.values()) {
+    if (participant !== desiredWinner && participant.removeSidebar !== null) {
+      const cleanup = participant.removeSidebar;
+      participant.removeSidebar = null;
+      try {
+        cleanup();
+      } catch {
+        // Ignore host teardown error
+      }
+    }
+  }
+
+  if (desiredWinner && desiredWinner.removeSidebar === null) {
+    const cleanup = desiredWinner.addSidebar();
+    desiredWinner.removeSidebar = typeof cleanup === "function" ? cleanup : () => {};
+  }
+}
+
+export function placeTeamCollabSidebar(options: PlaceTeamCollabSidebarOptions): () => void {
+  const state = getRegistryState();
+  const id = ++state.nextSeq;
+  const waitMs = options.waitMs !== undefined ? Math.max(0, options.waitMs) : 1500;
+  const localHostSet = new Set<string>(options.localHosts ?? readLocalHostIds());
+
+  const participant: InternalPlacementParticipant = {
+    id,
+    getHostId: options.getHostId,
+    localHostIds: localHostSet,
+    addSidebar: options.addSidebar,
+    waitMs,
+    waitExpired: waitMs === 0,
+    timer: null,
+    unsubscribeHost: null,
+    removeSidebar: null,
+  };
+
+  state.placements.set(id, participant);
+
+  if (waitMs > 0) {
+    participant.timer = setTimeout(() => {
+      participant.timer = null;
+      participant.waitExpired = true;
+      reconcileSidebarPlacement(state);
+    }, waitMs);
+  }
+
+  try {
+    const unsub = options.subscribeHost(() => {
+      reconcileSidebarPlacement(state);
+    });
+    participant.unsubscribeHost = typeof unsub === "function" ? unsub : null;
+  } catch {
+    participant.unsubscribeHost = null;
+  }
+
+  reconcileSidebarPlacement(state);
+
+  let cleanedUp = false;
+  return () => {
+    if (cleanedUp) {
+      return;
+    }
+    cleanedUp = true;
+
+    if (participant.timer !== null) {
+      clearTimeout(participant.timer);
+      participant.timer = null;
+    }
+    if (participant.unsubscribeHost !== null) {
+      const unsub = participant.unsubscribeHost;
+      participant.unsubscribeHost = null;
+      try {
+        unsub();
+      } catch {
+        // Ignore unsubscribe error
+      }
+    }
+
+    state.placements.delete(id);
+
+    if (participant.removeSidebar !== null) {
+      const remove = participant.removeSidebar;
+      participant.removeSidebar = null;
+      try {
+        remove();
+      } catch {
+        // Ignore sidebar removal error
+      }
+    }
+
+    if (state.placements.size === 0) {
+      state.initialWaitSettled = false;
+    } else {
+      reconcileSidebarPlacement(state);
+    }
+  };
+}
+
+export function resetTeamCollabHostRegistry(): void {
+  const state = getRegistryState();
+  for (const participant of state.placements.values()) {
+    if (participant.timer !== null) {
+      clearTimeout(participant.timer);
+      participant.timer = null;
+    }
+    if (participant.unsubscribeHost !== null) {
+      try {
+        participant.unsubscribeHost();
+      } catch {
+        // Ignore unsubscribe error
+      }
+      participant.unsubscribeHost = null;
+    }
+    if (participant.removeSidebar !== null) {
+      try {
+        participant.removeSidebar();
+      } catch {
+        // Ignore sidebar teardown error
+      }
+      participant.removeSidebar = null;
+    }
+  }
+  state.placements.clear();
+  state.instances.clear();
+  state.initialWaitSettled = false;
+  state.nextSeq = 0;
+  rebuildAndEmitHostSnapshot(state);
+}

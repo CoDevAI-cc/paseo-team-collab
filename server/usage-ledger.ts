@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import type {
   DailyUsagePoint,
   MemberModelUsage,
+  MemberTodayBrief,
   MemberUsageSummary,
   RecentTurnRecord,
   TeamCollabUsageExportInput,
@@ -15,6 +16,7 @@ import type {
   TeamMemberProfile,
   UsageTotals,
   WorkspaceOwnerMetadata,
+  WorkspaceUsageBrief,
 } from "../shared/contracts.js";
 import { ensurePrivateDir, resolveTeamCollabDataDir } from "./secret-store.js";
 
@@ -361,6 +363,7 @@ export class UsageLedger {
 
       CREATE INDEX IF NOT EXISTS idx_turn_events_date_owner ON turn_events(date, owner_id);
       CREATE INDEX IF NOT EXISTS idx_turn_events_timestamp ON turn_events(timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_turn_events_workspace_id ON turn_events(workspace_id) WHERE workspace_id IS NOT NULL;
 
       CREATE TABLE IF NOT EXISTS daily_rollups (
         date TEXT NOT NULL,
@@ -1070,6 +1073,117 @@ export class UsageLedger {
       filename: `team-collab-usage-${stamp}.csv`,
       content: `${lines.join("\n")}\n`,
       rowCount: rollupRows.length,
+    };
+  }
+
+  querySidebarBriefs(options?: { workspaceIds?: readonly string[]; referenceNowMs?: number }): {
+    memberToday: MemberTodayBrief[];
+    workspaceUsage: WorkspaceUsageBrief[];
+  } {
+    const todayStr = formatLocalDate(options?.referenceNowMs ?? Date.now());
+
+    const memberStmt = this.db.prepare(`
+      SELECT
+        owner_id,
+        SUM(turns) AS turns_today,
+        ROUND(SUM(cost_usd), 8) AS cost_today_usd
+      FROM daily_rollups
+      WHERE date = ?
+      GROUP BY owner_id
+      ORDER BY cost_today_usd DESC, turns_today DESC, owner_id ASC
+    `);
+    const memberRows = memberStmt.all(todayStr) as Array<{
+      owner_id: string;
+      turns_today: number | null;
+      cost_today_usd: number | null;
+    }>;
+
+    const memberToday: MemberTodayBrief[] = memberRows.map((row) => ({
+      ownerId: row.owner_id,
+      turnsToday: toNonNegInt(Number(row.turns_today) || 0),
+      costTodayUsd: roundUsd(Number(row.cost_today_usd) || 0),
+    }));
+
+    interface WorkspaceBriefRow {
+      workspace_id: string;
+      turns: number | null;
+      input_tokens: number | null;
+      cached_input_tokens: number | null;
+      output_tokens: number | null;
+      total_cost_usd: number | null;
+      today_cost_usd: number | null;
+      last_turn_at: string | null;
+    }
+
+    const mapWorkspaceRow = (row: WorkspaceBriefRow): WorkspaceUsageBrief => ({
+      workspaceId: row.workspace_id,
+      turns: toNonNegInt(Number(row.turns) || 0),
+      inputTokens: toNonNegInt(Number(row.input_tokens) || 0),
+      cachedInputTokens: toNonNegInt(Number(row.cached_input_tokens) || 0),
+      outputTokens: toNonNegInt(Number(row.output_tokens) || 0),
+      totalCostUsd: roundUsd(Number(row.total_cost_usd) || 0),
+      todayCostUsd: roundUsd(Number(row.today_cost_usd) || 0),
+      commitCount: 0,
+      lastTurnAt: row.last_turn_at ?? null,
+    });
+
+    const requestedIds = options?.workspaceIds;
+    if (requestedIds !== undefined) {
+      const uniqueIds = Array.from(
+        new Set(requestedIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
+      );
+      if (uniqueIds.length === 0) {
+        return { memberToday, workspaceUsage: [] };
+      }
+
+      const workspaceUsage: WorkspaceUsageBrief[] = [];
+      const chunkSize = 500;
+      for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+        const chunk = uniqueIds.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const wsStmt = this.db.prepare(`
+          SELECT
+            workspace_id,
+            COUNT(*) AS turns,
+            SUM(input_tokens) AS input_tokens,
+            SUM(cached_input_tokens) AS cached_input_tokens,
+            SUM(output_tokens) AS output_tokens,
+            ROUND(SUM(cost_usd), 8) AS total_cost_usd,
+            ROUND(SUM(CASE WHEN date = ? THEN cost_usd ELSE 0 END), 8) AS today_cost_usd,
+            MAX(timestamp) AS last_turn_at
+          FROM turn_events
+          WHERE workspace_id IN (${placeholders})
+          GROUP BY workspace_id
+          ORDER BY workspace_id ASC
+        `);
+        const wsRows = wsStmt.all(todayStr, ...chunk) as unknown as WorkspaceBriefRow[];
+        for (const row of wsRows) {
+          workspaceUsage.push(mapWorkspaceRow(row));
+        }
+      }
+      workspaceUsage.sort((a, b) => a.workspaceId.localeCompare(b.workspaceId));
+      return { memberToday, workspaceUsage };
+    }
+
+    const allWsStmt = this.db.prepare(`
+      SELECT
+        workspace_id,
+        COUNT(*) AS turns,
+        SUM(input_tokens) AS input_tokens,
+        SUM(cached_input_tokens) AS cached_input_tokens,
+        SUM(output_tokens) AS output_tokens,
+        ROUND(SUM(cost_usd), 8) AS total_cost_usd,
+        ROUND(SUM(CASE WHEN date = ? THEN cost_usd ELSE 0 END), 8) AS today_cost_usd,
+        MAX(timestamp) AS last_turn_at
+      FROM turn_events
+      WHERE workspace_id IS NOT NULL
+      GROUP BY workspace_id
+      ORDER BY workspace_id ASC
+    `);
+    const allWsRows = allWsStmt.all(todayStr) as unknown as WorkspaceBriefRow[];
+    return {
+      memberToday,
+      workspaceUsage: allWsRows.map(mapWorkspaceRow),
     };
   }
 

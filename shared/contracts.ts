@@ -336,6 +336,60 @@ export const teamCollabUsageExportRpc = defineRpc({
   }),
 });
 
+export const WorkspaceUsageBriefSchema = z.object({
+  workspaceId: z.string(),
+  turns: z.number().int().nonnegative(),
+  inputTokens: z.number().int().nonnegative(),
+  cachedInputTokens: z.number().int().nonnegative().default(0),
+  outputTokens: z.number().int().nonnegative(),
+  totalCostUsd: z.number().nonnegative(),
+  todayCostUsd: z.number().nonnegative(),
+  commitCount: z.number().int().nonnegative().default(0),
+  lastTurnAt: z.string().nullable(),
+});
+export type WorkspaceUsageBrief = z.infer<typeof WorkspaceUsageBriefSchema>;
+
+export const MemberTodayBriefSchema = z.object({
+  ownerId: z.string(),
+  turnsToday: z.number().int().nonnegative(),
+  costTodayUsd: z.number().nonnegative(),
+});
+export type MemberTodayBrief = z.infer<typeof MemberTodayBriefSchema>;
+
+export const WorkspaceBlockReasonSchema = z.enum([
+  "none",
+  "unclaimed_workspace",
+  "shared_main_checkout",
+]);
+export type WorkspaceBlockReason = z.infer<typeof WorkspaceBlockReasonSchema>;
+
+export const WorkspaceGuardStateSchema = z.object({
+  workspaceId: z.string(),
+  isWorktree: z.boolean(),
+  isSharedMainCheckout: z.boolean(),
+  commitPushBlocked: z.boolean(),
+  blockReason: WorkspaceBlockReasonSchema,
+});
+export type WorkspaceGuardState = z.infer<typeof WorkspaceGuardStateSchema>;
+
+export const teamCollabSidebarSnapshotRpc = defineRpc({
+  name: "team_collab.sidebar.snapshot.request",
+  input: z
+    .object({
+      workspaceIds: z.array(z.string()).max(500).optional(),
+    })
+    .optional()
+    .default({}),
+  output: z.object({
+    hostId: z.string(),
+    members: z.array(TeamMemberProfileSchema),
+    policies: TeamCollabPoliciesSchema,
+    memberToday: z.array(MemberTodayBriefSchema),
+    workspaceUsage: z.array(WorkspaceUsageBriefSchema),
+    workspaceGuards: z.array(WorkspaceGuardStateSchema),
+  }),
+});
+
 export type TeamCollabRosterStatusInput = z.infer<typeof teamCollabRosterStatusRpc.input>;
 export type TeamCollabRosterStatusOutput = z.infer<typeof teamCollabRosterStatusRpc.output>;
 export type TeamCollabSyncHostAccountsInput = z.infer<typeof teamCollabSyncHostAccountsRpc.input>;
@@ -350,3 +404,5 @@ export type TeamCollabUsageQueryInput = z.infer<typeof teamCollabUsageQueryRpc.i
 export type TeamCollabUsageQueryOutput = z.infer<typeof teamCollabUsageQueryRpc.output>;
 export type TeamCollabUsageExportInput = z.infer<typeof teamCollabUsageExportRpc.input>;
 export type TeamCollabUsageExportOutput = z.infer<typeof teamCollabUsageExportRpc.output>;
+export type TeamCollabSidebarSnapshotInput = z.infer<typeof teamCollabSidebarSnapshotRpc.input>;
+export type TeamCollabSidebarSnapshotOutput = z.infer<typeof teamCollabSidebarSnapshotRpc.output>;

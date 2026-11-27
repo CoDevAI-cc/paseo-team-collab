@@ -973,4 +973,87 @@ describe("AttributionGuard & command classifier", () => {
     await guard.assignWorkspaceOwner({ workspaceId: "wks_labeled", memberId: null }, ctx.paseo);
     expect(workspaces.get("wks_labeled")!.labels).toEqual(["WT", "feature"]);
   });
+
+  it("evaluates workspace guard state consistently across unclaimed, worktree, and shared main checkout policies", async () => {
+    const guard = new AttributionGuard({
+      secretStore: store,
+      gitConfigurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+    });
+
+    const claimedMeta = {
+      [TEAM_COLLAB_OWNER_META_KEY]: {
+        id: "alice",
+        name: "Alice Chen",
+        email: "alice@corp.local",
+        kind: "member",
+        assignedAt: "2026-11-27T08:00:00.000Z",
+      },
+    };
+
+    // Unclaimed worktree -> blocked due to unclaimed_workspace
+    expect(
+      await guard.evaluateWorkspaceGuardState({
+        id: "ws_wt_unclaimed",
+        workspaceDirectory: worktreeDir,
+        workspaceKind: "worktree",
+        metadata: {},
+      }),
+    ).toEqual({
+      workspaceId: "ws_wt_unclaimed",
+      isWorktree: true,
+      isSharedMainCheckout: false,
+      commitPushBlocked: true,
+      blockReason: "unclaimed_workspace",
+    });
+
+    // Claimed worktree -> unblocked
+    expect(
+      await guard.evaluateWorkspaceGuardState({
+        id: "ws_wt_claimed",
+        workspaceDirectory: worktreeDir,
+        workspaceKind: "worktree",
+        metadata: claimedMeta,
+      }),
+    ).toEqual({
+      workspaceId: "ws_wt_claimed",
+      isWorktree: true,
+      isSharedMainCheckout: false,
+      commitPushBlocked: false,
+      blockReason: "none",
+    });
+
+    // Claimed shared main checkout -> blocked due to shared_main_checkout
+    expect(
+      await guard.evaluateWorkspaceGuardState({
+        id: "ws_main_claimed",
+        workspaceDirectory: mainRepoDir,
+        workspaceKind: "directory",
+        metadata: claimedMeta,
+      }),
+    ).toEqual({
+      workspaceId: "ws_main_claimed",
+      isWorktree: false,
+      isSharedMainCheckout: true,
+      commitPushBlocked: true,
+      blockReason: "shared_main_checkout",
+    });
+
+    // Unclaimed shared main checkout -> prioritized as unclaimed_workspace when blockUnclaimedGitCommitPush is true
+    expect(
+      await guard.evaluateWorkspaceGuardState({
+        id: "ws_main_unclaimed",
+        workspaceDirectory: mainRepoDir,
+        workspaceKind: "directory",
+        metadata: {},
+      }),
+    ).toEqual({
+      workspaceId: "ws_main_unclaimed",
+      isWorktree: false,
+      isSharedMainCheckout: true,
+      commitPushBlocked: true,
+      blockReason: "unclaimed_workspace",
+    });
+  });
 });

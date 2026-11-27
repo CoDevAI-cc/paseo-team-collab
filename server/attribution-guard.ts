@@ -15,6 +15,8 @@ import {
   TEAM_COLLAB_OWNER_META_KEY,
   type TeamCollabPolicies,
   type TeamMemberProfile,
+  type WorkspaceBlockReason,
+  type WorkspaceGuardState,
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
 import { buildSshCommand, type GitConfigurator } from "./git-configurator.js";
@@ -784,6 +786,10 @@ export class AttributionGuard {
   private readonly agentLabelsById = new Map<string, Record<string, string>>();
   private readonly explicitlyClearedAgentIds = new Set<string>();
   private readonly pendingReloadAgentIds = new Set<string>();
+  private readonly gitInspectCache = new Map<
+    string,
+    { expiresAt: number; isGitRepo: boolean; isWorktree: boolean }
+  >();
 
   constructor(options: AttributionGuardOptions) {
     this.secretStore = options.secretStore;
@@ -1619,6 +1625,67 @@ export class AttributionGuard {
     } catch {
       // Ignore permission race if already resolved
     }
+  }
+
+  async evaluateWorkspaceGuardState(
+    workspace: {
+      id: string;
+      workspaceDirectory?: string | null;
+      projectRootPath?: string | null;
+      workspaceKind?: string | null;
+      metadata?: unknown;
+    },
+    policies?: TeamCollabPolicies,
+  ): Promise<WorkspaceGuardState> {
+    const effectivePolicies = policies ?? this.getPolicies();
+    const owner = parseWorkspaceOwnerMetadata(workspace.metadata);
+    const dir = workspace.workspaceDirectory ?? workspace.projectRootPath ?? null;
+
+    let isGitRepo = false;
+    let isWorktree = workspace.workspaceKind === "worktree";
+
+    if (isWorktree) {
+      isGitRepo = true;
+    } else if (dir) {
+      const cacheKey = normalizeFsPath(dir);
+      const now = Date.now();
+      const cached = this.gitInspectCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        isGitRepo = cached.isGitRepo;
+        isWorktree = cached.isWorktree;
+      } else {
+        const gitInfo = await this.gitConfigurator.inspectGitDirectory(dir);
+        isGitRepo = gitInfo.isGitRepo;
+        isWorktree = gitInfo.isWorktree;
+        this.gitInspectCache.set(cacheKey, {
+          expiresAt: now + 15_000,
+          isGitRepo,
+          isWorktree,
+        });
+      }
+    }
+
+    const isSharedMainCheckout =
+      isGitRepo && !isWorktree && !effectivePolicies.allowSharedLocalCheckoutCommit;
+
+    let commitPushBlocked = false;
+    let blockReason: WorkspaceBlockReason = "none";
+
+    if (!owner && effectivePolicies.blockUnclaimedGitCommitPush) {
+      commitPushBlocked = true;
+      blockReason = "unclaimed_workspace";
+    } else if (isSharedMainCheckout) {
+      commitPushBlocked = true;
+      blockReason = "shared_main_checkout";
+    }
+
+    return {
+      workspaceId: workspace.id,
+      isWorktree,
+      isSharedMainCheckout,
+      commitPushBlocked,
+      blockReason,
+    };
   }
 
   forgetAgent(agentId: string): void {

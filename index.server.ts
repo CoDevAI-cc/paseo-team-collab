@@ -11,13 +11,17 @@ import {
   teamCollabMemberUpsertRpc,
   teamCollabRosterStatusRpc,
   teamCollabSettings,
+  teamCollabSidebarSnapshotRpc,
   teamCollabSyncHostAccountsRpc,
   teamCollabUsageExportRpc,
   teamCollabUsageQueryRpc,
   teamCollabWorkspaceAssignRpc,
   type TeamCollabPolicies,
   type TeamCollabSettings,
+  type TeamCollabSidebarSnapshotOutput,
 } from "./shared/contracts.js";
+
+const SIDEBAR_SNAPSHOT_CACHE_TTL_MS = 5_000;
 
 export interface ContributeTeamCollabOptions {
   dataDir?: string;
@@ -31,11 +35,20 @@ export default function contribute(
   const settingsHandle = server.registerSettings(teamCollabSettings);
   let cachedSettings: TeamCollabSettings = { ...DEFAULT_TEAM_COLLAB_SETTINGS };
   let hasLiveSubscriptionState = false;
+  let cachedHostId: string | null = null;
+  let snapshotCache: { expiresAt: number; value: TeamCollabSidebarSnapshotOutput } | null = null;
+  let snapshotGeneration = 0;
+
+  const invalidateSnapshotCache = () => {
+    snapshotGeneration += 1;
+    snapshotCache = null;
+  };
 
   const unsubscribeSettings = settingsHandle.subscribe((state) => {
     if (state.status === "ready") {
       hasLiveSubscriptionState = true;
       cachedSettings = { ...DEFAULT_TEAM_COLLAB_SETTINGS, ...state.values };
+      invalidateSnapshotCache();
     }
   });
 
@@ -88,7 +101,7 @@ export default function contribute(
   });
 
   // Background auto-seed on startup so host tea / Git accounts are pre-populated before first UI open
-  void initialSettingsReady
+  const initialSeedReady = initialSettingsReady
     .then(() => secretStore.seedHostAccountsIfNeeded(cachedSettings.members))
     .catch(() => {});
 
@@ -129,6 +142,7 @@ export default function contribute(
     for (const importedId of synced.importedIds) {
       await attributionGuard.refreshMemberWorktrees(importedId, paseo);
     }
+    invalidateSnapshotCache();
     return synced;
   });
 
@@ -136,6 +150,7 @@ export default function contribute(
   server.handle(teamCollabMemberUpsertRpc, async (input, { paseo }) => {
     const updated = secretStore.upsertMember(input.member, input.credentials);
     await attributionGuard.refreshMemberWorktrees(updated.id, paseo);
+    invalidateSnapshotCache();
     return {
       member: updated,
       success: true,
@@ -146,6 +161,7 @@ export default function contribute(
   server.handle(teamCollabMemberRemoveRpc, async (input) => {
     const removed = secretStore.removeMember(input.memberId);
     gitConfigurator.removeMemberShims(input.memberId);
+    invalidateSnapshotCache();
     return {
       memberId: input.memberId,
       removed,
@@ -154,7 +170,93 @@ export default function contribute(
 
   // 4. Workspace Owner Assignment RPC
   server.handle(teamCollabWorkspaceAssignRpc, async (input, { paseo }) => {
-    return attributionGuard.assignWorkspaceOwner(input, paseo);
+    const assigned = await attributionGuard.assignWorkspaceOwner(input, paseo);
+    invalidateSnapshotCache();
+    return assigned;
+  });
+
+  // 4b. Sidebar Aggregated Snapshot RPC
+  server.handle(teamCollabSidebarSnapshotRpc, async (input, { paseo }) => {
+    const requestedWorkspaceIds = input?.workspaceIds;
+    const isUnfiltered = requestedWorkspaceIds === undefined;
+
+    if (isUnfiltered && snapshotCache && snapshotCache.expiresAt > Date.now()) {
+      return snapshotCache.value;
+    }
+
+    const genAtStart = snapshotGeneration;
+    await initialSeedReady;
+
+    let hostId = cachedHostId;
+    if (!hostId && paseo?.hosts?.list) {
+      try {
+        const hostDir = await paseo.hosts.list();
+        if (hostDir?.self?.serverId) {
+          hostId = hostDir.self.serverId;
+          cachedHostId = hostId;
+        }
+      } catch {
+        // Fallback to "local" when connectedHosts is unavailable
+      }
+    }
+    const effectiveHostId = hostId ?? "local";
+
+    const filterSet = requestedWorkspaceIds !== undefined ? new Set(requestedWorkspaceIds) : null;
+    const activeWorkspaces: Array<{
+      id: string;
+      workspaceDirectory?: string | null;
+      projectRootPath?: string | null;
+      workspaceKind?: string | null;
+      metadata?: unknown;
+    }> = [];
+
+    if (paseo?.workspaces?.list) {
+      try {
+        const listed = await paseo.workspaces.list();
+        for (const ws of listed.entries ?? []) {
+          if (!ws || typeof ws.id !== "string") continue;
+          if (ws.archivingAt) continue;
+          if ((ws as { background?: boolean }).background) continue;
+          const dir = ws.workspaceDirectory ?? ws.projectRootPath;
+          if (dir) {
+            trackRepoDir(dir);
+          }
+          if (filterSet && !filterSet.has(ws.id)) {
+            continue;
+          }
+          activeWorkspaces.push(ws);
+        }
+      } catch {
+        // Degrade gracefully if workspace listing fails
+      }
+    }
+
+    const policies = getPolicies();
+    const members = secretStore.getEffectiveRoster(cachedSettings.members);
+    const { memberToday, workspaceUsage } = usageLedger.querySidebarBriefs({
+      workspaceIds: requestedWorkspaceIds,
+    });
+    const workspaceGuards = await Promise.all(
+      activeWorkspaces.map((ws) => attributionGuard.evaluateWorkspaceGuardState(ws, policies)),
+    );
+
+    const snapshot: TeamCollabSidebarSnapshotOutput = {
+      hostId: effectiveHostId,
+      members,
+      policies,
+      memberToday,
+      workspaceUsage,
+      workspaceGuards,
+    };
+
+    if (isUnfiltered && genAtStart === snapshotGeneration) {
+      snapshotCache = {
+        expiresAt: Date.now() + SIDEBAR_SNAPSHOT_CACHE_TTL_MS,
+        value: snapshot,
+      };
+    }
+
+    return snapshot;
   });
 
   // 5. Usage Query RPC
@@ -185,14 +287,26 @@ export default function contribute(
   const removeWorkspaceCreateBefore = server.addHook("workspace.create.before", (payload, ctx) =>
     attributionGuard.handleWorkspaceCreateBefore(payload, ctx),
   );
-  const removeWorkspaceCreateAfter = server.addHook("workspace.create.after", (payload, ctx) =>
-    attributionGuard.handleWorkspaceCreateAfter(payload, ctx),
+  const removeWorkspaceCreateAfter = server.addHook(
+    "workspace.create.after",
+    async (payload, ctx) => {
+      await attributionGuard.handleWorkspaceCreateAfter(payload, ctx);
+      invalidateSnapshotCache();
+    },
   );
-  const removeWorkspaceArchiveAfter = server.addHook("workspace.archive.after", (payload, ctx) =>
-    attributionGuard.handleWorkspaceArchiveAfter(payload, ctx),
+  const removeWorkspaceArchiveAfter = server.addHook(
+    "workspace.archive.after",
+    async (payload, ctx) => {
+      await attributionGuard.handleWorkspaceArchiveAfter(payload, ctx);
+      invalidateSnapshotCache();
+    },
   );
-  const removeWorktreeCreateAfter = server.addHook("worktree.create.after", (payload, ctx) =>
-    attributionGuard.handleWorktreeCreateAfter(payload, ctx),
+  const removeWorktreeCreateAfter = server.addHook(
+    "worktree.create.after",
+    async (payload, ctx) => {
+      await attributionGuard.handleWorktreeCreateAfter(payload, ctx);
+      invalidateSnapshotCache();
+    },
   );
   const removeAgentCreateBefore = server.addHook("agent.create.before", (payload, ctx) =>
     attributionGuard.handleAgentCreateBefore(payload, ctx),
@@ -304,6 +418,7 @@ export default function contribute(
     } catch (error) {
       console.error("[TeamCollab] Failed to record turn usage:", error);
     }
+    invalidateSnapshotCache();
 
     // If workspace owner changed while this turn was running, reload session now for the next turn
     await attributionGuard.handleAgentTurnAfterReloadIfNeeded(agent.id, context.paseo);
