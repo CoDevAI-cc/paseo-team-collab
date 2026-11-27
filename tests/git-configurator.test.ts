@@ -610,4 +610,263 @@ describe("GitConfigurator (real git init + git worktree)", () => {
     expect(glCloudCredOut).toContain("username=cloud_gl_user");
     expect(glCloudCredOut).toContain("password=glpat_cloud_null_url_9999");
   });
+
+  it("scopes worktree credential helpers strictly to configured hosts without breaking unconfigured host helpers, and supports per-member multi-platform credentials + per-host SSH keys", async () => {
+    const fakeHome = path.join(tempRoot, "isolated-home");
+    fs.mkdirSync(fakeHome, { recursive: true });
+    const fakeGhHelper = path.join(tempRoot, "fake-gh-helper.sh");
+    fs.writeFileSync(
+      fakeGhHelper,
+      "#!/bin/sh\necho username=goodideal\necho password=gho_host_default_9999\n",
+      { mode: 0o700 },
+    );
+    fs.writeFileSync(
+      path.join(fakeHome, ".gitconfig"),
+      ['[credential "https://github.com"]', "\thelper =", `\thelper = ${fakeGhHelper}`, ""].join(
+        "\n",
+      ),
+      "utf8",
+    );
+
+    const gitWithHome = (cwd: string, args: string[], input?: string): string =>
+      execFileSync("git", args, {
+        cwd,
+        input,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: fakeHome,
+          GIT_TERMINAL_PROMPT: "0",
+          GIT_CONFIG_NOSYSTEM: "1",
+        },
+      }).trim();
+
+    const configurator = new GitConfigurator({ secretStore: store, hostTeaConfigPaths: [] });
+
+    // 1. Member @jerry has ONLY Gitea configured (git.corp.example.com) — must NOT break github.com host helper!
+    const jerryGiteaOnly = store.upsertMember(
+      {
+        id: "jerry",
+        name: "Jerry",
+        email: "jerry@codevai.cc",
+        enabled: true,
+      },
+      {
+        platformCredentials: [
+          {
+            provider: "gitea",
+            serverUrl: "https://git.corp.example.com",
+            username: "jerry",
+            token: "gta_jerry_only_1111",
+          },
+        ],
+      },
+    );
+
+    await configurator.applyOwnerToWorktree(
+      worktreeDir,
+      jerryGiteaOnly,
+      store.getMemberSecrets("jerry"),
+    );
+
+    // Must NOT write wildcard credential.helper into config.worktree
+    expect(() =>
+      gitWithHome(worktreeDir, ["config", "--worktree", "--get", "credential.helper"]),
+    ).toThrow();
+
+    // Gitea host uses jerry's Gitea token
+    const giteaOut = gitWithHome(
+      worktreeDir,
+      ["credential", "fill"],
+      "protocol=https\nhost=git.corp.example.com\n\n",
+    );
+    expect(giteaOut).toContain("password=gta_jerry_only_1111");
+
+    // Unconfigured GitHub host cleanly preserves host's gh credential helper!
+    const hostGhOut = gitWithHome(
+      worktreeDir,
+      ["credential", "fill"],
+      "protocol=https\nhost=github.com\n\n",
+    );
+    expect(hostGhOut).toContain("username=goodideal");
+    expect(hostGhOut).toContain("password=gho_host_default_9999");
+
+    // 2. Bind GitHub (goodideal) + GitHub-only SSH key + GitLab onto the SAME member @jerry
+    const ghSshKey = path.join(tempRoot, "id_ed25519_goodideal");
+    fs.writeFileSync(ghSshKey, "PRIVATE KEY", { mode: 0o600 });
+
+    const jerryMulti = store.upsertMember(
+      {
+        id: "jerry",
+        name: "Jerry",
+        email: "jerry@codevai.cc",
+        enabled: true,
+      },
+      {
+        platformCredentials: [
+          {
+            id: "gitea-git.corp.example.com",
+            provider: "gitea",
+            serverUrl: "https://git.corp.example.com",
+            username: "jerry",
+          },
+          {
+            provider: "github",
+            serverUrl: "https://github.com",
+            username: "goodideal",
+            token: "gho_goodideal_member_2222",
+            sshKeyPath: ghSshKey,
+          },
+          {
+            provider: "gitlab",
+            serverUrl: "https://gitlab.corp.local",
+            username: "jerry_gl",
+            token: "glpat_jerry_3333",
+          },
+        ],
+      },
+    );
+
+    await configurator.applyOwnerToWorktree(
+      worktreeDir,
+      jerryMulti,
+      store.getMemberSecrets("jerry"),
+    );
+
+    // On Gitea repo: Gitea uses HTTPS token + pushInsteadOf, and does NOT apply GitHub's SSH key
+    expect(() =>
+      gitWithHome(worktreeDir, ["config", "--worktree", "--get", "core.sshCommand"]),
+    ).toThrow();
+    expect(gitWithHome(worktreeDir, ["remote", "get-url", "--push", "origin"])).toBe(
+      "https://git.corp.example.com/team/demo.git",
+    );
+
+    // GitHub host now uses @jerry's bound goodideal token (overriding host default)
+    const boundGhOut = gitWithHome(
+      worktreeDir,
+      ["credential", "fill"],
+      "protocol=https\nhost=github.com\n\n",
+    );
+    expect(boundGhOut).toContain("password=gho_goodideal_member_2222");
+
+    // GitLab host uses @jerry's GitLab token + username
+    const boundGlOut = gitWithHome(
+      worktreeDir,
+      ["credential", "fill"],
+      "protocol=https\nhost=gitlab.corp.local\n\n",
+    );
+    expect(boundGlOut).toContain("username=jerry_gl");
+    expect(boundGlOut).toContain("password=glpat_jerry_3333");
+
+    // On a GitHub repo worktree: GitHub's SSH key IS applied automatically
+    gitWithHome(mainRepoDir, ["remote", "set-url", "origin", "git@github.com:goodideal/paseo.git"]);
+    await configurator.applyOwnerToWorktree(
+      worktreeDir,
+      jerryMulti,
+      store.getMemberSecrets("jerry"),
+    );
+    expect(gitWithHome(worktreeDir, ["config", "--worktree", "--get", "core.sshCommand"])).toBe(
+      `ssh -i '${ghSshKey}' -o IdentitiesOnly=yes`,
+    );
+
+    // 3. Session open injects ALL configured platform tokens simultaneously + repo-matched GIT_SSH_COMMAND
+    const guard = new AttributionGuard({
+      secretStore: store,
+      gitConfigurator: configurator,
+      getPolicies: () => ({
+        enforceWorktreeOnCreate: true,
+        blockUnclaimedGitCommitPush: true,
+        allowSharedLocalCheckoutCommit: false,
+        retentionDays: DEFAULT_TEAM_COLLAB_SETTINGS.retentionDays,
+      }),
+      getSettingsMembers: () => [],
+    });
+
+    const openReq: PluginSessionOpenRequest = {
+      agentId: "ag_multi",
+      workspaceId: "wks_multi",
+      provider: "claude",
+      cwd: worktreeDir,
+      reason: "create",
+      purpose: "interactive",
+      title: "Multi-Platform Session",
+      background: false,
+      labels: {},
+      metadata: {
+        [TEAM_COLLAB_OWNER_META_KEY]: {
+          id: "jerry",
+          name: "Jerry",
+          email: "jerry@codevai.cc",
+          kind: "member",
+          assignedAt: "2026-11-27T00:00:00.000Z",
+        },
+      } as unknown as Record<string, string>,
+      tools: [],
+      env: { PATH: "/usr/bin:/bin" },
+      mcpServers: {},
+    };
+    const dummyCtx: PluginHookContext = {
+      signal: new AbortController().signal,
+      paseo: {} as unknown as PluginHookContext["paseo"],
+    };
+
+    const opened = await guard.handleAgentOpenBefore({ request: openReq }, dummyCtx);
+    expect(opened?.env).toMatchObject({
+      TEAM_COLLAB_OWNER_ID: "jerry",
+      GITEA_TOKEN: "gta_jerry_only_1111",
+      GH_TOKEN: "gho_goodideal_member_2222",
+      GITHUB_TOKEN: "gho_goodideal_member_2222",
+      GITLAB_TOKEN: "glpat_jerry_3333",
+      GITLAB_HOST: "https://gitlab.corp.local",
+      GIT_SSH_COMMAND: `ssh -i '${ghSshKey}' -o IdentitiesOnly=yes`,
+    });
+
+    // 4. A Gitea SSH-only credential with omitted serverUrl whose endpoint resolves via host tea/config.yml
+    // must NOT leak its SSH key onto an unrelated github.com repository
+    const teaHostConfig = path.join(tempRoot, "fallback-tea.yml");
+    fs.writeFileSync(
+      teaHostConfig,
+      ["logins:", "- name: corp", "  url: https://git.corp.example.com", "  default: true"].join(
+        "\n",
+      ),
+      "utf8",
+    );
+    const giteaSshKey = path.join(tempRoot, "id_ed25519_gitea_only");
+    fs.writeFileSync(giteaSshKey, "PRIVATE KEY", { mode: 0o600 });
+    const teaAwareConfigurator = new GitConfigurator({
+      secretStore: store,
+      hostTeaConfigPaths: [teaHostConfig],
+    });
+    const giteaSshMember = store.upsertMember(
+      {
+        id: "gitea-ssh-only",
+        name: "Gitea SSH",
+        email: "gitea-ssh@corp.example.com",
+        enabled: true,
+      },
+      {
+        platformCredentials: [
+          {
+            provider: "gitea",
+            serverUrl: null,
+            sshKeyPath: giteaSshKey,
+          },
+        ],
+      },
+    );
+    expect(
+      teaAwareConfigurator.resolveSshKeyForHost(
+        giteaSshMember,
+        store.getMemberSecrets("gitea-ssh-only"),
+        "git.corp.example.com",
+      ),
+    ).toBe(giteaSshKey);
+    expect(
+      teaAwareConfigurator.resolveSshKeyForHost(
+        giteaSshMember,
+        store.getMemberSecrets("gitea-ssh-only"),
+        "github.com",
+      ),
+    ).toBeNull();
+  });
 });

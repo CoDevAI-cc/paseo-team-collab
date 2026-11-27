@@ -18,8 +18,10 @@ import {
 } from "./host-discovery.js";
 import {
   ensurePrivateDir,
+  resolveEffectivePlatformCredentials,
   writeFileAtomicSecure,
   type MemberSecretRecord,
+  type PlatformCredentialRecord,
   type SecretStore,
 } from "./secret-store.js";
 
@@ -146,6 +148,61 @@ if (!record) {
 const isSafeToken = (val) => typeof val === "string" && val.length > 0 && !/[\\r\\n\\0]/.test(val);
 const isSafeUser = (val) => typeof val === "string" && val.trim().length > 0 && !/[\\r\\n\\0]/.test(val);
 
+const resolveHttpUsername = (provider, rawUser, host) => {
+  const httpUser = isSafeUser(rawUser) ? rawUser.trim() : "";
+  if (provider === "gitlab" || host.includes("gitlab")) {
+    return httpUser || "oauth2";
+  }
+  if (provider === "generic") {
+    return httpUser || "token";
+  }
+  return "token";
+};
+
+if (Array.isArray(record.platformCredentials) && record.platformCredentials.length > 0) {
+  for (const entry of record.platformCredentials) {
+    if (!entry || !isSafeToken(entry.token)) {
+      continue;
+    }
+    const provider = typeof entry.provider === "string" ? entry.provider.toLowerCase() : "gitea";
+    let effectiveUrl = typeof entry.serverUrl === "string" ? entry.serverUrl.trim() : "";
+    if (!effectiveUrl) {
+      if (provider === "github") {
+        effectiveUrl = "https://github.com";
+      } else if (provider === "gitlab") {
+        effectiveUrl = "https://gitlab.com";
+      } else if (provider === "gitea") {
+        effectiveUrl = (fallbackGiteaUrl || "").trim();
+      }
+    }
+    if (!effectiveUrl || /[\\r\\n\\0]/.test(effectiveUrl)) {
+      continue;
+    }
+    let entryHost = "";
+    let entryProto = "";
+    try {
+      const parsed = new URL(effectiveUrl);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        entryHost = parsed.host.toLowerCase();
+        entryProto = parsed.protocol.slice(0, -1).toLowerCase();
+      }
+    } catch {
+      continue;
+    }
+    const hostMatches =
+      Boolean(entryHost) &&
+      (targetHost === entryHost ||
+        (provider === "github" && entryHost === "github.com" && targetHost.endsWith(".github.com")));
+    const protoMatches = !targetProto || !entryProto || targetProto === entryProto;
+    if (hostMatches && protoMatches) {
+      const username = resolveHttpUsername(provider, entry.username, entryHost);
+      process.stdout.write(\`username=\${username}\\npassword=\${entry.token}\\n\`);
+      process.exit(0);
+    }
+  }
+  process.exit(0);
+}
+
 if (
   (targetHost === "github.com" || targetHost.endsWith(".github.com")) &&
   (!targetProto || targetProto === "https") &&
@@ -174,13 +231,7 @@ if (isSafeToken(record.giteaToken)) {
   const protoMatches = !targetProto || !giteaProto || targetProto === giteaProto;
   if (giteaHost && targetHost === giteaHost && protoMatches) {
     const provider = typeof record.gitProvider === "string" ? record.gitProvider.toLowerCase() : "gitea";
-    const httpUser = isSafeUser(record.httpUsername) ? record.httpUsername.trim() : "";
-    let username = "token";
-    if (provider === "gitlab" || giteaHost.includes("gitlab")) {
-      username = httpUser || "oauth2";
-    } else if (provider === "generic") {
-      username = httpUser || "token";
-    }
+    const username = resolveHttpUsername(provider, record.httpUsername, giteaHost);
     process.stdout.write(\`username=\${username}\\npassword=\${record.giteaToken}\\n\`);
     process.exit(0);
   }
@@ -319,6 +370,69 @@ export class GitConfigurator {
     return inferServerHintFromRemoteUrl(originRes.stdout);
   }
 
+  async resolveRepoOriginHost(cwd: string): Promise<string | null> {
+    if (!cwd) return null;
+    const originRes = await this.runGit(cwd, ["config", "--get", "remote.origin.url"]);
+    if (!originRes.ok || !originRes.stdout) {
+      return null;
+    }
+    return this.extractHostnameFromRemoteUrl(originRes.stdout);
+  }
+
+  private extractHostnameFromRemoteUrl(remoteUrl: string): string | null {
+    const parsedHttp = parseGiteaEndpoint(remoteUrl);
+    if (parsedHttp) {
+      return parsedHttp.hostname;
+    }
+    const parsedSsh = parseSshOriginRemote(remoteUrl);
+    if (parsedSsh) {
+      return parsedSsh.host;
+    }
+    return null;
+  }
+
+  private resolveEntryEndpoint(entry: PlatformCredentialRecord): ParsedGiteaEndpoint | null {
+    if (entry.provider === "github") {
+      return parseGiteaEndpoint(entry.serverUrl || "https://github.com");
+    }
+    const effective = this.resolveEffectiveGiteaUrl(entry.serverUrl, entry.provider);
+    return parseGiteaEndpoint(effective);
+  }
+
+  resolveSshKeyForHost(
+    member: TeamMemberProfile,
+    secrets: MemberSecretRecord | null,
+    targetHostname: string | null,
+  ): string | null {
+    const platforms = resolveEffectivePlatformCredentials(secrets, member);
+    const normalizedTarget = targetHostname?.toLowerCase() ?? null;
+
+    if (normalizedTarget && platforms.length > 0) {
+      const hostMatches = platforms.filter((entry) => {
+        const parsed = this.resolveEntryEndpoint(entry);
+        return (
+          parsed !== null &&
+          (parsed.hostname === normalizedTarget ||
+            (entry.provider === "github" &&
+              parsed.hostname === "github.com" &&
+              normalizedTarget.endsWith(".github.com")))
+        );
+      });
+      if (hostMatches.length > 0) {
+        const matchedWithSsh = hostMatches.find((e) => Boolean(e.sshKeyPath));
+        return matchedWithSsh?.sshKeyPath ?? null;
+      }
+      // Unconfigured remote host: only apply a truly unscoped SSH key whose endpoint cannot be resolved to another host
+      const unscopedSsh = platforms.find(
+        (e) => this.resolveEntryEndpoint(e) === null && Boolean(e.sshKeyPath),
+      );
+      return unscopedSsh?.sshKeyPath ?? null;
+    }
+
+    const firstWithSsh = platforms.find((e) => Boolean(e.sshKeyPath));
+    return firstWithSsh?.sshKeyPath ?? secrets?.sshKeyPath ?? null;
+  }
+
   resolveEffectiveGiteaUrl(
     explicitGiteaUrl?: string | null,
     gitProvider: GitProviderKind = "gitea",
@@ -395,15 +509,37 @@ export class GitConfigurator {
     const teaShimDir = assertSubpathInsideDataDir(dataRoot, path.join(dataRoot, "shims", memberId));
     const teaShimBin = assertSubpathInsideDataDir(dataRoot, path.join(teaShimDir, "tea"));
 
-    const effectiveProvider: GitProviderKind =
-      secrets?.gitProvider ?? member.gitProvider ?? "gitea";
-    const effectiveGiteaUrl = this.resolveEffectiveGiteaUrl(secrets?.giteaUrl, effectiveProvider);
-    const parsedGitea = parseGiteaEndpoint(effectiveGiteaUrl);
+    const platforms = resolveEffectivePlatformCredentials(secrets, member);
+    const hasAnyToken =
+      platforms.some((entry) => Boolean(entry.token)) ||
+      Boolean(secrets?.giteaToken || secrets?.githubToken);
+
+    const giteaTokenEntries: Array<{
+      entry: PlatformCredentialRecord;
+      parsed: ParsedGiteaEndpoint;
+    }> = [];
+    for (const entry of platforms) {
+      if (entry.provider !== "gitea" || !entry.token) {
+        continue;
+      }
+      const parsed = this.resolveEntryEndpoint(entry);
+      if (parsed) {
+        giteaTokenEntries.push({ entry, parsed });
+      }
+    }
+
+    const fallbackGiteaUrl =
+      giteaTokenEntries[0]?.parsed.baseUrl ??
+      this.resolveEffectiveGiteaUrl(
+        secrets?.giteaUrl,
+        secrets?.gitProvider ?? member.gitProvider ?? "gitea",
+      ) ??
+      "";
     let activeCredScript: string | null = null;
     let activeTeaShimDir: string | null = null;
     let activeTeaConfigPath: string | null = null;
 
-    if (secrets?.giteaToken || secrets?.githubToken) {
+    if (hasAnyToken) {
       ensurePrivateDir(binDir);
       const helperMjsPath = assertSubpathInsideDataDir(
         dataRoot,
@@ -413,7 +549,7 @@ export class GitConfigurator {
 
       const scriptBody = [
         "#!/bin/sh",
-        `exec ${shellQuoteSingle(process.execPath)} ${shellQuoteSingle(helperMjsPath)} ${shellQuoteSingle(this.secretStore.secretsPath)} ${shellQuoteSingle(memberId)} ${shellQuoteSingle(parsedGitea?.baseUrl ?? "")} "\${1:-get}"`,
+        `exec ${shellQuoteSingle(process.execPath)} ${shellQuoteSingle(helperMjsPath)} ${shellQuoteSingle(this.secretStore.secretsPath)} ${shellQuoteSingle(memberId)} ${shellQuoteSingle(fallbackGiteaUrl)} "\${1:-get}"`,
         "",
       ].join("\n");
       writeFileAtomicSecure(credScriptPath, scriptBody, 0o700);
@@ -422,20 +558,22 @@ export class GitConfigurator {
       fs.rmSync(credScriptPath, { force: true });
     }
 
-    if (effectiveProvider === "gitea" && secrets?.giteaToken && parsedGitea) {
-      const sshHost = parsedGitea.hostname;
-      const teaUser = member.giteaUsername || member.gitUsername || memberId;
-      const yamlLines = [
-        "logins:",
-        `- name: ${JSON.stringify(memberId)}`,
-        `  url: ${JSON.stringify(parsedGitea.baseUrl)}`,
-        `  token: ${JSON.stringify(secrets.giteaToken)}`,
-        "  default: true",
-        ...(sshHost ? [`  ssh_host: ${JSON.stringify(sshHost)}`] : []),
-        `  user: ${JSON.stringify(teaUser)}`,
-        "",
-      ].join("\n");
-      writeFileAtomicSecure(teaConfigPath, yamlLines, 0o600);
+    if (giteaTokenEntries.length > 0) {
+      const yamlLines: string[] = ["logins:"];
+      giteaTokenEntries.forEach(({ entry, parsed }, idx) => {
+        const loginName = idx === 0 ? memberId : `${memberId}-${entry.id}`;
+        const teaUser = entry.username || member.giteaUsername || member.gitUsername || memberId;
+        yamlLines.push(
+          `- name: ${JSON.stringify(loginName)}`,
+          `  url: ${JSON.stringify(parsed.baseUrl)}`,
+          `  token: ${JSON.stringify(entry.token)}`,
+          `  default: ${idx === 0 ? "true" : "false"}`,
+          ...(parsed.hostname ? [`  ssh_host: ${JSON.stringify(parsed.hostname)}`] : []),
+          `  user: ${JSON.stringify(teaUser)}`,
+        );
+      });
+      yamlLines.push("");
+      writeFileAtomicSecure(teaConfigPath, yamlLines.join("\n"), 0o600);
       activeTeaConfigPath = teaConfigPath;
 
       ensurePrivateDir(teaShimDir);
@@ -604,9 +742,15 @@ export class GitConfigurator {
     const emailRes = await this.runGit(cwd, ["config", "--worktree", "user.email", member.email]);
     if (!emailRes.ok) return failResult();
 
-    // Configure or clear SSH key command
-    if (secrets?.sshKeyPath) {
-      const sshCommand = buildSshCommand(secrets.sshKeyPath);
+    const originRes = await this.runGit(cwd, ["config", "--get", "remote.origin.url"]);
+    const originUrl = originRes.ok && originRes.stdout ? originRes.stdout : null;
+    const originHostname = originUrl ? this.extractHostnameFromRemoteUrl(originUrl) : null;
+    const platforms = resolveEffectivePlatformCredentials(secrets, member);
+
+    // Configure or clear SSH key command matched to the repo's remote host
+    const matchedSshKeyPath = this.resolveSshKeyForHost(member, secrets, originHostname);
+    if (matchedSshKeyPath) {
+      const sshCommand = buildSshCommand(matchedSshKeyPath);
       const sshRes = await this.runGit(cwd, [
         "config",
         "--worktree",
@@ -629,24 +773,24 @@ export class GitConfigurator {
       return failResult();
     }
 
-    // Configure HTTPS credential helper (with leading empty string to override global gh/tea/keychain helpers)
-    const effectiveProvider: GitProviderKind =
-      secrets?.gitProvider ?? member.gitProvider ?? "gitea";
-    const effectiveGiteaUrl = this.resolveEffectiveGiteaUrl(secrets?.giteaUrl, effectiveProvider);
-    const parsedGitea = parseGiteaEndpoint(effectiveGiteaUrl);
-
+    // Configure host-scoped HTTPS credential helpers ONLY for origins configured on this member.
+    // Never write a wildcard `credential.helper=""`, which would wipe global/gh/osxkeychain helpers for other hosts.
     if (shims.credentialScriptPath) {
       const helperValue = /\s/.test(shims.credentialScriptPath)
         ? `!${shellQuoteSingle(shims.credentialScriptPath)}`
         : shims.credentialScriptPath;
-      const helperKeys = ["credential.helper"];
-      if (secrets?.githubToken) {
-        helperKeys.push("credential.https://github.com.helper");
-      }
-      if (secrets?.giteaToken && parsedGitea) {
-        helperKeys.push(`credential.${parsedGitea.origin}.helper`);
-        if (parsedGitea.baseUrl !== parsedGitea.origin) {
-          helperKeys.push(`credential.${parsedGitea.baseUrl}.helper`);
+      const helperKeys = new Set<string>();
+      for (const entry of platforms) {
+        if (!entry.token) {
+          continue;
+        }
+        const parsed = this.resolveEntryEndpoint(entry);
+        if (!parsed) {
+          continue;
+        }
+        helperKeys.add(`credential.${parsed.origin}.helper`);
+        if (parsed.baseUrl !== parsed.origin) {
+          helperKeys.add(`credential.${parsed.baseUrl}.helper`);
         }
       }
       for (const key of helperKeys) {
@@ -658,45 +802,49 @@ export class GitConfigurator {
       }
     }
 
-    // Reset previous pushInsteadOf rules, then apply ONLY when explicit Forge host matches
+    // Reset previous pushInsteadOf rules, then apply ONLY when explicit Forge host matches an HTTPS-only credential
     if (!(await this.clearWorktreePushInsteadOf(cwd))) {
       return failResult();
     }
 
-    if (!secrets?.sshKeyPath && (secrets?.giteaToken || secrets?.githubToken)) {
-      const originRes = await this.runGit(cwd, ["config", "--get", "remote.origin.url"]);
-      const sshRemote =
-        originRes.ok && originRes.stdout ? parseSshOriginRemote(originRes.stdout) : null;
-      if (sshRemote) {
-        let httpsBase: string | null = null;
-        if (sshRemote.host === "github.com" && secrets.githubToken) {
-          httpsBase = "https://github.com/";
-        } else if (secrets.giteaToken && parsedGitea && sshRemote.host === parsedGitea.hostname) {
-          httpsBase = `${parsedGitea.baseUrl}/`;
+    const sshRemote = originUrl ? parseSshOriginRemote(originUrl) : null;
+    if (sshRemote && !matchedSshKeyPath) {
+      let httpsBase: string | null = null;
+      for (const entry of platforms) {
+        if (!entry.token || entry.sshKeyPath) {
+          continue;
         }
+        const parsed = this.resolveEntryEndpoint(entry);
+        if (!parsed) {
+          continue;
+        }
+        if (parsed.hostname === sshRemote.host) {
+          httpsBase = `${parsed.baseUrl}/`;
+          break;
+        }
+      }
 
-        if (httpsBase) {
-          const configKey = `url.${httpsBase}.pushInsteadOf`;
-          const rScp = await this.runGit(cwd, [
-            "config",
-            "--worktree",
-            "--replace-all",
-            configKey,
-            `${sshRemote.user}@${sshRemote.host}:`,
-          ]);
-          const sshPrefix = sshRemote.port
-            ? `ssh://${sshRemote.user}@${sshRemote.host}:${sshRemote.port}/`
-            : `ssh://${sshRemote.user}@${sshRemote.host}/`;
-          const rUrl = await this.runGit(cwd, [
-            "config",
-            "--worktree",
-            "--add",
-            configKey,
-            sshPrefix,
-          ]);
-          if (!rScp.ok || !rUrl.ok) {
-            return failResult();
-          }
+      if (httpsBase) {
+        const configKey = `url.${httpsBase}.pushInsteadOf`;
+        const rScp = await this.runGit(cwd, [
+          "config",
+          "--worktree",
+          "--replace-all",
+          configKey,
+          `${sshRemote.user}@${sshRemote.host}:`,
+        ]);
+        const sshPrefix = sshRemote.port
+          ? `ssh://${sshRemote.user}@${sshRemote.host}:${sshRemote.port}/`
+          : `ssh://${sshRemote.user}@${sshRemote.host}/`;
+        const rUrl = await this.runGit(cwd, [
+          "config",
+          "--worktree",
+          "--add",
+          configKey,
+          sshPrefix,
+        ]);
+        if (!rScp.ok || !rUrl.ok) {
+          return failResult();
         }
       }
     }

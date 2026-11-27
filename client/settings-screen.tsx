@@ -32,6 +32,7 @@ import {
   type GitProviderKind,
   type MemberCredentialsInput,
   type MemberCredentialStatus,
+  type PlatformCredentialInput,
   type RosterMemberStatus,
   type TeamCollabPolicies,
   type TeamCollabSettings,
@@ -50,34 +51,40 @@ import { notifyRosterUpdated, useRosterRefreshVersion } from "./workspace-store.
 
 const NONE_DEVICE_MEMBER = "__none__" as const;
 const PRESET_RETENTION_DAYS: readonly number[] = [30, 90, 180, 365];
-const AUTH_MODE_ROWS: readonly (readonly [RemoteAuthMode, RemoteAuthMode])[] = [
-  ["author-only", "ssh"],
-  ["https", "both"],
-];
 const GIT_PROVIDER_ROWS: readonly (readonly [GitProviderKind, GitProviderKind])[] = [
   ["gitea", "gitlab"],
   ["github", "generic"],
 ];
+const PROVIDER_ADD_ORDER: readonly GitProviderKind[] = ["gitea", "github", "gitlab", "generic"];
 
 type OptionalErrorText = string | null;
 type OptionalSyncKey = string | null;
-type RemoteAuthMode = "author-only" | "ssh" | "https" | "both";
+
+interface PlatformCredentialDraft {
+  localKey: string;
+  id?: string;
+  provider: GitProviderKind;
+  serverUrl: string;
+  username: string;
+  token: string;
+  sshKeyPath: string;
+  clearToken: boolean;
+  clearSshKey: boolean;
+  hasStoredToken: boolean;
+  storedTokenPreview: string | null;
+  hasStoredSshKey: boolean;
+  storedSshKeyPreview: string | null;
+  useDiscoveredLogin: string | null;
+  discoveredChipKey: string | null;
+  discoveredTokenPreview: string | null;
+}
 
 interface MemberFormState {
   id: string;
   name: string;
   email: string;
   enabled: boolean;
-  authMode: RemoteAuthMode;
-  gitProvider: GitProviderKind;
-  httpServerUrl: string;
-  gitUsername: string;
-  httpToken: string;
-  sshKeyPath: string;
-  clearHttpToken: boolean;
-  clearSshKey: boolean;
-  useDiscoveredTeaLogin: string | null;
-  selectedDiscoveredKey: string | null;
+  platformCredentials: PlatformCredentialDraft[];
 }
 
 const EMPTY_MEMBER_FORM: MemberFormState = {
@@ -85,17 +92,15 @@ const EMPTY_MEMBER_FORM: MemberFormState = {
   name: "",
   email: "",
   enabled: true,
-  authMode: "author-only",
-  gitProvider: "gitea",
-  httpServerUrl: "",
-  gitUsername: "",
-  httpToken: "",
-  sshKeyPath: "",
-  clearHttpToken: false,
-  clearSshKey: false,
-  useDiscoveredTeaLogin: null,
-  selectedDiscoveredKey: null,
+  platformCredentials: [],
 };
+
+let nextDraftKeySeq = 1;
+function allocateDraftKey(): string {
+  const key = `draft-${nextDraftKeySeq}`;
+  nextDraftKeySeq += 1;
+  return key;
+}
 
 interface BadgeDescriptor {
   key: string;
@@ -137,19 +142,6 @@ function getProviderBadgeName(provider: GitProviderKind): string {
   }
 }
 
-function resolveAuthModeFromFlags(hasToken: boolean, hasSshKey: boolean): RemoteAuthMode {
-  if (hasToken && hasSshKey) {
-    return "both";
-  }
-  if (hasToken) {
-    return "https";
-  }
-  if (hasSshKey) {
-    return "ssh";
-  }
-  return "author-only";
-}
-
 function normalizeSshKeyPathForMatch(rawPath: string | null | undefined): string {
   if (!rawPath) return "";
   const trimmed = rawPath.trim().replace(/\\/g, "/");
@@ -159,6 +151,23 @@ function normalizeSshKeyPathForMatch(rawPath: string | null | undefined): string
     return `~${trimmed.slice(sshMarkerIdx)}`;
   }
   return trimmed;
+}
+
+function normalizeServerUrlForCompare(
+  provider: GitProviderKind,
+  rawUrl: string | null | undefined,
+): string {
+  const trimmed = (rawUrl ?? "").trim().replace(/\/+$/, "").toLowerCase();
+  if (trimmed) {
+    return trimmed;
+  }
+  if (provider === "github") {
+    return "https://github.com";
+  }
+  if (provider === "gitlab") {
+    return "https://gitlab.com";
+  }
+  return "";
 }
 
 export type TeamCollabSettingsScreenProps = PluginSurfaceProps & {
@@ -223,23 +232,6 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     [t],
   );
 
-  const getAuthModeMeta = useCallback(
-    (mode: RemoteAuthMode): { label: string; icon: string } => {
-      switch (mode) {
-        case "author-only":
-          return { label: t("settings.authModeAuthorOnly"), icon: "UserCheck" };
-        case "ssh":
-          return { label: t("settings.authModeSsh"), icon: "KeyRound" };
-        case "https":
-          return { label: t("settings.authModeHttps"), icon: "KeyRound" };
-        case "both":
-        default:
-          return { label: t("settings.authModeBoth"), icon: "Check" };
-      }
-    },
-    [t],
-  );
-
   const formatTokenBadgeLabel = useCallback(
     (provider: GitProviderKind, preview: string | null): string => {
       const providerName = getProviderBadgeName(provider);
@@ -262,6 +254,44 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
       memberProvider: GitProviderKind | undefined,
     ): BadgeDescriptor[] => {
       const badges: BadgeDescriptor[] = [];
+
+      if (credentials.platformCredentials && credentials.platformCredentials.length > 0) {
+        for (const entry of credentials.platformCredentials) {
+          const providerName = getProviderBadgeName(entry.provider);
+          const host = entry.provider === "github" ? null : formatHostDomain(entry.serverUrl);
+          const parts: string[] = [providerName];
+          if (entry.username) {
+            parts.push(entry.username);
+          }
+          if (host && host !== entry.username) {
+            parts.push(host);
+          }
+          const prefix = parts.join(" · ");
+          if (entry.hasToken) {
+            badges.push({
+              key: `cred-token-${entry.id}`,
+              icon: "KeyRound",
+              label: entry.tokenPreview ? `${prefix} · ${entry.tokenPreview}` : `${prefix} ✓`,
+              tone: "success",
+              mono: true,
+            });
+          }
+          if (entry.hasSshKey) {
+            badges.push({
+              key: `cred-ssh-${entry.id}`,
+              icon: "KeyRound",
+              label: entry.sshKeyPathPreview
+                ? `${prefix} · ${entry.sshKeyPathPreview}`
+                : t("settings.badgeSshReady"),
+              tone: "success",
+              mono: true,
+            });
+          }
+        }
+        if (badges.length > 0) {
+          return badges;
+        }
+      }
 
       if (credentials.hasGiteaToken && credentials.hasGithubToken) {
         let primaryProvider: GitProviderKind = "gitea";
@@ -381,6 +411,12 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
 
   const buildMemberPlatformMetaBadges = useCallback(
     (member: RosterMemberStatus): BadgeDescriptor[] => {
+      if (
+        member.credentials.platformCredentials &&
+        member.credentials.platformCredentials.length > 0
+      ) {
+        return [];
+      }
       const badges: BadgeDescriptor[] = [];
       const provider: GitProviderKind =
         member.gitProvider ?? member.credentials.gitProvider ?? "gitea";
@@ -567,80 +603,50 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   );
 
   const handleOpenAddModal = useCallback(() => {
-    const hintProvider: GitProviderKind = detectedServerHint?.gitProvider ?? "gitea";
-    let hintServerUrl = "";
-    if (detectedServerHint?.serverUrl && hintProvider !== "github") {
-      hintServerUrl = detectedServerHint.serverUrl;
-    }
     setEditingMember(null);
     setForm({
       ...EMPTY_MEMBER_FORM,
-      gitProvider: hintProvider,
-      httpServerUrl: hintServerUrl,
+      platformCredentials: [],
     });
     setFormError(null);
     setModalOpen(true);
-  }, [detectedServerHint]);
+  }, []);
 
-  const handleOpenEditModal = useCallback(
-    (member: RosterMemberStatus) => {
-      const hasHttp = Boolean(
-        member.credentials.hasHttpToken ||
-        member.credentials.hasGiteaToken ||
-        member.credentials.hasGithubToken,
-      );
-      const hasSsh = Boolean(member.credentials.hasSshKey);
-      const initialAuthMode = resolveAuthModeFromFlags(hasHttp, hasSsh);
+  const handleOpenEditModal = useCallback((member: RosterMemberStatus) => {
+    const existingPlatforms = member.credentials.platformCredentials ?? [];
+    const drafts: PlatformCredentialDraft[] = existingPlatforms.map((entry) => ({
+      localKey: allocateDraftKey(),
+      id: entry.id,
+      provider: entry.provider,
+      serverUrl:
+        entry.provider === "github" || entry.serverUrl === "https://github.com"
+          ? ""
+          : entry.serverUrl,
+      username: entry.username ?? "",
+      token: "",
+      sshKeyPath: "",
+      clearToken: false,
+      clearSshKey: false,
+      hasStoredToken: entry.hasToken,
+      storedTokenPreview: entry.tokenPreview,
+      hasStoredSshKey: entry.hasSshKey,
+      storedSshKeyPreview: entry.sshKeyPathPreview,
+      useDiscoveredLogin: null,
+      discoveredChipKey: null,
+      discoveredTokenPreview: null,
+    }));
 
-      let initialProvider: GitProviderKind =
-        member.gitProvider ??
-        member.credentials.gitProvider ??
-        detectedServerHint?.gitProvider ??
-        "gitea";
-      if (member.credentials.hasGithubToken && !member.credentials.hasGiteaToken) {
-        initialProvider = "github";
-      }
-
-      let initialServerUrl =
-        member.credentials.httpServerUrl ??
-        member.credentials.giteaUrl ??
-        detectedServerHint?.serverUrl ??
-        "";
-      if (initialProvider === "github" || initialServerUrl === "https://github.com") {
-        initialServerUrl = "";
-      }
-
-      let initialUsername = member.gitUsername ?? "";
-      if (!initialUsername) {
-        if (initialProvider === "github") {
-          initialUsername = member.githubUsername ?? member.giteaUsername ?? "";
-        } else {
-          initialUsername = member.giteaUsername ?? member.githubUsername ?? "";
-        }
-      }
-
-      setEditingMember(member);
-      setForm({
-        id: member.id,
-        name: member.name,
-        email: member.email,
-        enabled: member.enabled !== false,
-        authMode: initialAuthMode,
-        gitProvider: initialProvider,
-        httpServerUrl: initialServerUrl,
-        gitUsername: initialUsername,
-        httpToken: "",
-        sshKeyPath: "",
-        clearHttpToken: false,
-        clearSshKey: false,
-        useDiscoveredTeaLogin: null,
-        selectedDiscoveredKey: null,
-      });
-      setFormError(null);
-      setModalOpen(true);
-    },
-    [detectedServerHint],
-  );
+    setEditingMember(member);
+    setForm({
+      id: member.id,
+      name: member.name,
+      email: member.email,
+      enabled: member.enabled !== false,
+      platformCredentials: drafts,
+    });
+    setFormError(null);
+    setModalOpen(true);
+  }, []);
 
   const handleSyncAllHostAccounts = useCallback(async () => {
     if (syncingHostKey !== null) return;
@@ -673,10 +679,11 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   const handleSyncSingleHostAccount = useCallback(
     async (acc: DiscoveredHostAccount, overwriteExistingCredentials: boolean) => {
       if (syncingHostKey !== null) return;
-      setSyncingHostKey(acc.loginName);
+      const syncKey = `${acc.source}:${acc.loginName}`;
+      setSyncingHostKey(syncKey);
       try {
         const res = await syncHostAccounts({
-          loginNames: [acc.loginName],
+          loginNames: [syncKey],
           overwriteExistingCredentials,
         });
         setMembers(res.members);
@@ -706,99 +713,185 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     (acc: DiscoveredHostAccount) => {
       const chipKey = `${acc.source}:${acc.loginName}`;
       setForm((prev) => {
-        const canBindHostToken = acc.source !== "git-global" && acc.hasToken;
-        if (prev.selectedDiscoveredKey === chipKey) {
+        // Fill author profile fields only when creating a new member and fields are empty
+        const nextId = !editingMember && !prev.id.trim() ? acc.suggestedId : prev.id;
+        const nextName = !editingMember && !prev.name.trim() ? acc.suggestedName : prev.name;
+        const nextEmail = !editingMember && !prev.email.trim() ? acc.suggestedEmail : prev.email;
+
+        if (acc.source === "git-global") {
           return {
             ...prev,
-            useDiscoveredTeaLogin: null,
-            selectedDiscoveredKey: null,
+            id: nextId,
+            name: nextName,
+            email: nextEmail,
           };
         }
-        const nextMode = resolveAuthModeFromFlags(acc.hasToken, acc.hasSshKey);
+
         const nextProvider: GitProviderKind = acc.gitProvider ?? "gitea";
-        let nextServerUrl = acc.giteaUrl ?? "";
-        if (nextProvider === "github" || nextServerUrl === "https://github.com") {
-          nextServerUrl = "";
+        const rawServerUrl =
+          nextProvider === "github" || acc.giteaUrl === "https://github.com"
+            ? ""
+            : (acc.giteaUrl ?? "");
+        const normalizedTarget = normalizeServerUrlForCompare(nextProvider, rawServerUrl);
+        const accLowerUser = acc.giteaUsername?.trim().toLowerCase() ?? null;
+
+        const existingMatchedIdx = prev.platformCredentials.findIndex((entry) => {
+          if (entry.discoveredChipKey === chipKey) {
+            return true;
+          }
+          if (
+            entry.provider !== nextProvider ||
+            !normalizedTarget ||
+            normalizeServerUrlForCompare(entry.provider, entry.serverUrl) !== normalizedTarget
+          ) {
+            return false;
+          }
+          const entryLowerUser = entry.username.trim().toLowerCase();
+          if (accLowerUser && entryLowerUser) {
+            return entryLowerUser === accLowerUser;
+          }
+          return true;
+        });
+        if (existingMatchedIdx >= 0) {
+          return {
+            ...prev,
+            id: nextId,
+            name: nextName,
+            email: nextEmail,
+            platformCredentials: prev.platformCredentials.filter(
+              (_, idx) => idx !== existingMatchedIdx,
+            ),
+          };
         }
+
         const rawSshPreview = acc.sshKeyPathPreview?.trim() ?? "";
         const isFullSshPath =
           !rawSshPreview.startsWith("…/") &&
           (rawSshPreview.startsWith("~/") || rawSshPreview.startsWith("/"));
-        let nextSshKeyPath = "";
-        if (acc.hasSshKey && !canBindHostToken && isFullSshPath) {
-          nextSshKeyPath = rawSshPreview;
+        const canBindHostToken = acc.hasToken || acc.hasSshKey;
+
+        // If an entry already exists for the same (provider, serverUrl) with another username, update it in place; otherwise append
+        const matchIdx = prev.platformCredentials.findIndex(
+          (entry) =>
+            entry.provider === nextProvider &&
+            normalizeServerUrlForCompare(entry.provider, entry.serverUrl) === normalizedTarget,
+        );
+
+        const nextDrafts = [...prev.platformCredentials];
+        if (matchIdx >= 0) {
+          const target = nextDrafts[matchIdx];
+          nextDrafts[matchIdx] = {
+            ...target,
+            username: acc.giteaUsername ?? target.username,
+            token: "",
+            clearToken: false,
+            clearSshKey: acc.hasSshKey ? false : target.clearSshKey,
+            sshKeyPath:
+              acc.hasSshKey && !canBindHostToken && isFullSshPath
+                ? rawSshPreview
+                : target.sshKeyPath,
+            useDiscoveredLogin: canBindHostToken ? chipKey : null,
+            discoveredChipKey: chipKey,
+            discoveredTokenPreview: acc.tokenPreview,
+          };
+        } else {
+          nextDrafts.push({
+            localKey: allocateDraftKey(),
+            provider: nextProvider,
+            serverUrl: rawServerUrl,
+            username: acc.giteaUsername ?? "",
+            token: "",
+            sshKeyPath: acc.hasSshKey && !canBindHostToken && isFullSshPath ? rawSshPreview : "",
+            clearToken: false,
+            clearSshKey: false,
+            hasStoredToken: false,
+            storedTokenPreview: null,
+            hasStoredSshKey: false,
+            storedSshKeyPreview: null,
+            useDiscoveredLogin: canBindHostToken ? chipKey : null,
+            discoveredChipKey: chipKey,
+            discoveredTokenPreview: acc.tokenPreview,
+          });
         }
+
         return {
           ...prev,
-          id: editingMember ? prev.id : acc.suggestedId,
-          name: acc.suggestedName,
-          email: acc.suggestedEmail,
-          authMode: nextMode,
-          gitProvider: nextProvider,
-          gitUsername: acc.giteaUsername ?? "",
-          httpServerUrl: nextServerUrl,
-          sshKeyPath: nextSshKeyPath,
-          useDiscoveredTeaLogin: canBindHostToken ? acc.loginName : null,
-          selectedDiscoveredKey: chipKey,
-          clearHttpToken: false,
-          clearSshKey: acc.hasSshKey ? false : prev.clearSshKey,
+          id: nextId,
+          name: nextName,
+          email: nextEmail,
+          platformCredentials: nextDrafts,
         };
       });
     },
     [editingMember],
   );
 
-  const handleSelectGitProvider = useCallback(
-    (nextProvider: GitProviderKind) => {
-      setForm((prev) => {
-        let nextUrl = prev.httpServerUrl;
-        if (nextProvider === "github") {
-          nextUrl = "";
-        } else if (
-          (!nextUrl || nextUrl === "https://github.com") &&
-          detectedServerHint &&
-          detectedServerHint.gitProvider === nextProvider
-        ) {
-          nextUrl = detectedServerHint.serverUrl;
-        } else if (nextUrl === "https://github.com") {
-          nextUrl = "";
-        }
-        return {
-          ...prev,
-          gitProvider: nextProvider,
-          httpServerUrl: nextUrl,
-          clearHttpToken: false,
-        };
-      });
+  const handleAddCredentialDraft = useCallback(() => {
+    setForm((prev) => {
+      const usedProviders = new Set(prev.platformCredentials.map((c) => c.provider));
+      const nextProvider: GitProviderKind =
+        PROVIDER_ADD_ORDER.find((p) => !usedProviders.has(p)) ??
+        detectedServerHint?.gitProvider ??
+        "gitea";
+      let defaultUrl = "";
+      if (
+        nextProvider !== "github" &&
+        detectedServerHint?.serverUrl &&
+        detectedServerHint.gitProvider === nextProvider
+      ) {
+        defaultUrl = detectedServerHint.serverUrl;
+      }
+      return {
+        ...prev,
+        platformCredentials: [
+          ...prev.platformCredentials,
+          {
+            localKey: allocateDraftKey(),
+            provider: nextProvider,
+            serverUrl: defaultUrl,
+            username: "",
+            token: "",
+            sshKeyPath: "",
+            clearToken: false,
+            clearSshKey: false,
+            hasStoredToken: false,
+            storedTokenPreview: null,
+            hasStoredSshKey: false,
+            storedSshKeyPreview: null,
+            useDiscoveredLogin: null,
+            discoveredChipKey: null,
+            discoveredTokenPreview: null,
+          },
+        ],
+      };
+    });
+  }, [detectedServerHint]);
+
+  const handleRemoveCredentialDraft = useCallback((localKey: string) => {
+    setForm((prev) => ({
+      ...prev,
+      platformCredentials: prev.platformCredentials.filter((c) => c.localKey !== localKey),
+    }));
+  }, []);
+
+  const handleUpdateCredentialDraft = useCallback(
+    (localKey: string, updater: (draft: PlatformCredentialDraft) => PlatformCredentialDraft) => {
+      setForm((prev) => ({
+        ...prev,
+        platformCredentials: prev.platformCredentials.map((c) =>
+          c.localKey === localKey ? updater(c) : c,
+        ),
+      }));
     },
-    [detectedServerHint],
+    [],
   );
 
-  const selectedDiscoveredAccount = useMemo(
-    () =>
-      form.selectedDiscoveredKey
-        ? (discoveredAccounts.find(
-            (a) => `${a.source}:${a.loginName}` === form.selectedDiscoveredKey,
-          ) ?? null)
-        : null,
-    [discoveredAccounts, form.selectedDiscoveredKey],
-  );
-
-  const editingMemberHasStoredHttpToken =
-    form.gitProvider === "github"
-      ? Boolean(editingMember?.credentials.hasGithubToken)
-      : Boolean(editingMember?.credentials.hasGiteaToken);
-  const editingMemberStoredTokenPreview =
-    form.gitProvider === "github"
-      ? (editingMember?.credentials.githubTokenPreview ?? null)
-      : (editingMember?.credentials.giteaTokenPreview ?? null);
-  const editingMemberHasAnyStoredHttpToken = Boolean(
+  const editingMemberHasAnyRemoteCreds = Boolean(
+    editingMember?.credentials.platformCredentials?.length ||
     editingMember?.credentials.hasHttpToken ||
     editingMember?.credentials.hasGiteaToken ||
-    editingMember?.credentials.hasGithubToken,
-  );
-  const editingMemberHasAnyRemoteCreds = Boolean(
-    editingMemberHasAnyStoredHttpToken || editingMember?.credentials.hasSshKey,
+    editingMember?.credentials.hasGithubToken ||
+    editingMember?.credentials.hasSshKey,
   );
 
   const handleSaveMember = useCallback(async () => {
@@ -824,107 +917,77 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
       return;
     }
 
-    const includesHttps = form.authMode === "https" || form.authMode === "both";
-    const includesSsh = form.authMode === "ssh" || form.authMode === "both";
-    const trimmedServerUrl = form.httpServerUrl.trim();
-
-    if (includesHttps && form.gitProvider !== "github" && trimmedServerUrl) {
-      let validUrl = false;
-      try {
-        const parsed = new URL(trimmedServerUrl);
-        validUrl =
-          (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname);
-      } catch {
-        validUrl = false;
+    const platformInputs: PlatformCredentialInput[] = [];
+    for (const draft of form.platformCredentials) {
+      const trimmedServerUrl = draft.serverUrl.trim();
+      if (draft.provider !== "github" && trimmedServerUrl) {
+        let validUrl = false;
+        try {
+          const parsed = new URL(trimmedServerUrl);
+          validUrl =
+            (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+            Boolean(parsed.hostname);
+        } catch {
+          validUrl = false;
+        }
+        if (!validUrl) {
+          setFormError(t("settings.validationServerUrlInvalid"));
+          return;
+        }
       }
-      if (!validUrl) {
-        setFormError(t("settings.validationServerUrlInvalid"));
+
+      const willHaveToken =
+        !draft.clearToken &&
+        Boolean(draft.token.trim() || draft.useDiscoveredLogin || draft.hasStoredToken);
+      const willHaveSsh =
+        !draft.clearSshKey &&
+        Boolean(draft.sshKeyPath.trim() || draft.useDiscoveredLogin || draft.hasStoredSshKey);
+      if (!willHaveToken && !willHaveSsh) {
+        setFormError(t("settings.validationCredentialEmpty"));
         return;
       }
-    }
 
-    const credentials: MemberCredentialsInput = {};
-
-    if (form.authMode === "author-only") {
-      credentials.httpToken = null;
-      credentials.giteaToken = null;
-      credentials.githubToken = null;
-      credentials.httpServerUrl = null;
-      credentials.giteaUrl = null;
-      credentials.sshKeyPath = null;
-    } else {
-      if (includesHttps) {
-        credentials.gitProvider = form.gitProvider;
-        if (form.gitProvider === "github") {
-          credentials.httpServerUrl = "https://github.com";
-          if (editingMember?.credentials.giteaUrl) {
-            credentials.giteaUrl = null;
-          }
-          if (editingMember?.credentials.hasGiteaToken) {
-            credentials.giteaToken = null;
-          }
-        } else {
-          if (trimmedServerUrl) {
-            credentials.httpServerUrl = trimmedServerUrl;
-            credentials.giteaUrl = trimmedServerUrl;
-          } else if (
-            editingMember?.credentials.giteaUrl ||
-            editingMember?.credentials.httpServerUrl
-          ) {
-            credentials.httpServerUrl = null;
-            credentials.giteaUrl = null;
-          }
-          if (editingMember?.credentials.hasGithubToken) {
-            credentials.githubToken = null;
-          }
-        }
-
-        if (form.clearHttpToken) {
-          credentials.httpToken = null;
-          credentials.giteaToken = null;
-          credentials.githubToken = null;
-        } else if (form.httpToken.trim()) {
-          credentials.httpToken = form.httpToken.trim();
-        } else if (form.useDiscoveredTeaLogin) {
-          credentials.useDiscoveredTeaLogin = form.useDiscoveredTeaLogin;
-        }
-      } else {
-        // SSH-only mode: clear any previously stored HTTP tokens
-        if (
-          editingMemberHasAnyStoredHttpToken ||
-          editingMember?.credentials.giteaUrl ||
-          editingMember?.credentials.httpServerUrl
-        ) {
-          credentials.httpToken = null;
-          credentials.giteaToken = null;
-          credentials.githubToken = null;
-          credentials.httpServerUrl = null;
-          credentials.giteaUrl = null;
-        }
+      let tokenValue: string | null | undefined;
+      if (draft.clearToken) {
+        tokenValue = null;
+      } else if (draft.token.trim()) {
+        tokenValue = draft.token.trim();
       }
 
-      if (includesSsh) {
-        if (form.clearSshKey) {
-          credentials.sshKeyPath = null;
-        } else if (form.sshKeyPath.trim()) {
-          credentials.sshKeyPath = form.sshKeyPath.trim();
-        }
-      } else {
-        // HTTPS-only mode: ensure no SSH key remains or gets attached from CLI login
-        credentials.sshKeyPath = null;
+      let sshValue: string | null | undefined;
+      if (draft.clearSshKey) {
+        sshValue = null;
+      } else if (draft.sshKeyPath.trim()) {
+        sshValue = draft.sshKeyPath.trim();
       }
+
+      let resolvedUrl: string | null | undefined;
+      if (draft.provider === "github") {
+        resolvedUrl = "https://github.com";
+      } else if (trimmedServerUrl) {
+        resolvedUrl = trimmedServerUrl;
+      } else {
+        resolvedUrl = null;
+      }
+
+      platformInputs.push({
+        ...(draft.id ? { id: draft.id } : {}),
+        provider: draft.provider,
+        serverUrl: resolvedUrl,
+        username: draft.username.trim() || null,
+        ...(tokenValue !== undefined ? { token: tokenValue } : {}),
+        ...(sshValue !== undefined ? { sshKeyPath: sshValue } : {}),
+        ...(draft.useDiscoveredLogin ? { useDiscoveredLogin: draft.useDiscoveredLogin } : {}),
+      });
     }
 
-    const trimmedGitUsername = form.gitUsername.trim();
-    let giteaUsername: string | undefined;
-    let githubUsername: string | undefined;
-    if (trimmedGitUsername) {
-      if (form.gitProvider === "github") {
-        githubUsername = trimmedGitUsername;
-      } else {
-        giteaUsername = trimmedGitUsername;
-      }
-    }
+    const credentials: MemberCredentialsInput = {
+      platformCredentials: platformInputs,
+    };
+
+    const firstNonGithub = form.platformCredentials.find((c) => c.provider !== "github");
+    const firstGithub = form.platformCredentials.find((c) => c.provider === "github");
+    const primaryDraft = firstNonGithub ?? firstGithub;
 
     setSavingMember(true);
     setFormError(null);
@@ -934,10 +997,10 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
           id: trimmedId,
           name: trimmedName,
           email: trimmedEmail,
-          gitProvider: form.gitProvider,
-          gitUsername: trimmedGitUsername || undefined,
-          giteaUsername,
-          githubUsername,
+          gitProvider: primaryDraft?.provider,
+          gitUsername: primaryDraft?.username.trim() || undefined,
+          giteaUsername: firstNonGithub?.username.trim() || undefined,
+          githubUsername: firstGithub?.username.trim() || undefined,
           enabled: form.enabled,
         },
         credentials,
@@ -961,7 +1024,6 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   }, [
     defaultMemberId,
     editingMember,
-    editingMemberHasAnyStoredHttpToken,
     form,
     savingMember,
     setDefaultMemberId,
@@ -1002,8 +1064,6 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
 
   const mono = monoFontFamily(layout.platform);
   const policiesEditable = settings.status === "ready" && !settings.saving;
-  const showHttpsFields = form.authMode === "https" || form.authMode === "both";
-  const showSshFields = form.authMode === "ssh" || form.authMode === "both";
 
   if (settings.status === "loading" && loadingRoster) {
     return (
@@ -1013,26 +1073,6 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         </Text>
       </View>
     );
-  }
-
-  let storedTokenPlaceholder = t("settings.secretNewPlaceholder");
-  if (form.useDiscoveredTeaLogin) {
-    storedTokenPlaceholder = t("settings.modalTeaBindNotice", {
-      loginName: form.useDiscoveredTeaLogin,
-      preview: selectedDiscoveredAccount?.tokenPreview ?? t("settings.credUnset"),
-    });
-  } else if (editingMemberStoredTokenPreview) {
-    storedTokenPlaceholder = t("settings.secretKeepPlaceholder", {
-      preview: editingMemberStoredTokenPreview,
-    });
-  }
-
-  let newTokenPlaceholder = t("settings.secretNewPlaceholder");
-  if (form.useDiscoveredTeaLogin) {
-    newTokenPlaceholder = t("settings.modalTeaBindNotice", {
-      loginName: form.useDiscoveredTeaLogin,
-      preview: selectedDiscoveredAccount?.tokenPreview ?? t("settings.credUnset"),
-    });
   }
 
   return (
@@ -1133,7 +1173,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                 {t("settings.discoveredHeading")}
               </Text>
               {discoveredAccounts.map((acc, idx) => {
-                const isBusy = syncingHostKey === acc.loginName;
+                const isBusy = syncingHostKey === `${acc.source}:${acc.loginName}`;
                 const canResyncCredentials =
                   acc.alreadyInRoster &&
                   (acc.source !== "git-global" || acc.hasToken || acc.hasSshKey);
@@ -1456,14 +1496,35 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                   {t("settings.modalQuickFillHeading")}
                 </Text>
                 <Text style={[styles.stepNoticeText, { color: theme.colors.foregroundMuted }]}>
-                  {t("settings.modalQuickFillHint")}
+                  {t("settings.quickAttachHint")}
                 </Text>
               </View>
 
               <View style={styles.quickFillChipsRow}>
                 {discoveredAccounts.map((acc) => {
                   const chipKey = `${acc.source}:${acc.loginName}`;
-                  const selected = form.selectedDiscoveredKey === chipKey;
+                  const accProvider: GitProviderKind = acc.gitProvider ?? "gitea";
+                  const accNormalizedUrl = normalizeServerUrlForCompare(accProvider, acc.giteaUrl);
+                  const accLowerUser = acc.giteaUsername?.trim().toLowerCase() ?? null;
+                  const selected = form.platformCredentials.some((entry) => {
+                    if (entry.discoveredChipKey === chipKey) {
+                      return true;
+                    }
+                    if (
+                      acc.source === "git-global" ||
+                      entry.provider !== accProvider ||
+                      !accNormalizedUrl ||
+                      normalizeServerUrlForCompare(entry.provider, entry.serverUrl) !==
+                        accNormalizedUrl
+                    ) {
+                      return false;
+                    }
+                    const entryLowerUser = entry.username.trim().toLowerCase();
+                    if (accLowerUser && entryLowerUser) {
+                      return entryLowerUser === accLowerUser;
+                    }
+                    return true;
+                  });
                   const sourceLabel = getDiscoveredSourceLabel(acc.source);
                   const chipLabel = `${formatAccountChipLabel(acc)} · ${sourceLabel}`;
                   return (
@@ -1516,43 +1577,6 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                   );
                 })}
               </View>
-
-              {form.useDiscoveredTeaLogin ? (
-                <View
-                  style={[
-                    styles.teaBindNoticeBar,
-                    {
-                      backgroundColor: theme.colors.surface0,
-                      borderColor: theme.colors.accent,
-                    },
-                  ]}
-                >
-                  <View style={styles.teaBindNoticeLeft}>
-                    <Icon name="KeyRound" size={14} color={theme.colors.accent} />
-                    <Text style={[styles.teaBindNoticeText, { color: theme.colors.foreground }]}>
-                      {t("settings.modalTeaBindNotice", {
-                        loginName: form.useDiscoveredTeaLogin,
-                        preview: selectedDiscoveredAccount?.tokenPreview ?? t("settings.credUnset"),
-                      })}
-                    </Text>
-                  </View>
-                  <ActionButton
-                    label={t("settings.modalTeaUnbindAction")}
-                    variant="ghost"
-                    compactSize
-                    disabled={savingMember}
-                    theme={theme}
-                    compactLayout={layout.compact}
-                    onPress={() =>
-                      setForm((prev) => ({
-                        ...prev,
-                        useDiscoveredTeaLogin: null,
-                        selectedDiscoveredKey: null,
-                      }))
-                    }
-                  />
-                </View>
-              ) : null}
             </View>
           ) : null}
 
@@ -1679,7 +1703,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
             </Pressable>
           </View>
 
-          {/* Step 2: Remote Push & Platform Authentication (4-mode selector, on-demand expansion) */}
+          {/* Step 2: Multi-Platform Remote Credentials (1 member -> N platform credentials) */}
           <View
             style={[
               styles.stepSectionBox,
@@ -1698,59 +1722,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
               </Text>
             </View>
 
-            {/* 2x2 Segmented Mode Grid (minHeight >= 40px) */}
-            <View style={styles.gridStack}>
-              {AUTH_MODE_ROWS.map((row, rowIdx) => (
-                <View key={rowIdx} style={styles.gridRow}>
-                  {row.map((mode) => {
-                    const active = form.authMode === mode;
-                    const meta = getAuthModeMeta(mode);
-                    return (
-                      <Pressable
-                        key={mode}
-                        accessibilityRole="button"
-                        accessibilityLabel={meta.label}
-                        accessibilityState={{ selected: active }}
-                        disabled={savingMember}
-                        onPress={() => setForm((prev) => ({ ...prev, authMode: mode }))}
-                        style={({ pressed }) => [
-                          styles.modeGridBtn,
-                          {
-                            minHeight: layout.compact ? 44 : 40,
-                            backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
-                            borderColor: active ? theme.colors.accent : theme.colors.border,
-                          },
-                          pressed && { opacity: 0.78 },
-                        ]}
-                      >
-                        <Icon
-                          name={meta.icon}
-                          size={14}
-                          color={active ? theme.colors.accent : theme.colors.foregroundMuted}
-                        />
-                        <Text
-                          numberOfLines={1}
-                          style={[
-                            styles.modeGridBtnLabel,
-                            {
-                              color: active
-                                ? theme.colors.foreground
-                                : theme.colors.foregroundMuted,
-                              fontWeight: active ? "500" : "400",
-                            },
-                          ]}
-                        >
-                          {meta.label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              ))}
-            </View>
-
-            {/* Mode 1: Author Only (No extra inputs expanded) */}
-            {form.authMode === "author-only" ? (
+            {form.platformCredentials.length === 0 ? (
               <View
                 style={[
                   styles.authorOnlyBox,
@@ -1769,283 +1741,419 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                   </Text>
                 ) : null}
               </View>
-            ) : null}
+            ) : (
+              <View style={styles.credentialsListStack}>
+                {form.platformCredentials.map((draft, index) => {
+                  const providerLabel = getProviderChoiceLabel(draft.provider);
+                  const hostSuffix =
+                    draft.provider === "github" ? "github.com" : formatHostDomain(draft.serverUrl);
+                  const cardTitleParts = [
+                    t("settings.credentialCardTitle", { index: index + 1 }),
+                    providerLabel,
+                  ];
+                  if (hostSuffix) {
+                    cardTitleParts.push(hostSuffix);
+                  }
 
-            {/* Mode 3 & 4: HTTPS Platform & Token Configuration */}
-            {showHttpsFields ? (
-              <View style={styles.subSectionStack}>
-                <FormField label={t("settings.fieldGitProvider")} theme={theme}>
-                  <View style={styles.gridStack}>
-                    {GIT_PROVIDER_ROWS.map((row, rowIdx) => (
-                      <View key={rowIdx} style={styles.gridRow}>
-                        {row.map((provider) => {
-                          const active = form.gitProvider === provider;
-                          const label = getProviderChoiceLabel(provider);
-                          return (
-                            <Pressable
-                              key={provider}
-                              accessibilityRole="button"
-                              accessibilityLabel={label}
-                              accessibilityState={{ selected: active }}
-                              disabled={savingMember}
-                              onPress={() => handleSelectGitProvider(provider)}
-                              style={({ pressed }) => [
-                                styles.providerGridBtn,
-                                {
-                                  minHeight: layout.compact ? 40 : 36,
-                                  backgroundColor: active
-                                    ? theme.colors.surface2
-                                    : theme.colors.surface0,
-                                  borderColor: active ? theme.colors.accent : theme.colors.border,
-                                },
-                                pressed && { opacity: 0.78 },
-                              ]}
-                            >
-                              <Text
-                                numberOfLines={1}
-                                style={[
-                                  styles.modeGridBtnLabel,
-                                  {
-                                    color: active
-                                      ? theme.colors.foreground
-                                      : theme.colors.foregroundMuted,
-                                    fontWeight: active ? "500" : "400",
-                                  },
-                                ]}
-                              >
-                                {label}
-                              </Text>
-                            </Pressable>
-                          );
-                        })}
-                      </View>
-                    ))}
-                  </View>
-                </FormField>
+                  const storedTokenPlaceholder = draft.storedTokenPreview
+                    ? t("settings.secretKeepPlaceholder", {
+                        preview: draft.storedTokenPreview,
+                      })
+                    : t("settings.secretNewPlaceholder");
 
-                {form.gitProvider === "github" ? (
-                  <View
-                    style={[
-                      styles.readonlyUrlNotice,
-                      {
-                        backgroundColor: theme.colors.surface0,
-                        borderColor: theme.colors.border,
-                      },
-                    ]}
-                  >
-                    <Text
+                  const storedSshPlaceholder = draft.storedSshKeyPreview
+                    ? t("settings.sshKeepPlaceholder", {
+                        preview: draft.storedSshKeyPreview,
+                      })
+                    : t("settings.fieldSshKeyPlaceholder");
+
+                  return (
+                    <View
+                      key={draft.localKey}
                       style={[
-                        styles.readonlyUrlDomain,
-                        { color: theme.colors.foreground, fontFamily: mono },
-                      ]}
-                    >
-                      https://github.com
-                    </Text>
-                    <Text style={[styles.readonlyUrlHint, { color: theme.colors.foregroundMuted }]}>
-                      {t("settings.githubFixedUrlNote")}
-                    </Text>
-                  </View>
-                ) : (
-                  <FormField label={t("settings.fieldServerUrl")} theme={theme}>
-                    <TextInput
-                      editable={!savingMember}
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      value={form.httpServerUrl}
-                      onChangeText={(text) => setForm((prev) => ({ ...prev, httpServerUrl: text }))}
-                      placeholder={getServerUrlPlaceholder(form.gitProvider)}
-                      placeholderTextColor={theme.colors.foregroundMuted}
-                      style={[
-                        styles.input,
+                        styles.credentialEntryCard,
                         {
                           backgroundColor: theme.colors.surface0,
                           borderColor: theme.colors.border,
-                          color: theme.colors.foreground,
-                          fontFamily: mono,
                         },
                       ]}
-                    />
-                  </FormField>
-                )}
+                    >
+                      <View style={styles.credentialEntryHeader}>
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.credentialEntryTitle, { color: theme.colors.foreground }]}
+                        >
+                          {cardTitleParts.join(" · ")}
+                        </Text>
+                        <ActionButton
+                          label={t("settings.removeCredentialAction")}
+                          icon="Trash2"
+                          variant="ghost"
+                          compactSize
+                          disabled={savingMember}
+                          theme={theme}
+                          compactLayout={layout.compact}
+                          onPress={() => handleRemoveCredentialDraft(draft.localKey)}
+                        />
+                      </View>
 
-                <FormField
-                  label={t("settings.fieldGitUsername")}
-                  hint={t("settings.fieldGitUsernameHint")}
-                  theme={theme}
-                >
-                  <TextInput
-                    editable={!savingMember}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    value={form.gitUsername}
-                    onChangeText={(text) => setForm((prev) => ({ ...prev, gitUsername: text }))}
-                    placeholder={t("settings.fieldGitUsernamePlaceholder")}
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    style={[
-                      styles.input,
-                      {
-                        backgroundColor: theme.colors.surface0,
-                        borderColor: theme.colors.border,
-                        color: theme.colors.foreground,
-                      },
-                    ]}
-                  />
-                </FormField>
-
-                <SecretFieldBlock
-                  label={t("settings.fieldHttpToken")}
-                  value={form.httpToken}
-                  onChangeText={(text) =>
-                    setForm((prev) => ({
-                      ...prev,
-                      httpToken: text,
-                      clearHttpToken: false,
-                      useDiscoveredTeaLogin: text.trim() ? null : prev.useDiscoveredTeaLogin,
-                    }))
-                  }
-                  hasStored={editingMemberHasStoredHttpToken}
-                  storedPlaceholder={storedTokenPlaceholder}
-                  newPlaceholder={newTokenPlaceholder}
-                  clearRequested={form.clearHttpToken}
-                  onToggleClear={() =>
-                    setForm((prev) => ({
-                      ...prev,
-                      clearHttpToken: !prev.clearHttpToken,
-                      httpToken: "",
-                      useDiscoveredTeaLogin: null,
-                    }))
-                  }
-                  clearLabel={t("settings.clearCredential")}
-                  willClearLabel={t("settings.willClearBadge")}
-                  secureTextEntry
-                  disabled={savingMember}
-                  platform={layout.platform}
-                  theme={theme}
-                />
-              </View>
-            ) : null}
-
-            {/* Mode 2 & 4: SSH Private Key Configuration */}
-            {showSshFields ? (
-              <View
-                style={[
-                  styles.subSectionStack,
-                  showHttpsFields && {
-                    borderTopWidth: StyleSheet.hairlineWidth,
-                    borderTopColor: theme.colors.border,
-                    paddingTop: 12,
-                  },
-                ]}
-              >
-                {discoveredSshKeys.length > 0 ? (
-                  <View style={styles.fieldBlock}>
-                    <Text style={[styles.fieldHint, { color: theme.colors.foregroundMuted }]}>
-                      {t("settings.sshDiscoveredKeysLabel")}
-                    </Text>
-                    <View style={styles.quickFillChipsRow}>
-                      {discoveredSshKeys.map((sshKey) => {
-                        const normalizedChipKey = normalizeSshKeyPathForMatch(sshKey);
-                        const normalizedInputKey = normalizeSshKeyPathForMatch(form.sshKeyPath);
-                        const normalizedStoredKey = normalizeSshKeyPathForMatch(
-                          editingMember?.credentials.sshKeyPathPreview,
-                        );
-                        const activeNormalizedKey = normalizedInputKey || normalizedStoredKey;
-                        const isSelectedKey =
-                          !form.clearSshKey &&
-                          Boolean(normalizedChipKey) &&
-                          activeNormalizedKey === normalizedChipKey;
-                        return (
-                          <Pressable
-                            key={sshKey}
-                            accessibilityRole="button"
-                            accessibilityLabel={sshKey}
-                            accessibilityState={{ selected: isSelectedKey }}
+                      {draft.useDiscoveredLogin ? (
+                        <View
+                          style={[
+                            styles.teaBindNoticeBar,
+                            {
+                              backgroundColor: theme.colors.surface1,
+                              borderColor: theme.colors.accent,
+                            },
+                          ]}
+                        >
+                          <View style={styles.teaBindNoticeLeft}>
+                            <Icon name="KeyRound" size={14} color={theme.colors.accent} />
+                            <Text
+                              style={[styles.teaBindNoticeText, { color: theme.colors.foreground }]}
+                            >
+                              {t("settings.modalTeaBindNotice", {
+                                loginName: draft.useDiscoveredLogin,
+                                preview: draft.discoveredTokenPreview ?? t("settings.credUnset"),
+                              })}
+                            </Text>
+                          </View>
+                          <ActionButton
+                            label={t("settings.modalTeaUnbindAction")}
+                            variant="ghost"
+                            compactSize
                             disabled={savingMember}
+                            theme={theme}
+                            compactLayout={layout.compact}
                             onPress={() =>
-                              setForm((prev) => ({
-                                ...prev,
-                                sshKeyPath: sshKey,
-                                clearSshKey: false,
+                              handleUpdateCredentialDraft(draft.localKey, (cur) => ({
+                                ...cur,
+                                useDiscoveredLogin: null,
+                                discoveredChipKey: null,
+                                discoveredTokenPreview: null,
                               }))
                             }
-                            style={({ pressed }) => [
-                              styles.quickFillChip,
-                              {
-                                minHeight: layout.compact ? 40 : 32,
-                                backgroundColor: isSelectedKey
-                                  ? theme.colors.surface2
-                                  : theme.colors.surface0,
-                                borderColor: isSelectedKey
-                                  ? theme.colors.accent
-                                  : theme.colors.border,
-                              },
-                              pressed && { opacity: 0.78 },
+                          />
+                        </View>
+                      ) : null}
+
+                      <FormField label={t("settings.fieldGitProvider")} theme={theme}>
+                        <View style={styles.gridStack}>
+                          {GIT_PROVIDER_ROWS.map((row, rowIdx) => (
+                            <View key={rowIdx} style={styles.gridRow}>
+                              {row.map((provider) => {
+                                const active = draft.provider === provider;
+                                const label = getProviderChoiceLabel(provider);
+                                return (
+                                  <Pressable
+                                    key={provider}
+                                    accessibilityRole="button"
+                                    accessibilityLabel={label}
+                                    accessibilityState={{ selected: active }}
+                                    disabled={savingMember}
+                                    onPress={() =>
+                                      handleUpdateCredentialDraft(draft.localKey, (cur) => {
+                                        const providerChanged = provider !== cur.provider;
+                                        let nextUrl = cur.serverUrl;
+                                        if (provider === "github") {
+                                          nextUrl = "";
+                                        } else if (
+                                          (!nextUrl || nextUrl === "https://github.com") &&
+                                          detectedServerHint &&
+                                          detectedServerHint.gitProvider === provider
+                                        ) {
+                                          nextUrl = detectedServerHint.serverUrl;
+                                        } else if (nextUrl === "https://github.com") {
+                                          nextUrl = "";
+                                        }
+                                        return {
+                                          ...cur,
+                                          provider,
+                                          serverUrl: nextUrl,
+                                          ...(providerChanged
+                                            ? {
+                                                useDiscoveredLogin: null,
+                                                discoveredChipKey: null,
+                                                discoveredTokenPreview: null,
+                                              }
+                                            : {}),
+                                        };
+                                      })
+                                    }
+                                    style={({ pressed }) => [
+                                      styles.providerGridBtn,
+                                      {
+                                        minHeight: layout.compact ? 40 : 34,
+                                        backgroundColor: active
+                                          ? theme.colors.surface2
+                                          : theme.colors.surface1,
+                                        borderColor: active
+                                          ? theme.colors.accent
+                                          : theme.colors.border,
+                                      },
+                                      pressed && { opacity: 0.78 },
+                                    ]}
+                                  >
+                                    <Text
+                                      numberOfLines={1}
+                                      style={[
+                                        styles.modeGridBtnLabel,
+                                        {
+                                          color: active
+                                            ? theme.colors.foreground
+                                            : theme.colors.foregroundMuted,
+                                          fontWeight: active ? "500" : "400",
+                                        },
+                                      ]}
+                                    >
+                                      {label}
+                                    </Text>
+                                  </Pressable>
+                                );
+                              })}
+                            </View>
+                          ))}
+                        </View>
+                      </FormField>
+
+                      {draft.provider === "github" ? (
+                        <View
+                          style={[
+                            styles.readonlyUrlNotice,
+                            {
+                              backgroundColor: theme.colors.surface1,
+                              borderColor: theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.readonlyUrlDomain,
+                              { color: theme.colors.foreground, fontFamily: mono },
                             ]}
                           >
-                            <Icon
-                              name={isSelectedKey ? "Check" : "KeyRound"}
-                              size={12}
-                              color={
-                                isSelectedKey ? theme.colors.accent : theme.colors.foregroundMuted
-                              }
-                            />
-                            <Text
-                              numberOfLines={1}
-                              style={[
-                                styles.quickFillChipText,
-                                {
-                                  color: isSelectedKey
-                                    ? theme.colors.foreground
-                                    : theme.colors.foregroundMuted,
-                                  fontFamily: mono,
-                                },
-                              ]}
-                            >
-                              {sshKey}
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
-                    </View>
-                  </View>
-                ) : null}
+                            https://github.com
+                          </Text>
+                          <Text
+                            style={[
+                              styles.readonlyUrlHint,
+                              { color: theme.colors.foregroundMuted },
+                            ]}
+                          >
+                            {t("settings.githubFixedUrlNote")}
+                          </Text>
+                        </View>
+                      ) : (
+                        <FormField label={t("settings.fieldServerUrl")} theme={theme}>
+                          <TextInput
+                            editable={!savingMember}
+                            autoCapitalize="none"
+                            autoCorrect={false}
+                            value={draft.serverUrl}
+                            onChangeText={(text) =>
+                              handleUpdateCredentialDraft(draft.localKey, (cur) => ({
+                                ...cur,
+                                serverUrl: text,
+                              }))
+                            }
+                            placeholder={getServerUrlPlaceholder(draft.provider)}
+                            placeholderTextColor={theme.colors.foregroundMuted}
+                            style={[
+                              styles.input,
+                              {
+                                backgroundColor: theme.colors.surface1,
+                                borderColor: theme.colors.border,
+                                color: theme.colors.foreground,
+                                fontFamily: mono,
+                              },
+                            ]}
+                          />
+                        </FormField>
+                      )}
 
-                <SecretFieldBlock
-                  label={t("settings.fieldSshKeyPath")}
-                  value={form.sshKeyPath}
-                  onChangeText={(text) =>
-                    setForm((prev) => ({
-                      ...prev,
-                      sshKeyPath: text,
-                      clearSshKey: false,
-                    }))
-                  }
-                  hasStored={Boolean(editingMember?.credentials.hasSshKey)}
-                  storedPlaceholder={
-                    editingMember?.credentials.sshKeyPathPreview
-                      ? t("settings.sshKeepPlaceholder", {
-                          preview: editingMember.credentials.sshKeyPathPreview,
-                        })
-                      : t("settings.fieldSshKeyPlaceholder")
-                  }
-                  newPlaceholder={t("settings.fieldSshKeyPlaceholder")}
-                  clearRequested={form.clearSshKey}
-                  onToggleClear={() =>
-                    setForm((prev) => ({
-                      ...prev,
-                      clearSshKey: !prev.clearSshKey,
-                      sshKeyPath: "",
-                    }))
-                  }
-                  clearLabel={t("settings.clearCredential")}
-                  willClearLabel={t("settings.willClearBadge")}
-                  secureTextEntry={false}
-                  disabled={savingMember}
-                  platform={layout.platform}
-                  theme={theme}
-                />
+                      <FormField
+                        label={t("settings.fieldGitUsername")}
+                        hint={t("settings.fieldGitUsernameHint")}
+                        theme={theme}
+                      >
+                        <TextInput
+                          editable={!savingMember}
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          value={draft.username}
+                          onChangeText={(text) =>
+                            handleUpdateCredentialDraft(draft.localKey, (cur) => ({
+                              ...cur,
+                              username: text,
+                            }))
+                          }
+                          placeholder={t("settings.fieldGitUsernamePlaceholder")}
+                          placeholderTextColor={theme.colors.foregroundMuted}
+                          style={[
+                            styles.input,
+                            {
+                              backgroundColor: theme.colors.surface1,
+                              borderColor: theme.colors.border,
+                              color: theme.colors.foreground,
+                            },
+                          ]}
+                        />
+                      </FormField>
+
+                      <SecretFieldBlock
+                        label={t("settings.fieldHttpToken")}
+                        value={draft.token}
+                        onChangeText={(text) =>
+                          handleUpdateCredentialDraft(draft.localKey, (cur) => ({
+                            ...cur,
+                            token: text,
+                            clearToken: false,
+                            useDiscoveredLogin: text.trim() ? null : cur.useDiscoveredLogin,
+                          }))
+                        }
+                        hasStored={draft.hasStoredToken}
+                        storedPlaceholder={storedTokenPlaceholder}
+                        newPlaceholder={t("settings.secretNewPlaceholder")}
+                        clearRequested={draft.clearToken}
+                        onToggleClear={() =>
+                          handleUpdateCredentialDraft(draft.localKey, (cur) => ({
+                            ...cur,
+                            clearToken: !cur.clearToken,
+                            token: "",
+                            useDiscoveredLogin: null,
+                          }))
+                        }
+                        clearLabel={t("settings.clearCredential")}
+                        willClearLabel={t("settings.willClearBadge")}
+                        secureTextEntry
+                        disabled={savingMember}
+                        platform={layout.platform}
+                        theme={theme}
+                      />
+
+                      {discoveredSshKeys.length > 0 ? (
+                        <View style={styles.fieldBlock}>
+                          <Text style={[styles.fieldHint, { color: theme.colors.foregroundMuted }]}>
+                            {t("settings.sshDiscoveredKeysLabel")}
+                          </Text>
+                          <View style={styles.quickFillChipsRow}>
+                            {discoveredSshKeys.map((sshKey) => {
+                              const normalizedChipKey = normalizeSshKeyPathForMatch(sshKey);
+                              const normalizedInputKey = normalizeSshKeyPathForMatch(
+                                draft.sshKeyPath,
+                              );
+                              const normalizedStoredKey = normalizeSshKeyPathForMatch(
+                                draft.storedSshKeyPreview,
+                              );
+                              const activeNormalizedKey = normalizedInputKey || normalizedStoredKey;
+                              const isSelectedKey =
+                                !draft.clearSshKey &&
+                                Boolean(normalizedChipKey) &&
+                                activeNormalizedKey === normalizedChipKey;
+                              return (
+                                <Pressable
+                                  key={sshKey}
+                                  accessibilityRole="button"
+                                  accessibilityLabel={sshKey}
+                                  accessibilityState={{ selected: isSelectedKey }}
+                                  disabled={savingMember}
+                                  onPress={() =>
+                                    handleUpdateCredentialDraft(draft.localKey, (cur) => ({
+                                      ...cur,
+                                      sshKeyPath: sshKey,
+                                      clearSshKey: false,
+                                    }))
+                                  }
+                                  style={({ pressed }) => [
+                                    styles.quickFillChip,
+                                    {
+                                      minHeight: layout.compact ? 40 : 32,
+                                      backgroundColor: isSelectedKey
+                                        ? theme.colors.surface2
+                                        : theme.colors.surface1,
+                                      borderColor: isSelectedKey
+                                        ? theme.colors.accent
+                                        : theme.colors.border,
+                                    },
+                                    pressed && { opacity: 0.78 },
+                                  ]}
+                                >
+                                  <Icon
+                                    name={isSelectedKey ? "Check" : "KeyRound"}
+                                    size={12}
+                                    color={
+                                      isSelectedKey
+                                        ? theme.colors.accent
+                                        : theme.colors.foregroundMuted
+                                    }
+                                  />
+                                  <Text
+                                    numberOfLines={1}
+                                    style={[
+                                      styles.quickFillChipText,
+                                      {
+                                        color: isSelectedKey
+                                          ? theme.colors.foreground
+                                          : theme.colors.foregroundMuted,
+                                        fontFamily: mono,
+                                      },
+                                    ]}
+                                  >
+                                    {sshKey}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        </View>
+                      ) : null}
+
+                      <SecretFieldBlock
+                        label={t("settings.fieldSshKeyOptional")}
+                        value={draft.sshKeyPath}
+                        onChangeText={(text) =>
+                          handleUpdateCredentialDraft(draft.localKey, (cur) => ({
+                            ...cur,
+                            sshKeyPath: text,
+                            clearSshKey: false,
+                          }))
+                        }
+                        hasStored={draft.hasStoredSshKey}
+                        storedPlaceholder={storedSshPlaceholder}
+                        newPlaceholder={t("settings.fieldSshKeyPlaceholder")}
+                        clearRequested={draft.clearSshKey}
+                        onToggleClear={() =>
+                          handleUpdateCredentialDraft(draft.localKey, (cur) => ({
+                            ...cur,
+                            clearSshKey: !cur.clearSshKey,
+                            sshKeyPath: "",
+                          }))
+                        }
+                        clearLabel={t("settings.clearCredential")}
+                        willClearLabel={t("settings.willClearBadge")}
+                        secureTextEntry={false}
+                        disabled={savingMember}
+                        platform={layout.platform}
+                        theme={theme}
+                      />
+                    </View>
+                  );
+                })}
               </View>
-            ) : null}
+            )}
+
+            <View style={styles.addCredentialBtnRow}>
+              <ActionButton
+                label={t("settings.addPlatformCredentialAction")}
+                icon="Plus"
+                variant="outline"
+                compactSize
+                disabled={savingMember}
+                theme={theme}
+                compactLayout={layout.compact}
+                onPress={handleAddCredentialDraft}
+              />
+            </View>
           </View>
 
           <View style={styles.modalActionsRow}>
@@ -2433,8 +2541,29 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 18,
   },
-  subSectionStack: {
+  credentialsListStack: {
     gap: 12,
+  },
+  credentialEntryCard: {
+    borderRadius: 10,
+    borderWidth: 1,
+    padding: 12,
+    gap: 12,
+  },
+  credentialEntryHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  credentialEntryTitle: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  addCredentialBtnRow: {
+    flexDirection: "row",
+    alignItems: "center",
   },
   readonlyUrlNotice: {
     borderRadius: 8,

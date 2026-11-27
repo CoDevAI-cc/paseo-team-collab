@@ -56,6 +56,25 @@ export const DateStringSchema = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/, "Expected YYYY-MM-DD date string");
 
+export const PlatformCredentialIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(80)
+  .regex(/^[a-zA-Z0-9._-]+$/, "Invalid credential ID");
+
+export const PlatformCredentialStatusSchema = z.object({
+  id: PlatformCredentialIdSchema,
+  provider: GitProviderKindSchema,
+  serverUrl: z.string(),
+  username: z.string().nullable().default(null),
+  hasToken: z.boolean().default(false),
+  tokenPreview: z.string().nullable().default(null),
+  hasSshKey: z.boolean().default(false),
+  sshKeyPathPreview: z.string().nullable().default(null),
+});
+export type PlatformCredentialStatus = z.infer<typeof PlatformCredentialStatusSchema>;
+
 export const MemberCredentialStatusSchema = z.object({
   gitProvider: GitProviderKindSchema.default("gitea"),
   hasHttpToken: z.boolean().default(false),
@@ -68,6 +87,7 @@ export const MemberCredentialStatusSchema = z.object({
   githubTokenPreview: z.string().nullable(),
   hasSshKey: z.boolean(),
   sshKeyPathPreview: z.string().nullable(),
+  platformCredentials: z.array(PlatformCredentialStatusSchema).default([]),
 });
 export type MemberCredentialStatus = z.infer<typeof MemberCredentialStatusSchema>;
 
@@ -128,6 +148,25 @@ export const HttpUrlStringSchema = z
 
 const OptionalGiteaUrlSchema = HttpUrlStringSchema.nullable().optional();
 
+export const PlatformCredentialInputSchema = z.object({
+  id: PlatformCredentialIdSchema.optional(),
+  provider: GitProviderKindSchema,
+  serverUrl: HttpUrlStringSchema.nullable().optional(),
+  username: NoControlCharStringSchema.nullable().optional(),
+  token: OptionalSecretStringSchema,
+  sshKeyPath: OptionalSecretStringSchema,
+  useDiscoveredLogin: z
+    .string()
+    .trim()
+    .min(1)
+    .refine(
+      (val) => !CONTROL_CHAR_PATTERN.test(val),
+      "useDiscoveredLogin must not contain CR, LF, or NUL control characters",
+    )
+    .optional(),
+});
+export type PlatformCredentialInput = z.infer<typeof PlatformCredentialInputSchema>;
+
 export const MemberCredentialsInputSchema = z.object({
   gitProvider: GitProviderKindSchema.optional(),
   httpToken: NoControlCharStringSchema.nullable().optional(),
@@ -145,6 +184,7 @@ export const MemberCredentialsInputSchema = z.object({
       "useDiscoveredTeaLogin must not contain CR, LF, or NUL control characters",
     )
     .optional(),
+  platformCredentials: z.array(PlatformCredentialInputSchema).optional(),
 });
 export type MemberCredentialsInput = z.infer<typeof MemberCredentialsInputSchema>;
 
@@ -172,6 +212,7 @@ export const teamCollabSyncHostAccountsRpc = defineRpc({
     .object({
       loginNames: z.array(z.string()).optional(),
       overwriteExistingCredentials: z.boolean().default(false),
+      targetMemberId: TeamMemberIdSchema.optional(),
     })
     .optional()
     .default({ overwriteExistingCredentials: false }),

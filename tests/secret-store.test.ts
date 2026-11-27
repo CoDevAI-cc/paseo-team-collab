@@ -75,6 +75,28 @@ describe("SecretStore & maskSecret", () => {
       githubTokenPreview: "••••3210",
       hasSshKey: true,
       sshKeyPathPreview: expect.any(String),
+      platformCredentials: [
+        {
+          id: "legacy-primary",
+          provider: "gitea",
+          serverUrl: "https://git.example.com",
+          username: "alice",
+          hasToken: true,
+          tokenPreview: "••••cdef",
+          hasSshKey: true,
+          sshKeyPathPreview: expect.any(String),
+        },
+        {
+          id: "legacy-github",
+          provider: "github",
+          serverUrl: "https://github.com",
+          username: "alice-gh",
+          hasToken: true,
+          tokenPreview: "••••3210",
+          hasSshKey: false,
+          sshKeyPathPreview: null,
+        },
+      ],
     });
 
     // Public status serialization must never leak raw secret strings
@@ -1128,5 +1150,207 @@ describe("SecretStore & maskSecret", () => {
     if (!badUrlCheck.success) {
       expect(badUrlCheck.error.issues[0]?.message).toContain("Server URL");
     }
+  });
+
+  it("supports multiple platform credentials per member (Gitea + GitHub with distinct usernames), preserves untouched secrets, and attaches host CLI logins via targetMemberId", async () => {
+    const homeDir = path.join(tempDir, "multi-cred-home");
+    const ghDir = path.join(homeDir, ".config", "gh");
+    const glabDir = path.join(homeDir, ".config", "glab-cli");
+    const teaDir = path.join(homeDir, ".config", "tea");
+    fs.mkdirSync(ghDir, { recursive: true });
+    fs.mkdirSync(glabDir, { recursive: true });
+    fs.mkdirSync(teaDir, { recursive: true });
+
+    const teaConfigPath = path.join(teaDir, "config.yml");
+    fs.writeFileSync(
+      teaConfigPath,
+      [
+        "logins:",
+        "- name: ezcloud",
+        "  url: https://git.ezcloud.cc",
+        "  token: gta_jerry_ezcloud_1111",
+        "  default: true",
+        "  user: jerry",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(ghDir, "hosts.yml"),
+      [
+        "github.com:",
+        "    user: goodideal",
+        "    oauth_token: gho_goodideal_github_2222",
+        "    git_protocol: https",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(glabDir, "config.yml"),
+      [
+        "hosts:",
+        "  gitlab.corp.local:",
+        "    token: glpat_jerry_rotated_9999",
+        "    user: jerry_gl",
+        "    api_protocol: https",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const store = new SecretStore({
+      dataDir: path.join(tempDir, "multi-cred-data"),
+      hostDiscovery: {
+        homeDir,
+        hostTeaConfigPaths: [teaConfigPath],
+        skipNetworkFetch: true,
+      },
+    });
+
+    // 1. Create @jerry with both Gitea (jerry@git.ezcloud.cc) and GitHub (goodideal@github.com)
+    const created = store.upsertMember(
+      {
+        id: "jerry",
+        name: "Jerry",
+        email: "jerry@codevai.cc",
+        enabled: true,
+      },
+      {
+        platformCredentials: [
+          {
+            provider: "gitea",
+            serverUrl: "https://git.ezcloud.cc",
+            username: "jerry",
+            useDiscoveredLogin: "tea:ezcloud",
+          },
+          {
+            provider: "github",
+            serverUrl: "https://github.com",
+            username: "goodideal",
+            useDiscoveredLogin: "gh:github.com",
+          },
+        ],
+      },
+    );
+
+    expect(created.giteaUsername).toBe("jerry");
+    expect(created.githubUsername).toBe("goodideal");
+    expect(created.credentials.hasGiteaToken).toBe(true);
+    expect(created.credentials.hasGithubToken).toBe(true);
+    expect(created.credentials.platformCredentials).toEqual([
+      {
+        id: "gitea-git.ezcloud.cc",
+        provider: "gitea",
+        serverUrl: "https://git.ezcloud.cc",
+        username: "jerry",
+        hasToken: true,
+        tokenPreview: "••••1111",
+        hasSshKey: false,
+        sshKeyPathPreview: null,
+      },
+      {
+        id: "github-github.com",
+        provider: "github",
+        serverUrl: "https://github.com",
+        username: "goodideal",
+        hasToken: true,
+        tokenPreview: "••••2222",
+        hasSshKey: false,
+        sshKeyPathPreview: null,
+      },
+    ]);
+
+    // 2. Edit @jerry adding a 3rd GitLab credential while omitting token on existing entries -> preserves existing tokens
+    const updated = store.upsertMember(
+      {
+        id: "jerry",
+        name: "Jerry",
+        email: "jerry@codevai.cc",
+        enabled: true,
+      },
+      {
+        platformCredentials: [
+          {
+            id: "gitea-git.ezcloud.cc",
+            provider: "gitea",
+            serverUrl: "https://git.ezcloud.cc",
+            username: "jerry",
+          },
+          {
+            id: "github-github.com",
+            provider: "github",
+            serverUrl: "https://github.com",
+            username: "goodideal",
+          },
+          {
+            provider: "gitlab",
+            serverUrl: "https://gitlab.corp.local",
+            username: "jerry_gl",
+            token: "glpat_jerry_3333",
+          },
+        ],
+      },
+    );
+    expect(updated.credentials.platformCredentials).toHaveLength(3);
+    expect(updated.credentials.platformCredentials[0].tokenPreview).toBe("••••1111");
+    expect(updated.credentials.platformCredentials[1].tokenPreview).toBe("••••2222");
+    expect(updated.credentials.platformCredentials[2].tokenPreview).toBe("••••3333");
+
+    // 3. Discovered accounts recognize gh:goodideal AND glab:jerry_gl as alreadyInRoster because both are bound under @jerry
+    const discovered = await store.discoverHostAccounts();
+    expect(discovered.find((a) => a.source === "gh")?.alreadyInRoster).toBe(true);
+    expect(discovered.find((a) => a.source === "glab")?.alreadyInRoster).toBe(true);
+    expect(discovered.find((a) => a.source === "tea")?.alreadyInRoster).toBe(true);
+
+    // 3b. Resyncing glab:gitlab.corp.local WITHOUT targetMemberId matches @jerry via platformBindings,
+    // updates only the GitLab token in place, preserves Gitea + GitHub, and creates zero duplicate members!
+    const resyncedGlab = await store.syncHostAccounts({
+      loginNames: ["glab:gitlab.corp.local"],
+      overwriteExistingCredentials: true,
+    });
+    expect(resyncedGlab.importedIds).toEqual(["jerry"]);
+    expect(resyncedGlab.members.map((m) => m.id)).toEqual(["jerry"]);
+    const jerryAfterResync = resyncedGlab.members[0];
+    expect(jerryAfterResync.credentials.platformCredentials).toHaveLength(3);
+    expect(
+      jerryAfterResync.credentials.platformCredentials.find((c) => c.provider === "gitea")
+        ?.tokenPreview,
+    ).toBe("••••1111");
+    expect(
+      jerryAfterResync.credentials.platformCredentials.find((c) => c.provider === "github")
+        ?.tokenPreview,
+    ).toBe("••••2222");
+    expect(
+      jerryAfterResync.credentials.platformCredentials.find((c) => c.provider === "gitlab")
+        ?.tokenPreview,
+    ).toBe("••••9999");
+
+    // 4. Syncing with targetMemberId attaches gh:goodideal directly onto another member without clobbering existing Gitea credentials
+    store.upsertMember(
+      {
+        id: "alice",
+        name: "Alice",
+        email: "alice@codevai.cc",
+        enabled: true,
+      },
+      {
+        platformCredentials: [
+          {
+            provider: "gitea",
+            serverUrl: "https://git.ezcloud.cc",
+            username: "alice",
+            token: "gta_alice_4444",
+          },
+        ],
+      },
+    );
+    const attached = await store.syncHostAccounts({
+      loginNames: ["gh:github.com"],
+      overwriteExistingCredentials: false,
+      targetMemberId: "alice",
+    });
+    expect(attached.importedIds).toEqual(["alice"]);
+    const aliceStatus = attached.members.find((m) => m.id === "alice");
+    expect(aliceStatus?.credentials.platformCredentials).toHaveLength(2);
+    expect(aliceStatus?.credentials.giteaTokenPreview).toBe("••••4444");
+    expect(aliceStatus?.credentials.githubTokenPreview).toBe("••••2222");
   });
 });

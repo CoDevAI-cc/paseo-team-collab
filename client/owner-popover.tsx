@@ -117,6 +117,46 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
     ): PopoverBadgeDescriptor[] => {
       const badges: PopoverBadgeDescriptor[] = [];
 
+      if (credentials.platformCredentials && credentials.platformCredentials.length > 0) {
+        for (const entry of credentials.platformCredentials) {
+          const providerName = getProviderBadgeName(entry.provider);
+          let hostLabel = "";
+          if (entry.serverUrl && entry.provider !== "github") {
+            try {
+              hostLabel = new URL(entry.serverUrl).host;
+            } catch {
+              hostLabel = entry.serverUrl;
+            }
+          }
+          const identityPart = entry.username || hostLabel;
+          const baseName = identityPart ? `${providerName} · ${identityPart}` : providerName;
+          if (entry.hasToken) {
+            badges.push({
+              key: `cred-token-${entry.id}`,
+              icon: "KeyRound",
+              label: entry.tokenPreview ? `${baseName} · ${entry.tokenPreview}` : `${baseName} ✓`,
+              tone: "success",
+              mono: true,
+            });
+          }
+          if (entry.hasSshKey) {
+            const sshLabel = entry.sshKeyPathPreview
+              ? `${baseName} · ${entry.sshKeyPathPreview}`
+              : t("popover.badgeSshReady");
+            badges.push({
+              key: `cred-ssh-${entry.id}`,
+              icon: "KeyRound",
+              label: sshLabel,
+              tone: "success",
+              mono: true,
+            });
+          }
+        }
+        if (badges.length > 0) {
+          return badges;
+        }
+      }
+
       if (credentials.hasGiteaToken && credentials.hasGithubToken) {
         let primaryProvider: GitProviderKind = "gitea";
         if (credentials.gitProvider === "gitlab" || credentials.gitProvider === "generic") {
@@ -327,7 +367,7 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
       setAssigningId(busyKey);
       try {
         const syncRes = await syncHostAccounts({
-          loginNames: [acc.loginName],
+          loginNames: [`${acc.source}:${acc.loginName}`],
           overwriteExistingCredentials: false,
         });
         setMembers(syncRes.members);

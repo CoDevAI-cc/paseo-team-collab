@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   MemberCredentialsInputSchema,
+  PlatformCredentialIdSchema,
   teamCollabSyncHostAccountsRpc,
   TeamMemberIdSchema,
   TeamMemberProfileSchema,
@@ -11,6 +12,8 @@ import {
   type GitProviderKind,
   type MemberCredentialStatus,
   type MemberCredentialsInput,
+  type PlatformCredentialInput,
+  type PlatformCredentialStatus,
   type RosterMemberStatus,
   type TeamCollabSyncHostAccountsInput,
   type TeamCollabSyncHostAccountsOutput,
@@ -23,7 +26,17 @@ import {
   isAlreadyInRoster,
   parseGiteaEndpoint,
   type HostDiscoveryOptions,
+  type MemberPlatformBindingHint,
 } from "./host-discovery.js";
+
+export interface PlatformCredentialRecord {
+  id: string;
+  provider: GitProviderKind;
+  serverUrl: string;
+  username?: string;
+  token?: string;
+  sshKeyPath?: string;
+}
 
 export interface MemberSecretRecord {
   gitProvider?: GitProviderKind;
@@ -32,7 +45,143 @@ export interface MemberSecretRecord {
   giteaUrl?: string;
   githubToken?: string;
   sshKeyPath?: string;
+  platformCredentials?: PlatformCredentialRecord[];
   updatedAt: string;
+}
+
+function normalizeServerUrlForProvider(
+  provider: GitProviderKind,
+  rawUrl: string | null | undefined,
+): string {
+  const parsed = parseGiteaEndpoint(rawUrl);
+  if (parsed) {
+    return parsed.baseUrl;
+  }
+  if (provider === "github") {
+    return "https://github.com";
+  }
+  if (provider === "gitlab") {
+    return "https://gitlab.com";
+  }
+  return "";
+}
+
+function makeCredentialSlugId(
+  provider: GitProviderKind,
+  serverUrl: string,
+  usedIds: Set<string>,
+  preferredId?: string,
+): string {
+  if (preferredId && PlatformCredentialIdSchema.safeParse(preferredId).success) {
+    if (!usedIds.has(preferredId)) {
+      usedIds.add(preferredId);
+      return preferredId;
+    }
+  }
+  const parsed = parseGiteaEndpoint(serverUrl);
+  const hostSlug = (parsed?.hostname || "default")
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+  const base = `${provider}-${hostSlug || "default"}`;
+  if (!usedIds.has(base)) {
+    usedIds.add(base);
+    return base;
+  }
+  let idx = 2;
+  while (true) {
+    const candidate = `${base}-${idx}`;
+    if (!usedIds.has(candidate)) {
+      usedIds.add(candidate);
+      return candidate;
+    }
+    idx += 1;
+  }
+}
+
+/**
+ * Resolves the effective list of per-platform credentials for a member,
+ * transparently normalizing legacy single-slot fields when `platformCredentials` is absent.
+ */
+export function resolveEffectivePlatformCredentials(
+  rec?: MemberSecretRecord | null,
+  member?: Pick<
+    TeamMemberProfile,
+    "gitProvider" | "gitUsername" | "giteaUsername" | "githubUsername"
+  >,
+): PlatformCredentialRecord[] {
+  if (!rec) {
+    return [];
+  }
+  if (Array.isArray(rec.platformCredentials)) {
+    return rec.platformCredentials
+      .filter((entry) => Boolean(entry && (entry.token || entry.sshKeyPath)))
+      .map((entry) => ({
+        id: entry.id,
+        provider: entry.provider,
+        serverUrl: normalizeServerUrlForProvider(entry.provider, entry.serverUrl),
+        ...(entry.username ? { username: entry.username } : {}),
+        ...(entry.token ? { token: entry.token } : {}),
+        ...(entry.sshKeyPath ? { sshKeyPath: entry.sshKeyPath } : {}),
+      }));
+  }
+
+  const out: PlatformCredentialRecord[] = [];
+  const hasGiteaSlot = Boolean(rec.giteaToken || (rec.giteaUrl && rec.sshKeyPath));
+  const hasGithubSlot = Boolean(rec.githubToken);
+
+  if (hasGiteaSlot) {
+    let primaryProvider: GitProviderKind = "gitea";
+    if (rec.gitProvider === "gitlab" || rec.gitProvider === "generic") {
+      primaryProvider = rec.gitProvider;
+    } else if (member?.gitProvider === "gitlab" || member?.gitProvider === "generic") {
+      primaryProvider = member.gitProvider;
+    }
+    const primaryUrl = normalizeServerUrlForProvider(primaryProvider, rec.giteaUrl);
+    const primaryUser =
+      member?.giteaUsername ||
+      (rec.gitProvider !== "github" ? member?.gitUsername || rec.httpUsername : undefined);
+    out.push({
+      id: "legacy-primary",
+      provider: primaryProvider,
+      serverUrl: primaryUrl,
+      ...(primaryUser ? { username: primaryUser } : {}),
+      ...(rec.giteaToken ? { token: rec.giteaToken } : {}),
+      ...(rec.sshKeyPath ? { sshKeyPath: rec.sshKeyPath } : {}),
+    });
+  }
+
+  if (hasGithubSlot) {
+    const ghUser =
+      member?.githubUsername ||
+      (rec.gitProvider === "github" || member?.gitProvider === "github"
+        ? member?.gitUsername || rec.httpUsername
+        : undefined);
+    out.push({
+      id: "legacy-github",
+      provider: "github",
+      serverUrl: "https://github.com",
+      ...(ghUser ? { username: ghUser } : {}),
+      ...(rec.githubToken ? { token: rec.githubToken } : {}),
+      ...(!hasGiteaSlot && rec.sshKeyPath ? { sshKeyPath: rec.sshKeyPath } : {}),
+    });
+  }
+
+  if (!hasGiteaSlot && !hasGithubSlot && rec.sshKeyPath) {
+    const sshProvider = rec.gitProvider ?? member?.gitProvider ?? "generic";
+    const sshUrl = sshProvider === "github" ? "https://github.com" : "";
+    const sshUser = member?.gitUsername || rec.httpUsername;
+    out.push({
+      id: "legacy-ssh",
+      provider: sshProvider,
+      serverUrl: sshUrl,
+      ...(sshUser ? { username: sshUser } : {}),
+      sshKeyPath: rec.sshKeyPath,
+    });
+  }
+
+  return out;
 }
 
 interface SecretsFilePayload {
@@ -149,18 +298,43 @@ export class SecretStore {
     return map;
   }
 
+  private getMemberPlatformBindingsMap(
+    roster: readonly TeamMemberProfile[],
+  ): Record<string, readonly MemberPlatformBindingHint[]> {
+    const secrets = this.readSecretsFile().secrets;
+    const rosterById = new Map(roster.map((m) => [m.id, m]));
+    const map: Record<string, readonly MemberPlatformBindingHint[]> = {};
+    for (const [id, rec] of Object.entries(secrets)) {
+      const entries = resolveEffectivePlatformCredentials(rec, rosterById.get(id));
+      if (entries.length > 0) {
+        map[id] = entries
+          .filter((e) => Boolean(e.serverUrl))
+          .map((e) => ({
+            provider: e.provider,
+            serverUrl: e.serverUrl,
+            username: e.username ?? null,
+          }));
+      }
+    }
+    return map;
+  }
+
   private getEffectiveDiscoveryOptions(
     settingsMembers: readonly TeamMemberProfile[] = [],
     overrideOptions?: HostDiscoveryOptions,
   ): HostDiscoveryOptions {
+    const roster =
+      overrideOptions?.existingRosterMembers ?? this.getEffectiveRoster(settingsMembers);
     return {
       ...this.hostDiscoveryOptions,
       ...(this.hostTeaConfigPaths ? { hostTeaConfigPaths: this.hostTeaConfigPaths } : {}),
       ...overrideOptions,
-      existingRosterMembers:
-        overrideOptions?.existingRosterMembers ?? this.getEffectiveRoster(settingsMembers),
+      existingRosterMembers: roster,
       existingMemberGiteaUrls:
         overrideOptions?.existingMemberGiteaUrls ?? this.getMemberGiteaUrlsMap(),
+      existingMemberPlatformBindings:
+        overrideOptions?.existingMemberPlatformBindings ??
+        this.getMemberPlatformBindingsMap(roster),
     };
   }
 
@@ -229,6 +403,100 @@ export class SecretStore {
 
     const secretsData = this.readSecretsFile();
     const prevSecret = secretsData.secrets[member.id];
+
+    // Multi-platform credentials path (authoritative array replacement with per-entry secret preservation)
+    if (validatedCredentials?.platformCredentials !== undefined) {
+      const prevEntries = resolveEffectivePlatformCredentials(prevSecret, existingMember);
+      const prevById = new Map(prevEntries.map((entry) => [entry.id, entry]));
+      const usedIds = new Set<string>();
+      const resolvedEntries: PlatformCredentialRecord[] = [];
+
+      for (const rawEntry of validatedCredentials.platformCredentials) {
+        const resolved = this.resolvePlatformCredentialEntry(
+          rawEntry,
+          prevById,
+          prevEntries,
+          usedIds,
+        );
+        if (resolved) {
+          resolvedEntries.push(resolved);
+        }
+      }
+
+      const firstGithubWithToken = resolvedEntries.find(
+        (e) => e.provider === "github" && Boolean(e.token),
+      );
+      const firstGiteaWithToken = resolvedEntries.find(
+        (e) => e.provider === "gitea" && Boolean(e.token),
+      );
+      const firstNonGithubWithToken =
+        firstGiteaWithToken ??
+        resolvedEntries.find((e) => e.provider !== "github" && Boolean(e.token));
+      const firstNonGithub =
+        firstNonGithubWithToken ?? resolvedEntries.find((e) => e.provider !== "github");
+      const firstGithub =
+        firstGithubWithToken ?? resolvedEntries.find((e) => e.provider === "github");
+      const firstWithSsh = resolvedEntries.find((e) => Boolean(e.sshKeyPath));
+
+      const primaryEntry =
+        firstNonGithubWithToken ??
+        firstGithubWithToken ??
+        firstNonGithub ??
+        firstGithub ??
+        resolvedEntries[0];
+
+      const nextProfile: TeamMemberProfile = {
+        ...member,
+        ...(primaryEntry ? { gitProvider: primaryEntry.provider } : {}),
+      };
+      if (firstNonGithub?.username) {
+        nextProfile.giteaUsername = firstNonGithub.username;
+      } else if (resolvedEntries.length === 0) {
+        delete nextProfile.giteaUsername;
+      }
+      if (firstGithub?.username) {
+        nextProfile.githubUsername = firstGithub.username;
+      } else if (resolvedEntries.length === 0) {
+        delete nextProfile.githubUsername;
+      }
+      if (primaryEntry?.username) {
+        nextProfile.gitUsername = primaryEntry.username;
+      } else if (resolvedEntries.length === 0) {
+        delete nextProfile.gitUsername;
+      }
+
+      member = TeamMemberProfileSchema.parse(nextProfile);
+
+      if (existingIdx >= 0) {
+        roster.members[existingIdx] = member;
+      } else {
+        roster.members.push(member);
+      }
+      roster.removedIds = roster.removedIds.filter((id) => id !== member.id);
+      this.writeRosterFile(roster);
+
+      if (resolvedEntries.length > 0) {
+        const nextSecret: MemberSecretRecord = {
+          updatedAt: new Date().toISOString(),
+          platformCredentials: resolvedEntries,
+          ...(primaryEntry ? { gitProvider: primaryEntry.provider } : {}),
+          ...(primaryEntry?.username ? { httpUsername: primaryEntry.username } : {}),
+          ...(firstNonGithubWithToken?.token ? { giteaToken: firstNonGithubWithToken.token } : {}),
+          ...(firstNonGithub?.serverUrl ? { giteaUrl: firstNonGithub.serverUrl } : {}),
+          ...(firstGithubWithToken?.token ? { githubToken: firstGithubWithToken.token } : {}),
+          ...(firstWithSsh?.sshKeyPath ? { sshKeyPath: firstWithSsh.sshKeyPath } : {}),
+        };
+        secretsData.secrets[member.id] = nextSecret;
+      } else {
+        delete secretsData.secrets[member.id];
+      }
+      this.writeSecretsFile(secretsData);
+
+      return {
+        ...member,
+        credentials: this.toCredentialStatus(secretsData.secrets[member.id], member),
+      };
+    }
 
     let effectiveGiteaToken = validatedCredentials?.giteaToken;
     let effectiveGiteaUrl = validatedCredentials?.giteaUrl;
@@ -371,6 +639,8 @@ export class SecretStore {
     const nextSecret: MemberSecretRecord = { ...baseSecret, updatedAt: new Date().toISOString() };
 
     if (validatedCredentials !== undefined) {
+      // Legacy single-slot write supersedes any prior platformCredentials array so both stay consistent
+      delete nextSecret.platformCredentials;
       const applyField = (
         key: "giteaToken" | "giteaUrl" | "githubToken" | "sshKeyPath",
         raw: string | null | undefined,
@@ -412,7 +682,8 @@ export class SecretStore {
       nextSecret.giteaToken ||
       nextSecret.giteaUrl ||
       nextSecret.githubToken ||
-      nextSecret.sshKeyPath,
+      nextSecret.sshKeyPath ||
+      (nextSecret.platformCredentials && nextSecret.platformCredentials.length > 0),
     );
     if (hasAnyValue) {
       secretsData.secrets[member.id] = nextSecret;
@@ -424,6 +695,83 @@ export class SecretStore {
     return {
       ...member,
       credentials: this.toCredentialStatus(secretsData.secrets[member.id], member),
+    };
+  }
+
+  private resolvePlatformCredentialEntry(
+    rawEntry: PlatformCredentialInput,
+    prevById: ReadonlyMap<string, PlatformCredentialRecord>,
+    prevEntries: readonly PlatformCredentialRecord[],
+    usedIds: Set<string>,
+  ): PlatformCredentialRecord | null {
+    let provider: GitProviderKind = rawEntry.provider;
+    let discoveredToken: string | undefined;
+    let discoveredSshKey: string | undefined;
+    let discoveredUrl: string | undefined;
+    let discoveredUsername: string | undefined;
+
+    if (rawEntry.useDiscoveredLogin) {
+      const matched = findHostTeaLoginByName(rawEntry.useDiscoveredLogin, this.hostTeaConfigPaths, {
+        homeDir: this.hostDiscoveryOptions?.homeDir,
+        hostGlabConfigPaths: this.hostDiscoveryOptions?.hostGlabConfigPaths,
+        hostGhConfigPaths: this.hostDiscoveryOptions?.hostGhConfigPaths,
+      });
+      if (!matched) {
+        throw new Error(
+          `Host CLI login "${rawEntry.useDiscoveredLogin}" not found in local CLI config`,
+        );
+      }
+      provider = matched.gitProvider ?? provider;
+      discoveredToken = matched.token ?? undefined;
+      discoveredSshKey = matched.sshKeyPath ?? undefined;
+      discoveredUrl = matched.giteaUrl ?? undefined;
+      discoveredUsername = matched.giteaUsername || matched.loginName || undefined;
+    }
+
+    const serverUrl = normalizeServerUrlForProvider(
+      provider,
+      rawEntry.serverUrl !== undefined ? rawEntry.serverUrl : discoveredUrl,
+    );
+
+    const prevMatch =
+      (rawEntry.id ? prevById.get(rawEntry.id) : undefined) ??
+      (serverUrl
+        ? prevEntries.find((e) => e.provider === provider && e.serverUrl === serverUrl)
+        : undefined);
+
+    let token: string | undefined;
+    if (rawEntry.token === undefined) {
+      token = discoveredToken ?? prevMatch?.token;
+    } else if (rawEntry.token !== null && rawEntry.token.trim() !== "") {
+      token = rawEntry.token.trim();
+    }
+
+    let sshKeyPath: string | undefined;
+    if (rawEntry.sshKeyPath === undefined) {
+      sshKeyPath = discoveredSshKey ?? prevMatch?.sshKeyPath;
+    } else if (rawEntry.sshKeyPath !== null && rawEntry.sshKeyPath.trim() !== "") {
+      sshKeyPath = rawEntry.sshKeyPath.trim();
+    }
+
+    let username: string | undefined;
+    if (rawEntry.username === undefined) {
+      username = discoveredUsername ?? prevMatch?.username;
+    } else if (rawEntry.username !== null && rawEntry.username.trim() !== "") {
+      username = rawEntry.username.trim();
+    }
+
+    if (!token && !sshKeyPath) {
+      return null;
+    }
+
+    const id = makeCredentialSlugId(provider, serverUrl, usedIds, rawEntry.id ?? prevMatch?.id);
+    return {
+      id,
+      provider,
+      serverUrl,
+      ...(username ? { username } : {}),
+      ...(token ? { token } : {}),
+      ...(sshKeyPath ? { sshKeyPath } : {}),
     };
   }
 
@@ -596,6 +944,7 @@ export class SecretStore {
 
     const finalRoster = this.getEffectiveRoster(settingsMembers);
     const finalGiteaUrls = this.getMemberGiteaUrlsMap();
+    const finalPlatformBindings = this.getMemberPlatformBindingsMap(finalRoster);
     const discoveredAccounts = discovered.map((item) => ({
       ...item.publicAccount,
       alreadyInRoster: isAlreadyInRoster(
@@ -605,6 +954,7 @@ export class SecretStore {
         {
           giteaUrl: item.publicAccount.giteaUrl,
           memberGiteaUrls: finalGiteaUrls,
+          memberPlatformBindings: finalPlatformBindings,
         },
       ),
     }));
@@ -619,17 +969,44 @@ export class SecretStore {
     acc: DiscoveredHostAccount,
     roster: readonly TeamMemberProfile[],
     memberGiteaUrls: Readonly<Record<string, string | null | undefined>>,
+    memberPlatformBindings?: Readonly<Record<string, readonly MemberPlatformBindingHint[]>>,
   ): TeamMemberProfile | undefined {
     const byId = roster.find((m) => m.id === acc.suggestedId);
     if (byId) {
       return byId;
     }
-    if (!acc.giteaUsername) {
+
+    const lowerUser = acc.giteaUsername?.toLowerCase() ?? null;
+    const accProvider = acc.gitProvider ?? "gitea";
+    const parsedAccUrl = parseGiteaEndpoint(acc.giteaUrl);
+    const normalizedAccUrl = parsedAccUrl?.baseUrl ?? null;
+    const normalizedAccHost = parsedAccUrl?.host ?? null;
+
+    if (memberPlatformBindings && normalizedAccHost) {
+      const byBinding = roster.find((m) => {
+        const bindings = memberPlatformBindings[m.id];
+        if (!bindings || bindings.length === 0) {
+          return false;
+        }
+        return bindings.some((b) => {
+          const boundParsed = parseGiteaEndpoint(b.serverUrl);
+          if (!boundParsed || boundParsed.host !== normalizedAccHost) {
+            return false;
+          }
+          if (lowerUser && b.username) {
+            return b.username.toLowerCase() === lowerUser;
+          }
+          return true;
+        });
+      });
+      if (byBinding) {
+        return byBinding;
+      }
+    }
+
+    if (!lowerUser) {
       return undefined;
     }
-    const lowerUser = acc.giteaUsername.toLowerCase();
-    const accProvider = acc.gitProvider ?? "gitea";
-    const normalizedAccUrl = parseGiteaEndpoint(acc.giteaUrl)?.baseUrl ?? null;
     return roster.find((m) => {
       const candidateUser = (m.gitUsername || m.giteaUsername || m.githubUsername)?.toLowerCase();
       const matchesUser =
@@ -665,11 +1042,18 @@ export class SecretStore {
     let latestRoster = this.getEffectiveRoster(settingsMembers);
     const latestRemovedSet = new Set(this.getRemovedIds());
     let latestGiteaUrls = this.getMemberGiteaUrlsMap();
+    let latestPlatformBindings = this.getMemberPlatformBindingsMap(latestRoster);
 
     const hasExplicitFilter = input.loginNames !== undefined;
     const requestedSet = new Set(
       (input.loginNames ?? []).map((name) => name.trim().toLowerCase()).filter(Boolean),
     );
+    const explicitTargetMember = input.targetMemberId
+      ? latestRoster.find((m) => m.id === input.targetMemberId)
+      : undefined;
+    if (input.targetMemberId && !explicitTargetMember) {
+      throw new Error(`Target member "${input.targetMemberId}" not found in roster`);
+    }
 
     const importedIds: string[] = [];
 
@@ -682,6 +1066,7 @@ export class SecretStore {
         {
           giteaUrl: acc.giteaUrl,
           memberGiteaUrls: latestGiteaUrls,
+          memberPlatformBindings: latestPlatformBindings,
         },
       );
 
@@ -705,65 +1090,67 @@ export class SecretStore {
         if (latestRemovedSet.has(acc.suggestedId)) {
           continue;
         }
-        if (currentlyInRoster && !input.overwriteExistingCredentials) {
+        if (currentlyInRoster && !input.overwriteExistingCredentials && !explicitTargetMember) {
           continue;
         }
       }
 
-      const existingMember = this.findMatchingRosterMember(acc, latestRoster, latestGiteaUrls);
       const accProvider = acc.gitProvider ?? "gitea";
+      const targetMember = explicitTargetMember
+        ? (latestRoster.find((m) => m.id === explicitTargetMember.id) ?? explicitTargetMember)
+        : this.findMatchingRosterMember(acc, latestRoster, latestGiteaUrls, latestPlatformBindings);
 
-      if (existingMember) {
-        const existingSecrets = this.getMemberSecrets(existingMember.id);
-        const shouldOverwrite = input.overwriteExistingCredentials;
-        const nextProfile: TeamMemberProfileInput = { ...existingMember };
-        if (!existingMember.gitProvider && accProvider !== "gitea") {
-          nextProfile.gitProvider = accProvider;
-        }
-        if (acc.giteaUsername) {
-          if (!existingMember.gitUsername) {
-            nextProfile.gitUsername = acc.giteaUsername;
-          }
-          if (accProvider === "github") {
-            if (!existingMember.githubUsername) {
-              nextProfile.githubUsername = acc.giteaUsername;
-            }
-          } else if (!existingMember.giteaUsername) {
-            nextProfile.giteaUsername = acc.giteaUsername;
-          }
-        }
-        this.upsertMember(
-          nextProfile,
-          accProvider === "github"
-            ? {
-                gitProvider: "github",
-                githubToken:
-                  shouldOverwrite || !existingSecrets?.githubToken
-                    ? (item.rawToken ?? undefined)
-                    : undefined,
-                sshKeyPath:
-                  shouldOverwrite || !existingSecrets?.sshKeyPath
-                    ? (item.rawSshKeyPath ?? undefined)
-                    : undefined,
-              }
-            : {
-                ...(accProvider !== "gitea" ? { gitProvider: accProvider } : {}),
-                giteaToken:
-                  shouldOverwrite || !existingSecrets?.giteaToken
-                    ? (item.rawToken ?? undefined)
-                    : undefined,
-                giteaUrl:
-                  shouldOverwrite || !existingSecrets?.giteaUrl
-                    ? (acc.giteaUrl ?? undefined)
-                    : undefined,
-                sshKeyPath:
-                  shouldOverwrite || !existingSecrets?.sshKeyPath
-                    ? (item.rawSshKeyPath ?? undefined)
-                    : undefined,
-              },
+      if (targetMember) {
+        const existingSecrets = this.getMemberSecrets(targetMember.id);
+        const existingEntries = resolveEffectivePlatformCredentials(existingSecrets, targetMember);
+        const targetServerUrl = normalizeServerUrlForProvider(accProvider, acc.giteaUrl);
+        const nextPlatformInputs: PlatformCredentialInput[] = existingEntries.map((entry) => ({
+          id: entry.id,
+          provider: entry.provider,
+          serverUrl: entry.serverUrl,
+          username: entry.username ?? null,
+        }));
+        const matchIdx = existingEntries.findIndex(
+          (entry) => entry.provider === accProvider && entry.serverUrl === targetServerUrl,
         );
-        importedIds.push(existingMember.id);
+        const existingMatch = matchIdx >= 0 ? existingEntries[matchIdx] : undefined;
+        const incomingInput: PlatformCredentialInput = {
+          ...(existingMatch ? { id: existingMatch.id } : {}),
+          provider: accProvider,
+          serverUrl: targetServerUrl,
+          username: acc.giteaUsername ?? existingMatch?.username ?? null,
+          token:
+            input.overwriteExistingCredentials || !existingMatch?.token
+              ? (item.rawToken ?? undefined)
+              : undefined,
+          sshKeyPath:
+            input.overwriteExistingCredentials || !existingMatch?.sshKeyPath
+              ? (item.rawSshKeyPath ?? undefined)
+              : undefined,
+        };
+        if (matchIdx >= 0) {
+          nextPlatformInputs[matchIdx] = incomingInput;
+        } else {
+          nextPlatformInputs.push(incomingInput);
+        }
+        this.upsertMember(targetMember, { platformCredentials: nextPlatformInputs });
+        if (!importedIds.includes(targetMember.id)) {
+          importedIds.push(targetMember.id);
+        }
       } else {
+        const targetServerUrl = normalizeServerUrlForProvider(accProvider, acc.giteaUrl);
+        const initialCreds: PlatformCredentialInput[] =
+          item.rawToken || item.rawSshKeyPath
+            ? [
+                {
+                  provider: accProvider,
+                  serverUrl: targetServerUrl,
+                  username: acc.giteaUsername ?? null,
+                  ...(item.rawToken ? { token: item.rawToken } : {}),
+                  ...(item.rawSshKeyPath ? { sshKeyPath: item.rawSshKeyPath } : {}),
+                },
+              ]
+            : [];
         this.upsertMember(
           {
             id: acc.suggestedId,
@@ -773,31 +1160,24 @@ export class SecretStore {
             ...(acc.giteaUsername
               ? accProvider === "github"
                 ? { githubUsername: acc.giteaUsername, gitUsername: acc.giteaUsername }
-                : { giteaUsername: acc.giteaUsername }
+                : { giteaUsername: acc.giteaUsername, gitUsername: acc.giteaUsername }
               : {}),
             enabled: true,
           },
-          accProvider === "github"
-            ? {
-                gitProvider: "github",
-                githubToken: item.rawToken ?? undefined,
-                sshKeyPath: item.rawSshKeyPath ?? undefined,
-              }
-            : {
-                ...(accProvider !== "gitea" ? { gitProvider: accProvider } : {}),
-                giteaToken: item.rawToken ?? undefined,
-                giteaUrl: acc.giteaUrl ?? undefined,
-                sshKeyPath: item.rawSshKeyPath ?? undefined,
-              },
+          initialCreds.length > 0 ? { platformCredentials: initialCreds } : undefined,
         );
-        importedIds.push(acc.suggestedId);
+        if (!importedIds.includes(acc.suggestedId)) {
+          importedIds.push(acc.suggestedId);
+        }
       }
       latestRoster = this.getEffectiveRoster(settingsMembers);
       latestGiteaUrls = this.getMemberGiteaUrlsMap();
+      latestPlatformBindings = this.getMemberPlatformBindingsMap(latestRoster);
     }
 
     const finalRoster = this.getEffectiveRoster(settingsMembers);
     const finalGiteaUrls = this.getMemberGiteaUrlsMap();
+    const finalPlatformBindings = this.getMemberPlatformBindingsMap(finalRoster);
     const members = this.getRosterStatuses(settingsMembers);
     const discoveredAccounts = discovered.map((item) => ({
       ...item.publicAccount,
@@ -808,6 +1188,7 @@ export class SecretStore {
         {
           giteaUrl: item.publicAccount.giteaUrl,
           memberGiteaUrls: finalGiteaUrls,
+          memberPlatformBindings: finalPlatformBindings,
         },
       ),
     }));
@@ -874,6 +1255,22 @@ export class SecretStore {
       }
     }
 
+    const effectivePlatforms = resolveEffectivePlatformCredentials(rec, member);
+    const platformCredentials: PlatformCredentialStatus[] = effectivePlatforms.map((entry) => {
+      const tokenPreview = maskSecret(entry.token);
+      const sshPreview = formatSshKeyPathPreview(entry.sshKeyPath);
+      return {
+        id: entry.id,
+        provider: entry.provider,
+        serverUrl: entry.serverUrl,
+        username: entry.username ?? null,
+        hasToken: tokenPreview !== null,
+        tokenPreview,
+        hasSshKey: sshPreview !== null,
+        sshKeyPathPreview: sshPreview,
+      };
+    });
+
     return {
       gitProvider,
       hasHttpToken,
@@ -886,6 +1283,7 @@ export class SecretStore {
       githubTokenPreview,
       hasSshKey,
       sshKeyPathPreview,
+      platformCredentials,
     };
   }
 }

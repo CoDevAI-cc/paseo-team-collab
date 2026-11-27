@@ -77,6 +77,12 @@ export type FetchGiteaUserProfileFn = (params: {
   signal?: AbortSignal;
 }) => Promise<GiteaUserProfileResponse | null>;
 
+export interface MemberPlatformBindingHint {
+  provider: GitProviderKind;
+  serverUrl: string;
+  username?: string | null;
+}
+
 export interface HostDiscoveryOptions {
   hostTeaConfigPaths?: readonly string[];
   hostGlabConfigPaths?: readonly string[];
@@ -84,6 +90,7 @@ export interface HostDiscoveryOptions {
   homeDir?: string;
   existingRosterMembers?: readonly TeamMemberProfile[];
   existingMemberGiteaUrls?: Readonly<Record<string, string | null | undefined>>;
+  existingMemberPlatformBindings?: Readonly<Record<string, readonly MemberPlatformBindingHint[]>>;
   gitGlobalIdentity?: GitGlobalIdentity | (() => Promise<GitGlobalIdentity>);
   gitGlobalConfigPath?: string;
   fetchUserProfile?: FetchGiteaUserProfileFn | null;
@@ -907,14 +914,35 @@ export function isAlreadyInRoster(
   options?: {
     giteaUrl?: string | null;
     memberGiteaUrls?: Readonly<Record<string, string | null | undefined>>;
+    memberPlatformBindings?: Readonly<Record<string, readonly MemberPlatformBindingHint[]>>;
   },
 ): boolean {
   const lowerGiteaUser = giteaUsername?.toLowerCase() ?? null;
   const normalizedAccUrl = parseGiteaEndpoint(options?.giteaUrl)?.baseUrl ?? null;
+  const normalizedAccHost = parseGiteaEndpoint(options?.giteaUrl)?.host ?? null;
+
   return existingRosterMembers.some((m) => {
     if (m.id === suggestedId) {
       return true;
     }
+
+    const bindings = options?.memberPlatformBindings?.[m.id];
+    if (bindings && bindings.length > 0 && normalizedAccHost) {
+      const boundMatch = bindings.some((b) => {
+        const boundParsed = parseGiteaEndpoint(b.serverUrl);
+        if (!boundParsed || boundParsed.host !== normalizedAccHost) {
+          return false;
+        }
+        if (lowerGiteaUser && b.username) {
+          return b.username.toLowerCase() === lowerGiteaUser;
+        }
+        return true;
+      });
+      if (boundMatch) {
+        return true;
+      }
+    }
+
     const existingUsername = (m.gitUsername || m.giteaUsername || m.githubUsername)?.toLowerCase();
     if (lowerGiteaUser !== null && existingUsername === lowerGiteaUser) {
       const normalizedExistingUrl =
@@ -1009,6 +1037,7 @@ export async function discoverHostAccountsWithSecrets(
   const homeDir = options?.homeDir ?? os.homedir();
   const existingRoster = options?.existingRosterMembers ?? [];
   const existingMemberGiteaUrls = options?.existingMemberGiteaUrls;
+  const existingMemberPlatformBindings = options?.existingMemberPlatformBindings;
   const { glabPaths, ghPaths } = resolveEffectiveCliPaths(options);
   const teaLogins = readHostTeaLogins(options?.hostTeaConfigPaths, { homeDir });
   const glabLogins = readHostGlabLogins(glabPaths, { homeDir });
@@ -1172,6 +1201,7 @@ export async function discoverHostAccountsWithSecrets(
         alreadyInRoster: isAlreadyInRoster(suggestedId, effectiveGiteaUsername, existingRoster, {
           giteaUrl: login.giteaUrl,
           memberGiteaUrls: existingMemberGiteaUrls,
+          memberPlatformBindings: existingMemberPlatformBindings,
         }),
       });
 

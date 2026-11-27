@@ -19,8 +19,8 @@ import {
   type WorkspaceGuardState,
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
-import { buildSshCommand, type GitConfigurator } from "./git-configurator.js";
-import type { SecretStore } from "./secret-store.js";
+import { buildSshCommand, parseGiteaEndpoint, type GitConfigurator } from "./git-configurator.js";
+import { resolveEffectivePlatformCredentials, type SecretStore } from "./secret-store.js";
 
 type PaseoApiType = PluginHandlerContext["paseo"];
 type PermissionRequestType = PluginHookPayload<"agent.permission.before">["request"];
@@ -1477,6 +1477,10 @@ export class AttributionGuard {
       };
       const secrets = this.secretStore.getMemberSecrets(owner.id);
       const shims = this.gitConfigurator.ensureMemberShims(member, secrets);
+      const originHost = request.cwd
+        ? await this.gitConfigurator.resolveRepoOriginHost(request.cwd)
+        : null;
+      const platforms = resolveEffectivePlatformCredentials(secrets, member);
 
       nextEnv.TEAM_COLLAB_OWNER_ID = member.id;
       nextEnv.GIT_AUTHOR_NAME = member.name;
@@ -1484,27 +1488,48 @@ export class AttributionGuard {
       nextEnv.GIT_COMMITTER_NAME = member.name;
       nextEnv.GIT_COMMITTER_EMAIL = member.email;
 
-      if (secrets?.sshKeyPath) {
+      const matchedSshKeyPath = this.gitConfigurator.resolveSshKeyForHost(
+        member,
+        secrets,
+        originHost,
+      );
+      if (matchedSshKeyPath) {
         try {
-          nextEnv.GIT_SSH_COMMAND = buildSshCommand(secrets.sshKeyPath);
+          nextEnv.GIT_SSH_COMMAND = buildSshCommand(matchedSshKeyPath);
         } catch {
           // Ignore invalid sshKeyPath at open time
         }
       }
-      const effectiveProvider = secrets?.gitProvider ?? member.gitProvider ?? "gitea";
-      if (secrets?.githubToken) {
-        nextEnv.GH_TOKEN = secrets.githubToken;
-        nextEnv.GITHUB_TOKEN = secrets.githubToken;
-      }
-      if (secrets?.giteaToken) {
-        if (effectiveProvider === "gitlab") {
-          nextEnv.GITLAB_TOKEN = secrets.giteaToken;
-          nextEnv.GITLAB_HOST =
-            this.gitConfigurator.resolveEffectiveGiteaUrl(secrets.giteaUrl, "gitlab") ??
-            "https://gitlab.com";
-        } else if (effectiveProvider === "gitea") {
-          nextEnv.GITEA_TOKEN = secrets.giteaToken;
+
+      const pickPlatformToken = (provider: "github" | "gitea" | "gitlab") => {
+        const candidates = platforms.filter((e) => e.provider === provider && Boolean(e.token));
+        if (candidates.length === 0) return null;
+        if (originHost) {
+          const exact = candidates.find(
+            (e) => parseGiteaEndpoint(e.serverUrl)?.hostname === originHost,
+          );
+          if (exact) return exact;
         }
+        return candidates[0];
+      };
+
+      const githubEntry = pickPlatformToken("github");
+      if (githubEntry?.token) {
+        nextEnv.GH_TOKEN = githubEntry.token;
+        nextEnv.GITHUB_TOKEN = githubEntry.token;
+      }
+
+      const giteaEntry = pickPlatformToken("gitea");
+      if (giteaEntry?.token) {
+        nextEnv.GITEA_TOKEN = giteaEntry.token;
+      }
+
+      const gitlabEntry = pickPlatformToken("gitlab");
+      if (gitlabEntry?.token) {
+        nextEnv.GITLAB_TOKEN = gitlabEntry.token;
+        nextEnv.GITLAB_HOST =
+          this.gitConfigurator.resolveEffectiveGiteaUrl(gitlabEntry.serverUrl, "gitlab") ??
+          "https://gitlab.com";
       }
       if (shims.teaShimDir) {
         const basePath = nextEnv.PATH || process.env.PATH || "";
