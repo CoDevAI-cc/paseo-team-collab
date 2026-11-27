@@ -225,6 +225,16 @@ export function computeQuickFilterCounts(
   return counts;
 }
 
+function compareWorkspaceKeys(aKey: string, bKey: string): number {
+  if (aKey < bKey) {
+    return -1;
+  }
+  if (aKey > bKey) {
+    return 1;
+  }
+  return 0;
+}
+
 export function sortSidebarItems(
   items: readonly SidebarWorkspaceItem[],
   sortBy: SidebarSortBy,
@@ -249,7 +259,7 @@ export function sortSidebarItems(
       }
     }
 
-    return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+    return compareWorkspaceKeys(a.key, b.key);
   });
 }
 

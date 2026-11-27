@@ -22,6 +22,90 @@ import {
 } from "./shared/contracts.js";
 
 const SIDEBAR_SNAPSHOT_CACHE_TTL_MS = 5_000;
+const WORKSPACE_LIST_PAGE_LIMIT = 200;
+const MAX_WORKSPACE_LIST_PAGES = 20;
+
+export interface WorkspaceListPageInput {
+  page?: {
+    limit: number;
+    cursor?: string;
+  };
+}
+
+export interface WorkspaceListPageResult<TEntry> {
+  entries?: readonly TEntry[] | null;
+  pageInfo?: {
+    hasMore?: boolean;
+    nextCursor?: string | null;
+  } | null;
+}
+
+export interface WorkspaceListSource<TEntry> {
+  workspaces?: {
+    list?: (options?: WorkspaceListPageInput) => Promise<WorkspaceListPageResult<TEntry>>;
+  } | null;
+}
+
+function mergeWorkspacePageEntries<TEntry extends { id?: unknown }>(
+  entries: readonly TEntry[] | null | undefined,
+  merged: TEntry[],
+  indexById: Map<string, number>,
+): void {
+  if (!entries) {
+    return;
+  }
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    if (typeof entry.id === "string" && entry.id.length > 0) {
+      const existingIndex = indexById.get(entry.id);
+      if (existingIndex === undefined) {
+        indexById.set(entry.id, merged.length);
+        merged.push(entry);
+      } else {
+        merged[existingIndex] = entry;
+      }
+    } else {
+      merged.push(entry);
+    }
+  }
+}
+
+export async function listAllWorkspaces<TEntry extends { id?: unknown }>(
+  paseo: WorkspaceListSource<TEntry> | null | undefined,
+): Promise<TEntry[]> {
+  const workspacesApi = paseo?.workspaces;
+  const listFn = workspacesApi?.list;
+  if (typeof listFn !== "function") {
+    return [];
+  }
+
+  const merged: TEntry[] = [];
+  const indexById = new Map<string, number>();
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+
+  for (let pageIndex = 0; pageIndex < MAX_WORKSPACE_LIST_PAGES; pageIndex += 1) {
+    const page = cursor
+      ? { limit: WORKSPACE_LIST_PAGE_LIMIT, cursor }
+      : { limit: WORKSPACE_LIST_PAGE_LIMIT };
+    const result = await listFn.call(workspacesApi, { page });
+    mergeWorkspacePageEntries(result?.entries, merged, indexById);
+
+    const hasMore = result?.pageInfo?.hasMore === true;
+    const rawNextCursor = result?.pageInfo?.nextCursor;
+    const nextCursor =
+      typeof rawNextCursor === "string" && rawNextCursor.length > 0 ? rawNextCursor : undefined;
+    if (!hasMore || !nextCursor || seenCursors.has(nextCursor)) {
+      break;
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+
+  return merged;
+}
 
 export interface ContributeTeamCollabOptions {
   dataDir?: string;
@@ -210,25 +294,23 @@ export default function contribute(
       metadata?: unknown;
     }> = [];
 
-    if (paseo?.workspaces?.list) {
-      try {
-        const listed = await paseo.workspaces.list();
-        for (const ws of listed.entries ?? []) {
-          if (!ws || typeof ws.id !== "string") continue;
-          if (ws.archivingAt) continue;
-          if ((ws as { background?: boolean }).background) continue;
-          const dir = ws.workspaceDirectory ?? ws.projectRootPath;
-          if (dir) {
-            trackRepoDir(dir);
-          }
-          if (filterSet && !filterSet.has(ws.id)) {
-            continue;
-          }
-          activeWorkspaces.push(ws);
+    try {
+      const entries = await listAllWorkspaces(paseo);
+      for (const ws of entries) {
+        if (!ws || typeof ws.id !== "string") continue;
+        if (ws.archivingAt) continue;
+        if ((ws as { background?: boolean }).background) continue;
+        const dir = ws.workspaceDirectory ?? ws.projectRootPath;
+        if (dir) {
+          trackRepoDir(dir);
         }
-      } catch {
-        // Degrade gracefully if workspace listing fails
+        if (filterSet && !filterSet.has(ws.id)) {
+          continue;
+        }
+        activeWorkspaces.push(ws);
       }
+    } catch {
+      // Degrade gracefully if workspace listing fails
     }
 
     const policies = getPolicies();
@@ -261,19 +343,17 @@ export default function contribute(
 
   // 5. Usage Query RPC
   server.handle(teamCollabUsageQueryRpc, async (input, { paseo }) => {
-    if (paseo?.workspaces?.list) {
-      try {
-        const listed = await paseo.workspaces.list();
-        for (const ws of listed.entries ?? []) {
-          if (ws.archivingAt) continue;
-          const dir = ws.workspaceDirectory ?? ws.projectRootPath;
-          if (dir) {
-            usageLedger.registerRepoDirectory(dir);
-          }
+    try {
+      const entries = await listAllWorkspaces(paseo);
+      for (const ws of entries) {
+        if (ws.archivingAt) continue;
+        const dir = ws.workspaceDirectory ?? ws.projectRootPath;
+        if (dir) {
+          usageLedger.registerRepoDirectory(dir);
         }
-      } catch {
-        // Ignore workspace discovery errors during query
       }
+    } catch {
+      // Ignore workspace discovery errors during query
     }
     return usageLedger.queryUsage(input);
   });

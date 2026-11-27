@@ -118,7 +118,7 @@ export default function contribute(client: PluginClientContext) {
             hostIdListeners.delete(listener);
           };
         },
-        localHosts: readLocalHostIds(),
+        localHosts: () => readLocalHostIds(),
         addSidebar: () =>
           client.addSidebarView({
             id: "team-collab-workspaces",
@@ -358,6 +358,18 @@ export default function contribute(client: PluginClientContext) {
     }
   };
 
+  const resolveHeaderOwnerIcon = (
+    owner: ReturnType<typeof parseWorkspaceOwnerMetadata>,
+  ): "Bot" | "UserCheck" | "AlertTriangle" => {
+    if (!owner) {
+      return "AlertTriangle";
+    }
+    if (owner.kind === "bot") {
+      return "Bot";
+    }
+    return "UserCheck";
+  };
+
   const syncHeaderButton = (workspaceId: string) => {
     if (stopped || typeof client.addHeaderButton !== "function") {
       return;
@@ -370,7 +382,7 @@ export default function contribute(client: PluginClientContext) {
     const owner = getLiveWorkspaceRecord(workspaceId)?.owner ?? null;
     const signature = owner ? `claimed:${owner.kind}:${owner.id}:${owner.name}` : "unclaimed";
 
-    const icon = owner ? (owner.kind === "bot" ? "Bot" : "UserCheck") : "AlertTriangle";
+    const icon = resolveHeaderOwnerIcon(owner);
     const title = owner
       ? messages.message("header.claimedTitle", {
           name: owner.name,

@@ -37,10 +37,14 @@ export interface TeamCollabHostRegistration {
   dispose(): void;
 }
 
+export const DEFAULT_LOCAL_HOST_WAIT_MS = 2000;
+
+export type LocalHostCollection = ReadonlySet<string> | readonly string[];
+
 export interface PlaceTeamCollabSidebarOptions {
   getHostId: () => string | null;
   subscribeHost: (listener: () => void) => (() => void) | void;
-  localHosts?: ReadonlySet<string> | readonly string[];
+  localHosts?: LocalHostCollection | (() => LocalHostCollection);
   addSidebar: () => (() => void) | void;
   waitMs?: number;
 }
@@ -54,7 +58,7 @@ interface InternalHostRecord {
 interface InternalPlacementParticipant {
   id: number;
   getHostId: () => string | null;
-  localHostIds: Set<string>;
+  getLocalHostIds: () => ReadonlySet<string>;
   addSidebar: () => (() => void) | void;
   waitMs: number;
   waitExpired: boolean;
@@ -302,7 +306,7 @@ function selectPlacementWinner(state: GlobalRegistryV1State): InternalPlacementP
     if (!resolvedId) {
       continue;
     }
-    if (participant.localHostIds.has(resolvedId)) {
+    if (participant.getLocalHostIds().has(resolvedId)) {
       localCandidates.push({ hostId: resolvedId, participant });
     } else {
       remoteCandidates.push({ hostId: resolvedId, participant });
@@ -347,16 +351,43 @@ function reconcileSidebarPlacement(state: GlobalRegistryV1State): void {
   }
 }
 
+function toReadonlyHostSet(source: LocalHostCollection): ReadonlySet<string> {
+  if (source instanceof Set) {
+    return source;
+  }
+  return new Set<string>(source);
+}
+
+function createLocalHostResolver(
+  localHosts: PlaceTeamCollabSidebarOptions["localHosts"],
+): () => ReadonlySet<string> {
+  if (localHosts === undefined) {
+    return () => readLocalHostIds();
+  }
+  if (typeof localHosts === "function") {
+    return () => {
+      try {
+        return toReadonlyHostSet(localHosts());
+      } catch {
+        return new Set<string>();
+      }
+    };
+  }
+  const staticSet = new Set<string>(localHosts);
+  return () => staticSet;
+}
+
 export function placeTeamCollabSidebar(options: PlaceTeamCollabSidebarOptions): () => void {
   const state = getRegistryState();
   const id = ++state.nextSeq;
-  const waitMs = options.waitMs !== undefined ? Math.max(0, options.waitMs) : 1500;
-  const localHostSet = new Set<string>(options.localHosts ?? readLocalHostIds());
+  const waitMs =
+    options.waitMs !== undefined ? Math.max(0, options.waitMs) : DEFAULT_LOCAL_HOST_WAIT_MS;
+  const getLocalHostIds = createLocalHostResolver(options.localHosts);
 
   const participant: InternalPlacementParticipant = {
     id,
     getHostId: options.getHostId,
-    localHostIds: localHostSet,
+    getLocalHostIds,
     addSidebar: options.addSidebar,
     waitMs,
     waitExpired: waitMs === 0,

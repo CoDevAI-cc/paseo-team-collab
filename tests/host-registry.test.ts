@@ -1,6 +1,16 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import contributeServer from "../index.server.js";
 import {
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  teamCollabMemberUpsertRpc,
+  teamCollabSidebarSnapshotRpc,
+  teamCollabUsageQueryRpc,
+  type TeamCollabSettings,
   type TeamCollabSidebarSnapshotOutput,
 } from "../shared/contracts.js";
 import {
@@ -153,7 +163,6 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       getHostId: () => "srv_alpha_remote",
       subscribeHost: () => () => {},
       localHosts: new Set(["srv_z_local"]),
-      waitMs: 1500,
       addSidebar: () => {
         activeSidebars += 1;
         events.push("mount:remote");
@@ -164,7 +173,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       },
     });
 
-    // Remote waits for up to waitMs for a local host
+    // Remote waits for up to default 2000ms window for a local host
     expect(activeSidebars).toBe(0);
 
     const cleanupLocal = placeTeamCollabSidebar({
@@ -174,7 +183,6 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
         return () => localListeners.delete(cb);
       },
       localHosts: new Set(["srv_z_local"]),
-      waitMs: 1500,
       addSidebar: () => {
         activeSidebars += 1;
         events.push("mount:local");
@@ -185,7 +193,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       },
     });
 
-    // Local resolves its hostId at 300ms (before 1500ms timeout) -> wins immediately!
+    // Local resolves its hostId at 300ms (before 2000ms timeout) -> wins immediately!
     vi.advanceTimersByTime(300);
     localHostId = "srv_z_local";
     for (const cb of localListeners) cb();
@@ -194,7 +202,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
     expect(events).toEqual(["mount:local"]);
 
     // Advancing past waitMs does NOT mount a second sidebar
-    vi.advanceTimersByTime(2000);
+    vi.advanceTimersByTime(2500);
     expect(activeSidebars).toBe(1);
     expect(events).toEqual(["mount:local"]);
 
@@ -208,14 +216,13 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
     expect(events).toEqual(["mount:local", "unmount:local", "mount:remote", "unmount:remote"]);
   });
 
-  it("falls back to lexicographically first non-null remote host after waitMs when no local host exists", () => {
+  it("falls back to lexicographically first non-null remote host after default 2000ms wait window when no local host exists", () => {
     const mounted: string[] = [];
 
     const cleanupZ = placeTeamCollabSidebar({
       getHostId: () => "srv_z_remote",
       subscribeHost: () => () => {},
       localHosts: new Set(["srv_local_absent"]),
-      waitMs: 1500,
       addSidebar: () => {
         mounted.push("srv_z_remote");
         return () => {
@@ -229,7 +236,6 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       getHostId: () => "srv_b_remote",
       subscribeHost: () => () => {},
       localHosts: new Set(["srv_local_absent"]),
-      waitMs: 1500,
       addSidebar: () => {
         mounted.push("srv_b_remote");
         return () => {
@@ -243,14 +249,13 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       getHostId: () => null,
       subscribeHost: () => () => {},
       localHosts: new Set(["srv_local_absent"]),
-      waitMs: 1500,
       addSidebar: () => {
         mounted.push("null_host");
         return () => {};
       },
     });
 
-    vi.advanceTimersByTime(1499);
+    vi.advanceTimersByTime(1999);
     expect(mounted).toEqual([]);
 
     vi.advanceTimersByTime(1);
@@ -262,6 +267,80 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
 
     cleanupZ();
     cleanupNull();
+    expect(mounted).toEqual([]);
+  });
+
+  it("evaluates functional localHosts dynamically on each election when @paseo:daemon-registry populates after registration", () => {
+    const { store, storage } = createFakeLocalStorage();
+    Object.defineProperty(globalThis, "localStorage", {
+      value: storage,
+      configurable: true,
+    });
+
+    const mounted: string[] = [];
+    let localHostId: string | null = null;
+    const localListeners = new Set<() => void>();
+
+    // At registration time (t = 0ms), @paseo:daemon-registry is not yet written
+    expect(readLocalHostIds().size).toBe(0);
+
+    const cleanupRemote = placeTeamCollabSidebar({
+      getHostId: () => "srv_alpha_remote",
+      subscribeHost: () => () => {},
+      localHosts: () => readLocalHostIds(),
+      addSidebar: () => {
+        mounted.push("srv_alpha_remote");
+        return () => {
+          const idx = mounted.indexOf("srv_alpha_remote");
+          if (idx >= 0) mounted.splice(idx, 1);
+        };
+      },
+    });
+
+    const cleanupLocal = placeTeamCollabSidebar({
+      getHostId: () => localHostId,
+      subscribeHost: (cb) => {
+        localListeners.add(cb);
+        return () => localListeners.delete(cb);
+      },
+      localHosts: () => readLocalHostIds(),
+      addSidebar: () => {
+        mounted.push("srv_z_local");
+        return () => {
+          const idx = mounted.indexOf("srv_z_local");
+          if (idx >= 0) mounted.splice(idx, 1);
+        };
+      },
+    });
+
+    expect(mounted).toEqual([]);
+
+    // Daemon registry populates at t = 400ms, before local hostId finishes resolving
+    vi.advanceTimersByTime(400);
+    store.set(
+      "@paseo:daemon-registry",
+      JSON.stringify([
+        {
+          serverId: "srv_z_local",
+          connections: [{ id: "c1", type: "directTcp", endpoint: "127.0.0.1:6767" }],
+        },
+      ]),
+    );
+
+    // Local hostId resolves at t = 500ms -> dynamic localHosts() recognizes srv_z_local immediately
+    vi.advanceTimersByTime(100);
+    localHostId = "srv_z_local";
+    for (const cb of localListeners) cb();
+
+    expect(mounted).toEqual(["srv_z_local"]);
+
+    // Advancing past the 2000ms window keeps srv_z_local as sole winner over srv_alpha_remote
+    vi.advanceTimersByTime(2000);
+    expect(mounted).toEqual(["srv_z_local"]);
+
+    cleanupLocal();
+    expect(mounted).toEqual(["srv_alpha_remote"]);
+    cleanupRemote();
     expect(mounted).toEqual([]);
   });
 
@@ -362,5 +441,224 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
     // Malformed @paseo:daemon-registry returns empty Set without throwing
     store.set("@paseo:daemon-registry", "not-valid-json");
     expect(readLocalHostIds().size).toBe(0);
+  });
+});
+
+describe("server workspace pagination across >200 daemon entries", () => {
+  let tempRoot: string;
+
+  beforeEach(() => {
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-pagination-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  it("paginates paseo.workspaces.list across multiple 200-item pages, deduplicates entries, and caps runaway cursors at 20 pages", async () => {
+    const page2RepoDir = path.join(tempRoot, "page2-repo");
+    fs.mkdirSync(page2RepoDir, { recursive: true });
+    const runGit = (args: string[]) =>
+      execFileSync("git", args, {
+        cwd: page2RepoDir,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: "0",
+          GIT_AUTHOR_NAME: "Alice",
+          GIT_AUTHOR_EMAIL: "alice@team.local",
+          GIT_COMMITTER_NAME: "Alice",
+          GIT_COMMITTER_EMAIL: "alice@team.local",
+        },
+      }).trim();
+    runGit(["init", "-b", "main"]);
+    runGit(["config", "user.name", "Alice"]);
+    runGit(["config", "user.email", "alice@team.local"]);
+    fs.writeFileSync(path.join(page2RepoDir, "README.md"), "# Page 2 Repo\n");
+    runGit(["add", "README.md"]);
+    runGit(["commit", "-m", "commit on page 2 workspace"]);
+
+    const rpcHandlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+    const currentSettings: TeamCollabSettings = { ...DEFAULT_TEAM_COLLAB_SETTINGS };
+
+    const fakeServer = {
+      registerSettings: () => ({
+        read: async () => ({
+          status: "ready" as const,
+          revision: "rev_1",
+          values: currentSettings,
+        }),
+        subscribe: () => () => {},
+      }),
+      handle: (
+        contract: { name: string },
+        handler: (input: unknown, ctx: unknown) => Promise<unknown>,
+      ) => {
+        rpcHandlers.set(contract.name, handler);
+      },
+      addHook: () => () => {},
+    } as unknown as PluginServerContext;
+
+    const cleanup = contributeServer(fakeServer, {
+      dataDir: path.join(tempRoot, "plugin-data"),
+      hostDiscovery: {
+        homeDir: path.join(tempRoot, "empty-home"),
+        hostTeaConfigPaths: [],
+      },
+    });
+
+    const page1Entries = Array.from({ length: 200 }, (_, idx) => ({
+      id: `ws_p1_${idx}`,
+      workspaceDirectory: null,
+      projectRootPath: null,
+      workspaceKind: "worktree",
+      archivingAt: null,
+      background: false,
+      metadata: {},
+    }));
+
+    const page2Entries = [
+      // Duplicate ID from page 1 to verify deduplication
+      {
+        id: "ws_p1_0",
+        workspaceDirectory: null,
+        projectRootPath: null,
+        workspaceKind: "worktree",
+        archivingAt: null,
+        background: false,
+        metadata: {},
+      },
+      ...Array.from({ length: 4 }, (_, idx) => ({
+        id: `ws_p2_${idx}`,
+        workspaceDirectory: null,
+        projectRootPath: null,
+        workspaceKind: "worktree",
+        archivingAt: null,
+        background: false,
+        metadata: {},
+      })),
+      {
+        id: "ws_p2_git",
+        workspaceDirectory: page2RepoDir,
+        projectRootPath: page2RepoDir,
+        workspaceKind: "worktree",
+        archivingAt: null,
+        background: false,
+        metadata: {},
+      },
+    ];
+
+    const recordedListOptions: unknown[] = [];
+    const paginatedPaseo = {
+      hosts: {
+        list: async () => ({
+          self: { serverId: "srv_paginated", label: "Paginated Host" },
+          hosts: [],
+        }),
+      },
+      workspaces: {
+        list: async (opts?: { page?: { limit: number; cursor?: string } }) => {
+          recordedListOptions.push(opts);
+          const cursor = opts?.page?.cursor;
+          if (!cursor) {
+            return {
+              entries: page1Entries,
+              pageInfo: { hasMore: true, nextCursor: "cur_page_2", prevCursor: null },
+            };
+          }
+          if (cursor === "cur_page_2") {
+            return {
+              entries: page2Entries,
+              pageInfo: { hasMore: false, nextCursor: null, prevCursor: "cur_page_1" },
+            };
+          }
+          return {
+            entries: [],
+            pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
+          };
+        },
+      },
+      agents: {
+        list: async () => ({ entries: [] }),
+      },
+    };
+
+    const callRpc = async <TOut>(
+      contract: {
+        name: string;
+        input: { parse: (v: unknown) => unknown };
+        output: { parse: (v: unknown) => TOut };
+      },
+      rawInput: unknown,
+      paseoCtx: unknown = paginatedPaseo,
+    ): Promise<TOut> => {
+      const handler = rpcHandlers.get(contract.name);
+      expect(handler).toBeTypeOf("function");
+      const parsedIn = contract.input.parse(rawInput);
+      const rawOut = await handler!(parsedIn, { paseo: paseoCtx });
+      return contract.output.parse(rawOut);
+    };
+
+    await callRpc(teamCollabMemberUpsertRpc, {
+      member: { id: "alice", name: "Alice", email: "alice@team.local", enabled: true },
+    });
+    recordedListOptions.length = 0;
+
+    // 1. teamCollabUsageQueryRpc discovers page2RepoDir on page 2 and attributes Alice's commit
+    const usageOut = await callRpc(teamCollabUsageQueryRpc, undefined);
+    expect(recordedListOptions).toEqual([
+      { page: { limit: 200 } },
+      { page: { limit: 200, cursor: "cur_page_2" } },
+    ]);
+    expect(usageOut.totals.commitCount).toBe(1);
+
+    // 2. teamCollabSidebarSnapshotRpc fetches all 205 deduplicated workspaces across pages
+    recordedListOptions.length = 0;
+    const snapOut = await callRpc(teamCollabSidebarSnapshotRpc, undefined);
+    expect(recordedListOptions).toEqual([
+      { page: { limit: 200 } },
+      { page: { limit: 200, cursor: "cur_page_2" } },
+    ]);
+    expect(snapOut.workspaceGuards).toHaveLength(205);
+    expect(snapOut.workspaceGuards.some((g) => g.workspaceId === "ws_p2_git")).toBe(true);
+
+    // 3. Safety cap prevents infinite loops when daemon returns runaway cursors (max 20 pages)
+    let runawayCalls = 0;
+    const runawayPaseo = {
+      workspaces: {
+        list: async () => {
+          runawayCalls += 1;
+          return {
+            entries: [
+              {
+                id: `ws_inf_${runawayCalls}`,
+                workspaceDirectory: null,
+                projectRootPath: null,
+                workspaceKind: "worktree",
+                archivingAt: null,
+                background: false,
+                metadata: {},
+              },
+            ],
+            pageInfo: {
+              hasMore: true,
+              nextCursor: `cur_inf_${runawayCalls}`,
+              prevCursor: null,
+            },
+          };
+        },
+      },
+    };
+    const cappedSnap = await callRpc(
+      teamCollabSidebarSnapshotRpc,
+      { workspaceIds: ["ws_inf_1", "ws_inf_20", "ws_inf_21"] },
+      runawayPaseo,
+    );
+    expect(runawayCalls).toBe(20);
+    expect(cappedSnap.workspaceGuards.map((g) => g.workspaceId)).toEqual(["ws_inf_1", "ws_inf_20"]);
+
+    if (typeof cleanup === "function") {
+      await cleanup();
+    }
   });
 });
