@@ -725,7 +725,7 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
     handle1.close();
   });
 
-  it("verifies zero nested ternaries across client/*.{ts,tsx}, zero nested Pressables, and wrap filter strip", () => {
+  it("verifies zero nested ternaries across client/*.{ts,tsx}, zero nested Pressables, and compact single-row filter strip", () => {
     const files = readdirSync(clientDir)
       .filter((f) => f.endsWith(".ts") || f.endsWith(".tsx"))
       .sort();
@@ -747,6 +747,9 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
     expect(findMaxNestedPressableDepth(rowSource)).toBeLessThanOrEqual(1);
     expect(findMaxNestedPressableDepth(viewSource)).toBeLessThanOrEqual(1);
     expect(viewSource).not.toContain("RNScrollView");
-    expect(viewSource).toContain('flexWrap: "wrap"');
+    expect(viewSource).not.toContain('flexWrap: "wrap"');
+    expect(viewSource).toMatch(
+      /filterPrimaryGroup:\s*\{[^}]*minWidth:\s*0[^}]*overflow:\s*"hidden"/,
+    );
   });
 });
