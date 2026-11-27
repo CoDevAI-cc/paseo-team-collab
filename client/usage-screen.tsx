@@ -40,6 +40,12 @@ const ALL_MEMBERS_FILTER: string = "__all__";
 type MemberFilterValue = string;
 type OptionalErrorText = string | null;
 
+interface MemberFilterOption {
+  value: string;
+  label: string;
+  isBot?: boolean;
+}
+
 export const TeamSidebarFooterItem = memo(function TeamSidebarFooterItem({
   currentScreen,
   openScreen,
@@ -85,14 +91,16 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
   const [rangePreset, setRangePreset] = useState<DateRangePreset>("30d");
   const [memberFilter, setMemberFilter] = useState<MemberFilterValue>(() => {
     const incoming = params?.memberId?.trim();
-    return incoming ? incoming : ALL_MEMBERS_FILTER;
+    return incoming || ALL_MEMBERS_FILTER;
   });
   const [refreshTick, setRefreshTick] = useState(0);
 
   useEffect(() => {
-    const incoming = params?.memberId?.trim();
-    if (incoming) {
-      setMemberFilter(incoming);
+    const trimmed = params?.memberId?.trim();
+    if (trimmed) {
+      setMemberFilter(trimmed);
+    } else {
+      setMemberFilter(ALL_MEMBERS_FILTER);
     }
   }, [params?.memberId]);
 
@@ -150,36 +158,44 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
   const enabledMembers = useMemo(() => members.filter((m) => m.enabled !== false), [members]);
 
   const memberFilterOptions = useMemo(() => {
-    const items: Array<{ id: string; label: string; isBot?: boolean }> = [
-      { id: ALL_MEMBERS_FILTER, label: t("usage.memberAll") },
+    const items: MemberFilterOption[] = [
+      { value: ALL_MEMBERS_FILTER, label: t("usage.memberAll") },
     ];
     const seen = new Set([ALL_MEMBERS_FILTER]);
 
     for (const m of members) {
       if (seen.has(m.id)) continue;
       seen.add(m.id);
-      items.push({ id: m.id, label: `@${m.id}` });
+      items.push({ value: m.id, label: `@${m.id}` });
     }
     if (usage) {
       for (const row of usage.byMember) {
         if (seen.has(row.ownerId)) continue;
         seen.add(row.ownerId);
         items.push({
-          id: row.ownerId,
+          value: row.ownerId,
           label: `@${row.ownerId}`,
           isBot: row.kind === "bot" || row.ownerId === SYSTEM_BOT_MEMBER_ID,
         });
       }
     }
     if (!seen.has(SYSTEM_BOT_MEMBER_ID)) {
+      seen.add(SYSTEM_BOT_MEMBER_ID);
       items.push({
-        id: SYSTEM_BOT_MEMBER_ID,
+        value: SYSTEM_BOT_MEMBER_ID,
         label: `@${SYSTEM_BOT_MEMBER_ID}`,
         isBot: true,
       });
     }
+    if (memberFilter !== ALL_MEMBERS_FILTER && !seen.has(memberFilter)) {
+      seen.add(memberFilter);
+      items.push({
+        value: memberFilter,
+        label: `@${memberFilter}`,
+      });
+    }
     return items;
-  }, [members, t, usage]);
+  }, [memberFilter, members, t, usage]);
 
   const rangeOptions: readonly SegmentedOption<DateRangePreset>[] = useMemo(
     () => [
@@ -382,15 +398,15 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
           <View style={styles.chipWrapRow}>
             {memberFilterOptions.map((opt) => (
               <IdentityChip
-                key={opt.id}
+                key={opt.value}
                 label={opt.label}
                 icon={opt.isBot ? "Bot" : undefined}
-                selected={memberFilter === opt.id}
-                mono={opt.id !== ALL_MEMBERS_FILTER}
+                selected={memberFilter === opt.value}
+                mono={opt.value !== ALL_MEMBERS_FILTER}
                 platform={layout.platform}
                 theme={theme}
                 compactLayout={layout.compact}
-                onPress={() => setMemberFilter(opt.id)}
+                onPress={() => setMemberFilter(opt.value)}
               />
             ))}
           </View>

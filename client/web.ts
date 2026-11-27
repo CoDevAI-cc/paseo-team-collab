@@ -361,6 +361,29 @@ function isLocalConnectionRecord(conn: unknown): boolean {
   return false;
 }
 
+function extractRegistryProfiles(parsed: unknown): unknown[] {
+  if (Array.isArray(parsed)) {
+    return parsed;
+  }
+  if (parsed && typeof parsed === "object") {
+    const hostsField = (parsed as { hosts?: unknown }).hosts;
+    if (Array.isArray(hostsField)) {
+      return hostsField;
+    }
+  }
+  return [];
+}
+
+function extractProfileServerId(rec: Record<string, unknown>): string | null {
+  if (typeof rec.serverId === "string" && rec.serverId.trim()) {
+    return rec.serverId.trim();
+  }
+  if (typeof rec.id === "string" && rec.id.trim()) {
+    return rec.id.trim();
+  }
+  return null;
+}
+
 export function readLocalHostIds(): ReadonlySet<string> {
   const localIds = new Set<string>();
   const storage = getWebLocalStorage();
@@ -374,21 +397,12 @@ export function readLocalHostIds(): ReadonlySet<string> {
       return localIds;
     }
     const parsed: unknown = JSON.parse(raw);
-    const profiles: unknown[] = Array.isArray(parsed)
-      ? parsed
-      : parsed && typeof parsed === "object" && Array.isArray((parsed as { hosts?: unknown }).hosts)
-        ? (parsed as { hosts: unknown[] }).hosts
-        : [];
+    const profiles = extractRegistryProfiles(parsed);
 
     for (const profile of profiles) {
       if (!profile || typeof profile !== "object") continue;
       const rec = profile as Record<string, unknown>;
-      const serverId =
-        typeof rec.serverId === "string" && rec.serverId.trim()
-          ? rec.serverId.trim()
-          : typeof rec.id === "string" && rec.id.trim()
-            ? rec.id.trim()
-            : null;
+      const serverId = extractProfileServerId(rec);
       if (!serverId) continue;
 
       if (Array.isArray(rec.connections)) {
@@ -634,23 +648,39 @@ export interface FloatingDetailRowSpec {
   mono?: boolean;
 }
 
-export interface FloatingDetailCardSpec {
-  anchor: { x: number; y: number; width: number; height: number };
-  fontSource?: unknown;
+export interface FloatingDetailCardColors {
+  surface1: string;
+  surface2: string;
+  border: string;
+  foreground: string;
+  foregroundMuted: string;
+}
+
+export interface FloatingDetailCardUpdateSpec {
   title: string;
   ariaLabel: string;
   rows: readonly FloatingDetailRowSpec[];
   labels: readonly string[];
   labelsHeading?: string;
-  colors: {
-    surface1: string;
-    surface2: string;
-    border: string;
-    foreground: string;
-    foregroundMuted: string;
-  };
-  onPointerPresence?: (inside: boolean) => void;
+  colors: FloatingDetailCardColors;
 }
+
+export interface FloatingDetailCardSpec extends FloatingDetailCardUpdateSpec {
+  anchor: { x: number; y: number; width: number; height: number };
+  fontSource?: unknown;
+  onPointerPresence?: (inside: boolean) => void;
+  onDismiss?: () => void;
+}
+
+export interface FloatingDetailCardHandle {
+  update(next: FloatingDetailCardUpdateSpec): void;
+  close(): void;
+}
+
+const NOOP_FLOATING_CARD_HANDLE: FloatingDetailCardHandle = {
+  update: () => {},
+  close: () => {},
+};
 
 const DEFAULT_WEB_FONT =
   '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
@@ -672,15 +702,76 @@ function readElementFontFamily(source: unknown): string {
   }
 }
 
-export function showFloatingDetailCard(spec: FloatingDetailCardSpec): () => void {
-  if (!canShowFloatingDetailCard()) {
+interface FloatingDetailRowDomSlot {
+  blockEl: MinimalDomNode;
+  labelEl: MinimalDomNode;
+  valueEl: MinimalDomNode;
+  subvalueEl: MinimalDomNode;
+}
+
+let activeFloatingCardDismiss: ((notifyOwner: boolean) => void) | null = null;
+
+export function dismissActiveFloatingDetailCard(): void {
+  activeFloatingCardDismiss?.(true);
+}
+
+export function subscribeWebOverlayDismiss(options: {
+  getInsideNodes(): readonly unknown[];
+  onDismiss(): void;
+}): () => void {
+  if (Platform.OS !== "web") {
     return () => {};
+  }
+  const win = (globalThis as { window?: MinimalWindow }).window;
+  if (!win || typeof win.addEventListener !== "function") {
+    return () => {};
+  }
+
+  const onPointerDown = (event: MinimalKeyboardOrMouseEvent) => {
+    const target = event.target;
+    const insideNodes = options.getInsideNodes();
+    for (const candidate of insideNodes) {
+      if (candidate && typeof candidate === "object") {
+        const domCandidate = candidate as MinimalDomNode;
+        if (domCandidate === target || domCandidate.contains?.(target)) {
+          return;
+        }
+      }
+    }
+    options.onDismiss();
+  };
+
+  const onKeyDown = (event: MinimalKeyboardOrMouseEvent) => {
+    if (event.isComposing) {
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation?.();
+      options.onDismiss();
+    }
+  };
+
+  win.addEventListener("pointerdown", onPointerDown, true);
+  win.addEventListener("keydown", onKeyDown, true);
+  return () => {
+    win.removeEventListener("pointerdown", onPointerDown, true);
+    win.removeEventListener("keydown", onKeyDown, true);
+  };
+}
+
+export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDetailCardHandle {
+  if (!canShowFloatingDetailCard()) {
+    return NOOP_FLOATING_CARD_HANDLE;
   }
   const doc = (globalThis as { document?: MinimalDocument }).document;
   const win = (globalThis as { window?: MinimalWindow }).window;
   if (!doc?.body || !win) {
-    return () => {};
+    return NOOP_FLOATING_CARD_HANDLE;
   }
+
+  // Enforce global mutual exclusion so at most one tooltip exists on screen
+  activeFloatingCardDismiss?.(true);
 
   const makeDiv = (style: Record<string, string>, text?: string): MinimalDomNode => {
     const el = doc.createElement("div");
@@ -709,7 +800,6 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): () => void
     fontVariantNumeric: "tabular-nums",
   });
   root.setAttribute("role", "tooltip");
-  root.setAttribute("aria-label", spec.ariaLabel);
   root.addEventListener("pointerenter", () => spec.onPointerPresence?.(true));
   root.addEventListener("pointerleave", () => spec.onPointerPresence?.(false));
 
@@ -729,134 +819,237 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): () => void
   });
   root.appendChild(card);
 
-  card.appendChild(
-    makeDiv(
-      {
-        fontSize: "13px",
-        fontWeight: "500",
-        color: spec.colors.foreground,
-        overflowWrap: "anywhere",
-        paddingBottom: "4px",
-        borderBottom: `1px solid ${spec.colors.border}`,
-      },
-      spec.title,
-    ),
-  );
+  const titleEl = makeDiv({
+    fontSize: "13px",
+    fontWeight: "500",
+    color: spec.colors.foreground,
+    overflowWrap: "anywhere",
+    paddingBottom: "4px",
+    borderBottom: `1px solid ${spec.colors.border}`,
+  });
+  card.appendChild(titleEl);
 
-  for (const row of spec.rows) {
-    const rowBlock = makeDiv({
-      display: "flex",
-      flexDirection: "column",
-      gap: "2px",
+  const rowsContainer = makeDiv({
+    display: "flex",
+    flexDirection: "column",
+    gap: "8px",
+  });
+  card.appendChild(rowsContainer);
+
+  const labelsBlock = makeDiv({
+    display: "none",
+    flexDirection: "column",
+    gap: "4px",
+    paddingTop: "4px",
+    borderTop: `1px solid ${spec.colors.border}`,
+  });
+  const labelsHeadingEl = makeDiv({
+    display: "none",
+    fontSize: "11px",
+    fontWeight: "500",
+    color: spec.colors.foregroundMuted,
+  });
+  const chipsWrap = makeDiv({
+    display: "flex",
+    flexWrap: "wrap",
+    gap: "4px",
+  });
+  labelsBlock.appendChild(labelsHeadingEl);
+  labelsBlock.appendChild(chipsWrap);
+  card.appendChild(labelsBlock);
+
+  const rowSlots: FloatingDetailRowDomSlot[] = [];
+  const chipSlots: MinimalDomNode[] = [];
+
+  const applyContent = (payload: FloatingDetailCardUpdateSpec) => {
+    root.setAttribute("aria-label", payload.ariaLabel);
+    Object.assign(card.style, {
+      border: `1px solid ${payload.colors.border}`,
+      backgroundColor: payload.colors.surface1,
+      color: payload.colors.foreground,
     });
-    rowBlock.appendChild(
-      makeDiv(
-        {
+
+    titleEl.textContent = payload.title;
+    Object.assign(titleEl.style, {
+      color: payload.colors.foreground,
+      borderBottom: `1px solid ${payload.colors.border}`,
+    });
+
+    for (let i = 0; i < payload.rows.length; i += 1) {
+      const row = payload.rows[i];
+      let slot = rowSlots[i];
+      if (!slot) {
+        const blockEl = makeDiv({
+          display: "flex",
+          flexDirection: "column",
+          gap: "2px",
+        });
+        const labelEl = makeDiv({
           fontSize: "11px",
           fontWeight: "500",
-          color: spec.colors.foregroundMuted,
-        },
-        row.label,
-      ),
-    );
-    rowBlock.appendChild(
-      makeDiv(
-        {
+          color: payload.colors.foregroundMuted,
+        });
+        const valueEl = makeDiv({
           fontSize: "12px",
           fontWeight: "400",
-          color: row.valueColor ?? spec.colors.foreground,
-          fontFamily: row.mono ? DEFAULT_WEB_MONO : "inherit",
           overflowWrap: "anywhere",
-        },
-        row.value,
-      ),
-    );
-    if (row.subvalue) {
-      rowBlock.appendChild(
-        makeDiv(
-          {
-            fontSize: "11px",
-            fontWeight: "400",
-            color: spec.colors.foregroundMuted,
-            fontFamily: row.mono ? DEFAULT_WEB_MONO : "inherit",
-            overflowWrap: "anywhere",
-          },
-          row.subvalue,
-        ),
-      );
-    }
-    card.appendChild(rowBlock);
-  }
+        });
+        const subvalueEl = makeDiv({
+          display: "none",
+          fontSize: "11px",
+          fontWeight: "400",
+          overflowWrap: "anywhere",
+        });
+        blockEl.appendChild(labelEl);
+        blockEl.appendChild(valueEl);
+        blockEl.appendChild(subvalueEl);
+        rowsContainer.appendChild(blockEl);
+        slot = { blockEl, labelEl, valueEl, subvalueEl };
+        rowSlots.push(slot);
+      }
 
-  if (spec.labels.length > 0) {
-    const labelsBlock = makeDiv({
-      display: "flex",
-      flexDirection: "column",
-      gap: "4px",
-      paddingTop: "4px",
-      borderTop: `1px solid ${spec.colors.border}`,
-    });
-    if (spec.labelsHeading) {
-      labelsBlock.appendChild(
-        makeDiv(
-          {
-            fontSize: "11px",
-            fontWeight: "500",
-            color: spec.colors.foregroundMuted,
-          },
-          spec.labelsHeading,
-        ),
-      );
+      slot.labelEl.textContent = row.label;
+      slot.labelEl.style.color = payload.colors.foregroundMuted;
+
+      slot.valueEl.textContent = row.value;
+      Object.assign(slot.valueEl.style, {
+        color: row.valueColor ?? payload.colors.foreground,
+        fontFamily: row.mono ? DEFAULT_WEB_MONO : "inherit",
+      });
+
+      if (row.subvalue) {
+        slot.subvalueEl.textContent = row.subvalue;
+        Object.assign(slot.subvalueEl.style, {
+          display: "block",
+          color: payload.colors.foregroundMuted,
+          fontFamily: row.mono ? DEFAULT_WEB_MONO : "inherit",
+        });
+      } else {
+        slot.subvalueEl.textContent = "";
+        slot.subvalueEl.style.display = "none";
+      }
     }
-    const chipsWrap = makeDiv({
-      display: "flex",
-      flexWrap: "wrap",
-      gap: "4px",
-    });
-    for (const tag of spec.labels) {
-      chipsWrap.appendChild(
-        makeDiv(
-          {
+
+    while (rowSlots.length > payload.rows.length) {
+      const removed = rowSlots.pop();
+      removed?.blockEl.remove();
+    }
+
+    if (payload.labels.length > 0) {
+      Object.assign(labelsBlock.style, {
+        display: "flex",
+        borderTop: `1px solid ${payload.colors.border}`,
+      });
+      if (payload.labelsHeading) {
+        labelsHeadingEl.textContent = payload.labelsHeading;
+        Object.assign(labelsHeadingEl.style, {
+          display: "block",
+          color: payload.colors.foregroundMuted,
+        });
+      } else {
+        labelsHeadingEl.textContent = "";
+        labelsHeadingEl.style.display = "none";
+      }
+
+      for (let i = 0; i < payload.labels.length; i += 1) {
+        let chipEl = chipSlots[i];
+        if (!chipEl) {
+          chipEl = makeDiv({
             fontSize: "11px",
-            color: spec.colors.foregroundMuted,
-            backgroundColor: spec.colors.surface2,
-            border: `1px solid ${spec.colors.border}`,
             borderRadius: "6px",
             padding: "2px 6px",
-          },
-          tag,
-        ),
-      );
-    }
-    labelsBlock.appendChild(chipsWrap);
-    card.appendChild(labelsBlock);
-  }
+          });
+          chipsWrap.appendChild(chipEl);
+          chipSlots.push(chipEl);
+        }
+        chipEl.textContent = payload.labels[i];
+        Object.assign(chipEl.style, {
+          color: payload.colors.foregroundMuted,
+          backgroundColor: payload.colors.surface2,
+          border: `1px solid ${payload.colors.border}`,
+        });
+      }
 
+      while (chipSlots.length > payload.labels.length) {
+        const removedChip = chipSlots.pop();
+        removedChip?.remove();
+      }
+    } else {
+      labelsBlock.style.display = "none";
+    }
+  };
+
+  applyContent(spec);
   doc.body.appendChild(root);
 
-  const rect = root.getBoundingClientRect();
-  let left = spec.anchor.x + spec.anchor.width;
-  if (left + rect.width > win.innerWidth - edgeMargin + bridgeGap) {
-    const leftCandidate = spec.anchor.x - rect.width;
-    if (leftCandidate >= edgeMargin - bridgeGap) {
-      left = leftCandidate;
-    } else {
-      left = Math.max(edgeMargin - bridgeGap, win.innerWidth - edgeMargin - rect.width);
+  const computeAndApplyPosition = () => {
+    const rect = root.getBoundingClientRect();
+    let left = spec.anchor.x + spec.anchor.width;
+    if (left + rect.width > win.innerWidth - edgeMargin + bridgeGap) {
+      const leftCandidate = spec.anchor.x - rect.width;
+      if (leftCandidate >= edgeMargin - bridgeGap) {
+        left = leftCandidate;
+      } else {
+        left = Math.max(edgeMargin - bridgeGap, win.innerWidth - edgeMargin - rect.width);
+      }
     }
-  }
-  const top = Math.max(
-    edgeMargin,
-    Math.min(spec.anchor.y, win.innerHeight - edgeMargin - rect.height),
-  );
+    const top = Math.max(
+      edgeMargin,
+      Math.min(spec.anchor.y, win.innerHeight - edgeMargin - rect.height),
+    );
+    Object.assign(root.style, {
+      left: `${Math.round(left)}px`,
+      top: `${Math.round(top)}px`,
+      visibility: "visible",
+    });
+  };
 
-  Object.assign(root.style, {
-    left: `${Math.round(left)}px`,
-    top: `${Math.round(top)}px`,
-    visibility: "visible",
-  });
+  computeAndApplyPosition();
 
-  return () => {
+  let closed = false;
+  const teardown = (notifyOwner: boolean) => {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    if (activeFloatingCardDismiss === teardown) {
+      activeFloatingCardDismiss = null;
+    }
+    win.removeEventListener("scroll", onGlobalDismiss, true);
+    win.removeEventListener("blur", onGlobalDismiss);
+    win.removeEventListener("keydown", onGlobalKeyDown, true);
     root.remove();
+    if (notifyOwner) {
+      spec.onDismiss?.();
+    }
+  };
+
+  const onGlobalDismiss = () => {
+    teardown(true);
+  };
+
+  const onGlobalKeyDown = (event: MinimalKeyboardOrMouseEvent) => {
+    if (!event.isComposing && event.key === "Escape") {
+      teardown(true);
+    }
+  };
+
+  win.addEventListener("scroll", onGlobalDismiss, true);
+  win.addEventListener("blur", onGlobalDismiss);
+  win.addEventListener("keydown", onGlobalKeyDown, true);
+  activeFloatingCardDismiss = teardown;
+
+  return {
+    update(next: FloatingDetailCardUpdateSpec) {
+      if (closed) {
+        return;
+      }
+      applyContent(next);
+      computeAndApplyPosition();
+    },
+    close() {
+      teardown(false);
+    },
   };
 }
 
@@ -963,6 +1156,14 @@ export function useWebWorkspaceDragSource(options: {
     }
     domNode.setAttribute("draggable", "true");
 
+    let dragStartTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearDragStartTimer = () => {
+      if (dragStartTimer !== null) {
+        clearTimeout(dragStartTimer);
+        dragStartTimer = null;
+      }
+    };
+
     const onDragStart = (rawEvent?: unknown) => {
       const event = rawEvent as MinimalDragEvent | undefined;
       event?.stopPropagation();
@@ -971,18 +1172,25 @@ export function useWebWorkspaceDragSource(options: {
         event.dataTransfer.setData?.("text/plain", latestRef.current.label);
       }
       const captured = latestRef.current.payload;
-      setTimeout(() => {
+      clearDragStartTimer();
+      dragStartTimer = setTimeout(() => {
+        dragStartTimer = null;
         setActiveWorkspaceDrag(captured);
       }, 0);
     };
 
     const onDragEnd = () => {
+      clearDragStartTimer();
       setActiveWorkspaceDrag(null);
     };
 
     domNode.addEventListener("dragstart", onDragStart);
     domNode.addEventListener("dragend", onDragEnd);
     return () => {
+      clearDragStartTimer();
+      if (activeWorkspaceDrag?.key === latestRef.current.payload.key) {
+        setActiveWorkspaceDrag(null);
+      }
       domNode.removeAttribute?.("draggable");
       domNode.removeEventListener?.("dragstart", onDragStart);
       domNode.removeEventListener?.("dragend", onDragEnd);

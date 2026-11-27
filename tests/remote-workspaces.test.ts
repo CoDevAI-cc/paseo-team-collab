@@ -1,0 +1,752 @@
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  acquireRemoteStoreConsumer,
+  configureRemoteWorkspacesForTests,
+  deriveFallbackGuardState,
+  getRemoteWorkspacesDebugSnapshotForTests,
+  releaseRemoteStoreConsumer,
+  resetRemoteWorkspacesForTests,
+  syncWatchedHostIds,
+  WORKSPACE_LIST_PAGE_LIMIT,
+  type RemoteWorkspaceHostClient,
+  type RemoteWorkspaceListPage,
+  type RemoteWorkspaceSubscribedListPage,
+  type RemoteWorkspaceSubscriptionObserver,
+} from "../client/remote-workspaces.js";
+import {
+  dismissActiveFloatingDetailCard,
+  showFloatingDetailCard,
+  type FloatingDetailCardColors,
+} from "../client/web.js";
+import { DEFAULT_TEAM_COLLAB_SETTINGS, type TeamCollabPolicies } from "../shared/contracts.js";
+
+const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const clientDir = path.join(pluginRoot, "client");
+
+type WorkspaceEntry = RemoteWorkspaceListPage["entries"][number];
+
+function makeWorkspaceEntry(id: string, overrides: Partial<WorkspaceEntry> = {}): WorkspaceEntry {
+  return {
+    id,
+    projectId: "proj_main",
+    projectDisplayName: "Paseo",
+    projectRootPath: "/repo/paseo",
+    workspaceDirectory: `/repo/paseo/.worktrees/${id}`,
+    projectKind: "git",
+    workspaceKind: "worktree",
+    name: `Title ${id}`,
+    title: `Title ${id}`,
+    archivingAt: null,
+    status: "done",
+    statusEnteredAt: null,
+    activityAt: "2026-11-27T12:00:00.000Z",
+    scripts: [],
+    gitRuntime: null,
+    githubRuntime: null,
+    ...overrides,
+  };
+}
+
+function unwrapParenthesized(node: ts.Node): ts.Node {
+  let current = node;
+  while (ts.isParenthesizedExpression(current)) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function findNestedTernaryLines(sourceText: string, filePath: string): number[] {
+  const kind = filePath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  const sourceFile = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true, kind);
+  const lines: number[] = [];
+
+  function visit(node: ts.Node): void {
+    if (ts.isConditionalExpression(node)) {
+      for (const branch of [node.condition, node.whenTrue, node.whenFalse]) {
+        const inner = unwrapParenthesized(branch);
+        if (ts.isConditionalExpression(inner)) {
+          const { line } = sourceFile.getLineAndCharacterOfPosition(inner.getStart(sourceFile));
+          lines.push(line + 1);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sourceFile);
+  return lines;
+}
+
+function findMaxNestedPressableDepth(source: string): number {
+  let idx = 0;
+  let depth = 0;
+  let maxDepth = 0;
+
+  while (idx < source.length) {
+    const nextClose = source.indexOf("</Pressable>", idx);
+    const nextOpen = source.indexOf("<Pressable", idx);
+    if (nextOpen === -1 && nextClose === -1) {
+      break;
+    }
+
+    if (nextClose !== -1 && (nextOpen === -1 || nextClose < nextOpen)) {
+      depth = Math.max(0, depth - 1);
+      idx = nextClose + "</Pressable>".length;
+      continue;
+    }
+
+    const afterName = source[nextOpen + "<Pressable".length];
+    if (afterName && /[A-Za-z0-9_]/.test(afterName)) {
+      idx = nextOpen + "<Pressable".length;
+      continue;
+    }
+
+    let cursor = nextOpen + "<Pressable".length;
+    let braceDepth = 0;
+    while (cursor < source.length) {
+      const ch = source[cursor];
+      if (ch === "{") {
+        braceDepth += 1;
+      } else if (ch === "}") {
+        braceDepth = Math.max(0, braceDepth - 1);
+      } else if (ch === ">" && braceDepth === 0) {
+        break;
+      }
+      cursor += 1;
+    }
+
+    const selfClosing = source[cursor - 1] === "/";
+    if (!selfClosing) {
+      depth += 1;
+      if (depth > maxDepth) {
+        maxDepth = depth;
+      }
+    }
+    idx = cursor + 1;
+  }
+
+  return maxDepth;
+}
+
+const TEST_CARD_COLORS: FloatingDetailCardColors = {
+  surface1: "#18181b",
+  surface2: "#27272a",
+  border: "#3f3f46",
+  foreground: "#fafafa",
+  foregroundMuted: "#a1a1aa",
+};
+
+interface FakeDomElement {
+  tag: string;
+  style: Record<string, string>;
+  textContent: string | null;
+  attributes: Map<string, string>;
+  children: FakeDomElement[];
+  parent: FakeDomElement | null;
+  listeners: Map<string, Set<(event?: unknown) => void>>;
+  appendChild(child: FakeDomElement): void;
+  remove(): void;
+  setAttribute(name: string, value: string): void;
+  getBoundingClientRect(): { left: number; top: number; width: number; height: number };
+  addEventListener(type: string, listener: (event?: unknown) => void): void;
+  removeEventListener(type: string, listener: (event?: unknown) => void): void;
+  contains(other: unknown): boolean;
+}
+
+function createFakeDomEnvironment() {
+  const makeElement = (tag: string): FakeDomElement => {
+    const el: FakeDomElement = {
+      tag,
+      style: {},
+      textContent: null,
+      attributes: new Map(),
+      children: [],
+      parent: null,
+      listeners: new Map(),
+      appendChild(child: FakeDomElement) {
+        child.remove();
+        child.parent = el;
+        el.children.push(child);
+      },
+      remove() {
+        if (!el.parent) return;
+        const idx = el.parent.children.indexOf(el);
+        if (idx >= 0) {
+          el.parent.children.splice(idx, 1);
+        }
+        el.parent = null;
+      },
+      setAttribute(name: string, value: string) {
+        el.attributes.set(name, value);
+      },
+      getBoundingClientRect() {
+        return { left: 0, top: 0, width: 280, height: 180 };
+      },
+      addEventListener(type: string, listener: (event?: unknown) => void) {
+        let bucket = el.listeners.get(type);
+        if (!bucket) {
+          bucket = new Set();
+          el.listeners.set(type, bucket);
+        }
+        bucket.add(listener);
+      },
+      removeEventListener(type: string, listener: (event?: unknown) => void) {
+        el.listeners.get(type)?.delete(listener);
+      },
+      contains(other: unknown) {
+        if (other === el) return true;
+        return el.children.some((ch) => ch.contains(other));
+      },
+    };
+    return el;
+  };
+
+  const body = makeElement("body");
+  const windowListeners = new Map<string, Set<(event: Record<string, unknown>) => void>>();
+
+  const fakeWindow = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener(type: string, listener: (event: Record<string, unknown>) => void) {
+      let set = windowListeners.get(type);
+      if (!set) {
+        set = new Set();
+        windowListeners.set(type, set);
+      }
+      set.add(listener);
+    },
+    removeEventListener(type: string, listener: (event: Record<string, unknown>) => void) {
+      windowListeners.get(type)?.delete(listener);
+    },
+    dispatch(type: string, event: Record<string, unknown> = {}) {
+      const fullEvent = {
+        preventDefault: () => {},
+        stopPropagation: () => {},
+        ...event,
+      };
+      for (const fn of Array.from(windowListeners.get(type) ?? [])) {
+        fn(fullEvent);
+      }
+    },
+  };
+
+  const fakeDocument = {
+    body,
+    createElement: (tag: string) => makeElement(tag),
+  };
+
+  const getTooltips = () => body.children.filter((el) => el.attributes.get("role") === "tooltip");
+
+  return { body, fakeWindow, fakeDocument, getTooltips };
+}
+
+describe("remote-workspaces pagination, provider/consumer lifecycle, guard parity & client UI invariants", () => {
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    resetRemoteWorkspacesForTests();
+    dismissActiveFloatingDetailCard();
+  });
+
+  afterEach(() => {
+    dismissActiveFloatingDetailCard();
+    resetRemoteWorkspacesForTests();
+    if (originalDocument) {
+      Object.defineProperty(globalThis, "document", originalDocument);
+    } else {
+      delete (globalThis as { document?: unknown }).document;
+    }
+    if (originalWindow) {
+      Object.defineProperty(globalThis, "window", originalWindow);
+    } else {
+      delete (globalThis as { window?: unknown }).window;
+    }
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("requests workspaces.list with page.limit <= 200, paginates nextCursor pages, and preserves live upserts/deletes during pagination", async () => {
+    expect(WORKSPACE_LIST_PAGE_LIMIT).toBeLessThanOrEqual(200);
+
+    const listCalls: Array<{
+      subscribe?: Record<string, never>;
+      page: { limit: number; cursor?: string };
+    }> = [];
+    let streamObserver: RemoteWorkspaceSubscriptionObserver | null = null;
+    let resolvePage2!: (page: RemoteWorkspaceListPage) => void;
+    const page2Promise = new Promise<RemoteWorkspaceListPage>((resolve) => {
+      resolvePage2 = resolve;
+    });
+
+    const mockClient: RemoteWorkspaceHostClient = {
+      workspaces: {
+        list: ((options: {
+          subscribe?: Record<string, never>;
+          page: { limit: number; cursor?: string };
+        }) => {
+          if (options.page.limit > 200) {
+            return Promise.reject(
+              new Error(`Protocol max limit exceeded: got ${options.page.limit} (> 200)`),
+            );
+          }
+          listCalls.push(options);
+
+          if (options.subscribe) {
+            const firstPage: RemoteWorkspaceSubscribedListPage = {
+              entries: [makeWorkspaceEntry("ws_1"), makeWorkspaceEntry("ws_2")],
+              pageInfo: { hasMore: true, nextCursor: "cursor_p2" },
+              subscription: {
+                subscribe: (obs) => {
+                  streamObserver = obs;
+                  return () => {
+                    if (streamObserver === obs) {
+                      streamObserver = null;
+                    }
+                  };
+                },
+                release: async () => {},
+              },
+            };
+            return Promise.resolve(firstPage);
+          }
+
+          if (options.page.cursor === "cursor_p2") {
+            return page2Promise;
+          }
+
+          if (options.page.cursor === "cursor_p3") {
+            return Promise.resolve({
+              entries: [makeWorkspaceEntry("ws_5")],
+              pageInfo: { hasMore: false, nextCursor: null },
+            });
+          }
+
+          return Promise.resolve({
+            entries: [],
+            pageInfo: { hasMore: false, nextCursor: null },
+          });
+        }) as RemoteWorkspaceHostClient["workspaces"]["list"],
+      },
+      providers: {
+        snapshot: async () => ({ entries: [] }),
+        subscribe: () => () => {},
+      },
+    };
+
+    configureRemoteWorkspacesForTests({
+      connect: () => mockClient,
+    });
+
+    acquireRemoteStoreConsumer();
+    syncWatchedHostIds(["srv_big_host"]);
+
+    // Flush initial subscribe promise so page 2 request is in-flight
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(listCalls).toHaveLength(2);
+    expect(listCalls[0]).toEqual({
+      subscribe: {},
+      page: { limit: 200 },
+    });
+    expect(listCalls[1]).toEqual({
+      page: { limit: 200, cursor: "cursor_p2" },
+    });
+
+    // While page 2 is still in-flight, live stream updates ws_3 with a fresh title and deletes ws_4
+    expect(streamObserver).not.toBeNull();
+    streamObserver!.update({
+      type: "workspace_update",
+      payload: {
+        kind: "upsert",
+        workspace: makeWorkspaceEntry("ws_3", {
+          title: "Live Updated ws_3",
+          name: "Live Updated ws_3",
+        }),
+      },
+    });
+    streamObserver!.update({
+      type: "workspace_update",
+      payload: {
+        kind: "remove",
+        id: "ws_4",
+      },
+    });
+
+    // Now resolve page 2 containing stale ws_3 and deleted ws_4, plus nextCursor -> page 3
+    resolvePage2({
+      entries: [
+        makeWorkspaceEntry("ws_3", { title: "Stale Page2 ws_3", name: "Stale Page2 ws_3" }),
+        makeWorkspaceEntry("ws_4", { title: "Deleted ws_4", name: "Deleted ws_4" }),
+      ],
+      pageInfo: { hasMore: true, nextCursor: "cursor_p3" },
+    });
+
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(listCalls).toHaveLength(3);
+    expect(listCalls[2]).toEqual({
+      page: { limit: 200, cursor: "cursor_p3" },
+    });
+
+    const snap = getRemoteWorkspacesDebugSnapshotForTests();
+    const hostEntries = snap.workspacesByHost.get("srv_big_host") ?? [];
+    const byId = new Map(hostEntries.map((w) => [w.id, w]));
+
+    expect(Array.from(byId.keys()).sort()).toEqual(["ws_1", "ws_2", "ws_3", "ws_5"]);
+    expect(byId.get("ws_3")?.title).toBe("Live Updated ws_3");
+    expect(byId.has("ws_4")).toBe(false);
+  });
+
+  it("cleans up providers.subscribe on host disconnect or stream error and re-subscribes on reconnect with exponential backoff", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    let providerSubCount = 0;
+    let providerUnsubCount = 0;
+    let workspaceSubCount = 0;
+    let workspaceReleaseCount = 0;
+    let activeObserver: RemoteWorkspaceSubscriptionObserver | null = null;
+    let failNextWorkspaceList = false;
+
+    const mockClient: RemoteWorkspaceHostClient = {
+      workspaces: {
+        list: (async () => {
+          workspaceSubCount += 1;
+          if (failNextWorkspaceList) {
+            failNextWorkspaceList = false;
+            throw new Error("Simulated transient network failure");
+          }
+          return {
+            entries: [makeWorkspaceEntry("ws_alpha")],
+            pageInfo: { hasMore: false, nextCursor: null },
+            subscription: {
+              subscribe: (obs) => {
+                activeObserver = obs;
+                return () => {
+                  if (activeObserver === obs) {
+                    activeObserver = null;
+                  }
+                };
+              },
+              release: async () => {
+                workspaceReleaseCount += 1;
+              },
+            },
+          };
+        }) as RemoteWorkspaceHostClient["workspaces"]["list"],
+      },
+      providers: {
+        snapshot: async () => ({
+          entries: [{ provider: "anthropic", label: "Anthropic", models: [] }],
+        }),
+        subscribe: () => {
+          providerSubCount += 1;
+          return () => {
+            providerUnsubCount += 1;
+          };
+        },
+      },
+    };
+
+    configureRemoteWorkspacesForTests({
+      connect: () => mockClient,
+    });
+
+    acquireRemoteStoreConsumer();
+    syncWatchedHostIds(["srv_node_1"]);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(workspaceSubCount).toBe(1);
+    expect(providerSubCount).toBe(1);
+    expect(providerUnsubCount).toBe(0);
+    expect(getRemoteWorkspacesDebugSnapshotForTests().providerCatalogHostIds).toEqual([
+      "srv_node_1",
+    ]);
+
+    // 1. Node goes offline -> immediately releases workspace & provider subscriptions
+    syncWatchedHostIds([]);
+    expect(workspaceReleaseCount).toBe(1);
+    expect(providerUnsubCount).toBe(1);
+    expect(getRemoteWorkspacesDebugSnapshotForTests().providerSubscribedHostIds).toEqual([]);
+    expect(getRemoteWorkspacesDebugSnapshotForTests().providerCatalogHostIds).toEqual([]);
+
+    // 2. Node comes back online -> establishes fresh workspace & provider subscriptions
+    syncWatchedHostIds(["srv_node_1"]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(workspaceSubCount).toBe(2);
+    expect(providerSubCount).toBe(2);
+    expect(providerUnsubCount).toBe(1);
+
+    // 3. Stream emits error while host remains in watchedHostIds -> logs warning, cleans up provider, retries at 2000ms then 5000ms
+    failNextWorkspaceList = true;
+    activeObserver!.error?.(new Error("Socket reset"));
+    expect(warnSpy).toHaveBeenCalled();
+    expect(workspaceReleaseCount).toBe(2);
+    expect(providerUnsubCount).toBe(2);
+    expect(getRemoteWorkspacesDebugSnapshotForTests().reconnectTimerHostIds).toEqual([
+      "srv_node_1",
+    ]);
+
+    // First retry fires at 2000ms and fails -> schedules second retry at 5000ms
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(workspaceSubCount).toBe(3);
+    expect(getRemoteWorkspacesDebugSnapshotForTests().reconnectTimerHostIds).toEqual([
+      "srv_node_1",
+    ]);
+
+    // Before 5000ms elapses, no premature retry
+    await vi.advanceTimersByTimeAsync(4_900);
+    expect(workspaceSubCount).toBe(3);
+
+    // At 5000ms total, second retry succeeds and restores provider catalog subscription
+    await vi.advanceTimersByTimeAsync(100);
+    expect(workspaceSubCount).toBe(4);
+    expect(providerSubCount).toBe(3);
+    expect(getRemoteWorkspacesDebugSnapshotForTests().activeWorkspaceHostIds).toEqual([
+      "srv_node_1",
+    ]);
+    expect(getRemoteWorkspacesDebugSnapshotForTests().providerSubscribedHostIds).toEqual([
+      "srv_node_1",
+    ]);
+  });
+
+  it("releases all workspace subscriptions, reconnect timers, and provider subscriptions when the last consumer unmounts", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    let releasedHosts: string[] = [];
+    let unsubbedProviderHosts: string[] = [];
+    let connectAttemptsForHostB = 0;
+
+    configureRemoteWorkspacesForTests({
+      connect: (hostId) => ({
+        workspaces: {
+          list: (async () => {
+            if (hostId === "srv_flaky_b") {
+              connectAttemptsForHostB += 1;
+              throw new Error("Host B temporarily unreachable");
+            }
+            return {
+              entries: [makeWorkspaceEntry("ws_ok")],
+              pageInfo: { hasMore: false, nextCursor: null },
+              subscription: {
+                subscribe: () => () => {},
+                release: async () => {
+                  releasedHosts.push(hostId);
+                },
+              },
+            };
+          }) as RemoteWorkspaceHostClient["workspaces"]["list"],
+        },
+        providers: {
+          snapshot: async () => ({ entries: [] }),
+          subscribe: () => () => {
+            unsubbedProviderHosts.push(hostId);
+          },
+        },
+      }),
+    });
+
+    acquireRemoteStoreConsumer();
+    acquireRemoteStoreConsumer();
+    syncWatchedHostIds(["srv_healthy_a", "srv_flaky_b"]);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getRemoteWorkspacesDebugSnapshotForTests().activeConsumerCount).toBe(2);
+    expect(getRemoteWorkspacesDebugSnapshotForTests().activeWorkspaceHostIds).toEqual([
+      "srv_healthy_a",
+    ]);
+    expect(getRemoteWorkspacesDebugSnapshotForTests().reconnectTimerHostIds).toEqual([
+      "srv_flaky_b",
+    ]);
+    expect(connectAttemptsForHostB).toBe(1);
+
+    // First consumer unmounts -> activeConsumerCount = 1 -> subscriptions remain active
+    releaseRemoteStoreConsumer();
+    expect(getRemoteWorkspacesDebugSnapshotForTests().activeConsumerCount).toBe(1);
+    expect(releasedHosts).toEqual([]);
+
+    // Last consumer unmounts -> activeConsumerCount = 0 -> everything torn down & timers cancelled
+    releaseRemoteStoreConsumer();
+    expect(getRemoteWorkspacesDebugSnapshotForTests()).toMatchObject({
+      activeConsumerCount: 0,
+      watchedHostIds: [],
+      activeWorkspaceHostIds: [],
+      reconnectTimerHostIds: [],
+      providerSubscribedHostIds: [],
+      providerCatalogHostIds: [],
+    });
+    expect(releasedHosts).toEqual(["srv_healthy_a"]);
+    expect(unsubbedProviderHosts).toContain("srv_healthy_a");
+
+    // Advancing timers after unmount must NOT trigger any background reconnect attempts
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(connectAttemptsForHostB).toBe(1);
+  });
+
+  it("aligns deriveFallbackGuardState with server policy for allowSharedLocalCheckoutCommit true vs false", () => {
+    const strictPolicies: TeamCollabPolicies = {
+      enforceWorktreeOnCreate: true,
+      blockUnclaimedGitCommitPush: true,
+      allowSharedLocalCheckoutCommit: false,
+      retentionDays: DEFAULT_TEAM_COLLAB_SETTINGS.retentionDays,
+    };
+    const permissiveMainPolicies: TeamCollabPolicies = {
+      ...strictPolicies,
+      allowSharedLocalCheckoutCommit: true,
+    };
+    const claimedOwner = {
+      id: "alice",
+      name: "Alice",
+      email: "alice@team.local",
+      kind: "member" as const,
+      assignedAt: "2026-11-27T12:00:00.000Z",
+    };
+
+    // Shared main checkout + allowSharedLocalCheckoutCommit: false -> blocked (shared_main_checkout)
+    expect(
+      deriveFallbackGuardState({
+        workspaceId: "ws_main",
+        isWorktree: false,
+        projectKind: "git",
+        owner: claimedOwner,
+        policies: strictPolicies,
+      }),
+    ).toEqual({
+      workspaceId: "ws_main",
+      isWorktree: false,
+      isSharedMainCheckout: true,
+      commitPushBlocked: true,
+      blockReason: "shared_main_checkout",
+    });
+
+    // Shared main checkout + allowSharedLocalCheckoutCommit: true -> isSharedMainCheckout is false & allowed!
+    expect(
+      deriveFallbackGuardState({
+        workspaceId: "ws_main",
+        isWorktree: false,
+        projectKind: "git",
+        owner: claimedOwner,
+        policies: permissiveMainPolicies,
+      }),
+    ).toEqual({
+      workspaceId: "ws_main",
+      isWorktree: false,
+      isSharedMainCheckout: false,
+      commitPushBlocked: false,
+      blockReason: "none",
+    });
+
+    // Unclaimed shared main checkout with allowSharedLocalCheckoutCommit: true -> blocked only for unclaimed, isSharedMainCheckout: false
+    expect(
+      deriveFallbackGuardState({
+        workspaceId: "ws_unclaimed",
+        isWorktree: false,
+        projectKind: "git",
+        owner: null,
+        policies: permissiveMainPolicies,
+      }),
+    ).toEqual({
+      workspaceId: "ws_unclaimed",
+      isWorktree: false,
+      isSharedMainCheckout: false,
+      commitPushBlocked: true,
+      blockReason: "unclaimed_workspace",
+    });
+  });
+
+  it("enforces single-instance floating hover card, in-place DOM updates without remounting, and Escape/scroll dismissal", () => {
+    const { fakeWindow, fakeDocument, getTooltips } = createFakeDomEnvironment();
+    Object.defineProperty(globalThis, "document", { value: fakeDocument, configurable: true });
+    Object.defineProperty(globalThis, "window", { value: fakeWindow, configurable: true });
+
+    let firstDismissed = 0;
+    const handle1 = showFloatingDetailCard({
+      anchor: { x: 20, y: 40, width: 240, height: 36 },
+      title: "Workspace One",
+      ariaLabel: "Workspace One — Details",
+      rows: [{ label: "Status", value: "Running · 1" }],
+      labels: ["alpha"],
+      labelsHeading: "Labels",
+      colors: TEST_CARD_COLORS,
+      onDismiss: () => {
+        firstDismissed += 1;
+      },
+    });
+
+    expect(getTooltips()).toHaveLength(1);
+    const firstNode = getTooltips()[0];
+
+    // Opening a second hover card immediately closes the first one (singleton guarantee)
+    let secondDismissed = 0;
+    const handle2 = showFloatingDetailCard({
+      anchor: { x: 20, y: 84, width: 240, height: 36 },
+      title: "Workspace Two",
+      ariaLabel: "Workspace Two — Details",
+      rows: [{ label: "Usage", value: "$1.20", mono: true }],
+      labels: [],
+      labelsHeading: "Labels",
+      colors: TEST_CARD_COLORS,
+      onDismiss: () => {
+        secondDismissed += 1;
+      },
+    });
+
+    expect(firstDismissed).toBe(1);
+    expect(getTooltips()).toHaveLength(1);
+    const secondRoot = getTooltips()[0];
+    expect(secondRoot).not.toBe(firstNode);
+
+    // In-place update mutates textContent without replacing root or card DOM node
+    const cardNodeBefore = secondRoot.children[0];
+    handle2.update({
+      title: "Workspace Two Renamed",
+      ariaLabel: "Workspace Two Renamed — Details",
+      rows: [{ label: "Usage", value: "$2.45", subvalue: "12 turns", mono: true }],
+      labels: ["@alice"],
+      labelsHeading: "Labels",
+      colors: TEST_CARD_COLORS,
+    });
+
+    expect(getTooltips()).toHaveLength(1);
+    expect(getTooltips()[0]).toBe(secondRoot);
+    expect(secondRoot.children[0]).toBe(cardNodeBefore);
+    expect(cardNodeBefore.children[0].textContent).toBe("Workspace Two Renamed");
+
+    // Pressing Escape dismisses the active hover card immediately
+    fakeWindow.dispatch("keydown", { key: "Escape" });
+    expect(getTooltips()).toHaveLength(0);
+    expect(secondDismissed).toBe(1);
+
+    handle1.close();
+  });
+
+  it("verifies zero nested ternaries across client/*.{ts,tsx}, zero nested Pressables, and wrap filter strip", () => {
+    const files = readdirSync(clientDir)
+      .filter((f) => f.endsWith(".ts") || f.endsWith(".tsx"))
+      .sort();
+
+    expect(files.length).toBeGreaterThan(0);
+
+    for (const file of files) {
+      const fullPath = path.join(clientDir, file);
+      const source = readFileSync(fullPath, "utf8");
+      const nestedLines = findNestedTernaryLines(source, fullPath);
+      expect(
+        nestedLines,
+        `${file} contains nested ternary at lines: ${nestedLines.join(", ")}`,
+      ).toEqual([]);
+    }
+
+    const rowSource = readFileSync(path.join(clientDir, "sidebar-row.tsx"), "utf8");
+    const viewSource = readFileSync(path.join(clientDir, "sidebar-view.tsx"), "utf8");
+    expect(findMaxNestedPressableDepth(rowSource)).toBeLessThanOrEqual(1);
+    expect(findMaxNestedPressableDepth(viewSource)).toBeLessThanOrEqual(1);
+    expect(viewSource).not.toContain("RNScrollView");
+    expect(viewSource).toContain('flexWrap: "wrap"');
+  });
+});

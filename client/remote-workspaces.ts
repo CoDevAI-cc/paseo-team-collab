@@ -167,12 +167,96 @@ export async function assignCrossHostWorkspace(
   return result;
 }
 
+export const WORKSPACE_LIST_PAGE_LIMIT = 200;
+const MAX_WORKSPACE_PAGINATION_PAGES = 20;
+const RECONNECT_BACKOFF_MS = [2_000, 5_000, 10_000, 20_000, 30_000] as const;
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+
+export interface RemoteWorkspacePageInfo {
+  hasMore: boolean;
+  nextCursor: string | null;
+  prevCursor?: string | null;
+}
+
+export interface RemoteWorkspaceListPage {
+  entries: PaseoWorkspaceEntry[];
+  pageInfo?: RemoteWorkspacePageInfo;
+}
+
+export interface RemoteWorkspaceSubscriptionObserver {
+  snapshot(snapshot: { entries: PaseoWorkspaceEntry[]; pageInfo?: RemoteWorkspacePageInfo }): void;
+  update(message: { readonly type: string; readonly payload?: unknown }): void;
+  error?(error: unknown): void;
+}
+
+export interface RemoteWorkspaceSubscriptionHandle {
+  subscribe(observer: RemoteWorkspaceSubscriptionObserver): () => void;
+  release(): Promise<void>;
+}
+
+export interface RemoteWorkspaceSubscribedListPage extends RemoteWorkspaceListPage {
+  subscription: RemoteWorkspaceSubscriptionHandle;
+}
+
+export interface RemoteWorkspaceHostClient {
+  readonly workspaces: {
+    list(options: {
+      subscribe: Record<string, never>;
+      page: { limit: number; cursor?: string };
+    }): Promise<RemoteWorkspaceSubscribedListPage>;
+    list(options: { page: { limit: number; cursor?: string } }): Promise<RemoteWorkspaceListPage>;
+  };
+  readonly providers: {
+    snapshot(): Promise<unknown>;
+    subscribe(handler: () => void): () => void;
+  };
+}
+
+export type RemoteHostClientConnect = (hostId: string) => RemoteWorkspaceHostClient;
+
+let customClientConnect: RemoteHostClientConnect | null = null;
+
+function resolveHostClient(hostId: string): RemoteWorkspaceHostClient {
+  if (customClientConnect) {
+    return customClientConnect(hostId);
+  }
+  return getPaseoClient(hostId);
+}
+
+type WorkspaceStreamUpdatePayload =
+  | { readonly kind: "upsert"; readonly workspace: PaseoWorkspaceEntry }
+  | { readonly kind: "remove" | "delete"; readonly id: string };
+
+function isWorkspaceStreamUpdatePayload(payload: unknown): payload is WorkspaceStreamUpdatePayload {
+  if (!payload || typeof payload !== "object") {
+    return false;
+  }
+  const candidate = payload as Record<string, unknown>;
+  if (candidate.kind === "upsert") {
+    const ws = candidate.workspace;
+    return Boolean(ws && typeof ws === "object" && typeof (ws as { id?: unknown }).id === "string");
+  }
+  if (candidate.kind === "remove" || candidate.kind === "delete") {
+    return typeof candidate.id === "string";
+  }
+  return false;
+}
+
 interface HostWorkspaceSubscriptionState {
   workspaces: Map<string, PaseoWorkspaceEntry>;
+  upsertedIdsSinceSnapshot: Set<string>;
+  deletedIdsSinceSnapshot: Set<string>;
+  snapshotEpoch: number;
+  disposed: boolean;
   stop: () => void;
 }
 
 const remoteHostStates = new Map<string, HostWorkspaceSubscriptionState>();
+const reconnectTimersByHost = new Map<string, ReturnType<typeof setTimeout>>();
+const reconnectAttemptsByHost = new Map<string, number>();
+let watchedHostIds = new Set<string>();
+let activeConsumerCount = 0;
+
 const remoteWorkspaceListeners = new Set<() => void>();
 let remoteWorkspaceVersion = 0;
 
@@ -190,68 +274,263 @@ function subscribeRemoteWorkspaces(listener: () => void): () => void {
   };
 }
 
-function watchHostWorkspaces(hostId: string): void {
-  const state: HostWorkspaceSubscriptionState = {
-    workspaces: new Map(),
-    stop: () => {},
-  };
-  remoteHostStates.set(hostId, state);
+const providerCatalogsByHost = new Map<string, Map<string, ResolvedProviderCatalog>>();
+const providerUnsubByHost = new Map<string, () => void>();
+const providerListeners = new Set<() => void>();
+let providerCatalogVersion = 0;
 
-  let client: PaseoClientInstance;
-  try {
-    client = getPaseoClient(hostId);
-  } catch {
-    remoteHostStates.delete(hostId);
+function notifyProviderCatalogs(): void {
+  providerCatalogVersion += 1;
+  for (const listener of providerListeners) {
+    listener();
+  }
+}
+
+function subscribeProviderCatalogs(listener: () => void): () => void {
+  providerListeners.add(listener);
+  return () => {
+    providerListeners.delete(listener);
+  };
+}
+
+function clearHostReconnectTimer(hostId: string): void {
+  const timer = reconnectTimersByHost.get(hostId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    reconnectTimersByHost.delete(hostId);
+  }
+}
+
+function cleanupHostProviderCatalog(hostId: string): void {
+  const unsub = providerUnsubByHost.get(hostId);
+  providerUnsubByHost.delete(hostId);
+  const removedCatalog = providerCatalogsByHost.delete(hostId);
+  if (unsub) {
+    try {
+      unsub();
+    } catch (error) {
+      console.warn(`[TeamCollab] Failed to unsubscribe provider catalog on host ${hostId}:`, error);
+    }
+  }
+  if (removedCatalog) {
+    notifyProviderCatalogs();
+  }
+}
+
+function scheduleHostReconnect(hostId: string): void {
+  clearHostReconnectTimer(hostId);
+  if (activeConsumerCount <= 0 || !watchedHostIds.has(hostId)) {
+    return;
+  }
+  const attempt = reconnectAttemptsByHost.get(hostId) ?? 0;
+  const delayIndex = Math.min(attempt, RECONNECT_BACKOFF_MS.length - 1);
+  const delayMs = RECONNECT_BACKOFF_MS[delayIndex];
+  reconnectAttemptsByHost.set(hostId, attempt + 1);
+
+  const timer = setTimeout(() => {
+    reconnectTimersByHost.delete(hostId);
+    if (activeConsumerCount <= 0 || !watchedHostIds.has(hostId)) {
+      return;
+    }
+    if (!remoteHostStates.has(hostId)) {
+      watchHostWorkspaces(hostId);
+    }
+  }, delayMs);
+  reconnectTimersByHost.set(hostId, timer);
+}
+
+async function fetchRemainingWorkspacePages(params: {
+  hostId: string;
+  client: RemoteWorkspaceHostClient;
+  state: HostWorkspaceSubscriptionState;
+  epoch: number;
+  initialPageInfo: RemoteWorkspacePageInfo | undefined;
+}): Promise<void> {
+  const { hostId, client, state, epoch, initialPageInfo } = params;
+  if (!initialPageInfo?.hasMore || !initialPageInfo.nextCursor) {
     return;
   }
 
-  void client.workspaces.list({ subscribe: {}, page: { limit: 300 } }).then(
+  let cursor: string | null = initialPageInfo.nextCursor;
+  const seenCursors = new Set<string>();
+  let pagesFetched = 0;
+
+  while (cursor && pagesFetched < MAX_WORKSPACE_PAGINATION_PAGES) {
+    if (seenCursors.has(cursor)) {
+      break;
+    }
+    seenCursors.add(cursor);
+    if (state.disposed || remoteHostStates.get(hostId) !== state || state.snapshotEpoch !== epoch) {
+      return;
+    }
+
+    let pageResult: RemoteWorkspaceListPage;
+    try {
+      pageResult = await client.workspaces.list({
+        page: { limit: WORKSPACE_LIST_PAGE_LIMIT, cursor },
+      });
+    } catch (error) {
+      console.warn(
+        `[TeamCollab] Failed to fetch paginated workspaces on host ${hostId} (cursor=${cursor}):`,
+        error,
+      );
+      return;
+    }
+
+    if (state.disposed || remoteHostStates.get(hostId) !== state || state.snapshotEpoch !== epoch) {
+      return;
+    }
+
+    pagesFetched += 1;
+    let mergedAny = false;
+    for (const ws of pageResult.entries) {
+      if (state.deletedIdsSinceSnapshot.has(ws.id) || state.upsertedIdsSinceSnapshot.has(ws.id)) {
+        continue;
+      }
+      state.workspaces.set(ws.id, ws);
+      reconcileSingleOptimistic(hostId, ws);
+      mergedAny = true;
+    }
+    if (mergedAny) {
+      notifyRemoteWorkspaces();
+    }
+
+    if (pageResult.pageInfo?.hasMore && pageResult.pageInfo.nextCursor) {
+      cursor = pageResult.pageInfo.nextCursor;
+    } else {
+      cursor = null;
+    }
+  }
+}
+
+function watchHostWorkspaces(hostId: string): void {
+  clearHostReconnectTimer(hostId);
+
+  const state: HostWorkspaceSubscriptionState = {
+    workspaces: new Map(),
+    upsertedIdsSinceSnapshot: new Set(),
+    deletedIdsSinceSnapshot: new Set(),
+    snapshotEpoch: 0,
+    disposed: false,
+    stop: () => {
+      state.disposed = true;
+    },
+  };
+  remoteHostStates.set(hostId, state);
+
+  let client: RemoteWorkspaceHostClient;
+  try {
+    client = resolveHostClient(hostId);
+  } catch (error) {
+    state.disposed = true;
+    remoteHostStates.delete(hostId);
+    console.warn(`[TeamCollab] Failed to connect Paseo client for host ${hostId}:`, error);
+    cleanupHostProviderCatalog(hostId);
+    scheduleHostReconnect(hostId);
+    return;
+  }
+
+  void client.workspaces.list({ subscribe: {}, page: { limit: WORKSPACE_LIST_PAGE_LIMIT } }).then(
     (result) => {
-      if (remoteHostStates.get(hostId) !== state) {
+      if (state.disposed || remoteHostStates.get(hostId) !== state) {
         void result.subscription.release();
         return;
       }
+      reconnectAttemptsByHost.delete(hostId);
+      state.snapshotEpoch += 1;
+      const initialEpoch = state.snapshotEpoch;
+      state.upsertedIdsSinceSnapshot.clear();
+      state.deletedIdsSinceSnapshot.clear();
       state.workspaces = new Map(result.entries.map((ws) => [ws.id, ws]));
       reconcileOptimisticWithAuthoritative(hostId, state.workspaces);
       notifyRemoteWorkspaces();
 
+      let released = false;
       const unobserve = result.subscription.subscribe({
-        snapshot: ({ entries }) => {
-          state.workspaces = new Map(entries.map((ws) => [ws.id, ws]));
+        snapshot: (snap) => {
+          if (state.disposed || remoteHostStates.get(hostId) !== state) {
+            return;
+          }
+          state.snapshotEpoch += 1;
+          const snapEpoch = state.snapshotEpoch;
+          state.upsertedIdsSinceSnapshot.clear();
+          state.deletedIdsSinceSnapshot.clear();
+          state.workspaces = new Map(snap.entries.map((ws) => [ws.id, ws]));
           reconcileOptimisticWithAuthoritative(hostId, state.workspaces);
           notifyRemoteWorkspaces();
+          void fetchRemainingWorkspacePages({
+            hostId,
+            client,
+            state,
+            epoch: snapEpoch,
+            initialPageInfo: snap.pageInfo,
+          });
         },
         update: (message) => {
+          if (state.disposed || remoteHostStates.get(hostId) !== state) {
+            return;
+          }
           if (message.type !== "workspace_update") {
+            return;
+          }
+          if (!isWorkspaceStreamUpdatePayload(message.payload)) {
             return;
           }
           if (message.payload.kind === "upsert") {
             const ws = message.payload.workspace;
+            state.upsertedIdsSinceSnapshot.add(ws.id);
+            state.deletedIdsSinceSnapshot.delete(ws.id);
             state.workspaces.set(ws.id, ws);
             reconcileSingleOptimistic(hostId, ws);
           } else {
-            state.workspaces.delete(message.payload.id);
-            optimisticOwnersByKey.delete(makeWorkspaceKey(hostId, message.payload.id));
+            const removedId = message.payload.id;
+            state.deletedIdsSinceSnapshot.add(removedId);
+            state.upsertedIdsSinceSnapshot.delete(removedId);
+            state.workspaces.delete(removedId);
+            optimisticOwnersByKey.delete(makeWorkspaceKey(hostId, removedId));
           }
           notifyRemoteWorkspaces();
         },
-        error: () => {
+        error: (error) => {
+          console.warn(`[TeamCollab] Workspace subscription error on host ${hostId}:`, error);
           if (remoteHostStates.get(hostId) === state) {
             state.stop();
             remoteHostStates.delete(hostId);
+            cleanupHostProviderCatalog(hostId);
             notifyRemoteWorkspaces();
+            scheduleHostReconnect(hostId);
           }
         },
       });
 
       state.stop = () => {
+        if (released) {
+          return;
+        }
+        released = true;
+        state.disposed = true;
+        clearHostReconnectTimer(hostId);
         unobserve();
         void result.subscription.release();
       };
+
+      ensureProviderCatalogLoaded(hostId);
+      void fetchRemainingWorkspacePages({
+        hostId,
+        client,
+        state,
+        epoch: initialEpoch,
+        initialPageInfo: result.pageInfo,
+      });
     },
-    () => {
+    (error) => {
+      console.warn(`[TeamCollab] Failed to list/subscribe workspaces on host ${hostId}:`, error);
       if (remoteHostStates.get(hostId) === state) {
+        state.disposed = true;
         remoteHostStates.delete(hostId);
+        cleanupHostProviderCatalog(hostId);
+        notifyRemoteWorkspaces();
+        scheduleHostReconnect(hostId);
       }
     },
   );
@@ -279,44 +558,111 @@ function reconcileOptimisticWithAuthoritative(
   }
 }
 
-function syncWatchedHostIds(onlineHostIds: readonly string[]): void {
-  const activeSet = new Set(onlineHostIds);
-  for (const [hostId, state] of remoteHostStates.entries()) {
-    if (!activeSet.has(hostId)) {
-      state.stop();
-      remoteHostStates.delete(hostId);
+function stopHostResources(hostId: string): void {
+  clearHostReconnectTimer(hostId);
+  reconnectAttemptsByHost.delete(hostId);
+  const state = remoteHostStates.get(hostId);
+  if (state) {
+    state.stop();
+    remoteHostStates.delete(hostId);
+  }
+  cleanupHostProviderCatalog(hostId);
+}
+
+function teardownAllRemoteStoreResources(): void {
+  for (const timer of reconnectTimersByHost.values()) {
+    clearTimeout(timer);
+  }
+  reconnectTimersByHost.clear();
+  reconnectAttemptsByHost.clear();
+
+  const hadStates = remoteHostStates.size > 0;
+  for (const state of remoteHostStates.values()) {
+    state.stop();
+  }
+  remoteHostStates.clear();
+  if (hadStates) {
+    notifyRemoteWorkspaces();
+  }
+
+  for (const hostId of Array.from(providerUnsubByHost.keys())) {
+    cleanupHostProviderCatalog(hostId);
+  }
+  providerUnsubByHost.clear();
+  if (providerCatalogsByHost.size > 0) {
+    providerCatalogsByHost.clear();
+    notifyProviderCatalogs();
+  }
+  watchedHostIds.clear();
+}
+
+export function acquireRemoteStoreConsumer(): void {
+  activeConsumerCount += 1;
+  if (activeConsumerCount === 1 && watchedHostIds.size > 0) {
+    for (const hostId of watchedHostIds) {
+      if (!remoteHostStates.has(hostId) && !reconnectTimersByHost.has(hostId)) {
+        watchHostWorkspaces(hostId);
+      }
+      ensureProviderCatalogLoaded(hostId);
     }
   }
+}
+
+export function releaseRemoteStoreConsumer(): void {
+  if (activeConsumerCount <= 0) {
+    activeConsumerCount = 0;
+    return;
+  }
+  activeConsumerCount -= 1;
+  if (activeConsumerCount === 0) {
+    teardownAllRemoteStoreResources();
+  }
+}
+
+export function syncWatchedHostIds(onlineHostIds: readonly string[]): void {
+  const nextActiveSet = new Set(onlineHostIds);
+  const knownHostIds = new Set<string>([
+    ...watchedHostIds,
+    ...remoteHostStates.keys(),
+    ...reconnectTimersByHost.keys(),
+    ...providerUnsubByHost.keys(),
+    ...providerCatalogsByHost.keys(),
+  ]);
+  watchedHostIds = nextActiveSet;
+
+  let removedWorkspaceState = false;
+  for (const hostId of knownHostIds) {
+    if (!nextActiveSet.has(hostId)) {
+      if (remoteHostStates.has(hostId)) {
+        removedWorkspaceState = true;
+      }
+      stopHostResources(hostId);
+    }
+  }
+  if (removedWorkspaceState) {
+    notifyRemoteWorkspaces();
+  }
+
+  if (activeConsumerCount <= 0) {
+    return;
+  }
+
   for (const hostId of onlineHostIds) {
-    if (!remoteHostStates.has(hostId)) {
+    if (!remoteHostStates.has(hostId) && !reconnectTimersByHost.has(hostId)) {
       watchHostWorkspaces(hostId);
     }
+    ensureProviderCatalogLoaded(hostId);
   }
 }
 
-const providerCatalogsByHost = new Map<string, Map<string, ResolvedProviderCatalog>>();
-const providerUnsubByHost = new Map<string, () => void>();
-const providerListeners = new Set<() => void>();
-let providerCatalogVersion = 0;
-
-function notifyProviderCatalogs(): void {
-  providerCatalogVersion += 1;
-  for (const listener of providerListeners) {
-    listener();
-  }
-}
-
-function subscribeProviderCatalogs(listener: () => void): () => void {
-  providerListeners.add(listener);
-  return () => {
-    providerListeners.delete(listener);
-  };
-}
-
-function parseProviderCatalog(raw: ProviderSnapshotShape): Map<string, ResolvedProviderCatalog> {
+function parseProviderCatalog(raw: unknown): Map<string, ResolvedProviderCatalog> {
   const map = new Map<string, ResolvedProviderCatalog>();
-  const thinkingSets = raw.compactSnapshot?.thinkingSets ?? [];
-  const combined = [...(raw.compactSnapshot?.entries ?? []), ...(raw.entries ?? [])];
+  if (!raw || typeof raw !== "object") {
+    return map;
+  }
+  const shape = raw as ProviderSnapshotShape;
+  const thinkingSets = shape.compactSnapshot?.thinkingSets ?? [];
+  const combined = [...(shape.compactSnapshot?.entries ?? []), ...(shape.entries ?? [])];
   for (const entry of combined) {
     if (!entry?.provider) continue;
     const existing = map.get(entry.provider) ?? {
@@ -327,10 +673,9 @@ function parseProviderCatalog(raw: ProviderSnapshotShape): Map<string, ResolvedP
       existing.label = entry.label;
     }
     for (const model of entry.models ?? []) {
-      const options =
-        model.thinkingOptions ??
-        (model.thinkingSet !== undefined ? thinkingSets[model.thinkingSet]?.options : undefined) ??
-        [];
+      const indexedThinking =
+        model.thinkingSet !== undefined ? thinkingSets[model.thinkingSet]?.options : undefined;
+      const options = model.thinkingOptions ?? indexedThinking ?? [];
       const modelEntry = {
         label: model.label,
         thinking: new Map(options.map((opt) => [opt.id, opt.label])),
@@ -345,24 +690,34 @@ function parseProviderCatalog(raw: ProviderSnapshotShape): Map<string, ResolvedP
   return map;
 }
 
-function ensureProviderCatalogLoaded(hostId: string): void {
-  if (providerUnsubByHost.has(hostId)) {
+export function ensureProviderCatalogLoaded(hostId: string): void {
+  if (activeConsumerCount <= 0 || providerUnsubByHost.has(hostId)) {
     return;
   }
-  let client: PaseoClientInstance;
+  let client: RemoteWorkspaceHostClient;
   try {
-    client = getPaseoClient(hostId);
+    client = resolveHostClient(hostId);
   } catch {
     return;
   }
 
+  let activeToken = true;
+  let rawUnsub = () => {};
+  const wrappedUnsub = () => {
+    if (!activeToken) {
+      return;
+    }
+    activeToken = false;
+    rawUnsub();
+  };
+
   const loadSnapshot = () => {
     void client.providers.snapshot().then(
       (snap) => {
-        providerCatalogsByHost.set(
-          hostId,
-          parseProviderCatalog(snap as unknown as ProviderSnapshotShape),
-        );
+        if (!activeToken || providerUnsubByHost.get(hostId) !== wrappedUnsub) {
+          return;
+        }
+        providerCatalogsByHost.set(hostId, parseProviderCatalog(snap));
         notifyProviderCatalogs();
       },
       () => {
@@ -371,14 +726,52 @@ function ensureProviderCatalogLoaded(hostId: string): void {
     );
   };
 
-  let unsub = () => {};
   try {
-    unsub = client.providers.subscribe(loadSnapshot);
+    rawUnsub = client.providers.subscribe(loadSnapshot);
   } catch {
     // Snapshot-only fallback
   }
-  providerUnsubByHost.set(hostId, unsub);
+  providerUnsubByHost.set(hostId, wrappedUnsub);
   loadSnapshot();
+}
+
+export function configureRemoteWorkspacesForTests(options: {
+  connect?: RemoteHostClientConnect | null;
+}): void {
+  customClientConnect = options.connect ?? null;
+}
+
+export function resetRemoteWorkspacesForTests(): void {
+  activeConsumerCount = 0;
+  teardownAllRemoteStoreResources();
+  optimisticOwnersByKey.clear();
+  customClientConnect = null;
+}
+
+export interface RemoteWorkspacesDebugSnapshot {
+  readonly activeConsumerCount: number;
+  readonly watchedHostIds: readonly string[];
+  readonly activeWorkspaceHostIds: readonly string[];
+  readonly reconnectTimerHostIds: readonly string[];
+  readonly providerSubscribedHostIds: readonly string[];
+  readonly providerCatalogHostIds: readonly string[];
+  readonly workspacesByHost: ReadonlyMap<string, readonly PaseoWorkspaceEntry[]>;
+}
+
+export function getRemoteWorkspacesDebugSnapshotForTests(): RemoteWorkspacesDebugSnapshot {
+  const workspacesByHost = new Map<string, readonly PaseoWorkspaceEntry[]>();
+  for (const [hostId, state] of remoteHostStates.entries()) {
+    workspacesByHost.set(hostId, Array.from(state.workspaces.values()));
+  }
+  return {
+    activeConsumerCount,
+    watchedHostIds: Array.from(watchedHostIds).sort(),
+    activeWorkspaceHostIds: Array.from(remoteHostStates.keys()).sort(),
+    reconnectTimerHostIds: Array.from(reconnectTimersByHost.keys()).sort(),
+    providerSubscribedHostIds: Array.from(providerUnsubByHost.keys()).sort(),
+    providerCatalogHostIds: Array.from(providerCatalogsByHost.keys()).sort(),
+    workspacesByHost,
+  };
 }
 
 function formatFallbackIdentifier(raw: string): string {
@@ -427,7 +820,7 @@ function maxTimestampMs(candidates: readonly (string | number | null | undefined
   return best;
 }
 
-function deriveFallbackGuardState(params: {
+export function deriveFallbackGuardState(params: {
   workspaceId: string;
   isWorktree: boolean;
   projectKind: PluginWorkspaceSnapshot["projectKind"];
@@ -438,7 +831,8 @@ function deriveFallbackGuardState(params: {
   if (!policies) {
     return null;
   }
-  const isSharedMainCheckout = projectKind === "git" && !isWorktree;
+  const isSharedMainCheckout =
+    projectKind === "git" && !isWorktree && !policies.allowSharedLocalCheckoutCommit;
   if (!owner && policies.blockUnclaimedGitCommitPush) {
     return {
       workspaceId,
@@ -448,7 +842,7 @@ function deriveFallbackGuardState(params: {
       blockReason: "unclaimed_workspace",
     };
   }
-  if (isSharedMainCheckout && !policies.allowSharedLocalCheckoutCommit) {
+  if (isSharedMainCheckout) {
     return {
       workspaceId,
       isWorktree,
@@ -460,7 +854,7 @@ function deriveFallbackGuardState(params: {
   return {
     workspaceId,
     isWorktree,
-    isSharedMainCheckout,
+    isSharedMainCheckout: false,
     commitPushBlocked: false,
     blockReason: "none",
   };
@@ -604,11 +998,15 @@ export function useAggregatedSidebarWorkspaces(refreshIntervalMs = 30_000): Aggr
   );
 
   useEffect(() => {
+    acquireRemoteStoreConsumer();
+    return () => {
+      releaseRemoteStoreConsumer();
+    };
+  }, []);
+
+  useEffect(() => {
     const list = onlineHostKey ? onlineHostKey.split(",") : [];
     syncWatchedHostIds(list);
-    for (const hostId of list) {
-      ensureProviderCatalogLoaded(hostId);
-    }
   }, [onlineHostKey]);
 
   const projectGroups = useProjects({
@@ -626,7 +1024,11 @@ export function useAggregatedSidebarWorkspaces(refreshIntervalMs = 30_000): Aggr
     groupBy: projectAgentGroup,
   });
 
-  const localHostIds = useMemo(() => readLocalHostIds(), [onlineHostKey]);
+  const localHostKey = Array.from(readLocalHostIds()).sort().join(",");
+  const localHostIds = useMemo(
+    () => (localHostKey ? new Set(localHostKey.split(",")) : EMPTY_STRING_SET),
+    [localHostKey],
+  );
 
   const hostLabelMap = useMemo(() => new Map(hosts.map((h) => [h.serverId, h.label])), [hosts]);
 

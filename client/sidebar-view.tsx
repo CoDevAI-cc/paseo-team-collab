@@ -2,7 +2,6 @@ import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "
 import {
   Platform,
   Pressable,
-  ScrollView as RNScrollView,
   StyleSheet,
   Text,
   View,
@@ -14,7 +13,6 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import {
   getPaseoClient,
   useTranslation,
-  type PluginHostProps,
   type PluginSidebarViewProps,
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
@@ -42,10 +40,12 @@ import { useWorkspaceHistory } from "./sidebar-history.js";
 import { SidebarWorkspaceRow } from "./sidebar-row.js";
 import { ActionButton, formatUsd, monoFontFamily } from "./ui-primitives.js";
 import {
+  dismissActiveFloatingDetailCard,
   getArchiveShortcutLabel,
   getHistoryShortcutLabels,
   prefersReducedMotionWeb,
   subscribeSidebarKeyboardShortcuts,
+  subscribeWebOverlayDismiss,
   toggleCollapsedGroup,
   useActiveWorkspaceDrag,
   useDefaultMemberId,
@@ -56,6 +56,7 @@ import {
 
 const ARCHIVE_SHORTCUT_WINDOW_MS = 5_000;
 const RELATIVE_CLOCK_INTERVAL_MS = 60_000;
+const EMPTY_HOST_MEMBERS: readonly TeamMemberProfile[] = [];
 
 type ActiveToolbarDropdown = "perspective" | "groupBy" | "sortBy" | null;
 
@@ -124,13 +125,60 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [openDropdown, setOpenDropdown] = useState<ActiveToolbarDropdown>(null);
-  const [openRowMenuKeys, setOpenRowMenuKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [activeRowMenuKey, setActiveRowMenuKey] = useState<string | null>(null);
   const [pendingDropConfirm, setPendingDropConfirm] = useState<PendingDropConfirmation | null>(
     null,
   );
 
   const pendingMineAfterPickRef = useRef(false);
   const searchComposingRef = useRef(false);
+
+  const perspectiveTriggerNodeRef = useRef<unknown>(null);
+  const groupByTriggerNodeRef = useRef<unknown>(null);
+  const sortByTriggerNodeRef = useRef<unknown>(null);
+  const toolbarDropdownNodeRef = useRef<unknown>(null);
+  const openMenuRowNodeRef = useRef<unknown>(null);
+
+  const closeAllMenus = useCallback(() => {
+    setOpenDropdown(null);
+    setActiveRowMenuKey(null);
+  }, []);
+
+  const toggleToolbarDropdown = useCallback((target: Exclude<ActiveToolbarDropdown, null>) => {
+    setActiveRowMenuKey(null);
+    setOpenDropdown((prev) => (prev === target ? null : target));
+  }, []);
+
+  const setOpenMenuRowNode = useCallback((node: unknown) => {
+    openMenuRowNodeRef.current = node;
+  }, []);
+
+  const hasAnyMenuOpen = openDropdown !== null || activeRowMenuKey !== null;
+  const latestMenuStateRef = useRef({ openDropdown, activeRowMenuKey });
+  latestMenuStateRef.current = { openDropdown, activeRowMenuKey };
+
+  useEffect(() => {
+    if (!hasAnyMenuOpen) {
+      return;
+    }
+    return subscribeWebOverlayDismiss({
+      getInsideNodes: () => {
+        if (latestMenuStateRef.current.openDropdown !== null) {
+          return [
+            toolbarDropdownNodeRef.current,
+            perspectiveTriggerNodeRef.current,
+            groupByTriggerNodeRef.current,
+            sortByTriggerNodeRef.current,
+          ];
+        }
+        if (latestMenuStateRef.current.activeRowMenuKey !== null) {
+          return [openMenuRowNodeRef.current];
+        }
+        return [];
+      },
+      onDismiss: closeAllMenus,
+    });
+  }, [closeAllMenus, hasAnyMenuOpen]);
 
   // Relative clock tick so "2m", "3h" timestamps stay fresh
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -319,7 +367,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     if (!isOwnerDragMode || !activeDrag) {
       return baseSections;
     }
-    const draggedHostMembers = (membersByHost.get(activeDrag.hostId) ?? []).filter(
+    const draggedHostMembers = (membersByHost.get(activeDrag.hostId) ?? EMPTY_HOST_MEMBERS).filter(
       (m) => m.enabled !== false,
     );
     const representedOwnerIds = new Set<string>();
@@ -436,13 +484,13 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   );
 
   const handleOpenSettings = useCallback(() => {
-    setOpenDropdown(null);
+    closeAllMenus();
     primaryHostEntry?.openSettingsScreen();
-  }, [primaryHostEntry]);
+  }, [closeAllMenus, primaryHostEntry]);
 
   const handleOpenUsageForMember = useCallback(
     (sec: SidebarGroupSection) => {
-      setOpenDropdown(null);
+      closeAllMenus();
       const params = sec.ownerId ? { memberId: sec.ownerId } : undefined;
       for (const item of sec.items) {
         const hostEntry = getTeamCollabHostEntry(item.hostId);
@@ -453,7 +501,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       }
       primaryHostEntry?.openUsageScreen(params);
     },
-    [primaryHostEntry],
+    [closeAllMenus, primaryHostEntry],
   );
 
   const handleDropWorkspaceOnSection = useCallback(
@@ -475,7 +523,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       }
 
       if (targetMemberId !== null && targetMemberId !== SYSTEM_BOT_MEMBER_ID) {
-        const hostRoster = membersByHost.get(draggedItem.hostId) ?? [];
+        const hostRoster = membersByHost.get(draggedItem.hostId) ?? EMPTY_HOST_MEMBERS;
         const validOnHost = hostRoster.some((m) => m.enabled !== false && m.id === targetMemberId);
         if (!validOnHost) {
           toast.error(
@@ -551,23 +599,18 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     );
   }, [pendingDropConfirm, t, toast]);
 
-  const handleRowMenuOpenChange = useCallback((key: string, isOpen: boolean) => {
-    setOpenRowMenuKeys((prev) => {
-      const has = prev.has(key);
-      if (has === isOpen) return prev;
-      const next = new Set(prev);
-      if (isOpen) {
-        next.add(key);
-      } else {
-        next.delete(key);
-      }
-      return next;
-    });
+  const handleToggleRowMenu = useCallback((key: string, isOpen: boolean) => {
+    if (isOpen) {
+      setOpenDropdown(null);
+      setActiveRowMenuKey(key);
+    } else {
+      setActiveRowMenuKey((prev) => (prev === key ? null : prev));
+    }
   }, []);
 
   const handleOpenWorkspaceItem = useCallback(
     (item: SidebarWorkspaceItem) => {
-      setOpenDropdown(null);
+      closeAllMenus();
       const ref = workspaceRefsByKey.get(item.key) ?? {
         kind: "workspace" as const,
         key: item.key,
@@ -579,7 +622,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         dismiss();
       }
     },
-    [dismiss, layout.compact, navigation, workspaceRefsByKey],
+    [closeAllMenus, dismiss, layout.compact, navigation, workspaceRefsByKey],
   );
 
   // Locate Active Workspace state & scroll measurement
@@ -758,7 +801,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
   const handleSelectQuickFilter = useCallback(
     (nextFilter: SidebarQuickFilter) => {
-      setOpenDropdown(null);
+      closeAllMenus();
       if (nextFilter === "mine" && !actingMemberId) {
         pendingMineAfterPickRef.current = true;
         setOpenDropdown("perspective");
@@ -768,20 +811,32 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       pendingMineAfterPickRef.current = false;
       setQuickFilter((prev) => (prev === nextFilter && nextFilter !== "all" ? "all" : nextFilter));
     },
-    [actingMemberId, t, toast],
+    [actingMemberId, closeAllMenus, t, toast],
   );
 
   const handleSelectPerspective = useCallback(
     (memberId: string | null) => {
       setActingMemberId(memberId);
-      setOpenDropdown(null);
+      closeAllMenus();
       if (memberId && pendingMineAfterPickRef.current) {
         pendingMineAfterPickRef.current = false;
         setQuickFilter("mine");
       }
     },
-    [setActingMemberId],
+    [closeAllMenus, setActingMemberId],
   );
+
+  const handleToggleSearch = useCallback(() => {
+    closeAllMenus();
+    if (searchOpen || searchQuery.length > 0) {
+      setSearchOpen(false);
+      if (searchQuery.length > 0) {
+        setSearchQuery("");
+      }
+    } else {
+      setSearchOpen(true);
+    }
+  }, [closeAllMenus, searchOpen, searchQuery.length]);
 
   const handleSearchKeyPress = useCallback(
     (e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
@@ -817,13 +872,15 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       }
       return section.items.map((wsItem) => {
         const isLocalHost = localHostIds.has(wsItem.hostId) || connectedHostCount <= 1;
+        const isRowMenuOpen = activeRowMenuKey === wsItem.key;
         return (
           <SidebarWorkspaceRow
             key={wsItem.key}
             item={wsItem}
             active={wsItem.key === activeWorkspaceKey}
+            isMenuOpen={isRowMenuOpen}
             actingMemberId={actingMemberId}
-            hostMembers={membersByHost.get(wsItem.hostId) ?? []}
+            hostMembers={membersByHost.get(wsItem.hostId) ?? EMPTY_HOST_MEMBERS}
             showHostBadge={connectedHostCount > 1 && !isLocalHost}
             titleLines={prefs.titleLines}
             dragEnabled={isOwnerDragMode && wsItem.teamCollabEnabledOnHost}
@@ -831,7 +888,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             theme={theme}
             layout={layout}
             activeRowRef={wsItem.key === activeWorkspaceKey ? setActiveRowNode : undefined}
-            onMenuOpenChange={handleRowMenuOpenChange}
+            menuRowRef={isRowMenuOpen ? setOpenMenuRowNode : undefined}
+            onToggleMenu={handleToggleRowMenu}
             onOpenWorkspace={handleOpenWorkspaceItem}
             onOpenSettings={handleOpenSettings}
           />
@@ -840,11 +898,12 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     },
     [
       actingMemberId,
+      activeRowMenuKey,
       activeWorkspaceKey,
       connectedHostCount,
       handleOpenSettings,
       handleOpenWorkspaceItem,
-      handleRowMenuOpenChange,
+      handleToggleRowMenu,
       isOwnerDragMode,
       layout,
       localHostIds,
@@ -852,6 +911,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       nowMs,
       prefs.titleLines,
       setActiveRowNode,
+      setOpenMenuRowNode,
       t,
       theme,
     ],
@@ -867,6 +927,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     for (const sec of sections) {
       const showHeader = prefs.groupBy !== "none";
       const isCollapsed = showHeader && !isSearchOrFilterActive && collapsedSet.has(sec.id);
+      const hasOpenRowMenu =
+        activeRowMenuKey !== null && sec.items.some((it) => it.key === activeRowMenuKey);
       if (showHeader) {
         entries.push({
           key: `hdr:${sec.id}`,
@@ -882,7 +944,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                 isCompactOrTouch={isCompactOrTouch}
                 mono={mono}
                 theme={theme}
-                onToggle={() => toggleCollapsedGroup(sec.id)}
+                onToggle={() => {
+                  closeAllMenus();
+                  toggleCollapsedGroup(sec.id);
+                }}
                 onOpenUsage={() => handleOpenUsageForMember(sec)}
               />
             </View>
@@ -893,12 +958,18 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         entries.push({
           key: `body:${sec.id}`,
           sticky: false,
-          node: <View style={styles.sectionRowsStack}>{renderSectionRows(sec)}</View>,
+          node: (
+            <View style={[styles.sectionRowsStack, { zIndex: hasOpenRowMenu ? 200 : 1 }]}>
+              {renderSectionRows(sec)}
+            </View>
+          ),
         });
       }
     }
     return entries;
   }, [
+    activeRowMenuKey,
+    closeAllMenus,
     collapsedSet,
     handleOpenUsageForMember,
     isCompactOrTouch,
@@ -959,6 +1030,14 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
   return (
     <View style={styles.root}>
+      {Platform.OS !== "web" && openDropdown !== null ? (
+        <Pressable
+          accessible={false}
+          onPress={closeAllMenus}
+          style={styles.nativeToolbarDismissBackdrop}
+        />
+      ) : null}
+
       {/* Top Toolbar Chrome */}
       <View
         style={[
@@ -971,11 +1050,12 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         {/* Row 1: Operator Perspective Selector + Usage / History / Settings Nav */}
         <View style={styles.identityNavRow}>
           <Pressable
+            ref={(node) => {
+              perspectiveTriggerNodeRef.current = node;
+            }}
             accessibilityRole="button"
             accessibilityLabel={t("sidebarView.perspectivePickerLabel")}
-            onPress={() =>
-              setOpenDropdown((prev) => (prev === "perspective" ? null : "perspective"))
-            }
+            onPress={() => toggleToolbarDropdown("perspective")}
             style={({ pressed }) => [
               styles.perspectiveTrigger,
               {
@@ -1015,7 +1095,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               isCompactOrTouch={isCompactOrTouch}
               theme={theme}
               onPress={() => {
-                setOpenDropdown(null);
+                closeAllMenus();
                 primaryHostEntry?.openUsageScreen();
               }}
             />
@@ -1029,7 +1109,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               disabled={!history.canGoBack}
               isCompactOrTouch={isCompactOrTouch}
               theme={theme}
-              onPress={handleHistoryBack}
+              onPress={() => {
+                closeAllMenus();
+                handleHistoryBack();
+              }}
             />
             <ToolbarIconButton
               icon="ArrowRight"
@@ -1043,7 +1126,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               disabled={!history.canGoForward}
               isCompactOrTouch={isCompactOrTouch}
               theme={theme}
-              onPress={handleHistoryForward}
+              onPress={() => {
+                closeAllMenus();
+                handleHistoryForward();
+              }}
             />
             <ToolbarIconButton
               icon="Settings"
@@ -1056,17 +1142,26 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           </View>
         </View>
 
-        {/* Row 2: Quick Filter Capsules + Search Toggle */}
+        {/* Row 2: Quick Filter Capsules (Wrap Layout — Zero Drawer Swipe Conflict) + Search Toggle */}
         <View style={styles.filterStripRow}>
-          <RNScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.filterCapsulesTrack}
-            style={styles.filterScrollFlex}
-          >
+          <View style={styles.filterCapsulesWrap}>
             {filterCapsules.map((cap) => {
               const selected = quickFilter === cap.id;
               const highlightWarn = Boolean(cap.warnWhenNonZero) && cap.count > 0 && !selected;
+
+              let capsuleBorderColor = theme.colors.border;
+              let capsuleLabelColor = theme.colors.foregroundMuted;
+              let capsuleCountColor = theme.colors.foregroundMuted;
+              if (selected) {
+                capsuleBorderColor = theme.colors.accent;
+                capsuleLabelColor = theme.colors.foreground;
+                capsuleCountColor = theme.colors.accent;
+              } else if (highlightWarn) {
+                capsuleBorderColor = theme.colors.statusWarning;
+                capsuleLabelColor = theme.colors.statusWarning;
+                capsuleCountColor = theme.colors.statusWarning;
+              }
+
               return (
                 <Pressable
                   key={cap.id}
@@ -1079,11 +1174,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                     {
                       minHeight: isCompactOrTouch ? 32 : 24,
                       backgroundColor: selected ? theme.colors.surface2 : "transparent",
-                      borderColor: selected
-                        ? theme.colors.accent
-                        : highlightWarn
-                          ? theme.colors.statusWarning
-                          : theme.colors.border,
+                      borderColor: capsuleBorderColor,
                     },
                     pressed && styles.pressedDim,
                   ]}
@@ -1093,11 +1184,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                     style={[
                       styles.filterCapsuleLabel,
                       {
-                        color: selected
-                          ? theme.colors.foreground
-                          : highlightWarn
-                            ? theme.colors.statusWarning
-                            : theme.colors.foregroundMuted,
+                        color: capsuleLabelColor,
                         fontWeight: selected ? "500" : "400",
                         fontFamily: cap.mono ? mono : undefined,
                       },
@@ -1110,11 +1197,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                     style={[
                       styles.filterCapsuleCount,
                       {
-                        color: selected
-                          ? theme.colors.accent
-                          : highlightWarn
-                            ? theme.colors.statusWarning
-                            : theme.colors.foregroundMuted,
+                        color: capsuleCountColor,
                         fontFamily: mono,
                       },
                     ]}
@@ -1124,7 +1207,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                 </Pressable>
               );
             })}
-          </RNScrollView>
+          </View>
 
           <ToolbarIconButton
             icon="Search"
@@ -1132,15 +1215,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             active={searchOpen || Boolean(searchQuery)}
             isCompactOrTouch={isCompactOrTouch}
             theme={theme}
-            onPress={() => {
-              setOpenDropdown(null);
-              setSearchOpen((prev) => {
-                if (prev && searchQuery) {
-                  setSearchQuery("");
-                }
-                return !prev;
-              });
-            }}
+            onPress={handleToggleSearch}
           />
         </View>
 
@@ -1193,9 +1268,12 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         <View style={styles.controlsRow}>
           <View style={styles.controlsLeft}>
             <Pressable
+              ref={(node) => {
+                groupByTriggerNodeRef.current = node;
+              }}
               accessibilityRole="button"
               accessibilityLabel={`${t("sidebarView.groupLabel")}: ${currentGroupLabel}`}
-              onPress={() => setOpenDropdown((prev) => (prev === "groupBy" ? null : "groupBy"))}
+              onPress={() => toggleToolbarDropdown("groupBy")}
               style={({ pressed }) => [
                 styles.compactSelectTrigger,
                 {
@@ -1222,9 +1300,12 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             </Pressable>
 
             <Pressable
+              ref={(node) => {
+                sortByTriggerNodeRef.current = node;
+              }}
               accessibilityRole="button"
               accessibilityLabel={`${t("sidebarView.sortLabel")}: ${currentSortLabel}`}
-              onPress={() => setOpenDropdown((prev) => (prev === "sortBy" ? null : "sortBy"))}
+              onPress={() => toggleToolbarDropdown("sortBy")}
               style={({ pressed }) => [
                 styles.compactSelectTrigger,
                 {
@@ -1261,13 +1342,19 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             }
             isCompactOrTouch={isCompactOrTouch}
             theme={theme}
-            onPress={handleToggleAllSections}
+            onPress={() => {
+              closeAllMenus();
+              handleToggleAllSections();
+            }}
           />
         </View>
 
         {/* Floating Dropdown Popovers for Perspective / GroupBy / SortBy */}
         {openDropdown !== null ? (
           <View
+            ref={(node) => {
+              toolbarDropdownNodeRef.current = node;
+            }}
             accessibilityRole="menu"
             style={[
               styles.toolbarDropdownMenu,
@@ -1331,7 +1418,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                     theme={theme}
                     onPress={() => {
                       updatePrefs({ groupBy: opt.value });
-                      setOpenDropdown(null);
+                      closeAllMenus();
                     }}
                   />
                 ))
@@ -1348,7 +1435,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                     theme={theme}
                     onPress={() => {
                       updatePrefs({ sortBy: opt.value });
-                      setOpenDropdown(null);
+                      closeAllMenus();
                     }}
                   />
                 ))
@@ -1411,7 +1498,15 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         }}
         scrollEventThrottle={32}
         onScroll={(event: NativeSyntheticEvent<NativeScrollEvent>) => {
-          scrollOffsetYRef.current = event.nativeEvent.contentOffset.y;
+          const nextY = event.nativeEvent.contentOffset.y;
+          const deltaY = Math.abs(nextY - scrollOffsetYRef.current);
+          scrollOffsetYRef.current = nextY;
+          if (deltaY > 1) {
+            if (hasAnyMenuOpen) {
+              closeAllMenus();
+            }
+            dismissActiveFloatingDetailCard();
+          }
           checkActiveVisibility();
         }}
         onLayout={checkActiveVisibility}
@@ -1421,6 +1516,14 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         style={styles.listScroll}
         contentContainerStyle={styles.listScrollContent}
       >
+        {Platform.OS !== "web" && activeRowMenuKey !== null ? (
+          <Pressable
+            accessible={false}
+            onPress={closeAllMenus}
+            style={styles.nativeRowMenuDismissBackdrop}
+          />
+        ) : null}
+
         {useNativeStickyScroll
           ? nativeFlatEntries.map((entry) => (
               <React.Fragment key={entry.key}>{entry.node}</React.Fragment>
@@ -1428,7 +1531,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           : sections.map((sec, idx) => {
               const showHeader = prefs.groupBy !== "none";
               const isCollapsed = showHeader && !isSearchOrFilterActive && collapsedSet.has(sec.id);
-              const hasOpenRowMenu = sec.items.some((it) => openRowMenuKeys.has(it.key));
+              const hasOpenRowMenu =
+                activeRowMenuKey !== null && sec.items.some((it) => it.key === activeRowMenuKey);
               return (
                 <WebDropSectionBlock
                   key={sec.id}
@@ -1445,11 +1549,14 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                       sec.kind === "bot" ||
                       sec.kind === "unclaimed")
                   }
-                  elevatedZIndex={hasOpenRowMenu ? 200 : sections.length - idx + 1}
+                  elevatedZIndex={hasOpenRowMenu ? 200 : Math.min(40, sections.length - idx + 1)}
                   isCompactOrTouch={isCompactOrTouch}
                   mono={mono}
                   theme={theme}
-                  onToggle={() => toggleCollapsedGroup(sec.id)}
+                  onToggle={() => {
+                    closeAllMenus();
+                    toggleCollapsedGroup(sec.id);
+                  }}
                   onOpenUsage={() => handleOpenUsageForMember(sec)}
                   onDropWorkspace={handleDropWorkspaceOnSection}
                 >
@@ -1816,7 +1923,7 @@ const DropdownChoiceItem = memo(function DropdownChoiceItem({
         style={[
           styles.dropdownItemLabel,
           {
-            color: selected ? theme.colors.foreground : theme.colors.foreground,
+            color: theme.colors.foreground,
             fontWeight: selected ? "500" : "400",
           },
         ]}
@@ -1875,6 +1982,22 @@ const styles = StyleSheet.create({
     minHeight: 0,
     position: "relative",
   },
+  nativeToolbarDismissBackdrop: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 45,
+  },
+  nativeRowMenuDismissBackdrop: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 50,
+  },
   topChrome: {
     paddingHorizontal: 8,
     paddingTop: 8,
@@ -1916,17 +2039,15 @@ const styles = StyleSheet.create({
   },
   filterStripRow: {
     flexDirection: "row",
-    alignItems: "center",
+    alignItems: "flex-start",
     gap: 4,
   },
-  filterScrollFlex: {
+  filterCapsulesWrap: {
     flex: 1,
-  },
-  filterCapsulesTrack: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     gap: 4,
-    paddingRight: 4,
   },
   filterCapsule: {
     flexDirection: "row",
@@ -2060,6 +2181,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   listScrollContent: {
+    position: "relative",
     paddingHorizontal: 6,
     paddingTop: 4,
     paddingBottom: 56,
