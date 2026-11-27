@@ -1,4 +1,4 @@
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Platform } from "react-native";
 import type { SidebarGroupBy, SidebarSortBy } from "../shared/sidebar-model.js";
 
@@ -406,4 +406,667 @@ export function readLocalHostIds(): ReadonlySet<string> {
   }
 
   return localIds;
+}
+
+interface MinimalNavigator {
+  platform?: string;
+  userAgent?: string;
+}
+
+interface MinimalKeyboardOrMouseEvent {
+  key?: string;
+  code?: string;
+  button?: number;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  isComposing?: boolean;
+  defaultPrevented?: boolean;
+  target?: unknown;
+  preventDefault(): void;
+  stopPropagation?(): void;
+}
+
+interface MinimalWindow {
+  innerWidth: number;
+  innerHeight: number;
+  addEventListener(
+    type: string,
+    listener: (event: MinimalKeyboardOrMouseEvent) => void,
+    capture?: boolean,
+  ): void;
+  removeEventListener(
+    type: string,
+    listener: (event: MinimalKeyboardOrMouseEvent) => void,
+    capture?: boolean,
+  ): void;
+}
+
+interface MinimalDomNode {
+  style: Record<string, string>;
+  textContent: string | null;
+  appendChild(child: MinimalDomNode): void;
+  remove(): void;
+  setAttribute(name: string, value: string): void;
+  removeAttribute?(name: string): void;
+  getBoundingClientRect(): { left: number; top: number; width: number; height: number };
+  addEventListener(type: string, listener: (event?: unknown) => void): void;
+  removeEventListener?(type: string, listener: (event?: unknown) => void): void;
+  contains?(other: unknown): boolean;
+  querySelector?(selector: string): MinimalDomNode | null;
+}
+
+interface MinimalDocument {
+  body: MinimalDomNode | null;
+  createElement(tag: string): MinimalDomNode;
+}
+
+export function isMacWebPlatform(): boolean {
+  if (Platform.OS !== "web") {
+    return false;
+  }
+  const nav = (globalThis as { navigator?: MinimalNavigator }).navigator;
+  return /Mac|iPhone|iPad/i.test(nav?.platform || nav?.userAgent || "");
+}
+
+export function isEditableEventTarget(target: unknown): boolean {
+  if (!target || typeof target !== "object") {
+    return false;
+  }
+  const el = target as {
+    tagName?: string;
+    isContentEditable?: boolean;
+    getAttribute?: (attr: string) => string | null;
+  };
+  if (el.isContentEditable) {
+    return true;
+  }
+  const role = el.getAttribute?.("role");
+  if (role === "textbox") {
+    return true;
+  }
+  return /^(INPUT|TEXTAREA|SELECT)$/i.test(el.tagName ?? "");
+}
+
+export function getHistoryShortcutLabels(
+  useBrackets: boolean,
+): { back: string; forward: string } | null {
+  if (Platform.OS !== "web") {
+    return null;
+  }
+  const mac = isMacWebPlatform();
+  if (useBrackets) {
+    return mac ? { back: "⌘[", forward: "⌘]" } : { back: "Ctrl+[", forward: "Ctrl+]" };
+  }
+  return mac ? { back: "⌘←", forward: "⌘→" } : { back: "Alt+←", forward: "Alt+→" };
+}
+
+export function getArchiveShortcutLabel(): string {
+  return isMacWebPlatform() ? "⌘⇧⌫" : "Ctrl+Shift+Backspace";
+}
+
+export function subscribeSidebarKeyboardShortcuts(options: {
+  useBracketShortcuts: boolean;
+  onNavigateHistory(direction: -1 | 1): void;
+  onTriggerArchive(): void;
+}): () => void {
+  if (Platform.OS !== "web") {
+    return () => {};
+  }
+  const win = (globalThis as { window?: MinimalWindow }).window;
+  if (!win || typeof win.addEventListener !== "function") {
+    return () => {};
+  }
+
+  const mac = isMacWebPlatform();
+
+  const onKeyDown = (event: MinimalKeyboardOrMouseEvent) => {
+    if (event.isComposing) {
+      return;
+    }
+
+    // Double-press Cmd+Shift+Backspace (macOS) / Ctrl+Shift+Backspace (Win/Linux)
+    const primaryMod = mac
+      ? Boolean(event.metaKey) && !event.ctrlKey
+      : Boolean(event.ctrlKey) && !event.metaKey;
+    const targetValue =
+      event.target && typeof event.target === "object"
+        ? (event.target as { value?: unknown }).value
+        : undefined;
+    const hasTypedTextInField =
+      isEditableEventTarget(event.target) &&
+      typeof targetValue === "string" &&
+      targetValue.length > 0;
+    if (
+      event.key === "Backspace" &&
+      event.shiftKey &&
+      !event.altKey &&
+      primaryMod &&
+      !hasTypedTextInField
+    ) {
+      event.preventDefault();
+      options.onTriggerArchive();
+      return;
+    }
+
+    // Optional bracket shortcuts: Cmd+[ / Cmd+] (or Ctrl+[ / Ctrl+])
+    if (options.useBracketShortcuts) {
+      const isLeftBracket = event.code === "BracketLeft" || event.key === "[";
+      const isRightBracket = event.code === "BracketRight" || event.key === "]";
+      if (
+        (isLeftBracket || isRightBracket) &&
+        !event.shiftKey &&
+        !event.altKey &&
+        primaryMod &&
+        !event.defaultPrevented
+      ) {
+        const targetWithClosest = event.target as { closest?: (sel: string) => unknown } | null;
+        if (targetWithClosest?.closest?.(".cm-editor")) {
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation?.();
+        options.onNavigateHistory(isLeftBracket ? -1 : 1);
+        return;
+      }
+    }
+
+    // Standard history navigation: Cmd+Left / Cmd+Right on macOS, Alt+Left / Alt+Right elsewhere
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      const historyMod = mac
+        ? Boolean(event.metaKey) && !event.ctrlKey && !event.altKey
+        : Boolean(event.altKey) && !event.ctrlKey && !event.metaKey;
+      if (
+        historyMod &&
+        !event.shiftKey &&
+        !event.defaultPrevented &&
+        !isEditableEventTarget(event.target)
+      ) {
+        event.preventDefault();
+        options.onNavigateHistory(event.key === "ArrowLeft" ? -1 : 1);
+      }
+    }
+  };
+
+  const onMouseUp = (event: MinimalKeyboardOrMouseEvent) => {
+    if (event.button !== 3 && event.button !== 4) {
+      return;
+    }
+    event.preventDefault();
+    options.onNavigateHistory(event.button === 3 ? -1 : 1);
+  };
+
+  win.addEventListener("keydown", onKeyDown, true);
+  win.addEventListener("mouseup", onMouseUp, true);
+  return () => {
+    win.removeEventListener("keydown", onKeyDown, true);
+    win.removeEventListener("mouseup", onMouseUp, true);
+  };
+}
+
+export function prefersReducedMotionWeb(): boolean {
+  if (Platform.OS !== "web") {
+    return false;
+  }
+  const matchMediaFn = (globalThis as { matchMedia?: (query: string) => { matches: boolean } })
+    .matchMedia;
+  try {
+    return Boolean(matchMediaFn?.("(prefers-reduced-motion: reduce)").matches);
+  } catch {
+    return false;
+  }
+}
+
+export function canShowFloatingDetailCard(): boolean {
+  if (Platform.OS !== "web") {
+    return false;
+  }
+  const doc = (globalThis as { document?: MinimalDocument }).document;
+  return Boolean(doc?.body);
+}
+
+export interface FloatingDetailRowSpec {
+  label: string;
+  value: string;
+  subvalue?: string | null;
+  valueColor?: string;
+  mono?: boolean;
+}
+
+export interface FloatingDetailCardSpec {
+  anchor: { x: number; y: number; width: number; height: number };
+  fontSource?: unknown;
+  title: string;
+  ariaLabel: string;
+  rows: readonly FloatingDetailRowSpec[];
+  labels: readonly string[];
+  labelsHeading?: string;
+  colors: {
+    surface1: string;
+    surface2: string;
+    border: string;
+    foreground: string;
+    foregroundMuted: string;
+  };
+  onPointerPresence?: (inside: boolean) => void;
+}
+
+const DEFAULT_WEB_FONT =
+  '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+const DEFAULT_WEB_MONO = "ui-monospace, SFMono-Regular, Menlo, monospace";
+
+function readElementFontFamily(source: unknown): string {
+  const getComputed = (
+    globalThis as { getComputedStyle?: (node: unknown) => { fontFamily?: string } }
+  ).getComputedStyle;
+  if (!getComputed || !source || typeof source !== "object") {
+    return DEFAULT_WEB_FONT;
+  }
+  try {
+    const node = source as MinimalDomNode;
+    const candidate = node.querySelector?.("[dir]") ?? node;
+    return getComputed(candidate).fontFamily || DEFAULT_WEB_FONT;
+  } catch {
+    return DEFAULT_WEB_FONT;
+  }
+}
+
+export function showFloatingDetailCard(spec: FloatingDetailCardSpec): () => void {
+  if (!canShowFloatingDetailCard()) {
+    return () => {};
+  }
+  const doc = (globalThis as { document?: MinimalDocument }).document;
+  const win = (globalThis as { window?: MinimalWindow }).window;
+  if (!doc?.body || !win) {
+    return () => {};
+  }
+
+  const makeDiv = (style: Record<string, string>, text?: string): MinimalDomNode => {
+    const el = doc.createElement("div");
+    Object.assign(el.style, style);
+    if (text !== undefined) {
+      el.textContent = text;
+    }
+    return el;
+  };
+
+  const bridgeGap = 8;
+  const edgeMargin = 12;
+
+  const root = makeDiv({
+    position: "fixed",
+    zIndex: "2147483000",
+    pointerEvents: "auto",
+    boxSizing: "border-box",
+    visibility: "hidden",
+    padding: `0 ${bridgeGap}px`,
+    maxWidth: "min(360px, calc(100vw - 16px))",
+    fontFamily: readElementFontFamily(spec.fontSource),
+    fontSize: "12px",
+    lineHeight: "1.45",
+    textAlign: "left",
+    fontVariantNumeric: "tabular-nums",
+  });
+  root.setAttribute("role", "tooltip");
+  root.setAttribute("aria-label", spec.ariaLabel);
+  root.addEventListener("pointerenter", () => spec.onPointerPresence?.(true));
+  root.addEventListener("pointerleave", () => spec.onPointerPresence?.(false));
+
+  const card = makeDiv({
+    boxSizing: "border-box",
+    minWidth: "248px",
+    maxWidth: "336px",
+    padding: "12px",
+    borderRadius: "10px",
+    border: `1px solid ${spec.colors.border}`,
+    backgroundColor: spec.colors.surface1,
+    color: spec.colors.foreground,
+    boxShadow: "0 8px 24px rgba(0, 0, 0, 0.22)",
+    display: "flex",
+    flexDirection: "column",
+    gap: "8px",
+  });
+  root.appendChild(card);
+
+  card.appendChild(
+    makeDiv(
+      {
+        fontSize: "13px",
+        fontWeight: "500",
+        color: spec.colors.foreground,
+        overflowWrap: "anywhere",
+        paddingBottom: "4px",
+        borderBottom: `1px solid ${spec.colors.border}`,
+      },
+      spec.title,
+    ),
+  );
+
+  for (const row of spec.rows) {
+    const rowBlock = makeDiv({
+      display: "flex",
+      flexDirection: "column",
+      gap: "2px",
+    });
+    rowBlock.appendChild(
+      makeDiv(
+        {
+          fontSize: "11px",
+          fontWeight: "500",
+          color: spec.colors.foregroundMuted,
+        },
+        row.label,
+      ),
+    );
+    rowBlock.appendChild(
+      makeDiv(
+        {
+          fontSize: "12px",
+          fontWeight: "400",
+          color: row.valueColor ?? spec.colors.foreground,
+          fontFamily: row.mono ? DEFAULT_WEB_MONO : "inherit",
+          overflowWrap: "anywhere",
+        },
+        row.value,
+      ),
+    );
+    if (row.subvalue) {
+      rowBlock.appendChild(
+        makeDiv(
+          {
+            fontSize: "11px",
+            fontWeight: "400",
+            color: spec.colors.foregroundMuted,
+            fontFamily: row.mono ? DEFAULT_WEB_MONO : "inherit",
+            overflowWrap: "anywhere",
+          },
+          row.subvalue,
+        ),
+      );
+    }
+    card.appendChild(rowBlock);
+  }
+
+  if (spec.labels.length > 0) {
+    const labelsBlock = makeDiv({
+      display: "flex",
+      flexDirection: "column",
+      gap: "4px",
+      paddingTop: "4px",
+      borderTop: `1px solid ${spec.colors.border}`,
+    });
+    if (spec.labelsHeading) {
+      labelsBlock.appendChild(
+        makeDiv(
+          {
+            fontSize: "11px",
+            fontWeight: "500",
+            color: spec.colors.foregroundMuted,
+          },
+          spec.labelsHeading,
+        ),
+      );
+    }
+    const chipsWrap = makeDiv({
+      display: "flex",
+      flexWrap: "wrap",
+      gap: "4px",
+    });
+    for (const tag of spec.labels) {
+      chipsWrap.appendChild(
+        makeDiv(
+          {
+            fontSize: "11px",
+            color: spec.colors.foregroundMuted,
+            backgroundColor: spec.colors.surface2,
+            border: `1px solid ${spec.colors.border}`,
+            borderRadius: "6px",
+            padding: "2px 6px",
+          },
+          tag,
+        ),
+      );
+    }
+    labelsBlock.appendChild(chipsWrap);
+    card.appendChild(labelsBlock);
+  }
+
+  doc.body.appendChild(root);
+
+  const rect = root.getBoundingClientRect();
+  let left = spec.anchor.x + spec.anchor.width;
+  if (left + rect.width > win.innerWidth - edgeMargin + bridgeGap) {
+    const leftCandidate = spec.anchor.x - rect.width;
+    if (leftCandidate >= edgeMargin - bridgeGap) {
+      left = leftCandidate;
+    } else {
+      left = Math.max(edgeMargin - bridgeGap, win.innerWidth - edgeMargin - rect.width);
+    }
+  }
+  const top = Math.max(
+    edgeMargin,
+    Math.min(spec.anchor.y, win.innerHeight - edgeMargin - rect.height),
+  );
+
+  Object.assign(root.style, {
+    left: `${Math.round(left)}px`,
+    top: `${Math.round(top)}px`,
+    visibility: "visible",
+  });
+
+  return () => {
+    root.remove();
+  };
+}
+
+export interface SidebarWorkspaceDragPayload {
+  key: string;
+  hostId: string;
+  workspaceId: string;
+  ownerId: string | null;
+}
+
+interface MinimalDragEvent {
+  preventDefault(): void;
+  stopPropagation(): void;
+  relatedTarget?: unknown;
+  dataTransfer?: {
+    effectAllowed?: string;
+    dropEffect?: string;
+    setData?(format: string, data: string): void;
+  } | null;
+}
+
+let activeWorkspaceDrag: SidebarWorkspaceDragPayload | null = null;
+let hoveredOwnerGroupId: string | null = null;
+let dragHoverClearTimer: ReturnType<typeof setTimeout> | null = null;
+const dragListeners = new Set<() => void>();
+
+function notifyDragListeners(): void {
+  for (const listener of dragListeners) {
+    listener();
+  }
+}
+
+function setActiveWorkspaceDrag(next: SidebarWorkspaceDragPayload | null): void {
+  activeWorkspaceDrag = next;
+  if (!next) {
+    if (dragHoverClearTimer !== null) {
+      clearTimeout(dragHoverClearTimer);
+      dragHoverClearTimer = null;
+    }
+    hoveredOwnerGroupId = null;
+  }
+  notifyDragListeners();
+}
+
+function setHoveredOwnerGroupId(groupId: string | null): void {
+  if (dragHoverClearTimer !== null) {
+    clearTimeout(dragHoverClearTimer);
+    dragHoverClearTimer = null;
+  }
+  if (groupId !== null) {
+    if (hoveredOwnerGroupId !== groupId) {
+      hoveredOwnerGroupId = groupId;
+      notifyDragListeners();
+    }
+    return;
+  }
+  dragHoverClearTimer = setTimeout(() => {
+    dragHoverClearTimer = null;
+    if (hoveredOwnerGroupId !== null) {
+      hoveredOwnerGroupId = null;
+      notifyDragListeners();
+    }
+  }, 80);
+}
+
+function subscribeDragStore(listener: () => void): () => void {
+  dragListeners.add(listener);
+  return () => {
+    dragListeners.delete(listener);
+  };
+}
+
+export function useActiveWorkspaceDrag(): SidebarWorkspaceDragPayload | null {
+  return useSyncExternalStore(
+    subscribeDragStore,
+    () => activeWorkspaceDrag,
+    () => null,
+  );
+}
+
+export function useHoveredOwnerDropGroup(): string | null {
+  return useSyncExternalStore(
+    subscribeDragStore,
+    () => hoveredOwnerGroupId,
+    () => null,
+  );
+}
+
+export function useWebWorkspaceDragSource(options: {
+  enabled: boolean;
+  payload: SidebarWorkspaceDragPayload;
+  label: string;
+}): (node: unknown) => void {
+  const [domNode, setDomNode] = useState<MinimalDomNode | null>(null);
+  const latestRef = useRef(options);
+  latestRef.current = options;
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !options.enabled || !domNode) {
+      return;
+    }
+    if (typeof domNode.setAttribute !== "function") {
+      return;
+    }
+    domNode.setAttribute("draggable", "true");
+
+    const onDragStart = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.stopPropagation();
+      if (event?.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData?.("text/plain", latestRef.current.label);
+      }
+      const captured = latestRef.current.payload;
+      setTimeout(() => {
+        setActiveWorkspaceDrag(captured);
+      }, 0);
+    };
+
+    const onDragEnd = () => {
+      setActiveWorkspaceDrag(null);
+    };
+
+    domNode.addEventListener("dragstart", onDragStart);
+    domNode.addEventListener("dragend", onDragEnd);
+    return () => {
+      domNode.removeAttribute?.("draggable");
+      domNode.removeEventListener?.("dragstart", onDragStart);
+      domNode.removeEventListener?.("dragend", onDragEnd);
+    };
+  }, [domNode, options.enabled]);
+
+  return useCallback((node: unknown) => {
+    setDomNode((node as MinimalDomNode | null) ?? null);
+  }, []);
+}
+
+export function useWebOwnerDropTarget(options: {
+  enabled: boolean;
+  groupId: string;
+  canAccept(payload: SidebarWorkspaceDragPayload): boolean;
+  onDrop(payload: SidebarWorkspaceDragPayload): void;
+}): {
+  dropRef: (node: unknown) => void;
+  isDropHovered: boolean;
+} {
+  const [domNode, setDomNode] = useState<MinimalDomNode | null>(null);
+  const hoveredGroup = useHoveredOwnerDropGroup();
+  const latestRef = useRef(options);
+  latestRef.current = options;
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !options.enabled || !domNode) {
+      return;
+    }
+    if (typeof domNode.addEventListener !== "function") {
+      return;
+    }
+
+    const onDragOver = (rawEvent?: unknown) => {
+      const currentDrag = activeWorkspaceDrag;
+      if (!currentDrag || !latestRef.current.canAccept(currentDrag)) {
+        return;
+      }
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.preventDefault();
+      event?.stopPropagation();
+      if (event?.dataTransfer) {
+        event.dataTransfer.dropEffect = "move";
+      }
+      setHoveredOwnerGroupId(latestRef.current.groupId);
+    };
+
+    const onDragLeave = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      if (event?.relatedTarget && domNode.contains?.(event.relatedTarget)) {
+        return;
+      }
+      setHoveredOwnerGroupId(null);
+    };
+
+    const onDrop = (rawEvent?: unknown) => {
+      const currentDrag = activeWorkspaceDrag;
+      if (!currentDrag || !latestRef.current.canAccept(currentDrag)) {
+        setHoveredOwnerGroupId(null);
+        return;
+      }
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.preventDefault();
+      event?.stopPropagation();
+      setActiveWorkspaceDrag(null);
+      latestRef.current.onDrop(currentDrag);
+    };
+
+    domNode.addEventListener("dragover", onDragOver);
+    domNode.addEventListener("dragleave", onDragLeave);
+    domNode.addEventListener("drop", onDrop);
+    return () => {
+      domNode.removeEventListener?.("dragover", onDragOver);
+      domNode.removeEventListener?.("dragleave", onDragLeave);
+      domNode.removeEventListener?.("drop", onDrop);
+    };
+  }, [domNode, options.enabled]);
+
+  const dropRef = useCallback((node: unknown) => {
+    setDomNode((node as MinimalDomNode | null) ?? null);
+  }, []);
+
+  return {
+    dropRef,
+    isDropHovered: options.enabled && hoveredGroup === options.groupId,
+  };
 }

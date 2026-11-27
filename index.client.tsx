@@ -6,14 +6,18 @@ import type {
 import {
   parseWorkspaceOwnerMetadata,
   SYSTEM_BOT_MEMBER_ID,
+  teamCollabSidebarSnapshotRpc,
   teamCollabWorkspaceAssignRpc,
 } from "./shared/contracts.js";
+import { placeTeamCollabSidebar, registerTeamCollabHost } from "./client/host-registry.js";
 import { messages, TEAM_SETTINGS_SCREEN_ID, TEAM_USAGE_SCREEN_ID } from "./client/messages.js";
 import { NewWorkspaceOwnerItem } from "./client/new-workspace-owner.js";
 import { WorkspaceOwnerPopover } from "./client/owner-popover.js";
+import { setOptimisticCrossHostOwner } from "./client/remote-workspaces.js";
 import { TeamCollabSettingsScreen } from "./client/settings-screen.js";
+import { TeamCollabSidebar } from "./client/sidebar-view.js";
 import { TeamSidebarFooterItem, TeamUsageScreen } from "./client/usage-screen.js";
-import { getDefaultMemberId, setDefaultMemberId } from "./client/web.js";
+import { getDefaultMemberId, readLocalHostIds, setDefaultMemberId } from "./client/web.js";
 import { WorkspaceOwnerBadge } from "./client/workspace-indicators.js";
 import {
   getLiveWorkspaceRecord,
@@ -43,12 +47,92 @@ interface ObservedAgent {
 export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
 
+  const openUsageScreenWithParams = (params?: Record<string, string>) => {
+    client.openScreen?.({
+      screenId: TEAM_USAGE_SCREEN_ID,
+      ...(params ? { params } : {}),
+    });
+  };
   const openUsageScreen = () => {
-    client.openScreen?.({ screenId: TEAM_USAGE_SCREEN_ID });
+    openUsageScreenWithParams();
   };
   const openSettingsScreen = () => {
     client.openSettings?.(TEAM_SETTINGS_SCREEN_ID);
   };
+
+  // 0. Cross-Host Coordinator Registration & Single-Instance Sidebar Election
+  let resolvedHostId: string | null = null;
+  const hostIdListeners = new Set<() => void>();
+  const publishResolvedHostId = (nextId: string | null | undefined) => {
+    const trimmed = typeof nextId === "string" ? nextId.trim() : "";
+    if (!trimmed || resolvedHostId === trimmed) {
+      return;
+    }
+    resolvedHostId = trimmed;
+    hostRegistration.setHostId(trimmed);
+    for (const listener of hostIdListeners) {
+      listener();
+    }
+  };
+
+  const hostRegistration = registerTeamCollabHost({
+    hostId: null,
+    assignWorkspace: async (workspaceId, memberId) => {
+      const res = await client.rpc(teamCollabWorkspaceAssignRpc, {
+        workspaceId,
+        memberId,
+      });
+      setLiveWorkspaceOwner(workspaceId, res.owner, {
+        isWorktree: res.isWorktree,
+      });
+      if (resolvedHostId) {
+        setOptimisticCrossHostOwner(resolvedHostId, workspaceId, res.owner, res.isWorktree);
+      }
+      return res;
+    },
+    fetchSnapshot: async (workspaceIds) => {
+      const snap = await client.rpc(
+        teamCollabSidebarSnapshotRpc,
+        workspaceIds ? { workspaceIds } : {},
+      );
+      if (snap.hostId) {
+        publishResolvedHostId(snap.hostId);
+      }
+      return snap;
+    },
+    openUsageScreen: openUsageScreenWithParams,
+    openSettingsScreen,
+  });
+  cleanups.push(() => {
+    hostRegistration.dispose();
+    hostIdListeners.clear();
+  });
+
+  if (typeof client.addSidebarView === "function") {
+    cleanups.push(
+      placeTeamCollabSidebar({
+        getHostId: () => resolvedHostId,
+        subscribeHost: (listener) => {
+          hostIdListeners.add(listener);
+          return () => {
+            hostIdListeners.delete(listener);
+          };
+        },
+        localHosts: readLocalHostIds(),
+        addSidebar: () =>
+          client.addSidebarView({
+            id: "team-collab-workspaces",
+            title: messages.message("sidebarView.title"),
+            description: messages.message("sidebarView.description"),
+            Component: (props) => <TeamCollabSidebar {...props} />,
+          }),
+      }),
+    );
+  }
+
+  void hostRegistration.entry.fetchSnapshot().catch((error) => {
+    console.error("[TeamCollab] Initial sidebar snapshot failed:", error);
+  });
 
   // 1. New Workspace Owner Picker & Worktree Guidance
   if (typeof client.addNewWorkspaceItem === "function") {
@@ -153,6 +237,15 @@ export default function contribute(client: PluginClientContext) {
             setLiveWorkspaceOwner(context.workspace.id, res.owner, {
               isWorktree: res.isWorktree,
             });
+            if (resolvedHostId) {
+              setOptimisticCrossHostOwner(
+                resolvedHostId,
+                context.workspace.id,
+                res.owner,
+                res.isWorktree,
+              );
+            }
+            void hostRegistration.entry.fetchSnapshot([context.workspace.id]).catch(() => {});
             return;
           }
 
@@ -164,9 +257,18 @@ export default function contribute(client: PluginClientContext) {
             setLiveWorkspaceOwner(context.workspace.id, res.owner, {
               isWorktree: res.isWorktree,
             });
+            if (resolvedHostId) {
+              setOptimisticCrossHostOwner(
+                resolvedHostId,
+                context.workspace.id,
+                res.owner,
+                res.isWorktree,
+              );
+            }
             if (cleaned !== SYSTEM_BOT_MEMBER_ID) {
               setDefaultMemberId(cleaned);
             }
+            void hostRegistration.entry.fetchSnapshot([context.workspace.id]).catch(() => {});
             return;
           }
 
@@ -179,6 +281,15 @@ export default function contribute(client: PluginClientContext) {
             setLiveWorkspaceOwner(context.workspace.id, res.owner, {
               isWorktree: res.isWorktree,
             });
+            if (resolvedHostId) {
+              setOptimisticCrossHostOwner(
+                resolvedHostId,
+                context.workspace.id,
+                res.owner,
+                res.isWorktree,
+              );
+            }
+            void hostRegistration.entry.fetchSnapshot([context.workspace.id]).catch(() => {});
           } else {
             context.openSettings(TEAM_SETTINGS_SCREEN_ID);
           }

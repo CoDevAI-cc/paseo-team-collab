@@ -37,8 +37,15 @@ import {
   type TeamCollabSettings,
 } from "../shared/contracts.js";
 import { messages } from "./messages.js";
-import { ActionButton, monoFontFamily, StatusTag, type StatusTone } from "./ui-primitives.js";
-import { useDefaultMemberId } from "./web.js";
+import {
+  ActionButton,
+  monoFontFamily,
+  SegmentedTabs,
+  StatusTag,
+  type SegmentedOption,
+  type StatusTone,
+} from "./ui-primitives.js";
+import { useDefaultMemberId, useSidebarPreferences } from "./web.js";
 import { notifyRosterUpdated, useRosterRefreshVersion } from "./workspace-store.js";
 
 const NONE_DEVICE_MEMBER = "__none__" as const;
@@ -439,6 +446,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   const removeMember = useRpc(teamCollabMemberRemoveRpc);
 
   const [defaultMemberId, setDefaultMemberId] = useDefaultMemberId();
+  const [sidebarPrefs, updateSidebarPrefs] = useSidebarPreferences();
   const rosterRefreshVersion = useRosterRefreshVersion();
 
   const [members, setMembers] = useState<RosterMemberStatus[]>([]);
@@ -548,6 +556,15 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         value: String(days),
       }));
   }, [effectivePolicies.retentionDays, t]);
+
+  const titleLineOptions: readonly SegmentedOption<"1" | "2" | "3">[] = useMemo(
+    () => [
+      { value: "1", label: t("settings.sidebarTitleLines1") },
+      { value: "2", label: t("settings.sidebarTitleLines2") },
+      { value: "3", label: t("settings.sidebarTitleLines3") },
+    ],
+    [t],
+  );
 
   const handleOpenAddModal = useCallback(() => {
     const hintProvider: GitProviderKind = detectedServerHint?.gitProvider ?? "gitea";
@@ -1040,6 +1057,42 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
             actionLabel={t("settings.openUsageAction")}
             onPress={onOpenUsage}
           />
+        </SettingsCard>
+      </SettingsSection>
+
+      {/* 1b. Sidebar View Preferences Section */}
+      <SettingsSection title={t("settings.sidebarSection")} info={t("settings.sidebarSectionInfo")}>
+        <SettingsCard>
+          <SettingsRow
+            label={t("settings.sidebarEnableGuideLabel")}
+            hint={t("settings.sidebarEnableGuideHint")}
+          />
+          <SettingsRow
+            label={t("settings.sidebarTitleLinesLabel")}
+            hint={t("settings.sidebarTitleLinesHint")}
+          >
+            <SegmentedTabs<"1" | "2" | "3">
+              options={titleLineOptions}
+              value={String(sidebarPrefs.titleLines) as "1" | "2" | "3"}
+              onChange={(val) => updateSidebarPrefs({ titleLines: Number(val) as 1 | 2 | 3 })}
+              theme={theme}
+              compactLayout={layout.compact}
+            />
+          </SettingsRow>
+          <SettingsSwitch
+            label={t("settings.sidebarStickyHeadersLabel")}
+            hint={t("settings.sidebarStickyHeadersHint")}
+            value={sidebarPrefs.stickyHeaders}
+            onValueChange={(val) => updateSidebarPrefs({ stickyHeaders: val })}
+          />
+          {layout.platform === "web" ? (
+            <SettingsSwitch
+              label={t("settings.sidebarBracketShortcutsLabel")}
+              hint={t("settings.sidebarBracketShortcutsHint")}
+              value={sidebarPrefs.useBracketHistoryShortcuts}
+              onValueChange={(val) => updateSidebarPrefs({ useBracketHistoryShortcuts: val })}
+            />
+          ) : null}
         </SettingsCard>
       </SettingsSection>
 

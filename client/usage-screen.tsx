@@ -68,6 +68,7 @@ export type TeamUsageScreenProps = PluginScreenProps & {
 export const TeamUsageScreen = memo(function TeamUsageScreen({
   theme,
   layout,
+  params,
   navigation,
   onOpenSettings,
 }: TeamUsageScreenProps) {
@@ -82,8 +83,18 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
   const rosterRefreshVersion = useRosterRefreshVersion();
 
   const [rangePreset, setRangePreset] = useState<DateRangePreset>("30d");
-  const [memberFilter, setMemberFilter] = useState<MemberFilterValue>(ALL_MEMBERS_FILTER);
+  const [memberFilter, setMemberFilter] = useState<MemberFilterValue>(() => {
+    const incoming = params?.memberId?.trim();
+    return incoming ? incoming : ALL_MEMBERS_FILTER;
+  });
   const [refreshTick, setRefreshTick] = useState(0);
+
+  useEffect(() => {
+    const incoming = params?.memberId?.trim();
+    if (incoming) {
+      setMemberFilter(incoming);
+    }
+  }, [params?.memberId]);
 
   const [members, setMembers] = useState<RosterMemberStatus[]>([]);
   const [usage, setUsage] = useState<TeamCollabUsageQueryOutput | null>(null);
