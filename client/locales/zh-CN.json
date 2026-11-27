@@ -147,7 +147,7 @@
     "sidebarSection": "侧边栏视图",
     "sidebarSectionInfo": "团队工作区侧边栏的本地显示与快捷键偏好",
     "sidebarEnableGuideLabel": "切换至团队侧边栏",
-    "sidebarEnableGuideHint": "前往 Settings → Sidebar → Sidebar view 选择 Team Collab 即可启用",
+    "sidebarEnableGuideHint": "前往「设置 → 侧边栏 → 侧边栏视图」选择「团队协作」即可启用",
     "sidebarTitleLinesLabel": "工作区标题行数",
     "sidebarTitleLinesHint": "控制侧边栏列表中每个工作区标题最多显示的行数",
     "sidebarTitleLines1": "1 行",
@@ -261,7 +261,7 @@
     "loadError": "加载用量台账失败：{{error}}"
   },
   "sidebarView": {
-    "title": "Team Collab",
+    "title": "团队协作",
     "description": "按团队成员归属、Worktree 守护策略与实时用量组织跨节点工作区",
     "perspectiveAll": "全部视角",
     "perspectivePickerLabel": "切换操作者成员视角",
