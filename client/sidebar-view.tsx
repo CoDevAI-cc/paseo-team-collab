@@ -23,6 +23,7 @@ import {
 } from "../shared/contracts.js";
 import {
   computeQuickFilterCounts,
+  computeSecondaryAlertCount,
   groupSidebarItems,
   matchesQuickFilter,
   matchesSidebarSearch,
@@ -58,7 +59,7 @@ const ARCHIVE_SHORTCUT_WINDOW_MS = 5_000;
 const RELATIVE_CLOCK_INTERVAL_MS = 60_000;
 const EMPTY_HOST_MEMBERS: readonly TeamMemberProfile[] = [];
 
-type ActiveToolbarDropdown = "perspective" | "groupBy" | "sortBy" | null;
+type ActiveToolbarDropdown = "perspective" | "filter" | "viewOptions" | null;
 
 interface PendingDropConfirmation {
   item: SidebarWorkspaceItem;
@@ -133,11 +134,27 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const pendingMineAfterPickRef = useRef(false);
   const searchComposingRef = useRef(false);
 
+  const [perspectiveHovered, setPerspectiveHovered] = useState(false);
+  const [secondaryFilterHovered, setSecondaryFilterHovered] = useState(false);
+  const [secondaryClearHovered, setSecondaryClearHovered] = useState(false);
+
   const perspectiveTriggerNodeRef = useRef<unknown>(null);
-  const groupByTriggerNodeRef = useRef<unknown>(null);
-  const sortByTriggerNodeRef = useRef<unknown>(null);
+  const filterTriggerNodeRef = useRef<unknown>(null);
+  const viewOptionsTriggerNodeRef = useRef<unknown>(null);
   const toolbarDropdownNodeRef = useRef<unknown>(null);
   const openMenuRowNodeRef = useRef<unknown>(null);
+
+  const setPerspectiveTriggerNode = useCallback((node: unknown) => {
+    perspectiveTriggerNodeRef.current = node;
+  }, []);
+
+  const setFilterTriggerNode = useCallback((node: unknown) => {
+    filterTriggerNodeRef.current = node;
+  }, []);
+
+  const setViewOptionsTriggerNode = useCallback((node: unknown) => {
+    viewOptionsTriggerNodeRef.current = node;
+  }, []);
 
   const closeAllMenus = useCallback(() => {
     setOpenDropdown(null);
@@ -148,6 +165,18 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     setActiveRowMenuKey(null);
     setOpenDropdown((prev) => (prev === target ? null : target));
   }, []);
+
+  const handleTogglePerspectiveDropdown = useCallback(() => {
+    toggleToolbarDropdown("perspective");
+  }, [toggleToolbarDropdown]);
+
+  const handleToggleFilterDropdown = useCallback(() => {
+    toggleToolbarDropdown("filter");
+  }, [toggleToolbarDropdown]);
+
+  const handleToggleViewOptionsDropdown = useCallback(() => {
+    toggleToolbarDropdown("viewOptions");
+  }, [toggleToolbarDropdown]);
 
   const setOpenMenuRowNode = useCallback((node: unknown) => {
     openMenuRowNodeRef.current = node;
@@ -167,8 +196,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           return [
             toolbarDropdownNodeRef.current,
             perspectiveTriggerNodeRef.current,
-            groupByTriggerNodeRef.current,
-            sortByTriggerNodeRef.current,
+            filterTriggerNodeRef.current,
+            viewOptionsTriggerNodeRef.current,
           ];
         }
         if (latestMenuStateRef.current.activeRowMenuKey !== null) {
@@ -488,6 +517,26 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     primaryHostEntry?.openSettingsScreen();
   }, [closeAllMenus, primaryHostEntry]);
 
+  const handleOpenUsageToolbar = useCallback(() => {
+    closeAllMenus();
+    primaryHostEntry?.openUsageScreen();
+  }, [closeAllMenus, primaryHostEntry]);
+
+  const handleToolbarBack = useCallback(() => {
+    closeAllMenus();
+    handleHistoryBack();
+  }, [closeAllMenus, handleHistoryBack]);
+
+  const handleToolbarForward = useCallback(() => {
+    closeAllMenus();
+    handleHistoryForward();
+  }, [closeAllMenus, handleHistoryForward]);
+
+  const handleToolbarToggleAllSections = useCallback(() => {
+    closeAllMenus();
+    handleToggleAllSections();
+  }, [closeAllMenus, handleToggleAllSections]);
+
   const handleOpenUsageForMember = useCallback(
     (sec: SidebarGroupSection) => {
       closeAllMenus();
@@ -770,27 +819,37 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
   const filterCapsules: readonly {
     id: SidebarQuickFilter;
+    icon: string;
     label: string;
     count: number;
     warnWhenNonZero?: boolean;
     mono?: boolean;
   }[] = useMemo(
     () => [
-      { id: "all", label: t("sidebarView.filterAll"), count: filterCounts.all },
-      { id: "mine", label: t("sidebarView.filterMine"), count: filterCounts.mine },
+      { id: "all", icon: "Layers", label: t("sidebarView.filterAll"), count: filterCounts.all },
+      {
+        id: "mine",
+        icon: "UserCheck",
+        label: t("sidebarView.filterMine"),
+        count: filterCounts.mine,
+      },
       {
         id: "unclaimed",
+        icon: "AlertTriangle",
         label: t("sidebarView.filterUnclaimed"),
         count: filterCounts.unclaimed,
         warnWhenNonZero: true,
       },
       {
         id: "attention",
+        icon: "CircleAlert",
         label: t("sidebarView.filterAttention"),
         count: filterCounts.attention,
+        warnWhenNonZero: true,
       },
       {
         id: "bot",
+        icon: "Bot",
         label: t("sidebarView.filterBot"),
         count: filterCounts.bot,
         mono: true,
@@ -798,6 +857,25 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     ],
     [filterCounts, t],
   );
+
+  const primaryFilters = useMemo(
+    () => filterCapsules.filter((cap) => cap.id === "all" || cap.id === "mine"),
+    [filterCapsules],
+  );
+
+  const activeSecondaryFilter = useMemo(
+    () =>
+      quickFilter === "all" || quickFilter === "mine"
+        ? null
+        : (filterCapsules.find((cap) => cap.id === quickFilter) ?? null),
+    [filterCapsules, quickFilter],
+  );
+
+  const secondaryAlertCount = useMemo(
+    () => computeSecondaryAlertCount(items, searchQuery, actingMemberId),
+    [actingMemberId, items, searchQuery],
+  );
+  const hasCustomViewOptions = prefs.groupBy !== "owner" || prefs.sortBy !== "recent";
 
   const handleSelectQuickFilter = useCallback(
     (nextFilter: SidebarQuickFilter) => {
@@ -1038,7 +1116,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         />
       ) : null}
 
-      {/* Top Toolbar Chrome */}
+      {/* Compact 2-Row Top Toolbar Chrome */}
       <View
         style={[
           styles.topChrome,
@@ -1050,26 +1128,30 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         {/* Row 1: Operator Perspective Selector + Usage / History / Settings Nav */}
         <View style={styles.identityNavRow}>
           <Pressable
-            ref={(node) => {
-              perspectiveTriggerNodeRef.current = node;
-            }}
+            ref={setPerspectiveTriggerNode}
             accessibilityRole="button"
+            accessibilityState={{ expanded: openDropdown === "perspective" }}
             accessibilityLabel={t("sidebarView.perspectivePickerLabel")}
-            onPress={() => toggleToolbarDropdown("perspective")}
+            onHoverIn={() => setPerspectiveHovered(true)}
+            onHoverOut={() => setPerspectiveHovered(false)}
+            onPress={handleTogglePerspectiveDropdown}
             style={({ pressed }) => [
               styles.perspectiveTrigger,
               {
-                minHeight: isCompactOrTouch ? 36 : 28,
+                minHeight: isCompactOrTouch ? 32 : 26,
                 backgroundColor:
-                  openDropdown === "perspective" ? theme.colors.surface2 : theme.colors.surface1,
-                borderColor: actingMemberId ? theme.colors.accent : theme.colors.border,
+                  openDropdown === "perspective" || perspectiveHovered
+                    ? theme.colors.surface2
+                    : theme.colors.surface1,
+                borderColor:
+                  openDropdown === "perspective" ? theme.colors.accent : theme.colors.border,
               },
               pressed && styles.pressedDim,
             ]}
           >
             <Icon
               name={actingMemberId ? "UserCheck" : "Users"}
-              size={14}
+              size={13}
               color={actingMemberId ? theme.colors.accent : theme.colors.foregroundMuted}
             />
             <Text
@@ -1094,10 +1176,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               disabled={!primaryHostEntry}
               isCompactOrTouch={isCompactOrTouch}
               theme={theme}
-              onPress={() => {
-                closeAllMenus();
-                primaryHostEntry?.openUsageScreen();
-              }}
+              onPress={handleOpenUsageToolbar}
             />
             <ToolbarIconButton
               icon="ArrowLeft"
@@ -1109,10 +1188,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               disabled={!history.canGoBack}
               isCompactOrTouch={isCompactOrTouch}
               theme={theme}
-              onPress={() => {
-                closeAllMenus();
-                handleHistoryBack();
-              }}
+              onPress={handleToolbarBack}
             />
             <ToolbarIconButton
               icon="ArrowRight"
@@ -1126,10 +1202,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               disabled={!history.canGoForward}
               isCompactOrTouch={isCompactOrTouch}
               theme={theme}
-              onPress={() => {
-                closeAllMenus();
-                handleHistoryForward();
-              }}
+              onPress={handleToolbarForward}
             />
             <ToolbarIconButton
               icon="Settings"
@@ -1142,81 +1215,200 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           </View>
         </View>
 
-        {/* Row 2: Quick Filter Capsules (Wrap Layout — Zero Drawer Swipe Conflict) + Search Toggle */}
-        <View style={styles.filterStripRow}>
-          <View style={styles.filterCapsulesWrap}>
-            {filterCapsules.map((cap) => {
-              const selected = quickFilter === cap.id;
-              const highlightWarn = Boolean(cap.warnWhenNonZero) && cap.count > 0 && !selected;
-
-              let capsuleBorderColor = theme.colors.border;
-              let capsuleLabelColor = theme.colors.foregroundMuted;
-              let capsuleCountColor = theme.colors.foregroundMuted;
-              if (selected) {
-                capsuleBorderColor = theme.colors.accent;
-                capsuleLabelColor = theme.colors.foreground;
-                capsuleCountColor = theme.colors.accent;
-              } else if (highlightWarn) {
-                capsuleBorderColor = theme.colors.statusWarning;
-                capsuleLabelColor = theme.colors.statusWarning;
-                capsuleCountColor = theme.colors.statusWarning;
-              }
-
-              return (
+        {/* Row 2: Single-Line Quick Filter Bar + Search / View Options / Collapse Controls */}
+        <View style={styles.filterToolbarRow}>
+          <View style={styles.filterPrimaryGroup}>
+            {activeSecondaryFilter ? (
+              <View
+                style={[
+                  styles.activeSecondaryFilterGroup,
+                  {
+                    backgroundColor: theme.colors.surface2,
+                    borderColor:
+                      activeSecondaryFilter.id === "unclaimed"
+                        ? theme.colors.statusWarning
+                        : theme.colors.accent,
+                  },
+                ]}
+              >
                 <Pressable
-                  key={cap.id}
+                  ref={setFilterTriggerNode}
                   accessibilityRole="button"
-                  accessibilityState={{ selected }}
-                  accessibilityLabel={`${cap.label} ${cap.count}`}
-                  onPress={() => handleSelectQuickFilter(cap.id)}
+                  accessibilityState={{ expanded: openDropdown === "filter" }}
+                  accessibilityLabel={`${activeSecondaryFilter.label} ${activeSecondaryFilter.count} · ${t("sidebarView.moreFilters")}`}
+                  onHoverIn={() => setSecondaryFilterHovered(true)}
+                  onHoverOut={() => setSecondaryFilterHovered(false)}
+                  onPress={() => {
+                    setSecondaryFilterHovered(false);
+                    handleToggleFilterDropdown();
+                  }}
                   style={({ pressed }) => [
-                    styles.filterCapsule,
+                    styles.activeSecondaryFilterMain,
                     {
-                      minHeight: isCompactOrTouch ? 32 : 24,
-                      backgroundColor: selected ? theme.colors.surface2 : "transparent",
-                      borderColor: capsuleBorderColor,
+                      height: isCompactOrTouch ? 30 : 24,
+                      backgroundColor: secondaryFilterHovered
+                        ? theme.colors.surface1
+                        : "transparent",
                     },
                     pressed && styles.pressedDim,
                   ]}
                 >
+                  <Icon
+                    name={activeSecondaryFilter.icon}
+                    size={12}
+                    color={
+                      activeSecondaryFilter.id === "unclaimed"
+                        ? theme.colors.statusWarning
+                        : theme.colors.accent
+                    }
+                  />
                   <Text
                     numberOfLines={1}
                     style={[
-                      styles.filterCapsuleLabel,
+                      styles.filterSegmentLabel,
                       {
-                        color: capsuleLabelColor,
-                        fontWeight: selected ? "500" : "400",
-                        fontFamily: cap.mono ? mono : undefined,
+                        color: theme.colors.foreground,
+                        fontWeight: "500",
+                        fontFamily: activeSecondaryFilter.mono ? mono : undefined,
                       },
                     ]}
                   >
-                    {cap.label}
+                    {activeSecondaryFilter.label}
                   </Text>
                   <Text
                     numberOfLines={1}
                     style={[
-                      styles.filterCapsuleCount,
+                      styles.filterSegmentCount,
                       {
-                        color: capsuleCountColor,
+                        color:
+                          activeSecondaryFilter.id === "unclaimed"
+                            ? theme.colors.statusWarning
+                            : theme.colors.accent,
                         fontFamily: mono,
                       },
                     ]}
                   >
-                    {cap.count}
+                    {activeSecondaryFilter.count}
                   </Text>
+                  <Icon name="ChevronDown" size={11} color={theme.colors.foregroundMuted} />
                 </Pressable>
-              );
-            })}
+
+                <View
+                  style={[styles.activeSecondaryDivider, { backgroundColor: theme.colors.border }]}
+                />
+
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("sidebarView.clearFilter")}
+                  onHoverIn={() => setSecondaryClearHovered(true)}
+                  onHoverOut={() => setSecondaryClearHovered(false)}
+                  onPress={() => {
+                    setSecondaryClearHovered(false);
+                    handleSelectQuickFilter("all");
+                  }}
+                  style={({ pressed }) => [
+                    styles.activeSecondaryClearBtn,
+                    {
+                      height: isCompactOrTouch ? 30 : 24,
+                      minWidth: isCompactOrTouch ? 28 : 22,
+                      backgroundColor: secondaryClearHovered
+                        ? theme.colors.surface1
+                        : "transparent",
+                    },
+                    pressed && styles.pressedDim,
+                  ]}
+                >
+                  <Icon
+                    name="X"
+                    size={12}
+                    color={
+                      secondaryClearHovered ? theme.colors.foreground : theme.colors.foregroundMuted
+                    }
+                  />
+                </Pressable>
+              </View>
+            ) : (
+              <>
+                <View
+                  style={[
+                    styles.filterSegmentTrack,
+                    {
+                      height: isCompactOrTouch ? 32 : 26,
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  {primaryFilters.map((cap) => (
+                    <FilterSegmentButton
+                      key={cap.id}
+                      id={cap.id}
+                      label={cap.label}
+                      count={cap.count}
+                      selected={quickFilter === cap.id}
+                      isCompactOrTouch={isCompactOrTouch}
+                      mono={mono}
+                      theme={theme}
+                      onSelect={handleSelectQuickFilter}
+                    />
+                  ))}
+                </View>
+
+                <FilterMenuTrigger
+                  buttonRef={setFilterTriggerNode}
+                  active={openDropdown === "filter"}
+                  expanded={openDropdown === "filter"}
+                  alertCount={secondaryAlertCount}
+                  label={
+                    secondaryAlertCount > 0
+                      ? t("sidebarView.moreFiltersWithAlerts", { count: secondaryAlertCount })
+                      : t("sidebarView.moreFilters")
+                  }
+                  isCompactOrTouch={isCompactOrTouch}
+                  mono={mono}
+                  theme={theme}
+                  onPress={handleToggleFilterDropdown}
+                />
+              </>
+            )}
           </View>
 
-          <ToolbarIconButton
-            icon="Search"
-            label={t("sidebarView.searchToggle")}
-            active={searchOpen || Boolean(searchQuery)}
-            isCompactOrTouch={isCompactOrTouch}
-            theme={theme}
-            onPress={handleToggleSearch}
-          />
+          <View style={styles.utilityActionsGroup}>
+            <ToolbarIconButton
+              icon="Search"
+              label={t("sidebarView.searchToggle")}
+              active={searchOpen || Boolean(searchQuery)}
+              isCompactOrTouch={isCompactOrTouch}
+              theme={theme}
+              onPress={handleToggleSearch}
+            />
+            <ToolbarIconButton
+              buttonRef={setViewOptionsTriggerNode}
+              icon="Settings2"
+              label={t("sidebarView.viewOptionsSummary", {
+                group: currentGroupLabel,
+                sort: currentSortLabel,
+              })}
+              active={openDropdown === "viewOptions"}
+              expanded={openDropdown === "viewOptions"}
+              badgeDot={hasCustomViewOptions}
+              isCompactOrTouch={isCompactOrTouch}
+              theme={theme}
+              onPress={handleToggleViewOptionsDropdown}
+            />
+            <ToolbarIconButton
+              icon={anySectionExpanded ? "ChevronsDownUp" : "ChevronsUpDown"}
+              label={anySectionExpanded ? t("sidebarView.collapseAll") : t("sidebarView.expandAll")}
+              disabled={
+                prefs.groupBy === "none" ||
+                collapsibleSectionIds.length === 0 ||
+                isSearchOrFilterActive
+              }
+              isCompactOrTouch={isCompactOrTouch}
+              theme={theme}
+              onPress={handleToolbarToggleAllSections}
+            />
+          </View>
         </View>
 
         {/* Collapsible Instant Search Input */}
@@ -1225,6 +1417,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             style={[
               styles.searchBox,
               {
+                minHeight: isCompactOrTouch ? 34 : 28,
                 backgroundColor: theme.colors.surface1,
                 borderColor: theme.colors.border,
               },
@@ -1264,92 +1457,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           </View>
         ) : null}
 
-        {/* Row 3: Group By + Sort By + Collapse/Expand All */}
-        <View style={styles.controlsRow}>
-          <View style={styles.controlsLeft}>
-            <Pressable
-              ref={(node) => {
-                groupByTriggerNodeRef.current = node;
-              }}
-              accessibilityRole="button"
-              accessibilityLabel={`${t("sidebarView.groupLabel")}: ${currentGroupLabel}`}
-              onPress={() => toggleToolbarDropdown("groupBy")}
-              style={({ pressed }) => [
-                styles.compactSelectTrigger,
-                {
-                  minHeight: isCompactOrTouch ? 32 : 24,
-                  backgroundColor:
-                    openDropdown === "groupBy" ? theme.colors.surface2 : "transparent",
-                },
-                pressed && styles.pressedDim,
-              ]}
-            >
-              <Text
-                numberOfLines={1}
-                style={[styles.compactSelectPrefix, { color: theme.colors.foregroundMuted }]}
-              >
-                {t("sidebarView.groupLabel")}
-              </Text>
-              <Text
-                numberOfLines={1}
-                style={[styles.compactSelectValue, { color: theme.colors.foreground }]}
-              >
-                {currentGroupLabel}
-              </Text>
-              <Icon name="ChevronDown" size={11} color={theme.colors.foregroundMuted} />
-            </Pressable>
-
-            <Pressable
-              ref={(node) => {
-                sortByTriggerNodeRef.current = node;
-              }}
-              accessibilityRole="button"
-              accessibilityLabel={`${t("sidebarView.sortLabel")}: ${currentSortLabel}`}
-              onPress={() => toggleToolbarDropdown("sortBy")}
-              style={({ pressed }) => [
-                styles.compactSelectTrigger,
-                {
-                  minHeight: isCompactOrTouch ? 32 : 24,
-                  backgroundColor:
-                    openDropdown === "sortBy" ? theme.colors.surface2 : "transparent",
-                },
-                pressed && styles.pressedDim,
-              ]}
-            >
-              <Text
-                numberOfLines={1}
-                style={[styles.compactSelectPrefix, { color: theme.colors.foregroundMuted }]}
-              >
-                {t("sidebarView.sortLabel")}
-              </Text>
-              <Text
-                numberOfLines={1}
-                style={[styles.compactSelectValue, { color: theme.colors.foreground }]}
-              >
-                {currentSortLabel}
-              </Text>
-              <Icon name="ChevronDown" size={11} color={theme.colors.foregroundMuted} />
-            </Pressable>
-          </View>
-
-          <ToolbarIconButton
-            icon={anySectionExpanded ? "ChevronsDownUp" : "ChevronsUpDown"}
-            label={anySectionExpanded ? t("sidebarView.collapseAll") : t("sidebarView.expandAll")}
-            disabled={
-              prefs.groupBy === "none" ||
-              collapsibleSectionIds.length === 0 ||
-              isSearchOrFilterActive
-            }
-            isCompactOrTouch={isCompactOrTouch}
-            theme={theme}
-            onPress={() => {
-              closeAllMenus();
-              handleToggleAllSections();
-            }}
-          />
-        </View>
-
-        {/* Floating Dropdown Popovers for Perspective / GroupBy / SortBy */}
+        {/* Floating Dropdown Popovers for Perspective / Filter / View Options */}
         {openDropdown !== null ? (
           <View
             ref={(node) => {
@@ -1358,7 +1466,9 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             accessibilityRole="menu"
             style={[
               styles.toolbarDropdownMenu,
-              openDropdown === "sortBy" ? styles.toolbarDropdownMiddle : styles.toolbarDropdownLeft,
+              openDropdown === "viewOptions"
+                ? styles.toolbarDropdownRight
+                : styles.toolbarDropdownLeft,
               {
                 backgroundColor: theme.colors.surface1,
                 borderColor: theme.colors.border,
@@ -1407,8 +1517,48 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               </>
             ) : null}
 
-            {openDropdown === "groupBy"
-              ? groupByOptions.map((opt) => (
+            {openDropdown === "filter"
+              ? filterCapsules.map((cap) => {
+                  const selected = quickFilter === cap.id;
+                  const highlightWarn = Boolean(cap.warnWhenNonZero) && cap.count > 0 && !selected;
+                  let iconColor = theme.colors.foregroundMuted;
+                  let trailingColor = theme.colors.foregroundMuted;
+                  if (selected) {
+                    iconColor = theme.colors.accent;
+                    trailingColor = theme.colors.accent;
+                  } else if (highlightWarn) {
+                    iconColor = theme.colors.statusWarning;
+                    trailingColor = theme.colors.statusWarning;
+                  }
+                  return (
+                    <DropdownChoiceItem
+                      key={cap.id}
+                      icon={selected ? "Check" : cap.icon}
+                      iconColor={iconColor}
+                      label={cap.label}
+                      labelColor={highlightWarn ? theme.colors.statusWarning : undefined}
+                      monoLabel={cap.mono}
+                      trailingText={String(cap.count)}
+                      trailingColor={trailingColor}
+                      mono={mono}
+                      selected={selected}
+                      isCompactOrTouch={isCompactOrTouch}
+                      theme={theme}
+                      onPress={() => handleSelectQuickFilter(cap.id)}
+                    />
+                  );
+                })
+              : null}
+
+            {openDropdown === "viewOptions" ? (
+              <>
+                <Text
+                  numberOfLines={1}
+                  style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("sidebarView.groupLabel")}
+                </Text>
+                {groupByOptions.map((opt) => (
                   <DropdownChoiceItem
                     key={opt.value}
                     icon={prefs.groupBy === opt.value ? "Check" : undefined}
@@ -1421,11 +1571,15 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                       closeAllMenus();
                     }}
                   />
-                ))
-              : null}
-
-            {openDropdown === "sortBy"
-              ? sortByOptions.map((opt) => (
+                ))}
+                <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("sidebarView.sortLabel")}
+                </Text>
+                {sortByOptions.map((opt) => (
                   <DropdownChoiceItem
                     key={opt.value}
                     icon={prefs.sortBy === opt.value ? "Check" : undefined}
@@ -1438,8 +1592,9 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                       closeAllMenus();
                     }}
                   />
-                ))
-              : null}
+                ))}
+              </>
+            ) : null}
           </View>
         ) : null}
       </View>
@@ -1825,29 +1980,173 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
   );
 });
 
+const FilterSegmentButton = memo(function FilterSegmentButton({
+  id,
+  label,
+  count,
+  selected,
+  isCompactOrTouch,
+  mono,
+  theme,
+  onSelect,
+}: {
+  id: SidebarQuickFilter;
+  label: string;
+  count: number;
+  selected: boolean;
+  isCompactOrTouch: boolean;
+  mono: string;
+  theme: PluginTheme;
+  onSelect(nextFilter: SidebarQuickFilter): void;
+}) {
+  const [hovered, setHovered] = useState(false);
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ selected }}
+      accessibilityLabel={`${label} ${count}`}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPress={() => onSelect(id)}
+      style={({ pressed }) => [
+        styles.filterSegmentItem,
+        {
+          height: isCompactOrTouch ? 26 : 20,
+          backgroundColor: selected || hovered ? theme.colors.surface2 : "transparent",
+        },
+        pressed && styles.pressedDim,
+      ]}
+    >
+      <Text
+        numberOfLines={1}
+        style={[
+          styles.filterSegmentLabel,
+          {
+            color: selected || hovered ? theme.colors.foreground : theme.colors.foregroundMuted,
+            fontWeight: selected ? "500" : "400",
+          },
+        ]}
+      >
+        {label}
+      </Text>
+      <Text
+        numberOfLines={1}
+        style={[
+          styles.filterSegmentCount,
+          {
+            color: selected ? theme.colors.accent : theme.colors.foregroundMuted,
+            fontFamily: mono,
+          },
+        ]}
+      >
+        {count}
+      </Text>
+    </Pressable>
+  );
+});
+
+const FilterMenuTrigger = memo(function FilterMenuTrigger({
+  buttonRef,
+  active,
+  expanded,
+  alertCount,
+  label,
+  isCompactOrTouch,
+  mono,
+  theme,
+  onPress,
+}: {
+  buttonRef?: (node: unknown) => void;
+  active: boolean;
+  expanded: boolean;
+  alertCount: number;
+  label: string;
+  isCompactOrTouch: boolean;
+  mono: string;
+  theme: PluginTheme;
+  onPress(): void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const size = isCompactOrTouch ? 32 : 26;
+  const hasAlerts = alertCount > 0;
+
+  let iconColor = theme.colors.foregroundMuted;
+  if (hasAlerts) {
+    iconColor = theme.colors.statusWarning;
+  } else if (hovered || active) {
+    iconColor = theme.colors.foreground;
+  }
+
+  return (
+    <Pressable
+      ref={buttonRef}
+      accessibilityRole="button"
+      accessibilityState={{ expanded }}
+      accessibilityLabel={label}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.filterMenuTrigger,
+        {
+          minWidth: size,
+          height: size,
+          paddingHorizontal: hasAlerts ? 6 : 0,
+          backgroundColor: hovered || active ? theme.colors.surface2 : "transparent",
+          borderColor: hasAlerts ? theme.colors.statusWarning : "transparent",
+          borderWidth: hasAlerts ? 1 : 0,
+        },
+        pressed && styles.pressedDim,
+      ]}
+    >
+      <Icon name="ListFilter" size={14} color={iconColor} />
+      {hasAlerts ? (
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.filterSegmentCount,
+            { color: theme.colors.statusWarning, fontFamily: mono },
+          ]}
+        >
+          {alertCount}
+        </Text>
+      ) : null}
+    </Pressable>
+  );
+});
+
 const ToolbarIconButton = memo(function ToolbarIconButton({
+  buttonRef,
   icon,
   label,
   active = false,
+  expanded,
+  badgeDot = false,
   disabled = false,
   isCompactOrTouch,
   theme,
   onPress,
 }: {
+  buttonRef?: (node: unknown) => void;
   icon: string;
   label: string;
   active?: boolean;
+  expanded?: boolean;
+  badgeDot?: boolean;
   disabled?: boolean;
   isCompactOrTouch: boolean;
   theme: PluginTheme;
   onPress(): void;
 }) {
   const [hovered, setHovered] = useState(false);
-  const size = isCompactOrTouch ? 36 : 28;
+  const size = isCompactOrTouch ? 32 : 26;
 
   return (
     <Pressable
+      ref={buttonRef}
       accessibilityRole="button"
+      accessibilityState={expanded !== undefined ? { expanded } : undefined}
       accessibilityLabel={label}
       disabled={disabled}
       onHoverIn={() => setHovered(true)}
@@ -1866,25 +2165,40 @@ const ToolbarIconButton = memo(function ToolbarIconButton({
     >
       <Icon
         name={icon}
-        size={15}
+        size={14}
         color={
           (hovered || active) && !disabled ? theme.colors.foreground : theme.colors.foregroundMuted
         }
       />
+      {badgeDot && !disabled ? (
+        <View style={[styles.toolbarBadgeDot, { backgroundColor: theme.colors.accent }]} />
+      ) : null}
     </Pressable>
   );
 });
 
 const DropdownChoiceItem = memo(function DropdownChoiceItem({
   icon,
+  iconColor,
   label,
+  labelColor,
+  monoLabel = false,
+  trailingText,
+  trailingColor,
+  mono,
   selected,
   isCompactOrTouch,
   theme,
   onPress,
 }: {
   icon?: string;
+  iconColor?: string;
   label: string;
+  labelColor?: string;
+  monoLabel?: boolean;
+  trailingText?: string;
+  trailingColor?: string;
+  mono?: string;
   selected: boolean;
   isCompactOrTouch: boolean;
   theme: PluginTheme;
@@ -1896,14 +2210,14 @@ const DropdownChoiceItem = memo(function DropdownChoiceItem({
     <Pressable
       accessibilityRole="menuitem"
       accessibilityState={{ selected }}
-      accessibilityLabel={label}
+      accessibilityLabel={trailingText !== undefined ? `${label} ${trailingText}` : label}
       onHoverIn={() => setHovered(true)}
       onHoverOut={() => setHovered(false)}
       onPress={onPress}
       style={({ pressed }) => [
         styles.dropdownItem,
         {
-          minHeight: isCompactOrTouch ? 36 : 30,
+          minHeight: isCompactOrTouch ? 34 : 28,
           backgroundColor: hovered || selected ? theme.colors.surface2 : "transparent",
         },
         pressed && styles.pressedDim,
@@ -1914,7 +2228,7 @@ const DropdownChoiceItem = memo(function DropdownChoiceItem({
           <Icon
             name={icon}
             size={13}
-            color={selected ? theme.colors.accent : theme.colors.foregroundMuted}
+            color={iconColor ?? (selected ? theme.colors.accent : theme.colors.foregroundMuted)}
           />
         ) : null}
       </View>
@@ -1923,13 +2237,28 @@ const DropdownChoiceItem = memo(function DropdownChoiceItem({
         style={[
           styles.dropdownItemLabel,
           {
-            color: theme.colors.foreground,
+            color: labelColor ?? theme.colors.foreground,
             fontWeight: selected ? "500" : "400",
+            fontFamily: monoLabel && mono ? mono : undefined,
           },
         ]}
       >
         {label}
       </Text>
+      {trailingText !== undefined ? (
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.dropdownTrailingCount,
+            {
+              color: trailingColor ?? theme.colors.foregroundMuted,
+              fontFamily: mono,
+            },
+          ]}
+        >
+          {trailingText}
+        </Text>
+      ) : null}
     </Pressable>
   );
 });
@@ -2000,9 +2329,9 @@ const styles = StyleSheet.create({
   },
   topChrome: {
     paddingHorizontal: 8,
-    paddingTop: 8,
+    paddingTop: 6,
     paddingBottom: 6,
-    gap: 6,
+    gap: 4,
     borderBottomWidth: StyleSheet.hairlineWidth,
     zIndex: 50,
     position: "relative",
@@ -2017,9 +2346,9 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 10,
-    borderRadius: 999,
+    gap: 4,
+    paddingHorizontal: 8,
+    borderRadius: 6,
     borderWidth: 1,
   },
   perspectiveLabel: {
@@ -2031,46 +2360,111 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 2,
+    flexShrink: 0,
   },
   toolbarIconBtn: {
-    borderRadius: 8,
+    borderRadius: 6,
+    alignItems: "center",
+    justifyContent: "center",
+    position: "relative",
+  },
+  toolbarBadgeDot: {
+    position: "absolute",
+    top: 4,
+    right: 4,
+    width: 5,
+    height: 5,
+    borderRadius: 999,
+  },
+  filterToolbarRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 4,
+  },
+  filterPrimaryGroup: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    overflow: "hidden",
+  },
+  filterSegmentTrack: {
+    flexDirection: "row",
+    alignItems: "center",
+    padding: 2,
+    borderRadius: 6,
+    borderWidth: 1,
+    gap: 2,
+    flexShrink: 1,
+    minWidth: 0,
+    overflow: "hidden",
+  },
+  filterSegmentItem: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 6,
+    borderRadius: 4,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  filterSegmentLabel: {
+    fontSize: 11,
+    flexShrink: 1,
+  },
+  filterSegmentCount: {
+    fontSize: 11,
+    fontVariant: ["tabular-nums"],
+    flexShrink: 0,
+  },
+  filterMenuTrigger: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 4,
+    borderRadius: 6,
+    flexShrink: 0,
+  },
+  activeSecondaryFilterGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexShrink: 1,
+    minWidth: 0,
+    borderRadius: 6,
+    borderWidth: 1,
+    overflow: "hidden",
+  },
+  activeSecondaryFilterMain: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingLeft: 6,
+    paddingRight: 4,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  activeSecondaryDivider: {
+    width: StyleSheet.hairlineWidth,
+    height: 12,
+  },
+  activeSecondaryClearBtn: {
     alignItems: "center",
     justifyContent: "center",
   },
-  filterStripRow: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    gap: 4,
-  },
-  filterCapsulesWrap: {
-    flex: 1,
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: 4,
-  },
-  filterCapsule: {
+  utilityActionsGroup: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 8,
-    borderRadius: 999,
-    borderWidth: 1,
-  },
-  filterCapsuleLabel: {
-    fontSize: 11,
-  },
-  filterCapsuleCount: {
-    fontSize: 11,
-    fontVariant: ["tabular-nums"],
+    gap: 2,
+    flexShrink: 0,
   },
   searchBox: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
     paddingHorizontal: 8,
-    minHeight: 32,
-    borderRadius: 8,
+    borderRadius: 6,
     borderWidth: 1,
   },
   searchInput: {
@@ -2085,39 +2479,12 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  controlsRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 4,
-  },
-  controlsLeft: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    flexShrink: 1,
-  },
-  compactSelectTrigger: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 6,
-    borderRadius: 6,
-  },
-  compactSelectPrefix: {
-    fontSize: 11,
-    fontWeight: "400",
-  },
-  compactSelectValue: {
-    fontSize: 11,
-    fontWeight: "500",
-  },
   toolbarDropdownMenu: {
     position: "absolute",
     top: "100%",
     marginTop: 4,
-    minWidth: 188,
-    maxWidth: 268,
+    minWidth: 184,
+    maxWidth: 252,
     padding: 4,
     borderRadius: 8,
     borderWidth: 1,
@@ -2128,15 +2495,22 @@ const styles = StyleSheet.create({
   toolbarDropdownLeft: {
     left: 8,
   },
-  toolbarDropdownMiddle: {
-    left: 88,
+  toolbarDropdownRight: {
+    right: 8,
+  },
+  dropdownSectionLabel: {
+    fontSize: 11,
+    fontWeight: "500",
+    paddingHorizontal: 8,
+    paddingTop: 4,
+    paddingBottom: 2,
   },
   dropdownItem: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
     paddingHorizontal: 8,
-    paddingVertical: 6,
+    paddingVertical: 5,
     borderRadius: 6,
   },
   dropdownIconSlot: {
@@ -2147,6 +2521,11 @@ const styles = StyleSheet.create({
   dropdownItemLabel: {
     flex: 1,
     fontSize: 12,
+  },
+  dropdownTrailingCount: {
+    fontSize: 11,
+    fontVariant: ["tabular-nums"],
+    marginLeft: 8,
   },
   dropdownDivider: {
     height: StyleSheet.hairlineWidth,

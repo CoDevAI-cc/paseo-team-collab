@@ -13,6 +13,7 @@ import {
 } from "../shared/contracts.js";
 import {
   computeQuickFilterCounts,
+  computeSecondaryAlertCount,
   groupSidebarItems,
   makeWorkspaceKey,
   matchesQuickFilter,
@@ -208,6 +209,12 @@ describe("sidebar contracts & pure domain model", () => {
       attention: 2,
       bot: 0,
     });
+
+    // ws_unclaimed_guard matches both unclaimed and attention; must be deduplicated to 1
+    expect(computeSecondaryAlertCount(items, "", "alice")).toBe(3);
+    expect(computeSecondaryAlertCount(items, "auth", "alice")).toBe(2);
+    expect(computeSecondaryAlertCount(items, "migration", "alice")).toBe(1);
+    expect(computeSecondaryAlertCount(items, "nonexistent", "alice")).toBe(0);
   });
 
   it("sorts pinned workspaces first across recent, name, and newest modes with key tie-breaking", () => {

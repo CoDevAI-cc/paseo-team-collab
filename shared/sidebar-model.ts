@@ -225,6 +225,26 @@ export function computeQuickFilterCounts(
   return counts;
 }
 
+export function computeSecondaryAlertCount(
+  items: readonly SidebarWorkspaceItem[],
+  searchQuery: string,
+  actingMemberId: string | null,
+): number {
+  let count = 0;
+  for (const item of items) {
+    if (!matchesSidebarSearch(item, searchQuery)) {
+      continue;
+    }
+    if (
+      matchesQuickFilter(item, "unclaimed", actingMemberId) ||
+      matchesQuickFilter(item, "attention", actingMemberId)
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 function compareWorkspaceKeys(aKey: string, bKey: string): number {
   if (aKey < bKey) {
     return -1;
