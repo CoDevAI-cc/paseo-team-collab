@@ -20,10 +20,16 @@ Team Collab 为单机共享 Paseo 守护进程的多人研发环境提供工作�
 
 - 开启 `blockUnclaimedGitCommitPush` 后，未认领工作区及默认禁止直接提交的共享主检出目录会在交互式会话追加系统提示词约束，并在 `agent.permission.before` 阶段拦截 `git commit`、`git push`、`gh pr create` 与 `tea pr create` 审批请求。
 
-### 4. SQLite 成员用量台账
+### 4. SQLite 成员与工作区用量台账
 
 - 基于 Node.js 内置 `node:sqlite` 在 `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite` 维护 `turn_events` 单轮明细与 `daily_rollups` 日聚合表。
-- 自动识别累计型与单轮重置型 Provider 的 Token/费用增量，按 `retentionDays` 清理过期单轮明细并保留历史日汇总，支持按日期区间与成员查询及导出 CSV/JSON。
+- 自动识别累计型与单轮重置型 Provider 的 Token/费用增量，按 `retentionDays` 清理过期单轮明细并保留历史日汇总，支持按日期区间与成员查询、侧边栏工作区级用量摘要聚合及导出 CSV/JSON。
+
+### 5. 团队协作工作区侧边栏（Sidebar View）
+
+- 通过 `addSidebarView` 提供可选的 **Team Collab** 侧边栏视图（在 `Settings → Sidebar → Sidebar view` 中启用），多节点同时安装本插件时自动选举单一主视图实例并聚合全部已连接节点的工作区。
+- 默认按归属成员分组（依次为当前视角“我的工作区”、未认领警示组、其他成员组、`system-bot` 自动化组及外部节点组），支持一级快捷筛选胶囊、一键认领、桌面/Web 端拖拽交接、队友运行中防误触二次确认、历史前进/后退导航以及 0.5 秒悬停详情面板。
+- 视角身份、置顶工作区、分组/排序维度与折叠状态均作为客户端设备级偏好保存，避免多人共享同一守护进程时互相覆盖视图状态。
 
 ## 已知边界
 
