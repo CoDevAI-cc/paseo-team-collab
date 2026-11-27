@@ -433,7 +433,7 @@ function watchHostWorkspaces(hostId: string): void {
   void client.workspaces.list({ subscribe: {}, page: { limit: WORKSPACE_LIST_PAGE_LIMIT } }).then(
     (result) => {
       if (state.disposed || remoteHostStates.get(hostId) !== state) {
-        void result.subscription.release();
+        void Promise.resolve(result.subscription.release()).catch(() => {});
         return;
       }
       reconnectAttemptsByHost.delete(hostId);
@@ -511,7 +511,7 @@ function watchHostWorkspaces(hostId: string): void {
         state.disposed = true;
         clearHostReconnectTimer(hostId);
         unobserve();
-        void result.subscription.release();
+        void Promise.resolve(result.subscription.release()).catch(() => {});
       };
 
       ensureProviderCatalogLoaded(hostId);
