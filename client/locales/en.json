@@ -388,6 +388,8 @@
     "headerRunningCount": "{{count}} running",
     "headerTodayCost": "Today {{cost}}",
     "headerTodayCostWithBudget": "Today {{cost}} · {{pct}}%",
+    "headerTodayTurnOne": "Today 1 turn",
+    "headerTodayTurns": "Today {{count}} turns",
     "headerOpenMemberUsage": "View usage for {{name}}",
     "dropTargetHint": "Drop to assign",
     "emptyFilteredTitle": "No matching workspaces",

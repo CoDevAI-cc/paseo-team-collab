@@ -792,7 +792,6 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     topUrgencyBadge?.kind === "stop_error" || topUrgencyBadge?.kind === "live_issue";
   const urgencyHasWarn =
     topUrgencyBadge?.kind === "permission" || topUrgencyBadge?.kind === "question";
-  const urgencyHasUnread = topUrgencyBadge?.kind === "unread";
 
   const isRunning = item.agentStatus === "running" || item.runningAgentCount > 0;
   const isWarning =
@@ -805,7 +804,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     railColor = theme.colors.statusDanger;
   } else if (isWarning) {
     railColor = theme.colors.statusWarning;
-  } else if (isRunning || urgencyHasUnread) {
+  } else if (isRunning) {
     railColor = theme.colors.accent;
   } else if (active) {
     railColor = theme.colors.accent;

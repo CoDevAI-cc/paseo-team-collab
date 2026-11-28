@@ -68,6 +68,7 @@ interface RawAgentRecord {
   id: string;
   workspaceId?: string | null;
   parentAgentId?: string | null;
+  labels?: Record<string, string> | null;
   provider?: string;
   model?: string | null;
   status?: string;
@@ -117,6 +118,18 @@ function normalizeAttentionReason(
     return raw;
   }
   return null;
+}
+
+function resolveParentAgentId(ag: RawAgentRecord): string | null {
+  const direct = typeof ag.parentAgentId === "string" ? ag.parentAgentId.trim() : "";
+  if (direct) {
+    return direct;
+  }
+  const fromLabel =
+    ag.labels && typeof ag.labels["paseo.parent-agent-id"] === "string"
+      ? ag.labels["paseo.parent-agent-id"].trim()
+      : "";
+  return fromLabel || null;
 }
 
 function stagePriority(stage: TriageStage): number {
@@ -434,13 +447,14 @@ export class TriageMonitor {
   private computeActiveChildCounts(agents: readonly RawAgentRecord[]): Map<string, number> {
     const counts = new Map<string, number>();
     for (const ag of agents) {
-      if (!ag.parentAgentId) continue;
+      const parentId = resolveParentAgentId(ag);
+      if (!parentId) continue;
       const isActiveChild =
         ag.status === "running" ||
         ag.status === "initializing" ||
         (Array.isArray(ag.pendingPermissions) && ag.pendingPermissions.length > 0);
       if (isActiveChild) {
-        counts.set(ag.parentAgentId, (counts.get(ag.parentAgentId) ?? 0) + 1);
+        counts.set(parentId, (counts.get(parentId) ?? 0) + 1);
       }
     }
     return counts;
@@ -815,6 +829,7 @@ export class TriageMonitor {
         parseWorkspaceOwnerMetadata(ws?.metadata) ?? parseWorkspaceOwnerMetadata(ag.metadata);
       const status = normalizeAgentStatus(ag.status);
       const attentionReason = normalizeAttentionReason(ag.attentionReason);
+      const parentAgentId = resolveParentAgentId(ag);
       const latestTurn = latestTurnByAgent.get(ag.id) ?? null;
       const receipt = receipts.get(ag.id) ?? null;
       const liveCache = this.liveInspectionByAgent.get(ag.id) ?? null;
@@ -863,11 +878,12 @@ export class TriageMonitor {
         counts.permission += 1;
       } else if (
         hasQuestionPermission ||
-        (asksUser && status !== "running" && !isRead && !isSnoozed)
+        (asksUser && ag.requiresAttention === true && status !== "running" && !isRead && !isSnoozed)
       ) {
         stage = "question";
         counts.question += 1;
       } else if (
+        ag.requiresAttention === true &&
         (status === "error" ||
           attentionReason === "error" ||
           (stopIssueKey !== null && status !== "running")) &&
@@ -887,7 +903,9 @@ export class TriageMonitor {
         counts.delegatedRunning += 1;
       } else if (
         (status === "idle" || status === "closed") &&
-        (ag.requiresAttention === true || latestTurn !== null) &&
+        ag.requiresAttention === true &&
+        (attentionReason === "finished" || attentionReason === null) &&
+        !parentAgentId &&
         !isRead &&
         !isSnoozed &&
         !(stopIssueKey !== null && isStopAcknowledged)
@@ -953,8 +971,8 @@ export class TriageMonitor {
       items.push({
         agentId: ag.id,
         workspaceId: ag.workspaceId ?? null,
-        parentAgentId: ag.parentAgentId ?? null,
-        isSubagent: Boolean(ag.parentAgentId),
+        parentAgentId,
+        isSubagent: Boolean(parentAgentId),
         activeChildCount,
         title: ag.title ?? null,
         provider: ag.provider ?? latestTurn?.provider ?? "unknown",

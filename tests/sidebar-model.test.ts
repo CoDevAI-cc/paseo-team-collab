@@ -684,4 +684,82 @@ describe("sidebar contracts & pure domain model", () => {
     expect(bobSec.budgetStatus?.level).toBe("limit_100");
     expect(bobSec.actionableCount).toBe(1);
   });
+
+  it("aggregates todayTurns across hosts onto mine, member, and bot sections (including $0 subscription providers)", () => {
+    const items: SidebarWorkspaceItem[] = [
+      makeItem({
+        hostId: "srv_local",
+        workspaceId: "ws_alice_sub",
+        owner: makeMemberOwner("alice", "Alice"),
+      }),
+      makeItem({
+        hostId: "srv_local",
+        workspaceId: "ws_bob_1",
+        owner: makeMemberOwner("bob", "Bob"),
+      }),
+      makeItem({
+        hostId: "srv_gpu",
+        workspaceId: "ws_bob_2",
+        owner: makeMemberOwner("bob", "Bob"),
+      }),
+      makeItem({
+        hostId: "srv_local",
+        workspaceId: "ws_idle_member",
+        owner: makeMemberOwner("charlie", "Charlie"),
+      }),
+      makeItem({
+        hostId: "srv_gpu",
+        workspaceId: "ws_bot_1",
+        owner: createSystemBotOwnerMetadata("2026-11-28T01:00:00.000Z"),
+      }),
+    ];
+
+    const memberTodayByHost = new Map<string, ReadonlyMap<string, MemberTodayBrief>>([
+      [
+        "srv_local",
+        new Map<string, MemberTodayBrief>([
+          ["alice", { ownerId: "alice", turnsToday: 6, costTodayUsd: 0 }],
+          ["bob", { ownerId: "bob", turnsToday: 3, costTodayUsd: 0 }],
+        ]),
+      ],
+      [
+        "srv_gpu",
+        new Map<string, MemberTodayBrief>([
+          ["bob", { ownerId: "bob", turnsToday: 4, costTodayUsd: 0.5 }],
+          [SYSTEM_BOT_MEMBER_ID, { ownerId: SYSTEM_BOT_MEMBER_ID, turnsToday: 2, costTodayUsd: 0 }],
+        ]),
+      ],
+    ]);
+
+    const sections = groupSidebarItems({
+      items,
+      groupBy: "owner",
+      sortBy: "recent",
+      actingMemberId: "alice",
+      memberTodayByHost,
+    });
+
+    const aliceSec = sections.find((s) => s.ownerId === "alice")!;
+    const bobSec = sections.find((s) => s.ownerId === "bob")!;
+    const charlieSec = sections.find((s) => s.ownerId === "charlie")!;
+    const botSec = sections.find((s) => s.kind === "bot")!;
+
+    expect(aliceSec.todayCostUsd).toBe(0);
+    expect(aliceSec.todayTurns).toBe(6);
+    expect(bobSec.todayCostUsd).toBe(0.5);
+    expect(bobSec.todayTurns).toBe(7);
+    expect(charlieSec.todayCostUsd).toBe(0);
+    expect(charlieSec.todayTurns).toBe(0);
+    expect(botSec.todayCostUsd).toBe(0);
+    expect(botSec.todayTurns).toBe(2);
+
+    // Without memberTodayByHost, todayTurns stays undefined
+    const withoutToday = groupSidebarItems({
+      items,
+      groupBy: "owner",
+      sortBy: "recent",
+      actingMemberId: "alice",
+    });
+    expect(withoutToday.find((s) => s.ownerId === "alice")?.todayTurns).toBeUndefined();
+  });
 });

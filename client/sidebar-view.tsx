@@ -1886,10 +1886,12 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
 
   const isMemberOrBot =
     section.kind === "mine" || section.kind === "member" || section.kind === "bot";
-  const showTodayCost =
-    isMemberOrBot && (section.todayCostUsd !== undefined || section.budgetStatus != null);
-
   const budgetLevel = section.budgetStatus?.level ?? "ok";
+  const effectiveTodayCost = section.todayCostUsd ?? section.budgetStatus?.spentUsd ?? 0;
+  const effectiveTodayTurns = section.todayTurns ?? 0;
+  const hasTodayCostOrBudget = effectiveTodayCost > 0 || budgetLevel !== "ok";
+  const showTodayCost = isMemberOrBot && (hasTodayCostOrBudget || effectiveTodayTurns > 0);
+
   let costBorderColor = theme.colors.border;
   let costTextColor = costHovered ? theme.colors.foreground : theme.colors.foregroundMuted;
   if (budgetLevel === "limit_100") {
@@ -1900,15 +1902,22 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
     costTextColor = theme.colors.statusWarning;
   }
 
-  const effectiveTodayCost = section.todayCostUsd ?? section.budgetStatus?.spentUsd ?? 0;
-  let costLabel = t("sidebarView.headerTodayCost", {
-    cost: formatUsd(effectiveTodayCost),
-  });
+  let costLabel = "";
   if (section.budgetStatus && budgetLevel !== "ok") {
     const pct = Math.round(section.budgetStatus.ratio * 100);
     costLabel = t("sidebarView.headerTodayCostWithBudget", {
       cost: formatUsd(effectiveTodayCost),
       pct,
+    });
+  } else if (effectiveTodayCost > 0) {
+    costLabel = t("sidebarView.headerTodayCost", {
+      cost: formatUsd(effectiveTodayCost),
+    });
+  } else if (effectiveTodayTurns === 1) {
+    costLabel = t("sidebarView.headerTodayTurnOne");
+  } else if (effectiveTodayTurns > 1) {
+    costLabel = t("sidebarView.headerTodayTurns", {
+      count: effectiveTodayTurns,
     });
   }
 

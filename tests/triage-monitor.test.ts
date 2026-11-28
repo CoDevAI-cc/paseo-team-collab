@@ -995,4 +995,681 @@ describe("server/triage-monitor & index.server integration", () => {
     monitor.dispose();
     ledger.close();
   });
+
+  it("never classifies idle/closed agents with historical usage turns and requiresAttention=false as unread, question, or error", async () => {
+    const fakeNowMs = Date.parse("2026-11-28T12:00:00.000Z");
+    const ledger = new UsageLedger({ dataDir });
+    const cacheWarmth = new CacheWarmthInspector({
+      claudeProjectsDirs: [path.join(tempRoot, "no-claude")],
+      now: () => fakeNowMs,
+    });
+
+    const aliceOwner = {
+      id: "alice",
+      name: "Alice",
+      email: "alice@team.local",
+      kind: "member" as const,
+      assignedAt: "2026-11-25T08:00:00.000Z",
+    };
+
+    // Historical completed turn for an already-viewed idle session
+    ledger.recordTurnEnd({
+      agentId: "ag_old_idle",
+      turnId: "turn_old_idle",
+      finishedAt: "2026-11-26T10:00:00.000Z",
+      owner: aliceOwner,
+      workspaceId: "ws_hist",
+      branch: "feat/hist",
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      currentUsage: {
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        outputTokens: 50,
+        totalCostUsd: 0.01,
+      },
+      outcome: "completed",
+      stopKind: "completed",
+      referenceNowMs: fakeNowMs,
+    });
+
+    // Historical completed turn for an already-viewed closed session
+    ledger.recordTurnEnd({
+      agentId: "ag_old_closed",
+      turnId: "turn_old_closed",
+      finishedAt: "2026-11-26T10:05:00.000Z",
+      owner: aliceOwner,
+      workspaceId: "ws_hist",
+      branch: "feat/hist",
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      currentUsage: {
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        outputTokens: 50,
+        totalCostUsd: 0.01,
+      },
+      outcome: "completed",
+      stopKind: "completed",
+      referenceNowMs: fakeNowMs,
+    });
+
+    // Historical question turn (asksUser=true) on a session already opened in Paseo (requiresAttention=false)
+    ledger.recordTurnEnd({
+      agentId: "ag_old_question",
+      turnId: "turn_old_question",
+      finishedAt: "2026-11-26T10:10:00.000Z",
+      owner: aliceOwner,
+      workspaceId: "ws_hist",
+      branch: "feat/hist",
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      currentUsage: {
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        outputTokens: 50,
+        totalCostUsd: 0.01,
+      },
+      outcome: "completed",
+      stopKind: "completed",
+      asksUser: true,
+      nudgeQuote: "Should I proceed with option A?",
+      referenceNowMs: fakeNowMs,
+    });
+
+    // Historical failed/quota turn on a session already opened in Paseo (requiresAttention=false)
+    ledger.recordTurnEnd({
+      agentId: "ag_old_failed",
+      turnId: "turn_old_failed",
+      finishedAt: "2026-11-26T10:15:00.000Z",
+      owner: aliceOwner,
+      workspaceId: "ws_hist",
+      branch: "feat/hist",
+      provider: "codex",
+      model: "gpt-5.3-codex",
+      currentUsage: {
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        outputTokens: 50,
+        totalCostUsd: 0.01,
+      },
+      outcome: "failed",
+      stopKind: "failed",
+      referenceNowMs: fakeNowMs,
+    });
+
+    const fakePaseo = {
+      workspaces: {
+        list: async () => ({
+          entries: [
+            {
+              id: "ws_hist",
+              workspaceDirectory: tempRoot,
+              projectRootPath: tempRoot,
+              branch: "feat/hist",
+              archivingAt: null,
+              background: false,
+              metadata: { [TEAM_COLLAB_OWNER_META_KEY]: aliceOwner },
+            },
+          ],
+        }),
+      },
+      agents: {
+        list: async () => ({
+          entries: [
+            {
+              agent: {
+                id: "ag_old_idle",
+                workspaceId: "ws_hist",
+                parentAgentId: null,
+                provider: "claude",
+                status: "idle",
+                requiresAttention: false,
+                attentionReason: null,
+                lastActivityAt: "2026-11-26T10:00:00.000Z",
+                pendingPermissions: [],
+                metadata: {},
+              },
+            },
+            {
+              agent: {
+                id: "ag_old_closed",
+                workspaceId: "ws_hist",
+                parentAgentId: null,
+                provider: "claude",
+                status: "closed",
+                requiresAttention: false,
+                attentionReason: null,
+                lastActivityAt: "2026-11-26T10:05:00.000Z",
+                pendingPermissions: [],
+                metadata: {},
+              },
+            },
+            {
+              agent: {
+                id: "ag_old_question",
+                workspaceId: "ws_hist",
+                parentAgentId: null,
+                provider: "claude",
+                status: "idle",
+                requiresAttention: false,
+                attentionReason: null,
+                lastActivityAt: "2026-11-26T10:10:00.000Z",
+                pendingPermissions: [],
+                metadata: {},
+              },
+            },
+            {
+              agent: {
+                id: "ag_old_failed",
+                workspaceId: "ws_hist",
+                parentAgentId: null,
+                provider: "codex",
+                status: "idle",
+                requiresAttention: false,
+                attentionReason: "error",
+                lastActivityAt: "2026-11-26T10:15:00.000Z",
+                pendingPermissions: [],
+                metadata: {},
+              },
+            },
+          ],
+        }),
+      },
+    };
+
+    const monitor = new TriageMonitor({
+      usageLedger: ledger,
+      cacheWarmth,
+      getPolicies: () => ({
+        enforceWorktreeOnCreate: true,
+        blockUnclaimedGitCommitPush: true,
+        allowSharedLocalCheckoutCommit: false,
+        retentionDays: 90,
+      }),
+      now: () => fakeNowMs,
+    });
+
+    const snap = await monitor.getSnapshot(
+      { memberId: "alice", includeIdle: true },
+      fakePaseo as never,
+      "srv_local",
+    );
+
+    expect(snap.items.find((i) => i.agentId === "ag_old_idle")?.stage).toBe("idle");
+    expect(snap.items.find((i) => i.agentId === "ag_old_closed")?.stage).toBe("idle");
+    expect(snap.items.find((i) => i.agentId === "ag_old_question")?.stage).toBe("idle");
+    expect(snap.items.find((i) => i.agentId === "ag_old_failed")?.stage).toBe("idle");
+    expect(snap.counts).toMatchObject({
+      unread: 0,
+      question: 0,
+      error: 0,
+      totalActionable: 0,
+    });
+
+    monitor.dispose();
+    ledger.close();
+  });
+
+  it("excludes finished subagents from unread while still surfacing subagent permission and error stages", async () => {
+    const fakeNowMs = Date.parse("2026-11-28T12:00:00.000Z");
+    const ledger = new UsageLedger({ dataDir });
+    const cacheWarmth = new CacheWarmthInspector({
+      claudeProjectsDirs: [path.join(tempRoot, "no-claude")],
+      now: () => fakeNowMs,
+    });
+
+    const aliceOwner = {
+      id: "alice",
+      name: "Alice",
+      email: "alice@team.local",
+      kind: "member" as const,
+      assignedAt: "2026-11-28T08:00:00.000Z",
+    };
+
+    const fakePaseo = {
+      workspaces: {
+        list: async () => ({
+          entries: [
+            {
+              id: "ws_sub_triage",
+              workspaceDirectory: tempRoot,
+              projectRootPath: tempRoot,
+              branch: "feat/sub-triage",
+              archivingAt: null,
+              background: false,
+              metadata: { [TEAM_COLLAB_OWNER_META_KEY]: aliceOwner },
+            },
+          ],
+        }),
+      },
+      agents: {
+        list: async () => ({
+          entries: [
+            {
+              agent: {
+                id: "ag_sub_finished",
+                workspaceId: "ws_sub_triage",
+                parentAgentId: "ag_main_parent",
+                provider: "claude",
+                status: "idle",
+                requiresAttention: true,
+                attentionReason: "finished",
+                lastActivityAt: "2026-11-28T11:55:00.000Z",
+                pendingPermissions: [],
+                metadata: {},
+              },
+            },
+            {
+              agent: {
+                id: "ag_sub_perm",
+                workspaceId: "ws_sub_triage",
+                parentAgentId: "ag_main_parent",
+                provider: "claude",
+                status: "idle",
+                requiresAttention: true,
+                attentionReason: "permission",
+                lastActivityAt: "2026-11-28T11:56:00.000Z",
+                pendingPermissions: [
+                  {
+                    id: "perm_sub_99",
+                    provider: "claude",
+                    name: "bash",
+                    kind: "tool",
+                    detail: { type: "shell", command: "ls" },
+                  },
+                ],
+                metadata: {},
+              },
+            },
+            {
+              agent: {
+                id: "ag_sub_error",
+                workspaceId: "ws_sub_triage",
+                parentAgentId: "ag_main_parent",
+                provider: "claude",
+                status: "idle",
+                requiresAttention: true,
+                attentionReason: "error",
+                lastActivityAt: "2026-11-28T11:57:00.000Z",
+                pendingPermissions: [],
+                metadata: {},
+              },
+            },
+          ],
+        }),
+      },
+    };
+
+    const monitor = new TriageMonitor({
+      usageLedger: ledger,
+      cacheWarmth,
+      getPolicies: () => ({
+        enforceWorktreeOnCreate: true,
+        blockUnclaimedGitCommitPush: true,
+        allowSharedLocalCheckoutCommit: false,
+        retentionDays: 90,
+      }),
+      now: () => fakeNowMs,
+    });
+
+    const snap = await monitor.getSnapshot(
+      { memberId: "alice", includeIdle: true },
+      fakePaseo as never,
+      "srv_local",
+    );
+
+    expect(snap.items.find((i) => i.agentId === "ag_sub_finished")?.stage).toBe("idle");
+    expect(snap.items.find((i) => i.agentId === "ag_sub_perm")?.stage).toBe("permission");
+    expect(snap.items.find((i) => i.agentId === "ag_sub_error")?.stage).toBe("error");
+    expect(snap.counts).toMatchObject({
+      unread: 0,
+      permission: 1,
+      error: 1,
+      totalActionable: 2,
+    });
+
+    monitor.dispose();
+    ledger.close();
+  });
+
+  it("marks a finished main session with requiresAttention=true as unread and isolates markRead per member", async () => {
+    const fakeNowMs = Date.parse("2026-11-28T12:00:00.000Z");
+    const ledger = new UsageLedger({ dataDir });
+    const cacheWarmth = new CacheWarmthInspector({
+      claudeProjectsDirs: [path.join(tempRoot, "no-claude")],
+      now: () => fakeNowMs,
+    });
+
+    const aliceOwner = {
+      id: "alice",
+      name: "Alice",
+      email: "alice@team.local",
+      kind: "member" as const,
+      assignedAt: "2026-11-28T08:00:00.000Z",
+    };
+
+    const fakePaseo = {
+      workspaces: {
+        list: async () => ({
+          entries: [
+            {
+              id: "ws_main_unread",
+              workspaceDirectory: tempRoot,
+              projectRootPath: tempRoot,
+              branch: "feat/main",
+              archivingAt: null,
+              background: false,
+              metadata: { [TEAM_COLLAB_OWNER_META_KEY]: aliceOwner },
+            },
+          ],
+        }),
+      },
+      agents: {
+        list: async () => ({
+          entries: [
+            {
+              agent: {
+                id: "ag_main_finished",
+                workspaceId: "ws_main_unread",
+                parentAgentId: null,
+                provider: "claude",
+                status: "idle",
+                requiresAttention: true,
+                attentionReason: "finished",
+                lastActivityAt: "2026-11-28T11:58:00.000Z",
+                pendingPermissions: [],
+                metadata: {},
+              },
+            },
+          ],
+        }),
+        ref: () => ({
+          id: "ag_main_finished",
+          current: () => ({
+            id: "ag_main_finished",
+            workspaceId: "ws_main_unread",
+            lastActivityAt: "2026-11-28T11:58:00.000Z",
+          }),
+          refresh: async () => ({
+            agent: {
+              id: "ag_main_finished",
+              workspaceId: "ws_main_unread",
+              lastActivityAt: "2026-11-28T11:58:00.000Z",
+            },
+            project: null,
+          }),
+        }),
+      },
+    };
+
+    const monitor = new TriageMonitor({
+      usageLedger: ledger,
+      cacheWarmth,
+      getPolicies: () => ({
+        enforceWorktreeOnCreate: true,
+        blockUnclaimedGitCommitPush: true,
+        allowSharedLocalCheckoutCommit: false,
+        retentionDays: 90,
+      }),
+      now: () => fakeNowMs,
+    });
+
+    const aliceBefore = await monitor.getSnapshot(
+      { memberId: "alice", includeIdle: true },
+      fakePaseo as never,
+      "srv_local",
+    );
+    const bobBefore = await monitor.getSnapshot(
+      { memberId: "bob", includeIdle: true },
+      fakePaseo as never,
+      "srv_local",
+    );
+    expect(aliceBefore.items.find((i) => i.agentId === "ag_main_finished")?.stage).toBe("unread");
+    expect(bobBefore.items.find((i) => i.agentId === "ag_main_finished")?.stage).toBe("unread");
+
+    await monitor.markRead(
+      {
+        memberId: "alice",
+        agentId: "ag_main_finished",
+        workspaceId: "ws_main_unread",
+        action: "read",
+      },
+      fakePaseo as never,
+    );
+
+    const aliceAfter = await monitor.getSnapshot(
+      { memberId: "alice", includeIdle: true },
+      fakePaseo as never,
+      "srv_local",
+    );
+    const bobAfter = await monitor.getSnapshot(
+      { memberId: "bob", includeIdle: true },
+      fakePaseo as never,
+      "srv_local",
+    );
+    expect(aliceAfter.items.find((i) => i.agentId === "ag_main_finished")?.stage).toBe("idle");
+    expect(aliceAfter.counts.unread).toBe(0);
+    expect(bobAfter.items.find((i) => i.agentId === "ag_main_finished")?.stage).toBe("unread");
+    expect(bobAfter.counts.unread).toBe(1);
+
+    monitor.dispose();
+    ledger.close();
+  });
+
+  it("resolves subagent parentage from labels['paseo.parent-agent-id'] for delegated_running suppression and finished subagent filtering", async () => {
+    const fakeNowMs = Date.parse("2026-11-28T12:00:00.000Z");
+    const ledger = new UsageLedger({ dataDir });
+    const cacheWarmth = new CacheWarmthInspector({
+      claudeProjectsDirs: [path.join(tempRoot, "no-claude")],
+      now: () => fakeNowMs,
+    });
+
+    const aliceOwner = {
+      id: "alice",
+      name: "Alice",
+      email: "alice@team.local",
+      kind: "member" as const,
+      assignedAt: "2026-11-28T08:00:00.000Z",
+    };
+
+    let childStatus: "running" | "idle" = "running";
+    let childRequiresAttention = false;
+    let childAttentionReason: "finished" | null = null;
+
+    const fakePaseo = {
+      workspaces: {
+        list: async () => ({
+          entries: [
+            {
+              id: "ws_label_sub",
+              workspaceDirectory: tempRoot,
+              projectRootPath: tempRoot,
+              branch: "feat/label-sub",
+              archivingAt: null,
+              background: false,
+              metadata: { [TEAM_COLLAB_OWNER_META_KEY]: aliceOwner },
+            },
+          ],
+        }),
+      },
+      agents: {
+        list: async () => ({
+          entries: [
+            {
+              agent: {
+                id: "ag_main_parent",
+                workspaceId: "ws_label_sub",
+                provider: "claude",
+                status: "idle",
+                requiresAttention: true,
+                attentionReason: "finished",
+                lastActivityAt: "2026-11-28T11:55:00.000Z",
+                pendingPermissions: [],
+                metadata: {},
+              },
+            },
+            {
+              agent: {
+                id: "ag_label_child",
+                workspaceId: "ws_label_sub",
+                labels: { "paseo.parent-agent-id": "ag_main_parent" },
+                provider: "claude",
+                status: childStatus,
+                requiresAttention: childRequiresAttention,
+                attentionReason: childAttentionReason,
+                lastActivityAt: "2026-11-28T11:58:00.000Z",
+                pendingPermissions: [],
+                metadata: {},
+              },
+            },
+          ],
+        }),
+      },
+    };
+
+    const monitor = new TriageMonitor({
+      usageLedger: ledger,
+      cacheWarmth,
+      getPolicies: () => ({
+        enforceWorktreeOnCreate: true,
+        blockUnclaimedGitCommitPush: true,
+        allowSharedLocalCheckoutCommit: false,
+        retentionDays: 90,
+      }),
+      now: () => fakeNowMs,
+    });
+
+    // While child is running via label-only parentage, parent is suppressed as delegated_running
+    const snapRunning = await monitor.getSnapshot(
+      { memberId: "alice", includeIdle: true },
+      fakePaseo as never,
+      "srv_local",
+    );
+    const parentRunning = snapRunning.items.find((i) => i.agentId === "ag_main_parent");
+    const childRunning = snapRunning.items.find((i) => i.agentId === "ag_label_child");
+    expect(parentRunning?.stage).toBe("delegated_running");
+    expect(parentRunning?.activeChildCount).toBe(1);
+    expect(childRunning?.parentAgentId).toBe("ag_main_parent");
+    expect(childRunning?.isSubagent).toBe(true);
+    expect(childRunning?.stage).toBe("running");
+
+    // Once child finishes with requiresAttention=true & attentionReason="finished", child is excluded from unread while parent becomes unread
+    childStatus = "idle";
+    childRequiresAttention = true;
+    childAttentionReason = "finished";
+    monitor.bumpRevision();
+
+    const snapFinished = await monitor.getSnapshot(
+      { memberId: "alice", includeIdle: true },
+      fakePaseo as never,
+      "srv_local",
+    );
+    const parentFinished = snapFinished.items.find((i) => i.agentId === "ag_main_parent");
+    const childFinished = snapFinished.items.find((i) => i.agentId === "ag_label_child");
+    expect(parentFinished?.stage).toBe("unread");
+    expect(parentFinished?.activeChildCount).toBe(0);
+    expect(childFinished?.parentAgentId).toBe("ag_main_parent");
+    expect(childFinished?.isSubagent).toBe(true);
+    expect(childFinished?.stage).toBe("idle");
+    expect(snapFinished.counts.unread).toBe(1);
+
+    monitor.dispose();
+    ledger.close();
+  });
+
+  it("treats status='error' with requiresAttention=false as idle while keeping status='error' with requiresAttention=true as error", async () => {
+    const fakeNowMs = Date.parse("2026-11-28T12:00:00.000Z");
+    const ledger = new UsageLedger({ dataDir });
+    const cacheWarmth = new CacheWarmthInspector({
+      claudeProjectsDirs: [path.join(tempRoot, "no-claude")],
+      now: () => fakeNowMs,
+    });
+
+    const aliceOwner = {
+      id: "alice",
+      name: "Alice",
+      email: "alice@team.local",
+      kind: "member" as const,
+      assignedAt: "2026-11-28T08:00:00.000Z",
+    };
+
+    const fakePaseo = {
+      workspaces: {
+        list: async () => ({
+          entries: [
+            {
+              id: "ws_err_attention",
+              workspaceDirectory: tempRoot,
+              projectRootPath: tempRoot,
+              branch: "feat/err",
+              archivingAt: null,
+              background: false,
+              metadata: { [TEAM_COLLAB_OWNER_META_KEY]: aliceOwner },
+            },
+          ],
+        }),
+      },
+      agents: {
+        list: async () => ({
+          entries: [
+            {
+              agent: {
+                id: "ag_error_viewed",
+                workspaceId: "ws_err_attention",
+                provider: "codex",
+                status: "error",
+                requiresAttention: false,
+                attentionReason: null,
+                lastActivityAt: "2026-11-27T09:00:00.000Z",
+                pendingPermissions: [],
+                metadata: {},
+              },
+            },
+            {
+              agent: {
+                id: "ag_error_active",
+                workspaceId: "ws_err_attention",
+                provider: "codex",
+                status: "error",
+                requiresAttention: true,
+                attentionReason: null,
+                lastActivityAt: "2026-11-28T11:55:00.000Z",
+                pendingPermissions: [],
+                metadata: {},
+              },
+            },
+          ],
+        }),
+      },
+    };
+
+    const monitor = new TriageMonitor({
+      usageLedger: ledger,
+      cacheWarmth,
+      getPolicies: () => ({
+        enforceWorktreeOnCreate: true,
+        blockUnclaimedGitCommitPush: true,
+        allowSharedLocalCheckoutCommit: false,
+        retentionDays: 90,
+      }),
+      now: () => fakeNowMs,
+    });
+
+    const snap = await monitor.getSnapshot(
+      { memberId: "alice", includeIdle: true },
+      fakePaseo as never,
+      "srv_local",
+    );
+
+    expect(snap.items.find((i) => i.agentId === "ag_error_viewed")?.stage).toBe("idle");
+    expect(snap.items.find((i) => i.agentId === "ag_error_active")?.stage).toBe("error");
+    expect(snap.counts).toMatchObject({
+      error: 1,
+      totalActionable: 1,
+    });
+
+    monitor.dispose();
+    ledger.close();
+  });
 });

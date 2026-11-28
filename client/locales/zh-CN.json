@@ -388,6 +388,8 @@
     "headerRunningCount": "{{count}} 运行中",
     "headerTodayCost": "今日 {{cost}}",
     "headerTodayCostWithBudget": "今日 {{cost}} · {{pct}}%",
+    "headerTodayTurnOne": "今日 1 轮",
+    "headerTodayTurns": "今日 {{count}} 轮",
     "headerOpenMemberUsage": "查看 {{name}} 用量明细",
     "dropTargetHint": "拖放至此指派",
     "emptyFilteredTitle": "无匹配工作区",

@@ -106,6 +106,7 @@ export interface SidebarGroupSection {
   memberProfile?: TeamMemberProfile | null;
   runningCount: number;
   todayCostUsd?: number;
+  todayTurns?: number;
   budgetStatus?: BudgetStatusEntry | null;
   actionableCount?: number;
   unreadCount?: number;
@@ -482,6 +483,26 @@ function computeOwnerTodayCostUsd(
   return hasUsage ? roundUsd(fallbackTotal) : undefined;
 }
 
+function computeOwnerTodayTurns(
+  ownerIds: readonly string[],
+  memberTodayByHost: ReadonlyMap<string, ReadonlyMap<string, MemberTodayBrief>> | undefined,
+): number | undefined {
+  if (!memberTodayByHost) {
+    return undefined;
+  }
+  let total = 0;
+  const uniqueOwnerIds = new Set(ownerIds);
+  for (const hostTodayMap of memberTodayByHost.values()) {
+    for (const ownerId of uniqueOwnerIds) {
+      const brief = hostTodayMap.get(ownerId);
+      if (brief && Number.isFinite(brief.turnsToday) && brief.turnsToday > 0) {
+        total += Math.floor(brief.turnsToday);
+      }
+    }
+  }
+  return total;
+}
+
 function budgetLevelRank(level: BudgetStatusEntry["level"]): number {
   if (level === "limit_100") return 2;
   if (level === "warn_80") return 1;
@@ -685,6 +706,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
       sortedMine.map((i) => i.hostId),
     );
     const todayCostUsd = computeOwnerTodayCostUsd([ownerId], sortedMine, memberTodayByHost);
+    const todayTurns = computeOwnerTodayTurns([ownerId], memberTodayByHost);
     const budgetStatus = resolveOwnerBudgetStatus([ownerId], memberTodayByHost, memberBudgetByHost);
     const triageStats = sumSectionTriageCounts(sortedMine);
     sections.push({
@@ -695,6 +717,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
       memberProfile: profile,
       runningCount: countRunningWorkspaces(sortedMine),
       ...(todayCostUsd !== undefined ? { todayCostUsd } : {}),
+      ...(todayTurns !== undefined ? { todayTurns } : {}),
       ...(budgetStatus ? { budgetStatus } : {}),
       ...(triageStats.actionableCount > 0 ? { actionableCount: triageStats.actionableCount } : {}),
       ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
@@ -730,6 +753,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     );
     const title = profile?.name || sortedMemberItems[0]?.owner?.name || ownerId;
     const todayCostUsd = computeOwnerTodayCostUsd([ownerId], sortedMemberItems, memberTodayByHost);
+    const todayTurns = computeOwnerTodayTurns([ownerId], memberTodayByHost);
     const budgetStatus = resolveOwnerBudgetStatus([ownerId], memberTodayByHost, memberBudgetByHost);
     const triageStats = sumSectionTriageCounts(sortedMemberItems);
     memberSections.push({
@@ -740,6 +764,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
       memberProfile: profile,
       runningCount: countRunningWorkspaces(sortedMemberItems),
       ...(todayCostUsd !== undefined ? { todayCostUsd } : {}),
+      ...(todayTurns !== undefined ? { todayTurns } : {}),
       ...(budgetStatus ? { budgetStatus } : {}),
       ...(triageStats.actionableCount > 0 ? { actionableCount: triageStats.actionableCount } : {}),
       ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
@@ -761,6 +786,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
       ]),
     );
     const todayCostUsd = computeOwnerTodayCostUsd(botOwnerIds, sortedBot, memberTodayByHost);
+    const todayTurns = computeOwnerTodayTurns(botOwnerIds, memberTodayByHost);
     const budgetStatus = resolveOwnerBudgetStatus(
       botOwnerIds,
       memberTodayByHost,
@@ -775,6 +801,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
       memberProfile: null,
       runningCount: countRunningWorkspaces(sortedBot),
       ...(todayCostUsd !== undefined ? { todayCostUsd } : {}),
+      ...(todayTurns !== undefined ? { todayTurns } : {}),
       ...(budgetStatus ? { budgetStatus } : {}),
       ...(triageStats.actionableCount > 0 ? { actionableCount: triageStats.actionableCount } : {}),
       ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
