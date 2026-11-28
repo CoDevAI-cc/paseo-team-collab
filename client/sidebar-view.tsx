@@ -22,6 +22,7 @@ import {
   type TeamMemberProfile,
 } from "../shared/contracts.js";
 import {
+  computeMemberTriageCounts,
   computeQuickFilterCounts,
   computeSecondaryAlertCount,
   groupSidebarItems,
@@ -57,6 +58,7 @@ import {
 
 const ARCHIVE_SHORTCUT_WINDOW_MS = 5_000;
 const RELATIVE_CLOCK_INTERVAL_MS = 60_000;
+const CACHE_COUNTDOWN_INTERVAL_MS = 1_000;
 const EMPTY_HOST_MEMBERS: readonly TeamMemberProfile[] = [];
 
 type ActiveToolbarDropdown = "perspective" | "filter" | "viewOptions" | null;
@@ -108,19 +110,20 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const mono = monoFontFamily(layout.platform);
   const isCompactOrTouch = layout.compact || layout.platform !== "web";
 
+  const [actingMemberId, setActingMemberId] = useDefaultMemberId();
+  const [prefs, updatePrefs] = useSidebarPreferences();
+
   const {
     items,
     workspaceRefsByKey,
     membersByHost,
     memberTodayByHost,
+    memberBudgetByHost,
     allEnabledMembers,
     primaryHostEntry,
     connectedHostCount,
     localHostIds,
-  } = useAggregatedSidebarWorkspaces(30_000);
-
-  const [actingMemberId, setActingMemberId] = useDefaultMemberId();
-  const [prefs, updatePrefs] = useSidebarPreferences();
+  } = useAggregatedSidebarWorkspaces(30_000, actingMemberId);
 
   const [quickFilter, setQuickFilter] = useState<SidebarQuickFilter>("all");
   const [searchOpen, setSearchOpen] = useState(false);
@@ -209,14 +212,25 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     });
   }, [closeAllMenus, hasAnyMenuOpen]);
 
-  // Relative clock tick so "2m", "3h" timestamps stay fresh
+  // Adaptive clock tick: 1s when any item shows a live non-cold cache countdown, otherwise 60s
+  const hasWarmCacheCountdown = useMemo(
+    () =>
+      items.some((item) => {
+        const cw = item.triage?.cacheWarmth ?? item.triage?.topUrgencyBadge?.cacheWarmth ?? null;
+        return Boolean(cw && !cw.compacted && cw.state !== "cold");
+      }),
+    [items],
+  );
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
+    const intervalMs = hasWarmCacheCountdown
+      ? CACHE_COUNTDOWN_INTERVAL_MS
+      : RELATIVE_CLOCK_INTERVAL_MS;
     const timer = setInterval(() => {
       setNowMs(Date.now());
-    }, RELATIVE_CLOCK_INTERVAL_MS);
+    }, intervalMs);
     return () => clearInterval(timer);
-  }, []);
+  }, [hasWarmCacheCountdown]);
 
   useEffect(() => {
     if (!actingMemberId && quickFilter === "mine") {
@@ -354,6 +368,14 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     [actingMemberId, items, searchQuery],
   );
 
+  const memberTriageCounts = useMemo(
+    () => computeMemberTriageCounts(items, searchQuery, actingMemberId),
+    [actingMemberId, items, searchQuery],
+  );
+  const perspectiveActionableCount = actingMemberId
+    ? memberTriageCounts.actionableMine
+    : memberTriageCounts.actionableAll;
+
   const filteredItems = useMemo(
     () =>
       items.filter(
@@ -378,12 +400,14 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         includeEmptyMineGroup: Boolean(actingMemberId) && isOwnerDragMode && activeDrag !== null,
         membersByHost,
         memberTodayByHost,
+        memberBudgetByHost,
       }),
     [
       actingMemberId,
       activeDrag,
       filteredItems,
       isOwnerDragMode,
+      memberBudgetByHost,
       memberTodayByHost,
       membersByHost,
       prefs.groupBy,
@@ -519,8 +543,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
   const handleOpenUsageToolbar = useCallback(() => {
     closeAllMenus();
-    primaryHostEntry?.openUsageScreen();
-  }, [closeAllMenus, primaryHostEntry]);
+    primaryHostEntry?.openUsageScreen({
+      tab: perspectiveActionableCount > 0 ? "triage" : "ledger",
+    });
+  }, [closeAllMenus, perspectiveActionableCount, primaryHostEntry]);
 
   const handleToolbarBack = useCallback(() => {
     closeAllMenus();
@@ -1172,7 +1198,12 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           <View style={styles.navActionsGroup}>
             <ToolbarIconButton
               icon="BarChart3"
-              label={t("sidebarView.navUsage")}
+              label={
+                perspectiveActionableCount > 0
+                  ? t("sidebarView.navUsageWithCount", { count: perspectiveActionableCount })
+                  : t("sidebarView.navUsage")
+              }
+              badgeDot={perspectiveActionableCount > 0}
               disabled={!primaryHostEntry}
               isCompactOrTouch={isCompactOrTouch}
               theme={theme}
@@ -1855,7 +1886,31 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
 
   const isMemberOrBot =
     section.kind === "mine" || section.kind === "member" || section.kind === "bot";
-  const showTodayCost = isMemberOrBot && section.todayCostUsd !== undefined;
+  const showTodayCost =
+    isMemberOrBot && (section.todayCostUsd !== undefined || section.budgetStatus != null);
+
+  const budgetLevel = section.budgetStatus?.level ?? "ok";
+  let costBorderColor = theme.colors.border;
+  let costTextColor = costHovered ? theme.colors.foreground : theme.colors.foregroundMuted;
+  if (budgetLevel === "limit_100") {
+    costBorderColor = theme.colors.statusDanger;
+    costTextColor = theme.colors.statusDanger;
+  } else if (budgetLevel === "warn_80") {
+    costBorderColor = theme.colors.statusWarning;
+    costTextColor = theme.colors.statusWarning;
+  }
+
+  const effectiveTodayCost = section.todayCostUsd ?? section.budgetStatus?.spentUsd ?? 0;
+  let costLabel = t("sidebarView.headerTodayCost", {
+    cost: formatUsd(effectiveTodayCost),
+  });
+  if (section.budgetStatus && budgetLevel !== "ok") {
+    const pct = Math.round(section.budgetStatus.ratio * 100);
+    costLabel = t("sidebarView.headerTodayCostWithBudget", {
+      cost: formatUsd(effectiveTodayCost),
+      pct,
+    });
+  }
 
   let leadingIcon: string | null = null;
   let leadingColor = theme.colors.foregroundMuted;
@@ -1955,7 +2010,7 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
             styles.sectionCostBtn,
             {
               backgroundColor: costHovered ? theme.colors.surface2 : theme.colors.surface1,
-              borderColor: theme.colors.border,
+              borderColor: costBorderColor,
             },
             pressed && styles.pressedDim,
           ]}
@@ -1965,14 +2020,12 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
             style={[
               styles.sectionCostText,
               {
-                color: costHovered ? theme.colors.foreground : theme.colors.foregroundMuted,
+                color: costTextColor,
                 fontFamily: mono,
               },
             ]}
           >
-            {t("sidebarView.headerTodayCost", {
-              cost: formatUsd(section.todayCostUsd ?? 0),
-            })}
+            {costLabel}
           </Text>
         </Pressable>
       ) : null}

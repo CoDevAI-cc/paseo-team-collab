@@ -5,6 +5,7 @@ import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   acquireRemoteStoreConsumer,
+  buildTriageSummaryByWorkspaceKey,
   configureRemoteWorkspacesForTests,
   deriveFallbackGuardState,
   getRemoteWorkspacesDebugSnapshotForTests,
@@ -17,6 +18,7 @@ import {
   type RemoteWorkspaceSubscribedListPage,
   type RemoteWorkspaceSubscriptionObserver,
 } from "../client/remote-workspaces.js";
+import { makeWorkspaceKey } from "../shared/sidebar-model.js";
 import {
   dismissActiveFloatingDetailCard,
   showFloatingDetailCard,
@@ -751,5 +753,146 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
     expect(viewSource).toMatch(
       /filterPrimaryGroup:\s*\{[^}]*minWidth:\s*0[^}]*overflow:\s*"hidden"/,
     );
+  });
+
+  it("merges top-level federatedTriage.cacheWarmth for idle/read workspaces without overriding higher-priority badges", () => {
+    const nowMs = Date.parse("2026-11-28T10:02:00.000Z");
+
+    const map = buildTriageSummaryByWorkspaceKey(
+      {
+        items: [
+          {
+            hostId: "srv_local",
+            hostLabel: "Local",
+            basicMode: false,
+            agentId: "ag_perm",
+            workspaceId: "ws_perm",
+            parentAgentId: null,
+            isSubagent: false,
+            activeChildCount: 0,
+            title: "Needs approval",
+            provider: "claude",
+            model: "sonnet-4",
+            branch: "feat/a",
+            status: "running",
+            owner: null,
+            stage: "permission",
+            priority: 10,
+            attentionReason: "permission",
+            requiresAttention: true,
+            stopKind: null,
+            asksUser: false,
+            nudgeKind: null,
+            nudgeQuote: null,
+            quotaResetAt: null,
+            liveIssue: null,
+            todoProgress: null,
+            pendingPermissions: [],
+            promptPreview: null,
+            resultSummary: null,
+            changedFiles: null,
+            toolCallCount: 0,
+            prUrl: null,
+            cacheWarmth: null,
+            lastActivityAt: "2026-11-28T10:01:00.000Z",
+            lastTurnEndedAt: null,
+            lastUserMessageAt: null,
+            activeTurnId: "turn_1",
+            isRead: false,
+            isSnoozed: false,
+            snoozeUntil: null,
+            acknowledgedIssueKey: null,
+          },
+        ],
+        cacheWarmth: [
+          // Idle/read workspace omitted from items when includeIdle=false: two entries -> keep earliest expiring
+          {
+            hostId: "srv_local",
+            hostLabel: "Local",
+            agentId: "ag_idle_late",
+            workspaceId: "ws_idle_warm",
+            provider: "claude",
+            ttlMs: 300_000,
+            touchedAt: "2026-11-28T10:01:30.000Z",
+            expiresAt: "2026-11-28T10:06:30.000Z",
+            state: "warm",
+            compacted: false,
+            estimated: false,
+          },
+          {
+            hostId: "srv_local",
+            hostLabel: "Local",
+            agentId: "ag_idle_soon",
+            workspaceId: "ws_idle_warm",
+            provider: "claude",
+            ttlMs: 300_000,
+            touchedAt: "2026-11-28T09:57:30.000Z",
+            expiresAt: "2026-11-28T10:02:30.000Z",
+            state: "expiring",
+            compacted: false,
+            estimated: false,
+          },
+          // Expired entry must be ignored
+          {
+            hostId: "srv_local",
+            hostLabel: "Local",
+            agentId: "ag_expired",
+            workspaceId: "ws_expired",
+            provider: "claude",
+            ttlMs: 300_000,
+            touchedAt: "2026-11-28T09:50:00.000Z",
+            expiresAt: "2026-11-28T09:55:00.000Z",
+            state: "warm",
+            compacted: false,
+            estimated: false,
+          },
+          // Compacted / cold entry must be ignored
+          {
+            hostId: "srv_local",
+            hostLabel: "Local",
+            agentId: "ag_cold",
+            workspaceId: "ws_cold",
+            provider: "claude",
+            ttlMs: 300_000,
+            touchedAt: "2026-11-28T10:01:00.000Z",
+            expiresAt: "2026-11-28T10:06:00.000Z",
+            state: "cold",
+            compacted: true,
+            estimated: false,
+          },
+          // Warm cache on workspace with pending permission must keep permission as topUrgencyBadge
+          {
+            hostId: "srv_local",
+            hostLabel: "Local",
+            agentId: "ag_perm",
+            workspaceId: "ws_perm",
+            provider: "claude",
+            ttlMs: 300_000,
+            touchedAt: "2026-11-28T10:00:00.000Z",
+            expiresAt: "2026-11-28T10:05:00.000Z",
+            state: "warm",
+            compacted: false,
+            estimated: false,
+          },
+        ],
+      },
+      nowMs,
+    );
+
+    const idleSummary = map.get(makeWorkspaceKey("srv_local", "ws_idle_warm"));
+    expect(idleSummary).toBeDefined();
+    expect(idleSummary!.totalActionableCount).toBe(0);
+    expect(idleSummary!.cacheWarmth?.agentId).toBe("ag_idle_soon");
+    expect(idleSummary!.topUrgencyBadge).toMatchObject({
+      kind: "cache_warmth",
+      tone: "warning",
+    });
+
+    expect(map.has(makeWorkspaceKey("srv_local", "ws_expired"))).toBe(false);
+    expect(map.has(makeWorkspaceKey("srv_local", "ws_cold"))).toBe(false);
+
+    const permSummary = map.get(makeWorkspaceKey("srv_local", "ws_perm"));
+    expect(permSummary?.topUrgencyBadge?.kind).toBe("permission");
+    expect(permSummary?.cacheWarmth?.agentId).toBe("ag_perm");
   });
 });

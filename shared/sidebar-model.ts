@@ -1,9 +1,14 @@
 import {
   SYSTEM_BOT_DEFAULT_NAME,
   SYSTEM_BOT_MEMBER_ID,
+  type BudgetStatusEntry,
+  type CacheWarmthEntry,
+  type LiveIssueKind,
   type MemberTodayBrief,
   type TeamMemberProfile,
+  type TurnStopKind,
   type WorkspaceGuardState,
+  type WorkspaceHandoffBrief,
   type WorkspaceOwnerMetadata,
   type WorkspaceUsageBrief,
 } from "./contracts.js";
@@ -12,6 +17,37 @@ export type SidebarGroupBy = "owner" | "project" | "status" | "none";
 export type SidebarSortBy = "recent" | "name" | "newest";
 export type SidebarQuickFilter = "all" | "mine" | "unclaimed" | "attention" | "bot";
 export type SidebarAgentStatus = "running" | "needs_input" | "error" | "idle";
+
+export type SidebarUrgencyBadgeKind =
+  | "permission"
+  | "question"
+  | "stop_error"
+  | "live_issue"
+  | "unread"
+  | "cache_warmth";
+
+export interface SidebarUrgencyBadge {
+  kind: SidebarUrgencyBadgeKind;
+  tone: "danger" | "warning" | "accent" | "neutral";
+  stopKind?: TurnStopKind | null;
+  liveIssueKind?: LiveIssueKind | null;
+  cacheWarmth?: CacheWarmthEntry | null;
+  count?: number;
+}
+
+export interface SidebarWorkspaceTriageSummary {
+  permissionCount: number;
+  questionCount: number;
+  errorCount: number;
+  liveIssueCount: number;
+  unreadCount: number;
+  delegatedRunningCount: number;
+  totalActionableCount: number;
+  topUrgencyBadge: SidebarUrgencyBadge | null;
+  cacheWarmth: CacheWarmthEntry | null;
+  handoff: WorkspaceHandoffBrief | null;
+  budgetStatus: BudgetStatusEntry | null;
+}
 
 export interface SidebarWorkspaceItem {
   key: string;
@@ -31,6 +67,7 @@ export interface SidebarWorkspaceItem {
   owner: WorkspaceOwnerMetadata | null;
   guard?: WorkspaceGuardState | null;
   usage?: WorkspaceUsageBrief | null;
+  triage?: SidebarWorkspaceTriageSummary | null;
   agentStatus: SidebarAgentStatus;
   runningAgentCount: number;
   agentLabel?: string | null;
@@ -43,6 +80,13 @@ export interface SidebarWorkspaceItem {
 }
 
 export type SidebarFilterCounts = Record<SidebarQuickFilter, number>;
+
+export interface SidebarMemberTriageCounts {
+  actionableMine: number;
+  unreadMine: number;
+  actionableAll: number;
+  unreadAll: number;
+}
 
 export type SidebarGroupKind =
   | "mine"
@@ -62,6 +106,9 @@ export interface SidebarGroupSection {
   memberProfile?: TeamMemberProfile | null;
   runningCount: number;
   todayCostUsd?: number;
+  budgetStatus?: BudgetStatusEntry | null;
+  actionableCount?: number;
+  unreadCount?: number;
   items: SidebarWorkspaceItem[];
 }
 
@@ -73,6 +120,7 @@ export interface GroupSidebarItemsParams {
   includeEmptyMineGroup?: boolean;
   membersByHost?: ReadonlyMap<string, readonly TeamMemberProfile[]>;
   memberTodayByHost?: ReadonlyMap<string, ReadonlyMap<string, MemberTodayBrief>>;
+  memberBudgetByHost?: ReadonlyMap<string, ReadonlyMap<string, BudgetStatusEntry>>;
 }
 
 function roundUsd(val: number): number {
@@ -175,6 +223,63 @@ export function matchesSidebarSearch(item: SidebarWorkspaceItem, rawQuery: strin
   return true;
 }
 
+export function resolveWorkspaceTopUrgencyBadge(input: {
+  permissionCount: number;
+  questionCount: number;
+  errorCount: number;
+  stopKind?: TurnStopKind | null;
+  liveIssueCount: number;
+  liveIssueKind?: LiveIssueKind | null;
+  unreadCount: number;
+  cacheWarmth?: CacheWarmthEntry | null;
+}): SidebarUrgencyBadge | null {
+  if (input.permissionCount > 0) {
+    return {
+      kind: "permission",
+      tone: "warning",
+      count: input.permissionCount,
+    };
+  }
+  if (input.questionCount > 0) {
+    return {
+      kind: "question",
+      tone: "warning",
+      count: input.questionCount,
+    };
+  }
+  if (input.errorCount > 0) {
+    return {
+      kind: "stop_error",
+      tone: "danger",
+      stopKind: input.stopKind ?? null,
+      count: input.errorCount,
+    };
+  }
+  if (input.liveIssueCount > 0) {
+    return {
+      kind: "live_issue",
+      tone: "danger",
+      liveIssueKind: input.liveIssueKind ?? null,
+      count: input.liveIssueCount,
+    };
+  }
+  if (input.unreadCount > 0) {
+    return {
+      kind: "unread",
+      tone: "accent",
+      count: input.unreadCount,
+    };
+  }
+  if (input.cacheWarmth && input.cacheWarmth.state !== "cold" && !input.cacheWarmth.compacted) {
+    return {
+      kind: "cache_warmth",
+      tone: input.cacheWarmth.state === "expiring" ? "warning" : "neutral",
+      cacheWarmth: input.cacheWarmth,
+    };
+  }
+  return null;
+}
+
 export function matchesQuickFilter(
   item: SidebarWorkspaceItem,
   filter: SidebarQuickFilter,
@@ -191,11 +296,46 @@ export function matchesQuickFilter(
       return (
         item.agentStatus === "needs_input" ||
         item.agentStatus === "error" ||
-        Boolean(item.guard?.commitPushBlocked)
+        Boolean(item.guard?.commitPushBlocked) ||
+        Boolean(item.triage && item.triage.totalActionableCount > 0)
       );
     case "bot":
       return isBotOwner(item.owner);
   }
+}
+
+export function computeMemberTriageCounts(
+  items: readonly SidebarWorkspaceItem[],
+  searchQuery: string,
+  actingMemberId: string | null,
+): SidebarMemberTriageCounts {
+  let actionableMine = 0;
+  let unreadMine = 0;
+  let actionableAll = 0;
+  let unreadAll = 0;
+
+  for (const item of items) {
+    if (!matchesSidebarSearch(item, searchQuery)) {
+      continue;
+    }
+    const triage = item.triage;
+    if (!triage) {
+      continue;
+    }
+    actionableAll += triage.totalActionableCount;
+    unreadAll += triage.unreadCount;
+    if (actingMemberId && item.owner?.id === actingMemberId) {
+      actionableMine += triage.totalActionableCount;
+      unreadMine += triage.unreadCount;
+    }
+  }
+
+  return {
+    actionableMine,
+    unreadMine,
+    actionableAll,
+    unreadAll,
+  };
 }
 
 export function computeQuickFilterCounts(
@@ -342,6 +482,65 @@ function computeOwnerTodayCostUsd(
   return hasUsage ? roundUsd(fallbackTotal) : undefined;
 }
 
+function budgetLevelRank(level: BudgetStatusEntry["level"]): number {
+  if (level === "limit_100") return 2;
+  if (level === "warn_80") return 1;
+  return 0;
+}
+
+function resolveOwnerBudgetStatus(
+  ownerIds: readonly string[],
+  memberTodayByHost: ReadonlyMap<string, ReadonlyMap<string, MemberTodayBrief>> | undefined,
+  memberBudgetByHost: ReadonlyMap<string, ReadonlyMap<string, BudgetStatusEntry>> | undefined,
+): BudgetStatusEntry | null {
+  const uniqueIds = new Set(ownerIds);
+  let best: BudgetStatusEntry | null = null;
+
+  const consider = (candidate: BudgetStatusEntry | null | undefined) => {
+    if (!candidate) return;
+    if (!best) {
+      best = candidate;
+      return;
+    }
+    const candRank = budgetLevelRank(candidate.level);
+    const bestRank = budgetLevelRank(best.level);
+    if (candRank > bestRank || (candRank === bestRank && candidate.ratio > best.ratio)) {
+      best = candidate;
+    }
+  };
+
+  if (memberTodayByHost) {
+    for (const hostMap of memberTodayByHost.values()) {
+      for (const ownerId of uniqueIds) {
+        consider(hostMap.get(ownerId)?.budgetStatus);
+      }
+    }
+  }
+  if (memberBudgetByHost) {
+    for (const hostMap of memberBudgetByHost.values()) {
+      for (const ownerId of uniqueIds) {
+        consider(hostMap.get(ownerId));
+      }
+    }
+  }
+  return best;
+}
+
+function sumSectionTriageCounts(items: readonly SidebarWorkspaceItem[]): {
+  actionableCount: number;
+  unreadCount: number;
+} {
+  let actionableCount = 0;
+  let unreadCount = 0;
+  for (const item of items) {
+    if (item.triage) {
+      actionableCount += item.triage.totalActionableCount;
+      unreadCount += item.triage.unreadCount;
+    }
+  }
+  return { actionableCount, unreadCount };
+}
+
 const STATUS_GROUP_ORDER: ReadonlyArray<{ status: SidebarAgentStatus; title: string }> = [
   { status: "running", title: "Running" },
   { status: "needs_input", title: "Needs Input" },
@@ -358,6 +557,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     includeEmptyMineGroup = false,
     membersByHost,
     memberTodayByHost,
+    memberBudgetByHost,
   } = params;
 
   if (groupBy === "none") {
@@ -485,6 +685,8 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
       sortedMine.map((i) => i.hostId),
     );
     const todayCostUsd = computeOwnerTodayCostUsd([ownerId], sortedMine, memberTodayByHost);
+    const budgetStatus = resolveOwnerBudgetStatus([ownerId], memberTodayByHost, memberBudgetByHost);
+    const triageStats = sumSectionTriageCounts(sortedMine);
     sections.push({
       id: `owner:mine:${ownerId}`,
       kind: "mine",
@@ -493,6 +695,9 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
       memberProfile: profile,
       runningCount: countRunningWorkspaces(sortedMine),
       ...(todayCostUsd !== undefined ? { todayCostUsd } : {}),
+      ...(budgetStatus ? { budgetStatus } : {}),
+      ...(triageStats.actionableCount > 0 ? { actionableCount: triageStats.actionableCount } : {}),
+      ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
       items: sortedMine,
     });
   }
@@ -500,6 +705,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
   // 2. unclaimed
   if (unclaimedItems.length > 0) {
     const sortedUnclaimed = sortSidebarItems(unclaimedItems, sortBy);
+    const triageStats = sumSectionTriageCounts(sortedUnclaimed);
     sections.push({
       id: "owner:unclaimed",
       kind: "unclaimed",
@@ -507,6 +713,8 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
       ownerId: null,
       memberProfile: null,
       runningCount: countRunningWorkspaces(sortedUnclaimed),
+      ...(triageStats.actionableCount > 0 ? { actionableCount: triageStats.actionableCount } : {}),
+      ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
       items: sortedUnclaimed,
     });
   }
@@ -522,6 +730,8 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     );
     const title = profile?.name || sortedMemberItems[0]?.owner?.name || ownerId;
     const todayCostUsd = computeOwnerTodayCostUsd([ownerId], sortedMemberItems, memberTodayByHost);
+    const budgetStatus = resolveOwnerBudgetStatus([ownerId], memberTodayByHost, memberBudgetByHost);
+    const triageStats = sumSectionTriageCounts(sortedMemberItems);
     memberSections.push({
       id: `owner:member:${ownerId}`,
       kind: "member",
@@ -530,6 +740,9 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
       memberProfile: profile,
       runningCount: countRunningWorkspaces(sortedMemberItems),
       ...(todayCostUsd !== undefined ? { todayCostUsd } : {}),
+      ...(budgetStatus ? { budgetStatus } : {}),
+      ...(triageStats.actionableCount > 0 ? { actionableCount: triageStats.actionableCount } : {}),
+      ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
       items: sortedMemberItems,
     });
   }
@@ -548,6 +761,12 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
       ]),
     );
     const todayCostUsd = computeOwnerTodayCostUsd(botOwnerIds, sortedBot, memberTodayByHost);
+    const budgetStatus = resolveOwnerBudgetStatus(
+      botOwnerIds,
+      memberTodayByHost,
+      memberBudgetByHost,
+    );
+    const triageStats = sumSectionTriageCounts(sortedBot);
     sections.push({
       id: "owner:bot",
       kind: "bot",
@@ -556,6 +775,9 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
       memberProfile: null,
       runningCount: countRunningWorkspaces(sortedBot),
       ...(todayCostUsd !== undefined ? { todayCostUsd } : {}),
+      ...(budgetStatus ? { budgetStatus } : {}),
+      ...(triageStats.actionableCount > 0 ? { actionableCount: triageStats.actionableCount } : {}),
+      ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
       items: sortedBot,
     });
   }

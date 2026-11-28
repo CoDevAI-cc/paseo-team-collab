@@ -1,25 +1,35 @@
 import path from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { AttributionGuard } from "./server/attribution-guard.js";
+import { CacheWarmthInspector } from "./server/cache-warmth.js";
 import { GitConfigurator } from "./server/git-configurator.js";
 import { discoverHostSshKeys, type HostDiscoveryOptions } from "./server/host-discovery.js";
 import { SecretStore } from "./server/secret-store.js";
-import { extractTurnPromptPreview, UsageLedger } from "./server/usage-ledger.js";
+import { TriageMonitor } from "./server/triage-monitor.js";
+import { UsageLedger } from "./server/usage-ledger.js";
 import {
+  DEFAULT_CLIENT_NOTIFICATION_FILTER,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  parseWorkspaceOwnerMetadata,
   teamCollabMemberRemoveRpc,
   teamCollabMemberUpsertRpc,
+  teamCollabNotificationFilterGetRpc,
+  teamCollabNotificationFilterSetRpc,
   teamCollabRosterStatusRpc,
   teamCollabSettings,
   teamCollabSidebarSnapshotRpc,
   teamCollabSyncHostAccountsRpc,
+  teamCollabTriageMarkReadRpc,
+  teamCollabTriageSnapshotRpc,
   teamCollabUsageExportRpc,
   teamCollabUsageQueryRpc,
   teamCollabWorkspaceAssignRpc,
   type TeamCollabPolicies,
   type TeamCollabSettings,
   type TeamCollabSidebarSnapshotOutput,
+  type WorkspaceOwnerMetadata,
 } from "./shared/contracts.js";
+import { classifyTurnStop, extractTurnArtifacts } from "./shared/turn-classifier.js";
 
 const SIDEBAR_SNAPSHOT_CACHE_TTL_MS = 5_000;
 const WORKSPACE_LIST_PAGE_LIMIT = 200;
@@ -110,6 +120,7 @@ export async function listAllWorkspaces<TEntry extends { id?: unknown }>(
 export interface ContributeTeamCollabOptions {
   dataDir?: string;
   hostDiscovery?: HostDiscoveryOptions;
+  claudeProjectsDirs?: readonly string[];
 }
 
 export default function contribute(
@@ -152,6 +163,8 @@ export default function contribute(
     blockUnclaimedGitCommitPush: cachedSettings.blockUnclaimedGitCommitPush,
     allowSharedLocalCheckoutCommit: cachedSettings.allowSharedLocalCheckoutCommit,
     retentionDays: cachedSettings.retentionDays,
+    dailyMemberBudgetUsd: cachedSettings.dailyMemberBudgetUsd,
+    dailyWorkspaceBudgetUsd: cachedSettings.dailyWorkspaceBudgetUsd,
   });
 
   const secretStore = new SecretStore({
@@ -169,6 +182,35 @@ export default function contribute(
     getRetentionDays: () => cachedSettings.retentionDays,
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
   });
+  const cacheWarmth = new CacheWarmthInspector({
+    claudeProjectsDirs: options?.claudeProjectsDirs,
+  });
+  const triageMonitor = new TriageMonitor({
+    usageLedger,
+    cacheWarmth,
+    getPolicies,
+    notifications: server.notifications,
+  });
+  const resolveHostId = async (
+    paseo:
+      | { hosts?: { list?: () => Promise<{ self?: { serverId?: string } }> } }
+      | null
+      | undefined,
+  ): Promise<string> => {
+    let hostId = cachedHostId;
+    if (!hostId && paseo?.hosts?.list) {
+      try {
+        const hostDir = await paseo.hosts.list();
+        if (hostDir?.self?.serverId) {
+          hostId = hostDir.self.serverId;
+          cachedHostId = hostId;
+        }
+      } catch {
+        // Fallback to "local" when connectedHosts is unavailable
+      }
+    }
+    return hostId ?? "local";
+  };
   const knownRepoDirs = new Set<string>();
   const trackRepoDir = (cwd: string) => {
     if (cwd) {
@@ -254,7 +296,35 @@ export default function contribute(
 
   // 4. Workspace Owner Assignment RPC
   server.handle(teamCollabWorkspaceAssignRpc, async (input, { paseo }) => {
+    let previousOwner: WorkspaceOwnerMetadata | null = null;
+    if (paseo?.workspaces?.ref) {
+      try {
+        const wsHandle = paseo.workspaces.ref(input.workspaceId);
+        const prevSnap =
+          wsHandle.current?.() ?? (await wsHandle.refresh().catch(() => null)) ?? null;
+        previousOwner = parseWorkspaceOwnerMetadata(prevSnap?.metadata);
+      } catch {
+        // Ignore pre-assign owner lookup errors
+      }
+    }
     const assigned = await attributionGuard.assignWorkspaceOwner(input, paseo);
+    const prevId = previousOwner?.id ?? null;
+    const nextId = assigned.owner?.id ?? null;
+    if (prevId !== nextId) {
+      try {
+        usageLedger.recordWorkspaceHandoff({
+          workspaceId: input.workspaceId,
+          previousOwner: previousOwner ? { id: previousOwner.id, name: previousOwner.name } : null,
+          currentOwner: assigned.owner
+            ? { id: assigned.owner.id, name: assigned.owner.name }
+            : null,
+          assignedAt: assigned.owner?.assignedAt ?? new Date().toISOString(),
+        });
+      } catch {
+        // Ignore handoff persistence errors
+      }
+    }
+    triageMonitor.bumpRevision();
     invalidateSnapshotCache();
     return assigned;
   });
@@ -271,19 +341,7 @@ export default function contribute(
     const genAtStart = snapshotGeneration;
     await initialSeedReady;
 
-    let hostId = cachedHostId;
-    if (!hostId && paseo?.hosts?.list) {
-      try {
-        const hostDir = await paseo.hosts.list();
-        if (hostDir?.self?.serverId) {
-          hostId = hostDir.self.serverId;
-          cachedHostId = hostId;
-        }
-      } catch {
-        // Fallback to "local" when connectedHosts is unavailable
-      }
-    }
-    const effectiveHostId = hostId ?? "local";
+    const effectiveHostId = await resolveHostId(paseo);
 
     const filterSet = requestedWorkspaceIds !== undefined ? new Set(requestedWorkspaceIds) : null;
     const activeWorkspaces: Array<{
@@ -291,6 +349,7 @@ export default function contribute(
       workspaceDirectory?: string | null;
       projectRootPath?: string | null;
       workspaceKind?: string | null;
+      branch?: string | null;
       metadata?: unknown;
     }> = [];
 
@@ -321,6 +380,8 @@ export default function contribute(
     const workspaceGuards = await Promise.all(
       activeWorkspaces.map((ws) => attributionGuard.evaluateWorkspaceGuardState(ws, policies)),
     );
+    const budgetStatuses = triageMonitor.computeBudgetStatuses();
+    const handoffs = await triageMonitor.buildWorkspaceHandoffBriefs(activeWorkspaces);
 
     const snapshot: TeamCollabSidebarSnapshotOutput = {
       hostId: effectiveHostId,
@@ -329,6 +390,8 @@ export default function contribute(
       memberToday,
       workspaceUsage,
       workspaceGuards,
+      budgetStatuses,
+      handoffs,
     };
 
     if (isUnfiltered && genAtStart === snapshotGeneration) {
@@ -339,6 +402,19 @@ export default function contribute(
     }
 
     return snapshot;
+  });
+
+  // 4c. Real-Time Triage Snapshot RPC
+  server.handle(teamCollabTriageSnapshotRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    const effectiveHostId = await resolveHostId(paseo);
+    return triageMonitor.getSnapshot(input, paseo, effectiveHostId);
+  });
+
+  // 4d. Member-Scoped Read Receipt / Ack / Snooze RPC
+  server.handle(teamCollabTriageMarkReadRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    return triageMonitor.markRead(input, paseo);
   });
 
   // 5. Usage Query RPC
@@ -355,13 +431,29 @@ export default function contribute(
     } catch {
       // Ignore workspace discovery errors during query
     }
-    return usageLedger.queryUsage(input);
+    const result = await usageLedger.queryUsage(input);
+    return {
+      ...result,
+      budgetStatuses: triageMonitor.computeBudgetStatuses(),
+    };
   });
 
   // 6. Usage Export RPC
   server.handle(teamCollabUsageExportRpc, async (input) => {
     return usageLedger.exportUsage(input);
   });
+
+  // 7. Device Notification Filter Fallbacks (active daemon intercepts these RPCs in Session)
+  server.handle(teamCollabNotificationFilterGetRpc, async () => ({
+    supported: false,
+    clientId: null,
+    filter: DEFAULT_CLIENT_NOTIFICATION_FILTER,
+  }));
+  server.handle(teamCollabNotificationFilterSetRpc, async () => ({
+    supported: false,
+    clientId: null,
+    filter: DEFAULT_CLIENT_NOTIFICATION_FILTER,
+  }));
 
   // Lifecycle Hooks
   const removeWorkspaceCreateBefore = server.addHook("workspace.create.before", (payload, ctx) =>
@@ -391,16 +483,32 @@ export default function contribute(
   const removeAgentCreateBefore = server.addHook("agent.create.before", (payload, ctx) =>
     attributionGuard.handleAgentCreateBefore(payload, ctx),
   );
-  const removeAgentOpenBefore = server.addHook("agent.open.before", (payload, ctx) =>
-    attributionGuard.handleAgentOpenBefore(payload, ctx),
-  );
-  const removeAgentPermissionBefore = server.addHook("agent.permission.before", (payload, ctx) =>
-    attributionGuard.handleAgentPermissionBefore(payload, ctx),
-  );
+  const removeAgentCreateAfter = server.addHook("agent.create.after", async ({ agent }) => {
+    if (!agent) return;
+    triageMonitor.markAgentLive(agent.id);
+  });
+  const removeAgentOpenBefore = server.addHook("agent.open.before", (payload, ctx) => {
+    if (payload.request?.agentId) {
+      triageMonitor.markAgentLive(payload.request.agentId);
+    }
+    return attributionGuard.handleAgentOpenBefore(payload, ctx);
+  });
+  const removeAgentPermissionBefore = server.addHook("agent.permission.before", (payload, ctx) => {
+    if (payload.agent?.id) {
+      triageMonitor.markAgentLive(payload.agent.id);
+    }
+    return attributionGuard.handleAgentPermissionBefore(payload, ctx);
+  });
+  const removeAgentPermissionAfter = server.addHook("agent.permission.after", async (payload) => {
+    if (!payload.agent?.id) return;
+    triageMonitor.recordPermissionAfter(payload.agent.id, payload.resolution);
+  });
 
   const removeAgentTurnBefore = server.addHook("agent.turn.before", async (payload, context) => {
     const { agent, turnId } = payload;
     if (!agent) return;
+    triageMonitor.markAgentLive(agent.id);
+    triageMonitor.clearLiveIssueForAgent(agent.id);
     if (agent.cwd) {
       usageLedger.registerRepoDirectory(agent.cwd);
     }
@@ -426,10 +534,13 @@ export default function contribute(
   const removeAgentTurnAfter = server.addHook("agent.turn.after", async (payload, context) => {
     const { agent, turnId, outcome } = payload;
     if (!agent) return;
+    triageMonitor.markAgentLive(agent.id);
+    triageMonitor.clearLiveIssueForAgent(agent.id);
+    const userInterrupted = triageMonitor.consumeRecentUserInterrupt(agent.id);
 
     let currentUsage = undefined;
     let model: string | null = null;
-    let promptPreview: string | null = null;
+    let timelinePage: unknown = null;
     let snapLabels: Readonly<Record<string, string>> | null = null;
     let snapMetadata: Readonly<Record<string, unknown>> | null = agent.metadata;
     let snapTitle: string | null = agent.title;
@@ -452,10 +563,9 @@ export default function contribute(
         }
 
         if (handle.timeline?.refetch) {
-          const timelinePage = await handle.timeline
+          timelinePage = await handle.timeline
             .refetch({ direction: "tail", limit: 1, wholeTurns: true })
             .catch(() => null);
-          promptPreview = extractTurnPromptPreview(timelinePage, turnId);
         }
       } catch {
         // Ignore snapshot/timeline inspection errors
@@ -475,6 +585,7 @@ export default function contribute(
     );
 
     const effectiveCwd = cwd || agent.cwd;
+    const effectiveWorkspaceId = workspaceId ?? agent.workspaceId;
     let branch: string | null = null;
     if (effectiveCwd) {
       usageLedger.registerRepoDirectory(effectiveCwd);
@@ -482,22 +593,59 @@ export default function contribute(
       branch = gitInfo.currentBranch;
     }
 
+    const artifacts = extractTurnArtifacts(timelinePage, turnId, effectiveCwd);
+    const outcomeKind = outcome?.kind ?? "completed";
+    const outcomeErrorMessage =
+      outcome && outcome.kind === "failed"
+        ? (outcome.error?.message ?? null)
+        : artifacts.errorMessage;
+    const classification = classifyTurnStop({
+      outcomeKind,
+      errorMessage: outcomeErrorMessage,
+      assistantText: artifacts.assistantText,
+      toolCallCount: artifacts.toolCallCount,
+      hasAssistantMessage: artifacts.hasAssistantMessage,
+      userInterrupted,
+    });
+
     try {
       usageLedger.recordTurnEnd({
         agentId: agent.id,
         turnId,
         owner,
-        workspaceId: workspaceId ?? agent.workspaceId,
+        workspaceId: effectiveWorkspaceId,
         branch,
         provider: agent.provider,
         model,
         currentUsage,
-        outcome: outcome?.kind ?? "completed",
-        promptPreview,
+        outcome: outcomeKind,
+        promptPreview: artifacts.promptPreview,
+        resultSummary: artifacts.resultSummary,
+        changedFiles: artifacts.changedFiles,
+        toolCallCount: artifacts.toolCallCount,
+        prUrl: artifacts.prUrl,
+        stopKind: classification.stopKind,
+        asksUser: classification.asksUser,
+        nudgeKind: classification.nudgeKind,
+        nudgeQuote: classification.nudgeQuote,
+        quotaResetAt: classification.quotaResetAt,
       });
     } catch (error) {
       console.error("[TeamCollab] Failed to record turn usage:", error);
     }
+
+    // Async budget threshold evaluation (non-blocking)
+    try {
+      triageMonitor.evaluateAndNotifyBudgets({
+        ownerId: owner?.id ?? null,
+        ownerName: owner?.name ?? null,
+        workspaceId: effectiveWorkspaceId ?? null,
+      });
+    } catch {
+      // Ignore budget alert evaluation failure
+    }
+
+    triageMonitor.bumpRevision();
     invalidateSnapshotCache();
 
     // If workspace owner changed while this turn was running, reload session now for the next turn
@@ -506,12 +654,14 @@ export default function contribute(
 
   const removeAgentCloseAfter = server.addHook("agent.close.after", async ({ agent }) => {
     if (!agent) return;
+    triageMonitor.markAgentGone(agent.id);
     attributionGuard.forgetAgent(agent.id);
     usageLedger.forgetAgent(agent.id);
   });
 
   const removeAgentArchiveAfter = server.addHook("agent.archive.after", async ({ agent }) => {
     if (!agent) return;
+    triageMonitor.markAgentGone(agent.id);
     attributionGuard.forgetAgent(agent.id);
     usageLedger.forgetAgent(agent.id);
   });
@@ -523,12 +673,16 @@ export default function contribute(
     removeWorkspaceArchiveAfter();
     removeWorktreeCreateAfter();
     removeAgentCreateBefore();
+    removeAgentCreateAfter();
     removeAgentOpenBefore();
     removeAgentPermissionBefore();
+    removeAgentPermissionAfter();
     removeAgentTurnBefore();
     removeAgentTurnAfter();
     removeAgentCloseAfter();
     removeAgentArchiveAfter();
+    triageMonitor.dispose();
+    cacheWarmth.clearCache();
     usageLedger.close();
   };
 }

@@ -55,6 +55,8 @@ export const TeamCollabPoliciesSchema = z.object({
   blockUnclaimedGitCommitPush: z.boolean().default(true),
   allowSharedLocalCheckoutCommit: z.boolean().default(false),
   retentionDays: z.number().int().min(7).max(3650).default(90),
+  dailyMemberBudgetUsd: z.number().min(0).max(100000).optional(),
+  dailyWorkspaceBudgetUsd: z.number().min(0).max(100000).optional(),
 });
 export type TeamCollabPolicies = z.infer<typeof TeamCollabPoliciesSchema>;
 
@@ -64,6 +66,8 @@ export const TeamCollabSettingsSchema = z.object({
   blockUnclaimedGitCommitPush: z.boolean().default(true),
   allowSharedLocalCheckoutCommit: z.boolean().default(false),
   retentionDays: z.number().int().min(7).max(3650).default(90),
+  dailyMemberBudgetUsd: z.number().min(0).max(100000).default(0),
+  dailyWorkspaceBudgetUsd: z.number().min(0).max(100000).default(0),
 });
 export type TeamCollabSettings = z.infer<typeof TeamCollabSettingsSchema>;
 
@@ -73,6 +77,8 @@ export const DEFAULT_TEAM_COLLAB_SETTINGS: TeamCollabSettings = {
   blockUnclaimedGitCommitPush: true,
   allowSharedLocalCheckoutCommit: false,
   retentionDays: 90,
+  dailyMemberBudgetUsd: 0,
+  dailyWorkspaceBudgetUsd: 0,
 };
 
 export const teamCollabSettings = defineSettings({

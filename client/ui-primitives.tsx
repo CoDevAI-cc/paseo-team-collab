@@ -11,6 +11,7 @@ import {
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
+import type { CacheWarmthEntry, CacheWarmthState } from "../shared/contracts.js";
 
 export type DateRangePreset = "7d" | "30d" | "90d" | "all";
 
@@ -54,6 +55,76 @@ export function formatDurationMs(ms: number): string {
   const hours = Math.floor(mins / 60);
   const remMins = mins % 60;
   return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+}
+
+export function formatCountdownMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return "0s";
+  }
+  const totalSec = Math.ceil(ms / 1000);
+  if (totalSec < 60) {
+    return `${totalSec}s`;
+  }
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins < 60) {
+    return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  }
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+}
+
+export interface CacheWarmthDisplayState {
+  state: CacheWarmthState;
+  remainingMs: number;
+  countdownText: string;
+  estimated: boolean;
+  compacted: boolean;
+}
+
+export function computeCacheWarmthDisplay(
+  entry: CacheWarmthEntry,
+  nowMs: number,
+): CacheWarmthDisplayState {
+  if (entry.compacted || entry.state === "cold") {
+    return {
+      state: "cold",
+      remainingMs: 0,
+      countdownText: "0s",
+      estimated: entry.estimated,
+      compacted: entry.compacted,
+    };
+  }
+  const expiresMs = Date.parse(entry.expiresAt);
+  if (!Number.isFinite(expiresMs)) {
+    return {
+      state: "cold",
+      remainingMs: 0,
+      countdownText: "0s",
+      estimated: entry.estimated,
+      compacted: entry.compacted,
+    };
+  }
+  const remainingMs = Math.max(0, expiresMs - nowMs);
+  if (remainingMs <= 0) {
+    return {
+      state: "cold",
+      remainingMs: 0,
+      countdownText: "0s",
+      estimated: entry.estimated,
+      compacted: false,
+    };
+  }
+  const warnThresholdMs = entry.ttlMs > 5 * 60_000 ? 5 * 60_000 : 60_000;
+  const state: CacheWarmthState = remainingMs <= warnThresholdMs ? "expiring" : "warm";
+  return {
+    state,
+    remainingMs,
+    countdownText: formatCountdownMs(remainingMs),
+    estimated: entry.estimated,
+    compacted: false,
+  };
 }
 
 export function formatShortTimestamp(iso: string): string {
@@ -249,12 +320,14 @@ export function SegmentedTabs<Value extends string>({
   onChange,
   theme,
   compactLayout,
+  disabled = false,
 }: {
   options: readonly SegmentedOption<Value>[];
   value: Value;
   onChange(next: Value): void;
   theme: PluginTheme;
   compactLayout: boolean;
+  disabled?: boolean;
 }) {
   const minHeight = compactLayout ? 36 : 28;
   return (
@@ -264,6 +337,7 @@ export function SegmentedTabs<Value extends string>({
         {
           backgroundColor: theme.colors.surface1,
           borderColor: theme.colors.border,
+          opacity: disabled ? 0.6 : 1,
         },
       ]}
     >
@@ -274,8 +348,13 @@ export function SegmentedTabs<Value extends string>({
             key={opt.value}
             accessibilityRole="button"
             accessibilityLabel={opt.label}
-            accessibilityState={{ selected: active }}
-            onPress={() => onChange(opt.value)}
+            accessibilityState={{ selected: active, disabled }}
+            disabled={disabled}
+            onPress={() => {
+              if (!disabled) {
+                onChange(opt.value);
+              }
+            }}
             style={({ pressed }) => [
               uiStyles.segmentItem,
               {
@@ -283,7 +362,7 @@ export function SegmentedTabs<Value extends string>({
                 backgroundColor: active ? theme.colors.surface2 : "transparent",
                 borderColor: active ? theme.colors.border : "transparent",
               },
-              pressed && uiStyles.pressed,
+              !disabled && pressed && uiStyles.pressed,
             ]}
           >
             <Text

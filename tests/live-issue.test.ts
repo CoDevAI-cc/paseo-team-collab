@@ -1,0 +1,275 @@
+import { describe, expect, it } from "vitest";
+import {
+  detectLiveIssue,
+  extractTodoProgress,
+  isLongWaitOrPollingCommand,
+} from "../shared/live-issue.js";
+import {
+  buildPermissionResponseForAction,
+  buildTriagePermissionSummary,
+  canApprovePermissionInPlace,
+  isPersistentPermissionAction,
+} from "../shared/permission-view.js";
+
+describe("shared/live-issue", () => {
+  const baseNow = Date.parse("2026-11-28T12:00:00.000Z");
+
+  it("detects 3 consecutive parameter/contract failures on the same tool as looping", () => {
+    const entries = [0, 1, 2].map((idx) => ({
+      timestamp: new Date(baseNow - (30 - idx * 5) * 1000).toISOString(),
+      item: {
+        type: "tool_call",
+        callId: `c_${idx}`,
+        name: "edit",
+        status: "failed",
+        error: "old_string not found in src/app.ts",
+        detail: { type: "edit", filePath: "/repo/src/app.ts" },
+      },
+    }));
+
+    const issue = detectLiveIssue({ entries, nowMs: baseNow });
+    expect(issue).not.toBeNull();
+    expect(issue?.kind).toBe("looping");
+    expect(issue?.toolName).toBe("edit");
+    expect(issue?.repeatCount).toBe(3);
+    expect(issue?.key).toContain("contract");
+  });
+
+  it("detects 4 identical repeated tool calls as looping", () => {
+    const entries = [0, 1, 2, 3].map((idx) => ({
+      timestamp: new Date(baseNow - (40 - idx * 8) * 1000).toISOString(),
+      item: {
+        type: "tool_call",
+        callId: `r_${idx}`,
+        name: "bash",
+        status: "completed",
+        error: null,
+        detail: { type: "shell", command: "npm run test:unit" },
+      },
+    }));
+
+    const issue = detectLiveIssue({ entries, nowMs: baseNow });
+    expect(issue).not.toBeNull();
+    expect(issue?.kind).toBe("looping");
+    expect(issue?.toolName).toBe("bash");
+    expect(issue?.repeatCount).toBe(4);
+    expect(issue?.key).toContain("repeat");
+  });
+
+  it("detects A-B-A-B-A-B ping-pong tool alternation as looping", () => {
+    const entries = ["read", "edit", "read", "edit", "read", "edit"].map((name, idx) => ({
+      timestamp: new Date(baseNow - (60 - idx * 8) * 1000).toISOString(),
+      item: {
+        type: "tool_call",
+        callId: `p_${idx}`,
+        name,
+        status: "completed",
+        error: null,
+        detail:
+          name === "read"
+            ? { type: "read", filePath: "/repo/a.ts" }
+            : { type: "edit", filePath: "/repo/a.ts" },
+      },
+    }));
+
+    const issue = detectLiveIssue({ entries, nowMs: baseNow });
+    expect(issue).not.toBeNull();
+    expect(issue?.kind).toBe("looping");
+    expect(issue?.key).toContain("pingpong");
+  });
+
+  it("detects 10m stuck silence for normal running turns while exempting subagents and polling commands up to 45m", () => {
+    const twelveMinAgo = baseNow - 12 * 60_000;
+    const fiftyMinAgo = baseNow - 50 * 60_000;
+
+    // Normal shell command silent for 12m -> stuck
+    const normalStuck = detectLiveIssue({
+      entries: [
+        {
+          timestamp: new Date(twelveMinAgo).toISOString(),
+          item: {
+            type: "tool_call",
+            callId: "s1",
+            name: "bash",
+            status: "running",
+            error: null,
+            detail: { type: "shell", command: "npm run build" },
+          },
+        },
+      ],
+      nowMs: baseNow,
+      lastActivityAtMs: twelveMinAgo,
+    });
+    expect(normalStuck?.kind).toBe("stuck");
+    expect(normalStuck?.silentMs).toBeGreaterThanOrEqual(12 * 60_000);
+
+    // Waiting on active subagent for 12m -> exempt
+    expect(
+      detectLiveIssue({
+        entries: [],
+        nowMs: baseNow,
+        lastActivityAtMs: twelveMinAgo,
+        activeChildCount: 1,
+      }),
+    ).toBeNull();
+
+    // Waiting on pending permission -> exempt
+    expect(
+      detectLiveIssue({
+        entries: [],
+        nowMs: baseNow,
+        lastActivityAtMs: fiftyMinAgo,
+        hasPendingPermission: true,
+      }),
+    ).toBeNull();
+
+    // Known polling command silent for 12m -> exempt; silent for 50m -> stuck
+    expect(isLongWaitOrPollingCommand("gh run watch 12345")).toBe(true);
+    expect(isLongWaitOrPollingCommand("tail -f /var/log/app.log")).toBe(true);
+    expect(isLongWaitOrPollingCommand("npm test")).toBe(false);
+
+    const polling12m = detectLiveIssue({
+      entries: [
+        {
+          timestamp: new Date(twelveMinAgo).toISOString(),
+          item: {
+            type: "tool_call",
+            callId: "w1",
+            name: "bash",
+            status: "running",
+            error: null,
+            detail: { type: "shell", command: "gh run watch 999" },
+          },
+        },
+      ],
+      nowMs: baseNow,
+      lastActivityAtMs: twelveMinAgo,
+    });
+    expect(polling12m).toBeNull();
+
+    const polling50m = detectLiveIssue({
+      entries: [
+        {
+          timestamp: new Date(fiftyMinAgo).toISOString(),
+          item: {
+            type: "tool_call",
+            callId: "w2",
+            name: "bash",
+            status: "running",
+            error: null,
+            detail: { type: "shell", command: "gh run watch 999" },
+          },
+        },
+      ],
+      nowMs: baseNow,
+      lastActivityAtMs: fiftyMinAgo,
+    });
+    expect(polling50m?.kind).toBe("stuck");
+    expect(polling50m?.key).toContain("45m");
+  });
+
+  it("extracts latest todo progress from timeline entries", () => {
+    const progress = extractTodoProgress([
+      {
+        item: {
+          type: "todo",
+          items: [
+            { text: "Step 1", completed: true, status: "completed" },
+            {
+              text: "Step 2",
+              completed: false,
+              status: "in_progress",
+              activeForm: "Running step 2",
+            },
+            { text: "Step 3", completed: false, status: "pending" },
+          ],
+        },
+      },
+    ]);
+    expect(progress).toEqual({
+      total: 3,
+      completed: 1,
+      inProgress: 1,
+      activeText: "Running step 2",
+    });
+  });
+});
+
+describe("shared/permission-view", () => {
+  it("classifies in-place approval eligibility for tool/mode vs plan/question", () => {
+    expect(canApprovePermissionInPlace({ kind: "tool" })).toBe(true);
+    expect(
+      canApprovePermissionInPlace({
+        kind: "mode",
+        actions: [{ id: "allow", label: "Allow", behavior: "allow" }],
+      }),
+    ).toBe(true);
+    expect(canApprovePermissionInPlace({ kind: "mode", actions: [] })).toBe(false);
+    expect(canApprovePermissionInPlace({ kind: "plan" })).toBe(false);
+    expect(canApprovePermissionInPlace({ kind: "question" })).toBe(false);
+  });
+
+  it("identifies persistent Always Allow actions and redacts command secrets in permission summaries", () => {
+    expect(
+      isPersistentPermissionAction({
+        id: "allow_always",
+        label: "Always Allow",
+        behavior: "allow",
+      }),
+    ).toBe(true);
+    expect(
+      isPersistentPermissionAction({
+        id: "allow_session",
+        label: "本会话始终允许",
+        behavior: "allow",
+      }),
+    ).toBe(true);
+    expect(
+      isPersistentPermissionAction({
+        id: "allow_once",
+        label: "Allow once",
+        behavior: "allow",
+      }),
+    ).toBe(false);
+    expect(
+      isPersistentPermissionAction({
+        id: "deny_always",
+        label: "Always Deny",
+        behavior: "deny",
+      }),
+    ).toBe(false);
+
+    const summary = buildTriagePermissionSummary({
+      id: "perm_1",
+      kind: "tool",
+      name: "bash",
+      title: "Run shell command",
+      detail: {
+        type: "shell",
+        command: "curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc.def' https://api.local",
+      },
+      suggestions: [{ type: "addRules" }],
+    });
+
+    expect(summary.canApproveInPlace).toBe(true);
+    expect(summary.command).toContain("Bearer [REDACTED]");
+    expect(summary.command).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+    expect(summary.actions.some((a) => a.isPersistent)).toBe(true);
+
+    const allowAlwaysAction = summary.actions.find((a) => a.isPersistent)!;
+    const response = buildPermissionResponseForAction(
+      {
+        id: "perm_1",
+        kind: "tool",
+        name: "bash",
+        suggestions: [{ type: "addRules" }],
+      },
+      allowAlwaysAction,
+    );
+    expect(response).toEqual({
+      behavior: "allow",
+      selectedActionId: allowAlwaysAction.id,
+      updatedPermissions: [{ type: "addRules" }],
+    });
+  });
+});

@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import contribute from "../index.server.js";
@@ -726,6 +727,243 @@ describe("UsageLedger (node:sqlite) & full plugin integration", () => {
     const csv = await ledger.exportUsage({ format: "csv" });
     expect(csv.content).toContain("'=CMD|' /C calc'!A0");
     expect(csv.content).toContain("\"'+" + 'gpt-formula,v1"');
+
+    ledger.close();
+  });
+
+  it("idempotently migrates legacy usage.sqlite preserving historical rows, enforces 0600 mode, and redacts secrets before persistence", async () => {
+    fs.mkdirSync(dataDir, { recursive: true });
+    const legacyDbPath = path.join(dataDir, "usage.sqlite");
+    const legacyDb = new DatabaseSync(legacyDbPath);
+    legacyDb.exec(`
+      CREATE TABLE turn_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        turn_key TEXT UNIQUE,
+        turn_id TEXT,
+        timestamp TEXT NOT NULL,
+        date TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        owner_name TEXT NOT NULL,
+        owner_email TEXT NOT NULL,
+        owner_kind TEXT NOT NULL,
+        workspace_id TEXT,
+        branch TEXT,
+        agent_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        outcome TEXT NOT NULL,
+        prompt_preview TEXT
+      );
+      CREATE TABLE daily_rollups (
+        date TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        owner_name TEXT NOT NULL,
+        owner_email TEXT NOT NULL,
+        owner_kind TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        turns INTEGER NOT NULL DEFAULT 0,
+        completed_turns INTEGER NOT NULL DEFAULT 0,
+        failed_turns INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (date, owner_id, provider, model)
+      );
+      INSERT INTO turn_events (
+        turn_key, turn_id, timestamp, date, owner_id, owner_name, owner_email, owner_kind,
+        workspace_id, branch, agent_id, provider, model, duration_ms, input_tokens,
+        cached_input_tokens, output_tokens, cost_usd, outcome, prompt_preview
+      ) VALUES (
+        'ag_old:t_legacy', 't_legacy', '2026-11-25T10:00:00.000Z', '2026-11-25',
+        'alice', 'Alice', 'alice@team.local', 'member',
+        'ws_legacy', 'main', 'ag_old', 'claude', 'claude-sonnet-4-5',
+        12000, 1500, 300, 400, 0.06, 'completed', 'Legacy turn prompt'
+      );
+      INSERT INTO daily_rollups VALUES (
+        '2026-11-25', 'alice', 'Alice', 'alice@team.local', 'member',
+        'claude', 'claude-sonnet-4-5', 1, 1, 0, 1500, 300, 400, 0.06, 12000
+      );
+    `);
+    legacyDb.close();
+
+    // Open twice to verify migration idempotency
+    const ledger1 = new UsageLedger({ dataDir });
+    ledger1.close();
+    const ledger = new UsageLedger({ dataDir });
+
+    const mode = fs.statSync(ledger.dbPath).mode & 0o777;
+    expect(mode).toBe(0o600);
+
+    // Record a new turn containing secrets
+    ledger.recordTurnEnd({
+      agentId: "ag_new",
+      turnId: "t_redacted",
+      finishedAt: "2026-11-28T10:00:00.000Z",
+      owner: {
+        id: "alice",
+        name: "Alice",
+        email: "alice@team.local",
+        kind: "member",
+        assignedAt: "2026-11-28T00:00:00.000Z",
+      },
+      workspaceId: "ws_1",
+      branch: "feat/hub",
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      currentUsage: {
+        inputTokens: 800,
+        cachedInputTokens: 200,
+        outputTokens: 250,
+        totalCostUsd: 0.03,
+      },
+      outcome: "completed",
+      promptPreview: "Use Bearer secret_jwt_token_999 to test",
+      resultSummary: "Updated auth with ghp_1234567890abcdef1234567890abcdef1234 removed",
+      changedFiles: {
+        files: ["src/auth.ts", "tests/auth.test.ts"],
+        totalFiles: 2,
+        editCount: 2,
+        shellCount: 1,
+      },
+      toolCallCount: 3,
+      prUrl: "https://git.team.local/org/repo/pulls/77",
+      stopKind: "asks_user",
+      asksUser: true,
+      nudgeKind: "go-ahead",
+      nudgeQuote: "Continue with sk-proj-secret1234567890abcdef?",
+      referenceNowMs: Date.parse("2026-11-28T12:00:00.000Z"),
+    });
+
+    const queried = await ledger.queryUsage({ limitTurns: 10 });
+    expect(queried.totals.turns).toBe(2);
+    expect(queried.recentTurns).toHaveLength(2);
+
+    const newTurn = queried.recentTurns.find((t) => t.turnId === "t_redacted")!;
+    expect(newTurn.promptPreview).toContain("Bearer [REDACTED]");
+    expect(newTurn.promptPreview).not.toContain("secret_jwt_token_999");
+    expect(newTurn.resultSummary).not.toContain("ghp_1234567890abcdef");
+    expect(newTurn.nudgeQuote).not.toContain("sk-proj-secret1234567890abcdef");
+    expect(newTurn.changedFiles).toEqual({
+      files: ["src/auth.ts", "tests/auth.test.ts"],
+      totalFiles: 2,
+      editCount: 2,
+      shellCount: 1,
+    });
+    expect(newTurn.toolCallCount).toBe(3);
+    expect(newTurn.prUrl).toBe("https://git.team.local/org/repo/pulls/77");
+    expect(newTurn.stopKind).toBe("asks_user");
+    expect(newTurn.asksUser).toBe(true);
+    expect(newTurn.nudgeKind).toBe("go-ahead");
+
+    const legacyTurn = queried.recentTurns.find((t) => t.turnId === "t_legacy")!;
+    expect(legacyTurn.promptPreview).toBe("Legacy turn prompt");
+    expect(legacyTurn.stopKind).toBe("completed");
+    expect(legacyTurn.asksUser).toBe(false);
+
+    ledger.close();
+  });
+
+  it("isolates read receipts per (readerKey, agentId), records workspace handoffs, and deduplicates daily budget alerts", () => {
+    const ledger = new UsageLedger({ dataDir });
+    const nowMs = Date.parse("2026-11-28T10:00:00.000Z");
+
+    // Bob marks ag_1 read; Alice's receipt must remain absent (0% crosstalk)
+    const bobReceipt = ledger.markReadReceipt({
+      readerKey: "member:bob",
+      agentId: "ag_1",
+      workspaceId: "ws_1",
+      action: "read",
+      completionAt: "2026-11-28T09:50:00.000Z",
+      nowMs,
+    });
+    expect(bobReceipt.readAt).toBe("2026-11-28T10:00:00.000Z");
+    expect(ledger.getReadReceiptsForReader("member:alice").get("ag_1")).toBeUndefined();
+    expect(ledger.getReadReceiptsForReader("member:bob").get("ag_1")?.readAt).toBe(
+      "2026-11-28T10:00:00.000Z",
+    );
+
+    // Alice snoozes ag_1 for 1h and acknowledges a loop issue key
+    const snoozeRes = ledger.markReadReceipt({
+      readerKey: "member:alice",
+      agentId: "ag_1",
+      workspaceId: "ws_1",
+      action: "snooze_1h",
+      nowMs,
+    });
+    expect(snoozeRes.snoozeUntil).toBe("2026-11-28T11:00:00.000Z");
+
+    const ackRes = ledger.markReadReceipt({
+      readerKey: "member:alice",
+      agentId: "ag_1",
+      workspaceId: "ws_1",
+      action: "ack",
+      ackIssueKey: "loop:contract:edit",
+      nowMs: nowMs + 1000,
+    });
+    expect(ackRes.acknowledgedIssueKey).toBe("loop:contract:edit");
+    expect(
+      ledger.getReadReceiptsForReader("member:bob").get("ag_1")?.acknowledgedIssueKey,
+    ).toBeNull();
+
+    // Workspace handoff persistence
+    ledger.recordWorkspaceHandoff({
+      workspaceId: "ws_1",
+      previousOwner: { id: "alice", name: "Alice" },
+      currentOwner: { id: "bob", name: "Bob" },
+      assignedAt: "2026-11-28T10:05:00.000Z",
+    });
+    const handoffs = ledger.listWorkspaceHandoffs(["ws_1"]);
+    expect(handoffs.get("ws_1")).toEqual({
+      workspaceId: "ws_1",
+      previousOwnerId: "alice",
+      previousOwnerName: "Alice",
+      currentOwnerId: "bob",
+      currentOwnerName: "Bob",
+      assignedAt: "2026-11-28T10:05:00.000Z",
+    });
+
+    // Daily budget alert deduplication: first claim succeeds, duplicate on same day fails, next day succeeds
+    expect(
+      ledger.claimBudgetAlertOnce({
+        date: "2026-11-28",
+        scopeKind: "member",
+        scopeId: "alice",
+        level: "limit_100",
+        spentUsd: 20.5,
+        limitUsd: 20,
+        triggeredAt: "2026-11-28T10:10:00.000Z",
+      }),
+    ).toBe(true);
+    expect(
+      ledger.claimBudgetAlertOnce({
+        date: "2026-11-28",
+        scopeKind: "member",
+        scopeId: "alice",
+        level: "limit_100",
+        spentUsd: 22.0,
+        limitUsd: 20,
+        triggeredAt: "2026-11-28T10:20:00.000Z",
+      }),
+    ).toBe(false);
+    expect(
+      ledger.claimBudgetAlertOnce({
+        date: "2026-11-29",
+        scopeKind: "member",
+        scopeId: "alice",
+        level: "limit_100",
+        spentUsd: 20.1,
+        limitUsd: 20,
+        triggeredAt: "2026-11-29T09:00:00.000Z",
+      }),
+    ).toBe(true);
 
     ledger.close();
   });

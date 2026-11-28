@@ -12,7 +12,15 @@ import {
   teamCollabUsageQueryRpc,
   type TeamCollabSettings,
   type TeamCollabSidebarSnapshotOutput,
+  type TeamCollabTriageSnapshotOutput,
+  type TeamCollabUsageQueryOutput,
 } from "../shared/contracts.js";
+import {
+  fetchFederatedTriageSnapshot,
+  fetchFederatedUsageLedger,
+  formatFederatedUsageExport,
+  isUnsupportedRpcError,
+} from "../client/federated-observability.js";
 import {
   getTeamCollabHostEntry,
   getTeamCollabHosts,
@@ -23,8 +31,11 @@ import {
 } from "../client/host-registry.js";
 import { createWorkspaceHistory } from "../client/sidebar-history.js";
 import {
+  DEVICE_READER_ID_STORAGE_KEY,
+  getDeviceReaderId,
   getSidebarPreferences,
   readLocalHostIds,
+  resetDeviceReaderIdForTests,
   resetSidebarPreferencesForTests,
   SIDEBAR_PREFS_STORAGE_KEY,
   toggleCollapsedGroup,
@@ -660,5 +671,534 @@ describe("server workspace pagination across >200 daemon entries", () => {
     if (typeof cleanup === "function") {
       await cleanup();
     }
+  });
+});
+
+describe("federated cross-host observability aggregation & mixed-version fallback", () => {
+  const originalLocalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+
+  beforeEach(() => {
+    resetTeamCollabHostRegistry();
+    resetDeviceReaderIdForTests();
+  });
+
+  afterEach(() => {
+    resetTeamCollabHostRegistry();
+    resetDeviceReaderIdForTests();
+    if (originalLocalStorage) {
+      Object.defineProperty(globalThis, "localStorage", originalLocalStorage);
+    } else {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  });
+
+  it("persists a stable device reader ID on web localStorage and reuses it across calls", () => {
+    const { store, storage } = createFakeLocalStorage();
+    Object.defineProperty(globalThis, "localStorage", {
+      value: storage,
+      configurable: true,
+    });
+
+    const firstId = getDeviceReaderId();
+    expect(firstId.startsWith("dev_")).toBe(true);
+    expect(store.get(DEVICE_READER_ID_STORAGE_KEY)).toBe(firstId);
+    expect(getDeviceReaderId()).toBe(firstId);
+
+    resetDeviceReaderIdForTests();
+    expect(getDeviceReaderId()).toBe(firstId);
+  });
+
+  it("merges federated triage snapshots across hosts, supports single-host filter, and degrades legacy nodes to basic mode", async () => {
+    expect(
+      isUnsupportedRpcError(new Error("Unknown plugin RPC: team_collab.triage.snapshot.request")),
+    ).toBe(true);
+    expect(isUnsupportedRpcError(new Error("Connection reset by peer"))).toBe(false);
+
+    const upgradedSnap: TeamCollabTriageSnapshotOutput = {
+      hostId: "srv_local",
+      revision: "rev_10",
+      unchanged: false,
+      generatedAt: "2026-11-28T10:00:00.000Z",
+      readerKey: "member:alice",
+      monitorActive: true,
+      items: [
+        {
+          agentId: "ag_local_perm",
+          workspaceId: "ws_1",
+          parentAgentId: null,
+          isSubagent: false,
+          activeChildCount: 0,
+          title: "Run tests",
+          provider: "claude",
+          model: "claude-sonnet-4",
+          branch: "feat/hub",
+          status: "running",
+          owner: {
+            id: "alice",
+            name: "Alice",
+            email: "alice@team.local",
+            kind: "member",
+            assignedAt: "2026-11-28T09:00:00.000Z",
+          },
+          stage: "permission",
+          priority: 10,
+          attentionReason: "permission",
+          requiresAttention: true,
+          stopKind: null,
+          asksUser: false,
+          nudgeKind: null,
+          nudgeQuote: null,
+          quotaResetAt: null,
+          liveIssue: null,
+          todoProgress: null,
+          pendingPermissions: [
+            {
+              requestId: "perm_1",
+              kind: "tool",
+              name: "Bash",
+              title: "Run vitest",
+              description: null,
+              command: "npx vitest run",
+              filePath: null,
+              canApproveInPlace: true,
+              actions: [
+                { id: "allow", label: "Allow", behavior: "allow", isPersistent: false },
+                { id: "deny", label: "Deny", behavior: "deny", isPersistent: false },
+              ],
+            },
+          ],
+          promptPreview: "Run the unit tests",
+          resultSummary: null,
+          changedFiles: null,
+          toolCallCount: 2,
+          prUrl: null,
+          cacheWarmth: null,
+          lastActivityAt: "2026-11-28T10:00:00.000Z",
+          lastTurnEndedAt: null,
+          lastUserMessageAt: "2026-11-28T09:59:00.000Z",
+          activeTurnId: "turn_1",
+          isRead: false,
+          isSnoozed: false,
+          snoozeUntil: null,
+          acknowledgedIssueKey: null,
+        },
+      ],
+      handoffs: [],
+      cacheWarmth: [],
+      budgetStatuses: [],
+      counts: {
+        permission: 1,
+        question: 0,
+        error: 0,
+        liveIssue: 0,
+        unread: 0,
+        running: 0,
+        delegatedRunning: 0,
+        totalActionable: 1,
+      },
+    };
+
+    const regLocal = registerTeamCollabHost({
+      hostId: "srv_local",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_local"),
+      fetchTriageSnapshot: async (input) => {
+        if (input?.sinceRevision === "rev_10") {
+          return {
+            ...upgradedSnap,
+            unchanged: true,
+            items: [],
+            counts: {
+              permission: 0,
+              question: 0,
+              error: 0,
+              liveIssue: 0,
+              unread: 0,
+              running: 0,
+              delegatedRunning: 0,
+              totalActionable: 0,
+            },
+          };
+        }
+        return upgradedSnap;
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const regLegacy = registerTeamCollabHost({
+      hostId: "srv_legacy_gpu",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_legacy_gpu"),
+      fetchTriageSnapshot: async () => {
+        throw new Error("Unknown plugin RPC: team_collab.triage.snapshot.request");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const hosts = getTeamCollabHosts();
+    const hostLabels = new Map([
+      ["srv_local", "Mac Studio"],
+      ["srv_legacy_gpu", "Linux GPU"],
+    ]);
+
+    const res = await fetchFederatedTriageSnapshot({
+      hosts,
+      hostLabels,
+      memberId: "alice",
+      clientResolver: (hostId) => {
+        if (hostId !== "srv_legacy_gpu") return null;
+        return {
+          agents: {
+            list: async () => ({
+              entries: [
+                {
+                  agent: {
+                    id: "ag_legacy_err",
+                    workspaceId: "ws_gpu_1",
+                    title: "Legacy training job",
+                    provider: "codex",
+                    status: "error",
+                    attentionReason: "error",
+                    requiresAttention: true,
+                    lastActivityAt: "2026-11-28T09:50:00.000Z",
+                  },
+                },
+              ],
+            }),
+          },
+          workspaces: {
+            list: async () => ({
+              entries: [{ id: "ws_gpu_1", branch: "train/v2", metadata: {} }],
+            }),
+          },
+        };
+      },
+    });
+
+    expect(res.items).toHaveLength(2);
+    expect(res.items[0].hostId).toBe("srv_local");
+    expect(res.items[0].basicMode).toBe(false);
+    expect(res.items[1].hostId).toBe("srv_legacy_gpu");
+    expect(res.items[1].basicMode).toBe(true);
+    expect(res.items[1].stage).toBe("error");
+    expect(res.counts.permission).toBe(1);
+    expect(res.counts.error).toBe(1);
+    expect(res.counts.totalActionable).toBe(2);
+    expect(res.degradedHosts).toHaveLength(1);
+    expect(res.degradedHosts[0]).toMatchObject({
+      hostId: "srv_legacy_gpu",
+      hostLabel: "Linux GPU",
+      mode: "basic",
+    });
+
+    // Reusing previousByHost with unchanged revision preserves items
+    const cachedRes = await fetchFederatedTriageSnapshot({
+      hosts,
+      hostLabels,
+      selectedHostId: "srv_local",
+      memberId: "alice",
+      previousByHost: res.snapshotsByHost,
+    });
+    expect(cachedRes.items).toHaveLength(1);
+    expect(cachedRes.items[0].agentId).toBe("ag_local_perm");
+    expect(cachedRes.degradedHosts).toHaveLength(0);
+
+    regLocal.dispose();
+    regLegacy.dispose();
+  });
+
+  it("merges federated usage ledgers across multiple hosts and reports offline hosts without throwing", async () => {
+    const ledgerA: TeamCollabUsageQueryOutput = {
+      totals: {
+        turns: 3,
+        completedTurns: 2,
+        failedTurns: 1,
+        inputTokens: 1000,
+        cachedInputTokens: 400,
+        outputTokens: 300,
+        totalCostUsd: 1.25,
+        durationMs: 12000,
+        commitCount: 2,
+      },
+      byMember: [
+        {
+          ownerId: "alice",
+          ownerName: "Alice",
+          ownerEmail: "alice@team.local",
+          kind: "member",
+          turns: 3,
+          completedTurns: 2,
+          failedTurns: 1,
+          inputTokens: 1000,
+          cachedInputTokens: 400,
+          outputTokens: 300,
+          totalCostUsd: 1.25,
+          durationMs: 12000,
+          commitCount: 2,
+          models: [
+            {
+              provider: "claude",
+              model: "sonnet-4",
+              turns: 3,
+              inputTokens: 1000,
+              cachedInputTokens: 400,
+              outputTokens: 300,
+              totalCostUsd: 1.25,
+            },
+          ],
+        },
+      ],
+      dailySeries: [
+        {
+          date: "2026-11-28",
+          ownerId: "alice",
+          ownerName: "Alice",
+          kind: "member",
+          turns: 3,
+          completedTurns: 2,
+          failedTurns: 1,
+          inputTokens: 1000,
+          cachedInputTokens: 400,
+          outputTokens: 300,
+          totalCostUsd: 1.25,
+          durationMs: 12000,
+        },
+      ],
+      recentTurns: [
+        {
+          turnId: "t_a1",
+          timestamp: "2026-11-28T09:00:00.000Z",
+          ownerId: "alice",
+          ownerName: "Alice",
+          workspaceId: "ws_a",
+          branch: "main",
+          agentId: "ag_a",
+          provider: "claude",
+          model: "sonnet-4",
+          durationMs: 4000,
+          inputTokens: 400,
+          cachedInputTokens: 100,
+          outputTokens: 100,
+          costUsd: 0.5,
+          outcome: "completed",
+          promptPreview: "Fix login",
+          resultSummary: "Fixed login race condition",
+        },
+      ],
+    };
+
+    const ledgerB: TeamCollabUsageQueryOutput = {
+      totals: {
+        turns: 2,
+        completedTurns: 2,
+        failedTurns: 0,
+        inputTokens: 500,
+        cachedInputTokens: 200,
+        outputTokens: 150,
+        totalCostUsd: 0.75,
+        durationMs: 8000,
+        commitCount: 1,
+      },
+      byMember: [
+        {
+          ownerId: "alice",
+          ownerName: "Alice",
+          ownerEmail: "alice@team.local",
+          kind: "member",
+          turns: 2,
+          completedTurns: 2,
+          failedTurns: 0,
+          inputTokens: 500,
+          cachedInputTokens: 200,
+          outputTokens: 150,
+          totalCostUsd: 0.75,
+          durationMs: 8000,
+          commitCount: 1,
+          models: [
+            {
+              provider: "claude",
+              model: "sonnet-4",
+              turns: 2,
+              inputTokens: 500,
+              cachedInputTokens: 200,
+              outputTokens: 150,
+              totalCostUsd: 0.75,
+            },
+          ],
+        },
+      ],
+      dailySeries: [
+        {
+          date: "2026-11-28",
+          ownerId: "alice",
+          ownerName: "Alice",
+          kind: "member",
+          turns: 2,
+          completedTurns: 2,
+          failedTurns: 0,
+          inputTokens: 500,
+          cachedInputTokens: 200,
+          outputTokens: 150,
+          totalCostUsd: 0.75,
+          durationMs: 8000,
+        },
+      ],
+      recentTurns: [
+        {
+          turnId: "t_b1",
+          timestamp: "2026-11-28T10:30:00.000Z",
+          ownerId: "alice",
+          ownerName: "Alice",
+          workspaceId: "ws_b",
+          branch: "feat/gpu",
+          agentId: "ag_b",
+          provider: "claude",
+          model: "sonnet-4",
+          durationMs: 3000,
+          inputTokens: 250,
+          cachedInputTokens: 100,
+          outputTokens: 75,
+          costUsd: 0.35,
+          outcome: "completed",
+          promptPreview: "Optimize kernel",
+          resultSummary: "Reduced memory footprint",
+        },
+      ],
+    };
+
+    const regA = registerTeamCollabHost({
+      hostId: "srv_a",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_a"),
+      fetchUsageLedger: async () => ledgerA,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+    const regB = registerTeamCollabHost({
+      hostId: "srv_b",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_b"),
+      fetchUsageLedger: async () => ledgerB,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+    const regOffline = registerTeamCollabHost({
+      hostId: "srv_offline",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_offline"),
+      fetchUsageLedger: async () => {
+        throw new Error("Host offline");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const merged = await fetchFederatedUsageLedger({
+      hosts: getTeamCollabHosts(),
+      hostLabels: new Map([
+        ["srv_a", "Node A"],
+        ["srv_b", "Node B"],
+        ["srv_offline", "Node Offline"],
+      ]),
+    });
+
+    expect(merged.totals.turns).toBe(5);
+    expect(merged.totals.totalCostUsd).toBe(2);
+    expect(merged.totals.commitCount).toBe(3);
+    expect(merged.byMember).toHaveLength(1);
+    expect(merged.byMember[0].models).toHaveLength(1);
+    expect(merged.byMember[0].models[0].turns).toBe(5);
+    expect(merged.recentTurns.map((t) => `${t.hostId}:${t.turnId}`)).toEqual([
+      "srv_b:t_b1",
+      "srv_a:t_a1",
+    ]);
+    expect(merged.degradedHosts).toHaveLength(1);
+    expect(merged.degradedHosts[0].mode).toBe("offline");
+
+    regA.dispose();
+    regB.dispose();
+    regOffline.dispose();
+  });
+
+  it("neutralizes spreadsheet formula triggers (=, +, -, @) in federated CSV exports", () => {
+    const exported = formatFederatedUsageExport(
+      {
+        totals: {
+          turns: 1,
+          completedTurns: 1,
+          failedTurns: 0,
+          inputTokens: 100,
+          cachedInputTokens: 0,
+          outputTokens: 50,
+          totalCostUsd: 0.05,
+          durationMs: 1200,
+          commitCount: 0,
+        },
+        byMember: [],
+        dailySeries: [],
+        recentTurns: [
+          {
+            hostId: "srv_a",
+            hostLabel: "Node A",
+            turnId: "t_csv",
+            timestamp: "2026-11-28T10:00:00.000Z",
+            ownerId: "@evil",
+            ownerName: "+cmd",
+            workspaceId: "ws_1",
+            branch: "-branch",
+            agentId: "ag_1",
+            provider: "claude",
+            model: "sonnet-4",
+            durationMs: 1200,
+            inputTokens: 100,
+            cachedInputTokens: 0,
+            outputTokens: 50,
+            costUsd: 0.05,
+            outcome: "completed",
+            promptPreview: "=SUM(A1)",
+            resultSummary: "+cmd,arg",
+          },
+        ],
+        budgetStatuses: [],
+        hostStatuses: [],
+        degradedHosts: [],
+      },
+      "csv",
+    );
+
+    expect(exported.rowCount).toBe(1);
+    const dataLine = exported.content.split("\n")[1];
+    expect(dataLine).toContain("'@evil");
+    expect(dataLine).toContain("'+cmd");
+    expect(dataLine).toContain("'-branch");
+    expect(dataLine).toContain("'=SUM(A1)");
+    expect(dataLine).toContain('"\'+cmd,arg"');
   });
 });

@@ -7,11 +7,13 @@ import {
   WorkspaceBlockReasonSchema,
   WorkspaceGuardStateSchema,
   WorkspaceUsageBriefSchema,
+  type BudgetStatusEntry,
   type MemberTodayBrief,
   type TeamMemberProfile,
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
 import {
+  computeMemberTriageCounts,
   computeQuickFilterCounts,
   computeSecondaryAlertCount,
   groupSidebarItems,
@@ -20,6 +22,7 @@ import {
   matchesSidebarSearch,
   parseWorkspaceKey,
   requiresTeammateRunningConfirmation,
+  resolveWorkspaceTopUrgencyBadge,
   sortSidebarItems,
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
@@ -61,6 +64,7 @@ function makeItem(
     owner: overrides.owner !== undefined ? overrides.owner : null,
     guard: overrides.guard ?? null,
     usage: overrides.usage ?? null,
+    triage: overrides.triage ?? null,
     agentStatus: overrides.agentStatus ?? "idle",
     runningAgentCount: overrides.runningAgentCount ?? 0,
     agentLabel: overrides.agentLabel ?? null,
@@ -499,5 +503,185 @@ describe("sidebar contracts & pure domain model", () => {
         action: "release",
       }),
     ).toBe(true);
+  });
+
+  it("prioritizes workspace row urgency badges strictly as permission > question > stop_error > live_issue > unread > cache_warmth", () => {
+    const warmCache = {
+      agentId: "ag_1",
+      provider: "claude",
+      ttlMs: 300_000,
+      touchedAt: "2026-11-28T10:00:00.000Z",
+      expiresAt: "2026-11-28T10:05:00.000Z",
+      state: "warm" as const,
+      compacted: false,
+      estimated: false,
+    };
+
+    expect(
+      resolveWorkspaceTopUrgencyBadge({
+        permissionCount: 1,
+        questionCount: 1,
+        errorCount: 1,
+        liveIssueCount: 1,
+        unreadCount: 1,
+        cacheWarmth: warmCache,
+      })?.kind,
+    ).toBe("permission");
+
+    expect(
+      resolveWorkspaceTopUrgencyBadge({
+        permissionCount: 0,
+        questionCount: 1,
+        errorCount: 1,
+        liveIssueCount: 1,
+        unreadCount: 1,
+        cacheWarmth: warmCache,
+      })?.kind,
+    ).toBe("question");
+
+    expect(
+      resolveWorkspaceTopUrgencyBadge({
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 1,
+        stopKind: "quota",
+        liveIssueCount: 1,
+        unreadCount: 1,
+        cacheWarmth: warmCache,
+      }),
+    ).toMatchObject({ kind: "stop_error", stopKind: "quota", tone: "danger" });
+
+    expect(
+      resolveWorkspaceTopUrgencyBadge({
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 1,
+        liveIssueKind: "looping",
+        unreadCount: 1,
+        cacheWarmth: warmCache,
+      }),
+    ).toMatchObject({ kind: "live_issue", liveIssueKind: "looping", tone: "danger" });
+
+    expect(
+      resolveWorkspaceTopUrgencyBadge({
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        unreadCount: 2,
+        cacheWarmth: warmCache,
+      }),
+    ).toMatchObject({ kind: "unread", count: 2, tone: "accent" });
+
+    expect(
+      resolveWorkspaceTopUrgencyBadge({
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        unreadCount: 0,
+        cacheWarmth: warmCache,
+      }),
+    ).toMatchObject({ kind: "cache_warmth" });
+  });
+
+  it("computes perspective triage counts and propagates worst daily budget level onto member group headers", () => {
+    const aliceWs = makeItem({
+      hostId: "srv_local",
+      workspaceId: "ws_alice_unread",
+      owner: makeMemberOwner("alice", "Alice"),
+      triage: {
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        unreadCount: 1,
+        delegatedRunningCount: 0,
+        totalActionableCount: 1,
+        topUrgencyBadge: { kind: "unread", tone: "accent", count: 1 },
+        cacheWarmth: null,
+        handoff: null,
+        budgetStatus: null,
+      },
+    });
+    const bobWs = makeItem({
+      hostId: "srv_gpu",
+      workspaceId: "ws_bob_perm",
+      owner: makeMemberOwner("bob", "Bob"),
+      triage: {
+        permissionCount: 1,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        unreadCount: 0,
+        delegatedRunningCount: 0,
+        totalActionableCount: 1,
+        topUrgencyBadge: { kind: "permission", tone: "warning", count: 1 },
+        cacheWarmth: null,
+        handoff: null,
+        budgetStatus: null,
+      },
+    });
+
+    expect(matchesQuickFilter(aliceWs, "attention", "alice")).toBe(true);
+    expect(computeMemberTriageCounts([aliceWs, bobWs], "", "alice")).toEqual({
+      actionableMine: 1,
+      unreadMine: 1,
+      actionableAll: 2,
+      unreadAll: 1,
+    });
+
+    const memberBudgetByHost = new Map<string, Map<string, BudgetStatusEntry>>([
+      [
+        "srv_local",
+        new Map<string, BudgetStatusEntry>([
+          [
+            "alice",
+            {
+              scopeKind: "member",
+              scopeId: "alice",
+              date: "2026-11-28",
+              spentUsd: 16.5,
+              limitUsd: 20,
+              ratio: 0.825,
+              level: "warn_80",
+            },
+          ],
+        ]),
+      ],
+      [
+        "srv_gpu",
+        new Map<string, BudgetStatusEntry>([
+          [
+            "bob",
+            {
+              scopeKind: "member",
+              scopeId: "bob",
+              date: "2026-11-28",
+              spentUsd: 21.0,
+              limitUsd: 20,
+              ratio: 1.05,
+              level: "limit_100",
+            },
+          ],
+        ]),
+      ],
+    ]);
+
+    const sections = groupSidebarItems({
+      items: [aliceWs, bobWs],
+      groupBy: "owner",
+      sortBy: "recent",
+      actingMemberId: "alice",
+      memberBudgetByHost,
+    });
+
+    const aliceSec = sections.find((s) => s.ownerId === "alice")!;
+    const bobSec = sections.find((s) => s.ownerId === "bob")!;
+    expect(aliceSec.budgetStatus?.level).toBe("warn_80");
+    expect(aliceSec.unreadCount).toBe(1);
+    expect(bobSec.budgetStatus?.level).toBe("limit_100");
+    expect(bobSec.actionableCount).toBe(1);
   });
 });

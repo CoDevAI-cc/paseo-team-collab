@@ -1,5 +1,13 @@
-import React, { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  type NativeSyntheticEvent,
+  type TextInputKeyPressEventData,
+} from "react-native";
 import {
   useRpc,
   useSettings,
@@ -19,14 +27,19 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import {
+  DEFAULT_CLIENT_NOTIFICATION_FILTER,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   MEMBER_ID_PATTERN,
   SYSTEM_BOT_MEMBER_ID,
   teamCollabMemberRemoveRpc,
   teamCollabMemberUpsertRpc,
+  teamCollabNotificationFilterGetRpc,
+  teamCollabNotificationFilterSetRpc,
   teamCollabRosterStatusRpc,
   teamCollabSettings,
   teamCollabSyncHostAccountsRpc,
+  type ClientNotificationFilter,
+  type ClientNotificationFilterEvents,
   type DetectedServerHint,
   type DiscoveredHostAccount,
   type GitProviderKind,
@@ -37,6 +50,7 @@ import {
   type TeamCollabPolicies,
   type TeamCollabSettings,
 } from "../shared/contracts.js";
+import { useTeamCollabHosts } from "./host-registry.js";
 import { messages } from "./messages.js";
 import {
   ActionButton,
@@ -480,13 +494,29 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   const syncHostAccounts = useRpc(teamCollabSyncHostAccountsRpc);
   const upsertMember = useRpc(teamCollabMemberUpsertRpc);
   const removeMember = useRpc(teamCollabMemberRemoveRpc);
+  const getNotificationFilter = useRpc(teamCollabNotificationFilterGetRpc);
+  const setNotificationFilter = useRpc(teamCollabNotificationFilterSetRpc);
+  const connectedHosts = useTeamCollabHosts();
 
   const [defaultMemberId, setDefaultMemberId] = useDefaultMemberId();
   const [sidebarPrefs, updateSidebarPrefs] = useSidebarPreferences();
   const rosterRefreshVersion = useRosterRefreshVersion();
 
+  const [notifyFilterLoading, setNotifyFilterLoading] = useState(true);
+  const [notifyFilterLoadError, setNotifyFilterLoadError] = useState<string | null>(null);
+  const [notifyFilterRefreshVersion, setNotifyFilterRefreshVersion] = useState(0);
+  const [notifyFilterSupported, setNotifyFilterSupported] = useState(false);
+  const [notifyFilter, setNotifyFilter] = useState<ClientNotificationFilter>(
+    DEFAULT_CLIENT_NOTIFICATION_FILTER,
+  );
+  const [rememberedNotifyOwnerIds, setRememberedNotifyOwnerIds] = useState<string[]>([]);
+  const [savingNotifyFilter, setSavingNotifyFilter] = useState(false);
+  const [syncingNotifyHosts, setSyncingNotifyHosts] = useState(false);
+
   const [members, setMembers] = useState<RosterMemberStatus[]>([]);
   const [discoveredAccounts, setDiscoveredAccounts] = useState<DiscoveredHostAccount[]>([]);
+  const [unboundPanelOpen, setUnboundPanelOpen] = useState(false);
+  const [selectedBindMemberId, setSelectedBindMemberId] = useState<string | null>(null);
   const [discoveredSshKeys, setDiscoveredSshKeys] = useState<string[]>([]);
   const [detectedServerHint, setDetectedServerHint] = useState<DetectedServerHint | null>(null);
   const [syncingHostKey, setSyncingHostKey] = useState<OptionalSyncKey>(null);
@@ -495,7 +525,14 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     blockUnclaimedGitCommitPush: DEFAULT_TEAM_COLLAB_SETTINGS.blockUnclaimedGitCommitPush,
     allowSharedLocalCheckoutCommit: DEFAULT_TEAM_COLLAB_SETTINGS.allowSharedLocalCheckoutCommit,
     retentionDays: DEFAULT_TEAM_COLLAB_SETTINGS.retentionDays,
+    dailyMemberBudgetUsd: DEFAULT_TEAM_COLLAB_SETTINGS.dailyMemberBudgetUsd,
+    dailyWorkspaceBudgetUsd: DEFAULT_TEAM_COLLAB_SETTINGS.dailyWorkspaceBudgetUsd,
   });
+  const [memberBudgetDraft, setMemberBudgetDraft] = useState<string>("");
+  const [workspaceBudgetDraft, setWorkspaceBudgetDraft] = useState<string>("");
+  const [memberBudgetError, setMemberBudgetError] = useState<OptionalErrorText>(null);
+  const [workspaceBudgetError, setWorkspaceBudgetError] = useState<OptionalErrorText>(null);
+  const budgetImeComposingRef = useRef(false);
   const [loadingRoster, setLoadingRoster] = useState(true);
 
   const [modalOpen, setModalOpen] = useState(false);
@@ -530,6 +567,213 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     };
   }, [queryRoster, rosterRefreshVersion, t, toast]);
 
+  useEffect(() => {
+    let cancelled = false;
+    setNotifyFilterLoading(true);
+    setNotifyFilterLoadError(null);
+    void getNotificationFilter({})
+      .then((res) => {
+        if (cancelled) return;
+        setNotifyFilterSupported(res.supported);
+        setNotifyFilter(res.filter);
+        if (res.filter.ownerIds.length > 0) {
+          setRememberedNotifyOwnerIds(res.filter.ownerIds);
+        }
+        setNotifyFilterLoading(false);
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        setNotifyFilterLoadError(error instanceof Error ? error.message : String(error));
+        setNotifyFilterLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [getNotificationFilter, notifyFilterRefreshVersion]);
+
+  const notifyControlsDisabled = savingNotifyFilter || syncingNotifyHosts;
+
+  const saveNotificationFilter = useCallback(
+    async (nextFilter: ClientNotificationFilter) => {
+      if (!notifyFilterSupported || savingNotifyFilter || syncingNotifyHosts) {
+        return;
+      }
+      const previous = notifyFilter;
+      setNotifyFilter(nextFilter);
+      if (nextFilter.ownerIds.length > 0) {
+        setRememberedNotifyOwnerIds(nextFilter.ownerIds);
+      }
+      setSavingNotifyFilter(true);
+      try {
+        const res = await setNotificationFilter(nextFilter);
+        setNotifyFilterSupported(res.supported);
+        setNotifyFilter(res.filter);
+        if (res.filter.ownerIds.length > 0) {
+          setRememberedNotifyOwnerIds(res.filter.ownerIds);
+        }
+        toast.show(t("settings.toastNotifySaved"), { variant: "success" });
+      } catch (error) {
+        setNotifyFilter(previous);
+        const msg = error instanceof Error ? error.message : String(error);
+        toast.error(t("settings.toastSaveFailed", { error: msg }));
+      } finally {
+        setSavingNotifyFilter(false);
+      }
+    },
+    [
+      notifyFilter,
+      notifyFilterSupported,
+      savingNotifyFilter,
+      setNotificationFilter,
+      syncingNotifyHosts,
+      t,
+      toast,
+    ],
+  );
+
+  const handleNotifyModeChange = useCallback(
+    (nextMode: "all" | "selected") => {
+      if (nextMode === notifyFilter.mode) {
+        return;
+      }
+      if (nextMode === "all") {
+        if (notifyFilter.ownerIds.length > 0) {
+          setRememberedNotifyOwnerIds(notifyFilter.ownerIds);
+        }
+        void saveNotificationFilter({
+          ...notifyFilter,
+          mode: "all",
+        });
+        return;
+      }
+
+      let nextOwnerIds = notifyFilter.ownerIds;
+      if (
+        nextOwnerIds.length === 0 &&
+        !notifyFilter.includeUnclaimed &&
+        !notifyFilter.includeSystemBot
+      ) {
+        if (rememberedNotifyOwnerIds.length > 0) {
+          nextOwnerIds = rememberedNotifyOwnerIds;
+        } else if (defaultMemberId) {
+          nextOwnerIds = [defaultMemberId];
+        }
+      }
+      void saveNotificationFilter({
+        ...notifyFilter,
+        mode: "selected",
+        ownerIds: nextOwnerIds,
+      });
+    },
+    [defaultMemberId, notifyFilter, rememberedNotifyOwnerIds, saveNotificationFilter],
+  );
+
+  const handleToggleNotifyOwner = useCallback(
+    (memberId: string) => {
+      const currentSet = new Set(notifyFilter.ownerIds);
+      if (currentSet.has(memberId)) {
+        currentSet.delete(memberId);
+      } else {
+        currentSet.add(memberId);
+      }
+      void saveNotificationFilter({
+        ...notifyFilter,
+        mode: "selected",
+        ownerIds: Array.from(currentSet).sort(),
+      });
+    },
+    [notifyFilter, saveNotificationFilter],
+  );
+
+  const handleToggleNotifyEvent = useCallback(
+    (key: keyof ClientNotificationFilterEvents, enabled: boolean) => {
+      void saveNotificationFilter({
+        ...notifyFilter,
+        events: {
+          ...notifyFilter.events,
+          [key]: enabled,
+        },
+      });
+    },
+    [notifyFilter, saveNotificationFilter],
+  );
+
+  const syncableHosts = useMemo(
+    () => connectedHosts.filter((host) => Boolean(host.hostId && host.setNotificationFilter)),
+    [connectedHosts],
+  );
+
+  const handleSyncNotificationFilterAllHosts = useCallback(async () => {
+    if (syncingNotifyHosts || syncableHosts.length <= 1) {
+      return;
+    }
+    setSyncingNotifyHosts(true);
+    try {
+      const results = await Promise.allSettled(
+        syncableHosts.map((host) => host.setNotificationFilter!(notifyFilter)),
+      );
+      let succeeded = 0;
+      for (const item of results) {
+        if (item.status === "fulfilled" && item.value.supported) {
+          succeeded += 1;
+        }
+      }
+      if (succeeded === syncableHosts.length) {
+        toast.show(t("settings.toastNotifySyncedAll", { count: succeeded }), {
+          variant: "success",
+        });
+      } else {
+        toast.show(
+          t("settings.toastNotifySyncedPartial", {
+            succeeded,
+            total: syncableHosts.length,
+          }),
+          { variant: "info" },
+        );
+      }
+    } finally {
+      setSyncingNotifyHosts(false);
+    }
+  }, [notifyFilter, syncableHosts, syncingNotifyHosts, t, toast]);
+
+  const notifyModeOptions: readonly SegmentedOption<"all" | "selected">[] = useMemo(
+    () => [
+      { value: "all", label: t("settings.notifyModeAll") },
+      { value: "selected", label: t("settings.notifyModeSelected") },
+    ],
+    [t],
+  );
+
+  const notifyMemberChoices = useMemo(() => {
+    const byId = new Map<string, string>();
+    for (const member of members) {
+      if (member.enabled === false && !notifyFilter.ownerIds.includes(member.id)) {
+        continue;
+      }
+      byId.set(member.id, `${member.name} (@${member.id})`);
+    }
+    for (const selectedId of notifyFilter.ownerIds) {
+      if (!byId.has(selectedId)) {
+        byId.set(selectedId, `@${selectedId}`);
+      }
+    }
+    return Array.from(byId.entries()).map(([id, label]) => ({ id, label }));
+  }, [members, notifyFilter.ownerIds]);
+
+  const showQuickOnlyMeAction = Boolean(
+    defaultMemberId &&
+    (notifyFilter.ownerIds.length !== 1 ||
+      notifyFilter.ownerIds[0] !== defaultMemberId ||
+      notifyFilter.includeUnclaimed ||
+      notifyFilter.includeSystemBot),
+  );
+
+  const notifyFilterPaused =
+    notifyFilter.mode === "selected" &&
+    notifyFilter.ownerIds.length === 0 &&
+    !notifyFilter.includeUnclaimed &&
+    !notifyFilter.includeSystemBot;
+
   const effectivePolicies: TeamCollabPolicies = useMemo(() => {
     if (settings.status === "ready") {
       return {
@@ -537,10 +781,21 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         blockUnclaimedGitCommitPush: settings.values.blockUnclaimedGitCommitPush,
         allowSharedLocalCheckoutCommit: settings.values.allowSharedLocalCheckoutCommit,
         retentionDays: settings.values.retentionDays,
+        dailyMemberBudgetUsd: settings.values.dailyMemberBudgetUsd ?? 0,
+        dailyWorkspaceBudgetUsd: settings.values.dailyWorkspaceBudgetUsd ?? 0,
       };
     }
     return rpcPolicies;
   }, [rpcPolicies, settings]);
+
+  useEffect(() => {
+    const memberVal = effectivePolicies.dailyMemberBudgetUsd ?? 0;
+    const wsVal = effectivePolicies.dailyWorkspaceBudgetUsd ?? 0;
+    setMemberBudgetDraft(memberVal > 0 ? String(memberVal) : "");
+    setWorkspaceBudgetDraft(wsVal > 0 ? String(wsVal) : "");
+    setMemberBudgetError(null);
+    setWorkspaceBudgetError(null);
+  }, [effectivePolicies.dailyMemberBudgetUsd, effectivePolicies.dailyWorkspaceBudgetUsd]);
 
   const updatePolicy = useCallback(
     async (patch: Partial<Omit<TeamCollabSettings, "members">>) => {
@@ -560,6 +815,35 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
       }
     },
     [settings, t, toast],
+  );
+
+  const handleSaveBudgetField = useCallback(
+    (field: "dailyMemberBudgetUsd" | "dailyWorkspaceBudgetUsd", rawDraft: string) => {
+      const trimmed = rawDraft.trim();
+      const setErr =
+        field === "dailyMemberBudgetUsd" ? setMemberBudgetError : setWorkspaceBudgetError;
+
+      if (!trimmed) {
+        setErr(null);
+        if ((effectivePolicies[field] ?? 0) !== 0) {
+          void updatePolicy({ [field]: 0 });
+        }
+        return;
+      }
+
+      const parsed = Number(trimmed);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100000) {
+        setErr(t("settings.validationBudgetInvalid"));
+        return;
+      }
+
+      const normalized = Number(parsed.toFixed(2));
+      setErr(null);
+      if ((effectivePolicies[field] ?? 0) !== normalized) {
+        void updatePolicy({ [field]: normalized });
+      }
+    },
+    [effectivePolicies, t, updatePolicy],
   );
 
   const deviceSelectOptions = useMemo(() => {
@@ -648,22 +932,45 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     setModalOpen(true);
   }, []);
 
+  const unboundDiscoveredAccounts = useMemo(
+    () => discoveredAccounts.filter((acc) => !acc.alreadyInRoster),
+    [discoveredAccounts],
+  );
+
+  const effectiveBindMemberId = useMemo(() => {
+    if (selectedBindMemberId && members.some((m) => m.id === selectedBindMemberId)) {
+      return selectedBindMemberId;
+    }
+    if (defaultMemberId && members.some((m) => m.id === defaultMemberId)) {
+      return defaultMemberId;
+    }
+    return members[0]?.id ?? null;
+  }, [defaultMemberId, members, selectedBindMemberId]);
+
   const handleSyncAllHostAccounts = useCallback(async () => {
     if (syncingHostKey !== null) return;
     setSyncingHostKey("__all__");
     try {
       const res = await syncHostAccounts({
-        overwriteExistingCredentials: false,
+        overwriteExistingCredentials: true,
       });
       setMembers(res.members);
       setDiscoveredAccounts(res.discoveredAccounts);
+      const unboundCount = res.discoveredAccounts.filter((acc) => !acc.alreadyInRoster).length;
+      if (unboundCount > 0) {
+        setUnboundPanelOpen(true);
+      }
       if (!defaultMemberId && res.importedIds.length > 0) {
         setDefaultMemberId(res.importedIds[0]);
       }
       notifyRosterUpdated();
       if (res.importedIds.length > 0) {
-        toast.show(t("settings.toastHostSynced", { count: res.importedIds.length }), {
+        toast.show(t("settings.toastHostCredsSynced", { count: res.importedIds.length }), {
           variant: "success",
+        });
+      } else if (unboundCount > 0) {
+        toast.show(t("settings.toastHostUnboundFound", { count: unboundCount }), {
+          variant: "info",
         });
       } else {
         toast.show(t("settings.toastHostSyncUpToDate"), { variant: "info" });
@@ -675,6 +982,40 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
       setSyncingHostKey(null);
     }
   }, [defaultMemberId, setDefaultMemberId, syncHostAccounts, syncingHostKey, t, toast]);
+
+  const handleAttachHostAccountToMember = useCallback(
+    async (acc: DiscoveredHostAccount, targetMemberId: string) => {
+      if (syncingHostKey !== null) return;
+      const syncKey = `${acc.source}:${acc.loginName}`;
+      setSyncingHostKey(syncKey);
+      try {
+        const res = await syncHostAccounts({
+          loginNames: [syncKey],
+          targetMemberId,
+          overwriteExistingCredentials: true,
+        });
+        setMembers(res.members);
+        setDiscoveredAccounts(res.discoveredAccounts);
+        if (!defaultMemberId && targetMemberId) {
+          setDefaultMemberId(targetMemberId);
+        }
+        notifyRosterUpdated();
+        if (res.importedIds.includes(targetMemberId)) {
+          toast.show(t("settings.toastHostAccountBound", { id: targetMemberId }), {
+            variant: "success",
+          });
+        } else {
+          toast.show(t("settings.toastHostAccountNoSecrets"), { variant: "info" });
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        toast.error(t("settings.toastSaveFailed", { error: msg }));
+      } finally {
+        setSyncingHostKey(null);
+      }
+    },
+    [defaultMemberId, setDefaultMemberId, syncHostAccounts, syncingHostKey, t, toast],
+  );
 
   const handleSyncSingleHostAccount = useCallback(
     async (acc: DiscoveredHostAccount, overwriteExistingCredentials: boolean) => {
@@ -1100,6 +1441,242 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         </SettingsCard>
       </SettingsSection>
 
+      {/* 1a. Device Notification Filter Section */}
+      <SettingsSection title={t("settings.notifySection")} info={t("settings.notifyInfo")}>
+        <SettingsCard>
+          {(() => {
+            if (notifyFilterLoading) {
+              return <SettingsRow key="loading" label={t("settings.notifyLoading")} />;
+            }
+            if (notifyFilterLoadError) {
+              return (
+                <SettingsAction
+                  key="load-error"
+                  label={t("settings.notifyLoadFailed")}
+                  hint={t("settings.notifyLoadFailedHint")}
+                  actionLabel={t("settings.notifyRetryAction")}
+                  onPress={() => setNotifyFilterRefreshVersion((prev) => prev + 1)}
+                />
+              );
+            }
+            if (!notifyFilterSupported) {
+              return (
+                <SettingsRow
+                  key="unsupported"
+                  label={t("settings.notifyUnsupported")}
+                  hint={t("settings.notifyUnsupportedHint")}
+                />
+              );
+            }
+
+            const rows: React.ReactNode[] = [
+              <SettingsRow
+                key="mode"
+                label={t("settings.notifyModeLabel")}
+                hint={t("settings.notifyModeHint")}
+              >
+                <SegmentedTabs<"all" | "selected">
+                  options={notifyModeOptions}
+                  value={notifyFilter.mode}
+                  onChange={handleNotifyModeChange}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  disabled={notifyControlsDisabled}
+                />
+              </SettingsRow>,
+            ];
+
+            if (notifyFilter.mode === "selected") {
+              if (showQuickOnlyMeAction && defaultMemberId) {
+                rows.push(
+                  <SettingsAction
+                    key="quick-only-me"
+                    label={t("settings.notifyQuickOnlyMeLabel", { id: defaultMemberId })}
+                    hint={t("settings.notifyQuickOnlyMeHint")}
+                    actionLabel={t("settings.notifyQuickOnlyMeAction", { id: defaultMemberId })}
+                    disabled={notifyControlsDisabled}
+                    onPress={() =>
+                      void saveNotificationFilter({
+                        ...notifyFilter,
+                        mode: "selected",
+                        ownerIds: [defaultMemberId],
+                        includeUnclaimed: false,
+                        includeSystemBot: false,
+                      })
+                    }
+                  />,
+                );
+              }
+
+              rows.push(
+                <View key="members" style={styles.notifyMembersBlock}>
+                  <View style={styles.stepHeaderBlock}>
+                    <Text style={[styles.fieldLabel, { color: theme.colors.foreground }]}>
+                      {t("settings.notifyMembersLabel")}
+                    </Text>
+                    <Text style={[styles.fieldHint, { color: theme.colors.foregroundMuted }]}>
+                      {t("settings.notifyMembersHint")}
+                    </Text>
+                  </View>
+
+                  {notifyMemberChoices.length === 0 ? (
+                    <Text style={[styles.notifyEmptyText, { color: theme.colors.foregroundMuted }]}>
+                      {t("settings.notifyMembersEmpty")}
+                    </Text>
+                  ) : (
+                    <View style={styles.notifyChipsRow}>
+                      {notifyMemberChoices.map((choice) => {
+                        const selected = notifyFilter.ownerIds.includes(choice.id);
+                        return (
+                          <Pressable
+                            key={choice.id}
+                            accessibilityRole="button"
+                            accessibilityLabel={choice.label}
+                            accessibilityState={{ selected, disabled: notifyControlsDisabled }}
+                            disabled={notifyControlsDisabled}
+                            onPress={() => handleToggleNotifyOwner(choice.id)}
+                            style={({ pressed }) => [
+                              styles.quickFillChip,
+                              {
+                                minHeight: layout.compact ? 40 : 32,
+                                backgroundColor: selected
+                                  ? theme.colors.surface2
+                                  : theme.colors.surface0,
+                                borderColor: selected ? theme.colors.accent : theme.colors.border,
+                                opacity: notifyControlsDisabled ? 0.5 : 1,
+                              },
+                              !notifyControlsDisabled && pressed && { opacity: 0.78 },
+                            ]}
+                          >
+                            <Icon
+                              name={selected ? "Check" : "UserCheck"}
+                              size={12}
+                              color={selected ? theme.colors.accent : theme.colors.foregroundMuted}
+                            />
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                styles.quickFillChipText,
+                                {
+                                  color: selected
+                                    ? theme.colors.foreground
+                                    : theme.colors.foregroundMuted,
+                                },
+                              ]}
+                            >
+                              {choice.label}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  )}
+
+                  {notifyFilterPaused ? (
+                    <Text style={[styles.notifyPausedText, { color: theme.colors.statusWarning }]}>
+                      {t("settings.notifyPausedHint")}
+                    </Text>
+                  ) : null}
+                </View>,
+                <SettingsSwitch
+                  key="include-unclaimed"
+                  label={t("settings.notifyIncludeUnclaimedLabel")}
+                  hint={t("settings.notifyIncludeUnclaimedHint")}
+                  value={notifyFilter.includeUnclaimed}
+                  disabled={notifyControlsDisabled}
+                  onValueChange={(val) =>
+                    void saveNotificationFilter({
+                      ...notifyFilter,
+                      includeUnclaimed: val,
+                    })
+                  }
+                />,
+                <SettingsSwitch
+                  key="include-bot"
+                  label={t("settings.notifyIncludeBotLabel")}
+                  hint={t("settings.notifyIncludeBotHint")}
+                  value={notifyFilter.includeSystemBot}
+                  disabled={notifyControlsDisabled}
+                  onValueChange={(val) =>
+                    void saveNotificationFilter({
+                      ...notifyFilter,
+                      includeSystemBot: val,
+                    })
+                  }
+                />,
+              );
+            }
+
+            rows.push(
+              <SettingsSwitch
+                key="event-finished"
+                label={t("settings.notifyEventFinished")}
+                hint={t("settings.notifyEventFinishedHint")}
+                value={notifyFilter.events.agentFinished}
+                disabled={notifyControlsDisabled}
+                onValueChange={(val) => handleToggleNotifyEvent("agentFinished", val)}
+              />,
+              <SettingsSwitch
+                key="event-permission"
+                label={t("settings.notifyEventPermission")}
+                hint={t("settings.notifyEventPermissionHint")}
+                value={notifyFilter.events.agentPermission}
+                disabled={notifyControlsDisabled}
+                onValueChange={(val) => handleToggleNotifyEvent("agentPermission", val)}
+              />,
+              <SettingsSwitch
+                key="event-error"
+                label={t("settings.notifyEventError")}
+                hint={t("settings.notifyEventErrorHint")}
+                value={notifyFilter.events.agentError}
+                disabled={notifyControlsDisabled}
+                onValueChange={(val) => handleToggleNotifyEvent("agentError", val)}
+              />,
+              <SettingsSwitch
+                key="event-terminal"
+                label={t("settings.notifyEventTerminal")}
+                hint={t("settings.notifyEventTerminalHint")}
+                value={notifyFilter.events.terminal}
+                disabled={notifyControlsDisabled}
+                onValueChange={(val) => handleToggleNotifyEvent("terminal", val)}
+              />,
+              <SettingsSwitch
+                key="event-plugin"
+                label={t("settings.notifyEventPlugin")}
+                hint={t("settings.notifyEventPluginHint")}
+                value={notifyFilter.events.plugin}
+                disabled={notifyControlsDisabled}
+                onValueChange={(val) => handleToggleNotifyEvent("plugin", val)}
+              />,
+              <SettingsRow
+                key="native-reminder"
+                label={t("settings.notifyNativeReminder")}
+                hint={t("settings.notifyNativeReminderHint")}
+              />,
+            );
+
+            if (syncableHosts.length > 1) {
+              rows.push(
+                <SettingsAction
+                  key="sync-hosts"
+                  label={t("settings.notifySyncHostsLabel")}
+                  hint={t("settings.notifySyncHostsHint")}
+                  actionLabel={
+                    syncingNotifyHosts
+                      ? t("settings.notifySyncingHostsAction")
+                      : t("settings.notifySyncHostsAction")
+                  }
+                  disabled={notifyControlsDisabled}
+                  onPress={() => void handleSyncNotificationFilterAllHosts()}
+                />,
+              );
+            }
+
+            return rows;
+          })()}
+        </SettingsCard>
+      </SettingsSection>
+
       {/* 1b. Sidebar View Preferences Section */}
       <SettingsSection title={t("settings.sidebarSection")} info={t("settings.sidebarSectionInfo")}>
         <SettingsCard>
@@ -1139,96 +1716,257 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
       {/* 2. Team Roster & Masked Credentials Section */}
       <SettingsSection title={t("settings.rosterSection")} info={t("settings.rosterInfo")}>
         <SettingsCard>
-          <SettingsAction
-            label={t("settings.addMemberLabel")}
-            hint={t("settings.addMemberHint")}
-            actionLabel={t("settings.addMemberAction")}
-            onPress={handleOpenAddModal}
-          />
-          <SettingsAction
-            label={t("settings.syncHostLabel")}
-            hint={t("settings.syncHostHint")}
-            actionLabel={
-              syncingHostKey === "__all__"
-                ? t("settings.syncingHostAction")
-                : t("settings.syncHostAction")
-            }
-            disabled={syncingHostKey !== null}
-            onPress={() => void handleSyncAllHostAccounts()}
-          />
-
-          {discoveredAccounts.length > 0 ? (
-            <View
-              style={[
-                styles.discoveredContainer,
-                {
-                  borderTopColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                },
-              ]}
-            >
-              <Text
-                style={[styles.discoveredSectionHeading, { color: theme.colors.foregroundMuted }]}
-              >
-                {t("settings.discoveredHeading")}
-              </Text>
-              {discoveredAccounts.map((acc, idx) => {
-                const isBusy = syncingHostKey === `${acc.source}:${acc.loginName}`;
-                const canResyncCredentials =
-                  acc.alreadyInRoster &&
-                  (acc.source !== "git-global" || acc.hasToken || acc.hasSshKey);
-                let discoveredActionNode: React.ReactNode = null;
-                if (!acc.alreadyInRoster) {
-                  const importLabel = isBusy
+          {(() => {
+            const rosterRows: React.ReactNode[] = [
+              <SettingsAction
+                key="add-member"
+                label={t("settings.addMemberLabel")}
+                hint={t("settings.addMemberHint")}
+                actionLabel={t("settings.addMemberAction")}
+                onPress={handleOpenAddModal}
+              />,
+              <SettingsAction
+                key="sync-host"
+                label={t("settings.syncHostLabel")}
+                hint={t("settings.syncHostHint")}
+                actionLabel={
+                  syncingHostKey === "__all__"
                     ? t("settings.syncingHostAction")
-                    : t("settings.importAsMemberAction");
-                  discoveredActionNode = (
-                    <ActionButton
-                      label={importLabel}
-                      icon="UserCheck"
-                      variant="secondary"
-                      compactSize
-                      disabled={syncingHostKey !== null}
-                      theme={theme}
-                      compactLayout={layout.compact}
-                      onPress={() => void handleSyncSingleHostAccount(acc, false)}
-                    />
-                  );
-                } else if (canResyncCredentials) {
-                  const resyncLabel = isBusy
-                    ? t("settings.syncingHostAction")
-                    : t("settings.resyncCredentialsAction");
-                  discoveredActionNode = (
-                    <ActionButton
-                      label={resyncLabel}
-                      icon="KeyRound"
-                      variant="outline"
-                      compactSize
-                      disabled={syncingHostKey !== null}
-                      theme={theme}
-                      compactLayout={layout.compact}
-                      onPress={() => void handleSyncSingleHostAccount(acc, true)}
-                    />
-                  );
+                    : t("settings.syncHostAction")
                 }
+                disabled={syncingHostKey !== null}
+                onPress={() => void handleSyncAllHostAccounts()}
+              />,
+            ];
 
-                const discoveredBadges = buildDiscoveredAccountCredentialBadges(acc);
+            if (unboundDiscoveredAccounts.length > 0) {
+              rosterRows.push(
+                <SettingsAction
+                  key="unbound-banner"
+                  label={t("settings.unboundHostBannerLabel", {
+                    count: unboundDiscoveredAccounts.length,
+                  })}
+                  hint={t("settings.unboundHostBannerHint")}
+                  actionLabel={
+                    unboundPanelOpen
+                      ? t("settings.unboundHostCollapseAction")
+                      : t("settings.unboundHostReviewAction")
+                  }
+                  onPress={() => setUnboundPanelOpen((prev) => !prev)}
+                />,
+              );
 
-                return (
+              if (unboundPanelOpen) {
+                const showBindTargetSelector =
+                  members.length > 1 &&
+                  Boolean(effectiveBindMemberId) &&
+                  unboundDiscoveredAccounts.some(
+                    (item) => item.source !== "git-global" && (item.hasToken || item.hasSshKey),
+                  );
+                const newMemberActionLabel =
+                  members.length > 0
+                    ? t("settings.importAsNewMemberAction")
+                    : t("settings.importAsMemberAction");
+
+                rosterRows.push(
                   <View
-                    key={`${acc.source}:${acc.loginName}`}
-                    style={[
-                      styles.discoveredRow,
-                      {
-                        borderTopWidth: idx > 0 ? StyleSheet.hairlineWidth : 0,
-                        borderTopColor: theme.colors.border,
-                      },
-                    ]}
+                    key="unbound-panel"
+                    style={[styles.discoveredContainer, { backgroundColor: theme.colors.surface1 }]}
                   >
+                    {showBindTargetSelector ? (
+                      <View style={styles.bindTargetBlock}>
+                        <Text
+                          style={[
+                            styles.discoveredSectionHeading,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("settings.unboundBindTargetLabel")}
+                        </Text>
+                        <View style={styles.notifyChipsRow}>
+                          {members.map((m) => {
+                            const isTarget = effectiveBindMemberId === m.id;
+                            return (
+                              <Pressable
+                                key={m.id}
+                                accessibilityRole="button"
+                                accessibilityLabel={`@${m.id}`}
+                                accessibilityState={{ selected: isTarget }}
+                                disabled={syncingHostKey !== null}
+                                onPress={() => setSelectedBindMemberId(m.id)}
+                                style={({ pressed }) => [
+                                  styles.quickFillChip,
+                                  {
+                                    minHeight: layout.compact ? 36 : 28,
+                                    backgroundColor: isTarget
+                                      ? theme.colors.surface2
+                                      : theme.colors.surface0,
+                                    borderColor: isTarget
+                                      ? theme.colors.accent
+                                      : theme.colors.border,
+                                  },
+                                  pressed && { opacity: 0.78 },
+                                ]}
+                              >
+                                <Text
+                                  numberOfLines={1}
+                                  style={[
+                                    styles.quickFillChipText,
+                                    {
+                                      color: isTarget
+                                        ? theme.colors.foreground
+                                        : theme.colors.foregroundMuted,
+                                      fontFamily: mono,
+                                    },
+                                  ]}
+                                >
+                                  @{m.id}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      </View>
+                    ) : null}
+
+                    {unboundDiscoveredAccounts.map((acc, idx) => {
+                      const isBusy = syncingHostKey === `${acc.source}:${acc.loginName}`;
+                      const discoveredBadges = buildDiscoveredAccountCredentialBadges(acc);
+                      const displayPrimary =
+                        acc.source === "git-global"
+                          ? acc.suggestedName
+                          : acc.giteaUsername || acc.loginName;
+                      const showSecondaryLogin =
+                        acc.source !== "git-global" &&
+                        Boolean(acc.giteaUsername && acc.loginName !== acc.giteaUsername);
+                      const canBindToMember = Boolean(
+                        effectiveBindMemberId &&
+                        acc.source !== "git-global" &&
+                        (acc.hasToken || acc.hasSshKey),
+                      );
+
+                      return (
+                        <View
+                          key={`${acc.source}:${acc.loginName}`}
+                          style={[
+                            styles.discoveredRow,
+                            {
+                              borderTopWidth: idx > 0 ? StyleSheet.hairlineWidth : 0,
+                              borderTopColor: theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <View style={styles.memberInfoCol}>
+                            <View style={styles.memberTitleLine}>
+                              <Text
+                                style={[styles.memberNameText, { color: theme.colors.foreground }]}
+                              >
+                                {displayPrimary}
+                              </Text>
+                              {showSecondaryLogin ? (
+                                <Text
+                                  style={[
+                                    styles.memberHandleText,
+                                    {
+                                      color: theme.colors.foregroundMuted,
+                                      fontFamily: mono,
+                                    },
+                                  ]}
+                                >
+                                  {acc.loginName}
+                                </Text>
+                              ) : null}
+                              <StatusTag
+                                label={getDiscoveredSourceLabel(acc.source)}
+                                platform={layout.platform}
+                                theme={theme}
+                              />
+                            </View>
+
+                            {acc.source === "git-global" ? (
+                              <Text
+                                style={[
+                                  styles.memberEmailText,
+                                  { color: theme.colors.foregroundMuted },
+                                ]}
+                              >
+                                {acc.suggestedEmail}
+                              </Text>
+                            ) : null}
+
+                            <View style={styles.badgeWrapRow}>
+                              {discoveredBadges.map((badge) => (
+                                <StatusTag
+                                  key={badge.key}
+                                  icon={badge.icon}
+                                  label={badge.label}
+                                  tone={badge.tone}
+                                  mono={badge.mono}
+                                  platform={layout.platform}
+                                  theme={theme}
+                                />
+                              ))}
+                            </View>
+                          </View>
+
+                          <View style={styles.memberActionsRow}>
+                            {canBindToMember && effectiveBindMemberId ? (
+                              <ActionButton
+                                label={
+                                  isBusy
+                                    ? t("settings.syncingHostAction")
+                                    : t("settings.bindToMemberAction", {
+                                        id: effectiveBindMemberId,
+                                      })
+                                }
+                                icon="KeyRound"
+                                variant="secondary"
+                                compactSize
+                                disabled={syncingHostKey !== null}
+                                theme={theme}
+                                compactLayout={layout.compact}
+                                onPress={() =>
+                                  void handleAttachHostAccountToMember(acc, effectiveBindMemberId)
+                                }
+                              />
+                            ) : null}
+                            <ActionButton
+                              label={
+                                isBusy ? t("settings.syncingHostAction") : newMemberActionLabel
+                              }
+                              icon="UserCheck"
+                              variant={canBindToMember ? "outline" : "secondary"}
+                              compactSize
+                              disabled={syncingHostKey !== null}
+                              theme={theme}
+                              compactLayout={layout.compact}
+                              onPress={() => void handleSyncSingleHostAccount(acc, false)}
+                            />
+                          </View>
+                        </View>
+                      );
+                    })}
+                  </View>,
+                );
+              }
+            }
+
+            if (members.length === 0) {
+              rosterRows.push(<SettingsRow key="empty-roster" label={t("settings.emptyRoster")} />);
+            } else {
+              for (const member of members) {
+                const isDeviceDefault = defaultMemberId === member.id;
+                const platformMetaBadges = buildMemberPlatformMetaBadges(member);
+                const credentialBadges = buildMemberCredentialBadges(
+                  member.credentials,
+                  member.gitProvider,
+                );
+                rosterRows.push(
+                  <View key={member.id} style={styles.memberCardRow}>
                     <View style={styles.memberInfoCol}>
                       <View style={styles.memberTitleLine}>
                         <Text style={[styles.memberNameText, { color: theme.colors.foreground }]}>
-                          {acc.suggestedName}
+                          {member.name}
                         </Text>
                         <Text
                           style={[
@@ -1239,34 +1977,46 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                             },
                           ]}
                         >
-                          {acc.loginName} · @{acc.suggestedId}
+                          @{member.id}
                         </Text>
-                        <StatusTag
-                          label={getDiscoveredSourceLabel(acc.source)}
-                          platform={layout.platform}
-                          theme={theme}
-                        />
-                        <StatusTag
-                          icon={acc.alreadyInRoster ? "Check" : undefined}
-                          label={
-                            acc.alreadyInRoster
-                              ? t("settings.discoveredInRosterBadge")
-                              : t("settings.discoveredUnimportedBadge")
-                          }
-                          tone={acc.alreadyInRoster ? "success" : "neutral"}
-                          platform={layout.platform}
-                          theme={theme}
-                        />
+                        {isDeviceDefault ? (
+                          <StatusTag
+                            icon="Check"
+                            label={t("settings.deviceDefaultBadge")}
+                            tone="accent"
+                            platform={layout.platform}
+                            theme={theme}
+                          />
+                        ) : null}
+                        {member.enabled === false ? (
+                          <StatusTag
+                            label={t("settings.disabledBadge")}
+                            tone="warning"
+                            platform={layout.platform}
+                            theme={theme}
+                          />
+                        ) : null}
                       </View>
 
                       <Text
                         style={[styles.memberEmailText, { color: theme.colors.foregroundMuted }]}
                       >
-                        {acc.suggestedEmail}
+                        {member.email}
                       </Text>
 
                       <View style={styles.badgeWrapRow}>
-                        {discoveredBadges.map((badge) => (
+                        {platformMetaBadges.map((badge) => (
+                          <StatusTag
+                            key={badge.key}
+                            icon={badge.icon}
+                            label={badge.label}
+                            tone={badge.tone}
+                            mono={badge.mono}
+                            platform={layout.platform}
+                            theme={theme}
+                          />
+                        ))}
+                        {credentialBadges.map((badge) => (
                           <StatusTag
                             key={badge.key}
                             icon={badge.icon}
@@ -1280,129 +2030,43 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                       </View>
                     </View>
 
-                    {discoveredActionNode ? (
-                      <View style={styles.memberActionsRow}>{discoveredActionNode}</View>
-                    ) : null}
-                  </View>
-                );
-              })}
-            </View>
-          ) : null}
-
-          {members.length === 0 ? (
-            <SettingsRow label={t("settings.emptyRoster")} />
-          ) : (
-            members.map((member) => {
-              const isDeviceDefault = defaultMemberId === member.id;
-              const platformMetaBadges = buildMemberPlatformMetaBadges(member);
-              const credentialBadges = buildMemberCredentialBadges(
-                member.credentials,
-                member.gitProvider,
-              );
-              return (
-                <View
-                  key={member.id}
-                  style={[styles.memberCardRow, { borderTopColor: theme.colors.border }]}
-                >
-                  <View style={styles.memberInfoCol}>
-                    <View style={styles.memberTitleLine}>
-                      <Text style={[styles.memberNameText, { color: theme.colors.foreground }]}>
-                        {member.name}
-                      </Text>
-                      <Text
-                        style={[
-                          styles.memberHandleText,
-                          {
-                            color: theme.colors.foregroundMuted,
-                            fontFamily: mono,
-                          },
-                        ]}
-                      >
-                        @{member.id}
-                      </Text>
-                      {isDeviceDefault ? (
-                        <StatusTag
-                          icon="Check"
-                          label={t("settings.deviceDefaultBadge")}
-                          tone="accent"
-                          platform={layout.platform}
+                    <View style={styles.memberActionsRow}>
+                      {!isDeviceDefault && member.enabled !== false ? (
+                        <ActionButton
+                          label={t("settings.setDefaultAction")}
+                          variant="outline"
+                          compactSize
                           theme={theme}
+                          compactLayout={layout.compact}
+                          onPress={() => setDefaultMemberId(member.id)}
                         />
                       ) : null}
-                      {member.enabled === false ? (
-                        <StatusTag
-                          label={t("settings.disabledBadge")}
-                          tone="warning"
-                          platform={layout.platform}
-                          theme={theme}
-                        />
-                      ) : null}
-                    </View>
-
-                    <Text style={[styles.memberEmailText, { color: theme.colors.foregroundMuted }]}>
-                      {member.email}
-                    </Text>
-
-                    <View style={styles.badgeWrapRow}>
-                      {platformMetaBadges.map((badge) => (
-                        <StatusTag
-                          key={badge.key}
-                          icon={badge.icon}
-                          label={badge.label}
-                          tone={badge.tone}
-                          mono={badge.mono}
-                          platform={layout.platform}
-                          theme={theme}
-                        />
-                      ))}
-                      {credentialBadges.map((badge) => (
-                        <StatusTag
-                          key={badge.key}
-                          icon={badge.icon}
-                          label={badge.label}
-                          tone={badge.tone}
-                          mono={badge.mono}
-                          platform={layout.platform}
-                          theme={theme}
-                        />
-                      ))}
-                    </View>
-                  </View>
-
-                  <View style={styles.memberActionsRow}>
-                    {!isDeviceDefault && member.enabled !== false ? (
                       <ActionButton
-                        label={t("settings.setDefaultAction")}
+                        label={t("settings.editAction")}
+                        icon="Pencil"
+                        variant="secondary"
+                        compactSize
+                        theme={theme}
+                        compactLayout={layout.compact}
+                        onPress={() => handleOpenEditModal(member)}
+                      />
+                      <ActionButton
+                        label={t("settings.removeAction")}
+                        icon="Trash2"
                         variant="outline"
                         compactSize
                         theme={theme}
                         compactLayout={layout.compact}
-                        onPress={() => setDefaultMemberId(member.id)}
+                        onPress={() => setConfirmRemoveTarget(member)}
                       />
-                    ) : null}
-                    <ActionButton
-                      label={t("settings.editAction")}
-                      icon="Pencil"
-                      variant="secondary"
-                      compactSize
-                      theme={theme}
-                      compactLayout={layout.compact}
-                      onPress={() => handleOpenEditModal(member)}
-                    />
-                    <ActionButton
-                      label={t("settings.removeAction")}
-                      icon="Trash2"
-                      variant="outline"
-                      compactSize
-                      theme={theme}
-                      compactLayout={layout.compact}
-                      onPress={() => setConfirmRemoveTarget(member)}
-                    />
-                  </View>
-                </View>
-              );
-            })
-          )}
+                    </View>
+                  </View>,
+                );
+              }
+            }
+
+            return rosterRows;
+          })()}
         </SettingsCard>
       </SettingsSection>
 
@@ -1443,6 +2107,138 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
               }
             }}
           />
+          <SettingsRow
+            label={t("settings.policyDailyMemberBudget")}
+            hint={t("settings.policyDailyMemberBudgetHint")}
+            error={memberBudgetError}
+          >
+            <View style={styles.budgetInputRow}>
+              <TextInput
+                editable={policiesEditable}
+                value={memberBudgetDraft}
+                onChangeText={(text) => {
+                  setMemberBudgetDraft(text);
+                  if (memberBudgetError) {
+                    setMemberBudgetError(null);
+                  }
+                }}
+                keyboardType="decimal-pad"
+                placeholder={t("settings.policyBudgetPlaceholder")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                onKeyPress={(e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
+                  const nativeEvt = e.nativeEvent as TextInputKeyPressEventData & {
+                    isComposing?: boolean;
+                  };
+                  if (nativeEvt.isComposing || budgetImeComposingRef.current) return;
+                  if (nativeEvt.key === "Enter") {
+                    handleSaveBudgetField("dailyMemberBudgetUsd", memberBudgetDraft);
+                  }
+                }}
+                onSubmitEditing={() => {
+                  if (!budgetImeComposingRef.current) {
+                    handleSaveBudgetField("dailyMemberBudgetUsd", memberBudgetDraft);
+                  }
+                }}
+                {...(Platform.OS === "web"
+                  ? ({
+                      onCompositionStart: () => {
+                        budgetImeComposingRef.current = true;
+                      },
+                      onCompositionEnd: () => {
+                        budgetImeComposingRef.current = false;
+                      },
+                    } as object)
+                  : {})}
+                style={[
+                  styles.budgetInput,
+                  {
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: memberBudgetError
+                      ? theme.colors.statusDanger
+                      : theme.colors.border,
+                    fontFamily: mono,
+                  },
+                ]}
+              />
+              <ActionButton
+                label={t("settings.saveBudgetAction")}
+                variant="secondary"
+                compactSize
+                disabled={!policiesEditable}
+                theme={theme}
+                compactLayout={layout.compact}
+                onPress={() => handleSaveBudgetField("dailyMemberBudgetUsd", memberBudgetDraft)}
+              />
+            </View>
+          </SettingsRow>
+          <SettingsRow
+            label={t("settings.policyDailyWorkspaceBudget")}
+            hint={t("settings.policyDailyWorkspaceBudgetHint")}
+            error={workspaceBudgetError}
+          >
+            <View style={styles.budgetInputRow}>
+              <TextInput
+                editable={policiesEditable}
+                value={workspaceBudgetDraft}
+                onChangeText={(text) => {
+                  setWorkspaceBudgetDraft(text);
+                  if (workspaceBudgetError) {
+                    setWorkspaceBudgetError(null);
+                  }
+                }}
+                keyboardType="decimal-pad"
+                placeholder={t("settings.policyBudgetPlaceholder")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                onKeyPress={(e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
+                  const nativeEvt = e.nativeEvent as TextInputKeyPressEventData & {
+                    isComposing?: boolean;
+                  };
+                  if (nativeEvt.isComposing || budgetImeComposingRef.current) return;
+                  if (nativeEvt.key === "Enter") {
+                    handleSaveBudgetField("dailyWorkspaceBudgetUsd", workspaceBudgetDraft);
+                  }
+                }}
+                onSubmitEditing={() => {
+                  if (!budgetImeComposingRef.current) {
+                    handleSaveBudgetField("dailyWorkspaceBudgetUsd", workspaceBudgetDraft);
+                  }
+                }}
+                {...(Platform.OS === "web"
+                  ? ({
+                      onCompositionStart: () => {
+                        budgetImeComposingRef.current = true;
+                      },
+                      onCompositionEnd: () => {
+                        budgetImeComposingRef.current = false;
+                      },
+                    } as object)
+                  : {})}
+                style={[
+                  styles.budgetInput,
+                  {
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: workspaceBudgetError
+                      ? theme.colors.statusDanger
+                      : theme.colors.border,
+                    fontFamily: mono,
+                  },
+                ]}
+              />
+              <ActionButton
+                label={t("settings.saveBudgetAction")}
+                variant="secondary"
+                compactSize
+                disabled={!policiesEditable}
+                theme={theme}
+                compactLayout={layout.compact}
+                onPress={() =>
+                  handleSaveBudgetField("dailyWorkspaceBudgetUsd", workspaceBudgetDraft)
+                }
+              />
+            </View>
+          </SettingsRow>
         </SettingsCard>
       </SettingsSection>
 
@@ -1526,7 +2322,11 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                     return true;
                   });
                   const sourceLabel = getDiscoveredSourceLabel(acc.source);
-                  const chipLabel = `${formatAccountChipLabel(acc)} · ${sourceLabel}`;
+                  const chipStatusTag =
+                    acc.boundMemberId && acc.boundMemberId !== editingMember?.id
+                      ? `${sourceLabel} · ${t("settings.quickChipBoundTo", { id: acc.boundMemberId })}`
+                      : sourceLabel;
+                  const chipLabel = `${formatAccountChipLabel(acc)} · ${chipStatusTag}`;
                   return (
                     <Pressable
                       key={chipKey}
@@ -1571,7 +2371,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                           { color: selected ? theme.colors.accent : theme.colors.foregroundMuted },
                         ]}
                       >
-                        {sourceLabel}
+                        {chipStatusTag}
                       </Text>
                     </Pressable>
                   );
@@ -2365,10 +3165,30 @@ const styles = StyleSheet.create({
   loadingText: {
     fontSize: 13,
   },
-  discoveredContainer: {
-    borderTopWidth: StyleSheet.hairlineWidth,
+  notifyMembersBlock: {
     paddingHorizontal: 16,
     paddingVertical: 12,
+    gap: 8,
+  },
+  notifyChipsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  notifyEmptyText: {
+    fontSize: 12,
+    lineHeight: 18,
+  },
+  notifyPausedText: {
+    fontSize: 12,
+    lineHeight: 18,
+  },
+  discoveredContainer: {
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    gap: 8,
+  },
+  bindTargetBlock: {
     gap: 8,
   },
   discoveredSectionHeading: {
@@ -2433,7 +3253,6 @@ const styles = StyleSheet.create({
   memberCardRow: {
     paddingHorizontal: 16,
     paddingVertical: 16,
-    borderTopWidth: StyleSheet.hairlineWidth,
     gap: 12,
   },
   memberInfoCol: {
@@ -2653,5 +3472,20 @@ const styles = StyleSheet.create({
   },
   modalBtnFlex: {
     flex: 1,
+  },
+  budgetInputRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  budgetInput: {
+    width: 112,
+    minHeight: 32,
+    borderRadius: 8,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    fontSize: 13,
+    textAlign: "right",
   },
 });

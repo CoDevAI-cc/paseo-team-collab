@@ -4,6 +4,7 @@ import type { SidebarGroupBy, SidebarSortBy } from "../shared/sidebar-model.js";
 
 export const DEFAULT_MEMBER_STORAGE_KEY = "team-collab.default-member-id" as const;
 export const SIDEBAR_PREFS_STORAGE_KEY = "team-collab.sidebar-prefs.v1" as const;
+export const DEVICE_READER_ID_STORAGE_KEY = "team-collab.device-reader-id.v1" as const;
 
 const PASEO_DAEMON_REGISTRY_STORAGE_KEY = "@paseo:daemon-registry";
 
@@ -44,6 +45,54 @@ const memberListeners = new Set<() => void>();
 let memorySidebarPrefs: SidebarPreferences = cloneSidebarPreferences(DEFAULT_SIDEBAR_PREFERENCES);
 let hydratedPrefsFromWebStorage = false;
 const prefsListeners = new Set<() => void>();
+
+let memoryDeviceReaderId: string | null = null;
+let hydratedDeviceReaderFromWebStorage = false;
+
+function generateDeviceReaderId(): string {
+  const cryptoApi = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+  if (cryptoApi && typeof cryptoApi.randomUUID === "function") {
+    try {
+      return `dev_${cryptoApi.randomUUID()}`;
+    } catch {
+      // Fall back to timestamp + Math.random when randomUUID throws
+    }
+  }
+  const timePart = Date.now().toString(36);
+  const randPart = Math.random().toString(36).slice(2, 12);
+  return `dev_${timePart}_${randPart}`;
+}
+
+export function getDeviceReaderId(): string {
+  const storage = getWebLocalStorage();
+  if (storage && !hydratedDeviceReaderFromWebStorage) {
+    hydratedDeviceReaderFromWebStorage = true;
+    try {
+      const existing = normalizeMemberId(storage.getItem(DEVICE_READER_ID_STORAGE_KEY));
+      if (existing) {
+        memoryDeviceReaderId = existing;
+      }
+    } catch {
+      // Keep fallback in-memory ID when storage read is blocked
+    }
+  }
+  if (!memoryDeviceReaderId) {
+    memoryDeviceReaderId = generateDeviceReaderId();
+    if (storage) {
+      try {
+        storage.setItem(DEVICE_READER_ID_STORAGE_KEY, memoryDeviceReaderId);
+      } catch {
+        // Keep in-memory ID when storage write is rejected
+      }
+    }
+  }
+  return memoryDeviceReaderId;
+}
+
+export function resetDeviceReaderIdForTests(): void {
+  memoryDeviceReaderId = null;
+  hydratedDeviceReaderFromWebStorage = false;
+}
 
 function getWebLocalStorage(): MinimalWebStorage | null {
   if (Platform.OS !== "web") {
@@ -656,12 +705,19 @@ export interface FloatingDetailCardColors {
   foregroundMuted: string;
 }
 
+export interface FloatingDetailCardActionSpec {
+  label: string;
+  copiedLabel?: string;
+  onPress: () => void | Promise<void>;
+}
+
 export interface FloatingDetailCardUpdateSpec {
   title: string;
   ariaLabel: string;
   rows: readonly FloatingDetailRowSpec[];
   labels: readonly string[];
   labelsHeading?: string;
+  actionButton?: FloatingDetailCardActionSpec | null;
   colors: FloatingDetailCardColors;
 }
 
@@ -858,6 +914,51 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
   labelsBlock.appendChild(chipsWrap);
   card.appendChild(labelsBlock);
 
+  const actionFooter = makeDiv({
+    display: "none",
+    paddingTop: "8px",
+    borderTop: `1px solid ${spec.colors.border}`,
+  });
+  const actionBtnEl = doc.createElement("button");
+  actionBtnEl.setAttribute("type", "button");
+  Object.assign(actionBtnEl.style, {
+    width: "100%",
+    padding: "6px 10px",
+    borderRadius: "6px",
+    fontSize: "11px",
+    fontWeight: "500",
+    cursor: "pointer",
+    textAlign: "center",
+    fontFamily: "inherit",
+    outline: "none",
+  });
+  let currentActionSpec: FloatingDetailCardActionSpec | null = null;
+  let actionFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
+  actionBtnEl.addEventListener("click", () => {
+    const activeAction = currentActionSpec;
+    if (!activeAction) {
+      return;
+    }
+    void Promise.resolve(activeAction.onPress())
+      .then(() => {
+        if (activeAction.copiedLabel) {
+          actionBtnEl.textContent = activeAction.copiedLabel;
+          if (actionFeedbackTimer !== null) {
+            clearTimeout(actionFeedbackTimer);
+          }
+          actionFeedbackTimer = setTimeout(() => {
+            actionFeedbackTimer = null;
+            if (currentActionSpec) {
+              actionBtnEl.textContent = currentActionSpec.label;
+            }
+          }, 1800);
+        }
+      })
+      .catch(() => {});
+  });
+  actionFooter.appendChild(actionBtnEl);
+  card.appendChild(actionFooter);
+
   const rowSlots: FloatingDetailRowDomSlot[] = [];
   const chipSlots: MinimalDomNode[] = [];
 
@@ -977,6 +1078,23 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
     } else {
       labelsBlock.style.display = "none";
     }
+
+    currentActionSpec = payload.actionButton ?? null;
+    if (currentActionSpec) {
+      Object.assign(actionFooter.style, {
+        display: "block",
+        borderTop: `1px solid ${payload.colors.border}`,
+      });
+      actionBtnEl.textContent = currentActionSpec.label;
+      Object.assign(actionBtnEl.style, {
+        color: payload.colors.foreground,
+        backgroundColor: payload.colors.surface2,
+        border: `1px solid ${payload.colors.border}`,
+      });
+    } else {
+      actionFooter.style.display = "none";
+      actionBtnEl.textContent = "";
+    }
   };
 
   applyContent(spec);
@@ -1012,6 +1130,10 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
       return;
     }
     closed = true;
+    if (actionFeedbackTimer !== null) {
+      clearTimeout(actionFeedbackTimer);
+      actionFeedbackTimer = null;
+    }
     if (activeFloatingCardDismiss === teardown) {
       activeFloatingCardDismiss = null;
     }

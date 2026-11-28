@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { PluginAgentSnapshot, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   getPaseoClient,
@@ -10,26 +10,38 @@ import {
 } from "@getpaseo/plugin/client";
 import {
   parseWorkspaceOwnerMetadata,
+  type BudgetStatusEntry,
+  type CacheWarmthEntry,
+  type LiveIssueKind,
   type MemberTodayBrief,
   type TeamCollabPolicies,
+  type TeamCollabTriageSnapshotOutput,
   type TeamCollabWorkspaceAssignOutput,
   type TeamMemberProfile,
+  type TurnStopKind,
   type WorkspaceGuardState,
+  type WorkspaceHandoffBrief,
   type WorkspaceOwnerMetadata,
   type WorkspaceUsageBrief,
 } from "../shared/contracts.js";
 import {
   makeWorkspaceKey,
+  resolveWorkspaceTopUrgencyBadge,
   type SidebarAgentStatus,
   type SidebarWorkspaceItem,
+  type SidebarWorkspaceTriageSummary,
 } from "../shared/sidebar-model.js";
+import {
+  fetchFederatedTriageSnapshot,
+  type FederatedTriageResult,
+} from "./federated-observability.js";
 import {
   getTeamCollabHostEntry,
   refreshHostSnapshot,
   useTeamCollabHosts,
   type TeamCollabHostEntry,
 } from "./host-registry.js";
-import { readLocalHostIds, useSidebarPreferences } from "./web.js";
+import { getDeviceReaderId, readLocalHostIds, useSidebarPreferences } from "./web.js";
 import { useRosterRefreshVersion } from "./workspace-store.js";
 
 type PaseoClientInstance = ReturnType<typeof getPaseoClient>;
@@ -820,6 +832,146 @@ function maxTimestampMs(candidates: readonly (string | number | null | undefined
   return best;
 }
 
+interface WorkspaceTriageAccumulator {
+  permissionCount: number;
+  questionCount: number;
+  errorCount: number;
+  stopKind: TurnStopKind | null;
+  liveIssueCount: number;
+  liveIssueKind: LiveIssueKind | null;
+  unreadCount: number;
+  delegatedRunningCount: number;
+  cacheWarmth: CacheWarmthEntry | null;
+}
+
+function createEmptyWorkspaceTriageAccumulator(): WorkspaceTriageAccumulator {
+  return {
+    permissionCount: 0,
+    questionCount: 0,
+    errorCount: 0,
+    stopKind: null,
+    liveIssueCount: 0,
+    liveIssueKind: null,
+    unreadCount: 0,
+    delegatedRunningCount: 0,
+    cacheWarmth: null,
+  };
+}
+
+function isLiveWarmCacheEntry(entry: CacheWarmthEntry | null | undefined, nowMs: number): boolean {
+  if (!entry || entry.compacted || entry.state === "cold") {
+    return false;
+  }
+  const expiresMs = Date.parse(entry.expiresAt);
+  return Number.isFinite(expiresMs) && expiresMs > nowMs;
+}
+
+function mergeEarliestCacheWarmth(
+  current: CacheWarmthEntry | null,
+  candidate: CacheWarmthEntry | null | undefined,
+  nowMs: number,
+): CacheWarmthEntry | null {
+  if (!isLiveWarmCacheEntry(candidate, nowMs) || !candidate) {
+    return current;
+  }
+  if (!current) {
+    return candidate;
+  }
+  const currentExp = Date.parse(current.expiresAt);
+  const candidateExp = Date.parse(candidate.expiresAt);
+  return candidateExp < currentExp ? candidate : current;
+}
+
+export function buildTriageSummaryByWorkspaceKey(
+  federatedTriage: Pick<FederatedTriageResult, "items" | "cacheWarmth"> | null | undefined,
+  nowMs: number = Date.now(),
+): Map<string, SidebarWorkspaceTriageSummary> {
+  const map = new Map<string, SidebarWorkspaceTriageSummary>();
+  if (!federatedTriage) {
+    return map;
+  }
+
+  const byWs = new Map<string, WorkspaceTriageAccumulator>();
+
+  const getOrCreateBucket = (wsKey: string): WorkspaceTriageAccumulator => {
+    let bucket = byWs.get(wsKey);
+    if (!bucket) {
+      bucket = createEmptyWorkspaceTriageAccumulator();
+      byWs.set(wsKey, bucket);
+    }
+    return bucket;
+  };
+
+  for (const item of federatedTriage.items ?? []) {
+    if (!item.workspaceId) continue;
+    const wsKey = makeWorkspaceKey(item.hostId, item.workspaceId);
+    const bucket = getOrCreateBucket(wsKey);
+
+    if (item.stage === "permission") {
+      bucket.permissionCount += 1;
+    } else if (item.stage === "question") {
+      bucket.questionCount += 1;
+    } else if (item.stage === "error") {
+      bucket.errorCount += 1;
+      if (!bucket.stopKind && item.stopKind) {
+        bucket.stopKind = item.stopKind;
+      }
+    } else if (item.stage === "live_issue") {
+      bucket.liveIssueCount += 1;
+      if (!bucket.liveIssueKind && item.liveIssue) {
+        bucket.liveIssueKind = item.liveIssue.kind;
+      }
+    } else if (item.stage === "unread") {
+      bucket.unreadCount += 1;
+    } else if (item.stage === "delegated_running") {
+      bucket.delegatedRunningCount += 1;
+    }
+
+    bucket.cacheWarmth = mergeEarliestCacheWarmth(bucket.cacheWarmth, item.cacheWarmth, nowMs);
+  }
+
+  // Also merge top-level cacheWarmth so idle/read workspaces omitted when includeIdle=false retain active cache countdowns
+  for (const warmth of federatedTriage.cacheWarmth ?? []) {
+    const wsId = warmth.workspaceId?.trim();
+    if (!wsId || !isLiveWarmCacheEntry(warmth, nowMs)) {
+      continue;
+    }
+    const wsKey = makeWorkspaceKey(warmth.hostId, wsId);
+    const bucket = getOrCreateBucket(wsKey);
+    bucket.cacheWarmth = mergeEarliestCacheWarmth(bucket.cacheWarmth, warmth, nowMs);
+  }
+
+  for (const [wsKey, b] of byWs.entries()) {
+    const totalActionableCount =
+      b.permissionCount + b.questionCount + b.errorCount + b.liveIssueCount + b.unreadCount;
+    const topUrgencyBadge = resolveWorkspaceTopUrgencyBadge({
+      permissionCount: b.permissionCount,
+      questionCount: b.questionCount,
+      errorCount: b.errorCount,
+      stopKind: b.stopKind,
+      liveIssueCount: b.liveIssueCount,
+      liveIssueKind: b.liveIssueKind,
+      unreadCount: b.unreadCount,
+      cacheWarmth: b.cacheWarmth,
+    });
+    map.set(wsKey, {
+      permissionCount: b.permissionCount,
+      questionCount: b.questionCount,
+      errorCount: b.errorCount,
+      liveIssueCount: b.liveIssueCount,
+      unreadCount: b.unreadCount,
+      delegatedRunningCount: b.delegatedRunningCount,
+      totalActionableCount,
+      topUrgencyBadge,
+      cacheWarmth: b.cacheWarmth,
+      handoff: null,
+      budgetStatus: null,
+    });
+  }
+
+  return map;
+}
+
 export function deriveFallbackGuardState(params: {
   workspaceId: string;
   isWorktree: boolean;
@@ -912,6 +1064,7 @@ export interface AggregatedSidebarData {
   readonly workspaceRefsByKey: ReadonlyMap<string, WorkspaceRef>;
   readonly membersByHost: ReadonlyMap<string, readonly TeamMemberProfile[]>;
   readonly memberTodayByHost: ReadonlyMap<string, ReadonlyMap<string, MemberTodayBrief>>;
+  readonly memberBudgetByHost: ReadonlyMap<string, ReadonlyMap<string, BudgetStatusEntry>>;
   readonly allEnabledMembers: readonly TeamMemberProfile[];
   readonly primaryHostEntry: TeamCollabHostEntry | null;
   readonly connectedHostCount: number;
@@ -968,12 +1121,71 @@ const projectAgentGroup = (ag: PluginAgentSnapshot) => {
   };
 };
 
-export function useAggregatedSidebarWorkspaces(refreshIntervalMs = 30_000): AggregatedSidebarData {
+export function useAggregatedSidebarWorkspaces(
+  refreshIntervalMs = 30_000,
+  actingMemberId: string | null = null,
+): AggregatedSidebarData {
   usePeriodicHostSnapshotRefresh(refreshIntervalMs);
 
   const hosts = useHosts();
   const teamHosts = useTeamCollabHosts();
   const [prefs] = useSidebarPreferences();
+  const rosterRefreshVersion = useRosterRefreshVersion();
+
+  const [federatedTriage, setFederatedTriage] = useState<FederatedTriageResult | null>(null);
+  const triageSnapshotsRef = useRef<Map<string, TeamCollabTriageSnapshotOutput>>(new Map());
+
+  const hostLabelMapForTriage = useMemo(
+    () => new Map(hosts.map((h) => [h.serverId, h.label])),
+    [hosts],
+  );
+
+  useEffect(() => {
+    triageSnapshotsRef.current = new Map();
+  }, [actingMemberId]);
+
+  useEffect(() => {
+    if (teamHosts.length === 0) {
+      setFederatedTriage(null);
+      return;
+    }
+    let cancelled = false;
+    const pollMs = Math.max(15_000, Math.min(refreshIntervalMs, 30_000));
+
+    const fetchNow = async (useRevision: boolean) => {
+      try {
+        const res = await fetchFederatedTriageSnapshot({
+          hosts: teamHosts,
+          hostLabels: hostLabelMapForTriage,
+          memberId: actingMemberId,
+          deviceReaderId: getDeviceReaderId(),
+          includeIdle: false,
+          previousByHost: useRevision ? triageSnapshotsRef.current : undefined,
+        });
+        if (cancelled) return;
+        triageSnapshotsRef.current = res.snapshotsByHost;
+        setFederatedTriage(res);
+      } catch {
+        // Sidebar continues seamlessly using base workspace/agent state
+      }
+    };
+
+    void fetchNow(false);
+    if (refreshIntervalMs <= 0) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const timer = setInterval(() => {
+      void fetchNow(true);
+    }, pollMs);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [actingMemberId, hostLabelMapForTriage, refreshIntervalMs, rosterRefreshVersion, teamHosts]);
 
   const onlineHostIds = useMemo(
     () => hosts.filter((h) => h.status === "online").map((h) => h.serverId),
@@ -1121,8 +1333,11 @@ export function useAggregatedSidebarWorkspaces(refreshIntervalMs = 30_000): Aggr
     teamHostById,
     membersByHost,
     memberTodayByHost,
+    memberBudgetByHost,
     usageByHostAndWs,
     guardByHostAndWs,
+    handoffByHostAndWs,
+    wsBudgetByHostAndWs,
     policiesByHost,
     allEnabledMembers,
     primaryHostEntry,
@@ -1130,8 +1345,11 @@ export function useAggregatedSidebarWorkspaces(refreshIntervalMs = 30_000): Aggr
     const hostMap = new Map<string, TeamCollabHostEntry>();
     const membersMap = new Map<string, readonly TeamMemberProfile[]>();
     const todayMap = new Map<string, ReadonlyMap<string, MemberTodayBrief>>();
+    const memberBudgetMap = new Map<string, Map<string, BudgetStatusEntry>>();
     const usageMap = new Map<string, ReadonlyMap<string, WorkspaceUsageBrief>>();
     const guardMap = new Map<string, ReadonlyMap<string, WorkspaceGuardState>>();
+    const handoffMap = new Map<string, Map<string, WorkspaceHandoffBrief>>();
+    const wsBudgetMap = new Map<string, Map<string, BudgetStatusEntry>>();
     const policyMap = new Map<string, TeamCollabPolicies>();
     const dedupedMembers = new Map<string, TeamMemberProfile>();
 
@@ -1163,10 +1381,56 @@ export function useAggregatedSidebarWorkspaces(refreshIntervalMs = 30_000): Aggr
         entry.hostId,
         new Map(snap.workspaceGuards.map((item) => [item.workspaceId, item])),
       );
+
+      const hostHandoffs = new Map<string, WorkspaceHandoffBrief>();
+      for (const h of snap.handoffs ?? []) {
+        hostHandoffs.set(h.workspaceId, h);
+      }
+      handoffMap.set(entry.hostId, hostHandoffs);
+
+      const hostMemberBudgets = new Map<string, BudgetStatusEntry>();
+      const hostWsBudgets = new Map<string, BudgetStatusEntry>();
+      for (const b of snap.budgetStatuses ?? []) {
+        if (b.scopeKind === "member") {
+          hostMemberBudgets.set(b.scopeId, b);
+        } else if (b.scopeKind === "workspace") {
+          hostWsBudgets.set(b.scopeId, b);
+        }
+      }
+      memberBudgetMap.set(entry.hostId, hostMemberBudgets);
+      wsBudgetMap.set(entry.hostId, hostWsBudgets);
+
       for (const m of snap.members) {
         if (m.enabled !== false && !dedupedMembers.has(m.id)) {
           dedupedMembers.set(m.id, m);
         }
+      }
+    }
+
+    // Merge fresher triage handoffs & budget statuses when available
+    for (const h of federatedTriage?.handoffs ?? []) {
+      let map = handoffMap.get(h.hostId);
+      if (!map) {
+        map = new Map();
+        handoffMap.set(h.hostId, map);
+      }
+      map.set(h.workspaceId, h);
+    }
+    for (const b of federatedTriage?.budgetStatuses ?? []) {
+      if (b.scopeKind === "member") {
+        let map = memberBudgetMap.get(b.hostId);
+        if (!map) {
+          map = new Map();
+          memberBudgetMap.set(b.hostId, map);
+        }
+        map.set(b.scopeId, b);
+      } else if (b.scopeKind === "workspace") {
+        let map = wsBudgetMap.get(b.hostId);
+        if (!map) {
+          map = new Map();
+          wsBudgetMap.set(b.hostId, map);
+        }
+        map.set(b.scopeId, b);
       }
     }
 
@@ -1178,13 +1442,21 @@ export function useAggregatedSidebarWorkspaces(refreshIntervalMs = 30_000): Aggr
       teamHostById: hostMap,
       membersByHost: membersMap,
       memberTodayByHost: todayMap,
+      memberBudgetByHost: memberBudgetMap,
       usageByHostAndWs: usageMap,
       guardByHostAndWs: guardMap,
+      handoffByHostAndWs: handoffMap,
+      wsBudgetByHostAndWs: wsBudgetMap,
       policiesByHost: policyMap,
       allEnabledMembers: sortedEnabledMembers,
       primaryHostEntry: primary,
     };
-  }, [localHostIds, teamHosts]);
+  }, [federatedTriage?.budgetStatuses, federatedTriage?.handoffs, localHostIds, teamHosts]);
+
+  const triageByWorkspaceKey = useMemo(
+    () => buildTriageSummaryByWorkspaceKey(federatedTriage),
+    [federatedTriage],
+  );
 
   const pinnedSet = useMemo(() => new Set(prefs.pinnedKeys), [prefs.pinnedKeys]);
 
@@ -1348,6 +1620,33 @@ export function useAggregatedSidebarWorkspaces(refreshIntervalMs = 30_000): Aggr
         createdAtMs,
       ]);
 
+      const baseTriage = triageByWorkspaceKey.get(key) ?? null;
+      const wsHandoff = handoffByHostAndWs.get(hostId)?.get(workspaceId) ?? null;
+      const wsBudget =
+        wsBudgetByHostAndWs.get(hostId)?.get(workspaceId) ?? usage?.budgetStatus ?? null;
+      let triage: SidebarWorkspaceTriageSummary | null = null;
+      if (baseTriage || wsHandoff || wsBudget) {
+        triage = baseTriage
+          ? {
+              ...baseTriage,
+              handoff: wsHandoff,
+              budgetStatus: wsBudget,
+            }
+          : {
+              permissionCount: 0,
+              questionCount: 0,
+              errorCount: 0,
+              liveIssueCount: 0,
+              unreadCount: 0,
+              delegatedRunningCount: 0,
+              totalActionableCount: 0,
+              topUrgencyBadge: null,
+              cacheWarmth: null,
+              handoff: wsHandoff,
+              budgetStatus: wsBudget,
+            };
+      }
+
       builtItems.push({
         key,
         hostId,
@@ -1366,6 +1665,7 @@ export function useAggregatedSidebarWorkspaces(refreshIntervalMs = 30_000): Aggr
         owner,
         guard,
         usage,
+        triage,
         agentStatus,
         runningAgentCount,
         agentLabel,
@@ -1386,6 +1686,7 @@ export function useAggregatedSidebarWorkspaces(refreshIntervalMs = 30_000): Aggr
     agentsByWorkspaceKey,
     catalogVersion,
     guardByHostAndWs,
+    handoffByHostAndWs,
     hostLabelMap,
     optimisticVer,
     pinnedSet,
@@ -1393,8 +1694,10 @@ export function useAggregatedSidebarWorkspaces(refreshIntervalMs = 30_000): Aggr
     projectNameByKey,
     remoteVersion,
     teamHostById,
+    triageByWorkspaceKey,
     usageByHostAndWs,
     workspaceGroups,
+    wsBudgetByHostAndWs,
   ]);
 
   const connectedHostCount = useMemo(
@@ -1407,6 +1710,7 @@ export function useAggregatedSidebarWorkspaces(refreshIntervalMs = 30_000): Aggr
     workspaceRefsByKey,
     membersByHost,
     memberTodayByHost,
+    memberBudgetByHost,
     allEnabledMembers,
     primaryHostEntry,
     connectedHostCount,

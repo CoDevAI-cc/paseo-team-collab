@@ -3,25 +3,43 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
-import type {
-  DailyUsagePoint,
-  MemberModelUsage,
-  MemberTodayBrief,
-  MemberUsageSummary,
-  RecentTurnRecord,
-  TeamCollabUsageExportInput,
-  TeamCollabUsageExportOutput,
-  TeamCollabUsageQueryInput,
-  TeamCollabUsageQueryOutput,
-  TeamMemberProfile,
-  UsageTotals,
-  WorkspaceOwnerMetadata,
-  WorkspaceUsageBrief,
+import {
+  ChangedFilesSummarySchema,
+  type BudgetLevel,
+  type BudgetScopeKind,
+  type ChangedFilesSummary,
+  type DailyUsagePoint,
+  type MemberModelUsage,
+  type MemberTodayBrief,
+  type MemberUsageSummary,
+  type RecentTurnRecord,
+  type TeamCollabUsageExportInput,
+  type TeamCollabUsageExportOutput,
+  type TeamCollabUsageQueryInput,
+  type TeamCollabUsageQueryOutput,
+  type TeamMemberProfile,
+  type TriageMarkReadAction,
+  type TurnNudgeKind,
+  type TurnStopKind,
+  type UsageTotals,
+  type WorkspaceOwnerMetadata,
+  type WorkspaceUsageBrief,
 } from "../shared/contracts.js";
+import { escapeCsvCell } from "../shared/csv.js";
+import {
+  compareIsoTimestamps,
+  parseIsoTimestampMs,
+  redactSecrets,
+  sanitizeTextPreview,
+} from "../shared/turn-classifier.js";
 import { ensurePrivateDir, resolveTeamCollabDataDir } from "./secret-store.js";
+
+export { escapeCsvCell };
 
 const execFileAsync = promisify(execFile);
 const MAX_SETTLED_TURN_KEYS = 2_000;
+const MAX_READ_RECEIPTS = 4_000;
+const SNOOZE_DURATION_MS = 60 * 60_000;
 
 export interface RawUsageSnapshot {
   inputTokens?: number;
@@ -132,18 +150,7 @@ export function sanitizePromptPreview(
   rawText: string | null | undefined,
   maxCodePoints = 100,
 ): string | null {
-  if (typeof rawText !== "string") {
-    return null;
-  }
-  const normalized = rawText.replace(/\s+/g, " ").trim();
-  if (!normalized) {
-    return null;
-  }
-  const chars = Array.from(normalized);
-  if (chars.length <= maxCodePoints) {
-    return normalized;
-  }
-  return chars.slice(0, maxCodePoints).join("");
+  return sanitizeTextPreview(rawText, maxCodePoints);
 }
 
 export function extractTurnPromptPreview(
@@ -209,24 +216,6 @@ export function extractTurnPromptPreview(
   return sanitizePromptPreview(userTexts[userTexts.length - 1], 100);
 }
 
-export function escapeCsvCell(val: string | number | null | undefined): string {
-  if (val === null || val === undefined) {
-    return "";
-  }
-  if (typeof val === "number") {
-    return Number.isFinite(val) ? String(val) : "0";
-  }
-  let str = String(val);
-  // Neutralize spreadsheet formula injection triggers
-  if (/^[=+\-@\t\r]/.test(str)) {
-    str = `'${str}`;
-  }
-  if (/[",\r\n]/.test(str)) {
-    return `"${str.replaceAll('"', '""')}"`;
-  }
-  return str;
-}
-
 interface TurnStartState {
   turnId: string | null;
   startedAtMs: number;
@@ -253,8 +242,117 @@ export interface RecordTurnEndInput {
   currentUsage?: RawUsageSnapshot | null;
   outcome: string;
   promptPreview?: string | null;
+  resultSummary?: string | null;
+  changedFiles?: ChangedFilesSummary | null;
+  toolCallCount?: number;
+  prUrl?: string | null;
+  stopKind?: TurnStopKind;
+  asksUser?: boolean;
+  nudgeKind?: TurnNudgeKind | null;
+  nudgeQuote?: string | null;
+  quotaResetAt?: string | null;
   retentionDays?: number;
   referenceNowMs?: number;
+}
+
+export interface ReadReceiptRecord {
+  readerKey: string;
+  agentId: string;
+  workspaceId: string | null;
+  completionAt: string | null;
+  readAt: string | null;
+  snoozeUntil: string | null;
+  acknowledgedIssueKey: string | null;
+  updatedAt: string;
+}
+
+export interface MarkReadReceiptInput {
+  readerKey: string;
+  agentId: string;
+  workspaceId?: string | null;
+  action: TriageMarkReadAction;
+  ackIssueKey?: string | null;
+  completionAt?: string | null;
+  nowMs?: number;
+}
+
+export interface WorkspaceHandoffRecord {
+  workspaceId: string;
+  previousOwnerId: string | null;
+  previousOwnerName: string | null;
+  currentOwnerId: string | null;
+  currentOwnerName: string | null;
+  assignedAt: string;
+}
+
+export interface LatestTurnSummaryRecord {
+  turnId: string | null;
+  timestamp: string;
+  ownerId: string;
+  ownerName: string;
+  workspaceId: string | null;
+  branch: string | null;
+  agentId: string;
+  provider: string;
+  model: string | null;
+  outcome: string;
+  promptPreview: string | null;
+  resultSummary: string | null;
+  changedFiles: ChangedFilesSummary | null;
+  toolCallCount: number;
+  prUrl: string | null;
+  stopKind: TurnStopKind;
+  asksUser: boolean;
+  nudgeKind: TurnNudgeKind | null;
+  nudgeQuote: string | null;
+  quotaResetAt: string | null;
+  cachedInputTokens: number;
+}
+
+export interface ClaimBudgetAlertInput {
+  date: string;
+  scopeKind: BudgetScopeKind;
+  scopeId: string;
+  level: Extract<BudgetLevel, "warn_80" | "limit_100">;
+  spentUsd: number;
+  limitUsd: number;
+  triggeredAt?: string;
+}
+
+function parseChangedFilesJson(raw: string | null | undefined): ChangedFilesSummary | null {
+  if (!raw) {
+    return null;
+  }
+  try {
+    const parsed = ChangedFilesSummarySchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeStopKind(raw: string | null | undefined, outcome?: string): TurnStopKind {
+  if (
+    raw === "completed" ||
+    raw === "asks_user" ||
+    raw === "quota" ||
+    raw === "unfinished" ||
+    raw === "silent" ||
+    raw === "failed" ||
+    raw === "canceled"
+  ) {
+    return raw;
+  }
+  if (outcome === "failed") return "failed";
+  if (outcome === "canceled") return "canceled";
+  return "completed";
+}
+
+function normalizeNudgeKind(raw: string | null | undefined): TurnNudgeKind | null {
+  if (raw === "go-ahead" || raw === "keep-going") {
+    return raw;
+  }
+  return null;
 }
 
 interface RollupRow {
@@ -292,6 +390,15 @@ interface TurnEventRow {
   cost_usd: number;
   outcome: string;
   prompt_preview: string | null;
+  result_summary: string | null;
+  changed_files_json: string | null;
+  tool_call_count: number | null;
+  pr_url: string | null;
+  stop_kind: string | null;
+  asks_user: number | null;
+  nudge_kind: string | null;
+  nudge_quote: string | null;
+  quota_reset_at: string | null;
 }
 
 export interface UsageLedgerOptions {
@@ -358,12 +465,22 @@ export class UsageLedger {
         output_tokens INTEGER NOT NULL DEFAULT 0,
         cost_usd REAL NOT NULL DEFAULT 0,
         outcome TEXT NOT NULL,
-        prompt_preview TEXT
+        prompt_preview TEXT,
+        result_summary TEXT,
+        changed_files_json TEXT,
+        tool_call_count INTEGER NOT NULL DEFAULT 0,
+        pr_url TEXT,
+        stop_kind TEXT NOT NULL DEFAULT 'completed',
+        asks_user INTEGER NOT NULL DEFAULT 0,
+        nudge_kind TEXT,
+        nudge_quote TEXT,
+        quota_reset_at TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_turn_events_date_owner ON turn_events(date, owner_id);
       CREATE INDEX IF NOT EXISTS idx_turn_events_timestamp ON turn_events(timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_turn_events_workspace_id ON turn_events(workspace_id) WHERE workspace_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_turn_events_agent_id ON turn_events(agent_id, timestamp DESC);
 
       CREATE TABLE IF NOT EXISTS daily_rollups (
         date TEXT NOT NULL,
@@ -383,7 +500,72 @@ export class UsageLedger {
         duration_ms INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (date, owner_id, provider, model)
       );
+
+      CREATE TABLE IF NOT EXISTS member_read_receipts (
+        reader_key TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        workspace_id TEXT,
+        completion_at TEXT,
+        read_at TEXT,
+        snooze_until TEXT,
+        ack_issue_key TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (reader_key, agent_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_member_read_receipts_updated ON member_read_receipts(updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS workspace_handoffs (
+        workspace_id TEXT PRIMARY KEY,
+        previous_owner_id TEXT,
+        previous_owner_name TEXT,
+        current_owner_id TEXT,
+        current_owner_name TEXT,
+        assigned_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS budget_alert_events (
+        date TEXT NOT NULL,
+        scope_kind TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        level TEXT NOT NULL,
+        triggered_at TEXT NOT NULL,
+        spent_usd REAL NOT NULL DEFAULT 0,
+        limit_usd REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY (date, scope_kind, scope_id, level)
+      );
     `);
+
+    this.migrateTurnEventsColumns();
+  }
+
+  private migrateTurnEventsColumns(): void {
+    const existingCols = new Set<string>();
+    const infoRows = this.db.prepare("PRAGMA table_info(turn_events)").all() as Array<{
+      name?: string;
+    }>;
+    for (const row of infoRows) {
+      if (typeof row.name === "string") {
+        existingCols.add(row.name);
+      }
+    }
+
+    const requiredColumns: ReadonlyArray<{ name: string; definition: string }> = [
+      { name: "result_summary", definition: "TEXT" },
+      { name: "changed_files_json", definition: "TEXT" },
+      { name: "tool_call_count", definition: "INTEGER NOT NULL DEFAULT 0" },
+      { name: "pr_url", definition: "TEXT" },
+      { name: "stop_kind", definition: "TEXT NOT NULL DEFAULT 'completed'" },
+      { name: "asks_user", definition: "INTEGER NOT NULL DEFAULT 0" },
+      { name: "nudge_kind", definition: "TEXT" },
+      { name: "nudge_quote", definition: "TEXT" },
+      { name: "quota_reset_at", definition: "TEXT" },
+    ];
+
+    for (const col of requiredColumns) {
+      if (!existingCols.has(col.name)) {
+        this.db.exec(`ALTER TABLE turn_events ADD COLUMN ${col.name} ${col.definition}`);
+      }
+    }
   }
 
   private rememberSettledTurnKey(turnKey: string): void {
@@ -484,10 +666,35 @@ export class UsageLedger {
     const modelNullable = input.model?.trim() || null;
     const outcome = input.outcome?.trim() || "completed";
     const promptPreview = sanitizePromptPreview(input.promptPreview, 100);
+    const resultSummary = sanitizeTextPreview(input.resultSummary, 240, { stripMarkdown: true });
+    const changedFilesJson = input.changedFiles
+      ? JSON.stringify({
+          files: input.changedFiles.files.slice(0, 8),
+          totalFiles: toNonNegInt(input.changedFiles.totalFiles),
+          editCount: toNonNegInt(input.changedFiles.editCount),
+          shellCount: toNonNegInt(input.changedFiles.shellCount),
+        })
+      : null;
+    const toolCallCount = toNonNegInt(input.toolCallCount ?? 0);
+    const prUrl =
+      typeof input.prUrl === "string" && input.prUrl.trim()
+        ? redactSecrets(input.prUrl.trim())
+        : null;
+    const stopKind = normalizeStopKind(input.stopKind, outcome);
+    const asksUser = input.asksUser ? 1 : 0;
+    const nudgeKind = normalizeNudgeKind(input.nudgeKind);
+    const nudgeQuote = sanitizeTextPreview(input.nudgeQuote, 120, { stripMarkdown: true });
+    const quotaResetAt =
+      typeof input.quotaResetAt === "string" && input.quotaResetAt.trim()
+        ? input.quotaResetAt.trim()
+        : null;
 
     const retentionDays = input.retentionDays ?? this.getRetentionDays();
     const refMs = input.referenceNowMs ?? Math.max(Date.now(), finishedMs);
     const cutoffDate = computeCutoffDateLocal(refMs, retentionDays);
+    const receiptCutoffIso = new Date(
+      refMs - Math.max(7, Math.min(3650, Math.trunc(retentionDays))) * 86_400_000,
+    ).toISOString();
 
     const isCompleted = outcome === "completed" ? 1 : 0;
     const isFailed = outcome === "failed" ? 1 : 0;
@@ -498,13 +705,17 @@ export class UsageLedger {
         owner_id, owner_name, owner_email, owner_kind,
         workspace_id, branch, agent_id, provider, model,
         duration_ms, input_tokens, cached_input_tokens, output_tokens, cost_usd,
-        outcome, prompt_preview
+        outcome, prompt_preview,
+        result_summary, changed_files_json, tool_call_count, pr_url,
+        stop_kind, asks_user, nudge_kind, nudge_quote, quota_reset_at
       ) VALUES (
         ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
-        ?, ?
+        ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?
       )
     `);
 
@@ -537,6 +748,9 @@ export class UsageLedger {
     const pruneTurnsStmt = this.db.prepare(`
       DELETE FROM turn_events WHERE date < ?
     `);
+    const pruneReceiptsAgeStmt = this.db.prepare(`
+      DELETE FROM member_read_receipts WHERE updated_at < ?
+    `);
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -561,6 +775,15 @@ export class UsageLedger {
         delta.costUsd,
         outcome,
         promptPreview,
+        resultSummary,
+        changedFilesJson,
+        toolCallCount,
+        prUrl,
+        stopKind,
+        asksUser,
+        nudgeKind,
+        nudgeQuote,
+        quotaResetAt,
       );
 
       if (Number(res.changes) > 0) {
@@ -583,6 +806,7 @@ export class UsageLedger {
       }
 
       pruneTurnsStmt.run(cutoffDate);
+      pruneReceiptsAgeStmt.run(receiptCutoffIso);
       this.db.exec("COMMIT");
     } catch (err) {
       try {
@@ -659,7 +883,9 @@ export class UsageLedger {
         turn_id, timestamp, owner_id, owner_name,
         workspace_id, branch, agent_id, provider, model,
         duration_ms, input_tokens, cached_input_tokens, output_tokens, cost_usd,
-        outcome, prompt_preview
+        outcome, prompt_preview,
+        result_summary, changed_files_json, tool_call_count, pr_url,
+        stop_kind, asks_user, nudge_kind, nudge_quote, quota_reset_at
       FROM turn_events
       ${whereSql}
       ORDER BY timestamp DESC, id DESC
@@ -966,6 +1192,15 @@ export class UsageLedger {
       costUsd: roundUsd(Number(t.cost_usd) || 0),
       outcome: t.outcome,
       promptPreview: t.prompt_preview ?? null,
+      resultSummary: t.result_summary ?? null,
+      changedFiles: parseChangedFilesJson(t.changed_files_json),
+      toolCallCount: toNonNegInt(Number(t.tool_call_count) || 0),
+      prUrl: t.pr_url ?? null,
+      stopKind: normalizeStopKind(t.stop_kind, t.outcome),
+      asksUser: Number(t.asks_user) === 1,
+      nudgeKind: normalizeNudgeKind(t.nudge_kind),
+      nudgeQuote: t.nudge_quote ?? null,
+      quotaResetAt: t.quota_reset_at ?? null,
     }));
 
     return {
@@ -1185,6 +1420,457 @@ export class UsageLedger {
       memberToday,
       workspaceUsage: allWsRows.map(mapWorkspaceRow),
     };
+  }
+
+  markReadReceipt(input: MarkReadReceiptInput): ReadReceiptRecord {
+    const nowMs = input.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const existingRow = this.db
+      .prepare(
+        `
+        SELECT reader_key, agent_id, workspace_id, completion_at, read_at, snooze_until, ack_issue_key, updated_at
+        FROM member_read_receipts
+        WHERE reader_key = ? AND agent_id = ?
+      `,
+      )
+      .get(input.readerKey, input.agentId) as
+      | {
+          reader_key: string;
+          agent_id: string;
+          workspace_id: string | null;
+          completion_at: string | null;
+          read_at: string | null;
+          snooze_until: string | null;
+          ack_issue_key: string | null;
+          updated_at: string;
+        }
+      | undefined;
+
+    let workspaceId = input.workspaceId ?? existingRow?.workspace_id ?? null;
+    let completionAt = input.completionAt ?? existingRow?.completion_at ?? null;
+    let readAt = existingRow?.read_at ?? null;
+    let snoozeUntil = existingRow?.snooze_until ?? null;
+    let ackIssueKey = existingRow?.ack_issue_key ?? null;
+
+    if (input.action === "read") {
+      readAt = nowIso;
+      if (completionAt && compareIsoTimestamps(completionAt, readAt) > 0) {
+        const completionMs = parseIsoTimestampMs(completionAt);
+        readAt = completionMs !== null ? new Date(completionMs).toISOString() : completionAt;
+      }
+      snoozeUntil = null;
+      if (input.ackIssueKey) {
+        ackIssueKey = input.ackIssueKey;
+      }
+    } else if (input.action === "ack") {
+      if (input.ackIssueKey) {
+        ackIssueKey = input.ackIssueKey;
+      } else {
+        readAt = nowIso;
+        if (completionAt && compareIsoTimestamps(completionAt, readAt) > 0) {
+          const completionMs = parseIsoTimestampMs(completionAt);
+          readAt = completionMs !== null ? new Date(completionMs).toISOString() : completionAt;
+        }
+      }
+    } else if (input.action === "snooze_1h") {
+      snoozeUntil = new Date(nowMs + SNOOZE_DURATION_MS).toISOString();
+    } else if (input.action === "clear_snooze") {
+      snoozeUntil = null;
+    }
+
+    const upsertStmt = this.db.prepare(`
+      INSERT INTO member_read_receipts (
+        reader_key, agent_id, workspace_id, completion_at, read_at, snooze_until, ack_issue_key, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(reader_key, agent_id) DO UPDATE SET
+        workspace_id = COALESCE(excluded.workspace_id, member_read_receipts.workspace_id),
+        completion_at = COALESCE(excluded.completion_at, member_read_receipts.completion_at),
+        read_at = excluded.read_at,
+        snooze_until = excluded.snooze_until,
+        ack_issue_key = excluded.ack_issue_key,
+        updated_at = excluded.updated_at
+    `);
+
+    const trimCapStmt = this.db.prepare(`
+      DELETE FROM member_read_receipts
+      WHERE rowid NOT IN (
+        SELECT rowid FROM member_read_receipts ORDER BY updated_at DESC LIMIT ?
+      )
+    `);
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      upsertStmt.run(
+        input.readerKey,
+        input.agentId,
+        workspaceId,
+        completionAt,
+        readAt,
+        snoozeUntil,
+        ackIssueKey,
+        nowIso,
+      );
+      trimCapStmt.run(MAX_READ_RECEIPTS);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
+
+    return {
+      readerKey: input.readerKey,
+      agentId: input.agentId,
+      workspaceId,
+      completionAt,
+      readAt,
+      snoozeUntil,
+      acknowledgedIssueKey: ackIssueKey,
+      updatedAt: nowIso,
+    };
+  }
+
+  getReadReceiptsForReader(readerKey: string): Map<string, ReadReceiptRecord> {
+    const rows = this.db
+      .prepare(
+        `
+        SELECT reader_key, agent_id, workspace_id, completion_at, read_at, snooze_until, ack_issue_key, updated_at
+        FROM member_read_receipts
+        WHERE reader_key = ?
+      `,
+      )
+      .all(readerKey) as Array<{
+      reader_key: string;
+      agent_id: string;
+      workspace_id: string | null;
+      completion_at: string | null;
+      read_at: string | null;
+      snooze_until: string | null;
+      ack_issue_key: string | null;
+      updated_at: string;
+    }>;
+
+    const map = new Map<string, ReadReceiptRecord>();
+    for (const row of rows) {
+      map.set(row.agent_id, {
+        readerKey: row.reader_key,
+        agentId: row.agent_id,
+        workspaceId: row.workspace_id ?? null,
+        completionAt: row.completion_at ?? null,
+        readAt: row.read_at ?? null,
+        snoozeUntil: row.snooze_until ?? null,
+        acknowledgedIssueKey: row.ack_issue_key ?? null,
+        updatedAt: row.updated_at,
+      });
+    }
+    return map;
+  }
+
+  recordWorkspaceHandoff(input: {
+    workspaceId: string;
+    previousOwner: { id: string; name: string } | null;
+    currentOwner: { id: string; name: string } | null;
+    assignedAt?: string;
+  }): WorkspaceHandoffRecord {
+    const assignedAt = input.assignedAt ?? new Date().toISOString();
+    const record: WorkspaceHandoffRecord = {
+      workspaceId: input.workspaceId,
+      previousOwnerId: input.previousOwner?.id ?? null,
+      previousOwnerName: input.previousOwner?.name ?? null,
+      currentOwnerId: input.currentOwner?.id ?? null,
+      currentOwnerName: input.currentOwner?.name ?? null,
+      assignedAt,
+    };
+    this.db
+      .prepare(
+        `
+        INSERT INTO workspace_handoffs (
+          workspace_id, previous_owner_id, previous_owner_name,
+          current_owner_id, current_owner_name, assigned_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(workspace_id) DO UPDATE SET
+          previous_owner_id = excluded.previous_owner_id,
+          previous_owner_name = excluded.previous_owner_name,
+          current_owner_id = excluded.current_owner_id,
+          current_owner_name = excluded.current_owner_name,
+          assigned_at = excluded.assigned_at
+      `,
+      )
+      .run(
+        record.workspaceId,
+        record.previousOwnerId,
+        record.previousOwnerName,
+        record.currentOwnerId,
+        record.currentOwnerName,
+        record.assignedAt,
+      );
+    return record;
+  }
+
+  listWorkspaceHandoffs(workspaceIds?: readonly string[]): Map<string, WorkspaceHandoffRecord> {
+    interface HandoffRow {
+      workspace_id: string;
+      previous_owner_id: string | null;
+      previous_owner_name: string | null;
+      current_owner_id: string | null;
+      current_owner_name: string | null;
+      assigned_at: string;
+    }
+
+    const result = new Map<string, WorkspaceHandoffRecord>();
+    const mapRow = (row: HandoffRow) => {
+      result.set(row.workspace_id, {
+        workspaceId: row.workspace_id,
+        previousOwnerId: row.previous_owner_id ?? null,
+        previousOwnerName: row.previous_owner_name ?? null,
+        currentOwnerId: row.current_owner_id ?? null,
+        currentOwnerName: row.current_owner_name ?? null,
+        assignedAt: row.assigned_at,
+      });
+    };
+
+    if (workspaceIds !== undefined) {
+      const uniqueIds = Array.from(
+        new Set(workspaceIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
+      );
+      if (uniqueIds.length === 0) {
+        return result;
+      }
+      const chunkSize = 500;
+      for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+        const chunk = uniqueIds.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const rows = this.db
+          .prepare(
+            `
+            SELECT workspace_id, previous_owner_id, previous_owner_name,
+                   current_owner_id, current_owner_name, assigned_at
+            FROM workspace_handoffs
+            WHERE workspace_id IN (${placeholders})
+          `,
+          )
+          .all(...chunk) as unknown as HandoffRow[];
+        for (const row of rows) {
+          mapRow(row);
+        }
+      }
+      return result;
+    }
+
+    const rows = this.db
+      .prepare(
+        `
+        SELECT workspace_id, previous_owner_id, previous_owner_name,
+               current_owner_id, current_owner_name, assigned_at
+        FROM workspace_handoffs
+      `,
+      )
+      .all() as unknown as HandoffRow[];
+    for (const row of rows) {
+      mapRow(row);
+    }
+    return result;
+  }
+
+  private mapLatestTurnRow(t: TurnEventRow): LatestTurnSummaryRecord {
+    return {
+      turnId: t.turn_id ?? null,
+      timestamp: t.timestamp,
+      ownerId: t.owner_id,
+      ownerName: t.owner_name,
+      workspaceId: t.workspace_id ?? null,
+      branch: t.branch ?? null,
+      agentId: t.agent_id,
+      provider: t.provider,
+      model: t.model ?? null,
+      outcome: t.outcome,
+      promptPreview: t.prompt_preview ?? null,
+      resultSummary: t.result_summary ?? null,
+      changedFiles: parseChangedFilesJson(t.changed_files_json),
+      toolCallCount: toNonNegInt(Number(t.tool_call_count) || 0),
+      prUrl: t.pr_url ?? null,
+      stopKind: normalizeStopKind(t.stop_kind, t.outcome),
+      asksUser: Number(t.asks_user) === 1,
+      nudgeKind: normalizeNudgeKind(t.nudge_kind),
+      nudgeQuote: t.nudge_quote ?? null,
+      quotaResetAt: t.quota_reset_at ?? null,
+      cachedInputTokens: toNonNegInt(Number(t.cached_input_tokens) || 0),
+    };
+  }
+
+  getLatestTurnByAgentIds(agentIds: readonly string[]): Map<string, LatestTurnSummaryRecord> {
+    const result = new Map<string, LatestTurnSummaryRecord>();
+    const uniqueIds = Array.from(
+      new Set(agentIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
+    );
+    if (uniqueIds.length === 0) {
+      return result;
+    }
+    const chunkSize = 400;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `
+          SELECT
+            t.turn_id, t.timestamp, t.owner_id, t.owner_name,
+            t.workspace_id, t.branch, t.agent_id, t.provider, t.model,
+            t.duration_ms, t.input_tokens, t.cached_input_tokens, t.output_tokens, t.cost_usd,
+            t.outcome, t.prompt_preview,
+            t.result_summary, t.changed_files_json, t.tool_call_count, t.pr_url,
+            t.stop_kind, t.asks_user, t.nudge_kind, t.nudge_quote, t.quota_reset_at
+          FROM turn_events t
+          INNER JOIN (
+            SELECT agent_id, MAX(id) AS max_id
+            FROM turn_events
+            WHERE agent_id IN (${placeholders})
+            GROUP BY agent_id
+          ) latest ON latest.max_id = t.id
+        `,
+        )
+        .all(...chunk) as unknown as TurnEventRow[];
+      for (const row of rows) {
+        result.set(row.agent_id, this.mapLatestTurnRow(row));
+      }
+    }
+    return result;
+  }
+
+  getLatestTurnByWorkspaceIds(
+    workspaceIds?: readonly string[],
+  ): Map<string, LatestTurnSummaryRecord> {
+    const result = new Map<string, LatestTurnSummaryRecord>();
+    if (workspaceIds !== undefined) {
+      const uniqueIds = Array.from(
+        new Set(workspaceIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
+      );
+      if (uniqueIds.length === 0) {
+        return result;
+      }
+      const chunkSize = 400;
+      for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+        const chunk = uniqueIds.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const rows = this.db
+          .prepare(
+            `
+            SELECT
+              t.turn_id, t.timestamp, t.owner_id, t.owner_name,
+              t.workspace_id, t.branch, t.agent_id, t.provider, t.model,
+              t.duration_ms, t.input_tokens, t.cached_input_tokens, t.output_tokens, t.cost_usd,
+              t.outcome, t.prompt_preview,
+              t.result_summary, t.changed_files_json, t.tool_call_count, t.pr_url,
+              t.stop_kind, t.asks_user, t.nudge_kind, t.nudge_quote, t.quota_reset_at
+            FROM turn_events t
+            INNER JOIN (
+              SELECT workspace_id, MAX(id) AS max_id
+              FROM turn_events
+              WHERE workspace_id IN (${placeholders})
+              GROUP BY workspace_id
+            ) latest ON latest.max_id = t.id
+          `,
+          )
+          .all(...chunk) as unknown as TurnEventRow[];
+        for (const row of rows) {
+          if (row.workspace_id) {
+            result.set(row.workspace_id, this.mapLatestTurnRow(row));
+          }
+        }
+      }
+      return result;
+    }
+
+    const rows = this.db
+      .prepare(
+        `
+        SELECT
+          t.turn_id, t.timestamp, t.owner_id, t.owner_name,
+          t.workspace_id, t.branch, t.agent_id, t.provider, t.model,
+          t.duration_ms, t.input_tokens, t.cached_input_tokens, t.output_tokens, t.cost_usd,
+          t.outcome, t.prompt_preview,
+          t.result_summary, t.changed_files_json, t.tool_call_count, t.pr_url,
+          t.stop_kind, t.asks_user, t.nudge_kind, t.nudge_quote, t.quota_reset_at
+        FROM turn_events t
+        INNER JOIN (
+          SELECT workspace_id, MAX(id) AS max_id
+          FROM turn_events
+          WHERE workspace_id IS NOT NULL
+          GROUP BY workspace_id
+        ) latest ON latest.max_id = t.id
+      `,
+      )
+      .all() as unknown as TurnEventRow[];
+    for (const row of rows) {
+      if (row.workspace_id) {
+        result.set(row.workspace_id, this.mapLatestTurnRow(row));
+      }
+    }
+    return result;
+  }
+
+  queryTodayBudgetSpend(referenceNowMs?: number): {
+    date: string;
+    byMember: Map<string, number>;
+    byWorkspace: Map<string, number>;
+  } {
+    const todayStr = formatLocalDate(referenceNowMs ?? Date.now());
+    const memberRows = this.db
+      .prepare(
+        `
+        SELECT owner_id, ROUND(SUM(cost_usd), 8) AS spent_usd
+        FROM daily_rollups
+        WHERE date = ?
+        GROUP BY owner_id
+      `,
+      )
+      .all(todayStr) as Array<{ owner_id: string; spent_usd: number | null }>;
+
+    const wsRows = this.db
+      .prepare(
+        `
+        SELECT workspace_id, ROUND(SUM(cost_usd), 8) AS spent_usd
+        FROM turn_events
+        WHERE date = ? AND workspace_id IS NOT NULL
+        GROUP BY workspace_id
+      `,
+      )
+      .all(todayStr) as Array<{ workspace_id: string; spent_usd: number | null }>;
+
+    const byMember = new Map<string, number>();
+    for (const row of memberRows) {
+      byMember.set(row.owner_id, roundUsd(Number(row.spent_usd) || 0));
+    }
+    const byWorkspace = new Map<string, number>();
+    for (const row of wsRows) {
+      byWorkspace.set(row.workspace_id, roundUsd(Number(row.spent_usd) || 0));
+    }
+    return { date: todayStr, byMember, byWorkspace };
+  }
+
+  claimBudgetAlertOnce(input: ClaimBudgetAlertInput): boolean {
+    const triggeredAt = input.triggeredAt ?? new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `
+        INSERT OR IGNORE INTO budget_alert_events (
+          date, scope_kind, scope_id, level, triggered_at, spent_usd, limit_usd
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `,
+      )
+      .run(
+        input.date,
+        input.scopeKind,
+        input.scopeId,
+        input.level,
+        triggeredAt,
+        roundUsd(input.spentUsd),
+        roundUsd(input.limitUsd),
+      );
+    return Number(res.changes) > 0;
   }
 
   forgetAgent(agentId: string): void {

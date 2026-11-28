@@ -1,5 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { escapeCsvCell } from "./csv.js";
 import {
   createSystemBotOwnerMetadata,
   DEFAULT_TEAM_COLLAB_SETTINGS,
@@ -29,6 +30,7 @@ import {
 export {
   createSystemBotOwnerMetadata,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  escapeCsvCell,
   GitProviderKindSchema,
   MEMBER_ID_PATTERN,
   parseWorkspaceOwnerMetadata,
@@ -111,6 +113,7 @@ export const DiscoveredHostAccountSchema = z.object({
   sshKeyPathPreview: z.string().nullable(),
   isDefault: z.boolean(),
   alreadyInRoster: z.boolean(),
+  boundMemberId: z.string().nullable().default(null),
 });
 export type DiscoveredHostAccount = z.infer<typeof DiscoveredHostAccountSchema>;
 
@@ -214,6 +217,13 @@ export const teamCollabSyncHostAccountsRpc = defineRpc({
       overwriteExistingCredentials: z.boolean().default(false),
       targetMemberId: TeamMemberIdSchema.optional(),
     })
+    .refine(
+      (val) => !val.targetMemberId || (Array.isArray(val.loginNames) && val.loginNames.length > 0),
+      {
+        message: "loginNames must be provided as a non-empty array when targetMemberId is set",
+        path: ["loginNames"],
+      },
+    )
     .optional()
     .default({ overwriteExistingCredentials: false }),
   output: z.object({
@@ -318,6 +328,207 @@ export const DailyUsagePointSchema = z.object({
 });
 export type DailyUsagePoint = z.infer<typeof DailyUsagePointSchema>;
 
+export const TurnStopKindSchema = z.enum([
+  "completed",
+  "asks_user",
+  "quota",
+  "unfinished",
+  "silent",
+  "failed",
+  "canceled",
+]);
+export type TurnStopKind = z.infer<typeof TurnStopKindSchema>;
+
+export const TurnNudgeKindSchema = z.enum(["go-ahead", "keep-going"]);
+export type TurnNudgeKind = z.infer<typeof TurnNudgeKindSchema>;
+
+export const ChangedFilesSummarySchema = z.object({
+  files: z.array(z.string()).max(8).default([]),
+  totalFiles: z.number().int().nonnegative().default(0),
+  editCount: z.number().int().nonnegative().default(0),
+  shellCount: z.number().int().nonnegative().default(0),
+});
+export type ChangedFilesSummary = z.infer<typeof ChangedFilesSummarySchema>;
+
+export const LiveIssueKindSchema = z.enum(["looping", "stuck"]);
+export type LiveIssueKind = z.infer<typeof LiveIssueKindSchema>;
+
+export const LiveIssueSchema = z.object({
+  kind: LiveIssueKindSchema,
+  key: z.string().min(1),
+  toolName: z.string().nullable().default(null),
+  repeatCount: z.number().int().nonnegative().nullable().default(null),
+  silentMs: z.number().int().nonnegative().nullable().default(null),
+  summary: z.string(),
+  detectedAt: z.string(),
+});
+export type LiveIssue = z.infer<typeof LiveIssueSchema>;
+
+export const TodoProgressSchema = z.object({
+  total: z.number().int().nonnegative(),
+  completed: z.number().int().nonnegative(),
+  inProgress: z.number().int().nonnegative(),
+  activeText: z.string().nullable().default(null),
+});
+export type TodoProgress = z.infer<typeof TodoProgressSchema>;
+
+export const CacheWarmthStateSchema = z.enum(["warm", "expiring", "cold"]);
+export type CacheWarmthState = z.infer<typeof CacheWarmthStateSchema>;
+
+export const CacheWarmthEntrySchema = z.object({
+  agentId: z.string(),
+  workspaceId: z.string().nullable().optional(),
+  provider: z.string(),
+  ttlMs: z.number().int().positive(),
+  touchedAt: z.string(),
+  expiresAt: z.string(),
+  state: CacheWarmthStateSchema,
+  compacted: z.boolean().default(false),
+  estimated: z.boolean().default(false),
+});
+export type CacheWarmthEntry = z.infer<typeof CacheWarmthEntrySchema>;
+
+export const BudgetScopeKindSchema = z.enum(["member", "workspace"]);
+export type BudgetScopeKind = z.infer<typeof BudgetScopeKindSchema>;
+
+export const BudgetLevelSchema = z.enum(["ok", "warn_80", "limit_100"]);
+export type BudgetLevel = z.infer<typeof BudgetLevelSchema>;
+
+export const BudgetStatusEntrySchema = z.object({
+  scopeKind: BudgetScopeKindSchema,
+  scopeId: z.string(),
+  date: DateStringSchema,
+  spentUsd: z.number().nonnegative(),
+  limitUsd: z.number().positive(),
+  ratio: z.number().nonnegative(),
+  level: BudgetLevelSchema,
+});
+export type BudgetStatusEntry = z.infer<typeof BudgetStatusEntrySchema>;
+
+export const TriagePermissionKindSchema = z.enum(["tool", "plan", "question", "mode", "other"]);
+export type TriagePermissionKind = z.infer<typeof TriagePermissionKindSchema>;
+
+export const TriagePermissionActionSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  behavior: z.enum(["allow", "deny"]),
+  variant: z.enum(["primary", "secondary", "danger"]).optional(),
+  intent: z.enum(["implement", "implement_resume", "dismiss"]).optional(),
+  isPersistent: z.boolean().default(false),
+});
+export type TriagePermissionAction = z.infer<typeof TriagePermissionActionSchema>;
+
+export const TriagePermissionSummarySchema = z.object({
+  requestId: z.string(),
+  kind: TriagePermissionKindSchema,
+  name: z.string(),
+  title: z.string().nullable().default(null),
+  description: z.string().nullable().default(null),
+  command: z.string().nullable().default(null),
+  filePath: z.string().nullable().default(null),
+  canApproveInPlace: z.boolean().default(false),
+  actions: z.array(TriagePermissionActionSchema).default([]),
+});
+export type TriagePermissionSummary = z.infer<typeof TriagePermissionSummarySchema>;
+
+export const TriageStageSchema = z.enum([
+  "permission",
+  "question",
+  "error",
+  "live_issue",
+  "unread",
+  "delegated_running",
+  "running",
+  "idle",
+]);
+export type TriageStage = z.infer<typeof TriageStageSchema>;
+
+export const TriageAgentStatusSchema = z.enum([
+  "initializing",
+  "idle",
+  "running",
+  "error",
+  "closed",
+]);
+export type TriageAgentStatus = z.infer<typeof TriageAgentStatusSchema>;
+
+export const TriageItemSchema = z.object({
+  agentId: z.string(),
+  workspaceId: z.string().nullable().default(null),
+  parentAgentId: z.string().nullable().default(null),
+  isSubagent: z.boolean().default(false),
+  activeChildCount: z.number().int().nonnegative().default(0),
+  title: z.string().nullable().default(null),
+  provider: z.string(),
+  model: z.string().nullable().default(null),
+  branch: z.string().nullable().default(null),
+  status: TriageAgentStatusSchema,
+  owner: WorkspaceOwnerMetadataSchema.nullable().default(null),
+  stage: TriageStageSchema,
+  priority: z.number().int().nonnegative(),
+  attentionReason: z.enum(["finished", "error", "permission"]).nullable().default(null),
+  requiresAttention: z.boolean().default(false),
+  stopKind: TurnStopKindSchema.nullable().default(null),
+  asksUser: z.boolean().default(false),
+  nudgeKind: TurnNudgeKindSchema.nullable().default(null),
+  nudgeQuote: z.string().nullable().default(null),
+  quotaResetAt: z.string().nullable().default(null),
+  liveIssue: LiveIssueSchema.nullable().default(null),
+  todoProgress: TodoProgressSchema.nullable().default(null),
+  pendingPermissions: z.array(TriagePermissionSummarySchema).default([]),
+  promptPreview: z.string().nullable().default(null),
+  resultSummary: z.string().nullable().default(null),
+  changedFiles: ChangedFilesSummarySchema.nullable().default(null),
+  toolCallCount: z.number().int().nonnegative().default(0),
+  prUrl: z.string().nullable().default(null),
+  cacheWarmth: CacheWarmthEntrySchema.nullable().default(null),
+  lastActivityAt: z.string().nullable().default(null),
+  lastTurnEndedAt: z.string().nullable().default(null),
+  lastUserMessageAt: z.string().nullable().default(null),
+  latestTurnId: z.string().nullable().optional(),
+  activeTurnId: z.string().nullable().default(null),
+  isRead: z.boolean().default(false),
+  isSnoozed: z.boolean().default(false),
+  snoozeUntil: z.string().nullable().default(null),
+  acknowledgedIssueKey: z.string().nullable().default(null),
+});
+export type TriageItem = z.infer<typeof TriageItemSchema>;
+
+export const TriageCountsSchema = z.object({
+  permission: z.number().int().nonnegative().default(0),
+  question: z.number().int().nonnegative().default(0),
+  error: z.number().int().nonnegative().default(0),
+  liveIssue: z.number().int().nonnegative().default(0),
+  unread: z.number().int().nonnegative().default(0),
+  running: z.number().int().nonnegative().default(0),
+  delegatedRunning: z.number().int().nonnegative().default(0),
+  totalActionable: z.number().int().nonnegative().default(0),
+});
+export type TriageCounts = z.infer<typeof TriageCountsSchema>;
+
+export const WorkspaceHandoffBriefSchema = z.object({
+  workspaceId: z.string(),
+  previousOwnerId: z.string().nullable().default(null),
+  previousOwnerName: z.string().nullable().default(null),
+  currentOwnerId: z.string().nullable().default(null),
+  currentOwnerName: z.string().nullable().default(null),
+  assignedAt: z.string().nullable().default(null),
+  branch: z.string().nullable().default(null),
+  isDirty: z.boolean().nullable().default(null),
+  dirtyFileCount: z.number().int().nonnegative().nullable().default(null),
+  lastTurnAt: z.string().nullable().default(null),
+  lastTurnOwnerName: z.string().nullable().default(null),
+  promptPreview: z.string().nullable().default(null),
+  resultSummary: z.string().nullable().default(null),
+  changedFiles: ChangedFilesSummarySchema.nullable().default(null),
+  toolCallCount: z.number().int().nonnegative().default(0),
+  prUrl: z.string().nullable().default(null),
+  stopKind: TurnStopKindSchema.nullable().default(null),
+  asksUser: z.boolean().default(false),
+  blockingSummary: z.string().nullable().default(null),
+});
+export type WorkspaceHandoffBrief = z.infer<typeof WorkspaceHandoffBriefSchema>;
+
 export const RecentTurnRecordSchema = z.object({
   turnId: z.string().nullable(),
   timestamp: z.string(),
@@ -335,6 +546,15 @@ export const RecentTurnRecordSchema = z.object({
   costUsd: z.number().nonnegative(),
   outcome: z.string(),
   promptPreview: z.string().nullable(),
+  resultSummary: z.string().nullable().optional(),
+  changedFiles: ChangedFilesSummarySchema.nullable().optional(),
+  toolCallCount: z.number().int().nonnegative().optional(),
+  prUrl: z.string().nullable().optional(),
+  stopKind: TurnStopKindSchema.optional(),
+  asksUser: z.boolean().optional(),
+  nudgeKind: TurnNudgeKindSchema.nullable().optional(),
+  nudgeQuote: z.string().nullable().optional(),
+  quotaResetAt: z.string().nullable().optional(),
 });
 export type RecentTurnRecord = z.infer<typeof RecentTurnRecordSchema>;
 
@@ -353,6 +573,7 @@ export const teamCollabUsageQueryRpc = defineRpc({
     byMember: z.array(MemberUsageSummarySchema),
     dailySeries: z.array(DailyUsagePointSchema),
     recentTurns: z.array(RecentTurnRecordSchema),
+    budgetStatuses: z.array(BudgetStatusEntrySchema).optional(),
   }),
 });
 
@@ -387,6 +608,11 @@ export const WorkspaceUsageBriefSchema = z.object({
   todayCostUsd: z.number().nonnegative(),
   commitCount: z.number().int().nonnegative().default(0),
   lastTurnAt: z.string().nullable(),
+  lastResultSummary: z.string().nullable().optional(),
+  lastChangedFileCount: z.number().int().nonnegative().optional(),
+  lastStopKind: TurnStopKindSchema.nullable().optional(),
+  lastPrUrl: z.string().nullable().optional(),
+  budgetStatus: BudgetStatusEntrySchema.nullable().optional(),
 });
 export type WorkspaceUsageBrief = z.infer<typeof WorkspaceUsageBriefSchema>;
 
@@ -394,6 +620,7 @@ export const MemberTodayBriefSchema = z.object({
   ownerId: z.string(),
   turnsToday: z.number().int().nonnegative(),
   costTodayUsd: z.number().nonnegative(),
+  budgetStatus: BudgetStatusEntrySchema.nullable().optional(),
 });
 export type MemberTodayBrief = z.infer<typeof MemberTodayBriefSchema>;
 
@@ -428,7 +655,135 @@ export const teamCollabSidebarSnapshotRpc = defineRpc({
     memberToday: z.array(MemberTodayBriefSchema),
     workspaceUsage: z.array(WorkspaceUsageBriefSchema),
     workspaceGuards: z.array(WorkspaceGuardStateSchema),
+    budgetStatuses: z.array(BudgetStatusEntrySchema).optional(),
+    handoffs: z.array(WorkspaceHandoffBriefSchema).optional(),
   }),
+});
+
+export const TriageMarkReadActionSchema = z.enum(["read", "ack", "snooze_1h", "clear_snooze"]);
+export type TriageMarkReadAction = z.infer<typeof TriageMarkReadActionSchema>;
+
+export const teamCollabTriageSnapshotRpc = defineRpc({
+  name: "team_collab.triage.snapshot.request",
+  input: z
+    .object({
+      readerKey: z.string().trim().min(1).max(160).optional(),
+      memberId: z.string().trim().min(1).max(80).nullable().optional(),
+      deviceReaderId: z.string().trim().min(1).max(120).nullable().optional(),
+      sinceRevision: z.string().trim().min(1).max(80).nullable().optional(),
+      workspaceIds: z.array(z.string()).max(500).optional(),
+      includeIdle: z.boolean().default(false),
+    })
+    .optional()
+    .default({ includeIdle: false }),
+  output: z.object({
+    hostId: z.string(),
+    revision: z.string(),
+    unchanged: z.boolean().default(false),
+    generatedAt: z.string(),
+    readerKey: z.string(),
+    monitorActive: z.boolean().default(false),
+    items: z.array(TriageItemSchema).default([]),
+    handoffs: z.array(WorkspaceHandoffBriefSchema).default([]),
+    cacheWarmth: z.array(CacheWarmthEntrySchema).default([]),
+    budgetStatuses: z.array(BudgetStatusEntrySchema).default([]),
+    counts: TriageCountsSchema.default({
+      permission: 0,
+      question: 0,
+      error: 0,
+      liveIssue: 0,
+      unread: 0,
+      running: 0,
+      delegatedRunning: 0,
+      totalActionable: 0,
+    }),
+  }),
+});
+
+export const teamCollabTriageMarkReadRpc = defineRpc({
+  name: "team_collab.triage.mark_read.request",
+  input: z.object({
+    readerKey: z.string().trim().min(1).max(160).optional(),
+    memberId: z.string().trim().min(1).max(80).nullable().optional(),
+    deviceReaderId: z.string().trim().min(1).max(120).nullable().optional(),
+    agentId: z.string().trim().min(1),
+    workspaceId: z.string().trim().min(1).nullable().optional(),
+    action: TriageMarkReadActionSchema.default("read"),
+    ackIssueKey: z.string().trim().min(1).max(200).nullable().optional(),
+    completionAt: z.string().trim().min(1).nullable().optional(),
+  }),
+  output: z.object({
+    readerKey: z.string(),
+    agentId: z.string(),
+    action: TriageMarkReadActionSchema,
+    readAt: z.string().nullable(),
+    snoozeUntil: z.string().nullable(),
+    acknowledgedIssueKey: z.string().nullable(),
+    revision: z.string(),
+  }),
+});
+
+export const CLIENT_NOTIFICATION_FILTER_GET_RPC = "paseo.notifications.filter.get.request" as const;
+export const CLIENT_NOTIFICATION_FILTER_SET_RPC = "paseo.notifications.filter.set.request" as const;
+
+export const ClientNotificationFilterEventsSchema = z.object({
+  agentFinished: z.boolean().default(true),
+  agentPermission: z.boolean().default(true),
+  agentError: z.boolean().default(true),
+  terminal: z.boolean().default(true),
+  plugin: z.boolean().default(true),
+});
+export type ClientNotificationFilterEvents = z.infer<typeof ClientNotificationFilterEventsSchema>;
+
+export const ClientNotificationFilterSchema = z.object({
+  mode: z.enum(["all", "selected"]).default("all"),
+  ownerIds: z.array(z.string().trim().min(1)).default([]),
+  includeUnclaimed: z.boolean().default(false),
+  includeSystemBot: z.boolean().default(false),
+  events: ClientNotificationFilterEventsSchema.default({
+    agentFinished: true,
+    agentPermission: true,
+    agentError: true,
+    terminal: true,
+    plugin: true,
+  }),
+});
+export type ClientNotificationFilter = z.infer<typeof ClientNotificationFilterSchema>;
+export type ClientNotificationFilterInput = z.input<typeof ClientNotificationFilterSchema>;
+
+export const DEFAULT_CLIENT_NOTIFICATION_FILTER: ClientNotificationFilter = {
+  mode: "all",
+  ownerIds: [],
+  includeUnclaimed: false,
+  includeSystemBot: false,
+  events: {
+    agentFinished: true,
+    agentPermission: true,
+    agentError: true,
+    terminal: true,
+    plugin: true,
+  },
+};
+
+export const ClientNotificationFilterResponseSchema = z.object({
+  supported: z.boolean(),
+  clientId: z.string().nullable(),
+  filter: ClientNotificationFilterSchema,
+});
+export type ClientNotificationFilterResponse = z.infer<
+  typeof ClientNotificationFilterResponseSchema
+>;
+
+export const teamCollabNotificationFilterGetRpc = defineRpc({
+  name: CLIENT_NOTIFICATION_FILTER_GET_RPC,
+  input: z.object({}).optional().default({}),
+  output: ClientNotificationFilterResponseSchema,
+});
+
+export const teamCollabNotificationFilterSetRpc = defineRpc({
+  name: CLIENT_NOTIFICATION_FILTER_SET_RPC,
+  input: ClientNotificationFilterSchema,
+  output: ClientNotificationFilterResponseSchema,
 });
 
 export type TeamCollabRosterStatusInput = z.infer<typeof teamCollabRosterStatusRpc.input>;
@@ -447,3 +802,27 @@ export type TeamCollabUsageExportInput = z.infer<typeof teamCollabUsageExportRpc
 export type TeamCollabUsageExportOutput = z.infer<typeof teamCollabUsageExportRpc.output>;
 export type TeamCollabSidebarSnapshotInput = z.infer<typeof teamCollabSidebarSnapshotRpc.input>;
 export type TeamCollabSidebarSnapshotOutput = z.infer<typeof teamCollabSidebarSnapshotRpc.output>;
+export type TeamCollabTriageSnapshotInput = z.infer<typeof teamCollabTriageSnapshotRpc.input>;
+export type TeamCollabTriageSnapshotOutput = z.infer<typeof teamCollabTriageSnapshotRpc.output>;
+export type TeamCollabTriageMarkReadInput = z.infer<typeof teamCollabTriageMarkReadRpc.input>;
+export type TeamCollabTriageMarkReadOutput = z.infer<typeof teamCollabTriageMarkReadRpc.output>;
+
+export function resolveReaderKey(input?: {
+  readerKey?: string | null;
+  memberId?: string | null;
+  deviceReaderId?: string | null;
+}): string {
+  const direct = input?.readerKey?.trim();
+  if (direct) {
+    return direct;
+  }
+  const memberId = input?.memberId?.trim();
+  if (memberId) {
+    return `member:${memberId}`;
+  }
+  const deviceId = input?.deviceReaderId?.trim();
+  if (deviceId) {
+    return `device:${deviceId}`;
+  }
+  return "device:anonymous";
+}

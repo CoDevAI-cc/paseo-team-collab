@@ -1,6 +1,16 @@
 import { useSyncExternalStore } from "react";
 import type {
+  ClientNotificationFilter,
+  ClientNotificationFilterResponse,
   TeamCollabSidebarSnapshotOutput,
+  TeamCollabTriageMarkReadInput,
+  TeamCollabTriageMarkReadOutput,
+  TeamCollabTriageSnapshotInput,
+  TeamCollabTriageSnapshotOutput,
+  TeamCollabUsageExportInput,
+  TeamCollabUsageExportOutput,
+  TeamCollabUsageQueryInput,
+  TeamCollabUsageQueryOutput,
   TeamCollabWorkspaceAssignOutput,
 } from "../shared/contracts.js";
 import { readLocalHostIds } from "./web.js";
@@ -12,6 +22,19 @@ export interface TeamCollabHostEntry {
     memberId: string | null,
   ): Promise<TeamCollabWorkspaceAssignOutput>;
   fetchSnapshot(workspaceIds?: string[]): Promise<TeamCollabSidebarSnapshotOutput>;
+  fetchTriageSnapshot?(
+    input?: Partial<TeamCollabTriageSnapshotInput>,
+  ): Promise<TeamCollabTriageSnapshotOutput>;
+  markTriageRead?(input: TeamCollabTriageMarkReadInput): Promise<TeamCollabTriageMarkReadOutput>;
+  fetchUsageLedger?(
+    input?: Partial<TeamCollabUsageQueryInput>,
+  ): Promise<TeamCollabUsageQueryOutput>;
+  exportUsageLedger?(
+    input?: Partial<TeamCollabUsageExportInput>,
+  ): Promise<TeamCollabUsageExportOutput>;
+  setNotificationFilter?(
+    filter: ClientNotificationFilter,
+  ): Promise<ClientNotificationFilterResponse>;
   openUsageScreen(params?: Record<string, string>): void;
   openSettingsScreen(): void;
   latestSnapshot: TeamCollabSidebarSnapshotOutput | null;
@@ -24,6 +47,19 @@ export interface RegisterTeamCollabHostInput {
     memberId: string | null,
   ): Promise<TeamCollabWorkspaceAssignOutput>;
   fetchSnapshot(workspaceIds?: string[]): Promise<TeamCollabSidebarSnapshotOutput>;
+  fetchTriageSnapshot?(
+    input?: Partial<TeamCollabTriageSnapshotInput>,
+  ): Promise<TeamCollabTriageSnapshotOutput>;
+  markTriageRead?(input: TeamCollabTriageMarkReadInput): Promise<TeamCollabTriageMarkReadOutput>;
+  fetchUsageLedger?(
+    input?: Partial<TeamCollabUsageQueryInput>,
+  ): Promise<TeamCollabUsageQueryOutput>;
+  exportUsageLedger?(
+    input?: Partial<TeamCollabUsageExportInput>,
+  ): Promise<TeamCollabUsageExportOutput>;
+  setNotificationFilter?(
+    filter: ClientNotificationFilter,
+  ): Promise<ClientNotificationFilterResponse>;
   openUsageScreen(params?: Record<string, string>): void;
   openSettingsScreen(): void;
   latestSnapshot?: TeamCollabSidebarSnapshotOutput | null;
@@ -124,6 +160,19 @@ function rebuildAndEmitHostSnapshot(state: GlobalRegistryV1State): void {
         hostId: record.entry.hostId,
         assignWorkspace: record.entry.assignWorkspace,
         fetchSnapshot: record.entry.fetchSnapshot,
+        ...(record.entry.fetchTriageSnapshot
+          ? { fetchTriageSnapshot: record.entry.fetchTriageSnapshot }
+          : {}),
+        ...(record.entry.markTriageRead ? { markTriageRead: record.entry.markTriageRead } : {}),
+        ...(record.entry.fetchUsageLedger
+          ? { fetchUsageLedger: record.entry.fetchUsageLedger }
+          : {}),
+        ...(record.entry.exportUsageLedger
+          ? { exportUsageLedger: record.entry.exportUsageLedger }
+          : {}),
+        ...(record.entry.setNotificationFilter
+          ? { setNotificationFilter: record.entry.setNotificationFilter }
+          : {}),
         openUsageScreen: record.entry.openUsageScreen,
         openSettingsScreen: record.entry.openSettingsScreen,
         latestSnapshot: record.entry.latestSnapshot,
@@ -148,10 +197,12 @@ function mergePartialSnapshot(
   const updatedIds = new Set(workspaceIds);
   const usageMap = new Map(previous.workspaceUsage.map((u) => [u.workspaceId, u]));
   const guardMap = new Map(previous.workspaceGuards.map((g) => [g.workspaceId, g]));
+  const handoffMap = new Map((previous.handoffs ?? []).map((h) => [h.workspaceId, h]));
 
   for (const id of updatedIds) {
     usageMap.delete(id);
     guardMap.delete(id);
+    handoffMap.delete(id);
   }
   for (const u of incoming.workspaceUsage) {
     usageMap.set(u.workspaceId, u);
@@ -159,6 +210,15 @@ function mergePartialSnapshot(
   for (const g of incoming.workspaceGuards) {
     guardMap.set(g.workspaceId, g);
   }
+  for (const h of incoming.handoffs ?? []) {
+    handoffMap.set(h.workspaceId, h);
+  }
+
+  const mergedBudgetStatuses = incoming.budgetStatuses ?? previous.budgetStatuses;
+  const mergedHandoffs =
+    incoming.handoffs !== undefined || previous.handoffs !== undefined
+      ? Array.from(handoffMap.values())
+      : undefined;
 
   return {
     hostId: incoming.hostId,
@@ -167,6 +227,8 @@ function mergePartialSnapshot(
     memberToday: incoming.memberToday,
     workspaceUsage: Array.from(usageMap.values()),
     workspaceGuards: Array.from(guardMap.values()),
+    ...(mergedBudgetStatuses !== undefined ? { budgetStatuses: mergedBudgetStatuses } : {}),
+    ...(mergedHandoffs !== undefined ? { handoffs: mergedHandoffs } : {}),
   };
 }
 
@@ -193,8 +255,32 @@ export function registerTeamCollabHost(
       }
       return snap;
     },
+    ...(input.fetchTriageSnapshot
+      ? {
+          fetchTriageSnapshot: async (triageInput) => {
+            const snap = await input.fetchTriageSnapshot!(triageInput);
+            if (!disposed && entry.hostId === null && snap.hostId) {
+              entry.hostId = snap.hostId;
+              rebuildAndEmitHostSnapshot(state);
+            }
+            return snap;
+          },
+        }
+      : {}),
+    ...(input.markTriageRead
+      ? { markTriageRead: (markInput) => input.markTriageRead!(markInput) }
+      : {}),
+    ...(input.fetchUsageLedger
+      ? { fetchUsageLedger: (usageInput) => input.fetchUsageLedger!(usageInput) }
+      : {}),
+    ...(input.exportUsageLedger
+      ? { exportUsageLedger: (exportInput) => input.exportUsageLedger!(exportInput) }
+      : {}),
     openUsageScreen: (params) => input.openUsageScreen(params),
     openSettingsScreen: () => input.openSettingsScreen(),
+    ...(input.setNotificationFilter
+      ? { setNotificationFilter: (filter) => input.setNotificationFilter!(filter) }
+      : {}),
   };
 
   state.instances.set(instanceId, { instanceId, order, entry });

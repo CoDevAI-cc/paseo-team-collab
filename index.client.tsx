@@ -6,7 +6,12 @@ import type {
 import {
   parseWorkspaceOwnerMetadata,
   SYSTEM_BOT_MEMBER_ID,
+  teamCollabNotificationFilterSetRpc,
   teamCollabSidebarSnapshotRpc,
+  teamCollabTriageMarkReadRpc,
+  teamCollabTriageSnapshotRpc,
+  teamCollabUsageExportRpc,
+  teamCollabUsageQueryRpc,
   teamCollabWorkspaceAssignRpc,
 } from "./shared/contracts.js";
 import { placeTeamCollabSidebar, registerTeamCollabHost } from "./client/host-registry.js";
@@ -100,6 +105,28 @@ export default function contribute(client: PluginClientContext) {
       }
       return snap;
     },
+    fetchTriageSnapshot: async (input) => {
+      const snap = await client.rpc(teamCollabTriageSnapshotRpc, {
+        includeIdle: false,
+        ...input,
+      });
+      if (snap.hostId) {
+        publishResolvedHostId(snap.hostId);
+      }
+      return snap;
+    },
+    markTriageRead: (input) => client.rpc(teamCollabTriageMarkReadRpc, input),
+    fetchUsageLedger: (input) =>
+      client.rpc(teamCollabUsageQueryRpc, {
+        limitTurns: 60,
+        ...input,
+      }),
+    exportUsageLedger: (input) =>
+      client.rpc(teamCollabUsageExportRpc, {
+        format: "csv",
+        ...input,
+      }),
+    setNotificationFilter: (filter) => client.rpc(teamCollabNotificationFilterSetRpc, filter),
     openUsageScreen: openUsageScreenWithParams,
     openSettingsScreen,
   });

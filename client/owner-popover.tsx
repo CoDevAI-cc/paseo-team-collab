@@ -13,6 +13,7 @@ import {
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_OWNER_META_KEY,
   teamCollabRosterStatusRpc,
+  teamCollabSidebarSnapshotRpc,
   teamCollabSyncHostAccountsRpc,
   teamCollabWorkspaceAssignRpc,
   type DiscoveredHostAccount,
@@ -20,7 +21,9 @@ import {
   type MemberCredentialStatus,
   type RosterMemberStatus,
   type TeamCollabPolicies,
+  type WorkspaceHandoffBrief,
 } from "../shared/contracts.js";
+import { HandoffBriefCard } from "./handoff-card.js";
 import { messages } from "./messages.js";
 import { ActionButton, monoFontFamily, StatusTag, type StatusTone } from "./ui-primitives.js";
 import { useDefaultMemberId } from "./web.js";
@@ -74,6 +77,7 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
   const { t } = useTranslation(messages);
   const toast = useToast();
   const queryRoster = useRpc(teamCollabRosterStatusRpc);
+  const querySidebarSnap = useRpc(teamCollabSidebarSnapshotRpc);
   const syncHostAccounts = useRpc(teamCollabSyncHostAccountsRpc);
   const assignWorkspace = useRpc(teamCollabWorkspaceAssignRpc);
 
@@ -243,10 +247,12 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
   const [members, setMembers] = useState<RosterMemberStatus[]>([]);
   const [discoveredAccounts, setDiscoveredAccounts] = useState<DiscoveredHostAccount[]>([]);
   const [policies, setPolicies] = useState<TeamCollabPolicies | null>(null);
+  const [handoffBrief, setHandoffBrief] = useState<WorkspaceHandoffBrief | null>(null);
   const [assigningId, setAssigningId] = useState<AssigningTarget>(null);
 
   useEffect(() => {
     let cancelled = false;
+    setHandoffBrief(null);
     void queryRoster({})
       .then((res) => {
         if (cancelled) return;
@@ -257,10 +263,19 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
       .catch(() => {
         // Ignore background refresh error inside popover
       });
+    void querySidebarSnap({ workspaceIds: [workspaceId] })
+      .then((snap) => {
+        if (cancelled) return;
+        const matched = snap.handoffs?.find((h) => h.workspaceId === workspaceId) ?? null;
+        setHandoffBrief(matched);
+      })
+      .catch(() => {
+        // Older hosts may not include handoffs; fail silently
+      });
     return () => {
       cancelled = true;
     };
-  }, [queryRoster, rosterRefreshVersion]);
+  }, [queryRoster, querySidebarSnap, rosterRefreshVersion, workspaceId]);
 
   const owner = useMemo(() => {
     return parseWorkspaceOwnerMetadata(workspaceSnap?.rawOwner) ?? liveRecord?.owner ?? null;
@@ -664,6 +679,11 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
           </View>
         )}
       </View>
+
+      {/* Latest Workspace Handoff Brief (when available) */}
+      {handoffBrief ? (
+        <HandoffBriefCard brief={handoffBrief} compact theme={theme} layout={layout} />
+      ) : null}
 
       {/* Member & Discovered Host Picker (host popover surface already provides outer scroll container) */}
       <View style={styles.scrollContentStack}>

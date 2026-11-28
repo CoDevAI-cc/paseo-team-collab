@@ -20,9 +20,15 @@ import {
   requiresTeammateRunningConfirmation,
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
+import { formatHandoffBriefText } from "./handoff-card.js";
 import { messages } from "./messages.js";
 import { assignCrossHostWorkspace } from "./remote-workspaces.js";
-import { formatCompactNumber, formatUsd, monoFontFamily } from "./ui-primitives.js";
+import {
+  computeCacheWarmthDisplay,
+  formatCompactNumber,
+  formatUsd,
+  monoFontFamily,
+} from "./ui-primitives.js";
 import {
   canShowFloatingDetailCard,
   showFloatingDetailCard,
@@ -499,6 +505,24 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     );
   }, [closeRowMenu, item.branch, t, toast]);
 
+  const handoffBrief = item.triage?.handoff ?? null;
+
+  const handleCopyHandoff = useCallback(async () => {
+    if (!handoffBrief) return;
+    const text = formatHandoffBriefText(handoffBrief, {
+      hostLabel: item.hostName ?? item.hostId,
+      workspaceTitle: item.title,
+      t: (key, params) => t(key, params),
+    });
+    if (!text) return;
+    try {
+      await copyText(text);
+      toast.show(t("handoff.toastCopied"), { variant: "success" });
+    } catch {
+      toast.error(t("handoff.toastCopyFailed"));
+    }
+  }, [handoffBrief, item.hostId, item.hostName, item.title, t, toast]);
+
   const detailRows: readonly FloatingDetailRowSpec[] = useMemo(() => {
     const rows: FloatingDetailRowSpec[] = [];
 
@@ -632,8 +656,47 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       });
     }
 
+    // 7. Latest workspace handoff brief
+    if (handoffBrief) {
+      const summaryParts: string[] = [];
+      if (handoffBrief.previousOwnerName) {
+        summaryParts.push(t("handoff.previousOwnerOnly", { from: handoffBrief.previousOwnerName }));
+      }
+      if (handoffBrief.blockingSummary) {
+        summaryParts.push(handoffBrief.blockingSummary);
+      }
+      const primaryText =
+        handoffBrief.resultSummary ||
+        handoffBrief.blockingSummary ||
+        handoffBrief.promptPreview ||
+        summaryParts.join(" · ");
+      const fileCount = handoffBrief.changedFiles
+        ? Math.max(handoffBrief.changedFiles.totalFiles, handoffBrief.changedFiles.files.length)
+        : 0;
+      const subParts: string[] = [];
+      if (handoffBrief.previousOwnerName && primaryText !== summaryParts.join(" · ")) {
+        subParts.push(t("handoff.previousOwnerOnly", { from: handoffBrief.previousOwnerName }));
+      }
+      if (fileCount > 0) {
+        subParts.push(t("triage.changedFilesShort", { count: fileCount }));
+      }
+      if (handoffBrief.prUrl) {
+        subParts.push(handoffBrief.prUrl);
+      }
+      if (primaryText) {
+        rows.push({
+          label: t("handoff.title"),
+          value: primaryText,
+          subvalue: subParts.length > 0 ? subParts.join(" · ") : undefined,
+          valueColor: handoffBrief.blockingSummary
+            ? theme.colors.statusWarning
+            : theme.colors.foreground,
+        });
+      }
+    }
+
     return rows;
-  }, [item, t, theme.colors]);
+  }, [handoffBrief, item, t, theme.colors]);
 
   const floatingPayload: FloatingDetailCardUpdateSpec = useMemo(
     () => ({
@@ -642,6 +705,13 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       rows: detailRows,
       labels: item.labels,
       labelsHeading: t("sidebarRow.detailLabelsLabel"),
+      actionButton: handoffBrief
+        ? {
+            label: t("handoff.copyAction"),
+            copiedLabel: t("handoff.copiedAction"),
+            onPress: handleCopyHandoff,
+          }
+        : null,
       colors: {
         surface1: theme.colors.surface1,
         surface2: theme.colors.surface2,
@@ -650,7 +720,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
         foregroundMuted: theme.colors.foregroundMuted,
       },
     }),
-    [detailRows, item.labels, item.title, t, theme.colors],
+    [detailRows, handleCopyHandoff, handoffBrief, item.labels, item.title, t, theme.colors],
   );
 
   const latestFloatingPayloadRef = useRef(floatingPayload);
@@ -717,9 +787,17 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     floatingCardHandleRef.current.update(floatingPayload);
   }, [floatingPayload, hoverCardOpen]);
 
+  const topUrgencyBadge = item.triage?.topUrgencyBadge ?? null;
+  const urgencyHasError =
+    topUrgencyBadge?.kind === "stop_error" || topUrgencyBadge?.kind === "live_issue";
+  const urgencyHasWarn =
+    topUrgencyBadge?.kind === "permission" || topUrgencyBadge?.kind === "question";
+  const urgencyHasUnread = topUrgencyBadge?.kind === "unread";
+
   const isRunning = item.agentStatus === "running" || item.runningAgentCount > 0;
-  const isWarning = item.agentStatus === "needs_input" || Boolean(item.guard?.commitPushBlocked);
-  const isError = item.agentStatus === "error";
+  const isWarning =
+    item.agentStatus === "needs_input" || Boolean(item.guard?.commitPushBlocked) || urgencyHasWarn;
+  const isError = item.agentStatus === "error" || urgencyHasError;
   const isUnclaimedOnTeamHost = item.teamCollabEnabledOnHost && item.owner === null;
 
   let railColor: string | null = null;
@@ -727,7 +805,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     railColor = theme.colors.statusDanger;
   } else if (isWarning) {
     railColor = theme.colors.statusWarning;
-  } else if (isRunning) {
+  } else if (isRunning || urgencyHasUnread) {
     railColor = theme.colors.accent;
   } else if (active) {
     railColor = theme.colors.accent;
@@ -832,6 +910,84 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
         </Text>
       </View>
     );
+  }
+
+  let urgencyMarkerNode: React.ReactNode = null;
+  if (topUrgencyBadge) {
+    let badgeText: string | null = null;
+    let badgeColor = theme.colors.foregroundMuted;
+    let badgeIcon: string | null = null;
+    let badgeMono = false;
+
+    if (topUrgencyBadge.kind === "permission") {
+      badgeText = t("sidebarRow.urgencyPermission");
+      badgeColor = theme.colors.statusWarning;
+      badgeIcon = "ShieldAlert";
+    } else if (topUrgencyBadge.kind === "question") {
+      badgeText = t("sidebarRow.urgencyQuestion");
+      badgeColor = theme.colors.statusWarning;
+      badgeIcon = "MessageSquare";
+    } else if (topUrgencyBadge.kind === "stop_error") {
+      badgeColor = theme.colors.statusDanger;
+      badgeIcon = "CircleAlert";
+      if (topUrgencyBadge.stopKind === "quota") {
+        badgeText = t("sidebarRow.urgencyQuota");
+      } else {
+        badgeText = t("sidebarRow.urgencyStopError");
+      }
+    } else if (topUrgencyBadge.kind === "live_issue") {
+      badgeColor = theme.colors.statusDanger;
+      badgeIcon = "AlertTriangle";
+      badgeText =
+        topUrgencyBadge.liveIssueKind === "looping"
+          ? t("sidebarRow.urgencyLooping")
+          : t("sidebarRow.urgencyStuck");
+    } else if (topUrgencyBadge.kind === "unread") {
+      badgeText = t("sidebarRow.urgencyUnread");
+      badgeColor = theme.colors.accent;
+    } else if (topUrgencyBadge.kind === "cache_warmth" && topUrgencyBadge.cacheWarmth) {
+      const display = computeCacheWarmthDisplay(topUrgencyBadge.cacheWarmth, nowMs);
+      if (display.state !== "cold") {
+        badgeIcon = "Clock";
+        badgeMono = true;
+        badgeColor =
+          display.state === "expiring" ? theme.colors.statusWarning : theme.colors.foregroundMuted;
+        badgeText = display.estimated
+          ? t("triage.cacheEstimatedCountdown", { time: display.countdownText })
+          : t("triage.cacheCountdown", { time: display.countdownText });
+      }
+    }
+
+    if (badgeText) {
+      urgencyMarkerNode = (
+        <View style={styles.metaSegment}>
+          <Text style={[styles.metaDotSep, { color: theme.colors.foregroundMuted }]}>·</Text>
+          <View
+            style={[
+              styles.inlinePillBadge,
+              {
+                backgroundColor: theme.colors.surface2,
+                borderColor: theme.colors.border,
+              },
+            ]}
+          >
+            {badgeIcon ? <Icon name={badgeIcon} size={10} color={badgeColor} /> : null}
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.inlinePillText,
+                {
+                  color: badgeColor,
+                  fontFamily: badgeMono ? mono : undefined,
+                },
+              ]}
+            >
+              {badgeText}
+            </Text>
+          </View>
+        </View>
+      );
+    }
   }
 
   let guardMarkerNode: React.ReactNode = null;
@@ -1009,6 +1165,9 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
 
           {/* Attribution Badge */}
           {attributionBadgeNode}
+
+          {/* Single Highest-Priority Triage / Cache Urgency Badge */}
+          {urgencyMarkerNode}
 
           {/* Guard / Worktree Isolation Marker */}
           {guardMarkerNode}
@@ -1286,6 +1445,17 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                   </Text>
                 </View>
               ))}
+            </View>
+          ) : null}
+          {handoffBrief ? (
+            <View style={styles.inlineConfirmBtns}>
+              <InlineSmallButton
+                label={t("handoff.copyAction")}
+                variant="secondary"
+                isCompactOrTouch={isCompactOrTouch}
+                theme={theme}
+                onPress={() => void handleCopyHandoff()}
+              />
             </View>
           ) : null}
         </View>

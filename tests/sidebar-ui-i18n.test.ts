@@ -138,11 +138,18 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
   it("enforces strict @getpaseo/plugin import boundaries and .js relative specifiers across sidebar client modules", () => {
     const checkedFiles = [
       "index.client.tsx",
+      "client/federated-observability.ts",
+      "client/handoff-card.tsx",
+      "client/host-registry.ts",
+      "client/in-place-actions.tsx",
+      "client/owner-popover.tsx",
       "client/remote-workspaces.ts",
       "client/sidebar-row.tsx",
       "client/sidebar-view.tsx",
+      "client/triage-view.tsx",
       "client/usage-screen.tsx",
       "client/settings-screen.tsx",
+      "client/ui-primitives.tsx",
       "client/web.ts",
     ];
 

@@ -907,28 +907,32 @@ export async function defaultFetchGiteaUserProfile(params: {
   }
 }
 
-export function isAlreadyInRoster(
+export function findBoundMemberId(
   suggestedId: string,
   giteaUsername: string | null,
   existingRosterMembers: readonly TeamMemberProfile[],
   options?: {
     giteaUrl?: string | null;
+    gitProvider?: GitProviderKind | null;
     memberGiteaUrls?: Readonly<Record<string, string | null | undefined>>;
     memberPlatformBindings?: Readonly<Record<string, readonly MemberPlatformBindingHint[]>>;
   },
-): boolean {
+): string | null {
   const lowerGiteaUser = giteaUsername?.toLowerCase() ?? null;
-  const normalizedAccUrl = parseGiteaEndpoint(options?.giteaUrl)?.baseUrl ?? null;
-  const normalizedAccHost = parseGiteaEndpoint(options?.giteaUrl)?.host ?? null;
+  const parsedAccUrl = parseGiteaEndpoint(options?.giteaUrl);
+  const normalizedAccUrl = parsedAccUrl?.baseUrl ?? null;
+  const normalizedAccHost = parsedAccUrl?.host ?? null;
 
-  return existingRosterMembers.some((m) => {
-    if (m.id === suggestedId) {
-      return true;
-    }
-
-    const bindings = options?.memberPlatformBindings?.[m.id];
-    if (bindings && bindings.length > 0 && normalizedAccHost) {
-      const boundMatch = bindings.some((b) => {
+  if (options?.memberPlatformBindings && normalizedAccHost) {
+    const boundMember = existingRosterMembers.find((m) => {
+      const bindings = options.memberPlatformBindings?.[m.id];
+      if (!bindings || bindings.length === 0) {
+        return false;
+      }
+      return bindings.some((b) => {
+        if (options.gitProvider && b.provider && b.provider !== options.gitProvider) {
+          return false;
+        }
         const boundParsed = parseGiteaEndpoint(b.serverUrl);
         if (!boundParsed || boundParsed.host !== normalizedAccHost) {
           return false;
@@ -938,22 +942,59 @@ export function isAlreadyInRoster(
         }
         return true;
       });
-      if (boundMatch) {
-        return true;
-      }
+    });
+    if (boundMember) {
+      return boundMember.id;
     }
+  }
 
-    const existingUsername = (m.gitUsername || m.giteaUsername || m.githubUsername)?.toLowerCase();
-    if (lowerGiteaUser !== null && existingUsername === lowerGiteaUser) {
+  const byId = existingRosterMembers.find((m) => m.id === suggestedId);
+  if (byId) {
+    return byId.id;
+  }
+
+  if (lowerGiteaUser !== null) {
+    const byLegacyUsername = existingRosterMembers.find((m) => {
+      if (options?.gitProvider === "github") {
+        if (m.gitProvider !== "github" && !m.githubUsername) {
+          return false;
+        }
+        const ghUser = (m.githubUsername ?? m.gitUsername)?.toLowerCase();
+        return ghUser === lowerGiteaUser;
+      }
+      const existingUsername = (
+        m.giteaUsername || (m.gitProvider !== "github" ? m.gitUsername : undefined)
+      )?.toLowerCase();
+      if (existingUsername !== lowerGiteaUser) {
+        return false;
+      }
       const normalizedExistingUrl =
         parseGiteaEndpoint(options?.memberGiteaUrls?.[m.id])?.baseUrl ?? null;
       if (normalizedExistingUrl && normalizedAccUrl && normalizedExistingUrl !== normalizedAccUrl) {
         return false;
       }
       return true;
+    });
+    if (byLegacyUsername) {
+      return byLegacyUsername.id;
     }
-    return false;
-  });
+  }
+
+  return null;
+}
+
+export function isAlreadyInRoster(
+  suggestedId: string,
+  giteaUsername: string | null,
+  existingRosterMembers: readonly TeamMemberProfile[],
+  options?: {
+    giteaUrl?: string | null;
+    gitProvider?: GitProviderKind | null;
+    memberGiteaUrls?: Readonly<Record<string, string | null | undefined>>;
+    memberPlatformBindings?: Readonly<Record<string, readonly MemberPlatformBindingHint[]>>;
+  },
+): boolean {
+  return findBoundMemberId(suggestedId, giteaUsername, existingRosterMembers, options) !== null;
 }
 
 export function inferServerHintFromRemoteUrl(remoteUrl: string): DetectedServerHint | null {
@@ -1184,9 +1225,17 @@ export async function discoverHostAccountsWithSecrets(
       const tokenPreview = maskSecret(login.token);
       const sshKeyPathPreview = formatSshKeyPathPreview(login.sshKeyPath ?? undefined);
 
+      const provider = login.gitProvider ?? "gitea";
+      const boundMemberId = findBoundMemberId(suggestedId, effectiveGiteaUsername, existingRoster, {
+        giteaUrl: login.giteaUrl,
+        gitProvider: provider,
+        memberGiteaUrls: existingMemberGiteaUrls,
+        memberPlatformBindings: existingMemberPlatformBindings,
+      });
+
       const publicAccount = DiscoveredHostAccountSchema.parse({
         source: login.source ?? "tea",
-        gitProvider: login.gitProvider ?? "gitea",
+        gitProvider: provider,
         loginName: login.loginName,
         suggestedId,
         suggestedName,
@@ -1198,11 +1247,8 @@ export async function discoverHostAccountsWithSecrets(
         hasSshKey: sshKeyPathPreview !== null,
         sshKeyPathPreview,
         isDefault: login.isDefault,
-        alreadyInRoster: isAlreadyInRoster(suggestedId, effectiveGiteaUsername, existingRoster, {
-          giteaUrl: login.giteaUrl,
-          memberGiteaUrls: existingMemberGiteaUrls,
-          memberPlatformBindings: existingMemberPlatformBindings,
-        }),
+        alreadyInRoster: boundMemberId !== null,
+        boundMemberId,
       });
 
       results.push({
@@ -1224,6 +1270,7 @@ export async function discoverHostAccountsWithSecrets(
     const suggestedName = gitGlobalName || gitGlobalEmailPrefix || suggestedId;
     const suggestedEmail = gitGlobalEmail || `${suggestedId}@git.local`;
     const loginName = gitGlobalEmailPrefix || suggestedId;
+    const boundMemberId = findBoundMemberId(suggestedId, null, existingRoster);
 
     const publicAccount = DiscoveredHostAccountSchema.parse({
       source: "git-global",
@@ -1239,7 +1286,8 @@ export async function discoverHostAccountsWithSecrets(
       hasSshKey: false,
       sshKeyPathPreview: null,
       isDefault: true,
-      alreadyInRoster: isAlreadyInRoster(suggestedId, null, existingRoster),
+      alreadyInRoster: boundMemberId !== null,
+      boundMemberId,
     });
 
     results.push({

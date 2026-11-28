@@ -354,6 +354,7 @@ describe("SecretStore & maskSecret", () => {
       sshKeyPathPreview: expect.any(String),
       isDefault: true,
       alreadyInRoster: false,
+      boundMemberId: null,
     });
 
     expect(accounts[1]).toEqual({
@@ -371,6 +372,7 @@ describe("SecretStore & maskSecret", () => {
       sshKeyPathPreview: null,
       isDefault: false,
       alreadyInRoster: false,
+      boundMemberId: null,
     });
 
     // When Gitea API fetchUserProfile returns full_name & email, it takes priority over git-global/fallback
@@ -474,9 +476,9 @@ describe("SecretStore & maskSecret", () => {
     };
 
     try {
-      // 1. Initial status query auto-seeds both tea logins into roster.json and 0600 secrets.json
+      // 1. Initial status query auto-seeds ONLY the primary default tea login into roster.json and 0600 secrets.json
       const initialStatus = await callRpc(teamCollabRosterStatusRpc, undefined);
-      expect(initialStatus.members.map((m) => m.id)).toEqual(["jerry", "release-bot"]);
+      expect(initialStatus.members.map((m) => m.id)).toEqual(["jerry"]);
       expect(initialStatus.members[0]).toMatchObject({
         id: "jerry",
         name: "Jerry Chen",
@@ -490,16 +492,27 @@ describe("SecretStore & maskSecret", () => {
         },
       });
       expect(initialStatus.discoveredAccounts).toHaveLength(2);
-      expect(initialStatus.discoveredAccounts.every((a) => a.alreadyInRoster)).toBe(true);
+      expect(
+        initialStatus.discoveredAccounts.find((a) => a.loginName === "jerry-main"),
+      ).toMatchObject({
+        alreadyInRoster: true,
+        boundMemberId: "jerry",
+      });
+      expect(
+        initialStatus.discoveredAccounts.find((a) => a.loginName === "release-bot"),
+      ).toMatchObject({
+        alreadyInRoster: false,
+        boundMemberId: null,
+      });
 
       const secretsPath = path.join(dataDir, "secrets.json");
       expect(fs.existsSync(secretsPath)).toBe(true);
       expect(fs.statSync(secretsPath).mode & 0o777).toBe(0o600);
       const rawSecrets = JSON.parse(fs.readFileSync(secretsPath, "utf8"));
       expect(rawSecrets.secrets.jerry.giteaToken).toBe("gta_jerry_seed_token_1122");
-      expect(rawSecrets.secrets["release-bot"].giteaToken).toBe("gta_release_seed_token_3344");
+      expect(rawSecrets.secrets["release-bot"]).toBeUndefined();
 
-      // 2. Remove both members explicitly -> must NOT resurrect on subsequent status queries or unlabeled sync
+      // 2. Remove jerry and mark release-bot removed -> must NOT resurrect on subsequent status queries or unlabeled sync
       await callRpc(teamCollabMemberRemoveRpc, { memberId: "jerry" });
       await callRpc(teamCollabMemberRemoveRpc, { memberId: "release-bot" });
 
@@ -508,6 +521,10 @@ describe("SecretStore & maskSecret", () => {
       expect(afterRemoveStatus.discoveredAccounts.map((a) => a.alreadyInRoster)).toEqual([
         false,
         false,
+      ]);
+      expect(afterRemoveStatus.discoveredAccounts.map((a) => a.boundMemberId)).toEqual([
+        null,
+        null,
       ]);
 
       // Unlabeled sync without loginNames must also respect removedIds
@@ -522,11 +539,17 @@ describe("SecretStore & maskSecret", () => {
       expect(explicitSync.importedIds).toEqual(["jerry"]);
       expect(explicitSync.members.map((m) => m.id)).toEqual(["jerry"]);
       expect(
-        explicitSync.discoveredAccounts.find((a) => a.loginName === "jerry-main")?.alreadyInRoster,
-      ).toBe(true);
+        explicitSync.discoveredAccounts.find((a) => a.loginName === "jerry-main"),
+      ).toMatchObject({
+        alreadyInRoster: true,
+        boundMemberId: "jerry",
+      });
       expect(
-        explicitSync.discoveredAccounts.find((a) => a.loginName === "release-bot")?.alreadyInRoster,
-      ).toBe(false);
+        explicitSync.discoveredAccounts.find((a) => a.loginName === "release-bot"),
+      ).toMatchObject({
+        alreadyInRoster: false,
+        boundMemberId: null,
+      });
     } finally {
       if (typeof cleanup === "function") {
         await cleanup();
@@ -715,6 +738,7 @@ describe("SecretStore & maskSecret", () => {
         sshKeyPathPreview: null,
         isDefault: true,
         alreadyInRoster: true,
+        boundMemberId: "solo.dev",
       },
     ]);
   });
@@ -1352,5 +1376,241 @@ describe("SecretStore & maskSecret", () => {
     expect(aliceStatus?.credentials.platformCredentials).toHaveLength(2);
     expect(aliceStatus?.credentials.giteaTokenPreview).toBe("••••4444");
     expect(aliceStatus?.credentials.githubTokenPreview).toBe("••••2222");
+  });
+
+  it("auto-seeds one consolidated primary member across tea, gh, and glab on an empty roster without splitting same-user platforms or importing extra non-default accounts", async () => {
+    const homeDir = path.join(tempDir, "single-person-home");
+    const ghDir = path.join(homeDir, ".config", "gh");
+    const glabDir = path.join(homeDir, ".config", "glab-cli");
+    const teaDir = path.join(homeDir, ".config", "tea");
+    fs.mkdirSync(ghDir, { recursive: true });
+    fs.mkdirSync(glabDir, { recursive: true });
+    fs.mkdirSync(teaDir, { recursive: true });
+
+    const teaConfigPath = path.join(teaDir, "config.yml");
+    fs.writeFileSync(
+      teaConfigPath,
+      [
+        "logins:",
+        "- name: ezcloud",
+        "  url: https://git.ezcloud.cc",
+        "  token: gta_jerry_ezcloud_8450",
+        "  default: true",
+        "  user: jerry",
+        "- name: release-bot",
+        "  url: https://git.ezcloud.cc",
+        "  token: gta_release_bot_9999",
+        "  default: false",
+        "  user: release-bot",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(ghDir, "hosts.yml"),
+      [
+        "github.com:",
+        "    user: goodideal",
+        "    oauth_token: gho_goodideal_github_e09B",
+        "    git_protocol: https",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(glabDir, "config.yml"),
+      [
+        "hosts:",
+        "  gitlab.corp.local:",
+        "    token: glpat_jerry_gl_4321",
+        "    user: jerry_gl",
+        "    api_protocol: https",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const store = new SecretStore({
+      dataDir: path.join(tempDir, "single-person-data"),
+      hostDiscovery: {
+        homeDir,
+        hostTeaConfigPaths: [teaConfigPath],
+        gitGlobalIdentity: {
+          name: "jerry",
+          email: "jerry@codevai.cc",
+        },
+        skipNetworkFetch: true,
+      },
+    });
+
+    const seeded = await store.seedHostAccountsIfNeeded();
+    expect(seeded.importedIds).toEqual(["jerry"]);
+
+    const statuses = store.getRosterStatuses();
+    expect(statuses.map((m) => m.id)).toEqual(["jerry"]);
+    const jerry = statuses[0];
+    expect(jerry.name).toBe("jerry");
+    expect(jerry.email).toBe("jerry@codevai.cc");
+    expect(jerry.giteaUsername).toBe("jerry");
+    expect(jerry.githubUsername).toBe("goodideal");
+    expect(jerry.credentials.platformCredentials).toHaveLength(3);
+    expect(
+      jerry.credentials.platformCredentials.map(
+        (c) => `${c.provider}:${c.username}:${c.tokenPreview}`,
+      ),
+    ).toEqual(["gitea:jerry:••••8450", "gitlab:jerry_gl:••••4321", "github:goodideal:••••e09B"]);
+
+    expect(seeded.discoveredAccounts).toHaveLength(4);
+    expect(seeded.discoveredAccounts.find((a) => a.loginName === "ezcloud")).toMatchObject({
+      alreadyInRoster: true,
+      boundMemberId: "jerry",
+    });
+    expect(seeded.discoveredAccounts.find((a) => a.loginName === "github.com")).toMatchObject({
+      alreadyInRoster: true,
+      boundMemberId: "jerry",
+    });
+    expect(
+      seeded.discoveredAccounts.find((a) => a.loginName === "gitlab.corp.local"),
+    ).toMatchObject({
+      alreadyInRoster: true,
+      boundMemberId: "jerry",
+    });
+    expect(seeded.discoveredAccounts.find((a) => a.loginName === "release-bot")).toMatchObject({
+      alreadyInRoster: false,
+      boundMemberId: null,
+    });
+
+    // Regression: removing ONLY the seeded consolidated member @jerry clears the roster and MUST NOT
+    // auto-resurrect release-bot, gh:goodideal, or glab:jerry_gl on subsequent seed or unlabeled sync calls.
+    expect(store.removeMember("jerry")).toBe(true);
+    expect(store.getRosterStatuses()).toEqual([]);
+
+    const afterRemoveSeed = await store.seedHostAccountsIfNeeded();
+    expect(afterRemoveSeed.importedIds).toEqual([]);
+    expect(store.getRosterStatuses()).toEqual([]);
+    expect(afterRemoveSeed.discoveredAccounts).toHaveLength(4);
+    expect(
+      afterRemoveSeed.discoveredAccounts.every(
+        (a) => a.alreadyInRoster === false && a.boundMemberId === null,
+      ),
+    ).toBe(true);
+
+    const afterRemoveUnlabeledSync = await store.syncHostAccounts({
+      overwriteExistingCredentials: true,
+    });
+    expect(afterRemoveUnlabeledSync.importedIds).toEqual([]);
+    expect(afterRemoveUnlabeledSync.members).toEqual([]);
+    expect(
+      afterRemoveUnlabeledSync.discoveredAccounts.every(
+        (a) => a.alreadyInRoster === false && a.boundMemberId === null,
+      ),
+    ).toBe(true);
+
+    // RPC input guard: targetMemberId requires non-empty loginNames
+    expect(teamCollabSyncHostAccountsRpc.input.safeParse({ targetMemberId: "jerry" }).success).toBe(
+      false,
+    );
+    expect(
+      teamCollabSyncHostAccountsRpc.input.safeParse({
+        targetMemberId: "jerry",
+        loginNames: [],
+      }).success,
+    ).toBe(false);
+    expect(
+      teamCollabSyncHostAccountsRpc.input.safeParse({
+        targetMemberId: "jerry",
+        loginNames: ["gh:github.com"],
+      }).success,
+    ).toBe(true);
+  });
+
+  it("syncHostAccounts on a non-empty roster refreshes matched credentials in place, avoids creating duplicate members for unbound logins, and binds explicitly via targetMemberId", async () => {
+    const homeDir = path.join(tempDir, "nonempty-sync-home");
+    const ghDir = path.join(homeDir, ".config", "gh");
+    const teaDir = path.join(homeDir, ".config", "tea");
+    fs.mkdirSync(ghDir, { recursive: true });
+    fs.mkdirSync(teaDir, { recursive: true });
+
+    const teaConfigPath = path.join(teaDir, "config.yml");
+    fs.writeFileSync(
+      teaConfigPath,
+      [
+        "logins:",
+        "- name: ezcloud",
+        "  url: https://git.ezcloud.cc",
+        "  token: gta_jerry_rotated_7777",
+        "  default: true",
+        "  user: jerry",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(ghDir, "hosts.yml"),
+      [
+        "github.com:",
+        "    user: goodideal",
+        "    oauth_token: gho_goodideal_github_e09B",
+        "    git_protocol: https",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const store = new SecretStore({
+      dataDir: path.join(tempDir, "nonempty-sync-data"),
+      hostDiscovery: {
+        homeDir,
+        hostTeaConfigPaths: [teaConfigPath],
+        gitGlobalIdentity: { name: "Jerry", email: "jerry@codevai.cc" },
+        skipNetworkFetch: true,
+      },
+    });
+
+    // Seed member @jerry with only an older Gitea token (no GitHub credential yet)
+    store.upsertMember(
+      {
+        id: "jerry",
+        name: "Jerry",
+        email: "jerry@codevai.cc",
+        giteaUsername: "jerry",
+        enabled: true,
+      },
+      {
+        platformCredentials: [
+          {
+            provider: "gitea",
+            serverUrl: "https://git.ezcloud.cc",
+            username: "jerry",
+            token: "gta_jerry_old_1111",
+          },
+        ],
+      },
+    );
+
+    // Unfiltered sync with overwriteExistingCredentials refreshes @jerry's Gitea token in place
+    // and MUST NOT silently create a duplicate @goodideal member!
+    const refreshed = await store.syncHostAccounts({ overwriteExistingCredentials: true });
+    expect(refreshed.importedIds).toEqual(["jerry"]);
+    expect(refreshed.members.map((m) => m.id)).toEqual(["jerry"]);
+    expect(refreshed.members[0].credentials.platformCredentials).toHaveLength(1);
+    expect(refreshed.members[0].credentials.platformCredentials[0].tokenPreview).toBe("••••7777");
+    expect(refreshed.discoveredAccounts.find((a) => a.loginName === "ezcloud")).toMatchObject({
+      alreadyInRoster: true,
+      boundMemberId: "jerry",
+    });
+    expect(refreshed.discoveredAccounts.find((a) => a.loginName === "github.com")).toMatchObject({
+      alreadyInRoster: false,
+      boundMemberId: null,
+    });
+
+    // Explicit targetMemberId binds gh:github.com onto @jerry without inflating member count
+    const attached = await store.syncHostAccounts({
+      loginNames: ["gh:github.com"],
+      targetMemberId: "jerry",
+      overwriteExistingCredentials: true,
+    });
+    expect(attached.importedIds).toEqual(["jerry"]);
+    expect(attached.members.map((m) => m.id)).toEqual(["jerry"]);
+    expect(attached.members[0].credentials.platformCredentials).toHaveLength(2);
+    expect(attached.discoveredAccounts.find((a) => a.loginName === "github.com")).toMatchObject({
+      alreadyInRoster: true,
+      boundMemberId: "jerry",
+    });
   });
 });

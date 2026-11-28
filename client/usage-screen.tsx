@@ -1,6 +1,8 @@
-import React, { memo, useCallback, useEffect, useMemo, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
+  openExternalUrl,
+  useHosts,
   useRpc,
   useTranslation,
   type PluginScreenProps,
@@ -11,15 +13,28 @@ import {
   SYSTEM_BOT_DEFAULT_NAME,
   SYSTEM_BOT_MEMBER_ID,
   teamCollabRosterStatusRpc,
+  teamCollabTriageSnapshotRpc,
   teamCollabUsageExportRpc,
   teamCollabUsageQueryRpc,
+  type BudgetStatusEntry,
   type MemberUsageSummary,
-  type RecentTurnRecord,
   type RosterMemberStatus,
-  type TeamCollabUsageQueryOutput,
+  type TeamCollabTriageSnapshotOutput,
+  type TeamMemberProfile,
+  type TurnStopKind,
   type UsageExportFormat,
 } from "../shared/contracts.js";
+import {
+  fetchFederatedTriageSnapshot,
+  fetchFederatedUsageLedger,
+  formatFederatedUsageExport,
+  type FederatedRecentTurnRecord,
+  type FederatedTriageResult,
+  type FederatedUsageResult,
+} from "./federated-observability.js";
+import { useTeamCollabHosts } from "./host-registry.js";
 import { messages, TEAM_USAGE_SCREEN_ID } from "./messages.js";
+import { TriageView } from "./triage-view.js";
 import {
   ActionButton,
   formatCompactNumber,
@@ -32,11 +47,16 @@ import {
   StatusTag,
   type DateRangePreset,
   type SegmentedOption,
+  type StatusTone,
 } from "./ui-primitives.js";
-import { useDefaultMemberId } from "./web.js";
+import { getDeviceReaderId, useDefaultMemberId } from "./web.js";
 import { useRosterRefreshVersion } from "./workspace-store.js";
 
 const ALL_MEMBERS_FILTER: string = "__all__";
+const ALL_HOSTS_FILTER: string = "__all__";
+const TRIAGE_POLL_INTERVAL_MS = 15_000;
+
+type HubTabId = "triage" | "ledger";
 type MemberFilterValue = string;
 type OptionalErrorText = string | null;
 
@@ -44,6 +64,20 @@ interface MemberFilterOption {
   value: string;
   label: string;
   isBot?: boolean;
+}
+
+function resolveInitialTab(params?: Record<string, string>): HubTabId {
+  const rawTab = params?.tab?.trim().toLowerCase();
+  if (rawTab === "ledger") {
+    return "ledger";
+  }
+  if (rawTab === "triage") {
+    return "triage";
+  }
+  if (params?.memberId?.trim()) {
+    return "ledger";
+  }
+  return "triage";
 }
 
 export const TeamSidebarFooterItem = memo(function TeamSidebarFooterItem({
@@ -74,6 +108,7 @@ export type TeamUsageScreenProps = PluginScreenProps & {
 export const TeamUsageScreen = memo(function TeamUsageScreen({
   theme,
   layout,
+  host,
   params,
   navigation,
   onOpenSettings,
@@ -81,19 +116,31 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
   const { t } = useTranslation(messages);
   const toast = useToast();
 
+  const allHosts = useHosts();
+  const teamHosts = useTeamCollabHosts();
   const queryRoster = useRpc(teamCollabRosterStatusRpc);
-  const queryUsage = useRpc(teamCollabUsageQueryRpc);
-  const exportUsage = useRpc(teamCollabUsageExportRpc);
+  const queryUsageDirect = useRpc(teamCollabUsageQueryRpc);
+  const queryTriageDirect = useRpc(teamCollabTriageSnapshotRpc);
+  const exportUsageDirect = useRpc(teamCollabUsageExportRpc);
 
   const [defaultMemberId, setDefaultMemberId] = useDefaultMemberId();
   const rosterRefreshVersion = useRosterRefreshVersion();
 
+  const [activeTab, setActiveTab] = useState<HubTabId>(() => resolveInitialTab(params));
+  const [selectedHostId, setSelectedHostId] = useState<string>(ALL_HOSTS_FILTER);
   const [rangePreset, setRangePreset] = useState<DateRangePreset>("30d");
   const [memberFilter, setMemberFilter] = useState<MemberFilterValue>(() => {
     const incoming = params?.memberId?.trim();
     return incoming || ALL_MEMBERS_FILTER;
   });
   const [refreshTick, setRefreshTick] = useState(0);
+
+  useEffect(() => {
+    const rawTab = params?.tab?.trim().toLowerCase();
+    if (rawTab === "ledger" || rawTab === "triage") {
+      setActiveTab(rawTab);
+    }
+  }, [params?.tab]);
 
   useEffect(() => {
     const trimmed = params?.memberId?.trim();
@@ -104,58 +151,285 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
     }
   }, [params?.memberId]);
 
-  const [members, setMembers] = useState<RosterMemberStatus[]>([]);
-  const [usage, setUsage] = useState<TeamCollabUsageQueryOutput | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<OptionalErrorText>(null);
+  const [localRosterMembers, setLocalRosterMembers] = useState<RosterMemberStatus[]>([]);
+  const [usage, setUsage] = useState<FederatedUsageResult | null>(null);
+  const [usageLoading, setUsageLoading] = useState(true);
+  const [usageError, setUsageError] = useState<OptionalErrorText>(null);
   const [exportingFormat, setExportingFormat] = useState<UsageExportFormat | null>(null);
+
+  const [triageData, setTriageData] = useState<FederatedTriageResult | null>(null);
+  const [triageLoading, setTriageLoading] = useState(true);
+  const triageSnapshotsRef = useRef<Map<string, TeamCollabTriageSnapshotOutput>>(new Map());
+
+  const hostLabelMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const h of allHosts) {
+      map.set(h.serverId, h.label);
+    }
+    if (host?.id && host?.label && !map.has(host.id)) {
+      map.set(host.id, host.label);
+    }
+    return map;
+  }, [allHosts, host?.id, host?.label]);
+
+  const selectableHosts = useMemo(() => {
+    const seen = new Set<string>();
+    const list: Array<{ id: string; label: string }> = [];
+    for (const entry of teamHosts) {
+      if (!entry.hostId || seen.has(entry.hostId)) continue;
+      seen.add(entry.hostId);
+      list.push({
+        id: entry.hostId,
+        label: hostLabelMap.get(entry.hostId) ?? entry.hostId,
+      });
+    }
+    return list;
+  }, [hostLabelMap, teamHosts]);
+
+  useEffect(() => {
+    if (
+      selectedHostId !== ALL_HOSTS_FILTER &&
+      selectableHosts.length > 0 &&
+      !selectableHosts.some((h) => h.id === selectedHostId)
+    ) {
+      setSelectedHostId(ALL_HOSTS_FILTER);
+    }
+  }, [selectableHosts, selectedHostId]);
 
   useEffect(() => {
     let cancelled = false;
     void queryRoster({})
       .then((res) => {
         if (!cancelled) {
-          setMembers(res.members);
+          setLocalRosterMembers(res.members);
         }
       })
       .catch(() => {
-        // Roster fallback comes from usage rows if needed
+        // Fallback to host snapshots or usage rows if needed
       });
     return () => {
       cancelled = true;
     };
   }, [queryRoster, rosterRefreshVersion, refreshTick]);
 
-  const dateRange = useMemo(() => resolveDateRangeFromPreset(rangePreset), [rangePreset]);
+  const mergedMembers = useMemo(() => {
+    const byId = new Map<string, TeamMemberProfile>();
+    for (const m of localRosterMembers) {
+      byId.set(m.id, m);
+    }
+    for (const entry of teamHosts) {
+      for (const m of entry.latestSnapshot?.members ?? []) {
+        if (!byId.has(m.id)) {
+          byId.set(m.id, m);
+        }
+      }
+    }
+    return Array.from(byId.values()).sort(
+      (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
+    );
+  }, [localRosterMembers, teamHosts]);
 
+  const enabledMembers = useMemo(
+    () => mergedMembers.filter((m) => m.enabled !== false),
+    [mergedMembers],
+  );
+
+  // Reset revision cache on manual refresh, host filter change, or member perspective switch
+  useEffect(() => {
+    triageSnapshotsRef.current = new Map();
+  }, [defaultMemberId, refreshTick, selectedHostId]);
+
+  // Federated Triage polling & refresh
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    setLoadError(null);
 
-    void queryUsage({
-      ...dateRange,
-      memberId: memberFilter === ALL_MEMBERS_FILTER ? undefined : memberFilter,
-      limitTurns: 60,
-    })
-      .then((res) => {
+    const loadTriage = async (useRevisions: boolean) => {
+      if (!useRevisions) {
+        setTriageLoading(true);
+      }
+      try {
+        if (teamHosts.length > 0) {
+          const result = await fetchFederatedTriageSnapshot({
+            hosts: teamHosts,
+            hostLabels: hostLabelMap,
+            selectedHostId: selectedHostId === ALL_HOSTS_FILTER ? null : selectedHostId,
+            memberId: defaultMemberId,
+            deviceReaderId: getDeviceReaderId(),
+            includeIdle: false,
+            previousByHost: useRevisions ? triageSnapshotsRef.current : undefined,
+          });
+          if (cancelled) return;
+          triageSnapshotsRef.current = result.snapshotsByHost;
+          setTriageData(result);
+          setTriageLoading(false);
+          return;
+        }
+
+        // Single-host direct RPC fallback if host registry hasn't settled yet
+        const snap = await queryTriageDirect({
+          memberId: defaultMemberId,
+          deviceReaderId: getDeviceReaderId(),
+          includeIdle: false,
+        });
         if (cancelled) return;
-        setUsage(res);
-        setLoading(false);
-      })
-      .catch((error) => {
-        if (cancelled) return;
-        const msg = error instanceof Error ? error.message : String(error);
-        setLoadError(msg);
-        setLoading(false);
-      });
+        const resolvedId = snap.hostId || host?.id || "local";
+        const resolvedLabel = hostLabelMap.get(resolvedId) ?? resolvedId;
+        setTriageData({
+          items: snap.items.map((item) => ({
+            ...item,
+            hostId: resolvedId,
+            hostLabel: resolvedLabel,
+            basicMode: false,
+          })),
+          handoffs: snap.handoffs.map((h) => ({
+            ...h,
+            hostId: resolvedId,
+            hostLabel: resolvedLabel,
+          })),
+          cacheWarmth: snap.cacheWarmth.map((c) => ({
+            ...c,
+            hostId: resolvedId,
+            hostLabel: resolvedLabel,
+          })),
+          budgetStatuses: snap.budgetStatuses.map((b) => ({
+            ...b,
+            hostId: resolvedId,
+            hostLabel: resolvedLabel,
+          })),
+          counts: snap.counts,
+          hostStatuses: [
+            {
+              hostId: resolvedId,
+              hostLabel: resolvedLabel,
+              mode: "full",
+              monitorActive: snap.monitorActive,
+              revision: snap.revision,
+              error: null,
+            },
+          ],
+          degradedHosts: [],
+          snapshotsByHost: new Map([[resolvedId, snap]]),
+        });
+        setTriageLoading(false);
+      } catch {
+        if (!cancelled) {
+          setTriageLoading(false);
+        }
+      }
+    };
+
+    void loadTriage(false);
+
+    if (activeTab !== "triage") {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const timer = setInterval(() => {
+      void loadTriage(true);
+    }, TRIAGE_POLL_INTERVAL_MS);
 
     return () => {
       cancelled = true;
+      clearInterval(timer);
     };
-  }, [dateRange, memberFilter, queryUsage, refreshTick, rosterRefreshVersion]);
+  }, [
+    activeTab,
+    defaultMemberId,
+    host?.id,
+    hostLabelMap,
+    queryTriageDirect,
+    refreshTick,
+    rosterRefreshVersion,
+    selectedHostId,
+    teamHosts,
+  ]);
 
-  const enabledMembers = useMemo(() => members.filter((m) => m.enabled !== false), [members]);
+  const dateRange = useMemo(() => resolveDateRangeFromPreset(rangePreset), [rangePreset]);
+
+  // Federated Usage Ledger query
+  useEffect(() => {
+    let cancelled = false;
+    setUsageLoading(true);
+    setUsageError(null);
+
+    const queryInput = {
+      ...dateRange,
+      memberId: memberFilter === ALL_MEMBERS_FILTER ? undefined : memberFilter,
+      limitTurns: 60,
+    };
+
+    const run = async () => {
+      try {
+        const hasFederatedLedgerHosts = teamHosts.some((h) => Boolean(h.fetchUsageLedger));
+        if (hasFederatedLedgerHosts) {
+          const result = await fetchFederatedUsageLedger({
+            hosts: teamHosts,
+            hostLabels: hostLabelMap,
+            selectedHostId: selectedHostId === ALL_HOSTS_FILTER ? null : selectedHostId,
+            query: queryInput,
+          });
+          if (cancelled) return;
+          setUsage(result);
+          setUsageLoading(false);
+          return;
+        }
+
+        const direct = await queryUsageDirect(queryInput);
+        if (cancelled) return;
+        const resolvedId = host?.id ?? "local";
+        const resolvedLabel = hostLabelMap.get(resolvedId) ?? resolvedId;
+        setUsage({
+          totals: direct.totals,
+          byMember: direct.byMember,
+          dailySeries: direct.dailySeries,
+          recentTurns: direct.recentTurns.map((turn) => ({
+            ...turn,
+            hostId: resolvedId,
+            hostLabel: resolvedLabel,
+          })),
+          budgetStatuses: (direct.budgetStatuses ?? []).map((b) => ({
+            ...b,
+            hostId: resolvedId,
+            hostLabel: resolvedLabel,
+          })),
+          hostStatuses: [
+            {
+              hostId: resolvedId,
+              hostLabel: resolvedLabel,
+              mode: "full",
+              monitorActive: false,
+              revision: null,
+              error: null,
+            },
+          ],
+          degradedHosts: [],
+        });
+        setUsageLoading(false);
+      } catch (error) {
+        if (cancelled) return;
+        const msg = error instanceof Error ? error.message : String(error);
+        setUsageError(msg);
+        setUsageLoading(false);
+      }
+    };
+
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    dateRange,
+    host?.id,
+    hostLabelMap,
+    memberFilter,
+    queryUsageDirect,
+    refreshTick,
+    rosterRefreshVersion,
+    selectedHostId,
+    teamHosts,
+  ]);
 
   const memberFilterOptions = useMemo(() => {
     const items: MemberFilterOption[] = [
@@ -163,7 +437,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
     ];
     const seen = new Set([ALL_MEMBERS_FILTER]);
 
-    for (const m of members) {
+    for (const m of mergedMembers) {
       if (seen.has(m.id)) continue;
       seen.add(m.id);
       items.push({ value: m.id, label: `@${m.id}` });
@@ -195,7 +469,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
       });
     }
     return items;
-  }, [memberFilter, members, t, usage]);
+  }, [memberFilter, mergedMembers, t, usage]);
 
   const rangeOptions: readonly SegmentedOption<DateRangePreset>[] = useMemo(
     () => [
@@ -207,16 +481,58 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
     [t],
   );
 
+  const actionableCount = triageData?.counts.totalActionable ?? 0;
+  const hubTabOptions: readonly SegmentedOption<HubTabId>[] = useMemo(
+    () => [
+      {
+        value: "triage",
+        label:
+          actionableCount > 0
+            ? t("usage.tabTriageWithCount", { count: actionableCount })
+            : t("usage.tabTriage"),
+      },
+      {
+        value: "ledger",
+        label: t("usage.tabLedger"),
+      },
+    ],
+    [actionableCount, t],
+  );
+
   const handleExport = useCallback(
     async (format: UsageExportFormat) => {
       if (exportingFormat !== null) return;
       setExportingFormat(format);
       try {
-        const res = await exportUsage({
+        const isMultiHostAll = selectedHostId === ALL_HOSTS_FILTER && selectableHosts.length > 1;
+        if (isMultiHostAll && usage) {
+          const exported = formatFederatedUsageExport(usage, format);
+          await copyText(exported.content);
+          toast.show(
+            t("usage.toastExportCopied", {
+              count: exported.rowCount,
+              format: format.toUpperCase(),
+            }),
+            { variant: "success" },
+          );
+          return;
+        }
+
+        const targetHost =
+          selectedHostId !== ALL_HOSTS_FILTER
+            ? teamHosts.find((h) => h.hostId === selectedHostId)
+            : teamHosts[0];
+
+        const exportPayload = {
           ...dateRange,
           memberId: memberFilter === ALL_MEMBERS_FILTER ? undefined : memberFilter,
           format,
-        });
+        };
+
+        const res = targetHost?.exportUsageLedger
+          ? await targetHost.exportUsageLedger(exportPayload)
+          : await exportUsageDirect(exportPayload);
+
         await copyText(res.content);
         toast.show(
           t("usage.toastExportCopied", {
@@ -232,7 +548,18 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
         setExportingFormat(null);
       }
     },
-    [dateRange, exportUsage, exportingFormat, memberFilter, t, toast],
+    [
+      dateRange,
+      exportUsageDirect,
+      exportingFormat,
+      memberFilter,
+      selectableHosts.length,
+      selectedHostId,
+      t,
+      teamHosts,
+      toast,
+      usage,
+    ],
   );
 
   const rankedMembers = useMemo(() => {
@@ -256,6 +583,23 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
     return maxTurns > 0 ? maxTurns : 1;
   }, [rankedMembers]);
 
+  const memberBudgetMap = useMemo(() => {
+    const map = new Map<string, BudgetStatusEntry>();
+    for (const b of usage?.budgetStatuses ?? []) {
+      if (b.scopeKind !== "member") continue;
+      const existing = map.get(b.scopeId);
+      if (!existing || b.ratio > existing.ratio) {
+        map.set(b.scopeId, b);
+      }
+    }
+    return map;
+  }, [usage?.budgetStatuses]);
+
+  const budgetWarnings = useMemo(
+    () => (usage?.budgetStatuses ?? []).filter((b) => b.level !== "ok"),
+    [usage?.budgetStatuses],
+  );
+
   const totals = usage?.totals ?? {
     turns: 0,
     completedTurns: 0,
@@ -272,8 +616,14 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
     totals.turns > 0 ? Math.round((totals.completedTurns / totals.turns) * 100) : 0;
   const totalTokens = totals.inputTokens + totals.outputTokens;
   const avgCostPerTurn = totals.turns > 0 ? totals.totalCostUsd / totals.turns : 0;
+  const showMultiHostBadges = selectedHostId === ALL_HOSTS_FILTER && selectableHosts.length > 1;
+  const isBusy = activeTab === "triage" ? triageLoading : usageLoading;
 
   const mono = monoFontFamily(layout.platform);
+
+  const triggerRefresh = useCallback(() => {
+    setRefreshTick((v) => v + 1);
+  }, []);
 
   return (
     <ScrollView
@@ -281,7 +631,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
       contentContainerStyle={[styles.scrollContent, { padding: layout.compact ? 16 : 24 }]}
     >
       <View style={styles.pageColumn}>
-        {/* 1. Current Terminal Identity Bar */}
+        {/* 1. Common Control Bar: Dual-View Switch + Perspective + Host Scope */}
         <View
           style={[
             styles.identityCard,
@@ -292,67 +642,10 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
           ]}
         >
           <View style={styles.identityHeaderRow}>
-            <View style={styles.identityLabelCol}>
-              <View style={styles.identityTitleRow}>
-                <Icon
-                  name={defaultMemberId ? "UserCheck" : "Users"}
-                  size={16}
-                  color={defaultMemberId ? theme.colors.accent : theme.colors.foregroundMuted}
-                />
-                <Text style={[styles.sectionLabel, { color: theme.colors.foreground }]}>
-                  {t("usage.deviceIdentityLabel")}
-                </Text>
-              </View>
-              <Text style={[styles.hintText, { color: theme.colors.foregroundMuted }]}>
-                {layout.platform === "web"
-                  ? t("usage.devicePersistenceWeb")
-                  : t("usage.devicePersistenceNative")}
-              </Text>
-            </View>
-
-            <ActionButton
-              label={t("usage.manageMembersAction")}
-              icon="KeyRound"
-              variant="outline"
-              compactSize
-              theme={theme}
-              compactLayout={layout.compact}
-              onPress={onOpenSettings}
-            />
-          </View>
-
-          <View style={styles.chipWrapRow}>
-            <IdentityChip
-              label={t("usage.identityNone")}
-              selected={defaultMemberId === null}
-              mono={false}
-              platform={layout.platform}
-              theme={theme}
-              compactLayout={layout.compact}
-              onPress={() => setDefaultMemberId(null)}
-            />
-            {enabledMembers.map((m) => (
-              <IdentityChip
-                key={m.id}
-                label={`${m.name} · @${m.id}`}
-                selected={defaultMemberId === m.id}
-                mono={false}
-                platform={layout.platform}
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={() => setDefaultMemberId(m.id)}
-              />
-            ))}
-          </View>
-        </View>
-
-        {/* 2. Filter & Export Toolbar */}
-        <View style={styles.toolbarBlock}>
-          <View style={styles.toolbarTopRow}>
-            <SegmentedTabs<DateRangePreset>
-              options={rangeOptions}
-              value={rangePreset}
-              onChange={setRangePreset}
+            <SegmentedTabs<HubTabId>
+              options={hubTabOptions}
+              value={activeTab}
+              onChange={setActiveTab}
               theme={theme}
               compactLayout={layout.compact}
             />
@@ -363,320 +656,493 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
                 icon="RefreshCw"
                 variant="outline"
                 compactSize
-                disabled={loading}
+                disabled={isBusy}
                 theme={theme}
                 compactLayout={layout.compact}
-                onPress={() => setRefreshTick((v) => v + 1)}
+                onPress={triggerRefresh}
               />
               <ActionButton
-                label={
-                  exportingFormat === "csv" ? t("usage.copyingAction") : t("usage.copyCsvAction")
-                }
-                icon="Download"
-                variant="secondary"
-                compactSize
-                disabled={exportingFormat !== null}
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={() => void handleExport("csv")}
-              />
-              <ActionButton
-                label={
-                  exportingFormat === "json" ? t("usage.copyingAction") : t("usage.copyJsonAction")
-                }
-                icon="Download"
+                label={t("usage.manageMembersAction")}
+                icon="KeyRound"
                 variant="outline"
                 compactSize
-                disabled={exportingFormat !== null}
                 theme={theme}
                 compactLayout={layout.compact}
-                onPress={() => void handleExport("json")}
+                onPress={onOpenSettings}
               />
             </View>
           </View>
 
-          <View style={styles.chipWrapRow}>
-            {memberFilterOptions.map((opt) => (
+          <View style={styles.controlSectionBlock}>
+            <View style={styles.identityTitleRow}>
+              <Icon
+                name={defaultMemberId ? "UserCheck" : "Users"}
+                size={14}
+                color={defaultMemberId ? theme.colors.accent : theme.colors.foregroundMuted}
+              />
+              <Text style={[styles.controlMetaLabel, { color: theme.colors.foregroundMuted }]}>
+                {t("usage.deviceIdentityLabel")}
+              </Text>
+            </View>
+            <View style={styles.chipWrapRow}>
               <IdentityChip
-                key={opt.value}
-                label={opt.label}
-                icon={opt.isBot ? "Bot" : undefined}
-                selected={memberFilter === opt.value}
-                mono={opt.value !== ALL_MEMBERS_FILTER}
+                label={t("usage.identityNone")}
+                selected={defaultMemberId === null}
+                mono={false}
                 platform={layout.platform}
                 theme={theme}
                 compactLayout={layout.compact}
-                onPress={() => setMemberFilter(opt.value)}
+                onPress={() => setDefaultMemberId(null)}
               />
-            ))}
+              {enabledMembers.map((m) => (
+                <IdentityChip
+                  key={m.id}
+                  label={`${m.name} · @${m.id}`}
+                  selected={defaultMemberId === m.id}
+                  mono={false}
+                  platform={layout.platform}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => setDefaultMemberId(m.id)}
+                />
+              ))}
+            </View>
           </View>
+
+          {selectableHosts.length > 1 ? (
+            <View style={styles.controlSectionBlock}>
+              <View style={styles.identityTitleRow}>
+                <Icon name="Server" size={14} color={theme.colors.foregroundMuted} />
+                <Text style={[styles.controlMetaLabel, { color: theme.colors.foregroundMuted }]}>
+                  {t("usage.hostScopeLabel")}
+                </Text>
+              </View>
+              <View style={styles.chipWrapRow}>
+                <IdentityChip
+                  label={t("usage.hostScopeAll", { count: selectableHosts.length })}
+                  selected={selectedHostId === ALL_HOSTS_FILTER}
+                  mono={false}
+                  platform={layout.platform}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => setSelectedHostId(ALL_HOSTS_FILTER)}
+                />
+                {selectableHosts.map((h) => (
+                  <IdentityChip
+                    key={h.id}
+                    label={h.label}
+                    icon="Server"
+                    selected={selectedHostId === h.id}
+                    mono={false}
+                    platform={layout.platform}
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() => setSelectedHostId(h.id)}
+                  />
+                ))}
+              </View>
+            </View>
+          ) : null}
         </View>
 
-        {/* Error / Initial Loading Banner */}
-        {loadError ? (
-          <View
-            style={[
-              styles.noticeCard,
-              {
-                backgroundColor: theme.colors.surface1,
-                borderColor: theme.colors.statusDanger,
-              },
-            ]}
-          >
-            <Text style={[styles.noticeText, { color: theme.colors.statusDanger }]}>
-              {t("usage.loadError", { error: loadError })}
-            </Text>
-          </View>
+        {/* View 1: Real-time Triage Hub */}
+        {activeTab === "triage" ? (
+          <TriageView
+            data={triageData}
+            loading={triageLoading}
+            actingMemberId={defaultMemberId}
+            showHostBadge={showMultiHostBadges}
+            navigation={navigation}
+            theme={theme}
+            layout={layout}
+            onRefresh={triggerRefresh}
+          />
         ) : null}
 
-        {/* 3. KPI Summary Cards */}
-        {layout.compact ? (
-          <View style={styles.kpiCompactStack}>
-            <View style={styles.kpiRow}>
-              <KpiStatCard
-                label={t("usage.kpiTurns")}
-                value={formatCompactNumber(totals.turns)}
-                subtext={
-                  totals.turns > 0
-                    ? t("usage.kpiTurnsSub", {
-                        rate: completionRate,
-                        failed: totals.failedTurns,
-                      })
-                    : t("usage.kpiTurnsEmpty")
-                }
-                theme={theme}
-              />
-              <KpiStatCard
-                label={t("usage.kpiCost")}
-                value={formatUsd(totals.totalCostUsd)}
-                subtext={t("usage.kpiCostSub", {
-                  avg: formatUsd(avgCostPerTurn),
-                })}
-                highlight
-                theme={theme}
-              />
-            </View>
-            <View style={styles.kpiRow}>
-              <KpiStatCard
-                label={t("usage.kpiTokens")}
-                value={formatCompactNumber(totalTokens)}
-                subtext={t("usage.kpiTokensSub", {
-                  input: formatCompactNumber(totals.inputTokens),
-                  cache: formatCompactNumber(totals.cachedInputTokens),
-                  output: formatCompactNumber(totals.outputTokens),
-                })}
-                theme={theme}
-              />
-              <KpiStatCard
-                label={t("usage.kpiCommits")}
-                value={String(totals.commitCount)}
-                subtext={t("usage.kpiCommitsSub", {
-                  duration: formatDurationMs(totals.durationMs),
-                })}
-                theme={theme}
-              />
-            </View>
-          </View>
-        ) : (
-          <View style={styles.kpiRow}>
-            <KpiStatCard
-              label={t("usage.kpiTurns")}
-              value={formatCompactNumber(totals.turns)}
-              subtext={
-                totals.turns > 0
-                  ? t("usage.kpiTurnsSub", {
-                      rate: completionRate,
-                      failed: totals.failedTurns,
-                    })
-                  : t("usage.kpiTurnsEmpty")
-              }
-              theme={theme}
-            />
-            <KpiStatCard
-              label={t("usage.kpiTokens")}
-              value={formatCompactNumber(totalTokens)}
-              subtext={t("usage.kpiTokensSub", {
-                input: formatCompactNumber(totals.inputTokens),
-                cache: formatCompactNumber(totals.cachedInputTokens),
-                output: formatCompactNumber(totals.outputTokens),
-              })}
-              theme={theme}
-            />
-            <KpiStatCard
-              label={t("usage.kpiCost")}
-              value={formatUsd(totals.totalCostUsd)}
-              subtext={t("usage.kpiCostSub", {
-                avg: formatUsd(avgCostPerTurn),
-              })}
-              highlight
-              theme={theme}
-            />
-            <KpiStatCard
-              label={t("usage.kpiCommits")}
-              value={String(totals.commitCount)}
-              subtext={t("usage.kpiCommitsSub", {
-                duration: formatDurationMs(totals.durationMs),
-              })}
-              theme={theme}
-            />
-          </View>
-        )}
-
-        {/* 4. Member Usage Leaderboard & Model Distribution */}
-        <View style={styles.sectionBlock}>
-          <Text style={[styles.sectionHeading, { color: theme.colors.foreground }]}>
-            {t("usage.leaderboardTitle")}
-          </Text>
-
-          <View
-            style={[
-              styles.tableCard,
-              {
-                backgroundColor: theme.colors.surface1,
-                borderColor: theme.colors.border,
-              },
-            ]}
-          >
-            {loading && !usage ? (
-              <View style={styles.emptyBlock}>
-                <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
-                  {t("usage.loadingLedger")}
+        {/* View 2: Federated Usage Ledger */}
+        {activeTab === "ledger" ? (
+          <>
+            {usage && usage.degradedHosts.length > 0 ? (
+              <View
+                style={[
+                  styles.noticeCard,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <Text style={[styles.noticeText, { color: theme.colors.foregroundMuted }]}>
+                  {t("usage.partialHostsNotice", {
+                    hosts: usage.degradedHosts.map((h) => h.hostLabel).join("、"),
+                  })}
                 </Text>
               </View>
             ) : null}
 
-            {(!loading || usage) && rankedMembers.length === 0 ? (
-              <View style={styles.emptyBlock}>
-                <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
-                  {t("usage.emptyLeaderboard")}
+            {budgetWarnings.length > 0 ? (
+              <View
+                style={[
+                  styles.noticeCard,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: budgetWarnings.some((b) => b.level === "limit_100")
+                      ? theme.colors.statusDanger
+                      : theme.colors.statusWarning,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.noticeText,
+                    {
+                      color: budgetWarnings.some((b) => b.level === "limit_100")
+                        ? theme.colors.statusDanger
+                        : theme.colors.statusWarning,
+                    },
+                  ]}
+                >
+                  {t("usage.budgetWarningBanner", {
+                    count: budgetWarnings.length,
+                    topScope: budgetWarnings[0].scopeId,
+                    spent: formatUsd(budgetWarnings[0].spentUsd),
+                    limit: formatUsd(budgetWarnings[0].limitUsd),
+                  })}
                 </Text>
               </View>
             ) : null}
 
-            {(!loading || usage) && rankedMembers.length > 0 ? (
-              <>
-                {!layout.compact ? (
-                  <View style={[styles.tableHeaderRow, { borderBottomColor: theme.colors.border }]}>
-                    <Text
-                      style={[
-                        styles.thText,
-                        styles.colMember,
-                        { color: theme.colors.foregroundMuted },
-                      ]}
-                    >
-                      {t("usage.colMember")}
-                    </Text>
-                    <Text
-                      style={[
-                        styles.thText,
-                        styles.colTurns,
-                        { color: theme.colors.foregroundMuted },
-                      ]}
-                    >
-                      {t("usage.colTurns")}
-                    </Text>
-                    <Text
-                      style={[
-                        styles.thText,
-                        styles.colTokens,
-                        { color: theme.colors.foregroundMuted },
-                      ]}
-                    >
-                      {t("usage.colTokens")}
-                    </Text>
-                    <Text
-                      style={[
-                        styles.thText,
-                        styles.colDuration,
-                        { color: theme.colors.foregroundMuted },
-                      ]}
-                    >
-                      {t("usage.colDuration")}
-                    </Text>
-                    <Text
-                      style={[
-                        styles.thText,
-                        styles.colCommits,
-                        { color: theme.colors.foregroundMuted },
-                      ]}
-                    >
-                      {t("usage.colCommits")}
-                    </Text>
-                    <Text
-                      style={[
-                        styles.thText,
-                        styles.colCost,
-                        { color: theme.colors.foregroundMuted },
-                      ]}
-                    >
-                      {t("usage.colCost")}
+            {/* Ledger Filter & Export Toolbar */}
+            <View style={styles.toolbarBlock}>
+              <View style={styles.toolbarTopRow}>
+                <SegmentedTabs<DateRangePreset>
+                  options={rangeOptions}
+                  value={rangePreset}
+                  onChange={setRangePreset}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                />
+
+                <View style={styles.exportRow}>
+                  <ActionButton
+                    label={
+                      exportingFormat === "csv"
+                        ? t("usage.copyingAction")
+                        : t("usage.copyCsvAction")
+                    }
+                    icon="Download"
+                    variant="secondary"
+                    compactSize
+                    disabled={exportingFormat !== null}
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() => void handleExport("csv")}
+                  />
+                  <ActionButton
+                    label={
+                      exportingFormat === "json"
+                        ? t("usage.copyingAction")
+                        : t("usage.copyJsonAction")
+                    }
+                    icon="Download"
+                    variant="outline"
+                    compactSize
+                    disabled={exportingFormat !== null}
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() => void handleExport("json")}
+                  />
+                </View>
+              </View>
+
+              <View style={styles.chipWrapRow}>
+                {memberFilterOptions.map((opt) => (
+                  <IdentityChip
+                    key={opt.value}
+                    label={opt.label}
+                    icon={opt.isBot ? "Bot" : undefined}
+                    selected={memberFilter === opt.value}
+                    mono={opt.value !== ALL_MEMBERS_FILTER}
+                    platform={layout.platform}
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() => setMemberFilter(opt.value)}
+                  />
+                ))}
+              </View>
+            </View>
+
+            {usageError ? (
+              <View
+                style={[
+                  styles.noticeCard,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.statusDanger,
+                  },
+                ]}
+              >
+                <Text style={[styles.noticeText, { color: theme.colors.statusDanger }]}>
+                  {t("usage.loadError", { error: usageError })}
+                </Text>
+              </View>
+            ) : null}
+
+            {/* KPI Summary Cards */}
+            {layout.compact ? (
+              <View style={styles.kpiCompactStack}>
+                <View style={styles.kpiRow}>
+                  <KpiStatCard
+                    label={t("usage.kpiTurns")}
+                    value={formatCompactNumber(totals.turns)}
+                    subtext={
+                      totals.turns > 0
+                        ? t("usage.kpiTurnsSub", {
+                            rate: completionRate,
+                            failed: totals.failedTurns,
+                          })
+                        : t("usage.kpiTurnsEmpty")
+                    }
+                    theme={theme}
+                  />
+                  <KpiStatCard
+                    label={t("usage.kpiCost")}
+                    value={formatUsd(totals.totalCostUsd)}
+                    subtext={t("usage.kpiCostSub", {
+                      avg: formatUsd(avgCostPerTurn),
+                    })}
+                    highlight
+                    theme={theme}
+                  />
+                </View>
+                <View style={styles.kpiRow}>
+                  <KpiStatCard
+                    label={t("usage.kpiTokens")}
+                    value={formatCompactNumber(totalTokens)}
+                    subtext={t("usage.kpiTokensSub", {
+                      input: formatCompactNumber(totals.inputTokens),
+                      cache: formatCompactNumber(totals.cachedInputTokens),
+                      output: formatCompactNumber(totals.outputTokens),
+                    })}
+                    theme={theme}
+                  />
+                  <KpiStatCard
+                    label={t("usage.kpiCommits")}
+                    value={String(totals.commitCount)}
+                    subtext={t("usage.kpiCommitsSub", {
+                      duration: formatDurationMs(totals.durationMs),
+                    })}
+                    theme={theme}
+                  />
+                </View>
+              </View>
+            ) : (
+              <View style={styles.kpiRow}>
+                <KpiStatCard
+                  label={t("usage.kpiTurns")}
+                  value={formatCompactNumber(totals.turns)}
+                  subtext={
+                    totals.turns > 0
+                      ? t("usage.kpiTurnsSub", {
+                          rate: completionRate,
+                          failed: totals.failedTurns,
+                        })
+                      : t("usage.kpiTurnsEmpty")
+                  }
+                  theme={theme}
+                />
+                <KpiStatCard
+                  label={t("usage.kpiTokens")}
+                  value={formatCompactNumber(totalTokens)}
+                  subtext={t("usage.kpiTokensSub", {
+                    input: formatCompactNumber(totals.inputTokens),
+                    cache: formatCompactNumber(totals.cachedInputTokens),
+                    output: formatCompactNumber(totals.outputTokens),
+                  })}
+                  theme={theme}
+                />
+                <KpiStatCard
+                  label={t("usage.kpiCost")}
+                  value={formatUsd(totals.totalCostUsd)}
+                  subtext={t("usage.kpiCostSub", {
+                    avg: formatUsd(avgCostPerTurn),
+                  })}
+                  highlight
+                  theme={theme}
+                />
+                <KpiStatCard
+                  label={t("usage.kpiCommits")}
+                  value={String(totals.commitCount)}
+                  subtext={t("usage.kpiCommitsSub", {
+                    duration: formatDurationMs(totals.durationMs),
+                  })}
+                  theme={theme}
+                />
+              </View>
+            )}
+
+            {/* Member Usage Leaderboard & Model Distribution */}
+            <View style={styles.sectionBlock}>
+              <Text style={[styles.sectionHeading, { color: theme.colors.foreground }]}>
+                {t("usage.leaderboardTitle")}
+              </Text>
+
+              <View
+                style={[
+                  styles.tableCard,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                {usageLoading && !usage ? (
+                  <View style={styles.emptyBlock}>
+                    <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
+                      {t("usage.loadingLedger")}
                     </Text>
                   </View>
                 ) : null}
 
-                {rankedMembers.map((row, index) => (
-                  <MemberUsageRow
-                    key={row.ownerId}
-                    row={row}
-                    index={index}
-                    maxWeight={maxMemberWeight}
-                    compact={layout.compact}
-                    platform={layout.platform}
-                    mono={mono}
-                    theme={theme}
-                  />
-                ))}
-              </>
-            ) : null}
-          </View>
-        </View>
+                {(!usageLoading || usage) && rankedMembers.length === 0 ? (
+                  <View style={styles.emptyBlock}>
+                    <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
+                      {t("usage.emptyLeaderboard")}
+                    </Text>
+                  </View>
+                ) : null}
 
-        {/* 5. Recent Turns & Prompt Audit Stream */}
-        <View style={styles.sectionBlock}>
-          <Text style={[styles.sectionHeading, { color: theme.colors.foreground }]}>
-            {t("usage.recentTurnsTitle")}
-          </Text>
+                {(!usageLoading || usage) && rankedMembers.length > 0 ? (
+                  <>
+                    {!layout.compact ? (
+                      <View
+                        style={[styles.tableHeaderRow, { borderBottomColor: theme.colors.border }]}
+                      >
+                        <Text
+                          style={[
+                            styles.thText,
+                            styles.colMember,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("usage.colMember")}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.thText,
+                            styles.colTurns,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("usage.colTurns")}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.thText,
+                            styles.colTokens,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("usage.colTokens")}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.thText,
+                            styles.colDuration,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("usage.colDuration")}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.thText,
+                            styles.colCommits,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("usage.colCommits")}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.thText,
+                            styles.colCost,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("usage.colCost")}
+                        </Text>
+                      </View>
+                    ) : null}
 
-          <View
-            style={[
-              styles.tableCard,
-              {
-                backgroundColor: theme.colors.surface1,
-                borderColor: theme.colors.border,
-              },
-            ]}
-          >
-            {!usage || usage.recentTurns.length === 0 ? (
-              <View style={styles.emptyBlock}>
-                <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
-                  {loading ? t("usage.loadingLedger") : t("usage.emptyRecentTurns")}
-                </Text>
+                    {rankedMembers.map((row, index) => (
+                      <MemberUsageRow
+                        key={row.ownerId}
+                        row={row}
+                        index={index}
+                        maxWeight={maxMemberWeight}
+                        budgetStatus={memberBudgetMap.get(row.ownerId) ?? null}
+                        compact={layout.compact}
+                        platform={layout.platform}
+                        mono={mono}
+                        theme={theme}
+                      />
+                    ))}
+                  </>
+                ) : null}
               </View>
-            ) : (
-              usage.recentTurns.map((turn, idx) => (
-                <RecentTurnRow
-                  key={`${turn.turnId ?? turn.agentId}-${turn.timestamp}-${idx}`}
-                  turn={turn}
-                  index={idx}
-                  compact={layout.compact}
-                  platform={layout.platform}
-                  mono={mono}
-                  theme={theme}
-                  openWorkspaceLabel={t("usage.openWorkspaceAction")}
-                  noPromptLabel={t("usage.noPromptPreview")}
-                  onOpenWorkspace={
-                    turn.workspaceId && navigation?.openWorkspace
-                      ? () =>
-                          navigation.openWorkspace({
-                            workspaceId: turn.workspaceId!,
-                          })
-                      : undefined
-                  }
-                />
-              ))
-            )}
-          </View>
-        </View>
+            </View>
+
+            {/* Recent Turns & Prompt/Result Audit Stream */}
+            <View style={styles.sectionBlock}>
+              <Text style={[styles.sectionHeading, { color: theme.colors.foreground }]}>
+                {t("usage.recentTurnsTitle")}
+              </Text>
+
+              <View
+                style={[
+                  styles.tableCard,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                {!usage || usage.recentTurns.length === 0 ? (
+                  <View style={styles.emptyBlock}>
+                    <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
+                      {usageLoading ? t("usage.loadingLedger") : t("usage.emptyRecentTurns")}
+                    </Text>
+                  </View>
+                ) : (
+                  usage.recentTurns.map((turn, idx) => (
+                    <RecentTurnRow
+                      key={`${turn.hostId}-${turn.turnId ?? turn.agentId}-${turn.timestamp}-${idx}`}
+                      turn={turn}
+                      index={idx}
+                      showHostBadge={showMultiHostBadges}
+                      compact={layout.compact}
+                      platform={layout.platform}
+                      mono={mono}
+                      theme={theme}
+                      openWorkspaceLabel={t("usage.openWorkspaceAction")}
+                      noPromptLabel={t("usage.noPromptPreview")}
+                      onOpenWorkspace={
+                        turn.workspaceId && navigation?.openWorkspace
+                          ? () =>
+                              navigation.openWorkspace({
+                                workspaceId: turn.workspaceId!,
+                                serverId: turn.hostId,
+                              })
+                          : undefined
+                      }
+                    />
+                  ))
+                )}
+              </View>
+            </View>
+          </>
+        ) : null}
       </View>
     </ScrollView>
   );
@@ -789,6 +1255,7 @@ const MemberUsageRow = memo(function MemberUsageRow({
   row,
   index,
   maxWeight,
+  budgetStatus,
   compact,
   platform,
   mono,
@@ -797,6 +1264,7 @@ const MemberUsageRow = memo(function MemberUsageRow({
   row: MemberUsageSummary;
   index: number;
   maxWeight: number;
+  budgetStatus: BudgetStatusEntry | null;
   compact: boolean;
   platform: PluginScreenProps["layout"]["platform"];
   mono: string;
@@ -810,6 +1278,19 @@ const MemberUsageRow = memo(function MemberUsageRow({
   const topModels = row.models.slice(0, 4);
 
   const tokenTriple = `${formatCompactNumber(row.inputTokens)} / ${formatCompactNumber(row.cachedInputTokens)} / ${formatCompactNumber(row.outputTokens)}`;
+
+  const budgetTag =
+    budgetStatus && budgetStatus.level !== "ok" ? (
+      <StatusTag
+        label={t("usage.dailyBudgetPctTag", {
+          pct: Math.round(budgetStatus.ratio * 100),
+        })}
+        tone={budgetStatus.level === "limit_100" ? "danger" : "warning"}
+        mono
+        platform={platform}
+        theme={theme}
+      />
+    ) : null;
 
   if (compact) {
     return (
@@ -841,6 +1322,7 @@ const MemberUsageRow = memo(function MemberUsageRow({
             >
               @{row.ownerId}
             </Text>
+            {budgetTag}
           </View>
           <Text
             style={[
@@ -924,6 +1406,7 @@ const MemberUsageRow = memo(function MemberUsageRow({
             >
               @{row.ownerId}
             </Text>
+            {budgetTag}
           </View>
           <View style={[styles.shareTrack, { backgroundColor: theme.colors.surface2 }]}>
             <View
@@ -992,9 +1475,64 @@ const MemberUsageRow = memo(function MemberUsageRow({
   );
 });
 
+type StopTagKey =
+  | "triage.stageQuota"
+  | "triage.stageError"
+  | "triage.stageQuestion"
+  | "triage.stageUnfinished"
+  | "triage.stageSilent"
+  | "usage.stopCanceled";
+
+function resolveStopDisplay(
+  stopKind: TurnStopKind | undefined,
+  outcome: string,
+  theme: PluginScreenProps["theme"],
+): { dotColor: string; tone: StatusTone; tagKey: StopTagKey | null } {
+  const effectiveStop = stopKind ?? outcome.toLowerCase();
+  if (effectiveStop === "completed") {
+    return { dotColor: theme.colors.statusSuccess, tone: "success", tagKey: null };
+  }
+  if (effectiveStop === "quota") {
+    return { dotColor: theme.colors.statusDanger, tone: "danger", tagKey: "triage.stageQuota" };
+  }
+  if (effectiveStop === "failed" || effectiveStop === "error") {
+    return { dotColor: theme.colors.statusDanger, tone: "danger", tagKey: "triage.stageError" };
+  }
+  if (effectiveStop === "asks_user") {
+    return {
+      dotColor: theme.colors.statusWarning,
+      tone: "warning",
+      tagKey: "triage.stageQuestion",
+    };
+  }
+  if (effectiveStop === "unfinished") {
+    return {
+      dotColor: theme.colors.statusWarning,
+      tone: "warning",
+      tagKey: "triage.stageUnfinished",
+    };
+  }
+  if (effectiveStop === "silent") {
+    return {
+      dotColor: theme.colors.statusWarning,
+      tone: "warning",
+      tagKey: "triage.stageSilent",
+    };
+  }
+  if (effectiveStop === "canceled") {
+    return {
+      dotColor: theme.colors.foregroundMuted,
+      tone: "neutral",
+      tagKey: "usage.stopCanceled",
+    };
+  }
+  return { dotColor: theme.colors.statusWarning, tone: "warning", tagKey: null };
+}
+
 const RecentTurnRow = memo(function RecentTurnRow({
   turn,
   index,
+  showHostBadge,
   compact,
   platform,
   mono,
@@ -1003,8 +1541,9 @@ const RecentTurnRow = memo(function RecentTurnRow({
   noPromptLabel,
   onOpenWorkspace,
 }: {
-  turn: RecentTurnRecord;
+  turn: FederatedRecentTurnRecord;
   index: number;
+  showHostBadge: boolean;
   compact: boolean;
   platform: PluginScreenProps["layout"]["platform"];
   mono: string;
@@ -1014,17 +1553,26 @@ const RecentTurnRow = memo(function RecentTurnRow({
   onOpenWorkspace?: () => void;
 }) {
   const { t } = useTranslation(messages);
-  const outcomeLower = turn.outcome.toLowerCase();
-  let dotColor = theme.colors.statusWarning;
-  if (outcomeLower === "completed") {
-    dotColor = theme.colors.statusSuccess;
-  } else if (outcomeLower === "failed" || outcomeLower === "error") {
-    dotColor = theme.colors.statusDanger;
-  }
+  const toast = useToast();
 
+  const stopDisplay = resolveStopDisplay(turn.stopKind, turn.outcome, theme);
   const modelText = turn.model ? `${turn.provider}/${turn.model}` : turn.provider;
   const totalTurnTokens = turn.inputTokens + turn.outputTokens;
   const preview = turn.promptPreview?.trim().slice(0, 100) || null;
+  const resultSummary = turn.resultSummary?.trim() || null;
+  const changedFiles = turn.changedFiles?.files ?? [];
+  const totalChanged = turn.changedFiles
+    ? Math.max(turn.changedFiles.totalFiles, changedFiles.length)
+    : 0;
+  const visibleChangedFiles = changedFiles.slice(0, 4);
+  const extraChangedCount = Math.max(0, totalChanged - visibleChangedFiles.length);
+
+  const handleOpenPr = useCallback(() => {
+    if (!turn.prUrl) return;
+    void openExternalUrl(turn.prUrl).catch(() => {
+      toast.error(t("handoff.toastOpenLinkFailed"));
+    });
+  }, [t, toast, turn.prUrl]);
 
   return (
     <View
@@ -1038,7 +1586,7 @@ const RecentTurnRow = memo(function RecentTurnRow({
     >
       <View style={styles.turnMetaRow}>
         <View style={styles.turnMetaLeft}>
-          <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
+          <View style={[styles.statusDot, { backgroundColor: stopDisplay.dotColor }]} />
           <Text
             style={[
               styles.turnTimestamp,
@@ -1047,6 +1595,15 @@ const RecentTurnRow = memo(function RecentTurnRow({
           >
             {formatShortTimestamp(turn.timestamp)}
           </Text>
+          {showHostBadge ? (
+            <StatusTag
+              icon="Server"
+              label={turn.hostLabel}
+              tone="neutral"
+              platform={platform}
+              theme={theme}
+            />
+          ) : null}
           <StatusTag
             icon={turn.ownerId === SYSTEM_BOT_MEMBER_ID ? "Bot" : undefined}
             label={`@${turn.ownerId}`}
@@ -1054,6 +1611,14 @@ const RecentTurnRow = memo(function RecentTurnRow({
             platform={platform}
             theme={theme}
           />
+          {stopDisplay.tagKey ? (
+            <StatusTag
+              label={t(stopDisplay.tagKey)}
+              tone={stopDisplay.tone}
+              platform={platform}
+              theme={theme}
+            />
+          ) : null}
           <Text
             numberOfLines={1}
             style={[
@@ -1087,6 +1652,18 @@ const RecentTurnRow = memo(function RecentTurnRow({
               cost: formatUsd(turn.costUsd),
             })}
           </Text>
+          {turn.prUrl ? (
+            <ActionButton
+              accessibilityLabel={t("handoff.openPrAction")}
+              label={compact ? undefined : t("handoff.openPrAction")}
+              icon="ExternalLink"
+              variant="ghost"
+              compactSize
+              theme={theme}
+              compactLayout={compact}
+              onPress={handleOpenPr}
+            />
+          ) : null}
           {onOpenWorkspace ? (
             <ActionButton
               accessibilityLabel={openWorkspaceLabel}
@@ -1113,6 +1690,48 @@ const RecentTurnRow = memo(function RecentTurnRow({
       >
         {preview ?? noPromptLabel}
       </Text>
+
+      {resultSummary ? (
+        <Text
+          numberOfLines={3}
+          style={[styles.turnResultText, { color: theme.colors.foregroundMuted }]}
+        >
+          {resultSummary}
+        </Text>
+      ) : null}
+
+      {visibleChangedFiles.length > 0 || (turn.toolCallCount ?? 0) > 0 ? (
+        <View style={styles.modelTagRow}>
+          {visibleChangedFiles.map((file) => (
+            <StatusTag
+              key={file}
+              label={file}
+              mono
+              tone="neutral"
+              platform={platform}
+              theme={theme}
+            />
+          ))}
+          {extraChangedCount > 0 ? (
+            <StatusTag
+              label={t("handoff.moreFilesBadge", { count: extraChangedCount })}
+              mono
+              tone="neutral"
+              platform={platform}
+              theme={theme}
+            />
+          ) : null}
+          {(turn.toolCallCount ?? 0) > 0 ? (
+            <StatusTag
+              label={t("usage.toolCallsTag", { count: turn.toolCallCount ?? 0 })}
+              mono
+              tone="neutral"
+              platform={platform}
+              theme={theme}
+            />
+          ) : null}
+        </View>
+      ) : null}
     </View>
   );
 });
@@ -1142,21 +1761,17 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     gap: 12,
   },
-  identityLabelCol: {
-    gap: 4,
-    flexShrink: 1,
+  controlSectionBlock: {
+    gap: 8,
+  },
+  controlMetaLabel: {
+    fontSize: 12,
+    fontWeight: "500",
   },
   identityTitleRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
-  },
-  sectionLabel: {
-    fontSize: 14,
-    fontWeight: "500",
-  },
-  hintText: {
-    fontSize: 12,
+    gap: 6,
   },
   chipWrapRow: {
     flexDirection: "row",
@@ -1197,6 +1812,7 @@ const styles = StyleSheet.create({
   },
   noticeText: {
     fontSize: 13,
+    lineHeight: 18,
   },
   kpiCompactStack: {
     gap: 12,
@@ -1327,7 +1943,7 @@ const styles = StyleSheet.create({
   modelTagRow: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 8,
+    gap: 6,
   },
   compactMemberCard: {
     padding: 16,
@@ -1396,5 +2012,9 @@ const styles = StyleSheet.create({
   turnPromptText: {
     fontSize: 13,
     lineHeight: 20,
+  },
+  turnResultText: {
+    fontSize: 12,
+    lineHeight: 18,
   },
 });
