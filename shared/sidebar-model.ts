@@ -23,6 +23,8 @@ export type SidebarUrgencyBadgeKind =
   | "question"
   | "stop_error"
   | "live_issue"
+  | "running"
+  | "delegated_running"
   | "unread"
   | "cache_warmth";
 
@@ -41,7 +43,10 @@ export interface SidebarWorkspaceTriageSummary {
   errorCount: number;
   liveIssueCount: number;
   unreadCount: number;
+  runningCount?: number;
   delegatedRunningCount: number;
+  stopKind?: TurnStopKind | null;
+  liveIssueKind?: LiveIssueKind | null;
   totalActionableCount: number;
   topUrgencyBadge: SidebarUrgencyBadge | null;
   cacheWarmth: CacheWarmthEntry | null;
@@ -131,8 +136,37 @@ function roundUsd(val: number): number {
   return Number(val.toFixed(8));
 }
 
-function isWorkspaceRunning(item: SidebarWorkspaceItem): boolean {
-  return item.agentStatus === "running" || item.runningAgentCount > 0;
+export interface WorkspaceRunningState {
+  isMainRunning: boolean;
+  isDelegatedRunning: boolean;
+  isRunning: boolean;
+  runningCount: number;
+  delegatedRunningCount: number;
+}
+
+export function resolveWorkspaceRunningState(item: SidebarWorkspaceItem): WorkspaceRunningState {
+  let mainCount = 0;
+  if (item.triage?.runningCount !== undefined) {
+    mainCount = item.triage.runningCount;
+  } else if (item.runningAgentCount > 0) {
+    mainCount = item.runningAgentCount;
+  } else if (item.agentStatus === "running") {
+    mainCount = 1;
+  }
+  const isMainRunning = mainCount > 0;
+  const delegatedRunningCount = isMainRunning ? 0 : (item.triage?.delegatedRunningCount ?? 0);
+  const isDelegatedRunning = delegatedRunningCount > 0;
+  return {
+    isMainRunning,
+    isDelegatedRunning,
+    isRunning: isMainRunning || isDelegatedRunning,
+    runningCount: mainCount,
+    delegatedRunningCount,
+  };
+}
+
+export function isWorkspaceRunning(item: SidebarWorkspaceItem): boolean {
+  return resolveWorkspaceRunningState(item).isRunning;
 }
 
 function countRunningWorkspaces(items: readonly SidebarWorkspaceItem[]): number {
@@ -231,6 +265,8 @@ export function resolveWorkspaceTopUrgencyBadge(input: {
   stopKind?: TurnStopKind | null;
   liveIssueCount: number;
   liveIssueKind?: LiveIssueKind | null;
+  runningCount?: number;
+  delegatedRunningCount?: number;
   unreadCount: number;
   cacheWarmth?: CacheWarmthEntry | null;
 }): SidebarUrgencyBadge | null {
@@ -262,6 +298,20 @@ export function resolveWorkspaceTopUrgencyBadge(input: {
       tone: "danger",
       liveIssueKind: input.liveIssueKind ?? null,
       count: input.liveIssueCount,
+    };
+  }
+  if ((input.runningCount ?? 0) > 0) {
+    return {
+      kind: "running",
+      tone: "accent",
+      count: input.runningCount,
+    };
+  }
+  if ((input.delegatedRunningCount ?? 0) > 0) {
+    return {
+      kind: "delegated_running",
+      tone: "accent",
+      count: input.delegatedRunningCount,
     };
   }
   if (input.unreadCount > 0) {

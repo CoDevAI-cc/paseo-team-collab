@@ -468,6 +468,7 @@
     "detailGitNoBranch": "No branch",
     "detailAgentLabel": "Agent",
     "detailAgentRunning": "Running · {{count}}",
+    "detailAgentDelegatedRunning": "Subagent running · {{count}}",
     "detailAgentNeedsInput": "Waiting for input / approval",
     "detailAgentError": "Error",
     "detailAgentIdle": "Idle",
@@ -482,6 +483,10 @@
     "urgencyStopError": "Stopped",
     "urgencyLooping": "Looping",
     "urgencyStuck": "Stuck",
+    "urgencyRunning": "Running",
+    "urgencyRunningCount": "{{count}} running",
+    "urgencyDelegatedRunning": "Subagent",
+    "urgencyDelegatedRunningCount": "{{count}} subagents",
     "urgencyUnread": "Unread"
   },
   "handoff": {

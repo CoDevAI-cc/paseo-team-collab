@@ -468,6 +468,7 @@
     "detailGitNoBranch": "无分支信息",
     "detailAgentLabel": "Agent 状态",
     "detailAgentRunning": "运行中 · {{count}}",
+    "detailAgentDelegatedRunning": "子代理运行中 · {{count}}",
     "detailAgentNeedsInput": "等待确认 / 输入",
     "detailAgentError": "执行异常",
     "detailAgentIdle": "空闲",
@@ -482,6 +483,10 @@
     "urgencyStopError": "异常停下",
     "urgencyLooping": "疑似打转",
     "urgencyStuck": "运行卡死",
+    "urgencyRunning": "运行中",
+    "urgencyRunningCount": "{{count}} 运行中",
+    "urgencyDelegatedRunning": "子代理运行",
+    "urgencyDelegatedRunningCount": "{{count}} 子代理运行",
     "urgencyUnread": "未读"
   },
   "handoff": {

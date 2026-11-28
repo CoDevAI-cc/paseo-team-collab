@@ -113,9 +113,11 @@ interface ProjectedAgentMeta {
   owner: WorkspaceOwnerMetadata | null;
 }
 
-interface AggregatedAgentInfo {
+export interface AggregatedAgentInfo {
   agentStatus: SidebarAgentStatus;
   runningAgentCount: number;
+  runningMainCount: number;
+  runningSubagentCount: number;
   provider: string | null;
   model: string | null;
   thinkingOptionId: string | null;
@@ -840,6 +842,8 @@ interface WorkspaceTriageAccumulator {
   liveIssueCount: number;
   liveIssueKind: LiveIssueKind | null;
   unreadCount: number;
+  runningMainCount: number;
+  runningSubagentCount: number;
   delegatedRunningCount: number;
   cacheWarmth: CacheWarmthEntry | null;
 }
@@ -853,6 +857,8 @@ function createEmptyWorkspaceTriageAccumulator(): WorkspaceTriageAccumulator {
     liveIssueCount: 0,
     liveIssueKind: null,
     unreadCount: 0,
+    runningMainCount: 0,
+    runningSubagentCount: 0,
     delegatedRunningCount: 0,
     cacheWarmth: null,
   };
@@ -923,6 +929,12 @@ export function buildTriageSummaryByWorkspaceKey(
       }
     } else if (item.stage === "unread") {
       bucket.unreadCount += 1;
+    } else if (item.stage === "running") {
+      if (item.isSubagent) {
+        bucket.runningSubagentCount += 1;
+      } else {
+        bucket.runningMainCount += 1;
+      }
     } else if (item.stage === "delegated_running") {
       bucket.delegatedRunningCount += 1;
     }
@@ -942,6 +954,19 @@ export function buildTriageSummaryByWorkspaceKey(
   }
 
   for (const [wsKey, b] of byWs.entries()) {
+    let runningCount = 0;
+    let effectiveDelegatedCount = 0;
+    if (b.runningMainCount > 0) {
+      runningCount = b.runningMainCount + b.runningSubagentCount;
+      effectiveDelegatedCount = 0;
+    } else if (b.delegatedRunningCount > 0) {
+      runningCount = 0;
+      effectiveDelegatedCount = Math.max(b.delegatedRunningCount, b.runningSubagentCount);
+    } else if (b.runningSubagentCount > 0) {
+      runningCount = 0;
+      effectiveDelegatedCount = b.runningSubagentCount;
+    }
+
     const totalActionableCount =
       b.permissionCount + b.questionCount + b.errorCount + b.liveIssueCount + b.unreadCount;
     const topUrgencyBadge = resolveWorkspaceTopUrgencyBadge({
@@ -951,6 +976,8 @@ export function buildTriageSummaryByWorkspaceKey(
       stopKind: b.stopKind,
       liveIssueCount: b.liveIssueCount,
       liveIssueKind: b.liveIssueKind,
+      runningCount,
+      delegatedRunningCount: effectiveDelegatedCount,
       unreadCount: b.unreadCount,
       cacheWarmth: b.cacheWarmth,
     });
@@ -960,7 +987,10 @@ export function buildTriageSummaryByWorkspaceKey(
       errorCount: b.errorCount,
       liveIssueCount: b.liveIssueCount,
       unreadCount: b.unreadCount,
-      delegatedRunningCount: b.delegatedRunningCount,
+      runningCount,
+      delegatedRunningCount: effectiveDelegatedCount,
+      stopKind: b.stopKind,
+      liveIssueKind: b.liveIssueKind,
       totalActionableCount,
       topUrgencyBadge,
       cacheWarmth: b.cacheWarmth,
@@ -970,6 +1000,107 @@ export function buildTriageSummaryByWorkspaceKey(
   }
 
   return map;
+}
+
+export interface ReconcileWorkspaceTriageParams {
+  baseTriage: SidebarWorkspaceTriageSummary | null;
+  handoff: WorkspaceHandoffBrief | null;
+  budgetStatus: BudgetStatusEntry | null;
+  agentInfo: Pick<
+    AggregatedAgentInfo,
+    "runningAgentCount" | "runningMainCount" | "runningSubagentCount"
+  > | null;
+  hasProjectedWorkspace: boolean;
+  agentStatus: SidebarAgentStatus;
+  runningAgentCount: number;
+}
+
+export function reconcileWorkspaceTriageSummary(
+  params: ReconcileWorkspaceTriageParams,
+): SidebarWorkspaceTriageSummary | null {
+  const {
+    baseTriage,
+    handoff,
+    budgetStatus,
+    agentInfo,
+    hasProjectedWorkspace,
+    agentStatus,
+    runningAgentCount,
+  } = params;
+
+  let liveRunningCount = 0;
+  let liveDelegatedCount = 0;
+
+  if (agentInfo !== null) {
+    if (agentInfo.runningMainCount > 0) {
+      liveRunningCount = agentInfo.runningAgentCount;
+      liveDelegatedCount = 0;
+    } else if (agentInfo.runningSubagentCount > 0) {
+      liveRunningCount = 0;
+      liveDelegatedCount = agentInfo.runningSubagentCount;
+    } else {
+      liveRunningCount = agentStatus === "running" ? 1 : 0;
+      liveDelegatedCount = 0;
+    }
+  } else if (hasProjectedWorkspace) {
+    liveRunningCount = agentStatus === "running" ? Math.max(1, runningAgentCount) : 0;
+    liveDelegatedCount = 0;
+  } else {
+    const fallbackRunning = agentStatus === "running" ? Math.max(1, runningAgentCount) : 0;
+    liveRunningCount = baseTriage?.runningCount ?? fallbackRunning;
+    liveDelegatedCount = liveRunningCount > 0 ? 0 : (baseTriage?.delegatedRunningCount ?? 0);
+  }
+
+  if (
+    !baseTriage &&
+    !handoff &&
+    !budgetStatus &&
+    liveRunningCount <= 0 &&
+    liveDelegatedCount <= 0
+  ) {
+    return null;
+  }
+
+  const permissionCount = baseTriage?.permissionCount ?? 0;
+  const questionCount = baseTriage?.questionCount ?? 0;
+  const errorCount = baseTriage?.errorCount ?? 0;
+  const stopKind = baseTriage?.stopKind ?? baseTriage?.topUrgencyBadge?.stopKind ?? null;
+  const liveIssueCount = baseTriage?.liveIssueCount ?? 0;
+  const liveIssueKind =
+    baseTriage?.liveIssueKind ?? baseTriage?.topUrgencyBadge?.liveIssueKind ?? null;
+  const unreadCount = baseTriage?.unreadCount ?? 0;
+  const cacheWarmth = baseTriage?.cacheWarmth ?? null;
+  const totalActionableCount = baseTriage?.totalActionableCount ?? 0;
+
+  const topUrgencyBadge = resolveWorkspaceTopUrgencyBadge({
+    permissionCount,
+    questionCount,
+    errorCount,
+    stopKind,
+    liveIssueCount,
+    liveIssueKind,
+    runningCount: liveRunningCount,
+    delegatedRunningCount: liveDelegatedCount,
+    unreadCount,
+    cacheWarmth,
+  });
+
+  return {
+    permissionCount,
+    questionCount,
+    errorCount,
+    liveIssueCount,
+    unreadCount,
+    runningCount: liveRunningCount,
+    delegatedRunningCount: liveDelegatedCount,
+    stopKind,
+    liveIssueKind,
+    totalActionableCount,
+    topUrgencyBadge,
+    cacheWarmth,
+    handoff,
+    budgetStatus,
+  };
 }
 
 export function deriveFallbackGuardState(params: {
@@ -1276,14 +1407,19 @@ export function useAggregatedSidebarWorkspaces(
 
     const result = new Map<string, AggregatedAgentInfo>();
     for (const [wsKey, list] of buckets.entries()) {
-      let runningCount = 0;
+      let runningMainCount = 0;
+      let runningSubagentCount = 0;
       let hasPermissionWait = false;
       let mainAgent: ProjectedAgentMeta | null = null;
       let fallbackOwner: WorkspaceOwnerMetadata | null = null;
 
       for (const ag of list) {
         if (ag.status === "running" || ag.status === "initializing") {
-          runningCount += 1;
+          if (ag.parentAgentId) {
+            runningSubagentCount += 1;
+          } else {
+            runningMainCount += 1;
+          }
         }
         if (ag.attentionReason === "permission") {
           hasPermissionWait = true;
@@ -1298,6 +1434,7 @@ export function useAggregatedSidebarWorkspaces(
       if (!mainAgent && list.length > 0) {
         mainAgent = list[0];
       }
+      const runningCount = runningMainCount + runningSubagentCount;
 
       let agentStatus: SidebarAgentStatus = "idle";
       if (hasPermissionWait) {
@@ -1315,6 +1452,8 @@ export function useAggregatedSidebarWorkspaces(
       result.set(wsKey, {
         agentStatus,
         runningAgentCount: runningCount,
+        runningMainCount,
+        runningSubagentCount,
         provider: mainAgent?.provider ?? null,
         model: mainAgent?.model ?? null,
         thinkingOptionId: mainAgent?.thinkingOptionId ?? null,
@@ -1624,28 +1763,15 @@ export function useAggregatedSidebarWorkspaces(
       const wsHandoff = handoffByHostAndWs.get(hostId)?.get(workspaceId) ?? null;
       const wsBudget =
         wsBudgetByHostAndWs.get(hostId)?.get(workspaceId) ?? usage?.budgetStatus ?? null;
-      let triage: SidebarWorkspaceTriageSummary | null = null;
-      if (baseTriage || wsHandoff || wsBudget) {
-        triage = baseTriage
-          ? {
-              ...baseTriage,
-              handoff: wsHandoff,
-              budgetStatus: wsBudget,
-            }
-          : {
-              permissionCount: 0,
-              questionCount: 0,
-              errorCount: 0,
-              liveIssueCount: 0,
-              unreadCount: 0,
-              delegatedRunningCount: 0,
-              totalActionableCount: 0,
-              topUrgencyBadge: null,
-              cacheWarmth: null,
-              handoff: wsHandoff,
-              budgetStatus: wsBudget,
-            };
-      }
+      const triage = reconcileWorkspaceTriageSummary({
+        baseTriage,
+        handoff: wsHandoff,
+        budgetStatus: wsBudget,
+        agentInfo,
+        hasProjectedWorkspace: projected !== null,
+        agentStatus,
+        runningAgentCount,
+      });
 
       builtItems.push({
         key,

@@ -18,6 +18,7 @@ import {
 } from "../shared/contracts.js";
 import {
   requiresTeammateRunningConfirmation,
+  resolveWorkspaceRunningState,
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
 import { formatHandoffBriefText } from "./handoff-card.js";
@@ -28,6 +29,7 @@ import {
   formatCompactNumber,
   formatUsd,
   monoFontFamily,
+  StatusSpinner,
 } from "./ui-primitives.js";
 import {
   canShowFloatingDetailCard,
@@ -506,6 +508,20 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   }, [closeRowMenu, item.branch, t, toast]);
 
   const handoffBrief = item.triage?.handoff ?? null;
+  const topUrgencyBadge = item.triage?.topUrgencyBadge ?? null;
+  const urgencyHasError =
+    topUrgencyBadge?.kind === "stop_error" || topUrgencyBadge?.kind === "live_issue";
+  const urgencyHasWarn =
+    topUrgencyBadge?.kind === "permission" || topUrgencyBadge?.kind === "question";
+
+  const runningState = resolveWorkspaceRunningState(item);
+  const isMainRunning = runningState.isMainRunning;
+  const isDelegatedRunning = runningState.isDelegatedRunning;
+  const isActiveRunning = runningState.isRunning;
+  const isWarning =
+    item.agentStatus === "needs_input" || Boolean(item.guard?.commitPushBlocked) || urgencyHasWarn;
+  const isError = item.agentStatus === "error" || urgencyHasError;
+  const isUnclaimedOnTeamHost = item.teamCollabEnabledOnHost && item.owner === null;
 
   const handleCopyHandoff = useCallback(async () => {
     if (!handoffBrief) return;
@@ -611,9 +627,9 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     // 5. Agent / Model / Thinking & live status
     let statusText = t("sidebarRow.detailAgentIdle");
     let statusColor = theme.colors.foregroundMuted;
-    if (item.agentStatus === "running" || item.runningAgentCount > 0) {
+    if (isMainRunning) {
       statusText = t("sidebarRow.detailAgentRunning", {
-        count: Math.max(1, item.runningAgentCount),
+        count: Math.max(1, runningState.runningCount),
       });
       statusColor = theme.colors.accent;
     } else if (item.agentStatus === "needs_input") {
@@ -622,6 +638,11 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     } else if (item.agentStatus === "error") {
       statusText = t("sidebarRow.detailAgentError");
       statusColor = theme.colors.statusDanger;
+    } else if (isDelegatedRunning) {
+      statusText = t("sidebarRow.detailAgentDelegatedRunning", {
+        count: Math.max(1, runningState.delegatedRunningCount),
+      });
+      statusColor = theme.colors.accent;
     }
     const modelLine = [item.agentLabel, item.modelLabel, item.thinkingLabel]
       .filter(Boolean)
@@ -696,7 +717,16 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     }
 
     return rows;
-  }, [handoffBrief, item, t, theme.colors]);
+  }, [
+    handoffBrief,
+    isDelegatedRunning,
+    isMainRunning,
+    item,
+    runningState.delegatedRunningCount,
+    runningState.runningCount,
+    t,
+    theme.colors,
+  ]);
 
   const floatingPayload: FloatingDetailCardUpdateSpec = useMemo(
     () => ({
@@ -787,24 +817,12 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     floatingCardHandleRef.current.update(floatingPayload);
   }, [floatingPayload, hoverCardOpen]);
 
-  const topUrgencyBadge = item.triage?.topUrgencyBadge ?? null;
-  const urgencyHasError =
-    topUrgencyBadge?.kind === "stop_error" || topUrgencyBadge?.kind === "live_issue";
-  const urgencyHasWarn =
-    topUrgencyBadge?.kind === "permission" || topUrgencyBadge?.kind === "question";
-
-  const isRunning = item.agentStatus === "running" || item.runningAgentCount > 0;
-  const isWarning =
-    item.agentStatus === "needs_input" || Boolean(item.guard?.commitPushBlocked) || urgencyHasWarn;
-  const isError = item.agentStatus === "error" || urgencyHasError;
-  const isUnclaimedOnTeamHost = item.teamCollabEnabledOnHost && item.owner === null;
-
   let railColor: string | null = null;
   if (isError) {
     railColor = theme.colors.statusDanger;
   } else if (isWarning) {
     railColor = theme.colors.statusWarning;
-  } else if (isRunning) {
+  } else if (isActiveRunning) {
     railColor = theme.colors.accent;
   } else if (active) {
     railColor = theme.colors.accent;
@@ -861,13 +879,28 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     rowZIndex = 10;
   }
 
-  let statusDotColor: string | null = null;
+  let leadingStatusNode: React.ReactNode = null;
   if (isError) {
-    statusDotColor = theme.colors.statusDanger;
+    leadingStatusNode = (
+      <View style={[styles.statusDot, { backgroundColor: theme.colors.statusDanger }]} />
+    );
   } else if (isWarning) {
-    statusDotColor = theme.colors.statusWarning;
-  } else if (isRunning) {
-    statusDotColor = theme.colors.accent;
+    leadingStatusNode = (
+      <View style={[styles.statusDot, { backgroundColor: theme.colors.statusWarning }]} />
+    );
+  } else if (isActiveRunning) {
+    leadingStatusNode = (
+      <StatusSpinner
+        size={11}
+        color={theme.colors.accent}
+        trackColor={theme.colors.border}
+        accessibilityLabel={
+          isDelegatedRunning
+            ? t("sidebarRow.urgencyDelegatedRunning")
+            : t("sidebarRow.urgencyRunning")
+        }
+      />
+    );
   }
 
   let attributionBadgeNode: React.ReactNode = null;
@@ -941,6 +974,22 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
         topUrgencyBadge.liveIssueKind === "looping"
           ? t("sidebarRow.urgencyLooping")
           : t("sidebarRow.urgencyStuck");
+    } else if (topUrgencyBadge.kind === "running") {
+      const runCount = topUrgencyBadge.count ?? 1;
+      badgeColor = theme.colors.accent;
+      badgeIcon = "Activity";
+      badgeText =
+        runCount > 1
+          ? t("sidebarRow.urgencyRunningCount", { count: runCount })
+          : t("sidebarRow.urgencyRunning");
+    } else if (topUrgencyBadge.kind === "delegated_running") {
+      const delegatedCount = topUrgencyBadge.count ?? 1;
+      badgeColor = theme.colors.accent;
+      badgeIcon = "Layers";
+      badgeText =
+        delegatedCount > 1
+          ? t("sidebarRow.urgencyDelegatedRunningCount", { count: delegatedCount })
+          : t("sidebarRow.urgencyDelegatedRunning");
     } else if (topUrgencyBadge.kind === "unread") {
       badgeText = t("sidebarRow.urgencyUnread");
       badgeColor = theme.colors.accent;
@@ -1085,9 +1134,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
         <View style={[styles.firstLineRow, { paddingRight: titleRightClearance }]}>
           <View style={styles.titleLeadingGroup}>
             {item.pinned ? <Icon name="Pin" size={12} color={theme.colors.accent} /> : null}
-            {statusDotColor ? (
-              <View style={[styles.statusDot, { backgroundColor: statusDotColor }]} />
-            ) : null}
+            {leadingStatusNode}
             <Text
               numberOfLines={titleLines}
               style={[styles.titleText, { color: theme.colors.foreground }]}
@@ -1909,6 +1956,7 @@ const styles = StyleSheet.create({
     fontSize: 11,
     lineHeight: 14,
     fontWeight: "400",
+    fontVariant: ["tabular-nums"],
   },
   trailingActionsOverlay: {
     position: "absolute",

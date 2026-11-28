@@ -17,11 +17,13 @@ import {
   computeQuickFilterCounts,
   computeSecondaryAlertCount,
   groupSidebarItems,
+  isWorkspaceRunning,
   makeWorkspaceKey,
   matchesQuickFilter,
   matchesSidebarSearch,
   parseWorkspaceKey,
   requiresTeammateRunningConfirmation,
+  resolveWorkspaceRunningState,
   resolveWorkspaceTopUrgencyBadge,
   sortSidebarItems,
   type SidebarWorkspaceItem,
@@ -505,7 +507,7 @@ describe("sidebar contracts & pure domain model", () => {
     ).toBe(true);
   });
 
-  it("prioritizes workspace row urgency badges strictly as permission > question > stop_error > live_issue > unread > cache_warmth", () => {
+  it("prioritizes workspace row urgency badges strictly as permission > question > stop_error > live_issue > running > delegated_running > unread > cache_warmth", () => {
     const warmCache = {
       agentId: "ag_1",
       provider: "claude",
@@ -523,6 +525,8 @@ describe("sidebar contracts & pure domain model", () => {
         questionCount: 1,
         errorCount: 1,
         liveIssueCount: 1,
+        runningCount: 2,
+        delegatedRunningCount: 1,
         unreadCount: 1,
         cacheWarmth: warmCache,
       })?.kind,
@@ -534,6 +538,8 @@ describe("sidebar contracts & pure domain model", () => {
         questionCount: 1,
         errorCount: 1,
         liveIssueCount: 1,
+        runningCount: 2,
+        delegatedRunningCount: 1,
         unreadCount: 1,
         cacheWarmth: warmCache,
       })?.kind,
@@ -546,6 +552,8 @@ describe("sidebar contracts & pure domain model", () => {
         errorCount: 1,
         stopKind: "quota",
         liveIssueCount: 1,
+        runningCount: 2,
+        delegatedRunningCount: 1,
         unreadCount: 1,
         cacheWarmth: warmCache,
       }),
@@ -558,6 +566,8 @@ describe("sidebar contracts & pure domain model", () => {
         errorCount: 0,
         liveIssueCount: 1,
         liveIssueKind: "looping",
+        runningCount: 2,
+        delegatedRunningCount: 1,
         unreadCount: 1,
         cacheWarmth: warmCache,
       }),
@@ -569,6 +579,34 @@ describe("sidebar contracts & pure domain model", () => {
         questionCount: 0,
         errorCount: 0,
         liveIssueCount: 0,
+        runningCount: 2,
+        delegatedRunningCount: 3,
+        unreadCount: 2,
+        cacheWarmth: warmCache,
+      }),
+    ).toMatchObject({ kind: "running", count: 2, tone: "accent" });
+
+    expect(
+      resolveWorkspaceTopUrgencyBadge({
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        runningCount: 0,
+        delegatedRunningCount: 3,
+        unreadCount: 2,
+        cacheWarmth: warmCache,
+      }),
+    ).toMatchObject({ kind: "delegated_running", count: 3, tone: "accent" });
+
+    expect(
+      resolveWorkspaceTopUrgencyBadge({
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        runningCount: 0,
+        delegatedRunningCount: 0,
         unreadCount: 2,
         cacheWarmth: warmCache,
       }),
@@ -580,10 +618,186 @@ describe("sidebar contracts & pure domain model", () => {
         questionCount: 0,
         errorCount: 0,
         liveIssueCount: 0,
+        runningCount: 0,
+        delegatedRunningCount: 0,
         unreadCount: 0,
         cacheWarmth: warmCache,
       }),
     ).toMatchObject({ kind: "cache_warmth" });
+  });
+
+  it("treats delegatedRunningCount > 0 as running for section counts and teammate confirmation without polluting attention filter", () => {
+    const delegatedBobWs = makeItem({
+      workspaceId: "ws_bob_delegated",
+      owner: makeMemberOwner("bob", "Bob"),
+      agentStatus: "idle",
+      runningAgentCount: 0,
+      triage: {
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        unreadCount: 0,
+        runningCount: 0,
+        delegatedRunningCount: 2,
+        totalActionableCount: 0,
+        topUrgencyBadge: { kind: "delegated_running", tone: "accent", count: 2 },
+        cacheWarmth: null,
+        handoff: null,
+        budgetStatus: null,
+      },
+    });
+    const runningAliceWs = makeItem({
+      workspaceId: "ws_alice_running",
+      owner: makeMemberOwner("alice", "Alice"),
+      agentStatus: "running",
+      runningAgentCount: 1,
+      triage: {
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        unreadCount: 0,
+        runningCount: 1,
+        delegatedRunningCount: 0,
+        totalActionableCount: 0,
+        topUrgencyBadge: { kind: "running", tone: "accent", count: 1 },
+        cacheWarmth: null,
+        handoff: null,
+        budgetStatus: null,
+      },
+    });
+
+    expect(isWorkspaceRunning(delegatedBobWs)).toBe(true);
+    expect(isWorkspaceRunning(runningAliceWs)).toBe(true);
+    expect(matchesQuickFilter(delegatedBobWs, "attention", "alice")).toBe(false);
+    expect(matchesQuickFilter(runningAliceWs, "attention", "alice")).toBe(false);
+    expect(
+      requiresTeammateRunningConfirmation({
+        item: delegatedBobWs,
+        actingMemberId: "alice",
+        action: "transfer",
+      }),
+    ).toBe(true);
+
+    const sections = groupSidebarItems({
+      items: [delegatedBobWs, runningAliceWs],
+      groupBy: "owner",
+      sortBy: "recent",
+      actingMemberId: "alice",
+    });
+    expect(sections.find((s) => s.ownerId === "bob")?.runningCount).toBe(1);
+    expect(sections.find((s) => s.ownerId === "alice")?.runningCount).toBe(1);
+  });
+
+  it("resolves workspace running state consistently across live main, live subagent-only, remote fallback, legacy fixture, and idle", () => {
+    const emptyTriage = {
+      permissionCount: 0,
+      questionCount: 0,
+      errorCount: 0,
+      liveIssueCount: 0,
+      unreadCount: 0,
+      delegatedRunningCount: 0,
+      totalActionableCount: 0,
+      topUrgencyBadge: null,
+      cacheWarmth: null,
+      handoff: null,
+      budgetStatus: null,
+    };
+
+    // 1. Live main running
+    const liveMain = makeItem({
+      workspaceId: "ws_live_main",
+      agentStatus: "running",
+      runningAgentCount: 2,
+      triage: {
+        ...emptyTriage,
+        runningCount: 2,
+        delegatedRunningCount: 0,
+      },
+    });
+    expect(resolveWorkspaceRunningState(liveMain)).toEqual({
+      isMainRunning: true,
+      isDelegatedRunning: false,
+      isRunning: true,
+      runningCount: 2,
+      delegatedRunningCount: 0,
+    });
+    expect(isWorkspaceRunning(liveMain)).toBe(true);
+
+    // 2. Live subagent-only (agentStatus="running", runningAgentCount=2, triage.runningCount=0, delegatedRunningCount=2)
+    const liveSubagentOnly = makeItem({
+      workspaceId: "ws_live_subagent",
+      agentStatus: "running",
+      runningAgentCount: 2,
+      triage: {
+        ...emptyTriage,
+        runningCount: 0,
+        delegatedRunningCount: 2,
+        topUrgencyBadge: { kind: "delegated_running", tone: "accent", count: 2 },
+      },
+    });
+    expect(resolveWorkspaceRunningState(liveSubagentOnly)).toEqual({
+      isMainRunning: false,
+      isDelegatedRunning: true,
+      isRunning: true,
+      runningCount: 0,
+      delegatedRunningCount: 2,
+    });
+    expect(isWorkspaceRunning(liveSubagentOnly)).toBe(true);
+
+    // 3. Remote-only fallback (agentStatus="idle", runningAgentCount=0, triage.runningCount=1)
+    const remoteFallback = makeItem({
+      workspaceId: "ws_remote_fallback",
+      agentStatus: "idle",
+      runningAgentCount: 0,
+      triage: {
+        ...emptyTriage,
+        runningCount: 1,
+        delegatedRunningCount: 0,
+        topUrgencyBadge: { kind: "running", tone: "accent", count: 1 },
+      },
+    });
+    expect(resolveWorkspaceRunningState(remoteFallback)).toEqual({
+      isMainRunning: true,
+      isDelegatedRunning: false,
+      isRunning: true,
+      runningCount: 1,
+      delegatedRunningCount: 0,
+    });
+    expect(isWorkspaceRunning(remoteFallback)).toBe(true);
+
+    // 4. Legacy fixture (triage: null, agentStatus: "running")
+    const legacyRunning = makeItem({
+      workspaceId: "ws_legacy",
+      agentStatus: "running",
+      runningAgentCount: 0,
+      triage: null,
+    });
+    expect(resolveWorkspaceRunningState(legacyRunning)).toEqual({
+      isMainRunning: true,
+      isDelegatedRunning: false,
+      isRunning: true,
+      runningCount: 1,
+      delegatedRunningCount: 0,
+    });
+    expect(isWorkspaceRunning(legacyRunning)).toBe(true);
+
+    // 5. Idle
+    const idleWs = makeItem({
+      workspaceId: "ws_idle",
+      agentStatus: "idle",
+      runningAgentCount: 0,
+      triage: null,
+    });
+    expect(resolveWorkspaceRunningState(idleWs)).toEqual({
+      isMainRunning: false,
+      isDelegatedRunning: false,
+      isRunning: false,
+      runningCount: 0,
+      delegatedRunningCount: 0,
+    });
+    expect(isWorkspaceRunning(idleWs)).toBe(false);
   });
 
   it("computes perspective triage counts and propagates worst daily budget level onto member group headers", () => {

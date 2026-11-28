@@ -9,6 +9,7 @@ import {
   configureRemoteWorkspacesForTests,
   deriveFallbackGuardState,
   getRemoteWorkspacesDebugSnapshotForTests,
+  reconcileWorkspaceTriageSummary,
   releaseRemoteStoreConsumer,
   resetRemoteWorkspacesForTests,
   syncWatchedHostIds,
@@ -894,5 +895,425 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
     const permSummary = map.get(makeWorkspaceKey("srv_local", "ws_perm"));
     expect(permSummary?.topUrgencyBadge?.kind).toBe("permission");
     expect(permSummary?.cacheWarmth?.agentId).toBe("ag_perm");
+  });
+
+  it("derives running vs delegated_running badges in buildTriageSummaryByWorkspaceKey without inflating totalActionableCount", () => {
+    const nowMs = Date.parse("2026-11-28T10:02:00.000Z");
+
+    const baseTriageItem = {
+      hostId: "srv_local",
+      hostLabel: "Local",
+      basicMode: false,
+      parentAgentId: null,
+      isSubagent: false,
+      activeChildCount: 0,
+      title: "Agent",
+      provider: "claude",
+      model: "sonnet-4",
+      branch: "feat/x",
+      status: "running" as const,
+      owner: null,
+      priority: 50,
+      attentionReason: null,
+      requiresAttention: false,
+      stopKind: null,
+      asksUser: false,
+      nudgeKind: null,
+      nudgeQuote: null,
+      quotaResetAt: null,
+      liveIssue: null,
+      todoProgress: null,
+      pendingPermissions: [],
+      promptPreview: null,
+      resultSummary: null,
+      changedFiles: null,
+      toolCallCount: 0,
+      prUrl: null,
+      cacheWarmth: null,
+      lastActivityAt: "2026-11-28T10:01:00.000Z",
+      lastTurnEndedAt: null,
+      lastUserMessageAt: null,
+      activeTurnId: "turn_1",
+      isRead: false,
+      isSnoozed: false,
+      snoozeUntil: null,
+      acknowledgedIssueKey: null,
+    };
+
+    const map = buildTriageSummaryByWorkspaceKey(
+      {
+        items: [
+          // Workspace A: main running + 1 subagent running + 1 unread -> runningCount=2, delegatedRunningCount=0, actionable=1
+          {
+            ...baseTriageItem,
+            agentId: "ag_a_main",
+            workspaceId: "ws_a",
+            stage: "running",
+          },
+          {
+            ...baseTriageItem,
+            agentId: "ag_a_sub",
+            workspaceId: "ws_a",
+            parentAgentId: "ag_a_main",
+            isSubagent: true,
+            stage: "running",
+          },
+          {
+            ...baseTriageItem,
+            agentId: "ag_a_unread",
+            workspaceId: "ws_a",
+            status: "idle",
+            stage: "unread",
+          },
+          // Workspace B: parent delegated_running + 2 running subagents -> runningCount=0, delegatedRunningCount=2, actionable=0
+          {
+            ...baseTriageItem,
+            agentId: "ag_b_parent",
+            workspaceId: "ws_b",
+            status: "idle",
+            activeChildCount: 2,
+            stage: "delegated_running",
+          },
+          {
+            ...baseTriageItem,
+            agentId: "ag_b_sub_1",
+            workspaceId: "ws_b",
+            parentAgentId: "ag_b_parent",
+            isSubagent: true,
+            stage: "running",
+          },
+          {
+            ...baseTriageItem,
+            agentId: "ag_b_sub_2",
+            workspaceId: "ws_b",
+            parentAgentId: "ag_b_parent",
+            isSubagent: true,
+            stage: "running",
+          },
+          // Workspace C: only subagent running item present -> runningCount=0, delegatedRunningCount=1, actionable=0
+          {
+            ...baseTriageItem,
+            agentId: "ag_c_sub",
+            workspaceId: "ws_c",
+            parentAgentId: "ag_c_parent",
+            isSubagent: true,
+            stage: "running",
+          },
+        ],
+        cacheWarmth: [],
+      },
+      nowMs,
+    );
+
+    const wsA = map.get(makeWorkspaceKey("srv_local", "ws_a"));
+    expect(wsA).toMatchObject({
+      runningCount: 2,
+      delegatedRunningCount: 0,
+      unreadCount: 1,
+      totalActionableCount: 1,
+      topUrgencyBadge: { kind: "running", tone: "accent", count: 2 },
+    });
+
+    const wsB = map.get(makeWorkspaceKey("srv_local", "ws_b"));
+    expect(wsB).toMatchObject({
+      runningCount: 0,
+      delegatedRunningCount: 2,
+      totalActionableCount: 0,
+      topUrgencyBadge: { kind: "delegated_running", tone: "accent", count: 2 },
+    });
+
+    const wsC = map.get(makeWorkspaceKey("srv_local", "ws_c"));
+    expect(wsC).toMatchObject({
+      runningCount: 0,
+      delegatedRunningCount: 1,
+      totalActionableCount: 0,
+      topUrgencyBadge: { kind: "delegated_running", tone: "accent", count: 1 },
+    });
+  });
+
+  it("reconciles real-time agent state with polled triage summary immediately across running, delegated, idle, and external host cases", () => {
+    const warmCache = {
+      agentId: "ag_1",
+      provider: "claude",
+      ttlMs: 300_000,
+      touchedAt: "2026-11-28T10:00:00.000Z",
+      expiresAt: "2026-11-28T10:05:00.000Z",
+      state: "warm" as const,
+      compacted: false,
+      estimated: false,
+    };
+
+    // 1. Live main running overrides stale polled unread immediately without changing totalActionableCount
+    const startedNow = reconcileWorkspaceTriageSummary({
+      baseTriage: {
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        unreadCount: 1,
+        runningCount: 0,
+        delegatedRunningCount: 0,
+        stopKind: null,
+        liveIssueKind: null,
+        totalActionableCount: 1,
+        topUrgencyBadge: { kind: "unread", tone: "accent", count: 1 },
+        cacheWarmth: warmCache,
+        handoff: null,
+        budgetStatus: null,
+      },
+      handoff: null,
+      budgetStatus: null,
+      agentInfo: { runningAgentCount: 2, runningMainCount: 1, runningSubagentCount: 1 },
+      hasProjectedWorkspace: true,
+      agentStatus: "running",
+      runningAgentCount: 2,
+    });
+    expect(startedNow).toMatchObject({
+      runningCount: 2,
+      delegatedRunningCount: 0,
+      totalActionableCount: 1,
+      topUrgencyBadge: { kind: "running", tone: "accent", count: 2 },
+    });
+
+    // 2. Live stop immediately clears stale polled runningCount=1 and falls back to cache_warmth
+    const stoppedNow = reconcileWorkspaceTriageSummary({
+      baseTriage: {
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        unreadCount: 0,
+        runningCount: 1,
+        delegatedRunningCount: 0,
+        stopKind: null,
+        liveIssueKind: null,
+        totalActionableCount: 0,
+        topUrgencyBadge: { kind: "running", tone: "accent", count: 1 },
+        cacheWarmth: warmCache,
+        handoff: null,
+        budgetStatus: null,
+      },
+      handoff: null,
+      budgetStatus: null,
+      agentInfo: { runningAgentCount: 0, runningMainCount: 0, runningSubagentCount: 0 },
+      hasProjectedWorkspace: true,
+      agentStatus: "idle",
+      runningAgentCount: 0,
+    });
+    expect(stoppedNow).toMatchObject({
+      runningCount: 0,
+      delegatedRunningCount: 0,
+      topUrgencyBadge: { kind: "cache_warmth" },
+    });
+
+    // 3. Live subagent-only running yields delegated_running badge
+    const subagentOnly = reconcileWorkspaceTriageSummary({
+      baseTriage: null,
+      handoff: null,
+      budgetStatus: null,
+      agentInfo: { runningAgentCount: 2, runningMainCount: 0, runningSubagentCount: 2 },
+      hasProjectedWorkspace: true,
+      agentStatus: "running",
+      runningAgentCount: 2,
+    });
+    expect(subagentOnly).toMatchObject({
+      runningCount: 0,
+      delegatedRunningCount: 2,
+      totalActionableCount: 0,
+      topUrgencyBadge: { kind: "delegated_running", tone: "accent", count: 2 },
+    });
+
+    // 4. Higher-priority stop_error with stopKind is preserved and beats live running
+    const errorWins = reconcileWorkspaceTriageSummary({
+      baseTriage: {
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 1,
+        stopKind: "quota",
+        liveIssueCount: 0,
+        liveIssueKind: null,
+        unreadCount: 0,
+        runningCount: 0,
+        delegatedRunningCount: 0,
+        totalActionableCount: 1,
+        topUrgencyBadge: { kind: "stop_error", tone: "danger", stopKind: "quota", count: 1 },
+        cacheWarmth: null,
+        handoff: null,
+        budgetStatus: null,
+      },
+      handoff: null,
+      budgetStatus: null,
+      agentInfo: { runningAgentCount: 1, runningMainCount: 1, runningSubagentCount: 0 },
+      hasProjectedWorkspace: true,
+      agentStatus: "running",
+      runningAgentCount: 1,
+    });
+    expect(errorWins?.topUrgencyBadge).toMatchObject({
+      kind: "stop_error",
+      stopKind: "quota",
+      tone: "danger",
+    });
+
+    // 5. External host (null baseTriage) with projected running workspace creates running triage badge
+    const externalRunning = reconcileWorkspaceTriageSummary({
+      baseTriage: null,
+      handoff: null,
+      budgetStatus: null,
+      agentInfo: null,
+      hasProjectedWorkspace: true,
+      agentStatus: "running",
+      runningAgentCount: 1,
+    });
+    expect(externalRunning).toMatchObject({
+      runningCount: 1,
+      delegatedRunningCount: 0,
+      totalActionableCount: 0,
+      topUrgencyBadge: { kind: "running", tone: "accent", count: 1 },
+    });
+
+    // 6. Remote-only fallback (no agentInfo, no projected) preserves polled delegatedRunningCount
+    const remoteFallback = reconcileWorkspaceTriageSummary({
+      baseTriage: {
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        unreadCount: 0,
+        runningCount: 0,
+        delegatedRunningCount: 3,
+        stopKind: null,
+        liveIssueKind: null,
+        totalActionableCount: 0,
+        topUrgencyBadge: { kind: "delegated_running", tone: "accent", count: 3 },
+        cacheWarmth: null,
+        handoff: null,
+        budgetStatus: null,
+      },
+      handoff: null,
+      budgetStatus: null,
+      agentInfo: null,
+      hasProjectedWorkspace: false,
+      agentStatus: "idle",
+      runningAgentCount: 0,
+    });
+    expect(remoteFallback).toMatchObject({
+      runningCount: 0,
+      delegatedRunningCount: 3,
+      topUrgencyBadge: { kind: "delegated_running", tone: "accent", count: 3 },
+    });
+
+    // 7. Preserves liveIssueKind ("looping" / "stuck") during reconciliation while live agent is running
+    for (const issueKind of ["looping", "stuck"] as const) {
+      const liveIssueWins = reconcileWorkspaceTriageSummary({
+        baseTriage: {
+          permissionCount: 0,
+          questionCount: 0,
+          errorCount: 0,
+          stopKind: null,
+          liveIssueCount: 1,
+          liveIssueKind: issueKind,
+          unreadCount: 0,
+          runningCount: 0,
+          delegatedRunningCount: 0,
+          totalActionableCount: 1,
+          topUrgencyBadge: {
+            kind: "live_issue",
+            tone: "danger",
+            liveIssueKind: issueKind,
+            count: 1,
+          },
+          cacheWarmth: null,
+          handoff: null,
+          budgetStatus: null,
+        },
+        handoff: null,
+        budgetStatus: null,
+        agentInfo: { runningAgentCount: 1, runningMainCount: 1, runningSubagentCount: 0 },
+        hasProjectedWorkspace: true,
+        agentStatus: "running",
+        runningAgentCount: 1,
+      });
+      expect(liveIssueWins?.liveIssueKind).toBe(issueKind);
+      expect(liveIssueWins?.topUrgencyBadge).toMatchObject({
+        kind: "live_issue",
+        liveIssueKind: issueKind,
+        tone: "danger",
+      });
+    }
+
+    // 8. Immediately clears stale polled delegatedRunningCount when real-time agentInfo reports 0 running agents
+    const clearedDelegated = reconcileWorkspaceTriageSummary({
+      baseTriage: {
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        stopKind: null,
+        liveIssueCount: 0,
+        liveIssueKind: null,
+        unreadCount: 1,
+        runningCount: 0,
+        delegatedRunningCount: 2,
+        totalActionableCount: 1,
+        topUrgencyBadge: { kind: "delegated_running", tone: "accent", count: 2 },
+        cacheWarmth: null,
+        handoff: null,
+        budgetStatus: null,
+      },
+      handoff: null,
+      budgetStatus: null,
+      agentInfo: { runningAgentCount: 0, runningMainCount: 0, runningSubagentCount: 0 },
+      hasProjectedWorkspace: true,
+      agentStatus: "idle",
+      runningAgentCount: 0,
+    });
+    expect(clearedDelegated).toMatchObject({
+      runningCount: 0,
+      delegatedRunningCount: 0,
+      topUrgencyBadge: { kind: "unread", tone: "accent", count: 1 },
+    });
+
+    // 9. Remote-only fallback (agentInfo: null, hasProjectedWorkspace: false) preserves baseTriage.runningCount > 0
+    const remoteRunningFallback = reconcileWorkspaceTriageSummary({
+      baseTriage: {
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        stopKind: null,
+        liveIssueCount: 0,
+        liveIssueKind: null,
+        unreadCount: 0,
+        runningCount: 2,
+        delegatedRunningCount: 0,
+        totalActionableCount: 0,
+        topUrgencyBadge: { kind: "running", tone: "accent", count: 2 },
+        cacheWarmth: null,
+        handoff: null,
+        budgetStatus: null,
+      },
+      handoff: null,
+      budgetStatus: null,
+      agentInfo: null,
+      hasProjectedWorkspace: false,
+      agentStatus: "idle",
+      runningAgentCount: 0,
+    });
+    expect(remoteRunningFallback).toMatchObject({
+      runningCount: 2,
+      delegatedRunningCount: 0,
+      topUrgencyBadge: { kind: "running", tone: "accent", count: 2 },
+    });
+
+    // 10. Completely idle workspace with no triage/handoff/budget returns null
+    expect(
+      reconcileWorkspaceTriageSummary({
+        baseTriage: null,
+        handoff: null,
+        budgetStatus: null,
+        agentInfo: null,
+        hasProjectedWorkspace: true,
+        agentStatus: "idle",
+        runningAgentCount: 0,
+      }),
+    ).toBeNull();
   });
 });

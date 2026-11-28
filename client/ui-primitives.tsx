@@ -1,5 +1,9 @@
-import React, { memo, useMemo, useState } from "react";
+import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AccessibilityInfo,
+  Animated,
+  Easing,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -444,7 +448,166 @@ export const StatusTag = memo(function StatusTag({
   );
 });
 
+interface WebMediaQueryListLike {
+  matches: boolean;
+  addEventListener?: (type: string, listener: (event: { matches: boolean }) => void) => void;
+  removeEventListener?: (type: string, listener: (event: { matches: boolean }) => void) => void;
+}
+
+function getWebReducedMotionMediaQuery(): WebMediaQueryListLike | null {
+  const win = (
+    globalThis as {
+      window?: {
+        matchMedia?: (query: string) => WebMediaQueryListLike;
+      };
+    }
+  ).window;
+  try {
+    return win?.matchMedia?.("(prefers-reduced-motion: reduce)") ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export interface StatusSpinnerProps {
+  size?: number;
+  color: string;
+  trackColor?: string;
+  accessibilityLabel?: string;
+}
+
+export const StatusSpinner = memo(function StatusSpinner({
+  size = 11,
+  color,
+  trackColor,
+  accessibilityLabel,
+}: StatusSpinnerProps) {
+  const [reduceMotion, setReduceMotion] = useState<boolean>(() => {
+    if (Platform.OS !== "web") {
+      return false;
+    }
+    return Boolean(getWebReducedMotionMediaQuery()?.matches);
+  });
+
+  const rotationRef = useRef<Animated.Value | null>(null);
+  if (rotationRef.current === null) {
+    rotationRef.current = new Animated.Value(0);
+  }
+  const rotation = rotationRef.current;
+
+  useEffect(() => {
+    let active = true;
+
+    if (Platform.OS === "web") {
+      const mql = getWebReducedMotionMediaQuery();
+      if (!mql) {
+        return;
+      }
+      setReduceMotion(Boolean(mql.matches));
+      const handleChange = (event: { matches: boolean }) => {
+        if (active) {
+          setReduceMotion(Boolean(event.matches));
+        }
+      };
+      mql.addEventListener?.("change", handleChange);
+      return () => {
+        active = false;
+        mql.removeEventListener?.("change", handleChange);
+      };
+    }
+
+    try {
+      void Promise.resolve(AccessibilityInfo?.isReduceMotionEnabled?.())
+        .then((enabled) => {
+          if (active) {
+            setReduceMotion(Boolean(enabled));
+          }
+        })
+        .catch(() => {});
+    } catch {
+      // Ignore partial native test stubs
+    }
+
+    let subscription: { remove?: () => void } | undefined;
+    try {
+      subscription = AccessibilityInfo?.addEventListener?.("reduceMotionChanged", (enabled) => {
+        if (active) {
+          setReduceMotion(Boolean(enabled));
+        }
+      });
+    } catch {
+      subscription = undefined;
+    }
+
+    return () => {
+      active = false;
+      subscription?.remove?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (reduceMotion) {
+      rotation.stopAnimation();
+      rotation.setValue(0);
+      return;
+    }
+    rotation.setValue(0);
+    const loop = Animated.loop(
+      Animated.timing(rotation, {
+        toValue: 1,
+        duration: 900,
+        easing: Easing.linear,
+        useNativeDriver: Platform.OS !== "web",
+      }),
+    );
+    loop.start();
+    return () => {
+      loop.stop();
+    };
+  }, [reduceMotion, rotation]);
+
+  const spin = useMemo(
+    () =>
+      rotation.interpolate({
+        inputRange: [0, 1],
+        outputRange: ["0deg", "360deg"],
+      }),
+    [rotation],
+  );
+
+  const dynamicRingStyle: ViewStyle = {
+    width: size,
+    height: size,
+    borderRadius: size / 2,
+    borderColor: trackColor ?? "transparent",
+    borderTopColor: color,
+    borderRightColor: color,
+  };
+
+  if (reduceMotion) {
+    return (
+      <View
+        accessibilityRole="progressbar"
+        accessibilityLabel={accessibilityLabel}
+        style={[uiStyles.statusSpinnerRing, dynamicRingStyle]}
+      />
+    );
+  }
+
+  return (
+    <Animated.View
+      accessibilityRole="progressbar"
+      accessibilityLabel={accessibilityLabel}
+      style={[uiStyles.statusSpinnerRing, dynamicRingStyle, { transform: [{ rotate: spin }] }]}
+    />
+  );
+});
+
 const uiStyles = StyleSheet.create({
+  statusSpinnerRing: {
+    borderWidth: 1.75,
+    flexShrink: 0,
+  },
   buttonBase: {
     flexDirection: "row",
     alignItems: "center",
