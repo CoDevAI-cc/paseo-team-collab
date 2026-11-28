@@ -422,11 +422,17 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       stickyHeaders: true,
       useBracketHistoryShortcuts: false,
       densityMode: "standard",
+      densityModeUserSet: false,
       customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
       labelLimit: "2",
     });
 
-    updateSidebarPreferences({ groupBy: "project", titleLines: 2, densityMode: "compact" });
+    updateSidebarPreferences({
+      groupBy: "project",
+      titleLines: 2,
+      densityMode: "compact",
+      densityModeUserSet: true,
+    });
     togglePinnedWorkspace('["srv_local","ws_1"]');
     toggleCollapsedGroup("owner:bot");
 
@@ -434,6 +440,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       groupBy: "project",
       titleLines: 2,
       densityMode: "compact",
+      densityModeUserSet: true,
       pinnedKeys: ['["srv_local","ws_1"]'],
       collapsedGroups: ["owner:bot"],
     });
@@ -639,7 +646,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
     expect(getSidebarPreferences().densityMode).toBe("compact");
 
     // 3. Back-to-back updateSidebarPreferences in the same tick serialize CAS writes with zero conflicts
-    updateSidebarPreferences({ densityMode: "custom", labelLimit: "3" });
+    updateSidebarPreferences({ densityMode: "custom", densityModeUserSet: true, labelLimit: "3" });
     updateSidebarPreferences({
       stickyHeaders: true,
       customFields: { showDiffStat: true, showBackgroundWork: true },
@@ -650,6 +657,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
     expect(casValues).toMatchObject({
       groupBy: "pr",
       densityMode: "custom",
+      densityModeUserSet: true,
       labelLimit: "3",
       stickyHeaders: true,
       customFields: {

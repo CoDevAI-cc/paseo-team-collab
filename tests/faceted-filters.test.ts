@@ -25,6 +25,7 @@ import {
   buildLabelFacetGroups,
   computeFacetCounts,
   extractLabelGroup,
+  filterDisplayWorkspaceLabels,
   getVisibleSavedViews,
   isEmptyFacetFilters,
   matchesFacetFilters,
@@ -142,6 +143,7 @@ describe("shared/faceted-filters, settings/contracts extensions & SavedViewsStor
       stickyHeaders: true,
       useBracketHistoryShortcuts: false,
       densityMode: "standard",
+      densityModeUserSet: false,
       labelLimit: "2",
       customFields: DEFAULT_SIDEBAR_CUSTOM_FIELDS,
     });
@@ -661,5 +663,20 @@ describe("shared/faceted-filters, settings/contracts extensions & SavedViewsStor
     if (typeof cleanup === "function") {
       await cleanup();
     }
+  });
+
+  it("filters out native @<owner> labels case-insensitively in filterDisplayWorkspaceLabels", () => {
+    expect(filterDisplayWorkspaceLabels(["@jerry", "WT", " @Jerry ", "backend"], "jerry")).toEqual([
+      "WT",
+      "backend",
+    ]);
+    expect(filterDisplayWorkspaceLabels(["@JERRY", "@alice", "WT"], "Jerry")).toEqual([
+      "@alice",
+      "WT",
+    ]);
+    expect(filterDisplayWorkspaceLabels(["@jerry", "WT"], null)).toEqual(["@jerry", "WT"]);
+    expect(filterDisplayWorkspaceLabels(["@jerry", "WT"], undefined)).toEqual(["@jerry", "WT"]);
+    expect(filterDisplayWorkspaceLabels(["@jerry", "WT"], "   ")).toEqual(["@jerry", "WT"]);
+    expect(filterDisplayWorkspaceLabels([], "jerry")).toEqual([]);
   });
 });

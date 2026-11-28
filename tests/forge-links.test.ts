@@ -215,7 +215,7 @@ describe("shared/forge-links — zero-subprocess multi-forge PR/MR, #Issue & ser
     expect(tokens).toContain("platform/core/gateway#45");
   });
 
-  it("marks fallback handoff/usage PR URLs as non-authoritative with unknown state", () => {
+  it("marks fallback handoff/usage PR URLs as non-authoritative with unknown state and rejects unrelated repository fallback URLs", () => {
     const fallbackCr = extractWorkspaceChangeRequest({
       forge: "forgejo",
       pullRequest: null,
@@ -233,6 +233,71 @@ describe("shared/forge-links — zero-subprocess multi-forge PR/MR, #Issue & ser
       hasConflict: false,
       isAuthoritative: false,
     });
+
+    // Unrelated host fallback URL inside a known github.com/goodideal/paseo repo is ignored
+    expect(
+      extractWorkspaceChangeRequest({
+        forge: "github",
+        remoteUrl: "git@github.com:goodideal/paseo.git",
+        pullRequest: null,
+        fallbackPrUrl: "https://git.team.local/org/app/pulls/128",
+      }),
+    ).toBeNull();
+
+    // Same host but different owner/repo or prefix-spoofed repo name is also ignored
+    expect(
+      extractWorkspaceChangeRequest({
+        forge: "github",
+        remoteUrl: "git@github.com:goodideal/paseo.git",
+        pullRequest: null,
+        fallbackPrUrl: "https://github.com/other/repo/pull/128",
+      }),
+    ).toBeNull();
+    expect(
+      extractWorkspaceChangeRequest({
+        forge: "github",
+        remoteUrl: "git@github.com:goodideal/paseo.git",
+        pullRequest: null,
+        fallbackPrUrl: "https://github.com/goodideal/paseo-mod/pull/128",
+      }),
+    ).toBeNull();
+
+    // Matching host + owner/repo (case-insensitive) is accepted as non-authoritative
+    const sameRepoFallback = extractWorkspaceChangeRequest({
+      forge: "github",
+      remoteUrl: "git@github.com:goodideal/paseo.git",
+      pullRequest: null,
+      fallbackPrUrl: "https://GITHUB.COM/GoodIdeal/Paseo/pull/128",
+    });
+    expect(sameRepoFallback).toEqual({
+      forgeKind: "github",
+      number: 128,
+      url: "https://GITHUB.COM/GoodIdeal/Paseo/pull/128",
+      title: null,
+      state: "unknown",
+      checksStatus: "none",
+      reviewDecision: null,
+      hasConflict: false,
+      isAuthoritative: false,
+    });
+
+    // Self-hosted Gitea with custom port enforces host+port+repo match
+    expect(
+      extractWorkspaceChangeRequest({
+        forge: "gitea",
+        remoteUrl: "http://gitea.local:3000/acme/auth.git",
+        pullRequest: null,
+        fallbackPrUrl: "http://gitea.local:3000/acme/auth/pulls/52",
+      })?.number,
+    ).toBe(52);
+    expect(
+      extractWorkspaceChangeRequest({
+        forge: "gitea",
+        remoteUrl: "http://gitea.local:3000/acme/auth.git",
+        pullRequest: null,
+        fallbackPrUrl: "http://gitea.local:4000/acme/auth/pulls/52",
+      }),
+    ).toBeNull();
   });
 
   it("skips shared branches, filters Retry/Step/Attempt/Phase/Round noise, and emits null-URL issues when repo base URL is unknown", () => {

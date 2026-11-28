@@ -1447,6 +1447,11 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   ]);
 
   const mono = monoFontFamily(layout.platform);
+  const isCompactOrTouch = layout.compact || layout.platform !== "web";
+  let effectiveSidebarDensityMode: SidebarDensityMode = sidebarPrefs.densityMode;
+  if (!sidebarPrefs.densityModeUserSet && isCompactOrTouch) {
+    effectiveSidebarDensityMode = "compact";
+  }
   const policiesEditable = settings.status === "ready" && !settings.saving;
 
   if (settings.status === "loading" && loadingRoster) {
@@ -1733,13 +1738,13 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
           >
             <SegmentedTabs<SidebarDensityMode>
               options={densityOptions}
-              value={sidebarPrefs.densityMode}
-              onChange={(val) => updateSidebarPrefs({ densityMode: val })}
+              value={effectiveSidebarDensityMode}
+              onChange={(val) => updateSidebarPrefs({ densityMode: val, densityModeUserSet: true })}
               theme={theme}
               compactLayout={layout.compact}
             />
           </SettingsRow>
-          {sidebarPrefs.densityMode !== "compact" ? (
+          {effectiveSidebarDensityMode !== "compact" ? (
             <SettingsRow
               label={t("settings.sidebarLabelLimitLabel")}
               hint={t("settings.sidebarLabelLimitHint")}
@@ -1753,7 +1758,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
               />
             </SettingsRow>
           ) : null}
-          {sidebarPrefs.densityMode === "custom"
+          {effectiveSidebarDensityMode === "custom"
             ? customFieldRows.map((field) => (
                 <SettingsSwitch
                   key={field.key}

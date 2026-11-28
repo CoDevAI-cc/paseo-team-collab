@@ -143,6 +143,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
   const [actingMemberId, setActingMemberId] = useDefaultMemberId();
   const [prefs, updatePrefs] = useSidebarPreferences();
+  let effectiveDensityMode: SidebarDensityMode = prefs.densityMode;
+  if (!prefs.densityModeUserSet && isCompactOrTouch) {
+    effectiveDensityMode = "compact";
+  }
 
   const {
     items,
@@ -1041,10 +1045,11 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     [actingMemberId, items, searchQuery],
   );
 
+  const defaultDensityForDevice: SidebarDensityMode = isCompactOrTouch ? "compact" : "standard";
   const hasCustomViewOptions =
     prefs.groupBy !== "owner" ||
     prefs.sortBy !== "recent" ||
-    prefs.densityMode !== "standard" ||
+    effectiveDensityMode !== defaultDensityForDevice ||
     !prefs.stickyHeaders;
 
   const handleSelectQuickFilter = useCallback(
@@ -1213,6 +1218,9 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           </View>
         );
       }
+      const hideOwnerInRow =
+        prefs.groupBy === "owner" &&
+        (section.kind === "mine" || section.kind === "member" || section.kind === "bot");
       return section.items.map((wsItem) => {
         const isRowMenuOpen = activeRowMenuKey === wsItem.key;
         return (
@@ -1225,8 +1233,9 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             hostMembers={membersByHost.get(wsItem.hostId) ?? EMPTY_HOST_MEMBERS}
             labelColorsForHost={labelColorsByHost.get(wsItem.hostId) ?? null}
             showHostBadge={connectedHostCount > 1}
+            hideOwnerInRow={hideOwnerInRow}
             titleLines={prefs.titleLines}
-            densityMode={prefs.densityMode}
+            densityMode={effectiveDensityMode}
             customFields={prefs.customFields}
             labelLimit={prefs.labelLimit}
             batchSelectMode={batchMode}
@@ -1252,6 +1261,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       batchMode,
       batchSelectedSet,
       connectedHostCount,
+      effectiveDensityMode,
       handleOpenSettings,
       handleOpenWorkspaceItem,
       handleToggleBatchSelectKey,
@@ -1262,7 +1272,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       membersByHost,
       nowMs,
       prefs.customFields,
-      prefs.densityMode,
+      prefs.groupBy,
       prefs.labelLimit,
       prefs.titleLines,
       setActiveRowNode,
@@ -1744,7 +1754,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               onPress={handleToggleViewOptionsDropdown}
             />
             <ToolbarIconButton
-              icon={anySectionExpanded ? "ChevronsDownUp" : "ChevronsUpDown"}
+              icon={anySectionExpanded ? "FoldVertical" : "UnfoldVertical"}
               label={anySectionExpanded ? t("sidebarView.collapseAll") : t("sidebarView.expandAll")}
               disabled={
                 prefs.groupBy === "none" ||
@@ -1941,16 +1951,18 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                 {densityOptions.map((opt) => (
                   <DropdownChoiceItem
                     key={opt.value}
-                    icon={prefs.densityMode === opt.value ? "Check" : undefined}
+                    icon={effectiveDensityMode === opt.value ? "Check" : undefined}
                     label={opt.label}
-                    selected={prefs.densityMode === opt.value}
+                    selected={effectiveDensityMode === opt.value}
                     isCompactOrTouch={isCompactOrTouch}
                     theme={theme}
-                    onPress={() => updatePrefs({ densityMode: opt.value })}
+                    onPress={() =>
+                      updatePrefs({ densityMode: opt.value, densityModeUserSet: true })
+                    }
                   />
                 ))}
 
-                {prefs.densityMode !== "compact" ? (
+                {effectiveDensityMode !== "compact" ? (
                   <>
                     <View
                       style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
@@ -1975,7 +1987,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                   </>
                 ) : null}
 
-                {prefs.densityMode === "custom" ? (
+                {effectiveDensityMode === "custom" ? (
                   <>
                     <View
                       style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}

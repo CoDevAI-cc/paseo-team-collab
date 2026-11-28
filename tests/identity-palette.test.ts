@@ -16,6 +16,7 @@ import {
   resolveMemberIdentityColor,
   resolveMergedStatusColor,
   resolveWorkspaceLabelColors,
+  SAFE_HASH_IDENTITY_COLOR_NAMES,
   WorkspaceLabelColorEntrySchema,
 } from "../shared/identity-palette.js";
 
@@ -121,15 +122,67 @@ describe("shared/identity-palette & server/label-colors", () => {
     expect(isDarkSurface("var(--surface-0)")).toBe(true);
   });
 
-  it("deterministically hashes host and member IDs via FNV-1a and resolves case-insensitive workspace label colors", () => {
+  it("deterministically hashes host and member IDs via FNV-1a into safe non-alert colors and resolves case-insensitive workspace label colors", () => {
+    expect(SAFE_HASH_IDENTITY_COLOR_NAMES).toEqual([
+      "sky",
+      "teal",
+      "indigo",
+      "violet",
+      "emerald",
+      "blue",
+      "pink",
+    ]);
+
+    const alertColors = new Set(["red", "amber", "orange"]);
+    const alertForegroundsDark = new Set([
+      IDENTITY_FOREGROUND_DARK.red,
+      IDENTITY_FOREGROUND_DARK.amber,
+      IDENTITY_FOREGROUND_DARK.orange,
+    ]);
+    const alertForegroundsLight = new Set([
+      IDENTITY_FOREGROUND_LIGHT.red,
+      IDENTITY_FOREGROUND_LIGHT.amber,
+      IDENTITY_FOREGROUND_LIGHT.orange,
+    ]);
+
+    const sampleKeys = [
+      "jerry",
+      "alice",
+      "bob",
+      "charlie",
+      "dana",
+      "system-bot",
+      "m4",
+      "nuc1",
+      "nuc2",
+      "srv_local",
+      "hub-dev",
+      ...Array.from({ length: 300 }, (_, i) => `key-${i}`),
+    ];
+
+    for (const key of sampleKeys) {
+      const hostColor = hashIdentityColor(`host:${key}`);
+      expect(SAFE_HASH_IDENTITY_COLOR_NAMES).toContain(hostColor);
+      expect(alertColors.has(hostColor)).toBe(false);
+      expect(alertForegroundsDark.has(resolveHostIdentityColor(key, true))).toBe(false);
+      expect(alertForegroundsLight.has(resolveHostIdentityColor(key, false))).toBe(false);
+
+      const memberColor = hashIdentityColor(`member:${key}`);
+      expect(SAFE_HASH_IDENTITY_COLOR_NAMES).toContain(memberColor);
+      expect(alertColors.has(memberColor)).toBe(false);
+      expect(alertForegroundsDark.has(resolveMemberIdentityColor(key, true))).toBe(false);
+      expect(alertForegroundsLight.has(resolveMemberIdentityColor(key, false))).toBe(false);
+    }
+
     const hostColorName = hashIdentityColor("host:m4");
-    expect(IDENTITY_COLOR_NAMES).toContain(hostColorName);
+    expect(SAFE_HASH_IDENTITY_COLOR_NAMES).toContain(hostColorName);
     expect(resolveHostIdentityColor("m4", true)).toBe(IDENTITY_FOREGROUND_DARK[hostColorName]);
     expect(resolveHostIdentityColor("m4", false)).toBe(IDENTITY_FOREGROUND_LIGHT[hostColorName]);
     // Repeated calls never drift
     expect(resolveHostIdentityColor("m4", true)).toBe(resolveHostIdentityColor("m4", true));
 
     const memberColorName = hashIdentityColor("member:jerry");
+    expect(SAFE_HASH_IDENTITY_COLOR_NAMES).toContain(memberColorName);
     expect(resolveMemberIdentityColor("jerry", true)).toBe(
       IDENTITY_FOREGROUND_DARK[memberColorName],
     );

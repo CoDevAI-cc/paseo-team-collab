@@ -193,6 +193,7 @@ export const SidebarDevicePreferencesSchema = z.object({
   stickyHeaders: z.boolean().default(true),
   useBracketHistoryShortcuts: z.boolean().default(false),
   densityMode: SidebarDensityModeSchema.default("standard"),
+  densityModeUserSet: z.boolean().default(false),
   customFields: SidebarCustomFieldsSchema.default({ ...DEFAULT_SIDEBAR_CUSTOM_FIELDS }),
   labelLimit: SidebarLabelLimitSchema.default("2"),
 });
@@ -208,6 +209,7 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     stickyHeaders: true,
     useBracketHistoryShortcuts: false,
     densityMode: "standard",
+    densityModeUserSet: false,
     customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
     labelLimit: "2",
   },

@@ -226,6 +226,26 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     // Ensure sidebar-view.tsx never reintroduces RNScrollView or flexWrap: "wrap"
     expect(viewSource).not.toContain("RNScrollView");
     expect(viewSource).not.toContain('flexWrap: "wrap"');
+
+    // Regression checks for iPhone sidebar polish invariants
+    expect(viewSource).toContain("FoldVertical");
+    expect(viewSource).toContain("UnfoldVertical");
+    expect(viewSource).not.toContain("ChevronsDownUp");
+    expect(viewSource).not.toContain("ChevronsUpDown");
+    expect(viewSource).toContain("hideOwnerInRow={hideOwnerInRow}");
+    expect(viewSource).toContain("densityModeUserSet: true");
+
+    expect(rowSource).toContain("filterDisplayWorkspaceLabels");
+    expect(rowSource).toContain("hasWorktreeLabel");
+    expect(rowSource).toContain("item.changeRequest?.isAuthoritative === true");
+    expect(rowSource).toContain('resolveIdentityForeground("sky", isDark)');
+    expect(rowSource).toContain('flexWrap: "nowrap"');
+
+    const settingsScreenSource = readFileSync(
+      path.join(pluginRoot, "client/settings-screen.tsx"),
+      "utf8",
+    );
+    expect(settingsScreenSource).toContain("densityModeUserSet: true");
   });
 
   it("routes assignCrossHostWorkspace through registered host and triggers immediate snapshot refresh", async () => {

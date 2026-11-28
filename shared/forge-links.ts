@@ -483,6 +483,28 @@ function normalizeReviewDecision(raw: string | null | undefined): ChangeRequestR
   return null;
 }
 
+function matchesRepositoryWebBase(candidateUrl: URL, repoBaseUrlStr: string): boolean {
+  const baseUrl = parseHttpUrlSafe(repoBaseUrlStr);
+  if (!baseUrl) {
+    return true;
+  }
+  if (candidateUrl.host.toLowerCase() !== baseUrl.host.toLowerCase()) {
+    return false;
+  }
+  const baseRepoPath = normalizeRepoPath(baseUrl.pathname);
+  if (!baseRepoPath) {
+    return false;
+  }
+  let candidatePathname = candidateUrl.pathname;
+  try {
+    candidatePathname = decodeURIComponent(candidateUrl.pathname);
+  } catch {
+    // Keep raw pathname if percent-decoding fails
+  }
+  const normalizedCandidatePath = candidatePathname.replace(/^\/+/, "").toLowerCase();
+  return normalizedCandidatePath.startsWith(`${baseRepoPath.toLowerCase()}/`);
+}
+
 export function extractWorkspaceChangeRequest(input: {
   forge?: string | null;
   forgeWeb?: ForgeWebHint | null;
@@ -524,6 +546,14 @@ export function extractWorkspaceChangeRequest(input: {
 
   const validFallback = parseHttpUrlSafe(input.fallbackPrUrl);
   if (validFallback) {
+    const repoBase = resolveRepositoryWebBaseUrl({
+      forge: input.forge,
+      forgeWeb: input.forgeWeb,
+      remoteUrl: input.remoteUrl,
+    });
+    if (repoBase && !matchesRepositoryWebBase(validFallback, repoBase)) {
+      return null;
+    }
     const urlStr = input.fallbackPrUrl!.trim();
     const forgeKind = resolveForgeKind({
       forge: input.forge,

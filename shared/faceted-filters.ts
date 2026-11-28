@@ -588,6 +588,21 @@ export function pruneSavedViewsToLimit(
   return mergeSavedViewsAcrossHosts([active, newestTombstones]);
 }
 
+export function filterDisplayWorkspaceLabels(
+  labels: readonly string[],
+  ownerId: string | null | undefined,
+): string[] {
+  if (labels.length === 0) {
+    return [];
+  }
+  const trimmedOwnerId = typeof ownerId === "string" ? ownerId.trim() : "";
+  if (!trimmedOwnerId) {
+    return [...labels];
+  }
+  const ownerTagLower = `@${trimmedOwnerId.toLowerCase()}`;
+  return labels.filter((lbl) => lbl.trim().toLowerCase() !== ownerTagLower);
+}
+
 export interface EffectiveSidebarRowFields {
   densityMode: SidebarDensityMode;
   showHost: boolean;

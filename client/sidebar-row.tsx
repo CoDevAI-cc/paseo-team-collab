@@ -27,10 +27,14 @@ import {
   type SidebarLabelLimit,
   type TeamMemberProfile,
 } from "../shared/contracts.js";
-import { resolveEffectiveRowFields } from "../shared/faceted-filters.js";
+import {
+  filterDisplayWorkspaceLabels,
+  resolveEffectiveRowFields,
+} from "../shared/faceted-filters.js";
 import {
   isDarkSurface,
   resolveHostIdentityColor,
+  resolveIdentityForeground,
   resolveMemberIdentityColor,
   resolveMergedStatusColor,
   resolveWorkspaceLabelColors,
@@ -91,6 +95,7 @@ export interface SidebarWorkspaceRowProps {
   hostMembers: readonly TeamMemberProfile[];
   labelColorsForHost?: ReadonlyMap<string, IdentityColorName> | null;
   showHostBadge: boolean;
+  hideOwnerInRow?: boolean;
   titleLines: 1 | 2 | 3;
   densityMode?: SidebarDensityMode;
   customFields?: SidebarCustomFields;
@@ -155,6 +160,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   hostMembers,
   labelColorsForHost = null,
   showHostBadge,
+  hideOwnerInRow = false,
   titleLines,
   densityMode = "standard",
   customFields,
@@ -1199,23 +1205,25 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   let attributionBadgeNode: React.ReactNode = null;
   if (effectiveFields.showOwner) {
     if (item.owner) {
-      attributionBadgeNode = (
-        <View style={styles.metaSegment}>
-          {isBotOwner ? <Icon name="Bot" size={11} color={theme.colors.accent} /> : null}
-          <Text
-            numberOfLines={1}
-            style={[
-              styles.ownerHandleText,
-              {
-                color: ownerIdentityColor,
-                fontFamily: mono,
-              },
-            ]}
-          >
-            @{item.owner.id}
-          </Text>
-        </View>
-      );
+      if (!hideOwnerInRow) {
+        attributionBadgeNode = (
+          <View style={styles.metaSegment}>
+            {isBotOwner ? <Icon name="Bot" size={11} color={theme.colors.accent} /> : null}
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.ownerHandleText,
+                {
+                  color: ownerIdentityColor,
+                  fontFamily: mono,
+                },
+              ]}
+            >
+              @{item.owner.id}
+            </Text>
+          </View>
+        );
+      }
     } else if (isUnclaimedOnTeamHost) {
       attributionBadgeNode = (
         <View
@@ -1327,7 +1335,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       badgeText = delegatedSegments.join(" · ");
     } else if (topUrgencyBadge.kind === "unread") {
       badgeText = t("sidebarRow.urgencyUnread");
-      badgeColor = theme.colors.accent;
+      badgeColor = resolveIdentityForeground("sky", isDark);
     } else if (topUrgencyBadge.kind === "cache_warmth" && topUrgencyBadge.cacheWarmth) {
       const display = computeCacheWarmthDisplay(topUrgencyBadge.cacheWarmth, nowMs);
       if (display.state !== "cold") {
@@ -1370,6 +1378,33 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     }
   }
 
+  const { visibleLabels, overflowLabelCount } = useMemo(() => {
+    if (
+      !effectiveFields.showLabels ||
+      item.labels.length === 0 ||
+      effectiveFields.maxVisibleLabels <= 0
+    ) {
+      return { visibleLabels: [] as readonly string[], overflowLabelCount: 0 };
+    }
+    const filteredLabels = filterDisplayWorkspaceLabels(item.labels, item.owner?.id);
+    if (filteredLabels.length === 0) {
+      return { visibleLabels: [] as readonly string[], overflowLabelCount: 0 };
+    }
+    if (!Number.isFinite(effectiveFields.maxVisibleLabels)) {
+      return { visibleLabels: filteredLabels, overflowLabelCount: 0 };
+    }
+    const sliced = filteredLabels.slice(0, effectiveFields.maxVisibleLabels);
+    return {
+      visibleLabels: sliced,
+      overflowLabelCount: Math.max(0, filteredLabels.length - sliced.length),
+    };
+  }, [effectiveFields.maxVisibleLabels, effectiveFields.showLabels, item.labels, item.owner?.id]);
+
+  const hasWorktreeLabel = visibleLabels.some((lbl) => {
+    const k = lbl.trim().toLowerCase();
+    return k === "wt" || k === "worktree";
+  });
+
   let guardMarkerNode: React.ReactNode = null;
   if (item.guard?.commitPushBlocked) {
     guardMarkerNode = (
@@ -1401,7 +1436,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
           {t("sidebarRow.sharedDirBadge")}
         </Text>
       );
-    } else if (item.isWorktree) {
+    } else if (item.isWorktree && !hasWorktreeLabel) {
       guardMarkerNode = (
         <View style={styles.metaSegment}>
           <Icon name="GitBranch" size={10} color={theme.colors.foregroundMuted} />
@@ -1554,24 +1589,6 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     );
   }
 
-  const { visibleLabels, overflowLabelCount } = useMemo(() => {
-    if (
-      !effectiveFields.showLabels ||
-      item.labels.length === 0 ||
-      effectiveFields.maxVisibleLabels <= 0
-    ) {
-      return { visibleLabels: [] as readonly string[], overflowLabelCount: 0 };
-    }
-    if (!Number.isFinite(effectiveFields.maxVisibleLabels)) {
-      return { visibleLabels: item.labels, overflowLabelCount: 0 };
-    }
-    const sliced = item.labels.slice(0, effectiveFields.maxVisibleLabels);
-    return {
-      visibleLabels: sliced,
-      overflowLabelCount: Math.max(0, item.labels.length - sliced.length),
-    };
-  }, [effectiveFields.maxVisibleLabels, effectiveFields.showLabels, item.labels]);
-
   const unreadSummaryText = useMemo(() => {
     if (!effectiveFields.showResultSummary) {
       return null;
@@ -1593,9 +1610,14 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     item.usage?.lastResultSummary,
   ]);
 
-  const visibleChangeRequest = effectiveFields.showPrBadge ? (item.changeRequest ?? null) : null;
+  const visibleChangeRequest =
+    effectiveFields.showPrBadge && item.changeRequest?.isAuthoritative === true
+      ? item.changeRequest
+      : null;
   const visiblePrConflict = Boolean(
-    effectiveFields.showPrConflict && item.changeRequest?.hasConflict,
+    effectiveFields.showPrConflict &&
+    item.changeRequest?.isAuthoritative === true &&
+    item.changeRequest?.hasConflict,
   );
   const visibleIssues = useMemo(() => {
     if (!effectiveFields.showLinkedIssues || !item.linkedIssues || item.linkedIssues.length === 0) {
@@ -1654,10 +1676,11 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
 
   const showHostSegment = Boolean(effectiveFields.showHost && showHostBadge && item.hostName);
   const showBranchSegment = Boolean(effectiveFields.showProjectBranch && projectBranchText);
+  const showHostBranchRow = showBranchSegment;
+  const showHostInlineInMeta = showHostSegment && !showHostBranchRow;
 
   const hasMetaWrapContent =
-    showHostSegment ||
-    showBranchSegment ||
+    showHostInlineInMeta ||
     attributionBadgeNode !== null ||
     urgencyMarkerNode !== null ||
     guardMarkerNode !== null ||
@@ -1665,7 +1688,8 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     backgroundWorkNode !== null ||
     diffStatNode !== null ||
     modelAndModeNode !== null ||
-    visibleLabels.length > 0;
+    visibleLabels.length > 0 ||
+    overflowLabelCount > 0;
 
   return (
     <View
@@ -1778,11 +1802,11 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
               ) : null}
             </View>
 
-            {/* Second Line: Structured Metadata Wrap Row (zero standalone leading/trailing dots) */}
-            {hasMetaWrapContent ? (
-              <View style={styles.metaWrapRow}>
+            {/* Second Line: Dedicated Single-Line Host + Project/Branch Orientation Strip */}
+            {showHostBranchRow ? (
+              <View style={styles.hostBranchRow}>
                 {showHostSegment ? (
-                  <View style={styles.metaSegment}>
+                  <View style={styles.hostSegmentFixed}>
                     <Icon name="Server" size={11} color={hostIdentityColor} />
                     <Text
                       numberOfLines={1}
@@ -1793,37 +1817,53 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                   </View>
                 ) : null}
 
-                {showBranchSegment ? (
-                  <View style={styles.metaSegmentShrink}>
-                    {item.gitDirty ? (
-                      <View
-                        accessibilityLabel={t("sidebarRow.dirtyChangesLabel")}
-                        style={[styles.dirtyDot, { backgroundColor: theme.colors.statusWarning }]}
-                      />
-                    ) : null}
+                <View style={styles.branchSegmentFlex}>
+                  {item.gitDirty ? (
+                    <View
+                      accessibilityLabel={t("sidebarRow.dirtyChangesLabel")}
+                      style={[styles.dirtyDot, { backgroundColor: theme.colors.statusWarning }]}
+                    />
+                  ) : null}
+                  <Text
+                    numberOfLines={1}
+                    ellipsizeMode="tail"
+                    style={[
+                      styles.metaBranchText,
+                      {
+                        color: theme.colors.foregroundMuted,
+                        fontFamily: mono,
+                      },
+                    ]}
+                  >
+                    {projectBranchText}
+                  </Text>
+                  {(item.gitAhead ?? 0) > 0 || (item.gitBehind ?? 0) > 0 ? (
                     <Text
                       numberOfLines={1}
                       style={[
-                        styles.metaBranchText,
-                        {
-                          color: theme.colors.foregroundMuted,
-                          fontFamily: mono,
-                        },
+                        styles.metaSyncCountText,
+                        { color: theme.colors.foregroundMuted, fontFamily: mono },
                       ]}
                     >
-                      {projectBranchText}
+                      {`${(item.gitAhead ?? 0) > 0 ? `↑${item.gitAhead}` : ""}${(item.gitBehind ?? 0) > 0 ? `↓${item.gitBehind}` : ""}`}
                     </Text>
-                    {(item.gitAhead ?? 0) > 0 || (item.gitBehind ?? 0) > 0 ? (
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          styles.metaSyncCountText,
-                          { color: theme.colors.foregroundMuted, fontFamily: mono },
-                        ]}
-                      >
-                        {`${(item.gitAhead ?? 0) > 0 ? `↑${item.gitAhead}` : ""}${(item.gitBehind ?? 0) > 0 ? `↓${item.gitBehind}` : ""}`}
-                      </Text>
-                    ) : null}
+                  ) : null}
+                </View>
+              </View>
+            ) : null}
+
+            {/* Structured Metadata Wrap Row (pills + compact-mode inline host) */}
+            {hasMetaWrapContent ? (
+              <View style={styles.metaWrapRow}>
+                {showHostInlineInMeta ? (
+                  <View style={styles.hostSegmentFixed}>
+                    <Icon name="Server" size={11} color={hostIdentityColor} />
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.metaMutedText, { color: hostIdentityColor }]}
+                    >
+                      {item.hostName}
+                    </Text>
                   </View>
                 ) : null}
 
@@ -2848,7 +2888,8 @@ const styles = StyleSheet.create({
     rowGap: 4,
     paddingLeft: 12,
     paddingRight: 8,
-    paddingBottom: 8,
+    paddingTop: 0,
+    paddingBottom: 6,
   },
   firstLineRow: {
     flexDirection: "row",
@@ -2883,6 +2924,27 @@ const styles = StyleSheet.create({
     fontVariant: ["tabular-nums"],
     flexShrink: 0,
   },
+  hostBranchRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "nowrap",
+    gap: 6,
+    width: "100%",
+    minWidth: 0,
+  },
+  hostSegmentFixed: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    flexShrink: 0,
+  },
+  branchSegmentFlex: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    flex: 1,
+    minWidth: 0,
+  },
   metaWrapRow: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -2894,14 +2956,6 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
-  },
-  metaSegmentShrink: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    flexShrink: 1,
-    minWidth: 0,
-    maxWidth: "100%",
   },
   dirtyDot: {
     width: 6,
@@ -2919,12 +2973,14 @@ const styles = StyleSheet.create({
     lineHeight: 16,
     fontWeight: "400",
     flexShrink: 1,
+    minWidth: 0,
   },
   metaSyncCountText: {
     fontSize: 11,
     lineHeight: 16,
     fontWeight: "400",
     fontVariant: ["tabular-nums"],
+    flexShrink: 0,
   },
   ownerHandleText: {
     fontSize: 11,

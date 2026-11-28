@@ -29,6 +29,7 @@ export interface SidebarPreferences {
   stickyHeaders: boolean;
   useBracketHistoryShortcuts: boolean;
   densityMode: SidebarDensityMode;
+  densityModeUserSet: boolean;
   customFields: SidebarCustomFields;
   labelLimit: SidebarLabelLimit;
 }
@@ -253,6 +254,7 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     stickyHeaders: prefs.stickyHeaders,
     useBracketHistoryShortcuts: prefs.useBracketHistoryShortcuts,
     densityMode: prefs.densityMode,
+    densityModeUserSet: prefs.densityModeUserSet,
     customFields: cloneCustomFields(prefs.customFields),
     labelLimit: prefs.labelLimit,
   };
@@ -349,6 +351,10 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
     densityMode: isDensityMode(obj.densityMode)
       ? obj.densityMode
       : DEFAULT_SIDEBAR_PREFERENCES.densityMode,
+    densityModeUserSet:
+      typeof obj.densityModeUserSet === "boolean"
+        ? obj.densityModeUserSet
+        : DEFAULT_SIDEBAR_PREFERENCES.densityModeUserSet,
     customFields: normalizeCustomFields(obj.customFields),
     labelLimit: isLabelLimit(obj.labelLimit)
       ? obj.labelLimit
@@ -389,6 +395,7 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     a.stickyHeaders === b.stickyHeaders &&
     a.useBracketHistoryShortcuts === b.useBracketHistoryShortcuts &&
     a.densityMode === b.densityMode &&
+    a.densityModeUserSet === b.densityModeUserSet &&
     a.labelLimit === b.labelLimit &&
     customFieldsEqual(a.customFields, b.customFields) &&
     stringArraysEqual(a.pinnedKeys, b.pinnedKeys) &&

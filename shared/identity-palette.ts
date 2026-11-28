@@ -13,6 +13,16 @@ export const IDENTITY_COLOR_NAMES = [
   "blue",
 ] as const;
 
+export const SAFE_HASH_IDENTITY_COLOR_NAMES = [
+  "sky",
+  "teal",
+  "indigo",
+  "violet",
+  "emerald",
+  "blue",
+  "pink",
+] as const;
+
 export type IdentityColorName = (typeof IDENTITY_COLOR_NAMES)[number];
 
 export const IDENTITY_BASE_HEX: Readonly<Record<IdentityColorName, string>> = Object.freeze({
@@ -233,7 +243,7 @@ export function fnv1aHash(value: string): number {
 }
 
 export function hashIdentityColor(key: string): IdentityColorName {
-  return IDENTITY_COLOR_NAMES[fnv1aHash(key) % IDENTITY_COLOR_NAMES.length];
+  return SAFE_HASH_IDENTITY_COLOR_NAMES[fnv1aHash(key) % SAFE_HASH_IDENTITY_COLOR_NAMES.length];
 }
 
 export function resolveHostIdentityColor(hostId: string, isDark: boolean): string {
