@@ -2,14 +2,33 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { escapeCsvCell } from "./csv.js";
 import {
+  WorkspaceLabelColorEntrySchema,
+  type IdentityColorName,
+  type WorkspaceLabelColorEntry,
+} from "./identity-palette.js";
+import {
   createSystemBotOwnerMetadata,
+  DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+  DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   GitProviderKindSchema,
+  MAX_WORKSPACE_NOTE_CODE_POINTS,
   MEMBER_ID_PATTERN,
+  parseWorkspaceNoteMetadata,
   parseWorkspaceOwnerMetadata,
+  sanitizeWorkspaceNoteInput,
+  SidebarCustomFieldsSchema,
+  SidebarDensityModeSchema,
+  SidebarDevicePreferencesSchema,
+  sidebarDevicePreferencesSettings,
+  SidebarGroupBySchema,
+  SidebarLabelLimitSchema,
+  SidebarSortBySchema,
+  SidebarTitleLinesSchema,
   SYSTEM_BOT_DEFAULT_EMAIL,
   SYSTEM_BOT_DEFAULT_NAME,
   SYSTEM_BOT_MEMBER_ID,
+  TEAM_COLLAB_NOTE_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
   TeamCollabPoliciesSchema,
   teamCollabSettings,
@@ -19,6 +38,10 @@ import {
   WorkspaceOwnerKindSchema,
   WorkspaceOwnerMetadataSchema,
   type GitProviderKind,
+  type SidebarCustomFields,
+  type SidebarDensityMode,
+  type SidebarDevicePreferences,
+  type SidebarLabelLimit,
   type TeamCollabPolicies,
   type TeamCollabSettings,
   type TeamMemberProfile,
@@ -29,27 +52,48 @@ import {
 
 export {
   createSystemBotOwnerMetadata,
+  DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+  DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   escapeCsvCell,
   GitProviderKindSchema,
+  MAX_WORKSPACE_NOTE_CODE_POINTS,
   MEMBER_ID_PATTERN,
+  parseWorkspaceNoteMetadata,
   parseWorkspaceOwnerMetadata,
+  sanitizeWorkspaceNoteInput,
+  SidebarCustomFieldsSchema,
+  SidebarDensityModeSchema,
+  SidebarDevicePreferencesSchema,
+  sidebarDevicePreferencesSettings,
+  SidebarGroupBySchema,
+  SidebarLabelLimitSchema,
+  SidebarSortBySchema,
+  SidebarTitleLinesSchema,
   SYSTEM_BOT_DEFAULT_EMAIL,
   SYSTEM_BOT_DEFAULT_NAME,
   SYSTEM_BOT_MEMBER_ID,
+  TEAM_COLLAB_NOTE_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
   TeamCollabPoliciesSchema,
   teamCollabSettings,
   TeamCollabSettingsSchema,
   TeamMemberIdSchema,
   TeamMemberProfileSchema,
+  WorkspaceLabelColorEntrySchema,
   WorkspaceOwnerKindSchema,
   WorkspaceOwnerMetadataSchema,
   type GitProviderKind,
+  type IdentityColorName,
+  type SidebarCustomFields,
+  type SidebarDensityMode,
+  type SidebarDevicePreferences,
+  type SidebarLabelLimit,
   type TeamCollabPolicies,
   type TeamCollabSettings,
   type TeamMemberProfile,
   type TeamMemberProfileInput,
+  type WorkspaceLabelColorEntry,
   type WorkspaceOwnerKind,
   type WorkspaceOwnerMetadata,
 };
@@ -487,6 +531,7 @@ export const TriageItemSchema = z.object({
   lastUserMessageAt: z.string().nullable().default(null),
   latestTurnId: z.string().nullable().optional(),
   activeTurnId: z.string().nullable().default(null),
+  activeTurnStartedAt: z.string().nullable().optional(),
   isRead: z.boolean().default(false),
   isSnoozed: z.boolean().default(false),
   snoozeUntil: z.string().nullable().default(null),
@@ -640,6 +685,54 @@ export const WorkspaceGuardStateSchema = z.object({
 });
 export type WorkspaceGuardState = z.infer<typeof WorkspaceGuardStateSchema>;
 
+export const SidebarStatusFacetSchema = z.enum([
+  "running",
+  "needs_input",
+  "attention",
+  "error",
+  "idle",
+]);
+export type SidebarStatusFacet = z.infer<typeof SidebarStatusFacetSchema>;
+
+export const SidebarPrStateFacetSchema = z.enum([
+  "open",
+  "draft",
+  "merged",
+  "conflict",
+  "failing_ci",
+  "none",
+]);
+export type SidebarPrStateFacet = z.infer<typeof SidebarPrStateFacetSchema>;
+
+export const SidebarQuickFilterSchema = z.enum(["all", "mine", "unclaimed", "attention", "bot"]);
+
+export const SidebarFacetFiltersSchema = z.object({
+  statuses: z.array(SidebarStatusFacetSchema).default([]),
+  hostIds: z.array(z.string()).default([]),
+  projectKeys: z.array(z.string()).default([]),
+  labels: z.array(z.string()).default([]),
+  prStates: z.array(SidebarPrStateFacetSchema).default([]),
+});
+export type SidebarFacetFilters = z.infer<typeof SidebarFacetFiltersSchema>;
+
+export const SavedSidebarViewSchema = z.object({
+  id: z.string().trim().min(1).max(120),
+  name: z.string().trim().min(1).max(80),
+  query: z.string().max(400).default(""),
+  quickFilter: SidebarQuickFilterSchema.optional(),
+  facets: SidebarFacetFiltersSchema.default({
+    statuses: [],
+    hostIds: [],
+    projectKeys: [],
+    labels: [],
+    prStates: [],
+  }),
+  groupBy: SidebarGroupBySchema.optional(),
+  updatedAt: z.string().min(1),
+  deletedAt: z.string().nullable().optional(),
+});
+export type SavedSidebarView = z.infer<typeof SavedSidebarViewSchema>;
+
 export const teamCollabSidebarSnapshotRpc = defineRpc({
   name: "team_collab.sidebar.snapshot.request",
   input: z
@@ -657,6 +750,18 @@ export const teamCollabSidebarSnapshotRpc = defineRpc({
     workspaceGuards: z.array(WorkspaceGuardStateSchema),
     budgetStatuses: z.array(BudgetStatusEntrySchema).optional(),
     handoffs: z.array(WorkspaceHandoffBriefSchema).optional(),
+    labelColors: z.array(WorkspaceLabelColorEntrySchema).default([]),
+    savedViews: z.array(SavedSidebarViewSchema).default([]),
+  }),
+});
+
+export const teamCollabSidebarSavedViewsSetRpc = defineRpc({
+  name: "team_collab.sidebar.saved_views.set.request",
+  input: z.object({
+    views: z.array(SavedSidebarViewSchema).max(50),
+  }),
+  output: z.object({
+    savedViews: z.array(SavedSidebarViewSchema),
   }),
 });
 
@@ -801,7 +906,19 @@ export type TeamCollabUsageQueryOutput = z.infer<typeof teamCollabUsageQueryRpc.
 export type TeamCollabUsageExportInput = z.infer<typeof teamCollabUsageExportRpc.input>;
 export type TeamCollabUsageExportOutput = z.infer<typeof teamCollabUsageExportRpc.output>;
 export type TeamCollabSidebarSnapshotInput = z.infer<typeof teamCollabSidebarSnapshotRpc.input>;
-export type TeamCollabSidebarSnapshotOutput = z.infer<typeof teamCollabSidebarSnapshotRpc.output>;
+export type TeamCollabSidebarSnapshotOutput = Omit<
+  z.infer<typeof teamCollabSidebarSnapshotRpc.output>,
+  "labelColors" | "savedViews"
+> & {
+  labelColors?: WorkspaceLabelColorEntry[];
+  savedViews?: SavedSidebarView[];
+};
+export type TeamCollabSidebarSavedViewsSetInput = z.infer<
+  typeof teamCollabSidebarSavedViewsSetRpc.input
+>;
+export type TeamCollabSidebarSavedViewsSetOutput = z.infer<
+  typeof teamCollabSidebarSavedViewsSetRpc.output
+>;
 export type TeamCollabTriageSnapshotInput = z.infer<typeof teamCollabTriageSnapshotRpc.input>;
 export type TeamCollabTriageSnapshotOutput = z.infer<typeof teamCollabTriageSnapshotRpc.output>;
 export type TeamCollabTriageMarkReadInput = z.infer<typeof teamCollabTriageMarkReadRpc.input>;

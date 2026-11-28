@@ -47,6 +47,9 @@ import {
   type MemberCredentialStatus,
   type PlatformCredentialInput,
   type RosterMemberStatus,
+  type SidebarCustomFields,
+  type SidebarDensityMode,
+  type SidebarLabelLimit,
   type TeamCollabPolicies,
   type TeamCollabSettings,
 } from "../shared/contracts.js";
@@ -886,6 +889,46 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     [t],
   );
 
+  const densityOptions: readonly SegmentedOption<SidebarDensityMode>[] = useMemo(
+    () => [
+      { value: "compact", label: t("settings.sidebarDensityCompact") },
+      { value: "standard", label: t("settings.sidebarDensityStandard") },
+      { value: "custom", label: t("settings.sidebarDensityCustom") },
+    ],
+    [t],
+  );
+
+  const labelLimitOptions: readonly SegmentedOption<SidebarLabelLimit>[] = useMemo(
+    () => [
+      { value: "1", label: "1" },
+      { value: "2", label: "2" },
+      { value: "3", label: "3" },
+      { value: "all", label: t("settings.sidebarLabelLimitAll") },
+    ],
+    [t],
+  );
+
+  const customFieldRows: ReadonlyArray<{
+    key: keyof SidebarCustomFields;
+    label: string;
+  }> = useMemo(
+    () => [
+      { key: "showProjectBranch", label: t("settings.customFieldProjectBranch") },
+      { key: "showProgressAndElapsed", label: t("settings.customFieldProgressElapsed") },
+      { key: "showPrConflict", label: t("settings.customFieldPrConflict") },
+      { key: "showLinkedIssues", label: t("settings.customFieldLinkedIssues") },
+      { key: "showPorts", label: t("settings.customFieldPorts") },
+      { key: "showSetupStatus", label: t("settings.customFieldSetupStatus") },
+      { key: "showLabels", label: t("settings.customFieldLabels") },
+      { key: "showModelAndMode", label: t("settings.customFieldModelAndMode") },
+      { key: "showDiffStat", label: t("settings.customFieldDiffStat") },
+      { key: "showBackgroundWork", label: t("settings.customFieldBackgroundWork") },
+      { key: "showNote", label: t("settings.customFieldNote") },
+      { key: "showResultSummary", label: t("settings.customFieldResultSummary") },
+    ],
+    [t],
+  );
+
   const handleOpenAddModal = useCallback(() => {
     setEditingMember(null);
     setForm({
@@ -1684,6 +1727,49 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
             label={t("settings.sidebarEnableGuideLabel")}
             hint={t("settings.sidebarEnableGuideHint")}
           />
+          <SettingsRow
+            label={t("settings.sidebarDensityLabel")}
+            hint={t("settings.sidebarDensityHint")}
+          >
+            <SegmentedTabs<SidebarDensityMode>
+              options={densityOptions}
+              value={sidebarPrefs.densityMode}
+              onChange={(val) => updateSidebarPrefs({ densityMode: val })}
+              theme={theme}
+              compactLayout={layout.compact}
+            />
+          </SettingsRow>
+          {sidebarPrefs.densityMode !== "compact" ? (
+            <SettingsRow
+              label={t("settings.sidebarLabelLimitLabel")}
+              hint={t("settings.sidebarLabelLimitHint")}
+            >
+              <SegmentedTabs<SidebarLabelLimit>
+                options={labelLimitOptions}
+                value={sidebarPrefs.labelLimit}
+                onChange={(val) => updateSidebarPrefs({ labelLimit: val })}
+                theme={theme}
+                compactLayout={layout.compact}
+              />
+            </SettingsRow>
+          ) : null}
+          {sidebarPrefs.densityMode === "custom"
+            ? customFieldRows.map((field) => (
+                <SettingsSwitch
+                  key={field.key}
+                  label={field.label}
+                  value={sidebarPrefs.customFields[field.key]}
+                  onValueChange={(val) =>
+                    updateSidebarPrefs((prev) => ({
+                      customFields: {
+                        ...prev.customFields,
+                        [field.key]: val,
+                      },
+                    }))
+                  }
+                />
+              ))
+            : null}
           <SettingsRow
             label={t("settings.sidebarTitleLinesLabel")}
             hint={t("settings.sidebarTitleLinesHint")}

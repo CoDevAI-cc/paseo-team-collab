@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Platform } from "react-native";
 import type { PluginAgentSnapshot, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   getPaseoClient,
@@ -9,21 +10,44 @@ import {
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import {
+  reconcileAuthoritativeMergeTransitions,
+  type MergedPullRequestPromptCandidate,
+  type TrackedPullRequestBaseline,
+} from "../shared/batch-archive.js";
+import {
+  parseWorkspaceNoteMetadata,
   parseWorkspaceOwnerMetadata,
+  sanitizeWorkspaceNoteInput,
+  SavedSidebarViewSchema,
+  TEAM_COLLAB_NOTE_META_KEY,
   type BudgetStatusEntry,
   type CacheWarmthEntry,
+  type IdentityColorName,
   type LiveIssueKind,
   type MemberTodayBrief,
+  type SavedSidebarView,
   type TeamCollabPolicies,
   type TeamCollabTriageSnapshotOutput,
   type TeamCollabWorkspaceAssignOutput,
   type TeamMemberProfile,
+  type TodoProgress,
   type TurnStopKind,
   type WorkspaceGuardState,
   type WorkspaceHandoffBrief,
   type WorkspaceOwnerMetadata,
   type WorkspaceUsageBrief,
 } from "../shared/contracts.js";
+import {
+  getVisibleSavedViews,
+  mergeSavedViewsAcrossHosts,
+  pruneSavedViewsToLimit,
+} from "../shared/faceted-filters.js";
+import {
+  extractActiveServicePorts,
+  extractWorkspaceChangeRequest,
+  extractWorkspaceLinkedIssues,
+} from "../shared/forge-links.js";
+import { normalizeWorkspaceLabelKey } from "../shared/identity-palette.js";
 import {
   makeWorkspaceKey,
   resolveWorkspaceTopUrgencyBadge,
@@ -37,6 +61,7 @@ import {
 } from "./federated-observability.js";
 import {
   getTeamCollabHostEntry,
+  getTeamCollabHosts,
   refreshHostSnapshot,
   useTeamCollabHosts,
   type TeamCollabHostEntry,
@@ -44,10 +69,14 @@ import {
 import { getDeviceReaderId, readLocalHostIds, useSidebarPreferences } from "./web.js";
 import { useRosterRefreshVersion } from "./workspace-store.js";
 
+export type IdentityColor = IdentityColorName;
+
 type PaseoClientInstance = ReturnType<typeof getPaseoClient>;
-type PaseoWorkspaceEntry = Awaited<
+export type PaseoWorkspaceEntry = Awaited<
   ReturnType<PaseoClientInstance["workspaces"]["list"]>
 >["entries"][number];
+
+const SAVED_VIEWS_CACHE_STORAGE_KEY = "team-collab.saved-views-cache.v1" as const;
 
 interface ProviderOptionEntry {
   id: string;
@@ -81,7 +110,7 @@ interface ResolvedProviderCatalog {
   models: Map<string, { label: string; thinking: Map<string, string> }>;
 }
 
-interface ProjectedWorkspaceMeta {
+export interface ProjectedWorkspaceMeta {
   id: string;
   hostId: string;
   title: string;
@@ -97,9 +126,10 @@ interface ProjectedWorkspaceMeta {
   createdAt: string | null;
   lastPromptAt: string | null;
   statusEnteredAt: string | null;
+  diffStat?: PluginWorkspaceSnapshot["diffStat"];
 }
 
-interface ProjectedAgentMeta {
+export interface ProjectedAgentMeta {
   id: string;
   parentAgentId: string | null;
   provider: string;
@@ -111,6 +141,8 @@ interface ProjectedAgentMeta {
   updatedAt: string;
   createdAt: string;
   owner: WorkspaceOwnerMetadata | null;
+  backgroundWorkCount?: number;
+  currentModeId?: string | null;
 }
 
 export interface AggregatedAgentInfo {
@@ -123,6 +155,8 @@ export interface AggregatedAgentInfo {
   thinkingOptionId: string | null;
   lastActivityAtMs: number;
   fallbackOwner: WorkspaceOwnerMetadata | null;
+  backgroundWorkCount: number;
+  currentModeId: string | null;
 }
 
 interface OptimisticOwnerEntry {
@@ -131,7 +165,77 @@ interface OptimisticOwnerEntry {
   updatedAtMs: number;
 }
 
+interface OptimisticNoteEntry {
+  note: string | null;
+  updatedAtMs: number;
+  seq: number;
+  inFlight: boolean;
+}
+
 const optimisticOwnersByKey = new Map<string, OptimisticOwnerEntry>();
+const optimisticNotesByKey = new Map<string, OptimisticNoteEntry>();
+let nextOptimisticNoteSeq = 0;
+
+let cachedSavedViews: SavedSidebarView[] = [];
+let hydratedSavedViewsFromStorage = false;
+
+let authoritativePrBaselineByKey = new Map<string, TrackedPullRequestBaseline>();
+const activeMergedPrPromptsByKey = new Map<string, MergedPullRequestPromptCandidate>();
+const dismissedMergedPrKeys = new Set<string>();
+const EMPTY_MERGED_PR_PROMPTS: readonly MergedPullRequestPromptCandidate[] = Object.freeze([]);
+let mergedPrPromptsSnapshot: readonly MergedPullRequestPromptCandidate[] = EMPTY_MERGED_PR_PROMPTS;
+const mergedPrPromptListeners = new Set<() => void>();
+
+function emitMergedPrPromptChange(): void {
+  for (const listener of mergedPrPromptListeners) {
+    listener();
+  }
+}
+
+function subscribeMergedPrPrompts(listener: () => void): () => void {
+  mergedPrPromptListeners.add(listener);
+  return () => {
+    mergedPrPromptListeners.delete(listener);
+  };
+}
+
+function getMergedPrPromptsSnapshot(): readonly MergedPullRequestPromptCandidate[] {
+  return mergedPrPromptsSnapshot;
+}
+
+function mergedPrPromptListsEqual(
+  a: readonly MergedPullRequestPromptCandidate[],
+  b: readonly MergedPullRequestPromptCandidate[],
+): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    if (
+      a[i].dismissKey !== b[i].dismissKey ||
+      a[i].item.key !== b[i].item.key ||
+      a[i].item.title !== b[i].item.title ||
+      a[i].changeRequest.url !== b[i].changeRequest.url ||
+      a[i].changeRequest.state !== b[i].changeRequest.state ||
+      a[i].changeRequest.number !== b[i].changeRequest.number
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function updateMergedPrPromptsSnapshot(
+  nextPrompts: readonly MergedPullRequestPromptCandidate[],
+): readonly MergedPullRequestPromptCandidate[] {
+  if (!mergedPrPromptListsEqual(mergedPrPromptsSnapshot, nextPrompts)) {
+    mergedPrPromptsSnapshot =
+      nextPrompts.length === 0 ? EMPTY_MERGED_PR_PROMPTS : Object.freeze([...nextPrompts]);
+    emitMergedPrPromptChange();
+  }
+  return mergedPrPromptsSnapshot;
+}
+
 const optimisticListeners = new Set<() => void>();
 let optimisticVersion = 0;
 
@@ -181,6 +285,315 @@ export async function assignCrossHostWorkspace(
   return result;
 }
 
+export function resolveEffectiveWorkspaceNote(
+  hostId: string,
+  workspaceId: string,
+  metadata?: unknown,
+): string | null {
+  const key = makeWorkspaceKey(hostId, workspaceId);
+  const optimistic = optimisticNotesByKey.get(key);
+  if (optimistic !== undefined) {
+    return optimistic.note;
+  }
+  const sourceMeta =
+    metadata !== undefined
+      ? metadata
+      : remoteHostStates.get(hostId)?.workspaces.get(workspaceId)?.metadata;
+  return parseWorkspaceNoteMetadata(sourceMeta);
+}
+
+export async function saveCrossHostWorkspaceNote(
+  hostId: string,
+  workspaceId: string,
+  rawNote: string | null,
+): Promise<string | null> {
+  const sanitized = sanitizeWorkspaceNoteInput(rawNote);
+  const key = makeWorkspaceKey(hostId, workspaceId);
+  const previousOptimistic = optimisticNotesByKey.get(key);
+  const seq = ++nextOptimisticNoteSeq;
+
+  optimisticNotesByKey.set(key, {
+    note: sanitized,
+    updatedAtMs: Date.now(),
+    seq,
+    inFlight: true,
+  });
+  emitOptimisticChange();
+
+  try {
+    const customClient = customClientConnect ? customClientConnect(hostId) : null;
+    if (customClient?.workspaces.ref) {
+      await customClient.workspaces
+        .ref(workspaceId)
+        .setMetadata({ [TEAM_COLLAB_NOTE_META_KEY]: sanitized });
+    } else {
+      await getPaseoClient(hostId)
+        .workspaces.ref(workspaceId)
+        .setMetadata({ [TEAM_COLLAB_NOTE_META_KEY]: sanitized });
+    }
+
+    const current = optimisticNotesByKey.get(key);
+    if (current && current.seq === seq) {
+      const liveWs = remoteHostStates.get(hostId)?.workspaces.get(workspaceId);
+      if (liveWs && parseWorkspaceNoteMetadata(liveWs.metadata) === sanitized) {
+        optimisticNotesByKey.delete(key);
+      } else {
+        optimisticNotesByKey.set(key, {
+          note: sanitized,
+          updatedAtMs: Date.now(),
+          seq,
+          inFlight: false,
+        });
+      }
+      emitOptimisticChange();
+    }
+    return sanitized;
+  } catch (error) {
+    const current = optimisticNotesByKey.get(key);
+    if (current && current.seq === seq) {
+      if (previousOptimistic && !previousOptimistic.inFlight) {
+        optimisticNotesByKey.set(key, { ...previousOptimistic, inFlight: false });
+      } else {
+        optimisticNotesByKey.delete(key);
+      }
+      emitOptimisticChange();
+    }
+    throw error;
+  }
+}
+
+function getWebStorageForSavedViews(): {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+} | null {
+  if (Platform.OS !== "web") {
+    return null;
+  }
+  try {
+    const candidate = (
+      globalThis as {
+        localStorage?: {
+          getItem(key: string): string | null;
+          setItem(key: string, value: string): void;
+        };
+      }
+    ).localStorage;
+    return candidate && typeof candidate.getItem === "function" ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseSavedViewsFromWebStorage(): SavedSidebarView[] {
+  const storage = getWebStorageForSavedViews();
+  if (!storage) {
+    return [];
+  }
+  try {
+    const raw = storage.getItem(SAVED_VIEWS_CACHE_STORAGE_KEY);
+    if (!raw) {
+      return [];
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    const validated: SavedSidebarView[] = [];
+    for (const entry of parsed) {
+      const check = SavedSidebarViewSchema.safeParse(entry);
+      if (check.success) {
+        validated.push(check.data);
+      }
+    }
+    return pruneSavedViewsToLimit(mergeSavedViewsAcrossHosts([validated]), 50);
+  } catch {
+    return [];
+  }
+}
+
+function readSavedViewsCachePure(): readonly SavedSidebarView[] {
+  if (hydratedSavedViewsFromStorage) {
+    return cachedSavedViews;
+  }
+  return parseSavedViewsFromWebStorage();
+}
+
+function savedViewListsEqual(
+  a: readonly SavedSidebarView[],
+  b: readonly SavedSidebarView[],
+): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    if (
+      a[i].id !== b[i].id ||
+      a[i].updatedAt !== b[i].updatedAt ||
+      (a[i].deletedAt ?? null) !== (b[i].deletedAt ?? null)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function ensureSavedViewsCacheHydrated(): SavedSidebarView[] {
+  if (!hydratedSavedViewsFromStorage) {
+    hydratedSavedViewsFromStorage = true;
+    cachedSavedViews = parseSavedViewsFromWebStorage();
+  }
+  return cachedSavedViews;
+}
+
+function persistSavedViewsCache(views: readonly SavedSidebarView[]): void {
+  cachedSavedViews = [...views];
+  hydratedSavedViewsFromStorage = true;
+  const storage = getWebStorageForSavedViews();
+  if (storage) {
+    try {
+      storage.setItem(SAVED_VIEWS_CACHE_STORAGE_KEY, JSON.stringify(cachedSavedViews));
+    } catch {
+      // Ignore storage quota rejections
+    }
+  }
+}
+
+export async function saveCrossHostSavedViews(
+  nextViews: readonly SavedSidebarView[],
+): Promise<SavedSidebarView[]> {
+  const previousCached = [...ensureSavedViewsCacheHydrated()];
+  const hostEntries = getTeamCollabHosts();
+  const currentMerged = mergeSavedViewsAcrossHosts([
+    previousCached,
+    ...hostEntries.map((h) => h.latestSnapshot?.savedViews ?? []),
+  ]);
+
+  const incomingById = new Map<string, SavedSidebarView>();
+  for (const view of nextViews) {
+    if (view && view.id) {
+      incomingById.set(view.id, view);
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const autoTombstones: SavedSidebarView[] = [];
+  for (const existing of currentMerged) {
+    if (!existing.deletedAt && !incomingById.has(existing.id)) {
+      autoTombstones.push({
+        ...existing,
+        updatedAt: nowIso,
+        deletedAt: nowIso,
+      });
+    }
+  }
+
+  const mergedPayload = pruneSavedViewsToLimit(
+    mergeSavedViewsAcrossHosts([currentMerged, nextViews, autoTombstones]),
+    50,
+  );
+
+  persistSavedViewsCache(mergedPayload);
+  emitOptimisticChange();
+
+  const capableHosts = hostEntries.filter((h) => Boolean(h.hostId && h.saveSavedViews));
+  if (capableHosts.length === 0) {
+    return getVisibleSavedViews(mergedPayload);
+  }
+
+  const settled = await Promise.allSettled(
+    capableHosts.map((h) => h.saveSavedViews!(mergedPayload)),
+  );
+
+  const serverLists: SavedSidebarView[][] = [];
+  let firstError: unknown = null;
+  for (const res of settled) {
+    if (res.status === "fulfilled") {
+      serverLists.push(res.value.savedViews);
+    } else if (firstError === null) {
+      firstError = res.reason;
+    }
+  }
+
+  if (serverLists.length === 0 && firstError !== null) {
+    persistSavedViewsCache(previousCached);
+    emitOptimisticChange();
+    throw firstError;
+  }
+
+  const reconciled = pruneSavedViewsToLimit(
+    mergeSavedViewsAcrossHosts([mergedPayload, ...serverLists]),
+    50,
+  );
+  persistSavedViewsCache(reconciled);
+  emitOptimisticChange();
+  return getVisibleSavedViews(reconciled);
+}
+
+export function reconcileModuleMergedPrPrompts(
+  items: readonly SidebarWorkspaceItem[],
+): readonly MergedPullRequestPromptCandidate[] {
+  const { nextMap, promptCandidates } = reconcileAuthoritativeMergeTransitions(
+    authoritativePrBaselineByKey,
+    items,
+    dismissedMergedPrKeys,
+  );
+  authoritativePrBaselineByKey = nextMap;
+
+  for (const candidate of promptCandidates) {
+    activeMergedPrPromptsByKey.set(candidate.dismissKey, candidate);
+  }
+
+  const itemsByKey = new Map<string, SidebarWorkspaceItem>();
+  for (const item of items) {
+    itemsByKey.set(item.key, item);
+  }
+
+  for (const [dismissKey, existing] of Array.from(activeMergedPrPromptsByKey.entries())) {
+    if (dismissedMergedPrKeys.has(dismissKey) || dismissedMergedPrKeys.has(existing.item.key)) {
+      activeMergedPrPromptsByKey.delete(dismissKey);
+      continue;
+    }
+    const liveItem = itemsByKey.get(existing.item.key);
+    if (!liveItem) {
+      activeMergedPrPromptsByKey.delete(dismissKey);
+      continue;
+    }
+    const liveCr = liveItem.changeRequest;
+    if (
+      liveCr &&
+      liveCr.isAuthoritative &&
+      liveCr.state !== "merged" &&
+      liveCr.state !== "unknown"
+    ) {
+      activeMergedPrPromptsByKey.delete(dismissKey);
+      continue;
+    }
+    activeMergedPrPromptsByKey.set(dismissKey, {
+      ...existing,
+      item: liveItem,
+      changeRequest: liveCr ?? existing.changeRequest,
+    });
+  }
+
+  return updateMergedPrPromptsSnapshot(Array.from(activeMergedPrPromptsByKey.values()));
+}
+
+export function dismissMergedPrPrompt(promptKey: string): void {
+  const trimmed = promptKey.trim();
+  if (!trimmed) {
+    return;
+  }
+  dismissedMergedPrKeys.add(trimmed);
+  activeMergedPrPromptsByKey.delete(trimmed);
+  for (const [key, candidate] of Array.from(activeMergedPrPromptsByKey.entries())) {
+    if (candidate.item.key === trimmed) {
+      activeMergedPrPromptsByKey.delete(key);
+    }
+  }
+  updateMergedPrPromptsSnapshot(Array.from(activeMergedPrPromptsByKey.values()));
+  emitOptimisticChange();
+}
+
 export const WORKSPACE_LIST_PAGE_LIMIT = 200;
 const MAX_WORKSPACE_PAGINATION_PAGES = 20;
 const RECONNECT_BACKOFF_MS = [2_000, 5_000, 10_000, 20_000, 30_000] as const;
@@ -219,6 +632,9 @@ export interface RemoteWorkspaceHostClient {
       page: { limit: number; cursor?: string };
     }): Promise<RemoteWorkspaceSubscribedListPage>;
     list(options: { page: { limit: number; cursor?: string } }): Promise<RemoteWorkspaceListPage>;
+    ref?(workspaceId: string): {
+      setMetadata(patch: Record<string, string | null>): Promise<void>;
+    };
   };
   readonly providers: {
     snapshot(): Promise<unknown>;
@@ -501,7 +917,9 @@ function watchHostWorkspaces(hostId: string): void {
             state.deletedIdsSinceSnapshot.add(removedId);
             state.upsertedIdsSinceSnapshot.delete(removedId);
             state.workspaces.delete(removedId);
-            optimisticOwnersByKey.delete(makeWorkspaceKey(hostId, removedId));
+            const removedKey = makeWorkspaceKey(hostId, removedId);
+            optimisticOwnersByKey.delete(removedKey);
+            optimisticNotesByKey.delete(removedKey);
           }
           notifyRemoteWorkspaces();
         },
@@ -553,13 +971,23 @@ function watchHostWorkspaces(hostId: string): void {
 function reconcileSingleOptimistic(hostId: string, ws: PaseoWorkspaceEntry): void {
   const key = makeWorkspaceKey(hostId, ws.id);
   const optimistic = optimisticOwnersByKey.get(key);
-  if (!optimistic) {
-    return;
+  if (optimistic) {
+    const authoritative = parseWorkspaceOwnerMetadata(ws.metadata);
+    const sameId = (authoritative?.id ?? null) === (optimistic.owner?.id ?? null);
+    if (sameId || Date.now() - optimistic.updatedAtMs > 15_000) {
+      optimisticOwnersByKey.delete(key);
+    }
   }
-  const authoritative = parseWorkspaceOwnerMetadata(ws.metadata);
-  const sameId = (authoritative?.id ?? null) === (optimistic.owner?.id ?? null);
-  if (sameId || Date.now() - optimistic.updatedAtMs > 15_000) {
-    optimisticOwnersByKey.delete(key);
+
+  const optimisticNote = optimisticNotesByKey.get(key);
+  if (optimisticNote && !optimisticNote.inFlight) {
+    const authoritativeNote = parseWorkspaceNoteMetadata(ws.metadata);
+    if (
+      authoritativeNote === optimisticNote.note ||
+      Date.now() - optimisticNote.updatedAtMs > 15_000
+    ) {
+      optimisticNotesByKey.delete(key);
+    }
   }
 }
 
@@ -759,6 +1187,14 @@ export function resetRemoteWorkspacesForTests(): void {
   activeConsumerCount = 0;
   teardownAllRemoteStoreResources();
   optimisticOwnersByKey.clear();
+  optimisticNotesByKey.clear();
+  nextOptimisticNoteSeq = 0;
+  cachedSavedViews = [];
+  hydratedSavedViewsFromStorage = false;
+  authoritativePrBaselineByKey = new Map();
+  activeMergedPrPromptsByKey.clear();
+  dismissedMergedPrKeys.clear();
+  mergedPrPromptsSnapshot = EMPTY_MERGED_PR_PROMPTS;
   customClientConnect = null;
 }
 
@@ -846,6 +1282,11 @@ interface WorkspaceTriageAccumulator {
   runningSubagentCount: number;
   delegatedRunningCount: number;
   cacheWarmth: CacheWarmthEntry | null;
+  todoProgress: TodoProgress | null;
+  todoFromMain: boolean;
+  activeTurnStartedAt: string | null;
+  resultSummary: string | null;
+  resultSummaryFromUnread: boolean;
 }
 
 function createEmptyWorkspaceTriageAccumulator(): WorkspaceTriageAccumulator {
@@ -861,6 +1302,11 @@ function createEmptyWorkspaceTriageAccumulator(): WorkspaceTriageAccumulator {
     runningSubagentCount: 0,
     delegatedRunningCount: 0,
     cacheWarmth: null,
+    todoProgress: null,
+    todoFromMain: false,
+    activeTurnStartedAt: null,
+    resultSummary: null,
+    resultSummaryFromUnread: false,
   };
 }
 
@@ -939,6 +1385,29 @@ export function buildTriageSummaryByWorkspaceKey(
       bucket.delegatedRunningCount += 1;
     }
 
+    if (item.todoProgress && item.todoProgress.total > 0) {
+      if (!bucket.todoProgress || (!bucket.todoFromMain && !item.isSubagent)) {
+        bucket.todoProgress = item.todoProgress;
+        bucket.todoFromMain = !item.isSubagent;
+      }
+    }
+
+    if (item.activeTurnStartedAt) {
+      const candidateMs = parseIsoMs(item.activeTurnStartedAt);
+      const currentMs = parseIsoMs(bucket.activeTurnStartedAt);
+      if (candidateMs > currentMs) {
+        bucket.activeTurnStartedAt = item.activeTurnStartedAt;
+      }
+    }
+
+    if (item.resultSummary && item.resultSummary.trim()) {
+      const trimmedSummary = item.resultSummary.trim();
+      if (!bucket.resultSummary || (!bucket.resultSummaryFromUnread && item.stage === "unread")) {
+        bucket.resultSummary = trimmedSummary;
+        bucket.resultSummaryFromUnread = item.stage === "unread";
+      }
+    }
+
     bucket.cacheWarmth = mergeEarliestCacheWarmth(bucket.cacheWarmth, item.cacheWarmth, nowMs);
   }
 
@@ -996,6 +1465,9 @@ export function buildTriageSummaryByWorkspaceKey(
       cacheWarmth: b.cacheWarmth,
       handoff: null,
       budgetStatus: null,
+      todoProgress: b.todoProgress,
+      activeTurnStartedAt: b.activeTurnStartedAt,
+      resultSummary: b.resultSummary,
     });
   }
 
@@ -1100,6 +1572,9 @@ export function reconcileWorkspaceTriageSummary(
     cacheWarmth,
     handoff,
     budgetStatus,
+    todoProgress: baseTriage?.todoProgress ?? null,
+    activeTurnStartedAt: baseTriage?.activeTurnStartedAt ?? null,
+    resultSummary: baseTriage?.resultSummary ?? handoff?.resultSummary ?? null,
   };
 }
 
@@ -1140,6 +1615,294 @@ export function deriveFallbackGuardState(params: {
     isSharedMainCheckout: false,
     commitPushBlocked: false,
     blockReason: "none",
+  };
+}
+
+export function aggregateWorkspaceAgents(list: readonly ProjectedAgentMeta[]): AggregatedAgentInfo {
+  let runningMainCount = 0;
+  let runningSubagentCount = 0;
+  let hasPermissionWait = false;
+  let mainAgent: ProjectedAgentMeta | null = null;
+  let fallbackOwner: WorkspaceOwnerMetadata | null = null;
+  let backgroundWorkCount = 0;
+
+  for (const ag of list) {
+    if (ag.status === "running" || ag.status === "initializing") {
+      if (ag.parentAgentId) {
+        runningSubagentCount += 1;
+      } else {
+        runningMainCount += 1;
+      }
+    }
+    if (ag.attentionReason === "permission") {
+      hasPermissionWait = true;
+    }
+    if (!mainAgent && !ag.parentAgentId) {
+      mainAgent = ag;
+    }
+    if (!fallbackOwner && ag.owner) {
+      fallbackOwner = ag.owner;
+    }
+    if (typeof ag.backgroundWorkCount === "number" && ag.backgroundWorkCount > 0) {
+      backgroundWorkCount += ag.backgroundWorkCount;
+    }
+  }
+  if (!mainAgent && list.length > 0) {
+    mainAgent = list[0];
+  }
+  const runningCount = runningMainCount + runningSubagentCount;
+
+  let agentStatus: SidebarAgentStatus = "idle";
+  if (hasPermissionWait) {
+    agentStatus = "needs_input";
+  } else if (
+    runningCount > 0 ||
+    mainAgent?.status === "running" ||
+    mainAgent?.status === "initializing"
+  ) {
+    agentStatus = "running";
+  } else if (mainAgent?.status === "error" || mainAgent?.attentionReason === "error") {
+    agentStatus = "error";
+  }
+
+  return {
+    agentStatus,
+    runningAgentCount: runningCount,
+    runningMainCount,
+    runningSubagentCount,
+    provider: mainAgent?.provider ?? null,
+    model: mainAgent?.model ?? null,
+    thinkingOptionId: mainAgent?.thinkingOptionId ?? null,
+    lastActivityAtMs: maxTimestampMs([
+      mainAgent?.lastActivityAt,
+      mainAgent?.updatedAt,
+      mainAgent?.createdAt,
+    ]),
+    fallbackOwner,
+    backgroundWorkCount,
+    currentModeId: mainAgent?.currentModeId ?? null,
+  };
+}
+
+export interface BuildSidebarWorkspaceItemParams {
+  hostId: string;
+  workspaceId: string;
+  hostName: string;
+  teamCollabEnabledOnHost: boolean;
+  projected: ProjectedWorkspaceMeta | null;
+  liveRemote: PaseoWorkspaceEntry | null;
+  projectNameOverride?: string | null;
+  agentInfo: AggregatedAgentInfo | null;
+  usage: WorkspaceUsageBrief | null;
+  hostPolicies: TeamCollabPolicies | null;
+  baseGuard: WorkspaceGuardState | null;
+  baseTriage: SidebarWorkspaceTriageSummary | null;
+  wsHandoff: WorkspaceHandoffBrief | null;
+  wsBudget: BudgetStatusEntry | null;
+  pinned: boolean;
+}
+
+export function buildSidebarWorkspaceItem(
+  params: BuildSidebarWorkspaceItemParams,
+): SidebarWorkspaceItem {
+  const {
+    hostId,
+    workspaceId,
+    hostName,
+    teamCollabEnabledOnHost,
+    projected,
+    liveRemote,
+    projectNameOverride,
+    agentInfo,
+    usage,
+    hostPolicies,
+    baseGuard,
+    baseTriage,
+    wsHandoff,
+    wsBudget,
+    pinned,
+  } = params;
+
+  const key = makeWorkspaceKey(hostId, workspaceId);
+  const projectKind = liveRemote?.projectKind ?? projected?.projectKind ?? "git";
+  const rawKind = liveRemote?.workspaceKind ?? projected?.kind ?? "directory";
+  const optimistic = optimisticOwnersByKey.get(key);
+  const isWorktree = optimistic?.isWorktree ?? rawKind === "worktree";
+
+  const git = liveRemote?.gitRuntime ?? null;
+  const gitStateKnown = Boolean(git);
+  const gitExtended = git as {
+    hasUncommittedChanges?: boolean | null;
+  } | null;
+  const gitDirty = Boolean(git?.isDirty ?? gitExtended?.hasUncommittedChanges ?? false);
+  const gitAhead = git?.aheadOfOrigin ?? git?.aheadBehind?.ahead ?? 0;
+  const gitBehind = git?.behindOfOrigin ?? git?.aheadBehind?.behind ?? 0;
+  const branch = git?.currentBranch ?? projected?.branch ?? null;
+
+  const projectName =
+    projectNameOverride ?? liveRemote?.projectDisplayName ?? projected?.projectName ?? null;
+  const cwd = liveRemote?.workspaceDirectory ?? projected?.directory ?? null;
+  const title = liveRemote?.title ?? liveRemote?.name ?? projected?.title ?? workspaceId;
+  const labels = liveRemote?.labels ?? projected?.labels ?? [];
+
+  let owner: WorkspaceOwnerMetadata | null = null;
+  if (optimistic !== undefined) {
+    owner = optimistic.owner;
+  } else if (liveRemote) {
+    owner = parseWorkspaceOwnerMetadata(liveRemote.metadata);
+  } else if (agentInfo?.fallbackOwner) {
+    owner = agentInfo.fallbackOwner;
+  }
+
+  let guard = baseGuard;
+  if (teamCollabEnabledOnHost) {
+    if (!guard) {
+      guard = deriveFallbackGuardState({
+        workspaceId,
+        isWorktree,
+        projectKind,
+        owner,
+        policies: hostPolicies,
+      });
+    } else if (owner !== null && guard.blockReason === "unclaimed_workspace") {
+      guard = deriveFallbackGuardState({
+        workspaceId,
+        isWorktree,
+        projectKind,
+        owner,
+        policies: hostPolicies,
+      });
+    } else if (
+      owner === null &&
+      hostPolicies?.blockUnclaimedGitCommitPush &&
+      !guard.commitPushBlocked
+    ) {
+      guard = {
+        workspaceId,
+        isWorktree,
+        isSharedMainCheckout: guard.isSharedMainCheckout,
+        commitPushBlocked: true,
+        blockReason: "unclaimed_workspace",
+      };
+    }
+  }
+
+  let agentStatus: SidebarAgentStatus = agentInfo?.agentStatus ?? "idle";
+  if (agentStatus === "idle" && projected) {
+    if (projected.indicator === "needs_input") {
+      agentStatus = "needs_input";
+    } else if (projected.indicator === "running") {
+      agentStatus = "running";
+    } else if (projected.indicator === "failed") {
+      agentStatus = "error";
+    }
+  }
+
+  const defaultRunningCount = agentStatus === "running" ? 1 : 0;
+  const runningAgentCount = agentInfo?.runningAgentCount ?? defaultRunningCount;
+
+  const { agentLabel, modelLabel, thinkingLabel } = resolveAgentReadableLabels(
+    hostId,
+    agentInfo?.provider ?? null,
+    agentInfo?.model ?? null,
+    agentInfo?.thinkingOptionId ?? null,
+  );
+
+  const createdAtMs = maxTimestampMs([liveRemote?.createdAt, projected?.createdAt]);
+  const lastActivityAtMs = maxTimestampMs([
+    liveRemote?.activityAt,
+    liveRemote?.lastUserMessageAt,
+    projected?.lastPromptAt,
+    projected?.statusEnteredAt,
+    agentInfo?.lastActivityAtMs,
+    usage?.lastTurnAt,
+    createdAtMs,
+  ]);
+
+  const effectiveBudget = wsBudget ?? usage?.budgetStatus ?? null;
+  const triage = reconcileWorkspaceTriageSummary({
+    baseTriage,
+    handoff: wsHandoff,
+    budgetStatus: effectiveBudget,
+    agentInfo,
+    hasProjectedWorkspace: projected !== null,
+    agentStatus,
+    runningAgentCount,
+  });
+
+  const diffStat = liveRemote?.diffStat ?? projected?.diffStat ?? null;
+  const fallbackPrUrl = wsHandoff?.prUrl ?? usage?.lastPrUrl ?? null;
+  const changeRequest = extractWorkspaceChangeRequest({
+    forge: liveRemote?.forge ?? null,
+    forgeWeb: liveRemote?.forgeWeb ?? null,
+    remoteUrl: git?.remoteUrl ?? null,
+    pullRequest: liveRemote?.githubRuntime?.pullRequest ?? null,
+    fallbackPrUrl,
+  });
+  const linkedIssues = extractWorkspaceLinkedIssues({
+    title,
+    branch,
+    forge: liveRemote?.forge ?? null,
+    forgeWeb: liveRemote?.forgeWeb ?? null,
+    remoteUrl: git?.remoteUrl ?? null,
+    changeRequest,
+  });
+  const servicePorts = extractActiveServicePorts(liveRemote?.scripts);
+  const setupStatus = liveRemote?.setupStatus ?? null;
+  const backgroundWorkCount = agentInfo?.backgroundWorkCount ?? 0;
+  const currentModeId = agentInfo?.currentModeId ?? null;
+  const todoProgress = triage?.todoProgress ?? null;
+
+  const rawRunStartedAt =
+    triage?.activeTurnStartedAt ??
+    liveRemote?.statusEnteredAt ??
+    projected?.statusEnteredAt ??
+    null;
+  const parsedRunStartedAtMs = parseIsoMs(rawRunStartedAt);
+  const runStartedAtMs = parsedRunStartedAtMs > 0 ? parsedRunStartedAtMs : null;
+
+  const note = resolveEffectiveWorkspaceNote(hostId, workspaceId, liveRemote?.metadata);
+
+  return {
+    key,
+    hostId,
+    workspaceId,
+    hostName,
+    teamCollabEnabledOnHost,
+    title,
+    projectId: liveRemote?.projectId ?? projected?.projectId ?? null,
+    projectName,
+    branch,
+    cwd,
+    isWorktree,
+    gitDirty,
+    gitAhead: gitAhead > 0 ? gitAhead : 0,
+    gitBehind: gitBehind > 0 ? gitBehind : 0,
+    owner,
+    guard,
+    usage,
+    triage,
+    agentStatus,
+    runningAgentCount,
+    agentLabel,
+    modelLabel,
+    thinkingLabel,
+    labels,
+    createdAtMs,
+    lastActivityAtMs,
+    pinned,
+    projectKind,
+    gitStateKnown,
+    diffStat,
+    changeRequest,
+    linkedIssues,
+    servicePorts,
+    setupStatus,
+    backgroundWorkCount,
+    currentModeId,
+    todoProgress,
+    runStartedAtMs,
+    note,
   };
 }
 
@@ -1196,6 +1959,9 @@ export interface AggregatedSidebarData {
   readonly membersByHost: ReadonlyMap<string, readonly TeamMemberProfile[]>;
   readonly memberTodayByHost: ReadonlyMap<string, ReadonlyMap<string, MemberTodayBrief>>;
   readonly memberBudgetByHost: ReadonlyMap<string, ReadonlyMap<string, BudgetStatusEntry>>;
+  readonly labelColorsByHost: ReadonlyMap<string, ReadonlyMap<string, IdentityColor>>;
+  readonly savedViews: readonly SavedSidebarView[];
+  readonly mergedPrPrompts: readonly MergedPullRequestPromptCandidate[];
   readonly allEnabledMembers: readonly TeamMemberProfile[];
   readonly primaryHostEntry: TeamCollabHostEntry | null;
   readonly connectedHostCount: number;
@@ -1222,6 +1988,7 @@ const projectWorkspaceGroup = (ws: PluginWorkspaceSnapshot) => {
     createdAt: ws.createdAt,
     lastPromptAt: ws.lastPromptAt,
     statusEnteredAt: ws.statusEnteredAt,
+    diffStat: ws.diffStat ?? null,
   };
   return {
     key: ws.ref.key,
@@ -1245,6 +2012,8 @@ const projectAgentGroup = (ag: PluginAgentSnapshot) => {
     updatedAt: ag.updatedAt,
     createdAt: ag.createdAt,
     owner: parseWorkspaceOwnerMetadata(ag.metadata),
+    backgroundWorkCount: ag.backgroundWork?.count ?? 0,
+    currentModeId: ag.currentModeId ?? null,
   };
   return {
     key: `${ag.workspace.key}\u0000${ag.id}`,
@@ -1323,6 +2092,7 @@ export function useAggregatedSidebarWorkspaces(
     [hosts],
   );
   const onlineHostKey = useMemo(() => [...onlineHostIds].sort().join(","), [onlineHostIds]);
+  const onlineHostSet = useMemo(() => new Set(onlineHostIds), [onlineHostIds]);
 
   const remoteVersion = useSyncExternalStore(
     subscribeRemoteWorkspaces,
@@ -1407,63 +2177,7 @@ export function useAggregatedSidebarWorkspaces(
 
     const result = new Map<string, AggregatedAgentInfo>();
     for (const [wsKey, list] of buckets.entries()) {
-      let runningMainCount = 0;
-      let runningSubagentCount = 0;
-      let hasPermissionWait = false;
-      let mainAgent: ProjectedAgentMeta | null = null;
-      let fallbackOwner: WorkspaceOwnerMetadata | null = null;
-
-      for (const ag of list) {
-        if (ag.status === "running" || ag.status === "initializing") {
-          if (ag.parentAgentId) {
-            runningSubagentCount += 1;
-          } else {
-            runningMainCount += 1;
-          }
-        }
-        if (ag.attentionReason === "permission") {
-          hasPermissionWait = true;
-        }
-        if (!mainAgent && !ag.parentAgentId) {
-          mainAgent = ag;
-        }
-        if (!fallbackOwner && ag.owner) {
-          fallbackOwner = ag.owner;
-        }
-      }
-      if (!mainAgent && list.length > 0) {
-        mainAgent = list[0];
-      }
-      const runningCount = runningMainCount + runningSubagentCount;
-
-      let agentStatus: SidebarAgentStatus = "idle";
-      if (hasPermissionWait) {
-        agentStatus = "needs_input";
-      } else if (
-        runningCount > 0 ||
-        mainAgent?.status === "running" ||
-        mainAgent?.status === "initializing"
-      ) {
-        agentStatus = "running";
-      } else if (mainAgent?.status === "error" || mainAgent?.attentionReason === "error") {
-        agentStatus = "error";
-      }
-
-      result.set(wsKey, {
-        agentStatus,
-        runningAgentCount: runningCount,
-        runningMainCount,
-        runningSubagentCount,
-        provider: mainAgent?.provider ?? null,
-        model: mainAgent?.model ?? null,
-        thinkingOptionId: mainAgent?.thinkingOptionId ?? null,
-        lastActivityAtMs: maxTimestampMs([
-          mainAgent?.lastActivityAt,
-          mainAgent?.updatedAt,
-          mainAgent?.createdAt,
-        ]),
-        fallbackOwner,
-      });
+      result.set(wsKey, aggregateWorkspaceAgents(list));
     }
     return result;
   }, [agentGroups]);
@@ -1473,6 +2187,10 @@ export function useAggregatedSidebarWorkspaces(
     membersByHost,
     memberTodayByHost,
     memberBudgetByHost,
+    labelColorsByHost,
+    savedViews,
+    mergedSavedViews,
+    hasHostSavedViews,
     usageByHostAndWs,
     guardByHostAndWs,
     handoffByHostAndWs,
@@ -1481,16 +2199,19 @@ export function useAggregatedSidebarWorkspaces(
     allEnabledMembers,
     primaryHostEntry,
   } = useMemo(() => {
+    void optimisticVer;
     const hostMap = new Map<string, TeamCollabHostEntry>();
     const membersMap = new Map<string, readonly TeamMemberProfile[]>();
     const todayMap = new Map<string, ReadonlyMap<string, MemberTodayBrief>>();
     const memberBudgetMap = new Map<string, Map<string, BudgetStatusEntry>>();
+    const labelColorsMap = new Map<string, ReadonlyMap<string, IdentityColor>>();
     const usageMap = new Map<string, ReadonlyMap<string, WorkspaceUsageBrief>>();
     const guardMap = new Map<string, ReadonlyMap<string, WorkspaceGuardState>>();
     const handoffMap = new Map<string, Map<string, WorkspaceHandoffBrief>>();
     const wsBudgetMap = new Map<string, Map<string, BudgetStatusEntry>>();
     const policyMap = new Map<string, TeamCollabPolicies>();
     const dedupedMembers = new Map<string, TeamMemberProfile>();
+    const hostSavedViewLists: Array<readonly SavedSidebarView[]> = [];
 
     let primary: TeamCollabHostEntry | null = null;
 
@@ -1520,6 +2241,21 @@ export function useAggregatedSidebarWorkspaces(
         entry.hostId,
         new Map(snap.workspaceGuards.map((item) => [item.workspaceId, item])),
       );
+
+      if (snap.labelColors && snap.labelColors.length > 0) {
+        const hostColors = new Map<string, IdentityColor>();
+        for (const item of snap.labelColors) {
+          const normKey = normalizeWorkspaceLabelKey(item.name);
+          if (normKey) {
+            hostColors.set(normKey, item.color);
+          }
+        }
+        labelColorsMap.set(entry.hostId, hostColors);
+      }
+
+      if (snap.savedViews && (onlineHostSet.size === 0 || onlineHostSet.has(entry.hostId))) {
+        hostSavedViewLists.push(snap.savedViews);
+      }
 
       const hostHandoffs = new Map<string, WorkspaceHandoffBrief>();
       for (const h of snap.handoffs ?? []) {
@@ -1573,6 +2309,13 @@ export function useAggregatedSidebarWorkspaces(
       }
     }
 
+    const localCachedViews = readSavedViewsCachePure();
+    const nextMergedSavedViews = pruneSavedViewsToLimit(
+      mergeSavedViewsAcrossHosts([localCachedViews, ...hostSavedViewLists]),
+      50,
+    );
+    const visibleSavedViews = getVisibleSavedViews(nextMergedSavedViews);
+
     const sortedEnabledMembers = Array.from(dedupedMembers.values()).sort(
       (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
     );
@@ -1582,6 +2325,10 @@ export function useAggregatedSidebarWorkspaces(
       membersByHost: membersMap,
       memberTodayByHost: todayMap,
       memberBudgetByHost: memberBudgetMap,
+      labelColorsByHost: labelColorsMap,
+      savedViews: visibleSavedViews,
+      mergedSavedViews: nextMergedSavedViews,
+      hasHostSavedViews: hostSavedViewLists.length > 0,
       usageByHostAndWs: usageMap,
       guardByHostAndWs: guardMap,
       handoffByHostAndWs: handoffMap,
@@ -1590,7 +2337,21 @@ export function useAggregatedSidebarWorkspaces(
       allEnabledMembers: sortedEnabledMembers,
       primaryHostEntry: primary,
     };
-  }, [federatedTriage?.budgetStatuses, federatedTriage?.handoffs, localHostIds, teamHosts]);
+  }, [
+    federatedTriage?.budgetStatuses,
+    federatedTriage?.handoffs,
+    localHostIds,
+    onlineHostSet,
+    optimisticVer,
+    teamHosts,
+  ]);
+
+  useEffect(() => {
+    const currentCached = ensureSavedViewsCacheHydrated();
+    if (hasHostSavedViews && !savedViewListsEqual(currentCached, mergedSavedViews)) {
+      persistSavedViewsCache(mergedSavedViews);
+    }
+  }, [hasHostSavedViews, mergedSavedViews]);
 
   const triageByWorkspaceKey = useMemo(
     () => buildTriageSummaryByWorkspaceKey(federatedTriage),
@@ -1650,158 +2411,30 @@ export function useAggregatedSidebarWorkspaces(
         continue;
       }
 
-      const teamCollabEnabledOnHost = teamHostById.has(hostId);
-      const hostName = hostLabelMap.get(hostId) ?? hostId;
-
-      const rawKind = liveRemote?.workspaceKind ?? projected?.kind ?? "directory";
-      const optimistic = optimisticOwnersByKey.get(key);
-      const isWorktree = optimistic?.isWorktree ?? rawKind === "worktree";
-
-      const git = liveRemote?.gitRuntime ?? null;
-      const gitExtended = git as {
-        hasUncommittedChanges?: boolean | null;
-      } | null;
-      const gitDirty = Boolean(git?.isDirty ?? gitExtended?.hasUncommittedChanges ?? false);
-      const gitAhead = git?.aheadOfOrigin ?? git?.aheadBehind?.ahead ?? 0;
-      const gitBehind = git?.behindOfOrigin ?? git?.aheadBehind?.behind ?? 0;
-      const branch = git?.currentBranch ?? projected?.branch ?? null;
-
       const projectRefKey = makeWorkspaceKey(
         hostId,
         liveRemote?.projectId ?? projected?.projectId ?? "",
       );
-      const projectName =
-        projectNameByKey.get(projectRefKey) ??
-        liveRemote?.projectDisplayName ??
-        projected?.projectName ??
-        null;
 
-      const cwd = liveRemote?.workspaceDirectory ?? projected?.directory ?? null;
-      const title = liveRemote?.title ?? liveRemote?.name ?? projected?.title ?? workspaceId;
-      const labels = liveRemote?.labels ?? projected?.labels ?? [];
-
-      const agentInfo = agentsByWorkspaceKey.get(key) ?? null;
-
-      let owner: WorkspaceOwnerMetadata | null = null;
-      if (optimistic !== undefined) {
-        owner = optimistic.owner;
-      } else if (liveRemote) {
-        owner = parseWorkspaceOwnerMetadata(liveRemote.metadata);
-      } else if (agentInfo?.fallbackOwner) {
-        owner = agentInfo.fallbackOwner;
-      }
-
-      const usage = usageByHostAndWs.get(hostId)?.get(workspaceId) ?? null;
-      const hostPolicies = policiesByHost.get(hostId) ?? null;
-      let guard = guardByHostAndWs.get(hostId)?.get(workspaceId) ?? null;
-
-      // Reconcile guard immediately if workspace was just claimed or unclaimed optimistically
-      if (teamCollabEnabledOnHost) {
-        if (!guard) {
-          guard = deriveFallbackGuardState({
-            workspaceId,
-            isWorktree,
-            projectKind: liveRemote?.projectKind ?? projected?.projectKind ?? "git",
-            owner,
-            policies: hostPolicies,
-          });
-        } else if (owner !== null && guard.blockReason === "unclaimed_workspace") {
-          guard = deriveFallbackGuardState({
-            workspaceId,
-            isWorktree,
-            projectKind: liveRemote?.projectKind ?? projected?.projectKind ?? "git",
-            owner,
-            policies: hostPolicies,
-          });
-        } else if (
-          owner === null &&
-          hostPolicies?.blockUnclaimedGitCommitPush &&
-          !guard.commitPushBlocked
-        ) {
-          guard = {
-            workspaceId,
-            isWorktree,
-            isSharedMainCheckout: guard.isSharedMainCheckout,
-            commitPushBlocked: true,
-            blockReason: "unclaimed_workspace",
-          };
-        }
-      }
-
-      let agentStatus: SidebarAgentStatus = agentInfo?.agentStatus ?? "idle";
-      if (agentStatus === "idle" && projected) {
-        if (projected.indicator === "needs_input") {
-          agentStatus = "needs_input";
-        } else if (projected.indicator === "running") {
-          agentStatus = "running";
-        } else if (projected.indicator === "failed") {
-          agentStatus = "error";
-        }
-      }
-
-      const runningAgentCount = agentInfo?.runningAgentCount ?? (agentStatus === "running" ? 1 : 0);
-
-      const { agentLabel, modelLabel, thinkingLabel } = resolveAgentReadableLabels(
-        hostId,
-        agentInfo?.provider ?? null,
-        agentInfo?.model ?? null,
-        agentInfo?.thinkingOptionId ?? null,
+      builtItems.push(
+        buildSidebarWorkspaceItem({
+          hostId,
+          workspaceId,
+          hostName: hostLabelMap.get(hostId) ?? hostId,
+          teamCollabEnabledOnHost: teamHostById.has(hostId),
+          projected,
+          liveRemote,
+          projectNameOverride: projectNameByKey.get(projectRefKey) ?? null,
+          agentInfo: agentsByWorkspaceKey.get(key) ?? null,
+          usage: usageByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
+          hostPolicies: policiesByHost.get(hostId) ?? null,
+          baseGuard: guardByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
+          baseTriage: triageByWorkspaceKey.get(key) ?? null,
+          wsHandoff: handoffByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
+          wsBudget: wsBudgetByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
+          pinned: pinnedSet.has(key),
+        }),
       );
-
-      const createdAtMs = maxTimestampMs([liveRemote?.createdAt, projected?.createdAt]);
-      const lastActivityAtMs = maxTimestampMs([
-        liveRemote?.activityAt,
-        liveRemote?.lastUserMessageAt,
-        projected?.lastPromptAt,
-        projected?.statusEnteredAt,
-        agentInfo?.lastActivityAtMs,
-        usage?.lastTurnAt,
-        createdAtMs,
-      ]);
-
-      const baseTriage = triageByWorkspaceKey.get(key) ?? null;
-      const wsHandoff = handoffByHostAndWs.get(hostId)?.get(workspaceId) ?? null;
-      const wsBudget =
-        wsBudgetByHostAndWs.get(hostId)?.get(workspaceId) ?? usage?.budgetStatus ?? null;
-      const triage = reconcileWorkspaceTriageSummary({
-        baseTriage,
-        handoff: wsHandoff,
-        budgetStatus: wsBudget,
-        agentInfo,
-        hasProjectedWorkspace: projected !== null,
-        agentStatus,
-        runningAgentCount,
-      });
-
-      builtItems.push({
-        key,
-        hostId,
-        workspaceId,
-        hostName,
-        teamCollabEnabledOnHost,
-        title,
-        projectId: liveRemote?.projectId ?? projected?.projectId ?? null,
-        projectName,
-        branch,
-        cwd,
-        isWorktree,
-        gitDirty,
-        gitAhead: gitAhead > 0 ? gitAhead : 0,
-        gitBehind: gitBehind > 0 ? gitBehind : 0,
-        owner,
-        guard,
-        usage,
-        triage,
-        agentStatus,
-        runningAgentCount,
-        agentLabel,
-        modelLabel,
-        thinkingLabel,
-        labels,
-        createdAtMs,
-        lastActivityAtMs,
-        pinned: pinnedSet.has(key),
-      });
     }
 
     return {
@@ -1826,6 +2459,16 @@ export function useAggregatedSidebarWorkspaces(
     wsBudgetByHostAndWs,
   ]);
 
+  const mergedPrPrompts = useSyncExternalStore(
+    subscribeMergedPrPrompts,
+    getMergedPrPromptsSnapshot,
+    getMergedPrPromptsSnapshot,
+  );
+
+  useEffect(() => {
+    reconcileModuleMergedPrPrompts(items);
+  }, [items]);
+
   const connectedHostCount = useMemo(
     () => Math.max(onlineHostIds.length, hosts.length),
     [hosts.length, onlineHostIds.length],
@@ -1837,6 +2480,9 @@ export function useAggregatedSidebarWorkspaces(
     membersByHost,
     memberTodayByHost,
     memberBudgetByHost,
+    labelColorsByHost,
+    savedViews,
+    mergedPrPrompts,
     allEnabledMembers,
     primaryHostEntry,
     connectedHostCount,

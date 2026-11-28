@@ -2,14 +2,19 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import React, { act } from "react";
+import TestRenderer from "react-test-renderer";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import contributeServer from "../index.server.js";
 import {
+  DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   teamCollabMemberUpsertRpc,
   teamCollabSidebarSnapshotRpc,
   teamCollabUsageQueryRpc,
+  type SavedSidebarView,
+  type SidebarDevicePreferences,
   type TeamCollabSettings,
   type TeamCollabSidebarSnapshotOutput,
   type TeamCollabTriageSnapshotOutput,
@@ -31,16 +36,20 @@ import {
 } from "../client/host-registry.js";
 import { createWorkspaceHistory } from "../client/sidebar-history.js";
 import {
+  bindSidebarDeviceSettingsBridge,
   DEVICE_READER_ID_STORAGE_KEY,
+  flushSidebarPreferencesWritesForTests,
   getDeviceReaderId,
   getSidebarPreferences,
   readLocalHostIds,
   resetDeviceReaderIdForTests,
   resetSidebarPreferencesForTests,
+  setSidebarDeviceSettingsHookForTests,
   SIDEBAR_PREFS_STORAGE_KEY,
   toggleCollapsedGroup,
   togglePinnedWorkspace,
   updateSidebarPreferences,
+  useSidebarPreferences,
 } from "../client/web.js";
 
 function makeSnapshot(hostId: string): TeamCollabSidebarSnapshotOutput {
@@ -412,15 +421,19 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       titleLines: 1,
       stickyHeaders: true,
       useBracketHistoryShortcuts: false,
+      densityMode: "standard",
+      customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
+      labelLimit: "2",
     });
 
-    updateSidebarPreferences({ groupBy: "project", titleLines: 2 });
+    updateSidebarPreferences({ groupBy: "project", titleLines: 2, densityMode: "compact" });
     togglePinnedWorkspace('["srv_local","ws_1"]');
     toggleCollapsedGroup("owner:bot");
 
     expect(getSidebarPreferences()).toMatchObject({
       groupBy: "project",
       titleLines: 2,
+      densityMode: "compact",
       pinnedKeys: ['["srv_local","ws_1"]'],
       collapsedGroups: ["owner:bot"],
     });
@@ -452,6 +465,324 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
     // Malformed @paseo:daemon-registry returns empty Set without throwing
     store.set("@paseo:daemon-registry", "not-valid-json");
     expect(readLocalHostIds().size).toBe(0);
+  });
+
+  it("preserves labelColors and savedViews across partial mergePartialSnapshot refreshes and updates savedViews via saveSavedViews", async () => {
+    const initialViews: SavedSidebarView[] = [
+      {
+        id: "v_open_m4",
+        name: "m4 Open PRs",
+        query: "",
+        facets: {
+          statuses: [],
+          hostIds: ["srv_m4"],
+          projectKeys: [],
+          labels: [],
+          prStates: ["open"],
+        },
+        updatedAt: "2026-11-28T10:00:00.000Z",
+      },
+    ];
+
+    let callIndex = 0;
+    const reg = registerTeamCollabHost({
+      hostId: "srv_m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async (workspaceIds) => {
+        callIndex += 1;
+        if (!workspaceIds || callIndex === 1) {
+          return {
+            ...makeSnapshot("srv_m4"),
+            workspaceGuards: [
+              {
+                workspaceId: "ws_1",
+                isWorktree: true,
+                isSharedMainCheckout: false,
+                commitPushBlocked: false,
+                blockReason: "none",
+              },
+            ],
+            labelColors: [{ name: "WT", color: "emerald" }],
+            savedViews: initialViews,
+          };
+        }
+        // Partial snapshot omitting labelColors and savedViews
+        return {
+          ...makeSnapshot("srv_m4"),
+          workspaceGuards: [
+            {
+              workspaceId: "ws_2",
+              isWorktree: true,
+              isSharedMainCheckout: false,
+              commitPushBlocked: false,
+              blockReason: "none",
+            },
+          ],
+        };
+      },
+      saveSavedViews: async (views) => ({
+        savedViews: [...views],
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    await refreshHostSnapshot("srv_m4");
+    expect(getTeamCollabHostEntry("srv_m4")?.latestSnapshot?.labelColors).toEqual([
+      { name: "WT", color: "emerald" },
+    ]);
+    expect(getTeamCollabHostEntry("srv_m4")?.latestSnapshot?.savedViews).toEqual(initialViews);
+
+    await refreshHostSnapshot("srv_m4", ["ws_2"]);
+    const afterPartial = getTeamCollabHostEntry("srv_m4")?.latestSnapshot;
+    expect(afterPartial?.workspaceGuards.map((g) => g.workspaceId).sort()).toEqual([
+      "ws_1",
+      "ws_2",
+    ]);
+    expect(afterPartial?.labelColors).toEqual([{ name: "WT", color: "emerald" }]);
+    expect(afterPartial?.savedViews).toEqual(initialViews);
+
+    const updatedViews: SavedSidebarView[] = [
+      ...initialViews,
+      {
+        id: "v_urgent",
+        name: "Urgent",
+        query: "",
+        facets: {
+          statuses: ["attention"],
+          hostIds: [],
+          projectKeys: [],
+          labels: ["=urgent"],
+          prStates: [],
+        },
+        updatedAt: "2026-11-28T11:00:00.000Z",
+      },
+    ];
+    await getTeamCollabHostEntry("srv_m4")?.saveSavedViews?.(updatedViews);
+    expect(getTeamCollabHostEntry("srv_m4")?.latestSnapshot?.savedViews).toHaveLength(2);
+
+    reg.dispose();
+  });
+
+  it("migrates legacy Web localStorage only when device settings revision is missing and serializes back-to-back CAS writes without conflict", async () => {
+    const { store, storage } = createFakeLocalStorage();
+    Object.defineProperty(globalThis, "localStorage", {
+      value: storage,
+      configurable: true,
+    });
+
+    store.set(
+      SIDEBAR_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        groupBy: "pr",
+        sortBy: "newest",
+        titleLines: 3,
+        stickyHeaders: false,
+        densityMode: "compact",
+      }),
+    );
+
+    let casRevision = "missing";
+    let casValues: SidebarDevicePreferences = {
+      ...getSidebarPreferences(),
+    };
+    const casWriteLog: Array<{ expectedRevision: string; ok: boolean }> = [];
+
+    const mockCasBridge = {
+      getSnapshot: () => ({
+        status: "ready" as const,
+        revision: casRevision,
+        values: casValues,
+      }),
+      save: async (values: SidebarDevicePreferences, expectedRevision: string) => {
+        if (expectedRevision !== casRevision) {
+          casWriteLog.push({ expectedRevision, ok: false });
+          return false;
+        }
+        casValues = values;
+        casRevision = `rev_${casWriteLog.length + 1}`;
+        casWriteLog.push({ expectedRevision, ok: true });
+        return true;
+      },
+      reload: async () => {},
+    };
+
+    // 1. One-time migration when revision === "missing"
+    resetSidebarPreferencesForTests();
+    bindSidebarDeviceSettingsBridge(mockCasBridge);
+    await flushSidebarPreferencesWritesForTests();
+
+    expect(casWriteLog).toEqual([{ expectedRevision: "missing", ok: true }]);
+    expect(casValues.groupBy).toBe("pr");
+    expect(casValues.densityMode).toBe("compact");
+    expect(casValues.stickyHeaders).toBe(false);
+
+    // 2. When revision !== "missing", legacy localStorage must NOT overwrite device settings
+    resetSidebarPreferencesForTests();
+    store.set(
+      SIDEBAR_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        groupBy: "none",
+        densityMode: "standard",
+      }),
+    );
+    bindSidebarDeviceSettingsBridge(mockCasBridge);
+    await flushSidebarPreferencesWritesForTests();
+
+    expect(casWriteLog).toHaveLength(1);
+    expect(getSidebarPreferences().groupBy).toBe("pr");
+    expect(getSidebarPreferences().densityMode).toBe("compact");
+
+    // 3. Back-to-back updateSidebarPreferences in the same tick serialize CAS writes with zero conflicts
+    updateSidebarPreferences({ densityMode: "custom", labelLimit: "3" });
+    updateSidebarPreferences({
+      stickyHeaders: true,
+      customFields: { showDiffStat: true, showBackgroundWork: true },
+    });
+    await flushSidebarPreferencesWritesForTests();
+
+    expect(casWriteLog.every((entry) => entry.ok)).toBe(true);
+    expect(casValues).toMatchObject({
+      groupBy: "pr",
+      densityMode: "custom",
+      labelLimit: "3",
+      stickyHeaders: true,
+      customFields: {
+        ...DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+        showDiffStat: true,
+        showBackgroundWork: true,
+      },
+    });
+  });
+
+  it("cleans up unmounted useSidebarPreferences bridges so remaining mounted component continues CAS saving with its live revision", async () => {
+    vi.useRealTimers();
+    resetSidebarPreferencesForTests();
+
+    let liveStorageRevision = "rev_1";
+    let liveStorageValues: SidebarDevicePreferences = {
+      ...getSidebarPreferences(),
+    };
+    const saveCalls: Array<{ component: "A" | "B"; expectedRevision: string; ok: boolean }> = [];
+
+    let mountedConsumer: "A" | "B" = "A";
+    // Component B's snapshot freezes at rev_1 once unmounted, while Component A updates with liveStorageRevision!
+    let frozenBRevision = "rev_1";
+
+    setSidebarDeviceSettingsHookForTests(() => {
+      const who = mountedConsumer;
+      if (who === "B") {
+        return {
+          status: "ready" as const,
+          revision: frozenBRevision,
+          values: liveStorageValues,
+          saving: false,
+          saveError: null,
+          save: async (vals: SidebarDevicePreferences, rev: string) => {
+            const ok = rev === liveStorageRevision;
+            saveCalls.push({ component: "B", expectedRevision: rev, ok });
+            if (ok) {
+              liveStorageValues = vals;
+              liveStorageRevision = `rev_${saveCalls.length + 1}`;
+            }
+            return ok;
+          },
+          reset: async () => true,
+          reload: async () => {},
+        };
+      }
+      return {
+        status: "ready" as const,
+        revision: liveStorageRevision,
+        values: liveStorageValues,
+        saving: false,
+        saveError: null,
+        save: async (vals: SidebarDevicePreferences, rev: string) => {
+          const ok = rev === liveStorageRevision;
+          saveCalls.push({ component: "A", expectedRevision: rev, ok });
+          if (ok) {
+            liveStorageValues = vals;
+            liveStorageRevision = `rev_${saveCalls.length + 1}`;
+          }
+          return ok;
+        },
+        reset: async () => true,
+        reload: async () => {},
+      };
+    });
+
+    function ConsumerA() {
+      mountedConsumer = "A";
+      useSidebarPreferences();
+      return null;
+    }
+    function ConsumerB() {
+      mountedConsumer = "B";
+      useSidebarPreferences();
+      return null;
+    }
+
+    const origConsoleError = console.error;
+    const errorSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      const first = typeof args[0] === "string" ? args[0] : "";
+      if (first.includes("react-test-renderer is deprecated")) {
+        return;
+      }
+      origConsoleError(...args);
+    });
+    const prevActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean })
+      .IS_REACT_ACT_ENVIRONMENT;
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+    try {
+      let rendererA!: TestRenderer.ReactTestRenderer;
+      let rendererB!: TestRenderer.ReactTestRenderer;
+
+      // 1. Mount Component A (Sidebar)
+      await act(async () => {
+        rendererA = TestRenderer.create(React.createElement(ConsumerA));
+      });
+
+      // 2. Mount Component B (Settings / Links Screen)
+      frozenBRevision = liveStorageRevision;
+      await act(async () => {
+        rendererB = TestRenderer.create(React.createElement(ConsumerB));
+      });
+
+      // 3. Unmount Component B -> its frozen hookBridge MUST be removed from mountedDevicePrefsBridges!
+      await act(async () => {
+        rendererB.unmount();
+      });
+
+      // 4. Advance liveStorageRevision externally and re-render Component A so A holds rev_live_9
+      liveStorageRevision = "rev_live_9";
+      await act(async () => {
+        rendererA.update(React.createElement(ConsumerA));
+      });
+
+      // 5. Save via updateSidebarPreferences -> must route through live Component A with "rev_live_9", NOT dead B with "rev_1"!
+      await act(async () => {
+        updateSidebarPreferences({ densityMode: "compact", stickyHeaders: false });
+        await flushSidebarPreferencesWritesForTests();
+      });
+
+      expect(saveCalls).toEqual([{ component: "A", expectedRevision: "rev_live_9", ok: true }]);
+      expect(liveStorageValues.densityMode).toBe("compact");
+      expect(liveStorageValues.stickyHeaders).toBe(false);
+
+      await act(async () => {
+        rendererA.unmount();
+      });
+    } finally {
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+      setSidebarDeviceSettingsHookForTests(null);
+      errorSpy.mockRestore();
+    }
   });
 });
 

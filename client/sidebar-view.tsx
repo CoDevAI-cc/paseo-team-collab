@@ -17,10 +17,30 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
+  classifyBatchArchiveCandidate,
+  verifyWorkspaceArchiveResult,
+  type MergedPullRequestPromptCandidate,
+} from "../shared/batch-archive.js";
+import {
   SYSTEM_BOT_DEFAULT_NAME,
   SYSTEM_BOT_MEMBER_ID,
+  type SavedSidebarView,
+  type SidebarCustomFields,
+  type SidebarDensityMode,
+  type SidebarFacetFilters,
+  type SidebarLabelLimit,
   type TeamMemberProfile,
 } from "../shared/contracts.js";
+import {
+  EMPTY_SIDEBAR_FACET_FILTERS,
+  isEmptyFacetFilters,
+  matchesFacetFilters,
+} from "../shared/faceted-filters.js";
+import {
+  isDarkSurface,
+  resolveHostIdentityColor,
+  resolveMergedStatusColor,
+} from "../shared/identity-palette.js";
 import {
   computeMemberTriageCounts,
   computeQuickFilterCounts,
@@ -35,9 +55,19 @@ import {
   type SidebarSortBy,
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
+import { BatchArchiveBar } from "./batch-archive-bar.js";
 import { getTeamCollabHostEntry } from "./host-registry.js";
 import { messages } from "./messages.js";
-import { assignCrossHostWorkspace, useAggregatedSidebarWorkspaces } from "./remote-workspaces.js";
+import {
+  assignCrossHostWorkspace,
+  dismissMergedPrPrompt,
+  useAggregatedSidebarWorkspaces,
+} from "./remote-workspaces.js";
+import {
+  countActiveFacetSelections,
+  SavedViewsQuickBar,
+  SidebarFilterSheet,
+} from "./sidebar-filter-sheet.js";
 import { useWorkspaceHistory } from "./sidebar-history.js";
 import { SidebarWorkspaceRow } from "./sidebar-row.js";
 import { ActionButton, formatUsd, monoFontFamily } from "./ui-primitives.js";
@@ -109,6 +139,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const toast = useToast();
   const mono = monoFontFamily(layout.platform);
   const isCompactOrTouch = layout.compact || layout.platform !== "web";
+  const isDark = isDarkSurface(theme.colors.surface0);
 
   const [actingMemberId, setActingMemberId] = useDefaultMemberId();
   const [prefs, updatePrefs] = useSidebarPreferences();
@@ -119,15 +150,23 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     membersByHost,
     memberTodayByHost,
     memberBudgetByHost,
+    labelColorsByHost,
+    savedViews,
+    mergedPrPrompts,
     allEnabledMembers,
     primaryHostEntry,
     connectedHostCount,
-    localHostIds,
   } = useAggregatedSidebarWorkspaces(30_000, actingMemberId);
 
   const [quickFilter, setQuickFilter] = useState<SidebarQuickFilter>("all");
+  const [facetFilters, setFacetFilters] = useState<SidebarFacetFilters>(
+    EMPTY_SIDEBAR_FACET_FILTERS,
+  );
+  const [activeSavedViewId, setActiveSavedViewId] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [batchMode, setBatchMode] = useState(false);
+  const [batchSelectedKeys, setBatchSelectedKeys] = useState<string[]>([]);
   const [openDropdown, setOpenDropdown] = useState<ActiveToolbarDropdown>(null);
   const [activeRowMenuKey, setActiveRowMenuKey] = useState<string | null>(null);
   const [pendingDropConfirm, setPendingDropConfirm] = useState<PendingDropConfirmation | null>(
@@ -145,6 +184,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const filterTriggerNodeRef = useRef<unknown>(null);
   const viewOptionsTriggerNodeRef = useRef<unknown>(null);
   const toolbarDropdownNodeRef = useRef<unknown>(null);
+  const filterSheetNodeRef = useRef<unknown>(null);
   const openMenuRowNodeRef = useRef<unknown>(null);
 
   const setPerspectiveTriggerNode = useCallback((node: unknown) => {
@@ -157,6 +197,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
   const setViewOptionsTriggerNode = useCallback((node: unknown) => {
     viewOptionsTriggerNodeRef.current = node;
+  }, []);
+
+  const setFilterSheetNode = useCallback((node: unknown) => {
+    filterSheetNodeRef.current = node;
   }, []);
 
   const closeAllMenus = useCallback(() => {
@@ -198,6 +242,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         if (latestMenuStateRef.current.openDropdown !== null) {
           return [
             toolbarDropdownNodeRef.current,
+            filterSheetNodeRef.current,
             perspectiveTriggerNodeRef.current,
             filterTriggerNodeRef.current,
             viewOptionsTriggerNodeRef.current,
@@ -276,6 +321,37 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
   const itemsByKey = useMemo(() => new Map(items.map((item) => [item.key, item])), [items]);
 
+  // Prune batch selection if any selected workspace was archived externally
+  useEffect(() => {
+    setBatchSelectedKeys((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter((k) => itemsByKey.has(k));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [itemsByKey]);
+
+  const batchSelectedSet = useMemo(() => new Set(batchSelectedKeys), [batchSelectedKeys]);
+
+  const handleToggleBatchSelectKey = useCallback((key: string) => {
+    setBatchSelectedKeys((prev) => {
+      if (prev.includes(key)) {
+        return prev.filter((k) => k !== key);
+      }
+      return [...prev, key];
+    });
+  }, []);
+
+  const handleToggleBatchMode = useCallback(() => {
+    closeAllMenus();
+    setBatchMode((prev) => {
+      if (prev) {
+        setBatchSelectedKeys([]);
+        return false;
+      }
+      return true;
+    });
+  }, [closeAllMenus]);
+
   // Double-press Cmd+Shift+Backspace / Ctrl+Shift+Backspace archive state
   const armedArchiveRef = useRef<{ key: string; at: number } | null>(null);
 
@@ -324,7 +400,14 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     try {
       const client = getPaseoClient(currentWs.hostId);
       void client.workspaces.archive(currentWs.id).then(
-        () => toast.show(t("sidebarRow.toastArchived"), { variant: "success" }),
+        (res) => {
+          const check = verifyWorkspaceArchiveResult(res);
+          if (check.ok) {
+            toast.show(t("sidebarRow.toastArchived"), { variant: "success" });
+          } else {
+            toast.error(t("sidebarRow.toastArchiveFailed", { error: check.error }));
+          }
+        },
         (err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
           toast.error(t("sidebarRow.toastArchiveFailed", { error: msg }));
@@ -381,14 +464,18 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       items.filter(
         (item) =>
           matchesSidebarSearch(item, searchQuery) &&
-          matchesQuickFilter(item, quickFilter, actingMemberId),
+          matchesQuickFilter(item, quickFilter, actingMemberId) &&
+          matchesFacetFilters(item, facetFilters),
       ),
-    [actingMemberId, items, quickFilter, searchQuery],
+    [actingMemberId, facetFilters, items, quickFilter, searchQuery],
   );
 
-  const isSearchOrFilterActive = Boolean(searchQuery.trim()) || quickFilter !== "all";
+  const hasFacetSelections = !isEmptyFacetFilters(facetFilters);
+  const activeFacetCount = useMemo(() => countActiveFacetSelections(facetFilters), [facetFilters]);
+  const isSearchOrFilterActive =
+    Boolean(searchQuery.trim()) || quickFilter !== "all" || hasFacetSelections;
   const activeDrag = useActiveWorkspaceDrag();
-  const isOwnerDragMode = Platform.OS === "web" && prefs.groupBy === "owner";
+  const isOwnerDragMode = Platform.OS === "web" && prefs.groupBy === "owner" && !batchMode;
 
   const baseSections = useMemo(
     () =>
@@ -520,6 +607,14 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           return t("sidebarView.groupBot");
         case "external_host":
           return t("sidebarView.groupExternalHost");
+        case "host":
+          return sec.title;
+        case "pr":
+          if (sec.prGroup === "open") return t("sidebarView.prGroupOpen");
+          if (sec.prGroup === "draft") return t("sidebarView.prGroupDraft");
+          if (sec.prGroup === "merged") return t("sidebarView.prGroupMerged");
+          if (sec.prGroup === "closed") return t("sidebarView.prGroupClosed");
+          return t("sidebarView.prGroupNone");
         case "flat":
           return t("sidebarView.groupFlat");
         case "project":
@@ -531,6 +626,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           if (sec.id === "status:needs_input") return t("sidebarView.statusNeedsInput");
           if (sec.id === "status:error") return t("sidebarView.statusError");
           return t("sidebarView.statusIdle");
+        default:
+          return sec.title;
       }
     },
     [t],
@@ -822,7 +919,9 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const groupByOptions: readonly { value: SidebarGroupBy; label: string }[] = useMemo(
     () => [
       { value: "owner", label: t("sidebarView.groupOwner") },
+      { value: "host", label: t("sidebarView.groupHost") },
       { value: "project", label: t("sidebarView.groupProject") },
+      { value: "pr", label: t("sidebarView.groupPr") },
       { value: "status", label: t("sidebarView.groupStatus") },
       { value: "none", label: t("sidebarView.groupNone") },
     ],
@@ -834,6 +933,46 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       { value: "recent", label: t("sidebarView.sortRecent") },
       { value: "name", label: t("sidebarView.sortName") },
       { value: "newest", label: t("sidebarView.sortNewest") },
+    ],
+    [t],
+  );
+
+  const densityOptions: readonly { value: SidebarDensityMode; label: string }[] = useMemo(
+    () => [
+      { value: "compact", label: t("sidebarView.densityCompact") },
+      { value: "standard", label: t("sidebarView.densityStandard") },
+      { value: "custom", label: t("sidebarView.densityCustom") },
+    ],
+    [t],
+  );
+
+  const labelLimitOptions: readonly { value: SidebarLabelLimit; label: string }[] = useMemo(
+    () => [
+      { value: "1", label: "1" },
+      { value: "2", label: "2" },
+      { value: "3", label: "3" },
+      { value: "all", label: t("sidebarView.labelLimitAll") },
+    ],
+    [t],
+  );
+
+  const customFieldToggleOptions: ReadonlyArray<{
+    key: keyof SidebarCustomFields;
+    label: string;
+  }> = useMemo(
+    () => [
+      { key: "showProjectBranch", label: t("settings.customFieldProjectBranch") },
+      { key: "showProgressAndElapsed", label: t("settings.customFieldProgressElapsed") },
+      { key: "showPrConflict", label: t("settings.customFieldPrConflict") },
+      { key: "showLinkedIssues", label: t("settings.customFieldLinkedIssues") },
+      { key: "showPorts", label: t("settings.customFieldPorts") },
+      { key: "showSetupStatus", label: t("settings.customFieldSetupStatus") },
+      { key: "showLabels", label: t("settings.customFieldLabels") },
+      { key: "showModelAndMode", label: t("settings.customFieldModelAndMode") },
+      { key: "showDiffStat", label: t("settings.customFieldDiffStat") },
+      { key: "showBackgroundWork", label: t("settings.customFieldBackgroundWork") },
+      { key: "showNote", label: t("settings.customFieldNote") },
+      { key: "showResultSummary", label: t("settings.customFieldResultSummary") },
     ],
     [t],
   );
@@ -901,11 +1040,15 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     () => computeSecondaryAlertCount(items, searchQuery, actingMemberId),
     [actingMemberId, items, searchQuery],
   );
-  const hasCustomViewOptions = prefs.groupBy !== "owner" || prefs.sortBy !== "recent";
+
+  const hasCustomViewOptions =
+    prefs.groupBy !== "owner" ||
+    prefs.sortBy !== "recent" ||
+    prefs.densityMode !== "standard" ||
+    !prefs.stickyHeaders;
 
   const handleSelectQuickFilter = useCallback(
     (nextFilter: SidebarQuickFilter) => {
-      closeAllMenus();
       if (nextFilter === "mine" && !actingMemberId) {
         pendingMineAfterPickRef.current = true;
         setOpenDropdown("perspective");
@@ -913,9 +1056,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         return;
       }
       pendingMineAfterPickRef.current = false;
+      setActiveSavedViewId(null);
       setQuickFilter((prev) => (prev === nextFilter && nextFilter !== "all" ? "all" : nextFilter));
     },
-    [actingMemberId, closeAllMenus, t, toast],
+    [actingMemberId, t, toast],
   );
 
   const handleSelectPerspective = useCallback(
@@ -928,6 +1072,101 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       }
     },
     [closeAllMenus, setActingMemberId],
+  );
+
+  const handleApplySavedView = useCallback(
+    (view: SavedSidebarView) => {
+      setActiveSavedViewId(view.id);
+      const nextQuery = view.query ?? "";
+      setSearchQuery(nextQuery);
+      if (nextQuery.trim().length > 0) {
+        setSearchOpen(true);
+      }
+      if (view.quickFilter) {
+        if (view.quickFilter === "mine" && !actingMemberId) {
+          setQuickFilter("all");
+        } else {
+          setQuickFilter(view.quickFilter);
+        }
+      } else {
+        setQuickFilter("all");
+      }
+      setFacetFilters({
+        statuses: [...view.facets.statuses],
+        hostIds: [...view.facets.hostIds],
+        projectKeys: [...view.facets.projectKeys],
+        labels: [...view.facets.labels],
+        prStates: [...view.facets.prStates],
+      });
+      if (view.groupBy) {
+        updatePrefs({ groupBy: view.groupBy });
+      }
+      setOpenDropdown(null);
+    },
+    [actingMemberId, updatePrefs],
+  );
+
+  const handleClearSavedView = useCallback(() => {
+    setActiveSavedViewId(null);
+    setQuickFilter("all");
+    setFacetFilters(EMPTY_SIDEBAR_FACET_FILTERS);
+  }, []);
+
+  const handleClearAllFilters = useCallback(() => {
+    setActiveSavedViewId(null);
+    setQuickFilter("all");
+    setFacetFilters(EMPTY_SIDEBAR_FACET_FILTERS);
+    setSearchQuery("");
+    setSearchOpen(false);
+  }, []);
+
+  const handleRemoveSingleFacetChip = useCallback(
+    (dimension: keyof SidebarFacetFilters, rawValue: string) => {
+      setActiveSavedViewId(null);
+      setFacetFilters((prev) => ({
+        ...prev,
+        [dimension]: prev[dimension].filter((val) => val !== rawValue),
+      }));
+    },
+    [],
+  );
+
+  const handleShippedArchivePrompt = useCallback(
+    (candidate: MergedPullRequestPromptCandidate) => {
+      const classification = classifyBatchArchiveCandidate(candidate.item, actingMemberId);
+      if (classification.tier === "forbidden") {
+        toast.show(t("sidebarRow.batchForbiddenRunningHint"), { variant: "warning" });
+        return;
+      }
+      if (classification.tier === "risky_manual") {
+        dismissMergedPrPrompt(candidate.dismissKey);
+        setBatchMode(true);
+        setBatchSelectedKeys([candidate.item.key]);
+        return;
+      }
+      try {
+        const client = getPaseoClient(candidate.item.hostId);
+        void client.workspaces.archive(candidate.item.workspaceId).then(
+          (res) => {
+            const check = verifyWorkspaceArchiveResult(res);
+            if (check.ok) {
+              dismissMergedPrPrompt(candidate.dismissKey);
+              toast.show(t("sidebarRow.toastArchived"), { variant: "success" });
+            } else {
+              toast.error(t("sidebarRow.toastArchiveFailed", { error: check.error }));
+            }
+          },
+          (err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            toast.error(t("sidebarRow.toastArchiveFailed", { error: msg }));
+          },
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        toast.error(t("sidebarRow.toastArchiveFailed", { error: msg }));
+      }
+    },
+    [actingMemberId, t, toast],
   );
 
   const handleToggleSearch = useCallback(() => {
@@ -975,7 +1214,6 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         );
       }
       return section.items.map((wsItem) => {
-        const isLocalHost = localHostIds.has(wsItem.hostId) || connectedHostCount <= 1;
         const isRowMenuOpen = activeRowMenuKey === wsItem.key;
         return (
           <SidebarWorkspaceRow
@@ -985,8 +1223,15 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             isMenuOpen={isRowMenuOpen}
             actingMemberId={actingMemberId}
             hostMembers={membersByHost.get(wsItem.hostId) ?? EMPTY_HOST_MEMBERS}
-            showHostBadge={connectedHostCount > 1 && !isLocalHost}
+            labelColorsForHost={labelColorsByHost.get(wsItem.hostId) ?? null}
+            showHostBadge={connectedHostCount > 1}
             titleLines={prefs.titleLines}
+            densityMode={prefs.densityMode}
+            customFields={prefs.customFields}
+            labelLimit={prefs.labelLimit}
+            batchSelectMode={batchMode}
+            batchSelected={batchSelectedSet.has(wsItem.key)}
+            onToggleBatchSelect={handleToggleBatchSelectKey}
             dragEnabled={isOwnerDragMode && wsItem.teamCollabEnabledOnHost}
             nowMs={nowMs}
             theme={theme}
@@ -1004,15 +1249,21 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       actingMemberId,
       activeRowMenuKey,
       activeWorkspaceKey,
+      batchMode,
+      batchSelectedSet,
       connectedHostCount,
       handleOpenSettings,
       handleOpenWorkspaceItem,
+      handleToggleBatchSelectKey,
       handleToggleRowMenu,
       isOwnerDragMode,
+      labelColorsByHost,
       layout,
-      localHostIds,
       membersByHost,
       nowMs,
+      prefs.customFields,
+      prefs.densityMode,
+      prefs.labelLimit,
       prefs.titleLines,
       setActiveRowNode,
       setOpenMenuRowNode,
@@ -1021,79 +1272,12 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     ],
   );
 
-  const useNativeStickyScroll = prefs.stickyHeaders && Platform.OS !== "web";
-
-  const nativeFlatEntries = useMemo(() => {
-    if (!useNativeStickyScroll) {
-      return [];
+  const emptyStateView = useMemo(() => {
+    if (filteredItems.length > 0 || activeDrag !== null) {
+      return null;
     }
-    const entries: Array<{ key: string; sticky: boolean; node: React.ReactNode }> = [];
-    for (const sec of sections) {
-      const showHeader = prefs.groupBy !== "none";
-      const isCollapsed = showHeader && !isSearchOrFilterActive && collapsedSet.has(sec.id);
-      const hasOpenRowMenu =
-        activeRowMenuKey !== null && sec.items.some((it) => it.key === activeRowMenuKey);
-      if (showHeader) {
-        entries.push({
-          key: `hdr:${sec.id}`,
-          sticky: true,
-          node: (
-            <View style={{ backgroundColor: theme.colors.surface0 }}>
-              <SectionHeaderBar
-                section={sec}
-                displayTitle={resolveSectionTitle(sec)}
-                expanded={!isCollapsed}
-                canCollapse={!isSearchOrFilterActive}
-                stickyWeb={false}
-                isCompactOrTouch={isCompactOrTouch}
-                mono={mono}
-                theme={theme}
-                onToggle={() => {
-                  closeAllMenus();
-                  toggleCollapsedGroup(sec.id);
-                }}
-                onOpenUsage={() => handleOpenUsageForMember(sec)}
-              />
-            </View>
-          ),
-        });
-      }
-      if (!isCollapsed) {
-        entries.push({
-          key: `body:${sec.id}`,
-          sticky: false,
-          node: (
-            <View style={[styles.sectionRowsStack, { zIndex: hasOpenRowMenu ? 200 : 1 }]}>
-              {renderSectionRows(sec)}
-            </View>
-          ),
-        });
-      }
-    }
-    return entries;
-  }, [
-    activeRowMenuKey,
-    closeAllMenus,
-    collapsedSet,
-    handleOpenUsageForMember,
-    isCompactOrTouch,
-    isSearchOrFilterActive,
-    mono,
-    prefs.groupBy,
-    renderSectionRows,
-    resolveSectionTitle,
-    sections,
-    theme,
-    useNativeStickyScroll,
-  ]);
-
-  const nativeStickyIndices = useMemo(
-    () => nativeFlatEntries.flatMap((entry, idx) => (entry.sticky ? [idx] : [])),
-    [nativeFlatEntries],
-  );
-
-  const emptyStateView =
-    filteredItems.length === 0 && activeDrag === null ? (
+    const showReset = items.length > 0 && isSearchOrFilterActive;
+    return (
       <View
         style={[
           styles.emptyStateCard,
@@ -1104,16 +1288,12 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         ]}
       >
         <Text style={[styles.emptyStateTitle, { color: theme.colors.foreground }]}>
-          {items.length > 0 && isSearchOrFilterActive
-            ? t("sidebarView.emptyFilteredTitle")
-            : t("sidebarView.emptyAllTitle")}
+          {showReset ? t("sidebarView.emptyFilteredTitle") : t("sidebarView.emptyAllTitle")}
         </Text>
         <Text style={[styles.emptyStateHint, { color: theme.colors.foregroundMuted }]}>
-          {items.length > 0 && isSearchOrFilterActive
-            ? t("sidebarView.emptyFilteredHint")
-            : t("sidebarView.emptyAllHint")}
+          {showReset ? t("sidebarView.emptyFilteredHint") : t("sidebarView.emptyAllHint")}
         </Text>
-        {items.length > 0 && isSearchOrFilterActive ? (
+        {showReset ? (
           <View style={styles.emptyStateActionRow}>
             <ActionButton
               label={t("sidebarView.resetFiltersAction")}
@@ -1121,16 +1301,134 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               compactSize
               theme={theme}
               compactLayout={layout.compact}
-              onPress={() => {
-                setQuickFilter("all");
-                setSearchQuery("");
-                setSearchOpen(false);
-              }}
+              onPress={handleClearAllFilters}
             />
           </View>
         ) : null}
       </View>
-    ) : null;
+    );
+  }, [
+    activeDrag,
+    filteredItems.length,
+    handleClearAllFilters,
+    isSearchOrFilterActive,
+    items.length,
+    layout.compact,
+    t,
+    theme,
+  ]);
+
+  const scrollEntries = useMemo(() => {
+    const entries: Array<{
+      key: string;
+      sticky: boolean;
+      zIndex: number;
+      node: React.ReactNode;
+    }> = [];
+
+    if (sections.length === 0 && emptyStateView) {
+      entries.push({
+        key: "empty-state",
+        sticky: false,
+        zIndex: 1,
+        node: emptyStateView,
+      });
+      return entries;
+    }
+
+    for (let idx = 0; idx < sections.length; idx += 1) {
+      const sec = sections[idx]!;
+      const showHeader = prefs.groupBy !== "none";
+      const isCollapsed = showHeader && !isSearchOrFilterActive && collapsedSet.has(sec.id);
+      const hasOpenRowMenu =
+        activeRowMenuKey !== null && sec.items.some((it) => it.key === activeRowMenuKey);
+      const dropEnabled =
+        isOwnerDragMode &&
+        (sec.kind === "mine" ||
+          sec.kind === "member" ||
+          sec.kind === "bot" ||
+          sec.kind === "unclaimed");
+
+      if (showHeader) {
+        entries.push({
+          key: `hdr:${sec.id}`,
+          sticky: true,
+          zIndex: 30,
+          node: (
+            <OwnerDropTargetSlot
+              section={sec}
+              dropEnabled={dropEnabled}
+              theme={theme}
+              onDropWorkspace={handleDropWorkspaceOnSection}
+            >
+              <SectionHeaderBar
+                section={sec}
+                displayTitle={resolveSectionTitle(sec)}
+                expanded={!isCollapsed}
+                canCollapse={!isSearchOrFilterActive}
+                isCompactOrTouch={isCompactOrTouch}
+                isDark={isDark}
+                mono={mono}
+                theme={theme}
+                onToggle={() => {
+                  closeAllMenus();
+                  toggleCollapsedGroup(sec.id);
+                }}
+                onOpenUsage={() => handleOpenUsageForMember(sec)}
+              />
+            </OwnerDropTargetSlot>
+          ),
+        });
+      }
+
+      if (!isCollapsed) {
+        entries.push({
+          key: `body:${sec.id}`,
+          sticky: false,
+          zIndex: hasOpenRowMenu ? 200 : Math.min(25, sections.length - idx + 1),
+          node: (
+            <OwnerDropTargetSlot
+              section={sec}
+              dropEnabled={dropEnabled}
+              isBody
+              theme={theme}
+              onDropWorkspace={handleDropWorkspaceOnSection}
+            >
+              <View style={styles.sectionRowsStack}>{renderSectionRows(sec)}</View>
+            </OwnerDropTargetSlot>
+          ),
+        });
+      }
+    }
+
+    return entries;
+  }, [
+    activeRowMenuKey,
+    closeAllMenus,
+    collapsedSet,
+    emptyStateView,
+    handleDropWorkspaceOnSection,
+    handleOpenUsageForMember,
+    isCompactOrTouch,
+    isDark,
+    isOwnerDragMode,
+    isSearchOrFilterActive,
+    mono,
+    prefs.groupBy,
+    renderSectionRows,
+    resolveSectionTitle,
+    sections,
+    theme,
+  ]);
+
+  const scrollHeaderIndices = useMemo(
+    () => scrollEntries.flatMap((entry, index) => (entry.sticky ? [index] : [])),
+    [scrollEntries],
+  );
+
+  const topMergedPrompt = mergedPrPrompts[0] ?? null;
+  const filterIndicatorCount = activeFacetCount > 0 ? activeFacetCount : secondaryAlertCount;
+  const filterHasWarnDot = activeFacetCount === 0 && secondaryAlertCount > 0;
 
   return (
     <View style={styles.root}>
@@ -1142,7 +1440,15 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         />
       ) : null}
 
-      {/* Compact 2-Row Top Toolbar Chrome */}
+      {Platform.OS !== "web" && activeRowMenuKey !== null && openDropdown === null ? (
+        <Pressable
+          accessible={false}
+          onPress={closeAllMenus}
+          style={styles.nativeRowMenuDismissBackdrop}
+        />
+      ) : null}
+
+      {/* Compact Top Toolbar Chrome */}
       <View
         style={[
           styles.topChrome,
@@ -1246,7 +1552,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           </View>
         </View>
 
-        {/* Row 2: Single-Line Quick Filter Bar + Search / View Options / Collapse Controls */}
+        {/* Row 2: Single-Line Quick Filter Bar + Search / Batch / View Options / Collapse Controls */}
         <View style={styles.filterToolbarRow}>
           <View style={styles.filterPrimaryGroup}>
             {activeSecondaryFilter ? (
@@ -1387,9 +1693,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
                 <FilterMenuTrigger
                   buttonRef={setFilterTriggerNode}
-                  active={openDropdown === "filter"}
+                  active={openDropdown === "filter" || hasFacetSelections}
                   expanded={openDropdown === "filter"}
-                  alertCount={secondaryAlertCount}
+                  alertCount={filterIndicatorCount}
+                  warnTone={filterHasWarnDot}
                   label={
                     secondaryAlertCount > 0
                       ? t("sidebarView.moreFiltersWithAlerts", { count: secondaryAlertCount })
@@ -1412,6 +1719,15 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               isCompactOrTouch={isCompactOrTouch}
               theme={theme}
               onPress={handleToggleSearch}
+            />
+            <ToolbarIconButton
+              icon="ListChecks"
+              label={t("sidebarView.batchModeToggle")}
+              active={batchMode}
+              badgeDot={batchMode && batchSelectedKeys.length > 0}
+              isCompactOrTouch={isCompactOrTouch}
+              theme={theme}
+              onPress={handleToggleBatchMode}
             />
             <ToolbarIconButton
               buttonRef={setViewOptionsTriggerNode}
@@ -1442,6 +1758,19 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           </View>
         </View>
 
+        {/* Saved Views & Active Facet Chips Strip (delegated to sidebar-filter-sheet) */}
+        <SavedViewsQuickBar
+          savedViews={savedViews}
+          activeSavedViewId={activeSavedViewId}
+          facetFilters={facetFilters}
+          isCompactOrTouch={isCompactOrTouch}
+          mono={mono}
+          theme={theme}
+          onSelectSavedView={handleApplySavedView}
+          onClearSavedView={handleClearSavedView}
+          onRemoveFacetChip={handleRemoveSingleFacetChip}
+        />
+
         {/* Collapsible Instant Search Input */}
         {searchOpen || Boolean(searchQuery) ? (
           <View
@@ -1457,8 +1786,11 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             <Icon name="Search" size={13} color={theme.colors.foregroundMuted} />
             <TextInput
               value={searchQuery}
-              onChangeText={setSearchQuery}
-              placeholder={t("sidebarView.searchPlaceholder")}
+              onChangeText={(next) => {
+                setActiveSavedViewId(null);
+                setSearchQuery(next);
+              }}
+              placeholder={t("sidebarView.searchPlaceholderExtended")}
               placeholderTextColor={theme.colors.foregroundMuted}
               autoFocus={searchOpen}
               onKeyPress={handleSearchKeyPress}
@@ -1479,7 +1811,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                 accessibilityRole="button"
                 accessibilityLabel={t("sidebarView.searchClear")}
                 hitSlop={6}
-                onPress={() => setSearchQuery("")}
+                onPress={() => {
+                  setActiveSavedViewId(null);
+                  setSearchQuery("");
+                }}
                 style={({ pressed }) => [styles.searchClearBtn, pressed && styles.pressedDim]}
               >
                 <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
@@ -1488,8 +1823,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           </View>
         ) : null}
 
-        {/* Floating Dropdown Popovers for Perspective / Filter / View Options */}
-        {openDropdown !== null ? (
+        {/* Floating Dropdown Popovers for Perspective / View Options */}
+        {openDropdown === "perspective" || openDropdown === "viewOptions" ? (
           <View
             ref={(node) => {
               toolbarDropdownNodeRef.current = node;
@@ -1548,41 +1883,11 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               </>
             ) : null}
 
-            {openDropdown === "filter"
-              ? filterCapsules.map((cap) => {
-                  const selected = quickFilter === cap.id;
-                  const highlightWarn = Boolean(cap.warnWhenNonZero) && cap.count > 0 && !selected;
-                  let iconColor = theme.colors.foregroundMuted;
-                  let trailingColor = theme.colors.foregroundMuted;
-                  if (selected) {
-                    iconColor = theme.colors.accent;
-                    trailingColor = theme.colors.accent;
-                  } else if (highlightWarn) {
-                    iconColor = theme.colors.statusWarning;
-                    trailingColor = theme.colors.statusWarning;
-                  }
-                  return (
-                    <DropdownChoiceItem
-                      key={cap.id}
-                      icon={selected ? "Check" : cap.icon}
-                      iconColor={iconColor}
-                      label={cap.label}
-                      labelColor={highlightWarn ? theme.colors.statusWarning : undefined}
-                      monoLabel={cap.mono}
-                      trailingText={String(cap.count)}
-                      trailingColor={trailingColor}
-                      mono={mono}
-                      selected={selected}
-                      isCompactOrTouch={isCompactOrTouch}
-                      theme={theme}
-                      onPress={() => handleSelectQuickFilter(cap.id)}
-                    />
-                  );
-                })
-              : null}
-
             {openDropdown === "viewOptions" ? (
-              <>
+              <ScrollView
+                keyboardShouldPersistTaps="handled"
+                style={{ maxHeight: isCompactOrTouch ? 360 : 320 }}
+              >
                 <Text
                   numberOfLines={1}
                   style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
@@ -1603,6 +1908,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                     }}
                   />
                 ))}
+
                 <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
                 <Text
                   numberOfLines={1}
@@ -1624,13 +1930,165 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                     }}
                   />
                 ))}
-              </>
+
+                <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("sidebarView.densityLabel")}
+                </Text>
+                {densityOptions.map((opt) => (
+                  <DropdownChoiceItem
+                    key={opt.value}
+                    icon={prefs.densityMode === opt.value ? "Check" : undefined}
+                    label={opt.label}
+                    selected={prefs.densityMode === opt.value}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() => updatePrefs({ densityMode: opt.value })}
+                  />
+                ))}
+
+                {prefs.densityMode !== "compact" ? (
+                  <>
+                    <View
+                      style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+                    >
+                      {t("sidebarView.labelLimitHeading")}
+                    </Text>
+                    {labelLimitOptions.map((opt) => (
+                      <DropdownChoiceItem
+                        key={opt.value}
+                        icon={prefs.labelLimit === opt.value ? "Check" : undefined}
+                        label={opt.label}
+                        selected={prefs.labelLimit === opt.value}
+                        isCompactOrTouch={isCompactOrTouch}
+                        theme={theme}
+                        onPress={() => updatePrefs({ labelLimit: opt.value })}
+                      />
+                    ))}
+                  </>
+                ) : null}
+
+                {prefs.densityMode === "custom" ? (
+                  <>
+                    <View
+                      style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+                    >
+                      {t("sidebarView.customFieldsHeading")}
+                    </Text>
+                    {customFieldToggleOptions.map((field) => {
+                      const enabled = prefs.customFields[field.key];
+                      return (
+                        <DropdownChoiceItem
+                          key={field.key}
+                          icon={enabled ? "Check" : undefined}
+                          label={field.label}
+                          selected={enabled}
+                          isCompactOrTouch={isCompactOrTouch}
+                          theme={theme}
+                          onPress={() =>
+                            updatePrefs((prev) => ({
+                              customFields: {
+                                ...prev.customFields,
+                                [field.key]: !prev.customFields[field.key],
+                              },
+                            }))
+                          }
+                        />
+                      );
+                    })}
+                  </>
+                ) : null}
+
+                <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+                <DropdownChoiceItem
+                  icon={prefs.stickyHeaders ? "Check" : undefined}
+                  label={t("sidebarView.stickyHeadersToggle")}
+                  selected={prefs.stickyHeaders}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => updatePrefs((prev) => ({ stickyHeaders: !prev.stickyHeaders }))}
+                />
+              </ScrollView>
             ) : null}
           </View>
         ) : null}
       </View>
 
-      {/* Drag & Drop Teammate Running Confirmation Banner */}
+      {/* Multi-Dimensional Filter & Saved Views Sheet (strictly OUTSIDE ScrollView) */}
+      {openDropdown === "filter" ? (
+        <SidebarFilterSheet
+          items={items}
+          searchQuery={searchQuery}
+          actingMemberId={actingMemberId}
+          quickFilter={quickFilter}
+          quickFilterCounts={filterCounts}
+          facetFilters={facetFilters}
+          groupBy={prefs.groupBy}
+          savedViews={savedViews}
+          activeSavedViewId={activeSavedViewId}
+          labelColorsByHost={labelColorsByHost}
+          compactLayout={layout.compact}
+          isCompactOrTouch={isCompactOrTouch}
+          mono={mono}
+          theme={theme}
+          sheetRef={setFilterSheetNode}
+          onSelectQuickFilter={handleSelectQuickFilter}
+          onChangeFacetFilters={setFacetFilters}
+          onApplySavedView={handleApplySavedView}
+          onSelectSavedViewId={setActiveSavedViewId}
+          onClearAll={handleClearAllFilters}
+          onClose={closeAllMenus}
+        />
+      ) : null}
+
+      {/* Authoritative Merged PR Shipped Banner (strictly OUTSIDE ScrollView) */}
+      {topMergedPrompt && !batchMode ? (
+        <ShippedMergeBanner
+          candidate={topMergedPrompt}
+          extraCount={mergedPrPrompts.length - 1}
+          isDark={isDark}
+          compactLayout={layout.compact}
+          mono={mono}
+          theme={theme}
+          onOpen={() => {
+            dismissMergedPrPrompt(topMergedPrompt.dismissKey);
+            handleOpenWorkspaceItem(topMergedPrompt.item);
+          }}
+          onArchive={() => handleShippedArchivePrompt(topMergedPrompt)}
+          onDismiss={() => dismissMergedPrPrompt(topMergedPrompt.dismissKey)}
+        />
+      ) : null}
+
+      {/* Guarded Batch Archive Bar (strictly OUTSIDE ScrollView) */}
+      {batchMode ? (
+        <BatchArchiveBar
+          items={filteredItems}
+          itemsByKey={itemsByKey}
+          selectedKeys={batchSelectedSet}
+          actingMemberId={actingMemberId}
+          compactLayout={layout.compact}
+          mono={mono}
+          theme={theme}
+          onChangeSelectedKeys={setBatchSelectedKeys}
+          onExitBatchMode={() => {
+            setBatchMode(false);
+            setBatchSelectedKeys([]);
+          }}
+        />
+      ) : null}
+
+      {/* Drag & Drop Teammate Running Confirmation Banner (strictly OUTSIDE ScrollView) */}
       {pendingDropConfirm ? (
         <View
           style={[
@@ -1677,7 +2135,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         </View>
       ) : null}
 
-      {/* Main Grouped Workspace Scroll List */}
+      {/* Main Grouped Workspace Scroll List (strictly 1-to-1 flat View children) */}
       <ScrollView
         ref={(node) => {
           scrollListRef.current = node as unknown as ScrollableNode | null;
@@ -1698,62 +2156,31 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         onLayout={checkActiveVisibility}
         onContentSizeChange={checkActiveVisibility}
         keyboardShouldPersistTaps="handled"
-        stickyHeaderIndices={useNativeStickyScroll ? nativeStickyIndices : undefined}
+        stickyHeaderIndices={
+          prefs.stickyHeaders && scrollHeaderIndices.length > 0 ? scrollHeaderIndices : undefined
+        }
         style={styles.listScroll}
         contentContainerStyle={styles.listScrollContent}
       >
-        {Platform.OS !== "web" && activeRowMenuKey !== null ? (
-          <Pressable
-            accessible={false}
-            onPress={closeAllMenus}
-            style={styles.nativeRowMenuDismissBackdrop}
-          />
-        ) : null}
-
-        {useNativeStickyScroll
-          ? nativeFlatEntries.map((entry) => (
-              <React.Fragment key={entry.key}>{entry.node}</React.Fragment>
-            ))
-          : sections.map((sec, idx) => {
-              const showHeader = prefs.groupBy !== "none";
-              const isCollapsed = showHeader && !isSearchOrFilterActive && collapsedSet.has(sec.id);
-              const hasOpenRowMenu =
-                activeRowMenuKey !== null && sec.items.some((it) => it.key === activeRowMenuKey);
-              return (
-                <WebDropSectionBlock
-                  key={sec.id}
-                  section={sec}
-                  displayTitle={resolveSectionTitle(sec)}
-                  showHeader={showHeader}
-                  expanded={!isCollapsed}
-                  canCollapse={!isSearchOrFilterActive}
-                  stickyWeb={prefs.stickyHeaders && Platform.OS === "web"}
-                  dropEnabled={
-                    isOwnerDragMode &&
-                    (sec.kind === "mine" ||
-                      sec.kind === "member" ||
-                      sec.kind === "bot" ||
-                      sec.kind === "unclaimed")
-                  }
-                  elevatedZIndex={hasOpenRowMenu ? 200 : Math.min(40, sections.length - idx + 1)}
-                  isCompactOrTouch={isCompactOrTouch}
-                  mono={mono}
-                  theme={theme}
-                  onToggle={() => {
-                    closeAllMenus();
-                    toggleCollapsedGroup(sec.id);
-                  }}
-                  onOpenUsage={() => handleOpenUsageForMember(sec)}
-                  onDropWorkspace={handleDropWorkspaceOnSection}
-                >
-                  {!isCollapsed ? (
-                    <View style={styles.sectionRowsStack}>{renderSectionRows(sec)}</View>
-                  ) : null}
-                </WebDropSectionBlock>
-              );
-            })}
-
-        {emptyStateView}
+        {scrollEntries.map((entry) => (
+          <View
+            key={entry.key}
+            style={
+              entry.sticky
+                ? [
+                    styles.stickyHeaderSlot,
+                    {
+                      zIndex: entry.zIndex,
+                      backgroundColor: theme.colors.surface0,
+                      borderBottomColor: prefs.stickyHeaders ? theme.colors.border : "transparent",
+                    },
+                  ]
+                : [styles.sectionBodySlot, { zIndex: entry.zIndex }]
+            }
+          >
+            {entry.node}
+          </View>
+        ))}
       </ScrollView>
 
       {/* Floating Locate Active Workspace Button */}
@@ -1771,36 +2198,110 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   );
 });
 
-const WebDropSectionBlock = memo(function WebDropSectionBlock({
-  section,
-  displayTitle,
-  showHeader,
-  expanded,
-  canCollapse,
-  stickyWeb,
-  dropEnabled,
-  elevatedZIndex,
-  isCompactOrTouch,
+const ShippedMergeBanner = memo(function ShippedMergeBanner({
+  candidate,
+  extraCount,
+  isDark,
+  compactLayout,
   mono,
   theme,
-  onToggle,
-  onOpenUsage,
+  onOpen,
+  onArchive,
+  onDismiss,
+}: {
+  candidate: MergedPullRequestPromptCandidate;
+  extraCount: number;
+  isDark: boolean;
+  compactLayout: boolean;
+  mono: string;
+  theme: PluginTheme;
+  onOpen(): void;
+  onArchive(): void;
+  onDismiss(): void;
+}) {
+  const { t } = useTranslation(messages);
+  const mergedColor = resolveMergedStatusColor(isDark);
+  const cr = candidate.changeRequest;
+  const sigil = cr.forgeKind === "gitlab" ? "!" : "#";
+  let prDisplayId = cr.forgeKind === "gitlab" ? "MR" : "PR";
+  if (cr.number !== null) {
+    prDisplayId = `${sigil}${cr.number}`;
+  }
+
+  return (
+    <View
+      style={[
+        styles.shippedBanner,
+        {
+          backgroundColor: theme.colors.surface1,
+          borderColor: mergedColor,
+        },
+      ]}
+    >
+      <View style={styles.shippedBannerTop}>
+        <Icon name="GitMerge" size={13} color={mergedColor} />
+        <Text
+          numberOfLines={1}
+          style={[styles.shippedBannerText, { color: theme.colors.foreground }]}
+        >
+          {t("sidebarView.shippedBannerTitle", {
+            pr: prDisplayId,
+            title: candidate.item.title,
+          })}
+        </Text>
+        {extraCount > 0 ? (
+          <Text
+            numberOfLines={1}
+            style={[styles.shippedMoreBadge, { color: mergedColor, fontFamily: mono }]}
+          >
+            {t("sidebarView.shippedBannerMore", { count: extraCount })}
+          </Text>
+        ) : null}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("sidebarView.shippedDismissAction")}
+          hitSlop={6}
+          onPress={onDismiss}
+          style={({ pressed }) => [styles.shippedDismissBtn, pressed && styles.pressedDim]}
+        >
+          <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+        </Pressable>
+      </View>
+
+      <View style={styles.shippedBannerActions}>
+        <ActionButton
+          label={t("sidebarView.shippedOpenAction")}
+          variant="ghost"
+          compactSize
+          theme={theme}
+          compactLayout={compactLayout}
+          onPress={onOpen}
+        />
+        <ActionButton
+          label={t("sidebarView.shippedArchiveAction")}
+          variant="secondary"
+          compactSize
+          theme={theme}
+          compactLayout={compactLayout}
+          onPress={onArchive}
+        />
+      </View>
+    </View>
+  );
+});
+
+const OwnerDropTargetSlot = memo(function OwnerDropTargetSlot({
+  section,
+  dropEnabled,
+  isBody = false,
+  theme,
   onDropWorkspace,
   children,
 }: {
   section: SidebarGroupSection;
-  displayTitle: string;
-  showHeader: boolean;
-  expanded: boolean;
-  canCollapse: boolean;
-  stickyWeb: boolean;
   dropEnabled: boolean;
-  elevatedZIndex: number;
-  isCompactOrTouch: boolean;
-  mono: string;
+  isBody?: boolean;
   theme: PluginTheme;
-  onToggle(): void;
-  onOpenUsage(): void;
   onDropWorkspace(payload: SidebarWorkspaceDragPayload, section: SidebarGroupSection): void;
   children: React.ReactNode;
 }) {
@@ -1822,7 +2323,7 @@ const WebDropSectionBlock = memo(function WebDropSectionBlock({
 
   const { dropRef, isDropHovered } = useWebOwnerDropTarget({
     enabled: dropEnabled,
-    groupId: section.id,
+    groupId: isBody ? `${section.id}:body` : `${section.id}:hdr`,
     canAccept: canAcceptDrop,
     onDrop: handleDrop,
   });
@@ -1831,28 +2332,13 @@ const WebDropSectionBlock = memo(function WebDropSectionBlock({
     <View
       ref={dropRef}
       style={[
-        styles.sectionWrapper,
+        isBody ? styles.dropBodyInner : styles.dropHeaderInner,
         {
-          zIndex: elevatedZIndex,
           borderColor: isDropHovered ? theme.colors.accent : "transparent",
           backgroundColor: isDropHovered ? theme.colors.surface1 : "transparent",
         },
       ]}
     >
-      {showHeader ? (
-        <SectionHeaderBar
-          section={section}
-          displayTitle={displayTitle}
-          expanded={expanded}
-          canCollapse={canCollapse}
-          stickyWeb={stickyWeb}
-          isCompactOrTouch={isCompactOrTouch}
-          mono={mono}
-          theme={theme}
-          onToggle={onToggle}
-          onOpenUsage={onOpenUsage}
-        />
-      ) : null}
       {children}
     </View>
   );
@@ -1863,8 +2349,8 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
   displayTitle,
   expanded,
   canCollapse,
-  stickyWeb,
   isCompactOrTouch,
+  isDark,
   mono,
   theme,
   onToggle,
@@ -1874,8 +2360,8 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
   displayTitle: string;
   expanded: boolean;
   canCollapse: boolean;
-  stickyWeb: boolean;
   isCompactOrTouch: boolean;
+  isDark: boolean;
   mono: string;
   theme: PluginTheme;
   onToggle(): void;
@@ -1934,22 +2420,29 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
     leadingColor = theme.colors.accent;
   } else if (section.kind === "external_host") {
     leadingIcon = "Server";
+  } else if (section.kind === "host") {
+    leadingIcon = "Server";
+    leadingColor = resolveHostIdentityColor(section.hostId ?? section.title, isDark);
+  } else if (section.kind === "pr") {
+    leadingIcon = "GitPullRequest";
+    if (section.prGroup === "open") {
+      leadingColor = theme.colors.statusSuccess;
+    } else if (section.prGroup === "merged") {
+      leadingColor = resolveMergedStatusColor(isDark);
+    } else if (section.prGroup === "closed") {
+      leadingColor = theme.colors.statusDanger;
+    }
+  }
+
+  let titleColor = theme.colors.foregroundMuted;
+  if (section.kind === "unclaimed") {
+    titleColor = theme.colors.statusWarning;
+  } else if (section.kind === "host") {
+    titleColor = resolveHostIdentityColor(section.hostId ?? section.title, isDark);
   }
 
   return (
-    <View
-      style={[
-        styles.sectionHeaderOuter,
-        stickyWeb
-          ? ({
-              position: "sticky",
-              top: 0,
-              zIndex: 8,
-              backgroundColor: theme.colors.surface0,
-            } as object)
-          : null,
-      ]}
-    >
+    <View style={styles.sectionHeaderOuter}>
       {/* Sibling #1: Collapse / Expand Toggle */}
       <Pressable
         accessibilityRole="button"
@@ -1974,10 +2467,7 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
           style={[
             styles.sectionHeaderTitle,
             {
-              color:
-                section.kind === "unclaimed"
-                  ? theme.colors.statusWarning
-                  : theme.colors.foregroundMuted,
+              color: titleColor,
             },
           ]}
         >
@@ -2113,6 +2603,7 @@ const FilterMenuTrigger = memo(function FilterMenuTrigger({
   active,
   expanded,
   alertCount,
+  warnTone,
   label,
   isCompactOrTouch,
   mono,
@@ -2123,6 +2614,7 @@ const FilterMenuTrigger = memo(function FilterMenuTrigger({
   active: boolean;
   expanded: boolean;
   alertCount: number;
+  warnTone: boolean;
   label: string;
   isCompactOrTouch: boolean;
   mono: string;
@@ -2131,11 +2623,16 @@ const FilterMenuTrigger = memo(function FilterMenuTrigger({
 }) {
   const [hovered, setHovered] = useState(false);
   const size = isCompactOrTouch ? 32 : 26;
-  const hasAlerts = alertCount > 0;
+  const hasCount = alertCount > 0;
+
+  let accentColor = theme.colors.accent;
+  if (warnTone) {
+    accentColor = theme.colors.statusWarning;
+  }
 
   let iconColor = theme.colors.foregroundMuted;
-  if (hasAlerts) {
-    iconColor = theme.colors.statusWarning;
+  if (hasCount) {
+    iconColor = accentColor;
   } else if (hovered || active) {
     iconColor = theme.colors.foreground;
   }
@@ -2154,22 +2651,19 @@ const FilterMenuTrigger = memo(function FilterMenuTrigger({
         {
           minWidth: size,
           height: size,
-          paddingHorizontal: hasAlerts ? 6 : 0,
+          paddingHorizontal: hasCount ? 6 : 0,
           backgroundColor: hovered || active ? theme.colors.surface2 : "transparent",
-          borderColor: hasAlerts ? theme.colors.statusWarning : "transparent",
-          borderWidth: hasAlerts ? 1 : 0,
+          borderColor: hasCount ? accentColor : "transparent",
+          borderWidth: hasCount ? 1 : 0,
         },
         pressed && styles.pressedDim,
       ]}
     >
       <Icon name="ListFilter" size={14} color={iconColor} />
-      {hasAlerts ? (
+      {hasCount ? (
         <Text
           numberOfLines={1}
-          style={[
-            styles.filterSegmentCount,
-            { color: theme.colors.statusWarning, fontFamily: mono },
-          ]}
+          style={[styles.filterSegmentCount, { color: accentColor, fontFamily: mono }]}
         >
           {alertCount}
         </Text>
@@ -2379,7 +2873,7 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     left: 0,
-    zIndex: 45,
+    zIndex: 44,
   },
   nativeRowMenuDismissBackdrop: {
     position: "absolute",
@@ -2387,7 +2881,7 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     left: 0,
-    zIndex: 50,
+    zIndex: 5,
   },
   topChrome: {
     paddingHorizontal: 8,
@@ -2478,6 +2972,7 @@ const styles = StyleSheet.create({
   },
   filterSegmentCount: {
     fontSize: 11,
+    fontWeight: "400",
     fontVariant: ["tabular-nums"],
     flexShrink: 0,
   },
@@ -2545,8 +3040,8 @@ const styles = StyleSheet.create({
     position: "absolute",
     top: "100%",
     marginTop: 4,
-    minWidth: 184,
-    maxWidth: 252,
+    minWidth: 196,
+    maxWidth: 268,
     padding: 4,
     borderRadius: 8,
     borderWidth: 1,
@@ -2572,7 +3067,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 8,
     paddingHorizontal: 8,
-    paddingVertical: 5,
+    paddingVertical: 6,
     borderRadius: 6,
   },
   dropdownIconSlot: {
@@ -2586,17 +3081,55 @@ const styles = StyleSheet.create({
   },
   dropdownTrailingCount: {
     fontSize: 11,
+    fontWeight: "400",
     fontVariant: ["tabular-nums"],
     marginLeft: 8,
   },
   dropdownDivider: {
     height: StyleSheet.hairlineWidth,
-    marginVertical: 2,
+    marginVertical: 4,
+  },
+  shippedBanner: {
+    marginHorizontal: 8,
+    marginTop: 4,
+    padding: 8,
+    borderRadius: 8,
+    borderWidth: 1,
+    gap: 6,
+    zIndex: 41,
+  },
+  shippedBannerTop: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  shippedBannerText: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  shippedMoreBadge: {
+    fontSize: 11,
+    fontWeight: "400",
+    fontVariant: ["tabular-nums"],
+  },
+  shippedDismissBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  shippedBannerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: 6,
   },
   dropConfirmBanner: {
     marginHorizontal: 8,
     marginTop: 8,
-    padding: 10,
+    padding: 8,
     borderRadius: 8,
     borderWidth: 1,
     gap: 8,
@@ -2620,6 +3153,7 @@ const styles = StyleSheet.create({
   },
   listScroll: {
     flex: 1,
+    zIndex: 10,
   },
   listScrollContent: {
     position: "relative",
@@ -2627,8 +3161,17 @@ const styles = StyleSheet.create({
     paddingTop: 4,
     paddingBottom: 56,
   },
-  sectionWrapper: {
+  stickyHeaderSlot: {
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  sectionBodySlot: {
     marginBottom: 8,
+  },
+  dropHeaderInner: {
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  dropBodyInner: {
     borderRadius: 8,
     borderWidth: 1,
   },

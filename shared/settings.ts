@@ -2,6 +2,8 @@ import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const TEAM_COLLAB_OWNER_META_KEY = "team-collab.owner" as const;
+export const TEAM_COLLAB_NOTE_META_KEY = "team-collab.note" as const;
+export const MAX_WORKSPACE_NOTE_CODE_POINTS = 280 as const;
 export const SYSTEM_BOT_MEMBER_ID = "system-bot" as const;
 export const SYSTEM_BOT_DEFAULT_NAME = "System Bot" as const;
 export const SYSTEM_BOT_DEFAULT_EMAIL = "system-bot@paseo.local" as const;
@@ -114,3 +116,106 @@ export function parseWorkspaceOwnerMetadata(raw: unknown): WorkspaceOwnerMetadat
   const parsed = WorkspaceOwnerMetadataSchema.safeParse(candidate);
   return parsed.success ? parsed.data : null;
 }
+
+export function sanitizeWorkspaceNoteInput(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const normalized = raw.replace(/\r\n?/g, "\n").trim();
+  if (!normalized) {
+    return null;
+  }
+  const codePoints = Array.from(normalized);
+  if (codePoints.length <= MAX_WORKSPACE_NOTE_CODE_POINTS) {
+    return normalized;
+  }
+  const truncated = codePoints.slice(0, MAX_WORKSPACE_NOTE_CODE_POINTS).join("").trimEnd();
+  return truncated.length > 0 ? truncated : null;
+}
+
+export function parseWorkspaceNoteMetadata(raw: unknown): string | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const candidate = (raw as Record<string, unknown>)[TEAM_COLLAB_NOTE_META_KEY];
+  if (typeof candidate !== "string") {
+    return null;
+  }
+  return sanitizeWorkspaceNoteInput(candidate);
+}
+
+export const SidebarGroupBySchema = z.enum(["owner", "host", "project", "pr", "status", "none"]);
+export const SidebarSortBySchema = z.enum(["recent", "name", "newest"]);
+export const SidebarTitleLinesSchema = z.union([z.literal(1), z.literal(2), z.literal(3)]);
+export const SidebarDensityModeSchema = z.enum(["compact", "standard", "custom"]);
+export type SidebarDensityMode = z.infer<typeof SidebarDensityModeSchema>;
+
+export const SidebarLabelLimitSchema = z.enum(["1", "2", "3", "all"]);
+export type SidebarLabelLimit = z.infer<typeof SidebarLabelLimitSchema>;
+
+export const SidebarCustomFieldsSchema = z.object({
+  showProjectBranch: z.boolean().default(true),
+  showProgressAndElapsed: z.boolean().default(true),
+  showPrConflict: z.boolean().default(true),
+  showLinkedIssues: z.boolean().default(true),
+  showPorts: z.boolean().default(true),
+  showSetupStatus: z.boolean().default(true),
+  showLabels: z.boolean().default(true),
+  showModelAndMode: z.boolean().default(false),
+  showDiffStat: z.boolean().default(false),
+  showBackgroundWork: z.boolean().default(false),
+  showNote: z.boolean().default(false),
+  showResultSummary: z.boolean().default(false),
+});
+export type SidebarCustomFields = z.infer<typeof SidebarCustomFieldsSchema>;
+
+export const DEFAULT_SIDEBAR_CUSTOM_FIELDS: Readonly<SidebarCustomFields> = Object.freeze({
+  showProjectBranch: true,
+  showProgressAndElapsed: true,
+  showPrConflict: true,
+  showLinkedIssues: true,
+  showPorts: true,
+  showSetupStatus: true,
+  showLabels: true,
+  showModelAndMode: false,
+  showDiffStat: false,
+  showBackgroundWork: false,
+  showNote: false,
+  showResultSummary: false,
+});
+
+export const SidebarDevicePreferencesSchema = z.object({
+  groupBy: SidebarGroupBySchema.default("owner"),
+  sortBy: SidebarSortBySchema.default("recent"),
+  titleLines: SidebarTitleLinesSchema.default(1),
+  pinnedKeys: z.array(z.string()).default([]),
+  collapsedGroups: z.array(z.string()).default([]),
+  stickyHeaders: z.boolean().default(true),
+  useBracketHistoryShortcuts: z.boolean().default(false),
+  densityMode: SidebarDensityModeSchema.default("standard"),
+  customFields: SidebarCustomFieldsSchema.default({ ...DEFAULT_SIDEBAR_CUSTOM_FIELDS }),
+  labelLimit: SidebarLabelLimitSchema.default("2"),
+});
+export type SidebarDevicePreferences = z.infer<typeof SidebarDevicePreferencesSchema>;
+
+export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferences> = Object.freeze(
+  {
+    groupBy: "owner",
+    sortBy: "recent",
+    titleLines: 1,
+    pinnedKeys: [],
+    collapsedGroups: [],
+    stickyHeaders: true,
+    useBracketHistoryShortcuts: false,
+    densityMode: "standard",
+    customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
+    labelLimit: "2",
+  },
+);
+
+export const sidebarDevicePreferencesSettings = defineSettings({
+  id: "sidebar-device-prefs",
+  scope: "device",
+  version: 1,
+  schema: SidebarDevicePreferencesSchema,
+});

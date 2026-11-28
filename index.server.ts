@@ -4,6 +4,8 @@ import { AttributionGuard } from "./server/attribution-guard.js";
 import { CacheWarmthInspector } from "./server/cache-warmth.js";
 import { GitConfigurator } from "./server/git-configurator.js";
 import { discoverHostSshKeys, type HostDiscoveryOptions } from "./server/host-discovery.js";
+import { LabelColorsReader } from "./server/label-colors.js";
+import { SavedViewsStore } from "./server/saved-views-store.js";
 import { SecretStore } from "./server/secret-store.js";
 import { TriageMonitor } from "./server/triage-monitor.js";
 import { UsageLedger } from "./server/usage-ledger.js";
@@ -17,6 +19,7 @@ import {
   teamCollabNotificationFilterSetRpc,
   teamCollabRosterStatusRpc,
   teamCollabSettings,
+  teamCollabSidebarSavedViewsSetRpc,
   teamCollabSidebarSnapshotRpc,
   teamCollabSyncHostAccountsRpc,
   teamCollabTriageMarkReadRpc,
@@ -119,6 +122,7 @@ export async function listAllWorkspaces<TEntry extends { id?: unknown }>(
 
 export interface ContributeTeamCollabOptions {
   dataDir?: string;
+  paseoHome?: string;
   hostDiscovery?: HostDiscoveryOptions;
   claudeProjectsDirs?: readonly string[];
 }
@@ -170,6 +174,13 @@ export default function contribute(
   const secretStore = new SecretStore({
     dataDir: options?.dataDir,
     hostDiscovery: options?.hostDiscovery,
+  });
+  const labelColorsReader = new LabelColorsReader({
+    paseoHome: options?.paseoHome,
+    dataDir: secretStore.dataDir,
+  });
+  const savedViewsStore = new SavedViewsStore({
+    dataDir: secretStore.dataDir,
   });
   const gitConfigurator = new GitConfigurator({
     secretStore,
@@ -335,7 +346,11 @@ export default function contribute(
     const isUnfiltered = requestedWorkspaceIds === undefined;
 
     if (isUnfiltered && snapshotCache && snapshotCache.expiresAt > Date.now()) {
-      return snapshotCache.value;
+      return {
+        ...snapshotCache.value,
+        labelColors: labelColorsReader.read(),
+        savedViews: savedViewsStore.list(),
+      };
     }
 
     const genAtStart = snapshotGeneration;
@@ -382,8 +397,10 @@ export default function contribute(
     );
     const budgetStatuses = triageMonitor.computeBudgetStatuses();
     const handoffs = await triageMonitor.buildWorkspaceHandoffBriefs(activeWorkspaces);
+    const labelColors = labelColorsReader.read();
+    const savedViews = savedViewsStore.list();
 
-    const snapshot: TeamCollabSidebarSnapshotOutput = {
+    const baseSnapshot: TeamCollabSidebarSnapshotOutput = {
       hostId: effectiveHostId,
       members,
       policies,
@@ -397,11 +414,21 @@ export default function contribute(
     if (isUnfiltered && genAtStart === snapshotGeneration) {
       snapshotCache = {
         expiresAt: Date.now() + SIDEBAR_SNAPSHOT_CACHE_TTL_MS,
-        value: snapshot,
+        value: baseSnapshot,
       };
     }
 
-    return snapshot;
+    return {
+      ...baseSnapshot,
+      labelColors,
+      savedViews,
+    };
+  });
+
+  // 4b-ii. Saved Sidebar Views Persistence RPC
+  server.handle(teamCollabSidebarSavedViewsSetRpc, async (input) => {
+    const savedViews = savedViewsStore.save(input.views);
+    return { savedViews };
   });
 
   // 4c. Real-Time Triage Snapshot RPC

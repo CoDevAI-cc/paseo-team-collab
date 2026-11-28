@@ -789,6 +789,23 @@ export class TriageMonitor {
       : allAgents;
 
     const activeChildCounts = this.computeActiveChildCounts(allAgents);
+    const activeChildrenByParent = new Map<string, RawAgentRecord[]>();
+    for (const candidate of allAgents) {
+      const pId = resolveParentAgentId(candidate);
+      if (!pId) continue;
+      const isActiveChild =
+        candidate.status === "running" ||
+        candidate.status === "initializing" ||
+        (Array.isArray(candidate.pendingPermissions) && candidate.pendingPermissions.length > 0);
+      if (isActiveChild) {
+        let list = activeChildrenByParent.get(pId);
+        if (!list) {
+          list = [];
+          activeChildrenByParent.set(pId, list);
+        }
+        list.push(candidate);
+      }
+    }
     const receipts = this.usageLedger.getReadReceiptsForReader(readerKey);
     let nextEarliestSnoozeMs: number | null = null;
     for (const r of receipts.values()) {
@@ -850,6 +867,31 @@ export class TriageMonitor {
       const isSnoozed = snoozeUntilMs !== null && snoozeUntilMs > nowMs;
 
       const activeTurnId = ag.activeTurn?.turnId ?? ag.activeTurn?.id ?? null;
+      let activeTurnStartedAt =
+        typeof ag.activeTurn?.startedAt === "string" && ag.activeTurn.startedAt.trim().length > 0
+          ? ag.activeTurn.startedAt
+          : null;
+      let resolvedTodoProgress: TodoProgress | null =
+        status === "running" || status === "initializing"
+          ? (liveCache?.todoProgress ?? null)
+          : null;
+      if (status === "idle" && activeChildCount > 0) {
+        const activeChildren = activeChildrenByParent.get(ag.id) ?? [];
+        for (const child of activeChildren) {
+          if (!activeTurnStartedAt && typeof child.activeTurn?.startedAt === "string") {
+            const trimmed = child.activeTurn.startedAt.trim();
+            if (trimmed) {
+              activeTurnStartedAt = trimmed;
+            }
+          }
+          if (!resolvedTodoProgress && child.status === "running") {
+            const childTodo = this.liveInspectionByAgent.get(child.id)?.todoProgress ?? null;
+            if (childTodo) {
+              resolvedTodoProgress = childTodo;
+            }
+          }
+        }
+      }
       const rawLiveIssue = status === "running" ? (liveCache?.liveIssue ?? null) : null;
       const issueFingerprint = rawLiveIssue
         ? `${activeTurnId ?? "live"}:${rawLiveIssue.key}`
@@ -992,7 +1034,7 @@ export class TriageMonitor {
         liveIssue: effectiveLiveIssue
           ? { ...effectiveLiveIssue, key: issueFingerprint ?? effectiveLiveIssue.key }
           : null,
-        todoProgress: status === "running" ? (liveCache?.todoProgress ?? null) : null,
+        todoProgress: resolvedTodoProgress,
         pendingPermissions,
         promptPreview: latestTurn?.promptPreview ?? null,
         resultSummary: latestTurn?.resultSummary ?? null,
@@ -1005,6 +1047,7 @@ export class TriageMonitor {
         lastUserMessageAt: ag.lastUserMessageAt ?? null,
         latestTurnId: latestTurn?.turnId ?? null,
         activeTurnId,
+        activeTurnStartedAt,
         isRead,
         isSnoozed,
         snoozeUntil: isSnoozed ? (receipt?.snoozeUntil ?? null) : null,

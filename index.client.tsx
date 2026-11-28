@@ -7,6 +7,7 @@ import {
   parseWorkspaceOwnerMetadata,
   SYSTEM_BOT_MEMBER_ID,
   teamCollabNotificationFilterSetRpc,
+  teamCollabSidebarSavedViewsSetRpc,
   teamCollabSidebarSnapshotRpc,
   teamCollabTriageMarkReadRpc,
   teamCollabTriageSnapshotRpc,
@@ -15,9 +16,15 @@ import {
   teamCollabWorkspaceAssignRpc,
 } from "./shared/contracts.js";
 import { placeTeamCollabSidebar, registerTeamCollabHost } from "./client/host-registry.js";
-import { messages, TEAM_SETTINGS_SCREEN_ID, TEAM_USAGE_SCREEN_ID } from "./client/messages.js";
+import {
+  messages,
+  TEAM_LINKS_SCREEN_ID,
+  TEAM_SETTINGS_SCREEN_ID,
+  TEAM_USAGE_SCREEN_ID,
+} from "./client/messages.js";
 import { NewWorkspaceOwnerItem } from "./client/new-workspace-owner.js";
 import { WorkspaceOwnerPopover } from "./client/owner-popover.js";
+import { PrLinksScreen } from "./client/pr-links-screen.js";
 import { setOptimisticCrossHostOwner } from "./client/remote-workspaces.js";
 import { TeamCollabSettingsScreen } from "./client/settings-screen.js";
 import { TeamCollabSidebar } from "./client/sidebar-view.js";
@@ -127,6 +134,7 @@ export default function contribute(client: PluginClientContext) {
         ...input,
       }),
     setNotificationFilter: (filter) => client.rpc(teamCollabNotificationFilterSetRpc, filter),
+    saveSavedViews: (views) => client.rpc(teamCollabSidebarSavedViewsSetRpc, { views: [...views] }),
     openUsageScreen: openUsageScreenWithParams,
     openSettingsScreen,
   });
@@ -183,13 +191,20 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
-  // 3. Team Usage & Audit Ledger Screen + Sidebar Footer Entry
+  // 3. Team Usage & Audit Ledger Screen + PR/Issue Links Screen + Sidebar Footer Entry
   if (typeof client.addScreen === "function") {
     cleanups.push(
       client.addScreen({
         id: TEAM_USAGE_SCREEN_ID,
         title: messages.message("screen.usageTitle"),
         Component: (props) => <TeamUsageScreen {...props} onOpenSettings={openSettingsScreen} />,
+      }),
+    );
+    cleanups.push(
+      client.addScreen({
+        id: TEAM_LINKS_SCREEN_ID,
+        title: messages.message("screen.linksTitle"),
+        Component: (props) => <PrLinksScreen {...props} />,
       }),
     );
   }
@@ -227,6 +242,18 @@ export default function contribute(client: PluginClientContext) {
         keywords: ["team", "usage", "tokens", "ledger", "commits", "audit"],
         onSelect({ openScreen }) {
           openScreen({ screenId: TEAM_USAGE_SCREEN_ID });
+        },
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "team-collab-find-links",
+        title: messages.message("command.findLinks"),
+        icon: "GitPullRequest",
+        context: "global",
+        keywords: ["pr", "mr", "issue", "pull", "merge", "port", "link", "workspace"],
+        onSelect({ openScreen }) {
+          openScreen({ screenId: TEAM_LINKS_SCREEN_ID });
         },
       }),
     );

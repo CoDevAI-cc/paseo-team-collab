@@ -614,12 +614,14 @@ export class UsageLedger {
   }
 
   recordTurnEnd(input: RecordTurnEndInput): void {
-    const finishedDate =
-      input.finishedAt instanceof Date
-        ? input.finishedAt
-        : typeof input.finishedAt === "string"
-          ? new Date(input.finishedAt)
-          : new Date();
+    let finishedDate: Date;
+    if (input.finishedAt instanceof Date) {
+      finishedDate = input.finishedAt;
+    } else if (typeof input.finishedAt === "string") {
+      finishedDate = new Date(input.finishedAt);
+    } else {
+      finishedDate = new Date();
+    }
     const finishedMs = Number.isNaN(finishedDate.getTime()) ? Date.now() : finishedDate.getTime();
     const timestampIso = new Date(finishedMs).toISOString();
     const dateStr = formatLocalDate(finishedMs);

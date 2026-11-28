@@ -614,12 +614,12 @@ export function extractTurnArtifacts(
         toolName.includes("patch")
       ) {
         editCount += 1;
-        const rawPath =
-          typeof detail?.filePath === "string"
-            ? detail.filePath
-            : typeof detail?.path === "string"
-              ? detail.path
-              : null;
+        let rawPath: string | null = null;
+        if (typeof detail?.filePath === "string") {
+          rawPath = detail.filePath;
+        } else if (typeof detail?.path === "string") {
+          rawPath = detail.path;
+        }
         if (rawPath && rawPath.trim()) {
           changedFileSet.add(toRelativeDisplayPath(rawPath, workspaceCwd));
         }

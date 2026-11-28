@@ -5,13 +5,20 @@ import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   acquireRemoteStoreConsumer,
+  aggregateWorkspaceAgents,
+  buildSidebarWorkspaceItem,
   buildTriageSummaryByWorkspaceKey,
   configureRemoteWorkspacesForTests,
   deriveFallbackGuardState,
+  dismissMergedPrPrompt,
   getRemoteWorkspacesDebugSnapshotForTests,
+  reconcileModuleMergedPrPrompts,
   reconcileWorkspaceTriageSummary,
   releaseRemoteStoreConsumer,
   resetRemoteWorkspacesForTests,
+  resolveEffectiveWorkspaceNote,
+  saveCrossHostSavedViews,
+  saveCrossHostWorkspaceNote,
   syncWatchedHostIds,
   WORKSPACE_LIST_PAGE_LIMIT,
   type RemoteWorkspaceHostClient,
@@ -19,13 +26,19 @@ import {
   type RemoteWorkspaceSubscribedListPage,
   type RemoteWorkspaceSubscriptionObserver,
 } from "../client/remote-workspaces.js";
+import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
 import { makeWorkspaceKey } from "../shared/sidebar-model.js";
 import {
   dismissActiveFloatingDetailCard,
   showFloatingDetailCard,
   type FloatingDetailCardColors,
 } from "../client/web.js";
-import { DEFAULT_TEAM_COLLAB_SETTINGS, type TeamCollabPolicies } from "../shared/contracts.js";
+import {
+  DEFAULT_TEAM_COLLAB_SETTINGS,
+  type SavedSidebarView,
+  type SidebarFacetFilters,
+  type TeamCollabPolicies,
+} from "../shared/contracts.js";
 
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const clientDir = path.join(pluginRoot, "client");
@@ -728,25 +741,28 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
     handle1.close();
   });
 
-  it("verifies zero nested ternaries across client/*.{ts,tsx}, zero nested Pressables, and compact single-row filter strip", () => {
-    const files = readdirSync(clientDir)
-      .filter((f) => f.endsWith(".ts") || f.endsWith(".tsx"))
-      .sort();
+  it("verifies zero nested ternaries across shared, server, and client modules, zero nested Pressables, sticky header zIndex, and pure useMemo", () => {
+    for (const subDir of ["shared", "server", "client"] as const) {
+      const targetDir = path.join(pluginRoot, subDir);
+      const files = readdirSync(targetDir)
+        .filter((f) => f.endsWith(".ts") || f.endsWith(".tsx"))
+        .sort();
+      expect(files.length).toBeGreaterThan(0);
 
-    expect(files.length).toBeGreaterThan(0);
-
-    for (const file of files) {
-      const fullPath = path.join(clientDir, file);
-      const source = readFileSync(fullPath, "utf8");
-      const nestedLines = findNestedTernaryLines(source, fullPath);
-      expect(
-        nestedLines,
-        `${file} contains nested ternary at lines: ${nestedLines.join(", ")}`,
-      ).toEqual([]);
+      for (const file of files) {
+        const fullPath = path.join(targetDir, file);
+        const source = readFileSync(fullPath, "utf8");
+        const nestedLines = findNestedTernaryLines(source, fullPath);
+        expect(
+          nestedLines,
+          `${subDir}/${file} contains nested ternary at lines: ${nestedLines.join(", ")}`,
+        ).toEqual([]);
+      }
     }
 
     const rowSource = readFileSync(path.join(clientDir, "sidebar-row.tsx"), "utf8");
     const viewSource = readFileSync(path.join(clientDir, "sidebar-view.tsx"), "utf8");
+    const remoteSource = readFileSync(path.join(clientDir, "remote-workspaces.ts"), "utf8");
     expect(findMaxNestedPressableDepth(rowSource)).toBeLessThanOrEqual(1);
     expect(findMaxNestedPressableDepth(viewSource)).toBeLessThanOrEqual(1);
     expect(viewSource).not.toContain("RNScrollView");
@@ -754,6 +770,16 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
     expect(viewSource).toMatch(
       /filterPrimaryGroup:\s*\{[^}]*minWidth:\s*0[^}]*overflow:\s*"hidden"/,
     );
+    // Regression [MEDIUM #3]: sticky header wrapper View must carry zIndex: entry.zIndex so scrolling section bodies never paint above sticky headers
+    expect(viewSource).toMatch(/styles\.stickyHeaderSlot,\s*\{\s*zIndex:\s*entry\.zIndex,/);
+    // Regression [MEDIUM #4]: useAggregatedSidebarWorkspaces useMemo blocks must stay pure (no persistSavedViewsCache or reconcileModuleMergedPrPrompts inside useMemo)
+    const hookStart = remoteSource.indexOf("export function useAggregatedSidebarWorkspaces");
+    expect(hookStart).toBeGreaterThan(0);
+    const hookBody = remoteSource.slice(hookStart);
+    for (const memoMatch of hookBody.matchAll(/useMemo\(\(\)\s*=>\s*\{([\s\S]*?)\},\s*\[/g)) {
+      expect(memoMatch[1]).not.toContain("persistSavedViewsCache(");
+      expect(memoMatch[1]).not.toContain("reconcileModuleMergedPrPrompts(");
+    }
   });
 
   it("merges top-level federatedTriage.cacheWarmth for idle/read workspaces without overriding higher-priority badges", () => {
@@ -1315,5 +1341,479 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
         runningAgentCount: 0,
       }),
     ).toBeNull();
+  });
+
+  it("populates gitStateKnown, changeRequest, linkedIssues, servicePorts, diffStat, backgroundWorkCount, and currentModeId on SidebarWorkspaceItem", () => {
+    const agentInfo = aggregateWorkspaceAgents([
+      {
+        id: "ag_main",
+        parentAgentId: null,
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        thinkingOptionId: null,
+        status: "idle",
+        attentionReason: null,
+        lastActivityAt: "2026-11-28T10:00:00.000Z",
+        updatedAt: "2026-11-28T10:00:00.000Z",
+        createdAt: "2026-11-28T09:00:00.000Z",
+        owner: null,
+        backgroundWorkCount: 2,
+        currentModeId: "plan",
+      },
+      {
+        id: "ag_sub",
+        parentAgentId: "ag_main",
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        thinkingOptionId: null,
+        status: "idle",
+        attentionReason: null,
+        lastActivityAt: "2026-11-28T10:01:00.000Z",
+        updatedAt: "2026-11-28T10:01:00.000Z",
+        createdAt: "2026-11-28T09:30:00.000Z",
+        owner: null,
+        backgroundWorkCount: 1,
+        currentModeId: "code",
+      },
+    ]);
+
+    expect(agentInfo.backgroundWorkCount).toBe(3);
+    expect(agentInfo.currentModeId).toBe("plan");
+
+    // Unhydrated workspace (gitRuntime: null) -> gitStateKnown: false, diffStat fallback from projected
+    const unhydratedItem = buildSidebarWorkspaceItem({
+      hostId: "srv_m4",
+      workspaceId: "ws_unhydrated",
+      hostName: "m4",
+      teamCollabEnabledOnHost: true,
+      projected: {
+        id: "ws_unhydrated",
+        hostId: "srv_m4",
+        title: "Fix #128 auth flow",
+        defaultName: "fix-128",
+        projectId: "proj_1",
+        projectName: "Paseo",
+        projectKind: "git",
+        branch: "fix/issue-128-auth",
+        directory: "/repo/.wt/fix-128",
+        kind: "worktree",
+        indicator: "done",
+        labels: ["WT"],
+        createdAt: "2026-11-28T09:00:00.000Z",
+        lastPromptAt: "2026-11-28T10:00:00.000Z",
+        statusEnteredAt: "2026-11-28T09:56:00.000Z",
+        diffStat: { additions: 14, deletions: 3 },
+      },
+      liveRemote: null,
+      agentInfo,
+      usage: {
+        workspaceId: "ws_unhydrated",
+        turns: 2,
+        inputTokens: 1000,
+        cachedInputTokens: 200,
+        outputTokens: 300,
+        totalCostUsd: 0.12,
+        todayCostUsd: 0.12,
+        commitCount: 1,
+        lastTurnAt: "2026-11-28T10:00:00.000Z",
+        lastPrUrl: "http://gitea.local:3000/acme/paseo/pulls/45",
+      },
+      hostPolicies: null,
+      baseGuard: null,
+      baseTriage: null,
+      wsHandoff: null,
+      wsBudget: null,
+      pinned: false,
+    });
+
+    expect(unhydratedItem.gitStateKnown).toBe(false);
+    expect(unhydratedItem.diffStat).toEqual({ additions: 14, deletions: 3 });
+    expect(unhydratedItem.backgroundWorkCount).toBe(3);
+    expect(unhydratedItem.currentModeId).toBe("plan");
+    expect(unhydratedItem.changeRequest).toMatchObject({
+      forgeKind: "gitea",
+      number: 45,
+      state: "unknown",
+      isAuthoritative: false,
+    });
+    expect(unhydratedItem.linkedIssues).toEqual([
+      {
+        kind: "issue",
+        number: 128,
+        label: "#128",
+        url: "http://gitea.local:3000/acme/paseo/issues/128",
+      },
+    ]);
+
+    // Hydrated liveRemote with authoritative PR + active service port + exited build script
+    const hydratedItem = buildSidebarWorkspaceItem({
+      hostId: "srv_m4",
+      workspaceId: "ws_hydrated",
+      hostName: "m4",
+      teamCollabEnabledOnHost: true,
+      projected: null,
+      liveRemote: makeWorkspaceEntry("ws_hydrated", {
+        title: "Fix #128 auth flow",
+        diffStat: { additions: 42, deletions: 9 },
+        setupStatus: "failed",
+        statusEnteredAt: "2026-11-28T10:00:00.000Z",
+        forge: "gitea",
+        forgeWeb: { host: "http://gitea.local:3000", referenceRepository: "acme/paseo" },
+        gitRuntime: {
+          currentBranch: "fix/issue-128-auth",
+          remoteUrl: "http://gitea.local:3000/acme/paseo.git",
+          isDirty: false,
+          aheadBehind: { ahead: 0, behind: 0 },
+        },
+        githubRuntime: {
+          pullRequest: {
+            number: 45,
+            url: "http://gitea.local:3000/acme/paseo/pulls/45",
+            title: "Fix auth",
+            state: "OPEN",
+            baseRefName: "main",
+            headRefName: "fix/issue-128-auth",
+            isMerged: false,
+            mergeable: "CONFLICTING",
+            checksStatus: "failure",
+          },
+        },
+        scripts: [
+          {
+            scriptName: "web",
+            type: "service",
+            hostname: "localhost",
+            port: 3000,
+            localProxyUrl: "http://localhost:3000",
+            proxyUrl: null,
+            lifecycle: "running",
+            health: "healthy",
+            exitCode: null,
+            terminalId: "term_1",
+          },
+          {
+            scriptName: "build",
+            type: "script",
+            hostname: "localhost",
+            port: 4000,
+            proxyUrl: null,
+            lifecycle: "stopped",
+            health: null,
+            exitCode: 0,
+            terminalId: "term_2",
+          },
+        ],
+      }),
+      agentInfo,
+      usage: null,
+      hostPolicies: null,
+      baseGuard: null,
+      baseTriage: null,
+      wsHandoff: null,
+      wsBudget: null,
+      pinned: false,
+    });
+
+    expect(hydratedItem.gitStateKnown).toBe(true);
+    expect(hydratedItem.diffStat).toEqual({ additions: 42, deletions: 9 });
+    expect(hydratedItem.setupStatus).toBe("failed");
+    expect(hydratedItem.changeRequest).toMatchObject({
+      forgeKind: "gitea",
+      number: 45,
+      state: "open",
+      checksStatus: "failure",
+      hasConflict: true,
+      isAuthoritative: true,
+    });
+    expect(hydratedItem.servicePorts).toEqual([
+      {
+        scriptName: "web",
+        port: 3000,
+        proxyUrl: "http://localhost:3000",
+        status: "healthy",
+      },
+    ]);
+  });
+
+  it("applies optimistic workspace note updates and rolls back cleanly on setMetadata failure", async () => {
+    let shouldFailMetadata = false;
+    const savedMetadataPatches: Array<Record<string, string | null>> = [];
+
+    configureRemoteWorkspacesForTests({
+      connect: () => ({
+        workspaces: {
+          list: (async () => ({
+            entries: [],
+            pageInfo: { hasMore: false, nextCursor: null },
+            subscription: {
+              subscribe: () => () => {},
+              release: async () => {},
+            },
+          })) as RemoteWorkspaceHostClient["workspaces"]["list"],
+          ref: () => ({
+            setMetadata: async (patch) => {
+              if (shouldFailMetadata) {
+                throw new Error("Host daemon does not support entityMetadata");
+              }
+              savedMetadataPatches.push(patch);
+            },
+          }),
+        },
+        providers: {
+          snapshot: async () => ({ entries: [] }),
+          subscribe: () => () => {},
+        },
+      }),
+    });
+
+    const authMetadata = { "team-collab.note": "Initial authoritative note" };
+    expect(resolveEffectiveWorkspaceNote("srv_m4", "ws_note", authMetadata)).toBe(
+      "Initial authoritative note",
+    );
+
+    // 1. Successful note save
+    const saved = await saveCrossHostWorkspaceNote("srv_m4", "ws_note", "  Waiting on auth API  ");
+    expect(saved).toBe("Waiting on auth API");
+    expect(savedMetadataPatches).toEqual([{ "team-collab.note": "Waiting on auth API" }]);
+    expect(resolveEffectiveWorkspaceNote("srv_m4", "ws_note", authMetadata)).toBe(
+      "Waiting on auth API",
+    );
+
+    // 2. Rejected setMetadata rolls back optimistic note to previous confirmed state and rethrows
+    shouldFailMetadata = true;
+    await expect(
+      saveCrossHostWorkspaceNote("srv_m4", "ws_note", "Will fail on old daemon"),
+    ).rejects.toThrow("Host daemon does not support entityMetadata");
+
+    expect(resolveEffectiveWorkspaceNote("srv_m4", "ws_note", authMetadata)).toBe(
+      "Waiting on auth API",
+    );
+
+    // 3. Rejected setMetadata with no prior optimistic note reverts to authoritative metadata
+    shouldFailMetadata = true;
+    await expect(
+      saveCrossHostWorkspaceNote("srv_m4", "ws_fresh", "Rejected first write"),
+    ).rejects.toThrow("Host daemon does not support entityMetadata");
+    expect(resolveEffectiveWorkspaceNote("srv_m4", "ws_fresh", authMetadata)).toBe(
+      "Initial authoritative note",
+    );
+  });
+
+  it("maintains module-level authoritative PR merge baseline, suppresses dismissed prompts, and prunes archived workspaces", async () => {
+    resetTeamCollabHostRegistry();
+    const makePrItem = (id: string, state: "open" | "merged", isAuthoritative = true) =>
+      buildSidebarWorkspaceItem({
+        hostId: "srv_m4",
+        workspaceId: id,
+        hostName: "m4",
+        teamCollabEnabledOnHost: true,
+        projected: null,
+        liveRemote: isAuthoritative
+          ? makeWorkspaceEntry(id, {
+              githubRuntime: {
+                pullRequest: {
+                  number: id === "ws_hist" ? 10 : 88,
+                  url: `https://github.com/acme/paseo/pull/${id === "ws_hist" ? 10 : 88}`,
+                  title: `PR for ${id}`,
+                  state: state.toUpperCase(),
+                  baseRefName: "main",
+                  headRefName: `feat/${id}`,
+                  isMerged: state === "merged",
+                },
+              },
+            })
+          : null,
+        agentInfo: null,
+        usage: !isAuthoritative
+          ? {
+              workspaceId: id,
+              turns: 1,
+              inputTokens: 10,
+              cachedInputTokens: 0,
+              outputTokens: 10,
+              totalCostUsd: 0.01,
+              todayCostUsd: 0.01,
+              commitCount: 0,
+              lastTurnAt: null,
+              lastPrUrl: `https://github.com/acme/paseo/pull/${id === "ws_hist" ? 10 : 88}`,
+            }
+          : null,
+        hostPolicies: null,
+        baseGuard: null,
+        baseTriage: null,
+        wsHandoff: null,
+        wsBudget: null,
+        pinned: false,
+      });
+
+    // Initial baseline: ws_hist already merged, ws_active open -> 0 prompts
+    expect(
+      reconcileModuleMergedPrPrompts([
+        makePrItem("ws_hist", "merged"),
+        makePrItem("ws_active", "open"),
+      ]),
+    ).toEqual([]);
+
+    // Temporary disconnect / non-authoritative fallback -> preserves baseline, 0 prompts
+    expect(reconcileModuleMergedPrPrompts([makePrItem("ws_active", "open", false)])).toEqual([]);
+
+    // ws_active transitions open -> merged -> 1 prompt!
+    const promptsAfterMerge = reconcileModuleMergedPrPrompts([
+      makePrItem("ws_hist", "merged"),
+      makePrItem("ws_active", "merged"),
+    ]);
+    expect(promptsAfterMerge).toHaveLength(1);
+    expect(promptsAfterMerge[0].item.workspaceId).toBe("ws_active");
+
+    // Re-evaluating with same merged state (e.g. closing & reopening mobile drawer) keeps single prompt without duplicating
+    const promptsAfterReopen = reconcileModuleMergedPrPrompts([
+      makePrItem("ws_hist", "merged"),
+      makePrItem("ws_active", "merged"),
+    ]);
+    expect(promptsAfterReopen).toHaveLength(1);
+
+    // Archiving / removing ws_active from items automatically prunes its prompt!
+    expect(reconcileModuleMergedPrPrompts([makePrItem("ws_hist", "merged")])).toEqual([]);
+
+    // If dismissed explicitly, never re-prompts
+    reconcileModuleMergedPrPrompts([makePrItem("ws_second", "open")]);
+    const secondMerged = reconcileModuleMergedPrPrompts([makePrItem("ws_second", "merged")]);
+    expect(secondMerged).toHaveLength(1);
+    dismissMergedPrPrompt(secondMerged[0].dismissKey);
+    expect(reconcileModuleMergedPrPrompts([makePrItem("ws_second", "merged")])).toEqual([]);
+
+    // Verify cross-host savedViews broadcast & soft-delete tombstone generation
+    const savedPayloadsByHost = new Map<string, unknown>();
+    const regA = registerTeamCollabHost({
+      hostId: "srv_a",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "srv_a",
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+        savedViews: [
+          {
+            id: "v1",
+            name: "View One",
+            query: "",
+            facets: { statuses: [], hostIds: [], projectKeys: [], labels: [], prStates: [] },
+            updatedAt: "2026-11-28T10:00:00.000Z",
+          },
+        ],
+      }),
+      saveSavedViews: async (views) => {
+        savedPayloadsByHost.set("srv_a", views);
+        return { savedViews: [...views] };
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+    await regA.entry.fetchSnapshot();
+
+    // Deleting v1 by passing [] generates a soft-delete tombstone and broadcasts to srv_a
+    const visibleAfterDelete = await saveCrossHostSavedViews([]);
+    expect(visibleAfterDelete).toEqual([]);
+    const sentToA = savedPayloadsByHost.get("srv_a") as Array<{ id: string; deletedAt?: string }>;
+    expect(sentToA).toHaveLength(1);
+    expect(sentToA[0].id).toBe("v1");
+    expect(Boolean(sentToA[0].deletedAt)).toBe(true);
+
+    regA.dispose();
+    resetTeamCollabHostRegistry();
+    resetRemoteWorkspacesForTests();
+
+    // Regression [HIGH #2]: deleting "z-temp" when 45 active + 10 older tombstones exist
+    // must keep "z-temp"'s new tombstone in the 50-item payload so server LWW does not resurrect "z-temp"!
+    const emptyFacets: SidebarFacetFilters = {
+      statuses: [],
+      hostIds: [],
+      projectKeys: [],
+      labels: [],
+      prStates: [],
+    };
+    const active45: SavedSidebarView[] = Array.from({ length: 45 }, (_, idx) => ({
+      id: `a_${String(idx).padStart(2, "0")}`,
+      name: `Active ${idx}`,
+      query: "",
+      facets: emptyFacets,
+      updatedAt: "2026-11-28T09:00:00.000Z",
+    }));
+    const oldTombs10: SavedSidebarView[] = Array.from({ length: 10 }, (_, idx) => ({
+      id: `b_tomb_${String(idx).padStart(2, "0")}`,
+      name: `Old Tomb ${idx}`,
+      query: "",
+      facets: emptyFacets,
+      updatedAt: new Date(Date.parse("2026-11-20T00:00:00.000Z") + idx * 1000).toISOString(),
+      deletedAt: new Date(Date.parse("2026-11-20T00:00:00.000Z") + idx * 1000).toISOString(),
+    }));
+    const activeZTemp: SavedSidebarView = {
+      id: "z-temp",
+      name: "Z Temp",
+      query: "",
+      facets: emptyFacets,
+      updatedAt: "2026-11-28T10:00:00.000Z",
+    };
+
+    let hostPersistedViews: SavedSidebarView[] = [...active45, ...oldTombs10, activeZTemp];
+    const regMany = registerTeamCollabHost({
+      hostId: "srv_many",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "srv_many",
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+        savedViews: hostPersistedViews,
+      }),
+      saveSavedViews: async (incoming) => {
+        // Simulate server LWW merge against hostPersistedViews (where "z-temp" was previously active)
+        const byId = new Map(hostPersistedViews.map((v) => [v.id, v]));
+        for (const inc of incoming) {
+          const prev = byId.get(inc.id);
+          if (!prev || Date.parse(inc.updatedAt) >= Date.parse(prev.updatedAt)) {
+            byId.set(inc.id, inc);
+          }
+        }
+        hostPersistedViews = Array.from(byId.values());
+        return { savedViews: hostPersistedViews };
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+    await regMany.entry.fetchSnapshot();
+
+    // User deletes "z-temp", passing only the 45 remaining active views
+    const visibleAfterZTempDelete = await saveCrossHostSavedViews(active45);
+    expect(visibleAfterZTempDelete.some((v) => v.id === "z-temp")).toBe(false);
+    expect(visibleAfterZTempDelete).toHaveLength(45);
+    expect(hostPersistedViews.some((v) => v.id === "z-temp" && Boolean(v.deletedAt))).toBe(true);
+
+    regMany.dispose();
+    resetTeamCollabHostRegistry();
   });
 });

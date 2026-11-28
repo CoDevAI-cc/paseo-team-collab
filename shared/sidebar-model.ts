@@ -6,14 +6,21 @@ import {
   type LiveIssueKind,
   type MemberTodayBrief,
   type TeamMemberProfile,
+  type TodoProgress,
   type TurnStopKind,
   type WorkspaceGuardState,
   type WorkspaceHandoffBrief,
   type WorkspaceOwnerMetadata,
   type WorkspaceUsageBrief,
 } from "./contracts.js";
+import {
+  buildForgeSearchTokens,
+  type WorkspaceChangeRequestSummary,
+  type WorkspaceLinkedIssue,
+  type WorkspaceServicePortSummary,
+} from "./forge-links.js";
 
-export type SidebarGroupBy = "owner" | "project" | "status" | "none";
+export type SidebarGroupBy = "owner" | "host" | "project" | "pr" | "status" | "none";
 export type SidebarSortBy = "recent" | "name" | "newest";
 export type SidebarQuickFilter = "all" | "mine" | "unclaimed" | "attention" | "bot";
 export type SidebarAgentStatus = "running" | "needs_input" | "error" | "idle";
@@ -52,6 +59,9 @@ export interface SidebarWorkspaceTriageSummary {
   cacheWarmth: CacheWarmthEntry | null;
   handoff: WorkspaceHandoffBrief | null;
   budgetStatus: BudgetStatusEntry | null;
+  todoProgress?: TodoProgress | null;
+  activeTurnStartedAt?: string | null;
+  resultSummary?: string | null;
 }
 
 export interface SidebarWorkspaceItem {
@@ -82,6 +92,18 @@ export interface SidebarWorkspaceItem {
   createdAtMs: number;
   lastActivityAtMs: number;
   pinned: boolean;
+  projectKind?: "git" | "non_git" | "directory";
+  gitStateKnown?: boolean;
+  diffStat?: { additions: number; deletions: number } | null;
+  changeRequest?: WorkspaceChangeRequestSummary | null;
+  linkedIssues?: readonly WorkspaceLinkedIssue[];
+  servicePorts?: readonly WorkspaceServicePortSummary[];
+  setupStatus?: "running" | "completed" | "failed" | "blocked" | null;
+  backgroundWorkCount?: number;
+  currentModeId?: string | null;
+  todoProgress?: TodoProgress | null;
+  runStartedAtMs?: number | null;
+  note?: string | null;
 }
 
 export type SidebarFilterCounts = Record<SidebarQuickFilter, number>;
@@ -99,15 +121,21 @@ export type SidebarGroupKind =
   | "member"
   | "bot"
   | "external_host"
+  | "host"
   | "project"
+  | "pr"
   | "status"
   | "flat";
+
+export type SidebarPrGroupBucket = "open" | "draft" | "merged" | "closed" | "none";
 
 export interface SidebarGroupSection {
   id: string;
   kind: SidebarGroupKind;
   title: string;
   ownerId?: string | null;
+  hostId?: string | null;
+  prGroup?: SidebarPrGroupBucket;
   memberProfile?: TeamMemberProfile | null;
   runningCount: number;
   todayCostUsd?: number;
@@ -239,6 +267,14 @@ export function matchesSidebarSearch(item: SidebarWorkspaceItem, rawQuery: strin
   for (const label of item.labels) {
     if (label) {
       candidates.push(label.toLowerCase());
+    }
+  }
+  if (item.note) {
+    candidates.push(item.note.toLowerCase());
+  }
+  if (item.changeRequest || (item.linkedIssues && item.linkedIssues.length > 0)) {
+    for (const forgeToken of buildForgeSearchTokens(item.changeRequest, item.linkedIssues)) {
+      candidates.push(forgeToken);
     }
   }
 
@@ -619,6 +655,22 @@ const STATUS_GROUP_ORDER: ReadonlyArray<{ status: SidebarAgentStatus; title: str
   { status: "idle", title: "Idle" },
 ];
 
+const PR_GROUP_ORDER: ReadonlyArray<{ bucket: SidebarPrGroupBucket; title: string }> = [
+  { bucket: "open", title: "Open PRs" },
+  { bucket: "draft", title: "Draft PRs" },
+  { bucket: "merged", title: "Merged PRs" },
+  { bucket: "closed", title: "Closed PRs" },
+  { bucket: "none", title: "No PR" },
+];
+
+function resolveItemPrGroupBucket(item: SidebarWorkspaceItem): SidebarPrGroupBucket {
+  const st = item.changeRequest?.state;
+  if (st === "open" || st === "draft" || st === "merged" || st === "closed") {
+    return st;
+  }
+  return "none";
+}
+
 export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroupSection[] {
   const {
     items,
@@ -645,6 +697,78 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
         items: sorted,
       },
     ];
+  }
+
+  if (groupBy === "host") {
+    const buckets = new Map<string, { title: string; items: SidebarWorkspaceItem[] }>();
+    for (const item of items) {
+      const hostKey = item.hostId || "local";
+      const displayName = item.hostName?.trim() || hostKey;
+      let existing = buckets.get(hostKey);
+      if (!existing) {
+        existing = { title: displayName, items: [] };
+        buckets.set(hostKey, existing);
+      } else if (existing.title === hostKey && displayName !== hostKey) {
+        existing.title = displayName;
+      }
+      existing.items.push(item);
+    }
+
+    const sortedHostEntries = Array.from(buckets.entries()).sort(
+      ([idA, bucketA], [idB, bucketB]) =>
+        bucketA.title.localeCompare(bucketB.title) || idA.localeCompare(idB),
+    );
+
+    return sortedHostEntries.map(([hostId, bucket]) => {
+      const sortedItems = sortSidebarItems(bucket.items, sortBy);
+      const triageStats = sumSectionTriageCounts(sortedItems);
+      return {
+        id: `host:${hostId}`,
+        kind: "host",
+        hostId,
+        title: bucket.title,
+        runningCount: countRunningWorkspaces(sortedItems),
+        ...(triageStats.actionableCount > 0
+          ? { actionableCount: triageStats.actionableCount }
+          : {}),
+        ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
+        items: sortedItems,
+      };
+    });
+  }
+
+  if (groupBy === "pr") {
+    const buckets = new Map<SidebarPrGroupBucket, SidebarWorkspaceItem[]>();
+    for (const item of items) {
+      const bucketKey = resolveItemPrGroupBucket(item);
+      let list = buckets.get(bucketKey);
+      if (!list) {
+        list = [];
+        buckets.set(bucketKey, list);
+      }
+      list.push(item);
+    }
+
+    const sections: SidebarGroupSection[] = [];
+    for (const { bucket, title } of PR_GROUP_ORDER) {
+      const raw = buckets.get(bucket);
+      if (!raw || raw.length === 0) continue;
+      const sortedItems = sortSidebarItems(raw, sortBy);
+      const triageStats = sumSectionTriageCounts(sortedItems);
+      sections.push({
+        id: `pr:${bucket}`,
+        kind: "pr",
+        prGroup: bucket,
+        title,
+        runningCount: countRunningWorkspaces(sortedItems),
+        ...(triageStats.actionableCount > 0
+          ? { actionableCount: triageStats.actionableCount }
+          : {}),
+        ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
+        items: sortedItems,
+      });
+    }
+    return sections;
   }
 
   if (groupBy === "project") {

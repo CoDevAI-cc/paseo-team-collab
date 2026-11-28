@@ -9,13 +9,32 @@ import {
   type TextInputKeyPressEventData,
 } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { getPaseoClient, useTranslation, type PluginHostProps } from "@getpaseo/plugin/client";
-import { copyText, Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
+  getPaseoClient,
+  openExternalUrl,
+  useTranslation,
+  type PluginHostProps,
+} from "@getpaseo/plugin/client";
+import { copyText, Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { verifyWorkspaceArchiveResult } from "../shared/batch-archive.js";
+import {
+  MAX_WORKSPACE_NOTE_CODE_POINTS,
   SYSTEM_BOT_DEFAULT_EMAIL,
   SYSTEM_BOT_MEMBER_ID,
+  type IdentityColorName,
+  type SidebarCustomFields,
+  type SidebarDensityMode,
+  type SidebarLabelLimit,
   type TeamMemberProfile,
 } from "../shared/contracts.js";
+import { resolveEffectiveRowFields } from "../shared/faceted-filters.js";
+import {
+  isDarkSurface,
+  resolveHostIdentityColor,
+  resolveMemberIdentityColor,
+  resolveMergedStatusColor,
+  resolveWorkspaceLabelColors,
+} from "../shared/identity-palette.js";
 import {
   requiresTeammateRunningConfirmation,
   resolveWorkspaceRunningState,
@@ -23,13 +42,16 @@ import {
 } from "../shared/sidebar-model.js";
 import { formatHandoffBriefText } from "./handoff-card.js";
 import { messages } from "./messages.js";
-import { assignCrossHostWorkspace } from "./remote-workspaces.js";
+import { assignCrossHostWorkspace, saveCrossHostWorkspaceNote } from "./remote-workspaces.js";
 import {
   computeCacheWarmthDisplay,
+  computeRunElapsedParts,
   formatCompactNumber,
   formatUsd,
+  InteractiveLinkChip,
   monoFontFamily,
   StatusSpinner,
+  WorkspaceLabelPill,
 } from "./ui-primitives.js";
 import {
   canShowFloatingDetailCard,
@@ -39,6 +61,7 @@ import {
   useWebWorkspaceDragSource,
   type FloatingDetailCardHandle,
   type FloatingDetailCardUpdateSpec,
+  type FloatingDetailLabelStyleSpec,
   type FloatingDetailRowSpec,
 } from "./web.js";
 
@@ -46,6 +69,7 @@ const HOVER_DETAIL_DELAY_MS = 500;
 const HOVER_CLOSE_GRACE_MS = 120;
 const ARCHIVE_CONFIRM_TIMEOUT_MS = 5_000;
 const SOLID_DANGER_FOREGROUND = "#ffffff";
+const MAX_INLINE_ISSUE_CHIPS = 3;
 
 type MenuSubmode = "main" | "assign";
 
@@ -65,8 +89,15 @@ export interface SidebarWorkspaceRowProps {
   isMenuOpen: boolean;
   actingMemberId: string | null;
   hostMembers: readonly TeamMemberProfile[];
+  labelColorsForHost?: ReadonlyMap<string, IdentityColorName> | null;
   showHostBadge: boolean;
   titleLines: 1 | 2 | 3;
+  densityMode?: SidebarDensityMode;
+  customFields?: SidebarCustomFields;
+  labelLimit?: SidebarLabelLimit;
+  batchSelectMode?: boolean;
+  batchSelected?: boolean;
+  onToggleBatchSelect?(key: string): void;
   dragEnabled: boolean;
   nowMs: number;
   theme: PluginTheme;
@@ -122,8 +153,15 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   isMenuOpen,
   actingMemberId,
   hostMembers,
+  labelColorsForHost = null,
   showHostBadge,
   titleLines,
+  densityMode = "standard",
+  customFields,
+  labelLimit = "2",
+  batchSelectMode = false,
+  batchSelected = false,
+  onToggleBatchSelect,
   dragEnabled,
   nowMs,
   theme,
@@ -142,6 +180,18 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const activeDrag = useActiveWorkspaceDrag();
   const isAnyDragging = activeDrag !== null;
 
+  const isDark = useMemo(() => isDarkSurface(theme.colors.surface0), [theme.colors.surface0]);
+  const hostIdentityColor = useMemo(
+    () => resolveHostIdentityColor(item.hostId, isDark),
+    [isDark, item.hostId],
+  );
+  const mergedStatusColor = useMemo(() => resolveMergedStatusColor(isDark), [isDark]);
+
+  const effectiveFields = useMemo(
+    () => resolveEffectiveRowFields(densityMode, customFields, labelLimit),
+    [customFields, densityMode, labelLimit],
+  );
+
   const [isRowHovered, setIsRowHovered] = useState(false);
   const [menuSubmode, setMenuSubmode] = useState<MenuSubmode>("main");
   const [menuOpenedFromMain, setMenuOpenedFromMain] = useState(false);
@@ -151,6 +201,11 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const [renameDraft, setRenameDraft] = useState(item.title);
   const [savingRename, setSavingRename] = useState(false);
   const isImeComposingRef = useRef(false);
+
+  const [editingNote, setEditingNote] = useState(false);
+  const [noteDraft, setNoteDraft] = useState(item.note ?? "");
+  const [savingNote, setSavingNote] = useState(false);
+  const noteImeComposingRef = useRef(false);
 
   const [assigningBusy, setAssigningBusy] = useState(false);
   const [pendingTeammateAction, setPendingTeammateAction] = useState<PendingTeammateAction | null>(
@@ -178,7 +233,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   }, [item.key, onToggleMenu]);
 
   const dragRef = useWebWorkspaceDragSource({
-    enabled: dragEnabled && !renaming && !menuOpen,
+    enabled: dragEnabled && !batchSelectMode && !renaming && !editingNote && !menuOpen,
     payload: {
       key: item.key,
       hostId: item.hostId,
@@ -240,6 +295,8 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     if (
       menuOpen ||
       renaming ||
+      editingNote ||
+      batchSelectMode ||
       isAnyDragging ||
       pendingTeammateAction !== null ||
       archiveConfirmOpen
@@ -249,7 +306,9 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     }
   }, [
     archiveConfirmOpen,
+    batchSelectMode,
     clearHoverTimers,
+    editingNote,
     isAnyDragging,
     menuOpen,
     pendingTeammateAction,
@@ -280,6 +339,8 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       canShowFloatingDetailCard() &&
       !menuOpen &&
       !renaming &&
+      !editingNote &&
+      !batchSelectMode &&
       !isAnyDragging &&
       pendingTeammateAction === null &&
       !archiveConfirmOpen
@@ -296,6 +357,8 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     }
   }, [
     archiveConfirmOpen,
+    batchSelectMode,
+    editingNote,
     isAnyDragging,
     isCompactOrTouch,
     menuOpen,
@@ -312,6 +375,15 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     }
     scheduleCloseHoverCardIfOutside();
   }, [scheduleCloseHoverCardIfOutside]);
+
+  const handleOpenExternalSafe = useCallback(
+    (url: string) => {
+      void openExternalUrl(url).catch(() => {
+        toast.error(t("handoff.toastOpenLinkFailed"));
+      });
+    },
+    [t, toast],
+  );
 
   const enabledHostMembers = useMemo(
     () => hostMembers.filter((m) => m.enabled !== false),
@@ -338,7 +410,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       if (measurable?.measureInWindow) {
         try {
           measurable.measureInWindow((_x, y) => {
-            setMenuOpenUpward(y > winHeight - 260);
+            setMenuOpenUpward(y > winHeight - 280);
           });
         } catch {
           setMenuOpenUpward(false);
@@ -436,7 +508,12 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     setArchivingBusy(true);
     try {
       const client = getPaseoClient(item.hostId);
-      await client.workspaces.archive(item.workspaceId);
+      const res = await client.workspaces.archive(item.workspaceId);
+      const verification = verifyWorkspaceArchiveResult(res);
+      if (!verification.ok) {
+        toast.error(t("sidebarRow.toastArchiveFailed", { error: verification.error }));
+        return;
+      }
       setArchiveConfirmOpen(false);
       toast.show(t("sidebarRow.toastArchived"), { variant: "success" });
     } catch (error) {
@@ -449,6 +526,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
 
   const handleBeginRename = useCallback(() => {
     closeRowMenu();
+    setEditingNote(false);
     setRenameDraft(item.title);
     setRenaming(true);
   }, [closeRowMenu, item.title]);
@@ -489,6 +567,53 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     [],
   );
 
+  const handleBeginEditNote = useCallback(() => {
+    closeRowMenu();
+    setRenaming(false);
+    setNoteDraft(item.note ?? "");
+    setEditingNote(true);
+  }, [closeRowMenu, item.note]);
+
+  const handleSubmitNote = useCallback(
+    async (rawNextNote: string | null) => {
+      if (savingNote || noteImeComposingRef.current) {
+        return;
+      }
+      const normalizedCurrent = item.note ?? null;
+      const trimmedCandidate = rawNextNote ? rawNextNote.trim() : "";
+      if ((trimmedCandidate || null) === normalizedCurrent) {
+        setEditingNote(false);
+        return;
+      }
+      setSavingNote(true);
+      try {
+        const saved = await saveCrossHostWorkspaceNote(item.hostId, item.workspaceId, rawNextNote);
+        setEditingNote(false);
+        if (saved) {
+          toast.show(t("sidebarRow.toastNoteSaved"), { variant: "success" });
+        } else {
+          toast.show(t("sidebarRow.toastNoteCleared"), { variant: "info" });
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        toast.error(t("sidebarRow.toastNoteFailed", { error: msg }));
+      } finally {
+        setSavingNote(false);
+      }
+    },
+    [item.hostId, item.note, item.workspaceId, savingNote, t, toast],
+  );
+
+  const handleNoteKeyPress = useCallback((e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
+    const nativeEvt = e.nativeEvent as TextInputKeyPressEventData & { isComposing?: boolean };
+    if (nativeEvt.isComposing || noteImeComposingRef.current) {
+      return;
+    }
+    if (nativeEvt.key === "Escape") {
+      setEditingNote(false);
+    }
+  }, []);
+
   const handleCopyPath = useCallback(() => {
     closeRowMenu();
     if (!item.cwd) return;
@@ -520,8 +645,22 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const isActiveRunning = runningState.isRunning;
   const isWarning =
     item.agentStatus === "needs_input" || Boolean(item.guard?.commitPushBlocked) || urgencyHasWarn;
-  const isError = item.agentStatus === "error" || urgencyHasError;
+  const isError = item.agentStatus === "error" || urgencyHasError || item.setupStatus === "failed";
   const isUnclaimedOnTeamHost = item.teamCollabEnabledOnHost && item.owner === null;
+
+  const isBotOwner = Boolean(
+    item.owner && (item.owner.kind === "bot" || item.owner.id === SYSTEM_BOT_MEMBER_ID),
+  );
+
+  const ownerIdentityColor = useMemo(() => {
+    if (!item.owner) {
+      return theme.colors.foregroundMuted;
+    }
+    if (isBotOwner) {
+      return theme.colors.accent;
+    }
+    return resolveMemberIdentityColor(item.owner.id, isDark);
+  }, [isBotOwner, isDark, item.owner, theme.colors.accent, theme.colors.foregroundMuted]);
 
   const handleCopyHandoff = useCallback(async () => {
     if (!handoffBrief) return;
@@ -553,7 +692,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
               email: item.owner.email || SYSTEM_BOT_DEFAULT_EMAIL,
             })
           : item.owner.email,
-        valueColor: isBot ? theme.colors.accent : theme.colors.foreground,
+        valueColor: ownerIdentityColor,
       });
     } else if (item.teamCollabEnabledOnHost) {
       rows.push({
@@ -599,18 +738,27 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       label: t("sidebarRow.detailHostLabel"),
       value: item.hostName ?? item.hostId,
       subvalue: item.cwd ?? undefined,
+      valueColor: hostIdentityColor,
       mono: Boolean(item.cwd),
     });
 
-    // 4. Git branch & status
-    const gitStateParts: string[] = [
-      item.gitDirty ? t("sidebarRow.detailGitDirty") : t("sidebarRow.detailGitClean"),
-    ];
+    // 4. Git branch, diffStat & status
+    const gitStateParts: string[] = [];
+    if (item.gitStateKnown === false) {
+      gitStateParts.push(t("sidebarRow.detailGitUnknown"));
+    } else if (item.gitDirty) {
+      gitStateParts.push(t("sidebarRow.detailGitDirty"));
+    } else {
+      gitStateParts.push(t("sidebarRow.detailGitClean"));
+    }
     if (item.gitAhead && item.gitAhead > 0) {
       gitStateParts.push(`↑${item.gitAhead}`);
     }
     if (item.gitBehind && item.gitBehind > 0) {
       gitStateParts.push(`↓${item.gitBehind}`);
+    }
+    if (item.diffStat && (item.diffStat.additions > 0 || item.diffStat.deletions > 0)) {
+      gitStateParts.push(`+${item.diffStat.additions} / -${item.diffStat.deletions}`);
     }
     rows.push({
       label: t("sidebarRow.detailGitLabel"),
@@ -624,7 +772,94 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       mono: true,
     });
 
-    // 5. Agent / Model / Thinking & live status
+    // 5. Pull / Merge Request + CI + Conflict + Linked Issues + Service Ports
+    if (item.changeRequest) {
+      const cr = item.changeRequest;
+      const prefix = cr.forgeKind === "gitlab" ? "MR !" : "PR #";
+      const idStr = cr.number !== null ? `${prefix}${cr.number}` : cr.url;
+      let stateLabel = t("sidebarRow.prStateUnknown");
+      let prColor = theme.colors.foregroundMuted;
+      if (cr.state === "open") {
+        stateLabel = t("sidebarRow.prStateOpen");
+        prColor = theme.colors.statusSuccess;
+      } else if (cr.state === "draft") {
+        stateLabel = t("sidebarRow.prStateDraft");
+      } else if (cr.state === "merged") {
+        stateLabel = t("sidebarRow.prStateMerged");
+        prColor = mergedStatusColor;
+      } else if (cr.state === "closed") {
+        stateLabel = t("sidebarRow.prStateClosed");
+        prColor = theme.colors.statusDanger;
+      }
+      if (cr.hasConflict) {
+        prColor = theme.colors.statusDanger;
+      }
+
+      const prMetaParts: string[] = [stateLabel];
+      if (cr.checksStatus === "success") {
+        prMetaParts.push(t("sidebarRow.prChecksSuccess"));
+      } else if (cr.checksStatus === "failure") {
+        prMetaParts.push(t("sidebarRow.prChecksFailure"));
+      } else if (cr.checksStatus === "pending") {
+        prMetaParts.push(t("sidebarRow.prChecksPending"));
+      }
+      if (cr.reviewDecision === "approved") {
+        prMetaParts.push(t("sidebarRow.prReviewApproved"));
+      } else if (cr.reviewDecision === "changes_requested") {
+        prMetaParts.push(t("sidebarRow.prReviewChangesRequested"));
+      } else if (cr.reviewDecision === "pending") {
+        prMetaParts.push(t("sidebarRow.prReviewPending"));
+      }
+      if (cr.hasConflict) {
+        prMetaParts.push(t("sidebarRow.prConflictBadge"));
+      }
+
+      rows.push({
+        label: t("sidebarRow.detailPrLabel"),
+        value: cr.title ? `${idStr} · ${cr.title}` : idStr,
+        subvalue: `${prMetaParts.join(" · ")} · ${cr.url}`,
+        valueColor: prColor,
+      });
+    }
+
+    if (item.linkedIssues && item.linkedIssues.length > 0) {
+      rows.push({
+        label: t("sidebarRow.detailIssuesLabel"),
+        value: item.linkedIssues.map((iss) => iss.label).join(" · "),
+        subvalue: item.linkedIssues.find((iss) => Boolean(iss.url))?.url ?? undefined,
+        mono: true,
+      });
+    }
+
+    if (item.servicePorts && item.servicePorts.length > 0) {
+      const portLabels = item.servicePorts.map((svc) => {
+        let stText = t("sidebarRow.detailPortRunning");
+        if (svc.status === "healthy") {
+          stText = t("sidebarRow.detailPortHealthy");
+        } else if (svc.status === "error") {
+          stText = t("sidebarRow.detailPortError");
+        }
+        return `:${svc.port} (${svc.scriptName} · ${stText})`;
+      });
+      const firstProxy = item.servicePorts.find((svc) => Boolean(svc.proxyUrl))?.proxyUrl ?? null;
+      const hasErroredPort = item.servicePorts.some((svc) => svc.status === "error");
+      const hasHealthyPort = item.servicePorts.some((svc) => svc.status === "healthy");
+      let portValueColor = theme.colors.foreground;
+      if (hasErroredPort) {
+        portValueColor = theme.colors.statusDanger;
+      } else if (hasHealthyPort) {
+        portValueColor = theme.colors.statusSuccess;
+      }
+      rows.push({
+        label: t("sidebarRow.detailPortsLabel"),
+        value: portLabels.join(" · "),
+        subvalue: firstProxy ?? undefined,
+        valueColor: portValueColor,
+        mono: true,
+      });
+    }
+
+    // 6. Agent / Model / Thinking / Mode / Background processes
     let statusText = t("sidebarRow.detailAgentIdle");
     let statusColor = theme.colors.foregroundMuted;
     if (isMainRunning) {
@@ -644,17 +879,43 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       });
       statusColor = theme.colors.accent;
     }
-    const modelLine = [item.agentLabel, item.modelLabel, item.thinkingLabel]
-      .filter(Boolean)
-      .join(" · ");
+
+    const agentSubParts: string[] = [];
+    if (item.agentLabel) agentSubParts.push(item.agentLabel);
+    if (item.modelLabel) agentSubParts.push(item.modelLabel);
+    if (item.thinkingLabel) agentSubParts.push(item.thinkingLabel);
+    if (item.currentModeId === "plan") {
+      agentSubParts.push(t("sidebarRow.planModeBadge"));
+    }
+    if (item.todoProgress && item.todoProgress.total > 0) {
+      agentSubParts.push(
+        t("triage.todoProgressLine", {
+          completed: item.todoProgress.completed,
+          total: item.todoProgress.total,
+        }),
+      );
+    }
+    if ((item.backgroundWorkCount ?? 0) > 0) {
+      agentSubParts.push(t("sidebarRow.detailBgWorkSub", { count: item.backgroundWorkCount ?? 0 }));
+    }
+
     rows.push({
       label: t("sidebarRow.detailAgentLabel"),
       value: statusText,
-      subvalue: modelLine || undefined,
+      subvalue: agentSubParts.length > 0 ? agentSubParts.join(" · ") : undefined,
       valueColor: statusColor,
     });
 
-    // 6. Workspace usage statistics
+    // 7. Workspace Note
+    if (item.note) {
+      rows.push({
+        label: t("sidebarRow.detailNoteLabel"),
+        value: item.note,
+        valueColor: theme.colors.foreground,
+      });
+    }
+
+    // 8. Workspace usage statistics
     if (item.usage && (item.usage.turns > 0 || item.usage.totalCostUsd > 0)) {
       rows.push({
         label: t("sidebarRow.detailUsageLabel"),
@@ -677,7 +938,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       });
     }
 
-    // 7. Latest workspace handoff brief
+    // 9. Latest workspace handoff brief
     if (handoffBrief) {
       const summaryParts: string[] = [];
       if (handoffBrief.previousOwnerName) {
@@ -719,14 +980,36 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     return rows;
   }, [
     handoffBrief,
+    hostIdentityColor,
     isDelegatedRunning,
     isMainRunning,
     item,
+    mergedStatusColor,
+    ownerIdentityColor,
     runningState.delegatedRunningCount,
     runningState.runningCount,
     t,
     theme.colors,
   ]);
+
+  const floatingLabelStyles: readonly (FloatingDetailLabelStyleSpec | null)[] = useMemo(
+    () =>
+      item.labels.map((lbl) => {
+        if (!labelColorsForHost) {
+          return null;
+        }
+        const resolved = resolveWorkspaceLabelColors(lbl, labelColorsForHost, isDark);
+        if (!resolved) {
+          return null;
+        }
+        return {
+          color: resolved.foreground,
+          backgroundColor: resolved.backgroundColor,
+          borderColor: "transparent",
+        };
+      }),
+    [isDark, item.labels, labelColorsForHost],
+  );
 
   const floatingPayload: FloatingDetailCardUpdateSpec = useMemo(
     () => ({
@@ -734,6 +1017,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       ariaLabel: `${item.title} — ${t("sidebarRow.detailsAction")}`,
       rows: detailRows,
       labels: item.labels,
+      labelStyles: floatingLabelStyles,
       labelsHeading: t("sidebarRow.detailLabelsLabel"),
       actionButton: handoffBrief
         ? {
@@ -750,7 +1034,16 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
         foregroundMuted: theme.colors.foregroundMuted,
       },
     }),
-    [detailRows, handleCopyHandoff, handoffBrief, item.labels, item.title, t, theme.colors],
+    [
+      detailRows,
+      floatingLabelStyles,
+      handleCopyHandoff,
+      handoffBrief,
+      item.labels,
+      item.title,
+      t,
+      theme.colors,
+    ],
   );
 
   const latestFloatingPayloadRef = useRef(floatingPayload);
@@ -829,7 +1122,9 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   }
 
   let rowBackground = "transparent";
-  if (active) {
+  if (batchSelectMode && batchSelected) {
+    rowBackground = theme.colors.surface2;
+  } else if (active) {
     rowBackground = theme.colors.surface2;
   } else if (isRowHovered || menuOpen) {
     rowBackground = theme.colors.surface1;
@@ -850,15 +1145,17 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     }
   }, [item.lastActivityAtMs, nowMs, t]);
 
-  const showKebab = isCompactOrTouch || isRowHovered || menuOpen;
-  const showActionOverlay = isUnclaimedOnTeamHost || showKebab;
+  const showKebab = !batchSelectMode && (isCompactOrTouch || isRowHovered || menuOpen);
+  const showActionOverlay = !batchSelectMode && (isUnclaimedOnTeamHost || showKebab);
 
   // Constant right padding on Line 1 based on non-hover structural state so hover NEVER shifts text wrapping
   let titleRightClearance = 0;
-  if (isUnclaimedOnTeamHost) {
-    titleRightClearance = isCompactOrTouch ? 116 : 84;
-  } else if (isCompactOrTouch) {
-    titleRightClearance = 60;
+  if (!batchSelectMode) {
+    if (isUnclaimedOnTeamHost) {
+      titleRightClearance = isCompactOrTouch ? 116 : 84;
+    } else if (isCompactOrTouch) {
+      titleRightClearance = 60;
+    }
   }
 
   const projectBranchText = useMemo(() => {
@@ -867,10 +1164,6 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     }
     return item.branch || item.projectName || null;
   }, [item.branch, item.projectName]);
-
-  const isBotOwner = Boolean(
-    item.owner && (item.owner.kind === "bot" || item.owner.id === SYSTEM_BOT_MEMBER_ID),
-  );
 
   let rowZIndex = 1;
   if (menuOpen) {
@@ -904,48 +1197,70 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   }
 
   let attributionBadgeNode: React.ReactNode = null;
-  if (item.owner) {
-    attributionBadgeNode = (
-      <View style={styles.metaSegment}>
-        {isBotOwner ? <Icon name="Bot" size={11} color={theme.colors.accent} /> : null}
-        <Text
-          numberOfLines={1}
+  if (effectiveFields.showOwner) {
+    if (item.owner) {
+      attributionBadgeNode = (
+        <View style={styles.metaSegment}>
+          {isBotOwner ? <Icon name="Bot" size={11} color={theme.colors.accent} /> : null}
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.ownerHandleText,
+              {
+                color: ownerIdentityColor,
+                fontFamily: mono,
+              },
+            ]}
+          >
+            @{item.owner.id}
+          </Text>
+        </View>
+      );
+    } else if (isUnclaimedOnTeamHost) {
+      attributionBadgeNode = (
+        <View
           style={[
-            styles.ownerHandleText,
+            styles.inlinePillBadge,
             {
-              color: isBotOwner ? theme.colors.accent : theme.colors.foreground,
-              fontFamily: mono,
+              backgroundColor: theme.colors.surface2,
+              borderColor: theme.colors.border,
             },
           ]}
         >
-          @{item.owner.id}
-        </Text>
-      </View>
-    );
-  } else if (isUnclaimedOnTeamHost) {
-    attributionBadgeNode = (
-      <View
-        style={[
-          styles.inlinePillBadge,
-          {
-            backgroundColor: theme.colors.surface2,
-            borderColor: theme.colors.border,
-          },
-        ]}
-      >
-        <Icon name="AlertTriangle" size={10} color={theme.colors.statusWarning} />
-        <Text
-          numberOfLines={1}
-          style={[styles.inlinePillText, { color: theme.colors.statusWarning }]}
-        >
-          {t("sidebarRow.unclaimedBadge")}
-        </Text>
-      </View>
-    );
+          <Icon name="AlertTriangle" size={10} color={theme.colors.statusWarning} />
+          <Text
+            numberOfLines={1}
+            style={[styles.inlinePillText, { color: theme.colors.statusWarning }]}
+          >
+            {t("sidebarRow.unclaimedBadge")}
+          </Text>
+        </View>
+      );
+    }
   }
 
+  const formattedRunElapsed = useMemo(() => {
+    if (!effectiveFields.showProgressAndElapsed) {
+      return null;
+    }
+    const parts = computeRunElapsedParts(item.runStartedAtMs, nowMs);
+    if (!parts) {
+      return null;
+    }
+    switch (parts.kind) {
+      case "under_minute":
+        return t("sidebarRow.elapsedUnderMinute");
+      case "minutes":
+        return t("sidebarRow.elapsedMinutes", { mins: parts.mins });
+      case "hours":
+        return t("sidebarRow.elapsedHours", { hours: parts.hours });
+      case "hours_minutes":
+        return t("sidebarRow.elapsedHoursMinutes", { hours: parts.hours, mins: parts.mins });
+    }
+  }, [effectiveFields.showProgressAndElapsed, item.runStartedAtMs, nowMs, t]);
+
   let urgencyMarkerNode: React.ReactNode = null;
-  if (topUrgencyBadge) {
+  if (effectiveFields.showTopUrgency && topUrgencyBadge) {
     let badgeText: string | null = null;
     let badgeColor = theme.colors.foregroundMuted;
     let badgeIcon: string | null = null;
@@ -978,18 +1293,38 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       const runCount = topUrgencyBadge.count ?? 1;
       badgeColor = theme.colors.accent;
       badgeIcon = "Activity";
-      badgeText =
+      const baseRunLabel =
         runCount > 1
           ? t("sidebarRow.urgencyRunningCount", { count: runCount })
           : t("sidebarRow.urgencyRunning");
+      const runSegments: string[] = [baseRunLabel];
+      if (effectiveFields.showProgressAndElapsed) {
+        if (item.todoProgress && item.todoProgress.total > 0) {
+          runSegments.push(`${item.todoProgress.completed}/${item.todoProgress.total}`);
+        }
+        if (formattedRunElapsed) {
+          runSegments.push(formattedRunElapsed);
+        }
+      }
+      badgeText = runSegments.join(" · ");
     } else if (topUrgencyBadge.kind === "delegated_running") {
       const delegatedCount = topUrgencyBadge.count ?? 1;
       badgeColor = theme.colors.accent;
       badgeIcon = "Layers";
-      badgeText =
+      const baseDelegatedLabel =
         delegatedCount > 1
           ? t("sidebarRow.urgencyDelegatedRunningCount", { count: delegatedCount })
           : t("sidebarRow.urgencyDelegatedRunning");
+      const delegatedSegments: string[] = [baseDelegatedLabel];
+      if (effectiveFields.showProgressAndElapsed) {
+        if (item.todoProgress && item.todoProgress.total > 0) {
+          delegatedSegments.push(`${item.todoProgress.completed}/${item.todoProgress.total}`);
+        }
+        if (formattedRunElapsed) {
+          delegatedSegments.push(formattedRunElapsed);
+        }
+      }
+      badgeText = delegatedSegments.join(" · ");
     } else if (topUrgencyBadge.kind === "unread") {
       badgeText = t("sidebarRow.urgencyUnread");
       badgeColor = theme.colors.accent;
@@ -1008,41 +1343,6 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
 
     if (badgeText) {
       urgencyMarkerNode = (
-        <View style={styles.metaSegment}>
-          <Text style={[styles.metaDotSep, { color: theme.colors.foregroundMuted }]}>·</Text>
-          <View
-            style={[
-              styles.inlinePillBadge,
-              {
-                backgroundColor: theme.colors.surface2,
-                borderColor: theme.colors.border,
-              },
-            ]}
-          >
-            {badgeIcon ? <Icon name={badgeIcon} size={10} color={badgeColor} /> : null}
-            <Text
-              numberOfLines={1}
-              style={[
-                styles.inlinePillText,
-                {
-                  color: badgeColor,
-                  fontFamily: badgeMono ? mono : undefined,
-                },
-              ]}
-            >
-              {badgeText}
-            </Text>
-          </View>
-        </View>
-      );
-    }
-  }
-
-  let guardMarkerNode: React.ReactNode = null;
-  if (item.guard?.commitPushBlocked) {
-    guardMarkerNode = (
-      <View style={styles.metaSegment}>
-        <Text style={[styles.metaDotSep, { color: theme.colors.foregroundMuted }]}>·</Text>
         <View
           style={[
             styles.inlinePillBadge,
@@ -1052,42 +1352,320 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
             },
           ]}
         >
-          <Icon name="ShieldAlert" size={10} color={theme.colors.statusDanger} />
+          {badgeIcon ? <Icon name={badgeIcon} size={10} color={badgeColor} /> : null}
           <Text
             numberOfLines={1}
-            style={[styles.inlinePillText, { color: theme.colors.statusDanger }]}
+            style={[
+              styles.inlinePillText,
+              {
+                color: badgeColor,
+                fontFamily: badgeMono ? mono : undefined,
+              },
+            ]}
           >
-            {t("sidebarRow.commitBlockedBadge")}
+            {badgeText}
           </Text>
         </View>
+      );
+    }
+  }
+
+  let guardMarkerNode: React.ReactNode = null;
+  if (item.guard?.commitPushBlocked) {
+    guardMarkerNode = (
+      <View
+        style={[
+          styles.inlinePillBadge,
+          {
+            backgroundColor: theme.colors.surface2,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        <Icon name="ShieldAlert" size={10} color={theme.colors.statusDanger} />
+        <Text
+          numberOfLines={1}
+          style={[styles.inlinePillText, { color: theme.colors.statusDanger }]}
+        >
+          {t("sidebarRow.commitBlockedBadge")}
+        </Text>
       </View>
     );
-  } else if (item.guard?.isSharedMainCheckout) {
-    guardMarkerNode = (
-      <View style={styles.metaSegment}>
-        <Text style={[styles.metaDotSep, { color: theme.colors.foregroundMuted }]}>·</Text>
+  } else if (effectiveFields.densityMode !== "compact") {
+    if (item.guard?.isSharedMainCheckout) {
+      guardMarkerNode = (
         <Text
           numberOfLines={1}
           style={[styles.metaMutedText, { color: theme.colors.statusWarning }]}
         >
           {t("sidebarRow.sharedDirBadge")}
         </Text>
-      </View>
-    );
-  } else if (item.isWorktree) {
-    guardMarkerNode = (
-      <View style={styles.metaSegment}>
-        <Text style={[styles.metaDotSep, { color: theme.colors.foregroundMuted }]}>·</Text>
-        <Icon name="GitBranch" size={10} color={theme.colors.foregroundMuted} />
+      );
+    } else if (item.isWorktree) {
+      guardMarkerNode = (
+        <View style={styles.metaSegment}>
+          <Icon name="GitBranch" size={10} color={theme.colors.foregroundMuted} />
+          <Text
+            numberOfLines={1}
+            style={[styles.metaMutedText, { color: theme.colors.foregroundMuted }]}
+          >
+            {t("sidebarRow.worktreeBadge")}
+          </Text>
+        </View>
+      );
+    }
+  }
+
+  let setupStatusNode: React.ReactNode = null;
+  if (effectiveFields.showSetupStatus) {
+    if (item.setupStatus === "failed") {
+      setupStatusNode = (
+        <View
+          style={[
+            styles.inlinePillBadge,
+            {
+              backgroundColor: theme.colors.surface2,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <Icon name="CircleAlert" size={10} color={theme.colors.statusDanger} />
+          <Text
+            numberOfLines={1}
+            style={[styles.inlinePillText, { color: theme.colors.statusDanger }]}
+          >
+            {t("sidebarRow.setupFailedBadge")}
+          </Text>
+        </View>
+      );
+    } else if (item.setupStatus === "blocked") {
+      setupStatusNode = (
+        <View
+          style={[
+            styles.inlinePillBadge,
+            {
+              backgroundColor: theme.colors.surface2,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <Icon name="AlertTriangle" size={10} color={theme.colors.statusWarning} />
+          <Text
+            numberOfLines={1}
+            style={[styles.inlinePillText, { color: theme.colors.statusWarning }]}
+          >
+            {t("sidebarRow.setupBlockedBadge")}
+          </Text>
+        </View>
+      );
+    }
+  }
+
+  let backgroundWorkNode: React.ReactNode = null;
+  const bgWorkCount = item.backgroundWorkCount ?? 0;
+  if (effectiveFields.showBackgroundWork && !isActiveRunning && bgWorkCount > 0) {
+    backgroundWorkNode = (
+      <View
+        style={[
+          styles.inlinePillBadge,
+          {
+            backgroundColor: theme.colors.surface2,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        <Icon name="Terminal" size={10} color={theme.colors.statusWarning} />
         <Text
           numberOfLines={1}
-          style={[styles.metaMutedText, { color: theme.colors.foregroundMuted }]}
+          style={[styles.inlinePillText, { color: theme.colors.statusWarning, fontFamily: mono }]}
         >
-          {t("sidebarRow.worktreeBadge")}
+          {t("sidebarRow.backgroundWorkBadge", { count: bgWorkCount })}
         </Text>
       </View>
     );
   }
+
+  let diffStatNode: React.ReactNode = null;
+  if (
+    effectiveFields.showDiffStat &&
+    item.diffStat &&
+    (item.diffStat.additions > 0 || item.diffStat.deletions > 0)
+  ) {
+    diffStatNode = (
+      <View style={styles.metaSegment}>
+        {item.diffStat.additions > 0 ? (
+          <Text
+            numberOfLines={1}
+            style={[styles.inlinePillText, { color: theme.colors.statusSuccess, fontFamily: mono }]}
+          >
+            +{item.diffStat.additions}
+          </Text>
+        ) : null}
+        {item.diffStat.deletions > 0 ? (
+          <Text
+            numberOfLines={1}
+            style={[styles.inlinePillText, { color: theme.colors.statusDanger, fontFamily: mono }]}
+          >
+            -{item.diffStat.deletions}
+          </Text>
+        ) : null}
+      </View>
+    );
+  }
+
+  let modelAndModeNode: React.ReactNode = null;
+  if (effectiveFields.showModelAndMode && (item.modelLabel || item.currentModeId === "plan")) {
+    modelAndModeNode = (
+      <>
+        {item.modelLabel ? (
+          <View
+            style={[
+              styles.inlinePillBadge,
+              {
+                backgroundColor: theme.colors.surface2,
+                borderColor: theme.colors.border,
+              },
+            ]}
+          >
+            <Text
+              numberOfLines={1}
+              style={[styles.inlinePillText, { color: theme.colors.foregroundMuted }]}
+            >
+              {item.modelLabel}
+            </Text>
+          </View>
+        ) : null}
+        {item.currentModeId === "plan" ? (
+          <View
+            style={[
+              styles.inlinePillBadge,
+              {
+                backgroundColor: theme.colors.surface2,
+                borderColor: theme.colors.border,
+              },
+            ]}
+          >
+            <Text numberOfLines={1} style={[styles.inlinePillText, { color: theme.colors.accent }]}>
+              {t("sidebarRow.planModeBadge")}
+            </Text>
+          </View>
+        ) : null}
+      </>
+    );
+  }
+
+  const { visibleLabels, overflowLabelCount } = useMemo(() => {
+    if (
+      !effectiveFields.showLabels ||
+      item.labels.length === 0 ||
+      effectiveFields.maxVisibleLabels <= 0
+    ) {
+      return { visibleLabels: [] as readonly string[], overflowLabelCount: 0 };
+    }
+    if (!Number.isFinite(effectiveFields.maxVisibleLabels)) {
+      return { visibleLabels: item.labels, overflowLabelCount: 0 };
+    }
+    const sliced = item.labels.slice(0, effectiveFields.maxVisibleLabels);
+    return {
+      visibleLabels: sliced,
+      overflowLabelCount: Math.max(0, item.labels.length - sliced.length),
+    };
+  }, [effectiveFields.maxVisibleLabels, effectiveFields.showLabels, item.labels]);
+
+  const unreadSummaryText = useMemo(() => {
+    if (!effectiveFields.showResultSummary) {
+      return null;
+    }
+    if ((item.triage?.unreadCount ?? 0) <= 0) {
+      return null;
+    }
+    const candidate =
+      item.triage?.resultSummary ??
+      handoffBrief?.resultSummary ??
+      item.usage?.lastResultSummary ??
+      null;
+    return candidate && candidate.trim() ? candidate.trim() : null;
+  }, [
+    effectiveFields.showResultSummary,
+    handoffBrief?.resultSummary,
+    item.triage?.resultSummary,
+    item.triage?.unreadCount,
+    item.usage?.lastResultSummary,
+  ]);
+
+  const visibleChangeRequest = effectiveFields.showPrBadge ? (item.changeRequest ?? null) : null;
+  const visiblePrConflict = Boolean(
+    effectiveFields.showPrConflict && item.changeRequest?.hasConflict,
+  );
+  const visibleIssues = useMemo(() => {
+    if (!effectiveFields.showLinkedIssues || !item.linkedIssues || item.linkedIssues.length === 0) {
+      return [];
+    }
+    return item.linkedIssues.slice(0, MAX_INLINE_ISSUE_CHIPS);
+  }, [effectiveFields.showLinkedIssues, item.linkedIssues]);
+
+  const visiblePorts = useMemo(() => {
+    if (!effectiveFields.showPorts || !item.servicePorts || item.servicePorts.length === 0) {
+      return [];
+    }
+    return item.servicePorts;
+  }, [effectiveFields.showPorts, item.servicePorts]);
+
+  const hasQuickLinksStrip =
+    visibleChangeRequest !== null ||
+    visiblePrConflict ||
+    visibleIssues.length > 0 ||
+    visiblePorts.length > 0;
+
+  let prBadgeIcon = "GitPullRequest";
+  let prBadgeColor = theme.colors.foregroundMuted;
+  let prChecksIcon: string | undefined;
+  let prChecksColor: string | undefined;
+  let prBadgeLabel = "";
+
+  if (visibleChangeRequest) {
+    const crPrefix = visibleChangeRequest.forgeKind === "gitlab" ? "MR" : "PR";
+    const crSigil = visibleChangeRequest.forgeKind === "gitlab" ? "!" : "#";
+    prBadgeLabel =
+      visibleChangeRequest.number !== null
+        ? `${crPrefix} ${crSigil}${visibleChangeRequest.number}`
+        : crPrefix;
+
+    if (visibleChangeRequest.state === "merged") {
+      prBadgeIcon = "GitMerge";
+      prBadgeColor = mergedStatusColor;
+    } else if (visibleChangeRequest.state === "open") {
+      prBadgeColor = theme.colors.statusSuccess;
+    } else if (visibleChangeRequest.state === "closed") {
+      prBadgeColor = theme.colors.statusDanger;
+    }
+
+    if (visibleChangeRequest.checksStatus === "failure") {
+      prChecksIcon = "X";
+      prChecksColor = theme.colors.statusDanger;
+    } else if (visibleChangeRequest.checksStatus === "success") {
+      prChecksIcon = "Check";
+      prChecksColor = theme.colors.statusSuccess;
+    } else if (visibleChangeRequest.checksStatus === "pending") {
+      prChecksIcon = "Clock";
+      prChecksColor = theme.colors.statusWarning;
+    }
+  }
+
+  const showHostSegment = Boolean(effectiveFields.showHost && showHostBadge && item.hostName);
+  const showBranchSegment = Boolean(effectiveFields.showProjectBranch && projectBranchText);
+
+  const hasMetaWrapContent =
+    showHostSegment ||
+    showBranchSegment ||
+    attributionBadgeNode !== null ||
+    urgencyMarkerNode !== null ||
+    guardMarkerNode !== null ||
+    setupStatusNode !== null ||
+    backgroundWorkNode !== null ||
+    diffStatNode !== null ||
+    modelAndModeNode !== null ||
+    visibleLabels.length > 0;
 
   return (
     <View
@@ -1115,178 +1693,402 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
         />
       ) : null}
 
-      {/* Main Navigation Click Area (Sibling #1 — NEVER contains nested Pressables) */}
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ selected: active }}
-        accessibilityLabel={item.title}
-        onPress={() => {
-          if (menuOpen) {
-            closeRowMenu();
-            return;
-          }
-          onOpenWorkspace(item);
-        }}
-        onLongPress={isCompactOrTouch ? () => setMobileDetailExpanded((prev) => !prev) : undefined}
-        style={({ pressed }) => [styles.mainClickArea, pressed && styles.pressedDim]}
-      >
-        {/* First Line: Pin + Status Dot + Title + Relative Time */}
-        <View style={[styles.firstLineRow, { paddingRight: titleRightClearance }]}>
-          <View style={styles.titleLeadingGroup}>
-            {item.pinned ? <Icon name="Pin" size={12} color={theme.colors.accent} /> : null}
-            {leadingStatusNode}
-            <Text
-              numberOfLines={titleLines}
-              style={[styles.titleText, { color: theme.colors.foreground }]}
-            >
-              {item.title}
-            </Text>
-          </View>
-
-          {relativeTime && !isUnclaimedOnTeamHost && !isCompactOrTouch ? (
-            <Text
-              numberOfLines={1}
-              style={[
-                styles.relativeTimeText,
-                {
-                  color: theme.colors.foregroundMuted,
-                  opacity: showKebab ? 0 : 1,
-                },
-              ]}
-            >
-              {relativeTime}
-            </Text>
-          ) : null}
-        </View>
-
-        {/* Second Line: Host · Project › Branch · Attribution Badge · Isolation/Guard Marker */}
-        <View style={styles.metaWrapRow}>
-          {showHostBadge && item.hostName ? (
-            <View style={styles.metaSegment}>
-              <Icon name="Server" size={11} color={theme.colors.foregroundMuted} />
-              <Text
-                numberOfLines={1}
-                style={[styles.metaMutedText, { color: theme.colors.foregroundMuted }]}
-              >
-                {item.hostName}
-              </Text>
-              <Text style={[styles.metaDotSep, { color: theme.colors.foregroundMuted }]}>·</Text>
-            </View>
-          ) : null}
-
-          {projectBranchText ? (
-            <View style={styles.metaSegmentShrink}>
-              {item.gitDirty ? (
-                <View
-                  accessibilityLabel={t("sidebarRow.dirtyChangesLabel")}
-                  style={[styles.dirtyDot, { backgroundColor: theme.colors.statusWarning }]}
-                />
-              ) : null}
-              <Text
-                numberOfLines={1}
-                style={[
-                  styles.metaBranchText,
-                  {
-                    color: theme.colors.foregroundMuted,
-                    fontFamily: mono,
-                  },
-                ]}
-              >
-                {projectBranchText}
-              </Text>
-              {(item.gitAhead ?? 0) > 0 || (item.gitBehind ?? 0) > 0 ? (
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.metaSyncCountText,
-                    { color: theme.colors.foregroundMuted, fontFamily: mono },
-                  ]}
-                >
-                  {`${(item.gitAhead ?? 0) > 0 ? `↑${item.gitAhead}` : ""}${(item.gitBehind ?? 0) > 0 ? `↓${item.gitBehind}` : ""}`}
-                </Text>
-              ) : null}
-              <Text style={[styles.metaDotSep, { color: theme.colors.foregroundMuted }]}>·</Text>
-            </View>
-          ) : null}
-
-          {/* Attribution Badge */}
-          {attributionBadgeNode}
-
-          {/* Single Highest-Priority Triage / Cache Urgency Badge */}
-          {urgencyMarkerNode}
-
-          {/* Guard / Worktree Isolation Marker */}
-          {guardMarkerNode}
-        </View>
-      </Pressable>
-
-      {/* Sibling #2: Right-Side Quick Actions (Strictly sibling Pressables, never nested) */}
-      <View
-        pointerEvents={showActionOverlay ? "box-none" : "none"}
-        style={[
-          styles.trailingActionsOverlay,
-          {
-            opacity: showActionOverlay ? 1 : 0,
-            backgroundColor: rowBackground,
-          },
-        ]}
-      >
-        {isUnclaimedOnTeamHost ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("sidebarRow.claimAction")}
-            disabled={assigningBusy}
-            onPress={handlePressQuickClaim}
-            hitSlop={4}
-            style={({ pressed }) => [
-              styles.claimQuickBtn,
-              {
-                minHeight: isCompactOrTouch ? 28 : 22,
-                backgroundColor: theme.colors.surface2,
-                borderColor: theme.colors.accent,
-              },
-              assigningBusy && styles.disabledDim,
-              pressed && styles.pressedDim,
-            ]}
-          >
-            <Icon name="UserCheck" size={11} color={theme.colors.accent} />
-            <Text
-              numberOfLines={1}
-              style={[styles.claimQuickBtnText, { color: theme.colors.accent }]}
-            >
-              {assigningBusy ? t("sidebarRow.claimingAction") : t("sidebarRow.claimAction")}
-            </Text>
-          </Pressable>
-        ) : null}
-
-        {isCompactOrTouch ? (
-          <RowIconButton
-            icon="Info"
-            label={t("sidebarRow.detailsAction")}
-            compactTouch
-            active={mobileDetailExpanded}
-            theme={theme}
-            onPress={() => setMobileDetailExpanded((prev) => !prev)}
-          />
-        ) : null}
-
-        {showKebab ? (
-          <RowIconButton
-            icon="Ellipsis"
-            label={t("sidebarRow.moreActions")}
+      <View style={styles.rowHorizontalTrack}>
+        {/* Optional Leading Batch Selection Checkbox (Strictly sibling Pressable) */}
+        {batchSelectMode ? (
+          <BatchSelectCheckbox
+            selected={batchSelected}
+            forbidden={isActiveRunning}
+            label={
+              isActiveRunning
+                ? t("sidebarRow.batchForbiddenRunningHint")
+                : t("sidebarRow.batchSelectLabel", { title: item.title })
+            }
             compactTouch={isCompactOrTouch}
-            active={menuOpen}
             theme={theme}
             onPress={() => {
-              if (menuOpen) {
-                closeRowMenu();
-              } else {
-                openMenuWithPlacement("main", true);
+              if (isActiveRunning) {
+                toast.show(t("sidebarRow.batchForbiddenRunningHint"), { variant: "warning" });
+                return;
               }
+              onToggleBatchSelect?.(item.key);
             }}
           />
         ) : null}
+
+        <View style={styles.rowMainColumn}>
+          {/* Main Navigation Click Area (Sibling #1 — NEVER contains nested Pressables) */}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ selected: batchSelectMode ? batchSelected : active }}
+            accessibilityLabel={item.title}
+            onPress={() => {
+              if (menuOpen) {
+                closeRowMenu();
+                return;
+              }
+              if (batchSelectMode) {
+                if (isActiveRunning) {
+                  toast.show(t("sidebarRow.batchForbiddenRunningHint"), { variant: "warning" });
+                  return;
+                }
+                onToggleBatchSelect?.(item.key);
+                return;
+              }
+              onOpenWorkspace(item);
+            }}
+            onLongPress={
+              isCompactOrTouch && !batchSelectMode
+                ? () => setMobileDetailExpanded((prev) => !prev)
+                : undefined
+            }
+            style={({ pressed }) => [
+              styles.mainClickArea,
+              batchSelectMode && styles.mainClickAreaBatch,
+              hasQuickLinksStrip && styles.mainClickAreaWithLinks,
+              pressed && styles.pressedDim,
+            ]}
+          >
+            {/* First Line: Pin + Status Dot + Title + Relative Time */}
+            <View style={[styles.firstLineRow, { paddingRight: titleRightClearance }]}>
+              <View style={styles.titleLeadingGroup}>
+                {item.pinned ? <Icon name="Pin" size={12} color={theme.colors.accent} /> : null}
+                {leadingStatusNode}
+                <Text
+                  numberOfLines={titleLines}
+                  style={[styles.titleText, { color: theme.colors.foreground }]}
+                >
+                  {item.title}
+                </Text>
+              </View>
+
+              {relativeTime && !isUnclaimedOnTeamHost && !isCompactOrTouch && !batchSelectMode ? (
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.relativeTimeText,
+                    {
+                      color: theme.colors.foregroundMuted,
+                      opacity: showKebab ? 0 : 1,
+                    },
+                  ]}
+                >
+                  {relativeTime}
+                </Text>
+              ) : null}
+            </View>
+
+            {/* Second Line: Structured Metadata Wrap Row (zero standalone leading/trailing dots) */}
+            {hasMetaWrapContent ? (
+              <View style={styles.metaWrapRow}>
+                {showHostSegment ? (
+                  <View style={styles.metaSegment}>
+                    <Icon name="Server" size={11} color={hostIdentityColor} />
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.metaMutedText, { color: hostIdentityColor }]}
+                    >
+                      {item.hostName}
+                    </Text>
+                  </View>
+                ) : null}
+
+                {showBranchSegment ? (
+                  <View style={styles.metaSegmentShrink}>
+                    {item.gitDirty ? (
+                      <View
+                        accessibilityLabel={t("sidebarRow.dirtyChangesLabel")}
+                        style={[styles.dirtyDot, { backgroundColor: theme.colors.statusWarning }]}
+                      />
+                    ) : null}
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.metaBranchText,
+                        {
+                          color: theme.colors.foregroundMuted,
+                          fontFamily: mono,
+                        },
+                      ]}
+                    >
+                      {projectBranchText}
+                    </Text>
+                    {(item.gitAhead ?? 0) > 0 || (item.gitBehind ?? 0) > 0 ? (
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.metaSyncCountText,
+                          { color: theme.colors.foregroundMuted, fontFamily: mono },
+                        ]}
+                      >
+                        {`${(item.gitAhead ?? 0) > 0 ? `↑${item.gitAhead}` : ""}${(item.gitBehind ?? 0) > 0 ? `↓${item.gitBehind}` : ""}`}
+                      </Text>
+                    ) : null}
+                  </View>
+                ) : null}
+
+                {attributionBadgeNode}
+                {urgencyMarkerNode}
+                {guardMarkerNode}
+                {setupStatusNode}
+                {backgroundWorkNode}
+                {diffStatNode}
+                {modelAndModeNode}
+
+                {visibleLabels.map((lbl) => (
+                  <WorkspaceLabelPill
+                    key={lbl}
+                    label={lbl}
+                    catalog={labelColorsForHost}
+                    isDark={isDark}
+                    theme={theme}
+                  />
+                ))}
+
+                {overflowLabelCount > 0 ? (
+                  <View
+                    style={[
+                      styles.inlinePillBadge,
+                      {
+                        backgroundColor: theme.colors.surface2,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.inlinePillText,
+                        { color: theme.colors.foregroundMuted, fontFamily: mono },
+                      ]}
+                    >
+                      +{overflowLabelCount}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+
+            {/* Optional 1-line Workspace Note Preview */}
+            {effectiveFields.showNote && item.note ? (
+              <View style={styles.previewLineRow}>
+                <Icon name="FileText" size={10} color={theme.colors.foregroundMuted} />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.previewLineText, { color: theme.colors.foregroundMuted }]}
+                >
+                  {item.note}
+                </Text>
+              </View>
+            ) : null}
+
+            {/* Optional 1-line Unread Result Summary Preview */}
+            {unreadSummaryText ? (
+              <View style={styles.previewLineRow}>
+                <Icon name="CornerDownRight" size={10} color={theme.colors.foregroundMuted} />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.previewLineText, { color: theme.colors.foregroundMuted }]}
+                >
+                  {unreadSummaryText}
+                </Text>
+              </View>
+            ) : null}
+          </Pressable>
+
+          {/* Sibling #1B: Interactive Forge & Service Port Strip (Outside mainClickArea Pressable) */}
+          {hasQuickLinksStrip && !batchSelectMode ? (
+            <View style={styles.quickLinksStrip}>
+              {visibleChangeRequest ? (
+                <InteractiveLinkChip
+                  label={prBadgeLabel}
+                  accessibilityLabel={t("sidebarRow.openExternalLinkLabel", {
+                    label: prBadgeLabel,
+                  })}
+                  icon={prBadgeIcon}
+                  iconColor={prBadgeColor}
+                  trailingIcon={prChecksIcon}
+                  trailingIconColor={prChecksColor}
+                  textColor={prBadgeColor}
+                  monoFont={mono}
+                  compactTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => handleOpenExternalSafe(visibleChangeRequest.url)}
+                />
+              ) : null}
+
+              {visiblePrConflict && item.changeRequest ? (
+                <InteractiveLinkChip
+                  label={t("sidebarRow.prConflictBadge")}
+                  accessibilityLabel={t("sidebarRow.openExternalLinkLabel", {
+                    label: t("sidebarRow.prConflictBadge"),
+                  })}
+                  icon="AlertTriangle"
+                  textColor={theme.colors.statusDanger}
+                  compactTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => handleOpenExternalSafe(item.changeRequest!.url)}
+                />
+              ) : null}
+
+              {visibleIssues.map((issue) =>
+                issue.url ? (
+                  <InteractiveLinkChip
+                    key={`${issue.kind}:${issue.number}`}
+                    label={issue.label}
+                    accessibilityLabel={t("sidebarRow.openExternalLinkLabel", {
+                      label: issue.label,
+                    })}
+                    textColor={theme.colors.foregroundMuted}
+                    monoFont={mono}
+                    compactTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() => handleOpenExternalSafe(issue.url!)}
+                  />
+                ) : (
+                  <View
+                    key={`${issue.kind}:${issue.number}`}
+                    style={[
+                      styles.inlinePillBadge,
+                      {
+                        backgroundColor: theme.colors.surface2,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.inlinePillText,
+                        { color: theme.colors.foregroundMuted, fontFamily: mono },
+                      ]}
+                    >
+                      {issue.label}
+                    </Text>
+                  </View>
+                ),
+              )}
+
+              {visiblePorts.map((svc) => {
+                let portColor = theme.colors.accent;
+                if (svc.status === "healthy") {
+                  portColor = theme.colors.statusSuccess;
+                } else if (svc.status === "error") {
+                  portColor = theme.colors.statusDanger;
+                }
+                const portText = `:${svc.port}`;
+                if (svc.proxyUrl) {
+                  return (
+                    <InteractiveLinkChip
+                      key={`${svc.scriptName}:${svc.port}`}
+                      label={portText}
+                      accessibilityLabel={t("sidebarRow.openExternalLinkLabel", {
+                        label: `${svc.scriptName} ${portText}`,
+                      })}
+                      icon="Globe"
+                      textColor={portColor}
+                      monoFont={mono}
+                      compactTouch={isCompactOrTouch}
+                      theme={theme}
+                      onPress={() => handleOpenExternalSafe(svc.proxyUrl!)}
+                    />
+                  );
+                }
+                return (
+                  <View
+                    key={`${svc.scriptName}:${svc.port}`}
+                    style={[
+                      styles.inlinePillBadge,
+                      {
+                        backgroundColor: theme.colors.surface2,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Icon name="Globe" size={10} color={portColor} />
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.inlinePillText, { color: portColor, fontFamily: mono }]}
+                    >
+                      {portText}
+                    </Text>
+                  </View>
+                );
+              })}
+            </View>
+          ) : null}
+        </View>
       </View>
+
+      {/* Sibling #2: Right-Side Quick Actions (Strictly sibling Pressables, never nested) */}
+      {!batchSelectMode ? (
+        <View
+          pointerEvents={showActionOverlay ? "box-none" : "none"}
+          style={[
+            styles.trailingActionsOverlay,
+            {
+              opacity: showActionOverlay ? 1 : 0,
+              backgroundColor: rowBackground,
+            },
+          ]}
+        >
+          {isUnclaimedOnTeamHost ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("sidebarRow.claimAction")}
+              disabled={assigningBusy}
+              onPress={handlePressQuickClaim}
+              hitSlop={4}
+              style={({ pressed }) => [
+                styles.claimQuickBtn,
+                {
+                  minHeight: isCompactOrTouch ? 28 : 22,
+                  backgroundColor: theme.colors.surface2,
+                  borderColor: theme.colors.accent,
+                },
+                assigningBusy && styles.disabledDim,
+                pressed && styles.pressedDim,
+              ]}
+            >
+              <Icon name="UserCheck" size={11} color={theme.colors.accent} />
+              <Text
+                numberOfLines={1}
+                style={[styles.claimQuickBtnText, { color: theme.colors.accent }]}
+              >
+                {assigningBusy ? t("sidebarRow.claimingAction") : t("sidebarRow.claimAction")}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {isCompactOrTouch ? (
+            <RowIconButton
+              icon="Info"
+              label={t("sidebarRow.detailsAction")}
+              compactTouch
+              active={mobileDetailExpanded}
+              theme={theme}
+              onPress={() => setMobileDetailExpanded((prev) => !prev)}
+            />
+          ) : null}
+
+          {showKebab ? (
+            <RowIconButton
+              icon="Ellipsis"
+              label={t("sidebarRow.moreActions")}
+              compactTouch={isCompactOrTouch}
+              active={menuOpen}
+              theme={theme}
+              onPress={() => {
+                if (menuOpen) {
+                  closeRowMenu();
+                } else {
+                  openMenuWithPlacement("main", true);
+                }
+              }}
+            />
+          ) : null}
+        </View>
+      ) : null}
 
       {/* Sibling #3: Inline Rename Bar */}
       {renaming ? (
@@ -1343,6 +2145,77 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
               isCompactOrTouch={isCompactOrTouch}
               theme={theme}
               onPress={() => void handleSubmitRename()}
+            />
+          </View>
+        </View>
+      ) : null}
+
+      {/* Sibling #3B: Inline Workspace Note Editor */}
+      {editingNote ? (
+        <View
+          style={[
+            styles.inlineBar,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderTopColor: theme.colors.border,
+            },
+          ]}
+        >
+          <TextInput
+            value={noteDraft}
+            onChangeText={setNoteDraft}
+            maxLength={MAX_WORKSPACE_NOTE_CODE_POINTS}
+            placeholder={t("sidebarRow.notePlaceholder")}
+            placeholderTextColor={theme.colors.foregroundMuted}
+            autoFocus
+            editable={!savingNote}
+            onKeyPress={handleNoteKeyPress}
+            onSubmitEditing={() => void handleSubmitNote(noteDraft)}
+            {...(Platform.OS === "web"
+              ? ({
+                  onCompositionStart: () => {
+                    noteImeComposingRef.current = true;
+                  },
+                  onCompositionEnd: () => {
+                    noteImeComposingRef.current = false;
+                  },
+                } as object)
+              : {})}
+            style={[
+              styles.renameInput,
+              {
+                color: theme.colors.foreground,
+                backgroundColor: theme.colors.surface0,
+                borderColor: theme.colors.border,
+              },
+            ]}
+          />
+          <View style={styles.inlineConfirmBtns}>
+            {item.note ? (
+              <InlineSmallButton
+                label={t("sidebarRow.noteClearAction")}
+                variant="ghost"
+                disabled={savingNote}
+                isCompactOrTouch={isCompactOrTouch}
+                theme={theme}
+                onPress={() => void handleSubmitNote(null)}
+              />
+            ) : null}
+            <InlineSmallButton
+              label={t("sidebarRow.cancelAction")}
+              variant="ghost"
+              disabled={savingNote}
+              isCompactOrTouch={isCompactOrTouch}
+              theme={theme}
+              onPress={() => setEditingNote(false)}
+            />
+            <InlineSmallButton
+              label={savingNote ? t("sidebarRow.noteSavingAction") : t("sidebarRow.noteSaveAction")}
+              variant="secondary"
+              disabled={savingNote}
+              isCompactOrTouch={isCompactOrTouch}
+              theme={theme}
+              onPress={() => void handleSubmitNote(noteDraft)}
             />
           </View>
         </View>
@@ -1476,25 +2349,27 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
           {item.labels.length > 0 ? (
             <View style={styles.mobileLabelsWrap}>
               {item.labels.map((tag) => (
-                <View
+                <WorkspaceLabelPill
                   key={tag}
-                  style={[
-                    styles.inlinePillBadge,
-                    {
-                      backgroundColor: theme.colors.surface2,
-                      borderColor: theme.colors.border,
-                    },
-                  ]}
-                >
-                  <Text style={[styles.inlinePillText, { color: theme.colors.foregroundMuted }]}>
-                    {tag}
-                  </Text>
-                </View>
+                  label={tag}
+                  catalog={labelColorsForHost}
+                  isDark={isDark}
+                  theme={theme}
+                />
               ))}
             </View>
           ) : null}
-          {handoffBrief ? (
-            <View style={styles.inlineConfirmBtns}>
+          <View style={styles.mobileActionsWrap}>
+            {item.changeRequest ? (
+              <InlineSmallButton
+                label={t("sidebarRow.menuOpenPr")}
+                variant="secondary"
+                isCompactOrTouch={isCompactOrTouch}
+                theme={theme}
+                onPress={() => handleOpenExternalSafe(item.changeRequest!.url)}
+              />
+            ) : null}
+            {handoffBrief ? (
               <InlineSmallButton
                 label={t("handoff.copyAction")}
                 variant="secondary"
@@ -1502,8 +2377,8 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                 theme={theme}
                 onPress={() => void handleCopyHandoff()}
               />
-            </View>
-          ) : null}
+            ) : null}
+          </View>
         </View>
       ) : null}
 
@@ -1561,6 +2436,27 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                 theme={theme}
                 onPress={handleBeginRename}
               />
+
+              <MenuRowButton
+                icon="FileText"
+                label={item.note ? t("sidebarRow.menuEditNote") : t("sidebarRow.menuAddNote")}
+                isCompactOrTouch={isCompactOrTouch}
+                theme={theme}
+                onPress={handleBeginEditNote}
+              />
+
+              {item.changeRequest ? (
+                <MenuRowButton
+                  icon="ExternalLink"
+                  label={t("sidebarRow.menuOpenPr")}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => {
+                    closeRowMenu();
+                    handleOpenExternalSafe(item.changeRequest!.url);
+                  }}
+                />
+              ) : null}
 
               {item.cwd ? (
                 <MenuRowButton
@@ -1658,6 +2554,63 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
         </View>
       ) : null}
     </View>
+  );
+});
+
+const BatchSelectCheckbox = memo(function BatchSelectCheckbox({
+  selected,
+  forbidden,
+  label,
+  compactTouch,
+  theme,
+  onPress,
+}: {
+  selected: boolean;
+  forbidden: boolean;
+  label: string;
+  compactTouch: boolean;
+  theme: PluginTheme;
+  onPress(): void;
+}) {
+  const [hovered, setHovered] = useState(false);
+
+  let boxBg = "transparent";
+  let boxBorder = theme.colors.border;
+  if (selected) {
+    boxBg = theme.colors.accent;
+    boxBorder = theme.colors.accent;
+  } else if (hovered && !forbidden) {
+    boxBg = theme.colors.surface2;
+    boxBorder = theme.colors.foregroundMuted;
+  }
+
+  return (
+    <Pressable
+      accessibilityRole="checkbox"
+      accessibilityState={{ checked: selected, disabled: forbidden }}
+      accessibilityLabel={label}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.batchCheckboxSlot,
+        { minWidth: compactTouch ? 36 : 32 },
+        forbidden && styles.disabledDim,
+        pressed && !forbidden && styles.pressedDim,
+      ]}
+    >
+      <View
+        style={[
+          styles.batchCheckboxBox,
+          {
+            backgroundColor: boxBg,
+            borderColor: boxBorder,
+          },
+        ]}
+      >
+        {selected ? <Icon name="Check" size={11} color={theme.colors.accentForeground} /> : null}
+      </View>
+    </Pressable>
   );
 });
 
@@ -1852,11 +2805,50 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     zIndex: 5,
   },
+  rowHorizontalTrack: {
+    flexDirection: "row",
+    alignItems: "stretch",
+  },
+  batchCheckboxSlot: {
+    paddingLeft: 8,
+    paddingVertical: 8,
+    alignItems: "center",
+    justifyContent: "flex-start",
+  },
+  batchCheckboxBox: {
+    width: 16,
+    height: 16,
+    marginTop: 2,
+    borderRadius: 4,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  rowMainColumn: {
+    flex: 1,
+    minWidth: 0,
+  },
   mainClickArea: {
     paddingVertical: 8,
     paddingLeft: 12,
     paddingRight: 8,
     gap: 4,
+  },
+  mainClickAreaBatch: {
+    paddingLeft: 4,
+  },
+  mainClickAreaWithLinks: {
+    paddingBottom: 4,
+  },
+  quickLinksStrip: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    columnGap: 6,
+    rowGap: 4,
+    paddingLeft: 12,
+    paddingRight: 8,
+    paddingBottom: 8,
   },
   firstLineRow: {
     flexDirection: "row",
@@ -1895,7 +2887,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
-    columnGap: 4,
+    columnGap: 6,
     rowGap: 4,
   },
   metaSegment: {
@@ -1934,10 +2926,6 @@ const styles = StyleSheet.create({
     fontWeight: "400",
     fontVariant: ["tabular-nums"],
   },
-  metaDotSep: {
-    fontSize: 11,
-    lineHeight: 16,
-  },
   ownerHandleText: {
     fontSize: 11,
     lineHeight: 16,
@@ -1957,6 +2945,18 @@ const styles = StyleSheet.create({
     lineHeight: 14,
     fontWeight: "400",
     fontVariant: ["tabular-nums"],
+  },
+  previewLineRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    minWidth: 0,
+  },
+  previewLineText: {
+    flex: 1,
+    fontSize: 11,
+    lineHeight: 16,
+    fontWeight: "400",
   },
   trailingActionsOverlay: {
     position: "absolute",
@@ -2057,6 +3057,12 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     gap: 4,
     paddingTop: 4,
+  },
+  mobileActionsWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: 8,
   },
   floatingMenu: {
     position: "absolute",

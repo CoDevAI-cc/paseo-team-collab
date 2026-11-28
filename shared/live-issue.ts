@@ -46,12 +46,12 @@ function unwrapEntry(raw: unknown): {
   const obj = raw as Record<string, unknown>;
   const item =
     obj.item && typeof obj.item === "object" ? (obj.item as Record<string, unknown>) : obj;
-  const rawTs =
-    typeof obj.timestamp === "string"
-      ? obj.timestamp
-      : typeof item.timestamp === "string"
-        ? item.timestamp
-        : null;
+  let rawTs: string | null = null;
+  if (typeof obj.timestamp === "string") {
+    rawTs = obj.timestamp;
+  } else if (typeof item.timestamp === "string") {
+    rawTs = item.timestamp;
+  }
   const parsedTs = rawTs ? Date.parse(rawTs) : Number.NaN;
   return {
     item,

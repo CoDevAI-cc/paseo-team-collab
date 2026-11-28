@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import type {
   ClientNotificationFilter,
   ClientNotificationFilterResponse,
+  SavedSidebarView,
   TeamCollabSidebarSnapshotOutput,
   TeamCollabTriageMarkReadInput,
   TeamCollabTriageMarkReadOutput,
@@ -22,6 +23,7 @@ export interface TeamCollabHostEntry {
     memberId: string | null,
   ): Promise<TeamCollabWorkspaceAssignOutput>;
   fetchSnapshot(workspaceIds?: string[]): Promise<TeamCollabSidebarSnapshotOutput>;
+  saveSavedViews?(views: readonly SavedSidebarView[]): Promise<{ savedViews: SavedSidebarView[] }>;
   fetchTriageSnapshot?(
     input?: Partial<TeamCollabTriageSnapshotInput>,
   ): Promise<TeamCollabTriageSnapshotOutput>;
@@ -47,6 +49,7 @@ export interface RegisterTeamCollabHostInput {
     memberId: string | null,
   ): Promise<TeamCollabWorkspaceAssignOutput>;
   fetchSnapshot(workspaceIds?: string[]): Promise<TeamCollabSidebarSnapshotOutput>;
+  saveSavedViews?(views: readonly SavedSidebarView[]): Promise<{ savedViews: SavedSidebarView[] }>;
   fetchTriageSnapshot?(
     input?: Partial<TeamCollabTriageSnapshotInput>,
   ): Promise<TeamCollabTriageSnapshotOutput>;
@@ -160,6 +163,7 @@ function rebuildAndEmitHostSnapshot(state: GlobalRegistryV1State): void {
         hostId: record.entry.hostId,
         assignWorkspace: record.entry.assignWorkspace,
         fetchSnapshot: record.entry.fetchSnapshot,
+        ...(record.entry.saveSavedViews ? { saveSavedViews: record.entry.saveSavedViews } : {}),
         ...(record.entry.fetchTriageSnapshot
           ? { fetchTriageSnapshot: record.entry.fetchTriageSnapshot }
           : {}),
@@ -219,6 +223,8 @@ function mergePartialSnapshot(
     incoming.handoffs !== undefined || previous.handoffs !== undefined
       ? Array.from(handoffMap.values())
       : undefined;
+  const mergedLabelColors = incoming.labelColors ?? previous.labelColors;
+  const mergedSavedViews = incoming.savedViews ?? previous.savedViews;
 
   return {
     hostId: incoming.hostId,
@@ -229,6 +235,8 @@ function mergePartialSnapshot(
     workspaceGuards: Array.from(guardMap.values()),
     ...(mergedBudgetStatuses !== undefined ? { budgetStatuses: mergedBudgetStatuses } : {}),
     ...(mergedHandoffs !== undefined ? { handoffs: mergedHandoffs } : {}),
+    ...(mergedLabelColors !== undefined ? { labelColors: mergedLabelColors } : {}),
+    ...(mergedSavedViews !== undefined ? { savedViews: mergedSavedViews } : {}),
   };
 }
 
@@ -255,6 +263,21 @@ export function registerTeamCollabHost(
       }
       return snap;
     },
+    ...(input.saveSavedViews
+      ? {
+          saveSavedViews: async (views) => {
+            const res = await input.saveSavedViews!(views);
+            if (!disposed && entry.latestSnapshot) {
+              entry.latestSnapshot = {
+                ...entry.latestSnapshot,
+                savedViews: res.savedViews,
+              };
+              rebuildAndEmitHostSnapshot(state);
+            }
+            return res;
+          },
+        }
+      : {}),
     ...(input.fetchTriageSnapshot
       ? {
           fetchTriageSnapshot: async (triageInput) => {

@@ -16,6 +16,12 @@ import type { PluginHostProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { CacheWarmthEntry, CacheWarmthState } from "../shared/contracts.js";
+import {
+  isDarkSurface,
+  resolveMergedStatusColor,
+  resolveWorkspaceLabelColors,
+  type IdentityColorName,
+} from "../shared/identity-palette.js";
 
 export type DateRangePreset = "7d" | "30d" | "90d" | "all";
 
@@ -388,7 +394,36 @@ export function SegmentedTabs<Value extends string>({
   );
 }
 
-export type StatusTone = "neutral" | "success" | "warning" | "danger" | "accent";
+export type RunElapsedParts =
+  | { readonly kind: "under_minute" }
+  | { readonly kind: "minutes"; readonly mins: number }
+  | { readonly kind: "hours"; readonly hours: number }
+  | { readonly kind: "hours_minutes"; readonly hours: number; readonly mins: number };
+
+export function computeRunElapsedParts(
+  startedAtMs: number | null | undefined,
+  nowMs: number,
+): RunElapsedParts | null {
+  if (typeof startedAtMs !== "number" || !Number.isFinite(startedAtMs) || startedAtMs <= 0) {
+    return null;
+  }
+  const elapsedMs = Math.max(0, nowMs - startedAtMs);
+  if (elapsedMs < 60_000) {
+    return { kind: "under_minute" };
+  }
+  const totalMins = Math.floor(elapsedMs / 60_000);
+  if (totalMins < 60) {
+    return { kind: "minutes", mins: totalMins };
+  }
+  const hours = Math.floor(totalMins / 60);
+  const remMins = totalMins % 60;
+  if (remMins === 0) {
+    return { kind: "hours", hours };
+  }
+  return { kind: "hours_minutes", hours, mins: remMins };
+}
+
+export type StatusTone = "neutral" | "success" | "warning" | "danger" | "accent" | "merged";
 
 export const StatusTag = memo(function StatusTag({
   label,
@@ -415,6 +450,8 @@ export const StatusTag = memo(function StatusTag({
         return theme.colors.statusDanger;
       case "accent":
         return theme.colors.accent;
+      case "merged":
+        return resolveMergedStatusColor(isDarkSurface(theme.colors.surface0));
       case "neutral":
       default:
         return theme.colors.foregroundMuted;
@@ -445,6 +482,115 @@ export const StatusTag = memo(function StatusTag({
         {label}
       </Text>
     </View>
+  );
+});
+
+export const WorkspaceLabelPill = memo(function WorkspaceLabelPill({
+  label,
+  catalog,
+  isDark,
+  monoFont,
+  theme,
+}: {
+  label: string;
+  catalog?: ReadonlyMap<string, IdentityColorName> | null;
+  isDark: boolean;
+  monoFont?: string;
+  theme: PluginTheme;
+}) {
+  const resolved = catalog ? resolveWorkspaceLabelColors(label, catalog, isDark) : null;
+  const bg = resolved ? resolved.backgroundColor : theme.colors.surface2;
+  const fg = resolved ? resolved.foreground : theme.colors.foregroundMuted;
+  const border = resolved ? "transparent" : theme.colors.border;
+
+  return (
+    <View
+      style={[
+        uiStyles.inlinePill,
+        {
+          backgroundColor: bg,
+          borderColor: border,
+        },
+      ]}
+    >
+      <Text
+        numberOfLines={1}
+        style={[
+          uiStyles.inlinePillText,
+          {
+            color: fg,
+            fontFamily: monoFont,
+          },
+        ]}
+      >
+        {label}
+      </Text>
+    </View>
+  );
+});
+
+export const InteractiveLinkChip = memo(function InteractiveLinkChip({
+  label,
+  accessibilityLabel,
+  icon,
+  iconColor,
+  trailingIcon,
+  trailingIconColor,
+  textColor,
+  monoFont,
+  compactTouch = false,
+  theme,
+  onPress,
+}: {
+  label: string;
+  accessibilityLabel?: string;
+  icon?: string;
+  iconColor?: string;
+  trailingIcon?: string;
+  trailingIconColor?: string;
+  textColor: string;
+  monoFont?: string;
+  compactTouch?: boolean;
+  theme: PluginTheme;
+  onPress(): void;
+}) {
+  const [hovered, setHovered] = useState(false);
+
+  return (
+    <Pressable
+      accessibilityRole="link"
+      accessibilityLabel={accessibilityLabel ?? label}
+      hitSlop={4}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPress={onPress}
+      style={({ pressed }) => [
+        uiStyles.inlinePill,
+        {
+          minHeight: compactTouch ? 24 : 20,
+          backgroundColor: hovered ? theme.colors.surface1 : theme.colors.surface2,
+          borderColor: hovered ? textColor : theme.colors.border,
+        },
+        pressed && uiStyles.pressed,
+      ]}
+    >
+      {icon ? <Icon name={icon} size={10} color={iconColor ?? textColor} /> : null}
+      <Text
+        numberOfLines={1}
+        style={[
+          uiStyles.inlinePillText,
+          {
+            color: textColor,
+            fontFamily: monoFont,
+          },
+        ]}
+      >
+        {label}
+      </Text>
+      {trailingIcon ? (
+        <Icon name={trailingIcon} size={10} color={trailingIconColor ?? textColor} />
+      ) : null}
+    </Pressable>
   );
 });
 
@@ -653,6 +799,21 @@ const uiStyles = StyleSheet.create({
   },
   tagText: {
     fontSize: 11,
+    fontWeight: "400",
+    fontVariant: ["tabular-nums"],
+  },
+  inlinePill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  inlinePillText: {
+    fontSize: 11,
+    lineHeight: 14,
     fontWeight: "400",
     fontVariant: ["tabular-nums"],
   },
