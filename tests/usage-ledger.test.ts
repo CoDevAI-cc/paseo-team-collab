@@ -324,6 +324,7 @@ describe("UsageLedger (node:sqlite) & full plugin integration", () => {
       registerProvider: () => {},
       registerUsageSource: () => {},
       registerWorktreeManager: () => () => {},
+      registerTunnelProvider: () => () => {},
       notifications: {
         send: async () => ({ status: "sent", notificationId: "n_test" }),
       },

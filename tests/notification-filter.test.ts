@@ -60,6 +60,7 @@ describe("team-collab notification filter contracts & server fallback", () => {
       registerProvider: () => () => {},
       registerUsageSource: () => () => {},
       registerWorktreeManager: () => () => {},
+      registerTunnelProvider: () => () => {},
       notifications: {
         send: async () => ({ status: "sent", notificationId: "n1" }),
       },

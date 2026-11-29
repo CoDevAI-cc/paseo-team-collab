@@ -408,6 +408,7 @@ describe("server/triage-monitor & index.server integration", () => {
       registerProvider: () => {},
       registerUsageSource: () => {},
       registerWorktreeManager: () => () => {},
+      registerTunnelProvider: () => () => {},
       notifications: {
         send: async (input) => {
           sentNotifications.push(input);
