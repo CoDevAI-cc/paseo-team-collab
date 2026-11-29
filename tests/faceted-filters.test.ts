@@ -9,11 +9,18 @@ import * as Contracts from "../shared/contracts.js";
 import {
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  parseWorkspaceColorMetadata,
+  parseWorkspaceIconMetadata,
   parseWorkspaceNoteMetadata,
+  sanitizeWorkspaceColorInput,
+  sanitizeWorkspaceIconInput,
   sanitizeWorkspaceNoteInput,
   SavedSidebarViewSchema,
   sidebarDevicePreferencesSettings,
+  TEAM_COLLAB_COLOR_META_KEY,
+  TEAM_COLLAB_ICON_META_KEY,
   TEAM_COLLAB_NOTE_META_KEY,
+  WORKSPACE_ICON_NAMES,
   teamCollabSidebarSavedViewsSetRpc,
   teamCollabSidebarSnapshotRpc,
   teamCollabTriageSnapshotRpc,
@@ -161,6 +168,23 @@ describe("shared/faceted-filters, settings/contracts extensions & SavedViewsStor
     const truncated = sanitizeWorkspaceNoteInput(emoji285);
     expect(truncated).not.toBeNull();
     expect(Array.from(truncated!).length).toBe(280);
+
+    // Workspace icon & color metadata sanitization and parsing
+    expect(WORKSPACE_ICON_NAMES.length).toBeGreaterThanOrEqual(12);
+    expect(sanitizeWorkspaceIconInput("  Rocket  ")).toBe("Rocket");
+    expect(sanitizeWorkspaceIconInput("invalid-icon")).toBeNull();
+    expect(sanitizeWorkspaceIconInput("")).toBeNull();
+    expect(parseWorkspaceIconMetadata(null)).toBeNull();
+    expect(parseWorkspaceIconMetadata({ [TEAM_COLLAB_ICON_META_KEY]: "Code2" })).toBe("Code2");
+    expect(parseWorkspaceIconMetadata({ [TEAM_COLLAB_ICON_META_KEY]: "123Bad" })).toBeNull();
+
+    expect(sanitizeWorkspaceColorInput("  SKY ")).toBe("sky");
+    expect(sanitizeWorkspaceColorInput("neon-pink")).toBeNull();
+    expect(parseWorkspaceColorMetadata(null)).toBeNull();
+    expect(parseWorkspaceColorMetadata({ [TEAM_COLLAB_COLOR_META_KEY]: "Emerald" })).toBe(
+      "emerald",
+    );
+    expect(parseWorkspaceColorMetadata({ [TEAM_COLLAB_COLOR_META_KEY]: "unknown" })).toBeNull();
   });
 
   it("extracts leading Emoji and prefix:value label groups and evaluates 5-dimension faceted filters + cross-dimension counts", () => {

@@ -1,9 +1,35 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
+import { IDENTITY_COLOR_NAMES, type IdentityColorName } from "./identity-palette.js";
 
 export const TEAM_COLLAB_OWNER_META_KEY = "team-collab.owner" as const;
 export const TEAM_COLLAB_NOTE_META_KEY = "team-collab.note" as const;
+export const TEAM_COLLAB_ICON_META_KEY = "team-collab.icon" as const;
+export const TEAM_COLLAB_COLOR_META_KEY = "team-collab.color" as const;
 export const MAX_WORKSPACE_NOTE_CODE_POINTS = 280 as const;
+
+export const WORKSPACE_ICON_NAMES = [
+  "Rocket",
+  "Bug",
+  "Flame",
+  "Wrench",
+  "Sparkles",
+  "Code2",
+  "Terminal",
+  "Database",
+  "Globe",
+  "Server",
+  "Shield",
+  "FlaskConical",
+  "Layers",
+  "Package",
+  "BookOpen",
+  "Star",
+] as const;
+export type WorkspaceIconName = (typeof WORKSPACE_ICON_NAMES)[number];
+
+const WORKSPACE_ICON_PATTERN = /^[A-Z][A-Za-z0-9]{0,47}$/;
+const IDENTITY_COLOR_SET: ReadonlySet<string> = new Set(IDENTITY_COLOR_NAMES);
 export const SYSTEM_BOT_MEMBER_ID = "system-bot" as const;
 export const SYSTEM_BOT_DEFAULT_NAME = "System Bot" as const;
 export const SYSTEM_BOT_DEFAULT_EMAIL = "system-bot@paseo.local" as const;
@@ -144,6 +170,52 @@ export function parseWorkspaceNoteMetadata(raw: unknown): string | null {
   return sanitizeWorkspaceNoteInput(candidate);
 }
 
+export function sanitizeWorkspaceIconInput(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || !WORKSPACE_ICON_PATTERN.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function parseWorkspaceIconMetadata(raw: unknown): string | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const candidate = (raw as Record<string, unknown>)[TEAM_COLLAB_ICON_META_KEY];
+  if (typeof candidate !== "string") {
+    return null;
+  }
+  return sanitizeWorkspaceIconInput(candidate);
+}
+
+export function sanitizeWorkspaceColorInput(
+  raw: string | null | undefined,
+): IdentityColorName | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized || !IDENTITY_COLOR_SET.has(normalized)) {
+    return null;
+  }
+  return normalized as IdentityColorName;
+}
+
+export function parseWorkspaceColorMetadata(raw: unknown): IdentityColorName | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const candidate = (raw as Record<string, unknown>)[TEAM_COLLAB_COLOR_META_KEY];
+  if (typeof candidate !== "string") {
+    return null;
+  }
+  return sanitizeWorkspaceColorInput(candidate);
+}
+
 export const SidebarGroupBySchema = z.enum(["owner", "host", "project", "pr", "status", "none"]);
 export const SidebarSortBySchema = z.enum(["recent", "name", "newest"]);
 export const SidebarTitleLinesSchema = z.union([z.literal(1), z.literal(2), z.literal(3)]);
@@ -185,6 +257,8 @@ export const DEFAULT_SIDEBAR_CUSTOM_FIELDS: Readonly<SidebarCustomFields> = Obje
 });
 
 export const SidebarDevicePreferencesSchema = z.object({
+  // undefined = pre-upgrade persisted document without defaultMemberId yet; null = explicitly cleared
+  defaultMemberId: z.string().nullable().optional(),
   groupBy: SidebarGroupBySchema.default("owner"),
   sortBy: SidebarSortBySchema.default("recent"),
   titleLines: SidebarTitleLinesSchema.default(1),
@@ -201,6 +275,7 @@ export type SidebarDevicePreferences = z.infer<typeof SidebarDevicePreferencesSc
 
 export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferences> = Object.freeze(
   {
+    defaultMemberId: null,
     groupBy: "owner",
     sortBy: "recent",
     titleLines: 1,

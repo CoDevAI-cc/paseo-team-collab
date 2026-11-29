@@ -3,6 +3,7 @@ import {
   SYSTEM_BOT_MEMBER_ID,
   type BudgetStatusEntry,
   type CacheWarmthEntry,
+  type IdentityColorName,
   type LiveIssueKind,
   type MemberTodayBrief,
   type TeamMemberProfile,
@@ -104,6 +105,8 @@ export interface SidebarWorkspaceItem {
   todoProgress?: TodoProgress | null;
   runStartedAtMs?: number | null;
   note?: string | null;
+  icon?: string | null;
+  color?: IdentityColorName | null;
 }
 
 export type SidebarFilterCounts = Record<SidebarQuickFilter, number>;

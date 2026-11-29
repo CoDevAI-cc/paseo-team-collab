@@ -356,6 +356,7 @@ const WorkspaceLinkResultCard = memo(function WorkspaceLinkResultCard({
   let prTone: StatusTone = "neutral";
   let prStateLabel = "";
   let prColor = theme.colors.foreground;
+  let prIcon = "GitPullRequest";
   let prDisplayId = "";
   if (cr) {
     const sigil = cr.forgeKind === "gitlab" ? "!" : "#";
@@ -372,6 +373,7 @@ const WorkspaceLinkResultCard = memo(function WorkspaceLinkResultCard({
       prTone = "merged";
       prStateLabel = t("sidebarRow.prStateMerged");
       prColor = resolveMergedStatusColor(isDark);
+      prIcon = "GitMerge";
     } else if (cr.state === "closed") {
       prTone = "danger";
       prStateLabel = t("sidebarRow.prStateClosed");
@@ -380,6 +382,7 @@ const WorkspaceLinkResultCard = memo(function WorkspaceLinkResultCard({
       prTone = "neutral";
       prStateLabel = t("sidebarRow.prStateDraft");
       prColor = theme.colors.foregroundMuted;
+      prIcon = "GitPullRequestDraft";
     } else {
       prTone = "accent";
       prStateLabel = t("sidebarRow.prStateUnknown");
@@ -484,7 +487,7 @@ const WorkspaceLinkResultCard = memo(function WorkspaceLinkResultCard({
             <InteractiveLinkChip
               label={cr.title ? `${prDisplayId} · ${cr.title}` : prDisplayId}
               accessibilityLabel={`${t("prLinks.openExternalAction")}: ${prDisplayId}`}
-              icon="GitPullRequest"
+              icon={prIcon}
               iconColor={prColor}
               trailingIcon="ExternalLink"
               textColor={prColor}

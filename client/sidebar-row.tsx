@@ -21,6 +21,7 @@ import {
   MAX_WORKSPACE_NOTE_CODE_POINTS,
   SYSTEM_BOT_DEFAULT_EMAIL,
   SYSTEM_BOT_MEMBER_ID,
+  WORKSPACE_ICON_NAMES,
   type IdentityColorName,
   type SidebarCustomFields,
   type SidebarDensityMode,
@@ -32,9 +33,12 @@ import {
   resolveEffectiveRowFields,
 } from "../shared/faceted-filters.js";
 import {
+  IDENTITY_COLOR_NAMES,
   isDarkSurface,
   resolveHostIdentityColor,
+  resolveIdentityBaseColor,
   resolveIdentityForeground,
+  resolveIdentityTint,
   resolveMemberIdentityColor,
   resolveMergedStatusColor,
   resolveWorkspaceLabelColors,
@@ -46,7 +50,11 @@ import {
 } from "../shared/sidebar-model.js";
 import { formatHandoffBriefText } from "./handoff-card.js";
 import { messages } from "./messages.js";
-import { assignCrossHostWorkspace, saveCrossHostWorkspaceNote } from "./remote-workspaces.js";
+import {
+  assignCrossHostWorkspace,
+  saveCrossHostWorkspaceAppearance,
+  saveCrossHostWorkspaceNote,
+} from "./remote-workspaces.js";
 import {
   computeCacheWarmthDisplay,
   computeRunElapsedParts,
@@ -73,7 +81,40 @@ const HOVER_DETAIL_DELAY_MS = 500;
 const HOVER_CLOSE_GRACE_MS = 120;
 const ARCHIVE_CONFIRM_TIMEOUT_MS = 5_000;
 const SOLID_DANGER_FOREGROUND = "#ffffff";
+const SOLID_SWATCH_CHECK_FOREGROUND = "#ffffff";
 const MAX_INLINE_ISSUE_CHIPS = 3;
+
+const COLOR_LABEL_KEYS = Object.freeze({
+  violet: "sidebarRow.colorViolet",
+  sky: "sidebarRow.colorSky",
+  emerald: "sidebarRow.colorEmerald",
+  orange: "sidebarRow.colorOrange",
+  pink: "sidebarRow.colorPink",
+  indigo: "sidebarRow.colorIndigo",
+  teal: "sidebarRow.colorTeal",
+  red: "sidebarRow.colorRed",
+  amber: "sidebarRow.colorAmber",
+  blue: "sidebarRow.colorBlue",
+} as const);
+
+const ICON_LABEL_KEYS = Object.freeze({
+  Rocket: "sidebarRow.iconRocket",
+  Bug: "sidebarRow.iconBug",
+  Flame: "sidebarRow.iconFlame",
+  Wrench: "sidebarRow.iconWrench",
+  Sparkles: "sidebarRow.iconSparkles",
+  Code2: "sidebarRow.iconCode2",
+  Terminal: "sidebarRow.iconTerminal",
+  Database: "sidebarRow.iconDatabase",
+  Globe: "sidebarRow.iconGlobe",
+  Server: "sidebarRow.iconServer",
+  Shield: "sidebarRow.iconShield",
+  FlaskConical: "sidebarRow.iconFlaskConical",
+  Layers: "sidebarRow.iconLayers",
+  Package: "sidebarRow.iconPackage",
+  BookOpen: "sidebarRow.iconBookOpen",
+  Star: "sidebarRow.iconStar",
+} as const);
 
 type MenuSubmode = "main" | "assign";
 
@@ -213,6 +254,8 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const [savingNote, setSavingNote] = useState(false);
   const noteImeComposingRef = useRef(false);
 
+  const [editingAppearance, setEditingAppearance] = useState(false);
+
   const [assigningBusy, setAssigningBusy] = useState(false);
   const [pendingTeammateAction, setPendingTeammateAction] = useState<PendingTeammateAction | null>(
     null,
@@ -239,7 +282,13 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   }, [item.key, onToggleMenu]);
 
   const dragRef = useWebWorkspaceDragSource({
-    enabled: dragEnabled && !batchSelectMode && !renaming && !editingNote && !menuOpen,
+    enabled:
+      dragEnabled &&
+      !batchSelectMode &&
+      !renaming &&
+      !editingNote &&
+      !editingAppearance &&
+      !menuOpen,
     payload: {
       key: item.key,
       hostId: item.hostId,
@@ -302,6 +351,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       menuOpen ||
       renaming ||
       editingNote ||
+      editingAppearance ||
       batchSelectMode ||
       isAnyDragging ||
       pendingTeammateAction !== null ||
@@ -314,6 +364,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     archiveConfirmOpen,
     batchSelectMode,
     clearHoverTimers,
+    editingAppearance,
     editingNote,
     isAnyDragging,
     menuOpen,
@@ -346,6 +397,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       !menuOpen &&
       !renaming &&
       !editingNote &&
+      !editingAppearance &&
       !batchSelectMode &&
       !isAnyDragging &&
       pendingTeammateAction === null &&
@@ -364,6 +416,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   }, [
     archiveConfirmOpen,
     batchSelectMode,
+    editingAppearance,
     editingNote,
     isAnyDragging,
     isCompactOrTouch,
@@ -533,6 +586,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const handleBeginRename = useCallback(() => {
     closeRowMenu();
     setEditingNote(false);
+    setEditingAppearance(false);
     setRenameDraft(item.title);
     setRenaming(true);
   }, [closeRowMenu, item.title]);
@@ -576,9 +630,36 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const handleBeginEditNote = useCallback(() => {
     closeRowMenu();
     setRenaming(false);
+    setEditingAppearance(false);
     setNoteDraft(item.note ?? "");
     setEditingNote(true);
   }, [closeRowMenu, item.note]);
+
+  const handleToggleAppearancePicker = useCallback(() => {
+    closeRowMenu();
+    setRenaming(false);
+    setEditingNote(false);
+    setEditingAppearance((prev) => !prev);
+  }, [closeRowMenu]);
+
+  const handleOpenAppearancePicker = useCallback(() => {
+    closeRowMenu();
+    setRenaming(false);
+    setEditingNote(false);
+    setEditingAppearance(true);
+  }, [closeRowMenu]);
+
+  const handleUpdateAppearance = useCallback(
+    async (patch: { icon?: string | null; color?: IdentityColorName | null }) => {
+      try {
+        await saveCrossHostWorkspaceAppearance(item.hostId, item.workspaceId, patch);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        toast.error(t("sidebarRow.toastAppearanceFailed", { error: msg }));
+      }
+    },
+    [item.hostId, item.workspaceId, t, toast],
+  );
 
   const handleSubmitNote = useCallback(
     async (rawNextNote: string | null) => {
@@ -1116,6 +1197,17 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     floatingCardHandleRef.current.update(floatingPayload);
   }, [floatingPayload, hoverCardOpen]);
 
+  const customColor = item.color ?? null;
+  const customIcon = item.icon ?? null;
+  const customColorFg = useMemo(
+    () => (customColor ? resolveIdentityForeground(customColor, isDark) : null),
+    [customColor, isDark],
+  );
+  const customColorTint = useMemo(
+    () => (customColor ? resolveIdentityTint(customColor) : null),
+    [customColor],
+  );
+
   let railColor: string | null = null;
   if (isError) {
     railColor = theme.colors.statusDanger;
@@ -1123,6 +1215,8 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     railColor = theme.colors.statusWarning;
   } else if (isActiveRunning) {
     railColor = theme.colors.accent;
+  } else if (customColorFg) {
+    railColor = customColorFg;
   } else if (active) {
     railColor = theme.colors.accent;
   }
@@ -1132,7 +1226,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     rowBackground = theme.colors.surface2;
   } else if (active) {
     rowBackground = theme.colors.surface2;
-  } else if (isRowHovered || menuOpen) {
+  } else if (isRowHovered || menuOpen || editingAppearance) {
     rowBackground = theme.colors.surface1;
   }
 
@@ -1151,8 +1245,15 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     }
   }, [item.lastActivityAtMs, nowMs, t]);
 
-  const showKebab = !batchSelectMode && (isCompactOrTouch || isRowHovered || menuOpen);
-  const showActionOverlay = !batchSelectMode && (isUnclaimedOnTeamHost || showKebab);
+  const showKebab =
+    !batchSelectMode && (isCompactOrTouch || isRowHovered || menuOpen || editingAppearance);
+  const showQuickAppearanceBtn =
+    !batchSelectMode &&
+    !isCompactOrTouch &&
+    !isUnclaimedOnTeamHost &&
+    (isRowHovered || menuOpen || editingAppearance);
+  const showActionOverlay =
+    !batchSelectMode && (isUnclaimedOnTeamHost || showKebab || showQuickAppearanceBtn);
 
   // Constant right padding on Line 1 based on non-hover structural state so hover NEVER shifts text wrapping
   let titleRightClearance = 0;
@@ -1658,6 +1759,10 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       prBadgeColor = mergedStatusColor;
     } else if (visibleChangeRequest.state === "open") {
       prBadgeColor = theme.colors.statusSuccess;
+    } else if (visibleChangeRequest.state === "draft") {
+      prBadgeIcon = "GitPullRequestDraft";
+      prBadgeLabel = `${prBadgeLabel} · ${t("sidebarRow.prStateDraft")}`;
+      prBadgeColor = theme.colors.foregroundMuted;
     } else if (visibleChangeRequest.state === "closed") {
       prBadgeColor = theme.colors.statusDanger;
     }
@@ -1773,14 +1878,28 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
               pressed && styles.pressedDim,
             ]}
           >
-            {/* First Line: Pin + Status Dot + Title + Relative Time */}
+            {/* First Line: Pin + Status Dot + Custom Icon + Bold Title + Relative Time */}
             <View style={[styles.firstLineRow, { paddingRight: titleRightClearance }]}>
               <View style={styles.titleLeadingGroup}>
                 {item.pinned ? <Icon name="Pin" size={12} color={theme.colors.accent} /> : null}
                 {leadingStatusNode}
+                {customIcon ? (
+                  <View
+                    style={[
+                      styles.customIconBadge,
+                      { backgroundColor: customColorTint ?? theme.colors.surface2 },
+                    ]}
+                  >
+                    <Icon
+                      name={customIcon}
+                      size={12}
+                      color={customColorFg ?? theme.colors.foreground}
+                    />
+                  </View>
+                ) : null}
                 <Text
                   numberOfLines={titleLines}
-                  style={[styles.titleText, { color: theme.colors.foreground }]}
+                  style={[styles.titleText, { color: customColorFg ?? theme.colors.foreground }]}
                 >
                   {item.title}
                 </Text>
@@ -1793,7 +1912,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                     styles.relativeTimeText,
                     {
                       color: theme.colors.foregroundMuted,
-                      opacity: showKebab ? 0 : 1,
+                      opacity: showKebab || showQuickAppearanceBtn ? 0 : 1,
                     },
                   ]}
                 >
@@ -2111,6 +2230,18 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
             />
           ) : null}
 
+          {showQuickAppearanceBtn ? (
+            <RowIconButton
+              icon="Palette"
+              label={t("sidebarRow.appearanceAction")}
+              compactTouch={false}
+              active={editingAppearance}
+              accentColor={customColorFg ?? undefined}
+              theme={theme}
+              onPress={handleToggleAppearancePicker}
+            />
+          ) : null}
+
           {showKebab ? (
             <RowIconButton
               icon="Ellipsis"
@@ -2122,6 +2253,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                 if (menuOpen) {
                   closeRowMenu();
                 } else {
+                  setEditingAppearance(false);
                   openMenuWithPlacement("main", true);
                 }
               }}
@@ -2257,6 +2389,119 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
               theme={theme}
               onPress={() => void handleSubmitNote(noteDraft)}
             />
+          </View>
+        </View>
+      ) : null}
+
+      {/* Sibling #3C: Inline Quick Icon & Color Picker */}
+      {!batchSelectMode && editingAppearance ? (
+        <View
+          style={[
+            styles.inlineBar,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderTopColor: theme.colors.border,
+            },
+          ]}
+        >
+          <View style={styles.appearanceHeaderRow}>
+            <Text style={[styles.appearanceSectionLabel, { color: theme.colors.foregroundMuted }]}>
+              {t("sidebarRow.appearanceHeading")}
+            </Text>
+            <View style={styles.appearanceHeaderActions}>
+              {customIcon || customColor ? (
+                <InlineSmallButton
+                  label={t("sidebarRow.appearanceResetAction")}
+                  variant="ghost"
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => void handleUpdateAppearance({ icon: null, color: null })}
+                />
+              ) : null}
+              <InlineSmallButton
+                label={t("sidebarRow.appearanceDoneAction")}
+                variant="secondary"
+                isCompactOrTouch={isCompactOrTouch}
+                theme={theme}
+                onPress={() => setEditingAppearance(false)}
+              />
+            </View>
+          </View>
+
+          <View style={styles.appearanceSection}>
+            <Text style={[styles.appearanceSubLabel, { color: theme.colors.foregroundMuted }]}>
+              {t("sidebarRow.appearanceColorLabel")}
+            </Text>
+            <View style={styles.colorSwatchesWrap}>
+              <ColorSwatchButton
+                color={null}
+                label={t("sidebarRow.appearanceColorDefault")}
+                selected={customColor === null}
+                compactTouch={isCompactOrTouch}
+                theme={theme}
+                onPress={() => {
+                  if (customColor !== null) {
+                    void handleUpdateAppearance({ color: null });
+                  }
+                }}
+              />
+              {IDENTITY_COLOR_NAMES.map((colorName) => {
+                const selected = customColor === colorName;
+                return (
+                  <ColorSwatchButton
+                    key={colorName}
+                    color={colorName}
+                    label={t(COLOR_LABEL_KEYS[colorName])}
+                    selected={selected}
+                    compactTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() =>
+                      void handleUpdateAppearance({ color: selected ? null : colorName })
+                    }
+                  />
+                );
+              })}
+            </View>
+          </View>
+
+          <View style={styles.appearanceSection}>
+            <Text style={[styles.appearanceSubLabel, { color: theme.colors.foregroundMuted }]}>
+              {t("sidebarRow.appearanceIconLabel")}
+            </Text>
+            <View style={styles.iconGridWrap}>
+              <IconPresetButton
+                iconName={null}
+                label={t("sidebarRow.appearanceIconNone")}
+                selected={customIcon === null}
+                activeColor={customColorFg ?? theme.colors.accent}
+                activeTint={customColorTint ?? theme.colors.surface2}
+                compactTouch={isCompactOrTouch}
+                theme={theme}
+                onPress={() => {
+                  if (customIcon !== null) {
+                    void handleUpdateAppearance({ icon: null });
+                  }
+                }}
+              />
+              {WORKSPACE_ICON_NAMES.map((iconName) => {
+                const selected = customIcon === iconName;
+                return (
+                  <IconPresetButton
+                    key={iconName}
+                    iconName={iconName}
+                    label={t(ICON_LABEL_KEYS[iconName])}
+                    selected={selected}
+                    activeColor={customColorFg ?? theme.colors.accent}
+                    activeTint={customColorTint ?? theme.colors.surface2}
+                    compactTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() =>
+                      void handleUpdateAppearance({ icon: selected ? null : iconName })
+                    }
+                  />
+                );
+              })}
+            </View>
           </View>
         </View>
       ) : null}
@@ -2478,6 +2723,14 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
               />
 
               <MenuRowButton
+                icon="Palette"
+                label={t("sidebarRow.menuAppearance")}
+                isCompactOrTouch={isCompactOrTouch}
+                theme={theme}
+                onPress={handleOpenAppearancePicker}
+              />
+
+              <MenuRowButton
                 icon="FileText"
                 label={item.note ? t("sidebarRow.menuEditNote") : t("sidebarRow.menuAddNote")}
                 isCompactOrTouch={isCompactOrTouch}
@@ -2659,6 +2912,7 @@ const RowIconButton = memo(function RowIconButton({
   label,
   compactTouch,
   active = false,
+  accentColor,
   theme,
   onPress,
 }: {
@@ -2666,11 +2920,18 @@ const RowIconButton = memo(function RowIconButton({
   label: string;
   compactTouch: boolean;
   active?: boolean;
+  accentColor?: string;
   theme: PluginTheme;
   onPress(): void;
 }) {
   const [hovered, setHovered] = useState(false);
   const boxSize = compactTouch ? 28 : 22;
+  let glyphColor = theme.colors.foregroundMuted;
+  if (accentColor) {
+    glyphColor = accentColor;
+  } else if (hovered || active) {
+    glyphColor = theme.colors.foreground;
+  }
 
   return (
     <Pressable
@@ -2690,11 +2951,132 @@ const RowIconButton = memo(function RowIconButton({
         pressed && styles.pressedDim,
       ]}
     >
+      <Icon name={icon} size={14} color={glyphColor} />
+    </Pressable>
+  );
+});
+
+const ColorSwatchButton = memo(function ColorSwatchButton({
+  color,
+  label,
+  selected,
+  compactTouch,
+  theme,
+  onPress,
+}: {
+  color: IdentityColorName | null;
+  label: string;
+  selected: boolean;
+  compactTouch: boolean;
+  theme: PluginTheme;
+  onPress(): void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const size = compactTouch ? 28 : 22;
+  const fill = color ? resolveIdentityBaseColor(color) : theme.colors.surface0;
+  let borderColor = color ? "transparent" : theme.colors.border;
+  if (selected) {
+    borderColor = theme.colors.foreground;
+  } else if (hovered) {
+    borderColor = theme.colors.foregroundMuted;
+  }
+
+  let swatchIcon: React.ReactNode = null;
+  if (color === null) {
+    swatchIcon = (
       <Icon
-        name={icon}
-        size={14}
-        color={hovered || active ? theme.colors.foreground : theme.colors.foregroundMuted}
+        name="X"
+        size={11}
+        color={selected ? theme.colors.foreground : theme.colors.foregroundMuted}
       />
+    );
+  } else if (selected) {
+    swatchIcon = <Icon name="Check" size={11} color={SOLID_SWATCH_CHECK_FOREGROUND} />;
+  }
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ selected }}
+      accessibilityLabel={label}
+      hitSlop={4}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.colorSwatchBtn,
+        {
+          width: size,
+          height: size,
+          backgroundColor: fill,
+          borderColor,
+          borderWidth: selected ? 2 : 1,
+        },
+        pressed && styles.pressedDim,
+      ]}
+    >
+      {swatchIcon}
+    </Pressable>
+  );
+});
+
+const IconPresetButton = memo(function IconPresetButton({
+  iconName,
+  label,
+  selected,
+  activeColor,
+  activeTint,
+  compactTouch,
+  theme,
+  onPress,
+}: {
+  iconName: string | null;
+  label: string;
+  selected: boolean;
+  activeColor: string;
+  activeTint: string;
+  compactTouch: boolean;
+  theme: PluginTheme;
+  onPress(): void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const size = compactTouch ? 32 : 26;
+
+  let bg = theme.colors.surface0;
+  let borderColor = theme.colors.border;
+  let glyphColor = theme.colors.foregroundMuted;
+  if (selected) {
+    bg = activeTint;
+    borderColor = activeColor;
+    glyphColor = activeColor;
+  } else if (hovered) {
+    bg = theme.colors.surface2;
+    borderColor = theme.colors.foregroundMuted;
+    glyphColor = theme.colors.foreground;
+  }
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ selected }}
+      accessibilityLabel={label}
+      hitSlop={2}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.iconPresetBtn,
+        {
+          width: size,
+          height: size,
+          backgroundColor: bg,
+          borderColor,
+          borderWidth: selected ? 1 : StyleSheet.hairlineWidth,
+        },
+        pressed && styles.pressedDim,
+      ]}
+    >
+      <Icon name={iconName ?? "X"} size={13} color={glyphColor} />
     </Pressable>
   );
 });
@@ -2911,15 +3293,23 @@ const styles = StyleSheet.create({
     borderRadius: 3,
     flexShrink: 0,
   },
+  customIconBadge: {
+    width: 18,
+    height: 18,
+    borderRadius: 5,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
   titleText: {
     flex: 1,
-    fontSize: 13,
-    lineHeight: 18,
-    fontWeight: "400",
+    fontSize: 14,
+    lineHeight: 20,
+    fontWeight: "600",
   },
   relativeTimeText: {
     fontSize: 11,
-    lineHeight: 18,
+    lineHeight: 20,
     fontWeight: "400",
     fontVariant: ["tabular-nums"],
     flexShrink: 0,
@@ -3016,7 +3406,7 @@ const styles = StyleSheet.create({
   },
   trailingActionsOverlay: {
     position: "absolute",
-    top: 6,
+    top: 7,
     right: 6,
     minHeight: 22,
     flexDirection: "row",
@@ -3084,6 +3474,50 @@ const styles = StyleSheet.create({
   inlineSmallBtnText: {
     fontSize: 11,
     fontWeight: "500",
+  },
+  appearanceHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  appearanceHeaderActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  appearanceSectionLabel: {
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  appearanceSection: {
+    gap: 4,
+  },
+  appearanceSubLabel: {
+    fontSize: 11,
+    fontWeight: "400",
+  },
+  colorSwatchesWrap: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+  },
+  colorSwatchBtn: {
+    borderRadius: 999,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  iconGridWrap: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 4,
+  },
+  iconPresetBtn: {
+    borderRadius: 6,
+    alignItems: "center",
+    justifyContent: "center",
   },
   mobileDetailBox: {
     paddingHorizontal: 12,

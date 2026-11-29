@@ -15,10 +15,16 @@ import {
   type TrackedPullRequestBaseline,
 } from "../shared/batch-archive.js";
 import {
+  parseWorkspaceColorMetadata,
+  parseWorkspaceIconMetadata,
   parseWorkspaceNoteMetadata,
   parseWorkspaceOwnerMetadata,
+  sanitizeWorkspaceColorInput,
+  sanitizeWorkspaceIconInput,
   sanitizeWorkspaceNoteInput,
   SavedSidebarViewSchema,
+  TEAM_COLLAB_COLOR_META_KEY,
+  TEAM_COLLAB_ICON_META_KEY,
   TEAM_COLLAB_NOTE_META_KEY,
   type BudgetStatusEntry,
   type CacheWarmthEntry,
@@ -172,9 +178,19 @@ interface OptimisticNoteEntry {
   inFlight: boolean;
 }
 
+interface OptimisticFieldEntry<Value> {
+  value: Value;
+  updatedAtMs: number;
+  seq: number;
+  inFlight: boolean;
+}
+
 const optimisticOwnersByKey = new Map<string, OptimisticOwnerEntry>();
 const optimisticNotesByKey = new Map<string, OptimisticNoteEntry>();
+const optimisticIconsByKey = new Map<string, OptimisticFieldEntry<string | null>>();
+const optimisticColorsByKey = new Map<string, OptimisticFieldEntry<IdentityColorName | null>>();
 let nextOptimisticNoteSeq = 0;
+let nextOptimisticAppearanceSeq = 0;
 
 let cachedSavedViews: SavedSidebarView[] = [];
 let hydratedSavedViewsFromStorage = false;
@@ -356,6 +372,178 @@ export async function saveCrossHostWorkspaceNote(
       } else {
         optimisticNotesByKey.delete(key);
       }
+      emitOptimisticChange();
+    }
+    throw error;
+  }
+}
+
+export function resolveEffectiveWorkspaceIcon(
+  hostId: string,
+  workspaceId: string,
+  metadata?: unknown,
+): string | null {
+  const key = makeWorkspaceKey(hostId, workspaceId);
+  const optimistic = optimisticIconsByKey.get(key);
+  if (optimistic !== undefined) {
+    return optimistic.value;
+  }
+  const sourceMeta =
+    metadata !== undefined
+      ? metadata
+      : remoteHostStates.get(hostId)?.workspaces.get(workspaceId)?.metadata;
+  return parseWorkspaceIconMetadata(sourceMeta);
+}
+
+export function resolveEffectiveWorkspaceColor(
+  hostId: string,
+  workspaceId: string,
+  metadata?: unknown,
+): IdentityColorName | null {
+  const key = makeWorkspaceKey(hostId, workspaceId);
+  const optimistic = optimisticColorsByKey.get(key);
+  if (optimistic !== undefined) {
+    return optimistic.value;
+  }
+  const sourceMeta =
+    metadata !== undefined
+      ? metadata
+      : remoteHostStates.get(hostId)?.workspaces.get(workspaceId)?.metadata;
+  return parseWorkspaceColorMetadata(sourceMeta);
+}
+
+export interface WorkspaceAppearancePatch {
+  readonly icon?: string | null;
+  readonly color?: IdentityColorName | null;
+}
+
+export interface SavedWorkspaceAppearanceResult {
+  readonly icon?: string | null;
+  readonly color?: IdentityColorName | null;
+}
+
+export async function saveCrossHostWorkspaceAppearance(
+  hostId: string,
+  workspaceId: string,
+  patch: WorkspaceAppearancePatch,
+): Promise<SavedWorkspaceAppearanceResult> {
+  const hasIcon = Object.prototype.hasOwnProperty.call(patch, "icon");
+  const hasColor = Object.prototype.hasOwnProperty.call(patch, "color");
+  if (!hasIcon && !hasColor) {
+    return {};
+  }
+
+  const sanitizedIcon = hasIcon ? sanitizeWorkspaceIconInput(patch.icon) : undefined;
+  const sanitizedColor = hasColor ? sanitizeWorkspaceColorInput(patch.color) : undefined;
+
+  const key = makeWorkspaceKey(hostId, workspaceId);
+  const prevIconOptimistic = hasIcon ? optimisticIconsByKey.get(key) : undefined;
+  const prevColorOptimistic = hasColor ? optimisticColorsByKey.get(key) : undefined;
+  const seq = ++nextOptimisticAppearanceSeq;
+  const now = Date.now();
+
+  const metadataPatch: Record<string, string | null> = {};
+  if (hasIcon) {
+    metadataPatch[TEAM_COLLAB_ICON_META_KEY] = sanitizedIcon ?? null;
+    optimisticIconsByKey.set(key, {
+      value: sanitizedIcon ?? null,
+      updatedAtMs: now,
+      seq,
+      inFlight: true,
+    });
+  }
+  if (hasColor) {
+    metadataPatch[TEAM_COLLAB_COLOR_META_KEY] = sanitizedColor ?? null;
+    optimisticColorsByKey.set(key, {
+      value: sanitizedColor ?? null,
+      updatedAtMs: now,
+      seq,
+      inFlight: true,
+    });
+  }
+  emitOptimisticChange();
+
+  try {
+    const customClient = customClientConnect ? customClientConnect(hostId) : null;
+    if (customClient?.workspaces.ref) {
+      await customClient.workspaces.ref(workspaceId).setMetadata(metadataPatch);
+    } else {
+      await getPaseoClient(hostId).workspaces.ref(workspaceId).setMetadata(metadataPatch);
+    }
+
+    const liveWs = remoteHostStates.get(hostId)?.workspaces.get(workspaceId);
+    let changed = false;
+
+    if (hasIcon) {
+      const currentIcon = optimisticIconsByKey.get(key);
+      if (currentIcon && currentIcon.seq === seq) {
+        if (liveWs && parseWorkspaceIconMetadata(liveWs.metadata) === (sanitizedIcon ?? null)) {
+          optimisticIconsByKey.delete(key);
+        } else {
+          optimisticIconsByKey.set(key, {
+            value: sanitizedIcon ?? null,
+            updatedAtMs: Date.now(),
+            seq,
+            inFlight: false,
+          });
+        }
+        changed = true;
+      }
+    }
+
+    if (hasColor) {
+      const currentColor = optimisticColorsByKey.get(key);
+      if (currentColor && currentColor.seq === seq) {
+        if (liveWs && parseWorkspaceColorMetadata(liveWs.metadata) === (sanitizedColor ?? null)) {
+          optimisticColorsByKey.delete(key);
+        } else {
+          optimisticColorsByKey.set(key, {
+            value: sanitizedColor ?? null,
+            updatedAtMs: Date.now(),
+            seq,
+            inFlight: false,
+          });
+        }
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      emitOptimisticChange();
+    }
+
+    return {
+      ...(hasIcon ? { icon: sanitizedIcon ?? null } : {}),
+      ...(hasColor ? { color: sanitizedColor ?? null } : {}),
+    };
+  } catch (error) {
+    let rolledBack = false;
+
+    if (hasIcon) {
+      const currentIcon = optimisticIconsByKey.get(key);
+      if (currentIcon && currentIcon.seq === seq) {
+        if (prevIconOptimistic && !prevIconOptimistic.inFlight) {
+          optimisticIconsByKey.set(key, { ...prevIconOptimistic, inFlight: false });
+        } else {
+          optimisticIconsByKey.delete(key);
+        }
+        rolledBack = true;
+      }
+    }
+
+    if (hasColor) {
+      const currentColor = optimisticColorsByKey.get(key);
+      if (currentColor && currentColor.seq === seq) {
+        if (prevColorOptimistic && !prevColorOptimistic.inFlight) {
+          optimisticColorsByKey.set(key, { ...prevColorOptimistic, inFlight: false });
+        } else {
+          optimisticColorsByKey.delete(key);
+        }
+        rolledBack = true;
+      }
+    }
+
+    if (rolledBack) {
       emitOptimisticChange();
     }
     throw error;
@@ -920,6 +1108,8 @@ function watchHostWorkspaces(hostId: string): void {
             const removedKey = makeWorkspaceKey(hostId, removedId);
             optimisticOwnersByKey.delete(removedKey);
             optimisticNotesByKey.delete(removedKey);
+            optimisticIconsByKey.delete(removedKey);
+            optimisticColorsByKey.delete(removedKey);
           }
           notifyRemoteWorkspaces();
         },
@@ -987,6 +1177,28 @@ function reconcileSingleOptimistic(hostId: string, ws: PaseoWorkspaceEntry): voi
       Date.now() - optimisticNote.updatedAtMs > 15_000
     ) {
       optimisticNotesByKey.delete(key);
+    }
+  }
+
+  const optimisticIcon = optimisticIconsByKey.get(key);
+  if (optimisticIcon && !optimisticIcon.inFlight) {
+    const authoritativeIcon = parseWorkspaceIconMetadata(ws.metadata);
+    if (
+      authoritativeIcon === optimisticIcon.value ||
+      Date.now() - optimisticIcon.updatedAtMs > 15_000
+    ) {
+      optimisticIconsByKey.delete(key);
+    }
+  }
+
+  const optimisticColor = optimisticColorsByKey.get(key);
+  if (optimisticColor && !optimisticColor.inFlight) {
+    const authoritativeColor = parseWorkspaceColorMetadata(ws.metadata);
+    if (
+      authoritativeColor === optimisticColor.value ||
+      Date.now() - optimisticColor.updatedAtMs > 15_000
+    ) {
+      optimisticColorsByKey.delete(key);
     }
   }
 }
@@ -1188,7 +1400,10 @@ export function resetRemoteWorkspacesForTests(): void {
   teardownAllRemoteStoreResources();
   optimisticOwnersByKey.clear();
   optimisticNotesByKey.clear();
+  optimisticIconsByKey.clear();
+  optimisticColorsByKey.clear();
   nextOptimisticNoteSeq = 0;
+  nextOptimisticAppearanceSeq = 0;
   cachedSavedViews = [];
   hydratedSavedViewsFromStorage = false;
   authoritativePrBaselineByKey = new Map();
@@ -1862,6 +2077,8 @@ export function buildSidebarWorkspaceItem(
   const runStartedAtMs = parsedRunStartedAtMs > 0 ? parsedRunStartedAtMs : null;
 
   const note = resolveEffectiveWorkspaceNote(hostId, workspaceId, liveRemote?.metadata);
+  const icon = resolveEffectiveWorkspaceIcon(hostId, workspaceId, liveRemote?.metadata);
+  const color = resolveEffectiveWorkspaceColor(hostId, workspaceId, liveRemote?.metadata);
 
   return {
     key,
@@ -1903,6 +2120,8 @@ export function buildSidebarWorkspaceItem(
     todoProgress,
     runStartedAtMs,
     note,
+    icon,
+    color,
   };
 }
 

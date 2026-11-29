@@ -97,6 +97,15 @@ const CLOUD_HOSTS = new Set([
 ]);
 
 const TITLE_NOISE_PREFIX_RE = /\b(?:retry|step|attempt|phase|round|try|part|pass)\s+$/i;
+const WIP_OR_DRAFT_TITLE_PREFIX_RE = /^(?:\[(?:wip|draft)\]|(?:wip|draft)\s*:|wip(?:\s+|$))/i;
+
+export function isWipOrDraftPrTitle(title: string | null | undefined): boolean {
+  if (typeof title !== "string") {
+    return false;
+  }
+  const trimmed = title.trim();
+  return trimmed.length > 0 && WIP_OR_DRAFT_TITLE_PREFIX_RE.test(trimmed);
+}
 
 interface ParsedRemoteInfo {
   transport: "http" | "https" | "ssh" | "scp";
@@ -418,7 +427,10 @@ function extractRepoPathFromWebUrl(rawUrl: string | null | undefined): string | 
   return normalizeRepoPath(stripped);
 }
 
-function normalizeChangeRequestState(pr: ForgePullRequestRuntimeInput): ChangeRequestState {
+function normalizeChangeRequestState(
+  pr: ForgePullRequestRuntimeInput,
+  forgeKind: ForgeKind,
+): ChangeRequestState {
   const upper = typeof pr.state === "string" ? pr.state.trim().toUpperCase() : "";
   if (pr.isMerged === true || upper === "MERGED") {
     return "merged";
@@ -429,8 +441,13 @@ function normalizeChangeRequestState(pr: ForgePullRequestRuntimeInput): ChangeRe
   if (pr.isDraft === true || upper === "DRAFT") {
     return "draft";
   }
+  const allowTitleWipOverride =
+    pr.isDraft !== false || forgeKind === "gitea" || forgeKind === "other";
   if (upper === "OPEN" || upper === "OPENED") {
-    return "open";
+    return allowTitleWipOverride && isWipOrDraftPrTitle(pr.title) ? "draft" : "open";
+  }
+  if (upper === "" && allowTitleWipOverride && isWipOrDraftPrTitle(pr.title)) {
+    return "draft";
   }
   return "unknown";
 }
@@ -530,15 +547,22 @@ export function extractWorkspaceChangeRequest(input: {
       });
       const mergeableUpper =
         typeof pr.mergeable === "string" ? pr.mergeable.trim().toUpperCase() : "";
+      const state = normalizeChangeRequestState(pr, forgeKind);
+      const isGiteaDraftFalseConflict = forgeKind === "gitea" && state === "draft";
+      const hasConflict =
+        mergeableUpper === "CONFLICTING" &&
+        state !== "merged" &&
+        state !== "closed" &&
+        !isGiteaDraftFalseConflict;
       return {
         forgeKind,
         number,
         url: urlStr,
         title: typeof pr.title === "string" && pr.title.trim() ? pr.title.trim() : null,
-        state: normalizeChangeRequestState(pr),
+        state,
         checksStatus: normalizeChecksStatus(pr),
         reviewDecision: normalizeReviewDecision(pr.reviewDecision),
-        hasConflict: mergeableUpper === "CONFLICTING",
+        hasConflict,
         isAuthoritative: true,
       };
     }

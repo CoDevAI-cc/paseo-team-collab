@@ -16,8 +16,11 @@ import {
   reconcileWorkspaceTriageSummary,
   releaseRemoteStoreConsumer,
   resetRemoteWorkspacesForTests,
+  resolveEffectiveWorkspaceColor,
+  resolveEffectiveWorkspaceIcon,
   resolveEffectiveWorkspaceNote,
   saveCrossHostSavedViews,
+  saveCrossHostWorkspaceAppearance,
   saveCrossHostWorkspaceNote,
   syncWatchedHostIds,
   WORKSPACE_LIST_PAGE_LIMIT,
@@ -1597,6 +1600,105 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
     expect(resolveEffectiveWorkspaceNote("srv_m4", "ws_fresh", authMetadata)).toBe(
       "Initial authoritative note",
     );
+  });
+
+  it("applies optimistic workspace icon & color updates independently, rolls back on failure, and hydrates into SidebarWorkspaceItem", async () => {
+    let shouldFailMetadata = false;
+    const savedMetadataPatches: Array<Record<string, string | null>> = [];
+
+    configureRemoteWorkspacesForTests({
+      connect: () => ({
+        workspaces: {
+          list: (async () => ({
+            entries: [],
+            pageInfo: { hasMore: false, nextCursor: null },
+            subscription: {
+              subscribe: () => () => {},
+              release: async () => {},
+            },
+          })) as RemoteWorkspaceHostClient["workspaces"]["list"],
+          ref: () => ({
+            setMetadata: async (patch) => {
+              if (shouldFailMetadata) {
+                throw new Error("Host daemon rejected appearance metadata");
+              }
+              savedMetadataPatches.push(patch);
+            },
+          }),
+        },
+        providers: {
+          snapshot: async () => ({ entries: [] }),
+          subscribe: () => () => {},
+        },
+      }),
+    });
+
+    const authMetadata = {
+      "team-collab.icon": "Bug",
+      "team-collab.color": "amber",
+    };
+    expect(resolveEffectiveWorkspaceIcon("srv_m4", "ws_app", authMetadata)).toBe("Bug");
+    expect(resolveEffectiveWorkspaceColor("srv_m4", "ws_app", authMetadata)).toBe("amber");
+
+    // 1. Update color only without touching icon
+    const colorSaved = await saveCrossHostWorkspaceAppearance("srv_m4", "ws_app", {
+      color: "sky",
+    });
+    expect(colorSaved).toEqual({ color: "sky" });
+    expect(savedMetadataPatches).toEqual([{ "team-collab.color": "sky" }]);
+    expect(resolveEffectiveWorkspaceIcon("srv_m4", "ws_app", authMetadata)).toBe("Bug");
+    expect(resolveEffectiveWorkspaceColor("srv_m4", "ws_app", authMetadata)).toBe("sky");
+
+    // 2. Update icon only while keeping optimistic color intact
+    const iconSaved = await saveCrossHostWorkspaceAppearance("srv_m4", "ws_app", {
+      icon: "Rocket",
+    });
+    expect(iconSaved).toEqual({ icon: "Rocket" });
+    expect(savedMetadataPatches).toEqual([
+      { "team-collab.color": "sky" },
+      { "team-collab.icon": "Rocket" },
+    ]);
+    expect(resolveEffectiveWorkspaceIcon("srv_m4", "ws_app", authMetadata)).toBe("Rocket");
+    expect(resolveEffectiveWorkspaceColor("srv_m4", "ws_app", authMetadata)).toBe("sky");
+
+    // 3. Sidebar item hydration picks up optimistic icon & color
+    const item = buildSidebarWorkspaceItem({
+      hostId: "srv_m4",
+      workspaceId: "ws_app",
+      hostName: "m4",
+      teamCollabEnabledOnHost: true,
+      projected: null,
+      liveRemote: makeWorkspaceEntry("ws_app", { metadata: authMetadata }),
+      projectNameOverride: null,
+      agentInfo: null,
+      usage: null,
+      hostPolicies: null,
+      baseGuard: null,
+      baseTriage: null,
+      wsHandoff: null,
+      wsBudget: null,
+      pinned: false,
+    });
+    expect(item.icon).toBe("Rocket");
+    expect(item.color).toBe("sky");
+
+    // 4. Failed reset rolls back cleanly to prior confirmed optimistic values
+    shouldFailMetadata = true;
+    await expect(
+      saveCrossHostWorkspaceAppearance("srv_m4", "ws_app", { icon: null, color: null }),
+    ).rejects.toThrow("Host daemon rejected appearance metadata");
+    expect(resolveEffectiveWorkspaceIcon("srv_m4", "ws_app", authMetadata)).toBe("Rocket");
+    expect(resolveEffectiveWorkspaceColor("srv_m4", "ws_app", authMetadata)).toBe("sky");
+
+    // 5. Successful atomic reset clears both icon & color
+    shouldFailMetadata = false;
+    const resetRes = await saveCrossHostWorkspaceAppearance("srv_m4", "ws_app", {
+      icon: null,
+      color: null,
+    });
+    expect(resetRes).toEqual({ icon: null, color: null });
+    expect(resolveEffectiveWorkspaceIcon("srv_m4", "ws_app", authMetadata)).toBeNull();
+    expect(resolveEffectiveWorkspaceColor("srv_m4", "ws_app", authMetadata)).toBeNull();
   });
 
   it("maintains module-level authoritative PR merge baseline, suppresses dismissed prompts, and prunes archived workspaces", async () => {

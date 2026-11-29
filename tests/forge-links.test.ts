@@ -76,6 +76,101 @@ describe("shared/forge-links — zero-subprocess multi-forge PR/MR, #Issue & ser
     expect(tokens).toContain("acme/auth#128");
   });
 
+  it("classifies Gitea WIP/Draft PRs as draft and suppresses false-positive CONFLICTING status from Gitea mergeable=false", () => {
+    const remoteUrl = "http://gitea.local:3000/acme/auth.git";
+    const forgeWeb = { host: "gitea.local" };
+
+    // Older daemon sends state=open, isDraft=false, mergeable=CONFLICTING for a Gitea WIP PR
+    const wipCr = extractWorkspaceChangeRequest({
+      forge: "gitea",
+      forgeWeb,
+      remoteUrl,
+      pullRequest: {
+        number: 52,
+        url: "http://gitea.local:3000/acme/auth/pulls/52",
+        title: "WIP: Refactor sidebar",
+        state: "open",
+        isMerged: false,
+        isDraft: false,
+        mergeable: "CONFLICTING",
+        checksStatus: "success",
+      },
+    });
+    expect(wipCr).toMatchObject({
+      forgeKind: "gitea",
+      number: 52,
+      state: "draft",
+      hasConflict: false,
+      isAuthoritative: true,
+    });
+
+    // [WIP] prefix and Draft: prefix are also classified as draft
+    const bracketWipCr = extractWorkspaceChangeRequest({
+      forge: "gitea",
+      forgeWeb,
+      remoteUrl,
+      pullRequest: {
+        number: 53,
+        url: "http://gitea.local:3000/acme/auth/pulls/53",
+        title: "[WIP] Add icon picker",
+        state: "open",
+        isDraft: false,
+        mergeable: "CONFLICTING",
+      },
+    });
+    expect(bracketWipCr?.state).toBe("draft");
+    expect(bracketWipCr?.hasConflict).toBe(false);
+
+    // Explicit isDraft=true on Gitea also suppresses false-positive CONFLICTING
+    const explicitDraftGitea = extractWorkspaceChangeRequest({
+      forge: "gitea",
+      forgeWeb,
+      remoteUrl,
+      pullRequest: {
+        number: 54,
+        url: "http://gitea.local:3000/acme/auth/pulls/54",
+        title: "Refactor auth handler",
+        state: "open",
+        isDraft: true,
+        mergeable: "CONFLICTING",
+      },
+    });
+    expect(explicitDraftGitea?.state).toBe("draft");
+    expect(explicitDraftGitea?.hasConflict).toBe(false);
+
+    // Non-WIP word like "Drafting" or "wipe" must NOT be misclassified as draft
+    const normalOpenGitea = extractWorkspaceChangeRequest({
+      forge: "gitea",
+      forgeWeb,
+      remoteUrl,
+      pullRequest: {
+        number: 55,
+        url: "http://gitea.local:3000/acme/auth/pulls/55",
+        title: "Drafting new cache wipe strategy",
+        state: "open",
+        isDraft: false,
+        mergeable: "CONFLICTING",
+      },
+    });
+    expect(normalOpenGitea?.state).toBe("open");
+    expect(normalOpenGitea?.hasConflict).toBe(true);
+
+    // GitHub draft PR with real Git conflict still preserves hasConflict=true
+    const githubDraftConflict = extractWorkspaceChangeRequest({
+      forge: "github",
+      pullRequest: {
+        number: 56,
+        url: "https://github.com/getpaseo/paseo/pull/56",
+        title: "Draft: Real conflict on GitHub",
+        state: "open",
+        isDraft: true,
+        mergeable: "CONFLICTING",
+      },
+    });
+    expect(githubDraftConflict?.state).toBe("draft");
+    expect(githubDraftConflict?.hasConflict).toBe(true);
+  });
+
   it("normalizes GitHub PR states, falls back to URL PR number and checks array, and honors fork referenceRepository", () => {
     expect(extractPrNumberFromUrl("https://github.com/octo/paseo/pull/312")).toBe(312);
     expect(extractPrNumberFromUrl("http://gitea.local:3000/acme/repo/pulls/77/files")).toBe(77);

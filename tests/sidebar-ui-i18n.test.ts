@@ -240,6 +240,8 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     expect(rowSource).toContain("item.changeRequest?.isAuthoritative === true");
     expect(rowSource).toContain('resolveIdentityForeground("sky", isDark)');
     expect(rowSource).toContain('flexWrap: "nowrap"');
+    expect(rowSource).toContain('fontWeight: "600"');
+    expect(rowSource).toContain("saveCrossHostWorkspaceAppearance");
 
     const settingsScreenSource = readFileSync(
       path.join(pluginRoot, "client/settings-screen.tsx"),
