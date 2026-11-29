@@ -9,10 +9,20 @@ import type {
 } from "@getpaseo/plugin/server";
 import {
   createSystemBotOwnerMetadata,
+  formatTeamWorkspaceLabel,
+  isTeamWorkspaceLabel,
   MEMBER_ID_PATTERN,
+  normalizeTeamSlug,
   parseWorkspaceOwnerMetadata,
+  parseWorkspacePendingTeamMetadata,
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_OWNER_META_KEY,
+  TEAM_COLLAB_PENDING_TEAM_META_KEY,
+  type HandoffBlockedRunningAgent,
+  type HandoffConflictInfo,
+  type HandoffTargetKind,
+  type PendingTeamHandoffStatus,
+  type PendingTeamMetadata,
   type TeamCollabPolicies,
   type TeamMemberProfile,
   type WorkspaceBlockReason,
@@ -763,6 +773,7 @@ interface CachedWorkspaceEntry {
   cwd: string;
   normalizedCwd: string;
   owner: WorkspaceOwnerMetadata | null;
+  pendingTeam: PendingTeamMetadata | null;
 }
 
 export interface AttributionGuardOptions {
@@ -771,6 +782,69 @@ export interface AttributionGuardOptions {
   getPolicies: () => TeamCollabPolicies;
   getSettingsMembers: () => readonly TeamMemberProfile[];
   onKnownRepoDirectory?: (cwd: string) => void;
+  interruptWaitTimeoutMs?: number;
+  interruptPollIntervalMs?: number;
+}
+
+export interface HandoffWorkspaceInput {
+  workspaceId: string;
+  targetKind: HandoffTargetKind;
+  targetMemberId?: string | null;
+  targetTeamId?: string | null;
+  status: PendingTeamHandoffStatus;
+  handoffId: string;
+  fromOwnerId?: string | null;
+  fromOwnerName?: string | null;
+  fromTeamId?: string | null;
+  expectedHandoffId?: string | null;
+  currentHandoffId?: string | null;
+  interruptRunning?: boolean;
+  assignedAt?: string;
+}
+
+export interface HandoffWorkspaceResult {
+  ok: boolean;
+  workspaceId: string;
+  workspaceCwd: string;
+  previousOwner: WorkspaceOwnerMetadata | null;
+  previousPendingTeam: PendingTeamMetadata | null;
+  owner: WorkspaceOwnerMetadata | null;
+  pendingTeam: PendingTeamMetadata | null;
+  gitConfigured: boolean;
+  isWorktree: boolean;
+  blockedByRunningAgents: HandoffBlockedRunningAgent[];
+  conflict: HandoffConflictInfo | null;
+}
+
+export interface ClaimWorkspaceHandoffInput {
+  workspaceId: string;
+  memberId: string;
+  handoffId?: string;
+  expectedHandoffId?: string | null;
+  currentHandoffId?: string | null;
+  assignedAt?: string;
+}
+
+export interface ClaimWorkspaceHandoffResult {
+  claimed: boolean;
+  workspaceId: string;
+  workspaceCwd: string;
+  previousOwner: WorkspaceOwnerMetadata | null;
+  previousPendingTeam: PendingTeamMetadata | null;
+  owner: WorkspaceOwnerMetadata | null;
+  pendingTeam: PendingTeamMetadata | null;
+  gitConfigured: boolean;
+  isWorktree: boolean;
+  conflict: HandoffConflictInfo | null;
+}
+
+const DEFAULT_INTERRUPT_WAIT_TIMEOUT_MS = 5_000;
+const DEFAULT_INTERRUPT_POLL_INTERVAL_MS = 50;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 }
 
 export class AttributionGuard {
@@ -779,6 +853,8 @@ export class AttributionGuard {
   private readonly getPolicies: () => TeamCollabPolicies;
   private readonly getSettingsMembers: () => readonly TeamMemberProfile[];
   private readonly onKnownRepoDirectory?: (cwd: string) => void;
+  private readonly interruptWaitTimeoutMs: number;
+  private readonly interruptPollIntervalMs: number;
 
   private readonly workspaceById = new Map<string, CachedWorkspaceEntry>();
   private readonly workspaceIdsByCwd = new Map<string, Set<string>>();
@@ -786,6 +862,8 @@ export class AttributionGuard {
   private readonly agentLabelsById = new Map<string, Record<string, string>>();
   private readonly explicitlyClearedAgentIds = new Set<string>();
   private readonly pendingReloadAgentIds = new Set<string>();
+  private readonly workspaceMutationLanes = new Map<string, Promise<unknown>>();
+  private readonly lastCommittedHandoffIdByWorkspace = new Map<string, string>();
   private readonly gitInspectCache = new Map<
     string,
     { expiresAt: number; isGitRepo: boolean; isWorktree: boolean }
@@ -797,13 +875,43 @@ export class AttributionGuard {
     this.getPolicies = options.getPolicies;
     this.getSettingsMembers = options.getSettingsMembers;
     this.onKnownRepoDirectory = options.onKnownRepoDirectory;
+    this.interruptWaitTimeoutMs =
+      options.interruptWaitTimeoutMs ?? DEFAULT_INTERRUPT_WAIT_TIMEOUT_MS;
+    this.interruptPollIntervalMs =
+      options.interruptPollIntervalMs ?? DEFAULT_INTERRUPT_POLL_INTERVAL_MS;
+  }
+
+  async runWorkspaceMutation<T>(workspaceId: string, fn: () => Promise<T>): Promise<T> {
+    const key = workspaceId.trim() || "__default__";
+    const previous = this.workspaceMutationLanes.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const queued = previous.then(() => current);
+    this.workspaceMutationLanes.set(key, queued);
+
+    await previous.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.workspaceMutationLanes.get(key) === queued) {
+        this.workspaceMutationLanes.delete(key);
+      }
+    }
   }
 
   private getRoster(): TeamMemberProfile[] {
     return this.secretStore.getEffectiveRoster(this.getSettingsMembers());
   }
 
-  private cacheWorkspace(workspaceId: string, cwd: string, owner: WorkspaceOwnerMetadata | null) {
+  private cacheWorkspace(
+    workspaceId: string,
+    cwd: string,
+    owner: WorkspaceOwnerMetadata | null,
+    pendingTeam: PendingTeamMetadata | null = null,
+  ) {
     const prev = this.workspaceById.get(workspaceId);
     const normalizedCwd = cwd ? normalizeFsPath(cwd) : "";
 
@@ -817,7 +925,13 @@ export class AttributionGuard {
       }
     }
 
-    this.workspaceById.set(workspaceId, { workspaceId, cwd, normalizedCwd, owner });
+    this.workspaceById.set(workspaceId, {
+      workspaceId,
+      cwd,
+      normalizedCwd,
+      owner,
+      pendingTeam,
+    });
     if (normalizedCwd) {
       let idSet = this.workspaceIdsByCwd.get(normalizedCwd);
       if (!idSet) {
@@ -831,6 +945,7 @@ export class AttributionGuard {
 
   forgetWorkspace(workspaceId: string): void {
     const existing = this.workspaceById.get(workspaceId);
+    this.lastCommittedHandoffIdByWorkspace.delete(workspaceId);
     if (!existing) return;
     this.workspaceById.delete(workspaceId);
     if (existing.normalizedCwd) {
@@ -865,6 +980,7 @@ export class AttributionGuard {
     nextOwner: WorkspaceOwnerMetadata | null,
     currentLabels: readonly unknown[] | undefined,
     paseo?: PaseoApiType | null,
+    nextPendingTeam: PendingTeamMetadata | null = null,
   ): Promise<void> {
     if (!paseo?.workspaces?.ref) return;
     const handle = paseo.workspaces.ref(workspaceId) as {
@@ -880,11 +996,16 @@ export class AttributionGuard {
       labelsList = snap?.labels ?? [];
     }
 
-    const targetLabel = nextOwner ? formatOwnerWorkspaceLabel(nextOwner.id) : null;
+    let targetLabel: string | null = null;
+    if (nextPendingTeam) {
+      targetLabel = formatTeamWorkspaceLabel(nextPendingTeam.teamId);
+    } else if (nextOwner) {
+      targetLabel = formatOwnerWorkspaceLabel(nextOwner.id);
+    }
     const targetKey = targetLabel ? targetLabel.toLowerCase() : null;
 
     let hasTarget = false;
-    const staleOwnerLabels: string[] = [];
+    const staleLabels: string[] = [];
 
     for (const raw of labelsList ?? []) {
       if (typeof raw !== "string") continue;
@@ -892,12 +1013,12 @@ export class AttributionGuard {
       if (!trimmed) continue;
       if (targetKey && trimmed.toLowerCase() === targetKey) {
         hasTarget = true;
-      } else if (isOwnerWorkspaceLabel(trimmed)) {
-        staleOwnerLabels.push(trimmed);
+      } else if (isOwnerWorkspaceLabel(trimmed) || isTeamWorkspaceLabel(trimmed)) {
+        staleLabels.push(trimmed);
       }
     }
 
-    for (const stale of staleOwnerLabels) {
+    for (const stale of staleLabels) {
       await handle.setLabel(stale, { assigned: false }).catch(() => {});
     }
     if (targetLabel && !hasTarget) {
@@ -917,12 +1038,14 @@ export class AttributionGuard {
         const wsCwd = entry.workspaceDirectory ?? entry.projectRootPath;
         if (!wsCwd) continue;
         const owner = parseWorkspaceOwnerMetadata(entry.metadata);
-        this.cacheWorkspace(entry.id, wsCwd, owner);
+        const pendingTeam = parseWorkspacePendingTeamMetadata(entry.metadata);
+        this.cacheWorkspace(entry.id, wsCwd, owner, pendingTeam);
         await this.syncWorkspaceOwnerLabel(
           entry.id,
           owner,
           (entry as { labels?: readonly unknown[] }).labels,
           paseo,
+          pendingTeam,
         );
       }
     } catch {
@@ -947,7 +1070,8 @@ export class AttributionGuard {
       if (!snap || snap.archivingAt) return null;
       const cwd = snap.workspaceDirectory ?? snap.projectRootPath ?? "";
       const owner = parseWorkspaceOwnerMetadata(snap.metadata);
-      this.cacheWorkspace(workspaceId, cwd, owner);
+      const pendingTeam = parseWorkspacePendingTeamMetadata(snap.metadata);
+      this.cacheWorkspace(workspaceId, cwd, owner, pendingTeam);
       return this.workspaceById.get(workspaceId) ?? null;
     } catch {
       return null;
@@ -1108,6 +1232,195 @@ export class AttributionGuard {
     return false;
   }
 
+  private async listMatchingWorkspaceAgents(
+    workspaceId: string,
+    workspaceCwd: string,
+    paseo: PaseoApiType,
+  ): Promise<
+    Array<{
+      id: string;
+      workspaceId?: string | null;
+      cwd?: string | null;
+      title?: string | null;
+      status?: string | null;
+      activeTurn?: unknown;
+      archivedAt?: string | null;
+      background?: boolean;
+      labels?: Readonly<Record<string, string>> | null;
+      metadata?: Readonly<Record<string, unknown>> | null;
+    }>
+  > {
+    if (!paseo.agents?.list) {
+      return [];
+    }
+    const normWsCwd = workspaceCwd ? normalizeFsPath(workspaceCwd) : "";
+    const agentList = await paseo.agents.list();
+    const matched: Array<{
+      id: string;
+      workspaceId?: string | null;
+      cwd?: string | null;
+      title?: string | null;
+      status?: string | null;
+      activeTurn?: unknown;
+      archivedAt?: string | null;
+      background?: boolean;
+      labels?: Readonly<Record<string, string>> | null;
+      metadata?: Readonly<Record<string, unknown>> | null;
+    }> = [];
+    for (const entry of agentList.entries ?? []) {
+      const ag =
+        (entry as { agent?: Record<string, unknown> }).agent ?? (entry as Record<string, unknown>);
+      if (!ag || typeof ag.id !== "string") continue;
+      if (ag.archivedAt || ag.background) continue;
+      const agWsId = typeof ag.workspaceId === "string" ? ag.workspaceId : null;
+      const agCwd = typeof ag.cwd === "string" ? ag.cwd : null;
+      if (
+        agWsId === workspaceId ||
+        (!agWsId && normWsCwd && agCwd && normalizeFsPath(agCwd) === normWsCwd)
+      ) {
+        matched.push({
+          id: ag.id,
+          workspaceId: agWsId,
+          cwd: agCwd,
+          title: typeof ag.title === "string" ? ag.title : null,
+          status: typeof ag.status === "string" ? ag.status : null,
+          activeTurn: ag.activeTurn ?? null,
+          archivedAt: typeof ag.archivedAt === "string" ? ag.archivedAt : null,
+          background: Boolean(ag.background),
+          labels:
+            ag.labels && typeof ag.labels === "object"
+              ? (ag.labels as Record<string, string>)
+              : null,
+          metadata:
+            ag.metadata && typeof ag.metadata === "object"
+              ? (ag.metadata as Record<string, unknown>)
+              : null,
+        });
+      }
+    }
+    return matched;
+  }
+
+  private async interruptRunningWorkspaceAgents(
+    runningAgents: readonly HandoffBlockedRunningAgent[],
+    paseo: PaseoApiType,
+  ): Promise<void> {
+    if (runningAgents.length === 0 || !paseo.agents?.ref) {
+      return;
+    }
+
+    await Promise.allSettled(
+      runningAgents.map(async ({ agentId }) => {
+        const ref = paseo.agents.ref(agentId) as unknown as {
+          stop?: () => Promise<unknown>;
+          cancel?: () => Promise<unknown>;
+        };
+        if (typeof ref.stop === "function") {
+          await ref.stop();
+        } else if (typeof ref.cancel === "function") {
+          await ref.cancel();
+        }
+      }),
+    );
+
+    const deadline = Date.now() + Math.max(50, this.interruptWaitTimeoutMs);
+    const pendingIds = new Set(runningAgents.map((a) => a.agentId));
+
+    while (pendingIds.size > 0) {
+      for (const agentId of Array.from(pendingIds)) {
+        const ref = paseo.agents.ref(agentId) as unknown as {
+          refresh?: () => Promise<{ agent?: { status?: string; activeTurn?: unknown } } | null>;
+          current?: () => { status?: string; activeTurn?: unknown } | null;
+        };
+        let snap: { status?: string; activeTurn?: unknown } | null = null;
+        if (typeof ref.refresh === "function") {
+          const refreshed = await ref.refresh().catch(() => null);
+          snap = refreshed?.agent ?? null;
+        }
+        if (!snap && typeof ref.current === "function") {
+          snap = ref.current() ?? null;
+        }
+        const stillRunning = Boolean(
+          snap && (snap.status === "running" || Boolean(snap.activeTurn)),
+        );
+        if (!stillRunning) {
+          pendingIds.delete(agentId);
+        }
+      }
+
+      if (pendingIds.size === 0) {
+        return;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `Timed out waiting for running agent(s) to stop before handoff: ${Array.from(pendingIds).join(", ")}`,
+        );
+      }
+      await sleep(Math.max(10, this.interruptPollIntervalMs));
+    }
+  }
+
+  private async propagateOwnerToWorkspaceAgents(
+    workspaceId: string,
+    workspaceCwd: string,
+    nextOwner: WorkspaceOwnerMetadata | null,
+    paseo: PaseoApiType,
+  ): Promise<void> {
+    if (!paseo.agents?.list || !paseo.agents?.ref) {
+      return;
+    }
+    try {
+      const matchingAgents = await this.listMatchingWorkspaceAgents(
+        workspaceId,
+        workspaceCwd,
+        paseo,
+      );
+      await Promise.allSettled(
+        matchingAgents.map(async (ag) => {
+          const agLabels =
+            ag.labels && Object.keys(ag.labels).length > 0
+              ? ag.labels
+              : (this.agentLabelsById.get(ag.id) ?? null);
+          const isUnattended = isUnattendedWorkflowSignal({
+            metadata: ag.metadata,
+            labels: agLabels,
+            title: ag.title,
+          });
+
+          if (nextOwner === null) {
+            if (!isUnattended) {
+              this.explicitlyClearedAgentIds.add(ag.id);
+              this.agentOwnerById.delete(ag.id);
+              await paseo.agents.ref(ag.id).setMetadata({
+                [TEAM_COLLAB_OWNER_META_KEY]: null,
+              });
+            }
+          } else {
+            this.explicitlyClearedAgentIds.delete(ag.id);
+            this.agentOwnerById.set(ag.id, nextOwner);
+            await paseo.agents.ref(ag.id).setMetadata({
+              [TEAM_COLLAB_OWNER_META_KEY]: nextOwner,
+            });
+          }
+
+          const isRunning = ag.status === "running" || Boolean(ag.activeTurn);
+          const isClosedOrArchived = ag.status === "closed" || Boolean(ag.archivedAt);
+          if (isRunning) {
+            this.pendingReloadAgentIds.add(ag.id);
+          } else if (!isClosedOrArchived) {
+            this.pendingReloadAgentIds.delete(ag.id);
+            const ref = paseo.agents.ref(ag.id);
+            if (typeof ref.reload === "function") {
+              void ref.reload().catch(() => {});
+            }
+          }
+        }),
+      );
+    } catch {
+      // Ignore agent list propagation error
+    }
+  }
+
   async assignWorkspaceOwner(
     input: { workspaceId: string; memberId: string | null },
     paseo: PaseoApiType,
@@ -1117,50 +1430,239 @@ export class AttributionGuard {
     gitConfigured: boolean;
     isWorktree: boolean;
   }> {
+    return this.runWorkspaceMutation(input.workspaceId, async () => {
+      const handle = paseo.workspaces.ref(input.workspaceId);
+      const snap = (await handle.refresh().catch(() => null)) ?? handle.current?.() ?? null;
+      if (!snap) {
+        throw new Error(`Workspace not found: ${input.workspaceId}`);
+      }
+      const workspaceCwd = snap.workspaceDirectory ?? snap.projectRootPath;
+      const nowIso = new Date().toISOString();
+
+      let nextOwner: WorkspaceOwnerMetadata | null = null;
+      let targetMember: TeamMemberProfile | null = null;
+
+      if (input.memberId === SYSTEM_BOT_MEMBER_ID) {
+        nextOwner = createSystemBotOwnerMetadata(nowIso);
+      } else if (input.memberId !== null) {
+        const roster = this.getRoster();
+        targetMember = roster.find((m) => m.id === input.memberId) ?? null;
+        if (!targetMember) {
+          throw new Error(`Unknown team member: ${input.memberId}`);
+        }
+        nextOwner = {
+          id: targetMember.id,
+          name: targetMember.name,
+          email: targetMember.email,
+          kind: "member",
+          assignedAt: nowIso,
+        };
+      }
+
+      await handle.setMetadata({
+        [TEAM_COLLAB_OWNER_META_KEY]: nextOwner,
+        [TEAM_COLLAB_PENDING_TEAM_META_KEY]: null,
+      });
+      this.lastCommittedHandoffIdByWorkspace.delete(input.workspaceId);
+      this.cacheWorkspace(input.workspaceId, workspaceCwd, nextOwner, null);
+      await this.syncWorkspaceOwnerLabel(
+        input.workspaceId,
+        nextOwner,
+        (snap as { labels?: readonly unknown[] }).labels,
+        paseo,
+        null,
+      );
+
+      const gitInfo = await this.gitConfigurator.inspectGitDirectory(workspaceCwd);
+      const policies = this.getPolicies();
+      let gitConfigured = false;
+
+      if (nextOwner?.kind === "member" && targetMember) {
+        const secrets = this.secretStore.getMemberSecrets(targetMember.id);
+        const applyRes = await this.gitConfigurator.applyOwnerToWorktree(
+          workspaceCwd,
+          targetMember,
+          secrets,
+          { allowMainCheckout: policies.allowSharedLocalCheckoutCommit },
+        );
+        gitConfigured = applyRes.applied;
+      } else if (gitInfo.isGitRepo) {
+        await this.gitConfigurator.clearOwnerFromWorktree(workspaceCwd);
+      }
+
+      await this.propagateOwnerToWorkspaceAgents(input.workspaceId, workspaceCwd, nextOwner, paseo);
+
+      return {
+        workspaceId: input.workspaceId,
+        owner: nextOwner,
+        gitConfigured,
+        isWorktree: gitInfo.isWorktree,
+      };
+    });
+  }
+
+  async handoffWorkspace(
+    input: HandoffWorkspaceInput,
+    paseo: PaseoApiType,
+  ): Promise<HandoffWorkspaceResult> {
+    return this.runWorkspaceMutation(input.workspaceId, () =>
+      this.handoffWorkspaceUnlocked(input, paseo),
+    );
+  }
+
+  /**
+   * Executes handoff mutation without acquiring `workspaceMutationLanes`.
+   * Callers MUST invoke this exclusively inside `runWorkspaceMutation(workspaceId, ...)`.
+   */
+  async handoffWorkspaceUnlocked(
+    input: HandoffWorkspaceInput,
+    paseo: PaseoApiType,
+  ): Promise<HandoffWorkspaceResult> {
     const handle = paseo.workspaces.ref(input.workspaceId);
     const snap = (await handle.refresh().catch(() => null)) ?? handle.current?.() ?? null;
     if (!snap) {
       throw new Error(`Workspace not found: ${input.workspaceId}`);
     }
-    const workspaceCwd = snap.workspaceDirectory ?? snap.projectRootPath;
-    const nowIso = new Date().toISOString();
+    const workspaceCwd = snap.workspaceDirectory ?? snap.projectRootPath ?? "";
+    const previousOwner = parseWorkspaceOwnerMetadata(snap.metadata);
+    const previousPendingTeam = parseWorkspacePendingTeamMetadata(snap.metadata);
+    const effectiveCurrentHandoffId =
+      this.lastCommittedHandoffIdByWorkspace.get(input.workspaceId) ??
+      previousPendingTeam?.handoffId ??
+      input.currentHandoffId ??
+      null;
 
+    if (input.expectedHandoffId && effectiveCurrentHandoffId !== input.expectedHandoffId) {
+      return {
+        ok: false,
+        workspaceId: input.workspaceId,
+        workspaceCwd,
+        previousOwner,
+        previousPendingTeam,
+        owner: previousOwner,
+        pendingTeam: previousPendingTeam,
+        gitConfigured: false,
+        isWorktree: false,
+        blockedByRunningAgents: [],
+        conflict: {
+          reason: "handoff_changed",
+          currentHandoffId: effectiveCurrentHandoffId,
+          currentOwner: previousOwner,
+          currentPendingTeam: previousPendingTeam,
+          message: "Workspace handoff state changed concurrently; please refresh and retry.",
+        },
+      };
+    }
+
+    const assignedAt = input.assignedAt ?? new Date().toISOString();
     let nextOwner: WorkspaceOwnerMetadata | null = null;
+    let nextPendingTeam: PendingTeamMetadata | null = null;
     let targetMember: TeamMemberProfile | null = null;
 
-    if (input.memberId === SYSTEM_BOT_MEMBER_ID) {
-      nextOwner = createSystemBotOwnerMetadata(nowIso);
-    } else if (input.memberId !== null) {
-      const roster = this.getRoster();
-      targetMember = roster.find((m) => m.id === input.memberId) ?? null;
-      if (!targetMember) {
-        throw new Error(`Unknown team member: ${input.memberId}`);
+    if (input.targetKind === "member") {
+      const targetId = input.targetMemberId?.trim() || "";
+      if (!targetId) {
+        throw new Error("targetMemberId is required when targetKind is 'member'");
       }
-      nextOwner = {
-        id: targetMember.id,
-        name: targetMember.name,
-        email: targetMember.email,
-        kind: "member",
-        assignedAt: nowIso,
+      if (targetId === SYSTEM_BOT_MEMBER_ID) {
+        nextOwner = createSystemBotOwnerMetadata(assignedAt);
+      } else {
+        const roster = this.getRoster();
+        targetMember = roster.find((m) => m.id === targetId) ?? null;
+        if (!targetMember) {
+          throw new Error(`Unknown team member: ${targetId}`);
+        }
+        nextOwner = {
+          id: targetMember.id,
+          name: targetMember.name,
+          email: targetMember.email,
+          kind: "member",
+          assignedAt,
+        };
+      }
+    } else {
+      const normalizedTeam = normalizeTeamSlug(input.targetTeamId);
+      if (!normalizedTeam) {
+        throw new Error("Valid targetTeamId is required when targetKind is 'team'");
+      }
+      nextOwner = null;
+      nextPendingTeam = {
+        teamId: normalizedTeam,
+        handoffId: input.handoffId,
+        status: input.status,
+        fromOwnerId: input.fromOwnerId ?? previousOwner?.id ?? null,
+        fromOwnerName: input.fromOwnerName ?? previousOwner?.name ?? null,
+        fromTeamId: normalizeTeamSlug(input.fromTeamId) ?? previousPendingTeam?.teamId ?? null,
+        assignedAt,
       };
+    }
+
+    // Guard running sessions before mutating ownership/credentials
+    const matchingAgents = await this.listMatchingWorkspaceAgents(
+      input.workspaceId,
+      workspaceCwd,
+      paseo,
+    );
+    const runningAgents: HandoffBlockedRunningAgent[] = matchingAgents
+      .filter((ag) => ag.status === "running" || Boolean(ag.activeTurn))
+      .map((ag) => ({
+        agentId: ag.id,
+        title: ag.title ?? null,
+      }));
+
+    if (runningAgents.length > 0) {
+      if (input.interruptRunning !== true) {
+        return {
+          ok: false,
+          workspaceId: input.workspaceId,
+          workspaceCwd,
+          previousOwner,
+          previousPendingTeam,
+          owner: previousOwner,
+          pendingTeam: previousPendingTeam,
+          gitConfigured: false,
+          isWorktree: false,
+          blockedByRunningAgents: runningAgents,
+          conflict: {
+            reason: "running_agents",
+            currentHandoffId: effectiveCurrentHandoffId,
+            currentOwner: previousOwner,
+            currentPendingTeam: previousPendingTeam,
+            message: "Active agent session(s) are still running in this workspace.",
+          },
+        };
+      }
+      await this.interruptRunningWorkspaceAgents(runningAgents, paseo);
     }
 
     await handle.setMetadata({
       [TEAM_COLLAB_OWNER_META_KEY]: nextOwner,
+      [TEAM_COLLAB_PENDING_TEAM_META_KEY]: nextPendingTeam,
     });
-    this.cacheWorkspace(input.workspaceId, workspaceCwd, nextOwner);
+    this.lastCommittedHandoffIdByWorkspace.set(input.workspaceId, input.handoffId);
+    this.cacheWorkspace(input.workspaceId, workspaceCwd, nextOwner, nextPendingTeam);
     await this.syncWorkspaceOwnerLabel(
       input.workspaceId,
       nextOwner,
       (snap as { labels?: readonly unknown[] }).labels,
       paseo,
+      nextPendingTeam,
     );
 
-    const gitInfo = await this.gitConfigurator.inspectGitDirectory(workspaceCwd);
+    const gitInfo = workspaceCwd
+      ? await this.gitConfigurator.inspectGitDirectory(workspaceCwd)
+      : {
+          isGitRepo: false,
+          isWorktree: false,
+          hasCommits: false,
+          gitDir: null,
+          gitCommonDir: null,
+          currentBranch: null,
+        };
     const policies = this.getPolicies();
     let gitConfigured = false;
 
-    if (nextOwner?.kind === "member" && targetMember) {
+    if (nextOwner?.kind === "member" && targetMember && workspaceCwd) {
       const secrets = this.secretStore.getMemberSecrets(targetMember.id);
       const applyRes = await this.gitConfigurator.applyOwnerToWorktree(
         workspaceCwd,
@@ -1169,77 +1671,189 @@ export class AttributionGuard {
         { allowMainCheckout: policies.allowSharedLocalCheckoutCommit },
       );
       gitConfigured = applyRes.applied;
-    } else if (gitInfo.isGitRepo) {
+    } else if (gitInfo.isGitRepo && workspaceCwd) {
       await this.gitConfigurator.clearOwnerFromWorktree(workspaceCwd);
     }
 
-    // Propagate updated owner metadata & reload live sessions (deferring reload if a turn is currently running)
-    if (paseo.agents?.list) {
-      try {
-        const normWsCwd = workspaceCwd ? normalizeFsPath(workspaceCwd) : "";
-        const agentList = await paseo.agents.list();
-        const matchingAgents = (agentList.entries ?? []).filter((entry) => {
-          const ag = entry.agent;
-          if (!ag) return false;
-          if (ag.workspaceId === input.workspaceId) return true;
-          if (!ag.workspaceId && normWsCwd && ag.cwd && normalizeFsPath(ag.cwd) === normWsCwd) {
-            return true;
-          }
-          return false;
-        });
-
-        await Promise.allSettled(
-          matchingAgents.map(async (entry) => {
-            const ag = entry.agent;
-            const agLabels =
-              ag.labels && Object.keys(ag.labels).length > 0
-                ? ag.labels
-                : (this.agentLabelsById.get(ag.id) ?? null);
-            const isUnattended = isUnattendedWorkflowSignal({
-              metadata: ag.metadata,
-              labels: agLabels,
-              title: ag.title,
-            });
-
-            if (nextOwner === null) {
-              if (!isUnattended) {
-                this.explicitlyClearedAgentIds.add(ag.id);
-                this.agentOwnerById.delete(ag.id);
-                await paseo.agents.ref(ag.id).setMetadata({
-                  [TEAM_COLLAB_OWNER_META_KEY]: null,
-                });
-              }
-            } else {
-              this.explicitlyClearedAgentIds.delete(ag.id);
-              this.agentOwnerById.set(ag.id, nextOwner);
-              await paseo.agents.ref(ag.id).setMetadata({
-                [TEAM_COLLAB_OWNER_META_KEY]: nextOwner,
-              });
-            }
-
-            const isRunning = ag.status === "running" || Boolean(ag.activeTurn);
-            const isClosedOrArchived = ag.status === "closed" || Boolean(ag.archivedAt);
-            if (isRunning) {
-              this.pendingReloadAgentIds.add(ag.id);
-            } else if (!isClosedOrArchived) {
-              this.pendingReloadAgentIds.delete(ag.id);
-              const ref = paseo.agents.ref(ag.id);
-              if (typeof ref.reload === "function") {
-                void ref.reload().catch(() => {});
-              }
-            }
-          }),
-        );
-      } catch {
-        // Ignore agent list propagation error
-      }
-    }
+    await this.propagateOwnerToWorkspaceAgents(input.workspaceId, workspaceCwd, nextOwner, paseo);
 
     return {
+      ok: true,
       workspaceId: input.workspaceId,
+      workspaceCwd,
+      previousOwner,
+      previousPendingTeam,
       owner: nextOwner,
+      pendingTeam: nextPendingTeam,
       gitConfigured,
       isWorktree: gitInfo.isWorktree,
+      blockedByRunningAgents: [],
+      conflict: null,
+    };
+  }
+
+  async claimWorkspaceHandoff(
+    input: ClaimWorkspaceHandoffInput,
+    paseo: PaseoApiType,
+  ): Promise<ClaimWorkspaceHandoffResult> {
+    return this.runWorkspaceMutation(input.workspaceId, () =>
+      this.claimWorkspaceHandoffUnlocked(input, paseo),
+    );
+  }
+
+  /**
+   * Executes claim mutation without acquiring `workspaceMutationLanes`.
+   * Callers MUST invoke this exclusively inside `runWorkspaceMutation(workspaceId, ...)`.
+   */
+  async claimWorkspaceHandoffUnlocked(
+    input: ClaimWorkspaceHandoffInput,
+    paseo: PaseoApiType,
+  ): Promise<ClaimWorkspaceHandoffResult> {
+    const handle = paseo.workspaces.ref(input.workspaceId);
+    const snap = (await handle.refresh().catch(() => null)) ?? handle.current?.() ?? null;
+    if (!snap) {
+      throw new Error(`Workspace not found: ${input.workspaceId}`);
+    }
+    const workspaceCwd = snap.workspaceDirectory ?? snap.projectRootPath ?? "";
+    const previousOwner = parseWorkspaceOwnerMetadata(snap.metadata);
+    const previousPendingTeam = parseWorkspacePendingTeamMetadata(snap.metadata);
+    const effectiveCurrentHandoffId =
+      this.lastCommittedHandoffIdByWorkspace.get(input.workspaceId) ??
+      previousPendingTeam?.handoffId ??
+      input.currentHandoffId ??
+      null;
+
+    if (!previousPendingTeam) {
+      if (previousOwner) {
+        return {
+          claimed: false,
+          workspaceId: input.workspaceId,
+          workspaceCwd,
+          previousOwner,
+          previousPendingTeam: null,
+          owner: previousOwner,
+          pendingTeam: null,
+          gitConfigured: false,
+          isWorktree: false,
+          conflict: {
+            reason: "already_claimed",
+            currentHandoffId: effectiveCurrentHandoffId,
+            currentOwner: previousOwner,
+            currentPendingTeam: null,
+            message: `Workspace was already claimed by @${previousOwner.id}.`,
+          },
+        };
+      }
+      if (input.expectedHandoffId) {
+        return {
+          claimed: false,
+          workspaceId: input.workspaceId,
+          workspaceCwd,
+          previousOwner: null,
+          previousPendingTeam: null,
+          owner: null,
+          pendingTeam: null,
+          gitConfigured: false,
+          isWorktree: false,
+          conflict: {
+            reason: "not_pending_team",
+            currentHandoffId: effectiveCurrentHandoffId,
+            currentOwner: null,
+            currentPendingTeam: null,
+            message: "Workspace is no longer in a pending team pool.",
+          },
+        };
+      }
+    } else if (
+      input.expectedHandoffId &&
+      previousPendingTeam.handoffId !== input.expectedHandoffId
+    ) {
+      return {
+        claimed: false,
+        workspaceId: input.workspaceId,
+        workspaceCwd,
+        previousOwner,
+        previousPendingTeam,
+        owner: previousOwner,
+        pendingTeam: previousPendingTeam,
+        gitConfigured: false,
+        isWorktree: false,
+        conflict: {
+          reason: "handoff_changed",
+          currentHandoffId: previousPendingTeam.handoffId,
+          currentOwner: previousOwner,
+          currentPendingTeam: previousPendingTeam,
+          message: "Workspace handoff version changed concurrently; please refresh and retry.",
+        },
+      };
+    }
+
+    const roster = this.getRoster();
+    const targetMember = roster.find((m) => m.id === input.memberId) ?? null;
+    if (!targetMember) {
+      throw new Error(`Unknown team member: ${input.memberId}`);
+    }
+
+    const assignedAt = input.assignedAt ?? new Date().toISOString();
+    const nextOwner: WorkspaceOwnerMetadata = {
+      id: targetMember.id,
+      name: targetMember.name,
+      email: targetMember.email,
+      kind: "member",
+      assignedAt,
+    };
+
+    await handle.setMetadata({
+      [TEAM_COLLAB_OWNER_META_KEY]: nextOwner,
+      [TEAM_COLLAB_PENDING_TEAM_META_KEY]: null,
+    });
+    const committedHandoffId = input.handoffId?.trim() || `claim_${assignedAt}`;
+    this.lastCommittedHandoffIdByWorkspace.set(input.workspaceId, committedHandoffId);
+    this.cacheWorkspace(input.workspaceId, workspaceCwd, nextOwner, null);
+    await this.syncWorkspaceOwnerLabel(
+      input.workspaceId,
+      nextOwner,
+      (snap as { labels?: readonly unknown[] }).labels,
+      paseo,
+      null,
+    );
+
+    const gitInfo = workspaceCwd
+      ? await this.gitConfigurator.inspectGitDirectory(workspaceCwd)
+      : {
+          isGitRepo: false,
+          isWorktree: false,
+          hasCommits: false,
+          gitDir: null,
+          gitCommonDir: null,
+          currentBranch: null,
+        };
+    const policies = this.getPolicies();
+    let gitConfigured = false;
+    if (workspaceCwd) {
+      const secrets = this.secretStore.getMemberSecrets(targetMember.id);
+      const applyRes = await this.gitConfigurator.applyOwnerToWorktree(
+        workspaceCwd,
+        targetMember,
+        secrets,
+        { allowMainCheckout: policies.allowSharedLocalCheckoutCommit },
+      );
+      gitConfigured = applyRes.applied;
+    }
+
+    await this.propagateOwnerToWorkspaceAgents(input.workspaceId, workspaceCwd, nextOwner, paseo);
+
+    return {
+      claimed: true,
+      workspaceId: input.workspaceId,
+      workspaceCwd,
+      previousOwner,
+      previousPendingTeam,
+      owner: nextOwner,
+      pendingTeam: null,
+      gitConfigured,
+      isWorktree: gitInfo.isWorktree,
+      conflict: null,
     };
   }
 
@@ -1322,9 +1936,16 @@ export class AttributionGuard {
   ): Promise<void> {
     const { workspace } = payload;
     const owner = parseWorkspaceOwnerMetadata(workspace.metadata);
-    this.cacheWorkspace(workspace.id, workspace.cwd, owner);
-    if (owner) {
-      await this.syncWorkspaceOwnerLabel(workspace.id, owner, undefined, context.paseo);
+    const pendingTeam = parseWorkspacePendingTeamMetadata(workspace.metadata);
+    this.cacheWorkspace(workspace.id, workspace.cwd, owner, pendingTeam);
+    if (owner || pendingTeam) {
+      await this.syncWorkspaceOwnerLabel(
+        workspace.id,
+        owner,
+        undefined,
+        context.paseo,
+        pendingTeam,
+      );
     }
 
     if (owner?.kind === "member" && workspace.cwd) {

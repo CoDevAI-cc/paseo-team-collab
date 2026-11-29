@@ -3,10 +3,12 @@ import { z } from "zod";
 import { IDENTITY_COLOR_NAMES, type IdentityColorName } from "./identity-palette.js";
 
 export const TEAM_COLLAB_OWNER_META_KEY = "team-collab.owner" as const;
+export const TEAM_COLLAB_PENDING_TEAM_META_KEY = "team-collab.pending-team" as const;
 export const TEAM_COLLAB_NOTE_META_KEY = "team-collab.note" as const;
 export const TEAM_COLLAB_ICON_META_KEY = "team-collab.icon" as const;
 export const TEAM_COLLAB_COLOR_META_KEY = "team-collab.color" as const;
 export const MAX_WORKSPACE_NOTE_CODE_POINTS = 280 as const;
+export const TEAM_WORKSPACE_LABEL_PREFIX = "@team:" as const;
 
 export const WORKSPACE_ICON_NAMES = [
   "Rocket",
@@ -35,11 +37,18 @@ export const SYSTEM_BOT_DEFAULT_NAME = "System Bot" as const;
 export const SYSTEM_BOT_DEFAULT_EMAIL = "system-bot@paseo.local" as const;
 
 export const MEMBER_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+export const TEAM_SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 
 export const TeamMemberIdSchema = z
   .string()
   .trim()
   .regex(MEMBER_ID_PATTERN, "Member ID must match /^[a-z0-9][a-z0-9._-]{0,63}$/");
+
+export const TeamSlugSchema = z
+  .string()
+  .trim()
+  .regex(TEAM_SLUG_PATTERN, "Team slug must match /^[a-z0-9][a-z0-9._-]{0,31}$/");
+export type TeamSlug = z.infer<typeof TeamSlugSchema>;
 
 export const WorkspaceOwnerKindSchema = z.enum(["member", "bot"]);
 export type WorkspaceOwnerKind = z.infer<typeof WorkspaceOwnerKindSchema>;
@@ -61,6 +70,20 @@ export const WorkspaceOwnerMetadataSchema = z.object({
 });
 export type WorkspaceOwnerMetadata = z.infer<typeof WorkspaceOwnerMetadataSchema>;
 
+export const PendingTeamHandoffStatusSchema = z.enum(["handed_off", "changes_requested"]);
+export type PendingTeamHandoffStatus = z.infer<typeof PendingTeamHandoffStatusSchema>;
+
+export const PendingTeamMetadataSchema = z.object({
+  teamId: TeamSlugSchema,
+  handoffId: z.string().min(1),
+  status: PendingTeamHandoffStatusSchema,
+  fromOwnerId: z.string().nullable(),
+  fromOwnerName: z.string().nullable(),
+  fromTeamId: z.string().nullable(),
+  assignedAt: z.string().min(1),
+});
+export type PendingTeamMetadata = z.infer<typeof PendingTeamMetadataSchema>;
+
 export const TeamMemberProfileSchema = z.object({
   id: TeamMemberIdSchema,
   name: z.string().trim().min(1),
@@ -69,13 +92,16 @@ export const TeamMemberProfileSchema = z.object({
     .trim()
     .min(3)
     .refine((val) => val.includes("@") && !/\s/.test(val), "Invalid email address"),
+  teams: z.array(TeamSlugSchema).default([]),
   gitProvider: GitProviderKindSchema.optional(),
   gitUsername: z.string().trim().min(1).optional(),
   giteaUsername: z.string().trim().min(1).optional(),
   githubUsername: z.string().trim().min(1).optional(),
   enabled: z.boolean().default(true),
 });
-export type TeamMemberProfile = z.infer<typeof TeamMemberProfileSchema>;
+export type TeamMemberProfile = Omit<z.infer<typeof TeamMemberProfileSchema>, "teams"> & {
+  teams?: string[];
+};
 export type TeamMemberProfileInput = z.input<typeof TeamMemberProfileSchema>;
 
 export const TeamCollabPoliciesSchema = z.object({
@@ -140,6 +166,52 @@ export function parseWorkspaceOwnerMetadata(raw: unknown): WorkspaceOwnerMetadat
     return null;
   }
   const parsed = WorkspaceOwnerMetadataSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : null;
+}
+
+export function normalizeTeamSlug(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized || !TEAM_SLUG_PATTERN.test(normalized)) {
+    return null;
+  }
+  return normalized;
+}
+
+export function formatTeamWorkspaceLabel(teamId: string): string {
+  const normalized = normalizeTeamSlug(teamId);
+  return `${TEAM_WORKSPACE_LABEL_PREFIX}${normalized ?? teamId.trim().toLowerCase()}`;
+}
+
+export function parseTeamWorkspaceLabel(label: string | null | undefined): string | null {
+  if (typeof label !== "string") {
+    return null;
+  }
+  const normalized = label.trim().toLowerCase();
+  if (!normalized.startsWith(TEAM_WORKSPACE_LABEL_PREFIX)) {
+    return null;
+  }
+  return normalizeTeamSlug(normalized.slice(TEAM_WORKSPACE_LABEL_PREFIX.length));
+}
+
+export function isTeamWorkspaceLabel(label: string | null | undefined): boolean {
+  return parseTeamWorkspaceLabel(label) !== null;
+}
+
+export function parseWorkspacePendingTeamMetadata(raw: unknown): PendingTeamMetadata | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const candidate =
+    TEAM_COLLAB_PENDING_TEAM_META_KEY in raw
+      ? (raw as Record<string, unknown>)[TEAM_COLLAB_PENDING_TEAM_META_KEY]
+      : raw;
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    return null;
+  }
+  const parsed = PendingTeamMetadataSchema.safeParse(candidate);
   return parsed.success ? parsed.data : null;
 }
 

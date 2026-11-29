@@ -37,8 +37,10 @@ import {
   matchesFacetFilters,
 } from "../shared/faceted-filters.js";
 import {
+  hashIdentityColor,
   isDarkSurface,
   resolveHostIdentityColor,
+  resolveIdentityForeground,
   resolveMergedStatusColor,
 } from "../shared/identity-palette.js";
 import {
@@ -49,6 +51,10 @@ import {
   matchesQuickFilter,
   matchesSidebarSearch,
   requiresTeammateRunningConfirmation,
+  resolveInitialSidebarQuickFilter,
+  resolveMemberTeams,
+  resolveQuickFilterOnMemberHydration,
+  resolveQuickFilterOnPerspectiveChange,
   type SidebarGroupBy,
   type SidebarGroupSection,
   type SidebarQuickFilter,
@@ -56,7 +62,7 @@ import {
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
 import { BatchArchiveBar } from "./batch-archive-bar.js";
-import { getTeamCollabHostEntry } from "./host-registry.js";
+import { getTeamCollabHostEntry, openHostHandoffPanel } from "./host-registry.js";
 import { messages } from "./messages.js";
 import {
   assignCrossHostWorkspace,
@@ -162,7 +168,9 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     connectedHostCount,
   } = useAggregatedSidebarWorkspaces(30_000, actingMemberId);
 
-  const [quickFilter, setQuickFilter] = useState<SidebarQuickFilter>("all");
+  const [quickFilter, setQuickFilter] = useState<SidebarQuickFilter>(() =>
+    resolveInitialSidebarQuickFilter(actingMemberId),
+  );
   const [facetFilters, setFacetFilters] = useState<SidebarFacetFilters>(
     EMPTY_SIDEBAR_FACET_FILTERS,
   );
@@ -178,6 +186,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   );
 
   const pendingMineAfterPickRef = useRef(false);
+  const userExplicitQuickFilterRef = useRef(false);
+  const prevActingMemberIdRef = useRef<string | null>(actingMemberId);
   const searchComposingRef = useRef(false);
 
   const [perspectiveHovered, setPerspectiveHovered] = useState(false);
@@ -282,8 +292,19 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   }, [hasWarmCacheCountdown]);
 
   useEffect(() => {
-    if (!actingMemberId && quickFilter === "mine") {
-      setQuickFilter("all");
+    const prevMemberId = prevActingMemberIdRef.current;
+    prevActingMemberIdRef.current = actingMemberId;
+    if (!actingMemberId && prevMemberId !== null) {
+      userExplicitQuickFilterRef.current = false;
+    }
+    const nextFilter = resolveQuickFilterOnMemberHydration(
+      quickFilter,
+      prevMemberId,
+      actingMemberId,
+      userExplicitQuickFilterRef.current,
+    );
+    if (nextFilter !== quickFilter) {
+      setQuickFilter(nextFilter);
     }
   }, [actingMemberId, quickFilter]);
 
@@ -450,14 +471,19 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     });
   }, [prefs.useBracketHistoryShortcuts]);
 
+  const actingMemberTeams = useMemo(
+    () => resolveMemberTeams(actingMemberId, membersByHost),
+    [actingMemberId, membersByHost],
+  );
+
   const filterCounts = useMemo(
-    () => computeQuickFilterCounts(items, searchQuery, actingMemberId),
-    [actingMemberId, items, searchQuery],
+    () => computeQuickFilterCounts(items, searchQuery, actingMemberId, actingMemberTeams),
+    [actingMemberId, actingMemberTeams, items, searchQuery],
   );
 
   const memberTriageCounts = useMemo(
-    () => computeMemberTriageCounts(items, searchQuery, actingMemberId),
-    [actingMemberId, items, searchQuery],
+    () => computeMemberTriageCounts(items, searchQuery, actingMemberId, actingMemberTeams),
+    [actingMemberId, actingMemberTeams, items, searchQuery],
   );
   const perspectiveActionableCount = actingMemberId
     ? memberTriageCounts.actionableMine
@@ -468,16 +494,19 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       items.filter(
         (item) =>
           matchesSidebarSearch(item, searchQuery) &&
-          matchesQuickFilter(item, quickFilter, actingMemberId) &&
+          matchesQuickFilter(item, quickFilter, actingMemberId, actingMemberTeams) &&
           matchesFacetFilters(item, facetFilters),
       ),
-    [actingMemberId, facetFilters, items, quickFilter, searchQuery],
+    [actingMemberId, actingMemberTeams, facetFilters, items, quickFilter, searchQuery],
   );
 
   const hasFacetSelections = !isEmptyFacetFilters(facetFilters);
   const activeFacetCount = useMemo(() => countActiveFacetSelections(facetFilters), [facetFilters]);
   const isSearchOrFilterActive =
-    Boolean(searchQuery.trim()) || quickFilter !== "all" || hasFacetSelections;
+    Boolean(searchQuery.trim()) ||
+    (quickFilter !== "all" && quickFilter !== "mine") ||
+    hasFacetSelections;
+  const hasResettableFilter = isSearchOrFilterActive || quickFilter !== "all";
   const activeDrag = useActiveWorkspaceDrag();
   const isOwnerDragMode = Platform.OS === "web" && prefs.groupBy === "owner" && !batchMode;
 
@@ -488,6 +517,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         groupBy: prefs.groupBy,
         sortBy: prefs.sortBy,
         actingMemberId,
+        actingMemberTeams,
         includeEmptyMineGroup: Boolean(actingMemberId) && isOwnerDragMode && activeDrag !== null,
         membersByHost,
         memberTodayByHost,
@@ -495,6 +525,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       }),
     [
       actingMemberId,
+      actingMemberTeams,
       activeDrag,
       filteredItems,
       isOwnerDragMode,
@@ -603,6 +634,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       switch (sec.kind) {
         case "mine":
           return t("sidebarView.groupMineTitle", { name: sec.title });
+        case "team":
+          return sec.teamId ? t("sidebarView.groupTeamTitle", { team: sec.teamId }) : sec.title;
         case "member":
           return t("sidebarView.groupMemberTitle", { name: sec.title });
         case "unclaimed":
@@ -1041,8 +1074,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   );
 
   const secondaryAlertCount = useMemo(
-    () => computeSecondaryAlertCount(items, searchQuery, actingMemberId),
-    [actingMemberId, items, searchQuery],
+    () => computeSecondaryAlertCount(items, searchQuery, actingMemberId, actingMemberTeams),
+    [actingMemberId, actingMemberTeams, items, searchQuery],
   );
 
   const defaultDensityForDevice: SidebarDensityMode = isCompactOrTouch ? "compact" : "standard";
@@ -1061,6 +1094,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         return;
       }
       pendingMineAfterPickRef.current = false;
+      userExplicitQuickFilterRef.current = true;
       setActiveSavedViewId(null);
       setQuickFilter((prev) => (prev === nextFilter && nextFilter !== "all" ? "all" : nextFilter));
     },
@@ -1071,16 +1105,22 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     (memberId: string | null) => {
       setActingMemberId(memberId);
       closeAllMenus();
-      if (memberId && pendingMineAfterPickRef.current) {
-        pendingMineAfterPickRef.current = false;
-        setQuickFilter("mine");
+      const pendingMine = pendingMineAfterPickRef.current;
+      pendingMineAfterPickRef.current = false;
+      const nextFilter = resolveQuickFilterOnPerspectiveChange(quickFilter, memberId, pendingMine);
+      if (nextFilter !== quickFilter) {
+        setQuickFilter(nextFilter);
+      }
+      if (!memberId) {
+        userExplicitQuickFilterRef.current = false;
       }
     },
-    [closeAllMenus, setActingMemberId],
+    [closeAllMenus, quickFilter, setActingMemberId],
   );
 
   const handleApplySavedView = useCallback(
     (view: SavedSidebarView) => {
+      userExplicitQuickFilterRef.current = true;
       setActiveSavedViewId(view.id);
       const nextQuery = view.query ?? "";
       setSearchQuery(nextQuery);
@@ -1112,12 +1152,14 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   );
 
   const handleClearSavedView = useCallback(() => {
+    userExplicitQuickFilterRef.current = true;
     setActiveSavedViewId(null);
     setQuickFilter("all");
     setFacetFilters(EMPTY_SIDEBAR_FACET_FILTERS);
   }, []);
 
   const handleClearAllFilters = useCallback(() => {
+    userExplicitQuickFilterRef.current = true;
     setActiveSavedViewId(null);
     setQuickFilter("all");
     setFacetFilters(EMPTY_SIDEBAR_FACET_FILTERS);
@@ -1205,6 +1247,21 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     [searchQuery],
   );
 
+  const handleOpenHandoffForItem = useCallback(
+    (item: SidebarWorkspaceItem) => {
+      closeAllMenus();
+      const ref = workspaceRefsByKey.get(item.key);
+      if (ref) {
+        navigation.openWorkspace(ref);
+      }
+      openHostHandoffPanel(item.hostId, item.workspaceId);
+      if (layout.compact) {
+        dismiss();
+      }
+    },
+    [closeAllMenus, dismiss, layout.compact, navigation, workspaceRefsByKey],
+  );
+
   const renderSectionRows = useCallback(
     (section: SidebarGroupSection) => {
       if (section.items.length === 0) {
@@ -1249,6 +1306,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             menuRowRef={isRowMenuOpen ? setOpenMenuRowNode : undefined}
             onToggleMenu={handleToggleRowMenu}
             onOpenWorkspace={handleOpenWorkspaceItem}
+            onOpenHandoff={handleOpenHandoffForItem}
             onOpenSettings={handleOpenSettings}
           />
         );
@@ -1262,6 +1320,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       batchSelectedSet,
       connectedHostCount,
       effectiveDensityMode,
+      handleOpenHandoffForItem,
       handleOpenSettings,
       handleOpenWorkspaceItem,
       handleToggleBatchSelectKey,
@@ -1286,7 +1345,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     if (filteredItems.length > 0 || activeDrag !== null) {
       return null;
     }
-    const showReset = items.length > 0 && isSearchOrFilterActive;
+    const showReset = items.length > 0 && hasResettableFilter;
     return (
       <View
         style={[
@@ -1321,7 +1380,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     activeDrag,
     filteredItems.length,
     handleClearAllFilters,
-    isSearchOrFilterActive,
+    hasResettableFilter,
     items.length,
     layout.compact,
     t,
@@ -2424,6 +2483,12 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
   if (section.kind === "mine") {
     leadingIcon = "UserCheck";
     leadingColor = theme.colors.accent;
+  } else if (section.kind === "team") {
+    leadingIcon = "Users";
+    leadingColor = resolveIdentityForeground(
+      hashIdentityColor(`team:${section.teamId ?? section.title}`),
+      isDark,
+    );
   } else if (section.kind === "unclaimed") {
     leadingIcon = "AlertTriangle";
     leadingColor = theme.colors.statusWarning;
@@ -2447,7 +2512,12 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
   }
 
   let titleColor = theme.colors.foregroundMuted;
-  if (section.kind === "unclaimed") {
+  if (section.kind === "team") {
+    titleColor = resolveIdentityForeground(
+      hashIdentityColor(`team:${section.teamId ?? section.title}`),
+      isDark,
+    );
+  } else if (section.kind === "unclaimed") {
     titleColor = theme.colors.statusWarning;
   } else if (section.kind === "host") {
     titleColor = resolveHostIdentityColor(section.hostId ?? section.title, isDark);

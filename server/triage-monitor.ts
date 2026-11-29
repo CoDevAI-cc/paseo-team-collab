@@ -2,17 +2,23 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { PluginHandlerContext, PluginNotifications } from "@getpaseo/plugin/server";
 import {
+  formatTeamWorkspaceLabel,
+  normalizeTeamSlug,
   parseWorkspaceOwnerMetadata,
+  parseWorkspacePendingTeamMetadata,
   resolveReaderKey,
   type BudgetLevel,
   type BudgetStatusEntry,
   type CacheWarmthEntry,
+  type HandoffEvent,
   type LiveIssue,
+  type PendingTeamMetadata,
   type TeamCollabPolicies,
   type TeamCollabTriageMarkReadInput,
   type TeamCollabTriageMarkReadOutput,
   type TeamCollabTriageSnapshotInput,
   type TeamCollabTriageSnapshotOutput,
+  type TeamMemberProfile,
   type TodoProgress,
   type TriageAgentStatus,
   type TriageCounts,
@@ -21,6 +27,7 @@ import {
   type WorkspaceHandoffBrief,
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
+import { extractAgentHarnessSnapshot } from "../shared/flow-board-model.js";
 import { detectLiveIssue, extractTodoProgress } from "../shared/live-issue.js";
 import {
   buildTriagePermissionSummary,
@@ -56,6 +63,7 @@ interface LiveInspectionCacheEntry {
 
 interface RawWorkspaceRecord {
   id: string;
+  name?: string | null;
   workspaceDirectory?: string | null;
   projectRootPath?: string | null;
   branch?: string | null;
@@ -92,6 +100,7 @@ export interface TriageMonitorOptions {
   usageLedger: UsageLedger;
   cacheWarmth: CacheWarmthInspector;
   getPolicies: () => TeamCollabPolicies;
+  getRosterMembers?: () => readonly TeamMemberProfile[];
   notifications?: PluginNotifications;
   now?: () => number;
   pollIntervalMs?: number;
@@ -138,6 +147,8 @@ function stagePriority(stage: TriageStage): number {
       return 10;
     case "question":
       return 20;
+    case "handoff":
+      return 25;
     case "error":
       return 30;
     case "live_issue":
@@ -152,6 +163,9 @@ function stagePriority(stage: TriageStage): number {
       return 70;
   }
 }
+
+const MAX_SENT_HANDOFF_NOTIFICATION_KEYS = 1_000;
+const HANDOFF_SYNTHETIC_AGENT_PREFIX = "handoff:";
 
 function computeBudgetLevel(ratio: number): BudgetLevel {
   if (ratio >= 1) {
@@ -174,6 +188,7 @@ export class TriageMonitor {
   private readonly usageLedger: UsageLedger;
   private readonly cacheWarmth: CacheWarmthInspector;
   private readonly getPolicies: () => TeamCollabPolicies;
+  private readonly getRosterMembers?: () => readonly TeamMemberProfile[];
   private readonly notifications?: PluginNotifications;
   private readonly now: () => number;
   private readonly pollIntervalMs: number;
@@ -182,6 +197,7 @@ export class TriageMonitor {
   private readonly liveAgentIds = new Set<string>();
   private readonly permissionDenyInterruptAt = new Map<string, number>();
   private readonly liveInspectionByAgent = new Map<string, LiveInspectionCacheEntry>();
+  private readonly sentHandoffNotificationKeys = new Set<string>();
   private readonly gitDirtyCache = new Map<
     string,
     {
@@ -205,6 +221,7 @@ export class TriageMonitor {
     this.usageLedger = options.usageLedger;
     this.cacheWarmth = options.cacheWarmth;
     this.getPolicies = options.getPolicies;
+    this.getRosterMembers = options.getRosterMembers;
     this.notifications = options.notifications;
     this.now = options.now ?? (() => Date.now());
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
@@ -663,6 +680,90 @@ export class TriageMonitor {
     }
   }
 
+  notifyHandoffEvent(params: {
+    workspaceId: string;
+    workspaceTitle?: string | null;
+    event: HandoffEvent;
+    openActionRequiredCount?: number;
+  }): void {
+    const { workspaceId, workspaceTitle, event, openActionRequiredCount = 0 } = params;
+    if (!this.notifications?.send) {
+      return;
+    }
+    if (event.actionKind !== "handoff" && event.actionKind !== "return_changes") {
+      return;
+    }
+
+    const dedupeKey = `team-collab:handoff:${workspaceId}:${event.handoffId}`;
+    if (this.sentHandoffNotificationKeys.has(dedupeKey)) {
+      return;
+    }
+    if (this.sentHandoffNotificationKeys.size >= MAX_SENT_HANDOFF_NOTIFICATION_KEYS) {
+      const oldest = this.sentHandoffNotificationKeys.values().next().value;
+      if (oldest !== undefined) {
+        this.sentHandoffNotificationKeys.delete(oldest);
+      }
+    }
+    this.sentHandoffNotificationKeys.add(dedupeKey);
+
+    const isReturn = event.actionKind === "return_changes" || event.status === "changes_requested";
+    let targetLabel = "团队成员";
+    if (event.toTargetKind === "team" && event.toTeamId) {
+      targetLabel = formatTeamWorkspaceLabel(event.toTeamId);
+    } else if (event.toMemberId) {
+      targetLabel = `@${event.toMemberId}`;
+    }
+    let actorLabel = "成员";
+    if (event.fromOwnerName?.trim()) {
+      actorLabel = event.fromOwnerName.trim();
+    } else if (event.fromOwnerId) {
+      actorLabel = `@${event.fromOwnerId}`;
+    }
+    const wsLabel = workspaceTitle?.trim() || workspaceId;
+    const title = isReturn ? "工作区批注打回" : "收到工作区交接";
+    const parts: string[] = [
+      `${actorLabel} 已将「${wsLabel}」${isReturn ? "打回至" : "移交至"} ${targetLabel}`,
+    ];
+    if (openActionRequiredCount > 0) {
+      parts.push(`待处理批注 ${openActionRequiredCount} 条`);
+    }
+    if (event.note) {
+      const compactNote = event.note.replace(/\s+/g, " ").trim();
+      if (compactNote) {
+        parts.push(compactNote.slice(0, 120));
+      }
+    }
+
+    void this.notifications
+      .send({
+        title,
+        body: parts.join(" · "),
+        key: dedupeKey,
+        open: { type: "workspace", workspaceId },
+      })
+      .catch(() => {});
+  }
+
+  private resolveViewerTeams(memberId: string | null | undefined): Set<string> {
+    const teamSet = new Set<string>();
+    const normalizedMemberId = memberId?.trim();
+    if (!normalizedMemberId || !this.getRosterMembers) {
+      return teamSet;
+    }
+    const roster = this.getRosterMembers();
+    const member = roster.find((m) => m.id === normalizedMemberId && m.enabled !== false);
+    if (!member?.teams) {
+      return teamSet;
+    }
+    for (const raw of member.teams) {
+      const slug = normalizeTeamSlug(raw);
+      if (slug) {
+        teamSet.add(slug);
+      }
+    }
+    return teamSet;
+  }
+
   async buildWorkspaceHandoffBriefs(
     workspaces: readonly RawWorkspaceRecord[],
     blockingByWorkspace?: ReadonlyMap<string, string>,
@@ -673,39 +774,80 @@ export class TriageMonitor {
     }
     const handoffRows = this.usageLedger.listWorkspaceHandoffs(wsIds);
     const latestTurnByWs = this.usageLedger.getLatestTurnByWorkspaceIds(wsIds);
+    const latestEventByWs = this.usageLedger.getLatestHandoffEventsByWorkspaceIds(wsIds);
+    const annotationCountsByWs = this.usageLedger.getAnnotationCountsByWorkspaceIds(wsIds);
 
     const briefs = await Promise.all(
       workspaces.map(async (ws): Promise<WorkspaceHandoffBrief | null> => {
         const handoff = handoffRows.get(ws.id) ?? null;
+        const latestEvent = latestEventByWs.get(ws.id) ?? null;
         const latestTurn = latestTurnByWs.get(ws.id) ?? null;
         const blocking = blockingByWorkspace?.get(ws.id) ?? null;
-        if (!handoff && !latestTurn && !blocking) {
+        const owner = parseWorkspaceOwnerMetadata(ws.metadata);
+        const pendingTeam = parseWorkspacePendingTeamMetadata(ws.metadata);
+        const annCounts = annotationCountsByWs.get(ws.id) ?? {
+          openAnnotationCount: 0,
+          openActionRequiredCount: 0,
+        };
+
+        if (
+          !handoff &&
+          !latestEvent &&
+          !latestTurn &&
+          !blocking &&
+          !pendingTeam &&
+          annCounts.openAnnotationCount === 0
+        ) {
           return null;
         }
-        const owner = parseWorkspaceOwnerMetadata(ws.metadata);
         const dir = ws.workspaceDirectory ?? ws.projectRootPath ?? null;
         const gitState = await this.inspectGitDirtyState(dir);
 
         return {
           workspaceId: ws.id,
-          previousOwnerId: handoff?.previousOwnerId ?? null,
-          previousOwnerName: handoff?.previousOwnerName ?? null,
-          currentOwnerId: owner?.id ?? handoff?.currentOwnerId ?? null,
-          currentOwnerName: owner?.name ?? handoff?.currentOwnerName ?? null,
-          assignedAt: owner?.assignedAt ?? handoff?.assignedAt ?? null,
-          branch: ws.branch ?? gitState.branch ?? latestTurn?.branch ?? null,
-          isDirty: gitState.isDirty,
-          dirtyFileCount: gitState.dirtyFileCount,
+          previousOwnerId:
+            pendingTeam?.fromOwnerId ??
+            latestEvent?.fromOwnerId ??
+            handoff?.previousOwnerId ??
+            null,
+          previousOwnerName:
+            pendingTeam?.fromOwnerName ??
+            latestEvent?.fromOwnerName ??
+            handoff?.previousOwnerName ??
+            null,
+          currentOwnerId: owner?.id ?? (pendingTeam ? null : (handoff?.currentOwnerId ?? null)),
+          currentOwnerName:
+            owner?.name ?? (pendingTeam ? null : (handoff?.currentOwnerName ?? null)),
+          assignedAt:
+            pendingTeam?.assignedAt ??
+            owner?.assignedAt ??
+            latestEvent?.createdAt ??
+            handoff?.assignedAt ??
+            null,
+          branch:
+            ws.branch ?? gitState.branch ?? latestEvent?.gitBranch ?? latestTurn?.branch ?? null,
+          isDirty: gitState.isDirty ?? latestEvent?.isDirty ?? null,
+          dirtyFileCount: gitState.dirtyFileCount ?? latestEvent?.dirtyFileCount ?? null,
           lastTurnAt: latestTurn?.timestamp ?? null,
           lastTurnOwnerName: latestTurn?.ownerName ?? null,
           promptPreview: latestTurn?.promptPreview ?? null,
-          resultSummary: latestTurn?.resultSummary ?? null,
+          resultSummary: latestTurn?.resultSummary ?? latestEvent?.resultSummarySnapshot ?? null,
           changedFiles: latestTurn?.changedFiles ?? null,
           toolCallCount: latestTurn?.toolCallCount ?? 0,
-          prUrl: latestTurn?.prUrl ?? null,
+          prUrl: latestTurn?.prUrl ?? latestEvent?.prUrl ?? null,
           stopKind: latestTurn?.stopKind ?? null,
           asksUser: latestTurn?.asksUser ?? false,
           blockingSummary: blocking,
+          handoffId: pendingTeam?.handoffId ?? latestEvent?.handoffId ?? null,
+          status: pendingTeam?.status ?? latestEvent?.status ?? null,
+          pendingTeamId: pendingTeam?.teamId ?? null,
+          pendingTeamStatus: pendingTeam?.status ?? null,
+          fromTeamId: latestEvent?.fromTeamId ?? pendingTeam?.fromTeamId ?? null,
+          toTeamId: pendingTeam?.teamId ?? latestEvent?.toTeamId ?? null,
+          note: latestEvent?.note ?? null,
+          openAnnotationCount: annCounts.openAnnotationCount,
+          openActionRequiredCount: annCounts.openActionRequiredCount,
+          hopCount: latestEvent?.seq ?? (handoff ? 1 : 0),
         };
       }),
     );
@@ -753,6 +895,7 @@ export class TriageMonitor {
           question: 0,
           error: 0,
           liveIssue: 0,
+          handoff: 0,
           unread: 0,
           running: 0,
           delegatedRunning: 0,
@@ -825,8 +968,18 @@ export class TriageMonitor {
     const latestTurnByAgent = this.usageLedger.getLatestTurnByAgentIds(
       scopedAgents.map((a) => a.id),
     );
+    const filteredWsIds = filteredWorkspaces.map((ws) => ws.id);
+    const latestEventByWs = this.usageLedger.getLatestHandoffEventsByWorkspaceIds(filteredWsIds);
+    const latestTurnByWs = this.usageLedger.getLatestTurnByWorkspaceIds(filteredWsIds);
+    const annotationCountsByWs = this.usageLedger.getAnnotationCountsByWorkspaceIds(filteredWsIds);
+    const viewerMemberId = input.memberId?.trim() || null;
+    const viewerTeams = this.resolveViewerTeams(viewerMemberId);
 
     const items: TriageItem[] = [];
+    const builtItemByAgentId = new Map<string, TriageItem>();
+    const includedAgentIds = new Set<string>();
+    const runningWorkspaceIds = new Set<string>();
+    const mainAgentsByWorkspaceId = new Map<string, RawAgentRecord[]>();
     const cacheWarmthList: CacheWarmthEntry[] = [];
     const blockingByWorkspace = new Map<string, string>();
     const counts: TriageCounts = {
@@ -834,16 +987,54 @@ export class TriageMonitor {
       question: 0,
       error: 0,
       liveIssue: 0,
+      handoff: 0,
       unread: 0,
       running: 0,
       delegatedRunning: 0,
       totalActionable: 0,
     };
 
+    const decrementStageCount = (stage: TriageStage) => {
+      switch (stage) {
+        case "permission":
+          counts.permission = Math.max(0, counts.permission - 1);
+          break;
+        case "question":
+          counts.question = Math.max(0, counts.question - 1);
+          break;
+        case "error":
+          counts.error = Math.max(0, counts.error - 1);
+          break;
+        case "live_issue":
+          counts.liveIssue = Math.max(0, counts.liveIssue - 1);
+          break;
+        case "handoff":
+          counts.handoff = Math.max(0, (counts.handoff ?? 0) - 1);
+          break;
+        case "unread":
+          counts.unread = Math.max(0, counts.unread - 1);
+          break;
+        case "running":
+          counts.running = Math.max(0, counts.running - 1);
+          break;
+        case "delegated_running":
+          counts.delegatedRunning = Math.max(0, counts.delegatedRunning - 1);
+          break;
+        case "idle":
+          break;
+      }
+    };
+
     for (const ag of scopedAgents) {
       const ws = ag.workspaceId ? (workspaceById.get(ag.workspaceId) ?? null) : null;
       const owner: WorkspaceOwnerMetadata | null =
         parseWorkspaceOwnerMetadata(ws?.metadata) ?? parseWorkspaceOwnerMetadata(ag.metadata);
+      const pendingTeam: PendingTeamMetadata | null = ws
+        ? parseWorkspacePendingTeamMetadata(ws.metadata)
+        : null;
+      const latestWsEvent = ag.workspaceId ? (latestEventByWs.get(ag.workspaceId) ?? null) : null;
+      const annCounts = ag.workspaceId ? (annotationCountsByWs.get(ag.workspaceId) ?? null) : null;
+      const harness = extractAgentHarnessSnapshot(ag.metadata);
       const status = normalizeAgentStatus(ag.status);
       const attentionReason = normalizeAttentionReason(ag.attentionReason);
       const parentAgentId = resolveParentAgentId(ag);
@@ -851,6 +1042,20 @@ export class TriageMonitor {
       const receipt = receipts.get(ag.id) ?? null;
       const liveCache = this.liveInspectionByAgent.get(ag.id) ?? null;
       const activeChildCount = activeChildCounts.get(ag.id) ?? 0;
+
+      if (ag.workspaceId) {
+        if (status === "running" || status === "initializing" || activeChildCount > 0) {
+          runningWorkspaceIds.add(ag.workspaceId);
+        }
+        if (!parentAgentId) {
+          let list = mainAgentsByWorkspaceId.get(ag.workspaceId);
+          if (!list) {
+            list = [];
+            mainAgentsByWorkspaceId.set(ag.workspaceId, list);
+          }
+          list.push(ag);
+        }
+      }
 
       const pendingPermissions = Array.isArray(ag.pendingPermissions)
         ? ag.pendingPermissions.map((req) => buildTriagePermissionSummary(req))
@@ -956,16 +1161,6 @@ export class TriageMonitor {
         counts.unread += 1;
       }
 
-      if (
-        stage === "permission" ||
-        stage === "question" ||
-        stage === "error" ||
-        stage === "live_issue" ||
-        stage === "unread"
-      ) {
-        counts.totalActionable += 1;
-      }
-
       // Track highest-priority blocking summary per workspace for handoff brief
       if (ag.workspaceId && !blockingByWorkspace.has(ag.workspaceId)) {
         if (stage === "permission") {
@@ -1006,11 +1201,7 @@ export class TriageMonitor {
         cacheWarmthList.push(warmth);
       }
 
-      if (stage === "idle" && !input.includeIdle) {
-        continue;
-      }
-
-      items.push({
+      const item: TriageItem = {
         agentId: ag.id,
         workspaceId: ag.workspaceId ?? null,
         parentAgentId,
@@ -1022,6 +1213,7 @@ export class TriageMonitor {
         branch: ws?.branch ?? latestTurn?.branch ?? null,
         status,
         owner,
+        pendingTeam,
         stage,
         priority: stagePriority(stage),
         attentionReason,
@@ -1052,8 +1244,193 @@ export class TriageMonitor {
         isSnoozed,
         snoozeUntil: isSnoozed ? (receipt?.snoozeUntil ?? null) : null,
         acknowledgedIssueKey: receipt?.acknowledgedIssueKey ?? null,
-      });
+        handoffId: pendingTeam?.handoffId ?? latestWsEvent?.handoffId ?? null,
+        handoffStatus: pendingTeam?.status ?? latestWsEvent?.status ?? null,
+        handoffNote: latestWsEvent?.note ?? null,
+        openAnnotationCount: annCounts?.openAnnotationCount ?? 0,
+        openActionRequiredCount: annCounts?.openActionRequiredCount ?? 0,
+        agentHarnessRole: harness?.role ?? null,
+        agentHarnessPhase: harness?.phase ?? null,
+        agentHarnessTier: harness?.currentTier ?? null,
+      };
+
+      builtItemByAgentId.set(ag.id, item);
+
+      if (stage === "idle" && !input.includeIdle) {
+        continue;
+      }
+
+      items.push(item);
+      includedAgentIds.add(ag.id);
     }
+
+    // Promote or synthesize priority-25 "handoff" triage items for workspaces handed off / returned to the viewer or their teams
+    for (const ws of filteredWorkspaces) {
+      if (runningWorkspaceIds.has(ws.id)) {
+        continue;
+      }
+      const owner = parseWorkspaceOwnerMetadata(ws.metadata);
+      const pendingTeam = parseWorkspacePendingTeamMetadata(ws.metadata);
+      const latestEvent = latestEventByWs.get(ws.id) ?? null;
+      const latestWsTurn = latestTurnByWs.get(ws.id) ?? null;
+      const annCounts = annotationCountsByWs.get(ws.id) ?? {
+        openAnnotationCount: 0,
+        openActionRequiredCount: 0,
+      };
+
+      let matchesViewerHandoff = false;
+      if (pendingTeam) {
+        matchesViewerHandoff = viewerMemberId === null || viewerTeams.has(pendingTeam.teamId);
+      } else if (
+        owner &&
+        latestEvent &&
+        (latestEvent.status === "handed_off" || latestEvent.status === "changes_requested") &&
+        latestEvent.toTargetKind === "member" &&
+        latestEvent.toMemberId === owner.id
+      ) {
+        const handoffMs = parseIsoTimestampMs(latestEvent.createdAt);
+        const lastTurnMs = parseIsoTimestampMs(latestWsTurn?.timestamp);
+        const recipientAlreadyActed =
+          handoffMs !== null &&
+          lastTurnMs !== null &&
+          lastTurnMs > handoffMs &&
+          latestWsTurn?.ownerId === owner.id;
+        if (!recipientAlreadyActed) {
+          matchesViewerHandoff = viewerMemberId === null || viewerMemberId === owner.id;
+        }
+      }
+
+      if (!matchesViewerHandoff) {
+        continue;
+      }
+
+      const handoffTimestamp = pendingTeam?.assignedAt ?? latestEvent?.createdAt ?? null;
+      const handoffId = pendingTeam?.handoffId ?? latestEvent?.handoffId ?? null;
+      const handoffStatus = pendingTeam?.status ?? latestEvent?.status ?? null;
+      const handoffNote = latestEvent?.note ?? null;
+
+      // Pick representative main agent (prefer non-closed most recently active; NEVER wake closed agents)
+      const wsMainAgents = [...(mainAgentsByWorkspaceId.get(ws.id) ?? [])].sort((a, b) => {
+        const aClosed = normalizeAgentStatus(a.status) === "closed" ? 1 : 0;
+        const bClosed = normalizeAgentStatus(b.status) === "closed" ? 1 : 0;
+        if (aClosed !== bClosed) {
+          return aClosed - bClosed;
+        }
+        const aTime = a.lastActivityAt ?? a.updatedAt ?? null;
+        const bTime = b.lastActivityAt ?? b.updatedAt ?? null;
+        return compareIsoTimestamps(bTime, aTime) || a.id.localeCompare(b.id);
+      });
+      const repAgent = wsMainAgents[0] ?? null;
+      const targetAgentId = repAgent ? repAgent.id : `${HANDOFF_SYNTHETIC_AGENT_PREFIX}${ws.id}`;
+      const receipt = receipts.get(targetAgentId) ?? null;
+      const isHandoffRead = Boolean(
+        receipt?.readAt &&
+        (!handoffTimestamp || compareIsoTimestamps(receipt.readAt, handoffTimestamp) >= 0),
+      );
+      const snoozeUntilMs = parseIsoTimestampMs(receipt?.snoozeUntil);
+      const isHandoffSnoozed = Boolean(
+        snoozeUntilMs !== null &&
+        snoozeUntilMs > nowMs &&
+        (!handoffTimestamp ||
+          (receipt?.updatedAt && compareIsoTimestamps(receipt.updatedAt, handoffTimestamp) >= 0)),
+      );
+
+      if (isHandoffRead || isHandoffSnoozed) {
+        continue;
+      }
+
+      if (repAgent) {
+        const repItem = builtItemByAgentId.get(repAgent.id);
+        if (repItem && repItem.priority > stagePriority("handoff")) {
+          decrementStageCount(repItem.stage);
+          repItem.stage = "handoff";
+          repItem.priority = stagePriority("handoff");
+          repItem.requiresAttention = true;
+          repItem.isRead = false;
+          repItem.isSnoozed = false;
+          repItem.snoozeUntil = null;
+          repItem.pendingTeam = pendingTeam;
+          repItem.handoffId = handoffId;
+          repItem.handoffStatus = handoffStatus;
+          repItem.handoffNote = handoffNote;
+          repItem.openAnnotationCount = annCounts.openAnnotationCount;
+          repItem.openActionRequiredCount = annCounts.openActionRequiredCount;
+          if (handoffTimestamp) {
+            repItem.lastActivityAt =
+              compareIsoTimestamps(handoffTimestamp, repItem.lastActivityAt) >= 0
+                ? handoffTimestamp
+                : repItem.lastActivityAt;
+          }
+          counts.handoff = (counts.handoff ?? 0) + 1;
+          if (!includedAgentIds.has(repItem.agentId)) {
+            items.push(repItem);
+            includedAgentIds.add(repItem.agentId);
+          }
+        }
+      } else {
+        const syntheticItem: TriageItem = {
+          agentId: targetAgentId,
+          workspaceId: ws.id,
+          parentAgentId: null,
+          isSubagent: false,
+          activeChildCount: 0,
+          title: ws.name ?? ws.branch ?? ws.id,
+          provider: "handoff",
+          model: null,
+          branch: ws.branch ?? latestEvent?.gitBranch ?? latestWsTurn?.branch ?? null,
+          status: "idle",
+          owner,
+          pendingTeam,
+          stage: "handoff",
+          priority: stagePriority("handoff"),
+          attentionReason: null,
+          requiresAttention: true,
+          stopKind: latestWsTurn?.stopKind ?? null,
+          asksUser: false,
+          nudgeKind: null,
+          nudgeQuote: null,
+          quotaResetAt: null,
+          liveIssue: null,
+          todoProgress: null,
+          pendingPermissions: [],
+          promptPreview: latestWsTurn?.promptPreview ?? null,
+          resultSummary: latestWsTurn?.resultSummary ?? latestEvent?.resultSummarySnapshot ?? null,
+          changedFiles: latestWsTurn?.changedFiles ?? null,
+          toolCallCount: latestWsTurn?.toolCallCount ?? 0,
+          prUrl: latestWsTurn?.prUrl ?? latestEvent?.prUrl ?? null,
+          cacheWarmth: null,
+          lastActivityAt: handoffTimestamp ?? latestWsTurn?.timestamp ?? null,
+          lastTurnEndedAt: latestWsTurn?.timestamp ?? null,
+          lastUserMessageAt: null,
+          latestTurnId: latestWsTurn?.turnId ?? null,
+          activeTurnId: null,
+          activeTurnStartedAt: null,
+          isRead: false,
+          isSnoozed: false,
+          snoozeUntil: null,
+          acknowledgedIssueKey: receipt?.acknowledgedIssueKey ?? null,
+          handoffId,
+          handoffStatus,
+          handoffNote,
+          openAnnotationCount: annCounts.openAnnotationCount,
+          openActionRequiredCount: annCounts.openActionRequiredCount,
+          agentHarnessRole: null,
+          agentHarnessPhase: null,
+          agentHarnessTier: null,
+        };
+        items.push(syntheticItem);
+        includedAgentIds.add(targetAgentId);
+        counts.handoff = (counts.handoff ?? 0) + 1;
+      }
+    }
+
+    counts.totalActionable =
+      counts.permission +
+      counts.question +
+      counts.error +
+      counts.liveIssue +
+      (counts.handoff ?? 0) +
+      counts.unread;
 
     items.sort((a, b) => {
       if (a.priority !== b.priority) {
@@ -1094,8 +1471,16 @@ export class TriageMonitor {
     let workspaceId = input.workspaceId ?? null;
     let completionAt = input.completionAt ?? null;
 
+    if (input.agentId.startsWith(HANDOFF_SYNTHETIC_AGENT_PREFIX) && !workspaceId) {
+      workspaceId = input.agentId.slice(HANDOFF_SYNTHETIC_AGENT_PREFIX.length) || null;
+    }
+
     // Read-only metadata verification via refresh() — NEVER call timeline.refetch() or wake closed sessions
-    if ((!workspaceId || !completionAt) && paseo?.agents?.ref) {
+    if (
+      !input.agentId.startsWith(HANDOFF_SYNTHETIC_AGENT_PREFIX) &&
+      (!workspaceId || !completionAt) &&
+      paseo?.agents?.ref
+    ) {
       try {
         const handle = paseo.agents.ref(input.agentId);
         const snap =
@@ -1152,6 +1537,7 @@ export class TriageMonitor {
     this.hibernate();
     this.liveAgentIds.clear();
     this.permissionDenyInterruptAt.clear();
+    this.sentHandoffNotificationKeys.clear();
     this.gitDirtyCache.clear();
     this.earliestPendingSnoozeMsByReader.clear();
     this.lastFullComputeAtMs = null;

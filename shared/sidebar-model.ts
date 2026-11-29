@@ -1,11 +1,15 @@
 import {
+  formatTeamWorkspaceLabel,
+  normalizeTeamSlug,
   SYSTEM_BOT_DEFAULT_NAME,
   SYSTEM_BOT_MEMBER_ID,
   type BudgetStatusEntry,
   type CacheWarmthEntry,
+  type HandoffStatus,
   type IdentityColorName,
   type LiveIssueKind,
   type MemberTodayBrief,
+  type PendingTeamMetadata,
   type TeamMemberProfile,
   type TodoProgress,
   type TurnStopKind,
@@ -107,6 +111,20 @@ export interface SidebarWorkspaceItem {
   note?: string | null;
   icon?: string | null;
   color?: IdentityColorName | null;
+  pendingTeam?: PendingTeamMetadata | null;
+  handoffStatus?: HandoffStatus | null;
+  openAnnotationCount?: number;
+  openActionRequiredCount?: number;
+}
+
+export interface SidebarWorkspaceHandoffSignal {
+  pendingTeam: PendingTeamMetadata | null;
+  pendingTeamId: string | null;
+  handoffStatus: HandoffStatus | null;
+  openAnnotationCount: number;
+  openActionRequiredCount: number;
+  hasChangesRequested: boolean;
+  hasPendingHandoff: boolean;
 }
 
 export type SidebarFilterCounts = Record<SidebarQuickFilter, number>;
@@ -120,6 +138,7 @@ export interface SidebarMemberTriageCounts {
 
 export type SidebarGroupKind =
   | "mine"
+  | "team"
   | "unclaimed"
   | "member"
   | "bot"
@@ -137,6 +156,7 @@ export interface SidebarGroupSection {
   kind: SidebarGroupKind;
   title: string;
   ownerId?: string | null;
+  teamId?: string | null;
   hostId?: string | null;
   prGroup?: SidebarPrGroupBucket;
   memberProfile?: TeamMemberProfile | null;
@@ -154,6 +174,7 @@ export interface GroupSidebarItemsParams {
   groupBy: SidebarGroupBy;
   sortBy: SidebarSortBy;
   actingMemberId: string | null;
+  actingMemberTeams?: readonly string[] | null;
   includeEmptyMineGroup?: boolean;
   membersByHost?: ReadonlyMap<string, readonly TeamMemberProfile[]>;
   memberTodayByHost?: ReadonlyMap<string, ReadonlyMap<string, MemberTodayBrief>>;
@@ -244,6 +265,107 @@ export function parseWorkspaceKey(key: string): { hostId: string; workspaceId: s
   }
 }
 
+function normalizeTeamSet(
+  teams: readonly string[] | ReadonlySet<string> | null | undefined,
+): Set<string> {
+  const result = new Set<string>();
+  if (!teams) {
+    return result;
+  }
+  for (const raw of teams) {
+    const slug = normalizeTeamSlug(raw);
+    if (slug) {
+      result.add(slug);
+    }
+  }
+  return result;
+}
+
+export function resolveMemberTeams(
+  memberId: string | null | undefined,
+  membersSource?:
+    | ReadonlyMap<string, readonly TeamMemberProfile[]>
+    | readonly TeamMemberProfile[]
+    | null,
+): string[] {
+  const normalizedId = memberId?.trim();
+  if (!normalizedId || !membersSource) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const collect = (roster: readonly TeamMemberProfile[]) => {
+    for (const member of roster) {
+      if (member.id !== normalizedId || !member.teams) {
+        continue;
+      }
+      for (const rawTeam of member.teams) {
+        const slug = normalizeTeamSlug(rawTeam);
+        if (slug) {
+          seen.add(slug);
+        }
+      }
+    }
+  };
+  if (Array.isArray(membersSource)) {
+    collect(membersSource);
+  } else {
+    for (const roster of (
+      membersSource as ReadonlyMap<string, readonly TeamMemberProfile[]>
+    ).values()) {
+      collect(roster);
+    }
+  }
+  return Array.from(seen).sort((a, b) => a.localeCompare(b));
+}
+
+export function isWorkspacePendingForMemberTeams(
+  item: SidebarWorkspaceItem,
+  actingMemberTeams?: readonly string[] | ReadonlySet<string> | null,
+): boolean {
+  const pendingTeamId = normalizeTeamSlug(
+    item.pendingTeam?.teamId ?? item.triage?.handoff?.pendingTeamId,
+  );
+  if (!pendingTeamId || !actingMemberTeams) {
+    return false;
+  }
+  const teamSet = normalizeTeamSet(actingMemberTeams);
+  return teamSet.has(pendingTeamId);
+}
+
+export function resolveWorkspaceHandoffSignal(
+  item: SidebarWorkspaceItem,
+): SidebarWorkspaceHandoffSignal {
+  const brief = item.triage?.handoff ?? null;
+  const pendingTeam = item.pendingTeam ?? null;
+  const pendingTeamId = normalizeTeamSlug(pendingTeam?.teamId ?? brief?.pendingTeamId);
+  const handoffStatus =
+    item.handoffStatus ?? pendingTeam?.status ?? brief?.status ?? brief?.pendingTeamStatus ?? null;
+  const openAnnotationCount = Math.max(
+    0,
+    item.openAnnotationCount ?? brief?.openAnnotationCount ?? 0,
+  );
+  const openActionRequiredCount = Math.max(
+    0,
+    item.openActionRequiredCount ?? brief?.openActionRequiredCount ?? 0,
+  );
+  const hasChangesRequested =
+    handoffStatus === "changes_requested" || pendingTeam?.status === "changes_requested";
+  const hasPendingHandoff =
+    pendingTeamId !== null ||
+    handoffStatus === "handed_off" ||
+    handoffStatus === "changes_requested";
+
+  return {
+    pendingTeam,
+    pendingTeamId,
+    handoffStatus,
+    openAnnotationCount,
+    openActionRequiredCount,
+    hasChangesRequested,
+    hasPendingHandoff,
+  };
+}
+
 export function matchesSidebarSearch(item: SidebarWorkspaceItem, rawQuery: string): boolean {
   const trimmed = rawQuery.trim();
   if (!trimmed) {
@@ -266,6 +388,14 @@ export function matchesSidebarSearch(item: SidebarWorkspaceItem, rawQuery: strin
     if (item.owner.name) {
       candidates.push(item.owner.name.toLowerCase());
     }
+  }
+  const pendingTeamId = normalizeTeamSlug(
+    item.pendingTeam?.teamId ?? item.triage?.handoff?.pendingTeamId,
+  );
+  if (pendingTeamId) {
+    candidates.push(formatTeamWorkspaceLabel(pendingTeamId));
+    candidates.push(`team:${pendingTeamId}`);
+    candidates.push(pendingTeamId);
   }
   for (const label of item.labels) {
     if (label) {
@@ -370,25 +500,69 @@ export function resolveWorkspaceTopUrgencyBadge(input: {
   return null;
 }
 
+export function resolveInitialSidebarQuickFilter(
+  actingMemberId: string | null,
+): SidebarQuickFilter {
+  return actingMemberId ? "mine" : "all";
+}
+
+export function resolveQuickFilterOnPerspectiveChange(
+  current: SidebarQuickFilter,
+  nextMemberId: string | null,
+  pendingMineAfterPick: boolean,
+): SidebarQuickFilter {
+  if (!nextMemberId) {
+    return current === "mine" ? "all" : current;
+  }
+  if (pendingMineAfterPick || current === "all") {
+    return "mine";
+  }
+  return current;
+}
+
+export function resolveQuickFilterOnMemberHydration(
+  current: SidebarQuickFilter,
+  prevMemberId: string | null,
+  nextMemberId: string | null,
+  userExplicitlyChanged: boolean,
+): SidebarQuickFilter {
+  if (!nextMemberId) {
+    return current === "mine" ? "all" : current;
+  }
+  if (prevMemberId === null && !userExplicitlyChanged && current === "all") {
+    return "mine";
+  }
+  return current;
+}
+
 export function matchesQuickFilter(
   item: SidebarWorkspaceItem,
   filter: SidebarQuickFilter,
   actingMemberId: string | null,
+  actingMemberTeams?: readonly string[] | ReadonlySet<string> | null,
 ): boolean {
   switch (filter) {
     case "all":
       return true;
     case "mine":
-      return Boolean(actingMemberId) && item.owner?.id === actingMemberId;
+      return (
+        Boolean(actingMemberId) &&
+        (item.owner?.id === actingMemberId ||
+          isWorkspacePendingForMemberTeams(item, actingMemberTeams))
+      );
     case "unclaimed":
       return item.teamCollabEnabledOnHost && item.owner === null;
-    case "attention":
+    case "attention": {
+      const handoffSignal = resolveWorkspaceHandoffSignal(item);
       return (
         item.agentStatus === "needs_input" ||
         item.agentStatus === "error" ||
         Boolean(item.guard?.commitPushBlocked) ||
-        Boolean(item.triage && item.triage.totalActionableCount > 0)
+        Boolean(item.triage && item.triage.totalActionableCount > 0) ||
+        handoffSignal.hasChangesRequested ||
+        handoffSignal.openActionRequiredCount > 0
       );
+    }
     case "bot":
       return isBotOwner(item.owner);
   }
@@ -398,6 +572,7 @@ export function computeMemberTriageCounts(
   items: readonly SidebarWorkspaceItem[],
   searchQuery: string,
   actingMemberId: string | null,
+  actingMemberTeams?: readonly string[] | ReadonlySet<string> | null,
 ): SidebarMemberTriageCounts {
   let actionableMine = 0;
   let unreadMine = 0;
@@ -414,7 +589,11 @@ export function computeMemberTriageCounts(
     }
     actionableAll += triage.totalActionableCount;
     unreadAll += triage.unreadCount;
-    if (actingMemberId && item.owner?.id === actingMemberId) {
+    if (
+      actingMemberId &&
+      (item.owner?.id === actingMemberId ||
+        isWorkspacePendingForMemberTeams(item, actingMemberTeams))
+    ) {
       actionableMine += triage.totalActionableCount;
       unreadMine += triage.unreadCount;
     }
@@ -432,6 +611,7 @@ export function computeQuickFilterCounts(
   items: readonly SidebarWorkspaceItem[],
   searchQuery: string,
   actingMemberId: string | null,
+  actingMemberTeams?: readonly string[] | ReadonlySet<string> | null,
 ): SidebarFilterCounts {
   const counts: SidebarFilterCounts = {
     all: 0,
@@ -446,10 +626,14 @@ export function computeQuickFilterCounts(
       continue;
     }
     counts.all += 1;
-    if (matchesQuickFilter(item, "mine", actingMemberId)) counts.mine += 1;
-    if (matchesQuickFilter(item, "unclaimed", actingMemberId)) counts.unclaimed += 1;
-    if (matchesQuickFilter(item, "attention", actingMemberId)) counts.attention += 1;
-    if (matchesQuickFilter(item, "bot", actingMemberId)) counts.bot += 1;
+    if (matchesQuickFilter(item, "mine", actingMemberId, actingMemberTeams)) counts.mine += 1;
+    if (matchesQuickFilter(item, "unclaimed", actingMemberId, actingMemberTeams)) {
+      counts.unclaimed += 1;
+    }
+    if (matchesQuickFilter(item, "attention", actingMemberId, actingMemberTeams)) {
+      counts.attention += 1;
+    }
+    if (matchesQuickFilter(item, "bot", actingMemberId, actingMemberTeams)) counts.bot += 1;
   }
 
   return counts;
@@ -459,6 +643,7 @@ export function computeSecondaryAlertCount(
   items: readonly SidebarWorkspaceItem[],
   searchQuery: string,
   actingMemberId: string | null,
+  actingMemberTeams?: readonly string[] | ReadonlySet<string> | null,
 ): number {
   let count = 0;
   for (const item of items) {
@@ -466,8 +651,8 @@ export function computeSecondaryAlertCount(
       continue;
     }
     if (
-      matchesQuickFilter(item, "unclaimed", actingMemberId) ||
-      matchesQuickFilter(item, "attention", actingMemberId)
+      matchesQuickFilter(item, "unclaimed", actingMemberId, actingMemberTeams) ||
+      matchesQuickFilter(item, "attention", actingMemberId, actingMemberTeams)
     ) {
       count += 1;
     }
@@ -680,6 +865,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     groupBy,
     sortBy,
     actingMemberId,
+    actingMemberTeams,
     includeEmptyMineGroup = false,
     membersByHost,
     memberTodayByHost,
@@ -836,8 +1022,12 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
 
   // groupBy === "owner"
   const normalizedActingId = actingMemberId?.trim() ? actingMemberId.trim() : null;
+  const resolvedActingTeams = normalizeTeamSet(
+    actingMemberTeams ?? resolveMemberTeams(normalizedActingId, membersByHost),
+  );
 
   const mineItems: SidebarWorkspaceItem[] = [];
+  const teamBuckets = new Map<string, SidebarWorkspaceItem[]>();
   const unclaimedItems: SidebarWorkspaceItem[] = [];
   const memberBuckets = new Map<string, SidebarWorkspaceItem[]>();
   const botItems: SidebarWorkspaceItem[] = [];
@@ -851,7 +1041,19 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
 
     if (item.owner === null) {
       if (item.teamCollabEnabledOnHost) {
-        unclaimedItems.push(item);
+        const pendingTeamId = normalizeTeamSlug(
+          item.pendingTeam?.teamId ?? item.triage?.handoff?.pendingTeamId,
+        );
+        if (pendingTeamId) {
+          let list = teamBuckets.get(pendingTeamId);
+          if (!list) {
+            list = [];
+            teamBuckets.set(pendingTeamId, list);
+          }
+          list.push(item);
+        } else {
+          unclaimedItems.push(item);
+        }
       } else {
         externalHostItems.push(item);
       }
@@ -902,7 +1104,37 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     });
   }
 
-  // 2. unclaimed
+  // 2. pending team pools (@team:<slug>, member's own teams ordered first)
+  if (teamBuckets.size > 0) {
+    const sortedTeamIds = Array.from(teamBuckets.keys()).sort((a, b) => {
+      const aMine = resolvedActingTeams.has(a) ? 0 : 1;
+      const bMine = resolvedActingTeams.has(b) ? 0 : 1;
+      if (aMine !== bMine) {
+        return aMine - bMine;
+      }
+      return a.localeCompare(b);
+    });
+    for (const teamId of sortedTeamIds) {
+      const sortedTeamItems = sortSidebarItems(teamBuckets.get(teamId) ?? [], sortBy);
+      const triageStats = sumSectionTriageCounts(sortedTeamItems);
+      sections.push({
+        id: `owner:team:${teamId}`,
+        kind: "team",
+        title: formatTeamWorkspaceLabel(teamId),
+        ownerId: null,
+        teamId,
+        memberProfile: null,
+        runningCount: countRunningWorkspaces(sortedTeamItems),
+        ...(triageStats.actionableCount > 0
+          ? { actionableCount: triageStats.actionableCount }
+          : {}),
+        ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
+        items: sortedTeamItems,
+      });
+    }
+  }
+
+  // 3. unclaimed
   if (unclaimedItems.length > 0) {
     const sortedUnclaimed = sortSidebarItems(unclaimedItems, sortBy);
     const triageStats = sumSectionTriageCounts(sortedUnclaimed);

@@ -11,13 +11,20 @@ import {
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  formatTeamWorkspaceLabel,
   GitProviderKindSchema,
+  isTeamWorkspaceLabel,
   MAX_WORKSPACE_NOTE_CODE_POINTS,
   MEMBER_ID_PATTERN,
+  normalizeTeamSlug,
+  parseTeamWorkspaceLabel,
   parseWorkspaceColorMetadata,
   parseWorkspaceIconMetadata,
   parseWorkspaceNoteMetadata,
   parseWorkspaceOwnerMetadata,
+  parseWorkspacePendingTeamMetadata,
+  PendingTeamHandoffStatusSchema,
+  PendingTeamMetadataSchema,
   sanitizeWorkspaceColorInput,
   sanitizeWorkspaceIconInput,
   sanitizeWorkspaceNoteInput,
@@ -36,15 +43,21 @@ import {
   TEAM_COLLAB_ICON_META_KEY,
   TEAM_COLLAB_NOTE_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
+  TEAM_COLLAB_PENDING_TEAM_META_KEY,
+  TEAM_SLUG_PATTERN,
+  TEAM_WORKSPACE_LABEL_PREFIX,
   TeamCollabPoliciesSchema,
   teamCollabSettings,
   TeamCollabSettingsSchema,
   TeamMemberIdSchema,
   TeamMemberProfileSchema,
+  TeamSlugSchema,
   WORKSPACE_ICON_NAMES,
   WorkspaceOwnerKindSchema,
   WorkspaceOwnerMetadataSchema,
   type GitProviderKind,
+  type PendingTeamHandoffStatus,
+  type PendingTeamMetadata,
   type SidebarCustomFields,
   type SidebarDensityMode,
   type SidebarDevicePreferences,
@@ -53,6 +66,7 @@ import {
   type TeamCollabSettings,
   type TeamMemberProfile,
   type TeamMemberProfileInput,
+  type TeamSlug,
   type WorkspaceIconName,
   type WorkspaceOwnerKind,
   type WorkspaceOwnerMetadata,
@@ -64,13 +78,20 @@ export {
   DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   escapeCsvCell,
+  formatTeamWorkspaceLabel,
   GitProviderKindSchema,
+  isTeamWorkspaceLabel,
   MAX_WORKSPACE_NOTE_CODE_POINTS,
   MEMBER_ID_PATTERN,
+  normalizeTeamSlug,
+  parseTeamWorkspaceLabel,
   parseWorkspaceColorMetadata,
   parseWorkspaceIconMetadata,
   parseWorkspaceNoteMetadata,
   parseWorkspaceOwnerMetadata,
+  parseWorkspacePendingTeamMetadata,
+  PendingTeamHandoffStatusSchema,
+  PendingTeamMetadataSchema,
   sanitizeWorkspaceColorInput,
   sanitizeWorkspaceIconInput,
   sanitizeWorkspaceNoteInput,
@@ -89,17 +110,23 @@ export {
   TEAM_COLLAB_ICON_META_KEY,
   TEAM_COLLAB_NOTE_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
+  TEAM_COLLAB_PENDING_TEAM_META_KEY,
+  TEAM_SLUG_PATTERN,
+  TEAM_WORKSPACE_LABEL_PREFIX,
   TeamCollabPoliciesSchema,
   teamCollabSettings,
   TeamCollabSettingsSchema,
   TeamMemberIdSchema,
   TeamMemberProfileSchema,
+  TeamSlugSchema,
   WORKSPACE_ICON_NAMES,
   WorkspaceLabelColorEntrySchema,
   WorkspaceOwnerKindSchema,
   WorkspaceOwnerMetadataSchema,
   type GitProviderKind,
   type IdentityColorName,
+  type PendingTeamHandoffStatus,
+  type PendingTeamMetadata,
   type SidebarCustomFields,
   type SidebarDensityMode,
   type SidebarDevicePreferences,
@@ -108,6 +135,7 @@ export {
   type TeamCollabSettings,
   type TeamMemberProfile,
   type TeamMemberProfileInput,
+  type TeamSlug,
   type WorkspaceIconName,
   type WorkspaceLabelColorEntry,
   type WorkspaceOwnerKind,
@@ -156,7 +184,9 @@ export type MemberCredentialStatus = z.infer<typeof MemberCredentialStatusSchema
 export const RosterMemberStatusSchema = TeamMemberProfileSchema.extend({
   credentials: MemberCredentialStatusSchema,
 });
-export type RosterMemberStatus = z.infer<typeof RosterMemberStatusSchema>;
+export type RosterMemberStatus = Omit<z.infer<typeof RosterMemberStatusSchema>, "teams"> & {
+  teams?: string[];
+};
 
 export const DiscoveredHostAccountSchema = z.object({
   source: z.enum(["tea", "gh", "glab", "git-global"]),
@@ -491,11 +521,106 @@ export const TriagePermissionSummarySchema = z.object({
 });
 export type TriagePermissionSummary = z.infer<typeof TriagePermissionSummarySchema>;
 
+export const HandoffActionKindSchema = z.enum(["handoff", "return_changes", "claim"]);
+export type HandoffActionKind = z.infer<typeof HandoffActionKindSchema>;
+
+export const HandoffStatusSchema = z.enum(["handed_off", "changes_requested", "claimed"]);
+export type HandoffStatus = z.infer<typeof HandoffStatusSchema>;
+
+export const HandoffTargetKindSchema = z.enum(["member", "team"]);
+export type HandoffTargetKind = z.infer<typeof HandoffTargetKindSchema>;
+
+export const HandoffChecklistItemSchema = z.object({
+  id: z.string().trim().min(1).max(80),
+  text: z.string().trim().min(1).max(300),
+  done: z.boolean().default(false),
+});
+export type HandoffChecklistItem = z.infer<typeof HandoffChecklistItemSchema>;
+
+export const HandoffEventSchema = z.object({
+  handoffId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  seq: z.number().int().positive(),
+  actionKind: HandoffActionKindSchema,
+  status: HandoffStatusSchema,
+  fromOwnerId: z.string().nullable().default(null),
+  fromOwnerName: z.string().nullable().default(null),
+  fromTeamId: z.string().nullable().default(null),
+  toTargetKind: HandoffTargetKindSchema,
+  toMemberId: z.string().nullable().default(null),
+  toMemberName: z.string().nullable().default(null),
+  toTeamId: z.string().nullable().default(null),
+  note: z.string().nullable().default(null),
+  checklist: z.array(HandoffChecklistItemSchema).default([]),
+  gitBranch: z.string().nullable().default(null),
+  isDirty: z.boolean().nullable().default(null),
+  dirtyFileCount: z.number().int().nonnegative().nullable().default(null),
+  prUrl: z.string().nullable().default(null),
+  resultSummarySnapshot: z.string().nullable().default(null),
+  changedFiles: z.array(z.string()).default([]),
+  createdAt: z.string().min(1),
+});
+export type HandoffEvent = z.infer<typeof HandoffEventSchema>;
+
+export const HandoffAnnotationAnchorTypeSchema = z.enum(["section", "file", "general"]);
+export type HandoffAnnotationAnchorType = z.infer<typeof HandoffAnnotationAnchorTypeSchema>;
+
+export const HandoffAnnotationKindSchema = z.enum(["action_required", "question", "note"]);
+export type HandoffAnnotationKind = z.infer<typeof HandoffAnnotationKindSchema>;
+
+export const HandoffAnnotationStatusSchema = z.enum(["open", "resolved"]);
+export type HandoffAnnotationStatus = z.infer<typeof HandoffAnnotationStatusSchema>;
+
+export const HandoffAnnotationSchema = z.object({
+  annotationId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  handoffId: z.string().nullable().default(null),
+  anchorType: HandoffAnnotationAnchorTypeSchema,
+  anchorKey: z.string().trim().min(1).max(400),
+  kind: HandoffAnnotationKindSchema,
+  status: HandoffAnnotationStatusSchema.default("open"),
+  authorId: z.string().min(1),
+  authorName: z.string().min(1),
+  authorTeamId: z.string().nullable().default(null),
+  body: z.string().trim().min(1).max(1500),
+  resolutionNote: z.string().nullable().default(null),
+  resolvedById: z.string().nullable().default(null),
+  resolvedByName: z.string().nullable().default(null),
+  createdAt: z.string().min(1),
+  resolvedAt: z.string().nullable().default(null),
+});
+export type HandoffAnnotation = z.infer<typeof HandoffAnnotationSchema>;
+
+export const HandoffSuggestedReturnTargetSchema = z.object({
+  targetKind: HandoffTargetKindSchema,
+  memberId: z.string().nullable().default(null),
+  memberName: z.string().nullable().default(null),
+  teamId: z.string().nullable().default(null),
+  sourceHandoffId: z.string().nullable().default(null),
+});
+export type HandoffSuggestedReturnTarget = z.infer<typeof HandoffSuggestedReturnTargetSchema>;
+
+export const HandoffBlockedRunningAgentSchema = z.object({
+  agentId: z.string().min(1),
+  title: z.string().nullable().default(null),
+});
+export type HandoffBlockedRunningAgent = z.infer<typeof HandoffBlockedRunningAgentSchema>;
+
+export const HandoffConflictInfoSchema = z.object({
+  reason: z.enum(["handoff_changed", "already_claimed", "not_pending_team", "running_agents"]),
+  currentHandoffId: z.string().nullable().default(null),
+  currentOwner: WorkspaceOwnerMetadataSchema.nullable().default(null),
+  currentPendingTeam: PendingTeamMetadataSchema.nullable().default(null),
+  message: z.string().nullable().default(null),
+});
+export type HandoffConflictInfo = z.infer<typeof HandoffConflictInfoSchema>;
+
 export const TriageStageSchema = z.enum([
   "permission",
   "question",
   "error",
   "live_issue",
+  "handoff",
   "unread",
   "delegated_running",
   "running",
@@ -524,6 +649,7 @@ export const TriageItemSchema = z.object({
   branch: z.string().nullable().default(null),
   status: TriageAgentStatusSchema,
   owner: WorkspaceOwnerMetadataSchema.nullable().default(null),
+  pendingTeam: PendingTeamMetadataSchema.nullable().optional(),
   stage: TriageStageSchema,
   priority: z.number().int().nonnegative(),
   attentionReason: z.enum(["finished", "error", "permission"]).nullable().default(null),
@@ -552,6 +678,14 @@ export const TriageItemSchema = z.object({
   isSnoozed: z.boolean().default(false),
   snoozeUntil: z.string().nullable().default(null),
   acknowledgedIssueKey: z.string().nullable().default(null),
+  handoffId: z.string().nullable().optional(),
+  handoffStatus: HandoffStatusSchema.nullable().optional(),
+  handoffNote: z.string().nullable().optional(),
+  openAnnotationCount: z.number().int().nonnegative().optional(),
+  openActionRequiredCount: z.number().int().nonnegative().optional(),
+  agentHarnessRole: z.string().nullable().optional(),
+  agentHarnessPhase: z.string().nullable().optional(),
+  agentHarnessTier: z.string().nullable().optional(),
 });
 export type TriageItem = z.infer<typeof TriageItemSchema>;
 
@@ -560,12 +694,15 @@ export const TriageCountsSchema = z.object({
   question: z.number().int().nonnegative().default(0),
   error: z.number().int().nonnegative().default(0),
   liveIssue: z.number().int().nonnegative().default(0),
+  handoff: z.number().int().nonnegative().default(0),
   unread: z.number().int().nonnegative().default(0),
   running: z.number().int().nonnegative().default(0),
   delegatedRunning: z.number().int().nonnegative().default(0),
   totalActionable: z.number().int().nonnegative().default(0),
 });
-export type TriageCounts = z.infer<typeof TriageCountsSchema>;
+export type TriageCounts = Omit<z.infer<typeof TriageCountsSchema>, "handoff"> & {
+  handoff?: number;
+};
 
 export const WorkspaceHandoffBriefSchema = z.object({
   workspaceId: z.string(),
@@ -587,6 +724,16 @@ export const WorkspaceHandoffBriefSchema = z.object({
   stopKind: TurnStopKindSchema.nullable().default(null),
   asksUser: z.boolean().default(false),
   blockingSummary: z.string().nullable().default(null),
+  handoffId: z.string().nullable().optional(),
+  status: HandoffStatusSchema.nullable().optional(),
+  pendingTeamId: z.string().nullable().optional(),
+  pendingTeamStatus: PendingTeamHandoffStatusSchema.nullable().optional(),
+  fromTeamId: z.string().nullable().optional(),
+  toTeamId: z.string().nullable().optional(),
+  note: z.string().nullable().optional(),
+  openAnnotationCount: z.number().int().nonnegative().optional(),
+  openActionRequiredCount: z.number().int().nonnegative().optional(),
+  hopCount: z.number().int().nonnegative().optional(),
 });
 export type WorkspaceHandoffBrief = z.infer<typeof WorkspaceHandoffBriefSchema>;
 
@@ -813,11 +960,140 @@ export const teamCollabTriageSnapshotRpc = defineRpc({
       question: 0,
       error: 0,
       liveIssue: 0,
+      handoff: 0,
       unread: 0,
       running: 0,
       delegatedRunning: 0,
       totalActionable: 0,
     }),
+  }),
+});
+
+export const teamCollabHandoffCreateRpc = defineRpc({
+  name: "team_collab.handoff.create.request",
+  input: z
+    .object({
+      workspaceId: z.string().trim().min(1),
+      targetKind: HandoffTargetKindSchema,
+      targetMemberId: z.string().trim().min(1).nullable().optional(),
+      targetTeamId: TeamSlugSchema.nullable().optional(),
+      actionKind: z.enum(["handoff", "return_changes"]).default("handoff"),
+      note: z.string().max(2000).nullable().optional(),
+      checklist: z.array(HandoffChecklistItemSchema).max(50).optional(),
+      actorMemberId: z.string().trim().min(1).nullable().optional(),
+      actorTeamId: TeamSlugSchema.nullable().optional(),
+      expectedHandoffId: z.string().trim().min(1).nullable().optional(),
+      interruptRunning: z.boolean().default(false),
+    })
+    .refine(
+      (val) =>
+        val.targetKind === "member"
+          ? Boolean(val.targetMemberId && val.targetMemberId.trim().length > 0)
+          : Boolean(val.targetTeamId && val.targetTeamId.trim().length > 0),
+      {
+        message:
+          "targetMemberId is required when targetKind is 'member', and targetTeamId is required when targetKind is 'team'",
+      },
+    ),
+  output: z.object({
+    workspaceId: z.string(),
+    ok: z.boolean().default(true),
+    event: HandoffEventSchema.nullable().default(null),
+    owner: WorkspaceOwnerMetadataSchema.nullable().default(null),
+    pendingTeam: PendingTeamMetadataSchema.nullable().default(null),
+    brief: WorkspaceHandoffBriefSchema.nullable().default(null),
+    gitConfigured: z.boolean().default(false),
+    isWorktree: z.boolean().default(false),
+    mirrorSynced: z.boolean().default(false),
+    mirrorPath: z.string().nullable().default(null),
+    blockedByRunningAgents: z.array(HandoffBlockedRunningAgentSchema).default([]),
+    conflict: HandoffConflictInfoSchema.nullable().default(null),
+  }),
+});
+
+export const teamCollabHandoffClaimRpc = defineRpc({
+  name: "team_collab.handoff.claim.request",
+  input: z.object({
+    workspaceId: z.string().trim().min(1),
+    memberId: TeamMemberIdSchema,
+    expectedHandoffId: z.string().trim().min(1).nullable().optional(),
+    note: z.string().max(2000).nullable().optional(),
+  }),
+  output: z.object({
+    workspaceId: z.string(),
+    claimed: z.boolean(),
+    event: HandoffEventSchema.nullable().default(null),
+    owner: WorkspaceOwnerMetadataSchema.nullable().default(null),
+    pendingTeam: PendingTeamMetadataSchema.nullable().default(null),
+    brief: WorkspaceHandoffBriefSchema.nullable().default(null),
+    gitConfigured: z.boolean().default(false),
+    isWorktree: z.boolean().default(false),
+    mirrorSynced: z.boolean().default(false),
+    mirrorPath: z.string().nullable().default(null),
+    conflict: HandoffConflictInfoSchema.nullable().default(null),
+  }),
+});
+
+export const teamCollabHandoffDetailRpc = defineRpc({
+  name: "team_collab.handoff.detail.request",
+  input: z.object({
+    workspaceId: z.string().trim().min(1),
+    actorMemberId: z.string().trim().min(1).nullable().optional(),
+    limitEvents: z.number().int().min(1).max(100).default(20),
+  }),
+  output: z.object({
+    workspaceId: z.string(),
+    owner: WorkspaceOwnerMetadataSchema.nullable().default(null),
+    pendingTeam: PendingTeamMetadataSchema.nullable().default(null),
+    brief: WorkspaceHandoffBriefSchema.nullable().default(null),
+    events: z.array(HandoffEventSchema).default([]),
+    annotations: z.array(HandoffAnnotationSchema).default([]),
+    suggestedReturnTarget: HandoffSuggestedReturnTargetSchema.nullable().default(null),
+    mirrorRelativePath: z.string().default(".paseo/HANDOFF.md"),
+    changedFiles: z.array(z.string()).default([]),
+    openAnnotationCount: z.number().int().nonnegative().default(0),
+    openActionRequiredCount: z.number().int().nonnegative().default(0),
+  }),
+});
+
+export const teamCollabHandoffAnnotateRpc = defineRpc({
+  name: "team_collab.handoff.annotate.request",
+  input: z.object({
+    workspaceId: z.string().trim().min(1),
+    handoffId: z.string().trim().min(1).nullable().optional(),
+    anchorType: HandoffAnnotationAnchorTypeSchema,
+    anchorKey: z.string().trim().min(1).max(400),
+    kind: HandoffAnnotationKindSchema.default("note"),
+    body: z.string().trim().min(1).max(1500),
+    authorId: z.string().trim().min(1),
+    authorName: z.string().trim().min(1).optional(),
+    authorTeamId: TeamSlugSchema.nullable().optional(),
+  }),
+  output: z.object({
+    workspaceId: z.string(),
+    annotation: HandoffAnnotationSchema,
+    openAnnotationCount: z.number().int().nonnegative(),
+    openActionRequiredCount: z.number().int().nonnegative(),
+    mirrorSynced: z.boolean().default(false),
+  }),
+});
+
+export const teamCollabHandoffResolveAnnotationRpc = defineRpc({
+  name: "team_collab.handoff.resolve_annotation.request",
+  input: z.object({
+    workspaceId: z.string().trim().min(1),
+    annotationId: z.string().trim().min(1),
+    status: HandoffAnnotationStatusSchema,
+    actorId: z.string().trim().min(1),
+    actorName: z.string().trim().min(1).optional(),
+    resolutionNote: z.string().max(1000).nullable().optional(),
+  }),
+  output: z.object({
+    workspaceId: z.string(),
+    annotation: HandoffAnnotationSchema,
+    openAnnotationCount: z.number().int().nonnegative(),
+    openActionRequiredCount: z.number().int().nonnegative(),
+    mirrorSynced: z.boolean().default(false),
   }),
 });
 
@@ -908,11 +1184,26 @@ export const teamCollabNotificationFilterSetRpc = defineRpc({
 });
 
 export type TeamCollabRosterStatusInput = z.infer<typeof teamCollabRosterStatusRpc.input>;
-export type TeamCollabRosterStatusOutput = z.infer<typeof teamCollabRosterStatusRpc.output>;
+export type TeamCollabRosterStatusOutput = Omit<
+  z.infer<typeof teamCollabRosterStatusRpc.output>,
+  "members"
+> & {
+  members: RosterMemberStatus[];
+};
 export type TeamCollabSyncHostAccountsInput = z.infer<typeof teamCollabSyncHostAccountsRpc.input>;
-export type TeamCollabSyncHostAccountsOutput = z.infer<typeof teamCollabSyncHostAccountsRpc.output>;
+export type TeamCollabSyncHostAccountsOutput = Omit<
+  z.infer<typeof teamCollabSyncHostAccountsRpc.output>,
+  "members"
+> & {
+  members: RosterMemberStatus[];
+};
 export type TeamCollabMemberUpsertInput = z.infer<typeof teamCollabMemberUpsertRpc.input>;
-export type TeamCollabMemberUpsertOutput = z.infer<typeof teamCollabMemberUpsertRpc.output>;
+export type TeamCollabMemberUpsertOutput = Omit<
+  z.infer<typeof teamCollabMemberUpsertRpc.output>,
+  "member"
+> & {
+  member: RosterMemberStatus;
+};
 export type TeamCollabMemberRemoveInput = z.infer<typeof teamCollabMemberRemoveRpc.input>;
 export type TeamCollabMemberRemoveOutput = z.infer<typeof teamCollabMemberRemoveRpc.output>;
 export type TeamCollabWorkspaceAssignInput = z.infer<typeof teamCollabWorkspaceAssignRpc.input>;
@@ -924,8 +1215,9 @@ export type TeamCollabUsageExportOutput = z.infer<typeof teamCollabUsageExportRp
 export type TeamCollabSidebarSnapshotInput = z.infer<typeof teamCollabSidebarSnapshotRpc.input>;
 export type TeamCollabSidebarSnapshotOutput = Omit<
   z.infer<typeof teamCollabSidebarSnapshotRpc.output>,
-  "labelColors" | "savedViews"
+  "members" | "labelColors" | "savedViews"
 > & {
+  members: TeamMemberProfile[];
   labelColors?: WorkspaceLabelColorEntry[];
   savedViews?: SavedSidebarView[];
 };
@@ -936,9 +1228,28 @@ export type TeamCollabSidebarSavedViewsSetOutput = z.infer<
   typeof teamCollabSidebarSavedViewsSetRpc.output
 >;
 export type TeamCollabTriageSnapshotInput = z.infer<typeof teamCollabTriageSnapshotRpc.input>;
-export type TeamCollabTriageSnapshotOutput = z.infer<typeof teamCollabTriageSnapshotRpc.output>;
+export type TeamCollabTriageSnapshotOutput = Omit<
+  z.infer<typeof teamCollabTriageSnapshotRpc.output>,
+  "counts"
+> & {
+  counts: TriageCounts;
+};
 export type TeamCollabTriageMarkReadInput = z.infer<typeof teamCollabTriageMarkReadRpc.input>;
 export type TeamCollabTriageMarkReadOutput = z.infer<typeof teamCollabTriageMarkReadRpc.output>;
+export type TeamCollabHandoffCreateInput = z.infer<typeof teamCollabHandoffCreateRpc.input>;
+export type TeamCollabHandoffCreateOutput = z.infer<typeof teamCollabHandoffCreateRpc.output>;
+export type TeamCollabHandoffClaimInput = z.infer<typeof teamCollabHandoffClaimRpc.input>;
+export type TeamCollabHandoffClaimOutput = z.infer<typeof teamCollabHandoffClaimRpc.output>;
+export type TeamCollabHandoffDetailInput = z.infer<typeof teamCollabHandoffDetailRpc.input>;
+export type TeamCollabHandoffDetailOutput = z.infer<typeof teamCollabHandoffDetailRpc.output>;
+export type TeamCollabHandoffAnnotateInput = z.infer<typeof teamCollabHandoffAnnotateRpc.input>;
+export type TeamCollabHandoffAnnotateOutput = z.infer<typeof teamCollabHandoffAnnotateRpc.output>;
+export type TeamCollabHandoffResolveAnnotationInput = z.infer<
+  typeof teamCollabHandoffResolveAnnotationRpc.input
+>;
+export type TeamCollabHandoffResolveAnnotationOutput = z.infer<
+  typeof teamCollabHandoffResolveAnnotationRpc.output
+>;
 
 export function resolveReaderKey(input?: {
   readerKey?: string | null;

@@ -6,6 +6,11 @@ import type {
 import {
   parseWorkspaceOwnerMetadata,
   SYSTEM_BOT_MEMBER_ID,
+  teamCollabHandoffAnnotateRpc,
+  teamCollabHandoffClaimRpc,
+  teamCollabHandoffCreateRpc,
+  teamCollabHandoffDetailRpc,
+  teamCollabHandoffResolveAnnotationRpc,
   teamCollabNotificationFilterSetRpc,
   teamCollabSidebarSavedViewsSetRpc,
   teamCollabSidebarSnapshotRpc,
@@ -15,9 +20,17 @@ import {
   teamCollabUsageQueryRpc,
   teamCollabWorkspaceAssignRpc,
 } from "./shared/contracts.js";
+import {
+  HandoffFilePanelHost,
+  HandoffWorkspacePanelHost,
+  parseHandoffSlashArgs,
+  publishHandoffSlashFeedback,
+} from "./client/handoff-panel.js";
 import { placeTeamCollabSidebar, registerTeamCollabHost } from "./client/host-registry.js";
 import {
   messages,
+  TEAM_HANDOFF_FILE_PANEL_ID,
+  TEAM_HANDOFF_PANEL_ID,
   TEAM_LINKS_SCREEN_ID,
   TEAM_SETTINGS_SCREEN_ID,
   TEAM_USAGE_SCREEN_ID,
@@ -71,6 +84,9 @@ export default function contribute(client: PluginClientContext) {
   const openSettingsScreen = () => {
     client.openSettings?.(TEAM_SETTINGS_SCREEN_ID);
   };
+  const openHandoffPanelForWorkspace = (workspaceId: string) => {
+    client.openPanel?.(TEAM_HANDOFF_PANEL_ID, { workspaceId });
+  };
 
   // 0. Cross-Host Coordinator Registration & Single-Instance Sidebar Election
   let resolvedHostId: string | null = null;
@@ -96,9 +112,10 @@ export default function contribute(client: PluginClientContext) {
       });
       setLiveWorkspaceOwner(workspaceId, res.owner, {
         isWorktree: res.isWorktree,
+        pendingTeam: null,
       });
       if (resolvedHostId) {
-        setOptimisticCrossHostOwner(resolvedHostId, workspaceId, res.owner, res.isWorktree);
+        setOptimisticCrossHostOwner(resolvedHostId, workspaceId, res.owner, res.isWorktree, null);
       }
       return res;
     },
@@ -135,6 +152,48 @@ export default function contribute(client: PluginClientContext) {
       }),
     setNotificationFilter: (filter) => client.rpc(teamCollabNotificationFilterSetRpc, filter),
     saveSavedViews: (views) => client.rpc(teamCollabSidebarSavedViewsSetRpc, { views: [...views] }),
+    createHandoff: async (input) => {
+      const res = await client.rpc(teamCollabHandoffCreateRpc, input);
+      if (res.ok) {
+        setLiveWorkspaceOwner(input.workspaceId, res.owner, {
+          isWorktree: res.isWorktree,
+          pendingTeam: res.pendingTeam,
+        });
+        if (resolvedHostId) {
+          setOptimisticCrossHostOwner(
+            resolvedHostId,
+            input.workspaceId,
+            res.owner,
+            res.isWorktree,
+            res.pendingTeam,
+          );
+        }
+      }
+      return res;
+    },
+    claimHandoff: async (input) => {
+      const res = await client.rpc(teamCollabHandoffClaimRpc, input);
+      if (res.claimed) {
+        setLiveWorkspaceOwner(input.workspaceId, res.owner, {
+          isWorktree: res.isWorktree,
+          pendingTeam: res.pendingTeam,
+        });
+        if (resolvedHostId) {
+          setOptimisticCrossHostOwner(
+            resolvedHostId,
+            input.workspaceId,
+            res.owner,
+            res.isWorktree,
+            res.pendingTeam,
+          );
+        }
+      }
+      return res;
+    },
+    fetchHandoffDetail: (input) => client.rpc(teamCollabHandoffDetailRpc, input),
+    addHandoffAnnotation: (input) => client.rpc(teamCollabHandoffAnnotateRpc, input),
+    resolveHandoffAnnotation: (input) => client.rpc(teamCollabHandoffResolveAnnotationRpc, input),
+    openHandoffPanel: openHandoffPanelForWorkspace,
     openUsageScreen: openUsageScreenWithParams,
     openSettingsScreen,
   });
@@ -231,6 +290,34 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
+  // 4b. Workspace Handoff Panel & HANDOFF.md File Panel
+  if (typeof client.addWorkspacePanel === "function") {
+    cleanups.push(
+      client.addWorkspacePanel({
+        id: TEAM_HANDOFF_PANEL_ID,
+        title: messages.message("screen.handoffPanelTitle"),
+        icon: "ArrowRightLeft",
+        locations: ["workspace", "explorer"],
+        Component: (props) => <HandoffWorkspacePanelHost {...props} />,
+      }),
+    );
+  }
+
+  if (typeof client.addFilePanel === "function") {
+    cleanups.push(
+      client.addFilePanel({
+        id: TEAM_HANDOFF_FILE_PANEL_ID,
+        title: messages.message("screen.handoffPanelTitle"),
+        icon: "ArrowRightLeft",
+        files: {
+          extensions: [],
+          filenames: ["HANDOFF.md"],
+        },
+        Component: (props) => <HandoffFilePanelHost {...props} />,
+      }),
+    );
+  }
+
   // 5. Command Center Shortcuts
   if (typeof client.addCommandCenterItem === "function") {
     cleanups.push(
@@ -242,6 +329,30 @@ export default function contribute(client: PluginClientContext) {
         keywords: ["team", "usage", "tokens", "ledger", "commits", "audit"],
         onSelect({ openScreen }) {
           openScreen({ screenId: TEAM_USAGE_SCREEN_ID });
+        },
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "team-collab-open-board",
+        title: messages.message("command.openBoard"),
+        icon: "Columns3",
+        context: "global",
+        keywords: ["team", "board", "flow", "handoff", "kanban", "review"],
+        onSelect({ openScreen }) {
+          openScreen({ screenId: TEAM_USAGE_SCREEN_ID, params: { tab: "board" } });
+        },
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "team-collab-open-handoff",
+        title: messages.message("command.openHandoff"),
+        icon: "ArrowRightLeft",
+        context: "workspace",
+        keywords: ["handoff", "review", "annotate", "team", "return"],
+        onSelect({ openPanel }) {
+          openPanel?.(TEAM_HANDOFF_PANEL_ID);
         },
       }),
     );
@@ -271,8 +382,84 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
-  // 6. /iam Workspace Slash Command
+  // 6. /iam & /handoff Workspace Slash Commands
   if (typeof client.addSlashCommand === "function") {
+    cleanups.push(
+      client.addSlashCommand({
+        name: "handoff",
+        description: messages.message("slash.handoffDescription"),
+        argumentHint: messages.message("slash.handoffHint"),
+        context: "workspace",
+        async onSubmit(context) {
+          const parsed = parseHandoffSlashArgs(context.args);
+          if (parsed.kind === "open_panel") {
+            context.openPanel?.(TEAM_HANDOFF_PANEL_ID);
+            return;
+          }
+
+          const actorMemberId = getDefaultMemberId();
+          try {
+            const res = await context.rpc(teamCollabHandoffCreateRpc, {
+              workspaceId: context.workspace.id,
+              targetKind: parsed.kind,
+              targetMemberId: parsed.kind === "member" ? parsed.memberId : null,
+              targetTeamId: parsed.kind === "team" ? parsed.teamId : null,
+              actionKind: "handoff",
+              note: parsed.note,
+              actorMemberId,
+              interruptRunning: false,
+            });
+
+            if (!res.ok && res.blockedByRunningAgents.length > 0) {
+              publishHandoffSlashFeedback(context.workspace.id, {
+                kind: "conflict",
+                conflict: {
+                  reason: "running_agents",
+                  currentHandoffId: null,
+                  currentOwner: res.owner,
+                  currentPendingTeam: res.pendingTeam,
+                  message: null,
+                },
+              });
+              context.openPanel?.(TEAM_HANDOFF_PANEL_ID);
+              return;
+            }
+
+            if (res.conflict || !res.ok) {
+              publishHandoffSlashFeedback(context.workspace.id, {
+                kind: "conflict",
+                conflict: res.conflict,
+              });
+              void hostRegistration.entry.fetchSnapshot([context.workspace.id]).catch(() => {});
+              context.openPanel?.(TEAM_HANDOFF_PANEL_ID);
+              return;
+            }
+
+            setLiveWorkspaceOwner(context.workspace.id, res.owner, {
+              isWorktree: res.isWorktree,
+              pendingTeam: res.pendingTeam,
+            });
+            if (resolvedHostId) {
+              setOptimisticCrossHostOwner(
+                resolvedHostId,
+                context.workspace.id,
+                res.owner,
+                res.isWorktree,
+                res.pendingTeam,
+              );
+            }
+            void hostRegistration.entry.fetchSnapshot([context.workspace.id]).catch(() => {});
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            publishHandoffSlashFeedback(context.workspace.id, {
+              kind: "error",
+              error: msg,
+            });
+            context.openPanel?.(TEAM_HANDOFF_PANEL_ID);
+          }
+        },
+      }),
+    );
     cleanups.push(
       client.addSlashCommand({
         name: "iam",
@@ -290,6 +477,7 @@ export default function contribute(client: PluginClientContext) {
             });
             setLiveWorkspaceOwner(context.workspace.id, res.owner, {
               isWorktree: res.isWorktree,
+              pendingTeam: null,
             });
             if (resolvedHostId) {
               setOptimisticCrossHostOwner(
@@ -297,6 +485,7 @@ export default function contribute(client: PluginClientContext) {
                 context.workspace.id,
                 res.owner,
                 res.isWorktree,
+                null,
               );
             }
             void hostRegistration.entry.fetchSnapshot([context.workspace.id]).catch(() => {});
@@ -310,6 +499,7 @@ export default function contribute(client: PluginClientContext) {
             });
             setLiveWorkspaceOwner(context.workspace.id, res.owner, {
               isWorktree: res.isWorktree,
+              pendingTeam: null,
             });
             if (resolvedHostId) {
               setOptimisticCrossHostOwner(
@@ -317,6 +507,7 @@ export default function contribute(client: PluginClientContext) {
                 context.workspace.id,
                 res.owner,
                 res.isWorktree,
+                null,
               );
             }
             if (cleaned !== SYSTEM_BOT_MEMBER_ID) {
@@ -414,9 +605,10 @@ export default function contribute(client: PluginClientContext) {
 
   const resolveHeaderOwnerIcon = (
     owner: ReturnType<typeof parseWorkspaceOwnerMetadata>,
-  ): "Bot" | "UserCheck" | "AlertTriangle" => {
+    hasPendingTeam: boolean,
+  ): "Bot" | "UserCheck" | "Users" | "AlertTriangle" => {
     if (!owner) {
-      return "AlertTriangle";
+      return hasPendingTeam ? "Users" : "AlertTriangle";
     }
     if (owner.kind === "bot") {
       return "Bot";
@@ -433,17 +625,27 @@ export default function contribute(client: PluginClientContext) {
       return;
     }
 
-    const owner = getLiveWorkspaceRecord(workspaceId)?.owner ?? null;
-    const signature = owner ? `claimed:${owner.kind}:${owner.id}:${owner.name}` : "unclaimed";
+    const liveRec = getLiveWorkspaceRecord(workspaceId);
+    const owner = liveRec?.owner ?? null;
+    const pendingTeam = owner ? null : (liveRec?.pendingTeam ?? null);
 
-    const icon = resolveHeaderOwnerIcon(owner);
-    const title = owner
-      ? messages.message("header.claimedTitle", {
-          name: owner.name,
-          id: owner.id,
-        })
-      : messages.message("header.unclaimedTitle");
-    const label = owner ? owner.name : messages.message("header.unclaimedLabel");
+    let signature = "unclaimed";
+    let title: PluginText = messages.message("header.unclaimedTitle");
+    let label: PluginText = messages.message("header.unclaimedLabel");
+    if (owner) {
+      signature = `claimed:${owner.kind}:${owner.id}:${owner.name}`;
+      title = messages.message("header.claimedTitle", {
+        name: owner.name,
+        id: owner.id,
+      });
+      label = owner.name;
+    } else if (pendingTeam) {
+      signature = `pending:${pendingTeam.teamId}:${pendingTeam.status}`;
+      title = messages.message("header.pendingTeamTitle", { team: pendingTeam.teamId });
+      label = messages.message("header.pendingTeamLabel", { team: pendingTeam.teamId });
+    }
+
+    const icon = resolveHeaderOwnerIcon(owner, Boolean(pendingTeam));
 
     const existing = headerButtons.get(workspaceId);
     if (existing) {
@@ -473,6 +675,7 @@ export default function contribute(client: PluginClientContext) {
               workspaceId={workspaceId}
               onOpenSettings={openSettingsScreen}
               onOpenUsage={openUsageScreen}
+              onOpenHandoff={() => openHandoffPanelForWorkspace(workspaceId)}
             />
           ),
         },
@@ -551,6 +754,7 @@ export default function contribute(client: PluginClientContext) {
                 workspaceId={workspaceId}
                 onOpenSettings={openSettingsScreen}
                 onOpenUsage={openUsageScreen}
+                onOpenHandoff={() => openHandoffPanelForWorkspace(workspaceId)}
               />
             ),
           },

@@ -24,6 +24,7 @@ import {
   type TurnStopKind,
   type UsageExportFormat,
 } from "../shared/contracts.js";
+import { resolveMemberTeams } from "../shared/sidebar-model.js";
 import {
   fetchFederatedTriageSnapshot,
   fetchFederatedUsageLedger,
@@ -32,7 +33,8 @@ import {
   type FederatedTriageResult,
   type FederatedUsageResult,
 } from "./federated-observability.js";
-import { useTeamCollabHosts } from "./host-registry.js";
+import { FlowBoardView } from "./flow-board-view.js";
+import { openHostHandoffPanel, refreshHostSnapshot, useTeamCollabHosts } from "./host-registry.js";
 import { messages, TEAM_USAGE_SCREEN_ID } from "./messages.js";
 import { TriageView } from "./triage-view.js";
 import {
@@ -56,7 +58,7 @@ const ALL_MEMBERS_FILTER: string = "__all__";
 const ALL_HOSTS_FILTER: string = "__all__";
 const TRIAGE_POLL_INTERVAL_MS = 15_000;
 
-type HubTabId = "triage" | "ledger";
+type HubTabId = "triage" | "board" | "ledger";
 type MemberFilterValue = string;
 type OptionalErrorText = string | null;
 
@@ -70,6 +72,9 @@ function resolveInitialTab(params?: Record<string, string>): HubTabId {
   const rawTab = params?.tab?.trim().toLowerCase();
   if (rawTab === "ledger") {
     return "ledger";
+  }
+  if (rawTab === "board") {
+    return "board";
   }
   if (rawTab === "triage") {
     return "triage";
@@ -137,7 +142,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
 
   useEffect(() => {
     const rawTab = params?.tab?.trim().toLowerCase();
-    if (rawTab === "ledger" || rawTab === "triage") {
+    if (rawTab === "ledger" || rawTab === "triage" || rawTab === "board") {
       setActiveTab(rawTab);
     }
   }, [params?.tab]);
@@ -159,6 +164,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
 
   const [triageData, setTriageData] = useState<FederatedTriageResult | null>(null);
   const [triageLoading, setTriageLoading] = useState(true);
+  const [boardRefreshing, setBoardRefreshing] = useState(false);
   const triageSnapshotsRef = useRef<Map<string, TeamCollabTriageSnapshotOutput>>(new Map());
 
   const hostLabelMap = useMemo(() => {
@@ -232,6 +238,11 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
   const enabledMembers = useMemo(
     () => mergedMembers.filter((m) => m.enabled !== false),
     [mergedMembers],
+  );
+
+  const actingMemberTeams = useMemo(
+    () => resolveMemberTeams(defaultMemberId, mergedMembers),
+    [defaultMemberId, mergedMembers],
   );
 
   // Reset revision cache on manual refresh, host filter change, or member perspective switch
@@ -320,7 +331,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
 
     void loadTriage(false);
 
-    if (activeTab !== "triage") {
+    if (activeTab !== "triage" && activeTab !== "board") {
       return () => {
         cancelled = true;
       };
@@ -482,6 +493,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
   );
 
   const actionableCount = triageData?.counts.totalActionable ?? 0;
+  const handoffCount = triageData?.counts.handoff ?? 0;
   const hubTabOptions: readonly SegmentedOption<HubTabId>[] = useMemo(
     () => [
       {
@@ -492,11 +504,18 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
             : t("usage.tabTriage"),
       },
       {
+        value: "board",
+        label:
+          handoffCount > 0
+            ? t("usage.tabBoardWithCount", { count: handoffCount })
+            : t("usage.tabBoard"),
+      },
+      {
         value: "ledger",
         label: t("usage.tabLedger"),
       },
     ],
-    [actionableCount, t],
+    [actionableCount, handoffCount, t],
   );
 
   const handleExport = useCallback(
@@ -617,20 +636,59 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
   const totalTokens = totals.inputTokens + totals.outputTokens;
   const avgCostPerTurn = totals.turns > 0 ? totals.totalCostUsd / totals.turns : 0;
   const showMultiHostBadges = selectedHostId === ALL_HOSTS_FILTER && selectableHosts.length > 1;
-  const isBusy = activeTab === "triage" ? triageLoading : usageLoading;
+  let isBusy = usageLoading;
+  if (activeTab === "triage") {
+    isBusy = triageLoading;
+  } else if (activeTab === "board") {
+    isBusy = boardRefreshing || triageLoading;
+  }
 
   const mono = monoFontFamily(layout.platform);
 
   const triggerRefresh = useCallback(() => {
     setRefreshTick((v) => v + 1);
-  }, []);
+    if (activeTab === "board") {
+      const targetHosts = teamHosts.filter((entry) => {
+        if (!entry.hostId) return false;
+        if (selectedHostId !== ALL_HOSTS_FILTER && entry.hostId !== selectedHostId) {
+          return false;
+        }
+        return true;
+      });
+      if (targetHosts.length > 0) {
+        setBoardRefreshing(true);
+        void Promise.allSettled(
+          targetHosts.map((entry) =>
+            entry.hostId ? refreshHostSnapshot(entry.hostId) : Promise.resolve(null),
+          ),
+        ).finally(() => {
+          setBoardRefreshing(false);
+        });
+      }
+    }
+  }, [activeTab, selectedHostId, teamHosts]);
+
+  const handleOpenHandoff = useCallback(
+    (targetHostId: string, workspaceId: string) => {
+      if (navigation?.openWorkspace) {
+        navigation.openWorkspace({ workspaceId, serverId: targetHostId });
+      }
+      openHostHandoffPanel(targetHostId, workspaceId);
+    },
+    [navigation],
+  );
 
   return (
     <ScrollView
       style={[styles.scrollRoot, { backgroundColor: theme.colors.surface0 }]}
       contentContainerStyle={[styles.scrollContent, { padding: layout.compact ? 16 : 24 }]}
     >
-      <View style={styles.pageColumn}>
+      <View
+        style={[
+          styles.pageColumn,
+          activeTab === "board" && !layout.compact && styles.pageColumnWide,
+        ]}
+      >
         {/* 1. Common Control Bar: Dual-View Switch + Perspective + Host Scope */}
         <View
           style={[
@@ -751,15 +809,32 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
             data={triageData}
             loading={triageLoading}
             actingMemberId={defaultMemberId}
+            actingMemberTeams={actingMemberTeams}
             showHostBadge={showMultiHostBadges}
             navigation={navigation}
             theme={theme}
             layout={layout}
+            onOpenHandoff={handleOpenHandoff}
             onRefresh={triggerRefresh}
           />
         ) : null}
 
-        {/* View 2: Federated Usage Ledger */}
+        {/* View 2: Live Flow Board */}
+        {activeTab === "board" ? (
+          <FlowBoardView
+            actingMemberId={defaultMemberId}
+            actingMemberTeams={actingMemberTeams}
+            selectedHostId={selectedHostId === ALL_HOSTS_FILTER ? null : selectedHostId}
+            showHostBadge={showMultiHostBadges}
+            navigation={navigation}
+            theme={theme}
+            layout={layout}
+            onOpenHandoff={handleOpenHandoff}
+            onRefresh={triggerRefresh}
+          />
+        ) : null}
+
+        {/* View 3: Federated Usage Ledger */}
         {activeTab === "ledger" ? (
           <>
             {usage && usage.degradedHosts.length > 0 ? (
@@ -1747,6 +1822,9 @@ const styles = StyleSheet.create({
     width: "100%",
     maxWidth: 1120,
     gap: 20,
+  },
+  pageColumnWide: {
+    maxWidth: 1600,
   },
   identityCard: {
     borderRadius: 12,

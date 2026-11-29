@@ -1,8 +1,15 @@
+import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import path from "node:path";
+import { promisify } from "node:util";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { AttributionGuard } from "./server/attribution-guard.js";
 import { CacheWarmthInspector } from "./server/cache-warmth.js";
 import { GitConfigurator } from "./server/git-configurator.js";
+import {
+  HANDOFF_MIRROR_RELATIVE_PATH,
+  syncHandoffFileMirror,
+} from "./server/handoff-file-mirror.js";
 import { discoverHostSshKeys, type HostDiscoveryOptions } from "./server/host-discovery.js";
 import { LabelColorsReader } from "./server/label-colors.js";
 import { SavedViewsStore } from "./server/saved-views-store.js";
@@ -12,7 +19,14 @@ import { UsageLedger } from "./server/usage-ledger.js";
 import {
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  normalizeTeamSlug,
   parseWorkspaceOwnerMetadata,
+  parseWorkspacePendingTeamMetadata,
+  teamCollabHandoffAnnotateRpc,
+  teamCollabHandoffClaimRpc,
+  teamCollabHandoffCreateRpc,
+  teamCollabHandoffDetailRpc,
+  teamCollabHandoffResolveAnnotationRpc,
   teamCollabMemberRemoveRpc,
   teamCollabMemberUpsertRpc,
   teamCollabNotificationFilterGetRpc,
@@ -33,6 +47,8 @@ import {
   type WorkspaceOwnerMetadata,
 } from "./shared/contracts.js";
 import { classifyTurnStop, extractTurnArtifacts } from "./shared/turn-classifier.js";
+
+const execFileAsync = promisify(execFile);
 
 const SIDEBAR_SNAPSHOT_CACHE_TTL_MS = 5_000;
 const WORKSPACE_LIST_PAGE_LIMIT = 200;
@@ -200,6 +216,7 @@ export default function contribute(
     usageLedger,
     cacheWarmth,
     getPolicies,
+    getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     notifications: server.notifications,
   });
   const resolveHostId = async (
@@ -442,6 +459,509 @@ export default function contribute(
   server.handle(teamCollabTriageMarkReadRpc, async (input, { paseo }) => {
     await initialSettingsReady;
     return triageMonitor.markRead(input, paseo);
+  });
+
+  // Handoff helpers
+  const inspectWorkspaceGitWorkingTree = async (
+    workspaceDir: string | null | undefined,
+  ): Promise<{
+    branch: string | null;
+    isDirty: boolean | null;
+    dirtyFileCount: number | null;
+    dirtyFiles: string[];
+  }> => {
+    if (!workspaceDir) {
+      return { branch: null, isDirty: null, dirtyFileCount: null, dirtyFiles: [] };
+    }
+    try {
+      const [statusOut, branchOut] = await Promise.all([
+        execFileAsync("git", ["status", "--porcelain"], {
+          cwd: workspaceDir,
+          timeout: 1_500,
+          env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        }),
+        execFileAsync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+          cwd: workspaceDir,
+          timeout: 1_500,
+          env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        }).catch(() => ({ stdout: "" })),
+      ]);
+      const dirtyFiles: string[] = [];
+      const rawLines = statusOut.stdout.split(/\r?\n/).filter((line) => line.trim().length > 0);
+      for (const line of rawLines) {
+        const filePart = line.length >= 4 ? line.slice(3).trim() : line.trim();
+        const normalized = filePart.includes(" -> ")
+          ? filePart.split(" -> ").pop()!.trim()
+          : filePart;
+        if (normalized) {
+          dirtyFiles.push(normalized);
+        }
+      }
+      const rawBranch = branchOut.stdout.trim();
+      return {
+        branch: rawBranch && rawBranch !== "HEAD" ? rawBranch : null,
+        isDirty: rawLines.length > 0,
+        dirtyFileCount: rawLines.length,
+        dirtyFiles,
+      };
+    } catch {
+      return { branch: null, isDirty: null, dirtyFileCount: null, dirtyFiles: [] };
+    }
+  };
+
+  const fetchWorkspaceSnapshot = async (
+    workspaceId: string,
+    paseo:
+      | {
+          workspaces?: {
+            ref?: (id: string) => {
+              refresh?: () => Promise<Record<string, unknown> | null>;
+              current?: () => Record<string, unknown> | null;
+            };
+          };
+        }
+      | null
+      | undefined,
+  ): Promise<{
+    id: string;
+    name: string | null;
+    workspaceDirectory: string | null;
+    projectRootPath: string | null;
+    branch: string | null;
+    metadata: unknown;
+  } | null> => {
+    if (!paseo?.workspaces?.ref) {
+      return null;
+    }
+    try {
+      const wsHandle = paseo.workspaces.ref(workspaceId);
+      const raw = (await wsHandle.refresh?.().catch(() => null)) ?? wsHandle.current?.() ?? null;
+      if (!raw || typeof raw !== "object") {
+        return null;
+      }
+      return {
+        id: workspaceId,
+        name: typeof raw.name === "string" ? raw.name : null,
+        workspaceDirectory:
+          typeof raw.workspaceDirectory === "string" ? raw.workspaceDirectory : null,
+        projectRootPath: typeof raw.projectRootPath === "string" ? raw.projectRootPath : null,
+        branch: typeof raw.branch === "string" ? raw.branch : null,
+        metadata: raw.metadata,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const syncWorkspaceHandoffMirror = async (
+    workspaceId: string,
+    paseo: Parameters<typeof fetchWorkspaceSnapshot>[1],
+    override?: { workspaceDir?: string | null },
+  ) => {
+    const wsSnap = await fetchWorkspaceSnapshot(workspaceId, paseo);
+    const workspaceDir =
+      override?.workspaceDir ?? wsSnap?.workspaceDirectory ?? wsSnap?.projectRootPath ?? null;
+    const owner = parseWorkspaceOwnerMetadata(wsSnap?.metadata);
+    const pendingTeam = parseWorkspacePendingTeamMetadata(wsSnap?.metadata);
+    const events = usageLedger.listWorkspaceHandoffEvents(workspaceId, { limit: 20 });
+    const annotations = usageLedger.listWorkspaceAnnotations(workspaceId);
+    const briefs = wsSnap
+      ? await triageMonitor.buildWorkspaceHandoffBriefs([wsSnap])
+      : await triageMonitor.buildWorkspaceHandoffBriefs([
+          {
+            id: workspaceId,
+            workspaceDirectory: workspaceDir,
+            projectRootPath: workspaceDir,
+            metadata: undefined,
+          },
+        ]);
+    const brief = briefs[0] ?? null;
+
+    const mirrorResult = await syncHandoffFileMirror({
+      workspaceId,
+      workspaceDir,
+      owner,
+      pendingTeam,
+      brief,
+      events,
+      annotations,
+    });
+    if (!mirrorResult.synced && mirrorResult.reason && workspaceDir) {
+      console.warn(
+        `[TeamCollab] Handoff mirror sync skipped for workspace ${workspaceId}: ${mirrorResult.reason}`,
+      );
+    }
+
+    return {
+      wsSnap,
+      owner,
+      pendingTeam,
+      brief,
+      events,
+      annotations,
+      mirrorResult,
+    };
+  };
+
+  // 4e. Handoff Create RPC (direct member handoff or @team:<slug> pending pool / return_changes)
+  server.handle(teamCollabHandoffCreateRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    return attributionGuard.runWorkspaceMutation(input.workspaceId, async () => {
+      const roster = secretStore.getEffectiveRoster(cachedSettings.members);
+      const handoffId = `hof_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+      const preSnap = await fetchWorkspaceSnapshot(input.workspaceId, paseo);
+      const preOwner = parseWorkspaceOwnerMetadata(preSnap?.metadata);
+      const prePendingTeam = parseWorkspacePendingTeamMetadata(preSnap?.metadata);
+      const latestBefore = usageLedger.getLatestHandoffEvent(input.workspaceId);
+      const annCounts = usageLedger
+        .getAnnotationCountsByWorkspaceIds([input.workspaceId])
+        .get(input.workspaceId) ?? { openAnnotationCount: 0, openActionRequiredCount: 0 };
+
+      const effectiveActionKind =
+        input.actionKind === "return_changes" || annCounts.openActionRequiredCount > 0
+          ? "return_changes"
+          : "handoff";
+      const effectiveStatus =
+        effectiveActionKind === "return_changes" ? "changes_requested" : "handed_off";
+
+      const actorId = input.actorMemberId?.trim() || preOwner?.id || null;
+      const actorMember = actorId ? (roster.find((m) => m.id === actorId) ?? null) : null;
+      const fromOwnerId = actorMember?.id ?? actorId ?? preOwner?.id ?? null;
+      const fromOwnerName = actorMember?.name ?? preOwner?.name ?? fromOwnerId;
+      const fromTeamId =
+        normalizeTeamSlug(input.actorTeamId) ??
+        (actorMember?.teams?.length ? normalizeTeamSlug(actorMember.teams[0]) : null) ??
+        prePendingTeam?.teamId ??
+        null;
+
+      const assignedAt = new Date().toISOString();
+      const guardResult = await attributionGuard.handoffWorkspaceUnlocked(
+        {
+          workspaceId: input.workspaceId,
+          targetKind: input.targetKind,
+          targetMemberId: input.targetMemberId ?? null,
+          targetTeamId: input.targetTeamId ?? null,
+          status: effectiveStatus,
+          handoffId,
+          fromOwnerId,
+          fromOwnerName,
+          fromTeamId,
+          expectedHandoffId: input.expectedHandoffId ?? null,
+          currentHandoffId: prePendingTeam?.handoffId ?? latestBefore?.handoffId ?? null,
+          interruptRunning: input.interruptRunning,
+          assignedAt,
+        },
+        paseo,
+      );
+
+      if (!guardResult.ok) {
+        return {
+          workspaceId: input.workspaceId,
+          ok: false,
+          event: null,
+          owner: guardResult.owner,
+          pendingTeam: guardResult.pendingTeam,
+          brief: null,
+          gitConfigured: false,
+          isWorktree: guardResult.isWorktree,
+          mirrorSynced: false,
+          mirrorPath: null,
+          blockedByRunningAgents: guardResult.blockedByRunningAgents,
+          conflict: guardResult.conflict,
+        };
+      }
+
+      const gitTree = await inspectWorkspaceGitWorkingTree(guardResult.workspaceCwd);
+      const latestTurn =
+        usageLedger.getLatestTurnByWorkspaceIds([input.workspaceId]).get(input.workspaceId) ?? null;
+      const changedFileSet = new Set<string>();
+      for (const f of gitTree.dirtyFiles) changedFileSet.add(f);
+      for (const f of latestTurn?.changedFiles?.files ?? []) changedFileSet.add(f);
+
+      const targetMember =
+        input.targetKind === "member" && guardResult.owner
+          ? (roster.find((m) => m.id === guardResult.owner!.id) ?? null)
+          : null;
+      let toTeamId: string | null = null;
+      if (input.targetKind === "team") {
+        toTeamId = normalizeTeamSlug(input.targetTeamId);
+      } else if (targetMember?.teams?.length) {
+        toTeamId = normalizeTeamSlug(targetMember.teams[0]);
+      }
+
+      const event = usageLedger.appendHandoffEvent({
+        handoffId,
+        workspaceId: input.workspaceId,
+        actionKind: effectiveActionKind,
+        status: effectiveStatus,
+        fromOwnerId,
+        fromOwnerName,
+        fromTeamId,
+        toTargetKind: input.targetKind,
+        toMemberId: input.targetKind === "member" ? (guardResult.owner?.id ?? null) : null,
+        toMemberName: input.targetKind === "member" ? (guardResult.owner?.name ?? null) : null,
+        toTeamId,
+        note: input.note ?? null,
+        checklist: input.checklist,
+        gitBranch: gitTree.branch ?? preSnap?.branch ?? latestTurn?.branch ?? null,
+        isDirty: gitTree.isDirty,
+        dirtyFileCount: gitTree.dirtyFileCount,
+        prUrl: latestTurn?.prUrl ?? null,
+        resultSummarySnapshot: latestTurn?.resultSummary ?? null,
+        changedFiles: Array.from(changedFileSet),
+        createdAt: assignedAt,
+      });
+
+      const synced = await syncWorkspaceHandoffMirror(input.workspaceId, paseo, {
+        workspaceDir: guardResult.workspaceCwd,
+      });
+
+      triageMonitor.notifyHandoffEvent({
+        workspaceId: input.workspaceId,
+        workspaceTitle: preSnap?.name ?? preSnap?.branch ?? input.workspaceId,
+        event,
+        openActionRequiredCount: annCounts.openActionRequiredCount,
+      });
+      triageMonitor.bumpRevision();
+      invalidateSnapshotCache();
+
+      return {
+        workspaceId: input.workspaceId,
+        ok: true,
+        event,
+        owner: guardResult.owner,
+        pendingTeam: guardResult.pendingTeam,
+        brief: synced.brief,
+        gitConfigured: guardResult.gitConfigured,
+        isWorktree: guardResult.isWorktree,
+        mirrorSynced: synced.mirrorResult.synced,
+        mirrorPath: synced.mirrorResult.mirrorPath,
+        blockedByRunningAgents: [],
+        conflict: null,
+      };
+    });
+  });
+
+  // 4f. Handoff Claim RPC (claim workspace from @team:<slug> pending pool)
+  server.handle(teamCollabHandoffClaimRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    return attributionGuard.runWorkspaceMutation(input.workspaceId, async () => {
+      const roster = secretStore.getEffectiveRoster(cachedSettings.members);
+      const claimHandoffId = `hof_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+      const latestBefore = usageLedger.getLatestHandoffEvent(input.workspaceId);
+      const assignedAt = new Date().toISOString();
+
+      const claimResult = await attributionGuard.claimWorkspaceHandoffUnlocked(
+        {
+          workspaceId: input.workspaceId,
+          memberId: input.memberId,
+          handoffId: claimHandoffId,
+          expectedHandoffId: input.expectedHandoffId ?? null,
+          currentHandoffId: latestBefore?.handoffId ?? null,
+          assignedAt,
+        },
+        paseo,
+      );
+
+      if (!claimResult.claimed) {
+        return {
+          workspaceId: input.workspaceId,
+          claimed: false,
+          event: null,
+          owner: claimResult.owner,
+          pendingTeam: claimResult.pendingTeam,
+          brief: null,
+          gitConfigured: false,
+          isWorktree: claimResult.isWorktree,
+          mirrorSynced: false,
+          mirrorPath: null,
+          conflict: claimResult.conflict,
+        };
+      }
+
+      const member = roster.find((m) => m.id === input.memberId) ?? null;
+      const fromTeamId = claimResult.previousPendingTeam?.teamId ?? null;
+      let toTeamId: string | null = fromTeamId;
+      if (!toTeamId && member?.teams?.length) {
+        toTeamId = normalizeTeamSlug(member.teams[0]);
+      }
+      const gitTree = await inspectWorkspaceGitWorkingTree(claimResult.workspaceCwd);
+      const latestTurn =
+        usageLedger.getLatestTurnByWorkspaceIds([input.workspaceId]).get(input.workspaceId) ?? null;
+      const changedFileSet = new Set<string>();
+      for (const f of gitTree.dirtyFiles) changedFileSet.add(f);
+      for (const f of latestTurn?.changedFiles?.files ?? []) changedFileSet.add(f);
+
+      const event = usageLedger.appendHandoffEvent({
+        handoffId: claimHandoffId,
+        workspaceId: input.workspaceId,
+        actionKind: "claim",
+        status: "claimed",
+        fromOwnerId: claimResult.previousPendingTeam?.fromOwnerId ?? null,
+        fromOwnerName: claimResult.previousPendingTeam?.fromOwnerName ?? null,
+        fromTeamId,
+        toTargetKind: "member",
+        toMemberId: claimResult.owner?.id ?? input.memberId,
+        toMemberName: claimResult.owner?.name ?? member?.name ?? input.memberId,
+        toTeamId,
+        note: input.note ?? null,
+        gitBranch: gitTree.branch ?? latestTurn?.branch ?? null,
+        isDirty: gitTree.isDirty,
+        dirtyFileCount: gitTree.dirtyFileCount,
+        prUrl: latestTurn?.prUrl ?? null,
+        resultSummarySnapshot: latestTurn?.resultSummary ?? null,
+        changedFiles: Array.from(changedFileSet),
+        createdAt: assignedAt,
+      });
+
+      const synced = await syncWorkspaceHandoffMirror(input.workspaceId, paseo, {
+        workspaceDir: claimResult.workspaceCwd,
+      });
+
+      triageMonitor.bumpRevision();
+      invalidateSnapshotCache();
+
+      return {
+        workspaceId: input.workspaceId,
+        claimed: true,
+        event,
+        owner: claimResult.owner,
+        pendingTeam: claimResult.pendingTeam,
+        brief: synced.brief,
+        gitConfigured: claimResult.gitConfigured,
+        isWorktree: claimResult.isWorktree,
+        mirrorSynced: synced.mirrorResult.synced,
+        mirrorPath: synced.mirrorResult.mirrorPath,
+        conflict: null,
+      };
+    });
+  });
+
+  // 4g. Handoff Detail RPC (events, annotations, suggestedReturnTarget, changedFiles)
+  server.handle(teamCollabHandoffDetailRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    const wsSnap = await fetchWorkspaceSnapshot(input.workspaceId, paseo);
+    const workspaceDir = wsSnap?.workspaceDirectory ?? wsSnap?.projectRootPath ?? null;
+    const owner = parseWorkspaceOwnerMetadata(wsSnap?.metadata);
+    const pendingTeam = parseWorkspacePendingTeamMetadata(wsSnap?.metadata);
+    const events = usageLedger.listWorkspaceHandoffEvents(input.workspaceId, {
+      limit: input.limitEvents,
+    });
+    const annotations = usageLedger.listWorkspaceAnnotations(input.workspaceId);
+    const annCounts = usageLedger
+      .getAnnotationCountsByWorkspaceIds([input.workspaceId])
+      .get(input.workspaceId) ?? { openAnnotationCount: 0, openActionRequiredCount: 0 };
+    const suggestedReturnTarget = usageLedger.deriveSuggestedReturnTarget(input.workspaceId, {
+      actorMemberId: input.actorMemberId ?? null,
+    });
+
+    const [briefs, gitTree] = await Promise.all([
+      wsSnap ? triageMonitor.buildWorkspaceHandoffBriefs([wsSnap]) : Promise.resolve([]),
+      inspectWorkspaceGitWorkingTree(workspaceDir),
+    ]);
+    const brief = briefs[0] ?? null;
+
+    const changedFileSet = new Set<string>();
+    for (const f of gitTree.dirtyFiles) changedFileSet.add(f);
+    for (const f of events[0]?.changedFiles ?? []) changedFileSet.add(f);
+    for (const f of brief?.changedFiles?.files ?? []) changedFileSet.add(f);
+
+    return {
+      workspaceId: input.workspaceId,
+      owner,
+      pendingTeam,
+      brief,
+      events,
+      annotations,
+      suggestedReturnTarget,
+      mirrorRelativePath: HANDOFF_MIRROR_RELATIVE_PATH,
+      changedFiles: Array.from(changedFileSet),
+      openAnnotationCount: annCounts.openAnnotationCount,
+      openActionRequiredCount: annCounts.openActionRequiredCount,
+    };
+  });
+
+  // 4h. Handoff Annotate RPC (add section/file/general annotation without requiring personal claim)
+  server.handle(teamCollabHandoffAnnotateRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    return attributionGuard.runWorkspaceMutation(input.workspaceId, async () => {
+      const roster = secretStore.getEffectiveRoster(cachedSettings.members);
+      const authorMember = roster.find((m) => m.id === input.authorId) ?? null;
+      const authorName = input.authorName?.trim() || authorMember?.name || input.authorId;
+      const authorTeamId =
+        normalizeTeamSlug(input.authorTeamId) ??
+        (authorMember?.teams?.length ? normalizeTeamSlug(authorMember.teams[0]) : null);
+      const handoffId =
+        input.handoffId?.trim() ||
+        usageLedger.getLatestHandoffEvent(input.workspaceId)?.handoffId ||
+        null;
+
+      const annotation = usageLedger.addHandoffAnnotation({
+        workspaceId: input.workspaceId,
+        handoffId,
+        anchorType: input.anchorType,
+        anchorKey: input.anchorKey,
+        kind: input.kind,
+        authorId: input.authorId,
+        authorName,
+        authorTeamId,
+        body: input.body,
+      });
+
+      const annCounts = usageLedger
+        .getAnnotationCountsByWorkspaceIds([input.workspaceId])
+        .get(input.workspaceId) ?? { openAnnotationCount: 0, openActionRequiredCount: 0 };
+
+      const synced = await syncWorkspaceHandoffMirror(input.workspaceId, paseo);
+      triageMonitor.bumpRevision();
+      invalidateSnapshotCache();
+
+      return {
+        workspaceId: input.workspaceId,
+        annotation,
+        openAnnotationCount: annCounts.openAnnotationCount,
+        openActionRequiredCount: annCounts.openActionRequiredCount,
+        mirrorSynced: synced.mirrorResult.synced,
+      };
+    });
+  });
+
+  // 4i. Handoff Resolve / Reopen Annotation RPC
+  server.handle(teamCollabHandoffResolveAnnotationRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    return attributionGuard.runWorkspaceMutation(input.workspaceId, async () => {
+      const roster = secretStore.getEffectiveRoster(cachedSettings.members);
+      const actorMember = roster.find((m) => m.id === input.actorId) ?? null;
+      const actorName = input.actorName?.trim() || actorMember?.name || input.actorId;
+
+      const updated = usageLedger.resolveHandoffAnnotation({
+        workspaceId: input.workspaceId,
+        annotationId: input.annotationId,
+        status: input.status,
+        actorId: input.actorId,
+        actorName,
+        resolutionNote: input.resolutionNote ?? null,
+      });
+      if (!updated) {
+        throw new Error(`Handoff annotation not found: ${input.annotationId}`);
+      }
+
+      const annCounts = usageLedger
+        .getAnnotationCountsByWorkspaceIds([input.workspaceId])
+        .get(input.workspaceId) ?? { openAnnotationCount: 0, openActionRequiredCount: 0 };
+
+      const synced = await syncWorkspaceHandoffMirror(input.workspaceId, paseo);
+      triageMonitor.bumpRevision();
+      invalidateSnapshotCache();
+
+      return {
+        workspaceId: input.workspaceId,
+        annotation: updated,
+        openAnnotationCount: annCounts.openAnnotationCount,
+        openActionRequiredCount: annCounts.openActionRequiredCount,
+        mirrorSynced: synced.mirrorResult.synced,
+      };
+    });
   });
 
   // 5. Usage Query RPC

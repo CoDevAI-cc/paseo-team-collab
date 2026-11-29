@@ -967,4 +967,269 @@ describe("UsageLedger (node:sqlite) & full plugin integration", () => {
 
     ledger.close();
   });
+
+  it("idempotently migrates legacy sqlite databases and persists multi-hop handoff events with legacy workspace_handoffs sync", () => {
+    // Seed a legacy database without handoff_events / handoff_annotations
+    fs.mkdirSync(dataDir, { recursive: true });
+    const legacyDb = new DatabaseSync(path.join(dataDir, "usage.sqlite"));
+    legacyDb.exec(`
+      CREATE TABLE turn_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        turn_key TEXT UNIQUE,
+        turn_id TEXT,
+        timestamp TEXT NOT NULL,
+        date TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        owner_name TEXT NOT NULL,
+        owner_email TEXT NOT NULL,
+        owner_kind TEXT NOT NULL,
+        workspace_id TEXT,
+        branch TEXT,
+        agent_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        outcome TEXT NOT NULL,
+        prompt_preview TEXT
+      );
+      CREATE TABLE workspace_handoffs (
+        workspace_id TEXT PRIMARY KEY,
+        previous_owner_id TEXT,
+        previous_owner_name TEXT,
+        current_owner_id TEXT,
+        current_owner_name TEXT,
+        assigned_at TEXT NOT NULL
+      );
+    `);
+    legacyDb.close();
+
+    const roster = [
+      { id: "alice", name: "Alice", email: "alice@team.local", teams: ["be"], enabled: true },
+      { id: "bob", name: "Bob", email: "bob@team.local", teams: ["fe"], enabled: true },
+      { id: "carol", name: "Carol", email: "carol@team.local", teams: ["qa"], enabled: true },
+      {
+        id: "disabled_dev",
+        name: "Disabled",
+        email: "dis@team.local",
+        teams: ["be"],
+        enabled: false,
+      },
+    ];
+
+    // Re-open twice to verify idempotent schema initialization
+    const ledger1 = new UsageLedger({ dataDir, getRosterMembers: () => roster });
+    ledger1.close();
+    const ledger = new UsageLedger({ dataDir, getRosterMembers: () => roster });
+
+    // Hop 1: Alice (be) hands off to @team:qa with secret token in note
+    const hop1 = ledger.appendHandoffEvent({
+      workspaceId: "ws_flow",
+      actionKind: "handoff",
+      status: "handed_off",
+      fromOwnerId: "alice",
+      fromOwnerName: "Alice",
+      fromTeamId: "be",
+      toTargetKind: "team",
+      toTeamId: "qa",
+      note: `Please test token ghp_1234567890abcdef1234567890abcdef and ${"X".repeat(2500)}`,
+      checklist: [{ id: "c1", text: "Check Bearer sk-ant-secret123456789012", done: false }],
+      gitBranch: "feat/refund",
+      isDirty: true,
+      dirtyFileCount: 3,
+      prUrl: "https://user:pass@gitea.local/org/repo/pulls/12",
+      resultSummarySnapshot: "Implemented refund endpoint",
+      changedFiles: ["src/api/refund.ts", "src/api/refund.test.ts"],
+      createdAt: "2026-11-29T01:00:00.000Z",
+    });
+
+    expect(hop1.seq).toBe(1);
+    expect(hop1.note).not.toContain("ghp_1234567890abcdef1234567890abcdef");
+    expect(hop1.note).toContain("[REDACTED_TOKEN]");
+    expect(Array.from(hop1.note!).length).toBeLessThanOrEqual(2000);
+    expect(hop1.checklist[0].text).not.toContain("sk-ant-secret123456789012");
+    expect(hop1.prUrl).toBe("https://[REDACTED]@gitea.local/org/repo/pulls/12");
+
+    // Legacy workspace_handoffs table must stay synchronized (null current_owner when handed to team)
+    const legacyRow1 = ledger.listWorkspaceHandoffs(["ws_flow"]).get("ws_flow");
+    expect(legacyRow1).toEqual({
+      workspaceId: "ws_flow",
+      previousOwnerId: "alice",
+      previousOwnerName: "Alice",
+      currentOwnerId: null,
+      currentOwnerName: null,
+      assignedAt: "2026-11-29T01:00:00.000Z",
+    });
+
+    // Derive suggested return target for Carol (qa): should point to Alice (enabled in roster)
+    const returnForCarol = ledger.deriveSuggestedReturnTarget("ws_flow", {
+      actorMemberId: "carol",
+    });
+    expect(returnForCarol).toEqual({
+      targetKind: "member",
+      memberId: "alice",
+      memberName: "Alice",
+      teamId: "be",
+      sourceHandoffId: hop1.handoffId,
+    });
+
+    // Hop 2: Carol (qa) returns changes to @team:be
+    const hop2 = ledger.appendHandoffEvent({
+      workspaceId: "ws_flow",
+      actionKind: "return_changes",
+      status: "changes_requested",
+      fromOwnerId: "carol",
+      fromOwnerName: "Carol",
+      fromTeamId: "qa",
+      toTargetKind: "team",
+      toTeamId: "be",
+      note: "Found 2 bugs in refund calculation",
+      createdAt: "2026-11-29T02:00:00.000Z",
+    });
+    expect(hop2.seq).toBe(2);
+
+    // Hop 3: Bob claims from @team:be -> member target syncs currentOwner in workspace_handoffs
+    const hop3 = ledger.appendHandoffEvent({
+      workspaceId: "ws_flow",
+      actionKind: "claim",
+      status: "claimed",
+      fromOwnerId: null,
+      fromOwnerName: null,
+      fromTeamId: "be",
+      toTargetKind: "member",
+      toMemberId: "bob",
+      toMemberName: "Bob",
+      toTeamId: "be",
+      createdAt: "2026-11-29T03:00:00.000Z",
+    });
+    expect(hop3.seq).toBe(3);
+
+    const legacyRow3 = ledger.listWorkspaceHandoffs(["ws_flow"]).get("ws_flow");
+    expect(legacyRow3?.currentOwnerId).toBe("bob");
+    expect(legacyRow3?.currentOwnerName).toBe("Bob");
+
+    // Listing events returns reverse seq order; getLatestHandoffEvent & batch map return hop3
+    const events = ledger.listWorkspaceHandoffEvents("ws_flow");
+    expect(events.map((e) => e.seq)).toEqual([3, 2, 1]);
+    expect(ledger.getLatestHandoffEvent("ws_flow")?.handoffId).toBe(hop3.handoffId);
+    const batchLatest = ledger.getLatestHandoffEventsByWorkspaceIds(["ws_flow", "ws_missing"]);
+    expect(batchLatest.get("ws_flow")?.handoffId).toBe(hop3.handoffId);
+    expect(batchLatest.has("ws_missing")).toBe(false);
+
+    // When previous sender is disabled in roster, deriveSuggestedReturnTarget falls back to fromTeamId
+    ledger.appendHandoffEvent({
+      workspaceId: "ws_fallback",
+      actionKind: "handoff",
+      status: "handed_off",
+      fromOwnerId: "disabled_dev",
+      fromOwnerName: "Disabled",
+      fromTeamId: "be",
+      toTargetKind: "team",
+      toTeamId: "qa",
+      createdAt: "2026-11-29T04:00:00.000Z",
+    });
+    const fallbackTarget = ledger.deriveSuggestedReturnTarget("ws_fallback", {
+      actorMemberId: "carol",
+    });
+    expect(fallbackTarget).toEqual({
+      targetKind: "team",
+      memberId: null,
+      memberName: null,
+      teamId: "be",
+      sourceHandoffId: expect.any(String),
+    });
+
+    ledger.close();
+  });
+
+  it("persists redacted annotations, tracks open/action_required counts, and transitions open <-> resolved", () => {
+    const ledger = new UsageLedger({ dataDir });
+
+    const ann1 = ledger.addHandoffAnnotation({
+      workspaceId: "ws_ann",
+      handoffId: "hof_1",
+      anchorType: "file",
+      anchorKey: "src/api/refund.ts",
+      kind: "action_required",
+      authorId: "carol",
+      authorName: "Carol",
+      authorTeamId: "qa",
+      body: `Leak check Bearer secretTokenValue9999999 and ${"Z".repeat(1700)}`,
+      createdAt: "2026-11-29T01:00:00.000Z",
+    });
+
+    expect(ann1.status).toBe("open");
+    expect(ann1.body).not.toContain("secretTokenValue9999999");
+    expect(ann1.body).toContain("Bearer [REDACTED]");
+    expect(Array.from(ann1.body).length).toBeLessThanOrEqual(1500);
+
+    const ann2 = ledger.addHandoffAnnotation({
+      workspaceId: "ws_ann",
+      handoffId: "hof_1",
+      anchorType: "section",
+      anchorKey: "summary",
+      kind: "question",
+      authorId: "carol",
+      authorName: "Carol",
+      authorTeamId: "qa",
+      body: "Is idempotency key enforced?",
+      createdAt: "2026-11-29T01:05:00.000Z",
+    });
+
+    let counts = ledger.getAnnotationCountsByWorkspaceIds(["ws_ann", "ws_empty"]);
+    expect(counts.get("ws_ann")).toEqual({
+      openAnnotationCount: 2,
+      openActionRequiredCount: 1,
+    });
+    expect(counts.has("ws_empty")).toBe(false);
+
+    // Resolve ann1 with redacted resolution note
+    const resolved = ledger.resolveHandoffAnnotation({
+      workspaceId: "ws_ann",
+      annotationId: ann1.annotationId,
+      status: "resolved",
+      actorId: "alice",
+      actorName: "Alice",
+      resolutionNote: "Fixed using glpat-1234567890abcdef1234",
+      resolvedAt: "2026-11-29T02:00:00.000Z",
+    });
+    expect(resolved?.status).toBe("resolved");
+    expect(resolved?.resolvedById).toBe("alice");
+    expect(resolved?.resolutionNote).toContain("[REDACTED_TOKEN]");
+    expect(resolved?.resolutionNote).not.toContain("glpat-1234567890abcdef1234");
+    expect(resolved?.resolvedAt).toBe("2026-11-29T02:00:00.000Z");
+
+    counts = ledger.getAnnotationCountsByWorkspaceIds(["ws_ann"]);
+    expect(counts.get("ws_ann")).toEqual({
+      openAnnotationCount: 1,
+      openActionRequiredCount: 0,
+    });
+
+    // Reopen ann1 -> clears resolution fields and restores action_required count
+    const reopened = ledger.resolveHandoffAnnotation({
+      workspaceId: "ws_ann",
+      annotationId: ann1.annotationId,
+      status: "open",
+      actorId: "carol",
+      actorName: "Carol",
+    });
+    expect(reopened?.status).toBe("open");
+    expect(reopened?.resolvedById).toBeNull();
+    expect(reopened?.resolvedByName).toBeNull();
+    expect(reopened?.resolutionNote).toBeNull();
+    expect(reopened?.resolvedAt).toBeNull();
+
+    const list = ledger.listWorkspaceAnnotations("ws_ann");
+    expect(list.map((a) => a.annotationId)).toEqual([ann1.annotationId, ann2.annotationId]);
+    counts = ledger.getAnnotationCountsByWorkspaceIds(["ws_ann"]);
+    expect(counts.get("ws_ann")).toEqual({
+      openAnnotationCount: 2,
+      openActionRequiredCount: 1,
+    });
+
+    ledger.close();
+  });
 });

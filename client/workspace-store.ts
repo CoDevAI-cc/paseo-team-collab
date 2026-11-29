@@ -1,9 +1,15 @@
 import { useSyncExternalStore } from "react";
-import { parseWorkspaceOwnerMetadata, type WorkspaceOwnerMetadata } from "../shared/contracts.js";
+import {
+  parseWorkspaceOwnerMetadata,
+  parseWorkspacePendingTeamMetadata,
+  type PendingTeamMetadata,
+  type WorkspaceOwnerMetadata,
+} from "../shared/contracts.js";
 
 export interface LiveWorkspaceRecord {
   readonly id: string;
   readonly owner: WorkspaceOwnerMetadata | null;
+  readonly pendingTeam: PendingTeamMetadata | null;
   readonly isWorktree: boolean;
   readonly branch: string | null;
 }
@@ -31,12 +37,14 @@ function emitWorkspaceChange(): void {
 
 export function toLiveWorkspaceRecord(raw: RawWorkspaceShape): LiveWorkspaceRecord {
   const owner = parseWorkspaceOwnerMetadata(raw.metadata);
+  const pendingTeam = parseWorkspacePendingTeamMetadata(raw.metadata);
   const kind = raw.workspaceKind ?? raw.kind ?? "";
   const isWorktree = kind === "worktree";
   const branch = raw.gitRuntime?.currentBranch ?? raw.branch ?? null;
   return {
     id: raw.id,
     owner,
+    pendingTeam,
     isWorktree,
     branch,
   };
@@ -63,7 +71,10 @@ export function upsertLiveWorkspace(raw: RawWorkspaceShape): boolean {
     prev.owner?.id !== next.owner?.id ||
     prev.owner?.name !== next.owner?.name ||
     prev.owner?.email !== next.owner?.email ||
-    prev.owner?.kind !== next.owner?.kind;
+    prev.owner?.kind !== next.owner?.kind ||
+    prev.pendingTeam?.teamId !== next.pendingTeam?.teamId ||
+    prev.pendingTeam?.handoffId !== next.pendingTeam?.handoffId ||
+    prev.pendingTeam?.status !== next.pendingTeam?.status;
   if (changed) {
     emitWorkspaceChange();
   }
@@ -81,12 +92,23 @@ export function removeLiveWorkspace(workspaceId: string): boolean {
 export function setLiveWorkspaceOwner(
   workspaceId: string,
   owner: WorkspaceOwnerMetadata | null,
-  extra?: { isWorktree?: boolean; branch?: string | null },
+  extra?: {
+    isWorktree?: boolean;
+    branch?: string | null;
+    pendingTeam?: PendingTeamMetadata | null;
+  },
 ): void {
   const prev = liveWorkspaces.get(workspaceId);
+  let nextPendingTeam: PendingTeamMetadata | null = prev?.pendingTeam ?? null;
+  if (extra?.pendingTeam !== undefined) {
+    nextPendingTeam = extra.pendingTeam;
+  } else if (owner !== null) {
+    nextPendingTeam = null;
+  }
   const next: LiveWorkspaceRecord = {
     id: workspaceId,
     owner,
+    pendingTeam: nextPendingTeam,
     isWorktree: extra?.isWorktree ?? prev?.isWorktree ?? false,
     branch: extra?.branch !== undefined ? extra.branch : (prev?.branch ?? null),
   };

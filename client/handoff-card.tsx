@@ -4,12 +4,24 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl, useTranslation, type PluginHostProps } from "@getpaseo/plugin/client";
 import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
 import type { WorkspaceHandoffBrief } from "../shared/contracts.js";
+import {
+  hashIdentityColor,
+  isDarkSurface,
+  resolveIdentityForeground,
+} from "../shared/identity-palette.js";
 import { messages } from "./messages.js";
-import { ActionButton, formatShortTimestamp, monoFontFamily, StatusTag } from "./ui-primitives.js";
+import {
+  ActionButton,
+  formatShortTimestamp,
+  monoFontFamily,
+  StatusTag,
+  type StatusTone,
+} from "./ui-primitives.js";
 
 export type HandoffCopyTranslationKey =
   | "handoff.copyHost"
   | "handoff.copyUnclaimed"
+  | "handoff.copyPendingTeam"
   | "handoff.copyHandoffLine"
   | "handoff.copyBranchLine"
   | "handoff.copyDirtyCount"
@@ -21,7 +33,8 @@ export type HandoffCopyTranslationKey =
   | "handoff.copyLastPromptLine"
   | "handoff.copyChangedFilesLine"
   | "handoff.copyMoreFilesSuffix"
-  | "handoff.copyPrLine";
+  | "handoff.copyPrLine"
+  | "handoff.copyAnnotationsLine";
 
 export type HandoffTranslateFn = (
   key: HandoffCopyTranslationKey,
@@ -31,6 +44,7 @@ export type HandoffTranslateFn = (
 const DEFAULT_HANDOFF_COPY_TEMPLATES: Record<HandoffCopyTranslationKey, string> = {
   "handoff.copyHost": "Host: {{host}}",
   "handoff.copyUnclaimed": "Unclaimed",
+  "handoff.copyPendingTeam": "@team:{{team}} (pending)",
   "handoff.copyHandoffLine": "Handoff: {{from}} -> {{to}}",
   "handoff.copyBranchLine": "Branch: {{branch}}{{state}}",
   "handoff.copyDirtyCount": " ({{count}} uncommitted)",
@@ -43,6 +57,7 @@ const DEFAULT_HANDOFF_COPY_TEMPLATES: Record<HandoffCopyTranslationKey, string> 
   "handoff.copyChangedFilesLine": "Changed files ({{count}}): {{files}}{{extra}}",
   "handoff.copyMoreFilesSuffix": " (+{{count}} more)",
   "handoff.copyPrLine": "PR/MR: {{url}}",
+  "handoff.copyAnnotationsLine": "Open annotations: {{total}} ({{actionRequired}} action required)",
 };
 
 function defaultHandoffTranslate(
@@ -81,7 +96,7 @@ export function formatHandoffBriefText(
     lines.push(headerParts.join(" · "));
   }
 
-  if (brief.previousOwnerName || brief.currentOwnerName) {
+  if (brief.previousOwnerName || brief.currentOwnerName || brief.pendingTeamId) {
     const unclaimed = tr("handoff.copyUnclaimed");
     let prev = unclaimed;
     if (brief.previousOwnerName) {
@@ -94,8 +109,21 @@ export function formatHandoffBriefText(
       curr = brief.currentOwnerId
         ? `${brief.currentOwnerName} (@${brief.currentOwnerId})`
         : brief.currentOwnerName;
+    } else if (brief.pendingTeamId) {
+      curr = tr("handoff.copyPendingTeam", { team: brief.pendingTeamId });
     }
     lines.push(tr("handoff.copyHandoffLine", { from: prev, to: curr }));
+  }
+
+  const openAnnTotal = Math.max(0, brief.openAnnotationCount ?? 0);
+  const openActionReq = Math.max(0, brief.openActionRequiredCount ?? 0);
+  if (openAnnTotal > 0) {
+    lines.push(
+      tr("handoff.copyAnnotationsLine", {
+        total: openAnnTotal,
+        actionRequired: openActionReq,
+      }),
+    );
   }
 
   if (brief.branch) {
@@ -158,6 +186,10 @@ export interface HandoffBriefCardProps {
   theme: PluginTheme;
   layout: PluginHostProps["layout"];
   onOpenUrl?: (url: string) => void;
+  onOpenHandoff?: () => void;
+  onClaim?: () => void;
+  canClaim?: boolean;
+  claimBusy?: boolean;
 }
 
 export const HandoffBriefCard = memo(function HandoffBriefCard({
@@ -168,10 +200,15 @@ export const HandoffBriefCard = memo(function HandoffBriefCard({
   theme,
   layout,
   onOpenUrl,
+  onOpenHandoff,
+  onClaim,
+  canClaim = false,
+  claimBusy = false,
 }: HandoffBriefCardProps) {
   const { t } = useTranslation(messages);
   const toast = useToast();
   const mono = monoFontFamily(layout.platform);
+  const isDark = isDarkSurface(theme.colors.surface0);
   const [copied, setCopied] = useState(false);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -243,16 +280,40 @@ export const HandoffBriefCard = memo(function HandoffBriefCard({
   }
 
   let ownerFlowText: string | null = null;
-  if (brief.previousOwnerName && brief.currentOwnerName) {
+  const toDisplay =
+    brief.currentOwnerName ??
+    (brief.pendingTeamId ? t("handoff.pendingTeamTag", { team: brief.pendingTeamId }) : null);
+  if (brief.previousOwnerName && toDisplay) {
     ownerFlowText = t("handoff.ownerTransition", {
       from: brief.previousOwnerName,
-      to: brief.currentOwnerName,
+      to: toDisplay,
     });
   } else if (brief.previousOwnerName) {
     ownerFlowText = t("handoff.previousOwnerOnly", { from: brief.previousOwnerName });
   } else if (brief.lastTurnOwnerName) {
     ownerFlowText = t("handoff.lastContributor", { name: brief.lastTurnOwnerName });
   }
+
+  const effectiveStatus = brief.pendingTeamStatus ?? brief.status ?? null;
+  let statusBadgeLabel: string | null = null;
+  let statusBadgeTone: StatusTone = "neutral";
+  if (effectiveStatus === "changes_requested") {
+    statusBadgeLabel = t("handoff.statusChangesRequested");
+    statusBadgeTone = "danger";
+  } else if (effectiveStatus === "handed_off") {
+    statusBadgeLabel = t("handoff.statusHandedOff");
+    statusBadgeTone = "warning";
+  } else if (effectiveStatus === "claimed") {
+    statusBadgeLabel = t("handoff.statusClaimed");
+    statusBadgeTone = "success";
+  }
+
+  const openAnnotationCount = Math.max(0, brief.openAnnotationCount ?? 0);
+  const openActionRequiredCount = Math.max(0, brief.openActionRequiredCount ?? 0);
+  const pendingTeamColor = brief.pendingTeamId
+    ? resolveIdentityForeground(hashIdentityColor(`team:${brief.pendingTeamId}`), isDark)
+    : null;
+  const hopCount = Math.max(0, brief.hopCount ?? 0);
 
   return (
     <View
@@ -298,8 +359,68 @@ export const HandoffBriefCard = memo(function HandoffBriefCard({
         </Text>
       ) : null}
 
-      {brief.branch || dirtyLabel || hostLabel ? (
+      {brief.pendingTeamId ||
+      statusBadgeLabel ||
+      openAnnotationCount > 0 ||
+      hopCount > 0 ||
+      brief.branch ||
+      dirtyLabel ||
+      hostLabel ? (
         <View style={styles.tagRow}>
+          {brief.pendingTeamId && pendingTeamColor ? (
+            <View
+              style={[
+                styles.teamPill,
+                {
+                  backgroundColor: theme.colors.surface2,
+                  borderColor: theme.colors.border,
+                },
+              ]}
+            >
+              <Icon name="Users" size={12} color={pendingTeamColor} />
+              <Text
+                numberOfLines={1}
+                style={[styles.teamPillText, { color: pendingTeamColor, fontFamily: mono }]}
+              >
+                {t("handoff.pendingTeamTag", { team: brief.pendingTeamId })}
+              </Text>
+            </View>
+          ) : null}
+          {statusBadgeLabel ? (
+            <StatusTag
+              label={statusBadgeLabel}
+              tone={statusBadgeTone}
+              platform={layout.platform}
+              theme={theme}
+            />
+          ) : null}
+          {openActionRequiredCount > 0 ? (
+            <StatusTag
+              icon="CircleAlert"
+              label={t("handoff.actionRequiredTag", { count: openActionRequiredCount })}
+              tone="danger"
+              platform={layout.platform}
+              theme={theme}
+            />
+          ) : null}
+          {openAnnotationCount > 0 ? (
+            <StatusTag
+              icon="MessageSquare"
+              label={t("handoff.openAnnotationsTag", { count: openAnnotationCount })}
+              tone={openActionRequiredCount > 0 ? "warning" : "neutral"}
+              platform={layout.platform}
+              theme={theme}
+            />
+          ) : null}
+          {hopCount > 1 ? (
+            <StatusTag
+              label={t("handoff.hopCountTag", { count: hopCount })}
+              mono
+              tone="neutral"
+              platform={layout.platform}
+              theme={theme}
+            />
+          ) : null}
           {hostLabel ? (
             <StatusTag
               icon="Server"
@@ -327,6 +448,20 @@ export const HandoffBriefCard = memo(function HandoffBriefCard({
               theme={theme}
             />
           ) : null}
+        </View>
+      ) : null}
+
+      {brief.note ? (
+        <View style={styles.summaryBlock}>
+          <Text style={[styles.subLabel, { color: theme.colors.foregroundMuted }]}>
+            {t("handoff.noteLabel")}
+          </Text>
+          <Text
+            numberOfLines={compact ? 2 : 4}
+            style={[styles.summaryText, { color: theme.colors.foreground }]}
+          >
+            {brief.note}
+          </Text>
         </View>
       ) : null}
 
@@ -423,6 +558,34 @@ export const HandoffBriefCard = memo(function HandoffBriefCard({
           </Text>
         </View>
       ) : null}
+
+      {(canClaim && onClaim) || onOpenHandoff ? (
+        <View style={styles.actionsRow}>
+          {canClaim && onClaim ? (
+            <ActionButton
+              label={claimBusy ? t("handoff.claimingAction") : t("handoff.claimAction")}
+              icon="UserCheck"
+              variant="primary"
+              compactSize
+              disabled={claimBusy}
+              theme={theme}
+              compactLayout={layout.compact}
+              onPress={onClaim}
+            />
+          ) : null}
+          {onOpenHandoff ? (
+            <ActionButton
+              label={t("handoff.openPanelAction")}
+              icon="ArrowRightLeft"
+              variant="outline"
+              compactSize
+              theme={theme}
+              compactLayout={layout.compact}
+              onPress={onOpenHandoff}
+            />
+          ) : null}
+        </View>
+      ) : null}
     </View>
   );
 });
@@ -497,5 +660,25 @@ const styles = StyleSheet.create({
   prUrlText: {
     fontSize: 11,
     flex: 1,
+  },
+  teamPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  teamPillText: {
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  actionsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 8,
+    paddingTop: 4,
   },
 });

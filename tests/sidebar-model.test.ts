@@ -23,6 +23,11 @@ import {
   matchesSidebarSearch,
   parseWorkspaceKey,
   requiresTeammateRunningConfirmation,
+  resolveInitialSidebarQuickFilter,
+  resolveMemberTeams,
+  resolveQuickFilterOnMemberHydration,
+  resolveQuickFilterOnPerspectiveChange,
+  resolveWorkspaceHandoffSignal,
   resolveWorkspaceRunningState,
   resolveWorkspaceTopUrgencyBadge,
   sortSidebarItems,
@@ -76,6 +81,14 @@ function makeItem(
     createdAtMs: overrides.createdAtMs ?? 1_700_000_000_000,
     lastActivityAtMs: overrides.lastActivityAtMs ?? 1_700_000_000_000,
     pinned: overrides.pinned ?? false,
+    ...(overrides.pendingTeam !== undefined ? { pendingTeam: overrides.pendingTeam } : {}),
+    ...(overrides.handoffStatus !== undefined ? { handoffStatus: overrides.handoffStatus } : {}),
+    ...(overrides.openAnnotationCount !== undefined
+      ? { openAnnotationCount: overrides.openAnnotationCount }
+      : {}),
+    ...(overrides.openActionRequiredCount !== undefined
+      ? { openActionRequiredCount: overrides.openActionRequiredCount }
+      : {}),
   };
 }
 
@@ -221,6 +234,36 @@ describe("sidebar contracts & pure domain model", () => {
     expect(computeSecondaryAlertCount(items, "auth", "alice")).toBe(2);
     expect(computeSecondaryAlertCount(items, "migration", "alice")).toBe(1);
     expect(computeSecondaryAlertCount(items, "nonexistent", "alice")).toBe(0);
+  });
+
+  it("defaults sidebar quick filter to mine when an acting member is selected and preserves specialty filters on perspective changes", () => {
+    expect(resolveInitialSidebarQuickFilter("jerry")).toBe("mine");
+    expect(resolveInitialSidebarQuickFilter(null)).toBe("all");
+
+    // Selecting a member while on "all" automatically switches to "mine"
+    expect(resolveQuickFilterOnPerspectiveChange("all", "jerry", false)).toBe("mine");
+    // Switching to another member while on "all" also switches to "mine"
+    expect(resolveQuickFilterOnPerspectiveChange("all", "alice", false)).toBe("mine");
+    // Selecting a member while on a specialty filter preserves it unless pendingMineAfterPick is set
+    expect(resolveQuickFilterOnPerspectiveChange("unclaimed", "jerry", false)).toBe("unclaimed");
+    expect(resolveQuickFilterOnPerspectiveChange("attention", "jerry", false)).toBe("attention");
+    expect(resolveQuickFilterOnPerspectiveChange("bot", "jerry", false)).toBe("bot");
+    expect(resolveQuickFilterOnPerspectiveChange("unclaimed", "jerry", true)).toBe("mine");
+    // Clearing perspective falls back from "mine" to "all", while preserving specialty filters
+    expect(resolveQuickFilterOnPerspectiveChange("mine", null, false)).toBe("all");
+    expect(resolveQuickFilterOnPerspectiveChange("unclaimed", null, false)).toBe("unclaimed");
+
+    // Async device-settings hydration: null -> memberId switches to "mine" unless user already changed filter
+    expect(resolveQuickFilterOnMemberHydration("all", null, "jerry", false)).toBe("mine");
+    expect(resolveQuickFilterOnMemberHydration("all", null, "jerry", true)).toBe("all");
+    expect(resolveQuickFilterOnMemberHydration("attention", null, "jerry", false)).toBe(
+      "attention",
+    );
+    // Already-hydrated member switching does not override explicit "all" via hydration effect
+    expect(resolveQuickFilterOnMemberHydration("all", "jerry", "alice", true)).toBe("all");
+    // Clearing member asynchronously falls back from "mine" to "all"
+    expect(resolveQuickFilterOnMemberHydration("mine", "jerry", null, true)).toBe("all");
+    expect(resolveQuickFilterOnMemberHydration("bot", "jerry", null, true)).toBe("bot");
   });
 
   it("sorts pinned workspaces first across recent, name, and newest modes with key tie-breaking", () => {
@@ -975,5 +1018,191 @@ describe("sidebar contracts & pure domain model", () => {
       actingMemberId: "alice",
     });
     expect(withoutToday.find((s) => s.ownerId === "alice")?.todayTurns).toBeUndefined();
+  });
+
+  it("groups pending-team workspaces under @team:<slug>, matches @mine by member teams, and supports @team search and handoff signals", () => {
+    const qaPending = makeItem({
+      workspaceId: "ws_qa_pool",
+      title: "Refund API Verification",
+      owner: null,
+      pendingTeam: {
+        teamId: "qa",
+        handoffId: "hf_1",
+        status: "changes_requested",
+        fromOwnerId: "alice",
+        fromOwnerName: "Alice",
+        fromTeamId: "be",
+        assignedAt: "2026-11-28T10:00:00.000Z",
+      },
+      handoffStatus: "changes_requested",
+      openAnnotationCount: 3,
+      openActionRequiredCount: 2,
+      triage: {
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        unreadCount: 1,
+        delegatedRunningCount: 0,
+        totalActionableCount: 1,
+        topUrgencyBadge: { kind: "unread", tone: "accent", count: 1 },
+        cacheWarmth: null,
+        handoff: null,
+        budgetStatus: null,
+      },
+      lastActivityAtMs: 900,
+    });
+    const fePending = makeItem({
+      workspaceId: "ws_fe_pool",
+      title: "Checkout Drawer Polish",
+      owner: null,
+      pendingTeam: {
+        teamId: "fe",
+        handoffId: "hf_2",
+        status: "handed_off",
+        fromOwnerId: "alice",
+        fromOwnerName: "Alice",
+        fromTeamId: "be",
+        assignedAt: "2026-11-28T10:05:00.000Z",
+      },
+      lastActivityAtMs: 800,
+    });
+    const carolOwned = makeItem({
+      workspaceId: "ws_carol",
+      title: "E2E Smoke Suite",
+      owner: makeMemberOwner("carol", "Carol"),
+      lastActivityAtMs: 700,
+    });
+    const plainUnclaimed = makeItem({
+      workspaceId: "ws_plain_unclaimed",
+      title: "Orphan Branch",
+      owner: null,
+      lastActivityAtMs: 600,
+    });
+
+    const membersByHost = new Map<string, readonly TeamMemberProfile[]>([
+      [
+        "srv_local",
+        [
+          { id: "carol", name: "Carol", email: "carol@team.local", teams: ["QA"], enabled: true },
+          { id: "alice", name: "Alice", email: "alice@team.local", teams: ["be"], enabled: true },
+        ],
+      ],
+    ]);
+
+    expect(resolveMemberTeams("carol", membersByHost)).toEqual(["qa"]);
+    expect(resolveMemberTeams(null, membersByHost)).toEqual([]);
+
+    // Search matches @team:<slug> and team slug
+    expect(matchesSidebarSearch(qaPending, "@team:qa")).toBe(true);
+    expect(matchesSidebarSearch(qaPending, "qa refund")).toBe(true);
+    expect(matchesSidebarSearch(qaPending, "@team:fe")).toBe(false);
+
+    // @mine hits pending-team workspace when actingMember belongs to that team
+    expect(matchesQuickFilter(qaPending, "mine", "carol", ["qa"])).toBe(true);
+    expect(matchesQuickFilter(fePending, "mine", "carol", ["qa"])).toBe(false);
+    expect(matchesQuickFilter(qaPending, "mine", "carol")).toBe(false);
+    expect(matchesQuickFilter(qaPending, "mine", null, ["qa"])).toBe(false);
+    // changes_requested / openActionRequiredCount also matches attention
+    expect(matchesQuickFilter(qaPending, "attention", "carol", ["qa"])).toBe(true);
+
+    const counts = computeQuickFilterCounts(
+      [qaPending, fePending, carolOwned, plainUnclaimed],
+      "",
+      "carol",
+      ["qa"],
+    );
+    expect(counts.mine).toBe(2); // carolOwned + qaPending
+    expect(counts.unclaimed).toBe(3); // qaPending + fePending + plainUnclaimed
+
+    const triageCounts = computeMemberTriageCounts(
+      [qaPending, fePending, carolOwned],
+      "",
+      "carol",
+      ["qa"],
+    );
+    expect(triageCounts).toEqual({
+      actionableMine: 1,
+      unreadMine: 1,
+      actionableAll: 1,
+      unreadAll: 1,
+    });
+
+    // Owner grouping places @team:<slug> headers after mine (member's own teams first) and before plain unclaimed
+    const sections = groupSidebarItems({
+      items: [fePending, plainUnclaimed, qaPending, carolOwned],
+      groupBy: "owner",
+      sortBy: "recent",
+      actingMemberId: "carol",
+      membersByHost,
+    });
+
+    expect(
+      sections.map((s) => ({ kind: s.kind, title: s.title, teamId: s.teamId ?? null })),
+    ).toEqual([
+      { kind: "mine", title: "Carol", teamId: null },
+      { kind: "team", title: "@team:qa", teamId: "qa" },
+      { kind: "team", title: "@team:fe", teamId: "fe" },
+      { kind: "unclaimed", title: "Unclaimed", teamId: null },
+    ]);
+
+    // Handoff signal helper reads direct fields or falls back to triage.handoff
+    expect(resolveWorkspaceHandoffSignal(qaPending)).toMatchObject({
+      pendingTeamId: "qa",
+      handoffStatus: "changes_requested",
+      openAnnotationCount: 3,
+      openActionRequiredCount: 2,
+      hasChangesRequested: true,
+      hasPendingHandoff: true,
+    });
+
+    const briefFallbackItem = makeItem({
+      workspaceId: "ws_brief_fallback",
+      owner: makeMemberOwner("alice", "Alice"),
+      triage: {
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        unreadCount: 0,
+        delegatedRunningCount: 0,
+        totalActionableCount: 0,
+        topUrgencyBadge: null,
+        cacheWarmth: null,
+        budgetStatus: null,
+        handoff: {
+          workspaceId: "ws_brief_fallback",
+          previousOwnerId: "carol",
+          previousOwnerName: "Carol",
+          currentOwnerId: "alice",
+          currentOwnerName: "Alice",
+          assignedAt: "2026-11-28T11:00:00.000Z",
+          branch: "feat/refund",
+          isDirty: false,
+          dirtyFileCount: 0,
+          lastTurnAt: null,
+          lastTurnOwnerName: null,
+          promptPreview: null,
+          resultSummary: null,
+          changedFiles: null,
+          toolCallCount: 0,
+          prUrl: null,
+          stopKind: null,
+          asksUser: false,
+          blockingSummary: null,
+          status: "handed_off",
+          openAnnotationCount: 2,
+          openActionRequiredCount: 1,
+        },
+      },
+    });
+    expect(resolveWorkspaceHandoffSignal(briefFallbackItem)).toMatchObject({
+      pendingTeamId: null,
+      handoffStatus: "handed_off",
+      openAnnotationCount: 2,
+      openActionRequiredCount: 1,
+      hasChangesRequested: false,
+      hasPendingHandoff: true,
+    });
   });
 });

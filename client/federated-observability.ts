@@ -2,6 +2,7 @@ import { getPaseoClient } from "@getpaseo/plugin/client";
 import {
   escapeCsvCell,
   parseWorkspaceOwnerMetadata,
+  parseWorkspacePendingTeamMetadata,
   resolveReaderKey,
   type BudgetStatusEntry,
   type CacheWarmthEntry,
@@ -21,6 +22,7 @@ import {
   type UsageTotals,
   type WorkspaceHandoffBrief,
 } from "../shared/contracts.js";
+import { extractAgentHarnessSnapshot } from "../shared/flow-board-model.js";
 import {
   buildTriagePermissionSummary,
   type PermissionRequestLike,
@@ -162,6 +164,7 @@ const UNSUPPORTED_RPC_PATTERNS: readonly RegExp[] = [
   /method\s+not\s+found/i,
   /unsupported\s+(?:rpc|method)/i,
   /team_collab\.triage\.snapshot\.request/i,
+  /team_collab\.handoff\./i,
 ];
 
 export function isUnsupportedRpcError(error: unknown): boolean {
@@ -178,6 +181,7 @@ function emptyTriageCounts(): TriageCounts {
     question: 0,
     error: 0,
     liveIssue: 0,
+    handoff: 0,
     unread: 0,
     running: 0,
     delegatedRunning: 0,
@@ -204,6 +208,31 @@ function roundUsd(val: number): number {
     return 0;
   }
   return Number(val.toFixed(8));
+}
+
+function readFallbackHarnessSnapshot(metadata: unknown): {
+  role: string;
+  phase: string | null;
+  currentTier: string | null;
+} | null {
+  if (metadata && typeof metadata === "object" && !Array.isArray(metadata)) {
+    const raw = (metadata as Record<string, unknown>).agentHarness;
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      const rec = raw as Record<string, unknown>;
+      const role = typeof rec.role === "string" && rec.role.trim() ? rec.role.trim() : null;
+      if (role) {
+        return {
+          role,
+          phase: typeof rec.phase === "string" && rec.phase.trim() ? rec.phase.trim() : null,
+          currentTier:
+            typeof rec.currentTier === "string" && rec.currentTier.trim()
+              ? rec.currentTier.trim()
+              : null,
+        };
+      }
+    }
+  }
+  return extractAgentHarnessSnapshot(metadata);
 }
 
 function normalizeAgentStatus(raw: string | undefined): TriageAgentStatus {
@@ -234,6 +263,8 @@ function priorityForStage(stage: TriageStage): number {
       return 10;
     case "question":
       return 20;
+    case "handoff":
+      return 25;
     case "error":
       return 30;
     case "live_issue":
@@ -286,6 +317,9 @@ function addStageToCounts(counts: TriageCounts, stage: TriageStage): void {
     counts.totalActionable += 1;
   } else if (stage === "question") {
     counts.question += 1;
+    counts.totalActionable += 1;
+  } else if (stage === "handoff") {
+    counts.handoff = (counts.handoff ?? 0) + 1;
     counts.totalActionable += 1;
   } else if (stage === "error") {
     counts.error += 1;
@@ -408,6 +442,8 @@ async function buildBasicFallbackForHost(params: {
 
     const owner =
       parseWorkspaceOwnerMetadata(ws?.metadata) ?? parseWorkspaceOwnerMetadata(ag.metadata);
+    const pendingTeam = parseWorkspacePendingTeamMetadata(ws?.metadata);
+    const harness = readFallbackHarnessSnapshot(ag.metadata);
     const branch = ws?.gitRuntime?.currentBranch ?? ws?.branch ?? null;
 
     items.push({
@@ -425,6 +461,7 @@ async function buildBasicFallbackForHost(params: {
       branch,
       status,
       owner,
+      pendingTeam,
       stage,
       priority: priorityForStage(stage),
       attentionReason,
@@ -451,6 +488,11 @@ async function buildBasicFallbackForHost(params: {
       isSnoozed: false,
       snoozeUntil: null,
       acknowledgedIssueKey: null,
+      handoffId: pendingTeam?.handoffId ?? null,
+      handoffStatus: pendingTeam?.status ?? null,
+      agentHarnessRole: harness?.role ?? null,
+      agentHarnessPhase: harness?.phase ?? null,
+      agentHarnessTier: harness?.currentTier ?? null,
     });
   }
 
@@ -635,6 +677,7 @@ export async function fetchFederatedTriageSnapshot(
     totals.question += res.counts.question;
     totals.error += res.counts.error;
     totals.liveIssue += res.counts.liveIssue;
+    totals.handoff = (totals.handoff ?? 0) + (res.counts.handoff ?? 0);
     totals.unread += res.counts.unread;
     totals.running += res.counts.running;
     totals.delegatedRunning += res.counts.delegatedRunning;

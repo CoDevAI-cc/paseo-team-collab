@@ -19,6 +19,7 @@ import {
   parseWorkspaceIconMetadata,
   parseWorkspaceNoteMetadata,
   parseWorkspaceOwnerMetadata,
+  parseWorkspacePendingTeamMetadata,
   sanitizeWorkspaceColorInput,
   sanitizeWorkspaceIconInput,
   sanitizeWorkspaceNoteInput,
@@ -31,6 +32,7 @@ import {
   type IdentityColorName,
   type LiveIssueKind,
   type MemberTodayBrief,
+  type PendingTeamMetadata,
   type SavedSidebarView,
   type TeamCollabPolicies,
   type TeamCollabTriageSnapshotOutput,
@@ -43,6 +45,10 @@ import {
   type WorkspaceOwnerMetadata,
   type WorkspaceUsageBrief,
 } from "../shared/contracts.js";
+import {
+  extractAgentHarnessSnapshot,
+  type FlowBoardAgentInput,
+} from "../shared/flow-board-model.js";
 import {
   getVisibleSavedViews,
   mergeSavedViewsAcrossHosts,
@@ -149,6 +155,9 @@ export interface ProjectedAgentMeta {
   owner: WorkspaceOwnerMetadata | null;
   backgroundWorkCount?: number;
   currentModeId?: string | null;
+  agentHarnessRole?: string | null;
+  agentHarnessPhase?: string | null;
+  agentHarnessTier?: string | null;
 }
 
 export interface AggregatedAgentInfo {
@@ -167,6 +176,7 @@ export interface AggregatedAgentInfo {
 
 interface OptimisticOwnerEntry {
   owner: WorkspaceOwnerMetadata | null;
+  pendingTeam?: PendingTeamMetadata | null;
   isWorktree?: boolean;
   updatedAtMs: number;
 }
@@ -274,13 +284,20 @@ export function setOptimisticCrossHostOwner(
   workspaceId: string,
   owner: WorkspaceOwnerMetadata | null,
   isWorktree?: boolean,
+  pendingTeam?: PendingTeamMetadata | null,
 ): void {
   const key = makeWorkspaceKey(hostId, workspaceId);
-  optimisticOwnersByKey.set(key, {
+  const nextEntry: OptimisticOwnerEntry = {
     owner,
     isWorktree,
     updatedAtMs: Date.now(),
-  });
+  };
+  if (pendingTeam !== undefined) {
+    nextEntry.pendingTeam = pendingTeam;
+  } else if (owner !== null) {
+    nextEntry.pendingTeam = null;
+  }
+  optimisticOwnersByKey.set(key, nextEntry);
   emitOptimisticChange();
 }
 
@@ -294,7 +311,7 @@ export async function assignCrossHostWorkspace(
     throw new Error(`Team Collab is not active on host ${hostId}`);
   }
   const result = await entry.assignWorkspace(workspaceId, memberId);
-  setOptimisticCrossHostOwner(hostId, workspaceId, result.owner, result.isWorktree);
+  setOptimisticCrossHostOwner(hostId, workspaceId, result.owner, result.isWorktree, null);
   void refreshHostSnapshot(hostId, [workspaceId]).catch(() => {
     // Snapshot will reconcile on next periodic tick if immediate refresh fails
   });
@@ -2080,6 +2097,28 @@ export function buildSidebarWorkspaceItem(
   const icon = resolveEffectiveWorkspaceIcon(hostId, workspaceId, liveRemote?.metadata);
   const color = resolveEffectiveWorkspaceColor(hostId, workspaceId, liveRemote?.metadata);
 
+  let pendingTeam: PendingTeamMetadata | null = null;
+  if (optimistic && optimistic.pendingTeam !== undefined) {
+    pendingTeam = optimistic.pendingTeam;
+  } else if (liveRemote) {
+    pendingTeam = parseWorkspacePendingTeamMetadata(liveRemote.metadata);
+  }
+  if (!pendingTeam && owner === null && wsHandoff?.pendingTeamId) {
+    pendingTeam = {
+      teamId: wsHandoff.pendingTeamId,
+      handoffId: wsHandoff.handoffId ?? `brief:${workspaceId}`,
+      status: wsHandoff.pendingTeamStatus ?? "handed_off",
+      fromOwnerId: wsHandoff.previousOwnerId ?? null,
+      fromOwnerName: wsHandoff.previousOwnerName ?? null,
+      fromTeamId: wsHandoff.fromTeamId ?? null,
+      assignedAt: wsHandoff.assignedAt ?? new Date(lastActivityAtMs || Date.now()).toISOString(),
+    };
+  }
+  const handoffStatus =
+    pendingTeam?.status ?? wsHandoff?.status ?? wsHandoff?.pendingTeamStatus ?? null;
+  const openAnnotationCount = Math.max(0, wsHandoff?.openAnnotationCount ?? 0);
+  const openActionRequiredCount = Math.max(0, wsHandoff?.openActionRequiredCount ?? 0);
+
   return {
     key,
     hostId,
@@ -2122,6 +2161,10 @@ export function buildSidebarWorkspaceItem(
     note,
     icon,
     color,
+    pendingTeam,
+    handoffStatus,
+    openAnnotationCount,
+    openActionRequiredCount,
   };
 }
 
@@ -2175,6 +2218,8 @@ export function usePeriodicHostSnapshotRefresh(intervalMs = 30_000): void {
 export interface AggregatedSidebarData {
   readonly items: readonly SidebarWorkspaceItem[];
   readonly workspaceRefsByKey: ReadonlyMap<string, WorkspaceRef>;
+  readonly rawAgentsByWorkspaceKey: ReadonlyMap<string, readonly FlowBoardAgentInput[]>;
+  readonly federatedTriage: FederatedTriageResult | null;
   readonly membersByHost: ReadonlyMap<string, readonly TeamMemberProfile[]>;
   readonly memberTodayByHost: ReadonlyMap<string, ReadonlyMap<string, MemberTodayBrief>>;
   readonly memberBudgetByHost: ReadonlyMap<string, ReadonlyMap<string, BudgetStatusEntry>>;
@@ -2218,7 +2263,36 @@ const projectWorkspaceGroup = (ws: PluginWorkspaceSnapshot) => {
 const visibleAgentPredicate = (ag: PluginAgentSnapshot): boolean =>
   !ag.background && ag.status !== "closed";
 
+const closedMainAgentPredicate = (ag: PluginAgentSnapshot): boolean =>
+  !ag.background && ag.status === "closed" && !ag.parentAgentId;
+
+function readAgentHarnessMetadata(metadata: unknown): {
+  role: string;
+  phase: string | null;
+  currentTier: string | null;
+} | null {
+  if (metadata && typeof metadata === "object" && !Array.isArray(metadata)) {
+    const raw = (metadata as Record<string, unknown>).agentHarness;
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      const rec = raw as Record<string, unknown>;
+      const role = typeof rec.role === "string" && rec.role.trim() ? rec.role.trim() : null;
+      if (role) {
+        return {
+          role,
+          phase: typeof rec.phase === "string" && rec.phase.trim() ? rec.phase.trim() : null,
+          currentTier:
+            typeof rec.currentTier === "string" && rec.currentTier.trim()
+              ? rec.currentTier.trim()
+              : null,
+        };
+      }
+    }
+  }
+  return extractAgentHarnessSnapshot(metadata);
+}
+
 const projectAgentGroup = (ag: PluginAgentSnapshot) => {
+  const harness = readAgentHarnessMetadata(ag.metadata);
   const payload: ProjectedAgentMeta = {
     id: ag.id,
     parentAgentId: ag.parentAgentId,
@@ -2233,6 +2307,9 @@ const projectAgentGroup = (ag: PluginAgentSnapshot) => {
     owner: parseWorkspaceOwnerMetadata(ag.metadata),
     backgroundWorkCount: ag.backgroundWork?.count ?? 0,
     currentModeId: ag.currentModeId ?? null,
+    agentHarnessRole: harness?.role ?? null,
+    agentHarnessPhase: harness?.phase ?? null,
+    agentHarnessTier: harness?.currentTier ?? null,
   };
   return {
     key: `${ag.workspace.key}\u0000${ag.id}`,
@@ -2356,6 +2433,12 @@ export function useAggregatedSidebarWorkspaces(
     groupBy: projectAgentGroup,
   });
 
+  const closedMainAgentGroups = useAgents({
+    where: closedMainAgentPredicate,
+    orderBy: ["lastActivityAt", "desc"],
+    groupBy: projectAgentGroup,
+  });
+
   const localHostKey = Array.from(readLocalHostIds()).sort().join(",");
   const localHostIds = useMemo(
     () => (localHostKey ? new Set(localHostKey.split(",")) : EMPTY_STRING_SET),
@@ -2374,8 +2457,10 @@ export function useAggregatedSidebarWorkspaces(
     return map;
   }, [projectGroups]);
 
-  const agentsByWorkspaceKey = useMemo(() => {
+  const { agentsByWorkspaceKey, rawAgentsByWorkspaceKey } = useMemo(() => {
     const buckets = new Map<string, ProjectedAgentMeta[]>();
+    const rawMap = new Map<string, FlowBoardAgentInput[]>();
+    const seenFlowAgentKeys = new Set<string>();
     for (const grp of agentGroups) {
       if (!grp.title) continue;
       const sepIdx = grp.key.indexOf("\u0000");
@@ -2389,6 +2474,59 @@ export function useAggregatedSidebarWorkspaces(
           buckets.set(wsKey, list);
         }
         list.push(parsed);
+
+        const dedupeKey = `${wsKey}\u0000${parsed.id}`;
+        if (!seenFlowAgentKeys.has(dedupeKey)) {
+          seenFlowAgentKeys.add(dedupeKey);
+          let flowList = rawMap.get(wsKey);
+          if (!flowList) {
+            flowList = [];
+            rawMap.set(wsKey, flowList);
+          }
+          flowList.push({
+            agentId: parsed.id,
+            status: parsed.status,
+            parentAgentId: parsed.parentAgentId,
+            createdAt: parsed.createdAt,
+            lastActivityAt: parsed.lastActivityAt || parsed.updatedAt,
+            agentHarnessRole: parsed.agentHarnessRole ?? null,
+            agentHarnessPhase: parsed.agentHarnessPhase ?? null,
+            agentHarnessTier: parsed.agentHarnessTier ?? null,
+          });
+        }
+      } catch {
+        // Ignore malformed projection
+      }
+    }
+
+    // Include unarchived non-background closed main sessions ONLY in rawAgentsByWorkspaceKey
+    // so Flow Board preserves historical multi-role relay tracks without altering sidebar counts.
+    for (const grp of closedMainAgentGroups) {
+      if (!grp.title) continue;
+      const sepIdx = grp.key.indexOf("\u0000");
+      if (sepIdx <= 0) continue;
+      const wsKey = grp.key.slice(0, sepIdx);
+      try {
+        const parsed = JSON.parse(grp.title) as ProjectedAgentMeta;
+        if (parsed.parentAgentId) continue;
+        const dedupeKey = `${wsKey}\u0000${parsed.id}`;
+        if (seenFlowAgentKeys.has(dedupeKey)) continue;
+        seenFlowAgentKeys.add(dedupeKey);
+        let flowList = rawMap.get(wsKey);
+        if (!flowList) {
+          flowList = [];
+          rawMap.set(wsKey, flowList);
+        }
+        flowList.push({
+          agentId: parsed.id,
+          status: parsed.status,
+          parentAgentId: null,
+          createdAt: parsed.createdAt,
+          lastActivityAt: parsed.lastActivityAt || parsed.updatedAt,
+          agentHarnessRole: parsed.agentHarnessRole ?? null,
+          agentHarnessPhase: parsed.agentHarnessPhase ?? null,
+          agentHarnessTier: parsed.agentHarnessTier ?? null,
+        });
       } catch {
         // Ignore malformed projection
       }
@@ -2398,8 +2536,11 @@ export function useAggregatedSidebarWorkspaces(
     for (const [wsKey, list] of buckets.entries()) {
       result.set(wsKey, aggregateWorkspaceAgents(list));
     }
-    return result;
-  }, [agentGroups]);
+    return {
+      agentsByWorkspaceKey: result,
+      rawAgentsByWorkspaceKey: rawMap as ReadonlyMap<string, readonly FlowBoardAgentInput[]>,
+    };
+  }, [agentGroups, closedMainAgentGroups]);
 
   const {
     teamHostById,
@@ -2696,6 +2837,8 @@ export function useAggregatedSidebarWorkspaces(
   return {
     items,
     workspaceRefsByKey,
+    rawAgentsByWorkspaceKey,
+    federatedTriage,
     membersByHost,
     memberTodayByHost,
     memberBudgetByHost,

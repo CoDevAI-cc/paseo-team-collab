@@ -1,6 +1,6 @@
 # Team Collab
 
-Team Collab 为单机或多节点共享 Paseo 守护进程的多人研发环境提供工作区身份归属、Git Worktree 凭据隔离、未认领提交拦截、多人隔离的实时分诊与原地处置中枢、工作区交接简报以及按成员维度的跨节点用量台账与日预算防线。
+Team Collab 为单机或多节点共享 Paseo 守护进程的多人研发环境提供工作区身份归属、Git Worktree 凭据隔离、未认领提交拦截、多人隔离的实时分诊与原地处置中枢、多团队工作区原地交接与结构化批注面板、三视图流转看板以及按成员维度的跨节点用量台账与日预算防线。
 
 ## 核心机制
 
@@ -42,6 +42,14 @@ Team Collab 为单机或多节点共享 Paseo 守护进程的多人研发环境�
 - 提供五维分面过滤面板（状态、节点、项目、`prefix:val` / Emoji 分组标签、PR/MR 状态）与跨节点软删除同步的命名保存视图（Saved Views，`saved-views.json`），并通过命令中心与独立页面（`team-collab-links`）支持按 `#PR`、`!MR`、`#Issue`、分支或 `:port` 检索定位工作区及在工作区内置浏览器或外部浏览器中打开链接。
 - 仅在权威 PR 状态由 `open / draft` 在线跃迁为 `merged` 时展示合并横幅提示；批量归档按运行态禁选（`forbidden`）、本人已合并干净 Worktree 预选（`safe_clean_merged`）与 7 类风险原因显式确认（`risky_manual`）分级校验，按节点桶限制并发（每节点 `<= 3`）并逐项核验守护进程返回的 `archivedAt`。
 - 支持在设置页为当前设备配置按归属成员的通知过滤（`all` / `selected`）并同步至全部在线节点。
+
+### 7. 多团队工作区原地交接、结构化锚定批注与流转看板
+
+- 成员支持配置零个或多个规范化职能团队标识（如 `fe`、`be`、`qa`、`pm`、`ops`），支持通过工作区交接面板（`addWorkspacePanel`、`addFilePanel` 打开 `HANDOFF.md`）或 `/handoff [@member | @team:<slug>] [note]` 将工作区移交至指定成员或 `@team:<slug>` 团队待领池。
+- 元数据采用双键解耦（`team-collab.owner` 与 `team-collab.pending-team`）：进入团队待领池时清退前任个人 Git 凭据并自动激活未实名提交拦截；团队成员免认领即可查看上下文并添加批注或打回，实名认领后立即注入该成员个人凭据并重载空闲会话；存在运行中会话时默认阻止静默交接，须等待完成或显式确认中断当前轮次。
+- 在 `usage.sqlite` 追加持久化多跳交接历史（`handoff_events`）与结构化锚定批注（`handoff_annotations`，支持针对交接说明、产出摘要与单个改动文件添加 `action_required / question / note` 批注并切换 `open / resolved` 状态），每次变更经敏感凭据掩码脱敏后自动单向镜像至 `<worktree>/.paseo/HANDOFF.md`（经 `<gitCommonDir>/info/exclude` 本地忽略，不修改 `.gitignore` 且拒绝符号链接写入）。
+- 交接面板提供「带批注打回上一棒」与「转交团队 / 成员」双路径，接手成员认领后可一键将未解决批注与 `.paseo/HANDOFF.md` 指引发给当前主会话或新建独立会话执行返工。
+- 原 `team-usage` 路由升级为「实时分诊 | 流转看板 | 用量台账」三视图团队中枢（命令中心 `team-collab-open-board` 直达看板）：流转看板自动聚合全部在线节点工作区并按「交接阶段（待认领池 / 执行中 / 待审阅 / 批注打回 / PR 就绪）」或「职能团队」投影，卡内松耦合读取 `agent-harness` 角色元数据渲染 Agent 流转轨（未安装时平滑降级展示基础会话状态）并提供原地认领、批注/交接、一键打回与跳入会话动作；宽屏横向多列独立滚动，移动端自动切换为顶部带计数分段胶囊 + 单列卡片流。
 
 ## 已知边界
 

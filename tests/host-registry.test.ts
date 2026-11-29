@@ -27,8 +27,15 @@ import {
   isUnsupportedRpcError,
 } from "../client/federated-observability.js";
 import {
+  callHostHandoffAnnotate,
+  callHostHandoffClaim,
+  callHostHandoffCreate,
+  callHostHandoffDetail,
+  callHostHandoffResolveAnnotation,
   getTeamCollabHostEntry,
   getTeamCollabHosts,
+  isHandoffRpcUnsupportedError,
+  openHostHandoffPanel,
   placeTeamCollabSidebar,
   refreshHostSnapshot,
   registerTeamCollabHost,
@@ -37,18 +44,22 @@ import {
 import { createWorkspaceHistory } from "../client/sidebar-history.js";
 import {
   bindSidebarDeviceSettingsBridge,
+  DEFAULT_MEMBER_STORAGE_KEY,
   DEVICE_READER_ID_STORAGE_KEY,
   flushSidebarPreferencesWritesForTests,
+  getDefaultMemberId,
   getDeviceReaderId,
   getSidebarPreferences,
   readLocalHostIds,
   resetDeviceReaderIdForTests,
   resetSidebarPreferencesForTests,
+  setDefaultMemberId,
   setSidebarDeviceSettingsHookForTests,
   SIDEBAR_PREFS_STORAGE_KEY,
   toggleCollapsedGroup,
   togglePinnedWorkspace,
   updateSidebarPreferences,
+  useDefaultMemberId,
   useSidebarPreferences,
 } from "../client/web.js";
 
@@ -414,6 +425,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
     store.set(SIDEBAR_PREFS_STORAGE_KEY, "{broken-json");
     resetSidebarPreferencesForTests();
     expect(getSidebarPreferences()).toEqual({
+      defaultMemberId: null,
       groupBy: "owner",
       sortBy: "recent",
       pinnedKeys: [],
@@ -666,6 +678,226 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
         showBackgroundWork: true,
       },
     });
+  });
+
+  it("persists defaultMemberId in device settings, migrates legacy web storage, and hydrates standalone useDefaultMemberId consumers", async () => {
+    vi.useRealTimers();
+    const { store, storage } = createFakeLocalStorage();
+    Object.defineProperty(globalThis, "localStorage", {
+      value: storage,
+      configurable: true,
+    });
+
+    // 1. Legacy Web localStorage defaultMemberId migrates into device settings when revision === "missing"
+    store.set(DEFAULT_MEMBER_STORAGE_KEY, "jerry");
+    let casRevision = "missing";
+    let casValues: SidebarDevicePreferences = {
+      ...getSidebarPreferences(),
+      defaultMemberId: null,
+    };
+
+    const bridge = {
+      getSnapshot: () => ({
+        status: "ready" as const,
+        revision: casRevision,
+        values: casValues,
+      }),
+      save: async (values: SidebarDevicePreferences, expectedRevision: string) => {
+        if (expectedRevision !== casRevision) {
+          return false;
+        }
+        casValues = values;
+        casRevision = "rev_1";
+        return true;
+      },
+      reload: async () => {},
+    };
+
+    resetSidebarPreferencesForTests();
+    bindSidebarDeviceSettingsBridge(bridge);
+    await flushSidebarPreferencesWritesForTests();
+
+    expect(casRevision).toBe("rev_1");
+    expect(casValues.defaultMemberId).toBe("jerry");
+    expect(getDefaultMemberId()).toBe("jerry");
+
+    // 2. Cold restart with no web localStorage hydrates defaultMemberId via standalone useDefaultMemberId()
+    delete (globalThis as { localStorage?: unknown }).localStorage;
+    resetSidebarPreferencesForTests();
+    expect(getDefaultMemberId()).toBeNull();
+
+    setSidebarDeviceSettingsHookForTests(() => ({
+      status: "ready" as const,
+      revision: casRevision,
+      values: casValues,
+      saving: false,
+      saveError: null,
+      save: async (vals: SidebarDevicePreferences, rev: string) => {
+        if (rev !== casRevision) {
+          return false;
+        }
+        casValues = vals;
+        casRevision = "rev_2";
+        return true;
+      },
+      reset: async () => true,
+      reload: async () => {},
+    }));
+
+    const observedMembers: Array<string | null> = [];
+    function StandaloneMemberConsumer() {
+      const [memberId] = useDefaultMemberId();
+      observedMembers.push(memberId);
+      return null;
+    }
+
+    const origConsoleError = console.error;
+    const errorSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      const first = typeof args[0] === "string" ? args[0] : "";
+      if (first.includes("react-test-renderer is deprecated")) {
+        return;
+      }
+      origConsoleError(...args);
+    });
+    const prevActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean })
+      .IS_REACT_ACT_ENVIRONMENT;
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+    try {
+      let renderer!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(StandaloneMemberConsumer));
+      });
+      expect(getDefaultMemberId()).toBe("jerry");
+      expect(observedMembers.at(-1)).toBe("jerry");
+
+      // 3. Updating via setDefaultMemberId persists back through device settings CAS
+      await act(async () => {
+        setDefaultMemberId("alice");
+      });
+      await flushSidebarPreferencesWritesForTests();
+
+      expect(casRevision).toBe("rev_2");
+      expect(casValues.defaultMemberId).toBe("alice");
+      expect(observedMembers.at(-1)).toBe("alice");
+
+      await act(async () => {
+        renderer.unmount();
+      });
+    } finally {
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("migrates legacy DEFAULT_MEMBER_STORAGE_KEY when upgrading an existing rev_1 device document without defaultMemberId, preserves pre-ready/unmounted edits, and keeps single-source web storage in sync", async () => {
+    vi.useRealTimers();
+    const { store, storage } = createFakeLocalStorage();
+    Object.defineProperty(globalThis, "localStorage", {
+      value: storage,
+      configurable: true,
+    });
+
+    // 1. Existing pre-upgrade device document (revision !== "missing", defaultMemberId === undefined)
+    // must migrate legacy DEFAULT_MEMBER_STORAGE_KEY rather than wiping it to null
+    store.set(DEFAULT_MEMBER_STORAGE_KEY, "jerry");
+    let casRevision = "rev_1";
+    let casValues: SidebarDevicePreferences = {
+      groupBy: "pr",
+      sortBy: "recent",
+      pinnedKeys: [],
+      collapsedGroups: [],
+      titleLines: 1,
+      stickyHeaders: true,
+      useBracketHistoryShortcuts: false,
+      densityMode: "compact",
+      densityModeUserSet: true,
+      customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
+      labelLimit: "2",
+    };
+    const saveHistory: Array<{ revision: string; memberId: string | null | undefined }> = [];
+
+    const makeBridge = () => ({
+      getSnapshot: () => ({
+        status: "ready" as const,
+        revision: casRevision,
+        values: casValues,
+      }),
+      save: async (values: SidebarDevicePreferences, expectedRevision: string) => {
+        if (expectedRevision !== casRevision) {
+          return false;
+        }
+        casValues = values;
+        casRevision = `rev_${saveHistory.length + 2}`;
+        saveHistory.push({ revision: casRevision, memberId: values.defaultMemberId });
+        return true;
+      },
+      reload: async () => {},
+    });
+
+    resetSidebarPreferencesForTests();
+    bindSidebarDeviceSettingsBridge(makeBridge());
+    await flushSidebarPreferencesWritesForTests();
+
+    expect(getDefaultMemberId()).toBe("jerry");
+    expect(casValues.defaultMemberId).toBe("jerry");
+    expect(casValues.groupBy).toBe("pr");
+    expect(store.get(DEFAULT_MEMBER_STORAGE_KEY)).toBe("jerry");
+
+    // 2. Explicitly clearing defaultMemberId writes null to device settings and stays null on reload
+    setDefaultMemberId(null);
+    await flushSidebarPreferencesWritesForTests();
+    expect(casValues.defaultMemberId).toBeNull();
+    expect(store.has(DEFAULT_MEMBER_STORAGE_KEY)).toBe(false);
+
+    resetSidebarPreferencesForTests();
+    bindSidebarDeviceSettingsBridge(makeBridge());
+    await flushSidebarPreferencesWritesForTests();
+    expect(getDefaultMemberId()).toBeNull();
+    expect(casValues.defaultMemberId).toBeNull();
+
+    // 3. Pre-ready local edit before existing device bridge mounts merges cleanly onto persisted fields
+    delete (globalThis as { localStorage?: unknown }).localStorage;
+    resetSidebarPreferencesForTests();
+    setDefaultMemberId("alice");
+    expect(getDefaultMemberId()).toBe("alice");
+
+    bindSidebarDeviceSettingsBridge(makeBridge());
+    await flushSidebarPreferencesWritesForTests();
+
+    expect(getDefaultMemberId()).toBe("alice");
+    expect(getSidebarPreferences().groupBy).toBe("pr");
+    expect(casValues.defaultMemberId).toBe("alice");
+    expect(casValues.groupBy).toBe("pr");
+
+    // 4. Synchronous unmount right after setDefaultMemberId (before microtask flush) keeps pending patch
+    // and flushes it once the next bridge becomes ready
+    setDefaultMemberId("bob");
+    bindSidebarDeviceSettingsBridge(null);
+    await flushSidebarPreferencesWritesForTests();
+    expect(casValues.defaultMemberId).toBe("alice"); // not saved yet while unmounted
+    expect(getDefaultMemberId()).toBe("bob");
+
+    bindSidebarDeviceSettingsBridge(makeBridge());
+    await flushSidebarPreferencesWritesForTests();
+    expect(casValues.defaultMemberId).toBe("bob");
+    expect(getDefaultMemberId()).toBe("bob");
+
+    // 5. Corrupted SIDEBAR_PREFS_STORAGE_KEY still preserves DEFAULT_MEMBER_STORAGE_KEY,
+    // and direct updateSidebarPreferences({ defaultMemberId: null }) clears both storages atomically
+    Object.defineProperty(globalThis, "localStorage", {
+      value: storage,
+      configurable: true,
+    });
+    store.set(SIDEBAR_PREFS_STORAGE_KEY, "{broken-json");
+    store.set(DEFAULT_MEMBER_STORAGE_KEY, "carol");
+    resetSidebarPreferencesForTests();
+    expect(getDefaultMemberId()).toBe("carol");
+    expect(getSidebarPreferences().defaultMemberId).toBe("carol");
+
+    updateSidebarPreferences({ defaultMemberId: null });
+    expect(getDefaultMemberId()).toBeNull();
+    expect(store.has(DEFAULT_MEMBER_STORAGE_KEY)).toBe(false);
   });
 
   it("cleans up unmounted useSidebarPreferences bridges so remaining mounted component continues CAS saving with its live revision", async () => {
@@ -1539,5 +1771,507 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
     expect(dataLine).toContain("'-branch");
     expect(dataLine).toContain("'=SUM(A1)");
     expect(dataLine).toContain('"\'+cmd,arg"');
+  });
+
+  it("routes cross-host handoff methods and gracefully degrades legacy remote hosts to read-only fallback", async () => {
+    const opened: string[] = [];
+    const sampleBrief = {
+      workspaceId: "ws_1",
+      previousOwnerId: "alice",
+      previousOwnerName: "Alice",
+      currentOwnerId: null,
+      currentOwnerName: null,
+      assignedAt: "2026-11-29T08:00:00.000Z",
+      branch: "feat/login",
+      isDirty: false,
+      dirtyFileCount: 0,
+      lastTurnAt: "2026-11-29T07:55:00.000Z",
+      lastTurnOwnerName: "Alice",
+      promptPreview: "Implement login flow",
+      resultSummary: "Implemented login flow",
+      changedFiles: { files: ["src/login.tsx"], totalFiles: 1, editCount: 1, shellCount: 0 },
+      toolCallCount: 3,
+      prUrl: null,
+      stopKind: "completed" as const,
+      asksUser: false,
+      blockingSummary: null,
+      handoffId: "ho_1",
+      status: "handed_off" as const,
+      pendingTeamId: "qa",
+      pendingTeamStatus: "handed_off" as const,
+      fromTeamId: "fe",
+      toTeamId: "qa",
+      note: "Check login flow",
+      openAnnotationCount: 0,
+      openActionRequiredCount: 0,
+      hopCount: 1,
+    };
+
+    const regModern = registerTeamCollabHost({
+      hostId: "srv_modern",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_modern"),
+      fetchHandoffDetail: async (input) => ({
+        workspaceId: input.workspaceId,
+        owner: null,
+        pendingTeam: {
+          teamId: "qa",
+          handoffId: "ho_1",
+          status: "handed_off",
+          fromOwnerId: "alice",
+          fromOwnerName: "Alice",
+          fromTeamId: "fe",
+          assignedAt: "2026-11-29T08:00:00.000Z",
+          note: "Check login flow",
+        },
+        brief: { ...sampleBrief, workspaceId: input.workspaceId },
+        events: [],
+        annotations: [],
+        suggestedReturnTarget: {
+          targetKind: "member",
+          memberId: "alice",
+          memberName: "Alice",
+          teamId: null,
+          sourceHandoffId: "ho_1",
+        },
+        mirrorRelativePath: ".paseo/HANDOFF.md",
+        changedFiles: ["src/login.tsx"],
+        openAnnotationCount: 0,
+        openActionRequiredCount: 0,
+      }),
+      createHandoff: async (input) => ({
+        workspaceId: input.workspaceId,
+        ok: true,
+        owner: null,
+        pendingTeam: null,
+        event: {
+          handoffId: "ho_2",
+          workspaceId: input.workspaceId,
+          seq: 2,
+          actionKind: input.actionKind ?? "handoff",
+          status: "handed_off",
+          fromOwnerId: "alice",
+          fromOwnerName: "Alice",
+          fromTeamId: "fe",
+          toTargetKind: input.targetKind,
+          toMemberId: input.targetMemberId ?? null,
+          toMemberName: null,
+          toTeamId: input.targetTeamId ?? null,
+          note: input.note ?? null,
+          checklist: [],
+          gitBranch: "feat/login",
+          isDirty: false,
+          dirtyFileCount: 0,
+          prUrl: null,
+          resultSummarySnapshot: "Handed off",
+          changedFiles: [],
+          createdAt: "2026-11-29T08:10:00.000Z",
+        },
+        brief: { ...sampleBrief, workspaceId: input.workspaceId, handoffId: "ho_2" },
+        gitConfigured: true,
+        isWorktree: true,
+        mirrorSynced: true,
+        mirrorPath: ".paseo/HANDOFF.md",
+        blockedByRunningAgents: [],
+        conflict: null,
+      }),
+      claimHandoff: async (input) => ({
+        workspaceId: input.workspaceId,
+        claimed: true,
+        event: null,
+        owner: {
+          id: input.memberId,
+          name: "Bob",
+          email: "bob@team.local",
+          kind: "member",
+          assignedAt: "2026-11-29T08:12:00.000Z",
+        },
+        pendingTeam: null,
+        brief: { ...sampleBrief, workspaceId: input.workspaceId },
+        gitConfigured: true,
+        isWorktree: true,
+        mirrorSynced: true,
+        mirrorPath: ".paseo/HANDOFF.md",
+        conflict: null,
+      }),
+      addHandoffAnnotation: async (input) => ({
+        workspaceId: input.workspaceId,
+        annotation: {
+          annotationId: "ann_1",
+          workspaceId: input.workspaceId,
+          handoffId: null,
+          anchorType: input.anchorType,
+          anchorKey: input.anchorKey,
+          kind: input.kind ?? "note",
+          status: "open",
+          authorId: input.authorId,
+          authorName: input.authorName ?? "Bob",
+          authorTeamId: input.authorTeamId ?? null,
+          body: input.body,
+          resolutionNote: null,
+          resolvedById: null,
+          resolvedByName: null,
+          createdAt: "2026-11-29T08:15:00.000Z",
+          resolvedAt: null,
+        },
+        openAnnotationCount: 1,
+        openActionRequiredCount: 1,
+        mirrorSynced: true,
+      }),
+      resolveHandoffAnnotation: async (input) => ({
+        workspaceId: input.workspaceId,
+        annotation: {
+          annotationId: input.annotationId,
+          workspaceId: input.workspaceId,
+          handoffId: null,
+          anchorType: "file",
+          anchorKey: "src/login.tsx",
+          kind: "action_required",
+          status: input.status,
+          authorId: "bob",
+          authorName: "Bob",
+          authorTeamId: "qa",
+          body: "Check empty state",
+          resolutionNote: null,
+          resolvedById: input.status === "resolved" ? input.actorId : null,
+          resolvedByName: input.status === "resolved" ? (input.actorName ?? "Alice") : null,
+          createdAt: "2026-11-29T08:15:00.000Z",
+          resolvedAt: input.status === "resolved" ? "2026-11-29T08:20:00.000Z" : null,
+        },
+        openAnnotationCount: 0,
+        openActionRequiredCount: 0,
+        mirrorSynced: true,
+      }),
+      openHandoffPanel: (workspaceId) => {
+        opened.push(workspaceId);
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const regLegacyNoMethods = registerTeamCollabHost({
+      hostId: "srv_legacy_omitted",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        ...makeSnapshot("srv_legacy_omitted"),
+        handoffs: [
+          {
+            ...sampleBrief,
+            workspaceId: "ws_old",
+            branch: "main",
+            resultSummary: "Legacy summary",
+            note: "Legacy brief note",
+          },
+        ],
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+    await refreshHostSnapshot("srv_legacy_omitted");
+
+    const regLegacyRpcError = registerTeamCollabHost({
+      hostId: "srv_legacy_rpc_err",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_legacy_rpc_err"),
+      fetchHandoffDetail: async () => {
+        throw new Error("Unknown plugin RPC: team_collab.handoff.detail.request");
+      },
+      createHandoff: async () => {
+        throw new Error("Method not found: team_collab.handoff.create");
+      },
+      claimHandoff: async () => {
+        throw new Error("RPC not registered: team_collab.handoff.claim");
+      },
+      addHandoffAnnotation: async () => {
+        throw new Error("Unknown plugin RPC: team_collab.handoff.annotate");
+      },
+      resolveHandoffAnnotation: async () => {
+        throw new Error("Unknown plugin RPC: team_collab.handoff.resolve_annotation");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    // Modern host routes all 6 handoff methods cleanly
+    const detailOk = await callHostHandoffDetail("srv_modern", {
+      workspaceId: "ws_1",
+      limitEvents: 20,
+    });
+    expect(detailOk.supported).toBe(true);
+    if (detailOk.supported) {
+      expect(detailOk.data.pendingTeam?.teamId).toBe("qa");
+    }
+
+    const createOk = await callHostHandoffCreate("srv_modern", {
+      workspaceId: "ws_1",
+      targetKind: "team",
+      targetTeamId: "qa",
+      actionKind: "handoff",
+      interruptRunning: false,
+    });
+    expect(createOk.supported).toBe(true);
+    if (createOk.supported) {
+      expect(createOk.data.event?.handoffId).toBe("ho_2");
+    }
+
+    const claimOk = await callHostHandoffClaim("srv_modern", {
+      workspaceId: "ws_1",
+      memberId: "bob",
+    });
+    expect(claimOk.supported).toBe(true);
+    if (claimOk.supported) {
+      expect(claimOk.data.owner?.id).toBe("bob");
+    }
+
+    const annOk = await callHostHandoffAnnotate("srv_modern", {
+      workspaceId: "ws_1",
+      anchorType: "file",
+      anchorKey: "src/login.tsx",
+      kind: "action_required",
+      body: "Check empty state",
+      authorId: "bob",
+    });
+    expect(annOk.supported).toBe(true);
+    if (annOk.supported) {
+      expect(annOk.data.annotation.annotationId).toBe("ann_1");
+    }
+
+    const resolveOk = await callHostHandoffResolveAnnotation("srv_modern", {
+      workspaceId: "ws_1",
+      annotationId: "ann_1",
+      status: "resolved",
+      actorId: "alice",
+    });
+    expect(resolveOk.supported).toBe(true);
+    if (resolveOk.supported) {
+      expect(resolveOk.data.annotation.status).toBe("resolved");
+    }
+
+    expect(openHostHandoffPanel("srv_modern", "ws_1")).toBe(true);
+    expect(opened).toEqual(["ws_1"]);
+
+    // Legacy host without handoff methods falls back to read-only brief
+    const legacyOmitted = await callHostHandoffDetail("srv_legacy_omitted", {
+      workspaceId: "ws_old",
+      limitEvents: 20,
+    });
+    expect(legacyOmitted.supported).toBe(false);
+    if (!legacyOmitted.supported) {
+      expect(legacyOmitted.readOnly).toBe(true);
+      expect(legacyOmitted.fallbackBrief?.resultSummary).toBe("Legacy summary");
+    }
+    expect(openHostHandoffPanel("srv_legacy_omitted", "ws_old")).toBe(false);
+
+    // Legacy host returning unknown RPC errors degrades gracefully without throwing
+    expect(
+      isHandoffRpcUnsupportedError(new Error("Unknown plugin RPC: team_collab.handoff.detail")),
+    ).toBe(true);
+    const legacyDetailErr = await callHostHandoffDetail("srv_legacy_rpc_err", {
+      workspaceId: "ws_old_2",
+      limitEvents: 20,
+    });
+    expect(legacyDetailErr.supported).toBe(false);
+    if (!legacyDetailErr.supported) {
+      expect(legacyDetailErr.readOnly).toBe(true);
+    }
+
+    const legacyCreateErr = await callHostHandoffCreate("srv_legacy_rpc_err", {
+      workspaceId: "ws_old_2",
+      targetKind: "team",
+      targetTeamId: "qa",
+      actionKind: "handoff",
+      interruptRunning: false,
+    });
+    expect(legacyCreateErr.supported).toBe(false);
+    if (!legacyCreateErr.supported) {
+      expect(legacyCreateErr.readOnly).toBe(true);
+    }
+
+    const legacyClaimErr = await callHostHandoffClaim("srv_legacy_rpc_err", {
+      workspaceId: "ws_old_2",
+      memberId: "bob",
+    });
+    expect(legacyClaimErr.supported).toBe(false);
+    if (!legacyClaimErr.supported) {
+      expect(legacyClaimErr.readOnly).toBe(true);
+    }
+
+    const legacyAnnErr = await callHostHandoffAnnotate("srv_legacy_rpc_err", {
+      workspaceId: "ws_old_2",
+      anchorType: "general",
+      anchorKey: "general",
+      kind: "note",
+      body: "Note",
+      authorId: "bob",
+    });
+    expect(legacyAnnErr.supported).toBe(false);
+    if (!legacyAnnErr.supported) {
+      expect(legacyAnnErr.readOnly).toBe(true);
+    }
+
+    const legacyResolveErr = await callHostHandoffResolveAnnotation("srv_legacy_rpc_err", {
+      workspaceId: "ws_old_2",
+      annotationId: "ann_1",
+      status: "resolved",
+      actorId: "bob",
+    });
+    expect(legacyResolveErr.supported).toBe(false);
+    if (!legacyResolveErr.supported) {
+      expect(legacyResolveErr.readOnly).toBe(true);
+    }
+
+    regModern.dispose();
+    regLegacyNoMethods.dispose();
+    regLegacyRpcError.dispose();
+  });
+
+  it("prioritizes stage='handoff' at priority 25 between question (20) and error (30) in federated triage", async () => {
+    const baseItem = {
+      parentAgentId: null,
+      isSubagent: false,
+      activeChildCount: 0,
+      model: null,
+      owner: null,
+      attentionReason: null,
+      requiresAttention: true,
+      stopKind: null,
+      asksUser: false,
+      nudgeKind: null,
+      nudgeQuote: null,
+      quotaResetAt: null,
+      liveIssue: null,
+      todoProgress: null,
+      pendingPermissions: [],
+      promptPreview: null,
+      resultSummary: null,
+      changedFiles: null,
+      toolCallCount: 0,
+      prUrl: null,
+      cacheWarmth: null,
+      lastTurnEndedAt: null,
+      lastUserMessageAt: null,
+      activeTurnId: null,
+      isRead: false,
+      isSnoozed: false,
+      snoozeUntil: null,
+      acknowledgedIssueKey: null,
+    };
+
+    const triageSnapshot: TeamCollabTriageSnapshotOutput = {
+      hostId: "srv_triage_handoff",
+      revision: "rev_ho_1",
+      unchanged: false,
+      generatedAt: "2026-11-29T09:00:00.000Z",
+      readerKey: "member:alice",
+      monitorActive: true,
+      handoffs: [],
+      cacheWarmth: [],
+      budgetStatuses: [],
+      counts: {
+        permission: 0,
+        question: 1,
+        handoff: 1,
+        error: 1,
+        liveIssue: 0,
+        unread: 0,
+        running: 0,
+        delegatedRunning: 0,
+        totalActionable: 3,
+      },
+      items: [
+        {
+          ...baseItem,
+          agentId: "ag_err",
+          workspaceId: "ws_err",
+          branch: "fix/err",
+          title: "Build failed",
+          provider: "claude",
+          status: "error",
+          stage: "error",
+          priority: 30,
+          lastActivityAt: "2026-11-29T08:59:00.000Z",
+        },
+        {
+          ...baseItem,
+          agentId: "handoff:ws_ho",
+          workspaceId: "ws_ho",
+          branch: "feat/handoff",
+          title: "Pending @team:qa handoff",
+          provider: "system",
+          status: "idle",
+          stage: "handoff",
+          priority: 25,
+          pendingTeam: {
+            teamId: "qa",
+            handoffId: "ho_9",
+            status: "handed_off",
+            fromOwnerId: "alice",
+            fromOwnerName: "Alice",
+            fromTeamId: "fe",
+            assignedAt: "2026-11-29T08:55:00.000Z",
+          },
+          handoffStatus: "handed_off",
+          openAnnotationCount: 2,
+          openActionRequiredCount: 1,
+          lastActivityAt: "2026-11-29T08:55:00.000Z",
+        },
+        {
+          ...baseItem,
+          agentId: "ag_q",
+          workspaceId: "ws_q",
+          branch: "feat/q",
+          title: "Need schema confirmation",
+          provider: "claude",
+          status: "idle",
+          stage: "question",
+          priority: 20,
+          asksUser: true,
+          lastActivityAt: "2026-11-29T08:50:00.000Z",
+        },
+      ],
+    };
+
+    const reg = registerTeamCollabHost({
+      hostId: "srv_triage_handoff",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_triage_handoff"),
+      fetchTriageSnapshot: async () => triageSnapshot,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const res = await fetchFederatedTriageSnapshot({
+      hosts: getTeamCollabHosts(),
+      hostLabels: new Map([["srv_triage_handoff", "Local Node"]]),
+      memberId: "alice",
+    });
+
+    expect(res.items.map((item) => item.stage)).toEqual(["question", "handoff", "error"]);
+    expect(res.counts.question).toBe(1);
+    expect(res.counts.handoff).toBe(1);
+    expect(res.counts.error).toBe(1);
+    expect(res.counts.totalActionable).toBe(3);
+
+    reg.dispose();
   });
 });

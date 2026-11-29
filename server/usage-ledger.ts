@@ -1,14 +1,27 @@
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import {
   ChangedFilesSummarySchema,
+  HandoffChecklistItemSchema,
+  normalizeTeamSlug,
   type BudgetLevel,
   type BudgetScopeKind,
   type ChangedFilesSummary,
   type DailyUsagePoint,
+  type HandoffActionKind,
+  type HandoffAnnotation,
+  type HandoffAnnotationAnchorType,
+  type HandoffAnnotationKind,
+  type HandoffAnnotationStatus,
+  type HandoffChecklistItem,
+  type HandoffEvent,
+  type HandoffStatus,
+  type HandoffSuggestedReturnTarget,
+  type HandoffTargetKind,
   type MemberModelUsage,
   type MemberTodayBrief,
   type MemberUsageSummary,
@@ -31,6 +44,7 @@ import {
   parseIsoTimestampMs,
   redactSecrets,
   sanitizeTextPreview,
+  truncateCodePoints,
 } from "../shared/turn-classifier.js";
 import { ensurePrivateDir, resolveTeamCollabDataDir } from "./secret-store.js";
 
@@ -319,6 +333,178 @@ export interface ClaimBudgetAlertInput {
   triggeredAt?: string;
 }
 
+export interface AppendHandoffEventInput {
+  handoffId?: string;
+  workspaceId: string;
+  actionKind: HandoffActionKind;
+  status: HandoffStatus;
+  fromOwnerId?: string | null;
+  fromOwnerName?: string | null;
+  fromTeamId?: string | null;
+  toTargetKind: HandoffTargetKind;
+  toMemberId?: string | null;
+  toMemberName?: string | null;
+  toTeamId?: string | null;
+  note?: string | null;
+  checklist?: readonly HandoffChecklistItem[];
+  gitBranch?: string | null;
+  isDirty?: boolean | null;
+  dirtyFileCount?: number | null;
+  prUrl?: string | null;
+  resultSummarySnapshot?: string | null;
+  changedFiles?: readonly string[];
+  createdAt?: string;
+}
+
+export interface AddHandoffAnnotationInput {
+  annotationId?: string;
+  workspaceId: string;
+  handoffId?: string | null;
+  anchorType: HandoffAnnotationAnchorType;
+  anchorKey: string;
+  kind: HandoffAnnotationKind;
+  authorId: string;
+  authorName: string;
+  authorTeamId?: string | null;
+  body: string;
+  createdAt?: string;
+}
+
+export interface ResolveHandoffAnnotationInput {
+  workspaceId?: string;
+  annotationId: string;
+  status: HandoffAnnotationStatus;
+  actorId: string;
+  actorName: string;
+  resolutionNote?: string | null;
+  resolvedAt?: string;
+}
+
+export interface WorkspaceAnnotationCounts {
+  openAnnotationCount: number;
+  openActionRequiredCount: number;
+}
+
+const MAX_HANDOFF_NOTE_CODE_POINTS = 2000;
+const MAX_HANDOFF_ANNOTATION_BODY_CODE_POINTS = 1500;
+const MAX_HANDOFF_RESOLUTION_NOTE_CODE_POINTS = 1000;
+const MAX_HANDOFF_RESULT_SUMMARY_CODE_POINTS = 500;
+const MAX_HANDOFF_CHECKLIST_TEXT_CODE_POINTS = 300;
+const MAX_HANDOFF_CHECKLIST_ITEMS = 50;
+const MAX_HANDOFF_CHANGED_FILES = 100;
+
+function sanitizeMultilineRedacted(
+  raw: string | null | undefined,
+  maxCodePoints: number,
+): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const normalized = raw.replace(/\r\n?/g, "\n").trim();
+  if (!normalized) {
+    return null;
+  }
+  const redacted = redactSecrets(normalized);
+  const truncated = truncateCodePoints(redacted, maxCodePoints).trim();
+  return truncated.length > 0 ? truncated : null;
+}
+
+function sanitizeChecklistItems(
+  items: readonly HandoffChecklistItem[] | undefined,
+): HandoffChecklistItem[] {
+  if (!Array.isArray(items) || items.length === 0) {
+    return [];
+  }
+  const result: HandoffChecklistItem[] = [];
+  for (const item of items.slice(0, MAX_HANDOFF_CHECKLIST_ITEMS)) {
+    if (!item || typeof item !== "object") continue;
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    const text = sanitizeMultilineRedacted(item.text, MAX_HANDOFF_CHECKLIST_TEXT_CODE_POINTS);
+    if (!id || !text) continue;
+    result.push({
+      id: truncateCodePoints(id, 80),
+      text,
+      done: Boolean(item.done),
+    });
+  }
+  return result;
+}
+
+function parseChecklistJson(raw: string | null | undefined): HandoffChecklistItem[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const items: HandoffChecklistItem[] = [];
+    for (const entry of parsed) {
+      const check = HandoffChecklistItemSchema.safeParse(entry);
+      if (check.success) {
+        items.push(check.data);
+      }
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+function parseStringListJson(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is string => typeof item === "string")
+      .map((item) => item.trim())
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+interface HandoffEventRow {
+  handoff_id: string;
+  workspace_id: string;
+  seq: number;
+  action_kind: string;
+  status: string;
+  from_owner_id: string | null;
+  from_owner_name: string | null;
+  from_team_id: string | null;
+  to_target_kind: string;
+  to_member_id: string | null;
+  to_member_name: string | null;
+  to_team_id: string | null;
+  note: string | null;
+  checklist_json: string | null;
+  git_branch: string | null;
+  is_dirty: number | null;
+  dirty_file_count: number | null;
+  pr_url: string | null;
+  result_summary_snapshot: string | null;
+  changed_files_json: string | null;
+  created_at: string;
+}
+
+interface HandoffAnnotationRow {
+  annotation_id: string;
+  workspace_id: string;
+  handoff_id: string | null;
+  anchor_type: string;
+  anchor_key: string;
+  kind: string;
+  status: string;
+  author_id: string;
+  author_name: string;
+  author_team_id: string | null;
+  body: string;
+  resolution_note: string | null;
+  resolved_by_id: string | null;
+  resolved_by_name: string | null;
+  created_at: string;
+  resolved_at: string | null;
+}
+
 function parseChangedFilesJson(raw: string | null | undefined): ChangedFilesSummary | null {
   if (!raw) {
     return null;
@@ -533,6 +719,55 @@ export class UsageLedger {
         limit_usd REAL NOT NULL DEFAULT 0,
         PRIMARY KEY (date, scope_kind, scope_id, level)
       );
+
+      CREATE TABLE IF NOT EXISTS handoff_events (
+        handoff_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        action_kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        from_owner_id TEXT,
+        from_owner_name TEXT,
+        from_team_id TEXT,
+        to_target_kind TEXT NOT NULL,
+        to_member_id TEXT,
+        to_member_name TEXT,
+        to_team_id TEXT,
+        note TEXT,
+        checklist_json TEXT,
+        git_branch TEXT,
+        is_dirty INTEGER,
+        dirty_file_count INTEGER,
+        pr_url TEXT,
+        result_summary_snapshot TEXT,
+        changed_files_json TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_handoff_events_workspace_created
+        ON handoff_events(workspace_id, created_at DESC, seq DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_handoff_events_workspace_seq
+        ON handoff_events(workspace_id, seq);
+
+      CREATE TABLE IF NOT EXISTS handoff_annotations (
+        annotation_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        handoff_id TEXT,
+        anchor_type TEXT NOT NULL,
+        anchor_key TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        author_id TEXT NOT NULL,
+        author_name TEXT NOT NULL,
+        author_team_id TEXT,
+        body TEXT NOT NULL,
+        resolution_note TEXT,
+        resolved_by_id TEXT,
+        resolved_by_name TEXT,
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_handoff_annotations_workspace_status_created
+        ON handoff_annotations(workspace_id, status, created_at ASC);
     `);
 
     this.migrateTurnEventsColumns();
@@ -1873,6 +2108,654 @@ export class UsageLedger {
         roundUsd(input.limitUsd),
       );
     return Number(res.changes) > 0;
+  }
+
+  private mapHandoffEventRow(row: HandoffEventRow): HandoffEvent {
+    const actionKind: HandoffActionKind =
+      row.action_kind === "return_changes" || row.action_kind === "claim"
+        ? row.action_kind
+        : "handoff";
+    const status: HandoffStatus =
+      row.status === "changes_requested" || row.status === "claimed" ? row.status : "handed_off";
+    const toTargetKind: HandoffTargetKind = row.to_target_kind === "team" ? "team" : "member";
+
+    return {
+      handoffId: row.handoff_id,
+      workspaceId: row.workspace_id,
+      seq: Math.max(1, Math.trunc(Number(row.seq) || 1)),
+      actionKind,
+      status,
+      fromOwnerId: row.from_owner_id ?? null,
+      fromOwnerName: row.from_owner_name ?? null,
+      fromTeamId: row.from_team_id ?? null,
+      toTargetKind,
+      toMemberId: row.to_member_id ?? null,
+      toMemberName: row.to_member_name ?? null,
+      toTeamId: row.to_team_id ?? null,
+      note: row.note ?? null,
+      checklist: parseChecklistJson(row.checklist_json),
+      gitBranch: row.git_branch ?? null,
+      isDirty:
+        row.is_dirty === null || row.is_dirty === undefined ? null : Number(row.is_dirty) === 1,
+      dirtyFileCount:
+        row.dirty_file_count === null || row.dirty_file_count === undefined
+          ? null
+          : toNonNegInt(Number(row.dirty_file_count)),
+      prUrl: row.pr_url ?? null,
+      resultSummarySnapshot: row.result_summary_snapshot ?? null,
+      changedFiles: parseStringListJson(row.changed_files_json),
+      createdAt: row.created_at,
+    };
+  }
+
+  private mapHandoffAnnotationRow(row: HandoffAnnotationRow): HandoffAnnotation {
+    const anchorType: HandoffAnnotationAnchorType =
+      row.anchor_type === "section" || row.anchor_type === "file" ? row.anchor_type : "general";
+    const kind: HandoffAnnotationKind =
+      row.kind === "action_required" || row.kind === "question" ? row.kind : "note";
+    const status: HandoffAnnotationStatus = row.status === "resolved" ? "resolved" : "open";
+
+    return {
+      annotationId: row.annotation_id,
+      workspaceId: row.workspace_id,
+      handoffId: row.handoff_id ?? null,
+      anchorType,
+      anchorKey: row.anchor_key,
+      kind,
+      status,
+      authorId: row.author_id,
+      authorName: row.author_name,
+      authorTeamId: row.author_team_id ?? null,
+      body: row.body,
+      resolutionNote: row.resolution_note ?? null,
+      resolvedById: row.resolved_by_id ?? null,
+      resolvedByName: row.resolved_by_name ?? null,
+      createdAt: row.created_at,
+      resolvedAt: row.resolved_at ?? null,
+    };
+  }
+
+  appendHandoffEvent(input: AppendHandoffEventInput): HandoffEvent {
+    const workspaceId = input.workspaceId.trim();
+    if (!workspaceId) {
+      throw new Error("workspaceId is required for appendHandoffEvent");
+    }
+    const handoffId =
+      input.handoffId?.trim() || `hof_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+    const createdAt = input.createdAt?.trim() || new Date().toISOString();
+    const fromOwnerId = input.fromOwnerId?.trim() || null;
+    const fromOwnerName = input.fromOwnerName?.trim() || null;
+    const fromTeamId = normalizeTeamSlug(input.fromTeamId);
+    const toMemberId = input.toTargetKind === "member" ? input.toMemberId?.trim() || null : null;
+    const toMemberName =
+      input.toTargetKind === "member" ? input.toMemberName?.trim() || toMemberId : null;
+    const toTeamId = normalizeTeamSlug(input.toTeamId);
+    const note = sanitizeMultilineRedacted(input.note, MAX_HANDOFF_NOTE_CODE_POINTS);
+    const checklist = sanitizeChecklistItems(input.checklist);
+    const checklistJson = checklist.length > 0 ? JSON.stringify(checklist) : null;
+    const gitBranch = input.gitBranch?.trim() || null;
+    const isDirty = typeof input.isDirty === "boolean" ? Number(input.isDirty) : null;
+    const dirtyFileCount =
+      typeof input.dirtyFileCount === "number" && Number.isFinite(input.dirtyFileCount)
+        ? toNonNegInt(input.dirtyFileCount)
+        : null;
+    const prUrl =
+      typeof input.prUrl === "string" && input.prUrl.trim()
+        ? redactSecrets(input.prUrl.trim())
+        : null;
+    const resultSummarySnapshot = sanitizeMultilineRedacted(
+      input.resultSummarySnapshot,
+      MAX_HANDOFF_RESULT_SUMMARY_CODE_POINTS,
+    );
+    const changedFiles = Array.isArray(input.changedFiles)
+      ? Array.from(
+          new Set(
+            input.changedFiles
+              .filter((f): f is string => typeof f === "string")
+              .map((f) => f.trim())
+              .filter(Boolean),
+          ),
+        ).slice(0, MAX_HANDOFF_CHANGED_FILES)
+      : [];
+    const changedFilesJson = changedFiles.length > 0 ? JSON.stringify(changedFiles) : null;
+
+    const maxSeqStmt = this.db.prepare(
+      `SELECT COALESCE(MAX(seq), 0) AS max_seq FROM handoff_events WHERE workspace_id = ?`,
+    );
+    const insertEventStmt = this.db.prepare(`
+      INSERT INTO handoff_events (
+        handoff_id, workspace_id, seq, action_kind, status,
+        from_owner_id, from_owner_name, from_team_id,
+        to_target_kind, to_member_id, to_member_name, to_team_id,
+        note, checklist_json, git_branch, is_dirty, dirty_file_count,
+        pr_url, result_summary_snapshot, changed_files_json, created_at
+      ) VALUES (
+        ?, ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?, ?, ?
+      )
+    `);
+    const upsertLegacyStmt = this.db.prepare(`
+      INSERT INTO workspace_handoffs (
+        workspace_id, previous_owner_id, previous_owner_name,
+        current_owner_id, current_owner_name, assigned_at
+      ) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(workspace_id) DO UPDATE SET
+        previous_owner_id = excluded.previous_owner_id,
+        previous_owner_name = excluded.previous_owner_name,
+        current_owner_id = excluded.current_owner_id,
+        current_owner_name = excluded.current_owner_name,
+        assigned_at = excluded.assigned_at
+    `);
+
+    let seq = 1;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const seqRow = maxSeqStmt.get(workspaceId) as { max_seq?: number | null } | undefined;
+      seq = (Number(seqRow?.max_seq) || 0) + 1;
+
+      insertEventStmt.run(
+        handoffId,
+        workspaceId,
+        seq,
+        input.actionKind,
+        input.status,
+        fromOwnerId,
+        fromOwnerName,
+        fromTeamId,
+        input.toTargetKind,
+        toMemberId,
+        toMemberName,
+        toTeamId,
+        note,
+        checklistJson,
+        gitBranch,
+        isDirty,
+        dirtyFileCount,
+        prUrl,
+        resultSummarySnapshot,
+        changedFilesJson,
+        createdAt,
+      );
+
+      upsertLegacyStmt.run(
+        workspaceId,
+        fromOwnerId,
+        fromOwnerName,
+        input.toTargetKind === "member" ? toMemberId : null,
+        input.toTargetKind === "member" ? toMemberName : null,
+        createdAt,
+      );
+
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
+
+    return {
+      handoffId,
+      workspaceId,
+      seq,
+      actionKind: input.actionKind,
+      status: input.status,
+      fromOwnerId,
+      fromOwnerName,
+      fromTeamId,
+      toTargetKind: input.toTargetKind,
+      toMemberId,
+      toMemberName,
+      toTeamId,
+      note,
+      checklist,
+      gitBranch,
+      isDirty: isDirty === null ? null : isDirty === 1,
+      dirtyFileCount,
+      prUrl,
+      resultSummarySnapshot,
+      changedFiles,
+      createdAt,
+    };
+  }
+
+  listWorkspaceHandoffEvents(workspaceId: string, options?: { limit?: number }): HandoffEvent[] {
+    const trimmedId = workspaceId.trim();
+    if (!trimmedId) {
+      return [];
+    }
+    const limit = Math.max(1, Math.min(100, Math.trunc(options?.limit ?? 50)));
+    const rows = this.db
+      .prepare(
+        `
+        SELECT
+          handoff_id, workspace_id, seq, action_kind, status,
+          from_owner_id, from_owner_name, from_team_id,
+          to_target_kind, to_member_id, to_member_name, to_team_id,
+          note, checklist_json, git_branch, is_dirty, dirty_file_count,
+          pr_url, result_summary_snapshot, changed_files_json, created_at
+        FROM handoff_events
+        WHERE workspace_id = ?
+        ORDER BY seq DESC, created_at DESC
+        LIMIT ?
+      `,
+      )
+      .all(trimmedId, limit) as unknown as HandoffEventRow[];
+    return rows.map((row) => this.mapHandoffEventRow(row));
+  }
+
+  getLatestHandoffEvent(workspaceId: string): HandoffEvent | null {
+    const events = this.listWorkspaceHandoffEvents(workspaceId, { limit: 1 });
+    return events[0] ?? null;
+  }
+
+  getLatestHandoffEventsByWorkspaceIds(
+    workspaceIds?: readonly string[],
+  ): Map<string, HandoffEvent> {
+    const result = new Map<string, HandoffEvent>();
+    if (workspaceIds !== undefined) {
+      const uniqueIds = Array.from(
+        new Set(workspaceIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
+      );
+      if (uniqueIds.length === 0) {
+        return result;
+      }
+      const chunkSize = 400;
+      for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+        const chunk = uniqueIds.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const rows = this.db
+          .prepare(
+            `
+            SELECT
+              e.handoff_id, e.workspace_id, e.seq, e.action_kind, e.status,
+              e.from_owner_id, e.from_owner_name, e.from_team_id,
+              e.to_target_kind, e.to_member_id, e.to_member_name, e.to_team_id,
+              e.note, e.checklist_json, e.git_branch, e.is_dirty, e.dirty_file_count,
+              e.pr_url, e.result_summary_snapshot, e.changed_files_json, e.created_at
+            FROM handoff_events e
+            INNER JOIN (
+              SELECT workspace_id, MAX(seq) AS max_seq
+              FROM handoff_events
+              WHERE workspace_id IN (${placeholders})
+              GROUP BY workspace_id
+            ) latest ON latest.workspace_id = e.workspace_id AND latest.max_seq = e.seq
+          `,
+          )
+          .all(...chunk) as unknown as HandoffEventRow[];
+        for (const row of rows) {
+          result.set(row.workspace_id, this.mapHandoffEventRow(row));
+        }
+      }
+      return result;
+    }
+
+    const rows = this.db
+      .prepare(
+        `
+        SELECT
+          e.handoff_id, e.workspace_id, e.seq, e.action_kind, e.status,
+          e.from_owner_id, e.from_owner_name, e.from_team_id,
+          e.to_target_kind, e.to_member_id, e.to_member_name, e.to_team_id,
+          e.note, e.checklist_json, e.git_branch, e.is_dirty, e.dirty_file_count,
+          e.pr_url, e.result_summary_snapshot, e.changed_files_json, e.created_at
+        FROM handoff_events e
+        INNER JOIN (
+          SELECT workspace_id, MAX(seq) AS max_seq
+          FROM handoff_events
+          GROUP BY workspace_id
+        ) latest ON latest.workspace_id = e.workspace_id AND latest.max_seq = e.seq
+      `,
+      )
+      .all() as unknown as HandoffEventRow[];
+    for (const row of rows) {
+      result.set(row.workspace_id, this.mapHandoffEventRow(row));
+    }
+    return result;
+  }
+
+  deriveSuggestedReturnTarget(
+    workspaceId: string,
+    options?: {
+      actorMemberId?: string | null;
+      rosterMembers?: readonly TeamMemberProfile[];
+    },
+  ): HandoffSuggestedReturnTarget | null {
+    const events = this.listWorkspaceHandoffEvents(workspaceId, { limit: 100 });
+    if (events.length === 0) {
+      return null;
+    }
+
+    const actorId = options?.actorMemberId?.trim() || null;
+    const roster = options?.rosterMembers ?? this.getRosterMembers?.() ?? [];
+    const enabledMemberById = new Map<string, TeamMemberProfile>();
+    for (const member of roster) {
+      if (member.enabled !== false) {
+        enabledMemberById.set(member.id, member);
+      }
+    }
+
+    for (const ev of events) {
+      const fromId = ev.fromOwnerId?.trim() || null;
+      const fromTeam = normalizeTeamSlug(ev.fromTeamId);
+
+      if (fromId) {
+        if (actorId && fromId === actorId) {
+          continue;
+        }
+        const enabledMember = enabledMemberById.get(fromId);
+        if (enabledMember) {
+          const memberTeam =
+            fromTeam ??
+            (enabledMember.teams?.length ? normalizeTeamSlug(enabledMember.teams[0]) : null);
+          return {
+            targetKind: "member",
+            memberId: enabledMember.id,
+            memberName: enabledMember.name,
+            teamId: memberTeam,
+            sourceHandoffId: ev.handoffId,
+          };
+        }
+        if (fromTeam) {
+          return {
+            targetKind: "team",
+            memberId: null,
+            memberName: null,
+            teamId: fromTeam,
+            sourceHandoffId: ev.handoffId,
+          };
+        }
+        continue;
+      }
+
+      if (fromTeam) {
+        return {
+          targetKind: "team",
+          memberId: null,
+          memberName: null,
+          teamId: fromTeam,
+          sourceHandoffId: ev.handoffId,
+        };
+      }
+    }
+
+    return null;
+  }
+
+  addHandoffAnnotation(input: AddHandoffAnnotationInput): HandoffAnnotation {
+    const workspaceId = input.workspaceId.trim();
+    const anchorKey = truncateCodePoints(input.anchorKey.trim(), 400);
+    const authorId = input.authorId.trim();
+    const authorName = input.authorName.trim() || authorId;
+    const body = sanitizeMultilineRedacted(input.body, MAX_HANDOFF_ANNOTATION_BODY_CODE_POINTS);
+
+    if (!workspaceId) {
+      throw new Error("workspaceId is required for addHandoffAnnotation");
+    }
+    if (!anchorKey) {
+      throw new Error("anchorKey is required for addHandoffAnnotation");
+    }
+    if (!authorId) {
+      throw new Error("authorId is required for addHandoffAnnotation");
+    }
+    if (!body) {
+      throw new Error("Annotation body cannot be empty");
+    }
+
+    const annotationId =
+      input.annotationId?.trim() || `ann_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+    const handoffId = input.handoffId?.trim() || null;
+    const authorTeamId = normalizeTeamSlug(input.authorTeamId);
+    const createdAt = input.createdAt?.trim() || new Date().toISOString();
+
+    this.db
+      .prepare(
+        `
+        INSERT INTO handoff_annotations (
+          annotation_id, workspace_id, handoff_id,
+          anchor_type, anchor_key, kind, status,
+          author_id, author_name, author_team_id,
+          body, resolution_note, resolved_by_id, resolved_by_name,
+          created_at, resolved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL)
+      `,
+      )
+      .run(
+        annotationId,
+        workspaceId,
+        handoffId,
+        input.anchorType,
+        anchorKey,
+        input.kind,
+        authorId,
+        authorName,
+        authorTeamId,
+        body,
+        createdAt,
+      );
+
+    return {
+      annotationId,
+      workspaceId,
+      handoffId,
+      anchorType: input.anchorType,
+      anchorKey,
+      kind: input.kind,
+      status: "open",
+      authorId,
+      authorName,
+      authorTeamId,
+      body,
+      resolutionNote: null,
+      resolvedById: null,
+      resolvedByName: null,
+      createdAt,
+      resolvedAt: null,
+    };
+  }
+
+  resolveHandoffAnnotation(input: ResolveHandoffAnnotationInput): HandoffAnnotation | null {
+    const annotationId = input.annotationId.trim();
+    if (!annotationId) {
+      return null;
+    }
+
+    const existing = this.db
+      .prepare(
+        `
+        SELECT
+          annotation_id, workspace_id, handoff_id,
+          anchor_type, anchor_key, kind, status,
+          author_id, author_name, author_team_id,
+          body, resolution_note, resolved_by_id, resolved_by_name,
+          created_at, resolved_at
+        FROM handoff_annotations
+        WHERE annotation_id = ?
+      `,
+      )
+      .get(annotationId) as unknown as HandoffAnnotationRow | undefined;
+
+    if (!existing) {
+      return null;
+    }
+    if (input.workspaceId && existing.workspace_id !== input.workspaceId.trim()) {
+      return null;
+    }
+
+    if (input.status === "resolved") {
+      const resolvedAt = input.resolvedAt?.trim() || new Date().toISOString();
+      const resolvedById = input.actorId.trim();
+      const resolvedByName = input.actorName.trim() || resolvedById;
+      const resolutionNote = sanitizeMultilineRedacted(
+        input.resolutionNote,
+        MAX_HANDOFF_RESOLUTION_NOTE_CODE_POINTS,
+      );
+
+      this.db
+        .prepare(
+          `
+          UPDATE handoff_annotations
+          SET status = 'resolved',
+              resolution_note = ?,
+              resolved_by_id = ?,
+              resolved_by_name = ?,
+              resolved_at = ?
+          WHERE annotation_id = ?
+        `,
+        )
+        .run(resolutionNote, resolvedById, resolvedByName, resolvedAt, annotationId);
+
+      return this.mapHandoffAnnotationRow({
+        ...existing,
+        status: "resolved",
+        resolution_note: resolutionNote,
+        resolved_by_id: resolvedById,
+        resolved_by_name: resolvedByName,
+        resolved_at: resolvedAt,
+      });
+    }
+
+    // Reopen annotation
+    this.db
+      .prepare(
+        `
+        UPDATE handoff_annotations
+        SET status = 'open',
+            resolution_note = NULL,
+            resolved_by_id = NULL,
+            resolved_by_name = NULL,
+            resolved_at = NULL
+        WHERE annotation_id = ?
+      `,
+      )
+      .run(annotationId);
+
+    return this.mapHandoffAnnotationRow({
+      ...existing,
+      status: "open",
+      resolution_note: null,
+      resolved_by_id: null,
+      resolved_by_name: null,
+      resolved_at: null,
+    });
+  }
+
+  listWorkspaceAnnotations(
+    workspaceId: string,
+    options?: { status?: HandoffAnnotationStatus },
+  ): HandoffAnnotation[] {
+    const trimmedId = workspaceId.trim();
+    if (!trimmedId) {
+      return [];
+    }
+
+    if (options?.status) {
+      const rows = this.db
+        .prepare(
+          `
+          SELECT
+            annotation_id, workspace_id, handoff_id,
+            anchor_type, anchor_key, kind, status,
+            author_id, author_name, author_team_id,
+            body, resolution_note, resolved_by_id, resolved_by_name,
+            created_at, resolved_at
+          FROM handoff_annotations
+          WHERE workspace_id = ? AND status = ?
+          ORDER BY created_at ASC, rowid ASC
+        `,
+        )
+        .all(trimmedId, options.status) as unknown as HandoffAnnotationRow[];
+      return rows.map((row) => this.mapHandoffAnnotationRow(row));
+    }
+
+    const rows = this.db
+      .prepare(
+        `
+        SELECT
+          annotation_id, workspace_id, handoff_id,
+          anchor_type, anchor_key, kind, status,
+          author_id, author_name, author_team_id,
+          body, resolution_note, resolved_by_id, resolved_by_name,
+          created_at, resolved_at
+        FROM handoff_annotations
+        WHERE workspace_id = ?
+        ORDER BY created_at ASC, rowid ASC
+      `,
+      )
+      .all(trimmedId) as unknown as HandoffAnnotationRow[];
+    return rows.map((row) => this.mapHandoffAnnotationRow(row));
+  }
+
+  getAnnotationCountsByWorkspaceIds(
+    workspaceIds?: readonly string[],
+  ): Map<string, WorkspaceAnnotationCounts> {
+    interface CountRow {
+      workspace_id: string;
+      open_count: number | null;
+      open_action_required_count: number | null;
+    }
+
+    const result = new Map<string, WorkspaceAnnotationCounts>();
+    const mapRow = (row: CountRow) => {
+      result.set(row.workspace_id, {
+        openAnnotationCount: toNonNegInt(Number(row.open_count) || 0),
+        openActionRequiredCount: toNonNegInt(Number(row.open_action_required_count) || 0),
+      });
+    };
+
+    if (workspaceIds !== undefined) {
+      const uniqueIds = Array.from(
+        new Set(workspaceIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
+      );
+      if (uniqueIds.length === 0) {
+        return result;
+      }
+      const chunkSize = 400;
+      for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+        const chunk = uniqueIds.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const rows = this.db
+          .prepare(
+            `
+            SELECT
+              workspace_id,
+              COUNT(*) AS open_count,
+              SUM(CASE WHEN kind = 'action_required' THEN 1 ELSE 0 END) AS open_action_required_count
+            FROM handoff_annotations
+            WHERE status = 'open' AND workspace_id IN (${placeholders})
+            GROUP BY workspace_id
+          `,
+          )
+          .all(...chunk) as unknown as CountRow[];
+        for (const row of rows) {
+          mapRow(row);
+        }
+      }
+      return result;
+    }
+
+    const rows = this.db
+      .prepare(
+        `
+        SELECT
+          workspace_id,
+          COUNT(*) AS open_count,
+          SUM(CASE WHEN kind = 'action_required' THEN 1 ELSE 0 END) AS open_action_required_count
+        FROM handoff_annotations
+        WHERE status = 'open'
+        GROUP BY workspace_id
+      `,
+      )
+      .all() as unknown as CountRow[];
+    for (const row of rows) {
+      mapRow(row);
+    }
+    return result;
   }
 
   forgetAgent(agentId: string): void {

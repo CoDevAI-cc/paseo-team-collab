@@ -11,6 +11,7 @@ import { UsageLedger } from "../server/usage-ledger.js";
 import {
   DEFAULT_TEAM_COLLAB_SETTINGS,
   TEAM_COLLAB_OWNER_META_KEY,
+  TEAM_COLLAB_PENDING_TEAM_META_KEY,
   teamCollabMemberUpsertRpc,
   teamCollabSidebarSnapshotRpc,
   teamCollabTriageMarkReadRpc,
@@ -1668,6 +1669,496 @@ describe("server/triage-monitor & index.server integration", () => {
       error: 1,
       totalActionable: 1,
     });
+
+    monitor.dispose();
+    ledger.close();
+  });
+
+  it("surfaces idle/no-session pending-team handoff & changes_requested workspaces as priority-25 handoff triage items with harness metadata, annotation counts, per-member receipt isolation, and deduped notifications", async () => {
+    const fakeNowMs = Date.parse("2026-11-29T08:00:00.000Z");
+    const ledger = new UsageLedger({ dataDir });
+    const cacheWarmth = new CacheWarmthInspector({
+      claudeProjectsDirs: [path.join(tempRoot, "no-claude")],
+      now: () => fakeNowMs,
+    });
+
+    const sentNotifications: Array<{ title: string; body?: string; key?: string }> = [];
+    const roster = [
+      { id: "alice", name: "Alice", email: "alice@team.local", teams: ["be"], enabled: true },
+      { id: "dave", name: "Dave", email: "dave@team.local", teams: ["be"], enabled: true },
+      { id: "carol", name: "Carol", email: "carol@team.local", teams: ["qa"], enabled: true },
+    ];
+
+    const ev1 = ledger.appendHandoffEvent({
+      workspaceId: "ws_be_return",
+      actionKind: "handoff",
+      status: "handed_off",
+      fromOwnerId: "alice",
+      fromOwnerName: "Alice",
+      fromTeamId: "be",
+      toTargetKind: "team",
+      toTeamId: "qa",
+      createdAt: "2026-11-29T06:00:00.000Z",
+    });
+    const ev2 = ledger.appendHandoffEvent({
+      workspaceId: "ws_be_return",
+      actionKind: "return_changes",
+      status: "changes_requested",
+      fromOwnerId: "carol",
+      fromOwnerName: "Carol",
+      fromTeamId: "qa",
+      toTargetKind: "team",
+      toTeamId: "be",
+      note: "Refund rounding fails on negative tax",
+      createdAt: "2026-11-29T07:00:00.000Z",
+    });
+    expect(ev1.seq).toBe(1);
+    expect(ev2.seq).toBe(2);
+
+    ledger.addHandoffAnnotation({
+      workspaceId: "ws_be_return",
+      handoffId: ev2.handoffId,
+      anchorType: "file",
+      anchorKey: "src/api/refund.ts",
+      kind: "action_required",
+      authorId: "carol",
+      authorName: "Carol",
+      authorTeamId: "qa",
+      body: "Clamp negative tax to zero",
+      createdAt: "2026-11-29T07:01:00.000Z",
+    });
+    ledger.addHandoffAnnotation({
+      workspaceId: "ws_be_return",
+      handoffId: ev2.handoffId,
+      anchorType: "section",
+      anchorKey: "summary",
+      kind: "question",
+      authorId: "carol",
+      authorName: "Carol",
+      authorTeamId: "qa",
+      body: "Should we emit audit log?",
+      createdAt: "2026-11-29T07:02:00.000Z",
+    });
+
+    let closedRefetchCount = 0;
+    const workspaces = [
+      {
+        id: "ws_be_return",
+        name: "Refund API",
+        workspaceDirectory: tempRoot,
+        projectRootPath: tempRoot,
+        branch: "feat/refund",
+        archivingAt: null,
+        background: false,
+        metadata: {
+          [TEAM_COLLAB_PENDING_TEAM_META_KEY]: {
+            teamId: "be",
+            handoffId: ev2.handoffId,
+            status: "changes_requested",
+            fromOwnerId: "carol",
+            fromOwnerName: "Carol",
+            fromTeamId: "qa",
+            assignedAt: "2026-11-29T07:00:00.000Z",
+          },
+        },
+      },
+      {
+        id: "ws_empty_pool",
+        name: "QA Checklist Only",
+        workspaceDirectory: tempRoot,
+        projectRootPath: tempRoot,
+        branch: "feat/qa-empty",
+        archivingAt: null,
+        background: false,
+        metadata: {
+          [TEAM_COLLAB_PENDING_TEAM_META_KEY]: {
+            teamId: "qa",
+            handoffId: "hof_qa_empty",
+            status: "handed_off",
+            fromOwnerId: "alice",
+            fromOwnerName: "Alice",
+            fromTeamId: "be",
+            assignedAt: "2026-11-29T07:30:00.000Z",
+          },
+        },
+      },
+    ];
+
+    const agents = [
+      {
+        id: "ag_idle_harness",
+        workspaceId: "ws_be_return",
+        provider: "claude",
+        model: "claude-sonnet-4-5",
+        status: "idle",
+        title: "Backend worker",
+        cwd: tempRoot,
+        requiresAttention: false,
+        attentionReason: null,
+        lastActivityAt: "2026-11-29T06:50:00.000Z",
+        pendingPermissions: [],
+        metadata: {
+          "agent-harness": {
+            role: "backend",
+            phase: "implement",
+            currentTier: "T2",
+          },
+        },
+      },
+      {
+        id: "ag_closed_never_wake",
+        workspaceId: "ws_be_return",
+        provider: "claude",
+        status: "closed",
+        title: "Old closed session",
+        cwd: tempRoot,
+        requiresAttention: false,
+        attentionReason: null,
+        lastActivityAt: "2026-11-29T05:00:00.000Z",
+        pendingPermissions: [],
+        metadata: {},
+      },
+    ];
+
+    const fakePaseo = {
+      workspaces: {
+        list: async () => ({ entries: workspaces }),
+      },
+      agents: {
+        list: async () => ({ entries: agents.map((agent) => ({ agent })) }),
+        ref: (id: string) => ({
+          id,
+          current: () => agents.find((a) => a.id === id) ?? null,
+          refresh: async () => ({ agent: agents.find((a) => a.id === id) ?? null }),
+          timeline: {
+            refetch: async () => {
+              if (id === "ag_closed_never_wake") {
+                closedRefetchCount += 1;
+              }
+              return { entries: [] };
+            },
+          },
+        }),
+      },
+    };
+
+    const monitor = new TriageMonitor({
+      usageLedger: ledger,
+      cacheWarmth,
+      getPolicies: () => ({
+        enforceWorktreeOnCreate: true,
+        blockUnclaimedGitCommitPush: true,
+        allowSharedLocalCheckoutCommit: false,
+        retentionDays: 90,
+      }),
+      getRosterMembers: () => roster,
+      notifications: {
+        send: async (msg) => {
+          sentNotifications.push({ title: msg.title, body: msg.body, key: msg.key });
+          return { status: "sent", notificationId: `n_${sentNotifications.length}` };
+        },
+      },
+      now: () => fakeNowMs,
+    });
+
+    // 1. Alice (be) sees ws_be_return promoted to stage="handoff" (priority 25) even though agents are idle
+    const aliceSnap = await monitor.getSnapshot(
+      { memberId: "alice", includeIdle: false },
+      fakePaseo as never,
+      "srv_local",
+    );
+    expect(closedRefetchCount).toBe(0);
+    const beItemForAlice = aliceSnap.items.find((i) => i.workspaceId === "ws_be_return");
+    expect(beItemForAlice).toBeDefined();
+    expect(beItemForAlice?.stage).toBe("handoff");
+    expect(beItemForAlice?.priority).toBe(25);
+    expect(beItemForAlice?.handoffId).toBe(ev2.handoffId);
+    expect(beItemForAlice?.handoffStatus).toBe("changes_requested");
+    expect(beItemForAlice?.handoffNote).toBe("Refund rounding fails on negative tax");
+    expect(beItemForAlice?.openAnnotationCount).toBe(2);
+    expect(beItemForAlice?.openActionRequiredCount).toBe(1);
+    expect(beItemForAlice?.agentHarnessRole).toBe("backend");
+    expect(beItemForAlice?.agentHarnessPhase).toBe("implement");
+    expect(beItemForAlice?.agentHarnessTier).toBe("T2");
+    expect(aliceSnap.counts.handoff).toBe(1);
+    expect(aliceSnap.counts.totalActionable).toBe(1);
+    // Alice should NOT see ws_empty_pool (which is @team:qa)
+    expect(aliceSnap.items.some((i) => i.workspaceId === "ws_empty_pool")).toBe(false);
+
+    // Verify enriched WorkspaceHandoffBrief
+    const beBrief = aliceSnap.handoffs.find((h) => h.workspaceId === "ws_be_return");
+    expect(beBrief).toMatchObject({
+      workspaceId: "ws_be_return",
+      handoffId: ev2.handoffId,
+      status: "changes_requested",
+      pendingTeamId: "be",
+      pendingTeamStatus: "changes_requested",
+      fromTeamId: "qa",
+      toTeamId: "be",
+      note: "Refund rounding fails on negative tax",
+      openAnnotationCount: 2,
+      openActionRequiredCount: 1,
+      hopCount: 2,
+    });
+
+    // 2. Carol (qa) sees ws_empty_pool (even with ZERO agents!) as a synthetic workspace handoff item
+    const carolSnap = await monitor.getSnapshot(
+      { memberId: "carol", includeIdle: false },
+      fakePaseo as never,
+      "srv_local",
+    );
+    expect(carolSnap.items.some((i) => i.workspaceId === "ws_be_return")).toBe(false);
+    const qaItemForCarol = carolSnap.items.find((i) => i.workspaceId === "ws_empty_pool");
+    expect(qaItemForCarol?.stage).toBe("handoff");
+    expect(qaItemForCarol?.priority).toBe(25);
+    expect(qaItemForCarol?.pendingTeam?.teamId).toBe("qa");
+
+    // 3. Alice marks her handoff item read -> Dave (be) still sees it as actionable handoff!
+    await monitor.markRead(
+      {
+        memberId: "alice",
+        agentId: beItemForAlice!.agentId,
+        workspaceId: "ws_be_return",
+        action: "read",
+        completionAt: "2026-11-29T07:00:00.000Z",
+      },
+      fakePaseo as never,
+    );
+    const aliceAfterRead = await monitor.getSnapshot(
+      { memberId: "alice", includeIdle: false },
+      fakePaseo as never,
+      "srv_local",
+    );
+    expect(aliceAfterRead.items.some((i) => i.workspaceId === "ws_be_return")).toBe(false);
+
+    const daveSnap = await monitor.getSnapshot(
+      { memberId: "dave", includeIdle: false },
+      fakePaseo as never,
+      "srv_local",
+    );
+    expect(daveSnap.items.find((i) => i.workspaceId === "ws_be_return")?.stage).toBe("handoff");
+
+    // 4. Deduplicated async handoff notifications
+    monitor.notifyHandoffEvent({
+      workspaceId: "ws_be_return",
+      workspaceTitle: "Refund API",
+      event: ev2,
+      openActionRequiredCount: 1,
+    });
+    monitor.notifyHandoffEvent({
+      workspaceId: "ws_be_return",
+      workspaceTitle: "Refund API",
+      event: ev2,
+      openActionRequiredCount: 1,
+    });
+    expect(sentNotifications).toHaveLength(1);
+    expect(sentNotifications[0].key).toContain(ev2.handoffId);
+
+    monitor.dispose();
+    ledger.close();
+  });
+
+  it("resets isRead and isSnoozed when a previously read or snoozed agent receives a newer handoff/return_changes event", async () => {
+    let fakeNowMs = Date.parse("2026-11-29T07:10:00.000Z");
+    const ledger = new UsageLedger({ dataDir });
+    const cacheWarmth = new CacheWarmthInspector({
+      claudeProjectsDirs: [path.join(tempRoot, "no-claude")],
+      now: () => fakeNowMs,
+    });
+
+    const roster = [
+      { id: "alice", name: "Alice", email: "alice@team.local", teams: ["be"], enabled: true },
+      { id: "bob", name: "Bob", email: "bob@team.local", teams: ["fe"], enabled: true },
+    ];
+
+    // Before handoff: ag_read finished at 06:00 and Alice marked it read at 06:10;
+    // ag_snoozed finished at 06:00 and Bob snoozed it at 06:50 (until 07:50).
+    ledger.markReadReceipt({
+      readerKey: "member:alice",
+      agentId: "ag_read",
+      workspaceId: "ws_read",
+      action: "read",
+      completionAt: "2026-11-29T06:00:00.000Z",
+      nowMs: Date.parse("2026-11-29T06:10:00.000Z"),
+    });
+    ledger.markReadReceipt({
+      readerKey: "member:bob",
+      agentId: "ag_snoozed",
+      workspaceId: "ws_snoozed",
+      action: "snooze_1h",
+      completionAt: "2026-11-29T06:00:00.000Z",
+      nowMs: Date.parse("2026-11-29T06:50:00.000Z"),
+    });
+
+    // At 07:00, both workspaces receive NEW changes_requested handoffs
+    const evRead = ledger.appendHandoffEvent({
+      workspaceId: "ws_read",
+      actionKind: "return_changes",
+      status: "changes_requested",
+      fromOwnerId: "carol",
+      fromOwnerName: "Carol",
+      fromTeamId: "qa",
+      toTargetKind: "team",
+      toTeamId: "be",
+      note: "New regression found",
+      createdAt: "2026-11-29T07:00:00.000Z",
+    });
+    const evSnoozed = ledger.appendHandoffEvent({
+      workspaceId: "ws_snoozed",
+      actionKind: "return_changes",
+      status: "changes_requested",
+      fromOwnerId: "carol",
+      fromOwnerName: "Carol",
+      fromTeamId: "qa",
+      toTargetKind: "team",
+      toTeamId: "fe",
+      note: "UI layout broken on mobile",
+      createdAt: "2026-11-29T07:00:00.000Z",
+    });
+
+    const workspaces = [
+      {
+        id: "ws_read",
+        name: "Read WS",
+        workspaceDirectory: tempRoot,
+        projectRootPath: tempRoot,
+        branch: "feat/read",
+        archivingAt: null,
+        background: false,
+        metadata: {
+          [TEAM_COLLAB_PENDING_TEAM_META_KEY]: {
+            teamId: "be",
+            handoffId: evRead.handoffId,
+            status: "changes_requested",
+            fromOwnerId: "carol",
+            fromOwnerName: "Carol",
+            fromTeamId: "qa",
+            assignedAt: "2026-11-29T07:00:00.000Z",
+          },
+        },
+      },
+      {
+        id: "ws_snoozed",
+        name: "Snoozed WS",
+        workspaceDirectory: tempRoot,
+        projectRootPath: tempRoot,
+        branch: "feat/snoozed",
+        archivingAt: null,
+        background: false,
+        metadata: {
+          [TEAM_COLLAB_PENDING_TEAM_META_KEY]: {
+            teamId: "fe",
+            handoffId: evSnoozed.handoffId,
+            status: "changes_requested",
+            fromOwnerId: "carol",
+            fromOwnerName: "Carol",
+            fromTeamId: "qa",
+            assignedAt: "2026-11-29T07:00:00.000Z",
+          },
+        },
+      },
+    ];
+
+    const agents = [
+      {
+        id: "ag_read",
+        workspaceId: "ws_read",
+        provider: "claude",
+        status: "idle",
+        title: "Read Agent",
+        cwd: tempRoot,
+        requiresAttention: true,
+        attentionReason: "finished",
+        lastActivityAt: "2026-11-29T06:00:00.000Z",
+        pendingPermissions: [],
+        metadata: {},
+      },
+      {
+        id: "ag_snoozed",
+        workspaceId: "ws_snoozed",
+        provider: "claude",
+        status: "idle",
+        title: "Snoozed Agent",
+        cwd: tempRoot,
+        requiresAttention: true,
+        attentionReason: "finished",
+        lastActivityAt: "2026-11-29T06:00:00.000Z",
+        pendingPermissions: [],
+        metadata: {},
+      },
+    ];
+
+    const fakePaseo = {
+      workspaces: { list: async () => ({ entries: workspaces }) },
+      agents: {
+        list: async () => ({ entries: agents.map((agent) => ({ agent })) }),
+        ref: (id: string) => ({
+          id,
+          current: () => agents.find((a) => a.id === id) ?? null,
+          refresh: async () => ({ agent: agents.find((a) => a.id === id) ?? null }),
+        }),
+      },
+    };
+
+    const monitor = new TriageMonitor({
+      usageLedger: ledger,
+      cacheWarmth,
+      getPolicies: () => ({
+        enforceWorktreeOnCreate: true,
+        blockUnclaimedGitCommitPush: true,
+        allowSharedLocalCheckoutCommit: false,
+        retentionDays: 90,
+      }),
+      getRosterMembers: () => roster,
+      now: () => fakeNowMs,
+    });
+
+    // 1. Alice's previously-read agent must resurface as unread high-priority handoff
+    const aliceSnap = await monitor.getSnapshot(
+      { memberId: "alice", includeIdle: false },
+      fakePaseo as never,
+      "srv_local",
+    );
+    const readPromoted = aliceSnap.items.find((i) => i.agentId === "ag_read");
+    expect(readPromoted).toBeDefined();
+    expect(readPromoted?.stage).toBe("handoff");
+    expect(readPromoted?.priority).toBe(25);
+    expect(readPromoted?.isRead).toBe(false);
+    expect(readPromoted?.isSnoozed).toBe(false);
+    expect(readPromoted?.snoozeUntil).toBeNull();
+
+    // 2. Bob's previously-snoozed agent must break old snooze and resurface as unread handoff
+    const bobSnap = await monitor.getSnapshot(
+      { memberId: "bob", includeIdle: false },
+      fakePaseo as never,
+      "srv_local",
+    );
+    const snoozedPromoted = bobSnap.items.find((i) => i.agentId === "ag_snoozed");
+    expect(snoozedPromoted).toBeDefined();
+    expect(snoozedPromoted?.stage).toBe("handoff");
+    expect(snoozedPromoted?.priority).toBe(25);
+    expect(snoozedPromoted?.isRead).toBe(false);
+    expect(snoozedPromoted?.isSnoozed).toBe(false);
+    expect(snoozedPromoted?.snoozeUntil).toBeNull();
+
+    // 3. Snoozing AFTER the new handoff suppresses it until snooze expires
+    fakeNowMs = Date.parse("2026-11-29T07:15:00.000Z");
+    await monitor.markRead(
+      {
+        memberId: "bob",
+        agentId: "ag_snoozed",
+        workspaceId: "ws_snoozed",
+        action: "snooze_1h",
+        completionAt: "2026-11-29T07:00:00.000Z",
+      },
+      fakePaseo as never,
+    );
+    const bobAfterSnooze = await monitor.getSnapshot(
+      { memberId: "bob", includeIdle: false },
+      fakePaseo as never,
+      "srv_local",
+    );
+    expect(bobAfterSnooze.items.some((i) => i.agentId === "ag_snoozed")).toBe(false);
 
     monitor.dispose();
     ledger.close();

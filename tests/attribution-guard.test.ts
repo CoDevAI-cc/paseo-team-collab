@@ -13,6 +13,7 @@ import {
   DEFAULT_TEAM_COLLAB_SETTINGS,
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_OWNER_META_KEY,
+  TEAM_COLLAB_PENDING_TEAM_META_KEY,
   type TeamCollabPolicies,
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
@@ -39,10 +40,14 @@ interface FakeAgentState {
   id: string;
   workspaceId: string | null;
   cwd: string;
+  title?: string | null;
   status?: "idle" | "running" | "closed";
+  activeTurn?: { id: string } | null;
   labels?: Record<string, string>;
   metadata: Record<string, unknown>;
   reloadCount?: number;
+  stopCount?: number;
+  onStop?: () => Promise<void> | void;
   permissionResponses: Array<{
     requestId: string;
     response: { behavior: "allow" | "deny"; message?: string };
@@ -135,7 +140,9 @@ function createFakeHookContext(
             id: ag.id,
             workspaceId: ag.workspaceId ?? undefined,
             cwd: ag.cwd,
+            title: ag.title ?? null,
             status: ag.status ?? "idle",
+            activeTurn: ag.activeTurn ?? null,
             labels: ag.labels ?? {},
             metadata: ag.metadata,
           },
@@ -151,7 +158,9 @@ function createFakeHookContext(
             id: ag.id,
             workspaceId: ag.workspaceId ?? undefined,
             cwd: ag.cwd,
+            title: ag.title ?? null,
             status: ag.status ?? "idle",
+            activeTurn: ag.activeTurn ?? null,
             labels: ag.labels ?? {},
             metadata: ag.metadata,
           };
@@ -162,6 +171,17 @@ function createFakeHookContext(
           refresh: async () => {
             const snap = getAg();
             return snap ? { agent: snap, project: null } : null;
+          },
+          stop: async () => {
+            const ag = agents.get(id);
+            if (!ag) return;
+            ag.stopCount = (ag.stopCount ?? 0) + 1;
+            if (ag.onStop) {
+              await ag.onStop();
+            } else {
+              ag.status = "idle";
+              ag.activeTurn = null;
+            }
           },
           reload: async () => {
             const ag = agents.get(id);
@@ -1055,5 +1075,309 @@ describe("AttributionGuard & command classifier", () => {
       commitPushBlocked: true,
       blockReason: "unclaimed_workspace",
     });
+  });
+
+  it("clears personal credentials & blocks commits when handing off to @team:<slug>, then injects member credentials on claim", async () => {
+    store.upsertMember(
+      { id: "alice", name: "Alice Chen", email: "alice@corp.local", teams: ["be"], enabled: true },
+      { giteaToken: "alice_tok_1234", giteaUrl: "https://git.corp.local" },
+    );
+    store.upsertMember(
+      { id: "carol", name: "Carol Wu", email: "carol@corp.local", teams: ["qa"], enabled: true },
+      { giteaToken: "carol_tok_5678", giteaUrl: "https://git.corp.local" },
+    );
+
+    const guard = new AttributionGuard({
+      secretStore: store,
+      gitConfigurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+    });
+
+    const workspaces = new Map<string, FakeWorkspaceState>([
+      [
+        "ws_pool",
+        {
+          id: "ws_pool",
+          cwd: worktreeDir,
+          labels: ["WT", "priority:high"],
+          metadata: {},
+        },
+      ],
+    ]);
+    const agents = new Map<string, FakeAgentState>([
+      [
+        "ag_idle",
+        {
+          id: "ag_idle",
+          workspaceId: "ws_pool",
+          cwd: worktreeDir,
+          status: "idle",
+          metadata: {},
+          permissionResponses: [],
+        },
+      ],
+    ]);
+    const ctx = createFakeHookContext(workspaces, agents);
+
+    // 1. Alice initially owns the worktree
+    await guard.assignWorkspaceOwner({ workspaceId: "ws_pool", memberId: "alice" }, ctx.paseo);
+    expect(workspaces.get("ws_pool")!.labels).toEqual(["WT", "priority:high", "@alice"]);
+    expect(git(worktreeDir, ["config", "--worktree", "--get", "user.email"])).toBe(
+      "alice@corp.local",
+    );
+
+    // 2. Alice hands off to @team:qa pending pool
+    const handoffRes = await guard.handoffWorkspace(
+      {
+        workspaceId: "ws_pool",
+        targetKind: "team",
+        targetTeamId: "qa",
+        status: "handed_off",
+        handoffId: "hof_1",
+        fromOwnerId: "alice",
+        fromOwnerName: "Alice Chen",
+        fromTeamId: "be",
+      },
+      ctx.paseo,
+    );
+
+    expect(handoffRes.ok).toBe(true);
+    expect(handoffRes.owner).toBeNull();
+    expect(handoffRes.pendingTeam?.teamId).toBe("qa");
+    expect(handoffRes.pendingTeam?.handoffId).toBe("hof_1");
+    expect(workspaces.get("ws_pool")!.metadata[TEAM_COLLAB_OWNER_META_KEY]).toBeUndefined();
+    expect(workspaces.get("ws_pool")!.metadata[TEAM_COLLAB_PENDING_TEAM_META_KEY]).toMatchObject({
+      teamId: "qa",
+      handoffId: "hof_1",
+      status: "handed_off",
+    });
+    expect(workspaces.get("ws_pool")!.labels).toEqual(["WT", "priority:high", "@team:qa"]);
+
+    // Previous personal Git credentials MUST be cleared on worktree
+    expect(() => git(worktreeDir, ["config", "--worktree", "--get", "user.email"])).toThrow();
+    expect(agents.get("ag_idle")!.reloadCount).toBeGreaterThanOrEqual(2);
+
+    // While in pending team pool, git commit MUST be blocked by AttributionGuard
+    await guard.handleAgentPermissionBefore(
+      {
+        agent: {
+          id: "ag_idle",
+          workspaceId: "ws_pool",
+          cwd: worktreeDir,
+          provider: "claude",
+          title: null,
+          metadata: {},
+        } as PluginHookAgent,
+        request: {
+          id: "perm_commit_pool",
+          kind: "tool",
+          name: "Bash",
+          detail: { type: "shell", command: "git commit -m 'unauthorized'" },
+          input: { command: "git commit -m 'unauthorized'" },
+        } as never,
+      },
+      ctx,
+    );
+    expect(agents.get("ag_idle")!.permissionResponses).toHaveLength(1);
+    expect(agents.get("ag_idle")!.permissionResponses[0].response.behavior).toBe("deny");
+
+    // 3. Carol claims from @team:qa -> clears pendingTeam, sets @carol label, writes Carol Git identity
+    const claimRes = await guard.claimWorkspaceHandoff(
+      {
+        workspaceId: "ws_pool",
+        memberId: "carol",
+        expectedHandoffId: "hof_1",
+      },
+      ctx.paseo,
+    );
+    expect(claimRes.claimed).toBe(true);
+    expect(claimRes.owner?.id).toBe("carol");
+    expect(claimRes.pendingTeam).toBeNull();
+    expect(workspaces.get("ws_pool")!.metadata[TEAM_COLLAB_PENDING_TEAM_META_KEY]).toBeUndefined();
+    expect(workspaces.get("ws_pool")!.labels).toEqual(["WT", "priority:high", "@carol"]);
+    expect(git(worktreeDir, ["config", "--worktree", "--get", "user.email"])).toBe(
+      "carol@corp.local",
+    );
+  });
+
+  it("blocks handoff when agents are running unless interruptRunning=true, and aborts on interrupt timeout", async () => {
+    store.upsertMember(
+      { id: "alice", name: "Alice Chen", email: "alice@corp.local", teams: ["be"], enabled: true },
+      {},
+    );
+    store.upsertMember(
+      { id: "bob", name: "Bob Li", email: "bob@corp.local", teams: ["fe"], enabled: true },
+      {},
+    );
+
+    const guard = new AttributionGuard({
+      secretStore: store,
+      gitConfigurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+      interruptWaitTimeoutMs: 150,
+      interruptPollIntervalMs: 15,
+    });
+
+    const workspaces = new Map<string, FakeWorkspaceState>([
+      [
+        "ws_run",
+        {
+          id: "ws_run",
+          cwd: worktreeDir,
+          metadata: {
+            [TEAM_COLLAB_OWNER_META_KEY]: {
+              id: "alice",
+              name: "Alice Chen",
+              email: "alice@corp.local",
+              kind: "member",
+              assignedAt: "2026-11-29T00:00:00.000Z",
+            },
+          },
+        },
+      ],
+    ]);
+    const agents = new Map<string, FakeAgentState>([
+      [
+        "ag_busy",
+        {
+          id: "ag_busy",
+          workspaceId: "ws_run",
+          cwd: worktreeDir,
+          title: "Refactor API",
+          status: "running",
+          activeTurn: { id: "turn_1" },
+          metadata: {},
+          permissionResponses: [],
+        },
+      ],
+    ]);
+    const ctx = createFakeHookContext(workspaces, agents);
+
+    // 1. Without interruptRunning -> blockedByRunningAgents, owner unchanged
+    const blocked = await guard.handoffWorkspace(
+      {
+        workspaceId: "ws_run",
+        targetKind: "member",
+        targetMemberId: "bob",
+        status: "handed_off",
+        handoffId: "hof_run_1",
+      },
+      ctx.paseo,
+    );
+    expect(blocked.ok).toBe(false);
+    expect(blocked.blockedByRunningAgents).toEqual([{ agentId: "ag_busy", title: "Refactor API" }]);
+    expect(
+      (workspaces.get("ws_run")!.metadata[TEAM_COLLAB_OWNER_META_KEY] as WorkspaceOwnerMetadata).id,
+    ).toBe("alice");
+
+    // 2. With interruptRunning=true and agent refusing to stop -> throws timeout error without mutating owner
+    agents.get("ag_busy")!.onStop = () => {
+      // Simulate hung session that stays running
+    };
+    await expect(
+      guard.handoffWorkspace(
+        {
+          workspaceId: "ws_run",
+          targetKind: "member",
+          targetMemberId: "bob",
+          status: "handed_off",
+          handoffId: "hof_run_2",
+          interruptRunning: true,
+        },
+        ctx.paseo,
+      ),
+    ).rejects.toThrow(/timed out/i);
+    expect(
+      (workspaces.get("ws_run")!.metadata[TEAM_COLLAB_OWNER_META_KEY] as WorkspaceOwnerMetadata).id,
+    ).toBe("alice");
+
+    // 3. With interruptRunning=true and agent transitioning to idle -> succeeds
+    agents.get("ag_busy")!.onStop = () => {
+      setTimeout(() => {
+        const ag = agents.get("ag_busy");
+        if (ag) {
+          ag.status = "idle";
+          ag.activeTurn = null;
+        }
+      }, 20);
+    };
+    const succeeded = await guard.handoffWorkspace(
+      {
+        workspaceId: "ws_run",
+        targetKind: "member",
+        targetMemberId: "bob",
+        status: "handed_off",
+        handoffId: "hof_run_3",
+        interruptRunning: true,
+      },
+      ctx.paseo,
+    );
+    expect(succeeded.ok).toBe(true);
+    expect(succeeded.owner?.id).toBe("bob");
+    expect(agents.get("ag_busy")!.stopCount).toBeGreaterThanOrEqual(2);
+  });
+
+  it("serializes concurrent claims per workspace via runWorkspaceMutation and returns already_claimed conflict to the losing caller", async () => {
+    store.upsertMember(
+      { id: "bob", name: "Bob Li", email: "bob@corp.local", teams: ["fe"], enabled: true },
+      {},
+    );
+    store.upsertMember(
+      { id: "dave", name: "Dave Lin", email: "dave@corp.local", teams: ["fe"], enabled: true },
+      {},
+    );
+
+    const guard = new AttributionGuard({
+      secretStore: store,
+      gitConfigurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+    });
+
+    const workspaces = new Map<string, FakeWorkspaceState>([
+      [
+        "ws_race",
+        {
+          id: "ws_race",
+          cwd: worktreeDir,
+          labels: ["@team:fe"],
+          metadata: {
+            [TEAM_COLLAB_PENDING_TEAM_META_KEY]: {
+              teamId: "fe",
+              handoffId: "hof_race_1",
+              status: "handed_off",
+              fromOwnerId: "alice",
+              fromOwnerName: "Alice",
+              fromTeamId: "be",
+              assignedAt: "2026-11-29T00:00:00.000Z",
+            },
+          },
+        },
+      ],
+    ]);
+    const ctx = createFakeHookContext(workspaces, new Map());
+
+    const [first, second] = await Promise.all([
+      guard.claimWorkspaceHandoff(
+        { workspaceId: "ws_race", memberId: "bob", expectedHandoffId: "hof_race_1" },
+        ctx.paseo,
+      ),
+      guard.claimWorkspaceHandoff(
+        { workspaceId: "ws_race", memberId: "dave", expectedHandoffId: "hof_race_1" },
+        ctx.paseo,
+      ),
+    ]);
+
+    expect(first.claimed).toBe(true);
+    expect(first.owner?.id).toBe("bob");
+    expect(second.claimed).toBe(false);
+    expect(second.conflict?.reason).toBe("already_claimed");
+    expect(second.conflict?.currentOwner?.id).toBe("bob");
+    expect(
+      (workspaces.get("ws_race")!.metadata[TEAM_COLLAB_OWNER_META_KEY] as WorkspaceOwnerMetadata)
+        .id,
+    ).toBe("bob");
   });
 });

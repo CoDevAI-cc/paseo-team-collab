@@ -156,7 +156,9 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
       "index.client.tsx",
       "client/batch-archive-bar.tsx",
       "client/federated-observability.ts",
+      "client/flow-board-view.tsx",
       "client/handoff-card.tsx",
+      "client/handoff-panel.tsx",
       "client/host-registry.ts",
       "client/in-place-actions.tsx",
       "client/owner-popover.tsx",
@@ -214,6 +216,14 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
       "utf8",
     );
     const prLinksSource = readFileSync(path.join(pluginRoot, "client/pr-links-screen.tsx"), "utf8");
+    const handoffPanelSource = readFileSync(
+      path.join(pluginRoot, "client/handoff-panel.tsx"),
+      "utf8",
+    );
+    const flowBoardSource = readFileSync(
+      path.join(pluginRoot, "client/flow-board-view.tsx"),
+      "utf8",
+    );
 
     expect(rowSource).toContain("onPointerEnter={handlePointerEnter}");
     expect(rowSource).toContain("onPointerLeave={handlePointerLeave}");
@@ -222,6 +232,8 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     expect(findMaxNestedPressableDepth(filterSheetSource)).toBeLessThanOrEqual(1);
     expect(findMaxNestedPressableDepth(batchBarSource)).toBeLessThanOrEqual(1);
     expect(findMaxNestedPressableDepth(prLinksSource)).toBeLessThanOrEqual(1);
+    expect(findMaxNestedPressableDepth(handoffPanelSource)).toBeLessThanOrEqual(1);
+    expect(findMaxNestedPressableDepth(flowBoardSource)).toBeLessThanOrEqual(1);
 
     // Ensure sidebar-view.tsx never reintroduces RNScrollView or flexWrap: "wrap"
     expect(viewSource).not.toContain("RNScrollView");

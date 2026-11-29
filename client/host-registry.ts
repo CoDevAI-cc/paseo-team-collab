@@ -3,6 +3,16 @@ import type {
   ClientNotificationFilter,
   ClientNotificationFilterResponse,
   SavedSidebarView,
+  TeamCollabHandoffAnnotateInput,
+  TeamCollabHandoffAnnotateOutput,
+  TeamCollabHandoffClaimInput,
+  TeamCollabHandoffClaimOutput,
+  TeamCollabHandoffCreateInput,
+  TeamCollabHandoffCreateOutput,
+  TeamCollabHandoffDetailInput,
+  TeamCollabHandoffDetailOutput,
+  TeamCollabHandoffResolveAnnotationInput,
+  TeamCollabHandoffResolveAnnotationOutput,
   TeamCollabSidebarSnapshotOutput,
   TeamCollabTriageMarkReadInput,
   TeamCollabTriageMarkReadOutput,
@@ -13,6 +23,7 @@ import type {
   TeamCollabUsageQueryInput,
   TeamCollabUsageQueryOutput,
   TeamCollabWorkspaceAssignOutput,
+  WorkspaceHandoffBrief,
 } from "../shared/contracts.js";
 import { readLocalHostIds } from "./web.js";
 
@@ -37,6 +48,16 @@ export interface TeamCollabHostEntry {
   setNotificationFilter?(
     filter: ClientNotificationFilter,
   ): Promise<ClientNotificationFilterResponse>;
+  createHandoff?(input: TeamCollabHandoffCreateInput): Promise<TeamCollabHandoffCreateOutput>;
+  claimHandoff?(input: TeamCollabHandoffClaimInput): Promise<TeamCollabHandoffClaimOutput>;
+  fetchHandoffDetail?(input: TeamCollabHandoffDetailInput): Promise<TeamCollabHandoffDetailOutput>;
+  addHandoffAnnotation?(
+    input: TeamCollabHandoffAnnotateInput,
+  ): Promise<TeamCollabHandoffAnnotateOutput>;
+  resolveHandoffAnnotation?(
+    input: TeamCollabHandoffResolveAnnotationInput,
+  ): Promise<TeamCollabHandoffResolveAnnotationOutput>;
+  openHandoffPanel?(workspaceId: string): void;
   openUsageScreen(params?: Record<string, string>): void;
   openSettingsScreen(): void;
   latestSnapshot: TeamCollabSidebarSnapshotOutput | null;
@@ -63,6 +84,16 @@ export interface RegisterTeamCollabHostInput {
   setNotificationFilter?(
     filter: ClientNotificationFilter,
   ): Promise<ClientNotificationFilterResponse>;
+  createHandoff?(input: TeamCollabHandoffCreateInput): Promise<TeamCollabHandoffCreateOutput>;
+  claimHandoff?(input: TeamCollabHandoffClaimInput): Promise<TeamCollabHandoffClaimOutput>;
+  fetchHandoffDetail?(input: TeamCollabHandoffDetailInput): Promise<TeamCollabHandoffDetailOutput>;
+  addHandoffAnnotation?(
+    input: TeamCollabHandoffAnnotateInput,
+  ): Promise<TeamCollabHandoffAnnotateOutput>;
+  resolveHandoffAnnotation?(
+    input: TeamCollabHandoffResolveAnnotationInput,
+  ): Promise<TeamCollabHandoffResolveAnnotationOutput>;
+  openHandoffPanel?(workspaceId: string): void;
   openUsageScreen(params?: Record<string, string>): void;
   openSettingsScreen(): void;
   latestSnapshot?: TeamCollabSidebarSnapshotOutput | null;
@@ -176,6 +207,20 @@ function rebuildAndEmitHostSnapshot(state: GlobalRegistryV1State): void {
           : {}),
         ...(record.entry.setNotificationFilter
           ? { setNotificationFilter: record.entry.setNotificationFilter }
+          : {}),
+        ...(record.entry.createHandoff ? { createHandoff: record.entry.createHandoff } : {}),
+        ...(record.entry.claimHandoff ? { claimHandoff: record.entry.claimHandoff } : {}),
+        ...(record.entry.fetchHandoffDetail
+          ? { fetchHandoffDetail: record.entry.fetchHandoffDetail }
+          : {}),
+        ...(record.entry.addHandoffAnnotation
+          ? { addHandoffAnnotation: record.entry.addHandoffAnnotation }
+          : {}),
+        ...(record.entry.resolveHandoffAnnotation
+          ? { resolveHandoffAnnotation: record.entry.resolveHandoffAnnotation }
+          : {}),
+        ...(record.entry.openHandoffPanel
+          ? { openHandoffPanel: record.entry.openHandoffPanel }
           : {}),
         openUsageScreen: record.entry.openUsageScreen,
         openSettingsScreen: record.entry.openSettingsScreen,
@@ -299,6 +344,26 @@ export function registerTeamCollabHost(
     ...(input.exportUsageLedger
       ? { exportUsageLedger: (exportInput) => input.exportUsageLedger!(exportInput) }
       : {}),
+    ...(input.createHandoff
+      ? { createHandoff: (handoffInput) => input.createHandoff!(handoffInput) }
+      : {}),
+    ...(input.claimHandoff
+      ? { claimHandoff: (claimInput) => input.claimHandoff!(claimInput) }
+      : {}),
+    ...(input.fetchHandoffDetail
+      ? { fetchHandoffDetail: (detailInput) => input.fetchHandoffDetail!(detailInput) }
+      : {}),
+    ...(input.addHandoffAnnotation
+      ? { addHandoffAnnotation: (annotateInput) => input.addHandoffAnnotation!(annotateInput) }
+      : {}),
+    ...(input.resolveHandoffAnnotation
+      ? {
+          resolveHandoffAnnotation: (resolveInput) => input.resolveHandoffAnnotation!(resolveInput),
+        }
+      : {}),
+    ...(input.openHandoffPanel
+      ? { openHandoffPanel: (workspaceId) => input.openHandoffPanel!(workspaceId) }
+      : {}),
     openUsageScreen: (params) => input.openUsageScreen(params),
     openSettingsScreen: () => input.openSettingsScreen(),
     ...(input.setNotificationFilter
@@ -380,6 +445,200 @@ export async function refreshHostSnapshot(
     return null;
   }
   return entry.fetchSnapshot(workspaceIds);
+}
+
+const UNSUPPORTED_HANDOFF_RPC_PATTERNS: readonly RegExp[] = [
+  /unknown\s+(?:plugin\s+)?rpc/i,
+  /rpc\s+not\s+found/i,
+  /no\s+handler/i,
+  /not\s+registered/i,
+  /unhandled\s+(?:rpc|method)/i,
+  /method\s+not\s+found/i,
+  /unsupported\s+(?:rpc|method)/i,
+  /team_collab\.handoff\./i,
+];
+
+export function isHandoffRpcUnsupportedError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  if (!message) {
+    return false;
+  }
+  return UNSUPPORTED_HANDOFF_RPC_PATTERNS.some((re) => re.test(message));
+}
+
+export type HostHandoffCallResult<T> =
+  | { readonly supported: true; readonly data: T }
+  | {
+      readonly supported: false;
+      readonly readOnly: true;
+      readonly reason: string;
+      readonly fallbackBrief: WorkspaceHandoffBrief | null;
+    };
+
+function findFallbackHandoffBrief(
+  entry: TeamCollabHostEntry | null,
+  workspaceId: string,
+): WorkspaceHandoffBrief | null {
+  return entry?.latestSnapshot?.handoffs?.find((h) => h.workspaceId === workspaceId) ?? null;
+}
+
+export async function callHostHandoffDetail(
+  hostId: string,
+  input: TeamCollabHandoffDetailInput,
+): Promise<HostHandoffCallResult<TeamCollabHandoffDetailOutput>> {
+  const entry = getTeamCollabHostEntry(hostId);
+  const fallbackBrief = findFallbackHandoffBrief(entry, input.workspaceId);
+  if (!entry?.fetchHandoffDetail) {
+    return {
+      supported: false,
+      readOnly: true,
+      reason: `Host ${hostId} does not support handoff detail RPC`,
+      fallbackBrief,
+    };
+  }
+  try {
+    const data = await entry.fetchHandoffDetail(input);
+    return { supported: true, data };
+  } catch (error) {
+    if (isHandoffRpcUnsupportedError(error)) {
+      return {
+        supported: false,
+        readOnly: true,
+        reason: error instanceof Error ? error.message : String(error),
+        fallbackBrief,
+      };
+    }
+    throw error;
+  }
+}
+
+export async function callHostHandoffCreate(
+  hostId: string,
+  input: TeamCollabHandoffCreateInput,
+): Promise<HostHandoffCallResult<TeamCollabHandoffCreateOutput>> {
+  const entry = getTeamCollabHostEntry(hostId);
+  const fallbackBrief = findFallbackHandoffBrief(entry, input.workspaceId);
+  if (!entry?.createHandoff) {
+    return {
+      supported: false,
+      readOnly: true,
+      reason: `Host ${hostId} does not support handoff creation RPC`,
+      fallbackBrief,
+    };
+  }
+  try {
+    const data = await entry.createHandoff(input);
+    return { supported: true, data };
+  } catch (error) {
+    if (isHandoffRpcUnsupportedError(error)) {
+      return {
+        supported: false,
+        readOnly: true,
+        reason: error instanceof Error ? error.message : String(error),
+        fallbackBrief,
+      };
+    }
+    throw error;
+  }
+}
+
+export async function callHostHandoffClaim(
+  hostId: string,
+  input: TeamCollabHandoffClaimInput,
+): Promise<HostHandoffCallResult<TeamCollabHandoffClaimOutput>> {
+  const entry = getTeamCollabHostEntry(hostId);
+  const fallbackBrief = findFallbackHandoffBrief(entry, input.workspaceId);
+  if (!entry?.claimHandoff) {
+    return {
+      supported: false,
+      readOnly: true,
+      reason: `Host ${hostId} does not support handoff claim RPC`,
+      fallbackBrief,
+    };
+  }
+  try {
+    const data = await entry.claimHandoff(input);
+    return { supported: true, data };
+  } catch (error) {
+    if (isHandoffRpcUnsupportedError(error)) {
+      return {
+        supported: false,
+        readOnly: true,
+        reason: error instanceof Error ? error.message : String(error),
+        fallbackBrief,
+      };
+    }
+    throw error;
+  }
+}
+
+export async function callHostHandoffAnnotate(
+  hostId: string,
+  input: TeamCollabHandoffAnnotateInput,
+): Promise<HostHandoffCallResult<TeamCollabHandoffAnnotateOutput>> {
+  const entry = getTeamCollabHostEntry(hostId);
+  const fallbackBrief = findFallbackHandoffBrief(entry, input.workspaceId);
+  if (!entry?.addHandoffAnnotation) {
+    return {
+      supported: false,
+      readOnly: true,
+      reason: `Host ${hostId} does not support handoff annotation RPC`,
+      fallbackBrief,
+    };
+  }
+  try {
+    const data = await entry.addHandoffAnnotation(input);
+    return { supported: true, data };
+  } catch (error) {
+    if (isHandoffRpcUnsupportedError(error)) {
+      return {
+        supported: false,
+        readOnly: true,
+        reason: error instanceof Error ? error.message : String(error),
+        fallbackBrief,
+      };
+    }
+    throw error;
+  }
+}
+
+export async function callHostHandoffResolveAnnotation(
+  hostId: string,
+  input: TeamCollabHandoffResolveAnnotationInput,
+): Promise<HostHandoffCallResult<TeamCollabHandoffResolveAnnotationOutput>> {
+  const entry = getTeamCollabHostEntry(hostId);
+  const fallbackBrief = findFallbackHandoffBrief(entry, input.workspaceId);
+  if (!entry?.resolveHandoffAnnotation) {
+    return {
+      supported: false,
+      readOnly: true,
+      reason: `Host ${hostId} does not support handoff resolve annotation RPC`,
+      fallbackBrief,
+    };
+  }
+  try {
+    const data = await entry.resolveHandoffAnnotation(input);
+    return { supported: true, data };
+  } catch (error) {
+    if (isHandoffRpcUnsupportedError(error)) {
+      return {
+        supported: false,
+        readOnly: true,
+        reason: error instanceof Error ? error.message : String(error),
+        fallbackBrief,
+      };
+    }
+    throw error;
+  }
+}
+
+export function openHostHandoffPanel(hostId: string, workspaceId: string): boolean {
+  const entry = getTeamCollabHostEntry(hostId);
+  if (!entry?.openHandoffPanel) {
+    return false;
+  }
+  entry.openHandoffPanel(workspaceId);
+  return true;
 }
 
 function compareHostIdThenOrder(

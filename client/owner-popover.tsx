@@ -9,9 +9,12 @@ import {
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import {
   parseWorkspaceOwnerMetadata,
+  parseWorkspacePendingTeamMetadata,
   SYSTEM_BOT_DEFAULT_NAME,
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_OWNER_META_KEY,
+  TEAM_COLLAB_PENDING_TEAM_META_KEY,
+  teamCollabHandoffClaimRpc,
   teamCollabRosterStatusRpc,
   teamCollabSidebarSnapshotRpc,
   teamCollabSyncHostAccountsRpc,
@@ -23,8 +26,14 @@ import {
   type TeamCollabPolicies,
   type WorkspaceHandoffBrief,
 } from "../shared/contracts.js";
+import {
+  hashIdentityColor,
+  isDarkSurface,
+  resolveIdentityForeground,
+} from "../shared/identity-palette.js";
 import { HandoffBriefCard } from "./handoff-card.js";
-import { messages } from "./messages.js";
+import { isHandoffRpcUnsupportedError } from "./host-registry.js";
+import { formatHandoffConflictMessage, messages } from "./messages.js";
 import { ActionButton, monoFontFamily, StatusTag, type StatusTone } from "./ui-primitives.js";
 import { useDefaultMemberId } from "./web.js";
 import {
@@ -64,6 +73,7 @@ export type WorkspaceOwnerPopoverProps = PluginButtonContentProps & {
   workspaceId: string;
   onOpenSettings(): void;
   onOpenUsage(): void;
+  onOpenHandoff?: () => void;
 };
 
 export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
@@ -73,13 +83,16 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
   close,
   onOpenSettings,
   onOpenUsage,
+  onOpenHandoff,
 }: WorkspaceOwnerPopoverProps) {
   const { t } = useTranslation(messages);
   const toast = useToast();
+  const isDark = isDarkSurface(theme.colors.surface0);
   const queryRoster = useRpc(teamCollabRosterStatusRpc);
   const querySidebarSnap = useRpc(teamCollabSidebarSnapshotRpc);
   const syncHostAccounts = useRpc(teamCollabSyncHostAccountsRpc);
   const assignWorkspace = useRpc(teamCollabWorkspaceAssignRpc);
+  const claimHandoff = useRpc(teamCollabHandoffClaimRpc);
 
   const getHostSourceLabel = useCallback(
     (source: DiscoveredHostAccount["source"]): string => {
@@ -242,6 +255,10 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
       (ws as { metadata?: Record<string, unknown> | null }).metadata?.[
         TEAM_COLLAB_OWNER_META_KEY
       ] ?? null,
+    rawPendingTeam:
+      (ws as { metadata?: Record<string, unknown> | null }).metadata?.[
+        TEAM_COLLAB_PENDING_TEAM_META_KEY
+      ] ?? null,
   }));
 
   const [members, setMembers] = useState<RosterMemberStatus[]>([]);
@@ -280,6 +297,25 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
   const owner = useMemo(() => {
     return parseWorkspaceOwnerMetadata(workspaceSnap?.rawOwner) ?? liveRecord?.owner ?? null;
   }, [liveRecord?.owner, workspaceSnap?.rawOwner]);
+
+  const pendingTeam = useMemo(() => {
+    if (owner) {
+      return null;
+    }
+    return (
+      parseWorkspacePendingTeamMetadata(workspaceSnap?.rawPendingTeam) ??
+      liveRecord?.pendingTeam ??
+      null
+    );
+  }, [liveRecord?.pendingTeam, owner, workspaceSnap?.rawPendingTeam]);
+
+  const pendingTeamColor = useMemo(
+    () =>
+      pendingTeam
+        ? resolveIdentityForeground(hashIdentityColor(`team:${pendingTeam.teamId}`), isDark)
+        : null,
+    [isDark, pendingTeam],
+  );
 
   const isWorktree = useMemo(() => {
     if (workspaceSnap?.kind) {
@@ -328,6 +364,77 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
     [close, layout.platform],
   );
 
+  const handleClaimFromPendingPool = useCallback(
+    async (memberId: string) => {
+      if (assigningId !== null) return;
+      setAssigningId(memberId);
+      try {
+        try {
+          const res = await claimHandoff({
+            workspaceId,
+            memberId,
+            expectedHandoffId: pendingTeam ? pendingTeam.handoffId : null,
+          });
+          if (res.conflict) {
+            toast.show(formatHandoffConflictMessage(res.conflict, t), {
+              variant: "warning",
+            });
+            return;
+          }
+          setLiveWorkspaceOwner(workspaceId, res.owner, {
+            isWorktree: res.isWorktree,
+            pendingTeam: res.pendingTeam,
+          });
+          if (!defaultMemberId && memberId !== SYSTEM_BOT_MEMBER_ID) {
+            setDefaultMemberId(memberId);
+          }
+          toast.show(t("popover.toastClaimed", { id: res.owner?.id ?? memberId }), {
+            variant: "success",
+          });
+          close();
+          return;
+        } catch (err) {
+          if (!isHandoffRpcUnsupportedError(err)) {
+            throw err;
+          }
+        }
+
+        const fallbackRes = await assignWorkspace({
+          workspaceId,
+          memberId,
+        });
+        setLiveWorkspaceOwner(workspaceId, fallbackRes.owner, {
+          isWorktree: fallbackRes.isWorktree,
+          pendingTeam: null,
+        });
+        if (!defaultMemberId && memberId !== SYSTEM_BOT_MEMBER_ID) {
+          setDefaultMemberId(memberId);
+        }
+        toast.show(t("popover.toastClaimed", { id: fallbackRes.owner?.id ?? memberId }), {
+          variant: "success",
+        });
+        close();
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        toast.error(t("popover.toastAssignFailed", { error: msg }));
+      } finally {
+        setAssigningId(null);
+      }
+    },
+    [
+      assignWorkspace,
+      assigningId,
+      claimHandoff,
+      close,
+      defaultMemberId,
+      pendingTeam,
+      setDefaultMemberId,
+      t,
+      toast,
+      workspaceId,
+    ],
+  );
+
   const handleAssign = useCallback(
     async (memberId: string | null, rememberAsDefault = false) => {
       if (assigningId !== null) return;
@@ -340,6 +447,7 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
         });
         setLiveWorkspaceOwner(workspaceId, res.owner, {
           isWorktree: res.isWorktree,
+          pendingTeam: null,
         });
         if (
           memberId &&
@@ -396,6 +504,7 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
         });
         setLiveWorkspaceOwner(workspaceId, assignRes.owner, {
           isWorktree: assignRes.isWorktree,
+          pendingTeam: null,
         });
         if (!defaultMemberId && targetMemberId !== SYSTEM_BOT_MEMBER_ID) {
           setDefaultMemberId(targetMemberId);
@@ -609,8 +718,19 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
               </View>
             ) : null}
 
-            {owner.kind === "member" && defaultMemberId !== owner.id ? (
-              <View style={styles.inlineActionRow}>
+            <View style={styles.inlineActionRow}>
+              {onOpenHandoff ? (
+                <ActionButton
+                  label={t("popover.startHandoffAction")}
+                  icon="ArrowRightLeft"
+                  variant="secondary"
+                  compactSize
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => runAfterClose(onOpenHandoff)}
+                />
+              ) : null}
+              {owner.kind === "member" && defaultMemberId !== owner.id ? (
                 <ActionButton
                   label={t("popover.setDeviceDefault")}
                   icon="Check"
@@ -620,31 +740,105 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
                   compactLayout={layout.compact}
                   onPress={() => setDefaultMemberId(owner.id)}
                 />
+              ) : null}
+              <ActionButton
+                label={t("popover.clearOwnerAction")}
+                variant="ghost"
+                compactSize
+                disabled={assigningId !== null}
+                theme={theme}
+                compactLayout={layout.compact}
+                onPress={() => void handleAssign(null)}
+              />
+            </View>
+          </View>
+        ) : null}
+        {!owner && pendingTeam && pendingTeamColor ? (
+          <View style={styles.unclaimedBlock}>
+            <View style={styles.unclaimedTitleRow}>
+              <Icon name="Users" size={16} color={pendingTeamColor} />
+              <Text
+                style={[styles.unclaimedHeading, { color: pendingTeamColor, fontFamily: mono }]}
+              >
+                {t("popover.pendingTeamHeading", { team: pendingTeam.teamId })}
+              </Text>
+            </View>
+            <Text style={[styles.unclaimedNote, { color: theme.colors.foregroundMuted }]}>
+              {pendingTeam.status === "changes_requested"
+                ? t("popover.pendingTeamChangesNote", { team: pendingTeam.teamId })
+                : t("popover.pendingTeamNote")}
+            </Text>
+
+            <View style={styles.tagRow}>
+              <StatusTag
+                label={
+                  pendingTeam.status === "changes_requested"
+                    ? t("handoff.statusChangesRequested")
+                    : t("handoff.statusHandedOff")
+                }
+                tone={pendingTeam.status === "changes_requested" ? "danger" : "warning"}
+                platform={layout.platform}
+                theme={theme}
+              />
+              {(handoffBrief?.openActionRequiredCount ?? 0) > 0 ? (
+                <StatusTag
+                  icon="CircleAlert"
+                  label={t("popover.actionRequiredTag", {
+                    count: handoffBrief?.openActionRequiredCount ?? 0,
+                  })}
+                  tone="danger"
+                  platform={layout.platform}
+                  theme={theme}
+                />
+              ) : null}
+              {(handoffBrief?.openAnnotationCount ?? 0) > 0 ? (
+                <StatusTag
+                  icon="MessageSquare"
+                  label={t("popover.openAnnotationsTag", {
+                    count: handoffBrief?.openAnnotationCount ?? 0,
+                  })}
+                  tone="warning"
+                  platform={layout.platform}
+                  theme={theme}
+                />
+              ) : null}
+            </View>
+
+            <View style={styles.inlineActionRow}>
+              {defaultMember ? (
                 <ActionButton
-                  label={t("popover.clearOwnerAction")}
-                  variant="ghost"
+                  label={
+                    assigningId === defaultMember.id
+                      ? t("popover.claimingAction")
+                      : t("popover.claimFromPoolAction", {
+                          name: defaultMember.name,
+                          id: defaultMember.id,
+                        })
+                  }
+                  icon="UserCheck"
+                  variant="primary"
                   compactSize
                   disabled={assigningId !== null}
                   theme={theme}
                   compactLayout={layout.compact}
-                  onPress={() => void handleAssign(null)}
+                  onPress={() => void handleClaimFromPendingPool(defaultMember.id)}
                 />
-              </View>
-            ) : (
-              <View style={styles.inlineActionRow}>
+              ) : null}
+              {onOpenHandoff ? (
                 <ActionButton
-                  label={t("popover.clearOwnerAction")}
+                  label={t("popover.openHandoffPanelAction")}
+                  icon="ArrowRightLeft"
                   variant="outline"
                   compactSize
-                  disabled={assigningId !== null}
                   theme={theme}
                   compactLayout={layout.compact}
-                  onPress={() => void handleAssign(null)}
+                  onPress={() => runAfterClose(onOpenHandoff)}
                 />
-              </View>
-            )}
+              ) : null}
+            </View>
           </View>
-        ) : (
+        ) : null}
+        {!owner && !(pendingTeam && pendingTeamColor) ? (
           <View style={styles.unclaimedBlock}>
             <View style={styles.unclaimedTitleRow}>
               <Icon name="AlertTriangle" size={16} color={theme.colors.statusWarning} />
@@ -658,31 +852,51 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
                 : t("popover.unclaimedCalmNote")}
             </Text>
 
-            {defaultMember ? (
-              <ActionButton
-                label={
-                  assigningId === defaultMember.id
-                    ? t("popover.claimingAction")
-                    : t("popover.quickClaimAction", {
-                        name: defaultMember.name,
-                        id: defaultMember.id,
-                      })
-                }
-                icon="UserCheck"
-                variant="primary"
-                disabled={assigningId !== null}
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={() => void handleAssign(defaultMember.id, true)}
-              />
-            ) : null}
+            <View style={styles.inlineActionRow}>
+              {defaultMember ? (
+                <ActionButton
+                  label={
+                    assigningId === defaultMember.id
+                      ? t("popover.claimingAction")
+                      : t("popover.quickClaimAction", {
+                          name: defaultMember.name,
+                          id: defaultMember.id,
+                        })
+                  }
+                  icon="UserCheck"
+                  variant="primary"
+                  compactSize
+                  disabled={assigningId !== null}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => void handleAssign(defaultMember.id, true)}
+                />
+              ) : null}
+              {onOpenHandoff ? (
+                <ActionButton
+                  label={t("popover.openHandoffPanelAction")}
+                  icon="ArrowRightLeft"
+                  variant="outline"
+                  compactSize
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => runAfterClose(onOpenHandoff)}
+                />
+              ) : null}
+            </View>
           </View>
-        )}
+        ) : null}
       </View>
 
       {/* Latest Workspace Handoff Brief (when available) */}
       {handoffBrief ? (
-        <HandoffBriefCard brief={handoffBrief} compact theme={theme} layout={layout} />
+        <HandoffBriefCard
+          brief={handoffBrief}
+          compact
+          theme={theme}
+          layout={layout}
+          onOpenHandoff={onOpenHandoff ? () => runAfterClose(onOpenHandoff) : undefined}
+        />
       ) : null}
 
       {/* Member & Discovered Host Picker (host popover surface already provides outer scroll container) */}

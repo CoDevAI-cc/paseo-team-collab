@@ -18,6 +18,7 @@ import {
 import { copyText, Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { verifyWorkspaceArchiveResult } from "../shared/batch-archive.js";
 import {
+  formatTeamWorkspaceLabel,
   MAX_WORKSPACE_NOTE_CODE_POINTS,
   SYSTEM_BOT_DEFAULT_EMAIL,
   SYSTEM_BOT_MEMBER_ID,
@@ -33,6 +34,7 @@ import {
   resolveEffectiveRowFields,
 } from "../shared/faceted-filters.js";
 import {
+  hashIdentityColor,
   IDENTITY_COLOR_NAMES,
   isDarkSurface,
   resolveHostIdentityColor,
@@ -45,15 +47,18 @@ import {
 } from "../shared/identity-palette.js";
 import {
   requiresTeammateRunningConfirmation,
+  resolveWorkspaceHandoffSignal,
   resolveWorkspaceRunningState,
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
 import { formatHandoffBriefText } from "./handoff-card.js";
-import { messages } from "./messages.js";
+import { callHostHandoffClaim, refreshHostSnapshot } from "./host-registry.js";
+import { formatHandoffConflictMessage, messages } from "./messages.js";
 import {
   assignCrossHostWorkspace,
   saveCrossHostWorkspaceAppearance,
   saveCrossHostWorkspaceNote,
+  setOptimisticCrossHostOwner,
 } from "./remote-workspaces.js";
 import {
   computeCacheWarmthDisplay,
@@ -152,6 +157,7 @@ export interface SidebarWorkspaceRowProps {
   menuRowRef?: (node: unknown) => void;
   onToggleMenu(key: string, open: boolean): void;
   onOpenWorkspace(item: SidebarWorkspaceItem): void;
+  onOpenHandoff?(item: SidebarWorkspaceItem): void;
   onOpenSettings(): void;
 }
 
@@ -217,6 +223,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   menuRowRef,
   onToggleMenu,
   onOpenWorkspace,
+  onOpenHandoff,
   onOpenSettings,
 }: SidebarWorkspaceRowProps) {
   const { t } = useTranslation(messages);
@@ -538,11 +545,70 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       return;
     }
     if (canDirectClaimAsActing && actingMemberId) {
+      if (item.pendingTeam) {
+        setAssigningBusy(true);
+        void callHostHandoffClaim(item.hostId, {
+          workspaceId: item.workspaceId,
+          memberId: actingMemberId,
+          expectedHandoffId: item.pendingTeam.handoffId,
+        })
+          .then((result) => {
+            if (!result.supported) {
+              return assignCrossHostWorkspace(item.hostId, item.workspaceId, actingMemberId).then(
+                (res) => {
+                  if (res.owner) {
+                    toast.show(t("sidebarRow.toastAssigned", { id: res.owner.id }), {
+                      variant: "success",
+                    });
+                  }
+                },
+              );
+            }
+            if (result.data.conflict) {
+              toast.show(formatHandoffConflictMessage(result.data.conflict, t), {
+                variant: "warning",
+              });
+              void refreshHostSnapshot(item.hostId, [item.workspaceId]).catch(() => {});
+              return;
+            }
+            setOptimisticCrossHostOwner(
+              item.hostId,
+              item.workspaceId,
+              result.data.owner,
+              result.data.isWorktree,
+              result.data.pendingTeam,
+            );
+            void refreshHostSnapshot(item.hostId, [item.workspaceId]).catch(() => {});
+            toast.show(
+              t("sidebarRow.toastAssigned", { id: result.data.owner?.id ?? actingMemberId }),
+              { variant: "success" },
+            );
+          })
+          .catch((error: unknown) => {
+            const msg = error instanceof Error ? error.message : String(error);
+            toast.error(t("sidebarRow.toastAssignFailed", { error: msg }));
+          })
+          .finally(() => {
+            setAssigningBusy(false);
+          });
+        return;
+      }
       void executeAssign(actingMemberId);
       return;
     }
     openMenuWithPlacement("assign", false);
-  }, [actingMemberId, assigningBusy, canDirectClaimAsActing, executeAssign, openMenuWithPlacement]);
+  }, [
+    actingMemberId,
+    assigningBusy,
+    canDirectClaimAsActing,
+    executeAssign,
+    item.hostId,
+    item.pendingTeam,
+    item.workspaceId,
+    openMenuWithPlacement,
+    t,
+    toast,
+  ]);
 
   const handleRequestArchive = useCallback(() => {
     closeRowMenu();
@@ -720,6 +786,17 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   }, [closeRowMenu, item.branch, t, toast]);
 
   const handoffBrief = item.triage?.handoff ?? null;
+  const handoffSignal = useMemo(() => resolveWorkspaceHandoffSignal(item), [item]);
+  const pendingTeamColor = useMemo(
+    () =>
+      handoffSignal.pendingTeamId
+        ? resolveIdentityForeground(
+            hashIdentityColor(`team:${handoffSignal.pendingTeamId}`),
+            isDark,
+          )
+        : null,
+    [handoffSignal.pendingTeamId, isDark],
+  );
   const topUrgencyBadge = item.triage?.topUrgencyBadge ?? null;
   const urgencyHasError =
     topUrgencyBadge?.kind === "stop_error" || topUrgencyBadge?.kind === "live_issue";
@@ -781,6 +858,16 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
           : item.owner.email,
         valueColor: ownerIdentityColor,
       });
+    } else if (item.teamCollabEnabledOnHost && handoffSignal.pendingTeamId && pendingTeamColor) {
+      rows.push({
+        label: t("sidebarRow.detailPendingTeamLabel"),
+        value: t("sidebarRow.detailPendingTeamValue", { team: handoffSignal.pendingTeamId }),
+        subvalue: handoffSignal.hasChangesRequested
+          ? t("sidebarRow.handoffChangesBadge")
+          : t("handoff.statusHandedOff"),
+        valueColor: pendingTeamColor,
+        mono: true,
+      });
     } else if (item.teamCollabEnabledOnHost) {
       rows.push({
         label: t("sidebarRow.detailOwnerLabel"),
@@ -792,6 +879,20 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
         label: t("sidebarRow.detailOwnerLabel"),
         value: t("sidebarRow.detailOwnerExternal"),
         valueColor: theme.colors.foregroundMuted,
+      });
+    }
+
+    if (handoffSignal.openAnnotationCount > 0) {
+      rows.push({
+        label: t("sidebarRow.detailAnnotationsLabel"),
+        value: t("sidebarRow.detailAnnotationsValue", {
+          total: handoffSignal.openAnnotationCount,
+          actionRequired: handoffSignal.openActionRequiredCount,
+        }),
+        valueColor:
+          handoffSignal.openActionRequiredCount > 0
+            ? theme.colors.statusDanger
+            : theme.colors.statusWarning,
       });
     }
 
@@ -1067,12 +1168,14 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     return rows;
   }, [
     handoffBrief,
+    handoffSignal,
     hostIdentityColor,
     isDelegatedRunning,
     isMainRunning,
     item,
     mergedStatusColor,
     ownerIdentityColor,
+    pendingTeamColor,
     runningState.delegatedRunningCount,
     runningState.runningCount,
     t,
@@ -1209,7 +1312,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   );
 
   let railColor: string | null = null;
-  if (isError) {
+  if (isError || handoffSignal.hasChangesRequested || handoffSignal.openActionRequiredCount > 0) {
     railColor = theme.colors.statusDanger;
   } else if (isWarning) {
     railColor = theme.colors.statusWarning;
@@ -1325,6 +1428,26 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
           </View>
         );
       }
+    } else if (isUnclaimedOnTeamHost && handoffSignal.pendingTeamId && pendingTeamColor) {
+      attributionBadgeNode = (
+        <View
+          style={[
+            styles.inlinePillBadge,
+            {
+              backgroundColor: theme.colors.surface2,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <Icon name="Users" size={10} color={pendingTeamColor} />
+          <Text
+            numberOfLines={1}
+            style={[styles.inlinePillText, { color: pendingTeamColor, fontFamily: mono }]}
+          >
+            {formatTeamWorkspaceLabel(handoffSignal.pendingTeamId)}
+          </Text>
+        </View>
+      );
     } else if (isUnclaimedOnTeamHost) {
       attributionBadgeNode = (
         <View
@@ -1346,6 +1469,71 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
         </View>
       );
     }
+  }
+
+  let handoffAnnotationBadgeNode: React.ReactNode = null;
+  if (handoffSignal.openActionRequiredCount > 0) {
+    handoffAnnotationBadgeNode = (
+      <View
+        style={[
+          styles.inlinePillBadge,
+          {
+            backgroundColor: theme.colors.surface2,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        <Icon name="CircleAlert" size={10} color={theme.colors.statusDanger} />
+        <Text
+          numberOfLines={1}
+          style={[styles.inlinePillText, { color: theme.colors.statusDanger, fontFamily: mono }]}
+        >
+          {t("sidebarRow.handoffActionRequiredBadge", {
+            count: handoffSignal.openActionRequiredCount,
+          })}
+        </Text>
+      </View>
+    );
+  } else if (handoffSignal.openAnnotationCount > 0) {
+    handoffAnnotationBadgeNode = (
+      <View
+        style={[
+          styles.inlinePillBadge,
+          {
+            backgroundColor: theme.colors.surface2,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        <Icon name="MessageSquare" size={10} color={theme.colors.statusWarning} />
+        <Text
+          numberOfLines={1}
+          style={[styles.inlinePillText, { color: theme.colors.statusWarning, fontFamily: mono }]}
+        >
+          {t("sidebarRow.handoffAnnotationsBadge", { count: handoffSignal.openAnnotationCount })}
+        </Text>
+      </View>
+    );
+  } else if (handoffSignal.hasChangesRequested) {
+    handoffAnnotationBadgeNode = (
+      <View
+        style={[
+          styles.inlinePillBadge,
+          {
+            backgroundColor: theme.colors.surface2,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        <Icon name="CornerUpLeft" size={10} color={theme.colors.statusDanger} />
+        <Text
+          numberOfLines={1}
+          style={[styles.inlinePillText, { color: theme.colors.statusDanger }]}
+        >
+          {t("sidebarRow.handoffChangesBadge")}
+        </Text>
+      </View>
+    );
   }
 
   const formattedRunElapsed = useMemo(() => {
@@ -1787,6 +1975,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const hasMetaWrapContent =
     showHostInlineInMeta ||
     attributionBadgeNode !== null ||
+    handoffAnnotationBadgeNode !== null ||
     urgencyMarkerNode !== null ||
     guardMarkerNode !== null ||
     setupStatusNode !== null ||
@@ -1987,6 +2176,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                 ) : null}
 
                 {attributionBadgeNode}
+                {handoffAnnotationBadgeNode}
                 {urgencyMarkerNode}
                 {guardMarkerNode}
                 {setupStatusNode}
@@ -2645,6 +2835,15 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
             </View>
           ) : null}
           <View style={styles.mobileActionsWrap}>
+            {item.teamCollabEnabledOnHost && onOpenHandoff ? (
+              <InlineSmallButton
+                label={t("sidebarRow.menuOpenHandoff")}
+                variant="secondary"
+                isCompactOrTouch={isCompactOrTouch}
+                theme={theme}
+                onPress={() => onOpenHandoff(item)}
+              />
+            ) : null}
             {item.changeRequest ? (
               <InlineSmallButton
                 label={t("sidebarRow.menuOpenPr")}
@@ -2682,6 +2881,19 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
         >
           {menuSubmode === "main" ? (
             <>
+              {item.teamCollabEnabledOnHost && onOpenHandoff ? (
+                <MenuRowButton
+                  icon="ArrowRightLeft"
+                  label={t("sidebarRow.menuOpenHandoff")}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => {
+                    closeRowMenu();
+                    onOpenHandoff(item);
+                  }}
+                />
+              ) : null}
+
               {item.teamCollabEnabledOnHost ? (
                 <MenuRowButton
                   icon="UserCheck"

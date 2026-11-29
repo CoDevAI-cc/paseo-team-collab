@@ -29,8 +29,11 @@ import {
 import {
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  formatTeamWorkspaceLabel,
   MEMBER_ID_PATTERN,
+  normalizeTeamSlug,
   SYSTEM_BOT_MEMBER_ID,
+  TEAM_SLUG_PATTERN,
   teamCollabMemberRemoveRpc,
   teamCollabMemberUpsertRpc,
   teamCollabNotificationFilterGetRpc,
@@ -53,6 +56,11 @@ import {
   type TeamCollabPolicies,
   type TeamCollabSettings,
 } from "../shared/contracts.js";
+import {
+  hashIdentityColor,
+  isDarkSurface,
+  resolveIdentityForeground,
+} from "../shared/identity-palette.js";
 import { useTeamCollabHosts } from "./host-registry.js";
 import { messages } from "./messages.js";
 import {
@@ -73,6 +81,7 @@ const GIT_PROVIDER_ROWS: readonly (readonly [GitProviderKind, GitProviderKind])[
   ["github", "generic"],
 ];
 const PROVIDER_ADD_ORDER: readonly GitProviderKind[] = ["gitea", "github", "gitlab", "generic"];
+const PRESET_TEAM_SLUGS: readonly string[] = ["fe", "be", "qa", "pm", "ops"] as const;
 
 type OptionalErrorText = string | null;
 type OptionalSyncKey = string | null;
@@ -100,6 +109,8 @@ interface MemberFormState {
   id: string;
   name: string;
   email: string;
+  teams: string[];
+  teamInput: string;
   enabled: boolean;
   platformCredentials: PlatformCredentialDraft[];
 }
@@ -108,6 +119,8 @@ const EMPTY_MEMBER_FORM: MemberFormState = {
   id: "",
   name: "",
   email: "",
+  teams: [],
+  teamInput: "",
   enabled: true,
   platformCredentials: [],
 };
@@ -543,6 +556,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   const [form, setForm] = useState<MemberFormState>(EMPTY_MEMBER_FORM);
   const [formError, setFormError] = useState<OptionalErrorText>(null);
   const [savingMember, setSavingMember] = useState(false);
+  const teamInputImeRef = useRef(false);
 
   const [confirmRemoveTarget, setConfirmRemoveTarget] = useState<RosterMemberStatus | null>(null);
   const [removingMember, setRemovingMember] = useState(false);
@@ -933,6 +947,8 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     setEditingMember(null);
     setForm({
       ...EMPTY_MEMBER_FORM,
+      teams: [],
+      teamInput: "",
       platformCredentials: [],
     });
     setFormError(null);
@@ -963,17 +979,61 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
       discoveredTokenPreview: null,
     }));
 
+    const normalizedTeams = Array.from(
+      new Set(
+        (member.teams ?? [])
+          .map((raw) => normalizeTeamSlug(raw))
+          .filter((slug): slug is string => slug !== null),
+      ),
+    );
+
     setEditingMember(member);
     setForm({
       id: member.id,
       name: member.name,
       email: member.email,
+      teams: normalizedTeams,
+      teamInput: "",
       enabled: member.enabled !== false,
       platformCredentials: drafts,
     });
     setFormError(null);
     setModalOpen(true);
   }, []);
+
+  const handleToggleTeamSlug = useCallback((rawSlug: string) => {
+    const slug = normalizeTeamSlug(rawSlug);
+    if (!slug) return;
+    setForm((prev) => {
+      const exists = prev.teams.includes(slug);
+      return {
+        ...prev,
+        teams: exists ? prev.teams.filter((tItem) => tItem !== slug) : [...prev.teams, slug],
+      };
+    });
+    setFormError(null);
+  }, []);
+
+  const handleAddCustomTeam = useCallback(() => {
+    const raw = form.teamInput
+      .trim()
+      .replace(/^@team:/i, "")
+      .replace(/^team:/i, "")
+      .toLowerCase();
+    if (!raw) {
+      return;
+    }
+    if (!TEAM_SLUG_PATTERN.test(raw)) {
+      setFormError(t("settings.validationTeamInvalid"));
+      return;
+    }
+    setForm((prev) => ({
+      ...prev,
+      teams: prev.teams.includes(raw) ? prev.teams : [...prev.teams, raw],
+      teamInput: "",
+    }));
+    setFormError(null);
+  }, [form.teamInput, t]);
 
   const unboundDiscoveredAccounts = useMemo(
     () => discoveredAccounts.filter((acc) => !acc.alreadyInRoster),
@@ -1381,6 +1441,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
           id: trimmedId,
           name: trimmedName,
           email: trimmedEmail,
+          teams: form.teams,
           gitProvider: primaryDraft?.provider,
           gitUsername: primaryDraft?.username.trim() || undefined,
           giteaUsername: firstNonGithub?.username.trim() || undefined,
@@ -1447,6 +1508,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   ]);
 
   const mono = monoFontFamily(layout.platform);
+  const isDark = isDarkSurface(theme.colors.surface0);
   const isCompactOrTouch = layout.compact || layout.platform !== "web";
   let effectiveSidebarDensityMode: SidebarDensityMode = sidebarPrefs.densityMode;
   if (!sidebarPrefs.densityModeUserSet && isCompactOrTouch) {
@@ -2096,6 +2158,35 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                       </Text>
 
                       <View style={styles.badgeWrapRow}>
+                        {(member.teams ?? []).map((teamSlug) => {
+                          const teamColor = resolveIdentityForeground(
+                            hashIdentityColor(`team:${teamSlug}`),
+                            isDark,
+                          );
+                          return (
+                            <View
+                              key={`team-${teamSlug}`}
+                              style={[
+                                styles.memberTeamBadge,
+                                {
+                                  backgroundColor: theme.colors.surface2,
+                                  borderColor: theme.colors.border,
+                                },
+                              ]}
+                            >
+                              <Icon name="Users" size={11} color={teamColor} />
+                              <Text
+                                numberOfLines={1}
+                                style={[
+                                  styles.memberTeamBadgeText,
+                                  { color: teamColor, fontFamily: mono },
+                                ]}
+                              >
+                                {formatTeamWorkspaceLabel(teamSlug)}
+                              </Text>
+                            </View>
+                          );
+                        })}
                         {platformMetaBadges.map((badge) => (
                           <StatusTag
                             key={badge.key}
@@ -2560,6 +2651,111 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                 </FormField>
               </View>
             </View>
+
+            <FormField
+              label={t("settings.fieldTeams")}
+              hint={t("settings.fieldTeamsHint")}
+              theme={theme}
+            >
+              <View style={styles.teamChipsRow}>
+                {Array.from(new Set([...PRESET_TEAM_SLUGS, ...form.teams])).map((slug) => {
+                  const selected = form.teams.includes(slug);
+                  const teamColor = resolveIdentityForeground(
+                    hashIdentityColor(`team:${slug}`),
+                    isDark,
+                  );
+                  return (
+                    <Pressable
+                      key={slug}
+                      accessibilityRole="button"
+                      accessibilityLabel={formatTeamWorkspaceLabel(slug)}
+                      accessibilityState={{ selected }}
+                      disabled={savingMember}
+                      onPress={() => handleToggleTeamSlug(slug)}
+                      style={({ pressed }) => [
+                        styles.teamChipBtn,
+                        {
+                          minHeight: layout.compact ? 36 : 28,
+                          backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0,
+                          borderColor: selected ? theme.colors.accent : theme.colors.border,
+                        },
+                        pressed && { opacity: 0.78 },
+                      ]}
+                    >
+                      {selected ? <Icon name="Check" size={11} color={teamColor} /> : null}
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.teamChipText,
+                          {
+                            color: selected ? teamColor : theme.colors.foregroundMuted,
+                            fontFamily: mono,
+                            fontWeight: selected ? "500" : "400",
+                          },
+                        ]}
+                      >
+                        {formatTeamWorkspaceLabel(slug)}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <View style={styles.customTeamInputRow}>
+                <TextInput
+                  editable={!savingMember}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  value={form.teamInput}
+                  onChangeText={(text) => setForm((prev) => ({ ...prev, teamInput: text }))}
+                  placeholder={t("settings.fieldTeamsPlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  onKeyPress={(e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
+                    const evt = e.nativeEvent as TextInputKeyPressEventData & {
+                      isComposing?: boolean;
+                    };
+                    if (evt.isComposing || teamInputImeRef.current) return;
+                    if (evt.key === "Enter") {
+                      handleAddCustomTeam();
+                    }
+                  }}
+                  onSubmitEditing={() => {
+                    if (!teamInputImeRef.current) {
+                      handleAddCustomTeam();
+                    }
+                  }}
+                  {...(Platform.OS === "web"
+                    ? ({
+                        onCompositionStart: () => {
+                          teamInputImeRef.current = true;
+                        },
+                        onCompositionEnd: () => {
+                          teamInputImeRef.current = false;
+                        },
+                      } as object)
+                    : {})}
+                  style={[
+                    styles.input,
+                    styles.customTeamInputFlex,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      color: theme.colors.foreground,
+                      fontFamily: mono,
+                    },
+                  ]}
+                />
+                <ActionButton
+                  label={t("settings.addTeamAction")}
+                  icon="Plus"
+                  variant="secondary"
+                  compactSize
+                  disabled={savingMember || !form.teamInput.trim()}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={handleAddCustomTeam}
+                />
+              </View>
+            </FormField>
 
             <Pressable
               accessibilityRole="button"
@@ -3578,5 +3774,42 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     fontSize: 13,
     textAlign: "right",
+  },
+  memberTeamBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  memberTeamBadgeText: {
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  teamChipsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  teamChipBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 10,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  teamChipText: {
+    fontSize: 12,
+  },
+  customTeamInputRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  customTeamInputFlex: {
+    flex: 1,
   },
 });

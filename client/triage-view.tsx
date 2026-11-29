@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
@@ -8,10 +8,17 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import {
+  formatTeamWorkspaceLabel,
+  normalizeTeamSlug,
   resolveReaderKey,
   type CacheWarmthEntry,
   type TriageMarkReadAction,
 } from "../shared/contracts.js";
+import {
+  hashIdentityColor,
+  isDarkSurface,
+  resolveIdentityForeground,
+} from "../shared/identity-palette.js";
 import { buildStopIssueKey } from "../shared/turn-classifier.js";
 import {
   markFederatedTriageRead,
@@ -20,8 +27,14 @@ import {
   type FederatedWorkspaceHandoff,
 } from "./federated-observability.js";
 import { HandoffBriefCard } from "./handoff-card.js";
+import {
+  callHostHandoffClaim,
+  openHostHandoffPanel,
+  refreshHostSnapshot,
+} from "./host-registry.js";
 import { InPlacePermissionPanel, InPlaceQuickReplyPanel } from "./in-place-actions.js";
-import { messages } from "./messages.js";
+import { formatHandoffConflictMessage, messages } from "./messages.js";
+import { assignCrossHostWorkspace, setOptimisticCrossHostOwner } from "./remote-workspaces.js";
 import {
   ActionButton,
   computeCacheWarmthDisplay,
@@ -42,6 +55,7 @@ function isActionableStage(stage: FederatedTriageItem["stage"]): boolean {
   return (
     stage === "permission" ||
     stage === "question" ||
+    stage === "handoff" ||
     stage === "error" ||
     stage === "live_issue" ||
     stage === "unread"
@@ -52,12 +66,16 @@ function matchesTriageFilter(
   item: FederatedTriageItem,
   filter: TriageFilterId,
   actingMemberId: string | null,
+  actingTeamSet: ReadonlySet<string>,
 ): boolean {
+  const pendingTeamSlug = normalizeTeamSlug(item.pendingTeam?.teamId);
+  const matchesMyTeam = Boolean(pendingTeamSlug && actingTeamSet.has(pendingTeamSlug));
+
   switch (filter) {
     case "mine_todo":
       return (
         Boolean(actingMemberId) &&
-        item.owner?.id === actingMemberId &&
+        (item.owner?.id === actingMemberId || matchesMyTeam) &&
         isActionableStage(item.stage)
       );
     case "all_actionable":
@@ -104,10 +122,12 @@ export interface TriageViewProps {
   data: FederatedTriageResult | null;
   loading: boolean;
   actingMemberId: string | null;
+  actingMemberTeams?: readonly string[];
   showHostBadge: boolean;
   navigation?: PluginHostNavigationActions;
   theme: PluginTheme;
   layout: PluginHostProps["layout"];
+  onOpenHandoff?: (hostId: string, workspaceId: string) => void;
   onRefresh(): void;
 }
 
@@ -115,26 +135,51 @@ export const TriageView = memo(function TriageView({
   data,
   loading,
   actingMemberId,
+  actingMemberTeams,
   showHostBadge,
   navigation,
   theme,
   layout,
+  onOpenHandoff,
   onRefresh,
 }: TriageViewProps) {
   const { t } = useTranslation(messages);
   const toast = useToast();
   const mono = monoFontFamily(layout.platform);
 
+  const actingTeamSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const raw of actingMemberTeams ?? []) {
+      const slug = normalizeTeamSlug(raw);
+      if (slug) set.add(slug);
+    }
+    return set;
+  }, [actingMemberTeams]);
+
   const [filter, setFilter] = useState<TriageFilterId>(() =>
     actingMemberId ? "mine_todo" : "all_actionable",
   );
+  const userExplicitFilterRef = useRef(false);
+  const prevActingMemberIdRef = useRef<string | null>(actingMemberId);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [busyMarkKey, setBusyMarkKey] = useState<string | null>(null);
+  const [claimingKey, setClaimingKey] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
-    if (!actingMemberId && filter === "mine_todo") {
-      setFilter("all_actionable");
+    const prevMemberId = prevActingMemberIdRef.current;
+    prevActingMemberIdRef.current = actingMemberId;
+    if (!actingMemberId) {
+      if (prevMemberId !== null) {
+        userExplicitFilterRef.current = false;
+      }
+      if (filter === "mine_todo") {
+        setFilter("all_actionable");
+      }
+      return;
+    }
+    if (prevMemberId === null && !userExplicitFilterRef.current && filter === "all_actionable") {
+      setFilter("mine_todo");
     }
   }, [actingMemberId, filter]);
 
@@ -167,18 +212,28 @@ export const TriageView = memo(function TriageView({
       running: 0,
     };
     for (const item of items) {
-      if (matchesTriageFilter(item, "mine_todo", actingMemberId)) counts.mine_todo += 1;
-      if (matchesTriageFilter(item, "all_actionable", actingMemberId)) counts.all_actionable += 1;
-      if (matchesTriageFilter(item, "unclaimed", actingMemberId)) counts.unclaimed += 1;
-      if (matchesTriageFilter(item, "unread", actingMemberId)) counts.unread += 1;
-      if (matchesTriageFilter(item, "running", actingMemberId)) counts.running += 1;
+      if (matchesTriageFilter(item, "mine_todo", actingMemberId, actingTeamSet)) {
+        counts.mine_todo += 1;
+      }
+      if (matchesTriageFilter(item, "all_actionable", actingMemberId, actingTeamSet)) {
+        counts.all_actionable += 1;
+      }
+      if (matchesTriageFilter(item, "unclaimed", actingMemberId, actingTeamSet)) {
+        counts.unclaimed += 1;
+      }
+      if (matchesTriageFilter(item, "unread", actingMemberId, actingTeamSet)) {
+        counts.unread += 1;
+      }
+      if (matchesTriageFilter(item, "running", actingMemberId, actingTeamSet)) {
+        counts.running += 1;
+      }
     }
     return counts;
-  }, [actingMemberId, items]);
+  }, [actingMemberId, actingTeamSet, items]);
 
   const filteredItems = useMemo(
-    () => items.filter((it) => matchesTriageFilter(it, filter, actingMemberId)),
-    [actingMemberId, filter, items],
+    () => items.filter((it) => matchesTriageFilter(it, filter, actingMemberId, actingTeamSet)),
+    [actingMemberId, actingTeamSet, filter, items],
   );
 
   const handoffByHostWs = useMemo(() => {
@@ -288,6 +343,75 @@ export const TriageView = memo(function TriageView({
 
   const degradedHosts = data?.degradedHosts ?? [];
 
+  const handleOpenHandoffForItem = useCallback(
+    (item: FederatedTriageItem) => {
+      if (!item.workspaceId) return;
+      if (onOpenHandoff) {
+        onOpenHandoff(item.hostId, item.workspaceId);
+        return;
+      }
+      if (navigation?.openWorkspace) {
+        navigation.openWorkspace({ workspaceId: item.workspaceId, serverId: item.hostId });
+      }
+      openHostHandoffPanel(item.hostId, item.workspaceId);
+    },
+    [navigation, onOpenHandoff],
+  );
+
+  const handleClaimItem = useCallback(
+    async (item: FederatedTriageItem) => {
+      if (!item.workspaceId || !actingMemberId || claimingKey !== null) {
+        return;
+      }
+      const key = itemKey(item);
+      setClaimingKey(key);
+      try {
+        const res = await callHostHandoffClaim(item.hostId, {
+          workspaceId: item.workspaceId,
+          memberId: actingMemberId,
+          expectedHandoffId: item.pendingTeam ? item.pendingTeam.handoffId : null,
+        });
+        if (!res.supported) {
+          const fallback = await assignCrossHostWorkspace(
+            item.hostId,
+            item.workspaceId,
+            actingMemberId,
+          );
+          toast.show(t("triage.toastClaimed", { id: fallback.owner?.id ?? actingMemberId }), {
+            variant: "success",
+          });
+          onRefresh();
+          return;
+        }
+        if (res.data.conflict) {
+          toast.show(formatHandoffConflictMessage(res.data.conflict, t), {
+            variant: "warning",
+          });
+          onRefresh();
+          return;
+        }
+        setOptimisticCrossHostOwner(
+          item.hostId,
+          item.workspaceId,
+          res.data.owner,
+          res.data.isWorktree,
+          res.data.pendingTeam,
+        );
+        void refreshHostSnapshot(item.hostId, [item.workspaceId]).catch(() => {});
+        toast.show(t("triage.toastClaimed", { id: res.data.owner?.id ?? actingMemberId }), {
+          variant: "success",
+        });
+        onRefresh();
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        toast.error(t("triage.toastClaimFailed", { error: msg }));
+      } finally {
+        setClaimingKey(null);
+      }
+    },
+    [actingMemberId, claimingKey, onRefresh, t, toast],
+  );
+
   const renderDetailContent = (item: FederatedTriageItem) => {
     const handoff = item.workspaceId
       ? (handoffByHostWs.get(`${item.hostId}\u0000${item.workspaceId}`) ?? null)
@@ -300,14 +424,42 @@ export const TriageView = memo(function TriageView({
       item.stage === "live_issue" ||
       item.stage === "unread";
 
+    const canClaimItem = Boolean(
+      item.workspaceId && actingMemberId && (item.owner === null || Boolean(item.pendingTeam)),
+    );
+    const isClaimBusy = claimingKey === itemKey(item);
+
     return (
       <View style={styles.detailStack}>
         <View style={styles.detailActionBar}>
-          {navigation?.openAgent ? (
+          {canClaimItem ? (
+            <ActionButton
+              label={isClaimBusy ? t("triage.claimingAction") : t("triage.claimAction")}
+              icon="UserCheck"
+              variant="primary"
+              compactSize
+              disabled={claimingKey !== null}
+              theme={theme}
+              compactLayout={layout.compact}
+              onPress={() => void handleClaimItem(item)}
+            />
+          ) : null}
+          {item.workspaceId ? (
+            <ActionButton
+              label={t("triage.openHandoffAction")}
+              icon="ArrowRightLeft"
+              variant="secondary"
+              compactSize
+              theme={theme}
+              compactLayout={layout.compact}
+              onPress={() => handleOpenHandoffForItem(item)}
+            />
+          ) : null}
+          {navigation?.openAgent && !item.agentId.startsWith("handoff:") ? (
             <ActionButton
               label={t("triage.openAgentAction")}
               icon="ExternalLink"
-              variant="secondary"
+              variant="outline"
               compactSize
               theme={theme}
               compactLayout={layout.compact}
@@ -353,7 +505,7 @@ export const TriageView = memo(function TriageView({
           />
         ))}
 
-        {showQuickReply && item.status !== "closed" ? (
+        {showQuickReply && item.status !== "closed" && !item.agentId.startsWith("handoff:") ? (
           <InPlaceQuickReplyPanel
             hostId={item.hostId}
             agentId={item.agentId}
@@ -379,6 +531,10 @@ export const TriageView = memo(function TriageView({
             compact={layout.compact}
             theme={theme}
             layout={layout}
+            canClaim={canClaimItem}
+            claimBusy={isClaimBusy}
+            onClaim={canClaimItem ? () => void handleClaimItem(item) : undefined}
+            onOpenHandoff={item.workspaceId ? () => handleOpenHandoffForItem(item) : undefined}
           />
         ) : null}
       </View>
@@ -423,7 +579,10 @@ export const TriageView = memo(function TriageView({
               accessibilityRole="button"
               accessibilityLabel={`${opt.label} ${opt.count}`}
               accessibilityState={{ selected }}
-              onPress={() => setFilter(opt.id)}
+              onPress={() => {
+                userExplicitFilterRef.current = true;
+                setFilter(opt.id);
+              }}
               style={({ pressed }) => [
                 styles.filterPill,
                 {
@@ -637,6 +796,7 @@ const TriageItemCard = memo(function TriageItemCard({
 }) {
   const { t } = useTranslation(messages);
 
+  const isDark = isDarkSurface(theme.colors.surface0);
   let railColor = theme.colors.border;
   let stageLabel = t("triage.stageIdle");
   let stageTone: StatusTone = "neutral";
@@ -649,6 +809,14 @@ const TriageItemCard = memo(function TriageItemCard({
     railColor = theme.colors.statusWarning;
     stageLabel = t("triage.stageQuestion");
     stageTone = "warning";
+  } else if (item.stage === "handoff") {
+    const isChangesRequested =
+      item.handoffStatus === "changes_requested" ||
+      item.pendingTeam?.status === "changes_requested" ||
+      (item.openActionRequiredCount ?? 0) > 0;
+    railColor = isChangesRequested ? theme.colors.statusDanger : theme.colors.statusWarning;
+    stageLabel = isChangesRequested ? t("triage.stageChangesRequested") : t("triage.stageHandoff");
+    stageTone = isChangesRequested ? "danger" : "warning";
   } else if (item.stage === "error") {
     railColor = theme.colors.statusDanger;
     stageTone = "danger";
@@ -692,7 +860,18 @@ const TriageItemCard = memo(function TriageItemCard({
 
   const cardTitle = item.title?.trim() || item.branch?.trim() || item.agentId;
   const summaryLine =
-    item.liveIssue?.summary ?? item.nudgeQuote ?? item.resultSummary ?? item.promptPreview ?? null;
+    item.handoffNote ??
+    item.liveIssue?.summary ??
+    item.nudgeQuote ??
+    item.resultSummary ??
+    item.promptPreview ??
+    null;
+
+  const pendingTeamColor = item.pendingTeam
+    ? resolveIdentityForeground(hashIdentityColor(`team:${item.pendingTeam.teamId}`), isDark)
+    : null;
+  const openActionReqCount = Math.max(0, item.openActionRequiredCount ?? 0);
+  const openAnnCount = Math.max(0, item.openAnnotationCount ?? 0);
 
   const canMarkRead = !item.basicMode && (item.stage === "unread" || item.stage === "question");
   const canAck = !item.basicMode && (item.stage === "live_issue" || item.stage === "error");
@@ -769,7 +948,27 @@ const TriageItemCard = memo(function TriageItemCard({
               platform={layout.platform}
               theme={theme}
             />
-          ) : (
+          ) : null}
+          {!item.owner && item.pendingTeam && pendingTeamColor ? (
+            <View
+              style={[
+                styles.teamPill,
+                {
+                  backgroundColor: theme.colors.surface2,
+                  borderColor: theme.colors.border,
+                },
+              ]}
+            >
+              <Icon name="Users" size={12} color={pendingTeamColor} />
+              <Text
+                numberOfLines={1}
+                style={[styles.teamPillText, { color: pendingTeamColor, fontFamily: mono }]}
+              >
+                {formatTeamWorkspaceLabel(item.pendingTeam.teamId)}
+              </Text>
+            </View>
+          ) : null}
+          {!item.owner && !(item.pendingTeam && pendingTeamColor) ? (
             <StatusTag
               icon="AlertTriangle"
               label={t("sidebarRow.unclaimedBadge")}
@@ -777,7 +976,25 @@ const TriageItemCard = memo(function TriageItemCard({
               platform={layout.platform}
               theme={theme}
             />
-          )}
+          ) : null}
+          {openActionReqCount > 0 ? (
+            <StatusTag
+              icon="CircleAlert"
+              label={t("handoff.actionRequiredTag", { count: openActionReqCount })}
+              tone="danger"
+              platform={layout.platform}
+              theme={theme}
+            />
+          ) : null}
+          {openActionReqCount === 0 && openAnnCount > 0 ? (
+            <StatusTag
+              icon="MessageSquare"
+              label={t("handoff.openAnnotationsTag", { count: openAnnCount })}
+              tone="warning"
+              platform={layout.platform}
+              theme={theme}
+            />
+          ) : null}
           {item.isSubagent ? (
             <StatusTag
               label={t("triage.subagentTag")}
@@ -1026,5 +1243,18 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  teamPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  teamPillText: {
+    fontSize: 11,
+    fontWeight: "500",
   },
 });
