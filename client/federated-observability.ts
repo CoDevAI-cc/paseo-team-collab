@@ -4,23 +4,33 @@ import {
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
   resolveReaderKey,
+  type AuditEvent,
+  type AuditRiskCounts,
   type BudgetStatusEntry,
   type CacheWarmthEntry,
   type DailyUsagePoint,
+  type HourlyUsagePoint,
   type MemberModelUsage,
   type MemberUsageSummary,
+  type ModelUsageDetail,
   type RecentTurnRecord,
+  type TeamCollabAuditExportInput,
+  type TeamCollabAuditQueryInput,
   type TeamCollabTriageMarkReadInput,
   type TeamCollabTriageMarkReadOutput,
   type TeamCollabTriageSnapshotOutput,
+  type TeamCollabUsageExportInput,
   type TeamCollabUsageQueryInput,
   type TriageAgentStatus,
   type TriageCounts,
   type TriageItem,
   type TriageStage,
+  type UsageEfficiencySummary,
   type UsageExportFormat,
+  type UsageExportScope,
   type UsageTotals,
   type WorkspaceHandoffBrief,
+  type WorkspaceUsageDetail,
 } from "../shared/contracts.js";
 import { extractAgentHarnessSnapshot } from "../shared/flow-board-model.js";
 import {
@@ -79,12 +89,44 @@ export interface FederatedRecentTurnRecord extends RecentTurnRecord {
   hostLabel: string;
 }
 
+export interface FederatedWorkspaceUsageDetail extends WorkspaceUsageDetail {
+  hostId: string;
+  hostLabel: string;
+}
+
 export interface FederatedUsageResult {
   totals: UsageTotals;
   byMember: MemberUsageSummary[];
   dailySeries: DailyUsagePoint[];
   recentTurns: FederatedRecentTurnRecord[];
+  byWorkspace: FederatedWorkspaceUsageDetail[];
+  byModel: ModelUsageDetail[];
+  hourlySeries?: HourlyUsagePoint[];
+  efficiency: UsageEfficiencySummary;
+  totalMatchingTurns: number;
+  hasMoreTurns: boolean;
   budgetStatuses: FederatedBudgetStatus[];
+  hostStatuses: FederatedHostStatus[];
+  degradedHosts: FederatedHostStatus[];
+}
+
+export interface FederatedAuditEvent extends AuditEvent {
+  hostId: string;
+  hostLabel: string;
+}
+
+export interface FetchFederatedAuditOptions {
+  hosts: readonly TeamCollabHostEntry[];
+  hostLabels?: ReadonlyMap<string, string>;
+  selectedHostId?: string | null;
+  query?: Partial<TeamCollabAuditQueryInput>;
+}
+
+export interface FederatedAuditResult {
+  events: FederatedAuditEvent[];
+  totalCount: number;
+  hasMore: boolean;
+  countsByRisk: AuditRiskCounts;
   hostStatuses: FederatedHostStatus[];
   degradedHosts: FederatedHostStatus[];
 }
@@ -165,6 +207,7 @@ const UNSUPPORTED_RPC_PATTERNS: readonly RegExp[] = [
   /unsupported\s+(?:rpc|method)/i,
   /team_collab\.triage\.snapshot\.request/i,
   /team_collab\.handoff\./i,
+  /team_collab\.audit\./i,
 ];
 
 export function isUnsupportedRpcError(error: unknown): boolean {
@@ -741,6 +784,21 @@ export async function fetchFederatedUsageLedger(
     }
   >();
   const dailyMap = new Map<string, DailyUsagePoint>();
+  const workspaceMap = new Map<string, FederatedWorkspaceUsageDetail>();
+  const modelMap = new Map<string, ModelUsageDetail>();
+  let hourlyBuckets: HourlyUsagePoint[] | null = null;
+  const efficiency: UsageEfficiencySummary = {
+    failedCostUsd: 0,
+    failedTurns: 0,
+    canceledTurns: 0,
+    zeroChangeHighCostTurns: 0,
+    zeroChangeCostUsd: 0,
+    cacheEligibleInputTokens: 0,
+    cachedInputTokens: 0,
+    cacheHitRatePct: 0,
+  };
+  let totalMatchingTurns = 0;
+  let anyHostHasMore = false;
   const recentTurns: FederatedRecentTurnRecord[] = [];
   const budgetStatuses: FederatedBudgetStatus[] = [];
   const hostStatuses: FederatedHostStatus[] = [];
@@ -767,6 +825,7 @@ export async function fetchFederatedUsageLedger(
     try {
       const data = await entry.fetchUsageLedger({
         ...options.query,
+        offsetTurns: 0,
         limitTurns,
       });
       return {
@@ -891,6 +950,121 @@ export async function fetchFederatedUsageLedger(
       }
     }
 
+    for (const ws of data.byWorkspace ?? []) {
+      const wsKey = `${hostId}\u0000${ws.workspaceId}`;
+      const existing = workspaceMap.get(wsKey);
+      if (!existing) {
+        workspaceMap.set(wsKey, { ...ws, hostId, hostLabel });
+      } else {
+        existing.turns += ws.turns;
+        existing.completedTurns += ws.completedTurns;
+        existing.failedTurns += ws.failedTurns;
+        existing.inputTokens += ws.inputTokens;
+        existing.cachedInputTokens += ws.cachedInputTokens;
+        existing.outputTokens += ws.outputTokens;
+        existing.totalCostUsd = roundUsd(existing.totalCostUsd + ws.totalCostUsd);
+        existing.durationMs += ws.durationMs;
+        existing.zeroChangeTurns += ws.zeroChangeTurns;
+      }
+    }
+
+    if (data.byModel && data.byModel.length > 0) {
+      for (const gm of data.byModel) {
+        const gmKey = `${gm.provider}\u0000${gm.model}`;
+        const existing = modelMap.get(gmKey);
+        if (!existing) {
+          modelMap.set(gmKey, { ...gm });
+        } else {
+          existing.turns += gm.turns;
+          existing.completedTurns += gm.completedTurns;
+          existing.failedTurns += gm.failedTurns;
+          existing.inputTokens += gm.inputTokens;
+          existing.cachedInputTokens += gm.cachedInputTokens;
+          existing.outputTokens += gm.outputTokens;
+          existing.totalCostUsd = roundUsd(existing.totalCostUsd + gm.totalCostUsd);
+          existing.durationMs += gm.durationMs;
+        }
+      }
+    } else {
+      for (const row of data.byMember) {
+        for (const m of row.models) {
+          const gmKey = `${m.provider}\u0000${m.model}`;
+          const existing = modelMap.get(gmKey);
+          if (!existing) {
+            modelMap.set(gmKey, {
+              provider: m.provider,
+              model: m.model,
+              turns: m.turns,
+              completedTurns: m.turns,
+              failedTurns: 0,
+              inputTokens: m.inputTokens,
+              cachedInputTokens: m.cachedInputTokens,
+              outputTokens: m.outputTokens,
+              totalCostUsd: m.totalCostUsd,
+              durationMs: 0,
+            });
+          } else {
+            existing.turns += m.turns;
+            existing.completedTurns += m.turns;
+            existing.inputTokens += m.inputTokens;
+            existing.cachedInputTokens += m.cachedInputTokens;
+            existing.outputTokens += m.outputTokens;
+            existing.totalCostUsd = roundUsd(existing.totalCostUsd + m.totalCostUsd);
+          }
+        }
+      }
+    }
+
+    if (data.hourlySeries && data.hourlySeries.length > 0) {
+      if (!hourlyBuckets) {
+        hourlyBuckets = Array.from({ length: 24 }, (_, hour) => ({
+          hour,
+          turns: 0,
+          completedTurns: 0,
+          failedTurns: 0,
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          totalCostUsd: 0,
+          durationMs: 0,
+        }));
+      }
+      for (const pt of data.hourlySeries) {
+        const target = hourlyBuckets[pt.hour];
+        if (!target) continue;
+        target.turns += pt.turns;
+        target.completedTurns += pt.completedTurns;
+        target.failedTurns += pt.failedTurns;
+        target.inputTokens += pt.inputTokens;
+        target.cachedInputTokens += pt.cachedInputTokens;
+        target.outputTokens += pt.outputTokens;
+        target.totalCostUsd = roundUsd(target.totalCostUsd + pt.totalCostUsd);
+        target.durationMs += pt.durationMs;
+      }
+    }
+
+    if (data.efficiency) {
+      efficiency.failedCostUsd = roundUsd(efficiency.failedCostUsd + data.efficiency.failedCostUsd);
+      efficiency.failedTurns += data.efficiency.failedTurns;
+      efficiency.canceledTurns += data.efficiency.canceledTurns;
+      efficiency.zeroChangeHighCostTurns += data.efficiency.zeroChangeHighCostTurns;
+      efficiency.zeroChangeCostUsd = roundUsd(
+        efficiency.zeroChangeCostUsd + data.efficiency.zeroChangeCostUsd,
+      );
+      efficiency.cacheEligibleInputTokens += data.efficiency.cacheEligibleInputTokens;
+      efficiency.cachedInputTokens += data.efficiency.cachedInputTokens;
+    } else {
+      efficiency.failedTurns += data.totals.failedTurns;
+      efficiency.cacheEligibleInputTokens +=
+        data.totals.inputTokens + data.totals.cachedInputTokens;
+      efficiency.cachedInputTokens += data.totals.cachedInputTokens;
+    }
+
+    totalMatchingTurns += data.totalMatchingTurns ?? data.recentTurns.length;
+    if (data.hasMoreTurns) {
+      anyHostHasMore = true;
+    }
+
     for (const turn of data.recentTurns) {
       recentTurns.push({
         ...turn,
@@ -907,6 +1081,11 @@ export async function fetchFederatedUsageLedger(
       });
     }
   }
+
+  efficiency.cacheHitRatePct =
+    efficiency.cacheEligibleInputTokens > 0
+      ? Math.round((efficiency.cachedInputTokens / efficiency.cacheEligibleInputTokens) * 1000) / 10
+      : 0;
 
   const byMember: MemberUsageSummary[] = Array.from(memberMap.values()).map(
     ({ summary, models }) => ({
@@ -927,12 +1106,24 @@ export async function fetchFederatedUsageLedger(
     return a.ownerId.localeCompare(b.ownerId);
   });
 
+  const byWorkspace = Array.from(workspaceMap.values()).sort(
+    (a, b) =>
+      b.totalCostUsd - a.totalCostUsd ||
+      b.turns - a.turns ||
+      a.workspaceId.localeCompare(b.workspaceId),
+  );
+  const byModel = Array.from(modelMap.values()).sort(
+    (a, b) =>
+      b.totalCostUsd - a.totalCostUsd || b.turns - a.turns || a.model.localeCompare(b.model),
+  );
+
   const dailySeries = Array.from(dailyMap.values()).sort(
     (a, b) => a.date.localeCompare(b.date) || a.ownerId.localeCompare(b.ownerId),
   );
 
   recentTurns.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
   const cappedRecentTurns = recentTurns.slice(0, limitTurns);
+  const hasMoreTurns = anyHostHasMore || recentTurns.length > limitTurns;
 
   budgetStatuses.sort((a, b) => b.ratio - a.ratio || a.scopeId.localeCompare(b.scopeId));
 
@@ -941,6 +1132,12 @@ export async function fetchFederatedUsageLedger(
     byMember,
     dailySeries,
     recentTurns: cappedRecentTurns,
+    byWorkspace,
+    byModel,
+    ...(hourlyBuckets ? { hourlySeries: hourlyBuckets } : {}),
+    efficiency,
+    totalMatchingTurns: Math.max(totalMatchingTurns, recentTurns.length),
+    hasMoreTurns,
     budgetStatuses,
     hostStatuses,
     degradedHosts,
@@ -948,7 +1145,8 @@ export async function fetchFederatedUsageLedger(
 }
 
 export function formatFederatedUsageExport(
-  usage: FederatedUsageResult,
+  usage: Pick<FederatedUsageResult, "totals" | "byMember" | "recentTurns" | "hostStatuses"> &
+    Partial<FederatedUsageResult>,
   format: UsageExportFormat,
 ): { content: string; rowCount: number } {
   if (format === "json") {
@@ -1019,4 +1217,490 @@ export function formatFederatedUsageExport(
     content: lines.join("\n"),
     rowCount: usage.recentTurns.length,
   };
+}
+
+const FEDERATED_EXPORT_LIMIT = 10_000;
+
+export async function exportFederatedUsageLedger(options: {
+  hosts: readonly TeamCollabHostEntry[];
+  hostLabels?: ReadonlyMap<string, string>;
+  selectedHostId?: string | null;
+  query: Partial<TeamCollabUsageExportInput>;
+  scope: UsageExportScope;
+  format: UsageExportFormat;
+}): Promise<{ content: string; rowCount: number; truncated: boolean }> {
+  const targets = resolveTargetHosts(options.hosts, options.selectedHostId);
+  if (targets.length === 1 && targets[0].exportUsageLedger) {
+    const res = await targets[0].exportUsageLedger({
+      ...options.query,
+      scope: options.scope,
+      format: options.format,
+      limitRows: FEDERATED_EXPORT_LIMIT,
+    });
+    return {
+      content: res.content,
+      rowCount: res.rowCount,
+      truncated: Boolean(res.truncated),
+    };
+  }
+
+  const settled = await Promise.all(
+    targets.map(async (entry, idx) => {
+      const hostId = entry.hostId ?? `host_${idx}`;
+      const hostLabel = options.hostLabels?.get(hostId) ?? hostId;
+      if (!entry.exportUsageLedger) return null;
+      try {
+        const res = await entry.exportUsageLedger({
+          ...options.query,
+          scope: options.scope,
+          format: "json",
+          limitRows: FEDERATED_EXPORT_LIMIT,
+        });
+        const parsed = JSON.parse(res.content) as {
+          truncated?: boolean;
+          dailyRollups?: Array<{
+            date: string;
+            ownerId: string;
+            ownerName: string;
+            ownerEmail?: string;
+            kind?: string;
+            provider: string;
+            model: string;
+            turns: number;
+            completedTurns: number;
+            failedTurns: number;
+            inputTokens: number;
+            cachedInputTokens: number;
+            outputTokens: number;
+            costUsd: number;
+            durationMs: number;
+          }>;
+          turns?: RecentTurnRecord[];
+          recentTurns?: RecentTurnRecord[];
+        };
+        return { hostId, hostLabel, parsed };
+      } catch {
+        return null;
+      }
+    }),
+  );
+
+  let anyTruncated = false;
+  if (options.scope === "turns") {
+    const rows: FederatedRecentTurnRecord[] = [];
+    for (const item of settled) {
+      if (!item) continue;
+      if (item.parsed.truncated) anyTruncated = true;
+      const list = item.parsed.turns ?? item.parsed.recentTurns ?? [];
+      for (const r of list) {
+        rows.push({ ...r, hostId: item.hostId, hostLabel: item.hostLabel });
+      }
+    }
+    rows.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+    const capped = rows.slice(0, FEDERATED_EXPORT_LIMIT);
+    const truncated = anyTruncated || rows.length > capped.length;
+
+    if (options.format === "json") {
+      return {
+        content: `${JSON.stringify(
+          {
+            generatedAt: new Date().toISOString(),
+            scope: "turns",
+            truncated,
+            turns: capped,
+          },
+          null,
+          2,
+        )}\n`,
+        rowCount: capped.length,
+        truncated,
+      };
+    }
+
+    const headers = [
+      "host_id",
+      "timestamp",
+      "owner_id",
+      "owner_name",
+      "workspace_id",
+      "branch",
+      "agent_id",
+      "provider",
+      "model",
+      "outcome",
+      "stop_kind",
+      "input_tokens",
+      "cached_input_tokens",
+      "output_tokens",
+      "cost_usd",
+      "duration_ms",
+      "tool_call_count",
+      "pr_url",
+      "prompt_preview",
+      "result_summary",
+    ];
+    const lines = [headers.join(",")];
+    for (const r of capped) {
+      lines.push(
+        [
+          r.hostId,
+          r.timestamp,
+          r.ownerId,
+          r.ownerName,
+          r.workspaceId ?? "",
+          r.branch ?? "",
+          r.agentId,
+          r.provider,
+          r.model ?? "",
+          r.outcome,
+          r.stopKind ?? "",
+          r.inputTokens,
+          r.cachedInputTokens,
+          r.outputTokens,
+          r.costUsd,
+          r.durationMs,
+          r.toolCallCount ?? 0,
+          r.prUrl ?? "",
+          r.promptPreview ?? "",
+          r.resultSummary ?? "",
+        ]
+          .map(escapeCsvCell)
+          .join(","),
+      );
+    }
+    return { content: `${lines.join("\n")}\n`, rowCount: capped.length, truncated };
+  }
+
+  // Scope: "rollups"
+  type FederatedRollupRow = {
+    hostId: string;
+    date: string;
+    ownerId: string;
+    ownerName: string;
+    ownerEmail: string;
+    kind: string;
+    provider: string;
+    model: string;
+    turns: number;
+    completedTurns: number;
+    failedTurns: number;
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    costUsd: number;
+    durationMs: number;
+  };
+  const rollupRows: FederatedRollupRow[] = [];
+  for (const item of settled) {
+    if (!item) continue;
+    if (item.parsed.truncated) anyTruncated = true;
+    for (const r of item.parsed.dailyRollups ?? []) {
+      rollupRows.push({
+        hostId: item.hostId,
+        date: r.date,
+        ownerId: r.ownerId,
+        ownerName: r.ownerName,
+        ownerEmail: r.ownerEmail ?? "",
+        kind: r.kind ?? "member",
+        provider: r.provider,
+        model: r.model,
+        turns: r.turns,
+        completedTurns: r.completedTurns,
+        failedTurns: r.failedTurns,
+        inputTokens: r.inputTokens,
+        cachedInputTokens: r.cachedInputTokens,
+        outputTokens: r.outputTokens,
+        costUsd: roundUsd(r.costUsd),
+        durationMs: r.durationMs,
+      });
+    }
+  }
+  rollupRows.sort(
+    (a, b) =>
+      a.date.localeCompare(b.date) ||
+      a.hostId.localeCompare(b.hostId) ||
+      a.ownerId.localeCompare(b.ownerId),
+  );
+  const capped = rollupRows.slice(0, FEDERATED_EXPORT_LIMIT);
+  const truncated = anyTruncated || rollupRows.length > capped.length;
+
+  if (options.format === "json") {
+    return {
+      content: `${JSON.stringify(
+        {
+          generatedAt: new Date().toISOString(),
+          scope: "rollups",
+          truncated,
+          dailyRollups: capped,
+        },
+        null,
+        2,
+      )}\n`,
+      rowCount: capped.length,
+      truncated,
+    };
+  }
+
+  const headers = [
+    "host_id",
+    "date",
+    "owner_id",
+    "owner_name",
+    "owner_email",
+    "owner_kind",
+    "provider",
+    "model",
+    "turns",
+    "completed_turns",
+    "failed_turns",
+    "input_tokens",
+    "cached_input_tokens",
+    "output_tokens",
+    "cost_usd",
+    "duration_ms",
+  ];
+  const lines = [headers.join(",")];
+  for (const r of capped) {
+    lines.push(
+      [
+        r.hostId,
+        r.date,
+        r.ownerId,
+        r.ownerName,
+        r.ownerEmail,
+        r.kind,
+        r.provider,
+        r.model,
+        r.turns,
+        r.completedTurns,
+        r.failedTurns,
+        r.inputTokens,
+        r.cachedInputTokens,
+        r.outputTokens,
+        r.costUsd,
+        r.durationMs,
+      ]
+        .map(escapeCsvCell)
+        .join(","),
+    );
+  }
+  return { content: `${lines.join("\n")}\n`, rowCount: capped.length, truncated };
+}
+
+export async function fetchFederatedAuditEvents(
+  options: FetchFederatedAuditOptions,
+): Promise<FederatedAuditResult> {
+  const targets = resolveTargetHosts(options.hosts, options.selectedHostId);
+  const limit = options.query?.limit ?? 60;
+  const events: FederatedAuditEvent[] = [];
+  const countsByRisk: AuditRiskCounts = { high: 0, medium: 0, info: 0 };
+  const hostStatuses: FederatedHostStatus[] = [];
+  const degradedHosts: FederatedHostStatus[] = [];
+  let totalCount = 0;
+  let anyHostHasMore = false;
+
+  const settled = await Promise.all(
+    targets.map(async (entry, idx) => {
+      const hostId = entry.hostId ?? `host_${idx}`;
+      const hostLabel = options.hostLabels?.get(hostId) ?? hostId;
+      if (!entry.fetchAuditEvents) {
+        return {
+          status: {
+            hostId,
+            hostLabel,
+            mode: "basic" as const,
+            monitorActive: false,
+            revision: null,
+            error: null,
+          },
+          data: null,
+        };
+      }
+      try {
+        const data = await entry.fetchAuditEvents({
+          ...options.query,
+          offset: 0,
+          limit,
+        });
+        return {
+          status: {
+            hostId,
+            hostLabel,
+            mode: "full" as const,
+            monitorActive: false,
+            revision: null,
+            error: null,
+          },
+          data,
+        };
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        return {
+          status: {
+            hostId,
+            hostLabel,
+            mode: isUnsupportedRpcError(error) ? ("basic" as const) : ("offline" as const),
+            monitorActive: false,
+            revision: null,
+            error: msg,
+          },
+          data: null,
+        };
+      }
+    }),
+  );
+
+  for (const res of settled) {
+    hostStatuses.push(res.status);
+    if (!res.data) {
+      degradedHosts.push(res.status);
+      continue;
+    }
+    const { hostId, hostLabel } = res.status;
+    totalCount += res.data.totalCount;
+    if (res.data.hasMore) anyHostHasMore = true;
+    countsByRisk.high += res.data.countsByRisk.high;
+    countsByRisk.medium += res.data.countsByRisk.medium;
+    countsByRisk.info += res.data.countsByRisk.info;
+    for (const ev of res.data.events) {
+      events.push({ ...ev, hostId, hostLabel });
+    }
+  }
+
+  events.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+  const capped = events.slice(0, limit);
+  const hasMore = anyHostHasMore || events.length > limit;
+
+  return {
+    events: capped,
+    totalCount: Math.max(totalCount, events.length),
+    hasMore,
+    countsByRisk,
+    hostStatuses,
+    degradedHosts,
+  };
+}
+
+export async function exportFederatedAuditEvents(options: {
+  hosts: readonly TeamCollabHostEntry[];
+  hostLabels?: ReadonlyMap<string, string>;
+  selectedHostId?: string | null;
+  query: Partial<TeamCollabAuditExportInput>;
+  format: UsageExportFormat;
+}): Promise<{ content: string; rowCount: number; truncated: boolean }> {
+  const targets = resolveTargetHosts(options.hosts, options.selectedHostId);
+  if (targets.length === 1 && targets[0].exportAuditEvents) {
+    const res = await targets[0].exportAuditEvents({
+      ...options.query,
+      format: options.format,
+      limitRows: FEDERATED_EXPORT_LIMIT,
+    });
+    return {
+      content: res.content,
+      rowCount: res.rowCount,
+      truncated: Boolean(res.truncated),
+    };
+  }
+
+  const settled = await Promise.all(
+    targets.map(async (entry, idx) => {
+      const hostId = entry.hostId ?? `host_${idx}`;
+      const hostLabel = options.hostLabels?.get(hostId) ?? hostId;
+      if (!entry.exportAuditEvents) return null;
+      try {
+        const res = await entry.exportAuditEvents({
+          ...options.query,
+          format: "json",
+          limitRows: FEDERATED_EXPORT_LIMIT,
+        });
+        const parsed = JSON.parse(res.content) as {
+          truncated?: boolean;
+          events?: AuditEvent[];
+        };
+        return { hostId, hostLabel, parsed };
+      } catch {
+        return null;
+      }
+    }),
+  );
+
+  let anyTruncated = false;
+  const rows: FederatedAuditEvent[] = [];
+  for (const item of settled) {
+    if (!item) continue;
+    if (item.parsed.truncated) anyTruncated = true;
+    for (const ev of item.parsed.events ?? []) {
+      rows.push({ ...ev, hostId: item.hostId, hostLabel: item.hostLabel });
+    }
+  }
+  rows.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+  const capped = rows.slice(0, FEDERATED_EXPORT_LIMIT);
+  const truncated = anyTruncated || rows.length > capped.length;
+
+  if (options.format === "json") {
+    return {
+      content: `${JSON.stringify(
+        {
+          generatedAt: new Date().toISOString(),
+          truncated,
+          events: capped,
+        },
+        null,
+        2,
+      )}\n`,
+      rowCount: capped.length,
+      truncated,
+    };
+  }
+
+  const headers = [
+    "host_id",
+    "timestamp",
+    "audit_id",
+    "category",
+    "action",
+    "risk_level",
+    "actor_source",
+    "actor_id",
+    "actor_name",
+    "device_reader_id",
+    "target_owner_id",
+    "target_owner_name",
+    "workspace_id",
+    "agent_id",
+    "request_id",
+    "is_cross_member",
+    "is_persistent",
+    "summary",
+    "detail",
+  ];
+  const lines = [headers.join(",")];
+  for (const ev of capped) {
+    lines.push(
+      [
+        ev.hostId,
+        ev.timestamp,
+        ev.auditId,
+        ev.category,
+        ev.action,
+        ev.riskLevel,
+        ev.actorSource,
+        ev.actorId ?? "",
+        ev.actorName ?? "",
+        ev.deviceReaderId ?? "",
+        ev.targetOwnerId ?? "",
+        ev.targetOwnerName ?? "",
+        ev.workspaceId ?? "",
+        ev.agentId ?? "",
+        ev.requestId ?? "",
+        ev.isCrossMember ? "true" : "false",
+        ev.isPersistent ? "true" : "false",
+        ev.summary,
+        ev.detail ?? "",
+      ]
+        .map(escapeCsvCell)
+        .join(","),
+    );
+  }
+  return { content: `${lines.join("\n")}\n`, rowCount: capped.length, truncated };
 }

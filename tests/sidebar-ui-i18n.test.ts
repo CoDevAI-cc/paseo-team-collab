@@ -16,6 +16,11 @@ import {
 import { executeGuardedBatchArchive } from "../client/batch-archive-bar.js";
 import { matchesWorkspaceLinkSearch } from "../client/pr-links-screen.js";
 import {
+  resolveDateRangeFromPreset,
+  resolveDayTimestampWindow,
+  resolveHourTimestampWindow,
+} from "../client/ui-primitives.js";
+import {
   getLiveWorkspaceRecord,
   setLiveWorkspaceOwner,
   upsertLiveWorkspace,
@@ -162,6 +167,7 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
   it("enforces strict @getpaseo/plugin import boundaries and .js relative specifiers across sidebar client modules", () => {
     const checkedFiles = [
       "index.client.tsx",
+      "client/audit-view.tsx",
       "client/batch-archive-bar.tsx",
       "client/cross-host-handoff.ts",
       "client/federated-observability.ts",
@@ -502,5 +508,49 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
 
     setLiveWorkspaceOwner("ws_migrated_store_test", null, { migratedTo: null });
     expect(getLiveWorkspaceRecord("ws_migrated_store_test")?.migratedTo).toBeNull();
+  });
+
+  it("supports today preset timezone window, member today shortcut, audit view structure, and i18n parity", () => {
+    const todayRange = resolveDateRangeFromPreset("today");
+    expect(todayRange.fromDate).toBe(todayRange.toDate);
+    expect(todayRange.fromTimestamp).toBeTruthy();
+    expect(todayRange.toTimestamp).toBeTruthy();
+    expect(typeof todayRange.utcOffsetMinutes).toBe("number");
+
+    const dayWin = resolveDayTimestampWindow("2026-11-30");
+    expect(Date.parse(dayWin.toTimestamp!) - Date.parse(dayWin.fromTimestamp!)).toBe(
+      24 * 60 * 60 * 1000 - 1,
+    );
+
+    const hourWin = resolveHourTimestampWindow(14, new Date(2026, 10, 30, 9, 0, 0));
+    expect(Date.parse(hourWin.toTimestamp!) - Date.parse(hourWin.fromTimestamp!)).toBe(
+      60 * 60 * 1000 - 1,
+    );
+
+    const sidebarSrc = readFileSync(path.join(pluginRoot, "client/sidebar-view.tsx"), "utf8");
+    expect(sidebarSrc).toMatch(/tab:\s*"ledger",\s*range:\s*"today"/);
+
+    const auditSrc = readFileSync(path.join(pluginRoot, "client/audit-view.tsx"), "utf8");
+    expect(findMaxNestedPressableDepth(auditSrc)).toBeLessThanOrEqual(1);
+    expect(auditSrc).toContain("isComposing");
+
+    const usageSrc = readFileSync(path.join(pluginRoot, "client/usage-screen.tsx"), "utf8");
+    expect(findMaxNestedPressableDepth(usageSrc)).toBeLessThanOrEqual(1);
+    expect(usageSrc).toContain("isComposing");
+
+    // Full key + placeholder parity between en.json and zh-CN.json
+    const enLeaf = collectFlatLeafEntries(en as unknown as Record<string, unknown>);
+    const zhLeaf = collectFlatLeafEntries(zhCN as unknown as Record<string, unknown>);
+    expect([...zhLeaf.keys()].sort()).toEqual([...enLeaf.keys()].sort());
+    for (const [k, enVal] of enLeaf.entries()) {
+      const zhVal = zhLeaf.get(k) ?? "";
+      const enPlaceholders = [...enVal.matchAll(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g)]
+        .map((m) => m[1])
+        .sort();
+      const zhPlaceholders = [...zhVal.matchAll(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g)]
+        .map((m) => m[1])
+        .sort();
+      expect(zhPlaceholders, `placeholder mismatch on ${k}`).toEqual(enPlaceholders);
+    }
   });
 });

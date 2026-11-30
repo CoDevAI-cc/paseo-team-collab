@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
 import {
   createSystemBotOwnerMetadata,
   type TriagePermissionAction,
@@ -433,5 +434,124 @@ describe("in-place permission approval, quick reply guards & handoff brief forma
       lastActivityAt: "2026-11-28T10:01:00.000Z",
     });
     expect(keyLive).toBe("turn_99:loop:Edit");
+  });
+
+  it("records in_place_ui permission audit on host and succeeds even if audit RPC rejects", async () => {
+    const auditSpy = vi.fn(async () => ({
+      recorded: true,
+      auditId: "aud_perm_1",
+    }));
+    const reg = registerTeamCollabHost({
+      hostId: "srv_perm_audit",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "srv_perm_audit",
+        generatedAt: "2026-11-30T08:00:00.000Z",
+        teamName: "Team",
+        members: [],
+        workspaces: [],
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+        policies: {
+          enforceWorktreeOnCreate: false,
+          blockUnclaimedGitCommitPush: false,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+      }),
+      recordPermissionAudit: auditSpy,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    try {
+      const allowOnceAction: TriagePermissionAction = {
+        id: "allow_once",
+        label: "Allow once",
+        behavior: "allow",
+        variant: "secondary",
+        isPersistent: false,
+      };
+      const denyOnceAction: TriagePermissionAction = {
+        id: "deny",
+        label: "Deny",
+        behavior: "deny",
+        variant: "danger",
+        isPersistent: false,
+      };
+      const pendingAgent: LiveAgentSnapshotLike = {
+        id: "ag_p1",
+        workspaceId: "ws_p1",
+        status: "idle",
+        pendingPermissions: [
+          {
+            id: "req_p1",
+            kind: "tool",
+            name: "Bash",
+            detail: { type: "shell", command: "ls -la" },
+          },
+        ],
+      };
+      const clearedAgent: LiveAgentSnapshotLike = {
+        id: "ag_p1",
+        workspaceId: "ws_p1",
+        status: "running",
+        pendingPermissions: [],
+      };
+      const bob = makeMember("bob", "Bob");
+
+      const fake = makeFakeHandle([pendingAgent, clearedAgent]);
+      const res = await executeSafeInPlacePermission({
+        clientResolver: fake.resolver,
+        hostId: "srv_perm_audit",
+        agentId: "ag_p1",
+        workspaceId: "ws_p1",
+        requestId: "req_p1",
+        action: allowOnceAction,
+        owner: bob,
+        actingMemberId: "alice",
+        crossMemberChoice: "act_only",
+      });
+      expect(res.status).toBe("ok");
+      expect(auditSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          requestId: "req_p1",
+          agentId: "ag_p1",
+          workspaceId: "ws_p1",
+          behavior: "allow",
+          actorMemberId: "alice",
+          crossMemberChoice: "act_only",
+          targetOwnerId: "bob",
+          targetOwnerName: "Bob",
+          toolName: "Bash",
+          command: "ls -la",
+        }),
+      );
+
+      // Rejection must be non-blocking
+      auditSpy.mockRejectedValueOnce(new Error("rpc unavailable"));
+      const fake2 = makeFakeHandle([pendingAgent, clearedAgent]);
+      const res2 = await executeSafeInPlacePermission({
+        clientResolver: fake2.resolver,
+        hostId: "srv_perm_audit",
+        agentId: "ag_p1",
+        workspaceId: "ws_p1",
+        requestId: "req_p1",
+        action: denyOnceAction,
+        owner: bob,
+        actingMemberId: "alice",
+        crossMemberChoice: "act_only",
+      });
+      expect(res2.status).toBe("ok");
+    } finally {
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+    }
   });
 });

@@ -35,7 +35,7 @@ import { HandoffBriefCard } from "./handoff-card.js";
 import { isHandoffRpcUnsupportedError } from "./host-registry.js";
 import { formatHandoffConflictMessage, messages } from "./messages.js";
 import { ActionButton, monoFontFamily, StatusTag, type StatusTone } from "./ui-primitives.js";
-import { useDefaultMemberId } from "./web.js";
+import { getDeviceReaderId, useDefaultMemberId } from "./web.js";
 import {
   notifyRosterUpdated,
   setLiveWorkspaceOwner,
@@ -444,6 +444,8 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
         const res = await assignWorkspace({
           workspaceId,
           memberId,
+          actorMemberId: defaultMemberId,
+          deviceReaderId: getDeviceReaderId(),
         });
         setLiveWorkspaceOwner(workspaceId, res.owner, {
           isWorktree: res.isWorktree,
@@ -492,6 +494,8 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
         const syncRes = await syncHostAccounts({
           loginNames: [`${acc.source}:${acc.loginName}`],
           overwriteExistingCredentials: false,
+          actorMemberId: defaultMemberId,
+          deviceReaderId: getDeviceReaderId(),
         });
         setMembers(syncRes.members);
         setDiscoveredAccounts(syncRes.discoveredAccounts);
@@ -501,6 +505,8 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
         const assignRes = await assignWorkspace({
           workspaceId,
           memberId: targetMemberId,
+          actorMemberId: defaultMemberId,
+          deviceReaderId: getDeviceReaderId(),
         });
         setLiveWorkspaceOwner(workspaceId, assignRes.owner, {
           isWorktree: assignRes.isWorktree,

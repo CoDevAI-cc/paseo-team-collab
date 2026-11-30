@@ -23,7 +23,7 @@ import {
   type IdentityColorName,
 } from "../shared/identity-palette.js";
 
-export type DateRangePreset = "7d" | "30d" | "90d" | "all";
+export type DateRangePreset = "today" | "7d" | "30d" | "90d" | "all";
 
 export function monoFontFamily(platform: PluginHostProps["layout"]["platform"]): string {
   if (platform === "ios") return "Menlo";
@@ -155,25 +155,97 @@ function toYmdLocal(date: Date): string {
   return `${year}-${month}-${day}`;
 }
 
-export function resolveDateRangeFromPreset(preset: DateRangePreset): {
+export interface ResolvedDateRangeWindow {
   fromDate?: string;
   toDate?: string;
-} {
-  if (preset === "all") {
-    return {};
+  fromTimestamp?: string;
+  toTimestamp?: string;
+  utcOffsetMinutes?: number;
+}
+
+export function resolveDayTimestampWindow(
+  ymd: string,
+  referenceNow: Date = new Date(),
+): ResolvedDateRangeWindow {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd.trim());
+  const utcOffsetMinutes = -referenceNow.getTimezoneOffset();
+  if (!match) {
+    return { fromDate: ymd, toDate: ymd, utcOffsetMinutes };
   }
-  const now = new Date();
-  const toDate = toYmdLocal(now);
+  const year = Number(match[1]);
+  const month = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  const start = new Date(year, month, day, 0, 0, 0, 0);
+  const end = new Date(year, month, day, 23, 59, 59, 999);
+  return {
+    fromDate: ymd,
+    toDate: ymd,
+    fromTimestamp: start.toISOString(),
+    toTimestamp: end.toISOString(),
+    utcOffsetMinutes,
+  };
+}
+
+export function resolveHourTimestampWindow(
+  hour: number,
+  referenceNow: Date = new Date(),
+): ResolvedDateRangeWindow {
+  const safeHour = Math.max(0, Math.min(23, Math.trunc(hour)));
+  const ymd = toYmdLocal(referenceNow);
+  const start = new Date(
+    referenceNow.getFullYear(),
+    referenceNow.getMonth(),
+    referenceNow.getDate(),
+    safeHour,
+    0,
+    0,
+    0,
+  );
+  const end = new Date(
+    referenceNow.getFullYear(),
+    referenceNow.getMonth(),
+    referenceNow.getDate(),
+    safeHour,
+    59,
+    59,
+    999,
+  );
+  return {
+    fromDate: ymd,
+    toDate: ymd,
+    fromTimestamp: start.toISOString(),
+    toTimestamp: end.toISOString(),
+    utcOffsetMinutes: -referenceNow.getTimezoneOffset(),
+  };
+}
+
+export function resolveDateRangeFromPreset(
+  preset: DateRangePreset,
+  referenceNow: Date = new Date(),
+): ResolvedDateRangeWindow {
+  const utcOffsetMinutes = -referenceNow.getTimezoneOffset();
+  if (preset === "all") {
+    return { utcOffsetMinutes };
+  }
+  const toDate = toYmdLocal(referenceNow);
+  if (preset === "today") {
+    return resolveDayTimestampWindow(toDate, referenceNow);
+  }
   let daysBack = 89;
   if (preset === "7d") {
     daysBack = 6;
   } else if (preset === "30d") {
     daysBack = 29;
   }
-  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysBack);
+  const start = new Date(
+    referenceNow.getFullYear(),
+    referenceNow.getMonth(),
+    referenceNow.getDate() - daysBack,
+  );
   return {
     fromDate: toYmdLocal(start),
     toDate,
+    utcOffsetMinutes,
   };
 }
 

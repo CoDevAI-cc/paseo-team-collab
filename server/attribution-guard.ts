@@ -802,12 +802,23 @@ interface LockContextState {
   workspaceKeys: Set<string>;
 }
 
+export interface PermissionBlockedAuditInfo {
+  requestId: string;
+  agentId: string;
+  workspaceId: string | null;
+  ownerId: string | null;
+  ownerName: string | null;
+  command: string;
+  denyReason: "migrated" | "unclaimed" | "shared_main_checkout";
+}
+
 export interface AttributionGuardOptions {
   secretStore: SecretStore;
   gitConfigurator: GitConfigurator;
   getPolicies: () => TeamCollabPolicies;
   getSettingsMembers: () => readonly TeamMemberProfile[];
   onKnownRepoDirectory?: (cwd: string) => void;
+  onPermissionBlocked?: (info: PermissionBlockedAuditInfo) => void;
   interruptWaitTimeoutMs?: number;
   interruptPollIntervalMs?: number;
 }
@@ -879,6 +890,7 @@ export class AttributionGuard {
   private readonly getPolicies: () => TeamCollabPolicies;
   private readonly getSettingsMembers: () => readonly TeamMemberProfile[];
   private readonly onKnownRepoDirectory?: (cwd: string) => void;
+  private readonly onPermissionBlocked?: (info: PermissionBlockedAuditInfo) => void;
   private readonly interruptWaitTimeoutMs: number;
   private readonly interruptPollIntervalMs: number;
 
@@ -903,6 +915,7 @@ export class AttributionGuard {
     this.getPolicies = options.getPolicies;
     this.getSettingsMembers = options.getSettingsMembers;
     this.onKnownRepoDirectory = options.onKnownRepoDirectory;
+    this.onPermissionBlocked = options.onPermissionBlocked;
     this.interruptWaitTimeoutMs =
       options.interruptWaitTimeoutMs ?? DEFAULT_INTERRUPT_WAIT_TIMEOUT_MS;
     this.interruptPollIntervalMs =
@@ -2574,6 +2587,15 @@ export class AttributionGuard {
             message: buildMigratedPermissionDenyMessage(migratedTo),
           },
         });
+        this.onPermissionBlocked?.({
+          requestId: payload.request.id,
+          agentId: agent.id,
+          workspaceId: workspaceId ?? agent.workspaceId,
+          ownerId: owner?.id ?? null,
+          ownerName: owner?.name ?? null,
+          command,
+          denyReason: "migrated",
+        });
       } catch {
         // Ignore permission race if already resolved
       }
@@ -2610,6 +2632,15 @@ export class AttributionGuard {
           behavior: "deny",
           message: buildPermissionDenyMessage(denyReason),
         },
+      });
+      this.onPermissionBlocked?.({
+        requestId: payload.request.id,
+        agentId: agent.id,
+        workspaceId: workspaceId ?? agent.workspaceId,
+        ownerId: owner?.id ?? null,
+        ownerName: owner?.name ?? null,
+        command,
+        denyReason,
       });
     } catch {
       // Ignore permission race if already resolved

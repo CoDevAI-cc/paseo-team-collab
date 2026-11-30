@@ -700,7 +700,11 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const handleOpenUsageForMember = useCallback(
     (sec: SidebarGroupSection) => {
       closeAllMenus();
-      const params = sec.ownerId ? { memberId: sec.ownerId } : undefined;
+      const params: Record<string, string> = {
+        tab: "ledger",
+        range: "today",
+        ...(sec.ownerId ? { memberId: sec.ownerId } : {}),
+      };
       for (const item of sec.items) {
         const hostEntry = getTeamCollabHostEntry(item.hostId);
         if (hostEntry) {

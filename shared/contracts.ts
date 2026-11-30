@@ -324,6 +324,8 @@ export const teamCollabSyncHostAccountsRpc = defineRpc({
       loginNames: z.array(z.string()).optional(),
       overwriteExistingCredentials: z.boolean().default(false),
       targetMemberId: TeamMemberIdSchema.optional(),
+      actorMemberId: z.string().trim().min(1).nullable().optional(),
+      deviceReaderId: z.string().trim().min(1).nullable().optional(),
     })
     .refine(
       (val) => !val.targetMemberId || (Array.isArray(val.loginNames) && val.loginNames.length > 0),
@@ -346,6 +348,8 @@ export const teamCollabMemberUpsertRpc = defineRpc({
   input: z.object({
     member: TeamMemberProfileSchema,
     credentials: MemberCredentialsInputSchema.optional(),
+    actorMemberId: z.string().trim().min(1).nullable().optional(),
+    deviceReaderId: z.string().trim().min(1).nullable().optional(),
   }),
   output: z.object({
     member: RosterMemberStatusSchema,
@@ -357,6 +361,8 @@ export const teamCollabMemberRemoveRpc = defineRpc({
   name: "team_collab.member.remove.request",
   input: z.object({
     memberId: TeamMemberIdSchema,
+    actorMemberId: z.string().trim().min(1).nullable().optional(),
+    deviceReaderId: z.string().trim().min(1).nullable().optional(),
   }),
   output: z.object({
     memberId: z.string(),
@@ -369,6 +375,8 @@ export const teamCollabWorkspaceAssignRpc = defineRpc({
   input: z.object({
     workspaceId: z.string().min(1),
     memberId: z.string().min(1).nullable(),
+    actorMemberId: z.string().trim().min(1).nullable().optional(),
+    deviceReaderId: z.string().trim().min(1).nullable().optional(),
   }),
   output: z.object({
     workspaceId: z.string(),
@@ -792,13 +800,83 @@ export const RecentTurnRecordSchema = z.object({
 });
 export type RecentTurnRecord = z.infer<typeof RecentTurnRecordSchema>;
 
+export const UNASSIGNED_WORKSPACE_ID = "(no-workspace)" as const;
+
+export const WorkspaceUsageDetailSchema = z.object({
+  workspaceId: z.string(),
+  branch: z.string().nullable().default(null),
+  ownerId: z.string(),
+  ownerName: z.string(),
+  turns: z.number().int().nonnegative(),
+  completedTurns: z.number().int().nonnegative(),
+  failedTurns: z.number().int().nonnegative(),
+  inputTokens: z.number().int().nonnegative(),
+  cachedInputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  totalCostUsd: z.number().nonnegative(),
+  durationMs: z.number().int().nonnegative(),
+  zeroChangeTurns: z.number().int().nonnegative().default(0),
+});
+export type WorkspaceUsageDetail = z.infer<typeof WorkspaceUsageDetailSchema>;
+
+export const ModelUsageDetailSchema = z.object({
+  provider: z.string(),
+  model: z.string(),
+  turns: z.number().int().nonnegative(),
+  completedTurns: z.number().int().nonnegative(),
+  failedTurns: z.number().int().nonnegative(),
+  inputTokens: z.number().int().nonnegative(),
+  cachedInputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  totalCostUsd: z.number().nonnegative(),
+  durationMs: z.number().int().nonnegative(),
+});
+export type ModelUsageDetail = z.infer<typeof ModelUsageDetailSchema>;
+
+export const HourlyUsagePointSchema = z.object({
+  hour: z.number().int().min(0).max(23),
+  turns: z.number().int().nonnegative(),
+  completedTurns: z.number().int().nonnegative(),
+  failedTurns: z.number().int().nonnegative(),
+  inputTokens: z.number().int().nonnegative(),
+  cachedInputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  totalCostUsd: z.number().nonnegative(),
+  durationMs: z.number().int().nonnegative(),
+});
+export type HourlyUsagePoint = z.infer<typeof HourlyUsagePointSchema>;
+
+export const UsageEfficiencySummarySchema = z.object({
+  failedCostUsd: z.number().nonnegative(),
+  failedTurns: z.number().int().nonnegative(),
+  canceledTurns: z.number().int().nonnegative(),
+  zeroChangeHighCostTurns: z.number().int().nonnegative(),
+  zeroChangeCostUsd: z.number().nonnegative(),
+  cacheEligibleInputTokens: z.number().int().nonnegative(),
+  cachedInputTokens: z.number().int().nonnegative(),
+  cacheHitRatePct: z.number().min(0).max(100),
+});
+export type UsageEfficiencySummary = z.infer<typeof UsageEfficiencySummarySchema>;
+
+export const UsageExportScopeSchema = z.enum(["rollups", "turns"]);
+export type UsageExportScope = z.infer<typeof UsageExportScopeSchema>;
+
 export const teamCollabUsageQueryRpc = defineRpc({
   name: "team_collab.usage.query.request",
   input: z
     .object({
       fromDate: DateStringSchema.optional(),
       toDate: DateStringSchema.optional(),
+      fromTimestamp: z.string().min(1).optional(),
+      toTimestamp: z.string().min(1).optional(),
+      utcOffsetMinutes: z.number().int().min(-840).max(840).optional(),
       memberId: z.string().min(1).optional(),
+      workspaceId: z.string().min(1).optional(),
+      provider: z.string().min(1).optional(),
+      model: z.string().min(1).optional(),
+      stopKind: TurnStopKindSchema.optional(),
+      searchQuery: z.string().max(200).optional(),
+      offsetTurns: z.number().int().min(0).max(50_000).optional(),
       limitTurns: z.number().int().min(1).max(500).default(50),
     })
     .default({ limitTurns: 50 }),
@@ -808,6 +886,12 @@ export const teamCollabUsageQueryRpc = defineRpc({
     dailySeries: z.array(DailyUsagePointSchema),
     recentTurns: z.array(RecentTurnRecordSchema),
     budgetStatuses: z.array(BudgetStatusEntrySchema).optional(),
+    byWorkspace: z.array(WorkspaceUsageDetailSchema).optional(),
+    byModel: z.array(ModelUsageDetailSchema).optional(),
+    hourlySeries: z.array(HourlyUsagePointSchema).optional(),
+    efficiency: UsageEfficiencySummarySchema.optional(),
+    hasMoreTurns: z.boolean().optional(),
+    totalMatchingTurns: z.number().int().nonnegative().optional(),
   }),
 });
 
@@ -820,7 +904,17 @@ export const teamCollabUsageExportRpc = defineRpc({
     .object({
       fromDate: DateStringSchema.optional(),
       toDate: DateStringSchema.optional(),
+      fromTimestamp: z.string().min(1).optional(),
+      toTimestamp: z.string().min(1).optional(),
+      utcOffsetMinutes: z.number().int().min(-840).max(840).optional(),
       memberId: z.string().min(1).optional(),
+      workspaceId: z.string().min(1).optional(),
+      provider: z.string().min(1).optional(),
+      model: z.string().min(1).optional(),
+      stopKind: TurnStopKindSchema.optional(),
+      searchQuery: z.string().max(200).optional(),
+      scope: UsageExportScopeSchema.optional(),
+      limitRows: z.number().int().min(1).max(10_000).optional(),
       format: UsageExportFormatSchema.default("csv"),
     })
     .default({ format: "csv" }),
@@ -829,6 +923,136 @@ export const teamCollabUsageExportRpc = defineRpc({
     filename: z.string(),
     content: z.string(),
     rowCount: z.number().int().nonnegative(),
+    truncated: z.boolean().optional(),
+  }),
+});
+
+export const AuditCategorySchema = z.enum([
+  "permission",
+  "policy_guard",
+  "member_admin",
+  "policy_change",
+  "workspace_lifecycle",
+  "handoff",
+  "budget_alert",
+]);
+export type AuditCategory = z.infer<typeof AuditCategorySchema>;
+
+export const AuditRiskLevelSchema = z.enum(["high", "medium", "info"]);
+export type AuditRiskLevel = z.infer<typeof AuditRiskLevelSchema>;
+
+export const AuditActorSourceSchema = z.enum([
+  "plugin_rpc",
+  "in_place_ui",
+  "policy_guard",
+  "native_session",
+  "settings_sync",
+  "system",
+]);
+export type AuditActorSource = z.infer<typeof AuditActorSourceSchema>;
+
+export const AuditEventSchema = z.object({
+  auditId: z.string().min(1),
+  timestamp: z.string().min(1),
+  date: DateStringSchema,
+  category: AuditCategorySchema,
+  action: z.string().min(1),
+  riskLevel: AuditRiskLevelSchema,
+  actorSource: AuditActorSourceSchema,
+  actorId: z.string().nullable().default(null),
+  actorName: z.string().nullable().default(null),
+  deviceReaderId: z.string().nullable().default(null),
+  targetOwnerId: z.string().nullable().default(null),
+  targetOwnerName: z.string().nullable().default(null),
+  workspaceId: z.string().nullable().default(null),
+  agentId: z.string().nullable().default(null),
+  requestId: z.string().nullable().default(null),
+  isCrossMember: z.boolean().default(false),
+  isPersistent: z.boolean().default(false),
+  summary: z.string(),
+  detail: z.string().nullable().default(null),
+});
+export type AuditEvent = z.infer<typeof AuditEventSchema>;
+
+export const AuditRiskCountsSchema = z.object({
+  high: z.number().int().nonnegative().default(0),
+  medium: z.number().int().nonnegative().default(0),
+  info: z.number().int().nonnegative().default(0),
+});
+export type AuditRiskCounts = z.infer<typeof AuditRiskCountsSchema>;
+
+export const teamCollabAuditRecordPermissionRpc = defineRpc({
+  name: "team_collab.audit.record_permission.request",
+  input: z.object({
+    requestId: z.string().trim().min(1),
+    agentId: z.string().trim().min(1),
+    workspaceId: z.string().trim().min(1).nullable().optional(),
+    behavior: z.enum(["allow", "deny"]),
+    actionLabel: z.string().trim().max(120).optional(),
+    isPersistent: z.boolean().default(false),
+    actorMemberId: z.string().trim().min(1).nullable().optional(),
+    deviceReaderId: z.string().trim().min(1).nullable().optional(),
+    crossMemberChoice: z.enum(["act_only", "takeover_and_act"]).nullable().optional(),
+    targetOwnerId: z.string().trim().min(1).nullable().optional(),
+    targetOwnerName: z.string().trim().min(1).nullable().optional(),
+    command: z.string().max(1000).nullable().optional(),
+    filePath: z.string().max(1000).nullable().optional(),
+    toolName: z.string().max(200).nullable().optional(),
+  }),
+  output: z.object({
+    recorded: z.boolean(),
+    auditId: z.string().nullable().default(null),
+  }),
+});
+
+export const teamCollabAuditQueryRpc = defineRpc({
+  name: "team_collab.audit.query.request",
+  input: z
+    .object({
+      fromDate: DateStringSchema.optional(),
+      toDate: DateStringSchema.optional(),
+      fromTimestamp: z.string().min(1).optional(),
+      toTimestamp: z.string().min(1).optional(),
+      category: AuditCategorySchema.optional(),
+      riskLevel: AuditRiskLevelSchema.optional(),
+      memberId: z.string().min(1).optional(),
+      workspaceId: z.string().min(1).optional(),
+      searchQuery: z.string().max(200).optional(),
+      limit: z.number().int().min(1).max(500).optional(),
+      offset: z.number().int().min(0).max(50_000).optional(),
+    })
+    .default({}),
+  output: z.object({
+    events: z.array(AuditEventSchema),
+    totalCount: z.number().int().nonnegative(),
+    hasMore: z.boolean(),
+    countsByRisk: AuditRiskCountsSchema,
+  }),
+});
+
+export const teamCollabAuditExportRpc = defineRpc({
+  name: "team_collab.audit.export.request",
+  input: z
+    .object({
+      fromDate: DateStringSchema.optional(),
+      toDate: DateStringSchema.optional(),
+      fromTimestamp: z.string().min(1).optional(),
+      toTimestamp: z.string().min(1).optional(),
+      category: AuditCategorySchema.optional(),
+      riskLevel: AuditRiskLevelSchema.optional(),
+      memberId: z.string().min(1).optional(),
+      workspaceId: z.string().min(1).optional(),
+      searchQuery: z.string().max(200).optional(),
+      format: UsageExportFormatSchema.optional(),
+      limitRows: z.number().int().min(1).max(10_000).optional(),
+    })
+    .default({}),
+  output: z.object({
+    format: UsageExportFormatSchema,
+    filename: z.string(),
+    content: z.string(),
+    rowCount: z.number().int().nonnegative(),
+    truncated: z.boolean().optional(),
   }),
 });
 
@@ -1238,6 +1462,16 @@ export type TeamCollabUsageQueryInput = z.infer<typeof teamCollabUsageQueryRpc.i
 export type TeamCollabUsageQueryOutput = z.infer<typeof teamCollabUsageQueryRpc.output>;
 export type TeamCollabUsageExportInput = z.infer<typeof teamCollabUsageExportRpc.input>;
 export type TeamCollabUsageExportOutput = z.infer<typeof teamCollabUsageExportRpc.output>;
+export type TeamCollabAuditRecordPermissionInput = z.infer<
+  typeof teamCollabAuditRecordPermissionRpc.input
+>;
+export type TeamCollabAuditRecordPermissionOutput = z.infer<
+  typeof teamCollabAuditRecordPermissionRpc.output
+>;
+export type TeamCollabAuditQueryInput = z.infer<typeof teamCollabAuditQueryRpc.input>;
+export type TeamCollabAuditQueryOutput = z.infer<typeof teamCollabAuditQueryRpc.output>;
+export type TeamCollabAuditExportInput = z.infer<typeof teamCollabAuditExportRpc.input>;
+export type TeamCollabAuditExportOutput = z.infer<typeof teamCollabAuditExportRpc.output>;
 export type TeamCollabSidebarSnapshotInput = z.infer<typeof teamCollabSidebarSnapshotRpc.input>;
 export type TeamCollabSidebarSnapshotOutput = Omit<
   z.infer<typeof teamCollabSidebarSnapshotRpc.output>,
@@ -1821,6 +2055,7 @@ export const teamCollabHandoffCrossHostUnlockRpc = defineRpc({
   input: z.object({
     workspaceId: z.string().trim().min(1),
     actorMemberId: z.string().trim().min(1).nullable().optional(),
+    deviceReaderId: z.string().trim().min(1).nullable().optional(),
     reason: z.string().max(500).nullable().optional(),
   }),
   output: z.object({

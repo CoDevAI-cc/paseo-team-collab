@@ -7,6 +7,9 @@ import {
   parseWorkspaceMigratedToMetadata,
   parseWorkspaceOwnerMetadata,
   SYSTEM_BOT_MEMBER_ID,
+  teamCollabAuditExportRpc,
+  teamCollabAuditQueryRpc,
+  teamCollabAuditRecordPermissionRpc,
   teamCollabHandoffAnnotateRpc,
   teamCollabHandoffClaimRpc,
   teamCollabHandoffCreateRpc,
@@ -59,7 +62,12 @@ import {
 import { TeamCollabSettingsScreen } from "./client/settings-screen.js";
 import { TeamCollabSidebar } from "./client/sidebar-view.js";
 import { TeamSidebarFooterItem, TeamUsageScreen } from "./client/usage-screen.js";
-import { getDefaultMemberId, readLocalHostIds, setDefaultMemberId } from "./client/web.js";
+import {
+  getDefaultMemberId,
+  getDeviceReaderId,
+  readLocalHostIds,
+  setDefaultMemberId,
+} from "./client/web.js";
 import { WorkspaceOwnerBadge } from "./client/workspace-indicators.js";
 import {
   getLiveWorkspaceRecord,
@@ -126,6 +134,8 @@ export default function contribute(client: PluginClientContext) {
       const res = await client.rpc(teamCollabWorkspaceAssignRpc, {
         workspaceId,
         memberId,
+        actorMemberId: getDefaultMemberId(),
+        deviceReaderId: getDeviceReaderId(),
       });
       setLiveWorkspaceOwner(workspaceId, res.owner, {
         isWorktree: res.isWorktree,
@@ -165,6 +175,19 @@ export default function contribute(client: PluginClientContext) {
     exportUsageLedger: (input) =>
       client.rpc(teamCollabUsageExportRpc, {
         format: "csv",
+        ...input,
+      }),
+    recordPermissionAudit: (input) => client.rpc(teamCollabAuditRecordPermissionRpc, input),
+    fetchAuditEvents: (input) =>
+      client.rpc(teamCollabAuditQueryRpc, {
+        limit: 60,
+        offset: 0,
+        ...input,
+      }),
+    exportAuditEvents: (input) =>
+      client.rpc(teamCollabAuditExportRpc, {
+        format: "csv",
+        limitRows: 10_000,
         ...input,
       }),
     setNotificationFilter: (filter) => client.rpc(teamCollabNotificationFilterSetRpc, filter),
@@ -243,7 +266,11 @@ export default function contribute(client: PluginClientContext) {
       return res;
     },
     unlockCrossHostWorkspace: async (input) => {
-      const res = await client.rpc(teamCollabHandoffCrossHostUnlockRpc, input);
+      const res = await client.rpc(teamCollabHandoffCrossHostUnlockRpc, {
+        actorMemberId: getDefaultMemberId(),
+        deviceReaderId: getDeviceReaderId(),
+        ...input,
+      });
       if (res.ok && res.unlocked) {
         const prevLive = getLiveWorkspaceRecord(input.workspaceId);
         setLiveWorkspaceOwner(input.workspaceId, prevLive?.owner ?? null, {
@@ -411,6 +438,18 @@ export default function contribute(client: PluginClientContext) {
     );
     cleanups.push(
       client.addCommandCenterItem({
+        id: "team-collab-open-audit",
+        title: messages.message("command.openAudit"),
+        icon: "ShieldAlert",
+        context: "global",
+        keywords: ["team", "audit", "security", "permission", "log", "guard"],
+        onSelect({ openScreen }) {
+          openScreen({ screenId: TEAM_USAGE_SCREEN_ID, params: { tab: "audit" } });
+        },
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
         id: "team-collab-open-handoff",
         title: messages.message("command.openHandoff"),
         icon: "ArrowRightLeft",
@@ -539,6 +578,8 @@ export default function contribute(client: PluginClientContext) {
             const res = await context.rpc(teamCollabWorkspaceAssignRpc, {
               workspaceId: context.workspace.id,
               memberId: null,
+              actorMemberId: getDefaultMemberId(),
+              deviceReaderId: getDeviceReaderId(),
             });
             setLiveWorkspaceOwner(context.workspace.id, res.owner, {
               isWorktree: res.isWorktree,
@@ -561,6 +602,8 @@ export default function contribute(client: PluginClientContext) {
             const res = await context.rpc(teamCollabWorkspaceAssignRpc, {
               workspaceId: context.workspace.id,
               memberId: cleaned,
+              actorMemberId: getDefaultMemberId(),
+              deviceReaderId: getDeviceReaderId(),
             });
             setLiveWorkspaceOwner(context.workspace.id, res.owner, {
               isWorktree: res.isWorktree,
@@ -587,6 +630,8 @@ export default function contribute(client: PluginClientContext) {
             const res = await context.rpc(teamCollabWorkspaceAssignRpc, {
               workspaceId: context.workspace.id,
               memberId: defaultMember,
+              actorMemberId: defaultMember,
+              deviceReaderId: getDeviceReaderId(),
             });
             setLiveWorkspaceOwner(context.workspace.id, res.owner, {
               isWorktree: res.isWorktree,

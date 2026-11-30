@@ -17,11 +17,16 @@ import {
   TEAM_COLLAB_LINEAGE_ID_META_KEY,
   TEAM_COLLAB_MIGRATED_TO_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
+  teamCollabAuditExportRpc,
+  teamCollabAuditQueryRpc,
+  teamCollabAuditRecordPermissionRpc,
+  teamCollabMemberRemoveRpc,
   teamCollabMemberUpsertRpc,
   teamCollabRosterStatusRpc,
   teamCollabUsageExportRpc,
   teamCollabUsageQueryRpc,
   teamCollabWorkspaceAssignRpc,
+  UNASSIGNED_WORKSPACE_ID,
 } from "../shared/contracts.js";
 import { CacheWarmthInspector } from "../server/cache-warmth.js";
 import { TriageMonitor } from "../server/triage-monitor.js";
@@ -1631,5 +1636,709 @@ describe("UsageLedger (node:sqlite) & full plugin integration", () => {
 
     ledgerA.close();
     ledgerB.close();
+  });
+
+  it("supports today/timezone timestamp windows, hourlySeries, byWorkspace/byModel, efficiency, pagination, scoped exports, and audit_events governance", async () => {
+    let auditRetentionDays = 30;
+    const ledger = new UsageLedger({
+      dataDir,
+      getRetentionDays: () => 90,
+      getAuditRetentionDays: () => auditRetentionDays,
+    });
+
+    const alice = {
+      id: "alice",
+      name: "Alice",
+      email: "alice@team.local",
+      kind: "member" as const,
+      assignedAt: "2026-11-28T00:00:00.000Z",
+    };
+    const bob = {
+      id: "bob",
+      name: "Bob",
+      email: "bob@team.local",
+      kind: "member" as const,
+      assignedAt: "2026-11-28T00:00:00.000Z",
+    };
+
+    // UTC+8 (480 min) local day 2026-11-30 spans 2026-11-29T16:00:00.000Z .. 2026-11-30T15:59:59.999Z
+    // Local 01:30 = 2026-11-29T17:30:00.000Z (hour=1 in UTC+8)
+    ledger.recordTurnEnd({
+      agentId: "ag_tz_1",
+      turnId: "t_tz_1",
+      finishedAt: "2026-11-29T17:30:00.000Z",
+      owner: alice,
+      workspaceId: "ws_alpha",
+      branch: "feat/today",
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      currentUsage: {
+        inputTokens: 1000,
+        cachedInputTokens: 500,
+        outputTokens: 200,
+        totalCostUsd: 0.2,
+      },
+      outcome: "completed",
+      promptPreview: "Implement today ledger filter",
+      changedFiles: {
+        files: ["client/usage-screen.tsx"],
+        totalFiles: 1,
+        editCount: 1,
+        shellCount: 0,
+      },
+      stopKind: "asks_user",
+    });
+
+    // Local 14:15 = 2026-11-30T06:15:00.000Z (hour=14 in UTC+8), 0-file high-cost failed turn ($0.15 >= $0.05)
+    ledger.recordTurnEnd({
+      agentId: "ag_tz_1",
+      turnId: "t_tz_2",
+      finishedAt: "2026-11-30T06:15:00.000Z",
+      owner: bob,
+      workspaceId: "ws_beta",
+      branch: "fix/retry",
+      provider: "codex",
+      model: "gpt-5.3-codex",
+      currentUsage: {
+        inputTokens: 2000,
+        cachedInputTokens: 500,
+        outputTokens: 400,
+        totalCostUsd: 0.15,
+      },
+      outcome: "failed",
+      promptPreview: "Debug failing database migration",
+      changedFiles: { files: [], totalFiles: 0, editCount: 0, shellCount: 2 },
+      stopKind: "failed",
+    });
+
+    // Subscription / $0 turn inside local day 2026-11-30
+    ledger.recordTurnEnd({
+      agentId: "ag_tz_2",
+      turnId: "t_tz_3",
+      finishedAt: "2026-11-30T06:45:00.000Z",
+      owner: bob,
+      workspaceId: "ws_alpha",
+      branch: "feat/today",
+      provider: "codex",
+      model: "gpt-5.3-sub",
+      currentUsage: {
+        inputTokens: 600,
+        cachedInputTokens: 300,
+        outputTokens: 100,
+        totalCostUsd: 0,
+      },
+      outcome: "completed",
+      promptPreview: "Subscription quota test",
+      stopKind: "completed",
+    });
+
+    // Outside local day window (local 2026-11-29 23:00 = 2026-11-29T15:00:00.000Z)
+    ledger.recordTurnEnd({
+      agentId: "ag_tz_3",
+      turnId: "t_tz_old",
+      finishedAt: "2026-11-29T15:00:00.000Z",
+      owner: alice,
+      workspaceId: "ws_alpha",
+      branch: "main",
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      currentUsage: {
+        inputTokens: 5000,
+        cachedInputTokens: 0,
+        outputTokens: 500,
+        totalCostUsd: 1.0,
+      },
+      outcome: "completed",
+      promptPreview: "Yesterday turn outside local window",
+      stopKind: "completed",
+    });
+
+    const todayWindow = {
+      fromDate: "2026-11-30",
+      toDate: "2026-11-30",
+      fromTimestamp: "2026-11-29T16:00:00.000Z",
+      toTimestamp: "2026-11-30T15:59:59.999Z",
+      utcOffsetMinutes: 480,
+    };
+
+    const todayUsage = await ledger.queryUsage({
+      ...todayWindow,
+      limitTurns: 2,
+      offsetTurns: 0,
+    });
+    expect(todayUsage.totals.turns).toBe(3);
+    expect(todayUsage.totals.failedTurns).toBe(1);
+    expect(todayUsage.totals.totalCostUsd).toBeCloseTo(0.35, 6);
+    expect(todayUsage.totalMatchingTurns).toBe(3);
+    expect(todayUsage.hasMoreTurns).toBe(true);
+    expect(todayUsage.recentTurns).toHaveLength(2);
+
+    // Hourly buckets mapped to UTC+8
+    expect(todayUsage.hourlySeries).toHaveLength(24);
+    expect(todayUsage.hourlySeries?.[1]?.turns).toBe(1);
+    expect(todayUsage.hourlySeries?.[1]?.totalCostUsd).toBeCloseTo(0.2, 6);
+    expect(todayUsage.hourlySeries?.[14]?.turns).toBe(2);
+    expect(todayUsage.hourlySeries?.[14]?.failedTurns).toBe(1);
+
+    // Efficiency & multi-dim breakdowns
+    expect(todayUsage.efficiency?.failedTurns).toBe(1);
+    expect(todayUsage.efficiency?.failedCostUsd).toBeCloseTo(0.15, 6);
+    expect(todayUsage.efficiency?.zeroChangeHighCostTurns).toBe(1);
+    expect(todayUsage.efficiency?.cacheHitRatePct).toBeCloseTo(26.5, 1);
+
+    expect(todayUsage.byWorkspace?.map((w) => w.workspaceId)).toEqual(["ws_alpha", "ws_beta"]);
+    expect(todayUsage.byModel?.map((m) => m.model)).toEqual([
+      "claude-sonnet-4-5",
+      "gpt-5.3-codex",
+      "gpt-5.3-sub",
+    ]);
+    const subModel = todayUsage.byModel?.find((m) => m.model === "gpt-5.3-sub");
+    expect(subModel?.turns).toBe(1);
+    expect(subModel?.totalCostUsd).toBe(0);
+
+    // Pagination page 2 + filtered query
+    const page2 = await ledger.queryUsage({ ...todayWindow, limitTurns: 2, offsetTurns: 2 });
+    expect(page2.recentTurns).toHaveLength(1);
+    expect(page2.hasMoreTurns).toBe(false);
+
+    const filteredTurns = await ledger.queryUsage({
+      ...todayWindow,
+      workspaceId: "ws_beta",
+      stopKind: "failed",
+      searchQuery: "migration",
+      limitTurns: 50,
+    });
+    expect(filteredTurns.totalMatchingTurns).toBe(1);
+    expect(filteredTurns.recentTurns[0]?.turnId).toBe("t_tz_2");
+
+    // Scoped exports: turns (truncated when limitRows < total) & rollups
+    const turnsCsv = await ledger.exportUsage({
+      ...todayWindow,
+      scope: "turns",
+      format: "csv",
+      limitRows: 2,
+    });
+    expect(turnsCsv.rowCount).toBe(2);
+    expect(turnsCsv.truncated).toBe(true);
+    expect(turnsCsv.content).toContain("timestamp,owner_id,owner_name,workspace_id");
+
+    const rollupsJson = await ledger.exportUsage({
+      ...todayWindow,
+      scope: "rollups",
+      format: "json",
+    });
+    const parsedRollups = JSON.parse(rollupsJson.content) as {
+      totals: { turns: number };
+      dailyRollups: unknown[];
+    };
+    expect(parsedRollups.totals.turns).toBe(3);
+    expect(parsedRollups.dailyRollups.length).toBeGreaterThanOrEqual(2);
+
+    // Rollups export honors active workspace/stopKind filters (M3 parity)
+    const filteredRollupJson = await ledger.exportUsage({
+      ...todayWindow,
+      workspaceId: "ws_beta",
+      stopKind: "failed",
+      scope: "rollups",
+      format: "json",
+    });
+    const parsedFilteredRollups = JSON.parse(filteredRollupJson.content) as {
+      totals: { turns: number };
+      dailyRollups: unknown[];
+    };
+    expect(parsedFilteredRollups.totals.turns).toBe(1);
+    expect(parsedFilteredRollups.dailyRollups).toHaveLength(1);
+
+    // Unassigned workspace sentinel filter (H2)
+    ledger.recordTurnEnd({
+      agentId: "ag_unassigned",
+      turnId: "t_no_ws",
+      finishedAt: "2026-11-30T07:30:00.000Z",
+      owner: alice,
+      workspaceId: undefined,
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      currentUsage: {
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        outputTokens: 20,
+        totalCostUsd: 0.01,
+      },
+      outcome: "completed",
+      promptPreview: "No workspace test",
+      stopKind: "completed",
+    });
+    const unassignedQuery = await ledger.queryUsage({
+      workspaceId: UNASSIGNED_WORKSPACE_ID,
+      limitTurns: 20,
+    });
+    expect(unassignedQuery.totalMatchingTurns).toBe(1);
+    expect(unassignedQuery.recentTurns[0]?.turnId).toBe("t_no_ws");
+    expect(unassignedQuery.byWorkspace?.[0]?.workspaceId).toBe(UNASSIGNED_WORKSPACE_ID);
+
+    // Audit retention floor: even when auditRetentionDays (30) < retentionDays (90), 60-day old audit event is retained
+    ledger.recordAuditEvent({
+      category: "workspace_lifecycle",
+      action: "workspace.assigned",
+      riskLevel: "info",
+      actorSource: "plugin_rpc",
+      actorId: "alice",
+      summary: "60 days ago assignment",
+      timestamp: "2026-10-01T08:00:00.000Z",
+      referenceNowMs: Date.parse("2026-11-30T08:00:00.000Z"),
+    });
+    auditRetentionDays = 180;
+    const retainedCheck = ledger.queryAuditEvents({ limit: 10 });
+    expect(retainedCheck.totalCount).toBe(1);
+
+    // 1. native_session arrives first (alice/Alice), then in_place_ui (bob/Bob) replaces actor triple atomically (H4)
+    ledger.recordPermissionAudit({
+      requestId: "req_merge_1",
+      agentId: "ag_tz_1",
+      workspaceId: "ws_alpha",
+      behavior: "allow",
+      isPersistent: false,
+      actorSource: "native_session",
+      actorId: "alice",
+      actorName: "Alice",
+      toolName: "Bash",
+      command: "export TOKEN=ghp_1234567890abcdef1234567890abcdef1234",
+      timestamp: "2026-11-30T07:00:00.000Z",
+    });
+    const mergedUiSecond = ledger.recordPermissionAudit({
+      requestId: "req_merge_1",
+      agentId: "ag_tz_1",
+      workspaceId: "ws_alpha",
+      behavior: "allow",
+      isPersistent: true,
+      actorSource: "in_place_ui",
+      actorId: "bob",
+      actorName: "Bob",
+      deviceReaderId: "dev_mac_1",
+      isCrossMember: true,
+      crossMemberChoice: "act_only",
+      targetOwnerId: "alice",
+      targetOwnerName: "Alice",
+      toolName: "Bash",
+      command: "export TOKEN=ghp_1234567890abcdef1234567890abcdef1234",
+      timestamp: "2026-11-30T07:00:01.000Z",
+    });
+    expect(mergedUiSecond.actorId).toBe("bob");
+    expect(mergedUiSecond.actorName).toBe("Bob");
+    expect(mergedUiSecond.actorSource).toBe("in_place_ui");
+    expect(mergedUiSecond.deviceReaderId).toBe("dev_mac_1");
+    expect(mergedUiSecond.riskLevel).toBe("high");
+    expect(mergedUiSecond.detail).not.toContain("ghp_1234567890");
+    expect(mergedUiSecond.detail).toContain("[REDACTED_TOKEN]");
+
+    // 2. Reverse arrival: in_place_ui (bob, non-persistent) first, native_session (alice, persistent) later keeps bob AND upgrades persistent summary
+    ledger.recordPermissionAudit({
+      requestId: "req_merge_2",
+      agentId: "ag_tz_1",
+      workspaceId: "ws_beta",
+      behavior: "allow",
+      isPersistent: false,
+      actorSource: "in_place_ui",
+      actorId: "bob",
+      actorName: "Bob",
+      deviceReaderId: "dev_phone_2",
+      toolName: "Write",
+      filePath: "/etc/passwd",
+      timestamp: "2026-11-30T07:05:00.000Z",
+    });
+    const mergedReverse = ledger.recordPermissionAudit({
+      requestId: "req_merge_2",
+      agentId: "ag_tz_1",
+      workspaceId: "ws_beta",
+      behavior: "allow",
+      isPersistent: true,
+      actorSource: "native_session",
+      actorId: "alice",
+      actorName: "Alice",
+      toolName: "Write",
+      timestamp: "2026-11-30T07:05:01.000Z",
+    });
+    expect(mergedReverse.actorId).toBe("bob");
+    expect(mergedReverse.actorName).toBe("Bob");
+    expect(mergedReverse.actorSource).toBe("in_place_ui");
+    expect(mergedReverse.isPersistent).toBe(true);
+    expect(mergedReverse.action).toBe("permission.allow_persistent");
+    expect(mergedReverse.summary).toMatch(/^Always allowed:/);
+    expect(mergedReverse.riskLevel).toBe("high");
+
+    // 2b. policy_guard arriving after native_session clears workspace owner attribution cleanly
+    ledger.recordPermissionAudit({
+      requestId: "req_guard_race",
+      agentId: "ag_tz_1",
+      workspaceId: "ws_beta",
+      behavior: "deny",
+      actorSource: "native_session",
+      actorId: "alice",
+      actorName: "Alice",
+      toolName: "Bash",
+      command: "git push --force",
+      timestamp: "2026-11-30T07:06:00.000Z",
+    });
+    const mergedGuard = ledger.recordPermissionAudit({
+      requestId: "req_guard_race",
+      agentId: "ag_tz_1",
+      workspaceId: "ws_beta",
+      behavior: "deny",
+      actorSource: "policy_guard",
+      targetOwnerId: "alice",
+      targetOwnerName: "Alice",
+      toolName: "Bash",
+      command: "git push --force",
+      timestamp: "2026-11-30T07:06:01.000Z",
+    });
+    expect(mergedGuard.actorSource).toBe("policy_guard");
+    expect(mergedGuard.actorId).toBeNull();
+    expect(mergedGuard.actorName).toBeNull();
+    expect(mergedGuard.action).toBe("guard.block_git_write");
+    expect(mergedGuard.summary).toMatch(/^Guard blocked:/);
+
+    // 3. Long detail + secret redaction capped at 500 chars
+    const longAudit = ledger.recordAuditEvent({
+      category: "policy_change",
+      action: "policy.update",
+      riskLevel: "medium",
+      actorSource: "in_place_ui",
+      actorId: "alice",
+      summary: "Updated policy with sk-proj-abcdef1234567890abcdef",
+      detail: `sk-proj-abcdef1234567890abcdef ${"x".repeat(700)}`,
+      timestamp: "2026-11-30T07:10:00.000Z",
+    });
+    expect(longAudit.summary).not.toContain("sk-proj-abcdef");
+    expect(longAudit.detail).not.toContain("sk-proj-abcdef");
+    expect(longAudit.detail?.length).toBe(500);
+
+    const auditQuery = ledger.queryAuditEvents({
+      riskLevel: "high",
+      limit: 10,
+    });
+    expect(auditQuery.totalCount).toBe(3);
+    expect(auditQuery.countsByRisk.high).toBe(3);
+    expect(auditQuery.countsByRisk.medium).toBe(1);
+    expect(auditQuery.countsByRisk.info).toBe(1);
+
+    const auditCsv = ledger.exportAuditEvents({ format: "csv", limitRows: 10 });
+    expect(auditCsv.rowCount).toBe(5);
+    expect(auditCsv.content).toContain("timestamp,audit_id,category,action,risk_level");
+
+    ledger.close();
+  });
+
+  it("wires contribute(server) policy_change diff, permission_before guard, permission_after, member admin, archive, and audit RPCs", async () => {
+    const rpcHandlers = new Map<string, (input: unknown, ctx: { paseo: unknown }) => unknown>();
+    const hookHandlers = new Map<
+      string,
+      (payload: unknown, ctx: { paseo: unknown; signal: AbortSignal }) => unknown
+    >();
+    const settingsListeners = new Set<(val: unknown) => void>();
+
+    let liveSettingsValues: Record<string, unknown> = {};
+    const fakeServer: PluginServerContext = {
+      registerSettings(def) {
+        liveSettingsValues = def.schema.parse({}) as Record<string, unknown>;
+        return {
+          read: async () => ({
+            status: "ready" as const,
+            revision: "rev_1",
+            values: liveSettingsValues as ReturnType<typeof def.schema.parse>,
+          }),
+          subscribe: (fn) => {
+            settingsListeners.add(fn as (val: unknown) => void);
+            return () => {
+              settingsListeners.delete(fn as (val: unknown) => void);
+            };
+          },
+        };
+      },
+      handle(contract: { name: string }, handler: (...args: never[]) => unknown) {
+        rpcHandlers.set(
+          contract.name,
+          handler as unknown as (input: unknown, ctx: { paseo: unknown }) => unknown,
+        );
+      },
+      addHook(name: string, handler: (...args: never[]) => unknown) {
+        hookHandlers.set(
+          name,
+          handler as unknown as (
+            payload: unknown,
+            ctx: { paseo: unknown; signal: AbortSignal },
+          ) => unknown,
+        );
+        return () => {
+          hookHandlers.delete(name);
+        };
+      },
+      on: () => () => {},
+      before: () => () => {},
+      registerProvider: () => {},
+      registerUsageSource: () => {},
+      registerWorktreeManager: () => () => {},
+      registerTunnelProvider: () => () => {},
+      notifications: {
+        send: async () => ({ status: "sent", notificationId: "n_audit" }),
+      },
+    };
+
+    const wsMetadata: Record<string, unknown> = {};
+    const fakePaseo = {
+      workspaces: {
+        list: async () => ({
+          requestId: "r1",
+          entries: [
+            {
+              id: "ws_audit",
+              projectId: "proj_1",
+              projectRootPath: tempRoot,
+              workspaceDirectory: path.join(tempRoot, "wt_audit"),
+              metadata: wsMetadata,
+            },
+          ],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: () => ({
+          id: "ws_audit",
+          current: () => ({
+            id: "ws_audit",
+            projectId: "proj_1",
+            projectRootPath: tempRoot,
+            workspaceDirectory: path.join(tempRoot, "wt_audit"),
+            metadata: wsMetadata,
+          }),
+          refresh: async () => ({
+            id: "ws_audit",
+            projectId: "proj_1",
+            projectRootPath: tempRoot,
+            workspaceDirectory: path.join(tempRoot, "wt_audit"),
+            metadata: wsMetadata,
+          }),
+          setMetadata: async (patch: Record<string, unknown>) => {
+            for (const [k, v] of Object.entries(patch)) {
+              if (v === null) delete wsMetadata[k];
+              else wsMetadata[k] = v;
+            }
+          },
+        }),
+      },
+      agents: {
+        list: async () => ({
+          requestId: "r2",
+          entries: [],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: () => ({
+          id: "ag_audit",
+          current: () => ({
+            id: "ag_audit",
+            workspaceId: "ws_audit",
+            cwd: path.join(tempRoot, "wt_audit"),
+            status: "idle",
+            provider: "claude",
+            model: "claude-sonnet-4-5",
+            metadata: {},
+          }),
+          refresh: async () => ({
+            agent: {
+              id: "ag_audit",
+              workspaceId: "ws_audit",
+              cwd: path.join(tempRoot, "wt_audit"),
+              status: "idle",
+              provider: "claude",
+              model: "claude-sonnet-4-5",
+              metadata: {},
+            },
+            project: null,
+          }),
+          reload: async () => null,
+          setMetadata: async () => {},
+          respondToPermission: async () => {},
+          timeline: { refetch: async () => ({ entries: [] }) },
+        }),
+      },
+    };
+
+    const cleanup = contribute(fakeServer);
+    const signal = new AbortController().signal;
+    const callRpc = async <TOut>(
+      contract: {
+        name: string;
+        input: { parse: (v: unknown) => unknown };
+        output: { parse: (v: unknown) => TOut };
+      },
+      rawInput: unknown,
+    ): Promise<TOut> => {
+      const handler = rpcHandlers.get(contract.name);
+      expect(handler).toBeTypeOf("function");
+      const parsedIn = contract.input.parse(rawInput);
+      const rawOut = await handler!(parsedIn, { paseo: fakePaseo });
+      return contract.output.parse(rawOut);
+    };
+
+    // Member upsert + workspace assign + permission blocked guard + native permission + UI merge + archive + member remove
+    await callRpc(teamCollabMemberUpsertRpc, {
+      member: { id: "alice", name: "Alice", email: "alice@team.local", enabled: true },
+      actorMemberId: "alice",
+      deviceReaderId: "dev_admin",
+    });
+
+    // Baseline settings subscribe emission must NOT emit policy_change audit; subsequent diff MUST emit
+    for (const listener of settingsListeners) {
+      listener({ status: "ready", revision: "rev_1", values: { ...liveSettingsValues } });
+    }
+    const updatedSettings = {
+      ...liveSettingsValues,
+      blockUnclaimedGitCommitPush: true,
+      auditRetentionDays: 365,
+    };
+    liveSettingsValues = updatedSettings;
+    for (const listener of settingsListeners) {
+      listener({ status: "ready", revision: "rev_2", values: updatedSettings });
+    }
+
+    // Unclaimed git commit permission request -> blocked by policy guard -> guard.block_git_write audit event
+    await hookHandlers.get("agent.permission.before")!(
+      {
+        agent: {
+          id: "ag_audit",
+          workspaceId: "ws_audit",
+          cwd: path.join(tempRoot, "wt_audit"),
+          metadata: {},
+        },
+        request: {
+          id: "perm_blocked_1",
+          kind: "tool",
+          name: "Bash",
+          detail: { type: "shell", command: 'git commit -m "blocked"' },
+        },
+      },
+      { paseo: fakePaseo, signal },
+    );
+
+    // Assign workspace -> permission before/after -> UI audit merge -> archive -> remove member
+    await callRpc(teamCollabWorkspaceAssignRpc, {
+      workspaceId: "ws_audit",
+      memberId: "alice",
+      actorMemberId: "alice",
+      deviceReaderId: "dev_admin",
+    });
+
+    await hookHandlers.get("agent.permission.before")!(
+      {
+        agent: {
+          id: "ag_audit",
+          workspaceId: "ws_audit",
+          cwd: path.join(tempRoot, "wt_audit"),
+          metadata: {},
+        },
+        request: {
+          id: "perm_ok_1",
+          kind: "tool",
+          name: "Bash",
+          detail: { type: "shell", command: "npm test" },
+        },
+      },
+      { paseo: fakePaseo, signal },
+    );
+
+    await hookHandlers.get("agent.permission.after")!(
+      {
+        agent: {
+          id: "ag_audit",
+          workspaceId: "ws_audit",
+          cwd: path.join(tempRoot, "wt_audit"),
+          metadata: {},
+        },
+        requestId: "perm_ok_1",
+        resolution: { behavior: "allow" },
+      },
+      { paseo: fakePaseo, signal },
+    );
+
+    await callRpc(teamCollabAuditRecordPermissionRpc, {
+      requestId: "perm_ok_1",
+      agentId: "ag_audit",
+      workspaceId: "ws_audit",
+      behavior: "allow",
+      actorMemberId: "alice",
+      deviceReaderId: "dev_admin",
+      toolName: "Bash",
+      command: "npm test",
+    });
+
+    // Pure native_session event without UI RPC override must also persist via agent.permission.after
+    await hookHandlers.get("agent.permission.before")!(
+      {
+        agent: {
+          id: "ag_audit",
+          workspaceId: "ws_audit",
+          cwd: path.join(tempRoot, "wt_audit"),
+          metadata: {},
+        },
+        request: {
+          id: "perm_native_only",
+          kind: "tool",
+          name: "Write",
+          detail: { type: "write", filePath: "README.md" },
+        },
+      },
+      { paseo: fakePaseo, signal },
+    );
+    await hookHandlers.get("agent.permission.after")!(
+      {
+        agent: {
+          id: "ag_audit",
+          workspaceId: "ws_audit",
+          cwd: path.join(tempRoot, "wt_audit"),
+          metadata: {},
+        },
+        requestId: "perm_native_only",
+        resolution: { behavior: "deny", message: "skip" },
+      },
+      { paseo: fakePaseo, signal },
+    );
+
+    await hookHandlers.get("workspace.archive.after")!(
+      {
+        workspace: {
+          id: "ws_audit",
+          projectRootPath: tempRoot,
+          workspaceDirectory: path.join(tempRoot, "wt_audit"),
+          metadata: wsMetadata,
+        },
+      },
+      { paseo: fakePaseo, signal },
+    );
+
+    await callRpc(teamCollabMemberRemoveRpc, {
+      memberId: "alice",
+      actorMemberId: "admin_1",
+      deviceReaderId: "dev_admin",
+    });
+
+    const auditList = await callRpc(teamCollabAuditQueryRpc, { limit: 50 });
+    const actions = auditList.events.map((e) => e.action);
+    expect(actions).toContain("policy.update");
+    expect(actions).toContain("member.upsert");
+    expect(actions).toContain("guard.block_git_write");
+    expect(actions).toContain("workspace.assign");
+    expect(actions).toContain("permission.allow");
+    expect(actions).toContain("permission.deny");
+    expect(actions).toContain("workspace.archive");
+    expect(actions).toContain("member.remove");
+    const uiMergedEv = auditList.events.find((e) => e.requestId === "perm_ok_1");
+    expect(uiMergedEv?.actorSource).toBe("in_place_ui");
+    expect(uiMergedEv?.actorName).toBe("Alice");
+    const nativeOnlyEv = auditList.events.find((e) => e.requestId === "perm_native_only");
+    expect(nativeOnlyEv?.actorSource).toBe("native_session");
+
+    const exported = await callRpc(teamCollabAuditExportRpc, { format: "json" });
+    const exportedJson = JSON.parse(exported.content) as { events: unknown[] };
+    expect(exportedJson.events).toHaveLength(exported.rowCount);
+    expect(exported.rowCount).toBeGreaterThanOrEqual(7);
+
+    cleanup?.();
   });
 });

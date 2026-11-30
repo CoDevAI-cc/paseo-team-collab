@@ -71,7 +71,7 @@ import {
   type SegmentedOption,
   type StatusTone,
 } from "./ui-primitives.js";
-import { useDefaultMemberId, useSidebarPreferences } from "./web.js";
+import { getDeviceReaderId, useDefaultMemberId, useSidebarPreferences } from "./web.js";
 import { notifyRosterUpdated, useRosterRefreshVersion } from "./workspace-store.js";
 
 const NONE_DEVICE_MEMBER = "__none__" as const;
@@ -541,6 +541,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     blockUnclaimedGitCommitPush: DEFAULT_TEAM_COLLAB_SETTINGS.blockUnclaimedGitCommitPush,
     allowSharedLocalCheckoutCommit: DEFAULT_TEAM_COLLAB_SETTINGS.allowSharedLocalCheckoutCommit,
     retentionDays: DEFAULT_TEAM_COLLAB_SETTINGS.retentionDays,
+    auditRetentionDays: DEFAULT_TEAM_COLLAB_SETTINGS.auditRetentionDays,
     dailyMemberBudgetUsd: DEFAULT_TEAM_COLLAB_SETTINGS.dailyMemberBudgetUsd,
     dailyWorkspaceBudgetUsd: DEFAULT_TEAM_COLLAB_SETTINGS.dailyWorkspaceBudgetUsd,
   });
@@ -798,6 +799,8 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         blockUnclaimedGitCommitPush: settings.values.blockUnclaimedGitCommitPush,
         allowSharedLocalCheckoutCommit: settings.values.allowSharedLocalCheckoutCommit,
         retentionDays: settings.values.retentionDays,
+        auditRetentionDays:
+          settings.values.auditRetentionDays ?? DEFAULT_TEAM_COLLAB_SETTINGS.auditRetentionDays,
         dailyMemberBudgetUsd: settings.values.dailyMemberBudgetUsd ?? 0,
         dailyWorkspaceBudgetUsd: settings.values.dailyWorkspaceBudgetUsd ?? 0,
       };
@@ -893,6 +896,22 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         value: String(days),
       }));
   }, [effectivePolicies.retentionDays, t]);
+
+  const rawAuditRetentionDays =
+    effectivePolicies.auditRetentionDays ?? DEFAULT_TEAM_COLLAB_SETTINGS.auditRetentionDays;
+  const auditRetentionDays = Math.max(rawAuditRetentionDays, effectivePolicies.retentionDays);
+  const auditRetentionOptions = useMemo(() => {
+    const daysSet = new Set(
+      PRESET_RETENTION_DAYS.filter((days) => days >= effectivePolicies.retentionDays),
+    );
+    daysSet.add(auditRetentionDays);
+    return Array.from(daysSet)
+      .sort((a, b) => a - b)
+      .map((days) => ({
+        label: t("settings.retentionDaysOption", { days }),
+        value: String(days),
+      }));
+  }, [auditRetentionDays, effectivePolicies.retentionDays, t]);
 
   const titleLineOptions: readonly SegmentedOption<"1" | "2" | "3">[] = useMemo(
     () => [
@@ -1056,6 +1075,8 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     try {
       const res = await syncHostAccounts({
         overwriteExistingCredentials: true,
+        actorMemberId: defaultMemberId,
+        deviceReaderId: getDeviceReaderId(),
       });
       setMembers(res.members);
       setDiscoveredAccounts(res.discoveredAccounts);
@@ -1096,6 +1117,8 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
           loginNames: [syncKey],
           targetMemberId,
           overwriteExistingCredentials: true,
+          actorMemberId: defaultMemberId,
+          deviceReaderId: getDeviceReaderId(),
         });
         setMembers(res.members);
         setDiscoveredAccounts(res.discoveredAccounts);
@@ -1129,6 +1152,8 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         const res = await syncHostAccounts({
           loginNames: [syncKey],
           overwriteExistingCredentials,
+          actorMemberId: defaultMemberId,
+          deviceReaderId: getDeviceReaderId(),
         });
         setMembers(res.members);
         setDiscoveredAccounts(res.discoveredAccounts);
@@ -1449,6 +1474,8 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
           enabled: form.enabled,
         },
         credentials,
+        actorMemberId: defaultMemberId,
+        deviceReaderId: getDeviceReaderId(),
       });
       if (!defaultMemberId && res.member.enabled !== false) {
         setDefaultMemberId(res.member.id);
@@ -1482,7 +1509,11 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     setRemovingMember(true);
     try {
       const targetId = confirmRemoveTarget.id;
-      await removeMember({ memberId: targetId });
+      await removeMember({
+        memberId: targetId,
+        actorMemberId: defaultMemberId,
+        deviceReaderId: getDeviceReaderId(),
+      });
       if (defaultMemberId === targetId) {
         setDefaultMemberId(null);
       }
@@ -2286,6 +2317,21 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
               const parsed = Number.parseInt(val, 10);
               if (Number.isFinite(parsed) && parsed >= 7) {
                 void updatePolicy({ retentionDays: parsed });
+              }
+            }}
+          />
+          <SettingsSelect
+            label={t("settings.policyAuditRetention")}
+            hint={t("settings.policyAuditRetentionHint")}
+            value={String(auditRetentionDays)}
+            options={auditRetentionOptions}
+            disabled={!policiesEditable}
+            onValueChange={(val) => {
+              const parsed = Number.parseInt(val, 10);
+              if (Number.isFinite(parsed) && parsed >= 7) {
+                void updatePolicy({
+                  auditRetentionDays: Math.max(parsed, effectivePolicies.retentionDays),
+                });
               }
             }}
           />

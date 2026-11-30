@@ -23,6 +23,9 @@ import {
   normalizeTeamSlug,
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
+  teamCollabAuditExportRpc,
+  teamCollabAuditQueryRpc,
+  teamCollabAuditRecordPermissionRpc,
   teamCollabHandoffAnnotateRpc,
   teamCollabHandoffClaimRpc,
   teamCollabHandoffCreateRpc,
@@ -60,6 +63,11 @@ import {
   type TeamCollabSidebarSnapshotOutput,
   type WorkspaceOwnerMetadata,
 } from "./shared/contracts.js";
+import {
+  buildTriagePermissionSummary,
+  isPersistentPermissionAction,
+  type PermissionRequestLike,
+} from "./shared/permission-view.js";
 import { classifyTurnStop, extractTurnArtifacts } from "./shared/turn-classifier.js";
 
 const execFileAsync = promisify(execFile);
@@ -164,6 +172,7 @@ export default function contribute(
   const settingsHandle = server.registerSettings(teamCollabSettings);
   let cachedSettings: TeamCollabSettings = { ...DEFAULT_TEAM_COLLAB_SETTINGS };
   let hasLiveSubscriptionState = false;
+  let hasBaselineSettings = false;
   let cachedHostId: string | null = null;
   let cachedHostLabel: string | null = null;
   const hostLabelsById = new Map<string, string>();
@@ -175,30 +184,12 @@ export default function contribute(
     snapshotCache = null;
   };
 
-  const unsubscribeSettings = settingsHandle.subscribe((state) => {
-    if (state.status === "ready") {
-      hasLiveSubscriptionState = true;
-      cachedSettings = { ...DEFAULT_TEAM_COLLAB_SETTINGS, ...state.values };
-      invalidateSnapshotCache();
-    }
-  });
-
-  const initialSettingsReady = settingsHandle
-    .read()
-    .then((state) => {
-      if (!hasLiveSubscriptionState && state.status === "ready") {
-        cachedSettings = { ...DEFAULT_TEAM_COLLAB_SETTINGS, ...state.values };
-      }
-    })
-    .catch((error) => {
-      console.error("[TeamCollab] Failed to read initial settings:", error);
-    });
-
   const getPolicies = (): TeamCollabPolicies => ({
     enforceWorktreeOnCreate: cachedSettings.enforceWorktreeOnCreate,
     blockUnclaimedGitCommitPush: cachedSettings.blockUnclaimedGitCommitPush,
     allowSharedLocalCheckoutCommit: cachedSettings.allowSharedLocalCheckoutCommit,
     retentionDays: cachedSettings.retentionDays,
+    auditRetentionDays: cachedSettings.auditRetentionDays,
     dailyMemberBudgetUsd: cachedSettings.dailyMemberBudgetUsd,
     dailyWorkspaceBudgetUsd: cachedSettings.dailyWorkspaceBudgetUsd,
   });
@@ -223,8 +214,83 @@ export default function contribute(
   const usageLedger = new UsageLedger({
     dataDir: secretStore.dataDir,
     getRetentionDays: () => cachedSettings.retentionDays,
+    getAuditRetentionDays: () => cachedSettings.auditRetentionDays,
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
   });
+
+  const recordPolicyDiffAudit = (prev: TeamCollabSettings, next: TeamCollabSettings): void => {
+    const policyKeys = [
+      "enforceWorktreeOnCreate",
+      "blockUnclaimedGitCommitPush",
+      "allowSharedLocalCheckoutCommit",
+      "retentionDays",
+      "auditRetentionDays",
+      "dailyMemberBudgetUsd",
+      "dailyWorkspaceBudgetUsd",
+    ] as const;
+
+    const changes: Record<string, { from: unknown; to: unknown }> = {};
+    for (const key of policyKeys) {
+      if (prev[key] !== next[key]) {
+        changes[key] = { from: prev[key], to: next[key] };
+      }
+    }
+    const changedKeys = Object.keys(changes);
+    if (changedKeys.length === 0) {
+      return;
+    }
+
+    const highRiskWeakened =
+      (prev.blockUnclaimedGitCommitPush && !next.blockUnclaimedGitCommitPush) ||
+      (!prev.allowSharedLocalCheckoutCommit && next.allowSharedLocalCheckoutCommit);
+    const riskLevel = highRiskWeakened ? "high" : "medium";
+    const summaryParts = changedKeys.map(
+      (k) => `${k}: ${String(changes[k].from)} -> ${String(changes[k].to)}`,
+    );
+
+    try {
+      usageLedger.recordAuditEvent({
+        category: "policy_change",
+        action: "policy.update",
+        riskLevel,
+        actorSource: "settings_sync",
+        summary: `Updated policy settings: ${summaryParts.join(", ")}`,
+        detail: JSON.stringify(changes),
+      });
+    } catch {
+      // Ignore audit persistence failures during settings sync
+    }
+  };
+
+  const unsubscribeSettings = settingsHandle.subscribe((state) => {
+    if (state.status === "ready") {
+      const prevSettings = cachedSettings;
+      const nextSettings: TeamCollabSettings = {
+        ...DEFAULT_TEAM_COLLAB_SETTINGS,
+        ...state.values,
+      };
+      hasLiveSubscriptionState = true;
+      cachedSettings = nextSettings;
+      if (hasBaselineSettings) {
+        recordPolicyDiffAudit(prevSettings, nextSettings);
+      } else {
+        hasBaselineSettings = true;
+      }
+      invalidateSnapshotCache();
+    }
+  });
+
+  const initialSettingsReady = settingsHandle
+    .read()
+    .then((state) => {
+      if (!hasLiveSubscriptionState && state.status === "ready") {
+        cachedSettings = { ...DEFAULT_TEAM_COLLAB_SETTINGS, ...state.values };
+        hasBaselineSettings = true;
+      }
+    })
+    .catch((error) => {
+      console.error("[TeamCollab] Failed to read initial settings:", error);
+    });
   const cacheWarmth = new CacheWarmthInspector({
     claudeProjectsDirs: options?.claudeProjectsDirs,
   });
@@ -299,6 +365,23 @@ export default function contribute(
     getPolicies,
     getSettingsMembers: () => cachedSettings.members,
     onKnownRepoDirectory: (cwd) => trackRepoDir(cwd),
+    onPermissionBlocked: (info) => {
+      try {
+        usageLedger.recordPermissionAudit({
+          requestId: info.requestId,
+          agentId: info.agentId,
+          workspaceId: info.workspaceId,
+          behavior: "deny",
+          actorSource: "policy_guard",
+          targetOwnerId: info.ownerId,
+          targetOwnerName: info.ownerName,
+          command: info.command,
+          reason: info.denyReason,
+        });
+      } catch {
+        // Ignore audit write errors in permission hook
+      }
+    },
   });
   const crossHostHandoff = new CrossHostHandoffCoordinator({
     secretStore,
@@ -356,6 +439,26 @@ export default function contribute(
     for (const importedId of synced.importedIds) {
       await attributionGuard.refreshMemberWorktrees(importedId, paseo);
     }
+    if (synced.importedIds.length > 0) {
+      try {
+        usageLedger.recordAuditEvent({
+          category: "member_admin",
+          action: "member.sync_host",
+          riskLevel: "medium",
+          actorSource: "plugin_rpc",
+          actorId: input?.actorMemberId ?? null,
+          deviceReaderId: input?.deviceReaderId ?? null,
+          targetOwnerId: input?.targetMemberId ?? synced.importedIds[0] ?? null,
+          summary: `Synced ${synced.importedIds.length} host CLI account(s): ${synced.importedIds.join(", ")}`,
+          detail: JSON.stringify({
+            importedIds: synced.importedIds,
+            overwriteExistingCredentials: Boolean(input?.overwriteExistingCredentials),
+          }),
+        });
+      } catch {
+        // Ignore audit persistence failure
+      }
+    }
     invalidateSnapshotCache();
     return synced;
   });
@@ -364,6 +467,30 @@ export default function contribute(
   server.handle(teamCollabMemberUpsertRpc, async (input, { paseo }) => {
     const updated = secretStore.upsertMember(input.member, input.credentials);
     await attributionGuard.refreshMemberWorktrees(updated.id, paseo);
+    const credFields: string[] = [];
+    if (input.credentials) {
+      for (const [k, v] of Object.entries(input.credentials)) {
+        if (v !== undefined && v !== null && (!Array.isArray(v) || v.length > 0)) {
+          credFields.push(k);
+        }
+      }
+    }
+    try {
+      usageLedger.recordAuditEvent({
+        category: "member_admin",
+        action: "member.upsert",
+        riskLevel: credFields.length > 0 ? "medium" : "info",
+        actorSource: "plugin_rpc",
+        actorId: input.actorMemberId ?? null,
+        deviceReaderId: input.deviceReaderId ?? null,
+        targetOwnerId: updated.id,
+        targetOwnerName: updated.name,
+        summary: `Saved member @${updated.id}${credFields.length > 0 ? ` (credentials: ${credFields.join(", ")})` : ""}`,
+        detail: credFields.length > 0 ? JSON.stringify({ credentialFields: credFields }) : null,
+      });
+    } catch {
+      // Ignore audit persistence failure
+    }
     invalidateSnapshotCache();
     return {
       member: updated,
@@ -375,6 +502,22 @@ export default function contribute(
   server.handle(teamCollabMemberRemoveRpc, async (input) => {
     const removed = secretStore.removeMember(input.memberId);
     gitConfigurator.removeMemberShims(input.memberId);
+    if (removed) {
+      try {
+        usageLedger.recordAuditEvent({
+          category: "member_admin",
+          action: "member.remove",
+          riskLevel: "high",
+          actorSource: "plugin_rpc",
+          actorId: input.actorMemberId ?? null,
+          deviceReaderId: input.deviceReaderId ?? null,
+          targetOwnerId: input.memberId,
+          summary: `Removed member @${input.memberId} and cleared stored credentials`,
+        });
+      } catch {
+        // Ignore audit persistence failure
+      }
+    }
     invalidateSnapshotCache();
     return {
       memberId: input.memberId,
@@ -407,6 +550,20 @@ export default function contribute(
             ? { id: assigned.owner.id, name: assigned.owner.name }
             : null,
           assignedAt: assigned.owner?.assignedAt ?? new Date().toISOString(),
+        });
+        usageLedger.recordAuditEvent({
+          category: "workspace_lifecycle",
+          action: nextId ? "workspace.assign" : "workspace.release",
+          riskLevel: "info",
+          actorSource: "plugin_rpc",
+          actorId: input.actorMemberId ?? null,
+          deviceReaderId: input.deviceReaderId ?? null,
+          targetOwnerId: nextId,
+          targetOwnerName: assigned.owner?.name ?? null,
+          workspaceId: input.workspaceId,
+          summary: nextId
+            ? `Assigned workspace ${input.workspaceId} from ${prevId ? `@${prevId}` : "unclaimed"} to @${nextId}`
+            : `Released workspace ${input.workspaceId} owner (was ${prevId ? `@${prevId}` : "unclaimed"})`,
         });
       } catch {
         // Ignore handoff persistence errors
@@ -776,6 +933,29 @@ export default function contribute(
         workspaceDir: guardResult.workspaceCwd,
       });
 
+      try {
+        const targetLabel =
+          input.targetKind === "team"
+            ? `@team:${toTeamId ?? input.targetTeamId ?? ""}`
+            : `@${guardResult.owner?.id ?? input.targetMemberId ?? ""}`;
+        usageLedger.recordAuditEvent({
+          category: "handoff",
+          action:
+            effectiveActionKind === "return_changes" ? "handoff.return_changes" : "handoff.create",
+          riskLevel: input.interruptRunning ? "medium" : "info",
+          actorSource: "plugin_rpc",
+          actorId: fromOwnerId,
+          actorName: fromOwnerName,
+          targetOwnerId: input.targetKind === "member" ? (guardResult.owner?.id ?? null) : null,
+          targetOwnerName: input.targetKind === "member" ? (guardResult.owner?.name ?? null) : null,
+          workspaceId: input.workspaceId,
+          summary: `${effectiveActionKind === "return_changes" ? "Returned" : "Handed off"} workspace ${input.workspaceId} to ${targetLabel}`,
+          detail: input.note ?? null,
+        });
+      } catch {
+        // Ignore audit persistence failure
+      }
+
       triageMonitor.notifyHandoffEvent({
         workspaceId: input.workspaceId,
         workspaceTitle: preSnap?.name ?? preSnap?.branch ?? input.workspaceId,
@@ -877,6 +1057,24 @@ export default function contribute(
       const synced = await syncWorkspaceHandoffMirror(input.workspaceId, paseo, {
         workspaceDir: claimResult.workspaceCwd,
       });
+
+      try {
+        usageLedger.recordAuditEvent({
+          category: "handoff",
+          action: "handoff.claim",
+          riskLevel: "info",
+          actorSource: "plugin_rpc",
+          actorId: input.memberId,
+          actorName: claimResult.owner?.name ?? member?.name ?? input.memberId,
+          targetOwnerId: claimResult.owner?.id ?? input.memberId,
+          targetOwnerName: claimResult.owner?.name ?? member?.name ?? input.memberId,
+          workspaceId: input.workspaceId,
+          summary: `@${input.memberId} claimed workspace ${input.workspaceId}`,
+          detail: input.note ?? null,
+        });
+      } catch {
+        // Ignore audit persistence failure
+      }
 
       triageMonitor.bumpRevision();
       invalidateSnapshotCache();
@@ -1074,7 +1272,25 @@ export default function contribute(
   });
   server.handle(teamCollabHandoffCrossHostUnlockRpc, async (input, { paseo }) => {
     await initialSettingsReady;
-    return crossHostHandoff.unlock(input, paseo);
+    const res = await crossHostHandoff.unlock(input, paseo);
+    if (res.unlocked) {
+      try {
+        usageLedger.recordAuditEvent({
+          category: "workspace_lifecycle",
+          action: "workspace.cross_host_unlock",
+          riskLevel: "high",
+          actorSource: "plugin_rpc",
+          actorId: input.actorMemberId ?? null,
+          deviceReaderId: input.deviceReaderId ?? null,
+          workspaceId: input.workspaceId,
+          summary: `Force-unlocked migrated workspace ${input.workspaceId}`,
+          detail: input.reason ?? null,
+        });
+      } catch {
+        // Ignore audit persistence failure
+      }
+    }
+    return res;
   });
   server.handle(teamCollabHandoffCrossHostTransferStartRpc, async (input, { paseo }) => {
     await initialSettingsReady;
@@ -1107,6 +1323,45 @@ export default function contribute(
     return usageLedger.exportUsage(input);
   });
 
+  // 6b. Audit Trail RPCs
+  server.handle(teamCollabAuditRecordPermissionRpc, async (input) => {
+    const isCrossMember = Boolean(input.crossMemberChoice);
+    const actorId = input.actorMemberId?.trim() || null;
+    const roster = secretStore.getEffectiveRoster(cachedSettings.members);
+    const matchedActor = actorId ? roster.find((member) => member.id === actorId) : undefined;
+    const event = usageLedger.recordPermissionAudit({
+      requestId: input.requestId,
+      agentId: input.agentId,
+      workspaceId: input.workspaceId ?? null,
+      behavior: input.behavior,
+      actionLabel: input.actionLabel ?? null,
+      isPersistent: input.isPersistent,
+      actorSource: "in_place_ui",
+      actorId,
+      actorName: matchedActor?.name ?? actorId ?? null,
+      deviceReaderId: input.deviceReaderId ?? null,
+      isCrossMember,
+      crossMemberChoice: input.crossMemberChoice ?? null,
+      targetOwnerId: input.targetOwnerId ?? null,
+      targetOwnerName: input.targetOwnerName ?? null,
+      command: input.command ?? null,
+      filePath: input.filePath ?? null,
+      toolName: input.toolName ?? null,
+    });
+    return {
+      recorded: true,
+      auditId: event.auditId,
+    };
+  });
+
+  server.handle(teamCollabAuditQueryRpc, async (input) => {
+    return usageLedger.queryAuditEvents(input);
+  });
+
+  server.handle(teamCollabAuditExportRpc, async (input) => {
+    return usageLedger.exportAuditEvents(input);
+  });
+
   // 7. Device Notification Filter Fallbacks (active daemon intercepts these RPCs in Session)
   server.handle(teamCollabNotificationFilterGetRpc, async () => ({
     supported: false,
@@ -1118,6 +1373,19 @@ export default function contribute(
     clientId: null,
     filter: DEFAULT_CLIENT_NOTIFICATION_FILTER,
   }));
+
+  const pendingPermissionMetaByRequestId = new Map<
+    string,
+    {
+      workspaceId: string | null;
+      ownerId: string | null;
+      ownerName: string | null;
+      toolName: string;
+      command: string | null;
+      filePath: string | null;
+      actionLabelsById: Map<string, string>;
+    }
+  >();
 
   // Lifecycle Hooks
   const removeWorkspaceCreateBefore = server.addHook("workspace.create.before", (payload, ctx) =>
@@ -1134,6 +1402,24 @@ export default function contribute(
     "workspace.archive.after",
     async (payload, ctx) => {
       await attributionGuard.handleWorkspaceArchiveAfter(payload, ctx);
+      try {
+        const ws = payload.workspace;
+        const owner = parseWorkspaceOwnerMetadata(ws?.metadata);
+        if (ws?.id) {
+          usageLedger.recordAuditEvent({
+            category: "workspace_lifecycle",
+            action: "workspace.archive",
+            riskLevel: "medium",
+            actorSource: "system",
+            targetOwnerId: owner?.id ?? null,
+            targetOwnerName: owner?.name ?? null,
+            workspaceId: ws.id,
+            summary: `Archived workspace ${ws.name || ws.id}${owner ? ` (owner @${owner.id})` : ""}`,
+          });
+        }
+      } catch {
+        // Ignore audit persistence failure
+      }
       invalidateSnapshotCache();
     },
   );
@@ -1157,16 +1443,108 @@ export default function contribute(
     }
     return attributionGuard.handleAgentOpenBefore(payload, ctx);
   });
-  const removeAgentPermissionBefore = server.addHook("agent.permission.before", (payload, ctx) => {
-    if (payload.agent?.id) {
-      triageMonitor.markAgentLive(payload.agent.id);
-    }
-    return attributionGuard.handleAgentPermissionBefore(payload, ctx);
-  });
-  const removeAgentPermissionAfter = server.addHook("agent.permission.after", async (payload) => {
-    if (!payload.agent?.id) return;
-    triageMonitor.recordPermissionAfter(payload.agent.id, payload.resolution);
-  });
+  const removeAgentPermissionBefore = server.addHook(
+    "agent.permission.before",
+    async (payload, ctx) => {
+      if (payload.agent?.id) {
+        triageMonitor.markAgentLive(payload.agent.id);
+      }
+      if (payload.request?.id && payload.agent?.id) {
+        const summary = buildTriagePermissionSummary(payload.request as PermissionRequestLike);
+        const actionLabelsById = new Map<string, string>();
+        for (const act of summary.actions) {
+          actionLabelsById.set(act.id, act.label);
+        }
+        const immediateOwner = parseWorkspaceOwnerMetadata(payload.agent.metadata);
+        if (pendingPermissionMetaByRequestId.size >= 500) {
+          const oldestKey = pendingPermissionMetaByRequestId.keys().next().value;
+          if (oldestKey !== undefined) {
+            pendingPermissionMetaByRequestId.delete(oldestKey);
+          }
+        }
+        pendingPermissionMetaByRequestId.set(payload.request.id, {
+          workspaceId: payload.agent.workspaceId ?? null,
+          ownerId: immediateOwner?.id ?? null,
+          ownerName: immediateOwner?.name ?? null,
+          toolName: summary.name,
+          command: summary.command,
+          filePath: summary.filePath,
+          actionLabelsById,
+        });
+      }
+      return attributionGuard.handleAgentPermissionBefore(payload, ctx);
+    },
+  );
+  const removeAgentPermissionAfter = server.addHook(
+    "agent.permission.after",
+    async (payload, ctx) => {
+      if (!payload.agent?.id) return;
+      triageMonitor.recordPermissionAfter(payload.agent.id, payload.resolution);
+      try {
+        const meta = pendingPermissionMetaByRequestId.get(payload.requestId);
+        if (meta) {
+          pendingPermissionMetaByRequestId.delete(payload.requestId);
+        }
+        let ownerId = meta?.ownerId ?? null;
+        let ownerName = meta?.ownerName ?? null;
+        let workspaceId = meta?.workspaceId ?? payload.agent.workspaceId ?? null;
+        if (!ownerId) {
+          const resolved = await attributionGuard
+            .resolveAgentEffectiveOwner(
+              {
+                id: payload.agent.id,
+                workspaceId: payload.agent.workspaceId,
+                cwd: payload.agent.cwd,
+                title: payload.agent.title,
+                metadata: payload.agent.metadata,
+              },
+              ctx.paseo,
+            )
+            .catch(() => null);
+          if (resolved) {
+            ownerId = resolved.owner?.id ?? null;
+            ownerName = resolved.owner?.name ?? null;
+            workspaceId = resolved.workspaceId ?? workspaceId;
+          }
+        }
+
+        const resolution = payload.resolution;
+        const behavior = resolution.behavior === "deny" ? "deny" : "allow";
+        const selectedActionId = resolution.selectedActionId;
+        const actionLabel = selectedActionId
+          ? (meta?.actionLabelsById.get(selectedActionId) ?? selectedActionId)
+          : undefined;
+        const isPersistent =
+          resolution.behavior === "allow" &&
+          ((Array.isArray(resolution.updatedPermissions) &&
+            resolution.updatedPermissions.length > 0) ||
+            isPersistentPermissionAction({
+              id: selectedActionId,
+              label: actionLabel,
+              behavior: "allow",
+            }));
+
+        usageLedger.recordPermissionAudit({
+          requestId: payload.requestId,
+          agentId: payload.agent.id,
+          workspaceId,
+          behavior,
+          actionLabel,
+          isPersistent,
+          actorSource: "native_session",
+          actorId: ownerId,
+          actorName: ownerName,
+          targetOwnerId: ownerId,
+          targetOwnerName: ownerName,
+          command: meta?.command ?? null,
+          filePath: meta?.filePath ?? null,
+          toolName: meta?.toolName ?? null,
+        });
+      } catch (error) {
+        console.warn("[TeamCollab] Failed to record agent.permission.after audit:", error);
+      }
+    },
+  );
 
   const removeAgentTurnBefore = server.addHook("agent.turn.before", async (payload, context) => {
     const { agent, turnId } = payload;

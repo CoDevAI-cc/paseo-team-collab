@@ -24,15 +24,18 @@ import type {
 } from "../shared/contracts.js";
 import {
   buildPermissionResponseForAction,
+  buildTriagePermissionSummary,
   canApprovePermissionInPlace,
   isPersistentPermissionAction,
   type PermissionRequestLike,
   type PermissionResponsePayload,
 } from "../shared/permission-view.js";
 import { redactSecrets } from "../shared/turn-classifier.js";
+import { getTeamCollabHostEntry } from "./host-registry.js";
 import { messages } from "./messages.js";
 import { assignCrossHostWorkspace } from "./remote-workspaces.js";
 import { ActionButton, monoFontFamily, StatusTag } from "./ui-primitives.js";
+import { getDeviceReaderId } from "./web.js";
 
 const PREVIEW_CHAR_LIMIT = 240;
 
@@ -252,6 +255,28 @@ export async function executeSafeInPlacePermission(params: {
       requestId: params.requestId,
       response,
     });
+
+    const summary = buildTriagePermissionSummary(liveRequest);
+    await getTeamCollabHostEntry(params.hostId)
+      ?.recordPermissionAudit?.({
+        requestId: params.requestId,
+        agentId: params.agentId,
+        workspaceId: params.workspaceId,
+        behavior: params.action.behavior,
+        actionLabel: params.action.label,
+        isPersistent: persistent,
+        actorMemberId: params.actingMemberId,
+        deviceReaderId: getDeviceReaderId(),
+        crossMemberChoice: params.crossMemberChoice ?? null,
+        targetOwnerId: params.owner?.id ?? null,
+        targetOwnerName: params.owner?.name ?? null,
+        command: summary.command,
+        filePath: summary.filePath,
+        toolName: liveRequest.name,
+      })
+      .catch(() => {
+        // Non-blocking: audit persistence failure must not fail permission action
+      });
 
     const after = await handle.refresh().catch(() => null);
     const stillPending = Boolean(

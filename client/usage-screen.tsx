@@ -1,5 +1,14 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  Platform,
+  Pressable,
+  ScrollView as RNScrollView,
+  StyleSheet,
+  Text,
+  View,
+  type NativeSyntheticEvent,
+  type TextInputKeyPressEventData,
+} from "react-native";
 import {
   openExternalUrl,
   useHosts,
@@ -8,7 +17,14 @@ import {
   type PluginScreenProps,
   type PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
-import { copyText, Icon, ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
+import {
+  copyText,
+  Icon,
+  ScrollView,
+  SidebarRow,
+  TextInput,
+  useToast,
+} from "@getpaseo/plugin/client/ui";
 import {
   SYSTEM_BOT_DEFAULT_NAME,
   SYSTEM_BOT_MEMBER_ID,
@@ -17,21 +33,27 @@ import {
   teamCollabUsageExportRpc,
   teamCollabUsageQueryRpc,
   type BudgetStatusEntry,
+  type DailyUsagePoint,
+  type HourlyUsagePoint,
   type MemberUsageSummary,
+  type ModelUsageDetail,
   type RosterMemberStatus,
   type TeamCollabTriageSnapshotOutput,
   type TeamMemberProfile,
   type TurnStopKind,
   type UsageExportFormat,
+  type UsageExportScope,
 } from "../shared/contracts.js";
 import { resolveMemberTeams } from "../shared/sidebar-model.js";
+import { AuditView } from "./audit-view.js";
 import {
+  exportFederatedUsageLedger,
   fetchFederatedTriageSnapshot,
   fetchFederatedUsageLedger,
-  formatFederatedUsageExport,
   type FederatedRecentTurnRecord,
   type FederatedTriageResult,
   type FederatedUsageResult,
+  type FederatedWorkspaceUsageDetail,
 } from "./federated-observability.js";
 import { FlowBoardView } from "./flow-board-view.js";
 import { openHostHandoffPanel, refreshHostSnapshot, useTeamCollabHosts } from "./host-registry.js";
@@ -45,6 +67,8 @@ import {
   formatUsd,
   monoFontFamily,
   resolveDateRangeFromPreset,
+  resolveDayTimestampWindow,
+  resolveHourTimestampWindow,
   SegmentedTabs,
   StatusTag,
   type DateRangePreset,
@@ -56,9 +80,28 @@ import { useRosterRefreshVersion } from "./workspace-store.js";
 
 const ALL_MEMBERS_FILTER: string = "__all__";
 const ALL_HOSTS_FILTER: string = "__all__";
+const ALL_STOPS_FILTER: string = "__all__";
 const TRIAGE_POLL_INTERVAL_MS = 15_000;
+const LEDGER_PAGE_SIZE = 60;
+const MAX_LEDGER_QUERY_LIMIT = 500;
 
-type HubTabId = "triage" | "board" | "ledger";
+type HubTabId = "triage" | "board" | "ledger" | "audit";
+type UsageMetricKind = "cost" | "tokens" | "turns";
+
+function formatRankPrimaryFigure(
+  metricKind: UsageMetricKind,
+  row: { totalCostUsd: number; inputTokens: number; outputTokens: number; turns: number },
+): string {
+  if (metricKind === "tokens") {
+    return formatCompactNumber(row.inputTokens + row.outputTokens);
+  }
+  if (metricKind === "turns") {
+    return String(row.turns);
+  }
+  return formatUsd(row.totalCostUsd);
+}
+type RankDimension = "member" | "workspace" | "model";
+type DrillBucket = { kind: "day"; date: string } | { kind: "hour"; hour: number };
 type MemberFilterValue = string;
 type OptionalErrorText = string | null;
 
@@ -76,6 +119,9 @@ function resolveInitialTab(params?: Record<string, string>): HubTabId {
   if (rawTab === "board") {
     return "board";
   }
+  if (rawTab === "audit") {
+    return "audit";
+  }
   if (rawTab === "triage") {
     return "triage";
   }
@@ -83,6 +129,14 @@ function resolveInitialTab(params?: Record<string, string>): HubTabId {
     return "ledger";
   }
   return "triage";
+}
+
+function resolveInitialRangePreset(params?: Record<string, string>): DateRangePreset {
+  const raw = params?.range?.trim().toLowerCase();
+  if (raw === "today" || raw === "7d" || raw === "30d" || raw === "90d" || raw === "all") {
+    return raw;
+  }
+  return "today";
 }
 
 export const TeamSidebarFooterItem = memo(function TeamSidebarFooterItem({
@@ -133,19 +187,45 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
 
   const [activeTab, setActiveTab] = useState<HubTabId>(() => resolveInitialTab(params));
   const [selectedHostId, setSelectedHostId] = useState<string>(ALL_HOSTS_FILTER);
-  const [rangePreset, setRangePreset] = useState<DateRangePreset>("30d");
+  const [rangePreset, setRangePreset] = useState<DateRangePreset>(() =>
+    resolveInitialRangePreset(params),
+  );
   const [memberFilter, setMemberFilter] = useState<MemberFilterValue>(() => {
     const incoming = params?.memberId?.trim();
     return incoming || ALL_MEMBERS_FILTER;
   });
+  const [metricKind, setMetricKind] = useState<UsageMetricKind>("cost");
+  const [rankDimension, setRankDimension] = useState<RankDimension>("member");
+  const [workspaceFilter, setWorkspaceFilter] = useState<string | null>(null);
+  const [modelFilter, setModelFilter] = useState<{ provider: string; model: string } | null>(null);
+  const [stopKindFilter, setStopKindFilter] = useState<string>(ALL_STOPS_FILTER);
+  const [searchDraft, setSearchDraft] = useState<string>("");
+  const [appliedSearch, setAppliedSearch] = useState<string>("");
+  const [drillBucket, setDrillBucket] = useState<DrillBucket | null>(null);
+  const [visibleTurnLimit, setVisibleTurnLimit] = useState<number>(LEDGER_PAGE_SIZE);
+  const searchImeComposingRef = useRef(false);
   const [refreshTick, setRefreshTick] = useState(0);
 
   useEffect(() => {
     const rawTab = params?.tab?.trim().toLowerCase();
-    if (rawTab === "ledger" || rawTab === "triage" || rawTab === "board") {
+    if (rawTab === "ledger" || rawTab === "triage" || rawTab === "board" || rawTab === "audit") {
       setActiveTab(rawTab);
     }
   }, [params?.tab]);
+
+  useEffect(() => {
+    const rawRange = params?.range?.trim().toLowerCase();
+    if (
+      rawRange === "today" ||
+      rawRange === "7d" ||
+      rawRange === "30d" ||
+      rawRange === "90d" ||
+      rawRange === "all"
+    ) {
+      setRangePreset(rawRange);
+      setDrillBucket(null);
+    }
+  }, [params?.range]);
 
   useEffect(() => {
     const trimmed = params?.memberId?.trim();
@@ -158,9 +238,14 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
 
   const [localRosterMembers, setLocalRosterMembers] = useState<RosterMemberStatus[]>([]);
   const [usage, setUsage] = useState<FederatedUsageResult | null>(null);
+  const [trendSeries, setTrendSeries] = useState<{
+    key: string;
+    dailySeries: DailyUsagePoint[];
+    hourlySeries?: HourlyUsagePoint[];
+  } | null>(null);
   const [usageLoading, setUsageLoading] = useState(true);
   const [usageError, setUsageError] = useState<OptionalErrorText>(null);
-  const [exportingFormat, setExportingFormat] = useState<UsageExportFormat | null>(null);
+  const [exportingKey, setExportingKey] = useState<string | null>(null);
 
   const [triageData, setTriageData] = useState<FederatedTriageResult | null>(null);
   const [triageLoading, setTriageLoading] = useState(true);
@@ -357,7 +442,80 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
     teamHosts,
   ]);
 
-  const dateRange = useMemo(() => resolveDateRangeFromPreset(rangePreset), [rangePreset]);
+  const dateRange = useMemo(() => {
+    void refreshTick;
+    return resolveDateRangeFromPreset(rangePreset);
+  }, [rangePreset, refreshTick]);
+
+  const outerTrendKey = useMemo(
+    () =>
+      JSON.stringify([
+        dateRange.fromDate ?? "",
+        dateRange.toDate ?? "",
+        dateRange.fromTimestamp ?? "",
+        dateRange.toTimestamp ?? "",
+        memberFilter,
+        workspaceFilter ?? "",
+        modelFilter?.provider ?? "",
+        modelFilter?.model ?? "",
+        stopKindFilter,
+        appliedSearch,
+        selectedHostId,
+        refreshTick,
+        rosterRefreshVersion,
+      ]),
+    [
+      appliedSearch,
+      dateRange.fromDate,
+      dateRange.fromTimestamp,
+      dateRange.toDate,
+      dateRange.toTimestamp,
+      memberFilter,
+      modelFilter?.model,
+      modelFilter?.provider,
+      refreshTick,
+      rosterRefreshVersion,
+      selectedHostId,
+      stopKindFilter,
+      workspaceFilter,
+    ],
+  );
+
+  useEffect(() => {
+    setDrillBucket(null);
+  }, [rangePreset]);
+
+  useEffect(() => {
+    setVisibleTurnLimit(LEDGER_PAGE_SIZE);
+  }, [
+    rangePreset,
+    memberFilter,
+    workspaceFilter,
+    modelFilter,
+    stopKindFilter,
+    appliedSearch,
+    drillBucket,
+    selectedHostId,
+  ]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setAppliedSearch(searchDraft.trim());
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchDraft]);
+
+  const effectiveQueryRange = useMemo(() => {
+    if (drillBucket?.kind === "day") {
+      return resolveDayTimestampWindow(drillBucket.date);
+    }
+    if (drillBucket?.kind === "hour") {
+      return resolveHourTimestampWindow(drillBucket.hour);
+    }
+    return dateRange;
+  }, [dateRange, drillBucket]);
+
+  const trendSeriesKeyRef = useRef<string | null>(null);
 
   // Federated Usage Ledger query
   useEffect(() => {
@@ -365,15 +523,27 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
     setUsageLoading(true);
     setUsageError(null);
 
-    const queryInput = {
-      ...dateRange,
+    const commonFilters = {
       memberId: memberFilter === ALL_MEMBERS_FILTER ? undefined : memberFilter,
-      limitTurns: 60,
+      workspaceId: workspaceFilter ?? undefined,
+      provider: modelFilter?.provider,
+      model: modelFilter?.model,
+      stopKind: stopKindFilter === ALL_STOPS_FILTER ? undefined : (stopKindFilter as TurnStopKind),
+      searchQuery: appliedSearch || undefined,
+    };
+
+    const queryInput = {
+      ...effectiveQueryRange,
+      ...commonFilters,
+      limitTurns: visibleTurnLimit,
     };
 
     const run = async () => {
       try {
         const hasFederatedLedgerHosts = teamHosts.some((h) => Boolean(h.fetchUsageLedger));
+        const shouldRefreshOuterSeries =
+          drillBucket === null || trendSeriesKeyRef.current !== outerTrendKey;
+
         if (hasFederatedLedgerHosts) {
           const result = await fetchFederatedUsageLedger({
             hosts: teamHosts,
@@ -382,6 +552,28 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
             query: queryInput,
           });
           if (cancelled) return;
+          if (drillBucket === null) {
+            trendSeriesKeyRef.current = outerTrendKey;
+            setTrendSeries({
+              key: outerTrendKey,
+              dailySeries: result.dailySeries,
+              hourlySeries: result.hourlySeries,
+            });
+          } else if (shouldRefreshOuterSeries) {
+            const outerResult = await fetchFederatedUsageLedger({
+              hosts: teamHosts,
+              hostLabels: hostLabelMap,
+              selectedHostId: selectedHostId === ALL_HOSTS_FILTER ? null : selectedHostId,
+              query: { ...dateRange, ...commonFilters, limitTurns: 1 },
+            });
+            if (cancelled) return;
+            trendSeriesKeyRef.current = outerTrendKey;
+            setTrendSeries({
+              key: outerTrendKey,
+              dailySeries: outerResult.dailySeries,
+              hourlySeries: outerResult.hourlySeries,
+            });
+          }
           setUsage(result);
           setUsageLoading(false);
           return;
@@ -391,6 +583,27 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
         if (cancelled) return;
         const resolvedId = host?.id ?? "local";
         const resolvedLabel = hostLabelMap.get(resolvedId) ?? resolvedId;
+        if (drillBucket === null) {
+          trendSeriesKeyRef.current = outerTrendKey;
+          setTrendSeries({
+            key: outerTrendKey,
+            dailySeries: direct.dailySeries,
+            hourlySeries: direct.hourlySeries,
+          });
+        } else if (shouldRefreshOuterSeries) {
+          const outerDirect = await queryUsageDirect({
+            ...dateRange,
+            ...commonFilters,
+            limitTurns: 1,
+          });
+          if (cancelled) return;
+          trendSeriesKeyRef.current = outerTrendKey;
+          setTrendSeries({
+            key: outerTrendKey,
+            dailySeries: outerDirect.dailySeries,
+            hourlySeries: outerDirect.hourlySeries,
+          });
+        }
         setUsage({
           totals: direct.totals,
           byMember: direct.byMember,
@@ -400,6 +613,32 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
             hostId: resolvedId,
             hostLabel: resolvedLabel,
           })),
+          byWorkspace: (direct.byWorkspace ?? []).map((ws) => ({
+            ...ws,
+            hostId: resolvedId,
+            hostLabel: resolvedLabel,
+          })),
+          byModel: direct.byModel ?? [],
+          ...(direct.hourlySeries ? { hourlySeries: direct.hourlySeries } : {}),
+          efficiency: direct.efficiency ?? {
+            failedCostUsd: 0,
+            failedTurns: direct.totals.failedTurns,
+            canceledTurns: 0,
+            zeroChangeHighCostTurns: 0,
+            zeroChangeCostUsd: 0,
+            cacheEligibleInputTokens: direct.totals.inputTokens + direct.totals.cachedInputTokens,
+            cachedInputTokens: direct.totals.cachedInputTokens,
+            cacheHitRatePct:
+              direct.totals.inputTokens + direct.totals.cachedInputTokens > 0
+                ? Math.round(
+                    (direct.totals.cachedInputTokens /
+                      (direct.totals.inputTokens + direct.totals.cachedInputTokens)) *
+                      1000,
+                  ) / 10
+                : 0,
+          },
+          totalMatchingTurns: direct.totalMatchingTurns ?? direct.recentTurns.length,
+          hasMoreTurns: Boolean(direct.hasMoreTurns),
           budgetStatuses: (direct.budgetStatuses ?? []).map((b) => ({
             ...b,
             hostId: resolvedId,
@@ -431,15 +670,23 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
       cancelled = true;
     };
   }, [
+    appliedSearch,
     dateRange,
+    drillBucket,
+    effectiveQueryRange,
     host?.id,
     hostLabelMap,
     memberFilter,
+    modelFilter,
+    outerTrendKey,
     queryUsageDirect,
     refreshTick,
     rosterRefreshVersion,
     selectedHostId,
+    stopKindFilter,
     teamHosts,
+    visibleTurnLimit,
+    workspaceFilter,
   ]);
 
   const memberFilterOptions = useMemo(() => {
@@ -484,10 +731,29 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
 
   const rangeOptions: readonly SegmentedOption<DateRangePreset>[] = useMemo(
     () => [
+      { value: "today", label: t("usage.rangeToday") },
       { value: "7d", label: t("usage.range7d") },
       { value: "30d", label: t("usage.range30d") },
       { value: "90d", label: t("usage.range90d") },
       { value: "all", label: t("usage.rangeAll") },
+    ],
+    [t],
+  );
+
+  const metricOptions: readonly SegmentedOption<UsageMetricKind>[] = useMemo(
+    () => [
+      { value: "cost", label: t("usage.metricCost") },
+      { value: "tokens", label: t("usage.metricTokens") },
+      { value: "turns", label: t("usage.metricTurns") },
+    ],
+    [t],
+  );
+
+  const rankDimensionOptions: readonly SegmentedOption<RankDimension>[] = useMemo(
+    () => [
+      { value: "member", label: t("usage.rankByMember") },
+      { value: "workspace", label: t("usage.rankByWorkspace") },
+      { value: "model", label: t("usage.rankByModel") },
     ],
     [t],
   );
@@ -514,93 +780,175 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
         value: "ledger",
         label: t("usage.tabLedger"),
       },
+      {
+        value: "audit",
+        label: t("usage.tabAudit"),
+      },
     ],
     [actionableCount, handoffCount, t],
   );
 
   const handleExport = useCallback(
-    async (format: UsageExportFormat) => {
-      if (exportingFormat !== null) return;
-      setExportingFormat(format);
+    async (scope: UsageExportScope, format: UsageExportFormat) => {
+      const opKey = `${scope}:${format}`;
+      if (exportingKey !== null) return;
+      setExportingKey(opKey);
       try {
-        const isMultiHostAll = selectedHostId === ALL_HOSTS_FILTER && selectableHosts.length > 1;
-        if (isMultiHostAll && usage) {
-          const exported = formatFederatedUsageExport(usage, format);
-          await copyText(exported.content);
-          toast.show(
-            t("usage.toastExportCopied", {
-              count: exported.rowCount,
-              format: format.toUpperCase(),
-            }),
-            { variant: "success" },
-          );
-          return;
-        }
-
-        const targetHost =
-          selectedHostId !== ALL_HOSTS_FILTER
-            ? teamHosts.find((h) => h.hostId === selectedHostId)
-            : teamHosts[0];
-
         const exportPayload = {
-          ...dateRange,
+          ...effectiveQueryRange,
           memberId: memberFilter === ALL_MEMBERS_FILTER ? undefined : memberFilter,
+          workspaceId: workspaceFilter ?? undefined,
+          provider: modelFilter?.provider,
+          model: modelFilter?.model,
+          stopKind:
+            stopKindFilter === ALL_STOPS_FILTER ? undefined : (stopKindFilter as TurnStopKind),
+          searchQuery: appliedSearch || undefined,
+          scope,
           format,
+          limitRows: 10_000,
         };
-
-        const res = targetHost?.exportUsageLedger
-          ? await targetHost.exportUsageLedger(exportPayload)
+        const hasFederatedExport = teamHosts.some((h) => Boolean(h.exportUsageLedger));
+        const res = hasFederatedExport
+          ? await exportFederatedUsageLedger({
+              hosts: teamHosts,
+              hostLabels: hostLabelMap,
+              selectedHostId: selectedHostId === ALL_HOSTS_FILTER ? null : selectedHostId,
+              query: exportPayload,
+              scope,
+              format,
+            })
           : await exportUsageDirect(exportPayload);
 
         await copyText(res.content);
         toast.show(
-          t("usage.toastExportCopied", {
-            count: res.rowCount,
-            format: format.toUpperCase(),
-          }),
+          res.truncated
+            ? t("usage.exportTruncatedNotice", { count: res.rowCount })
+            : t("usage.toastExportCopied", {
+                count: res.rowCount,
+                format: format.toUpperCase(),
+              }),
           { variant: "success" },
         );
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         toast.error(t("usage.toastExportFailed", { error: msg }));
       } finally {
-        setExportingFormat(null);
+        setExportingKey(null);
       }
     },
     [
-      dateRange,
+      appliedSearch,
+      effectiveQueryRange,
       exportUsageDirect,
-      exportingFormat,
+      exportingKey,
+      hostLabelMap,
       memberFilter,
-      selectableHosts.length,
+      modelFilter,
       selectedHostId,
+      stopKindFilter,
       t,
       teamHosts,
       toast,
-      usage,
+      workspaceFilter,
     ],
+  );
+
+  const getMetricValue = useCallback(
+    (entry: { totalCostUsd: number; inputTokens: number; outputTokens: number; turns: number }) => {
+      if (metricKind === "tokens") return entry.inputTokens + entry.outputTokens;
+      if (metricKind === "turns") return entry.turns;
+      return entry.totalCostUsd;
+    },
+    [metricKind],
   );
 
   const rankedMembers = useMemo(() => {
     if (!usage) return [];
     return [...usage.byMember].sort((a, b) => {
-      if (b.totalCostUsd !== a.totalCostUsd) {
-        return b.totalCostUsd - a.totalCostUsd;
-      }
-      if (b.turns !== a.turns) {
-        return b.turns - a.turns;
-      }
+      const diff = getMetricValue(b) - getMetricValue(a);
+      if (diff !== 0) return diff;
+      if (b.totalCostUsd !== a.totalCostUsd) return b.totalCostUsd - a.totalCostUsd;
+      if (b.turns !== a.turns) return b.turns - a.turns;
       return b.inputTokens + b.outputTokens - (a.inputTokens + a.outputTokens);
     });
-  }, [usage]);
+  }, [getMetricValue, usage]);
 
-  const maxMemberWeight = useMemo(() => {
-    if (rankedMembers.length === 0) return 1;
-    const maxCost = Math.max(...rankedMembers.map((m) => m.totalCostUsd));
-    if (maxCost > 0) return maxCost;
-    const maxTurns = Math.max(...rankedMembers.map((m) => m.turns));
+  const rankedWorkspaces = useMemo(() => {
+    if (!usage) return [];
+    return [...usage.byWorkspace].sort((a, b) => {
+      const diff = getMetricValue(b) - getMetricValue(a);
+      if (diff !== 0) return diff;
+      return b.turns - a.turns || a.workspaceId.localeCompare(b.workspaceId);
+    });
+  }, [getMetricValue, usage]);
+
+  const rankedModels = useMemo(() => {
+    if (!usage) return [];
+    return [...usage.byModel].sort((a, b) => {
+      const diff = getMetricValue(b) - getMetricValue(a);
+      if (diff !== 0) return diff;
+      return b.turns - a.turns || a.model.localeCompare(b.model);
+    });
+  }, [getMetricValue, usage]);
+
+  const maxRankWeight = useMemo(() => {
+    let items: Array<{
+      totalCostUsd: number;
+      inputTokens: number;
+      outputTokens: number;
+      turns: number;
+    }> = rankedMembers;
+    if (rankDimension === "workspace") items = rankedWorkspaces;
+    else if (rankDimension === "model") items = rankedModels;
+    if (items.length === 0) return 1;
+    const maxMetric = Math.max(...items.map((item) => getMetricValue(item)));
+    if (maxMetric > 0) return maxMetric;
+    const maxTurns = Math.max(...items.map((item) => item.turns));
     return maxTurns > 0 ? maxTurns : 1;
-  }, [rankedMembers]);
+  }, [getMetricValue, rankDimension, rankedMembers, rankedModels, rankedWorkspaces]);
+
+  const aggregatedDailyBuckets = useMemo(() => {
+    const sourceDaily =
+      trendSeries?.key === outerTrendKey ? trendSeries.dailySeries : (usage?.dailySeries ?? []);
+    if (sourceDaily.length === 0) return [];
+    const byDate = new Map<
+      string,
+      {
+        date: string;
+        turns: number;
+        completedTurns: number;
+        failedTurns: number;
+        inputTokens: number;
+        cachedInputTokens: number;
+        outputTokens: number;
+        totalCostUsd: number;
+      }
+    >();
+    for (const pt of sourceDaily) {
+      const existing = byDate.get(pt.date);
+      if (!existing) {
+        byDate.set(pt.date, {
+          date: pt.date,
+          turns: pt.turns,
+          completedTurns: pt.completedTurns,
+          failedTurns: pt.failedTurns,
+          inputTokens: pt.inputTokens,
+          cachedInputTokens: pt.cachedInputTokens,
+          outputTokens: pt.outputTokens,
+          totalCostUsd: pt.totalCostUsd,
+        });
+      } else {
+        existing.turns += pt.turns;
+        existing.completedTurns += pt.completedTurns;
+        existing.failedTurns += pt.failedTurns;
+        existing.inputTokens += pt.inputTokens;
+        existing.cachedInputTokens += pt.cachedInputTokens;
+        existing.outputTokens += pt.outputTokens;
+        existing.totalCostUsd += pt.totalCostUsd;
+      }
+    }
+    return Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+  }, [outerTrendKey, trendSeries, usage]);
 
   const memberBudgetMap = useMemo(() => {
     const map = new Map<string, BudgetStatusEntry>();
@@ -700,13 +1048,29 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
           ]}
         >
           <View style={styles.identityHeaderRow}>
-            <SegmentedTabs<HubTabId>
-              options={hubTabOptions}
-              value={activeTab}
-              onChange={setActiveTab}
-              theme={theme}
-              compactLayout={layout.compact}
-            />
+            {layout.compact ? (
+              <RNScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.tabScrollContent}
+              >
+                <SegmentedTabs<HubTabId>
+                  options={hubTabOptions}
+                  value={activeTab}
+                  onChange={setActiveTab}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                />
+              </RNScrollView>
+            ) : (
+              <SegmentedTabs<HubTabId>
+                options={hubTabOptions}
+                value={activeTab}
+                onChange={setActiveTab}
+                theme={theme}
+                compactLayout={layout.compact}
+              />
+            )}
 
             <View style={styles.exportRow}>
               <ActionButton
@@ -849,7 +1213,9 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
               >
                 <Text style={[styles.noticeText, { color: theme.colors.foregroundMuted }]}>
                   {t("usage.partialHostsNotice", {
-                    hosts: usage.degradedHosts.map((h) => h.hostLabel).join("、"),
+                    hosts: usage.degradedHosts
+                      .map((h) => h.hostLabel)
+                      .join(t("usage.listSeparator")),
                   })}
                 </Text>
               </View>
@@ -890,60 +1256,114 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
             {/* Ledger Filter & Export Toolbar */}
             <View style={styles.toolbarBlock}>
               <View style={styles.toolbarTopRow}>
-                <SegmentedTabs<DateRangePreset>
-                  options={rangeOptions}
-                  value={rangePreset}
-                  onChange={setRangePreset}
+                {layout.compact ? (
+                  <RNScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={styles.tabScrollContent}
+                  >
+                    <SegmentedTabs<DateRangePreset>
+                      options={rangeOptions}
+                      value={rangePreset}
+                      onChange={setRangePreset}
+                      theme={theme}
+                      compactLayout={layout.compact}
+                    />
+                  </RNScrollView>
+                ) : (
+                  <SegmentedTabs<DateRangePreset>
+                    options={rangeOptions}
+                    value={rangePreset}
+                    onChange={setRangePreset}
+                    theme={theme}
+                    compactLayout={layout.compact}
+                  />
+                )}
+
+                <SegmentedTabs<UsageMetricKind>
+                  options={metricOptions}
+                  value={metricKind}
+                  onChange={setMetricKind}
                   theme={theme}
                   compactLayout={layout.compact}
                 />
+              </View>
+
+              <View style={styles.toolbarTopRow}>
+                <View style={styles.chipWrapRow}>
+                  {memberFilterOptions.map((opt) => (
+                    <IdentityChip
+                      key={opt.value}
+                      label={opt.label}
+                      icon={opt.isBot ? "Bot" : undefined}
+                      selected={memberFilter === opt.value}
+                      mono={opt.value !== ALL_MEMBERS_FILTER}
+                      platform={layout.platform}
+                      theme={theme}
+                      compactLayout={layout.compact}
+                      onPress={() => setMemberFilter(opt.value)}
+                    />
+                  ))}
+                </View>
 
                 <View style={styles.exportRow}>
                   <ActionButton
                     label={
-                      exportingFormat === "csv"
+                      exportingKey === "rollups:csv"
                         ? t("usage.copyingAction")
-                        : t("usage.copyCsvAction")
+                        : t("usage.exportRollupsCsv")
                     }
                     icon="Download"
                     variant="secondary"
                     compactSize
-                    disabled={exportingFormat !== null}
+                    disabled={exportingKey !== null}
                     theme={theme}
                     compactLayout={layout.compact}
-                    onPress={() => void handleExport("csv")}
+                    onPress={() => void handleExport("rollups", "csv")}
                   />
                   <ActionButton
                     label={
-                      exportingFormat === "json"
+                      exportingKey === "rollups:json"
                         ? t("usage.copyingAction")
-                        : t("usage.copyJsonAction")
+                        : t("usage.exportRollupsJson")
                     }
                     icon="Download"
                     variant="outline"
                     compactSize
-                    disabled={exportingFormat !== null}
+                    disabled={exportingKey !== null}
                     theme={theme}
                     compactLayout={layout.compact}
-                    onPress={() => void handleExport("json")}
+                    onPress={() => void handleExport("rollups", "json")}
+                  />
+                  <ActionButton
+                    label={
+                      exportingKey === "turns:csv"
+                        ? t("usage.copyingAction")
+                        : t("usage.exportTurnsCsv")
+                    }
+                    icon="Download"
+                    variant="outline"
+                    compactSize
+                    disabled={exportingKey !== null}
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() => void handleExport("turns", "csv")}
+                  />
+                  <ActionButton
+                    label={
+                      exportingKey === "turns:json"
+                        ? t("usage.copyingAction")
+                        : t("usage.exportTurnsJson")
+                    }
+                    icon="Download"
+                    variant="outline"
+                    compactSize
+                    disabled={exportingKey !== null}
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() => void handleExport("turns", "json")}
                   />
                 </View>
-              </View>
-
-              <View style={styles.chipWrapRow}>
-                {memberFilterOptions.map((opt) => (
-                  <IdentityChip
-                    key={opt.value}
-                    label={opt.label}
-                    icon={opt.isBot ? "Bot" : undefined}
-                    selected={memberFilter === opt.value}
-                    mono={opt.value !== ALL_MEMBERS_FILTER}
-                    platform={layout.platform}
-                    theme={theme}
-                    compactLayout={layout.compact}
-                    onPress={() => setMemberFilter(opt.value)}
-                  />
-                ))}
               </View>
             </View>
 
@@ -1056,11 +1476,97 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
               </View>
             )}
 
-            {/* Member Usage Leaderboard & Model Distribution */}
+            {/* Efficiency & Waste Insight Strip */}
+            {usage && totals.turns > 0 ? (
+              <View
+                style={[
+                  styles.efficiencyCard,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <Text style={[styles.efficiencyTitle, { color: theme.colors.foregroundMuted }]}>
+                  {t("usage.efficiencyTitle")}
+                </Text>
+                <View style={styles.chipWrapRow}>
+                  <StatusTag
+                    icon="Zap"
+                    label={t("usage.effCacheHit", {
+                      rate: usage.efficiency.cacheHitRatePct,
+                    })}
+                    tone={usage.efficiency.cacheHitRatePct >= 50 ? "success" : "neutral"}
+                    mono
+                    platform={layout.platform}
+                    theme={theme}
+                  />
+                  <StatusTag
+                    icon="AlertCircle"
+                    label={t("usage.effFailedCost", {
+                      count: usage.efficiency.failedTurns,
+                      cost: formatUsd(usage.efficiency.failedCostUsd),
+                    })}
+                    tone={usage.efficiency.failedTurns > 0 ? "danger" : "neutral"}
+                    mono
+                    platform={layout.platform}
+                    theme={theme}
+                  />
+                  <StatusTag
+                    icon="FileWarning"
+                    label={t("usage.effZeroChange", {
+                      count: usage.efficiency.zeroChangeHighCostTurns,
+                      cost: formatUsd(usage.efficiency.zeroChangeCostUsd),
+                    })}
+                    tone={usage.efficiency.zeroChangeHighCostTurns > 0 ? "warning" : "neutral"}
+                    mono
+                    platform={layout.platform}
+                    theme={theme}
+                  />
+                  {rankedModels.some((m) => m.turns > 0 && m.totalCostUsd === 0) ? (
+                    <StatusTag
+                      label={t("usage.effSubZeroNote")}
+                      tone="neutral"
+                      platform={layout.platform}
+                      theme={theme}
+                    />
+                  ) : null}
+                </View>
+              </View>
+            ) : null}
+
+            {/* Trend Chart: Hourly (Today) or Daily (7d/30d/90d/all) */}
+            {usage ? (
+              <UsageTrendCard
+                rangePreset={rangePreset}
+                metricKind={metricKind}
+                hourlySeries={
+                  trendSeries?.key === outerTrendKey ? trendSeries.hourlySeries : usage.hourlySeries
+                }
+                dailyBuckets={aggregatedDailyBuckets}
+                drillBucket={drillBucket}
+                onSelectDrill={(next) => setDrillBucket(next)}
+                mono={mono}
+                platform={layout.platform}
+                theme={theme}
+                compact={layout.compact}
+              />
+            ) : null}
+
+            {/* Usage Breakdown Leaderboard (Member / Workspace / Model) */}
             <View style={styles.sectionBlock}>
-              <Text style={[styles.sectionHeading, { color: theme.colors.foreground }]}>
-                {t("usage.leaderboardTitle")}
-              </Text>
+              <View style={styles.sectionHeaderRow}>
+                <Text style={[styles.sectionHeading, { color: theme.colors.foreground }]}>
+                  {t("usage.leaderboardTitle")}
+                </Text>
+                <SegmentedTabs<RankDimension>
+                  options={rankDimensionOptions}
+                  value={rankDimension}
+                  onChange={setRankDimension}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                />
+              </View>
 
               <View
                 style={[
@@ -1079,7 +1585,10 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
                   </View>
                 ) : null}
 
-                {(!usageLoading || usage) && rankedMembers.length === 0 ? (
+                {(!usageLoading || usage) &&
+                ((rankDimension === "member" && rankedMembers.length === 0) ||
+                  (rankDimension === "workspace" && rankedWorkspaces.length === 0) ||
+                  (rankDimension === "model" && rankedModels.length === 0)) ? (
                   <View style={styles.emptyBlock}>
                     <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
                       {t("usage.emptyLeaderboard")}
@@ -1087,7 +1596,9 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
                   </View>
                 ) : null}
 
-                {(!usageLoading || usage) && rankedMembers.length > 0 ? (
+                {rankDimension === "member" &&
+                (!usageLoading || usage) &&
+                rankedMembers.length > 0 ? (
                   <>
                     {!layout.compact ? (
                       <View
@@ -1155,12 +1666,197 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
                         key={row.ownerId}
                         row={row}
                         index={index}
-                        maxWeight={maxMemberWeight}
+                        metricKind={metricKind}
+                        maxWeight={maxRankWeight}
                         budgetStatus={memberBudgetMap.get(row.ownerId) ?? null}
                         compact={layout.compact}
                         platform={layout.platform}
                         mono={mono}
                         theme={theme}
+                        onPress={() =>
+                          setMemberFilter((prev) =>
+                            prev === row.ownerId ? ALL_MEMBERS_FILTER : row.ownerId,
+                          )
+                        }
+                      />
+                    ))}
+                  </>
+                ) : null}
+
+                {rankDimension === "workspace" &&
+                (!usageLoading || usage) &&
+                rankedWorkspaces.length > 0 ? (
+                  <>
+                    {!layout.compact ? (
+                      <View
+                        style={[styles.tableHeaderRow, { borderBottomColor: theme.colors.border }]}
+                      >
+                        <Text
+                          style={[
+                            styles.thText,
+                            styles.colMember,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("usage.colWorkspace")}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.thText,
+                            styles.colTurns,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("usage.colTurns")}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.thText,
+                            styles.colTokens,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("usage.colTokens")}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.thText,
+                            styles.colDuration,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("usage.colCacheHit")}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.thText,
+                            styles.colCommits,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("usage.colFailRate")}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.thText,
+                            styles.colCost,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("usage.colCost")}
+                        </Text>
+                      </View>
+                    ) : null}
+
+                    {rankedWorkspaces.map((ws, index) => (
+                      <WorkspaceUsageRankRow
+                        key={`${ws.hostId}-${ws.workspaceId}`}
+                        row={ws}
+                        index={index}
+                        metricKind={metricKind}
+                        maxWeight={maxRankWeight}
+                        showHostBadge={showMultiHostBadges}
+                        selected={workspaceFilter === ws.workspaceId}
+                        compact={layout.compact}
+                        platform={layout.platform}
+                        mono={mono}
+                        theme={theme}
+                        onPress={() =>
+                          setWorkspaceFilter((prev) =>
+                            prev === ws.workspaceId ? null : ws.workspaceId,
+                          )
+                        }
+                      />
+                    ))}
+                  </>
+                ) : null}
+
+                {rankDimension === "model" &&
+                (!usageLoading || usage) &&
+                rankedModels.length > 0 ? (
+                  <>
+                    {!layout.compact ? (
+                      <View
+                        style={[styles.tableHeaderRow, { borderBottomColor: theme.colors.border }]}
+                      >
+                        <Text
+                          style={[
+                            styles.thText,
+                            styles.colMember,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("usage.colModel")}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.thText,
+                            styles.colTurns,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("usage.colTurns")}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.thText,
+                            styles.colTokens,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("usage.colTokens")}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.thText,
+                            styles.colDuration,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("usage.colCacheHit")}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.thText,
+                            styles.colCommits,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("usage.colFailRate")}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.thText,
+                            styles.colCost,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("usage.colCost")}
+                        </Text>
+                      </View>
+                    ) : null}
+
+                    {rankedModels.map((mod, index) => (
+                      <ModelUsageRankRow
+                        key={`${mod.provider}-${mod.model}`}
+                        row={mod}
+                        index={index}
+                        metricKind={metricKind}
+                        maxWeight={maxRankWeight}
+                        selected={
+                          modelFilter?.provider === mod.provider && modelFilter?.model === mod.model
+                        }
+                        compact={layout.compact}
+                        platform={layout.platform}
+                        mono={mono}
+                        theme={theme}
+                        onPress={() =>
+                          setModelFilter((prev) =>
+                            prev?.provider === mod.provider && prev?.model === mod.model
+                              ? null
+                              : { provider: mod.provider, model: mod.model },
+                          )
+                        }
                       />
                     ))}
                   </>
@@ -1170,9 +1866,148 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
 
             {/* Recent Turns & Prompt/Result Audit Stream */}
             <View style={styles.sectionBlock}>
-              <Text style={[styles.sectionHeading, { color: theme.colors.foreground }]}>
-                {t("usage.recentTurnsTitle")}
-              </Text>
+              <View style={styles.sectionHeaderRow}>
+                <Text style={[styles.sectionHeading, { color: theme.colors.foreground }]}>
+                  {t("usage.recentTurnsTitle")}
+                </Text>
+                {usage ? (
+                  <Text style={[styles.countMeta, { color: theme.colors.foregroundMuted }]}>
+                    {t("usage.turnsCountSummary", {
+                      shown: usage.recentTurns.length,
+                      total: usage.totalMatchingTurns,
+                    })}
+                  </Text>
+                ) : null}
+              </View>
+
+              <View style={styles.toolbarBlock}>
+                <View style={styles.toolbarTopRow}>
+                  <View
+                    style={[
+                      styles.searchWrap,
+                      {
+                        backgroundColor: theme.colors.surface1,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Icon name="Search" size={14} color={theme.colors.foregroundMuted} />
+                    <TextInput
+                      value={searchDraft}
+                      onChangeText={setSearchDraft}
+                      placeholder={t("usage.filterSearchPlaceholder")}
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      style={[styles.searchInput, { color: theme.colors.foreground }]}
+                      onKeyPress={(e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
+                        const nativeEvt = e.nativeEvent as TextInputKeyPressEventData & {
+                          isComposing?: boolean;
+                        };
+                        if (nativeEvt.isComposing || searchImeComposingRef.current) return;
+                        if (nativeEvt.key === "Enter") {
+                          setAppliedSearch(searchDraft.trim());
+                        }
+                      }}
+                      onSubmitEditing={() => {
+                        if (!searchImeComposingRef.current) {
+                          setAppliedSearch(searchDraft.trim());
+                        }
+                      }}
+                      {...(Platform.OS === "web"
+                        ? ({
+                            onCompositionStart: () => {
+                              searchImeComposingRef.current = true;
+                            },
+                            onCompositionEnd: () => {
+                              searchImeComposingRef.current = false;
+                            },
+                          } as Record<string, unknown>)
+                        : {})}
+                    />
+                    {searchDraft ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={t("sidebarView.searchClear")}
+                        onPress={() => {
+                          setSearchDraft("");
+                          setAppliedSearch("");
+                        }}
+                      >
+                        <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
+                      </Pressable>
+                    ) : null}
+                  </View>
+
+                  {workspaceFilter ||
+                  modelFilter ||
+                  drillBucket ||
+                  stopKindFilter !== ALL_STOPS_FILTER ||
+                  appliedSearch ? (
+                    <ActionButton
+                      label={t("usage.filterClearAll")}
+                      variant="ghost"
+                      compactSize
+                      theme={theme}
+                      compactLayout={layout.compact}
+                      onPress={() => {
+                        setWorkspaceFilter(null);
+                        setModelFilter(null);
+                        setDrillBucket(null);
+                        setStopKindFilter(ALL_STOPS_FILTER);
+                        setSearchDraft("");
+                        setAppliedSearch("");
+                      }}
+                    />
+                  ) : null}
+                </View>
+
+                <View style={styles.chipWrapRow}>
+                  {[
+                    { value: ALL_STOPS_FILTER, label: t("usage.filterStopAll") },
+                    { value: "failed", label: t("usage.filterStopFailed") },
+                    { value: "quota", label: t("usage.filterStopQuota") },
+                    { value: "unfinished", label: t("usage.filterStopUnfinished") },
+                    { value: "asks_user", label: t("usage.filterStopAsksUser") },
+                    { value: "canceled", label: t("usage.filterStopCanceled") },
+                  ].map((opt) => (
+                    <IdentityChip
+                      key={opt.value}
+                      label={opt.label}
+                      selected={stopKindFilter === opt.value}
+                      mono={false}
+                      platform={layout.platform}
+                      theme={theme}
+                      compactLayout={layout.compact}
+                      onPress={() => setStopKindFilter(opt.value)}
+                    />
+                  ))}
+                  {workspaceFilter ? (
+                    <IdentityChip
+                      label={t("usage.filterWorkspaceTag", { id: workspaceFilter })}
+                      icon="X"
+                      selected
+                      mono
+                      platform={layout.platform}
+                      theme={theme}
+                      compactLayout={layout.compact}
+                      onPress={() => setWorkspaceFilter(null)}
+                    />
+                  ) : null}
+                  {modelFilter ? (
+                    <IdentityChip
+                      label={t("usage.filterModelTag", {
+                        model: `${modelFilter.provider}/${modelFilter.model}`,
+                      })}
+                      icon="X"
+                      selected
+                      mono
+                      platform={layout.platform}
+                      theme={theme}
+                      compactLayout={layout.compact}
+                      onPress={() => setModelFilter(null)}
+                    />
+                  ) : null}
+                </View>
+              </View>
 
               <View
                 style={[
@@ -1215,8 +2050,51 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
                   ))
                 )}
               </View>
+
+              {usage?.hasMoreTurns && visibleTurnLimit < MAX_LEDGER_QUERY_LIMIT ? (
+                <View style={styles.loadMoreRow}>
+                  <ActionButton
+                    label={t("usage.loadMoreAction", {
+                      loaded: usage.recentTurns.length,
+                      total: usage.totalMatchingTurns,
+                    })}
+                    variant="outline"
+                    disabled={usageLoading}
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() =>
+                      setVisibleTurnLimit((prev) =>
+                        Math.min(prev + LEDGER_PAGE_SIZE, MAX_LEDGER_QUERY_LIMIT),
+                      )
+                    }
+                  />
+                </View>
+              ) : null}
+              {usage?.hasMoreTurns && visibleTurnLimit >= MAX_LEDGER_QUERY_LIMIT ? (
+                <View style={styles.loadMoreRow}>
+                  <Text style={[styles.turnMetricsText, { color: theme.colors.foregroundMuted }]}>
+                    {t("usage.limitReachedHint", { limit: MAX_LEDGER_QUERY_LIMIT })}
+                  </Text>
+                </View>
+              ) : null}
             </View>
           </>
+        ) : null}
+
+        {/* View 4: Security & Governance Audit Log */}
+        {activeTab === "audit" ? (
+          <AuditView
+            teamHosts={teamHosts}
+            hostLabels={hostLabelMap}
+            selectedHostId={selectedHostId === ALL_HOSTS_FILTER ? null : selectedHostId}
+            currentHostId={host?.id ?? null}
+            showHostBadge={showMultiHostBadges}
+            memberOptions={memberFilterOptions}
+            refreshTick={refreshTick}
+            navigation={navigation}
+            theme={theme}
+            layout={layout}
+          />
         ) : null}
       </View>
     </ScrollView>
@@ -1326,30 +2204,264 @@ const KpiStatCard = memo(function KpiStatCard({
   );
 });
 
+const UsageTrendCard = memo(function UsageTrendCard({
+  rangePreset,
+  metricKind,
+  hourlySeries,
+  dailyBuckets,
+  drillBucket,
+  onSelectDrill,
+  mono,
+  platform,
+  theme,
+  compact,
+}: {
+  rangePreset: DateRangePreset;
+  metricKind: UsageMetricKind;
+  hourlySeries?: readonly HourlyUsagePoint[];
+  dailyBuckets: ReadonlyArray<{
+    date: string;
+    turns: number;
+    completedTurns: number;
+    failedTurns: number;
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    totalCostUsd: number;
+  }>;
+  drillBucket: DrillBucket | null;
+  onSelectDrill(next: DrillBucket | null): void;
+  mono: string;
+  platform: PluginScreenProps["layout"]["platform"];
+  theme: PluginScreenProps["theme"];
+  compact: boolean;
+}) {
+  const { t } = useTranslation(messages);
+  const isHourly =
+    rangePreset === "today" && Array.isArray(hourlySeries) && hourlySeries.length > 0;
+
+  const bars = useMemo(() => {
+    const metricVal = (pt: {
+      totalCostUsd: number;
+      inputTokens: number;
+      outputTokens: number;
+      turns: number;
+    }) => {
+      if (metricKind === "tokens") return pt.inputTokens + pt.outputTokens;
+      if (metricKind === "turns") return pt.turns;
+      return pt.totalCostUsd;
+    };
+
+    if (isHourly && hourlySeries) {
+      return hourlySeries.map((pt) => ({
+        key: `h-${pt.hour}`,
+        label: String(pt.hour).padStart(2, "0"),
+        value: metricVal(pt),
+        turns: pt.turns,
+        costUsd: pt.totalCostUsd,
+        tokens: pt.inputTokens + pt.outputTokens,
+        failedTurns: pt.failedTurns,
+        selected: drillBucket?.kind === "hour" && drillBucket.hour === pt.hour,
+        onPress: () =>
+          onSelectDrill(
+            drillBucket?.kind === "hour" && drillBucket.hour === pt.hour
+              ? null
+              : { kind: "hour", hour: pt.hour },
+          ),
+      }));
+    }
+
+    return dailyBuckets.map((pt) => ({
+      key: `d-${pt.date}`,
+      label: pt.date.slice(5),
+      value: metricVal(pt),
+      turns: pt.turns,
+      costUsd: pt.totalCostUsd,
+      tokens: pt.inputTokens + pt.outputTokens,
+      failedTurns: pt.failedTurns,
+      selected: drillBucket?.kind === "day" && drillBucket.date === pt.date,
+      onPress: () =>
+        onSelectDrill(
+          drillBucket?.kind === "day" && drillBucket.date === pt.date
+            ? null
+            : { kind: "day", date: pt.date },
+        ),
+    }));
+  }, [dailyBuckets, drillBucket, hourlySeries, isHourly, metricKind, onSelectDrill]);
+
+  const maxValue = useMemo(() => {
+    const maxVal = Math.max(0, ...bars.map((b) => b.value));
+    if (maxVal > 0) return maxVal;
+    const maxTurns = Math.max(0, ...bars.map((b) => b.turns));
+    return maxTurns > 0 ? maxTurns : 1;
+  }, [bars]);
+
+  const activeBarsCount = bars.filter((b) => b.turns > 0).length;
+
+  return (
+    <View style={styles.sectionBlock}>
+      <View style={styles.sectionHeaderRow}>
+        <Text style={[styles.sectionHeading, { color: theme.colors.foreground }]}>
+          {isHourly ? t("usage.trendHourlyTitle") : t("usage.trendDailyTitle")}
+        </Text>
+        {drillBucket ? (
+          <ActionButton
+            label={
+              drillBucket.kind === "hour"
+                ? t("usage.trendDrillHourTag", {
+                    hour: String(drillBucket.hour).padStart(2, "0"),
+                  })
+                : t("usage.trendDrillDayTag", { date: drillBucket.date })
+            }
+            icon="X"
+            variant="outline"
+            compactSize
+            theme={theme}
+            compactLayout={compact}
+            onPress={() => onSelectDrill(null)}
+          />
+        ) : null}
+      </View>
+
+      <View
+        style={[
+          styles.trendCard,
+          {
+            backgroundColor: theme.colors.surface1,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        {bars.length === 0 || activeBarsCount === 0 ? (
+          <View style={styles.emptyBlock}>
+            <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
+              {t("usage.trendEmpty")}
+            </Text>
+          </View>
+        ) : (
+          <RNScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.trendBarsScroll}
+          >
+            {bars.map((bar) => {
+              const rawVal = bar.value > 0 ? bar.value : bar.turns;
+              const heightPct =
+                bar.turns === 0 ? 0 : Math.max(8, Math.round((rawVal / maxValue) * 100));
+              let barColor = theme.colors.foregroundMuted;
+              if (bar.selected) {
+                barColor = theme.colors.accent;
+              } else if (bar.failedTurns > 0 && bar.failedTurns === bar.turns) {
+                barColor = theme.colors.statusDanger;
+              } else if (bar.turns > 0) {
+                barColor = theme.colors.accent;
+              }
+
+              return (
+                <Pressable
+                  key={bar.key}
+                  accessibilityRole="button"
+                  accessibilityLabel={t("usage.trendBarA11y", {
+                    label: bar.label,
+                    turns: bar.turns,
+                  })}
+                  onPress={bar.onPress}
+                  style={({ pressed }) => [
+                    styles.trendBarColumn,
+                    bar.selected && {
+                      backgroundColor: theme.colors.surface2,
+                      borderColor: theme.colors.accent,
+                      borderWidth: StyleSheet.hairlineWidth,
+                    },
+                    pressed && { opacity: 0.75 },
+                  ]}
+                >
+                  <View style={styles.trendBarTrack}>
+                    {bar.turns > 0 ? (
+                      <View
+                        style={[
+                          styles.trendBarFill,
+                          {
+                            height: `${heightPct}%`,
+                            backgroundColor: barColor,
+                            opacity: drillBucket && !bar.selected ? 0.42 : 1,
+                          },
+                        ]}
+                      />
+                    ) : (
+                      <View
+                        style={[styles.trendBarZero, { backgroundColor: theme.colors.border }]}
+                      />
+                    )}
+                  </View>
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.trendBarLabel,
+                      {
+                        color: bar.selected
+                          ? theme.colors.foreground
+                          : theme.colors.foregroundMuted,
+                        fontFamily: mono,
+                        fontWeight: bar.selected ? "600" : "400",
+                      },
+                    ]}
+                  >
+                    {bar.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </RNScrollView>
+        )}
+      </View>
+    </View>
+  );
+});
+
+function formatCacheHitLabel(cached: number, input: number): string {
+  const denom = cached + input;
+  if (denom <= 0) return "0%";
+  return `${Math.round((cached / denom) * 100)}%`;
+}
+
+function formatFailRateLabel(failed: number, turns: number): string {
+  if (turns <= 0) return "0%";
+  return `${Math.round((failed / turns) * 100)}%`;
+}
+
 const MemberUsageRow = memo(function MemberUsageRow({
   row,
   index,
+  metricKind,
   maxWeight,
   budgetStatus,
   compact,
   platform,
   mono,
   theme,
+  onPress,
 }: {
   row: MemberUsageSummary;
   index: number;
+  metricKind: UsageMetricKind;
   maxWeight: number;
   budgetStatus: BudgetStatusEntry | null;
   compact: boolean;
   platform: PluginScreenProps["layout"]["platform"];
   mono: string;
   theme: PluginScreenProps["theme"];
+  onPress?(): void;
 }) {
   const { t } = useTranslation(messages);
   const isBot = row.kind === "bot" || row.ownerId === SYSTEM_BOT_MEMBER_ID;
-  const weight = row.totalCostUsd > 0 ? row.totalCostUsd : row.turns;
-  const shareRatio = Math.max(0.04, Math.min(1, weight / maxWeight));
-  const isLead = index === 0 && weight > 0;
+  let weight = row.totalCostUsd;
+  if (metricKind === "tokens") weight = row.inputTokens + row.outputTokens;
+  else if (metricKind === "turns") weight = row.turns;
+  const effectiveWeight = weight > 0 ? weight : row.turns;
+  const shareRatio = Math.max(0.04, Math.min(1, effectiveWeight / maxWeight));
+  const isLead = index === 0 && effectiveWeight > 0;
+  const isSubZero = row.turns > 0 && row.totalCostUsd === 0;
   const topModels = row.models.slice(0, 4);
 
   const tokenTriple = `${formatCompactNumber(row.inputTokens)} / ${formatCompactNumber(row.cachedInputTokens)} / ${formatCompactNumber(row.outputTokens)}`;
@@ -1367,15 +2479,29 @@ const MemberUsageRow = memo(function MemberUsageRow({
       />
     ) : null;
 
+  const subZeroTag = isSubZero ? (
+    <StatusTag
+      label={t("usage.subscriptionZeroBadge")}
+      tone="neutral"
+      mono
+      platform={platform}
+      theme={theme}
+    />
+  ) : null;
+
+  const primaryFigure = formatRankPrimaryFigure(metricKind, row);
+
   if (compact) {
     return (
-      <View
-        style={[
+      <Pressable
+        onPress={onPress}
+        style={({ pressed }) => [
           styles.compactMemberCard,
           {
             borderTopWidth: index > 0 ? StyleSheet.hairlineWidth : 0,
             borderTopColor: theme.colors.border,
           },
+          pressed && { opacity: 0.78 },
         ]}
       >
         <View style={styles.compactMemberHeader}>
@@ -1398,6 +2524,7 @@ const MemberUsageRow = memo(function MemberUsageRow({
               @{row.ownerId}
             </Text>
             {budgetTag}
+            {subZeroTag}
           </View>
           <Text
             style={[
@@ -1407,7 +2534,7 @@ const MemberUsageRow = memo(function MemberUsageRow({
               },
             ]}
           >
-            {formatUsd(row.totalCostUsd)}
+            {primaryFigure}
           </Text>
         </View>
 
@@ -1447,18 +2574,20 @@ const MemberUsageRow = memo(function MemberUsageRow({
             ))}
           </View>
         ) : null}
-      </View>
+      </Pressable>
     );
   }
 
   return (
-    <View
-      style={[
+    <Pressable
+      onPress={onPress}
+      style={({ pressed }) => [
         styles.desktopMemberBlock,
         {
           borderTopWidth: index > 0 ? StyleSheet.hairlineWidth : 0,
           borderTopColor: theme.colors.border,
         },
+        pressed && { opacity: 0.78 },
       ]}
     >
       <View style={styles.tableDataRow}>
@@ -1482,6 +2611,7 @@ const MemberUsageRow = memo(function MemberUsageRow({
               @{row.ownerId}
             </Text>
             {budgetTag}
+            {subZeroTag}
           </View>
           <View style={[styles.shareTrack, { backgroundColor: theme.colors.surface2 }]}>
             <View
@@ -1546,7 +2676,393 @@ const MemberUsageRow = memo(function MemberUsageRow({
           })}
         </View>
       ) : null}
-    </View>
+    </Pressable>
+  );
+});
+
+const WorkspaceUsageRankRow = memo(function WorkspaceUsageRankRow({
+  row,
+  index,
+  metricKind,
+  maxWeight,
+  showHostBadge,
+  selected,
+  compact,
+  platform,
+  mono,
+  theme,
+  onPress,
+}: {
+  row: FederatedWorkspaceUsageDetail;
+  index: number;
+  metricKind: UsageMetricKind;
+  maxWeight: number;
+  showHostBadge: boolean;
+  selected: boolean;
+  compact: boolean;
+  platform: PluginScreenProps["layout"]["platform"];
+  mono: string;
+  theme: PluginScreenProps["theme"];
+  onPress(): void;
+}) {
+  const { t } = useTranslation(messages);
+  let weight = row.totalCostUsd;
+  if (metricKind === "tokens") weight = row.inputTokens + row.outputTokens;
+  else if (metricKind === "turns") weight = row.turns;
+  const effectiveWeight = weight > 0 ? weight : row.turns;
+  const shareRatio = Math.max(0.04, Math.min(1, effectiveWeight / maxWeight));
+  const isLead = index === 0 && effectiveWeight > 0;
+  const isSubZero = row.turns > 0 && row.totalCostUsd === 0;
+  const tokenTriple = `${formatCompactNumber(row.inputTokens)} / ${formatCompactNumber(row.cachedInputTokens)} / ${formatCompactNumber(row.outputTokens)}`;
+  const cacheHit = formatCacheHitLabel(row.cachedInputTokens, row.inputTokens);
+  const failRate = formatFailRateLabel(row.failedTurns, row.turns);
+  const titleText = row.branch || row.workspaceId;
+
+  return (
+    <Pressable
+      onPress={onPress}
+      style={({ pressed }) => [
+        compact ? styles.compactMemberCard : styles.desktopMemberBlock,
+        {
+          borderTopWidth: index > 0 ? StyleSheet.hairlineWidth : 0,
+          borderTopColor: theme.colors.border,
+          backgroundColor: selected ? theme.colors.surface2 : "transparent",
+        },
+        pressed && { opacity: 0.78 },
+      ]}
+    >
+      {compact ? (
+        <>
+          <View style={styles.compactMemberHeader}>
+            <View style={styles.memberTitleGroup}>
+              <Icon name="GitBranch" size={14} color={theme.colors.foregroundMuted} />
+              <Text
+                numberOfLines={1}
+                style={[styles.memberName, { color: theme.colors.foreground, fontFamily: mono }]}
+              >
+                {titleText}
+              </Text>
+              {isSubZero ? (
+                <StatusTag
+                  label={t("usage.subscriptionZeroBadge")}
+                  tone="neutral"
+                  mono
+                  platform={platform}
+                  theme={theme}
+                />
+              ) : null}
+            </View>
+            <Text
+              style={[
+                styles.costFigure,
+                { color: isLead ? theme.colors.accent : theme.colors.foreground },
+              ]}
+            >
+              {formatRankPrimaryFigure(metricKind, row)}
+            </Text>
+          </View>
+          <View style={[styles.shareTrack, { backgroundColor: theme.colors.surface2 }]}>
+            <View
+              style={[
+                styles.shareFill,
+                {
+                  width: `${Math.round(shareRatio * 100)}%`,
+                  backgroundColor: isLead ? theme.colors.accent : theme.colors.foregroundMuted,
+                },
+              ]}
+            />
+          </View>
+          <Text style={[styles.compactMetricText, { color: theme.colors.foregroundMuted }]}>
+            {t("usage.rankCompactStats", {
+              turns: row.turns,
+              tokens: tokenTriple,
+              cacheHit,
+              failRate,
+            })}
+          </Text>
+        </>
+      ) : (
+        <View style={styles.tableDataRow}>
+          <View style={[styles.colMember, styles.desktopMemberCell]}>
+            <View style={styles.memberTitleGroup}>
+              <Icon name="GitBranch" size={14} color={theme.colors.foregroundMuted} />
+              <Text
+                numberOfLines={1}
+                style={[styles.memberName, { color: theme.colors.foreground, fontFamily: mono }]}
+              >
+                {titleText}
+              </Text>
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.memberHandle,
+                  { color: theme.colors.foregroundMuted, fontFamily: mono },
+                ]}
+              >
+                @{row.ownerId}
+              </Text>
+              {showHostBadge ? (
+                <StatusTag
+                  icon="Server"
+                  label={row.hostLabel}
+                  tone="neutral"
+                  platform={platform}
+                  theme={theme}
+                />
+              ) : null}
+              {row.zeroChangeTurns > 0 ? (
+                <StatusTag
+                  label={t("usage.workspaceZeroChangeSub", { count: row.zeroChangeTurns })}
+                  tone="neutral"
+                  mono
+                  platform={platform}
+                  theme={theme}
+                />
+              ) : null}
+              {isSubZero ? (
+                <StatusTag
+                  label={t("usage.subscriptionZeroBadge")}
+                  tone="neutral"
+                  mono
+                  platform={platform}
+                  theme={theme}
+                />
+              ) : null}
+            </View>
+            <View style={[styles.shareTrack, { backgroundColor: theme.colors.surface2 }]}>
+              <View
+                style={[
+                  styles.shareFill,
+                  {
+                    width: `${Math.round(shareRatio * 100)}%`,
+                    backgroundColor: isLead ? theme.colors.accent : theme.colors.foregroundMuted,
+                  },
+                ]}
+              />
+            </View>
+          </View>
+          <Text style={[styles.tdNumber, styles.colTurns, { color: theme.colors.foreground }]}>
+            {row.turns}
+          </Text>
+          <Text
+            style={[
+              styles.tdNumber,
+              styles.colTokens,
+              { color: theme.colors.foregroundMuted, fontFamily: mono },
+            ]}
+          >
+            {tokenTriple}
+          </Text>
+          <Text
+            style={[styles.tdNumber, styles.colDuration, { color: theme.colors.foregroundMuted }]}
+          >
+            {cacheHit}
+          </Text>
+          <Text
+            style={[
+              styles.tdNumber,
+              styles.colCommits,
+              {
+                color:
+                  row.failedTurns > 0 ? theme.colors.statusDanger : theme.colors.foregroundMuted,
+              },
+            ]}
+          >
+            {failRate}
+          </Text>
+          <Text
+            style={[
+              styles.tdNumber,
+              styles.colCost,
+              {
+                color: isLead ? theme.colors.accent : theme.colors.foreground,
+                fontWeight: isLead ? "500" : "400",
+              },
+            ]}
+          >
+            {formatUsd(row.totalCostUsd)}
+          </Text>
+        </View>
+      )}
+    </Pressable>
+  );
+});
+
+const ModelUsageRankRow = memo(function ModelUsageRankRow({
+  row,
+  index,
+  metricKind,
+  maxWeight,
+  selected,
+  compact,
+  platform,
+  mono,
+  theme,
+  onPress,
+}: {
+  row: ModelUsageDetail;
+  index: number;
+  metricKind: UsageMetricKind;
+  maxWeight: number;
+  selected: boolean;
+  compact: boolean;
+  platform: PluginScreenProps["layout"]["platform"];
+  mono: string;
+  theme: PluginScreenProps["theme"];
+  onPress(): void;
+}) {
+  const { t } = useTranslation(messages);
+  let weight = row.totalCostUsd;
+  if (metricKind === "tokens") weight = row.inputTokens + row.outputTokens;
+  else if (metricKind === "turns") weight = row.turns;
+  const effectiveWeight = weight > 0 ? weight : row.turns;
+  const shareRatio = Math.max(0.04, Math.min(1, effectiveWeight / maxWeight));
+  const isLead = index === 0 && effectiveWeight > 0;
+  const isSubZero = row.turns > 0 && row.totalCostUsd === 0;
+  const tokenTriple = `${formatCompactNumber(row.inputTokens)} / ${formatCompactNumber(row.cachedInputTokens)} / ${formatCompactNumber(row.outputTokens)}`;
+  const cacheHit = formatCacheHitLabel(row.cachedInputTokens, row.inputTokens);
+  const failRate = formatFailRateLabel(row.failedTurns, row.turns);
+  const modelLabel =
+    row.model && row.model !== "unknown" ? `${row.provider}/${row.model}` : row.provider;
+
+  return (
+    <Pressable
+      onPress={onPress}
+      style={({ pressed }) => [
+        compact ? styles.compactMemberCard : styles.desktopMemberBlock,
+        {
+          borderTopWidth: index > 0 ? StyleSheet.hairlineWidth : 0,
+          borderTopColor: theme.colors.border,
+          backgroundColor: selected ? theme.colors.surface2 : "transparent",
+        },
+        pressed && { opacity: 0.78 },
+      ]}
+    >
+      {compact ? (
+        <>
+          <View style={styles.compactMemberHeader}>
+            <View style={styles.memberTitleGroup}>
+              <Text
+                numberOfLines={1}
+                style={[styles.memberName, { color: theme.colors.foreground, fontFamily: mono }]}
+              >
+                {modelLabel}
+              </Text>
+              {isSubZero ? (
+                <StatusTag
+                  label={t("usage.subscriptionZeroBadge")}
+                  tone="neutral"
+                  mono
+                  platform={platform}
+                  theme={theme}
+                />
+              ) : null}
+            </View>
+            <Text
+              style={[
+                styles.costFigure,
+                { color: isLead ? theme.colors.accent : theme.colors.foreground },
+              ]}
+            >
+              {formatRankPrimaryFigure(metricKind, row)}
+            </Text>
+          </View>
+          <View style={[styles.shareTrack, { backgroundColor: theme.colors.surface2 }]}>
+            <View
+              style={[
+                styles.shareFill,
+                {
+                  width: `${Math.round(shareRatio * 100)}%`,
+                  backgroundColor: isLead ? theme.colors.accent : theme.colors.foregroundMuted,
+                },
+              ]}
+            />
+          </View>
+          <Text style={[styles.compactMetricText, { color: theme.colors.foregroundMuted }]}>
+            {t("usage.rankCompactStats", {
+              turns: row.turns,
+              tokens: tokenTriple,
+              cacheHit,
+              failRate,
+            })}
+          </Text>
+        </>
+      ) : (
+        <View style={styles.tableDataRow}>
+          <View style={[styles.colMember, styles.desktopMemberCell]}>
+            <View style={styles.memberTitleGroup}>
+              <Text
+                numberOfLines={1}
+                style={[styles.memberName, { color: theme.colors.foreground, fontFamily: mono }]}
+              >
+                {modelLabel}
+              </Text>
+              {isSubZero ? (
+                <StatusTag
+                  label={t("usage.subscriptionZeroBadge")}
+                  tone="neutral"
+                  mono
+                  platform={platform}
+                  theme={theme}
+                />
+              ) : null}
+            </View>
+            <View style={[styles.shareTrack, { backgroundColor: theme.colors.surface2 }]}>
+              <View
+                style={[
+                  styles.shareFill,
+                  {
+                    width: `${Math.round(shareRatio * 100)}%`,
+                    backgroundColor: isLead ? theme.colors.accent : theme.colors.foregroundMuted,
+                  },
+                ]}
+              />
+            </View>
+          </View>
+          <Text style={[styles.tdNumber, styles.colTurns, { color: theme.colors.foreground }]}>
+            {row.turns}
+          </Text>
+          <Text
+            style={[
+              styles.tdNumber,
+              styles.colTokens,
+              { color: theme.colors.foregroundMuted, fontFamily: mono },
+            ]}
+          >
+            {tokenTriple}
+          </Text>
+          <Text
+            style={[styles.tdNumber, styles.colDuration, { color: theme.colors.foregroundMuted }]}
+          >
+            {cacheHit}
+          </Text>
+          <Text
+            style={[
+              styles.tdNumber,
+              styles.colCommits,
+              {
+                color:
+                  row.failedTurns > 0 ? theme.colors.statusDanger : theme.colors.foregroundMuted,
+              },
+            ]}
+          >
+            {failRate}
+          </Text>
+          <Text
+            style={[
+              styles.tdNumber,
+              styles.colCost,
+              {
+                color: isLead ? theme.colors.accent : theme.colors.foreground,
+                fontWeight: isLead ? "500" : "400",
+              },
+            ]}
+          >
+            {formatUsd(row.totalCostUsd)}
+          </Text>
+        </View>
+      )}
+    </Pressable>
   );
 });
 
@@ -2094,5 +3610,90 @@ const styles = StyleSheet.create({
   turnResultText: {
     fontSize: 12,
     lineHeight: 18,
+  },
+  tabScrollContent: {
+    flexGrow: 0,
+  },
+  efficiencyCard: {
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    gap: 8,
+  },
+  efficiencyTitle: {
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  sectionHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 12,
+  },
+  countMeta: {
+    fontSize: 12,
+    fontVariant: ["tabular-nums"],
+  },
+  trendCard: {
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 12,
+  },
+  trendBarsScroll: {
+    flexDirection: "row",
+    alignItems: "flex-end",
+    gap: 4,
+    paddingVertical: 4,
+  },
+  trendBarColumn: {
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 4,
+    paddingVertical: 4,
+    borderRadius: 6,
+    minWidth: 28,
+  },
+  trendBarTrack: {
+    height: 72,
+    width: 16,
+    justifyContent: "flex-end",
+    alignItems: "center",
+  },
+  trendBarFill: {
+    width: 14,
+    borderRadius: 3,
+    minHeight: 4,
+  },
+  trendBarZero: {
+    width: 10,
+    height: 2,
+    borderRadius: 1,
+    opacity: 0.5,
+  },
+  trendBarLabel: {
+    fontSize: 10,
+  },
+  searchWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 10,
+    minHeight: 32,
+    minWidth: 220,
+    flexGrow: 1,
+    maxWidth: 380,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 12,
+    paddingVertical: 4,
+  },
+  loadMoreRow: {
+    alignItems: "center",
+    paddingTop: 4,
   },
 });

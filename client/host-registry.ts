@@ -3,6 +3,12 @@ import type {
   ClientNotificationFilter,
   ClientNotificationFilterResponse,
   SavedSidebarView,
+  TeamCollabAuditExportInput,
+  TeamCollabAuditExportOutput,
+  TeamCollabAuditQueryInput,
+  TeamCollabAuditQueryOutput,
+  TeamCollabAuditRecordPermissionInput,
+  TeamCollabAuditRecordPermissionOutput,
   TeamCollabHandoffAnnotateInput,
   TeamCollabHandoffAnnotateOutput,
   TeamCollabHandoffClaimInput,
@@ -77,6 +83,15 @@ export interface TeamCollabHostEntry {
   exportUsageLedger?(
     input?: Partial<TeamCollabUsageExportInput>,
   ): Promise<TeamCollabUsageExportOutput>;
+  recordPermissionAudit?(
+    input: TeamCollabAuditRecordPermissionInput,
+  ): Promise<TeamCollabAuditRecordPermissionOutput>;
+  fetchAuditEvents?(
+    input?: Partial<TeamCollabAuditQueryInput>,
+  ): Promise<TeamCollabAuditQueryOutput>;
+  exportAuditEvents?(
+    input?: Partial<TeamCollabAuditExportInput>,
+  ): Promise<TeamCollabAuditExportOutput>;
   setNotificationFilter?(
     filter: ClientNotificationFilter,
   ): Promise<ClientNotificationFilterResponse>;
@@ -152,6 +167,15 @@ export interface RegisterTeamCollabHostInput {
   exportUsageLedger?(
     input?: Partial<TeamCollabUsageExportInput>,
   ): Promise<TeamCollabUsageExportOutput>;
+  recordPermissionAudit?(
+    input: TeamCollabAuditRecordPermissionInput,
+  ): Promise<TeamCollabAuditRecordPermissionOutput>;
+  fetchAuditEvents?(
+    input?: Partial<TeamCollabAuditQueryInput>,
+  ): Promise<TeamCollabAuditQueryOutput>;
+  exportAuditEvents?(
+    input?: Partial<TeamCollabAuditExportInput>,
+  ): Promise<TeamCollabAuditExportOutput>;
   setNotificationFilter?(
     filter: ClientNotificationFilter,
   ): Promise<ClientNotificationFilterResponse>;
@@ -371,6 +395,15 @@ function rebuildAndEmitHostSnapshot(state: GlobalRegistryV1State): void {
         ...(record.entry.exportUsageLedger
           ? { exportUsageLedger: record.entry.exportUsageLedger }
           : {}),
+        ...(record.entry.recordPermissionAudit
+          ? { recordPermissionAudit: record.entry.recordPermissionAudit }
+          : {}),
+        ...(record.entry.fetchAuditEvents
+          ? { fetchAuditEvents: record.entry.fetchAuditEvents }
+          : {}),
+        ...(record.entry.exportAuditEvents
+          ? { exportAuditEvents: record.entry.exportAuditEvents }
+          : {}),
         ...(record.entry.setNotificationFilter
           ? { setNotificationFilter: record.entry.setNotificationFilter }
           : {}),
@@ -546,6 +579,15 @@ export function registerTeamCollabHost(
       : {}),
     ...(input.exportUsageLedger
       ? { exportUsageLedger: (exportInput) => input.exportUsageLedger!(exportInput) }
+      : {}),
+    ...(input.recordPermissionAudit
+      ? { recordPermissionAudit: (auditInput) => input.recordPermissionAudit!(auditInput) }
+      : {}),
+    ...(input.fetchAuditEvents
+      ? { fetchAuditEvents: (auditInput) => input.fetchAuditEvents!(auditInput) }
+      : {}),
+    ...(input.exportAuditEvents
+      ? { exportAuditEvents: (auditInput) => input.exportAuditEvents!(auditInput) }
       : {}),
     ...(input.createHandoff
       ? { createHandoff: (handoffInput) => input.createHandoff!(handoffInput) }

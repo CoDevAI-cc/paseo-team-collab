@@ -12,6 +12,12 @@ import {
   MigratedToMetadataSchema,
   normalizeTeamSlug,
   sanitizeLineageId,
+  UNASSIGNED_WORKSPACE_ID,
+  type AuditActorSource,
+  type AuditCategory,
+  type AuditEvent,
+  type AuditRiskCounts,
+  type AuditRiskLevel,
   type BudgetLevel,
   type BudgetScopeKind,
   type ChangedFilesSummary,
@@ -29,11 +35,17 @@ import {
   type HandoffStatus,
   type HandoffSuggestedReturnTarget,
   type HandoffTargetKind,
+  type HourlyUsagePoint,
   type MemberModelUsage,
   type MemberTodayBrief,
   type MemberUsageSummary,
   type MigratedToMetadata,
+  type ModelUsageDetail,
   type RecentTurnRecord,
+  type TeamCollabAuditExportInput,
+  type TeamCollabAuditExportOutput,
+  type TeamCollabAuditQueryInput,
+  type TeamCollabAuditQueryOutput,
   type TeamCollabUsageExportInput,
   type TeamCollabUsageExportOutput,
   type TeamCollabUsageQueryInput,
@@ -42,9 +54,11 @@ import {
   type TriageMarkReadAction,
   type TurnNudgeKind,
   type TurnStopKind,
+  type UsageEfficiencySummary,
   type UsageTotals,
   type WorkspaceOwnerMetadata,
   type WorkspaceUsageBrief,
+  type WorkspaceUsageDetail,
 } from "../shared/contracts.js";
 import { escapeCsvCell } from "../shared/csv.js";
 import {
@@ -606,8 +620,11 @@ interface RollupRow {
 interface TurnEventRow {
   turn_id: string | null;
   timestamp: string;
+  date: string;
   owner_id: string;
   owner_name: string;
+  owner_email: string;
+  owner_kind: string;
   workspace_id: string | null;
   branch: string | null;
   agent_id: string;
@@ -634,14 +651,86 @@ interface TurnEventRow {
 export interface UsageLedgerOptions {
   dataDir?: string;
   getRetentionDays?: () => number;
+  getAuditRetentionDays?: () => number;
   getRosterMembers?: () => readonly TeamMemberProfile[];
 }
+
+export interface RecordAuditEventInput {
+  auditId?: string;
+  timestamp?: string;
+  category: AuditCategory;
+  action: string;
+  riskLevel: AuditRiskLevel;
+  actorSource: AuditActorSource;
+  actorId?: string | null;
+  actorName?: string | null;
+  deviceReaderId?: string | null;
+  targetOwnerId?: string | null;
+  targetOwnerName?: string | null;
+  workspaceId?: string | null;
+  agentId?: string | null;
+  requestId?: string | null;
+  isCrossMember?: boolean;
+  isPersistent?: boolean;
+  summary: string;
+  detail?: string | null;
+  referenceNowMs?: number;
+}
+
+export interface RecordPermissionAuditInput {
+  requestId: string;
+  agentId: string;
+  workspaceId?: string | null;
+  behavior: "allow" | "deny";
+  actionLabel?: string | null;
+  isPersistent?: boolean;
+  actorSource: AuditActorSource;
+  actorId?: string | null;
+  actorName?: string | null;
+  deviceReaderId?: string | null;
+  isCrossMember?: boolean;
+  crossMemberChoice?: "act_only" | "takeover_and_act" | null;
+  targetOwnerId?: string | null;
+  targetOwnerName?: string | null;
+  command?: string | null;
+  filePath?: string | null;
+  toolName?: string | null;
+  reason?: string | null;
+  timestamp?: string;
+}
+
+interface AuditEventRow {
+  audit_id: string;
+  timestamp: string;
+  date: string;
+  category: string;
+  action: string;
+  risk_level: string;
+  actor_source: string;
+  actor_id: string | null;
+  actor_name: string | null;
+  device_reader_id: string | null;
+  target_owner_id: string | null;
+  target_owner_name: string | null;
+  workspace_id: string | null;
+  agent_id: string | null;
+  request_id: string | null;
+  is_cross_member: number;
+  is_persistent: number;
+  summary: string;
+  detail: string | null;
+}
+
+const MAX_AUDIT_SUMMARY_CODE_POINTS = 300;
+const MAX_AUDIT_DETAIL_CODE_POINTS = 500;
+const MAX_EXPORT_ROWS = 10_000;
 
 export class UsageLedger {
   readonly dataDir: string;
   readonly dbPath: string;
   private readonly db: DatabaseSync;
   private readonly getRetentionDays: () => number;
+  private readonly getAuditRetentionDays: () => number;
   private readonly getRosterMembers?: () => readonly TeamMemberProfile[];
   private readonly turnStarts = new Map<string, TurnStartState>();
   private readonly settledTurnKeys = new Set<string>();
@@ -649,7 +738,7 @@ export class UsageLedger {
   private readonly knownRepoDirs = new Set<string>();
   private readonly commitCache = new Map<
     string,
-    { expiresAt: number; entries: Array<{ email: string; date: string }> }
+    { expiresAt: number; entries: Array<{ email: string; date: string; timestampMs: number }> }
   >();
   private anonTurnSeq = 0;
 
@@ -658,6 +747,8 @@ export class UsageLedger {
     ensurePrivateDir(this.dataDir);
     this.dbPath = path.join(this.dataDir, "usage.sqlite");
     this.getRetentionDays = options?.getRetentionDays ?? (() => 90);
+    this.getAuditRetentionDays =
+      options?.getAuditRetentionDays ?? (() => Math.max(180, this.getRetentionDays()));
     this.getRosterMembers = options?.getRosterMembers;
 
     this.db = new DatabaseSync(this.dbPath);
@@ -836,6 +927,34 @@ export class UsageLedger {
         event_json TEXT,
         committed_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS audit_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        audit_id TEXT UNIQUE NOT NULL,
+        timestamp TEXT NOT NULL,
+        date TEXT NOT NULL,
+        category TEXT NOT NULL,
+        action TEXT NOT NULL,
+        risk_level TEXT NOT NULL,
+        actor_source TEXT NOT NULL,
+        actor_id TEXT,
+        actor_name TEXT,
+        device_reader_id TEXT,
+        target_owner_id TEXT,
+        target_owner_name TEXT,
+        workspace_id TEXT,
+        agent_id TEXT,
+        request_id TEXT,
+        is_cross_member INTEGER NOT NULL DEFAULT 0,
+        is_persistent INTEGER NOT NULL DEFAULT 0,
+        summary TEXT NOT NULL,
+        detail TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_audit_events_ts ON audit_events(timestamp DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_audit_events_date_cat ON audit_events(date, category, risk_level);
+      CREATE INDEX IF NOT EXISTS idx_audit_events_request_id ON audit_events(request_id) WHERE request_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_audit_events_actor ON audit_events(actor_id, timestamp DESC) WHERE actor_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_audit_events_workspace ON audit_events(workspace_id, timestamp DESC) WHERE workspace_id IS NOT NULL;
     `);
 
     this.migrateTurnEventsColumns();
@@ -1192,34 +1311,107 @@ export class UsageLedger {
     return stmt.all(...params) as unknown as RollupRow[];
   }
 
-  private queryRecentTurnRows(filter: {
+  private buildTurnEventsWhereClause(filter: {
     fromDate?: string;
     toDate?: string;
+    fromTimestamp?: string;
+    toTimestamp?: string;
     memberId?: string;
-    limitTurns: number;
-  }): TurnEventRow[] {
+    workspaceId?: string;
+    provider?: string;
+    model?: string;
+    stopKind?: TurnStopKind;
+    searchQuery?: string;
+  }): { whereSql: string; params: Array<string | number>; usesTurnLevelFilter: boolean } {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
 
-    if (filter.fromDate) {
+    if (filter.fromTimestamp) {
+      clauses.push("timestamp >= ?");
+      params.push(filter.fromTimestamp);
+    } else if (filter.fromDate) {
       clauses.push("date >= ?");
       params.push(filter.fromDate);
     }
-    if (filter.toDate) {
+
+    if (filter.toTimestamp) {
+      clauses.push("timestamp <= ?");
+      params.push(filter.toTimestamp);
+    } else if (filter.toDate) {
       clauses.push("date <= ?");
       params.push(filter.toDate);
     }
+
     if (filter.memberId) {
       clauses.push("owner_id = ?");
       params.push(filter.memberId);
     }
+    if (filter.workspaceId) {
+      if (filter.workspaceId === UNASSIGNED_WORKSPACE_ID) {
+        clauses.push("(workspace_id IS NULL OR TRIM(workspace_id) = '')");
+      } else {
+        clauses.push("workspace_id = ?");
+        params.push(filter.workspaceId);
+      }
+    }
+    if (filter.provider) {
+      clauses.push("provider = ?");
+      params.push(filter.provider);
+    }
+    if (filter.model) {
+      clauses.push("COALESCE(model, 'unknown') = ?");
+      params.push(filter.model);
+    }
+    if (filter.stopKind) {
+      clauses.push("stop_kind = ?");
+      params.push(filter.stopKind);
+    }
+    const q = filter.searchQuery?.trim();
+    if (q) {
+      const escaped = q.replace(/[\\%_]/g, "\\$&");
+      const pattern = `%${escaped}%`;
+      clauses.push(
+        `(COALESCE(prompt_preview, '') LIKE ? ESCAPE '\\' OR COALESCE(result_summary, '') LIKE ? ESCAPE '\\' OR COALESCE(branch, '') LIKE ? ESCAPE '\\' OR COALESCE(changed_files_json, '') LIKE ? ESCAPE '\\' OR COALESCE(pr_url, '') LIKE ? ESCAPE '\\' OR COALESCE(workspace_id, '') LIKE ? ESCAPE '\\')`,
+      );
+      params.push(pattern, pattern, pattern, pattern, pattern, pattern);
+    }
 
-    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    params.push(Math.max(1, Math.min(500, filter.limitTurns)));
+    const usesTurnLevelFilter = Boolean(
+      filter.fromTimestamp ||
+      filter.toTimestamp ||
+      filter.workspaceId ||
+      filter.provider ||
+      filter.model ||
+      filter.stopKind ||
+      q,
+    );
+
+    return {
+      whereSql: clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "",
+      params,
+      usesTurnLevelFilter,
+    };
+  }
+
+  private queryTurnRowsMatching(
+    filter: Parameters<UsageLedger["buildTurnEventsWhereClause"]>[0],
+    options?: { limit?: number; offset?: number; orderAsc?: boolean },
+  ): TurnEventRow[] {
+    const { whereSql, params } = this.buildTurnEventsWhereClause(filter);
+    const dir = options?.orderAsc ? "ASC" : "DESC";
+    const limitSql = options?.limit !== undefined ? "LIMIT ?" : "";
+    const offsetSql = options?.offset !== undefined && options.offset > 0 ? "OFFSET ?" : "";
+    const queryParams = [...params];
+    if (options?.limit !== undefined) {
+      queryParams.push(Math.max(1, Math.min(MAX_EXPORT_ROWS, options.limit)));
+    }
+    if (options?.offset !== undefined && options.offset > 0) {
+      queryParams.push(Math.max(0, options.offset));
+    }
 
     const stmt = this.db.prepare(`
       SELECT
-        turn_id, timestamp, owner_id, owner_name,
+        turn_id, timestamp, date, owner_id, owner_name, owner_email, owner_kind,
         workspace_id, branch, agent_id, provider, model,
         duration_ms, input_tokens, cached_input_tokens, output_tokens, cost_usd,
         outcome, prompt_preview,
@@ -1227,20 +1419,151 @@ export class UsageLedger {
         stop_kind, asks_user, nudge_kind, nudge_quote, quota_reset_at
       FROM turn_events
       ${whereSql}
-      ORDER BY timestamp DESC, id DESC
-      LIMIT ?
+      ORDER BY timestamp ${dir}, id ${dir}
+      ${limitSql}
+      ${offsetSql}
     `);
-    return stmt.all(...params) as unknown as TurnEventRow[];
+    return stmt.all(...queryParams) as unknown as TurnEventRow[];
+  }
+
+  private countTurnRowsMatching(
+    filter: Parameters<UsageLedger["buildTurnEventsWhereClause"]>[0],
+  ): number {
+    const { whereSql, params } = this.buildTurnEventsWhereClause(filter);
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM turn_events ${whereSql}`)
+      .get(...params) as { cnt?: number | null } | undefined;
+    return toNonNegInt(Number(row?.cnt) || 0);
+  }
+
+  private queryTurnAnalyticsRows(
+    filter: Parameters<UsageLedger["buildTurnEventsWhereClause"]>[0],
+  ): Array<{
+    timestamp: string;
+    date: string;
+    owner_id: string;
+    owner_name: string;
+    owner_email: string;
+    owner_kind: string;
+    workspace_id: string | null;
+    branch: string | null;
+    provider: string;
+    model: string | null;
+    duration_ms: number;
+    input_tokens: number;
+    cached_input_tokens: number;
+    output_tokens: number;
+    cost_usd: number;
+    outcome: string;
+    has_file_change: number;
+  }> {
+    const { whereSql, params } = this.buildTurnEventsWhereClause(filter);
+    return this.db
+      .prepare(
+        `
+        SELECT
+          timestamp, date, owner_id, owner_name, owner_email, owner_kind,
+          workspace_id, branch, provider, model,
+          duration_ms, input_tokens, cached_input_tokens, output_tokens, cost_usd, outcome,
+          CASE
+            WHEN changed_files_json IS NOT NULL
+              AND json_valid(changed_files_json) = 1
+              AND (
+                COALESCE(CAST(json_extract(changed_files_json, '$.totalFiles') AS INTEGER), 0) > 0
+                OR COALESCE(json_array_length(changed_files_json, '$.files'), 0) > 0
+                OR COALESCE(CAST(json_extract(changed_files_json, '$.editCount') AS INTEGER), 0) > 0
+              )
+            THEN 1
+            ELSE 0
+          END AS has_file_change
+        FROM turn_events
+        ${whereSql}
+      `,
+      )
+      .all(...params) as Array<{
+      timestamp: string;
+      date: string;
+      owner_id: string;
+      owner_name: string;
+      owner_email: string;
+      owner_kind: string;
+      workspace_id: string | null;
+      branch: string | null;
+      provider: string;
+      model: string | null;
+      duration_ms: number;
+      input_tokens: number;
+      cached_input_tokens: number;
+      output_tokens: number;
+      cost_usd: number;
+      outcome: string;
+      has_file_change: number;
+    }>;
+  }
+
+  private resolveLocalDateForTimestamp(
+    timestampIso: string,
+    fallbackDate: string,
+    utcOffsetMinutes?: number,
+  ): string {
+    if (typeof utcOffsetMinutes !== "number" || !Number.isFinite(utcOffsetMinutes)) {
+      return fallbackDate;
+    }
+    const ms = parseIsoTimestampMs(timestampIso);
+    if (ms === null) {
+      return fallbackDate;
+    }
+    const shifted = new Date(ms + utcOffsetMinutes * 60_000);
+    const year = shifted.getUTCFullYear();
+    const month = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+    const day = String(shifted.getUTCDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  }
+
+  private resolveLocalHourForTimestamp(timestampIso: string, utcOffsetMinutes?: number): number {
+    const ms = parseIsoTimestampMs(timestampIso);
+    if (ms === null) {
+      return 0;
+    }
+    if (typeof utcOffsetMinutes === "number" && Number.isFinite(utcOffsetMinutes)) {
+      return new Date(ms + utcOffsetMinutes * 60_000).getUTCHours();
+    }
+    return new Date(ms).getHours();
+  }
+
+  private shouldComputeHourlySeries(input: {
+    fromDate?: string;
+    toDate?: string;
+    fromTimestamp?: string;
+    toTimestamp?: string;
+  }): boolean {
+    if (input.fromTimestamp && input.toTimestamp) {
+      const fromMs = parseIsoTimestampMs(input.fromTimestamp);
+      const toMs = parseIsoTimestampMs(input.toTimestamp);
+      if (fromMs !== null && toMs !== null && toMs >= fromMs) {
+        return toMs - fromMs <= 36 * 60 * 60_000;
+      }
+    }
+    if (input.fromDate && input.toDate && input.fromDate === input.toDate) {
+      return true;
+    }
+    return false;
   }
 
   private async countCommitsByEmail(filter: {
     fromDate?: string;
     toDate?: string;
+    fromTimestamp?: string;
+    toTimestamp?: string;
   }): Promise<Map<string, number>> {
     const counts = new Map<string, number>();
     if (this.knownRepoDirs.size === 0) {
       return counts;
     }
+
+    const fromMs = filter.fromTimestamp ? parseIsoTimestampMs(filter.fromTimestamp) : null;
+    const toMs = filter.toTimestamp ? parseIsoTimestampMs(filter.toTimestamp) : null;
+    const useTsWindow = fromMs !== null || toMs !== null;
 
     const seenCommonDirs = new Set<string>();
     const now = Date.now();
@@ -1266,17 +1589,21 @@ export class UsageLedger {
         }
         seenCommonDirs.add(resolvedCommon);
 
-        const cacheKey = `${resolvedCommon}::${filter.fromDate ?? ""}::${filter.toDate ?? ""}`;
-        let entries: Array<{ email: string; date: string }>;
+        const cacheKey = `${resolvedCommon}::${filter.fromTimestamp ?? filter.fromDate ?? ""}::${filter.toTimestamp ?? filter.toDate ?? ""}`;
+        let entries: Array<{ email: string; date: string; timestampMs: number }>;
         const cached = this.commitCache.get(cacheKey);
         if (cached && cached.expiresAt > now) {
           entries = cached.entries;
         } else {
-          const gitArgs = ["log", "--all", "--format=%ae%x09%as"];
-          if (filter.fromDate) {
+          const gitArgs = ["log", "--all", "--format=%ae%x09%aI"];
+          if (filter.fromTimestamp) {
+            gitArgs.push(`--since=${filter.fromTimestamp}`);
+          } else if (filter.fromDate) {
             gitArgs.push(`--since=${filter.fromDate} 00:00:00`);
           }
-          if (filter.toDate) {
+          if (filter.toTimestamp) {
+            gitArgs.push(`--until=${filter.toTimestamp}`);
+          } else if (filter.toDate) {
             gitArgs.push(`--until=${filter.toDate} 23:59:59`);
           }
           const logOut = await execFileAsync("git", gitArgs, {
@@ -1290,9 +1617,12 @@ export class UsageLedger {
             if (!line) continue;
             const tab = line.indexOf("\t");
             if (tab <= 0) continue;
+            const iso = line.slice(tab + 1).trim();
+            const parsedMs = parseIsoTimestampMs(iso) ?? 0;
             entries.push({
               email: line.slice(0, tab).trim().toLowerCase(),
-              date: line.slice(tab + 1).trim(),
+              date: iso.slice(0, 10),
+              timestampMs: parsedMs,
             });
           }
           this.commitCache.set(cacheKey, {
@@ -1302,8 +1632,13 @@ export class UsageLedger {
         }
 
         for (const item of entries) {
-          if (filter.fromDate && item.date < filter.fromDate) continue;
-          if (filter.toDate && item.date > filter.toDate) continue;
+          if (useTsWindow) {
+            if (fromMs !== null && item.timestampMs < fromMs) continue;
+            if (toMs !== null && item.timestampMs > toMs) continue;
+          } else {
+            if (filter.fromDate && item.date < filter.fromDate) continue;
+            if (filter.toDate && item.date > filter.toDate) continue;
+          }
           counts.set(item.email, (counts.get(item.email) ?? 0) + 1);
         }
       } catch {
@@ -1314,207 +1649,8 @@ export class UsageLedger {
     return counts;
   }
 
-  async queryUsage(
-    input: TeamCollabUsageQueryInput,
-    options?: { rosterMembers?: readonly TeamMemberProfile[] },
-  ): Promise<TeamCollabUsageQueryOutput> {
-    const rollupRows = this.queryRollupRows(input);
-    const turnRows = this.queryRecentTurnRows({
-      fromDate: input.fromDate,
-      toDate: input.toDate,
-      memberId: input.memberId,
-      limitTurns: input.limitTurns ?? 50,
-    });
-    const commitCountsByEmail = await this.countCommitsByEmail({
-      fromDate: input.fromDate,
-      toDate: input.toDate,
-    });
-
-    const totals: UsageTotals = {
-      turns: 0,
-      completedTurns: 0,
-      failedTurns: 0,
-      inputTokens: 0,
-      cachedInputTokens: 0,
-      outputTokens: 0,
-      totalCostUsd: 0,
-      durationMs: 0,
-      commitCount: 0,
-    };
-
-    const memberMap = new Map<
-      string,
-      MemberUsageSummary & { modelMap: Map<string, MemberModelUsage> }
-    >();
-    const dailyMap = new Map<string, DailyUsagePoint>();
-
-    for (const row of rollupRows) {
-      const turns = Number(row.turns) || 0;
-      const completedTurns = Number(row.completed_turns) || 0;
-      const failedTurns = Number(row.failed_turns) || 0;
-      const inputTokens = Number(row.input_tokens) || 0;
-      const cachedInputTokens = Number(row.cached_input_tokens) || 0;
-      const outputTokens = Number(row.output_tokens) || 0;
-      const costUsd = roundUsd(Number(row.cost_usd) || 0);
-      const durationMs = Number(row.duration_ms) || 0;
-
-      totals.turns += turns;
-      totals.completedTurns += completedTurns;
-      totals.failedTurns += failedTurns;
-      totals.inputTokens += inputTokens;
-      totals.cachedInputTokens += cachedInputTokens;
-      totals.outputTokens += outputTokens;
-      totals.totalCostUsd = roundUsd(totals.totalCostUsd + costUsd);
-      totals.durationMs += durationMs;
-
-      let memberEntry = memberMap.get(row.owner_id);
-      if (!memberEntry) {
-        const emailLower = (row.owner_email || "").trim().toLowerCase();
-        const memberCommits = emailLower ? (commitCountsByEmail.get(emailLower) ?? 0) : 0;
-        memberEntry = {
-          ownerId: row.owner_id,
-          ownerName: row.owner_name,
-          ownerEmail: row.owner_email,
-          kind: row.owner_kind,
-          turns: 0,
-          completedTurns: 0,
-          failedTurns: 0,
-          inputTokens: 0,
-          cachedInputTokens: 0,
-          outputTokens: 0,
-          totalCostUsd: 0,
-          durationMs: 0,
-          commitCount: memberCommits,
-          models: [],
-          modelMap: new Map(),
-        };
-        memberMap.set(row.owner_id, memberEntry);
-      } else {
-        memberEntry.ownerName = row.owner_name || memberEntry.ownerName;
-        if (row.owner_email && !memberEntry.ownerEmail) {
-          memberEntry.ownerEmail = row.owner_email;
-          const emailLower = row.owner_email.trim().toLowerCase();
-          memberEntry.commitCount = emailLower ? (commitCountsByEmail.get(emailLower) ?? 0) : 0;
-        }
-      }
-
-      memberEntry.turns += turns;
-      memberEntry.completedTurns += completedTurns;
-      memberEntry.failedTurns += failedTurns;
-      memberEntry.inputTokens += inputTokens;
-      memberEntry.cachedInputTokens += cachedInputTokens;
-      memberEntry.outputTokens += outputTokens;
-      memberEntry.totalCostUsd = roundUsd(memberEntry.totalCostUsd + costUsd);
-      memberEntry.durationMs += durationMs;
-
-      const modelKey = `${row.provider}::${row.model}`;
-      let modelEntry = memberEntry.modelMap.get(modelKey);
-      if (!modelEntry) {
-        modelEntry = {
-          provider: row.provider,
-          model: row.model,
-          turns: 0,
-          inputTokens: 0,
-          cachedInputTokens: 0,
-          outputTokens: 0,
-          totalCostUsd: 0,
-        };
-        memberEntry.modelMap.set(modelKey, modelEntry);
-      }
-      modelEntry.turns += turns;
-      modelEntry.inputTokens += inputTokens;
-      modelEntry.cachedInputTokens += cachedInputTokens;
-      modelEntry.outputTokens += outputTokens;
-      modelEntry.totalCostUsd = roundUsd(modelEntry.totalCostUsd + costUsd);
-
-      const dailyKey = `${row.date}::${row.owner_id}`;
-      let dailyEntry = dailyMap.get(dailyKey);
-      if (!dailyEntry) {
-        dailyEntry = {
-          date: row.date,
-          ownerId: row.owner_id,
-          ownerName: row.owner_name,
-          kind: row.owner_kind,
-          turns: 0,
-          completedTurns: 0,
-          failedTurns: 0,
-          inputTokens: 0,
-          cachedInputTokens: 0,
-          outputTokens: 0,
-          totalCostUsd: 0,
-          durationMs: 0,
-        };
-        dailyMap.set(dailyKey, dailyEntry);
-      }
-      dailyEntry.turns += turns;
-      dailyEntry.completedTurns += completedTurns;
-      dailyEntry.failedTurns += failedTurns;
-      dailyEntry.inputTokens += inputTokens;
-      dailyEntry.cachedInputTokens += cachedInputTokens;
-      dailyEntry.outputTokens += outputTokens;
-      dailyEntry.totalCostUsd = roundUsd(dailyEntry.totalCostUsd + costUsd);
-      dailyEntry.durationMs += durationMs;
-    }
-
-    // Backfill roster members who authored Git commits in the window even with 0 AI turns
-    const roster = options?.rosterMembers ?? this.getRosterMembers?.() ?? [];
-    for (const member of roster) {
-      if (input.memberId && member.id !== input.memberId) {
-        continue;
-      }
-      const emailLower = member.email.trim().toLowerCase();
-      if (!emailLower) continue;
-      const memberCommits = commitCountsByEmail.get(emailLower) ?? 0;
-
-      const existing = memberMap.get(member.id);
-      if (existing) {
-        if (!existing.ownerEmail) {
-          existing.ownerEmail = member.email;
-          existing.commitCount = memberCommits;
-        }
-      } else if (memberCommits > 0) {
-        memberMap.set(member.id, {
-          ownerId: member.id,
-          ownerName: member.name,
-          ownerEmail: member.email,
-          kind: "member",
-          turns: 0,
-          completedTurns: 0,
-          failedTurns: 0,
-          inputTokens: 0,
-          cachedInputTokens: 0,
-          outputTokens: 0,
-          totalCostUsd: 0,
-          durationMs: 0,
-          commitCount: memberCommits,
-          models: [],
-          modelMap: new Map(),
-        });
-      }
-    }
-
-    const byMember: MemberUsageSummary[] = Array.from(memberMap.values())
-      .map(({ modelMap, ...summary }) => ({
-        ...summary,
-        models: Array.from(modelMap.values()).sort(
-          (a, b) => b.totalCostUsd - a.totalCostUsd || b.turns - a.turns,
-        ),
-      }))
-      .sort(
-        (a, b) =>
-          b.totalCostUsd - a.totalCostUsd ||
-          b.turns - a.turns ||
-          b.commitCount - a.commitCount ||
-          a.ownerId.localeCompare(b.ownerId),
-      );
-
-    totals.commitCount = byMember.reduce((sum, m) => sum + m.commitCount, 0);
-
-    const dailySeries = Array.from(dailyMap.values()).sort((a, b) =>
-      a.date !== b.date ? a.date.localeCompare(b.date) : a.ownerId.localeCompare(b.ownerId),
-    );
-
-    const recentTurns: RecentTurnRecord[] = turnRows.map((t) => ({
+  private mapTurnRowToRecord(t: TurnEventRow): RecentTurnRecord {
+    return {
       turnId: t.turn_id ?? null,
       timestamp: t.timestamp,
       ownerId: t.owner_id,
@@ -1540,42 +1676,667 @@ export class UsageLedger {
       nudgeKind: normalizeNudgeKind(t.nudge_kind),
       nudgeQuote: t.nudge_quote ?? null,
       quotaResetAt: t.quota_reset_at ?? null,
-    }));
+    };
+  }
+
+  async queryUsage(
+    input: TeamCollabUsageQueryInput,
+    options?: { rosterMembers?: readonly TeamMemberProfile[] },
+  ): Promise<TeamCollabUsageQueryOutput> {
+    const turnFilter = {
+      fromDate: input.fromDate,
+      toDate: input.toDate,
+      fromTimestamp: input.fromTimestamp,
+      toTimestamp: input.toTimestamp,
+      memberId: input.memberId,
+      workspaceId: input.workspaceId,
+      provider: input.provider,
+      model: input.model,
+      stopKind: input.stopKind,
+      searchQuery: input.searchQuery,
+    };
+    const { usesTurnLevelFilter } = this.buildTurnEventsWhereClause(turnFilter);
+    const limitTurns = Math.max(1, Math.min(500, input.limitTurns ?? 50));
+    const offsetTurns = Math.max(0, input.offsetTurns ?? 0);
+
+    const totalMatchingTurns = this.countTurnRowsMatching(turnFilter);
+    const pagedTurnRows = this.queryTurnRowsMatching(turnFilter, {
+      limit: limitTurns,
+      offset: offsetTurns,
+    });
+    const hasMoreTurns = offsetTurns + pagedTurnRows.length < totalMatchingTurns;
+    const analyticsTurnRows = this.queryTurnAnalyticsRows(turnFilter);
+
+    const commitCountsByEmail = await this.countCommitsByEmail({
+      fromDate: input.fromDate,
+      toDate: input.toDate,
+      fromTimestamp: input.fromTimestamp,
+      toTimestamp: input.toTimestamp,
+    });
+
+    const totals: UsageTotals = {
+      turns: 0,
+      completedTurns: 0,
+      failedTurns: 0,
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      totalCostUsd: 0,
+      durationMs: 0,
+      commitCount: 0,
+    };
+
+    const memberMap = new Map<
+      string,
+      MemberUsageSummary & { modelMap: Map<string, MemberModelUsage> }
+    >();
+    const dailyMap = new Map<string, DailyUsagePoint>();
+
+    const accumulatePrimaryRow = (row: {
+      date: string;
+      ownerId: string;
+      ownerName: string;
+      ownerEmail: string;
+      ownerKind: string;
+      provider: string;
+      model: string;
+      turns: number;
+      completedTurns: number;
+      failedTurns: number;
+      inputTokens: number;
+      cachedInputTokens: number;
+      outputTokens: number;
+      costUsd: number;
+      durationMs: number;
+    }) => {
+      totals.turns += row.turns;
+      totals.completedTurns += row.completedTurns;
+      totals.failedTurns += row.failedTurns;
+      totals.inputTokens += row.inputTokens;
+      totals.cachedInputTokens += row.cachedInputTokens;
+      totals.outputTokens += row.outputTokens;
+      totals.totalCostUsd = roundUsd(totals.totalCostUsd + row.costUsd);
+      totals.durationMs += row.durationMs;
+
+      let memberEntry = memberMap.get(row.ownerId);
+      if (!memberEntry) {
+        const emailLower = (row.ownerEmail || "").trim().toLowerCase();
+        const memberCommits = emailLower ? (commitCountsByEmail.get(emailLower) ?? 0) : 0;
+        memberEntry = {
+          ownerId: row.ownerId,
+          ownerName: row.ownerName,
+          ownerEmail: row.ownerEmail,
+          kind: row.ownerKind,
+          turns: 0,
+          completedTurns: 0,
+          failedTurns: 0,
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          totalCostUsd: 0,
+          durationMs: 0,
+          commitCount: memberCommits,
+          models: [],
+          modelMap: new Map(),
+        };
+        memberMap.set(row.ownerId, memberEntry);
+      } else {
+        memberEntry.ownerName = row.ownerName || memberEntry.ownerName;
+        if (row.ownerEmail && !memberEntry.ownerEmail) {
+          memberEntry.ownerEmail = row.ownerEmail;
+          const emailLower = row.ownerEmail.trim().toLowerCase();
+          memberEntry.commitCount = emailLower ? (commitCountsByEmail.get(emailLower) ?? 0) : 0;
+        }
+      }
+
+      memberEntry.turns += row.turns;
+      memberEntry.completedTurns += row.completedTurns;
+      memberEntry.failedTurns += row.failedTurns;
+      memberEntry.inputTokens += row.inputTokens;
+      memberEntry.cachedInputTokens += row.cachedInputTokens;
+      memberEntry.outputTokens += row.outputTokens;
+      memberEntry.totalCostUsd = roundUsd(memberEntry.totalCostUsd + row.costUsd);
+      memberEntry.durationMs += row.durationMs;
+
+      const modelKey = `${row.provider}::${row.model}`;
+      let modelEntry = memberEntry.modelMap.get(modelKey);
+      if (!modelEntry) {
+        modelEntry = {
+          provider: row.provider,
+          model: row.model,
+          turns: 0,
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          totalCostUsd: 0,
+        };
+        memberEntry.modelMap.set(modelKey, modelEntry);
+      }
+      modelEntry.turns += row.turns;
+      modelEntry.inputTokens += row.inputTokens;
+      modelEntry.cachedInputTokens += row.cachedInputTokens;
+      modelEntry.outputTokens += row.outputTokens;
+      modelEntry.totalCostUsd = roundUsd(modelEntry.totalCostUsd + row.costUsd);
+
+      const dailyKey = `${row.date}::${row.ownerId}`;
+      let dailyEntry = dailyMap.get(dailyKey);
+      if (!dailyEntry) {
+        dailyEntry = {
+          date: row.date,
+          ownerId: row.ownerId,
+          ownerName: row.ownerName,
+          kind: row.ownerKind,
+          turns: 0,
+          completedTurns: 0,
+          failedTurns: 0,
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          totalCostUsd: 0,
+          durationMs: 0,
+        };
+        dailyMap.set(dailyKey, dailyEntry);
+      }
+      dailyEntry.turns += row.turns;
+      dailyEntry.completedTurns += row.completedTurns;
+      dailyEntry.failedTurns += row.failedTurns;
+      dailyEntry.inputTokens += row.inputTokens;
+      dailyEntry.cachedInputTokens += row.cachedInputTokens;
+      dailyEntry.outputTokens += row.outputTokens;
+      dailyEntry.totalCostUsd = roundUsd(dailyEntry.totalCostUsd + row.costUsd);
+      dailyEntry.durationMs += row.durationMs;
+    };
+
+    if (usesTurnLevelFilter) {
+      for (const t of analyticsTurnRows) {
+        accumulatePrimaryRow({
+          date: this.resolveLocalDateForTimestamp(t.timestamp, t.date, input.utcOffsetMinutes),
+          ownerId: t.owner_id,
+          ownerName: t.owner_name,
+          ownerEmail: t.owner_email,
+          ownerKind: t.owner_kind,
+          provider: t.provider || "unknown",
+          model: t.model?.trim() || "unknown",
+          turns: 1,
+          completedTurns: t.outcome === "completed" ? 1 : 0,
+          failedTurns: t.outcome === "failed" ? 1 : 0,
+          inputTokens: Number(t.input_tokens) || 0,
+          cachedInputTokens: Number(t.cached_input_tokens) || 0,
+          outputTokens: Number(t.output_tokens) || 0,
+          costUsd: roundUsd(Number(t.cost_usd) || 0),
+          durationMs: Number(t.duration_ms) || 0,
+        });
+      }
+    } else {
+      const rollupRows = this.queryRollupRows(input);
+      for (const row of rollupRows) {
+        accumulatePrimaryRow({
+          date: row.date,
+          ownerId: row.owner_id,
+          ownerName: row.owner_name,
+          ownerEmail: row.owner_email,
+          ownerKind: row.owner_kind,
+          provider: row.provider,
+          model: row.model,
+          turns: Number(row.turns) || 0,
+          completedTurns: Number(row.completed_turns) || 0,
+          failedTurns: Number(row.failed_turns) || 0,
+          inputTokens: Number(row.input_tokens) || 0,
+          cachedInputTokens: Number(row.cached_input_tokens) || 0,
+          outputTokens: Number(row.output_tokens) || 0,
+          costUsd: roundUsd(Number(row.cost_usd) || 0),
+          durationMs: Number(row.duration_ms) || 0,
+        });
+      }
+    }
+
+    // Backfill roster members who authored Git commits in the window even with 0 AI turns
+    if (
+      !input.workspaceId &&
+      !input.provider &&
+      !input.model &&
+      !input.stopKind &&
+      !input.searchQuery
+    ) {
+      const roster = options?.rosterMembers ?? this.getRosterMembers?.() ?? [];
+      for (const member of roster) {
+        if (input.memberId && member.id !== input.memberId) {
+          continue;
+        }
+        const emailLower = member.email.trim().toLowerCase();
+        if (!emailLower) continue;
+        const memberCommits = commitCountsByEmail.get(emailLower) ?? 0;
+
+        const existing = memberMap.get(member.id);
+        if (existing) {
+          if (!existing.ownerEmail) {
+            existing.ownerEmail = member.email;
+            existing.commitCount = memberCommits;
+          }
+        } else if (memberCommits > 0) {
+          memberMap.set(member.id, {
+            ownerId: member.id,
+            ownerName: member.name,
+            ownerEmail: member.email,
+            kind: "member",
+            turns: 0,
+            completedTurns: 0,
+            failedTurns: 0,
+            inputTokens: 0,
+            cachedInputTokens: 0,
+            outputTokens: 0,
+            totalCostUsd: 0,
+            durationMs: 0,
+            commitCount: memberCommits,
+            models: [],
+            modelMap: new Map(),
+          });
+        }
+      }
+    }
+
+    const byMember: MemberUsageSummary[] = Array.from(memberMap.values())
+      .map(({ modelMap, ...summary }) => ({
+        ...summary,
+        models: Array.from(modelMap.values()).sort(
+          (a, b) => b.totalCostUsd - a.totalCostUsd || b.turns - a.turns,
+        ),
+      }))
+      .sort(
+        (a, b) =>
+          b.totalCostUsd - a.totalCostUsd ||
+          b.turns - a.turns ||
+          b.commitCount - a.commitCount ||
+          a.ownerId.localeCompare(b.ownerId),
+      );
+
+    totals.commitCount = byMember.reduce((sum, m) => sum + m.commitCount, 0);
+
+    const dailySeries = Array.from(dailyMap.values()).sort((a, b) =>
+      a.date !== b.date ? a.date.localeCompare(b.date) : a.ownerId.localeCompare(b.ownerId),
+    );
+
+    // Secondary dimensions: byWorkspace, byModel, efficiency, and optional hourlySeries
+    const workspaceMap = new Map<string, WorkspaceUsageDetail>();
+    const globalModelMap = new Map<string, ModelUsageDetail>();
+    const computeHourly = this.shouldComputeHourlySeries(input);
+    const hourlyBuckets: HourlyUsagePoint[] | undefined = computeHourly
+      ? Array.from({ length: 24 }, (_, hour) => ({
+          hour,
+          turns: 0,
+          completedTurns: 0,
+          failedTurns: 0,
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          totalCostUsd: 0,
+          durationMs: 0,
+        }))
+      : undefined;
+
+    let failedCostUsd = 0;
+    let effFailedTurns = 0;
+    let canceledTurns = 0;
+    let zeroChangeHighCostTurns = 0;
+    let zeroChangeCostUsd = 0;
+    let effInputTokens = 0;
+    let effCachedTokens = 0;
+
+    for (const t of analyticsTurnRows) {
+      const inputTokens = Number(t.input_tokens) || 0;
+      const cachedInputTokens = Number(t.cached_input_tokens) || 0;
+      const outputTokens = Number(t.output_tokens) || 0;
+      const costUsd = roundUsd(Number(t.cost_usd) || 0);
+      const durationMs = Number(t.duration_ms) || 0;
+      const isCompleted = t.outcome === "completed" ? 1 : 0;
+      const isFailed = t.outcome === "failed" ? 1 : 0;
+      const isCanceled = t.outcome === "canceled" ? 1 : 0;
+      const hasFileChange = Number(t.has_file_change) === 1;
+      const isZeroChange = !hasFileChange;
+      const isHighCost = costUsd >= 0.05 || inputTokens + outputTokens >= 10_000;
+
+      if (isFailed) {
+        effFailedTurns += 1;
+        failedCostUsd = roundUsd(failedCostUsd + costUsd);
+      }
+      if (isCanceled) {
+        canceledTurns += 1;
+      }
+      if (isZeroChange && isHighCost) {
+        zeroChangeHighCostTurns += 1;
+        zeroChangeCostUsd = roundUsd(zeroChangeCostUsd + costUsd);
+      }
+      effInputTokens += inputTokens;
+      effCachedTokens += cachedInputTokens;
+
+      const wsId = t.workspace_id?.trim() || UNASSIGNED_WORKSPACE_ID;
+      let wsEntry = workspaceMap.get(wsId);
+      if (!wsEntry) {
+        wsEntry = {
+          workspaceId: wsId,
+          branch: t.branch ?? null,
+          ownerId: t.owner_id,
+          ownerName: t.owner_name,
+          turns: 0,
+          completedTurns: 0,
+          failedTurns: 0,
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          totalCostUsd: 0,
+          durationMs: 0,
+          zeroChangeTurns: 0,
+        };
+        workspaceMap.set(wsId, wsEntry);
+      } else {
+        if (!wsEntry.branch && t.branch) {
+          wsEntry.branch = t.branch;
+        }
+      }
+      wsEntry.turns += 1;
+      wsEntry.completedTurns += isCompleted;
+      wsEntry.failedTurns += isFailed;
+      wsEntry.inputTokens += inputTokens;
+      wsEntry.cachedInputTokens += cachedInputTokens;
+      wsEntry.outputTokens += outputTokens;
+      wsEntry.totalCostUsd = roundUsd(wsEntry.totalCostUsd + costUsd);
+      wsEntry.durationMs += durationMs;
+      if (isZeroChange) {
+        wsEntry.zeroChangeTurns += 1;
+      }
+
+      const prov = t.provider || "unknown";
+      const mod = t.model?.trim() || "unknown";
+      const gmKey = `${prov}::${mod}`;
+      let gmEntry = globalModelMap.get(gmKey);
+      if (!gmEntry) {
+        gmEntry = {
+          provider: prov,
+          model: mod,
+          turns: 0,
+          completedTurns: 0,
+          failedTurns: 0,
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          totalCostUsd: 0,
+          durationMs: 0,
+        };
+        globalModelMap.set(gmKey, gmEntry);
+      }
+      gmEntry.turns += 1;
+      gmEntry.completedTurns += isCompleted;
+      gmEntry.failedTurns += isFailed;
+      gmEntry.inputTokens += inputTokens;
+      gmEntry.cachedInputTokens += cachedInputTokens;
+      gmEntry.outputTokens += outputTokens;
+      gmEntry.totalCostUsd = roundUsd(gmEntry.totalCostUsd + costUsd);
+      gmEntry.durationMs += durationMs;
+
+      if (hourlyBuckets) {
+        const hour = this.resolveLocalHourForTimestamp(t.timestamp, input.utcOffsetMinutes);
+        const bucket = hourlyBuckets[hour];
+        if (bucket) {
+          bucket.turns += 1;
+          bucket.completedTurns += isCompleted;
+          bucket.failedTurns += isFailed;
+          bucket.inputTokens += inputTokens;
+          bucket.cachedInputTokens += cachedInputTokens;
+          bucket.outputTokens += outputTokens;
+          bucket.totalCostUsd = roundUsd(bucket.totalCostUsd + costUsd);
+          bucket.durationMs += durationMs;
+        }
+      }
+    }
+
+    const byWorkspace = Array.from(workspaceMap.values()).sort(
+      (a, b) =>
+        b.totalCostUsd - a.totalCostUsd ||
+        b.turns - a.turns ||
+        a.workspaceId.localeCompare(b.workspaceId),
+    );
+    const byModel = Array.from(globalModelMap.values()).sort(
+      (a, b) =>
+        b.totalCostUsd - a.totalCostUsd || b.turns - a.turns || a.model.localeCompare(b.model),
+    );
+    const cacheDenominator = effInputTokens + effCachedTokens;
+    const efficiency: UsageEfficiencySummary = {
+      failedCostUsd,
+      failedTurns: effFailedTurns,
+      canceledTurns,
+      zeroChangeHighCostTurns,
+      zeroChangeCostUsd,
+      cacheEligibleInputTokens: cacheDenominator,
+      cachedInputTokens: effCachedTokens,
+      cacheHitRatePct:
+        cacheDenominator > 0 ? Math.round((effCachedTokens / cacheDenominator) * 1000) / 10 : 0,
+    };
+
+    const recentTurns: RecentTurnRecord[] = pagedTurnRows.map((t) => this.mapTurnRowToRecord(t));
 
     return {
       totals,
       byMember,
       dailySeries,
       recentTurns,
+      byWorkspace,
+      byModel,
+      ...(hourlyBuckets ? { hourlySeries: hourlyBuckets } : {}),
+      efficiency,
+      hasMoreTurns,
+      totalMatchingTurns,
     };
   }
 
   async exportUsage(input: TeamCollabUsageExportInput): Promise<TeamCollabUsageExportOutput> {
     const format = input.format ?? "csv";
-    const rollupRows = this.queryRollupRows({
-      fromDate: input.fromDate,
-      toDate: input.toDate,
-      memberId: input.memberId,
-    });
+    const scope = input.scope ?? "rollups";
+    const limitRows = Math.max(1, Math.min(MAX_EXPORT_ROWS, input.limitRows ?? MAX_EXPORT_ROWS));
     const stamp = formatLocalDate(new Date());
 
-    if (format === "json") {
-      const summary = await this.queryUsage({
+    if (scope === "turns") {
+      const turnFilter = {
+        fromDate: input.fromDate,
+        toDate: input.toDate,
+        fromTimestamp: input.fromTimestamp,
+        toTimestamp: input.toTimestamp,
+        memberId: input.memberId,
+        workspaceId: input.workspaceId,
+        provider: input.provider,
+        model: input.model,
+        stopKind: input.stopKind,
+        searchQuery: input.searchQuery,
+      };
+      const totalCount = this.countTurnRowsMatching(turnFilter);
+      const turnRows = this.queryTurnRowsMatching(turnFilter, { limit: limitRows });
+      const truncated = totalCount > turnRows.length;
+      const records = turnRows.map((row) => this.mapTurnRowToRecord(row));
+
+      if (format === "json") {
+        const payload = {
+          generatedAt: new Date().toISOString(),
+          scope: "turns",
+          truncated,
+          totalMatchingRows: totalCount,
+          filter: {
+            fromDate: input.fromDate ?? null,
+            toDate: input.toDate ?? null,
+            fromTimestamp: input.fromTimestamp ?? null,
+            toTimestamp: input.toTimestamp ?? null,
+            memberId: input.memberId ?? null,
+            workspaceId: input.workspaceId ?? null,
+            provider: input.provider ?? null,
+            model: input.model ?? null,
+            stopKind: input.stopKind ?? null,
+            searchQuery: input.searchQuery ?? null,
+          },
+          turns: records,
+        };
+        return {
+          format: "json",
+          filename: `team-collab-turns-${stamp}.json`,
+          content: `${JSON.stringify(payload, null, 2)}\n`,
+          rowCount: records.length,
+          truncated,
+        };
+      }
+
+      const headers = [
+        "timestamp",
+        "owner_id",
+        "owner_name",
+        "workspace_id",
+        "branch",
+        "agent_id",
+        "provider",
+        "model",
+        "outcome",
+        "stop_kind",
+        "input_tokens",
+        "cached_input_tokens",
+        "output_tokens",
+        "cost_usd",
+        "duration_ms",
+        "tool_call_count",
+        "pr_url",
+        "prompt_preview",
+        "result_summary",
+      ];
+      const lines = [headers.join(",")];
+      for (const r of records) {
+        lines.push(
+          [
+            escapeCsvCell(r.timestamp),
+            escapeCsvCell(r.ownerId),
+            escapeCsvCell(r.ownerName),
+            escapeCsvCell(r.workspaceId ?? ""),
+            escapeCsvCell(r.branch ?? ""),
+            escapeCsvCell(r.agentId),
+            escapeCsvCell(r.provider),
+            escapeCsvCell(r.model ?? ""),
+            escapeCsvCell(r.outcome),
+            escapeCsvCell(r.stopKind ?? ""),
+            escapeCsvCell(r.inputTokens),
+            escapeCsvCell(r.cachedInputTokens),
+            escapeCsvCell(r.outputTokens),
+            escapeCsvCell(r.costUsd),
+            escapeCsvCell(r.durationMs),
+            escapeCsvCell(r.toolCallCount ?? 0),
+            escapeCsvCell(r.prUrl ?? ""),
+            escapeCsvCell(r.promptPreview ?? ""),
+            escapeCsvCell(r.resultSummary ?? ""),
+          ].join(","),
+        );
+      }
+      return {
+        format: "csv",
+        filename: `team-collab-turns-${stamp}.csv`,
+        content: `${lines.join("\n")}\n`,
+        rowCount: records.length,
+        truncated,
+      };
+    }
+
+    const rollupsFilter = {
+      fromDate: input.fromDate,
+      toDate: input.toDate,
+      fromTimestamp: input.fromTimestamp,
+      toTimestamp: input.toTimestamp,
+      memberId: input.memberId,
+      workspaceId: input.workspaceId,
+      provider: input.provider,
+      model: input.model,
+      stopKind: input.stopKind,
+      searchQuery: input.searchQuery,
+    };
+    const { usesTurnLevelFilter } = this.buildTurnEventsWhereClause(rollupsFilter);
+
+    let rollupRows: RollupRow[];
+    if (usesTurnLevelFilter) {
+      const turnRows = this.queryTurnAnalyticsRows(rollupsFilter);
+      const rollupMap = new Map<string, RollupRow>();
+      for (const t of turnRows) {
+        const localDate = this.resolveLocalDateForTimestamp(
+          t.timestamp,
+          t.date,
+          input.utcOffsetMinutes,
+        );
+        const prov = t.provider || "unknown";
+        const mod = t.model?.trim() || "unknown";
+        const key = `${localDate}::${t.owner_id}::${prov}::${mod}`;
+        let bucket = rollupMap.get(key);
+        if (!bucket) {
+          bucket = {
+            date: localDate,
+            owner_id: t.owner_id,
+            owner_name: t.owner_name,
+            owner_email: t.owner_email,
+            owner_kind: t.owner_kind,
+            provider: prov,
+            model: mod,
+            turns: 0,
+            completed_turns: 0,
+            failed_turns: 0,
+            input_tokens: 0,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: 0,
+            duration_ms: 0,
+          };
+          rollupMap.set(key, bucket);
+        }
+        bucket.turns += 1;
+        bucket.completed_turns += t.outcome === "completed" ? 1 : 0;
+        bucket.failed_turns += t.outcome === "failed" ? 1 : 0;
+        bucket.input_tokens += Number(t.input_tokens) || 0;
+        bucket.cached_input_tokens += Number(t.cached_input_tokens) || 0;
+        bucket.output_tokens += Number(t.output_tokens) || 0;
+        bucket.cost_usd = roundUsd(bucket.cost_usd + (Number(t.cost_usd) || 0));
+        bucket.duration_ms += Number(t.duration_ms) || 0;
+      }
+      rollupRows = Array.from(rollupMap.values()).sort(
+        (a, b) =>
+          a.date.localeCompare(b.date) ||
+          a.owner_id.localeCompare(b.owner_id) ||
+          a.provider.localeCompare(b.provider) ||
+          a.model.localeCompare(b.model),
+      );
+    } else {
+      rollupRows = this.queryRollupRows({
         fromDate: input.fromDate,
         toDate: input.toDate,
         memberId: input.memberId,
-        limitTurns: 500,
+      });
+    }
+
+    const truncated = rollupRows.length > limitRows;
+    const cappedRollupRows = rollupRows.slice(0, limitRows);
+
+    if (format === "json") {
+      const summary = await this.queryUsage({
+        ...rollupsFilter,
+        utcOffsetMinutes: input.utcOffsetMinutes,
+        limitTurns: 50,
       });
       const payload = {
         generatedAt: new Date().toISOString(),
+        scope: "rollups",
+        truncated,
         filter: {
           fromDate: input.fromDate ?? null,
           toDate: input.toDate ?? null,
+          fromTimestamp: input.fromTimestamp ?? null,
+          toTimestamp: input.toTimestamp ?? null,
           memberId: input.memberId ?? null,
+          workspaceId: input.workspaceId ?? null,
+          provider: input.provider ?? null,
+          model: input.model ?? null,
+          stopKind: input.stopKind ?? null,
+          searchQuery: input.searchQuery ?? null,
         },
         totals: summary.totals,
         byMember: summary.byMember,
-        dailyRollups: rollupRows.map((r) => ({
+        dailyRollups: cappedRollupRows.map((r) => ({
           date: r.date,
           ownerId: r.owner_id,
           ownerName: r.owner_name,
@@ -1598,7 +2359,8 @@ export class UsageLedger {
         format: "json",
         filename: `team-collab-usage-${stamp}.json`,
         content: `${JSON.stringify(payload, null, 2)}\n`,
-        rowCount: rollupRows.length,
+        rowCount: cappedRollupRows.length,
+        truncated,
       };
     }
 
@@ -1620,7 +2382,7 @@ export class UsageLedger {
       "duration_ms",
     ];
     const lines = [headers.join(",")];
-    for (const r of rollupRows) {
+    for (const r of cappedRollupRows) {
       lines.push(
         [
           escapeCsvCell(r.date),
@@ -1646,7 +2408,8 @@ export class UsageLedger {
       format: "csv",
       filename: `team-collab-usage-${stamp}.csv`,
       content: `${lines.join("\n")}\n`,
-      rowCount: rollupRows.length,
+      rowCount: cappedRollupRows.length,
+      truncated,
     };
   }
 
@@ -2251,7 +3014,684 @@ export class UsageLedger {
         roundUsd(input.spentUsd),
         roundUsd(input.limitUsd),
       );
-    return Number(res.changes) > 0;
+    const claimed = Number(res.changes) > 0;
+    if (claimed) {
+      const riskLevel: AuditRiskLevel = input.level === "limit_100" ? "high" : "medium";
+      const pct = input.limitUsd > 0 ? Math.round((input.spentUsd / input.limitUsd) * 100) : 100;
+      const summary = `${input.scopeKind === "workspace" ? "Workspace" : "Member"} ${input.scopeId} reached ${pct}% daily budget ($${roundUsd(input.spentUsd).toFixed(2)} / $${roundUsd(input.limitUsd).toFixed(2)})`;
+      this.recordAuditEvent({
+        timestamp: triggeredAt,
+        category: "budget_alert",
+        action: input.level === "limit_100" ? "budget.limit_100" : "budget.warn_80",
+        riskLevel,
+        actorSource: "system",
+        targetOwnerId: input.scopeKind === "member" ? input.scopeId : null,
+        workspaceId: input.scopeKind === "workspace" ? input.scopeId : null,
+        summary,
+        detail: JSON.stringify({
+          date: input.date,
+          scopeKind: input.scopeKind,
+          scopeId: input.scopeId,
+          level: input.level,
+          spentUsd: roundUsd(input.spentUsd),
+          limitUsd: roundUsd(input.limitUsd),
+        }),
+      });
+    }
+    return claimed;
+  }
+
+  private effectiveAuditRetentionDays(): number {
+    return Math.max(
+      7,
+      Math.min(3650, Math.trunc(Math.max(this.getAuditRetentionDays(), this.getRetentionDays()))),
+    );
+  }
+
+  private mapAuditEventRow(row: AuditEventRow): AuditEvent {
+    const category: AuditCategory =
+      row.category === "permission" ||
+      row.category === "policy_guard" ||
+      row.category === "member_admin" ||
+      row.category === "policy_change" ||
+      row.category === "workspace_lifecycle" ||
+      row.category === "handoff" ||
+      row.category === "budget_alert"
+        ? row.category
+        : "workspace_lifecycle";
+    const riskLevel: AuditRiskLevel =
+      row.risk_level === "high" || row.risk_level === "medium" ? row.risk_level : "info";
+    const actorSource: AuditActorSource =
+      row.actor_source === "plugin_rpc" ||
+      row.actor_source === "in_place_ui" ||
+      row.actor_source === "policy_guard" ||
+      row.actor_source === "native_session" ||
+      row.actor_source === "settings_sync"
+        ? row.actor_source
+        : "system";
+    return {
+      auditId: row.audit_id,
+      timestamp: row.timestamp,
+      date: row.date,
+      category,
+      action: row.action,
+      riskLevel,
+      actorSource,
+      actorId: row.actor_id ?? null,
+      actorName: row.actor_name ?? null,
+      deviceReaderId: row.device_reader_id ?? null,
+      targetOwnerId: row.target_owner_id ?? null,
+      targetOwnerName: row.target_owner_name ?? null,
+      workspaceId: row.workspace_id ?? null,
+      agentId: row.agent_id ?? null,
+      requestId: row.request_id ?? null,
+      isCrossMember: Number(row.is_cross_member) === 1,
+      isPersistent: Number(row.is_persistent) === 1,
+      summary: row.summary,
+      detail: row.detail ?? null,
+    };
+  }
+
+  recordAuditEvent(input: RecordAuditEventInput): AuditEvent {
+    const parsedMs = parseIsoTimestampMs(input.timestamp);
+    const tsMs = parsedMs ?? Date.now();
+    const timestamp = new Date(tsMs).toISOString();
+    const date = formatLocalDate(tsMs);
+    const auditId =
+      input.auditId?.trim() || `aud_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+    const summary =
+      sanitizeTextPreview(input.summary, MAX_AUDIT_SUMMARY_CODE_POINTS) ?? input.action;
+    const detail = sanitizeMultilineRedacted(input.detail, MAX_AUDIT_DETAIL_CODE_POINTS);
+    const refMs = input.referenceNowMs ?? Math.max(Date.now(), tsMs);
+    const cutoffDate = computeCutoffDateLocal(refMs, this.effectiveAuditRetentionDays());
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare(
+          `
+          INSERT INTO audit_events (
+            audit_id, timestamp, date, category, action, risk_level, actor_source,
+            actor_id, actor_name, device_reader_id,
+            target_owner_id, target_owner_name,
+            workspace_id, agent_id, request_id,
+            is_cross_member, is_persistent, summary, detail
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+        )
+        .run(
+          auditId,
+          timestamp,
+          date,
+          input.category,
+          input.action,
+          input.riskLevel,
+          input.actorSource,
+          input.actorId?.trim() || null,
+          input.actorName?.trim() || null,
+          input.deviceReaderId?.trim() || null,
+          input.targetOwnerId?.trim() || null,
+          input.targetOwnerName?.trim() || null,
+          input.workspaceId?.trim() || null,
+          input.agentId?.trim() || null,
+          input.requestId?.trim() || null,
+          input.isCrossMember ? 1 : 0,
+          input.isPersistent ? 1 : 0,
+          summary,
+          detail,
+        );
+      this.db.prepare(`DELETE FROM audit_events WHERE date < ?`).run(cutoffDate);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
+
+    return {
+      auditId,
+      timestamp,
+      date,
+      category: input.category,
+      action: input.action,
+      riskLevel: input.riskLevel,
+      actorSource: input.actorSource,
+      actorId: input.actorId?.trim() || null,
+      actorName: input.actorName?.trim() || null,
+      deviceReaderId: input.deviceReaderId?.trim() || null,
+      targetOwnerId: input.targetOwnerId?.trim() || null,
+      targetOwnerName: input.targetOwnerName?.trim() || null,
+      workspaceId: input.workspaceId?.trim() || null,
+      agentId: input.agentId?.trim() || null,
+      requestId: input.requestId?.trim() || null,
+      isCrossMember: Boolean(input.isCrossMember),
+      isPersistent: Boolean(input.isPersistent),
+      summary,
+      detail,
+    };
+  }
+
+  private static permissionActorSourcePriority(source: string): number {
+    if (source === "policy_guard") return 3;
+    if (source === "in_place_ui") return 2;
+    if (source === "native_session") return 1;
+    return 0;
+  }
+
+  private static formatPermissionAuditSummary(params: {
+    isPolicyGuard: boolean;
+    behavior: "allow" | "deny";
+    isPersistent: boolean;
+    isCrossMember: boolean;
+    crossMemberChoice?: "act_only" | "takeover_and_act" | null;
+    subject: string;
+  }): string {
+    if (params.isPolicyGuard) {
+      return `Guard blocked: ${params.subject}`;
+    }
+    let verb = "Allowed";
+    if (params.behavior === "deny") {
+      verb = "Denied";
+    } else if (params.isPersistent) {
+      verb = "Always allowed";
+    }
+    const parts = [`${verb}: ${params.subject}`];
+    if (params.isCrossMember) {
+      parts.push(params.crossMemberChoice === "takeover_and_act" ? "(takeover)" : "(cross-member)");
+    }
+    return parts.join(" ");
+  }
+
+  recordPermissionAudit(input: RecordPermissionAuditInput): AuditEvent {
+    const requestId = input.requestId.trim();
+    const isPersistent = Boolean(input.isPersistent);
+    const isCrossMember = Boolean(input.isCrossMember);
+    const isPolicyGuard = input.actorSource === "policy_guard";
+
+    let action = input.behavior === "deny" ? "permission.deny" : "permission.allow";
+    if (isPolicyGuard) {
+      action = "guard.block_git_write";
+    } else if (isPersistent && input.behavior === "allow") {
+      action = "permission.allow_persistent";
+    }
+
+    let riskLevel: AuditRiskLevel = "info";
+    if (isPolicyGuard || (input.behavior === "allow" && (isPersistent || isCrossMember))) {
+      riskLevel = "high";
+    } else if (input.behavior === "deny") {
+      riskLevel = "medium";
+    }
+
+    const subject =
+      sanitizeTextPreview(
+        input.command || input.filePath || input.toolName || input.actionLabel || requestId,
+        160,
+      ) ?? requestId;
+    const summary =
+      sanitizeTextPreview(
+        UsageLedger.formatPermissionAuditSummary({
+          isPolicyGuard,
+          behavior: input.behavior,
+          isPersistent,
+          isCrossMember,
+          crossMemberChoice: input.crossMemberChoice,
+          subject,
+        }),
+        MAX_AUDIT_SUMMARY_CODE_POINTS,
+      ) ?? action;
+
+    const detailObj: Record<string, string | boolean> = {
+      behavior: input.behavior,
+    };
+    if (input.toolName) detailObj.tool = input.toolName;
+    if (input.actionLabel) detailObj.actionLabel = input.actionLabel;
+    if (input.command) detailObj.command = input.command;
+    if (input.filePath) detailObj.filePath = input.filePath;
+    if (input.reason) detailObj.reason = input.reason;
+    if (input.crossMemberChoice) detailObj.crossMemberChoice = input.crossMemberChoice;
+    const detail = sanitizeMultilineRedacted(
+      JSON.stringify(detailObj),
+      MAX_AUDIT_DETAIL_CODE_POINTS,
+    );
+
+    const existing = requestId
+      ? (this.db
+          .prepare(
+            `
+            SELECT
+              audit_id, timestamp, date, category, action, risk_level, actor_source,
+              actor_id, actor_name, device_reader_id,
+              target_owner_id, target_owner_name,
+              workspace_id, agent_id, request_id,
+              is_cross_member, is_persistent, summary, detail
+            FROM audit_events
+            WHERE request_id = ?
+            ORDER BY id DESC
+            LIMIT 1
+          `,
+          )
+          .get(requestId) as unknown as AuditEventRow | undefined)
+      : undefined;
+
+    if (existing) {
+      const existingSource = existing.actor_source;
+      const incomingRank = UsageLedger.permissionActorSourcePriority(input.actorSource);
+      const existingRank = UsageLedger.permissionActorSourcePriority(existingSource);
+      const incomingWinsSource = incomingRank >= existingRank;
+
+      const nextSource = incomingWinsSource ? input.actorSource : existingSource;
+      const nextCategory =
+        existing.category === "policy_guard" || isPolicyGuard ? "policy_guard" : "permission";
+
+      const existingCross = Number(existing.is_cross_member) === 1;
+      const existingPersistent = Number(existing.is_persistent) === 1;
+      let nextCross = 0;
+      if (nextCategory !== "policy_guard" && (existingCross || isCrossMember)) {
+        nextCross = 1;
+      }
+      const nextPersistent = existingPersistent || isPersistent ? 1 : 0;
+
+      let nextAction = existing.action;
+      if (nextCategory === "policy_guard") {
+        nextAction = "guard.block_git_write";
+      } else if (
+        nextPersistent === 1 &&
+        existing.action !== "permission.deny" &&
+        input.behavior !== "deny"
+      ) {
+        nextAction = "permission.allow_persistent";
+      } else if (incomingWinsSource) {
+        nextAction = action;
+      }
+
+      let nextActorId: string | null = existing.actor_id;
+      let nextActorName: string | null = existing.actor_name;
+      let nextDeviceId: string | null = existing.device_reader_id;
+      if (nextSource === "policy_guard") {
+        nextActorId = null;
+        nextActorName = null;
+        nextDeviceId = null;
+      } else if (incomingWinsSource) {
+        nextActorId = input.actorId?.trim() || null;
+        nextActorName = input.actorName?.trim() || null;
+        nextDeviceId = input.deviceReaderId?.trim() || null;
+      }
+
+      let nextRisk: AuditRiskLevel = "info";
+      if (
+        nextCategory === "policy_guard" ||
+        (input.behavior === "allow" && (nextPersistent === 1 || nextCross === 1))
+      ) {
+        nextRisk = "high";
+      } else if (existing.risk_level === "high") {
+        nextRisk = "high";
+      } else if (riskLevel === "medium" || existing.risk_level === "medium") {
+        nextRisk = "medium";
+      }
+
+      const guardNewlyWins = isPolicyGuard && existing.category !== "policy_guard";
+      const metadataUpgraded =
+        nextCategory !== "policy_guard" &&
+        ((!existingPersistent && nextPersistent === 1) || (!existingCross && nextCross === 1));
+      let nextSummary = existing.summary || summary;
+      if (guardNewlyWins || (incomingWinsSource && nextCategory === existing.category)) {
+        const mergedBehavior: "allow" | "deny" =
+          existing.action === "permission.deny" || input.behavior === "deny" ? "deny" : "allow";
+        nextSummary =
+          sanitizeTextPreview(
+            UsageLedger.formatPermissionAuditSummary({
+              isPolicyGuard: nextCategory === "policy_guard",
+              behavior: mergedBehavior,
+              isPersistent: nextPersistent === 1,
+              isCrossMember: nextCross === 1,
+              crossMemberChoice: input.crossMemberChoice,
+              subject,
+            }),
+            MAX_AUDIT_SUMMARY_CODE_POINTS,
+          ) ?? nextAction;
+      } else if (metadataUpgraded) {
+        const mergedBehavior: "allow" | "deny" =
+          existing.action === "permission.deny" || input.behavior === "deny" ? "deny" : "allow";
+        const upgradedSubject =
+          sanitizeTextPreview(
+            input.command ||
+              input.filePath ||
+              input.toolName ||
+              existing.summary.replace(/^(Always allowed|Allowed|Denied):\s*/i, "") ||
+              requestId,
+            160,
+          ) ?? requestId;
+        nextSummary =
+          sanitizeTextPreview(
+            UsageLedger.formatPermissionAuditSummary({
+              isPolicyGuard: false,
+              behavior: mergedBehavior,
+              isPersistent: nextPersistent === 1,
+              isCrossMember: nextCross === 1,
+              crossMemberChoice: input.crossMemberChoice,
+              subject: upgradedSubject,
+            }),
+            MAX_AUDIT_SUMMARY_CODE_POINTS,
+          ) ?? nextAction;
+      }
+
+      const nextDetail =
+        detail && (!existing.detail || guardNewlyWins || metadataUpgraded || incomingWinsSource)
+          ? detail
+          : existing.detail;
+      const nextTargetOwnerId = input.targetOwnerId?.trim() || existing.target_owner_id;
+      const nextTargetOwnerName = input.targetOwnerName?.trim() || existing.target_owner_name;
+      const nextWorkspaceId = input.workspaceId?.trim() || existing.workspace_id;
+
+      this.db
+        .prepare(
+          `
+          UPDATE audit_events
+          SET category = ?,
+              action = ?,
+              risk_level = ?,
+              actor_source = ?,
+              actor_id = ?,
+              actor_name = ?,
+              device_reader_id = ?,
+              target_owner_id = ?,
+              target_owner_name = ?,
+              workspace_id = ?,
+              is_cross_member = ?,
+              is_persistent = ?,
+              summary = ?,
+              detail = ?
+          WHERE audit_id = ?
+        `,
+        )
+        .run(
+          nextCategory,
+          nextAction,
+          nextRisk,
+          nextSource,
+          nextActorId,
+          nextActorName,
+          nextDeviceId,
+          nextTargetOwnerId,
+          nextTargetOwnerName,
+          nextWorkspaceId,
+          nextCross,
+          nextPersistent,
+          nextSummary,
+          nextDetail,
+          existing.audit_id,
+        );
+
+      return this.mapAuditEventRow({
+        ...existing,
+        category: nextCategory,
+        action: nextAction,
+        risk_level: nextRisk,
+        actor_source: nextSource,
+        actor_id: nextActorId,
+        actor_name: nextActorName,
+        device_reader_id: nextDeviceId,
+        target_owner_id: nextTargetOwnerId,
+        target_owner_name: nextTargetOwnerName,
+        workspace_id: nextWorkspaceId,
+        is_cross_member: nextCross,
+        is_persistent: nextPersistent,
+        summary: nextSummary,
+        detail: nextDetail,
+      });
+    }
+
+    return this.recordAuditEvent({
+      timestamp: input.timestamp,
+      category: isPolicyGuard ? "policy_guard" : "permission",
+      action,
+      riskLevel,
+      actorSource: input.actorSource,
+      actorId: input.actorId,
+      actorName: input.actorName,
+      deviceReaderId: input.deviceReaderId,
+      targetOwnerId: input.targetOwnerId,
+      targetOwnerName: input.targetOwnerName,
+      workspaceId: input.workspaceId,
+      agentId: input.agentId,
+      requestId,
+      isCrossMember,
+      isPersistent,
+      summary,
+      detail,
+    });
+  }
+
+  private buildAuditWhereClause(
+    filter: {
+      fromDate?: string;
+      toDate?: string;
+      fromTimestamp?: string;
+      toTimestamp?: string;
+      category?: AuditCategory;
+      riskLevel?: AuditRiskLevel;
+      memberId?: string;
+      workspaceId?: string;
+      searchQuery?: string;
+    },
+    options?: { includeRiskFilter?: boolean },
+  ): { whereSql: string; params: Array<string | number> } {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (filter.fromTimestamp) {
+      clauses.push("timestamp >= ?");
+      params.push(filter.fromTimestamp);
+    } else if (filter.fromDate) {
+      clauses.push("date >= ?");
+      params.push(filter.fromDate);
+    }
+
+    if (filter.toTimestamp) {
+      clauses.push("timestamp <= ?");
+      params.push(filter.toTimestamp);
+    } else if (filter.toDate) {
+      clauses.push("date <= ?");
+      params.push(filter.toDate);
+    }
+
+    if (filter.category) {
+      clauses.push("category = ?");
+      params.push(filter.category);
+    }
+    if (options?.includeRiskFilter !== false && filter.riskLevel) {
+      clauses.push("risk_level = ?");
+      params.push(filter.riskLevel);
+    }
+    if (filter.memberId) {
+      clauses.push("(actor_id = ? OR target_owner_id = ?)");
+      params.push(filter.memberId, filter.memberId);
+    }
+    if (filter.workspaceId) {
+      if (filter.workspaceId === UNASSIGNED_WORKSPACE_ID) {
+        clauses.push("(workspace_id IS NULL OR TRIM(workspace_id) = '')");
+      } else {
+        clauses.push("workspace_id = ?");
+        params.push(filter.workspaceId);
+      }
+    }
+    const q = filter.searchQuery?.trim();
+    if (q) {
+      const escaped = q.replace(/[\\%_]/g, "\\$&");
+      const pattern = `%${escaped}%`;
+      clauses.push(
+        `(summary LIKE ? ESCAPE '\\' OR COALESCE(detail, '') LIKE ? ESCAPE '\\' OR action LIKE ? ESCAPE '\\' OR COALESCE(actor_id, '') LIKE ? ESCAPE '\\' OR COALESCE(target_owner_id, '') LIKE ? ESCAPE '\\' OR COALESCE(workspace_id, '') LIKE ? ESCAPE '\\' OR COALESCE(agent_id, '') LIKE ? ESCAPE '\\')`,
+      );
+      params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern);
+    }
+
+    return {
+      whereSql: clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "",
+      params,
+    };
+  }
+
+  queryAuditEvents(input: TeamCollabAuditQueryInput): TeamCollabAuditQueryOutput {
+    const limit = Math.max(1, Math.min(500, input.limit ?? 60));
+    const offset = Math.max(0, input.offset ?? 0);
+
+    const riskScope = this.buildAuditWhereClause(input, { includeRiskFilter: false });
+    const riskRows = this.db
+      .prepare(
+        `
+        SELECT risk_level, COUNT(*) AS cnt
+        FROM audit_events
+        ${riskScope.whereSql}
+        GROUP BY risk_level
+      `,
+      )
+      .all(...riskScope.params) as Array<{ risk_level: string; cnt: number | null }>;
+
+    const countsByRisk: AuditRiskCounts = { high: 0, medium: 0, info: 0 };
+    for (const r of riskRows) {
+      const cnt = toNonNegInt(Number(r.cnt) || 0);
+      if (r.risk_level === "high") countsByRisk.high = cnt;
+      else if (r.risk_level === "medium") countsByRisk.medium = cnt;
+      else if (r.risk_level === "info") countsByRisk.info = cnt;
+    }
+
+    const fullScope = this.buildAuditWhereClause(input, { includeRiskFilter: true });
+    const totalRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM audit_events ${fullScope.whereSql}`)
+      .get(...fullScope.params) as { cnt?: number | null } | undefined;
+    const totalCount = toNonNegInt(Number(totalRow?.cnt) || 0);
+
+    const rows = this.db
+      .prepare(
+        `
+        SELECT
+          audit_id, timestamp, date, category, action, risk_level, actor_source,
+          actor_id, actor_name, device_reader_id,
+          target_owner_id, target_owner_name,
+          workspace_id, agent_id, request_id,
+          is_cross_member, is_persistent, summary, detail
+        FROM audit_events
+        ${fullScope.whereSql}
+        ORDER BY timestamp DESC, id DESC
+        LIMIT ?
+        OFFSET ?
+      `,
+      )
+      .all(...fullScope.params, limit, offset) as unknown as AuditEventRow[];
+
+    const events = rows.map((row) => this.mapAuditEventRow(row));
+    return {
+      events,
+      totalCount,
+      hasMore: offset + events.length < totalCount,
+      countsByRisk,
+    };
+  }
+
+  exportAuditEvents(input: TeamCollabAuditExportInput): TeamCollabAuditExportOutput {
+    const format = input.format ?? "csv";
+    const limitRows = Math.max(1, Math.min(MAX_EXPORT_ROWS, input.limitRows ?? MAX_EXPORT_ROWS));
+    const fullScope = this.buildAuditWhereClause(input, { includeRiskFilter: true });
+    const totalRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM audit_events ${fullScope.whereSql}`)
+      .get(...fullScope.params) as { cnt?: number | null } | undefined;
+    const totalCount = toNonNegInt(Number(totalRow?.cnt) || 0);
+
+    const rows = this.db
+      .prepare(
+        `
+        SELECT
+          audit_id, timestamp, date, category, action, risk_level, actor_source,
+          actor_id, actor_name, device_reader_id,
+          target_owner_id, target_owner_name,
+          workspace_id, agent_id, request_id,
+          is_cross_member, is_persistent, summary, detail
+        FROM audit_events
+        ${fullScope.whereSql}
+        ORDER BY timestamp DESC, id DESC
+        LIMIT ?
+      `,
+      )
+      .all(...fullScope.params, limitRows) as unknown as AuditEventRow[];
+
+    const events = rows.map((row) => this.mapAuditEventRow(row));
+    const truncated = totalCount > events.length;
+    const stamp = formatLocalDate(new Date());
+
+    if (format === "json") {
+      return {
+        format: "json",
+        filename: `team-collab-audit-${stamp}.json`,
+        content: `${JSON.stringify(
+          {
+            generatedAt: new Date().toISOString(),
+            truncated,
+            totalMatchingRows: totalCount,
+            events,
+          },
+          null,
+          2,
+        )}\n`,
+        rowCount: events.length,
+        truncated,
+      };
+    }
+
+    const headers = [
+      "timestamp",
+      "audit_id",
+      "category",
+      "action",
+      "risk_level",
+      "actor_source",
+      "actor_id",
+      "actor_name",
+      "device_reader_id",
+      "target_owner_id",
+      "target_owner_name",
+      "workspace_id",
+      "agent_id",
+      "request_id",
+      "is_cross_member",
+      "is_persistent",
+      "summary",
+      "detail",
+    ];
+    const lines = [headers.join(",")];
+    for (const ev of events) {
+      lines.push(
+        [
+          escapeCsvCell(ev.timestamp),
+          escapeCsvCell(ev.auditId),
+          escapeCsvCell(ev.category),
+          escapeCsvCell(ev.action),
+          escapeCsvCell(ev.riskLevel),
+          escapeCsvCell(ev.actorSource),
+          escapeCsvCell(ev.actorId ?? ""),
+          escapeCsvCell(ev.actorName ?? ""),
+          escapeCsvCell(ev.deviceReaderId ?? ""),
+          escapeCsvCell(ev.targetOwnerId ?? ""),
+          escapeCsvCell(ev.targetOwnerName ?? ""),
+          escapeCsvCell(ev.workspaceId ?? ""),
+          escapeCsvCell(ev.agentId ?? ""),
+          escapeCsvCell(ev.requestId ?? ""),
+          escapeCsvCell(ev.isCrossMember ? "true" : "false"),
+          escapeCsvCell(ev.isPersistent ? "true" : "false"),
+          escapeCsvCell(ev.summary),
+          escapeCsvCell(ev.detail ?? ""),
+        ].join(","),
+      );
+    }
+    return {
+      format: "csv",
+      filename: `team-collab-audit-${stamp}.csv`,
+      content: `${lines.join("\n")}\n`,
+      rowCount: events.length,
+      truncated,
+    };
   }
 
   private mapHandoffEventRow(row: HandoffEventRow): HandoffEvent {

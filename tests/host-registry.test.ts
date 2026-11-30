@@ -15,12 +15,17 @@ import {
   teamCollabUsageQueryRpc,
   type SavedSidebarView,
   type SidebarDevicePreferences,
+  type TeamCollabAuditQueryOutput,
   type TeamCollabSettings,
   type TeamCollabSidebarSnapshotOutput,
   type TeamCollabTriageSnapshotOutput,
+  type TeamCollabUsageExportOutput,
   type TeamCollabUsageQueryOutput,
 } from "../shared/contracts.js";
 import {
+  exportFederatedAuditEvents,
+  exportFederatedUsageLedger,
+  fetchFederatedAuditEvents,
   fetchFederatedTriageSnapshot,
   fetchFederatedUsageLedger,
   formatFederatedUsageExport,
@@ -2273,5 +2278,427 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
     expect(res.counts.totalActionable).toBe(3);
 
     reg.dispose();
+  });
+
+  it("merges byWorkspace, byModel, hourlySeries, efficiency, and scoped exports across federated hosts", async () => {
+    const usageA: TeamCollabUsageQueryOutput = {
+      totals: {
+        turns: 2,
+        completedTurns: 1,
+        failedTurns: 1,
+        inputTokens: 1000,
+        cachedInputTokens: 400,
+        outputTokens: 200,
+        totalCostUsd: 0.2,
+        durationMs: 4000,
+        commitCount: 1,
+      },
+      byMember: [
+        {
+          ownerId: "alice",
+          ownerName: "Alice",
+          ownerEmail: "alice@team.local",
+          kind: "member",
+          turns: 2,
+          completedTurns: 1,
+          failedTurns: 1,
+          inputTokens: 1000,
+          cachedInputTokens: 400,
+          outputTokens: 200,
+          totalCostUsd: 0.2,
+          durationMs: 4000,
+          commitCount: 1,
+          models: [],
+        },
+      ],
+      dailySeries: [
+        {
+          date: "2026-11-30",
+          ownerId: "alice",
+          ownerName: "Alice",
+          kind: "member",
+          turns: 2,
+          completedTurns: 1,
+          failedTurns: 1,
+          inputTokens: 1000,
+          cachedInputTokens: 400,
+          outputTokens: 200,
+          totalCostUsd: 0.2,
+          durationMs: 4000,
+        },
+      ],
+      hourlySeries: Array.from({ length: 24 }, (_, hour) => ({
+        hour,
+        turns: hour === 9 ? 2 : 0,
+        completedTurns: hour === 9 ? 1 : 0,
+        failedTurns: hour === 9 ? 1 : 0,
+        inputTokens: hour === 9 ? 1000 : 0,
+        cachedInputTokens: hour === 9 ? 400 : 0,
+        outputTokens: hour === 9 ? 200 : 0,
+        totalCostUsd: hour === 9 ? 0.2 : 0,
+        durationMs: hour === 9 ? 4000 : 0,
+      })),
+      byWorkspace: [
+        {
+          workspaceId: "ws_shared",
+          branch: "feat/shared",
+          ownerId: "alice",
+          ownerName: "Alice",
+          turns: 2,
+          completedTurns: 1,
+          failedTurns: 1,
+          inputTokens: 1000,
+          cachedInputTokens: 400,
+          outputTokens: 200,
+          totalCostUsd: 0.2,
+          durationMs: 4000,
+          zeroChangeTurns: 1,
+        },
+      ],
+      byModel: [
+        {
+          provider: "claude",
+          model: "claude-sonnet-4-5",
+          turns: 2,
+          completedTurns: 1,
+          failedTurns: 1,
+          inputTokens: 1000,
+          cachedInputTokens: 400,
+          outputTokens: 200,
+          totalCostUsd: 0.2,
+          durationMs: 4000,
+        },
+      ],
+      efficiency: {
+        cacheEligibleInputTokens: 1000,
+        cachedInputTokens: 400,
+        cacheHitRatePct: 40,
+        failedTurns: 1,
+        failedCostUsd: 0.1,
+        canceledTurns: 0,
+        zeroChangeHighCostTurns: 1,
+        zeroChangeCostUsd: 0.1,
+      },
+      recentTurns: [],
+      hasMoreTurns: true,
+      totalMatchingTurns: 25,
+    };
+
+    const usageB: TeamCollabUsageQueryOutput = {
+      totals: {
+        turns: 1,
+        completedTurns: 1,
+        failedTurns: 0,
+        inputTokens: 500,
+        cachedInputTokens: 400,
+        outputTokens: 100,
+        totalCostUsd: 0,
+        durationMs: 1500,
+        commitCount: 2,
+      },
+      byMember: [],
+      dailySeries: [],
+      hourlySeries: Array.from({ length: 24 }, (_, hour) => ({
+        hour,
+        turns: hour === 9 ? 1 : 0,
+        completedTurns: hour === 9 ? 1 : 0,
+        failedTurns: 0,
+        inputTokens: hour === 9 ? 500 : 0,
+        cachedInputTokens: hour === 9 ? 400 : 0,
+        outputTokens: hour === 9 ? 100 : 0,
+        totalCostUsd: 0,
+        durationMs: hour === 9 ? 1500 : 0,
+      })),
+      byWorkspace: [
+        {
+          workspaceId: "ws_shared",
+          branch: "feat/shared",
+          ownerId: "bob",
+          ownerName: "Bob",
+          turns: 1,
+          completedTurns: 1,
+          failedTurns: 0,
+          inputTokens: 500,
+          cachedInputTokens: 400,
+          outputTokens: 100,
+          totalCostUsd: 0,
+          durationMs: 1500,
+          zeroChangeTurns: 0,
+        },
+      ],
+      byModel: [
+        {
+          provider: "codex",
+          model: "gpt-5.3-sub",
+          turns: 1,
+          completedTurns: 1,
+          failedTurns: 0,
+          inputTokens: 500,
+          cachedInputTokens: 400,
+          outputTokens: 100,
+          totalCostUsd: 0,
+          durationMs: 1500,
+        },
+      ],
+      efficiency: {
+        cacheEligibleInputTokens: 500,
+        cachedInputTokens: 400,
+        cacheHitRatePct: 80,
+        failedTurns: 0,
+        failedCostUsd: 0,
+        canceledTurns: 0,
+        zeroChangeHighCostTurns: 0,
+        zeroChangeCostUsd: 0,
+      },
+      recentTurns: [],
+      hasMoreTurns: false,
+      totalMatchingTurns: 1,
+    };
+
+    const exportJsonB: TeamCollabUsageExportOutput = {
+      format: "json",
+      filename: "b.json",
+      rowCount: 1,
+      content: JSON.stringify({
+        turns: [
+          {
+            turnId: "t_b1",
+            timestamp: "2026-11-30T01:10:00.000Z",
+            ownerId: "bob",
+            ownerName: "Bob",
+            workspaceId: "ws_shared",
+            branch: "feat/shared",
+            agentId: "ag_b1",
+            provider: "codex",
+            model: "gpt-5.3-sub",
+            durationMs: 1500,
+            inputTokens: 500,
+            cachedInputTokens: 400,
+            outputTokens: 100,
+            costUsd: 0,
+            outcome: "completed",
+            promptPreview: "Sub prompt B",
+          },
+        ],
+      }),
+      truncated: false,
+    };
+
+    const regA = registerTeamCollabHost({
+      hostId: "srv_u_a",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_u_a"),
+      fetchUsageLedger: async () => usageA,
+      exportUsageLedger: async (input) => ({
+        format: input?.format ?? "csv",
+        filename: `a-${input?.scope ?? "rollups"}.${input?.format ?? "csv"}`,
+        rowCount: 1,
+        content: JSON.stringify({
+          turns: [
+            {
+              turnId: "t_a1",
+              timestamp: "2026-11-30T01:20:00.000Z",
+              ownerId: "alice",
+              ownerName: "Alice",
+              workspaceId: "ws_shared",
+              branch: "feat/shared",
+              agentId: "ag_a1",
+              provider: "claude",
+              model: "claude-sonnet-4-5",
+              durationMs: 4000,
+              inputTokens: 1000,
+              cachedInputTokens: 400,
+              outputTokens: 200,
+              costUsd: 0.2,
+              outcome: "completed",
+              promptPreview: "Prompt A",
+            },
+          ],
+        }),
+        truncated: false,
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+    const regB = registerTeamCollabHost({
+      hostId: "srv_u_b",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_u_b"),
+      fetchUsageLedger: async () => usageB,
+      exportUsageLedger: async () => exportJsonB,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const merged = await fetchFederatedUsageLedger({
+      hosts: getTeamCollabHosts(),
+      hostLabels: new Map([
+        ["srv_u_a", "Node A"],
+        ["srv_u_b", "Node B"],
+      ]),
+      query: { fromDate: "2026-11-30", toDate: "2026-11-30" },
+    });
+
+    expect(merged.totals.turns).toBe(3);
+    expect(merged.hasMoreTurns).toBe(true);
+    expect(merged.totalMatchingTurns).toBe(26);
+    expect(merged.hourlySeries?.[9]?.turns).toBe(3);
+    expect(merged.byWorkspace).toHaveLength(2);
+    expect(merged.byModel).toHaveLength(2);
+    expect(merged.efficiency?.cacheHitRatePct).toBeCloseTo((800 / 1500) * 100, 1);
+
+    const exportedTurnsCsv = await exportFederatedUsageLedger({
+      hosts: getTeamCollabHosts(),
+      hostLabels: new Map([
+        ["srv_u_a", "Node A"],
+        ["srv_u_b", "Node B"],
+      ]),
+      query: { fromDate: "2026-11-30", toDate: "2026-11-30" },
+      scope: "turns",
+      format: "csv",
+    });
+    expect(exportedTurnsCsv.rowCount).toBe(2);
+    expect(exportedTurnsCsv.content).toContain("Prompt A");
+    expect(exportedTurnsCsv.content).toContain("Sub prompt B");
+
+    const exportedTurnsJson = await exportFederatedUsageLedger({
+      hosts: getTeamCollabHosts(),
+      hostLabels: new Map([
+        ["srv_u_a", "Node A"],
+        ["srv_u_b", "Node B"],
+      ]),
+      query: { fromDate: "2026-11-30", toDate: "2026-11-30" },
+      scope: "turns",
+      format: "json",
+    });
+    expect(exportedTurnsJson.rowCount).toBe(2);
+    expect(exportedTurnsJson.content).toContain("t_a1");
+    expect(exportedTurnsJson.content).toContain("t_b1");
+
+    regA.dispose();
+    regB.dispose();
+  });
+
+  it("merges federated audit events across upgraded hosts and gracefully degrades legacy hosts without audit RPC", async () => {
+    const auditOut: TeamCollabAuditQueryOutput = {
+      events: [
+        {
+          auditId: "aud_1",
+          timestamp: "2026-11-30T08:00:00.000Z",
+          date: "2026-11-30",
+          category: "permission",
+          action: "permission.approved",
+          riskLevel: "high",
+          actorSource: "in_place_ui",
+          actorId: "alice",
+          actorName: "Alice",
+          deviceReaderId: null,
+          targetOwnerId: null,
+          targetOwnerName: null,
+          workspaceId: null,
+          agentId: null,
+          requestId: null,
+          isCrossMember: false,
+          isPersistent: true,
+          summary: "Approved Bash permanently",
+          detail: null,
+        },
+      ],
+      totalCount: 1,
+      hasMore: false,
+      countsByRisk: { high: 1, medium: 0, info: 0 },
+    };
+
+    const regFull = registerTeamCollabHost({
+      hostId: "srv_aud_full",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_aud_full"),
+      fetchAuditEvents: async () => auditOut,
+      exportAuditEvents: async (input) => ({
+        format: input?.format ?? "json",
+        filename: "audit.json",
+        rowCount: 1,
+        content: JSON.stringify({ events: auditOut.events }),
+        truncated: false,
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+    const regLegacy = registerTeamCollabHost({
+      hostId: "srv_aud_legacy",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_aud_legacy"),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+    const regOffline = registerTeamCollabHost({
+      hostId: "srv_aud_offline",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_aud_offline"),
+      fetchAuditEvents: async () => {
+        throw new Error("connect ECONNREFUSED");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const hostLabels = new Map([
+      ["srv_aud_full", "Upgraded Node"],
+      ["srv_aud_legacy", "Legacy Node"],
+      ["srv_aud_offline", "Offline Node"],
+    ]);
+
+    const res = await fetchFederatedAuditEvents({
+      hosts: getTeamCollabHosts(),
+      hostLabels,
+      query: { limit: 20 },
+    });
+    expect(res.events).toHaveLength(1);
+    expect(res.events[0]?.hostLabel).toBe("Upgraded Node");
+    expect(res.countsByRisk.high).toBe(1);
+    expect(res.hostStatuses.find((h) => h.hostId === "srv_aud_legacy")?.mode).toBe("basic");
+    expect(res.hostStatuses.find((h) => h.hostId === "srv_aud_legacy")?.error).toBeNull();
+    expect(res.hostStatuses.find((h) => h.hostId === "srv_aud_offline")?.error).toContain(
+      "ECONNREFUSED",
+    );
+
+    const exportedCsv = await exportFederatedAuditEvents({
+      hosts: getTeamCollabHosts(),
+      hostLabels,
+      query: {},
+      format: "csv",
+    });
+    expect(exportedCsv.rowCount).toBe(1);
+    expect(exportedCsv.content).toContain("aud_1");
+    expect(exportedCsv.content).toContain("srv_aud_full");
+
+    regFull.dispose();
+    regLegacy.dispose();
+    regOffline.dispose();
   });
 });
