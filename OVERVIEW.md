@@ -59,6 +59,8 @@ Team Collab 为单机或多节点共享 Paseo 守护进程的多人研发环境�
 
 ## 已知边界
 
+- 服务端运行依赖 Node.js `>=22.13.0`（用于免实验参数启用内置 `node:sqlite` 存储用量与交接台账）。
 - `secrets.json` 与 `usage.sqlite` 采用宿主机文件系统 `0600` 权限保护，面向同一受信研发节点上的团队协作与身份防串号场景，不替代操作系统级多租户强隔离沙箱。
 - 共享主检出目录（Main Checkout）默认不允许直接提交，如需在非 Worktree 主目录提交需显式开启 `allowSharedLocalCheckoutCommit`。
 - 跨主机 Handoff 仅支持至少包含一次提交的 Git 仓库工作区；不传输 `.gitignore` 忽略文件（目标机 `.worktreeinclude` 自行补齐）、成员个人 Git 凭据或底层 Agent CLI 私有会话状态。
+- 在标准版 Paseo 宿主机上运行时：跨主机 Handoff 在缺少 `plugins.invoke` 时自动降级走 App 客户端分片中转通道（`app_relay`）；设备级按归属成员的通知过滤功能自动降级为只读提示。

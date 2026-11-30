@@ -389,11 +389,27 @@ async function reconcileTargetImportStatus(params: {
   };
 }
 
+function isDaemonDirectUnavailableFailure(
+  errorCode: CrossHostErrorCode | null | undefined,
+  message: string | null | undefined,
+): boolean {
+  if (errorCode !== "unsupported_remote_plugin") {
+    return false;
+  }
+  if (typeof message !== "string") {
+    return false;
+  }
+  return /plugins\.invoke|daemon-direct/i.test(message);
+}
+
 export function selectCrossHostChannel(
   sourceProbe: TeamCollabHandoffCrossHostProbeOutput | null | undefined,
   sourceEntry: TeamCollabHostEntry | null,
   targetHostId: string,
 ): CrossHostOrchestrationChannel {
+  if (sourceProbe?.supportsDaemonDirect === false) {
+    return "app_relay";
+  }
   const connected = sourceProbe?.connectedHostIds ?? [];
   if (
     connected.includes(targetHostId) &&
@@ -509,8 +525,12 @@ export async function executeCrossHostHandoff(
     };
   }
 
-  const transferId = createTransferId();
-  const channel = selectCrossHostChannel(sourceProbe, sourceEntry, input.targetHostId);
+  let transferId = createTransferId();
+  let channel: CrossHostOrchestrationChannel = selectCrossHostChannel(
+    sourceProbe,
+    sourceEntry,
+    input.targetHostId,
+  );
   const resolvedTargetHostLabel = input.targetHostLabel?.trim() || input.targetHostId;
 
   const finalizeOptimisticAndRefresh = async (params: {
@@ -691,6 +711,8 @@ export async function executeCrossHostHandoff(
       ? ({ sourceDigest: sourceProbe.sourceDigest } as const)
       : null;
 
+    let fallbackToAppRelay = false;
+
     try {
       const startRes = await sourceEntry.startCrossHostTransfer!({
         workspaceId: input.workspaceId,
@@ -715,170 +737,210 @@ export async function executeCrossHostHandoff(
         launchAgentPrompt: input.launchAgentPrompt ?? null,
       });
 
+      if (startRes.transferId) {
+        transferId = startRes.transferId;
+      }
+
       if (!startRes.ok) {
-        emitProgress({ channel: "daemon_direct", phase: "failed", transferId, progress: null });
-        return {
-          ok: false,
-          channel: "daemon_direct",
-          transferId: startRes.transferId || transferId,
-          errorCode: startRes.errorCode ?? "transfer_failed",
-          message: startRes.message ?? "Cross-host transfer failed to start",
-          blockedByRunningAgents: startRes.blockedByRunningAgents ?? [],
-        };
+        if (isDaemonDirectUnavailableFailure(startRes.errorCode, startRes.message)) {
+          channel = "app_relay";
+          fallbackToAppRelay = true;
+        } else {
+          emitProgress({ channel: "daemon_direct", phase: "failed", transferId, progress: null });
+          return {
+            ok: false,
+            channel: "daemon_direct",
+            transferId,
+            errorCode: startRes.errorCode ?? "transfer_failed",
+            message: startRes.message ?? "Cross-host transfer failed to start",
+            blockedByRunningAgents: startRes.blockedByRunningAgents ?? [],
+          };
+        }
       }
 
-      const activeTransferId = startRes.transferId || transferId;
-      if (!startRes.jobId) {
-        emitProgress({
-          channel: "daemon_direct",
-          phase: "failed",
-          transferId: activeTransferId,
-          progress: null,
-        });
-        return {
-          ok: false,
-          channel: "daemon_direct",
-          transferId: activeTransferId,
-          errorCode: "transfer_failed",
-          message: "Source host did not return a transfer jobId",
-          blockedByRunningAgents: [],
-        };
-      }
-
-      const jobStatus = await pollJobUntilDone({
-        entry: sourceEntry,
-        jobId: startRes.jobId,
-        pollIntervalMs,
-        maxPollAttempts,
-        signal: input.signal,
-        onTick: (st) => {
-          if (st.manifest?.sourceDigest) {
-            latestManifest = { sourceDigest: st.manifest.sourceDigest };
-          }
+      if (!fallbackToAppRelay) {
+        const activeTransferId = transferId;
+        if (!startRes.jobId) {
           emitProgress({
             channel: "daemon_direct",
-            phase: "importing",
+            phase: "failed",
             transferId: activeTransferId,
-            progress: st.progress ?? 0.5,
-            serverPhase: st.phase,
+            progress: null,
           });
-        },
-      });
+          return {
+            ok: false,
+            channel: "daemon_direct",
+            transferId: activeTransferId,
+            errorCode: "transfer_failed",
+            message: "Source host did not return a transfer jobId",
+            blockedByRunningAgents: [],
+          };
+        }
 
-      if (!jobStatus.ok || jobStatus.status !== "succeeded" || !jobStatus.transferResult) {
-        emitProgress({
-          channel: "daemon_direct",
-          phase: "failed",
-          transferId: activeTransferId,
-          progress: null,
+        const jobStatus = await pollJobUntilDone({
+          entry: sourceEntry,
+          jobId: startRes.jobId,
+          pollIntervalMs,
+          maxPollAttempts,
+          signal: input.signal,
+          onTick: (st) => {
+            if (st.manifest?.sourceDigest) {
+              latestManifest = { sourceDigest: st.manifest.sourceDigest };
+            }
+            if (
+              st.status === "failed" &&
+              isDaemonDirectUnavailableFailure(st.errorCode, st.message)
+            ) {
+              return;
+            }
+            emitProgress({
+              channel: "daemon_direct",
+              phase: "importing",
+              transferId: activeTransferId,
+              progress: st.progress ?? 0.5,
+              serverPhase: st.phase,
+            });
+          },
         });
-        return {
-          ok: false,
-          channel: "daemon_direct",
-          transferId: activeTransferId,
-          errorCode: jobStatus.errorCode ?? "transfer_failed",
-          message: jobStatus.message ?? "Cross-host transfer failed",
-          blockedByRunningAgents: [],
-        };
+
+        if (!jobStatus.ok || jobStatus.status !== "succeeded" || !jobStatus.transferResult) {
+          if (isDaemonDirectUnavailableFailure(jobStatus.errorCode, jobStatus.message)) {
+            channel = "app_relay";
+            fallbackToAppRelay = true;
+          } else {
+            emitProgress({
+              channel: "daemon_direct",
+              phase: "failed",
+              transferId: activeTransferId,
+              progress: null,
+            });
+            return {
+              ok: false,
+              channel: "daemon_direct",
+              transferId: activeTransferId,
+              errorCode: jobStatus.errorCode ?? "transfer_failed",
+              message: jobStatus.message ?? "Cross-host transfer failed",
+              blockedByRunningAgents: [],
+            };
+          }
+        }
+
+        if (!fallbackToAppRelay && jobStatus.transferResult) {
+          const tr = jobStatus.transferResult;
+          await finalizeOptimisticAndRefresh({
+            lineageId: tr.lineageId,
+            migratedTo: tr.migratedTo ?? null,
+            sourceArchived: tr.sourceArchived,
+          });
+
+          emitProgress({
+            channel: "daemon_direct",
+            phase: "succeeded",
+            transferId: tr.transferId,
+            progress: 1,
+          });
+
+          const launchedAgentIds =
+            jobStatus.importResult?.launchedAgentIds ?? tr.launchedAgentIds ?? undefined;
+          const reusedAgentIds =
+            jobStatus.importResult?.reusedAgentIds ?? tr.reusedAgentIds ?? undefined;
+          const launchedAgentProvider =
+            jobStatus.importResult?.launchedAgentProvider ?? tr.launchedAgentProvider ?? undefined;
+          const launchAgentWarning =
+            jobStatus.importResult?.launchAgentWarning ?? tr.launchAgentWarning ?? undefined;
+
+          return {
+            ok: true,
+            channel: "daemon_direct",
+            transferId: tr.transferId,
+            lineageId: tr.lineageId,
+            targetHostId: tr.targetHostId,
+            targetHostLabel: tr.targetHostLabel,
+            targetWorkspaceId: tr.targetWorkspaceId,
+            targetBranch: tr.targetBranch,
+            targetCommitSha: tr.targetCommitSha,
+            branchResolution: tr.branchResolution,
+            sourceCommitted: tr.sourceCommitted,
+            sourceArchived: tr.sourceArchived,
+            migratedTo: tr.migratedTo ?? null,
+            launchedAgentId:
+              jobStatus.importResult?.launchedAgentId ??
+              launchedAgentIds?.[0] ??
+              reusedAgentIds?.[0] ??
+              null,
+            ...(launchedAgentIds ? { launchedAgentIds } : {}),
+            ...(reusedAgentIds ? { reusedAgentIds } : {}),
+            ...(launchedAgentProvider !== undefined ? { launchedAgentProvider } : {}),
+            ...(launchAgentWarning !== undefined ? { launchAgentWarning } : {}),
+            reconciledAfterDisconnect: false,
+          };
+        }
       }
-
-      const tr = jobStatus.transferResult;
-      await finalizeOptimisticAndRefresh({
-        lineageId: tr.lineageId,
-        migratedTo: tr.migratedTo ?? null,
-        sourceArchived: tr.sourceArchived,
-      });
-
-      emitProgress({
-        channel: "daemon_direct",
-        phase: "succeeded",
-        transferId: tr.transferId,
-        progress: 1,
-      });
-
-      const launchedAgentIds =
-        jobStatus.importResult?.launchedAgentIds ?? tr.launchedAgentIds ?? undefined;
-      const reusedAgentIds =
-        jobStatus.importResult?.reusedAgentIds ?? tr.reusedAgentIds ?? undefined;
-      const launchedAgentProvider =
-        jobStatus.importResult?.launchedAgentProvider ?? tr.launchedAgentProvider ?? undefined;
-      const launchAgentWarning =
-        jobStatus.importResult?.launchAgentWarning ?? tr.launchAgentWarning ?? undefined;
-
-      return {
-        ok: true,
-        channel: "daemon_direct",
-        transferId: tr.transferId,
-        lineageId: tr.lineageId,
-        targetHostId: tr.targetHostId,
-        targetHostLabel: tr.targetHostLabel,
-        targetWorkspaceId: tr.targetWorkspaceId,
-        targetBranch: tr.targetBranch,
-        targetCommitSha: tr.targetCommitSha,
-        branchResolution: tr.branchResolution,
-        sourceCommitted: tr.sourceCommitted,
-        sourceArchived: tr.sourceArchived,
-        migratedTo: tr.migratedTo ?? null,
-        launchedAgentId:
-          jobStatus.importResult?.launchedAgentId ??
-          launchedAgentIds?.[0] ??
-          reusedAgentIds?.[0] ??
-          null,
-        ...(launchedAgentIds ? { launchedAgentIds } : {}),
-        ...(reusedAgentIds ? { reusedAgentIds } : {}),
-        ...(launchedAgentProvider !== undefined ? { launchedAgentProvider } : {}),
-        ...(launchAgentWarning !== undefined ? { launchAgentWarning } : {}),
-        reconciledAfterDisconnect: false,
-      };
     } catch (error) {
       if (!isUnknownOutcomeOrDisconnectError(error)) {
-        emitProgress({ channel: "daemon_direct", phase: "failed", transferId, progress: null });
-        return {
-          ok: false,
-          channel: "daemon_direct",
-          transferId,
-          errorCode: isHandoffRpcUnsupportedError(error)
-            ? "unsupported_remote_plugin"
-            : "transfer_failed",
-          message: error instanceof Error ? error.message : String(error),
-          blockedByRunningAgents: [],
-        };
+        let errorCode: CrossHostErrorCode = "transfer_failed";
+        if (
+          error &&
+          typeof error === "object" &&
+          (error as { errorCode?: unknown }).errorCode === "unsupported_remote_plugin"
+        ) {
+          errorCode = "unsupported_remote_plugin";
+        } else if (isHandoffRpcUnsupportedError(error)) {
+          errorCode = "unsupported_remote_plugin";
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        if (isDaemonDirectUnavailableFailure(errorCode, message)) {
+          channel = "app_relay";
+          fallbackToAppRelay = true;
+        } else {
+          emitProgress({ channel: "daemon_direct", phase: "failed", transferId, progress: null });
+          return {
+            ok: false,
+            channel: "daemon_direct",
+            transferId,
+            errorCode,
+            message,
+            blockedByRunningAgents: [],
+          };
+        }
       }
 
-      // Unknown outcome / DAEMON_CONNECTION_LOST -> reconcile directly against target host
-      emitProgress({
-        channel: "daemon_direct",
-        phase: "reconciling",
-        transferId,
-        progress: 0.85,
-      });
-
-      const reconciled = await reconcileTargetImportStatus({
-        targetEntry,
-        transferId,
-        pollIntervalMs,
-        maxPollAttempts,
-        signal: input.signal,
-      });
-
-      if (reconciled.state !== "succeeded" || !reconciled.importResult) {
-        emitProgress({ channel: "daemon_direct", phase: "failed", transferId, progress: null });
-        return {
-          ok: false,
+      if (!fallbackToAppRelay) {
+        // Unknown outcome / DAEMON_CONNECTION_LOST -> reconcile directly against target host
+        emitProgress({
           channel: "daemon_direct",
+          phase: "reconciling",
           transferId,
-          errorCode: reconciled.errorCode ?? "transfer_failed",
-          message:
-            reconciled.message ?? "Connection lost and target host did not complete transfer",
-          blockedByRunningAgents: [],
-        };
-      }
+          progress: 0.85,
+        });
 
-      return commitSourceAfterImport({
-        importResult: reconciled.importResult,
-        expectedSourceDigest: latestManifest?.sourceDigest ?? sourceProbe.sourceDigest,
-        reconciledAfterDisconnect: true,
-      });
+        const reconciled = await reconcileTargetImportStatus({
+          targetEntry,
+          transferId,
+          pollIntervalMs,
+          maxPollAttempts,
+          signal: input.signal,
+        });
+
+        if (reconciled.state !== "succeeded" || !reconciled.importResult) {
+          emitProgress({ channel: "daemon_direct", phase: "failed", transferId, progress: null });
+          return {
+            ok: false,
+            channel: "daemon_direct",
+            transferId,
+            errorCode: reconciled.errorCode ?? "transfer_failed",
+            message:
+              reconciled.message ?? "Connection lost and target host did not complete transfer",
+            blockedByRunningAgents: [],
+          };
+        }
+
+        return commitSourceAfterImport({
+          importResult: reconciled.importResult,
+          expectedSourceDigest: latestManifest?.sourceDigest ?? sourceProbe.sourceDigest,
+          reconciledAfterDisconnect: true,
+        });
+      }
     }
   }
 

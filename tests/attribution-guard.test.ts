@@ -456,7 +456,7 @@ describe("AttributionGuard & command classifier", () => {
     const inheritedAgentReq = await guard.handleAgentCreateBefore({ request: agentCreateReq }, ctx);
     expect(inheritedAgentReq?.metadata?.[TEAM_COLLAB_OWNER_META_KEY]).toEqual(aliceOwner);
 
-    // Unattended workflow agent in unclaimed directory -> system-bot
+    // Unattended workflow agent in unclaimed directory -> system-bot (modified Paseo optional labels)
     const unattendedAgentReq = await guard.handleAgentCreateBefore(
       {
         request: {
@@ -467,7 +467,7 @@ describe("AttributionGuard & command classifier", () => {
             "paseo.workflow.unattended": "1",
           },
           metadata: {},
-        },
+        } as PluginHookRequests["agent.create.before"],
       },
       ctx,
     );
@@ -693,7 +693,7 @@ describe("AttributionGuard & command classifier", () => {
             "paseo.workflow.unattended": "1",
           },
           metadata: {},
-        },
+        } as PluginHookRequests["agent.create.before"],
       },
       ctx,
     );
@@ -1495,5 +1495,517 @@ describe("AttributionGuard & command classifier", () => {
     expect(agents.get("ag_mig")!.permissionResponses).toHaveLength(1);
     expect(agents.get("ag_mig")!.permissionResponses[0].response.behavior).toBe("deny");
     expect(agents.get("ag_mig")!.permissionResponses[0].response.message).toContain("Mac Studio B");
+  });
+
+  it("handles standard upstream agent.create.before without labels and writes owner back asynchronously in agent.open.before without blocking", async () => {
+    const guard = new AttributionGuard({
+      secretStore: store,
+      gitConfigurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+    });
+
+    const localWorkspaces = new Map<string, FakeWorkspaceState>([
+      [
+        "wks_unclaimed_std",
+        {
+          id: "wks_unclaimed_std",
+          cwd: worktreeDir,
+          metadata: {},
+        },
+      ],
+    ]);
+    const localAgents = new Map<string, FakeAgentState>([
+      [
+        "ag_std_wf",
+        {
+          id: "ag_std_wf",
+          workspaceId: "wks_unclaimed_std",
+          cwd: worktreeDir,
+          metadata: {},
+          permissionResponses: [],
+        },
+      ],
+    ]);
+
+    const setMetadataCalls: Array<{ agentId: string; patch: Record<string, unknown> }> = [];
+    const pendingReleases: Array<() => void> = [];
+    const baseCtx = createFakeHookContext(localWorkspaces, localAgents);
+    const wrappedPaseo = {
+      ...baseCtx.paseo,
+      agents: {
+        ...baseCtx.paseo.agents,
+        ref: (idOrObj: string | { id: string }) => {
+          const id = typeof idOrObj === "string" ? idOrObj : idOrObj.id;
+          const orig = baseCtx.paseo.agents.ref(id);
+          return {
+            ...orig,
+            setMetadata: (patch: Record<string, unknown>) => {
+              setMetadataCalls.push({ agentId: id, patch });
+              const ag = localAgents.get(id);
+              if (ag) {
+                for (const [k, v] of Object.entries(patch)) {
+                  if (v === null) delete ag.metadata[k];
+                  else ag.metadata[k] = v;
+                }
+              }
+              return new Promise<void>((resolve) => {
+                pendingReleases.push(resolve);
+              });
+            },
+          };
+        },
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const ctx: PluginHookContext = { signal: baseCtx.signal, paseo: wrappedPaseo };
+
+    // 1. Standard upstream agent.create.before payload without `labels` property
+    const stdCreateReq: PluginHookRequests["agent.create.before"] = {
+      config: { provider: "codex", cwd: path.join(tempRoot, "no-labels-wt") },
+      workspaceId: null,
+      metadata: {},
+    };
+    const stdCreateRes = await guard.handleAgentCreateBefore({ request: stdCreateReq }, ctx);
+    expect(stdCreateRes).toBeUndefined();
+
+    // 2. Standard agent.open.before carries request.labels (e.g. gitea-workflow) with empty request.metadata
+    const openReq: PluginSessionOpenRequest = {
+      agentId: "ag_std_wf",
+      workspaceId: "wks_unclaimed_std",
+      provider: "codex",
+      cwd: worktreeDir,
+      reason: "create",
+      purpose: "interactive",
+      title: "Automated run",
+      background: false,
+      labels: {
+        "paseo.workflow": "gitea-workflow",
+        "paseo.workflow.unattended": "1",
+      },
+      metadata: {},
+      tools: [],
+      env: { PATH: "/usr/bin:/bin" },
+      mcpServers: {},
+    };
+
+    // Must return immediately even while setMetadata promise is still pending (non-blocking / no deadlock)
+    const openRes = await guard.handleAgentOpenBefore({ request: openReq }, ctx);
+    expect(openRes?.env.TEAM_COLLAB_OWNER_ID).toBe(SYSTEM_BOT_MEMBER_ID);
+
+    // Flush microtasks so fire-and-forget writeback executes
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(setMetadataCalls).toHaveLength(1);
+    expect(setMetadataCalls[0]?.agentId).toBe("ag_std_wf");
+    expect(setMetadataCalls[0]?.patch[TEAM_COLLAB_OWNER_META_KEY]).toMatchObject({
+      id: SYSTEM_BOT_MEMBER_ID,
+      kind: "bot",
+    });
+    expect(localAgents.get("ag_std_wf")?.metadata[TEAM_COLLAB_OWNER_META_KEY]).toMatchObject({
+      id: SYSTEM_BOT_MEMBER_ID,
+      kind: "bot",
+    });
+
+    // Release pending setMetadata promise
+    while (pendingReleases.length > 0) {
+      pendingReleases.shift()?.();
+    }
+
+    // 3. Repeated open for the same agentId with empty metadata is deduplicated
+    await guard.handleAgentOpenBefore({ request: openReq }, ctx);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(setMetadataCalls).toHaveLength(1);
+
+    // 4. After forgetAgent(agentId), dedup set is cleared and subsequent open triggers writeback again
+    guard.forgetAgent("ag_std_wf");
+    await guard.handleAgentOpenBefore({ request: openReq }, ctx);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(setMetadataCalls).toHaveLength(2);
+    while (pendingReleases.length > 0) {
+      pendingReleases.shift()?.();
+    }
+
+    // 5. If request.metadata already contains valid owner metadata, no redundant setMetadata call
+    guard.forgetAgent("ag_std_wf");
+    await guard.handleAgentOpenBefore(
+      {
+        request: {
+          ...openReq,
+          metadata: {
+            [TEAM_COLLAB_OWNER_META_KEY]: {
+              id: SYSTEM_BOT_MEMBER_ID,
+              name: "System Bot",
+              email: "bot@team.local",
+              kind: "bot",
+              assignedAt: "2026-11-30T00:00:00.000Z",
+            },
+          },
+        },
+      },
+      ctx,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(setMetadataCalls).toHaveLength(2);
+  });
+
+  it("re-triggers owner writeback after unclaim/reassignment and invalidates stale queued microtasks and rejections by token", async () => {
+    store.upsertMember({ id: "bob", name: "Bob Li", email: "bob@corp.local", enabled: true }, {});
+    const guard = new AttributionGuard({
+      secretStore: store,
+      gitConfigurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+    });
+
+    const aliceOwner: WorkspaceOwnerMetadata = {
+      id: "alice",
+      name: "Alice Chen",
+      email: "alice@corp.local",
+      kind: "member",
+      assignedAt: "2026-11-30T00:00:00.000Z",
+    };
+
+    // --- Part 1: Re-trigger writeback after unclaim -> re-assign, and after direct owner switch ---
+    const ws1 = new Map<string, FakeWorkspaceState>([
+      [
+        "wks_rebind",
+        {
+          id: "wks_rebind",
+          cwd: worktreeDir,
+          metadata: { [TEAM_COLLAB_OWNER_META_KEY]: aliceOwner },
+        },
+      ],
+    ]);
+    const ag1 = new Map<string, FakeAgentState>([
+      [
+        "ag_rebind",
+        {
+          id: "ag_rebind",
+          workspaceId: "wks_rebind",
+          cwd: worktreeDir,
+          metadata: {},
+          permissionResponses: [],
+        },
+      ],
+    ]);
+
+    const writeLog1: Array<{ agentId: string; ownerId: string | null }> = [];
+    let failNextPropagateSetMetadata = false;
+    const baseCtx1 = createFakeHookContext(ws1, ag1);
+    const ctx1: PluginHookContext = {
+      signal: baseCtx1.signal,
+      paseo: {
+        ...baseCtx1.paseo,
+        agents: {
+          ...baseCtx1.paseo.agents,
+          ref: (idOrObj: string | { id: string }) => {
+            const id = typeof idOrObj === "string" ? idOrObj : idOrObj.id;
+            const orig = baseCtx1.paseo.agents.ref(id);
+            return {
+              ...orig,
+              setMetadata: async (patch: Record<string, unknown>) => {
+                if (failNextPropagateSetMetadata) {
+                  failNextPropagateSetMetadata = false;
+                  throw new Error("Transient setMetadata error during propagation");
+                }
+                const next = patch[TEAM_COLLAB_OWNER_META_KEY] as WorkspaceOwnerMetadata | null;
+                writeLog1.push({ agentId: id, ownerId: next ? next.id : null });
+                await orig.setMetadata(patch as Parameters<typeof orig.setMetadata>[0]);
+              },
+            };
+          },
+        },
+      } as unknown as PluginHookContext["paseo"],
+    };
+
+    const rebindOpenReq: PluginSessionOpenRequest = {
+      agentId: "ag_rebind",
+      workspaceId: "wks_rebind",
+      provider: "codex",
+      cwd: worktreeDir,
+      reason: "create",
+      purpose: "interactive",
+      title: "Rebind test",
+      background: false,
+      labels: {},
+      metadata: {},
+      tools: [],
+      env: { PATH: "/usr/bin:/bin" },
+      mcpServers: {},
+    };
+
+    // First open writes back alice
+    await guard.handleAgentOpenBefore({ request: rebindOpenReq }, ctx1);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(writeLog1).toEqual([{ agentId: "ag_rebind", ownerId: "alice" }]);
+
+    // Unclaim workspace (null) -> invalidates alice writeback state
+    await guard.assignWorkspaceOwner({ workspaceId: "wks_rebind", memberId: null }, ctx1.paseo);
+    expect(writeLog1).toEqual([
+      { agentId: "ag_rebind", ownerId: "alice" },
+      { agentId: "ag_rebind", ownerId: null },
+    ]);
+
+    // Re-assign workspace to alice, but propagateOwnerToWorkspaceAgents fails setMetadata -> must allow open hook retry
+    failNextPropagateSetMetadata = true;
+    await guard.assignWorkspaceOwner({ workspaceId: "wks_rebind", memberId: "alice" }, ctx1.paseo);
+    await guard.handleAgentOpenBefore({ request: rebindOpenReq }, ctx1);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(writeLog1).toEqual([
+      { agentId: "ag_rebind", ownerId: "alice" },
+      { agentId: "ag_rebind", ownerId: null },
+      { agentId: "ag_rebind", ownerId: "alice" },
+    ]);
+
+    // Direct switch to bob (simulate workspace updated without agent metadata written) -> signature changes member:alice -> member:bob
+    failNextPropagateSetMetadata = true;
+    await guard.assignWorkspaceOwner({ workspaceId: "wks_rebind", memberId: "bob" }, ctx1.paseo);
+    await guard.handleAgentOpenBefore({ request: rebindOpenReq }, ctx1);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(writeLog1).toEqual([
+      { agentId: "ag_rebind", ownerId: "alice" },
+      { agentId: "ag_rebind", ownerId: null },
+      { agentId: "ag_rebind", ownerId: "alice" },
+      { agentId: "ag_rebind", ownerId: "bob" },
+    ]);
+
+    // --- Part 2: Queued alice microtask invalidated by assignWorkspaceOwner(null / bob) before microtask executes ---
+    for (const targetMemberId of [null, "bob"] as const) {
+      const wsId = targetMemberId === null ? "wks_race_null" : "wks_race_bob";
+      const agId = targetMemberId === null ? "ag_race_null" : "ag_race_bob";
+      const wsRace = new Map<string, FakeWorkspaceState>([
+        [
+          wsId,
+          {
+            id: wsId,
+            cwd: worktreeDir,
+            metadata: { [TEAM_COLLAB_OWNER_META_KEY]: aliceOwner },
+          },
+        ],
+      ]);
+      const agRace = new Map<string, FakeAgentState>([
+        [
+          agId,
+          {
+            id: agId,
+            workspaceId: wsId,
+            cwd: worktreeDir,
+            metadata: {},
+            permissionResponses: [],
+          },
+        ],
+      ]);
+
+      const raceWrites: Array<string | null> = [];
+      let releaseOpenRefresh: (() => void) | null = null;
+      let releaseAssignAgentsList: (() => void) | null = null;
+      let pauseNextRefresh = true;
+      let pauseNextAgentsList = true;
+
+      const baseRaceCtx = createFakeHookContext(wsRace, agRace);
+      const raceCtx: PluginHookContext = {
+        signal: baseRaceCtx.signal,
+        paseo: {
+          ...baseRaceCtx.paseo,
+          workspaces: {
+            ...baseRaceCtx.paseo.workspaces,
+            ref: (idOrObj: string | { id: string }) => {
+              const id = typeof idOrObj === "string" ? idOrObj : idOrObj.id;
+              const orig = baseRaceCtx.paseo.workspaces.ref(id);
+              return {
+                ...orig,
+                refresh: async () => {
+                  if (pauseNextRefresh) {
+                    pauseNextRefresh = false;
+                    const snapBeforeAssign = await orig.refresh();
+                    await new Promise<void>((resolve) => {
+                      releaseOpenRefresh = resolve;
+                    });
+                    return snapBeforeAssign;
+                  }
+                  return orig.refresh();
+                },
+              };
+            },
+          },
+          agents: {
+            ...baseRaceCtx.paseo.agents,
+            list: async () => {
+              const res = await baseRaceCtx.paseo.agents.list();
+              if (pauseNextAgentsList) {
+                pauseNextAgentsList = false;
+                await new Promise<void>((resolve) => {
+                  releaseAssignAgentsList = resolve;
+                });
+              }
+              return res;
+            },
+            ref: (idOrObj: string | { id: string }) => {
+              const id = typeof idOrObj === "string" ? idOrObj : idOrObj.id;
+              const orig = baseRaceCtx.paseo.agents.ref(id);
+              return {
+                ...orig,
+                setMetadata: async (patch: Record<string, unknown>) => {
+                  const next = patch[TEAM_COLLAB_OWNER_META_KEY] as WorkspaceOwnerMetadata | null;
+                  raceWrites.push(next ? next.id : null);
+                  await orig.setMetadata(patch as Parameters<typeof orig.setMetadata>[0]);
+                },
+              };
+            },
+          },
+        } as unknown as PluginHookContext["paseo"],
+      };
+
+      const openPromise = guard.handleAgentOpenBefore(
+        {
+          request: {
+            ...rebindOpenReq,
+            agentId: agId,
+            workspaceId: wsId,
+          },
+        },
+        raceCtx,
+      );
+      // Wait until openPromise is paused inside workspaces.ref().refresh() with alice snapshot
+      while (!releaseOpenRefresh) {
+        await Promise.resolve();
+      }
+
+      const assignPromise = guard.assignWorkspaceOwner(
+        { workspaceId: wsId, memberId: targetMemberId },
+        raceCtx.paseo,
+      );
+      // Wait until assignPromise is paused inside agents.list() (right before propagateOwnerToWorkspaceAgents updates token)
+      while (!releaseAssignAgentsList) {
+        await new Promise((r) => setTimeout(r, 0));
+      }
+
+      // Release open refresh first, then assign agents.list in the SAME turn:
+      // tick 1: open finishes resolveAgentEffectiveOwner and queues alice microtask (token T1)
+      // tick 2: assign runs propagateOwnerToWorkspaceAgents and deletes/replaces token (T2) BEFORE T1 runs
+      // tick 3: T1 runs and sees invalidated token -> MUST NOT write alice
+      const resolveOpen = releaseOpenRefresh as () => void;
+      const resolveAssign = releaseAssignAgentsList as () => void;
+      resolveOpen();
+      resolveAssign();
+
+      await Promise.all([openPromise, assignPromise]);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(raceWrites).not.toContain("alice");
+      expect(raceWrites).toEqual([targetMemberId]);
+      if (targetMemberId === null) {
+        expect(agRace.get(agId)?.metadata[TEAM_COLLAB_OWNER_META_KEY]).toBeUndefined();
+      } else {
+        expect(agRace.get(agId)?.metadata[TEAM_COLLAB_OWNER_META_KEY]).toMatchObject({
+          id: "bob",
+          kind: "member",
+        });
+      }
+    }
+
+    // --- Part 3: Rejected stale in-flight alice writeback MUST NOT delete newer bob token ---
+    const wsRej = new Map<string, FakeWorkspaceState>([
+      [
+        "wks_reject_race",
+        {
+          id: "wks_reject_race",
+          cwd: worktreeDir,
+          metadata: { [TEAM_COLLAB_OWNER_META_KEY]: aliceOwner },
+        },
+      ],
+    ]);
+    const agRej = new Map<string, FakeAgentState>([
+      [
+        "ag_reject_race",
+        {
+          id: "ag_reject_race",
+          workspaceId: "wks_reject_race",
+          cwd: worktreeDir,
+          metadata: {},
+          permissionResponses: [],
+        },
+      ],
+    ]);
+
+    const rejectWrites: Array<string | null> = [];
+    const pendingAliceRejects: Array<(err: Error) => void> = [];
+    const baseRejCtx = createFakeHookContext(wsRej, agRej);
+    const rejCtx: PluginHookContext = {
+      signal: baseRejCtx.signal,
+      paseo: {
+        ...baseRejCtx.paseo,
+        agents: {
+          ...baseRejCtx.paseo.agents,
+          ref: (idOrObj: string | { id: string }) => {
+            const id = typeof idOrObj === "string" ? idOrObj : idOrObj.id;
+            const orig = baseRejCtx.paseo.agents.ref(id);
+            return {
+              ...orig,
+              setMetadata: (patch: Record<string, unknown>) => {
+                const next = patch[TEAM_COLLAB_OWNER_META_KEY] as WorkspaceOwnerMetadata | null;
+                rejectWrites.push(next ? next.id : null);
+                if (next?.id === "alice") {
+                  return new Promise<void>((_resolve, reject) => {
+                    pendingAliceRejects.push(reject);
+                  });
+                }
+                return orig.setMetadata(patch as Parameters<typeof orig.setMetadata>[0]);
+              },
+            };
+          },
+        },
+      } as unknown as PluginHookContext["paseo"],
+    };
+
+    await guard.handleAgentOpenBefore(
+      {
+        request: {
+          ...rebindOpenReq,
+          agentId: "ag_reject_race",
+          workspaceId: "wks_reject_race",
+        },
+      },
+      rejCtx,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(pendingAliceRejects).toHaveLength(1);
+    expect(rejectWrites).toEqual(["alice"]);
+
+    // Switch workspace owner to bob -> assigns newer token T2 and writes bob
+    await guard.assignWorkspaceOwner(
+      { workspaceId: "wks_reject_race", memberId: "bob" },
+      rejCtx.paseo,
+    );
+    expect(rejectWrites).toEqual(["alice", "bob"]);
+
+    // Now stale alice writeback rejects -> must NOT delete bob's token T2
+    pendingAliceRejects.shift()?.(new Error("Stale alice writeback failed"));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Subsequent open with empty request.metadata must still see bob's valid token and NOT trigger duplicate writeback
+    await guard.handleAgentOpenBefore(
+      {
+        request: {
+          ...rebindOpenReq,
+          agentId: "ag_reject_race",
+          workspaceId: "wks_reject_race",
+          metadata: {},
+        },
+      },
+      rejCtx,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(rejectWrites).toEqual(["alice", "bob"]);
   });
 });

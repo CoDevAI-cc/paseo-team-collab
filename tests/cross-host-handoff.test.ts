@@ -3125,4 +3125,313 @@ describe("CrossHostHandoffCoordinator", () => {
     srcLedger.close();
     tgtLedger.close();
   });
+
+  it("reports supportsDaemonDirect in probe based on hosts.client + plugins.invoke and fails direct transfer gracefully when remote client lacks plugins.invoke", async () => {
+    const bareOrigin = path.join(tempRoot, "origin-direct-guard.git");
+    fs.mkdirSync(bareOrigin, { recursive: true });
+    git(bareOrigin, ["init", "--bare", "-b", "main"]);
+
+    const repoSrc = path.join(tempRoot, "repo-direct-guard");
+    git(tempRoot, ["clone", bareOrigin, "repo-direct-guard"]);
+    fs.writeFileSync(path.join(repoSrc, "README.md"), "direct guard\n");
+    git(repoSrc, ["add", "README.md"]);
+    git(repoSrc, ["commit", "-m", "init"]);
+    git(repoSrc, ["push", "-u", "origin", "main"]);
+
+    const secretStore = new SecretStore({ dataDir });
+    const gitConfigurator = new GitConfigurator({ secretStore });
+    const policies: TeamCollabPolicies = { ...DEFAULT_TEAM_COLLAB_SETTINGS };
+    const ledger = new UsageLedger({ dataDir });
+    const attributionGuard = new AttributionGuard({
+      secretStore,
+      gitConfigurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+    });
+    const triageMonitor = new TriageMonitor({
+      usageLedger: ledger,
+      cacheWarmth: new CacheWarmthInspector(),
+      getPolicies: () => policies,
+    });
+
+    const coord = new CrossHostHandoffCoordinator({
+      secretStore,
+      usageLedger: ledger,
+      attributionGuard,
+      triageMonitor,
+      getPolicies: () => policies,
+      getRosterMembers: () => [],
+      resolveHostIdentity: async () => ({
+        hostId: "host_a",
+        hostLabel: "Host A",
+        connectedHostIds: ["host_b"],
+      }),
+      jobPollIntervalMs: 5,
+    });
+
+    const disposeCount = vi.fn(async () => {});
+    const standardRemoteClient = {
+      dispose: disposeCount,
+      // Standard upstream Paseo host client does not expose `plugins.invoke`
+    };
+    const makeWsPaseo = (extra: Record<string, unknown>) =>
+      ({
+        workspaces: {
+          list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+          ref: () => ({
+            id: "ws_guard",
+            current: () => ({
+              id: "ws_guard",
+              projectKind: "git",
+              workspaceKind: "worktree",
+              workspaceDirectory: repoSrc,
+              projectRootPath: repoSrc,
+              metadata: {},
+            }),
+            refresh: async () => ({
+              id: "ws_guard",
+              projectKind: "git",
+              workspaceKind: "worktree",
+              workspaceDirectory: repoSrc,
+              projectRootPath: repoSrc,
+              metadata: {},
+            }),
+          }),
+        },
+        agents: { list: async () => ({ entries: [] }) },
+        ...extra,
+      }) as unknown as Parameters<CrossHostHandoffCoordinator["probe"]>[1];
+
+    // 1. Standard Paseo (hosts.client exists, no plugins.invoke) -> supportsDaemonDirect: false
+    const standardPaseo = makeWsPaseo({
+      hosts: {
+        client: async () => standardRemoteClient,
+      },
+    });
+    const standardProbe = await coord.probe({}, standardPaseo);
+    expect(standardProbe.supportsDaemonDirect).toBe(false);
+
+    // 2. Modified Paseo (hosts.client + plugins.invoke both functions) -> supportsDaemonDirect: true
+    const modifiedPaseo = makeWsPaseo({
+      hosts: {
+        client: async () => standardRemoteClient,
+      },
+      plugins: {
+        invoke: async () => ({}),
+      },
+    });
+    const modifiedProbe = await coord.probe({}, modifiedPaseo);
+    expect(modifiedProbe.supportsDaemonDirect).toBe(true);
+
+    // 3. Direct transfer job against standard remoteClient fails gracefully (no TypeError)
+    const startRes = await coord.startTransfer(
+      {
+        workspaceId: "ws_guard",
+        transferId: "xfr_std_1",
+        targetHostId: "host_b",
+        targetHostLabel: "Host B",
+        targetMode: "existing_project",
+        targetProjectId: "proj_b",
+        targetKind: "team",
+        targetTeamId: "qa",
+        archiveSource: false,
+        interruptRunning: false,
+      },
+      standardPaseo as unknown as Parameters<CrossHostHandoffCoordinator["startTransfer"]>[1],
+    );
+    expect(startRes.ok).toBe(true);
+
+    let job = await coord.getJobStatus({ jobId: startRes.jobId! });
+    for (let i = 0; i < 60 && (job.status === "queued" || job.status === "running"); i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+      job = await coord.getJobStatus({ jobId: startRes.jobId! });
+    }
+    expect(job.status).toBe("failed");
+    expect(job.errorCode).toBe("unsupported_remote_plugin");
+    expect(job.message).toBe(
+      "Target host client does not expose plugins.invoke; daemon-direct transfer is unavailable on this Paseo host.",
+    );
+    expect(disposeCount).toHaveBeenCalledTimes(1);
+
+    // 4. Reconciled client path also guards missing plugins.invoke gracefully
+    let clientCall = 0;
+    const reconcileDispose = vi.fn(async () => {});
+    const reconcilePaseo = makeWsPaseo({
+      hosts: {
+        client: async () => {
+          clientCall += 1;
+          if (clientCall === 1) {
+            return {
+              dispose: reconcileDispose,
+              plugins: {
+                invoke: async (_pluginId: string, method: string) => {
+                  if (method === "team_collab.handoff.cross_host_probe.request") {
+                    return {
+                      ok: true,
+                      supported: true,
+                      chunkSizeBytes: CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
+                      supportsBinaryPayloads: true,
+                    };
+                  }
+                  if (method === "team_collab.handoff.cross_host_preflight.request") {
+                    return {
+                      ok: true,
+                      targetKnownBranchShas: [],
+                      targetHeadSha: null,
+                      matchedProjects: [],
+                      recommendedProjectId: "proj_b",
+                    };
+                  }
+                  if (method === "team_collab.handoff.cross_host_import_start.request") {
+                    throw Object.assign(new Error("DAEMON_CONNECTION_LOST"), {
+                      code: "DAEMON_CONNECTION_LOST",
+                      outcome: "unknown",
+                    });
+                  }
+                  return { ok: true };
+                },
+              },
+            };
+          }
+          // Reconciled client lacks plugins.invoke
+          return { dispose: reconcileDispose };
+        },
+      },
+    });
+
+    const startReconcile = await coord.startTransfer(
+      {
+        workspaceId: "ws_guard",
+        transferId: "xfr_std_reconcile",
+        targetHostId: "host_b",
+        targetHostLabel: "Host B",
+        targetMode: "existing_project",
+        targetProjectId: "proj_b",
+        targetKind: "team",
+        targetTeamId: "qa",
+        archiveSource: false,
+        interruptRunning: false,
+      },
+      reconcilePaseo as unknown as Parameters<CrossHostHandoffCoordinator["startTransfer"]>[1],
+    );
+    expect(startReconcile.ok).toBe(true);
+    let recJob = await coord.getJobStatus({ jobId: startReconcile.jobId! });
+    for (let i = 0; i < 60 && (recJob.status === "queued" || recJob.status === "running"); i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+      recJob = await coord.getJobStatus({ jobId: startReconcile.jobId! });
+    }
+    expect(recJob.status).toBe("failed");
+    expect(recJob.errorCode).toBe("unsupported_remote_plugin");
+    expect(recJob.message).toBe(
+      "Target host client does not expose plugins.invoke; daemon-direct transfer is unavailable on this Paseo host.",
+    );
+    expect(reconcileDispose).toHaveBeenCalledTimes(2);
+
+    // 5. Outer catch preserves valid CrossHostErrorCode from thrown errors and falls back to transfer_failed for invalid codes
+    const structuredErrorPaseo = makeWsPaseo({
+      hosts: {
+        client: async () => ({
+          dispose: async () => {},
+          plugins: {
+            invoke: async (_pluginId: string, method: string) => {
+              if (method === "team_collab.handoff.cross_host_probe.request") {
+                return {
+                  ok: true,
+                  supported: true,
+                  chunkSizeBytes: CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
+                  supportsBinaryPayloads: true,
+                };
+              }
+              if (method === "team_collab.handoff.cross_host_preflight.request") {
+                throw Object.assign(new Error("Remote archive ceiling exceeded"), {
+                  errorCode: "archive_size_exceeded",
+                });
+              }
+              return { ok: true };
+            },
+          },
+        }),
+      },
+    });
+    const startStructuredErr = await coord.startTransfer(
+      {
+        workspaceId: "ws_guard",
+        transferId: "xfr_err_code_valid",
+        targetHostId: "host_b",
+        targetHostLabel: "Host B",
+        targetMode: "existing_project",
+        targetProjectId: "proj_b",
+        targetKind: "team",
+        targetTeamId: "qa",
+        archiveSource: false,
+        interruptRunning: false,
+      },
+      structuredErrorPaseo as unknown as Parameters<
+        CrossHostHandoffCoordinator["startTransfer"]
+      >[1],
+    );
+    expect(startStructuredErr.ok).toBe(true);
+    let errJob = await coord.getJobStatus({ jobId: startStructuredErr.jobId! });
+    for (let i = 0; i < 60 && (errJob.status === "queued" || errJob.status === "running"); i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+      errJob = await coord.getJobStatus({ jobId: startStructuredErr.jobId! });
+    }
+    expect(errJob.status).toBe("failed");
+    expect(errJob.errorCode).toBe("archive_size_exceeded");
+    expect(errJob.message).toBe("Remote archive ceiling exceeded");
+
+    const invalidErrorCodePaseo = makeWsPaseo({
+      hosts: {
+        client: async () => ({
+          dispose: async () => {},
+          plugins: {
+            invoke: async (_pluginId: string, method: string) => {
+              if (method === "team_collab.handoff.cross_host_probe.request") {
+                return {
+                  ok: true,
+                  supported: true,
+                  chunkSizeBytes: CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
+                  supportsBinaryPayloads: true,
+                };
+              }
+              throw Object.assign(new Error("Unknown remote failure"), {
+                errorCode: "not_a_real_error_code",
+              });
+            },
+          },
+        }),
+      },
+    });
+    const startInvalidErr = await coord.startTransfer(
+      {
+        workspaceId: "ws_guard",
+        transferId: "xfr_err_code_invalid",
+        targetHostId: "host_b",
+        targetHostLabel: "Host B",
+        targetMode: "existing_project",
+        targetProjectId: "proj_b",
+        targetKind: "team",
+        targetTeamId: "qa",
+        archiveSource: false,
+        interruptRunning: false,
+      },
+      invalidErrorCodePaseo as unknown as Parameters<
+        CrossHostHandoffCoordinator["startTransfer"]
+      >[1],
+    );
+    expect(startInvalidErr.ok).toBe(true);
+    let invErrJob = await coord.getJobStatus({ jobId: startInvalidErr.jobId! });
+    for (
+      let i = 0;
+      i < 60 && (invErrJob.status === "queued" || invErrJob.status === "running");
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+      invErrJob = await coord.getJobStatus({ jobId: startInvalidErr.jobId! });
+    }
+    expect(invErrJob.status).toBe("failed");
+    expect(invErrJob.errorCode).toBe("transfer_failed");
+
+    ledger.close();
+  });
 });

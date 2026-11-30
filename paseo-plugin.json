@@ -3,6 +3,6 @@
   "name": "Team Collab",
   "description": "Multi-developer Git worktree identity isolation, secret credential routing, and per-member usage ledger",
   "requirements": {
-    "paseo": ">=0.16.0"
+    "paseo": ">=0.17.3"
   }
 }

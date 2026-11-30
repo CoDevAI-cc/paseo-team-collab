@@ -1903,6 +1903,7 @@ export const teamCollabHandoffCrossHostProbeRpc = defineRpc({
       .default(CROSS_HOST_LOCAL_REPO_MAX_ARCHIVE_BYTES),
     chunkSizeBytes: z.number().int().positive().default(CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES),
     supportsBinaryPayloads: z.boolean().default(true),
+    supportsDaemonDirect: z.boolean().optional(),
     connectedHostIds: z.array(z.string()).default([]),
     workspaceId: z.string().nullable().optional(),
     eligible: z.boolean().optional(),

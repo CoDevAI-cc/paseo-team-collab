@@ -127,11 +127,78 @@ function computeCutoffDateLocal(referenceMs: number, retentionDays: number): str
   return formatLocalDate(d);
 }
 
+function isFiniteNumber(val: unknown): val is number {
+  return typeof val === "number" && Number.isFinite(val);
+}
+
+export function hasUsageCounters(u: RawUsageSnapshot | null | undefined): boolean {
+  if (!u || typeof u !== "object") {
+    return false;
+  }
+  return (
+    isFiniteNumber(u.inputTokens) ||
+    isFiniteNumber(u.cachedInputTokens) ||
+    isFiniteNumber(u.outputTokens) ||
+    isFiniteNumber(u.totalCostUsd)
+  );
+}
+
+function extractFiniteUsageCounters(u: RawUsageSnapshot): RawUsageSnapshot {
+  const out: RawUsageSnapshot = {};
+  if (isFiniteNumber(u.inputTokens)) {
+    out.inputTokens = u.inputTokens;
+  }
+  if (isFiniteNumber(u.cachedInputTokens)) {
+    out.cachedInputTokens = u.cachedInputTokens;
+  }
+  if (isFiniteNumber(u.outputTokens)) {
+    out.outputTokens = u.outputTokens;
+  }
+  if (isFiniteNumber(u.totalCostUsd)) {
+    out.totalCostUsd = u.totalCostUsd;
+  }
+  return out;
+}
+
+function isPerTurnUsageReset(before: RawUsageSnapshot, after: RawUsageSnapshot): boolean {
+  const hasAfterInput = isFiniteNumber(after.inputTokens);
+  const hasAfterOutput = isFiniteNumber(after.outputTokens);
+  const hasAfterCost = isFiniteNumber(after.totalCostUsd);
+
+  const beforeInput = toNonNegInt(before.inputTokens);
+  const beforeOutput = toNonNegInt(before.outputTokens);
+  const beforeCost = roundUsd(toNonNegFloat(before.totalCostUsd));
+
+  const afterInput = hasAfterInput ? toNonNegInt(after.inputTokens) : 0;
+  const afterOutput = hasAfterOutput ? toNonNegInt(after.outputTokens) : 0;
+  const afterCost = hasAfterCost ? roundUsd(toNonNegFloat(after.totalCostUsd)) : 0;
+
+  return (
+    (hasAfterInput && afterInput < beforeInput) ||
+    (hasAfterOutput && afterOutput < beforeOutput) ||
+    (hasAfterCost && beforeCost > 0 && afterCost + 1e-9 < beforeCost)
+  );
+}
+
+function mergeCumulativeUsage(
+  previous: RawUsageSnapshot | undefined,
+  next: RawUsageSnapshot,
+): RawUsageSnapshot {
+  const nextCounters = extractFiniteUsageCounters(next);
+  if (!previous || !hasUsageCounters(previous) || isPerTurnUsageReset(previous, nextCounters)) {
+    return nextCounters;
+  }
+  return {
+    ...extractFiniteUsageCounters(previous),
+    ...nextCounters,
+  };
+}
+
 export function computeUsageDelta(
   before: RawUsageSnapshot | null | undefined,
   after: RawUsageSnapshot | null | undefined,
 ): ComputedUsageDelta {
-  if (!after) {
+  if (!after || !hasUsageCounters(after)) {
     return {
       inputTokens: 0,
       cachedInputTokens: 0,
@@ -140,12 +207,17 @@ export function computeUsageDelta(
     };
   }
 
-  const afterInput = toNonNegInt(after.inputTokens);
-  const afterCached = toNonNegInt(after.cachedInputTokens);
-  const afterOutput = toNonNegInt(after.outputTokens);
-  const afterCost = roundUsd(toNonNegFloat(after.totalCostUsd));
+  const hasAfterInput = isFiniteNumber(after.inputTokens);
+  const hasAfterCached = isFiniteNumber(after.cachedInputTokens);
+  const hasAfterOutput = isFiniteNumber(after.outputTokens);
+  const hasAfterCost = isFiniteNumber(after.totalCostUsd);
 
-  if (!before) {
+  const afterInput = hasAfterInput ? toNonNegInt(after.inputTokens) : 0;
+  const afterCached = hasAfterCached ? toNonNegInt(after.cachedInputTokens) : 0;
+  const afterOutput = hasAfterOutput ? toNonNegInt(after.outputTokens) : 0;
+  const afterCost = hasAfterCost ? roundUsd(toNonNegFloat(after.totalCostUsd)) : 0;
+
+  if (!before || !hasUsageCounters(before)) {
     return {
       inputTokens: afterInput,
       cachedInputTokens: afterCached,
@@ -159,13 +231,8 @@ export function computeUsageDelta(
   const beforeOutput = toNonNegInt(before.outputTokens);
   const beforeCost = roundUsd(toNonNegFloat(before.totalCostUsd));
 
-  // If any primary session counter drops below the prior snapshot, the provider reports per-turn counters
-  const isPerTurnReset =
-    afterInput < beforeInput ||
-    afterOutput < beforeOutput ||
-    (beforeCost > 0 && afterCost + 1e-9 < beforeCost);
-
-  if (isPerTurnReset) {
+  // Only compare counters explicitly provided in `after` so partial snapshots do not false-reset
+  if (isPerTurnUsageReset(before, after)) {
     return {
       inputTokens: afterInput,
       cachedInputTokens: afterCached,
@@ -175,10 +242,10 @@ export function computeUsageDelta(
   }
 
   return {
-    inputTokens: Math.max(0, afterInput - beforeInput),
-    cachedInputTokens: Math.max(0, afterCached - beforeCached),
-    outputTokens: Math.max(0, afterOutput - beforeOutput),
-    costUsd: roundUsd(Math.max(0, afterCost - beforeCost)),
+    inputTokens: hasAfterInput ? Math.max(0, afterInput - beforeInput) : 0,
+    cachedInputTokens: hasAfterCached ? Math.max(0, afterCached - beforeCached) : 0,
+    outputTokens: hasAfterOutput ? Math.max(0, afterOutput - beforeOutput) : 0,
+    costUsd: hasAfterCost ? roundUsd(Math.max(0, afterCost - beforeCost)) : 0,
   };
 }
 
@@ -1056,9 +1123,10 @@ export class UsageLedger {
     }
 
     const startedAtMs = input.startedAtMs ?? Date.now();
-    const baseline = input.baselineUsage
-      ? { ...input.baselineUsage }
-      : this.lastSeenUsageByAgent.get(input.agentId);
+    const lastSeen = this.lastSeenUsageByAgent.get(input.agentId);
+    const baseline = hasUsageCounters(input.baselineUsage)
+      ? mergeCumulativeUsage(lastSeen, input.baselineUsage!)
+      : lastSeen;
     const state: TurnStartState = {
       turnId: input.turnId ?? null,
       startedAtMs,
@@ -1107,11 +1175,16 @@ export class UsageLedger {
     const startMs = input.startedAtMs ?? startEntry?.startedAtMs ?? finishedMs;
     const durationMs = Math.max(0, Math.round(finishedMs - startMs));
 
-    const baselineUsage = startEntry?.baselineUsage ?? this.lastSeenUsageByAgent.get(input.agentId);
+    const prevLastSeen = this.lastSeenUsageByAgent.get(input.agentId);
+    const baselineUsage = startEntry?.baselineUsage ?? prevLastSeen;
     const delta = computeUsageDelta(baselineUsage, input.currentUsage);
 
-    if (input.currentUsage) {
-      this.lastSeenUsageByAgent.set(input.agentId, { ...input.currentUsage });
+    if (hasUsageCounters(input.currentUsage)) {
+      const mergeBase = hasUsageCounters(prevLastSeen) ? prevLastSeen : baselineUsage;
+      this.lastSeenUsageByAgent.set(
+        input.agentId,
+        mergeCumulativeUsage(mergeBase, input.currentUsage!),
+      );
     }
 
     const ownerId = input.owner?.id || "unclaimed";

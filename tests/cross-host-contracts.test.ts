@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { assertPluginWireValue } from "../../../packages/protocol/src/binary-frames/plugin.js";
 import {
   CROSS_HOST_CHUNK_FRAME_MAGIC,
   CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
@@ -38,6 +37,43 @@ import {
 } from "../shared/contracts.js";
 import { buildFlowBoardColumns, type FlowBoardCard } from "../shared/flow-board-model.js";
 import { groupSidebarItems, type SidebarWorkspaceItem } from "../shared/sidebar-model.js";
+
+/** Mirrors `@getpaseo/protocol` plugin binary frame payload ceiling (`100 MiB - route header - plugin header`). */
+const MAX_PLUGIN_PAYLOAD_BYTES = 100 * 1024 * 1024 - (3 + 256) - (2 + 0xff + 2 + 0xffff);
+
+function findNestedBytes(value: unknown, currentPath: string): string | null {
+  if (value instanceof Uint8Array) return currentPath;
+  if (typeof value !== "object" || value === null) return null;
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      const found = findNestedBytes(value[index], `${currentPath}[${index}]`);
+      if (found) return found;
+    }
+    return null;
+  }
+  for (const [key, entry] of Object.entries(value)) {
+    const found = findNestedBytes(entry, `${currentPath}.${key}`);
+    if (found) return found;
+  }
+  return null;
+}
+
+function assertPluginWireValue(value: unknown, label: string): void {
+  if (value instanceof Uint8Array) {
+    if (value.byteLength > MAX_PLUGIN_PAYLOAD_BYTES) {
+      throw new RangeError(
+        `${label} is ${value.byteLength} bytes; one value carries at most ${MAX_PLUGIN_PAYLOAD_BYTES} bytes`,
+      );
+    }
+    return;
+  }
+  const nested = findNestedBytes(value, label);
+  if (nested) {
+    throw new TypeError(
+      `${nested} is a Uint8Array. Bytes cross the wire only as the whole value: send the Uint8Array itself, or encode it into the value.`,
+    );
+  }
+}
 
 describe("cross-host workspace metadata & lineage helpers", () => {
   it("exports canonical metadata keys and parses migrated-to and lineage-id safely", () => {
@@ -503,5 +539,25 @@ describe("cross-host workspace metadata & lineage helpers", () => {
       supported: true,
     });
     expect(legacyProbe.workspaceAgents).toBeUndefined();
+    expect(legacyProbe.supportsDaemonDirect).toBeUndefined();
+
+    const standardProbe = teamCollabHandoffCrossHostProbeRpc.output.parse({
+      ok: true,
+      supported: true,
+      supportsDaemonDirect: false,
+    });
+    expect(standardProbe.supportsDaemonDirect).toBe(false);
+
+    const directProbe = teamCollabHandoffCrossHostProbeRpc.output.parse({
+      ok: true,
+      supported: true,
+      supportsDaemonDirect: true,
+    });
+    expect(directProbe.supportsDaemonDirect).toBe(true);
+
+    expect(() =>
+      assertPluginWireValue({ nested: { bytes: new Uint8Array([1, 2, 3]) } }, "payload"),
+    ).toThrow(TypeError);
+    expect(() => assertPluginWireValue([new Uint8Array([1])], "payload")).toThrow(TypeError);
   });
 });

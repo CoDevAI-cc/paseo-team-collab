@@ -9,7 +9,9 @@ import contribute from "../index.server.js";
 import {
   computeUsageDelta,
   extractTurnPromptPreview,
+  hasUsageCounters,
   sanitizePromptPreview,
+  type RawUsageSnapshot,
   UsageLedger,
 } from "../server/usage-ledger.js";
 import {
@@ -2340,5 +2342,207 @@ describe("UsageLedger (node:sqlite) & full plugin integration", () => {
     expect(exported.rowCount).toBeGreaterThanOrEqual(7);
 
     cleanup?.();
+  });
+
+  it("hardens computeUsageDelta and UsageLedger baselines against empty-shell and partial lastUsage snapshots", async () => {
+    const emptyShell = { contextWindowUsedTokens: 18_000 } as unknown as RawUsageSnapshot;
+    expect(hasUsageCounters(undefined)).toBe(false);
+    expect(hasUsageCounters(null)).toBe(false);
+    expect(hasUsageCounters({})).toBe(false);
+    expect(hasUsageCounters(emptyShell)).toBe(false);
+    expect(
+      hasUsageCounters({
+        inputTokens: Number.NaN,
+        cachedInputTokens: Number.POSITIVE_INFINITY,
+        outputTokens: Number.NEGATIVE_INFINITY,
+        totalCostUsd: Number.NaN,
+      }),
+    ).toBe(false);
+    expect(hasUsageCounters({ inputTokens: 0 })).toBe(true);
+    expect(hasUsageCounters({ totalCostUsd: 0.01 })).toBe(true);
+
+    // Missing totalCostUsd in `after` must NOT trigger per-turn reset when token counters advance monotonically
+    expect(
+      computeUsageDelta(
+        {
+          inputTokens: 1000,
+          cachedInputTokens: 200,
+          outputTokens: 300,
+          totalCostUsd: 0.05,
+        },
+        {
+          inputTokens: 1600,
+          cachedInputTokens: 350,
+          outputTokens: 450,
+        },
+      ),
+    ).toEqual({
+      inputTokens: 600,
+      cachedInputTokens: 150,
+      outputTokens: 150,
+      costUsd: 0,
+    });
+
+    // Empty-shell `after` (all 4 counters undefined) yields zero delta
+    expect(
+      computeUsageDelta(
+        {
+          inputTokens: 1000,
+          cachedInputTokens: 200,
+          outputTokens: 300,
+          totalCostUsd: 0.05,
+        },
+        emptyShell,
+      ),
+    ).toEqual({
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      costUsd: 0,
+    });
+
+    const ledger = new UsageLedger({ dataDir });
+    const aliceOwner = {
+      id: "alice",
+      name: "Alice",
+      email: "alice@team.local",
+      kind: "member" as const,
+      assignedAt: "2026-11-30T00:00:00.000Z",
+    };
+
+    // Turn 1: full cumulative counters
+    ledger.recordTurnStart({
+      agentId: "ag_compact",
+      turnId: "turn_1",
+      startedAtMs: Date.parse("2026-11-30T10:00:00.000Z"),
+      baselineUsage: undefined,
+    });
+    ledger.recordTurnEnd({
+      agentId: "ag_compact",
+      turnId: "turn_1",
+      finishedAt: "2026-11-30T10:00:10.000Z",
+      owner: aliceOwner,
+      workspaceId: "wks_compact",
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      currentUsage: {
+        inputTokens: 1000,
+        cachedInputTokens: 200,
+        outputTokens: 300,
+        totalCostUsd: 0.05,
+      },
+      outcome: "completed",
+      referenceNowMs: Date.parse("2026-11-30T12:00:00.000Z"),
+    });
+
+    // Turn 2: Claude compact overwrites agent.lastUsage with empty shell (contextWindowUsedTokens only)
+    ledger.recordTurnStart({
+      agentId: "ag_compact",
+      turnId: "turn_2",
+      startedAtMs: Date.parse("2026-11-30T10:01:00.000Z"),
+      baselineUsage: emptyShell,
+    });
+    ledger.recordTurnEnd({
+      agentId: "ag_compact",
+      turnId: "turn_2",
+      finishedAt: "2026-11-30T10:01:10.000Z",
+      owner: aliceOwner,
+      workspaceId: "wks_compact",
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      currentUsage: emptyShell,
+      outcome: "completed",
+      referenceNowMs: Date.parse("2026-11-30T12:00:00.000Z"),
+    });
+
+    // Turn 3: start still sees empty shell, end reports partial usage without totalCostUsd
+    ledger.recordTurnStart({
+      agentId: "ag_compact",
+      turnId: "turn_3",
+      startedAtMs: Date.parse("2026-11-30T10:02:00.000Z"),
+      baselineUsage: emptyShell,
+    });
+    ledger.recordTurnEnd({
+      agentId: "ag_compact",
+      turnId: "turn_3",
+      finishedAt: "2026-11-30T10:02:10.000Z",
+      owner: aliceOwner,
+      workspaceId: "wks_compact",
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      currentUsage: {
+        inputTokens: 1600,
+        cachedInputTokens: 350,
+        outputTokens: 450,
+      },
+      outcome: "completed",
+      referenceNowMs: Date.parse("2026-11-30T12:00:00.000Z"),
+    });
+
+    // Turn 4: start sees partial usage without totalCostUsd, end restores full usage including totalCostUsd
+    ledger.recordTurnStart({
+      agentId: "ag_compact",
+      turnId: "turn_4",
+      startedAtMs: Date.parse("2026-11-30T10:03:00.000Z"),
+      baselineUsage: {
+        inputTokens: 1600,
+        cachedInputTokens: 350,
+        outputTokens: 450,
+      },
+    });
+    ledger.recordTurnEnd({
+      agentId: "ag_compact",
+      turnId: "turn_4",
+      finishedAt: "2026-11-30T10:03:10.000Z",
+      owner: aliceOwner,
+      workspaceId: "wks_compact",
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      currentUsage: {
+        inputTokens: 2000,
+        cachedInputTokens: 500,
+        outputTokens: 600,
+        totalCostUsd: 0.09,
+      },
+      outcome: "completed",
+      referenceNowMs: Date.parse("2026-11-30T12:00:00.000Z"),
+    });
+
+    const summary = await ledger.queryUsage({ limitTurns: 10 });
+    expect(summary.totals).toMatchObject({
+      turns: 4,
+      inputTokens: 2000,
+      cachedInputTokens: 500,
+      outputTokens: 600,
+      totalCostUsd: 0.09,
+    });
+
+    const byTurn = new Map(summary.recentTurns.map((t) => [t.turnId, t]));
+    expect(byTurn.get("turn_1")).toMatchObject({
+      inputTokens: 1000,
+      cachedInputTokens: 200,
+      outputTokens: 300,
+      costUsd: 0.05,
+    });
+    expect(byTurn.get("turn_2")).toMatchObject({
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      costUsd: 0,
+    });
+    expect(byTurn.get("turn_3")).toMatchObject({
+      inputTokens: 600,
+      cachedInputTokens: 150,
+      outputTokens: 150,
+      costUsd: 0,
+    });
+    expect(byTurn.get("turn_4")).toMatchObject({
+      inputTokens: 400,
+      cachedInputTokens: 150,
+      outputTokens: 150,
+      costUsd: 0.04,
+    });
+
+    ledger.close();
   });
 });

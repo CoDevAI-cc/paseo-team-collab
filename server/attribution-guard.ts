@@ -706,6 +706,21 @@ function metadataRecord(val: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function extractOptionalLabels(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const labels: Record<string, string> = {};
+  let hasEntries = false;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === "string") {
+      labels[key] = value;
+      hasEntries = true;
+    }
+  }
+  return hasEntries ? labels : undefined;
+}
+
 function matchMemberByHints(
   hints: readonly string[],
   roster: readonly TeamMemberProfile[],
@@ -900,6 +915,8 @@ export class AttributionGuard {
   private readonly agentLabelsById = new Map<string, Record<string, string>>();
   private readonly explicitlyClearedAgentIds = new Set<string>();
   private readonly pendingReloadAgentIds = new Set<string>();
+  private readonly ownerWritebackStates = new Map<string, { signature: string; token: number }>();
+  private ownerWritebackSeq = 0;
   private readonly projectMutationLanes = new Map<string, Promise<unknown>>();
   private readonly workspaceMutationLanes = new Map<string, Promise<unknown>>();
   private readonly lockContextStorage = new AsyncLocalStorage<LockContextState>();
@@ -1489,6 +1506,7 @@ export class AttributionGuard {
             if (!isUnattended) {
               this.explicitlyClearedAgentIds.add(ag.id);
               this.agentOwnerById.delete(ag.id);
+              this.ownerWritebackStates.delete(ag.id);
               await paseo.agents.ref(ag.id).setMetadata({
                 [TEAM_COLLAB_OWNER_META_KEY]: null,
               });
@@ -1496,9 +1514,22 @@ export class AttributionGuard {
           } else {
             this.explicitlyClearedAgentIds.delete(ag.id);
             this.agentOwnerById.set(ag.id, nextOwner);
-            await paseo.agents.ref(ag.id).setMetadata({
-              [TEAM_COLLAB_OWNER_META_KEY]: nextOwner,
+            const token = ++this.ownerWritebackSeq;
+            this.ownerWritebackStates.set(ag.id, {
+              signature: `${nextOwner.kind}:${nextOwner.id}`,
+              token,
             });
+            try {
+              await paseo.agents.ref(ag.id).setMetadata({
+                [TEAM_COLLAB_OWNER_META_KEY]: nextOwner,
+              });
+            } catch (err) {
+              const current = this.ownerWritebackStates.get(ag.id);
+              if (current && current.token === token) {
+                this.ownerWritebackStates.delete(ag.id);
+              }
+              throw err;
+            }
           }
 
           const isRunning = ag.status === "running" || Boolean(ag.activeTurn);
@@ -2154,17 +2185,19 @@ export class AttributionGuard {
       }
     }
 
+    const requestLabels = extractOptionalLabels((request as { labels?: unknown }).labels);
+
     if (
       !inheritedOwner &&
       isUnattendedWorkflowSignal({
         metadata: request.metadata,
-        labels: request.labels,
+        labels: requestLabels,
         title: request.config?.title,
       })
     ) {
       const hints = extractAssigneeHints({
         metadata: request.metadata,
-        labels: request.labels,
+        labels: requestLabels,
         title: request.config?.title,
       });
       const matched = matchMemberByHints(hints, this.getRoster());
@@ -2384,6 +2417,35 @@ export class AttributionGuard {
       },
       context.paseo,
     );
+
+    if (owner && !parseWorkspaceOwnerMetadata(request.metadata) && context.paseo?.agents?.ref) {
+      const signature = `${owner.kind}:${owner.id}`;
+      const existing = this.ownerWritebackStates.get(request.agentId);
+      if (!existing || existing.signature !== signature) {
+        const agentHandle = context.paseo.agents.ref(request.agentId);
+        if (typeof agentHandle?.setMetadata === "function") {
+          const token = ++this.ownerWritebackSeq;
+          this.ownerWritebackStates.set(request.agentId, { signature, token });
+          // Fire-and-forget writeback; never await inside agent.open.before to avoid lifecycle deadlocks.
+          void Promise.resolve()
+            .then(() => {
+              const current = this.ownerWritebackStates.get(request.agentId);
+              if (!current || current.token !== token) {
+                return;
+              }
+              return agentHandle.setMetadata({
+                [TEAM_COLLAB_OWNER_META_KEY]: owner,
+              });
+            })
+            .catch(() => {
+              const current = this.ownerWritebackStates.get(request.agentId);
+              if (current && current.token === token) {
+                this.ownerWritebackStates.delete(request.agentId);
+              }
+            });
+        }
+      }
+    }
 
     const policies = this.getPolicies();
     const nextEnv: Record<string, string> = { ...request.env };
@@ -2717,5 +2779,6 @@ export class AttributionGuard {
     this.agentLabelsById.delete(agentId);
     this.explicitlyClearedAgentIds.delete(agentId);
     this.pendingReloadAgentIds.delete(agentId);
+    this.ownerWritebackStates.delete(agentId);
   }
 }

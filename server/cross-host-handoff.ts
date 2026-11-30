@@ -8,6 +8,7 @@ import {
   CROSS_HOST_DEFAULT_MAX_ARCHIVE_BYTES,
   CROSS_HOST_LOCAL_REPO_MAX_ARCHIVE_BYTES,
   CROSS_HOST_PROTOCOL_VERSION,
+  CrossHostErrorCodeSchema,
   TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_KIND,
   TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION,
   TEAM_COLLAB_COLOR_META_KEY,
@@ -98,6 +99,31 @@ import type { TriageMonitor } from "./triage-monitor.js";
 import type { LatestTurnSummaryRecord, UsageLedger } from "./usage-ledger.js";
 
 type PaseoApiType = PluginHandlerContext["paseo"];
+
+type PluginRpcInvoker = (pluginId: string, method: string, payload?: unknown) => Promise<unknown>;
+
+const DAEMON_DIRECT_UNSUPPORTED_MESSAGE =
+  "Target host client does not expose plugins.invoke; daemon-direct transfer is unavailable on this Paseo host.";
+
+/**
+ * Runtime duck-type check for `api.plugins.invoke` so the plugin compiles and runs
+ * cleanly against standard upstream Paseo (where `PaseoApi` does not expose `plugins.invoke`).
+ */
+export function getPluginRpcInvoker(api: unknown): PluginRpcInvoker | null {
+  if (!api || typeof api !== "object") {
+    return null;
+  }
+  const plugins = (api as { plugins?: unknown }).plugins;
+  if (!plugins || typeof plugins !== "object") {
+    return null;
+  }
+  const invoke = (plugins as { invoke?: unknown }).invoke;
+  if (typeof invoke !== "function") {
+    return null;
+  }
+  return (pluginId: string, method: string, payload?: unknown) =>
+    (invoke as PluginRpcInvoker).call(plugins, pluginId, method, payload);
+}
 
 const DEFAULT_TMP_TTL_MS = 10 * 60_000;
 const TMP_CLEANUP_THROTTLE_MS = 60_000;
@@ -925,6 +951,8 @@ export class CrossHostHandoffCoordinator {
     paseo: PaseoApiType,
   ): Promise<TeamCollabHandoffCrossHostProbeOutput> {
     const identity = await this.resolveHostIdentity(paseo);
+    const supportsDaemonDirect =
+      typeof paseo?.hosts?.client === "function" && getPluginRpcInvoker(paseo) !== null;
     const base: TeamCollabHandoffCrossHostProbeOutput = {
       ok: true,
       supported: true,
@@ -935,6 +963,7 @@ export class CrossHostHandoffCoordinator {
       maxLocalRepoArchiveBytes: CROSS_HOST_LOCAL_REPO_MAX_ARCHIVE_BYTES,
       chunkSizeBytes: CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
       supportsBinaryPayloads: true,
+      supportsDaemonDirect,
       connectedHostIds: identity.connectedHostIds,
     };
 
@@ -3528,12 +3557,28 @@ export class CrossHostHandoffCoordinator {
       method: string,
       payload: unknown,
     ): Promise<TOut> => {
-      return (await client.plugins.invoke(this.pluginId, method, payload)) as TOut;
+      const invoker = getPluginRpcInvoker(client);
+      if (!invoker) {
+        throw Object.assign(new Error(DAEMON_DIRECT_UNSUPPORTED_MESSAGE), {
+          errorCode: "unsupported_remote_plugin" as CrossHostErrorCode,
+        });
+      }
+      return (await invoker(this.pluginId, method, payload)) as TOut;
     };
 
     try {
       this.updateJob(jobId, { status: "running", phase: "probing", progress: 0.1 });
       remoteClient = await paseo.hosts.client(input.targetHostId);
+      if (!getPluginRpcInvoker(remoteClient)) {
+        this.updateJob(jobId, {
+          status: "failed",
+          phase: "failed",
+          progress: 1,
+          errorCode: "unsupported_remote_plugin",
+          message: DAEMON_DIRECT_UNSUPPORTED_MESSAGE,
+        });
+        return;
+      }
 
       // 1. Probe target plugin
       const probeRes = await invokeRemote<TeamCollabHandoffCrossHostProbeOutput>(
@@ -3807,6 +3852,16 @@ export class CrossHostHandoffCoordinator {
               if (!reconciledClient) {
                 reconciledClient = await paseo.hosts.client(input.targetHostId);
               }
+              if (!getPluginRpcInvoker(reconciledClient)) {
+                this.updateJob(jobId, {
+                  status: "failed",
+                  phase: "failed",
+                  progress: 1,
+                  errorCode: "unsupported_remote_plugin",
+                  message: DAEMON_DIRECT_UNSUPPORTED_MESSAGE,
+                });
+                return;
+              }
               const statusOut = await invokeRemote<TeamCollabHandoffCrossHostStatusOutput>(
                 reconciledClient,
                 "team_collab.handoff.cross_host_status.request",
@@ -3940,11 +3995,20 @@ export class CrossHostHandoffCoordinator {
         message: null,
       });
     } catch (err) {
+      let errorCode: CrossHostErrorCode = "transfer_failed";
+      if (err && typeof err === "object" && "errorCode" in err) {
+        const parsedCode = CrossHostErrorCodeSchema.safeParse(
+          (err as { errorCode?: unknown }).errorCode,
+        );
+        if (parsedCode.success) {
+          errorCode = parsedCode.data;
+        }
+      }
       this.updateJob(jobId, {
         status: "failed",
         phase: "failed",
         progress: 1,
-        errorCode: "transfer_failed",
+        errorCode,
         message: err instanceof Error ? err.message : String(err),
       });
     } finally {
