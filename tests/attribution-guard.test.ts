@@ -12,6 +12,7 @@ import type {
 import {
   DEFAULT_TEAM_COLLAB_SETTINGS,
   SYSTEM_BOT_MEMBER_ID,
+  TEAM_COLLAB_MIGRATED_TO_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
   TEAM_COLLAB_PENDING_TEAM_META_KEY,
   type TeamCollabPolicies,
@@ -1379,5 +1380,120 @@ describe("AttributionGuard & command classifier", () => {
       (workspaces.get("ws_race")!.metadata[TEAM_COLLAB_OWNER_META_KEY] as WorkspaceOwnerMetadata)
         .id,
     ).toBe("bob");
+  });
+
+  it("enforces project -> workspace lock partial order and blocks commits/pushes/PRs on migrated-to workspaces", async () => {
+    store.upsertMember(
+      { id: "alice", name: "Alice", email: "alice@corp.local", teams: ["be"], enabled: true },
+      {},
+    );
+    const guard = new AttributionGuard({
+      secretStore: store,
+      gitConfigurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+    });
+
+    // 1. Lock partial order: project -> workspace succeeds; workspace -> project throws
+    const orderLog: string[] = [];
+    await guard.runProjectAndWorkspaceMutation("proj:1", "ws:1", async () => {
+      orderLog.push("acquired_proj_and_ws");
+    });
+    expect(orderLog).toEqual(["acquired_proj_and_ws"]);
+
+    await expect(
+      guard.runWorkspaceMutation("ws:1", async () => {
+        await guard.runProjectMutation("proj:1", async () => {});
+      }),
+    ).rejects.toThrow(/lock order/i);
+
+    // 2. Migrated-out workspace blocks guard state, permission requests, and appends open prompt warning
+    const migratedMeta = {
+      targetHostId: "host_b",
+      targetHostLabel: "Mac Studio B",
+      targetWorkspaceId: "ws_b",
+      targetBranch: "feat/pay",
+      targetCommitSha: "abc1234",
+      lineageId: "lin_1",
+      transferId: "xfr_1",
+      migratedAt: "2026-11-30T00:00:00.000Z",
+    };
+
+    const guardState = await guard.evaluateWorkspaceGuardState({
+      id: "ws_mig",
+      workspaceDirectory: worktreeDir,
+      workspaceKind: "worktree",
+      metadata: {
+        [TEAM_COLLAB_MIGRATED_TO_META_KEY]: migratedMeta,
+        [TEAM_COLLAB_OWNER_META_KEY]: {
+          id: "alice",
+          name: "Alice",
+          email: "alice@corp.local",
+          kind: "member",
+          assignedAt: "2026-11-30T00:00:00.000Z",
+        },
+      },
+    });
+    expect(guardState.commitPushBlocked).toBe(true);
+
+    const workspaces = new Map<string, FakeWorkspaceState>([
+      [
+        "ws_mig",
+        {
+          id: "ws_mig",
+          cwd: worktreeDir,
+          metadata: {
+            [TEAM_COLLAB_MIGRATED_TO_META_KEY]: migratedMeta,
+          },
+        },
+      ],
+    ]);
+    const agents = new Map<string, FakeAgentState>([
+      [
+        "ag_mig",
+        {
+          id: "ag_mig",
+          workspaceId: "ws_mig",
+          cwd: worktreeDir,
+          metadata: {},
+          permissionResponses: [],
+        },
+      ],
+    ]);
+    const ctx = createFakeHookContext(workspaces, agents);
+
+    const openRes = await guard.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_mig",
+          workspaceId: "ws_mig",
+          cwd: worktreeDir,
+          purpose: "interactive",
+          env: {},
+        },
+      } as unknown as Parameters<AttributionGuard["handleAgentOpenBefore"]>[0],
+      ctx,
+    );
+    expect(openRes?.appendSystemPrompt?.join("\n")).toContain("Mac Studio B");
+
+    await guard.handleAgentPermissionBefore(
+      {
+        agent: {
+          id: "ag_mig",
+          workspaceId: "ws_mig",
+          cwd: worktreeDir,
+          title: null,
+          metadata: {},
+        },
+        request: {
+          id: "perm_1",
+          detail: { type: "shell", command: "git commit -m 'bad'" },
+        },
+      } as unknown as Parameters<AttributionGuard["handleAgentPermissionBefore"]>[0],
+      ctx,
+    );
+    expect(agents.get("ag_mig")!.permissionResponses).toHaveLength(1);
+    expect(agents.get("ag_mig")!.permissionResponses[0].response.behavior).toBe("deny");
+    expect(agents.get("ag_mig")!.permissionResponses[0].response.message).toContain("Mac Studio B");
   });
 });

@@ -14,6 +14,7 @@ import {
   useRpc,
   useTranslation,
   type PluginFilePanelProps,
+  type PluginHostNavigationActions,
   type PluginHostProps,
   type PluginTab,
   type PluginWorkspacePanelProps,
@@ -28,10 +29,13 @@ import {
   teamCollabHandoffDetailRpc,
   teamCollabHandoffResolveAnnotationRpc,
   teamCollabRosterStatusRpc,
+  type CrossHostBranchPlan,
+  type CrossHostTargetMode,
   type HandoffAnnotation,
   type HandoffAnnotationAnchorType,
   type HandoffAnnotationKind,
   type HandoffBlockedRunningAgent,
+  type HandoffConflictInfo,
   type HandoffSuggestedReturnTarget,
   type HandoffTargetKind,
   type TeamCollabHandoffAnnotateInput,
@@ -40,6 +44,11 @@ import {
   type TeamCollabHandoffClaimOutput,
   type TeamCollabHandoffCreateInput,
   type TeamCollabHandoffCreateOutput,
+  type TeamCollabHandoffCrossHostPreflightInput,
+  type TeamCollabHandoffCrossHostPreflightOutput,
+  type TeamCollabHandoffCrossHostProbeOutput,
+  type TeamCollabHandoffCrossHostUnlockInput,
+  type TeamCollabHandoffCrossHostUnlockOutput,
   type TeamCollabHandoffDetailInput,
   type TeamCollabHandoffDetailOutput,
   type TeamCollabHandoffResolveAnnotationInput,
@@ -53,12 +62,23 @@ import {
   resolveIdentityForeground,
 } from "../shared/identity-palette.js";
 import {
+  executeCrossHostHandoff,
+  unlockCrossHostWorkspaceOnHost,
+  type CrossHostOrchestrationProgress,
+  type ExecuteCrossHostHandoffInput,
+  type ExecuteCrossHostHandoffResult,
+} from "./cross-host-handoff.js";
+import {
+  getTeamCollabHostEntry,
   getTeamCollabHosts,
   isHandoffRpcUnsupportedError,
+  openHostHandoffPanel,
+  probeHostCrossHost,
   refreshHostSnapshot,
+  useHostCrossHostCapabilities,
+  useTeamCollabHosts,
 } from "./host-registry.js";
-import { formatHandoffConflictMessage, messages } from "./messages.js";
-import type { HandoffConflictInfo } from "../shared/contracts.js";
+import { formatCrossHostErrorMessage, formatHandoffConflictMessage, messages } from "./messages.js";
 import { setOptimisticCrossHostOwner } from "./remote-workspaces.js";
 import {
   ActionButton,
@@ -70,7 +90,11 @@ import {
   type StatusTone,
 } from "./ui-primitives.js";
 import { useDefaultMemberId } from "./web.js";
-import { setLiveWorkspaceOwner, useRosterRefreshVersion } from "./workspace-store.js";
+import {
+  getLiveWorkspaceRecord,
+  setLiveWorkspaceOwner,
+  useRosterRefreshVersion,
+} from "./workspace-store.js";
 
 export const PRESET_TEAM_SLUGS: readonly string[] = ["fe", "be", "qa", "pm", "ops"] as const;
 
@@ -212,6 +236,14 @@ function formatEventParticipant(
   return unclaimedLabel;
 }
 
+const LOCAL_HOST_OPTION_ID = "__local__" as const;
+
+export interface CrossHostCompatibleHost {
+  readonly hostId: string;
+  readonly hostLabel: string;
+  readonly supportsBinaryPayloads?: boolean;
+}
+
 interface ActiveAnnotationDraft {
   anchorType: HandoffAnnotationAnchorType;
   anchorKey: string;
@@ -219,11 +251,19 @@ interface ActiveAnnotationDraft {
   body: string;
 }
 
-interface PendingRunningOverride {
-  input: TeamCollabHandoffCreateInput;
-  targetLabel: string;
-  blockedAgents: HandoffBlockedRunningAgent[];
-}
+type PendingRunningOverride =
+  | {
+      readonly mode: "local";
+      readonly input: TeamCollabHandoffCreateInput;
+      readonly targetLabel: string;
+      readonly blockedAgents: HandoffBlockedRunningAgent[];
+    }
+  | {
+      readonly mode: "cross_host";
+      readonly input: ExecuteCrossHostHandoffInput;
+      readonly targetLabel: string;
+      readonly blockedAgents: HandoffBlockedRunningAgent[];
+    };
 
 export interface HandoffPanelProps {
   workspaceId: string;
@@ -231,10 +271,15 @@ export interface HandoffPanelProps {
   theme: PluginTheme;
   layout: PluginHostProps["layout"];
   tab?: PluginTab;
+  navigation?: PluginHostNavigationActions & {
+    readonly supportsFocusHost?: boolean;
+  };
   rawFilePath?: string | null;
   initialDetail?: TeamCollabHandoffDetailOutput | null;
   initialReadOnlyBrief?: WorkspaceHandoffBrief | null;
   initialReadOnlyLegacy?: boolean;
+  initialProbe?: TeamCollabHandoffCrossHostProbeOutput | null;
+  compatibleHostsOverride?: readonly CrossHostCompatibleHost[];
   rosterMembersOverride?: readonly TeamMemberProfile[];
   actingMemberIdOverride?: string | null;
   onFetchDetail?: (input: TeamCollabHandoffDetailInput) => Promise<TeamCollabHandoffDetailOutput>;
@@ -246,6 +291,17 @@ export interface HandoffPanelProps {
   onResolveAnnotation?: (
     input: TeamCollabHandoffResolveAnnotationInput,
   ) => Promise<TeamCollabHandoffResolveAnnotationOutput>;
+  onProbeCrossHost?: (workspaceId: string) => Promise<TeamCollabHandoffCrossHostProbeOutput | null>;
+  onPreflightCrossHost?: (
+    targetHostId: string,
+    input: TeamCollabHandoffCrossHostPreflightInput,
+  ) => Promise<TeamCollabHandoffCrossHostPreflightOutput>;
+  onExecuteCrossHostHandoff?: (
+    input: ExecuteCrossHostHandoffInput,
+  ) => Promise<ExecuteCrossHostHandoffResult>;
+  onUnlockCrossHost?: (
+    input: TeamCollabHandoffCrossHostUnlockInput,
+  ) => Promise<TeamCollabHandoffCrossHostUnlockOutput>;
   onDispatchCurrentSession?: (prompt: string) => Promise<void>;
   onDispatchNewSession?: (prompt: string) => Promise<void>;
 }
@@ -255,10 +311,13 @@ export const HandoffPanel = memo(function HandoffPanel({
   hostId,
   theme,
   layout,
+  navigation,
   rawFilePath,
   initialDetail,
   initialReadOnlyBrief = null,
   initialReadOnlyLegacy = false,
+  initialProbe = null,
+  compatibleHostsOverride,
   rosterMembersOverride,
   actingMemberIdOverride,
   onFetchDetail,
@@ -266,10 +325,16 @@ export const HandoffPanel = memo(function HandoffPanel({
   onClaimHandoff,
   onAddAnnotation,
   onResolveAnnotation,
+  onProbeCrossHost,
+  onPreflightCrossHost,
+  onExecuteCrossHostHandoff,
+  onUnlockCrossHost,
   onDispatchCurrentSession,
   onDispatchNewSession,
 }: HandoffPanelProps) {
   const { t } = useTranslation(messages);
+  const tRef = useRef(t);
+  tRef.current = t;
   const toast = useToast();
   const mono = monoFontFamily(layout.platform);
   const isDark = isDarkSurface(theme.colors.surface0);
@@ -280,6 +345,13 @@ export const HandoffPanel = memo(function HandoffPanel({
   const annotateRpc = useRpc(teamCollabHandoffAnnotateRpc);
   const resolveAnnotationRpc = useRpc(teamCollabHandoffResolveAnnotationRpc);
   const rosterRpc = useRpc(teamCollabRosterStatusRpc);
+  const detailRpcRef = useRef(detailRpc);
+  detailRpcRef.current = detailRpc;
+  const rosterRpcRef = useRef(rosterRpc);
+  rosterRpcRef.current = rosterRpc;
+
+  const registeredHosts = useTeamCollabHosts();
+  const hostCapabilities = useHostCrossHostCapabilities();
 
   const [storedMemberId] = useDefaultMemberId();
   const actingMemberId =
@@ -315,9 +387,42 @@ export const HandoffPanel = memo(function HandoffPanel({
   const [pendingRunningOverride, setPendingRunningOverride] =
     useState<PendingRunningOverride | null>(null);
 
+  const localHostChoiceId = hostId?.trim() || LOCAL_HOST_OPTION_ID;
+  const [sourceProbe, setSourceProbe] = useState<TeamCollabHandoffCrossHostProbeOutput | null>(
+    initialProbe ?? null,
+  );
+  const [unlockedLocally, setUnlockedLocally] = useState(false);
+  const [unlockConfirmOpen, setUnlockConfirmOpen] = useState(false);
+  const [unlockingBusy, setUnlockingBusy] = useState(false);
+
+  const [selectedTargetHostId, setSelectedTargetHostId] = useState<string>(localHostChoiceId);
+  const [targetMode, setTargetMode] = useState<CrossHostTargetMode>("existing_project");
+  const [selectedTargetProjectId, setSelectedTargetProjectId] = useState<string>("");
+  const [newProjectPathDraft, setNewProjectPathDraft] = useState<string>("");
+  const [preflightData, setPreflightData] =
+    useState<TeamCollabHandoffCrossHostPreflightOutput | null>(null);
+  const [preflightLoading, setPreflightLoading] = useState(false);
+  const [preflightError, setPreflightError] = useState<string | null>(null);
+  const [archiveSource, setArchiveSource] = useState(false);
+  const [autoLaunchAgent, setAutoLaunchAgent] = useState(false);
+  const [crossHostProgress, setCrossHostProgress] = useState<CrossHostOrchestrationProgress | null>(
+    null,
+  );
+  const [crossHostSuccessResult, setCrossHostSuccessResult] = useState<Extract<
+    ExecuteCrossHostHandoffResult,
+    { ok: true }
+  > | null>(null);
+
   const annotationImeRef = useRef(false);
   const handoffNoteImeRef = useRef(false);
   const requestSeqRef = useRef(0);
+  const probeSeqRef = useRef(0);
+  const preflightSeqRef = useRef(0);
+  const initialProbeRef = useRef(initialProbe);
+  initialProbeRef.current = initialProbe;
+  const preflightHostInitRef = useRef<string | null>(null);
+  const lastPreflightKeyRef = useRef<string | null>(null);
+  const returnPrefillActiveRef = useRef(false);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -350,7 +455,8 @@ export const HandoffPanel = memo(function HandoffPanel({
       return;
     }
     let cancelled = false;
-    void rosterRpc({})
+    void rosterRpcRef
+      .current({})
       .then((res) => {
         if (!cancelled) {
           setRosterMembers(res.members);
@@ -362,7 +468,7 @@ export const HandoffPanel = memo(function HandoffPanel({
     return () => {
       cancelled = true;
     };
-  }, [rosterMembersOverride, rosterRefreshVersion, rosterRpc]);
+  }, [rosterMembersOverride, rosterRefreshVersion]);
 
   const loadDetail = useCallback(async () => {
     const seq = requestSeqRef.current + 1;
@@ -375,13 +481,19 @@ export const HandoffPanel = memo(function HandoffPanel({
       limitEvents: 20,
     };
     try {
-      const res = onFetchDetail ? await onFetchDetail(input) : await detailRpc(input);
+      const res = onFetchDetail ? await onFetchDetail(input) : await detailRpcRef.current(input);
       if (!mountedRef.current || requestSeqRef.current !== seq) {
         return;
       }
-      setDetail(res);
+      if (res && Array.isArray(res.events) && Array.isArray(res.annotations)) {
+        setDetail(res);
+        setReadOnlyBrief(res.brief ?? null);
+        setLiveWorkspaceOwner(workspaceId, res.owner, {
+          pendingTeam: res.pendingTeam,
+          ...(res.brief ? { migratedTo: res.brief.migratedTo ?? null } : {}),
+        });
+      }
       setReadOnlyLegacy(false);
-      setReadOnlyBrief(res.brief ?? null);
     } catch (error) {
       if (!mountedRef.current || requestSeqRef.current !== seq) {
         return;
@@ -397,7 +509,7 @@ export const HandoffPanel = memo(function HandoffPanel({
         setLoading(false);
       }
     }
-  }, [actingMemberId, detailRpc, onFetchDetail, workspaceId]);
+  }, [actingMemberId, onFetchDetail, workspaceId]);
 
   useEffect(() => {
     if (initialDetail !== undefined || initialReadOnlyLegacy) {
@@ -406,10 +518,291 @@ export const HandoffPanel = memo(function HandoffPanel({
     void loadDetail();
   }, [initialDetail, initialReadOnlyLegacy, loadDetail]);
 
-  const enabledMembers = useMemo(
-    () => rosterMembers.filter((m) => m.enabled !== false),
-    [rosterMembers],
+  const refreshCrossHostProbe = useCallback(async () => {
+    if (readOnlyLegacy) {
+      return;
+    }
+    const seq = probeSeqRef.current + 1;
+    probeSeqRef.current = seq;
+    if (onProbeCrossHost) {
+      try {
+        const probed = await onProbeCrossHost(workspaceId);
+        if (mountedRef.current && probeSeqRef.current === seq && probed) {
+          setSourceProbe(probed);
+          if (probed.migratedTo) {
+            setUnlockedLocally(false);
+          }
+        }
+      } catch {
+        // Silent probe failure
+      }
+      return;
+    }
+    const targetProbeHostId = hostId?.trim() || null;
+    if (!targetProbeHostId || !getTeamCollabHostEntry(targetProbeHostId)) {
+      return;
+    }
+    const cap = await probeHostCrossHost(targetProbeHostId, { workspaceId, force: true });
+    if (
+      mountedRef.current &&
+      probeSeqRef.current === seq &&
+      cap.status === "supported" &&
+      cap.probe
+    ) {
+      setSourceProbe(cap.probe);
+      if (cap.probe.migratedTo) {
+        setUnlockedLocally(false);
+      }
+    }
+  }, [hostId, onProbeCrossHost, readOnlyLegacy, workspaceId]);
+
+  useEffect(() => {
+    probeSeqRef.current += 1;
+    preflightSeqRef.current += 1;
+    setPreflightLoading(false);
+    setSourceProbe(initialProbeRef.current ?? null);
+    setUnlockedLocally(false);
+    setUnlockConfirmOpen(false);
+    setCrossHostSuccessResult(null);
+    setCrossHostProgress(null);
+    setPreflightData(null);
+    setPreflightError(null);
+    preflightHostInitRef.current = null;
+    returnPrefillActiveRef.current = false;
+    setSelectedTargetHostId(localHostChoiceId);
+  }, [localHostChoiceId, workspaceId]);
+
+  useEffect(() => {
+    if (initialProbe !== null && initialProbe !== undefined) {
+      probeSeqRef.current += 1;
+      setSourceProbe(initialProbe);
+      return;
+    }
+    void refreshCrossHostProbe();
+  }, [initialProbe, refreshCrossHostProbe]);
+
+  useEffect(() => {
+    if (compatibleHostsOverride !== undefined || readOnlyLegacy) {
+      return;
+    }
+    for (const h of registeredHosts) {
+      if (!h.hostId || h.hostId === localHostChoiceId) {
+        continue;
+      }
+      void probeHostCrossHost(h.hostId);
+    }
+  }, [compatibleHostsOverride, localHostChoiceId, readOnlyLegacy, registeredHosts]);
+
+  const compatibleTargetHosts = useMemo<readonly CrossHostCompatibleHost[]>(() => {
+    if (compatibleHostsOverride !== undefined) {
+      return compatibleHostsOverride.filter((h) => h.hostId !== localHostChoiceId);
+    }
+    const seen = new Set<string>();
+    const list: CrossHostCompatibleHost[] = [];
+    for (const h of registeredHosts) {
+      const id = h.hostId?.trim();
+      if (!id || id === localHostChoiceId || seen.has(id)) {
+        continue;
+      }
+      const cap = hostCapabilities.get(id);
+      if (cap?.status !== "supported") {
+        continue;
+      }
+      seen.add(id);
+      list.push({
+        hostId: id,
+        hostLabel: cap.probe?.hostLabel?.trim() || id,
+        supportsBinaryPayloads: cap.probe?.supportsBinaryPayloads ?? true,
+      });
+    }
+    return list;
+  }, [compatibleHostsOverride, hostCapabilities, localHostChoiceId, registeredHosts]);
+
+  const latestEvent = detail?.events?.[0] ?? null;
+  const effectiveBrief = detail?.brief ?? readOnlyBrief;
+  const effectiveOwner = detail?.owner ?? null;
+  const effectivePendingTeam = detail?.pendingTeam ?? null;
+  const effectiveStatus =
+    effectivePendingTeam?.status ?? latestEvent?.status ?? effectiveBrief?.status ?? null;
+
+  const effectiveMigratedTo = unlockedLocally
+    ? null
+    : (sourceProbe?.migratedTo ?? effectiveBrief?.migratedTo ?? null);
+
+  const canShowCrossHostSelector =
+    !effectiveMigratedTo &&
+    !readOnlyLegacy &&
+    Boolean(sourceProbe?.ok && sourceProbe?.eligible && sourceProbe?.fingerprint) &&
+    compatibleTargetHosts.length >= 1;
+
+  const isCrossHostMode = canShowCrossHostSelector && selectedTargetHostId !== localHostChoiceId;
+
+  useEffect(() => {
+    if (!canShowCrossHostSelector && selectedTargetHostId !== localHostChoiceId) {
+      setSelectedTargetHostId(localHostChoiceId);
+    }
+  }, [canShowCrossHostSelector, localHostChoiceId, selectedTargetHostId]);
+
+  const selectedTargetHostInfo = useMemo(
+    () => compatibleTargetHosts.find((h) => h.hostId === selectedTargetHostId) ?? null,
+    [compatibleTargetHosts, selectedTargetHostId],
   );
+
+  const runTargetPreflight = useCallback(
+    async (params: {
+      readonly targetHostId: string;
+      readonly targetProjectId: string | null;
+      readonly newProjectPath: string | null;
+      readonly isInitialForHost: boolean;
+    }) => {
+      const fingerprint = sourceProbe?.fingerprint;
+      if (!fingerprint) {
+        return;
+      }
+      const seq = preflightSeqRef.current + 1;
+      preflightSeqRef.current = seq;
+      setPreflightLoading(true);
+      setPreflightError(null);
+
+      const input: TeamCollabHandoffCrossHostPreflightInput = {
+        sourceFingerprint: fingerprint,
+        lineageId: sourceProbe?.lineageId ?? effectiveBrief?.lineageId ?? null,
+        targetProjectId: params.targetProjectId,
+        newProjectPath: params.newProjectPath,
+        targetBranch: fingerprint.currentBranch ?? effectiveBrief?.branch ?? null,
+        sourceMemberId: actingMemberId ?? effectiveOwner?.id ?? null,
+      };
+
+      try {
+        let res: TeamCollabHandoffCrossHostPreflightOutput;
+        if (onPreflightCrossHost) {
+          res = await onPreflightCrossHost(params.targetHostId, input);
+        } else {
+          const targetEntry = getTeamCollabHostEntry(params.targetHostId);
+          if (!targetEntry?.preflightCrossHost) {
+            throw new Error(`Target host ${params.targetHostId} does not support preflight`);
+          }
+          res = await targetEntry.preflightCrossHost(input);
+        }
+
+        if (!mountedRef.current || preflightSeqRef.current !== seq) {
+          return;
+        }
+
+        if (!res.ok) {
+          setPreflightData(res);
+          setPreflightError(formatCrossHostErrorMessage(res.errorCode, res.message, tRef.current));
+          return;
+        }
+
+        setPreflightData(res);
+
+        if (params.isInitialForHost) {
+          const hasMatched = res.matchedProjects.length > 0;
+          const nextMode: CrossHostTargetMode = hasMatched ? "existing_project" : "new_project";
+          const nextProjectId = hasMatched
+            ? (res.recommendedProjectId ?? res.matchedProjects[0]?.projectId ?? "")
+            : "";
+          const nextPath = res.suggestedNewProjectPath ?? "";
+          lastPreflightKeyRef.current = `${params.targetHostId}:${nextMode}:${nextProjectId}:${nextPath.trim()}`;
+          setTargetMode(nextMode);
+          setSelectedTargetProjectId(nextProjectId);
+          setNewProjectPathDraft(nextPath);
+          if (!returnPrefillActiveRef.current) {
+            if (res.suggestedTargetMemberId) {
+              setTargetKind("member");
+              setSelectedMemberId(res.suggestedTargetMemberId);
+            } else if (res.targetMembers.length > 0) {
+              setSelectedMemberId("");
+            }
+          }
+        }
+      } catch (error) {
+        if (!mountedRef.current || preflightSeqRef.current !== seq) {
+          return;
+        }
+        setPreflightError(error instanceof Error ? error.message : String(error));
+      } finally {
+        if (mountedRef.current && preflightSeqRef.current === seq) {
+          setPreflightLoading(false);
+        }
+      }
+    },
+    [
+      actingMemberId,
+      effectiveBrief?.branch,
+      effectiveBrief?.lineageId,
+      effectiveOwner?.id,
+      onPreflightCrossHost,
+      sourceProbe?.fingerprint,
+      sourceProbe?.lineageId,
+    ],
+  );
+
+  useEffect(() => {
+    if (!isCrossHostMode) {
+      lastPreflightKeyRef.current = null;
+      return;
+    }
+    const isInitialForHost = preflightHostInitRef.current !== selectedTargetHostId;
+    if (isInitialForHost) {
+      preflightHostInitRef.current = selectedTargetHostId;
+      void runTargetPreflight({
+        targetHostId: selectedTargetHostId,
+        targetProjectId: null,
+        newProjectPath: null,
+        isInitialForHost: true,
+      });
+      return;
+    }
+    const currentKey = `${selectedTargetHostId}:${targetMode}:${selectedTargetProjectId}:${newProjectPathDraft.trim()}`;
+    if (lastPreflightKeyRef.current === currentKey) {
+      return;
+    }
+    if (targetMode === "existing_project") {
+      if (!selectedTargetProjectId) {
+        return;
+      }
+      lastPreflightKeyRef.current = currentKey;
+      void runTargetPreflight({
+        targetHostId: selectedTargetHostId,
+        targetProjectId: selectedTargetProjectId,
+        newProjectPath: null,
+        isInitialForHost: false,
+      });
+      return;
+    }
+    const trimmedPath = newProjectPathDraft.trim();
+    if (!trimmedPath) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      lastPreflightKeyRef.current = currentKey;
+      void runTargetPreflight({
+        targetHostId: selectedTargetHostId,
+        targetProjectId: null,
+        newProjectPath: trimmedPath,
+        isInitialForHost: false,
+      });
+    }, 250);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [
+    isCrossHostMode,
+    newProjectPathDraft,
+    runTargetPreflight,
+    selectedTargetHostId,
+    selectedTargetProjectId,
+    targetMode,
+  ]);
+
+  const enabledMembers = useMemo(() => {
+    if (isCrossHostMode) {
+      return (preflightData?.targetMembers ?? []).filter((m) => m.enabled !== false);
+    }
+    return rosterMembers.filter((m) => m.enabled !== false);
+  }, [isCrossHostMode, preflightData?.targetMembers, rosterMembers]);
 
   const actingMemberProfile = useMemo(
     () => (actingMemberId ? (rosterMembers.find((m) => m.id === actingMemberId) ?? null) : null),
@@ -418,11 +811,28 @@ export const HandoffPanel = memo(function HandoffPanel({
 
   const availableTeams = useMemo(() => {
     const set = new Set<string>(PRESET_TEAM_SLUGS);
-    for (const member of rosterMembers) {
-      for (const rawTeam of member.teams ?? []) {
+    if (isCrossHostMode) {
+      for (const rawTeam of preflightData?.targetTeams ?? []) {
         const slug = normalizeTeamSlug(rawTeam);
         if (slug) {
           set.add(slug);
+        }
+      }
+      for (const member of preflightData?.targetMembers ?? []) {
+        for (const rawTeam of member.teams ?? []) {
+          const slug = normalizeTeamSlug(rawTeam);
+          if (slug) {
+            set.add(slug);
+          }
+        }
+      }
+    } else {
+      for (const member of rosterMembers) {
+        for (const rawTeam of member.teams ?? []) {
+          const slug = normalizeTeamSlug(rawTeam);
+          if (slug) {
+            set.add(slug);
+          }
         }
       }
     }
@@ -430,14 +840,13 @@ export const HandoffPanel = memo(function HandoffPanel({
       set.add(detail.pendingTeam.teamId);
     }
     return Array.from(set);
-  }, [detail?.pendingTeam?.teamId, rosterMembers]);
-
-  const latestEvent = detail?.events[0] ?? null;
-  const effectiveBrief = detail?.brief ?? readOnlyBrief;
-  const effectiveOwner = detail?.owner ?? null;
-  const effectivePendingTeam = detail?.pendingTeam ?? null;
-  const effectiveStatus =
-    effectivePendingTeam?.status ?? latestEvent?.status ?? effectiveBrief?.status ?? null;
+  }, [
+    detail?.pendingTeam?.teamId,
+    isCrossHostMode,
+    preflightData?.targetMembers,
+    preflightData?.targetTeams,
+    rosterMembers,
+  ]);
 
   const annotations = useMemo(() => detail?.annotations ?? [], [detail?.annotations]);
   const openAnnotationCount =
@@ -729,6 +1138,7 @@ export const HandoffPanel = memo(function HandoffPanel({
         const res = onCreateHandoff ? await onCreateHandoff(input) : await createRpc(input);
         if (res.blockedByRunningAgents.length > 0 && !res.ok) {
           setPendingRunningOverride({
+            mode: "local",
             input,
             targetLabel,
             blockedAgents: res.blockedByRunningAgents,
@@ -781,11 +1191,344 @@ export const HandoffPanel = memo(function HandoffPanel({
     [createRpc, loadDetail, onCreateHandoff, syncOptimisticState, t, toast],
   );
 
-  const handleReturnToPrevious = useCallback(() => {
-    const suggested = detail?.suggestedReturnTarget;
-    if (!suggested || submittingHandoff || readOnlyLegacy) {
+  const handleOpenTargetWorkspace = useCallback(
+    (targetHostId: string, targetWorkspaceId: string) => {
+      if (navigation?.openWorkspace) {
+        navigation.openWorkspace({
+          serverId: targetHostId,
+          workspaceId: targetWorkspaceId,
+          focusHost: true,
+        });
+        return;
+      }
+      openHostHandoffPanel(targetHostId, targetWorkspaceId);
+    },
+    [navigation],
+  );
+
+  const handleForceUnlock = useCallback(async () => {
+    if (unlockingBusy || !effectiveMigratedTo) {
       return;
     }
+    const sourceHostId =
+      hostId?.trim() || getTeamCollabHosts().find((h) => Boolean(h.hostId))?.hostId;
+    if (!sourceHostId && !onUnlockCrossHost) {
+      toast.error(t("handoffPanel.toastUnlockFailed", { error: "No host resolved" }));
+      return;
+    }
+    setUnlockingBusy(true);
+    try {
+      const unlockInput: TeamCollabHandoffCrossHostUnlockInput = {
+        workspaceId,
+        actorMemberId: actingMemberId,
+      };
+      const res = onUnlockCrossHost
+        ? await onUnlockCrossHost(unlockInput)
+        : await unlockCrossHostWorkspaceOnHost({
+            hostId: sourceHostId!,
+            workspaceId,
+            actorMemberId: actingMemberId,
+          });
+      if (!res.ok || !res.unlocked) {
+        const errMsg = formatCrossHostErrorMessage(res.errorCode, res.message, t);
+        toast.error(t("handoffPanel.toastUnlockFailed", { error: errMsg }));
+        return;
+      }
+      setUnlockedLocally(true);
+      setUnlockConfirmOpen(false);
+      setCrossHostSuccessResult(null);
+      setSourceProbe((prev) => (prev ? { ...prev, migratedTo: null } : prev));
+      const liveRec = getLiveWorkspaceRecord(workspaceId);
+      setLiveWorkspaceOwner(workspaceId, liveRec?.owner ?? effectiveOwner ?? null, {
+        pendingTeam: liveRec?.pendingTeam ?? effectivePendingTeam ?? null,
+        migratedTo: null,
+      });
+      toast.show(t("handoffPanel.toastUnlocked"), { variant: "success" });
+      await Promise.allSettled([loadDetail(), refreshCrossHostProbe()]);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      toast.error(t("handoffPanel.toastUnlockFailed", { error: msg }));
+    } finally {
+      setUnlockingBusy(false);
+    }
+  }, [
+    actingMemberId,
+    effectiveMigratedTo,
+    effectiveOwner,
+    effectivePendingTeam,
+    hostId,
+    loadDetail,
+    onUnlockCrossHost,
+    refreshCrossHostProbe,
+    t,
+    toast,
+    unlockingBusy,
+    workspaceId,
+  ]);
+
+  const executeCrossHostTransfer = useCallback(
+    async (input: ExecuteCrossHostHandoffInput, targetLabel: string) => {
+      setSubmittingHandoff(true);
+      setHandoffFormError(null);
+      setCrossHostSuccessResult(null);
+      setCrossHostProgress({
+        channel: "app_relay",
+        phase: "probing",
+        transferId: null,
+        progress: 0.02,
+      });
+
+      const inputWithProgress: ExecuteCrossHostHandoffInput = {
+        ...input,
+        onProgress: (prog) => {
+          if (mountedRef.current) {
+            setCrossHostProgress(prog);
+          }
+          input.onProgress?.(prog);
+        },
+      };
+
+      try {
+        const res = onExecuteCrossHostHandoff
+          ? await onExecuteCrossHostHandoff(inputWithProgress)
+          : await executeCrossHostHandoff(inputWithProgress);
+
+        if (!mountedRef.current) {
+          return;
+        }
+
+        if (!res.ok) {
+          if (res.blockedByRunningAgents.length > 0) {
+            setPendingRunningOverride({
+              mode: "cross_host",
+              input,
+              targetLabel,
+              blockedAgents: [...res.blockedByRunningAgents],
+            });
+            setCrossHostProgress(null);
+            return;
+          }
+          const formattedErr = formatCrossHostErrorMessage(res.errorCode, res.message, t);
+          setHandoffFormError(formattedErr);
+          setCrossHostProgress(null);
+          toast.error(formattedErr);
+          return;
+        }
+
+        setPendingRunningOverride(null);
+        setHandoffNote("");
+        setCrossHostProgress(null);
+        setCrossHostSuccessResult(res);
+        if (res.migratedTo && !res.sourceArchived) {
+          setUnlockedLocally(false);
+          setSourceProbe((prev) => (prev ? { ...prev, migratedTo: res.migratedTo } : prev));
+          setLiveWorkspaceOwner(workspaceId, null, {
+            pendingTeam: null,
+            migratedTo: res.migratedTo,
+          });
+        }
+
+        toast.show(
+          t("handoffPanel.toastCrossHostSuccess", {
+            host: res.targetHostLabel,
+            branch: res.targetBranch,
+          }),
+          { variant: "success" },
+        );
+
+        if (res.sourceArchived && navigation?.openWorkspace) {
+          navigation.openWorkspace({
+            serverId: res.targetHostId,
+            workspaceId: res.targetWorkspaceId,
+            focusHost: true,
+          });
+          return;
+        }
+
+        await Promise.allSettled([loadDetail(), refreshCrossHostProbe()]);
+      } catch (error) {
+        if (!mountedRef.current) {
+          return;
+        }
+        const msg = error instanceof Error ? error.message : String(error);
+        setHandoffFormError(msg);
+        setCrossHostProgress(null);
+        toast.error(t("handoffPanel.toastHandoffFailed", { error: msg }));
+      } finally {
+        if (mountedRef.current) {
+          setSubmittingHandoff(false);
+        }
+      }
+    },
+    [
+      loadDetail,
+      navigation,
+      onExecuteCrossHostHandoff,
+      refreshCrossHostProbe,
+      t,
+      toast,
+      workspaceId,
+    ],
+  );
+
+  const handleCrossHostSubmit = useCallback(
+    (overrideTarget?: {
+      readonly targetKind: HandoffTargetKind;
+      readonly targetMemberId: string | null;
+      readonly targetTeamId: string | null;
+    }) => {
+      if (submittingHandoff || readOnlyLegacy || effectiveMigratedTo || !sourceProbe) {
+        return;
+      }
+
+      const resolvedTargetKind = overrideTarget?.targetKind ?? targetKind;
+      const effectiveTeamSlug = overrideTarget
+        ? normalizeTeamSlug(overrideTarget.targetTeamId)
+        : (normalizeTeamSlug(customTeamInput) ?? normalizeTeamSlug(selectedTeamSlug));
+      const effectiveMember = overrideTarget
+        ? (overrideTarget.targetMemberId?.trim() ?? "")
+        : selectedMemberId.trim();
+
+      if (resolvedTargetKind === "team" && !effectiveTeamSlug) {
+        setHandoffFormError(t("handoffPanel.noTargetSelectedError"));
+        return;
+      }
+      if (resolvedTargetKind === "member" && !effectiveMember) {
+        setHandoffFormError(t("handoffPanel.noTargetSelectedError"));
+        return;
+      }
+      if (targetMode === "existing_project" && !selectedTargetProjectId.trim()) {
+        setHandoffFormError(t("handoffPanel.crossHostPathRequiredError"));
+        return;
+      }
+      if (targetMode === "new_project" && !newProjectPathDraft.trim()) {
+        setHandoffFormError(t("handoffPanel.crossHostPathRequiredError"));
+        return;
+      }
+      if (targetMode === "new_project" && preflightData?.newProjectPathConflict) {
+        setHandoffFormError(t("handoffPanel.crossHostPathConflictWarn"));
+        return;
+      }
+
+      const sourceHostId =
+        hostId?.trim() ||
+        sourceProbe.hostId?.trim() ||
+        getTeamCollabHosts().find((h) => Boolean(h.hostId))?.hostId ||
+        "";
+      if (!sourceHostId || !selectedTargetHostId || selectedTargetHostId === localHostChoiceId) {
+        return;
+      }
+
+      const targetHostLabel = selectedTargetHostInfo?.hostLabel ?? selectedTargetHostId;
+      const targetLabel =
+        resolvedTargetKind === "team"
+          ? `${targetHostLabel} · ${formatTeamWorkspaceLabel(effectiveTeamSlug!)}`
+          : `${targetHostLabel} · @${effectiveMember}`;
+
+      let launchPrompt: string | null = null;
+      if (autoLaunchAgent && detail) {
+        launchPrompt = buildAgentReworkPrompt(detail);
+      }
+
+      const isExistingProjectTarget = targetMode === "existing_project";
+      const transferInput: ExecuteCrossHostHandoffInput = {
+        sourceHostId,
+        targetHostId: selectedTargetHostId,
+        targetHostLabel,
+        workspaceId,
+        targetMode,
+        targetProjectId: isExistingProjectTarget ? selectedTargetProjectId.trim() : null,
+        newProjectPath: targetMode === "new_project" ? newProjectPathDraft.trim() : null,
+        targetBranch:
+          (isExistingProjectTarget ? preflightData?.branchPlan?.resolvedBranch : null) ??
+          sourceProbe.fingerprint?.currentBranch ??
+          effectiveBrief?.branch ??
+          null,
+        targetKnownBranchShas: isExistingProjectTarget
+          ? (preflightData?.targetKnownBranchShas ?? [])
+          : [],
+        targetHeadSha: isExistingProjectTarget ? (preflightData?.targetHeadSha ?? null) : null,
+        targetKind: resolvedTargetKind,
+        targetMemberId: resolvedTargetKind === "member" ? effectiveMember : null,
+        targetTeamId: resolvedTargetKind === "team" ? effectiveTeamSlug : null,
+        note: handoffNote.trim() || null,
+        checklist: detail?.events?.[0]?.checklist ?? [],
+        actorMemberId: actingMemberId,
+        actorMemberName: actingMemberProfile?.name ?? null,
+        actorTeamId: actingMemberProfile?.teams?.[0] ?? null,
+        archiveSource,
+        interruptRunning: false,
+        launchAgentPrompt: launchPrompt,
+        sourceProbe,
+        targetSupportsBinaryPayloads: selectedTargetHostInfo?.supportsBinaryPayloads ?? true,
+        collaborationEvents: detail?.events,
+        collaborationAnnotations: detail?.annotations,
+        sourceHostLabel: sourceProbe.hostLabel ?? sourceHostId,
+      };
+
+      void executeCrossHostTransfer(transferInput, targetLabel);
+    },
+    [
+      actingMemberId,
+      actingMemberProfile?.name,
+      actingMemberProfile?.teams,
+      archiveSource,
+      autoLaunchAgent,
+      customTeamInput,
+      detail,
+      effectiveBrief?.branch,
+      effectiveMigratedTo,
+      executeCrossHostTransfer,
+      handoffNote,
+      hostId,
+      localHostChoiceId,
+      newProjectPathDraft,
+      preflightData?.branchPlan?.resolvedBranch,
+      preflightData?.newProjectPathConflict,
+      preflightData?.targetHeadSha,
+      preflightData?.targetKnownBranchShas,
+      readOnlyLegacy,
+      selectedMemberId,
+      selectedTargetHostId,
+      selectedTargetHostInfo?.hostLabel,
+      selectedTargetHostInfo?.supportsBinaryPayloads,
+      selectedTargetProjectId,
+      selectedTeamSlug,
+      sourceProbe,
+      submittingHandoff,
+      t,
+      targetKind,
+      targetMode,
+      workspaceId,
+    ],
+  );
+
+  const handleReturnToPrevious = useCallback(() => {
+    const suggested = detail?.suggestedReturnTarget;
+    if (!suggested || submittingHandoff || readOnlyLegacy || effectiveMigratedTo) {
+      return;
+    }
+
+    const suggestedHostId = suggested.hostId?.trim() || null;
+    const isCrossHostSuggested = Boolean(suggestedHostId && suggestedHostId !== localHostChoiceId);
+
+    if (
+      isCrossHostSuggested &&
+      suggestedHostId &&
+      canShowCrossHostSelector &&
+      compatibleTargetHosts.some((h) => h.hostId === suggestedHostId)
+    ) {
+      returnPrefillActiveRef.current = true;
+      preflightHostInitRef.current = null;
+      setSelectedTargetHostId(suggestedHostId);
+      setTargetKind(suggested.targetKind);
+      setSelectedMemberId(suggested.targetKind === "member" ? (suggested.memberId ?? "") : "");
+      setSelectedTeamSlug(suggested.targetKind === "team" ? (suggested.teamId ?? "") : "");
+      setCustomTeamInput("");
+      setHandoffFormError(null);
+      return;
+    }
+
     const input: TeamCollabHandoffCreateInput = {
       workspaceId,
       targetKind: suggested.targetKind,
@@ -802,18 +1545,26 @@ export const HandoffPanel = memo(function HandoffPanel({
   }, [
     actingMemberId,
     actingMemberProfile?.teams,
+    canShowCrossHostSelector,
+    compatibleTargetHosts,
     detail?.suggestedReturnTarget,
+    effectiveMigratedTo,
     effectivePendingTeam?.handoffId,
     executeHandoffCreate,
     handoffNote,
     latestEvent?.handoffId,
+    localHostChoiceId,
     readOnlyLegacy,
     submittingHandoff,
     workspaceId,
   ]);
 
   const handleForwardHandoff = useCallback(() => {
-    if (submittingHandoff || readOnlyLegacy) {
+    if (submittingHandoff || readOnlyLegacy || effectiveMigratedTo) {
+      return;
+    }
+    if (isCrossHostMode) {
+      handleCrossHostSubmit();
       return;
     }
     const effectiveTeamSlug =
@@ -850,9 +1601,12 @@ export const HandoffPanel = memo(function HandoffPanel({
     actingMemberId,
     actingMemberProfile?.teams,
     customTeamInput,
+    effectiveMigratedTo,
     effectivePendingTeam?.handoffId,
     executeHandoffCreate,
+    handleCrossHostSubmit,
     handoffNote,
+    isCrossHostMode,
     latestEvent?.handoffId,
     openActionRequiredCount,
     readOnlyLegacy,
@@ -868,12 +1622,20 @@ export const HandoffPanel = memo(function HandoffPanel({
     if (!pendingRunningOverride || submittingHandoff) {
       return;
     }
+    if (pendingRunningOverride.mode === "cross_host") {
+      const retryInput: ExecuteCrossHostHandoffInput = {
+        ...pendingRunningOverride.input,
+        interruptRunning: true,
+      };
+      void executeCrossHostTransfer(retryInput, pendingRunningOverride.targetLabel);
+      return;
+    }
     const retryInput: TeamCollabHandoffCreateInput = {
       ...pendingRunningOverride.input,
       interruptRunning: true,
     };
     void executeHandoffCreate(retryInput, pendingRunningOverride.targetLabel);
-  }, [executeHandoffCreate, pendingRunningOverride, submittingHandoff]);
+  }, [executeCrossHostTransfer, executeHandoffCreate, pendingRunningOverride, submittingHandoff]);
 
   const handleDispatchToAgent = useCallback(
     async (mode: "current" | "new") => {
@@ -1211,12 +1973,102 @@ export const HandoffPanel = memo(function HandoffPanel({
     ? resolveTeamColor(effectivePendingTeam.teamId, isDark)
     : null;
   const canShowClaimBtn =
-    !readOnlyLegacy && (effectivePendingTeam !== null || effectiveOwner === null);
-  const canShowDispatchBtns = effectiveOwner !== null && effectivePendingTeam === null;
+    !readOnlyLegacy &&
+    !effectiveMigratedTo &&
+    (effectivePendingTeam !== null || effectiveOwner === null);
+  const canShowDispatchBtns =
+    !effectiveMigratedTo && effectiveOwner !== null && effectivePendingTeam === null;
 
   const latestNoteText = latestEvent?.note ?? effectiveBrief?.note ?? null;
   const latestChecklist = latestEvent?.checklist ?? [];
   const suggestedReturn = detail?.suggestedReturnTarget ?? null;
+
+  const isCrossHostSuggestedReturn = Boolean(
+    suggestedReturn?.hostId && suggestedReturn.hostId.trim() !== localHostChoiceId,
+  );
+
+  let branchPlanText: string | null = null;
+  if (preflightData?.branchPlan) {
+    const bp: CrossHostBranchPlan = preflightData.branchPlan;
+    if (bp.resolution === "create") {
+      branchPlanText = t("handoffPanel.branchPlanCreate", { branch: bp.resolvedBranch });
+    } else if (bp.resolution === "fast_forward") {
+      branchPlanText = t("handoffPanel.branchPlanFastForward", { branch: bp.resolvedBranch });
+    } else if (bp.resolution === "reuse_lineage") {
+      branchPlanText = t("handoffPanel.branchPlanReuseLineage", { branch: bp.resolvedBranch });
+    } else {
+      branchPlanText = t("handoffPanel.branchPlanSuffix", {
+        requested: bp.requestedBranch,
+        resolved: bp.resolvedBranch,
+      });
+    }
+  }
+
+  let progressLabelText: string | null = null;
+  let progressPct = 0;
+  if (crossHostProgress) {
+    if (typeof crossHostProgress.progress === "number") {
+      progressPct = Math.max(0, Math.min(100, Math.round(crossHostProgress.progress * 100)));
+    }
+    switch (crossHostProgress.phase) {
+      case "probing":
+        progressLabelText = t("handoffPanel.progressPreparing");
+        break;
+      case "exporting":
+        progressLabelText = t("handoffPanel.progressExporting");
+        break;
+      case "transferring_chunks":
+        progressLabelText = t("handoffPanel.progressTransferringChunks", {
+          current: (crossHostProgress.chunkIndex ?? 0) + 1,
+          total: crossHostProgress.totalChunks ?? 1,
+        });
+        break;
+      case "importing":
+        progressLabelText = t("handoffPanel.progressImporting");
+        break;
+      case "reconciling":
+        progressLabelText = t("handoffPanel.progressReconciling");
+        break;
+      case "committing_source":
+        progressLabelText = t("handoffPanel.progressCommittingSource");
+        break;
+      case "refreshing":
+        progressLabelText = t("handoffPanel.progressRefreshing");
+        break;
+      default:
+        progressLabelText = t("handoffPanel.crossHostSubmittingAction");
+        break;
+    }
+  }
+
+  let submitButtonLabel = t("handoffPanel.forwardAction");
+  if (isCrossHostMode) {
+    submitButtonLabel = submittingHandoff
+      ? t("handoffPanel.crossHostSubmittingAction")
+      : t("handoffPanel.crossHostSubmitAction");
+  } else if (submittingHandoff) {
+    submitButtonLabel = t("handoffPanel.submittingHandoffAction");
+  }
+
+  let returnButtonLabel = "";
+  if (suggestedReturn) {
+    const targetText = formatSuggestedTargetLabel(suggestedReturn);
+    if (submittingHandoff) {
+      returnButtonLabel = t("handoffPanel.submittingHandoffAction");
+    } else if (isCrossHostSuggestedReturn) {
+      returnButtonLabel = t("handoffPanel.returnCrossHostAction", {
+        host: suggestedReturn.hostLabel ?? suggestedReturn.hostId ?? "",
+        target: targetText,
+      });
+    } else {
+      returnButtonLabel = t("handoffPanel.returnToTargetAction", {
+        target: targetText,
+      });
+    }
+  }
+
+  const currentHostDisplayLabel =
+    sourceProbe?.hostLabel?.trim() || hostId?.trim() || localHostChoiceId;
 
   return (
     <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
@@ -1253,6 +2105,115 @@ export const HandoffPanel = memo(function HandoffPanel({
             onPress={() => void loadDetail()}
           />
         </View>
+
+        {/* Migrated-Out Read-Only Banner */}
+        {effectiveMigratedTo ? (
+          <View
+            style={[
+              styles.sectionCard,
+              {
+                backgroundColor: theme.colors.surface1,
+                borderColor: theme.colors.statusWarning,
+              },
+            ]}
+          >
+            <View style={styles.runningGuardHeader}>
+              <Icon name="ArrowUpRight" size={14} color={theme.colors.statusWarning} />
+              <Text style={[styles.runningGuardTitle, { color: theme.colors.foreground }]}>
+                {t("handoffPanel.migratedBannerTitle", {
+                  host: effectiveMigratedTo.targetHostLabel,
+                })}
+              </Text>
+            </View>
+
+            <Text
+              numberOfLines={2}
+              style={[
+                styles.migratedMetaText,
+                { color: theme.colors.foregroundMuted, fontFamily: mono },
+              ]}
+            >
+              {t("handoffPanel.migratedBannerMeta", {
+                branch: effectiveMigratedTo.targetBranch,
+                workspaceId: effectiveMigratedTo.targetWorkspaceId,
+                commit: effectiveMigratedTo.targetCommitSha.slice(0, 7),
+              })}
+            </Text>
+
+            <Text style={[styles.noticeText, { color: theme.colors.foregroundMuted }]}>
+              {t("handoffPanel.migratedBannerDesc")}
+            </Text>
+
+            {unlockConfirmOpen ? (
+              <View
+                style={[
+                  styles.runningGuardCard,
+                  {
+                    backgroundColor: theme.colors.surface2,
+                    borderColor: theme.colors.statusDanger,
+                  },
+                ]}
+              >
+                <Text style={[styles.runningGuardDesc, { color: theme.colors.foreground }]}>
+                  {t("handoffPanel.migratedUnlockConfirmPrompt")}
+                </Text>
+                <View style={styles.rowActions}>
+                  <ActionButton
+                    label={t("handoffPanel.cancelAction")}
+                    variant="ghost"
+                    compactSize
+                    disabled={unlockingBusy}
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() => setUnlockConfirmOpen(false)}
+                  />
+                  <ActionButton
+                    label={
+                      unlockingBusy
+                        ? t("handoffPanel.migratedUnlockingAction")
+                        : t("handoffPanel.migratedUnlockConfirmAction")
+                    }
+                    icon="Unlock"
+                    variant="danger"
+                    compactSize
+                    disabled={unlockingBusy}
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() => void handleForceUnlock()}
+                  />
+                </View>
+              </View>
+            ) : (
+              <View style={styles.rowActions}>
+                <ActionButton
+                  label={t("handoffPanel.migratedOpenTargetAction")}
+                  icon="ExternalLink"
+                  variant="primary"
+                  compactSize
+                  disabled={unlockingBusy}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() =>
+                    handleOpenTargetWorkspace(
+                      effectiveMigratedTo.targetHostId,
+                      effectiveMigratedTo.targetWorkspaceId,
+                    )
+                  }
+                />
+                <ActionButton
+                  label={t("handoffPanel.migratedForceUnlockAction")}
+                  icon="Unlock"
+                  variant="outline"
+                  compactSize
+                  disabled={unlockingBusy}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => setUnlockConfirmOpen(true)}
+                />
+              </View>
+            )}
+          </View>
+        ) : null}
 
         {/* Legacy Read-Only Banner */}
         {readOnlyLegacy ? (
@@ -1772,7 +2733,24 @@ export const HandoffPanel = memo(function HandoffPanel({
         ) : null}
 
         {/* Bottom Routing Action Bar: Return to Previous & Forward to Team / Member */}
-        {!readOnlyLegacy && detail ? (
+        {!readOnlyLegacy && detail && effectiveMigratedTo ? (
+          <View
+            style={[
+              styles.noticeCard,
+              {
+                backgroundColor: theme.colors.surface1,
+                borderColor: theme.colors.border,
+              },
+            ]}
+          >
+            <Icon name="Lock" size={14} color={theme.colors.foregroundMuted} />
+            <Text style={[styles.noticeText, { color: theme.colors.foregroundMuted }]}>
+              {t("handoffPanel.migratedDisabledNotice")}
+            </Text>
+          </View>
+        ) : null}
+
+        {!readOnlyLegacy && detail && !effectiveMigratedTo ? (
           <View
             style={[
               styles.sectionCard,
@@ -1782,6 +2760,300 @@ export const HandoffPanel = memo(function HandoffPanel({
             <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
               {t("handoffPanel.actionBarTitle")}
             </Text>
+
+            {/* Progressive-Enhancement Cross-Host Target Host Selector */}
+            {canShowCrossHostSelector ? (
+              <View style={styles.targetPickerStack}>
+                <Text style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}>
+                  {t("handoffPanel.targetHostLabel")}
+                </Text>
+                <View style={styles.chipsWrap}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: selectedTargetHostId === localHostChoiceId }}
+                    disabled={submittingHandoff}
+                    onPress={() => {
+                      returnPrefillActiveRef.current = false;
+                      setSelectedTargetHostId(localHostChoiceId);
+                      setHandoffFormError(null);
+                      setCrossHostSuccessResult(null);
+                    }}
+                    style={({ pressed }) => [
+                      styles.selectorChip,
+                      {
+                        minHeight: layout.compact ? 36 : 28,
+                        backgroundColor:
+                          selectedTargetHostId === localHostChoiceId
+                            ? theme.colors.surface2
+                            : theme.colors.surface0,
+                        borderColor:
+                          selectedTargetHostId === localHostChoiceId
+                            ? theme.colors.accent
+                            : theme.colors.border,
+                      },
+                      pressed && styles.pressedDim,
+                    ]}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.selectorChipText,
+                        {
+                          color:
+                            selectedTargetHostId === localHostChoiceId
+                              ? theme.colors.foreground
+                              : theme.colors.foregroundMuted,
+                          fontWeight: selectedTargetHostId === localHostChoiceId ? "500" : "400",
+                        },
+                      ]}
+                    >
+                      {t("handoffPanel.targetHostCurrent", { host: currentHostDisplayLabel })}
+                    </Text>
+                  </Pressable>
+
+                  {compatibleTargetHosts.map((hostOpt) => {
+                    const selected = selectedTargetHostId === hostOpt.hostId;
+                    return (
+                      <Pressable
+                        key={hostOpt.hostId}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected }}
+                        disabled={submittingHandoff}
+                        onPress={() => {
+                          returnPrefillActiveRef.current = false;
+                          preflightHostInitRef.current = null;
+                          setSelectedTargetHostId(hostOpt.hostId);
+                          setHandoffFormError(null);
+                          setCrossHostSuccessResult(null);
+                        }}
+                        style={({ pressed }) => [
+                          styles.selectorChip,
+                          {
+                            minHeight: layout.compact ? 36 : 28,
+                            backgroundColor: selected
+                              ? theme.colors.surface2
+                              : theme.colors.surface0,
+                            borderColor: selected ? theme.colors.accent : theme.colors.border,
+                          },
+                          pressed && styles.pressedDim,
+                        ]}
+                      >
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            styles.selectorChipText,
+                            {
+                              color: selected
+                                ? theme.colors.foreground
+                                : theme.colors.foregroundMuted,
+                              fontWeight: selected ? "500" : "400",
+                            },
+                          ]}
+                        >
+                          {hostOpt.hostLabel}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : null}
+
+            {/* Cross-Host Main Checkout Hint */}
+            {isCrossHostMode && sourceProbe?.isMainCheckout ? (
+              <View
+                style={[
+                  styles.crossHostInfoBox,
+                  {
+                    backgroundColor: theme.colors.surface2,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <Icon name="Info" size={14} color={theme.colors.foregroundMuted} />
+                <Text style={[styles.noticeText, { color: theme.colors.foregroundMuted }]}>
+                  {t("handoffPanel.crossHostMainCheckoutHint")}
+                </Text>
+              </View>
+            ) : null}
+
+            {/* Cross-Host Target Project, Clone Path & Branch Plan */}
+            {isCrossHostMode ? (
+              <View style={styles.crossHostConfigStack}>
+                {preflightLoading && !preflightData ? (
+                  <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
+                    {t("handoffPanel.crossHostPreflightLoading")}
+                  </Text>
+                ) : null}
+
+                {preflightError ? (
+                  <Text style={[styles.errorText, { color: theme.colors.statusDanger }]}>
+                    {t("handoffPanel.crossHostPreflightFailed", { error: preflightError })}
+                  </Text>
+                ) : null}
+
+                {preflightData && preflightData.ok ? (
+                  <>
+                    <View style={styles.targetPickerStack}>
+                      <Text style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}>
+                        {t("handoffPanel.targetProjectLabel")}
+                      </Text>
+                      <View style={styles.chipsWrap}>
+                        {preflightData.matchedProjects.map((proj) => {
+                          const selected =
+                            targetMode === "existing_project" &&
+                            selectedTargetProjectId === proj.projectId;
+                          const matchTag =
+                            proj.matchKind === "exact"
+                              ? t("handoffPanel.targetProjectMatchExact")
+                              : t("handoffPanel.targetProjectMatchMatched");
+                          return (
+                            <Pressable
+                              key={proj.projectId}
+                              accessibilityRole="button"
+                              accessibilityState={{ selected }}
+                              disabled={submittingHandoff}
+                              onPress={() => {
+                                setTargetMode("existing_project");
+                                setSelectedTargetProjectId(proj.projectId);
+                                setHandoffFormError(null);
+                              }}
+                              style={({ pressed }) => [
+                                styles.selectorChip,
+                                {
+                                  minHeight: layout.compact ? 36 : 28,
+                                  backgroundColor: selected
+                                    ? theme.colors.surface2
+                                    : theme.colors.surface0,
+                                  borderColor: selected ? theme.colors.accent : theme.colors.border,
+                                },
+                                pressed && styles.pressedDim,
+                              ]}
+                            >
+                              <Text
+                                numberOfLines={1}
+                                style={[
+                                  styles.selectorChipText,
+                                  {
+                                    color: selected
+                                      ? theme.colors.foreground
+                                      : theme.colors.foregroundMuted,
+                                    fontWeight: selected ? "500" : "400",
+                                  },
+                                ]}
+                              >
+                                {proj.projectName} · {matchTag}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: targetMode === "new_project" }}
+                          disabled={submittingHandoff}
+                          onPress={() => {
+                            setTargetMode("new_project");
+                            setHandoffFormError(null);
+                          }}
+                          style={({ pressed }) => [
+                            styles.selectorChip,
+                            {
+                              minHeight: layout.compact ? 36 : 28,
+                              backgroundColor:
+                                targetMode === "new_project"
+                                  ? theme.colors.surface2
+                                  : theme.colors.surface0,
+                              borderColor:
+                                targetMode === "new_project"
+                                  ? theme.colors.accent
+                                  : theme.colors.border,
+                            },
+                            pressed && styles.pressedDim,
+                          ]}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.selectorChipText,
+                              {
+                                color:
+                                  targetMode === "new_project"
+                                    ? theme.colors.foreground
+                                    : theme.colors.foregroundMuted,
+                                fontWeight: targetMode === "new_project" ? "500" : "400",
+                              },
+                            ]}
+                          >
+                            {t("handoffPanel.targetProjectNewOption")}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
+
+                    {targetMode === "new_project" ? (
+                      <View style={styles.targetPickerStack}>
+                        <Text style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}>
+                          {t("handoffPanel.newProjectPathLabel")}
+                        </Text>
+                        <TextInput
+                          value={newProjectPathDraft}
+                          onChangeText={(text) => {
+                            setNewProjectPathDraft(text);
+                            if (handoffFormError) setHandoffFormError(null);
+                          }}
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          placeholder={t("handoffPanel.newProjectPathPlaceholder")}
+                          placeholderTextColor={theme.colors.foregroundMuted}
+                          editable={!submittingHandoff}
+                          style={[
+                            styles.singleLineInput,
+                            {
+                              color: theme.colors.foreground,
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: preflightData.newProjectPathConflict
+                                ? theme.colors.statusWarning
+                                : theme.colors.border,
+                              fontFamily: mono,
+                            },
+                          ]}
+                        />
+                        {preflightData.newProjectPathConflict ? (
+                          <Text style={[styles.errorText, { color: theme.colors.statusWarning }]}>
+                            {t("handoffPanel.crossHostPathConflictWarn")}
+                          </Text>
+                        ) : null}
+                      </View>
+                    ) : null}
+
+                    {branchPlanText ? (
+                      <View
+                        style={[
+                          styles.branchPlanCard,
+                          {
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Text style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}>
+                          {t("handoffPanel.branchPlanLabel")}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.branchPlanText,
+                            { color: theme.colors.foreground, fontFamily: mono },
+                          ]}
+                        >
+                          {branchPlanText}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </>
+                ) : null}
+              </View>
+            ) : null}
 
             <TextInput
               value={handoffNote}
@@ -1957,6 +3229,11 @@ export const HandoffPanel = memo(function HandoffPanel({
                   <Text style={[styles.subHeading, { color: theme.colors.foregroundMuted }]}>
                     {t("handoffPanel.selectMemberLabel")}
                   </Text>
+                  {isCrossHostMode && enabledMembers.length === 0 ? (
+                    <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
+                      {t("handoffPanel.crossHostNoTargetMembers")}
+                    </Text>
+                  ) : null}
                   <View style={styles.chipsWrap}>
                     {enabledMembers.map((member) => {
                       const selected = selectedMemberId === member.id;
@@ -2004,23 +3281,144 @@ export const HandoffPanel = memo(function HandoffPanel({
               )}
             </View>
 
+            {/* Cross-Host Options & Progress */}
+            {isCrossHostMode ? (
+              <View style={styles.crossHostOptionsStack}>
+                <Pressable
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: archiveSource, disabled: submittingHandoff }}
+                  disabled={submittingHandoff}
+                  onPress={() => setArchiveSource((prev) => !prev)}
+                  style={({ pressed }) => [
+                    styles.toggleRow,
+                    { minHeight: layout.compact ? 40 : 32 },
+                    pressed && styles.pressedDim,
+                  ]}
+                >
+                  <Icon
+                    name={archiveSource ? "CheckSquare" : "Square"}
+                    size={16}
+                    color={archiveSource ? theme.colors.accent : theme.colors.foregroundMuted}
+                  />
+                  <Text style={[styles.toggleLabel, { color: theme.colors.foreground }]}>
+                    {t("handoffPanel.optionArchiveSource")}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: autoLaunchAgent, disabled: submittingHandoff }}
+                  disabled={submittingHandoff}
+                  onPress={() => setAutoLaunchAgent((prev) => !prev)}
+                  style={({ pressed }) => [
+                    styles.toggleRow,
+                    { minHeight: layout.compact ? 40 : 32 },
+                    pressed && styles.pressedDim,
+                  ]}
+                >
+                  <Icon
+                    name={autoLaunchAgent ? "CheckSquare" : "Square"}
+                    size={16}
+                    color={autoLaunchAgent ? theme.colors.accent : theme.colors.foregroundMuted}
+                  />
+                  <Text style={[styles.toggleLabel, { color: theme.colors.foreground }]}>
+                    {t("handoffPanel.optionAutoLaunchAgent")}
+                  </Text>
+                </Pressable>
+
+                {progressLabelText ? (
+                  <View
+                    style={[
+                      styles.progressBox,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <View style={styles.progressHeaderRow}>
+                      <Text style={[styles.progressLabel, { color: theme.colors.foreground }]}>
+                        {progressLabelText}
+                      </Text>
+                      <Text
+                        style={[
+                          styles.progressPctText,
+                          { color: theme.colors.foregroundMuted, fontFamily: mono },
+                        ]}
+                      >
+                        {progressPct}%
+                      </Text>
+                    </View>
+                    <View
+                      style={[styles.progressTrack, { backgroundColor: theme.colors.surface2 }]}
+                    >
+                      <View
+                        style={[
+                          styles.progressFill,
+                          {
+                            backgroundColor: theme.colors.accent,
+                            width: `${progressPct}%`,
+                          },
+                        ]}
+                      />
+                    </View>
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+
+            {crossHostSuccessResult ? (
+              <View
+                style={[
+                  styles.runningGuardCard,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.statusSuccess,
+                  },
+                ]}
+              >
+                <View style={styles.runningGuardHeader}>
+                  <Icon name="Check" size={14} color={theme.colors.statusSuccess} />
+                  <Text style={[styles.runningGuardTitle, { color: theme.colors.foreground }]}>
+                    {t("handoffPanel.crossHostSuccessTitle", {
+                      host: crossHostSuccessResult.targetHostLabel,
+                      branch: crossHostSuccessResult.targetBranch,
+                    })}
+                  </Text>
+                </View>
+                <Text style={[styles.runningGuardDesc, { color: theme.colors.foregroundMuted }]}>
+                  {t("handoffPanel.crossHostSuccessHint")}
+                </Text>
+                <View style={styles.rowActions}>
+                  <ActionButton
+                    label={t("handoffPanel.migratedOpenTargetAction")}
+                    icon="ExternalLink"
+                    variant="primary"
+                    compactSize
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() =>
+                      handleOpenTargetWorkspace(
+                        crossHostSuccessResult.targetHostId,
+                        crossHostSuccessResult.targetWorkspaceId,
+                      )
+                    }
+                  />
+                </View>
+              </View>
+            ) : null}
+
             {handoffFormError ? (
               <Text style={[styles.errorText, { color: theme.colors.statusDanger }]}>
                 {handoffFormError}
               </Text>
             ) : null}
 
-            {/* Dual Routing Actions: Return to Previous vs Forward */}
+            {/* Dual Routing Actions: Return to Previous vs Forward / Cross-Host Transfer */}
             <View style={styles.rowActions}>
               {suggestedReturn ? (
                 <ActionButton
-                  label={
-                    submittingHandoff
-                      ? t("handoffPanel.submittingHandoffAction")
-                      : t("handoffPanel.returnToTargetAction", {
-                          target: formatSuggestedTargetLabel(suggestedReturn),
-                        })
-                  }
+                  label={returnButtonLabel}
                   icon="CornerUpLeft"
                   variant={openActionRequiredCount > 0 ? "danger" : "outline"}
                   compactSize
@@ -2031,15 +3429,11 @@ export const HandoffPanel = memo(function HandoffPanel({
                 />
               ) : null}
               <ActionButton
-                label={
-                  submittingHandoff
-                    ? t("handoffPanel.submittingHandoffAction")
-                    : t("handoffPanel.forwardAction")
-                }
+                label={submitButtonLabel}
                 icon="ArrowRightLeft"
                 variant="primary"
                 compactSize
-                disabled={submittingHandoff}
+                disabled={submittingHandoff || (isCrossHostMode && preflightLoading)}
                 theme={theme}
                 compactLayout={layout.compact}
                 onPress={handleForwardHandoff}
@@ -2055,6 +3449,7 @@ export const HandoffPanel = memo(function HandoffPanel({
 export function HandoffWorkspacePanelHost({
   workspaceId,
   host,
+  navigation,
   theme,
   layout,
   tab,
@@ -2064,6 +3459,7 @@ export function HandoffWorkspacePanelHost({
       key={workspaceId}
       workspaceId={workspaceId}
       hostId={host?.id ?? null}
+      navigation={navigation}
       theme={theme}
       layout={layout}
       tab={tab}
@@ -2075,6 +3471,7 @@ export function HandoffFilePanelHost({
   workspaceId,
   file,
   host,
+  navigation,
   theme,
   layout,
   tab,
@@ -2084,6 +3481,7 @@ export function HandoffFilePanelHost({
       key={`${workspaceId}:${file.path}`}
       workspaceId={workspaceId}
       hostId={host?.id ?? null}
+      navigation={navigation}
       theme={theme}
       layout={layout}
       tab={tab}
@@ -2382,6 +3780,76 @@ const styles = StyleSheet.create({
   runningGuardDesc: {
     fontSize: 12,
     lineHeight: 18,
+  },
+  migratedMetaText: {
+    fontSize: 11,
+    lineHeight: 16,
+  },
+  crossHostInfoBox: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 8,
+    padding: 12,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  crossHostConfigStack: {
+    gap: 12,
+  },
+  branchPlanCard: {
+    borderRadius: 8,
+    borderWidth: 1,
+    padding: 12,
+    gap: 4,
+  },
+  branchPlanText: {
+    fontSize: 12,
+    lineHeight: 18,
+  },
+  crossHostOptionsStack: {
+    gap: 4,
+  },
+  toggleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingVertical: 4,
+  },
+  toggleLabel: {
+    fontSize: 12,
+    lineHeight: 18,
+    flex: 1,
+  },
+  progressBox: {
+    borderRadius: 8,
+    borderWidth: 1,
+    padding: 12,
+    gap: 8,
+    marginTop: 4,
+  },
+  progressHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  progressLabel: {
+    fontSize: 12,
+    fontWeight: "500",
+    flex: 1,
+  },
+  progressPctText: {
+    fontSize: 11,
+    fontVariant: ["tabular-nums"],
+  },
+  progressTrack: {
+    height: 4,
+    borderRadius: 999,
+    overflow: "hidden",
+  },
+  progressFill: {
+    height: 4,
+    borderRadius: 999,
   },
   pressedDim: {
     opacity: 0.78,

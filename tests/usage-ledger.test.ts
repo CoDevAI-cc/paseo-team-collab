@@ -14,6 +14,8 @@ import {
 } from "../server/usage-ledger.js";
 import {
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  TEAM_COLLAB_LINEAGE_ID_META_KEY,
+  TEAM_COLLAB_MIGRATED_TO_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
   teamCollabMemberUpsertRpc,
   teamCollabRosterStatusRpc,
@@ -21,6 +23,8 @@ import {
   teamCollabUsageQueryRpc,
   teamCollabWorkspaceAssignRpc,
 } from "../shared/contracts.js";
+import { CacheWarmthInspector } from "../server/cache-warmth.js";
+import { TriageMonitor } from "../server/triage-monitor.js";
 
 function git(cwd: string, args: string[], envOverrides?: Record<string, string>): string {
   return execFileSync("git", args, {
@@ -1232,5 +1236,400 @@ describe("UsageLedger (node:sqlite) & full plugin integration", () => {
     });
 
     ledger.close();
+  });
+
+  it("idempotently migrates handoff_events cross-host columns, merges multi-hop context without seq collision, and derives cross-host return targets", async () => {
+    // 1. Seed pre-cross-host database (has handoff_events without lineage_id / source_host_id)
+    fs.mkdirSync(dataDir, { recursive: true });
+    const preDb = new DatabaseSync(path.join(dataDir, "usage.sqlite"));
+    preDb.exec(`
+      CREATE TABLE handoff_events (
+        handoff_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        action_kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        from_owner_id TEXT,
+        from_owner_name TEXT,
+        from_team_id TEXT,
+        to_target_kind TEXT NOT NULL,
+        to_member_id TEXT,
+        to_member_name TEXT,
+        to_team_id TEXT,
+        note TEXT,
+        checklist_json TEXT,
+        git_branch TEXT,
+        is_dirty INTEGER,
+        dirty_file_count INTEGER,
+        pr_url TEXT,
+        result_summary_snapshot TEXT,
+        changed_files_json TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX idx_handoff_events_workspace_seq ON handoff_events(workspace_id, seq);
+    `);
+    preDb.close();
+
+    const hostARoster = [
+      { id: "alice", name: "Alice", email: "alice@a.local", teams: ["be"], enabled: true },
+    ];
+    const ledgerA = new UsageLedger({ dataDir, getRosterMembers: () => hostARoster });
+
+    // Local events on Host A: seq 1, 2
+    const ev1 = ledgerA.appendHandoffEvent({
+      handoffId: "hof_1",
+      workspaceId: "ws_a",
+      actionKind: "handoff",
+      status: "handed_off",
+      fromOwnerId: "alice",
+      fromOwnerName: "Alice",
+      fromTeamId: "be",
+      toTargetKind: "team",
+      toTeamId: "qa",
+      lineageId: "lin_roundtrip",
+      createdAt: "2026-11-30T01:00:00.000Z",
+    });
+    const ev2 = ledgerA.appendHandoffEvent({
+      handoffId: "hof_2",
+      workspaceId: "ws_a",
+      actionKind: "claim",
+      status: "claimed",
+      fromTeamId: "qa",
+      toTargetKind: "member",
+      toMemberId: "alice",
+      toMemberName: "Alice",
+      lineageId: "lin_roundtrip",
+      createdAt: "2026-11-30T01:05:00.000Z",
+    });
+    const ann1 = ledgerA.addHandoffAnnotation({
+      annotationId: "ann_1",
+      workspaceId: "ws_a",
+      handoffId: "hof_1",
+      anchorType: "file",
+      anchorKey: "src/app.ts",
+      kind: "action_required",
+      authorId: "alice",
+      authorName: "Alice",
+      body: "Check edge case",
+      createdAt: "2026-11-30T01:02:00.000Z",
+    });
+
+    // Simulate Host B receiving A's context (seq 1, 2) + new Host B hop (hof_3 from carol on host_b)
+    const dataDirB = path.join(tempRoot, "host-b-data");
+    const hostBRoster = [
+      { id: "carol", name: "Carol", email: "carol@b.local", teams: ["qa"], enabled: true },
+    ];
+    const ledgerB = new UsageLedger({ dataDir: dataDirB, getRosterMembers: () => hostBRoster });
+
+    ledgerB.mergeCrossHostHandoffContext({
+      workspaceId: "ws_b",
+      lineageId: "lin_roundtrip",
+      events: [ev1, ev2],
+      annotations: [ann1],
+      incomingEvent: {
+        handoffId: "hof_from_a_to_b",
+        workspaceId: "ws_b",
+        actionKind: "handoff",
+        status: "handed_off",
+        fromOwnerId: "alice",
+        fromOwnerName: "Alice",
+        fromTeamId: "be",
+        toTargetKind: "team",
+        toTeamId: "qa",
+        lineageId: "lin_roundtrip",
+        sourceHostId: "host_a",
+        targetHostId: "host_b",
+        targetWorkspaceId: "ws_b",
+        createdAt: "2026-11-30T02:00:00.000Z",
+      },
+    });
+
+    // On Host B, Carol is NOT alice and alice is NOT in Host B's roster -> suggest cross-host return to host_a + alice
+    const returnOnB = ledgerB.deriveSuggestedReturnTarget("ws_b", {
+      actorMemberId: "carol",
+      currentHostId: "host_b",
+    });
+    expect(returnOnB).toEqual({
+      targetKind: "member",
+      memberId: "alice",
+      memberName: "Alice",
+      teamId: "be",
+      sourceHandoffId: "hof_from_a_to_b",
+      hostId: "host_a",
+    });
+
+    // Carol resolves ann_1 and hands back to Host A
+    ledgerB.resolveHandoffAnnotation({
+      workspaceId: "ws_b",
+      annotationId: "ann_1",
+      status: "resolved",
+      actorId: "carol",
+      actorName: "Carol",
+      resolutionNote: "Fixed on Host B",
+      resolvedAt: "2026-11-30T02:30:00.000Z",
+    });
+    const evB4 = ledgerB.appendHandoffEvent({
+      handoffId: "hof_from_b_claim",
+      workspaceId: "ws_b",
+      actionKind: "claim",
+      status: "claimed",
+      fromTeamId: "qa",
+      toTargetKind: "member",
+      toMemberId: "carol",
+      toMemberName: "Carol",
+      lineageId: "lin_roundtrip",
+      createdAt: "2026-11-30T02:35:00.000Z",
+    });
+
+    // Host A receives round-trip back: ev1, ev2 already exist on A; hof_from_a_to_b & evB4 must be renumbered to seq 3, 4 without collision
+    const bEvents = ledgerB.listWorkspaceHandoffEvents("ws_b");
+    const bAnns = ledgerB.listWorkspaceAnnotations("ws_b");
+    ledgerA.mergeCrossHostHandoffContext({
+      workspaceId: "ws_a",
+      lineageId: "lin_roundtrip",
+      events: bEvents,
+      annotations: bAnns,
+      incomingEvent: {
+        handoffId: "hof_from_b_to_a",
+        workspaceId: "ws_a",
+        actionKind: "handoff",
+        status: "handed_off",
+        fromOwnerId: "carol",
+        fromOwnerName: "Carol",
+        fromTeamId: "qa",
+        toTargetKind: "member",
+        toMemberId: "alice",
+        toMemberName: "Alice",
+        lineageId: "lin_roundtrip",
+        sourceHostId: "host_b",
+        targetHostId: "host_a",
+        targetWorkspaceId: "ws_a",
+        createdAt: "2026-11-30T03:00:00.000Z",
+      },
+    });
+
+    const eventsOnA = ledgerA.listWorkspaceHandoffEvents("ws_a");
+    expect(eventsOnA.map((e) => e.seq)).toEqual([5, 4, 3, 2, 1]);
+    expect(eventsOnA[0].handoffId).toBe("hof_from_b_to_a");
+    expect(eventsOnA[0].sourceHostId).toBe("host_b");
+    expect(eventsOnA[0].lineageId).toBe("lin_roundtrip");
+    expect(evB4.handoffId).toBe("hof_from_b_claim");
+
+    const annsOnA = ledgerA.listWorkspaceAnnotations("ws_a");
+    expect(annsOnA).toHaveLength(1);
+    expect(annsOnA[0].status).toBe("resolved");
+    expect(annsOnA[0].resolvedById).toBe("carol");
+
+    // Cross-host transfer idempotency store
+    ledgerB.upsertCrossHostTransfer({
+      transferId: "xfr_test_1",
+      status: "succeeded",
+      importResult: {
+        transferId: "xfr_test_1",
+        lineageId: "lin_roundtrip",
+        targetHostId: "host_b",
+        targetHostLabel: "Host B",
+        targetProjectId: "proj_b",
+        targetWorkspaceId: "ws_b",
+        targetWorkspacePath: "/tmp/wt",
+        targetBranch: "feat/x",
+        targetCommitSha: "abc1234",
+        branchResolution: "create",
+        reusedWorkspace: false,
+        createdNewProject: false,
+        mirrorSynced: true,
+        launchedAgentId: null,
+        completedAt: "2026-11-30T02:00:00.000Z",
+      },
+    });
+    const xfr = ledgerB.getCrossHostTransfer("xfr_test_1");
+    expect(xfr?.status).toBe("succeeded");
+    expect(xfr?.importResult?.targetWorkspaceId).toBe("ws_b");
+
+    // buildWorkspaceHandoffBriefs & recordWorkspaceHandoff pass through lineageId and migratedTo
+    const migratedMeta = {
+      targetHostId: "host_b",
+      targetHostLabel: "Host B",
+      targetWorkspaceId: "ws_b",
+      targetBranch: "feat/x",
+      targetCommitSha: "abc1234",
+      lineageId: "lin_meta_only",
+      transferId: "xfr_meta",
+      migratedAt: "2026-11-30T04:00:00.000Z",
+    };
+    const recHandoff = ledgerA.recordWorkspaceHandoff({
+      workspaceId: "ws_migrated_only",
+      previousOwner: { id: "alice", name: "Alice" },
+      currentOwner: null,
+      lineageId: "lin_meta_only",
+      migratedTo: migratedMeta,
+    });
+    expect(recHandoff.lineageId).toBe("lin_meta_only");
+    expect(recHandoff.migratedTo).toEqual(migratedMeta);
+
+    const monitor = new TriageMonitor({
+      usageLedger: ledgerA,
+      cacheWarmth: new CacheWarmthInspector(),
+      getPolicies: () => DEFAULT_TEAM_COLLAB_SETTINGS,
+    });
+    const briefs = await monitor.buildWorkspaceHandoffBriefs([
+      {
+        id: "ws_meta_only",
+        metadata: {
+          [TEAM_COLLAB_LINEAGE_ID_META_KEY]: "lin_meta_only",
+          [TEAM_COLLAB_MIGRATED_TO_META_KEY]: migratedMeta,
+        },
+      },
+    ]);
+    expect(briefs).toHaveLength(1);
+    expect(briefs[0].lineageId).toBe("lin_meta_only");
+    expect(briefs[0].migratedTo).toEqual(migratedMeta);
+
+    // Explicit null TEAM_COLLAB_MIGRATED_TO_META_KEY in metadata MUST NOT fall back to SQLite handoff.migratedTo
+    const explicitNullBriefs = await monitor.buildWorkspaceHandoffBriefs([
+      {
+        id: "ws_migrated_only",
+        metadata: {
+          [TEAM_COLLAB_LINEAGE_ID_META_KEY]: "lin_meta_only",
+          [TEAM_COLLAB_MIGRATED_TO_META_KEY]: null,
+        },
+      },
+    ]);
+    expect(explicitNullBriefs).toHaveLength(1);
+    expect(explicitNullBriefs[0].migratedTo).toBeUndefined();
+
+    // Missing TEAM_COLLAB_MIGRATED_TO_META_KEY still falls back to SQLite handoff.migratedTo
+    const fallbackBriefs = await monitor.buildWorkspaceHandoffBriefs([
+      {
+        id: "ws_migrated_only",
+        metadata: {
+          [TEAM_COLLAB_LINEAGE_ID_META_KEY]: "lin_meta_only",
+        },
+      },
+    ]);
+    expect(fallbackBriefs).toHaveLength(1);
+    expect(fallbackBriefs[0].migratedTo).toEqual(migratedMeta);
+
+    // clearWorkspaceMigratedTo clears migrated_to_json in SQLite
+    ledgerA.clearWorkspaceMigratedTo("ws_migrated_only");
+    expect(
+      ledgerA.listWorkspaceHandoffs(["ws_migrated_only"]).get("ws_migrated_only")?.migratedTo,
+    ).toBeUndefined();
+
+    // mergeCrossHostHandoffContext clears migrated_to_json even when events and incomingEvent are empty
+    ledgerA.recordWorkspaceHandoff({
+      workspaceId: "ws_reuse_clear",
+      previousOwner: { id: "alice", name: "Alice" },
+      currentOwner: null,
+      lineageId: "lin_reuse_clear",
+      migratedTo: migratedMeta,
+    });
+    expect(
+      ledgerA.listWorkspaceHandoffs(["ws_reuse_clear"]).get("ws_reuse_clear")?.migratedTo,
+    ).toEqual(migratedMeta);
+    ledgerA.mergeCrossHostHandoffContext({
+      workspaceId: "ws_reuse_clear",
+      lineageId: "lin_reuse_clear",
+      events: [],
+      annotations: [],
+    });
+    expect(
+      ledgerA.listWorkspaceHandoffs(["ws_reuse_clear"]).get("ws_reuse_clear")?.migratedTo,
+    ).toBeUndefined();
+
+    // Annotation merge timestamp guard: stale 'open' payload must NOT revert locally resolved annotation
+    const staleOpenAnn = ledgerA.addHandoffAnnotation({
+      annotationId: "ann_ts_guard",
+      workspaceId: "ws_ann_guard",
+      handoffId: "hof_g1",
+      anchorType: "file",
+      anchorKey: "a.ts",
+      kind: "action_required",
+      authorId: "alice",
+      authorName: "Alice",
+      body: "Fix race",
+      createdAt: "2026-11-30T01:00:00.000Z",
+    });
+    ledgerA.resolveHandoffAnnotation({
+      workspaceId: "ws_ann_guard",
+      annotationId: "ann_ts_guard",
+      status: "resolved",
+      actorId: "bob",
+      actorName: "Bob",
+      resolutionNote: "Fixed locally",
+      resolvedAt: "2026-11-30T03:00:00.000Z",
+    });
+    ledgerA.mergeCrossHostHandoffContext({
+      workspaceId: "ws_ann_guard",
+      lineageId: "lin_ann_guard",
+      events: [],
+      annotations: [staleOpenAnn],
+    });
+    const guardList = ledgerA.listWorkspaceAnnotations("ws_ann_guard");
+    expect(guardList).toHaveLength(1);
+    expect(guardList[0].status).toBe("resolved");
+    expect(guardList[0].resolvedById).toBe("bob");
+
+    // Equal timestamp tie-breaker prefers 'resolved' over 'open'
+    ledgerA.addHandoffAnnotation({
+      annotationId: "ann_tie",
+      workspaceId: "ws_ann_guard",
+      handoffId: "hof_g1",
+      anchorType: "file",
+      anchorKey: "b.ts",
+      kind: "question",
+      authorId: "alice",
+      authorName: "Alice",
+      body: "Tie check",
+      createdAt: "2026-11-30T04:00:00.000Z",
+    });
+    ledgerA.mergeCrossHostHandoffContext({
+      workspaceId: "ws_ann_guard",
+      lineageId: "lin_ann_guard",
+      events: [],
+      annotations: [
+        {
+          annotationId: "ann_tie",
+          workspaceId: "ws_ann_guard",
+          handoffId: "hof_g1",
+          anchorType: "file",
+          anchorKey: "b.ts",
+          kind: "question",
+          status: "resolved",
+          authorId: "alice",
+          authorName: "Alice",
+          authorTeamId: null,
+          body: "Tie check",
+          resolutionNote: "Done at same ts",
+          resolvedById: "carol",
+          resolvedByName: "Carol",
+          createdAt: "2026-11-30T04:00:00.000Z",
+          resolvedAt: "2026-11-30T04:00:00.000Z",
+        },
+      ],
+    });
+    const tieAnn = ledgerA
+      .listWorkspaceAnnotations("ws_ann_guard")
+      .find((a) => a.annotationId === "ann_tie");
+    expect(tieAnn?.status).toBe("resolved");
+    expect(tieAnn?.resolvedById).toBe("carol");
+
+    // Cross-host source commit idempotency store
+    ledgerA.saveCrossHostSourceCommit({
+      transferId: "xfr_src_commit_1",
+      workspaceId: "ws_migrated_only",
+      archived: true,
+      migratedTo: migratedMeta,
+      event: ev1,
+      committedAt: "2026-11-30T04:05:00.000Z",
+    });
+    const savedCommit = ledgerA.getCrossHostSourceCommit("xfr_src_commit_1");
+    expect(savedCommit?.workspaceId).toBe("ws_migrated_only");
+    expect(savedCommit?.archived).toBe(true);
+    expect(savedCommit?.migratedTo).toEqual(migratedMeta);
+    expect(savedCommit?.event?.handoffId).toBe(ev1.handoffId);
+
+    ledgerA.close();
+    ledgerB.close();
   });
 });

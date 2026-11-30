@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import path from "node:path";
 import type {
@@ -13,14 +14,21 @@ import {
   isTeamWorkspaceLabel,
   MEMBER_ID_PATTERN,
   normalizeTeamSlug,
+  parseWorkspaceMigratedToMetadata,
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
   SYSTEM_BOT_MEMBER_ID,
+  TEAM_COLLAB_COLOR_META_KEY,
+  TEAM_COLLAB_ICON_META_KEY,
+  TEAM_COLLAB_LINEAGE_ID_META_KEY,
+  TEAM_COLLAB_MIGRATED_TO_META_KEY,
+  TEAM_COLLAB_NOTE_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
   TEAM_COLLAB_PENDING_TEAM_META_KEY,
   type HandoffBlockedRunningAgent,
   type HandoffConflictInfo,
   type HandoffTargetKind,
+  type MigratedToMetadata,
   type PendingTeamHandoffStatus,
   type PendingTeamMetadata,
   type TeamCollabPolicies,
@@ -735,6 +743,18 @@ function buildUnclaimedGuardSystemPrompt(reason: "unclaimed" | "shared_main_chec
   ].join("\n");
 }
 
+function buildMigratedGuardSystemPrompt(migratedTo: MigratedToMetadata): string {
+  return [
+    `[Team Collab Guard] 当前工作区已迁出至主机「${migratedTo.targetHostLabel}」的分支 \`${migratedTo.targetBranch}\`（工作区 ${migratedTo.targetWorkspaceId}），当前本地副本处于只读锁定态。`,
+    "严禁执行 `git commit`、`git push`、`gh pr create` 或 `tea pr create`。",
+    "请前往目标主机继续开发；若目标主机已失联，可先在 Handoff 面板执行「强制本地解锁」后再恢复本地提交。",
+  ].join("\n");
+}
+
+function buildMigratedPermissionDenyMessage(migratedTo: MigratedToMetadata): string {
+  return `Team Collab 已拦截该操作：当前工作区已迁出至主机「${migratedTo.targetHostLabel}」（分支 ${migratedTo.targetBranch}），本地已锁定为只读态。请前往目标主机工作区继续操作，或在 Handoff 面板点击「强制本地解锁」恢复本地开发。`;
+}
+
 function buildPermissionDenyMessage(reason: "unclaimed" | "shared_main_checkout"): string {
   if (reason === "shared_main_checkout") {
     return "Team Collab 已拦截该操作：当前目录为多人共享的 Git 主检出目录（非独立 Worktree），禁止直接执行 git commit / push 或创建 PR。请切换到独立 Worktree 工作区后操作。";
@@ -774,6 +794,12 @@ interface CachedWorkspaceEntry {
   normalizedCwd: string;
   owner: WorkspaceOwnerMetadata | null;
   pendingTeam: PendingTeamMetadata | null;
+  migratedTo: MigratedToMetadata | null;
+}
+
+interface LockContextState {
+  projectKeys: Set<string>;
+  workspaceKeys: Set<string>;
 }
 
 export interface AttributionGuardOptions {
@@ -862,7 +888,9 @@ export class AttributionGuard {
   private readonly agentLabelsById = new Map<string, Record<string, string>>();
   private readonly explicitlyClearedAgentIds = new Set<string>();
   private readonly pendingReloadAgentIds = new Set<string>();
+  private readonly projectMutationLanes = new Map<string, Promise<unknown>>();
   private readonly workspaceMutationLanes = new Map<string, Promise<unknown>>();
+  private readonly lockContextStorage = new AsyncLocalStorage<LockContextState>();
   private readonly lastCommittedHandoffIdByWorkspace = new Map<string, string>();
   private readonly gitInspectCache = new Map<
     string,
@@ -881,25 +909,78 @@ export class AttributionGuard {
       options.interruptPollIntervalMs ?? DEFAULT_INTERRUPT_POLL_INTERVAL_MS;
   }
 
-  async runWorkspaceMutation<T>(workspaceId: string, fn: () => Promise<T>): Promise<T> {
-    const key = workspaceId.trim() || "__default__";
-    const previous = this.workspaceMutationLanes.get(key) ?? Promise.resolve();
+  private async acquireLane<T>(
+    lanes: Map<string, Promise<unknown>>,
+    key: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const previous = lanes.get(key) ?? Promise.resolve();
     let release!: () => void;
     const current = new Promise<void>((resolve) => {
       release = resolve;
     });
     const queued = previous.then(() => current);
-    this.workspaceMutationLanes.set(key, queued);
+    lanes.set(key, queued);
 
     await previous.catch(() => {});
     try {
       return await fn();
     } finally {
       release();
-      if (this.workspaceMutationLanes.get(key) === queued) {
-        this.workspaceMutationLanes.delete(key);
+      if (lanes.get(key) === queued) {
+        lanes.delete(key);
       }
     }
+  }
+
+  /** Acquires a project-level mutex lane. Must never be acquired inside a workspace lock (partial order: project -> workspace). */
+  async runProjectMutation<T>(projectLockKey: string, fn: () => Promise<T>): Promise<T> {
+    const key = projectLockKey.trim() || "project:__default__";
+    const currentCtx = this.lockContextStorage.getStore();
+    if (currentCtx && currentCtx.workspaceKeys.size > 0) {
+      throw new Error(
+        `Lock order violation: cannot acquire project lock '${key}' while holding workspace lock(s)`,
+      );
+    }
+    if (currentCtx?.projectKeys.has(key)) {
+      return fn();
+    }
+    return this.acquireLane(this.projectMutationLanes, key, () => {
+      const nextCtx: LockContextState = {
+        projectKeys: new Set([...(currentCtx?.projectKeys ?? []), key]),
+        workspaceKeys: new Set(currentCtx?.workspaceKeys ?? []),
+      };
+      return this.lockContextStorage.run(nextCtx, fn);
+    });
+  }
+
+  async runWorkspaceMutation<T>(workspaceId: string, fn: () => Promise<T>): Promise<T> {
+    const key = workspaceId.trim() || "__default__";
+    const currentCtx = this.lockContextStorage.getStore();
+    if (currentCtx?.workspaceKeys.has(key)) {
+      return fn();
+    }
+    return this.acquireLane(this.workspaceMutationLanes, key, () => {
+      const nextCtx: LockContextState = {
+        projectKeys: new Set(currentCtx?.projectKeys ?? []),
+        workspaceKeys: new Set([...(currentCtx?.workspaceKeys ?? []), key]),
+      };
+      return this.lockContextStorage.run(nextCtx, fn);
+    });
+  }
+
+  /** Acquires project lock first and workspace lock second (when `workspaceId` is present), enforcing global deadlock-free partial order. */
+  async runProjectAndWorkspaceMutation<T>(
+    projectLockKey: string,
+    workspaceId: string | null | undefined,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    return this.runProjectMutation(projectLockKey, () => {
+      if (!workspaceId || !workspaceId.trim()) {
+        return fn();
+      }
+      return this.runWorkspaceMutation(workspaceId, fn);
+    });
   }
 
   private getRoster(): TeamMemberProfile[] {
@@ -911,6 +992,7 @@ export class AttributionGuard {
     cwd: string,
     owner: WorkspaceOwnerMetadata | null,
     pendingTeam: PendingTeamMetadata | null = null,
+    migratedTo: MigratedToMetadata | null = null,
   ) {
     const prev = this.workspaceById.get(workspaceId);
     const normalizedCwd = cwd ? normalizeFsPath(cwd) : "";
@@ -931,6 +1013,7 @@ export class AttributionGuard {
       normalizedCwd,
       owner,
       pendingTeam,
+      migratedTo,
     });
     if (normalizedCwd) {
       let idSet = this.workspaceIdsByCwd.get(normalizedCwd);
@@ -1039,7 +1122,8 @@ export class AttributionGuard {
         if (!wsCwd) continue;
         const owner = parseWorkspaceOwnerMetadata(entry.metadata);
         const pendingTeam = parseWorkspacePendingTeamMetadata(entry.metadata);
-        this.cacheWorkspace(entry.id, wsCwd, owner, pendingTeam);
+        const migratedTo = parseWorkspaceMigratedToMetadata(entry.metadata);
+        this.cacheWorkspace(entry.id, wsCwd, owner, pendingTeam, migratedTo);
         await this.syncWorkspaceOwnerLabel(
           entry.id,
           owner,
@@ -1071,7 +1155,8 @@ export class AttributionGuard {
       const cwd = snap.workspaceDirectory ?? snap.projectRootPath ?? "";
       const owner = parseWorkspaceOwnerMetadata(snap.metadata);
       const pendingTeam = parseWorkspacePendingTeamMetadata(snap.metadata);
-      this.cacheWorkspace(workspaceId, cwd, owner, pendingTeam);
+      const migratedTo = parseWorkspaceMigratedToMetadata(snap.metadata);
+      this.cacheWorkspace(workspaceId, cwd, owner, pendingTeam, migratedTo);
       return this.workspaceById.get(workspaceId) ?? null;
     } catch {
       return null;
@@ -1437,6 +1522,12 @@ export class AttributionGuard {
         throw new Error(`Workspace not found: ${input.workspaceId}`);
       }
       const workspaceCwd = snap.workspaceDirectory ?? snap.projectRootPath;
+      const migratedTo = parseWorkspaceMigratedToMetadata(snap.metadata);
+      if (migratedTo) {
+        throw new Error(
+          `Workspace has been migrated to ${migratedTo.targetHostLabel}; unlock locally before reassigning owner.`,
+        );
+      }
       const nowIso = new Date().toISOString();
 
       let nextOwner: WorkspaceOwnerMetadata | null = null;
@@ -1526,6 +1617,28 @@ export class AttributionGuard {
     const workspaceCwd = snap.workspaceDirectory ?? snap.projectRootPath ?? "";
     const previousOwner = parseWorkspaceOwnerMetadata(snap.metadata);
     const previousPendingTeam = parseWorkspacePendingTeamMetadata(snap.metadata);
+    const migratedTo = parseWorkspaceMigratedToMetadata(snap.metadata);
+    if (migratedTo) {
+      return {
+        ok: false,
+        workspaceId: input.workspaceId,
+        workspaceCwd,
+        previousOwner,
+        previousPendingTeam,
+        owner: previousOwner,
+        pendingTeam: previousPendingTeam,
+        gitConfigured: false,
+        isWorktree: false,
+        blockedByRunningAgents: [],
+        conflict: {
+          reason: "handoff_changed",
+          currentHandoffId: previousPendingTeam?.handoffId ?? null,
+          currentOwner: previousOwner,
+          currentPendingTeam: previousPendingTeam,
+          message: `Workspace has been migrated to ${migratedTo.targetHostLabel}; unlock locally before handing off.`,
+        },
+      };
+    }
     const effectiveCurrentHandoffId =
       this.lastCommittedHandoffIdByWorkspace.get(input.workspaceId) ??
       previousPendingTeam?.handoffId ??
@@ -1717,6 +1830,27 @@ export class AttributionGuard {
     const workspaceCwd = snap.workspaceDirectory ?? snap.projectRootPath ?? "";
     const previousOwner = parseWorkspaceOwnerMetadata(snap.metadata);
     const previousPendingTeam = parseWorkspacePendingTeamMetadata(snap.metadata);
+    const migratedTo = parseWorkspaceMigratedToMetadata(snap.metadata);
+    if (migratedTo) {
+      return {
+        claimed: false,
+        workspaceId: input.workspaceId,
+        workspaceCwd,
+        previousOwner,
+        previousPendingTeam,
+        owner: previousOwner,
+        pendingTeam: previousPendingTeam,
+        gitConfigured: false,
+        isWorktree: false,
+        conflict: {
+          reason: "handoff_changed",
+          currentHandoffId: previousPendingTeam?.handoffId ?? null,
+          currentOwner: previousOwner,
+          currentPendingTeam: previousPendingTeam,
+          message: `Workspace has been migrated to ${migratedTo.targetHostLabel}; unlock locally before claiming.`,
+        },
+      };
+    }
     const effectiveCurrentHandoffId =
       this.lastCommittedHandoffIdByWorkspace.get(input.workspaceId) ??
       previousPendingTeam?.handoffId ??
@@ -1937,7 +2071,8 @@ export class AttributionGuard {
     const { workspace } = payload;
     const owner = parseWorkspaceOwnerMetadata(workspace.metadata);
     const pendingTeam = parseWorkspacePendingTeamMetadata(workspace.metadata);
-    this.cacheWorkspace(workspace.id, workspace.cwd, owner, pendingTeam);
+    const migratedTo = parseWorkspaceMigratedToMetadata(workspace.metadata);
+    this.cacheWorkspace(workspace.id, workspace.cwd, owner, pendingTeam, migratedTo);
     if (owner || pendingTeam) {
       await this.syncWorkspaceOwnerLabel(
         workspace.id,
@@ -1948,7 +2083,7 @@ export class AttributionGuard {
       );
     }
 
-    if (owner?.kind === "member" && workspace.cwd) {
+    if (owner?.kind === "member" && workspace.cwd && !migratedTo) {
       const roster = this.getRoster();
       const member = roster.find((m) => m.id === owner.id) ?? {
         id: owner.id,
@@ -2044,6 +2179,175 @@ export class AttributionGuard {
     };
   }
 
+  private async resolveWorkspaceMigratedTo(
+    workspaceId: string | null | undefined,
+    cwd: string | null | undefined,
+    paseo?: PaseoApiType | null,
+  ): Promise<MigratedToMetadata | null> {
+    if (workspaceId) {
+      if (paseo?.workspaces?.ref) {
+        try {
+          const handle = paseo.workspaces.ref(workspaceId);
+          const snap = (await handle.refresh?.().catch(() => null)) ?? handle.current?.() ?? null;
+          if (snap && !snap.archivingAt) {
+            const migrated = parseWorkspaceMigratedToMetadata(snap.metadata);
+            const snapCwd = snap.workspaceDirectory ?? snap.projectRootPath ?? cwd ?? "";
+            this.cacheWorkspace(
+              workspaceId,
+              snapCwd,
+              parseWorkspaceOwnerMetadata(snap.metadata),
+              parseWorkspacePendingTeamMetadata(snap.metadata),
+              migrated,
+            );
+            return migrated;
+          }
+        } catch {
+          // Fall back to cache
+        }
+      }
+      const cached = this.workspaceById.get(workspaceId);
+      if (cached) {
+        return cached.migratedTo;
+      }
+    }
+    if (cwd) {
+      const ws = await this.lookupWorkspaceByCwd(cwd, paseo);
+      if (ws) {
+        return ws.migratedTo;
+      }
+    }
+    return null;
+  }
+
+  /** Locks a source workspace after cross-host migration and clears local git credentials. */
+  async lockWorkspaceForMigrationUnlocked(
+    input: {
+      workspaceId: string;
+      lineageId: string;
+      migratedTo: MigratedToMetadata;
+    },
+    paseo: PaseoApiType,
+  ): Promise<{ workspaceCwd: string; labels?: readonly unknown[] }> {
+    const handle = paseo.workspaces.ref(input.workspaceId);
+    const snap = (await handle.refresh().catch(() => null)) ?? handle.current?.() ?? null;
+    if (!snap) {
+      throw new Error(`Workspace not found: ${input.workspaceId}`);
+    }
+    const workspaceCwd = snap.workspaceDirectory ?? snap.projectRootPath ?? "";
+    await handle.setMetadata({
+      [TEAM_COLLAB_MIGRATED_TO_META_KEY]: input.migratedTo,
+      [TEAM_COLLAB_LINEAGE_ID_META_KEY]: input.lineageId,
+      [TEAM_COLLAB_OWNER_META_KEY]: null,
+      [TEAM_COLLAB_PENDING_TEAM_META_KEY]: null,
+    });
+    this.cacheWorkspace(input.workspaceId, workspaceCwd, null, null, input.migratedTo);
+    await this.syncWorkspaceOwnerLabel(
+      input.workspaceId,
+      null,
+      (snap as { labels?: readonly unknown[] }).labels,
+      paseo,
+      null,
+    );
+    if (workspaceCwd) {
+      await this.gitConfigurator.clearOwnerFromWorktree(workspaceCwd).catch(() => {});
+    }
+    await this.propagateOwnerToWorkspaceAgents(input.workspaceId, workspaceCwd, null, paseo);
+    return {
+      workspaceCwd,
+      labels: (snap as { labels?: readonly unknown[] }).labels,
+    };
+  }
+
+  /** Unlocks a locally migrated-out workspace by clearing `team-collab.migrated-to`. */
+  async unlockWorkspaceMigrationUnlocked(
+    input: { workspaceId: string },
+    paseo: PaseoApiType,
+  ): Promise<{ unlocked: boolean; previousMigratedTo: MigratedToMetadata | null }> {
+    const handle = paseo.workspaces.ref(input.workspaceId);
+    const snap = (await handle.refresh().catch(() => null)) ?? handle.current?.() ?? null;
+    if (!snap) {
+      throw new Error(`Workspace not found: ${input.workspaceId}`);
+    }
+    const workspaceCwd = snap.workspaceDirectory ?? snap.projectRootPath ?? "";
+    const previousMigratedTo = parseWorkspaceMigratedToMetadata(snap.metadata);
+    if (!previousMigratedTo) {
+      return { unlocked: false, previousMigratedTo: null };
+    }
+    await handle.setMetadata({
+      [TEAM_COLLAB_MIGRATED_TO_META_KEY]: null,
+    });
+    this.cacheWorkspace(
+      input.workspaceId,
+      workspaceCwd,
+      parseWorkspaceOwnerMetadata(snap.metadata),
+      parseWorkspacePendingTeamMetadata(snap.metadata),
+      null,
+    );
+    return { unlocked: true, previousMigratedTo };
+  }
+
+  /** Applies metadata and git owner credentials when reusing an unarchived `lineageId` worktree on round-trip. */
+  async applyCrossHostLandingMetadataUnlocked(
+    input: {
+      workspaceId: string;
+      lineageId: string;
+      owner: WorkspaceOwnerMetadata | null;
+      pendingTeam: PendingTeamMetadata | null;
+      note?: string | null;
+      icon?: string | null;
+      color?: string | null;
+    },
+    paseo: PaseoApiType,
+  ): Promise<void> {
+    const handle = paseo.workspaces.ref(input.workspaceId);
+    const snap = (await handle.refresh().catch(() => null)) ?? handle.current?.() ?? null;
+    if (!snap) {
+      throw new Error(`Workspace not found: ${input.workspaceId}`);
+    }
+    const workspaceCwd = snap.workspaceDirectory ?? snap.projectRootPath ?? "";
+    const patch: Record<string, unknown> = {
+      [TEAM_COLLAB_MIGRATED_TO_META_KEY]: null,
+      [TEAM_COLLAB_LINEAGE_ID_META_KEY]: input.lineageId,
+      [TEAM_COLLAB_OWNER_META_KEY]: input.owner,
+      [TEAM_COLLAB_PENDING_TEAM_META_KEY]: input.pendingTeam,
+    };
+    if (input.note !== undefined) patch[TEAM_COLLAB_NOTE_META_KEY] = input.note;
+    if (input.icon !== undefined) patch[TEAM_COLLAB_ICON_META_KEY] = input.icon;
+    if (input.color !== undefined) patch[TEAM_COLLAB_COLOR_META_KEY] = input.color;
+
+    await handle.setMetadata(
+      patch as Parameters<ReturnType<PaseoApiType["workspaces"]["ref"]>["setMetadata"]>[0],
+    );
+    this.cacheWorkspace(input.workspaceId, workspaceCwd, input.owner, input.pendingTeam, null);
+    await this.syncWorkspaceOwnerLabel(
+      input.workspaceId,
+      input.owner,
+      (snap as { labels?: readonly unknown[] }).labels,
+      paseo,
+      input.pendingTeam,
+    );
+
+    if (input.owner?.kind === "member" && workspaceCwd) {
+      const roster = this.getRoster();
+      const member = roster.find((m) => m.id === input.owner!.id) ?? {
+        id: input.owner.id,
+        name: input.owner.name,
+        email: input.owner.email,
+        enabled: true,
+      };
+      const secrets = this.secretStore.getMemberSecrets(input.owner.id);
+      const policies = this.getPolicies();
+      await this.gitConfigurator
+        .applyOwnerToWorktree(workspaceCwd, member, secrets, {
+          allowMainCheckout: policies.allowSharedLocalCheckoutCommit,
+        })
+        .catch(() => {});
+    } else if (workspaceCwd) {
+      await this.gitConfigurator.clearOwnerFromWorktree(workspaceCwd).catch(() => {});
+    }
+    await this.propagateOwnerToWorkspaceAgents(input.workspaceId, workspaceCwd, input.owner, paseo);
+  }
+
   async handleAgentOpenBefore(
     payload: PluginHookPayload<"agent.open.before">,
     context: PluginHookContext,
@@ -2056,7 +2360,7 @@ export class AttributionGuard {
       this.agentLabelsById.set(request.agentId, { ...request.labels });
     }
 
-    const { owner } = await this.resolveAgentEffectiveOwner(
+    const { owner, workspaceId, cwd } = await this.resolveAgentEffectiveOwner(
       {
         id: request.agentId,
         workspaceId: request.workspaceId,
@@ -2074,6 +2378,25 @@ export class AttributionGuard {
     stripManagedSessionEnv(nextEnv, this.secretStore.dataDir);
 
     let nextAppendPrompt = request.appendSystemPrompt ? [...request.appendSystemPrompt] : undefined;
+
+    const migratedTo = await this.resolveWorkspaceMigratedTo(
+      workspaceId ?? request.workspaceId,
+      cwd ?? request.cwd,
+      context.paseo,
+    );
+    if (migratedTo) {
+      if (request.purpose === "interactive") {
+        nextAppendPrompt = [
+          ...(nextAppendPrompt ?? []),
+          buildMigratedGuardSystemPrompt(migratedTo),
+        ];
+      }
+      return {
+        ...request,
+        env: nextEnv,
+        ...(nextAppendPrompt ? { appendSystemPrompt: nextAppendPrompt } : {}),
+      };
+    }
 
     const gitInfo = await this.gitConfigurator.inspectGitDirectory(request.cwd);
     const isDisallowedSharedMainCheckout =
@@ -2195,11 +2518,6 @@ export class AttributionGuard {
     payload: PluginHookPayload<"agent.permission.before">,
     context: PluginHookContext,
   ): Promise<void> {
-    const policies = this.getPolicies();
-    if (!policies.blockUnclaimedGitCommitPush) {
-      return;
-    }
-
     const command = extractCommandFromPermissionRequest(payload.request);
     if (!command || !isProtectedGitWriteCommand(command)) {
       return;
@@ -2230,7 +2548,7 @@ export class AttributionGuard {
       }
     }
 
-    const { owner, cwd } = await this.resolveAgentEffectiveOwner(
+    const { owner, workspaceId, cwd } = await this.resolveAgentEffectiveOwner(
       {
         id: agent.id,
         workspaceId: agent.workspaceId,
@@ -2241,6 +2559,31 @@ export class AttributionGuard {
       },
       context.paseo,
     );
+
+    const migratedTo = await this.resolveWorkspaceMigratedTo(
+      workspaceId ?? agent.workspaceId,
+      cwd ?? agent.cwd,
+      context.paseo,
+    );
+    if (migratedTo && context.paseo?.agents?.ref) {
+      try {
+        await context.paseo.agents.ref(agent.id).respondToPermission({
+          requestId: payload.request.id,
+          response: {
+            behavior: "deny",
+            message: buildMigratedPermissionDenyMessage(migratedTo),
+          },
+        });
+      } catch {
+        // Ignore permission race if already resolved
+      }
+      return;
+    }
+
+    const policies = this.getPolicies();
+    if (!policies.blockUnclaimedGitCommitPush) {
+      return;
+    }
 
     if (owner?.kind === "bot") {
       return;
@@ -2285,6 +2628,7 @@ export class AttributionGuard {
   ): Promise<WorkspaceGuardState> {
     const effectivePolicies = policies ?? this.getPolicies();
     const owner = parseWorkspaceOwnerMetadata(workspace.metadata);
+    const migratedTo = parseWorkspaceMigratedToMetadata(workspace.metadata);
     const dir = workspace.workspaceDirectory ?? workspace.projectRootPath ?? null;
 
     let isGitRepo = false;
@@ -2317,7 +2661,10 @@ export class AttributionGuard {
     let commitPushBlocked = false;
     let blockReason: WorkspaceBlockReason = "none";
 
-    if (!owner && effectivePolicies.blockUnclaimedGitCommitPush) {
+    if (migratedTo) {
+      commitPushBlocked = true;
+      blockReason = isSharedMainCheckout ? "shared_main_checkout" : "unclaimed_workspace";
+    } else if (!owner && effectivePolicies.blockUnclaimedGitCommitPush) {
       commitPushBlocked = true;
       blockReason = "unclaimed_workspace";
     } else if (isSharedMainCheckout) {

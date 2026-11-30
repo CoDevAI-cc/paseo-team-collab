@@ -17,6 +17,8 @@ import {
 import {
   parseWorkspaceColorMetadata,
   parseWorkspaceIconMetadata,
+  parseWorkspaceLineageId,
+  parseWorkspaceMigratedToMetadata,
   parseWorkspaceNoteMetadata,
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
@@ -26,12 +28,14 @@ import {
   SavedSidebarViewSchema,
   TEAM_COLLAB_COLOR_META_KEY,
   TEAM_COLLAB_ICON_META_KEY,
+  TEAM_COLLAB_MIGRATED_TO_META_KEY,
   TEAM_COLLAB_NOTE_META_KEY,
   type BudgetStatusEntry,
   type CacheWarmthEntry,
   type IdentityColorName,
   type LiveIssueKind,
   type MemberTodayBrief,
+  type MigratedToMetadata,
   type PendingTeamMetadata,
   type SavedSidebarView,
   type TeamCollabPolicies,
@@ -195,7 +199,14 @@ interface OptimisticFieldEntry<Value> {
   inFlight: boolean;
 }
 
+interface OptimisticMigratedToEntry {
+  migratedTo: MigratedToMetadata | null;
+  lineageId?: string | null;
+  updatedAtMs: number;
+}
+
 const optimisticOwnersByKey = new Map<string, OptimisticOwnerEntry>();
+const optimisticMigratedToByKey = new Map<string, OptimisticMigratedToEntry>();
 const optimisticNotesByKey = new Map<string, OptimisticNoteEntry>();
 const optimisticIconsByKey = new Map<string, OptimisticFieldEntry<string | null>>();
 const optimisticColorsByKey = new Map<string, OptimisticFieldEntry<IdentityColorName | null>>();
@@ -298,6 +309,21 @@ export function setOptimisticCrossHostOwner(
     nextEntry.pendingTeam = null;
   }
   optimisticOwnersByKey.set(key, nextEntry);
+  emitOptimisticChange();
+}
+
+export function setOptimisticCrossHostMigratedTo(
+  hostId: string,
+  workspaceId: string,
+  migratedTo: MigratedToMetadata | null,
+  lineageId?: string | null,
+): void {
+  const key = makeWorkspaceKey(hostId, workspaceId);
+  optimisticMigratedToByKey.set(key, {
+    migratedTo,
+    lineageId,
+    updatedAtMs: Date.now(),
+  });
   emitOptimisticChange();
 }
 
@@ -1218,6 +1244,17 @@ function reconcileSingleOptimistic(hostId: string, ws: PaseoWorkspaceEntry): voi
       optimisticColorsByKey.delete(key);
     }
   }
+
+  const optimisticMigrated = optimisticMigratedToByKey.get(key);
+  if (optimisticMigrated) {
+    const authoritativeMigrated = parseWorkspaceMigratedToMetadata(ws.metadata);
+    const matchesAuthoritative =
+      (authoritativeMigrated?.transferId ?? null) ===
+      (optimisticMigrated.migratedTo?.transferId ?? null);
+    if (matchesAuthoritative || Date.now() - optimisticMigrated.updatedAtMs > 15_000) {
+      optimisticMigratedToByKey.delete(key);
+    }
+  }
 }
 
 function reconcileOptimisticWithAuthoritative(
@@ -1416,6 +1453,7 @@ export function resetRemoteWorkspacesForTests(): void {
   activeConsumerCount = 0;
   teardownAllRemoteStoreResources();
   optimisticOwnersByKey.clear();
+  optimisticMigratedToByKey.clear();
   optimisticNotesByKey.clear();
   optimisticIconsByKey.clear();
   optimisticColorsByKey.clear();
@@ -2119,6 +2157,28 @@ export function buildSidebarWorkspaceItem(
   const openAnnotationCount = Math.max(0, wsHandoff?.openAnnotationCount ?? 0);
   const openActionRequiredCount = Math.max(0, wsHandoff?.openActionRequiredCount ?? 0);
 
+  const optimisticMigrated = optimisticMigratedToByKey.get(key);
+  const metadataLineageId = parseWorkspaceLineageId(liveRemote?.metadata);
+  const lineageId =
+    optimisticMigrated?.lineageId ?? metadataLineageId ?? wsHandoff?.lineageId ?? null;
+
+  const metadataMigratedTo = parseWorkspaceMigratedToMetadata(liveRemote?.metadata);
+  const hasExplicitNullMigratedMeta = Boolean(
+    liveRemote?.metadata &&
+    typeof liveRemote.metadata === "object" &&
+    !Array.isArray(liveRemote.metadata) &&
+    TEAM_COLLAB_MIGRATED_TO_META_KEY in liveRemote.metadata &&
+    (liveRemote.metadata as Record<string, unknown>)[TEAM_COLLAB_MIGRATED_TO_META_KEY] === null,
+  );
+  let migratedTo: MigratedToMetadata | null = null;
+  if (optimisticMigrated !== undefined) {
+    migratedTo = optimisticMigrated.migratedTo;
+  } else if (metadataMigratedTo) {
+    migratedTo = metadataMigratedTo;
+  } else if (!hasExplicitNullMigratedMeta) {
+    migratedTo = wsHandoff?.migratedTo ?? null;
+  }
+
   return {
     key,
     hostId,
@@ -2165,6 +2225,8 @@ export function buildSidebarWorkspaceItem(
     handoffStatus,
     openAnnotationCount,
     openActionRequiredCount,
+    lineageId,
+    migratedTo,
   };
 }
 

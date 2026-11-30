@@ -2,6 +2,7 @@ import {
   formatTeamWorkspaceLabel,
   normalizeTeamSlug,
   type HandoffStatus,
+  type MigratedToMetadata,
   type PendingTeamMetadata,
   type TeamMemberProfile,
   type WorkspaceOwnerMetadata,
@@ -78,6 +79,7 @@ export interface FlowBoardAgentInput {
 export interface DeriveWorkspaceFlowStageInput {
   owner: WorkspaceOwnerMetadata | null;
   pendingTeam?: PendingTeamMetadata | null;
+  migratedTo?: MigratedToMetadata | null;
   handoffStatus?: HandoffStatus | null;
   handoffAssignedAt?: string | null;
   lastTurnAt?: string | null;
@@ -107,6 +109,8 @@ export interface FlowBoardCard extends DeriveWorkspaceFlowStageInput {
   prUrl?: string | null;
   stage?: FlowBoardStageId;
   roleTrack?: WorkspaceAgentRoleTrack | null;
+  lineageId?: string | null;
+  migratedTo?: MigratedToMetadata | null;
 }
 
 export interface FlowBoardColumn {
@@ -462,8 +466,8 @@ export function deriveWorkspaceFlowStage(input: DeriveWorkspaceFlowStageInput): 
     }
   }
 
-  // 5. Fallback: unclaimed idle workspaces sit in pool; otherwise active
-  if (input.owner === null && !isRunning) {
+  // 5. Fallback: migrated-out workspaces stay out of pending pool; unclaimed idle sit in pool
+  if (input.owner === null && !isRunning && !input.migratedTo) {
     return "pool";
   }
   return "active";
@@ -585,6 +589,20 @@ export function buildFlowBoardColumns(
     }
 
     if (card.owner === null) {
+      if (card.migratedTo) {
+        const migratedTeam = normalizeTeamSlug(card.toTeamId) ?? normalizeTeamSlug(card.fromTeamId);
+        if (migratedTeam) {
+          let bucket = teamBuckets.get(migratedTeam);
+          if (!bucket) {
+            bucket = [];
+            teamBuckets.set(migratedTeam, bucket);
+          }
+          bucket.push(card);
+        } else {
+          otherCards.push(card);
+        }
+        continue;
+      }
       unclaimedCards.push(card);
       continue;
     }

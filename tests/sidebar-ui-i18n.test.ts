@@ -15,7 +15,15 @@ import {
 } from "../client/remote-workspaces.js";
 import { executeGuardedBatchArchive } from "../client/batch-archive-bar.js";
 import { matchesWorkspaceLinkSearch } from "../client/pr-links-screen.js";
-import { DEFAULT_TEAM_COLLAB_SETTINGS } from "../shared/contracts.js";
+import {
+  getLiveWorkspaceRecord,
+  setLiveWorkspaceOwner,
+  upsertLiveWorkspace,
+} from "../client/workspace-store.js";
+import {
+  DEFAULT_TEAM_COLLAB_SETTINGS,
+  TEAM_COLLAB_MIGRATED_TO_META_KEY,
+} from "../shared/contracts.js";
 import { makeWorkspaceKey, type SidebarWorkspaceItem } from "../shared/sidebar-model.js";
 
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -155,6 +163,7 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     const checkedFiles = [
       "index.client.tsx",
       "client/batch-archive-bar.tsx",
+      "client/cross-host-handoff.ts",
       "client/federated-observability.ts",
       "client/flow-board-view.tsx",
       "client/handoff-card.tsx",
@@ -454,5 +463,44 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     expect(matchesWorkspaceLinkSearch(item, "web-dev")).toBe(true);
     expect(matchesWorkspaceLinkSearch(item, "waiting qa")).toBe(true);
     expect(matchesWorkspaceLinkSearch(item, "#999")).toBe(false);
+  });
+
+  it("keeps cross-host migrated badge i18n keys aligned and sidebar-row free of nested Pressables", () => {
+    expect(en.sidebarRow.migratedToBadge).toContain("{{host}}");
+    expect(zhCN.sidebarRow.migratedToBadge).toContain("{{host}}");
+    expect(en.flowBoard.migratedToBadge).toContain("{{host}}");
+    expect(zhCN.flowBoard.migratedToBadge).toContain("{{host}}");
+    expect(en.handoffPanel.migratedBannerTitle).toContain("{{host}}");
+    expect(zhCN.handoffPanel.migratedBannerTitle).toContain("{{host}}");
+    expect(en.header.migratedOutTitle).toContain("{{host}}");
+    expect(zhCN.header.migratedOutTitle).toContain("{{host}}");
+    expect(en.header.migratedOutLabel).toContain("{{host}}");
+    expect(zhCN.header.migratedOutLabel).toContain("{{host}}");
+
+    const rowSrc = readFileSync(path.join(pluginRoot, "client/sidebar-row.tsx"), "utf8");
+    expect(rowSrc).toContain("sidebarRow.migratedToBadge");
+    expect(rowSrc).toContain("sidebarRow.detailMigratedValue");
+    expect(rowSrc).toContain("isUnclaimedOnTeamHost && !isMigratedOut");
+    expect(findMaxNestedPressableDepth(rowSrc)).toBeLessThanOrEqual(1);
+
+    const migratedMeta = {
+      targetHostId: "srv_nuc",
+      targetHostLabel: "Linux NUC",
+      targetWorkspaceId: "ws_nuc_1",
+      targetBranch: "feat/x",
+      targetCommitSha: "abc1234",
+      lineageId: "lin_1",
+      transferId: "xfer_1",
+      migratedAt: "2026-11-30T04:00:00.000Z",
+    };
+    upsertLiveWorkspace({
+      id: "ws_migrated_store_test",
+      metadata: { [TEAM_COLLAB_MIGRATED_TO_META_KEY]: migratedMeta },
+      workspaceKind: "worktree",
+    });
+    expect(getLiveWorkspaceRecord("ws_migrated_store_test")?.migratedTo).toEqual(migratedMeta);
+
+    setLiveWorkspaceOwner("ws_migrated_store_test", null, { migratedTo: null });
+    expect(getLiveWorkspaceRecord("ws_migrated_store_test")?.migratedTo).toBeNull();
   });
 });

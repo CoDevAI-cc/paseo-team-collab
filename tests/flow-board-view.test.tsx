@@ -5,6 +5,7 @@ import type { PluginHostNavigationActions, PluginHostProps } from "@getpaseo/plu
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import enMessages from "../client/locales/en.json";
 import {
+  buildFlowBoardColumns,
   buildWorkspaceAgentRoleTrack,
   type FlowBoardAgentInput,
 } from "../shared/flow-board-model.js";
@@ -655,5 +656,172 @@ describe("flow-board-view aggregation and FlowBoardView interactions", () => {
       reg.dispose();
       resetTeamCollabHostRegistry();
     }
+  });
+
+  it("propagates lineageId/migratedTo, shows Moved badge, disables Claim/Return, and opens target host workspace", async () => {
+    const cards = buildFlowBoardCardsFromSidebarData({
+      items: [
+        {
+          key: makeWorkspaceKey("srv_local", "ws_migrated"),
+          workspaceId: "ws_migrated",
+          projectId: "proj_app",
+          projectName: "paseo",
+          hostId: "srv_local",
+          hostName: "Local Mac",
+          teamCollabEnabledOnHost: true,
+          title: "Migrated Workspace",
+          branch: "feat/cross-handoff",
+          isWorktree: true,
+          owner: null,
+          pendingTeam: {
+            handoffId: "ho_migrated",
+            teamId: "qa",
+            status: "handed_off",
+            assignedAt: "2026-11-30T04:00:00.000Z",
+            fromOwnerId: "alice",
+            fromOwnerName: "Alice",
+            fromTeamId: "backend",
+          },
+          agentStatus: "idle",
+          runningAgentCount: 0,
+          labels: [],
+          createdAtMs: 1_700_000_000_000,
+          lastActivityAtMs: 1_700_000_000_000,
+          pinned: false,
+          lineageId: "lin_cross_1",
+          migratedTo: {
+            targetHostId: "srv_nuc",
+            targetHostLabel: "Linux NUC",
+            targetWorkspaceId: "ws_target_99",
+            targetBranch: "feat/cross-handoff",
+            targetCommitSha: "deadbeef1234",
+            lineageId: "lin_cross_1",
+            transferId: "xfer_1",
+            migratedAt: "2026-11-30T04:00:00.000Z",
+          },
+        },
+      ],
+      rawAgentsByWorkspaceKey: new Map(),
+      triageItems: null,
+    });
+
+    expect(cards).toHaveLength(1);
+    expect(cards[0].lineageId).toBe("lin_cross_1");
+    expect(cards[0].migratedTo?.targetHostLabel).toBe("Linux NUC");
+
+    const openWorkspace = vi.fn();
+    const navigation: PluginHostNavigationActions = {
+      openAgent: () => {},
+      openWorkspace,
+    };
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(FlowBoardView, {
+          actingMemberId: "bob",
+          actingMemberTeams: ["qa"],
+          showHostBadge: true,
+          theme: MOCK_THEME,
+          layout: DESKTOP_LAYOUT,
+          cardsOverride: cards,
+          rosterMembersOverride: ROSTER,
+          navigation,
+        }),
+      );
+    });
+
+    const text = collectText(renderer.root);
+    expect(text).toContain("Moved to Linux NUC");
+    expect(text).toContain("Open on Linux NUC");
+
+    const claimButtons = renderer.root.findAll(
+      (inst) => typeof inst.props?.onPress === "function" && collectText(inst).trim() === "Claim",
+    );
+    const returnButtons = renderer.root.findAll(
+      (inst) => typeof inst.props?.onPress === "function" && collectText(inst).trim() === "Return",
+    );
+    expect(claimButtons).toHaveLength(0);
+    expect(returnButtons).toHaveLength(0);
+
+    const openTargetBtn = findPressableByText(renderer.root, "Open on Linux NUC");
+    await act(async () => {
+      await openTargetBtn.props.onPress();
+    });
+    expect(openWorkspace).toHaveBeenCalledWith({
+      workspaceId: "ws_target_99",
+      serverId: "srv_nuc",
+      focusHost: true,
+    });
+
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
+
+  it("does not show Unclaimed badge or route migrated-out workspaces without pendingTeam into team:unclaimed", async () => {
+    const migratedNoPendingCards = buildFlowBoardCardsFromSidebarData({
+      items: [
+        {
+          key: makeWorkspaceKey("srv_local", "ws_migrated_no_pending"),
+          workspaceId: "ws_migrated_no_pending",
+          projectId: "proj_app",
+          projectName: "paseo",
+          hostId: "srv_local",
+          hostName: "Local Mac",
+          teamCollabEnabledOnHost: true,
+          title: "Migrated Source Only",
+          branch: "feat/migrated-source",
+          isWorktree: true,
+          owner: null,
+          pendingTeam: null,
+          agentStatus: "idle",
+          runningAgentCount: 0,
+          labels: [],
+          createdAtMs: 1_700_000_000_000,
+          lastActivityAtMs: 1_700_000_000_000,
+          pinned: false,
+          lineageId: "lin_migrated_2",
+          migratedTo: {
+            targetHostId: "srv_nuc",
+            targetHostLabel: "Linux NUC",
+            targetWorkspaceId: "ws_target_100",
+            targetBranch: "feat/migrated-source",
+            targetCommitSha: "deadbeef5678",
+            lineageId: "lin_migrated_2",
+            transferId: "xfer_2",
+            migratedAt: "2026-11-30T04:00:00.000Z",
+          },
+        },
+      ],
+      rawAgentsByWorkspaceKey: new Map(),
+      triageItems: null,
+    });
+
+    const teamColumns = buildFlowBoardColumns(migratedNoPendingCards, "team", ROSTER);
+    expect(teamColumns.some((col) => col.id === "team:unclaimed")).toBe(false);
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(FlowBoardView, {
+          actingMemberId: "bob",
+          actingMemberTeams: ["qa"],
+          showHostBadge: true,
+          theme: MOCK_THEME,
+          layout: DESKTOP_LAYOUT,
+          cardsOverride: migratedNoPendingCards,
+          rosterMembersOverride: ROSTER,
+        }),
+      );
+    });
+
+    const text = collectText(renderer.root);
+    expect(text).toContain("Moved to Linux NUC");
+    expect(text).not.toContain("Unclaimed");
+
+    await act(async () => {
+      renderer.unmount();
+    });
   });
 });

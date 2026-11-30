@@ -7,6 +7,8 @@ export const TEAM_COLLAB_PENDING_TEAM_META_KEY = "team-collab.pending-team" as c
 export const TEAM_COLLAB_NOTE_META_KEY = "team-collab.note" as const;
 export const TEAM_COLLAB_ICON_META_KEY = "team-collab.icon" as const;
 export const TEAM_COLLAB_COLOR_META_KEY = "team-collab.color" as const;
+export const TEAM_COLLAB_LINEAGE_ID_META_KEY = "team-collab.lineage-id" as const;
+export const TEAM_COLLAB_MIGRATED_TO_META_KEY = "team-collab.migrated-to" as const;
 export const MAX_WORKSPACE_NOTE_CODE_POINTS = 280 as const;
 export const TEAM_WORKSPACE_LABEL_PREFIX = "@team:" as const;
 
@@ -38,6 +40,7 @@ export const SYSTEM_BOT_DEFAULT_EMAIL = "system-bot@paseo.local" as const;
 
 export const MEMBER_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const TEAM_SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+export const LINEAGE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 
 export const TeamMemberIdSchema = z
   .string()
@@ -83,6 +86,24 @@ export const PendingTeamMetadataSchema = z.object({
   assignedAt: z.string().min(1),
 });
 export type PendingTeamMetadata = z.infer<typeof PendingTeamMetadataSchema>;
+
+export const LineageIdSchema = z
+  .string()
+  .trim()
+  .regex(LINEAGE_ID_PATTERN, "Lineage ID must match /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/")
+  .refine((val) => !val.includes(".."), "Lineage ID must not contain '..'");
+
+export const MigratedToMetadataSchema = z.object({
+  targetHostId: z.string().trim().min(1),
+  targetHostLabel: z.string().trim().min(1),
+  targetWorkspaceId: z.string().trim().min(1),
+  targetBranch: z.string().trim().min(1),
+  targetCommitSha: z.string().trim().min(1),
+  lineageId: LineageIdSchema,
+  transferId: z.string().trim().min(1),
+  migratedAt: z.string().trim().min(1),
+});
+export type MigratedToMetadata = z.infer<typeof MigratedToMetadataSchema>;
 
 export const TeamMemberProfileSchema = z.object({
   id: TeamMemberIdSchema,
@@ -286,6 +307,46 @@ export function parseWorkspaceColorMetadata(raw: unknown): IdentityColorName | n
     return null;
   }
   return sanitizeWorkspaceColorInput(candidate);
+}
+
+/** Sanitizes a cross-host handoff lineage ID or returns null when malformed. */
+export function sanitizeLineageId(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const parsed = LineageIdSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+/** Extracts and validates `team-collab.lineage-id` from a workspace metadata map or raw value. */
+export function parseWorkspaceLineageId(raw: unknown): string | null {
+  if (typeof raw === "string") {
+    return sanitizeLineageId(raw);
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const candidate = (raw as Record<string, unknown>)[TEAM_COLLAB_LINEAGE_ID_META_KEY];
+  if (typeof candidate !== "string") {
+    return null;
+  }
+  return sanitizeLineageId(candidate);
+}
+
+/** Extracts and validates `team-collab.migrated-to` from a workspace metadata map or object. */
+export function parseWorkspaceMigratedToMetadata(raw: unknown): MigratedToMetadata | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const candidate =
+    TEAM_COLLAB_MIGRATED_TO_META_KEY in raw
+      ? (raw as Record<string, unknown>)[TEAM_COLLAB_MIGRATED_TO_META_KEY]
+      : raw;
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    return null;
+  }
+  const parsed = MigratedToMetadataSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : null;
 }
 
 export const SidebarGroupBySchema = z.enum(["owner", "host", "project", "pr", "status", "none"]);

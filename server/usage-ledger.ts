@@ -6,11 +6,18 @@ import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import {
   ChangedFilesSummarySchema,
+  CrossHostImportResultSchema,
   HandoffChecklistItemSchema,
+  HandoffEventSchema,
+  MigratedToMetadataSchema,
   normalizeTeamSlug,
+  sanitizeLineageId,
   type BudgetLevel,
   type BudgetScopeKind,
   type ChangedFilesSummary,
+  type CrossHostErrorCode,
+  type CrossHostImportResult,
+  type CrossHostTransferStatus,
   type DailyUsagePoint,
   type HandoffActionKind,
   type HandoffAnnotation,
@@ -25,6 +32,7 @@ import {
   type MemberModelUsage,
   type MemberTodayBrief,
   type MemberUsageSummary,
+  type MigratedToMetadata,
   type RecentTurnRecord,
   type TeamCollabUsageExportInput,
   type TeamCollabUsageExportOutput,
@@ -297,6 +305,34 @@ export interface WorkspaceHandoffRecord {
   currentOwnerId: string | null;
   currentOwnerName: string | null;
   assignedAt: string;
+  lineageId?: string | null;
+  migratedTo?: MigratedToMetadata | null;
+}
+
+export interface CrossHostTransferRecord {
+  transferId: string;
+  status: CrossHostTransferStatus;
+  importResult: CrossHostImportResult | null;
+  errorCode: CrossHostErrorCode | null;
+  message: string | null;
+  updatedAt: string;
+}
+
+export interface MergeCrossHostHandoffContextInput {
+  workspaceId: string;
+  lineageId: string;
+  events: readonly HandoffEvent[];
+  annotations: readonly HandoffAnnotation[];
+  incomingEvent?: AppendHandoffEventInput;
+}
+
+export interface CrossHostSourceCommitRecord {
+  transferId: string;
+  workspaceId: string;
+  archived: boolean;
+  migratedTo: MigratedToMetadata;
+  event: HandoffEvent | null;
+  committedAt: string;
 }
 
 export interface LatestTurnSummaryRecord {
@@ -354,6 +390,10 @@ export interface AppendHandoffEventInput {
   resultSummarySnapshot?: string | null;
   changedFiles?: readonly string[];
   createdAt?: string;
+  lineageId?: string | null;
+  sourceHostId?: string | null;
+  targetHostId?: string | null;
+  targetWorkspaceId?: string | null;
 }
 
 export interface AddHandoffAnnotationInput {
@@ -484,6 +524,10 @@ interface HandoffEventRow {
   result_summary_snapshot: string | null;
   changed_files_json: string | null;
   created_at: string;
+  lineage_id?: string | null;
+  source_host_id?: string | null;
+  target_host_id?: string | null;
+  target_workspace_id?: string | null;
 }
 
 interface HandoffAnnotationRow {
@@ -706,7 +750,9 @@ export class UsageLedger {
         previous_owner_name TEXT,
         current_owner_id TEXT,
         current_owner_name TEXT,
-        assigned_at TEXT NOT NULL
+        assigned_at TEXT NOT NULL,
+        lineage_id TEXT,
+        migrated_to_json TEXT
       );
 
       CREATE TABLE IF NOT EXISTS budget_alert_events (
@@ -741,7 +787,11 @@ export class UsageLedger {
         pr_url TEXT,
         result_summary_snapshot TEXT,
         changed_files_json TEXT,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        lineage_id TEXT,
+        source_host_id TEXT,
+        target_host_id TEXT,
+        target_workspace_id TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_handoff_events_workspace_created
         ON handoff_events(workspace_id, created_at DESC, seq DESC);
@@ -768,9 +818,61 @@ export class UsageLedger {
       );
       CREATE INDEX IF NOT EXISTS idx_handoff_annotations_workspace_status_created
         ON handoff_annotations(workspace_id, status, created_at ASC);
+
+      CREATE TABLE IF NOT EXISTS cross_host_transfers (
+        transfer_id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        import_result_json TEXT,
+        error_code TEXT,
+        message TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS cross_host_source_commits (
+        transfer_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        archived INTEGER NOT NULL DEFAULT 0,
+        migrated_to_json TEXT NOT NULL,
+        event_json TEXT,
+        committed_at TEXT NOT NULL
+      );
     `);
 
     this.migrateTurnEventsColumns();
+    this.migrateCrossHostColumns();
+  }
+
+  private migrateColumnsIfMissing(
+    tableName: string,
+    requiredColumns: ReadonlyArray<{ name: string; definition: string }>,
+  ): void {
+    const existingCols = new Set<string>();
+    const infoRows = this.db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
+      name?: string;
+    }>;
+    for (const row of infoRows) {
+      if (typeof row.name === "string") {
+        existingCols.add(row.name);
+      }
+    }
+    for (const col of requiredColumns) {
+      if (!existingCols.has(col.name)) {
+        this.db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${col.name} ${col.definition}`);
+      }
+    }
+  }
+
+  private migrateCrossHostColumns(): void {
+    this.migrateColumnsIfMissing("handoff_events", [
+      { name: "lineage_id", definition: "TEXT" },
+      { name: "source_host_id", definition: "TEXT" },
+      { name: "target_host_id", definition: "TEXT" },
+      { name: "target_workspace_id", definition: "TEXT" },
+    ]);
+    this.migrateColumnsIfMissing("workspace_handoffs", [
+      { name: "lineage_id", definition: "TEXT" },
+      { name: "migrated_to_json", definition: "TEXT" },
+    ]);
   }
 
   private migrateTurnEventsColumns(): void {
@@ -1811,8 +1913,17 @@ export class UsageLedger {
     previousOwner: { id: string; name: string } | null;
     currentOwner: { id: string; name: string } | null;
     assignedAt?: string;
+    lineageId?: string | null;
+    migratedTo?: MigratedToMetadata | null;
   }): WorkspaceHandoffRecord {
     const assignedAt = input.assignedAt ?? new Date().toISOString();
+    const lineageId = sanitizeLineageId(input.lineageId);
+    const migratedParsed = input.migratedTo
+      ? MigratedToMetadataSchema.safeParse(input.migratedTo)
+      : null;
+    const migratedTo = migratedParsed?.success ? migratedParsed.data : null;
+    const migratedToJson = migratedTo ? JSON.stringify(migratedTo) : null;
+
     const record: WorkspaceHandoffRecord = {
       workspaceId: input.workspaceId,
       previousOwnerId: input.previousOwner?.id ?? null,
@@ -1820,20 +1931,25 @@ export class UsageLedger {
       currentOwnerId: input.currentOwner?.id ?? null,
       currentOwnerName: input.currentOwner?.name ?? null,
       assignedAt,
+      ...(lineageId ? { lineageId } : {}),
+      ...(migratedTo ? { migratedTo } : {}),
     };
     this.db
       .prepare(
         `
         INSERT INTO workspace_handoffs (
           workspace_id, previous_owner_id, previous_owner_name,
-          current_owner_id, current_owner_name, assigned_at
-        ) VALUES (?, ?, ?, ?, ?, ?)
+          current_owner_id, current_owner_name, assigned_at,
+          lineage_id, migrated_to_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(workspace_id) DO UPDATE SET
           previous_owner_id = excluded.previous_owner_id,
           previous_owner_name = excluded.previous_owner_name,
           current_owner_id = excluded.current_owner_id,
           current_owner_name = excluded.current_owner_name,
-          assigned_at = excluded.assigned_at
+          assigned_at = excluded.assigned_at,
+          lineage_id = COALESCE(excluded.lineage_id, workspace_handoffs.lineage_id),
+          migrated_to_json = excluded.migrated_to_json
       `,
       )
       .run(
@@ -1843,8 +1959,20 @@ export class UsageLedger {
         record.currentOwnerId,
         record.currentOwnerName,
         record.assignedAt,
+        lineageId,
+        migratedToJson,
       );
     return record;
+  }
+
+  clearWorkspaceMigratedTo(workspaceId: string): void {
+    const trimmed = workspaceId.trim();
+    if (!trimmed) {
+      return;
+    }
+    this.db
+      .prepare(`UPDATE workspace_handoffs SET migrated_to_json = NULL WHERE workspace_id = ?`)
+      .run(trimmed);
   }
 
   listWorkspaceHandoffs(workspaceIds?: readonly string[]): Map<string, WorkspaceHandoffRecord> {
@@ -1855,10 +1983,22 @@ export class UsageLedger {
       current_owner_id: string | null;
       current_owner_name: string | null;
       assigned_at: string;
+      lineage_id: string | null;
+      migrated_to_json: string | null;
     }
 
     const result = new Map<string, WorkspaceHandoffRecord>();
     const mapRow = (row: HandoffRow) => {
+      let migratedTo: MigratedToMetadata | null = null;
+      if (row.migrated_to_json) {
+        try {
+          const parsed = MigratedToMetadataSchema.safeParse(JSON.parse(row.migrated_to_json));
+          if (parsed.success) migratedTo = parsed.data;
+        } catch {
+          migratedTo = null;
+        }
+      }
+      const lineageId = sanitizeLineageId(row.lineage_id);
       result.set(row.workspace_id, {
         workspaceId: row.workspace_id,
         previousOwnerId: row.previous_owner_id ?? null,
@@ -1866,6 +2006,8 @@ export class UsageLedger {
         currentOwnerId: row.current_owner_id ?? null,
         currentOwnerName: row.current_owner_name ?? null,
         assignedAt: row.assigned_at,
+        ...(lineageId ? { lineageId } : {}),
+        ...(migratedTo ? { migratedTo } : {}),
       });
     };
 
@@ -1884,7 +2026,8 @@ export class UsageLedger {
           .prepare(
             `
             SELECT workspace_id, previous_owner_id, previous_owner_name,
-                   current_owner_id, current_owner_name, assigned_at
+                   current_owner_id, current_owner_name, assigned_at,
+                   lineage_id, migrated_to_json
             FROM workspace_handoffs
             WHERE workspace_id IN (${placeholders})
           `,
@@ -1901,7 +2044,8 @@ export class UsageLedger {
       .prepare(
         `
         SELECT workspace_id, previous_owner_id, previous_owner_name,
-               current_owner_id, current_owner_name, assigned_at
+               current_owner_id, current_owner_name, assigned_at,
+               lineage_id, migrated_to_json
         FROM workspace_handoffs
       `,
       )
@@ -2118,6 +2262,10 @@ export class UsageLedger {
     const status: HandoffStatus =
       row.status === "changes_requested" || row.status === "claimed" ? row.status : "handed_off";
     const toTargetKind: HandoffTargetKind = row.to_target_kind === "team" ? "team" : "member";
+    const lineageId = sanitizeLineageId(row.lineage_id);
+    const sourceHostId = row.source_host_id?.trim() || null;
+    const targetHostId = row.target_host_id?.trim() || null;
+    const targetWorkspaceId = row.target_workspace_id?.trim() || null;
 
     return {
       handoffId: row.handoff_id,
@@ -2145,6 +2293,10 @@ export class UsageLedger {
       resultSummarySnapshot: row.result_summary_snapshot ?? null,
       changedFiles: parseStringListJson(row.changed_files_json),
       createdAt: row.created_at,
+      ...(lineageId ? { lineageId } : {}),
+      ...(sourceHostId ? { sourceHostId } : {}),
+      ...(targetHostId ? { targetHostId } : {}),
+      ...(targetWorkspaceId ? { targetWorkspaceId } : {}),
     };
   }
 
@@ -2218,6 +2370,10 @@ export class UsageLedger {
         ).slice(0, MAX_HANDOFF_CHANGED_FILES)
       : [];
     const changedFilesJson = changedFiles.length > 0 ? JSON.stringify(changedFiles) : null;
+    const lineageId = sanitizeLineageId(input.lineageId);
+    const sourceHostId = input.sourceHostId?.trim() || null;
+    const targetHostId = input.targetHostId?.trim() || null;
+    const targetWorkspaceId = input.targetWorkspaceId?.trim() || null;
 
     const maxSeqStmt = this.db.prepare(
       `SELECT COALESCE(MAX(seq), 0) AS max_seq FROM handoff_events WHERE workspace_id = ?`,
@@ -2228,26 +2384,29 @@ export class UsageLedger {
         from_owner_id, from_owner_name, from_team_id,
         to_target_kind, to_member_id, to_member_name, to_team_id,
         note, checklist_json, git_branch, is_dirty, dirty_file_count,
-        pr_url, result_summary_snapshot, changed_files_json, created_at
+        pr_url, result_summary_snapshot, changed_files_json, created_at,
+        lineage_id, source_host_id, target_host_id, target_workspace_id
       ) VALUES (
         ?, ?, ?, ?, ?,
         ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
         ?, ?, ?, ?
       )
     `);
     const upsertLegacyStmt = this.db.prepare(`
       INSERT INTO workspace_handoffs (
         workspace_id, previous_owner_id, previous_owner_name,
-        current_owner_id, current_owner_name, assigned_at
-      ) VALUES (?, ?, ?, ?, ?, ?)
+        current_owner_id, current_owner_name, assigned_at, lineage_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(workspace_id) DO UPDATE SET
         previous_owner_id = excluded.previous_owner_id,
         previous_owner_name = excluded.previous_owner_name,
         current_owner_id = excluded.current_owner_id,
         current_owner_name = excluded.current_owner_name,
-        assigned_at = excluded.assigned_at
+        assigned_at = excluded.assigned_at,
+        lineage_id = COALESCE(excluded.lineage_id, workspace_handoffs.lineage_id)
     `);
 
     let seq = 1;
@@ -2278,6 +2437,10 @@ export class UsageLedger {
         resultSummarySnapshot,
         changedFilesJson,
         createdAt,
+        lineageId,
+        sourceHostId,
+        targetHostId,
+        targetWorkspaceId,
       );
 
       upsertLegacyStmt.run(
@@ -2287,6 +2450,7 @@ export class UsageLedger {
         input.toTargetKind === "member" ? toMemberId : null,
         input.toTargetKind === "member" ? toMemberName : null,
         createdAt,
+        lineageId,
       );
 
       this.db.exec("COMMIT");
@@ -2321,6 +2485,10 @@ export class UsageLedger {
       resultSummarySnapshot,
       changedFiles,
       createdAt,
+      ...(lineageId ? { lineageId } : {}),
+      ...(sourceHostId ? { sourceHostId } : {}),
+      ...(targetHostId ? { targetHostId } : {}),
+      ...(targetWorkspaceId ? { targetWorkspaceId } : {}),
     };
   }
 
@@ -2338,7 +2506,8 @@ export class UsageLedger {
           from_owner_id, from_owner_name, from_team_id,
           to_target_kind, to_member_id, to_member_name, to_team_id,
           note, checklist_json, git_branch, is_dirty, dirty_file_count,
-          pr_url, result_summary_snapshot, changed_files_json, created_at
+          pr_url, result_summary_snapshot, changed_files_json, created_at,
+          lineage_id, source_host_id, target_host_id, target_workspace_id
         FROM handoff_events
         WHERE workspace_id = ?
         ORDER BY seq DESC, created_at DESC
@@ -2377,7 +2546,8 @@ export class UsageLedger {
               e.from_owner_id, e.from_owner_name, e.from_team_id,
               e.to_target_kind, e.to_member_id, e.to_member_name, e.to_team_id,
               e.note, e.checklist_json, e.git_branch, e.is_dirty, e.dirty_file_count,
-              e.pr_url, e.result_summary_snapshot, e.changed_files_json, e.created_at
+              e.pr_url, e.result_summary_snapshot, e.changed_files_json, e.created_at,
+              e.lineage_id, e.source_host_id, e.target_host_id, e.target_workspace_id
             FROM handoff_events e
             INNER JOIN (
               SELECT workspace_id, MAX(seq) AS max_seq
@@ -2403,7 +2573,8 @@ export class UsageLedger {
           e.from_owner_id, e.from_owner_name, e.from_team_id,
           e.to_target_kind, e.to_member_id, e.to_member_name, e.to_team_id,
           e.note, e.checklist_json, e.git_branch, e.is_dirty, e.dirty_file_count,
-          e.pr_url, e.result_summary_snapshot, e.changed_files_json, e.created_at
+          e.pr_url, e.result_summary_snapshot, e.changed_files_json, e.created_at,
+          e.lineage_id, e.source_host_id, e.target_host_id, e.target_workspace_id
         FROM handoff_events e
         INNER JOIN (
           SELECT workspace_id, MAX(seq) AS max_seq
@@ -2424,6 +2595,8 @@ export class UsageLedger {
     options?: {
       actorMemberId?: string | null;
       rosterMembers?: readonly TeamMemberProfile[];
+      currentHostId?: string | null;
+      resolveHostLabel?: (hostId: string) => string | null | undefined;
     },
   ): HandoffSuggestedReturnTarget | null {
     const events = this.listWorkspaceHandoffEvents(workspaceId, { limit: 100 });
@@ -2432,6 +2605,7 @@ export class UsageLedger {
     }
 
     const actorId = options?.actorMemberId?.trim() || null;
+    const currentHostId = options?.currentHostId?.trim() || null;
     const roster = options?.rosterMembers ?? this.getRosterMembers?.() ?? [];
     const enabledMemberById = new Map<string, TeamMemberProfile>();
     for (const member of roster) {
@@ -2443,6 +2617,13 @@ export class UsageLedger {
     for (const ev of events) {
       const fromId = ev.fromOwnerId?.trim() || null;
       const fromTeam = normalizeTeamSlug(ev.fromTeamId);
+      const evSourceHostId = ev.sourceHostId?.trim() || null;
+      const isCrossHostOrigin =
+        Boolean(evSourceHostId) && (!currentHostId || evSourceHostId !== currentHostId);
+      const hostLabel =
+        isCrossHostOrigin && evSourceHostId
+          ? options?.resolveHostLabel?.(evSourceHostId)?.trim() || undefined
+          : undefined;
 
       if (fromId) {
         if (actorId && fromId === actorId) {
@@ -2459,6 +2640,17 @@ export class UsageLedger {
             memberName: enabledMember.name,
             teamId: memberTeam,
             sourceHandoffId: ev.handoffId,
+          };
+        }
+        if (isCrossHostOrigin && evSourceHostId) {
+          return {
+            targetKind: "member",
+            memberId: fromId,
+            memberName: ev.fromOwnerName?.trim() || fromId,
+            teamId: fromTeam,
+            sourceHandoffId: ev.handoffId,
+            hostId: evSourceHostId,
+            ...(hostLabel ? { hostLabel } : {}),
           };
         }
         if (fromTeam) {
@@ -2480,11 +2672,517 @@ export class UsageLedger {
           memberName: null,
           teamId: fromTeam,
           sourceHandoffId: ev.handoffId,
+          ...(isCrossHostOrigin && evSourceHostId ? { hostId: evSourceHostId } : {}),
+          ...(hostLabel ? { hostLabel } : {}),
         };
       }
     }
 
     return null;
+  }
+
+  mergeCrossHostHandoffContext(input: MergeCrossHostHandoffContextInput): {
+    insertedEvents: HandoffEvent[];
+    mergedAnnotationCount: number;
+  } {
+    const workspaceId = input.workspaceId.trim();
+    const lineageId = sanitizeLineageId(input.lineageId) ?? input.lineageId.trim();
+    if (!workspaceId) {
+      throw new Error("workspaceId is required for mergeCrossHostHandoffContext");
+    }
+
+    const sortedEvents = [...input.events].sort(
+      (a, b) => a.seq - b.seq || compareIsoTimestamps(a.createdAt, b.createdAt),
+    );
+
+    const checkEventStmt = this.db.prepare(
+      `SELECT 1 AS found FROM handoff_events WHERE handoff_id = ?`,
+    );
+    const maxSeqStmt = this.db.prepare(
+      `SELECT COALESCE(MAX(seq), 0) AS max_seq FROM handoff_events WHERE workspace_id = ?`,
+    );
+    const insertEventStmt = this.db.prepare(`
+      INSERT INTO handoff_events (
+        handoff_id, workspace_id, seq, action_kind, status,
+        from_owner_id, from_owner_name, from_team_id,
+        to_target_kind, to_member_id, to_member_name, to_team_id,
+        note, checklist_json, git_branch, is_dirty, dirty_file_count,
+        pr_url, result_summary_snapshot, changed_files_json, created_at,
+        lineage_id, source_host_id, target_host_id, target_workspace_id
+      ) VALUES (
+        ?, ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?
+      )
+    `);
+    const upsertLegacyStmt = this.db.prepare(`
+      INSERT INTO workspace_handoffs (
+        workspace_id, previous_owner_id, previous_owner_name,
+        current_owner_id, current_owner_name, assigned_at,
+        lineage_id, migrated_to_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+      ON CONFLICT(workspace_id) DO UPDATE SET
+        previous_owner_id = excluded.previous_owner_id,
+        previous_owner_name = excluded.previous_owner_name,
+        current_owner_id = excluded.current_owner_id,
+        current_owner_name = excluded.current_owner_name,
+        assigned_at = excluded.assigned_at,
+        lineage_id = COALESCE(excluded.lineage_id, workspace_handoffs.lineage_id),
+        migrated_to_json = NULL
+    `);
+    const clearLegacyMigrationStmt = this.db.prepare(`
+      UPDATE workspace_handoffs
+      SET migrated_to_json = NULL,
+          lineage_id = COALESCE(?, lineage_id)
+      WHERE workspace_id = ?
+    `);
+    const checkAnnStmt = this.db.prepare(
+      `SELECT workspace_id, status, created_at, resolved_at FROM handoff_annotations WHERE annotation_id = ?`,
+    );
+    const insertAnnStmt = this.db.prepare(`
+      INSERT INTO handoff_annotations (
+        annotation_id, workspace_id, handoff_id,
+        anchor_type, anchor_key, kind, status,
+        author_id, author_name, author_team_id,
+        body, resolution_note, resolved_by_id, resolved_by_name,
+        created_at, resolved_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const updateAnnResolvedStmt = this.db.prepare(`
+      UPDATE handoff_annotations
+      SET status = ?,
+          resolution_note = ?,
+          resolved_by_id = ?,
+          resolved_by_name = ?,
+          resolved_at = ?
+      WHERE annotation_id = ? AND workspace_id = ?
+    `);
+
+    const insertedEvents: HandoffEvent[] = [];
+    let mergedAnnotationCount = 0;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const seqRow = maxSeqStmt.get(workspaceId) as { max_seq?: number | null } | undefined;
+      let nextSeq = (Number(seqRow?.max_seq) || 0) + 1;
+
+      const appendRow = (evInput: AppendHandoffEventInput & { handoffId: string }) => {
+        const exists = checkEventStmt.get(evInput.handoffId) as { found?: number } | undefined;
+        if (exists) {
+          return;
+        }
+        const seq = nextSeq++;
+        const createdAt = evInput.createdAt?.trim() || new Date().toISOString();
+        const fromOwnerId = evInput.fromOwnerId?.trim() || null;
+        const fromOwnerName = evInput.fromOwnerName?.trim() || null;
+        const fromTeamId = normalizeTeamSlug(evInput.fromTeamId);
+        const toMemberId =
+          evInput.toTargetKind === "member" ? evInput.toMemberId?.trim() || null : null;
+        const toMemberName =
+          evInput.toTargetKind === "member" ? evInput.toMemberName?.trim() || toMemberId : null;
+        const toTeamId = normalizeTeamSlug(evInput.toTeamId);
+        const note = sanitizeMultilineRedacted(evInput.note, MAX_HANDOFF_NOTE_CODE_POINTS);
+        const checklist = sanitizeChecklistItems(evInput.checklist);
+        const checklistJson = checklist.length > 0 ? JSON.stringify(checklist) : null;
+        const gitBranch = evInput.gitBranch?.trim() || null;
+        const isDirty = typeof evInput.isDirty === "boolean" ? Number(evInput.isDirty) : null;
+        const dirtyFileCount =
+          typeof evInput.dirtyFileCount === "number" && Number.isFinite(evInput.dirtyFileCount)
+            ? toNonNegInt(evInput.dirtyFileCount)
+            : null;
+        const prUrl =
+          typeof evInput.prUrl === "string" && evInput.prUrl.trim()
+            ? redactSecrets(evInput.prUrl.trim())
+            : null;
+        const resultSummarySnapshot = sanitizeMultilineRedacted(
+          evInput.resultSummarySnapshot,
+          MAX_HANDOFF_RESULT_SUMMARY_CODE_POINTS,
+        );
+        const changedFiles = Array.isArray(evInput.changedFiles)
+          ? Array.from(
+              new Set(
+                evInput.changedFiles
+                  .filter((f): f is string => typeof f === "string")
+                  .map((f) => f.trim())
+                  .filter(Boolean),
+              ),
+            ).slice(0, MAX_HANDOFF_CHANGED_FILES)
+          : [];
+        const changedFilesJson = changedFiles.length > 0 ? JSON.stringify(changedFiles) : null;
+        const evLineage = sanitizeLineageId(evInput.lineageId) ?? lineageId;
+        const sourceHostId = evInput.sourceHostId?.trim() || null;
+        const targetHostId = evInput.targetHostId?.trim() || null;
+        const targetWorkspaceId = evInput.targetWorkspaceId?.trim() || null;
+
+        insertEventStmt.run(
+          evInput.handoffId,
+          workspaceId,
+          seq,
+          evInput.actionKind,
+          evInput.status,
+          fromOwnerId,
+          fromOwnerName,
+          fromTeamId,
+          evInput.toTargetKind,
+          toMemberId,
+          toMemberName,
+          toTeamId,
+          note,
+          checklistJson,
+          gitBranch,
+          isDirty,
+          dirtyFileCount,
+          prUrl,
+          resultSummarySnapshot,
+          changedFilesJson,
+          createdAt,
+          evLineage,
+          sourceHostId,
+          targetHostId,
+          targetWorkspaceId,
+        );
+
+        upsertLegacyStmt.run(
+          workspaceId,
+          fromOwnerId,
+          fromOwnerName,
+          evInput.toTargetKind === "member" ? toMemberId : null,
+          evInput.toTargetKind === "member" ? toMemberName : null,
+          createdAt,
+          evLineage,
+        );
+
+        insertedEvents.push({
+          handoffId: evInput.handoffId,
+          workspaceId,
+          seq,
+          actionKind: evInput.actionKind,
+          status: evInput.status,
+          fromOwnerId,
+          fromOwnerName,
+          fromTeamId,
+          toTargetKind: evInput.toTargetKind,
+          toMemberId,
+          toMemberName,
+          toTeamId,
+          note,
+          checklist,
+          gitBranch,
+          isDirty: isDirty === null ? null : isDirty === 1,
+          dirtyFileCount,
+          prUrl,
+          resultSummarySnapshot,
+          changedFiles,
+          createdAt,
+          ...(evLineage ? { lineageId: evLineage } : {}),
+          ...(sourceHostId ? { sourceHostId } : {}),
+          ...(targetHostId ? { targetHostId } : {}),
+          ...(targetWorkspaceId ? { targetWorkspaceId } : {}),
+        });
+      };
+
+      for (const ev of sortedEvents) {
+        appendRow({
+          handoffId: ev.handoffId,
+          workspaceId,
+          actionKind: ev.actionKind,
+          status: ev.status,
+          fromOwnerId: ev.fromOwnerId,
+          fromOwnerName: ev.fromOwnerName,
+          fromTeamId: ev.fromTeamId,
+          toTargetKind: ev.toTargetKind,
+          toMemberId: ev.toMemberId,
+          toMemberName: ev.toMemberName,
+          toTeamId: ev.toTeamId,
+          note: ev.note,
+          checklist: ev.checklist,
+          gitBranch: ev.gitBranch,
+          isDirty: ev.isDirty,
+          dirtyFileCount: ev.dirtyFileCount,
+          prUrl: ev.prUrl,
+          resultSummarySnapshot: ev.resultSummarySnapshot,
+          changedFiles: ev.changedFiles,
+          createdAt: ev.createdAt,
+          lineageId: ev.lineageId ?? lineageId,
+          sourceHostId: ev.sourceHostId ?? null,
+          targetHostId: ev.targetHostId ?? null,
+          targetWorkspaceId: ev.targetWorkspaceId ?? null,
+        });
+      }
+
+      if (input.incomingEvent) {
+        const incomingId =
+          input.incomingEvent.handoffId?.trim() ||
+          `hof_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+        appendRow({
+          ...input.incomingEvent,
+          handoffId: incomingId,
+          workspaceId,
+          lineageId: input.incomingEvent.lineageId ?? lineageId,
+        });
+      }
+
+      if (insertedEvents.length === 0) {
+        clearLegacyMigrationStmt.run(lineageId || null, workspaceId);
+      }
+
+      for (const ann of input.annotations) {
+        const existingAnn = checkAnnStmt.get(ann.annotationId) as
+          | {
+              workspace_id: string;
+              status: string;
+              created_at: string;
+              resolved_at: string | null;
+            }
+          | undefined;
+        const body = sanitizeMultilineRedacted(ann.body, MAX_HANDOFF_ANNOTATION_BODY_CODE_POINTS);
+        if (!body) continue;
+        const resolutionNote = sanitizeMultilineRedacted(
+          ann.resolutionNote,
+          MAX_HANDOFF_RESOLUTION_NOTE_CODE_POINTS,
+        );
+        if (!existingAnn) {
+          insertAnnStmt.run(
+            ann.annotationId,
+            workspaceId,
+            ann.handoffId ?? null,
+            ann.anchorType,
+            truncateCodePoints(ann.anchorKey.trim(), 400),
+            ann.kind,
+            ann.status,
+            ann.authorId.trim(),
+            ann.authorName.trim() || ann.authorId.trim(),
+            normalizeTeamSlug(ann.authorTeamId),
+            body,
+            resolutionNote,
+            ann.resolvedById ?? null,
+            ann.resolvedByName ?? null,
+            ann.createdAt,
+            ann.resolvedAt ?? null,
+          );
+          mergedAnnotationCount += 1;
+        } else if (existingAnn.workspace_id === workspaceId && existingAnn.status !== ann.status) {
+          const localTs = existingAnn.resolved_at || existingAnn.created_at;
+          const incomingTs = ann.resolvedAt ?? ann.createdAt;
+          const cmp = compareIsoTimestamps(incomingTs, localTs);
+          const shouldUpdate =
+            cmp > 0 ||
+            (cmp === 0 && ann.status === "resolved" && existingAnn.status !== "resolved");
+          if (shouldUpdate) {
+            updateAnnResolvedStmt.run(
+              ann.status,
+              resolutionNote,
+              ann.resolvedById ?? null,
+              ann.resolvedByName ?? null,
+              ann.resolvedAt ?? null,
+              ann.annotationId,
+              workspaceId,
+            );
+            mergedAnnotationCount += 1;
+          }
+        }
+      }
+
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
+
+    return { insertedEvents, mergedAnnotationCount };
+  }
+
+  upsertCrossHostTransfer(record: {
+    transferId: string;
+    status: CrossHostTransferStatus;
+    importResult?: CrossHostImportResult | null;
+    errorCode?: CrossHostErrorCode | null;
+    message?: string | null;
+    updatedAt?: string;
+  }): CrossHostTransferRecord {
+    const updatedAt = record.updatedAt?.trim() || new Date().toISOString();
+    const importResult = record.importResult ?? null;
+    const importResultJson = importResult ? JSON.stringify(importResult) : null;
+    const errorCode = record.errorCode ?? null;
+    const message = record.message ?? null;
+
+    this.db
+      .prepare(
+        `
+        INSERT INTO cross_host_transfers (
+          transfer_id, status, import_result_json, error_code, message, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(transfer_id) DO UPDATE SET
+          status = excluded.status,
+          import_result_json = COALESCE(excluded.import_result_json, cross_host_transfers.import_result_json),
+          error_code = excluded.error_code,
+          message = excluded.message,
+          updated_at = excluded.updated_at
+      `,
+      )
+      .run(record.transferId, record.status, importResultJson, errorCode, message, updatedAt);
+
+    return {
+      transferId: record.transferId,
+      status: record.status,
+      importResult,
+      errorCode,
+      message,
+      updatedAt,
+    };
+  }
+
+  getCrossHostTransfer(transferId: string): CrossHostTransferRecord | null {
+    const trimmed = transferId.trim();
+    if (!trimmed) return null;
+    const row = this.db
+      .prepare(
+        `
+        SELECT transfer_id, status, import_result_json, error_code, message, updated_at
+        FROM cross_host_transfers
+        WHERE transfer_id = ?
+      `,
+      )
+      .get(trimmed) as
+      | {
+          transfer_id: string;
+          status: string;
+          import_result_json: string | null;
+          error_code: string | null;
+          message: string | null;
+          updated_at: string;
+        }
+      | undefined;
+
+    if (!row) return null;
+
+    let importResult: CrossHostImportResult | null = null;
+    if (row.import_result_json) {
+      try {
+        const parsed = CrossHostImportResultSchema.safeParse(JSON.parse(row.import_result_json));
+        if (parsed.success) {
+          importResult = parsed.data;
+        }
+      } catch {
+        importResult = null;
+      }
+    }
+
+    const status: CrossHostTransferStatus =
+      row.status === "importing" || row.status === "succeeded" || row.status === "failed"
+        ? row.status
+        : "pending";
+
+    return {
+      transferId: row.transfer_id,
+      status,
+      importResult,
+      errorCode: (row.error_code as CrossHostErrorCode | null) ?? null,
+      message: row.message ?? null,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  saveCrossHostSourceCommit(record: {
+    transferId: string;
+    workspaceId: string;
+    archived: boolean;
+    migratedTo: MigratedToMetadata;
+    event: HandoffEvent | null;
+    committedAt?: string;
+  }): CrossHostSourceCommitRecord {
+    const committedAt = record.committedAt?.trim() || new Date().toISOString();
+    const migratedToJson = JSON.stringify(record.migratedTo);
+    const eventJson = record.event ? JSON.stringify(record.event) : null;
+    this.db
+      .prepare(
+        `
+        INSERT INTO cross_host_source_commits (
+          transfer_id, workspace_id, archived, migrated_to_json, event_json, committed_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(transfer_id) DO UPDATE SET
+          workspace_id = excluded.workspace_id,
+          archived = excluded.archived,
+          migrated_to_json = excluded.migrated_to_json,
+          event_json = COALESCE(excluded.event_json, cross_host_source_commits.event_json),
+          committed_at = excluded.committed_at
+      `,
+      )
+      .run(
+        record.transferId,
+        record.workspaceId,
+        record.archived ? 1 : 0,
+        migratedToJson,
+        eventJson,
+        committedAt,
+      );
+    return {
+      transferId: record.transferId,
+      workspaceId: record.workspaceId,
+      archived: record.archived,
+      migratedTo: record.migratedTo,
+      event: record.event,
+      committedAt,
+    };
+  }
+
+  getCrossHostSourceCommit(transferId: string): CrossHostSourceCommitRecord | null {
+    const trimmed = transferId.trim();
+    if (!trimmed) return null;
+    const row = this.db
+      .prepare(
+        `
+        SELECT transfer_id, workspace_id, archived, migrated_to_json, event_json, committed_at
+        FROM cross_host_source_commits
+        WHERE transfer_id = ?
+      `,
+      )
+      .get(trimmed) as
+      | {
+          transfer_id: string;
+          workspace_id: string;
+          archived: number;
+          migrated_to_json: string;
+          event_json: string | null;
+          committed_at: string;
+        }
+      | undefined;
+    if (!row) return null;
+
+    let migratedTo: MigratedToMetadata | null = null;
+    try {
+      const parsed = MigratedToMetadataSchema.safeParse(JSON.parse(row.migrated_to_json));
+      if (parsed.success) migratedTo = parsed.data;
+    } catch {
+      migratedTo = null;
+    }
+    if (!migratedTo) return null;
+
+    let event: HandoffEvent | null = null;
+    if (row.event_json) {
+      try {
+        const parsedEv = HandoffEventSchema.safeParse(JSON.parse(row.event_json));
+        if (parsedEv.success) event = parsedEv.data;
+      } catch {
+        event = null;
+      }
+    }
+
+    return {
+      transferId: row.transfer_id,
+      workspaceId: row.workspace_id,
+      archived: row.archived === 1,
+      migratedTo,
+      event,
+      committedAt: row.committed_at,
+    };
   }
 
   addHandoffAnnotation(input: AddHandoffAnnotationInput): HandoffAnnotation {

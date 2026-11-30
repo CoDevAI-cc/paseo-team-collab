@@ -810,7 +810,9 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const isWarning =
     item.agentStatus === "needs_input" || Boolean(item.guard?.commitPushBlocked) || urgencyHasWarn;
   const isError = item.agentStatus === "error" || urgencyHasError || item.setupStatus === "failed";
+  const isMigratedOut = Boolean(item.migratedTo);
   const isUnclaimedOnTeamHost = item.teamCollabEnabledOnHost && item.owner === null;
+  const showQuickClaimButton = isUnclaimedOnTeamHost && !isMigratedOut;
 
   const isBotOwner = Boolean(
     item.owner && (item.owner.kind === "bot" || item.owner.id === SYSTEM_BOT_MEMBER_ID),
@@ -845,7 +847,20 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const detailRows: readonly FloatingDetailRowSpec[] = useMemo(() => {
     const rows: FloatingDetailRowSpec[] = [];
 
-    // 1. Owner attribution
+    // 1. Owner attribution & migrated-out status
+    if (item.migratedTo) {
+      rows.push({
+        label: t("sidebarRow.detailMigratedLabel"),
+        value: t("sidebarRow.detailMigratedValue", {
+          host: item.migratedTo.targetHostLabel,
+          branch: item.migratedTo.targetBranch,
+        }),
+        subvalue: item.migratedTo.targetWorkspaceId,
+        valueColor: theme.colors.statusWarning,
+        mono: true,
+      });
+    }
+
     if (item.owner) {
       const isBot = item.owner.kind === "bot" || item.owner.id === SYSTEM_BOT_MEMBER_ID;
       rows.push({
@@ -1353,15 +1368,15 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const showQuickAppearanceBtn =
     !batchSelectMode &&
     !isCompactOrTouch &&
-    !isUnclaimedOnTeamHost &&
+    !showQuickClaimButton &&
     (isRowHovered || menuOpen || editingAppearance);
   const showActionOverlay =
-    !batchSelectMode && (isUnclaimedOnTeamHost || showKebab || showQuickAppearanceBtn);
+    !batchSelectMode && (showQuickClaimButton || showKebab || showQuickAppearanceBtn);
 
   // Constant right padding on Line 1 based on non-hover structural state so hover NEVER shifts text wrapping
   let titleRightClearance = 0;
   if (!batchSelectMode) {
-    if (isUnclaimedOnTeamHost) {
+    if (showQuickClaimButton) {
       titleRightClearance = isCompactOrTouch ? 116 : 84;
     } else if (isCompactOrTouch) {
       titleRightClearance = 60;
@@ -1448,7 +1463,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
           </Text>
         </View>
       );
-    } else if (isUnclaimedOnTeamHost) {
+    } else if (isUnclaimedOnTeamHost && !isMigratedOut) {
       attributionBadgeNode = (
         <View
           style={[
@@ -1972,8 +1987,32 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const showHostBranchRow = showBranchSegment;
   const showHostInlineInMeta = showHostSegment && !showHostBranchRow;
 
+  let migratedBadgeNode: React.ReactNode = null;
+  if (item.migratedTo) {
+    migratedBadgeNode = (
+      <View
+        style={[
+          styles.inlinePillBadge,
+          {
+            backgroundColor: theme.colors.surface2,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        <Icon name="ArrowUpRight" size={10} color={theme.colors.statusWarning} />
+        <Text
+          numberOfLines={1}
+          style={[styles.inlinePillText, { color: theme.colors.statusWarning }]}
+        >
+          {t("sidebarRow.migratedToBadge", { host: item.migratedTo.targetHostLabel })}
+        </Text>
+      </View>
+    );
+  }
+
   const hasMetaWrapContent =
     showHostInlineInMeta ||
+    migratedBadgeNode !== null ||
     attributionBadgeNode !== null ||
     handoffAnnotationBadgeNode !== null ||
     urgencyMarkerNode !== null ||
@@ -2094,7 +2133,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                 </Text>
               </View>
 
-              {relativeTime && !isUnclaimedOnTeamHost && !isCompactOrTouch && !batchSelectMode ? (
+              {relativeTime && !showQuickClaimButton && !isCompactOrTouch && !batchSelectMode ? (
                 <Text
                   numberOfLines={1}
                   style={[
@@ -2175,6 +2214,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                   </View>
                 ) : null}
 
+                {migratedBadgeNode}
                 {attributionBadgeNode}
                 {handoffAnnotationBadgeNode}
                 {urgencyMarkerNode}
@@ -2381,7 +2421,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
             },
           ]}
         >
-          {isUnclaimedOnTeamHost ? (
+          {showQuickClaimButton ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("sidebarRow.claimAction")}

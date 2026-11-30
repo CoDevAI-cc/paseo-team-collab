@@ -1,0 +1,778 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
+  encodeCrossHostChunkFrame,
+  TEAM_COLLAB_LINEAGE_ID_META_KEY,
+  TEAM_COLLAB_MIGRATED_TO_META_KEY,
+  type CrossHostArchiveManifest,
+  type CrossHostImportResult,
+  type MigratedToMetadata,
+  type TeamCollabHandoffCrossHostProbeOutput,
+  type TeamCollabSidebarSnapshotOutput,
+} from "../shared/contracts.js";
+import {
+  executeCrossHostHandoff,
+  uint8ArrayToBase64,
+  unlockCrossHostWorkspaceOnHost,
+  type CrossHostOrchestrationProgress,
+} from "../client/cross-host-handoff.js";
+import {
+  getHostCrossHostCapability,
+  probeHostCrossHost,
+  registerTeamCollabHost,
+  resetTeamCollabHostRegistry,
+} from "../client/host-registry.js";
+import {
+  buildSidebarWorkspaceItem,
+  resetRemoteWorkspacesForTests,
+  setOptimisticCrossHostMigratedTo,
+} from "../client/remote-workspaces.js";
+
+function makeSnapshot(hostId: string): TeamCollabSidebarSnapshotOutput {
+  return {
+    hostId,
+    members: [{ id: "alice", name: "Alice", email: "alice@team.local", enabled: true }],
+    policies: {
+      enforceWorktreeOnCreate: true,
+      blockUnclaimedGitCommitPush: true,
+      allowSharedLocalCheckoutCommit: false,
+      retentionDays: 90,
+    },
+    memberToday: [],
+    workspaceUsage: [],
+    workspaceGuards: [],
+  };
+}
+
+function makeProbe(
+  hostId: string,
+  overrides: Partial<TeamCollabHandoffCrossHostProbeOutput> = {},
+): TeamCollabHandoffCrossHostProbeOutput {
+  return {
+    ok: true,
+    supported: true,
+    protocolVersion: 1,
+    hostId,
+    hostLabel: hostId === "srv_a" ? "Mac Studio" : "Linux NUC",
+    maxArchiveBytes: 20 * 1024 * 1024,
+    maxLocalRepoArchiveBytes: 50 * 1024 * 1024,
+    chunkSizeBytes: CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
+    supportsBinaryPayloads: true,
+    connectedHostIds: [],
+    workspaceId: "ws_1",
+    eligible: true,
+    isMainCheckout: false,
+    errorCode: null,
+    message: null,
+    fingerprint: {
+      normalizedRemoteUrls: ["github.com/getpaseo/paseo"],
+      rootCommitSha: "0000000000000000000000000000000000000001",
+      headSha: "1111111111111111111111111111111111111111",
+      currentBranch: "feat/cross-host",
+      relativeSubdir: "",
+      isWorktree: true,
+    },
+    sourceDigest: {
+      sourceHeadSha: "1111111111111111111111111111111111111111",
+      sourceBranch: "feat/cross-host",
+      workingTreeDigest: "sha256:digest1",
+      isDirty: true,
+      dirtyFileCount: 2,
+    },
+    lineageId: "lin_1",
+    migratedTo: null,
+    ...overrides,
+  };
+}
+
+function makeImportResult(transferId: string): CrossHostImportResult {
+  return {
+    transferId,
+    lineageId: "lin_1",
+    targetHostId: "srv_b",
+    targetHostLabel: "Linux NUC",
+    targetProjectId: "proj_b",
+    targetWorkspaceId: "ws_target_99",
+    targetWorkspacePath: "/srv/paseo/.worktrees/ws_target_99",
+    targetBranch: "feat/cross-host",
+    targetCommitSha: "2222222222222222222222222222222222222222",
+    branchResolution: "create",
+    reusedWorkspace: false,
+    createdNewProject: false,
+    mirrorSynced: true,
+    launchedAgentId: null,
+    completedAt: "2026-11-30T05:00:00.000Z",
+  };
+}
+
+describe("cross-host client capability probe, dual-channel orchestrator & reconciliation", () => {
+  beforeEach(() => {
+    resetTeamCollabHostRegistry();
+    resetRemoteWorkspacesForTests();
+  });
+
+  afterEach(() => {
+    resetTeamCollabHostRegistry();
+    resetRemoteWorkspacesForTests();
+    vi.restoreAllMocks();
+  });
+
+  it("lazily probes hosts, caches unsupported legacy hosts silently, and invalidates on dispose", async () => {
+    const legacyProbeSpy = vi.fn(async () => {
+      throw new Error("Unknown plugin RPC: team_collab.handoff.cross_host_probe.request");
+    });
+
+    const regLegacy = registerTeamCollabHost({
+      hostId: "srv_legacy",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_legacy"),
+      probeCrossHost: legacyProbeSpy,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const regNoHandler = registerTeamCollabHost({
+      hostId: "srv_no_handler",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_no_handler"),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const modernProbeSpy = vi.fn(async () => makeProbe("srv_modern"));
+    const regModern = registerTeamCollabHost({
+      hostId: "srv_modern",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_modern"),
+      probeCrossHost: modernProbeSpy,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    // Legacy RPC throws -> cached silently as unsupported without throwing
+    const legacyCap1 = await probeHostCrossHost("srv_legacy");
+    expect(legacyCap1.status).toBe("unsupported");
+    const legacyCap2 = await probeHostCrossHost("srv_legacy", { workspaceId: "ws_1" });
+    expect(legacyCap2.status).toBe("unsupported");
+    expect(legacyProbeSpy).toHaveBeenCalledTimes(1);
+
+    const noHandlerCap = await probeHostCrossHost("srv_no_handler");
+    expect(noHandlerCap.status).toBe("unsupported");
+
+    const modernCap1 = await probeHostCrossHost("srv_modern");
+    expect(modernCap1.status).toBe("supported");
+    expect(getHostCrossHostCapability("srv_modern").status).toBe("supported");
+    await probeHostCrossHost("srv_modern");
+    expect(modernProbeSpy).toHaveBeenCalledTimes(1);
+
+    // Workspace-scoped probe still runs on supported hosts
+    await probeHostCrossHost("srv_modern", { workspaceId: "ws_1" });
+    expect(modernProbeSpy).toHaveBeenCalledTimes(2);
+
+    // Disposing clears cached capability for that host
+    regModern.dispose();
+    expect(getHostCrossHostCapability("srv_modern").status).toBe("unknown");
+
+    regLegacy.dispose();
+    regNoHandler.dispose();
+  });
+
+  it("uses Channel A (daemon direct) when target is in connectedHostIds and reconciles DAEMON_CONNECTION_LOST via target getCrossHostStatus", async () => {
+    const refreshCalls: string[] = [];
+    let commitCalled = false;
+    let capturedTransferId = "";
+
+    const regA = registerTeamCollabHost({
+      hostId: "srv_a",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        refreshCalls.push("srv_a");
+        return makeSnapshot("srv_a");
+      },
+      probeCrossHost: async () => makeProbe("srv_a", { connectedHostIds: ["srv_b"] }),
+      startCrossHostTransfer: async (input) => {
+        capturedTransferId = input.transferId ?? "xfer_fallback";
+        return {
+          ok: true,
+          jobId: "job_direct_1",
+          transferId: capturedTransferId,
+          errorCode: null,
+          message: null,
+          blockedByRunningAgents: [],
+        };
+      },
+      getCrossHostJobStatus: async () => {
+        // Simulate connection drop mid-transfer with outcome: "unknown"
+        throw Object.assign(new Error("Transport connection lost"), {
+          code: "DAEMON_CONNECTION_LOST",
+          outcome: "unknown",
+        });
+      },
+      commitCrossHostSource: async (input) => {
+        commitCalled = true;
+        expect(input.transferId).toBe(capturedTransferId);
+        expect(input.targetWorkspaceId).toBe("ws_target_99");
+        return {
+          ok: true,
+          workspaceId: input.workspaceId,
+          transferId: input.transferId,
+          archived: false,
+          migratedTo: {
+            targetHostId: "srv_b",
+            targetHostLabel: "Linux NUC",
+            targetWorkspaceId: "ws_target_99",
+            targetBranch: "feat/cross-host",
+            targetCommitSha: "2222222222222222222222222222222222222222",
+            lineageId: "lin_1",
+            transferId: input.transferId,
+            migratedAt: "2026-11-30T05:00:05.000Z",
+          },
+          event: null,
+          errorCode: null,
+          message: null,
+        };
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const regB = registerTeamCollabHost({
+      hostId: "srv_b",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        refreshCalls.push("srv_b");
+        return makeSnapshot("srv_b");
+      },
+      getCrossHostStatus: async ({ transferId }) => ({
+        ok: true,
+        found: true,
+        transferId,
+        status: "succeeded",
+        importResult: makeImportResult(transferId),
+        errorCode: null,
+        message: null,
+        updatedAt: "2026-11-30T05:00:00.000Z",
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const progressPhases: CrossHostOrchestrationProgress[] = [];
+    const result = await executeCrossHostHandoff({
+      sourceHostId: "srv_a",
+      targetHostId: "srv_b",
+      targetHostLabel: "Linux NUC",
+      workspaceId: "ws_1",
+      targetMode: "existing_project",
+      targetProjectId: "proj_b",
+      targetKind: "member",
+      targetMemberId: "alice",
+      pollIntervalMs: 0,
+      onProgress: (p) => progressPhases.push(p),
+    });
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.channel).toBe("daemon_direct");
+      expect(result.reconciledAfterDisconnect).toBe(true);
+      expect(result.sourceCommitted).toBe(true);
+      expect(result.targetWorkspaceId).toBe("ws_target_99");
+      expect(result.migratedTo?.targetHostId).toBe("srv_b");
+    }
+    expect(commitCalled).toBe(true);
+    expect(refreshCalls).toEqual(["srv_a", "srv_b"]);
+    expect(progressPhases.some((p) => p.phase === "reconciling")).toBe(true);
+
+    // Optimistic migratedTo should be reflected in buildSidebarWorkspaceItem immediately
+    const sidebarItem = buildSidebarWorkspaceItem({
+      hostId: "srv_a",
+      workspaceId: "ws_1",
+      hostName: "Mac Studio",
+      teamCollabEnabledOnHost: true,
+      projected: null,
+      liveRemote: null,
+      agentInfo: null,
+      usage: null,
+      hostPolicies: null,
+      baseGuard: null,
+      baseTriage: null,
+      wsHandoff: null,
+      wsBudget: null,
+      pinned: false,
+    });
+    expect(sidebarItem.migratedTo?.targetWorkspaceId).toBe("ws_target_99");
+    expect(sidebarItem.lineageId).toBe("lin_1");
+
+    regA.dispose();
+    regB.dispose();
+  });
+
+  it("uses Channel B (app relay) with PCH1 binary chunks and automatically falls back to JSON Base64 when target rejects binary payloads", async () => {
+    const chunk0Bytes = new Uint8Array([10, 20, 30, 40]);
+    const chunk1Bytes = new Uint8Array([50, 60, 70]);
+    const binStageCalls: number[] = [];
+    const base64StagePayloads: Array<{ chunkIndex: number; chunkBase64: string }> = [];
+    let exportInputSeen: unknown = null;
+    let importInputSeen: unknown = null;
+
+    const regA = registerTeamCollabHost({
+      hostId: "srv_a",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_a"),
+      probeCrossHost: async () => makeProbe("srv_a", { connectedHostIds: [] }),
+      fetchHandoffDetail: async () => ({
+        workspaceId: "ws_1",
+        owner: null,
+        pendingTeam: null,
+        brief: null,
+        events: [],
+        annotations: [],
+        suggestedReturnTarget: null,
+        mirrorRelativePath: ".paseo/HANDOFF.md",
+        changedFiles: [],
+        openAnnotationCount: 0,
+        openActionRequiredCount: 0,
+      }),
+      startCrossHostExport: async (input) => {
+        exportInputSeen = input;
+        return {
+          ok: true,
+          jobId: "job_exp_1",
+          exportId: "exp_1",
+          transferId: input.transferId ?? "xfer_relay_1",
+          errorCode: null,
+          message: null,
+          blockedByRunningAgents: [],
+        };
+      },
+      getCrossHostJobStatus: async ({ jobId }) => {
+        const manifest: CrossHostArchiveManifest = {
+          exportId: "exp_1",
+          transferId: "xfer_relay_1",
+          lineageId: "lin_1",
+          sourceHostId: "srv_a",
+          sourceWorkspaceId: "ws_1",
+          fingerprint: makeProbe("srv_a").fingerprint!,
+          sourceDigest: makeProbe("srv_a").sourceDigest!,
+          fastPath: false,
+          hasBundle: true,
+          hasStagedPatch: false,
+          hasUnstagedPatch: true,
+          hasUntrackedArchive: false,
+          untrackedCount: 0,
+          archiveSizeBytes: 7,
+          archiveSha256: "sha256:archive",
+          chunkSizeBytes: CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
+          totalChunks: 2,
+          createdAt: "2026-11-30T05:00:00.000Z",
+        };
+        return {
+          ok: true,
+          found: true,
+          jobId,
+          kind: "export",
+          status: "succeeded",
+          phase: "exported",
+          progress: 1,
+          transferId: "xfer_relay_1",
+          exportId: "exp_1",
+          manifest,
+          importResult: null,
+          transferResult: null,
+          errorCode: null,
+          message: null,
+          updatedAt: "2026-11-30T05:00:00.000Z",
+        };
+      },
+      pullCrossHostArchiveChunkBin: async ({ transferId, exportId, chunkIndex }) =>
+        encodeCrossHostChunkFrame(
+          {
+            transferId: transferId ?? "xfer_relay_1",
+            exportId,
+            chunkIndex,
+            totalChunks: 2,
+            sha256: `sha_chunk_${chunkIndex}`,
+          },
+          chunkIndex === 0 ? chunk0Bytes : chunk1Bytes,
+        ),
+      pullCrossHostArchiveChunk: async ({ exportId, chunkIndex }) => ({
+        ok: true,
+        exportId,
+        chunkIndex,
+        totalChunks: 2,
+        chunkSizeBytes: chunkIndex === 0 ? chunk0Bytes.byteLength : chunk1Bytes.byteLength,
+        chunkSha256: `sha_chunk_${chunkIndex}`,
+        chunkBase64: uint8ArrayToBase64(chunkIndex === 0 ? chunk0Bytes : chunk1Bytes),
+        errorCode: null,
+        message: null,
+      }),
+      commitCrossHostSource: async (input) => ({
+        ok: true,
+        workspaceId: input.workspaceId,
+        transferId: input.transferId,
+        archived: true,
+        migratedTo: null,
+        event: null,
+        errorCode: null,
+        message: null,
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const regB = registerTeamCollabHost({
+      hostId: "srv_b",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_b"),
+      stageCrossHostArchiveChunkBin: async () => {
+        binStageCalls.push(1);
+        throw new Error(
+          "Unknown plugin RPC: team_collab.handoff.cross_host_archive_chunk_stage_bin.request",
+        );
+      },
+      stageCrossHostArchiveChunk: async (input) => {
+        base64StagePayloads.push({
+          chunkIndex: input.chunkIndex,
+          chunkBase64: input.chunkBase64,
+        });
+        return {
+          ok: true,
+          transferId: input.transferId,
+          chunkIndex: input.chunkIndex,
+          receivedChunks: input.chunkIndex + 1,
+          totalChunks: input.totalChunks,
+          complete: input.chunkIndex + 1 === input.totalChunks,
+          errorCode: null,
+          message: null,
+        };
+      },
+      startCrossHostImport: async (input) => {
+        importInputSeen = input;
+        return {
+          ok: true,
+          jobId: "job_imp_1",
+          transferId: input.transferId,
+          errorCode: null,
+          message: null,
+        };
+      },
+      getCrossHostJobStatus: async ({ jobId }) => ({
+        ok: true,
+        found: true,
+        jobId,
+        kind: "import",
+        status: "succeeded",
+        phase: "completed",
+        progress: 1,
+        transferId: "xfer_relay_1",
+        exportId: null,
+        manifest: null,
+        importResult: makeImportResult("xfer_relay_1"),
+        transferResult: null,
+        errorCode: null,
+        message: null,
+        updatedAt: "2026-11-30T05:01:00.000Z",
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const res = await executeCrossHostHandoff({
+      sourceHostId: "srv_a",
+      targetHostId: "srv_b",
+      workspaceId: "ws_1",
+      targetMode: "new_project",
+      newProjectPath: "/srv/projects/paseo",
+      targetKnownBranchShas: ["sha_known_a", "sha_known_b", "sha_known_a"],
+      targetHeadSha: "sha_head_b",
+      targetKind: "team",
+      targetTeamId: "qa",
+      archiveSource: true,
+      pollIntervalMs: 0,
+    });
+
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.channel).toBe("app_relay");
+      expect(res.sourceArchived).toBe(true);
+      expect(res.targetWorkspaceId).toBe("ws_target_99");
+    }
+
+    expect(exportInputSeen).toMatchObject({
+      workspaceId: "ws_1",
+      targetMode: "new_project",
+      targetKnownBranchShas: ["sha_known_a", "sha_known_b"],
+      targetHeadSha: "sha_head_b",
+    });
+
+    // Binary attempted once for chunk 0 -> downgraded to Base64 for chunk 0 & chunk 1
+    expect(binStageCalls).toHaveLength(1);
+    expect(base64StagePayloads).toEqual([
+      { chunkIndex: 0, chunkBase64: uint8ArrayToBase64(chunk0Bytes) },
+      { chunkIndex: 1, chunkBase64: uint8ArrayToBase64(chunk1Bytes) },
+    ]);
+    expect(importInputSeen).toMatchObject({
+      targetMode: "new_project",
+      newProjectPath: "/srv/projects/paseo",
+      collaboration: { targetKind: "team", targetTeamId: "qa" },
+    });
+
+    regA.dispose();
+    regB.dispose();
+  });
+
+  it("projects lineageId & migratedTo from workspace metadata and clears optimistic lock on unlockCrossHostWorkspaceOnHost", async () => {
+    const migrated: MigratedToMetadata = {
+      targetHostId: "srv_b",
+      targetHostLabel: "Linux NUC",
+      targetWorkspaceId: "ws_b_1",
+      targetBranch: "feat/x",
+      targetCommitSha: "abcdef1234567",
+      lineageId: "lin_roundtrip",
+      transferId: "xfer_rt_1",
+      migratedAt: "2026-11-30T05:10:00.000Z",
+    };
+
+    const itemFromMeta = buildSidebarWorkspaceItem({
+      hostId: "srv_a",
+      workspaceId: "ws_1",
+      hostName: "Mac Studio",
+      teamCollabEnabledOnHost: true,
+      projected: null,
+      liveRemote: {
+        id: "ws_1",
+        projectId: "proj_a",
+        projectDisplayName: "Paseo",
+        projectRootPath: "/repo/paseo",
+        workspaceDirectory: "/repo/paseo/.worktrees/ws_1",
+        projectKind: "git",
+        workspaceKind: "worktree",
+        name: "WS 1",
+        title: "WS 1",
+        archivingAt: null,
+        status: "done",
+        statusEnteredAt: null,
+        activityAt: "2026-11-30T05:10:00.000Z",
+        scripts: [],
+        gitRuntime: null,
+        githubRuntime: null,
+        metadata: {
+          [TEAM_COLLAB_LINEAGE_ID_META_KEY]: "lin_roundtrip",
+          [TEAM_COLLAB_MIGRATED_TO_META_KEY]: migrated,
+        },
+      } as never,
+      agentInfo: null,
+      usage: null,
+      hostPolicies: null,
+      baseGuard: null,
+      baseTriage: null,
+      wsHandoff: null,
+      wsBudget: null,
+      pinned: false,
+    });
+    expect(itemFromMeta.lineageId).toBe("lin_roundtrip");
+    expect(itemFromMeta.migratedTo).toEqual(migrated);
+
+    const regA = registerTeamCollabHost({
+      hostId: "srv_a",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_a"),
+      unlockCrossHostWorkspace: async ({ workspaceId }) => ({
+        ok: true,
+        workspaceId,
+        unlocked: true,
+        previousMigratedTo: migrated,
+        errorCode: null,
+        message: null,
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    setOptimisticCrossHostMigratedTo("srv_a", "ws_1", migrated, "lin_roundtrip");
+    const unlockRes = await unlockCrossHostWorkspaceOnHost({
+      hostId: "srv_a",
+      workspaceId: "ws_1",
+      actorMemberId: "alice",
+    });
+    expect(unlockRes.ok).toBe(true);
+    expect(unlockRes.unlocked).toBe(true);
+
+    const afterUnlock = buildSidebarWorkspaceItem({
+      hostId: "srv_a",
+      workspaceId: "ws_1",
+      hostName: "Mac Studio",
+      teamCollabEnabledOnHost: true,
+      projected: null,
+      liveRemote: null,
+      agentInfo: null,
+      usage: null,
+      hostPolicies: null,
+      baseGuard: null,
+      baseTriage: null,
+      wsHandoff: null,
+      wsBudget: null,
+      pinned: false,
+    });
+    expect(afterUnlock.migratedTo).toBeNull();
+
+    regA.dispose();
+  });
+
+  it("retries transient getCrossHostStatus disconnect errors during reconciliation until target import succeeds", async () => {
+    let statusCalls = 0;
+
+    const regA = registerTeamCollabHost({
+      hostId: "srv_a",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_a"),
+      probeCrossHost: async () => makeProbe("srv_a", { connectedHostIds: ["srv_b"] }),
+      startCrossHostTransfer: async (input) => ({
+        ok: true,
+        jobId: "job_direct_retry",
+        transferId: input.transferId ?? "xfer_retry",
+        errorCode: null,
+        message: null,
+        blockedByRunningAgents: [],
+      }),
+      getCrossHostJobStatus: async () => {
+        throw Object.assign(new Error("Transport connection lost"), {
+          code: "DAEMON_CONNECTION_LOST",
+          outcome: "unknown",
+        });
+      },
+      commitCrossHostSource: async (input) => ({
+        ok: true,
+        workspaceId: input.workspaceId,
+        transferId: input.transferId,
+        archived: false,
+        migratedTo: {
+          targetHostId: "srv_b",
+          targetHostLabel: "Linux NUC",
+          targetWorkspaceId: "ws_target_99",
+          targetBranch: "feat/cross-host",
+          targetCommitSha: "2222222222222222222222222222222222222222",
+          lineageId: "lin_1",
+          transferId: input.transferId,
+          migratedAt: "2026-11-30T05:00:05.000Z",
+        },
+        event: null,
+        errorCode: null,
+        message: null,
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const regB = registerTeamCollabHost({
+      hostId: "srv_b",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_b"),
+      getCrossHostStatus: async ({ transferId }) => {
+        statusCalls += 1;
+        if (statusCalls <= 2) {
+          throw Object.assign(new Error("Transient DAEMON_CONNECTION_LOST while polling"), {
+            code: "DAEMON_CONNECTION_LOST",
+            outcome: "unknown",
+          });
+        }
+        if (statusCalls === 3) {
+          return {
+            ok: true,
+            found: true,
+            transferId,
+            status: "importing",
+            importResult: null,
+            errorCode: null,
+            message: null,
+            updatedAt: "2026-11-30T05:00:01.000Z",
+          };
+        }
+        return {
+          ok: true,
+          found: true,
+          transferId,
+          status: "succeeded",
+          importResult: makeImportResult(transferId),
+          errorCode: null,
+          message: null,
+          updatedAt: "2026-11-30T05:00:03.000Z",
+        };
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const res = await executeCrossHostHandoff({
+      sourceHostId: "srv_a",
+      targetHostId: "srv_b",
+      targetHostLabel: "Linux NUC",
+      workspaceId: "ws_1",
+      targetMode: "existing_project",
+      targetProjectId: "proj_b",
+      targetKind: "member",
+      targetMemberId: "alice",
+      pollIntervalMs: 0,
+    });
+
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.reconciledAfterDisconnect).toBe(true);
+      expect(res.targetWorkspaceId).toBe("ws_target_99");
+    }
+    expect(statusCalls).toBe(4);
+
+    regA.dispose();
+    regB.dispose();
+  });
+});

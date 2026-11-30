@@ -51,7 +51,14 @@ Team Collab 为单机或多节点共享 Paseo 守护进程的多人研发环境�
 - 交接面板提供「带批注打回上一棒」与「转交团队 / 成员」双路径，接手成员认领后可一键将未解决批注与 `.paseo/HANDOFF.md` 指引发给当前主会话或新建独立会话执行返工。
 - 原 `team-usage` 路由升级为「实时分诊 | 流转看板 | 用量台账」三视图团队中枢（命令中心 `team-collab-open-board` 直达看板）：流转看板自动聚合全部在线节点工作区并按「交接阶段（待认领池 / 执行中 / 待审阅 / 批注打回 / PR 就绪）」或「职能团队」投影，卡内松耦合读取 `agent-harness` 角色元数据渲染 Agent 流转轨（未安装时平滑降级展示基础会话状态）并提供原地认领、批注/交接、一键打回与跳入会话动作；宽屏横向多列独立滚动，移动端自动切换为顶部带计数分段胶囊 + 单列卡片流。
 
+### 8. 跨主机 Git 工作区 Handoff 与五层防冲突搬运
+
+- 面向满足有效且非空提交（非 unborn HEAD）Git 仓库的工作区，提供基于异步 Job 与 `<= 2 MiB` 分片（优先 `PCH1` 顶层 `Uint8Array` 通道并支持 Base64 降级）的跨主机 Workspace Handoff：已推送干净分支走快路径，含未推送提交或未提交/未跟踪改动时生成增量 `git bundle`、`--binary --full-index` 补丁与非忽略未跟踪文件包（严格排除 `.gitignore` 与嵌套 `.git`，拒绝越界未跟踪符号链接）。
+- 目标主机通过规范化 Remote URL + Git Root Commit SHA 双指纹匹配已有项目（拒绝错库写入），无该项目时支持在推荐目录下按 `git clone` → `checkout --detach HEAD` → bundle 预取 → `workspaces.create` 时序新建项目并落地 Worktree；通过全局锁偏序（项目锁 → 工作区锁）、后缀分支安全分流、未归档 `lineageId` 往返复用与失败自动回滚保护既有仓库状态。
+- 支持 Daemon 直连优先（`paseo.hosts.client`）与 App 客户端中转双通道编排，并完整合并多跳 `handoff_events`（顺延重排 `seq`）、结构化批注与 `.paseo/HANDOFF.md`；确认落地后源工作区进入 `team-collab.migrated-to` 只读防脑裂锁（可选自动归档或人工强制解锁，阶段二确认前二次核验快照防 TOCTOU，遭遇连接未知中断按 `transferId` 对账恢复）。
+
 ## 已知边界
 
 - `secrets.json` 与 `usage.sqlite` 采用宿主机文件系统 `0600` 权限保护，面向同一受信研发节点上的团队协作与身份防串号场景，不替代操作系统级多租户强隔离沙箱。
 - 共享主检出目录（Main Checkout）默认不允许直接提交，如需在非 Worktree 主目录提交需显式开启 `allowSharedLocalCheckoutCommit`。
+- 跨主机 Handoff 仅支持至少包含一次提交的 Git 仓库工作区；不传输 `.gitignore` 忽略文件（目标机 `.worktreeinclude` 自行补齐）、成员个人 Git 凭据或底层 Agent CLI 私有会话状态。

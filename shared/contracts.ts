@@ -14,17 +14,23 @@ import {
   formatTeamWorkspaceLabel,
   GitProviderKindSchema,
   isTeamWorkspaceLabel,
+  LINEAGE_ID_PATTERN,
+  LineageIdSchema,
   MAX_WORKSPACE_NOTE_CODE_POINTS,
   MEMBER_ID_PATTERN,
+  MigratedToMetadataSchema,
   normalizeTeamSlug,
   parseTeamWorkspaceLabel,
   parseWorkspaceColorMetadata,
   parseWorkspaceIconMetadata,
+  parseWorkspaceLineageId,
+  parseWorkspaceMigratedToMetadata,
   parseWorkspaceNoteMetadata,
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
   PendingTeamHandoffStatusSchema,
   PendingTeamMetadataSchema,
+  sanitizeLineageId,
   sanitizeWorkspaceColorInput,
   sanitizeWorkspaceIconInput,
   sanitizeWorkspaceNoteInput,
@@ -41,6 +47,8 @@ import {
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_COLOR_META_KEY,
   TEAM_COLLAB_ICON_META_KEY,
+  TEAM_COLLAB_LINEAGE_ID_META_KEY,
+  TEAM_COLLAB_MIGRATED_TO_META_KEY,
   TEAM_COLLAB_NOTE_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
   TEAM_COLLAB_PENDING_TEAM_META_KEY,
@@ -56,6 +64,7 @@ import {
   WorkspaceOwnerKindSchema,
   WorkspaceOwnerMetadataSchema,
   type GitProviderKind,
+  type MigratedToMetadata,
   type PendingTeamHandoffStatus,
   type PendingTeamMetadata,
   type SidebarCustomFields,
@@ -81,17 +90,23 @@ export {
   formatTeamWorkspaceLabel,
   GitProviderKindSchema,
   isTeamWorkspaceLabel,
+  LINEAGE_ID_PATTERN,
+  LineageIdSchema,
   MAX_WORKSPACE_NOTE_CODE_POINTS,
   MEMBER_ID_PATTERN,
+  MigratedToMetadataSchema,
   normalizeTeamSlug,
   parseTeamWorkspaceLabel,
   parseWorkspaceColorMetadata,
   parseWorkspaceIconMetadata,
+  parseWorkspaceLineageId,
+  parseWorkspaceMigratedToMetadata,
   parseWorkspaceNoteMetadata,
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
   PendingTeamHandoffStatusSchema,
   PendingTeamMetadataSchema,
+  sanitizeLineageId,
   sanitizeWorkspaceColorInput,
   sanitizeWorkspaceIconInput,
   sanitizeWorkspaceNoteInput,
@@ -108,6 +123,8 @@ export {
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_COLOR_META_KEY,
   TEAM_COLLAB_ICON_META_KEY,
+  TEAM_COLLAB_LINEAGE_ID_META_KEY,
+  TEAM_COLLAB_MIGRATED_TO_META_KEY,
   TEAM_COLLAB_NOTE_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
   TEAM_COLLAB_PENDING_TEAM_META_KEY,
@@ -125,6 +142,7 @@ export {
   WorkspaceOwnerMetadataSchema,
   type GitProviderKind,
   type IdentityColorName,
+  type MigratedToMetadata,
   type PendingTeamHandoffStatus,
   type PendingTeamMetadata,
   type SidebarCustomFields,
@@ -559,6 +577,10 @@ export const HandoffEventSchema = z.object({
   resultSummarySnapshot: z.string().nullable().default(null),
   changedFiles: z.array(z.string()).default([]),
   createdAt: z.string().min(1),
+  lineageId: z.string().nullable().optional(),
+  sourceHostId: z.string().nullable().optional(),
+  targetHostId: z.string().nullable().optional(),
+  targetWorkspaceId: z.string().nullable().optional(),
 });
 export type HandoffEvent = z.infer<typeof HandoffEventSchema>;
 
@@ -597,6 +619,8 @@ export const HandoffSuggestedReturnTargetSchema = z.object({
   memberName: z.string().nullable().default(null),
   teamId: z.string().nullable().default(null),
   sourceHandoffId: z.string().nullable().default(null),
+  hostId: z.string().nullable().optional(),
+  hostLabel: z.string().nullable().optional(),
 });
 export type HandoffSuggestedReturnTarget = z.infer<typeof HandoffSuggestedReturnTargetSchema>;
 
@@ -734,6 +758,8 @@ export const WorkspaceHandoffBriefSchema = z.object({
   openAnnotationCount: z.number().int().nonnegative().optional(),
   openActionRequiredCount: z.number().int().nonnegative().optional(),
   hopCount: z.number().int().nonnegative().optional(),
+  lineageId: z.string().nullable().optional(),
+  migratedTo: MigratedToMetadataSchema.nullable().optional(),
 });
 export type WorkspaceHandoffBrief = z.infer<typeof WorkspaceHandoffBriefSchema>;
 
@@ -1270,3 +1296,651 @@ export function resolveReaderKey(input?: {
   }
   return "device:anonymous";
 }
+
+export const CROSS_HOST_PROTOCOL_VERSION = 1 as const;
+export const CROSS_HOST_CHUNK_FRAME_MAGIC = "PCH1" as const;
+export const CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES = 2 * 1024 * 1024;
+export const CROSS_HOST_DEFAULT_MAX_ARCHIVE_BYTES = 20 * 1024 * 1024;
+export const CROSS_HOST_LOCAL_REPO_MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
+const MAX_CROSS_HOST_FRAME_HEADER_BYTES = 64 * 1024;
+
+export const CrossHostErrorCodeSchema = z.enum([
+  "not_git_repository",
+  "empty_repository_without_commits",
+  "repo_mismatch",
+  "already_migrated",
+  "running_agents_blocked",
+  "active_terminals_blocked",
+  "archive_size_exceeded",
+  "symlink_rejected",
+  "target_path_conflict",
+  "source_modified_during_transfer",
+  "lfs_unsupported",
+  "submodule_dirty_unsupported",
+  "unsupported_remote_plugin",
+  "transfer_not_found",
+  "transfer_failed",
+]);
+export type CrossHostErrorCode = z.infer<typeof CrossHostErrorCodeSchema>;
+
+export const CrossHostGitFingerprintSchema = z.object({
+  normalizedRemoteUrls: z.array(z.string()).default([]),
+  rootCommitSha: z.string().min(1),
+  headSha: z.string().min(1),
+  currentBranch: z.string().nullable().default(null),
+  relativeSubdir: z.string().default(""),
+  isWorktree: z.boolean().default(false),
+});
+export type CrossHostGitFingerprint = z.infer<typeof CrossHostGitFingerprintSchema>;
+
+export const CrossHostSourceDigestSchema = z.object({
+  sourceHeadSha: z.string().min(1),
+  sourceBranch: z.string().nullable().default(null),
+  workingTreeDigest: z.string().min(1),
+  isDirty: z.boolean().optional(),
+  dirtyFileCount: z.number().int().nonnegative().optional(),
+  capturedAt: z.string().optional(),
+});
+export type CrossHostSourceDigest = z.infer<typeof CrossHostSourceDigestSchema>;
+
+export const CrossHostTargetProjectMatchKindSchema = z.enum(["exact", "matched"]);
+export type CrossHostTargetProjectMatchKind = z.infer<typeof CrossHostTargetProjectMatchKindSchema>;
+
+export const CrossHostTargetProjectMatchSchema = z.object({
+  projectId: z.string().min(1),
+  projectName: z.string().min(1),
+  rootPath: z.string().min(1),
+  matchKind: CrossHostTargetProjectMatchKindSchema,
+  matchedRemoteUrls: z.array(z.string()).default([]),
+  rootCommitMatched: z.boolean().default(false),
+});
+export type CrossHostTargetProjectMatch = z.infer<typeof CrossHostTargetProjectMatchSchema>;
+
+export const CrossHostBranchResolutionSchema = z.enum([
+  "create",
+  "fast_forward",
+  "reuse_lineage",
+  "suffix",
+]);
+export type CrossHostBranchResolution = z.infer<typeof CrossHostBranchResolutionSchema>;
+
+export const CrossHostBranchPlanSchema = z.object({
+  resolution: CrossHostBranchResolutionSchema,
+  requestedBranch: z.string().min(1),
+  resolvedBranch: z.string().min(1),
+  reusedWorkspaceId: z.string().nullable().default(null),
+  reusedWorkspacePath: z.string().nullable().default(null),
+  reason: z.string().nullable().default(null),
+});
+export type CrossHostBranchPlan = z.infer<typeof CrossHostBranchPlanSchema>;
+
+export const CrossHostChunkFrameHeaderSchema = z.object({
+  transferId: z.string().min(1),
+  exportId: z.string().min(1).optional(),
+  chunkIndex: z.number().int().nonnegative(),
+  totalChunks: z.number().int().positive().optional(),
+  sha256: z.string().min(1),
+  expectedArchiveSha256: z.string().min(1).optional(),
+  expectedArchiveSizeBytes: z.number().int().nonnegative().optional(),
+});
+export type CrossHostChunkFrameHeader = z.infer<typeof CrossHostChunkFrameHeaderSchema>;
+
+const frameTextEncoder = new TextEncoder();
+const frameTextDecoder = new TextDecoder("utf-8", { fatal: true });
+
+/** Encodes a `PCH1` cross-host chunk frame using pure JS (`TextEncoder` + `DataView`). */
+export function encodeCrossHostChunkFrame(
+  header: CrossHostChunkFrameHeader,
+  chunkBytes: Uint8Array,
+): Uint8Array {
+  const parsedHeader = CrossHostChunkFrameHeaderSchema.parse(header);
+  const headerBytes = frameTextEncoder.encode(JSON.stringify(parsedHeader));
+  if (headerBytes.byteLength === 0 || headerBytes.byteLength > MAX_CROSS_HOST_FRAME_HEADER_BYTES) {
+    throw new RangeError(
+      `Cross-host chunk header size ${headerBytes.byteLength} exceeds bounds (1..${MAX_CROSS_HOST_FRAME_HEADER_BYTES})`,
+    );
+  }
+  const frame = new Uint8Array(8 + headerBytes.byteLength + chunkBytes.byteLength);
+  frame[0] = 0x50; // 'P'
+  frame[1] = 0x43; // 'C'
+  frame[2] = 0x48; // 'H'
+  frame[3] = 0x31; // '1'
+  const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+  view.setUint32(4, headerBytes.byteLength, false);
+  frame.set(headerBytes, 8);
+  frame.set(chunkBytes, 8 + headerBytes.byteLength);
+  return frame;
+}
+
+/** Decodes a `PCH1` cross-host chunk frame into validated header metadata and chunk bytes view. */
+export function decodeCrossHostChunkFrame(frame: Uint8Array): {
+  header: CrossHostChunkFrameHeader;
+  chunkBytes: Uint8Array;
+} {
+  if (!(frame instanceof Uint8Array) || frame.byteLength < 8) {
+    throw new Error("Invalid cross-host chunk frame: expected Uint8Array of at least 8 bytes");
+  }
+  if (frame[0] !== 0x50 || frame[1] !== 0x43 || frame[2] !== 0x48 || frame[3] !== 0x31) {
+    throw new Error("Invalid cross-host chunk frame magic: expected PCH1");
+  }
+  const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+  const headerByteLength = view.getUint32(4, false);
+  if (
+    headerByteLength === 0 ||
+    headerByteLength > MAX_CROSS_HOST_FRAME_HEADER_BYTES ||
+    8 + headerByteLength > frame.byteLength
+  ) {
+    throw new RangeError(`Invalid cross-host chunk frame header length: ${headerByteLength}`);
+  }
+  const headerJsonText = frameTextDecoder.decode(frame.subarray(8, 8 + headerByteLength));
+  const rawHeader: unknown = JSON.parse(headerJsonText);
+  const header = CrossHostChunkFrameHeaderSchema.parse(rawHeader);
+  const chunkBytes = frame.subarray(8 + headerByteLength);
+  return { header, chunkBytes };
+}
+
+export const CrossHostJobKindSchema = z.enum(["export", "import", "transfer"]);
+export type CrossHostJobKind = z.infer<typeof CrossHostJobKindSchema>;
+
+export const CrossHostJobStatusSchema = z.enum(["queued", "running", "succeeded", "failed"]);
+export type CrossHostJobStatus = z.infer<typeof CrossHostJobStatusSchema>;
+
+export const CrossHostTransferStatusSchema = z.enum([
+  "pending",
+  "importing",
+  "succeeded",
+  "failed",
+]);
+export type CrossHostTransferStatus = z.infer<typeof CrossHostTransferStatusSchema>;
+
+export const CrossHostTargetModeSchema = z.enum(["existing_project", "new_project"]);
+export type CrossHostTargetMode = z.infer<typeof CrossHostTargetModeSchema>;
+
+export const CrossHostArchiveManifestSchema = z.object({
+  exportId: z.string().min(1),
+  transferId: z.string().min(1),
+  lineageId: LineageIdSchema,
+  sourceHostId: z.string().min(1),
+  sourceHostLabel: z.string().min(1).optional(),
+  sourceWorkspaceId: z.string().min(1),
+  sourceWorkspaceTitle: z.string().optional(),
+  sourceWorkspaceKind: z.string().optional(),
+  fingerprint: CrossHostGitFingerprintSchema,
+  sourceDigest: CrossHostSourceDigestSchema,
+  fastPath: z.boolean().default(false),
+  hasBundle: z.boolean().default(false),
+  hasStagedPatch: z.boolean().default(false),
+  hasUnstagedPatch: z.boolean().default(false),
+  hasUntrackedArchive: z.boolean().default(false),
+  untrackedCount: z.number().int().nonnegative().default(0),
+  archiveSizeBytes: z.number().int().nonnegative().default(0),
+  archiveSha256: z.string().nullable().default(null),
+  chunkSizeBytes: z.number().int().positive().default(CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES),
+  totalChunks: z.number().int().nonnegative().default(0),
+  createdAt: z.string().min(1),
+});
+export type CrossHostArchiveManifest = z.infer<typeof CrossHostArchiveManifestSchema>;
+
+export const CrossHostCollaborationPayloadSchema = z.object({
+  lineageId: LineageIdSchema,
+  sourceHostId: z.string().min(1),
+  sourceHostLabel: z.string().min(1).optional(),
+  sourceWorkspaceId: z.string().min(1),
+  sourceWorkspaceTitle: z.string().optional(),
+  note: z.string().nullable().optional(),
+  icon: z.string().nullable().optional(),
+  color: z.string().nullable().optional(),
+  handoffNote: z.string().max(2000).nullable().optional(),
+  checklist: z.array(HandoffChecklistItemSchema).default([]),
+  actorMemberId: z.string().nullable().optional(),
+  actorMemberName: z.string().nullable().optional(),
+  actorTeamId: TeamSlugSchema.nullable().optional(),
+  targetKind: HandoffTargetKindSchema,
+  targetMemberId: z.string().trim().min(1).nullable().optional(),
+  targetTeamId: TeamSlugSchema.nullable().optional(),
+  events: z.array(HandoffEventSchema).default([]),
+  annotations: z.array(HandoffAnnotationSchema).default([]),
+});
+export type CrossHostCollaborationPayload = z.infer<typeof CrossHostCollaborationPayloadSchema>;
+
+export const CrossHostImportResultSchema = z.object({
+  transferId: z.string().min(1),
+  lineageId: LineageIdSchema,
+  targetHostId: z.string().min(1),
+  targetHostLabel: z.string().min(1),
+  targetProjectId: z.string().min(1),
+  targetWorkspaceId: z.string().min(1),
+  targetWorkspacePath: z.string().nullable().default(null),
+  targetBranch: z.string().min(1),
+  targetCommitSha: z.string().min(1),
+  branchResolution: CrossHostBranchResolutionSchema,
+  reusedWorkspace: z.boolean().default(false),
+  createdNewProject: z.boolean().default(false),
+  mirrorSynced: z.boolean().default(false),
+  launchedAgentId: z.string().nullable().default(null),
+  completedAt: z.string().min(1),
+});
+export type CrossHostImportResult = z.infer<typeof CrossHostImportResultSchema>;
+
+export const CrossHostTransferResultSchema = z.object({
+  transferId: z.string().min(1),
+  lineageId: LineageIdSchema,
+  sourceWorkspaceId: z.string().min(1),
+  targetHostId: z.string().min(1),
+  targetHostLabel: z.string().min(1),
+  targetWorkspaceId: z.string().min(1),
+  targetBranch: z.string().min(1),
+  targetCommitSha: z.string().min(1),
+  branchResolution: CrossHostBranchResolutionSchema,
+  sourceCommitted: z.boolean(),
+  sourceArchived: z.boolean().default(false),
+  migratedTo: MigratedToMetadataSchema.nullable().default(null),
+  completedAt: z.string().min(1),
+});
+export type CrossHostTransferResult = z.infer<typeof CrossHostTransferResultSchema>;
+
+function hasValidTargetProjectSelection(val: {
+  targetMode: CrossHostTargetMode;
+  targetProjectId?: string | null;
+  newProjectPath?: string | null;
+}): boolean {
+  if (val.targetMode === "existing_project") {
+    return Boolean(val.targetProjectId && val.targetProjectId.trim().length > 0);
+  }
+  return Boolean(val.newProjectPath && val.newProjectPath.trim().length > 0);
+}
+
+function hasValidHandoffRecipient(val: {
+  targetKind: HandoffTargetKind;
+  targetMemberId?: string | null;
+  targetTeamId?: string | null;
+}): boolean {
+  if (val.targetKind === "member") {
+    return Boolean(val.targetMemberId && val.targetMemberId.trim().length > 0);
+  }
+  return Boolean(val.targetTeamId && val.targetTeamId.trim().length > 0);
+}
+
+export const teamCollabHandoffCrossHostProbeRpc = defineRpc({
+  name: "team_collab.handoff.cross_host_probe.request",
+  input: z
+    .object({
+      workspaceId: z.string().trim().min(1).optional(),
+    })
+    .optional()
+    .default({}),
+  output: z.object({
+    ok: z.boolean().default(true),
+    supported: z.boolean().default(true),
+    protocolVersion: z.number().int().positive().default(CROSS_HOST_PROTOCOL_VERSION),
+    hostId: z.string().optional(),
+    hostLabel: z.string().optional(),
+    maxArchiveBytes: z.number().int().positive().default(CROSS_HOST_DEFAULT_MAX_ARCHIVE_BYTES),
+    maxLocalRepoArchiveBytes: z
+      .number()
+      .int()
+      .positive()
+      .default(CROSS_HOST_LOCAL_REPO_MAX_ARCHIVE_BYTES),
+    chunkSizeBytes: z.number().int().positive().default(CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES),
+    supportsBinaryPayloads: z.boolean().default(true),
+    connectedHostIds: z.array(z.string()).default([]),
+    workspaceId: z.string().nullable().optional(),
+    eligible: z.boolean().optional(),
+    isMainCheckout: z.boolean().optional(),
+    errorCode: CrossHostErrorCodeSchema.nullable().optional(),
+    message: z.string().nullable().optional(),
+    fingerprint: CrossHostGitFingerprintSchema.nullable().optional(),
+    sourceDigest: CrossHostSourceDigestSchema.nullable().optional(),
+    lineageId: z.string().nullable().optional(),
+    migratedTo: MigratedToMetadataSchema.nullable().optional(),
+  }),
+});
+
+export const teamCollabHandoffCrossHostPreflightRpc = defineRpc({
+  name: "team_collab.handoff.cross_host_preflight.request",
+  input: z.object({
+    sourceFingerprint: CrossHostGitFingerprintSchema,
+    lineageId: LineageIdSchema.nullable().optional(),
+    targetProjectId: z.string().trim().min(1).nullable().optional(),
+    newProjectParentDir: z.string().trim().min(1).nullable().optional(),
+    newProjectPath: z.string().trim().min(1).nullable().optional(),
+    targetBranch: z.string().trim().min(1).nullable().optional(),
+    sourceMemberId: z.string().trim().min(1).nullable().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    errorCode: CrossHostErrorCodeSchema.nullable().default(null),
+    message: z.string().nullable().default(null),
+    matchedProjects: z.array(CrossHostTargetProjectMatchSchema).default([]),
+    recommendedProjectId: z.string().nullable().default(null),
+    suggestedNewProjectPath: z.string().nullable().default(null),
+    newProjectPathConflict: z.boolean().default(false),
+    branchPlan: CrossHostBranchPlanSchema.nullable().default(null),
+    targetKnownBranchShas: z.array(z.string()).default([]),
+    targetHeadSha: z.string().nullable().default(null),
+    targetMembers: z.array(TeamMemberProfileSchema).default([]),
+    suggestedTargetMemberId: z.string().nullable().default(null),
+    targetTeams: z.array(TeamSlugSchema).default([]),
+  }),
+});
+
+export const teamCollabHandoffCrossHostExportStartRpc = defineRpc({
+  name: "team_collab.handoff.cross_host_export_start.request",
+  input: z.object({
+    workspaceId: z.string().trim().min(1),
+    transferId: z.string().trim().min(1).optional(),
+    targetMode: CrossHostTargetModeSchema.optional(),
+    targetKnownBranchShas: z.array(z.string()).max(100).optional(),
+    targetHeadSha: z.string().trim().min(1).nullable().optional(),
+    maxArchiveBytes: z.number().int().positive().optional(),
+    chunkSizeBytes: z
+      .number()
+      .int()
+      .positive()
+      .max(CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES)
+      .default(CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES),
+    interruptRunning: z.boolean().default(false),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    jobId: z.string().nullable().default(null),
+    exportId: z.string().nullable().default(null),
+    transferId: z.string().nullable().default(null),
+    errorCode: CrossHostErrorCodeSchema.nullable().default(null),
+    message: z.string().nullable().default(null),
+    blockedByRunningAgents: z.array(HandoffBlockedRunningAgentSchema).default([]),
+  }),
+});
+
+export const CrossHostChunkPullEncodingSchema = z.enum(["binary", "base64"]);
+export type CrossHostChunkPullEncoding = z.infer<typeof CrossHostChunkPullEncodingSchema>;
+
+export const teamCollabHandoffCrossHostArchiveChunkPullRpc = defineRpc({
+  name: "team_collab.handoff.cross_host_archive_chunk_pull.request",
+  input: z.object({
+    exportId: z.string().trim().min(1),
+    chunkIndex: z.number().int().nonnegative(),
+    encoding: CrossHostChunkPullEncodingSchema.default("base64"),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    exportId: z.string(),
+    chunkIndex: z.number().int().nonnegative(),
+    totalChunks: z.number().int().nonnegative().default(0),
+    chunkSizeBytes: z.number().int().nonnegative().default(0),
+    chunkSha256: z.string().nullable().default(null),
+    chunkBase64: z.string().nullable().default(null),
+    errorCode: CrossHostErrorCodeSchema.nullable().default(null),
+    message: z.string().nullable().default(null),
+  }),
+});
+
+export const teamCollabHandoffCrossHostArchiveChunkPullBinRpc = defineRpc({
+  name: "team_collab.handoff.cross_host_archive_chunk_pull_bin.request",
+  input: z.object({
+    exportId: z.string().trim().min(1),
+    transferId: z.string().trim().min(1).optional(),
+    chunkIndex: z.number().int().nonnegative(),
+  }),
+  output: z.instanceof(Uint8Array),
+});
+
+const CrossHostArchiveChunkStageOutputSchema = z.object({
+  ok: z.boolean(),
+  transferId: z.string(),
+  chunkIndex: z.number().int().nonnegative(),
+  receivedChunks: z.number().int().nonnegative().default(0),
+  totalChunks: z.number().int().nonnegative().default(0),
+  complete: z.boolean().default(false),
+  errorCode: CrossHostErrorCodeSchema.nullable().default(null),
+  message: z.string().nullable().default(null),
+});
+
+export const teamCollabHandoffCrossHostArchiveChunkStageRpc = defineRpc({
+  name: "team_collab.handoff.cross_host_archive_chunk_stage.request",
+  input: z.object({
+    transferId: z.string().trim().min(1),
+    chunkIndex: z.number().int().nonnegative(),
+    totalChunks: z.number().int().positive(),
+    chunkSha256: z.string().trim().min(1),
+    chunkBase64: z.string().min(1),
+    expectedArchiveSha256: z.string().trim().min(1).optional(),
+    expectedArchiveSizeBytes: z.number().int().nonnegative().optional(),
+  }),
+  output: CrossHostArchiveChunkStageOutputSchema,
+});
+
+export const teamCollabHandoffCrossHostArchiveChunkStageBinRpc = defineRpc({
+  name: "team_collab.handoff.cross_host_archive_chunk_stage_bin.request",
+  input: z.instanceof(Uint8Array),
+  output: CrossHostArchiveChunkStageOutputSchema,
+});
+
+export const teamCollabHandoffCrossHostImportStartRpc = defineRpc({
+  name: "team_collab.handoff.cross_host_import_start.request",
+  input: z
+    .object({
+      transferId: z.string().trim().min(1),
+      manifest: CrossHostArchiveManifestSchema,
+      targetMode: CrossHostTargetModeSchema,
+      targetProjectId: z.string().trim().min(1).nullable().optional(),
+      newProjectPath: z.string().trim().min(1).nullable().optional(),
+      newProjectName: z.string().trim().min(1).nullable().optional(),
+      targetBranch: z.string().trim().min(1).nullable().optional(),
+      collaboration: CrossHostCollaborationPayloadSchema,
+      launchAgentPrompt: z.string().max(4000).nullable().optional(),
+    })
+    .refine(hasValidTargetProjectSelection, {
+      message:
+        "targetProjectId is required when targetMode is 'existing_project', and newProjectPath is required when targetMode is 'new_project'",
+    }),
+  output: z.object({
+    ok: z.boolean(),
+    jobId: z.string().nullable().default(null),
+    transferId: z.string(),
+    errorCode: CrossHostErrorCodeSchema.nullable().default(null),
+    message: z.string().nullable().default(null),
+  }),
+});
+
+export const teamCollabHandoffCrossHostJobStatusRpc = defineRpc({
+  name: "team_collab.handoff.cross_host_job_status.request",
+  input: z.object({
+    jobId: z.string().trim().min(1),
+  }),
+  output: z.object({
+    ok: z.boolean().default(true),
+    found: z.boolean().default(true),
+    jobId: z.string(),
+    kind: CrossHostJobKindSchema.nullable().default(null),
+    status: CrossHostJobStatusSchema.nullable().default(null),
+    phase: z.string().nullable().default(null),
+    progress: z.number().min(0).max(1).nullable().default(null),
+    transferId: z.string().nullable().default(null),
+    exportId: z.string().nullable().default(null),
+    manifest: CrossHostArchiveManifestSchema.nullable().default(null),
+    importResult: CrossHostImportResultSchema.nullable().default(null),
+    transferResult: CrossHostTransferResultSchema.nullable().default(null),
+    errorCode: CrossHostErrorCodeSchema.nullable().default(null),
+    message: z.string().nullable().default(null),
+    updatedAt: z.string().nullable().default(null),
+  }),
+});
+
+export const teamCollabHandoffCrossHostStatusRpc = defineRpc({
+  name: "team_collab.handoff.cross_host_status.request",
+  input: z.object({
+    transferId: z.string().trim().min(1),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    found: z.boolean(),
+    transferId: z.string(),
+    status: CrossHostTransferStatusSchema.nullable().default(null),
+    importResult: CrossHostImportResultSchema.nullable().default(null),
+    errorCode: CrossHostErrorCodeSchema.nullable().default(null),
+    message: z.string().nullable().default(null),
+    updatedAt: z.string().nullable().default(null),
+  }),
+});
+
+export const teamCollabHandoffCrossHostCommitSourceRpc = defineRpc({
+  name: "team_collab.handoff.cross_host_commit_source.request",
+  input: z.object({
+    workspaceId: z.string().trim().min(1),
+    transferId: z.string().trim().min(1),
+    lineageId: LineageIdSchema,
+    expectedSourceDigest: CrossHostSourceDigestSchema,
+    targetHostId: z.string().trim().min(1),
+    targetHostLabel: z.string().trim().min(1),
+    targetWorkspaceId: z.string().trim().min(1),
+    targetBranch: z.string().trim().min(1),
+    targetCommitSha: z.string().trim().min(1),
+    archiveSource: z.boolean().default(false),
+    actorMemberId: z.string().trim().min(1).nullable().optional(),
+    actorTeamId: TeamSlugSchema.nullable().optional(),
+    targetKind: HandoffTargetKindSchema.optional(),
+    targetMemberId: z.string().trim().min(1).nullable().optional(),
+    targetTeamId: TeamSlugSchema.nullable().optional(),
+    note: z.string().max(2000).nullable().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    workspaceId: z.string(),
+    transferId: z.string(),
+    archived: z.boolean().default(false),
+    migratedTo: MigratedToMetadataSchema.nullable().default(null),
+    event: HandoffEventSchema.nullable().default(null),
+    errorCode: CrossHostErrorCodeSchema.nullable().default(null),
+    message: z.string().nullable().default(null),
+  }),
+});
+
+export const teamCollabHandoffCrossHostUnlockRpc = defineRpc({
+  name: "team_collab.handoff.cross_host_unlock.request",
+  input: z.object({
+    workspaceId: z.string().trim().min(1),
+    actorMemberId: z.string().trim().min(1).nullable().optional(),
+    reason: z.string().max(500).nullable().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    workspaceId: z.string(),
+    unlocked: z.boolean(),
+    previousMigratedTo: MigratedToMetadataSchema.nullable().default(null),
+    errorCode: CrossHostErrorCodeSchema.nullable().default(null),
+    message: z.string().nullable().default(null),
+  }),
+});
+
+export const teamCollabHandoffCrossHostTransferStartRpc = defineRpc({
+  name: "team_collab.handoff.cross_host_transfer_start.request",
+  input: z
+    .object({
+      workspaceId: z.string().trim().min(1),
+      transferId: z.string().trim().min(1).optional(),
+      targetHostId: z.string().trim().min(1),
+      targetHostLabel: z.string().trim().min(1).optional(),
+      targetMode: CrossHostTargetModeSchema,
+      targetProjectId: z.string().trim().min(1).nullable().optional(),
+      newProjectPath: z.string().trim().min(1).nullable().optional(),
+      newProjectName: z.string().trim().min(1).nullable().optional(),
+      targetBranch: z.string().trim().min(1).nullable().optional(),
+      targetKind: HandoffTargetKindSchema,
+      targetMemberId: z.string().trim().min(1).nullable().optional(),
+      targetTeamId: TeamSlugSchema.nullable().optional(),
+      note: z.string().max(2000).nullable().optional(),
+      checklist: z.array(HandoffChecklistItemSchema).max(50).optional(),
+      actorMemberId: z.string().trim().min(1).nullable().optional(),
+      actorTeamId: TeamSlugSchema.nullable().optional(),
+      archiveSource: z.boolean().default(false),
+      interruptRunning: z.boolean().default(false),
+      launchAgentPrompt: z.string().max(4000).nullable().optional(),
+    })
+    .refine(hasValidTargetProjectSelection, {
+      message:
+        "targetProjectId is required when targetMode is 'existing_project', and newProjectPath is required when targetMode is 'new_project'",
+    })
+    .refine(hasValidHandoffRecipient, {
+      message:
+        "targetMemberId is required when targetKind is 'member', and targetTeamId is required when targetKind is 'team'",
+    }),
+  output: z.object({
+    ok: z.boolean(),
+    jobId: z.string().nullable().default(null),
+    transferId: z.string(),
+    errorCode: CrossHostErrorCodeSchema.nullable().default(null),
+    message: z.string().nullable().default(null),
+    blockedByRunningAgents: z.array(HandoffBlockedRunningAgentSchema).default([]),
+  }),
+});
+
+export type TeamCollabHandoffCrossHostProbeInput = z.infer<
+  typeof teamCollabHandoffCrossHostProbeRpc.input
+>;
+export type TeamCollabHandoffCrossHostProbeOutput = z.infer<
+  typeof teamCollabHandoffCrossHostProbeRpc.output
+>;
+export type TeamCollabHandoffCrossHostPreflightInput = z.infer<
+  typeof teamCollabHandoffCrossHostPreflightRpc.input
+>;
+export type TeamCollabHandoffCrossHostPreflightOutput = z.infer<
+  typeof teamCollabHandoffCrossHostPreflightRpc.output
+>;
+export type TeamCollabHandoffCrossHostExportStartInput = z.infer<
+  typeof teamCollabHandoffCrossHostExportStartRpc.input
+>;
+export type TeamCollabHandoffCrossHostExportStartOutput = z.infer<
+  typeof teamCollabHandoffCrossHostExportStartRpc.output
+>;
+export type TeamCollabHandoffCrossHostArchiveChunkPullInput = z.infer<
+  typeof teamCollabHandoffCrossHostArchiveChunkPullRpc.input
+>;
+export type TeamCollabHandoffCrossHostArchiveChunkPullOutput = z.infer<
+  typeof teamCollabHandoffCrossHostArchiveChunkPullRpc.output
+>;
+export type TeamCollabHandoffCrossHostArchiveChunkPullBinInput = z.infer<
+  typeof teamCollabHandoffCrossHostArchiveChunkPullBinRpc.input
+>;
+export type TeamCollabHandoffCrossHostArchiveChunkStageInput = z.infer<
+  typeof teamCollabHandoffCrossHostArchiveChunkStageRpc.input
+>;
+export type TeamCollabHandoffCrossHostArchiveChunkStageOutput = z.infer<
+  typeof teamCollabHandoffCrossHostArchiveChunkStageRpc.output
+>;
+export type TeamCollabHandoffCrossHostImportStartInput = z.infer<
+  typeof teamCollabHandoffCrossHostImportStartRpc.input
+>;
+export type TeamCollabHandoffCrossHostImportStartOutput = z.infer<
+  typeof teamCollabHandoffCrossHostImportStartRpc.output
+>;
+export type TeamCollabHandoffCrossHostJobStatusInput = z.infer<
+  typeof teamCollabHandoffCrossHostJobStatusRpc.input
+>;
+export type TeamCollabHandoffCrossHostJobStatusOutput = z.infer<
+  typeof teamCollabHandoffCrossHostJobStatusRpc.output
+>;
+export type TeamCollabHandoffCrossHostStatusInput = z.infer<
+  typeof teamCollabHandoffCrossHostStatusRpc.input
+>;
+export type TeamCollabHandoffCrossHostStatusOutput = z.infer<
+  typeof teamCollabHandoffCrossHostStatusRpc.output
+>;
+export type TeamCollabHandoffCrossHostCommitSourceInput = z.infer<
+  typeof teamCollabHandoffCrossHostCommitSourceRpc.input
+>;
+export type TeamCollabHandoffCrossHostCommitSourceOutput = z.infer<
+  typeof teamCollabHandoffCrossHostCommitSourceRpc.output
+>;
+export type TeamCollabHandoffCrossHostUnlockInput = z.infer<
+  typeof teamCollabHandoffCrossHostUnlockRpc.input
+>;
+export type TeamCollabHandoffCrossHostUnlockOutput = z.infer<
+  typeof teamCollabHandoffCrossHostUnlockRpc.output
+>;
+export type TeamCollabHandoffCrossHostTransferStartInput = z.infer<
+  typeof teamCollabHandoffCrossHostTransferStartRpc.input
+>;
+export type TeamCollabHandoffCrossHostTransferStartOutput = z.infer<
+  typeof teamCollabHandoffCrossHostTransferStartRpc.output
+>;

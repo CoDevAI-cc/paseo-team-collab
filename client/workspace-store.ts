@@ -1,7 +1,9 @@
 import { useSyncExternalStore } from "react";
 import {
+  parseWorkspaceMigratedToMetadata,
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
+  type MigratedToMetadata,
   type PendingTeamMetadata,
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
@@ -10,6 +12,7 @@ export interface LiveWorkspaceRecord {
   readonly id: string;
   readonly owner: WorkspaceOwnerMetadata | null;
   readonly pendingTeam: PendingTeamMetadata | null;
+  readonly migratedTo: MigratedToMetadata | null;
   readonly isWorktree: boolean;
   readonly branch: string | null;
 }
@@ -38,6 +41,7 @@ function emitWorkspaceChange(): void {
 export function toLiveWorkspaceRecord(raw: RawWorkspaceShape): LiveWorkspaceRecord {
   const owner = parseWorkspaceOwnerMetadata(raw.metadata);
   const pendingTeam = parseWorkspacePendingTeamMetadata(raw.metadata);
+  const migratedTo = parseWorkspaceMigratedToMetadata(raw.metadata);
   const kind = raw.workspaceKind ?? raw.kind ?? "";
   const isWorktree = kind === "worktree";
   const branch = raw.gitRuntime?.currentBranch ?? raw.branch ?? null;
@@ -45,6 +49,7 @@ export function toLiveWorkspaceRecord(raw: RawWorkspaceShape): LiveWorkspaceReco
     id: raw.id,
     owner,
     pendingTeam,
+    migratedTo,
     isWorktree,
     branch,
   };
@@ -74,7 +79,11 @@ export function upsertLiveWorkspace(raw: RawWorkspaceShape): boolean {
     prev.owner?.kind !== next.owner?.kind ||
     prev.pendingTeam?.teamId !== next.pendingTeam?.teamId ||
     prev.pendingTeam?.handoffId !== next.pendingTeam?.handoffId ||
-    prev.pendingTeam?.status !== next.pendingTeam?.status;
+    prev.pendingTeam?.status !== next.pendingTeam?.status ||
+    prev.migratedTo?.transferId !== next.migratedTo?.transferId ||
+    prev.migratedTo?.targetHostId !== next.migratedTo?.targetHostId ||
+    prev.migratedTo?.targetWorkspaceId !== next.migratedTo?.targetWorkspaceId ||
+    prev.migratedTo?.migratedAt !== next.migratedTo?.migratedAt;
   if (changed) {
     emitWorkspaceChange();
   }
@@ -96,6 +105,7 @@ export function setLiveWorkspaceOwner(
     isWorktree?: boolean;
     branch?: string | null;
     pendingTeam?: PendingTeamMetadata | null;
+    migratedTo?: MigratedToMetadata | null;
   },
 ): void {
   const prev = liveWorkspaces.get(workspaceId);
@@ -105,10 +115,13 @@ export function setLiveWorkspaceOwner(
   } else if (owner !== null) {
     nextPendingTeam = null;
   }
+  const nextMigratedTo: MigratedToMetadata | null =
+    extra?.migratedTo !== undefined ? extra.migratedTo : (prev?.migratedTo ?? null);
   const next: LiveWorkspaceRecord = {
     id: workspaceId,
     owner,
     pendingTeam: nextPendingTeam,
+    migratedTo: nextMigratedTo,
     isWorktree: extra?.isWorktree ?? prev?.isWorktree ?? false,
     branch: extra?.branch !== undefined ? extra.branch : (prev?.branch ?? null),
   };

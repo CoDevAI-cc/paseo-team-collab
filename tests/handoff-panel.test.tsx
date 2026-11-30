@@ -1,7 +1,7 @@
 import React, { act } from "react";
 import TestRenderer, { type ReactTestInstance } from "react-test-renderer";
 import type { PluginTheme } from "@getpaseo/plugin";
-import type { PluginHostProps } from "@getpaseo/plugin/client";
+import type { PluginHostNavigationActions, PluginHostProps } from "@getpaseo/plugin/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import enMessages from "../client/locales/en.json";
 import type {
@@ -9,10 +9,19 @@ import type {
   TeamCollabHandoffAnnotateInput,
   TeamCollabHandoffClaimInput,
   TeamCollabHandoffCreateInput,
+  TeamCollabHandoffCrossHostPreflightInput,
+  TeamCollabHandoffCrossHostPreflightOutput,
+  TeamCollabHandoffCrossHostProbeOutput,
+  TeamCollabHandoffCrossHostUnlockInput,
+  TeamCollabHandoffCrossHostUnlockOutput,
   TeamCollabHandoffDetailOutput,
   TeamCollabHandoffResolveAnnotationInput,
   TeamMemberProfile,
 } from "../shared/contracts.js";
+import type {
+  ExecuteCrossHostHandoffInput,
+  ExecuteCrossHostHandoffResult,
+} from "../client/cross-host-handoff.js";
 
 function lookupLocaleMessage(key: string, params?: Record<string, string | number>): string {
   const parts = key.split(".");
@@ -786,6 +795,660 @@ describe("handoff-panel helpers and HandoffPanel interactions", () => {
     });
     expect(collectText(renderer.root)).toContain("FRESH_RESPONSE_SUMMARY");
     expect(collectText(renderer.root)).not.toContain("STALE_RESPONSE_SUMMARY");
+
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
+
+  it("renders migrated-out read-only banner, opens target workspace, and supports 2-step force unlock", async () => {
+    const openWorkspace = vi.fn();
+    const navigation: PluginHostNavigationActions = {
+      openAgent: () => {},
+      openWorkspace,
+    };
+    const unlockCalls: TeamCollabHandoffCrossHostUnlockInput[] = [];
+    let isMigrated = true;
+
+    const baseDetail = makeInitialDetail();
+    const onFetchDetail = vi.fn(async () => ({
+      ...baseDetail,
+      workspaceId: "ws_migrated",
+      brief: {
+        ...baseDetail.brief!,
+        migratedTo: isMigrated
+          ? {
+              targetHostId: "srv_nuc",
+              targetHostLabel: "Linux NUC",
+              targetWorkspaceId: "ws_nuc_1",
+              targetBranch: "feat/cross-handoff",
+              targetCommitSha: "deadbeef1234",
+              lineageId: "lin_banner_1",
+              migratedAt: "2026-11-30T04:00:00.000Z",
+              transferId: "xfer_banner_1",
+            }
+          : null,
+      },
+    }));
+
+    const onUnlockCrossHost = vi.fn(
+      async (
+        input: TeamCollabHandoffCrossHostUnlockInput,
+      ): Promise<TeamCollabHandoffCrossHostUnlockOutput> => {
+        unlockCalls.push(input);
+        isMigrated = false;
+        return {
+          ok: true,
+          workspaceId: input.workspaceId,
+          unlocked: true,
+          previousMigratedTo: null,
+          errorCode: null,
+          message: null,
+        };
+      },
+    );
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(HandoffPanel, {
+          workspaceId: "ws_migrated",
+          hostId: "srv_local",
+          theme: MOCK_THEME,
+          layout: DESKTOP_LAYOUT,
+          navigation,
+          rosterMembersOverride: ROSTER_MEMBERS,
+          actingMemberIdOverride: "bob",
+          onFetchDetail,
+          onUnlockCrossHost,
+        }),
+      );
+    });
+
+    const text = collectText(renderer.root);
+    expect(text).toContain("Moved to Linux NUC");
+    expect(text).toContain("feat/cross-handoff");
+    expect(text).toContain("This workspace has moved");
+    // Normal handoff submit button is suppressed while migrated out
+    const handoffButtons = renderer.root.findAll(
+      (inst) =>
+        typeof inst.props?.onPress === "function" && collectText(inst).trim() === "Hand off",
+    );
+    expect(handoffButtons).toHaveLength(0);
+
+    await act(async () => {
+      await findPressableByText(renderer.root, "Open target workspace").props.onPress();
+    });
+    expect(openWorkspace).toHaveBeenCalledWith({
+      serverId: "srv_nuc",
+      workspaceId: "ws_nuc_1",
+      focusHost: true,
+    });
+
+    // 2-step force unlock
+    await act(async () => {
+      findPressableByText(renderer.root, "Force unlock locally").props.onPress();
+    });
+    expect(collectText(renderer.root)).toContain("Unlock this workspace locally?");
+    expect(unlockCalls).toHaveLength(0);
+
+    await act(async () => {
+      await findPressableByText(renderer.root, "Confirm unlock").props.onPress();
+    });
+    expect(unlockCalls).toEqual([{ workspaceId: "ws_migrated", actorMemberId: "bob" }]);
+    expect(collectText(renderer.root)).not.toContain("Moved to Linux NUC");
+
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
+
+  it("progressively shows target host selector, runs preflight, edits new project path, and executes cross-host transfer", async () => {
+    const eligibleProbe: TeamCollabHandoffCrossHostProbeOutput = {
+      ok: true,
+      supported: true,
+      protocolVersion: 1,
+      hostId: "srv_local",
+      hostLabel: "Local Mac",
+      maxArchiveBytes: 100 * 1024 * 1024,
+      maxLocalRepoArchiveBytes: 250 * 1024 * 1024,
+      chunkSizeBytes: 2 * 1024 * 1024,
+      supportsBinaryPayloads: true,
+      connectedHostIds: ["srv_nuc"],
+      workspaceId: "ws_auth",
+      eligible: true,
+      isMainCheckout: false,
+      errorCode: null,
+      message: null,
+      fingerprint: {
+        normalizedRemoteUrls: ["https://github.com/acme/paseo.git"],
+        rootCommitSha: "0000root",
+        headSha: "def5678",
+        currentBranch: "feat/cross-handoff",
+        relativeSubdir: "",
+        isWorktree: true,
+      },
+      sourceDigest: null,
+      lineageId: "lin_test_1",
+      migratedTo: null,
+    };
+
+    const makePreflightOutput = (
+      newPath?: string | null,
+    ): TeamCollabHandoffCrossHostPreflightOutput => ({
+      ok: true,
+      errorCode: null,
+      message: null,
+      matchedProjects: [
+        {
+          projectId: "proj_nuc_1",
+          projectName: "paseo",
+          rootPath: "/home/nuc/code/paseo",
+          matchKind: "exact",
+          matchedRemoteUrls: ["https://github.com/acme/paseo.git"],
+          rootCommitMatched: true,
+        },
+      ],
+      recommendedProjectId: "proj_nuc_1",
+      suggestedNewProjectPath: "/home/nuc/code/paseo-new",
+      newProjectPathConflict: newPath === "/home/nuc/code/existing-conflict",
+      branchPlan: {
+        resolution: "create",
+        requestedBranch: "feat/cross-handoff",
+        resolvedBranch: "feat/cross-handoff",
+        reusedWorkspaceId: null,
+        reusedWorkspacePath: null,
+        reason: null,
+      },
+      targetKnownBranchShas: ["sha_known_1"],
+      targetHeadSha: "sha_head_1",
+      targetMembers: [
+        {
+          id: "carol",
+          name: "Carol",
+          email: "carol@example.com",
+          teams: ["qa"],
+          enabled: true,
+        },
+      ],
+      targetTeams: ["qa"],
+      suggestedTargetMemberId: "carol",
+    });
+
+    const onProbeCrossHost = vi.fn(async () => eligibleProbe);
+    const onPreflightCrossHost = vi.fn(
+      async (_targetHostId: string, input: TeamCollabHandoffCrossHostPreflightInput) =>
+        makePreflightOutput(input.newProjectPath),
+    );
+    const executedInputs: ExecuteCrossHostHandoffInput[] = [];
+    const onExecuteCrossHostHandoff = vi.fn(
+      async (params: ExecuteCrossHostHandoffInput): Promise<ExecuteCrossHostHandoffResult> => {
+        executedInputs.push(params);
+        return {
+          ok: true,
+          channel: "daemon_direct",
+          transferId: "xfer_ui_1",
+          lineageId: "lin_test_1",
+          targetHostId: "srv_nuc",
+          targetHostLabel: "Linux NUC",
+          targetWorkspaceId: "ws_nuc_landed",
+          targetBranch: "feat/cross-handoff",
+          targetCommitSha: "def5678",
+          branchResolution: "create",
+          sourceCommitted: true,
+          sourceArchived: Boolean(params.archiveSource),
+          launchedAgentId: params.launchAgentPrompt ? "ag_target_1" : null,
+          reconciledAfterDisconnect: false,
+          migratedTo: {
+            targetHostId: "srv_nuc",
+            targetHostLabel: "Linux NUC",
+            targetWorkspaceId: "ws_nuc_landed",
+            targetBranch: "feat/cross-handoff",
+            targetCommitSha: "def5678",
+            lineageId: "lin_test_1",
+            migratedAt: "2026-11-30T04:10:00.000Z",
+            transferId: "xfer_ui_1",
+          },
+        };
+      },
+    );
+
+    // Case 1: Only 1 host -> target host selector must stay hidden
+    let singleRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      singleRenderer = TestRenderer.create(
+        React.createElement(HandoffPanel, {
+          workspaceId: "ws_auth",
+          hostId: "srv_local",
+          theme: MOCK_THEME,
+          layout: DESKTOP_LAYOUT,
+          initialDetail: makeInitialDetail(),
+          initialProbe: eligibleProbe,
+          compatibleHostsOverride: [{ hostId: "srv_local", hostLabel: "Local Mac" }],
+          rosterMembersOverride: ROSTER_MEMBERS,
+          actingMemberIdOverride: "bob",
+        }),
+      );
+    });
+    expect(collectText(singleRenderer.root)).not.toContain("Target host");
+    await act(async () => {
+      singleRenderer.unmount();
+    });
+
+    // Case 2: 2 compatible hosts & eligible repo -> full cross-host preflight + transfer
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(HandoffPanel, {
+          workspaceId: "ws_auth",
+          hostId: "srv_local",
+          theme: MOCK_THEME,
+          layout: DESKTOP_LAYOUT,
+          initialDetail: makeInitialDetail(),
+          initialProbe: eligibleProbe,
+          compatibleHostsOverride: [
+            { hostId: "srv_local", hostLabel: "Local Mac" },
+            { hostId: "srv_nuc", hostLabel: "Linux NUC" },
+          ],
+          rosterMembersOverride: ROSTER_MEMBERS,
+          actingMemberIdOverride: "bob",
+          onProbeCrossHost,
+          onPreflightCrossHost,
+          onExecuteCrossHostHandoff,
+        }),
+      );
+    });
+
+    expect(collectText(renderer.root)).toContain("Target host");
+
+    // Switch target host to Linux NUC
+    await act(async () => {
+      await findPressableByText(renderer.root, "Linux NUC").props.onPress();
+    });
+
+    expect(onPreflightCrossHost).toHaveBeenCalledTimes(1);
+    const afterPreflightText = collectText(renderer.root);
+    expect(afterPreflightText).toContain("Target project");
+    expect(afterPreflightText).toContain("Exact match");
+    expect(afterPreflightText).toContain("Branch plan");
+    expect(afterPreflightText).toContain("Creates branch feat/cross-handoff");
+    expect(afterPreflightText).toContain("Carol");
+    expect(afterPreflightText).toContain("carol");
+
+    // Switch to New project, trigger path conflict warning (250ms debounced preflight), then adjust path
+    await act(async () => {
+      findPressableByText(renderer.root, "New project").props.onPress();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+
+    const pathInputs = renderer.root.findAll(
+      (node) =>
+        String(node.type) === "MockTextInput" && node.props?.value === "/home/nuc/code/paseo-new",
+    );
+    expect(pathInputs).toHaveLength(1);
+
+    await act(async () => {
+      pathInputs[0].props.onChangeText("/home/nuc/code/existing-conflict");
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    expect(collectText(renderer.root)).toContain(
+      "Target path already exists and is not empty; adjust the directory path",
+    );
+
+    const updatedPathInput = renderer.root.findAll(
+      (node) =>
+        String(node.type) === "MockTextInput" &&
+        node.props?.value === "/home/nuc/code/existing-conflict",
+    )[0];
+    await act(async () => {
+      updatedPathInput.props.onChangeText("/home/nuc/code/paseo-clean");
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+
+    // Enable both default-OFF toggles and submit
+    await act(async () => {
+      findPressableByText(renderer.root, "Archive source workspace after transfer").props.onPress();
+      findPressableByText(
+        renderer.root,
+        "Start Agent session on target after landing",
+      ).props.onPress();
+    });
+
+    await act(async () => {
+      await findPressableByText(renderer.root, "Transfer to host").props.onPress();
+    });
+
+    expect(executedInputs).toHaveLength(1);
+    expect(executedInputs[0]).toMatchObject({
+      sourceHostId: "srv_local",
+      targetHostId: "srv_nuc",
+      targetHostLabel: "Linux NUC",
+      workspaceId: "ws_auth",
+      targetMode: "new_project",
+      newProjectPath: "/home/nuc/code/paseo-clean",
+      targetKnownBranchShas: [],
+      targetHeadSha: null,
+      targetMemberId: "carol",
+      archiveSource: true,
+    });
+    expect(executedInputs[0].launchAgentPrompt).toBeTruthy();
+    expect(collectText(renderer.root)).toContain("Landed on Linux NUC (feat/cross-handoff)");
+
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
+
+  it("prefills cross-host return target host and member when suggestedReturnTarget points to another host", async () => {
+    const eligibleProbe: TeamCollabHandoffCrossHostProbeOutput = {
+      ok: true,
+      supported: true,
+      protocolVersion: 1,
+      hostId: "srv_local",
+      hostLabel: "Local Mac",
+      maxArchiveBytes: 100 * 1024 * 1024,
+      maxLocalRepoArchiveBytes: 250 * 1024 * 1024,
+      chunkSizeBytes: 2 * 1024 * 1024,
+      supportsBinaryPayloads: true,
+      connectedHostIds: ["srv_mac_studio"],
+      workspaceId: "ws_auth",
+      eligible: true,
+      isMainCheckout: false,
+      errorCode: null,
+      message: null,
+      fingerprint: {
+        normalizedRemoteUrls: ["https://github.com/acme/paseo.git"],
+        rootCommitSha: "0000root",
+        headSha: "def5678",
+        currentBranch: "feat/cross-handoff",
+        relativeSubdir: "",
+        isWorktree: true,
+      },
+      sourceDigest: null,
+      lineageId: "lin_ret_1",
+      migratedTo: null,
+    };
+
+    const returnDetail: TeamCollabHandoffDetailOutput = {
+      ...makeInitialDetail(),
+      owner: {
+        id: "bob",
+        name: "Bob",
+        email: "bob@example.com",
+        kind: "member",
+        assignedAt: "2026-11-30T02:00:00.000Z",
+      },
+      pendingTeam: null,
+      suggestedReturnTarget: {
+        targetKind: "member",
+        memberId: "alice",
+        memberName: "Alice",
+        teamId: null,
+        sourceHandoffId: "ho_1",
+        hostId: "srv_mac_studio",
+        hostLabel: "Mac Studio",
+      },
+    };
+
+    const onPreflightCrossHost = vi.fn(
+      async (): Promise<TeamCollabHandoffCrossHostPreflightOutput> => ({
+        ok: true,
+        errorCode: null,
+        message: null,
+        matchedProjects: [
+          {
+            projectId: "proj_mac_1",
+            projectName: "paseo",
+            rootPath: "/Users/alice/code/paseo",
+            matchKind: "exact",
+            matchedRemoteUrls: ["https://github.com/acme/paseo.git"],
+            rootCommitMatched: true,
+          },
+        ],
+        recommendedProjectId: "proj_mac_1",
+        suggestedNewProjectPath: "/Users/alice/code/paseo-2",
+        newProjectPathConflict: false,
+        branchPlan: {
+          resolution: "reuse_lineage",
+          requestedBranch: "feat/cross-handoff",
+          resolvedBranch: "feat/cross-handoff",
+          reusedWorkspaceId: "ws_mac_origin",
+          reusedWorkspacePath: "/Users/alice/code/paseo/.worktrees/cross",
+          reason: null,
+        },
+        targetKnownBranchShas: ["sha_ret_known_1"],
+        targetHeadSha: "sha_ret_head_1",
+        targetMembers: [
+          {
+            id: "alice",
+            name: "Alice",
+            email: "alice@example.com",
+            teams: ["backend"],
+            enabled: true,
+          },
+        ],
+        targetTeams: ["backend"],
+        suggestedTargetMemberId: "alice",
+      }),
+    );
+
+    const onExecuteCrossHostHandoff = vi.fn(
+      async (): Promise<ExecuteCrossHostHandoffResult> => ({
+        ok: true,
+        channel: "app_relay",
+        transferId: "xfer_ret_1",
+        lineageId: "lin_ret_1",
+        targetHostId: "srv_mac_studio",
+        targetHostLabel: "Mac Studio",
+        targetWorkspaceId: "ws_mac_origin",
+        targetBranch: "feat/cross-handoff",
+        targetCommitSha: "def5678",
+        branchResolution: "reuse_lineage",
+        sourceCommitted: true,
+        sourceArchived: false,
+        launchedAgentId: null,
+        reconciledAfterDisconnect: false,
+        migratedTo: {
+          targetHostId: "srv_mac_studio",
+          targetHostLabel: "Mac Studio",
+          targetWorkspaceId: "ws_mac_origin",
+          targetBranch: "feat/cross-handoff",
+          targetCommitSha: "def5678",
+          lineageId: "lin_ret_1",
+          migratedAt: "2026-11-30T04:15:00.000Z",
+          transferId: "xfer_ret_1",
+        },
+      }),
+    );
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(HandoffPanel, {
+          workspaceId: "ws_auth",
+          hostId: "srv_local",
+          theme: MOCK_THEME,
+          layout: DESKTOP_LAYOUT,
+          initialDetail: returnDetail,
+          initialProbe: eligibleProbe,
+          compatibleHostsOverride: [
+            { hostId: "srv_local", hostLabel: "Local Mac" },
+            { hostId: "srv_mac_studio", hostLabel: "Mac Studio" },
+          ],
+          rosterMembersOverride: ROSTER_MEMBERS,
+          actingMemberIdOverride: "bob",
+          onPreflightCrossHost,
+          onExecuteCrossHostHandoff,
+        }),
+      );
+    });
+
+    await act(async () => {
+      findPressableByText(renderer.root, "Return to Mac Studio · Alice (@alice)").props.onPress();
+    });
+
+    expect(onPreflightCrossHost).toHaveBeenCalledWith(
+      "srv_mac_studio",
+      expect.objectContaining({ targetBranch: "feat/cross-handoff" }),
+    );
+    expect(collectText(renderer.root)).toContain("Reuses clean lineage worktree");
+
+    await act(async () => {
+      await findPressableByText(renderer.root, "Transfer to host").props.onPress();
+    });
+
+    expect(onExecuteCrossHostHandoff).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetHostId: "srv_mac_studio",
+        targetMemberId: "alice",
+        targetMode: "existing_project",
+        targetProjectId: "proj_mac_1",
+        targetKnownBranchShas: ["sha_ret_known_1"],
+        targetHeadSha: "sha_ret_head_1",
+      }),
+    );
+
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
+
+  it("resets sourceProbe on workspaceId switch and discards stale out-of-order probe responses", async () => {
+    const makeProbeForWorkspace = (
+      workspaceId: string,
+      migratedHostLabel: string | null,
+    ): TeamCollabHandoffCrossHostProbeOutput => ({
+      ok: true,
+      supported: true,
+      protocolVersion: 1,
+      hostId: "srv_local",
+      hostLabel: "Local Mac",
+      maxArchiveBytes: 100 * 1024 * 1024,
+      maxLocalRepoArchiveBytes: 250 * 1024 * 1024,
+      chunkSizeBytes: 2 * 1024 * 1024,
+      supportsBinaryPayloads: true,
+      connectedHostIds: [],
+      workspaceId,
+      eligible: true,
+      isMainCheckout: false,
+      errorCode: null,
+      message: null,
+      fingerprint: {
+        normalizedRemoteUrls: ["https://github.com/acme/paseo.git"],
+        rootCommitSha: "0000root",
+        headSha: "def5678",
+        currentBranch: `feat/${workspaceId}`,
+        relativeSubdir: "",
+        isWorktree: true,
+      },
+      sourceDigest: null,
+      lineageId: `lin_${workspaceId}`,
+      migratedTo: migratedHostLabel
+        ? {
+            targetHostId: "srv_remote",
+            targetHostLabel: migratedHostLabel,
+            targetWorkspaceId: `ws_remote_${workspaceId}`,
+            targetBranch: `feat/${workspaceId}`,
+            targetCommitSha: "abc1234",
+            lineageId: `lin_${workspaceId}`,
+            migratedAt: "2026-11-30T04:00:00.000Z",
+            transferId: `xfer_${workspaceId}`,
+          }
+        : null,
+    });
+
+    let resolveWs1Probe!: (val: TeamCollabHandoffCrossHostProbeOutput) => void;
+    let resolveWs2Probe!: (val: TeamCollabHandoffCrossHostProbeOutput) => void;
+    const onProbeCrossHost = vi.fn((wsId: string) => {
+      if (wsId === "ws_one") {
+        return new Promise<TeamCollabHandoffCrossHostProbeOutput>((resolve) => {
+          resolveWs1Probe = resolve;
+        });
+      }
+      return new Promise<TeamCollabHandoffCrossHostProbeOutput>((resolve) => {
+        resolveWs2Probe = resolve;
+      });
+    });
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(HandoffPanel, {
+          workspaceId: "ws_one",
+          hostId: "srv_local",
+          theme: MOCK_THEME,
+          layout: DESKTOP_LAYOUT,
+          initialDetail: makeInitialDetail(),
+          compatibleHostsOverride: [
+            { hostId: "srv_local", hostLabel: "Local Mac" },
+            { hostId: "srv_nuc", hostLabel: "Linux NUC" },
+          ],
+          rosterMembersOverride: ROSTER_MEMBERS,
+          actingMemberIdOverride: "bob",
+          onProbeCrossHost,
+        }),
+      );
+    });
+
+    // Switch to ws_two BEFORE ws_one probe resolves, then resolve ws_two first and ws_one late
+    await act(async () => {
+      renderer.update(
+        React.createElement(HandoffPanel, {
+          workspaceId: "ws_two",
+          hostId: "srv_local",
+          theme: MOCK_THEME,
+          layout: DESKTOP_LAYOUT,
+          initialDetail: makeInitialDetail(),
+          compatibleHostsOverride: [
+            { hostId: "srv_local", hostLabel: "Local Mac" },
+            { hostId: "srv_nuc", hostLabel: "Linux NUC" },
+          ],
+          rosterMembersOverride: ROSTER_MEMBERS,
+          actingMemberIdOverride: "bob",
+          onProbeCrossHost,
+        }),
+      );
+    });
+
+    await act(async () => {
+      resolveWs2Probe(makeProbeForWorkspace("ws_two", "Host Two"));
+    });
+    expect(collectText(renderer.root)).toContain("Moved to Host Two");
+
+    // Late resolution from ws_one must be ignored by probeSeqRef
+    await act(async () => {
+      resolveWs1Probe(makeProbeForWorkspace("ws_one", "Stale Host One"));
+    });
+    const textAfterLateResolve = collectText(renderer.root);
+    expect(textAfterLateResolve).toContain("Moved to Host Two");
+    expect(textAfterLateResolve).not.toContain("Stale Host One");
+
+    // Switching to ws_three immediately resets sourceProbe to null while ws_three is pending
+    await act(async () => {
+      renderer.update(
+        React.createElement(HandoffPanel, {
+          workspaceId: "ws_three",
+          hostId: "srv_local",
+          theme: MOCK_THEME,
+          layout: DESKTOP_LAYOUT,
+          initialDetail: makeInitialDetail(),
+          compatibleHostsOverride: [
+            { hostId: "srv_local", hostLabel: "Local Mac" },
+            { hostId: "srv_nuc", hostLabel: "Linux NUC" },
+          ],
+          rosterMembersOverride: ROSTER_MEMBERS,
+          actingMemberIdOverride: "bob",
+          onProbeCrossHost,
+        }),
+      );
+    });
+    expect(collectText(renderer.root)).not.toContain("Moved to Host Two");
 
     await act(async () => {
       renderer.unmount();

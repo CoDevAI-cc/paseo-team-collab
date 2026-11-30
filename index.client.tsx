@@ -4,11 +4,25 @@ import type {
   PluginText,
 } from "@getpaseo/plugin/client";
 import {
+  parseWorkspaceMigratedToMetadata,
   parseWorkspaceOwnerMetadata,
   SYSTEM_BOT_MEMBER_ID,
   teamCollabHandoffAnnotateRpc,
   teamCollabHandoffClaimRpc,
   teamCollabHandoffCreateRpc,
+  teamCollabHandoffCrossHostArchiveChunkPullBinRpc,
+  teamCollabHandoffCrossHostArchiveChunkPullRpc,
+  teamCollabHandoffCrossHostArchiveChunkStageBinRpc,
+  teamCollabHandoffCrossHostArchiveChunkStageRpc,
+  teamCollabHandoffCrossHostCommitSourceRpc,
+  teamCollabHandoffCrossHostExportStartRpc,
+  teamCollabHandoffCrossHostImportStartRpc,
+  teamCollabHandoffCrossHostJobStatusRpc,
+  teamCollabHandoffCrossHostPreflightRpc,
+  teamCollabHandoffCrossHostProbeRpc,
+  teamCollabHandoffCrossHostStatusRpc,
+  teamCollabHandoffCrossHostTransferStartRpc,
+  teamCollabHandoffCrossHostUnlockRpc,
   teamCollabHandoffDetailRpc,
   teamCollabHandoffResolveAnnotationRpc,
   teamCollabNotificationFilterSetRpc,
@@ -38,7 +52,10 @@ import {
 import { NewWorkspaceOwnerItem } from "./client/new-workspace-owner.js";
 import { WorkspaceOwnerPopover } from "./client/owner-popover.js";
 import { PrLinksScreen } from "./client/pr-links-screen.js";
-import { setOptimisticCrossHostOwner } from "./client/remote-workspaces.js";
+import {
+  setOptimisticCrossHostMigratedTo,
+  setOptimisticCrossHostOwner,
+} from "./client/remote-workspaces.js";
 import { TeamCollabSettingsScreen } from "./client/settings-screen.js";
 import { TeamCollabSidebar } from "./client/sidebar-view.js";
 import { TeamSidebarFooterItem, TeamUsageScreen } from "./client/usage-screen.js";
@@ -193,6 +210,54 @@ export default function contribute(client: PluginClientContext) {
     fetchHandoffDetail: (input) => client.rpc(teamCollabHandoffDetailRpc, input),
     addHandoffAnnotation: (input) => client.rpc(teamCollabHandoffAnnotateRpc, input),
     resolveHandoffAnnotation: (input) => client.rpc(teamCollabHandoffResolveAnnotationRpc, input),
+    probeCrossHost: (input) => client.rpc(teamCollabHandoffCrossHostProbeRpc, input ?? {}),
+    preflightCrossHost: (input) => client.rpc(teamCollabHandoffCrossHostPreflightRpc, input),
+    startCrossHostExport: (input) => client.rpc(teamCollabHandoffCrossHostExportStartRpc, input),
+    pullCrossHostArchiveChunk: (input) =>
+      client.rpc(teamCollabHandoffCrossHostArchiveChunkPullRpc, input),
+    pullCrossHostArchiveChunkBin: (input) =>
+      client.rpc(teamCollabHandoffCrossHostArchiveChunkPullBinRpc, input),
+    stageCrossHostArchiveChunk: (input) =>
+      client.rpc(teamCollabHandoffCrossHostArchiveChunkStageRpc, input),
+    stageCrossHostArchiveChunkBin: (frame) =>
+      client.rpc(teamCollabHandoffCrossHostArchiveChunkStageBinRpc, frame),
+    startCrossHostImport: (input) => client.rpc(teamCollabHandoffCrossHostImportStartRpc, input),
+    getCrossHostJobStatus: (input) => client.rpc(teamCollabHandoffCrossHostJobStatusRpc, input),
+    getCrossHostStatus: (input) => client.rpc(teamCollabHandoffCrossHostStatusRpc, input),
+    commitCrossHostSource: async (input) => {
+      const res = await client.rpc(teamCollabHandoffCrossHostCommitSourceRpc, input);
+      if (res.ok && res.migratedTo && !res.archived) {
+        setLiveWorkspaceOwner(input.workspaceId, null, {
+          pendingTeam: null,
+          migratedTo: res.migratedTo,
+        });
+        if (resolvedHostId) {
+          setOptimisticCrossHostMigratedTo(
+            resolvedHostId,
+            input.workspaceId,
+            res.migratedTo,
+            res.migratedTo.lineageId,
+          );
+        }
+      }
+      return res;
+    },
+    unlockCrossHostWorkspace: async (input) => {
+      const res = await client.rpc(teamCollabHandoffCrossHostUnlockRpc, input);
+      if (res.ok && res.unlocked) {
+        const prevLive = getLiveWorkspaceRecord(input.workspaceId);
+        setLiveWorkspaceOwner(input.workspaceId, prevLive?.owner ?? null, {
+          pendingTeam: prevLive?.pendingTeam ?? null,
+          migratedTo: null,
+        });
+        if (resolvedHostId) {
+          setOptimisticCrossHostMigratedTo(resolvedHostId, input.workspaceId, null);
+        }
+      }
+      return res;
+    },
+    startCrossHostTransfer: (input) =>
+      client.rpc(teamCollabHandoffCrossHostTransferStartRpc, input),
     openHandoffPanel: openHandoffPanelForWorkspace,
     openUsageScreen: openUsageScreenWithParams,
     openSettingsScreen,
@@ -606,7 +671,11 @@ export default function contribute(client: PluginClientContext) {
   const resolveHeaderOwnerIcon = (
     owner: ReturnType<typeof parseWorkspaceOwnerMetadata>,
     hasPendingTeam: boolean,
-  ): "Bot" | "UserCheck" | "Users" | "AlertTriangle" => {
+    isMigratedOut: boolean,
+  ): "Bot" | "UserCheck" | "Users" | "ArrowRightLeft" | "AlertTriangle" => {
+    if (isMigratedOut && !owner && !hasPendingTeam) {
+      return "ArrowRightLeft";
+    }
     if (!owner) {
       return hasPendingTeam ? "Users" : "AlertTriangle";
     }
@@ -628,6 +697,7 @@ export default function contribute(client: PluginClientContext) {
     const liveRec = getLiveWorkspaceRecord(workspaceId);
     const owner = liveRec?.owner ?? null;
     const pendingTeam = owner ? null : (liveRec?.pendingTeam ?? null);
+    const migratedTo = owner || pendingTeam ? null : (liveRec?.migratedTo ?? null);
 
     let signature = "unclaimed";
     let title: PluginText = messages.message("header.unclaimedTitle");
@@ -643,9 +713,17 @@ export default function contribute(client: PluginClientContext) {
       signature = `pending:${pendingTeam.teamId}:${pendingTeam.status}`;
       title = messages.message("header.pendingTeamTitle", { team: pendingTeam.teamId });
       label = messages.message("header.pendingTeamLabel", { team: pendingTeam.teamId });
+    } else if (migratedTo) {
+      signature = `migrated:${migratedTo.targetHostId}:${migratedTo.targetHostLabel}:${migratedTo.targetWorkspaceId}`;
+      title = messages.message("header.migratedOutTitle", {
+        host: migratedTo.targetHostLabel,
+      });
+      label = messages.message("header.migratedOutLabel", {
+        host: migratedTo.targetHostLabel,
+      });
     }
 
-    const icon = resolveHeaderOwnerIcon(owner, Boolean(pendingTeam));
+    const icon = resolveHeaderOwnerIcon(owner, Boolean(pendingTeam), Boolean(migratedTo));
 
     const existing = headerButtons.get(workspaceId);
     if (existing) {
@@ -705,10 +783,12 @@ export default function contribute(client: PluginClientContext) {
     const liveWs = getLiveWorkspaceRecord(workspaceId);
     const effectiveOwner =
       liveWs !== undefined ? liveWs.owner : parseWorkspaceOwnerMetadata(agent.metadata);
+    const effectiveMigratedTo =
+      liveWs !== undefined ? liveWs.migratedTo : parseWorkspaceMigratedToMetadata(agent.metadata);
 
-    // Strictly mount the warning pill ONLY when the workspace is unclaimed;
-    // remove immediately as soon as any member or system-bot owns the workspace.
-    if (effectiveOwner !== null) {
+    // Strictly mount the warning pill ONLY when the workspace is unclaimed and not migrated out;
+    // remove immediately as soon as any member/system-bot owns it or it is migrated out.
+    if (effectiveOwner !== null || effectiveMigratedTo !== null) {
       removeAgentPill(agent.id);
       return;
     }
@@ -735,7 +815,11 @@ export default function contribute(client: PluginClientContext) {
       const latestWs = getLiveWorkspaceRecord(workspaceId);
       const latestOwner =
         latestWs !== undefined ? latestWs.owner : parseWorkspaceOwnerMetadata(agent.metadata);
-      if (latestOwner !== null) {
+      const latestMigratedTo =
+        latestWs !== undefined
+          ? latestWs.migratedTo
+          : parseWorkspaceMigratedToMetadata(agent.metadata);
+      if (latestOwner !== null || latestMigratedTo !== null) {
         return;
       }
       const registration = client.addComposerPill({

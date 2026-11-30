@@ -9,6 +9,7 @@ import {
   type IdentityColorName,
   type LiveIssueKind,
   type MemberTodayBrief,
+  type MigratedToMetadata,
   type PendingTeamMetadata,
   type TeamMemberProfile,
   type TodoProgress,
@@ -115,6 +116,8 @@ export interface SidebarWorkspaceItem {
   handoffStatus?: HandoffStatus | null;
   openAnnotationCount?: number;
   openActionRequiredCount?: number;
+  lineageId?: string | null;
+  migratedTo?: MigratedToMetadata | null;
 }
 
 export interface SidebarWorkspaceHandoffSignal {

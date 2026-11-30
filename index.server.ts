@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { AttributionGuard } from "./server/attribution-guard.js";
 import { CacheWarmthInspector } from "./server/cache-warmth.js";
+import { CrossHostHandoffCoordinator } from "./server/cross-host-handoff.js";
 import { GitConfigurator } from "./server/git-configurator.js";
 import {
   HANDOFF_MIRROR_RELATIVE_PATH,
@@ -25,6 +26,19 @@ import {
   teamCollabHandoffAnnotateRpc,
   teamCollabHandoffClaimRpc,
   teamCollabHandoffCreateRpc,
+  teamCollabHandoffCrossHostArchiveChunkPullBinRpc,
+  teamCollabHandoffCrossHostArchiveChunkPullRpc,
+  teamCollabHandoffCrossHostArchiveChunkStageBinRpc,
+  teamCollabHandoffCrossHostArchiveChunkStageRpc,
+  teamCollabHandoffCrossHostCommitSourceRpc,
+  teamCollabHandoffCrossHostExportStartRpc,
+  teamCollabHandoffCrossHostImportStartRpc,
+  teamCollabHandoffCrossHostJobStatusRpc,
+  teamCollabHandoffCrossHostPreflightRpc,
+  teamCollabHandoffCrossHostProbeRpc,
+  teamCollabHandoffCrossHostStatusRpc,
+  teamCollabHandoffCrossHostTransferStartRpc,
+  teamCollabHandoffCrossHostUnlockRpc,
   teamCollabHandoffDetailRpc,
   teamCollabHandoffResolveAnnotationRpc,
   teamCollabMemberRemoveRpc,
@@ -151,6 +165,8 @@ export default function contribute(
   let cachedSettings: TeamCollabSettings = { ...DEFAULT_TEAM_COLLAB_SETTINGS };
   let hasLiveSubscriptionState = false;
   let cachedHostId: string | null = null;
+  let cachedHostLabel: string | null = null;
+  const hostLabelsById = new Map<string, string>();
   let snapshotCache: { expiresAt: number; value: TeamCollabSidebarSnapshotOutput } | null = null;
   let snapshotGeneration = 0;
 
@@ -219,25 +235,56 @@ export default function contribute(
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     notifications: server.notifications,
   });
-  const resolveHostId = async (
+  const resolveHostIdentity = async (
     paseo:
-      | { hosts?: { list?: () => Promise<{ self?: { serverId?: string } }> } }
+      | {
+          hosts?: {
+            list?: () => Promise<{
+              self?: { serverId?: string; label?: string };
+              hosts?: Array<{ serverId?: string | null; label?: string | null; status?: string }>;
+            }>;
+          };
+        }
       | null
       | undefined,
-  ): Promise<string> => {
-    let hostId = cachedHostId;
-    if (!hostId && paseo?.hosts?.list) {
+  ): Promise<{ hostId: string; hostLabel: string; connectedHostIds: string[] }> => {
+    const connectedHostIds: string[] = [];
+    if (paseo?.hosts?.list) {
       try {
         const hostDir = await paseo.hosts.list();
         if (hostDir?.self?.serverId) {
-          hostId = hostDir.self.serverId;
-          cachedHostId = hostId;
+          cachedHostId = hostDir.self.serverId;
+        }
+        if (hostDir?.self?.label) {
+          cachedHostLabel = hostDir.self.label;
+        }
+        for (const h of hostDir?.hosts ?? []) {
+          if (h?.serverId) {
+            if (h.label) {
+              hostLabelsById.set(h.serverId, h.label);
+            }
+            if (h.status === "online") {
+              connectedHostIds.push(h.serverId);
+            }
+          }
         }
       } catch {
-        // Fallback to "local" when connectedHosts is unavailable
+        // Fallback when connectedHosts is unavailable
       }
     }
-    return hostId ?? "local";
+    return {
+      hostId: cachedHostId ?? "local",
+      hostLabel: cachedHostLabel ?? cachedHostId ?? "local",
+      connectedHostIds,
+    };
+  };
+  const resolveHostId = async (
+    paseo: Parameters<typeof resolveHostIdentity>[0],
+  ): Promise<string> => {
+    if (cachedHostId) {
+      return cachedHostId;
+    }
+    return (await resolveHostIdentity(paseo)).hostId;
   };
   const knownRepoDirs = new Set<string>();
   const trackRepoDir = (cwd: string) => {
@@ -252,6 +299,19 @@ export default function contribute(
     getPolicies,
     getSettingsMembers: () => cachedSettings.members,
     onKnownRepoDirectory: (cwd) => trackRepoDir(cwd),
+  });
+  const crossHostHandoff = new CrossHostHandoffCoordinator({
+    secretStore,
+    usageLedger,
+    attributionGuard,
+    triageMonitor,
+    getPolicies,
+    getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
+    resolveHostIdentity,
+    onWorkspaceMutated: () => {
+      triageMonitor.bumpRevision();
+      invalidateSnapshotCache();
+    },
   });
 
   // Background auto-seed on startup so host tea / Git accounts are pre-populated before first UI open
@@ -851,8 +911,11 @@ export default function contribute(
     const annCounts = usageLedger
       .getAnnotationCountsByWorkspaceIds([input.workspaceId])
       .get(input.workspaceId) ?? { openAnnotationCount: 0, openActionRequiredCount: 0 };
+    const effectiveHostId = await resolveHostId(paseo);
     const suggestedReturnTarget = usageLedger.deriveSuggestedReturnTarget(input.workspaceId, {
       actorMemberId: input.actorMemberId ?? null,
+      currentHostId: effectiveHostId,
+      resolveHostLabel: (id) => hostLabelsById.get(id) ?? null,
     });
 
     const [briefs, gitTree] = await Promise.all([
@@ -962,6 +1025,60 @@ export default function contribute(
         mirrorSynced: synced.mirrorResult.synced,
       };
     });
+  });
+
+  // 4j. Cross-Host Handoff RPCs
+  server.handle(teamCollabHandoffCrossHostProbeRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    return crossHostHandoff.probe(input, paseo);
+  });
+  server.handle(teamCollabHandoffCrossHostPreflightRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    return crossHostHandoff.preflight(input, paseo);
+  });
+  server.handle(teamCollabHandoffCrossHostExportStartRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    return crossHostHandoff.startExport(input, paseo);
+  });
+  server.handle(teamCollabHandoffCrossHostArchiveChunkPullRpc, async (input) => {
+    await initialSettingsReady;
+    return crossHostHandoff.pullArchiveChunk(input);
+  });
+  server.handle(teamCollabHandoffCrossHostArchiveChunkPullBinRpc, async (input) => {
+    await initialSettingsReady;
+    return crossHostHandoff.pullArchiveChunkBin(input);
+  });
+  server.handle(teamCollabHandoffCrossHostArchiveChunkStageRpc, async (input) => {
+    await initialSettingsReady;
+    return crossHostHandoff.stageArchiveChunk(input);
+  });
+  server.handle(teamCollabHandoffCrossHostArchiveChunkStageBinRpc, async (input) => {
+    await initialSettingsReady;
+    return crossHostHandoff.stageArchiveChunkBin(input);
+  });
+  server.handle(teamCollabHandoffCrossHostImportStartRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    return crossHostHandoff.startImport(input, paseo);
+  });
+  server.handle(teamCollabHandoffCrossHostJobStatusRpc, async (input) => {
+    await initialSettingsReady;
+    return crossHostHandoff.getJobStatus(input);
+  });
+  server.handle(teamCollabHandoffCrossHostStatusRpc, async (input) => {
+    await initialSettingsReady;
+    return crossHostHandoff.getTransferStatus(input);
+  });
+  server.handle(teamCollabHandoffCrossHostCommitSourceRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    return crossHostHandoff.commitSource(input, paseo);
+  });
+  server.handle(teamCollabHandoffCrossHostUnlockRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    return crossHostHandoff.unlock(input, paseo);
+  });
+  server.handle(teamCollabHandoffCrossHostTransferStartRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    return crossHostHandoff.startTransfer(input, paseo);
   });
 
   // 5. Usage Query RPC

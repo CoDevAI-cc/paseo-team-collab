@@ -221,6 +221,8 @@ export function buildFlowBoardCardsFromSidebarData(params: {
       primaryAgentId: activeMain?.agentId ?? null,
       previousOwnerId: item.pendingTeam?.fromOwnerId ?? brief?.previousOwnerId ?? null,
       previousOwnerName: item.pendingTeam?.fromOwnerName ?? brief?.previousOwnerName ?? null,
+      lineageId: item.lineageId ?? brief?.lineageId ?? null,
+      migratedTo: item.migratedTo ?? brief?.migratedTo ?? null,
     };
 
     cards.push({
@@ -578,14 +580,18 @@ const FlowBoardContent = memo(function FlowBoardContent({
     const card = rawCard as FlowBoardCardViewItem;
     const isBusy = busyCardKey === card.key;
     const isReturnOpen = returnDraftCardKey === card.key;
+    const isMigrated = Boolean(card.migratedTo);
     const returnTarget = resolveCardReturnTarget(card);
-    const canClaim = card.owner === null || card.pendingTeam !== null;
-    const canShowQuickReturn = Boolean(
-      returnTarget &&
-      (card.stage === "in_review" ||
-        card.stage === "pool" ||
-        (card.openActionRequiredCount ?? 0) > 0),
-    );
+    const canClaim = !isMigrated && (card.owner === null || card.pendingTeam !== null);
+    const canShowQuickReturn =
+      !isMigrated &&
+      Boolean(
+        returnTarget &&
+        (card.stage === "in_review" ||
+          card.stage === "pool" ||
+          (card.openActionRequiredCount ?? 0) > 0),
+      );
+    const migratedTarget = card.migratedTo ?? null;
 
     return (
       <FlowBoardCardTile
@@ -606,6 +612,16 @@ const FlowBoardContent = memo(function FlowBoardContent({
         layout={layout}
         onClaim={() => void handleClaim(card)}
         onOpenHandoff={() => handleOpenHandoff(card)}
+        onOpenMigratedTarget={
+          migratedTarget && navigation?.openWorkspace
+            ? () =>
+                navigation.openWorkspace({
+                  workspaceId: migratedTarget.targetWorkspaceId,
+                  serverId: migratedTarget.targetHostId,
+                  focusHost: true,
+                })
+            : undefined
+        }
         onToggleQuickReturn={() => {
           if (isReturnOpen) {
             setReturnDraftCardKey(null);
@@ -1008,6 +1024,7 @@ const FlowBoardCardTile = memo(function FlowBoardCardTile({
   layout,
   onClaim,
   onOpenHandoff,
+  onOpenMigratedTarget,
   onToggleQuickReturn,
   onConfirmQuickReturn,
   onOpenAgent,
@@ -1029,6 +1046,7 @@ const FlowBoardCardTile = memo(function FlowBoardCardTile({
   layout: PluginHostProps["layout"];
   onClaim(): void;
   onOpenHandoff(): void;
+  onOpenMigratedTarget?: () => void;
   onToggleQuickReturn(): void;
   onConfirmQuickReturn(): void;
   onOpenAgent?: () => void;
@@ -1108,6 +1126,15 @@ const FlowBoardCardTile = memo(function FlowBoardCardTile({
 
         {/* Owner / Pending Team & Annotation / PR Badges */}
         <View style={styles.cardTagsRow}>
+          {card.migratedTo ? (
+            <StatusTag
+              icon="ArrowUpRight"
+              label={t("flowBoard.migratedToBadge", { host: card.migratedTo.targetHostLabel })}
+              tone="warning"
+              platform={layout.platform}
+              theme={theme}
+            />
+          ) : null}
           {card.pendingTeam && pendingTeamColor ? (
             <View
               style={[
@@ -1134,7 +1161,7 @@ const FlowBoardCardTile = memo(function FlowBoardCardTile({
               theme={theme}
             />
           ) : null}
-          {!(card.pendingTeam && pendingTeamColor) && !card.owner ? (
+          {!(card.pendingTeam && pendingTeamColor) && !card.owner && !card.migratedTo ? (
             <StatusTag
               icon="AlertTriangle"
               label={t("sidebarRow.unclaimedBadge")}
@@ -1264,6 +1291,19 @@ const FlowBoardCardTile = memo(function FlowBoardCardTile({
 
         {/* In-Place Actions Row */}
         <View style={[styles.cardActionRow, { borderTopColor: theme.colors.border }]}>
+          {card.migratedTo && onOpenMigratedTarget ? (
+            <ActionButton
+              label={t("flowBoard.actionOpenTargetWorkspace", {
+                host: card.migratedTo.targetHostLabel,
+              })}
+              icon="ExternalLink"
+              variant="primary"
+              compactSize
+              theme={theme}
+              compactLayout={layout.compact}
+              onPress={onOpenMigratedTarget}
+            />
+          ) : null}
           {canClaim ? (
             <ActionButton
               label={isBusy ? t("flowBoard.actionClaiming") : t("flowBoard.actionClaim")}

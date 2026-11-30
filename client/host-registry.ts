@@ -9,6 +9,29 @@ import type {
   TeamCollabHandoffClaimOutput,
   TeamCollabHandoffCreateInput,
   TeamCollabHandoffCreateOutput,
+  TeamCollabHandoffCrossHostArchiveChunkPullBinInput,
+  TeamCollabHandoffCrossHostArchiveChunkPullInput,
+  TeamCollabHandoffCrossHostArchiveChunkPullOutput,
+  TeamCollabHandoffCrossHostArchiveChunkStageInput,
+  TeamCollabHandoffCrossHostArchiveChunkStageOutput,
+  TeamCollabHandoffCrossHostCommitSourceInput,
+  TeamCollabHandoffCrossHostCommitSourceOutput,
+  TeamCollabHandoffCrossHostExportStartInput,
+  TeamCollabHandoffCrossHostExportStartOutput,
+  TeamCollabHandoffCrossHostImportStartInput,
+  TeamCollabHandoffCrossHostImportStartOutput,
+  TeamCollabHandoffCrossHostJobStatusInput,
+  TeamCollabHandoffCrossHostJobStatusOutput,
+  TeamCollabHandoffCrossHostPreflightInput,
+  TeamCollabHandoffCrossHostPreflightOutput,
+  TeamCollabHandoffCrossHostProbeInput,
+  TeamCollabHandoffCrossHostProbeOutput,
+  TeamCollabHandoffCrossHostStatusInput,
+  TeamCollabHandoffCrossHostStatusOutput,
+  TeamCollabHandoffCrossHostTransferStartInput,
+  TeamCollabHandoffCrossHostTransferStartOutput,
+  TeamCollabHandoffCrossHostUnlockInput,
+  TeamCollabHandoffCrossHostUnlockOutput,
   TeamCollabHandoffDetailInput,
   TeamCollabHandoffDetailOutput,
   TeamCollabHandoffResolveAnnotationInput,
@@ -26,6 +49,15 @@ import type {
   WorkspaceHandoffBrief,
 } from "../shared/contracts.js";
 import { readLocalHostIds } from "./web.js";
+
+export type HostCrossHostCapabilityStatus = "unknown" | "supported" | "unsupported";
+
+export interface HostCrossHostCapabilityEntry {
+  readonly status: HostCrossHostCapabilityStatus;
+  readonly probe: TeamCollabHandoffCrossHostProbeOutput | null;
+  readonly checkedAtMs: number;
+  readonly error?: string | null;
+}
 
 export interface TeamCollabHostEntry {
   hostId: string | null;
@@ -57,6 +89,45 @@ export interface TeamCollabHostEntry {
   resolveHandoffAnnotation?(
     input: TeamCollabHandoffResolveAnnotationInput,
   ): Promise<TeamCollabHandoffResolveAnnotationOutput>;
+  probeCrossHost?(
+    input?: Partial<TeamCollabHandoffCrossHostProbeInput>,
+  ): Promise<TeamCollabHandoffCrossHostProbeOutput>;
+  preflightCrossHost?(
+    input: TeamCollabHandoffCrossHostPreflightInput,
+  ): Promise<TeamCollabHandoffCrossHostPreflightOutput>;
+  startCrossHostExport?(
+    input: TeamCollabHandoffCrossHostExportStartInput,
+  ): Promise<TeamCollabHandoffCrossHostExportStartOutput>;
+  pullCrossHostArchiveChunk?(
+    input: TeamCollabHandoffCrossHostArchiveChunkPullInput,
+  ): Promise<TeamCollabHandoffCrossHostArchiveChunkPullOutput>;
+  pullCrossHostArchiveChunkBin?(
+    input: TeamCollabHandoffCrossHostArchiveChunkPullBinInput,
+  ): Promise<Uint8Array>;
+  stageCrossHostArchiveChunk?(
+    input: TeamCollabHandoffCrossHostArchiveChunkStageInput,
+  ): Promise<TeamCollabHandoffCrossHostArchiveChunkStageOutput>;
+  stageCrossHostArchiveChunkBin?(
+    frame: Uint8Array,
+  ): Promise<TeamCollabHandoffCrossHostArchiveChunkStageOutput>;
+  startCrossHostImport?(
+    input: TeamCollabHandoffCrossHostImportStartInput,
+  ): Promise<TeamCollabHandoffCrossHostImportStartOutput>;
+  getCrossHostJobStatus?(
+    input: TeamCollabHandoffCrossHostJobStatusInput,
+  ): Promise<TeamCollabHandoffCrossHostJobStatusOutput>;
+  getCrossHostStatus?(
+    input: TeamCollabHandoffCrossHostStatusInput,
+  ): Promise<TeamCollabHandoffCrossHostStatusOutput>;
+  commitCrossHostSource?(
+    input: TeamCollabHandoffCrossHostCommitSourceInput,
+  ): Promise<TeamCollabHandoffCrossHostCommitSourceOutput>;
+  unlockCrossHostWorkspace?(
+    input: TeamCollabHandoffCrossHostUnlockInput,
+  ): Promise<TeamCollabHandoffCrossHostUnlockOutput>;
+  startCrossHostTransfer?(
+    input: TeamCollabHandoffCrossHostTransferStartInput,
+  ): Promise<TeamCollabHandoffCrossHostTransferStartOutput>;
   openHandoffPanel?(workspaceId: string): void;
   openUsageScreen(params?: Record<string, string>): void;
   openSettingsScreen(): void;
@@ -93,6 +164,45 @@ export interface RegisterTeamCollabHostInput {
   resolveHandoffAnnotation?(
     input: TeamCollabHandoffResolveAnnotationInput,
   ): Promise<TeamCollabHandoffResolveAnnotationOutput>;
+  probeCrossHost?(
+    input?: Partial<TeamCollabHandoffCrossHostProbeInput>,
+  ): Promise<TeamCollabHandoffCrossHostProbeOutput>;
+  preflightCrossHost?(
+    input: TeamCollabHandoffCrossHostPreflightInput,
+  ): Promise<TeamCollabHandoffCrossHostPreflightOutput>;
+  startCrossHostExport?(
+    input: TeamCollabHandoffCrossHostExportStartInput,
+  ): Promise<TeamCollabHandoffCrossHostExportStartOutput>;
+  pullCrossHostArchiveChunk?(
+    input: TeamCollabHandoffCrossHostArchiveChunkPullInput,
+  ): Promise<TeamCollabHandoffCrossHostArchiveChunkPullOutput>;
+  pullCrossHostArchiveChunkBin?(
+    input: TeamCollabHandoffCrossHostArchiveChunkPullBinInput,
+  ): Promise<Uint8Array>;
+  stageCrossHostArchiveChunk?(
+    input: TeamCollabHandoffCrossHostArchiveChunkStageInput,
+  ): Promise<TeamCollabHandoffCrossHostArchiveChunkStageOutput>;
+  stageCrossHostArchiveChunkBin?(
+    frame: Uint8Array,
+  ): Promise<TeamCollabHandoffCrossHostArchiveChunkStageOutput>;
+  startCrossHostImport?(
+    input: TeamCollabHandoffCrossHostImportStartInput,
+  ): Promise<TeamCollabHandoffCrossHostImportStartOutput>;
+  getCrossHostJobStatus?(
+    input: TeamCollabHandoffCrossHostJobStatusInput,
+  ): Promise<TeamCollabHandoffCrossHostJobStatusOutput>;
+  getCrossHostStatus?(
+    input: TeamCollabHandoffCrossHostStatusInput,
+  ): Promise<TeamCollabHandoffCrossHostStatusOutput>;
+  commitCrossHostSource?(
+    input: TeamCollabHandoffCrossHostCommitSourceInput,
+  ): Promise<TeamCollabHandoffCrossHostCommitSourceOutput>;
+  unlockCrossHostWorkspace?(
+    input: TeamCollabHandoffCrossHostUnlockInput,
+  ): Promise<TeamCollabHandoffCrossHostUnlockOutput>;
+  startCrossHostTransfer?(
+    input: TeamCollabHandoffCrossHostTransferStartInput,
+  ): Promise<TeamCollabHandoffCrossHostTransferStartOutput>;
   openHandoffPanel?(workspaceId: string): void;
   openUsageScreen(params?: Record<string, string>): void;
   openSettingsScreen(): void;
@@ -145,11 +255,22 @@ interface GlobalRegistryV1State {
   snapshot: readonly TeamCollabHostEntry[];
   placements: Map<number, InternalPlacementParticipant>;
   initialWaitSettled: boolean;
+  crossHostCapabilities: Map<string, HostCrossHostCapabilityEntry>;
+  crossHostCapabilitySnapshot: ReadonlyMap<string, HostCrossHostCapabilityEntry>;
+  capabilityListeners: Set<() => void>;
+  inFlightHostProbes: Map<string, Promise<HostCrossHostCapabilityEntry>>;
 }
 
 interface GlobalRegistryContainer {
   v1?: GlobalRegistryV1State;
 }
+
+const UNKNOWN_CAPABILITY_ENTRY: HostCrossHostCapabilityEntry = Object.freeze({
+  status: "unknown",
+  probe: null,
+  checkedAtMs: 0,
+  error: null,
+});
 
 function isValidV1State(candidate: unknown): candidate is GlobalRegistryV1State {
   if (!candidate || typeof candidate !== "object") {
@@ -181,9 +302,54 @@ function getRegistryState(): GlobalRegistryV1State {
       snapshot: Object.freeze([]),
       placements: new Map(),
       initialWaitSettled: false,
+      crossHostCapabilities: new Map(),
+      crossHostCapabilitySnapshot: new Map(),
+      capabilityListeners: new Set(),
+      inFlightHostProbes: new Map(),
     };
+  } else {
+    if (!(container.v1.crossHostCapabilities instanceof Map)) {
+      container.v1.crossHostCapabilities = new Map();
+    }
+    if (!(container.v1.crossHostCapabilitySnapshot instanceof Map)) {
+      container.v1.crossHostCapabilitySnapshot = new Map(container.v1.crossHostCapabilities);
+    }
+    if (!(container.v1.capabilityListeners instanceof Set)) {
+      container.v1.capabilityListeners = new Set();
+    }
+    if (!(container.v1.inFlightHostProbes instanceof Map)) {
+      container.v1.inFlightHostProbes = new Map();
+    }
   }
   return container.v1;
+}
+
+function emitCrossHostCapabilityChange(state: GlobalRegistryV1State): void {
+  state.crossHostCapabilitySnapshot = new Map(state.crossHostCapabilities);
+  for (const listener of state.capabilityListeners) {
+    listener();
+  }
+}
+
+function setHostCrossHostCapabilityEntry(
+  state: GlobalRegistryV1State,
+  hostId: string,
+  entry: HostCrossHostCapabilityEntry,
+): HostCrossHostCapabilityEntry {
+  const frozen = Object.freeze({ ...entry });
+  state.crossHostCapabilities.set(hostId, frozen);
+  emitCrossHostCapabilityChange(state);
+  return frozen;
+}
+
+function clearHostCrossHostCapability(state: GlobalRegistryV1State, hostId: string | null): void {
+  if (!hostId) {
+    return;
+  }
+  state.inFlightHostProbes.delete(hostId);
+  if (state.crossHostCapabilities.delete(hostId)) {
+    emitCrossHostCapabilityChange(state);
+  }
 }
 
 function rebuildAndEmitHostSnapshot(state: GlobalRegistryV1State): void {
@@ -218,6 +384,43 @@ function rebuildAndEmitHostSnapshot(state: GlobalRegistryV1State): void {
           : {}),
         ...(record.entry.resolveHandoffAnnotation
           ? { resolveHandoffAnnotation: record.entry.resolveHandoffAnnotation }
+          : {}),
+        ...(record.entry.probeCrossHost ? { probeCrossHost: record.entry.probeCrossHost } : {}),
+        ...(record.entry.preflightCrossHost
+          ? { preflightCrossHost: record.entry.preflightCrossHost }
+          : {}),
+        ...(record.entry.startCrossHostExport
+          ? { startCrossHostExport: record.entry.startCrossHostExport }
+          : {}),
+        ...(record.entry.pullCrossHostArchiveChunk
+          ? { pullCrossHostArchiveChunk: record.entry.pullCrossHostArchiveChunk }
+          : {}),
+        ...(record.entry.pullCrossHostArchiveChunkBin
+          ? { pullCrossHostArchiveChunkBin: record.entry.pullCrossHostArchiveChunkBin }
+          : {}),
+        ...(record.entry.stageCrossHostArchiveChunk
+          ? { stageCrossHostArchiveChunk: record.entry.stageCrossHostArchiveChunk }
+          : {}),
+        ...(record.entry.stageCrossHostArchiveChunkBin
+          ? { stageCrossHostArchiveChunkBin: record.entry.stageCrossHostArchiveChunkBin }
+          : {}),
+        ...(record.entry.startCrossHostImport
+          ? { startCrossHostImport: record.entry.startCrossHostImport }
+          : {}),
+        ...(record.entry.getCrossHostJobStatus
+          ? { getCrossHostJobStatus: record.entry.getCrossHostJobStatus }
+          : {}),
+        ...(record.entry.getCrossHostStatus
+          ? { getCrossHostStatus: record.entry.getCrossHostStatus }
+          : {}),
+        ...(record.entry.commitCrossHostSource
+          ? { commitCrossHostSource: record.entry.commitCrossHostSource }
+          : {}),
+        ...(record.entry.unlockCrossHostWorkspace
+          ? { unlockCrossHostWorkspace: record.entry.unlockCrossHostWorkspace }
+          : {}),
+        ...(record.entry.startCrossHostTransfer
+          ? { startCrossHostTransfer: record.entry.startCrossHostTransfer }
           : {}),
         ...(record.entry.openHandoffPanel
           ? { openHandoffPanel: record.entry.openHandoffPanel }
@@ -361,6 +564,54 @@ export function registerTeamCollabHost(
           resolveHandoffAnnotation: (resolveInput) => input.resolveHandoffAnnotation!(resolveInput),
         }
       : {}),
+    ...(input.probeCrossHost
+      ? { probeCrossHost: (probeInput) => input.probeCrossHost!(probeInput) }
+      : {}),
+    ...(input.preflightCrossHost
+      ? { preflightCrossHost: (preflightInput) => input.preflightCrossHost!(preflightInput) }
+      : {}),
+    ...(input.startCrossHostExport
+      ? { startCrossHostExport: (exportInput) => input.startCrossHostExport!(exportInput) }
+      : {}),
+    ...(input.pullCrossHostArchiveChunk
+      ? {
+          pullCrossHostArchiveChunk: (pullInput) => input.pullCrossHostArchiveChunk!(pullInput),
+        }
+      : {}),
+    ...(input.pullCrossHostArchiveChunkBin
+      ? {
+          pullCrossHostArchiveChunkBin: (pullBinInput) =>
+            input.pullCrossHostArchiveChunkBin!(pullBinInput),
+        }
+      : {}),
+    ...(input.stageCrossHostArchiveChunk
+      ? {
+          stageCrossHostArchiveChunk: (stageInput) => input.stageCrossHostArchiveChunk!(stageInput),
+        }
+      : {}),
+    ...(input.stageCrossHostArchiveChunkBin
+      ? {
+          stageCrossHostArchiveChunkBin: (frame) => input.stageCrossHostArchiveChunkBin!(frame),
+        }
+      : {}),
+    ...(input.startCrossHostImport
+      ? { startCrossHostImport: (importInput) => input.startCrossHostImport!(importInput) }
+      : {}),
+    ...(input.getCrossHostJobStatus
+      ? { getCrossHostJobStatus: (jobInput) => input.getCrossHostJobStatus!(jobInput) }
+      : {}),
+    ...(input.getCrossHostStatus
+      ? { getCrossHostStatus: (statusInput) => input.getCrossHostStatus!(statusInput) }
+      : {}),
+    ...(input.commitCrossHostSource
+      ? { commitCrossHostSource: (commitInput) => input.commitCrossHostSource!(commitInput) }
+      : {}),
+    ...(input.unlockCrossHostWorkspace
+      ? { unlockCrossHostWorkspace: (unlockInput) => input.unlockCrossHostWorkspace!(unlockInput) }
+      : {}),
+    ...(input.startCrossHostTransfer
+      ? { startCrossHostTransfer: (transferInput) => input.startCrossHostTransfer!(transferInput) }
+      : {}),
     ...(input.openHandoffPanel
       ? { openHandoffPanel: (workspaceId) => input.openHandoffPanel!(workspaceId) }
       : {}),
@@ -371,6 +622,9 @@ export function registerTeamCollabHost(
       : {}),
   };
 
+  if (entry.hostId) {
+    clearHostCrossHostCapability(state, entry.hostId);
+  }
   state.instances.set(instanceId, { instanceId, order, entry });
   rebuildAndEmitHostSnapshot(state);
 
@@ -381,7 +635,10 @@ export function registerTeamCollabHost(
       if (disposed || entry.hostId === nextHostId) {
         return;
       }
+      const prevHostId = entry.hostId;
       entry.hostId = nextHostId;
+      clearHostCrossHostCapability(state, prevHostId);
+      clearHostCrossHostCapability(state, nextHostId);
       rebuildAndEmitHostSnapshot(state);
     },
     setLatestSnapshot(snapshot: TeamCollabSidebarSnapshotOutput | null) {
@@ -390,6 +647,7 @@ export function registerTeamCollabHost(
       }
       if (entry.hostId === null && snapshot?.hostId) {
         entry.hostId = snapshot.hostId;
+        clearHostCrossHostCapability(state, snapshot.hostId);
       }
       entry.latestSnapshot = snapshot;
       rebuildAndEmitHostSnapshot(state);
@@ -399,7 +657,9 @@ export function registerTeamCollabHost(
         return;
       }
       disposed = true;
+      const prevHostId = entry.hostId;
       if (state.instances.delete(instanceId)) {
+        clearHostCrossHostCapability(state, prevHostId);
         rebuildAndEmitHostSnapshot(state);
       }
     },
@@ -448,7 +708,7 @@ export async function refreshHostSnapshot(
 }
 
 const UNSUPPORTED_HANDOFF_RPC_PATTERNS: readonly RegExp[] = [
-  /unknown\s+(?:plugin\s+)?rpc/i,
+  /unknown\s+(?:plugin\s+)?(?:rpc|method)/i,
   /rpc\s+not\s+found/i,
   /no\s+handler/i,
   /not\s+registered/i,
@@ -464,6 +724,143 @@ export function isHandoffRpcUnsupportedError(error: unknown): boolean {
     return false;
   }
   return UNSUPPORTED_HANDOFF_RPC_PATTERNS.some((re) => re.test(message));
+}
+
+export function getHostCrossHostCapability(hostId: string): HostCrossHostCapabilityEntry {
+  if (!hostId) {
+    return UNKNOWN_CAPABILITY_ENTRY;
+  }
+  return getRegistryState().crossHostCapabilities.get(hostId) ?? UNKNOWN_CAPABILITY_ENTRY;
+}
+
+function getCrossHostCapabilitiesSnapshot(): ReadonlyMap<string, HostCrossHostCapabilityEntry> {
+  return getRegistryState().crossHostCapabilitySnapshot;
+}
+
+export function subscribeHostCrossHostCapabilities(listener: () => void): () => void {
+  const state = getRegistryState();
+  state.capabilityListeners.add(listener);
+  return () => {
+    state.capabilityListeners.delete(listener);
+  };
+}
+
+export function useHostCrossHostCapabilities(): ReadonlyMap<string, HostCrossHostCapabilityEntry> {
+  return useSyncExternalStore(
+    subscribeHostCrossHostCapabilities,
+    getCrossHostCapabilitiesSnapshot,
+    getCrossHostCapabilitiesSnapshot,
+  );
+}
+
+export function invalidateHostCrossHostCapability(hostId?: string): void {
+  const state = getRegistryState();
+  if (hostId) {
+    clearHostCrossHostCapability(state, hostId);
+    return;
+  }
+  state.inFlightHostProbes.clear();
+  if (state.crossHostCapabilities.size > 0) {
+    state.crossHostCapabilities.clear();
+    emitCrossHostCapabilityChange(state);
+  }
+}
+
+/**
+ * Lazily probes whether a registered host supports cross-host handoff RPCs and
+ * caches unsupported legacy hosts silently without surfacing error toasts.
+ */
+export async function probeHostCrossHost(
+  hostId: string,
+  options?: { workspaceId?: string; force?: boolean },
+): Promise<HostCrossHostCapabilityEntry> {
+  if (!hostId) {
+    return Object.freeze({
+      status: "unsupported",
+      probe: null,
+      checkedAtMs: Date.now(),
+      error: null,
+    });
+  }
+
+  const state = getRegistryState();
+  const entry = getTeamCollabHostEntry(hostId);
+  if (!entry) {
+    return UNKNOWN_CAPABILITY_ENTRY;
+  }
+
+  const workspaceId = options?.workspaceId?.trim() || undefined;
+  const cached = state.crossHostCapabilities.get(hostId);
+
+  if (!options?.force && cached) {
+    if (cached.status === "unsupported") {
+      return cached;
+    }
+    if (!workspaceId && cached.status === "supported") {
+      return cached;
+    }
+  }
+
+  if (!entry.probeCrossHost) {
+    return setHostCrossHostCapabilityEntry(state, hostId, {
+      status: "unsupported",
+      probe: null,
+      checkedAtMs: Date.now(),
+      error: null,
+    });
+  }
+
+  const runProbe = async (): Promise<HostCrossHostCapabilityEntry> => {
+    try {
+      const res = await entry.probeCrossHost!(workspaceId ? { workspaceId } : {});
+      if (res.supported === false) {
+        return setHostCrossHostCapabilityEntry(state, hostId, {
+          status: "unsupported",
+          probe: res,
+          checkedAtMs: Date.now(),
+          error: null,
+        });
+      }
+      return setHostCrossHostCapabilityEntry(state, hostId, {
+        status: "supported",
+        probe: res,
+        checkedAtMs: Date.now(),
+        error: null,
+      });
+    } catch (error) {
+      if (isHandoffRpcUnsupportedError(error)) {
+        return setHostCrossHostCapabilityEntry(state, hostId, {
+          status: "unsupported",
+          probe: null,
+          checkedAtMs: Date.now(),
+          error: null,
+        });
+      }
+      return Object.freeze({
+        status: "unknown",
+        probe: null,
+        checkedAtMs: Date.now(),
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  if (workspaceId || options?.force) {
+    return runProbe();
+  }
+
+  const inFlight = state.inFlightHostProbes.get(hostId);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const promise = runProbe().finally(() => {
+    if (state.inFlightHostProbes.get(hostId) === promise) {
+      state.inFlightHostProbes.delete(hostId);
+    }
+  });
+  state.inFlightHostProbes.set(hostId, promise);
+  return promise;
 }
 
 export type HostHandoffCallResult<T> =
@@ -854,5 +1251,10 @@ export function resetTeamCollabHostRegistry(): void {
   state.instances.clear();
   state.initialWaitSettled = false;
   state.nextSeq = 0;
+  state.inFlightHostProbes.clear();
+  if (state.crossHostCapabilities.size > 0) {
+    state.crossHostCapabilities.clear();
+    emitCrossHostCapabilityChange(state);
+  }
   rebuildAndEmitHostSnapshot(state);
 }

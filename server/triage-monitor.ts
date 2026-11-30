@@ -2,8 +2,11 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { PluginHandlerContext, PluginNotifications } from "@getpaseo/plugin/server";
 import {
+  TEAM_COLLAB_MIGRATED_TO_META_KEY,
   formatTeamWorkspaceLabel,
   normalizeTeamSlug,
+  parseWorkspaceLineageId,
+  parseWorkspaceMigratedToMetadata,
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
   resolveReaderKey,
@@ -785,6 +788,20 @@ export class TriageMonitor {
         const blocking = blockingByWorkspace?.get(ws.id) ?? null;
         const owner = parseWorkspaceOwnerMetadata(ws.metadata);
         const pendingTeam = parseWorkspacePendingTeamMetadata(ws.metadata);
+        const rawMigratedMeta =
+          ws.metadata && typeof ws.metadata === "object" && !Array.isArray(ws.metadata)
+            ? (ws.metadata as Record<string, unknown>)[TEAM_COLLAB_MIGRATED_TO_META_KEY]
+            : undefined;
+        const migratedTo =
+          rawMigratedMeta === null
+            ? null
+            : (parseWorkspaceMigratedToMetadata(ws.metadata) ?? handoff?.migratedTo ?? null);
+        const lineageId =
+          parseWorkspaceLineageId(ws.metadata) ??
+          migratedTo?.lineageId ??
+          latestEvent?.lineageId ??
+          handoff?.lineageId ??
+          null;
         const annCounts = annotationCountsByWs.get(ws.id) ?? {
           openAnnotationCount: 0,
           openActionRequiredCount: 0,
@@ -796,6 +813,8 @@ export class TriageMonitor {
           !latestTurn &&
           !blocking &&
           !pendingTeam &&
+          !migratedTo &&
+          !lineageId &&
           annCounts.openAnnotationCount === 0
         ) {
           return null;
@@ -848,6 +867,8 @@ export class TriageMonitor {
           openAnnotationCount: annCounts.openAnnotationCount,
           openActionRequiredCount: annCounts.openActionRequiredCount,
           hopCount: latestEvent?.seq ?? (handoff ? 1 : 0),
+          ...(lineageId ? { lineageId } : {}),
+          ...(migratedTo ? { migratedTo } : {}),
         };
       }),
     );
