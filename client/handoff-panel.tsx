@@ -404,6 +404,7 @@ export const HandoffPanel = memo(function HandoffPanel({
   const [preflightLoading, setPreflightLoading] = useState(false);
   const [preflightError, setPreflightError] = useState<string | null>(null);
   const [archiveSource, setArchiveSource] = useState(false);
+  const [carryoverAgents, setCarryoverAgents] = useState(true);
   const [autoLaunchAgent, setAutoLaunchAgent] = useState(false);
   const [crossHostProgress, setCrossHostProgress] = useState<CrossHostOrchestrationProgress | null>(
     null,
@@ -567,6 +568,9 @@ export const HandoffPanel = memo(function HandoffPanel({
     setCrossHostProgress(null);
     setPreflightData(null);
     setPreflightError(null);
+    setArchiveSource(false);
+    setCarryoverAgents(true);
+    setAutoLaunchAgent(false);
     preflightHostInitRef.current = null;
     returnPrefillActiveRef.current = false;
     setSelectedTargetHostId(localHostChoiceId);
@@ -1335,6 +1339,9 @@ export const HandoffPanel = memo(function HandoffPanel({
           }),
           { variant: "success" },
         );
+        if (res.launchAgentWarning) {
+          toast.show(res.launchAgentWarning, { variant: "warning" });
+        }
 
         if (res.sourceArchived && navigation?.openWorkspace) {
           navigation.openWorkspace({
@@ -1426,8 +1433,21 @@ export const HandoffPanel = memo(function HandoffPanel({
           : `${targetHostLabel} · @${effectiveMember}`;
 
       let launchPrompt: string | null = null;
-      if (autoLaunchAgent && detail) {
-        launchPrompt = buildAgentReworkPrompt(detail);
+      if (autoLaunchAgent) {
+        const rawPrompt = detail
+          ? buildAgentReworkPrompt(detail)
+          : (() => {
+              const trimmedNote = handoffNote.trim();
+              return trimmedNote
+                ? `Please read .paseo/HANDOFF.md for the latest workspace handoff context.\n\nHandoff note: ${trimmedNote}`
+                : "Please read .paseo/HANDOFF.md for the latest workspace handoff context and continue the task.";
+            })();
+        const suffix = "\n… (truncated; see .paseo/HANDOFF.md)";
+        const codepoints = Array.from(rawPrompt);
+        launchPrompt =
+          codepoints.length <= 4000
+            ? rawPrompt
+            : `${codepoints.slice(0, 4000 - suffix.length).join("")}${suffix}`;
       }
 
       const isExistingProjectTarget = targetMode === "existing_project";
@@ -1458,6 +1478,7 @@ export const HandoffPanel = memo(function HandoffPanel({
         actorTeamId: actingMemberProfile?.teams?.[0] ?? null,
         archiveSource,
         interruptRunning: false,
+        carryoverAgents,
         launchAgentPrompt: launchPrompt,
         sourceProbe,
         targetSupportsBinaryPayloads: selectedTargetHostInfo?.supportsBinaryPayloads ?? true,
@@ -1474,6 +1495,7 @@ export const HandoffPanel = memo(function HandoffPanel({
       actingMemberProfile?.teams,
       archiveSource,
       autoLaunchAgent,
+      carryoverAgents,
       customTeamInput,
       detail,
       effectiveBrief?.branch,
@@ -3064,6 +3086,7 @@ export const HandoffPanel = memo(function HandoffPanel({
               placeholder={t("handoffPanel.noteInputPlaceholder")}
               placeholderTextColor={theme.colors.foregroundMuted}
               multiline
+              maxLength={2000}
               editable={!submittingHandoff}
               onKeyPress={(e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
                 const evt = e.nativeEvent as TextInputKeyPressEventData & {
@@ -3307,6 +3330,38 @@ export const HandoffPanel = memo(function HandoffPanel({
 
                 <Pressable
                   accessibilityRole="checkbox"
+                  accessibilityState={{ checked: carryoverAgents, disabled: submittingHandoff }}
+                  disabled={submittingHandoff}
+                  onPress={() => setCarryoverAgents((prev) => !prev)}
+                  style={({ pressed }) => [
+                    styles.toggleRow,
+                    { minHeight: layout.compact ? 40 : 32 },
+                    pressed && styles.pressedDim,
+                  ]}
+                >
+                  <Icon
+                    name={carryoverAgents ? "CheckSquare" : "Square"}
+                    size={16}
+                    color={carryoverAgents ? theme.colors.accent : theme.colors.foregroundMuted}
+                  />
+                  <Text style={[styles.toggleLabel, { color: theme.colors.foreground }]}>
+                    {t("handoffPanel.optionCarryoverAgents")}
+                  </Text>
+                </Pressable>
+
+                {carryoverAgents && (sourceProbe?.workspaceAgents?.length ?? 0) > 0 ? (
+                  <Text style={[styles.migratedMetaText, { color: theme.colors.foregroundMuted }]}>
+                    {t("handoffPanel.carryoverAgentsSummary", {
+                      count: sourceProbe!.workspaceAgents!.length,
+                      primary: sourceProbe!.workspaceAgents![0]!.model
+                        ? `${sourceProbe!.workspaceAgents![0]!.provider}/${sourceProbe!.workspaceAgents![0]!.model}`
+                        : sourceProbe!.workspaceAgents![0]!.provider,
+                    })}
+                  </Text>
+                ) : null}
+
+                <Pressable
+                  accessibilityRole="checkbox"
                   accessibilityState={{ checked: autoLaunchAgent, disabled: submittingHandoff }}
                   disabled={submittingHandoff}
                   onPress={() => setAutoLaunchAgent((prev) => !prev)}
@@ -3389,6 +3444,42 @@ export const HandoffPanel = memo(function HandoffPanel({
                 <Text style={[styles.runningGuardDesc, { color: theme.colors.foregroundMuted }]}>
                   {t("handoffPanel.crossHostSuccessHint")}
                 </Text>
+                {(crossHostSuccessResult.launchedAgentIds?.length ?? 0) > 0 && (
+                  <Text style={[styles.migratedMetaText, { color: theme.colors.foregroundMuted }]}>
+                    {t("handoffPanel.crossHostAgentsCreated", {
+                      count: crossHostSuccessResult.launchedAgentIds!.length,
+                      provider: crossHostSuccessResult.launchedAgentProvider ?? "default",
+                    })}
+                  </Text>
+                )}
+                {(crossHostSuccessResult.launchedAgentIds?.length ?? 0) === 0 &&
+                  (crossHostSuccessResult.reusedAgentIds?.length ?? 0) > 0 && (
+                    <Text
+                      style={[styles.migratedMetaText, { color: theme.colors.foregroundMuted }]}
+                    >
+                      {t("handoffPanel.crossHostAgentsReused", {
+                        count: crossHostSuccessResult.reusedAgentIds!.length,
+                        provider: crossHostSuccessResult.launchedAgentProvider ?? "default",
+                      })}
+                    </Text>
+                  )}
+                {(crossHostSuccessResult.launchedAgentIds?.length ?? 0) === 0 &&
+                  (crossHostSuccessResult.reusedAgentIds?.length ?? 0) === 0 &&
+                  Boolean(crossHostSuccessResult.launchedAgentId) && (
+                    <Text
+                      style={[styles.migratedMetaText, { color: theme.colors.foregroundMuted }]}
+                    >
+                      {t("handoffPanel.crossHostAgentsCreated", {
+                        count: 1,
+                        provider: crossHostSuccessResult.launchedAgentProvider ?? "default",
+                      })}
+                    </Text>
+                  )}
+                {crossHostSuccessResult.launchAgentWarning ? (
+                  <Text style={[styles.migratedMetaText, { color: theme.colors.statusWarning }]}>
+                    {crossHostSuccessResult.launchAgentWarning}
+                  </Text>
+                ) : null}
                 <View style={styles.rowActions}>
                   <ActionButton
                     label={t("handoffPanel.migratedOpenTargetAction")}

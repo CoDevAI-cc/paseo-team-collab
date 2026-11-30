@@ -8,6 +8,8 @@ import {
   CROSS_HOST_DEFAULT_MAX_ARCHIVE_BYTES,
   CROSS_HOST_LOCAL_REPO_MAX_ARCHIVE_BYTES,
   CROSS_HOST_PROTOCOL_VERSION,
+  TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_KIND,
+  TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION,
   TEAM_COLLAB_COLOR_META_KEY,
   TEAM_COLLAB_ICON_META_KEY,
   TEAM_COLLAB_LINEAGE_ID_META_KEY,
@@ -24,6 +26,10 @@ import {
   sanitizeWorkspaceColorInput,
   sanitizeWorkspaceIconInput,
   sanitizeWorkspaceNoteInput,
+  type CrossHostAgentCarryoverItem,
+  type CrossHostAgentCarryoverPayload,
+  type CrossHostAgentCarryoverTimelineData,
+  type CrossHostAgentTimelineTailItem,
   type CrossHostArchiveManifest,
   type CrossHostBranchPlan,
   type CrossHostErrorCode,
@@ -62,6 +68,13 @@ import {
   type TeamMemberProfile,
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
+import { extractAgentHarnessSnapshot } from "../shared/flow-board-model.js";
+import {
+  extractMessageText,
+  readTimelineEntries,
+  redactSecrets,
+  unwrapTimelineItem,
+} from "../shared/turn-classifier.js";
 import type { AttributionGuard } from "./attribution-guard.js";
 import {
   applyGitPackageToWorktree,
@@ -82,7 +95,7 @@ import {
 import { syncHandoffFileMirror } from "./handoff-file-mirror.js";
 import { ensurePrivateDir, type SecretStore } from "./secret-store.js";
 import type { TriageMonitor } from "./triage-monitor.js";
-import type { UsageLedger } from "./usage-ledger.js";
+import type { LatestTurnSummaryRecord, UsageLedger } from "./usage-ledger.js";
 
 type PaseoApiType = PluginHandlerContext["paseo"];
 
@@ -93,6 +106,49 @@ const MAX_IN_MEMORY_JOBS = 200;
 const MAX_TRANSFER_POLL_ATTEMPTS = 1200;
 const MAX_RECONCILE_POLL_ATTEMPTS = 600;
 const MAX_TRANSIENT_RECONCILE_ERRORS = 5;
+const MAX_CARRYOVER_AGENTS = 6;
+const MAX_CARRYOVER_TURNS_PER_AGENT = 4;
+const MAX_TIMELINE_TAIL_ITEMS = 8;
+const MAX_TIMELINE_TEXT_CHARS = 800;
+const TIMELINE_REFETCH_TIMEOUT_MS = 2_000;
+const PROVIDER_READY_TIMEOUT_MS = 2_000;
+const MAX_TIMELINE_CARD_DATA_BYTES = 56 * 1024;
+const AGENT_LIST_PAGE_LIMIT = 200;
+const MAX_AGENT_LIST_PAGES = 20;
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+interface ActiveAgentSnapshot {
+  id: string;
+  workspaceId?: string | null;
+  cwd?: string | null;
+  title?: string | null;
+  status?: string | null;
+  provider?: string | null;
+  model?: string | null;
+  thinkingOptionId?: string | null;
+  currentModeId?: string | null;
+  lastActivityAt?: string | null;
+  parentAgentId?: string | null;
+  labels?: Record<string, string>;
+  metadata?: unknown;
+  activeTurn?: unknown;
+  pendingPermissions?: readonly unknown[] | null;
+}
 
 interface JobRecord {
   jobId: string;
@@ -103,6 +159,7 @@ interface JobRecord {
   transferId: string | null;
   exportId: string | null;
   manifest: CrossHostArchiveManifest | null;
+  agentCarryover?: CrossHostAgentCarryoverPayload;
   importResult: CrossHostImportResult | null;
   transferResult: CrossHostTransferResult | null;
   errorCode: CrossHostErrorCode | null;
@@ -116,6 +173,7 @@ interface ExportArchiveRecord {
   exportDir: string;
   archivePath: string | null;
   manifest: CrossHostArchiveManifest;
+  agentCarryover?: CrossHostAgentCarryoverPayload;
   createdAtMs: number;
 }
 
@@ -468,54 +526,247 @@ export class CrossHostHandoffCoordinator {
     return merged;
   }
 
-  private async listActiveAgents(paseo: PaseoApiType | null | undefined): Promise<
-    Array<{
-      id: string;
-      workspaceId?: string | null;
-      cwd?: string | null;
-      title?: string | null;
-      status?: string | null;
-      activeTurn?: unknown;
-      archivedAt?: string | null;
-      background?: boolean;
-      pendingPermissions?: readonly unknown[] | null;
-    }>
-  > {
+  private async listActiveAgents(
+    paseo: PaseoApiType | null | undefined,
+  ): Promise<ActiveAgentSnapshot[]> {
     if (!paseo?.agents?.list) {
       return [];
     }
-    const res = (await paseo.agents.list().catch(() => null)) as {
+    const listAgents = paseo.agents.list as unknown as (opts?: {
+      limit?: number;
+      cursor?: string;
+    }) => Promise<{
       entries?: Array<{ agent?: Record<string, unknown> } | Record<string, unknown>>;
-    } | null;
-    const out: Array<{
-      id: string;
-      workspaceId?: string | null;
-      cwd?: string | null;
-      title?: string | null;
-      status?: string | null;
-      activeTurn?: unknown;
-      archivedAt?: string | null;
-      background?: boolean;
-      pendingPermissions?: readonly unknown[] | null;
-    }> = [];
-    for (const rawEntry of res?.entries ?? []) {
-      if (!rawEntry || typeof rawEntry !== "object") continue;
-      const ag =
-        "agent" in rawEntry && rawEntry.agent
-          ? (rawEntry.agent as Record<string, unknown>)
-          : (rawEntry as Record<string, unknown>);
-      if (!ag || typeof ag.id !== "string" || ag.archivedAt || ag.background) continue;
-      out.push({
-        id: ag.id,
-        workspaceId: typeof ag.workspaceId === "string" ? ag.workspaceId : null,
-        cwd: typeof ag.cwd === "string" ? ag.cwd : null,
-        title: typeof ag.title === "string" ? ag.title : null,
-        status: typeof ag.status === "string" ? ag.status : null,
-        activeTurn: ag.activeTurn ?? null,
-        pendingPermissions: Array.isArray(ag.pendingPermissions) ? ag.pendingPermissions : null,
-      });
+      pageInfo?: { hasMore?: boolean; nextCursor?: string | null } | null;
+    } | null>;
+    const out: ActiveAgentSnapshot[] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+
+    for (let page = 0; page < MAX_AGENT_LIST_PAGES; page += 1) {
+      const res = await listAgents(
+        cursor ? { limit: AGENT_LIST_PAGE_LIMIT, cursor } : { limit: AGENT_LIST_PAGE_LIMIT },
+      ).catch(() => null);
+      if (!res) break;
+      for (const rawEntry of res.entries ?? []) {
+        if (!rawEntry || typeof rawEntry !== "object") continue;
+        const ag =
+          "agent" in rawEntry && rawEntry.agent
+            ? (rawEntry.agent as Record<string, unknown>)
+            : (rawEntry as Record<string, unknown>);
+        if (!ag || typeof ag.id !== "string" || ag.archivedAt || ag.background) continue;
+        const runtimeInfo =
+          ag.runtimeInfo && typeof ag.runtimeInfo === "object"
+            ? (ag.runtimeInfo as Record<string, unknown>)
+            : null;
+        const rawLabels =
+          ag.labels && typeof ag.labels === "object" && !Array.isArray(ag.labels)
+            ? (ag.labels as Record<string, unknown>)
+            : null;
+        const labels: Record<string, string> = {};
+        if (rawLabels) {
+          for (const [k, v] of Object.entries(rawLabels)) {
+            if (typeof v === "string") labels[k] = v;
+          }
+        }
+        const parentFromField = typeof ag.parentAgentId === "string" ? ag.parentAgentId.trim() : "";
+        const parentFromLabel = labels["paseo.parent-agent-id"]?.trim() ?? "";
+        const pickStr = (primary: unknown, fallback: unknown): string | null => {
+          if (typeof primary === "string") return primary;
+          if (typeof fallback === "string") return fallback;
+          return null;
+        };
+        out.push({
+          id: ag.id,
+          workspaceId: typeof ag.workspaceId === "string" ? ag.workspaceId : null,
+          cwd: typeof ag.cwd === "string" ? ag.cwd : null,
+          title: typeof ag.title === "string" ? ag.title : null,
+          status: typeof ag.status === "string" ? ag.status : null,
+          provider: pickStr(ag.provider, runtimeInfo?.provider),
+          model: pickStr(ag.model, runtimeInfo?.model),
+          thinkingOptionId: pickStr(ag.thinkingOptionId, runtimeInfo?.thinkingOptionId),
+          currentModeId: pickStr(ag.currentModeId, runtimeInfo?.modeId),
+          lastActivityAt: pickStr(ag.lastActivityAt, ag.updatedAt),
+          parentAgentId: parentFromField || parentFromLabel || null,
+          labels,
+          metadata: ag.metadata,
+          activeTurn: ag.activeTurn ?? null,
+          pendingPermissions: Array.isArray(ag.pendingPermissions) ? ag.pendingPermissions : null,
+        });
+      }
+      const hasMore = Boolean(res.pageInfo?.hasMore);
+      const nextCursor =
+        typeof res.pageInfo?.nextCursor === "string" && res.pageInfo.nextCursor.length > 0
+          ? res.pageInfo.nextCursor
+          : undefined;
+      if (!hasMore || !nextCursor || seenCursors.has(nextCursor)) {
+        break;
+      }
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
     }
     return out;
+  }
+
+  private sanitizeCarryoverLabels(labels?: Record<string, string>): Record<string, string> {
+    const out: Record<string, string> = {};
+    if (!labels) return out;
+    for (const [key, value] of Object.entries(labels)) {
+      if (
+        key.startsWith("paseo.open-agent-tab.") ||
+        key === "paseo.parent-agent-id" ||
+        key === "paseo.harness-leaf"
+      ) {
+        continue;
+      }
+      out[key] = value;
+    }
+    return out;
+  }
+
+  private async extractLiveTimelineTail(
+    agentId: string,
+    status: string | null | undefined,
+    paseo: PaseoApiType | null | undefined,
+  ): Promise<CrossHostAgentTimelineTailItem[]> {
+    // Critical invariant: NEVER call timeline.refetch on closed agents (would wake provider session).
+    if (!status || status === "closed" || !paseo?.agents?.ref) {
+      return [];
+    }
+    try {
+      const handle = paseo.agents.ref(agentId) as unknown as {
+        timeline?: {
+          refetch?: (opts: {
+            direction: "tail";
+            limit: number;
+            wholeTurns: boolean;
+          }) => Promise<unknown>;
+        };
+      };
+      if (typeof handle?.timeline?.refetch !== "function") {
+        return [];
+      }
+      const page = await withTimeout(
+        handle.timeline.refetch({ direction: "tail", limit: 12, wholeTurns: true }),
+        TIMELINE_REFETCH_TIMEOUT_MS,
+        null,
+      );
+      const rawEntries = readTimelineEntries(page);
+      const collected: CrossHostAgentTimelineTailItem[] = [];
+      for (const entry of rawEntries) {
+        const item = unwrapTimelineItem(entry);
+        const type = item.type;
+        let role: "user" | "assistant" | "system" | null = null;
+        if (type === "user_message") role = "user";
+        else if (type === "assistant_message") role = "assistant";
+        else if (type === "system_message") role = "system";
+        if (!role) continue;
+        const rawText = extractMessageText(item);
+        if (!rawText) continue;
+        const redacted = redactSecrets(rawText).replace(/\s+/g, " ").trim();
+        if (!redacted) continue;
+        const chars = Array.from(redacted);
+        const text =
+          chars.length <= MAX_TIMELINE_TEXT_CHARS
+            ? redacted
+            : `${chars.slice(0, MAX_TIMELINE_TEXT_CHARS).join("")}…`;
+        let ts: string | undefined;
+        if (typeof entry.timestamp === "string") {
+          ts = entry.timestamp;
+        } else if (typeof item.timestamp === "string") {
+          ts = item.timestamp;
+        }
+        collected.push({
+          role,
+          text,
+          ...(ts ? { timestamp: ts } : {}),
+        });
+      }
+      return collected.slice(-MAX_TIMELINE_TAIL_ITEMS);
+    } catch {
+      return [];
+    }
+  }
+
+  private async buildWorkspaceAgentCarryover(params: {
+    workspaceId: string;
+    workspaceDir: string;
+    paseo: PaseoApiType | null | undefined;
+    includeHistory: boolean;
+    preloadedAgents?: readonly ActiveAgentSnapshot[];
+  }): Promise<CrossHostAgentCarryoverPayload> {
+    const allAgents = params.preloadedAgents ?? (await this.listActiveAgents(params.paseo));
+    const normWsDir = params.workspaceDir ? path.resolve(params.workspaceDir) : "";
+    const wsAgents = allAgents.filter(
+      (ag) =>
+        ag.workspaceId === params.workspaceId ||
+        (!ag.workspaceId && normWsDir && ag.cwd && path.resolve(ag.cwd) === normWsDir),
+    );
+    const topLevel = wsAgents.filter((ag) => !ag.parentAgentId);
+    const selected = (topLevel.length > 0 ? topLevel : wsAgents)
+      .filter((ag) => typeof ag.provider === "string" && ag.provider.trim().length > 0)
+      .sort((a, b) => (b.lastActivityAt ?? "").localeCompare(a.lastActivityAt ?? ""))
+      .slice(0, MAX_CARRYOVER_AGENTS);
+
+    if (selected.length === 0) {
+      return { primaryAgentId: null, agents: [] };
+    }
+
+    const turnsByAgent = params.includeHistory
+      ? this.usageLedger.listRecentTurnsByAgentIds(
+          selected.map((ag) => ag.id),
+          MAX_CARRYOVER_TURNS_PER_AGENT,
+        )
+      : new Map();
+
+    const items: CrossHostAgentCarryoverItem[] = await Promise.all(
+      selected.map(async (ag) => {
+        const harness = extractAgentHarnessSnapshot({ metadata: ag.metadata });
+        const labels = this.sanitizeCarryoverLabels(ag.labels);
+        if (harness?.role && !labels.role) {
+          labels.role = harness.role;
+        }
+        const turns = (turnsByAgent.get(ag.id) ?? []).map((t: LatestTurnSummaryRecord) => ({
+          timestamp: t.timestamp,
+          promptPreview: t.promptPreview ? redactSecrets(t.promptPreview) : null,
+          resultSummary: t.resultSummary ? redactSecrets(t.resultSummary) : null,
+          changedFiles: Array.isArray(t.changedFiles?.files) ? [...t.changedFiles.files] : [],
+          stopKind: t.stopKind ?? null,
+          toolCallCount: t.toolCallCount ?? 0,
+          prUrl: t.prUrl ?? null,
+        }));
+        const timelineTail = params.includeHistory
+          ? await this.extractLiveTimelineTail(ag.id, ag.status, params.paseo)
+          : [];
+
+        return {
+          sourceAgentId: ag.id,
+          provider: ag.provider!.trim(),
+          model: ag.model ?? null,
+          thinkingOptionId: ag.thinkingOptionId ?? null,
+          modeId: ag.currentModeId ?? null,
+          title: ag.title ?? null,
+          status: ag.status ?? null,
+          lastActivityAt: ag.lastActivityAt ?? null,
+          parentAgentId: ag.parentAgentId ?? null,
+          labels,
+          agentHarness: harness
+            ? {
+                role: harness.role,
+                phase: harness.phase,
+                currentTier: harness.currentTier,
+              }
+            : null,
+          recentTurns: turns,
+          timelineTail,
+        };
+      }),
+    );
+
+    return {
+      primaryAgentId: items[0]?.sourceAgentId ?? null,
+      agents: items,
+    };
   }
 
   private async listGitProjects(
@@ -739,6 +990,15 @@ export class CrossHostHandoffCoordinator {
     const digest = await inspectWorkingTreeDigest(workspaceDir!);
     const isMainCheckout =
       !gitCheck.isWorktree || (Boolean(snap.workspaceKind) && snap.workspaceKind !== "worktree");
+    const carryover = await this.buildWorkspaceAgentCarryover({
+      workspaceId: snap.id,
+      workspaceDir: workspaceDir!,
+      paseo,
+      includeHistory: false,
+    });
+    const workspaceAgents = carryover.agents.map(
+      ({ recentTurns: _turns, timelineTail: _tail, ...summary }) => summary,
+    );
 
     return {
       ...base,
@@ -761,6 +1021,7 @@ export class CrossHostHandoffCoordinator {
         : null,
       lineageId,
       migratedTo,
+      ...(workspaceAgents.length > 0 ? { workspaceAgents } : {}),
     };
   }
 
@@ -1048,12 +1309,23 @@ export class CrossHostHandoffCoordinator {
             return;
           }
 
+          const agentCarryover =
+            params.input.carryoverAgents === false
+              ? { primaryAgentId: null, agents: [] }
+              : await this.buildWorkspaceAgentCarryover({
+                  workspaceId: params.input.workspaceId,
+                  workspaceDir: params.workspaceDir,
+                  paseo: params.paseo,
+                  includeHistory: true,
+                });
+
           this.exportsById.set(params.exportId, {
             exportId: params.exportId,
             transferId: params.transferId,
             exportDir,
             archivePath: res.archivePath,
             manifest: res.manifest,
+            ...(agentCarryover.agents.length > 0 ? { agentCarryover } : {}),
             createdAtMs: this.now(),
           });
 
@@ -1062,6 +1334,7 @@ export class CrossHostHandoffCoordinator {
             phase: "completed",
             progress: 1,
             manifest: res.manifest,
+            ...(agentCarryover.agents.length > 0 ? { agentCarryover } : {}),
             errorCode: null,
             message: null,
           });
@@ -1948,6 +2221,640 @@ export class CrossHostHandoffCoordinator {
     });
   }
 
+  private async resolveTargetProviderForCarryover(params: {
+    paseo: PaseoApiType | null | undefined;
+    targetWorkspacePath: string;
+    sourceProvider: string;
+    sourceModel: string | null;
+  }): Promise<{
+    provider: string;
+    model: string | null;
+    preserveMode: boolean;
+    preserveThinking: boolean;
+    fallbackReason: string | null;
+    skipReason: string | null;
+  }> {
+    const { paseo, targetWorkspacePath, sourceProvider, sourceModel } = params;
+    type ModelDef = { id?: string; isDefault?: boolean };
+    type SnapshotEntry = {
+      provider?: string;
+      status?: string;
+      enabled?: boolean;
+      models?: ModelDef[];
+    };
+    type ProviderEntry = {
+      provider: string;
+      ready: boolean;
+      models: readonly string[];
+      defaultModel: string | null;
+    };
+
+    const pickDefaultModel = (models: readonly ModelDef[] | undefined): string | null => {
+      if (!Array.isArray(models) || models.length === 0) return null;
+      const explicitDefault = models.find((m) => m?.isDefault && typeof m.id === "string" && m.id);
+      if (explicitDefault?.id) return explicitDefault.id;
+      const first = models.find((m) => typeof m?.id === "string" && m.id);
+      return first?.id ?? null;
+    };
+
+    const parseSnapshotEntries = (
+      rawEntries: readonly SnapshotEntry[] | undefined,
+    ): ProviderEntry[] => {
+      const parsed: ProviderEntry[] = [];
+      for (const e of rawEntries ?? []) {
+        if (!e || typeof e.provider !== "string") continue;
+        const models = Array.isArray(e.models)
+          ? e.models
+              .map((m) => m.id)
+              .filter((id): id is string => typeof id === "string" && id.length > 0)
+          : [];
+        parsed.push({
+          provider: e.provider,
+          ready: e.enabled !== false && e.status === "ready",
+          models,
+          defaultModel: pickDefaultModel(e.models),
+        });
+      }
+      return parsed;
+    };
+
+    let entries: ProviderEntry[] = [];
+    try {
+      const providersApi = paseo?.providers as unknown as {
+        snapshot?: (opts: { cwd: string }) => Promise<{ entries?: SnapshotEntry[] } | null>;
+        waitForReady?: (opts: { cwd: string; timeoutMs?: number }) => Promise<{
+          entries?: SnapshotEntry[];
+        } | null>;
+        listModels?: (
+          provider: string,
+          opts?: { cwd?: string },
+        ) => Promise<{ models?: ModelDef[] } | null>;
+        listAvailable?: () => Promise<{
+          providers?: Array<{ provider?: string; available?: boolean }>;
+        } | null>;
+      } | null;
+
+      let snap = await providersApi?.snapshot?.({ cwd: targetWorkspacePath }).catch(() => null);
+      const hasLoading = Boolean(snap?.entries?.some((e) => e.status === "loading"));
+      if (
+        (!snap?.entries?.length || hasLoading) &&
+        typeof providersApi?.waitForReady === "function"
+      ) {
+        const waited = await withTimeout(
+          providersApi
+            .waitForReady({ cwd: targetWorkspacePath, timeoutMs: PROVIDER_READY_TIMEOUT_MS })
+            .catch(() => null),
+          PROVIDER_READY_TIMEOUT_MS,
+          null,
+        );
+        if (waited?.entries?.length) {
+          snap = waited;
+        }
+      }
+      entries = parseSnapshotEntries(snap?.entries);
+
+      if (entries.length === 0 && typeof providersApi?.listAvailable === "function") {
+        const avail = await providersApi.listAvailable().catch(() => null);
+        for (const p of avail?.providers ?? []) {
+          if (!p || typeof p.provider !== "string") continue;
+          entries.push({
+            provider: p.provider,
+            ready: p.available === true,
+            models: [],
+            defaultModel: null,
+          });
+        }
+      }
+
+      const fetchFallbackModel = async (
+        providerId: string,
+      ): Promise<{
+        models: readonly string[];
+        defaultModel: string | null;
+      }> => {
+        if (typeof providersApi?.listModels !== "function") {
+          return { models: [], defaultModel: null };
+        }
+        const res = await withTimeout(
+          providersApi.listModels(providerId, { cwd: targetWorkspacePath }).catch(() => null),
+          PROVIDER_READY_TIMEOUT_MS,
+          null,
+        );
+        const defs = Array.isArray(res?.models) ? res.models : [];
+        return {
+          models: defs
+            .map((m) => m.id)
+            .filter((id): id is string => typeof id === "string" && id.length > 0),
+          defaultModel: pickDefaultModel(defs),
+        };
+      };
+
+      const resolveModelForReadyProvider = async (
+        entry: ProviderEntry,
+        preferredModel: string | null,
+      ): Promise<{ model: string | null; modelFallback: boolean }> => {
+        let models = entry.models;
+        let defaultModel = entry.defaultModel;
+        if (models.length === 0 || !defaultModel) {
+          const fetched = await fetchFallbackModel(entry.provider);
+          if (fetched.models.length > 0) models = fetched.models;
+          if (fetched.defaultModel) defaultModel = fetched.defaultModel;
+        }
+        if (preferredModel) {
+          if (models.length === 0 || models.includes(preferredModel)) {
+            return { model: preferredModel, modelFallback: false };
+          }
+          if (defaultModel) {
+            return { model: defaultModel, modelFallback: true };
+          }
+        }
+        return { model: defaultModel, modelFallback: false };
+      };
+
+      if (entries.length === 0) {
+        const hasProviderDiscovery =
+          typeof providersApi?.snapshot === "function" ||
+          typeof providersApi?.listAvailable === "function";
+        if (sourceModel) {
+          return {
+            provider: sourceProvider,
+            model: sourceModel,
+            preserveMode: !hasProviderDiscovery,
+            preserveThinking: !hasProviderDiscovery,
+            fallbackReason: hasProviderDiscovery
+              ? `Target provider catalog for '${sourceProvider}' was empty or timed out; cleared optional mode/thinking settings.`
+              : null,
+            skipReason: null,
+          };
+        }
+        return {
+          provider: sourceProvider,
+          model: null,
+          preserveMode: false,
+          preserveThinking: false,
+          fallbackReason: null,
+          skipReason: `Skipped agent creation: provider '${sourceProvider}' has no model information available on target host.`,
+        };
+      }
+
+      const matched = entries.find((e) => e.provider === sourceProvider && e.ready);
+      if (matched) {
+        const modelRes = await resolveModelForReadyProvider(matched, sourceModel);
+        if (modelRes.model) {
+          const fallbackReason =
+            modelRes.modelFallback && sourceModel
+              ? `Model '${sourceModel}' is unavailable on target host for '${sourceProvider}'; using '${modelRes.model}'.`
+              : null;
+          return {
+            provider: sourceProvider,
+            model: modelRes.model,
+            preserveMode: true,
+            preserveThinking: !modelRes.modelFallback && modelRes.model === sourceModel,
+            fallbackReason,
+            skipReason: null,
+          };
+        }
+      }
+
+      const fallbackCandidates = [
+        entries.find((e) => e.provider === "claude" && e.ready && e.provider !== sourceProvider),
+        entries.find((e) => e.provider === "codex" && e.ready && e.provider !== sourceProvider),
+        ...entries.filter((e) => e.ready && e.provider !== sourceProvider),
+      ].filter((e): e is ProviderEntry => Boolean(e));
+
+      const seenFallback = new Set<string>();
+      for (const candidate of fallbackCandidates) {
+        if (seenFallback.has(candidate.provider)) continue;
+        seenFallback.add(candidate.provider);
+        const modelRes = await resolveModelForReadyProvider(candidate, null);
+        if (modelRes.model) {
+          return {
+            provider: candidate.provider,
+            model: modelRes.model,
+            preserveMode: false,
+            preserveThinking: false,
+            fallbackReason: matched
+              ? `No model resolved for '${sourceProvider}' on target host; fell back to '${candidate.provider}/${modelRes.model}'.`
+              : `Source provider '${sourceProvider}' is unavailable on target host; fell back to '${candidate.provider}/${modelRes.model}'.`,
+            skipReason: null,
+          };
+        }
+      }
+
+      return {
+        provider: sourceProvider,
+        model: null,
+        preserveMode: false,
+        preserveThinking: false,
+        fallbackReason: null,
+        skipReason: `No ready provider with an available model on target host for '${sourceProvider}'.`,
+      };
+    } catch {
+      if (sourceModel) {
+        return {
+          provider: sourceProvider,
+          model: sourceModel,
+          preserveMode: true,
+          preserveThinking: true,
+          fallbackReason: null,
+          skipReason: null,
+        };
+      }
+      return {
+        provider: sourceProvider,
+        model: null,
+        preserveMode: false,
+        preserveThinking: false,
+        fallbackReason: null,
+        skipReason: `Failed to resolve target provider/model for '${sourceProvider}'.`,
+      };
+    }
+  }
+
+  private buildCarryoverAutoPrompt(
+    basePrompt: string,
+    primaryAgent: CrossHostAgentCarryoverItem | null,
+  ): string {
+    const cleanBase = redactSecrets(basePrompt);
+    if (!primaryAgent) return cleanBase;
+    const contextLines: string[] = [];
+    if (primaryAgent.recentTurns.length > 0) {
+      contextLines.push("", "Previous agent recent turns:");
+      for (const turn of primaryAgent.recentTurns.slice(0, 3)) {
+        const q = turn.promptPreview ? redactSecrets(turn.promptPreview).trim() : "";
+        const a = turn.resultSummary ? redactSecrets(turn.resultSummary).trim() : "";
+        const files =
+          turn.changedFiles.length > 0
+            ? ` (changed: ${turn.changedFiles.slice(0, 5).join(", ")})`
+            : "";
+        if (q || a) {
+          contextLines.push(
+            `- ${q ? `Task: ${q}` : ""}${q && a ? " -> " : ""}${a ? `Result: ${a}` : ""}${files}`,
+          );
+        }
+      }
+    } else if (primaryAgent.timelineTail.length > 0) {
+      contextLines.push("", "Previous agent recent messages:");
+      for (const item of primaryAgent.timelineTail.slice(-4)) {
+        contextLines.push(`- [${item.role}] ${redactSecrets(item.text)}`);
+      }
+    }
+    return contextLines.length > 0
+      ? redactSecrets(`${cleanBase}\n${contextLines.join("\n")}`)
+      : cleanBase;
+  }
+
+  private fitCarryoverTimelineCardData(
+    cardData: CrossHostAgentCarryoverTimelineData,
+  ): CrossHostAgentCarryoverTimelineData {
+    const fits = (candidate: CrossHostAgentCarryoverTimelineData) =>
+      Buffer.byteLength(JSON.stringify(candidate), "utf8") <= MAX_TIMELINE_CARD_DATA_BYTES;
+    if (fits(cardData)) return cardData;
+
+    let current: CrossHostAgentCarryoverTimelineData = {
+      ...cardData,
+      timelineTail: [...cardData.timelineTail],
+      recentTurns: [...cardData.recentTurns],
+    };
+    while (current.timelineTail.length > 0 && !fits(current)) {
+      current.timelineTail.shift();
+    }
+    while (current.recentTurns.length > 0 && !fits(current)) {
+      current.recentTurns.pop();
+    }
+    if (!fits(current) && current.handoffNote) {
+      current = {
+        ...current,
+        handoffNote: `${Array.from(current.handoffNote).slice(0, 400).join("")}…`,
+      };
+    }
+    return current;
+  }
+
+  private async appendCarryoverTimelineCard(params: {
+    agentHandle: unknown;
+    sourceHostId: string;
+    sourceHostLabel: string;
+    sourceWorkspaceId: string;
+    carryover: CrossHostAgentCarryoverItem;
+    effectiveProvider: string;
+    effectiveModel: string | null;
+    fallbackReason: string | null;
+    handoffNote: string | null;
+    openAnnotationCount: number;
+    completedAt: string;
+  }): Promise<string | null> {
+    const timeline = (
+      params.agentHandle as {
+        timeline?: { append?: (item: unknown) => Promise<unknown> };
+      } | null
+    )?.timeline;
+    if (typeof timeline?.append !== "function") {
+      return null;
+    }
+    const rawNote = params.handoffNote?.trim() ? redactSecrets(params.handoffNote.trim()) : null;
+    const cardData = this.fitCarryoverTimelineCardData({
+      kind: TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_KIND,
+      version: TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION,
+      sourceHostId: params.sourceHostId,
+      sourceHostLabel: params.sourceHostLabel,
+      sourceWorkspaceId: params.sourceWorkspaceId,
+      sourceAgentId: params.carryover.sourceAgentId,
+      sourceProvider: params.carryover.provider,
+      sourceModel: params.carryover.model ?? null,
+      effectiveProvider: params.effectiveProvider,
+      effectiveModel: params.effectiveModel,
+      providerFallbackReason: params.fallbackReason,
+      agentHarnessRole: params.carryover.agentHarness?.role ?? null,
+      agentHarnessPhase: params.carryover.agentHarness?.phase ?? null,
+      agentHarnessTier: params.carryover.agentHarness?.currentTier ?? null,
+      handoffNote: rawNote,
+      openAnnotationCount: params.openAnnotationCount,
+      mirrorRelativePath: ".paseo/HANDOFF.md",
+      recentTurns: params.carryover.recentTurns,
+      timelineTail: params.carryover.timelineTail,
+      landedAt: params.completedAt,
+    });
+    try {
+      await timeline.append({
+        type: "plugin",
+        id: `carryover_${crypto.randomUUID()}`,
+        kind: TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_KIND,
+        version: TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION,
+        data: cardData,
+      });
+      return null;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return `Failed to append carryover timeline card: ${msg}`;
+    }
+  }
+
+  private async reconstructTargetAgents(params: {
+    input: TeamCollabHandoffCrossHostImportStartInput;
+    targetWorkspaceId: string;
+    targetWorkspacePath: string;
+    reusedWorkspace: boolean;
+    openAnnotationCount: number;
+    completedAt: string;
+    paseo: PaseoApiType;
+  }): Promise<{
+    launchedAgentId: string | null;
+    launchedAgentIds: string[];
+    reusedAgentIds: string[];
+    launchedAgentProvider: string | null;
+    launchAgentWarning: string | null;
+  }> {
+    const { input, targetWorkspaceId, targetWorkspacePath, paseo } = params;
+    const collab = input.collaboration;
+    const carryoverPayload = collab.agentCarryover;
+    const sourceAgents = carryoverPayload?.agents ?? [];
+    const shouldCarryover = input.carryoverAgents !== false && sourceAgents.length > 0;
+    const baseLaunchPrompt = input.launchAgentPrompt?.trim() ?? "";
+    const hasAutoPrompt = baseLaunchPrompt.length > 0;
+
+    if ((!shouldCarryover && !hasAutoPrompt) || !paseo?.workspaces?.ref) {
+      return {
+        launchedAgentId: null,
+        launchedAgentIds: [],
+        reusedAgentIds: [],
+        launchedAgentProvider: null,
+        launchAgentWarning: null,
+      };
+    }
+
+    const orderedCarryover: CrossHostAgentCarryoverItem[] = shouldCarryover
+      ? [
+          ...sourceAgents.filter((a) => a.sourceAgentId === carryoverPayload?.primaryAgentId),
+          ...sourceAgents.filter((a) => a.sourceAgentId !== carryoverPayload?.primaryAgentId),
+        ].slice(0, MAX_CARRYOVER_AGENTS)
+      : [];
+
+    const warnings: string[] = [];
+
+    // On A -> B -> A reuse, prefer existing top-level non-archived agents on target instead of
+    // duplicating tabs (even when auto-prompt is requested).
+    if (params.reusedWorkspace && (shouldCarryover || hasAutoPrompt)) {
+      const normTargetPath = targetWorkspacePath ? path.resolve(targetWorkspacePath) : "";
+      const allExisting = await this.listActiveAgents(paseo);
+      const matchingWs = allExisting.filter(
+        (ag) =>
+          ag.workspaceId === targetWorkspaceId ||
+          (!ag.workspaceId && normTargetPath && ag.cwd && path.resolve(ag.cwd) === normTargetPath),
+      );
+      const topLevelExisting = matchingWs.filter((ag) => !ag.parentAgentId);
+      const existingOnTarget = (topLevelExisting.length > 0 ? topLevelExisting : matchingWs).sort(
+        (a, b) => {
+          const aLive = a.status && a.status !== "closed" ? 1 : 0;
+          const bLive = b.status && b.status !== "closed" ? 1 : 0;
+          if (aLive !== bLive) return bLive - aLive;
+          return (b.lastActivityAt ?? "").localeCompare(a.lastActivityAt ?? "");
+        },
+      );
+
+      if (existingOnTarget.length > 0) {
+        const primaryExisting = existingOnTarget[0]!;
+        const primaryCarryover = orderedCarryover[0] ?? null;
+        const primaryRef = paseo.agents?.ref ? paseo.agents.ref(primaryExisting.id) : null;
+        let reuseSucceeded = true;
+
+        if (hasAutoPrompt) {
+          const sendPrompt = this.buildCarryoverAutoPrompt(baseLaunchPrompt, primaryCarryover);
+          const sendFn = (primaryRef as { send?: (text: string) => Promise<unknown> } | null)?.send;
+          if (typeof sendFn === "function") {
+            try {
+              await sendFn.call(primaryRef, sendPrompt);
+              if (primaryCarryover && primaryRef) {
+                const appendWarn = await this.appendCarryoverTimelineCard({
+                  agentHandle: primaryRef,
+                  sourceHostId: collab.sourceHostId,
+                  sourceHostLabel: collab.sourceHostLabel ?? collab.sourceHostId,
+                  sourceWorkspaceId: collab.sourceWorkspaceId,
+                  carryover: primaryCarryover,
+                  effectiveProvider: primaryExisting.provider ?? primaryCarryover.provider,
+                  effectiveModel: primaryExisting.model ?? primaryCarryover.model ?? null,
+                  fallbackReason: null,
+                  handoffNote: collab.handoffNote ?? null,
+                  openAnnotationCount: params.openAnnotationCount,
+                  completedAt: params.completedAt,
+                });
+                if (appendWarn) warnings.push(appendWarn);
+              }
+            } catch (err) {
+              reuseSucceeded = false;
+              const errMsg = err instanceof Error ? err.message : String(err);
+              warnings.push(
+                `Failed to deliver prompt to reused agent '${primaryExisting.id}' (${errMsg}); creating a fresh agent instead.`,
+              );
+            }
+          } else {
+            reuseSucceeded = false;
+            warnings.push(
+              `Reused agent '${primaryExisting.id}' does not support direct prompt delivery; creating a fresh agent instead.`,
+            );
+          }
+        } else if (primaryCarryover) {
+          if (primaryExisting.status !== "closed" && primaryRef) {
+            const appendWarn = await this.appendCarryoverTimelineCard({
+              agentHandle: primaryRef,
+              sourceHostId: collab.sourceHostId,
+              sourceHostLabel: collab.sourceHostLabel ?? collab.sourceHostId,
+              sourceWorkspaceId: collab.sourceWorkspaceId,
+              carryover: primaryCarryover,
+              effectiveProvider: primaryExisting.provider ?? primaryCarryover.provider,
+              effectiveModel: primaryExisting.model ?? primaryCarryover.model ?? null,
+              fallbackReason: null,
+              handoffNote: collab.handoffNote ?? null,
+              openAnnotationCount: params.openAnnotationCount,
+              completedAt: params.completedAt,
+            });
+            if (appendWarn) warnings.push(appendWarn);
+          } else {
+            warnings.push(
+              `Existing workspace agent(s) on target are closed; skipped timeline card injection to keep them unloaded. See .paseo/HANDOFF.md for carryover context.`,
+            );
+          }
+        }
+
+        if (reuseSucceeded) {
+          return {
+            launchedAgentId: primaryExisting.id,
+            launchedAgentIds: [],
+            reusedAgentIds: existingOnTarget.map((ag) => ag.id),
+            launchedAgentProvider: primaryExisting.provider ?? null,
+            launchAgentWarning: warnings.length > 0 ? warnings.join(" ") : null,
+          };
+        }
+      }
+    }
+
+    const wsHandle = paseo.workspaces.ref(targetWorkspaceId);
+    if (typeof wsHandle?.agents?.create !== "function") {
+      return {
+        launchedAgentId: null,
+        launchedAgentIds: [],
+        reusedAgentIds: [],
+        launchedAgentProvider: null,
+        launchAgentWarning: "Target workspace handle does not support creating agents.",
+      };
+    }
+
+    const createdIds: string[] = [];
+    let primaryEffectiveProvider: string | null = null;
+
+    const targets: Array<{
+      carryover: CrossHostAgentCarryoverItem | null;
+      prompt?: string;
+    }> =
+      orderedCarryover.length > 0
+        ? orderedCarryover.map((item, idx) => ({
+            carryover: item,
+            ...(idx === 0 && hasAutoPrompt
+              ? { prompt: this.buildCarryoverAutoPrompt(baseLaunchPrompt, item) }
+              : {}),
+          }))
+        : [{ carryover: null, prompt: this.buildCarryoverAutoPrompt(baseLaunchPrompt, null) }];
+
+    for (let i = 0; i < targets.length; i += 1) {
+      const entry = targets[i]!;
+      const sourceItem = entry.carryover;
+      const sourceProvider = sourceItem?.provider ?? "claude";
+      const sourceModel = sourceItem?.model ?? null;
+      const resolved = await this.resolveTargetProviderForCarryover({
+        paseo,
+        targetWorkspacePath,
+        sourceProvider,
+        sourceModel,
+      });
+      if (resolved.skipReason || !resolved.model) {
+        warnings.push(
+          resolved.skipReason ??
+            `Skipped creating agent for '${sourceProvider}': no model available on target host.`,
+        );
+        continue;
+      }
+      if (resolved.fallbackReason) {
+        warnings.push(resolved.fallbackReason);
+      }
+
+      const providerSpec = `${resolved.provider}/${resolved.model}`;
+      const labels = sourceItem ? this.sanitizeCarryoverLabels(sourceItem.labels) : {};
+      if (sourceItem?.agentHarness?.role && !labels.role) {
+        labels.role = sourceItem.agentHarness.role;
+      }
+
+      try {
+        const hasOptionalSettings = Boolean(
+          (resolved.preserveMode && sourceItem?.modeId) ||
+          (resolved.preserveThinking && sourceItem?.thinkingOptionId),
+        );
+        let created: Awaited<ReturnType<typeof wsHandle.agents.create>> | null = null;
+        try {
+          created = await wsHandle.agents.create({
+            config: {
+              provider: providerSpec,
+              ...(resolved.preserveMode && sourceItem?.modeId ? { modeId: sourceItem.modeId } : {}),
+              ...(resolved.preserveThinking && sourceItem?.thinkingOptionId
+                ? { thinkingOptionId: sourceItem.thinkingOptionId }
+                : {}),
+            },
+            ...(sourceItem?.title ? { title: sourceItem.title } : {}),
+            ...(Object.keys(labels).length > 0 ? { labels } : {}),
+            ...(entry.prompt ? { prompt: entry.prompt } : {}),
+          });
+        } catch (initialErr) {
+          if (!hasOptionalSettings) {
+            throw initialErr;
+          }
+          const initialMsg = initialErr instanceof Error ? initialErr.message : String(initialErr);
+          warnings.push(
+            `Retried creating agent (${providerSpec}) without optional mode/thinking settings after error: ${initialMsg}`,
+          );
+          created = await wsHandle.agents.create({
+            config: { provider: providerSpec },
+            ...(sourceItem?.title ? { title: sourceItem.title } : {}),
+            ...(Object.keys(labels).length > 0 ? { labels } : {}),
+            ...(entry.prompt ? { prompt: entry.prompt } : {}),
+          });
+        }
+        const createdId = created?.id ?? null;
+        if (createdId) {
+          createdIds.push(createdId);
+          if (i === 0) {
+            primaryEffectiveProvider = providerSpec;
+          }
+          if (sourceItem) {
+            const appendWarn = await this.appendCarryoverTimelineCard({
+              agentHandle: created,
+              sourceHostId: collab.sourceHostId,
+              sourceHostLabel: collab.sourceHostLabel ?? collab.sourceHostId,
+              sourceWorkspaceId: collab.sourceWorkspaceId,
+              carryover: sourceItem,
+              effectiveProvider: resolved.provider,
+              effectiveModel: resolved.model,
+              fallbackReason: resolved.fallbackReason,
+              handoffNote: collab.handoffNote ?? null,
+              openAnnotationCount: params.openAnnotationCount,
+              completedAt: params.completedAt,
+            });
+            if (appendWarn) warnings.push(appendWarn);
+          }
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        warnings.push(`Failed to create target agent (${providerSpec}): ${errMsg}`);
+      }
+    }
+
+    return {
+      launchedAgentId: createdIds[0] ?? null,
+      launchedAgentIds: createdIds,
+      reusedAgentIds: [],
+      launchedAgentProvider: primaryEffectiveProvider,
+      launchAgentWarning: warnings.length > 0 ? warnings.join(" ") : null,
+    };
+  }
+
   private async finalizeImportedWorkspace(params: {
     input: TeamCollabHandoffCrossHostImportStartInput;
     identity: CrossHostIdentity;
@@ -2030,14 +2937,15 @@ export class CrossHostHandoffCoordinator {
       brief: briefs[0] ?? null,
       events,
       annotations,
+      agentCarryover: input.carryoverAgents !== false ? (collab.agentCarryover ?? null) : null,
       generatedAt: completedAt,
     });
 
+    const annCounts = this.usageLedger
+      .getAnnotationCountsByWorkspaceIds([targetWorkspaceId])
+      .get(targetWorkspaceId);
     const latestEvent = events[0] ?? null;
     if (latestEvent) {
-      const annCounts = this.usageLedger
-        .getAnnotationCountsByWorkspaceIds([targetWorkspaceId])
-        .get(targetWorkspaceId);
       this.triageMonitor.notifyHandoffEvent({
         workspaceId: targetWorkspaceId,
         workspaceTitle: input.manifest.sourceWorkspaceTitle ?? params.resolvedBranch,
@@ -2046,21 +2954,16 @@ export class CrossHostHandoffCoordinator {
       });
     }
 
-    let launchedAgentId: string | null = null;
-    if (input.launchAgentPrompt?.trim() && params.paseo?.workspaces?.ref) {
-      try {
-        const wsHandle = params.paseo.workspaces.ref(targetWorkspaceId);
-        if (typeof wsHandle?.agents?.create === "function") {
-          const ag = await wsHandle.agents.create({
-            config: { provider: "claude" },
-            prompt: input.launchAgentPrompt.trim(),
-          });
-          launchedAgentId = ag?.id ?? null;
-        }
-      } catch {
-        // Launching initial agent is optional best-effort
-      }
-    }
+    const agentLaunch = await this.reconstructTargetAgents({
+      input,
+      targetWorkspaceId,
+      targetWorkspacePath,
+      reusedWorkspace: params.reusedWorkspace,
+      openAnnotationCount:
+        annCounts?.openAnnotationCount ?? annotations.filter((a) => a.status === "open").length,
+      completedAt,
+      paseo: params.paseo,
+    });
 
     return {
       transferId: input.transferId,
@@ -2076,7 +2979,19 @@ export class CrossHostHandoffCoordinator {
       reusedWorkspace: params.reusedWorkspace,
       createdNewProject: params.createdNewProject,
       mirrorSynced: mirrorRes.synced,
-      launchedAgentId,
+      launchedAgentId: agentLaunch.launchedAgentId,
+      ...(agentLaunch.launchedAgentIds.length > 0
+        ? { launchedAgentIds: agentLaunch.launchedAgentIds }
+        : {}),
+      ...(agentLaunch.reusedAgentIds.length > 0
+        ? { reusedAgentIds: agentLaunch.reusedAgentIds }
+        : {}),
+      ...(agentLaunch.launchedAgentProvider
+        ? { launchedAgentProvider: agentLaunch.launchedAgentProvider }
+        : {}),
+      ...(agentLaunch.launchAgentWarning
+        ? { launchAgentWarning: agentLaunch.launchAgentWarning }
+        : {}),
       completedAt,
     };
   }
@@ -2118,6 +3033,7 @@ export class CrossHostHandoffCoordinator {
       transferId: job.transferId,
       exportId: job.exportId,
       manifest: job.manifest,
+      ...(job.agentCarryover ? { agentCarryover: job.agentCarryover } : {}),
       importResult: job.importResult,
       transferResult: job.transferResult,
       errorCode: job.errorCode,
@@ -2678,6 +3594,9 @@ export class CrossHostHandoffCoordinator {
             probeRes.chunkSizeBytes || CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
           ),
           interruptRunning: input.interruptRunning,
+          ...(input.carryoverAgents !== undefined
+            ? { carryoverAgents: input.carryoverAgents }
+            : {}),
         },
         paseo,
       );
@@ -2820,7 +3739,11 @@ export class CrossHostHandoffCoordinator {
           targetTeamId: normalizeTeamSlug(input.targetTeamId),
           events,
           annotations,
+          ...(input.carryoverAgents !== false && exportJob.agentCarryover
+            ? { agentCarryover: exportJob.agentCarryover }
+            : {}),
         },
+        ...(input.carryoverAgents !== undefined ? { carryoverAgents: input.carryoverAgents } : {}),
         launchAgentPrompt: input.launchAgentPrompt ?? null,
       };
 
@@ -2994,6 +3917,16 @@ export class CrossHostHandoffCoordinator {
         sourceCommitted: true,
         sourceArchived: commitRes.archived,
         migratedTo: commitRes.migratedTo,
+        ...(importResult.launchedAgentIds
+          ? { launchedAgentIds: importResult.launchedAgentIds }
+          : {}),
+        ...(importResult.reusedAgentIds ? { reusedAgentIds: importResult.reusedAgentIds } : {}),
+        ...(importResult.launchedAgentProvider
+          ? { launchedAgentProvider: importResult.launchedAgentProvider }
+          : {}),
+        ...(importResult.launchAgentWarning
+          ? { launchAgentWarning: importResult.launchAgentWarning }
+          : {}),
         completedAt: new Date(this.now()).toISOString(),
       };
 

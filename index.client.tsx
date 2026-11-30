@@ -4,6 +4,9 @@ import type {
   PluginText,
 } from "@getpaseo/plugin/client";
 import {
+  CrossHostAgentCarryoverTimelineDataSchema,
+  TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_KIND,
+  TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION,
   parseWorkspaceMigratedToMetadata,
   parseWorkspaceOwnerMetadata,
   SYSTEM_BOT_MEMBER_ID,
@@ -37,6 +40,7 @@ import {
   teamCollabUsageQueryRpc,
   teamCollabWorkspaceAssignRpc,
 } from "./shared/contracts.js";
+import { AgentCarryoverCard } from "./client/agent-carryover-card.js";
 import {
   HandoffFilePanelHost,
   HandoffWorkspacePanelHost,
@@ -378,6 +382,17 @@ export default function contribute(client: PluginClientContext) {
         title: messages.message("settings.title"),
         icon: "Users",
         Component: (props) => <TeamCollabSettingsScreen {...props} onOpenUsage={openUsageScreen} />,
+      }),
+    );
+  }
+
+  if (typeof client.addTimelineRenderer === "function") {
+    cleanups.push(
+      client.addTimelineRenderer({
+        kind: TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_KIND,
+        version: TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION,
+        schema: CrossHostAgentCarryoverTimelineDataSchema,
+        Component: (props) => <AgentCarryoverCard {...props} />,
       }),
     );
   }

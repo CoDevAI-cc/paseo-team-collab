@@ -3,6 +3,8 @@ import { assertPluginWireValue } from "../../../packages/protocol/src/binary-fra
 import {
   CROSS_HOST_CHUNK_FRAME_MAGIC,
   CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
+  CrossHostAgentCarryoverPayloadSchema,
+  CrossHostAgentCarryoverTimelineDataSchema,
   CrossHostBranchPlanSchema,
   CrossHostBranchResolutionSchema,
   CrossHostErrorCodeSchema,
@@ -440,5 +442,66 @@ describe("cross-host workspace metadata & lineage helpers", () => {
 
     const teamColumns = buildFlowBoardColumns([card], "team");
     expect(teamColumns.find((col) => col.id === "team:unclaimed")).toBeUndefined();
+  });
+
+  it("validates agentCarryover schemas and maintains wire compatibility when omitted", () => {
+    const carryover = CrossHostAgentCarryoverPayloadSchema.parse({
+      primaryAgentId: "ag_main",
+      agents: [
+        {
+          sourceAgentId: "ag_main",
+          provider: "codex",
+          model: "gpt-5.4",
+          thinkingOptionId: "high",
+          modeId: "auto",
+          title: "Backend Feature",
+          status: "idle",
+          lastActivityAt: "2026-11-30T05:00:00.000Z",
+          labels: { role: "backend" },
+          agentHarness: { role: "backend", phase: "execute", currentTier: "standard" },
+          recentTurns: [
+            {
+              timestamp: "2026-11-30T04:58:00.000Z",
+              promptPreview: "Implement endpoint",
+              resultSummary: "Added handler and tests",
+              changedFiles: ["src/api.ts"],
+              stopKind: "completed",
+              toolCallCount: 4,
+              prUrl: null,
+            },
+          ],
+          timelineTail: [{ role: "assistant", text: "Done implementing endpoint" }],
+        },
+      ],
+    });
+    expect(carryover.primaryAgentId).toBe("ag_main");
+    expect(carryover.agents[0]?.provider).toBe("codex");
+
+    const cardData = CrossHostAgentCarryoverTimelineDataSchema.parse({
+      kind: "team-collab-agent-carryover",
+      version: 1,
+      sourceHostId: "srv_a",
+      sourceHostLabel: "Mac Studio",
+      sourceWorkspaceId: "ws_1",
+      sourceAgentId: "ag_main",
+      sourceProvider: "codex",
+      sourceModel: "gpt-5.4",
+      effectiveProvider: "codex",
+      effectiveModel: "gpt-5.4",
+      agentHarnessRole: "backend",
+      handoffNote: "Continue review fixes",
+      openAnnotationCount: 2,
+      recentTurns: carryover.agents[0]!.recentTurns,
+      timelineTail: carryover.agents[0]!.timelineTail,
+      landedAt: "2026-11-30T05:01:00.000Z",
+    });
+    expect(cardData.kind).toBe("team-collab-agent-carryover");
+    expect(() => assertPluginWireValue(cardData, "cardData")).not.toThrow();
+
+    const legacyProbe = teamCollabHandoffCrossHostProbeRpc.output.parse({
+      ok: true,
+      supported: true,
+    });
+    expect(legacyProbe.workspaceAgents).toBeUndefined();
   });
 });

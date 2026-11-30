@@ -2884,6 +2884,56 @@ export class UsageLedger {
     return result;
   }
 
+  /**
+   * Lists the most recent turns (newest first) for each requested agent ID.
+   */
+  listRecentTurnsByAgentIds(
+    agentIds: readonly string[],
+    limitPerAgent = 5,
+  ): Map<string, LatestTurnSummaryRecord[]> {
+    const result = new Map<string, LatestTurnSummaryRecord[]>();
+    const safeLimit = Math.max(1, Math.min(20, Math.floor(limitPerAgent)));
+    const uniqueIds = Array.from(
+      new Set(agentIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
+    );
+    if (uniqueIds.length === 0) {
+      return result;
+    }
+    const chunkSize = 400;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `
+          SELECT
+            turn_id, timestamp, owner_id, owner_name,
+            workspace_id, branch, agent_id, provider, model,
+            duration_ms, input_tokens, cached_input_tokens, output_tokens, cost_usd,
+            outcome, prompt_preview,
+            result_summary, changed_files_json, tool_call_count, pr_url,
+            stop_kind, asks_user, nudge_kind, nudge_quote, quota_reset_at
+          FROM (
+            SELECT
+              *,
+              ROW_NUMBER() OVER (PARTITION BY agent_id ORDER BY id DESC) AS rn
+            FROM turn_events
+            WHERE agent_id IN (${placeholders})
+          ) ranked
+          WHERE rn <= ?
+          ORDER BY agent_id, id DESC
+        `,
+        )
+        .all(...chunk, safeLimit) as unknown as TurnEventRow[];
+      for (const row of rows) {
+        const list = result.get(row.agent_id) ?? [];
+        list.push(this.mapLatestTurnRow(row));
+        result.set(row.agent_id, list);
+      }
+    }
+    return result;
+  }
+
   getLatestTurnByWorkspaceIds(
     workspaceIds?: readonly string[],
   ): Map<string, LatestTurnSummaryRecord> {

@@ -2295,4 +2295,834 @@ describe("CrossHostHandoffCoordinator", () => {
     expect(job.transferResult?.targetWorkspaceId).toBe("ws_b_rec");
     ledger.close();
   });
+
+  it("carries over workspace agent configs/summaries without waking closed agents, handles provider fallback with warning, and avoids duplicate agents on reuse", async () => {
+    const tmpRoot = path.join(tempRoot, "carryover");
+    fs.mkdirSync(tmpRoot, { recursive: true });
+    const originDir = path.join(tmpRoot, "origin.git");
+    const srcRepo = path.join(tmpRoot, "src-repo");
+    const targetRepo = path.join(tmpRoot, "target-repo");
+
+    execFileSync("git", ["init", "--bare", "-b", "main", originDir]);
+    execFileSync("git", ["clone", originDir, srcRepo]);
+    fs.writeFileSync(path.join(srcRepo, "README.md"), "# Carryover\n", "utf8");
+    git(srcRepo, ["add", "README.md"]);
+    git(srcRepo, ["commit", "-m", "init"]);
+    git(srcRepo, ["push", "-u", "origin", "HEAD:main"]);
+    git(srcRepo, ["checkout", "-b", "feat/agent-carryover"]);
+    execFileSync("git", ["clone", originDir, targetRepo]);
+    git(targetRepo, ["checkout", "--detach", "HEAD"]);
+
+    const srcDataDir = path.join(tmpRoot, "src-data");
+    const tgtDataDir = path.join(tmpRoot, "tgt-data");
+    const policies: TeamCollabPolicies = { ...DEFAULT_TEAM_COLLAB_SETTINGS };
+    const srcLedger = new UsageLedger({ dataDir: srcDataDir });
+    const tgtLedger = new UsageLedger({ dataDir: tgtDataDir });
+    const srcSecrets = new SecretStore({ dataDir: srcDataDir });
+    const tgtSecrets = new SecretStore({ dataDir: tgtDataDir });
+    const srcGuard = new AttributionGuard({
+      secretStore: srcSecrets,
+      gitConfigurator: new GitConfigurator({ secretStore: srcSecrets }),
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+    });
+    const tgtGuard = new AttributionGuard({
+      secretStore: tgtSecrets,
+      gitConfigurator: new GitConfigurator({ secretStore: tgtSecrets }),
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+    });
+    const srcTriage = new TriageMonitor({
+      usageLedger: srcLedger,
+      cacheWarmth: new CacheWarmthInspector(),
+      getPolicies: () => policies,
+    });
+    const tgtTriage = new TriageMonitor({
+      usageLedger: tgtLedger,
+      cacheWarmth: new CacheWarmthInspector(),
+      getPolicies: () => policies,
+    });
+
+    srcLedger.recordTurnEnd({
+      agentId: "ag_closed_codex",
+      turnId: "t1",
+      finishedAt: "2026-11-30T04:50:00.000Z",
+      startedAtMs: Date.parse("2026-11-30T04:49:58.000Z"),
+      owner: {
+        id: "alice",
+        name: "Alice",
+        email: "alice@example.com",
+        kind: "member",
+        assignedAt: "2026-11-30T04:00:00.000Z",
+      },
+      workspaceId: "ws_src_agents",
+      branch: "feat/agent-carryover",
+      provider: "codex",
+      model: "gpt-5.4",
+      outcome: "completed",
+      promptPreview: "Fix auth with token sk-ant-secret1234567890",
+      resultSummary: "Updated auth middleware",
+      changedFiles: { files: ["src/auth.ts"], totalFiles: 1, editCount: 1, shellCount: 0 },
+      toolCallCount: 3,
+      prUrl: null,
+      stopKind: "completed",
+      asksUser: false,
+      nudgeKind: null,
+      nudgeQuote: null,
+      quotaResetAt: null,
+    });
+
+    const srcCoord = new CrossHostHandoffCoordinator({
+      secretStore: srcSecrets,
+      usageLedger: srcLedger,
+      attributionGuard: srcGuard,
+      triageMonitor: srcTriage,
+      getPolicies: () => policies,
+      getRosterMembers: () => [],
+      resolveHostIdentity: async () => ({
+        hostId: "host_src",
+        hostLabel: "Mac Studio",
+        connectedHostIds: [],
+      }),
+      jobPollIntervalMs: 5,
+    });
+    const tgtCoord = new CrossHostHandoffCoordinator({
+      secretStore: tgtSecrets,
+      usageLedger: tgtLedger,
+      attributionGuard: tgtGuard,
+      triageMonitor: tgtTriage,
+      getPolicies: () => policies,
+      getRosterMembers: () => [
+        { id: "alice", name: "Alice", email: "alice@example.com", teams: ["be"], enabled: true },
+      ],
+      resolveHostIdentity: async () => ({
+        hostId: "host_tgt",
+        hostLabel: "Linux NUC",
+        connectedHostIds: [],
+      }),
+      jobPollIntervalMs: 5,
+    });
+
+    const closedRefetchSpy = vi.fn(async () => ({ entries: [] }));
+    const liveRefetchSpy = vi.fn(async () => ({
+      entries: [
+        {
+          timestamp: "2026-11-30T04:55:00.000Z",
+          item: { type: "assistant_message", text: "Reviewed edge cases" },
+        },
+      ],
+    }));
+
+    const srcPaseo = {
+      workspaces: {
+        list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+        ref: () => ({
+          id: "ws_src_agents",
+          current: () => ({
+            id: "ws_src_agents",
+            projectKind: "git",
+            workspaceKind: "worktree",
+            workspaceDirectory: srcRepo,
+            projectRootPath: srcRepo,
+            metadata: { [TEAM_COLLAB_LINEAGE_ID_META_KEY]: "lin_agent_carry_1" },
+          }),
+          refresh: async () => ({
+            id: "ws_src_agents",
+            projectKind: "git",
+            workspaceKind: "worktree",
+            workspaceDirectory: srcRepo,
+            projectRootPath: srcRepo,
+            metadata: { [TEAM_COLLAB_LINEAGE_ID_META_KEY]: "lin_agent_carry_1" },
+          }),
+        }),
+      },
+      agents: {
+        list: async () => ({
+          entries: [
+            {
+              agent: {
+                id: "ag_closed_codex",
+                workspaceId: "ws_src_agents",
+                provider: "codex",
+                model: "gpt-5.4",
+                thinkingOptionId: "high",
+                currentModeId: "auto",
+                title: "Codex Backend",
+                status: "closed",
+                lastActivityAt: "2026-11-30T05:00:00.000Z",
+                labels: {
+                  role: "backend",
+                  "paseo.open-agent-tab.client_1": "1",
+                },
+                metadata: {
+                  agentHarness: { role: "backend", phase: "execute", currentTier: "standard" },
+                },
+              },
+            },
+            {
+              agent: {
+                id: "ag_idle_claude",
+                workspaceId: "ws_src_agents",
+                provider: "claude",
+                model: "claude-sonnet-4",
+                title: "Claude Reviewer",
+                status: "idle",
+                lastActivityAt: "2026-11-30T04:40:00.000Z",
+                labels: {},
+                metadata: {},
+              },
+            },
+          ],
+        }),
+        ref: (agentId: string) => ({
+          timeline: {
+            refetch: agentId === "ag_closed_codex" ? closedRefetchSpy : liveRefetchSpy,
+          },
+        }),
+      },
+    } as unknown as Parameters<CrossHostHandoffCoordinator["probe"]>[1];
+
+    const probeOut = await srcCoord.probe({ workspaceId: "ws_src_agents" }, srcPaseo);
+    expect(probeOut.ok).toBe(true);
+    expect(probeOut.workspaceAgents?.map((a) => a.sourceAgentId)).toEqual([
+      "ag_closed_codex",
+      "ag_idle_claude",
+    ]);
+    expect(probeOut.workspaceAgents?.[0]?.labels).toEqual({ role: "backend" });
+
+    const expStart = await srcCoord.startExport(
+      {
+        workspaceId: "ws_src_agents",
+        transferId: "xfr_ag_1",
+        chunkSizeBytes: CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
+        interruptRunning: false,
+      },
+      srcPaseo,
+    );
+    expect(expStart.ok).toBe(true);
+    let expJob = await srcCoord.getJobStatus({ jobId: expStart.jobId! });
+    for (let i = 0; i < 60 && (expJob.status === "queued" || expJob.status === "running"); i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+      expJob = await srcCoord.getJobStatus({ jobId: expStart.jobId! });
+    }
+    expect(expJob.message).toBeNull();
+    expect(expJob.status).toBe("succeeded");
+    expect(closedRefetchSpy).not.toHaveBeenCalled();
+    expect(liveRefetchSpy).toHaveBeenCalledTimes(1);
+    expect(expJob.agentCarryover?.primaryAgentId).toBe("ag_closed_codex");
+    expect(expJob.agentCarryover?.agents[0]?.recentTurns[0]?.promptPreview).not.toContain(
+      "sk-ant-secret1234567890",
+    );
+    expect(expJob.agentCarryover?.agents[1]?.timelineTail).toEqual([
+      { role: "assistant", text: "Reviewed edge cases", timestamp: "2026-11-30T04:55:00.000Z" },
+    ]);
+
+    const createdAgentCalls: Array<Record<string, unknown>> = [];
+    const appendedCards: Array<{ agentId: string; card: Record<string, unknown> }> = [];
+    const sentPrompts: Array<{ agentId: string; text: string }> = [];
+    let targetWtDir = "";
+
+    const makeTargetPaseo = (options: {
+      codexReady: boolean;
+      loadingInitially?: boolean;
+      existingAgentsOnWs?: Array<Record<string, unknown>>;
+      existingWorkspaces?: Array<Record<string, unknown>>;
+      sendError?: Error;
+    }) => {
+      const existingWsMeta: Record<string, unknown> = {};
+      let snapshotCalls = 0;
+      const buildSnapshot = (readyOverride?: boolean) => ({
+        entries: [
+          {
+            provider: "codex",
+            status:
+              options.loadingInitially && !readyOverride
+                ? "loading"
+                : options.codexReady
+                  ? "ready"
+                  : "unavailable",
+            enabled: true,
+            models: options.codexReady ? [{ id: "gpt-5.4", isDefault: true }] : [],
+          },
+          {
+            provider: "claude",
+            status: options.loadingInitially && !readyOverride ? "loading" : "ready",
+            enabled: true,
+            models: [{ id: "claude-sonnet-4", isDefault: true }],
+          },
+        ],
+      });
+
+      return {
+        projects: {
+          list: async () => ({
+            projects: [
+              {
+                projectId: "proj_tgt",
+                projectDisplayName: "target-repo",
+                projectRootPath: targetRepo,
+                projectKind: "git",
+              },
+            ],
+          }),
+        },
+        providers: {
+          snapshot: async () => {
+            snapshotCalls += 1;
+            return buildSnapshot(snapshotCalls > 1);
+          },
+          waitForReady: async () => buildSnapshot(true),
+        },
+        workspaces: {
+          list: async () => ({
+            entries: options.existingWorkspaces ?? [],
+            pageInfo: { hasMore: false, nextCursor: null },
+          }),
+          create: async (createOpts: { source: { refName: string } }) => {
+            targetWtDir = path.join(tmpRoot, `wt-${createOpts.source.refName.replace(/\//g, "-")}`);
+            git(targetRepo, ["worktree", "add", targetWtDir, createOpts.source.refName]);
+            return {
+              id: "ws_tgt_created",
+              projectId: "proj_tgt",
+              directory: targetWtDir,
+              current: () => ({ id: "ws_tgt_created", workspaceDirectory: targetWtDir }),
+              refresh: async () => ({ id: "ws_tgt_created", workspaceDirectory: targetWtDir }),
+            };
+          },
+          ref: (wsId: string) => {
+            const matchedWs = options.existingWorkspaces?.find((w) => w.id === wsId);
+            const wsDir =
+              typeof matchedWs?.workspaceDirectory === "string"
+                ? matchedWs.workspaceDirectory
+                : targetWtDir;
+            const wsMetaObj =
+              matchedWs?.metadata && typeof matchedWs.metadata === "object"
+                ? (matchedWs.metadata as Record<string, unknown>)
+                : existingWsMeta;
+            return {
+              id: wsId,
+              current: () => ({
+                id: wsId,
+                workspaceDirectory: wsDir,
+                projectRootPath: targetRepo,
+                branch: matchedWs?.branch ?? null,
+                metadata: wsMetaObj,
+              }),
+              refresh: async () => ({
+                id: wsId,
+                workspaceDirectory: wsDir,
+                projectRootPath: targetRepo,
+                branch: matchedWs?.branch ?? null,
+                metadata: wsMetaObj,
+              }),
+              setMetadata: async (patch: Record<string, unknown>) => {
+                Object.assign(wsMetaObj, patch);
+              },
+              setLabel: async () => ({ labels: [] }),
+              agents: {
+                create: async (opts: Record<string, unknown>) => {
+                  createdAgentCalls.push(opts);
+                  const id = `ag_tgt_${createdAgentCalls.length}`;
+                  return {
+                    id,
+                    timeline: {
+                      append: async (card: Record<string, unknown>) => {
+                        appendedCards.push({ agentId: id, card });
+                        return { seq: 1, epoch: "e1" };
+                      },
+                    },
+                  };
+                },
+              },
+            };
+          },
+        },
+        agents: {
+          list: async () => ({
+            entries: options.existingAgentsOnWs ?? [],
+            pageInfo: { hasMore: false, nextCursor: null },
+          }),
+          ref: (id: string) => ({
+            send: async (text: string) => {
+              if (options.sendError) {
+                throw options.sendError;
+              }
+              sentPrompts.push({ agentId: id, text });
+            },
+            timeline: {
+              append: async (card: Record<string, unknown>) => {
+                appendedCards.push({ agentId: id, card });
+                return { seq: 1, epoch: "e1" };
+              },
+            },
+          }),
+        },
+        terminals: { list: async () => ({ entries: [] }) },
+      } as unknown as Parameters<CrossHostHandoffCoordinator["startImport"]>[1];
+    };
+
+    // Stage chunks onto target if not fastPath
+    for (let idx = 0; idx < expJob.manifest!.totalChunks; idx += 1) {
+      const pulled = await srcCoord.pullArchiveChunk({
+        exportId: expJob.manifest!.exportId,
+        chunkIndex: idx,
+        encoding: "base64",
+      });
+      expect(pulled.ok).toBe(true);
+      const staged = await tgtCoord.stageArchiveChunk({
+        transferId: "xfr_ag_1",
+        chunkIndex: idx,
+        totalChunks: expJob.manifest!.totalChunks,
+        chunkSha256: pulled.chunkSha256!,
+        chunkBase64: pulled.chunkBase64!,
+        expectedArchiveSha256: expJob.manifest!.archiveSha256 ?? undefined,
+        expectedArchiveSizeBytes: expJob.manifest!.archiveSizeBytes,
+      });
+      expect(staged.ok).toBe(true);
+    }
+
+    // Case 1: Target lacks codex and starts in loading state -> waits for ready, falls back to claude/claude-sonnet-4,
+    // clears incompatible thinkingOptionId, passes card item.id, and redacts handoffNote
+    const tgtPaseoFallback = makeTargetPaseo({ codexReady: false, loadingInitially: true });
+    const impStart1 = await tgtCoord.startImport(
+      {
+        transferId: "xfr_ag_1",
+        manifest: expJob.manifest!,
+        targetMode: "existing_project",
+        targetProjectId: "proj_tgt",
+        targetBranch: "feat/agent-carryover",
+        collaboration: {
+          lineageId: expJob.manifest!.lineageId,
+          sourceHostId: "host_src",
+          sourceHostLabel: "Mac Studio",
+          sourceWorkspaceId: "ws_src_agents",
+          targetKind: "member",
+          targetMemberId: "alice",
+          handoffNote: "Please continue auth middleware with key sk-ant-note1234567890",
+          checklist: [],
+          events: [],
+          annotations: [],
+          agentCarryover: expJob.agentCarryover,
+        },
+        carryoverAgents: true,
+        launchAgentPrompt: null,
+      },
+      tgtPaseoFallback,
+    );
+    expect(impStart1.ok).toBe(true);
+    let impJob1 = await tgtCoord.getJobStatus({ jobId: impStart1.jobId! });
+    for (
+      let i = 0;
+      i < 60 && (impJob1.status === "queued" || impJob1.status === "running");
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+      impJob1 = await tgtCoord.getJobStatus({ jobId: impStart1.jobId! });
+    }
+    expect(impJob1.message).toBeNull();
+    expect(impJob1.status).toBe("succeeded");
+    expect(createdAgentCalls).toHaveLength(2);
+    expect(createdAgentCalls[0]?.config).toEqual({ provider: "claude/claude-sonnet-4" });
+    expect(createdAgentCalls[0]?.prompt).toBeUndefined();
+    expect(createdAgentCalls[0]?.labels).toEqual({ role: "backend" });
+    expect(createdAgentCalls[1]?.config).toEqual({ provider: "claude/claude-sonnet-4" });
+    expect(impJob1.importResult?.launchedAgentIds).toEqual(["ag_tgt_1", "ag_tgt_2"]);
+    expect(impJob1.importResult?.launchedAgentProvider).toBe("claude/claude-sonnet-4");
+    expect(impJob1.importResult?.launchAgentWarning).toContain("unavailable on target host");
+    expect(appendedCards).toHaveLength(2);
+    expect(typeof appendedCards[0]?.card.id).toBe("string");
+    expect((appendedCards[0]?.card.data as Record<string, unknown>)?.handoffNote).not.toContain(
+      "sk-ant-note1234567890",
+    );
+    const mirrorMd = fs.readFileSync(path.join(targetWtDir, ".paseo", "HANDOFF.md"), "utf8");
+    expect(mirrorMd).toContain("## Agent Carryover Context");
+    expect(mirrorMd).toContain("Codex Backend");
+    expect(mirrorMd).toContain("Updated auth middleware");
+
+    // Case 2: Reused workspace (A -> B -> A) with existing idle top-level agent + autoLaunchPrompt
+    // MUST reuse existing agent and deliver prompt via send() without creating duplicate agents
+    createdAgentCalls.length = 0;
+    appendedCards.length = 0;
+    const reuseWtDir = path.join(tmpRoot, "wt-reuse-agents");
+    git(targetRepo, ["branch", "-f", "feat/reuse-agents", "main"]);
+    git(targetRepo, ["worktree", "add", reuseWtDir, "feat/reuse-agents"]);
+
+    const reusePaseo = makeTargetPaseo({
+      codexReady: true,
+      existingWorkspaces: [
+        {
+          id: "ws_reuse_1",
+          workspaceDirectory: reuseWtDir,
+          projectRootPath: targetRepo,
+          branch: "feat/reuse-agents",
+          metadata: {
+            [TEAM_COLLAB_LINEAGE_ID_META_KEY]: expJob.manifest!.lineageId,
+            [TEAM_COLLAB_MIGRATED_TO_META_KEY]: {
+              targetHostId: "host_src",
+              targetHostLabel: "Mac Studio",
+              targetWorkspaceId: "ws_src_agents",
+              targetBranch: "feat/reuse-agents",
+              targetCommitSha: git(srcRepo, ["rev-parse", "HEAD"]),
+              lineageId: expJob.manifest!.lineageId,
+              transferId: "xfr_prev",
+              migratedAt: "2026-11-30T04:00:00.000Z",
+            },
+          },
+        },
+      ],
+      existingAgentsOnWs: [
+        {
+          agent: {
+            id: "ag_reuse_child",
+            workspaceId: "ws_reuse_1",
+            parentAgentId: "ag_reuse_main",
+            provider: "claude",
+            model: "claude-sonnet-4",
+            status: "idle",
+            lastActivityAt: "2026-11-30T05:10:00.000Z",
+          },
+        },
+        {
+          agent: {
+            id: "ag_reuse_main",
+            workspaceId: "ws_reuse_1",
+            provider: "codex",
+            model: "gpt-5.4",
+            status: "idle",
+            lastActivityAt: "2026-11-30T05:00:00.000Z",
+          },
+        },
+      ],
+    });
+
+    const expStart2 = await srcCoord.startExport(
+      {
+        workspaceId: "ws_src_agents",
+        transferId: "xfr_ag_2",
+        chunkSizeBytes: CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
+        interruptRunning: false,
+      },
+      srcPaseo,
+    );
+    let expJob2 = await srcCoord.getJobStatus({ jobId: expStart2.jobId! });
+    for (
+      let i = 0;
+      i < 60 && (expJob2.status === "queued" || expJob2.status === "running");
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+      expJob2 = await srcCoord.getJobStatus({ jobId: expStart2.jobId! });
+    }
+    for (let idx = 0; idx < expJob2.manifest!.totalChunks; idx += 1) {
+      const pulled = await srcCoord.pullArchiveChunk({
+        exportId: expJob2.manifest!.exportId,
+        chunkIndex: idx,
+        encoding: "base64",
+      });
+      await tgtCoord.stageArchiveChunk({
+        transferId: "xfr_ag_2",
+        chunkIndex: idx,
+        totalChunks: expJob2.manifest!.totalChunks,
+        chunkSha256: pulled.chunkSha256!,
+        chunkBase64: pulled.chunkBase64!,
+        expectedArchiveSha256: expJob2.manifest!.archiveSha256 ?? undefined,
+        expectedArchiveSizeBytes: expJob2.manifest!.archiveSizeBytes,
+      });
+    }
+
+    const impStart2 = await tgtCoord.startImport(
+      {
+        transferId: "xfr_ag_2",
+        manifest: expJob2.manifest!,
+        targetMode: "existing_project",
+        targetProjectId: "proj_tgt",
+        targetBranch: "feat/reuse-agents",
+        collaboration: {
+          lineageId: expJob2.manifest!.lineageId,
+          sourceHostId: "host_src",
+          sourceHostLabel: "Mac Studio",
+          sourceWorkspaceId: "ws_src_agents",
+          targetKind: "member",
+          targetMemberId: "alice",
+          handoffNote: "Continue after return",
+          checklist: [],
+          events: [],
+          annotations: [],
+          agentCarryover: expJob2.agentCarryover,
+        },
+        carryoverAgents: true,
+        launchAgentPrompt: "Please inspect .paseo/HANDOFF.md and continue.",
+      },
+      reusePaseo,
+    );
+    let impJob2 = await tgtCoord.getJobStatus({ jobId: impStart2.jobId! });
+    for (
+      let i = 0;
+      i < 60 && (impJob2.status === "queued" || impJob2.status === "running");
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+      impJob2 = await tgtCoord.getJobStatus({ jobId: impStart2.jobId! });
+    }
+    expect(impJob2.message).toBeNull();
+    expect(impJob2.status).toBe("succeeded");
+    expect(impJob2.importResult?.reusedWorkspace).toBe(true);
+    expect(createdAgentCalls).toHaveLength(0);
+    expect(impJob2.importResult?.reusedAgentIds).toEqual(["ag_reuse_main"]);
+    expect(impJob2.importResult?.launchedAgentIds ?? []).toEqual([]);
+    expect(sentPrompts).toHaveLength(1);
+    expect(sentPrompts[0]?.agentId).toBe("ag_reuse_main");
+    expect(sentPrompts[0]?.text).toContain("Please inspect .paseo/HANDOFF.md");
+    expect(appendedCards).toHaveLength(1);
+    expect(appendedCards[0]?.agentId).toBe("ag_reuse_main");
+
+    // Case 3: carryoverAgents: false skips both source agent carryover export and target rendering/reconstruction
+    const closedRefetchCallsBefore = closedRefetchSpy.mock.calls.length;
+    const liveRefetchCallsBefore = liveRefetchSpy.mock.calls.length;
+    const expStartOff = await srcCoord.startExport(
+      {
+        workspaceId: "ws_src_agents",
+        transferId: "xfr_ag_off",
+        chunkSizeBytes: CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
+        interruptRunning: false,
+        carryoverAgents: false,
+      },
+      srcPaseo,
+    );
+    let expJobOff = await srcCoord.getJobStatus({ jobId: expStartOff.jobId! });
+    for (
+      let i = 0;
+      i < 60 && (expJobOff.status === "queued" || expJobOff.status === "running");
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+      expJobOff = await srcCoord.getJobStatus({ jobId: expStartOff.jobId! });
+    }
+    expect(expJobOff.status).toBe("succeeded");
+    expect(expJobOff.agentCarryover).toBeUndefined();
+    expect(closedRefetchSpy.mock.calls.length).toBe(closedRefetchCallsBefore);
+    expect(liveRefetchSpy.mock.calls.length).toBe(liveRefetchCallsBefore);
+
+    for (let idx = 0; idx < expJobOff.manifest!.totalChunks; idx += 1) {
+      const pulled = await srcCoord.pullArchiveChunk({
+        exportId: expJobOff.manifest!.exportId,
+        chunkIndex: idx,
+        encoding: "base64",
+      });
+      await tgtCoord.stageArchiveChunk({
+        transferId: "xfr_ag_off",
+        chunkIndex: idx,
+        totalChunks: expJobOff.manifest!.totalChunks,
+        chunkSha256: pulled.chunkSha256!,
+        chunkBase64: pulled.chunkBase64!,
+        expectedArchiveSha256: expJobOff.manifest!.archiveSha256 ?? undefined,
+        expectedArchiveSizeBytes: expJobOff.manifest!.archiveSizeBytes,
+      });
+    }
+
+    createdAgentCalls.length = 0;
+    appendedCards.length = 0;
+    sentPrompts.length = 0;
+    const noCarryoverPaseo = makeTargetPaseo({ codexReady: true });
+    const impStartOff = await tgtCoord.startImport(
+      {
+        transferId: "xfr_ag_off",
+        manifest: expJobOff.manifest!,
+        targetMode: "existing_project",
+        targetProjectId: "proj_tgt",
+        targetBranch: "feat/no-carryover-agents",
+        collaboration: {
+          lineageId: "lin_no_carryover",
+          sourceHostId: "host_src",
+          sourceHostLabel: "Mac Studio",
+          sourceWorkspaceId: "ws_src_agents",
+          targetKind: "member",
+          targetMemberId: "alice",
+          handoffNote: "No agent carryover check",
+          checklist: [],
+          events: [],
+          annotations: [],
+          agentCarryover: expJob.agentCarryover,
+        },
+        carryoverAgents: false,
+        launchAgentPrompt: null,
+      },
+      noCarryoverPaseo,
+    );
+    let impJobOff = await tgtCoord.getJobStatus({ jobId: impStartOff.jobId! });
+    for (
+      let i = 0;
+      i < 60 && (impJobOff.status === "queued" || impJobOff.status === "running");
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+      impJobOff = await tgtCoord.getJobStatus({ jobId: impStartOff.jobId! });
+    }
+    expect(impJobOff.status).toBe("succeeded");
+    expect(createdAgentCalls).toHaveLength(0);
+    expect(impJobOff.importResult?.launchedAgentIds ?? []).toEqual([]);
+    expect(impJobOff.importResult?.reusedAgentIds ?? []).toEqual([]);
+    const offHandoffMd = fs.readFileSync(path.join(targetWtDir, ".paseo", "HANDOFF.md"), "utf8");
+    expect(offHandoffMd).not.toContain("## Agent Carryover Context");
+
+    // Case 4: reusedWorkspace with only a closed existing agent:
+    // 4a) !hasAutoPrompt must skip timeline.append (keeps closed agent unloaded) and warn
+    // 4b) hasAutoPrompt sends first, and if send() fails, falls back to creating a fresh agent
+    const reuseClosedWtDir = path.join(tmpRoot, "wt-reuse-closed");
+    git(targetRepo, ["branch", "-f", "feat/reuse-closed", "main"]);
+    git(targetRepo, ["worktree", "add", reuseClosedWtDir, "feat/reuse-closed"]);
+
+    const stageChunksFor = async (transferId: string) => {
+      for (let idx = 0; idx < expJob2.manifest!.totalChunks; idx += 1) {
+        const pulled = await srcCoord.pullArchiveChunk({
+          exportId: expJob2.manifest!.exportId,
+          chunkIndex: idx,
+          encoding: "base64",
+        });
+        await tgtCoord.stageArchiveChunk({
+          transferId,
+          chunkIndex: idx,
+          totalChunks: expJob2.manifest!.totalChunks,
+          chunkSha256: pulled.chunkSha256!,
+          chunkBase64: pulled.chunkBase64!,
+          expectedArchiveSha256: expJob2.manifest!.archiveSha256 ?? undefined,
+          expectedArchiveSizeBytes: expJob2.manifest!.archiveSizeBytes,
+        });
+      }
+    };
+
+    const makeReuseClosedPaseo = (sendError?: Error) =>
+      makeTargetPaseo({
+        codexReady: true,
+        sendError,
+        existingWorkspaces: [
+          {
+            id: "ws_reuse_closed",
+            workspaceDirectory: reuseClosedWtDir,
+            projectRootPath: targetRepo,
+            branch: "feat/reuse-closed",
+            metadata: {
+              [TEAM_COLLAB_LINEAGE_ID_META_KEY]: expJob2.manifest!.lineageId,
+              [TEAM_COLLAB_MIGRATED_TO_META_KEY]: {
+                targetHostId: "host_src",
+                targetHostLabel: "Mac Studio",
+                targetWorkspaceId: "ws_src_agents",
+                targetBranch: "feat/reuse-closed",
+                targetCommitSha: git(srcRepo, ["rev-parse", "HEAD"]),
+                lineageId: expJob2.manifest!.lineageId,
+                transferId: "xfr_prev_closed",
+                migratedAt: "2026-11-30T04:00:00.000Z",
+              },
+            },
+          },
+        ],
+        existingAgentsOnWs: [
+          {
+            agent: {
+              id: "ag_reuse_closed",
+              workspaceId: "ws_reuse_closed",
+              provider: "codex",
+              model: "gpt-5.4",
+              status: "closed",
+              lastActivityAt: "2026-11-30T05:00:00.000Z",
+            },
+          },
+        ],
+      });
+
+    await stageChunksFor("xfr_ag_4a");
+    createdAgentCalls.length = 0;
+    appendedCards.length = 0;
+    sentPrompts.length = 0;
+    const impStart4a = await tgtCoord.startImport(
+      {
+        transferId: "xfr_ag_4a",
+        manifest: expJob2.manifest!,
+        targetMode: "existing_project",
+        targetProjectId: "proj_tgt",
+        targetBranch: "feat/reuse-closed",
+        collaboration: {
+          lineageId: expJob2.manifest!.lineageId,
+          sourceHostId: "host_src",
+          sourceHostLabel: "Mac Studio",
+          sourceWorkspaceId: "ws_src_agents",
+          targetKind: "member",
+          targetMemberId: "alice",
+          handoffNote: "Closed reuse without prompt",
+          checklist: [],
+          events: [],
+          annotations: [],
+          agentCarryover: expJob2.agentCarryover,
+        },
+        carryoverAgents: true,
+        launchAgentPrompt: null,
+      },
+      makeReuseClosedPaseo(),
+    );
+    let impJob4a = await tgtCoord.getJobStatus({ jobId: impStart4a.jobId! });
+    for (
+      let i = 0;
+      i < 60 && (impJob4a.status === "queued" || impJob4a.status === "running");
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+      impJob4a = await tgtCoord.getJobStatus({ jobId: impStart4a.jobId! });
+    }
+    expect(impJob4a.status).toBe("succeeded");
+    expect(impJob4a.importResult?.reusedWorkspace).toBe(true);
+    expect(createdAgentCalls).toHaveLength(0);
+    expect(appendedCards).toHaveLength(0);
+    expect(impJob4a.importResult?.reusedAgentIds).toEqual(["ag_reuse_closed"]);
+    expect(impJob4a.importResult?.launchAgentWarning).toContain("closed");
+    expect(impJob4a.importResult?.launchAgentWarning).toContain(".paseo/HANDOFF.md");
+
+    await stageChunksFor("xfr_ag_4b");
+    createdAgentCalls.length = 0;
+    appendedCards.length = 0;
+    sentPrompts.length = 0;
+    const impStart4b = await tgtCoord.startImport(
+      {
+        transferId: "xfr_ag_4b",
+        manifest: expJob2.manifest!,
+        targetMode: "existing_project",
+        targetProjectId: "proj_tgt",
+        targetBranch: "feat/reuse-closed",
+        collaboration: {
+          lineageId: expJob2.manifest!.lineageId,
+          sourceHostId: "host_src",
+          sourceHostLabel: "Mac Studio",
+          sourceWorkspaceId: "ws_src_agents",
+          targetKind: "member",
+          targetMemberId: "alice",
+          handoffNote: "Closed reuse send failure fallback",
+          checklist: [],
+          events: [],
+          annotations: [],
+          agentCarryover: expJob2.agentCarryover,
+        },
+        carryoverAgents: true,
+        launchAgentPrompt: "Resume work on target.",
+      },
+      makeReuseClosedPaseo(new Error("session wake failed")),
+    );
+    let impJob4b = await tgtCoord.getJobStatus({ jobId: impStart4b.jobId! });
+    for (
+      let i = 0;
+      i < 60 && (impJob4b.status === "queued" || impJob4b.status === "running");
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+      impJob4b = await tgtCoord.getJobStatus({ jobId: impStart4b.jobId! });
+    }
+    expect(impJob4b.status).toBe("succeeded");
+    expect(sentPrompts).toHaveLength(0);
+    expect(createdAgentCalls).toHaveLength(2);
+    expect(impJob4b.importResult?.launchedAgentIds).toHaveLength(2);
+    expect(impJob4b.importResult?.reusedAgentIds ?? []).toEqual([]);
+    expect(appendedCards).toHaveLength(2);
+    expect(impJob4b.importResult?.launchAgentWarning).toContain("session wake failed");
+
+    srcLedger.close();
+    tgtLedger.close();
+  });
 });

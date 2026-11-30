@@ -5,6 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import {
   formatTeamWorkspaceLabel,
+  type CrossHostAgentCarryoverPayload,
   type HandoffAnnotation,
   type HandoffEvent,
   type PendingTeamMetadata,
@@ -28,6 +29,7 @@ export interface RenderHandoffMarkdownInput {
   brief?: WorkspaceHandoffBrief | null;
   events: readonly HandoffEvent[];
   annotations: readonly HandoffAnnotation[];
+  agentCarryover?: CrossHostAgentCarryoverPayload | null;
   generatedAt?: string;
 }
 
@@ -221,7 +223,50 @@ export function renderHandoffMarkdown(input: RenderHandoffMarkdownInput): string
   }
   lines.push("");
 
-  // Section 4: Recent Handoff History (max 5 hops)
+  // Section 4: Agent Carryover Context (cross-host)
+  if (input.agentCarryover && input.agentCarryover.agents.length > 0) {
+    lines.push("## Agent Carryover Context");
+    lines.push("");
+    for (const ag of input.agentCarryover.agents) {
+      const isPrimary = input.agentCarryover.primaryAgentId === ag.sourceAgentId;
+      const modelLabel = ag.model ? `${ag.provider}/${ag.model}` : ag.provider;
+      const titleLabel = ag.title?.trim() ? `**${ag.title.trim()}** ` : "";
+      const primaryTag = isPrimary ? " [primary]" : "";
+      const harnessParts = [
+        ag.agentHarness?.role ? `role=${ag.agentHarness.role}` : null,
+        ag.agentHarness?.phase ? `phase=${ag.agentHarness.phase}` : null,
+        ag.agentHarness?.currentTier ? `tier=${ag.agentHarness.currentTier}` : null,
+      ].filter((p): p is string => Boolean(p));
+      const harnessTag = harnessParts.length > 0 ? ` · ${harnessParts.join(", ")}` : "";
+      lines.push(
+        `### ${titleLabel}(\`${modelLabel}\`${primaryTag}${harnessTag}) — \`${ag.sourceAgentId}\``,
+      );
+      lines.push("");
+      if (ag.recentTurns.length > 0) {
+        for (const turn of ag.recentTurns.slice(0, 3)) {
+          const promptPart = singleLinePreview(turn.promptPreview, 120);
+          const resultPart = singleLinePreview(turn.resultSummary, 160);
+          const stopPart = turn.stopKind ? ` [${turn.stopKind}]` : "";
+          const filesPart =
+            turn.changedFiles.length > 0
+              ? ` (files: ${turn.changedFiles.slice(0, 5).join(", ")}${turn.changedFiles.length > 5 ? ", …" : ""})`
+              : "";
+          lines.push(
+            `- Turn${stopPart}: ${promptPart ? `Q: ${promptPart}` : ""}${promptPart && resultPart ? " → " : ""}${resultPart ? `A: ${resultPart}` : ""}${filesPart}`,
+          );
+        }
+      } else if (ag.timelineTail.length > 0) {
+        for (const item of ag.timelineTail.slice(-4)) {
+          lines.push(`- [${item.role}] ${singleLinePreview(item.text, 160)}`);
+        }
+      } else {
+        lines.push("_No recorded turns or timeline context._");
+      }
+      lines.push("");
+    }
+  }
+
+  // Section 5: Recent Handoff History (max 5 hops)
   lines.push("## Recent Handoff History");
   lines.push("");
   const recentHops = sortedEvents.slice(0, MAX_RECENT_HOPS);

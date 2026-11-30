@@ -1715,6 +1715,83 @@ export const CrossHostArchiveManifestSchema = z.object({
 });
 export type CrossHostArchiveManifest = z.infer<typeof CrossHostArchiveManifestSchema>;
 
+export const CrossHostAgentTurnSummarySchema = z.object({
+  timestamp: z.string(),
+  promptPreview: z.string().nullable().default(null),
+  resultSummary: z.string().nullable().default(null),
+  changedFiles: z.array(z.string()).default([]),
+  stopKind: z.string().nullable().default(null),
+  toolCallCount: z.number().int().nonnegative().default(0),
+  prUrl: z.string().nullable().default(null),
+});
+export type CrossHostAgentTurnSummary = z.infer<typeof CrossHostAgentTurnSummarySchema>;
+
+export const CrossHostAgentTimelineTailItemSchema = z.object({
+  role: z.enum(["user", "assistant", "system"]),
+  text: z.string(),
+  timestamp: z.string().nullable().optional(),
+});
+export type CrossHostAgentTimelineTailItem = z.infer<typeof CrossHostAgentTimelineTailItemSchema>;
+
+export const CrossHostAgentHarnessStateSchema = z.object({
+  role: z.string().nullable().default(null),
+  phase: z.string().nullable().default(null),
+  currentTier: z.string().nullable().default(null),
+});
+export type CrossHostAgentHarnessState = z.infer<typeof CrossHostAgentHarnessStateSchema>;
+
+export const CrossHostAgentCarryoverItemSchema = z.object({
+  sourceAgentId: z.string().min(1),
+  provider: z.string().min(1),
+  model: z.string().nullable().default(null),
+  thinkingOptionId: z.string().nullable().default(null),
+  modeId: z.string().nullable().default(null),
+  title: z.string().nullable().default(null),
+  status: z.string().nullable().default(null),
+  lastActivityAt: z.string().nullable().default(null),
+  parentAgentId: z.string().nullable().default(null),
+  labels: z.record(z.string(), z.string()).default({}),
+  agentHarness: CrossHostAgentHarnessStateSchema.nullable().default(null),
+  recentTurns: z.array(CrossHostAgentTurnSummarySchema).default([]),
+  timelineTail: z.array(CrossHostAgentTimelineTailItemSchema).default([]),
+});
+export type CrossHostAgentCarryoverItem = z.infer<typeof CrossHostAgentCarryoverItemSchema>;
+
+export const CrossHostAgentCarryoverPayloadSchema = z.object({
+  primaryAgentId: z.string().nullable().default(null),
+  agents: z.array(CrossHostAgentCarryoverItemSchema).default([]),
+});
+export type CrossHostAgentCarryoverPayload = z.infer<typeof CrossHostAgentCarryoverPayloadSchema>;
+
+export const TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_KIND = "team-collab-agent-carryover" as const;
+export const TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION = 1 as const;
+
+export const CrossHostAgentCarryoverTimelineDataSchema = z.object({
+  kind: z.literal(TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_KIND),
+  version: z.literal(TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION),
+  sourceHostId: z.string().min(1),
+  sourceHostLabel: z.string().min(1),
+  sourceWorkspaceId: z.string().min(1),
+  sourceAgentId: z.string().min(1),
+  sourceProvider: z.string().min(1),
+  sourceModel: z.string().nullable().optional(),
+  effectiveProvider: z.string().min(1),
+  effectiveModel: z.string().nullable().optional(),
+  providerFallbackReason: z.string().nullable().optional(),
+  agentHarnessRole: z.string().nullable().optional(),
+  agentHarnessPhase: z.string().nullable().optional(),
+  agentHarnessTier: z.string().nullable().optional(),
+  handoffNote: z.string().nullable().optional(),
+  openAnnotationCount: z.number().int().nonnegative().default(0),
+  mirrorRelativePath: z.string().default(".paseo/HANDOFF.md"),
+  recentTurns: z.array(CrossHostAgentTurnSummarySchema).default([]),
+  timelineTail: z.array(CrossHostAgentTimelineTailItemSchema).default([]),
+  landedAt: z.string().min(1),
+});
+export type CrossHostAgentCarryoverTimelineData = z.infer<
+  typeof CrossHostAgentCarryoverTimelineDataSchema
+>;
+
 export const CrossHostCollaborationPayloadSchema = z.object({
   lineageId: LineageIdSchema,
   sourceHostId: z.string().min(1),
@@ -1734,6 +1811,7 @@ export const CrossHostCollaborationPayloadSchema = z.object({
   targetTeamId: TeamSlugSchema.nullable().optional(),
   events: z.array(HandoffEventSchema).default([]),
   annotations: z.array(HandoffAnnotationSchema).default([]),
+  agentCarryover: CrossHostAgentCarryoverPayloadSchema.optional(),
 });
 export type CrossHostCollaborationPayload = z.infer<typeof CrossHostCollaborationPayloadSchema>;
 
@@ -1752,6 +1830,10 @@ export const CrossHostImportResultSchema = z.object({
   createdNewProject: z.boolean().default(false),
   mirrorSynced: z.boolean().default(false),
   launchedAgentId: z.string().nullable().default(null),
+  launchedAgentIds: z.array(z.string()).optional(),
+  reusedAgentIds: z.array(z.string()).optional(),
+  launchedAgentProvider: z.string().nullable().optional(),
+  launchAgentWarning: z.string().nullable().optional(),
   completedAt: z.string().min(1),
 });
 export type CrossHostImportResult = z.infer<typeof CrossHostImportResultSchema>;
@@ -1769,6 +1851,10 @@ export const CrossHostTransferResultSchema = z.object({
   sourceCommitted: z.boolean(),
   sourceArchived: z.boolean().default(false),
   migratedTo: MigratedToMetadataSchema.nullable().default(null),
+  launchedAgentIds: z.array(z.string()).optional(),
+  reusedAgentIds: z.array(z.string()).optional(),
+  launchedAgentProvider: z.string().nullable().optional(),
+  launchAgentWarning: z.string().nullable().optional(),
   completedAt: z.string().min(1),
 });
 export type CrossHostTransferResult = z.infer<typeof CrossHostTransferResultSchema>;
@@ -1827,6 +1913,14 @@ export const teamCollabHandoffCrossHostProbeRpc = defineRpc({
     sourceDigest: CrossHostSourceDigestSchema.nullable().optional(),
     lineageId: z.string().nullable().optional(),
     migratedTo: MigratedToMetadataSchema.nullable().optional(),
+    workspaceAgents: z
+      .array(
+        CrossHostAgentCarryoverItemSchema.omit({
+          recentTurns: true,
+          timelineTail: true,
+        }),
+      )
+      .optional(),
   }),
 });
 
@@ -1874,6 +1968,7 @@ export const teamCollabHandoffCrossHostExportStartRpc = defineRpc({
       .max(CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES)
       .default(CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES),
     interruptRunning: z.boolean().default(false),
+    carryoverAgents: z.boolean().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
@@ -1962,6 +2057,7 @@ export const teamCollabHandoffCrossHostImportStartRpc = defineRpc({
       newProjectName: z.string().trim().min(1).nullable().optional(),
       targetBranch: z.string().trim().min(1).nullable().optional(),
       collaboration: CrossHostCollaborationPayloadSchema,
+      carryoverAgents: z.boolean().optional(),
       launchAgentPrompt: z.string().max(4000).nullable().optional(),
     })
     .refine(hasValidTargetProjectSelection, {
@@ -1993,6 +2089,7 @@ export const teamCollabHandoffCrossHostJobStatusRpc = defineRpc({
     transferId: z.string().nullable().default(null),
     exportId: z.string().nullable().default(null),
     manifest: CrossHostArchiveManifestSchema.nullable().default(null),
+    agentCarryover: CrossHostAgentCarryoverPayloadSchema.optional(),
     importResult: CrossHostImportResultSchema.nullable().default(null),
     transferResult: CrossHostTransferResultSchema.nullable().default(null),
     errorCode: CrossHostErrorCodeSchema.nullable().default(null),
@@ -2090,6 +2187,7 @@ export const teamCollabHandoffCrossHostTransferStartRpc = defineRpc({
       actorTeamId: TeamSlugSchema.nullable().optional(),
       archiveSource: z.boolean().default(false),
       interruptRunning: z.boolean().default(false),
+      carryoverAgents: z.boolean().optional(),
       launchAgentPrompt: z.string().max(4000).nullable().optional(),
     })
     .refine(hasValidTargetProjectSelection, {

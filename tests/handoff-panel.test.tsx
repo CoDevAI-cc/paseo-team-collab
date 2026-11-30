@@ -1454,4 +1454,321 @@ describe("handoff-panel helpers and HandoffPanel interactions", () => {
       renderer.unmount();
     });
   });
+
+  it("displays workspaceAgents carryover summary and surfaces launchAgentWarning on cross-host success", async () => {
+    const executedInputs: ExecuteCrossHostHandoffInput[] = [];
+    const onExecuteCrossHostHandoff = vi.fn(
+      async (params: ExecuteCrossHostHandoffInput): Promise<ExecuteCrossHostHandoffResult> => {
+        executedInputs.push(params);
+        return {
+          ok: true,
+          channel: "daemon_direct",
+          transferId: "xfer_warn_1",
+          lineageId: "lin_warn_1",
+          targetHostId: "srv_nuc",
+          targetHostLabel: "Linux NUC",
+          targetWorkspaceId: "ws_nuc_1",
+          targetBranch: "feat/cross",
+          targetCommitSha: "abc1234",
+          branchResolution: "create",
+          sourceCommitted: true,
+          sourceArchived: false,
+          launchedAgentId: "ag_nuc_1",
+          launchedAgentIds: ["ag_nuc_1"],
+          launchedAgentProvider: "claude",
+          launchAgentWarning:
+            "Source provider 'codex' is unavailable on target host; fell back to 'claude'.",
+          reconciledAfterDisconnect: false,
+          migratedTo: null,
+        };
+      },
+    );
+
+    const probeWithAgents: TeamCollabHandoffCrossHostProbeOutput = {
+      ok: true,
+      supported: true,
+      protocolVersion: 1,
+      hostId: "srv_local",
+      hostLabel: "Local Mac",
+      maxArchiveBytes: 100 * 1024 * 1024,
+      maxLocalRepoArchiveBytes: 250 * 1024 * 1024,
+      chunkSizeBytes: 2 * 1024 * 1024,
+      supportsBinaryPayloads: true,
+      connectedHostIds: ["srv_nuc"],
+      workspaceId: "ws_auth",
+      eligible: true,
+      isMainCheckout: false,
+      errorCode: null,
+      message: null,
+      fingerprint: {
+        normalizedRemoteUrls: ["https://github.com/acme/paseo.git"],
+        rootCommitSha: "0000root",
+        headSha: "abc1234",
+        currentBranch: "feat/cross",
+        relativeSubdir: "",
+        isWorktree: true,
+      },
+      sourceDigest: null,
+      lineageId: "lin_warn_1",
+      migratedTo: null,
+      workspaceAgents: [
+        {
+          sourceAgentId: "ag_codex_1",
+          provider: "codex",
+          model: "gpt-5.4",
+          thinkingOptionId: "high",
+          modeId: "auto",
+          title: "Codex Main",
+          status: "idle",
+          lastActivityAt: "2026-11-30T04:00:00.000Z",
+          parentAgentId: null,
+          labels: { role: "backend" },
+          agentHarness: { role: "backend", phase: "execute", currentTier: "standard" },
+        },
+      ],
+    };
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(HandoffPanel, {
+          workspaceId: "ws_auth",
+          hostId: "srv_local",
+          theme: MOCK_THEME,
+          layout: DESKTOP_LAYOUT,
+          initialDetail: makeInitialDetail(),
+          initialProbe: probeWithAgents,
+          compatibleHostsOverride: [
+            { hostId: "srv_local", hostLabel: "Local Mac" },
+            { hostId: "srv_nuc", hostLabel: "Linux NUC" },
+          ],
+          rosterMembersOverride: ROSTER_MEMBERS,
+          actingMemberIdOverride: "bob",
+          onProbeCrossHost: async () => probeWithAgents,
+          onPreflightCrossHost: async () => ({
+            ok: true,
+            errorCode: null,
+            message: null,
+            matchedProjects: [
+              {
+                projectId: "proj_nuc",
+                projectName: "paseo",
+                rootPath: "/home/dev/paseo",
+                matchKind: "exact" as const,
+                matchedRemoteUrls: ["https://github.com/acme/paseo.git"],
+                rootCommitMatched: true,
+              },
+            ],
+            recommendedProjectId: "proj_nuc",
+            suggestedNewProjectPath: "/home/dev/paseo",
+            newProjectPathConflict: false,
+            branchPlan: {
+              resolution: "create" as const,
+              requestedBranch: "feat/cross",
+              resolvedBranch: "feat/cross",
+              reusedWorkspaceId: null,
+              reusedWorkspacePath: null,
+              reason: null,
+            },
+            targetKnownBranchShas: [],
+            targetHeadSha: null,
+            targetMembers: ROSTER_MEMBERS.map((m) => ({ ...m, teams: m.teams ?? [] })),
+            targetTeams: ["backend"],
+            suggestedTargetMemberId: "bob",
+          }),
+          onExecuteCrossHostHandoff,
+        }),
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      findPressableByText(renderer.root, "Linux NUC").props.onPress();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const textBeforeSubmit = collectText(renderer.root);
+    expect(textBeforeSubmit).toContain("Will carry over 1 agent(s) (primary: codex/gpt-5.4)");
+
+    await act(async () => {
+      await findPressableByText(renderer.root, "Transfer to host").props.onPress();
+    });
+
+    expect(executedInputs).toHaveLength(1);
+    expect(executedInputs[0]?.carryoverAgents).toBe(true);
+    const textAfterSubmit = collectText(renderer.root);
+    expect(textAfterSubmit).toContain("Prepared 1 agent(s) on target (claude)");
+    expect(textAfterSubmit).toContain("fell back to 'claude'");
+
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
+
+  it("clamps launchAgentPrompt to 4000 chars and renders reused agent summary", async () => {
+    const executedInputs: ExecuteCrossHostHandoffInput[] = [];
+    const onExecuteCrossHostHandoff = vi.fn(
+      async (params: ExecuteCrossHostHandoffInput): Promise<ExecuteCrossHostHandoffResult> => {
+        executedInputs.push(params);
+        return {
+          ok: true,
+          channel: "daemon_direct",
+          transferId: "xfer_clamp_1",
+          lineageId: "lin_clamp_1",
+          targetHostId: "srv_nuc",
+          targetHostLabel: "Linux NUC",
+          targetWorkspaceId: "ws_nuc_2",
+          targetBranch: "feat/cross",
+          targetCommitSha: "abc1234",
+          branchResolution: "reuse_lineage",
+          sourceCommitted: true,
+          sourceArchived: false,
+          launchedAgentId: "ag_reuse_1",
+          reusedAgentIds: ["ag_reuse_1", "ag_reuse_2"],
+          launchedAgentProvider: "codex",
+          launchAgentWarning: null,
+          reconciledAfterDisconnect: false,
+          migratedTo: null,
+        };
+      },
+    );
+
+    const baseDetail = makeInitialDetail();
+    const longDetail = {
+      ...baseDetail,
+      brief: baseDetail.brief
+        ? {
+            ...baseDetail.brief,
+            note: "A".repeat(2500),
+            blockingSummary: "B".repeat(1200),
+          }
+        : null,
+      annotations: baseDetail.annotations.map((ann) => ({
+        ...ann,
+        body: "C".repeat(2000),
+      })),
+    };
+
+    const probeForClamp: TeamCollabHandoffCrossHostProbeOutput = {
+      ok: true,
+      supported: true,
+      protocolVersion: 1,
+      hostId: "srv_local",
+      hostLabel: "Local Mac",
+      maxArchiveBytes: 100 * 1024 * 1024,
+      maxLocalRepoArchiveBytes: 250 * 1024 * 1024,
+      chunkSizeBytes: 2 * 1024 * 1024,
+      supportsBinaryPayloads: true,
+      connectedHostIds: ["srv_nuc"],
+      workspaceId: "ws_auth",
+      eligible: true,
+      isMainCheckout: false,
+      errorCode: null,
+      message: null,
+      fingerprint: {
+        normalizedRemoteUrls: ["https://github.com/acme/paseo.git"],
+        rootCommitSha: "0000root",
+        headSha: "abc1234",
+        currentBranch: "feat/cross",
+        relativeSubdir: "",
+        isWorktree: true,
+      },
+      sourceDigest: null,
+      lineageId: "lin_clamp_1",
+      migratedTo: null,
+      workspaceAgents: [],
+    };
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(HandoffPanel, {
+          workspaceId: "ws_auth",
+          hostId: "srv_local",
+          theme: MOCK_THEME,
+          layout: DESKTOP_LAYOUT,
+          initialDetail: longDetail,
+          initialProbe: probeForClamp,
+          compatibleHostsOverride: [
+            { hostId: "srv_local", hostLabel: "Local Mac" },
+            { hostId: "srv_nuc", hostLabel: "Linux NUC" },
+          ],
+          rosterMembersOverride: ROSTER_MEMBERS,
+          actingMemberIdOverride: "bob",
+          onProbeCrossHost: async () => probeForClamp,
+          onPreflightCrossHost: async () => ({
+            ok: true,
+            errorCode: null,
+            message: null,
+            matchedProjects: [
+              {
+                projectId: "proj_nuc",
+                projectName: "paseo",
+                rootPath: "/home/dev/paseo",
+                matchKind: "exact" as const,
+                matchedRemoteUrls: ["https://github.com/acme/paseo.git"],
+                rootCommitMatched: true,
+              },
+            ],
+            recommendedProjectId: "proj_nuc",
+            suggestedNewProjectPath: "/home/dev/paseo",
+            newProjectPathConflict: false,
+            branchPlan: {
+              resolution: "create" as const,
+              requestedBranch: "feat/cross",
+              resolvedBranch: "feat/cross",
+              reusedWorkspaceId: null,
+              reusedWorkspacePath: null,
+              reason: null,
+            },
+            targetKnownBranchShas: [],
+            targetHeadSha: null,
+            targetMembers: ROSTER_MEMBERS.map((m) => ({ ...m, teams: m.teams ?? [] })),
+            targetTeams: ["backend"],
+            suggestedTargetMemberId: "bob",
+          }),
+          onExecuteCrossHostHandoff,
+        }),
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      findPressableByText(renderer.root, "Linux NUC").props.onPress();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const noteInputs = renderer.root.findAll(
+      (node) => String(node.type) === "MockTextInput" && node.props?.maxLength === 2000,
+    );
+    expect(noteInputs.length).toBeGreaterThanOrEqual(1);
+
+    await act(async () => {
+      await findPressableByText(
+        renderer.root,
+        "Start Agent session on target after landing",
+      ).props.onPress();
+    });
+    await act(async () => {
+      await findPressableByText(renderer.root, "Transfer to host").props.onPress();
+    });
+
+    expect(executedInputs).toHaveLength(1);
+    const launchPrompt = String(executedInputs[0]?.launchAgentPrompt ?? "");
+    expect(launchPrompt.length).toBeLessThanOrEqual(4000);
+    expect(launchPrompt.length).toBeGreaterThan(0);
+    expect(collectText(renderer.root)).toContain("Reused 2 existing agent(s) on target (codex)");
+
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
 });

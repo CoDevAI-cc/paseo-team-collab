@@ -470,7 +470,7 @@ function toRelativeDisplayPath(filePath: string, workspaceCwd?: string | null): 
   return normFile;
 }
 
-function readTimelineEntries(rawTimeline: unknown): Record<string, unknown>[] {
+export function readTimelineEntries(rawTimeline: unknown): Record<string, unknown>[] {
   if (!rawTimeline || typeof rawTimeline !== "object") {
     return [];
   }
@@ -488,14 +488,14 @@ function readTimelineEntries(rawTimeline: unknown): Record<string, unknown>[] {
   return list.filter((e): e is Record<string, unknown> => Boolean(e && typeof e === "object"));
 }
 
-function unwrapTimelineItem(entry: Record<string, unknown>): Record<string, unknown> {
+export function unwrapTimelineItem(entry: Record<string, unknown>): Record<string, unknown> {
   if (entry.item && typeof entry.item === "object") {
     return entry.item as Record<string, unknown>;
   }
   return entry;
 }
 
-function extractMessageText(item: Record<string, unknown>): string | null {
+export function extractMessageText(item: Record<string, unknown>): string | null {
   if (typeof item.text === "string" && item.text.trim()) {
     return item.text;
   }

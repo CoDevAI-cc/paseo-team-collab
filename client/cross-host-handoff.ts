@@ -76,6 +76,7 @@ export interface ExecuteCrossHostHandoffInput {
   readonly actorTeamId?: string | null;
   readonly archiveSource?: boolean;
   readonly interruptRunning?: boolean;
+  readonly carryoverAgents?: boolean;
   readonly launchAgentPrompt?: string | null;
   readonly sourceProbe?: TeamCollabHandoffCrossHostProbeOutput | null;
   readonly targetSupportsBinaryPayloads?: boolean;
@@ -108,6 +109,10 @@ export type ExecuteCrossHostHandoffResult =
       readonly sourceArchived: boolean;
       readonly migratedTo: MigratedToMetadata | null;
       readonly launchedAgentId: string | null;
+      readonly launchedAgentIds?: readonly string[];
+      readonly reusedAgentIds?: readonly string[];
+      readonly launchedAgentProvider?: string | null;
+      readonly launchAgentWarning?: string | null;
       readonly reconciledAfterDisconnect: boolean;
     }
   | {
@@ -605,6 +610,18 @@ export async function executeCrossHostHandoff(
               sourceArchived: false,
               migratedTo: recheck.migratedTo,
               launchedAgentId: importResult.launchedAgentId ?? null,
+              ...(importResult.launchedAgentIds
+                ? { launchedAgentIds: importResult.launchedAgentIds }
+                : {}),
+              ...(importResult.reusedAgentIds
+                ? { reusedAgentIds: importResult.reusedAgentIds }
+                : {}),
+              ...(importResult.launchedAgentProvider !== undefined
+                ? { launchedAgentProvider: importResult.launchedAgentProvider }
+                : {}),
+              ...(importResult.launchAgentWarning !== undefined
+                ? { launchAgentWarning: importResult.launchAgentWarning }
+                : {}),
               reconciledAfterDisconnect,
             };
           }
@@ -647,6 +664,14 @@ export async function executeCrossHostHandoff(
       sourceArchived: commitRes.archived,
       migratedTo: commitRes.migratedTo ?? null,
       launchedAgentId: importResult.launchedAgentId ?? null,
+      ...(importResult.launchedAgentIds ? { launchedAgentIds: importResult.launchedAgentIds } : {}),
+      ...(importResult.reusedAgentIds ? { reusedAgentIds: importResult.reusedAgentIds } : {}),
+      ...(importResult.launchedAgentProvider !== undefined
+        ? { launchedAgentProvider: importResult.launchedAgentProvider }
+        : {}),
+      ...(importResult.launchAgentWarning !== undefined
+        ? { launchAgentWarning: importResult.launchAgentWarning }
+        : {}),
       reconciledAfterDisconnect,
     };
   };
@@ -686,6 +711,7 @@ export async function executeCrossHostHandoff(
         actorTeamId: input.actorTeamId ?? null,
         archiveSource: Boolean(input.archiveSource),
         interruptRunning: Boolean(input.interruptRunning),
+        ...(input.carryoverAgents !== undefined ? { carryoverAgents: input.carryoverAgents } : {}),
         launchAgentPrompt: input.launchAgentPrompt ?? null,
       });
 
@@ -770,6 +796,15 @@ export async function executeCrossHostHandoff(
         progress: 1,
       });
 
+      const launchedAgentIds =
+        jobStatus.importResult?.launchedAgentIds ?? tr.launchedAgentIds ?? undefined;
+      const reusedAgentIds =
+        jobStatus.importResult?.reusedAgentIds ?? tr.reusedAgentIds ?? undefined;
+      const launchedAgentProvider =
+        jobStatus.importResult?.launchedAgentProvider ?? tr.launchedAgentProvider ?? undefined;
+      const launchAgentWarning =
+        jobStatus.importResult?.launchAgentWarning ?? tr.launchAgentWarning ?? undefined;
+
       return {
         ok: true,
         channel: "daemon_direct",
@@ -784,7 +819,15 @@ export async function executeCrossHostHandoff(
         sourceCommitted: tr.sourceCommitted,
         sourceArchived: tr.sourceArchived,
         migratedTo: tr.migratedTo ?? null,
-        launchedAgentId: jobStatus.importResult?.launchedAgentId ?? null,
+        launchedAgentId:
+          jobStatus.importResult?.launchedAgentId ??
+          launchedAgentIds?.[0] ??
+          reusedAgentIds?.[0] ??
+          null,
+        ...(launchedAgentIds ? { launchedAgentIds } : {}),
+        ...(reusedAgentIds ? { reusedAgentIds } : {}),
+        ...(launchedAgentProvider !== undefined ? { launchedAgentProvider } : {}),
+        ...(launchAgentWarning !== undefined ? { launchAgentWarning } : {}),
         reconciledAfterDisconnect: false,
       };
     } catch (error) {
@@ -892,6 +935,7 @@ export async function executeCrossHostHandoff(
       sourceProbe.chunkSizeBytes || CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
     ),
     interruptRunning: Boolean(input.interruptRunning),
+    ...(input.carryoverAgents !== undefined ? { carryoverAgents: input.carryoverAgents } : {}),
   });
 
   if (!exportStart.ok || !exportStart.jobId) {
@@ -1125,6 +1169,9 @@ export async function executeCrossHostHandoff(
     targetTeamId: input.targetKind === "team" ? (input.targetTeamId ?? null) : null,
     events,
     annotations,
+    ...(input.carryoverAgents !== false && exportStatus.agentCarryover
+      ? { agentCarryover: exportStatus.agentCarryover }
+      : {}),
   };
 
   emitProgress({
@@ -1144,6 +1191,7 @@ export async function executeCrossHostHandoff(
       newProjectName: input.targetMode === "new_project" ? (input.newProjectName ?? null) : null,
       targetBranch: input.targetBranch ?? null,
       collaboration,
+      ...(input.carryoverAgents !== undefined ? { carryoverAgents: input.carryoverAgents } : {}),
       launchAgentPrompt: input.launchAgentPrompt ?? null,
     });
 

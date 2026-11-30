@@ -775,4 +775,342 @@ describe("cross-host client capability probe, dual-channel orchestrator & reconc
     regA.dispose();
     regB.dispose();
   });
+
+  it("forwards export agentCarryover in app_relay and surfaces launchedAgentIds & launchAgentWarning", async () => {
+    let importPayloadSeen: Record<string, unknown> | null = null;
+    const sampleCarryover = {
+      primaryAgentId: "ag_src_1",
+      agents: [
+        {
+          sourceAgentId: "ag_src_1",
+          provider: "codex",
+          model: "gpt-5.4",
+          thinkingOptionId: "high",
+          modeId: "auto",
+          title: "Main Codex",
+          status: "idle",
+          lastActivityAt: "2026-11-30T05:00:00.000Z",
+          parentAgentId: null,
+          labels: { role: "backend" },
+          agentHarness: { role: "backend", phase: "execute", currentTier: "standard" },
+          recentTurns: [],
+          timelineTail: [],
+        },
+      ],
+    };
+
+    const regA = registerTeamCollabHost({
+      hostId: "srv_a",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_a"),
+      probeCrossHost: async () => makeProbe("srv_a", { connectedHostIds: [] }),
+      fetchHandoffDetail: async () => ({
+        workspaceId: "ws_1",
+        owner: null,
+        pendingTeam: null,
+        brief: null,
+        events: [],
+        annotations: [],
+        suggestedReturnTarget: null,
+        mirrorRelativePath: ".paseo/HANDOFF.md",
+        changedFiles: [],
+        openAnnotationCount: 0,
+        openActionRequiredCount: 0,
+      }),
+      startCrossHostExport: async (input) => ({
+        ok: true,
+        jobId: "job_exp_carry",
+        exportId: "exp_carry",
+        transferId: input.transferId ?? "xfer_carry_1",
+        errorCode: null,
+        message: null,
+        blockedByRunningAgents: [],
+      }),
+      getCrossHostJobStatus: async () => ({
+        ok: true,
+        found: true,
+        jobId: "job_exp_carry",
+        kind: "export",
+        status: "succeeded",
+        phase: "completed",
+        progress: 1,
+        transferId: "xfer_carry_1",
+        exportId: "exp_carry",
+        manifest: {
+          exportId: "exp_carry",
+          transferId: "xfer_carry_1",
+          lineageId: "lin_1",
+          sourceHostId: "srv_a",
+          sourceWorkspaceId: "ws_1",
+          fingerprint: makeProbe("srv_a").fingerprint!,
+          sourceDigest: makeProbe("srv_a").sourceDigest!,
+          fastPath: true,
+          hasBundle: false,
+          hasStagedPatch: false,
+          hasUnstagedPatch: false,
+          hasUntrackedArchive: false,
+          untrackedCount: 0,
+          archiveSizeBytes: 0,
+          archiveSha256: null,
+          chunkSizeBytes: 2_097_152,
+          totalChunks: 0,
+          createdAt: "2026-11-30T05:00:00.000Z",
+        },
+        agentCarryover: sampleCarryover,
+        importResult: null,
+        transferResult: null,
+        errorCode: null,
+        message: null,
+        updatedAt: "2026-11-30T05:00:01.000Z",
+      }),
+      commitCrossHostSource: async () => ({
+        ok: true,
+        workspaceId: "ws_1",
+        transferId: "xfer_carry_1",
+        archived: false,
+        migratedTo: null,
+        event: null,
+        errorCode: null,
+        message: null,
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const regB = registerTeamCollabHost({
+      hostId: "srv_b",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_b"),
+      probeCrossHost: async () => makeProbe("srv_b"),
+      startCrossHostImport: async (input) => {
+        importPayloadSeen = input as unknown as Record<string, unknown>;
+        return {
+          ok: true,
+          jobId: "job_imp_carry",
+          transferId: input.transferId,
+          errorCode: null,
+          message: null,
+        };
+      },
+      getCrossHostJobStatus: async () => ({
+        ok: true,
+        found: true,
+        jobId: "job_imp_carry",
+        kind: "import",
+        status: "succeeded",
+        phase: "completed",
+        progress: 1,
+        transferId: "xfer_carry_1",
+        exportId: null,
+        manifest: null,
+        importResult: {
+          ...makeImportResult("xfer_carry_1"),
+          launchedAgentId: "ag_tgt_1",
+          launchedAgentIds: ["ag_tgt_1"],
+          launchedAgentProvider: "claude",
+          launchAgentWarning:
+            "Source provider 'codex' is unavailable on target host; fell back to 'claude'.",
+        },
+        transferResult: null,
+        errorCode: null,
+        message: null,
+        updatedAt: "2026-11-30T05:00:02.000Z",
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const res = await executeCrossHostHandoff({
+      sourceHostId: "srv_a",
+      targetHostId: "srv_b",
+      targetHostLabel: "Linux NUC",
+      workspaceId: "ws_1",
+      targetMode: "existing_project",
+      targetProjectId: "proj_b",
+      targetKind: "member",
+      targetMemberId: "alice",
+      carryoverAgents: true,
+      pollIntervalMs: 0,
+    });
+
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.launchedAgentId).toBe("ag_tgt_1");
+      expect(res.launchedAgentIds).toEqual(["ag_tgt_1"]);
+      expect(res.launchedAgentProvider).toBe("claude");
+      expect(res.launchAgentWarning).toContain("fell back to 'claude'");
+    }
+    const capturedImport = importPayloadSeen as Record<string, unknown> | null;
+    expect(
+      (capturedImport?.collaboration as Record<string, unknown> | undefined)?.agentCarryover,
+    ).toEqual(sampleCarryover);
+    expect(capturedImport?.carryoverAgents).toBe(true);
+
+    let exportInputOff: Record<string, unknown> | null = null;
+    let importInputOff: Record<string, unknown> | null = null;
+    const regAOff = registerTeamCollabHost({
+      hostId: "srv_a",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_a"),
+      probeCrossHost: async () => makeProbe("srv_a", { connectedHostIds: [] }),
+      fetchHandoffDetail: async () => ({
+        workspaceId: "ws_1",
+        owner: null,
+        pendingTeam: null,
+        brief: null,
+        events: [],
+        annotations: [],
+        suggestedReturnTarget: null,
+        mirrorRelativePath: ".paseo/HANDOFF.md",
+        changedFiles: [],
+        openAnnotationCount: 0,
+        openActionRequiredCount: 0,
+      }),
+      startCrossHostExport: async (input) => {
+        exportInputOff = input as unknown as Record<string, unknown>;
+        return {
+          ok: true,
+          jobId: "job_exp_off",
+          exportId: "exp_off",
+          transferId: input.transferId ?? "xfer_off_1",
+          errorCode: null,
+          message: null,
+          blockedByRunningAgents: [],
+        };
+      },
+      getCrossHostJobStatus: async () => ({
+        ok: true,
+        found: true,
+        jobId: "job_exp_off",
+        kind: "export",
+        status: "succeeded",
+        phase: "completed",
+        progress: 1,
+        transferId: "xfer_off_1",
+        exportId: "exp_off",
+        manifest: {
+          exportId: "exp_off",
+          transferId: "xfer_off_1",
+          lineageId: "lin_1",
+          sourceHostId: "srv_a",
+          sourceWorkspaceId: "ws_1",
+          fingerprint: makeProbe("srv_a").fingerprint!,
+          sourceDigest: makeProbe("srv_a").sourceDigest!,
+          fastPath: true,
+          hasBundle: false,
+          hasStagedPatch: false,
+          hasUnstagedPatch: false,
+          hasUntrackedArchive: false,
+          untrackedCount: 0,
+          archiveSizeBytes: 0,
+          archiveSha256: null,
+          chunkSizeBytes: 2_097_152,
+          totalChunks: 0,
+          createdAt: "2026-11-30T05:00:00.000Z",
+        },
+        agentCarryover: sampleCarryover,
+        importResult: null,
+        transferResult: null,
+        errorCode: null,
+        message: null,
+        updatedAt: "2026-11-30T05:00:01.000Z",
+      }),
+      commitCrossHostSource: async () => ({
+        ok: true,
+        workspaceId: "ws_1",
+        transferId: "xfer_off_1",
+        archived: false,
+        migratedTo: null,
+        event: null,
+        errorCode: null,
+        message: null,
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const regBOff = registerTeamCollabHost({
+      hostId: "srv_b",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_b"),
+      probeCrossHost: async () => makeProbe("srv_b"),
+      startCrossHostImport: async (input) => {
+        importInputOff = input as unknown as Record<string, unknown>;
+        return {
+          ok: true,
+          jobId: "job_imp_off",
+          transferId: input.transferId,
+          errorCode: null,
+          message: null,
+        };
+      },
+      getCrossHostJobStatus: async () => ({
+        ok: true,
+        found: true,
+        jobId: "job_imp_off",
+        kind: "import",
+        status: "succeeded",
+        phase: "completed",
+        progress: 1,
+        transferId: "xfer_off_1",
+        exportId: null,
+        manifest: null,
+        importResult: makeImportResult("xfer_off_1"),
+        transferResult: null,
+        errorCode: null,
+        message: null,
+        updatedAt: "2026-11-30T05:00:02.000Z",
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const resOff = await executeCrossHostHandoff({
+      sourceHostId: "srv_a",
+      targetHostId: "srv_b",
+      targetHostLabel: "Linux NUC",
+      workspaceId: "ws_1",
+      targetMode: "existing_project",
+      targetProjectId: "proj_b",
+      targetKind: "member",
+      targetMemberId: "alice",
+      carryoverAgents: false,
+      pollIntervalMs: 0,
+    });
+    expect(resOff.ok).toBe(true);
+    expect((exportInputOff as Record<string, unknown> | null)?.carryoverAgents).toBe(false);
+    expect((importInputOff as Record<string, unknown> | null)?.carryoverAgents).toBe(false);
+    expect(
+      (
+        (importInputOff as Record<string, unknown> | null)?.collaboration as
+          | Record<string, unknown>
+          | undefined
+      )?.agentCarryover,
+    ).toBeUndefined();
+
+    regA.dispose();
+    regB.dispose();
+    regAOff.dispose();
+    regBOff.dispose();
+  });
 });
