@@ -2,6 +2,12 @@
   "id": "team-collab",
   "name": "Team Collab",
   "description": "Multi-developer Git worktree identity isolation, secret credential routing, and per-member usage ledger",
+  "translations": {
+    "zh-CN": {
+      "name": "Team Collab",
+      "description": "面向多人研发团队的 Git Worktree 身份隔离、凭据路由、交接看板与按成员用量台账"
+    }
+  },
   "requirements": {
     "paseo": ">=0.17.3"
   }
