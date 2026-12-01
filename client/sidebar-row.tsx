@@ -15,7 +15,7 @@ import {
   useTranslation,
   type PluginHostProps,
 } from "@getpaseo/plugin/client";
-import { copyText, Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { verifyWorkspaceArchiveResult } from "../shared/batch-archive.js";
 import {
   formatTeamWorkspaceLabel,
@@ -313,6 +313,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const [menuSubmode, setMenuSubmode] = useState<MenuSubmode>("main");
   const [menuOpenedFromMain, setMenuOpenedFromMain] = useState(false);
   const [menuOpenUpward, setMenuOpenUpward] = useState(false);
+  const [floatingMenuMaxHeight, setFloatingMenuMaxHeight] = useState(460);
 
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState(item.title);
@@ -570,25 +571,40 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
 
   const openMenuWithPlacement = useCallback(
     (mode: MenuSubmode, fromMain: boolean) => {
-      const measurable = rowNodeRef.current as MeasurableView | null;
-      const winHeight =
-        Platform.OS === "web"
-          ? ((globalThis as { window?: { innerHeight?: number } }).window?.innerHeight ?? 800)
-          : 800;
-      if (measurable?.measureInWindow) {
-        try {
-          measurable.measureInWindow((_x, y) => {
-            setMenuOpenUpward(y > winHeight - 280);
-          });
-        } catch {
+      if (!isCompactOrTouch) {
+        const measurable = rowNodeRef.current as MeasurableView | null;
+        const winHeight =
+          Platform.OS === "web"
+            ? ((globalThis as { window?: { innerHeight?: number } }).window?.innerHeight ?? 800)
+            : 800;
+        const fallbackMax = Math.max(220, Math.min(460, winHeight - 100));
+        if (measurable?.measureInWindow) {
+          try {
+            measurable.measureInWindow((_x, y, _w, h) => {
+              const spaceBelow = winHeight - (y + (h || 36)) - 16;
+              const spaceAbove = y - 16;
+              if (spaceBelow < 420 && spaceAbove > spaceBelow) {
+                setMenuOpenUpward(true);
+                setFloatingMenuMaxHeight(Math.max(180, Math.min(460, spaceAbove)));
+              } else {
+                setMenuOpenUpward(false);
+                setFloatingMenuMaxHeight(Math.max(180, Math.min(460, spaceBelow)));
+              }
+            });
+          } catch {
+            setMenuOpenUpward(false);
+            setFloatingMenuMaxHeight(fallbackMax);
+          }
+        } else {
           setMenuOpenUpward(false);
+          setFloatingMenuMaxHeight(fallbackMax);
         }
       }
       setMenuOpenedFromMain(fromMain);
       setMenuSubmode(mode);
       onToggleMenu(effectiveMenuKey, true);
     },
-    [effectiveMenuKey, onToggleMenu],
+    [effectiveMenuKey, isCompactOrTouch, onToggleMenu],
   );
 
   const executeAssign = useCallback(
@@ -3301,245 +3317,290 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
         </View>
       ) : null}
 
-      {/* Sibling #7: Compact Floating Overflow / Member Assignment Menu */}
-      {menuOpen ? (
-        <View
-          accessibilityRole="menu"
-          style={[
-            styles.floatingMenu,
-            menuOpenUpward ? styles.floatingMenuUpward : styles.floatingMenuDownward,
-            {
-              backgroundColor: theme.colors.surface1,
-              borderColor: theme.colors.border,
-            },
-          ]}
-        >
-          {menuSubmode === "main" ? (
-            <>
-              {item.teamCollabEnabledOnHost && onOpenHandoff ? (
-                <MenuRowButton
-                  icon="ArrowRightLeft"
-                  label={t("sidebarRow.menuOpenHandoff")}
-                  isCompactOrTouch={isCompactOrTouch}
-                  theme={theme}
-                  onPress={() => {
-                    closeRowMenu();
-                    onOpenHandoff(item);
-                  }}
-                />
-              ) : null}
+      {/* Sibling #7: Overflow / Member Assignment Menu (Modal on touch/compact, floating popover on desktop) */}
+      {menuOpen
+        ? (() => {
+            const rowMenuBody = (
+              <>
+                {menuSubmode === "main" ? (
+                  <>
+                    {item.teamCollabEnabledOnHost && onOpenHandoff ? (
+                      <MenuRowButton
+                        icon="ArrowRightLeft"
+                        label={t("sidebarRow.menuOpenHandoff")}
+                        isCompactOrTouch={isCompactOrTouch}
+                        theme={theme}
+                        onPress={() => {
+                          closeRowMenu();
+                          onOpenHandoff(item);
+                        }}
+                      />
+                    ) : null}
 
-              {item.teamCollabEnabledOnHost ? (
-                <MenuRowButton
-                  icon="UserCheck"
-                  label={t("sidebarRow.menuAssignMember")}
-                  trailingChevron
-                  isCompactOrTouch={isCompactOrTouch}
-                  theme={theme}
-                  onPress={() => setMenuSubmode("assign")}
-                />
-              ) : null}
+                    {item.teamCollabEnabledOnHost ? (
+                      <MenuRowButton
+                        icon="UserCheck"
+                        label={t("sidebarRow.menuAssignMember")}
+                        trailingChevron
+                        isCompactOrTouch={isCompactOrTouch}
+                        theme={theme}
+                        onPress={() => setMenuSubmode("assign")}
+                      />
+                    ) : null}
 
-              {item.teamCollabEnabledOnHost && item.owner !== null ? (
-                <MenuRowButton
-                  icon="UserMinus"
-                  label={t("sidebarRow.menuReleaseOwner")}
-                  isCompactOrTouch={isCompactOrTouch}
-                  theme={theme}
-                  onPress={() => requestAssign(null)}
-                />
-              ) : null}
+                    {item.teamCollabEnabledOnHost && item.owner !== null ? (
+                      <MenuRowButton
+                        icon="UserMinus"
+                        label={t("sidebarRow.menuReleaseOwner")}
+                        isCompactOrTouch={isCompactOrTouch}
+                        theme={theme}
+                        onPress={() => requestAssign(null)}
+                      />
+                    ) : null}
 
-              <MenuRowButton
-                icon="Pin"
-                label={item.pinned ? t("sidebarRow.menuUnpin") : t("sidebarRow.menuPin")}
-                isCompactOrTouch={isCompactOrTouch}
-                theme={theme}
-                onPress={() => {
-                  closeRowMenu();
-                  togglePinnedWorkspace(item.key);
-                }}
-              />
-
-              {reorderEnabled && canMoveUp ? (
-                <MenuRowButton
-                  icon="ArrowUp"
-                  label={t("sidebarRow.moveUpAction")}
-                  isCompactOrTouch={isCompactOrTouch}
-                  theme={theme}
-                  onPress={() => {
-                    closeRowMenu();
-                    onMoveUp?.(sectionId, item.key);
-                  }}
-                />
-              ) : null}
-
-              {reorderEnabled && canMoveDown ? (
-                <MenuRowButton
-                  icon="ArrowDown"
-                  label={t("sidebarRow.moveDownAction")}
-                  isCompactOrTouch={isCompactOrTouch}
-                  theme={theme}
-                  onPress={() => {
-                    closeRowMenu();
-                    onMoveDown?.(sectionId, item.key);
-                  }}
-                />
-              ) : null}
-
-              <MenuRowButton
-                icon="Pencil"
-                label={t("sidebarRow.menuRename")}
-                isCompactOrTouch={isCompactOrTouch}
-                theme={theme}
-                onPress={handleBeginRename}
-              />
-
-              <MenuRowButton
-                icon="Palette"
-                label={t("sidebarRow.menuAppearance")}
-                isCompactOrTouch={isCompactOrTouch}
-                theme={theme}
-                onPress={handleOpenAppearancePicker}
-              />
-
-              <MenuRowButton
-                icon="FileText"
-                label={item.note ? t("sidebarRow.menuEditNote") : t("sidebarRow.menuAddNote")}
-                isCompactOrTouch={isCompactOrTouch}
-                theme={theme}
-                onPress={handleBeginEditNote}
-              />
-
-              <MenuRowButton
-                icon="Volume2"
-                label={t("sidebarRow.menuSound")}
-                trailingChevron
-                isCompactOrTouch={isCompactOrTouch}
-                theme={theme}
-                onPress={() => setMenuSubmode("sound")}
-              />
-
-              {item.changeRequest ? (
-                <MenuRowButton
-                  icon="ExternalLink"
-                  label={t("sidebarRow.menuOpenPr")}
-                  isCompactOrTouch={isCompactOrTouch}
-                  theme={theme}
-                  onPress={() => {
-                    closeRowMenu();
-                    handleOpenExternalSafe(item.changeRequest!.url);
-                  }}
-                />
-              ) : null}
-
-              {item.cwd ? (
-                <MenuRowButton
-                  icon="Copy"
-                  label={t("sidebarRow.menuCopyPath")}
-                  isCompactOrTouch={isCompactOrTouch}
-                  theme={theme}
-                  onPress={handleCopyPath}
-                />
-              ) : null}
-
-              {item.branch ? (
-                <MenuRowButton
-                  icon="GitBranch"
-                  label={t("sidebarRow.menuCopyBranch")}
-                  isCompactOrTouch={isCompactOrTouch}
-                  theme={theme}
-                  onPress={handleCopyBranch}
-                />
-              ) : null}
-
-              <View style={[styles.menuDivider, { backgroundColor: theme.colors.border }]} />
-
-              <MenuRowButton
-                icon="Archive"
-                label={t("sidebarRow.menuArchive")}
-                danger
-                isCompactOrTouch={isCompactOrTouch}
-                theme={theme}
-                onPress={handleRequestArchive}
-              />
-            </>
-          ) : null}
-          {menuSubmode === "sound" ? (
-            <RowSoundSubmenu
-              hostId={item.hostId}
-              workspaceId={item.workspaceId}
-              showBack={menuOpenedFromMain}
-              isCompactOrTouch={isCompactOrTouch}
-              theme={theme}
-              onBack={() => setMenuSubmode("main")}
-              onDone={closeRowMenu}
-            />
-          ) : null}
-          {menuSubmode === "assign" ? (
-            <>
-              {menuOpenedFromMain ? (
-                <>
-                  <MenuRowButton
-                    icon="ArrowLeft"
-                    label={t("sidebarRow.menuBackToActions")}
-                    isCompactOrTouch={isCompactOrTouch}
-                    theme={theme}
-                    onPress={() => setMenuSubmode("main")}
-                  />
-                  <View style={[styles.menuDivider, { backgroundColor: theme.colors.border }]} />
-                </>
-              ) : null}
-
-              {enabledHostMembers.length === 0 ? (
-                <View style={styles.emptyMembersMenuBlock}>
-                  <Text
-                    style={[styles.emptyMembersMenuText, { color: theme.colors.foregroundMuted }]}
-                  >
-                    {t("sidebarRow.menuNoMembers")}
-                  </Text>
-                  <MenuRowButton
-                    icon="KeyRound"
-                    label={t("sidebarRow.menuOpenSettings")}
-                    isCompactOrTouch={isCompactOrTouch}
-                    theme={theme}
-                    onPress={() => {
-                      closeRowMenu();
-                      onOpenSettings();
-                    }}
-                  />
-                </View>
-              ) : (
-                enabledHostMembers.map((member) => {
-                  const selected = item.owner?.kind === "member" && item.owner.id === member.id;
-                  return (
                     <MenuRowButton
-                      key={member.id}
-                      icon={selected ? "Check" : "User"}
-                      label={`${member.name} · @${member.id}`}
-                      selected={selected}
+                      icon="Pin"
+                      label={item.pinned ? t("sidebarRow.menuUnpin") : t("sidebarRow.menuPin")}
                       isCompactOrTouch={isCompactOrTouch}
                       theme={theme}
-                      onPress={() => requestAssign(member.id)}
+                      onPress={() => {
+                        closeRowMenu();
+                        togglePinnedWorkspace(item.key);
+                      }}
                     />
-                  );
-                })
-              )}
 
-              <View style={[styles.menuDivider, { backgroundColor: theme.colors.border }]} />
+                    {reorderEnabled && canMoveUp ? (
+                      <MenuRowButton
+                        icon="ArrowUp"
+                        label={t("sidebarRow.moveUpAction")}
+                        isCompactOrTouch={isCompactOrTouch}
+                        theme={theme}
+                        onPress={() => {
+                          closeRowMenu();
+                          onMoveUp?.(sectionId, item.key);
+                        }}
+                      />
+                    ) : null}
 
-              <MenuRowButton
-                icon={isBotOwner ? "Check" : "Bot"}
-                label={t("sidebarRow.menuAssignBot")}
-                selected={isBotOwner}
-                isCompactOrTouch={isCompactOrTouch}
-                theme={theme}
-                onPress={() => requestAssign(SYSTEM_BOT_MEMBER_ID)}
-              />
-            </>
-          ) : null}
-        </View>
-      ) : null}
+                    {reorderEnabled && canMoveDown ? (
+                      <MenuRowButton
+                        icon="ArrowDown"
+                        label={t("sidebarRow.moveDownAction")}
+                        isCompactOrTouch={isCompactOrTouch}
+                        theme={theme}
+                        onPress={() => {
+                          closeRowMenu();
+                          onMoveDown?.(sectionId, item.key);
+                        }}
+                      />
+                    ) : null}
+
+                    <MenuRowButton
+                      icon="Pencil"
+                      label={t("sidebarRow.menuRename")}
+                      isCompactOrTouch={isCompactOrTouch}
+                      theme={theme}
+                      onPress={handleBeginRename}
+                    />
+
+                    <MenuRowButton
+                      icon="Palette"
+                      label={t("sidebarRow.menuAppearance")}
+                      isCompactOrTouch={isCompactOrTouch}
+                      theme={theme}
+                      onPress={handleOpenAppearancePicker}
+                    />
+
+                    <MenuRowButton
+                      icon="FileText"
+                      label={item.note ? t("sidebarRow.menuEditNote") : t("sidebarRow.menuAddNote")}
+                      isCompactOrTouch={isCompactOrTouch}
+                      theme={theme}
+                      onPress={handleBeginEditNote}
+                    />
+
+                    <MenuRowButton
+                      icon="Volume2"
+                      label={t("sidebarRow.menuSound")}
+                      trailingChevron
+                      isCompactOrTouch={isCompactOrTouch}
+                      theme={theme}
+                      onPress={() => setMenuSubmode("sound")}
+                    />
+
+                    {item.changeRequest ? (
+                      <MenuRowButton
+                        icon="ExternalLink"
+                        label={t("sidebarRow.menuOpenPr")}
+                        isCompactOrTouch={isCompactOrTouch}
+                        theme={theme}
+                        onPress={() => {
+                          closeRowMenu();
+                          handleOpenExternalSafe(item.changeRequest!.url);
+                        }}
+                      />
+                    ) : null}
+
+                    {item.cwd ? (
+                      <MenuRowButton
+                        icon="Copy"
+                        label={t("sidebarRow.menuCopyPath")}
+                        isCompactOrTouch={isCompactOrTouch}
+                        theme={theme}
+                        onPress={handleCopyPath}
+                      />
+                    ) : null}
+
+                    {item.branch ? (
+                      <MenuRowButton
+                        icon="GitBranch"
+                        label={t("sidebarRow.menuCopyBranch")}
+                        isCompactOrTouch={isCompactOrTouch}
+                        theme={theme}
+                        onPress={handleCopyBranch}
+                      />
+                    ) : null}
+
+                    <View style={[styles.menuDivider, { backgroundColor: theme.colors.border }]} />
+
+                    <MenuRowButton
+                      icon="Archive"
+                      label={t("sidebarRow.menuArchive")}
+                      danger
+                      isCompactOrTouch={isCompactOrTouch}
+                      theme={theme}
+                      onPress={handleRequestArchive}
+                    />
+                  </>
+                ) : null}
+                {menuSubmode === "sound" ? (
+                  <RowSoundSubmenu
+                    hostId={item.hostId}
+                    workspaceId={item.workspaceId}
+                    showBack={menuOpenedFromMain}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onBack={() => setMenuSubmode("main")}
+                    onDone={closeRowMenu}
+                  />
+                ) : null}
+                {menuSubmode === "assign" ? (
+                  <>
+                    {menuOpenedFromMain ? (
+                      <>
+                        <MenuRowButton
+                          icon="ArrowLeft"
+                          label={t("sidebarRow.menuBackToActions")}
+                          isCompactOrTouch={isCompactOrTouch}
+                          theme={theme}
+                          onPress={() => setMenuSubmode("main")}
+                        />
+                        <View
+                          style={[styles.menuDivider, { backgroundColor: theme.colors.border }]}
+                        />
+                      </>
+                    ) : null}
+
+                    {enabledHostMembers.length === 0 ? (
+                      <View style={styles.emptyMembersMenuBlock}>
+                        <Text
+                          style={[
+                            styles.emptyMembersMenuText,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("sidebarRow.menuNoMembers")}
+                        </Text>
+                        <MenuRowButton
+                          icon="KeyRound"
+                          label={t("sidebarRow.menuOpenSettings")}
+                          isCompactOrTouch={isCompactOrTouch}
+                          theme={theme}
+                          onPress={() => {
+                            closeRowMenu();
+                            onOpenSettings();
+                          }}
+                        />
+                      </View>
+                    ) : (
+                      enabledHostMembers.map((member) => {
+                        const selected =
+                          item.owner?.kind === "member" && item.owner.id === member.id;
+                        return (
+                          <MenuRowButton
+                            key={member.id}
+                            icon={selected ? "Check" : "User"}
+                            label={`${member.name} · @${member.id}`}
+                            selected={selected}
+                            isCompactOrTouch={isCompactOrTouch}
+                            theme={theme}
+                            onPress={() => requestAssign(member.id)}
+                          />
+                        );
+                      })
+                    )}
+
+                    <View style={[styles.menuDivider, { backgroundColor: theme.colors.border }]} />
+
+                    <MenuRowButton
+                      icon={isBotOwner ? "Check" : "Bot"}
+                      label={t("sidebarRow.menuAssignBot")}
+                      selected={isBotOwner}
+                      isCompactOrTouch={isCompactOrTouch}
+                      theme={theme}
+                      onPress={() => requestAssign(SYSTEM_BOT_MEMBER_ID)}
+                    />
+                  </>
+                ) : null}
+              </>
+            );
+
+            if (isCompactOrTouch) {
+              let rowMenuModalTitle = item.title;
+              if (menuSubmode === "assign") {
+                rowMenuModalTitle = t("sidebarRow.menuAssignMember");
+              } else if (menuSubmode === "sound") {
+                rowMenuModalTitle = t("sidebarRow.menuSound");
+              }
+              return (
+                <Modal
+                  title={rowMenuModalTitle}
+                  open={menuOpen}
+                  onOpenChange={(next) => {
+                    if (!next) {
+                      closeRowMenu();
+                    }
+                  }}
+                >
+                  <Modal.Content contentContainerStyle={styles.modalMenuContent}>
+                    {rowMenuBody}
+                  </Modal.Content>
+                </Modal>
+              );
+            }
+
+            return (
+              <View
+                accessibilityRole="menu"
+                style={[
+                  styles.floatingMenu,
+                  menuOpenUpward ? styles.floatingMenuUpward : styles.floatingMenuDownward,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <ScrollView
+                  style={{ maxHeight: floatingMenuMaxHeight }}
+                  contentContainerStyle={styles.floatingMenuScrollContent}
+                >
+                  {rowMenuBody}
+                </ScrollView>
+              </View>
+            );
+          })()
+        : null}
     </View>
   );
 });
@@ -4379,9 +4440,16 @@ const styles = StyleSheet.create({
     padding: 4,
     borderRadius: 8,
     borderWidth: 1,
-    gap: 2,
     zIndex: 60,
     elevation: 6,
+  },
+  floatingMenuScrollContent: {
+    gap: 2,
+  },
+  modalMenuContent: {
+    paddingHorizontal: 12,
+    paddingVertical: 12,
+    gap: 2,
   },
   floatingMenuDownward: {
     top: 32,
