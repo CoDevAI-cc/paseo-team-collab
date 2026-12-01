@@ -13,6 +13,7 @@ import {
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
 import {
+  applyStoredOrder,
   computeMemberTriageCounts,
   computeQuickFilterCounts,
   computeSecondaryAlertCount,
@@ -21,6 +22,8 @@ import {
   makeWorkspaceKey,
   matchesQuickFilter,
   matchesSidebarSearch,
+  mergeVisibleOrder,
+  moveKey,
   parseWorkspaceKey,
   requiresTeammateRunningConfirmation,
   resolveSectionUrgency,
@@ -1252,5 +1255,106 @@ describe("sidebar contracts & pure domain model", () => {
     expect(resolveSectionUrgency([idle, running])).toBe("running");
     expect(resolveSectionUrgency([running, err])).toBe("error");
     expect(resolveSectionUrgency([running, err, input])).toBe("needs_input");
+  });
+
+  it("extracts dedicated Pinned section across all groupBy modes ordered by pinnedOrder", () => {
+    const a = makeItem({
+      workspaceId: "ws_a",
+      pinned: true,
+      projectName: "Alpha",
+      owner: makeMemberOwner("alice", "Alice"),
+      lastActivityAtMs: 1_700_000_010_000,
+    });
+    const b = makeItem({
+      workspaceId: "ws_b",
+      pinned: true,
+      projectName: "Beta",
+      owner: makeMemberOwner("bob", "Bob"),
+      lastActivityAtMs: 1_700_000_020_000,
+    });
+    const c = makeItem({
+      workspaceId: "ws_c",
+      pinned: false,
+      projectName: "Gamma",
+      owner: makeMemberOwner("alice", "Alice"),
+      lastActivityAtMs: 1_700_000_030_000,
+    });
+
+    const modes = ["owner", "project", "host", "pr", "status", "label", "none"] as const;
+    for (const groupBy of modes) {
+      const sections = groupSidebarItems({
+        items: [a, b, c],
+        groupBy,
+        sortBy: "recent",
+        actingMemberId: null,
+        pinnedOrder: [makeWorkspaceKey("srv_local", "ws_a"), makeWorkspaceKey("srv_local", "ws_b")],
+      });
+      expect(sections[0]?.id).toBe("pinned");
+      expect(sections[0]?.kind).toBe("pinned");
+      expect(sections[0]?.items.map((i) => i.workspaceId)).toEqual(["ws_a", "ws_b"]);
+      const unpinnedIds = sections.slice(1).flatMap((s) => s.items.map((i) => i.workspaceId));
+      expect(unpinnedIds).toEqual(["ws_c"]);
+    }
+  });
+
+  it("supports applyStoredOrder, moveKey, and mergeVisibleOrder preserving filtered-out slots", () => {
+    expect(applyStoredOrder(["a", "b", "c", "d"], ["c", "a", "z"])).toEqual(["c", "a", "b", "d"]);
+    expect(moveKey(["a", "b", "c"], "c", "a", "before")).toEqual(["c", "a", "b"]);
+    expect(moveKey(["a", "b", "c"], "a", "b", "after")).toEqual(["b", "a", "c"]);
+
+    // Hidden item "b" and "d" keep their relative slots around visible ["a", "c", "e"] reordered to ["e", "a", "c"]
+    const merged = mergeVisibleOrder(["a", "b", "c", "d", "e"], ["e", "a", "c"]);
+    expect(merged).toEqual(["e", "b", "a", "d", "c"]);
+  });
+
+  it("applies workspaceOrder per section only when manualOrder is enabled", () => {
+    const a = makeItem({
+      workspaceId: "ws_a",
+      projectId: "proj_1",
+      projectName: "Repo",
+      lastActivityAtMs: 1_700_000_010_000,
+    });
+    const b = makeItem({
+      workspaceId: "ws_b",
+      projectId: "proj_1",
+      projectName: "Repo",
+      lastActivityAtMs: 1_700_000_030_000,
+    });
+    const c = makeItem({
+      workspaceId: "ws_c",
+      projectId: "proj_1",
+      projectName: "Repo",
+      lastActivityAtMs: 1_700_000_020_000,
+    });
+
+    const autoSections = groupSidebarItems({
+      items: [a, b, c],
+      groupBy: "project",
+      sortBy: "recent",
+      actingMemberId: null,
+      manualOrder: false,
+      workspaceOrder: {
+        "project:Repo": [
+          makeWorkspaceKey("srv_local", "ws_a"),
+          makeWorkspaceKey("srv_local", "ws_c"),
+        ],
+      },
+    });
+    expect(autoSections[0]?.items.map((i) => i.workspaceId)).toEqual(["ws_b", "ws_c", "ws_a"]);
+
+    const manualSections = groupSidebarItems({
+      items: [a, b, c],
+      groupBy: "project",
+      sortBy: "recent",
+      actingMemberId: null,
+      manualOrder: true,
+      workspaceOrder: {
+        "project:Repo": [
+          makeWorkspaceKey("srv_local", "ws_a"),
+          makeWorkspaceKey("srv_local", "ws_c"),
+        ],
+      },
+    });
+    expect(manualSections[0]?.items.map((i) => i.workspaceId)).toEqual(["ws_a", "ws_c", "ws_b"]);
   });
 });

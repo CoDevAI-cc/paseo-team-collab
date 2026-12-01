@@ -22,19 +22,29 @@ import {
   type MergedPullRequestPromptCandidate,
 } from "../shared/batch-archive.js";
 import {
+  DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+  DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
   SYSTEM_BOT_DEFAULT_NAME,
   SYSTEM_BOT_MEMBER_ID,
   type SavedSidebarView,
   type SidebarCustomFields,
   type SidebarDensityMode,
   type SidebarFacetFilters,
+  type SidebarFieldPlacement,
+  type SidebarFieldPlacementKey,
+  type SidebarIndentation,
   type SidebarLabelLimit,
+  type SidebarRowHeight,
+  type SidebarTextSize,
   type TeamMemberProfile,
 } from "../shared/contracts.js";
 import {
   EMPTY_SIDEBAR_FACET_FILTERS,
+  FIELD_PLACEMENT_TO_CUSTOM_FIELD,
   isEmptyFacetFilters,
   matchesFacetFilters,
+  resolveEffectiveFieldPlacements,
+  resolveSidebarDensityMetrics,
 } from "../shared/faceted-filters.js";
 import {
   hashIdentityColor,
@@ -94,6 +104,8 @@ import {
   getArchiveShortcutLabel,
   getHistoryShortcutLabels,
   isSoundDndActive,
+  reorderPinnedWorkspaces,
+  reorderSectionWorkspaces,
   setSoundDndMinutes,
   subscribeSidebarKeyboardShortcuts,
   subscribeWebOverlayDismiss,
@@ -156,6 +168,19 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   if (!prefs.densityModeUserSet && isCompactOrTouch) {
     effectiveDensityMode = "compact";
   }
+  const effectivePlacements = useMemo(
+    () =>
+      resolveEffectiveFieldPlacements(
+        effectiveDensityMode,
+        prefs.fieldPlacements,
+        prefs.customFields,
+      ),
+    [effectiveDensityMode, prefs.customFields, prefs.fieldPlacements],
+  );
+  const densityMetrics = useMemo(
+    () => resolveSidebarDensityMetrics(prefs.textSize, prefs.rowHeight, prefs.indentation),
+    [prefs.indentation, prefs.rowHeight, prefs.textSize],
+  );
 
   const {
     items,
@@ -187,6 +212,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const [pendingDropConfirm, setPendingDropConfirm] = useState<PendingDropConfirmation | null>(
     null,
   );
+  const [touchReorderTarget, setTouchReorderTarget] = useState<{
+    sectionId: string;
+    key: string;
+  } | null>(null);
 
   const pendingMineAfterPickRef = useRef(false);
   const userExplicitQuickFilterRef = useRef(false);
@@ -561,7 +590,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     hasFacetSelections;
   const hasResettableFilter = isSearchOrFilterActive || quickFilter !== "all";
   const activeDrag = useActiveWorkspaceDrag();
-  const isOwnerDragMode = Platform.OS === "web" && prefs.groupBy === "owner" && !batchMode;
+  const isOwnerDragMode =
+    Platform.OS === "web" && prefs.groupBy === "owner" && !batchMode && !prefs.manualOrder;
 
   const baseSections = useMemo(
     () =>
@@ -572,6 +602,9 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         actingMemberId,
         actingMemberTeams,
         includeEmptyMineGroup: Boolean(actingMemberId) && isOwnerDragMode && activeDrag !== null,
+        manualOrder: prefs.manualOrder,
+        pinnedOrder: prefs.pinnedOrder,
+        workspaceOrder: prefs.workspaceOrder,
         membersByHost,
         memberTodayByHost,
         memberBudgetByHost,
@@ -586,7 +619,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       memberTodayByHost,
       membersByHost,
       prefs.groupBy,
+      prefs.manualOrder,
+      prefs.pinnedOrder,
       prefs.sortBy,
+      prefs.workspaceOrder,
     ],
   );
 
@@ -656,9 +692,11 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
   const collapsedSet = useMemo(() => new Set(prefs.collapsedGroups), [prefs.collapsedGroups]);
 
+  const hasPinnedSection = useMemo(() => sections.some((sec) => sec.kind === "pinned"), [sections]);
+
   const collapsibleSectionIds = useMemo(
-    () => (prefs.groupBy === "none" ? [] : sections.map((sec) => sec.id)),
-    [prefs.groupBy, sections],
+    () => (prefs.groupBy === "none" && !hasPinnedSection ? [] : sections.map((sec) => sec.id)),
+    [hasPinnedSection, prefs.groupBy, sections],
   );
 
   const anySectionExpanded = useMemo(
@@ -685,6 +723,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const resolveSectionTitle = useCallback(
     (sec: SidebarGroupSection): string => {
       switch (sec.kind) {
+        case "pinned":
+          return t("sidebarView.groupPinned");
         case "mine":
           return t("sidebarView.groupMineTitle", { name: sec.title });
         case "team":
@@ -910,7 +950,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const activeListed = activeSection !== null;
   const isActiveSectionCollapsed = Boolean(
     activeSection &&
-    prefs.groupBy !== "none" &&
+    (prefs.groupBy !== "none" || hasPinnedSection) &&
     !isSearchOrFilterActive &&
     collapsedSet.has(activeSection.id),
   );
@@ -928,7 +968,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   );
   const isLatestSectionCollapsed = Boolean(
     latestSection &&
-    prefs.groupBy !== "none" &&
+    (prefs.groupBy !== "none" || hasPinnedSection) &&
     !isSearchOrFilterActive &&
     collapsedSet.has(latestSection.id),
   );
@@ -1088,25 +1128,97 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     return keys;
   }, [activeWorkspaceKey, prefs.pinnedKeys]);
 
+  const textSizeOptions: readonly { value: SidebarTextSize; label: string }[] = useMemo(
+    () => [
+      { value: "compact", label: t("sidebarView.densityAxisCompact") },
+      { value: "standard", label: t("sidebarView.densityAxisStandard") },
+      { value: "large", label: t("sidebarView.densityAxisLarge") },
+    ],
+    [t],
+  );
+
+  const rowHeightOptions: readonly { value: SidebarRowHeight; label: string }[] = useMemo(
+    () => [
+      { value: "compact", label: t("sidebarView.densityAxisCompact") },
+      { value: "standard", label: t("sidebarView.densityAxisStandard") },
+      { value: "comfortable", label: t("sidebarView.densityAxisComfortable") },
+    ],
+    [t],
+  );
+
+  const indentationOptions: readonly { value: SidebarIndentation; label: string }[] = useMemo(
+    () => [
+      { value: "compact", label: t("sidebarView.densityAxisTight") },
+      { value: "standard", label: t("sidebarView.densityAxisStandard") },
+      { value: "wide", label: t("sidebarView.densityAxisWide") },
+    ],
+    [t],
+  );
+
+  const fieldPlacementOptions: ReadonlyArray<{
+    key: SidebarFieldPlacementKey;
+    label: string;
+  }> = useMemo(
+    () => [
+      { key: "projectBranch", label: t("settings.customFieldProjectBranch") },
+      { key: "host", label: t("sidebarView.fieldHostBadge") },
+      { key: "owner", label: t("sidebarView.fieldOwnerBadge") },
+      { key: "urgency", label: t("sidebarView.fieldUrgencyBadge") },
+      { key: "guardSetup", label: t("settings.customFieldSetupStatus") },
+      { key: "labels", label: t("settings.customFieldLabels") },
+      { key: "prLinks", label: t("sidebarView.fieldPrLinks") },
+      { key: "linkedIssues", label: t("settings.customFieldLinkedIssues") },
+      { key: "ports", label: t("settings.customFieldPorts") },
+      { key: "modelAndMode", label: t("settings.customFieldModelAndMode") },
+      { key: "diffStat", label: t("settings.customFieldDiffStat") },
+      { key: "backgroundWork", label: t("settings.customFieldBackgroundWork") },
+      { key: "note", label: t("settings.customFieldNote") },
+      { key: "resultSummary", label: t("settings.customFieldResultSummary") },
+    ],
+    [t],
+  );
+
+  const placementChoices: readonly { value: SidebarFieldPlacement; label: string }[] = useMemo(
+    () => [
+      { value: "line2", label: t("sidebarView.placementLine2") },
+      { value: "line3", label: t("sidebarView.placementLine3") },
+      { value: "hidden", label: t("sidebarView.placementHidden") },
+    ],
+    [t],
+  );
+
   const customFieldToggleOptions: ReadonlyArray<{
     key: keyof SidebarCustomFields;
     label: string;
   }> = useMemo(
     () => [
-      { key: "showProjectBranch", label: t("settings.customFieldProjectBranch") },
       { key: "showProgressAndElapsed", label: t("settings.customFieldProgressElapsed") },
       { key: "showPrConflict", label: t("settings.customFieldPrConflict") },
-      { key: "showLinkedIssues", label: t("settings.customFieldLinkedIssues") },
-      { key: "showPorts", label: t("settings.customFieldPorts") },
-      { key: "showSetupStatus", label: t("settings.customFieldSetupStatus") },
-      { key: "showLabels", label: t("settings.customFieldLabels") },
-      { key: "showModelAndMode", label: t("settings.customFieldModelAndMode") },
-      { key: "showDiffStat", label: t("settings.customFieldDiffStat") },
-      { key: "showBackgroundWork", label: t("settings.customFieldBackgroundWork") },
-      { key: "showNote", label: t("settings.customFieldNote") },
-      { key: "showResultSummary", label: t("settings.customFieldResultSummary") },
     ],
     [t],
+  );
+
+  const handleSetFieldPlacement = useCallback(
+    (fieldKey: SidebarFieldPlacementKey, nextPlacement: SidebarFieldPlacement) => {
+      const linkedCustomKey = FIELD_PLACEMENT_TO_CUSTOM_FIELD[fieldKey];
+      updatePrefs((prev) => ({
+        densityMode: "custom",
+        densityModeUserSet: true,
+        fieldPlacements: {
+          ...prev.fieldPlacements,
+          [fieldKey]: nextPlacement,
+        },
+        ...(linkedCustomKey
+          ? {
+              customFields: {
+                ...prev.customFields,
+                [linkedCustomKey]: nextPlacement !== "hidden",
+              },
+            }
+          : {}),
+      }));
+    },
+    [updatePrefs],
   );
 
   const currentGroupLabel =
@@ -1177,7 +1289,11 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const hasCustomViewOptions =
     prefs.groupBy !== "owner" ||
     prefs.sortBy !== "recent" ||
+    prefs.manualOrder ||
     effectiveDensityMode !== defaultDensityForDevice ||
+    prefs.textSize !== "standard" ||
+    prefs.rowHeight !== "standard" ||
+    prefs.indentation !== "standard" ||
     !prefs.stickyHeaders ||
     prefs.sectionAgeLimitDays !== SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT;
 
@@ -1362,6 +1478,128 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const activeSectionId = activeSection?.id ?? null;
   const latestSectionId = latestSection?.id ?? null;
 
+  const cappedSectionsById = useMemo(() => {
+    const map = new Map<
+      string,
+      { visible: readonly SidebarWorkspaceItem[]; hiddenCount: number }
+    >();
+    for (const sec of sections) {
+      const cap = sectionCapFor(sec);
+      const applyAgeLimit =
+        !isSearchOrFilterActive && !expandedGroups.has(sec.id) && prefs.sectionAgeLimitDays > 0;
+      const capped = capSectionItems(sec.items, cap, {
+        ageLimitDays: applyAgeLimit ? prefs.sectionAgeLimitDays : 0,
+        alwaysVisibleKeys: alwaysVisibleSectionKeys,
+        keyOf: (it) => it.key,
+        activityMsOf: (it) => it.lastActivityAtMs,
+      });
+      map.set(sec.id, { visible: capped.visible, hiddenCount: capped.hiddenCount });
+    }
+    return map;
+  }, [
+    alwaysVisibleSectionKeys,
+    expandedGroups,
+    isSearchOrFilterActive,
+    prefs.sectionAgeLimitDays,
+    sectionCapFor,
+    sections,
+  ]);
+
+  useEffect(() => {
+    if (!touchReorderTarget) return;
+    if (batchMode) {
+      setTouchReorderTarget(null);
+      return;
+    }
+    const sec = sections.find((s) => s.id === touchReorderTarget.sectionId);
+    if (!sec || (sec.kind !== "pinned" && !prefs.manualOrder)) {
+      setTouchReorderTarget(null);
+      return;
+    }
+    const visible = cappedSectionsById.get(sec.id)?.visible ?? sec.items;
+    if (visible.length <= 1 || !visible.some((it) => it.key === touchReorderTarget.key)) {
+      setTouchReorderTarget(null);
+    }
+  }, [batchMode, cappedSectionsById, prefs.manualOrder, sections, touchReorderTarget]);
+
+  const applySectionReorder = useCallback(
+    (sectionId: string, fromKey: string, toKey: string, position?: "before" | "after") => {
+      const sec = sections.find((s) => s.id === sectionId);
+      if (!sec || fromKey === toKey) return;
+      const visible = cappedSectionsById.get(sectionId)?.visible ?? sec.items;
+      const visibleKeys = visible.map((it) => it.key);
+      const allKeys = sec.items.map((it) => it.key);
+      if (sec.kind === "pinned") {
+        reorderPinnedWorkspaces({
+          allPinnedKeys: allKeys,
+          visibleKeys,
+          fromKey,
+          toKey,
+          position,
+        });
+      } else {
+        reorderSectionWorkspaces({
+          sectionId,
+          allSectionKeys: allKeys,
+          visibleKeys,
+          fromKey,
+          toKey,
+          position,
+        });
+      }
+    },
+    [cappedSectionsById, sections],
+  );
+
+  const handleMoveUp = useCallback(
+    (sectionId: string, key: string) => {
+      const sec = sections.find((s) => s.id === sectionId);
+      if (!sec) return;
+      const visible = cappedSectionsById.get(sectionId)?.visible ?? sec.items;
+      const idx = visible.findIndex((it) => it.key === key);
+      if (idx <= 0) return;
+      const prevKey = visible[idx - 1]?.key;
+      if (prevKey) {
+        applySectionReorder(sectionId, key, prevKey, "before");
+      }
+    },
+    [applySectionReorder, cappedSectionsById, sections],
+  );
+
+  const handleMoveDown = useCallback(
+    (sectionId: string, key: string) => {
+      const sec = sections.find((s) => s.id === sectionId);
+      if (!sec) return;
+      const visible = cappedSectionsById.get(sectionId)?.visible ?? sec.items;
+      const idx = visible.findIndex((it) => it.key === key);
+      if (idx === -1 || idx >= visible.length - 1) return;
+      const nextKey = visible[idx + 1]?.key;
+      if (nextKey) {
+        applySectionReorder(sectionId, key, nextKey, "after");
+      }
+    },
+    [applySectionReorder, cappedSectionsById, sections],
+  );
+
+  const handleToggleTouchReorder = useCallback((sectionId: string, key: string) => {
+    setTouchReorderTarget((prev) =>
+      prev && prev.sectionId === sectionId && prev.key === key ? null : { sectionId, key },
+    );
+  }, []);
+
+  const handleTouchReorderMoveTo = useCallback(
+    (sectionId: string, targetKey: string) => {
+      if (!touchReorderTarget || touchReorderTarget.sectionId !== sectionId) {
+        return;
+      }
+      if (touchReorderTarget.key !== targetKey) {
+        applySectionReorder(sectionId, touchReorderTarget.key, targetKey);
+      }
+      setTouchReorderTarget(null);
+    },
+    [applySectionReorder, touchReorderTarget],
+  );
+
   const renderSectionRows = useCallback(
     (section: SidebarGroupSection, items: readonly SidebarWorkspaceItem[]) => {
       if (items.length === 0) {
@@ -1383,13 +1621,19 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         (section.kind === "mine" || section.kind === "member" || section.kind === "bot");
       const rowActiveKey = section.id === activeSectionId ? activeWorkspaceKey : null;
       const rowLatestKey = section.id === latestSectionId ? latestSectionItem?.key : undefined;
-      return items.map((wsItem) => {
+      const sectionReorderEnabled =
+        !batchMode && items.length > 1 && (section.kind === "pinned" || prefs.manualOrder);
+      const allowRowBodyReorderDrag =
+        Platform.OS === "web" && prefs.manualOrder && section.kind !== "pinned";
+      const isTouchSectionActive = touchReorderTarget?.sectionId === section.id;
+      return items.map((wsItem, rowIndex) => {
         const rowMenuKey = `${section.id}\u0000${wsItem.key}`;
         const isRowMenuOpen = activeRowMenuKey === rowMenuKey;
         return (
           <SidebarWorkspaceRow
             key={wsItem.key}
             item={wsItem}
+            sectionId={section.id}
             active={wsItem.key === activeWorkspaceKey}
             isMenuOpen={isRowMenuOpen}
             actingMemberId={actingMemberId}
@@ -1399,12 +1643,27 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             hideOwnerInRow={hideOwnerInRow}
             titleLines={prefs.titleLines}
             densityMode={effectiveDensityMode}
+            textSize={prefs.textSize}
+            rowHeight={prefs.rowHeight}
+            indentation={prefs.indentation}
             customFields={prefs.customFields}
+            fieldPlacements={prefs.fieldPlacements}
             labelLimit={prefs.labelLimit}
             batchSelectMode={batchMode}
             batchSelected={batchSelectedSet.has(wsItem.key)}
             onToggleBatchSelect={handleToggleBatchSelectKey}
             dragEnabled={isOwnerDragMode && wsItem.teamCollabEnabledOnHost}
+            reorderEnabled={sectionReorderEnabled}
+            allowRowBodyReorderDrag={allowRowBodyReorderDrag}
+            isTouchReordering={isTouchSectionActive && touchReorderTarget?.key === wsItem.key}
+            isTouchReorderActiveInSection={isTouchSectionActive}
+            canMoveUp={rowIndex > 0}
+            canMoveDown={rowIndex < items.length - 1}
+            onMoveUp={handleMoveUp}
+            onMoveDown={handleMoveDown}
+            onToggleTouchReorder={handleToggleTouchReorder}
+            onTouchReorderMoveTo={handleTouchReorderMoveTo}
+            onDropReorder={applySectionReorder}
             nowMs={nowMs}
             theme={theme}
             layout={layout}
@@ -1430,15 +1689,20 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       activeRowMenuKey,
       activeSectionId,
       activeWorkspaceKey,
+      applySectionReorder,
       batchMode,
       batchSelectedSet,
       connectedHostCount,
       effectiveDensityMode,
+      handleMoveDown,
+      handleMoveUp,
       handleOpenHandoffForItem,
       handleOpenSettings,
       handleOpenWorkspaceItem,
       handleToggleBatchSelectKey,
       handleToggleRowMenu,
+      handleToggleTouchReorder,
+      handleTouchReorderMoveTo,
       isOwnerDragMode,
       labelColorsByHost,
       latestSectionId,
@@ -1447,14 +1711,20 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       membersByHost,
       nowMs,
       prefs.customFields,
+      prefs.fieldPlacements,
       prefs.groupBy,
+      prefs.indentation,
       prefs.labelLimit,
+      prefs.manualOrder,
+      prefs.rowHeight,
+      prefs.textSize,
       prefs.titleLines,
       setActiveRowNode,
       setLatestRowNode,
       setOpenMenuRowNode,
       t,
       theme,
+      touchReorderTarget,
     ],
   );
 
@@ -1524,7 +1794,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
     for (let idx = 0; idx < sections.length; idx += 1) {
       const sec = sections[idx]!;
-      const showHeader = prefs.groupBy !== "none";
+      const showHeader = prefs.groupBy !== "none" || hasPinnedSection;
       const isCollapsed = showHeader && !isSearchOrFilterActive && collapsedSet.has(sec.id);
       const hasOpenRowMenu =
         activeRowMenuKey !== null && activeRowMenuKey.startsWith(`${sec.id}\u0000`);
@@ -1555,6 +1825,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                 isSearchOrFilterActive={isSearchOrFilterActive}
                 isCompactOrTouch={isCompactOrTouch}
                 isDark={isDark}
+                headerFontSize={densityMetrics.sectionHeaderFontSize}
                 mono={mono}
                 theme={theme}
                 onToggle={() => {
@@ -1569,17 +1840,9 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       }
 
       if (!isCollapsed) {
-        const cap = sectionCapFor(sec);
-        const applyAgeLimit =
-          !isSearchOrFilterActive && !expandedGroups.has(sec.id) && prefs.sectionAgeLimitDays > 0;
-        const capped = capSectionItems(sec.items, cap, {
-          ageLimitDays: applyAgeLimit ? prefs.sectionAgeLimitDays : 0,
-          alwaysVisibleKeys: alwaysVisibleSectionKeys,
-          keyOf: (it) => it.key,
-          activityMsOf: (it) => it.lastActivityAtMs,
-        });
-        const visibleItems = capped.visible;
-        const hiddenCount = capped.hiddenCount;
+        const capped = cappedSectionsById.get(sec.id);
+        const visibleItems = capped?.visible ?? sec.items;
+        const hiddenCount = capped?.hiddenCount ?? 0;
         entries.push({
           key: `body:${sec.id}`,
           sticky: false,
@@ -1592,7 +1855,12 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               theme={theme}
               onDropWorkspace={handleDropWorkspaceOnSection}
             >
-              <View style={styles.sectionRowsStack}>
+              <View
+                style={[
+                  styles.sectionRowsStack,
+                  { paddingHorizontal: densityMetrics.sectionRowsPaddingHorizontal },
+                ]}
+              >
                 {renderSectionRows(sec, visibleItems)}
                 {hiddenCount > 0 ? (
                   <ShowMoreRow
@@ -1615,11 +1883,14 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     alwaysVisibleSectionKeys,
     closeAllMenus,
     collapsedSet,
+    densityMetrics.sectionHeaderFontSize,
+    densityMetrics.sectionRowsPaddingHorizontal,
     emptyStateView,
     expandedGroups,
     handleDropWorkspaceOnSection,
     handleOpenUsageForMember,
     handleShowMore,
+    hasPinnedSection,
     isCompactOrTouch,
     isDark,
     isOwnerDragMode,
@@ -1971,7 +2242,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               icon={anySectionExpanded ? "FoldVertical" : "UnfoldVertical"}
               label={anySectionExpanded ? t("sidebarView.collapseAll") : t("sidebarView.expandAll")}
               disabled={
-                prefs.groupBy === "none" ||
+                (prefs.groupBy === "none" && !hasPinnedSection) ||
                 collapsibleSectionIds.length === 0 ||
                 isSearchOrFilterActive
               }
@@ -2112,7 +2383,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             {openDropdown === "viewOptions" ? (
               <ScrollView
                 keyboardShouldPersistTaps="handled"
-                style={{ maxHeight: isCompactOrTouch ? 360 : 320 }}
+                style={{ maxHeight: isCompactOrTouch ? 420 : 380 }}
               >
                 <Text
                   numberOfLines={1}
@@ -2156,6 +2427,24 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                     }}
                   />
                 ))}
+                <DropdownChoiceItem
+                  icon={prefs.manualOrder ? "Check" : "GripVertical"}
+                  label={t("sidebarView.manualOrderToggle")}
+                  selected={prefs.manualOrder}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => updatePrefs((prev) => ({ manualOrder: !prev.manualOrder }))}
+                />
+                {prefs.manualOrder && Object.keys(prefs.workspaceOrder).length > 0 ? (
+                  <DropdownChoiceItem
+                    icon="RotateCcw"
+                    label={t("sidebarView.resetManualOrder")}
+                    selected={false}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() => updatePrefs({ workspaceOrder: {} })}
+                  />
+                ) : null}
 
                 <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
                 <Text
@@ -2177,6 +2466,38 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                     }
                   />
                 ))}
+
+                <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("sidebarView.densityMetricsHeading")}
+                </Text>
+                <CompactSegmentedRow
+                  label={t("sidebarView.textSizeLabel")}
+                  options={textSizeOptions}
+                  value={prefs.textSize}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onChange={(val) => updatePrefs({ textSize: val })}
+                />
+                <CompactSegmentedRow
+                  label={t("sidebarView.rowHeightLabel")}
+                  options={rowHeightOptions}
+                  value={prefs.rowHeight}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onChange={(val) => updatePrefs({ rowHeight: val })}
+                />
+                <CompactSegmentedRow
+                  label={t("sidebarView.indentationLabel")}
+                  options={indentationOptions}
+                  value={prefs.indentation}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onChange={(val) => updatePrefs({ indentation: val })}
+                />
 
                 {effectiveDensityMode !== "compact" ? (
                   <>
@@ -2203,6 +2524,24 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                   </>
                 ) : null}
 
+                <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("sidebarView.fieldPlacementHeading")}
+                </Text>
+                {fieldPlacementOptions.map((field) => (
+                  <FieldPlacementPickerRow
+                    key={field.key}
+                    label={field.label}
+                    value={effectivePlacements[field.key]}
+                    choices={placementChoices}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onChange={(nextVal) => handleSetFieldPlacement(field.key, nextVal)}
+                  />
+                ))}
                 {effectiveDensityMode === "custom" ? (
                   <>
                     <View
@@ -2235,6 +2574,28 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                         />
                       );
                     })}
+                    <DropdownChoiceItem
+                      icon="RotateCcw"
+                      label={t("sidebarView.resetFieldPlacement")}
+                      selected={false}
+                      isCompactOrTouch={isCompactOrTouch}
+                      theme={theme}
+                      onPress={() =>
+                        updatePrefs((prev) => {
+                          const nextCustomFields = { ...prev.customFields };
+                          for (const customKey of Object.values(FIELD_PLACEMENT_TO_CUSTOM_FIELD)) {
+                            if (customKey) {
+                              nextCustomFields[customKey] =
+                                DEFAULT_SIDEBAR_CUSTOM_FIELDS[customKey];
+                            }
+                          }
+                          return {
+                            fieldPlacements: { ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS },
+                            customFields: nextCustomFields,
+                          };
+                        })
+                      }
+                    />
                   </>
                 ) : null}
 
@@ -2738,6 +3099,7 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
   isSearchOrFilterActive,
   isCompactOrTouch,
   isDark,
+  headerFontSize,
   mono,
   theme,
   onToggle,
@@ -2750,6 +3112,7 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
   isSearchOrFilterActive: boolean;
   isCompactOrTouch: boolean;
   isDark: boolean;
+  headerFontSize: number;
   mono: string;
   theme: PluginTheme;
   onToggle(): void;
@@ -2797,7 +3160,10 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
 
   let leadingIcon: string | null = null;
   let leadingColor = theme.colors.foregroundMuted;
-  if (section.kind === "mine") {
+  if (section.kind === "pinned") {
+    leadingIcon = "Pin";
+    leadingColor = theme.colors.accent;
+  } else if (section.kind === "mine") {
     leadingIcon = "UserCheck";
     leadingColor = theme.colors.accent;
   } else if (section.kind === "team") {
@@ -2891,6 +3257,7 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
             styles.sectionHeaderTitle,
             {
               color: titleColor,
+              fontSize: headerFontSize,
             },
           ]}
         >
@@ -3248,6 +3615,147 @@ const DropdownChoiceItem = memo(function DropdownChoiceItem({
   );
 });
 
+const CompactSegmentedRow = memo(function CompactSegmentedRow<T extends string>({
+  label,
+  options,
+  value,
+  isCompactOrTouch,
+  theme,
+  onChange,
+}: {
+  label: string;
+  options: readonly { value: T; label: string }[];
+  value: T;
+  isCompactOrTouch: boolean;
+  theme: PluginTheme;
+  onChange(next: T): void;
+}) {
+  return (
+    <View style={styles.compactAxisBlock}>
+      <Text numberOfLines={1} style={[styles.compactAxisLabel, { color: theme.colors.foreground }]}>
+        {label}
+      </Text>
+      <View
+        style={[
+          styles.compactSegmentedTrack,
+          {
+            backgroundColor: theme.colors.surface0,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        {options.map((opt) => {
+          const selected = opt.value === value;
+          return (
+            <Pressable
+              key={opt.value}
+              accessibilityRole="button"
+              accessibilityState={{ selected }}
+              accessibilityLabel={`${label}: ${opt.label}`}
+              onPress={() => onChange(opt.value)}
+              style={({ pressed }) => [
+                styles.compactSegmentedBtn,
+                {
+                  minHeight: isCompactOrTouch ? 26 : 22,
+                  backgroundColor: selected ? theme.colors.surface2 : "transparent",
+                },
+                pressed && styles.pressedDim,
+              ]}
+            >
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.compactSegmentedText,
+                  {
+                    color: selected ? theme.colors.accent : theme.colors.foregroundMuted,
+                    fontWeight: selected ? "500" : "400",
+                  },
+                ]}
+              >
+                {opt.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    </View>
+  );
+}) as <T extends string>(props: {
+  label: string;
+  options: readonly { value: T; label: string }[];
+  value: T;
+  isCompactOrTouch: boolean;
+  theme: PluginTheme;
+  onChange(next: T): void;
+}) => React.ReactElement;
+
+const FieldPlacementPickerRow = memo(function FieldPlacementPickerRow({
+  label,
+  value,
+  choices,
+  isCompactOrTouch,
+  theme,
+  onChange,
+}: {
+  label: string;
+  value: SidebarFieldPlacement;
+  choices: readonly { value: SidebarFieldPlacement; label: string }[];
+  isCompactOrTouch: boolean;
+  theme: PluginTheme;
+  onChange(next: SidebarFieldPlacement): void;
+}) {
+  return (
+    <View style={[styles.placementRow, { minHeight: isCompactOrTouch ? 30 : 26 }]}>
+      <Text numberOfLines={1} style={[styles.placementLabel, { color: theme.colors.foreground }]}>
+        {label}
+      </Text>
+      <View
+        style={[
+          styles.placementTrack,
+          {
+            backgroundColor: theme.colors.surface0,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        {choices.map((ch) => {
+          const selected = ch.value === value;
+          return (
+            <Pressable
+              key={ch.value}
+              accessibilityRole="button"
+              accessibilityState={{ selected }}
+              accessibilityLabel={`${label}: ${ch.label}`}
+              onPress={() => onChange(ch.value)}
+              style={({ pressed }) => [
+                styles.placementPill,
+                {
+                  minHeight: isCompactOrTouch ? 22 : 18,
+                  backgroundColor: selected ? theme.colors.surface2 : "transparent",
+                },
+                pressed && styles.pressedDim,
+              ]}
+            >
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.placementPillText,
+                  {
+                    color: selected ? theme.colors.accent : theme.colors.foregroundMuted,
+                    fontWeight: selected ? "500" : "400",
+                  },
+                ]}
+              >
+                {ch.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    </View>
+  );
+});
+
 const ShowMoreRow = memo(function ShowMoreRow({
   hiddenCount,
   isCompactOrTouch,
@@ -3462,14 +3970,73 @@ const styles = StyleSheet.create({
     position: "absolute",
     top: "100%",
     marginTop: 4,
-    minWidth: 196,
-    maxWidth: 268,
+    minWidth: 212,
+    maxWidth: 288,
     padding: 4,
     borderRadius: 8,
     borderWidth: 1,
     gap: 2,
     zIndex: 80,
     elevation: 8,
+  },
+  compactAxisBlock: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    gap: 4,
+  },
+  compactAxisLabel: {
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  compactSegmentedTrack: {
+    flexDirection: "row",
+    alignItems: "center",
+    padding: 2,
+    borderRadius: 6,
+    borderWidth: 1,
+    gap: 2,
+  },
+  compactSegmentedBtn: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 6,
+    borderRadius: 4,
+  },
+  compactSegmentedText: {
+    fontSize: 11,
+  },
+  placementRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  placementLabel: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 11,
+    fontWeight: "400",
+  },
+  placementTrack: {
+    flexDirection: "row",
+    alignItems: "center",
+    padding: 2,
+    borderRadius: 6,
+    borderWidth: 1,
+    gap: 2,
+    flexShrink: 0,
+  },
+  placementPill: {
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 6,
+    borderRadius: 4,
+  },
+  placementPillText: {
+    fontSize: 10,
   },
   toolbarDropdownLeft: {
     left: 8,
