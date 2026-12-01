@@ -248,13 +248,43 @@ function mergedPrPromptListsEqual(
     return false;
   }
   for (let i = 0; i < a.length; i += 1) {
+    const itemA = a[i].item;
+    const itemB = b[i].item;
+    const crA = a[i].changeRequest;
+    const crB = b[i].changeRequest;
     if (
       a[i].dismissKey !== b[i].dismissKey ||
-      a[i].item.key !== b[i].item.key ||
-      a[i].item.title !== b[i].item.title ||
-      a[i].changeRequest.url !== b[i].changeRequest.url ||
-      a[i].changeRequest.state !== b[i].changeRequest.state ||
-      a[i].changeRequest.number !== b[i].changeRequest.number
+      crA.url !== crB.url ||
+      crA.state !== crB.state ||
+      crA.number !== crB.number ||
+      crA.forgeKind !== crB.forgeKind ||
+      crA.isAuthoritative !== crB.isAuthoritative
+    ) {
+      return false;
+    }
+    if (itemA === itemB) {
+      continue;
+    }
+    if (
+      itemA.key !== itemB.key ||
+      itemA.hostId !== itemB.hostId ||
+      itemA.workspaceId !== itemB.workspaceId ||
+      itemA.title !== itemB.title ||
+      itemA.agentStatus !== itemB.agentStatus ||
+      itemA.runningAgentCount !== itemB.runningAgentCount ||
+      (itemA.triage?.runningCount ?? null) !== (itemB.triage?.runningCount ?? null) ||
+      (itemA.triage?.delegatedRunningCount ?? null) !==
+        (itemB.triage?.delegatedRunningCount ?? null) ||
+      itemA.gitStateKnown !== itemB.gitStateKnown ||
+      itemA.gitDirty !== itemB.gitDirty ||
+      (itemA.gitAhead ?? 0) !== (itemB.gitAhead ?? 0) ||
+      itemA.projectKind !== itemB.projectKind ||
+      itemA.isWorktree !== itemB.isWorktree ||
+      itemA.teamCollabEnabledOnHost !== itemB.teamCollabEnabledOnHost ||
+      (itemA.owner?.id ?? null) !== (itemB.owner?.id ?? null) ||
+      (itemA.changeRequest?.isAuthoritative ?? null) !==
+        (itemB.changeRequest?.isAuthoritative ?? null) ||
+      (itemA.changeRequest?.state ?? null) !== (itemB.changeRequest?.state ?? null)
     ) {
       return false;
     }

@@ -1185,7 +1185,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
   const handleShippedArchivePrompt = useCallback(
     (candidate: MergedPullRequestPromptCandidate) => {
-      const classification = classifyBatchArchiveCandidate(candidate.item, actingMemberId);
+      const liveItem = itemsByKey.get(candidate.item.key) ?? candidate.item;
+      const classification = classifyBatchArchiveCandidate(liveItem, actingMemberId);
       if (classification.tier === "forbidden") {
         toast.show(t("sidebarRow.batchForbiddenRunningHint"), { variant: "warning" });
         return;
@@ -1193,12 +1194,12 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       if (classification.tier === "risky_manual") {
         dismissMergedPrPrompt(candidate.dismissKey);
         setBatchMode(true);
-        setBatchSelectedKeys([candidate.item.key]);
+        setBatchSelectedKeys([liveItem.key]);
         return;
       }
       try {
-        const client = getPaseoClient(candidate.item.hostId);
-        void client.workspaces.archive(candidate.item.workspaceId).then(
+        const client = getPaseoClient(liveItem.hostId);
+        void client.workspaces.archive(liveItem.workspaceId).then(
           (res) => {
             const check = verifyWorkspaceArchiveResult(res);
             if (check.ok) {
@@ -1218,7 +1219,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         toast.error(t("sidebarRow.toastArchiveFailed", { error: msg }));
       }
     },
-    [actingMemberId, t, toast],
+    [actingMemberId, itemsByKey, t, toast],
   );
 
   const handleToggleSearch = useCallback(() => {
@@ -2139,8 +2140,9 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           mono={mono}
           theme={theme}
           onOpen={() => {
+            const liveItem = itemsByKey.get(topMergedPrompt.item.key) ?? topMergedPrompt.item;
             dismissMergedPrPrompt(topMergedPrompt.dismissKey);
-            handleOpenWorkspaceItem(topMergedPrompt.item);
+            handleOpenWorkspaceItem(liveItem);
           }}
           onArchive={() => handleShippedArchivePrompt(topMergedPrompt)}
           onDismiss={() => dismissMergedPrPrompt(topMergedPrompt.dismissKey)}
