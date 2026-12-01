@@ -17,7 +17,7 @@ git push origin main v0.1.1
 ```
 
 - **Tag 一致性校验**：推送 `v*` Tag 会自动触发 [`.github/workflows/release.yml`](./.github/workflows/release.yml)，校验 Tag 格式符合 `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$` 且 `tag === "v" + package.json.version`，通过全量校验后生成 GitHub Release 并附带 `.tgz` 分发包。
-- **注册表 pin（git 源插件，手动）**：Paseo Registry 对 git 源插件只记录**审核通过时的 commit 快照**（`artifact.commit`），之后再 bump 版本、打 Tag 对注册表完全不可见；只有 npm 源才有自动更新 PR。因此**顺序必须是：先 `git push origin main vX.Y.Z`，再到 `getpaseo/plugins` 仓库提交或更新审核 PR，并在请求中显式写明目标 ref `vX.Y.Z`**。注册表没有独立的 version 字段，插件 UI 显示的版本完全由 pin 的 commit 对应的 `package.json` 派生。推送 Tag 后 `release.yml` 会运行 `npm run registry:check` 并在 pin 落后时给出 warning。
+- **注册表同步（git 源插件）**：Paseo Registry 对 git 源插件只记录审核通过时的 commit 快照（`artifact.commit`），`getpaseo/plugins` 的 `bump.yml` 仅自动检测 npm 源。为实现发版自动同步，本仓库提供 `npm run registry:sync`（`scripts/sync-paseo-registry.mjs`）：当仓库 Secrets 中配置了具备 fork 与 PR 权限的 `REGISTRY_PR_TOKEN` 时，`release.yml` 会在发版后自动向 `getpaseo/plugins` 提交更新 `plugins/codevai-cc/team-collab.json` 的 Bump PR；未配置时则运行 `npm run registry:check` 并在 pin 落后时给出 warning，需手动在 `getpaseo/plugins` 提交或请求 re-pin 至 `vX.Y.Z`。
 
 ## 2. Paseo 兼容性与 Schema 演进规则
 
@@ -53,9 +53,13 @@ npm run pack:check
 # 1. 注册表 pin 必须与 Tag 一致（package.json ↔ origin tag ↔ registry artifact.commit）
 npm run registry:check
 
-# 2. 不一致时：在 getpaseo/plugins 审核 PR 中回复目标 ref（如 v0.1.1）请求重新 pin，然后重跑检查
+# 2. 不一致时：自动向 getpaseo/plugins 提交 Bump PR（需 Classic PAT public_repo 权限，或配置仓库 Secret REGISTRY_PR_TOKEN）
+npm run registry:sync -- --dry-run
+npm run registry:sync -- --tag v0.1.1
 
-# 3. 各宿主机更新并重载
+# 3. 若未配置自动化 Token，也可在 getpaseo/plugins 审核 PR 中回复目标 ref（如 v0.1.1）请求重新 pin，然后重跑检查
+
+# 4. 各宿主机更新并重载
 paseo plugin update team-collab
 paseo plugin reload team-collab
 paseo plugin logs team-collab

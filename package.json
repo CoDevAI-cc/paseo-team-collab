@@ -44,6 +44,7 @@
     "pack:check": "npm pack --dry-run --ignore-scripts",
     "preview": "vite --config preview/vite.config.ts --host 127.0.0.1",
     "registry:check": "node scripts/registry-pin-check.mjs",
+    "registry:sync": "node scripts/sync-paseo-registry.mjs",
     "screenshots": "node scripts/capture-screenshots.mjs",
     "promo:draft": "node scripts/generate-release-promo.mjs"
   },
