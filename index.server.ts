@@ -19,8 +19,10 @@ import { SoundAlertHub } from "./server/sound-alert-hub.js";
 import { TriageMonitor } from "./server/triage-monitor.js";
 import { UsageLedger } from "./server/usage-ledger.js";
 import {
+  appearanceSettings,
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  groupsSettings,
   normalizeTeamSlug,
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
@@ -175,6 +177,8 @@ export default function contribute(
   options?: ContributeTeamCollabOptions,
 ) {
   const settingsHandle = server.registerSettings(teamCollabSettings);
+  server.registerSettings(groupsSettings);
+  server.registerSettings(appearanceSettings);
   let cachedSettings: TeamCollabSettings = { ...DEFAULT_TEAM_COLLAB_SETTINGS };
   let cachedSoundSettingsRevision: string | null = null;
   let hasLiveSubscriptionState = false;

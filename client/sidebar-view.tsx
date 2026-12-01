@@ -48,26 +48,43 @@ import {
   SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT,
   SIDEBAR_SECTION_ROW_LIMIT_DEFAULT,
 } from "../shared/contracts.js";
+import { parentOf, subgroupsOf, topLevelGroups, type Group } from "../shared/groups.js";
 import {
+  buildProjectGroupTree,
+  collectProjectTreeCollapseIds,
   computeMemberTriageCounts,
   computeQuickFilterCounts,
   computeSecondaryAlertCount,
+  groupCollapseId,
   groupSidebarItems,
   matchesQuickFilter,
   matchesSidebarSearch,
+  projectCollapseId,
   requiresTeammateRunningConfirmation,
   resolveInitialSidebarQuickFilter,
   resolveMemberTeams,
   resolveQuickFilterOnMemberHydration,
   resolveQuickFilterOnPerspectiveChange,
   resolveSectionUrgency,
+  resolveWorkspaceAncestorCollapseIds,
+  UNCATEGORIZED_PROJECT_KEY,
   type SidebarGroupBy,
   type SidebarGroupSection,
+  type SidebarProjectBucket,
   type SidebarQuickFilter,
   type SidebarSortBy,
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
+import { useAppearance } from "./appearance.js";
 import { BatchArchiveBar } from "./batch-archive-bar.js";
+import {
+  AppearanceEditorModal,
+  GroupEditorModal,
+  HeadingMark,
+  headingNameColor,
+} from "./group-editor.js";
+import { GroupMenuModal } from "./group-menu.js";
+import { useGroups } from "./groups.js";
 import {
   getTeamCollabHostEntry,
   openHostHandoffPanel,
@@ -75,6 +92,8 @@ import {
 } from "./host-registry.js";
 import { messages } from "./messages.js";
 import { TurningChevron } from "./motion.js";
+import { MoveGroupModal, MoveProjectModal, type ProjectTarget } from "./move-project.js";
+import { ProjectMenuModal, type ProjectMenuTarget } from "./project-menu.js";
 import {
   assignCrossHostWorkspace,
   dismissMergedPrPrompt,
@@ -99,10 +118,14 @@ import {
   subscribeWebOverlayDismiss,
   toggleCollapsedGroup,
   toggleSoundMuted,
+  useActiveProjectDrag,
   useActiveWorkspaceDrag,
   useDefaultMemberId,
   useSidebarPreferences,
   useWebOwnerDropTarget,
+  useWebProjectDragSource,
+  useWebProjectDropTarget,
+  type SidebarProjectDragPayload,
   type SidebarWorkspaceDragPayload,
 } from "./web.js";
 
@@ -160,6 +183,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const {
     items,
     workspaceRefsByKey,
+    projectRefsByKey,
     membersByHost,
     memberTodayByHost,
     memberBudgetByHost,
@@ -170,6 +194,23 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     primaryHostEntry,
     connectedHostCount,
   } = useAggregatedSidebarWorkspaces(30_000, actingMemberId);
+
+  const { groups: groupsDoc, moveProject, reorderProject } = useGroups();
+  const { state: appearanceState, projectAppearance, setProjectAppearance } = useAppearance();
+
+  const [groupEditorState, setGroupEditorState] = useState<{
+    open: boolean;
+    group: Group | null;
+    parentId: string | null;
+    assignProjectKey: string | null;
+  }>({ open: false, group: null, parentId: null, assignProjectKey: null });
+  const [groupMenuId, setGroupMenuId] = useState<string | null>(null);
+  const [movingGroup, setMovingGroup] = useState<Group | null>(null);
+  const [projectMenuTarget, setProjectMenuTarget] = useState<ProjectMenuTarget | null>(null);
+  const [movingProject, setMovingProject] = useState<ProjectTarget | null>(null);
+  const [editingProjectAppearance, setEditingProjectAppearance] = useState<ProjectTarget | null>(
+    null,
+  );
 
   const [quickFilter, setQuickFilter] = useState<SidebarQuickFilter>(() =>
     resolveInitialSidebarQuickFilter(actingMemberId),
@@ -561,21 +602,56 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     hasFacetSelections;
   const hasResettableFilter = isSearchOrFilterActive || quickFilter !== "all";
   const activeDrag = useActiveWorkspaceDrag();
+  const activeProjectDrag = useActiveProjectDrag();
   const isOwnerDragMode = Platform.OS === "web" && prefs.groupBy === "owner" && !batchMode;
+  const isProjectDragMode = Platform.OS === "web" && prefs.groupBy === "project" && !batchMode;
+
+  const projectTree = useMemo(
+    () =>
+      prefs.groupBy === "project"
+        ? buildProjectGroupTree({
+            items: filteredItems,
+            groupsDoc,
+            sortBy: prefs.sortBy,
+            hideEmptyGroups: isSearchOrFilterActive,
+          })
+        : null,
+    [filteredItems, groupsDoc, isSearchOrFilterActive, prefs.groupBy, prefs.sortBy],
+  );
 
   const baseSections = useMemo(
     () =>
-      groupSidebarItems({
-        items: filteredItems,
-        groupBy: prefs.groupBy,
-        sortBy: prefs.sortBy,
-        actingMemberId,
-        actingMemberTeams,
-        includeEmptyMineGroup: Boolean(actingMemberId) && isOwnerDragMode && activeDrag !== null,
-        membersByHost,
-        memberTodayByHost,
-        memberBudgetByHost,
-      }),
+      prefs.groupBy === "project" && projectTree
+        ? [
+            ...projectTree.topGroups.flatMap((top) => [
+              ...top.directProjects,
+              ...top.subgroups.flatMap((sub) => sub.projects),
+            ]),
+            ...projectTree.ungroupedProjects,
+          ].map(
+            (proj): SidebarGroupSection => ({
+              id: projectCollapseId(proj.projectKey),
+              kind: "project",
+              title: proj.title,
+              hostId: proj.hostId,
+              runningCount: proj.runningCount,
+              actionableCount: proj.actionableCount,
+              unreadCount: proj.unreadCount,
+              items: proj.items,
+            }),
+          )
+        : groupSidebarItems({
+            items: filteredItems,
+            groupBy: prefs.groupBy,
+            sortBy: prefs.sortBy,
+            actingMemberId,
+            actingMemberTeams,
+            includeEmptyMineGroup:
+              Boolean(actingMemberId) && isOwnerDragMode && activeDrag !== null,
+            membersByHost,
+            memberTodayByHost,
+            memberBudgetByHost,
+          }),
     [
       actingMemberId,
       actingMemberTeams,
@@ -587,6 +663,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       membersByHost,
       prefs.groupBy,
       prefs.sortBy,
+      projectTree,
     ],
   );
 
@@ -656,10 +733,15 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
   const collapsedSet = useMemo(() => new Set(prefs.collapsedGroups), [prefs.collapsedGroups]);
 
-  const collapsibleSectionIds = useMemo(
-    () => (prefs.groupBy === "none" ? [] : sections.map((sec) => sec.id)),
-    [prefs.groupBy, sections],
-  );
+  const collapsibleSectionIds = useMemo(() => {
+    if (prefs.groupBy === "none") {
+      return [];
+    }
+    if (prefs.groupBy === "project" && projectTree) {
+      return collectProjectTreeCollapseIds(projectTree);
+    }
+    return sections.map((sec) => sec.id);
+  }, [prefs.groupBy, projectTree, sections]);
 
   const anySectionExpanded = useMemo(
     () => collapsibleSectionIds.some((id) => !collapsedSet.has(id)),
@@ -908,11 +990,20 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   );
 
   const activeListed = activeSection !== null;
+  const activeProjectAncestors = useMemo(
+    () =>
+      prefs.groupBy === "project" && projectTree
+        ? resolveWorkspaceAncestorCollapseIds(projectTree, activeWorkspaceKey)
+        : [],
+    [activeWorkspaceKey, prefs.groupBy, projectTree],
+  );
   const isActiveSectionCollapsed = Boolean(
     activeSection &&
     prefs.groupBy !== "none" &&
     !isSearchOrFilterActive &&
-    collapsedSet.has(activeSection.id),
+    (prefs.groupBy === "project"
+      ? activeProjectAncestors.some((id) => collapsedSet.has(id))
+      : collapsedSet.has(activeSection.id)),
   );
 
   const latestSectionItem = useMemo(
@@ -926,11 +1017,20 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         : null,
     [latestSectionItem, sections],
   );
+  const latestProjectAncestors = useMemo(
+    () =>
+      prefs.groupBy === "project" && projectTree && latestSectionItem
+        ? resolveWorkspaceAncestorCollapseIds(projectTree, latestSectionItem.key)
+        : [],
+    [latestSectionItem, prefs.groupBy, projectTree],
+  );
   const isLatestSectionCollapsed = Boolean(
     latestSection &&
     prefs.groupBy !== "none" &&
     !isSearchOrFilterActive &&
-    collapsedSet.has(latestSection.id),
+    (prefs.groupBy === "project"
+      ? latestProjectAncestors.some((id) => collapsedSet.has(id))
+      : collapsedSet.has(latestSection.id)),
   );
 
   const activeJump = useJumpToRow(
@@ -985,20 +1085,48 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     if (!activeSection) return;
     if (isActiveSectionCollapsed) {
       pendingJumpTargetRef.current = "active";
-      toggleCollapsedGroup(activeSection.id);
+      if (prefs.groupBy === "project" && activeProjectAncestors.length > 0) {
+        const ancestorSet = new Set(activeProjectAncestors);
+        updatePrefs((prev) => ({
+          collapsedGroups: prev.collapsedGroups.filter((id) => !ancestorSet.has(id)),
+        }));
+      } else {
+        toggleCollapsedGroup(activeSection.id);
+      }
       return;
     }
     activeJump.jump();
-  }, [activeJump, activeSection, isActiveSectionCollapsed]);
+  }, [
+    activeJump,
+    activeProjectAncestors,
+    activeSection,
+    isActiveSectionCollapsed,
+    prefs.groupBy,
+    updatePrefs,
+  ]);
 
   const handleJumpToLatest = useCallback(() => {
     if (latestSection && isLatestSectionCollapsed) {
       pendingJumpTargetRef.current = "latest";
-      toggleCollapsedGroup(latestSection.id);
+      if (prefs.groupBy === "project" && latestProjectAncestors.length > 0) {
+        const ancestorSet = new Set(latestProjectAncestors);
+        updatePrefs((prev) => ({
+          collapsedGroups: prev.collapsedGroups.filter((id) => !ancestorSet.has(id)),
+        }));
+      } else {
+        toggleCollapsedGroup(latestSection.id);
+      }
       return;
     }
     latestJump.jump();
-  }, [isLatestSectionCollapsed, latestJump, latestSection]);
+  }, [
+    isLatestSectionCollapsed,
+    latestJump,
+    latestProjectAncestors,
+    latestSection,
+    prefs.groupBy,
+    updatePrefs,
+  ]);
 
   const setActiveRowNode = activeJump.setRow;
   const setLatestRowNode = latestJump.setRow;
@@ -1362,10 +1490,16 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const activeSectionId = activeSection?.id ?? null;
   const latestSectionId = latestSection?.id ?? null;
 
-  const renderSectionRows = useCallback(
-    (section: SidebarGroupSection, items: readonly SidebarWorkspaceItem[]) => {
-      if (items.length === 0) {
-        if (section.items.length > 0) {
+  const renderSectionRowList = useCallback(
+    (
+      sectionId: string,
+      hideOwnerInRow: boolean,
+      totalItemsCount: number,
+      visibleItems: readonly SidebarWorkspaceItem[],
+      emptyPlaceholder: boolean,
+    ) => {
+      if (visibleItems.length === 0) {
+        if (!emptyPlaceholder || totalItemsCount > 0) {
           return null;
         }
         return (
@@ -1378,13 +1512,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           </View>
         );
       }
-      const hideOwnerInRow =
-        prefs.groupBy === "owner" &&
-        (section.kind === "mine" || section.kind === "member" || section.kind === "bot");
-      const rowActiveKey = section.id === activeSectionId ? activeWorkspaceKey : null;
-      const rowLatestKey = section.id === latestSectionId ? latestSectionItem?.key : undefined;
-      return items.map((wsItem) => {
-        const rowMenuKey = `${section.id}\u0000${wsItem.key}`;
+      const rowActiveKey = sectionId === activeSectionId ? activeWorkspaceKey : null;
+      const rowLatestKey = sectionId === latestSectionId ? latestSectionItem?.key : undefined;
+      return visibleItems.map((wsItem) => {
+        const rowMenuKey = `${sectionId}\u0000${wsItem.key}`;
         const isRowMenuOpen = activeRowMenuKey === rowMenuKey;
         return (
           <SidebarWorkspaceRow
@@ -1447,7 +1578,6 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       membersByHost,
       nowMs,
       prefs.customFields,
-      prefs.groupBy,
       prefs.labelLimit,
       prefs.titleLines,
       setActiveRowNode,
@@ -1458,8 +1588,310 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     ],
   );
 
+  const renderSectionRows = useCallback(
+    (section: SidebarGroupSection, visibleItems: readonly SidebarWorkspaceItem[]) => {
+      const hideOwnerInRow =
+        prefs.groupBy === "owner" &&
+        (section.kind === "mine" || section.kind === "member" || section.kind === "bot");
+      return renderSectionRowList(
+        section.id,
+        hideOwnerInRow,
+        section.items.length,
+        visibleItems,
+        true,
+      );
+    },
+    [prefs.groupBy, renderSectionRowList],
+  );
+
+  const handleOpenNewGroupModal = useCallback(
+    (parentId: string | null = null, assignProjectKey: string | null = null) => {
+      closeAllMenus();
+      setGroupEditorState({ open: true, group: null, parentId, assignProjectKey });
+    },
+    [closeAllMenus],
+  );
+
+  const handleOpenEditGroupModal = useCallback(
+    (group: Group) => {
+      closeAllMenus();
+      setGroupMenuId(null);
+      setGroupEditorState({ open: true, group, parentId: group.parentId, assignProjectKey: null });
+    },
+    [closeAllMenus],
+  );
+
+  const handleSetGroupProjectsCollapsed = useCallback(
+    (collapseIds: readonly string[], shouldCollapse: boolean) => {
+      if (collapseIds.length === 0) return;
+      const targetSet = new Set(collapseIds);
+      updatePrefs((prev) => ({
+        collapsedGroups: shouldCollapse
+          ? Array.from(new Set([...prev.collapsedGroups, ...collapseIds]))
+          : prev.collapsedGroups.filter((id) => !targetSet.has(id)),
+      }));
+    },
+    [updatePrefs],
+  );
+
+  const handleMoveProjectStep = useCallback(
+    (target: ProjectTarget, direction: -1 | 1) => {
+      if (!projectTree) return;
+      const locateSiblings = (): {
+        groupId: string | null;
+        siblingKeys: string[];
+        index: number;
+      } | null => {
+        for (const top of projectTree.topGroups) {
+          const directIdx = top.directProjects.findIndex((p) => p.projectKey === target.key);
+          if (directIdx >= 0) {
+            return {
+              groupId: top.group.id,
+              siblingKeys: top.directProjects.map((p) => p.projectKey),
+              index: directIdx,
+            };
+          }
+          for (const sub of top.subgroups) {
+            const subIdx = sub.projects.findIndex((p) => p.projectKey === target.key);
+            if (subIdx >= 0) {
+              return {
+                groupId: sub.group.id,
+                siblingKeys: sub.projects.map((p) => p.projectKey),
+                index: subIdx,
+              };
+            }
+          }
+        }
+        const ungroupedIdx = projectTree.ungroupedProjects.findIndex(
+          (p) => p.projectKey === target.key,
+        );
+        if (ungroupedIdx >= 0) {
+          return {
+            groupId: null,
+            siblingKeys: projectTree.ungroupedProjects.map((p) => p.projectKey),
+            index: ungroupedIdx,
+          };
+        }
+        return null;
+      };
+      const located = locateSiblings();
+      if (!located) return;
+      const nextIndex = located.index + direction;
+      if (nextIndex < 0 || nextIndex >= located.siblingKeys.length) return;
+      void reorderProject(target.key, located.groupId, located.siblingKeys, nextIndex)
+        .then((ok) => {
+          if (!ok) {
+            toast.error(t("sidebarView.projectOrderSaveFailed"));
+          }
+        })
+        .catch(() => {
+          toast.error(t("sidebarView.projectOrderSaveFailed"));
+        });
+    },
+    [projectTree, reorderProject, t, toast],
+  );
+
+  const handleOpenProjectBatchArchive = useCallback(
+    (target: ProjectTarget) => {
+      if (!projectTree) return;
+      const allProjects = [
+        ...projectTree.topGroups.flatMap((top) => [
+          ...top.directProjects,
+          ...top.subgroups.flatMap((sub) => sub.projects),
+        ]),
+        ...projectTree.ungroupedProjects,
+      ];
+      const bucket = allProjects.find((p) => p.projectKey === target.key);
+      const preselected = bucket
+        ? bucket.items
+            .filter(
+              (item) =>
+                !item.pinned &&
+                item.key !== activeWorkspaceKey &&
+                classifyBatchArchiveCandidate(item, actingMemberId).tier === "safe_clean_merged",
+            )
+            .map((item) => item.key)
+        : [];
+      setProjectMenuTarget(null);
+      closeAllMenus();
+      setBatchMode(true);
+      setBatchSelectedKeys(preselected);
+    },
+    [actingMemberId, activeWorkspaceKey, closeAllMenus, projectTree],
+  );
+
+  const handleDropProjectOnGroup = useCallback(
+    (payload: SidebarProjectDragPayload, targetGroupId: string | null) => {
+      if (payload.sourceGroupId === targetGroupId) return;
+      void moveProject(payload.projectKey, targetGroupId)
+        .then((ok) => {
+          if (!ok) {
+            toast.error(t("sidebarView.projectOrderSaveFailed"));
+          }
+        })
+        .catch(() => {
+          toast.error(t("sidebarView.projectOrderSaveFailed"));
+        });
+    },
+    [moveProject, t, toast],
+  );
+
+  const handleDropProjectOnProject = useCallback(
+    (
+      payload: SidebarProjectDragPayload,
+      targetProject: SidebarProjectBucket,
+      siblingKeys: readonly string[],
+      targetIndex: number,
+    ) => {
+      if (payload.projectKey === targetProject.projectKey) return;
+      void reorderProject(payload.projectKey, targetProject.groupId, siblingKeys, targetIndex)
+        .then((ok) => {
+          if (!ok) {
+            toast.error(t("sidebarView.projectOrderSaveFailed"));
+          }
+        })
+        .catch(() => {
+          toast.error(t("sidebarView.projectOrderSaveFailed"));
+        });
+    },
+    [reorderProject, t, toast],
+  );
+
+  const renderProjectBucketBlock = useCallback(
+    (
+      proj: SidebarProjectBucket,
+      siblingKeys: readonly string[],
+      indexInSiblings: number,
+      opts?: { indentLevel?: 0 | 1; showHeader?: boolean },
+    ) => {
+      const indentLevel = opts?.indentLevel ?? 0;
+      const showHeader = opts?.showHeader ?? true;
+      const collapseId = projectCollapseId(proj.projectKey);
+      const isCollapsed = showHeader && !isSearchOrFilterActive && collapsedSet.has(collapseId);
+      const projectRef = projectRefsByKey.get(proj.projectKey) ?? null;
+      const appearance = projectAppearance(proj.projectKey);
+      const displayTitle =
+        proj.projectKey === UNCATEGORIZED_PROJECT_KEY
+          ? t("sidebarView.groupUncategorized")
+          : proj.title;
+
+      const cap =
+        isSearchOrFilterActive || expandedGroups.has(collapseId) ? 0 : prefs.sectionRowLimit;
+      const applyAgeLimit =
+        !isSearchOrFilterActive && !expandedGroups.has(collapseId) && prefs.sectionAgeLimitDays > 0;
+      const capped = capSectionItems(proj.items, cap, {
+        ageLimitDays: applyAgeLimit ? prefs.sectionAgeLimitDays : 0,
+        alwaysVisibleKeys: alwaysVisibleSectionKeys,
+        keyOf: (it) => it.key,
+        activityMsOf: (it) => it.lastActivityAtMs,
+      });
+
+      const headerNode = showHeader ? (
+        <ProjectSectionHeaderBar
+          project={proj}
+          displayTitle={displayTitle}
+          appearance={appearance}
+          expanded={!isCollapsed}
+          canCollapse={!isSearchOrFilterActive}
+          indentLevel={indentLevel}
+          showHostBadge={connectedHostCount > 1}
+          dragEnabled={isProjectDragMode}
+          isCompactOrTouch={isCompactOrTouch}
+          isDark={isDark}
+          mono={mono}
+          theme={theme}
+          onToggle={() => {
+            closeAllMenus();
+            toggleCollapsedGroup(collapseId);
+          }}
+          onNewWorkspace={
+            projectRef
+              ? () => {
+                  closeAllMenus();
+                  navigation.openProject(projectRef);
+                  if (layout.compact) dismiss();
+                }
+              : undefined
+          }
+          onOpenMenu={() => {
+            closeAllMenus();
+            setProjectMenuTarget({
+              key: proj.projectKey,
+              title: displayTitle,
+              ref: projectRef,
+              fallbackPath: proj.items[0]?.cwd ?? null,
+              workspaceCount: proj.items.length,
+              canMoveUp: indexInSiblings > 0,
+              canMoveDown: indexInSiblings < siblingKeys.length - 1,
+            });
+          }}
+        />
+      ) : null;
+
+      return (
+        <ProjectDropSlot
+          key={collapseId}
+          targetProject={proj}
+          siblingKeys={siblingKeys}
+          targetIndex={indexInSiblings}
+          dropEnabled={isProjectDragMode}
+          theme={theme}
+          onDropProject={handleDropProjectOnProject}
+        >
+          {headerNode}
+          {!isCollapsed ? (
+            <View
+              style={[
+                styles.sectionRowsStack,
+                indentLevel > 0 ? styles.nestedProjectRowsIndent : undefined,
+              ]}
+            >
+              {renderSectionRowList(collapseId, false, proj.items.length, capped.visible, false)}
+              {capped.hiddenCount > 0 ? (
+                <ShowMoreRow
+                  hiddenCount={capped.hiddenCount}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => handleShowMore(collapseId)}
+                />
+              ) : null}
+            </View>
+          ) : null}
+        </ProjectDropSlot>
+      );
+    },
+    [
+      alwaysVisibleSectionKeys,
+      closeAllMenus,
+      collapsedSet,
+      connectedHostCount,
+      dismiss,
+      expandedGroups,
+      handleDropProjectOnProject,
+      handleShowMore,
+      isCompactOrTouch,
+      isDark,
+      isProjectDragMode,
+      isSearchOrFilterActive,
+      layout.compact,
+      mono,
+      navigation,
+      prefs.sectionAgeLimitDays,
+      prefs.sectionRowLimit,
+      projectAppearance,
+      projectRefsByKey,
+      renderSectionRowList,
+      t,
+      theme,
+    ],
+  );
+
   const emptyStateView = useMemo(() => {
-    if (filteredItems.length > 0 || activeDrag !== null) {
+    const hasVisibleCustomGroups =
+      prefs.groupBy === "project" &&
+      !isSearchOrFilterActive &&
+      Boolean(projectTree && projectTree.topGroups.length > 0);
+    if (filteredItems.length > 0 || activeDrag !== null || hasVisibleCustomGroups) {
       return null;
     }
     const showReset = items.length > 0 && hasResettableFilter;
@@ -1498,8 +1930,11 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     filteredItems.length,
     handleClearAllFilters,
     hasResettableFilter,
+    isSearchOrFilterActive,
     items.length,
     layout.compact,
+    prefs.groupBy,
+    projectTree,
     t,
     theme,
   ]);
@@ -1511,6 +1946,329 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       zIndex: number;
       node: React.ReactNode;
     }> = [];
+
+    if (prefs.groupBy === "project" && projectTree) {
+      const { topGroups, ungroupedProjects } = projectTree;
+      if (topGroups.length === 0 && ungroupedProjects.length === 0 && emptyStateView) {
+        entries.push({
+          key: "empty-state",
+          sticky: false,
+          zIndex: 1,
+          node: emptyStateView,
+        });
+        return entries;
+      }
+
+      const activeMenuPrefix = activeRowMenuKey
+        ? `${activeRowMenuKey.split("\u0000")[0] ?? ""}\u0000`
+        : null;
+      const bodyHasOpenMenu = (buckets: readonly SidebarProjectBucket[]) =>
+        activeMenuPrefix !== null &&
+        buckets.some((b) => activeMenuPrefix === `${projectCollapseId(b.projectKey)}\u0000`);
+
+      for (let idx = 0; idx < topGroups.length; idx += 1) {
+        const topNode = topGroups[idx]!;
+        const topCollapseId = groupCollapseId(topNode.group.id);
+        const isTopCollapsed = !isSearchOrFilterActive && collapsedSet.has(topCollapseId);
+        const topDirectKeys = topNode.directProjects.map((p) => p.projectKey);
+        const topBuckets = [
+          ...topNode.directProjects,
+          ...topNode.subgroups.flatMap((s) => s.projects),
+        ];
+
+        entries.push({
+          key: `hdr:${topCollapseId}`,
+          sticky: true,
+          zIndex: 30,
+          node: (
+            <GroupDropSlot
+              groupId={topNode.group.id}
+              slotKey={`${topCollapseId}:hdr`}
+              dropEnabled={isProjectDragMode}
+              theme={theme}
+              onDropProject={handleDropProjectOnGroup}
+            >
+              <CustomGroupHeaderBar
+                group={topNode.group}
+                workspaceCount={topNode.workspaceCount}
+                runningCount={topNode.runningCount}
+                allItems={topNode.allItems}
+                expanded={!isTopCollapsed}
+                canCollapse={!isSearchOrFilterActive}
+                isSubgroup={false}
+                isCompactOrTouch={isCompactOrTouch}
+                mono={mono}
+                theme={theme}
+                onToggle={() => {
+                  closeAllMenus();
+                  toggleCollapsedGroup(topCollapseId);
+                }}
+                onOpenMenu={() => {
+                  closeAllMenus();
+                  setGroupMenuId(topNode.group.id);
+                }}
+              />
+            </GroupDropSlot>
+          ),
+        });
+
+        if (!isTopCollapsed) {
+          entries.push({
+            key: `body:${topCollapseId}`,
+            sticky: false,
+            zIndex: bodyHasOpenMenu(topBuckets) ? 200 : Math.min(25, topGroups.length - idx + 5),
+            node: (
+              <View style={styles.sectionRowsStack}>
+                <GroupDropSlot
+                  groupId={topNode.group.id}
+                  slotKey={`${topCollapseId}:body`}
+                  dropEnabled={isProjectDragMode}
+                  isBody
+                  theme={theme}
+                  onDropProject={handleDropProjectOnGroup}
+                >
+                  {topNode.directProjects.map((proj, pIdx) =>
+                    renderProjectBucketBlock(proj, topDirectKeys, pIdx, { indentLevel: 0 }),
+                  )}
+                  {topNode.directProjects.length === 0 && topNode.subgroups.length === 0 ? (
+                    <View style={styles.emptyDropPlaceholder}>
+                      <Text
+                        style={[
+                          styles.emptyDropPlaceholderText,
+                          { color: theme.colors.foregroundMuted },
+                        ]}
+                      >
+                        {t("sidebarView.projectGroupEmptyHint")}
+                      </Text>
+                    </View>
+                  ) : null}
+                </GroupDropSlot>
+                {topNode.subgroups.map((subNode) => {
+                  const subCollapseId = groupCollapseId(subNode.group.id);
+                  const isSubCollapsed = !isSearchOrFilterActive && collapsedSet.has(subCollapseId);
+                  const subProjectKeys = subNode.projects.map((p) => p.projectKey);
+                  return (
+                    <View key={subCollapseId} style={styles.subgroupBlock}>
+                      <GroupDropSlot
+                        groupId={subNode.group.id}
+                        slotKey={`${subCollapseId}:hdr`}
+                        dropEnabled={isProjectDragMode}
+                        theme={theme}
+                        onDropProject={handleDropProjectOnGroup}
+                      >
+                        <CustomGroupHeaderBar
+                          group={subNode.group}
+                          workspaceCount={subNode.workspaceCount}
+                          runningCount={subNode.runningCount}
+                          allItems={subNode.allItems}
+                          expanded={!isSubCollapsed}
+                          canCollapse={!isSearchOrFilterActive}
+                          isSubgroup
+                          isCompactOrTouch={isCompactOrTouch}
+                          mono={mono}
+                          theme={theme}
+                          onToggle={() => {
+                            closeAllMenus();
+                            toggleCollapsedGroup(subCollapseId);
+                          }}
+                          onOpenMenu={() => {
+                            closeAllMenus();
+                            setGroupMenuId(subNode.group.id);
+                          }}
+                        />
+                      </GroupDropSlot>
+                      {!isSubCollapsed ? (
+                        <GroupDropSlot
+                          groupId={subNode.group.id}
+                          slotKey={`${subCollapseId}:body`}
+                          dropEnabled={isProjectDragMode}
+                          isBody
+                          theme={theme}
+                          onDropProject={handleDropProjectOnGroup}
+                        >
+                          {subNode.projects.length > 0 ? (
+                            subNode.projects.map((proj, sIdx) =>
+                              renderProjectBucketBlock(proj, subProjectKeys, sIdx, {
+                                indentLevel: 1,
+                              }),
+                            )
+                          ) : (
+                            <View style={styles.emptyDropPlaceholder}>
+                              <Text
+                                style={[
+                                  styles.emptyDropPlaceholderText,
+                                  { color: theme.colors.foregroundMuted },
+                                ]}
+                              >
+                                {t("sidebarView.subgroupEmptyHint")}
+                              </Text>
+                            </View>
+                          )}
+                        </GroupDropSlot>
+                      ) : null}
+                    </View>
+                  );
+                })}
+              </View>
+            ),
+          });
+        }
+      }
+
+      const ungroupedKeys = ungroupedProjects.map((p) => p.projectKey);
+      for (let idx = 0; idx < ungroupedProjects.length; idx += 1) {
+        const proj = ungroupedProjects[idx]!;
+        const projCollapseId = projectCollapseId(proj.projectKey);
+        const isProjCollapsed = !isSearchOrFilterActive && collapsedSet.has(projCollapseId);
+        const projectRef = projectRefsByKey.get(proj.projectKey) ?? null;
+        const appearance = projectAppearance(proj.projectKey);
+        const displayTitle =
+          proj.projectKey === UNCATEGORIZED_PROJECT_KEY
+            ? t("sidebarView.groupUncategorized")
+            : proj.title;
+
+        entries.push({
+          key: `hdr:${projCollapseId}`,
+          sticky: true,
+          zIndex: 30,
+          node: (
+            <ProjectDropSlot
+              targetProject={proj}
+              siblingKeys={ungroupedKeys}
+              targetIndex={idx}
+              dropEnabled={isProjectDragMode}
+              theme={theme}
+              onDropProject={handleDropProjectOnProject}
+            >
+              <ProjectSectionHeaderBar
+                project={proj}
+                displayTitle={displayTitle}
+                appearance={appearance}
+                expanded={!isProjCollapsed}
+                canCollapse={!isSearchOrFilterActive}
+                indentLevel={0}
+                showHostBadge={connectedHostCount > 1}
+                dragEnabled={isProjectDragMode}
+                isCompactOrTouch={isCompactOrTouch}
+                isDark={isDark}
+                mono={mono}
+                theme={theme}
+                onToggle={() => {
+                  closeAllMenus();
+                  toggleCollapsedGroup(projCollapseId);
+                }}
+                onNewWorkspace={
+                  projectRef
+                    ? () => {
+                        closeAllMenus();
+                        navigation.openProject(projectRef);
+                        if (layout.compact) dismiss();
+                      }
+                    : undefined
+                }
+                onOpenMenu={() => {
+                  closeAllMenus();
+                  setProjectMenuTarget({
+                    key: proj.projectKey,
+                    title: displayTitle,
+                    ref: projectRef,
+                    fallbackPath: proj.items[0]?.cwd ?? null,
+                    workspaceCount: proj.items.length,
+                    canMoveUp: idx > 0,
+                    canMoveDown: idx < ungroupedKeys.length - 1,
+                  });
+                }}
+              />
+            </ProjectDropSlot>
+          ),
+        });
+
+        if (!isProjCollapsed) {
+          const cap =
+            isSearchOrFilterActive || expandedGroups.has(projCollapseId)
+              ? 0
+              : prefs.sectionRowLimit;
+          const applyAgeLimit =
+            !isSearchOrFilterActive &&
+            !expandedGroups.has(projCollapseId) &&
+            prefs.sectionAgeLimitDays > 0;
+          const capped = capSectionItems(proj.items, cap, {
+            ageLimitDays: applyAgeLimit ? prefs.sectionAgeLimitDays : 0,
+            alwaysVisibleKeys: alwaysVisibleSectionKeys,
+            keyOf: (it) => it.key,
+            activityMsOf: (it) => it.lastActivityAtMs,
+          });
+          entries.push({
+            key: `body:${projCollapseId}`,
+            sticky: false,
+            zIndex: bodyHasOpenMenu([proj])
+              ? 200
+              : Math.min(25, ungroupedProjects.length - idx + 1),
+            node: (
+              <ProjectDropSlot
+                targetProject={proj}
+                siblingKeys={ungroupedKeys}
+                targetIndex={idx}
+                dropEnabled={isProjectDragMode}
+                theme={theme}
+                onDropProject={handleDropProjectOnProject}
+              >
+                <View style={styles.sectionRowsStack}>
+                  {renderSectionRowList(
+                    projCollapseId,
+                    false,
+                    proj.items.length,
+                    capped.visible,
+                    false,
+                  )}
+                  {capped.hiddenCount > 0 ? (
+                    <ShowMoreRow
+                      hiddenCount={capped.hiddenCount}
+                      isCompactOrTouch={isCompactOrTouch}
+                      theme={theme}
+                      onPress={() => handleShowMore(projCollapseId)}
+                    />
+                  ) : null}
+                </View>
+              </ProjectDropSlot>
+            ),
+          });
+        }
+      }
+
+      if (
+        isProjectDragMode &&
+        activeProjectDrag &&
+        activeProjectDrag.sourceGroupId !== null &&
+        ungroupedProjects.length === 0
+      ) {
+        entries.push({
+          key: "drop:ungrouped",
+          sticky: false,
+          zIndex: 1,
+          node: (
+            <GroupDropSlot
+              groupId={null}
+              slotKey="ungrouped:drop"
+              dropEnabled={isProjectDragMode}
+              isBody
+              theme={theme}
+              onDropProject={handleDropProjectOnGroup}
+            >
+              <View style={styles.emptyDropPlaceholder}>
+                <Text
+                  style={[styles.emptyDropPlaceholderText, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("sidebarView.dropUngroupedHint")}
+                </Text>
+              </View>
+            </GroupDropSlot>
+          ),
+        });
+      }
+
+      return entries;
+    }
 
     if (sections.length === 0 && emptyStateView) {
       entries.push({
@@ -1611,26 +2369,41 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
     return entries;
   }, [
+    activeProjectDrag,
     activeRowMenuKey,
     alwaysVisibleSectionKeys,
     closeAllMenus,
     collapsedSet,
+    connectedHostCount,
+    dismiss,
     emptyStateView,
     expandedGroups,
+    handleDropProjectOnGroup,
+    handleDropProjectOnProject,
     handleDropWorkspaceOnSection,
     handleOpenUsageForMember,
     handleShowMore,
     isCompactOrTouch,
     isDark,
     isOwnerDragMode,
+    isProjectDragMode,
     isSearchOrFilterActive,
+    layout.compact,
     mono,
+    navigation,
     prefs.groupBy,
     prefs.sectionAgeLimitDays,
+    prefs.sectionRowLimit,
+    projectAppearance,
+    projectRefsByKey,
+    projectTree,
+    renderProjectBucketBlock,
+    renderSectionRowList,
     renderSectionRows,
     resolveSectionTitle,
     sectionCapFor,
     sections,
+    t,
     theme,
   ]);
 
@@ -1642,6 +2415,50 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const topMergedPrompt = mergedPrPrompts[0] ?? null;
   const filterIndicatorCount = activeFacetCount > 0 ? activeFacetCount : secondaryAlertCount;
   const filterHasWarnDot = activeFacetCount === 0 && secondaryAlertCount > 0;
+
+  const menuGroup = useMemo(
+    () => (groupMenuId ? (groupsDoc.groups.find((g) => g.id === groupMenuId) ?? null) : null),
+    [groupMenuId, groupsDoc.groups],
+  );
+  const menuGroupParent = useMemo(
+    () => (menuGroup ? parentOf(groupsDoc, menuGroup) : null),
+    [groupsDoc, menuGroup],
+  );
+  const menuGroupMeta = useMemo(() => {
+    if (!menuGroup) {
+      return {
+        subgroupCount: 0,
+        projectCollapseIds: [] as string[],
+        canMoveUp: false,
+        canMoveDown: false,
+      };
+    }
+    const siblings = menuGroupParent
+      ? subgroupsOf(groupsDoc, menuGroupParent.id)
+      : topLevelGroups(groupsDoc);
+    const idx = siblings.findIndex((g) => g.id === menuGroup.id);
+    const subgroupCount = menuGroupParent ? 0 : subgroupsOf(groupsDoc, menuGroup.id).length;
+    const projectCollapseIds: string[] = [];
+    if (projectTree && !menuGroupParent) {
+      const topNode = projectTree.topGroups.find((top) => top.group.id === menuGroup.id);
+      if (topNode) {
+        for (const p of topNode.directProjects) {
+          projectCollapseIds.push(projectCollapseId(p.projectKey));
+        }
+        for (const sub of topNode.subgroups) {
+          for (const p of sub.projects) {
+            projectCollapseIds.push(projectCollapseId(p.projectKey));
+          }
+        }
+      }
+    }
+    return {
+      subgroupCount,
+      projectCollapseIds,
+      canMoveUp: idx > 0,
+      canMoveDown: idx >= 0 && idx < siblings.length - 1,
+    };
+  }, [groupsDoc, menuGroup, menuGroupParent, projectTree]);
 
   return (
     <View style={styles.root}>
@@ -1936,6 +2753,15 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           </View>
 
           <View style={styles.utilityActionsGroup}>
+            {prefs.groupBy === "project" && !batchMode ? (
+              <ToolbarIconButton
+                icon="FolderPlus"
+                label={t("sidebarView.newGroupToolbar")}
+                isCompactOrTouch={isCompactOrTouch}
+                theme={theme}
+                onPress={() => handleOpenNewGroupModal(null, null)}
+              />
+            ) : null}
             <ToolbarIconButton
               icon="Search"
               label={t("sidebarView.searchToggle")}
@@ -2580,6 +3406,139 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           ) : null}
         </JumpPills>
       ) : null}
+
+      <GroupEditorModal
+        open={groupEditorState.open}
+        group={groupEditorState.group}
+        parentId={groupEditorState.parentId}
+        assignProjectKey={groupEditorState.assignProjectKey}
+        compactLayout={layout.compact}
+        onClose={() =>
+          setGroupEditorState({ open: false, group: null, parentId: null, assignProjectKey: null })
+        }
+        theme={theme}
+      />
+
+      <GroupMenuModal
+        group={menuGroup}
+        parent={menuGroupParent}
+        subgroupCount={menuGroupMeta.subgroupCount}
+        projectCollapseIds={menuGroupMeta.projectCollapseIds}
+        collapsedGroups={collapsedSet}
+        canMoveUp={menuGroupMeta.canMoveUp}
+        canMoveDown={menuGroupMeta.canMoveDown}
+        compactLayout={layout.compact}
+        onSetCollapsed={handleSetGroupProjectsCollapsed}
+        onEdit={handleOpenEditGroupModal}
+        onNewSubgroup={(parentGroup) => {
+          setGroupMenuId(null);
+          handleOpenNewGroupModal(parentGroup.id, null);
+        }}
+        onMove={(grp) => {
+          setGroupMenuId(null);
+          setMovingGroup(grp);
+        }}
+        onClose={() => setGroupMenuId(null)}
+        theme={theme}
+      />
+
+      <MoveGroupModal
+        group={movingGroup}
+        onBack={(grp) => {
+          setMovingGroup(null);
+          setGroupMenuId(grp.id);
+        }}
+        onClose={() => setMovingGroup(null)}
+        theme={theme}
+      />
+
+      <ProjectMenuModal
+        project={projectMenuTarget}
+        onNewWorkspace={(ref) => {
+          navigation.openProject(ref);
+          if (layout.compact) dismiss();
+        }}
+        onEdit={(proj) => {
+          setProjectMenuTarget(null);
+          setEditingProjectAppearance(proj);
+        }}
+        onMove={(proj) => {
+          setProjectMenuTarget(null);
+          setMovingProject(proj);
+        }}
+        onMoveStep={handleMoveProjectStep}
+        onBatchArchive={handleOpenProjectBatchArchive}
+        onClose={() => setProjectMenuTarget(null)}
+        theme={theme}
+      />
+
+      <MoveProjectModal
+        project={movingProject}
+        onBack={(proj) => {
+          setMovingProject(null);
+          if (projectTree) {
+            const allBuckets = [
+              ...projectTree.topGroups.flatMap((top) => [
+                ...top.directProjects,
+                ...top.subgroups.flatMap((sub) => sub.projects),
+              ]),
+              ...projectTree.ungroupedProjects,
+            ];
+            const found = allBuckets.find((b) => b.projectKey === proj.key);
+            const siblings = (() => {
+              if (!found) return [];
+              if (!found.groupId) return projectTree.ungroupedProjects;
+              for (const top of projectTree.topGroups) {
+                if (top.group.id === found.groupId) return top.directProjects;
+                for (const sub of top.subgroups) {
+                  if (sub.group.id === found.groupId) return sub.projects;
+                }
+              }
+              return [];
+            })();
+            const idx = siblings.findIndex((b) => b.projectKey === proj.key);
+            setProjectMenuTarget({
+              key: proj.key,
+              title: proj.title,
+              ref: projectRefsByKey.get(proj.key) ?? null,
+              fallbackPath: found?.items[0]?.cwd ?? null,
+              workspaceCount: found?.items.length ?? 0,
+              canMoveUp: idx > 0,
+              canMoveDown: idx >= 0 && idx < siblings.length - 1,
+            });
+          }
+        }}
+        onClose={() => setMovingProject(null)}
+        onNewGroup={(proj) => {
+          setMovingProject(null);
+          handleOpenNewGroupModal(null, proj.key);
+        }}
+        theme={theme}
+      />
+
+      <AppearanceEditorModal
+        open={editingProjectAppearance !== null}
+        title={
+          editingProjectAppearance
+            ? t("groupEditor.editProjectTitle", { name: editingProjectAppearance.title })
+            : t("projectMenu.fallbackTitle")
+        }
+        value={
+          editingProjectAppearance
+            ? projectAppearance(editingProjectAppearance.key)
+            : { color: null, icon: null }
+        }
+        ready={appearanceState.status === "ready"}
+        saveError={appearanceState.saveError}
+        compactLayout={layout.compact}
+        onSave={(next) =>
+          editingProjectAppearance
+            ? setProjectAppearance(editingProjectAppearance.key, next)
+            : Promise.resolve(false)
+        }
+        onClose={() => setEditingProjectAppearance(null)}
+        theme={theme}
+      />
     </View>
   );
 });
@@ -3283,6 +4242,422 @@ const ShowMoreRow = memo(function ShowMoreRow({
   );
 });
 
+const GroupDropSlot = memo(function GroupDropSlot({
+  groupId,
+  slotKey,
+  dropEnabled,
+  isBody = false,
+  theme,
+  onDropProject,
+  children,
+}: {
+  groupId: string | null;
+  slotKey: string;
+  dropEnabled: boolean;
+  isBody?: boolean;
+  theme: PluginTheme;
+  onDropProject(payload: SidebarProjectDragPayload, targetGroupId: string | null): void;
+  children: React.ReactNode;
+}) {
+  const canAccept = useCallback(
+    (payload: SidebarProjectDragPayload): boolean => {
+      if (!dropEnabled) return false;
+      return payload.sourceGroupId !== groupId;
+    },
+    [dropEnabled, groupId],
+  );
+
+  const handleDrop = useCallback(
+    (payload: SidebarProjectDragPayload) => {
+      onDropProject(payload, groupId);
+    },
+    [groupId, onDropProject],
+  );
+
+  const { dropRef, isDropHovered } = useWebProjectDropTarget({
+    enabled: dropEnabled,
+    targetId: slotKey,
+    canAccept,
+    onDrop: handleDrop,
+  });
+
+  return (
+    <View
+      ref={dropRef}
+      style={[
+        isBody ? styles.dropBodyInner : styles.dropHeaderInner,
+        {
+          borderColor: isDropHovered ? theme.colors.accent : "transparent",
+          backgroundColor: isDropHovered ? theme.colors.surface1 : "transparent",
+        },
+      ]}
+    >
+      {children}
+    </View>
+  );
+});
+
+const ProjectDropSlot = memo(function ProjectDropSlot({
+  targetProject,
+  siblingKeys,
+  targetIndex,
+  dropEnabled,
+  theme,
+  onDropProject,
+  children,
+}: {
+  targetProject: SidebarProjectBucket;
+  siblingKeys: readonly string[];
+  targetIndex: number;
+  dropEnabled: boolean;
+  theme: PluginTheme;
+  onDropProject(
+    payload: SidebarProjectDragPayload,
+    targetProject: SidebarProjectBucket,
+    siblingKeys: readonly string[],
+    targetIndex: number,
+  ): void;
+  children: React.ReactNode;
+}) {
+  const canAccept = useCallback(
+    (payload: SidebarProjectDragPayload): boolean => {
+      if (!dropEnabled) return false;
+      return payload.projectKey !== targetProject.projectKey;
+    },
+    [dropEnabled, targetProject.projectKey],
+  );
+
+  const handleDrop = useCallback(
+    (payload: SidebarProjectDragPayload) => {
+      onDropProject(payload, targetProject, siblingKeys, targetIndex);
+    },
+    [onDropProject, siblingKeys, targetIndex, targetProject],
+  );
+
+  const { dropRef, isDropHovered } = useWebProjectDropTarget({
+    enabled: dropEnabled,
+    targetId: `proj:${targetProject.projectKey}`,
+    canAccept,
+    onDrop: handleDrop,
+  });
+
+  return (
+    <View
+      ref={dropRef}
+      style={[
+        styles.dropHeaderInner,
+        {
+          borderColor: isDropHovered ? theme.colors.accent : "transparent",
+          backgroundColor: isDropHovered ? theme.colors.surface1 : "transparent",
+        },
+      ]}
+    >
+      {children}
+    </View>
+  );
+});
+
+function resolveUrgencyDotSpec(
+  items: readonly SidebarWorkspaceItem[],
+  expanded: boolean,
+  theme: PluginTheme,
+  t: (
+    key:
+      | "sidebarView.urgencyNeedsInput"
+      | "sidebarView.urgencyError"
+      | "sidebarView.urgencyRunning",
+  ) => string,
+): { color: string; label: string } | null {
+  if (expanded) return null;
+  const urgency = resolveSectionUrgency(items);
+  if (urgency === "needs_input") {
+    return { color: theme.colors.statusWarning, label: t("sidebarView.urgencyNeedsInput") };
+  }
+  if (urgency === "error") {
+    return { color: theme.colors.statusDanger, label: t("sidebarView.urgencyError") };
+  }
+  if (urgency === "running") {
+    return { color: theme.colors.accent, label: t("sidebarView.urgencyRunning") };
+  }
+  return null;
+}
+
+const HeaderActionIconButton = memo(function HeaderActionIconButton({
+  icon,
+  label,
+  isCompactOrTouch,
+  theme,
+  onPress,
+}: {
+  icon: string;
+  label: string;
+  isCompactOrTouch: boolean;
+  theme: PluginTheme;
+  onPress(): void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const size = isCompactOrTouch ? 28 : 22;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      hitSlop={4}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.headerActionBtn,
+        {
+          width: size,
+          height: size,
+          backgroundColor: hovered || pressed ? theme.colors.surface2 : "transparent",
+        },
+        pressed && styles.pressedDim,
+      ]}
+    >
+      <Icon
+        name={icon}
+        size={13}
+        color={hovered ? theme.colors.foreground : theme.colors.foregroundMuted}
+      />
+    </Pressable>
+  );
+});
+
+const CustomGroupHeaderBar = memo(function CustomGroupHeaderBar({
+  group,
+  workspaceCount,
+  runningCount,
+  allItems,
+  expanded,
+  canCollapse,
+  isSubgroup,
+  isCompactOrTouch,
+  mono,
+  theme,
+  onToggle,
+  onOpenMenu,
+}: {
+  group: Group;
+  workspaceCount: number;
+  runningCount: number;
+  allItems: readonly SidebarWorkspaceItem[];
+  expanded: boolean;
+  canCollapse: boolean;
+  isSubgroup: boolean;
+  isCompactOrTouch: boolean;
+  mono: string;
+  theme: PluginTheme;
+  onToggle(): void;
+  onOpenMenu(): void;
+}) {
+  const { t } = useTranslation(messages);
+  const urgencyDot = resolveUrgencyDotSpec(allItems, expanded, theme, t);
+  const titleColor = headingNameColor(
+    { color: group.color, icon: group.icon },
+    theme,
+    theme.colors.foreground,
+  );
+
+  return (
+    <View style={[styles.sectionHeaderOuter, isSubgroup && styles.subgroupHeaderIndent]}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded }}
+        accessibilityLabel={group.name}
+        disabled={!canCollapse}
+        onPress={onToggle}
+        style={({ pressed }) => [
+          styles.sectionHeaderMainBtn,
+          { minHeight: isCompactOrTouch ? 32 : 26 },
+          pressed && canCollapse && styles.pressedDim,
+        ]}
+      >
+        <TurningChevron
+          open={expanded}
+          size={13}
+          color={theme.colors.foregroundMuted}
+          animate={canCollapse}
+        />
+        <HeadingMark
+          appearance={{ color: group.color, icon: group.icon }}
+          theme={theme}
+          fontSize={12}
+          fallbackIcon={expanded ? "FolderOpen" : "Folder"}
+        />
+        <Text numberOfLines={1} style={[styles.sectionHeaderTitle, { color: titleColor }]}>
+          {group.name}
+        </Text>
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.sectionHeaderCount,
+            { color: theme.colors.foregroundMuted, fontFamily: mono },
+          ]}
+        >
+          {workspaceCount}
+        </Text>
+        {urgencyDot ? (
+          <View
+            accessibilityLabel={urgencyDot.label}
+            style={[styles.sectionUrgencyDot, { backgroundColor: urgencyDot.color }]}
+          />
+        ) : null}
+      </Pressable>
+
+      {runningCount > 0 ? (
+        <Text
+          numberOfLines={1}
+          style={[styles.sectionRunningStat, { color: theme.colors.accent, fontFamily: mono }]}
+        >
+          {t("sidebarView.headerRunningCount", { count: runningCount })}
+        </Text>
+      ) : null}
+
+      <HeaderActionIconButton
+        icon="Ellipsis"
+        label={t("sidebarView.projectGroupActions", { name: group.name })}
+        isCompactOrTouch={isCompactOrTouch}
+        theme={theme}
+        onPress={onOpenMenu}
+      />
+    </View>
+  );
+});
+
+const ProjectSectionHeaderBar = memo(function ProjectSectionHeaderBar({
+  project,
+  displayTitle,
+  appearance,
+  expanded,
+  canCollapse,
+  indentLevel,
+  showHostBadge,
+  dragEnabled,
+  isCompactOrTouch,
+  isDark,
+  mono,
+  theme,
+  onToggle,
+  onNewWorkspace,
+  onOpenMenu,
+}: {
+  project: SidebarProjectBucket;
+  displayTitle: string;
+  appearance: { color: Group["color"]; icon: Group["icon"] };
+  expanded: boolean;
+  canCollapse: boolean;
+  indentLevel: 0 | 1;
+  showHostBadge: boolean;
+  dragEnabled: boolean;
+  isCompactOrTouch: boolean;
+  isDark: boolean;
+  mono: string;
+  theme: PluginTheme;
+  onToggle(): void;
+  onNewWorkspace?: () => void;
+  onOpenMenu(): void;
+}) {
+  const { t } = useTranslation(messages);
+  const urgencyDot = resolveUrgencyDotSpec(project.items, expanded, theme, t);
+  const titleColor = headingNameColor(appearance, theme, theme.colors.foregroundMuted);
+  const hostColor = resolveHostIdentityColor(project.hostId, isDark);
+
+  const dragRef = useWebProjectDragSource({
+    enabled: dragEnabled,
+    payload: {
+      projectKey: project.projectKey,
+      sourceGroupId: project.groupId,
+      title: displayTitle,
+    },
+  });
+
+  return (
+    <View
+      ref={dragRef}
+      style={[styles.sectionHeaderOuter, indentLevel > 0 ? styles.subgroupHeaderIndent : undefined]}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded }}
+        accessibilityLabel={displayTitle}
+        disabled={!canCollapse}
+        onPress={onToggle}
+        style={({ pressed }) => [
+          styles.sectionHeaderMainBtn,
+          { minHeight: isCompactOrTouch ? 32 : 26 },
+          pressed && canCollapse && styles.pressedDim,
+        ]}
+      >
+        <TurningChevron
+          open={expanded}
+          size={13}
+          color={theme.colors.foregroundMuted}
+          animate={canCollapse}
+        />
+        <HeadingMark appearance={appearance} theme={theme} fontSize={12} />
+        <Text numberOfLines={1} style={[styles.sectionHeaderTitle, { color: titleColor }]}>
+          {displayTitle}
+        </Text>
+        {showHostBadge ? (
+          <View style={styles.projectHostTag}>
+            <Icon name="Server" size={10} color={hostColor} />
+            <Text
+              numberOfLines={1}
+              style={[styles.projectHostTagText, { color: hostColor, fontFamily: mono }]}
+            >
+              {project.hostName ?? project.hostId}
+            </Text>
+          </View>
+        ) : null}
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.sectionHeaderCount,
+            { color: theme.colors.foregroundMuted, fontFamily: mono },
+          ]}
+        >
+          {project.items.length}
+        </Text>
+        {urgencyDot ? (
+          <View
+            accessibilityLabel={urgencyDot.label}
+            style={[styles.sectionUrgencyDot, { backgroundColor: urgencyDot.color }]}
+          />
+        ) : null}
+      </Pressable>
+
+      {project.runningCount > 0 ? (
+        <Text
+          numberOfLines={1}
+          style={[styles.sectionRunningStat, { color: theme.colors.accent, fontFamily: mono }]}
+        >
+          {t("sidebarView.headerRunningCount", { count: project.runningCount })}
+        </Text>
+      ) : null}
+
+      {onNewWorkspace ? (
+        <HeaderActionIconButton
+          icon="Plus"
+          label={t("sidebarView.newWorkspaceInProject", { name: displayTitle })}
+          isCompactOrTouch={isCompactOrTouch}
+          theme={theme}
+          onPress={onNewWorkspace}
+        />
+      ) : null}
+
+      <HeaderActionIconButton
+        icon="Ellipsis"
+        label={t("sidebarView.projectActions", { name: displayTitle })}
+        isCompactOrTouch={isCompactOrTouch}
+        theme={theme}
+        onPress={onOpenMenu}
+      />
+    </View>
+  );
+});
+
 const styles = StyleSheet.create({
   root: {
     flex: 1,
@@ -3644,6 +5019,31 @@ const styles = StyleSheet.create({
   },
   sectionRowsStack: {
     paddingHorizontal: 2,
+  },
+  subgroupBlock: {
+    marginTop: 2,
+  },
+  subgroupHeaderIndent: {
+    paddingLeft: 14,
+  },
+  nestedProjectRowsIndent: {
+    paddingLeft: 8,
+  },
+  headerActionBtn: {
+    borderRadius: 6,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  projectHostTag: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    flexShrink: 1,
+  },
+  projectHostTagText: {
+    fontSize: 10,
+    flexShrink: 1,
   },
   emptyDropPlaceholder: {
     paddingVertical: 8,

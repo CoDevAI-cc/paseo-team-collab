@@ -66,7 +66,110 @@ export function Icon({
 
 export const ScrollView = RNScrollView;
 export const TextInput = RNTextInput;
-export const Modal = RNModal;
+
+function PreviewModalRoot({
+  title,
+  icon,
+  open,
+  visible,
+  onOpenChange,
+  children,
+}: {
+  title?: string;
+  icon?: ReactNode;
+  open?: boolean;
+  visible?: boolean;
+  onOpenChange?(next: boolean): void;
+  children?: ReactNode;
+}) {
+  const isVisible = open ?? visible ?? false;
+  if (!isVisible) return null;
+  return (
+    <RNModal
+      visible={isVisible}
+      transparent
+      animationType="fade"
+      onRequestClose={() => onOpenChange?.(false)}
+    >
+      <View
+        style={{
+          flex: 1,
+          backgroundColor: "rgba(0,0,0,0.55)",
+          justifyContent: "center",
+          alignItems: "center",
+          padding: 20,
+        }}
+      >
+        <View
+          style={{
+            width: "100%",
+            maxWidth: 420,
+            maxHeight: "85%",
+            borderRadius: 12,
+            borderWidth: 1,
+            borderColor: "#323846",
+            backgroundColor: "#1c202b",
+            overflow: "hidden",
+          }}
+        >
+          {title ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+                paddingHorizontal: 16,
+                paddingVertical: 12,
+                borderBottomWidth: 1,
+                borderBottomColor: "#323846",
+              }}
+            >
+              {icon ?? null}
+              <Text style={{ flex: 1, color: "#e7e9ef", fontSize: 14, fontWeight: "600" }}>
+                {title}
+              </Text>
+              {onOpenChange ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => onOpenChange(false)}
+                  style={{ padding: 4 }}
+                >
+                  <Icon name="X" size={14} color="#9aa4b2" />
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
+          {children}
+        </View>
+      </View>
+    </RNModal>
+  );
+}
+
+function PreviewModalContent({
+  children,
+  style,
+  contentContainerStyle,
+  scrollable = true,
+}: {
+  children?: ReactNode;
+  style?: unknown;
+  contentContainerStyle?: unknown;
+  scrollable?: boolean;
+}) {
+  if (scrollable) {
+    return (
+      <RNScrollView style={style as never} contentContainerStyle={contentContainerStyle as never}>
+        {children}
+      </RNScrollView>
+    );
+  }
+  return <View style={[style as never, contentContainerStyle as never]}>{children}</View>;
+}
+
+export const Modal = Object.assign(PreviewModalRoot, {
+  Content: PreviewModalContent,
+});
 
 const PREVIEW_TOAST = Object.freeze({
   show: () => {},

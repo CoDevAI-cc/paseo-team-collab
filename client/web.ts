@@ -2373,3 +2373,216 @@ export function useWebOwnerDropTarget(options: {
     isDropHovered: options.enabled && hoveredGroup === options.groupId,
   };
 }
+
+export interface SidebarProjectDragPayload {
+  projectKey: string;
+  sourceGroupId: string | null;
+  title: string;
+}
+
+let activeProjectDrag: SidebarProjectDragPayload | null = null;
+let hoveredProjectDropTargetId: string | null = null;
+let projectDragHoverClearTimer: ReturnType<typeof setTimeout> | null = null;
+const projectDragListeners = new Set<() => void>();
+
+function notifyProjectDragListeners(): void {
+  for (const listener of projectDragListeners) {
+    listener();
+  }
+}
+
+function setActiveProjectDrag(next: SidebarProjectDragPayload | null): void {
+  activeProjectDrag = next;
+  if (!next) {
+    if (projectDragHoverClearTimer !== null) {
+      clearTimeout(projectDragHoverClearTimer);
+      projectDragHoverClearTimer = null;
+    }
+    hoveredProjectDropTargetId = null;
+  }
+  notifyProjectDragListeners();
+}
+
+function setHoveredProjectDropTargetId(targetId: string | null): void {
+  if (projectDragHoverClearTimer !== null) {
+    clearTimeout(projectDragHoverClearTimer);
+    projectDragHoverClearTimer = null;
+  }
+  if (targetId !== null) {
+    if (hoveredProjectDropTargetId !== targetId) {
+      hoveredProjectDropTargetId = targetId;
+      notifyProjectDragListeners();
+    }
+    return;
+  }
+  projectDragHoverClearTimer = setTimeout(() => {
+    projectDragHoverClearTimer = null;
+    if (hoveredProjectDropTargetId !== null) {
+      hoveredProjectDropTargetId = null;
+      notifyProjectDragListeners();
+    }
+  }, 80);
+}
+
+function subscribeProjectDragStore(listener: () => void): () => void {
+  projectDragListeners.add(listener);
+  return () => {
+    projectDragListeners.delete(listener);
+  };
+}
+
+export function useActiveProjectDrag(): SidebarProjectDragPayload | null {
+  return useSyncExternalStore(
+    subscribeProjectDragStore,
+    () => activeProjectDrag,
+    () => null,
+  );
+}
+
+export function useHoveredProjectDropTarget(): string | null {
+  return useSyncExternalStore(
+    subscribeProjectDragStore,
+    () => hoveredProjectDropTargetId,
+    () => null,
+  );
+}
+
+export function useWebProjectDragSource(options: {
+  enabled: boolean;
+  payload: SidebarProjectDragPayload;
+}): (node: unknown) => void {
+  const [domNode, setDomNode] = useState<MinimalDomNode | null>(null);
+  const latestRef = useRef(options);
+  latestRef.current = options;
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !options.enabled || !domNode) {
+      return;
+    }
+    if (typeof domNode.setAttribute !== "function") {
+      return;
+    }
+    domNode.setAttribute("draggable", "true");
+
+    let dragStartTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearDragStartTimer = () => {
+      if (dragStartTimer !== null) {
+        clearTimeout(dragStartTimer);
+        dragStartTimer = null;
+      }
+    };
+
+    const onDragStart = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.stopPropagation();
+      if (event?.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData?.("text/plain", latestRef.current.payload.title);
+      }
+      const captured = latestRef.current.payload;
+      clearDragStartTimer();
+      dragStartTimer = setTimeout(() => {
+        dragStartTimer = null;
+        setActiveProjectDrag(captured);
+      }, 0);
+    };
+
+    const onDragEnd = () => {
+      clearDragStartTimer();
+      setActiveProjectDrag(null);
+    };
+
+    domNode.addEventListener("dragstart", onDragStart);
+    domNode.addEventListener("dragend", onDragEnd);
+    return () => {
+      clearDragStartTimer();
+      if (activeProjectDrag?.projectKey === latestRef.current.payload.projectKey) {
+        setActiveProjectDrag(null);
+      }
+      domNode.removeAttribute?.("draggable");
+      domNode.removeEventListener?.("dragstart", onDragStart);
+      domNode.removeEventListener?.("dragend", onDragEnd);
+    };
+  }, [domNode, options.enabled]);
+
+  return useCallback((node: unknown) => {
+    setDomNode((node as MinimalDomNode | null) ?? null);
+  }, []);
+}
+
+export function useWebProjectDropTarget(options: {
+  enabled: boolean;
+  targetId: string;
+  canAccept(payload: SidebarProjectDragPayload): boolean;
+  onDrop(payload: SidebarProjectDragPayload): void;
+}): {
+  dropRef: (node: unknown) => void;
+  isDropHovered: boolean;
+} {
+  const [domNode, setDomNode] = useState<MinimalDomNode | null>(null);
+  const hoveredTarget = useHoveredProjectDropTarget();
+  const latestRef = useRef(options);
+  latestRef.current = options;
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !options.enabled || !domNode) {
+      return;
+    }
+    if (typeof domNode.addEventListener !== "function") {
+      return;
+    }
+
+    const onDragOver = (rawEvent?: unknown) => {
+      const currentDrag = activeProjectDrag;
+      if (!currentDrag || !latestRef.current.canAccept(currentDrag)) {
+        return;
+      }
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.preventDefault();
+      event?.stopPropagation();
+      if (event?.dataTransfer) {
+        event.dataTransfer.dropEffect = "move";
+      }
+      setHoveredProjectDropTargetId(latestRef.current.targetId);
+    };
+
+    const onDragLeave = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      if (event?.relatedTarget && domNode.contains?.(event.relatedTarget)) {
+        return;
+      }
+      setHoveredProjectDropTargetId(null);
+    };
+
+    const onDrop = (rawEvent?: unknown) => {
+      const currentDrag = activeProjectDrag;
+      if (!currentDrag || !latestRef.current.canAccept(currentDrag)) {
+        setHoveredProjectDropTargetId(null);
+        return;
+      }
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.preventDefault();
+      event?.stopPropagation();
+      setActiveProjectDrag(null);
+      latestRef.current.onDrop(currentDrag);
+    };
+
+    domNode.addEventListener("dragover", onDragOver);
+    domNode.addEventListener("dragleave", onDragLeave);
+    domNode.addEventListener("drop", onDrop);
+    return () => {
+      domNode.removeEventListener?.("dragover", onDragOver);
+      domNode.removeEventListener?.("dragleave", onDragLeave);
+      domNode.removeEventListener?.("drop", onDrop);
+    };
+  }, [domNode, options.enabled]);
+
+  const dropRef = useCallback((node: unknown) => {
+    setDomNode((node as MinimalDomNode | null) ?? null);
+  }, []);
+
+  return {
+    dropRef,
+    isDropHovered: options.enabled && hoveredTarget === options.targetId,
+  };
+}

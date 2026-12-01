@@ -611,7 +611,15 @@
     "soundDnd30m": "Snooze 30m",
     "soundDnd1h": "Snooze 1h",
     "soundClearDnd": "Clear snooze",
-    "soundOpenSettings": "Sound settings"
+    "soundOpenSettings": "Sound settings",
+    "newGroupToolbar": "New project group",
+    "newWorkspaceInProject": "New workspace in {{name}}",
+    "projectGroupActions": "Group actions for {{name}}",
+    "projectActions": "Project actions for {{name}}",
+    "projectGroupEmptyHint": "Empty group · Drag a project here or open ⋯ to add a subgroup",
+    "subgroupEmptyHint": "Empty subgroup · Drag a project here",
+    "dropUngroupedHint": "Drop here to remove from group",
+    "projectOrderSaveFailed": "Unable to update project group or order"
   },
   "sidebarRow": {
     "timeNow": "now",
@@ -1368,5 +1376,70 @@
         "live_issue": "Looping / stuck alert"
       }
     }
+  },
+  "groupEditor": {
+    "newGroupTitle": "New group",
+    "editGroupTitle": "Edit group",
+    "newSubgroupTitle": "New subgroup",
+    "editSubgroupTitle": "Edit subgroup",
+    "editProjectTitle": "Appearance · {{name}}",
+    "nameField": "Name",
+    "namePlaceholder": "Group name",
+    "colorField": "Color",
+    "iconField": "Icon",
+    "noIcon": "No icon",
+    "orEmoji": "Or emoji",
+    "emojiPlaceholder": "Emoji icon",
+    "backAction": "Back",
+    "cancelAction": "Cancel",
+    "saveAction": "Save",
+    "createAction": "Create",
+    "colorNone": "Default",
+    "colorGray": "Gray",
+    "colorRed": "Red",
+    "colorOrange": "Orange",
+    "colorYellow": "Yellow",
+    "colorGreen": "Green",
+    "colorTeal": "Teal",
+    "colorBlue": "Blue",
+    "colorPurple": "Purple",
+    "colorPink": "Pink"
+  },
+  "groupMenu": {
+    "fallbackTitle": "Group",
+    "editGroup": "Edit group",
+    "editSubgroup": "Edit subgroup",
+    "newSubgroup": "New subgroup",
+    "moveToGroup": "Move to group",
+    "moveUp": "Move up",
+    "moveDown": "Move down",
+    "collapseProjects": "Collapse all projects",
+    "expandProjects": "Expand all projects",
+    "deleteGroup": "Delete group",
+    "deleteSubgroup": "Delete subgroup",
+    "deleteGroupTitle": "Delete group",
+    "deleteSubgroupTitle": "Delete subgroup",
+    "deleteGroupConfirm": "Delete \"{{name}}\"? Its projects will become ungrouped.",
+    "deleteGroupWithSubgroupsConfirm": "Delete \"{{name}}\"? Its subgroups will become top-level groups and its projects will become ungrouped.",
+    "deleteSubgroupConfirm": "Delete subgroup \"{{name}}\"? Its projects will move up to \"{{parent}}\".",
+    "confirmDeleteAction": "Delete"
+  },
+  "moveGroup": {
+    "title": "Move \"{{name}}\"",
+    "projectFallback": "Move project",
+    "subgroupFallback": "Move subgroup",
+    "ungrouped": "Ungrouped",
+    "newGroup": "New group...",
+    "makeTopLevel": "Make top-level group"
+  },
+  "projectMenu": {
+    "fallbackTitle": "Project",
+    "newWorkspace": "New workspace",
+    "copyPath": "Copy path",
+    "copiedPath": "Project path copied",
+    "editAppearance": "Edit icon & color",
+    "moveUp": "Move up",
+    "moveDown": "Move down",
+    "archiveWorkspaces": "Batch archive workspaces"
   }
 }
