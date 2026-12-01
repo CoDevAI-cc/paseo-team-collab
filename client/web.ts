@@ -6,18 +6,32 @@ import {
   DEFAULT_DEVICE_SOUND_PREFERENCES,
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
+  DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
   DeviceSoundPreferencesSchema,
+  SIDEBAR_SECTION_AGE_LIMIT_DAYS_MAX,
+  SIDEBAR_SECTION_ROW_LIMIT_MAX,
   SidebarDevicePreferencesSchema,
   sidebarDevicePreferencesSettings,
   type DeviceSoundPreferences,
   type SidebarCustomFields,
   type SidebarDensityMode,
   type SidebarDevicePreferences,
+  type SidebarFieldPlacement,
+  type SidebarFieldPlacements,
+  type SidebarIndentation,
   type SidebarLabelLimit,
+  type SidebarOpenTopWorkspaceOn,
+  type SidebarRowHeight,
+  type SidebarTextSize,
   type SoundCustomScope,
   type SoundNoteSpec,
 } from "../shared/contracts.js";
-import type { SidebarGroupBy, SidebarSortBy } from "../shared/sidebar-model.js";
+import {
+  mergeVisibleOrder,
+  moveKey,
+  type SidebarGroupBy,
+  type SidebarSortBy,
+} from "../shared/sidebar-model.js";
 
 export const DEFAULT_MEMBER_STORAGE_KEY = "team-collab.default-member-id" as const;
 export const SIDEBAR_PREFS_STORAGE_KEY = "team-collab.sidebar-prefs.v1" as const;
@@ -30,14 +44,26 @@ export interface SidebarPreferences {
   groupBy: SidebarGroupBy;
   sortBy: SidebarSortBy;
   pinnedKeys: string[];
+  pinnedOrder: string[];
+  manualOrder: boolean;
+  workspaceOrder: Record<string, string[]>;
+  sectionOrder: Record<string, string[]>;
   collapsedGroups: string[];
   titleLines: 1 | 2 | 3;
   stickyHeaders: boolean;
+  collapsedByDefault: boolean;
+  openTopWorkspaceOn: SidebarOpenTopWorkspaceOn;
   useBracketHistoryShortcuts: boolean;
   densityMode: SidebarDensityMode;
   densityModeUserSet: boolean;
+  textSize: SidebarTextSize;
+  rowHeight: SidebarRowHeight;
+  indentation: SidebarIndentation;
   customFields: SidebarCustomFields;
+  fieldPlacements: SidebarFieldPlacements;
   labelLimit: SidebarLabelLimit;
+  sectionRowLimit: number;
+  sectionAgeLimitDays: number;
   soundPrefs: DeviceSoundPreferences;
 }
 
@@ -46,9 +72,15 @@ export type SoundPreferencesPatch = Partial<Omit<DeviceSoundPreferences, "custom
 };
 
 export type SidebarPreferencesPatch = Partial<
-  Omit<SidebarPreferences, "customFields" | "soundPrefs">
+  Omit<
+    SidebarPreferences,
+    "customFields" | "fieldPlacements" | "workspaceOrder" | "sectionOrder" | "soundPrefs"
+  >
 > & {
   customFields?: Partial<SidebarCustomFields>;
+  fieldPlacements?: Partial<SidebarFieldPlacements>;
+  workspaceOrder?: Record<string, string[]>;
+  sectionOrder?: Record<string, string[]>;
   soundPrefs?: SoundPreferencesPatch;
 };
 
@@ -60,8 +92,12 @@ export const DEFAULT_SIDEBAR_PREFERENCES: Readonly<SidebarPreferences> = Object.
   ...DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
   defaultMemberId: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.defaultMemberId ?? null,
   pinnedKeys: [...DEFAULT_SIDEBAR_DEVICE_PREFERENCES.pinnedKeys],
+  pinnedOrder: [...DEFAULT_SIDEBAR_DEVICE_PREFERENCES.pinnedOrder],
+  workspaceOrder: {},
+  sectionOrder: {},
   collapsedGroups: [...DEFAULT_SIDEBAR_DEVICE_PREFERENCES.collapsedGroups],
   customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
+  fieldPlacements: { ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS },
   soundPrefs: {
     ...DEFAULT_DEVICE_SOUND_PREFERENCES,
     customScope: {
@@ -269,6 +305,40 @@ function cloneCustomFields(fields: Readonly<SidebarCustomFields>): SidebarCustom
   };
 }
 
+function cloneFieldPlacements(
+  placements: Readonly<SidebarFieldPlacements>,
+): SidebarFieldPlacements {
+  return {
+    projectBranch: placements.projectBranch,
+    host: placements.host,
+    owner: placements.owner,
+    urgency: placements.urgency,
+    guardSetup: placements.guardSetup,
+    labels: placements.labels,
+    prLinks: placements.prLinks,
+    linkedIssues: placements.linkedIssues,
+    ports: placements.ports,
+    modelAndMode: placements.modelAndMode,
+    diffStat: placements.diffStat,
+    backgroundWork: placements.backgroundWork,
+    note: placements.note,
+    resultSummary: placements.resultSummary,
+  };
+}
+
+const FORBIDDEN_RECORD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function cloneWorkspaceOrder(
+  order: Readonly<Record<string, readonly string[]>>,
+): Record<string, string[]> {
+  const copy: Record<string, string[]> = {};
+  for (const [key, list] of Object.entries(order)) {
+    if (!key || FORBIDDEN_RECORD_KEYS.has(key)) continue;
+    copy[key] = [...list];
+  }
+  return copy;
+}
+
 function cloneSoundPrefs(prefs: Readonly<DeviceSoundPreferences>): DeviceSoundPreferences {
   return {
     ...prefs,
@@ -308,14 +378,26 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     groupBy: prefs.groupBy,
     sortBy: prefs.sortBy,
     pinnedKeys: [...prefs.pinnedKeys],
+    pinnedOrder: [...prefs.pinnedOrder],
+    manualOrder: prefs.manualOrder,
+    workspaceOrder: cloneWorkspaceOrder(prefs.workspaceOrder),
+    sectionOrder: cloneWorkspaceOrder(prefs.sectionOrder),
     collapsedGroups: [...prefs.collapsedGroups],
     titleLines: prefs.titleLines,
     stickyHeaders: prefs.stickyHeaders,
+    collapsedByDefault: prefs.collapsedByDefault,
+    openTopWorkspaceOn: prefs.openTopWorkspaceOn,
     useBracketHistoryShortcuts: prefs.useBracketHistoryShortcuts,
     densityMode: prefs.densityMode,
     densityModeUserSet: prefs.densityModeUserSet,
+    textSize: prefs.textSize,
+    rowHeight: prefs.rowHeight,
+    indentation: prefs.indentation,
     customFields: cloneCustomFields(prefs.customFields),
+    fieldPlacements: cloneFieldPlacements(prefs.fieldPlacements),
     labelLimit: prefs.labelLimit,
+    sectionRowLimit: prefs.sectionRowLimit,
+    sectionAgeLimitDays: prefs.sectionAgeLimitDays,
     soundPrefs: cloneSoundPrefs(prefs.soundPrefs),
   };
 }
@@ -327,6 +409,7 @@ function isSidebarGroupBy(val: unknown): val is SidebarGroupBy {
     val === "project" ||
     val === "pr" ||
     val === "status" ||
+    val === "label" ||
     val === "none"
   );
 }
@@ -343,8 +426,46 @@ function isDensityMode(val: unknown): val is SidebarDensityMode {
   return val === "compact" || val === "standard" || val === "custom";
 }
 
+function isTextSize(val: unknown): val is SidebarTextSize {
+  return val === "compact" || val === "standard" || val === "large";
+}
+
+function isRowHeight(val: unknown): val is SidebarRowHeight {
+  return val === "compact" || val === "standard" || val === "comfortable";
+}
+
+function isIndentation(val: unknown): val is SidebarIndentation {
+  return val === "compact" || val === "standard" || val === "wide";
+}
+
+function isFieldPlacement(val: unknown): val is SidebarFieldPlacement {
+  return val === "line2" || val === "line3" || val === "hidden";
+}
+
 function isLabelLimit(val: unknown): val is SidebarLabelLimit {
   return val === "1" || val === "2" || val === "3" || val === "all";
+}
+
+function isOpenTopWorkspaceOn(val: unknown): val is SidebarOpenTopWorkspaceOn {
+  return val === "off" || val === "single";
+}
+
+function normalizeSectionRowLimit(val: unknown): number {
+  return typeof val === "number" &&
+    Number.isInteger(val) &&
+    val >= 0 &&
+    val <= SIDEBAR_SECTION_ROW_LIMIT_MAX
+    ? val
+    : DEFAULT_SIDEBAR_PREFERENCES.sectionRowLimit;
+}
+
+function normalizeSectionAgeLimitDays(val: unknown): number {
+  return typeof val === "number" &&
+    Number.isInteger(val) &&
+    val >= 0 &&
+    val <= SIDEBAR_SECTION_AGE_LIMIT_DAYS_MAX
+    ? val
+    : DEFAULT_SIDEBAR_PREFERENCES.sectionAgeLimitDays;
 }
 
 function sanitizeStringArray(val: unknown): string[] {
@@ -357,6 +478,21 @@ function sanitizeStringArray(val: unknown): string[] {
     if (typeof entry === "string" && entry.length > 0 && !seen.has(entry)) {
       seen.add(entry);
       out.push(entry);
+    }
+  }
+  return out;
+}
+
+function normalizeWorkspaceOrder(raw: unknown): Record<string, string[]> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const out: Record<string, string[]> = {};
+  for (const [sectionId, keys] of Object.entries(raw as Record<string, unknown>)) {
+    if (!sectionId || FORBIDDEN_RECORD_KEYS.has(sectionId)) continue;
+    const cleaned = sanitizeStringArray(keys);
+    if (cleaned.length > 0) {
+      out[sectionId] = cleaned;
     }
   }
   return out;
@@ -387,6 +523,33 @@ function normalizeCustomFields(raw: unknown): SidebarCustomFields {
   };
 }
 
+function normalizeFieldPlacements(raw: unknown): SidebarFieldPlacements {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return cloneFieldPlacements(DEFAULT_SIDEBAR_FIELD_PLACEMENTS);
+  }
+  const obj = raw as Record<string, unknown>;
+  const placementOrDefault = (key: keyof SidebarFieldPlacements): SidebarFieldPlacement => {
+    const candidate = obj[key];
+    return isFieldPlacement(candidate) ? candidate : DEFAULT_SIDEBAR_FIELD_PLACEMENTS[key];
+  };
+  return {
+    projectBranch: placementOrDefault("projectBranch"),
+    host: placementOrDefault("host"),
+    owner: placementOrDefault("owner"),
+    urgency: placementOrDefault("urgency"),
+    guardSetup: placementOrDefault("guardSetup"),
+    labels: placementOrDefault("labels"),
+    prLinks: placementOrDefault("prLinks"),
+    linkedIssues: placementOrDefault("linkedIssues"),
+    ports: placementOrDefault("ports"),
+    modelAndMode: placementOrDefault("modelAndMode"),
+    diffStat: placementOrDefault("diffStat"),
+    backgroundWork: placementOrDefault("backgroundWork"),
+    note: placementOrDefault("note"),
+    resultSummary: placementOrDefault("resultSummary"),
+  };
+}
+
 function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return cloneSidebarPreferences(DEFAULT_SIDEBAR_PREFERENCES);
@@ -397,6 +560,13 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
     groupBy: isSidebarGroupBy(obj.groupBy) ? obj.groupBy : DEFAULT_SIDEBAR_PREFERENCES.groupBy,
     sortBy: isSidebarSortBy(obj.sortBy) ? obj.sortBy : DEFAULT_SIDEBAR_PREFERENCES.sortBy,
     pinnedKeys: sanitizeStringArray(obj.pinnedKeys),
+    pinnedOrder: sanitizeStringArray(obj.pinnedOrder),
+    manualOrder:
+      typeof obj.manualOrder === "boolean"
+        ? obj.manualOrder
+        : DEFAULT_SIDEBAR_PREFERENCES.manualOrder,
+    workspaceOrder: normalizeWorkspaceOrder(obj.workspaceOrder),
+    sectionOrder: normalizeWorkspaceOrder(obj.sectionOrder),
     collapsedGroups: sanitizeStringArray(obj.collapsedGroups),
     titleLines: isTitleLines(obj.titleLines)
       ? obj.titleLines
@@ -405,6 +575,13 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
       typeof obj.stickyHeaders === "boolean"
         ? obj.stickyHeaders
         : DEFAULT_SIDEBAR_PREFERENCES.stickyHeaders,
+    collapsedByDefault:
+      typeof obj.collapsedByDefault === "boolean"
+        ? obj.collapsedByDefault
+        : DEFAULT_SIDEBAR_PREFERENCES.collapsedByDefault,
+    openTopWorkspaceOn: isOpenTopWorkspaceOn(obj.openTopWorkspaceOn)
+      ? obj.openTopWorkspaceOn
+      : DEFAULT_SIDEBAR_PREFERENCES.openTopWorkspaceOn,
     useBracketHistoryShortcuts:
       typeof obj.useBracketHistoryShortcuts === "boolean"
         ? obj.useBracketHistoryShortcuts
@@ -416,10 +593,18 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
       typeof obj.densityModeUserSet === "boolean"
         ? obj.densityModeUserSet
         : DEFAULT_SIDEBAR_PREFERENCES.densityModeUserSet,
+    textSize: isTextSize(obj.textSize) ? obj.textSize : DEFAULT_SIDEBAR_PREFERENCES.textSize,
+    rowHeight: isRowHeight(obj.rowHeight) ? obj.rowHeight : DEFAULT_SIDEBAR_PREFERENCES.rowHeight,
+    indentation: isIndentation(obj.indentation)
+      ? obj.indentation
+      : DEFAULT_SIDEBAR_PREFERENCES.indentation,
     customFields: normalizeCustomFields(obj.customFields),
+    fieldPlacements: normalizeFieldPlacements(obj.fieldPlacements),
     labelLimit: isLabelLimit(obj.labelLimit)
       ? obj.labelLimit
       : DEFAULT_SIDEBAR_PREFERENCES.labelLimit,
+    sectionRowLimit: normalizeSectionRowLimit(obj.sectionRowLimit),
+    sectionAgeLimitDays: normalizeSectionAgeLimitDays(obj.sectionAgeLimitDays),
     soundPrefs: normalizeSoundPrefs(obj.soundPrefs),
   };
 }
@@ -428,6 +613,23 @@ function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean 
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
     if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function workspaceOrderEqual(
+  a: Readonly<Record<string, readonly string[]>>,
+  b: Readonly<Record<string, readonly string[]>>,
+): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    const listA = a[key];
+    const listB = b[key];
+    if (!listA || !listB || !stringArraysEqual(listA, listB)) {
+      return false;
+    }
   }
   return true;
 }
@@ -449,20 +651,51 @@ function customFieldsEqual(a: SidebarCustomFields, b: SidebarCustomFields): bool
   );
 }
 
+function fieldPlacementsEqual(a: SidebarFieldPlacements, b: SidebarFieldPlacements): boolean {
+  return (
+    a.projectBranch === b.projectBranch &&
+    a.host === b.host &&
+    a.owner === b.owner &&
+    a.urgency === b.urgency &&
+    a.guardSetup === b.guardSetup &&
+    a.labels === b.labels &&
+    a.prLinks === b.prLinks &&
+    a.linkedIssues === b.linkedIssues &&
+    a.ports === b.ports &&
+    a.modelAndMode === b.modelAndMode &&
+    a.diffStat === b.diffStat &&
+    a.backgroundWork === b.backgroundWork &&
+    a.note === b.note &&
+    a.resultSummary === b.resultSummary
+  );
+}
+
 function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): boolean {
   return (
     a.defaultMemberId === b.defaultMemberId &&
     a.groupBy === b.groupBy &&
     a.sortBy === b.sortBy &&
+    a.manualOrder === b.manualOrder &&
     a.titleLines === b.titleLines &&
     a.stickyHeaders === b.stickyHeaders &&
+    a.collapsedByDefault === b.collapsedByDefault &&
+    a.openTopWorkspaceOn === b.openTopWorkspaceOn &&
     a.useBracketHistoryShortcuts === b.useBracketHistoryShortcuts &&
     a.densityMode === b.densityMode &&
     a.densityModeUserSet === b.densityModeUserSet &&
+    a.textSize === b.textSize &&
+    a.rowHeight === b.rowHeight &&
+    a.indentation === b.indentation &&
     a.labelLimit === b.labelLimit &&
+    a.sectionRowLimit === b.sectionRowLimit &&
+    a.sectionAgeLimitDays === b.sectionAgeLimitDays &&
     customFieldsEqual(a.customFields, b.customFields) &&
+    fieldPlacementsEqual(a.fieldPlacements, b.fieldPlacements) &&
     soundPrefsEqual(a.soundPrefs, b.soundPrefs) &&
     stringArraysEqual(a.pinnedKeys, b.pinnedKeys) &&
+    stringArraysEqual(a.pinnedOrder, b.pinnedOrder) &&
+    workspaceOrderEqual(a.workspaceOrder, b.workspaceOrder) &&
+    workspaceOrderEqual(a.sectionOrder, b.sectionOrder) &&
     stringArraysEqual(a.collapsedGroups, b.collapsedGroups)
   );
 }
@@ -492,6 +725,9 @@ function mergeSidebarPreferencesPatch(
   const mergedCustomFields = patch.customFields
     ? { ...base.customFields, ...patch.customFields }
     : base.customFields;
+  const mergedFieldPlacements = patch.fieldPlacements
+    ? { ...base.fieldPlacements, ...patch.fieldPlacements }
+    : base.fieldPlacements;
   const mergedSoundPrefs = patch.soundPrefs
     ? {
         ...base.soundPrefs,
@@ -505,6 +741,7 @@ function mergeSidebarPreferencesPatch(
     ...base,
     ...patch,
     customFields: mergedCustomFields,
+    fieldPlacements: mergedFieldPlacements,
     soundPrefs: mergedSoundPrefs,
   });
 }
@@ -517,8 +754,15 @@ function diffSidebarPreferences(
   if (prev.defaultMemberId !== next.defaultMemberId) diff.defaultMemberId = next.defaultMemberId;
   if (prev.groupBy !== next.groupBy) diff.groupBy = next.groupBy;
   if (prev.sortBy !== next.sortBy) diff.sortBy = next.sortBy;
+  if (prev.manualOrder !== next.manualOrder) diff.manualOrder = next.manualOrder;
   if (prev.titleLines !== next.titleLines) diff.titleLines = next.titleLines;
   if (prev.stickyHeaders !== next.stickyHeaders) diff.stickyHeaders = next.stickyHeaders;
+  if (prev.collapsedByDefault !== next.collapsedByDefault) {
+    diff.collapsedByDefault = next.collapsedByDefault;
+  }
+  if (prev.openTopWorkspaceOn !== next.openTopWorkspaceOn) {
+    diff.openTopWorkspaceOn = next.openTopWorkspaceOn;
+  }
   if (prev.useBracketHistoryShortcuts !== next.useBracketHistoryShortcuts) {
     diff.useBracketHistoryShortcuts = next.useBracketHistoryShortcuts;
   }
@@ -526,8 +770,26 @@ function diffSidebarPreferences(
   if (prev.densityModeUserSet !== next.densityModeUserSet) {
     diff.densityModeUserSet = next.densityModeUserSet;
   }
+  if (prev.textSize !== next.textSize) diff.textSize = next.textSize;
+  if (prev.rowHeight !== next.rowHeight) diff.rowHeight = next.rowHeight;
+  if (prev.indentation !== next.indentation) diff.indentation = next.indentation;
   if (prev.labelLimit !== next.labelLimit) diff.labelLimit = next.labelLimit;
+  if (prev.sectionRowLimit !== next.sectionRowLimit) {
+    diff.sectionRowLimit = next.sectionRowLimit;
+  }
+  if (prev.sectionAgeLimitDays !== next.sectionAgeLimitDays) {
+    diff.sectionAgeLimitDays = next.sectionAgeLimitDays;
+  }
   if (!stringArraysEqual(prev.pinnedKeys, next.pinnedKeys)) diff.pinnedKeys = [...next.pinnedKeys];
+  if (!stringArraysEqual(prev.pinnedOrder, next.pinnedOrder)) {
+    diff.pinnedOrder = [...next.pinnedOrder];
+  }
+  if (!workspaceOrderEqual(prev.workspaceOrder, next.workspaceOrder)) {
+    diff.workspaceOrder = cloneWorkspaceOrder(next.workspaceOrder);
+  }
+  if (!workspaceOrderEqual(prev.sectionOrder, next.sectionOrder)) {
+    diff.sectionOrder = cloneWorkspaceOrder(next.sectionOrder);
+  }
   if (!stringArraysEqual(prev.collapsedGroups, next.collapsedGroups)) {
     diff.collapsedGroups = [...next.collapsedGroups];
   }
@@ -540,6 +802,16 @@ function diffSidebarPreferences(
       }
     }
     diff.customFields = cfDiff;
+  }
+  if (!fieldPlacementsEqual(prev.fieldPlacements, next.fieldPlacements)) {
+    const fpDiff: Partial<SidebarFieldPlacements> = {};
+    const keys = Object.keys(next.fieldPlacements) as Array<keyof SidebarFieldPlacements>;
+    for (const key of keys) {
+      if (prev.fieldPlacements[key] !== next.fieldPlacements[key]) {
+        fpDiff[key] = next.fieldPlacements[key];
+      }
+    }
+    diff.fieldPlacements = fpDiff;
   }
   if (!soundPrefsEqual(prev.soundPrefs, next.soundPrefs)) {
     const spDiff: SoundPreferencesPatch = {};
@@ -588,6 +860,13 @@ function mergePendingLocalPatch(
     return {
       ...incoming,
       ...(incoming.customFields ? { customFields: { ...incoming.customFields } } : {}),
+      ...(incoming.fieldPlacements ? { fieldPlacements: { ...incoming.fieldPlacements } } : {}),
+      ...(incoming.workspaceOrder
+        ? { workspaceOrder: cloneWorkspaceOrder(incoming.workspaceOrder) }
+        : {}),
+      ...(incoming.sectionOrder
+        ? { sectionOrder: cloneWorkspaceOrder(incoming.sectionOrder) }
+        : {}),
       ...(incoming.soundPrefs
         ? {
             soundPrefs: {
@@ -604,6 +883,10 @@ function mergePendingLocalPatch(
     existing.customFields || incoming.customFields
       ? { ...existing.customFields, ...incoming.customFields }
       : undefined;
+  const mergedFieldPlacements =
+    existing.fieldPlacements || incoming.fieldPlacements
+      ? { ...existing.fieldPlacements, ...incoming.fieldPlacements }
+      : undefined;
   const mergedSoundPrefs =
     existing.soundPrefs || incoming.soundPrefs
       ? {
@@ -619,10 +902,15 @@ function mergePendingLocalPatch(
             : {}),
         }
       : undefined;
+  const nextWorkspaceOrder = incoming.workspaceOrder ?? existing.workspaceOrder;
+  const nextSectionOrder = incoming.sectionOrder ?? existing.sectionOrder;
   return {
     ...existing,
     ...incoming,
     ...(mergedCustomFields ? { customFields: mergedCustomFields } : {}),
+    ...(mergedFieldPlacements ? { fieldPlacements: mergedFieldPlacements } : {}),
+    ...(nextWorkspaceOrder ? { workspaceOrder: cloneWorkspaceOrder(nextWorkspaceOrder) } : {}),
+    ...(nextSectionOrder ? { sectionOrder: cloneWorkspaceOrder(nextSectionOrder) } : {}),
     ...(mergedSoundPrefs ? { soundPrefs: mergedSoundPrefs } : {}),
   };
 }
@@ -937,10 +1225,104 @@ export function togglePinnedWorkspace(key: string): SidebarPreferences {
     const pinnedKeys = exists
       ? prev.pinnedKeys.filter((k) => k !== key)
       : [...prev.pinnedKeys, key];
-    return { pinnedKeys };
+    let pinnedOrder: string[];
+    if (exists) {
+      pinnedOrder = prev.pinnedOrder.filter((k) => k !== key);
+    } else if (prev.pinnedOrder.includes(key)) {
+      pinnedOrder = prev.pinnedOrder;
+    } else {
+      pinnedOrder = [...prev.pinnedOrder, key];
+    }
+    return { pinnedKeys, pinnedOrder };
   });
 }
 
+export function reorderPinnedWorkspaces(params: {
+  allPinnedKeys: readonly string[];
+  visibleKeys: readonly string[];
+  fromKey: string;
+  toKey: string;
+  position?: "before" | "after";
+}): SidebarPreferences {
+  const { allPinnedKeys, visibleKeys, fromKey, toKey, position } = params;
+  return updateSidebarPreferences((prev) => {
+    const reorderedVisible = moveKey(visibleKeys, fromKey, toKey, position);
+    const baseline =
+      prev.pinnedOrder.length > 0
+        ? mergeVisibleOrder(prev.pinnedOrder, allPinnedKeys)
+        : [...allPinnedKeys];
+    return {
+      pinnedOrder: mergeVisibleOrder(baseline, reorderedVisible),
+    };
+  });
+}
+
+export function reorderSectionWorkspaces(params: {
+  sectionId: string;
+  allSectionKeys: readonly string[];
+  visibleKeys: readonly string[];
+  fromKey: string;
+  toKey: string;
+  position?: "before" | "after";
+}): SidebarPreferences {
+  const { sectionId, allSectionKeys, visibleKeys, fromKey, toKey, position } = params;
+  return updateSidebarPreferences((prev) => {
+    const prevSectionOrder = prev.workspaceOrder[sectionId] ?? [];
+    const reorderedVisible = moveKey(visibleKeys, fromKey, toKey, position);
+    const baseline =
+      prevSectionOrder.length > 0
+        ? mergeVisibleOrder(prevSectionOrder, allSectionKeys)
+        : [...allSectionKeys];
+    return {
+      workspaceOrder: {
+        ...prev.workspaceOrder,
+        [sectionId]: mergeVisibleOrder(baseline, reorderedVisible),
+      },
+    };
+  });
+}
+
+export function reorderSidebarSections(params: {
+  groupBy: string;
+  allSectionIds: readonly string[];
+  fromId: string;
+  toId: string;
+  position?: "before" | "after";
+}): SidebarPreferences {
+  const { groupBy, allSectionIds, fromId, toId, position } = params;
+  return updateSidebarPreferences((prev) => {
+    if (fromId === toId || !allSectionIds.includes(fromId) || !allSectionIds.includes(toId)) {
+      return {};
+    }
+    const prevOrder = prev.sectionOrder[groupBy] ?? [];
+    const baseline =
+      prevOrder.length > 0 ? mergeVisibleOrder(prevOrder, allSectionIds) : [...allSectionIds];
+    const reordered = moveKey(baseline, fromId, toId, position);
+    return {
+      sectionOrder: {
+        ...prev.sectionOrder,
+        [groupBy]: reordered,
+      },
+    };
+  });
+}
+
+export function resetSidebarSectionOrder(groupBy: string): SidebarPreferences {
+  return updateSidebarPreferences((prev) => {
+    if (!Object.prototype.hasOwnProperty.call(prev.sectionOrder, groupBy)) {
+      return {};
+    }
+    const nextSectionOrder = { ...prev.sectionOrder };
+    delete nextSectionOrder[groupBy];
+    return { sectionOrder: nextSectionOrder };
+  });
+}
+
+/**
+ * Toggles a section ID inside `collapsedGroups`.
+ * In standard mode (`collapsedByDefault === false`), `collapsedGroups` stores manually
+ * collapsed section IDs; when `collapsedByDefault === true`, it stores manually expanded IDs.
+ */
 export function toggleCollapsedGroup(groupId: string): SidebarPreferences {
   if (!groupId) {
     return getSidebarPreferences();
@@ -1280,6 +1662,8 @@ export function resetSidebarPreferencesForTests(): void {
   devicePrefsSaveLoopPromise = null;
   mountedDevicePrefsBridges.clear();
   customUseSettingsHookForTests = null;
+  setActiveReorderDrag(null);
+  setActiveSectionDrag(null);
   memorySidebarPrefs = cloneSidebarPreferences(DEFAULT_SIDEBAR_PREFERENCES);
 }
 
@@ -2124,6 +2508,7 @@ interface MinimalDragEvent {
   preventDefault(): void;
   stopPropagation(): void;
   relatedTarget?: unknown;
+  clientY?: number;
   dataTransfer?: {
     effectAllowed?: string;
     dropEffect?: string;
@@ -2227,6 +2612,7 @@ export function useWebWorkspaceDragSource(options: {
     const onDragStart = (rawEvent?: unknown) => {
       const event = rawEvent as MinimalDragEvent | undefined;
       event?.stopPropagation();
+      setActiveWorkspaceDrag(null);
       if (event?.dataTransfer) {
         event.dataTransfer.effectAllowed = "move";
         event.dataTransfer.setData?.("text/plain", latestRef.current.label);
@@ -2336,5 +2722,731 @@ export function useWebOwnerDropTarget(options: {
   return {
     dropRef,
     isDropHovered: options.enabled && hoveredGroup === options.groupId,
+  };
+}
+
+export interface SidebarReorderDragPayload {
+  sectionId: string;
+  key: string;
+}
+
+export interface ReorderDropIndicator {
+  sectionId: string;
+  targetKey: string;
+  position: "before" | "after";
+}
+
+let activeReorderDrag: SidebarReorderDragPayload | null = null;
+let reorderDropIndicator: ReorderDropIndicator | null = null;
+let reorderDropClearTimer: ReturnType<typeof setTimeout> | null = null;
+const reorderDragListeners = new Set<() => void>();
+
+function notifyReorderDragListeners(): void {
+  for (const listener of reorderDragListeners) {
+    listener();
+  }
+}
+
+function setActiveReorderDrag(next: SidebarReorderDragPayload | null): void {
+  activeReorderDrag = next;
+  if (!next) {
+    if (reorderDropClearTimer !== null) {
+      clearTimeout(reorderDropClearTimer);
+      reorderDropClearTimer = null;
+    }
+    reorderDropIndicator = null;
+  }
+  notifyReorderDragListeners();
+}
+
+function setReorderDropIndicator(next: ReorderDropIndicator | null): void {
+  if (reorderDropClearTimer !== null) {
+    clearTimeout(reorderDropClearTimer);
+    reorderDropClearTimer = null;
+  }
+  if (next !== null) {
+    if (
+      reorderDropIndicator?.sectionId !== next.sectionId ||
+      reorderDropIndicator?.targetKey !== next.targetKey ||
+      reorderDropIndicator?.position !== next.position
+    ) {
+      reorderDropIndicator = next;
+      notifyReorderDragListeners();
+    }
+    return;
+  }
+  reorderDropClearTimer = setTimeout(() => {
+    reorderDropClearTimer = null;
+    if (reorderDropIndicator !== null) {
+      reorderDropIndicator = null;
+      notifyReorderDragListeners();
+    }
+  }, 80);
+}
+
+function subscribeReorderDragStore(listener: () => void): () => void {
+  reorderDragListeners.add(listener);
+  return () => {
+    reorderDragListeners.delete(listener);
+  };
+}
+
+export function useActiveReorderDrag(): SidebarReorderDragPayload | null {
+  return useSyncExternalStore(
+    subscribeReorderDragStore,
+    () => activeReorderDrag,
+    () => null,
+  );
+}
+
+export function useReorderDropIndicator(): ReorderDropIndicator | null {
+  return useSyncExternalStore(
+    subscribeReorderDragStore,
+    () => reorderDropIndicator,
+    () => null,
+  );
+}
+
+function resolveDropPositionFromEvent(
+  domNode: MinimalDomNode,
+  event: MinimalDragEvent | undefined,
+): "before" | "after" {
+  if (typeof event?.clientY === "number" && typeof domNode.getBoundingClientRect === "function") {
+    try {
+      const rect = domNode.getBoundingClientRect();
+      if (rect.height > 0) {
+        return event.clientY < rect.top + rect.height / 2 ? "before" : "after";
+      }
+    } catch {
+      // Fall back to "after"
+    }
+  }
+  return "after";
+}
+
+export function useWebReorderDragHandle(options: {
+  enabled: boolean;
+  payload: SidebarReorderDragPayload;
+  label: string;
+}): (node: unknown) => void {
+  const [domNode, setDomNode] = useState<MinimalDomNode | null>(null);
+  const latestRef = useRef(options);
+  latestRef.current = options;
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !options.enabled || !domNode) {
+      return;
+    }
+    if (typeof domNode.setAttribute !== "function") {
+      return;
+    }
+    domNode.setAttribute("draggable", "true");
+
+    let dragStartTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearDragStartTimer = () => {
+      if (dragStartTimer !== null) {
+        clearTimeout(dragStartTimer);
+        dragStartTimer = null;
+      }
+    };
+
+    const onDragStart = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.stopPropagation();
+      setActiveWorkspaceDrag(null);
+      if (event?.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData?.("text/plain", latestRef.current.label);
+      }
+      // Clear any active owner drag so owner-assignment and manual-order drag never overlap
+      setActiveWorkspaceDrag(null);
+      const captured = latestRef.current.payload;
+      clearDragStartTimer();
+      dragStartTimer = setTimeout(() => {
+        dragStartTimer = null;
+        setActiveReorderDrag(captured);
+      }, 0);
+    };
+
+    const onDragEnd = () => {
+      clearDragStartTimer();
+      setActiveReorderDrag(null);
+    };
+
+    domNode.addEventListener("dragstart", onDragStart);
+    domNode.addEventListener("dragend", onDragEnd);
+    return () => {
+      clearDragStartTimer();
+      if (
+        activeReorderDrag?.sectionId === latestRef.current.payload.sectionId &&
+        activeReorderDrag?.key === latestRef.current.payload.key
+      ) {
+        setActiveReorderDrag(null);
+      }
+      domNode.removeAttribute?.("draggable");
+      domNode.removeEventListener?.("dragstart", onDragStart);
+      domNode.removeEventListener?.("dragend", onDragEnd);
+    };
+  }, [domNode, options.enabled]);
+
+  return useCallback((node: unknown) => {
+    setDomNode((node as MinimalDomNode | null) ?? null);
+  }, []);
+}
+
+export function useWebReorderDropTarget(options: {
+  enabled: boolean;
+  sectionId: string;
+  targetKey: string;
+  onDrop(fromKey: string, position: "before" | "after"): void;
+}): {
+  dropRef: (node: unknown) => void;
+  dropIndicatorPosition: "before" | "after" | null;
+} {
+  const [domNode, setDomNode] = useState<MinimalDomNode | null>(null);
+  const indicator = useReorderDropIndicator();
+  const latestRef = useRef(options);
+  latestRef.current = options;
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !options.enabled || !domNode) {
+      return;
+    }
+    if (typeof domNode.addEventListener !== "function") {
+      return;
+    }
+
+    const onDragOver = (rawEvent?: unknown) => {
+      const current = activeReorderDrag;
+      if (
+        !current ||
+        current.sectionId !== latestRef.current.sectionId ||
+        current.key === latestRef.current.targetKey
+      ) {
+        return;
+      }
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.preventDefault();
+      event?.stopPropagation();
+      if (event?.dataTransfer) {
+        event.dataTransfer.dropEffect = "move";
+      }
+      const position = resolveDropPositionFromEvent(domNode, event);
+      setReorderDropIndicator({
+        sectionId: latestRef.current.sectionId,
+        targetKey: latestRef.current.targetKey,
+        position,
+      });
+    };
+
+    const onDragLeave = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      if (event?.relatedTarget && domNode.contains?.(event.relatedTarget)) {
+        return;
+      }
+      setReorderDropIndicator(null);
+    };
+
+    const onDrop = (rawEvent?: unknown) => {
+      const current = activeReorderDrag;
+      if (
+        !current ||
+        current.sectionId !== latestRef.current.sectionId ||
+        current.key === latestRef.current.targetKey
+      ) {
+        setReorderDropIndicator(null);
+        return;
+      }
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.preventDefault();
+      event?.stopPropagation();
+      const position = resolveDropPositionFromEvent(domNode, event);
+      setActiveReorderDrag(null);
+      latestRef.current.onDrop(current.key, position);
+    };
+
+    domNode.addEventListener("dragover", onDragOver);
+    domNode.addEventListener("dragleave", onDragLeave);
+    domNode.addEventListener("drop", onDrop);
+    return () => {
+      domNode.removeEventListener?.("dragover", onDragOver);
+      domNode.removeEventListener?.("dragleave", onDragLeave);
+      domNode.removeEventListener?.("drop", onDrop);
+    };
+  }, [domNode, options.enabled]);
+
+  const dropRef = useCallback((node: unknown) => {
+    setDomNode((node as MinimalDomNode | null) ?? null);
+  }, []);
+
+  const dropIndicatorPosition =
+    options.enabled &&
+    indicator?.sectionId === options.sectionId &&
+    indicator?.targetKey === options.targetKey
+      ? indicator.position
+      : null;
+
+  return {
+    dropRef,
+    dropIndicatorPosition,
+  };
+}
+
+export interface SidebarProjectDragPayload {
+  projectKey: string;
+  sourceGroupId: string | null;
+  title: string;
+}
+
+let activeProjectDrag: SidebarProjectDragPayload | null = null;
+let hoveredProjectDropTargetId: string | null = null;
+let projectDragHoverClearTimer: ReturnType<typeof setTimeout> | null = null;
+const projectDragListeners = new Set<() => void>();
+
+function notifyProjectDragListeners(): void {
+  for (const listener of projectDragListeners) {
+    listener();
+  }
+}
+
+function setActiveProjectDrag(next: SidebarProjectDragPayload | null): void {
+  activeProjectDrag = next;
+  if (!next) {
+    if (projectDragHoverClearTimer !== null) {
+      clearTimeout(projectDragHoverClearTimer);
+      projectDragHoverClearTimer = null;
+    }
+    hoveredProjectDropTargetId = null;
+  }
+  notifyProjectDragListeners();
+}
+
+function setHoveredProjectDropTargetId(targetId: string | null): void {
+  if (projectDragHoverClearTimer !== null) {
+    clearTimeout(projectDragHoverClearTimer);
+    projectDragHoverClearTimer = null;
+  }
+  if (targetId !== null) {
+    if (hoveredProjectDropTargetId !== targetId) {
+      hoveredProjectDropTargetId = targetId;
+      notifyProjectDragListeners();
+    }
+    return;
+  }
+  projectDragHoverClearTimer = setTimeout(() => {
+    projectDragHoverClearTimer = null;
+    if (hoveredProjectDropTargetId !== null) {
+      hoveredProjectDropTargetId = null;
+      notifyProjectDragListeners();
+    }
+  }, 80);
+}
+
+function subscribeProjectDragStore(listener: () => void): () => void {
+  projectDragListeners.add(listener);
+  return () => {
+    projectDragListeners.delete(listener);
+  };
+}
+
+export function useActiveProjectDrag(): SidebarProjectDragPayload | null {
+  return useSyncExternalStore(
+    subscribeProjectDragStore,
+    () => activeProjectDrag,
+    () => null,
+  );
+}
+
+export function useHoveredProjectDropTarget(): string | null {
+  return useSyncExternalStore(
+    subscribeProjectDragStore,
+    () => hoveredProjectDropTargetId,
+    () => null,
+  );
+}
+
+export function useWebProjectDragSource(options: {
+  enabled: boolean;
+  payload: SidebarProjectDragPayload;
+}): (node: unknown) => void {
+  const [domNode, setDomNode] = useState<MinimalDomNode | null>(null);
+  const latestRef = useRef(options);
+  latestRef.current = options;
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !options.enabled || !domNode) {
+      return;
+    }
+    if (typeof domNode.setAttribute !== "function") {
+      return;
+    }
+    domNode.setAttribute("draggable", "true");
+
+    let dragStartTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearDragStartTimer = () => {
+      if (dragStartTimer !== null) {
+        clearTimeout(dragStartTimer);
+        dragStartTimer = null;
+      }
+    };
+
+    const onDragStart = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.stopPropagation();
+      setActiveWorkspaceDrag(null);
+      if (event?.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData?.("text/plain", latestRef.current.payload.title);
+      }
+      const captured = latestRef.current.payload;
+      clearDragStartTimer();
+      dragStartTimer = setTimeout(() => {
+        dragStartTimer = null;
+        setActiveProjectDrag(captured);
+      }, 0);
+    };
+
+    const onDragEnd = () => {
+      clearDragStartTimer();
+      setActiveProjectDrag(null);
+    };
+
+    domNode.addEventListener("dragstart", onDragStart);
+    domNode.addEventListener("dragend", onDragEnd);
+    return () => {
+      clearDragStartTimer();
+      if (activeProjectDrag?.projectKey === latestRef.current.payload.projectKey) {
+        setActiveProjectDrag(null);
+      }
+      domNode.removeAttribute?.("draggable");
+      domNode.removeEventListener?.("dragstart", onDragStart);
+      domNode.removeEventListener?.("dragend", onDragEnd);
+    };
+  }, [domNode, options.enabled]);
+
+  return useCallback((node: unknown) => {
+    setDomNode((node as MinimalDomNode | null) ?? null);
+  }, []);
+}
+
+export function useWebProjectDropTarget(options: {
+  enabled: boolean;
+  targetId: string;
+  canAccept(payload: SidebarProjectDragPayload): boolean;
+  onDrop(payload: SidebarProjectDragPayload): void;
+}): {
+  dropRef: (node: unknown) => void;
+  isDropHovered: boolean;
+} {
+  const [domNode, setDomNode] = useState<MinimalDomNode | null>(null);
+  const hoveredTarget = useHoveredProjectDropTarget();
+  const latestRef = useRef(options);
+  latestRef.current = options;
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !options.enabled || !domNode) {
+      return;
+    }
+    if (typeof domNode.addEventListener !== "function") {
+      return;
+    }
+
+    const onDragOver = (rawEvent?: unknown) => {
+      const currentDrag = activeProjectDrag;
+      if (!currentDrag || !latestRef.current.canAccept(currentDrag)) {
+        return;
+      }
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.preventDefault();
+      event?.stopPropagation();
+      if (event?.dataTransfer) {
+        event.dataTransfer.dropEffect = "move";
+      }
+      setHoveredProjectDropTargetId(latestRef.current.targetId);
+    };
+
+    const onDragLeave = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      if (event?.relatedTarget && domNode.contains?.(event.relatedTarget)) {
+        return;
+      }
+      setHoveredProjectDropTargetId(null);
+    };
+
+    const onDrop = (rawEvent?: unknown) => {
+      const currentDrag = activeProjectDrag;
+      if (!currentDrag || !latestRef.current.canAccept(currentDrag)) {
+        setHoveredProjectDropTargetId(null);
+        return;
+      }
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.preventDefault();
+      event?.stopPropagation();
+      setActiveProjectDrag(null);
+      latestRef.current.onDrop(currentDrag);
+    };
+
+    domNode.addEventListener("dragover", onDragOver);
+    domNode.addEventListener("dragleave", onDragLeave);
+    domNode.addEventListener("drop", onDrop);
+    return () => {
+      domNode.removeEventListener?.("dragover", onDragOver);
+      domNode.removeEventListener?.("dragleave", onDragLeave);
+      domNode.removeEventListener?.("drop", onDrop);
+    };
+  }, [domNode, options.enabled]);
+
+  const dropRef = useCallback((node: unknown) => {
+    setDomNode((node as MinimalDomNode | null) ?? null);
+  }, []);
+
+  return {
+    dropRef,
+    isDropHovered: options.enabled && hoveredTarget === options.targetId,
+  };
+}
+
+export interface SidebarSectionDragPayload {
+  groupBy: string;
+  sectionId: string;
+  title: string;
+}
+
+interface SectionDropIndicator {
+  groupBy: string;
+  targetSectionId: string;
+  position: "before" | "after";
+}
+
+let activeSectionDrag: SidebarSectionDragPayload | null = null;
+let sectionDropIndicator: SectionDropIndicator | null = null;
+let sectionDragClearTimer: ReturnType<typeof setTimeout> | null = null;
+const sectionDragListeners = new Set<() => void>();
+
+function notifySectionDragListeners(): void {
+  for (const listener of sectionDragListeners) {
+    listener();
+  }
+}
+
+function setActiveSectionDrag(next: SidebarSectionDragPayload | null): void {
+  activeSectionDrag = next;
+  if (!next) {
+    if (sectionDragClearTimer !== null) {
+      clearTimeout(sectionDragClearTimer);
+      sectionDragClearTimer = null;
+    }
+    sectionDropIndicator = null;
+  }
+  notifySectionDragListeners();
+}
+
+function setSectionDropIndicator(next: SectionDropIndicator | null): void {
+  if (sectionDragClearTimer !== null) {
+    clearTimeout(sectionDragClearTimer);
+    sectionDragClearTimer = null;
+  }
+  if (next !== null) {
+    if (
+      sectionDropIndicator?.groupBy !== next.groupBy ||
+      sectionDropIndicator?.targetSectionId !== next.targetSectionId ||
+      sectionDropIndicator?.position !== next.position
+    ) {
+      sectionDropIndicator = next;
+      notifySectionDragListeners();
+    }
+    return;
+  }
+  sectionDragClearTimer = setTimeout(() => {
+    sectionDragClearTimer = null;
+    if (sectionDropIndicator !== null) {
+      sectionDropIndicator = null;
+      notifySectionDragListeners();
+    }
+  }, 80);
+}
+
+function subscribeSectionDragStore(listener: () => void): () => void {
+  sectionDragListeners.add(listener);
+  return () => {
+    sectionDragListeners.delete(listener);
+  };
+}
+
+export function useActiveSectionDrag(): SidebarSectionDragPayload | null {
+  return useSyncExternalStore(
+    subscribeSectionDragStore,
+    () => activeSectionDrag,
+    () => null,
+  );
+}
+
+export function useWebSectionDragSource(options: {
+  enabled: boolean;
+  payload: SidebarSectionDragPayload;
+}): (node: unknown) => void {
+  const [domNode, setDomNode] = useState<MinimalDomNode | null>(null);
+  const latestRef = useRef(options);
+  latestRef.current = options;
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !options.enabled || !domNode) {
+      return;
+    }
+    if (typeof domNode.setAttribute !== "function") {
+      return;
+    }
+    domNode.setAttribute("draggable", "true");
+
+    let dragStartTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearDragStartTimer = () => {
+      if (dragStartTimer !== null) {
+        clearTimeout(dragStartTimer);
+        dragStartTimer = null;
+      }
+    };
+
+    const onDragStart = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.stopPropagation();
+      setActiveWorkspaceDrag(null);
+      if (event?.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData?.("text/plain", latestRef.current.payload.title);
+      }
+      const captured = latestRef.current.payload;
+      clearDragStartTimer();
+      dragStartTimer = setTimeout(() => {
+        dragStartTimer = null;
+        setActiveSectionDrag(captured);
+      }, 0);
+    };
+
+    const onDragEnd = () => {
+      clearDragStartTimer();
+      setActiveSectionDrag(null);
+    };
+
+    domNode.addEventListener("dragstart", onDragStart);
+    domNode.addEventListener("dragend", onDragEnd);
+    return () => {
+      clearDragStartTimer();
+      if (
+        activeSectionDrag?.sectionId === latestRef.current.payload.sectionId &&
+        activeSectionDrag?.groupBy === latestRef.current.payload.groupBy
+      ) {
+        setActiveSectionDrag(null);
+      }
+      domNode.removeAttribute?.("draggable");
+      domNode.removeEventListener?.("dragstart", onDragStart);
+      domNode.removeEventListener?.("dragend", onDragEnd);
+    };
+  }, [domNode, options.enabled]);
+
+  return useCallback((node: unknown) => {
+    setDomNode((node as MinimalDomNode | null) ?? null);
+  }, []);
+}
+
+export function useWebSectionDropTarget(options: {
+  enabled: boolean;
+  groupBy: string;
+  targetSectionId: string;
+  onDrop(fromSectionId: string, position: "before" | "after"): void;
+}): {
+  dropRef: (node: unknown) => void;
+  dropIndicatorPosition: "before" | "after" | null;
+} {
+  const [domNode, setDomNode] = useState<MinimalDomNode | null>(null);
+  const indicator = useSyncExternalStore(
+    subscribeSectionDragStore,
+    () => sectionDropIndicator,
+    () => null,
+  );
+  const latestRef = useRef(options);
+  latestRef.current = options;
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !options.enabled || !domNode) {
+      return;
+    }
+    if (typeof domNode.addEventListener !== "function") {
+      return;
+    }
+
+    const onDragOver = (rawEvent?: unknown) => {
+      const current = activeSectionDrag;
+      if (
+        !current ||
+        current.groupBy !== latestRef.current.groupBy ||
+        current.sectionId === latestRef.current.targetSectionId
+      ) {
+        return;
+      }
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.preventDefault();
+      event?.stopPropagation();
+      if (event?.dataTransfer) {
+        event.dataTransfer.dropEffect = "move";
+      }
+      const position = resolveDropPositionFromEvent(domNode, event);
+      setSectionDropIndicator({
+        groupBy: latestRef.current.groupBy,
+        targetSectionId: latestRef.current.targetSectionId,
+        position,
+      });
+    };
+
+    const onDragLeave = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      if (event?.relatedTarget && domNode.contains?.(event.relatedTarget)) {
+        return;
+      }
+      setSectionDropIndicator(null);
+    };
+
+    const onDrop = (rawEvent?: unknown) => {
+      const current = activeSectionDrag;
+      if (
+        !current ||
+        current.groupBy !== latestRef.current.groupBy ||
+        current.sectionId === latestRef.current.targetSectionId
+      ) {
+        setSectionDropIndicator(null);
+        return;
+      }
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.preventDefault();
+      event?.stopPropagation();
+      const position = resolveDropPositionFromEvent(domNode, event);
+      setActiveSectionDrag(null);
+      latestRef.current.onDrop(current.sectionId, position);
+    };
+
+    domNode.addEventListener("dragover", onDragOver);
+    domNode.addEventListener("dragleave", onDragLeave);
+    domNode.addEventListener("drop", onDrop);
+    return () => {
+      domNode.removeEventListener?.("dragover", onDragOver);
+      domNode.removeEventListener?.("dragleave", onDragLeave);
+      domNode.removeEventListener?.("drop", onDrop);
+    };
+  }, [domNode, options.enabled]);
+
+  const dropRef = useCallback((node: unknown) => {
+    setDomNode((node as MinimalDomNode | null) ?? null);
+  }, []);
+
+  const dropIndicatorPosition =
+    options.enabled &&
+    indicator &&
+    indicator.groupBy === options.groupBy &&
+    indicator.targetSectionId === options.targetSectionId
+      ? indicator.position
+      : null;
+
+  return {
+    dropRef,
+    dropIndicatorPosition,
   };
 }

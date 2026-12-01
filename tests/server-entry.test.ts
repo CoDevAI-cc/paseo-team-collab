@@ -8,7 +8,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import contribute from "../index.server.js";
 import * as Contracts from "../shared/contracts.js";
 import {
+  appearanceSettings,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  groupsSettings,
   sidebarDevicePreferencesSettings,
   teamCollabSettings,
 } from "../shared/contracts.js";
@@ -136,6 +138,8 @@ describe("index.server.ts entry point", () => {
     const deviceSettings = [...sharedSettingsById.values()].filter((s) => s.scope === "device");
 
     expect(hostSettings.map((s) => s.id)).toContain(teamCollabSettings.id);
+    expect(hostSettings.map((s) => s.id)).toContain(groupsSettings.id);
+    expect(hostSettings.map((s) => s.id)).toContain(appearanceSettings.id);
     expect(deviceSettings.map((s) => s.id)).toContain(sidebarDevicePreferencesSettings.id);
 
     const registeredSettingsIds = mock.registeredSettings.map((s) => s.id);

@@ -68,6 +68,8 @@ vi.mock("@getpaseo/plugin/client", () => ({
     hostModuleBox.current?.useAgents(query as Parameters<PreviewHostModule["useAgents"]>[0]) ?? [],
   useHosts: () => hostModuleBox.current?.useHosts() ?? [],
   useNewWorkspace: () => hostModuleBox.current!.useNewWorkspace(),
+  useProject: (ref: unknown, selector: (proj: never) => unknown) =>
+    hostModuleBox.current?.useProject(ref as never, selector as never) ?? null,
   useProjects: (query?: unknown) =>
     hostModuleBox.current?.useProjects(query as Parameters<PreviewHostModule["useProjects"]>[0]) ??
     [],
@@ -92,8 +94,38 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
       ReactMod.createElement(RnMod.View, {
         accessibilityLabel: `icon:${typeof icon === "string" ? icon : (name ?? "svg")}`,
       }),
-    Modal: ({ visible, children }: { visible?: boolean; children?: React.ReactNode }) =>
-      visible ? ReactMod.createElement(RnMod.View, { testID: "mock-modal" }, children) : null,
+    Modal: Object.assign(
+      ({
+        open,
+        visible,
+        icon,
+        children,
+      }: {
+        open?: boolean;
+        visible?: boolean;
+        icon?: React.ReactNode;
+        children?: React.ReactNode;
+      }) =>
+        (open ?? visible)
+          ? ReactMod.createElement(RnMod.View, { testID: "mock-modal" }, icon ?? null, children)
+          : null,
+      {
+        Content: ({
+          children,
+          style,
+          contentContainerStyle,
+        }: {
+          children?: React.ReactNode;
+          style?: unknown;
+          contentContainerStyle?: unknown;
+        }) =>
+          ReactMod.createElement(
+            RnMod.View,
+            { style: [style as never, contentContainerStyle as never] },
+            children,
+          ),
+      },
+    ),
     ScrollView: ({ children, ...rest }: { children?: React.ReactNode }) =>
       ReactMod.createElement(RnMod.View, rest, children),
     SidebarRow: ({
@@ -211,6 +243,13 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   };
 });
 
+import {
+  getDefaultMemberId,
+  getSidebarPreferences,
+  resetSidebarPreferencesForTests,
+  setDefaultMemberId,
+  updateSidebarPreferences,
+} from "../client/web.js";
 import { AgentCarryoverCard } from "../client/agent-carryover-card.js";
 import { AuditView } from "../client/audit-view.js";
 import { FlowBoardView } from "../client/flow-board-view.js";
@@ -218,6 +257,10 @@ import { HandoffPanel } from "../client/handoff-panel.js";
 import { getTeamCollabHosts, resetTeamCollabHostRegistry } from "../client/host-registry.js";
 import { TurningChevron } from "../client/motion.js";
 import { PrLinksScreen } from "../client/pr-links-screen.js";
+import { AppearanceEditorModal, GroupEditorModal } from "../client/group-editor.js";
+import { GroupMenuModal } from "../client/group-menu.js";
+import { MoveGroupModal, MoveProjectModal } from "../client/move-project.js";
+import { ProjectMenuModal } from "../client/project-menu.js";
 import { TeamCollabSettingsScreen } from "../client/settings-screen.js";
 import { TeamCollabSidebar } from "../client/sidebar-view.js";
 import { TriageView } from "../client/triage-view.js";
@@ -738,6 +781,261 @@ describe("native-safe styles across all client UI surfaces", () => {
         <TurningChevron open size={13} color={previewHost.theme.colors.foregroundMuted} />,
       );
       assertNativeSafeTree(chevronTree.root, `TurningChevron(${platform})`);
+
+      // 13. Project-grouped sidebar + group/project modals
+      updateSidebarPreferences({ groupBy: "project" });
+      const projectSidebarTree = await renderAndFlush(
+        <TeamCollabSidebar
+          theme={previewHost.theme}
+          layout={compactLayout}
+          active={{
+            workspace: {
+              kind: "workspace",
+              hostId: "mac-studio-01",
+              id: "ws-apple-pay",
+              key: JSON.stringify(["mac-studio-01", "ws-apple-pay"]),
+            },
+            agent: null,
+          }}
+          navigation={{
+            openWorkspace: () => {},
+            openAgent: () => {},
+            openTerminal: () => {},
+            openProject: () => {},
+          }}
+          dismiss={() => {}}
+        />,
+      );
+      assertNativeSafeTree(projectSidebarTree.root, `TeamCollabSidebar[project](${platform})`);
+      updateSidebarPreferences({ groupBy: "owner" });
+
+      const sampleGroup = {
+        id: "g-core",
+        name: "Core",
+        color: "blue" as const,
+        icon: { kind: "lucide" as const, name: "Server" },
+        parentId: null,
+      };
+      const sampleProject = {
+        key: JSON.stringify(["mac-studio-01", "storefront"]),
+        title: "acme/storefront",
+      };
+
+      const groupEditorTree = await renderAndFlush(
+        <GroupEditorModal
+          open
+          group={sampleGroup}
+          compactLayout={compactLayout.compact}
+          onClose={() => {}}
+          theme={previewHost.theme}
+        />,
+      );
+      assertNativeSafeTree(groupEditorTree.root, `GroupEditorModal(${platform})`);
+
+      const appearanceEditorTree = await renderAndFlush(
+        <AppearanceEditorModal
+          open
+          title="acme/storefront"
+          value={{ color: "teal", icon: { kind: "emoji", value: "🛒" } }}
+          ready
+          saveError={null}
+          compactLayout={compactLayout.compact}
+          onSave={async () => true}
+          onClose={() => {}}
+          theme={previewHost.theme}
+        />,
+      );
+      assertNativeSafeTree(appearanceEditorTree.root, `AppearanceEditorModal(${platform})`);
+
+      const groupMenuTree = await renderAndFlush(
+        <GroupMenuModal
+          group={sampleGroup}
+          parent={null}
+          subgroupCount={1}
+          projectCollapseIds={[`proj:${sampleProject.key}`]}
+          collapsedGroups={new Set()}
+          canMoveUp
+          canMoveDown
+          compactLayout={compactLayout.compact}
+          onSetCollapsed={() => {}}
+          onEdit={() => {}}
+          onNewSubgroup={() => {}}
+          onMove={() => {}}
+          onClose={() => {}}
+          theme={previewHost.theme}
+        />,
+      );
+      assertNativeSafeTree(groupMenuTree.root, `GroupMenuModal(${platform})`);
+
+      const moveProjectTree = await renderAndFlush(
+        <MoveProjectModal
+          project={sampleProject}
+          onBack={() => {}}
+          onClose={() => {}}
+          onNewGroup={() => {}}
+          theme={previewHost.theme}
+        />,
+      );
+      assertNativeSafeTree(moveProjectTree.root, `MoveProjectModal(${platform})`);
+
+      const moveGroupTree = await renderAndFlush(
+        <MoveGroupModal
+          group={{ ...sampleGroup, id: "g-sub", parentId: "g-parent" }}
+          onBack={() => {}}
+          onClose={() => {}}
+          theme={previewHost.theme}
+        />,
+      );
+      assertNativeSafeTree(moveGroupTree.root, `MoveGroupModal(${platform})`);
+
+      const projectMenuTree = await renderAndFlush(
+        <ProjectMenuModal
+          project={{
+            ...sampleProject,
+            ref: {
+              kind: "project",
+              hostId: "mac-studio-01",
+              id: "storefront",
+              key: sampleProject.key,
+            },
+            workspaceCount: 2,
+            canMoveUp: true,
+            canMoveDown: true,
+          }}
+          onNewWorkspace={() => {}}
+          onEdit={() => {}}
+          onMove={() => {}}
+          onMoveStep={() => {}}
+          onBatchArchive={() => {}}
+          onClose={() => {}}
+          theme={previewHost.theme}
+        />,
+      );
+      assertNativeSafeTree(projectMenuTree.root, `ProjectMenuModal(${platform})`);
     },
   );
+
+  it("supports Tier 1 sidebar header behaviors (label palette, openTopWorkspaceOn, project +, collapsedByDefault) safely on native", async () => {
+    setPlatformOs("ios");
+    vi.spyOn(AccessibilityInfo, "isReduceMotionEnabled").mockResolvedValue(false);
+    vi.spyOn(AccessibilityInfo, "addEventListener").mockReturnValue({
+      remove: vi.fn(),
+    } as unknown as ReturnType<typeof AccessibilityInfo.addEventListener>);
+
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+    previewHost.initShowcaseHostRegistry();
+    setDefaultMemberId("alice");
+
+    const openWorkspaceSpy = vi.fn();
+    const openProjectSpy = vi.fn();
+    const dismissSpy = vi.fn();
+    const compactLayout = makeLayout("ios", true);
+
+    // 1. Project grouping + openTopWorkspaceOn="single" + collapsedByDefault=true
+    updateSidebarPreferences({
+      groupBy: "project",
+      openTopWorkspaceOn: "single",
+      collapsedByDefault: true,
+      collapsedGroups: [],
+    });
+
+    const projectTree = await renderAndFlush(
+      <TeamCollabSidebar
+        theme={previewHost.theme}
+        layout={compactLayout}
+        active={{ workspace: null, agent: null }}
+        navigation={{
+          openWorkspace: openWorkspaceSpy,
+          openAgent: () => {},
+          openTerminal: () => {},
+          openProject: openProjectSpy,
+        }}
+        dismiss={dismissSpy}
+      />,
+    );
+    assertNativeSafeTree(projectTree.root, "TeamCollabSidebar(project-tier1)");
+
+    // Clicking project header opens top workspace without toggling collapse
+    const openTopBtns = projectTree.root.findAll(
+      (n) =>
+        n.type === Pressable &&
+        typeof (n.props as { accessibilityLabel?: string }).accessibilityLabel === "string" &&
+        (n.props as { accessibilityLabel: string }).accessibilityLabel.startsWith(
+          "Open top workspace in ",
+        ),
+    );
+    expect(openTopBtns.length).toBeGreaterThan(0);
+    await act(async () => {
+      (openTopBtns[0]!.props as { onPress: () => void }).onPress();
+    });
+    expect(openWorkspaceSpy).toHaveBeenCalledTimes(1);
+    expect(dismissSpy).toHaveBeenCalledTimes(1);
+
+    // Clicking chevron toggles expansion in collapsedByDefault mode (stores expanded group ID)
+    const toggleChevronBtns = projectTree.root.findAll(
+      (n) =>
+        n.type === Pressable &&
+        typeof (n.props as { accessibilityLabel?: string }).accessibilityLabel === "string" &&
+        (n.props as { accessibilityLabel: string }).accessibilityLabel.startsWith("Toggle "),
+    );
+    expect(toggleChevronBtns.length).toBeGreaterThan(0);
+    expect(
+      (toggleChevronBtns[0]!.props as { accessibilityState?: { expanded?: boolean } })
+        .accessibilityState?.expanded,
+    ).toBe(false);
+    await act(async () => {
+      (toggleChevronBtns[0]!.props as { onPress: () => void }).onPress();
+    });
+    expect(getSidebarPreferences().collapsedGroups.length).toBe(1);
+
+    // Clicking project quick "+" button calls navigation.openProject with actingMemberId preserved
+    const newWsBtns = projectTree.root.findAll(
+      (n) =>
+        n.type === Pressable &&
+        typeof (n.props as { accessibilityLabel?: string }).accessibilityLabel === "string" &&
+        (n.props as { accessibilityLabel: string }).accessibilityLabel.startsWith(
+          "New workspace in ",
+        ),
+    );
+    expect(newWsBtns.length).toBeGreaterThan(0);
+    await act(async () => {
+      (newWsBtns[0]!.props as { onPress: () => void }).onPress();
+    });
+    expect(openProjectSpy).toHaveBeenCalledTimes(1);
+    expect(openProjectSpy.mock.calls[0]?.[0]).toMatchObject({ kind: "project" });
+    expect(getDefaultMemberId()).toBe("alice");
+
+    // 2. Label grouping reuses labelColorsByHost palette in SectionHeaderBar
+    await act(async () => {
+      updateSidebarPreferences({
+        groupBy: "label",
+        collapsedByDefault: false,
+        collapsedGroups: [],
+      });
+    });
+    const labelTree = await renderAndFlush(
+      <TeamCollabSidebar
+        theme={previewHost.theme}
+        layout={compactLayout}
+        active={{ workspace: null, agent: null }}
+        navigation={{
+          openWorkspace: openWorkspaceSpy,
+          openAgent: () => {},
+          openTerminal: () => {},
+          openProject: openProjectSpy,
+        }}
+        dismiss={dismissSpy}
+      />,
+    );
+    assertNativeSafeTree(labelTree.root, "TeamCollabSidebar(label-tier1)");
+    const p1Text = labelTree.root.findAll(
+      (n) => n.props?.children === "priority:p1" && n.props?.style !== undefined,
+    );
+    expect(p1Text.length).toBeGreaterThan(0);
+    const p1Flat = StyleSheet.flatten(p1Text[0]!.props.style as never) as { color?: string };
+    expect(p1Flat.color).toBe("#d88381");
+
+    resetSidebarPreferencesForTests();
+  });
 });

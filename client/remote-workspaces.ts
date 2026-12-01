@@ -7,6 +7,7 @@ import {
   useHosts,
   useProjects,
   useWorkspaces,
+  type ProjectRef,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import {
@@ -2475,6 +2476,7 @@ export function usePeriodicHostSnapshotRefresh(intervalMs = 30_000): void {
 export interface AggregatedSidebarData {
   readonly items: readonly SidebarWorkspaceItem[];
   readonly workspaceRefsByKey: ReadonlyMap<string, WorkspaceRef>;
+  readonly projectRefsByKey: ReadonlyMap<string, ProjectRef>;
   readonly rawAgentsByWorkspaceKey: ReadonlyMap<string, readonly FlowBoardAgentInput[]>;
   readonly federatedTriage: FederatedTriageResult | null;
   readonly membersByHost: ReadonlyMap<string, readonly TeamMemberProfile[]>;
@@ -2704,14 +2706,20 @@ export function useAggregatedSidebarWorkspaces(
 
   const hostLabelMap = useMemo(() => new Map(hosts.map((h) => [h.serverId, h.label])), [hosts]);
 
-  const projectNameByKey = useMemo(() => {
-    const map = new Map<string, string>();
+  const { projectNameByKey, projectRefsByKey } = useMemo(() => {
+    const nameMap = new Map<string, string>();
+    const refMap = new Map<string, ProjectRef>();
     for (const grp of projectGroups) {
       if (grp.title) {
-        map.set(grp.key, grp.title);
+        nameMap.set(grp.key, grp.title);
+      }
+      const ref = grp.items[0];
+      if (ref) {
+        refMap.set(makeWorkspaceKey(ref.hostId, ref.id), ref);
+        refMap.set(grp.key, ref);
       }
     }
-    return map;
+    return { projectNameByKey: nameMap, projectRefsByKey: refMap };
   }, [projectGroups]);
 
   const { agentsByWorkspaceKey, rawAgentsByWorkspaceKey } = useMemo(() => {
@@ -3094,6 +3102,7 @@ export function useAggregatedSidebarWorkspaces(
   return {
     items,
     workspaceRefsByKey,
+    projectRefsByKey,
     rawAgentsByWorkspaceKey,
     federatedTriage,
     membersByHost,

@@ -16,7 +16,11 @@ import type {
 } from "@getpaseo/plugin/client";
 import enMessages from "../client/locales/en.json";
 import zhCNMessages from "../client/locales/zh-CN.json";
-import { registerTeamCollabHost, type TeamCollabHostEntry } from "../client/host-registry";
+import {
+  getTeamCollabHosts,
+  registerTeamCollabHost,
+  type TeamCollabHostEntry,
+} from "../client/host-registry";
 import {
   CLIENT_NOTIFICATION_FILTER_GET_RPC,
   CLIENT_NOTIFICATION_FILTER_SET_RPC,
@@ -154,7 +158,7 @@ function getBrowserWindow(): BrowserWindowLike | undefined {
 
 let hostsInitialized = false;
 export function initShowcaseHostRegistry(): void {
-  if (hostsInitialized) return;
+  if (hostsInitialized && getTeamCollabHosts().length > 0) return;
   hostsInitialized = true;
 
   const win = getBrowserWindow();
@@ -398,6 +402,16 @@ export function useWorkspace<T>(id: string, selector: (ws: PluginWorkspaceSnapsh
   const all = toShowcaseWorkspaces();
   const ws = all.find((w) => w.id === id) ?? all[0];
   return selector(ws);
+}
+
+export function useProject<T>(
+  ref: ProjectRef,
+  selector: (proj: PluginProjectSnapshot) => T,
+): T | null {
+  useSyncExternalStore(subscribe, () => version);
+  const all = toShowcaseProjects();
+  const found = all.find((p) => p.ref.key === ref.key || p.id === ref.id) ?? null;
+  return found ? selector(found as unknown as PluginProjectSnapshot) : null;
 }
 
 const devicePrefsValues: Record<string, unknown> = {

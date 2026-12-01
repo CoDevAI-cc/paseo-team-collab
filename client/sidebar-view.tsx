@@ -14,27 +14,39 @@ import {
   getPaseoClient,
   useTranslation,
   type PluginSidebarViewProps,
+  type ProjectRef,
 } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   classifyBatchArchiveCandidate,
   verifyWorkspaceArchiveResult,
   type MergedPullRequestPromptCandidate,
 } from "../shared/batch-archive.js";
 import {
+  DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+  DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
   SYSTEM_BOT_DEFAULT_NAME,
   SYSTEM_BOT_MEMBER_ID,
   type SavedSidebarView,
   type SidebarCustomFields,
   type SidebarDensityMode,
   type SidebarFacetFilters,
+  type SidebarFieldPlacement,
+  type SidebarFieldPlacementKey,
+  type SidebarIndentation,
   type SidebarLabelLimit,
+  type SidebarOpenTopWorkspaceOn,
+  type SidebarRowHeight,
+  type SidebarTextSize,
   type TeamMemberProfile,
 } from "../shared/contracts.js";
 import {
   EMPTY_SIDEBAR_FACET_FILTERS,
+  FIELD_PLACEMENT_TO_CUSTOM_FIELD,
   isEmptyFacetFilters,
   matchesFacetFilters,
+  resolveEffectiveFieldPlacements,
+  resolveSidebarDensityMetrics,
 } from "../shared/faceted-filters.js";
 import {
   hashIdentityColor,
@@ -42,26 +54,57 @@ import {
   resolveHostIdentityColor,
   resolveIdentityForeground,
   resolveMergedStatusColor,
+  resolveSectionLabelPaletteColor,
 } from "../shared/identity-palette.js";
+import { capSectionItems, findLatestSectionItem } from "../shared/section-cap.js";
 import {
+  SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT,
+  SIDEBAR_SECTION_ROW_LIMIT_DEFAULT,
+} from "../shared/contracts.js";
+import { parentOf, subgroupsOf, topLevelGroups, type Group } from "../shared/groups.js";
+import {
+  buildPinnedSection,
+  buildProjectGroupTree,
+  collectProjectTreeCollapseIds,
   computeMemberTriageCounts,
   computeQuickFilterCounts,
   computeSecondaryAlertCount,
+  computeToggleAllSectionsStoredIds,
+  groupCollapseId,
   groupSidebarItems,
+  makeWorkspaceKey,
   matchesQuickFilter,
   matchesSidebarSearch,
+  projectCollapseId,
   requiresTeammateRunningConfirmation,
+  resolveCollapsedSectionSet,
   resolveInitialSidebarQuickFilter,
   resolveMemberTeams,
   resolveQuickFilterOnMemberHydration,
   resolveQuickFilterOnPerspectiveChange,
+  resolveSectionTopWorkspace,
+  resolveSectionUrgency,
+  resolveWorkspaceAncestorCollapseIds,
+  setSectionIdsCollapsed,
+  UNCATEGORIZED_PROJECT_KEY,
   type SidebarGroupBy,
   type SidebarGroupSection,
+  type SidebarProjectBucket,
   type SidebarQuickFilter,
   type SidebarSortBy,
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
+import { useAppearance } from "./appearance.js";
 import { BatchArchiveBar } from "./batch-archive-bar.js";
+import {
+  AppearanceEditorModal,
+  GroupEditorModal,
+  HeadingMark,
+  headingNameColor,
+  ModalMenuItem,
+} from "./group-editor.js";
+import { GroupMenuModal } from "./group-menu.js";
+import { useGroups } from "./groups.js";
 import {
   getTeamCollabHostEntry,
   openHostHandoffPanel,
@@ -69,6 +112,8 @@ import {
 } from "./host-registry.js";
 import { messages } from "./messages.js";
 import { TurningChevron } from "./motion.js";
+import { MoveGroupModal, MoveProjectModal, type ProjectTarget } from "./move-project.js";
+import { ProjectMenuModal, type ProjectMenuTarget } from "./project-menu.js";
 import {
   assignCrossHostWorkspace,
   dismissMergedPrPrompt,
@@ -80,6 +125,7 @@ import {
   SidebarFilterSheet,
 } from "./sidebar-filter-sheet.js";
 import { useWorkspaceHistory } from "./sidebar-history.js";
+import { JumpPill, JumpPills, useJumpToRow, type ScrollableNode } from "./sidebar-jump.js";
 import { SidebarWorkspaceRow } from "./sidebar-row.js";
 import { ActionButton, formatUsd, monoFontFamily } from "./ui-primitives.js";
 import {
@@ -87,16 +133,26 @@ import {
   getArchiveShortcutLabel,
   getHistoryShortcutLabels,
   isSoundDndActive,
-  prefersReducedMotionWeb,
+  reorderPinnedWorkspaces,
+  reorderSectionWorkspaces,
+  reorderSidebarSections,
+  resetSidebarSectionOrder,
+  setDefaultMemberId,
   setSoundDndMinutes,
   subscribeSidebarKeyboardShortcuts,
   subscribeWebOverlayDismiss,
   toggleCollapsedGroup,
   toggleSoundMuted,
+  useActiveProjectDrag,
   useActiveWorkspaceDrag,
   useDefaultMemberId,
   useSidebarPreferences,
   useWebOwnerDropTarget,
+  useWebProjectDragSource,
+  useWebProjectDropTarget,
+  useWebSectionDragSource,
+  useWebSectionDropTarget,
+  type SidebarProjectDragPayload,
   type SidebarWorkspaceDragPayload,
 } from "./web.js";
 
@@ -113,33 +169,22 @@ interface PendingDropConfirmation {
   targetLabel: string;
 }
 
-interface MeasurableNode {
-  measureInWindow?: (
-    callback: (x: number, y: number, width: number, height: number) => void,
-  ) => void;
-}
+const EXPAND_SCROLL_SETTLE_MS = 60;
 
-interface ScrollableNode extends MeasurableNode {
-  scrollTo?: (options: { y: number; animated?: boolean }) => void;
-}
-
-function measureVerticalSpan(node: unknown): Promise<{ y: number; height: number } | null> {
-  const fn = (node as MeasurableNode | null)?.measureInWindow?.bind(node);
-  if (!fn) {
-    return Promise.resolve(null);
+function resolveRowRef(
+  key: string,
+  activeKey: string | null,
+  latestKey: string | undefined,
+  setActive: (node: unknown) => void,
+  setLatest: (node: unknown) => void,
+): ((node: unknown) => void) | undefined {
+  if (key === activeKey) {
+    return setActive;
   }
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(null), 300);
-    try {
-      fn((_x, y, _w, height) => {
-        clearTimeout(timer);
-        resolve({ y, height });
-      });
-    } catch {
-      clearTimeout(timer);
-      resolve(null);
-    }
-  });
+  if (key === latestKey) {
+    return setLatest;
+  }
+  return undefined;
 }
 
 export const TeamCollabSidebar = memo(function TeamCollabSidebar({
@@ -161,10 +206,24 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   if (!prefs.densityModeUserSet && isCompactOrTouch) {
     effectiveDensityMode = "compact";
   }
+  const effectivePlacements = useMemo(
+    () =>
+      resolveEffectiveFieldPlacements(
+        effectiveDensityMode,
+        prefs.fieldPlacements,
+        prefs.customFields,
+      ),
+    [effectiveDensityMode, prefs.customFields, prefs.fieldPlacements],
+  );
+  const densityMetrics = useMemo(
+    () => resolveSidebarDensityMetrics(prefs.textSize, prefs.rowHeight, prefs.indentation),
+    [prefs.indentation, prefs.rowHeight, prefs.textSize],
+  );
 
   const {
     items,
     workspaceRefsByKey,
+    projectRefsByKey,
     membersByHost,
     memberTodayByHost,
     memberBudgetByHost,
@@ -174,7 +233,29 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     allEnabledMembers,
     primaryHostEntry,
     connectedHostCount,
+    localHostIds,
   } = useAggregatedSidebarWorkspaces(30_000, actingMemberId);
+
+  const { groups: groupsDoc, moveProject, reorderProject } = useGroups();
+  const { state: appearanceState, projectAppearance, setProjectAppearance } = useAppearance();
+
+  const [groupEditorState, setGroupEditorState] = useState<{
+    open: boolean;
+    group: Group | null;
+    parentId: string | null;
+    assignProjectKey: string | null;
+  }>({ open: false, group: null, parentId: null, assignProjectKey: null });
+  const [groupMenuId, setGroupMenuId] = useState<string | null>(null);
+  const [movingGroup, setMovingGroup] = useState<Group | null>(null);
+  const [projectMenuTarget, setProjectMenuTarget] = useState<ProjectMenuTarget | null>(null);
+  const [sectionMenuTarget, setSectionMenuTarget] = useState<{
+    id: string;
+    title: string;
+  } | null>(null);
+  const [movingProject, setMovingProject] = useState<ProjectTarget | null>(null);
+  const [editingProjectAppearance, setEditingProjectAppearance] = useState<ProjectTarget | null>(
+    null,
+  );
 
   const [quickFilter, setQuickFilter] = useState<SidebarQuickFilter>(() =>
     resolveInitialSidebarQuickFilter(actingMemberId),
@@ -192,6 +273,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const [pendingDropConfirm, setPendingDropConfirm] = useState<PendingDropConfirmation | null>(
     null,
   );
+  const [touchReorderTarget, setTouchReorderTarget] = useState<{
+    sectionId: string;
+    key: string;
+  } | null>(null);
 
   const pendingMineAfterPickRef = useRef(false);
   const userExplicitQuickFilterRef = useRef(false);
@@ -233,6 +318,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const closeAllMenus = useCallback(() => {
     setOpenDropdown(null);
     setActiveRowMenuKey(null);
+    setSectionMenuTarget(null);
   }, []);
 
   const toggleToolbarDropdown = useCallback((target: Exclude<ActiveToolbarDropdown, null>) => {
@@ -566,34 +652,100 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     hasFacetSelections;
   const hasResettableFilter = isSearchOrFilterActive || quickFilter !== "all";
   const activeDrag = useActiveWorkspaceDrag();
-  const isOwnerDragMode = Platform.OS === "web" && prefs.groupBy === "owner" && !batchMode;
+  const activeProjectDrag = useActiveProjectDrag();
+  const isOwnerDragMode =
+    Platform.OS === "web" && prefs.groupBy === "owner" && !batchMode && !prefs.manualOrder;
+  const isProjectDragMode =
+    Platform.OS === "web" && prefs.groupBy === "project" && !batchMode && !prefs.manualOrder;
 
-  const baseSections = useMemo(
+  const pinnedSplit = useMemo(
     () =>
-      groupSidebarItems({
-        items: filteredItems,
-        groupBy: prefs.groupBy,
-        sortBy: prefs.sortBy,
-        actingMemberId,
-        actingMemberTeams,
-        includeEmptyMineGroup: Boolean(actingMemberId) && isOwnerDragMode && activeDrag !== null,
-        membersByHost,
-        memberTodayByHost,
-        memberBudgetByHost,
-      }),
+      prefs.groupBy === "project"
+        ? buildPinnedSection(filteredItems, prefs.sortBy, prefs.pinnedOrder)
+        : null,
+    [filteredItems, prefs.groupBy, prefs.pinnedOrder, prefs.sortBy],
+  );
+
+  const projectTree = useMemo(
+    () =>
+      prefs.groupBy === "project" && pinnedSplit
+        ? buildProjectGroupTree({
+            items: pinnedSplit.unpinnedItems,
+            groupsDoc,
+            sortBy: prefs.sortBy,
+            hideEmptyGroups: isSearchOrFilterActive,
+            manualOrder: prefs.manualOrder,
+            workspaceOrder: prefs.workspaceOrder,
+          })
+        : null,
     [
-      actingMemberId,
-      actingMemberTeams,
-      activeDrag,
-      filteredItems,
-      isOwnerDragMode,
-      memberBudgetByHost,
-      memberTodayByHost,
-      membersByHost,
+      groupsDoc,
+      isSearchOrFilterActive,
+      pinnedSplit,
       prefs.groupBy,
+      prefs.manualOrder,
       prefs.sortBy,
+      prefs.workspaceOrder,
     ],
   );
+
+  const baseSections = useMemo(() => {
+    if (prefs.groupBy === "project" && projectTree) {
+      const projectSections = [
+        ...projectTree.topGroups.flatMap((top) => [
+          ...top.directProjects,
+          ...top.subgroups.flatMap((sub) => sub.projects),
+        ]),
+        ...projectTree.ungroupedProjects,
+      ].map(
+        (proj): SidebarGroupSection => ({
+          id: projectCollapseId(proj.projectKey),
+          kind: "project",
+          title: proj.title,
+          hostId: proj.hostId,
+          runningCount: proj.runningCount,
+          actionableCount: proj.actionableCount,
+          unreadCount: proj.unreadCount,
+          items: proj.items,
+        }),
+      );
+      return pinnedSplit?.pinnedSection
+        ? [pinnedSplit.pinnedSection, ...projectSections]
+        : projectSections;
+    }
+    return groupSidebarItems({
+      items: filteredItems,
+      groupBy: prefs.groupBy,
+      sortBy: prefs.sortBy,
+      actingMemberId,
+      actingMemberTeams,
+      includeEmptyMineGroup: Boolean(actingMemberId) && isOwnerDragMode && activeDrag !== null,
+      manualOrder: prefs.manualOrder,
+      pinnedOrder: prefs.pinnedOrder,
+      workspaceOrder: prefs.workspaceOrder,
+      sectionOrder: prefs.sectionOrder,
+      membersByHost,
+      memberTodayByHost,
+      memberBudgetByHost,
+    });
+  }, [
+    actingMemberId,
+    actingMemberTeams,
+    activeDrag,
+    filteredItems,
+    isOwnerDragMode,
+    memberBudgetByHost,
+    memberTodayByHost,
+    membersByHost,
+    pinnedSplit,
+    prefs.groupBy,
+    prefs.manualOrder,
+    prefs.pinnedOrder,
+    prefs.sectionOrder,
+    prefs.sortBy,
+    prefs.workspaceOrder,
+    projectTree,
+  ]);
 
   // While dragging a workspace in owner mode, surface empty roster member / unclaimed / bot targets on that workspace's host
   const sections: readonly SidebarGroupSection[] = useMemo(() => {
@@ -659,11 +811,27 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     return extra.length > 0 ? [...baseSections, ...extra] : baseSections;
   }, [actingMemberId, activeDrag, baseSections, isOwnerDragMode, membersByHost]);
 
-  const collapsedSet = useMemo(() => new Set(prefs.collapsedGroups), [prefs.collapsedGroups]);
+  const hasPinnedSection = useMemo(() => sections.some((sec) => sec.kind === "pinned"), [sections]);
 
-  const collapsibleSectionIds = useMemo(
-    () => (prefs.groupBy === "none" ? [] : sections.map((sec) => sec.id)),
-    [prefs.groupBy, sections],
+  const collapsibleSectionIds = useMemo(() => {
+    if (prefs.groupBy === "none" && !hasPinnedSection) {
+      return [];
+    }
+    if (prefs.groupBy === "project" && projectTree) {
+      const treeIds = collectProjectTreeCollapseIds(projectTree);
+      return pinnedSplit?.pinnedSection ? [pinnedSplit.pinnedSection.id, ...treeIds] : treeIds;
+    }
+    return sections.map((sec) => sec.id);
+  }, [hasPinnedSection, pinnedSplit, prefs.groupBy, projectTree, sections]);
+
+  const collapsedSet = useMemo(
+    () =>
+      resolveCollapsedSectionSet(
+        collapsibleSectionIds,
+        prefs.collapsedGroups,
+        prefs.collapsedByDefault,
+      ),
+    [collapsibleSectionIds, prefs.collapsedByDefault, prefs.collapsedGroups],
   );
 
   const anySectionExpanded = useMemo(
@@ -675,21 +843,21 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     if (collapsibleSectionIds.length === 0) {
       return;
     }
-    if (anySectionExpanded) {
-      updatePrefs((prev) => ({
-        collapsedGroups: Array.from(new Set([...prev.collapsedGroups, ...collapsibleSectionIds])),
-      }));
-    } else {
-      const targetSet = new Set(collapsibleSectionIds);
-      updatePrefs((prev) => ({
-        collapsedGroups: prev.collapsedGroups.filter((id) => !targetSet.has(id)),
-      }));
-    }
+    updatePrefs((prev) => ({
+      collapsedGroups: computeToggleAllSectionsStoredIds({
+        sectionIds: collapsibleSectionIds,
+        storedGroupIds: prev.collapsedGroups,
+        collapsedByDefault: prev.collapsedByDefault,
+        collapseAll: anySectionExpanded,
+      }),
+    }));
   }, [anySectionExpanded, collapsibleSectionIds, updatePrefs]);
 
   const resolveSectionTitle = useCallback(
     (sec: SidebarGroupSection): string => {
       switch (sec.kind) {
+        case "pinned":
+          return t("sidebarView.groupPinned");
         case "mine":
           return t("sidebarView.groupMineTitle", { name: sec.title });
         case "team":
@@ -721,6 +889,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           if (sec.id === "status:needs_input") return t("sidebarView.statusNeedsInput");
           if (sec.id === "status:error") return t("sidebarView.statusError");
           return t("sidebarView.statusIdle");
+        case "label":
+          return sec.labelKey === "__unlabelled__" ? t("sidebarView.groupUnlabelled") : sec.title;
         default:
           return sec.title;
       }
@@ -896,13 +1066,84 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     [closeAllMenus, dismiss, layout.compact, navigation, workspaceRefsByKey],
   );
 
-  // Locate Active Workspace state & scroll measurement
+  const handleNewWorkspaceForProject = useCallback(
+    (projectRef: ProjectRef) => {
+      closeAllMenus();
+      if (actingMemberId) {
+        setDefaultMemberId(actingMemberId);
+      }
+      navigation.openProject(projectRef);
+      if (layout.compact) {
+        dismiss();
+      }
+    },
+    [actingMemberId, closeAllMenus, dismiss, layout.compact, navigation],
+  );
+
+  const resolveProjectRefForBucket = useCallback(
+    (proj: SidebarProjectBucket): ProjectRef | null => {
+      const existing = projectRefsByKey.get(proj.projectKey);
+      if (existing) {
+        return existing;
+      }
+      if (!proj.projectId) {
+        return null;
+      }
+      return {
+        kind: "project",
+        key: proj.projectKey,
+        hostId: proj.hostId,
+        id: proj.projectId,
+      };
+    },
+    [projectRefsByKey],
+  );
+
+  const primaryHostId = primaryHostEntry?.hostId ?? null;
+  const resolveProjectRefForSection = useCallback(
+    (sec: SidebarGroupSection): ProjectRef | null => {
+      if (sec.kind !== "project" || sec.id === "project:Uncategorized") {
+        return null;
+      }
+      let picked: SidebarWorkspaceItem | null = null;
+      for (const item of sec.items) {
+        if (!item.projectId) {
+          continue;
+        }
+        if (item.key === activeWorkspaceKey) {
+          picked = item;
+          break;
+        }
+        const pickedIsPrimary = Boolean(primaryHostId && picked?.hostId === primaryHostId);
+        if (
+          !picked ||
+          (primaryHostId && item.hostId === primaryHostId && !pickedIsPrimary) ||
+          (!pickedIsPrimary && localHostIds.has(item.hostId) && !localHostIds.has(picked.hostId))
+        ) {
+          picked = item;
+        }
+      }
+      if (!picked?.projectId) {
+        return null;
+      }
+      const refKey = makeWorkspaceKey(picked.hostId, picked.projectId);
+      return (
+        projectRefsByKey.get(refKey) ?? {
+          kind: "project",
+          key: refKey,
+          hostId: picked.hostId,
+          id: picked.projectId,
+        }
+      );
+    },
+    [activeWorkspaceKey, localHostIds, primaryHostId, projectRefsByKey],
+  );
+
+  // Jump-to-row pills: the active workspace and the most recently active ("Latest") one
   const scrollListRef = useRef<ScrollableNode | null>(null);
-  const activeRowNodeRef = useRef<unknown>(null);
-  const scrollOffsetYRef = useRef(0);
-  const checkScheduledRef = useRef(false);
-  const pendingScrollAfterExpandRef = useRef(false);
-  const [isActiveOffscreen, setIsActiveOffscreen] = useState(false);
+  const lastScrollYRef = useRef(0);
+  const pendingJumpTargetRef = useRef<"active" | "latest" | null>(null);
+  const [expandedGroups, setExpandedGroups] = useState<ReadonlySet<string>>(() => new Set());
 
   const activeSection = useMemo(
     () =>
@@ -913,102 +1154,158 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   );
 
   const activeListed = activeSection !== null;
+  const activeProjectAncestors = useMemo(
+    () =>
+      prefs.groupBy === "project" && projectTree
+        ? resolveWorkspaceAncestorCollapseIds(projectTree, activeWorkspaceKey)
+        : [],
+    [activeWorkspaceKey, prefs.groupBy, projectTree],
+  );
   const isActiveSectionCollapsed = Boolean(
     activeSection &&
-    prefs.groupBy !== "none" &&
+    (prefs.groupBy !== "none" || hasPinnedSection) &&
     !isSearchOrFilterActive &&
-    collapsedSet.has(activeSection.id),
+    (prefs.groupBy === "project" && activeSection.kind !== "pinned"
+      ? activeProjectAncestors.some((id) => collapsedSet.has(id))
+      : collapsedSet.has(activeSection.id)),
   );
 
-  const checkActiveVisibility = useCallback(() => {
-    if (checkScheduledRef.current) {
-      return;
-    }
-    checkScheduledRef.current = true;
-    const run = () => {
-      checkScheduledRef.current = false;
-      if (!activeListed || isActiveSectionCollapsed) {
-        setIsActiveOffscreen(false);
-        return;
-      }
-      void Promise.all([
-        measureVerticalSpan(activeRowNodeRef.current),
-        measureVerticalSpan(scrollListRef.current),
-      ]).then(([rowSpan, listSpan]) => {
-        if (!rowSpan || !listSpan || listSpan.height <= 0 || rowSpan.height <= 0) {
-          setIsActiveOffscreen(false);
-          return;
-        }
-        const outOfBounds =
-          rowSpan.y + rowSpan.height <= listSpan.y || rowSpan.y >= listSpan.y + listSpan.height;
-        setIsActiveOffscreen(outOfBounds);
-      });
-    };
-    if (typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(run);
-    } else {
-      setTimeout(run, 16);
-    }
-  }, [activeListed, isActiveSectionCollapsed]);
+  const latestSectionItem = useMemo(
+    () => findLatestSectionItem(sections, activeWorkspaceKey),
+    [activeWorkspaceKey, sections],
+  );
+  const latestSection = useMemo(
+    () =>
+      latestSectionItem
+        ? (sections.find((sec) => sec.id === latestSectionItem.sectionId) ?? null)
+        : null,
+    [latestSectionItem, sections],
+  );
+  const latestProjectAncestors = useMemo(
+    () =>
+      prefs.groupBy === "project" && projectTree && latestSectionItem
+        ? resolveWorkspaceAncestorCollapseIds(projectTree, latestSectionItem.key)
+        : [],
+    [latestSectionItem, prefs.groupBy, projectTree],
+  );
+  const isLatestSectionCollapsed = Boolean(
+    latestSection &&
+    (prefs.groupBy !== "none" || hasPinnedSection) &&
+    !isSearchOrFilterActive &&
+    (prefs.groupBy === "project" && latestSection.kind !== "pinned"
+      ? latestProjectAncestors.some((id) => collapsedSet.has(id))
+      : collapsedSet.has(latestSection.id)),
+  );
 
-  const scrollActiveIntoCenter = useCallback(async () => {
-    const [rowSpan, listSpan] = await Promise.all([
-      measureVerticalSpan(activeRowNodeRef.current),
-      measureVerticalSpan(scrollListRef.current),
-    ]);
-    if (!rowSpan || !listSpan || listSpan.height <= 0) {
-      return;
-    }
-    const targetY = Math.max(
-      0,
-      Math.round(
-        scrollOffsetYRef.current +
-          (rowSpan.y - listSpan.y) -
-          Math.max(0, (listSpan.height - rowSpan.height) / 2),
-      ),
-    );
-    scrollListRef.current?.scrollTo?.({
-      y: targetY,
-      animated: !prefersReducedMotionWeb(),
+  const activeJump = useJumpToRow(
+    scrollListRef,
+    activeListed && !isActiveSectionCollapsed,
+    activeWorkspaceKey,
+  );
+  const latestJump = useJumpToRow(
+    scrollListRef,
+    latestSectionItem !== null && latestSection !== null && !isLatestSectionCollapsed,
+    latestSectionItem?.key ?? null,
+  );
+
+  const sectionCapFor = useCallback(
+    (section: SidebarGroupSection): number =>
+      isSearchOrFilterActive || expandedGroups.has(section.id) ? 0 : prefs.sectionRowLimit,
+    [expandedGroups, isSearchOrFilterActive, prefs.sectionRowLimit],
+  );
+
+  const handleShowMore = useCallback((sectionId: string) => {
+    setExpandedGroups((prev) => {
+      if (prev.has(sectionId)) {
+        return prev;
+      }
+      const next = new Set(prev);
+      next.add(sectionId);
+      return next;
     });
   }, []);
 
-  useEffect(() => {
-    checkActiveVisibility();
-  }, [activeWorkspaceKey, checkActiveVisibility, sections.length]);
+  const activeJumpRef = useRef(activeJump.jump);
+  activeJumpRef.current = activeJump.jump;
+  const latestJumpRef = useRef(latestJump.jump);
+  latestJumpRef.current = latestJump.jump;
 
   useEffect(() => {
-    if (!pendingScrollAfterExpandRef.current || isActiveSectionCollapsed) {
+    const target = pendingJumpTargetRef.current;
+    if (target === null) {
       return;
     }
-    pendingScrollAfterExpandRef.current = false;
+    if (target === "active" ? isActiveSectionCollapsed : isLatestSectionCollapsed) {
+      return;
+    }
+    pendingJumpTargetRef.current = null;
     const timer = setTimeout(() => {
-      void scrollActiveIntoCenter().then(checkActiveVisibility);
-    }, 60);
+      (target === "active" ? activeJumpRef : latestJumpRef).current();
+    }, EXPAND_SCROLL_SETTLE_MS);
     return () => clearTimeout(timer);
-  }, [checkActiveVisibility, isActiveSectionCollapsed, scrollActiveIntoCenter]);
+  }, [isActiveSectionCollapsed, isLatestSectionCollapsed]);
 
   const handleJumpToActive = useCallback(() => {
     if (!activeSection) return;
     if (isActiveSectionCollapsed) {
-      pendingScrollAfterExpandRef.current = true;
-      toggleCollapsedGroup(activeSection.id);
+      pendingJumpTargetRef.current = "active";
+      if (prefs.groupBy === "project" && activeProjectAncestors.length > 0) {
+        updatePrefs((prev) => ({
+          collapsedGroups: setSectionIdsCollapsed({
+            sectionIds: activeProjectAncestors,
+            storedGroupIds: prev.collapsedGroups,
+            collapsedByDefault: prev.collapsedByDefault,
+            shouldCollapse: false,
+          }),
+        }));
+      } else {
+        toggleCollapsedGroup(activeSection.id);
+      }
       return;
     }
-    void scrollActiveIntoCenter().then(checkActiveVisibility);
-  }, [activeSection, checkActiveVisibility, isActiveSectionCollapsed, scrollActiveIntoCenter]);
+    activeJump.jump();
+  }, [
+    activeJump,
+    activeProjectAncestors,
+    activeSection,
+    isActiveSectionCollapsed,
+    prefs.groupBy,
+    updatePrefs,
+  ]);
 
-  const setActiveRowNode = useCallback(
-    (node: unknown) => {
-      activeRowNodeRef.current = node;
-      if (node) {
-        checkActiveVisibility();
+  const handleJumpToLatest = useCallback(() => {
+    if (latestSection && isLatestSectionCollapsed) {
+      pendingJumpTargetRef.current = "latest";
+      if (prefs.groupBy === "project" && latestProjectAncestors.length > 0) {
+        updatePrefs((prev) => ({
+          collapsedGroups: setSectionIdsCollapsed({
+            sectionIds: latestProjectAncestors,
+            storedGroupIds: prev.collapsedGroups,
+            collapsedByDefault: prev.collapsedByDefault,
+            shouldCollapse: false,
+          }),
+        }));
+      } else {
+        toggleCollapsedGroup(latestSection.id);
       }
-    },
-    [checkActiveVisibility],
-  );
+      return;
+    }
+    latestJump.jump();
+  }, [
+    isLatestSectionCollapsed,
+    latestJump,
+    latestProjectAncestors,
+    latestSection,
+    prefs.groupBy,
+    updatePrefs,
+  ]);
 
-  const showLocateActiveBtn = activeListed && (isActiveSectionCollapsed || isActiveOffscreen);
+  const setActiveRowNode = activeJump.setRow;
+  const setLatestRowNode = latestJump.setRow;
+
+  const showActivePill =
+    activeListed && (isActiveSectionCollapsed || activeJump.offscreen !== null);
+  const showLatestPill = !showActivePill && latestJump.offscreen !== null;
 
   const shortcutLabels = useMemo(
     () => getHistoryShortcutLabels(prefs.useBracketHistoryShortcuts),
@@ -1022,6 +1319,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       { value: "project", label: t("sidebarView.groupProject") },
       { value: "pr", label: t("sidebarView.groupPr") },
       { value: "status", label: t("sidebarView.groupStatus") },
+      { value: "label", label: t("sidebarView.groupByLabel") },
       { value: "none", label: t("sidebarView.groupNone") },
     ],
     [t],
@@ -1055,25 +1353,141 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     [t],
   );
 
+  const openTopWorkspaceOptions: readonly { value: SidebarOpenTopWorkspaceOn; label: string }[] =
+    useMemo(
+      () => [
+        { value: "off", label: t("sidebarView.openTopWorkspaceOff") },
+        { value: "single", label: t("sidebarView.openTopWorkspaceSingle") },
+      ],
+      [t],
+    );
+
+  const sectionRowLimitOptions: readonly { value: number; label: string }[] = useMemo(() => {
+    const presets = [3, 5, SIDEBAR_SECTION_ROW_LIMIT_DEFAULT, 10, 15];
+    if (prefs.sectionRowLimit > 0 && !presets.includes(prefs.sectionRowLimit)) {
+      presets.push(prefs.sectionRowLimit);
+      presets.sort((a, b) => a - b);
+    }
+    return [
+      { value: 0, label: t("sidebarView.sectionRowsAll") },
+      ...presets.map((value) => ({ value, label: String(value) })),
+    ];
+  }, [prefs.sectionRowLimit, t]);
+
+  const sectionAgeLimitOptions: readonly { value: number; label: string }[] = useMemo(() => {
+    const presets = [7, 14, 30, 90];
+    if (prefs.sectionAgeLimitDays > 0 && !presets.includes(prefs.sectionAgeLimitDays)) {
+      presets.push(prefs.sectionAgeLimitDays);
+      presets.sort((a, b) => a - b);
+    }
+    return [
+      { value: SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT, label: t("sidebarView.sectionAgeAll") },
+      ...presets.map((days) => ({
+        value: days,
+        label: t("sidebarView.sectionAgeDays", { days }),
+      })),
+    ];
+  }, [prefs.sectionAgeLimitDays, t]);
+
+  const alwaysVisibleSectionKeys = useMemo(() => {
+    const keys = new Set<string>(prefs.pinnedKeys);
+    if (activeWorkspaceKey) {
+      keys.add(activeWorkspaceKey);
+    }
+    return keys;
+  }, [activeWorkspaceKey, prefs.pinnedKeys]);
+
+  const textSizeOptions: readonly { value: SidebarTextSize; label: string }[] = useMemo(
+    () => [
+      { value: "compact", label: t("sidebarView.densityAxisCompact") },
+      { value: "standard", label: t("sidebarView.densityAxisStandard") },
+      { value: "large", label: t("sidebarView.densityAxisLarge") },
+    ],
+    [t],
+  );
+
+  const rowHeightOptions: readonly { value: SidebarRowHeight; label: string }[] = useMemo(
+    () => [
+      { value: "compact", label: t("sidebarView.densityAxisCompact") },
+      { value: "standard", label: t("sidebarView.densityAxisStandard") },
+      { value: "comfortable", label: t("sidebarView.densityAxisComfortable") },
+    ],
+    [t],
+  );
+
+  const indentationOptions: readonly { value: SidebarIndentation; label: string }[] = useMemo(
+    () => [
+      { value: "compact", label: t("sidebarView.densityAxisTight") },
+      { value: "standard", label: t("sidebarView.densityAxisStandard") },
+      { value: "wide", label: t("sidebarView.densityAxisWide") },
+    ],
+    [t],
+  );
+
+  const fieldPlacementOptions: ReadonlyArray<{
+    key: SidebarFieldPlacementKey;
+    label: string;
+  }> = useMemo(
+    () => [
+      { key: "projectBranch", label: t("settings.customFieldProjectBranch") },
+      { key: "host", label: t("sidebarView.fieldHostBadge") },
+      { key: "owner", label: t("sidebarView.fieldOwnerBadge") },
+      { key: "urgency", label: t("sidebarView.fieldUrgencyBadge") },
+      { key: "guardSetup", label: t("settings.customFieldSetupStatus") },
+      { key: "labels", label: t("settings.customFieldLabels") },
+      { key: "prLinks", label: t("sidebarView.fieldPrLinks") },
+      { key: "linkedIssues", label: t("settings.customFieldLinkedIssues") },
+      { key: "ports", label: t("settings.customFieldPorts") },
+      { key: "modelAndMode", label: t("settings.customFieldModelAndMode") },
+      { key: "diffStat", label: t("settings.customFieldDiffStat") },
+      { key: "backgroundWork", label: t("settings.customFieldBackgroundWork") },
+      { key: "note", label: t("settings.customFieldNote") },
+      { key: "resultSummary", label: t("settings.customFieldResultSummary") },
+    ],
+    [t],
+  );
+
+  const placementChoices: readonly { value: SidebarFieldPlacement; label: string }[] = useMemo(
+    () => [
+      { value: "line2", label: t("sidebarView.placementLine2") },
+      { value: "line3", label: t("sidebarView.placementLine3") },
+      { value: "hidden", label: t("sidebarView.placementHidden") },
+    ],
+    [t],
+  );
+
   const customFieldToggleOptions: ReadonlyArray<{
     key: keyof SidebarCustomFields;
     label: string;
   }> = useMemo(
     () => [
-      { key: "showProjectBranch", label: t("settings.customFieldProjectBranch") },
       { key: "showProgressAndElapsed", label: t("settings.customFieldProgressElapsed") },
       { key: "showPrConflict", label: t("settings.customFieldPrConflict") },
-      { key: "showLinkedIssues", label: t("settings.customFieldLinkedIssues") },
-      { key: "showPorts", label: t("settings.customFieldPorts") },
-      { key: "showSetupStatus", label: t("settings.customFieldSetupStatus") },
-      { key: "showLabels", label: t("settings.customFieldLabels") },
-      { key: "showModelAndMode", label: t("settings.customFieldModelAndMode") },
-      { key: "showDiffStat", label: t("settings.customFieldDiffStat") },
-      { key: "showBackgroundWork", label: t("settings.customFieldBackgroundWork") },
-      { key: "showNote", label: t("settings.customFieldNote") },
-      { key: "showResultSummary", label: t("settings.customFieldResultSummary") },
     ],
     [t],
+  );
+
+  const handleSetFieldPlacement = useCallback(
+    (fieldKey: SidebarFieldPlacementKey, nextPlacement: SidebarFieldPlacement) => {
+      const linkedCustomKey = FIELD_PLACEMENT_TO_CUSTOM_FIELD[fieldKey];
+      updatePrefs((prev) => ({
+        densityMode: "custom",
+        densityModeUserSet: true,
+        fieldPlacements: {
+          ...prev.fieldPlacements,
+          [fieldKey]: nextPlacement,
+        },
+        ...(linkedCustomKey
+          ? {
+              customFields: {
+                ...prev.customFields,
+                [linkedCustomKey]: nextPlacement !== "hidden",
+              },
+            }
+          : {}),
+      }));
+    },
+    [updatePrefs],
   );
 
   const currentGroupLabel =
@@ -1144,8 +1558,16 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const hasCustomViewOptions =
     prefs.groupBy !== "owner" ||
     prefs.sortBy !== "recent" ||
+    prefs.manualOrder ||
+    Object.keys(prefs.sectionOrder).length > 0 ||
     effectiveDensityMode !== defaultDensityForDevice ||
-    !prefs.stickyHeaders;
+    prefs.textSize !== "standard" ||
+    prefs.rowHeight !== "standard" ||
+    prefs.indentation !== "standard" ||
+    !prefs.stickyHeaders ||
+    prefs.collapsedByDefault ||
+    prefs.openTopWorkspaceOn !== "off" ||
+    prefs.sectionAgeLimitDays !== SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT;
 
   const handleSelectQuickFilter = useCallback(
     (nextFilter: SidebarQuickFilter) => {
@@ -1325,9 +1747,144 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     [closeAllMenus, dismiss, layout.compact, navigation, workspaceRefsByKey],
   );
 
-  const renderSectionRows = useCallback(
-    (section: SidebarGroupSection) => {
-      if (section.items.length === 0) {
+  const activeSectionId = activeSection?.id ?? null;
+  const latestSectionId = latestSection?.id ?? null;
+
+  const cappedSectionsById = useMemo(() => {
+    const map = new Map<
+      string,
+      { visible: readonly SidebarWorkspaceItem[]; hiddenCount: number }
+    >();
+    for (const sec of sections) {
+      const cap = sectionCapFor(sec);
+      const applyAgeLimit =
+        !isSearchOrFilterActive && !expandedGroups.has(sec.id) && prefs.sectionAgeLimitDays > 0;
+      const capped = capSectionItems(sec.items, cap, {
+        ageLimitDays: applyAgeLimit ? prefs.sectionAgeLimitDays : 0,
+        alwaysVisibleKeys: alwaysVisibleSectionKeys,
+        keyOf: (it) => it.key,
+        activityMsOf: (it) => it.lastActivityAtMs,
+      });
+      map.set(sec.id, { visible: capped.visible, hiddenCount: capped.hiddenCount });
+    }
+    return map;
+  }, [
+    alwaysVisibleSectionKeys,
+    expandedGroups,
+    isSearchOrFilterActive,
+    prefs.sectionAgeLimitDays,
+    sectionCapFor,
+    sections,
+  ]);
+
+  useEffect(() => {
+    if (!touchReorderTarget) return;
+    if (batchMode) {
+      setTouchReorderTarget(null);
+      return;
+    }
+    const sec = sections.find((s) => s.id === touchReorderTarget.sectionId);
+    if (!sec || (sec.kind !== "pinned" && !prefs.manualOrder)) {
+      setTouchReorderTarget(null);
+      return;
+    }
+    const visible = cappedSectionsById.get(sec.id)?.visible ?? sec.items;
+    if (visible.length <= 1 || !visible.some((it) => it.key === touchReorderTarget.key)) {
+      setTouchReorderTarget(null);
+    }
+  }, [batchMode, cappedSectionsById, prefs.manualOrder, sections, touchReorderTarget]);
+
+  const applySectionReorder = useCallback(
+    (sectionId: string, fromKey: string, toKey: string, position?: "before" | "after") => {
+      const sec = sections.find((s) => s.id === sectionId);
+      if (!sec || fromKey === toKey) return;
+      const visible = cappedSectionsById.get(sectionId)?.visible ?? sec.items;
+      const visibleKeys = visible.map((it) => it.key);
+      const allKeys = sec.items.map((it) => it.key);
+      if (sec.kind === "pinned") {
+        reorderPinnedWorkspaces({
+          allPinnedKeys: allKeys,
+          visibleKeys,
+          fromKey,
+          toKey,
+          position,
+        });
+      } else {
+        reorderSectionWorkspaces({
+          sectionId,
+          allSectionKeys: allKeys,
+          visibleKeys,
+          fromKey,
+          toKey,
+          position,
+        });
+      }
+    },
+    [cappedSectionsById, sections],
+  );
+
+  const handleMoveUp = useCallback(
+    (sectionId: string, key: string) => {
+      const sec = sections.find((s) => s.id === sectionId);
+      if (!sec) return;
+      const visible = cappedSectionsById.get(sectionId)?.visible ?? sec.items;
+      const idx = visible.findIndex((it) => it.key === key);
+      if (idx <= 0) return;
+      const prevKey = visible[idx - 1]?.key;
+      if (prevKey) {
+        applySectionReorder(sectionId, key, prevKey, "before");
+      }
+    },
+    [applySectionReorder, cappedSectionsById, sections],
+  );
+
+  const handleMoveDown = useCallback(
+    (sectionId: string, key: string) => {
+      const sec = sections.find((s) => s.id === sectionId);
+      if (!sec) return;
+      const visible = cappedSectionsById.get(sectionId)?.visible ?? sec.items;
+      const idx = visible.findIndex((it) => it.key === key);
+      if (idx === -1 || idx >= visible.length - 1) return;
+      const nextKey = visible[idx + 1]?.key;
+      if (nextKey) {
+        applySectionReorder(sectionId, key, nextKey, "after");
+      }
+    },
+    [applySectionReorder, cappedSectionsById, sections],
+  );
+
+  const handleToggleTouchReorder = useCallback((sectionId: string, key: string) => {
+    setTouchReorderTarget((prev) =>
+      prev && prev.sectionId === sectionId && prev.key === key ? null : { sectionId, key },
+    );
+  }, []);
+
+  const handleTouchReorderMoveTo = useCallback(
+    (sectionId: string, targetKey: string) => {
+      if (!touchReorderTarget || touchReorderTarget.sectionId !== sectionId) {
+        return;
+      }
+      if (touchReorderTarget.key !== targetKey) {
+        applySectionReorder(sectionId, touchReorderTarget.key, targetKey);
+      }
+      setTouchReorderTarget(null);
+    },
+    [applySectionReorder, touchReorderTarget],
+  );
+
+  const renderSectionRowList = useCallback(
+    (
+      sectionId: string,
+      hideOwnerInRow: boolean,
+      totalItemsCount: number,
+      visibleItems: readonly SidebarWorkspaceItem[],
+      emptyPlaceholder: boolean,
+      sectionKind?: SidebarGroupSection["kind"],
+    ) => {
+      if (visibleItems.length === 0) {
+        if (!emptyPlaceholder || totalItemsCount > 0) {
+          return null;
+        }
         return (
           <View style={styles.emptyDropPlaceholder}>
             <Text
@@ -1338,15 +1895,21 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           </View>
         );
       }
-      const hideOwnerInRow =
-        prefs.groupBy === "owner" &&
-        (section.kind === "mine" || section.kind === "member" || section.kind === "bot");
-      return section.items.map((wsItem) => {
-        const isRowMenuOpen = activeRowMenuKey === wsItem.key;
+      const rowActiveKey = sectionId === activeSectionId ? activeWorkspaceKey : null;
+      const rowLatestKey = sectionId === latestSectionId ? latestSectionItem?.key : undefined;
+      const sectionReorderEnabled =
+        !batchMode && visibleItems.length > 1 && (sectionKind === "pinned" || prefs.manualOrder);
+      const allowRowBodyReorderDrag =
+        Platform.OS === "web" && prefs.manualOrder && sectionKind !== "pinned";
+      const isTouchSectionActive = touchReorderTarget?.sectionId === sectionId;
+      return visibleItems.map((wsItem, rowIndex) => {
+        const rowMenuKey = `${sectionId}\u0000${wsItem.key}`;
+        const isRowMenuOpen = activeRowMenuKey === rowMenuKey;
         return (
           <SidebarWorkspaceRow
             key={wsItem.key}
             item={wsItem}
+            sectionId={sectionId}
             active={wsItem.key === activeWorkspaceKey}
             isMenuOpen={isRowMenuOpen}
             actingMemberId={actingMemberId}
@@ -1356,17 +1919,39 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             hideOwnerInRow={hideOwnerInRow}
             titleLines={prefs.titleLines}
             densityMode={effectiveDensityMode}
+            textSize={prefs.textSize}
+            rowHeight={prefs.rowHeight}
+            indentation={prefs.indentation}
             customFields={prefs.customFields}
+            fieldPlacements={prefs.fieldPlacements}
             labelLimit={prefs.labelLimit}
             batchSelectMode={batchMode}
             batchSelected={batchSelectedSet.has(wsItem.key)}
             onToggleBatchSelect={handleToggleBatchSelectKey}
             dragEnabled={isOwnerDragMode && wsItem.teamCollabEnabledOnHost}
+            reorderEnabled={sectionReorderEnabled}
+            allowRowBodyReorderDrag={allowRowBodyReorderDrag}
+            isTouchReordering={isTouchSectionActive && touchReorderTarget?.key === wsItem.key}
+            isTouchReorderActiveInSection={isTouchSectionActive}
+            canMoveUp={rowIndex > 0}
+            canMoveDown={rowIndex < visibleItems.length - 1}
+            onMoveUp={handleMoveUp}
+            onMoveDown={handleMoveDown}
+            onToggleTouchReorder={handleToggleTouchReorder}
+            onTouchReorderMoveTo={handleTouchReorderMoveTo}
+            onDropReorder={applySectionReorder}
             nowMs={nowMs}
             theme={theme}
             layout={layout}
-            activeRowRef={wsItem.key === activeWorkspaceKey ? setActiveRowNode : undefined}
+            activeRowRef={resolveRowRef(
+              wsItem.key,
+              rowActiveKey,
+              rowLatestKey,
+              setActiveRowNode,
+              setLatestRowNode,
+            )}
             menuRowRef={isRowMenuOpen ? setOpenMenuRowNode : undefined}
+            menuKey={rowMenuKey}
             onToggleMenu={handleToggleRowMenu}
             onOpenWorkspace={handleOpenWorkspaceItem}
             onOpenHandoff={handleOpenHandoffForItem}
@@ -1378,34 +1963,409 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     [
       actingMemberId,
       activeRowMenuKey,
+      activeSectionId,
       activeWorkspaceKey,
+      applySectionReorder,
       batchMode,
       batchSelectedSet,
       connectedHostCount,
       effectiveDensityMode,
+      handleMoveDown,
+      handleMoveUp,
       handleOpenHandoffForItem,
       handleOpenSettings,
       handleOpenWorkspaceItem,
       handleToggleBatchSelectKey,
       handleToggleRowMenu,
+      handleToggleTouchReorder,
+      handleTouchReorderMoveTo,
       isOwnerDragMode,
       labelColorsByHost,
+      latestSectionId,
       layout,
+      latestSectionItem,
       membersByHost,
       nowMs,
       prefs.customFields,
-      prefs.groupBy,
+      prefs.fieldPlacements,
+      prefs.indentation,
       prefs.labelLimit,
+      prefs.manualOrder,
+      prefs.rowHeight,
+      prefs.textSize,
       prefs.titleLines,
       setActiveRowNode,
+      setLatestRowNode,
       setOpenMenuRowNode,
+      t,
+      theme,
+      touchReorderTarget,
+    ],
+  );
+
+  const renderSectionRows = useCallback(
+    (section: SidebarGroupSection, visibleItems: readonly SidebarWorkspaceItem[]) => {
+      const hideOwnerInRow =
+        prefs.groupBy === "owner" &&
+        (section.kind === "mine" || section.kind === "member" || section.kind === "bot");
+      return renderSectionRowList(
+        section.id,
+        hideOwnerInRow,
+        section.items.length,
+        visibleItems,
+        true,
+        section.kind,
+      );
+    },
+    [prefs.groupBy, renderSectionRowList],
+  );
+
+  const handleOpenNewGroupModal = useCallback(
+    (parentId: string | null = null, assignProjectKey: string | null = null) => {
+      closeAllMenus();
+      setGroupEditorState({ open: true, group: null, parentId, assignProjectKey });
+    },
+    [closeAllMenus],
+  );
+
+  const handleOpenEditGroupModal = useCallback(
+    (group: Group) => {
+      closeAllMenus();
+      setGroupMenuId(null);
+      setGroupEditorState({ open: true, group, parentId: group.parentId, assignProjectKey: null });
+    },
+    [closeAllMenus],
+  );
+
+  const handleSetGroupProjectsCollapsed = useCallback(
+    (collapseIds: readonly string[], shouldCollapse: boolean) => {
+      if (collapseIds.length === 0) return;
+      updatePrefs((prev) => ({
+        collapsedGroups: setSectionIdsCollapsed({
+          sectionIds: collapseIds,
+          storedGroupIds: prev.collapsedGroups,
+          collapsedByDefault: prev.collapsedByDefault,
+          shouldCollapse,
+        }),
+      }));
+    },
+    [updatePrefs],
+  );
+
+  const handleMoveProjectStep = useCallback(
+    (target: ProjectTarget, direction: -1 | 1) => {
+      if (!projectTree) return;
+      const locateSiblings = (): {
+        groupId: string | null;
+        siblingKeys: string[];
+        index: number;
+      } | null => {
+        for (const top of projectTree.topGroups) {
+          const directIdx = top.directProjects.findIndex((p) => p.projectKey === target.key);
+          if (directIdx >= 0) {
+            return {
+              groupId: top.group.id,
+              siblingKeys: top.directProjects.map((p) => p.projectKey),
+              index: directIdx,
+            };
+          }
+          for (const sub of top.subgroups) {
+            const subIdx = sub.projects.findIndex((p) => p.projectKey === target.key);
+            if (subIdx >= 0) {
+              return {
+                groupId: sub.group.id,
+                siblingKeys: sub.projects.map((p) => p.projectKey),
+                index: subIdx,
+              };
+            }
+          }
+        }
+        const ungroupedIdx = projectTree.ungroupedProjects.findIndex(
+          (p) => p.projectKey === target.key,
+        );
+        if (ungroupedIdx >= 0) {
+          return {
+            groupId: null,
+            siblingKeys: projectTree.ungroupedProjects.map((p) => p.projectKey),
+            index: ungroupedIdx,
+          };
+        }
+        return null;
+      };
+      const located = locateSiblings();
+      if (!located) return;
+      const nextIndex = located.index + direction;
+      if (nextIndex < 0 || nextIndex >= located.siblingKeys.length) return;
+      void reorderProject(target.key, located.groupId, located.siblingKeys, nextIndex)
+        .then((ok) => {
+          if (!ok) {
+            toast.error(t("sidebarView.projectOrderSaveFailed"));
+          }
+        })
+        .catch(() => {
+          toast.error(t("sidebarView.projectOrderSaveFailed"));
+        });
+    },
+    [projectTree, reorderProject, t, toast],
+  );
+
+  const handleOpenProjectBatchArchive = useCallback(
+    (target: ProjectTarget) => {
+      if (!projectTree) return;
+      const allProjects = [
+        ...projectTree.topGroups.flatMap((top) => [
+          ...top.directProjects,
+          ...top.subgroups.flatMap((sub) => sub.projects),
+        ]),
+        ...projectTree.ungroupedProjects,
+      ];
+      const bucket = allProjects.find((p) => p.projectKey === target.key);
+      const preselected = bucket
+        ? bucket.items
+            .filter(
+              (item) =>
+                !item.pinned &&
+                item.key !== activeWorkspaceKey &&
+                classifyBatchArchiveCandidate(item, actingMemberId).tier === "safe_clean_merged",
+            )
+            .map((item) => item.key)
+        : [];
+      setProjectMenuTarget(null);
+      closeAllMenus();
+      setBatchMode(true);
+      setBatchSelectedKeys(preselected);
+    },
+    [actingMemberId, activeWorkspaceKey, closeAllMenus, projectTree],
+  );
+
+  const handleDropProjectOnGroup = useCallback(
+    (payload: SidebarProjectDragPayload, targetGroupId: string | null) => {
+      if (payload.sourceGroupId === targetGroupId) return;
+      void moveProject(payload.projectKey, targetGroupId)
+        .then((ok) => {
+          if (!ok) {
+            toast.error(t("sidebarView.projectOrderSaveFailed"));
+          }
+        })
+        .catch(() => {
+          toast.error(t("sidebarView.projectOrderSaveFailed"));
+        });
+    },
+    [moveProject, t, toast],
+  );
+
+  const handleDropProjectOnProject = useCallback(
+    (
+      payload: SidebarProjectDragPayload,
+      targetProject: SidebarProjectBucket,
+      siblingKeys: readonly string[],
+      targetIndex: number,
+    ) => {
+      if (payload.projectKey === targetProject.projectKey) return;
+      void reorderProject(payload.projectKey, targetProject.groupId, siblingKeys, targetIndex)
+        .then((ok) => {
+          if (!ok) {
+            toast.error(t("sidebarView.projectOrderSaveFailed"));
+          }
+        })
+        .catch(() => {
+          toast.error(t("sidebarView.projectOrderSaveFailed"));
+        });
+    },
+    [reorderProject, t, toast],
+  );
+
+  const reorderableSectionIds = useMemo(
+    () =>
+      prefs.groupBy === "none" || prefs.groupBy === "project"
+        ? []
+        : baseSections.filter((sec) => sec.kind !== "pinned").map((sec) => sec.id),
+    [baseSections, prefs.groupBy],
+  );
+  const hasCustomSectionOrder =
+    prefs.groupBy !== "none" &&
+    prefs.groupBy !== "project" &&
+    (prefs.sectionOrder[prefs.groupBy]?.length ?? 0) > 0;
+  const isSectionDragMode =
+    Platform.OS === "web" &&
+    !batchMode &&
+    !isSearchOrFilterActive &&
+    reorderableSectionIds.length > 1;
+
+  const handleMoveSectionStep = useCallback(
+    (sectionId: string, direction: -1 | 1) => {
+      const idx = reorderableSectionIds.indexOf(sectionId);
+      if (idx === -1) return;
+      const targetId = reorderableSectionIds[idx + direction];
+      if (!targetId) return;
+      reorderSidebarSections({
+        groupBy: prefs.groupBy,
+        allSectionIds: reorderableSectionIds,
+        fromId: sectionId,
+        toId: targetId,
+        position: direction < 0 ? "before" : "after",
+      });
+    },
+    [prefs.groupBy, reorderableSectionIds],
+  );
+
+  const handleDropSectionOnSection = useCallback(
+    (targetSectionId: string, fromSectionId: string, position: "before" | "after") => {
+      if (fromSectionId === targetSectionId) return;
+      reorderSidebarSections({
+        groupBy: prefs.groupBy,
+        allSectionIds: reorderableSectionIds,
+        fromId: fromSectionId,
+        toId: targetSectionId,
+        position,
+      });
+    },
+    [prefs.groupBy, reorderableSectionIds],
+  );
+
+  const renderProjectBucketBlock = useCallback(
+    (
+      proj: SidebarProjectBucket,
+      siblingKeys: readonly string[],
+      indexInSiblings: number,
+      opts?: { indentLevel?: 0 | 1; showHeader?: boolean },
+    ) => {
+      const indentLevel = opts?.indentLevel ?? 0;
+      const showHeader = opts?.showHeader ?? true;
+      const collapseId = projectCollapseId(proj.projectKey);
+      const isCollapsed = showHeader && !isSearchOrFilterActive && collapsedSet.has(collapseId);
+      const projectRef = resolveProjectRefForBucket(proj);
+      const appearance = projectAppearance(proj.projectKey);
+      const displayTitle =
+        proj.projectKey === UNCATEGORIZED_PROJECT_KEY
+          ? t("sidebarView.groupUncategorized")
+          : proj.title;
+
+      const cap =
+        isSearchOrFilterActive || expandedGroups.has(collapseId) ? 0 : prefs.sectionRowLimit;
+      const applyAgeLimit =
+        !isSearchOrFilterActive && !expandedGroups.has(collapseId) && prefs.sectionAgeLimitDays > 0;
+      const capped = capSectionItems(proj.items, cap, {
+        ageLimitDays: applyAgeLimit ? prefs.sectionAgeLimitDays : 0,
+        alwaysVisibleKeys: alwaysVisibleSectionKeys,
+        keyOf: (it) => it.key,
+        activityMsOf: (it) => it.lastActivityAtMs,
+      });
+
+      const topWorkspaceItem =
+        prefs.openTopWorkspaceOn === "single" ? (proj.items[0] ?? null) : null;
+      const headerNode = showHeader ? (
+        <ProjectSectionHeaderBar
+          project={proj}
+          displayTitle={displayTitle}
+          appearance={appearance}
+          expanded={!isCollapsed}
+          canCollapse={!isSearchOrFilterActive}
+          indentLevel={indentLevel}
+          showHostBadge={connectedHostCount > 1}
+          dragEnabled={isProjectDragMode}
+          isCompactOrTouch={isCompactOrTouch}
+          isDark={isDark}
+          headerFontSize={densityMetrics.sectionHeaderFontSize}
+          mono={mono}
+          theme={theme}
+          onToggle={() => {
+            closeAllMenus();
+            toggleCollapsedGroup(collapseId);
+          }}
+          onOpenTopWorkspace={
+            topWorkspaceItem ? () => handleOpenWorkspaceItem(topWorkspaceItem) : undefined
+          }
+          onNewWorkspace={projectRef ? () => handleNewWorkspaceForProject(projectRef) : undefined}
+          onOpenMenu={() => {
+            closeAllMenus();
+            setProjectMenuTarget({
+              key: proj.projectKey,
+              title: displayTitle,
+              ref: projectRef,
+              fallbackPath: proj.items[0]?.cwd ?? null,
+              workspaceCount: proj.items.length,
+              canMoveUp: indexInSiblings > 0,
+              canMoveDown: indexInSiblings < siblingKeys.length - 1,
+            });
+          }}
+        />
+      ) : null;
+
+      return (
+        <ProjectDropSlot
+          key={collapseId}
+          targetProject={proj}
+          siblingKeys={siblingKeys}
+          targetIndex={indexInSiblings}
+          dropEnabled={isProjectDragMode}
+          theme={theme}
+          onDropProject={handleDropProjectOnProject}
+        >
+          {headerNode}
+          {!isCollapsed ? (
+            <View
+              style={[
+                styles.sectionRowsStack,
+                { paddingHorizontal: densityMetrics.sectionRowsPaddingHorizontal },
+                indentLevel > 0 ? styles.nestedProjectRowsIndent : undefined,
+              ]}
+            >
+              {renderSectionRowList(
+                collapseId,
+                false,
+                proj.items.length,
+                capped.visible,
+                false,
+                "project",
+              )}
+              {capped.hiddenCount > 0 ? (
+                <ShowMoreRow
+                  hiddenCount={capped.hiddenCount}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => handleShowMore(collapseId)}
+                />
+              ) : null}
+            </View>
+          ) : null}
+        </ProjectDropSlot>
+      );
+    },
+    [
+      alwaysVisibleSectionKeys,
+      closeAllMenus,
+      collapsedSet,
+      connectedHostCount,
+      densityMetrics.sectionHeaderFontSize,
+      densityMetrics.sectionRowsPaddingHorizontal,
+      expandedGroups,
+      handleDropProjectOnProject,
+      handleNewWorkspaceForProject,
+      handleOpenWorkspaceItem,
+      handleShowMore,
+      isCompactOrTouch,
+      isDark,
+      isProjectDragMode,
+      isSearchOrFilterActive,
+      mono,
+      prefs.openTopWorkspaceOn,
+      prefs.sectionAgeLimitDays,
+      prefs.sectionRowLimit,
+      projectAppearance,
+      renderSectionRowList,
+      resolveProjectRefForBucket,
       t,
       theme,
     ],
   );
 
   const emptyStateView = useMemo(() => {
-    if (filteredItems.length > 0 || activeDrag !== null) {
+    const hasVisibleCustomGroups =
+      prefs.groupBy === "project" &&
+      !isSearchOrFilterActive &&
+      Boolean(projectTree && projectTree.topGroups.length > 0);
+    if (filteredItems.length > 0 || activeDrag !== null || hasVisibleCustomGroups) {
       return null;
     }
     const showReset = items.length > 0 && hasResettableFilter;
@@ -1444,8 +2404,11 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     filteredItems.length,
     handleClearAllFilters,
     hasResettableFilter,
+    isSearchOrFilterActive,
     items.length,
     layout.compact,
+    prefs.groupBy,
+    projectTree,
     t,
     theme,
   ]);
@@ -1457,6 +2420,402 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       zIndex: number;
       node: React.ReactNode;
     }> = [];
+
+    if (prefs.groupBy === "project" && projectTree) {
+      const { topGroups, ungroupedProjects } = projectTree;
+      const pinnedSection = pinnedSplit?.pinnedSection ?? null;
+      if (
+        topGroups.length === 0 &&
+        ungroupedProjects.length === 0 &&
+        !pinnedSection &&
+        emptyStateView
+      ) {
+        entries.push({
+          key: "empty-state",
+          sticky: false,
+          zIndex: 1,
+          node: emptyStateView,
+        });
+        return entries;
+      }
+
+      if (pinnedSection) {
+        const isPinnedCollapsed = !isSearchOrFilterActive && collapsedSet.has(pinnedSection.id);
+        const hasOpenPinnedMenu =
+          activeRowMenuKey !== null && activeRowMenuKey.startsWith(`${pinnedSection.id}\u0000`);
+        entries.push({
+          key: `hdr:${pinnedSection.id}`,
+          sticky: true,
+          zIndex: 30,
+          node: (
+            <SectionHeaderBar
+              section={pinnedSection}
+              displayTitle={resolveSectionTitle(pinnedSection)}
+              expanded={!isPinnedCollapsed}
+              canCollapse={!isSearchOrFilterActive}
+              isSearchOrFilterActive={isSearchOrFilterActive}
+              isCompactOrTouch={isCompactOrTouch}
+              isDark={isDark}
+              labelForegroundColor={null}
+              headerFontSize={densityMetrics.sectionHeaderFontSize}
+              mono={mono}
+              theme={theme}
+              onToggle={() => {
+                closeAllMenus();
+                toggleCollapsedGroup(pinnedSection.id);
+              }}
+              onOpenUsage={() => handleOpenUsageForMember(pinnedSection)}
+            />
+          ),
+        });
+        if (!isPinnedCollapsed) {
+          const cappedPinned = cappedSectionsById.get(pinnedSection.id);
+          const visiblePinned = cappedPinned?.visible ?? pinnedSection.items;
+          const hiddenPinned = cappedPinned?.hiddenCount ?? 0;
+          entries.push({
+            key: `body:${pinnedSection.id}`,
+            sticky: false,
+            zIndex: hasOpenPinnedMenu ? 200 : 28,
+            node: (
+              <View
+                style={[
+                  styles.sectionRowsStack,
+                  { paddingHorizontal: densityMetrics.sectionRowsPaddingHorizontal },
+                ]}
+              >
+                {renderSectionRows(pinnedSection, visiblePinned)}
+                {hiddenPinned > 0 ? (
+                  <ShowMoreRow
+                    hiddenCount={hiddenPinned}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() => handleShowMore(pinnedSection.id)}
+                  />
+                ) : null}
+              </View>
+            ),
+          });
+        }
+      }
+
+      const activeMenuPrefix = activeRowMenuKey
+        ? `${activeRowMenuKey.split("\u0000")[0] ?? ""}\u0000`
+        : null;
+      const bodyHasOpenMenu = (buckets: readonly SidebarProjectBucket[]) =>
+        activeMenuPrefix !== null &&
+        buckets.some((b) => activeMenuPrefix === `${projectCollapseId(b.projectKey)}\u0000`);
+
+      for (let idx = 0; idx < topGroups.length; idx += 1) {
+        const topNode = topGroups[idx]!;
+        const topCollapseId = groupCollapseId(topNode.group.id);
+        const isTopCollapsed = !isSearchOrFilterActive && collapsedSet.has(topCollapseId);
+        const topDirectKeys = topNode.directProjects.map((p) => p.projectKey);
+        const topBuckets = [
+          ...topNode.directProjects,
+          ...topNode.subgroups.flatMap((s) => s.projects),
+        ];
+
+        entries.push({
+          key: `hdr:${topCollapseId}`,
+          sticky: true,
+          zIndex: 30,
+          node: (
+            <GroupDropSlot
+              groupId={topNode.group.id}
+              slotKey={`${topCollapseId}:hdr`}
+              dropEnabled={isProjectDragMode}
+              theme={theme}
+              onDropProject={handleDropProjectOnGroup}
+            >
+              <CustomGroupHeaderBar
+                group={topNode.group}
+                workspaceCount={topNode.workspaceCount}
+                runningCount={topNode.runningCount}
+                allItems={topNode.allItems}
+                expanded={!isTopCollapsed}
+                canCollapse={!isSearchOrFilterActive}
+                isSubgroup={false}
+                isCompactOrTouch={isCompactOrTouch}
+                headerFontSize={densityMetrics.sectionHeaderFontSize}
+                mono={mono}
+                theme={theme}
+                onToggle={() => {
+                  closeAllMenus();
+                  toggleCollapsedGroup(topCollapseId);
+                }}
+                onOpenMenu={() => {
+                  closeAllMenus();
+                  setGroupMenuId(topNode.group.id);
+                }}
+              />
+            </GroupDropSlot>
+          ),
+        });
+
+        if (!isTopCollapsed) {
+          entries.push({
+            key: `body:${topCollapseId}`,
+            sticky: false,
+            zIndex: bodyHasOpenMenu(topBuckets) ? 200 : Math.min(25, topGroups.length - idx + 5),
+            node: (
+              <View style={styles.sectionRowsStack}>
+                <GroupDropSlot
+                  groupId={topNode.group.id}
+                  slotKey={`${topCollapseId}:body`}
+                  dropEnabled={isProjectDragMode}
+                  isBody
+                  theme={theme}
+                  onDropProject={handleDropProjectOnGroup}
+                >
+                  {topNode.directProjects.map((proj, pIdx) =>
+                    renderProjectBucketBlock(proj, topDirectKeys, pIdx, { indentLevel: 0 }),
+                  )}
+                  {topNode.directProjects.length === 0 && topNode.subgroups.length === 0 ? (
+                    <View style={styles.emptyDropPlaceholder}>
+                      <Text
+                        style={[
+                          styles.emptyDropPlaceholderText,
+                          { color: theme.colors.foregroundMuted },
+                        ]}
+                      >
+                        {t("sidebarView.projectGroupEmptyHint")}
+                      </Text>
+                    </View>
+                  ) : null}
+                </GroupDropSlot>
+                {topNode.subgroups.map((subNode) => {
+                  const subCollapseId = groupCollapseId(subNode.group.id);
+                  const isSubCollapsed = !isSearchOrFilterActive && collapsedSet.has(subCollapseId);
+                  const subProjectKeys = subNode.projects.map((p) => p.projectKey);
+                  return (
+                    <View key={subCollapseId} style={styles.subgroupBlock}>
+                      <GroupDropSlot
+                        groupId={subNode.group.id}
+                        slotKey={`${subCollapseId}:hdr`}
+                        dropEnabled={isProjectDragMode}
+                        theme={theme}
+                        onDropProject={handleDropProjectOnGroup}
+                      >
+                        <CustomGroupHeaderBar
+                          group={subNode.group}
+                          workspaceCount={subNode.workspaceCount}
+                          runningCount={subNode.runningCount}
+                          allItems={subNode.allItems}
+                          expanded={!isSubCollapsed}
+                          canCollapse={!isSearchOrFilterActive}
+                          isSubgroup
+                          isCompactOrTouch={isCompactOrTouch}
+                          headerFontSize={densityMetrics.sectionHeaderFontSize}
+                          mono={mono}
+                          theme={theme}
+                          onToggle={() => {
+                            closeAllMenus();
+                            toggleCollapsedGroup(subCollapseId);
+                          }}
+                          onOpenMenu={() => {
+                            closeAllMenus();
+                            setGroupMenuId(subNode.group.id);
+                          }}
+                        />
+                      </GroupDropSlot>
+                      {!isSubCollapsed ? (
+                        <GroupDropSlot
+                          groupId={subNode.group.id}
+                          slotKey={`${subCollapseId}:body`}
+                          dropEnabled={isProjectDragMode}
+                          isBody
+                          theme={theme}
+                          onDropProject={handleDropProjectOnGroup}
+                        >
+                          {subNode.projects.length > 0 ? (
+                            subNode.projects.map((proj, sIdx) =>
+                              renderProjectBucketBlock(proj, subProjectKeys, sIdx, {
+                                indentLevel: 1,
+                              }),
+                            )
+                          ) : (
+                            <View style={styles.emptyDropPlaceholder}>
+                              <Text
+                                style={[
+                                  styles.emptyDropPlaceholderText,
+                                  { color: theme.colors.foregroundMuted },
+                                ]}
+                              >
+                                {t("sidebarView.subgroupEmptyHint")}
+                              </Text>
+                            </View>
+                          )}
+                        </GroupDropSlot>
+                      ) : null}
+                    </View>
+                  );
+                })}
+              </View>
+            ),
+          });
+        }
+      }
+
+      const ungroupedKeys = ungroupedProjects.map((p) => p.projectKey);
+      for (let idx = 0; idx < ungroupedProjects.length; idx += 1) {
+        const proj = ungroupedProjects[idx]!;
+        const projCollapseId = projectCollapseId(proj.projectKey);
+        const isProjCollapsed = !isSearchOrFilterActive && collapsedSet.has(projCollapseId);
+        const projectRef = resolveProjectRefForBucket(proj);
+        const appearance = projectAppearance(proj.projectKey);
+        const displayTitle =
+          proj.projectKey === UNCATEGORIZED_PROJECT_KEY
+            ? t("sidebarView.groupUncategorized")
+            : proj.title;
+
+        entries.push({
+          key: `hdr:${projCollapseId}`,
+          sticky: true,
+          zIndex: 30,
+          node: (
+            <ProjectDropSlot
+              targetProject={proj}
+              siblingKeys={ungroupedKeys}
+              targetIndex={idx}
+              dropEnabled={isProjectDragMode}
+              theme={theme}
+              onDropProject={handleDropProjectOnProject}
+            >
+              <ProjectSectionHeaderBar
+                project={proj}
+                displayTitle={displayTitle}
+                appearance={appearance}
+                expanded={!isProjCollapsed}
+                canCollapse={!isSearchOrFilterActive}
+                indentLevel={0}
+                showHostBadge={connectedHostCount > 1}
+                dragEnabled={isProjectDragMode}
+                isCompactOrTouch={isCompactOrTouch}
+                isDark={isDark}
+                headerFontSize={densityMetrics.sectionHeaderFontSize}
+                mono={mono}
+                theme={theme}
+                onToggle={() => {
+                  closeAllMenus();
+                  toggleCollapsedGroup(projCollapseId);
+                }}
+                onOpenTopWorkspace={
+                  prefs.openTopWorkspaceOn === "single" && proj.items[0]
+                    ? () => handleOpenWorkspaceItem(proj.items[0]!)
+                    : undefined
+                }
+                onNewWorkspace={
+                  projectRef ? () => handleNewWorkspaceForProject(projectRef) : undefined
+                }
+                onOpenMenu={() => {
+                  closeAllMenus();
+                  setProjectMenuTarget({
+                    key: proj.projectKey,
+                    title: displayTitle,
+                    ref: projectRef,
+                    fallbackPath: proj.items[0]?.cwd ?? null,
+                    workspaceCount: proj.items.length,
+                    canMoveUp: idx > 0,
+                    canMoveDown: idx < ungroupedKeys.length - 1,
+                  });
+                }}
+              />
+            </ProjectDropSlot>
+          ),
+        });
+
+        if (!isProjCollapsed) {
+          const cap =
+            isSearchOrFilterActive || expandedGroups.has(projCollapseId)
+              ? 0
+              : prefs.sectionRowLimit;
+          const applyAgeLimit =
+            !isSearchOrFilterActive &&
+            !expandedGroups.has(projCollapseId) &&
+            prefs.sectionAgeLimitDays > 0;
+          const capped = capSectionItems(proj.items, cap, {
+            ageLimitDays: applyAgeLimit ? prefs.sectionAgeLimitDays : 0,
+            alwaysVisibleKeys: alwaysVisibleSectionKeys,
+            keyOf: (it) => it.key,
+            activityMsOf: (it) => it.lastActivityAtMs,
+          });
+          entries.push({
+            key: `body:${projCollapseId}`,
+            sticky: false,
+            zIndex: bodyHasOpenMenu([proj])
+              ? 200
+              : Math.min(25, ungroupedProjects.length - idx + 1),
+            node: (
+              <ProjectDropSlot
+                targetProject={proj}
+                siblingKeys={ungroupedKeys}
+                targetIndex={idx}
+                dropEnabled={isProjectDragMode}
+                theme={theme}
+                onDropProject={handleDropProjectOnProject}
+              >
+                <View
+                  style={[
+                    styles.sectionRowsStack,
+                    { paddingHorizontal: densityMetrics.sectionRowsPaddingHorizontal },
+                  ]}
+                >
+                  {renderSectionRowList(
+                    projCollapseId,
+                    false,
+                    proj.items.length,
+                    capped.visible,
+                    false,
+                    "project",
+                  )}
+                  {capped.hiddenCount > 0 ? (
+                    <ShowMoreRow
+                      hiddenCount={capped.hiddenCount}
+                      isCompactOrTouch={isCompactOrTouch}
+                      theme={theme}
+                      onPress={() => handleShowMore(projCollapseId)}
+                    />
+                  ) : null}
+                </View>
+              </ProjectDropSlot>
+            ),
+          });
+        }
+      }
+
+      if (
+        isProjectDragMode &&
+        activeProjectDrag &&
+        activeProjectDrag.sourceGroupId !== null &&
+        ungroupedProjects.length === 0
+      ) {
+        entries.push({
+          key: "drop:ungrouped",
+          sticky: false,
+          zIndex: 1,
+          node: (
+            <GroupDropSlot
+              groupId={null}
+              slotKey="ungrouped:drop"
+              dropEnabled={isProjectDragMode}
+              isBody
+              theme={theme}
+              onDropProject={handleDropProjectOnGroup}
+            >
+              <View style={styles.emptyDropPlaceholder}>
+                <Text
+                  style={[styles.emptyDropPlaceholderText, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("sidebarView.dropUngroupedHint")}
+                </Text>
+              </View>
+            </GroupDropSlot>
+          ),
+        });
+      }
+
+      return entries;
+    }
 
     if (sections.length === 0 && emptyStateView) {
       entries.push({
@@ -1470,10 +2829,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
     for (let idx = 0; idx < sections.length; idx += 1) {
       const sec = sections[idx]!;
-      const showHeader = prefs.groupBy !== "none";
+      const showHeader = prefs.groupBy !== "none" || hasPinnedSection;
       const isCollapsed = showHeader && !isSearchOrFilterActive && collapsedSet.has(sec.id);
       const hasOpenRowMenu =
-        activeRowMenuKey !== null && sec.items.some((it) => it.key === activeRowMenuKey);
+        activeRowMenuKey !== null && activeRowMenuKey.startsWith(`${sec.id}\u0000`);
       const dropEnabled =
         isOwnerDragMode &&
         (sec.kind === "mine" ||
@@ -1482,6 +2841,25 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           sec.kind === "unclaimed");
 
       if (showHeader) {
+        const labelColorHit =
+          sec.kind === "label" && sec.labelKey !== "__unlabelled__"
+            ? resolveSectionLabelPaletteColor({
+                labelName: sec.labelKey ?? sec.title,
+                hostIds: sec.items.map((it) => it.hostId),
+                labelColorsByHost,
+                isDark,
+              })
+            : null;
+        const topWorkspaceItem =
+          prefs.openTopWorkspaceOn === "single" ? resolveSectionTopWorkspace(sec) : null;
+        const sectionProjectRef = resolveProjectRefForSection(sec);
+        const canReorderThisSection =
+          !isSearchOrFilterActive &&
+          sec.kind !== "pinned" &&
+          prefs.groupBy !== "none" &&
+          (reorderableSectionIds.length > 1 || hasCustomSectionOrder);
+        const sectionDisplayTitle = resolveSectionTitle(sec);
+
         entries.push({
           key: `hdr:${sec.id}`,
           sticky: true,
@@ -1493,28 +2871,58 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               theme={theme}
               onDropWorkspace={handleDropWorkspaceOnSection}
             >
-              <SectionHeaderBar
-                section={sec}
-                displayTitle={resolveSectionTitle(sec)}
-                expanded={!isCollapsed}
-                canCollapse={!isSearchOrFilterActive}
-                isSearchOrFilterActive={isSearchOrFilterActive}
-                isCompactOrTouch={isCompactOrTouch}
-                isDark={isDark}
-                mono={mono}
+              <SectionDragSlot
+                groupBy={prefs.groupBy}
+                sectionId={sec.id}
+                title={sectionDisplayTitle}
+                dragEnabled={isSectionDragMode && sec.kind !== "pinned"}
                 theme={theme}
-                onToggle={() => {
-                  closeAllMenus();
-                  toggleCollapsedGroup(sec.id);
-                }}
-                onOpenUsage={() => handleOpenUsageForMember(sec)}
-              />
+                onDropSection={handleDropSectionOnSection}
+              >
+                <SectionHeaderBar
+                  section={sec}
+                  displayTitle={sectionDisplayTitle}
+                  expanded={!isCollapsed}
+                  canCollapse={!isSearchOrFilterActive}
+                  isSearchOrFilterActive={isSearchOrFilterActive}
+                  isCompactOrTouch={isCompactOrTouch}
+                  isDark={isDark}
+                  labelForegroundColor={labelColorHit?.foreground ?? null}
+                  headerFontSize={densityMetrics.sectionHeaderFontSize}
+                  mono={mono}
+                  theme={theme}
+                  onToggle={() => {
+                    closeAllMenus();
+                    toggleCollapsedGroup(sec.id);
+                  }}
+                  onOpenUsage={() => handleOpenUsageForMember(sec)}
+                  onOpenTopWorkspace={
+                    topWorkspaceItem ? () => handleOpenWorkspaceItem(topWorkspaceItem) : undefined
+                  }
+                  onNewWorkspace={
+                    sectionProjectRef
+                      ? () => handleNewWorkspaceForProject(sectionProjectRef)
+                      : undefined
+                  }
+                  onOpenMenu={
+                    canReorderThisSection
+                      ? () => {
+                          closeAllMenus();
+                          setSectionMenuTarget({ id: sec.id, title: sectionDisplayTitle });
+                        }
+                      : undefined
+                  }
+                />
+              </SectionDragSlot>
             </OwnerDropTargetSlot>
           ),
         });
       }
 
       if (!isCollapsed) {
+        const capped = cappedSectionsById.get(sec.id);
+        const visibleItems = capped?.visible ?? sec.items;
+        const hiddenCount = capped?.hiddenCount ?? 0;
         entries.push({
           key: `body:${sec.id}`,
           sticky: false,
@@ -1527,7 +2935,22 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               theme={theme}
               onDropWorkspace={handleDropWorkspaceOnSection}
             >
-              <View style={styles.sectionRowsStack}>{renderSectionRows(sec)}</View>
+              <View
+                style={[
+                  styles.sectionRowsStack,
+                  { paddingHorizontal: densityMetrics.sectionRowsPaddingHorizontal },
+                ]}
+              >
+                {renderSectionRows(sec, visibleItems)}
+                {hiddenCount > 0 ? (
+                  <ShowMoreRow
+                    hiddenCount={hiddenCount}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() => handleShowMore(sec.id)}
+                  />
+                ) : null}
+              </View>
             </OwnerDropTargetSlot>
           ),
         });
@@ -1536,21 +2959,52 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
     return entries;
   }, [
+    activeProjectDrag,
     activeRowMenuKey,
+    alwaysVisibleSectionKeys,
+    cappedSectionsById,
     closeAllMenus,
     collapsedSet,
+    connectedHostCount,
+    densityMetrics.sectionHeaderFontSize,
+    densityMetrics.sectionRowsPaddingHorizontal,
     emptyStateView,
+    expandedGroups,
+    handleDropProjectOnGroup,
+    handleDropProjectOnProject,
+    handleDropSectionOnSection,
     handleDropWorkspaceOnSection,
+    handleNewWorkspaceForProject,
     handleOpenUsageForMember,
+    handleOpenWorkspaceItem,
+    handleShowMore,
+    hasCustomSectionOrder,
+    hasPinnedSection,
     isCompactOrTouch,
     isDark,
     isOwnerDragMode,
+    isProjectDragMode,
+    isSectionDragMode,
     isSearchOrFilterActive,
+    labelColorsByHost,
     mono,
+    pinnedSplit,
     prefs.groupBy,
+    prefs.openTopWorkspaceOn,
+    prefs.sectionAgeLimitDays,
+    prefs.sectionRowLimit,
+    projectAppearance,
+    projectTree,
+    renderProjectBucketBlock,
+    renderSectionRowList,
     renderSectionRows,
+    reorderableSectionIds.length,
+    resolveProjectRefForBucket,
+    resolveProjectRefForSection,
     resolveSectionTitle,
+    sectionCapFor,
     sections,
+    t,
     theme,
   ]);
 
@@ -1562,6 +3016,50 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const topMergedPrompt = mergedPrPrompts[0] ?? null;
   const filterIndicatorCount = activeFacetCount > 0 ? activeFacetCount : secondaryAlertCount;
   const filterHasWarnDot = activeFacetCount === 0 && secondaryAlertCount > 0;
+
+  const menuGroup = useMemo(
+    () => (groupMenuId ? (groupsDoc.groups.find((g) => g.id === groupMenuId) ?? null) : null),
+    [groupMenuId, groupsDoc.groups],
+  );
+  const menuGroupParent = useMemo(
+    () => (menuGroup ? parentOf(groupsDoc, menuGroup) : null),
+    [groupsDoc, menuGroup],
+  );
+  const menuGroupMeta = useMemo(() => {
+    if (!menuGroup) {
+      return {
+        subgroupCount: 0,
+        projectCollapseIds: [] as string[],
+        canMoveUp: false,
+        canMoveDown: false,
+      };
+    }
+    const siblings = menuGroupParent
+      ? subgroupsOf(groupsDoc, menuGroupParent.id)
+      : topLevelGroups(groupsDoc);
+    const idx = siblings.findIndex((g) => g.id === menuGroup.id);
+    const subgroupCount = menuGroupParent ? 0 : subgroupsOf(groupsDoc, menuGroup.id).length;
+    const projectCollapseIds: string[] = [];
+    if (projectTree && !menuGroupParent) {
+      const topNode = projectTree.topGroups.find((top) => top.group.id === menuGroup.id);
+      if (topNode) {
+        for (const p of topNode.directProjects) {
+          projectCollapseIds.push(projectCollapseId(p.projectKey));
+        }
+        for (const sub of topNode.subgroups) {
+          for (const p of sub.projects) {
+            projectCollapseIds.push(projectCollapseId(p.projectKey));
+          }
+        }
+      }
+    }
+    return {
+      subgroupCount,
+      projectCollapseIds,
+      canMoveUp: idx > 0,
+      canMoveDown: idx >= 0 && idx < siblings.length - 1,
+    };
+  }, [groupsDoc, menuGroup, menuGroupParent, projectTree]);
 
   return (
     <View style={styles.root}>
@@ -1856,6 +3354,15 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           </View>
 
           <View style={styles.utilityActionsGroup}>
+            {prefs.groupBy === "project" && !batchMode ? (
+              <ToolbarIconButton
+                icon="FolderPlus"
+                label={t("sidebarView.newGroupToolbar")}
+                isCompactOrTouch={isCompactOrTouch}
+                theme={theme}
+                onPress={() => handleOpenNewGroupModal(null, null)}
+              />
+            ) : null}
             <ToolbarIconButton
               icon="Search"
               label={t("sidebarView.searchToggle")}
@@ -1891,7 +3398,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               icon={anySectionExpanded ? "FoldVertical" : "UnfoldVertical"}
               label={anySectionExpanded ? t("sidebarView.collapseAll") : t("sidebarView.expandAll")}
               disabled={
-                prefs.groupBy === "none" ||
+                (prefs.groupBy === "none" && !hasPinnedSection) ||
                 collapsibleSectionIds.length === 0 ||
                 isSearchOrFilterActive
               }
@@ -2032,7 +3539,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             {openDropdown === "viewOptions" ? (
               <ScrollView
                 keyboardShouldPersistTaps="handled"
-                style={{ maxHeight: isCompactOrTouch ? 360 : 320 }}
+                style={{ maxHeight: isCompactOrTouch ? 420 : 380 }}
               >
                 <Text
                   numberOfLines={1}
@@ -2076,6 +3583,37 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                     }}
                   />
                 ))}
+                <DropdownChoiceItem
+                  icon={prefs.manualOrder ? "Check" : "GripVertical"}
+                  label={t("sidebarView.manualOrderToggle")}
+                  selected={prefs.manualOrder}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => updatePrefs((prev) => ({ manualOrder: !prev.manualOrder }))}
+                />
+                {prefs.manualOrder && Object.keys(prefs.workspaceOrder).length > 0 ? (
+                  <DropdownChoiceItem
+                    icon="RotateCcw"
+                    label={t("sidebarView.resetManualOrder")}
+                    selected={false}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() => updatePrefs({ workspaceOrder: {} })}
+                  />
+                ) : null}
+                {hasCustomSectionOrder ? (
+                  <DropdownChoiceItem
+                    icon="RotateCcw"
+                    label={t("sidebarView.resetSectionOrder")}
+                    selected={false}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() => {
+                      resetSidebarSectionOrder(prefs.groupBy);
+                      closeAllMenus();
+                    }}
+                  />
+                ) : null}
 
                 <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
                 <Text
@@ -2097,6 +3635,38 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                     }
                   />
                 ))}
+
+                <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("sidebarView.densityMetricsHeading")}
+                </Text>
+                <CompactSegmentedRow
+                  label={t("sidebarView.textSizeLabel")}
+                  options={textSizeOptions}
+                  value={prefs.textSize}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onChange={(val) => updatePrefs({ textSize: val })}
+                />
+                <CompactSegmentedRow
+                  label={t("sidebarView.rowHeightLabel")}
+                  options={rowHeightOptions}
+                  value={prefs.rowHeight}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onChange={(val) => updatePrefs({ rowHeight: val })}
+                />
+                <CompactSegmentedRow
+                  label={t("sidebarView.indentationLabel")}
+                  options={indentationOptions}
+                  value={prefs.indentation}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onChange={(val) => updatePrefs({ indentation: val })}
+                />
 
                 {effectiveDensityMode !== "compact" ? (
                   <>
@@ -2123,6 +3693,24 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                   </>
                 ) : null}
 
+                <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("sidebarView.fieldPlacementHeading")}
+                </Text>
+                {fieldPlacementOptions.map((field) => (
+                  <FieldPlacementPickerRow
+                    key={field.key}
+                    label={field.label}
+                    value={effectivePlacements[field.key]}
+                    choices={placementChoices}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onChange={(nextVal) => handleSetFieldPlacement(field.key, nextVal)}
+                  />
+                ))}
                 {effectiveDensityMode === "custom" ? (
                   <>
                     <View
@@ -2155,6 +3743,28 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                         />
                       );
                     })}
+                    <DropdownChoiceItem
+                      icon="RotateCcw"
+                      label={t("sidebarView.resetFieldPlacement")}
+                      selected={false}
+                      isCompactOrTouch={isCompactOrTouch}
+                      theme={theme}
+                      onPress={() =>
+                        updatePrefs((prev) => {
+                          const nextCustomFields = { ...prev.customFields };
+                          for (const customKey of Object.values(FIELD_PLACEMENT_TO_CUSTOM_FIELD)) {
+                            if (customKey) {
+                              nextCustomFields[customKey] =
+                                DEFAULT_SIDEBAR_CUSTOM_FIELDS[customKey];
+                            }
+                          }
+                          return {
+                            fieldPlacements: { ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS },
+                            customFields: nextCustomFields,
+                          };
+                        })
+                      }
+                    />
                   </>
                 ) : null}
 
@@ -2167,6 +3777,82 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                   theme={theme}
                   onPress={() => updatePrefs((prev) => ({ stickyHeaders: !prev.stickyHeaders }))}
                 />
+                <DropdownChoiceItem
+                  icon={prefs.collapsedByDefault ? "Check" : undefined}
+                  label={t("sidebarView.collapsedByDefaultToggle")}
+                  selected={prefs.collapsedByDefault}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() =>
+                    updatePrefs((prev) => ({
+                      collapsedByDefault: !prev.collapsedByDefault,
+                      collapsedGroups: [],
+                    }))
+                  }
+                />
+
+                <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("sidebarView.openTopWorkspaceHeading")}
+                </Text>
+                {openTopWorkspaceOptions.map((opt) => (
+                  <DropdownChoiceItem
+                    key={opt.value}
+                    icon={prefs.openTopWorkspaceOn === opt.value ? "Check" : undefined}
+                    label={opt.label}
+                    selected={prefs.openTopWorkspaceOn === opt.value}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() => updatePrefs({ openTopWorkspaceOn: opt.value })}
+                  />
+                ))}
+
+                <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("sidebarView.sectionRowsHeading")}
+                </Text>
+                {sectionRowLimitOptions.map((opt) => (
+                  <DropdownChoiceItem
+                    key={opt.value}
+                    icon={prefs.sectionRowLimit === opt.value ? "Check" : undefined}
+                    label={opt.label}
+                    selected={prefs.sectionRowLimit === opt.value}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() => {
+                      setExpandedGroups(new Set());
+                      updatePrefs({ sectionRowLimit: opt.value });
+                    }}
+                  />
+                ))}
+
+                <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("sidebarView.sectionAgeHeading")}
+                </Text>
+                {sectionAgeLimitOptions.map((opt) => (
+                  <DropdownChoiceItem
+                    key={opt.value}
+                    icon={prefs.sectionAgeLimitDays === opt.value ? "Check" : undefined}
+                    label={opt.label}
+                    selected={prefs.sectionAgeLimitDays === opt.value}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() => {
+                      setExpandedGroups(new Set());
+                      updatePrefs({ sectionAgeLimitDays: opt.value });
+                    }}
+                  />
+                ))}
               </ScrollView>
             ) : null}
 
@@ -2315,6 +4001,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           itemsByKey={itemsByKey}
           selectedKeys={batchSelectedSet}
           actingMemberId={actingMemberId}
+          activeWorkspaceKey={activeWorkspaceKey}
           compactLayout={layout.compact}
           mono={mono}
           theme={theme}
@@ -2381,18 +4068,25 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         scrollEventThrottle={32}
         onScroll={(event: NativeSyntheticEvent<NativeScrollEvent>) => {
           const nextY = event.nativeEvent.contentOffset.y;
-          const deltaY = Math.abs(nextY - scrollOffsetYRef.current);
-          scrollOffsetYRef.current = nextY;
+          const deltaY = Math.abs(nextY - lastScrollYRef.current);
+          lastScrollYRef.current = nextY;
           if (deltaY > 1) {
             if (hasAnyMenuOpen) {
               closeAllMenus();
             }
             dismissActiveFloatingDetailCard();
           }
-          checkActiveVisibility();
+          activeJump.onScroll(nextY);
+          latestJump.onScroll(nextY);
         }}
-        onLayout={checkActiveVisibility}
-        onContentSizeChange={checkActiveVisibility}
+        onLayout={() => {
+          activeJump.remeasure();
+          latestJump.remeasure();
+        }}
+        onContentSizeChange={() => {
+          activeJump.remeasure();
+          latestJump.remeasure();
+        }}
         keyboardShouldPersistTaps="handled"
         stickyHeaderIndices={
           prefs.stickyHeaders && scrollHeaderIndices.length > 0 ? scrollHeaderIndices : undefined
@@ -2421,17 +4115,175 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         ))}
       </ScrollView>
 
-      {/* Floating Locate Active Workspace Button */}
-      {showLocateActiveBtn ? (
-        <View pointerEvents="box-none" style={styles.locateBtnContainer}>
-          <LocateActiveButton
-            label={t("sidebarView.locateActive")}
-            isCompactOrTouch={isCompactOrTouch}
-            theme={theme}
-            onPress={handleJumpToActive}
-          />
-        </View>
+      {/* Floating jump pills: back to the active or latest workspace when it is out of view */}
+      {showActivePill || showLatestPill ? (
+        <JumpPills>
+          {showActivePill ? (
+            <JumpPill
+              key="active"
+              label={t("sidebarView.jumpActive")}
+              accessibilityLabel={t("sidebarView.locateActive")}
+              direction={activeJump.offscreen}
+              isCompactOrTouch={isCompactOrTouch}
+              theme={theme}
+              onPress={handleJumpToActive}
+            />
+          ) : null}
+          {showLatestPill ? (
+            <JumpPill
+              key="latest"
+              label={t("sidebarView.jumpLatest")}
+              accessibilityLabel={t("sidebarView.locateLatest")}
+              direction={latestJump.offscreen}
+              isCompactOrTouch={isCompactOrTouch}
+              theme={theme}
+              onPress={handleJumpToLatest}
+            />
+          ) : null}
+        </JumpPills>
       ) : null}
+
+      <GroupEditorModal
+        open={groupEditorState.open}
+        group={groupEditorState.group}
+        parentId={groupEditorState.parentId}
+        assignProjectKey={groupEditorState.assignProjectKey}
+        compactLayout={layout.compact}
+        onClose={() =>
+          setGroupEditorState({ open: false, group: null, parentId: null, assignProjectKey: null })
+        }
+        theme={theme}
+      />
+
+      <GroupMenuModal
+        group={menuGroup}
+        parent={menuGroupParent}
+        subgroupCount={menuGroupMeta.subgroupCount}
+        projectCollapseIds={menuGroupMeta.projectCollapseIds}
+        collapsedGroups={collapsedSet}
+        canMoveUp={menuGroupMeta.canMoveUp}
+        canMoveDown={menuGroupMeta.canMoveDown}
+        compactLayout={layout.compact}
+        onSetCollapsed={handleSetGroupProjectsCollapsed}
+        onEdit={handleOpenEditGroupModal}
+        onNewSubgroup={(parentGroup) => {
+          setGroupMenuId(null);
+          handleOpenNewGroupModal(parentGroup.id, null);
+        }}
+        onMove={(grp) => {
+          setGroupMenuId(null);
+          setMovingGroup(grp);
+        }}
+        onClose={() => setGroupMenuId(null)}
+        theme={theme}
+      />
+
+      <MoveGroupModal
+        group={movingGroup}
+        onBack={(grp) => {
+          setMovingGroup(null);
+          setGroupMenuId(grp.id);
+        }}
+        onClose={() => setMovingGroup(null)}
+        theme={theme}
+      />
+
+      <ProjectMenuModal
+        project={projectMenuTarget}
+        onNewWorkspace={handleNewWorkspaceForProject}
+        onEdit={(proj) => {
+          setProjectMenuTarget(null);
+          setEditingProjectAppearance(proj);
+        }}
+        onMove={(proj) => {
+          setProjectMenuTarget(null);
+          setMovingProject(proj);
+        }}
+        onMoveStep={handleMoveProjectStep}
+        onBatchArchive={handleOpenProjectBatchArchive}
+        onClose={() => setProjectMenuTarget(null)}
+        theme={theme}
+      />
+
+      <SectionMenuModal
+        target={sectionMenuTarget}
+        reorderableIds={reorderableSectionIds}
+        hasCustomOrder={hasCustomSectionOrder}
+        onMoveStep={handleMoveSectionStep}
+        onResetOrder={() => resetSidebarSectionOrder(prefs.groupBy)}
+        onClose={() => setSectionMenuTarget(null)}
+        theme={theme}
+      />
+
+      <MoveProjectModal
+        project={movingProject}
+        onBack={(proj) => {
+          setMovingProject(null);
+          if (projectTree) {
+            const allBuckets = [
+              ...projectTree.topGroups.flatMap((top) => [
+                ...top.directProjects,
+                ...top.subgroups.flatMap((sub) => sub.projects),
+              ]),
+              ...projectTree.ungroupedProjects,
+            ];
+            const found = allBuckets.find((b) => b.projectKey === proj.key);
+            const siblings = (() => {
+              if (!found) return [];
+              if (!found.groupId) return projectTree.ungroupedProjects;
+              for (const top of projectTree.topGroups) {
+                if (top.group.id === found.groupId) return top.directProjects;
+                for (const sub of top.subgroups) {
+                  if (sub.group.id === found.groupId) return sub.projects;
+                }
+              }
+              return [];
+            })();
+            const idx = siblings.findIndex((b) => b.projectKey === proj.key);
+            setProjectMenuTarget({
+              key: proj.key,
+              title: proj.title,
+              ref: found
+                ? resolveProjectRefForBucket(found)
+                : (projectRefsByKey.get(proj.key) ?? null),
+              fallbackPath: found?.items[0]?.cwd ?? null,
+              workspaceCount: found?.items.length ?? 0,
+              canMoveUp: idx > 0,
+              canMoveDown: idx >= 0 && idx < siblings.length - 1,
+            });
+          }
+        }}
+        onClose={() => setMovingProject(null)}
+        onNewGroup={(proj) => {
+          setMovingProject(null);
+          handleOpenNewGroupModal(null, proj.key);
+        }}
+        theme={theme}
+      />
+
+      <AppearanceEditorModal
+        open={editingProjectAppearance !== null}
+        title={
+          editingProjectAppearance
+            ? t("groupEditor.editProjectTitle", { name: editingProjectAppearance.title })
+            : t("projectMenu.fallbackTitle")
+        }
+        value={
+          editingProjectAppearance
+            ? projectAppearance(editingProjectAppearance.key)
+            : { color: null, icon: null }
+        }
+        ready={appearanceState.status === "ready"}
+        saveError={appearanceState.saveError}
+        compactLayout={layout.compact}
+        onSave={(next) =>
+          editingProjectAppearance
+            ? setProjectAppearance(editingProjectAppearance.key, next)
+            : Promise.resolve(false)
+        }
+        onClose={() => setEditingProjectAppearance(null)}
+        theme={theme}
+      />
     </View>
   );
 });
@@ -2590,10 +4442,15 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
   isSearchOrFilterActive,
   isCompactOrTouch,
   isDark,
+  labelForegroundColor = null,
+  headerFontSize,
   mono,
   theme,
   onToggle,
   onOpenUsage,
+  onOpenTopWorkspace,
+  onNewWorkspace,
+  onOpenMenu,
 }: {
   section: SidebarGroupSection;
   displayTitle: string;
@@ -2602,13 +4459,21 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
   isSearchOrFilterActive: boolean;
   isCompactOrTouch: boolean;
   isDark: boolean;
+  labelForegroundColor?: string | null;
+  headerFontSize: number;
   mono: string;
   theme: PluginTheme;
   onToggle(): void;
   onOpenUsage(): void;
+  onOpenTopWorkspace?: () => void;
+  onNewWorkspace?: () => void;
+  onOpenMenu?: () => void;
 }) {
   const { t } = useTranslation(messages);
   const [costHovered, setCostHovered] = useState(false);
+  const [chevronHovered, setChevronHovered] = useState(false);
+  const [titleHovered, setTitleHovered] = useState(false);
+  const [newWsHovered, setNewWsHovered] = useState(false);
 
   const isMemberOrBot =
     section.kind === "mine" || section.kind === "member" || section.kind === "bot";
@@ -2649,7 +4514,10 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
 
   let leadingIcon: string | null = null;
   let leadingColor = theme.colors.foregroundMuted;
-  if (section.kind === "mine") {
+  if (section.kind === "pinned") {
+    leadingIcon = "Pin";
+    leadingColor = theme.colors.accent;
+  } else if (section.kind === "mine") {
     leadingIcon = "UserCheck";
     leadingColor = theme.colors.accent;
   } else if (section.kind === "team") {
@@ -2678,6 +4546,30 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
     } else if (section.prGroup === "closed") {
       leadingColor = theme.colors.statusDanger;
     }
+  } else if (section.kind === "label") {
+    leadingIcon = "Tag";
+    leadingColor =
+      section.labelKey === "__unlabelled__"
+        ? theme.colors.foregroundMuted
+        : (labelForegroundColor ??
+          resolveIdentityForeground(
+            hashIdentityColor(`label:${section.labelKey ?? section.title}`),
+            isDark,
+          ));
+  }
+
+  const collapsedUrgency = !expanded ? resolveSectionUrgency(section.items) : null;
+  let collapsedUrgencyColor: string | null = null;
+  let collapsedUrgencyLabel: string | null = null;
+  if (collapsedUrgency === "needs_input") {
+    collapsedUrgencyColor = theme.colors.statusWarning;
+    collapsedUrgencyLabel = t("sidebarView.urgencyNeedsInput");
+  } else if (collapsedUrgency === "error") {
+    collapsedUrgencyColor = theme.colors.statusDanger;
+    collapsedUrgencyLabel = t("sidebarView.urgencyError");
+  } else if (collapsedUrgency === "running") {
+    collapsedUrgencyColor = theme.colors.accent;
+    collapsedUrgencyLabel = t("sidebarView.urgencyRunning");
   }
 
   let titleColor = theme.colors.foregroundMuted;
@@ -2690,51 +4582,119 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
     titleColor = theme.colors.statusWarning;
   } else if (section.kind === "host") {
     titleColor = resolveHostIdentityColor(section.hostId ?? section.title, isDark);
+  } else if (section.kind === "label" && labelForegroundColor) {
+    titleColor = labelForegroundColor;
   }
+
+  const headerTitleAndStats = (
+    <>
+      {leadingIcon ? <Icon name={leadingIcon} size={12} color={leadingColor} /> : null}
+      <Text
+        numberOfLines={1}
+        style={[
+          styles.sectionHeaderTitle,
+          {
+            color: onOpenTopWorkspace && titleHovered ? theme.colors.foreground : titleColor,
+            fontSize: headerFontSize,
+          },
+        ]}
+      >
+        {displayTitle}
+      </Text>
+      <Text
+        numberOfLines={1}
+        style={[
+          styles.sectionHeaderCount,
+          { color: theme.colors.foregroundMuted, fontFamily: mono },
+        ]}
+      >
+        {section.items.length}
+      </Text>
+      {collapsedUrgencyColor ? (
+        <View
+          accessibilityLabel={collapsedUrgencyLabel ?? undefined}
+          style={[styles.sectionUrgencyDot, { backgroundColor: collapsedUrgencyColor }]}
+        />
+      ) : null}
+    </>
+  );
 
   return (
     <View style={styles.sectionHeaderOuter}>
-      {/* Sibling #1: Collapse / Expand Toggle */}
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ expanded }}
-        accessibilityLabel={displayTitle}
-        disabled={!canCollapse}
-        onPress={onToggle}
-        style={({ pressed }) => [
-          styles.sectionHeaderMainBtn,
-          { minHeight: isCompactOrTouch ? 32 : 26 },
-          pressed && canCollapse && styles.pressedDim,
-        ]}
-      >
-        <TurningChevron
-          open={expanded}
-          size={13}
-          color={theme.colors.foregroundMuted}
-          animate={!isSearchOrFilterActive}
-        />
-        {leadingIcon ? <Icon name={leadingIcon} size={12} color={leadingColor} /> : null}
-        <Text
-          numberOfLines={1}
-          style={[
-            styles.sectionHeaderTitle,
-            {
-              color: titleColor,
-            },
+      {onOpenTopWorkspace ? (
+        <>
+          {/* Sibling #1a: Chevron Collapse / Expand Toggle */}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded }}
+            accessibilityLabel={t("sidebarView.headerToggleCollapse", { name: displayTitle })}
+            disabled={!canCollapse}
+            hitSlop={4}
+            onHoverIn={() => setChevronHovered(true)}
+            onHoverOut={() => setChevronHovered(false)}
+            onPress={onToggle}
+            style={({ pressed }) => [
+              styles.sectionChevronBtn,
+              {
+                minWidth: isCompactOrTouch ? 28 : 20,
+                minHeight: isCompactOrTouch ? 32 : 26,
+                backgroundColor:
+                  chevronHovered && canCollapse ? theme.colors.surface2 : "transparent",
+              },
+              pressed && canCollapse && styles.pressedDim,
+            ]}
+          >
+            <TurningChevron
+              open={expanded}
+              size={13}
+              color={
+                chevronHovered && canCollapse
+                  ? theme.colors.foreground
+                  : theme.colors.foregroundMuted
+              }
+              animate={!isSearchOrFilterActive}
+            />
+          </Pressable>
+
+          {/* Sibling #1b: Click Project Header -> Open Top Workspace */}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("sidebarView.headerOpenTopWorkspace", { project: displayTitle })}
+            onHoverIn={() => setTitleHovered(true)}
+            onHoverOut={() => setTitleHovered(false)}
+            onPress={onOpenTopWorkspace}
+            style={({ pressed }) => [
+              styles.sectionHeaderMainBtn,
+              { minHeight: isCompactOrTouch ? 32 : 26 },
+              pressed && styles.pressedDim,
+            ]}
+          >
+            {headerTitleAndStats}
+          </Pressable>
+        </>
+      ) : (
+        /* Sibling #1: Collapse / Expand Toggle */
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded }}
+          accessibilityLabel={displayTitle}
+          disabled={!canCollapse}
+          onPress={onToggle}
+          style={({ pressed }) => [
+            styles.sectionHeaderMainBtn,
+            { minHeight: isCompactOrTouch ? 32 : 26 },
+            pressed && canCollapse && styles.pressedDim,
           ]}
         >
-          {displayTitle}
-        </Text>
-        <Text
-          numberOfLines={1}
-          style={[
-            styles.sectionHeaderCount,
-            { color: theme.colors.foregroundMuted, fontFamily: mono },
-          ]}
-        >
-          {section.items.length}
-        </Text>
-      </Pressable>
+          <TurningChevron
+            open={expanded}
+            size={13}
+            color={theme.colors.foregroundMuted}
+            animate={!isSearchOrFilterActive}
+          />
+          {headerTitleAndStats}
+        </Pressable>
+      )}
 
       {/* Lightweight Running Summary */}
       {section.runningCount > 0 ? (
@@ -2779,6 +4739,44 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
             {costLabel}
           </Text>
         </Pressable>
+      ) : null}
+
+      {/* Sibling #3: Project Quick New Workspace (+) Action */}
+      {onNewWorkspace ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("sidebarView.headerNewWorkspace", { project: displayTitle })}
+          hitSlop={4}
+          onHoverIn={() => setNewWsHovered(true)}
+          onHoverOut={() => setNewWsHovered(false)}
+          onPress={onNewWorkspace}
+          style={({ pressed }) => [
+            styles.sectionNewWorkspaceBtn,
+            {
+              width: isCompactOrTouch ? 28 : 22,
+              height: isCompactOrTouch ? 28 : 22,
+              backgroundColor: newWsHovered ? theme.colors.surface2 : "transparent",
+            },
+            pressed && styles.pressedDim,
+          ]}
+        >
+          <Icon
+            name="Plus"
+            size={13}
+            color={newWsHovered ? theme.colors.foreground : theme.colors.foregroundMuted}
+          />
+        </Pressable>
+      ) : null}
+
+      {/* Sibling #4: Section Reorder / Actions Menu */}
+      {onOpenMenu ? (
+        <HeaderActionIconButton
+          icon="Ellipsis"
+          label={t("sidebarView.sectionMenuButton", { name: displayTitle })}
+          isCompactOrTouch={isCompactOrTouch}
+          theme={theme}
+          onPress={onOpenMenu}
+        />
       ) : null}
     </View>
   );
@@ -3071,19 +5069,162 @@ const DropdownChoiceItem = memo(function DropdownChoiceItem({
   );
 });
 
-const LocateActiveButton = memo(function LocateActiveButton({
+const CompactSegmentedRow = memo(function CompactSegmentedRow<T extends string>({
   label,
+  options,
+  value,
+  isCompactOrTouch,
+  theme,
+  onChange,
+}: {
+  label: string;
+  options: readonly { value: T; label: string }[];
+  value: T;
+  isCompactOrTouch: boolean;
+  theme: PluginTheme;
+  onChange(next: T): void;
+}) {
+  return (
+    <View style={styles.compactAxisBlock}>
+      <Text numberOfLines={1} style={[styles.compactAxisLabel, { color: theme.colors.foreground }]}>
+        {label}
+      </Text>
+      <View
+        style={[
+          styles.compactSegmentedTrack,
+          {
+            backgroundColor: theme.colors.surface0,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        {options.map((opt) => {
+          const selected = opt.value === value;
+          return (
+            <Pressable
+              key={opt.value}
+              accessibilityRole="button"
+              accessibilityState={{ selected }}
+              accessibilityLabel={`${label}: ${opt.label}`}
+              onPress={() => onChange(opt.value)}
+              style={({ pressed }) => [
+                styles.compactSegmentedBtn,
+                {
+                  minHeight: isCompactOrTouch ? 26 : 22,
+                  backgroundColor: selected ? theme.colors.surface2 : "transparent",
+                },
+                pressed && styles.pressedDim,
+              ]}
+            >
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.compactSegmentedText,
+                  {
+                    color: selected ? theme.colors.accent : theme.colors.foregroundMuted,
+                    fontWeight: selected ? "500" : "400",
+                  },
+                ]}
+              >
+                {opt.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    </View>
+  );
+}) as <T extends string>(props: {
+  label: string;
+  options: readonly { value: T; label: string }[];
+  value: T;
+  isCompactOrTouch: boolean;
+  theme: PluginTheme;
+  onChange(next: T): void;
+}) => React.ReactElement;
+
+const FieldPlacementPickerRow = memo(function FieldPlacementPickerRow({
+  label,
+  value,
+  choices,
+  isCompactOrTouch,
+  theme,
+  onChange,
+}: {
+  label: string;
+  value: SidebarFieldPlacement;
+  choices: readonly { value: SidebarFieldPlacement; label: string }[];
+  isCompactOrTouch: boolean;
+  theme: PluginTheme;
+  onChange(next: SidebarFieldPlacement): void;
+}) {
+  return (
+    <View style={[styles.placementRow, { minHeight: isCompactOrTouch ? 30 : 26 }]}>
+      <Text numberOfLines={1} style={[styles.placementLabel, { color: theme.colors.foreground }]}>
+        {label}
+      </Text>
+      <View
+        style={[
+          styles.placementTrack,
+          {
+            backgroundColor: theme.colors.surface0,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        {choices.map((ch) => {
+          const selected = ch.value === value;
+          return (
+            <Pressable
+              key={ch.value}
+              accessibilityRole="button"
+              accessibilityState={{ selected }}
+              accessibilityLabel={`${label}: ${ch.label}`}
+              onPress={() => onChange(ch.value)}
+              style={({ pressed }) => [
+                styles.placementPill,
+                {
+                  minHeight: isCompactOrTouch ? 22 : 18,
+                  backgroundColor: selected ? theme.colors.surface2 : "transparent",
+                },
+                pressed && styles.pressedDim,
+              ]}
+            >
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.placementPillText,
+                  {
+                    color: selected ? theme.colors.accent : theme.colors.foregroundMuted,
+                    fontWeight: selected ? "500" : "400",
+                  },
+                ]}
+              >
+                {ch.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    </View>
+  );
+});
+
+const ShowMoreRow = memo(function ShowMoreRow({
+  hiddenCount,
   isCompactOrTouch,
   theme,
   onPress,
 }: {
-  label: string;
+  hiddenCount: number;
   isCompactOrTouch: boolean;
   theme: PluginTheme;
   onPress(): void;
 }) {
+  const { t } = useTranslation(messages);
+  const label = t("sidebarView.showMoreRows", { count: hiddenCount });
   const [hovered, setHovered] = useState(false);
-  const size = isCompactOrTouch ? 40 : 32;
+  const contentColor = hovered ? theme.colors.foreground : theme.colors.foregroundMuted;
 
   return (
     <Pressable
@@ -3093,23 +5234,650 @@ const LocateActiveButton = memo(function LocateActiveButton({
       onHoverOut={() => setHovered(false)}
       onPress={onPress}
       style={({ pressed }) => [
-        styles.locateBtn,
+        styles.showMoreRow,
+        { minHeight: isCompactOrTouch ? 32 : 26 },
+        pressed && styles.pressedDim,
+      ]}
+    >
+      <Icon name="ChevronDown" size={12} color={contentColor} />
+      <Text style={[styles.showMoreText, { color: contentColor }]}>{label}</Text>
+    </Pressable>
+  );
+});
+
+const GroupDropSlot = memo(function GroupDropSlot({
+  groupId,
+  slotKey,
+  dropEnabled,
+  isBody = false,
+  theme,
+  onDropProject,
+  children,
+}: {
+  groupId: string | null;
+  slotKey: string;
+  dropEnabled: boolean;
+  isBody?: boolean;
+  theme: PluginTheme;
+  onDropProject(payload: SidebarProjectDragPayload, targetGroupId: string | null): void;
+  children: React.ReactNode;
+}) {
+  const canAccept = useCallback(
+    (payload: SidebarProjectDragPayload): boolean => {
+      if (!dropEnabled) return false;
+      return payload.sourceGroupId !== groupId;
+    },
+    [dropEnabled, groupId],
+  );
+
+  const handleDrop = useCallback(
+    (payload: SidebarProjectDragPayload) => {
+      onDropProject(payload, groupId);
+    },
+    [groupId, onDropProject],
+  );
+
+  const { dropRef, isDropHovered } = useWebProjectDropTarget({
+    enabled: dropEnabled,
+    targetId: slotKey,
+    canAccept,
+    onDrop: handleDrop,
+  });
+
+  return (
+    <View
+      ref={dropRef}
+      style={[
+        isBody ? styles.dropBodyInner : styles.dropHeaderInner,
+        {
+          borderColor: isDropHovered ? theme.colors.accent : "transparent",
+          backgroundColor: isDropHovered ? theme.colors.surface1 : "transparent",
+        },
+      ]}
+    >
+      {children}
+    </View>
+  );
+});
+
+const ProjectDropSlot = memo(function ProjectDropSlot({
+  targetProject,
+  siblingKeys,
+  targetIndex,
+  dropEnabled,
+  theme,
+  onDropProject,
+  children,
+}: {
+  targetProject: SidebarProjectBucket;
+  siblingKeys: readonly string[];
+  targetIndex: number;
+  dropEnabled: boolean;
+  theme: PluginTheme;
+  onDropProject(
+    payload: SidebarProjectDragPayload,
+    targetProject: SidebarProjectBucket,
+    siblingKeys: readonly string[],
+    targetIndex: number,
+  ): void;
+  children: React.ReactNode;
+}) {
+  const canAccept = useCallback(
+    (payload: SidebarProjectDragPayload): boolean => {
+      if (!dropEnabled) return false;
+      return payload.projectKey !== targetProject.projectKey;
+    },
+    [dropEnabled, targetProject.projectKey],
+  );
+
+  const handleDrop = useCallback(
+    (payload: SidebarProjectDragPayload) => {
+      onDropProject(payload, targetProject, siblingKeys, targetIndex);
+    },
+    [onDropProject, siblingKeys, targetIndex, targetProject],
+  );
+
+  const { dropRef, isDropHovered } = useWebProjectDropTarget({
+    enabled: dropEnabled,
+    targetId: `proj:${targetProject.projectKey}`,
+    canAccept,
+    onDrop: handleDrop,
+  });
+
+  return (
+    <View
+      ref={dropRef}
+      style={[
+        styles.dropHeaderInner,
+        {
+          borderColor: isDropHovered ? theme.colors.accent : "transparent",
+          backgroundColor: isDropHovered ? theme.colors.surface1 : "transparent",
+        },
+      ]}
+    >
+      {children}
+    </View>
+  );
+});
+
+const SectionDragSlot = memo(function SectionDragSlot({
+  groupBy,
+  sectionId,
+  title,
+  dragEnabled,
+  theme,
+  onDropSection,
+  children,
+}: {
+  groupBy: string;
+  sectionId: string;
+  title: string;
+  dragEnabled: boolean;
+  theme: PluginTheme;
+  onDropSection(targetSectionId: string, fromSectionId: string, position: "before" | "after"): void;
+  children: React.ReactNode;
+}) {
+  const dragRef = useWebSectionDragSource({
+    enabled: dragEnabled,
+    payload: { groupBy, sectionId, title },
+  });
+
+  const handleDrop = useCallback(
+    (fromSectionId: string, position: "before" | "after") => {
+      onDropSection(sectionId, fromSectionId, position);
+    },
+    [onDropSection, sectionId],
+  );
+
+  const { dropRef, dropIndicatorPosition } = useWebSectionDropTarget({
+    enabled: dragEnabled,
+    groupBy,
+    targetSectionId: sectionId,
+    onDrop: handleDrop,
+  });
+
+  const mergedRef = useCallback(
+    (node: unknown) => {
+      dragRef(node);
+      dropRef(node);
+    },
+    [dragRef, dropRef],
+  );
+
+  return (
+    <View ref={mergedRef} style={styles.sectionDropSlot}>
+      {dropIndicatorPosition === "before" ? (
+        <View style={[styles.sectionDropLineTop, { backgroundColor: theme.colors.accent }]} />
+      ) : null}
+      {children}
+      {dropIndicatorPosition === "after" ? (
+        <View style={[styles.sectionDropLineBottom, { backgroundColor: theme.colors.accent }]} />
+      ) : null}
+    </View>
+  );
+});
+
+const SectionMenuModal = memo(function SectionMenuModal({
+  target,
+  reorderableIds,
+  hasCustomOrder,
+  onMoveStep,
+  onResetOrder,
+  onClose,
+  theme,
+}: {
+  target: { id: string; title: string } | null;
+  reorderableIds: readonly string[];
+  hasCustomOrder: boolean;
+  onMoveStep(sectionId: string, direction: -1 | 1): void;
+  onResetOrder(): void;
+  onClose(): void;
+  theme: PluginTheme;
+}) {
+  const { t } = useTranslation(messages);
+  const idx = target ? reorderableIds.indexOf(target.id) : -1;
+  const canMoveUp = idx > 0;
+  const canMoveDown = idx >= 0 && idx < reorderableIds.length - 1;
+
+  useEffect(() => {
+    if (target !== null && !canMoveUp && !canMoveDown && !hasCustomOrder) {
+      onClose();
+    }
+  }, [canMoveDown, canMoveUp, hasCustomOrder, onClose, target]);
+
+  return (
+    <Modal
+      title={target?.title ?? ""}
+      open={target !== null}
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+    >
+      <Modal.Content contentContainerStyle={styles.sectionMenuContent}>
+        {target ? (
+          <>
+            {canMoveUp ? (
+              <ModalMenuItem
+                label={t("sidebarView.sectionMenuMoveUp")}
+                icon="ArrowUp"
+                onPress={() => {
+                  onMoveStep(target.id, -1);
+                  onClose();
+                }}
+                theme={theme}
+              />
+            ) : null}
+            {canMoveDown ? (
+              <ModalMenuItem
+                label={t("sidebarView.sectionMenuMoveDown")}
+                icon="ArrowDown"
+                onPress={() => {
+                  onMoveStep(target.id, 1);
+                  onClose();
+                }}
+                theme={theme}
+              />
+            ) : null}
+            {hasCustomOrder ? (
+              <>
+                {canMoveUp || canMoveDown ? (
+                  <View
+                    style={[styles.sectionMenuDivider, { backgroundColor: theme.colors.border }]}
+                  />
+                ) : null}
+                <ModalMenuItem
+                  label={t("sidebarView.sectionMenuResetOrder")}
+                  icon="RotateCcw"
+                  onPress={() => {
+                    onResetOrder();
+                    onClose();
+                  }}
+                  theme={theme}
+                />
+              </>
+            ) : null}
+          </>
+        ) : null}
+      </Modal.Content>
+    </Modal>
+  );
+});
+
+function resolveUrgencyDotSpec(
+  items: readonly SidebarWorkspaceItem[],
+  expanded: boolean,
+  theme: PluginTheme,
+  t: (
+    key:
+      | "sidebarView.urgencyNeedsInput"
+      | "sidebarView.urgencyError"
+      | "sidebarView.urgencyRunning",
+  ) => string,
+): { color: string; label: string } | null {
+  if (expanded) return null;
+  const urgency = resolveSectionUrgency(items);
+  if (urgency === "needs_input") {
+    return { color: theme.colors.statusWarning, label: t("sidebarView.urgencyNeedsInput") };
+  }
+  if (urgency === "error") {
+    return { color: theme.colors.statusDanger, label: t("sidebarView.urgencyError") };
+  }
+  if (urgency === "running") {
+    return { color: theme.colors.accent, label: t("sidebarView.urgencyRunning") };
+  }
+  return null;
+}
+
+const HeaderActionIconButton = memo(function HeaderActionIconButton({
+  icon,
+  label,
+  isCompactOrTouch,
+  theme,
+  onPress,
+}: {
+  icon: string;
+  label: string;
+  isCompactOrTouch: boolean;
+  theme: PluginTheme;
+  onPress(): void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const size = isCompactOrTouch ? 28 : 22;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      hitSlop={4}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.headerActionBtn,
         {
           width: size,
           height: size,
-          borderRadius: size / 2,
-          backgroundColor: hovered ? theme.colors.surface2 : theme.colors.surface1,
-          borderColor: theme.colors.border,
+          backgroundColor: hovered || pressed ? theme.colors.surface2 : "transparent",
         },
         pressed && styles.pressedDim,
       ]}
     >
       <Icon
-        name="LocateFixed"
-        size={15}
+        name={icon}
+        size={13}
         color={hovered ? theme.colors.foreground : theme.colors.foregroundMuted}
       />
     </Pressable>
+  );
+});
+
+const CustomGroupHeaderBar = memo(function CustomGroupHeaderBar({
+  group,
+  workspaceCount,
+  runningCount,
+  allItems,
+  expanded,
+  canCollapse,
+  isSubgroup,
+  isCompactOrTouch,
+  headerFontSize,
+  mono,
+  theme,
+  onToggle,
+  onOpenMenu,
+}: {
+  group: Group;
+  workspaceCount: number;
+  runningCount: number;
+  allItems: readonly SidebarWorkspaceItem[];
+  expanded: boolean;
+  canCollapse: boolean;
+  isSubgroup: boolean;
+  isCompactOrTouch: boolean;
+  headerFontSize: number;
+  mono: string;
+  theme: PluginTheme;
+  onToggle(): void;
+  onOpenMenu(): void;
+}) {
+  const { t } = useTranslation(messages);
+  const urgencyDot = resolveUrgencyDotSpec(allItems, expanded, theme, t);
+  const titleColor = headingNameColor(
+    { color: group.color, icon: group.icon },
+    theme,
+    theme.colors.foreground,
+  );
+
+  return (
+    <View style={[styles.sectionHeaderOuter, isSubgroup && styles.subgroupHeaderIndent]}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded }}
+        accessibilityLabel={group.name}
+        disabled={!canCollapse}
+        onPress={onToggle}
+        style={({ pressed }) => [
+          styles.sectionHeaderMainBtn,
+          { minHeight: isCompactOrTouch ? 32 : 26 },
+          pressed && canCollapse && styles.pressedDim,
+        ]}
+      >
+        <TurningChevron
+          open={expanded}
+          size={13}
+          color={theme.colors.foregroundMuted}
+          animate={canCollapse}
+        />
+        <HeadingMark
+          appearance={{ color: group.color, icon: group.icon }}
+          theme={theme}
+          fontSize={12}
+          fallbackIcon={expanded ? "FolderOpen" : "Folder"}
+        />
+        <Text
+          numberOfLines={1}
+          style={[styles.sectionHeaderTitle, { color: titleColor, fontSize: headerFontSize }]}
+        >
+          {group.name}
+        </Text>
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.sectionHeaderCount,
+            { color: theme.colors.foregroundMuted, fontFamily: mono },
+          ]}
+        >
+          {workspaceCount}
+        </Text>
+        {urgencyDot ? (
+          <View
+            accessibilityLabel={urgencyDot.label}
+            style={[styles.sectionUrgencyDot, { backgroundColor: urgencyDot.color }]}
+          />
+        ) : null}
+      </Pressable>
+
+      {runningCount > 0 ? (
+        <Text
+          numberOfLines={1}
+          style={[styles.sectionRunningStat, { color: theme.colors.accent, fontFamily: mono }]}
+        >
+          {t("sidebarView.headerRunningCount", { count: runningCount })}
+        </Text>
+      ) : null}
+
+      <HeaderActionIconButton
+        icon="Ellipsis"
+        label={t("sidebarView.projectGroupActions", { name: group.name })}
+        isCompactOrTouch={isCompactOrTouch}
+        theme={theme}
+        onPress={onOpenMenu}
+      />
+    </View>
+  );
+});
+
+const ProjectSectionHeaderBar = memo(function ProjectSectionHeaderBar({
+  project,
+  displayTitle,
+  appearance,
+  expanded,
+  canCollapse,
+  indentLevel,
+  showHostBadge,
+  dragEnabled,
+  isCompactOrTouch,
+  isDark,
+  headerFontSize,
+  mono,
+  theme,
+  onToggle,
+  onOpenTopWorkspace,
+  onNewWorkspace,
+  onOpenMenu,
+}: {
+  project: SidebarProjectBucket;
+  displayTitle: string;
+  appearance: { color: Group["color"]; icon: Group["icon"] };
+  expanded: boolean;
+  canCollapse: boolean;
+  indentLevel: 0 | 1;
+  showHostBadge: boolean;
+  dragEnabled: boolean;
+  isCompactOrTouch: boolean;
+  isDark: boolean;
+  headerFontSize: number;
+  mono: string;
+  theme: PluginTheme;
+  onToggle(): void;
+  onOpenTopWorkspace?: () => void;
+  onNewWorkspace?: () => void;
+  onOpenMenu(): void;
+}) {
+  const { t } = useTranslation(messages);
+  const [chevronHovered, setChevronHovered] = useState(false);
+  const [titleHovered, setTitleHovered] = useState(false);
+  const urgencyDot = resolveUrgencyDotSpec(project.items, expanded, theme, t);
+  const titleColor = headingNameColor(appearance, theme, theme.colors.foregroundMuted);
+  const hostColor = resolveHostIdentityColor(project.hostId, isDark);
+
+  const dragRef = useWebProjectDragSource({
+    enabled: dragEnabled,
+    payload: {
+      projectKey: project.projectKey,
+      sourceGroupId: project.groupId,
+      title: displayTitle,
+    },
+  });
+
+  const headerTitleAndStats = (
+    <>
+      <HeadingMark appearance={appearance} theme={theme} fontSize={12} />
+      <Text
+        numberOfLines={1}
+        style={[
+          styles.sectionHeaderTitle,
+          {
+            color: onOpenTopWorkspace && titleHovered ? theme.colors.foreground : titleColor,
+            fontSize: headerFontSize,
+          },
+        ]}
+      >
+        {displayTitle}
+      </Text>
+      {showHostBadge ? (
+        <View style={styles.projectHostTag}>
+          <Icon name="Server" size={10} color={hostColor} />
+          <Text
+            numberOfLines={1}
+            style={[styles.projectHostTagText, { color: hostColor, fontFamily: mono }]}
+          >
+            {project.hostName ?? project.hostId}
+          </Text>
+        </View>
+      ) : null}
+      <Text
+        numberOfLines={1}
+        style={[
+          styles.sectionHeaderCount,
+          { color: theme.colors.foregroundMuted, fontFamily: mono },
+        ]}
+      >
+        {project.items.length}
+      </Text>
+      {urgencyDot ? (
+        <View
+          accessibilityLabel={urgencyDot.label}
+          style={[styles.sectionUrgencyDot, { backgroundColor: urgencyDot.color }]}
+        />
+      ) : null}
+    </>
+  );
+
+  return (
+    <View
+      ref={dragRef}
+      style={[styles.sectionHeaderOuter, indentLevel > 0 ? styles.subgroupHeaderIndent : undefined]}
+    >
+      {onOpenTopWorkspace ? (
+        <>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded }}
+            accessibilityLabel={t("sidebarView.headerToggleCollapse", { name: displayTitle })}
+            disabled={!canCollapse}
+            hitSlop={4}
+            onHoverIn={() => setChevronHovered(true)}
+            onHoverOut={() => setChevronHovered(false)}
+            onPress={onToggle}
+            style={({ pressed }) => [
+              styles.sectionChevronBtn,
+              {
+                minWidth: isCompactOrTouch ? 28 : 20,
+                minHeight: isCompactOrTouch ? 32 : 26,
+                backgroundColor:
+                  chevronHovered && canCollapse ? theme.colors.surface2 : "transparent",
+              },
+              pressed && canCollapse && styles.pressedDim,
+            ]}
+          >
+            <TurningChevron
+              open={expanded}
+              size={13}
+              color={
+                chevronHovered && canCollapse
+                  ? theme.colors.foreground
+                  : theme.colors.foregroundMuted
+              }
+              animate={canCollapse}
+            />
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("sidebarView.headerOpenTopWorkspace", { project: displayTitle })}
+            onHoverIn={() => setTitleHovered(true)}
+            onHoverOut={() => setTitleHovered(false)}
+            onPress={onOpenTopWorkspace}
+            style={({ pressed }) => [
+              styles.sectionHeaderMainBtn,
+              { minHeight: isCompactOrTouch ? 32 : 26 },
+              pressed && styles.pressedDim,
+            ]}
+          >
+            {headerTitleAndStats}
+          </Pressable>
+        </>
+      ) : (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded }}
+          accessibilityLabel={displayTitle}
+          disabled={!canCollapse}
+          onPress={onToggle}
+          style={({ pressed }) => [
+            styles.sectionHeaderMainBtn,
+            { minHeight: isCompactOrTouch ? 32 : 26 },
+            pressed && canCollapse && styles.pressedDim,
+          ]}
+        >
+          <TurningChevron
+            open={expanded}
+            size={13}
+            color={theme.colors.foregroundMuted}
+            animate={canCollapse}
+          />
+          {headerTitleAndStats}
+        </Pressable>
+      )}
+
+      {project.runningCount > 0 ? (
+        <Text
+          numberOfLines={1}
+          style={[styles.sectionRunningStat, { color: theme.colors.accent, fontFamily: mono }]}
+        >
+          {t("sidebarView.headerRunningCount", { count: project.runningCount })}
+        </Text>
+      ) : null}
+
+      {onNewWorkspace ? (
+        <HeaderActionIconButton
+          icon="Plus"
+          label={t("sidebarView.newWorkspaceInProject", { name: displayTitle })}
+          isCompactOrTouch={isCompactOrTouch}
+          theme={theme}
+          onPress={onNewWorkspace}
+        />
+      ) : null}
+
+      <HeaderActionIconButton
+        icon="Ellipsis"
+        label={t("sidebarView.projectActions", { name: displayTitle })}
+        isCompactOrTouch={isCompactOrTouch}
+        theme={theme}
+        onPress={onOpenMenu}
+      />
+    </View>
   );
 });
 
@@ -3292,14 +6060,73 @@ const styles = StyleSheet.create({
     position: "absolute",
     top: "100%",
     marginTop: 4,
-    minWidth: 196,
-    maxWidth: 268,
+    minWidth: 212,
+    maxWidth: 288,
     padding: 4,
     borderRadius: 8,
     borderWidth: 1,
     gap: 2,
     zIndex: 80,
     elevation: 8,
+  },
+  compactAxisBlock: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    gap: 4,
+  },
+  compactAxisLabel: {
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  compactSegmentedTrack: {
+    flexDirection: "row",
+    alignItems: "center",
+    padding: 2,
+    borderRadius: 6,
+    borderWidth: 1,
+    gap: 2,
+  },
+  compactSegmentedBtn: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 6,
+    borderRadius: 4,
+  },
+  compactSegmentedText: {
+    fontSize: 11,
+  },
+  placementRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  placementLabel: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 11,
+    fontWeight: "400",
+  },
+  placementTrack: {
+    flexDirection: "row",
+    alignItems: "center",
+    padding: 2,
+    borderRadius: 6,
+    borderWidth: 1,
+    gap: 2,
+    flexShrink: 0,
+  },
+  placementPill: {
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 6,
+    borderRadius: 4,
+  },
+  placementPillText: {
+    fontSize: 10,
   },
   toolbarDropdownLeft: {
     left: 8,
@@ -3434,12 +6261,54 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6,
     paddingVertical: 4,
   },
+  sectionChevronBtn: {
+    borderRadius: 4,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
   sectionHeaderMainBtn: {
     flex: 1,
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
     minWidth: 0,
+  },
+  sectionNewWorkspaceBtn: {
+    borderRadius: 6,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  sectionDropSlot: {
+    position: "relative",
+  },
+  sectionDropLineTop: {
+    position: "absolute",
+    top: 0,
+    left: 6,
+    right: 6,
+    height: 2,
+    borderRadius: 1,
+    zIndex: 40,
+  },
+  sectionDropLineBottom: {
+    position: "absolute",
+    bottom: 0,
+    left: 6,
+    right: 6,
+    height: 2,
+    borderRadius: 1,
+    zIndex: 40,
+  },
+  sectionMenuContent: {
+    paddingHorizontal: 12,
+    paddingVertical: 12,
+    gap: 2,
+  },
+  sectionMenuDivider: {
+    height: 1,
+    marginVertical: 6,
   },
   sectionHeaderTitle: {
     fontSize: 12,
@@ -3450,6 +6319,11 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: "400",
     fontVariant: ["tabular-nums"],
+  },
+  sectionUrgencyDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
   },
   sectionRunningStat: {
     fontSize: 11,
@@ -3469,6 +6343,31 @@ const styles = StyleSheet.create({
   },
   sectionRowsStack: {
     paddingHorizontal: 2,
+  },
+  subgroupBlock: {
+    marginTop: 2,
+  },
+  subgroupHeaderIndent: {
+    paddingLeft: 14,
+  },
+  nestedProjectRowsIndent: {
+    paddingLeft: 8,
+  },
+  headerActionBtn: {
+    borderRadius: 6,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  projectHostTag: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    flexShrink: 1,
+  },
+  projectHostTagText: {
+    fontSize: 10,
+    flexShrink: 1,
   },
   emptyDropPlaceholder: {
     paddingVertical: 8,
@@ -3500,17 +6399,17 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     paddingTop: 4,
   },
-  locateBtnContainer: {
-    position: "absolute",
-    right: 12,
-    bottom: 12,
-    zIndex: 30,
-  },
-  locateBtn: {
-    borderWidth: 1,
+  showMoreRow: {
+    flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    elevation: 4,
+    gap: 4,
+    marginHorizontal: 6,
+    marginTop: 2,
+    borderRadius: 6,
+  },
+  showMoreText: {
+    fontSize: 11,
   },
   disabledDim: {
     opacity: 0.5,

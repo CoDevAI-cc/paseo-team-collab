@@ -226,6 +226,61 @@ export function selectSafeCleanMergedKeys(
   return keys;
 }
 
+const IDLE_ARCHIVE_DEFAULT_DAYS = 7;
+const DAY_MS = 86_400_000;
+
+/**
+ * Selects workspaces idle longer than `days` (default 7), excluding protected items:
+ * running, needs_input, pinned, currently active, open/draft PRs, or forbidden candidates.
+ */
+export function selectIdleOverDaysKeys(
+  items: readonly SidebarWorkspaceItem[],
+  actingMemberId: string | null,
+  options?: {
+    days?: number;
+    nowMs?: number;
+    activeWorkspaceKey?: string | null;
+  },
+): string[] {
+  const days = options?.days ?? IDLE_ARCHIVE_DEFAULT_DAYS;
+  const nowMs = options?.nowMs ?? Date.now();
+  if (!Number.isFinite(days) || !Number.isFinite(nowMs)) {
+    return [];
+  }
+  const cutoff = nowMs - Math.max(1, days) * DAY_MS;
+  const activeKey = options?.activeWorkspaceKey ?? null;
+
+  const keys: string[] = [];
+  for (const item of items) {
+    if (item.pinned || (activeKey && item.key === activeKey)) {
+      continue;
+    }
+    if (
+      item.agentStatus === "needs_input" ||
+      (item.triage?.permissionCount ?? 0) > 0 ||
+      (item.triage?.questionCount ?? 0) > 0 ||
+      resolveWorkspaceRunningState(item).isRunning
+    ) {
+      continue;
+    }
+    const prState = item.changeRequest?.state;
+    if (prState === "open" || prState === "draft") {
+      continue;
+    }
+    if (!Number.isFinite(item.lastActivityAtMs) || item.lastActivityAtMs <= 0) {
+      continue;
+    }
+    if (item.lastActivityAtMs >= cutoff) {
+      continue;
+    }
+    if (classifyBatchArchiveCandidate(item, actingMemberId).tier === "forbidden") {
+      continue;
+    }
+    keys.push(item.key);
+  }
+  return keys;
+}
+
 export function summarizeBatchArchiveSelection(
   items: readonly SidebarWorkspaceItem[],
   selectedKeys: ReadonlySet<string> | readonly string[],

@@ -16,15 +16,94 @@ import {
   type WorkspaceSoundOverride,
 } from "./sound-alerts.js";
 
+import {
+  appearanceSettings,
+  AppearanceDocumentSchema,
+  AppearanceSchema,
+  EMPTY_APPEARANCE,
+  GROUP_COLOR_VALUES,
+  isEmptyAppearance,
+  NO_APPEARANCE,
+  resolveGroupColorHex,
+  type Appearance,
+  type AppearanceDocument,
+} from "./appearance.js";
+import {
+  createGroupInDoc,
+  deleteGroupInDoc,
+  EMPTY_GROUPS,
+  GROUP_COLORS,
+  GroupColorSchema,
+  groupIcon,
+  GroupIconSchema,
+  groupOfProject,
+  GroupSchema,
+  groupsSettings,
+  GroupsDocumentSchema,
+  moveGroupInDoc,
+  moveGroupStepInDoc,
+  moveProjectInDoc,
+  parentOf,
+  reorderGroupInDoc,
+  reorderProjectInDoc,
+  sortByProjectOrder,
+  subgroupsOf,
+  topGroupOfProject,
+  topLevelGroups,
+  updateGroupInDoc,
+  type Group,
+  type GroupColor,
+  type GroupDraft,
+  type GroupIcon,
+  type GroupsDocument,
+} from "./groups.js";
+
 export {
+  appearanceSettings,
+  AppearanceDocumentSchema,
+  AppearanceSchema,
+  createGroupInDoc,
   DEFAULT_DEVICE_SOUND_PREFERENCES,
   DEFAULT_HOST_SOUND_ALERT_SETTINGS,
+  deleteGroupInDoc,
   DeviceSoundPreferencesSchema,
+  EMPTY_APPEARANCE,
+  EMPTY_GROUPS,
+  GROUP_COLORS,
+  GROUP_COLOR_VALUES,
+  GroupColorSchema,
+  groupIcon,
+  GroupIconSchema,
+  groupOfProject,
+  GroupSchema,
+  groupsSettings,
+  GroupsDocumentSchema,
   HostSoundAlertSettingsSchema,
+  isEmptyAppearance,
+  moveGroupInDoc,
+  moveGroupStepInDoc,
+  moveProjectInDoc,
+  NO_APPEARANCE,
+  parentOf,
   parseWorkspaceSoundOverrideMetadata,
+  reorderGroupInDoc,
+  reorderProjectInDoc,
+  resolveGroupColorHex,
   serializeWorkspaceSoundOverrideMetadata,
+  sortByProjectOrder,
+  subgroupsOf,
   TEAM_COLLAB_SOUND_META_KEY,
+  topGroupOfProject,
+  topLevelGroups,
+  updateGroupInDoc,
+  type Appearance,
+  type AppearanceDocument,
   type DeviceSoundPreferences,
+  type Group,
+  type GroupColor,
+  type GroupDraft,
+  type GroupIcon,
+  type GroupsDocument,
   type HostSoundAlertSettings,
   type WorkspaceSoundOverride,
 };
@@ -395,14 +474,93 @@ export function parseWorkspaceMigratedToMetadata(raw: unknown): MigratedToMetada
   return parsed.success ? parsed.data : null;
 }
 
-export const SidebarGroupBySchema = z.enum(["owner", "host", "project", "pr", "status", "none"]);
+export const SidebarGroupBySchema = z.enum([
+  "owner",
+  "host",
+  "project",
+  "pr",
+  "status",
+  "label",
+  "none",
+]);
 export const SidebarSortBySchema = z.enum(["recent", "name", "newest"]);
 export const SidebarTitleLinesSchema = z.union([z.literal(1), z.literal(2), z.literal(3)]);
 export const SidebarDensityModeSchema = z.enum(["compact", "standard", "custom"]);
 export type SidebarDensityMode = z.infer<typeof SidebarDensityModeSchema>;
 
+export const SidebarOpenTopWorkspaceOnSchema = z.enum(["off", "single"]);
+export type SidebarOpenTopWorkspaceOn = z.infer<typeof SidebarOpenTopWorkspaceOnSchema>;
+
 export const SidebarLabelLimitSchema = z.enum(["1", "2", "3", "all"]);
 export type SidebarLabelLimit = z.infer<typeof SidebarLabelLimitSchema>;
+
+export const SidebarTextSizeSchema = z.enum(["compact", "standard", "large"]);
+export type SidebarTextSize = z.infer<typeof SidebarTextSizeSchema>;
+
+export const SidebarRowHeightSchema = z.enum(["compact", "standard", "comfortable"]);
+export type SidebarRowHeight = z.infer<typeof SidebarRowHeightSchema>;
+
+export const SidebarIndentationSchema = z.enum(["compact", "standard", "wide"]);
+export type SidebarIndentation = z.infer<typeof SidebarIndentationSchema>;
+
+export const SidebarFieldPlacementSchema = z.enum(["line2", "line3", "hidden"]);
+export type SidebarFieldPlacement = z.infer<typeof SidebarFieldPlacementSchema>;
+
+export const SidebarFieldPlacementsSchema = z.object({
+  projectBranch: SidebarFieldPlacementSchema.catch("line2").default("line2"),
+  host: SidebarFieldPlacementSchema.catch("line2").default("line2"),
+  owner: SidebarFieldPlacementSchema.catch("line3").default("line3"),
+  urgency: SidebarFieldPlacementSchema.catch("line3").default("line3"),
+  guardSetup: SidebarFieldPlacementSchema.catch("line3").default("line3"),
+  labels: SidebarFieldPlacementSchema.catch("line3").default("line3"),
+  prLinks: SidebarFieldPlacementSchema.catch("line3").default("line3"),
+  linkedIssues: SidebarFieldPlacementSchema.catch("line3").default("line3"),
+  ports: SidebarFieldPlacementSchema.catch("line3").default("line3"),
+  modelAndMode: SidebarFieldPlacementSchema.catch("hidden").default("hidden"),
+  diffStat: SidebarFieldPlacementSchema.catch("hidden").default("hidden"),
+  backgroundWork: SidebarFieldPlacementSchema.catch("hidden").default("hidden"),
+  note: SidebarFieldPlacementSchema.catch("hidden").default("hidden"),
+  resultSummary: SidebarFieldPlacementSchema.catch("hidden").default("hidden"),
+});
+export type SidebarFieldPlacements = z.infer<typeof SidebarFieldPlacementsSchema>;
+export type SidebarFieldPlacementKey = keyof SidebarFieldPlacements;
+
+export const DEFAULT_SIDEBAR_FIELD_PLACEMENTS: Readonly<SidebarFieldPlacements> = Object.freeze({
+  projectBranch: "line2",
+  host: "line2",
+  owner: "line3",
+  urgency: "line3",
+  guardSetup: "line3",
+  labels: "line3",
+  prLinks: "line3",
+  linkedIssues: "line3",
+  ports: "line3",
+  modelAndMode: "hidden",
+  diffStat: "hidden",
+  backgroundWork: "hidden",
+  note: "hidden",
+  resultSummary: "hidden",
+});
+
+/** Most rows a grouped section shows before the rest wait behind "Show more"; 0 disables the cap. */
+export const SIDEBAR_SECTION_ROW_LIMIT_MIN = 0;
+export const SIDEBAR_SECTION_ROW_LIMIT_MAX = 99;
+export const SIDEBAR_SECTION_ROW_LIMIT_DEFAULT = 6;
+export const SidebarSectionRowLimitSchema = z
+  .number()
+  .int()
+  .min(SIDEBAR_SECTION_ROW_LIMIT_MIN)
+  .max(SIDEBAR_SECTION_ROW_LIMIT_MAX);
+
+/** Hide inactive workspaces older than N days behind "Show more"; 0 disables the age limit. */
+export const SIDEBAR_SECTION_AGE_LIMIT_DAYS_MIN = 0;
+export const SIDEBAR_SECTION_AGE_LIMIT_DAYS_MAX = 365;
+export const SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT = 0;
+export const SidebarSectionAgeLimitDaysSchema = z
+  .number()
+  .int()
+  .min(SIDEBAR_SECTION_AGE_LIMIT_DAYS_MIN)
+  .max(SIDEBAR_SECTION_AGE_LIMIT_DAYS_MAX);
 
 export const SidebarCustomFieldsSchema = z.object({
   showProjectBranch: z.boolean().catch(true).default(true),
@@ -435,6 +593,14 @@ export const DEFAULT_SIDEBAR_CUSTOM_FIELDS: Readonly<SidebarCustomFields> = Obje
   showResultSummary: false,
 });
 
+const OrderRecordSchema = z
+  .record(
+    z.string(),
+    z.array(z.string()).catch(() => []),
+  )
+  .catch(() => ({}))
+  .default(() => ({}));
+
 export const SidebarDevicePreferencesSchema = z.object({
   // undefined = pre-upgrade persisted document without defaultMemberId yet; null = explicitly cleared
   defaultMemberId: z.string().nullable().catch(null).optional(),
@@ -445,18 +611,39 @@ export const SidebarDevicePreferencesSchema = z.object({
     .array(z.string())
     .catch(() => [])
     .default(() => []),
+  pinnedOrder: z
+    .array(z.string())
+    .catch(() => [])
+    .default(() => []),
+  manualOrder: z.boolean().catch(false).default(false),
+  workspaceOrder: OrderRecordSchema,
+  sectionOrder: OrderRecordSchema,
   collapsedGroups: z
     .array(z.string())
     .catch(() => [])
     .default(() => []),
   stickyHeaders: z.boolean().catch(true).default(true),
+  collapsedByDefault: z.boolean().catch(false).default(false),
+  openTopWorkspaceOn: SidebarOpenTopWorkspaceOnSchema.catch("off").default("off"),
   useBracketHistoryShortcuts: z.boolean().catch(false).default(false),
   densityMode: SidebarDensityModeSchema.catch("standard").default("standard"),
   densityModeUserSet: z.boolean().catch(false).default(false),
+  textSize: SidebarTextSizeSchema.catch("standard").default("standard"),
+  rowHeight: SidebarRowHeightSchema.catch("standard").default("standard"),
+  indentation: SidebarIndentationSchema.catch("standard").default("standard"),
   customFields: SidebarCustomFieldsSchema.catch(() => ({
     ...DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   })).default(() => ({ ...DEFAULT_SIDEBAR_CUSTOM_FIELDS })),
+  fieldPlacements: SidebarFieldPlacementsSchema.catch(() => ({
+    ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
+  })).default(() => ({ ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS })),
   labelLimit: SidebarLabelLimitSchema.catch("2").default("2"),
+  sectionRowLimit: SidebarSectionRowLimitSchema.catch(SIDEBAR_SECTION_ROW_LIMIT_DEFAULT).default(
+    SIDEBAR_SECTION_ROW_LIMIT_DEFAULT,
+  ),
+  sectionAgeLimitDays: SidebarSectionAgeLimitDaysSchema.catch(
+    SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT,
+  ).default(SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT),
   soundPrefs: DeviceSoundPreferencesSchema.catch(() =>
     cloneDefaultDeviceSoundPreferences(),
   ).default(() => cloneDefaultDeviceSoundPreferences()),
@@ -470,13 +657,25 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     sortBy: "recent",
     titleLines: 1,
     pinnedKeys: [],
+    pinnedOrder: [],
+    manualOrder: false,
+    workspaceOrder: {},
+    sectionOrder: {},
     collapsedGroups: [],
     stickyHeaders: true,
+    collapsedByDefault: false,
+    openTopWorkspaceOn: "off",
     useBracketHistoryShortcuts: false,
     densityMode: "standard",
     densityModeUserSet: false,
+    textSize: "standard",
+    rowHeight: "standard",
+    indentation: "standard",
     customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
+    fieldPlacements: { ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS },
     labelLimit: "2",
+    sectionRowLimit: SIDEBAR_SECTION_ROW_LIMIT_DEFAULT,
+    sectionAgeLimitDays: SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT,
     soundPrefs: cloneDefaultDeviceSoundPreferences(),
   },
 );

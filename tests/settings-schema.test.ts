@@ -5,9 +5,11 @@ import {
   DEFAULT_HOST_SOUND_ALERT_SETTINGS,
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
+  DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   SidebarCustomFieldsSchema,
   SidebarDevicePreferencesSchema,
+  SidebarFieldPlacementsSchema,
   sidebarDevicePreferencesSettings,
   teamCollabMemberUpsertRpc,
   teamCollabSettings,
@@ -46,6 +48,8 @@ describe("persisted settings schemas & evolution guards", () => {
       collapsedGroups: ["owner:alice"],
       useBracketHistoryShortcuts: true,
       densityModeUserSet: true,
+      openTopWorkspaceOn: "future-click-mode",
+      collapsedByDefault: "not-a-bool",
     });
 
     expect(parsed).toEqual({
@@ -55,14 +59,45 @@ describe("persisted settings schemas & evolution guards", () => {
       titleLines: 1,
       densityMode: "standard",
       labelLimit: "2",
+      sectionRowLimit: 6,
+      sectionAgeLimitDays: 0,
       stickyHeaders: false,
+      collapsedByDefault: false,
+      openTopWorkspaceOn: "off",
       pinnedKeys: ["host-a:ws-1"],
+      pinnedOrder: [],
+      manualOrder: false,
+      workspaceOrder: {},
+      sectionOrder: {},
       collapsedGroups: ["owner:alice"],
       useBracketHistoryShortcuts: true,
       densityModeUserSet: true,
       customFields: DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+      textSize: "standard",
+      rowHeight: "standard",
+      indentation: "standard",
+      fieldPlacements: DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
       soundPrefs: DEFAULT_DEVICE_SOUND_PREFERENCES,
     });
+
+    const parsedTier1 = SidebarDevicePreferencesSchema.parse({
+      openTopWorkspaceOn: "single",
+      collapsedByDefault: true,
+    });
+    expect(parsedTier1.openTopWorkspaceOn).toBe("single");
+    expect(parsedTier1.collapsedByDefault).toBe(true);
+
+    const parsedLabelGroup = SidebarDevicePreferencesSchema.parse({
+      groupBy: "label",
+      sectionAgeLimitDays: 30,
+    });
+    expect(parsedLabelGroup.groupBy).toBe("label");
+    expect(parsedLabelGroup.sectionAgeLimitDays).toBe(30);
+
+    const parsedInvalidAge = SidebarDevicePreferencesSchema.parse({
+      sectionAgeLimitDays: 999,
+    });
+    expect(parsedInvalidAge.sectionAgeLimitDays).toBe(0);
   });
 
   it("falls back per-field on invalid scalar, array, and nested customFields values while preserving valid siblings", () => {
@@ -150,17 +185,29 @@ describe("persisted settings schemas & evolution guards", () => {
       sortBy: "recent",
       titleLines: 1,
       pinnedKeys: [],
+      pinnedOrder: [],
+      manualOrder: false,
+      workspaceOrder: {},
+      sectionOrder: {},
       collapsedGroups: [],
       stickyHeaders: true,
+      collapsedByDefault: false,
+      openTopWorkspaceOn: "off",
       useBracketHistoryShortcuts: false,
       densityMode: "standard",
       densityModeUserSet: false,
       labelLimit: "2",
+      sectionRowLimit: 6,
+      sectionAgeLimitDays: 0,
       customFields: {
         ...DEFAULT_SIDEBAR_CUSTOM_FIELDS,
         showProjectBranch: true,
         showNote: true,
       },
+      textSize: "standard",
+      rowHeight: "standard",
+      indentation: "standard",
+      fieldPlacements: DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
       soundPrefs: DEFAULT_DEVICE_SOUND_PREFERENCES,
     });
 
@@ -357,10 +404,73 @@ describe("persisted settings schemas & evolution guards", () => {
         groupBy: expect.any(Object),
         sortBy: expect.any(Object),
         titleLines: expect.any(Object),
+        pinnedOrder: expect.any(Object),
+        manualOrder: expect.any(Object),
+        workspaceOrder: expect.any(Object),
         densityMode: expect.any(Object),
         labelLimit: expect.any(Object),
         customFields: expect.any(Object),
+        textSize: expect.any(Object),
+        rowHeight: expect.any(Object),
+        indentation: expect.any(Object),
+        fieldPlacements: expect.any(Object),
       }),
+    });
+  });
+
+  it("falls back cleanly on invalid tier-2 ordering, density axes, and fieldPlacements", () => {
+    const parsed = SidebarDevicePreferencesSchema.parse({
+      pinnedOrder: [123, "m4:ws_1"],
+      manualOrder: "yes",
+      workspaceOrder: {
+        "project:alpha": ["m4:ws_1", "m4:ws_2"],
+        "project:bad": "not-an-array",
+      },
+      sectionOrder: {
+        status: ["status:idle", "status:running"],
+        host: "not-an-array",
+      },
+      textSize: "gigantic",
+      rowHeight: "ultra",
+      indentation: "narrow",
+      fieldPlacements: {
+        projectBranch: "invalid-line",
+        host: "line2",
+        note: "line3",
+      },
+    });
+
+    expect(parsed.pinnedOrder).toEqual([]);
+    expect(parsed.manualOrder).toBe(false);
+    expect(parsed.workspaceOrder).toEqual({
+      "project:alpha": ["m4:ws_1", "m4:ws_2"],
+      "project:bad": [],
+    });
+    expect(parsed.sectionOrder).toEqual({
+      status: ["status:idle", "status:running"],
+      host: [],
+    });
+    expect(SidebarDevicePreferencesSchema.parse({ sectionOrder: "bad" }).sectionOrder).toEqual({});
+    expect(SidebarDevicePreferencesSchema.parse({ workspaceOrder: "bad" }).workspaceOrder).toEqual(
+      {},
+    );
+    expect(parsed.textSize).toBe("standard");
+    expect(parsed.rowHeight).toBe("standard");
+    expect(parsed.indentation).toBe("standard");
+    expect(parsed.fieldPlacements).toEqual({
+      ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
+      host: "line2",
+      note: "line3",
+    });
+
+    expect(
+      SidebarFieldPlacementsSchema.parse({
+        owner: "hidden",
+        ports: "future",
+      }),
+    ).toEqual({
+      ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
+      owner: "hidden",
     });
   });
 });

@@ -29,6 +29,7 @@ import {
 import {
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
   DEFAULT_HOST_SOUND_ALERT_SETTINGS,
+  DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   formatTeamWorkspaceLabel,
   MEMBER_ID_PATTERN,
@@ -54,7 +55,10 @@ import {
   type RosterMemberStatus,
   type SidebarCustomFields,
   type SidebarDensityMode,
+  type SidebarIndentation,
   type SidebarLabelLimit,
+  type SidebarRowHeight,
+  type SidebarTextSize,
   type TeamCollabPolicies,
   type TeamCollabSettings,
 } from "../shared/contracts.js";
@@ -63,6 +67,7 @@ import {
   isDarkSurface,
   resolveIdentityForeground,
 } from "../shared/identity-palette.js";
+import { CUSTOM_FIELD_TO_FIELD_PLACEMENT } from "../shared/faceted-filters.js";
 import { useTeamCollabHosts } from "./host-registry.js";
 import { messages } from "./messages.js";
 import { setHostNotificationFilterCache, setHostSoundAlertSettingsCache } from "./sound-engine.js";
@@ -994,6 +999,33 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     [t],
   );
 
+  const textSizeOptions: readonly SegmentedOption<SidebarTextSize>[] = useMemo(
+    () => [
+      { value: "compact", label: t("settings.sidebarDensityAxisCompact") },
+      { value: "standard", label: t("settings.sidebarDensityAxisStandard") },
+      { value: "large", label: t("settings.sidebarDensityAxisLarge") },
+    ],
+    [t],
+  );
+
+  const rowHeightOptions: readonly SegmentedOption<SidebarRowHeight>[] = useMemo(
+    () => [
+      { value: "compact", label: t("settings.sidebarDensityAxisCompact") },
+      { value: "standard", label: t("settings.sidebarDensityAxisStandard") },
+      { value: "comfortable", label: t("settings.sidebarDensityAxisComfortable") },
+    ],
+    [t],
+  );
+
+  const indentationOptions: readonly SegmentedOption<SidebarIndentation>[] = useMemo(
+    () => [
+      { value: "compact", label: t("settings.sidebarDensityAxisTight") },
+      { value: "standard", label: t("settings.sidebarDensityAxisStandard") },
+      { value: "wide", label: t("settings.sidebarDensityAxisWide") },
+    ],
+    [t],
+  );
+
   const labelLimitOptions: readonly SegmentedOption<SidebarLabelLimit>[] = useMemo(
     () => [
       { value: "1", label: "1" },
@@ -1921,16 +1953,67 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                   label={field.label}
                   value={sidebarPrefs.customFields[field.key]}
                   onValueChange={(val) =>
-                    updateSidebarPrefs((prev) => ({
-                      customFields: {
+                    updateSidebarPrefs((prev) => {
+                      const nextCustomFields = {
                         ...prev.customFields,
                         [field.key]: val,
-                      },
-                    }))
+                      };
+                      const mappedKey = CUSTOM_FIELD_TO_FIELD_PLACEMENT[field.key];
+                      if (!mappedKey) {
+                        return { customFields: nextCustomFields };
+                      }
+                      const defaultLine =
+                        DEFAULT_SIDEBAR_FIELD_PLACEMENTS[mappedKey] !== "hidden"
+                          ? DEFAULT_SIDEBAR_FIELD_PLACEMENTS[mappedKey]
+                          : "line3";
+                      return {
+                        customFields: nextCustomFields,
+                        fieldPlacements: {
+                          ...prev.fieldPlacements,
+                          [mappedKey]: val ? defaultLine : "hidden",
+                        },
+                      };
+                    })
                   }
                 />
               ))
             : null}
+          <SettingsRow
+            label={t("settings.sidebarTextSizeLabel")}
+            hint={t("settings.sidebarTextSizeHint")}
+          >
+            <SegmentedTabs<SidebarTextSize>
+              options={textSizeOptions}
+              value={sidebarPrefs.textSize}
+              onChange={(val) => updateSidebarPrefs({ textSize: val })}
+              theme={theme}
+              compactLayout={layout.compact}
+            />
+          </SettingsRow>
+          <SettingsRow
+            label={t("settings.sidebarRowHeightLabel")}
+            hint={t("settings.sidebarRowHeightHint")}
+          >
+            <SegmentedTabs<SidebarRowHeight>
+              options={rowHeightOptions}
+              value={sidebarPrefs.rowHeight}
+              onChange={(val) => updateSidebarPrefs({ rowHeight: val })}
+              theme={theme}
+              compactLayout={layout.compact}
+            />
+          </SettingsRow>
+          <SettingsRow
+            label={t("settings.sidebarIndentationLabel")}
+            hint={t("settings.sidebarIndentationHint")}
+          >
+            <SegmentedTabs<SidebarIndentation>
+              options={indentationOptions}
+              value={sidebarPrefs.indentation}
+              onChange={(val) => updateSidebarPrefs({ indentation: val })}
+              theme={theme}
+              compactLayout={layout.compact}
+            />
+          </SettingsRow>
           <SettingsRow
             label={t("settings.sidebarTitleLinesLabel")}
             hint={t("settings.sidebarTitleLinesHint")}
@@ -1943,6 +2026,12 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
               compactLayout={layout.compact}
             />
           </SettingsRow>
+          <SettingsSwitch
+            label={t("settings.sidebarManualOrderLabel")}
+            hint={t("settings.sidebarManualOrderHint")}
+            value={sidebarPrefs.manualOrder}
+            onValueChange={(val) => updateSidebarPrefs({ manualOrder: val })}
+          />
           <SettingsSwitch
             label={t("settings.sidebarStickyHeadersLabel")}
             hint={t("settings.sidebarStickyHeadersHint")}

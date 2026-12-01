@@ -168,16 +168,22 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     const checkedFiles = [
       "index.client.tsx",
       "client/audit-view.tsx",
+      "client/appearance.ts",
       "client/batch-archive-bar.tsx",
       "client/cross-host-handoff.ts",
       "client/federated-observability.ts",
       "client/flow-board-view.tsx",
+      "client/group-editor.tsx",
+      "client/group-menu.tsx",
+      "client/groups.ts",
       "client/handoff-card.tsx",
       "client/handoff-panel.tsx",
       "client/host-registry.ts",
       "client/in-place-actions.tsx",
+      "client/move-project.tsx",
       "client/owner-popover.tsx",
       "client/pr-links-screen.tsx",
+      "client/project-menu.tsx",
       "client/remote-workspaces.ts",
       "client/sidebar-filter-sheet.tsx",
       "client/sidebar-row.tsx",
@@ -246,6 +252,19 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
       "utf8",
     );
     const popoverSource = readFileSync(path.join(pluginRoot, "client/owner-popover.tsx"), "utf8");
+    const groupEditorSource = readFileSync(
+      path.join(pluginRoot, "client/group-editor.tsx"),
+      "utf8",
+    );
+    const groupMenuSource = readFileSync(path.join(pluginRoot, "client/group-menu.tsx"), "utf8");
+    const moveProjectSource = readFileSync(
+      path.join(pluginRoot, "client/move-project.tsx"),
+      "utf8",
+    );
+    const projectMenuSource = readFileSync(
+      path.join(pluginRoot, "client/project-menu.tsx"),
+      "utf8",
+    );
 
     expect(rowSource).toContain("onPointerEnter={handlePointerEnter}");
     expect(rowSource).toContain("onPointerLeave={handlePointerLeave}");
@@ -258,6 +277,10 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     expect(findMaxNestedPressableDepth(flowBoardSource)).toBeLessThanOrEqual(1);
     expect(findMaxNestedPressableDepth(soundSettingsSource)).toBeLessThanOrEqual(1);
     expect(findMaxNestedPressableDepth(popoverSource)).toBeLessThanOrEqual(1);
+    expect(findMaxNestedPressableDepth(groupEditorSource)).toBeLessThanOrEqual(1);
+    expect(findMaxNestedPressableDepth(groupMenuSource)).toBeLessThanOrEqual(1);
+    expect(findMaxNestedPressableDepth(moveProjectSource)).toBeLessThanOrEqual(1);
+    expect(findMaxNestedPressableDepth(projectMenuSource)).toBeLessThanOrEqual(1);
 
     // Ensure sidebar-view.tsx never reintroduces RNScrollView or flexWrap: "wrap"
     expect(viewSource).not.toContain("RNScrollView");
@@ -270,6 +293,12 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     expect(viewSource).not.toContain("ChevronsUpDown");
     expect(viewSource).toContain("hideOwnerInRow={hideOwnerInRow}");
     expect(viewSource).toContain("densityModeUserSet: true");
+    expect(viewSource).toContain("resolveSectionLabelPaletteColor");
+    expect(viewSource).toContain("resolveSectionTopWorkspace");
+    expect(viewSource).toContain("resolveCollapsedSectionSet");
+    expect(viewSource).toContain("collapsedByDefault");
+    expect(viewSource).toContain("openTopWorkspaceOn");
+    expect(viewSource).toContain("navigation.openProject");
 
     expect(rowSource).toContain("filterDisplayWorkspaceLabels");
     expect(rowSource).toContain("hasWorktreeLabel");

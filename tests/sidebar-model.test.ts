@@ -13,16 +13,23 @@ import {
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
 import {
+  applyStoredOrder,
   computeMemberTriageCounts,
   computeQuickFilterCounts,
   computeSecondaryAlertCount,
+  computeToggleAllSectionsStoredIds,
   groupSidebarItems,
   isWorkspaceRunning,
   makeWorkspaceKey,
   matchesQuickFilter,
   matchesSidebarSearch,
+  mergeVisibleOrder,
+  moveKey,
   parseWorkspaceKey,
   requiresTeammateRunningConfirmation,
+  resolveCollapsedSectionSet,
+  resolveSectionTopWorkspace,
+  resolveSectionUrgency,
   resolveInitialSidebarQuickFilter,
   resolveMemberTeams,
   resolveQuickFilterOnMemberHydration,
@@ -33,6 +40,11 @@ import {
   sortSidebarItems,
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
+import {
+  resolveIdentityForeground,
+  resolveSectionLabelPaletteColor,
+  type IdentityColorName,
+} from "../shared/identity-palette.js";
 
 function makeMemberOwner(
   id: string,
@@ -1204,5 +1216,310 @@ describe("sidebar contracts & pure domain model", () => {
       hasChangesRequested: false,
       hasPendingHandoff: true,
     });
+  });
+
+  it("groups items by normalized label with unlabelled bucket at the end", () => {
+    const bugWs = makeItem({
+      workspaceId: "ws_bug",
+      labels: ["Bug", "  bug  ", "Urgent"],
+    });
+    const featWs = makeItem({
+      workspaceId: "ws_feat",
+      labels: ["feature"],
+    });
+    const plainWs = makeItem({
+      workspaceId: "ws_plain",
+      labels: ["   "],
+    });
+
+    const sections = groupSidebarItems({
+      items: [plainWs, featWs, bugWs],
+      groupBy: "label",
+      sortBy: "recent",
+      actingMemberId: null,
+    });
+
+    expect(sections.map((s) => s.id)).toEqual([
+      "label:bug",
+      "label:feature",
+      "label:urgent",
+      "label:__unlabelled__",
+    ]);
+    expect(sections[0]?.items.map((i) => i.workspaceId)).toEqual(["ws_bug"]);
+    expect(sections[3]?.items.map((i) => i.workspaceId)).toEqual(["ws_plain"]);
+  });
+
+  it("resolves section urgency priority: needs_input > error > running > null", () => {
+    const idle = makeItem({ workspaceId: "idle", agentStatus: "idle" });
+    const running = makeItem({
+      workspaceId: "running",
+      agentStatus: "running",
+      runningAgentCount: 1,
+    });
+    const err = makeItem({ workspaceId: "err", agentStatus: "error" });
+    const input = makeItem({ workspaceId: "input", agentStatus: "needs_input" });
+
+    expect(resolveSectionUrgency([idle])).toBeNull();
+    expect(resolveSectionUrgency([idle, running])).toBe("running");
+    expect(resolveSectionUrgency([running, err])).toBe("error");
+    expect(resolveSectionUrgency([running, err, input])).toBe("needs_input");
+  });
+
+  it("inverts collapsed section set semantics when collapsedByDefault is enabled", () => {
+    const sectionIds = ["project:A", "project:B", "project:C"];
+
+    // Standard mode: stored IDs are collapsed
+    const normalSet = resolveCollapsedSectionSet(sectionIds, ["project:B"], false);
+    expect(Array.from(normalSet)).toEqual(["project:B"]);
+
+    // Inverted mode: stored IDs are manually expanded, unstored sections are collapsed
+    const invertedAllCollapsed = resolveCollapsedSectionSet(sectionIds, [], true);
+    expect(Array.from(invertedAllCollapsed).sort()).toEqual([
+      "project:A",
+      "project:B",
+      "project:C",
+    ]);
+
+    const invertedOneExpanded = resolveCollapsedSectionSet(sectionIds, ["project:B"], true);
+    expect(Array.from(invertedOneExpanded).sort()).toEqual(["project:A", "project:C"]);
+
+    // Collapse all / expand all in inverted mode
+    expect(
+      computeToggleAllSectionsStoredIds({
+        sectionIds,
+        storedGroupIds: ["project:B", "other:X"],
+        collapsedByDefault: true,
+        collapseAll: true,
+      }),
+    ).toEqual(["other:X"]);
+
+    expect(
+      computeToggleAllSectionsStoredIds({
+        sectionIds,
+        storedGroupIds: ["project:B"],
+        collapsedByDefault: true,
+        collapseAll: false,
+      }),
+    ).toEqual(["project:B", "project:A", "project:C"]);
+  });
+
+  it("resolves top workspace only for project sections and reuses label palette colors across hosts", () => {
+    const topWs = makeItem({
+      workspaceId: "ws_top",
+      projectName: "Paseo",
+      lastActivityAtMs: 1_700_000_050_000,
+    });
+    const otherWs = makeItem({
+      workspaceId: "ws_other",
+      projectName: "Paseo",
+      lastActivityAtMs: 1_700_000_010_000,
+    });
+    const projectSections = groupSidebarItems({
+      items: [topWs, otherWs],
+      groupBy: "project",
+      sortBy: "recent",
+      actingMemberId: null,
+    });
+    expect(resolveSectionTopWorkspace(projectSections[0]!)?.workspaceId).toBe("ws_top");
+
+    const ownerSections = groupSidebarItems({
+      items: [topWs],
+      groupBy: "owner",
+      sortBy: "recent",
+      actingMemberId: null,
+    });
+    expect(resolveSectionTopWorkspace(ownerSections[0]!)).toBeNull();
+
+    const labelColorsByHost = new Map<string, Map<string, IdentityColorName>>([
+      ["srv_a", new Map<string, IdentityColorName>([["priority:p1", "red"]])],
+      [
+        "srv_b",
+        new Map<string, IdentityColorName>([
+          ["priority:p1", "sky"],
+          ["qa", "amber"],
+        ]),
+      ],
+    ]);
+
+    // Prefers item host palette before falling back to other hosts
+    const hitA = resolveSectionLabelPaletteColor({
+      labelName: "Priority:P1",
+      hostIds: ["srv_a"],
+      labelColorsByHost,
+      isDark: true,
+    });
+    expect(hitA?.color).toBe("red");
+    expect(hitA?.foreground).toBe(resolveIdentityForeground("red", true));
+
+    const hitFallback = resolveSectionLabelPaletteColor({
+      labelName: "qa",
+      hostIds: ["srv_a"],
+      labelColorsByHost,
+      isDark: false,
+    });
+    expect(hitFallback?.color).toBe("amber");
+    expect(hitFallback?.foreground).toBe(resolveIdentityForeground("amber", false));
+
+    expect(
+      resolveSectionLabelPaletteColor({
+        labelName: "unconfigured-tag",
+        hostIds: ["srv_a"],
+        labelColorsByHost,
+        isDark: true,
+      }),
+    ).toBeNull();
+  });
+
+  it("extracts dedicated Pinned section across all groupBy modes ordered by pinnedOrder", () => {
+    const a = makeItem({
+      workspaceId: "ws_a",
+      pinned: true,
+      projectName: "Alpha",
+      owner: makeMemberOwner("alice", "Alice"),
+      lastActivityAtMs: 1_700_000_010_000,
+    });
+    const b = makeItem({
+      workspaceId: "ws_b",
+      pinned: true,
+      projectName: "Beta",
+      owner: makeMemberOwner("bob", "Bob"),
+      lastActivityAtMs: 1_700_000_020_000,
+    });
+    const c = makeItem({
+      workspaceId: "ws_c",
+      pinned: false,
+      projectName: "Gamma",
+      owner: makeMemberOwner("alice", "Alice"),
+      lastActivityAtMs: 1_700_000_030_000,
+    });
+
+    const modes = ["owner", "project", "host", "pr", "status", "label", "none"] as const;
+    for (const groupBy of modes) {
+      const sections = groupSidebarItems({
+        items: [a, b, c],
+        groupBy,
+        sortBy: "recent",
+        actingMemberId: null,
+        pinnedOrder: [makeWorkspaceKey("srv_local", "ws_a"), makeWorkspaceKey("srv_local", "ws_b")],
+      });
+      expect(sections[0]?.id).toBe("pinned");
+      expect(sections[0]?.kind).toBe("pinned");
+      expect(sections[0]?.items.map((i) => i.workspaceId)).toEqual(["ws_a", "ws_b"]);
+      const unpinnedIds = sections.slice(1).flatMap((s) => s.items.map((i) => i.workspaceId));
+      expect(unpinnedIds).toEqual(["ws_c"]);
+    }
+  });
+
+  it("supports applyStoredOrder, moveKey, and mergeVisibleOrder preserving filtered-out slots", () => {
+    expect(applyStoredOrder(["a", "b", "c", "d"], ["c", "a", "z"])).toEqual(["c", "a", "b", "d"]);
+    expect(moveKey(["a", "b", "c"], "c", "a", "before")).toEqual(["c", "a", "b"]);
+    expect(moveKey(["a", "b", "c"], "a", "b", "after")).toEqual(["b", "a", "c"]);
+
+    // Hidden item "b" and "d" keep their relative slots around visible ["a", "c", "e"] reordered to ["e", "a", "c"]
+    const merged = mergeVisibleOrder(["a", "b", "c", "d", "e"], ["e", "a", "c"]);
+    expect(merged).toEqual(["e", "b", "a", "d", "c"]);
+  });
+
+  it("applies workspaceOrder per section only when manualOrder is enabled", () => {
+    const a = makeItem({
+      workspaceId: "ws_a",
+      projectId: "proj_1",
+      projectName: "Repo",
+      lastActivityAtMs: 1_700_000_010_000,
+    });
+    const b = makeItem({
+      workspaceId: "ws_b",
+      projectId: "proj_1",
+      projectName: "Repo",
+      lastActivityAtMs: 1_700_000_030_000,
+    });
+    const c = makeItem({
+      workspaceId: "ws_c",
+      projectId: "proj_1",
+      projectName: "Repo",
+      lastActivityAtMs: 1_700_000_020_000,
+    });
+
+    const autoSections = groupSidebarItems({
+      items: [a, b, c],
+      groupBy: "project",
+      sortBy: "recent",
+      actingMemberId: null,
+      manualOrder: false,
+      workspaceOrder: {
+        "project:Repo": [
+          makeWorkspaceKey("srv_local", "ws_a"),
+          makeWorkspaceKey("srv_local", "ws_c"),
+        ],
+      },
+    });
+    expect(autoSections[0]?.items.map((i) => i.workspaceId)).toEqual(["ws_b", "ws_c", "ws_a"]);
+
+    const manualSections = groupSidebarItems({
+      items: [a, b, c],
+      groupBy: "project",
+      sortBy: "recent",
+      actingMemberId: null,
+      manualOrder: true,
+      workspaceOrder: {
+        "project:Repo": [
+          makeWorkspaceKey("srv_local", "ws_a"),
+          makeWorkspaceKey("srv_local", "ws_c"),
+        ],
+      },
+    });
+    expect(manualSections[0]?.items.map((i) => i.workspaceId)).toEqual(["ws_a", "ws_c", "ws_b"]);
+  });
+
+  it("applies sectionOrder per groupBy while keeping pinned section first and appending new sections", () => {
+    const runningItem = makeItem({
+      workspaceId: "ws_run",
+      agentStatus: "running",
+      pinned: false,
+    });
+    const idleItem = makeItem({
+      workspaceId: "ws_idle",
+      agentStatus: "idle",
+      pinned: false,
+    });
+    const errorItem = makeItem({
+      workspaceId: "ws_err",
+      agentStatus: "error",
+      pinned: false,
+    });
+    const pinnedItem = makeItem({
+      workspaceId: "ws_pin",
+      agentStatus: "idle",
+      pinned: true,
+    });
+
+    const defaultSections = groupSidebarItems({
+      items: [runningItem, idleItem, errorItem, pinnedItem],
+      groupBy: "status",
+      sortBy: "recent",
+      actingMemberId: null,
+    });
+    expect(defaultSections.map((s) => s.id)).toEqual([
+      "pinned",
+      "status:running",
+      "status:error",
+      "status:idle",
+    ]);
+
+    const reorderedSections = groupSidebarItems({
+      items: [runningItem, idleItem, errorItem, pinnedItem],
+      groupBy: "status",
+      sortBy: "recent",
+      actingMemberId: null,
+      sectionOrder: {
+        status: ["status:idle", "status:running"],
+      },
+    });
+    expect(reorderedSections.map((s) => s.id)).toEqual([
+      "pinned",
+      "status:idle",
+      "status:running",
+      "status:error",
+    ]);
   });
 });
