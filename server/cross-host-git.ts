@@ -40,6 +40,41 @@ function safeRealpath(targetPath: string): string {
   }
 }
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSafeGitRemoteUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.startsWith("-")) return false;
+  return !hasControlChar(trimmed);
+}
+
+function isSafeGitBranchName(value: string): boolean {
+  if (!value || value !== value.trim() || value.startsWith("-") || value === "@") return false;
+  if (
+    value.startsWith("/") ||
+    value.endsWith("/") ||
+    value.endsWith(".") ||
+    value.endsWith(".lock") ||
+    value.includes("//") ||
+    value.includes("..") ||
+    value.includes("@{") ||
+    value.includes("/.") ||
+    value.includes(".lock/")
+  ) {
+    return false;
+  }
+  if (hasControlChar(value)) return false;
+  return !/[\s~^:?*[\\]/.test(value);
+}
+
 async function runGit(
   cwd: string,
   args: readonly string[],
@@ -1048,7 +1083,8 @@ export async function collectTargetRepoRefs(
 export async function planTargetBranchLanding(
   input: PlanTargetBranchLandingInput,
 ): Promise<CrossHostBranchPlan> {
-  const requestedBranch = input.requestedBranch.trim() || "handoff";
+  const trimmedRequested = input.requestedBranch.trim();
+  const requestedBranch = isSafeGitBranchName(trimmedRequested) ? trimmedRequested : "handoff";
   if (!input.targetProjectRoot) {
     return {
       resolution: "create",
@@ -1809,9 +1845,9 @@ export async function cloneAndPrepareTargetRepo(
 
   const remoteCandidates = Array.from(
     new Set(
-      [...(input.remoteUrls ?? []), ...(meta?.sanitizedRemoteUrls ?? [])].filter((u) =>
-        Boolean(u && u.trim()),
-      ),
+      [...(input.remoteUrls ?? []), ...(meta?.sanitizedRemoteUrls ?? [])]
+        .map((u) => (typeof u === "string" ? u.trim() : ""))
+        .filter((u) => isSafeGitRemoteUrl(u)),
     ),
   );
 
@@ -1822,7 +1858,7 @@ export async function cloneAndPrepareTargetRepo(
   try {
     for (const remoteUrl of remoteCandidates) {
       try {
-        await execFileAsync("git", ["clone", remoteUrl, targetDir], {
+        await execFileAsync("git", ["clone", "--", remoteUrl, targetDir], {
           timeout: 60_000,
           maxBuffer: GIT_MAX_BUFFER_BYTES,
           encoding: "utf8",
@@ -1838,7 +1874,7 @@ export async function cloneAndPrepareTargetRepo(
 
     if (!cloned && bundleFilePath) {
       try {
-        await execFileAsync("git", ["clone", bundleFilePath, targetDir], {
+        await execFileAsync("git", ["clone", "--", bundleFilePath, targetDir], {
           timeout: 60_000,
           maxBuffer: GIT_MAX_BUFFER_BYTES,
           encoding: "utf8",
@@ -1905,6 +1941,14 @@ export type ImportBundleRefsResult =
 export async function importBundleRefsToRepo(
   input: ImportBundleRefsInput,
 ): Promise<ImportBundleRefsResult> {
+  if (!isSafeGitBranchName(input.resolvedBranch)) {
+    return {
+      ok: false,
+      errorCode: "transfer_failed",
+      message: `Refusing invalid target branch name '${input.resolvedBranch}'.`,
+    };
+  }
+
   const repoRoot = safeRealpath(input.repoRoot);
   let extractDir = input.extractDir ? path.resolve(input.extractDir) : null;
 
@@ -1925,7 +1969,20 @@ export async function importBundleRefsToRepo(
       .map((l) => l.trim())
       .find(Boolean);
     const sourceRefInBundle = bundleRefLine ? bundleRefLine.split(/\s+/)[1] || "HEAD" : "HEAD";
-    await runGit(repoRoot, ["fetch", "--no-tags", bundlePath, `${sourceRefInBundle}:${tempRef}`]);
+    if (sourceRefInBundle.startsWith("-") || hasControlChar(sourceRefInBundle)) {
+      return {
+        ok: false,
+        errorCode: "transfer_failed",
+        message: `Refusing invalid bundle ref '${sourceRefInBundle}'.`,
+      };
+    }
+    await runGit(repoRoot, [
+      "fetch",
+      "--no-tags",
+      "--",
+      bundlePath,
+      `${sourceRefInBundle}:${tempRef}`,
+    ]);
   }
 
   try {
@@ -1945,7 +2002,7 @@ export async function importBundleRefsToRepo(
     const isCheckedOut = checkedOutMap.has(input.resolvedBranch);
 
     if (!existingBranchSha) {
-      await runGit(repoRoot, ["branch", input.resolvedBranch, input.sourceHeadSha]);
+      await runGit(repoRoot, ["branch", "--", input.resolvedBranch, input.sourceHeadSha]);
       return {
         ok: true,
         createdBranch: input.resolvedBranch,
@@ -1963,7 +2020,7 @@ export async function importBundleRefsToRepo(
           message: `Refusing to overwrite diverged target branch '${input.resolvedBranch}'.`,
         };
       }
-      await runGit(repoRoot, ["branch", "-f", input.resolvedBranch, input.sourceHeadSha]);
+      await runGit(repoRoot, ["branch", "-f", "--", input.resolvedBranch, input.sourceHeadSha]);
     }
 
     return {
@@ -2304,12 +2361,16 @@ export async function rollbackGitLanding(input: RollbackGitLandingInput): Promis
 
   if (input.repoRoot) {
     const restoreBranch = input.rollbackBranchName?.trim() || input.createdBranch?.trim() || null;
-    if (input.previousBranchSha && restoreBranch) {
-      await runGit(input.repoRoot, ["branch", "-f", restoreBranch, input.previousBranchSha]).catch(
-        () => {},
-      );
-    } else if (input.createdBranch) {
-      await runGit(input.repoRoot, ["branch", "-D", input.createdBranch]).catch(() => {});
+    if (input.previousBranchSha && restoreBranch && isSafeGitBranchName(restoreBranch)) {
+      await runGit(input.repoRoot, [
+        "branch",
+        "-f",
+        "--",
+        restoreBranch,
+        input.previousBranchSha,
+      ]).catch(() => {});
+    } else if (input.createdBranch && isSafeGitBranchName(input.createdBranch)) {
+      await runGit(input.repoRoot, ["branch", "-D", "--", input.createdBranch]).catch(() => {});
     }
   }
 
