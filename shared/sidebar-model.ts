@@ -194,6 +194,7 @@ export interface GroupSidebarItemsParams {
   manualOrder?: boolean;
   pinnedOrder?: readonly string[];
   workspaceOrder?: Readonly<Record<string, readonly string[]>>;
+  sectionOrder?: Readonly<Record<string, readonly string[]>>;
   membersByHost?: ReadonlyMap<string, readonly TeamMemberProfile[]>;
   memberTodayByHost?: ReadonlyMap<string, ReadonlyMap<string, MemberTodayBrief>>;
   memberBudgetByHost?: ReadonlyMap<string, ReadonlyMap<string, BudgetStatusEntry>>;
@@ -1072,6 +1073,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     manualOrder = false,
     pinnedOrder,
     workspaceOrder,
+    sectionOrder,
     membersByHost,
     memberTodayByHost,
     memberBudgetByHost,
@@ -1080,8 +1082,13 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
   const { pinnedSection, unpinnedItems: items } = buildPinnedSection(allItems, sortBy, pinnedOrder);
 
   const finalizeSections = (grouped: SidebarGroupSection[]): SidebarGroupSection[] => {
+    const storedSectionOrder = groupBy !== "none" ? sectionOrder?.[groupBy] : undefined;
+    const sectionOrdered =
+      storedSectionOrder && storedSectionOrder.length > 0 && grouped.length > 1
+        ? applyStoredOrder(grouped, storedSectionOrder, (sec) => sec.id)
+        : grouped;
     const orderedGroups = manualOrder
-      ? grouped.map((sec) => {
+      ? sectionOrdered.map((sec) => {
           const stored = workspaceOrder?.[sec.id];
           if (!stored || stored.length === 0 || sec.items.length <= 1) {
             return sec;
@@ -1091,7 +1098,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
             items: applyStoredOrder(sec.items, stored, (i) => i.key),
           };
         })
-      : grouped;
+      : sectionOrdered;
     return pinnedSection ? [pinnedSection, ...orderedGroups] : orderedGroups;
   };
 

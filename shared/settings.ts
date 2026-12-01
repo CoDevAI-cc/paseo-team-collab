@@ -593,6 +593,14 @@ export const DEFAULT_SIDEBAR_CUSTOM_FIELDS: Readonly<SidebarCustomFields> = Obje
   showResultSummary: false,
 });
 
+const OrderRecordSchema = z
+  .record(
+    z.string(),
+    z.array(z.string()).catch(() => []),
+  )
+  .catch(() => ({}))
+  .default(() => ({}));
+
 export const SidebarDevicePreferencesSchema = z.object({
   // undefined = pre-upgrade persisted document without defaultMemberId yet; null = explicitly cleared
   defaultMemberId: z.string().nullable().catch(null).optional(),
@@ -608,13 +616,8 @@ export const SidebarDevicePreferencesSchema = z.object({
     .catch(() => [])
     .default(() => []),
   manualOrder: z.boolean().catch(false).default(false),
-  workspaceOrder: z
-    .record(
-      z.string(),
-      z.array(z.string()).catch(() => []),
-    )
-    .catch(() => ({}))
-    .default(() => ({})),
+  workspaceOrder: OrderRecordSchema,
+  sectionOrder: OrderRecordSchema,
   collapsedGroups: z
     .array(z.string())
     .catch(() => [])
@@ -657,6 +660,7 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     pinnedOrder: [],
     manualOrder: false,
     workspaceOrder: {},
+    sectionOrder: {},
     collapsedGroups: [],
     stickyHeaders: true,
     collapsedByDefault: false,

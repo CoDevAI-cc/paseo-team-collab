@@ -60,6 +60,8 @@ import {
   readLocalHostIds,
   reorderPinnedWorkspaces,
   reorderSectionWorkspaces,
+  reorderSidebarSections,
+  resetSidebarSectionOrder,
   resetDeviceReaderIdForTests,
   resetSidebarPreferencesForTests,
   setDefaultMemberId,
@@ -441,6 +443,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       pinnedOrder: [],
       manualOrder: false,
       workspaceOrder: {},
+      sectionOrder: {},
       collapsedGroups: [],
       titleLines: 1,
       stickyHeaders: true,
@@ -514,6 +517,21 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       '["srv_local","ws_9"]',
       '["srv_local","ws_8"]',
     ]);
+
+    reorderSidebarSections({
+      groupBy: "status",
+      allSectionIds: ["status:running", "status:error", "status:idle"],
+      fromId: "status:idle",
+      toId: "status:running",
+      position: "before",
+    });
+    expect(getSidebarPreferences().sectionOrder.status).toEqual([
+      "status:idle",
+      "status:running",
+      "status:error",
+    ]);
+    resetSidebarSectionOrder("status");
+    expect(getSidebarPreferences().sectionOrder.status).toBeUndefined();
 
     togglePinnedWorkspace('["srv_local","ws_1"]');
     togglePinnedWorkspace('["srv_local","ws_2"]');
@@ -893,6 +911,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       pinnedOrder: [],
       manualOrder: false,
       workspaceOrder: {},
+      sectionOrder: {},
       collapsedGroups: [],
       titleLines: 1,
       stickyHeaders: true,

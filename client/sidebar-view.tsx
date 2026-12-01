@@ -16,7 +16,7 @@ import {
   type PluginSidebarViewProps,
   type ProjectRef,
 } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   classifyBatchArchiveCandidate,
   verifyWorkspaceArchiveResult,
@@ -101,6 +101,7 @@ import {
   GroupEditorModal,
   HeadingMark,
   headingNameColor,
+  ModalMenuItem,
 } from "./group-editor.js";
 import { GroupMenuModal } from "./group-menu.js";
 import { useGroups } from "./groups.js";
@@ -134,6 +135,8 @@ import {
   isSoundDndActive,
   reorderPinnedWorkspaces,
   reorderSectionWorkspaces,
+  reorderSidebarSections,
+  resetSidebarSectionOrder,
   setDefaultMemberId,
   setSoundDndMinutes,
   subscribeSidebarKeyboardShortcuts,
@@ -147,6 +150,8 @@ import {
   useWebOwnerDropTarget,
   useWebProjectDragSource,
   useWebProjectDropTarget,
+  useWebSectionDragSource,
+  useWebSectionDropTarget,
   type SidebarProjectDragPayload,
   type SidebarWorkspaceDragPayload,
 } from "./web.js";
@@ -243,6 +248,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const [groupMenuId, setGroupMenuId] = useState<string | null>(null);
   const [movingGroup, setMovingGroup] = useState<Group | null>(null);
   const [projectMenuTarget, setProjectMenuTarget] = useState<ProjectMenuTarget | null>(null);
+  const [sectionMenuTarget, setSectionMenuTarget] = useState<{
+    id: string;
+    title: string;
+  } | null>(null);
   const [movingProject, setMovingProject] = useState<ProjectTarget | null>(null);
   const [editingProjectAppearance, setEditingProjectAppearance] = useState<ProjectTarget | null>(
     null,
@@ -309,6 +318,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const closeAllMenus = useCallback(() => {
     setOpenDropdown(null);
     setActiveRowMenuKey(null);
+    setSectionMenuTarget(null);
   }, []);
 
   const toggleToolbarDropdown = useCallback((target: Exclude<ActiveToolbarDropdown, null>) => {
@@ -713,6 +723,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       manualOrder: prefs.manualOrder,
       pinnedOrder: prefs.pinnedOrder,
       workspaceOrder: prefs.workspaceOrder,
+      sectionOrder: prefs.sectionOrder,
       membersByHost,
       memberTodayByHost,
       memberBudgetByHost,
@@ -730,6 +741,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     prefs.groupBy,
     prefs.manualOrder,
     prefs.pinnedOrder,
+    prefs.sectionOrder,
     prefs.sortBy,
     prefs.workspaceOrder,
     projectTree,
@@ -1547,6 +1559,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     prefs.groupBy !== "owner" ||
     prefs.sortBy !== "recent" ||
     prefs.manualOrder ||
+    Object.keys(prefs.sectionOrder).length > 0 ||
     effectiveDensityMode !== defaultDensityForDevice ||
     prefs.textSize !== "standard" ||
     prefs.rowHeight !== "standard" ||
@@ -2160,6 +2173,54 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         });
     },
     [reorderProject, t, toast],
+  );
+
+  const reorderableSectionIds = useMemo(
+    () =>
+      prefs.groupBy === "none" || prefs.groupBy === "project"
+        ? []
+        : baseSections.filter((sec) => sec.kind !== "pinned").map((sec) => sec.id),
+    [baseSections, prefs.groupBy],
+  );
+  const hasCustomSectionOrder =
+    prefs.groupBy !== "none" &&
+    prefs.groupBy !== "project" &&
+    (prefs.sectionOrder[prefs.groupBy]?.length ?? 0) > 0;
+  const isSectionDragMode =
+    Platform.OS === "web" &&
+    !batchMode &&
+    !isSearchOrFilterActive &&
+    reorderableSectionIds.length > 1;
+
+  const handleMoveSectionStep = useCallback(
+    (sectionId: string, direction: -1 | 1) => {
+      const idx = reorderableSectionIds.indexOf(sectionId);
+      if (idx === -1) return;
+      const targetId = reorderableSectionIds[idx + direction];
+      if (!targetId) return;
+      reorderSidebarSections({
+        groupBy: prefs.groupBy,
+        allSectionIds: reorderableSectionIds,
+        fromId: sectionId,
+        toId: targetId,
+        position: direction < 0 ? "before" : "after",
+      });
+    },
+    [prefs.groupBy, reorderableSectionIds],
+  );
+
+  const handleDropSectionOnSection = useCallback(
+    (targetSectionId: string, fromSectionId: string, position: "before" | "after") => {
+      if (fromSectionId === targetSectionId) return;
+      reorderSidebarSections({
+        groupBy: prefs.groupBy,
+        allSectionIds: reorderableSectionIds,
+        fromId: fromSectionId,
+        toId: targetSectionId,
+        position,
+      });
+    },
+    [prefs.groupBy, reorderableSectionIds],
   );
 
   const renderProjectBucketBlock = useCallback(
@@ -2792,6 +2853,12 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         const topWorkspaceItem =
           prefs.openTopWorkspaceOn === "single" ? resolveSectionTopWorkspace(sec) : null;
         const sectionProjectRef = resolveProjectRefForSection(sec);
+        const canReorderThisSection =
+          !isSearchOrFilterActive &&
+          sec.kind !== "pinned" &&
+          prefs.groupBy !== "none" &&
+          (reorderableSectionIds.length > 1 || hasCustomSectionOrder);
+        const sectionDisplayTitle = resolveSectionTitle(sec);
 
         entries.push({
           key: `hdr:${sec.id}`,
@@ -2804,32 +2871,49 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               theme={theme}
               onDropWorkspace={handleDropWorkspaceOnSection}
             >
-              <SectionHeaderBar
-                section={sec}
-                displayTitle={resolveSectionTitle(sec)}
-                expanded={!isCollapsed}
-                canCollapse={!isSearchOrFilterActive}
-                isSearchOrFilterActive={isSearchOrFilterActive}
-                isCompactOrTouch={isCompactOrTouch}
-                isDark={isDark}
-                labelForegroundColor={labelColorHit?.foreground ?? null}
-                headerFontSize={densityMetrics.sectionHeaderFontSize}
-                mono={mono}
+              <SectionDragSlot
+                groupBy={prefs.groupBy}
+                sectionId={sec.id}
+                title={sectionDisplayTitle}
+                dragEnabled={isSectionDragMode && sec.kind !== "pinned"}
                 theme={theme}
-                onToggle={() => {
-                  closeAllMenus();
-                  toggleCollapsedGroup(sec.id);
-                }}
-                onOpenUsage={() => handleOpenUsageForMember(sec)}
-                onOpenTopWorkspace={
-                  topWorkspaceItem ? () => handleOpenWorkspaceItem(topWorkspaceItem) : undefined
-                }
-                onNewWorkspace={
-                  sectionProjectRef
-                    ? () => handleNewWorkspaceForProject(sectionProjectRef)
-                    : undefined
-                }
-              />
+                onDropSection={handleDropSectionOnSection}
+              >
+                <SectionHeaderBar
+                  section={sec}
+                  displayTitle={sectionDisplayTitle}
+                  expanded={!isCollapsed}
+                  canCollapse={!isSearchOrFilterActive}
+                  isSearchOrFilterActive={isSearchOrFilterActive}
+                  isCompactOrTouch={isCompactOrTouch}
+                  isDark={isDark}
+                  labelForegroundColor={labelColorHit?.foreground ?? null}
+                  headerFontSize={densityMetrics.sectionHeaderFontSize}
+                  mono={mono}
+                  theme={theme}
+                  onToggle={() => {
+                    closeAllMenus();
+                    toggleCollapsedGroup(sec.id);
+                  }}
+                  onOpenUsage={() => handleOpenUsageForMember(sec)}
+                  onOpenTopWorkspace={
+                    topWorkspaceItem ? () => handleOpenWorkspaceItem(topWorkspaceItem) : undefined
+                  }
+                  onNewWorkspace={
+                    sectionProjectRef
+                      ? () => handleNewWorkspaceForProject(sectionProjectRef)
+                      : undefined
+                  }
+                  onOpenMenu={
+                    canReorderThisSection
+                      ? () => {
+                          closeAllMenus();
+                          setSectionMenuTarget({ id: sec.id, title: sectionDisplayTitle });
+                        }
+                      : undefined
+                  }
+                />
+              </SectionDragSlot>
             </OwnerDropTargetSlot>
           ),
         });
@@ -2888,16 +2972,19 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     expandedGroups,
     handleDropProjectOnGroup,
     handleDropProjectOnProject,
+    handleDropSectionOnSection,
     handleDropWorkspaceOnSection,
     handleNewWorkspaceForProject,
     handleOpenUsageForMember,
     handleOpenWorkspaceItem,
     handleShowMore,
+    hasCustomSectionOrder,
     hasPinnedSection,
     isCompactOrTouch,
     isDark,
     isOwnerDragMode,
     isProjectDragMode,
+    isSectionDragMode,
     isSearchOrFilterActive,
     labelColorsByHost,
     mono,
@@ -2911,6 +2998,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     renderProjectBucketBlock,
     renderSectionRowList,
     renderSectionRows,
+    reorderableSectionIds.length,
     resolveProjectRefForBucket,
     resolveProjectRefForSection,
     resolveSectionTitle,
@@ -3513,6 +3601,19 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                     onPress={() => updatePrefs({ workspaceOrder: {} })}
                   />
                 ) : null}
+                {hasCustomSectionOrder ? (
+                  <DropdownChoiceItem
+                    icon="RotateCcw"
+                    label={t("sidebarView.resetSectionOrder")}
+                    selected={false}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() => {
+                      resetSidebarSectionOrder(prefs.groupBy);
+                      closeAllMenus();
+                    }}
+                  />
+                ) : null}
 
                 <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
                 <Text
@@ -4104,6 +4205,16 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         theme={theme}
       />
 
+      <SectionMenuModal
+        target={sectionMenuTarget}
+        reorderableIds={reorderableSectionIds}
+        hasCustomOrder={hasCustomSectionOrder}
+        onMoveStep={handleMoveSectionStep}
+        onResetOrder={() => resetSidebarSectionOrder(prefs.groupBy)}
+        onClose={() => setSectionMenuTarget(null)}
+        theme={theme}
+      />
+
       <MoveProjectModal
         project={movingProject}
         onBack={(proj) => {
@@ -4339,6 +4450,7 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
   onOpenUsage,
   onOpenTopWorkspace,
   onNewWorkspace,
+  onOpenMenu,
 }: {
   section: SidebarGroupSection;
   displayTitle: string;
@@ -4355,6 +4467,7 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
   onOpenUsage(): void;
   onOpenTopWorkspace?: () => void;
   onNewWorkspace?: () => void;
+  onOpenMenu?: () => void;
 }) {
   const { t } = useTranslation(messages);
   const [costHovered, setCostHovered] = useState(false);
@@ -4653,6 +4766,17 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
             color={newWsHovered ? theme.colors.foreground : theme.colors.foregroundMuted}
           />
         </Pressable>
+      ) : null}
+
+      {/* Sibling #4: Section Reorder / Actions Menu */}
+      {onOpenMenu ? (
+        <HeaderActionIconButton
+          icon="Ellipsis"
+          label={t("sidebarView.sectionMenuButton", { name: displayTitle })}
+          isCompactOrTouch={isCompactOrTouch}
+          theme={theme}
+          onPress={onOpenMenu}
+        />
       ) : null}
     </View>
   );
@@ -5233,6 +5357,149 @@ const ProjectDropSlot = memo(function ProjectDropSlot({
     >
       {children}
     </View>
+  );
+});
+
+const SectionDragSlot = memo(function SectionDragSlot({
+  groupBy,
+  sectionId,
+  title,
+  dragEnabled,
+  theme,
+  onDropSection,
+  children,
+}: {
+  groupBy: string;
+  sectionId: string;
+  title: string;
+  dragEnabled: boolean;
+  theme: PluginTheme;
+  onDropSection(targetSectionId: string, fromSectionId: string, position: "before" | "after"): void;
+  children: React.ReactNode;
+}) {
+  const dragRef = useWebSectionDragSource({
+    enabled: dragEnabled,
+    payload: { groupBy, sectionId, title },
+  });
+
+  const handleDrop = useCallback(
+    (fromSectionId: string, position: "before" | "after") => {
+      onDropSection(sectionId, fromSectionId, position);
+    },
+    [onDropSection, sectionId],
+  );
+
+  const { dropRef, dropIndicatorPosition } = useWebSectionDropTarget({
+    enabled: dragEnabled,
+    groupBy,
+    targetSectionId: sectionId,
+    onDrop: handleDrop,
+  });
+
+  const mergedRef = useCallback(
+    (node: unknown) => {
+      dragRef(node);
+      dropRef(node);
+    },
+    [dragRef, dropRef],
+  );
+
+  return (
+    <View ref={mergedRef} style={styles.sectionDropSlot}>
+      {dropIndicatorPosition === "before" ? (
+        <View style={[styles.sectionDropLineTop, { backgroundColor: theme.colors.accent }]} />
+      ) : null}
+      {children}
+      {dropIndicatorPosition === "after" ? (
+        <View style={[styles.sectionDropLineBottom, { backgroundColor: theme.colors.accent }]} />
+      ) : null}
+    </View>
+  );
+});
+
+const SectionMenuModal = memo(function SectionMenuModal({
+  target,
+  reorderableIds,
+  hasCustomOrder,
+  onMoveStep,
+  onResetOrder,
+  onClose,
+  theme,
+}: {
+  target: { id: string; title: string } | null;
+  reorderableIds: readonly string[];
+  hasCustomOrder: boolean;
+  onMoveStep(sectionId: string, direction: -1 | 1): void;
+  onResetOrder(): void;
+  onClose(): void;
+  theme: PluginTheme;
+}) {
+  const { t } = useTranslation(messages);
+  const idx = target ? reorderableIds.indexOf(target.id) : -1;
+  const canMoveUp = idx > 0;
+  const canMoveDown = idx >= 0 && idx < reorderableIds.length - 1;
+
+  useEffect(() => {
+    if (target !== null && !canMoveUp && !canMoveDown && !hasCustomOrder) {
+      onClose();
+    }
+  }, [canMoveDown, canMoveUp, hasCustomOrder, onClose, target]);
+
+  return (
+    <Modal
+      title={target?.title ?? ""}
+      open={target !== null}
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+    >
+      <Modal.Content contentContainerStyle={styles.sectionMenuContent}>
+        {target ? (
+          <>
+            {canMoveUp ? (
+              <ModalMenuItem
+                label={t("sidebarView.sectionMenuMoveUp")}
+                icon="ArrowUp"
+                onPress={() => {
+                  onMoveStep(target.id, -1);
+                  onClose();
+                }}
+                theme={theme}
+              />
+            ) : null}
+            {canMoveDown ? (
+              <ModalMenuItem
+                label={t("sidebarView.sectionMenuMoveDown")}
+                icon="ArrowDown"
+                onPress={() => {
+                  onMoveStep(target.id, 1);
+                  onClose();
+                }}
+                theme={theme}
+              />
+            ) : null}
+            {hasCustomOrder ? (
+              <>
+                {canMoveUp || canMoveDown ? (
+                  <View
+                    style={[styles.sectionMenuDivider, { backgroundColor: theme.colors.border }]}
+                  />
+                ) : null}
+                <ModalMenuItem
+                  label={t("sidebarView.sectionMenuResetOrder")}
+                  icon="RotateCcw"
+                  onPress={() => {
+                    onResetOrder();
+                    onClose();
+                  }}
+                  theme={theme}
+                />
+              </>
+            ) : null}
+          </>
+        ) : null}
+      </Modal.Content>
+    </Modal>
   );
 });
 
@@ -6012,6 +6279,36 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     flexShrink: 0,
+  },
+  sectionDropSlot: {
+    position: "relative",
+  },
+  sectionDropLineTop: {
+    position: "absolute",
+    top: 0,
+    left: 6,
+    right: 6,
+    height: 2,
+    borderRadius: 1,
+    zIndex: 40,
+  },
+  sectionDropLineBottom: {
+    position: "absolute",
+    bottom: 0,
+    left: 6,
+    right: 6,
+    height: 2,
+    borderRadius: 1,
+    zIndex: 40,
+  },
+  sectionMenuContent: {
+    paddingHorizontal: 12,
+    paddingVertical: 12,
+    gap: 2,
+  },
+  sectionMenuDivider: {
+    height: 1,
+    marginVertical: 6,
   },
   sectionHeaderTitle: {
     fontSize: 12,

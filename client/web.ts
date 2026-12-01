@@ -47,6 +47,7 @@ export interface SidebarPreferences {
   pinnedOrder: string[];
   manualOrder: boolean;
   workspaceOrder: Record<string, string[]>;
+  sectionOrder: Record<string, string[]>;
   collapsedGroups: string[];
   titleLines: 1 | 2 | 3;
   stickyHeaders: boolean;
@@ -71,11 +72,15 @@ export type SoundPreferencesPatch = Partial<Omit<DeviceSoundPreferences, "custom
 };
 
 export type SidebarPreferencesPatch = Partial<
-  Omit<SidebarPreferences, "customFields" | "fieldPlacements" | "workspaceOrder" | "soundPrefs">
+  Omit<
+    SidebarPreferences,
+    "customFields" | "fieldPlacements" | "workspaceOrder" | "sectionOrder" | "soundPrefs"
+  >
 > & {
   customFields?: Partial<SidebarCustomFields>;
   fieldPlacements?: Partial<SidebarFieldPlacements>;
   workspaceOrder?: Record<string, string[]>;
+  sectionOrder?: Record<string, string[]>;
   soundPrefs?: SoundPreferencesPatch;
 };
 
@@ -89,6 +94,7 @@ export const DEFAULT_SIDEBAR_PREFERENCES: Readonly<SidebarPreferences> = Object.
   pinnedKeys: [...DEFAULT_SIDEBAR_DEVICE_PREFERENCES.pinnedKeys],
   pinnedOrder: [...DEFAULT_SIDEBAR_DEVICE_PREFERENCES.pinnedOrder],
   workspaceOrder: {},
+  sectionOrder: {},
   collapsedGroups: [...DEFAULT_SIDEBAR_DEVICE_PREFERENCES.collapsedGroups],
   customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
   fieldPlacements: { ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS },
@@ -375,6 +381,7 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     pinnedOrder: [...prefs.pinnedOrder],
     manualOrder: prefs.manualOrder,
     workspaceOrder: cloneWorkspaceOrder(prefs.workspaceOrder),
+    sectionOrder: cloneWorkspaceOrder(prefs.sectionOrder),
     collapsedGroups: [...prefs.collapsedGroups],
     titleLines: prefs.titleLines,
     stickyHeaders: prefs.stickyHeaders,
@@ -559,6 +566,7 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
         ? obj.manualOrder
         : DEFAULT_SIDEBAR_PREFERENCES.manualOrder,
     workspaceOrder: normalizeWorkspaceOrder(obj.workspaceOrder),
+    sectionOrder: normalizeWorkspaceOrder(obj.sectionOrder),
     collapsedGroups: sanitizeStringArray(obj.collapsedGroups),
     titleLines: isTitleLines(obj.titleLines)
       ? obj.titleLines
@@ -687,6 +695,7 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     stringArraysEqual(a.pinnedKeys, b.pinnedKeys) &&
     stringArraysEqual(a.pinnedOrder, b.pinnedOrder) &&
     workspaceOrderEqual(a.workspaceOrder, b.workspaceOrder) &&
+    workspaceOrderEqual(a.sectionOrder, b.sectionOrder) &&
     stringArraysEqual(a.collapsedGroups, b.collapsedGroups)
   );
 }
@@ -778,6 +787,9 @@ function diffSidebarPreferences(
   if (!workspaceOrderEqual(prev.workspaceOrder, next.workspaceOrder)) {
     diff.workspaceOrder = cloneWorkspaceOrder(next.workspaceOrder);
   }
+  if (!workspaceOrderEqual(prev.sectionOrder, next.sectionOrder)) {
+    diff.sectionOrder = cloneWorkspaceOrder(next.sectionOrder);
+  }
   if (!stringArraysEqual(prev.collapsedGroups, next.collapsedGroups)) {
     diff.collapsedGroups = [...next.collapsedGroups];
   }
@@ -852,6 +864,9 @@ function mergePendingLocalPatch(
       ...(incoming.workspaceOrder
         ? { workspaceOrder: cloneWorkspaceOrder(incoming.workspaceOrder) }
         : {}),
+      ...(incoming.sectionOrder
+        ? { sectionOrder: cloneWorkspaceOrder(incoming.sectionOrder) }
+        : {}),
       ...(incoming.soundPrefs
         ? {
             soundPrefs: {
@@ -888,12 +903,14 @@ function mergePendingLocalPatch(
         }
       : undefined;
   const nextWorkspaceOrder = incoming.workspaceOrder ?? existing.workspaceOrder;
+  const nextSectionOrder = incoming.sectionOrder ?? existing.sectionOrder;
   return {
     ...existing,
     ...incoming,
     ...(mergedCustomFields ? { customFields: mergedCustomFields } : {}),
     ...(mergedFieldPlacements ? { fieldPlacements: mergedFieldPlacements } : {}),
     ...(nextWorkspaceOrder ? { workspaceOrder: cloneWorkspaceOrder(nextWorkspaceOrder) } : {}),
+    ...(nextSectionOrder ? { sectionOrder: cloneWorkspaceOrder(nextSectionOrder) } : {}),
     ...(mergedSoundPrefs ? { soundPrefs: mergedSoundPrefs } : {}),
   };
 }
@@ -1265,6 +1282,42 @@ export function reorderSectionWorkspaces(params: {
   });
 }
 
+export function reorderSidebarSections(params: {
+  groupBy: string;
+  allSectionIds: readonly string[];
+  fromId: string;
+  toId: string;
+  position?: "before" | "after";
+}): SidebarPreferences {
+  const { groupBy, allSectionIds, fromId, toId, position } = params;
+  return updateSidebarPreferences((prev) => {
+    if (fromId === toId || !allSectionIds.includes(fromId) || !allSectionIds.includes(toId)) {
+      return {};
+    }
+    const prevOrder = prev.sectionOrder[groupBy] ?? [];
+    const baseline =
+      prevOrder.length > 0 ? mergeVisibleOrder(prevOrder, allSectionIds) : [...allSectionIds];
+    const reordered = moveKey(baseline, fromId, toId, position);
+    return {
+      sectionOrder: {
+        ...prev.sectionOrder,
+        [groupBy]: reordered,
+      },
+    };
+  });
+}
+
+export function resetSidebarSectionOrder(groupBy: string): SidebarPreferences {
+  return updateSidebarPreferences((prev) => {
+    if (!Object.prototype.hasOwnProperty.call(prev.sectionOrder, groupBy)) {
+      return {};
+    }
+    const nextSectionOrder = { ...prev.sectionOrder };
+    delete nextSectionOrder[groupBy];
+    return { sectionOrder: nextSectionOrder };
+  });
+}
+
 /**
  * Toggles a section ID inside `collapsedGroups`.
  * In standard mode (`collapsedByDefault === false`), `collapsedGroups` stores manually
@@ -1610,6 +1663,7 @@ export function resetSidebarPreferencesForTests(): void {
   mountedDevicePrefsBridges.clear();
   customUseSettingsHookForTests = null;
   setActiveReorderDrag(null);
+  setActiveSectionDrag(null);
   memorySidebarPrefs = cloneSidebarPreferences(DEFAULT_SIDEBAR_PREFERENCES);
 }
 
@@ -2558,6 +2612,7 @@ export function useWebWorkspaceDragSource(options: {
     const onDragStart = (rawEvent?: unknown) => {
       const event = rawEvent as MinimalDragEvent | undefined;
       event?.stopPropagation();
+      setActiveWorkspaceDrag(null);
       if (event?.dataTransfer) {
         event.dataTransfer.effectAllowed = "move";
         event.dataTransfer.setData?.("text/plain", latestRef.current.label);
@@ -2798,6 +2853,7 @@ export function useWebReorderDragHandle(options: {
     const onDragStart = (rawEvent?: unknown) => {
       const event = rawEvent as MinimalDragEvent | undefined;
       event?.stopPropagation();
+      setActiveWorkspaceDrag(null);
       if (event?.dataTransfer) {
         event.dataTransfer.effectAllowed = "move";
         event.dataTransfer.setData?.("text/plain", latestRef.current.label);
@@ -3037,6 +3093,7 @@ export function useWebProjectDragSource(options: {
     const onDragStart = (rawEvent?: unknown) => {
       const event = rawEvent as MinimalDragEvent | undefined;
       event?.stopPropagation();
+      setActiveWorkspaceDrag(null);
       if (event?.dataTransfer) {
         event.dataTransfer.effectAllowed = "move";
         event.dataTransfer.setData?.("text/plain", latestRef.current.payload.title);
@@ -3146,5 +3203,250 @@ export function useWebProjectDropTarget(options: {
   return {
     dropRef,
     isDropHovered: options.enabled && hoveredTarget === options.targetId,
+  };
+}
+
+export interface SidebarSectionDragPayload {
+  groupBy: string;
+  sectionId: string;
+  title: string;
+}
+
+interface SectionDropIndicator {
+  groupBy: string;
+  targetSectionId: string;
+  position: "before" | "after";
+}
+
+let activeSectionDrag: SidebarSectionDragPayload | null = null;
+let sectionDropIndicator: SectionDropIndicator | null = null;
+let sectionDragClearTimer: ReturnType<typeof setTimeout> | null = null;
+const sectionDragListeners = new Set<() => void>();
+
+function notifySectionDragListeners(): void {
+  for (const listener of sectionDragListeners) {
+    listener();
+  }
+}
+
+function setActiveSectionDrag(next: SidebarSectionDragPayload | null): void {
+  activeSectionDrag = next;
+  if (!next) {
+    if (sectionDragClearTimer !== null) {
+      clearTimeout(sectionDragClearTimer);
+      sectionDragClearTimer = null;
+    }
+    sectionDropIndicator = null;
+  }
+  notifySectionDragListeners();
+}
+
+function setSectionDropIndicator(next: SectionDropIndicator | null): void {
+  if (sectionDragClearTimer !== null) {
+    clearTimeout(sectionDragClearTimer);
+    sectionDragClearTimer = null;
+  }
+  if (next !== null) {
+    if (
+      sectionDropIndicator?.groupBy !== next.groupBy ||
+      sectionDropIndicator?.targetSectionId !== next.targetSectionId ||
+      sectionDropIndicator?.position !== next.position
+    ) {
+      sectionDropIndicator = next;
+      notifySectionDragListeners();
+    }
+    return;
+  }
+  sectionDragClearTimer = setTimeout(() => {
+    sectionDragClearTimer = null;
+    if (sectionDropIndicator !== null) {
+      sectionDropIndicator = null;
+      notifySectionDragListeners();
+    }
+  }, 80);
+}
+
+function subscribeSectionDragStore(listener: () => void): () => void {
+  sectionDragListeners.add(listener);
+  return () => {
+    sectionDragListeners.delete(listener);
+  };
+}
+
+export function useActiveSectionDrag(): SidebarSectionDragPayload | null {
+  return useSyncExternalStore(
+    subscribeSectionDragStore,
+    () => activeSectionDrag,
+    () => null,
+  );
+}
+
+export function useWebSectionDragSource(options: {
+  enabled: boolean;
+  payload: SidebarSectionDragPayload;
+}): (node: unknown) => void {
+  const [domNode, setDomNode] = useState<MinimalDomNode | null>(null);
+  const latestRef = useRef(options);
+  latestRef.current = options;
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !options.enabled || !domNode) {
+      return;
+    }
+    if (typeof domNode.setAttribute !== "function") {
+      return;
+    }
+    domNode.setAttribute("draggable", "true");
+
+    let dragStartTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearDragStartTimer = () => {
+      if (dragStartTimer !== null) {
+        clearTimeout(dragStartTimer);
+        dragStartTimer = null;
+      }
+    };
+
+    const onDragStart = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.stopPropagation();
+      setActiveWorkspaceDrag(null);
+      if (event?.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData?.("text/plain", latestRef.current.payload.title);
+      }
+      const captured = latestRef.current.payload;
+      clearDragStartTimer();
+      dragStartTimer = setTimeout(() => {
+        dragStartTimer = null;
+        setActiveSectionDrag(captured);
+      }, 0);
+    };
+
+    const onDragEnd = () => {
+      clearDragStartTimer();
+      setActiveSectionDrag(null);
+    };
+
+    domNode.addEventListener("dragstart", onDragStart);
+    domNode.addEventListener("dragend", onDragEnd);
+    return () => {
+      clearDragStartTimer();
+      if (
+        activeSectionDrag?.sectionId === latestRef.current.payload.sectionId &&
+        activeSectionDrag?.groupBy === latestRef.current.payload.groupBy
+      ) {
+        setActiveSectionDrag(null);
+      }
+      domNode.removeAttribute?.("draggable");
+      domNode.removeEventListener?.("dragstart", onDragStart);
+      domNode.removeEventListener?.("dragend", onDragEnd);
+    };
+  }, [domNode, options.enabled]);
+
+  return useCallback((node: unknown) => {
+    setDomNode((node as MinimalDomNode | null) ?? null);
+  }, []);
+}
+
+export function useWebSectionDropTarget(options: {
+  enabled: boolean;
+  groupBy: string;
+  targetSectionId: string;
+  onDrop(fromSectionId: string, position: "before" | "after"): void;
+}): {
+  dropRef: (node: unknown) => void;
+  dropIndicatorPosition: "before" | "after" | null;
+} {
+  const [domNode, setDomNode] = useState<MinimalDomNode | null>(null);
+  const indicator = useSyncExternalStore(
+    subscribeSectionDragStore,
+    () => sectionDropIndicator,
+    () => null,
+  );
+  const latestRef = useRef(options);
+  latestRef.current = options;
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !options.enabled || !domNode) {
+      return;
+    }
+    if (typeof domNode.addEventListener !== "function") {
+      return;
+    }
+
+    const onDragOver = (rawEvent?: unknown) => {
+      const current = activeSectionDrag;
+      if (
+        !current ||
+        current.groupBy !== latestRef.current.groupBy ||
+        current.sectionId === latestRef.current.targetSectionId
+      ) {
+        return;
+      }
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.preventDefault();
+      event?.stopPropagation();
+      if (event?.dataTransfer) {
+        event.dataTransfer.dropEffect = "move";
+      }
+      const position = resolveDropPositionFromEvent(domNode, event);
+      setSectionDropIndicator({
+        groupBy: latestRef.current.groupBy,
+        targetSectionId: latestRef.current.targetSectionId,
+        position,
+      });
+    };
+
+    const onDragLeave = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      if (event?.relatedTarget && domNode.contains?.(event.relatedTarget)) {
+        return;
+      }
+      setSectionDropIndicator(null);
+    };
+
+    const onDrop = (rawEvent?: unknown) => {
+      const current = activeSectionDrag;
+      if (
+        !current ||
+        current.groupBy !== latestRef.current.groupBy ||
+        current.sectionId === latestRef.current.targetSectionId
+      ) {
+        setSectionDropIndicator(null);
+        return;
+      }
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.preventDefault();
+      event?.stopPropagation();
+      const position = resolveDropPositionFromEvent(domNode, event);
+      setActiveSectionDrag(null);
+      latestRef.current.onDrop(current.sectionId, position);
+    };
+
+    domNode.addEventListener("dragover", onDragOver);
+    domNode.addEventListener("dragleave", onDragLeave);
+    domNode.addEventListener("drop", onDrop);
+    return () => {
+      domNode.removeEventListener?.("dragover", onDragOver);
+      domNode.removeEventListener?.("dragleave", onDragLeave);
+      domNode.removeEventListener?.("drop", onDrop);
+    };
+  }, [domNode, options.enabled]);
+
+  const dropRef = useCallback((node: unknown) => {
+    setDomNode((node as MinimalDomNode | null) ?? null);
+  }, []);
+
+  const dropIndicatorPosition =
+    options.enabled &&
+    indicator &&
+    indicator.groupBy === options.groupBy &&
+    indicator.targetSectionId === options.targetSectionId
+      ? indicator.position
+      : null;
+
+  return {
+    dropRef,
+    dropIndicatorPosition,
   };
 }

@@ -1470,4 +1470,56 @@ describe("sidebar contracts & pure domain model", () => {
     });
     expect(manualSections[0]?.items.map((i) => i.workspaceId)).toEqual(["ws_a", "ws_c", "ws_b"]);
   });
+
+  it("applies sectionOrder per groupBy while keeping pinned section first and appending new sections", () => {
+    const runningItem = makeItem({
+      workspaceId: "ws_run",
+      agentStatus: "running",
+      pinned: false,
+    });
+    const idleItem = makeItem({
+      workspaceId: "ws_idle",
+      agentStatus: "idle",
+      pinned: false,
+    });
+    const errorItem = makeItem({
+      workspaceId: "ws_err",
+      agentStatus: "error",
+      pinned: false,
+    });
+    const pinnedItem = makeItem({
+      workspaceId: "ws_pin",
+      agentStatus: "idle",
+      pinned: true,
+    });
+
+    const defaultSections = groupSidebarItems({
+      items: [runningItem, idleItem, errorItem, pinnedItem],
+      groupBy: "status",
+      sortBy: "recent",
+      actingMemberId: null,
+    });
+    expect(defaultSections.map((s) => s.id)).toEqual([
+      "pinned",
+      "status:running",
+      "status:error",
+      "status:idle",
+    ]);
+
+    const reorderedSections = groupSidebarItems({
+      items: [runningItem, idleItem, errorItem, pinnedItem],
+      groupBy: "status",
+      sortBy: "recent",
+      actingMemberId: null,
+      sectionOrder: {
+        status: ["status:idle", "status:running"],
+      },
+    });
+    expect(reorderedSections.map((s) => s.id)).toEqual([
+      "pinned",
+      "status:idle",
+      "status:running",
+      "status:error",
+    ]);
+  });
 });

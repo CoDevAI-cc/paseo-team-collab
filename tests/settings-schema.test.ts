@@ -68,6 +68,7 @@ describe("persisted settings schemas & evolution guards", () => {
       pinnedOrder: [],
       manualOrder: false,
       workspaceOrder: {},
+      sectionOrder: {},
       collapsedGroups: ["owner:alice"],
       useBracketHistoryShortcuts: true,
       densityModeUserSet: true,
@@ -187,6 +188,7 @@ describe("persisted settings schemas & evolution guards", () => {
       pinnedOrder: [],
       manualOrder: false,
       workspaceOrder: {},
+      sectionOrder: {},
       collapsedGroups: [],
       stickyHeaders: true,
       collapsedByDefault: false,
@@ -424,6 +426,10 @@ describe("persisted settings schemas & evolution guards", () => {
         "project:alpha": ["m4:ws_1", "m4:ws_2"],
         "project:bad": "not-an-array",
       },
+      sectionOrder: {
+        status: ["status:idle", "status:running"],
+        host: "not-an-array",
+      },
       textSize: "gigantic",
       rowHeight: "ultra",
       indentation: "narrow",
@@ -440,6 +446,11 @@ describe("persisted settings schemas & evolution guards", () => {
       "project:alpha": ["m4:ws_1", "m4:ws_2"],
       "project:bad": [],
     });
+    expect(parsed.sectionOrder).toEqual({
+      status: ["status:idle", "status:running"],
+      host: [],
+    });
+    expect(SidebarDevicePreferencesSchema.parse({ sectionOrder: "bad" }).sectionOrder).toEqual({});
     expect(SidebarDevicePreferencesSchema.parse({ workspaceOrder: "bad" }).workspaceOrder).toEqual(
       {},
     );
