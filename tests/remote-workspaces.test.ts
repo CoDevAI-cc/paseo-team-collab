@@ -2022,4 +2022,123 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
       riskReasons: ["dirty_worktree"],
     });
   });
+
+  it("ignores non-substantive activityAt, statusEnteredAt, and agent.updatedAt when computing recent activity", () => {
+    const agentInfo = aggregateWorkspaceAgents([
+      {
+        id: "ag_main",
+        parentAgentId: null,
+        provider: "antigravity",
+        model: "gemini-4-hydrogen",
+        thinkingOptionId: null,
+        status: "idle",
+        attentionReason: null,
+        lastActivityAt: "2026-12-01T08:00:00.000Z",
+        updatedAt: "2026-12-01T12:30:00.000Z",
+        createdAt: "2026-12-01T07:00:00.000Z",
+        owner: null,
+      },
+    ]);
+
+    expect(agentInfo.lastActivityAtMs).toBe(Date.parse("2026-12-01T08:00:00.000Z"));
+
+    const item = buildSidebarWorkspaceItem({
+      hostId: "srv_m4",
+      workspaceId: "ws_focus",
+      hostName: "m4",
+      teamCollabEnabledOnHost: true,
+      projected: {
+        id: "ws_focus",
+        hostId: "srv_m4",
+        title: "Focused workspace",
+        defaultName: "focused",
+        projectId: "proj_1",
+        projectName: "Paseo",
+        projectKind: "git",
+        branch: "feat/test",
+        directory: "/repo/.wt/focused",
+        kind: "worktree",
+        indicator: "done",
+        labels: [],
+        createdAt: "2026-12-01T07:00:00.000Z",
+        lastPromptAt: "2026-12-01T09:00:00.000Z",
+        statusEnteredAt: "2026-12-01T12:45:00.000Z",
+      },
+      liveRemote: makeWorkspaceEntry("ws_focus", {
+        createdAt: "2026-12-01T07:00:00.000Z",
+        activityAt: "2026-12-01T12:50:00.000Z",
+        lastUserMessageAt: "2026-12-01T08:30:00.000Z",
+        statusEnteredAt: "2026-12-01T12:45:00.000Z",
+      }),
+      agentInfo,
+      usage: {
+        workspaceId: "ws_focus",
+        turns: 1,
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        outputTokens: 50,
+        totalCostUsd: 0.01,
+        todayCostUsd: 0.01,
+        commitCount: 0,
+        lastTurnAt: "2026-12-01T09:15:00.000Z",
+        lastPrUrl: null,
+      },
+      hostPolicies: null,
+      baseGuard: null,
+      baseTriage: null,
+      wsHandoff: null,
+      wsBudget: null,
+      pinned: false,
+    });
+
+    expect(item.lastActivityAtMs).toBe(Date.parse("2026-12-01T09:15:00.000Z"));
+  });
+
+  it("falls back to createdAtMs before liveRemote.activityAt when no substantive activity exists", () => {
+    const withCreatedAt = buildSidebarWorkspaceItem({
+      hostId: "srv_m4",
+      workspaceId: "ws_new",
+      hostName: "m4",
+      teamCollabEnabledOnHost: true,
+      projected: null,
+      liveRemote: makeWorkspaceEntry("ws_new", {
+        createdAt: "2026-12-01T07:00:00.000Z",
+        activityAt: "2026-12-01T12:50:00.000Z",
+        lastUserMessageAt: null,
+      }),
+      agentInfo: null,
+      usage: null,
+      hostPolicies: null,
+      baseGuard: null,
+      baseTriage: null,
+      wsHandoff: null,
+      wsBudget: null,
+      pinned: false,
+    });
+
+    expect(withCreatedAt.lastActivityAtMs).toBe(Date.parse("2026-12-01T07:00:00.000Z"));
+
+    const withoutCreatedAt = buildSidebarWorkspaceItem({
+      hostId: "srv_m4",
+      workspaceId: "ws_external",
+      hostName: "m4",
+      teamCollabEnabledOnHost: true,
+      projected: null,
+      liveRemote: makeWorkspaceEntry("ws_external", {
+        createdAt: undefined,
+        activityAt: "2026-12-01T12:50:00.000Z",
+        lastUserMessageAt: null,
+      }),
+      agentInfo: null,
+      usage: null,
+      hostPolicies: null,
+      baseGuard: null,
+      baseTriage: null,
+      wsHandoff: null,
+      wsBudget: null,
+      pinned: false,
+    });
+
+    expect(withoutCreatedAt.lastActivityAtMs).toBe(Date.parse("2026-12-01T12:50:00.000Z"));
+  });
 });
