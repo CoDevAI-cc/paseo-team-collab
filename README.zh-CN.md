@@ -23,6 +23,8 @@ Team Collab 是面向单机或多节点共享 Paseo 守护进程的团队协作�
 
 ## 界面预览
 
+> **在线交互式预览（免安装）：** [打开 Acme Corp 虚构演示沙盒](https://codevai-cc.github.io/paseo-team-collab/)（全脱敏虚构数据）。
+
 <p align="center">
   <img src="assets/screenshots/sidebar.png" width="320" alt="Team Collab 按成员与团队池分组的侧边栏视图，展示日用量与 Worktree 隔离守卫">
   &nbsp;

@@ -23,6 +23,8 @@ Team Collab is a team collaboration plugin for single-host and multi-host shared
 
 ## Interface Preview
 
+> **Live Interactive Sandbox (No Install Required):** [Open the Acme Corp Preview](https://codevai-cc.github.io/paseo-team-collab/) (100% fictional dataset).
+
 <p align="center">
   <img src="assets/screenshots/sidebar.png" width="320" alt="Team Collab sidebar grouped by member and team pool with daily spend and worktree guards">
   &nbsp;

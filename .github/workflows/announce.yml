@@ -1,0 +1,148 @@
+name: Announce Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to announce (defaults to package.json version)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: announce-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  promo:
+    name: Generate promo drafts and dispatch webhooks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+
+      - name: Extract release notes
+        env:
+          RELEASE_BODY: ${{ github.event.release.body }}
+        run: |
+          mkdir -p dist/promo
+          if [ -n "$RELEASE_BODY" ]; then
+            printf '%s\n' "$RELEASE_BODY" > dist/promo/release-notes.md
+          fi
+
+      - name: Generate multi-platform promotion drafts
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag || github.event.release.tag_name }}
+        run: |
+          args=(--out-dir dist/promo)
+          if [ -n "$INPUT_TAG" ]; then
+            if [[ ! "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Invalid tag format: $INPUT_TAG"
+              exit 1
+            fi
+            args+=(--tag "$INPUT_TAG")
+          fi
+          if [ -s dist/promo/release-notes.md ]; then
+            args+=(--notes-file dist/promo/release-notes.md)
+          fi
+          node scripts/generate-release-promo.mjs "${args[@]}"
+
+      - name: Write promotion drafts to GitHub Step Summary
+        run: |
+          {
+            echo "## Social Draft (X / Bluesky / Mastodon)"
+            echo '````markdown'
+            cat dist/promo/social-en.md
+            echo '````'
+            echo ""
+            echo "## English Community Draft (Show HN / Reddit)"
+            echo '<details><summary>Expand English Draft</summary>'
+            echo ""
+            echo '````markdown'
+            cat dist/promo/community-en.md
+            echo '````'
+            echo "</details>"
+            echo ""
+            echo "## Chinese Community Draft (Juejin / V2EX / Zhihu)"
+            echo '<details><summary>Expand Chinese Draft</summary>'
+            echo ""
+            echo '````markdown'
+            cat dist/promo/community-zh.md
+            echo '````'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload promotion artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-promo-drafts
+          path: dist/promo/
+
+      - name: Post to Discord (when DISCORD_WEBHOOK_URL secret is configured)
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          if [ -z "$DISCORD_WEBHOOK_URL" ]; then
+            echo "DISCORD_WEBHOOK_URL not configured; skipping Discord broadcast."
+            exit 0
+          fi
+          curl -fsS --connect-timeout 10 --max-time 20 \
+            -H "Content-Type: application/json" \
+            -d @dist/promo/discord-payload.json \
+            "$DISCORD_WEBHOOK_URL"
+
+      - name: Post to Bluesky (when BLUESKY_HANDLE and BLUESKY_APP_PASSWORD are configured)
+        env:
+          BLUESKY_HANDLE: ${{ secrets.BLUESKY_HANDLE }}
+          BLUESKY_APP_PASSWORD: ${{ secrets.BLUESKY_APP_PASSWORD }}
+        run: |
+          if [ -z "$BLUESKY_HANDLE" ] || [ -z "$BLUESKY_APP_PASSWORD" ]; then
+            echo "Bluesky credentials not configured; skipping Bluesky post."
+            exit 0
+          fi
+          node -e '
+            const fs = require("node:fs");
+            async function run() {
+              const authRes = await fetch("https://bsky.social/xrpc/com.atproto.server.createSession", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                signal: AbortSignal.timeout(15000),
+                body: JSON.stringify({
+                  identifier: process.env.BLUESKY_HANDLE,
+                  password: process.env.BLUESKY_APP_PASSWORD,
+                }),
+              });
+              if (!authRes.ok) throw new Error(`Bluesky auth failed: ${authRes.status}`);
+              const session = await authRes.json();
+              const text = fs.readFileSync("dist/promo/social-en.md", "utf8").trim();
+              const postRes = await fetch("https://bsky.social/xrpc/com.atproto.repo.createRecord", {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${session.accessJwt}`,
+                },
+                signal: AbortSignal.timeout(15000),
+                body: JSON.stringify({
+                  repo: session.did,
+                  collection: "app.bsky.feed.post",
+                  record: {
+                    $type: "app.bsky.feed.post",
+                    text,
+                    createdAt: new Date().toISOString(),
+                  },
+                }),
+              });
+              if (!postRes.ok) throw new Error(`Bluesky post failed: ${postRes.status}`);
+              console.log("Posted release announcement to Bluesky.");
+            }
+            run().catch((err) => { console.error(err); process.exit(1); });
+          '
