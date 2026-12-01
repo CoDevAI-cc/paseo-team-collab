@@ -49,3 +49,7 @@ jobs:
         with:
           generate_release_notes: true
           files: "*.tgz"
+
+      - name: Check Paseo Registry pin (manual for git-sourced plugins)
+        run: |
+          npm run registry:check || echo "::warning::Paseo Registry pin does not match ${GITHUB_REF_NAME}. Request a re-pin in getpaseo/plugins with ref ${GITHUB_REF_NAME} (RELEASING.md §5)."

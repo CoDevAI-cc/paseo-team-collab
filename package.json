@@ -42,7 +42,10 @@
     "format": "oxfmt .",
     "format:check": "oxfmt --check .",
     "pack:check": "npm pack --dry-run --ignore-scripts",
-    "preview": "vite --config preview/vite.config.ts --host 127.0.0.1"
+    "preview": "vite --config preview/vite.config.ts --host 127.0.0.1",
+    "registry:check": "node scripts/registry-pin-check.mjs",
+    "screenshots": "node scripts/capture-screenshots.mjs",
+    "promo:draft": "node scripts/generate-release-promo.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "^0.18.1",

@@ -17,6 +17,7 @@ git push origin main v0.1.1
 ```
 
 - **Tag 一致性校验**：推送 `v*` Tag 会自动触发 [`.github/workflows/release.yml`](./.github/workflows/release.yml)，校验 Tag 格式符合 `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$` 且 `tag === "v" + package.json.version`，通过全量校验后生成 GitHub Release 并附带 `.tgz` 分发包。
+- **注册表 pin（git 源插件，手动）**：Paseo Registry 对 git 源插件只记录**审核通过时的 commit 快照**（`artifact.commit`），之后再 bump 版本、打 Tag 对注册表完全不可见；只有 npm 源才有自动更新 PR。因此**顺序必须是：先 `git push origin main vX.Y.Z`，再到 `getpaseo/plugins` 仓库提交或更新审核 PR，并在请求中显式写明目标 ref `vX.Y.Z`**。注册表没有独立的 version 字段，插件 UI 显示的版本完全由 pin 的 commit 对应的 `package.json` 派生。推送 Tag 后 `release.yml` 会运行 `npm run registry:check` 并在 pin 落后时给出 warning。
 
 ## 2. Paseo 兼容性与 Schema 演进规则
 
@@ -45,3 +46,20 @@ npm run format:check
 npm test
 npm run pack:check
 ```
+
+## 5. 发版后：注册表 pin 与宿主机更新
+
+```bash
+# 1. 注册表 pin 必须与 Tag 一致（package.json ↔ origin tag ↔ registry artifact.commit）
+npm run registry:check
+
+# 2. 不一致时：在 getpaseo/plugins 审核 PR 中回复目标 ref（如 v0.1.1）请求重新 pin，然后重跑检查
+
+# 3. 各宿主机更新并重载
+paseo plugin update team-collab
+paseo plugin reload team-collab
+paseo plugin logs team-collab
+```
+
+- 从 **git 源安装切换为 registry 安装之前**，先运行 `npm run registry:check`；注册表 pin 落后于 Tag 时切换会静默降级。
+- `paseo plugin ls` 不显示版本号；确认宿主机实际运行的版本请查看插件 checkout 的 `git describe --tags` 或 `package.json`。

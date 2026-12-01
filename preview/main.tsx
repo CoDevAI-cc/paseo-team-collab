@@ -1,6 +1,6 @@
-import { Component, createElement, type ReactNode } from "react";
+import { Component, createElement, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import type {
   PluginHostNavigationActions,
   PluginHostProps,
@@ -17,8 +17,10 @@ Reflect.set(globalThis, "global", globalThis);
 initShowcaseHostRegistry();
 
 const win = Reflect.get(globalThis, "window") as { location: { search: string } } | undefined;
+const ALLOWED_VIEWS = new Set(["sidebar", "handoff", "board", "triage", "ledger", "audit", "logo"]);
 const search = new URLSearchParams(win?.location.search ?? "");
-const view = search.get("view") ?? "sidebar";
+const rawView = search.get("view");
+const view = rawView && ALLOWED_VIEWS.has(rawView) ? rawView : null;
 const doc = Reflect.get(globalThis, "document") as {
   body: { style: { background: string } };
   getElementById(id: string): object | null;
@@ -56,8 +58,8 @@ const macHost: PluginHostProps["host"] = {
   label: "mac-studio-01",
 };
 
-function PreviewApp() {
-  if (view === "sidebar") {
+function SingleView({ activeView }: { activeView: string }) {
+  if (activeView === "sidebar") {
     return (
       <View
         style={{
@@ -87,7 +89,7 @@ function PreviewApp() {
     );
   }
 
-  if (view === "handoff") {
+  if (activeView === "handoff") {
     return (
       <View style={{ flex: 1, height: "100%", backgroundColor: theme.colors.surface0 }}>
         <HandoffPanel
@@ -108,14 +110,20 @@ function PreviewApp() {
     );
   }
 
-  if (view === "board" || view === "triage" || view === "ledger" || view === "audit") {
+  if (
+    activeView === "board" ||
+    activeView === "triage" ||
+    activeView === "ledger" ||
+    activeView === "audit"
+  ) {
     return (
       <View style={{ flex: 1, height: "100%", backgroundColor: theme.colors.surface0 }}>
         <TeamUsageScreen
+          key={activeView}
           theme={theme}
           layout={desktopLayout}
           host={macHost}
-          params={{ tab: view }}
+          params={{ tab: activeView }}
           navigation={hostNavigation}
           onOpenSettings={() => {}}
         />
@@ -135,6 +143,73 @@ function PreviewApp() {
       }}
     >
       {createElement("img", { src: logoSvgUrl, width: 512, height: 512, alt: "Team Collab logo" })}
+    </View>
+  );
+}
+
+const DEMO_TABS = [
+  { id: "board", label: "Flow Board" },
+  { id: "sidebar", label: "Team Sidebar" },
+  { id: "handoff", label: "Handoff Panel" },
+  { id: "triage", label: "Live Triage" },
+  { id: "ledger", label: "Usage Ledger" },
+  { id: "audit", label: "Audit Log" },
+] as const;
+
+function PreviewApp() {
+  const [tab, setTab] = useState<string>(view ?? "board");
+
+  if (view) {
+    return <SingleView activeView={view} />;
+  }
+
+  return (
+    <View style={{ flex: 1, height: "100%", backgroundColor: theme.colors.surface0 }}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          paddingHorizontal: 16,
+          paddingVertical: 10,
+          borderBottomWidth: 1,
+          borderBottomColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+          flexWrap: "wrap",
+        }}
+      >
+        <Text style={{ color: theme.colors.foreground, fontWeight: "700", marginRight: 8 }}>
+          Team Collab Interactive Preview (Acme Corp Sandbox)
+        </Text>
+        {DEMO_TABS.map((item) => {
+          const active = tab === item.id;
+          return (
+            <Pressable
+              key={item.id}
+              onPress={() => setTab(item.id)}
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+                borderRadius: 6,
+                backgroundColor: active ? theme.colors.accent : theme.colors.surface2,
+              }}
+            >
+              <Text
+                style={{
+                  color: active ? theme.colors.accentForeground : theme.colors.foregroundMuted,
+                  fontSize: 12,
+                  fontWeight: active ? "600" : "500",
+                }}
+              >
+                {item.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      <View style={{ flex: 1, minHeight: 0 }}>
+        <SingleView activeView={tab} />
+      </View>
     </View>
   );
 }

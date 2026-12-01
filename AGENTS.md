@@ -53,4 +53,4 @@ paseo plugin logs team-collab
 ## Security, Privacy, and Releases
 
 - **Sanitized Screenshots & Docs**: Capture README/marketplace screenshots strictly from `npm run preview` (`preview/showcase.ts` fictional Acme Corp data), never from real workspaces, private repos, or personal directories. Enforced by `tests/manifest-assets.test.ts`.
-- **Versioning**: Package version (`package.json`), README version badges (`README.md`, `README.zh-CN.md`), and `vX.Y.Z` Git tags must match (`RELEASING.md`). Do not bump the package version unless preparing a release.
+- **Versioning**: Package version (`package.json`), README version badges (`README.md`, `README.zh-CN.md`), and `vX.Y.Z` Git tags must match (`RELEASING.md`). Do not bump the package version unless preparing a release. For git-sourced plugins the Paseo Registry pin is manual: push the tag first, then request the review or re-pin in `getpaseo/plugins` with the `vX.Y.Z` ref, and verify with `npm run registry:check` (`RELEASING.md` §5).
