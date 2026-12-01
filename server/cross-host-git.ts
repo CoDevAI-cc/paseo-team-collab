@@ -32,7 +32,7 @@ const GIT_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const HANDOFF_MIRROR_REL = ".paseo/HANDOFF.md";
 const LFS_POINTER_PREFIX = "version https://git-lfs.github.com/spec/v1\n";
 
-function safeRealpath(targetPath: string): string {
+export function safeRealpath(targetPath: string): string {
   try {
     return fs.realpathSync(targetPath);
   } catch {
@@ -858,6 +858,7 @@ export type InspectWorkingTreeDigestResult =
       workingTreeDigest: string;
       isDirty: boolean;
       dirtyFileCount: number;
+      dirtyFiles: string[];
     }
   | {
       ok: false;
@@ -924,6 +925,10 @@ export async function inspectWorkingTreeDigest(
     }
   }
 
+  const dirtyFiles = Array.from(
+    new Set(entries.map((entry) => entry.filePath.replace(/\/+$/, "")).filter(Boolean)),
+  );
+
   return {
     ok: true,
     gitTopLevel,
@@ -932,6 +937,7 @@ export async function inspectWorkingTreeDigest(
     workingTreeDigest: hash.digest("hex"),
     isDirty: entries.length > 0,
     dirtyFileCount: entries.length,
+    dirtyFiles,
   };
 }
 

@@ -79,7 +79,12 @@ import {
   useTeamCollabHosts,
 } from "./host-registry.js";
 import { formatCrossHostErrorMessage, formatHandoffConflictMessage, messages } from "./messages.js";
-import { setOptimisticCrossHostOwner } from "./remote-workspaces.js";
+import {
+  resolveEffectiveWorkspaceColor,
+  resolveEffectiveWorkspaceIcon,
+  resolveEffectiveWorkspaceNote,
+  setOptimisticCrossHostOwner,
+} from "./remote-workspaces.js";
 import {
   ActionButton,
   formatShortTimestamp,
@@ -1451,6 +1456,13 @@ export const HandoffPanel = memo(function HandoffPanel({
       }
 
       const isExistingProjectTarget = targetMode === "existing_project";
+      const liveWsRecord = getLiveWorkspaceRecord(workspaceId);
+      const effectiveNote =
+        resolveEffectiveWorkspaceNote(sourceHostId, workspaceId) ?? liveWsRecord?.note ?? null;
+      const effectiveIcon =
+        resolveEffectiveWorkspaceIcon(sourceHostId, workspaceId) ?? liveWsRecord?.icon ?? null;
+      const effectiveColor =
+        resolveEffectiveWorkspaceColor(sourceHostId, workspaceId) ?? liveWsRecord?.color ?? null;
       const transferInput: ExecuteCrossHostHandoffInput = {
         sourceHostId,
         targetHostId: selectedTargetHostId,
@@ -1472,7 +1484,20 @@ export const HandoffPanel = memo(function HandoffPanel({
         targetMemberId: resolvedTargetKind === "member" ? effectiveMember : null,
         targetTeamId: resolvedTargetKind === "team" ? effectiveTeamSlug : null,
         note: handoffNote.trim() || null,
-        checklist: detail?.events?.[0]?.checklist ?? [],
+        ...(detail ? { checklist: detail.events[0]?.checklist ?? [] } : {}),
+        ...(detail
+          ? {
+              resultSummary:
+                effectiveBrief?.resultSummary ?? detail.events[0]?.resultSummarySnapshot ?? null,
+              changedFiles,
+              prUrl: effectiveBrief?.prUrl ?? detail.events[0]?.prUrl ?? null,
+              blockingSummary: effectiveBrief?.blockingSummary ?? null,
+              actionKind: openActionRequiredCount > 0 ? "return_changes" : "handoff",
+            }
+          : {}),
+        ...(effectiveNote !== null ? { workspaceNote: effectiveNote } : {}),
+        ...(effectiveIcon !== null ? { workspaceIcon: effectiveIcon } : {}),
+        ...(effectiveColor !== null ? { workspaceColor: effectiveColor } : {}),
         actorMemberId: actingMemberId,
         actorMemberName: actingMemberProfile?.name ?? null,
         actorTeamId: actingMemberProfile?.teams?.[0] ?? null,
@@ -1496,15 +1521,20 @@ export const HandoffPanel = memo(function HandoffPanel({
       archiveSource,
       autoLaunchAgent,
       carryoverAgents,
+      changedFiles,
       customTeamInput,
       detail,
+      effectiveBrief?.blockingSummary,
       effectiveBrief?.branch,
+      effectiveBrief?.prUrl,
+      effectiveBrief?.resultSummary,
       effectiveMigratedTo,
       executeCrossHostTransfer,
       handoffNote,
       hostId,
       localHostChoiceId,
       newProjectPathDraft,
+      openActionRequiredCount,
       preflightData?.branchPlan?.resolvedBranch,
       preflightData?.newProjectPathConflict,
       preflightData?.targetHeadSha,

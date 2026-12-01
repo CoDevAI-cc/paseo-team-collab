@@ -851,7 +851,16 @@ export class TriageMonitor {
           lastTurnOwnerName: latestTurn?.ownerName ?? null,
           promptPreview: latestTurn?.promptPreview ?? null,
           resultSummary: latestTurn?.resultSummary ?? latestEvent?.resultSummarySnapshot ?? null,
-          changedFiles: latestTurn?.changedFiles ?? null,
+          changedFiles:
+            latestTurn?.changedFiles ??
+            (latestEvent && latestEvent.changedFiles.length > 0
+              ? {
+                  files: latestEvent.changedFiles.slice(0, 8),
+                  totalFiles: latestEvent.changedFiles.length,
+                  editCount: 0,
+                  shellCount: 0,
+                }
+              : null),
           toolCallCount: latestTurn?.toolCallCount ?? 0,
           prUrl: latestTurn?.prUrl ?? latestEvent?.prUrl ?? null,
           stopKind: latestTurn?.stopKind ?? null,

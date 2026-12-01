@@ -23,6 +23,7 @@ import {
   normalizeTeamSlug,
   parseWorkspaceLineageId,
   parseWorkspaceMigratedToMetadata,
+  sanitizeCrossHostCollaborationSummaryFields,
   sanitizeLineageId,
   sanitizeWorkspaceColorInput,
   sanitizeWorkspaceIconInput,
@@ -39,7 +40,10 @@ import {
   type CrossHostJobKind,
   type CrossHostJobStatus,
   type CrossHostTransferResult,
+  type HandoffActionKind,
+  type HandoffAnnotation,
   type HandoffBlockedRunningAgent,
+  type HandoffEvent,
   type MigratedToMetadata,
   type PendingTeamMetadata,
   type TeamCollabHandoffCrossHostArchiveChunkPullBinInput,
@@ -67,6 +71,7 @@ import {
   type TeamCollabHandoffCrossHostUnlockOutput,
   type TeamCollabPolicies,
   type TeamMemberProfile,
+  type WorkspaceHandoffBrief,
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
 import { extractAgentHarnessSnapshot } from "../shared/flow-board-model.js";
@@ -91,6 +96,7 @@ import {
   resolveProjectLockKey,
   rollbackGitLanding,
   rollbackReusedWorktree,
+  safeRealpath,
   type CandidateWorkspaceForLanding,
 } from "./cross-host-git.js";
 import { syncHandoffFileMirror } from "./handoff-file-mirror.js";
@@ -722,11 +728,11 @@ export class CrossHostHandoffCoordinator {
     preloadedAgents?: readonly ActiveAgentSnapshot[];
   }): Promise<CrossHostAgentCarryoverPayload> {
     const allAgents = params.preloadedAgents ?? (await this.listActiveAgents(params.paseo));
-    const normWsDir = params.workspaceDir ? path.resolve(params.workspaceDir) : "";
+    const normWsDir = params.workspaceDir ? safeRealpath(params.workspaceDir) : "";
     const wsAgents = allAgents.filter(
       (ag) =>
         ag.workspaceId === params.workspaceId ||
-        (!ag.workspaceId && normWsDir && ag.cwd && path.resolve(ag.cwd) === normWsDir),
+        (!ag.workspaceId && normWsDir && ag.cwd && safeRealpath(ag.cwd) === normWsDir),
     );
     const topLevel = wsAgents.filter((ag) => !ag.parentAgentId);
     const selected = (topLevel.length > 0 ? topLevel : wsAgents)
@@ -897,18 +903,118 @@ export class CrossHostHandoffCoordinator {
     workspaceDir: string,
     agents: Awaited<ReturnType<CrossHostHandoffCoordinator["listActiveAgents"]>>,
   ): HandoffBlockedRunningAgent[] {
-    const normWsDir = workspaceDir ? path.resolve(workspaceDir) : "";
+    const normWsDir = workspaceDir ? safeRealpath(workspaceDir) : "";
     const out: HandoffBlockedRunningAgent[] = [];
     for (const ag of agents) {
       const isSameWs =
         ag.workspaceId === workspaceId ||
-        (!ag.workspaceId && normWsDir && ag.cwd && path.resolve(ag.cwd) === normWsDir);
+        (!ag.workspaceId && normWsDir && ag.cwd && safeRealpath(ag.cwd) === normWsDir);
       if (!isSameWs) continue;
       if (ag.status === "running" || Boolean(ag.activeTurn)) {
         out.push({ agentId: ag.id, title: ag.title ?? null });
       }
     }
     return out;
+  }
+
+  /** Collects the latest source workspace outcome, changed files, PR URL, and blocker state for cross-host mirror fidelity. */
+  private async collectWorkspaceSummarySnapshot(params: {
+    workspaceId: string;
+    workspaceDir: string | null | undefined;
+    snap: RawWorkspaceSnapshot | null;
+    events: readonly HandoffEvent[];
+    annotations: readonly HandoffAnnotation[];
+    dirtyFiles?: readonly string[];
+  }): Promise<{
+    brief: WorkspaceHandoffBrief | null;
+    resultSummary: string | null;
+    changedFiles: string[];
+    prUrl: string | null;
+    blockingSummary: string | null;
+    openActionRequiredCount: number;
+  }> {
+    const { workspaceId, workspaceDir, snap, events, annotations } = params;
+    const latestEvent = events[0] ?? null;
+
+    let brief: WorkspaceHandoffBrief | null = null;
+    if (typeof this.triageMonitor?.buildWorkspaceHandoffBriefs === "function") {
+      try {
+        const record = snap
+          ? {
+              id: snap.id,
+              workspaceDirectory: snap.workspaceDirectory ?? workspaceDir ?? null,
+              projectRootPath: snap.projectRootPath ?? workspaceDir ?? null,
+              branch: snap.branch ?? null,
+              metadata: snap.metadata,
+            }
+          : {
+              id: workspaceId,
+              workspaceDirectory: workspaceDir ?? null,
+              projectRootPath: workspaceDir ?? null,
+              metadata: undefined,
+            };
+        const briefs = await this.triageMonitor.buildWorkspaceHandoffBriefs([record]);
+        brief = briefs[0] ?? null;
+      } catch {
+        brief = null;
+      }
+    }
+
+    const latestTurn =
+      typeof this.usageLedger?.getLatestTurnByWorkspaceIds === "function"
+        ? (this.usageLedger.getLatestTurnByWorkspaceIds([workspaceId]).get(workspaceId) ?? null)
+        : null;
+
+    let dirtyFiles = params.dirtyFiles ? [...params.dirtyFiles] : [];
+    if (!params.dirtyFiles && workspaceDir) {
+      const digest = await inspectWorkingTreeDigest(workspaceDir).catch(() => null);
+      if (digest?.ok) {
+        dirtyFiles = digest.dirtyFiles;
+      }
+    }
+
+    const changedFileSet = new Set<string>();
+    for (const f of dirtyFiles) {
+      if (f.trim()) changedFileSet.add(f.trim());
+    }
+    for (const f of latestTurn?.changedFiles?.files ?? []) {
+      if (f.trim()) changedFileSet.add(f.trim());
+    }
+    for (const f of brief?.changedFiles?.files ?? []) {
+      if (f.trim()) changedFileSet.add(f.trim());
+    }
+    for (const f of latestEvent?.changedFiles ?? []) {
+      if (f.trim()) changedFileSet.add(f.trim());
+    }
+    for (const ann of annotations) {
+      if (ann.anchorType === "file" && ann.anchorKey.trim()) {
+        changedFileSet.add(ann.anchorKey.trim());
+      }
+    }
+
+    const openActionRequiredCount = annotations.filter(
+      (a) => a.status === "open" && a.kind === "action_required",
+    ).length;
+
+    const sanitized = sanitizeCrossHostCollaborationSummaryFields({
+      resultSummary:
+        brief?.resultSummary ??
+        latestTurn?.resultSummary ??
+        latestEvent?.resultSummarySnapshot ??
+        null,
+      changedFiles: Array.from(changedFileSet),
+      prUrl: brief?.prUrl ?? latestTurn?.prUrl ?? latestEvent?.prUrl ?? null,
+      blockingSummary: brief?.blockingSummary ?? null,
+    });
+
+    return {
+      brief,
+      resultSummary: sanitized.resultSummary ?? null,
+      changedFiles: sanitized.changedFiles ?? [],
+      prUrl: sanitized.prUrl ?? null,
+      blockingSummary: sanitized.blockingSummary ?? null,
+      openActionRequiredCount,
+    };
   }
 
   private async interruptWorkspaceAgents(
@@ -1728,6 +1834,25 @@ export class CrossHostHandoffCoordinator {
     };
   }
 
+  private resolveCollaborationActionAndStatus(
+    collaboration: TeamCollabHandoffCrossHostImportStartInput["collaboration"],
+  ): {
+    actionKind: HandoffActionKind;
+    status: "handed_off" | "changes_requested";
+  } {
+    const hasOpenActionRequired = collaboration.annotations.some(
+      (ann) => ann.status === "open" && ann.kind === "action_required",
+    );
+    const actionKind: HandoffActionKind =
+      collaboration.actionKind === "return_changes" || hasOpenActionRequired
+        ? "return_changes"
+        : "handoff";
+    return {
+      actionKind,
+      status: actionKind === "return_changes" ? "changes_requested" : "handed_off",
+    };
+  }
+
   private resolveTargetRecipientMetadata(
     collaboration: TeamCollabHandoffCrossHostImportStartInput["collaboration"],
     assignedAt: string,
@@ -1736,6 +1861,7 @@ export class CrossHostHandoffCoordinator {
     pendingTeam: PendingTeamMetadata | null;
     targetMember: TeamMemberProfile | null;
   } {
+    const { status: pendingStatus } = this.resolveCollaborationActionAndStatus(collaboration);
     const roster = this.getRosterMembers()
       .filter((m) => m.enabled !== false)
       .map((m) => ({ ...m, teams: m.teams ?? [] }));
@@ -1764,7 +1890,7 @@ export class CrossHostHandoffCoordinator {
           pendingTeam: {
             teamId: fallbackTeam,
             handoffId: `hof_imp_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`,
-            status: "handed_off",
+            status: pendingStatus,
             fromOwnerId: collaboration.actorMemberId ?? null,
             fromOwnerName: collaboration.actorMemberName ?? null,
             fromTeamId: normalizeTeamSlug(collaboration.actorTeamId),
@@ -1783,7 +1909,7 @@ export class CrossHostHandoffCoordinator {
         pendingTeam: {
           teamId: targetTeam,
           handoffId: `hof_imp_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`,
-          status: "handed_off",
+          status: pendingStatus,
           fromOwnerId: collaboration.actorMemberId ?? null,
           fromOwnerName: collaboration.actorMemberName ?? null,
           fromTeamId: normalizeTeamSlug(collaboration.actorTeamId),
@@ -2509,12 +2635,12 @@ export class CrossHostHandoffCoordinator {
     const contextLines: string[] = [];
     if (primaryAgent.recentTurns.length > 0) {
       contextLines.push("", "Previous agent recent turns:");
-      for (const turn of primaryAgent.recentTurns.slice(0, 3)) {
+      for (const turn of primaryAgent.recentTurns) {
         const q = turn.promptPreview ? redactSecrets(turn.promptPreview).trim() : "";
         const a = turn.resultSummary ? redactSecrets(turn.resultSummary).trim() : "";
         const files =
           turn.changedFiles.length > 0
-            ? ` (changed: ${turn.changedFiles.slice(0, 5).join(", ")})`
+            ? ` (changed: ${turn.changedFiles.slice(0, 10).join(", ")})`
             : "";
         if (q || a) {
           contextLines.push(
@@ -2522,9 +2648,10 @@ export class CrossHostHandoffCoordinator {
           );
         }
       }
-    } else if (primaryAgent.timelineTail.length > 0) {
+    }
+    if (primaryAgent.timelineTail.length > 0) {
       contextLines.push("", "Previous agent recent messages:");
-      for (const item of primaryAgent.timelineTail.slice(-4)) {
+      for (const item of primaryAgent.timelineTail.slice(-6)) {
         contextLines.push(`- [${item.role}] ${redactSecrets(item.text)}`);
       }
     }
@@ -2664,12 +2791,12 @@ export class CrossHostHandoffCoordinator {
     // On A -> B -> A reuse, prefer existing top-level non-archived agents on target instead of
     // duplicating tabs (even when auto-prompt is requested).
     if (params.reusedWorkspace && (shouldCarryover || hasAutoPrompt)) {
-      const normTargetPath = targetWorkspacePath ? path.resolve(targetWorkspacePath) : "";
+      const normTargetPath = targetWorkspacePath ? safeRealpath(targetWorkspacePath) : "";
       const allExisting = await this.listActiveAgents(paseo);
       const matchingWs = allExisting.filter(
         (ag) =>
           ag.workspaceId === targetWorkspaceId ||
-          (!ag.workspaceId && normTargetPath && ag.cwd && path.resolve(ag.cwd) === normTargetPath),
+          (!ag.workspaceId && normTargetPath && ag.cwd && safeRealpath(ag.cwd) === normTargetPath),
       );
       const topLevelExisting = matchingWs.filter((ag) => !ag.parentAgentId);
       const existingOnTarget = (topLevelExisting.length > 0 ? topLevelExisting : matchingWs).sort(
@@ -2910,6 +3037,22 @@ export class CrossHostHandoffCoordinator {
       ? params.pendingTeam.teamId
       : normalizeTeamSlug(collab.targetTeamId);
 
+    const latestSourceEvent = [...collab.events].sort((a, b) => b.seq - a.seq)[0] ?? null;
+    const { actionKind: effectiveActionKind, status: effectiveStatus } =
+      this.resolveCollaborationActionAndStatus(collab);
+    const effectiveResultSummary =
+      collab.resultSummary ?? latestSourceEvent?.resultSummarySnapshot ?? null;
+    const effectivePrUrl = collab.prUrl ?? latestSourceEvent?.prUrl ?? null;
+    const effectiveChangedFiles = Array.from(
+      new Set(
+        [...(collab.changedFiles ?? []), ...(latestSourceEvent?.changedFiles ?? [])]
+          .map((f) => f.trim())
+          .filter(Boolean),
+      ),
+    ).slice(0, 100);
+    const effectiveChecklist =
+      collab.checklist.length > 0 ? collab.checklist : (latestSourceEvent?.checklist ?? []);
+
     this.usageLedger.mergeCrossHostHandoffContext({
       workspaceId: targetWorkspaceId,
       lineageId,
@@ -2918,8 +3061,8 @@ export class CrossHostHandoffCoordinator {
       incomingEvent: {
         handoffId: incomingHandoffId,
         workspaceId: targetWorkspaceId,
-        actionKind: "handoff",
-        status: "handed_off",
+        actionKind: effectiveActionKind,
+        status: effectiveStatus,
         fromOwnerId: collab.actorMemberId ?? null,
         fromOwnerName: collab.actorMemberName ?? null,
         fromTeamId: normalizeTeamSlug(collab.actorTeamId),
@@ -2928,10 +3071,13 @@ export class CrossHostHandoffCoordinator {
         toMemberName,
         toTeamId,
         note: collab.handoffNote ?? null,
-        checklist: collab.checklist,
+        checklist: effectiveChecklist,
         gitBranch: params.resolvedBranch,
         isDirty: input.manifest.sourceDigest.isDirty ?? null,
         dirtyFileCount: input.manifest.sourceDigest.dirtyFileCount ?? null,
+        prUrl: effectivePrUrl,
+        resultSummarySnapshot: effectiveResultSummary,
+        changedFiles: effectiveChangedFiles,
         createdAt: completedAt,
         lineageId,
         sourceHostId: collab.sourceHostId,
@@ -2957,13 +3103,73 @@ export class CrossHostHandoffCoordinator {
         },
       },
     ]);
+    const baseBrief = briefs[0] ?? null;
+    const synthesizedChangedFiles =
+      effectiveChangedFiles.length > 0
+        ? {
+            files: effectiveChangedFiles.slice(0, 8),
+            totalFiles: effectiveChangedFiles.length,
+            editCount: 0,
+            shellCount: 0,
+          }
+        : null;
+    let mirrorBrief: WorkspaceHandoffBrief | null = null;
+    if (baseBrief) {
+      mirrorBrief = {
+        ...baseBrief,
+        blockingSummary: baseBrief.blockingSummary ?? collab.blockingSummary ?? null,
+        resultSummary: baseBrief.resultSummary ?? effectiveResultSummary,
+        prUrl: baseBrief.prUrl ?? effectivePrUrl,
+        changedFiles: baseBrief.changedFiles ?? synthesizedChangedFiles,
+      };
+    } else if (
+      collab.blockingSummary ||
+      effectiveResultSummary ||
+      effectivePrUrl ||
+      synthesizedChangedFiles
+    ) {
+      mirrorBrief = {
+        workspaceId: targetWorkspaceId,
+        previousOwnerId: collab.actorMemberId ?? null,
+        previousOwnerName: collab.actorMemberName ?? null,
+        currentOwnerId: params.owner?.id ?? null,
+        currentOwnerName: params.owner?.name ?? null,
+        assignedAt: completedAt,
+        branch: params.resolvedBranch,
+        isDirty: input.manifest.sourceDigest.isDirty ?? null,
+        dirtyFileCount: input.manifest.sourceDigest.dirtyFileCount ?? null,
+        lastTurnAt: null,
+        lastTurnOwnerName: null,
+        promptPreview: null,
+        resultSummary: effectiveResultSummary,
+        changedFiles: synthesizedChangedFiles,
+        toolCallCount: 0,
+        prUrl: effectivePrUrl,
+        stopKind: null,
+        asksUser: false,
+        blockingSummary: collab.blockingSummary ?? null,
+        handoffId: events[0]?.handoffId ?? incomingHandoffId,
+        status: effectiveStatus,
+        pendingTeamId: params.pendingTeam?.teamId ?? null,
+        pendingTeamStatus: params.pendingTeam?.status ?? null,
+        fromTeamId: normalizeTeamSlug(collab.actorTeamId),
+        toTeamId,
+        note: collab.handoffNote ?? null,
+        openAnnotationCount: annotations.filter((a) => a.status === "open").length,
+        openActionRequiredCount: annotations.filter(
+          (a) => a.status === "open" && a.kind === "action_required",
+        ).length,
+        hopCount: events[0]?.seq ?? 1,
+        lineageId,
+      };
+    }
 
     const mirrorRes = await syncHandoffFileMirror({
       workspaceId: targetWorkspaceId,
       workspaceDir: targetWorkspacePath,
       owner: params.owner,
       pendingTeam: params.pendingTeam,
-      brief: briefs[0] ?? null,
+      brief: mirrorBrief,
       events,
       annotations,
       agentCarryover: input.carryoverAgents !== false ? (collab.agentCarryover ?? null) : null,
@@ -3282,11 +3488,30 @@ export class CrossHostHandoffCoordinator {
             ? (roster.find((m) => m.id === input.targetMemberId) ?? null)
             : null;
 
+        const priorEvents = this.usageLedger.listWorkspaceHandoffEvents(input.workspaceId, {
+          limit: 20,
+        });
+        const annotations = this.usageLedger.listWorkspaceAnnotations(input.workspaceId);
+        const sourceSummary = await this.collectWorkspaceSummarySnapshot({
+          workspaceId: input.workspaceId,
+          workspaceDir,
+          snap,
+          events: priorEvents,
+          annotations,
+          dirtyFiles: currentDigest.dirtyFiles,
+        });
+        const commitActionKind: HandoffActionKind =
+          input.actionKind === "return_changes" || sourceSummary.openActionRequiredCount > 0
+            ? "return_changes"
+            : "handoff";
+        const commitStatus =
+          commitActionKind === "return_changes" ? "changes_requested" : "handed_off";
+
         const event = this.usageLedger.appendHandoffEvent({
           handoffId: `hof_src_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`,
           workspaceId: input.workspaceId,
-          actionKind: "handoff",
-          status: "handed_off",
+          actionKind: commitActionKind,
+          status: commitStatus,
           fromOwnerId: actorMember?.id ?? input.actorMemberId ?? null,
           fromOwnerName: actorMember?.name ?? input.actorMemberId ?? null,
           fromTeamId: normalizeTeamSlug(input.actorTeamId),
@@ -3298,9 +3523,13 @@ export class CrossHostHandoffCoordinator {
               : null,
           toTeamId: normalizeTeamSlug(input.targetTeamId),
           note: input.note ?? null,
+          checklist: priorEvents[0]?.checklist ?? [],
           gitBranch: currentDigest.sourceBranch,
           isDirty: currentDigest.isDirty,
           dirtyFileCount: currentDigest.dirtyFileCount,
+          prUrl: sourceSummary.prUrl,
+          resultSummarySnapshot: sourceSummary.resultSummary,
+          changedFiles: sourceSummary.changedFiles,
           createdAt: migratedAt,
           lineageId: input.lineageId,
           sourceHostId: identity.hostId,
@@ -3328,13 +3557,12 @@ export class CrossHostHandoffCoordinator {
           const events = this.usageLedger.listWorkspaceHandoffEvents(input.workspaceId, {
             limit: 20,
           });
-          const annotations = this.usageLedger.listWorkspaceAnnotations(input.workspaceId);
           await syncHandoffFileMirror({
             workspaceId: input.workspaceId,
             workspaceDir,
             owner: null,
             pendingTeam: null,
-            brief: null,
+            brief: sourceSummary.brief,
             events,
             annotations,
             generatedAt: migratedAt,
@@ -3744,6 +3972,17 @@ export class CrossHostHandoffCoordinator {
         : null;
       const events = this.usageLedger.listWorkspaceHandoffEvents(input.workspaceId, { limit: 100 });
       const annotations = this.usageLedger.listWorkspaceAnnotations(input.workspaceId);
+      const sourceSummary = await this.collectWorkspaceSummarySnapshot({
+        workspaceId: input.workspaceId,
+        workspaceDir: params.workspaceDir,
+        snap: params.snap,
+        events,
+        annotations,
+      });
+      const transferActionKind: HandoffActionKind =
+        input.actionKind === "return_changes" || sourceSummary.openActionRequiredCount > 0
+          ? "return_changes"
+          : "handoff";
 
       const importPayload: TeamCollabHandoffCrossHostImportStartInput = {
         transferId,
@@ -3775,7 +4014,7 @@ export class CrossHostHandoffCoordinator {
               | undefined,
           ),
           handoffNote: input.note ?? null,
-          checklist: input.checklist ?? [],
+          checklist: input.checklist !== undefined ? input.checklist : (events[0]?.checklist ?? []),
           actorMemberId: actorMember?.id ?? input.actorMemberId ?? null,
           actorMemberName: actorMember?.name ?? input.actorMemberId ?? null,
           actorTeamId: normalizeTeamSlug(input.actorTeamId),
@@ -3784,6 +4023,11 @@ export class CrossHostHandoffCoordinator {
           targetTeamId: normalizeTeamSlug(input.targetTeamId),
           events,
           annotations,
+          resultSummary: sourceSummary.resultSummary,
+          changedFiles: sourceSummary.changedFiles,
+          prUrl: sourceSummary.prUrl,
+          blockingSummary: sourceSummary.blockingSummary,
+          actionKind: transferActionKind,
           ...(input.carryoverAgents !== false && exportJob.agentCarryover
             ? { agentCarryover: exportJob.agentCarryover }
             : {}),
@@ -3944,6 +4188,7 @@ export class CrossHostHandoffCoordinator {
           targetMemberId: input.targetMemberId ?? null,
           targetTeamId: normalizeTeamSlug(input.targetTeamId),
           note: input.note ?? null,
+          actionKind: transferActionKind,
         },
         paseo,
       );

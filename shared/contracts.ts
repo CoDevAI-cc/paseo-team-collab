@@ -1812,8 +1812,95 @@ export const CrossHostCollaborationPayloadSchema = z.object({
   events: z.array(HandoffEventSchema).default([]),
   annotations: z.array(HandoffAnnotationSchema).default([]),
   agentCarryover: CrossHostAgentCarryoverPayloadSchema.optional(),
+  resultSummary: z.string().max(2000).nullable().optional(),
+  changedFiles: z.array(z.string().max(500)).max(200).optional(),
+  prUrl: z.string().max(1000).nullable().optional(),
+  blockingSummary: z.string().max(1000).nullable().optional(),
+  actionKind: HandoffActionKindSchema.optional(),
 });
 export type CrossHostCollaborationPayload = z.infer<typeof CrossHostCollaborationPayloadSchema>;
+
+export const CROSS_HOST_RESULT_SUMMARY_MAX_CHARS = 2000;
+export const CROSS_HOST_CHANGED_FILE_PATH_MAX_CHARS = 500;
+export const CROSS_HOST_CHANGED_FILES_MAX_ITEMS = 100;
+export const CROSS_HOST_PR_URL_MAX_CHARS = 1000;
+export const CROSS_HOST_BLOCKING_SUMMARY_MAX_CHARS = 1000;
+
+function clampSchemaString(raw: string, maxLength: number): string {
+  if (raw.length <= maxLength) {
+    return raw;
+  }
+  const sliced = raw.slice(0, maxLength);
+  const lastCode = sliced.charCodeAt(sliced.length - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    return sliced.slice(0, -1);
+  }
+  return sliced;
+}
+
+/** Clamps and deduplicates cross-host collaboration summary fields to match `CrossHostCollaborationPayloadSchema` bounds. */
+export function sanitizeCrossHostCollaborationSummaryFields(input: {
+  resultSummary?: string | null;
+  changedFiles?: readonly string[];
+  prUrl?: string | null;
+  blockingSummary?: string | null;
+}): {
+  resultSummary?: string | null;
+  changedFiles?: string[];
+  prUrl?: string | null;
+  blockingSummary?: string | null;
+} {
+  const out: {
+    resultSummary?: string | null;
+    changedFiles?: string[];
+    prUrl?: string | null;
+    blockingSummary?: string | null;
+  } = {};
+
+  if (input.resultSummary !== undefined) {
+    if (input.resultSummary === null) {
+      out.resultSummary = null;
+    } else {
+      const trimmed = input.resultSummary.trim();
+      out.resultSummary = trimmed
+        ? clampSchemaString(trimmed, CROSS_HOST_RESULT_SUMMARY_MAX_CHARS)
+        : null;
+    }
+  }
+
+  if (input.changedFiles !== undefined) {
+    const deduped = new Set<string>();
+    for (const rawFile of input.changedFiles) {
+      const trimmed = rawFile.trim();
+      if (!trimmed) continue;
+      deduped.add(clampSchemaString(trimmed, CROSS_HOST_CHANGED_FILE_PATH_MAX_CHARS));
+      if (deduped.size >= CROSS_HOST_CHANGED_FILES_MAX_ITEMS) break;
+    }
+    out.changedFiles = Array.from(deduped);
+  }
+
+  if (input.prUrl !== undefined) {
+    if (input.prUrl === null) {
+      out.prUrl = null;
+    } else {
+      const trimmed = input.prUrl.trim();
+      out.prUrl = trimmed ? clampSchemaString(trimmed, CROSS_HOST_PR_URL_MAX_CHARS) : null;
+    }
+  }
+
+  if (input.blockingSummary !== undefined) {
+    if (input.blockingSummary === null) {
+      out.blockingSummary = null;
+    } else {
+      const trimmed = input.blockingSummary.trim();
+      out.blockingSummary = trimmed
+        ? clampSchemaString(trimmed, CROSS_HOST_BLOCKING_SUMMARY_MAX_CHARS)
+        : null;
+    }
+  }
+
+  return out;
+}
 
 export const CrossHostImportResultSchema = z.object({
   transferId: z.string().min(1),
@@ -2135,6 +2222,7 @@ export const teamCollabHandoffCrossHostCommitSourceRpc = defineRpc({
     targetMemberId: z.string().trim().min(1).nullable().optional(),
     targetTeamId: TeamSlugSchema.nullable().optional(),
     note: z.string().max(2000).nullable().optional(),
+    actionKind: HandoffActionKindSchema.optional(),
   }),
   output: z.object({
     ok: z.boolean(),
@@ -2184,6 +2272,7 @@ export const teamCollabHandoffCrossHostTransferStartRpc = defineRpc({
       targetTeamId: TeamSlugSchema.nullable().optional(),
       note: z.string().max(2000).nullable().optional(),
       checklist: z.array(HandoffChecklistItemSchema).max(50).optional(),
+      actionKind: HandoffActionKindSchema.optional(),
       actorMemberId: z.string().trim().min(1).nullable().optional(),
       actorTeamId: TeamSlugSchema.nullable().optional(),
       archiveSource: z.boolean().default(false),

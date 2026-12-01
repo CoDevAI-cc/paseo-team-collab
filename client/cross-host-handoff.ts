@@ -1,6 +1,7 @@
 import {
   CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
   decodeCrossHostChunkFrame,
+  sanitizeCrossHostCollaborationSummaryFields,
   type CrossHostArchiveManifest,
   type CrossHostBranchResolution,
   type CrossHostCollaborationPayload,
@@ -8,6 +9,7 @@ import {
   type CrossHostImportResult,
   type CrossHostSourceDigest,
   type CrossHostTargetMode,
+  type HandoffActionKind,
   type HandoffAnnotation,
   type HandoffBlockedRunningAgent,
   type HandoffChecklistItem,
@@ -26,6 +28,9 @@ import {
   type TeamCollabHostEntry,
 } from "./host-registry.js";
 import {
+  resolveEffectiveWorkspaceColor,
+  resolveEffectiveWorkspaceIcon,
+  resolveEffectiveWorkspaceNote,
   setOptimisticCrossHostMigratedTo,
   setOptimisticCrossHostOwner,
 } from "./remote-workspaces.js";
@@ -82,6 +87,11 @@ export interface ExecuteCrossHostHandoffInput {
   readonly targetSupportsBinaryPayloads?: boolean;
   readonly collaborationEvents?: readonly HandoffEvent[];
   readonly collaborationAnnotations?: readonly HandoffAnnotation[];
+  readonly resultSummary?: string | null;
+  readonly changedFiles?: readonly string[];
+  readonly prUrl?: string | null;
+  readonly blockingSummary?: string | null;
+  readonly actionKind?: HandoffActionKind;
   readonly workspaceNote?: string | null;
   readonly workspaceIcon?: string | null;
   readonly workspaceColor?: string | null;
@@ -564,8 +574,9 @@ export async function executeCrossHostHandoff(
     importResult: CrossHostImportResult;
     expectedSourceDigest: CrossHostSourceDigest;
     reconciledAfterDisconnect: boolean;
+    actionKind?: HandoffActionKind;
   }): Promise<ExecuteCrossHostHandoffResult> => {
-    const { importResult, expectedSourceDigest, reconciledAfterDisconnect } = params;
+    const { importResult, expectedSourceDigest, reconciledAfterDisconnect, actionKind } = params;
     if (!sourceEntry.commitCrossHostSource) {
       return {
         ok: false,
@@ -601,6 +612,7 @@ export async function executeCrossHostHandoff(
       targetMemberId: input.targetKind === "member" ? (input.targetMemberId ?? null) : null,
       targetTeamId: input.targetKind === "team" ? (input.targetTeamId ?? null) : null,
       note: input.note ?? null,
+      ...(actionKind !== undefined ? { actionKind } : {}),
     });
 
     if (!commitRes.ok) {
@@ -729,6 +741,7 @@ export async function executeCrossHostHandoff(
         targetTeamId: input.targetKind === "team" ? (input.targetTeamId ?? null) : null,
         note: input.note ?? null,
         checklist: input.checklist ? [...input.checklist] : undefined,
+        ...(input.actionKind !== undefined ? { actionKind: input.actionKind } : {}),
         actorMemberId: input.actorMemberId ?? null,
         actorTeamId: input.actorTeamId ?? null,
         archiveSource: Boolean(input.archiveSource),
@@ -939,6 +952,7 @@ export async function executeCrossHostHandoff(
           importResult: reconciled.importResult,
           expectedSourceDigest: latestManifest?.sourceDigest ?? sourceProbe.sourceDigest,
           reconciledAfterDisconnect: true,
+          actionKind: input.actionKind,
         });
       }
     }
@@ -1190,27 +1204,131 @@ export async function executeCrossHostHandoff(
   let annotations: HandoffAnnotation[] = input.collaborationAnnotations
     ? [...input.collaborationAnnotations]
     : [];
+  let checklist: HandoffChecklistItem[] = input.checklist ? [...input.checklist] : [];
+  let resultSummary: string | null | undefined = input.resultSummary;
+  let changedFiles: string[] | undefined = input.changedFiles ? [...input.changedFiles] : undefined;
+  let prUrl: string | null | undefined = input.prUrl;
+  let blockingSummary: string | null | undefined = input.blockingSummary;
+  let actionKind: HandoffActionKind | undefined = input.actionKind;
 
-  if (
-    (input.collaborationEvents === undefined || input.collaborationAnnotations === undefined) &&
-    sourceEntry.fetchHandoffDetail
-  ) {
+  const needDetailFallback =
+    input.collaborationEvents === undefined ||
+    input.collaborationAnnotations === undefined ||
+    input.checklist === undefined ||
+    input.resultSummary === undefined ||
+    input.changedFiles === undefined ||
+    input.prUrl === undefined ||
+    input.blockingSummary === undefined ||
+    input.actionKind === undefined;
+
+  if (needDetailFallback && sourceEntry.fetchHandoffDetail) {
     try {
       const detail = await sourceEntry.fetchHandoffDetail({
         workspaceId: input.workspaceId,
         actorMemberId: input.actorMemberId ?? null,
         limitEvents: 100,
       });
+      const latestDetailEvent = [...detail.events].sort((a, b) => b.seq - a.seq)[0] ?? null;
       if (input.collaborationEvents === undefined) {
         events = detail.events;
       }
       if (input.collaborationAnnotations === undefined) {
         annotations = detail.annotations;
       }
+      if (input.checklist === undefined && latestDetailEvent?.checklist) {
+        checklist = [...latestDetailEvent.checklist];
+      }
+      if (resultSummary === undefined) {
+        resultSummary =
+          detail.brief?.resultSummary ?? latestDetailEvent?.resultSummarySnapshot ?? null;
+      }
+      if (changedFiles === undefined) {
+        const mergedFiles = new Set<string>();
+        for (const f of detail.changedFiles ?? []) {
+          if (f.trim()) mergedFiles.add(f.trim());
+        }
+        for (const f of detail.brief?.changedFiles?.files ?? []) {
+          if (f.trim()) mergedFiles.add(f.trim());
+        }
+        for (const f of latestDetailEvent?.changedFiles ?? []) {
+          if (f.trim()) mergedFiles.add(f.trim());
+        }
+        for (const ann of detail.annotations ?? []) {
+          if (ann.anchorType === "file" && ann.anchorKey.trim()) {
+            mergedFiles.add(ann.anchorKey.trim());
+          }
+        }
+        changedFiles = Array.from(mergedFiles);
+      }
+      if (prUrl === undefined) {
+        prUrl = detail.brief?.prUrl ?? latestDetailEvent?.prUrl ?? null;
+      }
+      if (blockingSummary === undefined) {
+        blockingSummary = detail.brief?.blockingSummary ?? null;
+      }
+      if (actionKind === undefined) {
+        const hasOpenActionRequired =
+          (detail.openActionRequiredCount ?? 0) > 0 ||
+          detail.annotations.some((a) => a.status === "open" && a.kind === "action_required");
+        actionKind = hasOpenActionRequired ? "return_changes" : "handoff";
+      }
     } catch {
       // Non-blocking fallback when source detail RPC is unavailable
     }
   }
+
+  const latestSourceEvent = [...events].sort((a, b) => b.seq - a.seq)[0] ?? null;
+  if (resultSummary === undefined) {
+    resultSummary = latestSourceEvent?.resultSummarySnapshot ?? null;
+  }
+  if (changedFiles === undefined) {
+    const fallbackFiles = new Set<string>();
+    for (const f of latestSourceEvent?.changedFiles ?? []) {
+      if (f.trim()) fallbackFiles.add(f.trim());
+    }
+    for (const ann of annotations) {
+      if (ann.anchorType === "file" && ann.anchorKey.trim()) {
+        fallbackFiles.add(ann.anchorKey.trim());
+      }
+    }
+    if (fallbackFiles.size > 0) {
+      changedFiles = Array.from(fallbackFiles);
+    }
+  }
+  if (prUrl === undefined) {
+    prUrl = latestSourceEvent?.prUrl ?? null;
+  }
+  if (actionKind === undefined) {
+    actionKind = annotations.some((a) => a.status === "open" && a.kind === "action_required")
+      ? "return_changes"
+      : "handoff";
+  }
+
+  const liveRecord = getLiveWorkspaceRecord(input.workspaceId);
+  const resolvedNote =
+    input.workspaceNote !== undefined
+      ? input.workspaceNote
+      : (resolveEffectiveWorkspaceNote(input.sourceHostId, input.workspaceId) ??
+        liveRecord?.note ??
+        null);
+  const resolvedIcon =
+    input.workspaceIcon !== undefined
+      ? input.workspaceIcon
+      : (resolveEffectiveWorkspaceIcon(input.sourceHostId, input.workspaceId) ??
+        liveRecord?.icon ??
+        null);
+  const resolvedColor =
+    input.workspaceColor !== undefined
+      ? input.workspaceColor
+      : (resolveEffectiveWorkspaceColor(input.sourceHostId, input.workspaceId) ??
+        liveRecord?.color ??
+        null);
+  const sanitizedSummary = sanitizeCrossHostCollaborationSummaryFields({
+    resultSummary,
+    changedFiles,
+    prUrl,
+    blockingSummary,
+  });
 
   const collaboration: CrossHostCollaborationPayload = {
     lineageId: manifest.lineageId || sourceProbe.lineageId || createFallbackLineageId(),
@@ -1218,11 +1336,11 @@ export async function executeCrossHostHandoff(
     sourceHostLabel: input.sourceHostLabel ?? sourceProbe.hostLabel ?? input.sourceHostId,
     sourceWorkspaceId: input.workspaceId,
     sourceWorkspaceTitle: input.sourceWorkspaceTitle ?? manifest.sourceWorkspaceTitle,
-    note: input.workspaceNote ?? null,
-    icon: input.workspaceIcon ?? null,
-    color: input.workspaceColor ?? null,
+    note: resolvedNote,
+    icon: resolvedIcon,
+    color: resolvedColor,
     handoffNote: input.note ?? null,
-    checklist: input.checklist ? [...input.checklist] : [],
+    checklist,
     actorMemberId: input.actorMemberId ?? null,
     actorMemberName: input.actorMemberName ?? null,
     actorTeamId: input.actorTeamId ?? null,
@@ -1231,6 +1349,17 @@ export async function executeCrossHostHandoff(
     targetTeamId: input.targetKind === "team" ? (input.targetTeamId ?? null) : null,
     events,
     annotations,
+    ...(sanitizedSummary.resultSummary !== undefined
+      ? { resultSummary: sanitizedSummary.resultSummary }
+      : {}),
+    ...(sanitizedSummary.changedFiles !== undefined
+      ? { changedFiles: sanitizedSummary.changedFiles }
+      : {}),
+    ...(sanitizedSummary.prUrl !== undefined ? { prUrl: sanitizedSummary.prUrl } : {}),
+    ...(sanitizedSummary.blockingSummary !== undefined
+      ? { blockingSummary: sanitizedSummary.blockingSummary }
+      : {}),
+    actionKind,
     ...(input.carryoverAgents !== false && exportStatus.agentCarryover
       ? { agentCarryover: exportStatus.agentCarryover }
       : {}),
@@ -1302,6 +1431,7 @@ export async function executeCrossHostHandoff(
       importResult: importStatus.importResult,
       expectedSourceDigest: manifest.sourceDigest,
       reconciledAfterDisconnect: false,
+      actionKind,
     });
   } catch (error) {
     if (!isUnknownOutcomeOrDisconnectError(error)) {
@@ -1347,6 +1477,7 @@ export async function executeCrossHostHandoff(
       importResult: reconciled.importResult,
       expectedSourceDigest: manifest.sourceDigest,
       reconciledAfterDisconnect: true,
+      actionKind,
     });
   }
 }

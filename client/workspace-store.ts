@@ -1,8 +1,12 @@
 import { useSyncExternalStore } from "react";
 import {
+  parseWorkspaceColorMetadata,
+  parseWorkspaceIconMetadata,
   parseWorkspaceMigratedToMetadata,
+  parseWorkspaceNoteMetadata,
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
+  type IdentityColorName,
   type MigratedToMetadata,
   type PendingTeamMetadata,
   type WorkspaceOwnerMetadata,
@@ -15,6 +19,9 @@ export interface LiveWorkspaceRecord {
   readonly migratedTo: MigratedToMetadata | null;
   readonly isWorktree: boolean;
   readonly branch: string | null;
+  readonly note?: string | null;
+  readonly icon?: string | null;
+  readonly color?: IdentityColorName | null;
 }
 
 interface RawWorkspaceShape {
@@ -42,6 +49,9 @@ export function toLiveWorkspaceRecord(raw: RawWorkspaceShape): LiveWorkspaceReco
   const owner = parseWorkspaceOwnerMetadata(raw.metadata);
   const pendingTeam = parseWorkspacePendingTeamMetadata(raw.metadata);
   const migratedTo = parseWorkspaceMigratedToMetadata(raw.metadata);
+  const note = parseWorkspaceNoteMetadata(raw.metadata);
+  const icon = parseWorkspaceIconMetadata(raw.metadata);
+  const color = parseWorkspaceColorMetadata(raw.metadata);
   const kind = raw.workspaceKind ?? raw.kind ?? "";
   const isWorktree = kind === "worktree";
   const branch = raw.gitRuntime?.currentBranch ?? raw.branch ?? null;
@@ -52,6 +62,9 @@ export function toLiveWorkspaceRecord(raw: RawWorkspaceShape): LiveWorkspaceReco
     migratedTo,
     isWorktree,
     branch,
+    note,
+    icon,
+    color,
   };
 }
 
@@ -83,7 +96,10 @@ export function upsertLiveWorkspace(raw: RawWorkspaceShape): boolean {
     prev.migratedTo?.transferId !== next.migratedTo?.transferId ||
     prev.migratedTo?.targetHostId !== next.migratedTo?.targetHostId ||
     prev.migratedTo?.targetWorkspaceId !== next.migratedTo?.targetWorkspaceId ||
-    prev.migratedTo?.migratedAt !== next.migratedTo?.migratedAt;
+    prev.migratedTo?.migratedAt !== next.migratedTo?.migratedAt ||
+    prev.note !== next.note ||
+    prev.icon !== next.icon ||
+    prev.color !== next.color;
   if (changed) {
     emitWorkspaceChange();
   }
@@ -124,6 +140,9 @@ export function setLiveWorkspaceOwner(
     migratedTo: nextMigratedTo,
     isWorktree: extra?.isWorktree ?? prev?.isWorktree ?? false,
     branch: extra?.branch !== undefined ? extra.branch : (prev?.branch ?? null),
+    note: prev?.note ?? null,
+    icon: prev?.icon ?? null,
+    color: prev?.color ?? null,
   };
   liveWorkspaces.set(workspaceId, next);
   emitWorkspaceChange();
