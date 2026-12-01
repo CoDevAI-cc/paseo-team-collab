@@ -37,7 +37,19 @@ git push origin main v0.1.1
   - `tests/manifest-assets.test.ts` 会自动扫描 `preview/`、`assets/*.svg` 与文档中的非示例主目录路径和真实凭据格式，校验虚构数据白名单、打包清单完整性以及 `preview/showcase.ts` 与 Zod RPC 契约一致性。
 - **OVERVIEW 合规性**：`OVERVIEW.md` 与 `OVERVIEW.zh-CN.md` 专供 Paseo 插件市场详情页使用，禁止出现 `paseo plugin add`、`npm install`、`npm i` 命令、徽章或更新日志。
 
-## 4. 发版前检查清单
+## 4. 发版前检查清单与一键准备
+
+可使用一条命令自动更新 `package.json` 版本与双语 README 徽章、执行全量校验并生成发版提交与附注 Tag（推荐）：
+
+```bash
+# 预览将要执行的版本变更（不写文件）
+npm run release:prepare -- patch --dry-run
+
+# 自动校验、提交并打 Tag（加 --push 则直接推送触发 release.yml / pages.yml / announce.yml）
+npm run release:prepare -- patch --push
+```
+
+或手动执行校验：
 
 ```bash
 npm run typecheck
