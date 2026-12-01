@@ -43,6 +43,8 @@ import {
   resolveIdentityForeground,
   resolveMergedStatusColor,
 } from "../shared/identity-palette.js";
+import { capSectionItems, findLatestSectionItem } from "../shared/section-cap.js";
+import { SIDEBAR_SECTION_ROW_LIMIT_DEFAULT } from "../shared/contracts.js";
 import {
   computeMemberTriageCounts,
   computeQuickFilterCounts,
@@ -80,6 +82,7 @@ import {
   SidebarFilterSheet,
 } from "./sidebar-filter-sheet.js";
 import { useWorkspaceHistory } from "./sidebar-history.js";
+import { JumpPill, JumpPills, useJumpToRow, type ScrollableNode } from "./sidebar-jump.js";
 import { SidebarWorkspaceRow } from "./sidebar-row.js";
 import { ActionButton, formatUsd, monoFontFamily } from "./ui-primitives.js";
 import {
@@ -87,7 +90,6 @@ import {
   getArchiveShortcutLabel,
   getHistoryShortcutLabels,
   isSoundDndActive,
-  prefersReducedMotionWeb,
   setSoundDndMinutes,
   subscribeSidebarKeyboardShortcuts,
   subscribeWebOverlayDismiss,
@@ -113,33 +115,22 @@ interface PendingDropConfirmation {
   targetLabel: string;
 }
 
-interface MeasurableNode {
-  measureInWindow?: (
-    callback: (x: number, y: number, width: number, height: number) => void,
-  ) => void;
-}
+const EXPAND_SCROLL_SETTLE_MS = 60;
 
-interface ScrollableNode extends MeasurableNode {
-  scrollTo?: (options: { y: number; animated?: boolean }) => void;
-}
-
-function measureVerticalSpan(node: unknown): Promise<{ y: number; height: number } | null> {
-  const fn = (node as MeasurableNode | null)?.measureInWindow?.bind(node);
-  if (!fn) {
-    return Promise.resolve(null);
+function resolveRowRef(
+  key: string,
+  activeKey: string | null,
+  latestKey: string | undefined,
+  setActive: (node: unknown) => void,
+  setLatest: (node: unknown) => void,
+): ((node: unknown) => void) | undefined {
+  if (key === activeKey) {
+    return setActive;
   }
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(null), 300);
-    try {
-      fn((_x, y, _w, height) => {
-        clearTimeout(timer);
-        resolve({ y, height });
-      });
-    } catch {
-      clearTimeout(timer);
-      resolve(null);
-    }
-  });
+  if (key === latestKey) {
+    return setLatest;
+  }
+  return undefined;
 }
 
 export const TeamCollabSidebar = memo(function TeamCollabSidebar({
@@ -896,13 +887,11 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     [closeAllMenus, dismiss, layout.compact, navigation, workspaceRefsByKey],
   );
 
-  // Locate Active Workspace state & scroll measurement
+  // Jump-to-row pills: the active workspace and the most recently active ("Latest") one
   const scrollListRef = useRef<ScrollableNode | null>(null);
-  const activeRowNodeRef = useRef<unknown>(null);
-  const scrollOffsetYRef = useRef(0);
-  const checkScheduledRef = useRef(false);
-  const pendingScrollAfterExpandRef = useRef(false);
-  const [isActiveOffscreen, setIsActiveOffscreen] = useState(false);
+  const lastScrollYRef = useRef(0);
+  const pendingJumpTargetRef = useRef<"active" | "latest" | null>(null);
+  const [expandedGroups, setExpandedGroups] = useState<ReadonlySet<string>>(() => new Set());
 
   const activeSection = useMemo(
     () =>
@@ -920,95 +909,97 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     collapsedSet.has(activeSection.id),
   );
 
-  const checkActiveVisibility = useCallback(() => {
-    if (checkScheduledRef.current) {
-      return;
-    }
-    checkScheduledRef.current = true;
-    const run = () => {
-      checkScheduledRef.current = false;
-      if (!activeListed || isActiveSectionCollapsed) {
-        setIsActiveOffscreen(false);
-        return;
-      }
-      void Promise.all([
-        measureVerticalSpan(activeRowNodeRef.current),
-        measureVerticalSpan(scrollListRef.current),
-      ]).then(([rowSpan, listSpan]) => {
-        if (!rowSpan || !listSpan || listSpan.height <= 0 || rowSpan.height <= 0) {
-          setIsActiveOffscreen(false);
-          return;
-        }
-        const outOfBounds =
-          rowSpan.y + rowSpan.height <= listSpan.y || rowSpan.y >= listSpan.y + listSpan.height;
-        setIsActiveOffscreen(outOfBounds);
-      });
-    };
-    if (typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(run);
-    } else {
-      setTimeout(run, 16);
-    }
-  }, [activeListed, isActiveSectionCollapsed]);
+  const latestSectionItem = useMemo(
+    () => findLatestSectionItem(sections, activeWorkspaceKey),
+    [activeWorkspaceKey, sections],
+  );
+  const latestSection = useMemo(
+    () =>
+      latestSectionItem
+        ? (sections.find((sec) => sec.id === latestSectionItem.sectionId) ?? null)
+        : null,
+    [latestSectionItem, sections],
+  );
+  const isLatestSectionCollapsed = Boolean(
+    latestSection &&
+    prefs.groupBy !== "none" &&
+    !isSearchOrFilterActive &&
+    collapsedSet.has(latestSection.id),
+  );
 
-  const scrollActiveIntoCenter = useCallback(async () => {
-    const [rowSpan, listSpan] = await Promise.all([
-      measureVerticalSpan(activeRowNodeRef.current),
-      measureVerticalSpan(scrollListRef.current),
-    ]);
-    if (!rowSpan || !listSpan || listSpan.height <= 0) {
-      return;
-    }
-    const targetY = Math.max(
-      0,
-      Math.round(
-        scrollOffsetYRef.current +
-          (rowSpan.y - listSpan.y) -
-          Math.max(0, (listSpan.height - rowSpan.height) / 2),
-      ),
-    );
-    scrollListRef.current?.scrollTo?.({
-      y: targetY,
-      animated: !prefersReducedMotionWeb(),
+  const activeJump = useJumpToRow(
+    scrollListRef,
+    activeListed && !isActiveSectionCollapsed,
+    activeWorkspaceKey,
+  );
+  const latestJump = useJumpToRow(
+    scrollListRef,
+    latestSectionItem !== null && latestSection !== null && !isLatestSectionCollapsed,
+    latestSectionItem?.key ?? null,
+  );
+
+  const sectionCapFor = useCallback(
+    (section: SidebarGroupSection): number =>
+      isSearchOrFilterActive || expandedGroups.has(section.id) ? 0 : prefs.sectionRowLimit,
+    [expandedGroups, isSearchOrFilterActive, prefs.sectionRowLimit],
+  );
+
+  const handleShowMore = useCallback((sectionId: string) => {
+    setExpandedGroups((prev) => {
+      if (prev.has(sectionId)) {
+        return prev;
+      }
+      const next = new Set(prev);
+      next.add(sectionId);
+      return next;
     });
   }, []);
 
-  useEffect(() => {
-    checkActiveVisibility();
-  }, [activeWorkspaceKey, checkActiveVisibility, sections.length]);
+  const activeJumpRef = useRef(activeJump.jump);
+  activeJumpRef.current = activeJump.jump;
+  const latestJumpRef = useRef(latestJump.jump);
+  latestJumpRef.current = latestJump.jump;
 
   useEffect(() => {
-    if (!pendingScrollAfterExpandRef.current || isActiveSectionCollapsed) {
+    const target = pendingJumpTargetRef.current;
+    if (target === null) {
       return;
     }
-    pendingScrollAfterExpandRef.current = false;
+    if (target === "active" ? isActiveSectionCollapsed : isLatestSectionCollapsed) {
+      return;
+    }
+    pendingJumpTargetRef.current = null;
     const timer = setTimeout(() => {
-      void scrollActiveIntoCenter().then(checkActiveVisibility);
-    }, 60);
+      (target === "active" ? activeJumpRef : latestJumpRef).current();
+    }, EXPAND_SCROLL_SETTLE_MS);
     return () => clearTimeout(timer);
-  }, [checkActiveVisibility, isActiveSectionCollapsed, scrollActiveIntoCenter]);
+  }, [isActiveSectionCollapsed, isLatestSectionCollapsed]);
 
   const handleJumpToActive = useCallback(() => {
     if (!activeSection) return;
     if (isActiveSectionCollapsed) {
-      pendingScrollAfterExpandRef.current = true;
+      pendingJumpTargetRef.current = "active";
       toggleCollapsedGroup(activeSection.id);
       return;
     }
-    void scrollActiveIntoCenter().then(checkActiveVisibility);
-  }, [activeSection, checkActiveVisibility, isActiveSectionCollapsed, scrollActiveIntoCenter]);
+    activeJump.jump();
+  }, [activeJump, activeSection, isActiveSectionCollapsed]);
 
-  const setActiveRowNode = useCallback(
-    (node: unknown) => {
-      activeRowNodeRef.current = node;
-      if (node) {
-        checkActiveVisibility();
-      }
-    },
-    [checkActiveVisibility],
-  );
+  const handleJumpToLatest = useCallback(() => {
+    if (latestSection && isLatestSectionCollapsed) {
+      pendingJumpTargetRef.current = "latest";
+      toggleCollapsedGroup(latestSection.id);
+      return;
+    }
+    latestJump.jump();
+  }, [isLatestSectionCollapsed, latestJump, latestSection]);
 
-  const showLocateActiveBtn = activeListed && (isActiveSectionCollapsed || isActiveOffscreen);
+  const setActiveRowNode = activeJump.setRow;
+  const setLatestRowNode = latestJump.setRow;
+
+  const showActivePill =
+    activeListed && (isActiveSectionCollapsed || activeJump.offscreen !== null);
+  const showLatestPill = !showActivePill && latestJump.offscreen !== null;
 
   const shortcutLabels = useMemo(
     () => getHistoryShortcutLabels(prefs.useBracketHistoryShortcuts),
@@ -1054,6 +1045,18 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     ],
     [t],
   );
+
+  const sectionRowLimitOptions: readonly { value: number; label: string }[] = useMemo(() => {
+    const presets = [3, 5, SIDEBAR_SECTION_ROW_LIMIT_DEFAULT, 10, 15];
+    if (prefs.sectionRowLimit > 0 && !presets.includes(prefs.sectionRowLimit)) {
+      presets.push(prefs.sectionRowLimit);
+      presets.sort((a, b) => a - b);
+    }
+    return [
+      { value: 0, label: t("sidebarView.sectionRowsAll") },
+      ...presets.map((value) => ({ value, label: String(value) })),
+    ];
+  }, [prefs.sectionRowLimit, t]);
 
   const customFieldToggleOptions: ReadonlyArray<{
     key: keyof SidebarCustomFields;
@@ -1326,8 +1329,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   );
 
   const renderSectionRows = useCallback(
-    (section: SidebarGroupSection) => {
-      if (section.items.length === 0) {
+    (section: SidebarGroupSection, items: readonly SidebarWorkspaceItem[]) => {
+      if (items.length === 0) {
         return (
           <View style={styles.emptyDropPlaceholder}>
             <Text
@@ -1341,7 +1344,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       const hideOwnerInRow =
         prefs.groupBy === "owner" &&
         (section.kind === "mine" || section.kind === "member" || section.kind === "bot");
-      return section.items.map((wsItem) => {
+      return items.map((wsItem) => {
         const isRowMenuOpen = activeRowMenuKey === wsItem.key;
         return (
           <SidebarWorkspaceRow
@@ -1365,7 +1368,13 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             nowMs={nowMs}
             theme={theme}
             layout={layout}
-            activeRowRef={wsItem.key === activeWorkspaceKey ? setActiveRowNode : undefined}
+            activeRowRef={resolveRowRef(
+              wsItem.key,
+              activeWorkspaceKey,
+              latestSectionItem?.key,
+              setActiveRowNode,
+              setLatestRowNode,
+            )}
             menuRowRef={isRowMenuOpen ? setOpenMenuRowNode : undefined}
             onToggleMenu={handleToggleRowMenu}
             onOpenWorkspace={handleOpenWorkspaceItem}
@@ -1391,6 +1400,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       isOwnerDragMode,
       labelColorsByHost,
       layout,
+      latestSectionItem,
       membersByHost,
       nowMs,
       prefs.customFields,
@@ -1398,6 +1408,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       prefs.labelLimit,
       prefs.titleLines,
       setActiveRowNode,
+      setLatestRowNode,
       setOpenMenuRowNode,
       t,
       theme,
@@ -1515,6 +1526,13 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       }
 
       if (!isCollapsed) {
+        const cap = sectionCapFor(sec);
+        const capped = capSectionItems(sec.items, cap);
+        const activeIndex = sec.items.findIndex((it) => it.key === activeWorkspaceKey);
+        const activeItem =
+          activeIndex >= capped.visible.length ? sec.items[activeIndex] : undefined;
+        const visibleItems = activeItem ? [...capped.visible, activeItem] : capped.visible;
+        const hiddenCount = sec.items.length - visibleItems.length;
         entries.push({
           key: `body:${sec.id}`,
           sticky: false,
@@ -1527,7 +1545,17 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               theme={theme}
               onDropWorkspace={handleDropWorkspaceOnSection}
             >
-              <View style={styles.sectionRowsStack}>{renderSectionRows(sec)}</View>
+              <View style={styles.sectionRowsStack}>
+                {renderSectionRows(sec, visibleItems)}
+                {hiddenCount > 0 ? (
+                  <ShowMoreRow
+                    hiddenCount={hiddenCount}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() => handleShowMore(sec.id)}
+                  />
+                ) : null}
+              </View>
             </OwnerDropTargetSlot>
           ),
         });
@@ -1537,11 +1565,13 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     return entries;
   }, [
     activeRowMenuKey,
+    activeWorkspaceKey,
     closeAllMenus,
     collapsedSet,
     emptyStateView,
     handleDropWorkspaceOnSection,
     handleOpenUsageForMember,
+    handleShowMore,
     isCompactOrTouch,
     isDark,
     isOwnerDragMode,
@@ -1550,6 +1580,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     prefs.groupBy,
     renderSectionRows,
     resolveSectionTitle,
+    sectionCapFor,
     sections,
     theme,
   ]);
@@ -2167,6 +2198,28 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                   theme={theme}
                   onPress={() => updatePrefs((prev) => ({ stickyHeaders: !prev.stickyHeaders }))}
                 />
+
+                <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("sidebarView.sectionRowsHeading")}
+                </Text>
+                {sectionRowLimitOptions.map((opt) => (
+                  <DropdownChoiceItem
+                    key={opt.value}
+                    icon={prefs.sectionRowLimit === opt.value ? "Check" : undefined}
+                    label={opt.label}
+                    selected={prefs.sectionRowLimit === opt.value}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() => {
+                      setExpandedGroups(new Set());
+                      updatePrefs({ sectionRowLimit: opt.value });
+                    }}
+                  />
+                ))}
               </ScrollView>
             ) : null}
 
@@ -2381,18 +2434,25 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         scrollEventThrottle={32}
         onScroll={(event: NativeSyntheticEvent<NativeScrollEvent>) => {
           const nextY = event.nativeEvent.contentOffset.y;
-          const deltaY = Math.abs(nextY - scrollOffsetYRef.current);
-          scrollOffsetYRef.current = nextY;
+          const deltaY = Math.abs(nextY - lastScrollYRef.current);
+          lastScrollYRef.current = nextY;
           if (deltaY > 1) {
             if (hasAnyMenuOpen) {
               closeAllMenus();
             }
             dismissActiveFloatingDetailCard();
           }
-          checkActiveVisibility();
+          activeJump.onScroll(nextY);
+          latestJump.onScroll(nextY);
         }}
-        onLayout={checkActiveVisibility}
-        onContentSizeChange={checkActiveVisibility}
+        onLayout={() => {
+          activeJump.remeasure();
+          latestJump.remeasure();
+        }}
+        onContentSizeChange={() => {
+          activeJump.remeasure();
+          latestJump.remeasure();
+        }}
         keyboardShouldPersistTaps="handled"
         stickyHeaderIndices={
           prefs.stickyHeaders && scrollHeaderIndices.length > 0 ? scrollHeaderIndices : undefined
@@ -2421,16 +2481,32 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         ))}
       </ScrollView>
 
-      {/* Floating Locate Active Workspace Button */}
-      {showLocateActiveBtn ? (
-        <View pointerEvents="box-none" style={styles.locateBtnContainer}>
-          <LocateActiveButton
-            label={t("sidebarView.locateActive")}
-            isCompactOrTouch={isCompactOrTouch}
-            theme={theme}
-            onPress={handleJumpToActive}
-          />
-        </View>
+      {/* Floating jump pills: back to the active or latest workspace when it is out of view */}
+      {showActivePill || showLatestPill ? (
+        <JumpPills>
+          {showActivePill ? (
+            <JumpPill
+              key="active"
+              label={t("sidebarView.jumpActive")}
+              accessibilityLabel={t("sidebarView.locateActive")}
+              direction={activeJump.offscreen}
+              isCompactOrTouch={isCompactOrTouch}
+              theme={theme}
+              onPress={handleJumpToActive}
+            />
+          ) : null}
+          {showLatestPill ? (
+            <JumpPill
+              key="latest"
+              label={t("sidebarView.jumpLatest")}
+              accessibilityLabel={t("sidebarView.locateLatest")}
+              direction={latestJump.offscreen}
+              isCompactOrTouch={isCompactOrTouch}
+              theme={theme}
+              onPress={handleJumpToLatest}
+            />
+          ) : null}
+        </JumpPills>
       ) : null}
     </View>
   );
@@ -3071,19 +3147,21 @@ const DropdownChoiceItem = memo(function DropdownChoiceItem({
   );
 });
 
-const LocateActiveButton = memo(function LocateActiveButton({
-  label,
+const ShowMoreRow = memo(function ShowMoreRow({
+  hiddenCount,
   isCompactOrTouch,
   theme,
   onPress,
 }: {
-  label: string;
+  hiddenCount: number;
   isCompactOrTouch: boolean;
   theme: PluginTheme;
   onPress(): void;
 }) {
+  const { t } = useTranslation(messages);
+  const label = t("sidebarView.showMoreRows", { count: hiddenCount });
   const [hovered, setHovered] = useState(false);
-  const size = isCompactOrTouch ? 40 : 32;
+  const contentColor = hovered ? theme.colors.foreground : theme.colors.foregroundMuted;
 
   return (
     <Pressable
@@ -3093,22 +3171,13 @@ const LocateActiveButton = memo(function LocateActiveButton({
       onHoverOut={() => setHovered(false)}
       onPress={onPress}
       style={({ pressed }) => [
-        styles.locateBtn,
-        {
-          width: size,
-          height: size,
-          borderRadius: size / 2,
-          backgroundColor: hovered ? theme.colors.surface2 : theme.colors.surface1,
-          borderColor: theme.colors.border,
-        },
+        styles.showMoreRow,
+        { minHeight: isCompactOrTouch ? 32 : 26 },
         pressed && styles.pressedDim,
       ]}
     >
-      <Icon
-        name="LocateFixed"
-        size={15}
-        color={hovered ? theme.colors.foreground : theme.colors.foregroundMuted}
-      />
+      <Icon name="ChevronDown" size={12} color={contentColor} />
+      <Text style={[styles.showMoreText, { color: contentColor }]}>{label}</Text>
     </Pressable>
   );
 });
@@ -3500,17 +3569,17 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     paddingTop: 4,
   },
-  locateBtnContainer: {
-    position: "absolute",
-    right: 12,
-    bottom: 12,
-    zIndex: 30,
-  },
-  locateBtn: {
-    borderWidth: 1,
+  showMoreRow: {
+    flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    elevation: 4,
+    gap: 4,
+    marginHorizontal: 6,
+    marginTop: 2,
+    borderRadius: 6,
+  },
+  showMoreText: {
+    fontSize: 11,
   },
   disabledDim: {
     opacity: 0.5,

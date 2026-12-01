@@ -55,6 +55,7 @@ describe("persisted settings schemas & evolution guards", () => {
       titleLines: 1,
       densityMode: "standard",
       labelLimit: "2",
+      sectionRowLimit: 6,
       stickyHeaders: false,
       pinnedKeys: ["host-a:ws-1"],
       collapsedGroups: ["owner:alice"],
@@ -156,6 +157,7 @@ describe("persisted settings schemas & evolution guards", () => {
       densityMode: "standard",
       densityModeUserSet: false,
       labelLimit: "2",
+      sectionRowLimit: 6,
       customFields: {
         ...DEFAULT_SIDEBAR_CUSTOM_FIELDS,
         showProjectBranch: true,

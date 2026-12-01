@@ -443,6 +443,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       densityModeUserSet: false,
       customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
       labelLimit: "2",
+      sectionRowLimit: 6,
       soundPrefs: {
         ...DEFAULT_DEVICE_SOUND_PREFERENCES,
         customScope: {
@@ -827,6 +828,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       densityModeUserSet: true,
       customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
       labelLimit: "2",
+      sectionRowLimit: 10,
       soundPrefs: {
         ...DEFAULT_DEVICE_SOUND_PREFERENCES,
         customScope: {

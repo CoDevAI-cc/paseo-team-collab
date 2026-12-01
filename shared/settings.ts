@@ -404,6 +404,16 @@ export type SidebarDensityMode = z.infer<typeof SidebarDensityModeSchema>;
 export const SidebarLabelLimitSchema = z.enum(["1", "2", "3", "all"]);
 export type SidebarLabelLimit = z.infer<typeof SidebarLabelLimitSchema>;
 
+/** Most rows a grouped section shows before the rest wait behind "Show more"; 0 disables the cap. */
+export const SIDEBAR_SECTION_ROW_LIMIT_MIN = 0;
+export const SIDEBAR_SECTION_ROW_LIMIT_MAX = 99;
+export const SIDEBAR_SECTION_ROW_LIMIT_DEFAULT = 6;
+export const SidebarSectionRowLimitSchema = z
+  .number()
+  .int()
+  .min(SIDEBAR_SECTION_ROW_LIMIT_MIN)
+  .max(SIDEBAR_SECTION_ROW_LIMIT_MAX);
+
 export const SidebarCustomFieldsSchema = z.object({
   showProjectBranch: z.boolean().catch(true).default(true),
   showProgressAndElapsed: z.boolean().catch(true).default(true),
@@ -457,6 +467,9 @@ export const SidebarDevicePreferencesSchema = z.object({
     ...DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   })).default(() => ({ ...DEFAULT_SIDEBAR_CUSTOM_FIELDS })),
   labelLimit: SidebarLabelLimitSchema.catch("2").default("2"),
+  sectionRowLimit: SidebarSectionRowLimitSchema.catch(SIDEBAR_SECTION_ROW_LIMIT_DEFAULT).default(
+    SIDEBAR_SECTION_ROW_LIMIT_DEFAULT,
+  ),
   soundPrefs: DeviceSoundPreferencesSchema.catch(() =>
     cloneDefaultDeviceSoundPreferences(),
   ).default(() => cloneDefaultDeviceSoundPreferences()),
@@ -477,6 +490,7 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     densityModeUserSet: false,
     customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
     labelLimit: "2",
+    sectionRowLimit: SIDEBAR_SECTION_ROW_LIMIT_DEFAULT,
     soundPrefs: cloneDefaultDeviceSoundPreferences(),
   },
 );

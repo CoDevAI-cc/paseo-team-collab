@@ -7,6 +7,7 @@ import {
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
   DeviceSoundPreferencesSchema,
+  SIDEBAR_SECTION_ROW_LIMIT_MAX,
   SidebarDevicePreferencesSchema,
   sidebarDevicePreferencesSettings,
   type DeviceSoundPreferences,
@@ -38,6 +39,7 @@ export interface SidebarPreferences {
   densityModeUserSet: boolean;
   customFields: SidebarCustomFields;
   labelLimit: SidebarLabelLimit;
+  sectionRowLimit: number;
   soundPrefs: DeviceSoundPreferences;
 }
 
@@ -316,6 +318,7 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     densityModeUserSet: prefs.densityModeUserSet,
     customFields: cloneCustomFields(prefs.customFields),
     labelLimit: prefs.labelLimit,
+    sectionRowLimit: prefs.sectionRowLimit,
     soundPrefs: cloneSoundPrefs(prefs.soundPrefs),
   };
 }
@@ -345,6 +348,15 @@ function isDensityMode(val: unknown): val is SidebarDensityMode {
 
 function isLabelLimit(val: unknown): val is SidebarLabelLimit {
   return val === "1" || val === "2" || val === "3" || val === "all";
+}
+
+function normalizeSectionRowLimit(val: unknown): number {
+  return typeof val === "number" &&
+    Number.isInteger(val) &&
+    val >= 0 &&
+    val <= SIDEBAR_SECTION_ROW_LIMIT_MAX
+    ? val
+    : DEFAULT_SIDEBAR_PREFERENCES.sectionRowLimit;
 }
 
 function sanitizeStringArray(val: unknown): string[] {
@@ -420,6 +432,7 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
     labelLimit: isLabelLimit(obj.labelLimit)
       ? obj.labelLimit
       : DEFAULT_SIDEBAR_PREFERENCES.labelLimit,
+    sectionRowLimit: normalizeSectionRowLimit(obj.sectionRowLimit),
     soundPrefs: normalizeSoundPrefs(obj.soundPrefs),
   };
 }
@@ -460,6 +473,7 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     a.densityMode === b.densityMode &&
     a.densityModeUserSet === b.densityModeUserSet &&
     a.labelLimit === b.labelLimit &&
+    a.sectionRowLimit === b.sectionRowLimit &&
     customFieldsEqual(a.customFields, b.customFields) &&
     soundPrefsEqual(a.soundPrefs, b.soundPrefs) &&
     stringArraysEqual(a.pinnedKeys, b.pinnedKeys) &&
@@ -527,6 +541,9 @@ function diffSidebarPreferences(
     diff.densityModeUserSet = next.densityModeUserSet;
   }
   if (prev.labelLimit !== next.labelLimit) diff.labelLimit = next.labelLimit;
+  if (prev.sectionRowLimit !== next.sectionRowLimit) {
+    diff.sectionRowLimit = next.sectionRowLimit;
+  }
   if (!stringArraysEqual(prev.pinnedKeys, next.pinnedKeys)) diff.pinnedKeys = [...next.pinnedKeys];
   if (!stringArraysEqual(prev.collapsedGroups, next.collapsedGroups)) {
     diff.collapsedGroups = [...next.collapsedGroups];
