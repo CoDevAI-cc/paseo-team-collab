@@ -1564,7 +1564,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     prefs.textSize !== "standard" ||
     prefs.rowHeight !== "standard" ||
     prefs.indentation !== "standard" ||
-    !prefs.stickyHeaders ||
+    (Platform.OS === "web" && !prefs.stickyHeaders) ||
     prefs.collapsedByDefault ||
     prefs.openTopWorkspaceOn !== "off" ||
     prefs.sectionAgeLimitDays !== SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT;
@@ -3014,7 +3014,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   );
 
   const topMergedPrompt = mergedPrPrompts[0] ?? null;
-  const filterIndicatorCount = activeFacetCount > 0 ? activeFacetCount : secondaryAlertCount;
+  const filterIndicatorCount = activeFacetCount;
   const filterHasWarnDot = activeFacetCount === 0 && secondaryAlertCount > 0;
 
   const menuGroup = useMemo(
@@ -3769,14 +3769,16 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                 ) : null}
 
                 <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
-                <DropdownChoiceItem
-                  icon={prefs.stickyHeaders ? "Check" : undefined}
-                  label={t("sidebarView.stickyHeadersToggle")}
-                  selected={prefs.stickyHeaders}
-                  isCompactOrTouch={isCompactOrTouch}
-                  theme={theme}
-                  onPress={() => updatePrefs((prev) => ({ stickyHeaders: !prev.stickyHeaders }))}
-                />
+                {Platform.OS === "web" ? (
+                  <DropdownChoiceItem
+                    icon={prefs.stickyHeaders ? "Check" : undefined}
+                    label={t("sidebarView.stickyHeadersToggle")}
+                    selected={prefs.stickyHeaders}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() => updatePrefs((prev) => ({ stickyHeaders: !prev.stickyHeaders }))}
+                  />
+                ) : null}
                 <DropdownChoiceItem
                   icon={prefs.collapsedByDefault ? "Check" : undefined}
                   label={t("sidebarView.collapsedByDefaultToggle")}
@@ -4089,7 +4091,9 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         }}
         keyboardShouldPersistTaps="handled"
         stickyHeaderIndices={
-          prefs.stickyHeaders && scrollHeaderIndices.length > 0 ? scrollHeaderIndices : undefined
+          Platform.OS === "web" && prefs.stickyHeaders && scrollHeaderIndices.length > 0
+            ? scrollHeaderIndices
+            : undefined
         }
         style={styles.listScroll}
         contentContainerStyle={styles.listScrollContent}
@@ -4104,7 +4108,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                     {
                       zIndex: entry.zIndex,
                       backgroundColor: theme.colors.surface0,
-                      borderBottomColor: prefs.stickyHeaders ? theme.colors.border : "transparent",
+                      borderBottomColor:
+                        Platform.OS === "web" && prefs.stickyHeaders
+                          ? theme.colors.border
+                          : "transparent",
                     },
                   ]
                 : [styles.sectionBodySlot, { zIndex: entry.zIndex }]
@@ -4875,16 +4882,29 @@ const FilterMenuTrigger = memo(function FilterMenuTrigger({
   const size = isCompactOrTouch ? 32 : 26;
   const hasCount = alertCount > 0;
 
-  let accentColor = theme.colors.accent;
-  if (warnTone) {
-    accentColor = theme.colors.statusWarning;
-  }
+  const accentColor = theme.colors.accent;
 
   let iconColor = theme.colors.foregroundMuted;
   if (hasCount) {
     iconColor = accentColor;
   } else if (hovered || active) {
     iconColor = theme.colors.foreground;
+  }
+
+  let badgeNode: React.ReactNode = null;
+  if (hasCount) {
+    badgeNode = (
+      <Text
+        numberOfLines={1}
+        style={[styles.filterSegmentCount, { color: accentColor, fontFamily: mono }]}
+      >
+        {alertCount}
+      </Text>
+    );
+  } else if (warnTone) {
+    badgeNode = (
+      <View style={[styles.toolbarBadgeDot, { backgroundColor: theme.colors.statusWarning }]} />
+    );
   }
 
   return (
@@ -4910,14 +4930,7 @@ const FilterMenuTrigger = memo(function FilterMenuTrigger({
       ]}
     >
       <Icon name="ListFilter" size={14} color={iconColor} />
-      {hasCount ? (
-        <Text
-          numberOfLines={1}
-          style={[styles.filterSegmentCount, { color: accentColor, fontFamily: mono }]}
-        >
-          {alertCount}
-        </Text>
-      ) : null}
+      {badgeNode}
     </Pressable>
   );
 });
@@ -5997,6 +6010,7 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   filterMenuTrigger: {
+    position: "relative",
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",

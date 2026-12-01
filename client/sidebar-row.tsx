@@ -1849,6 +1849,11 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
 
   let guardMarkerNode: React.ReactNode = null;
   if (item.guard?.commitPushBlocked) {
+    const isSharedMainBlock = item.guard.blockReason === "shared_main_checkout";
+    const badgeColor = isSharedMainBlock ? theme.colors.statusWarning : theme.colors.statusDanger;
+    const badgeText = isSharedMainBlock
+      ? t("sidebarRow.sharedDirBadge")
+      : t("sidebarRow.commitBlockedBadge");
     guardMarkerNode = (
       <View
         style={[
@@ -1859,12 +1864,12 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
           },
         ]}
       >
-        <Icon name="ShieldAlert" size={metaIconSize} color={theme.colors.statusDanger} />
+        <Icon name="ShieldAlert" size={metaIconSize} color={badgeColor} />
         <Text
           numberOfLines={1}
-          style={[styles.inlinePillText, pillTextStyle, { color: theme.colors.statusDanger }]}
+          style={[styles.inlinePillText, pillTextStyle, { color: badgeColor }]}
         >
-          {t("sidebarRow.commitBlockedBadge")}
+          {badgeText}
         </Text>
       </View>
     );

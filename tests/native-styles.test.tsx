@@ -538,28 +538,14 @@ describe("native-safe styles across all client UI surfaces", () => {
       const scrollNodes = sidebarTree.root.findAll(
         (node) =>
           typeof node.type !== "string" &&
-          Array.isArray((node.props as { stickyHeaderIndices?: unknown }).stickyHeaderIndices),
+          (node.props as { keyboardShouldPersistTaps?: unknown }).keyboardShouldPersistTaps ===
+            "handled",
       );
       expect(scrollNodes.length).toBeGreaterThan(0);
       for (const scrollNode of scrollNodes) {
-        const indices = (scrollNode.props as { stickyHeaderIndices: number[] }).stickyHeaderIndices;
-        const childViews = React.Children.toArray(
-          (scrollNode.props as { children?: React.ReactNode }).children,
-        ).filter((c): c is React.ReactElement<{ style?: unknown }> => React.isValidElement(c));
-        for (const stickyIdx of indices) {
-          const slot = childViews[stickyIdx];
-          expect(slot, `Missing stickyHeaderSlot at index ${stickyIdx}`).toBeTruthy();
-          const slotFlat = StyleSheet.flatten(slot!.props.style as never) as Record<
-            string,
-            unknown
-          >;
-          expect(slotFlat.position).not.toBe("sticky");
-          expect(slotFlat.borderRadius ?? 0).toBe(0);
-          expect(slotFlat.borderTopLeftRadius ?? 0).toBe(0);
-          expect(slotFlat.borderTopRightRadius ?? 0).toBe(0);
-          expect(slotFlat.borderBottomLeftRadius ?? 0).toBe(0);
-          expect(slotFlat.borderBottomRightRadius ?? 0).toBe(0);
-        }
+        expect((scrollNode.props as { stickyHeaderIndices?: unknown }).stickyHeaderIndices).toBe(
+          undefined,
+        );
       }
 
       // 2. FlowBoardView
