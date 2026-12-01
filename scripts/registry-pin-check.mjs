@@ -81,4 +81,11 @@ if (pinned !== tagCommit) {
   );
 }
 
+const pinnedTag = typeof registry?.artifact?.tag === "string" ? registry.artifact.tag : "";
+if (pinnedTag && pinnedTag !== tag) {
+  fail(
+    `registry artifact.tag '${pinnedTag}' does not match expected '${tag}'; sync plugins/codevai-cc/team-collab.json with tag ${tag}`,
+  );
+}
+
 console.log(`OK: registry pin matches ${tag}`);
