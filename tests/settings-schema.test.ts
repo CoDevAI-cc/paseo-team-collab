@@ -56,6 +56,7 @@ describe("persisted settings schemas & evolution guards", () => {
       densityMode: "standard",
       labelLimit: "2",
       sectionRowLimit: 6,
+      sectionAgeLimitDays: 0,
       stickyHeaders: false,
       pinnedKeys: ["host-a:ws-1"],
       collapsedGroups: ["owner:alice"],
@@ -64,6 +65,18 @@ describe("persisted settings schemas & evolution guards", () => {
       customFields: DEFAULT_SIDEBAR_CUSTOM_FIELDS,
       soundPrefs: DEFAULT_DEVICE_SOUND_PREFERENCES,
     });
+
+    const parsedLabelGroup = SidebarDevicePreferencesSchema.parse({
+      groupBy: "label",
+      sectionAgeLimitDays: 30,
+    });
+    expect(parsedLabelGroup.groupBy).toBe("label");
+    expect(parsedLabelGroup.sectionAgeLimitDays).toBe(30);
+
+    const parsedInvalidAge = SidebarDevicePreferencesSchema.parse({
+      sectionAgeLimitDays: 999,
+    });
+    expect(parsedInvalidAge.sectionAgeLimitDays).toBe(0);
   });
 
   it("falls back per-field on invalid scalar, array, and nested customFields values while preserving valid siblings", () => {
@@ -158,6 +171,7 @@ describe("persisted settings schemas & evolution guards", () => {
       densityModeUserSet: false,
       labelLimit: "2",
       sectionRowLimit: 6,
+      sectionAgeLimitDays: 0,
       customFields: {
         ...DEFAULT_SIDEBAR_CUSTOM_FIELDS,
         showProjectBranch: true,

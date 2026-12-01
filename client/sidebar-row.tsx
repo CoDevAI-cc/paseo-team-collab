@@ -161,6 +161,7 @@ export interface SidebarWorkspaceRowProps {
   layout: PluginHostProps["layout"];
   activeRowRef?: (node: unknown) => void;
   menuRowRef?: (node: unknown) => void;
+  menuKey?: string;
   onToggleMenu(key: string, open: boolean): void;
   onOpenWorkspace(item: SidebarWorkspaceItem): void;
   onOpenHandoff?(item: SidebarWorkspaceItem): void;
@@ -227,6 +228,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   layout,
   activeRowRef,
   menuRowRef,
+  menuKey,
   onToggleMenu,
   onOpenWorkspace,
   onOpenHandoff,
@@ -286,13 +288,14 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const hoverOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const effectiveMenuKey = menuKey ?? item.key;
   const menuOpen = isMenuOpen;
   const latestMenuOpenRef = useRef(menuOpen);
   latestMenuOpenRef.current = menuOpen;
 
   const closeRowMenu = useCallback(() => {
-    onToggleMenu(item.key, false);
-  }, [item.key, onToggleMenu]);
+    onToggleMenu(effectiveMenuKey, false);
+  }, [effectiveMenuKey, onToggleMenu]);
 
   const dragRef = useWebWorkspaceDragSource({
     enabled:
@@ -339,13 +342,13 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   }, [clearHoverTimers]);
 
   useEffect(() => {
-    const currentKey = item.key;
+    const currentKey = effectiveMenuKey;
     return () => {
       if (latestMenuOpenRef.current) {
         onToggleMenu(currentKey, false);
       }
     };
-  }, [item.key, onToggleMenu]);
+  }, [effectiveMenuKey, onToggleMenu]);
 
   useEffect(() => {
     if (!archiveConfirmOpen) {
@@ -490,9 +493,9 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       }
       setMenuOpenedFromMain(fromMain);
       setMenuSubmode(mode);
-      onToggleMenu(item.key, true);
+      onToggleMenu(effectiveMenuKey, true);
     },
-    [item.key, onToggleMenu],
+    [effectiveMenuKey, onToggleMenu],
   );
 
   const executeAssign = useCallback(

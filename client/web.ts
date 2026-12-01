@@ -7,6 +7,7 @@ import {
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
   DeviceSoundPreferencesSchema,
+  SIDEBAR_SECTION_AGE_LIMIT_DAYS_MAX,
   SIDEBAR_SECTION_ROW_LIMIT_MAX,
   SidebarDevicePreferencesSchema,
   sidebarDevicePreferencesSettings,
@@ -40,6 +41,7 @@ export interface SidebarPreferences {
   customFields: SidebarCustomFields;
   labelLimit: SidebarLabelLimit;
   sectionRowLimit: number;
+  sectionAgeLimitDays: number;
   soundPrefs: DeviceSoundPreferences;
 }
 
@@ -319,6 +321,7 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     customFields: cloneCustomFields(prefs.customFields),
     labelLimit: prefs.labelLimit,
     sectionRowLimit: prefs.sectionRowLimit,
+    sectionAgeLimitDays: prefs.sectionAgeLimitDays,
     soundPrefs: cloneSoundPrefs(prefs.soundPrefs),
   };
 }
@@ -330,6 +333,7 @@ function isSidebarGroupBy(val: unknown): val is SidebarGroupBy {
     val === "project" ||
     val === "pr" ||
     val === "status" ||
+    val === "label" ||
     val === "none"
   );
 }
@@ -357,6 +361,15 @@ function normalizeSectionRowLimit(val: unknown): number {
     val <= SIDEBAR_SECTION_ROW_LIMIT_MAX
     ? val
     : DEFAULT_SIDEBAR_PREFERENCES.sectionRowLimit;
+}
+
+function normalizeSectionAgeLimitDays(val: unknown): number {
+  return typeof val === "number" &&
+    Number.isInteger(val) &&
+    val >= 0 &&
+    val <= SIDEBAR_SECTION_AGE_LIMIT_DAYS_MAX
+    ? val
+    : DEFAULT_SIDEBAR_PREFERENCES.sectionAgeLimitDays;
 }
 
 function sanitizeStringArray(val: unknown): string[] {
@@ -433,6 +446,7 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
       ? obj.labelLimit
       : DEFAULT_SIDEBAR_PREFERENCES.labelLimit,
     sectionRowLimit: normalizeSectionRowLimit(obj.sectionRowLimit),
+    sectionAgeLimitDays: normalizeSectionAgeLimitDays(obj.sectionAgeLimitDays),
     soundPrefs: normalizeSoundPrefs(obj.soundPrefs),
   };
 }
@@ -474,6 +488,7 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     a.densityModeUserSet === b.densityModeUserSet &&
     a.labelLimit === b.labelLimit &&
     a.sectionRowLimit === b.sectionRowLimit &&
+    a.sectionAgeLimitDays === b.sectionAgeLimitDays &&
     customFieldsEqual(a.customFields, b.customFields) &&
     soundPrefsEqual(a.soundPrefs, b.soundPrefs) &&
     stringArraysEqual(a.pinnedKeys, b.pinnedKeys) &&
@@ -543,6 +558,9 @@ function diffSidebarPreferences(
   if (prev.labelLimit !== next.labelLimit) diff.labelLimit = next.labelLimit;
   if (prev.sectionRowLimit !== next.sectionRowLimit) {
     diff.sectionRowLimit = next.sectionRowLimit;
+  }
+  if (prev.sectionAgeLimitDays !== next.sectionAgeLimitDays) {
+    diff.sectionAgeLimitDays = next.sectionAgeLimitDays;
   }
   if (!stringArraysEqual(prev.pinnedKeys, next.pinnedKeys)) diff.pinnedKeys = [...next.pinnedKeys];
   if (!stringArraysEqual(prev.collapsedGroups, next.collapsedGroups)) {

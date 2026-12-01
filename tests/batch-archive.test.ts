@@ -4,6 +4,7 @@ import {
   classifyBatchArchiveCandidate,
   evaluateAuthoritativeMergeTransition,
   reconcileAuthoritativeMergeTransitions,
+  selectIdleOverDaysKeys,
   selectSafeCleanMergedKeys,
   summarizeBatchArchiveSelection,
   verifyWorkspaceArchiveResult,
@@ -68,8 +69,8 @@ function makeItem(
     runningAgentCount: overrides.runningAgentCount ?? 0,
     labels: overrides.labels ?? [],
     createdAtMs: 1_700_000_000_000,
-    lastActivityAtMs: 1_700_000_000_000,
-    pinned: false,
+    lastActivityAtMs: overrides.lastActivityAtMs ?? 1_700_000_000_000,
+    pinned: overrides.pinned ?? false,
     changeRequest:
       overrides.changeRequest !== undefined
         ? overrides.changeRequest
@@ -317,5 +318,38 @@ describe("shared/batch-archive — lazy authoritative PR merge baseline & batch 
       error: "Uncommitted changes present",
     });
     expect(verifyWorkspaceArchiveResult({ error: null, archivedAt: null }).ok).toBe(false);
+  });
+
+  it("selects idle workspaces older than N days while protecting pinned, active, running, needs_input, and open/draft PRs", () => {
+    const nowMs = Date.UTC(2026, 11, 1, 12, 0, 0);
+    const tenDaysAgo = nowMs - 10 * 86_400_000;
+    const twoDaysAgo = nowMs - 2 * 86_400_000;
+
+    const oldSafe = makeItem({ workspaceId: "ws_old_safe", lastActivityAtMs: tenDaysAgo });
+    const oldPinned = makeItem({
+      workspaceId: "ws_old_pinned",
+      lastActivityAtMs: tenDaysAgo,
+      pinned: true,
+    });
+    const oldActive = makeItem({ workspaceId: "ws_old_active", lastActivityAtMs: tenDaysAgo });
+    const oldNeedsInput = makeItem({
+      workspaceId: "ws_old_input",
+      lastActivityAtMs: tenDaysAgo,
+      agentStatus: "needs_input",
+    });
+    const oldOpenPr = makeItem({
+      workspaceId: "ws_old_open_pr",
+      lastActivityAtMs: tenDaysAgo,
+      changeRequest: makeAuthoritativePr({ state: "open" }),
+    });
+    const recentSafe = makeItem({ workspaceId: "ws_recent_safe", lastActivityAtMs: twoDaysAgo });
+
+    const keys = selectIdleOverDaysKeys(
+      [oldSafe, oldPinned, oldActive, oldNeedsInput, oldOpenPr, recentSafe],
+      "jerry",
+      { days: 7, nowMs, activeWorkspaceKey: oldActive.key },
+    );
+
+    expect(keys).toEqual([oldSafe.key]);
   });
 });

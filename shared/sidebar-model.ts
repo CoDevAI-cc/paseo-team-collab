@@ -26,7 +26,7 @@ import {
   type WorkspaceServicePortSummary,
 } from "./forge-links.js";
 
-export type SidebarGroupBy = "owner" | "host" | "project" | "pr" | "status" | "none";
+export type SidebarGroupBy = "owner" | "host" | "project" | "pr" | "status" | "label" | "none";
 export type SidebarSortBy = "recent" | "name" | "newest";
 export type SidebarQuickFilter = "all" | "mine" | "unclaimed" | "attention" | "bot";
 export type SidebarAgentStatus = "running" | "needs_input" | "error" | "idle";
@@ -150,6 +150,7 @@ export type SidebarGroupKind =
   | "project"
   | "pr"
   | "status"
+  | "label"
   | "flat";
 
 export type SidebarPrGroupBucket = "open" | "draft" | "merged" | "closed" | "none";
@@ -162,6 +163,7 @@ export interface SidebarGroupSection {
   teamId?: string | null;
   hostId?: string | null;
   prGroup?: SidebarPrGroupBucket;
+  labelKey?: string | null;
   memberProfile?: TeamMemberProfile | null;
   runningCount: number;
   todayCostUsd?: number;
@@ -1023,6 +1025,73 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     return sections;
   }
 
+  if (groupBy === "label") {
+    const buckets = new Map<string, { title: string; items: SidebarWorkspaceItem[] }>();
+    const unlabelledItems: SidebarWorkspaceItem[] = [];
+
+    for (const item of items) {
+      const seenKeys = new Set<string>();
+      for (const rawLabel of item.labels) {
+        const trimmed = rawLabel.replace(/\s+/g, " ").trim();
+        if (!trimmed) continue;
+        const normalized = trimmed.toLowerCase();
+        if (seenKeys.has(normalized)) continue;
+        seenKeys.add(normalized);
+
+        let bucket = buckets.get(normalized);
+        if (!bucket) {
+          bucket = { title: trimmed, items: [] };
+          buckets.set(normalized, bucket);
+        }
+        bucket.items.push(item);
+      }
+
+      if (seenKeys.size === 0) {
+        unlabelledItems.push(item);
+      }
+    }
+
+    const sortedLabels = Array.from(buckets.entries()).sort(([, a], [, b]) =>
+      a.title.localeCompare(b.title),
+    );
+
+    const sections: SidebarGroupSection[] = sortedLabels.map(([normalized, bucket]) => {
+      const sortedItems = sortSidebarItems(bucket.items, sortBy);
+      const triageStats = sumSectionTriageCounts(sortedItems);
+      return {
+        id: `label:${normalized}`,
+        kind: "label",
+        labelKey: normalized,
+        title: bucket.title,
+        runningCount: countRunningWorkspaces(sortedItems),
+        ...(triageStats.actionableCount > 0
+          ? { actionableCount: triageStats.actionableCount }
+          : {}),
+        ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
+        items: sortedItems,
+      };
+    });
+
+    if (unlabelledItems.length > 0) {
+      const sortedUnlabelled = sortSidebarItems(unlabelledItems, sortBy);
+      const triageStats = sumSectionTriageCounts(sortedUnlabelled);
+      sections.push({
+        id: "label:__unlabelled__",
+        kind: "label",
+        labelKey: "__unlabelled__",
+        title: "Unlabelled",
+        runningCount: countRunningWorkspaces(sortedUnlabelled),
+        ...(triageStats.actionableCount > 0
+          ? { actionableCount: triageStats.actionableCount }
+          : {}),
+        ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
+        items: sortedUnlabelled,
+      });
+    }
+
+    return sections;
+  }
+
   // groupBy === "owner"
   const normalizedActingId = actingMemberId?.trim() ? actingMemberId.trim() : null;
   const resolvedActingTeams = normalizeTeamSet(
@@ -1236,6 +1305,51 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
   }
 
   return sections;
+}
+
+export type SidebarSectionUrgency = "needs_input" | "error" | "running";
+
+/**
+ * Resolves the highest-priority urgency state across a section's items for collapsed
+ * section dot indicators (`needs_input` > `error` > `running`, or `null` when all idle).
+ */
+export function resolveSectionUrgency(
+  items: readonly SidebarWorkspaceItem[],
+): SidebarSectionUrgency | null {
+  let hasError = false;
+  let hasRunning = false;
+
+  for (const item of items) {
+    const triage = item.triage;
+    if (
+      item.agentStatus === "needs_input" ||
+      (triage &&
+        (triage.permissionCount > 0 || triage.questionCount > 0 || triage.stopKind === "asks_user"))
+    ) {
+      return "needs_input";
+    }
+
+    const isErrorStop =
+      triage?.stopKind === "failed" ||
+      triage?.stopKind === "quota" ||
+      triage?.stopKind === "unfinished" ||
+      triage?.stopKind === "silent";
+
+    if (
+      item.agentStatus === "error" ||
+      item.handoffStatus === "changes_requested" ||
+      (item.openActionRequiredCount ?? 0) > 0 ||
+      (triage && (triage.errorCount > 0 || triage.liveIssueCount > 0 || isErrorStop))
+    ) {
+      hasError = true;
+    } else if (isWorkspaceRunning(item)) {
+      hasRunning = true;
+    }
+  }
+
+  if (hasError) return "error";
+  if (hasRunning) return "running";
+  return null;
 }
 
 export function requiresTeammateRunningConfirmation(params: {

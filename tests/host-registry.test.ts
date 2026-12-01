@@ -444,6 +444,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
       labelLimit: "2",
       sectionRowLimit: 6,
+      sectionAgeLimitDays: 0,
       soundPrefs: {
         ...DEFAULT_DEVICE_SOUND_PREFERENCES,
         customScope: {
@@ -829,6 +830,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
       labelLimit: "2",
       sectionRowLimit: 10,
+      sectionAgeLimitDays: 0,
       soundPrefs: {
         ...DEFAULT_DEVICE_SOUND_PREFERENCES,
         customScope: {

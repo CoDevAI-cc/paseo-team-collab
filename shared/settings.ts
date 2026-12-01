@@ -395,7 +395,15 @@ export function parseWorkspaceMigratedToMetadata(raw: unknown): MigratedToMetada
   return parsed.success ? parsed.data : null;
 }
 
-export const SidebarGroupBySchema = z.enum(["owner", "host", "project", "pr", "status", "none"]);
+export const SidebarGroupBySchema = z.enum([
+  "owner",
+  "host",
+  "project",
+  "pr",
+  "status",
+  "label",
+  "none",
+]);
 export const SidebarSortBySchema = z.enum(["recent", "name", "newest"]);
 export const SidebarTitleLinesSchema = z.union([z.literal(1), z.literal(2), z.literal(3)]);
 export const SidebarDensityModeSchema = z.enum(["compact", "standard", "custom"]);
@@ -413,6 +421,16 @@ export const SidebarSectionRowLimitSchema = z
   .int()
   .min(SIDEBAR_SECTION_ROW_LIMIT_MIN)
   .max(SIDEBAR_SECTION_ROW_LIMIT_MAX);
+
+/** Hide inactive workspaces older than N days behind "Show more"; 0 disables the age limit. */
+export const SIDEBAR_SECTION_AGE_LIMIT_DAYS_MIN = 0;
+export const SIDEBAR_SECTION_AGE_LIMIT_DAYS_MAX = 365;
+export const SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT = 0;
+export const SidebarSectionAgeLimitDaysSchema = z
+  .number()
+  .int()
+  .min(SIDEBAR_SECTION_AGE_LIMIT_DAYS_MIN)
+  .max(SIDEBAR_SECTION_AGE_LIMIT_DAYS_MAX);
 
 export const SidebarCustomFieldsSchema = z.object({
   showProjectBranch: z.boolean().catch(true).default(true),
@@ -470,6 +488,9 @@ export const SidebarDevicePreferencesSchema = z.object({
   sectionRowLimit: SidebarSectionRowLimitSchema.catch(SIDEBAR_SECTION_ROW_LIMIT_DEFAULT).default(
     SIDEBAR_SECTION_ROW_LIMIT_DEFAULT,
   ),
+  sectionAgeLimitDays: SidebarSectionAgeLimitDaysSchema.catch(
+    SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT,
+  ).default(SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT),
   soundPrefs: DeviceSoundPreferencesSchema.catch(() =>
     cloneDefaultDeviceSoundPreferences(),
   ).default(() => cloneDefaultDeviceSoundPreferences()),
@@ -491,6 +512,7 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
     labelLimit: "2",
     sectionRowLimit: SIDEBAR_SECTION_ROW_LIMIT_DEFAULT,
+    sectionAgeLimitDays: SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT,
     soundPrefs: cloneDefaultDeviceSoundPreferences(),
   },
 );

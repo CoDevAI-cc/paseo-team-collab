@@ -23,6 +23,7 @@ import {
   matchesSidebarSearch,
   parseWorkspaceKey,
   requiresTeammateRunningConfirmation,
+  resolveSectionUrgency,
   resolveInitialSidebarQuickFilter,
   resolveMemberTeams,
   resolveQuickFilterOnMemberHydration,
@@ -1204,5 +1205,52 @@ describe("sidebar contracts & pure domain model", () => {
       hasChangesRequested: false,
       hasPendingHandoff: true,
     });
+  });
+
+  it("groups items by normalized label with unlabelled bucket at the end", () => {
+    const bugWs = makeItem({
+      workspaceId: "ws_bug",
+      labels: ["Bug", "  bug  ", "Urgent"],
+    });
+    const featWs = makeItem({
+      workspaceId: "ws_feat",
+      labels: ["feature"],
+    });
+    const plainWs = makeItem({
+      workspaceId: "ws_plain",
+      labels: ["   "],
+    });
+
+    const sections = groupSidebarItems({
+      items: [plainWs, featWs, bugWs],
+      groupBy: "label",
+      sortBy: "recent",
+      actingMemberId: null,
+    });
+
+    expect(sections.map((s) => s.id)).toEqual([
+      "label:bug",
+      "label:feature",
+      "label:urgent",
+      "label:__unlabelled__",
+    ]);
+    expect(sections[0]?.items.map((i) => i.workspaceId)).toEqual(["ws_bug"]);
+    expect(sections[3]?.items.map((i) => i.workspaceId)).toEqual(["ws_plain"]);
+  });
+
+  it("resolves section urgency priority: needs_input > error > running > null", () => {
+    const idle = makeItem({ workspaceId: "idle", agentStatus: "idle" });
+    const running = makeItem({
+      workspaceId: "running",
+      agentStatus: "running",
+      runningAgentCount: 1,
+    });
+    const err = makeItem({ workspaceId: "err", agentStatus: "error" });
+    const input = makeItem({ workspaceId: "input", agentStatus: "needs_input" });
+
+    expect(resolveSectionUrgency([idle])).toBeNull();
+    expect(resolveSectionUrgency([idle, running])).toBe("running");
+    expect(resolveSectionUrgency([running, err])).toBe("error");
+    expect(resolveSectionUrgency([running, err, input])).toBe("needs_input");
   });
 });

@@ -5,6 +5,7 @@ import { getPaseoClient, useHosts, useTranslation } from "@getpaseo/plugin/clien
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import {
   classifyBatchArchiveCandidate,
+  selectIdleOverDaysKeys,
   selectSafeCleanMergedKeys,
   summarizeBatchArchiveSelection,
   verifyWorkspaceArchiveResult,
@@ -154,6 +155,7 @@ export interface BatchArchiveBarProps {
   itemsByKey: ReadonlyMap<string, SidebarWorkspaceItem>;
   selectedKeys: ReadonlySet<string>;
   actingMemberId: string | null;
+  activeWorkspaceKey?: string | null;
   compactLayout: boolean;
   mono: string;
   theme: PluginTheme;
@@ -166,6 +168,7 @@ export const BatchArchiveBar = memo(function BatchArchiveBar({
   itemsByKey,
   selectedKeys,
   actingMemberId,
+  activeWorkspaceKey = null,
   compactLayout,
   mono,
   theme,
@@ -233,6 +236,19 @@ export const BatchArchiveBar = memo(function BatchArchiveBar({
     setConfirmOpen(false);
     onChangeSelectedKeys(safeKeys);
   }, [actingMemberId, items, onChangeSelectedKeys, t, toast]);
+
+  const handleSelectIdleOver7Days = useCallback(() => {
+    const idleKeys = selectIdleOverDaysKeys(items, actingMemberId, {
+      days: 7,
+      activeWorkspaceKey,
+    });
+    if (idleKeys.length === 0) {
+      toast.show(t("batchArchive.noIdleCandidatesToast"), { variant: "info" });
+      return;
+    }
+    setConfirmOpen(false);
+    onChangeSelectedKeys(idleKeys);
+  }, [actingMemberId, activeWorkspaceKey, items, onChangeSelectedKeys, t, toast]);
 
   const handleExecuteArchive = useCallback(async () => {
     if (archiving || summary.executableItems.length === 0) {
@@ -465,6 +481,15 @@ export const BatchArchiveBar = memo(function BatchArchiveBar({
               theme={theme}
               compactLayout={compactLayout}
               onPress={handleSelectSafeMerged}
+            />
+            <ActionButton
+              label={t("batchArchive.selectIdleOver7dAction")}
+              variant="outline"
+              compactSize
+              disabled={archiving}
+              theme={theme}
+              compactLayout={compactLayout}
+              onPress={handleSelectIdleOver7Days}
             />
             {selectedKeys.size > 0 ? (
               <ActionButton

@@ -44,7 +44,10 @@ import {
   resolveMergedStatusColor,
 } from "../shared/identity-palette.js";
 import { capSectionItems, findLatestSectionItem } from "../shared/section-cap.js";
-import { SIDEBAR_SECTION_ROW_LIMIT_DEFAULT } from "../shared/contracts.js";
+import {
+  SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT,
+  SIDEBAR_SECTION_ROW_LIMIT_DEFAULT,
+} from "../shared/contracts.js";
 import {
   computeMemberTriageCounts,
   computeQuickFilterCounts,
@@ -57,6 +60,7 @@ import {
   resolveMemberTeams,
   resolveQuickFilterOnMemberHydration,
   resolveQuickFilterOnPerspectiveChange,
+  resolveSectionUrgency,
   type SidebarGroupBy,
   type SidebarGroupSection,
   type SidebarQuickFilter,
@@ -712,6 +716,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           if (sec.id === "status:needs_input") return t("sidebarView.statusNeedsInput");
           if (sec.id === "status:error") return t("sidebarView.statusError");
           return t("sidebarView.statusIdle");
+        case "label":
+          return sec.labelKey === "__unlabelled__" ? t("sidebarView.groupUnlabelled") : sec.title;
         default:
           return sec.title;
       }
@@ -1013,6 +1019,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       { value: "project", label: t("sidebarView.groupProject") },
       { value: "pr", label: t("sidebarView.groupPr") },
       { value: "status", label: t("sidebarView.groupStatus") },
+      { value: "label", label: t("sidebarView.groupByLabel") },
       { value: "none", label: t("sidebarView.groupNone") },
     ],
     [t],
@@ -1057,6 +1064,29 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       ...presets.map((value) => ({ value, label: String(value) })),
     ];
   }, [prefs.sectionRowLimit, t]);
+
+  const sectionAgeLimitOptions: readonly { value: number; label: string }[] = useMemo(() => {
+    const presets = [7, 14, 30, 90];
+    if (prefs.sectionAgeLimitDays > 0 && !presets.includes(prefs.sectionAgeLimitDays)) {
+      presets.push(prefs.sectionAgeLimitDays);
+      presets.sort((a, b) => a - b);
+    }
+    return [
+      { value: SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT, label: t("sidebarView.sectionAgeAll") },
+      ...presets.map((days) => ({
+        value: days,
+        label: t("sidebarView.sectionAgeDays", { days }),
+      })),
+    ];
+  }, [prefs.sectionAgeLimitDays, t]);
+
+  const alwaysVisibleSectionKeys = useMemo(() => {
+    const keys = new Set<string>(prefs.pinnedKeys);
+    if (activeWorkspaceKey) {
+      keys.add(activeWorkspaceKey);
+    }
+    return keys;
+  }, [activeWorkspaceKey, prefs.pinnedKeys]);
 
   const customFieldToggleOptions: ReadonlyArray<{
     key: keyof SidebarCustomFields;
@@ -1148,7 +1178,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     prefs.groupBy !== "owner" ||
     prefs.sortBy !== "recent" ||
     effectiveDensityMode !== defaultDensityForDevice ||
-    !prefs.stickyHeaders;
+    !prefs.stickyHeaders ||
+    prefs.sectionAgeLimitDays !== SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT;
 
   const handleSelectQuickFilter = useCallback(
     (nextFilter: SidebarQuickFilter) => {
@@ -1328,9 +1359,15 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     [closeAllMenus, dismiss, layout.compact, navigation, workspaceRefsByKey],
   );
 
+  const activeSectionId = activeSection?.id ?? null;
+  const latestSectionId = latestSection?.id ?? null;
+
   const renderSectionRows = useCallback(
     (section: SidebarGroupSection, items: readonly SidebarWorkspaceItem[]) => {
       if (items.length === 0) {
+        if (section.items.length > 0) {
+          return null;
+        }
         return (
           <View style={styles.emptyDropPlaceholder}>
             <Text
@@ -1344,8 +1381,11 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       const hideOwnerInRow =
         prefs.groupBy === "owner" &&
         (section.kind === "mine" || section.kind === "member" || section.kind === "bot");
+      const rowActiveKey = section.id === activeSectionId ? activeWorkspaceKey : null;
+      const rowLatestKey = section.id === latestSectionId ? latestSectionItem?.key : undefined;
       return items.map((wsItem) => {
-        const isRowMenuOpen = activeRowMenuKey === wsItem.key;
+        const rowMenuKey = `${section.id}\u0000${wsItem.key}`;
+        const isRowMenuOpen = activeRowMenuKey === rowMenuKey;
         return (
           <SidebarWorkspaceRow
             key={wsItem.key}
@@ -1370,12 +1410,13 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             layout={layout}
             activeRowRef={resolveRowRef(
               wsItem.key,
-              activeWorkspaceKey,
-              latestSectionItem?.key,
+              rowActiveKey,
+              rowLatestKey,
               setActiveRowNode,
               setLatestRowNode,
             )}
             menuRowRef={isRowMenuOpen ? setOpenMenuRowNode : undefined}
+            menuKey={rowMenuKey}
             onToggleMenu={handleToggleRowMenu}
             onOpenWorkspace={handleOpenWorkspaceItem}
             onOpenHandoff={handleOpenHandoffForItem}
@@ -1387,6 +1428,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     [
       actingMemberId,
       activeRowMenuKey,
+      activeSectionId,
       activeWorkspaceKey,
       batchMode,
       batchSelectedSet,
@@ -1399,6 +1441,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       handleToggleRowMenu,
       isOwnerDragMode,
       labelColorsByHost,
+      latestSectionId,
       layout,
       latestSectionItem,
       membersByHost,
@@ -1484,7 +1527,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       const showHeader = prefs.groupBy !== "none";
       const isCollapsed = showHeader && !isSearchOrFilterActive && collapsedSet.has(sec.id);
       const hasOpenRowMenu =
-        activeRowMenuKey !== null && sec.items.some((it) => it.key === activeRowMenuKey);
+        activeRowMenuKey !== null && activeRowMenuKey.startsWith(`${sec.id}\u0000`);
       const dropEnabled =
         isOwnerDragMode &&
         (sec.kind === "mine" ||
@@ -1527,12 +1570,16 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
       if (!isCollapsed) {
         const cap = sectionCapFor(sec);
-        const capped = capSectionItems(sec.items, cap);
-        const activeIndex = sec.items.findIndex((it) => it.key === activeWorkspaceKey);
-        const activeItem =
-          activeIndex >= capped.visible.length ? sec.items[activeIndex] : undefined;
-        const visibleItems = activeItem ? [...capped.visible, activeItem] : capped.visible;
-        const hiddenCount = sec.items.length - visibleItems.length;
+        const applyAgeLimit =
+          !isSearchOrFilterActive && !expandedGroups.has(sec.id) && prefs.sectionAgeLimitDays > 0;
+        const capped = capSectionItems(sec.items, cap, {
+          ageLimitDays: applyAgeLimit ? prefs.sectionAgeLimitDays : 0,
+          alwaysVisibleKeys: alwaysVisibleSectionKeys,
+          keyOf: (it) => it.key,
+          activityMsOf: (it) => it.lastActivityAtMs,
+        });
+        const visibleItems = capped.visible;
+        const hiddenCount = capped.hiddenCount;
         entries.push({
           key: `body:${sec.id}`,
           sticky: false,
@@ -1565,10 +1612,11 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     return entries;
   }, [
     activeRowMenuKey,
-    activeWorkspaceKey,
+    alwaysVisibleSectionKeys,
     closeAllMenus,
     collapsedSet,
     emptyStateView,
+    expandedGroups,
     handleDropWorkspaceOnSection,
     handleOpenUsageForMember,
     handleShowMore,
@@ -1578,6 +1626,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     isSearchOrFilterActive,
     mono,
     prefs.groupBy,
+    prefs.sectionAgeLimitDays,
     renderSectionRows,
     resolveSectionTitle,
     sectionCapFor,
@@ -2220,6 +2269,28 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                     }}
                   />
                 ))}
+
+                <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("sidebarView.sectionAgeHeading")}
+                </Text>
+                {sectionAgeLimitOptions.map((opt) => (
+                  <DropdownChoiceItem
+                    key={opt.value}
+                    icon={prefs.sectionAgeLimitDays === opt.value ? "Check" : undefined}
+                    label={opt.label}
+                    selected={prefs.sectionAgeLimitDays === opt.value}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() => {
+                      setExpandedGroups(new Set());
+                      updatePrefs({ sectionAgeLimitDays: opt.value });
+                    }}
+                  />
+                ))}
               </ScrollView>
             ) : null}
 
@@ -2368,6 +2439,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           itemsByKey={itemsByKey}
           selectedKeys={batchSelectedSet}
           actingMemberId={actingMemberId}
+          activeWorkspaceKey={activeWorkspaceKey}
           compactLayout={layout.compact}
           mono={mono}
           theme={theme}
@@ -2754,6 +2826,29 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
     } else if (section.prGroup === "closed") {
       leadingColor = theme.colors.statusDanger;
     }
+  } else if (section.kind === "label") {
+    leadingIcon = "Tag";
+    leadingColor =
+      section.labelKey === "__unlabelled__"
+        ? theme.colors.foregroundMuted
+        : resolveIdentityForeground(
+            hashIdentityColor(`label:${section.labelKey ?? section.title}`),
+            isDark,
+          );
+  }
+
+  const collapsedUrgency = !expanded ? resolveSectionUrgency(section.items) : null;
+  let collapsedUrgencyColor: string | null = null;
+  let collapsedUrgencyLabel: string | null = null;
+  if (collapsedUrgency === "needs_input") {
+    collapsedUrgencyColor = theme.colors.statusWarning;
+    collapsedUrgencyLabel = t("sidebarView.urgencyNeedsInput");
+  } else if (collapsedUrgency === "error") {
+    collapsedUrgencyColor = theme.colors.statusDanger;
+    collapsedUrgencyLabel = t("sidebarView.urgencyError");
+  } else if (collapsedUrgency === "running") {
+    collapsedUrgencyColor = theme.colors.accent;
+    collapsedUrgencyLabel = t("sidebarView.urgencyRunning");
   }
 
   let titleColor = theme.colors.foregroundMuted;
@@ -2810,6 +2905,12 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
         >
           {section.items.length}
         </Text>
+        {collapsedUrgencyColor ? (
+          <View
+            accessibilityLabel={collapsedUrgencyLabel ?? undefined}
+            style={[styles.sectionUrgencyDot, { backgroundColor: collapsedUrgencyColor }]}
+          />
+        ) : null}
       </Pressable>
 
       {/* Lightweight Running Summary */}
@@ -3519,6 +3620,11 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: "400",
     fontVariant: ["tabular-nums"],
+  },
+  sectionUrgencyDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
   },
   sectionRunningStat: {
     fontSize: 11,
