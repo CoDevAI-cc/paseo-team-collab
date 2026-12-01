@@ -14,6 +14,7 @@ import {
   getPaseoClient,
   useTranslation,
   type PluginSidebarViewProps,
+  type ProjectRef,
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
@@ -29,6 +30,7 @@ import {
   type SidebarDensityMode,
   type SidebarFacetFilters,
   type SidebarLabelLimit,
+  type SidebarOpenTopWorkspaceOn,
   type TeamMemberProfile,
 } from "../shared/contracts.js";
 import {
@@ -42,6 +44,7 @@ import {
   resolveHostIdentityColor,
   resolveIdentityForeground,
   resolveMergedStatusColor,
+  resolveSectionLabelPaletteColor,
 } from "../shared/identity-palette.js";
 import { capSectionItems, findLatestSectionItem } from "../shared/section-cap.js";
 import {
@@ -52,14 +55,18 @@ import {
   computeMemberTriageCounts,
   computeQuickFilterCounts,
   computeSecondaryAlertCount,
+  computeToggleAllSectionsStoredIds,
   groupSidebarItems,
+  makeWorkspaceKey,
   matchesQuickFilter,
   matchesSidebarSearch,
   requiresTeammateRunningConfirmation,
+  resolveCollapsedSectionSet,
   resolveInitialSidebarQuickFilter,
   resolveMemberTeams,
   resolveQuickFilterOnMemberHydration,
   resolveQuickFilterOnPerspectiveChange,
+  resolveSectionTopWorkspace,
   resolveSectionUrgency,
   type SidebarGroupBy,
   type SidebarGroupSection,
@@ -94,6 +101,7 @@ import {
   getArchiveShortcutLabel,
   getHistoryShortcutLabels,
   isSoundDndActive,
+  setDefaultMemberId,
   setSoundDndMinutes,
   subscribeSidebarKeyboardShortcuts,
   subscribeWebOverlayDismiss,
@@ -160,6 +168,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const {
     items,
     workspaceRefsByKey,
+    projectRefsByKey,
     membersByHost,
     memberTodayByHost,
     memberBudgetByHost,
@@ -169,6 +178,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     allEnabledMembers,
     primaryHostEntry,
     connectedHostCount,
+    localHostIds,
   } = useAggregatedSidebarWorkspaces(30_000, actingMemberId);
 
   const [quickFilter, setQuickFilter] = useState<SidebarQuickFilter>(() =>
@@ -654,11 +664,19 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     return extra.length > 0 ? [...baseSections, ...extra] : baseSections;
   }, [actingMemberId, activeDrag, baseSections, isOwnerDragMode, membersByHost]);
 
-  const collapsedSet = useMemo(() => new Set(prefs.collapsedGroups), [prefs.collapsedGroups]);
-
   const collapsibleSectionIds = useMemo(
     () => (prefs.groupBy === "none" ? [] : sections.map((sec) => sec.id)),
     [prefs.groupBy, sections],
+  );
+
+  const collapsedSet = useMemo(
+    () =>
+      resolveCollapsedSectionSet(
+        collapsibleSectionIds,
+        prefs.collapsedGroups,
+        prefs.collapsedByDefault,
+      ),
+    [collapsibleSectionIds, prefs.collapsedByDefault, prefs.collapsedGroups],
   );
 
   const anySectionExpanded = useMemo(
@@ -670,16 +688,14 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     if (collapsibleSectionIds.length === 0) {
       return;
     }
-    if (anySectionExpanded) {
-      updatePrefs((prev) => ({
-        collapsedGroups: Array.from(new Set([...prev.collapsedGroups, ...collapsibleSectionIds])),
-      }));
-    } else {
-      const targetSet = new Set(collapsibleSectionIds);
-      updatePrefs((prev) => ({
-        collapsedGroups: prev.collapsedGroups.filter((id) => !targetSet.has(id)),
-      }));
-    }
+    updatePrefs((prev) => ({
+      collapsedGroups: computeToggleAllSectionsStoredIds({
+        sectionIds: collapsibleSectionIds,
+        storedGroupIds: prev.collapsedGroups,
+        collapsedByDefault: prev.collapsedByDefault,
+        collapseAll: anySectionExpanded,
+      }),
+    }));
   }, [anySectionExpanded, collapsibleSectionIds, updatePrefs]);
 
   const resolveSectionTitle = useCallback(
@@ -893,6 +909,60 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     [closeAllMenus, dismiss, layout.compact, navigation, workspaceRefsByKey],
   );
 
+  const handleNewWorkspaceForProject = useCallback(
+    (projectRef: ProjectRef) => {
+      closeAllMenus();
+      if (actingMemberId) {
+        setDefaultMemberId(actingMemberId);
+      }
+      navigation.openProject(projectRef);
+      if (layout.compact) {
+        dismiss();
+      }
+    },
+    [actingMemberId, closeAllMenus, dismiss, layout.compact, navigation],
+  );
+
+  const primaryHostId = primaryHostEntry?.hostId ?? null;
+  const resolveProjectRefForSection = useCallback(
+    (sec: SidebarGroupSection): ProjectRef | null => {
+      if (sec.kind !== "project" || sec.id === "project:Uncategorized") {
+        return null;
+      }
+      let picked: SidebarWorkspaceItem | null = null;
+      for (const item of sec.items) {
+        if (!item.projectId) {
+          continue;
+        }
+        if (item.key === activeWorkspaceKey) {
+          picked = item;
+          break;
+        }
+        const pickedIsPrimary = Boolean(primaryHostId && picked?.hostId === primaryHostId);
+        if (
+          !picked ||
+          (primaryHostId && item.hostId === primaryHostId && !pickedIsPrimary) ||
+          (!pickedIsPrimary && localHostIds.has(item.hostId) && !localHostIds.has(picked.hostId))
+        ) {
+          picked = item;
+        }
+      }
+      if (!picked?.projectId) {
+        return null;
+      }
+      const refKey = makeWorkspaceKey(picked.hostId, picked.projectId);
+      return (
+        projectRefsByKey.get(refKey) ?? {
+          kind: "project",
+          key: refKey,
+          hostId: picked.hostId,
+          id: picked.projectId,
+        }
+      );
+    },
+    [activeWorkspaceKey, localHostIds, primaryHostId, projectRefsByKey],
+  );
+
   // Jump-to-row pills: the active workspace and the most recently active ("Latest") one
   const scrollListRef = useRef<ScrollableNode | null>(null);
   const lastScrollYRef = useRef(0);
@@ -1053,6 +1123,15 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     [t],
   );
 
+  const openTopWorkspaceOptions: readonly { value: SidebarOpenTopWorkspaceOn; label: string }[] =
+    useMemo(
+      () => [
+        { value: "off", label: t("sidebarView.openTopWorkspaceOff") },
+        { value: "single", label: t("sidebarView.openTopWorkspaceSingle") },
+      ],
+      [t],
+    );
+
   const sectionRowLimitOptions: readonly { value: number; label: string }[] = useMemo(() => {
     const presets = [3, 5, SIDEBAR_SECTION_ROW_LIMIT_DEFAULT, 10, 15];
     if (prefs.sectionRowLimit > 0 && !presets.includes(prefs.sectionRowLimit)) {
@@ -1179,6 +1258,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     prefs.sortBy !== "recent" ||
     effectiveDensityMode !== defaultDensityForDevice ||
     !prefs.stickyHeaders ||
+    prefs.collapsedByDefault ||
+    prefs.openTopWorkspaceOn !== "off" ||
     prefs.sectionAgeLimitDays !== SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT;
 
   const handleSelectQuickFilter = useCallback(
@@ -1536,6 +1617,19 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           sec.kind === "unclaimed");
 
       if (showHeader) {
+        const labelColorHit =
+          sec.kind === "label" && sec.labelKey !== "__unlabelled__"
+            ? resolveSectionLabelPaletteColor({
+                labelName: sec.labelKey ?? sec.title,
+                hostIds: sec.items.map((it) => it.hostId),
+                labelColorsByHost,
+                isDark,
+              })
+            : null;
+        const topWorkspaceItem =
+          prefs.openTopWorkspaceOn === "single" ? resolveSectionTopWorkspace(sec) : null;
+        const sectionProjectRef = resolveProjectRefForSection(sec);
+
         entries.push({
           key: `hdr:${sec.id}`,
           sticky: true,
@@ -1555,6 +1649,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                 isSearchOrFilterActive={isSearchOrFilterActive}
                 isCompactOrTouch={isCompactOrTouch}
                 isDark={isDark}
+                labelForegroundColor={labelColorHit?.foreground ?? null}
                 mono={mono}
                 theme={theme}
                 onToggle={() => {
@@ -1562,6 +1657,14 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                   toggleCollapsedGroup(sec.id);
                 }}
                 onOpenUsage={() => handleOpenUsageForMember(sec)}
+                onOpenTopWorkspace={
+                  topWorkspaceItem ? () => handleOpenWorkspaceItem(topWorkspaceItem) : undefined
+                }
+                onNewWorkspace={
+                  sectionProjectRef
+                    ? () => handleNewWorkspaceForProject(sectionProjectRef)
+                    : undefined
+                }
               />
             </OwnerDropTargetSlot>
           ),
@@ -1618,16 +1721,21 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     emptyStateView,
     expandedGroups,
     handleDropWorkspaceOnSection,
+    handleNewWorkspaceForProject,
     handleOpenUsageForMember,
+    handleOpenWorkspaceItem,
     handleShowMore,
     isCompactOrTouch,
     isDark,
     isOwnerDragMode,
     isSearchOrFilterActive,
+    labelColorsByHost,
     mono,
     prefs.groupBy,
+    prefs.openTopWorkspaceOn,
     prefs.sectionAgeLimitDays,
     renderSectionRows,
+    resolveProjectRefForSection,
     resolveSectionTitle,
     sectionCapFor,
     sections,
@@ -2247,6 +2355,38 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                   theme={theme}
                   onPress={() => updatePrefs((prev) => ({ stickyHeaders: !prev.stickyHeaders }))}
                 />
+                <DropdownChoiceItem
+                  icon={prefs.collapsedByDefault ? "Check" : undefined}
+                  label={t("sidebarView.collapsedByDefaultToggle")}
+                  selected={prefs.collapsedByDefault}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() =>
+                    updatePrefs((prev) => ({
+                      collapsedByDefault: !prev.collapsedByDefault,
+                      collapsedGroups: [],
+                    }))
+                  }
+                />
+
+                <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("sidebarView.openTopWorkspaceHeading")}
+                </Text>
+                {openTopWorkspaceOptions.map((opt) => (
+                  <DropdownChoiceItem
+                    key={opt.value}
+                    icon={prefs.openTopWorkspaceOn === opt.value ? "Check" : undefined}
+                    label={opt.label}
+                    selected={prefs.openTopWorkspaceOn === opt.value}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() => updatePrefs({ openTopWorkspaceOn: opt.value })}
+                  />
+                ))}
 
                 <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
                 <Text
@@ -2738,10 +2878,13 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
   isSearchOrFilterActive,
   isCompactOrTouch,
   isDark,
+  labelForegroundColor = null,
   mono,
   theme,
   onToggle,
   onOpenUsage,
+  onOpenTopWorkspace,
+  onNewWorkspace,
 }: {
   section: SidebarGroupSection;
   displayTitle: string;
@@ -2750,13 +2893,19 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
   isSearchOrFilterActive: boolean;
   isCompactOrTouch: boolean;
   isDark: boolean;
+  labelForegroundColor?: string | null;
   mono: string;
   theme: PluginTheme;
   onToggle(): void;
   onOpenUsage(): void;
+  onOpenTopWorkspace?: () => void;
+  onNewWorkspace?: () => void;
 }) {
   const { t } = useTranslation(messages);
   const [costHovered, setCostHovered] = useState(false);
+  const [chevronHovered, setChevronHovered] = useState(false);
+  const [titleHovered, setTitleHovered] = useState(false);
+  const [newWsHovered, setNewWsHovered] = useState(false);
 
   const isMemberOrBot =
     section.kind === "mine" || section.kind === "member" || section.kind === "bot";
@@ -2831,10 +2980,11 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
     leadingColor =
       section.labelKey === "__unlabelled__"
         ? theme.colors.foregroundMuted
-        : resolveIdentityForeground(
+        : (labelForegroundColor ??
+          resolveIdentityForeground(
             hashIdentityColor(`label:${section.labelKey ?? section.title}`),
             isDark,
-          );
+          ));
   }
 
   const collapsedUrgency = !expanded ? resolveSectionUrgency(section.items) : null;
@@ -2861,57 +3011,118 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
     titleColor = theme.colors.statusWarning;
   } else if (section.kind === "host") {
     titleColor = resolveHostIdentityColor(section.hostId ?? section.title, isDark);
+  } else if (section.kind === "label" && labelForegroundColor) {
+    titleColor = labelForegroundColor;
   }
+
+  const headerTitleAndStats = (
+    <>
+      {leadingIcon ? <Icon name={leadingIcon} size={12} color={leadingColor} /> : null}
+      <Text
+        numberOfLines={1}
+        style={[
+          styles.sectionHeaderTitle,
+          {
+            color: onOpenTopWorkspace && titleHovered ? theme.colors.foreground : titleColor,
+          },
+        ]}
+      >
+        {displayTitle}
+      </Text>
+      <Text
+        numberOfLines={1}
+        style={[
+          styles.sectionHeaderCount,
+          { color: theme.colors.foregroundMuted, fontFamily: mono },
+        ]}
+      >
+        {section.items.length}
+      </Text>
+      {collapsedUrgencyColor ? (
+        <View
+          accessibilityLabel={collapsedUrgencyLabel ?? undefined}
+          style={[styles.sectionUrgencyDot, { backgroundColor: collapsedUrgencyColor }]}
+        />
+      ) : null}
+    </>
+  );
 
   return (
     <View style={styles.sectionHeaderOuter}>
-      {/* Sibling #1: Collapse / Expand Toggle */}
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ expanded }}
-        accessibilityLabel={displayTitle}
-        disabled={!canCollapse}
-        onPress={onToggle}
-        style={({ pressed }) => [
-          styles.sectionHeaderMainBtn,
-          { minHeight: isCompactOrTouch ? 32 : 26 },
-          pressed && canCollapse && styles.pressedDim,
-        ]}
-      >
-        <TurningChevron
-          open={expanded}
-          size={13}
-          color={theme.colors.foregroundMuted}
-          animate={!isSearchOrFilterActive}
-        />
-        {leadingIcon ? <Icon name={leadingIcon} size={12} color={leadingColor} /> : null}
-        <Text
-          numberOfLines={1}
-          style={[
-            styles.sectionHeaderTitle,
-            {
-              color: titleColor,
-            },
+      {onOpenTopWorkspace ? (
+        <>
+          {/* Sibling #1a: Chevron Collapse / Expand Toggle */}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded }}
+            accessibilityLabel={t("sidebarView.headerToggleCollapse", { name: displayTitle })}
+            disabled={!canCollapse}
+            hitSlop={4}
+            onHoverIn={() => setChevronHovered(true)}
+            onHoverOut={() => setChevronHovered(false)}
+            onPress={onToggle}
+            style={({ pressed }) => [
+              styles.sectionChevronBtn,
+              {
+                minWidth: isCompactOrTouch ? 28 : 20,
+                minHeight: isCompactOrTouch ? 32 : 26,
+                backgroundColor:
+                  chevronHovered && canCollapse ? theme.colors.surface2 : "transparent",
+              },
+              pressed && canCollapse && styles.pressedDim,
+            ]}
+          >
+            <TurningChevron
+              open={expanded}
+              size={13}
+              color={
+                chevronHovered && canCollapse
+                  ? theme.colors.foreground
+                  : theme.colors.foregroundMuted
+              }
+              animate={!isSearchOrFilterActive}
+            />
+          </Pressable>
+
+          {/* Sibling #1b: Click Project Header -> Open Top Workspace */}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("sidebarView.headerOpenTopWorkspace", { project: displayTitle })}
+            onHoverIn={() => setTitleHovered(true)}
+            onHoverOut={() => setTitleHovered(false)}
+            onPress={onOpenTopWorkspace}
+            style={({ pressed }) => [
+              styles.sectionHeaderMainBtn,
+              { minHeight: isCompactOrTouch ? 32 : 26 },
+              pressed && styles.pressedDim,
+            ]}
+          >
+            {headerTitleAndStats}
+          </Pressable>
+        </>
+      ) : (
+        /* Sibling #1: Collapse / Expand Toggle */
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded }}
+          accessibilityLabel={displayTitle}
+          disabled={!canCollapse}
+          onPress={onToggle}
+          style={({ pressed }) => [
+            styles.sectionHeaderMainBtn,
+            { minHeight: isCompactOrTouch ? 32 : 26 },
+            pressed && canCollapse && styles.pressedDim,
           ]}
         >
-          {displayTitle}
-        </Text>
-        <Text
-          numberOfLines={1}
-          style={[
-            styles.sectionHeaderCount,
-            { color: theme.colors.foregroundMuted, fontFamily: mono },
-          ]}
-        >
-          {section.items.length}
-        </Text>
-        {collapsedUrgencyColor ? (
-          <View
-            accessibilityLabel={collapsedUrgencyLabel ?? undefined}
-            style={[styles.sectionUrgencyDot, { backgroundColor: collapsedUrgencyColor }]}
+          <TurningChevron
+            open={expanded}
+            size={13}
+            color={theme.colors.foregroundMuted}
+            animate={!isSearchOrFilterActive}
           />
-        ) : null}
-      </Pressable>
+          {headerTitleAndStats}
+        </Pressable>
+      )}
 
       {/* Lightweight Running Summary */}
       {section.runningCount > 0 ? (
@@ -2955,6 +3166,33 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
           >
             {costLabel}
           </Text>
+        </Pressable>
+      ) : null}
+
+      {/* Sibling #3: Project Quick New Workspace (+) Action */}
+      {onNewWorkspace ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("sidebarView.headerNewWorkspace", { project: displayTitle })}
+          hitSlop={4}
+          onHoverIn={() => setNewWsHovered(true)}
+          onHoverOut={() => setNewWsHovered(false)}
+          onPress={onNewWorkspace}
+          style={({ pressed }) => [
+            styles.sectionNewWorkspaceBtn,
+            {
+              width: isCompactOrTouch ? 28 : 22,
+              height: isCompactOrTouch ? 28 : 22,
+              backgroundColor: newWsHovered ? theme.colors.surface2 : "transparent",
+            },
+            pressed && styles.pressedDim,
+          ]}
+        >
+          <Icon
+            name="Plus"
+            size={13}
+            color={newWsHovered ? theme.colors.foreground : theme.colors.foregroundMuted}
+          />
         </Pressable>
       ) : null}
     </View>
@@ -3604,12 +3842,24 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6,
     paddingVertical: 4,
   },
+  sectionChevronBtn: {
+    borderRadius: 4,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
   sectionHeaderMainBtn: {
     flex: 1,
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
     minWidth: 0,
+  },
+  sectionNewWorkspaceBtn: {
+    borderRadius: 6,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
   },
   sectionHeaderTitle: {
     fontSize: 12,

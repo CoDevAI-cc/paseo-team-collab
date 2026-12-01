@@ -144,6 +144,56 @@ export function resolveWorkspaceLabelColors(
   };
 }
 
+/**
+ * Resolves a label section's palette entry across hosts, checking the section's
+ * own item hosts first before falling back to any connected host catalog.
+ */
+export function resolveSectionLabelPaletteColor(params: {
+  labelName: string;
+  hostIds?: Iterable<string>;
+  labelColorsByHost: ReadonlyMap<string, ReadonlyMap<string, IdentityColorName>>;
+  isDark: boolean;
+}): {
+  color: IdentityColorName;
+  foreground: string;
+  backgroundColor: string;
+} | null {
+  const { labelName, hostIds, labelColorsByHost, isDark } = params;
+  if (labelColorsByHost.size === 0) {
+    return null;
+  }
+
+  const checkedHosts = new Set<string>();
+  if (hostIds) {
+    for (const hostId of hostIds) {
+      if (!hostId || checkedHosts.has(hostId)) {
+        continue;
+      }
+      checkedHosts.add(hostId);
+      const catalog = labelColorsByHost.get(hostId);
+      if (!catalog) {
+        continue;
+      }
+      const hit = resolveWorkspaceLabelColors(labelName, catalog, isDark);
+      if (hit) {
+        return hit;
+      }
+    }
+  }
+
+  for (const [hostId, catalog] of labelColorsByHost.entries()) {
+    if (checkedHosts.has(hostId)) {
+      continue;
+    }
+    const hit = resolveWorkspaceLabelColors(labelName, catalog, isDark);
+    if (hit) {
+      return hit;
+    }
+  }
+
+  return null;
+}
+
 export function resolveMergedStatusColor(isDark: boolean): string {
   return isDark ? MERGED_STATUS_COLOR_DARK : MERGED_STATUS_COLOR_LIGHT;
 }

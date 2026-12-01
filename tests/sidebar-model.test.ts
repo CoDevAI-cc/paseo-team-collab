@@ -16,6 +16,7 @@ import {
   computeMemberTriageCounts,
   computeQuickFilterCounts,
   computeSecondaryAlertCount,
+  computeToggleAllSectionsStoredIds,
   groupSidebarItems,
   isWorkspaceRunning,
   makeWorkspaceKey,
@@ -23,6 +24,8 @@ import {
   matchesSidebarSearch,
   parseWorkspaceKey,
   requiresTeammateRunningConfirmation,
+  resolveCollapsedSectionSet,
+  resolveSectionTopWorkspace,
   resolveSectionUrgency,
   resolveInitialSidebarQuickFilter,
   resolveMemberTeams,
@@ -34,6 +37,11 @@ import {
   sortSidebarItems,
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
+import {
+  resolveIdentityForeground,
+  resolveSectionLabelPaletteColor,
+  type IdentityColorName,
+} from "../shared/identity-palette.js";
 
 function makeMemberOwner(
   id: string,
@@ -1252,5 +1260,110 @@ describe("sidebar contracts & pure domain model", () => {
     expect(resolveSectionUrgency([idle, running])).toBe("running");
     expect(resolveSectionUrgency([running, err])).toBe("error");
     expect(resolveSectionUrgency([running, err, input])).toBe("needs_input");
+  });
+
+  it("inverts collapsed section set semantics when collapsedByDefault is enabled", () => {
+    const sectionIds = ["project:A", "project:B", "project:C"];
+
+    // Standard mode: stored IDs are collapsed
+    const normalSet = resolveCollapsedSectionSet(sectionIds, ["project:B"], false);
+    expect(Array.from(normalSet)).toEqual(["project:B"]);
+
+    // Inverted mode: stored IDs are manually expanded, unstored sections are collapsed
+    const invertedAllCollapsed = resolveCollapsedSectionSet(sectionIds, [], true);
+    expect(Array.from(invertedAllCollapsed).sort()).toEqual([
+      "project:A",
+      "project:B",
+      "project:C",
+    ]);
+
+    const invertedOneExpanded = resolveCollapsedSectionSet(sectionIds, ["project:B"], true);
+    expect(Array.from(invertedOneExpanded).sort()).toEqual(["project:A", "project:C"]);
+
+    // Collapse all / expand all in inverted mode
+    expect(
+      computeToggleAllSectionsStoredIds({
+        sectionIds,
+        storedGroupIds: ["project:B", "other:X"],
+        collapsedByDefault: true,
+        collapseAll: true,
+      }),
+    ).toEqual(["other:X"]);
+
+    expect(
+      computeToggleAllSectionsStoredIds({
+        sectionIds,
+        storedGroupIds: ["project:B"],
+        collapsedByDefault: true,
+        collapseAll: false,
+      }),
+    ).toEqual(["project:B", "project:A", "project:C"]);
+  });
+
+  it("resolves top workspace only for project sections and reuses label palette colors across hosts", () => {
+    const topWs = makeItem({
+      workspaceId: "ws_top",
+      projectName: "Paseo",
+      lastActivityAtMs: 1_700_000_050_000,
+    });
+    const otherWs = makeItem({
+      workspaceId: "ws_other",
+      projectName: "Paseo",
+      lastActivityAtMs: 1_700_000_010_000,
+    });
+    const projectSections = groupSidebarItems({
+      items: [topWs, otherWs],
+      groupBy: "project",
+      sortBy: "recent",
+      actingMemberId: null,
+    });
+    expect(resolveSectionTopWorkspace(projectSections[0]!)?.workspaceId).toBe("ws_top");
+
+    const ownerSections = groupSidebarItems({
+      items: [topWs],
+      groupBy: "owner",
+      sortBy: "recent",
+      actingMemberId: null,
+    });
+    expect(resolveSectionTopWorkspace(ownerSections[0]!)).toBeNull();
+
+    const labelColorsByHost = new Map<string, Map<string, IdentityColorName>>([
+      ["srv_a", new Map<string, IdentityColorName>([["priority:p1", "red"]])],
+      [
+        "srv_b",
+        new Map<string, IdentityColorName>([
+          ["priority:p1", "sky"],
+          ["qa", "amber"],
+        ]),
+      ],
+    ]);
+
+    // Prefers item host palette before falling back to other hosts
+    const hitA = resolveSectionLabelPaletteColor({
+      labelName: "Priority:P1",
+      hostIds: ["srv_a"],
+      labelColorsByHost,
+      isDark: true,
+    });
+    expect(hitA?.color).toBe("red");
+    expect(hitA?.foreground).toBe(resolveIdentityForeground("red", true));
+
+    const hitFallback = resolveSectionLabelPaletteColor({
+      labelName: "qa",
+      hostIds: ["srv_a"],
+      labelColorsByHost,
+      isDark: false,
+    });
+    expect(hitFallback?.color).toBe("amber");
+    expect(hitFallback?.foreground).toBe(resolveIdentityForeground("amber", false));
+
+    expect(
+      resolveSectionLabelPaletteColor({
+        labelName: "unconfigured-tag",
+        hostIds: ["srv_a"],
+        labelColorsByHost,
+        isDark: true,
+      }),
+    ).toBeNull();
   });
 });

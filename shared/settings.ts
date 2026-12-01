@@ -409,6 +409,9 @@ export const SidebarTitleLinesSchema = z.union([z.literal(1), z.literal(2), z.li
 export const SidebarDensityModeSchema = z.enum(["compact", "standard", "custom"]);
 export type SidebarDensityMode = z.infer<typeof SidebarDensityModeSchema>;
 
+export const SidebarOpenTopWorkspaceOnSchema = z.enum(["off", "single"]);
+export type SidebarOpenTopWorkspaceOn = z.infer<typeof SidebarOpenTopWorkspaceOnSchema>;
+
 export const SidebarLabelLimitSchema = z.enum(["1", "2", "3", "all"]);
 export type SidebarLabelLimit = z.infer<typeof SidebarLabelLimitSchema>;
 
@@ -478,6 +481,8 @@ export const SidebarDevicePreferencesSchema = z.object({
     .catch(() => [])
     .default(() => []),
   stickyHeaders: z.boolean().catch(true).default(true),
+  collapsedByDefault: z.boolean().catch(false).default(false),
+  openTopWorkspaceOn: SidebarOpenTopWorkspaceOnSchema.catch("off").default("off"),
   useBracketHistoryShortcuts: z.boolean().catch(false).default(false),
   densityMode: SidebarDensityModeSchema.catch("standard").default("standard"),
   densityModeUserSet: z.boolean().catch(false).default(false),
@@ -506,6 +511,8 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     pinnedKeys: [],
     collapsedGroups: [],
     stickyHeaders: true,
+    collapsedByDefault: false,
+    openTopWorkspaceOn: "off",
     useBracketHistoryShortcuts: false,
     densityMode: "standard",
     densityModeUserSet: false,
