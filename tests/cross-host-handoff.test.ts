@@ -3434,4 +3434,401 @@ describe("CrossHostHandoffCoordinator", () => {
 
     ledger.close();
   });
+
+  it("preserves resultSummary, changedFiles, prUrl, actionKind, annotations, checklist, and both recentTurns + timelineTail in target HANDOFF.md via direct transfer", async () => {
+    const tmpRoot = path.join(tempRoot, "fidelity");
+    fs.mkdirSync(tmpRoot, { recursive: true });
+    const dataDirA = path.join(tmpRoot, "data-a");
+    const dataDirB = path.join(tmpRoot, "data-b");
+    const originBare = path.join(tmpRoot, "origin.git");
+    const repoA = path.join(tmpRoot, "repo-a");
+    const repoB = path.join(tmpRoot, "repo-b");
+
+    fs.mkdirSync(originBare, { recursive: true });
+    git(originBare, ["init", "--bare", "-b", "main"]);
+    git(tmpRoot, ["clone", originBare, repoA]);
+    git(repoA, ["config", "user.name", "Alice"]);
+    git(repoA, ["config", "user.email", "alice@a.local"]);
+    fs.writeFileSync(path.join(repoA, "app.ts"), "export const v = 1;\n");
+    git(repoA, ["add", "."]);
+    git(repoA, ["commit", "-m", "init"]);
+    git(repoA, ["push", "-u", "origin", "main"]);
+
+    git(tmpRoot, ["clone", originBare, repoB]);
+    git(repoB, ["config", "user.name", "Bob"]);
+    git(repoB, ["config", "user.email", "bob@b.local"]);
+
+    git(repoA, ["checkout", "-b", "feat/full-mirror"]);
+    fs.writeFileSync(path.join(repoA, "committed.ts"), "export const committed = true;\n");
+    git(repoA, ["add", "committed.ts"]);
+    git(repoA, ["commit", "-m", "feat: add committed file"]);
+    fs.writeFileSync(path.join(repoA, "dirty-fix.ts"), "export const dirty = 1;\n");
+
+    const storeA = new SecretStore({ dataDir: dataDirA });
+    const storeB = new SecretStore({ dataDir: dataDirB });
+    storeA.upsertMember(
+      { id: "alice", name: "Alice", email: "alice@a.local", teams: ["be"], enabled: true },
+      {},
+    );
+    storeB.upsertMember(
+      { id: "bob", name: "Bob", email: "bob@b.local", teams: ["qa"], enabled: true },
+      {},
+    );
+    const policies: TeamCollabPolicies = { ...DEFAULT_TEAM_COLLAB_SETTINGS };
+
+    const ledgerA = new UsageLedger({
+      dataDir: dataDirA,
+      getRosterMembers: () => storeA.getEffectiveRoster([]),
+    });
+    const ledgerB = new UsageLedger({
+      dataDir: dataDirB,
+      getRosterMembers: () => storeB.getEffectiveRoster([]),
+    });
+    const guardA = new AttributionGuard({
+      secretStore: storeA,
+      gitConfigurator: new GitConfigurator({ secretStore: storeA }),
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+    });
+    const guardB = new AttributionGuard({
+      secretStore: storeB,
+      gitConfigurator: new GitConfigurator({ secretStore: storeB }),
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+    });
+    const triageA = new TriageMonitor({
+      usageLedger: ledgerA,
+      cacheWarmth: new CacheWarmthInspector(),
+      getPolicies: () => policies,
+    });
+    const triageB = new TriageMonitor({
+      usageLedger: ledgerB,
+      cacheWarmth: new CacheWarmthInspector(),
+      getPolicies: () => policies,
+    });
+
+    // Simulate turn_events + open action_required annotation + prior checklist on source host WITHOUT any prior handoffCreate
+    ledgerA.recordTurnEnd({
+      agentId: "ag_live_1",
+      turnId: "turn_1",
+      owner: {
+        id: "alice",
+        name: "Alice",
+        email: "alice@a.local",
+        kind: "member",
+        assignedAt: "2026-12-01T01:00:00.000Z",
+      },
+      workspaceId: "ws_src_fid",
+      branch: "feat/full-mirror",
+      provider: "codex",
+      model: "gpt-5.4",
+      outcome: "completed",
+      promptPreview: "Implement OAuth callback validation",
+      resultSummary: "Implemented OAuth state validation and updated handler tests.",
+      changedFiles: { files: ["committed.ts"], totalFiles: 1, editCount: 1, shellCount: 0 },
+      toolCallCount: 3,
+      prUrl: "https://gitea.local/acme/repo/pulls/88",
+    });
+    ledgerA.addHandoffAnnotation({
+      workspaceId: "ws_src_fid",
+      anchorType: "file",
+      anchorKey: "committed.ts",
+      kind: "action_required",
+      authorId: "alice",
+      authorName: "Alice",
+      authorTeamId: "be",
+      body: "Verify nonce expiration window on target host.",
+    });
+
+    const coordA = new CrossHostHandoffCoordinator({
+      secretStore: storeA,
+      usageLedger: ledgerA,
+      attributionGuard: guardA,
+      triageMonitor: triageA,
+      getPolicies: () => policies,
+      getRosterMembers: () => storeA.getEffectiveRoster([]),
+      resolveHostIdentity: async () => ({
+        hostId: "host_a",
+        hostLabel: "Host A",
+        connectedHostIds: ["host_b"],
+      }),
+      jobPollIntervalMs: 10,
+    });
+    const coordB = new CrossHostHandoffCoordinator({
+      secretStore: storeB,
+      usageLedger: ledgerB,
+      attributionGuard: guardB,
+      triageMonitor: triageB,
+      getPolicies: () => policies,
+      getRosterMembers: () => storeB.getEffectiveRoster([]),
+      resolveHostIdentity: async () => ({
+        hostId: "host_b",
+        hostLabel: "Host B",
+        connectedHostIds: ["host_a"],
+      }),
+      jobPollIntervalMs: 10,
+    });
+
+    let landedWtDir = "";
+    const wsMetaA: Record<string, unknown> = { [TEAM_COLLAB_LINEAGE_ID_META_KEY]: "lin_fid_1" };
+    const wsMetaB: Record<string, unknown> = {};
+    const tgtPaseo = {
+      projects: {
+        list: async () => ({
+          projects: [
+            {
+              projectId: "proj_b",
+              projectDisplayName: "repo-b",
+              projectRootPath: repoB,
+              projectKind: "git",
+            },
+          ],
+        }),
+      },
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "codex",
+              status: "ready",
+              enabled: true,
+              models: [{ id: "gpt-5.4", isDefault: true }],
+            },
+          ],
+        }),
+      },
+      workspaces: {
+        list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+        create: async (opts: { source: { refName: string } }) => {
+          landedWtDir = path.join(tmpRoot, `wt-fid-${opts.source.refName.replace(/\//g, "-")}`);
+          git(repoB, ["worktree", "add", landedWtDir, opts.source.refName]);
+          return {
+            id: "ws_tgt_fid",
+            projectId: "proj_b",
+            directory: landedWtDir,
+            current: () => ({
+              id: "ws_tgt_fid",
+              workspaceDirectory: landedWtDir,
+              projectRootPath: repoB,
+              branch: opts.source.refName,
+              metadata: wsMetaB,
+            }),
+            refresh: async () => ({
+              id: "ws_tgt_fid",
+              workspaceDirectory: landedWtDir,
+              projectRootPath: repoB,
+              branch: opts.source.refName,
+              metadata: wsMetaB,
+            }),
+            agents: {
+              create: async () => ({
+                id: "ag_tgt_fid",
+                timeline: { append: async () => ({ seq: 1, epoch: "e1" }) },
+              }),
+            },
+          };
+        },
+        ref: (id: string) => ({
+          id,
+          current: () => ({
+            id,
+            workspaceDirectory: landedWtDir,
+            projectRootPath: repoB,
+            branch: "feat/full-mirror",
+            metadata: wsMetaB,
+          }),
+          refresh: async () => ({
+            id,
+            workspaceDirectory: landedWtDir,
+            projectRootPath: repoB,
+            branch: "feat/full-mirror",
+            metadata: wsMetaB,
+          }),
+          setMetadata: async (patch: Record<string, unknown>) => {
+            Object.assign(wsMetaB, patch);
+          },
+          setLabel: async () => ({ labels: [] }),
+          agents: {
+            create: async () => ({
+              id: "ag_tgt_fid",
+              timeline: { append: async () => ({ seq: 1, epoch: "e1" }) },
+            }),
+          },
+        }),
+      },
+      agents: {
+        list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+      },
+      terminals: { list: async () => ({ entries: [] }) },
+    } as unknown as Parameters<CrossHostHandoffCoordinator["startImport"]>[1];
+
+    const srcPaseo = {
+      hosts: {
+        list: async () => ({
+          self: { serverId: "host_a", label: "Host A" },
+          hosts: [{ serverId: "host_b", label: "Host B", status: "online" }],
+        }),
+        client: async () => ({
+          dispose: async () => {},
+          plugins: {
+            invoke: async (_pluginId: string, method: string, payload: unknown) => {
+              if (method === "team_collab.handoff.cross_host_probe.request") {
+                return coordB.probe(payload as never, tgtPaseo);
+              }
+              if (method === "team_collab.handoff.cross_host_preflight.request") {
+                return coordB.preflight(payload as never, tgtPaseo);
+              }
+              if (method === "team_collab.handoff.cross_host_archive_chunk_stage_bin.request") {
+                return coordB.stageArchiveChunkBin(payload as Uint8Array);
+              }
+              if (method === "team_collab.handoff.cross_host_archive_chunk_stage.request") {
+                return coordB.stageArchiveChunk(payload as never);
+              }
+              if (method === "team_collab.handoff.cross_host_import_start.request") {
+                return coordB.startImport(payload as never, tgtPaseo);
+              }
+              if (method === "team_collab.handoff.cross_host_job_status.request") {
+                return coordB.getJobStatus(payload as never);
+              }
+              if (method === "team_collab.handoff.cross_host_status.request") {
+                return coordB.getTransferStatus(payload as never);
+              }
+              throw new Error(`Unexpected method: ${method}`);
+            },
+          },
+        }),
+      },
+      workspaces: {
+        ref: (id: string) => ({
+          id,
+          current: () => ({
+            id,
+            projectKind: "git",
+            workspaceKind: "worktree",
+            workspaceDirectory: repoA,
+            projectRootPath: repoA,
+            branch: "feat/full-mirror",
+            metadata: wsMetaA,
+          }),
+          refresh: async () => ({
+            id,
+            projectKind: "git",
+            workspaceKind: "worktree",
+            workspaceDirectory: repoA,
+            projectRootPath: repoA,
+            branch: "feat/full-mirror",
+            metadata: wsMetaA,
+          }),
+          setMetadata: async (patch: Record<string, unknown>) => {
+            Object.assign(wsMetaA, patch);
+          },
+          setLabel: async () => ({ labels: [] }),
+        }),
+      },
+      agents: {
+        list: async () => ({
+          entries: [
+            {
+              agent: {
+                id: "ag_live_1",
+                workspaceId: "ws_src_fid",
+                provider: "codex",
+                model: "gpt-5.4",
+                title: "Auth Codex",
+                status: "idle",
+                lastActivityAt: "2026-12-01T01:05:00.000Z",
+              },
+            },
+          ],
+          pageInfo: { hasMore: false, nextCursor: null },
+        }),
+        ref: () => ({
+          timeline: {
+            refetch: async () => ({
+              entries: [
+                {
+                  type: "user_message",
+                  text: "Double-check token expiry",
+                  timestamp: "2026-12-01T01:04:00.000Z",
+                },
+                {
+                  type: "assistant_message",
+                  text: "Added 60s skew tolerance in verifier",
+                  timestamp: "2026-12-01T01:04:30.000Z",
+                },
+              ],
+            }),
+          },
+        }),
+      },
+    } as unknown as Parameters<CrossHostHandoffCoordinator["startTransfer"]>[1];
+
+    const startRes = await coordA.startTransfer(
+      {
+        workspaceId: "ws_src_fid",
+        transferId: "xfr_fidelity_1",
+        targetHostId: "host_b",
+        targetHostLabel: "Host B",
+        targetMode: "existing_project",
+        targetProjectId: "proj_b",
+        targetKind: "member",
+        targetMemberId: "bob",
+        note: "Please review OAuth changes",
+        checklist: [{ id: "chk_fid", text: "Check nonce expiry", done: false }],
+        actorMemberId: "alice",
+        actorTeamId: "be",
+        archiveSource: false,
+        interruptRunning: false,
+      },
+      srcPaseo,
+    );
+    expect(startRes.ok).toBe(true);
+
+    let job = await coordA.getJobStatus({ jobId: startRes.jobId! });
+    for (let i = 0; i < 120 && (job.status === "queued" || job.status === "running"); i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+      job = await coordA.getJobStatus({ jobId: startRes.jobId! });
+    }
+    expect(job.message).toBeNull();
+    expect(job.status).toBe("succeeded");
+    expect(landedWtDir).not.toBe("");
+
+    const mirrorMd = fs.readFileSync(path.join(landedWtDir, ".paseo", "HANDOFF.md"), "utf8");
+    expect(mirrorMd).toContain("`changes_requested`");
+    expect(mirrorMd).toContain("https://gitea.local/acme/repo/pulls/88");
+    expect(mirrorMd).toContain("Implemented OAuth state validation and updated handler tests.");
+    expect(mirrorMd).not.toContain("_No recent turn summary._");
+    expect(mirrorMd).toContain("### Changed Files");
+    expect(mirrorMd).toContain("`committed.ts`");
+    expect(mirrorMd).toContain("`dirty-fix.ts`");
+    expect(mirrorMd).toContain("Verify nonce expiration window on target host.");
+    expect(mirrorMd).toContain("- [ ] Check nonce expiry");
+    expect(mirrorMd).toContain("Recent conversation:");
+    expect(mirrorMd).toContain("Added 60s skew tolerance in verifier");
+
+    const tgtEvents = ledgerB.listWorkspaceHandoffEvents("ws_tgt_fid");
+    expect(tgtEvents[0]?.actionKind).toBe("return_changes");
+    expect(tgtEvents[0]?.prUrl).toBe("https://gitea.local/acme/repo/pulls/88");
+    expect(tgtEvents[0]?.resultSummarySnapshot).toContain("Implemented OAuth state validation");
+    expect(tgtEvents[0]?.changedFiles).toEqual(
+      expect.arrayContaining(["committed.ts", "dirty-fix.ts"]),
+    );
+
+    const tgtBriefs = await triageB.buildWorkspaceHandoffBriefs([
+      {
+        id: "ws_tgt_fid",
+        workspaceDirectory: landedWtDir,
+        projectRootPath: repoB,
+        branch: "feat/full-mirror",
+        metadata: wsMetaB,
+      },
+    ]);
+    expect(tgtBriefs[0]?.changedFiles?.files).toEqual(
+      expect.arrayContaining(["committed.ts", "dirty-fix.ts"]),
+    );
+    expect(tgtBriefs[0]?.prUrl).toBe("https://gitea.local/acme/repo/pulls/88");
+
+    ledgerA.close();
+    ledgerB.close();
+  });
 });

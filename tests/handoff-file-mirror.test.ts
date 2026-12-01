@@ -321,4 +321,87 @@ describe("server/handoff-file-mirror", () => {
     expect(md).toContain("## Latest Summary & Changed Files");
     expect(md).toContain("## Recent Handoff History");
   });
+
+  it("renders both recentTurns and timelineTail without mutual exclusion or harsh 160-char truncation", () => {
+    const longResult = `Implemented full OAuth PKCE callback verification and token refresh handler across ${"edge-case ".repeat(18)}endpoints.`;
+    const longTimelineMsg = `Please double-check session cookie SameSite=Lax fallback when ${"cross-origin ".repeat(20)}redirects occur.`;
+    const md = renderHandoffMarkdown({
+      workspaceId: "ws_carryover_full",
+      owner: null,
+      pendingTeam: null,
+      brief: null,
+      events: [],
+      annotations: [],
+      agentCarryover: {
+        primaryAgentId: "ag_1",
+        agents: [
+          {
+            sourceAgentId: "ag_1",
+            provider: "codex",
+            model: "gpt-5.4",
+            thinkingOptionId: null,
+            modeId: null,
+            title: "Auth Backend",
+            status: "idle",
+            lastActivityAt: null,
+            parentAgentId: null,
+            labels: {},
+            agentHarness: null,
+            recentTurns: [
+              {
+                timestamp: "2026-12-01T00:04:00.000Z",
+                promptPreview: "Turn 4 prompt",
+                resultSummary: longResult,
+                changedFiles: ["f1.ts", "f2.ts", "f3.ts", "f4.ts", "f5.ts", "f6.ts", "f7.ts"],
+                stopKind: "completed",
+                toolCallCount: 5,
+                prUrl: null,
+              },
+              {
+                timestamp: "2026-12-01T00:03:00.000Z",
+                promptPreview: "Turn 3 prompt",
+                resultSummary: "Turn 3 summary",
+                changedFiles: [],
+                stopKind: "completed",
+                toolCallCount: 1,
+                prUrl: null,
+              },
+              {
+                timestamp: "2026-12-01T00:02:00.000Z",
+                promptPreview: "Turn 2 prompt",
+                resultSummary: "Turn 2 summary",
+                changedFiles: [],
+                stopKind: "completed",
+                toolCallCount: 1,
+                prUrl: null,
+              },
+              {
+                timestamp: "2026-12-01T00:01:00.000Z",
+                promptPreview: "Turn 1 prompt",
+                resultSummary: "Turn 1 summary",
+                changedFiles: [],
+                stopKind: "completed",
+                toolCallCount: 1,
+                prUrl: null,
+              },
+            ],
+            timelineTail: [
+              { role: "user", text: "Msg 1" },
+              { role: "assistant", text: "Msg 2" },
+              { role: "user", text: "Msg 3" },
+              { role: "assistant", text: "Msg 4" },
+              { role: "user", text: longTimelineMsg },
+            ],
+          },
+        ],
+      },
+    });
+    expect(md).toContain("Turn 1 prompt");
+    expect(md).toContain("Turn 4 prompt");
+    expect(md).toContain("f7.ts");
+    expect(md).toContain("endpoints.");
+    expect(md).toContain("Recent conversation:");
+    expect(md).toContain("Msg 1");
+    expect(md).toContain("redirects occur.");
+  });
 });

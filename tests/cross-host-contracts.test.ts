@@ -6,6 +6,7 @@ import {
   CrossHostAgentCarryoverTimelineDataSchema,
   CrossHostBranchPlanSchema,
   CrossHostBranchResolutionSchema,
+  CrossHostCollaborationPayloadSchema,
   CrossHostErrorCodeSchema,
   CrossHostGitFingerprintSchema,
   CrossHostSourceDigestSchema,
@@ -17,6 +18,7 @@ import {
   MigratedToMetadataSchema,
   parseWorkspaceLineageId,
   parseWorkspaceMigratedToMetadata,
+  sanitizeCrossHostCollaborationSummaryFields,
   sanitizeLineageId,
   TEAM_COLLAB_LINEAGE_ID_META_KEY,
   TEAM_COLLAB_MIGRATED_TO_META_KEY,
@@ -559,5 +561,40 @@ describe("cross-host workspace metadata & lineage helpers", () => {
       assertPluginWireValue({ nested: { bytes: new Uint8Array([1, 2, 3]) } }, "payload"),
     ).toThrow(TypeError);
     expect(() => assertPluginWireValue([new Uint8Array([1])], "payload")).toThrow(TypeError);
+  });
+
+  it("clamps oversized cross-host collaboration summary fields safely without breaking UTF-16 surrogate pairs", () => {
+    const oversizedSummary = `${"x".repeat(1999)}🚀tail`;
+    const oversizedFiles = [
+      ...Array.from({ length: 240 }, (_, idx) => `src/${"dir/".repeat(140)}file_${idx}.ts`),
+      "src/duplicate.ts",
+      "src/duplicate.ts",
+    ];
+    const sanitized = sanitizeCrossHostCollaborationSummaryFields({
+      resultSummary: oversizedSummary,
+      changedFiles: oversizedFiles,
+      prUrl: `https://gitea.local/org/repo/pulls/${"9".repeat(1200)}`,
+      blockingSummary: `Blocked by ${"reason ".repeat(300)}`,
+    });
+
+    expect(sanitized.resultSummary?.length).toBeLessThanOrEqual(2000);
+    // Must not end with an unpaired high surrogate
+    const lastCode = sanitized.resultSummary!.charCodeAt(sanitized.resultSummary!.length - 1);
+    expect(lastCode < 0xd800 || lastCode > 0xdbff).toBe(true);
+    expect(sanitized.changedFiles?.length).toBeLessThanOrEqual(100);
+    expect(sanitized.changedFiles?.every((f) => f.length <= 500)).toBe(true);
+    expect(sanitized.prUrl?.length).toBeLessThanOrEqual(1000);
+    expect(sanitized.blockingSummary?.length).toBeLessThanOrEqual(1000);
+
+    const parsed = CrossHostCollaborationPayloadSchema.parse({
+      lineageId: "lin_clamp_1",
+      sourceHostId: "srv_a",
+      sourceWorkspaceId: "ws_1",
+      targetKind: "team",
+      targetTeamId: "qa",
+      ...sanitized,
+    });
+    expect(parsed.resultSummary?.length).toBeLessThanOrEqual(2000);
+    expect(parsed.changedFiles?.length).toBeLessThanOrEqual(100);
   });
 });

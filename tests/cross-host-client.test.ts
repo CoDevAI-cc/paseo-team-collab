@@ -1498,4 +1498,248 @@ describe("cross-host client capability probe, dual-channel orchestrator & reconc
     regATrulyUnsupported.dispose();
     regB.dispose();
   });
+
+  it("backfills checklist, resultSummary, changedFiles, prUrl, blockingSummary, and actionKind via fetchHandoffDetail in Channel B", async () => {
+    resetTeamCollabHostRegistry();
+    let capturedCollaboration: Record<string, unknown> | null = null;
+    let capturedCommitActionKind: string | undefined;
+    const oversizedFiles = Array.from({ length: 220 }, (_, i) => `src/file_${i}.ts`);
+    const manifest: CrossHostArchiveManifest = {
+      exportId: "exp_backfill",
+      transferId: "xfer_backfill",
+      lineageId: "lin_backfill",
+      sourceHostId: "srv_a",
+      sourceHostLabel: "Mac Studio",
+      sourceWorkspaceId: "ws_1",
+      sourceWorkspaceTitle: "Auth Service",
+      fingerprint: makeProbe("srv_a").fingerprint!,
+      sourceDigest: makeProbe("srv_a").sourceDigest!,
+      fastPath: true,
+      hasBundle: false,
+      hasStagedPatch: false,
+      hasUnstagedPatch: false,
+      hasUntrackedArchive: false,
+      untrackedCount: 0,
+      archiveSizeBytes: 0,
+      archiveSha256: null,
+      chunkSizeBytes: CROSS_HOST_DEFAULT_CHUNK_SIZE_BYTES,
+      totalChunks: 0,
+      createdAt: "2026-12-01T00:00:00.000Z",
+    };
+
+    const regA = registerTeamCollabHost({
+      hostId: "srv_a",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_a"),
+      probeCrossHost: async () => makeProbe("srv_a"),
+      fetchHandoffDetail: async () => ({
+        workspaceId: "ws_1",
+        owner: null,
+        pendingTeam: null,
+        brief: {
+          workspaceId: "ws_1",
+          previousOwnerId: "bob",
+          previousOwnerName: "Bob",
+          currentOwnerId: null,
+          currentOwnerName: null,
+          assignedAt: "2026-12-01T00:00:00.000Z",
+          branch: "feat/cross-host",
+          isDirty: true,
+          dirtyFileCount: 1,
+          lastTurnAt: "2026-12-01T00:00:00.000Z",
+          lastTurnOwnerName: "Bob",
+          promptPreview: "Fix auth redirect",
+          resultSummary: "Added PKCE state verification and unit tests.",
+          changedFiles: {
+            files: ["src/auth.ts"],
+            totalFiles: 1,
+            editCount: 1,
+            shellCount: 0,
+          },
+          toolCallCount: 2,
+          prUrl: "https://gitea.local/org/repo/pulls/42",
+          stopKind: "completed",
+          asksUser: false,
+          blockingSummary: "Waiting on QA review",
+          handoffId: "hof_prev",
+          status: "changes_requested",
+          pendingTeamId: null,
+          pendingTeamStatus: null,
+          fromTeamId: "be",
+          toTeamId: "qa",
+          note: "Check redirect URI",
+          openAnnotationCount: 1,
+          openActionRequiredCount: 1,
+          hopCount: 1,
+        },
+        events: [
+          {
+            handoffId: "hof_prev",
+            workspaceId: "ws_1",
+            seq: 1,
+            actionKind: "handoff",
+            status: "handed_off",
+            fromOwnerId: "bob",
+            fromOwnerName: "Bob",
+            fromTeamId: "be",
+            toTargetKind: "team",
+            toMemberId: null,
+            toMemberName: null,
+            toTeamId: "qa",
+            note: "Initial handoff",
+            checklist: [{ id: "chk_1", text: "Run Safari smoke test", done: false }],
+            gitBranch: "feat/cross-host",
+            isDirty: true,
+            dirtyFileCount: 1,
+            prUrl: "https://gitea.local/org/repo/pulls/42",
+            resultSummarySnapshot: "Added PKCE state verification and unit tests.",
+            changedFiles: ["src/auth.ts"],
+            createdAt: "2026-12-01T00:00:00.000Z",
+          },
+        ],
+        annotations: [
+          {
+            annotationId: "ann_1",
+            workspaceId: "ws_1",
+            handoffId: "hof_prev",
+            anchorType: "file",
+            anchorKey: "src/auth.ts",
+            kind: "action_required",
+            status: "open",
+            authorId: "carol",
+            authorName: "Carol",
+            authorTeamId: "qa",
+            body: "Handle missing nonce",
+            resolutionNote: null,
+            resolvedById: null,
+            resolvedByName: null,
+            createdAt: "2026-12-01T00:01:00.000Z",
+            resolvedAt: null,
+          },
+        ],
+        suggestedReturnTarget: null,
+        mirrorRelativePath: ".paseo/HANDOFF.md",
+        changedFiles: ["src/auth.ts", "src/dirty.ts", ...oversizedFiles],
+        openAnnotationCount: 1,
+        openActionRequiredCount: 1,
+      }),
+      startCrossHostExport: async (input) => ({
+        ok: true,
+        jobId: "job_exp_backfill",
+        exportId: "exp_backfill",
+        transferId: input.transferId ?? "xfer_backfill",
+        errorCode: null,
+        message: null,
+        blockedByRunningAgents: [],
+      }),
+      getCrossHostJobStatus: async ({ jobId }) => ({
+        ok: true,
+        found: true,
+        jobId,
+        kind: "export",
+        status: "succeeded",
+        phase: "completed",
+        progress: 1,
+        transferId: "xfer_backfill",
+        exportId: "exp_backfill",
+        manifest,
+        importResult: null,
+        transferResult: null,
+        errorCode: null,
+        message: null,
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      }),
+      commitCrossHostSource: async (input) => {
+        capturedCommitActionKind = input.actionKind;
+        return {
+          ok: true,
+          workspaceId: input.workspaceId,
+          transferId: input.transferId,
+          archived: false,
+          migratedTo: null,
+          event: null,
+          errorCode: null,
+          message: null,
+        };
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const regB = registerTeamCollabHost({
+      hostId: "srv_b",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_b"),
+      startCrossHostImport: async (input) => {
+        capturedCollaboration = input.collaboration as unknown as Record<string, unknown>;
+        return {
+          ok: true,
+          jobId: "job_imp_backfill",
+          transferId: input.transferId,
+          errorCode: null,
+          message: null,
+        };
+      },
+      getCrossHostJobStatus: async ({ jobId }) => ({
+        ok: true,
+        found: true,
+        jobId,
+        kind: "import",
+        status: "succeeded",
+        phase: "completed",
+        progress: 1,
+        transferId: "xfer_backfill",
+        exportId: null,
+        manifest: null,
+        importResult: makeImportResult("xfer_backfill"),
+        transferResult: null,
+        errorCode: null,
+        message: null,
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const res = await executeCrossHostHandoff({
+      sourceHostId: "srv_a",
+      targetHostId: "srv_b",
+      targetHostLabel: "Linux NUC",
+      workspaceId: "ws_1",
+      targetMode: "existing_project",
+      targetProjectId: "proj_b",
+      targetKind: "member",
+      targetMemberId: "alice",
+      pollIntervalMs: 0,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(capturedCollaboration).not.toBeNull();
+    expect(capturedCollaboration).toMatchObject({
+      resultSummary: "Added PKCE state verification and unit tests.",
+      prUrl: "https://gitea.local/org/repo/pulls/42",
+      blockingSummary: "Waiting on QA review",
+      actionKind: "return_changes",
+      checklist: [{ id: "chk_1", text: "Run Safari smoke test", done: false }],
+    });
+    expect(capturedCommitActionKind).toBe("return_changes");
+    const sentCollaboration = capturedCollaboration as Record<string, unknown> | null;
+    const sentFiles = sentCollaboration?.changedFiles as string[] | undefined;
+    expect(sentFiles).toContain("src/auth.ts");
+    expect(sentFiles).toContain("src/dirty.ts");
+    expect(sentFiles?.length).toBeLessThanOrEqual(100);
+
+    regA.dispose();
+    regB.dispose();
+  });
 });

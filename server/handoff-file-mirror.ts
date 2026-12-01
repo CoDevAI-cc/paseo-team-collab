@@ -243,23 +243,29 @@ export function renderHandoffMarkdown(input: RenderHandoffMarkdownInput): string
       );
       lines.push("");
       if (ag.recentTurns.length > 0) {
-        for (const turn of ag.recentTurns.slice(0, 3)) {
-          const promptPart = singleLinePreview(turn.promptPreview, 120);
-          const resultPart = singleLinePreview(turn.resultSummary, 160);
+        for (const turn of ag.recentTurns) {
+          const promptPart = singleLinePreview(turn.promptPreview, 300);
+          const resultPart = singleLinePreview(turn.resultSummary, 400);
           const stopPart = turn.stopKind ? ` [${turn.stopKind}]` : "";
           const filesPart =
             turn.changedFiles.length > 0
-              ? ` (files: ${turn.changedFiles.slice(0, 5).join(", ")}${turn.changedFiles.length > 5 ? ", …" : ""})`
+              ? ` (files: ${turn.changedFiles.slice(0, 12).join(", ")}${turn.changedFiles.length > 12 ? ", …" : ""})`
               : "";
           lines.push(
             `- Turn${stopPart}: ${promptPart ? `Q: ${promptPart}` : ""}${promptPart && resultPart ? " → " : ""}${resultPart ? `A: ${resultPart}` : ""}${filesPart}`,
           );
         }
-      } else if (ag.timelineTail.length > 0) {
-        for (const item of ag.timelineTail.slice(-4)) {
-          lines.push(`- [${item.role}] ${singleLinePreview(item.text, 160)}`);
+      }
+      if (ag.timelineTail.length > 0) {
+        if (ag.recentTurns.length > 0) {
+          lines.push("- Recent conversation:");
         }
-      } else {
+        for (const item of ag.timelineTail) {
+          const prefix = ag.recentTurns.length > 0 ? "  - " : "- ";
+          lines.push(`${prefix}[${item.role}] ${singleLinePreview(item.text, 600)}`);
+        }
+      }
+      if (ag.recentTurns.length === 0 && ag.timelineTail.length === 0) {
         lines.push("_No recorded turns or timeline context._");
       }
       lines.push("");
