@@ -415,6 +415,54 @@ export type SidebarOpenTopWorkspaceOn = z.infer<typeof SidebarOpenTopWorkspaceOn
 export const SidebarLabelLimitSchema = z.enum(["1", "2", "3", "all"]);
 export type SidebarLabelLimit = z.infer<typeof SidebarLabelLimitSchema>;
 
+export const SidebarTextSizeSchema = z.enum(["compact", "standard", "large"]);
+export type SidebarTextSize = z.infer<typeof SidebarTextSizeSchema>;
+
+export const SidebarRowHeightSchema = z.enum(["compact", "standard", "comfortable"]);
+export type SidebarRowHeight = z.infer<typeof SidebarRowHeightSchema>;
+
+export const SidebarIndentationSchema = z.enum(["compact", "standard", "wide"]);
+export type SidebarIndentation = z.infer<typeof SidebarIndentationSchema>;
+
+export const SidebarFieldPlacementSchema = z.enum(["line2", "line3", "hidden"]);
+export type SidebarFieldPlacement = z.infer<typeof SidebarFieldPlacementSchema>;
+
+export const SidebarFieldPlacementsSchema = z.object({
+  projectBranch: SidebarFieldPlacementSchema.catch("line2").default("line2"),
+  host: SidebarFieldPlacementSchema.catch("line2").default("line2"),
+  owner: SidebarFieldPlacementSchema.catch("line3").default("line3"),
+  urgency: SidebarFieldPlacementSchema.catch("line3").default("line3"),
+  guardSetup: SidebarFieldPlacementSchema.catch("line3").default("line3"),
+  labels: SidebarFieldPlacementSchema.catch("line3").default("line3"),
+  prLinks: SidebarFieldPlacementSchema.catch("line3").default("line3"),
+  linkedIssues: SidebarFieldPlacementSchema.catch("line3").default("line3"),
+  ports: SidebarFieldPlacementSchema.catch("line3").default("line3"),
+  modelAndMode: SidebarFieldPlacementSchema.catch("hidden").default("hidden"),
+  diffStat: SidebarFieldPlacementSchema.catch("hidden").default("hidden"),
+  backgroundWork: SidebarFieldPlacementSchema.catch("hidden").default("hidden"),
+  note: SidebarFieldPlacementSchema.catch("hidden").default("hidden"),
+  resultSummary: SidebarFieldPlacementSchema.catch("hidden").default("hidden"),
+});
+export type SidebarFieldPlacements = z.infer<typeof SidebarFieldPlacementsSchema>;
+export type SidebarFieldPlacementKey = keyof SidebarFieldPlacements;
+
+export const DEFAULT_SIDEBAR_FIELD_PLACEMENTS: Readonly<SidebarFieldPlacements> = Object.freeze({
+  projectBranch: "line2",
+  host: "line2",
+  owner: "line3",
+  urgency: "line3",
+  guardSetup: "line3",
+  labels: "line3",
+  prLinks: "line3",
+  linkedIssues: "line3",
+  ports: "line3",
+  modelAndMode: "hidden",
+  diffStat: "hidden",
+  backgroundWork: "hidden",
+  note: "hidden",
+  resultSummary: "hidden",
+});
+
 /** Most rows a grouped section shows before the rest wait behind "Show more"; 0 disables the cap. */
 export const SIDEBAR_SECTION_ROW_LIMIT_MIN = 0;
 export const SIDEBAR_SECTION_ROW_LIMIT_MAX = 99;
@@ -476,6 +524,18 @@ export const SidebarDevicePreferencesSchema = z.object({
     .array(z.string())
     .catch(() => [])
     .default(() => []),
+  pinnedOrder: z
+    .array(z.string())
+    .catch(() => [])
+    .default(() => []),
+  manualOrder: z.boolean().catch(false).default(false),
+  workspaceOrder: z
+    .record(
+      z.string(),
+      z.array(z.string()).catch(() => []),
+    )
+    .catch(() => ({}))
+    .default(() => ({})),
   collapsedGroups: z
     .array(z.string())
     .catch(() => [])
@@ -486,9 +546,15 @@ export const SidebarDevicePreferencesSchema = z.object({
   useBracketHistoryShortcuts: z.boolean().catch(false).default(false),
   densityMode: SidebarDensityModeSchema.catch("standard").default("standard"),
   densityModeUserSet: z.boolean().catch(false).default(false),
+  textSize: SidebarTextSizeSchema.catch("standard").default("standard"),
+  rowHeight: SidebarRowHeightSchema.catch("standard").default("standard"),
+  indentation: SidebarIndentationSchema.catch("standard").default("standard"),
   customFields: SidebarCustomFieldsSchema.catch(() => ({
     ...DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   })).default(() => ({ ...DEFAULT_SIDEBAR_CUSTOM_FIELDS })),
+  fieldPlacements: SidebarFieldPlacementsSchema.catch(() => ({
+    ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
+  })).default(() => ({ ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS })),
   labelLimit: SidebarLabelLimitSchema.catch("2").default("2"),
   sectionRowLimit: SidebarSectionRowLimitSchema.catch(SIDEBAR_SECTION_ROW_LIMIT_DEFAULT).default(
     SIDEBAR_SECTION_ROW_LIMIT_DEFAULT,
@@ -509,6 +575,9 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     sortBy: "recent",
     titleLines: 1,
     pinnedKeys: [],
+    pinnedOrder: [],
+    manualOrder: false,
+    workspaceOrder: {},
     collapsedGroups: [],
     stickyHeaders: true,
     collapsedByDefault: false,
@@ -516,7 +585,11 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     useBracketHistoryShortcuts: false,
     densityMode: "standard",
     densityModeUserSet: false,
+    textSize: "standard",
+    rowHeight: "standard",
+    indentation: "standard",
     customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
+    fieldPlacements: { ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS },
     labelLimit: "2",
     sectionRowLimit: SIDEBAR_SECTION_ROW_LIMIT_DEFAULT,
     sectionAgeLimitDays: SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT,

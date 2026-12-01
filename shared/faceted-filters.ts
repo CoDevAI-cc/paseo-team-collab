@@ -1,12 +1,19 @@
 import {
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+  DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
   type SavedSidebarView,
   type SidebarCustomFields,
   type SidebarDensityMode,
   type SidebarFacetFilters,
+  type SidebarFieldPlacement,
+  type SidebarFieldPlacementKey,
+  type SidebarFieldPlacements,
+  type SidebarIndentation,
   type SidebarLabelLimit,
   type SidebarPrStateFacet,
+  type SidebarRowHeight,
   type SidebarStatusFacet,
+  type SidebarTextSize,
 } from "./contracts.js";
 import {
   matchesQuickFilter,
@@ -706,5 +713,254 @@ export function resolveEffectiveRowFields(
     showBackgroundWork: mergedCustom.showBackgroundWork,
     showNote: mergedCustom.showNote,
     showResultSummary: mergedCustom.showResultSummary,
+  };
+}
+
+export interface SidebarDensityMetrics {
+  textSize: SidebarTextSize;
+  rowHeight: SidebarRowHeight;
+  indentation: SidebarIndentation;
+  titleFontSize: number;
+  titleLineHeight: number;
+  metaFontSize: number;
+  metaLineHeight: number;
+  pillFontSize: number;
+  pillLineHeight: number;
+  iconSize: number;
+  sectionHeaderFontSize: number;
+  rowPaddingVertical: number;
+  rowGap: number;
+  rowMarginVertical: number;
+  statusRailInset: number;
+  firstLineMinHeight: number;
+  rowPaddingLeft: number;
+  rowPaddingRight: number;
+  sectionRowsPaddingHorizontal: number;
+  titleGap: number;
+  metaGap: number;
+}
+
+const TEXT_SIZE_TOKENS: Record<
+  SidebarTextSize,
+  Pick<
+    SidebarDensityMetrics,
+    | "titleFontSize"
+    | "titleLineHeight"
+    | "metaFontSize"
+    | "metaLineHeight"
+    | "pillFontSize"
+    | "pillLineHeight"
+    | "iconSize"
+    | "sectionHeaderFontSize"
+  >
+> = {
+  compact: {
+    titleFontSize: 12,
+    titleLineHeight: 16,
+    metaFontSize: 10,
+    metaLineHeight: 14,
+    pillFontSize: 10,
+    pillLineHeight: 13,
+    iconSize: 11,
+    sectionHeaderFontSize: 11,
+  },
+  standard: {
+    titleFontSize: 14,
+    titleLineHeight: 20,
+    metaFontSize: 11,
+    metaLineHeight: 16,
+    pillFontSize: 11,
+    pillLineHeight: 14,
+    iconSize: 12,
+    sectionHeaderFontSize: 12,
+  },
+  large: {
+    titleFontSize: 15,
+    titleLineHeight: 22,
+    metaFontSize: 12,
+    metaLineHeight: 18,
+    pillFontSize: 12,
+    pillLineHeight: 16,
+    iconSize: 13,
+    sectionHeaderFontSize: 13,
+  },
+};
+
+const ROW_HEIGHT_TOKENS: Record<
+  SidebarRowHeight,
+  Pick<
+    SidebarDensityMetrics,
+    "rowPaddingVertical" | "rowGap" | "rowMarginVertical" | "statusRailInset" | "firstLineMinHeight"
+  >
+> = {
+  compact: {
+    rowPaddingVertical: 4,
+    rowGap: 2,
+    rowMarginVertical: 1,
+    statusRailInset: 4,
+    firstLineMinHeight: 16,
+  },
+  standard: {
+    rowPaddingVertical: 8,
+    rowGap: 4,
+    rowMarginVertical: 2,
+    statusRailInset: 8,
+    firstLineMinHeight: 20,
+  },
+  comfortable: {
+    rowPaddingVertical: 11,
+    rowGap: 6,
+    rowMarginVertical: 3,
+    statusRailInset: 10,
+    firstLineMinHeight: 22,
+  },
+};
+
+const INDENTATION_TOKENS: Record<
+  SidebarIndentation,
+  Pick<
+    SidebarDensityMetrics,
+    "rowPaddingLeft" | "rowPaddingRight" | "sectionRowsPaddingHorizontal" | "titleGap" | "metaGap"
+  >
+> = {
+  compact: {
+    rowPaddingLeft: 8,
+    rowPaddingRight: 6,
+    sectionRowsPaddingHorizontal: 0,
+    titleGap: 4,
+    metaGap: 4,
+  },
+  standard: {
+    rowPaddingLeft: 12,
+    rowPaddingRight: 8,
+    sectionRowsPaddingHorizontal: 2,
+    titleGap: 6,
+    metaGap: 6,
+  },
+  wide: {
+    rowPaddingLeft: 18,
+    rowPaddingRight: 10,
+    sectionRowsPaddingHorizontal: 6,
+    titleGap: 8,
+    metaGap: 6,
+  },
+};
+
+export function resolveSidebarDensityMetrics(
+  textSize: SidebarTextSize = "standard",
+  rowHeight: SidebarRowHeight = "standard",
+  indentation: SidebarIndentation = "standard",
+): SidebarDensityMetrics {
+  return {
+    textSize,
+    rowHeight,
+    indentation,
+    ...TEXT_SIZE_TOKENS[textSize],
+    ...ROW_HEIGHT_TOKENS[rowHeight],
+    ...INDENTATION_TOKENS[indentation],
+  };
+}
+
+export const FIELD_PLACEMENT_TO_CUSTOM_FIELD: Readonly<
+  Partial<Record<SidebarFieldPlacementKey, keyof SidebarCustomFields>>
+> = Object.freeze({
+  projectBranch: "showProjectBranch",
+  guardSetup: "showSetupStatus",
+  labels: "showLabels",
+  linkedIssues: "showLinkedIssues",
+  ports: "showPorts",
+  modelAndMode: "showModelAndMode",
+  diffStat: "showDiffStat",
+  backgroundWork: "showBackgroundWork",
+  note: "showNote",
+  resultSummary: "showResultSummary",
+});
+
+export const CUSTOM_FIELD_TO_FIELD_PLACEMENT: Readonly<
+  Partial<Record<keyof SidebarCustomFields, SidebarFieldPlacementKey>>
+> = Object.freeze(
+  Object.fromEntries(
+    Object.entries(FIELD_PLACEMENT_TO_CUSTOM_FIELD).map(([placementKey, customKey]) => [
+      customKey,
+      placementKey as SidebarFieldPlacementKey,
+    ]),
+  ) as Partial<Record<keyof SidebarCustomFields, SidebarFieldPlacementKey>>,
+);
+
+export type EffectiveSidebarFieldPlacements = Record<
+  SidebarFieldPlacementKey,
+  SidebarFieldPlacement
+>;
+
+export function resolveEffectiveFieldPlacements(
+  densityMode: SidebarDensityMode,
+  fieldPlacements?: Partial<SidebarFieldPlacements> | null,
+  customFields?: Partial<SidebarCustomFields> | null,
+): EffectiveSidebarFieldPlacements {
+  if (densityMode === "compact") {
+    return {
+      projectBranch: "hidden",
+      host: "line3",
+      owner: "line3",
+      urgency: "line3",
+      guardSetup: "hidden",
+      labels: "hidden",
+      prLinks: "line3",
+      linkedIssues: "hidden",
+      ports: "hidden",
+      modelAndMode: "hidden",
+      diffStat: "hidden",
+      backgroundWork: "hidden",
+      note: "hidden",
+      resultSummary: "hidden",
+    };
+  }
+
+  if (densityMode === "standard") {
+    return { ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS };
+  }
+
+  const mergedPlacements: SidebarFieldPlacements = {
+    ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
+    ...fieldPlacements,
+  };
+  const mergedCustom: SidebarCustomFields = {
+    ...DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+    ...customFields,
+  };
+
+  const resolveDefaultVisible = (
+    key: SidebarFieldPlacementKey,
+    showFlag: boolean,
+  ): SidebarFieldPlacement => {
+    if (!showFlag) return "hidden";
+    return mergedPlacements[key];
+  };
+
+  const resolveDefaultHidden = (
+    key: SidebarFieldPlacementKey,
+    showFlag: boolean,
+  ): SidebarFieldPlacement => {
+    if (mergedPlacements[key] !== "hidden") {
+      return mergedPlacements[key];
+    }
+    return showFlag ? "line3" : "hidden";
+  };
+
+  return {
+    projectBranch: resolveDefaultVisible("projectBranch", mergedCustom.showProjectBranch),
+    host: mergedPlacements.host,
+    owner: mergedPlacements.owner,
+    urgency: mergedPlacements.urgency,
+    guardSetup: resolveDefaultVisible("guardSetup", mergedCustom.showSetupStatus),
+    labels: resolveDefaultVisible("labels", mergedCustom.showLabels),
+    prLinks: mergedPlacements.prLinks,
+    linkedIssues: resolveDefaultVisible("linkedIssues", mergedCustom.showLinkedIssues),
+    ports: resolveDefaultVisible("ports", mergedCustom.showPorts),
+    modelAndMode: resolveDefaultHidden("modelAndMode", mergedCustom.showModelAndMode),
+    diffStat: resolveDefaultHidden("diffStat", mergedCustom.showDiffStat),
+    backgroundWork: resolveDefaultHidden("backgroundWork", mergedCustom.showBackgroundWork),
+    note: resolveDefaultHidden("note", mergedCustom.showNote),
+    resultSummary: resolveDefaultHidden("resultSummary", mergedCustom.showResultSummary),
   };
 }

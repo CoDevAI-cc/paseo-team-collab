@@ -8,6 +8,7 @@ import { SavedViewsStore } from "../server/saved-views-store.js";
 import * as Contracts from "../shared/contracts.js";
 import {
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+  DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   parseWorkspaceColorMetadata,
   parseWorkspaceIconMetadata,
@@ -38,7 +39,9 @@ import {
   matchesFacetFilters,
   mergeSavedViewsAcrossHosts,
   pruneSavedViewsToLimit,
+  resolveEffectiveFieldPlacements,
   resolveEffectiveRowFields,
+  resolveSidebarDensityMetrics,
 } from "../shared/faceted-filters.js";
 import {
   groupSidebarItems,
@@ -702,5 +705,62 @@ describe("shared/faceted-filters, settings/contracts extensions & SavedViewsStor
     expect(filterDisplayWorkspaceLabels(["@jerry", "WT"], undefined)).toEqual(["@jerry", "WT"]);
     expect(filterDisplayWorkspaceLabels(["@jerry", "WT"], "   ")).toEqual(["@jerry", "WT"]);
     expect(filterDisplayWorkspaceLabels([], "jerry")).toEqual([]);
+  });
+
+  it("computes 3-axis density metrics independently across textSize, rowHeight, and indentation", () => {
+    const standard = resolveSidebarDensityMetrics("standard", "standard", "standard");
+    expect(standard).toMatchObject({
+      titleFontSize: 14,
+      rowPaddingVertical: 8,
+      rowPaddingLeft: 12,
+    });
+
+    const denseLargeWide = resolveSidebarDensityMetrics("large", "compact", "wide");
+    expect(denseLargeWide).toMatchObject({
+      titleFontSize: 15,
+      metaFontSize: 12,
+      rowPaddingVertical: 4,
+      rowGap: 2,
+      rowPaddingLeft: 18,
+    });
+  });
+
+  it("resolves effective field placements per density mode and custom field overrides", () => {
+    expect(resolveEffectiveFieldPlacements("compact")).toEqual({
+      projectBranch: "hidden",
+      host: "line3",
+      owner: "line3",
+      urgency: "line3",
+      guardSetup: "hidden",
+      labels: "hidden",
+      prLinks: "line3",
+      linkedIssues: "hidden",
+      ports: "hidden",
+      modelAndMode: "hidden",
+      diffStat: "hidden",
+      backgroundWork: "hidden",
+      note: "hidden",
+      resultSummary: "hidden",
+    });
+
+    expect(resolveEffectiveFieldPlacements("standard")).toEqual(DEFAULT_SIDEBAR_FIELD_PLACEMENTS);
+
+    const custom = resolveEffectiveFieldPlacements(
+      "custom",
+      {
+        host: "line2",
+        owner: "hidden",
+        diffStat: "line2",
+      },
+      {
+        showProjectBranch: false,
+        showNote: true,
+      },
+    );
+    expect(custom.projectBranch).toBe("hidden");
+    expect(custom.host).toBe("line2");
+    expect(custom.owner).toBe("hidden");
+    expect(custom.diffStat).toBe("line2");
+    expect(custom.note).toBe("line3");
   });
 });

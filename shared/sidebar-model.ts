@@ -140,6 +140,7 @@ export interface SidebarMemberTriageCounts {
 }
 
 export type SidebarGroupKind =
+  | "pinned"
   | "mine"
   | "team"
   | "unclaimed"
@@ -181,6 +182,9 @@ export interface GroupSidebarItemsParams {
   actingMemberId: string | null;
   actingMemberTeams?: readonly string[] | null;
   includeEmptyMineGroup?: boolean;
+  manualOrder?: boolean;
+  pinnedOrder?: readonly string[];
+  workspaceOrder?: Readonly<Record<string, readonly string[]>>;
   membersByHost?: ReadonlyMap<string, readonly TeamMemberProfile[]>;
   memberTodayByHost?: ReadonlyMap<string, ReadonlyMap<string, MemberTodayBrief>>;
   memberBudgetByHost?: ReadonlyMap<string, ReadonlyMap<string, BudgetStatusEntry>>;
@@ -703,6 +707,153 @@ export function sortSidebarItems(
   });
 }
 
+function dedupeNonEmptyKeys(keys: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const key of keys) {
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      out.push(key);
+    }
+  }
+  return out;
+}
+
+/**
+ * Reorder items according to `storedOrder` (ranked first in exact stored order),
+ * while preserving the fallback order of `items` for any items not present in `storedOrder`.
+ */
+export function applyStoredOrder<T>(
+  items: readonly T[],
+  storedOrder: readonly string[],
+  keyOf: (item: T) => string = (item) =>
+    typeof item === "string" ? item : (item as { key: string }).key,
+): T[] {
+  if (items.length <= 1 || storedOrder.length === 0) {
+    return [...items];
+  }
+  const rankMap = new Map<string, number>();
+  for (const key of storedOrder) {
+    if (key && !rankMap.has(key)) {
+      rankMap.set(key, rankMap.size);
+    }
+  }
+  if (rankMap.size === 0) {
+    return [...items];
+  }
+
+  const ordered: Array<{ item: T; rank: number }> = [];
+  const unordered: T[] = [];
+  for (const item of items) {
+    const rank = rankMap.get(keyOf(item));
+    if (rank !== undefined) {
+      ordered.push({ item, rank });
+    } else {
+      unordered.push(item);
+    }
+  }
+  if (ordered.length === 0) {
+    return [...items];
+  }
+  ordered.sort((a, b) => a.rank - b.rank);
+  return [...ordered.map((entry) => entry.item), ...unordered];
+}
+
+/**
+ * Move `fromKey` to `toKey` within a deduplicated key array.
+ * When `position` is omitted, uses standard index-move semantics;
+ * when `"before"` or `"after"` is supplied, places `fromKey` directly adjacent to `toKey`.
+ */
+export function moveKey(
+  keys: readonly string[],
+  fromKey: string,
+  toKey: string,
+  position?: "before" | "after",
+): string[] {
+  const unique = dedupeNonEmptyKeys(keys);
+  if (!fromKey || !toKey || fromKey === toKey) {
+    return unique;
+  }
+  const fromIdx = unique.indexOf(fromKey);
+  const toIdx = unique.indexOf(toKey);
+  if (fromIdx === -1 || toIdx === -1) {
+    return unique;
+  }
+  const next = [...unique];
+  next.splice(fromIdx, 1);
+  const updatedToIdx = next.indexOf(toKey);
+  if (updatedToIdx === -1) {
+    return unique;
+  }
+  let insertIdx: number;
+  if (position === "before") {
+    insertIdx = updatedToIdx;
+  } else if (position === "after") {
+    insertIdx = updatedToIdx + 1;
+  } else {
+    insertIdx = fromIdx < toIdx ? updatedToIdx + 1 : updatedToIdx;
+  }
+  next.splice(insertIdx, 0, fromKey);
+  return next;
+}
+
+/**
+ * Merge a reordered slice of currently-visible keys back into `storedKeys`
+ * so any items temporarily hidden by search/filters keep their relative slots.
+ */
+export function mergeVisibleOrder(
+  storedKeys: readonly string[],
+  visibleReorderedKeys: readonly string[],
+): string[] {
+  const cleanStored = dedupeNonEmptyKeys(storedKeys);
+  const cleanVisible = dedupeNonEmptyKeys(visibleReorderedKeys);
+  if (cleanVisible.length === 0) {
+    return cleanStored;
+  }
+  if (cleanStored.length === 0) {
+    return cleanVisible;
+  }
+
+  const storedSet = new Set(cleanStored);
+  const visibleSet = new Set(cleanVisible);
+
+  const leadingNew: string[] = [];
+  const anchoredChunks: string[][] = [];
+  let seenFirstStored = false;
+  for (const key of cleanVisible) {
+    if (storedSet.has(key)) {
+      seenFirstStored = true;
+      anchoredChunks.push([key]);
+    } else if (!seenFirstStored) {
+      leadingNew.push(key);
+    } else {
+      anchoredChunks[anchoredChunks.length - 1]!.push(key);
+    }
+  }
+
+  if (anchoredChunks.length === 0) {
+    return [...cleanStored, ...leadingNew];
+  }
+
+  const result: string[] = [];
+  let chunkIdx = 0;
+  for (const storedKey of cleanStored) {
+    if (!visibleSet.has(storedKey)) {
+      result.push(storedKey);
+      continue;
+    }
+    if (chunkIdx === 0 && leadingNew.length > 0) {
+      result.push(...leadingNew);
+    }
+    const chunk = anchoredChunks[chunkIdx];
+    if (chunk) {
+      result.push(...chunk);
+    }
+    chunkIdx += 1;
+  }
+  return result;
+}
+
 function resolveMemberProfileAcrossHosts(
   ownerId: string,
   membersByHost: ReadonlyMap<string, readonly TeamMemberProfile[]> | undefined,
@@ -866,31 +1017,81 @@ function resolveItemPrGroupBucket(item: SidebarWorkspaceItem): SidebarPrGroupBuc
 
 export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroupSection[] {
   const {
-    items,
+    items: allItems,
     groupBy,
     sortBy,
     actingMemberId,
     actingMemberTeams,
     includeEmptyMineGroup = false,
+    manualOrder = false,
+    pinnedOrder,
+    workspaceOrder,
     membersByHost,
     memberTodayByHost,
     memberBudgetByHost,
   } = params;
 
+  const pinnedItems: SidebarWorkspaceItem[] = [];
+  const items: SidebarWorkspaceItem[] = [];
+  for (const item of allItems) {
+    if (item.pinned) {
+      pinnedItems.push(item);
+    } else {
+      items.push(item);
+    }
+  }
+
+  let pinnedSection: SidebarGroupSection | null = null;
+  if (pinnedItems.length > 0) {
+    const sortedPinned = sortSidebarItems(pinnedItems, sortBy);
+    const orderedPinned = applyStoredOrder(sortedPinned, pinnedOrder ?? [], (i) => i.key);
+    const triageStats = sumSectionTriageCounts(orderedPinned);
+    pinnedSection = {
+      id: "pinned",
+      kind: "pinned",
+      title: "Pinned",
+      runningCount: countRunningWorkspaces(orderedPinned),
+      ...(triageStats.actionableCount > 0 ? { actionableCount: triageStats.actionableCount } : {}),
+      ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
+      items: orderedPinned,
+    };
+  }
+
+  const finalizeSections = (grouped: SidebarGroupSection[]): SidebarGroupSection[] => {
+    const orderedGroups = manualOrder
+      ? grouped.map((sec) => {
+          const stored = workspaceOrder?.[sec.id];
+          if (!stored || stored.length === 0 || sec.items.length <= 1) {
+            return sec;
+          }
+          return {
+            ...sec,
+            items: applyStoredOrder(sec.items, stored, (i) => i.key),
+          };
+        })
+      : grouped;
+    return pinnedSection ? [pinnedSection, ...orderedGroups] : orderedGroups;
+  };
+
   if (groupBy === "none") {
     if (items.length === 0) {
-      return [];
+      return finalizeSections([]);
     }
     const sorted = sortSidebarItems(items, sortBy);
-    return [
+    const triageStats = sumSectionTriageCounts(sorted);
+    return finalizeSections([
       {
         id: "flat",
         kind: "flat",
         title: "Workspaces",
         runningCount: countRunningWorkspaces(sorted),
+        ...(triageStats.actionableCount > 0
+          ? { actionableCount: triageStats.actionableCount }
+          : {}),
+        ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
         items: sorted,
       },
-    ];
+    ]);
   }
 
   if (groupBy === "host") {
@@ -913,22 +1114,24 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
         bucketA.title.localeCompare(bucketB.title) || idA.localeCompare(idB),
     );
 
-    return sortedHostEntries.map(([hostId, bucket]) => {
-      const sortedItems = sortSidebarItems(bucket.items, sortBy);
-      const triageStats = sumSectionTriageCounts(sortedItems);
-      return {
-        id: `host:${hostId}`,
-        kind: "host",
-        hostId,
-        title: bucket.title,
-        runningCount: countRunningWorkspaces(sortedItems),
-        ...(triageStats.actionableCount > 0
-          ? { actionableCount: triageStats.actionableCount }
-          : {}),
-        ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
-        items: sortedItems,
-      };
-    });
+    return finalizeSections(
+      sortedHostEntries.map(([hostId, bucket]) => {
+        const sortedItems = sortSidebarItems(bucket.items, sortBy);
+        const triageStats = sumSectionTriageCounts(sortedItems);
+        return {
+          id: `host:${hostId}`,
+          kind: "host",
+          hostId,
+          title: bucket.title,
+          runningCount: countRunningWorkspaces(sortedItems),
+          ...(triageStats.actionableCount > 0
+            ? { actionableCount: triageStats.actionableCount }
+            : {}),
+          ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
+          items: sortedItems,
+        };
+      }),
+    );
   }
 
   if (groupBy === "pr") {
@@ -962,7 +1165,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
         items: sortedItems,
       });
     }
-    return sections;
+    return finalizeSections(sections);
   }
 
   if (groupBy === "project") {
@@ -986,16 +1189,23 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
       return a.localeCompare(b);
     });
 
-    return sortedProjectNames.map((projectTitle) => {
-      const sortedItems = sortSidebarItems(buckets.get(projectTitle) ?? [], sortBy);
-      return {
-        id: `project:${projectTitle}`,
-        kind: "project",
-        title: projectTitle,
-        runningCount: countRunningWorkspaces(sortedItems),
-        items: sortedItems,
-      };
-    });
+    return finalizeSections(
+      sortedProjectNames.map((projectTitle) => {
+        const sortedItems = sortSidebarItems(buckets.get(projectTitle) ?? [], sortBy);
+        const triageStats = sumSectionTriageCounts(sortedItems);
+        return {
+          id: `project:${projectTitle}`,
+          kind: "project",
+          title: projectTitle,
+          runningCount: countRunningWorkspaces(sortedItems),
+          ...(triageStats.actionableCount > 0
+            ? { actionableCount: triageStats.actionableCount }
+            : {}),
+          ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
+          items: sortedItems,
+        };
+      }),
+    );
   }
 
   if (groupBy === "status") {
@@ -1014,15 +1224,20 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
       const raw = buckets.get(status);
       if (!raw || raw.length === 0) continue;
       const sortedItems = sortSidebarItems(raw, sortBy);
+      const triageStats = sumSectionTriageCounts(sortedItems);
       sections.push({
         id: `status:${status}`,
         kind: "status",
         title,
         runningCount: countRunningWorkspaces(sortedItems),
+        ...(triageStats.actionableCount > 0
+          ? { actionableCount: triageStats.actionableCount }
+          : {}),
+        ...(triageStats.unreadCount > 0 ? { unreadCount: triageStats.unreadCount } : {}),
         items: sortedItems,
       });
     }
-    return sections;
+    return finalizeSections(sections);
   }
 
   if (groupBy === "label") {
@@ -1089,7 +1304,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
       });
     }
 
-    return sections;
+    return finalizeSections(sections);
   }
 
   // groupBy === "owner"
@@ -1304,7 +1519,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     });
   }
 
-  return sections;
+  return finalizeSections(sections);
 }
 
 export type SidebarSectionUrgency = "needs_input" | "error" | "running";

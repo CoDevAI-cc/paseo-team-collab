@@ -10,6 +10,7 @@ import contributeServer from "../index.server.js";
 import {
   DEFAULT_DEVICE_SOUND_PREFERENCES,
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+  DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   teamCollabMemberUpsertRpc,
   teamCollabSidebarSnapshotRpc,
@@ -57,6 +58,8 @@ import {
   getDeviceReaderId,
   getSidebarPreferences,
   readLocalHostIds,
+  reorderPinnedWorkspaces,
+  reorderSectionWorkspaces,
   resetDeviceReaderIdForTests,
   resetSidebarPreferencesForTests,
   setDefaultMemberId,
@@ -435,6 +438,9 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       groupBy: "owner",
       sortBy: "recent",
       pinnedKeys: [],
+      pinnedOrder: [],
+      manualOrder: false,
+      workspaceOrder: {},
       collapsedGroups: [],
       titleLines: 1,
       stickyHeaders: true,
@@ -444,6 +450,10 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       densityMode: "standard",
       densityModeUserSet: false,
       customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
+      textSize: "standard",
+      rowHeight: "standard",
+      indentation: "standard",
+      fieldPlacements: { ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS },
       labelLimit: "2",
       sectionRowLimit: 6,
       sectionAgeLimitDays: 0,
@@ -465,6 +475,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       collapsedByDefault: true,
     });
     togglePinnedWorkspace('["srv_local","ws_1"]');
+    togglePinnedWorkspace('["srv_local","ws_2"]');
     toggleCollapsedGroup("owner:bot");
 
     expect(getSidebarPreferences()).toMatchObject({
@@ -474,12 +485,40 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       densityModeUserSet: true,
       openTopWorkspaceOn: "single",
       collapsedByDefault: true,
-      pinnedKeys: ['["srv_local","ws_1"]'],
+      pinnedKeys: ['["srv_local","ws_1"]', '["srv_local","ws_2"]'],
+      pinnedOrder: ['["srv_local","ws_1"]', '["srv_local","ws_2"]'],
       collapsedGroups: ["owner:bot"],
     });
 
+    reorderPinnedWorkspaces({
+      allPinnedKeys: ['["srv_local","ws_1"]', '["srv_local","ws_2"]'],
+      visibleKeys: ['["srv_local","ws_1"]', '["srv_local","ws_2"]'],
+      fromKey: '["srv_local","ws_2"]',
+      toKey: '["srv_local","ws_1"]',
+      position: "before",
+    });
+    expect(getSidebarPreferences().pinnedOrder).toEqual([
+      '["srv_local","ws_2"]',
+      '["srv_local","ws_1"]',
+    ]);
+
+    reorderSectionWorkspaces({
+      sectionId: "project:alpha",
+      allSectionKeys: ['["srv_local","ws_8"]', '["srv_local","ws_9"]'],
+      visibleKeys: ['["srv_local","ws_8"]', '["srv_local","ws_9"]'],
+      fromKey: '["srv_local","ws_9"]',
+      toKey: '["srv_local","ws_8"]',
+      position: "before",
+    });
+    expect(getSidebarPreferences().workspaceOrder["project:alpha"]).toEqual([
+      '["srv_local","ws_9"]',
+      '["srv_local","ws_8"]',
+    ]);
+
     togglePinnedWorkspace('["srv_local","ws_1"]');
+    togglePinnedWorkspace('["srv_local","ws_2"]');
     expect(getSidebarPreferences().pinnedKeys).toEqual([]);
+    expect(getSidebarPreferences().pinnedOrder).toEqual([]);
 
     // Invalid persisted values fall back cleanly on normalize
     store.set(
@@ -851,6 +890,9 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       groupBy: "pr",
       sortBy: "recent",
       pinnedKeys: [],
+      pinnedOrder: [],
+      manualOrder: false,
+      workspaceOrder: {},
       collapsedGroups: [],
       titleLines: 1,
       stickyHeaders: true,
@@ -860,6 +902,10 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       densityMode: "compact",
       densityModeUserSet: true,
       customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
+      textSize: "standard",
+      rowHeight: "standard",
+      indentation: "standard",
+      fieldPlacements: { ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS },
       labelLimit: "2",
       sectionRowLimit: 10,
       sectionAgeLimitDays: 0,
