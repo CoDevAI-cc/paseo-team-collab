@@ -22,14 +22,17 @@ import {
   parseWorkspaceNoteMetadata,
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
+  parseWorkspaceSoundOverrideMetadata,
   sanitizeWorkspaceColorInput,
   sanitizeWorkspaceIconInput,
   sanitizeWorkspaceNoteInput,
+  serializeWorkspaceSoundOverrideMetadata,
   SavedSidebarViewSchema,
   TEAM_COLLAB_COLOR_META_KEY,
   TEAM_COLLAB_ICON_META_KEY,
   TEAM_COLLAB_MIGRATED_TO_META_KEY,
   TEAM_COLLAB_NOTE_META_KEY,
+  TEAM_COLLAB_SOUND_META_KEY,
   type BudgetStatusEntry,
   type CacheWarmthEntry,
   type IdentityColorName,
@@ -47,6 +50,7 @@ import {
   type WorkspaceGuardState,
   type WorkspaceHandoffBrief,
   type WorkspaceOwnerMetadata,
+  type WorkspaceSoundOverride,
   type WorkspaceUsageBrief,
 } from "../shared/contracts.js";
 import {
@@ -83,7 +87,11 @@ import {
   type TeamCollabHostEntry,
 } from "./host-registry.js";
 import { getDeviceReaderId, readLocalHostIds, useSidebarPreferences } from "./web.js";
-import { useRosterRefreshVersion } from "./workspace-store.js";
+import {
+  getLiveWorkspaceRecord,
+  subscribeLiveWorkspaces,
+  useRosterRefreshVersion,
+} from "./workspace-store.js";
 
 export type IdentityColor = IdentityColorName;
 
@@ -210,8 +218,13 @@ const optimisticMigratedToByKey = new Map<string, OptimisticMigratedToEntry>();
 const optimisticNotesByKey = new Map<string, OptimisticNoteEntry>();
 const optimisticIconsByKey = new Map<string, OptimisticFieldEntry<string | null>>();
 const optimisticColorsByKey = new Map<string, OptimisticFieldEntry<IdentityColorName | null>>();
+const optimisticSoundOverridesByKey = new Map<
+  string,
+  OptimisticFieldEntry<WorkspaceSoundOverride | null>
+>();
 let nextOptimisticNoteSeq = 0;
 let nextOptimisticAppearanceSeq = 0;
+let nextOptimisticSoundSeq = 0;
 
 let cachedSavedViews: SavedSidebarView[] = [];
 let hydratedSavedViewsFromStorage = false;
@@ -623,6 +636,144 @@ export async function saveCrossHostWorkspaceAppearance(
   }
 }
 
+function soundOverridesEqual(
+  a: WorkspaceSoundOverride | null | undefined,
+  b: WorkspaceSoundOverride | null | undefined,
+): boolean {
+  const normA = serializeWorkspaceSoundOverrideMetadata(a);
+  const normB = serializeWorkspaceSoundOverrideMetadata(b);
+  if (!normA && !normB) return true;
+  if (!normA || !normB) return false;
+  return (
+    normA.muted === normB.muted &&
+    normA.packId === normB.packId &&
+    normA.completedToneId === normB.completedToneId &&
+    normA.waitingToneId === normB.waitingToneId
+  );
+}
+
+export function getPendingOptimisticWorkspaceSoundOverride(
+  hostId: string,
+  workspaceId: string,
+): { hasPending: boolean; value: WorkspaceSoundOverride | null } {
+  const key = makeWorkspaceKey(hostId, workspaceId);
+  const optimistic = optimisticSoundOverridesByKey.get(key);
+  if (
+    optimistic !== undefined &&
+    (optimistic.inFlight || Date.now() - optimistic.updatedAtMs < 3_000)
+  ) {
+    return { hasPending: true, value: optimistic.value };
+  }
+  return { hasPending: false, value: null };
+}
+
+export function resolveEffectiveWorkspaceSoundOverride(
+  hostId: string,
+  workspaceId: string,
+  metadata?: unknown,
+): WorkspaceSoundOverride | null {
+  const key = makeWorkspaceKey(hostId, workspaceId);
+  const optimistic = optimisticSoundOverridesByKey.get(key);
+  if (optimistic !== undefined) {
+    return optimistic.value;
+  }
+  if (metadata !== undefined) {
+    return serializeWorkspaceSoundOverrideMetadata(parseWorkspaceSoundOverrideMetadata(metadata));
+  }
+  const remoteMeta = remoteHostStates.get(hostId)?.workspaces.get(workspaceId)?.metadata;
+  if (remoteMeta !== undefined) {
+    return serializeWorkspaceSoundOverrideMetadata(parseWorkspaceSoundOverrideMetadata(remoteMeta));
+  }
+  const live = getLiveWorkspaceRecord(workspaceId);
+  return live?.soundOverride ? serializeWorkspaceSoundOverrideMetadata(live.soundOverride) : null;
+}
+
+export async function saveCrossHostWorkspaceSoundOverride(
+  hostId: string,
+  workspaceId: string,
+  override: WorkspaceSoundOverride | null,
+): Promise<WorkspaceSoundOverride | null> {
+  const normalized = serializeWorkspaceSoundOverrideMetadata(override);
+  const key = makeWorkspaceKey(hostId, workspaceId);
+  const previousOptimistic = optimisticSoundOverridesByKey.get(key);
+  const seq = ++nextOptimisticSoundSeq;
+
+  optimisticSoundOverridesByKey.set(key, {
+    value: normalized,
+    updatedAtMs: Date.now(),
+    seq,
+    inFlight: true,
+  });
+  emitOptimisticChange();
+
+  try {
+    const customClient = customClientConnect ? customClientConnect(hostId) : null;
+    if (customClient?.workspaces.ref) {
+      await customClient.workspaces
+        .ref(workspaceId)
+        .setMetadata({ [TEAM_COLLAB_SOUND_META_KEY]: normalized });
+    } else {
+      await getPaseoClient(hostId)
+        .workspaces.ref(workspaceId)
+        .setMetadata({ [TEAM_COLLAB_SOUND_META_KEY]: normalized });
+    }
+
+    const current = optimisticSoundOverridesByKey.get(key);
+    if (current && current.seq === seq) {
+      const liveWs = remoteHostStates.get(hostId)?.workspaces.get(workspaceId);
+      const liveParsed = liveWs
+        ? serializeWorkspaceSoundOverrideMetadata(
+            parseWorkspaceSoundOverrideMetadata(liveWs.metadata),
+          )
+        : undefined;
+      if (liveWs && soundOverridesEqual(liveParsed, normalized)) {
+        optimisticSoundOverridesByKey.delete(key);
+      } else {
+        optimisticSoundOverridesByKey.set(key, {
+          value: normalized,
+          updatedAtMs: Date.now(),
+          seq,
+          inFlight: false,
+        });
+      }
+      emitOptimisticChange();
+    }
+    return normalized;
+  } catch (error) {
+    const current = optimisticSoundOverridesByKey.get(key);
+    if (current && current.seq === seq) {
+      if (previousOptimistic && !previousOptimistic.inFlight) {
+        optimisticSoundOverridesByKey.set(key, { ...previousOptimistic, inFlight: false });
+      } else {
+        optimisticSoundOverridesByKey.delete(key);
+      }
+      emitOptimisticChange();
+    }
+    throw error;
+  }
+}
+
+export function useWorkspaceSoundOverride(
+  hostId: string | null,
+  workspaceId: string | null,
+  metadata?: unknown,
+): WorkspaceSoundOverride | null {
+  useSyncExternalStore(
+    subscribeOptimisticOwners,
+    () => optimisticVersion,
+    () => optimisticVersion,
+  );
+  useSyncExternalStore(
+    subscribeLiveWorkspaces,
+    () => (workspaceId ? (getLiveWorkspaceRecord(workspaceId)?.soundOverride ?? null) : null),
+    () => (workspaceId ? (getLiveWorkspaceRecord(workspaceId)?.soundOverride ?? null) : null),
+  );
+  if (!hostId || !workspaceId) {
+    return null;
+  }
+  return resolveEffectiveWorkspaceSoundOverride(hostId, workspaceId, metadata);
+}
+
 function getWebStorageForSavedViews(): {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
@@ -894,7 +1045,7 @@ export interface RemoteWorkspaceHostClient {
     }): Promise<RemoteWorkspaceSubscribedListPage>;
     list(options: { page: { limit: number; cursor?: string } }): Promise<RemoteWorkspaceListPage>;
     ref?(workspaceId: string): {
-      setMetadata(patch: Record<string, string | null>): Promise<void>;
+      setMetadata(patch: Record<string, unknown>): Promise<void>;
     };
   };
   readonly providers: {
@@ -1183,6 +1334,7 @@ function watchHostWorkspaces(hostId: string): void {
             optimisticNotesByKey.delete(removedKey);
             optimisticIconsByKey.delete(removedKey);
             optimisticColorsByKey.delete(removedKey);
+            optimisticSoundOverridesByKey.delete(removedKey);
           }
           notifyRemoteWorkspaces();
         },
@@ -1272,6 +1424,19 @@ function reconcileSingleOptimistic(hostId: string, ws: PaseoWorkspaceEntry): voi
       Date.now() - optimisticColor.updatedAtMs > 15_000
     ) {
       optimisticColorsByKey.delete(key);
+    }
+  }
+
+  const optimisticSound = optimisticSoundOverridesByKey.get(key);
+  if (optimisticSound && !optimisticSound.inFlight) {
+    const authoritativeSound = serializeWorkspaceSoundOverrideMetadata(
+      parseWorkspaceSoundOverrideMetadata(ws.metadata),
+    );
+    if (
+      soundOverridesEqual(authoritativeSound, optimisticSound.value) ||
+      Date.now() - optimisticSound.updatedAtMs > 15_000
+    ) {
+      optimisticSoundOverridesByKey.delete(key);
     }
   }
 
@@ -1487,8 +1652,10 @@ export function resetRemoteWorkspacesForTests(): void {
   optimisticNotesByKey.clear();
   optimisticIconsByKey.clear();
   optimisticColorsByKey.clear();
+  optimisticSoundOverridesByKey.clear();
   nextOptimisticNoteSeq = 0;
   nextOptimisticAppearanceSeq = 0;
+  nextOptimisticSoundSeq = 0;
   cachedSavedViews = [];
   hydratedSavedViewsFromStorage = false;
   authoritativePrBaselineByKey = new Map();

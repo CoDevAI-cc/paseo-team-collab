@@ -75,7 +75,7 @@ interface RawWorkspaceRecord {
   metadata?: unknown;
 }
 
-interface RawAgentRecord {
+export interface RawAgentRecord {
   id: string;
   workspaceId?: string | null;
   parentAgentId?: string | null;
@@ -108,6 +108,19 @@ export interface TriageMonitorOptions {
   now?: () => number;
   pollIntervalMs?: number;
   idleHibernateMs?: number;
+  onLiveIssueDetected?: (info: {
+    agent: RawAgentRecord;
+    liveIssue: LiveIssue;
+    paseo: PaseoApiType;
+  }) => void;
+  onHandoffNotified?: (info: {
+    workspaceId: string;
+    workspaceTitle?: string | null;
+    event: HandoffEvent;
+    hostId?: string | null;
+    hostLabel?: string | null;
+    workspaceMetadata?: unknown;
+  }) => void;
 }
 
 function normalizeAgentStatus(raw: string | undefined): TriageAgentStatus {
@@ -196,6 +209,8 @@ export class TriageMonitor {
   private readonly now: () => number;
   private readonly pollIntervalMs: number;
   private readonly idleHibernateMs: number;
+  private readonly onLiveIssueDetected?: TriageMonitorOptions["onLiveIssueDetected"];
+  private readonly onHandoffNotified?: TriageMonitorOptions["onHandoffNotified"];
 
   private readonly liveAgentIds = new Set<string>();
   private readonly permissionDenyInterruptAt = new Map<string, number>();
@@ -229,6 +244,8 @@ export class TriageMonitor {
     this.now = options.now ?? (() => Date.now());
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.idleHibernateMs = options.idleHibernateMs ?? DEFAULT_IDLE_HIBERNATE_MS;
+    this.onLiveIssueDetected = options.onLiveIssueDetected;
+    this.onHandoffNotified = options.onHandoffNotified;
   }
 
   getRevision(): string {
@@ -436,6 +453,9 @@ export class TriageMonitor {
             prev?.todoProgress?.total !== todoProgress?.total
           ) {
             changed = true;
+          }
+          if (liveIssue !== null && prev?.liveIssue?.key !== liveIssue.key) {
+            this.onLiveIssueDetected?.({ agent: ag, liveIssue, paseo });
           }
           this.liveInspectionByAgent.set(ag.id, {
             liveIssue,
@@ -688,11 +708,19 @@ export class TriageMonitor {
     workspaceTitle?: string | null;
     event: HandoffEvent;
     openActionRequiredCount?: number;
+    hostId?: string | null;
+    hostLabel?: string | null;
+    workspaceMetadata?: unknown;
   }): void {
-    const { workspaceId, workspaceTitle, event, openActionRequiredCount = 0 } = params;
-    if (!this.notifications?.send) {
-      return;
-    }
+    const {
+      workspaceId,
+      workspaceTitle,
+      event,
+      openActionRequiredCount = 0,
+      hostId,
+      hostLabel,
+      workspaceMetadata,
+    } = params;
     if (event.actionKind !== "handoff" && event.actionKind !== "return_changes") {
       return;
     }
@@ -708,6 +736,23 @@ export class TriageMonitor {
       }
     }
     this.sentHandoffNotificationKeys.add(dedupeKey);
+
+    try {
+      this.onHandoffNotified?.({
+        workspaceId,
+        workspaceTitle,
+        event,
+        hostId,
+        hostLabel,
+        workspaceMetadata,
+      });
+    } catch {
+      // Ignore sound/callback errors during handoff notification
+    }
+
+    if (!this.notifications?.send) {
+      return;
+    }
 
     const isReturn = event.actionKind === "return_changes" || event.status === "changes_requested";
     let targetLabel = "团队成员";

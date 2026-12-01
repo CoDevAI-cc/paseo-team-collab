@@ -1,6 +1,33 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { IDENTITY_COLOR_NAMES, type IdentityColorName } from "./identity-palette.js";
+import {
+  cloneDefaultDeviceSoundPreferences,
+  cloneDefaultHostSoundAlertSettings,
+  DEFAULT_DEVICE_SOUND_PREFERENCES,
+  DEFAULT_HOST_SOUND_ALERT_SETTINGS,
+  DeviceSoundPreferencesSchema,
+  HostSoundAlertSettingsSchema,
+  parseWorkspaceSoundOverrideMetadata,
+  serializeWorkspaceSoundOverrideMetadata,
+  TEAM_COLLAB_SOUND_META_KEY,
+  type DeviceSoundPreferences,
+  type HostSoundAlertSettings,
+  type WorkspaceSoundOverride,
+} from "./sound-alerts.js";
+
+export {
+  DEFAULT_DEVICE_SOUND_PREFERENCES,
+  DEFAULT_HOST_SOUND_ALERT_SETTINGS,
+  DeviceSoundPreferencesSchema,
+  HostSoundAlertSettingsSchema,
+  parseWorkspaceSoundOverrideMetadata,
+  serializeWorkspaceSoundOverrideMetadata,
+  TEAM_COLLAB_SOUND_META_KEY,
+  type DeviceSoundPreferences,
+  type HostSoundAlertSettings,
+  type WorkspaceSoundOverride,
+};
 
 export const TEAM_COLLAB_OWNER_META_KEY = "team-collab.owner" as const;
 export const TEAM_COLLAB_PENDING_TEAM_META_KEY = "team-collab.pending-team" as const;
@@ -157,6 +184,9 @@ export const TeamCollabSettingsSchema = z.object({
   auditRetentionDays: z.number().int().min(7).max(3650).catch(180).default(180),
   dailyMemberBudgetUsd: z.number().min(0).max(100000).catch(0).default(0),
   dailyWorkspaceBudgetUsd: z.number().min(0).max(100000).catch(0).default(0),
+  soundAlerts: HostSoundAlertSettingsSchema.catch(() =>
+    cloneDefaultHostSoundAlertSettings(),
+  ).default(() => cloneDefaultHostSoundAlertSettings()),
 });
 export type TeamCollabSettings = z.infer<typeof TeamCollabSettingsSchema>;
 
@@ -169,6 +199,7 @@ export const DEFAULT_TEAM_COLLAB_SETTINGS: TeamCollabSettings = {
   auditRetentionDays: 180,
   dailyMemberBudgetUsd: 0,
   dailyWorkspaceBudgetUsd: 0,
+  soundAlerts: cloneDefaultHostSoundAlertSettings(),
 };
 
 export const teamCollabSettings = defineSettings({
@@ -426,6 +457,9 @@ export const SidebarDevicePreferencesSchema = z.object({
     ...DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   })).default(() => ({ ...DEFAULT_SIDEBAR_CUSTOM_FIELDS })),
   labelLimit: SidebarLabelLimitSchema.catch("2").default("2"),
+  soundPrefs: DeviceSoundPreferencesSchema.catch(() =>
+    cloneDefaultDeviceSoundPreferences(),
+  ).default(() => cloneDefaultDeviceSoundPreferences()),
 });
 export type SidebarDevicePreferences = z.infer<typeof SidebarDevicePreferencesSchema>;
 
@@ -443,6 +477,7 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     densityModeUserSet: false,
     customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
     labelLimit: "2",
+    soundPrefs: cloneDefaultDeviceSoundPreferences(),
   },
 );
 

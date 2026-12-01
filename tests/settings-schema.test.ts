@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
+  DEFAULT_DEVICE_SOUND_PREFERENCES,
+  DEFAULT_HOST_SOUND_ALERT_SETTINGS,
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
   DEFAULT_TEAM_COLLAB_SETTINGS,
@@ -59,6 +61,7 @@ describe("persisted settings schemas & evolution guards", () => {
       useBracketHistoryShortcuts: true,
       densityModeUserSet: true,
       customFields: DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+      soundPrefs: DEFAULT_DEVICE_SOUND_PREFERENCES,
     });
   });
 
@@ -97,6 +100,7 @@ describe("persisted settings schemas & evolution guards", () => {
       auditRetentionDays: 180,
       dailyMemberBudgetUsd: 0,
       dailyWorkspaceBudgetUsd: 42.5,
+      soundAlerts: DEFAULT_HOST_SOUND_ALERT_SETTINGS,
     });
 
     const parsedHostBadMembers = TeamCollabSettingsSchema.parse({
@@ -157,6 +161,7 @@ describe("persisted settings schemas & evolution guards", () => {
         showProjectBranch: true,
         showNote: true,
       },
+      soundPrefs: DEFAULT_DEVICE_SOUND_PREFERENCES,
     });
 
     // Completely non-object customFields falls back cleanly to defaults
@@ -202,8 +207,106 @@ describe("persisted settings schemas & evolution guards", () => {
       densityModeUserSet: false,
       labelLimit: "2",
       customFields: DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+      soundPrefs: DEFAULT_DEVICE_SOUND_PREFERENCES,
     });
     expect(partialDevice.defaultMemberId).toBeUndefined();
+  });
+
+  it("falls back per-field on unknown/corrupted soundAlerts and soundPrefs while preserving valid siblings", () => {
+    const parsedHost = TeamCollabSettingsSchema.parse({
+      retentionDays: 60,
+      soundAlerts: {
+        shortTaskMaxMs: -50,
+        shortTaskMode: "future-mode",
+        longTaskMinMs: 240_000,
+        memberConfigs: {
+          alice: {
+            packId: "future-pack",
+            eventTones: { "task.completed": "marimba.task.completed" },
+          },
+        },
+        rules: [
+          {
+            id: "r1",
+            name: "Prod rule",
+            enabled: true,
+            projects: ["paseo"],
+            eventScope: "future-scope",
+            action: "future-action",
+          },
+        ],
+      },
+    });
+
+    expect(parsedHost.retentionDays).toBe(60);
+    expect(parsedHost.soundAlerts).toEqual({
+      shortTaskMaxMs: 30_000,
+      shortTaskMode: "subtle",
+      longTaskMinMs: 240_000,
+      memberConfigs: {
+        alice: {
+          packId: null,
+          eventTones: { "task.completed": "marimba.task.completed" },
+        },
+      },
+      rules: [
+        {
+          id: "r1",
+          name: "Prod rule",
+          enabled: true,
+          projects: ["paseo"],
+          labels: [],
+          roles: [],
+          keywords: [],
+          minDurationMs: null,
+          maxDurationMs: null,
+          eventScope: "all",
+          action: "tone",
+          toneId: undefined,
+          packId: undefined,
+        },
+      ],
+    });
+
+    const parsedDevice = SidebarDevicePreferencesSchema.parse({
+      sortBy: "name",
+      soundPrefs: {
+        enabled: false,
+        volume: 2.5,
+        muted: "bad",
+        dndUntil: "bad-ts",
+        voiceMode: "future-voice",
+        focusPolicy: "future-focus",
+        subagentPolicy: "future-subagent",
+        cooldownMs: -1,
+        scopeMode: "custom",
+        customScope: {
+          mode: "selected",
+          ownerIds: ["alice"],
+          includeUnclaimed: "bad",
+          includeSystemBot: true,
+        },
+      },
+    });
+
+    expect(parsedDevice.sortBy).toBe("name");
+    expect(parsedDevice.soundPrefs).toEqual({
+      enabled: false,
+      volume: 0.7,
+      muted: false,
+      dndUntil: null,
+      voiceMode: "self",
+      focusPolicy: "inactive_workspace",
+      subagentPolicy: "waiting_only",
+      cooldownMs: 2000,
+      scopeMode: "custom",
+      customScope: {
+        mode: "selected",
+        ownerIds: ["alice"],
+        includeUnclaimed: false,
+        includeSystemBot: true,
+      },
+    });
   });
 
   it("keeps TeamMemberProfileSchema strict for member validation and RPC input", () => {

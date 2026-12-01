@@ -1542,7 +1542,7 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
 
   it("applies optimistic workspace note updates and rolls back cleanly on setMetadata failure", async () => {
     let shouldFailMetadata = false;
-    const savedMetadataPatches: Array<Record<string, string | null>> = [];
+    const savedMetadataPatches: Array<Record<string, unknown>> = [];
 
     configureRemoteWorkspacesForTests({
       connect: () => ({
@@ -1606,7 +1606,7 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
 
   it("applies optimistic workspace icon & color updates independently, rolls back on failure, and hydrates into SidebarWorkspaceItem", async () => {
     let shouldFailMetadata = false;
-    const savedMetadataPatches: Array<Record<string, string | null>> = [];
+    const savedMetadataPatches: Array<Record<string, unknown>> = [];
 
     configureRemoteWorkspacesForTests({
       connect: () => ({

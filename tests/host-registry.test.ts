@@ -8,6 +8,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import contributeServer from "../index.server.js";
 import {
+  DEFAULT_DEVICE_SOUND_PREFERENCES,
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   teamCollabMemberUpsertRpc,
@@ -442,6 +443,13 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       densityModeUserSet: false,
       customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
       labelLimit: "2",
+      soundPrefs: {
+        ...DEFAULT_DEVICE_SOUND_PREFERENCES,
+        customScope: {
+          ...DEFAULT_DEVICE_SOUND_PREFERENCES.customScope,
+          ownerIds: [...DEFAULT_DEVICE_SOUND_PREFERENCES.customScope.ownerIds],
+        },
+      },
     });
 
     updateSidebarPreferences({
@@ -819,6 +827,13 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       densityModeUserSet: true,
       customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
       labelLimit: "2",
+      soundPrefs: {
+        ...DEFAULT_DEVICE_SOUND_PREFERENCES,
+        customScope: {
+          ...DEFAULT_DEVICE_SOUND_PREFERENCES.customScope,
+          ownerIds: [...DEFAULT_DEVICE_SOUND_PREFERENCES.customScope.ownerIds],
+        },
+      },
     };
     const saveHistory: Array<{ revision: string; memberId: string | null | undefined }> = [];
 

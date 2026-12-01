@@ -28,6 +28,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import {
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
+  DEFAULT_HOST_SOUND_ALERT_SETTINGS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   formatTeamWorkspaceLabel,
   MEMBER_ID_PATTERN,
@@ -46,6 +47,7 @@ import {
   type DetectedServerHint,
   type DiscoveredHostAccount,
   type GitProviderKind,
+  type HostSoundAlertSettings,
   type MemberCredentialsInput,
   type MemberCredentialStatus,
   type PlatformCredentialInput,
@@ -63,6 +65,8 @@ import {
 } from "../shared/identity-palette.js";
 import { useTeamCollabHosts } from "./host-registry.js";
 import { messages } from "./messages.js";
+import { setHostNotificationFilterCache, setHostSoundAlertSettingsCache } from "./sound-engine.js";
+import { SoundSettingsSection } from "./sound-settings-section.js";
 import {
   ActionButton,
   monoFontFamily,
@@ -207,6 +211,7 @@ export type TeamCollabSettingsScreenProps = PluginSurfaceProps & {
 export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   theme,
   layout,
+  host,
   onOpenUsage,
 }: TeamCollabSettingsScreenProps) {
   const { t } = useTranslation(messages);
@@ -595,6 +600,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         setNotifyFilterSupported(Boolean(res?.supported));
         if (res?.filter) {
           setNotifyFilter(res.filter);
+          setHostNotificationFilterCache(host?.id, res.filter);
           if (res.filter.ownerIds.length > 0) {
             setRememberedNotifyOwnerIds(res.filter.ownerIds);
           }
@@ -609,7 +615,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     return () => {
       cancelled = true;
     };
-  }, [getNotificationFilter, notifyFilterRefreshVersion]);
+  }, [getNotificationFilter, host?.id, notifyFilterRefreshVersion]);
 
   const notifyControlsDisabled = savingNotifyFilter || syncingNotifyHosts;
 
@@ -628,6 +634,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         const res = await setNotificationFilter(nextFilter);
         setNotifyFilterSupported(res.supported);
         setNotifyFilter(res.filter);
+        setHostNotificationFilterCache(host?.id, res.filter);
         if (res.filter.ownerIds.length > 0) {
           setRememberedNotifyOwnerIds(res.filter.ownerIds);
         }
@@ -641,6 +648,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
       }
     },
     [
+      host?.id,
       notifyFilter,
       notifyFilterSupported,
       savingNotifyFilter,
@@ -719,8 +727,58 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   );
 
   const syncableHosts = useMemo(
-    () => connectedHosts.filter((host) => Boolean(host.hostId && host.setNotificationFilter)),
+    () =>
+      connectedHosts.filter((hostEntry) =>
+        Boolean(hostEntry.hostId && hostEntry.setNotificationFilter),
+      ),
     [connectedHosts],
+  );
+
+  const syncableSoundHosts = useMemo(
+    () =>
+      connectedHosts.filter((hostEntry) => Boolean(hostEntry.hostId && hostEntry.syncSoundAlerts)),
+    [connectedHosts],
+  );
+
+  const effectiveSoundAlerts: HostSoundAlertSettings = useMemo(() => {
+    if (settings.status === "ready" && settings.values.soundAlerts) {
+      return settings.values.soundAlerts;
+    }
+    return {
+      ...DEFAULT_HOST_SOUND_ALERT_SETTINGS,
+      memberConfigs: {},
+      rules: [],
+    };
+  }, [settings]);
+
+  useEffect(() => {
+    if (settings.status === "ready" && settings.values.soundAlerts) {
+      setHostSoundAlertSettingsCache(host?.id, settings.values.soundAlerts, settings.revision);
+    }
+  }, [host?.id, settings]);
+
+  const handleSaveHostSoundSettings = useCallback(
+    async (nextSoundAlerts: HostSoundAlertSettings): Promise<boolean> => {
+      if (settings.status !== "ready" || settings.saving) {
+        return false;
+      }
+      const nextValues: TeamCollabSettings = {
+        ...settings.values,
+        soundAlerts: nextSoundAlerts,
+      };
+      const saved = await settings.save(nextValues, settings.revision);
+      if (saved) {
+        setHostSoundAlertSettingsCache(host?.id, nextSoundAlerts);
+        notifyRosterUpdated();
+        toast.show(t("sound.toastHostSaved"), { variant: "success" });
+        return true;
+      }
+      if (settings.saveError) {
+        toast.error(t("sound.toastSaveFailed", { error: settings.saveError }));
+      }
+      return false;
+    },
+    [host?.id, settings, t, toast],
   );
 
   const handleSyncNotificationFilterAllHosts = useCallback(async () => {
@@ -830,13 +888,16 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
       };
       const saved = await settings.save(nextValues, settings.revision);
       if (saved) {
+        if (nextValues.soundAlerts) {
+          setHostSoundAlertSettingsCache(host?.id, nextValues.soundAlerts);
+        }
         notifyRosterUpdated();
         toast.show(t("settings.toastPolicySaved"), { variant: "success" });
       } else if (settings.saveError) {
         toast.error(t("settings.toastSaveFailed", { error: settings.saveError }));
       }
     },
-    [settings, t, toast],
+    [host?.id, settings, t, toast],
   );
 
   const handleSaveBudgetField = useCallback(
@@ -1898,6 +1959,19 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
           ) : null}
         </SettingsCard>
       </SettingsSection>
+
+      {/* 1c. Sound Alerts & Voice Routing Section */}
+      <SoundSettingsSection
+        theme={theme}
+        layout={layout}
+        members={members}
+        defaultMemberId={defaultMemberId}
+        hostSoundSettings={effectiveSoundAlerts}
+        hostEditable={policiesEditable}
+        hostSaving={settings.status === "ready" ? settings.saving : false}
+        syncableSoundHosts={syncableSoundHosts}
+        onSaveHostSoundSettings={handleSaveHostSoundSettings}
+      />
 
       {/* 2. Team Roster & Masked Credentials Section */}
       <SettingsSection title={t("settings.rosterSection")} info={t("settings.rosterInfo")}>

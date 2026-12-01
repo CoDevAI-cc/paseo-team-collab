@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import type {
   ClientNotificationFilter,
   ClientNotificationFilterResponse,
+  HostSoundAlertSettings,
   SavedSidebarView,
   TeamCollabAuditExportInput,
   TeamCollabAuditExportOutput,
@@ -144,6 +145,8 @@ export interface TeamCollabHostEntry {
     input: TeamCollabHandoffCrossHostTransferStartInput,
   ): Promise<TeamCollabHandoffCrossHostTransferStartOutput>;
   openHandoffPanel?(workspaceId: string): void;
+  readSoundSettings?(): Promise<HostSoundAlertSettings | null>;
+  syncSoundAlerts?(soundAlerts: HostSoundAlertSettings): Promise<boolean>;
   openUsageScreen(params?: Record<string, string>): void;
   openSettingsScreen(): void;
   latestSnapshot: TeamCollabSidebarSnapshotOutput | null;
@@ -228,6 +231,8 @@ export interface RegisterTeamCollabHostInput {
     input: TeamCollabHandoffCrossHostTransferStartInput,
   ): Promise<TeamCollabHandoffCrossHostTransferStartOutput>;
   openHandoffPanel?(workspaceId: string): void;
+  readSoundSettings?(): Promise<HostSoundAlertSettings | null>;
+  syncSoundAlerts?(soundAlerts: HostSoundAlertSettings): Promise<boolean>;
   openUsageScreen(params?: Record<string, string>): void;
   openSettingsScreen(): void;
   latestSnapshot?: TeamCollabSidebarSnapshotOutput | null;
@@ -271,6 +276,11 @@ interface InternalPlacementParticipant {
   removeSidebar: (() => void) | null;
 }
 
+export interface ActiveTeamCollabWorkspace {
+  readonly hostId: string;
+  readonly workspaceId: string;
+}
+
 interface GlobalRegistryV1State {
   version: 1;
   nextSeq: number;
@@ -283,6 +293,7 @@ interface GlobalRegistryV1State {
   crossHostCapabilitySnapshot: ReadonlyMap<string, HostCrossHostCapabilityEntry>;
   capabilityListeners: Set<() => void>;
   inFlightHostProbes: Map<string, Promise<HostCrossHostCapabilityEntry>>;
+  activeWorkspace: ActiveTeamCollabWorkspace | null;
 }
 
 interface GlobalRegistryContainer {
@@ -330,6 +341,7 @@ function getRegistryState(): GlobalRegistryV1State {
       crossHostCapabilitySnapshot: new Map(),
       capabilityListeners: new Set(),
       inFlightHostProbes: new Map(),
+      activeWorkspace: null,
     };
   } else {
     if (!(container.v1.crossHostCapabilities instanceof Map)) {
@@ -343,6 +355,9 @@ function getRegistryState(): GlobalRegistryV1State {
     }
     if (!(container.v1.inFlightHostProbes instanceof Map)) {
       container.v1.inFlightHostProbes = new Map();
+    }
+    if (container.v1.activeWorkspace === undefined) {
+      container.v1.activeWorkspace = null;
     }
   }
   return container.v1;
@@ -458,6 +473,10 @@ function rebuildAndEmitHostSnapshot(state: GlobalRegistryV1State): void {
         ...(record.entry.openHandoffPanel
           ? { openHandoffPanel: record.entry.openHandoffPanel }
           : {}),
+        ...(record.entry.readSoundSettings
+          ? { readSoundSettings: record.entry.readSoundSettings }
+          : {}),
+        ...(record.entry.syncSoundAlerts ? { syncSoundAlerts: record.entry.syncSoundAlerts } : {}),
         openUsageScreen: record.entry.openUsageScreen,
         openSettingsScreen: record.entry.openSettingsScreen,
         latestSnapshot: record.entry.latestSnapshot,
@@ -656,6 +675,10 @@ export function registerTeamCollabHost(
       : {}),
     ...(input.openHandoffPanel
       ? { openHandoffPanel: (workspaceId) => input.openHandoffPanel!(workspaceId) }
+      : {}),
+    ...(input.readSoundSettings ? { readSoundSettings: () => input.readSoundSettings!() } : {}),
+    ...(input.syncSoundAlerts
+      ? { syncSoundAlerts: (soundAlerts) => input.syncSoundAlerts!(soundAlerts) }
       : {}),
     openUsageScreen: (params) => input.openUsageScreen(params),
     openSettingsScreen: () => input.openSettingsScreen(),
@@ -1265,6 +1288,28 @@ export function placeTeamCollabSidebar(options: PlaceTeamCollabSidebarOptions): 
   };
 }
 
+export function setActiveTeamCollabWorkspace(target: ActiveTeamCollabWorkspace | null): void {
+  const state = getRegistryState();
+  if (
+    target &&
+    typeof target.hostId === "string" &&
+    target.hostId.trim() &&
+    typeof target.workspaceId === "string" &&
+    target.workspaceId.trim()
+  ) {
+    state.activeWorkspace = Object.freeze({
+      hostId: target.hostId.trim(),
+      workspaceId: target.workspaceId.trim(),
+    });
+  } else {
+    state.activeWorkspace = null;
+  }
+}
+
+export function getActiveTeamCollabWorkspace(): ActiveTeamCollabWorkspace | null {
+  return getRegistryState().activeWorkspace;
+}
+
 export function resetTeamCollabHostRegistry(): void {
   const state = getRegistryState();
   for (const participant of state.placements.values()) {
@@ -1293,6 +1338,7 @@ export function resetTeamCollabHostRegistry(): void {
   state.instances.clear();
   state.initialWaitSettled = false;
   state.nextSeq = 0;
+  state.activeWorkspace = null;
   state.inFlightHostProbes.clear();
   if (state.crossHostCapabilities.size > 0) {
     state.crossHostCapabilities.clear();

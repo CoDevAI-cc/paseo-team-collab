@@ -3,14 +3,19 @@ import { Platform } from "react-native";
 import * as PaseoPluginClient from "@getpaseo/plugin/client";
 import type { SettingsState } from "@getpaseo/plugin/client";
 import {
+  DEFAULT_DEVICE_SOUND_PREFERENCES,
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
+  DeviceSoundPreferencesSchema,
   SidebarDevicePreferencesSchema,
   sidebarDevicePreferencesSettings,
+  type DeviceSoundPreferences,
   type SidebarCustomFields,
   type SidebarDensityMode,
   type SidebarDevicePreferences,
   type SidebarLabelLimit,
+  type SoundCustomScope,
+  type SoundNoteSpec,
 } from "../shared/contracts.js";
 import type { SidebarGroupBy, SidebarSortBy } from "../shared/sidebar-model.js";
 
@@ -33,10 +38,18 @@ export interface SidebarPreferences {
   densityModeUserSet: boolean;
   customFields: SidebarCustomFields;
   labelLimit: SidebarLabelLimit;
+  soundPrefs: DeviceSoundPreferences;
 }
 
-export type SidebarPreferencesPatch = Partial<Omit<SidebarPreferences, "customFields">> & {
+export type SoundPreferencesPatch = Partial<Omit<DeviceSoundPreferences, "customScope">> & {
+  customScope?: Partial<SoundCustomScope>;
+};
+
+export type SidebarPreferencesPatch = Partial<
+  Omit<SidebarPreferences, "customFields" | "soundPrefs">
+> & {
   customFields?: Partial<SidebarCustomFields>;
+  soundPrefs?: SoundPreferencesPatch;
 };
 
 export type SidebarPreferencesUpdater =
@@ -49,6 +62,13 @@ export const DEFAULT_SIDEBAR_PREFERENCES: Readonly<SidebarPreferences> = Object.
   pinnedKeys: [...DEFAULT_SIDEBAR_DEVICE_PREFERENCES.pinnedKeys],
   collapsedGroups: [...DEFAULT_SIDEBAR_DEVICE_PREFERENCES.collapsedGroups],
   customFields: { ...DEFAULT_SIDEBAR_CUSTOM_FIELDS },
+  soundPrefs: {
+    ...DEFAULT_DEVICE_SOUND_PREFERENCES,
+    customScope: {
+      ...DEFAULT_DEVICE_SOUND_PREFERENCES.customScope,
+      ownerIds: [...DEFAULT_DEVICE_SOUND_PREFERENCES.customScope.ownerIds],
+    },
+  },
 });
 
 export interface DevicePrefsSettingsBridge {
@@ -249,6 +269,39 @@ function cloneCustomFields(fields: Readonly<SidebarCustomFields>): SidebarCustom
   };
 }
 
+function cloneSoundPrefs(prefs: Readonly<DeviceSoundPreferences>): DeviceSoundPreferences {
+  return {
+    ...prefs,
+    customScope: {
+      ...prefs.customScope,
+      ownerIds: [...prefs.customScope.ownerIds],
+    },
+  };
+}
+
+function normalizeSoundPrefs(raw: unknown): DeviceSoundPreferences {
+  const parsed = DeviceSoundPreferencesSchema.safeParse(raw ?? {});
+  return parsed.success ? parsed.data : cloneSoundPrefs(DEFAULT_DEVICE_SOUND_PREFERENCES);
+}
+
+function soundPrefsEqual(a: DeviceSoundPreferences, b: DeviceSoundPreferences): boolean {
+  return (
+    a.enabled === b.enabled &&
+    a.volume === b.volume &&
+    a.muted === b.muted &&
+    a.dndUntil === b.dndUntil &&
+    a.voiceMode === b.voiceMode &&
+    a.focusPolicy === b.focusPolicy &&
+    a.subagentPolicy === b.subagentPolicy &&
+    a.cooldownMs === b.cooldownMs &&
+    a.scopeMode === b.scopeMode &&
+    a.customScope.mode === b.customScope.mode &&
+    a.customScope.includeUnclaimed === b.customScope.includeUnclaimed &&
+    a.customScope.includeSystemBot === b.customScope.includeSystemBot &&
+    stringArraysEqual(a.customScope.ownerIds, b.customScope.ownerIds)
+  );
+}
+
 function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPreferences {
   return {
     defaultMemberId: prefs.defaultMemberId,
@@ -263,6 +316,7 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     densityModeUserSet: prefs.densityModeUserSet,
     customFields: cloneCustomFields(prefs.customFields),
     labelLimit: prefs.labelLimit,
+    soundPrefs: cloneSoundPrefs(prefs.soundPrefs),
   };
 }
 
@@ -366,6 +420,7 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
     labelLimit: isLabelLimit(obj.labelLimit)
       ? obj.labelLimit
       : DEFAULT_SIDEBAR_PREFERENCES.labelLimit,
+    soundPrefs: normalizeSoundPrefs(obj.soundPrefs),
   };
 }
 
@@ -406,6 +461,7 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     a.densityModeUserSet === b.densityModeUserSet &&
     a.labelLimit === b.labelLimit &&
     customFieldsEqual(a.customFields, b.customFields) &&
+    soundPrefsEqual(a.soundPrefs, b.soundPrefs) &&
     stringArraysEqual(a.pinnedKeys, b.pinnedKeys) &&
     stringArraysEqual(a.collapsedGroups, b.collapsedGroups)
   );
@@ -436,10 +492,20 @@ function mergeSidebarPreferencesPatch(
   const mergedCustomFields = patch.customFields
     ? { ...base.customFields, ...patch.customFields }
     : base.customFields;
+  const mergedSoundPrefs = patch.soundPrefs
+    ? {
+        ...base.soundPrefs,
+        ...patch.soundPrefs,
+        customScope: patch.soundPrefs.customScope
+          ? { ...base.soundPrefs.customScope, ...patch.soundPrefs.customScope }
+          : base.soundPrefs.customScope,
+      }
+    : base.soundPrefs;
   return normalizeSidebarPreferences({
     ...base,
     ...patch,
     customFields: mergedCustomFields,
+    soundPrefs: mergedSoundPrefs,
   });
 }
 
@@ -475,6 +541,42 @@ function diffSidebarPreferences(
     }
     diff.customFields = cfDiff;
   }
+  if (!soundPrefsEqual(prev.soundPrefs, next.soundPrefs)) {
+    const spDiff: SoundPreferencesPatch = {};
+    const scalarKeys = [
+      "enabled",
+      "volume",
+      "muted",
+      "dndUntil",
+      "voiceMode",
+      "focusPolicy",
+      "subagentPolicy",
+      "cooldownMs",
+      "scopeMode",
+    ] as const;
+    for (const key of scalarKeys) {
+      if (prev.soundPrefs[key] !== next.soundPrefs[key]) {
+        (spDiff as Record<string, unknown>)[key] = next.soundPrefs[key];
+      }
+    }
+    const prevScope = prev.soundPrefs.customScope;
+    const nextScope = next.soundPrefs.customScope;
+    const scopeDiff: Partial<SoundCustomScope> = {};
+    if (prevScope.mode !== nextScope.mode) scopeDiff.mode = nextScope.mode;
+    if (prevScope.includeUnclaimed !== nextScope.includeUnclaimed) {
+      scopeDiff.includeUnclaimed = nextScope.includeUnclaimed;
+    }
+    if (prevScope.includeSystemBot !== nextScope.includeSystemBot) {
+      scopeDiff.includeSystemBot = nextScope.includeSystemBot;
+    }
+    if (!stringArraysEqual(prevScope.ownerIds, nextScope.ownerIds)) {
+      scopeDiff.ownerIds = [...nextScope.ownerIds];
+    }
+    if (Object.keys(scopeDiff).length > 0) {
+      spDiff.customScope = scopeDiff;
+    }
+    diff.soundPrefs = spDiff;
+  }
   return diff;
 }
 
@@ -483,18 +585,46 @@ function mergePendingLocalPatch(
   incoming: SidebarPreferencesPatch,
 ): SidebarPreferencesPatch {
   if (!existing) {
-    return incoming.customFields
-      ? { ...incoming, customFields: { ...incoming.customFields } }
-      : { ...incoming };
+    return {
+      ...incoming,
+      ...(incoming.customFields ? { customFields: { ...incoming.customFields } } : {}),
+      ...(incoming.soundPrefs
+        ? {
+            soundPrefs: {
+              ...incoming.soundPrefs,
+              ...(incoming.soundPrefs.customScope
+                ? { customScope: { ...incoming.soundPrefs.customScope } }
+                : {}),
+            },
+          }
+        : {}),
+    };
   }
   const mergedCustomFields =
     existing.customFields || incoming.customFields
       ? { ...existing.customFields, ...incoming.customFields }
       : undefined;
-  if (mergedCustomFields) {
-    return { ...existing, ...incoming, customFields: mergedCustomFields };
-  }
-  return { ...existing, ...incoming };
+  const mergedSoundPrefs =
+    existing.soundPrefs || incoming.soundPrefs
+      ? {
+          ...existing.soundPrefs,
+          ...incoming.soundPrefs,
+          ...(existing.soundPrefs?.customScope || incoming.soundPrefs?.customScope
+            ? {
+                customScope: {
+                  ...existing.soundPrefs?.customScope,
+                  ...incoming.soundPrefs?.customScope,
+                },
+              }
+            : {}),
+        }
+      : undefined;
+  return {
+    ...existing,
+    ...incoming,
+    ...(mergedCustomFields ? { customFields: mergedCustomFields } : {}),
+    ...(mergedSoundPrefs ? { soundPrefs: mergedSoundPrefs } : {}),
+  };
 }
 
 function applySidebarPreferencesState(
@@ -945,6 +1075,199 @@ export function useSidebarPreferences(): readonly [
     return updateSidebarPreferences(patchOrUpdater);
   }, []);
   return [prefs, update] as const;
+}
+
+export function getDeviceSoundPreferences(): DeviceSoundPreferences {
+  return getSidebarPreferences().soundPrefs;
+}
+
+export function updateDeviceSoundPreferences(patch: SoundPreferencesPatch): DeviceSoundPreferences {
+  return updateSidebarPreferences({ soundPrefs: patch }).soundPrefs;
+}
+
+export function useSoundPreferences(): readonly [
+  DeviceSoundPreferences,
+  (patch: SoundPreferencesPatch) => DeviceSoundPreferences,
+] {
+  const [prefs, updateSidebarPrefs] = useSidebarPreferences();
+  const updateSoundPrefs = useCallback(
+    (patch: SoundPreferencesPatch) => {
+      return updateSidebarPrefs({ soundPrefs: patch }).soundPrefs;
+    },
+    [updateSidebarPrefs],
+  );
+  return [prefs.soundPrefs, updateSoundPrefs] as const;
+}
+
+export function isSoundDndActive(
+  prefs: Pick<DeviceSoundPreferences, "dndUntil">,
+  nowMs: number = Date.now(),
+): boolean {
+  return (
+    typeof prefs.dndUntil === "number" && Number.isFinite(prefs.dndUntil) && prefs.dndUntil > nowMs
+  );
+}
+
+export function setSoundDndMinutes(minutes: number | null): DeviceSoundPreferences {
+  if (minutes === null || !Number.isFinite(minutes) || minutes <= 0) {
+    return updateDeviceSoundPreferences({ dndUntil: null });
+  }
+  return updateDeviceSoundPreferences({
+    dndUntil: Date.now() + Math.round(minutes * 60_000),
+  });
+}
+
+export function toggleSoundMuted(): DeviceSoundPreferences {
+  const current = getDeviceSoundPreferences();
+  return updateDeviceSoundPreferences({ muted: !current.muted });
+}
+
+interface MinimalFocusDocument {
+  visibilityState?: string;
+  hasFocus?: () => boolean;
+}
+
+interface MinimalAudioParam {
+  setValueAtTime(value: number, startTime: number): void;
+  linearRampToValueAtTime(value: number, endTime: number): void;
+}
+
+interface MinimalAudioNode {
+  connect(destination: unknown): void;
+}
+
+interface MinimalOscillatorNode extends MinimalAudioNode {
+  type: string;
+  frequency: MinimalAudioParam;
+  start(when?: number): void;
+  stop(when?: number): void;
+}
+
+interface MinimalGainNode extends MinimalAudioNode {
+  gain: MinimalAudioParam;
+}
+
+interface MinimalAudioContext {
+  currentTime: number;
+  state?: string;
+  destination: unknown;
+  resume?: () => Promise<void>;
+  createOscillator(): MinimalOscillatorNode;
+  createGain(): MinimalGainNode;
+}
+
+type MinimalAudioContextConstructor = new () => MinimalAudioContext;
+
+let sharedWebAudioContext: MinimalAudioContext | null = null;
+
+export function resetWebAudioFallbackForTests(): void {
+  sharedWebAudioContext = null;
+}
+
+/** Returns true when the Web app tab/window is visible and focused; non-Web returns false. */
+export function isWebAppFocused(): boolean {
+  if (Platform.OS !== "web") {
+    return false;
+  }
+  try {
+    const doc = (globalThis as { document?: MinimalFocusDocument }).document;
+    if (!doc) {
+      return false;
+    }
+    if (doc.visibilityState === "hidden") {
+      return false;
+    }
+    if (typeof doc.hasFocus === "function") {
+      return Boolean(doc.hasFocus());
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Web-only fallback tone synthesizer using Web Audio API.
+ * Silently resolves when AudioContext is unavailable or autoplay is blocked.
+ */
+export async function playWebAudioToneFallback(
+  notes: readonly SoundNoteSpec[],
+  volume: number,
+): Promise<void> {
+  if (Platform.OS !== "web" || notes.length === 0) {
+    return;
+  }
+  const clampedVol = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0));
+  if (clampedVol <= 0) {
+    return;
+  }
+
+  try {
+    const scope = globalThis as {
+      AudioContext?: MinimalAudioContextConstructor;
+      webkitAudioContext?: MinimalAudioContextConstructor;
+      window?: {
+        AudioContext?: MinimalAudioContextConstructor;
+        webkitAudioContext?: MinimalAudioContextConstructor;
+      };
+    };
+    const AudioCtx =
+      scope.AudioContext ??
+      scope.webkitAudioContext ??
+      scope.window?.AudioContext ??
+      scope.window?.webkitAudioContext;
+    if (typeof AudioCtx !== "function") {
+      return;
+    }
+
+    if (!sharedWebAudioContext) {
+      sharedWebAudioContext = new AudioCtx();
+    }
+    const ctx = sharedWebAudioContext;
+    if (ctx.state === "suspended" && typeof ctx.resume === "function") {
+      await ctx.resume().catch(() => {});
+    }
+
+    const baseTime = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
+    let maxEndOffsetMs = 0;
+
+    for (const note of notes) {
+      const delayMs = Math.max(0, note.delayMs ?? 0);
+      const durationMs = Math.max(20, note.durationMs);
+      const startTime = baseTime + delayMs / 1000;
+      const durSec = durationMs / 1000;
+      const endTime = startTime + durSec;
+      const attackSec = Math.min(0.01, durSec * 0.4);
+      const peakGain = Math.max(0.001, Math.min(0.95, (note.gain ?? 0.25) * clampedVol));
+
+      const osc = ctx.createOscillator();
+      const gainNode = ctx.createGain();
+      osc.type = note.waveform;
+      osc.frequency.setValueAtTime(note.freqHz, startTime);
+      if (typeof note.sweepToHz === "number" && note.sweepToHz > 0) {
+        osc.frequency.linearRampToValueAtTime(note.sweepToHz, endTime);
+      }
+
+      gainNode.gain.setValueAtTime(0, startTime);
+      gainNode.gain.linearRampToValueAtTime(peakGain, startTime + attackSec);
+      gainNode.gain.linearRampToValueAtTime(0, endTime);
+
+      osc.connect(gainNode);
+      gainNode.connect(ctx.destination);
+      osc.start(startTime);
+      osc.stop(endTime + 0.01);
+
+      maxEndOffsetMs = Math.max(maxEndOffsetMs, delayMs + durationMs);
+    }
+
+    if (maxEndOffsetMs > 0) {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, Math.min(2500, Math.ceil(maxEndOffsetMs)));
+      });
+    }
+  } catch {
+    // Autoplay blocked or Web Audio unsupported — silently resolve
+  }
 }
 
 export function resetSidebarPreferencesForTests(): void {

@@ -20,6 +20,8 @@ import { verifyWorkspaceArchiveResult } from "../shared/batch-archive.js";
 import {
   formatTeamWorkspaceLabel,
   MAX_WORKSPACE_NOTE_CODE_POINTS,
+  serializeWorkspaceSoundOverrideMetadata,
+  SOUND_PACK_IDS,
   SYSTEM_BOT_DEFAULT_EMAIL,
   SYSTEM_BOT_MEMBER_ID,
   WORKSPACE_ICON_NAMES,
@@ -27,7 +29,9 @@ import {
   type SidebarCustomFields,
   type SidebarDensityMode,
   type SidebarLabelLimit,
+  type SoundPackId,
   type TeamMemberProfile,
+  type WorkspaceSoundOverride,
 } from "../shared/contracts.js";
 import {
   filterDisplayWorkspaceLabels,
@@ -58,7 +62,9 @@ import {
   assignCrossHostWorkspace,
   saveCrossHostWorkspaceAppearance,
   saveCrossHostWorkspaceNote,
+  saveCrossHostWorkspaceSoundOverride,
   setOptimisticCrossHostOwner,
+  useWorkspaceSoundOverride,
 } from "./remote-workspaces.js";
 import {
   computeCacheWarmthDisplay,
@@ -121,7 +127,7 @@ const ICON_LABEL_KEYS = Object.freeze({
   Star: "sidebarRow.iconStar",
 } as const);
 
-type MenuSubmode = "main" | "assign";
+type MenuSubmode = "main" | "assign" | "sound";
 
 type PendingTeammateAction =
   | { readonly kind: "assign"; readonly targetMemberId: string | null }
@@ -2990,6 +2996,15 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                 onPress={handleBeginEditNote}
               />
 
+              <MenuRowButton
+                icon="Volume2"
+                label={t("sidebarRow.menuSound")}
+                trailingChevron
+                isCompactOrTouch={isCompactOrTouch}
+                theme={theme}
+                onPress={() => setMenuSubmode("sound")}
+              />
+
               {item.changeRequest ? (
                 <MenuRowButton
                   icon="ExternalLink"
@@ -3034,7 +3049,19 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                 onPress={handleRequestArchive}
               />
             </>
-          ) : (
+          ) : null}
+          {menuSubmode === "sound" ? (
+            <RowSoundSubmenu
+              hostId={item.hostId}
+              workspaceId={item.workspaceId}
+              showBack={menuOpenedFromMain}
+              isCompactOrTouch={isCompactOrTouch}
+              theme={theme}
+              onBack={() => setMenuSubmode("main")}
+              onDone={closeRowMenu}
+            />
+          ) : null}
+          {menuSubmode === "assign" ? (
             <>
               {menuOpenedFromMain ? (
                 <>
@@ -3095,7 +3122,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                 onPress={() => requestAssign(SYSTEM_BOT_MEMBER_ID)}
               />
             </>
-          )}
+          ) : null}
         </View>
       ) : null}
     </View>
@@ -3330,6 +3357,107 @@ const IconPresetButton = memo(function IconPresetButton({
     >
       <Icon name={iconName ?? "X"} size={13} color={glyphColor} />
     </Pressable>
+  );
+});
+
+const RowSoundSubmenu = memo(function RowSoundSubmenu({
+  hostId,
+  workspaceId,
+  showBack,
+  isCompactOrTouch,
+  theme,
+  onBack,
+  onDone,
+}: {
+  hostId: string;
+  workspaceId: string;
+  showBack: boolean;
+  isCompactOrTouch: boolean;
+  theme: PluginTheme;
+  onBack(): void;
+  onDone(): void;
+}) {
+  const { t } = useTranslation(messages);
+  const toast = useToast();
+  const soundOverride = useWorkspaceSoundOverride(hostId, workspaceId);
+
+  const applySound = useCallback(
+    async (nextOverride: WorkspaceSoundOverride | null) => {
+      onDone();
+      try {
+        await saveCrossHostWorkspaceSoundOverride(hostId, workspaceId, nextOverride);
+        toast.show(t("sidebarRow.soundToastUpdated"), { variant: "success" });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        toast.error(t("sidebarRow.soundToastFailed", { error: msg }));
+      }
+    },
+    [hostId, onDone, t, toast, workspaceId],
+  );
+
+  const isDefault = soundOverride === null;
+  const isMuted = soundOverride?.muted === true;
+
+  return (
+    <>
+      {showBack ? (
+        <>
+          <MenuRowButton
+            icon="ArrowLeft"
+            label={t("sidebarRow.menuBackToActions")}
+            isCompactOrTouch={isCompactOrTouch}
+            theme={theme}
+            onPress={onBack}
+          />
+          <View style={[styles.menuDivider, { backgroundColor: theme.colors.border }]} />
+        </>
+      ) : null}
+
+      <MenuRowButton
+        icon={isDefault ? "Check" : "Volume2"}
+        label={t("sidebarRow.soundDefault")}
+        selected={isDefault}
+        isCompactOrTouch={isCompactOrTouch}
+        theme={theme}
+        onPress={() => void applySound(null)}
+      />
+
+      <MenuRowButton
+        icon={isMuted ? "Check" : "VolumeX"}
+        label={isMuted ? t("sidebarRow.soundUnmute") : t("sidebarRow.soundMute")}
+        selected={isMuted}
+        isCompactOrTouch={isCompactOrTouch}
+        theme={theme}
+        onPress={() => {
+          if (isMuted) {
+            const { muted: _ignored, ...rest } = soundOverride ?? {};
+            void applySound(serializeWorkspaceSoundOverrideMetadata(rest));
+          } else {
+            void applySound({ ...soundOverride, muted: true });
+          }
+        }}
+      />
+
+      <View style={[styles.menuDivider, { backgroundColor: theme.colors.border }]} />
+
+      {SOUND_PACK_IDS.map((packId: SoundPackId) => {
+        const selected = !isMuted && soundOverride?.packId === packId;
+        return (
+          <MenuRowButton
+            key={packId}
+            icon={selected ? "Check" : "Volume2"}
+            label={t(`sound.pack.${packId}.label`)}
+            selected={selected}
+            isCompactOrTouch={isCompactOrTouch}
+            theme={theme}
+            onPress={() => {
+              const { muted: _ignored, ...rest } = soundOverride ?? {};
+              void applySound({ ...rest, packId });
+            }}
+          />
+        );
+      })}
+    </>
   );
 });
 

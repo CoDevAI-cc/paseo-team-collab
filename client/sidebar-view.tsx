@@ -62,7 +62,11 @@ import {
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
 import { BatchArchiveBar } from "./batch-archive-bar.js";
-import { getTeamCollabHostEntry, openHostHandoffPanel } from "./host-registry.js";
+import {
+  getTeamCollabHostEntry,
+  openHostHandoffPanel,
+  setActiveTeamCollabWorkspace,
+} from "./host-registry.js";
 import { messages } from "./messages.js";
 import { TurningChevron } from "./motion.js";
 import {
@@ -82,10 +86,13 @@ import {
   dismissActiveFloatingDetailCard,
   getArchiveShortcutLabel,
   getHistoryShortcutLabels,
+  isSoundDndActive,
   prefersReducedMotionWeb,
+  setSoundDndMinutes,
   subscribeSidebarKeyboardShortcuts,
   subscribeWebOverlayDismiss,
   toggleCollapsedGroup,
+  toggleSoundMuted,
   useActiveWorkspaceDrag,
   useDefaultMemberId,
   useSidebarPreferences,
@@ -98,7 +105,7 @@ const RELATIVE_CLOCK_INTERVAL_MS = 60_000;
 const CACHE_COUNTDOWN_INTERVAL_MS = 1_000;
 const EMPTY_HOST_MEMBERS: readonly TeamMemberProfile[] = [];
 
-type ActiveToolbarDropdown = "perspective" | "filter" | "viewOptions" | null;
+type ActiveToolbarDropdown = "perspective" | "filter" | "viewOptions" | "sound" | null;
 
 interface PendingDropConfirmation {
   item: SidebarWorkspaceItem;
@@ -198,6 +205,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const perspectiveTriggerNodeRef = useRef<unknown>(null);
   const filterTriggerNodeRef = useRef<unknown>(null);
   const viewOptionsTriggerNodeRef = useRef<unknown>(null);
+  const soundTriggerNodeRef = useRef<unknown>(null);
   const toolbarDropdownNodeRef = useRef<unknown>(null);
   const filterSheetNodeRef = useRef<unknown>(null);
   const openMenuRowNodeRef = useRef<unknown>(null);
@@ -212,6 +220,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
   const setViewOptionsTriggerNode = useCallback((node: unknown) => {
     viewOptionsTriggerNodeRef.current = node;
+  }, []);
+
+  const setSoundTriggerNode = useCallback((node: unknown) => {
+    soundTriggerNodeRef.current = node;
   }, []);
 
   const setFilterSheetNode = useCallback((node: unknown) => {
@@ -240,6 +252,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     toggleToolbarDropdown("viewOptions");
   }, [toggleToolbarDropdown]);
 
+  const handleToggleSoundDropdown = useCallback(() => {
+    toggleToolbarDropdown("sound");
+  }, [toggleToolbarDropdown]);
+
   const setOpenMenuRowNode = useCallback((node: unknown) => {
     openMenuRowNodeRef.current = node;
   }, []);
@@ -261,6 +277,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             perspectiveTriggerNodeRef.current,
             filterTriggerNodeRef.current,
             viewOptionsTriggerNodeRef.current,
+            soundTriggerNodeRef.current,
           ];
         }
         if (latestMenuStateRef.current.activeRowMenuKey !== null) {
@@ -310,6 +327,46 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   }, [actingMemberId, quickFilter]);
 
   const activeWorkspaceKey = active.workspace?.key ?? null;
+  const activeWsHostId = active.workspace?.hostId ?? null;
+  const activeWsId = active.workspace?.id ?? null;
+
+  useEffect(() => {
+    if (activeWsHostId && activeWsId) {
+      setActiveTeamCollabWorkspace({ hostId: activeWsHostId, workspaceId: activeWsId });
+    } else {
+      setActiveTeamCollabWorkspace(null);
+    }
+    return () => {
+      setActiveTeamCollabWorkspace(null);
+    };
+  }, [activeWsHostId, activeWsId]);
+
+  const soundPrefs = prefs.soundPrefs;
+  const soundDndActive = isSoundDndActive(soundPrefs, nowMs);
+  const soundDndRemainingMin = useMemo(() => {
+    if (!soundDndActive || typeof soundPrefs.dndUntil !== "number") {
+      return 0;
+    }
+    return Math.max(1, Math.ceil((soundPrefs.dndUntil - nowMs) / 60_000));
+  }, [nowMs, soundDndActive, soundPrefs.dndUntil]);
+
+  let soundToolbarIcon: "Volume2" | "VolumeX" | "BellOff" = "Volume2";
+  if (!soundPrefs.enabled || soundPrefs.muted) {
+    soundToolbarIcon = "VolumeX";
+  } else if (soundDndActive) {
+    soundToolbarIcon = "BellOff";
+  }
+
+  let soundStatusSummary = t("sidebarView.soundStatusActive", {
+    volume: Math.round(soundPrefs.volume * 100),
+  });
+  if (!soundPrefs.enabled) {
+    soundStatusSummary = t("sidebarView.soundStatusDisabled");
+  } else if (soundPrefs.muted) {
+    soundStatusSummary = t("sidebarView.soundStatusMuted");
+  } else if (soundDndActive) {
+    soundStatusSummary = t("sidebarView.soundStatusDnd", { minutes: soundDndRemainingMin });
+  }
 
   const isWorkspaceAvailable = useCallback(
     (key: string) => workspaceRefsByKey.has(key),
@@ -1618,6 +1675,17 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               onPress={handleToolbarForward}
             />
             <ToolbarIconButton
+              buttonRef={setSoundTriggerNode}
+              icon={soundToolbarIcon}
+              label={t("sidebarView.navSound")}
+              active={openDropdown === "sound" || soundPrefs.muted || soundDndActive}
+              expanded={openDropdown === "sound"}
+              badgeDot={!soundPrefs.enabled || soundPrefs.muted || soundDndActive}
+              isCompactOrTouch={isCompactOrTouch}
+              theme={theme}
+              onPress={handleToggleSoundDropdown}
+            />
+            <ToolbarIconButton
               icon="Settings"
               label={t("sidebarView.navSettings")}
               disabled={!primaryHostEntry}
@@ -1899,8 +1967,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           </View>
         ) : null}
 
-        {/* Floating Dropdown Popovers for Perspective / View Options */}
-        {openDropdown === "perspective" || openDropdown === "viewOptions" ? (
+        {/* Floating Dropdown Popovers for Perspective / View Options / Sound */}
+        {openDropdown === "perspective" ||
+        openDropdown === "viewOptions" ||
+        openDropdown === "sound" ? (
           <View
             ref={(node) => {
               toolbarDropdownNodeRef.current = node;
@@ -1908,7 +1978,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             accessibilityRole="menu"
             style={[
               styles.toolbarDropdownMenu,
-              openDropdown === "viewOptions"
+              openDropdown === "viewOptions" || openDropdown === "sound"
                 ? styles.toolbarDropdownRight
                 : styles.toolbarDropdownLeft,
               {
@@ -2098,6 +2168,95 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                   onPress={() => updatePrefs((prev) => ({ stickyHeaders: !prev.stickyHeaders }))}
                 />
               </ScrollView>
+            ) : null}
+
+            {openDropdown === "sound" ? (
+              <>
+                <Text
+                  numberOfLines={1}
+                  style={[styles.dropdownSectionLabel, { color: theme.colors.foreground }]}
+                >
+                  {t("sidebarView.soundMenuTitle")}
+                </Text>
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.dropdownSectionLabel,
+                    { color: theme.colors.foregroundMuted, fontFamily: mono },
+                  ]}
+                >
+                  {soundStatusSummary}
+                </Text>
+                <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+                <DropdownChoiceItem
+                  icon={soundPrefs.muted ? "Volume2" : "VolumeX"}
+                  label={
+                    soundPrefs.muted
+                      ? t("sidebarView.soundToggleUnmute")
+                      : t("sidebarView.soundToggleMute")
+                  }
+                  selected={soundPrefs.muted}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => {
+                    toggleSoundMuted();
+                    closeAllMenus();
+                  }}
+                />
+                <DropdownChoiceItem
+                  icon="BellOff"
+                  label={t("sidebarView.soundDnd30m")}
+                  selected={false}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => {
+                    setSoundDndMinutes(30);
+                    setNowMs(Date.now());
+                    closeAllMenus();
+                  }}
+                />
+                <DropdownChoiceItem
+                  icon="BellOff"
+                  label={t("sidebarView.soundDnd1h")}
+                  selected={false}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => {
+                    setSoundDndMinutes(60);
+                    setNowMs(Date.now());
+                    closeAllMenus();
+                  }}
+                />
+                {soundDndActive ? (
+                  <DropdownChoiceItem
+                    icon="Volume2"
+                    label={t("sidebarView.soundClearDnd")}
+                    selected={false}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() => {
+                      setSoundDndMinutes(null);
+                      setNowMs(Date.now());
+                      closeAllMenus();
+                    }}
+                  />
+                ) : null}
+                {primaryHostEntry ? (
+                  <>
+                    <View
+                      style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
+                    />
+                    <DropdownChoiceItem
+                      icon="Settings"
+                      label={t("sidebarView.soundOpenSettings")}
+                      selected={false}
+                      isCompactOrTouch={isCompactOrTouch}
+                      theme={theme}
+                      onPress={handleOpenSettings}
+                    />
+                  </>
+                ) : null}
+              </>
             ) : null}
           </View>
         ) : null}
