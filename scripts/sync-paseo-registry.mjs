@@ -182,6 +182,33 @@ function buildPrBody(tag, commit, previousCommit) {
   return lines.join("\n");
 }
 
+export function buildRegistryEntryUpdate(entry, { tag, commit }) {
+  if (!isPlainObject(entry) || !isPlainObject(entry.artifact)) {
+    throw new Error(`Invalid registry entry schema in ${ENTRY_PATH}: missing artifact object`);
+  }
+
+  const hasRepoCommit =
+    isPlainObject(entry.repository) && Object.hasOwn(entry.repository, "commit");
+  const previousCommit = typeof entry.artifact.commit === "string" ? entry.artifact.commit : "";
+  const previousTag = typeof entry.artifact.tag === "string" ? entry.artifact.tag : "";
+  const repoCommitSynced = !hasRepoCommit || entry.repository.commit === commit;
+  const tagSynced = previousTag === tag;
+
+  const upToDate = previousCommit === commit && tagSynced && repoCommitSynced;
+  const nextEntry = {
+    ...entry,
+    artifact: { ...entry.artifact, commit, tag },
+    ...(hasRepoCommit ? { repository: { ...entry.repository, commit } } : {}),
+  };
+
+  return {
+    upToDate,
+    previousCommit,
+    previousTag,
+    nextEntry,
+  };
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const { tag, commit } = resolveTarget(args);
@@ -192,30 +219,21 @@ async function main() {
     token,
   );
   const entry = JSON.parse(decodeGithubContent(entryFile, ENTRY_PATH));
-  if (!isPlainObject(entry) || !isPlainObject(entry.artifact)) {
-    throw new Error(`Invalid registry entry schema in ${ENTRY_PATH}: missing artifact object`);
-  }
+  const { upToDate, previousCommit, previousTag, nextEntry } = buildRegistryEntryUpdate(entry, {
+    tag,
+    commit,
+  });
 
-  const hasRepoCommit =
-    isPlainObject(entry.repository) && Object.hasOwn(entry.repository, "commit");
-  const previousCommit = typeof entry.artifact.commit === "string" ? entry.artifact.commit : "";
-  const repoCommitSynced = !hasRepoCommit || entry.repository.commit === commit;
-
-  if (previousCommit === commit && repoCommitSynced) {
+  if (upToDate) {
     console.log(`Registry pin is already up to date at ${commit} (${tag}).`);
     return;
   }
 
-  const nextEntry = {
-    ...entry,
-    artifact: { ...entry.artifact, commit },
-    ...(hasRepoCommit ? { repository: { ...entry.repository, commit } } : {}),
-  };
   const nextContent = `${JSON.stringify(nextEntry, null, 2)}\n`;
 
   if (args.dryRun) {
     console.log(`[dry-run] Would update ${ENTRY_PATH} in ${UPSTREAM_OWNER}/${UPSTREAM_REPO}:`);
-    console.log(`  tag:      ${tag}`);
+    console.log(`  tag:      ${previousTag || "(none)"} -> ${tag}`);
     console.log(`  previous: ${previousCommit}`);
     console.log(`  target:   ${commit}`);
     return;
@@ -316,7 +334,12 @@ async function main() {
   console.log(`Opened bump PR: ${pr.html_url}`);
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+const isCliEntry =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isCliEntry) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+}
