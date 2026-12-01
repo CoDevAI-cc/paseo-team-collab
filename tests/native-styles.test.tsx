@@ -1024,4 +1024,147 @@ describe("native-safe styles across all client UI surfaces", () => {
 
     resetSidebarPreferencesForTests();
   });
+
+  it("renders workspace row menu in a scroll-safe Modal on mobile/compact and preserves Archive access", async () => {
+    setPlatformOs("ios");
+    previewHost.initShowcaseHostRegistry();
+    resetSidebarPreferencesForTests();
+    updateSidebarPreferences({ collapsedByDefault: false, collapsedGroups: [] });
+
+    const mobileTree = await renderAndFlush(
+      <TeamCollabSidebar
+        theme={previewHost.theme}
+        layout={{ compact: true, platform: "ios" } as unknown as PluginHostProps["layout"]}
+        active={{ workspace: null, agent: null }}
+        navigation={{
+          openWorkspace: () => {},
+          openAgent: () => {},
+          openTerminal: () => {},
+          openProject: () => {},
+        }}
+        dismiss={() => {}}
+      />,
+    );
+
+    const moreActionBtns = mobileTree.root.findAll(
+      (n) =>
+        n.type === Pressable &&
+        (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+          enMessages.sidebarRow.moreActions,
+    );
+    expect(moreActionBtns.length).toBeGreaterThan(0);
+
+    // Open menu on the bottom-most workspace row
+    await act(async () => {
+      (moreActionBtns[moreActionBtns.length - 1]!.props as { onPress: () => void }).onPress();
+    });
+
+    assertNativeSafeTree(mobileTree.root, "TeamCollabSidebar(mobile-row-menu-modal)");
+
+    const modals = mobileTree.root.findAll((n) => n.props?.testID === "mock-modal");
+    expect(modals.length).toBe(1);
+
+    const archiveItems = mobileTree.root.findAll(
+      (n) =>
+        n.type === Pressable &&
+        (n.props as { accessibilityRole?: string }).accessibilityRole === "menuitem" &&
+        (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+          enMessages.sidebarRow.menuArchive,
+    );
+    expect(archiveItems.length).toBe(1);
+
+    // Simulate outer ScrollView scroll — Modal row menu must NOT disappear
+    const listScrollViews = mobileTree.root.findAll(
+      (n) => typeof (n.props as { onScroll?: unknown }).onScroll === "function",
+    );
+    expect(listScrollViews.length).toBeGreaterThan(0);
+    await act(async () => {
+      (
+        listScrollViews[0]!.props as {
+          onScroll: (e: { nativeEvent: { contentOffset: { y: number } } }) => void;
+        }
+      ).onScroll({ nativeEvent: { contentOffset: { y: 120 } } });
+    });
+
+    expect(mobileTree.root.findAll((n) => n.props?.testID === "mock-modal").length).toBe(1);
+    const archiveAfterScroll = mobileTree.root.findAll(
+      (n) =>
+        n.type === Pressable &&
+        (n.props as { accessibilityRole?: string }).accessibilityRole === "menuitem" &&
+        (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+          enMessages.sidebarRow.menuArchive,
+    );
+    expect(archiveAfterScroll.length).toBe(1);
+
+    // Clicking Archive closes the modal and opens the archive confirmation bar
+    await act(async () => {
+      (archiveAfterScroll[0]!.props as { onPress: () => void }).onPress();
+    });
+    expect(mobileTree.root.findAll((n) => n.props?.testID === "mock-modal").length).toBe(0);
+    const confirmTexts = mobileTree.root.findAll(
+      (n) => n.props?.children === enMessages.sidebarRow.archiveConfirmPrompt,
+    );
+    expect(confirmTexts.length).toBeGreaterThan(0);
+
+    // Desktop web continues to use floating menu and closes on list scroll
+    setPlatformOs("web");
+    const desktopTree = await renderAndFlush(
+      <TeamCollabSidebar
+        theme={previewHost.theme}
+        layout={{ compact: false, platform: "web" } as unknown as PluginHostProps["layout"]}
+        active={{ workspace: null, agent: null }}
+        navigation={{
+          openWorkspace: () => {},
+          openAgent: () => {},
+          openTerminal: () => {},
+          openProject: () => {},
+        }}
+        dismiss={() => {}}
+      />,
+    );
+    // Hover a workspace row so the desktop kebab button becomes visible
+    const hoverableRowViews = desktopTree.root.findAll(
+      (n) => typeof (n.props as { onPointerEnter?: unknown }).onPointerEnter === "function",
+    );
+    expect(hoverableRowViews.length).toBeGreaterThan(0);
+    await act(async () => {
+      for (const row of hoverableRowViews) {
+        (row.props as { onPointerEnter: () => void }).onPointerEnter();
+      }
+    });
+    const desktopMoreBtns = desktopTree.root.findAll(
+      (n) =>
+        n.type === Pressable &&
+        (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+          enMessages.sidebarRow.moreActions,
+    );
+    expect(desktopMoreBtns.length).toBeGreaterThan(0);
+    await act(async () => {
+      (desktopMoreBtns[desktopMoreBtns.length - 1]!.props as { onPress: () => void }).onPress();
+    });
+    expect(
+      desktopTree.root.findAll(
+        (n) => (n.props as { accessibilityRole?: string }).accessibilityRole === "menu",
+      ).length,
+    ).toBe(1);
+    expect(desktopTree.root.findAll((n) => n.props?.testID === "mock-modal").length).toBe(0);
+
+    const desktopScrollViews = desktopTree.root.findAll(
+      (n) => typeof (n.props as { onScroll?: unknown }).onScroll === "function",
+    );
+    await act(async () => {
+      (
+        desktopScrollViews[0]!.props as {
+          onScroll: (e: { nativeEvent: { contentOffset: { y: number } } }) => void;
+        }
+      ).onScroll({ nativeEvent: { contentOffset: { y: 120 } } });
+    });
+    expect(
+      desktopTree.root.findAll(
+        (n) => (n.props as { accessibilityRole?: string }).accessibilityRole === "menu",
+      ).length,
+    ).toBe(0);
+
+    resetSidebarPreferencesForTests();
+  });
 });

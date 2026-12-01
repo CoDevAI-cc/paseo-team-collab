@@ -346,12 +346,13 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     openMenuRowNodeRef.current = node;
   }, []);
 
-  const hasAnyMenuOpen = openDropdown !== null || activeRowMenuKey !== null;
+  const hasDismissibleFloatingMenu =
+    openDropdown !== null || (!isCompactOrTouch && activeRowMenuKey !== null);
   const latestMenuStateRef = useRef({ openDropdown, activeRowMenuKey });
   latestMenuStateRef.current = { openDropdown, activeRowMenuKey };
 
   useEffect(() => {
-    if (!hasAnyMenuOpen) {
+    if (!hasDismissibleFloatingMenu) {
       return;
     }
     return subscribeWebOverlayDismiss({
@@ -373,7 +374,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       },
       onDismiss: closeAllMenus,
     });
-  }, [closeAllMenus, hasAnyMenuOpen]);
+  }, [closeAllMenus, hasDismissibleFloatingMenu]);
 
   // Adaptive clock tick: 1s when any item shows a live non-cold cache countdown, otherwise 60s
   const hasWarmCacheCountdown = useMemo(
@@ -3071,7 +3072,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         />
       ) : null}
 
-      {Platform.OS !== "web" && activeRowMenuKey !== null && openDropdown === null ? (
+      {Platform.OS !== "web" &&
+      !isCompactOrTouch &&
+      activeRowMenuKey !== null &&
+      openDropdown === null ? (
         <Pressable
           accessible={false}
           onPress={closeAllMenus}
@@ -4073,7 +4077,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           const deltaY = Math.abs(nextY - lastScrollYRef.current);
           lastScrollYRef.current = nextY;
           if (deltaY > 1) {
-            if (hasAnyMenuOpen) {
+            if (hasDismissibleFloatingMenu) {
               closeAllMenus();
             }
             dismissActiveFloatingDetailCard();
