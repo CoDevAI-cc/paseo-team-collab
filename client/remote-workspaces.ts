@@ -2716,6 +2716,7 @@ export function useAggregatedSidebarWorkspaces(
       const ref = grp.items[0];
       if (ref) {
         refMap.set(makeWorkspaceKey(ref.hostId, ref.id), ref);
+        refMap.set(grp.key, ref);
       }
     }
     return { projectNameByKey: nameMap, projectRefsByKey: refMap };

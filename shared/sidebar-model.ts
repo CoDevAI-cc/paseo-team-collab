@@ -25,6 +25,15 @@ import {
   type WorkspaceLinkedIssue,
   type WorkspaceServicePortSummary,
 } from "./forge-links.js";
+import {
+  groupOfProject,
+  parentOf,
+  sortByProjectOrder,
+  subgroupsOf,
+  topLevelGroups,
+  type Group,
+  type GroupsDocument,
+} from "./groups.js";
 
 export type SidebarGroupBy = "owner" | "host" | "project" | "pr" | "status" | "label" | "none";
 export type SidebarSortBy = "recent" | "name" | "newest";
@@ -1015,29 +1024,21 @@ function resolveItemPrGroupBucket(item: SidebarWorkspaceItem): SidebarPrGroupBuc
   return "none";
 }
 
-export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroupSection[] {
-  const {
-    items: allItems,
-    groupBy,
-    sortBy,
-    actingMemberId,
-    actingMemberTeams,
-    includeEmptyMineGroup = false,
-    manualOrder = false,
-    pinnedOrder,
-    workspaceOrder,
-    membersByHost,
-    memberTodayByHost,
-    memberBudgetByHost,
-  } = params;
-
+export function buildPinnedSection(
+  allItems: readonly SidebarWorkspaceItem[],
+  sortBy: SidebarSortBy,
+  pinnedOrder?: readonly string[],
+): {
+  pinnedSection: SidebarGroupSection | null;
+  unpinnedItems: SidebarWorkspaceItem[];
+} {
   const pinnedItems: SidebarWorkspaceItem[] = [];
-  const items: SidebarWorkspaceItem[] = [];
+  const unpinnedItems: SidebarWorkspaceItem[] = [];
   for (const item of allItems) {
     if (item.pinned) {
       pinnedItems.push(item);
     } else {
-      items.push(item);
+      unpinnedItems.push(item);
     }
   }
 
@@ -1056,6 +1057,27 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
       items: orderedPinned,
     };
   }
+
+  return { pinnedSection, unpinnedItems };
+}
+
+export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroupSection[] {
+  const {
+    items: allItems,
+    groupBy,
+    sortBy,
+    actingMemberId,
+    actingMemberTeams,
+    includeEmptyMineGroup = false,
+    manualOrder = false,
+    pinnedOrder,
+    workspaceOrder,
+    membersByHost,
+    memberTodayByHost,
+    memberBudgetByHost,
+  } = params;
+
+  const { pinnedSection, unpinnedItems: items } = buildPinnedSection(allItems, sortBy, pinnedOrder);
 
   const finalizeSections = (grouped: SidebarGroupSection[]): SidebarGroupSection[] => {
     const orderedGroups = manualOrder
@@ -1604,6 +1626,21 @@ export function resolveCollapsedSectionSet(
   return collapsed;
 }
 
+export function setSectionIdsCollapsed(params: {
+  sectionIds: readonly string[];
+  storedGroupIds: readonly string[];
+  collapsedByDefault: boolean;
+  shouldCollapse: boolean;
+}): string[] {
+  const { sectionIds, storedGroupIds, collapsedByDefault, shouldCollapse } = params;
+  const shouldBeStored = collapsedByDefault ? !shouldCollapse : shouldCollapse;
+  if (shouldBeStored) {
+    return Array.from(new Set([...storedGroupIds, ...sectionIds]));
+  }
+  const targetSet = new Set(sectionIds);
+  return storedGroupIds.filter((id) => !targetSet.has(id));
+}
+
 /**
  * Computes the next persisted `collapsedGroups` list when collapsing or expanding all
  * visible sections, respecting normal and `collapsedByDefault`-inverted storage semantics.
@@ -1614,13 +1651,12 @@ export function computeToggleAllSectionsStoredIds(params: {
   collapsedByDefault: boolean;
   collapseAll: boolean;
 }): string[] {
-  const { sectionIds, storedGroupIds, collapsedByDefault, collapseAll } = params;
-  const shouldBeStored = collapsedByDefault ? !collapseAll : collapseAll;
-  if (shouldBeStored) {
-    return Array.from(new Set([...storedGroupIds, ...sectionIds]));
-  }
-  const targetSet = new Set(sectionIds);
-  return storedGroupIds.filter((id) => !targetSet.has(id));
+  return setSectionIdsCollapsed({
+    sectionIds: params.sectionIds,
+    storedGroupIds: params.storedGroupIds,
+    collapsedByDefault: params.collapsedByDefault,
+    shouldCollapse: params.collapseAll,
+  });
 }
 
 /**
@@ -1634,3 +1670,280 @@ export function resolveSectionTopWorkspace(
   }
   return section.items[0] ?? null;
 }
+
+export const UNCATEGORIZED_PROJECT_KEY = "__uncategorized__" as const;
+
+export interface SidebarProjectBucket {
+  projectKey: string;
+  projectId: string | null;
+  hostId: string;
+  hostName: string | null;
+  title: string;
+  groupId: string | null;
+  runningCount: number;
+  actionableCount: number;
+  unreadCount: number;
+  items: SidebarWorkspaceItem[];
+}
+
+export interface SidebarProjectSubgroupNode {
+  group: Group;
+  projects: SidebarProjectBucket[];
+  workspaceCount: number;
+  runningCount: number;
+  actionableCount: number;
+  unreadCount: number;
+  allItems: SidebarWorkspaceItem[];
+}
+
+export interface SidebarProjectGroupNode {
+  group: Group;
+  directProjects: SidebarProjectBucket[];
+  subgroups: SidebarProjectSubgroupNode[];
+  workspaceCount: number;
+  runningCount: number;
+  actionableCount: number;
+  unreadCount: number;
+  allItems: SidebarWorkspaceItem[];
+}
+
+export interface SidebarProjectTree {
+  topGroups: SidebarProjectGroupNode[];
+  ungroupedProjects: SidebarProjectBucket[];
+}
+
+export function groupCollapseId(groupId: string): string {
+  return `grp:${groupId}`;
+}
+
+export function projectCollapseId(projectKey: string): string {
+  return `proj:${projectKey}`;
+}
+
+/** Resolves the stable host-qualified project key for grouping and appearance lookup. */
+export function resolveWorkspaceProjectKey(item: SidebarWorkspaceItem): string {
+  const projectName = item.projectName?.trim();
+  const projectId = item.projectId?.trim();
+  if (!projectName) {
+    return UNCATEGORIZED_PROJECT_KEY;
+  }
+  if (projectId) {
+    return makeWorkspaceKey(item.hostId, projectId);
+  }
+  return `name:${item.hostId}:${projectName}`;
+}
+
+function compareProjectBucketsAlphabetical(
+  a: SidebarProjectBucket,
+  b: SidebarProjectBucket,
+): number {
+  const aUncat = a.projectKey === UNCATEGORIZED_PROJECT_KEY;
+  const bUncat = b.projectKey === UNCATEGORIZED_PROJECT_KEY;
+  if (aUncat !== bUncat) {
+    return aUncat ? 1 : -1;
+  }
+  return a.title.localeCompare(b.title) || a.projectKey.localeCompare(b.projectKey);
+}
+
+/**
+ * Builds a 2-tier (top-level group -> 1-level subgroup) project hierarchy from filtered workspaces
+ * and host-scoped `groupsDoc`, preserving `projectOrder` and natural alphabetical order.
+ */
+export function buildProjectGroupTree(params: {
+  items: readonly SidebarWorkspaceItem[];
+  groupsDoc: GroupsDocument;
+  sortBy: SidebarSortBy;
+  hideEmptyGroups?: boolean;
+  manualOrder?: boolean;
+  workspaceOrder?: Readonly<Record<string, readonly string[]>>;
+}): SidebarProjectTree {
+  const {
+    items,
+    groupsDoc,
+    sortBy,
+    hideEmptyGroups = false,
+    manualOrder = false,
+    workspaceOrder,
+  } = params;
+
+  const bucketMap = new Map<
+    string,
+    {
+      projectId: string | null;
+      hostId: string;
+      hostName: string | null;
+      title: string;
+      items: SidebarWorkspaceItem[];
+    }
+  >();
+
+  for (const item of items) {
+    const projectKey = resolveWorkspaceProjectKey(item);
+    const title = item.projectName?.trim() || "Uncategorized";
+    let existing = bucketMap.get(projectKey);
+    if (!existing) {
+      existing = {
+        projectId: item.projectId?.trim() || null,
+        hostId: item.hostId,
+        hostName: item.hostName ?? null,
+        title,
+        items: [],
+      };
+      bucketMap.set(projectKey, existing);
+    }
+    existing.items.push(item);
+  }
+
+  const allBuckets: SidebarProjectBucket[] = [];
+  for (const [projectKey, raw] of bucketMap.entries()) {
+    const sortedItems = sortSidebarItems(raw.items, sortBy);
+    const orderedItems = manualOrder
+      ? applyStoredOrder(
+          sortedItems,
+          workspaceOrder?.[projectCollapseId(projectKey)] ?? [],
+          (i) => i.key,
+        )
+      : sortedItems;
+    const triageStats = sumSectionTriageCounts(orderedItems);
+    const assignedGroup = groupOfProject(groupsDoc, projectKey);
+    allBuckets.push({
+      projectKey,
+      projectId: raw.projectId,
+      hostId: raw.hostId,
+      hostName: raw.hostName,
+      title: raw.title,
+      groupId: assignedGroup?.id ?? null,
+      runningCount: countRunningWorkspaces(orderedItems),
+      actionableCount: triageStats.actionableCount,
+      unreadCount: triageStats.unreadCount,
+      items: orderedItems,
+    });
+  }
+
+  allBuckets.sort(compareProjectBucketsAlphabetical);
+  const orderedBuckets = sortByProjectOrder(
+    allBuckets,
+    groupsDoc.projectOrder,
+    (b) => b.projectKey,
+  );
+
+  const projectsByGroupId = new Map<string, SidebarProjectBucket[]>();
+  const ungroupedProjects: SidebarProjectBucket[] = [];
+
+  for (const bucket of orderedBuckets) {
+    if (!bucket.groupId) {
+      ungroupedProjects.push(bucket);
+      continue;
+    }
+    let list = projectsByGroupId.get(bucket.groupId);
+    if (!list) {
+      list = [];
+      projectsByGroupId.set(bucket.groupId, list);
+    }
+    list.push(bucket);
+  }
+
+  const topGroups: SidebarProjectGroupNode[] = [];
+  for (const topGroup of topLevelGroups(groupsDoc)) {
+    const directProjects = projectsByGroupId.get(topGroup.id) ?? [];
+    const subgroupNodes: SidebarProjectSubgroupNode[] = [];
+
+    for (const sub of subgroupsOf(groupsDoc, topGroup.id)) {
+      const subProjects = projectsByGroupId.get(sub.id) ?? [];
+      const subItems = subProjects.flatMap((p) => p.items);
+      if (hideEmptyGroups && subItems.length === 0) {
+        continue;
+      }
+      const subTriage = sumSectionTriageCounts(subItems);
+      subgroupNodes.push({
+        group: sub,
+        projects: subProjects,
+        workspaceCount: subItems.length,
+        runningCount: countRunningWorkspaces(subItems),
+        actionableCount: subTriage.actionableCount,
+        unreadCount: subTriage.unreadCount,
+        allItems: subItems,
+      });
+    }
+
+    const directItems = directProjects.flatMap((p) => p.items);
+    const allItems = [...directItems, ...subgroupNodes.flatMap((s) => s.allItems)];
+    if (hideEmptyGroups && allItems.length === 0) {
+      continue;
+    }
+    const topTriage = sumSectionTriageCounts(allItems);
+    topGroups.push({
+      group: topGroup,
+      directProjects,
+      subgroups: subgroupNodes,
+      workspaceCount: allItems.length,
+      runningCount: countRunningWorkspaces(allItems),
+      actionableCount: topTriage.actionableCount,
+      unreadCount: topTriage.unreadCount,
+      allItems,
+    });
+  }
+
+  return {
+    topGroups,
+    ungroupedProjects,
+  };
+}
+
+/** Collects all collapsible group, subgroup, and project section IDs in display order. */
+export function collectProjectTreeCollapseIds(tree: SidebarProjectTree): string[] {
+  const ids: string[] = [];
+  for (const top of tree.topGroups) {
+    ids.push(groupCollapseId(top.group.id));
+    for (const proj of top.directProjects) {
+      ids.push(projectCollapseId(proj.projectKey));
+    }
+    for (const sub of top.subgroups) {
+      ids.push(groupCollapseId(sub.group.id));
+      for (const proj of sub.projects) {
+        ids.push(projectCollapseId(proj.projectKey));
+      }
+    }
+  }
+  for (const proj of tree.ungroupedProjects) {
+    ids.push(projectCollapseId(proj.projectKey));
+  }
+  return ids;
+}
+
+/** Returns all collapse IDs (top group, optional subgroup, and project) enclosing `workspaceKey`. */
+export function resolveWorkspaceAncestorCollapseIds(
+  tree: SidebarProjectTree,
+  workspaceKey: string | null | undefined,
+): string[] {
+  if (!workspaceKey) {
+    return [];
+  }
+  for (const top of tree.topGroups) {
+    for (const proj of top.directProjects) {
+      if (proj.items.some((item) => item.key === workspaceKey)) {
+        return [groupCollapseId(top.group.id), projectCollapseId(proj.projectKey)];
+      }
+    }
+    for (const sub of top.subgroups) {
+      for (const proj of sub.projects) {
+        if (proj.items.some((item) => item.key === workspaceKey)) {
+          return [
+            groupCollapseId(top.group.id),
+            groupCollapseId(sub.group.id),
+            projectCollapseId(proj.projectKey),
+          ];
+        }
+      }
+    }
+  }
+  for (const proj of tree.ungroupedProjects) {
+    if (proj.items.some((item) => item.key === workspaceKey)) {
+      return [projectCollapseId(proj.projectKey)];
+    }
+  }
+  return [];
+}
+
+/** Re-export parentOf for callers verifying 1-level subgroup depth alongside tree utilities. */
+export { parentOf };

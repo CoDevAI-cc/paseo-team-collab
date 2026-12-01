@@ -1265,7 +1265,6 @@ describe("sidebar contracts & pure domain model", () => {
     expect(resolveSectionUrgency([running, err, input])).toBe("needs_input");
   });
 
-<<<<<<< HEAD
   it("inverts collapsed section set semantics when collapsedByDefault is enabled", () => {
     const sectionIds = ["project:A", "project:B", "project:C"];
 
@@ -1470,6 +1469,5 @@ describe("sidebar contracts & pure domain model", () => {
       },
     });
     expect(manualSections[0]?.items.map((i) => i.workspaceId)).toEqual(["ws_a", "ws_c", "ws_b"]);
->>>>>>> feat/sidebar-tier2-ordering-density
   });
 });

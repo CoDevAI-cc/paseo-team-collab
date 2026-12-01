@@ -606,7 +606,7 @@ describe("shared/faceted-filters, settings/contracts extensions & SavedViewsStor
     });
 
     // Device-scoped settings must NEVER be passed to server.registerSettings
-    expect(registeredSettingsIds).toEqual(["team-collab"]);
+    expect(registeredSettingsIds).toEqual(["team-collab", "groups", "appearance"]);
 
     const fakePaseo = {
       hosts: {

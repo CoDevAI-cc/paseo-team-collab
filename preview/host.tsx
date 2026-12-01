@@ -404,6 +404,16 @@ export function useWorkspace<T>(id: string, selector: (ws: PluginWorkspaceSnapsh
   return selector(ws);
 }
 
+export function useProject<T>(
+  ref: ProjectRef,
+  selector: (proj: PluginProjectSnapshot) => T,
+): T | null {
+  useSyncExternalStore(subscribe, () => version);
+  const all = toShowcaseProjects();
+  const found = all.find((p) => p.ref.key === ref.key || p.id === ref.id) ?? null;
+  return found ? selector(found as unknown as PluginProjectSnapshot) : null;
+}
+
 const devicePrefsValues: Record<string, unknown> = {
   "team-collab": {
     soundAlerts: {

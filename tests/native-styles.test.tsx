@@ -68,6 +68,8 @@ vi.mock("@getpaseo/plugin/client", () => ({
     hostModuleBox.current?.useAgents(query as Parameters<PreviewHostModule["useAgents"]>[0]) ?? [],
   useHosts: () => hostModuleBox.current?.useHosts() ?? [],
   useNewWorkspace: () => hostModuleBox.current!.useNewWorkspace(),
+  useProject: (ref: unknown, selector: (proj: never) => unknown) =>
+    hostModuleBox.current?.useProject(ref as never, selector as never) ?? null,
   useProjects: (query?: unknown) =>
     hostModuleBox.current?.useProjects(query as Parameters<PreviewHostModule["useProjects"]>[0]) ??
     [],
@@ -92,8 +94,38 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
       ReactMod.createElement(RnMod.View, {
         accessibilityLabel: `icon:${typeof icon === "string" ? icon : (name ?? "svg")}`,
       }),
-    Modal: ({ visible, children }: { visible?: boolean; children?: React.ReactNode }) =>
-      visible ? ReactMod.createElement(RnMod.View, { testID: "mock-modal" }, children) : null,
+    Modal: Object.assign(
+      ({
+        open,
+        visible,
+        icon,
+        children,
+      }: {
+        open?: boolean;
+        visible?: boolean;
+        icon?: React.ReactNode;
+        children?: React.ReactNode;
+      }) =>
+        (open ?? visible)
+          ? ReactMod.createElement(RnMod.View, { testID: "mock-modal" }, icon ?? null, children)
+          : null,
+      {
+        Content: ({
+          children,
+          style,
+          contentContainerStyle,
+        }: {
+          children?: React.ReactNode;
+          style?: unknown;
+          contentContainerStyle?: unknown;
+        }) =>
+          ReactMod.createElement(
+            RnMod.View,
+            { style: [style as never, contentContainerStyle as never] },
+            children,
+          ),
+      },
+    ),
     ScrollView: ({ children, ...rest }: { children?: React.ReactNode }) =>
       ReactMod.createElement(RnMod.View, rest, children),
     SidebarRow: ({
@@ -225,6 +257,10 @@ import { HandoffPanel } from "../client/handoff-panel.js";
 import { getTeamCollabHosts, resetTeamCollabHostRegistry } from "../client/host-registry.js";
 import { TurningChevron } from "../client/motion.js";
 import { PrLinksScreen } from "../client/pr-links-screen.js";
+import { AppearanceEditorModal, GroupEditorModal } from "../client/group-editor.js";
+import { GroupMenuModal } from "../client/group-menu.js";
+import { MoveGroupModal, MoveProjectModal } from "../client/move-project.js";
+import { ProjectMenuModal } from "../client/project-menu.js";
 import { TeamCollabSettingsScreen } from "../client/settings-screen.js";
 import { TeamCollabSidebar } from "../client/sidebar-view.js";
 import { TriageView } from "../client/triage-view.js";
@@ -745,6 +781,137 @@ describe("native-safe styles across all client UI surfaces", () => {
         <TurningChevron open size={13} color={previewHost.theme.colors.foregroundMuted} />,
       );
       assertNativeSafeTree(chevronTree.root, `TurningChevron(${platform})`);
+
+      // 13. Project-grouped sidebar + group/project modals
+      updateSidebarPreferences({ groupBy: "project" });
+      const projectSidebarTree = await renderAndFlush(
+        <TeamCollabSidebar
+          theme={previewHost.theme}
+          layout={compactLayout}
+          active={{
+            workspace: {
+              kind: "workspace",
+              hostId: "mac-studio-01",
+              id: "ws-apple-pay",
+              key: JSON.stringify(["mac-studio-01", "ws-apple-pay"]),
+            },
+            agent: null,
+          }}
+          navigation={{
+            openWorkspace: () => {},
+            openAgent: () => {},
+            openTerminal: () => {},
+            openProject: () => {},
+          }}
+          dismiss={() => {}}
+        />,
+      );
+      assertNativeSafeTree(projectSidebarTree.root, `TeamCollabSidebar[project](${platform})`);
+      updateSidebarPreferences({ groupBy: "owner" });
+
+      const sampleGroup = {
+        id: "g-core",
+        name: "Core",
+        color: "blue" as const,
+        icon: { kind: "lucide" as const, name: "Server" },
+        parentId: null,
+      };
+      const sampleProject = {
+        key: JSON.stringify(["mac-studio-01", "storefront"]),
+        title: "acme/storefront",
+      };
+
+      const groupEditorTree = await renderAndFlush(
+        <GroupEditorModal
+          open
+          group={sampleGroup}
+          compactLayout={compactLayout.compact}
+          onClose={() => {}}
+          theme={previewHost.theme}
+        />,
+      );
+      assertNativeSafeTree(groupEditorTree.root, `GroupEditorModal(${platform})`);
+
+      const appearanceEditorTree = await renderAndFlush(
+        <AppearanceEditorModal
+          open
+          title="acme/storefront"
+          value={{ color: "teal", icon: { kind: "emoji", value: "🛒" } }}
+          ready
+          saveError={null}
+          compactLayout={compactLayout.compact}
+          onSave={async () => true}
+          onClose={() => {}}
+          theme={previewHost.theme}
+        />,
+      );
+      assertNativeSafeTree(appearanceEditorTree.root, `AppearanceEditorModal(${platform})`);
+
+      const groupMenuTree = await renderAndFlush(
+        <GroupMenuModal
+          group={sampleGroup}
+          parent={null}
+          subgroupCount={1}
+          projectCollapseIds={[`proj:${sampleProject.key}`]}
+          collapsedGroups={new Set()}
+          canMoveUp
+          canMoveDown
+          compactLayout={compactLayout.compact}
+          onSetCollapsed={() => {}}
+          onEdit={() => {}}
+          onNewSubgroup={() => {}}
+          onMove={() => {}}
+          onClose={() => {}}
+          theme={previewHost.theme}
+        />,
+      );
+      assertNativeSafeTree(groupMenuTree.root, `GroupMenuModal(${platform})`);
+
+      const moveProjectTree = await renderAndFlush(
+        <MoveProjectModal
+          project={sampleProject}
+          onBack={() => {}}
+          onClose={() => {}}
+          onNewGroup={() => {}}
+          theme={previewHost.theme}
+        />,
+      );
+      assertNativeSafeTree(moveProjectTree.root, `MoveProjectModal(${platform})`);
+
+      const moveGroupTree = await renderAndFlush(
+        <MoveGroupModal
+          group={{ ...sampleGroup, id: "g-sub", parentId: "g-parent" }}
+          onBack={() => {}}
+          onClose={() => {}}
+          theme={previewHost.theme}
+        />,
+      );
+      assertNativeSafeTree(moveGroupTree.root, `MoveGroupModal(${platform})`);
+
+      const projectMenuTree = await renderAndFlush(
+        <ProjectMenuModal
+          project={{
+            ...sampleProject,
+            ref: {
+              kind: "project",
+              hostId: "mac-studio-01",
+              id: "storefront",
+              key: sampleProject.key,
+            },
+            workspaceCount: 2,
+            canMoveUp: true,
+            canMoveDown: true,
+          }}
+          onNewWorkspace={() => {}}
+          onEdit={() => {}}
+          onMove={() => {}}
+          onMoveStep={() => {}}
+          onBatchArchive={() => {}}
+          onClose={() => {}}
+          theme={previewHost.theme}
+        />,
+      );
+      assertNativeSafeTree(projectMenuTree.root, `ProjectMenuModal(${platform})`);
     },
   );
 
