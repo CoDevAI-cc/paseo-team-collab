@@ -827,4 +827,49 @@ describe("cross-host-git: working tree digest, branch planning, packaging & land
     });
     expect(git(target, ["rev-parse", "refs/heads/main"])).toBe(c1);
   });
+
+  it("rejects leading-dash remote URLs and branch names to prevent git option injection", async () => {
+    const repoDir = path.join(tempRoot, "option-guard-repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    git(repoDir, ["init", "-b", "main"]);
+    fs.writeFileSync(path.join(repoDir, "a.txt"), "v1\n");
+    git(repoDir, ["add", "a.txt"]);
+    git(repoDir, ["commit", "-m", "c1"]);
+    const c1 = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // 1. planTargetBranchLanding falls back to "handoff" for leading-dash branch names
+    const plan = await planTargetBranchLanding({
+      targetProjectRoot: repoDir,
+      requestedBranch: "--upload-pack=echo",
+      sourceHeadSha: c1,
+      lineageId: "lin_guard",
+      transferId: "xfr_guard",
+      existingWorkspaces: [],
+    });
+    expect(plan.requestedBranch).toBe("handoff");
+    expect(plan.resolvedBranch).toBe("handoff");
+
+    // 2. cloneAndPrepareTargetRepo drops leading-dash remoteUrls instead of invoking git with them
+    const markerFile = path.join(tempRoot, "should-not-exist");
+    const cloneRes = await cloneAndPrepareTargetRepo({
+      targetDir: path.join(tempRoot, "cloned-guard"),
+      remoteUrls: [`--upload-pack=touch ${markerFile}`],
+    });
+    expect(cloneRes.ok).toBe(false);
+    expect(fs.existsSync(markerFile)).toBe(false);
+
+    // 3. importBundleRefsToRepo refuses invalid leading-dash resolvedBranch
+    const impRes = await importBundleRefsToRepo({
+      repoRoot: repoDir,
+      archivePath: null,
+      extractDir: path.join(tempRoot, "extract-guard"),
+      resolvedBranch: "-D",
+      sourceHeadSha: c1,
+      transferId: "xfr_guard",
+    });
+    expect(impRes.ok).toBe(false);
+    if (!impRes.ok) {
+      expect(impRes.message).toMatch(/invalid target branch name/i);
+    }
+  });
 });
