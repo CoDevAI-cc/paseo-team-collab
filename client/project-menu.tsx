@@ -126,7 +126,8 @@ export const ProjectMenuModal = memo(function ProjectMenuModal({
                 onCopyPath={(p) => void copyPath(p)}
                 theme={theme}
               />
-            ) : project.fallbackPath ? (
+            ) : null}
+            {!project.ref && project.fallbackPath ? (
               <ModalMenuItem
                 label={t("projectMenu.copyPath")}
                 icon="Copy"

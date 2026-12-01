@@ -238,6 +238,9 @@ export const AppearanceFields = memo(function AppearanceFields({
           {[null, ...GROUP_COLORS].map((color) => {
             const selected = value.color === color;
             const key = color ?? "none";
+            const activeRingColor = color
+              ? groupColorValue(color, theme)
+              : theme.colors.foregroundMuted;
             return (
               <Pressable
                 key={key}
@@ -248,11 +251,7 @@ export const AppearanceFields = memo(function AppearanceFields({
                 style={[
                   styles.swatchRing,
                   {
-                    borderColor: selected
-                      ? color
-                        ? groupColorValue(color, theme)
-                        : theme.colors.foregroundMuted
-                      : "transparent",
+                    borderColor: selected ? activeRingColor : "transparent",
                   },
                 ]}
               >
@@ -284,6 +283,7 @@ export const AppearanceFields = memo(function AppearanceFields({
               ? value.icon?.kind === "lucide" && value.icon.name === iconName
               : !value.icon;
             const key = iconName ?? "none";
+            const activeCellColor = iconName ? accent : theme.colors.foregroundMuted;
             return (
               <Pressable
                 key={key}
@@ -300,11 +300,7 @@ export const AppearanceFields = memo(function AppearanceFields({
                 style={({ pressed }) => [
                   styles.iconCell,
                   {
-                    borderColor: selected
-                      ? iconName
-                        ? accent
-                        : theme.colors.foregroundMuted
-                      : "transparent",
+                    borderColor: selected ? activeCellColor : "transparent",
                     backgroundColor: pressed ? theme.colors.surface2 : "transparent",
                   },
                 ]}
