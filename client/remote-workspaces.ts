@@ -1973,11 +1973,7 @@ export function aggregateWorkspaceAgents(list: readonly ProjectedAgentMeta[]): A
     provider: mainAgent?.provider ?? null,
     model: mainAgent?.model ?? null,
     thinkingOptionId: mainAgent?.thinkingOptionId ?? null,
-    lastActivityAtMs: maxTimestampMs([
-      mainAgent?.lastActivityAt,
-      mainAgent?.updatedAt,
-      mainAgent?.createdAt,
-    ]),
+    lastActivityAtMs: maxTimestampMs([mainAgent?.lastActivityAt]),
     fallbackOwner,
     backgroundWorkCount,
     currentModeId: mainAgent?.currentModeId ?? null,
@@ -2109,15 +2105,17 @@ export function buildSidebarWorkspaceItem(
   );
 
   const createdAtMs = maxTimestampMs([liveRemote?.createdAt, projected?.createdAt]);
-  const lastActivityAtMs = maxTimestampMs([
-    liveRemote?.activityAt,
+  // Only substantive conversation/turn signals advance "recent" ordering so clicking/focusing
+  // a workspace (activityAt), status transitions (statusEnteredAt), or metadata writebacks
+  // (agent.updatedAt) never jump an idle workspace to the top.
+  const substantiveActivityAtMs = maxTimestampMs([
     liveRemote?.lastUserMessageAt,
     projected?.lastPromptAt,
-    projected?.statusEnteredAt,
     agentInfo?.lastActivityAtMs,
     usage?.lastTurnAt,
-    createdAtMs,
   ]);
+  const lastActivityAtMs =
+    substantiveActivityAtMs || createdAtMs || maxTimestampMs([liveRemote?.activityAt]);
 
   const effectiveBudget = wsBudget ?? usage?.budgetStatus ?? null;
   const triage = reconcileWorkspaceTriageSummary({
