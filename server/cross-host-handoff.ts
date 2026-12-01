@@ -3181,11 +3181,31 @@ export class CrossHostHandoffCoordinator {
       .get(targetWorkspaceId);
     const latestEvent = events[0] ?? null;
     if (latestEvent) {
+      let targetWsMetadata: Record<string, unknown> | undefined;
+      try {
+        const wsHandle = params.paseo?.workspaces?.ref?.(targetWorkspaceId);
+        const snap =
+          wsHandle?.current?.() ?? (await wsHandle?.refresh?.().catch(() => null)) ?? null;
+        if (snap?.metadata && typeof snap.metadata === "object" && !Array.isArray(snap.metadata)) {
+          targetWsMetadata = { ...(snap.metadata as Record<string, unknown>) };
+        }
+      } catch {
+        // Ignore target workspace metadata lookup failures
+      }
+      if (params.owner) {
+        targetWsMetadata = {
+          ...(targetWsMetadata ?? {}),
+          [TEAM_COLLAB_OWNER_META_KEY]: params.owner,
+        };
+      }
       this.triageMonitor.notifyHandoffEvent({
         workspaceId: targetWorkspaceId,
         workspaceTitle: input.manifest.sourceWorkspaceTitle ?? params.resolvedBranch,
         event: latestEvent,
         openActionRequiredCount: annCounts?.openActionRequiredCount ?? 0,
+        hostId: identity.hostId,
+        hostLabel: identity.hostLabel,
+        workspaceMetadata: targetWsMetadata,
       });
     }
 

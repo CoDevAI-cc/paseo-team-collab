@@ -1,15 +1,23 @@
+import { settingsRpc } from "@getpaseo/plugin";
 import type {
   PluginButtonRegistration,
   PluginClientContext,
+  PluginSubscriptionHandle,
   PluginText,
 } from "@getpaseo/plugin/client";
 import {
   CrossHostAgentCarryoverTimelineDataSchema,
-  TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_KIND,
-  TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION,
+  HostSoundAlertSettingsSchema,
   parseWorkspaceMigratedToMetadata,
   parseWorkspaceOwnerMetadata,
+  parseWorkspaceSoundOverrideMetadata,
+  serializeWorkspaceSoundOverrideMetadata,
+  SOUND_PACK_IDS,
   SYSTEM_BOT_MEMBER_ID,
+  TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_KIND,
+  TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION,
+  TEAM_COLLAB_SOUND_META_KEY,
+  TeamCollabSettingsSchema,
   teamCollabAuditExportRpc,
   teamCollabAuditQueryRpc,
   teamCollabAuditRecordPermissionRpc,
@@ -31,14 +39,20 @@ import {
   teamCollabHandoffCrossHostUnlockRpc,
   teamCollabHandoffDetailRpc,
   teamCollabHandoffResolveAnnotationRpc,
+  teamCollabNotificationFilterGetRpc,
   teamCollabNotificationFilterSetRpc,
   teamCollabSidebarSavedViewsSetRpc,
   teamCollabSidebarSnapshotRpc,
+  teamCollabSoundEventsSubscription,
   teamCollabTriageMarkReadRpc,
   teamCollabTriageSnapshotRpc,
   teamCollabUsageExportRpc,
   teamCollabUsageQueryRpc,
   teamCollabWorkspaceAssignRpc,
+  type ClientNotificationFilter,
+  type HostSoundAlertSettings,
+  type SoundPackId,
+  type WorkspaceSoundOverride,
 } from "./shared/contracts.js";
 import { AgentCarryoverCard } from "./client/agent-carryover-card.js";
 import {
@@ -60,17 +74,27 @@ import { NewWorkspaceOwnerItem } from "./client/new-workspace-owner.js";
 import { WorkspaceOwnerPopover } from "./client/owner-popover.js";
 import { PrLinksScreen } from "./client/pr-links-screen.js";
 import {
+  saveCrossHostWorkspaceSoundOverride,
   setOptimisticCrossHostMigratedTo,
   setOptimisticCrossHostOwner,
 } from "./client/remote-workspaces.js";
 import { TeamCollabSettingsScreen } from "./client/settings-screen.js";
 import { TeamCollabSidebar } from "./client/sidebar-view.js";
+import {
+  handleIncomingSoundAlertEvent,
+  registerHostSoundRuntime,
+  setHostNotificationFilterCache,
+  setHostSoundAlertSettingsCache,
+} from "./client/sound-engine.js";
 import { TeamSidebarFooterItem, TeamUsageScreen } from "./client/usage-screen.js";
 import {
   getDefaultMemberId,
   getDeviceReaderId,
   readLocalHostIds,
   setDefaultMemberId,
+  setSoundDndMinutes,
+  toggleSoundMuted,
+  updateDeviceSoundPreferences,
 } from "./client/web.js";
 import { WorkspaceOwnerBadge } from "./client/workspace-indicators.js";
 import {
@@ -118,14 +142,79 @@ export default function contribute(client: PluginClientContext) {
   };
 
   // 0. Cross-Host Coordinator Registration & Single-Instance Sidebar Election
+  const teamCollabSettingsRpc = settingsRpc("team-collab");
   let resolvedHostId: string | null = null;
+  let latestSoundAlerts: HostSoundAlertSettings | null = null;
+  let latestSoundSettingsRevision: string | null = null;
+  let latestNotifyFilter: ClientNotificationFilter | null = null;
   const hostIdListeners = new Set<() => void>();
+
+  const readAndCacheHostSoundSettings = async (): Promise<HostSoundAlertSettings | null> => {
+    if (typeof client.rpc !== "function") {
+      return null;
+    }
+    try {
+      const res = await client.rpc(teamCollabSettingsRpc.read, {});
+      if (res.status === "ready") {
+        const parsedSettings = TeamCollabSettingsSchema.safeParse(res.values);
+        const rawAlerts = parsedSettings.success
+          ? parsedSettings.data.soundAlerts
+          : (res.values as { soundAlerts?: unknown } | undefined)?.soundAlerts;
+        const parsedAlerts = HostSoundAlertSettingsSchema.safeParse(rawAlerts ?? {});
+        if (parsedAlerts.success) {
+          latestSoundAlerts = parsedAlerts.data;
+          latestSoundSettingsRevision = res.revision;
+          if (resolvedHostId) {
+            setHostSoundAlertSettingsCache(resolvedHostId, parsedAlerts.data, res.revision);
+          }
+          return parsedAlerts.data;
+        }
+      }
+    } catch {
+      // Older hosts or transient RPC failures degrade to defaults
+    }
+    return null;
+  };
+
+  const readAndCacheNotificationFilter = async (): Promise<ClientNotificationFilter | null> => {
+    if (typeof client.rpc !== "function") {
+      return null;
+    }
+    try {
+      const res = await client.rpc(teamCollabNotificationFilterGetRpc, {});
+      if (res?.filter) {
+        latestNotifyFilter = res.filter;
+        if (resolvedHostId) {
+          setHostNotificationFilterCache(resolvedHostId, res.filter);
+        }
+        return res.filter;
+      }
+    } catch {
+      // Older hosts may not expose notification filter RPC
+    }
+    return null;
+  };
+
+  const soundRuntime = registerHostSoundRuntime({
+    hostId: null,
+    playAudio: typeof client.playAudio === "function" ? (source) => client.playAudio(source) : null,
+    readSoundSettings: readAndCacheHostSoundSettings,
+    readNotificationFilter: readAndCacheNotificationFilter,
+  });
+
   const publishResolvedHostId = (nextId: string | null | undefined) => {
     const trimmed = typeof nextId === "string" ? nextId.trim() : "";
     if (!trimmed || resolvedHostId === trimmed) {
       return;
     }
     resolvedHostId = trimmed;
+    soundRuntime.setHostId(trimmed);
+    if (latestSoundAlerts) {
+      setHostSoundAlertSettingsCache(trimmed, latestSoundAlerts, latestSoundSettingsRevision);
+    }
+    if (latestNotifyFilter) {
+      setHostNotificationFilterCache(trimmed, latestNotifyFilter);
+    }
     hostRegistration.setHostId(trimmed);
     for (const listener of hostIdListeners) {
       listener();
@@ -194,7 +283,16 @@ export default function contribute(client: PluginClientContext) {
         limitRows: 10_000,
         ...input,
       }),
-    setNotificationFilter: (filter) => client.rpc(teamCollabNotificationFilterSetRpc, filter),
+    setNotificationFilter: async (filter) => {
+      const res = await client.rpc(teamCollabNotificationFilterSetRpc, filter);
+      if (res?.filter) {
+        latestNotifyFilter = res.filter;
+        if (resolvedHostId) {
+          setHostNotificationFilterCache(resolvedHostId, res.filter);
+        }
+      }
+      return res;
+    },
     saveSavedViews: (views) => client.rpc(teamCollabSidebarSavedViewsSetRpc, { views: [...views] }),
     createHandoff: async (input) => {
       const res = await client.rpc(teamCollabHandoffCreateRpc, input);
@@ -290,10 +388,47 @@ export default function contribute(client: PluginClientContext) {
     startCrossHostTransfer: (input) =>
       client.rpc(teamCollabHandoffCrossHostTransferStartRpc, input),
     openHandoffPanel: openHandoffPanelForWorkspace,
+    readSoundSettings: readAndCacheHostSoundSettings,
+    syncSoundAlerts: async (soundAlerts) => {
+      if (typeof client.rpc !== "function") {
+        return false;
+      }
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const readRes = await client.rpc(teamCollabSettingsRpc.read, {});
+        if (readRes.status !== "ready") {
+          return false;
+        }
+        const baseParsed = TeamCollabSettingsSchema.safeParse(readRes.values);
+        const baseValues = baseParsed.success
+          ? baseParsed.data
+          : TeamCollabSettingsSchema.parse({});
+        const nextValues = {
+          ...baseValues,
+          soundAlerts,
+        };
+        const writeRes = await client.rpc(teamCollabSettingsRpc.write, {
+          revision: readRes.revision,
+          values: nextValues as unknown as Record<string, never>,
+        });
+        if (writeRes.status === "saved") {
+          latestSoundAlerts = soundAlerts;
+          latestSoundSettingsRevision = writeRes.revision;
+          if (resolvedHostId) {
+            setHostSoundAlertSettingsCache(resolvedHostId, soundAlerts, writeRes.revision);
+          }
+          return true;
+        }
+        if (writeRes.status !== "conflict") {
+          return false;
+        }
+      }
+      return false;
+    },
     openUsageScreen: openUsageScreenWithParams,
     openSettingsScreen,
   });
   cleanups.push(() => {
+    soundRuntime.dispose();
     hostRegistration.dispose();
     hostIdListeners.clear();
   });
@@ -499,6 +634,66 @@ export default function contribute(client: PluginClientContext) {
         },
       }),
     );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "team-collab-sound-toggle-mute",
+        title: messages.message("command.soundToggleMute"),
+        icon: "VolumeX",
+        context: "global",
+        keywords: ["sound", "audio", "mute", "unmute", "alert"],
+        onSelect() {
+          toggleSoundMuted();
+        },
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "team-collab-sound-dnd-30m",
+        title: messages.message("command.soundDnd30m"),
+        icon: "BellOff",
+        context: "global",
+        keywords: ["sound", "dnd", "quiet", "30m", "snooze"],
+        onSelect() {
+          setSoundDndMinutes(30);
+        },
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "team-collab-sound-dnd-1h",
+        title: messages.message("command.soundDnd1h"),
+        icon: "BellOff",
+        context: "global",
+        keywords: ["sound", "dnd", "quiet", "1h", "60m", "snooze"],
+        onSelect() {
+          setSoundDndMinutes(60);
+        },
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "team-collab-sound-dnd-clear",
+        title: messages.message("command.soundDndClear"),
+        icon: "Volume2",
+        context: "global",
+        keywords: ["sound", "dnd", "clear", "resume", "alert"],
+        onSelect() {
+          setSoundDndMinutes(null);
+        },
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "team-collab-sound-open-settings",
+        title: messages.message("command.soundSettings"),
+        icon: "Volume2",
+        context: "global",
+        keywords: ["sound", "audio", "tone", "pack", "voice", "settings"],
+        onSelect({ openSettings }) {
+          openSettings(TEAM_SETTINGS_SCREEN_ID);
+        },
+      }),
+    );
   }
 
   // 6. /iam & /handoff Workspace Slash Commands
@@ -666,6 +861,101 @@ export default function contribute(client: PluginClientContext) {
         },
       }),
     );
+    cleanups.push(
+      client.addSlashCommand({
+        name: "sound",
+        description: messages.message("slash.soundDescription"),
+        argumentHint: messages.message("slash.soundHint"),
+        context: "workspace",
+        async onSubmit(context) {
+          const raw = context.args.trim();
+          const tokens = raw ? raw.split(/\s+/) : [];
+          const cmd = (tokens[0] ?? "").toLowerCase();
+          const arg = (tokens[1] ?? "").toLowerCase();
+
+          if (!cmd) {
+            context.openSettings(TEAM_SETTINGS_SCREEN_ID);
+            return;
+          }
+          if (cmd === "mute") {
+            updateDeviceSoundPreferences({ muted: true });
+            return;
+          }
+          if (cmd === "unmute") {
+            updateDeviceSoundPreferences({ muted: false });
+            return;
+          }
+          if (cmd === "dnd") {
+            if (arg === "off" || arg === "clear" || arg === "0") {
+              setSoundDndMinutes(null);
+              return;
+            }
+            if (arg === "1h" || arg === "60" || arg === "60m") {
+              setSoundDndMinutes(60);
+              return;
+            }
+            if (arg === "30m" || arg === "30" || !arg) {
+              setSoundDndMinutes(30);
+              return;
+            }
+            const parsedMinMatch = /^(\d+)m?$/.exec(arg);
+            if (parsedMinMatch) {
+              const mins = Number.parseInt(parsedMinMatch[1]!, 10);
+              if (Number.isFinite(mins) && mins > 0) {
+                setSoundDndMinutes(mins);
+                return;
+              }
+            }
+          }
+          if (cmd === "ws") {
+            const current =
+              parseWorkspaceSoundOverrideMetadata(
+                (context.workspace as { metadata?: unknown }).metadata,
+              ) ??
+              getLiveWorkspaceRecord(context.workspace.id)?.soundOverride ??
+              null;
+            let nextOverride: WorkspaceSoundOverride | null | undefined;
+            if (arg === "mute") {
+              nextOverride = { ...current, muted: true };
+            } else if (arg === "unmute") {
+              const { muted: _ignored, ...rest } = current ?? {};
+              nextOverride = serializeWorkspaceSoundOverrideMetadata(rest);
+            } else if (arg === "reset" || arg === "default" || arg === "clear") {
+              nextOverride = null;
+            } else if (SOUND_PACK_IDS.includes(arg as SoundPackId)) {
+              const { muted: _ignored, ...rest } = current ?? {};
+              nextOverride = { ...rest, packId: arg as SoundPackId };
+            }
+
+            if (nextOverride !== undefined) {
+              const serialized = serializeWorkspaceSoundOverrideMetadata(nextOverride);
+              try {
+                if (resolvedHostId) {
+                  await saveCrossHostWorkspaceSoundOverride(
+                    resolvedHostId,
+                    context.workspace.id,
+                    serialized,
+                  );
+                } else {
+                  await context.paseo?.workspaces?.ref?.(context.workspace.id)?.setMetadata({
+                    [TEAM_COLLAB_SOUND_META_KEY]: serialized ? { ...serialized } : null,
+                  } as Parameters<
+                    ReturnType<
+                      NonNullable<typeof context.paseo>["workspaces"]["ref"]
+                    >["setMetadata"]
+                  >[0]);
+                }
+              } catch (error) {
+                console.warn("[TeamCollab] Failed to update workspace sound override:", error);
+              }
+              return;
+            }
+          }
+
+          context.openSettings(TEAM_SETTINGS_SCREEN_ID);
+        },
+      }),
+    );
   }
 
   // 7. Live Workspace & Agent Observation for Header Button + Unclaimed-Only Composer Pill
@@ -674,6 +964,30 @@ export default function contribute(client: PluginClientContext) {
 
   const knownWorkspaceIds = new Set<string>();
   const knownAgents = new Map<string, ObservedAgent>();
+
+  let soundEventsSub: PluginSubscriptionHandle | null = null;
+  if (typeof client.subscribe === "function") {
+    try {
+      soundEventsSub = client.subscribe(
+        teamCollabSoundEventsSubscription,
+        {},
+        (event) => {
+          if (stopped) return;
+          if (event.hostId && !resolvedHostId) {
+            publishResolvedHostId(event.hostId);
+          }
+          void handleIncomingSoundAlertEvent(event);
+        },
+        { signal: lifetime.signal },
+      );
+      void soundEventsSub?.ready?.catch(() => {});
+    } catch {
+      soundEventsSub = null;
+    }
+  }
+
+  void readAndCacheHostSoundSettings();
+  void readAndCacheNotificationFilter();
 
   const headerButtons = new Map<
     string,
@@ -1078,6 +1392,7 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(() => {
     stopped = true;
     lifetime.abort();
+    soundEventsSub?.();
     unsubLiveStore();
     workspaceUnsub?.();
     agentUnsub?.();

@@ -6,10 +6,12 @@ import {
   parseWorkspaceNoteMetadata,
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
+  parseWorkspaceSoundOverrideMetadata,
   type IdentityColorName,
   type MigratedToMetadata,
   type PendingTeamMetadata,
   type WorkspaceOwnerMetadata,
+  type WorkspaceSoundOverride,
 } from "../shared/contracts.js";
 
 export interface LiveWorkspaceRecord {
@@ -22,6 +24,7 @@ export interface LiveWorkspaceRecord {
   readonly note?: string | null;
   readonly icon?: string | null;
   readonly color?: IdentityColorName | null;
+  readonly soundOverride?: WorkspaceSoundOverride | null;
 }
 
 interface RawWorkspaceShape {
@@ -45,6 +48,20 @@ function emitWorkspaceChange(): void {
   }
 }
 
+function soundOverridesEqual(
+  a: WorkspaceSoundOverride | null | undefined,
+  b: WorkspaceSoundOverride | null | undefined,
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return (
+    a.muted === b.muted &&
+    a.packId === b.packId &&
+    a.completedToneId === b.completedToneId &&
+    a.waitingToneId === b.waitingToneId
+  );
+}
+
 export function toLiveWorkspaceRecord(raw: RawWorkspaceShape): LiveWorkspaceRecord {
   const owner = parseWorkspaceOwnerMetadata(raw.metadata);
   const pendingTeam = parseWorkspacePendingTeamMetadata(raw.metadata);
@@ -52,6 +69,7 @@ export function toLiveWorkspaceRecord(raw: RawWorkspaceShape): LiveWorkspaceReco
   const note = parseWorkspaceNoteMetadata(raw.metadata);
   const icon = parseWorkspaceIconMetadata(raw.metadata);
   const color = parseWorkspaceColorMetadata(raw.metadata);
+  const soundOverride = parseWorkspaceSoundOverrideMetadata(raw.metadata);
   const kind = raw.workspaceKind ?? raw.kind ?? "";
   const isWorktree = kind === "worktree";
   const branch = raw.gitRuntime?.currentBranch ?? raw.branch ?? null;
@@ -65,6 +83,7 @@ export function toLiveWorkspaceRecord(raw: RawWorkspaceShape): LiveWorkspaceReco
     note,
     icon,
     color,
+    soundOverride,
   };
 }
 
@@ -99,7 +118,8 @@ export function upsertLiveWorkspace(raw: RawWorkspaceShape): boolean {
     prev.migratedTo?.migratedAt !== next.migratedTo?.migratedAt ||
     prev.note !== next.note ||
     prev.icon !== next.icon ||
-    prev.color !== next.color;
+    prev.color !== next.color ||
+    !soundOverridesEqual(prev.soundOverride, next.soundOverride);
   if (changed) {
     emitWorkspaceChange();
   }
@@ -143,6 +163,7 @@ export function setLiveWorkspaceOwner(
     note: prev?.note ?? null,
     icon: prev?.icon ?? null,
     color: prev?.color ?? null,
+    soundOverride: prev?.soundOverride ?? null,
   };
   liveWorkspaces.set(workspaceId, next);
   emitWorkspaceChange();

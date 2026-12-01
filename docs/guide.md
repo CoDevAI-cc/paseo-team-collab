@@ -80,7 +80,24 @@ Open **Team Hub** via the sidebar footer or Command Center (`team-collab-open-us
 - **Usage Ledger**: Aggregates per-turn token counts, cache read/write tokens, estimated USD cost, stop classifications, and redacted summaries across online hosts, with CSV/JSON export.
 - **Audit Log**: Records permission decisions, handoffs, cross-host migrations, and attribution guard blocks with CSV/JSON export.
 
-## 7. Where Data Is Stored
+## 7. Sound Alerts, Voice-by-Owner, and Task Rules
+
+Configure under **Settings → Plugins → Team Collab** (or use Command Center / `/sound`).
+
+- **11 Built-In Event Categories**:
+  - **Waiting (6)**: Tool/mode approval (`waiting.permission_tool`), High-risk or persistent approval (`waiting.permission_high_risk`), Plan approval (`waiting.permission_plan`), Question modal (`waiting.question_modal`), Trailing question (`waiting.asks_user`), and Handoff / changes requested (`waiting.handoff`).
+  - **Tasks (5)**: Completed (`task.completed`, with short/long duration variants), PR created (`task.pr_created`), Failed/unfinished (`task.failed`), Quota/rate limited (`task.quota`), and Live looping/stuck alert (`task.live_issue`).
+- **6 Zero-Dependency Built-In Sound Packs**: `chime`, `marimba`, `bell`, `minimal`, `retro`, and `warm`, synthesized locally as PCM WAV (`client.playAudio` with Web Audio fallback) and deterministically assigned per member ID by default.
+- **Voice Mode & Anti-Disturbance**:
+  - Switch between **Uniform My Profile** (`self`) and **Voice by Workspace Owner** (`owner`).
+  - Focus suppression defaults to **Silence Active Foreground Workspace** (while high-risk, plan, and question prompts bypass quiet rules). Subagent completions are muted by default while waiting prompts still sound.
+- **Precedence Chain**: Master Mute/DND → Member Scope → Subagent Noise Filter → Workspace Override (`team-collab.sound`) → Focus & Cooldown (`2s`) → Structured Task Rules (project, label, role, keyword, duration) → Duration Tiering (`<30s` subtle/mute, `>=120s` long chime) → Member Per-Event Override → Member Pack → Deterministic Default Pack.
+- **Quick Controls**:
+  - Sidebar toolbar sound menu and Command Center shortcuts (`Mute/Unmute`, `DND 30m`, `DND 1h`, `Clear DND`).
+  - Workspace slash command: `/sound`, `/sound mute`, `/sound unmute`, `/sound dnd 30m|1h|off`, `/sound ws mute|unmute|reset|<packId>`.
+  - Workspace Header Popover and Sidebar Row Menu quick toggles for per-workspace mute or pack override.
+
+## 8. Where Data Is Stored
 
 | Scope                  | Location                                                       | Contents                                                                      |
 | :--------------------- | :------------------------------------------------------------- | :---------------------------------------------------------------------------- |

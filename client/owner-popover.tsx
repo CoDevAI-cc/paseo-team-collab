@@ -10,10 +10,13 @@ import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import {
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
+  serializeWorkspaceSoundOverrideMetadata,
+  SOUND_PACK_IDS,
   SYSTEM_BOT_DEFAULT_NAME,
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_OWNER_META_KEY,
   TEAM_COLLAB_PENDING_TEAM_META_KEY,
+  TEAM_COLLAB_SOUND_META_KEY,
   teamCollabHandoffClaimRpc,
   teamCollabRosterStatusRpc,
   teamCollabSidebarSnapshotRpc,
@@ -23,8 +26,10 @@ import {
   type GitProviderKind,
   type MemberCredentialStatus,
   type RosterMemberStatus,
+  type SoundPackId,
   type TeamCollabPolicies,
   type WorkspaceHandoffBrief,
+  type WorkspaceSoundOverride,
 } from "../shared/contracts.js";
 import {
   hashIdentityColor,
@@ -34,6 +39,11 @@ import {
 import { HandoffBriefCard } from "./handoff-card.js";
 import { isHandoffRpcUnsupportedError } from "./host-registry.js";
 import { formatHandoffConflictMessage, messages } from "./messages.js";
+import {
+  saveCrossHostWorkspaceSoundOverride,
+  useWorkspaceSoundOverride,
+} from "./remote-workspaces.js";
+import { previewSoundPack } from "./sound-engine.js";
 import { ActionButton, monoFontFamily, StatusTag, type StatusTone } from "./ui-primitives.js";
 import { getDeviceReaderId, useDefaultMemberId } from "./web.js";
 import {
@@ -80,6 +90,7 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
   workspaceId,
   theme,
   layout,
+  host,
   close,
   onOpenSettings,
   onOpenUsage,
@@ -259,7 +270,37 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
       (ws as { metadata?: Record<string, unknown> | null }).metadata?.[
         TEAM_COLLAB_PENDING_TEAM_META_KEY
       ] ?? null,
+    rawSound:
+      (ws as { metadata?: Record<string, unknown> | null }).metadata?.[
+        TEAM_COLLAB_SOUND_META_KEY
+      ] ?? null,
   }));
+
+  const soundOverride = useWorkspaceSoundOverride(
+    host?.id ?? null,
+    workspaceId,
+    workspaceSnap?.rawSound ? { [TEAM_COLLAB_SOUND_META_KEY]: workspaceSnap.rawSound } : undefined,
+  );
+  const [savingSound, setSavingSound] = useState(false);
+
+  const handleUpdateWorkspaceSound = useCallback(
+    async (nextOverride: WorkspaceSoundOverride | null) => {
+      if (!host?.id || savingSound) {
+        return;
+      }
+      setSavingSound(true);
+      try {
+        await saveCrossHostWorkspaceSoundOverride(host.id, workspaceId, nextOverride);
+        toast.show(t("popover.soundToastSaved"), { variant: "success" });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        toast.error(t("popover.soundToastFailed", { error: msg }));
+      } finally {
+        setSavingSound(false);
+      }
+    },
+    [host?.id, savingSound, t, toast, workspaceId],
+  );
 
   const [members, setMembers] = useState<RosterMemberStatus[]>([]);
   const [discoveredAccounts, setDiscoveredAccounts] = useState<DiscoveredHostAccount[]>([]);
@@ -632,6 +673,18 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
     worktreeTagLabel = branch
       ? `${t("popover.worktreeIsolated")} · ${branch}`
       : t("popover.worktreeIsolated");
+  }
+
+  let soundStatusLabel = t("popover.soundStatusDefault");
+  let soundStatusColor = theme.colors.foregroundMuted;
+  if (soundOverride?.muted) {
+    soundStatusLabel = t("popover.soundStatusMuted");
+    soundStatusColor = theme.colors.statusWarning;
+  } else if (soundOverride?.packId) {
+    soundStatusLabel = t("popover.soundStatusPack", {
+      pack: t(`sound.pack.${soundOverride.packId}.label`),
+    });
+    soundStatusColor = theme.colors.accent;
   }
 
   return (
@@ -1034,6 +1087,136 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
         {enabledMembers.length > 0 ? discoveredHostSection : null}
       </View>
 
+      {/* Compact Workspace Sound Override */}
+      <View
+        style={[
+          styles.statusCard,
+          styles.soundCard,
+          {
+            backgroundColor: theme.colors.surface1,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        <View style={styles.soundHeaderRow}>
+          <View style={styles.soundHeaderLeft}>
+            <Icon
+              name={soundOverride?.muted ? "VolumeX" : "Volume2"}
+              size={14}
+              color={
+                soundOverride?.muted ? theme.colors.statusWarning : theme.colors.foregroundMuted
+              }
+            />
+            <Text style={[styles.soundHeadingText, { color: theme.colors.foreground }]}>
+              {t("popover.soundHeading")}
+            </Text>
+          </View>
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.soundStatusText,
+              {
+                color: soundStatusColor,
+              },
+            ]}
+          >
+            {soundStatusLabel}
+          </Text>
+        </View>
+
+        <View style={styles.inlineActionRow}>
+          <ActionButton
+            label={
+              soundOverride?.muted ? t("popover.soundUnmuteAction") : t("popover.soundMuteAction")
+            }
+            icon={soundOverride?.muted ? "VolumeX" : "Volume2"}
+            variant={soundOverride?.muted ? "primary" : "outline"}
+            compactSize
+            disabled={savingSound || !host?.id}
+            theme={theme}
+            compactLayout={layout.compact}
+            onPress={() => {
+              if (soundOverride?.muted) {
+                const { muted: _ignored, ...rest } = soundOverride;
+                void handleUpdateWorkspaceSound(serializeWorkspaceSoundOverrideMetadata(rest));
+              } else {
+                void handleUpdateWorkspaceSound({ ...soundOverride, muted: true });
+              }
+            }}
+          />
+          {soundOverride !== null ? (
+            <ActionButton
+              label={t("popover.soundResetAction")}
+              variant="ghost"
+              compactSize
+              disabled={savingSound || !host?.id}
+              theme={theme}
+              compactLayout={layout.compact}
+              onPress={() => void handleUpdateWorkspaceSound(null)}
+            />
+          ) : null}
+        </View>
+
+        <View style={styles.soundPackGrid}>
+          {SOUND_PACK_IDS.map((packId: SoundPackId) => {
+            const packLabel = t(`sound.pack.${packId}.label`);
+            const selected = !soundOverride?.muted && soundOverride?.packId === packId;
+            return (
+              <View
+                key={packId}
+                style={[
+                  styles.soundPackChipShell,
+                  {
+                    backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0,
+                    borderColor: selected ? theme.colors.accent : theme.colors.border,
+                  },
+                ]}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ selected }}
+                  disabled={savingSound || !host?.id}
+                  onPress={() => {
+                    if (selected) {
+                      const { packId: _ignored, ...rest } = soundOverride ?? {};
+                      void handleUpdateWorkspaceSound(
+                        serializeWorkspaceSoundOverrideMetadata(rest),
+                      );
+                    } else {
+                      const { muted: _ignored, ...rest } = soundOverride ?? {};
+                      void handleUpdateWorkspaceSound({ ...rest, packId });
+                    }
+                  }}
+                  style={({ pressed }) => [styles.soundPackSelectBtn, pressed && { opacity: 0.78 }]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.soundPackLabel,
+                      { color: selected ? theme.colors.foreground : theme.colors.foregroundMuted },
+                    ]}
+                  >
+                    {packLabel}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("popover.soundPreviewLabel", { pack: packLabel })}
+                  onPress={() => void previewSoundPack(packId)}
+                  style={({ pressed }) => [
+                    styles.soundPackPlayBtn,
+                    { borderLeftColor: theme.colors.border },
+                    pressed && { opacity: 0.78 },
+                  ]}
+                >
+                  <Icon name="Play" size={11} color={theme.colors.foregroundMuted} />
+                </Pressable>
+              </View>
+            );
+          })}
+        </View>
+      </View>
+
       {/* Footer Navigation */}
       <View style={styles.footerRow}>
         <ActionButton
@@ -1199,5 +1382,54 @@ const styles = StyleSheet.create({
   },
   footerBtn: {
     flex: 1,
+  },
+  soundCard: {
+    gap: 8,
+  },
+  soundHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  soundHeaderLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  soundHeadingText: {
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  soundStatusText: {
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  soundPackGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  soundPackChipShell: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderRadius: 8,
+    borderWidth: 1,
+    overflow: "hidden",
+  },
+  soundPackSelectBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+  },
+  soundPackLabel: {
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  soundPackPlayBtn: {
+    paddingHorizontal: 6,
+    paddingVertical: 6,
+    borderLeftWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
   },
 });

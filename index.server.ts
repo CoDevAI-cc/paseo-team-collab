@@ -15,6 +15,7 @@ import { discoverHostSshKeys, type HostDiscoveryOptions } from "./server/host-di
 import { LabelColorsReader } from "./server/label-colors.js";
 import { SavedViewsStore } from "./server/saved-views-store.js";
 import { SecretStore } from "./server/secret-store.js";
+import { SoundAlertHub } from "./server/sound-alert-hub.js";
 import { TriageMonitor } from "./server/triage-monitor.js";
 import { UsageLedger } from "./server/usage-ledger.js";
 import {
@@ -23,6 +24,7 @@ import {
   normalizeTeamSlug,
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
+  parseWorkspaceSoundOverrideMetadata,
   teamCollabAuditExportRpc,
   teamCollabAuditQueryRpc,
   teamCollabAuditRecordPermissionRpc,
@@ -52,6 +54,7 @@ import {
   teamCollabSettings,
   teamCollabSidebarSavedViewsSetRpc,
   teamCollabSidebarSnapshotRpc,
+  teamCollabSoundEventsSubscription,
   teamCollabSyncHostAccountsRpc,
   teamCollabTriageMarkReadRpc,
   teamCollabTriageSnapshotRpc,
@@ -62,7 +65,9 @@ import {
   type TeamCollabSettings,
   type TeamCollabSidebarSnapshotOutput,
   type WorkspaceOwnerMetadata,
+  type WorkspaceSoundOverride,
 } from "./shared/contracts.js";
+import { extractAgentHarnessSnapshot } from "./shared/flow-board-model.js";
 import {
   buildTriagePermissionSummary,
   isPersistentPermissionAction,
@@ -171,6 +176,7 @@ export default function contribute(
 ) {
   const settingsHandle = server.registerSettings(teamCollabSettings);
   let cachedSettings: TeamCollabSettings = { ...DEFAULT_TEAM_COLLAB_SETTINGS };
+  let cachedSoundSettingsRevision: string | null = null;
   let hasLiveSubscriptionState = false;
   let hasBaselineSettings = false;
   let cachedHostId: string | null = null;
@@ -271,6 +277,7 @@ export default function contribute(
       };
       hasLiveSubscriptionState = true;
       cachedSettings = nextSettings;
+      cachedSoundSettingsRevision = state.revision;
       if (hasBaselineSettings) {
         recordPolicyDiffAudit(prevSettings, nextSettings);
       } else {
@@ -285,6 +292,7 @@ export default function contribute(
     .then((state) => {
       if (!hasLiveSubscriptionState && state.status === "ready") {
         cachedSettings = { ...DEFAULT_TEAM_COLLAB_SETTINGS, ...state.values };
+        cachedSoundSettingsRevision = state.revision;
         hasBaselineSettings = true;
       }
     })
@@ -294,13 +302,57 @@ export default function contribute(
   const cacheWarmth = new CacheWarmthInspector({
     claudeProjectsDirs: options?.claudeProjectsDirs,
   });
-  const triageMonitor = new TriageMonitor({
-    usageLedger,
-    cacheWarmth,
-    getPolicies,
-    getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
-    notifications: server.notifications,
-  });
+  const soundAlertHub = new SoundAlertHub();
+  const turnStartedAtMsByKey = new Map<string, number>();
+  const blockedPermissionRequestIds = new Set<string>();
+  const workspaceSoundMetaCache = new Map<
+    string,
+    {
+      workspaceName: string | null;
+      projectName: string | null;
+      branch: string | null;
+      workspaceLabels: string[];
+      owner: WorkspaceOwnerMetadata | null;
+      workspaceOverride: WorkspaceSoundOverride | null;
+    }
+  >();
+
+  const rememberWorkspaceSoundMeta = (ws: {
+    id: string;
+    name?: string | null;
+    title?: string | null;
+    projectDisplayName?: string | null;
+    projectRootPath?: string | null;
+    branch?: string | null;
+    labels?: readonly string[] | null;
+    metadata?: unknown;
+  }) => {
+    if (!ws?.id) return;
+    if (workspaceSoundMetaCache.size >= 500 && !workspaceSoundMetaCache.has(ws.id)) {
+      const oldest = workspaceSoundMetaCache.keys().next().value;
+      if (oldest !== undefined) {
+        workspaceSoundMetaCache.delete(oldest);
+      }
+    }
+    const projectName =
+      typeof ws.projectDisplayName === "string" && ws.projectDisplayName.trim()
+        ? ws.projectDisplayName.trim()
+        : typeof ws.projectRootPath === "string" && ws.projectRootPath.trim()
+          ? path.basename(ws.projectRootPath.trim())
+          : null;
+    const workspaceLabels = Array.isArray(ws.labels)
+      ? ws.labels.filter((l): l is string => typeof l === "string" && l.trim().length > 0)
+      : [];
+    workspaceSoundMetaCache.set(ws.id, {
+      workspaceName: ws.name?.trim() || ws.title?.trim() || null,
+      projectName,
+      branch: ws.branch ?? null,
+      workspaceLabels,
+      owner: parseWorkspaceOwnerMetadata(ws.metadata),
+      workspaceOverride: parseWorkspaceSoundOverrideMetadata(ws.metadata),
+    });
+  };
+
   const resolveHostIdentity = async (
     paseo:
       | {
@@ -352,6 +404,95 @@ export default function contribute(
     }
     return (await resolveHostIdentity(paseo)).hostId;
   };
+  const ensureHostIdentity = async (
+    paseo: Parameters<typeof resolveHostIdentity>[0],
+  ): Promise<{ hostId: string; hostLabel: string }> => {
+    if (cachedHostId) {
+      return {
+        hostId: cachedHostId,
+        hostLabel: cachedHostLabel ?? cachedHostId,
+      };
+    }
+    const resolved = await resolveHostIdentity(paseo);
+    return {
+      hostId: resolved.hostId,
+      hostLabel: resolved.hostLabel,
+    };
+  };
+
+  const triageMonitor = new TriageMonitor({
+    usageLedger,
+    cacheWarmth,
+    getPolicies,
+    getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
+    notifications: server.notifications,
+    onLiveIssueDetected: ({ agent, liveIssue, paseo }) => {
+      void (async () => {
+        try {
+          const host = await ensureHostIdentity(paseo);
+          const wsId = agent.workspaceId ?? null;
+          let wsMeta = wsId ? workspaceSoundMetaCache.get(wsId) : undefined;
+          if (wsId) {
+            const wsSnap = await fetchWorkspaceSnapshot(wsId, paseo);
+            if (wsSnap) {
+              wsMeta = workspaceSoundMetaCache.get(wsId);
+            }
+          }
+          const owner = wsMeta?.owner ?? parseWorkspaceOwnerMetadata(agent.metadata) ?? null;
+          const harness = extractAgentHarnessSnapshot(agent.metadata);
+          const parentAgentId =
+            agent.parentAgentId?.trim() || agent.labels?.["paseo.parent-agent-id"]?.trim() || null;
+          soundAlertHub.emitLiveIssueAlert({
+            agentId: agent.id,
+            liveIssue,
+            hostId: host.hostId,
+            hostLabel: host.hostLabel,
+            workspaceId: wsId,
+            workspaceName: wsMeta?.workspaceName ?? null,
+            projectName: wsMeta?.projectName ?? null,
+            branch: wsMeta?.branch ?? null,
+            workspaceLabels: wsMeta?.workspaceLabels ?? [],
+            workspaceOverride: wsMeta?.workspaceOverride ?? null,
+            hostSettingsRevision: cachedSoundSettingsRevision,
+            agentTitle: agent.title ?? null,
+            isSubagent: Boolean(parentAgentId),
+            isBackground: Boolean(agent.background),
+            agentHarnessRole: harness?.role ?? null,
+            owner,
+          });
+        } catch {
+          // Ignore live issue sound alert failures
+        }
+      })();
+    },
+    onHandoffNotified: ({
+      workspaceId,
+      workspaceTitle,
+      event,
+      hostId,
+      hostLabel,
+      workspaceMetadata,
+    }) => {
+      const wsMeta = workspaceSoundMetaCache.get(workspaceId);
+      const effectiveHostId = hostId?.trim() || cachedHostId || "local";
+      const effectiveHostLabel = hostLabel?.trim() || cachedHostLabel || effectiveHostId;
+      const workspaceOverride =
+        parseWorkspaceSoundOverrideMetadata(workspaceMetadata) ?? wsMeta?.workspaceOverride ?? null;
+      soundAlertHub.emitHandoffAlert({
+        workspaceId,
+        workspaceName: workspaceTitle?.trim() || wsMeta?.workspaceName || workspaceId,
+        projectName: wsMeta?.projectName ?? null,
+        branch: wsMeta?.branch ?? event.gitBranch ?? null,
+        workspaceLabels: wsMeta?.workspaceLabels ?? [],
+        workspaceOverride,
+        hostSettingsRevision: cachedSoundSettingsRevision,
+        event,
+        owner: parseWorkspaceOwnerMetadata(workspaceMetadata) ?? wsMeta?.owner ?? null,
+        hostId: effectiveHostId,
+        hostLabel: effectiveHostLabel,
+      });
+    },
+  });
   const knownRepoDirs = new Set<string>();
   const trackRepoDir = (cwd: string) => {
     if (cwd) {
@@ -366,6 +507,15 @@ export default function contribute(
     getSettingsMembers: () => cachedSettings.members,
     onKnownRepoDirectory: (cwd) => trackRepoDir(cwd),
     onPermissionBlocked: (info) => {
+      if (info.requestId) {
+        if (blockedPermissionRequestIds.size >= 500) {
+          const oldest = blockedPermissionRequestIds.values().next().value;
+          if (oldest !== undefined) {
+            blockedPermissionRequestIds.delete(oldest);
+          }
+        }
+        blockedPermissionRequestIds.add(info.requestId);
+      }
       try {
         usageLedger.recordPermissionAudit({
           requestId: info.requestId,
@@ -742,6 +892,9 @@ export default function contribute(
   ): Promise<{
     id: string;
     name: string | null;
+    title: string | null;
+    projectName: string | null;
+    labels: string[];
     workspaceDirectory: string | null;
     projectRootPath: string | null;
     branch: string | null;
@@ -756,15 +909,32 @@ export default function contribute(
       if (!raw || typeof raw !== "object") {
         return null;
       }
-      return {
+      const projectRootPath = typeof raw.projectRootPath === "string" ? raw.projectRootPath : null;
+      const projectDisplayName =
+        typeof raw.projectDisplayName === "string" ? raw.projectDisplayName : null;
+      const projectName =
+        projectDisplayName?.trim() ||
+        (projectRootPath?.trim() ? path.basename(projectRootPath.trim()) : null);
+      const labels = Array.isArray(raw.labels)
+        ? raw.labels.filter((l): l is string => typeof l === "string" && l.trim().length > 0)
+        : [];
+      const snap = {
         id: workspaceId,
         name: typeof raw.name === "string" ? raw.name : null,
+        title: typeof raw.title === "string" ? raw.title : null,
+        projectName,
+        labels,
         workspaceDirectory:
           typeof raw.workspaceDirectory === "string" ? raw.workspaceDirectory : null,
-        projectRootPath: typeof raw.projectRootPath === "string" ? raw.projectRootPath : null,
+        projectRootPath,
         branch: typeof raw.branch === "string" ? raw.branch : null,
         metadata: raw.metadata,
       };
+      rememberWorkspaceSoundMeta({
+        ...snap,
+        projectDisplayName: projectName,
+      });
+      return snap;
     } catch {
       return null;
     }
@@ -956,11 +1126,15 @@ export default function contribute(
         // Ignore audit persistence failure
       }
 
+      const handoffHost = await ensureHostIdentity(paseo);
       triageMonitor.notifyHandoffEvent({
         workspaceId: input.workspaceId,
         workspaceTitle: preSnap?.name ?? preSnap?.branch ?? input.workspaceId,
         event,
         openActionRequiredCount: annCounts.openActionRequiredCount,
+        hostId: handoffHost.hostId,
+        hostLabel: handoffHost.hostLabel,
+        workspaceMetadata: synced.wsSnap?.metadata ?? preSnap?.metadata,
       });
       triageMonitor.bumpRevision();
       invalidateSnapshotCache();
@@ -1374,6 +1548,11 @@ export default function contribute(
     filter: DEFAULT_CLIENT_NOTIFICATION_FILTER,
   }));
 
+  // 8. Real-Time Sound Alert Subscription
+  server.handle(teamCollabSoundEventsSubscription, (_input, { push, signal }) => {
+    soundAlertHub.addSubscriber(push, signal);
+  });
+
   const pendingPermissionMetaByRequestId = new Map<
     string,
     {
@@ -1472,7 +1651,88 @@ export default function contribute(
           actionLabelsById,
         });
       }
-      return attributionGuard.handleAgentPermissionBefore(payload, ctx);
+      await attributionGuard.handleAgentPermissionBefore(payload, ctx);
+
+      if (payload.request?.id && payload.agent?.id) {
+        const blockedByGuard = blockedPermissionRequestIds.delete(payload.request.id);
+        try {
+          const agent = payload.agent;
+          let snapLabels: Readonly<Record<string, string>> | null = null;
+          let snapMetadata: Readonly<Record<string, unknown>> | null = agent.metadata;
+          let snapTitle: string | null = agent.title;
+          if (ctx.paseo?.agents?.ref) {
+            try {
+              const handle = ctx.paseo.agents.ref(agent.id);
+              const snap =
+                handle.current?.() ?? (await handle.refresh().catch(() => null))?.agent ?? null;
+              if (snap?.labels && Object.keys(snap.labels).length > 0) {
+                snapLabels = snap.labels;
+              }
+              if (
+                (!snapMetadata || Object.keys(snapMetadata).length === 0) &&
+                snap?.metadata &&
+                Object.keys(snap.metadata).length > 0
+              ) {
+                snapMetadata = snap.metadata;
+              }
+              if (snap?.title) {
+                snapTitle = snap.title;
+              }
+            } catch {
+              // Ignore optional agent snapshot lookup error
+            }
+          }
+          const resolvedOwner = await attributionGuard
+            .resolveAgentEffectiveOwner(
+              {
+                id: agent.id,
+                workspaceId: agent.workspaceId,
+                cwd: agent.cwd,
+                title: snapTitle,
+                metadata: snapMetadata,
+                labels: snapLabels,
+              },
+              ctx.paseo,
+            )
+            .catch(() => null);
+          const effectiveWsId = resolvedOwner?.workspaceId ?? agent.workspaceId ?? null;
+          const [host, wsSnap] = await Promise.all([
+            ensureHostIdentity(ctx.paseo),
+            effectiveWsId
+              ? fetchWorkspaceSnapshot(effectiveWsId, ctx.paseo)
+              : Promise.resolve(null),
+          ]);
+          const harness = extractAgentHarnessSnapshot(snapMetadata);
+          const parentAgentId =
+            agent.parentAgentId?.trim() || snapLabels?.["paseo.parent-agent-id"]?.trim() || null;
+          const wsSoundOverride = wsSnap
+            ? parseWorkspaceSoundOverrideMetadata(wsSnap.metadata)
+            : effectiveWsId
+              ? (workspaceSoundMetaCache.get(effectiveWsId)?.workspaceOverride ?? null)
+              : null;
+          soundAlertHub.emitPermissionAlert({
+            agentId: agent.id,
+            request: payload.request as PermissionRequestLike,
+            blockedByGuard,
+            hostId: host.hostId,
+            hostLabel: host.hostLabel,
+            workspaceId: effectiveWsId,
+            workspaceName: wsSnap?.name ?? wsSnap?.title ?? null,
+            projectName: wsSnap?.projectName ?? null,
+            branch: wsSnap?.branch ?? null,
+            workspaceLabels: wsSnap?.labels ?? [],
+            workspaceOverride: wsSoundOverride,
+            hostSettingsRevision: cachedSoundSettingsRevision,
+            agentTitle: snapTitle,
+            isSubagent: Boolean(parentAgentId),
+            isBackground: Boolean(agent.background),
+            agentHarnessRole: harness?.role ?? null,
+            owner: resolvedOwner?.owner ?? parseWorkspaceOwnerMetadata(snapMetadata),
+          });
+        } catch {
+          // Ignore sound alert emission errors in permission hook
+        }
+      }
     },
   );
   const removeAgentPermissionAfter = server.addHook(
@@ -1566,9 +1826,14 @@ export default function contribute(
       }
     }
 
+    const startedAtMs = Date.now();
+    turnStartedAtMsByKey.set(`${agent.id}:${turnId ?? "__active__"}`, startedAtMs);
+    turnStartedAtMsByKey.set(`${agent.id}:__active__`, startedAtMs);
+
     usageLedger.recordTurnStart({
       agentId: agent.id,
       turnId,
+      startedAtMs,
       baselineUsage,
     });
   });
@@ -1576,6 +1841,15 @@ export default function contribute(
   const removeAgentTurnAfter = server.addHook("agent.turn.after", async (payload, context) => {
     const { agent, turnId, outcome } = payload;
     if (!agent) return;
+    const exactStartKey = `${agent.id}:${turnId ?? "__active__"}`;
+    const activeStartKey = `${agent.id}:__active__`;
+    const recordedStartMs =
+      turnStartedAtMsByKey.get(exactStartKey) ?? turnStartedAtMsByKey.get(activeStartKey);
+    turnStartedAtMsByKey.delete(exactStartKey);
+    turnStartedAtMsByKey.delete(activeStartKey);
+    const turnDurationMs =
+      recordedStartMs !== undefined ? Math.max(0, Date.now() - recordedStartMs) : null;
+
     triageMonitor.markAgentLive(agent.id);
     triageMonitor.clearLiveIssueForAgent(agent.id);
     const userInterrupted = triageMonitor.consumeRecentUserInterrupt(agent.id);
@@ -1687,6 +1961,48 @@ export default function contribute(
       // Ignore budget alert evaluation failure
     }
 
+    // Real-time sound alert emission
+    try {
+      const [host, wsSnap] = await Promise.all([
+        ensureHostIdentity(context.paseo),
+        effectiveWorkspaceId
+          ? fetchWorkspaceSnapshot(effectiveWorkspaceId, context.paseo)
+          : Promise.resolve(null),
+      ]);
+      const harness = extractAgentHarnessSnapshot(snapMetadata);
+      const parentAgentId =
+        agent.parentAgentId?.trim() || snapLabels?.["paseo.parent-agent-id"]?.trim() || null;
+      const wsSoundOverride = wsSnap
+        ? parseWorkspaceSoundOverrideMetadata(wsSnap.metadata)
+        : effectiveWorkspaceId
+          ? (workspaceSoundMetaCache.get(effectiveWorkspaceId)?.workspaceOverride ?? null)
+          : null;
+      soundAlertHub.emitTurnStopAlert({
+        agentId: agent.id,
+        turnId,
+        stopKind: classification.stopKind,
+        prUrl: artifacts.prUrl,
+        nudgeKind: classification.nudgeKind,
+        durationMs: turnDurationMs,
+        hostId: host.hostId,
+        hostLabel: host.hostLabel,
+        workspaceId: effectiveWorkspaceId ?? null,
+        workspaceName: wsSnap?.name ?? wsSnap?.title ?? null,
+        projectName: wsSnap?.projectName ?? null,
+        branch: branch ?? wsSnap?.branch ?? null,
+        workspaceLabels: wsSnap?.labels ?? [],
+        workspaceOverride: wsSoundOverride,
+        hostSettingsRevision: cachedSoundSettingsRevision,
+        agentTitle: snapTitle,
+        isSubagent: Boolean(parentAgentId),
+        isBackground: Boolean(agent.background),
+        agentHarnessRole: harness?.role ?? null,
+        owner,
+      });
+    } catch {
+      // Ignore sound alert emission failure
+    }
+
     triageMonitor.bumpRevision();
     invalidateSnapshotCache();
 
@@ -1694,8 +2010,18 @@ export default function contribute(
     await attributionGuard.handleAgentTurnAfterReloadIfNeeded(agent.id, context.paseo);
   });
 
+  const clearAgentTurnTiming = (agentId: string) => {
+    const prefix = `${agentId}:`;
+    for (const key of Array.from(turnStartedAtMsByKey.keys())) {
+      if (key.startsWith(prefix)) {
+        turnStartedAtMsByKey.delete(key);
+      }
+    }
+  };
+
   const removeAgentCloseAfter = server.addHook("agent.close.after", async ({ agent }) => {
     if (!agent) return;
+    clearAgentTurnTiming(agent.id);
     triageMonitor.markAgentGone(agent.id);
     attributionGuard.forgetAgent(agent.id);
     usageLedger.forgetAgent(agent.id);
@@ -1703,6 +2029,7 @@ export default function contribute(
 
   const removeAgentArchiveAfter = server.addHook("agent.archive.after", async ({ agent }) => {
     if (!agent) return;
+    clearAgentTurnTiming(agent.id);
     triageMonitor.markAgentGone(agent.id);
     attributionGuard.forgetAgent(agent.id);
     usageLedger.forgetAgent(agent.id);
@@ -1723,6 +2050,10 @@ export default function contribute(
     removeAgentTurnAfter();
     removeAgentCloseAfter();
     removeAgentArchiveAfter();
+    soundAlertHub.dispose();
+    turnStartedAtMsByKey.clear();
+    blockedPermissionRequestIds.clear();
+    workspaceSoundMetaCache.clear();
     triageMonitor.dispose();
     cacheWarmth.clearCache();
     usageLedger.close();

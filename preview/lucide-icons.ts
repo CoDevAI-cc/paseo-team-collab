@@ -16,6 +16,10 @@ export const PREVIEW_LUCIDE_ICONS: Record<string, SvgShape[]> = {
     ["path", { d: "M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" }],
     ["path", { d: "M10 12h4" }],
   ],
+  "arrow-down": [
+    ["path", { d: "M12 5v14" }],
+    ["path", { d: "m19 12-7 7-7-7" }],
+  ],
   "arrow-left": [
     ["path", { d: "m12 19-7-7 7-7" }],
     ["path", { d: "M19 12H5" }],
@@ -30,6 +34,10 @@ export const PREVIEW_LUCIDE_ICONS: Record<string, SvgShape[]> = {
     ["path", { d: "m8 21-4-4 4-4" }],
     ["path", { d: "M4 17h16" }],
   ],
+  "arrow-up": [
+    ["path", { d: "m5 12 7-7 7 7" }],
+    ["path", { d: "M12 19V5" }],
+  ],
   "arrow-up-right": [
     ["path", { d: "M7 7h10v10" }],
     ["path", { d: "M7 17 17 7" }],
@@ -39,6 +47,12 @@ export const PREVIEW_LUCIDE_ICONS: Record<string, SvgShape[]> = {
     ["path", { d: "M18 17V9" }],
     ["path", { d: "M13 17V5" }],
     ["path", { d: "M8 17v-3" }],
+  ],
+  "bell-off": [
+    ["path", { d: "M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5" }],
+    ["path", { d: "M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7" }],
+    ["path", { d: "M10.3 21a1.94 1.94 0 0 0 3.4 0" }],
+    ["path", { d: "m2 2 20 20" }],
   ],
   bookmark: [["path", { d: "m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" }]],
   bot: [
@@ -219,6 +233,7 @@ export const PREVIEW_LUCIDE_ICONS: Record<string, SvgShape[]> = {
   "message-square": [
     ["path", { d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" }],
   ],
+  minus: [["path", { d: "M5 12h14" }]],
   palette: [
     ["circle", { cx: "13.5", cy: "6.5", r: ".5" }],
     ["circle", { cx: "17.5", cy: "10.5", r: ".5" }],
@@ -367,6 +382,16 @@ export const PREVIEW_LUCIDE_ICONS: Record<string, SvgShape[]> = {
     ["circle", { cx: "9", cy: "7", r: "4" }],
     ["path", { d: "M22 21v-2a4 4 0 0 0-3-3.87" }],
     ["path", { d: "M16 3.13a4 4 0 0 1 0 7.75" }],
+  ],
+  "volume-2": [
+    ["polygon", { points: "11 5 6 9 2 9 2 15 6 15 11 19 11 5" }],
+    ["path", { d: "M15.54 8.46a5 5 0 0 1 0 7.07" }],
+    ["path", { d: "M19.07 4.93a10 10 0 0 1 0 14.14" }],
+  ],
+  "volume-x": [
+    ["polygon", { points: "11 5 6 9 2 9 2 15 6 15 11 19 11 5" }],
+    ["line", { x1: "22", x2: "16", y1: "9", y2: "15" }],
+    ["line", { x1: "16", x2: "22", y1: "9", y2: "15" }],
   ],
   x: [
     ["path", { d: "M18 6 6 18" }],

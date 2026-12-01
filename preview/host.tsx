@@ -400,7 +400,53 @@ export function useWorkspace<T>(id: string, selector: (ws: PluginWorkspaceSnapsh
   return selector(ws);
 }
 
-const devicePrefsValues: Record<string, unknown> = {};
+const devicePrefsValues: Record<string, unknown> = {
+  "team-collab": {
+    soundAlerts: {
+      shortTaskMaxMs: 30_000,
+      shortTaskMode: "subtle",
+      longTaskMinMs: 120_000,
+      memberConfigs: {
+        alice: { packId: "chime", eventTones: {} },
+        bob: { packId: "marimba", eventTones: {} },
+        charlie: { packId: "warm", eventTones: {} },
+        "system-bot": { packId: "minimal", eventTones: {} },
+      },
+      rules: [
+        {
+          id: "rule-qa-handoff",
+          name: "QA Team Review",
+          enabled: true,
+          projects: [],
+          labels: ["@team:qa"],
+          roles: [],
+          keywords: [],
+          minDurationMs: null,
+          maxDurationMs: null,
+          eventScope: "waiting",
+          action: "pack",
+          packId: "bell",
+          toneId: null,
+        },
+        {
+          id: "rule-long-security",
+          name: "Security Long Run",
+          enabled: true,
+          projects: ["auth-gateway"],
+          labels: ["security"],
+          roles: ["review"],
+          keywords: [],
+          minDurationMs: 120_000,
+          maxDurationMs: null,
+          eventScope: "task.completed",
+          action: "tone",
+          toneId: "bell.task.completed.long",
+          packId: null,
+        },
+      ],
+    },
+  },
+};
 export function useSettings<Schema extends ZodType>(
   definition: SettingsDefinition<Schema>,
 ): SettingsState<Schema> {
