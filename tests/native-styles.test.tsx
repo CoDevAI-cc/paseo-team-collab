@@ -1,0 +1,743 @@
+import React, { act } from "react";
+import {
+  AccessibilityInfo,
+  Platform,
+  Pressable,
+  ScrollView as RNScrollView,
+  StyleSheet,
+  Switch,
+} from "react-native";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import TestRenderer, { type ReactTestInstance } from "react-test-renderer";
+import type { PluginHostNavigationActions, PluginHostProps } from "@getpaseo/plugin/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import enMessages from "../client/locales/en.json";
+import * as previewHost from "../preview/host.js";
+import {
+  buildShowcaseCrossHostProbe,
+  buildShowcaseTriageSnapshot,
+  SHOWCASE_HANDOFF_DETAIL,
+  SHOWCASE_HOSTS,
+  SHOWCASE_MEMBERS,
+  SHOWCASE_ROSTER_MEMBERS,
+} from "../preview/showcase.js";
+
+function lookupLocaleMessage(key: string, params?: Record<string, string | number>): string {
+  const parts = key.split(".");
+  let cursor: unknown = enMessages;
+  for (const part of parts) {
+    if (cursor && typeof cursor === "object" && part in (cursor as Record<string, unknown>)) {
+      cursor = (cursor as Record<string, unknown>)[part];
+    } else {
+      return key;
+    }
+  }
+  let text = typeof cursor === "string" ? cursor : key;
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      text = text.replaceAll(`{{${k}}}`, String(v));
+    }
+  }
+  return text;
+}
+
+const toastMocks = {
+  show: vi.fn(),
+  success: vi.fn(),
+  error: vi.fn(),
+  info: vi.fn(),
+};
+
+type PreviewHostModule = typeof import("../preview/host.js");
+const hostModuleBox = vi.hoisted(() => ({ current: null as PreviewHostModule | null }));
+hostModuleBox.current = previewHost;
+
+const stableT = (key: string, params?: Record<string, string | number>) =>
+  lookupLocaleMessage(key, params);
+const stableTranslation = {
+  t: stableT,
+  locale: "en",
+};
+
+vi.mock("@getpaseo/plugin/client", () => ({
+  defineTranslations: <T,>(config: T) => config,
+  getPaseoClient: (hostId?: string) => hostModuleBox.current?.getPaseoClient(hostId) ?? null,
+  openExternalUrl: async () => {},
+  useAgents: (query?: unknown) =>
+    hostModuleBox.current?.useAgents(query as Parameters<PreviewHostModule["useAgents"]>[0]) ?? [],
+  useHosts: () => hostModuleBox.current?.useHosts() ?? [],
+  useNewWorkspace: () => hostModuleBox.current!.useNewWorkspace(),
+  useProjects: (query?: unknown) =>
+    hostModuleBox.current?.useProjects(query as Parameters<PreviewHostModule["useProjects"]>[0]) ??
+    [],
+  useRpc: (contract: { name: string }) =>
+    hostModuleBox.current?.useRpc(contract) ?? (async () => ({})),
+  useSettings: (definition: Parameters<PreviewHostModule["useSettings"]>[0]) =>
+    hostModuleBox.current!.useSettings(definition),
+  useTranslation: () => stableTranslation,
+  useWorkspace: (id: string, selector: (ws: never) => unknown) =>
+    hostModuleBox.current!.useWorkspace(id, selector as never),
+  useWorkspaces: (query?: unknown) =>
+    hostModuleBox.current?.useWorkspaces(
+      query as Parameters<PreviewHostModule["useWorkspaces"]>[0],
+    ) ?? [],
+}));
+
+vi.mock("@getpaseo/plugin/client/ui", async () => {
+  const ReactMod = await import("react");
+  const RnMod = await import("react-native");
+  return {
+    Icon: ({ name, icon }: { name?: string; icon?: string | { svg?: string } }) =>
+      ReactMod.createElement(RnMod.View, {
+        accessibilityLabel: `icon:${typeof icon === "string" ? icon : (name ?? "svg")}`,
+      }),
+    Modal: ({ visible, children }: { visible?: boolean; children?: React.ReactNode }) =>
+      visible ? ReactMod.createElement(RnMod.View, { testID: "mock-modal" }, children) : null,
+    ScrollView: ({ children, ...rest }: { children?: React.ReactNode }) =>
+      ReactMod.createElement(RnMod.View, rest, children),
+    SidebarRow: ({
+      id,
+      label,
+      onPress,
+      trailing,
+    }: {
+      id?: string;
+      label?: string;
+      onPress(): void;
+      trailing?: React.ReactNode;
+    }) =>
+      ReactMod.createElement(
+        RnMod.View,
+        { testID: id, style: { flexDirection: "row", alignItems: "center" } },
+        ReactMod.createElement(
+          RnMod.Pressable,
+          { onPress },
+          label ? ReactMod.createElement(RnMod.Text, null, label) : null,
+        ),
+        trailing ?? null,
+      ),
+    Select: ({
+      value,
+      options,
+      onValueChange,
+    }: {
+      value: string;
+      options: Array<{ value: string; label: string }>;
+      onValueChange: (val: string) => void;
+    }) =>
+      ReactMod.createElement(
+        RnMod.Pressable,
+        { onPress: () => onValueChange(options[0]?.value ?? value) },
+        ReactMod.createElement(RnMod.Text, null, value),
+      ),
+    SettingsAction: ({
+      label,
+      actionLabel,
+      onPress,
+    }: {
+      label: string;
+      actionLabel?: string;
+      onPress: () => void;
+    }) =>
+      ReactMod.createElement(
+        RnMod.Pressable,
+        { onPress },
+        ReactMod.createElement(RnMod.Text, null, actionLabel ?? label),
+      ),
+    SettingsCard: ({ children }: { children?: React.ReactNode }) =>
+      ReactMod.createElement(RnMod.View, null, children),
+    SettingsRow: ({
+      label,
+      hint,
+      children,
+    }: {
+      label: string;
+      hint?: string;
+      children?: React.ReactNode;
+    }) =>
+      ReactMod.createElement(
+        RnMod.View,
+        null,
+        ReactMod.createElement(RnMod.Text, null, label),
+        hint ? ReactMod.createElement(RnMod.Text, null, hint) : null,
+        children ?? null,
+      ),
+    SettingsSection: ({ title, children }: { title: string; children?: React.ReactNode }) =>
+      ReactMod.createElement(
+        RnMod.View,
+        null,
+        ReactMod.createElement(RnMod.Text, null, title),
+        children,
+      ),
+    SettingsSelect: ({
+      label,
+      value,
+      onValueChange,
+    }: {
+      label: string;
+      value: string;
+      onValueChange: (val: string) => void;
+    }) =>
+      ReactMod.createElement(
+        RnMod.Pressable,
+        { onPress: () => onValueChange(value) },
+        ReactMod.createElement(RnMod.Text, null, `${label}:${value}`),
+      ),
+    SettingsSwitch: ({
+      label,
+      value,
+      onValueChange,
+    }: {
+      label: string;
+      value: boolean;
+      onValueChange: (val: boolean) => void;
+    }) =>
+      ReactMod.createElement(
+        RnMod.View,
+        { style: { flexDirection: "row", alignItems: "center" } },
+        ReactMod.createElement(RnMod.Text, null, label),
+        ReactMod.createElement(Switch, { value, onValueChange }),
+      ),
+    TextInput: (props: Record<string, unknown>) => ReactMod.createElement("MockTextInput", props),
+    WorkspaceRowBadge: ({ label }: { label: string }) =>
+      ReactMod.createElement(
+        RnMod.View,
+        { style: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 999 } },
+        ReactMod.createElement(RnMod.Text, null, label),
+      ),
+    copyText: vi.fn(async () => {}),
+    useToast: () => toastMocks,
+  };
+});
+
+import { AgentCarryoverCard } from "../client/agent-carryover-card.js";
+import { AuditView } from "../client/audit-view.js";
+import { FlowBoardView } from "../client/flow-board-view.js";
+import { HandoffPanel } from "../client/handoff-panel.js";
+import { getTeamCollabHosts, resetTeamCollabHostRegistry } from "../client/host-registry.js";
+import { TurningChevron } from "../client/motion.js";
+import { PrLinksScreen } from "../client/pr-links-screen.js";
+import { TeamCollabSettingsScreen } from "../client/settings-screen.js";
+import { TeamCollabSidebar } from "../client/sidebar-view.js";
+import { TriageView } from "../client/triage-view.js";
+import { StatusSpinner } from "../client/ui-primitives.js";
+import { TeamUsageScreen } from "../client/usage-screen.js";
+import { WorkspaceOwnerBadge } from "../client/workspace-indicators.js";
+import { setLiveWorkspaceOwner } from "../client/workspace-store.js";
+
+const ORIGINAL_PLATFORM_OS = Platform.OS;
+
+const WEB_ONLY_STYLE_KEYS = [
+  "cursor",
+  "outline",
+  "outlineStyle",
+  "outlineWidth",
+  "outlineColor",
+  "userSelect",
+  "boxShadow",
+  "whiteSpace",
+  "wordBreak",
+  "overflowX",
+  "overflowY",
+  "transition",
+] as const;
+
+const DIMENSION_STYLE_KEYS = [
+  "width",
+  "minWidth",
+  "maxWidth",
+  "height",
+  "minHeight",
+  "maxHeight",
+] as const;
+
+const UNSAFE_CSS_VALUE_RE = /max-content|min-content|fit-content|calc\(|\bvh\b|\bvw\b/i;
+
+function setPlatformOs(os: typeof Platform.OS): void {
+  Object.defineProperty(Platform, "OS", {
+    configurable: true,
+    enumerable: true,
+    writable: true,
+    value: os,
+  });
+}
+
+function collectStyleViolations(
+  flat: Record<string, unknown>,
+  context: string,
+  ignoredWebKeys: ReadonlySet<string> = new Set(),
+): string[] {
+  const issues: string[] = [];
+
+  if ("zIndex" in flat && flat.zIndex !== undefined) {
+    if (typeof flat.zIndex !== "number" || !Number.isFinite(flat.zIndex)) {
+      issues.push(`${context}: non-numeric zIndex=${String(flat.zIndex)}`);
+    }
+  }
+
+  if (flat.position === "sticky" || flat.position === "fixed") {
+    issues.push(`${context}: unsupported position=${String(flat.position)}`);
+  }
+
+  for (const dimKey of DIMENSION_STYLE_KEYS) {
+    const val = flat[dimKey];
+    if (typeof val === "string" && UNSAFE_CSS_VALUE_RE.test(val)) {
+      issues.push(`${context}: CSS-only ${dimKey}=${val}`);
+    }
+  }
+
+  for (const webKey of WEB_ONLY_STYLE_KEYS) {
+    if (ignoredWebKeys.has(webKey)) {
+      continue;
+    }
+    if (webKey in flat && flat[webKey] !== undefined) {
+      issues.push(`${context}: web-only style key "${webKey}"=${String(flat[webKey])}`);
+    }
+  }
+
+  return issues;
+}
+
+function parentHasStyleKey(parent: ReactTestInstance | null, key: string): boolean {
+  if (!parent) return false;
+  const raw = (parent.props as { style?: unknown } | undefined)?.style;
+  if (!raw || typeof raw === "function") return false;
+  const flat = StyleSheet.flatten(raw as never) as Record<string, unknown> | undefined;
+  return Boolean(flat && key in flat && flat[key] !== undefined);
+}
+
+function getIgnoredRnwInternalKeys(node: ReactTestInstance): ReadonlySet<string> {
+  // React Native Web's Pressable, Switch, and ScrollView inject CSS keys onto their own
+  // internal wrapper layers even when Platform.OS is mocked to ios/android. Ignore keys
+  // synthesized by those RNW wrappers unless the outer plugin-authored component declared them.
+  const ignored = new Set<string>();
+  const p1 = node.parent;
+  const p2 = p1?.parent ?? null;
+  const p3 = p2?.parent ?? null;
+  if (
+    (p1?.type === Pressable && !parentHasStyleKey(p1, "cursor")) ||
+    (p2?.type === Pressable && !parentHasStyleKey(p2, "cursor"))
+  ) {
+    ignored.add("cursor");
+  }
+  const switchAncestor =
+    p1?.type === Switch ? p1 : p2?.type === Switch ? p2 : p3?.type === Switch ? p3 : null;
+  if (switchAncestor) {
+    if (!parentHasStyleKey(switchAncestor, "cursor")) ignored.add("cursor");
+    if (!parentHasStyleKey(switchAncestor, "userSelect")) ignored.add("userSelect");
+    if (!parentHasStyleKey(switchAncestor, "boxShadow")) ignored.add("boxShadow");
+  }
+  const scrollAncestor =
+    p1?.type === RNScrollView
+      ? p1
+      : p2?.type === RNScrollView
+        ? p2
+        : p3?.type === RNScrollView
+          ? p3
+          : null;
+  if (scrollAncestor) {
+    if (!parentHasStyleKey(scrollAncestor, "overflowX")) ignored.add("overflowX");
+    if (!parentHasStyleKey(scrollAncestor, "overflowY")) ignored.add("overflowY");
+  }
+  return ignored;
+}
+
+function assertNativeSafeTree(root: ReactTestInstance, componentName: string): void {
+  const nodes = root.findAll(() => true);
+  expect(nodes.length, `${componentName} rendered zero elements`).toBeGreaterThan(0);
+
+  const violations: string[] = [];
+
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]!;
+    const props = node.props as { style?: unknown; contentContainerStyle?: unknown } | undefined;
+    const ignoredWebKeys = getIgnoredRnwInternalKeys(node);
+    const typeName =
+      typeof node.type === "string"
+        ? node.type
+        : ((node.type as { displayName?: string; name?: string } | undefined)?.displayName ??
+          (node.type as { name?: string } | undefined)?.name ??
+          "Component");
+    const ctx = `${componentName}#${i}(${typeName})`;
+
+    for (const [stylePropName, rawStyle] of [
+      ["style", props?.style],
+      ["contentContainerStyle", props?.contentContainerStyle],
+    ] as const) {
+      if (rawStyle === undefined || rawStyle === null || rawStyle === false) {
+        continue;
+      }
+      const propCtx = stylePropName === "style" ? ctx : `${ctx}.${stylePropName}`;
+
+      if (typeof rawStyle === "function") {
+        for (const pressed of [false, true]) {
+          try {
+            const evaluated = (rawStyle as (s: { pressed: boolean; hovered: boolean }) => unknown)({
+              pressed,
+              hovered: pressed,
+            });
+            const flat = StyleSheet.flatten(evaluated as never) as
+              | Record<string, unknown>
+              | undefined;
+            if (flat && typeof flat === "object") {
+              violations.push(
+                ...collectStyleViolations(flat, `${propCtx}[pressed=${pressed}]`, ignoredWebKeys),
+              );
+            }
+          } catch {
+            // Ignore callbacks that require host-specific event state
+          }
+        }
+        continue;
+      }
+
+      const flat = StyleSheet.flatten(rawStyle as never) as Record<string, unknown> | undefined;
+      if (flat && typeof flat === "object") {
+        violations.push(...collectStyleViolations(flat, propCtx, ignoredWebKeys));
+      }
+    }
+  }
+
+  expect(violations, `${componentName} native style violations`).toEqual([]);
+}
+
+function makeLayout(platform: "ios" | "android", compact = false): PluginHostProps["layout"] {
+  return {
+    compact,
+    platform,
+    width: compact ? 390 : 1024,
+    height: 844,
+  } as unknown as PluginHostProps["layout"];
+}
+
+const HOST_NAV: PluginHostNavigationActions = {
+  openWorkspace: () => {},
+  openAgent: () => {},
+};
+
+describe("native-safe styles across all client UI surfaces", () => {
+  const roots: TestRenderer.ReactTestRenderer[] = [];
+
+  afterEach(() => {
+    while (roots.length > 0) {
+      const r = roots.pop()!;
+      act(() => {
+        r.unmount();
+      });
+    }
+    resetTeamCollabHostRegistry();
+    setPlatformOs(ORIGINAL_PLATFORM_OS);
+    vi.restoreAllMocks();
+  });
+
+  async function renderAndFlush(
+    element: React.ReactElement,
+  ): Promise<TestRenderer.ReactTestRenderer> {
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(element);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    roots.push(renderer);
+    return renderer;
+  }
+
+  it.each(["ios", "android"] as const)(
+    "renders all client components on %s without native-unsafe style properties",
+    async (platform) => {
+      setPlatformOs(platform);
+      vi.spyOn(AccessibilityInfo, "isReduceMotionEnabled").mockResolvedValue(false);
+      vi.spyOn(AccessibilityInfo, "addEventListener").mockReturnValue({
+        remove: vi.fn(),
+      } as unknown as ReturnType<typeof AccessibilityInfo.addEventListener>);
+
+      resetTeamCollabHostRegistry();
+      previewHost.initShowcaseHostRegistry();
+      setLiveWorkspaceOwner("ws-apple-pay", {
+        id: "alice",
+        name: "Alice Chen",
+        email: "alice@acme.example",
+        kind: "member",
+        assignedAt: new Date().toISOString(),
+      });
+
+      const layout = makeLayout(platform);
+      const compactLayout = makeLayout(platform, true);
+      const host = { id: "mac-studio-01", label: "mac-studio-01" } as PluginHostProps["host"];
+
+      // 1. TeamCollabSidebar + stickyHeaderSlot checks
+      const sidebarTree = await renderAndFlush(
+        <TeamCollabSidebar
+          theme={previewHost.theme}
+          layout={compactLayout}
+          active={{
+            workspace: {
+              kind: "workspace",
+              hostId: "mac-studio-01",
+              id: "ws-apple-pay",
+              key: JSON.stringify(["mac-studio-01", "ws-apple-pay"]),
+            },
+            agent: null,
+          }}
+          navigation={{
+            openWorkspace: () => {},
+            openAgent: () => {},
+            openTerminal: () => {},
+            openProject: () => {},
+          }}
+          dismiss={() => {}}
+        />,
+      );
+      assertNativeSafeTree(sidebarTree.root, `TeamCollabSidebar(${platform})`);
+
+      const scrollNodes = sidebarTree.root.findAll(
+        (node) =>
+          typeof node.type !== "string" &&
+          Array.isArray((node.props as { stickyHeaderIndices?: unknown }).stickyHeaderIndices),
+      );
+      expect(scrollNodes.length).toBeGreaterThan(0);
+      for (const scrollNode of scrollNodes) {
+        const indices = (scrollNode.props as { stickyHeaderIndices: number[] }).stickyHeaderIndices;
+        const childViews = React.Children.toArray(
+          (scrollNode.props as { children?: React.ReactNode }).children,
+        ).filter((c): c is React.ReactElement<{ style?: unknown }> => React.isValidElement(c));
+        for (const stickyIdx of indices) {
+          const slot = childViews[stickyIdx];
+          expect(slot, `Missing stickyHeaderSlot at index ${stickyIdx}`).toBeTruthy();
+          const slotFlat = StyleSheet.flatten(slot!.props.style as never) as Record<
+            string,
+            unknown
+          >;
+          expect(slotFlat.position).not.toBe("sticky");
+          expect(slotFlat.borderRadius ?? 0).toBe(0);
+          expect(slotFlat.borderTopLeftRadius ?? 0).toBe(0);
+          expect(slotFlat.borderTopRightRadius ?? 0).toBe(0);
+          expect(slotFlat.borderBottomLeftRadius ?? 0).toBe(0);
+          expect(slotFlat.borderBottomRightRadius ?? 0).toBe(0);
+        }
+      }
+
+      // 2. FlowBoardView
+      const flowBoardTree = await renderAndFlush(
+        <FlowBoardView
+          actingMemberId="alice"
+          actingMemberTeams={["fe"]}
+          showHostBadge
+          navigation={HOST_NAV}
+          theme={previewHost.theme}
+          layout={layout}
+          rosterMembersOverride={SHOWCASE_MEMBERS}
+        />,
+      );
+      assertNativeSafeTree(flowBoardTree.root, `FlowBoardView(${platform})`);
+
+      // 3. HandoffPanel
+      const handoffTree = await renderAndFlush(
+        <HandoffPanel
+          workspaceId="ws-offline-sync"
+          hostId="linux-runner-eu"
+          theme={previewHost.theme}
+          layout={layout}
+          navigation={HOST_NAV}
+          initialDetail={SHOWCASE_HANDOFF_DETAIL}
+          rosterMembersOverride={SHOWCASE_MEMBERS}
+          actingMemberIdOverride="alice"
+          compatibleHostsOverride={[
+            { hostId: "mac-studio-01", hostLabel: "mac-studio-01", supportsBinaryPayloads: true },
+          ]}
+          initialProbe={buildShowcaseCrossHostProbe("linux-runner-eu")}
+        />,
+      );
+      assertNativeSafeTree(handoffTree.root, `HandoffPanel(${platform})`);
+
+      // 4. TriageView
+      const triageSnap = buildShowcaseTriageSnapshot("mac-studio-01");
+      const triageTree = await renderAndFlush(
+        <TriageView
+          data={{
+            items: triageSnap.items.map((item) => ({
+              ...item,
+              hostId: "mac-studio-01",
+              hostLabel: "mac-studio-01",
+              basicMode: false,
+            })),
+            handoffs: triageSnap.handoffs.map((h) => ({
+              ...h,
+              hostId: "mac-studio-01",
+              hostLabel: "mac-studio-01",
+            })),
+            cacheWarmth: triageSnap.cacheWarmth.map((c) => ({
+              ...c,
+              hostId: "mac-studio-01",
+              hostLabel: "mac-studio-01",
+            })),
+            budgetStatuses: triageSnap.budgetStatuses.map((b) => ({
+              ...b,
+              hostId: "mac-studio-01",
+              hostLabel: "mac-studio-01",
+            })),
+            counts: triageSnap.counts,
+            hostStatuses: [
+              {
+                hostId: "mac-studio-01",
+                hostLabel: "mac-studio-01",
+                mode: "full",
+                monitorActive: true,
+                revision: triageSnap.revision,
+                error: null,
+              },
+            ],
+            degradedHosts: [],
+            snapshotsByHost: new Map([["mac-studio-01", triageSnap]]),
+          }}
+          loading={false}
+          actingMemberId="alice"
+          actingMemberTeams={["fe"]}
+          showHostBadge
+          navigation={HOST_NAV}
+          theme={previewHost.theme}
+          layout={layout}
+          onRefresh={() => {}}
+        />,
+      );
+      assertNativeSafeTree(triageTree.root, `TriageView(${platform})`);
+
+      // 5. TeamUsageScreen
+      const usageTree = await renderAndFlush(
+        <TeamUsageScreen
+          theme={previewHost.theme}
+          layout={layout}
+          host={host}
+          params={{ tab: "ledger" }}
+          navigation={HOST_NAV}
+          onOpenSettings={() => {}}
+        />,
+      );
+      assertNativeSafeTree(usageTree.root, `TeamUsageScreen(${platform})`);
+
+      // 6. AuditView
+      const teamHosts = getTeamCollabHosts();
+      const hostLabels = new Map(SHOWCASE_HOSTS.map((h) => [h.serverId, h.label]));
+      const auditTree = await renderAndFlush(
+        <AuditView
+          teamHosts={teamHosts}
+          hostLabels={hostLabels}
+          selectedHostId={null}
+          currentHostId="mac-studio-01"
+          showHostBadge
+          memberOptions={SHOWCASE_ROSTER_MEMBERS.map((m) => ({
+            value: m.id,
+            label: m.name,
+            isBot: m.id === "system-bot",
+          }))}
+          refreshTick={0}
+          navigation={HOST_NAV}
+          theme={previewHost.theme}
+          layout={layout}
+        />,
+      );
+      assertNativeSafeTree(auditTree.root, `AuditView(${platform})`);
+
+      // 7. TeamCollabSettingsScreen
+      const settingsTree = await renderAndFlush(
+        <TeamCollabSettingsScreen
+          theme={previewHost.theme}
+          layout={layout}
+          host={host}
+          onOpenUsage={() => {}}
+        />,
+      );
+      assertNativeSafeTree(settingsTree.root, `TeamCollabSettingsScreen(${platform})`);
+
+      // 8. PrLinksScreen
+      const prLinksTree = await renderAndFlush(
+        <PrLinksScreen
+          theme={previewHost.theme}
+          layout={layout}
+          host={host}
+          params={{}}
+          navigation={HOST_NAV}
+        />,
+      );
+      assertNativeSafeTree(prLinksTree.root, `PrLinksScreen(${platform})`);
+
+      // 9. AgentCarryoverCard
+      const carryoverTree = await renderAndFlush(
+        <AgentCarryoverCard
+          theme={previewHost.theme}
+          layout={layout}
+          host={host}
+          agentId="ag-new-1"
+          timestamp={new Date()}
+          item={{
+            type: "plugin",
+            kind: "team-collab-agent-carryover",
+            version: 1,
+            data: {
+              kind: "team-collab-agent-carryover",
+              version: 1,
+              sourceHostId: "linux-runner-eu",
+              sourceHostLabel: "linux-runner-eu",
+              sourceWorkspaceId: "ws-offline-sync",
+              sourceAgentId: "ag-1",
+              sourceProvider: "claude",
+              sourceModel: "claude-sonnet-4-5",
+              effectiveProvider: "claude",
+              effectiveModel: "claude-sonnet-4-5",
+              providerFallbackReason: null,
+              agentHarnessRole: "implementer",
+              agentHarnessPhase: "execution",
+              agentHarnessTier: "primary",
+              handoffNote: "Verify native style safety on iOS & Android.",
+              openAnnotationCount: 1,
+              mirrorRelativePath: ".paseo/HANDOFF.md",
+              recentTurns: [
+                {
+                  timestamp: new Date().toISOString(),
+                  promptPreview: "Verify iOS/Android layout styles",
+                  resultSummary: "Completed initial refactor.",
+                  changedFiles: ["client/motion.tsx"],
+                  stopKind: "completed",
+                  toolCallCount: 2,
+                  prUrl: null,
+                },
+              ],
+              timelineTail: [],
+              landedAt: new Date().toISOString(),
+            },
+          }}
+        />,
+      );
+      assertNativeSafeTree(carryoverTree.root, `AgentCarryoverCard(${platform})`);
+
+      // 10. WorkspaceOwnerBadge
+      const ownerBadgeTree = await renderAndFlush(
+        <WorkspaceOwnerBadge
+          theme={previewHost.theme}
+          layout={layout}
+          host={host}
+          workspaceId="ws-apple-pay"
+        />,
+      );
+      assertNativeSafeTree(ownerBadgeTree.root, `WorkspaceOwnerBadge(${platform})`);
+
+      // 11. StatusSpinner
+      const spinnerTree = await renderAndFlush(
+        <StatusSpinner
+          size={12}
+          color={previewHost.theme.colors.accent}
+          accessibilityLabel="Running"
+        />,
+      );
+      assertNativeSafeTree(spinnerTree.root, `StatusSpinner(${platform})`);
+
+      // 12. TurningChevron
+      const chevronTree = await renderAndFlush(
+        <TurningChevron open size={13} color={previewHost.theme.colors.foregroundMuted} />,
+      );
+      assertNativeSafeTree(chevronTree.root, `TurningChevron(${platform})`);
+    },
+  );
+});

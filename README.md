@@ -1,8 +1,47 @@
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-# Team Collab (`@paseo-plugin/team-collab`)
+<p align="center">
+  <img src="assets/logo.svg" width="120" height="120" alt="Team Collab logo">
+</p>
+
+<h1 align="center">Team Collab</h1>
+
+<p align="center">
+  <strong>Multi-developer Git worktree identity isolation, team handoff boards, and federated usage ledgers for <a href="https://paseo.sh">Paseo</a>.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/CoDevAI-cc/paseo-team-collab/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/CoDevAI-cc/paseo-team-collab/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="Paseo 0.17.3 or later" src="https://img.shields.io/badge/Paseo-0.17.3%2B-8b5cf6">
+  <img alt="Node 22.13 or later" src="https://img.shields.io/badge/Node-22.13%2B-339933">
+  <img alt="Desktop, web and mobile" src="https://img.shields.io/badge/runs%20on-desktop%20%C2%B7%20web%20%C2%B7%20mobile-0ea5e9">
+  <img alt="Version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-10b981">
+  <img alt="Apache-2.0 License" src="https://img.shields.io/badge/license-Apache--2.0-blue">
+</p>
 
 Team Collab is a team collaboration plugin for single-host and multi-host shared Paseo daemons. It provides workspace ownership attribution, Git worktree credential isolation, unclaimed commit/push blocking, federated live triage, multi-team workspace handoff and flow board views, cross-host workspace handoff, and a per-member SQLite usage and audit ledger.
+
+## Interface Preview
+
+<p align="center">
+  <img src="assets/screenshots/sidebar.png" width="320" alt="Team Collab sidebar grouped by member and team pool with daily spend and worktree guards">
+  &nbsp;
+  <img src="assets/screenshots/handoff-panel.png" width="540" alt="Workspace handoff panel with multi-hop history and file-anchored annotations">
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/flow-board.png" width="760" alt="Multi-team Flow Board aggregating online hosts by handoff stage and agent role tracks">
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/triage.png" width="760" alt="Federated live triage queue with in-place follow-up and handoff brief">
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/usage-ledger.png" width="380" alt="Federated SQLite usage ledger and daily budget warnings">
+  &nbsp;
+  <img src="assets/screenshots/audit-log.png" width="380" alt="Security and governance audit log">
+</p>
 
 ## Core Capabilities
 
@@ -71,6 +110,8 @@ paseo plugin ls
 
 ## Entry Points and Daily Usage
 
+For step-by-step operational details, policy defaults, and multi-host data storage boundaries, see the [User Guide](./docs/guide.md).
+
 - **Plugin Settings**: `Settings → Plugins → Team Collab` to manage the member roster, functional team slugs (such as `fe`, `be`, `qa`), Git/SSH credentials, retention days, daily budget limits, and policy toggles (`enforceWorktreeOnCreate`, `blockUnclaimedGitCommitPush`, `allowSharedLocalCheckoutCommit`).
 - **Sidebar View**: Select the Team Collab sidebar view (`team-collab-workspaces`) under `Settings → Sidebar → Sidebar view`.
 - **Workspace Slash Commands**:
@@ -89,12 +130,14 @@ paseo plugin ls
 
 | Path                           | Responsibility and Boundary                                                                                                                  |
 | :----------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------- |
-| `paseo-plugin.json`            | Plugin manifest (ID, description, localized metadata, and `requirements.paseo >= 0.17.3`)                                                    |
+| `paseo-plugin.json`            | Plugin manifest (ID, description, localized metadata, `icon`, `media`, and `requirements.paseo >= 0.17.3`)                                   |
+| `assets/`                      | Plugin logo (`logo.svg`, `logo-mono.svg`, `logo.png`) and sanitized preview screenshots (`assets/screenshots/*.png`)                         |
 | `OVERVIEW.md`                  | Feature overview and known limitations (English, paired with `OVERVIEW.zh-CN.md` for marketplace and host detail listings)                   |
 | `index.client.tsx` + `client/` | Paseo App client contributions (sidebar view, handoff panel, flow board, triage and usage screens, slash commands, cross-host orchestration) |
 | `index.server.ts` + `server/`  | Paseo daemon server logic (lifecycle hooks, RPC handlers, Git worktree configurator, SQLite ledger, cross-host export/import coordinator)    |
 | `shared/`                      | Shared Zod RPC contracts, settings schemas, pure sidebar/board models, and secret-redacting turn classifiers                                 |
-| `tests/`                       | Vitest unit and component interaction tests (excluded from the runtime distribution tarball)                                                 |
+| `preview/`                     | Dev-only Vite + React Native Web showcase harness with fictional data (`npm run preview`, excluded from distribution tarball)                |
+| `tests/`                       | Vitest unit, component interaction, host-module boundary, and asset/privacy guard tests (excluded from the runtime distribution tarball)     |
 
 ## Local Data and Security
 
@@ -125,6 +168,7 @@ npm test
 npm run lint
 npm run format:check
 npm run pack:check
+npm run preview          # Fictional showcase UI at http://127.0.0.1:5179
 ```
 
 ### Packaging Verification
@@ -133,7 +177,11 @@ npm run pack:check
 npm pack --ignore-scripts
 ```
 
-The tarball includes only the `package.json` `files` whitelist (`paseo-plugin.json`, `OVERVIEW.md`, `OVERVIEW.*.md`, `README.md`, `README.*.md`, `LICENSE`, `index.client.tsx`, `index.server.ts`, `client/`, `server/`, `shared/`) and excludes `tests/`, `vitest.config.ts`, and other development-only files.
+The tarball includes only the `package.json` `files` whitelist (`paseo-plugin.json`, `OVERVIEW.md`, `OVERVIEW.*.md`, `README.md`, `README.*.md`, `LICENSE`, `assets/`, `index.client.tsx`, `index.server.ts`, `client/`, `server/`, `shared/`) and excludes `preview/`, `tests/`, `vitest.config.ts`, and other development-only files.
+
+### Tag Versioning and Release Rules
+
+This repository follows **SemVer 2.0.0** (`MAJOR.MINOR.PATCH`) with `v`-prefixed release tags (`vX.Y.Z`, e.g., `v0.1.0`) matching `package.json` `version` and README badges. Pushing a `v*` tag triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml) to verify tag/version parity and run full checks before publishing a GitHub Release. See [RELEASING.md](./RELEASING.md) for the complete release, schema compatibility, and screenshot sanitization rules.
 
 ### Publishing to npm or the Paseo Registry
 

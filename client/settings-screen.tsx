@@ -592,10 +592,12 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     void getNotificationFilter({})
       .then((res) => {
         if (cancelled) return;
-        setNotifyFilterSupported(res.supported);
-        setNotifyFilter(res.filter);
-        if (res.filter.ownerIds.length > 0) {
-          setRememberedNotifyOwnerIds(res.filter.ownerIds);
+        setNotifyFilterSupported(Boolean(res?.supported));
+        if (res?.filter) {
+          setNotifyFilter(res.filter);
+          if (res.filter.ownerIds.length > 0) {
+            setRememberedNotifyOwnerIds(res.filter.ownerIds);
+          }
         }
         setNotifyFilterLoading(false);
       })

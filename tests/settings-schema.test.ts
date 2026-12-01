@@ -1,0 +1,263 @@
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+import {
+  DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+  DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
+  DEFAULT_TEAM_COLLAB_SETTINGS,
+  SidebarCustomFieldsSchema,
+  SidebarDevicePreferencesSchema,
+  sidebarDevicePreferencesSettings,
+  teamCollabMemberUpsertRpc,
+  teamCollabSettings,
+  TeamCollabSettingsSchema,
+  TeamMemberProfileSchema,
+} from "../shared/contracts.js";
+
+describe("persisted settings schemas & evolution guards", () => {
+  it("defines host and device settings at v1 and parses {} into defaults", () => {
+    expect(teamCollabSettings.id).toBe("team-collab");
+    expect(teamCollabSettings.scope).toBe("host");
+    expect(teamCollabSettings.version).toBe(1);
+    expect(teamCollabSettings.schema.parse({})).toEqual(DEFAULT_TEAM_COLLAB_SETTINGS);
+
+    expect(sidebarDevicePreferencesSettings.id).toBe("sidebar-device-prefs");
+    expect(sidebarDevicePreferencesSettings.scope).toBe("device");
+    expect(sidebarDevicePreferencesSettings.version).toBe(1);
+
+    const parsedDevice = sidebarDevicePreferencesSettings.schema.parse({});
+    const { defaultMemberId: _omitted, ...expectedDeviceDefaults } =
+      DEFAULT_SIDEBAR_DEVICE_PREFERENCES;
+    expect(parsedDevice).toEqual(expectedDeviceDefaults);
+    expect(parsedDevice.defaultMemberId).toBeUndefined();
+  });
+
+  it("falls back per-field on unknown future enum values while preserving valid sibling fields", () => {
+    const parsed = SidebarDevicePreferencesSchema.parse({
+      defaultMemberId: "alice",
+      groupBy: "future-axis",
+      sortBy: "custom",
+      titleLines: 7,
+      densityMode: "ultra",
+      labelLimit: "99",
+      stickyHeaders: false,
+      pinnedKeys: ["host-a:ws-1"],
+      collapsedGroups: ["owner:alice"],
+      useBracketHistoryShortcuts: true,
+      densityModeUserSet: true,
+    });
+
+    expect(parsed).toEqual({
+      defaultMemberId: "alice",
+      groupBy: "owner",
+      sortBy: "recent",
+      titleLines: 1,
+      densityMode: "standard",
+      labelLimit: "2",
+      stickyHeaders: false,
+      pinnedKeys: ["host-a:ws-1"],
+      collapsedGroups: ["owner:alice"],
+      useBracketHistoryShortcuts: true,
+      densityModeUserSet: true,
+      customFields: DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+    });
+  });
+
+  it("falls back per-field on invalid scalar, array, and nested customFields values while preserving valid siblings", () => {
+    const parsedHost = TeamCollabSettingsSchema.parse({
+      members: [
+        {
+          id: "alice",
+          name: "Alice",
+          email: "alice@acme.example",
+        },
+      ],
+      enforceWorktreeOnCreate: false,
+      blockUnclaimedGitCommitPush: "invalid-bool",
+      allowSharedLocalCheckoutCommit: true,
+      retentionDays: -1,
+      auditRetentionDays: "bad",
+      dailyMemberBudgetUsd: "NaN",
+      dailyWorkspaceBudgetUsd: 42.5,
+    });
+
+    expect(parsedHost).toEqual({
+      members: [
+        {
+          id: "alice",
+          name: "Alice",
+          email: "alice@acme.example",
+          teams: [],
+          enabled: true,
+        },
+      ],
+      enforceWorktreeOnCreate: false,
+      blockUnclaimedGitCommitPush: true,
+      allowSharedLocalCheckoutCommit: true,
+      retentionDays: 90,
+      auditRetentionDays: 180,
+      dailyMemberBudgetUsd: 0,
+      dailyWorkspaceBudgetUsd: 42.5,
+    });
+
+    const parsedHostBadMembers = TeamCollabSettingsSchema.parse({
+      members: "not-an-array",
+      retentionDays: 30,
+    });
+    expect(parsedHostBadMembers.members).toEqual([]);
+    expect(parsedHostBadMembers.retentionDays).toBe(30);
+
+    const parsedHostFutureMemberProvider = TeamCollabSettingsSchema.parse({
+      members: [
+        {
+          id: "bob",
+          name: "Bob",
+          email: "bob@acme.example",
+          gitProvider: "future-forge",
+          enabled: "yes",
+        },
+      ],
+    });
+    expect(parsedHostFutureMemberProvider.members).toEqual([
+      {
+        id: "bob",
+        name: "Bob",
+        email: "bob@acme.example",
+        teams: [],
+        gitProvider: undefined,
+        enabled: true,
+      },
+    ]);
+
+    const parsedDevice = SidebarDevicePreferencesSchema.parse({
+      defaultMemberId: 123,
+      groupBy: "project",
+      stickyHeaders: "yes",
+      pinnedKeys: "not-an-array",
+      collapsedGroups: 42,
+      customFields: {
+        showProjectBranch: "bad",
+        showNote: true,
+      },
+    });
+
+    expect(parsedDevice).toEqual({
+      defaultMemberId: null,
+      groupBy: "project",
+      sortBy: "recent",
+      titleLines: 1,
+      pinnedKeys: [],
+      collapsedGroups: [],
+      stickyHeaders: true,
+      useBracketHistoryShortcuts: false,
+      densityMode: "standard",
+      densityModeUserSet: false,
+      labelLimit: "2",
+      customFields: {
+        ...DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+        showProjectBranch: true,
+        showNote: true,
+      },
+    });
+
+    // Completely non-object customFields falls back cleanly to defaults
+    const parsedNonObjectCustomFields = SidebarDevicePreferencesSchema.parse({
+      sortBy: "name",
+      customFields: "not-an-object",
+    });
+    expect(parsedNonObjectCustomFields.sortBy).toBe("name");
+    expect(parsedNonObjectCustomFields.customFields).toEqual(DEFAULT_SIDEBAR_CUSTOM_FIELDS);
+
+    // Direct SidebarCustomFieldsSchema also falls back per field
+    expect(SidebarCustomFieldsSchema.parse({ showProjectBranch: "bad", showNote: true })).toEqual({
+      ...DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+      showProjectBranch: true,
+      showNote: true,
+    });
+  });
+
+  it("parses partial v1 documents missing newer optional/defaulted fields", () => {
+    const partialHost = TeamCollabSettingsSchema.parse({
+      enforceWorktreeOnCreate: false,
+      retentionDays: 14,
+    });
+    expect(partialHost).toEqual({
+      ...DEFAULT_TEAM_COLLAB_SETTINGS,
+      enforceWorktreeOnCreate: false,
+      retentionDays: 14,
+    });
+
+    const partialDevice = SidebarDevicePreferencesSchema.parse({
+      groupBy: "host",
+      pinnedKeys: ["m4:ws_1"],
+    });
+    expect(partialDevice).toMatchObject({
+      groupBy: "host",
+      sortBy: "recent",
+      titleLines: 1,
+      pinnedKeys: ["m4:ws_1"],
+      collapsedGroups: [],
+      stickyHeaders: true,
+      useBracketHistoryShortcuts: false,
+      densityMode: "standard",
+      densityModeUserSet: false,
+      labelLimit: "2",
+      customFields: DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+    });
+    expect(partialDevice.defaultMemberId).toBeUndefined();
+  });
+
+  it("keeps TeamMemberProfileSchema strict for member validation and RPC input", () => {
+    expect(
+      TeamMemberProfileSchema.safeParse({
+        id: "alice",
+        name: "Alice",
+        email: "not-an-email",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      TeamMemberProfileSchema.safeParse({
+        id: "INVALID ID!",
+        name: "Alice",
+        email: "alice@acme.example",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      teamCollabMemberUpsertRpc.input.safeParse({
+        member: {
+          id: "BadId",
+          name: "Alice",
+          email: "bad",
+        },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("produces valid JSON Schema for both persisted settings schemas", () => {
+    const teamJsonSchema = z.toJSONSchema(teamCollabSettings.schema);
+    expect(teamJsonSchema).toMatchObject({
+      type: "object",
+      properties: expect.objectContaining({
+        members: expect.any(Object),
+        retentionDays: expect.any(Object),
+        auditRetentionDays: expect.any(Object),
+        dailyMemberBudgetUsd: expect.any(Object),
+        dailyWorkspaceBudgetUsd: expect.any(Object),
+      }),
+    });
+
+    const deviceJsonSchema = z.toJSONSchema(sidebarDevicePreferencesSettings.schema);
+    expect(deviceJsonSchema).toMatchObject({
+      type: "object",
+      properties: expect.objectContaining({
+        groupBy: expect.any(Object),
+        sortBy: expect.any(Object),
+        titleLines: expect.any(Object),
+        densityMode: expect.any(Object),
+        labelLimit: expect.any(Object),
+        customFields: expect.any(Object),
+      }),
+    });
+  });
+});

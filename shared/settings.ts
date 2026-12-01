@@ -136,15 +136,27 @@ export const TeamCollabPoliciesSchema = z.object({
 });
 export type TeamCollabPolicies = z.infer<typeof TeamCollabPoliciesSchema>;
 
+const StoredTeamMemberProfileSchema = TeamMemberProfileSchema.extend({
+  teams: z
+    .array(TeamSlugSchema)
+    .catch(() => [])
+    .default(() => []),
+  gitProvider: GitProviderKindSchema.optional().catch(undefined),
+  enabled: z.boolean().catch(true).default(true),
+});
+
 export const TeamCollabSettingsSchema = z.object({
-  members: z.array(TeamMemberProfileSchema).default([]),
-  enforceWorktreeOnCreate: z.boolean().default(true),
-  blockUnclaimedGitCommitPush: z.boolean().default(true),
-  allowSharedLocalCheckoutCommit: z.boolean().default(false),
-  retentionDays: z.number().int().min(7).max(3650).default(90),
-  auditRetentionDays: z.number().int().min(7).max(3650).default(180),
-  dailyMemberBudgetUsd: z.number().min(0).max(100000).default(0),
-  dailyWorkspaceBudgetUsd: z.number().min(0).max(100000).default(0),
+  members: z
+    .array(StoredTeamMemberProfileSchema)
+    .catch(() => [])
+    .default(() => []),
+  enforceWorktreeOnCreate: z.boolean().catch(true).default(true),
+  blockUnclaimedGitCommitPush: z.boolean().catch(true).default(true),
+  allowSharedLocalCheckoutCommit: z.boolean().catch(false).default(false),
+  retentionDays: z.number().int().min(7).max(3650).catch(90).default(90),
+  auditRetentionDays: z.number().int().min(7).max(3650).catch(180).default(180),
+  dailyMemberBudgetUsd: z.number().min(0).max(100000).catch(0).default(0),
+  dailyWorkspaceBudgetUsd: z.number().min(0).max(100000).catch(0).default(0),
 });
 export type TeamCollabSettings = z.infer<typeof TeamCollabSettingsSchema>;
 
@@ -362,18 +374,18 @@ export const SidebarLabelLimitSchema = z.enum(["1", "2", "3", "all"]);
 export type SidebarLabelLimit = z.infer<typeof SidebarLabelLimitSchema>;
 
 export const SidebarCustomFieldsSchema = z.object({
-  showProjectBranch: z.boolean().default(true),
-  showProgressAndElapsed: z.boolean().default(true),
-  showPrConflict: z.boolean().default(true),
-  showLinkedIssues: z.boolean().default(true),
-  showPorts: z.boolean().default(true),
-  showSetupStatus: z.boolean().default(true),
-  showLabels: z.boolean().default(true),
-  showModelAndMode: z.boolean().default(false),
-  showDiffStat: z.boolean().default(false),
-  showBackgroundWork: z.boolean().default(false),
-  showNote: z.boolean().default(false),
-  showResultSummary: z.boolean().default(false),
+  showProjectBranch: z.boolean().catch(true).default(true),
+  showProgressAndElapsed: z.boolean().catch(true).default(true),
+  showPrConflict: z.boolean().catch(true).default(true),
+  showLinkedIssues: z.boolean().catch(true).default(true),
+  showPorts: z.boolean().catch(true).default(true),
+  showSetupStatus: z.boolean().catch(true).default(true),
+  showLabels: z.boolean().catch(true).default(true),
+  showModelAndMode: z.boolean().catch(false).default(false),
+  showDiffStat: z.boolean().catch(false).default(false),
+  showBackgroundWork: z.boolean().catch(false).default(false),
+  showNote: z.boolean().catch(false).default(false),
+  showResultSummary: z.boolean().catch(false).default(false),
 });
 export type SidebarCustomFields = z.infer<typeof SidebarCustomFieldsSchema>;
 
@@ -394,18 +406,26 @@ export const DEFAULT_SIDEBAR_CUSTOM_FIELDS: Readonly<SidebarCustomFields> = Obje
 
 export const SidebarDevicePreferencesSchema = z.object({
   // undefined = pre-upgrade persisted document without defaultMemberId yet; null = explicitly cleared
-  defaultMemberId: z.string().nullable().optional(),
-  groupBy: SidebarGroupBySchema.default("owner"),
-  sortBy: SidebarSortBySchema.default("recent"),
-  titleLines: SidebarTitleLinesSchema.default(1),
-  pinnedKeys: z.array(z.string()).default([]),
-  collapsedGroups: z.array(z.string()).default([]),
-  stickyHeaders: z.boolean().default(true),
-  useBracketHistoryShortcuts: z.boolean().default(false),
-  densityMode: SidebarDensityModeSchema.default("standard"),
-  densityModeUserSet: z.boolean().default(false),
-  customFields: SidebarCustomFieldsSchema.default({ ...DEFAULT_SIDEBAR_CUSTOM_FIELDS }),
-  labelLimit: SidebarLabelLimitSchema.default("2"),
+  defaultMemberId: z.string().nullable().catch(null).optional(),
+  groupBy: SidebarGroupBySchema.catch("owner").default("owner"),
+  sortBy: SidebarSortBySchema.catch("recent").default("recent"),
+  titleLines: SidebarTitleLinesSchema.catch(1).default(1),
+  pinnedKeys: z
+    .array(z.string())
+    .catch(() => [])
+    .default(() => []),
+  collapsedGroups: z
+    .array(z.string())
+    .catch(() => [])
+    .default(() => []),
+  stickyHeaders: z.boolean().catch(true).default(true),
+  useBracketHistoryShortcuts: z.boolean().catch(false).default(false),
+  densityMode: SidebarDensityModeSchema.catch("standard").default("standard"),
+  densityModeUserSet: z.boolean().catch(false).default(false),
+  customFields: SidebarCustomFieldsSchema.catch(() => ({
+    ...DEFAULT_SIDEBAR_CUSTOM_FIELDS,
+  })).default(() => ({ ...DEFAULT_SIDEBAR_CUSTOM_FIELDS })),
+  labelLimit: SidebarLabelLimitSchema.catch("2").default("2"),
 });
 export type SidebarDevicePreferences = z.infer<typeof SidebarDevicePreferencesSchema>;
 

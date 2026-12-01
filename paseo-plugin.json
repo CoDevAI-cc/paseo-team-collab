@@ -10,5 +10,14 @@
   },
   "requirements": {
     "paseo": ">=0.17.3"
-  }
+  },
+  "icon": "assets/logo.png",
+  "media": [
+    "assets/screenshots/sidebar.png",
+    "assets/screenshots/flow-board.png",
+    "assets/screenshots/handoff-panel.png",
+    "assets/screenshots/triage.png",
+    "assets/screenshots/usage-ledger.png",
+    "assets/screenshots/audit-log.png"
+  ]
 }

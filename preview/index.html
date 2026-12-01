@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Team Collab Preview</title>
+    <style>
+      html,
+      body,
+      #root {
+        margin: 0;
+        height: 100%;
+        font-family:
+          -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      }
+      body {
+        background: #14171f;
+        color: #e7e9ef;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      *::-webkit-scrollbar {
+        display: none;
+      }
+      * {
+        scrollbar-width: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div
+      id="err"
+      style="
+        color: #f87171;
+        font-family: monospace;
+        white-space: pre-wrap;
+        padding: 12px;
+        display: none;
+      "
+    ></div>
+    <div id="root"></div>
+    <script>
+      window.addEventListener("error", (e) => {
+        const el = document.getElementById("err");
+        el.style.display = "block";
+        el.textContent += "ERROR: " + (e.error && e.error.stack ? e.error.stack : e.message) + "\n";
+      });
+      window.addEventListener("unhandledrejection", (e) => {
+        const el = document.getElementById("err");
+        el.style.display = "block";
+        el.textContent +=
+          "REJECTION: " + (e.reason && e.reason.stack ? e.reason.stack : e.reason) + "\n";
+      });
+    </script>
+    <script type="module" src="/main.tsx"></script>
+  </body>
+</html>
