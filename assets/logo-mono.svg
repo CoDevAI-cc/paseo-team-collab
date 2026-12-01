@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Team Collab">
+  <title>Team Collab</title>
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="none" stroke="currentColor" stroke-width="6"/>
+  <path d="M34 30 V98" fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round"/>
+  <path d="M34 38 C46 38 50 36 62 36 H80" fill="none" stroke="currentColor" stroke-width="5.5" stroke-linecap="round"/>
+  <path d="M34 64 H80" fill="none" stroke="currentColor" stroke-width="5.5" stroke-linecap="round"/>
+  <path d="M34 90 C46 90 50 92 62 92 H80" fill="none" stroke="currentColor" stroke-width="5.5" stroke-linecap="round"/>
+  <circle cx="34" cy="38" r="6.5" fill="currentColor"/>
+  <circle cx="90" cy="36" r="10" fill="currentColor"/>
+  <circle cx="90" cy="64" r="10" fill="currentColor"/>
+  <circle cx="90" cy="92" r="10" fill="currentColor"/>
+</svg>

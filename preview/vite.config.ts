@@ -1,0 +1,24 @@
+import { fileURLToPath, URL } from "node:url";
+import { defineConfig } from "vite";
+
+export default defineConfig({
+  root: fileURLToPath(new URL(".", import.meta.url)),
+  resolve: {
+    alias: [
+      { find: /^react-native$/, replacement: "react-native-web" },
+      {
+        find: /^@getpaseo\/plugin\/client\/ui$/,
+        replacement: fileURLToPath(new URL("./ui.tsx", import.meta.url)),
+      },
+      {
+        find: /^@getpaseo\/plugin\/client$/,
+        replacement: fileURLToPath(new URL("./host.tsx", import.meta.url)),
+      },
+    ],
+  },
+  server: {
+    host: "127.0.0.1",
+    port: 5179,
+    strictPort: false,
+  },
+});

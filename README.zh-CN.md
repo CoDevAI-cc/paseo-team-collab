@@ -1,8 +1,47 @@
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-# Team Collab (`@paseo-plugin/team-collab`)
+<p align="center">
+  <img src="assets/logo.svg" width="120" height="120" alt="Team Collab logo">
+</p>
+
+<h1 align="center">Team Collab</h1>
+
+<p align="center">
+  <strong>面向 <a href="https://paseo.sh">Paseo</a> 的多人团队 Git Worktree 身份隔离、交接流转看板与联邦用量台账插件。</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/CoDevAI-cc/paseo-team-collab/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/CoDevAI-cc/paseo-team-collab/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="Paseo 0.17.3 or later" src="https://img.shields.io/badge/Paseo-0.17.3%2B-8b5cf6">
+  <img alt="Node 22.13 or later" src="https://img.shields.io/badge/Node-22.13%2B-339933">
+  <img alt="Desktop, web and mobile" src="https://img.shields.io/badge/runs%20on-desktop%20%C2%B7%20web%20%C2%B7%20mobile-0ea5e9">
+  <img alt="Version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-10b981">
+  <img alt="Apache-2.0 License" src="https://img.shields.io/badge/license-Apache--2.0-blue">
+</p>
 
 Team Collab 是面向单机或多节点共享 Paseo 守护进程的团队协作插件，提供工作区身份归属、Git Worktree 凭据隔离、未认领提交拦截、跨节点实时分诊、多团队交接与流转看板、跨主机工作区 Handoff 以及按成员维度的 SQLite 用量与审计台账。
+
+## 界面预览
+
+<p align="center">
+  <img src="assets/screenshots/sidebar.png" width="320" alt="Team Collab 按成员与团队池分组的侧边栏视图，展示日用量与 Worktree 隔离守卫">
+  &nbsp;
+  <img src="assets/screenshots/handoff-panel.png" width="540" alt="工作区交接面板，展示多跳交接历史与文件锚定批注">
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/flow-board.png" width="760" alt="多团队流转看板，按交接阶段与 Agent 角色轨聚合多节点工作区">
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/triage.png" width="760" alt="跨节点实时分诊队列与原地续推、交接简报视图">
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/usage-ledger.png" width="380" alt="跨节点 SQLite 用量台账与日预算阈值告警">
+  &nbsp;
+  <img src="assets/screenshots/audit-log.png" width="380" alt="安全与权限治理审计日志">
+</p>
 
 ## 核心能力
 
@@ -71,6 +110,8 @@ paseo plugin ls
 
 ## 入口与日常使用
 
+各项操作的完整交互说明、策略默认值及宿主机/设备级数据归属请参阅 [用户指南](./docs/guide.zh-CN.md)。
+
 - **插件设置页**：`Settings → Plugins → Team Collab`，维护成员名录、职能团队标识（如 `fe`、`be`、`qa`）、Git/SSH 凭据、保留天数、日预算阈值与防护策略开关（`enforceWorktreeOnCreate`、`blockUnclaimedGitCommitPush`、`allowSharedLocalCheckoutCommit`）。
 - **侧边栏视图**：在 `Settings → Sidebar → Sidebar view` 中启用 Team Collab 侧边栏视图（`team-collab-workspaces`）。
 - **工作区斜杠命令**：
@@ -89,12 +130,14 @@ paseo plugin ls
 
 | 路径                           | 职责与边界                                                                                                       |
 | :----------------------------- | :--------------------------------------------------------------------------------------------------------------- |
-| `paseo-plugin.json`            | 插件清单（ID、描述、多语言元数据与 `requirements.paseo >= 0.17.3`）                                              |
+| `paseo-plugin.json`            | 插件清单（ID、描述、多语言元数据、`icon`、`media` 与 `requirements.paseo >= 0.17.3`）                            |
+| `assets/`                      | 插件图标（`logo.svg`、`logo-mono.svg`、`logo.png`）与脱敏界面截图（`assets/screenshots/*.png`）                  |
 | `OVERVIEW.md`                  | 插件功能概览与已知边界说明（英文，配合 `OVERVIEW.zh-CN.md` 用于插件市场与宿主详情页展示）                        |
 | `index.client.tsx` + `client/` | Paseo App 客户端贡献（侧边栏视图、交接面板、流转看板、分诊与用量页面、斜杠命令、跨节点状态编排）                 |
 | `index.server.ts` + `server/`  | Paseo 守护进程服务端逻辑（生命周期 Hook、RPC 处理器、Git Worktree 凭据配置、SQLite 台账、跨主机导出/导入协调器） |
 | `shared/`                      | 客户端与服务端共享的 Zod RPC 契约、设置 Schema、看板/侧边栏纯函数模型与脱敏分类器                                |
-| `tests/`                       | Vitest 单元测试与组件交互测试（不随运行时分发包打包）                                                            |
+| `preview/`                     | 仅限本地开发使用的脱敏 Vite + React Native Web 预览沙箱（`npm run preview`，不随分发包打包）                     |
+| `tests/`                       | Vitest 单元测试、组件交互测试、宿主模块边界与资产保密合规校验测试（不随运行时分发包打包）                        |
 
 ## 本地数据与安全说明
 
@@ -125,6 +168,7 @@ npm test
 npm run lint
 npm run format:check
 npm run pack:check
+npm run preview          # 启动全虚构脱敏示例预览：http://127.0.0.1:5179
 ```
 
 ### 打包验证
@@ -133,7 +177,11 @@ npm run pack:check
 npm pack --ignore-scripts
 ```
 
-打包输出仅包含 `package.json` 的 `files` 白名单内容（`paseo-plugin.json`、`OVERVIEW.md`、`OVERVIEW.*.md`、`README.md`、`README.*.md`、`LICENSE`、`index.client.tsx`、`index.server.ts`、`client/`、`server/`、`shared/`），不包含 `tests/`、`vitest.config.ts` 等开发期文件。
+打包输出仅包含 `package.json` 的 `files` 白名单内容（`paseo-plugin.json`、`OVERVIEW.md`、`OVERVIEW.*.md`、`README.md`、`README.*.md`、`LICENSE`、`assets/`、`index.client.tsx`、`index.server.ts`、`client/`、`server/`、`shared/`），不包含 `preview/`、`tests/`、`vitest.config.ts` 等开发期文件。
+
+### 版本与 Tag 发布规范
+
+本项目采用 **SemVer 2.0.0**（`MAJOR.MINOR.PATCH`）与小写 `v` 前缀的 Git Tag（`vX.Y.Z`，如 `v0.1.0`），并与 `package.json` 的 `version` 及 README 版本徽章保持严格一致。推送 `v*` 标签将自动触发 [`.github/workflows/release.yml`](./.github/workflows/release.yml) 执行标签一致性校验与全量门禁测试。完整的发版、Schema 演进与截图脱敏规范见 [RELEASING.md](./RELEASING.md)。
 
 ### 后续发布至 npm / Paseo Registry
 

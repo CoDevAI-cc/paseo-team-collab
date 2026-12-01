@@ -1,0 +1,562 @@
+import { useSyncExternalStore } from "react";
+import type { ZodType } from "zod";
+import type {
+  PluginAgentSnapshot,
+  PluginProjectSnapshot,
+  PluginTheme,
+  PluginWorkspaceSnapshot,
+  SettingsDefinition,
+} from "@getpaseo/plugin";
+import type {
+  AgentRef,
+  PluginHostSummary,
+  ProjectRef,
+  SettingsState,
+  WorkspaceRef,
+} from "@getpaseo/plugin/client";
+import enMessages from "../client/locales/en.json";
+import zhCNMessages from "../client/locales/zh-CN.json";
+import { registerTeamCollabHost, type TeamCollabHostEntry } from "../client/host-registry";
+import {
+  CLIENT_NOTIFICATION_FILTER_GET_RPC,
+  CLIENT_NOTIFICATION_FILTER_SET_RPC,
+  DEFAULT_CLIENT_NOTIFICATION_FILTER,
+} from "../shared/contracts";
+import {
+  buildShowcaseAuditOutput,
+  buildShowcaseCrossHostProbe,
+  buildShowcaseSidebarSnapshot,
+  buildShowcaseTriageSnapshot,
+  buildShowcaseUsageOutput,
+  SHOWCASE_AGENTS,
+  SHOWCASE_HANDOFF_DETAIL,
+  SHOWCASE_HOSTS,
+  SHOWCASE_PROJECTS,
+  SHOWCASE_ROSTER_MEMBERS,
+  SHOWCASE_WORKSPACES,
+} from "./showcase";
+
+export const theme: PluginTheme = {
+  id: "paseo-dark-preview",
+  name: "Paseo Dark",
+  mode: "dark",
+  colors: {
+    surface0: "#14171f",
+    surface1: "#1c202b",
+    surface2: "#242936",
+    surface3: "#2e3445",
+    foreground: "#e7e9ef",
+    foregroundMuted: "#9aa4b2",
+    border: "#323846",
+    primary: "#6366f1",
+    primaryForeground: "#ffffff",
+    accent: "#7dd3fc",
+    accentForeground: "#0f172a",
+    statusSuccess: "#34d399",
+    statusWarning: "#fbbf24",
+    statusDanger: "#f87171",
+    statusInfo: "#38bdf8",
+  },
+} as unknown as PluginTheme;
+
+const listeners = new Set<() => void>();
+let version = 0;
+
+function emit() {
+  version += 1;
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+interface ShowcaseProjectItem {
+  readonly id: string;
+  readonly hostId: string;
+  readonly displayName: string;
+  readonly rootPath: string;
+  readonly kind: string;
+  readonly ref: ProjectRef;
+}
+
+function toShowcaseProjects(): ShowcaseProjectItem[] {
+  return SHOWCASE_PROJECTS.map((p) => ({
+    ...p,
+    ref: {
+      kind: "project",
+      hostId: p.hostId,
+      id: p.id,
+      key: JSON.stringify([p.hostId, p.id]),
+    },
+  }));
+}
+
+function toShowcaseWorkspaces(): PluginWorkspaceSnapshot[] {
+  return SHOWCASE_WORKSPACES.map((w) => ({
+    ...w,
+    background: false,
+    archivingAt: null,
+    ref: {
+      kind: "workspace",
+      hostId: w.hostId,
+      id: w.id,
+      key: JSON.stringify([w.hostId, w.id]),
+    },
+    project: {
+      kind: "project",
+      id: w.projectId,
+      hostId: w.hostId,
+      key: JSON.stringify([w.hostId, w.projectId]),
+    },
+  })) as unknown as PluginWorkspaceSnapshot[];
+}
+
+function toShowcaseAgents(): PluginAgentSnapshot[] {
+  return SHOWCASE_AGENTS.map((a) => ({
+    ...a,
+    currentModeId: null,
+    backgroundWork: { count: 0 },
+    ref: {
+      kind: "agent",
+      hostId: a.hostId,
+      id: a.id,
+      key: JSON.stringify([a.hostId, a.id]),
+    },
+    workspace: a.workspaceId
+      ? {
+          kind: "workspace",
+          id: a.workspaceId,
+          hostId: a.hostId,
+          key: JSON.stringify([a.hostId, a.workspaceId]),
+        }
+      : null,
+  })) as unknown as PluginAgentSnapshot[];
+}
+
+interface BrowserWindowLike {
+  readonly localStorage?: {
+    setItem(key: string, value: string): void;
+  };
+  readonly location?: {
+    readonly search?: string;
+  };
+}
+
+function getBrowserWindow(): BrowserWindowLike | undefined {
+  return Reflect.get(globalThis, "window") as BrowserWindowLike | undefined;
+}
+
+let hostsInitialized = false;
+export function initShowcaseHostRegistry(): void {
+  if (hostsInitialized) return;
+  hostsInitialized = true;
+
+  const win = getBrowserWindow();
+  if (win?.localStorage) {
+    win.localStorage.setItem("team-collab.default-member-id", "alice");
+    win.localStorage.setItem(
+      "@paseo:daemon-registry",
+      JSON.stringify({
+        hosts: [
+          {
+            serverId: "mac-studio-01",
+            label: "mac-studio-01",
+            connection: { type: "direct", host: "127.0.0.1", port: 6767 },
+          },
+          {
+            serverId: "linux-runner-eu",
+            label: "linux-runner-eu",
+            connection: { type: "relay", url: "https://runner-eu.acme.example" },
+          },
+        ],
+      }),
+    );
+  }
+
+  for (const h of SHOWCASE_HOSTS) {
+    const hostId = h.serverId;
+    const snapshot = buildShowcaseSidebarSnapshot(hostId);
+    const triage = buildShowcaseTriageSnapshot(hostId);
+    const usage = buildShowcaseUsageOutput(hostId);
+    const audit = buildShowcaseAuditOutput(hostId);
+
+    const entry: TeamCollabHostEntry = {
+      hostId,
+      latestSnapshot: snapshot,
+      assignWorkspace: async (workspaceId, memberId) => ({
+        workspaceId,
+        owner: memberId
+          ? {
+              id: memberId,
+              name: SHOWCASE_ROSTER_MEMBERS.find((m) => m.id === memberId)?.name ?? memberId,
+              email: `${memberId}@acme.example`,
+              kind: memberId === "system-bot" ? "bot" : "member",
+              assignedAt: new Date().toISOString(),
+            }
+          : null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => snapshot,
+      saveSavedViews: async (views) => ({ savedViews: [...views] }),
+      fetchTriageSnapshot: async () => triage,
+      markTriageRead: async (input) => ({
+        readerKey: input.readerKey ?? "member:alice",
+        agentId: input.agentId,
+        action: input.action ?? "read",
+        readAt: new Date().toISOString(),
+        snoozeUntil: null,
+        acknowledgedIssueKey: null,
+        revision: "rev-2",
+      }),
+      fetchUsageLedger: async () => usage,
+      exportUsageLedger: async () => ({
+        format: "csv",
+        filename: "usage.csv",
+        content: "",
+        rowCount: 0,
+      }),
+      fetchAuditEvents: async () => audit,
+      exportAuditEvents: async () => ({
+        format: "csv",
+        filename: "audit.csv",
+        content: "",
+        rowCount: 0,
+      }),
+      fetchHandoffDetail: async () => SHOWCASE_HANDOFF_DETAIL,
+      createHandoff: async (input) => ({
+        workspaceId: input.workspaceId,
+        ok: true,
+        event: SHOWCASE_HANDOFF_DETAIL.events[0],
+        owner: SHOWCASE_HANDOFF_DETAIL.owner,
+        pendingTeam: null,
+        brief: SHOWCASE_HANDOFF_DETAIL.brief,
+        gitConfigured: true,
+        isWorktree: true,
+        mirrorSynced: true,
+        mirrorPath: ".paseo/HANDOFF.md",
+        blockedByRunningAgents: [],
+        conflict: null,
+      }),
+      claimHandoff: async (input) => ({
+        workspaceId: input.workspaceId,
+        claimed: true,
+        event: SHOWCASE_HANDOFF_DETAIL.events[0],
+        owner: SHOWCASE_HANDOFF_DETAIL.owner,
+        pendingTeam: null,
+        brief: SHOWCASE_HANDOFF_DETAIL.brief,
+        gitConfigured: true,
+        isWorktree: true,
+        mirrorSynced: true,
+        mirrorPath: ".paseo/HANDOFF.md",
+        conflict: null,
+      }),
+      probeCrossHost: async () => buildShowcaseCrossHostProbe(hostId),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    };
+
+    registerTeamCollabHost(entry);
+  }
+}
+
+export function defineTranslations<T>(config: T): T {
+  return config;
+}
+
+function getLang(): "en" | "zh-CN" {
+  const search = getBrowserWindow()?.location?.search;
+  if (search) {
+    const lang = new URLSearchParams(search).get("lang");
+    if (lang === "zh-CN") return "zh-CN";
+  }
+  return "en";
+}
+
+function lookupTranslation(
+  dict: Record<string, unknown>,
+  key: string,
+  params?: Record<string, string | number>,
+): string {
+  const parts = key.split(".");
+  let cursor: unknown = dict;
+  for (const part of parts) {
+    if (cursor && typeof cursor === "object" && part in (cursor as Record<string, unknown>)) {
+      cursor = (cursor as Record<string, unknown>)[part];
+    } else {
+      return key;
+    }
+  }
+  let text = typeof cursor === "string" ? cursor : key;
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      text = text.replaceAll(`{{${k}}}`, String(v));
+    }
+  }
+  return text;
+}
+
+const translationByLocale = {
+  en: {
+    t: (key: string, params?: Record<string, string | number>) =>
+      lookupTranslation(enMessages as Record<string, unknown>, key, params),
+    locale: "en" as const,
+  },
+  "zh-CN": {
+    t: (key: string, params?: Record<string, string | number>) =>
+      lookupTranslation(zhCNMessages as Record<string, unknown>, key, params),
+    locale: "zh-CN" as const,
+  },
+};
+
+export function useTranslation(_bundle?: unknown) {
+  return translationByLocale[getLang()];
+}
+
+export function useHosts(): readonly PluginHostSummary[] {
+  useSyncExternalStore(subscribe, () => version);
+  return SHOWCASE_HOSTS;
+}
+
+interface GroupResult<TRef> {
+  readonly key: string;
+  readonly title: string;
+  readonly items: TRef[];
+}
+
+export function useProjects(): readonly ProjectRef[];
+export function useProjects(query: {
+  groupBy: (p: PluginProjectSnapshot) => { key: string; title: string };
+}): readonly GroupResult<ProjectRef>[];
+export function useProjects(query?: {
+  groupBy?: (p: PluginProjectSnapshot) => { key: string; title: string };
+}): readonly ProjectRef[] | readonly GroupResult<ProjectRef>[] {
+  useSyncExternalStore(subscribe, () => version);
+  const mapped = toShowcaseProjects();
+  if (query?.groupBy) {
+    const groupBy = query.groupBy;
+    return mapped.map((p) => ({
+      ...groupBy(p as unknown as PluginProjectSnapshot),
+      items: [p.ref],
+    }));
+  }
+  return mapped.map((p) => p.ref);
+}
+
+export function useWorkspaces(): readonly WorkspaceRef[];
+export function useWorkspaces(query: {
+  where?: (w: PluginWorkspaceSnapshot) => boolean;
+  groupBy: (w: PluginWorkspaceSnapshot) => { key: string; title: string };
+}): readonly GroupResult<WorkspaceRef>[];
+export function useWorkspaces(query?: {
+  where?: (w: PluginWorkspaceSnapshot) => boolean;
+  groupBy?: (w: PluginWorkspaceSnapshot) => { key: string; title: string };
+}): readonly WorkspaceRef[] | readonly GroupResult<WorkspaceRef>[] {
+  useSyncExternalStore(subscribe, () => version);
+  const filtered = toShowcaseWorkspaces().filter((w) => (!query?.where ? true : query.where(w)));
+  if (query?.groupBy) {
+    const groupBy = query.groupBy;
+    return filtered.map((w) => ({
+      ...groupBy(w),
+      items: [w.ref],
+    }));
+  }
+  return filtered.map((w) => w.ref);
+}
+
+export function useAgents(): readonly AgentRef[];
+export function useAgents(query: {
+  where?: (a: PluginAgentSnapshot) => boolean;
+  orderBy?: [string, "asc" | "desc"];
+  groupBy: (a: PluginAgentSnapshot) => { key: string; title: string };
+}): readonly GroupResult<AgentRef>[];
+export function useAgents(query?: {
+  where?: (a: PluginAgentSnapshot) => boolean;
+  orderBy?: [string, "asc" | "desc"];
+  groupBy?: (a: PluginAgentSnapshot) => { key: string; title: string };
+}): readonly AgentRef[] | readonly GroupResult<AgentRef>[] {
+  useSyncExternalStore(subscribe, () => version);
+  const filtered = toShowcaseAgents().filter((a) => (!query?.where ? true : query.where(a)));
+  if (query?.groupBy) {
+    const groupBy = query.groupBy;
+    return filtered.map((a) => ({
+      ...groupBy(a),
+      items: [a.ref],
+    }));
+  }
+  return filtered.map((a) => a.ref);
+}
+
+export function useWorkspace<T>(id: string, selector: (ws: PluginWorkspaceSnapshot) => T): T {
+  useSyncExternalStore(subscribe, () => version);
+  const all = toShowcaseWorkspaces();
+  const ws = all.find((w) => w.id === id) ?? all[0];
+  return selector(ws);
+}
+
+const devicePrefsValues: Record<string, unknown> = {};
+export function useSettings<Schema extends ZodType>(
+  definition: SettingsDefinition<Schema>,
+): SettingsState<Schema> {
+  useSyncExternalStore(subscribe, () => version);
+  const id = definition.id;
+  const parsed = definition.schema.parse(devicePrefsValues[id] ?? {});
+  return {
+    status: "ready",
+    revision: "1",
+    values: parsed,
+    saving: false,
+    saveError: null,
+    save: async (nextValues: unknown) => {
+      devicePrefsValues[id] = nextValues;
+      emit();
+      return true;
+    },
+    reload: async () => {},
+    reset: async () => true,
+  } as SettingsState<Schema>;
+}
+
+const rpcHandlerCache = new Map<string, (input?: unknown) => Promise<unknown>>();
+
+export function useRpc(contract: { name: string }): (input?: unknown) => Promise<unknown> {
+  const existing = rpcHandlerCache.get(contract.name);
+  if (existing) {
+    return existing;
+  }
+  const fn = async (input?: unknown) => {
+    const hostId =
+      input && typeof input === "object" && "hostId" in input && typeof input.hostId === "string"
+        ? input.hostId
+        : "mac-studio-01";
+    switch (contract.name) {
+      case "team_collab.roster.status.request":
+        return {
+          members: SHOWCASE_ROSTER_MEMBERS,
+          policies: buildShowcaseSidebarSnapshot(hostId).policies,
+          discoveredAccounts: [],
+          discoveredSshKeys: [],
+          detectedServerHint: null,
+        };
+      case "team_collab.sidebar.snapshot.request":
+        return buildShowcaseSidebarSnapshot(hostId);
+      case "team_collab.triage.snapshot.request":
+        return buildShowcaseTriageSnapshot(hostId);
+      case "team_collab.usage.query.request":
+        return buildShowcaseUsageOutput(hostId);
+      case "team_collab.audit.query.request":
+        return buildShowcaseAuditOutput(hostId);
+      case "team_collab.handoff.detail.request":
+        return SHOWCASE_HANDOFF_DETAIL;
+      case CLIENT_NOTIFICATION_FILTER_GET_RPC:
+      case CLIENT_NOTIFICATION_FILTER_SET_RPC:
+        return {
+          supported: false,
+          clientId: null,
+          filter: DEFAULT_CLIENT_NOTIFICATION_FILTER,
+        };
+      default:
+        return {};
+    }
+  };
+  rpcHandlerCache.set(contract.name, fn);
+  return fn;
+}
+
+export function getPaseoClient(hostId = "mac-studio-01") {
+  const providerSnap = {
+    entries: [
+      {
+        provider: "claude",
+        label: "Claude",
+        models: [
+          { id: "claude-sonnet-4-5", label: "Sonnet 4.5" },
+          { id: "claude-opus-4-5", label: "Opus 4.5" },
+        ],
+      },
+      {
+        provider: "codex",
+        label: "Codex",
+        models: [{ id: "gpt-5.4", label: "GPT-5.4" }],
+      },
+      {
+        provider: "gemini",
+        label: "Gemini",
+        models: [{ id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" }],
+      },
+    ],
+  };
+
+  return {
+    workspaces: {
+      list: async () => ({
+        entries: toShowcaseWorkspaces().filter((w) => w.hostId === hostId),
+        pageInfo: { hasMore: false, nextCursor: null },
+        subscription: {
+          subscribe: () => () => {},
+          release: async () => {},
+        },
+      }),
+      archive: async (_workspaceId: string) => ({ archivedAt: new Date().toISOString() }),
+      subscribe: (_opts: unknown, cb: (evt: unknown) => void) => {
+        const list = toShowcaseWorkspaces().filter((w) => w.hostId === hostId);
+        queueMicrotask(() => cb({ type: "snapshot", entries: list }));
+        return { close: () => {}, release: async () => {} };
+      },
+      ref: (_id: string) => ({
+        setMetadata: async () => {},
+        setTitle: async () => {},
+        archive: async () => ({ archivedAt: new Date().toISOString() }),
+        rename: async () => {},
+      }),
+    },
+    agents: {
+      list: async () => ({
+        entries: toShowcaseAgents().filter((a) => a.hostId === hostId),
+        pageInfo: { hasMore: false, nextCursor: null },
+        subscription: {
+          subscribe: () => () => {},
+          release: async () => {},
+        },
+      }),
+      subscribe: (_opts: unknown, cb: (evt: unknown) => void) => {
+        const list = toShowcaseAgents().filter((a) => a.hostId === hostId);
+        queueMicrotask(() => cb({ type: "snapshot", entries: list }));
+        return { close: () => {}, release: async () => {} };
+      },
+      ref: (_id: string) => ({
+        refresh: async () => ({}),
+        sendPrompt: async () => {},
+        respondToPermission: async () => {},
+      }),
+    },
+    providers: {
+      list: async () => providerSnap,
+      snapshot: async () => providerSnap,
+      subscribe: () => () => {},
+    },
+  };
+}
+
+export async function openExternalUrl(_url: string): Promise<void> {}
+
+export function useNewWorkspace() {
+  return {
+    host: { id: "mac-studio-01", label: "mac-studio-01" },
+    project: null,
+    isolation: "worktree" as const,
+    baseRef: null,
+    branch: null,
+    metadata: {},
+    setMetadata: async () => {},
+    setIsolation: async () => {},
+    setBaseRef: async () => {},
+    setBranch: async () => {},
+  };
+}

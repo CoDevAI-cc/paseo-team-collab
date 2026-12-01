@@ -29,18 +29,20 @@
     "LICENSE",
     "index.client.tsx",
     "index.server.ts",
+    "assets/",
     "client/",
     "server/",
     "shared/"
   ],
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p preview/tsconfig.json --noEmit",
     "test": "vitest run",
     "lint": "oxlint",
     "format": "oxfmt .",
     "format:check": "oxfmt --check .",
-    "pack:check": "npm pack --dry-run --ignore-scripts"
+    "pack:check": "npm pack --dry-run --ignore-scripts",
+    "preview": "vite --config preview/vite.config.ts --host 127.0.0.1"
   },
   "devDependencies": {
     "@getpaseo/plugin": "^0.18.1",
@@ -55,6 +57,7 @@
     "react-native-web": "~0.21.0",
     "react-test-renderer": "19.2.3",
     "typescript": "^5.9.3",
+    "vite": "^8.4.0",
     "vitest": "^4.1.6",
     "zod": "^4.4.3"
   },

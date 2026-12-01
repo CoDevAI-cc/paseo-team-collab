@@ -1,0 +1,91 @@
+<img src="../assets/logo.svg" width="64" height="64" alt="Team Collab logo">
+
+# Team Collab: User Guide
+
+The operational reference for every Team Collab feature. For installation and architecture boundaries, see the [README](../README.md).
+
+## 1. Setting Up Your Team Roster and Policies
+
+Open **Settings → Plugins → Team Collab** (or run Command Center → `team-collab-open-settings`).
+
+### Member Roster (`team-collab` host settings)
+
+- **Member ID**: Lowercase identifier matching `/^[a-z0-9][a-z0-9._-]{0,63}$/` (used for `@member` claims, worktree isolation, and SQLite ledger attribution).
+- **Name & Email**: Written to worktree-local Git `user.name` and `user.email` when a workspace is claimed by that member.
+- **Functional Teams**: Comma-separated team slugs (e.g., `fe`, `be`, `qa`, `ops`) used for `@team:<slug>` handoff pools and the Flow Board team view.
+- **Git Credentials (`secrets.json`, mode `0600`)**: Optional SSH key path (`core.sshCommand`) and write-only GitHub, Gitea, or GitLab tokens (`GH_TOKEN`, `GITEA_TOKEN`, `GITLAB_TOKEN`, plus per-member `tea` CLI wrapper `PATH` injected during `agent.open.before`). Existing tokens are never returned in plaintext over RPC; only masked previews are shown.
+- **Import Host Accounts**: One click probes `~/.ssh/*`, existing `gh`/`tea` configs, and `~/.gitconfig` on the daemon host to help populate member records.
+
+### Enforcement & Ledger Policies
+
+| Setting                          | Default | Behavior                                                                                                                        |
+| :------------------------------- | :------ | :------------------------------------------------------------------------------------------------------------------------------ |
+| `enforceWorktreeOnCreate`        | `true`  | Converts new workspaces targeting a non-empty local Git main checkout into an isolated `worktree` branch workspace.             |
+| `blockUnclaimedGitCommitPush`    | `true`  | Appends guard instructions to sessions and denies `git commit`, `git push`, `gh pr create`, and `tea pr create` when unclaimed. |
+| `allowSharedLocalCheckoutCommit` | `false` | Keeps direct commits/pushes in non-worktree main checkouts blocked unless explicitly allowed.                                   |
+| `retentionDays`                  | `90`    | Retention window (7–3650 days) for per-turn usage ledger rows.                                                                  |
+| `auditRetentionDays`             | `180`   | Retention window (7–3650 days) for security and permission audit events.                                                        |
+| `dailyMemberBudgetUsd`           | `0`     | Daily per-member spend alert threshold in USD (`0` disables alerts).                                                            |
+| `dailyWorkspaceBudgetUsd`        | `0`     | Daily per-workspace spend alert threshold in USD (`0` disables alerts).                                                         |
+
+## 2. Claiming Workspaces and Worktree Isolation
+
+- **When creating a workspace**: Use the **Workspace Owner** picker on the New Workspace screen. If `enforceWorktreeOnCreate` is enabled and the project is a Git repo with commits, Team Collab enforces `worktree` isolation and configures worktree-local Git identity (`extensions.worktreeConfig`).
+- **In an existing workspace**:
+  - Click the owner badge in the workspace header or the **Unclaimed** composer pill to assign a member or `system-bot`.
+  - Or use the slash command `/iam @alice` (or `/iam clear` / `/iam none` to unassign).
+- **Child Agents & Automation**: Subagents spawned inside an owned workspace inherit `team-collab.owner`. Unattended runs (such as `gitea-workflow`) match issue/PR assignees against the roster and fall back to `system-bot` if unmatched.
+- **Member Change Safety**: Reassigning an active workspace while an agent turn is running defers session reload until `agent.turn.after`, avoiding mid-turn interruption.
+
+## 3. Team Sidebar View (`team-collab-workspaces`)
+
+Enable under **Settings → Sidebar → Sidebar view**.
+
+- **Grouping (`Group`)**: Switch between **Owner**, **Host**, **Project**, **PR**, **Status**, or **None** (flat list).
+- **Sorting (`Sort`)**: Order workspaces by **Recent**, **Name**, or **Newest**.
+- **Filtering & Search**: Filter across five dimensions (owner, team `@team:<slug>`, host, PR/merge status, and activity status), pin favorite workspaces/groups, and save recurring combinations as **Saved Views** (persisted on the host).
+- **Display Density**: Choose **Compact**, **Standard**, or **Custom** field toggles (`showProjectBranch`, `showProgressAndElapsed`, `showPrConflict`, `showLinkedIssues`, `showPorts`, `showSetupStatus`, `showLabels`, `showModelAndMode`, `showDiffStat`, `showBackgroundWork`, `showNote`, `showResultSummary`), plus **1–3 title lines**, **label limit** (`1`, `2`, `3`, `all`), and **Sticky group headers**.
+- **Inline Editing & Batch Archive**: Hover a row for quick icon/color picker, short workspace notes (up to 280 Unicode code points), rename, or batch-select rows for tiered-validation archiving (warning on active agents, dirty Git worktrees, or unmerged changes).
+- **Keyboard Navigation**: Enable `useBracketHistoryShortcuts` under plugin sidebar settings to navigate recently visited workspaces with shortcut keys without conflicting with Paseo's defaults.
+
+## 4. In-Place Handoff, Anchored Annotations, and Flow Board
+
+Open via the workspace panel **Handoff** (`team-collab-handoff`), by opening `.paseo/HANDOFF.md`, or via `/handoff`.
+
+- **Slash Command**:
+  - `/handoff` — Opens the Handoff Panel for the current workspace.
+  - `/handoff @bob Check failing auth tests` — Hands the workspace directly to member `bob`.
+  - `/handoff @team:qa Verify release candidate` — Places the workspace in the `@team:qa` unclaimed team pool.
+- **Running-Agent Guard**: If agents are still running in the workspace, handoff prompts before interrupting (`interruptRunning`), preventing accidental mid-turn ownership flips.
+- **Anchored Annotations & `.paseo/HANDOFF.md` Mirror**: Add general or file/section-anchored review notes (`open` / `resolved`). Every state change writes a secret-redacted summary to `<worktree>/.paseo/HANDOFF.md` (refusing symlinks and excluded via `<gitCommonDir>/info/exclude` so repo `.gitignore` stays untouched).
+- **Flow Board (`team-collab-open-board`)**: Aggregates workspaces across connected hosts into two lenses:
+  - **Stage View**: Active/In Progress, Waiting Review/Handoff (`handed_off`), Changes Requested (`changes_requested`), Merged/Done.
+  - **Team View**: Columns per functional team slug (`@team:<slug>`).
+
+## 5. Cross-Host Workspace Handoff
+
+Transfer an active Git workspace from one Paseo daemon host to another from the Handoff Panel:
+
+1. **Probe & Preflight**: Checks whether the target host supports daemon-direct transfer (`plugins.invoke`) or will use App-client chunked relay (`app_relay`). Verifies target repository identity using normalized Remote URL and Git Root Commit SHA to prevent cross-repo writes.
+2. **Export & Transfer**: Packs branch commits (`git bundle`), dirty diffs (`--binary --full-index`), and non-ignored untracked files (refusing out-of-tree symlinks), plus handoff events, annotations, `.paseo/HANDOFF.md`, and optional agent carryover timeline context. Transfers prefer `PCH1` binary `Uint8Array` frames with Base64 fallback.
+3. **Commit & Split-Brain Lock**: After target import succeeds (with TOCTOU source digest verification), the source workspace is locked with `team-collab.migrated-to` (and optionally auto-archived). Locked source workspaces reject mutations until manually unlocked via **Force Unlock**.
+4. **Scope Limits**: Requires at least one commit (non-unborn `HEAD`). Does not transfer `.gitignore`-ignored files (use `.worktreeinclude` on the target), member Git credentials, or underlying agent CLI private session files.
+
+## 6. Federated Live Triage, Usage Ledger, and Audit Log
+
+Open **Team Hub** via the sidebar footer or Command Center (`team-collab-open-usage`, `team-collab-open-audit`).
+
+- **Live Triage**: Tracks per-`(readerKey, agentId)` read watermarks, acknowledged issue fingerprints, and 1-hour snoozes. Flags `waiting_permission`, `looping` (repeated identical tool calls), `stuck`, `waiting_input`, and `failed` turns, with estimated Prompt Cache warmth countdowns.
+- **In-Place Actions**: Approve or deny eligible permission requests directly from Triage. Persistent grants (`always` / `session` / `workspace`) and cross-member interventions require explicit inline confirmation and are recorded in the Audit Log.
+- **Usage Ledger**: Aggregates per-turn token counts, cache read/write tokens, estimated USD cost, stop classifications, and redacted summaries across online hosts, with CSV/JSON export.
+- **Audit Log**: Records permission decisions, handoffs, cross-host migrations, and attribution guard blocks with CSV/JSON export.
+
+## 7. Where Data Is Stored
+
+| Scope                  | Location                                                       | Contents                                                                      |
+| :--------------------- | :------------------------------------------------------------- | :---------------------------------------------------------------------------- |
+| **Per Host (Daemon)**  | Paseo `host` settings (`team-collab`)                          | Member roster (non-secret fields), policy toggles, retention, daily budgets.  |
+| **Per Host (Secrets)** | `<PASEO_HOME>/plugin-data/team-collab/secrets.json` (`0600`)   | Member SSH key paths and Git/forge tokens (never returned in plaintext).      |
+| **Per Host (SQLite)**  | `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite` (`0600`)   | Usage turns, daily rollups, read receipts, handoffs, annotations, audit logs. |
+| **Per Host (Views)**   | `<PASEO_HOME>/plugin-data/team-collab/saved-views.json`        | Team-shared sidebar Saved Views.                                              |
+| **Per Device (App)**   | Paseo `device` settings (`sidebar-device-prefs`) + local state | Active identity pick, sidebar grouping/sorting/density/pinned preferences.    |

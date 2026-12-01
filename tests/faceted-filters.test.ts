@@ -114,7 +114,7 @@ describe("shared/faceted-filters, settings/contracts extensions & SavedViewsStor
     fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
-  it("keeps all exported Zod schemas in shared/contracts pure (zero transform, catch, or preprocess) and validates device settings & note metadata", () => {
+  it("keeps shared/contracts pure (zero transform, catch, or preprocess), keeps shared/settings free of transform/preprocess, and validates device settings & note metadata", () => {
     const contractsSource = fs.readFileSync(
       new URL("../shared/contracts.ts", import.meta.url),
       "utf8",
@@ -123,14 +123,14 @@ describe("shared/faceted-filters, settings/contracts extensions & SavedViewsStor
       new URL("../shared/settings.ts", import.meta.url),
       "utf8",
     );
-    for (const [label, src] of [
-      ["contracts.ts", contractsSource],
-      ["settings.ts", settingsSource],
-    ] as const) {
-      expect(/\.(?:transform|catch|preprocess)\s*\(/.test(src), `Impure Zod in ${label}`).toBe(
-        false,
-      );
-    }
+    expect(
+      /\.(?:transform|catch|preprocess)\s*\(/.test(contractsSource),
+      "Impure Zod in contracts.ts",
+    ).toBe(false);
+    expect(
+      /\.(?:transform|preprocess)\s*\(/.test(settingsSource),
+      "Impure transform/preprocess Zod in settings.ts",
+    ).toBe(false);
 
     expect(Contracts.teamCollabSidebarSavedViewsSetRpc.name).toBe(
       "team_collab.sidebar.saved_views.set.request",

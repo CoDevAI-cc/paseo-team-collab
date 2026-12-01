@@ -64,6 +64,7 @@ import {
 import { BatchArchiveBar } from "./batch-archive-bar.js";
 import { getTeamCollabHostEntry, openHostHandoffPanel } from "./host-registry.js";
 import { messages } from "./messages.js";
+import { TurningChevron } from "./motion.js";
 import {
   assignCrossHostWorkspace,
   dismissMergedPrPrompt,
@@ -1439,6 +1440,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                 displayTitle={resolveSectionTitle(sec)}
                 expanded={!isCollapsed}
                 canCollapse={!isSearchOrFilterActive}
+                isSearchOrFilterActive={isSearchOrFilterActive}
                 isCompactOrTouch={isCompactOrTouch}
                 isDark={isDark}
                 mono={mono}
@@ -2424,6 +2426,7 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
   displayTitle,
   expanded,
   canCollapse,
+  isSearchOrFilterActive,
   isCompactOrTouch,
   isDark,
   mono,
@@ -2435,6 +2438,7 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
   displayTitle: string;
   expanded: boolean;
   canCollapse: boolean;
+  isSearchOrFilterActive: boolean;
   isCompactOrTouch: boolean;
   isDark: boolean;
   mono: string;
@@ -2542,10 +2546,11 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
           pressed && canCollapse && styles.pressedDim,
         ]}
       >
-        <Icon
-          name={expanded ? "ChevronDown" : "ChevronRight"}
+        <TurningChevron
+          open={expanded}
           size={13}
           color={theme.colors.foregroundMuted}
+          animate={!isSearchOrFilterActive}
         />
         {leadingIcon ? <Icon name={leadingIcon} size={12} color={leadingColor} /> : null}
         <Text
