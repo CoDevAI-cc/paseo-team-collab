@@ -44,6 +44,7 @@ interface FakeAgentState {
   title?: string | null;
   status?: "idle" | "running" | "closed";
   activeTurn?: { id: string } | null;
+  background?: boolean;
   labels?: Record<string, string>;
   metadata: Record<string, unknown>;
   reloadCount?: number;
@@ -144,6 +145,7 @@ function createFakeHookContext(
             title: ag.title ?? null,
             status: ag.status ?? "idle",
             activeTurn: ag.activeTurn ?? null,
+            background: ag.background ?? false,
             labels: ag.labels ?? {},
             metadata: ag.metadata,
           },
@@ -162,6 +164,7 @@ function createFakeHookContext(
             title: ag.title ?? null,
             status: ag.status ?? "idle",
             activeTurn: ag.activeTurn ?? null,
+            background: ag.background ?? false,
             labels: ag.labels ?? {},
             metadata: ag.metadata,
           };
@@ -2007,5 +2010,516 @@ describe("AttributionGuard & command classifier", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(rejectWrites).toEqual(["alice", "bob"]);
+  });
+
+  it("inherits team-collab.owner from parent/caller agent at workspace.create.before and agent.create.before with strict precedence and zero post-open setMetadata/reload", async () => {
+    const guard = new AttributionGuard({
+      secretStore: store,
+      gitConfigurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+    });
+
+    const aliceOwner: WorkspaceOwnerMetadata = {
+      id: "alice",
+      name: "Alice Chen",
+      email: "alice@corp.local",
+      kind: "member",
+      assignedAt: "2026-12-01T00:00:00.000Z",
+    };
+    store.upsertMember({ id: "bob", name: "Bob Li", email: "bob@corp.local", enabled: true }, {});
+    const bobOwner: WorkspaceOwnerMetadata = {
+      id: "bob",
+      name: "Bob Li",
+      email: "bob@corp.local",
+      kind: "member",
+      assignedAt: "2026-12-01T00:00:00.000Z",
+    };
+
+    const childWorktreeDir = path.join(tempRoot, "wt-child-handoff");
+    git(mainRepoDir, ["worktree", "add", "-b", "feat/child-handoff", childWorktreeDir]);
+
+    const localWorkspaces = new Map<string, FakeWorkspaceState>([
+      [
+        "wks_parent",
+        {
+          id: "wks_parent",
+          cwd: worktreeDir,
+          metadata: { [TEAM_COLLAB_OWNER_META_KEY]: aliceOwner },
+        },
+      ],
+      [
+        "wks_bob_target",
+        {
+          id: "wks_bob_target",
+          cwd: childWorktreeDir,
+          metadata: { [TEAM_COLLAB_OWNER_META_KEY]: bobOwner },
+        },
+      ],
+    ]);
+    const localAgents = new Map<string, FakeAgentState>([
+      [
+        "ag_parent",
+        {
+          id: "ag_parent",
+          workspaceId: "wks_parent",
+          cwd: worktreeDir,
+          metadata: { [TEAM_COLLAB_OWNER_META_KEY]: aliceOwner },
+          permissionResponses: [],
+        },
+      ],
+      [
+        "ag_parent_ws_only",
+        {
+          id: "ag_parent_ws_only",
+          workspaceId: "wks_parent",
+          cwd: worktreeDir,
+          metadata: {},
+          permissionResponses: [],
+        },
+      ],
+    ]);
+
+    const setMetadataCalls: string[] = [];
+    const baseCtx = createFakeHookContext(localWorkspaces, localAgents);
+    const wrappedPaseo = {
+      ...baseCtx.paseo,
+      agents: {
+        ...baseCtx.paseo.agents,
+        ref: (idOrObj: string | { id: string }) => {
+          const id = typeof idOrObj === "string" ? idOrObj : idOrObj.id;
+          const orig = baseCtx.paseo.agents.ref(id);
+          return {
+            ...orig,
+            setMetadata: async (patch: Record<string, unknown>) => {
+              setMetadataCalls.push(id);
+              return orig.setMetadata(patch as Parameters<typeof orig.setMetadata>[0]);
+            },
+          };
+        },
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const ctx: PluginHookContext = { signal: baseCtx.signal, paseo: wrappedPaseo };
+
+    // 1. workspace.create.before with callerAgentId + embedded agent inherits parent's owner onto BOTH workspace and embedded agent
+    const wsCreateRes = await guard.handleWorkspaceCreateBefore(
+      {
+        request: {
+          callerAgentId: "ag_parent",
+          source: { kind: "worktree", cwd: mainRepoDir, action: "branch-off" },
+          agent: {
+            config: { provider: "antigravity", cwd: mainRepoDir },
+            labels: { "paseo.parent-agent-id": "ag_parent" },
+          },
+        },
+      },
+      ctx,
+    );
+    expect(wsCreateRes?.metadata?.[TEAM_COLLAB_OWNER_META_KEY]).toMatchObject({
+      id: "alice",
+      kind: "member",
+    });
+    expect(wsCreateRes?.agent?.metadata?.[TEAM_COLLAB_OWNER_META_KEY]).toMatchObject({
+      id: "alice",
+      kind: "member",
+    });
+
+    // 2. workspace.create.before with parent whose owner only lives on parent's workspace
+    const wsFromWsParent = await guard.handleWorkspaceCreateBefore(
+      {
+        request: {
+          source: { kind: "worktree", cwd: mainRepoDir, action: "branch-off" },
+          agent: {
+            config: { provider: "antigravity", cwd: mainRepoDir },
+            labels: {},
+            callerAgentId: "ag_parent_ws_only",
+          },
+        },
+      },
+      ctx,
+    );
+    expect(wsFromWsParent?.metadata?.[TEAM_COLLAB_OWNER_META_KEY]).toMatchObject({
+      id: "alice",
+      kind: "member",
+    });
+
+    // 3. agent.create.before precedence: parent agent (alice) > target workspace (bob)
+    const childOverTarget = await guard.handleAgentCreateBefore(
+      {
+        request: {
+          config: { provider: "antigravity", cwd: childWorktreeDir },
+          workspaceId: "wks_bob_target",
+          labels: { "paseo.parent-agent-id": "ag_parent" },
+          metadata: {},
+        } as PluginHookRequests["agent.create.before"],
+      },
+      ctx,
+    );
+    expect(childOverTarget?.metadata?.[TEAM_COLLAB_OWNER_META_KEY]).toMatchObject({
+      id: "alice",
+      kind: "member",
+    });
+
+    // 4. agent.create.before via callerAgentId in an unclaimed/new worktree + subsequent open emits NO setMetadata or reload
+    const unclaimedWt = path.join(tempRoot, "wt-unclaimed-child");
+    git(mainRepoDir, ["worktree", "add", "-b", "feat/unclaimed-child", unclaimedWt]);
+    const childCreated = await guard.handleAgentCreateBefore(
+      {
+        request: {
+          config: { provider: "antigravity", cwd: unclaimedWt },
+          workspaceId: null,
+          callerAgentId: "ag_parent",
+          metadata: {},
+        } as PluginHookRequests["agent.create.before"],
+      },
+      ctx,
+    );
+    expect(childCreated?.metadata?.[TEAM_COLLAB_OWNER_META_KEY]).toMatchObject({
+      id: "alice",
+      kind: "member",
+    });
+
+    localAgents.set("ag_child_handoff", {
+      id: "ag_child_handoff",
+      workspaceId: null,
+      cwd: unclaimedWt,
+      metadata: childCreated?.metadata ?? {},
+      reloadCount: 0,
+      permissionResponses: [],
+    });
+
+    const openChildRes = await guard.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_child_handoff",
+          workspaceId: null,
+          provider: "antigravity",
+          cwd: unclaimedWt,
+          reason: "create",
+          purpose: "interactive",
+          title: "Child handoff",
+          background: false,
+          labels: { "paseo.parent-agent-id": "ag_parent" },
+          metadata: (childCreated?.metadata ?? {}) as PluginSessionOpenRequest["metadata"],
+          tools: [],
+          env: { PATH: "/usr/bin:/bin" },
+          mcpServers: {},
+        },
+      },
+      ctx,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(openChildRes?.env.TEAM_COLLAB_OWNER_ID).toBe("alice");
+    expect(openChildRes?.appendSystemPrompt ?? []).toHaveLength(0);
+    expect(setMetadataCalls).toHaveLength(0);
+    expect(localAgents.get("ag_child_handoff")?.reloadCount).toBe(0);
+
+    // Permission check on child must also allow git commit without blocking
+    await guard.handleAgentPermissionBefore(
+      {
+        agent: {
+          id: "ag_child_handoff",
+          workspaceId: null,
+          parentAgentId: "ag_parent",
+          provider: "antigravity",
+          cwd: unclaimedWt,
+          title: "Child handoff",
+          background: false,
+          metadata: (childCreated?.metadata ?? {}) as PluginHookAgent["metadata"],
+        },
+        request: {
+          id: "perm_child_commit",
+          provider: "antigravity",
+          name: "Bash",
+          kind: "tool",
+          input: { command: "git commit -m 'child commit'" },
+        },
+      },
+      ctx,
+    );
+    expect(localAgents.get("ag_child_handoff")?.permissionResponses).toHaveLength(0);
+
+    // 5. Explicit owner on request overrides parent agent owner
+    const explicitOverride = await guard.handleAgentCreateBefore(
+      {
+        request: {
+          config: { provider: "antigravity", cwd: unclaimedWt },
+          workspaceId: null,
+          callerAgentId: "ag_parent",
+          metadata: { [TEAM_COLLAB_OWNER_META_KEY]: bobOwner },
+        } as PluginHookRequests["agent.create.before"],
+      },
+      ctx,
+    );
+    expect(explicitOverride).toBeUndefined();
+
+    // 6. workspaceId lookup on agent.create.before when config.cwd is absent/unmatched
+    const viaWorkspaceIdOnly = await guard.handleAgentCreateBefore(
+      {
+        request: {
+          config: { provider: "antigravity", cwd: path.join(tempRoot, "nonexistent-subpath") },
+          workspaceId: "wks_bob_target",
+          metadata: {},
+        },
+      },
+      ctx,
+    );
+    expect(viaWorkspaceIdOnly?.metadata?.[TEAM_COLLAB_OWNER_META_KEY]).toMatchObject({
+      id: "bob",
+      kind: "member",
+    });
+  });
+
+  it("skips metadata writeback for background/history agents and prunes missing/not-found agents without retry or reload", async () => {
+    const guard = new AttributionGuard({
+      secretStore: store,
+      gitConfigurator,
+      getPolicies: () => policies,
+      getSettingsMembers: () => [],
+    });
+
+    const aliceOwner: WorkspaceOwnerMetadata = {
+      id: "alice",
+      name: "Alice Chen",
+      email: "alice@corp.local",
+      kind: "member",
+      assignedAt: "2026-12-01T00:00:00.000Z",
+    };
+
+    const localWorkspaces = new Map<string, FakeWorkspaceState>([
+      [
+        "wks_owned",
+        {
+          id: "wks_owned",
+          cwd: worktreeDir,
+          metadata: { [TEAM_COLLAB_OWNER_META_KEY]: aliceOwner },
+        },
+      ],
+    ]);
+    const localAgents = new Map<string, FakeAgentState>([
+      [
+        "ag_bg_helper",
+        {
+          id: "ag_bg_helper",
+          workspaceId: "wks_owned",
+          cwd: worktreeDir,
+          background: true,
+          metadata: {},
+          reloadCount: 0,
+          permissionResponses: [],
+        },
+      ],
+      [
+        "ag_unclaimed_existing",
+        {
+          id: "ag_unclaimed_existing",
+          workspaceId: "wks_owned",
+          cwd: worktreeDir,
+          status: "idle",
+          metadata: {},
+          reloadCount: 0,
+          permissionResponses: [],
+        },
+      ],
+    ]);
+
+    const setMetadataCalls: string[] = [];
+    const reloadCalls: string[] = [];
+    const notFoundIds = new Set<string>(["ag_ephemeral_missing", "ag_stale_race"]);
+
+    const baseCtx = createFakeHookContext(localWorkspaces, localAgents);
+    const wrappedPaseo = {
+      ...baseCtx.paseo,
+      agents: {
+        ...baseCtx.paseo.agents,
+        list: async () => {
+          const baseList = await baseCtx.paseo.agents.list();
+          return {
+            ...baseList,
+            entries: [
+              ...baseList.entries,
+              {
+                agent: {
+                  id: "ag_internal_helper",
+                  workspaceId: "wks_owned",
+                  cwd: worktreeDir,
+                  status: "idle",
+                  internal: true,
+                  labels: {},
+                  metadata: {},
+                },
+              },
+              {
+                agent: {
+                  id: "ag_stale_race",
+                  workspaceId: "wks_owned",
+                  cwd: worktreeDir,
+                  status: "idle",
+                  labels: {},
+                  metadata: {},
+                },
+              },
+            ],
+          };
+        },
+        ref: (idOrObj: string | { id: string }) => {
+          const id = typeof idOrObj === "string" ? idOrObj : idOrObj.id;
+          const orig = baseCtx.paseo.agents.ref(id);
+          return {
+            ...orig,
+            reload: async () => {
+              reloadCalls.push(id);
+              return orig.reload();
+            },
+            setMetadata: async (patch: Record<string, unknown>) => {
+              setMetadataCalls.push(id);
+              if (notFoundIds.has(id)) {
+                throw new Error(`Agent not found: ${id}`);
+              }
+              return orig.setMetadata(patch as Parameters<typeof orig.setMetadata>[0]);
+            },
+          };
+        },
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const ctx: PluginHookContext = { signal: baseCtx.signal, paseo: wrappedPaseo };
+
+    // 1. Background helper open -> injects owner env, but MUST NOT call setMetadata
+    const bgOpen = await guard.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_bg_helper",
+          workspaceId: "wks_owned",
+          provider: "antigravity",
+          cwd: worktreeDir,
+          reason: "create",
+          purpose: "interactive",
+          title: "BranchName",
+          background: true,
+          labels: {},
+          metadata: {},
+          tools: [],
+          env: { PATH: "/usr/bin:/bin" },
+          mcpServers: {},
+        },
+      },
+      ctx,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(bgOpen?.env.TEAM_COLLAB_OWNER_ID).toBe("alice");
+    expect(setMetadataCalls).toEqual([]);
+
+    // 2. History open -> MUST NOT call setMetadata
+    await guard.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_ephemeral_missing",
+          workspaceId: "wks_owned",
+          provider: "antigravity",
+          cwd: worktreeDir,
+          reason: "resume",
+          purpose: "history",
+          title: "History view",
+          background: false,
+          labels: {},
+          metadata: {},
+          tools: [],
+          env: { PATH: "/usr/bin:/bin" },
+          mcpServers: {},
+        },
+      },
+      ctx,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(setMetadataCalls).toEqual([]);
+
+    // 3. Interactive open on missing agent fails once with Agent not found -> pruned, NEVER retried on subsequent open
+    const interactiveMissingReq: PluginSessionOpenRequest = {
+      agentId: "ag_ephemeral_missing",
+      workspaceId: "wks_owned",
+      provider: "antigravity",
+      cwd: worktreeDir,
+      reason: "create",
+      purpose: "interactive",
+      title: "Ephemeral",
+      background: false,
+      labels: {},
+      metadata: {},
+      tools: [],
+      env: { PATH: "/usr/bin:/bin" },
+      mcpServers: {},
+    };
+    await guard.handleAgentOpenBefore({ request: interactiveMissingReq }, ctx);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(setMetadataCalls).toEqual(["ag_ephemeral_missing"]);
+
+    await guard.handleAgentOpenBefore({ request: interactiveMissingReq }, ctx);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(setMetadataCalls).toEqual(["ag_ephemeral_missing"]);
+
+    // 4. propagateOwnerToWorkspaceAgents skips internal agents, catches Agent not found on ag_stale_race, skips reload on it, and prunes future retries
+    setMetadataCalls.length = 0;
+    reloadCalls.length = 0;
+    await guard.assignWorkspaceOwner({ workspaceId: "wks_owned", memberId: "alice" }, ctx.paseo);
+    expect(setMetadataCalls).not.toContain("ag_internal_helper");
+    expect(setMetadataCalls).toEqual(["ag_unclaimed_existing", "ag_stale_race"]);
+    expect(reloadCalls).toEqual(["ag_unclaimed_existing"]);
+
+    // Subsequent reassignment MUST NOT touch ag_stale_race or ag_internal_helper
+    setMetadataCalls.length = 0;
+    reloadCalls.length = 0;
+    await guard.assignWorkspaceOwner({ workspaceId: "wks_owned", memberId: null }, ctx.paseo);
+    expect(setMetadataCalls).toEqual(["ag_unclaimed_existing"]);
+    expect(reloadCalls).toEqual(["ag_unclaimed_existing"]);
+
+    // Verify goneAgentIds clears when an agent ID is explicitly re-created via agent.create.before
+    notFoundIds.delete("ag_ephemeral_missing");
+    localAgents.set("ag_ephemeral_missing", {
+      id: "ag_ephemeral_missing",
+      workspaceId: "wks_owned",
+      cwd: worktreeDir,
+      status: "idle",
+      metadata: {},
+      reloadCount: 0,
+      permissionResponses: [],
+    });
+    await guard.handleAgentCreateBefore(
+      {
+        request: {
+          agentId: "ag_ephemeral_missing",
+          config: { provider: "antigravity", cwd: worktreeDir },
+          workspaceId: "wks_owned",
+          metadata: {},
+        } as PluginHookRequests["agent.create.before"],
+      },
+      ctx,
+    );
+    setMetadataCalls.length = 0;
+    await guard.handleAgentOpenBefore({ request: interactiveMissingReq }, ctx);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(setMetadataCalls).toEqual(["ag_ephemeral_missing"]);
+
+    // 5. internal: true open request -> MUST NOT call setMetadata
+    setMetadataCalls.length = 0;
+    await guard.handleAgentOpenBefore(
+      {
+        request: {
+          ...interactiveMissingReq,
+          agentId: "ag_internal_open",
+          internal: true,
+        } as PluginSessionOpenRequest,
+      },
+      ctx,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(setMetadataCalls).toEqual([]);
   });
 });

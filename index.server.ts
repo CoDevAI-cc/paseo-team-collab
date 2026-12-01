@@ -1612,9 +1612,10 @@ export default function contribute(
   const removeAgentCreateBefore = server.addHook("agent.create.before", (payload, ctx) =>
     attributionGuard.handleAgentCreateBefore(payload, ctx),
   );
-  const removeAgentCreateAfter = server.addHook("agent.create.after", async ({ agent }) => {
-    if (!agent) return;
-    triageMonitor.markAgentLive(agent.id);
+  const removeAgentCreateAfter = server.addHook("agent.create.after", async (payload, ctx) => {
+    if (!payload.agent) return;
+    triageMonitor.markAgentLive(payload.agent.id);
+    await attributionGuard.handleAgentCreateAfter(payload, ctx);
   });
   const removeAgentOpenBefore = server.addHook("agent.open.before", (payload, ctx) => {
     if (payload.request?.agentId) {
@@ -1756,6 +1757,7 @@ export default function contribute(
                 workspaceId: payload.agent.workspaceId,
                 cwd: payload.agent.cwd,
                 title: payload.agent.title,
+                parentAgentId: payload.agent.parentAgentId,
                 metadata: payload.agent.metadata,
               },
               ctx.paseo,
@@ -1894,6 +1896,7 @@ export default function contribute(
         workspaceId: agent.workspaceId,
         cwd: agent.cwd,
         title: snapTitle,
+        parentAgentId: agent.parentAgentId,
         metadata: snapMetadata,
         labels: snapLabels,
       },
@@ -2031,7 +2034,7 @@ export default function contribute(
     if (!agent) return;
     clearAgentTurnTiming(agent.id);
     triageMonitor.markAgentGone(agent.id);
-    attributionGuard.forgetAgent(agent.id);
+    attributionGuard.markAgentGone(agent.id);
     usageLedger.forgetAgent(agent.id);
   });
 
