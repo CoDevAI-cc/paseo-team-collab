@@ -31,6 +31,7 @@ import {
 } from "../client/remote-workspaces.js";
 import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
 import { makeWorkspaceKey } from "../shared/sidebar-model.js";
+import { classifyBatchArchiveCandidate } from "../shared/batch-archive.js";
 import {
   dismissActiveFloatingDetailCard,
   showFloatingDetailCard,
@@ -38,6 +39,7 @@ import {
 } from "../client/web.js";
 import {
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  TEAM_COLLAB_OWNER_META_KEY,
   type SavedSidebarView,
   type SidebarFacetFilters,
   type TeamCollabPolicies,
@@ -1917,5 +1919,107 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
 
     regMany.dispose();
     resetTeamCollabHostRegistry();
+  });
+
+  it("refreshes merged PR prompt snapshot when live running or git cleanliness state changes after merge", () => {
+    const buildRunningOrIdleMergedItem = (opts: {
+      prState: "OPEN" | "MERGED";
+      running: boolean;
+      gitDirty?: boolean;
+    }) =>
+      buildSidebarWorkspaceItem({
+        hostId: "srv_m4",
+        workspaceId: "ws_merge_race",
+        hostName: "m4",
+        teamCollabEnabledOnHost: true,
+        projected: null,
+        liveRemote: makeWorkspaceEntry("ws_merge_race", {
+          metadata: {
+            [TEAM_COLLAB_OWNER_META_KEY]: {
+              id: "jerry",
+              name: "Jerry",
+              email: "jerry@acme.dev",
+              kind: "member",
+              assignedAt: "2026-12-01T00:00:00.000Z",
+            },
+          },
+          gitRuntime: {
+            isDirty: opts.gitDirty ?? false,
+            aheadOfOrigin: 0,
+            behindOfOrigin: 0,
+            currentBranch: "feat/ws_merge_race",
+          },
+          githubRuntime: {
+            pullRequest: {
+              number: 1,
+              url: "https://github.com/acme/paseo-team-collab/pull/1",
+              title: "Add icons, screenshots, and tag rules",
+              state: opts.prState,
+              baseRefName: "main",
+              headRefName: "feat/ws_merge_race",
+              isMerged: opts.prState === "MERGED",
+            },
+          },
+        }),
+        agentInfo: {
+          agentStatus: opts.running ? "running" : "idle",
+          runningAgentCount: opts.running ? 1 : 0,
+          runningMainCount: opts.running ? 1 : 0,
+          runningSubagentCount: 0,
+          provider: "antigravity",
+          model: "gemini-4-hydrogen",
+          thinkingOptionId: null,
+          lastActivityAtMs: Date.parse(
+            opts.running ? "2026-12-01T00:01:00.000Z" : "2026-12-01T00:02:00.000Z",
+          ),
+          fallbackOwner: null,
+          backgroundWorkCount: 0,
+          currentModeId: null,
+        },
+        usage: null,
+        hostPolicies: null,
+        baseGuard: null,
+        baseTriage: null,
+        wsHandoff: null,
+        wsBudget: null,
+        pinned: false,
+      });
+
+    // 1. Baseline: PR is open while agent is running -> no prompt yet
+    expect(
+      reconcileModuleMergedPrPrompts([
+        buildRunningOrIdleMergedItem({ prState: "OPEN", running: true }),
+      ]),
+    ).toEqual([]);
+
+    // 2. PR transitions to MERGED while agent is still finishing its turn -> captured as forbidden
+    const mergedWhileRunning = reconcileModuleMergedPrPrompts([
+      buildRunningOrIdleMergedItem({ prState: "MERGED", running: true }),
+    ]);
+    expect(mergedWhileRunning).toHaveLength(1);
+    expect(classifyBatchArchiveCandidate(mergedWhileRunning[0].item, "jerry").tier).toBe(
+      "forbidden",
+    );
+
+    // 3. Agent finishes turn (running -> idle) -> snapshot MUST refresh so Archive succeeds
+    const afterAgentStopped = reconcileModuleMergedPrPrompts([
+      buildRunningOrIdleMergedItem({ prState: "MERGED", running: false }),
+    ]);
+    expect(afterAgentStopped).toHaveLength(1);
+    expect(afterAgentStopped[0].item.runningAgentCount).toBe(0);
+    expect(classifyBatchArchiveCandidate(afterAgentStopped[0].item, "jerry")).toEqual({
+      tier: "safe_clean_merged",
+      riskReasons: [],
+    });
+
+    // 4. Worktree later becomes dirty -> snapshot MUST refresh so Archive requires manual confirmation
+    const afterDirty = reconcileModuleMergedPrPrompts([
+      buildRunningOrIdleMergedItem({ prState: "MERGED", running: false, gitDirty: true }),
+    ]);
+    expect(afterDirty).toHaveLength(1);
+    expect(classifyBatchArchiveCandidate(afterDirty[0].item, "jerry")).toEqual({
+      tier: "risky_manual",
+      riskReasons: ["dirty_worktree"],
+    });
   });
 });
