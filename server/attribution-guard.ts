@@ -706,6 +706,62 @@ function metadataRecord(val: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function asNonEmptyString(val: unknown): string | null {
+  return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
+}
+
+function extractParentAgentId(
+  ...sources: Array<
+    | {
+        parentAgentId?: unknown;
+        callerAgentId?: unknown;
+        labels?: Readonly<Record<string, string>> | null;
+      }
+    | null
+    | undefined
+  >
+): string | null {
+  for (const src of sources) {
+    if (!src) continue;
+    const direct =
+      asNonEmptyString(src.parentAgentId) ??
+      asNonEmptyString(src.callerAgentId) ??
+      asNonEmptyString(src.labels?.["paseo.parent-agent-id"]);
+    if (direct) {
+      return direct;
+    }
+  }
+  return null;
+}
+
+function isAgentNotFoundError(err: unknown): boolean {
+  if (!err) return false;
+  let msg = "";
+  if (err instanceof Error) {
+    msg = err.message;
+  } else if (typeof err === "string") {
+    msg = err;
+  } else if (
+    typeof err === "object" &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string"
+  ) {
+    msg = (err as { message: string }).message;
+  } else {
+    msg = String(err);
+  }
+  if (/agent not found/i.test(msg)) {
+    return true;
+  }
+  if (typeof err === "object" && "code" in err) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === "string" && /not_found|agent_not_found/i.test(code)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function extractOptionalLabels(raw: unknown): Record<string, string> | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return undefined;
@@ -915,6 +971,7 @@ export class AttributionGuard {
   private readonly agentLabelsById = new Map<string, Record<string, string>>();
   private readonly explicitlyClearedAgentIds = new Set<string>();
   private readonly pendingReloadAgentIds = new Set<string>();
+  private readonly goneAgentIds = new Set<string>();
   private readonly ownerWritebackStates = new Map<string, { signature: string; token: number }>();
   private ownerWritebackSeq = 0;
   private readonly projectMutationLanes = new Map<string, Promise<unknown>>();
@@ -1207,12 +1264,133 @@ export class AttributionGuard {
     return this.pickCachedWorkspaceForCwd(normTarget);
   }
 
+  private resolveUnattendedWorkflowOwner(params: {
+    metadata?: Readonly<Record<string, unknown>> | null;
+    labels?: Readonly<Record<string, string>> | null;
+    title?: string | null;
+    branchName?: string | null;
+  }): WorkspaceOwnerMetadata | null {
+    if (!isUnattendedWorkflowSignal(params)) {
+      return null;
+    }
+    const hints = extractAssigneeHints(params);
+    const matched = matchMemberByHints(hints, this.getRoster());
+    return matched
+      ? {
+          id: matched.id,
+          name: matched.name,
+          email: matched.email,
+          kind: "member",
+          assignedAt: new Date().toISOString(),
+        }
+      : createSystemBotOwnerMetadata();
+  }
+
+  private async resolveParentAgentOwner(
+    parentAgentId: string | null | undefined,
+    paseo?: PaseoApiType | null,
+    visited: Set<string> = new Set<string>(),
+  ): Promise<WorkspaceOwnerMetadata | null> {
+    const normalizedId = asNonEmptyString(parentAgentId);
+    if (!normalizedId || visited.has(normalizedId) || visited.size >= 5) {
+      return null;
+    }
+    visited.add(normalizedId);
+
+    let snap: {
+      workspaceId?: string | null;
+      cwd?: string | null;
+      title?: string | null;
+      parentAgentId?: string | null;
+      metadata?: Readonly<Record<string, unknown>> | null;
+      labels?: Readonly<Record<string, string>> | null;
+    } | null = null;
+
+    if (paseo?.agents?.ref) {
+      try {
+        const handle = paseo.agents.ref(normalizedId);
+        const raw =
+          handle.current?.() ?? (await handle.refresh?.().catch(() => null))?.agent ?? null;
+        if (raw) {
+          snap = {
+            workspaceId: raw.workspaceId ?? null,
+            cwd: raw.cwd ?? null,
+            title: raw.title ?? null,
+            parentAgentId: (raw as { parentAgentId?: string | null }).parentAgentId ?? null,
+            metadata: raw.metadata as Readonly<Record<string, unknown>> | null,
+            labels: (raw as { labels?: Readonly<Record<string, string>> | null }).labels ?? null,
+          };
+        }
+      } catch {
+        // Ignore parent agent snapshot lookup error
+      }
+    }
+
+    if (!snap) {
+      if (!this.explicitlyClearedAgentIds.has(normalizedId)) {
+        const cachedOwner = this.agentOwnerById.get(normalizedId);
+        if (cachedOwner) {
+          return cachedOwner;
+        }
+      }
+      const cachedLabels = this.agentLabelsById.get(normalizedId) ?? null;
+      const grandParentId = asNonEmptyString(cachedLabels?.["paseo.parent-agent-id"]);
+      if (grandParentId) {
+        return this.resolveParentAgentOwner(grandParentId, paseo, visited);
+      }
+      return null;
+    }
+
+    let ws: CachedWorkspaceEntry | null = null;
+    if (snap.workspaceId) {
+      ws = await this.lookupWorkspaceById(snap.workspaceId, paseo);
+    }
+    if (!ws && snap.cwd) {
+      ws = await this.lookupWorkspaceByCwd(snap.cwd, paseo);
+    }
+    if (ws?.owner) {
+      return ws.owner;
+    }
+
+    const effectiveLabels = snap.labels ?? this.agentLabelsById.get(normalizedId) ?? null;
+
+    if (!this.explicitlyClearedAgentIds.has(normalizedId)) {
+      const fromMeta = parseWorkspaceOwnerMetadata(snap.metadata);
+      if (fromMeta) {
+        return fromMeta;
+      }
+      const cachedOwner = this.agentOwnerById.get(normalizedId);
+      if (cachedOwner) {
+        return cachedOwner;
+      }
+    }
+
+    const unattendedOwner = this.resolveUnattendedWorkflowOwner({
+      metadata: snap.metadata,
+      labels: effectiveLabels,
+      title: snap.title,
+    });
+    if (unattendedOwner) {
+      return unattendedOwner;
+    }
+
+    const grandParentId =
+      asNonEmptyString(snap.parentAgentId) ??
+      asNonEmptyString(effectiveLabels?.["paseo.parent-agent-id"]);
+    if (grandParentId) {
+      return this.resolveParentAgentOwner(grandParentId, paseo, visited);
+    }
+
+    return null;
+  }
+
   async resolveAgentEffectiveOwner(
     agent: {
       id: string;
       workspaceId?: string | null;
       cwd?: string | null;
       title?: string | null;
+      parentAgentId?: string | null;
       metadata?: Readonly<Record<string, unknown>> | null;
       labels?: Readonly<Record<string, string>> | null;
     },
@@ -1268,30 +1446,30 @@ export class AttributionGuard {
           cwd: resolvedCwd,
         };
       }
+
+      const parentAgentId =
+        asNonEmptyString(agent.parentAgentId) ??
+        asNonEmptyString(effectiveLabels?.["paseo.parent-agent-id"]);
+      if (parentAgentId) {
+        const visited = new Set<string>([agent.id]);
+        const parentOwner = await this.resolveParentAgentOwner(parentAgentId, paseo, visited);
+        if (parentOwner) {
+          this.agentOwnerById.set(agent.id, parentOwner);
+          return {
+            owner: parentOwner,
+            workspaceId: resolvedWorkspaceId,
+            cwd: resolvedCwd,
+          };
+        }
+      }
     }
 
-    if (
-      isUnattendedWorkflowSignal({
-        metadata: agent.metadata,
-        labels: effectiveLabels,
-        title: agent.title,
-      })
-    ) {
-      const hints = extractAssigneeHints({
-        metadata: agent.metadata,
-        labels: effectiveLabels,
-        title: agent.title,
-      });
-      const matched = matchMemberByHints(hints, this.getRoster());
-      const autoOwner: WorkspaceOwnerMetadata = matched
-        ? {
-            id: matched.id,
-            name: matched.name,
-            email: matched.email,
-            kind: "member",
-            assignedAt: new Date().toISOString(),
-          }
-        : createSystemBotOwnerMetadata();
+    const autoOwner = this.resolveUnattendedWorkflowOwner({
+      metadata: agent.metadata,
+      labels: effectiveLabels,
+      title: agent.title,
+    });
+    if (autoOwner) {
       this.agentOwnerById.set(agent.id, autoOwner);
       return { owner: autoOwner, workspaceId: resolvedWorkspaceId, cwd: resolvedCwd };
     }
@@ -1332,7 +1510,7 @@ export class AttributionGuard {
       return false;
     }
     this.pendingReloadAgentIds.delete(agentId);
-    if (!paseo?.agents?.ref) {
+    if (this.goneAgentIds.has(agentId) || !paseo?.agents?.ref) {
       return false;
     }
     try {
@@ -1341,7 +1519,10 @@ export class AttributionGuard {
         await ref.reload();
         return true;
       }
-    } catch {
+    } catch (err) {
+      if (isAgentNotFoundError(err)) {
+        this.markAgentGone(agentId);
+      }
       // Ignore reload failure if session already closed
     }
     return false;
@@ -1361,6 +1542,7 @@ export class AttributionGuard {
       activeTurn?: unknown;
       archivedAt?: string | null;
       background?: boolean;
+      internal?: boolean;
       labels?: Readonly<Record<string, string>> | null;
       metadata?: Readonly<Record<string, unknown>> | null;
     }>
@@ -1379,6 +1561,7 @@ export class AttributionGuard {
       activeTurn?: unknown;
       archivedAt?: string | null;
       background?: boolean;
+      internal?: boolean;
       labels?: Readonly<Record<string, string>> | null;
       metadata?: Readonly<Record<string, unknown>> | null;
     }> = [];
@@ -1386,7 +1569,9 @@ export class AttributionGuard {
       const ag =
         (entry as { agent?: Record<string, unknown> }).agent ?? (entry as Record<string, unknown>);
       if (!ag || typeof ag.id !== "string") continue;
-      if (ag.archivedAt || ag.background) continue;
+      if (ag.archivedAt || ag.background || ag.internal === true || this.goneAgentIds.has(ag.id)) {
+        continue;
+      }
       const agWsId = typeof ag.workspaceId === "string" ? ag.workspaceId : null;
       const agCwd = typeof ag.cwd === "string" ? ag.cwd : null;
       if (
@@ -1402,6 +1587,7 @@ export class AttributionGuard {
           activeTurn: ag.activeTurn ?? null,
           archivedAt: typeof ag.archivedAt === "string" ? ag.archivedAt : null,
           background: Boolean(ag.background),
+          internal: Boolean(ag.internal),
           labels:
             ag.labels && typeof ag.labels === "object"
               ? (ag.labels as Record<string, string>)
@@ -1492,6 +1678,9 @@ export class AttributionGuard {
       );
       await Promise.allSettled(
         matchingAgents.map(async (ag) => {
+          if (this.goneAgentIds.has(ag.id)) {
+            return;
+          }
           const agLabels =
             ag.labels && Object.keys(ag.labels).length > 0
               ? ag.labels
@@ -1501,15 +1690,22 @@ export class AttributionGuard {
             labels: agLabels,
             title: ag.title,
           });
-
           if (nextOwner === null) {
             if (!isUnattended) {
               this.explicitlyClearedAgentIds.add(ag.id);
               this.agentOwnerById.delete(ag.id);
               this.ownerWritebackStates.delete(ag.id);
-              await paseo.agents.ref(ag.id).setMetadata({
-                [TEAM_COLLAB_OWNER_META_KEY]: null,
-              });
+              try {
+                await paseo.agents.ref(ag.id).setMetadata({
+                  [TEAM_COLLAB_OWNER_META_KEY]: null,
+                });
+              } catch (err) {
+                if (isAgentNotFoundError(err)) {
+                  this.markAgentGone(ag.id);
+                  return;
+                }
+                throw err;
+              }
             }
           } else {
             this.explicitlyClearedAgentIds.delete(ag.id);
@@ -1524,6 +1720,10 @@ export class AttributionGuard {
                 [TEAM_COLLAB_OWNER_META_KEY]: nextOwner,
               });
             } catch (err) {
+              if (isAgentNotFoundError(err)) {
+                this.markAgentGone(ag.id);
+                return;
+              }
               const current = this.ownerWritebackStates.get(ag.id);
               if (current && current.token === token) {
                 this.ownerWritebackStates.delete(ag.id);
@@ -1540,7 +1740,11 @@ export class AttributionGuard {
             this.pendingReloadAgentIds.delete(ag.id);
             const ref = paseo.agents.ref(ag.id);
             if (typeof ref.reload === "function") {
-              void ref.reload().catch(() => {});
+              void ref.reload().catch((err) => {
+                if (isAgentNotFoundError(err)) {
+                  this.markAgentGone(ag.id);
+                }
+              });
             }
           }
         }),
@@ -2037,11 +2241,12 @@ export class AttributionGuard {
 
   async handleWorkspaceCreateBefore(
     payload: PluginHookPayload<"workspace.create.before">,
-    _context: PluginHookContext,
+    context: PluginHookContext,
   ): Promise<PluginHookResult<"workspace.create.before">> {
     const request = payload.request;
     const policies = this.getPolicies();
     let nextMetadata = request.metadata ? { ...request.metadata } : undefined;
+    let nextAgent = request.agent;
     let nextSource = request.source;
     let mutated = false;
 
@@ -2050,36 +2255,67 @@ export class AttributionGuard {
       request.agent && typeof request.agent === "object" && "labels" in request.agent
         ? (request.agent.labels as Record<string, string> | undefined)
         : undefined;
+    const requestLabels = extractOptionalLabels((request as { labels?: unknown }).labels);
+    const mergedLabels =
+      requestLabels || agentLabels ? { ...requestLabels, ...agentLabels } : undefined;
+    const explicitAgentOwner = parseWorkspaceOwnerMetadata(request.agent?.metadata);
     const branchName = request.source.kind === "worktree" ? request.source.branchName : undefined;
 
-    if (
-      !existingOwner &&
-      isUnattendedWorkflowSignal({
-        metadata: request.metadata,
-        labels: agentLabels,
-        title: request.title,
-        branchName,
-      })
-    ) {
-      const hints = extractAssigneeHints({
-        metadata: request.metadata,
-        labels: agentLabels,
-        title: request.title,
-        branchName,
-      });
-      const matchedMember = matchMemberByHints(hints, this.getRoster());
-      const resolvedOwner: WorkspaceOwnerMetadata = matchedMember
-        ? {
-            id: matchedMember.id,
-            name: matchedMember.name,
-            email: matchedMember.email,
-            kind: "member",
-            assignedAt: new Date().toISOString(),
+    let resolvedOwner: WorkspaceOwnerMetadata | null = existingOwner;
+    if (!resolvedOwner) {
+      if (explicitAgentOwner) {
+        resolvedOwner = explicitAgentOwner;
+      } else {
+        const parentAgentId = extractParentAgentId(
+          request as {
+            parentAgentId?: unknown;
+            callerAgentId?: unknown;
+            labels?: Record<string, string>;
+          },
+          request.agent as
+            | { parentAgentId?: unknown; callerAgentId?: unknown; labels?: Record<string, string> }
+            | undefined,
+        );
+        if (parentAgentId) {
+          resolvedOwner = await this.resolveParentAgentOwner(parentAgentId, context.paseo);
+        }
+        if (!resolvedOwner) {
+          const parentWorkspaceId = asNonEmptyString(
+            (request as { parentWorkspaceId?: unknown }).parentWorkspaceId,
+          );
+          if (parentWorkspaceId) {
+            const parentWs = await this.lookupWorkspaceById(parentWorkspaceId, context.paseo);
+            if (parentWs?.owner) {
+              resolvedOwner = parentWs.owner;
+            }
           }
-        : createSystemBotOwnerMetadata();
-      nextMetadata = {
-        ...nextMetadata,
-        [TEAM_COLLAB_OWNER_META_KEY]: resolvedOwner,
+        }
+        if (!resolvedOwner) {
+          resolvedOwner = this.resolveUnattendedWorkflowOwner({
+            metadata: request.metadata,
+            labels: mergedLabels,
+            title: request.title,
+            branchName,
+          });
+        }
+      }
+
+      if (resolvedOwner) {
+        nextMetadata = {
+          ...nextMetadata,
+          [TEAM_COLLAB_OWNER_META_KEY]: resolvedOwner,
+        };
+        mutated = true;
+      }
+    }
+
+    if (nextAgent && resolvedOwner && !explicitAgentOwner) {
+      nextAgent = {
+        ...nextAgent,
+        metadata: {
+          ...nextAgent.metadata,
+          [TEAM_COLLAB_OWNER_META_KEY]: resolvedOwner,
+        },
       };
       mutated = true;
     }
@@ -2104,6 +2340,7 @@ export class AttributionGuard {
     return {
       ...request,
       ...(nextMetadata ? { metadata: nextMetadata } : {}),
+      ...(nextAgent ? { agent: nextAgent } : {}),
       source: nextSource,
     };
   }
@@ -2168,6 +2405,10 @@ export class AttributionGuard {
     context: PluginHookContext,
   ): Promise<PluginHookResult<"agent.create.before">> {
     const { request } = payload;
+    const requestedAgentId = asNonEmptyString((request as { agentId?: unknown }).agentId);
+    if (requestedAgentId) {
+      this.clearAgentGone(requestedAgentId);
+    }
     if (request.config?.cwd) {
       this.onKnownRepoDirectory?.(request.config.cwd);
     }
@@ -2177,39 +2418,37 @@ export class AttributionGuard {
       return;
     }
 
+    const requestLabels = extractOptionalLabels((request as { labels?: unknown }).labels);
+    const parentAgentId = extractParentAgentId(
+      request as { parentAgentId?: unknown; callerAgentId?: unknown },
+      { labels: requestLabels },
+    );
+
     let inheritedOwner: WorkspaceOwnerMetadata | null = null;
-    if (request.config?.cwd) {
+    if (parentAgentId) {
+      inheritedOwner = await this.resolveParentAgentOwner(parentAgentId, context.paseo);
+    }
+
+    if (!inheritedOwner && request.workspaceId) {
+      const wsById = await this.lookupWorkspaceById(request.workspaceId, context.paseo);
+      if (wsById?.owner) {
+        inheritedOwner = wsById.owner;
+      }
+    }
+
+    if (!inheritedOwner && request.config?.cwd) {
       const ws = await this.lookupWorkspaceByCwd(request.config.cwd, context.paseo);
       if (ws?.owner) {
         inheritedOwner = ws.owner;
       }
     }
 
-    const requestLabels = extractOptionalLabels((request as { labels?: unknown }).labels);
-
-    if (
-      !inheritedOwner &&
-      isUnattendedWorkflowSignal({
-        metadata: request.metadata,
-        labels: requestLabels,
-        title: request.config?.title,
-      })
-    ) {
-      const hints = extractAssigneeHints({
+    if (!inheritedOwner) {
+      inheritedOwner = this.resolveUnattendedWorkflowOwner({
         metadata: request.metadata,
         labels: requestLabels,
         title: request.config?.title,
       });
-      const matched = matchMemberByHints(hints, this.getRoster());
-      inheritedOwner = matched
-        ? {
-            id: matched.id,
-            name: matched.name,
-            email: matched.email,
-            kind: "member",
-            assignedAt: new Date().toISOString(),
-          }
-        : createSystemBotOwnerMetadata();
     }
 
     if (!inheritedOwner) {
@@ -2223,6 +2462,28 @@ export class AttributionGuard {
         [TEAM_COLLAB_OWNER_META_KEY]: inheritedOwner,
       },
     };
+  }
+
+  async handleAgentCreateAfter(
+    payload: PluginHookPayload<"agent.create.after">,
+    context: PluginHookContext,
+  ): Promise<void> {
+    const { agent } = payload;
+    if (!agent) return;
+    this.clearAgentGone(agent.id);
+
+    const existingOwner = parseWorkspaceOwnerMetadata(agent.metadata);
+    if (existingOwner) {
+      this.agentOwnerById.set(agent.id, existingOwner);
+      return;
+    }
+
+    if (agent.parentAgentId && !this.explicitlyClearedAgentIds.has(agent.id)) {
+      const parentOwner = await this.resolveParentAgentOwner(agent.parentAgentId, context.paseo);
+      if (parentOwner) {
+        this.agentOwnerById.set(agent.id, parentOwner);
+      }
+    }
   }
 
   private async resolveWorkspaceMigratedTo(
@@ -2418,7 +2679,18 @@ export class AttributionGuard {
       context.paseo,
     );
 
-    if (owner && !parseWorkspaceOwnerMetadata(request.metadata) && context.paseo?.agents?.ref) {
+    // Ephemeral/background/internal helpers (e.g., structured branch-name/title generation) or history opens
+    // must never trigger persisted agent metadata writes.
+    const isInternalRequest = (request as { internal?: unknown }).internal === true;
+    const shouldWritebackOwner =
+      Boolean(owner) &&
+      !parseWorkspaceOwnerMetadata(request.metadata) &&
+      request.purpose === "interactive" &&
+      request.background !== true &&
+      !isInternalRequest &&
+      !this.goneAgentIds.has(request.agentId);
+
+    if (shouldWritebackOwner && owner && context.paseo?.agents?.ref) {
       const signature = `${owner.kind}:${owner.id}`;
       const existing = this.ownerWritebackStates.get(request.agentId);
       if (!existing || existing.signature !== signature) {
@@ -2430,14 +2702,32 @@ export class AttributionGuard {
           void Promise.resolve()
             .then(() => {
               const current = this.ownerWritebackStates.get(request.agentId);
-              if (!current || current.token !== token) {
+              if (!current || current.token !== token || this.goneAgentIds.has(request.agentId)) {
+                if (current && current.token === token && this.goneAgentIds.has(request.agentId)) {
+                  this.ownerWritebackStates.delete(request.agentId);
+                }
+                return;
+              }
+              const cachedSnap =
+                typeof agentHandle.current === "function" ? agentHandle.current() : null;
+              if (
+                cachedSnap &&
+                ((cachedSnap as { archivedAt?: unknown }).archivedAt ||
+                  (cachedSnap as { background?: unknown }).background === true ||
+                  (cachedSnap as { internal?: unknown }).internal === true)
+              ) {
+                this.ownerWritebackStates.delete(request.agentId);
                 return;
               }
               return agentHandle.setMetadata({
                 [TEAM_COLLAB_OWNER_META_KEY]: owner,
               });
             })
-            .catch(() => {
+            .catch((err) => {
+              if (isAgentNotFoundError(err)) {
+                this.markAgentGone(request.agentId);
+                return;
+              }
               const current = this.ownerWritebackStates.get(request.agentId);
               if (current && current.token === token) {
                 this.ownerWritebackStates.delete(request.agentId);
@@ -2629,6 +2919,7 @@ export class AttributionGuard {
         workspaceId: agent.workspaceId,
         cwd: agent.cwd,
         title: agent.title,
+        parentAgentId: agent.parentAgentId,
         metadata,
         labels,
       },
@@ -2780,5 +3071,23 @@ export class AttributionGuard {
     this.explicitlyClearedAgentIds.delete(agentId);
     this.pendingReloadAgentIds.delete(agentId);
     this.ownerWritebackStates.delete(agentId);
+  }
+
+  markAgentGone(agentId: string): void {
+    this.forgetAgent(agentId);
+    if (this.goneAgentIds.has(agentId)) {
+      return;
+    }
+    if (this.goneAgentIds.size >= 2_000) {
+      const oldest = this.goneAgentIds.values().next().value;
+      if (oldest !== undefined) {
+        this.goneAgentIds.delete(oldest);
+      }
+    }
+    this.goneAgentIds.add(agentId);
+  }
+
+  clearAgentGone(agentId: string): void {
+    this.goneAgentIds.delete(agentId);
   }
 }
