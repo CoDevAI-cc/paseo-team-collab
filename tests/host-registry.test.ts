@@ -438,6 +438,8 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       collapsedGroups: [],
       titleLines: 1,
       stickyHeaders: true,
+      collapsedByDefault: false,
+      openTopWorkspaceOn: "off",
       useBracketHistoryShortcuts: false,
       densityMode: "standard",
       densityModeUserSet: false,
@@ -459,6 +461,8 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       titleLines: 2,
       densityMode: "compact",
       densityModeUserSet: true,
+      openTopWorkspaceOn: "single",
+      collapsedByDefault: true,
     });
     togglePinnedWorkspace('["srv_local","ws_1"]');
     toggleCollapsedGroup("owner:bot");
@@ -468,12 +472,30 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       titleLines: 2,
       densityMode: "compact",
       densityModeUserSet: true,
+      openTopWorkspaceOn: "single",
+      collapsedByDefault: true,
       pinnedKeys: ['["srv_local","ws_1"]'],
       collapsedGroups: ["owner:bot"],
     });
 
     togglePinnedWorkspace('["srv_local","ws_1"]');
     expect(getSidebarPreferences().pinnedKeys).toEqual([]);
+
+    // Invalid persisted values fall back cleanly on normalize
+    store.set(
+      SIDEBAR_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        openTopWorkspaceOn: "double",
+        collapsedByDefault: "invalid",
+        collapsedGroups: ["project:paseo"],
+      }),
+    );
+    resetSidebarPreferencesForTests();
+    expect(getSidebarPreferences()).toMatchObject({
+      openTopWorkspaceOn: "off",
+      collapsedByDefault: false,
+      collapsedGroups: ["project:paseo"],
+    });
 
     // Detect local host IDs from @paseo:daemon-registry
     store.set(
@@ -673,7 +695,13 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
     expect(getSidebarPreferences().densityMode).toBe("compact");
 
     // 3. Back-to-back updateSidebarPreferences in the same tick serialize CAS writes with zero conflicts
-    updateSidebarPreferences({ densityMode: "custom", densityModeUserSet: true, labelLimit: "3" });
+    updateSidebarPreferences({
+      densityMode: "custom",
+      densityModeUserSet: true,
+      labelLimit: "3",
+      openTopWorkspaceOn: "single",
+      collapsedByDefault: true,
+    });
     updateSidebarPreferences({
       stickyHeaders: true,
       customFields: { showDiffStat: true, showBackgroundWork: true },
@@ -687,6 +715,8 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       densityModeUserSet: true,
       labelLimit: "3",
       stickyHeaders: true,
+      openTopWorkspaceOn: "single",
+      collapsedByDefault: true,
       customFields: {
         ...DEFAULT_SIDEBAR_CUSTOM_FIELDS,
         showDiffStat: true,
@@ -824,6 +854,8 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       collapsedGroups: [],
       titleLines: 1,
       stickyHeaders: true,
+      collapsedByDefault: false,
+      openTopWorkspaceOn: "off",
       useBracketHistoryShortcuts: false,
       densityMode: "compact",
       densityModeUserSet: true,

@@ -46,6 +46,8 @@ describe("persisted settings schemas & evolution guards", () => {
       collapsedGroups: ["owner:alice"],
       useBracketHistoryShortcuts: true,
       densityModeUserSet: true,
+      openTopWorkspaceOn: "future-click-mode",
+      collapsedByDefault: "not-a-bool",
     });
 
     expect(parsed).toEqual({
@@ -58,6 +60,8 @@ describe("persisted settings schemas & evolution guards", () => {
       sectionRowLimit: 6,
       sectionAgeLimitDays: 0,
       stickyHeaders: false,
+      collapsedByDefault: false,
+      openTopWorkspaceOn: "off",
       pinnedKeys: ["host-a:ws-1"],
       collapsedGroups: ["owner:alice"],
       useBracketHistoryShortcuts: true,
@@ -65,6 +69,13 @@ describe("persisted settings schemas & evolution guards", () => {
       customFields: DEFAULT_SIDEBAR_CUSTOM_FIELDS,
       soundPrefs: DEFAULT_DEVICE_SOUND_PREFERENCES,
     });
+
+    const parsedTier1 = SidebarDevicePreferencesSchema.parse({
+      openTopWorkspaceOn: "single",
+      collapsedByDefault: true,
+    });
+    expect(parsedTier1.openTopWorkspaceOn).toBe("single");
+    expect(parsedTier1.collapsedByDefault).toBe(true);
 
     const parsedLabelGroup = SidebarDevicePreferencesSchema.parse({
       groupBy: "label",
@@ -166,6 +177,8 @@ describe("persisted settings schemas & evolution guards", () => {
       pinnedKeys: [],
       collapsedGroups: [],
       stickyHeaders: true,
+      collapsedByDefault: false,
+      openTopWorkspaceOn: "off",
       useBracketHistoryShortcuts: false,
       densityMode: "standard",
       densityModeUserSet: false,

@@ -270,6 +270,12 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     expect(viewSource).not.toContain("ChevronsUpDown");
     expect(viewSource).toContain("hideOwnerInRow={hideOwnerInRow}");
     expect(viewSource).toContain("densityModeUserSet: true");
+    expect(viewSource).toContain("resolveSectionLabelPaletteColor");
+    expect(viewSource).toContain("resolveSectionTopWorkspace");
+    expect(viewSource).toContain("resolveCollapsedSectionSet");
+    expect(viewSource).toContain("collapsedByDefault");
+    expect(viewSource).toContain("openTopWorkspaceOn");
+    expect(viewSource).toContain("navigation.openProject");
 
     expect(rowSource).toContain("filterDisplayWorkspaceLabels");
     expect(rowSource).toContain("hasWorktreeLabel");

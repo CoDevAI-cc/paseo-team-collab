@@ -16,6 +16,7 @@ import {
   type SidebarDensityMode,
   type SidebarDevicePreferences,
   type SidebarLabelLimit,
+  type SidebarOpenTopWorkspaceOn,
   type SoundCustomScope,
   type SoundNoteSpec,
 } from "../shared/contracts.js";
@@ -35,6 +36,8 @@ export interface SidebarPreferences {
   collapsedGroups: string[];
   titleLines: 1 | 2 | 3;
   stickyHeaders: boolean;
+  collapsedByDefault: boolean;
+  openTopWorkspaceOn: SidebarOpenTopWorkspaceOn;
   useBracketHistoryShortcuts: boolean;
   densityMode: SidebarDensityMode;
   densityModeUserSet: boolean;
@@ -315,6 +318,8 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     collapsedGroups: [...prefs.collapsedGroups],
     titleLines: prefs.titleLines,
     stickyHeaders: prefs.stickyHeaders,
+    collapsedByDefault: prefs.collapsedByDefault,
+    openTopWorkspaceOn: prefs.openTopWorkspaceOn,
     useBracketHistoryShortcuts: prefs.useBracketHistoryShortcuts,
     densityMode: prefs.densityMode,
     densityModeUserSet: prefs.densityModeUserSet,
@@ -352,6 +357,10 @@ function isDensityMode(val: unknown): val is SidebarDensityMode {
 
 function isLabelLimit(val: unknown): val is SidebarLabelLimit {
   return val === "1" || val === "2" || val === "3" || val === "all";
+}
+
+function isOpenTopWorkspaceOn(val: unknown): val is SidebarOpenTopWorkspaceOn {
+  return val === "off" || val === "single";
 }
 
 function normalizeSectionRowLimit(val: unknown): number {
@@ -430,6 +439,13 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
       typeof obj.stickyHeaders === "boolean"
         ? obj.stickyHeaders
         : DEFAULT_SIDEBAR_PREFERENCES.stickyHeaders,
+    collapsedByDefault:
+      typeof obj.collapsedByDefault === "boolean"
+        ? obj.collapsedByDefault
+        : DEFAULT_SIDEBAR_PREFERENCES.collapsedByDefault,
+    openTopWorkspaceOn: isOpenTopWorkspaceOn(obj.openTopWorkspaceOn)
+      ? obj.openTopWorkspaceOn
+      : DEFAULT_SIDEBAR_PREFERENCES.openTopWorkspaceOn,
     useBracketHistoryShortcuts:
       typeof obj.useBracketHistoryShortcuts === "boolean"
         ? obj.useBracketHistoryShortcuts
@@ -483,6 +499,8 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     a.sortBy === b.sortBy &&
     a.titleLines === b.titleLines &&
     a.stickyHeaders === b.stickyHeaders &&
+    a.collapsedByDefault === b.collapsedByDefault &&
+    a.openTopWorkspaceOn === b.openTopWorkspaceOn &&
     a.useBracketHistoryShortcuts === b.useBracketHistoryShortcuts &&
     a.densityMode === b.densityMode &&
     a.densityModeUserSet === b.densityModeUserSet &&
@@ -548,6 +566,12 @@ function diffSidebarPreferences(
   if (prev.sortBy !== next.sortBy) diff.sortBy = next.sortBy;
   if (prev.titleLines !== next.titleLines) diff.titleLines = next.titleLines;
   if (prev.stickyHeaders !== next.stickyHeaders) diff.stickyHeaders = next.stickyHeaders;
+  if (prev.collapsedByDefault !== next.collapsedByDefault) {
+    diff.collapsedByDefault = next.collapsedByDefault;
+  }
+  if (prev.openTopWorkspaceOn !== next.openTopWorkspaceOn) {
+    diff.openTopWorkspaceOn = next.openTopWorkspaceOn;
+  }
   if (prev.useBracketHistoryShortcuts !== next.useBracketHistoryShortcuts) {
     diff.useBracketHistoryShortcuts = next.useBracketHistoryShortcuts;
   }
@@ -976,6 +1000,11 @@ export function togglePinnedWorkspace(key: string): SidebarPreferences {
   });
 }
 
+/**
+ * Toggles a section ID inside `collapsedGroups`.
+ * In standard mode (`collapsedByDefault === false`), `collapsedGroups` stores manually
+ * collapsed section IDs; when `collapsedByDefault === true`, it stores manually expanded IDs.
+ */
 export function toggleCollapsedGroup(groupId: string): SidebarPreferences {
   if (!groupId) {
     return getSidebarPreferences();

@@ -16,7 +16,11 @@ import type {
 } from "@getpaseo/plugin/client";
 import enMessages from "../client/locales/en.json";
 import zhCNMessages from "../client/locales/zh-CN.json";
-import { registerTeamCollabHost, type TeamCollabHostEntry } from "../client/host-registry";
+import {
+  getTeamCollabHosts,
+  registerTeamCollabHost,
+  type TeamCollabHostEntry,
+} from "../client/host-registry";
 import {
   CLIENT_NOTIFICATION_FILTER_GET_RPC,
   CLIENT_NOTIFICATION_FILTER_SET_RPC,
@@ -154,7 +158,7 @@ function getBrowserWindow(): BrowserWindowLike | undefined {
 
 let hostsInitialized = false;
 export function initShowcaseHostRegistry(): void {
-  if (hostsInitialized) return;
+  if (hostsInitialized && getTeamCollabHosts().length > 0) return;
   hostsInitialized = true;
 
   const win = getBrowserWindow();

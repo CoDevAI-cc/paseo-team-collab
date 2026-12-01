@@ -1366,3 +1366,56 @@ export function requiresTeammateRunningConfirmation(params: {
   }
   return actingMemberId === null || item.owner.id !== actingMemberId;
 }
+
+/**
+ * Resolves the effective set of collapsed section IDs. When `collapsedByDefault` is enabled,
+ * `storedGroupIds` holds manually expanded section IDs instead of collapsed ones.
+ */
+export function resolveCollapsedSectionSet(
+  sectionIds: readonly string[],
+  storedGroupIds: readonly string[],
+  collapsedByDefault: boolean,
+): Set<string> {
+  const storedSet = new Set(storedGroupIds);
+  if (!collapsedByDefault) {
+    return storedSet;
+  }
+  const collapsed = new Set<string>();
+  for (const id of sectionIds) {
+    if (!storedSet.has(id)) {
+      collapsed.add(id);
+    }
+  }
+  return collapsed;
+}
+
+/**
+ * Computes the next persisted `collapsedGroups` list when collapsing or expanding all
+ * visible sections, respecting normal and `collapsedByDefault`-inverted storage semantics.
+ */
+export function computeToggleAllSectionsStoredIds(params: {
+  sectionIds: readonly string[];
+  storedGroupIds: readonly string[];
+  collapsedByDefault: boolean;
+  collapseAll: boolean;
+}): string[] {
+  const { sectionIds, storedGroupIds, collapsedByDefault, collapseAll } = params;
+  const shouldBeStored = collapsedByDefault ? !collapseAll : collapseAll;
+  if (shouldBeStored) {
+    return Array.from(new Set([...storedGroupIds, ...sectionIds]));
+  }
+  const targetSet = new Set(sectionIds);
+  return storedGroupIds.filter((id) => !targetSet.has(id));
+}
+
+/**
+ * Returns the top workspace of a project section when single-click header navigation is active.
+ */
+export function resolveSectionTopWorkspace(
+  section: SidebarGroupSection,
+): SidebarWorkspaceItem | null {
+  if (section.kind !== "project") {
+    return null;
+  }
+  return section.items[0] ?? null;
+}

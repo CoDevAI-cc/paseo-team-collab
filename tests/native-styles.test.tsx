@@ -211,6 +211,13 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   };
 });
 
+import {
+  getDefaultMemberId,
+  getSidebarPreferences,
+  resetSidebarPreferencesForTests,
+  setDefaultMemberId,
+  updateSidebarPreferences,
+} from "../client/web.js";
 import { AgentCarryoverCard } from "../client/agent-carryover-card.js";
 import { AuditView } from "../client/audit-view.js";
 import { FlowBoardView } from "../client/flow-board-view.js";
@@ -740,4 +747,128 @@ describe("native-safe styles across all client UI surfaces", () => {
       assertNativeSafeTree(chevronTree.root, `TurningChevron(${platform})`);
     },
   );
+
+  it("supports Tier 1 sidebar header behaviors (label palette, openTopWorkspaceOn, project +, collapsedByDefault) safely on native", async () => {
+    setPlatformOs("ios");
+    vi.spyOn(AccessibilityInfo, "isReduceMotionEnabled").mockResolvedValue(false);
+    vi.spyOn(AccessibilityInfo, "addEventListener").mockReturnValue({
+      remove: vi.fn(),
+    } as unknown as ReturnType<typeof AccessibilityInfo.addEventListener>);
+
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+    previewHost.initShowcaseHostRegistry();
+    setDefaultMemberId("alice");
+
+    const openWorkspaceSpy = vi.fn();
+    const openProjectSpy = vi.fn();
+    const dismissSpy = vi.fn();
+    const compactLayout = makeLayout("ios", true);
+
+    // 1. Project grouping + openTopWorkspaceOn="single" + collapsedByDefault=true
+    updateSidebarPreferences({
+      groupBy: "project",
+      openTopWorkspaceOn: "single",
+      collapsedByDefault: true,
+      collapsedGroups: [],
+    });
+
+    const projectTree = await renderAndFlush(
+      <TeamCollabSidebar
+        theme={previewHost.theme}
+        layout={compactLayout}
+        active={{ workspace: null, agent: null }}
+        navigation={{
+          openWorkspace: openWorkspaceSpy,
+          openAgent: () => {},
+          openTerminal: () => {},
+          openProject: openProjectSpy,
+        }}
+        dismiss={dismissSpy}
+      />,
+    );
+    assertNativeSafeTree(projectTree.root, "TeamCollabSidebar(project-tier1)");
+
+    // Clicking project header opens top workspace without toggling collapse
+    const openTopBtns = projectTree.root.findAll(
+      (n) =>
+        n.type === Pressable &&
+        typeof (n.props as { accessibilityLabel?: string }).accessibilityLabel === "string" &&
+        (n.props as { accessibilityLabel: string }).accessibilityLabel.startsWith(
+          "Open top workspace in ",
+        ),
+    );
+    expect(openTopBtns.length).toBeGreaterThan(0);
+    await act(async () => {
+      (openTopBtns[0]!.props as { onPress: () => void }).onPress();
+    });
+    expect(openWorkspaceSpy).toHaveBeenCalledTimes(1);
+    expect(dismissSpy).toHaveBeenCalledTimes(1);
+
+    // Clicking chevron toggles expansion in collapsedByDefault mode (stores expanded group ID)
+    const toggleChevronBtns = projectTree.root.findAll(
+      (n) =>
+        n.type === Pressable &&
+        typeof (n.props as { accessibilityLabel?: string }).accessibilityLabel === "string" &&
+        (n.props as { accessibilityLabel: string }).accessibilityLabel.startsWith("Toggle "),
+    );
+    expect(toggleChevronBtns.length).toBeGreaterThan(0);
+    expect(
+      (toggleChevronBtns[0]!.props as { accessibilityState?: { expanded?: boolean } })
+        .accessibilityState?.expanded,
+    ).toBe(false);
+    await act(async () => {
+      (toggleChevronBtns[0]!.props as { onPress: () => void }).onPress();
+    });
+    expect(getSidebarPreferences().collapsedGroups.length).toBe(1);
+
+    // Clicking project quick "+" button calls navigation.openProject with actingMemberId preserved
+    const newWsBtns = projectTree.root.findAll(
+      (n) =>
+        n.type === Pressable &&
+        typeof (n.props as { accessibilityLabel?: string }).accessibilityLabel === "string" &&
+        (n.props as { accessibilityLabel: string }).accessibilityLabel.startsWith(
+          "New workspace in ",
+        ),
+    );
+    expect(newWsBtns.length).toBeGreaterThan(0);
+    await act(async () => {
+      (newWsBtns[0]!.props as { onPress: () => void }).onPress();
+    });
+    expect(openProjectSpy).toHaveBeenCalledTimes(1);
+    expect(openProjectSpy.mock.calls[0]?.[0]).toMatchObject({ kind: "project" });
+    expect(getDefaultMemberId()).toBe("alice");
+
+    // 2. Label grouping reuses labelColorsByHost palette in SectionHeaderBar
+    await act(async () => {
+      updateSidebarPreferences({
+        groupBy: "label",
+        collapsedByDefault: false,
+        collapsedGroups: [],
+      });
+    });
+    const labelTree = await renderAndFlush(
+      <TeamCollabSidebar
+        theme={previewHost.theme}
+        layout={compactLayout}
+        active={{ workspace: null, agent: null }}
+        navigation={{
+          openWorkspace: openWorkspaceSpy,
+          openAgent: () => {},
+          openTerminal: () => {},
+          openProject: openProjectSpy,
+        }}
+        dismiss={dismissSpy}
+      />,
+    );
+    assertNativeSafeTree(labelTree.root, "TeamCollabSidebar(label-tier1)");
+    const p1Text = labelTree.root.findAll(
+      (n) => n.props?.children === "priority:p1" && n.props?.style !== undefined,
+    );
+    expect(p1Text.length).toBeGreaterThan(0);
+    const p1Flat = StyleSheet.flatten(p1Text[0]!.props.style as never) as { color?: string };
+    expect(p1Flat.color).toBe("#d88381");
+
+    resetSidebarPreferencesForTests();
+  });
 });
