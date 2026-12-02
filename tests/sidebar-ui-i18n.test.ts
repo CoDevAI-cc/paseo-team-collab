@@ -520,6 +520,14 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     expect(zhCN.header.migratedOutTitle).toContain("{{host}}");
     expect(en.header.migratedOutLabel).toContain("{{host}}");
     expect(zhCN.header.migratedOutLabel).toContain("{{host}}");
+    expect(en.groupEditor.scopePersonalHint).toContain("{{id}}");
+    expect(zhCN.groupEditor.scopePersonalHint).toContain("{{id}}");
+    expect(en.moveGroup.scopePersonal).toContain("{{id}}");
+    expect(zhCN.moveGroup.scopePersonal).toContain("{{id}}");
+    expect(en.sidebarView.newPersonalGroupToolbar).toContain("{{id}}");
+    expect(zhCN.sidebarView.newPersonalGroupToolbar).toContain("{{id}}");
+    expect(en.sidebarView.personalGroupsCopiedToast).toContain("{{id}}");
+    expect(zhCN.sidebarView.personalGroupsCopiedToast).toContain("{{id}}");
 
     const rowSrc = readFileSync(path.join(pluginRoot, "client/sidebar-row.tsx"), "utf8");
     expect(rowSrc).toContain("sidebarRow.migratedToBadge");

@@ -6,6 +6,7 @@ import {
   ScrollView as RNScrollView,
   StyleSheet,
   Switch,
+  Text,
 } from "react-native";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -261,6 +262,7 @@ import { TurningChevron } from "../client/motion.js";
 import { PrLinksScreen } from "../client/pr-links-screen.js";
 import { AppearanceEditorModal, GroupEditorModal } from "../client/group-editor.js";
 import { GroupMenuModal } from "../client/group-menu.js";
+import { useGroups } from "../client/groups.js";
 import { MoveGroupModal, MoveProjectModal } from "../client/move-project.js";
 import { ProjectMenuModal } from "../client/project-menu.js";
 import { TeamCollabSettingsScreen } from "../client/settings-screen.js";
@@ -270,6 +272,7 @@ import { StatusSpinner } from "../client/ui-primitives.js";
 import { TeamUsageScreen } from "../client/usage-screen.js";
 import { WorkspaceOwnerBadge } from "../client/workspace-indicators.js";
 import { setLiveWorkspaceOwner } from "../client/workspace-store.js";
+import { EMPTY_GROUPS, groupsSettings } from "../shared/groups.js";
 
 const ORIGINAL_PLATFORM_OS = Platform.OS;
 
@@ -447,7 +450,10 @@ function assertNativeSafeTree(root: ReactTestInstance, componentName: string): v
   expect(violations, `${componentName} native style violations`).toEqual([]);
 }
 
-function makeLayout(platform: "ios" | "android", compact = false): PluginHostProps["layout"] {
+function makeLayout(
+  platform: "ios" | "android" | "web",
+  compact = false,
+): PluginHostProps["layout"] {
   return {
     compact,
     platform,
@@ -1196,4 +1202,218 @@ describe("native-safe styles across all client UI surfaces", () => {
       assertNativeSafeTree(tree.root, `NamingSettingsSection(${platform})`);
     }
   });
+
+  it.each(["ios", "android", "web"] as const)(
+    "supports dual-space group UI (GroupEditorModal, MoveProjectModal, starter copy banner) safely on %s",
+    async (platform) => {
+      setPlatformOs(platform);
+      vi.spyOn(AccessibilityInfo, "isReduceMotionEnabled").mockResolvedValue(false);
+      vi.spyOn(AccessibilityInfo, "addEventListener").mockReturnValue({
+        remove: vi.fn(),
+      } as unknown as ReturnType<typeof AccessibilityInfo.addEventListener>);
+
+      resetTeamCollabHostRegistry();
+      resetSidebarPreferencesForTests();
+      previewHost.initShowcaseHostRegistry();
+      toastMocks.show.mockClear();
+      toastMocks.error.mockClear();
+
+      let latestSettingsState!: ReturnType<typeof previewHost.useSettings>;
+      let latestGlobalGroups!: ReturnType<typeof useGroups>;
+      function GroupsProbe() {
+        latestSettingsState = previewHost.useSettings(groupsSettings);
+        latestGlobalGroups = useGroups(null);
+        return null;
+      }
+      await renderAndFlush(<GroupsProbe />);
+
+      await act(async () => {
+        await latestSettingsState.save(
+          EMPTY_GROUPS,
+          latestSettingsState.status === "ready" ? latestSettingsState.revision : "1",
+        );
+        await latestGlobalGroups.createGroup({ name: "Shared Core", color: "blue", icon: null });
+      });
+
+      const compactLayout = makeLayout(platform, platform !== "web");
+
+      try {
+        // 1. GroupEditorModal shows personal vs global scope banner cleanly
+        const personalEditorTree = await renderAndFlush(
+          <GroupEditorModal
+            open
+            group={null}
+            memberId="alice"
+            compactLayout={compactLayout.compact}
+            onClose={() => {}}
+            theme={previewHost.theme}
+          />,
+        );
+        assertNativeSafeTree(personalEditorTree.root, `GroupEditorModal[personal](${platform})`);
+        expect(
+          personalEditorTree.root.findAll(
+            (n) =>
+              n.type === Text &&
+              n.props?.children ===
+                lookupLocaleMessage("groupEditor.scopePersonalHint", { id: "alice" }),
+          ).length,
+        ).toBe(1);
+
+        const globalEditorTree = await renderAndFlush(
+          <GroupEditorModal
+            open
+            group={null}
+            memberId={null}
+            compactLayout={compactLayout.compact}
+            onClose={() => {}}
+            theme={previewHost.theme}
+          />,
+        );
+        assertNativeSafeTree(globalEditorTree.root, `GroupEditorModal[global](${platform})`);
+        expect(
+          globalEditorTree.root.findAll(
+            (n) =>
+              n.type === Text &&
+              n.props?.children === lookupLocaleMessage("groupEditor.scopeGlobalHint"),
+          ).length,
+        ).toBe(1);
+
+        // 2. MoveProjectModal shows personal scope hint + copy-from-team action and stays open after copying
+        const sampleProject = {
+          key: JSON.stringify(["mac-studio-01", "storefront"]),
+          title: "acme/storefront",
+        };
+        const onMoveCloseSpy = vi.fn();
+        const moveProjectTree = await renderAndFlush(
+          <MoveProjectModal
+            project={sampleProject}
+            memberId="alice"
+            onClose={onMoveCloseSpy}
+            onNewGroup={() => {}}
+            theme={previewHost.theme}
+          />,
+        );
+        assertNativeSafeTree(moveProjectTree.root, `MoveProjectModal[empty-personal](${platform})`);
+        expect(
+          moveProjectTree.root.findAll(
+            (n) =>
+              n.type === Text &&
+              n.props?.children === lookupLocaleMessage("moveGroup.scopePersonal", { id: "alice" }),
+          ).length,
+        ).toBe(1);
+
+        const copyChoice = moveProjectTree.root.findAll(
+          (n) =>
+            n.type === Pressable &&
+            (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+              enMessages.moveGroup.copyFromGlobal,
+        );
+        expect(copyChoice.length).toBe(1);
+        await act(async () => {
+          (copyChoice[0]!.props as { onPress: () => void }).onPress();
+          await Promise.resolve();
+        });
+        expect(onMoveCloseSpy).not.toHaveBeenCalled();
+        expect(
+          moveProjectTree.root.findAll(
+            (n) =>
+              n.type === Pressable &&
+              (n.props as { accessibilityLabel?: string }).accessibilityLabel === "Shared Core",
+          ).length,
+        ).toBe(1);
+
+        // 3. TeamCollabSidebar starter copy banner for member without personal groups ("bob")
+        setDefaultMemberId("bob");
+        updateSidebarPreferences({ groupBy: "project", collapsedByDefault: false });
+        const sidebarTree = await renderAndFlush(
+          <TeamCollabSidebar
+            theme={previewHost.theme}
+            layout={compactLayout}
+            active={{ workspace: null, agent: null }}
+            navigation={{
+              openWorkspace: () => {},
+              openAgent: () => {},
+              openTerminal: () => {},
+              openProject: () => {},
+            }}
+            dismiss={() => {}}
+          />,
+        );
+        assertNativeSafeTree(sidebarTree.root, `TeamCollabSidebar[copy-banner](${platform})`);
+
+        expect(
+          sidebarTree.root.findAll(
+            (n) =>
+              n.type === Text &&
+              n.props?.children === enMessages.sidebarView.personalGroupsEmptyBanner,
+          ).length,
+        ).toBe(1);
+
+        // Toolbar new group button reflects personal perspective
+        expect(
+          sidebarTree.root.findAll(
+            (n) =>
+              n.type === Pressable &&
+              (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+                lookupLocaleMessage("sidebarView.newPersonalGroupToolbar", { id: "bob" }),
+          ).length,
+        ).toBe(1);
+
+        // Dismiss banner for bob hides it for the current session
+        const dismissBannerBtn = sidebarTree.root.findAll(
+          (n) =>
+            n.type === Pressable &&
+            (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+              enMessages.sidebarView.personalGroupsDismissAction,
+        );
+        expect(dismissBannerBtn.length).toBe(1);
+        await act(async () => {
+          (dismissBannerBtn[0]!.props as { onPress: () => void }).onPress();
+        });
+        expect(
+          sidebarTree.root.findAll(
+            (n) =>
+              n.type === Text &&
+              n.props?.children === enMessages.sidebarView.personalGroupsEmptyBanner,
+          ).length,
+        ).toBe(0);
+
+        // Switch perspective to "carol" (also empty personal groups) and click copy action
+        await act(async () => {
+          setDefaultMemberId("carol");
+          await Promise.resolve();
+        });
+        const copyBannerBtn = sidebarTree.root.findAll(
+          (n) =>
+            n.type === Pressable &&
+            (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+              enMessages.sidebarView.personalGroupsCopyAction,
+        );
+        expect(copyBannerBtn.length).toBe(1);
+        await act(async () => {
+          (copyBannerBtn[0]!.props as { onPress: () => void }).onPress();
+          await Promise.resolve();
+        });
+        expect(toastMocks.show).toHaveBeenCalledWith(
+          lookupLocaleMessage("sidebarView.personalGroupsCopiedToast", { id: "carol" }),
+          { variant: "success" },
+        );
+        expect(
+          sidebarTree.root.findAll(
+            (n) =>
+              n.type === Text &&
+              n.props?.children === enMessages.sidebarView.personalGroupsEmptyBanner,
+          ).length,
+        ).toBe(0);
+      } finally {
+        await act(async () => {
+          await latestSettingsState.save(
+            EMPTY_GROUPS,
+            latestSettingsState.status === "ready" ? latestSettingsState.revision : "1",
+          );
+        });
+        resetSidebarPreferencesForTests();
+      }
+    },
+  );
 });

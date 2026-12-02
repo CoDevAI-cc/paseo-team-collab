@@ -47,25 +47,47 @@ export type Group = z.output<typeof GroupSchema>;
 
 export type GroupDraft = Omit<Group, "id" | "parentId">;
 
-export const GroupsDocumentSchema = z
-  .object({
-    groups: z
-      .array(GroupSchema)
-      .catch(() => [])
-      .default(() => []),
-    membership: z
-      .record(z.string(), z.string())
-      .catch(() => ({}))
-      .default(() => ({})),
-    projectOrder: z
-      .array(z.string())
-      .catch(() => [])
-      .default(() => []),
-  })
-  .refine((doc) => new Set(doc.groups.map((entry) => entry.id)).size === doc.groups.length, {
-    message: "Group ids must be unique",
-    path: ["groups"],
-  });
+const GroupsSliceBaseSchema = z.object({
+  groups: z
+    .array(GroupSchema)
+    .catch(() => [])
+    .default(() => []),
+  membership: z
+    .record(z.string(), z.string())
+    .catch(() => ({}))
+    .default(() => ({})),
+  projectOrder: z
+    .array(z.string())
+    .catch(() => [])
+    .default(() => []),
+});
+
+const UNIQUE_GROUP_IDS_ERROR = {
+  message: "Group ids must be unique",
+  path: ["groups"],
+};
+
+export const GroupsSliceSchema = GroupsSliceBaseSchema.refine(
+  (doc) => new Set(doc.groups.map((entry) => entry.id)).size === doc.groups.length,
+  UNIQUE_GROUP_IDS_ERROR,
+);
+
+export type GroupsSlice = z.output<typeof GroupsSliceSchema>;
+
+export const EMPTY_GROUPS_SLICE: GroupsSlice = GroupsSliceSchema.parse({});
+
+export const GroupsDocumentSchema = GroupsSliceBaseSchema.extend({
+  byMember: z
+    .record(
+      z.string(),
+      GroupsSliceSchema.catch(() => ({ groups: [], membership: {}, projectOrder: [] })),
+    )
+    .catch(() => ({}))
+    .default(() => ({})),
+}).refine(
+  (doc) => new Set(doc.groups.map((entry) => entry.id)).size === doc.groups.length,
+  UNIQUE_GROUP_IDS_ERROR,
+);
 
 /**
  * Host-scoped (shared across devices) custom project groups document.
@@ -86,33 +108,33 @@ export type GroupsDocument = z.output<typeof GroupsDocumentSchema>;
 export const EMPTY_GROUPS: GroupsDocument = groupsSettings.schema.parse({});
 
 /** The group a project belongs to, or null when ungrouped or its group no longer exists. */
-export function groupOfProject(doc: GroupsDocument, projectKey: string): Group | null {
+export function groupOfProject(doc: GroupsSlice, projectKey: string): Group | null {
   const groupId = doc.membership[projectKey];
   if (!groupId) return null;
   return doc.groups.find((entry) => entry.id === groupId) ?? null;
 }
 
 /** The group's parent when it is a valid 1-level subgroup (parent exists and is top-level); otherwise null. */
-export function parentOf(doc: GroupsDocument, group: Group): Group | null {
+export function parentOf(doc: GroupsSlice, group: Group): Group | null {
   if (!group.parentId || group.parentId === group.id) return null;
   const parent = doc.groups.find((entry) => entry.id === group.parentId);
   return parent && parent.parentId === null ? parent : null;
 }
 
 /** Groups shown at the top level, in display order: groups without a valid parent. */
-export function topLevelGroups(doc: GroupsDocument): Group[] {
+export function topLevelGroups(doc: GroupsSlice): Group[] {
   return doc.groups.filter((entry) => parentOf(doc, entry) === null);
 }
 
 /** A top-level group's 1-level subgroups, in display order. */
-export function subgroupsOf(doc: GroupsDocument, groupId: string): Group[] {
+export function subgroupsOf(doc: GroupsSlice, groupId: string): Group[] {
   return doc.groups.filter(
     (entry) => entry.parentId === groupId && parentOf(doc, entry)?.id === groupId,
   );
 }
 
 /** The top-level group a project shows under (its group, or that group's parent), or null when ungrouped. */
-export function topGroupOfProject(doc: GroupsDocument, projectKey: string): Group | null {
+export function topGroupOfProject(doc: GroupsSlice, projectKey: string): Group | null {
   const group = groupOfProject(doc, projectKey);
   return group ? (parentOf(doc, group) ?? group) : null;
 }
@@ -129,7 +151,7 @@ export function sortByProjectOrder<T>(
   return [...items].sort((a, b) => at(a) - at(b));
 }
 
-function resolveValidNewParentId(doc: GroupsDocument, rawParentId: string | null): string | null {
+function resolveValidNewParentId(doc: GroupsSlice, rawParentId: string | null): string | null {
   if (!rawParentId) return null;
   const parent = doc.groups.find((entry) => entry.id === rawParentId);
   // Enforce 1-level subgroup depth: parent must exist and be top-level itself.
@@ -137,12 +159,12 @@ function resolveValidNewParentId(doc: GroupsDocument, rawParentId: string | null
 }
 
 /** Appends a new top-level group or 1-level subgroup with a unique id. */
-export function createGroupInDoc(
-  doc: GroupsDocument,
+export function createGroupInDoc<T extends GroupsSlice>(
+  doc: T,
   draft: GroupDraft,
   id: string,
   parentId: string | null = null,
-): GroupsDocument {
+): T {
   const trimmedId = id.trim();
   const trimmedName = draft.name.trim();
   if (!trimmedId || !trimmedName) {
@@ -168,11 +190,7 @@ export function createGroupInDoc(
 }
 
 /** Updates a group's name, color, and icon while preserving its id and parentId. */
-export function updateGroupInDoc(
-  doc: GroupsDocument,
-  id: string,
-  draft: GroupDraft,
-): GroupsDocument {
+export function updateGroupInDoc<T extends GroupsSlice>(doc: T, id: string, draft: GroupDraft): T {
   const trimmedName = draft.name.trim();
   if (!trimmedName) {
     return doc;
@@ -195,7 +213,7 @@ export function updateGroupInDoc(
  * Deletes a group. A subgroup's projects promote up to its parent group;
  * a top-level group's projects become ungrouped and its subgroups become top-level.
  */
-export function deleteGroupInDoc(doc: GroupsDocument, id: string): GroupsDocument {
+export function deleteGroupInDoc<T extends GroupsSlice>(doc: T, id: string): T {
   const target = doc.groups.find((entry) => entry.id === id);
   if (!target) {
     return doc;
@@ -222,11 +240,11 @@ export function deleteGroupInDoc(doc: GroupsDocument, id: string): GroupsDocumen
  * Makes a group a 1-level subgroup of `parentId` (or top-level when null).
  * Rejects self-parenting, non-existent/subgroup parents, or moving a group that already has subgroups.
  */
-export function moveGroupInDoc(
-  doc: GroupsDocument,
+export function moveGroupInDoc<T extends GroupsSlice>(
+  doc: T,
   id: string,
   parentId: string | null,
-): GroupsDocument {
+): T {
   const moved = doc.groups.find((entry) => entry.id === id);
   if (!moved || moved.parentId === parentId) {
     return doc;
@@ -248,11 +266,11 @@ export function moveGroupInDoc(
 }
 
 /** Moves a group to `index` in `doc.groups` display order. */
-export function reorderGroupInDoc(
-  doc: GroupsDocument,
+export function reorderGroupInDoc<T extends GroupsSlice>(
+  doc: T,
   id: string,
   targetIndex: number,
-): GroupsDocument {
+): T {
   const moved = doc.groups.find((entry) => entry.id === id);
   if (!moved) {
     return doc;
@@ -266,11 +284,11 @@ export function reorderGroupInDoc(
 }
 
 /** Moves a group one step up (-1) or down (+1) among its sibling groups at the same hierarchy level. */
-export function moveGroupStepInDoc(
-  doc: GroupsDocument,
+export function moveGroupStepInDoc<T extends GroupsSlice>(
+  doc: T,
   id: string,
   direction: -1 | 1,
-): GroupsDocument {
+): T {
   const target = doc.groups.find((entry) => entry.id === id);
   if (!target) {
     return doc;
@@ -298,11 +316,11 @@ export function moveGroupStepInDoc(
 }
 
 /** Assigns a project to `groupId`, or ungroups it when `groupId` is null. */
-export function moveProjectInDoc(
-  doc: GroupsDocument,
+export function moveProjectInDoc<T extends GroupsSlice>(
+  doc: T,
   projectKey: string,
   groupId: string | null,
-): GroupsDocument {
+): T {
   if (groupId !== null && !doc.groups.some((entry) => entry.id === groupId)) {
     return doc;
   }
@@ -317,13 +335,13 @@ export function moveProjectInDoc(
  * Moves and/or reorders `projectKey` into `targetGroupId` at `targetIndex` within
  * `visibleSiblingKeys`, preserving the relative order of projects in other groups.
  */
-export function reorderProjectInDoc(
-  doc: GroupsDocument,
+export function reorderProjectInDoc<T extends GroupsSlice>(
+  doc: T,
   projectKey: string,
   targetGroupId: string | null,
   visibleSiblingKeys: readonly string[],
   targetIndex: number,
-): GroupsDocument {
+): T {
   if (targetGroupId !== null && !doc.groups.some((entry) => entry.id === targetGroupId)) {
     return doc;
   }
@@ -360,5 +378,98 @@ export function reorderProjectInDoc(
       ...nextSiblings,
       ...preservedOthers.slice(anchorIdx),
     ],
+  };
+}
+
+/** Normalizes a scope member ID (`trim` -> non-empty string, otherwise `null` for global scope). */
+export function normalizeGroupScopeMemberId(memberId: string | null | undefined): string | null {
+  if (typeof memberId !== "string") {
+    return null;
+  }
+  const trimmed = memberId.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/** Resolves either the global slice (`memberId` empty) or a member's isolated slice. */
+export function resolveGroupsSlice(
+  doc: GroupsDocument,
+  memberId: string | null | undefined,
+): GroupsSlice {
+  const normalized = normalizeGroupScopeMemberId(memberId);
+  if (normalized === null) {
+    return {
+      groups: doc.groups,
+      membership: doc.membership,
+      projectOrder: doc.projectOrder,
+    };
+  }
+  return Object.hasOwn(doc.byMember, normalized) ? doc.byMember[normalized]! : EMPTY_GROUPS_SLICE;
+}
+
+/** Returns true when a slice has any groups, project memberships, or custom project ordering. */
+export function hasGroupsData(slice: GroupsSlice): boolean {
+  return (
+    slice.groups.length > 0 ||
+    Object.keys(slice.membership).length > 0 ||
+    slice.projectOrder.length > 0
+  );
+}
+
+/** Returns true when a slice has any defined groups or project memberships. */
+export function hasGroupsOrMembership(slice: GroupsSlice): boolean {
+  return slice.groups.length > 0 || Object.keys(slice.membership).length > 0;
+}
+
+/** Applies `patch` to either the global slice or `byMember[normalized]`, returning `doc` on no-op. */
+export function patchGroupSliceInDoc(
+  doc: GroupsDocument,
+  memberId: string | null | undefined,
+  patch: (slice: GroupsSlice) => GroupsSlice,
+): GroupsDocument {
+  const normalized = normalizeGroupScopeMemberId(memberId);
+  const currentSlice = resolveGroupsSlice(doc, normalized);
+  const nextSlice = patch(currentSlice);
+  if (nextSlice === currentSlice) {
+    return doc;
+  }
+  if (normalized === null) {
+    return {
+      ...doc,
+      groups: nextSlice.groups,
+      membership: nextSlice.membership,
+      projectOrder: nextSlice.projectOrder,
+    };
+  }
+  return {
+    ...doc,
+    byMember: {
+      ...doc.byMember,
+      [normalized]: nextSlice,
+    },
+  };
+}
+
+/** Deep-copies the global slice (`groups`, `membership`, `projectOrder`) into `byMember[normalized]`. */
+export function copyGlobalGroupsToMemberInDoc(
+  doc: GroupsDocument,
+  memberId: string | null | undefined,
+): GroupsDocument {
+  const normalized = normalizeGroupScopeMemberId(memberId);
+  if (normalized === null || !hasGroupsData(doc)) {
+    return doc;
+  }
+  return {
+    ...doc,
+    byMember: {
+      ...doc.byMember,
+      [normalized]: {
+        groups: doc.groups.map((entry) => ({
+          ...entry,
+          icon: entry.icon ? { ...entry.icon } : null,
+        })),
+        membership: { ...doc.membership },
+        projectOrder: [...doc.projectOrder],
+      },
+    },
   };
 }

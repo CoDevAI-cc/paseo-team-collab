@@ -309,7 +309,15 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     localHostIds,
   } = useAggregatedSidebarWorkspaces(30_000, actingMemberId);
 
-  const { groups: groupsDoc, moveProject, reorderProject } = useGroups();
+  const {
+    groups: groupsDoc,
+    scopeMemberId,
+    hasGlobalGroups,
+    hasPersonalGroups,
+    copyGlobalToPersonal,
+    moveProject,
+    reorderProject,
+  } = useGroups(actingMemberId);
   const { state: appearanceState, projectAppearance, setProjectAppearance } = useAppearance();
 
   const [groupEditorState, setGroupEditorState] = useState<{
@@ -329,6 +337,19 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const [editingProjectAppearance, setEditingProjectAppearance] = useState<ProjectTarget | null>(
     null,
   );
+  const [dismissedCopyBannerMembers, setDismissedCopyBannerMembers] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [copyingGlobalGroups, setCopyingGlobalGroups] = useState(false);
+
+  useEffect(() => {
+    setGroupEditorState((prev) =>
+      prev.open ? { open: false, group: null, parentId: null, assignProjectKey: null } : prev,
+    );
+    setGroupMenuId(null);
+    setMovingGroup(null);
+    setMovingProject(null);
+  }, [actingMemberId, scopeMemberId]);
 
   const [quickFilter, setQuickFilter] = useState<SidebarQuickFilter>(() =>
     resolveInitialSidebarQuickFilter(actingMemberId),
@@ -2101,6 +2122,38 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     [closeAllMenus],
   );
 
+  const handleCopyGlobalToPersonal = useCallback(async () => {
+    if (!scopeMemberId || copyingGlobalGroups) {
+      return;
+    }
+    setCopyingGlobalGroups(true);
+    try {
+      const ok = await copyGlobalToPersonal();
+      if (ok) {
+        toast.show(t("sidebarView.personalGroupsCopiedToast", { id: scopeMemberId }), {
+          variant: "success",
+        });
+      } else {
+        toast.error(t("sidebarView.personalGroupsCopyFailedToast"));
+      }
+    } catch {
+      toast.error(t("sidebarView.personalGroupsCopyFailedToast"));
+    } finally {
+      setCopyingGlobalGroups(false);
+    }
+  }, [copyGlobalToPersonal, copyingGlobalGroups, scopeMemberId, t, toast]);
+
+  const handleDismissCopyBanner = useCallback((memberKey: string) => {
+    setDismissedCopyBannerMembers((prev) => {
+      if (prev.has(memberKey)) {
+        return prev;
+      }
+      const next = new Set(prev);
+      next.add(memberKey);
+      return next;
+    });
+  }, []);
+
   const handleSetGroupProjectsCollapsed = useCallback(
     (collapseIds: readonly string[], shouldCollapse: boolean) => {
       if (collapseIds.length === 0) return;
@@ -2522,6 +2575,15 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     theme,
   ]);
 
+  const showPersonalGroupsCopyBanner =
+    prefs.groupBy === "project" &&
+    !isSearchOrFilterActive &&
+    !batchMode &&
+    scopeMemberId !== null &&
+    !hasPersonalGroups &&
+    hasGlobalGroups &&
+    !dismissedCopyBannerMembers.has(scopeMemberId);
+
   const scrollEntries = useMemo(() => {
     const entries: Array<{
       key: string;
@@ -2652,6 +2714,59 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             ),
           });
         }
+      }
+
+      if (showPersonalGroupsCopyBanner && scopeMemberId) {
+        entries.push({
+          key: `personal-copy-banner:${scopeMemberId}`,
+          sticky: false,
+          zIndex: 26,
+          node: (
+            <View
+              style={[
+                styles.personalCopyBanner,
+                {
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.border,
+                },
+              ]}
+            >
+              <View style={styles.personalCopyBannerTop}>
+                <Icon name="Copy" size={13} color={theme.colors.foregroundMuted} />
+                <Text
+                  style={[styles.personalCopyBannerText, { color: theme.colors.foregroundMuted }]}
+                >
+                  {t("sidebarView.personalGroupsEmptyBanner")}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("sidebarView.personalGroupsDismissAction")}
+                  hitSlop={10}
+                  onPress={() => handleDismissCopyBanner(scopeMemberId)}
+                  style={({ pressed }) => [
+                    styles.personalCopyDismissBtn,
+                    pressed && styles.pressedDim,
+                  ]}
+                >
+                  <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+                </Pressable>
+              </View>
+              <View style={styles.personalCopyBannerActions}>
+                <ActionButton
+                  label={t("sidebarView.personalGroupsCopyAction")}
+                  icon="Copy"
+                  variant="secondary"
+                  compactSize
+                  disabled={copyingGlobalGroups}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => void handleCopyGlobalToPersonal()}
+                />
+              </View>
+            </View>
+          ),
+        });
+        cursorY += 68;
       }
 
       const activeMenuPrefix = activeRowMenuKey
@@ -3231,11 +3346,14 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     closeAllMenus,
     collapsedSet,
     connectedHostCount,
+    copyingGlobalGroups,
     densityMetrics.sectionHeaderFontSize,
     densityMetrics.sectionRowsPaddingHorizontal,
     emptyStateView,
     estimatedRowHeight,
     expandedGroups,
+    handleCopyGlobalToPersonal,
+    handleDismissCopyBanner,
     handleDropProjectOnGroup,
     handleDropProjectOnProject,
     handleDropSectionOnSection,
@@ -3253,6 +3371,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     isSectionDragMode,
     isSearchOrFilterActive,
     labelColorsByHost,
+    layout.compact,
     mono,
     pinnedSplit,
     prefs.groupBy,
@@ -3268,8 +3387,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     resolveProjectRefForBucket,
     resolveProjectRefForSection,
     resolveSectionTitle,
+    scopeMemberId,
     sectionCapFor,
     sections,
+    showPersonalGroupsCopyBanner,
     t,
     theme,
     viewportStore,
@@ -3482,7 +3603,11 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             {prefs.groupBy === "project" && !batchMode ? (
               <ToolbarIconButton
                 icon="FolderPlus"
-                label={t("sidebarView.newGroupToolbar")}
+                label={
+                  scopeMemberId
+                    ? t("sidebarView.newPersonalGroupToolbar", { id: scopeMemberId })
+                    : t("sidebarView.newGroupToolbar")
+                }
                 isCompactOrTouch={isCompactOrTouch}
                 theme={theme}
                 onPress={() => handleOpenNewGroupModal(null, null)}
@@ -4213,6 +4338,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         group={groupEditorState.group}
         parentId={groupEditorState.parentId}
         assignProjectKey={groupEditorState.assignProjectKey}
+        memberId={actingMemberId}
         compactLayout={layout.compact}
         onClose={() =>
           setGroupEditorState({ open: false, group: null, parentId: null, assignProjectKey: null })
@@ -4228,6 +4354,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         collapsedGroups={collapsedSet}
         canMoveUp={menuGroupMeta.canMoveUp}
         canMoveDown={menuGroupMeta.canMoveDown}
+        memberId={actingMemberId}
         compactLayout={layout.compact}
         onSetCollapsed={handleSetGroupProjectsCollapsed}
         onEdit={handleOpenEditGroupModal}
@@ -4245,6 +4372,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
       <MoveGroupModal
         group={movingGroup}
+        memberId={actingMemberId}
         onBack={(grp) => {
           setMovingGroup(null);
           setGroupMenuId(grp.id);
@@ -4282,6 +4410,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
       <MoveProjectModal
         project={movingProject}
+        memberId={actingMemberId}
         onBack={(proj) => {
           setMovingProject(null);
           if (projectTree) {
@@ -6724,6 +6853,40 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "flex-end",
     gap: 6,
+  },
+  personalCopyBanner: {
+    marginHorizontal: 4,
+    marginTop: 4,
+    marginBottom: 8,
+    padding: 8,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 8,
+  },
+  personalCopyBannerTop: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  personalCopyBannerText: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  personalCopyDismissBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  personalCopyBannerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: 8,
   },
   dropConfirmBanner: {
     marginHorizontal: 8,

@@ -360,6 +360,7 @@ export const GroupEditorModal = memo(function GroupEditorModal({
   group,
   parentId = null,
   assignProjectKey = null,
+  memberId,
   compactLayout,
   onClose,
   theme,
@@ -368,12 +369,13 @@ export const GroupEditorModal = memo(function GroupEditorModal({
   group: Group | null;
   parentId?: string | null;
   assignProjectKey?: string | null;
+  memberId?: string | null;
   compactLayout: boolean;
   onClose(): void;
   theme: PluginTheme;
 }) {
   const { t } = useTranslation(messages);
-  const { state, createGroup, updateGroup } = useGroups();
+  const { state, scopeMemberId, createGroup, updateGroup } = useGroups(memberId);
   const [draft, setDraft] = useState<GroupDraft>(EMPTY_DRAFT);
   const [emoji, setEmoji] = useState("");
   const [busy, setBusy] = useState(false);
@@ -439,6 +441,27 @@ export const GroupEditorModal = memo(function GroupEditorModal({
       }}
     >
       <Modal.Content contentContainerStyle={styles.modalContent}>
+        <View
+          style={[
+            styles.scopeBanner,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <Icon
+            name={scopeMemberId ? "User" : "Users"}
+            size={13}
+            color={theme.colors.foregroundMuted}
+          />
+          <Text style={[styles.scopeBannerText, { color: theme.colors.foregroundMuted }]}>
+            {scopeMemberId
+              ? t("groupEditor.scopePersonalHint", { id: scopeMemberId })
+              : t("groupEditor.scopeGlobalHint")}
+          </Text>
+        </View>
+
         <View>
           <FieldLabel title={t("groupEditor.nameField")} theme={theme} />
           <TextInput
@@ -635,6 +658,21 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
     paddingVertical: 16,
     gap: 16,
+  },
+  scopeBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  scopeBannerText: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 12,
+    lineHeight: 16,
   },
   nameInput: {
     minHeight: 34,

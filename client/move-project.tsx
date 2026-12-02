@@ -112,27 +112,42 @@ const GroupChoice = memo(function GroupChoice({
 /** Move a project into a group, a 1-level subgroup, or ungrouped. */
 export const MoveProjectModal = memo(function MoveProjectModal({
   project,
+  memberId,
   onBack,
   onClose,
   onNewGroup,
   theme,
 }: {
   project: ProjectTarget | null;
+  memberId?: string | null;
   onBack?(project: ProjectTarget): void;
   onClose(): void;
   onNewGroup(project: ProjectTarget): void;
   theme: PluginTheme;
 }) {
   const { t } = useTranslation(messages);
-  const { state, groups, moveProject } = useGroups();
+  const {
+    state,
+    groups,
+    scopeMemberId,
+    hasGlobalGroups,
+    hasPersonalGroups,
+    copyGlobalToPersonal,
+    moveProject,
+  } = useGroups(memberId);
   const [busy, setBusy] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
 
   useEffect(() => {
     setBusy(false);
-  }, [project]);
+    setCopyError(null);
+  }, [project, scopeMemberId]);
 
   const current = project ? (groupOfProject(groups, project.key)?.id ?? null) : null;
   const disabled = state.status !== "ready" || busy;
+  const topGroups = topLevelGroups(groups);
+  const canCopyFromGlobal =
+    scopeMemberId !== null && !hasPersonalGroups && hasGlobalGroups && topGroups.length === 0;
 
   const choose = async (groupId: string | null) => {
     if (!project) return;
@@ -140,10 +155,27 @@ export const MoveProjectModal = memo(function MoveProjectModal({
       onClose();
       return;
     }
+    setCopyError(null);
     setBusy(true);
     const ok = await moveProject(project.key, groupId);
     setBusy(false);
     if (ok) onClose();
+  };
+
+  const handleCopyFromGlobal = async () => {
+    if (disabled) return;
+    setCopyError(null);
+    setBusy(true);
+    try {
+      const ok = await copyGlobalToPersonal();
+      if (!ok) {
+        setCopyError(t("moveGroup.copyFailed"));
+      }
+    } catch {
+      setCopyError(t("moveGroup.copyFailed"));
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -162,7 +194,20 @@ export const MoveProjectModal = memo(function MoveProjectModal({
       }}
     >
       <Modal.Content contentContainerStyle={styles.content}>
-        {topLevelGroups(groups).map((group) => (
+        <View style={styles.scopeHintRow}>
+          <Icon
+            name={scopeMemberId ? "User" : "Users"}
+            size={12}
+            color={theme.colors.foregroundMuted}
+          />
+          <Text style={[styles.scopeHintText, { color: theme.colors.foregroundMuted }]}>
+            {scopeMemberId
+              ? t("moveGroup.scopePersonal", { id: scopeMemberId })
+              : t("moveGroup.scopeGlobal")}
+          </Text>
+        </View>
+
+        {topGroups.map((group) => (
           <View key={group.id} style={styles.groupBlock}>
             <GroupChoice
               group={group}
@@ -209,9 +254,20 @@ export const MoveProjectModal = memo(function MoveProjectModal({
           leading={<Icon name="Plus" color={theme.colors.foregroundMuted} size={14} />}
         />
 
-        {state.saveError ? (
+        {canCopyFromGlobal ? (
+          <ChoiceRow
+            label={t("moveGroup.copyFromGlobal")}
+            selected={false}
+            disabled={disabled}
+            onPress={() => void handleCopyFromGlobal()}
+            theme={theme}
+            leading={<Icon name="Copy" color={theme.colors.foregroundMuted} size={14} />}
+          />
+        ) : null}
+
+        {state.saveError || copyError ? (
           <Text style={[styles.errorText, { color: theme.colors.statusDanger }]}>
-            {state.saveError}
+            {state.saveError || copyError}
           </Text>
         ) : null}
       </Modal.Content>
@@ -222,17 +278,19 @@ export const MoveProjectModal = memo(function MoveProjectModal({
 /** Move a 1-level subgroup under another top-level group, or promote it to top-level. */
 export const MoveGroupModal = memo(function MoveGroupModal({
   group,
+  memberId,
   onBack,
   onClose,
   theme,
 }: {
   group: Group | null;
+  memberId?: string | null;
   onBack?(group: Group): void;
   onClose(): void;
   theme: PluginTheme;
 }) {
   const { t } = useTranslation(messages);
-  const { state, groups, moveGroup } = useGroups();
+  const { state, groups, moveGroup } = useGroups(memberId);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -304,6 +362,20 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 12,
     gap: 2,
+  },
+  scopeHintRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingTop: 2,
+    paddingBottom: 6,
+  },
+  scopeHintText: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 11,
+    lineHeight: 16,
   },
   groupBlock: {
     gap: 2,
