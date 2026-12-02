@@ -1532,19 +1532,37 @@ export default function contribute(
     return crossHostHandoff.startTransfer(input, paseo);
   });
 
+  let lastUsageRepoSyncAtMs = 0;
+  let inFlightUsageRepoSync: Promise<void> | null = null;
+
   // 5. Usage Query RPC
   server.handle(teamCollabUsageQueryRpc, async (input, { paseo }) => {
-    try {
-      const entries = await listAllWorkspaces(paseo);
-      for (const ws of entries) {
-        if (ws.archivingAt) continue;
-        const dir = ws.workspaceDirectory ?? ws.projectRootPath;
-        if (dir) {
-          usageLedger.registerRepoDirectory(dir);
+    const now = Date.now();
+    if (inFlightUsageRepoSync) {
+      await inFlightUsageRepoSync;
+    } else if (now - lastUsageRepoSyncAtMs >= 30_000) {
+      let syncTask: Promise<void> | null = null;
+      syncTask = (async () => {
+        try {
+          const entries = await listAllWorkspaces(paseo);
+          for (const ws of entries) {
+            if (ws.archivingAt) continue;
+            const dir = ws.workspaceDirectory ?? ws.projectRootPath;
+            if (dir) {
+              usageLedger.registerRepoDirectory(dir);
+            }
+          }
+          lastUsageRepoSyncAtMs = Date.now();
+        } catch {
+          // Ignore workspace discovery errors during query
+        } finally {
+          if (inFlightUsageRepoSync === syncTask) {
+            inFlightUsageRepoSync = null;
+          }
         }
-      }
-    } catch {
-      // Ignore workspace discovery errors during query
+      })();
+      inFlightUsageRepoSync = syncTask;
+      await syncTask;
     }
     const result = await usageLedger.queryUsage(input);
     return {

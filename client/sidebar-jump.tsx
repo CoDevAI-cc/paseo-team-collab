@@ -79,16 +79,23 @@ function directionFor(rowTop: number, geometry: RowGeometry): OffscreenDirection
   return null;
 }
 
+export interface JumpRowFallback {
+  getEstimatedOffsetY?: () => number | null;
+  getViewportHeight?: () => number;
+  rowHeight?: number;
+}
+
 /**
  * Tracks whether a row (by ref) sits outside the visible bounds of a ScrollView and
  * scrolls it back into view. Geometry is re-measured via measureInWindow after mount,
  * layout, content-size, and scroll-settle events; direction is derived arithmetically
- * between measurements.
+ * between measurements. Supports estimated offscreen geometry when rows are virtualized.
  */
 export function useJumpToRow(
   scrollRef: RefObject<ScrollableNode | null>,
   enabled: boolean,
   rowKey: string | null,
+  fallback?: JumpRowFallback,
 ): JumpTracker {
   const rowRef = useRef<unknown>(null);
   const scrollYRef = useRef(0);
@@ -96,6 +103,8 @@ export function useJumpToRow(
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const enabledRef = useRef(enabled);
   enabledRef.current = enabled;
+  const fallbackRef = useRef(fallback);
+  fallbackRef.current = fallback;
   const reduceMotion = useReduceMotion();
   const [offscreen, setOffscreen] = useState<OffscreenDirection>(null);
 
@@ -107,7 +116,28 @@ export function useJumpToRow(
     }
     void Promise.all([measureSpan(rowRef.current), measureSpan(scrollRef.current)]).then(
       ([row, list]) => {
-        if (!row || !list || row.height <= 0 || list.height <= 0) {
+        if (!row) {
+          const estimatedTop = fallbackRef.current?.getEstimatedOffsetY?.() ?? null;
+          const listHeight =
+            list && list.height > 0
+              ? list.height
+              : (fallbackRef.current?.getViewportHeight?.() ?? 0);
+          const estRowHeight = fallbackRef.current?.rowHeight ?? 48;
+          if (estimatedTop !== null && listHeight > 0 && estRowHeight > 0) {
+            const estimatedGeometry: RowGeometry = {
+              rowTopInContent: estimatedTop,
+              rowHeight: estRowHeight,
+              listHeight,
+            };
+            geometryRef.current = estimatedGeometry;
+            setOffscreen(directionFor(estimatedTop - scrollYRef.current, estimatedGeometry));
+            return;
+          }
+          geometryRef.current = null;
+          setOffscreen(null);
+          return;
+        }
+        if (!list || row.height <= 0 || list.height <= 0) {
           geometryRef.current = null;
           setOffscreen(null);
           return;
@@ -155,14 +185,30 @@ export function useJumpToRow(
   const jump = useCallback(() => {
     void Promise.all([measureSpan(rowRef.current), measureSpan(scrollRef.current)]).then(
       ([row, list]) => {
-        if (!row || !list || list.height <= 0) {
+        if (row && list && list.height > 0) {
+          const targetY = Math.max(
+            0,
+            Math.round(
+              scrollYRef.current + (row.y - list.y) - Math.max(0, (list.height - row.height) / 2),
+            ),
+          );
+          scrollRef.current?.scrollTo?.({ y: targetY, animated: !reduceMotion });
+          scheduleRemeasure(JUMP_SETTLE_MS);
           return;
         }
+
+        const estimatedTop = fallbackRef.current?.getEstimatedOffsetY?.() ?? null;
+        if (estimatedTop === null) {
+          return;
+        }
+        const listHeight =
+          list && list.height > 0
+            ? list.height
+            : (fallbackRef.current?.getViewportHeight?.() ?? 400);
+        const estRowHeight = fallbackRef.current?.rowHeight ?? 48;
         const targetY = Math.max(
           0,
-          Math.round(
-            scrollYRef.current + (row.y - list.y) - Math.max(0, (list.height - row.height) / 2),
-          ),
+          Math.round(estimatedTop - Math.max(0, (listHeight - estRowHeight) / 2)),
         );
         scrollRef.current?.scrollTo?.({ y: targetY, animated: !reduceMotion });
         scheduleRemeasure(JUMP_SETTLE_MS);

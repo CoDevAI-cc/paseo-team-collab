@@ -73,6 +73,7 @@ import {
   deepJsonEqual,
   makeWorkspaceKey,
   resolveWorkspaceTopUrgencyBadge,
+  stringArraysEqual,
   type SidebarAgentStatus,
   type SidebarWorkspaceItem,
   type SidebarWorkspaceTriageSummary,
@@ -88,7 +89,7 @@ import {
   useTeamCollabHosts,
   type TeamCollabHostEntry,
 } from "./host-registry.js";
-import { getDeviceReaderId, readLocalHostIds, useSidebarPreferences } from "./web.js";
+import { getDeviceReaderId, readLocalHostIds, useSidebarPreferenceSelector } from "./web.js";
 import {
   getLiveWorkspaceRecord,
   getRosterRefreshVersion,
@@ -2836,7 +2837,7 @@ export function useAggregatedSidebarWorkspaces(
 
   const hosts = useHosts();
   const teamHosts = useTeamCollabHosts();
-  const [prefs] = useSidebarPreferences();
+  const pinnedKeys = useSidebarPreferenceSelector((p) => p.pinnedKeys, stringArraysEqual);
   const rosterRefreshVersion = useRosterRefreshVersion();
 
   const hostLabelMapForTriage = useMemo(
@@ -3280,7 +3281,7 @@ export function useAggregatedSidebarWorkspaces(
     [federatedTriage],
   );
 
-  const pinnedSet = useMemo(() => new Set(prefs.pinnedKeys), [prefs.pinnedKeys]);
+  const pinnedSet = useMemo(() => new Set(pinnedKeys), [pinnedKeys]);
 
   const prevItemsByKeyRef = useRef<Map<string, SidebarWorkspaceItem>>(new Map());
   const prevItemsArrayRef = useRef<readonly SidebarWorkspaceItem[]>([]);

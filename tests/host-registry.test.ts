@@ -77,7 +77,9 @@ import {
   togglePinnedWorkspace,
   updateSidebarPreferences,
   useDefaultMemberId,
+  useSidebarPreferenceSelector,
   useSidebarPreferences,
+  useSoundPreferences,
 } from "../client/web.js";
 
 function makeSnapshot(hostId: string): TeamCollabSidebarSnapshotOutput {
@@ -3012,6 +3014,68 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
       reg.dispose();
       resetRemoteWorkspacesForTests();
       vi.useRealTimers();
+    }
+  });
+
+  it("useSidebarPreferenceSelector ignores unrelated preference updates", async () => {
+    resetSidebarPreferencesForTests();
+    let groupByRenderCount = 0;
+    let soundRenderCount = 0;
+    let lastGroupBy = "";
+
+    function GroupByOnlyConsumer() {
+      groupByRenderCount += 1;
+      lastGroupBy = useSidebarPreferenceSelector((p) => p.groupBy);
+      return null;
+    }
+
+    function SoundOnlyConsumer() {
+      soundRenderCount += 1;
+      useSoundPreferences();
+      return null;
+    }
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(
+            React.Fragment,
+            null,
+            React.createElement(GroupByOnlyConsumer),
+            React.createElement(SoundOnlyConsumer),
+          ),
+        );
+      });
+      const initialGroupByRenders = groupByRenderCount;
+      const initialSoundRenders = soundRenderCount;
+      expect(lastGroupBy).toBe("owner");
+
+      // Changing soundPrefs must NOT re-render a consumer subscribed only to groupBy
+      await act(async () => {
+        updateSidebarPreferences({
+          soundPrefs: {
+            ...getSidebarPreferences().soundPrefs,
+            muted: true,
+          },
+        });
+      });
+      expect(groupByRenderCount).toBe(initialGroupByRenders);
+      expect(soundRenderCount).toBeGreaterThan(initialSoundRenders);
+      const afterSoundUpdateRenders = soundRenderCount;
+
+      // Changing groupBy SHOULD re-render GroupByOnlyConsumer but MUST NOT re-render SoundOnlyConsumer
+      await act(async () => {
+        updateSidebarPreferences({ groupBy: "project" });
+      });
+      expect(groupByRenderCount).toBeGreaterThan(initialGroupByRenders);
+      expect(lastGroupBy).toBe("project");
+      expect(soundRenderCount).toBe(afterSoundUpdateRenders);
+    } finally {
+      await act(async () => {
+        renderer?.unmount();
+      });
+      resetSidebarPreferencesForTests();
     }
   });
 });

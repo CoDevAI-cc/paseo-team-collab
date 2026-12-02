@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import contribute from "../index.server.js";
 import {
@@ -2663,6 +2663,38 @@ describe("UsageLedger (node:sqlite) & full plugin integration", () => {
     expect(transferCnt).toBe(0);
     expect(handoffIds).toEqual(["ho_2"]); // latest event preserved even if old
     expect(annIds).toEqual(["ann_open"]); // open annotation preserved, old resolved pruned
+
+    ledger.close();
+  });
+
+  it("caches resolved git common-dir across repeated queryUsage calls without re-running rev-parse", async () => {
+    const repoDir = path.join(tempRoot, "repo-commit-cache");
+    fs.mkdirSync(repoDir, { recursive: true });
+    git(repoDir, ["init", "-b", "main"]);
+    git(repoDir, ["config", "user.name", "Alice"]);
+    git(repoDir, ["config", "user.email", "alice@team.local"]);
+    fs.writeFileSync(path.join(repoDir, "a.txt"), "hello\n", "utf8");
+    git(repoDir, ["add", "a.txt"]);
+    git(repoDir, ["commit", "-m", "init"]);
+
+    const ledger = new UsageLedger({ dataDir });
+    ledger.registerRepoDirectory(repoDir);
+
+    const resolveSpy = vi.spyOn(
+      ledger as unknown as {
+        resolveRepoCommonDir: (dir: string, now: number) => Promise<string | null>;
+      },
+      "resolveRepoCommonDir",
+    );
+
+    const first = await ledger.queryUsage({ limitTurns: 10 });
+    expect(resolveSpy).toHaveBeenCalledTimes(1);
+    const cacheMap = (ledger as unknown as { commonRepoDirCache: Map<string, unknown> })
+      .commonRepoDirCache;
+    expect(cacheMap.size).toBe(1);
+
+    const second = await ledger.queryUsage({ limitTurns: 10 });
+    expect(second.totals.commitCount).toBe(first.totals.commitCount);
 
     ledger.close();
   });
