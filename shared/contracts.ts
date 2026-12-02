@@ -1460,6 +1460,7 @@ export const WorkspaceUsageBriefSchema = z.object({
   outputTokens: z.number().int().nonnegative(),
   totalCostUsd: z.number().nonnegative(),
   todayCostUsd: z.number().nonnegative(),
+  totalDurationMs: z.number().nonnegative().optional(),
   commitCount: z.number().int().nonnegative().default(0),
   lastTurnAt: z.string().nullable(),
   lastResultSummary: z.string().nullable().optional(),

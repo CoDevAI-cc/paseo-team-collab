@@ -737,12 +737,55 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
     expect(getTooltips()).toHaveLength(1);
     expect(getTooltips()[0]).toBe(secondRoot);
     expect(secondRoot.children[0]).toBe(cardNodeBefore);
-    expect(cardNodeBefore.children[0].textContent).toBe("Workspace Two Renamed");
+    const headerRow = cardNodeBefore.children[0];
+    expect(headerRow.children[0].textContent).toBe("Workspace Two Renamed");
+    const closeButton = headerRow.children[1];
+    expect(closeButton.textContent).toBe("×");
 
     // Pressing Escape dismisses the active hover card immediately
     fakeWindow.dispatch("keydown", { key: "Escape" });
     expect(getTooltips()).toHaveLength(0);
     expect(secondDismissed).toBe(1);
+
+    // Clicking the close button (×) dismisses the hover card
+    let thirdDismissed = 0;
+    showFloatingDetailCard({
+      anchor: { x: 20, y: 120, width: 240, height: 36 },
+      title: "Workspace Three",
+      ariaLabel: "Workspace Three — Details",
+      closeAriaLabel: "Close",
+      rows: [{ label: "Status", value: "Idle" }],
+      labels: [],
+      colors: TEST_CARD_COLORS,
+      onDismiss: () => {
+        thirdDismissed += 1;
+      },
+    });
+    expect(getTooltips()).toHaveLength(1);
+    const thirdCloseButton = getTooltips()[0].children[0].children[0].children[1];
+    for (const fn of thirdCloseButton.listeners.get("click") ?? []) {
+      fn({});
+    }
+    expect(getTooltips()).toHaveLength(0);
+    expect(thirdDismissed).toBe(1);
+
+    // Clicking outside the hover card dismisses it
+    let fourthDismissed = 0;
+    showFloatingDetailCard({
+      anchor: { x: 20, y: 160, width: 240, height: 36 },
+      title: "Workspace Four",
+      ariaLabel: "Workspace Four — Details",
+      rows: [{ label: "Status", value: "Idle" }],
+      labels: [],
+      colors: TEST_CARD_COLORS,
+      onDismiss: () => {
+        fourthDismissed += 1;
+      },
+    });
+    expect(getTooltips()).toHaveLength(1);
+    fakeWindow.dispatch("pointerdown", { target: fakeDocument.body });
+    expect(getTooltips()).toHaveLength(0);
+    expect(fourthDismissed).toBe(1);
 
     handle1.close();
   });
