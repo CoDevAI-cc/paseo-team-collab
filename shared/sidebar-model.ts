@@ -33,7 +33,7 @@ import {
   subgroupsOf,
   topLevelGroups,
   type Group,
-  type GroupsDocument,
+  type GroupsSlice,
 } from "./groups.js";
 
 export type SidebarGroupBy = "owner" | "host" | "project" | "pr" | "status" | "label" | "none";
@@ -1889,7 +1889,7 @@ function compareProjectBucketsAlphabetical(
  */
 export function buildProjectGroupTree(params: {
   items: readonly SidebarWorkspaceItem[];
-  groupsDoc: GroupsDocument;
+  groupsDoc: GroupsSlice;
   sortBy: SidebarSortBy;
   hideEmptyGroups?: boolean;
   manualOrder?: boolean;

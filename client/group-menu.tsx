@@ -20,6 +20,7 @@ export const GroupMenuModal = memo(function GroupMenuModal({
   collapsedGroups,
   canMoveUp,
   canMoveDown,
+  memberId,
   compactLayout,
   onSetCollapsed,
   onEdit,
@@ -35,6 +36,7 @@ export const GroupMenuModal = memo(function GroupMenuModal({
   collapsedGroups: ReadonlySet<string>;
   canMoveUp: boolean;
   canMoveDown: boolean;
+  memberId?: string | null;
   compactLayout: boolean;
   onSetCollapsed(ids: readonly string[], collapse: boolean): void;
   onEdit(group: Group): void;
@@ -44,7 +46,7 @@ export const GroupMenuModal = memo(function GroupMenuModal({
   theme: PluginTheme;
 }) {
   const { t } = useTranslation(messages);
-  const { state, deleteGroup, moveGroupStep } = useGroups();
+  const { state, deleteGroup, moveGroupStep } = useGroups(memberId);
   const [page, setPage] = useState<MenuPage>("menu");
   const [busy, setBusy] = useState(false);
 

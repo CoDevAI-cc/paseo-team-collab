@@ -1,5 +1,23 @@
-import { describe, expect, it } from "vitest";
+import React, { act } from "react";
+import TestRenderer from "react-test-renderer";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+
+const mockSettingsState = vi.hoisted(() => ({
+  status: "ready" as "loading" | "ready",
+  values: null as unknown,
+  revision: 1,
+  save: vi.fn(async (_next: unknown, _revision?: number) => true),
+}));
+
+vi.mock("@getpaseo/plugin/client", () => ({
+  useSettings: () => mockSettingsState,
+}));
+
+import { useGroups } from "../client/groups.js";
+import { resetSidebarPreferencesForTests, setDefaultMemberId } from "../client/web.js";
+import * as contractsModule from "../shared/contracts.js";
+import * as settingsModule from "../shared/settings.js";
 import {
   appearanceSettings,
   AppearanceDocumentSchema,
@@ -8,19 +26,27 @@ import {
   NO_APPEARANCE,
 } from "../shared/appearance.js";
 import {
+  copyGlobalGroupsToMemberInDoc,
   createGroupInDoc,
   deleteGroupInDoc,
   EMPTY_GROUPS,
+  EMPTY_GROUPS_SLICE,
   GROUP_COLORS,
   groupOfProject,
   groupsSettings,
   GroupsDocumentSchema,
+  GroupsSliceSchema,
+  hasGroupsData,
+  hasGroupsOrMembership,
   moveGroupInDoc,
   moveGroupStepInDoc,
   moveProjectInDoc,
+  normalizeGroupScopeMemberId,
   parentOf,
+  patchGroupSliceInDoc,
   reorderGroupInDoc,
   reorderProjectInDoc,
+  resolveGroupsSlice,
   sortByProjectOrder,
   subgroupsOf,
   topGroupOfProject,
@@ -117,7 +143,67 @@ describe("shared/groups schema, tree hierarchy, and pure mutations", () => {
       ],
       membership: { '["h1","p1"]': "g1" },
       projectOrder: ['["h1","p1"]'],
+      byMember: {},
     });
+
+    expect(EMPTY_GROUPS_SLICE).toEqual({
+      groups: [],
+      membership: {},
+      projectOrder: [],
+    });
+    expect(EMPTY_GROUPS).toEqual({
+      ...EMPTY_GROUPS_SLICE,
+      byMember: {},
+    });
+    expect(
+      GroupsSliceSchema.safeParse({
+        groups: [
+          { id: "g1", name: "A" },
+          { id: "g1", name: "B" },
+        ],
+      }).success,
+    ).toBe(false);
+
+    const parsedByMember = GroupsDocumentSchema.parse({
+      groups: [{ id: "g-global", name: "Global" }],
+      byMember: {
+        alice: {
+          groups: [{ id: "g-alice", name: "Alice Core", color: "teal" }],
+          membership: { p1: "g-alice" },
+          projectOrder: ["p1"],
+        },
+        bobDup: {
+          groups: [
+            { id: "dup", name: "One" },
+            { id: "dup", name: "Two" },
+          ],
+          membership: { p2: "dup" },
+        },
+        corrupt: "not-a-slice",
+      },
+    });
+    expect(parsedByMember.byMember.alice).toEqual({
+      groups: [
+        {
+          id: "g-alice",
+          name: "Alice Core",
+          color: "teal",
+          icon: null,
+          parentId: null,
+        },
+      ],
+      membership: { p1: "g-alice" },
+      projectOrder: ["p1"],
+    });
+    expect(parsedByMember.byMember.bobDup).toEqual(EMPTY_GROUPS_SLICE);
+    expect(parsedByMember.byMember.corrupt).toEqual(EMPTY_GROUPS_SLICE);
+
+    const corruptTopByMember = GroupsDocumentSchema.parse({
+      groups: [{ id: "g-global", name: "Global" }],
+      byMember: "invalid-record",
+    });
+    expect(corruptTopByMember.byMember).toEqual({});
+    expect(corruptTopByMember.groups.map((g) => g.id)).toEqual(["g-global"]);
 
     const unknownAppearance = AppearanceDocumentSchema.parse({
       projects: {
@@ -415,5 +501,256 @@ describe("shared/groups schema, tree hierarchy, and pure mutations", () => {
       "ws-b",
       "ws-c",
     ]);
+  });
+
+  it("isolates global and per-member slices via resolveGroupsSlice and patchGroupSliceInDoc", () => {
+    expect(normalizeGroupScopeMemberId(undefined)).toBeNull();
+    expect(normalizeGroupScopeMemberId(null)).toBeNull();
+    expect(normalizeGroupScopeMemberId("")).toBeNull();
+    expect(normalizeGroupScopeMemberId("   ")).toBeNull();
+    expect(normalizeGroupScopeMemberId("  alice  ")).toBe("alice");
+
+    expect(hasGroupsData(EMPTY_GROUPS_SLICE)).toBe(false);
+    expect(hasGroupsOrMembership(EMPTY_GROUPS_SLICE)).toBe(false);
+    const orderOnlySlice = { ...EMPTY_GROUPS_SLICE, projectOrder: ["p1"] };
+    expect(hasGroupsData(orderOnlySlice)).toBe(true);
+    expect(hasGroupsOrMembership(orderOnlySlice)).toBe(false);
+
+    let doc = EMPTY_GROUPS;
+    // Empty/whitespace memberId resolves and patches the global slice
+    doc = patchGroupSliceInDoc(doc, "  ", (slice) =>
+      moveProjectInDoc(
+        createGroupInDoc(slice, { name: "Global Team", color: "blue", icon: null }, "g-global"),
+        "p-shared",
+        "g-global",
+      ),
+    );
+    // Patching Alice's slice does not mutate global or Bob
+    doc = patchGroupSliceInDoc(doc, " alice ", (slice) =>
+      moveProjectInDoc(
+        createGroupInDoc(
+          slice,
+          { name: "Alice Focus", color: "teal", icon: { kind: "emoji", value: "⚡" } },
+          "g-alice",
+        ),
+        "p-shared",
+        "g-alice",
+      ),
+    );
+    // Patching Bob's slice does not mutate global or Alice
+    doc = patchGroupSliceInDoc(doc, "bob", (slice) =>
+      reorderProjectInDoc(
+        createGroupInDoc(slice, { name: "Bob Lab", color: "purple", icon: null }, "g-bob"),
+        "p-bob",
+        "g-bob",
+        [],
+        0,
+      ),
+    );
+
+    expect(resolveGroupsSlice(doc, null).groups.map((g) => g.id)).toEqual(["g-global"]);
+    expect(resolveGroupsSlice(doc, "").membership).toEqual({ "p-shared": "g-global" });
+    expect(resolveGroupsSlice(doc, "alice").groups.map((g) => g.id)).toEqual(["g-alice"]);
+    expect(resolveGroupsSlice(doc, "alice").membership).toEqual({ "p-shared": "g-alice" });
+    expect(resolveGroupsSlice(doc, "bob").groups.map((g) => g.id)).toEqual(["g-bob"]);
+    expect(resolveGroupsSlice(doc, "bob").projectOrder).toEqual(["p-bob"]);
+    expect(resolveGroupsSlice(doc, "charlie")).toEqual(EMPTY_GROUPS_SLICE);
+
+    // No-op patch returns original document reference
+    expect(patchGroupSliceInDoc(doc, "alice", (slice) => slice)).toBe(doc);
+    expect(patchGroupSliceInDoc(doc, null, (slice) => slice)).toBe(doc);
+
+    // Genericized *InDoc helpers preserve byMember when called on GroupsDocument directly
+    const updatedGlobal = createGroupInDoc(
+      doc,
+      { name: "Global Extra", color: null, icon: null },
+      "g-extra",
+    );
+    expect(updatedGlobal.byMember).toBe(doc.byMember);
+    expect(updatedGlobal.groups.map((g) => g.id)).toEqual(["g-global", "g-extra"]);
+  });
+
+  it("copies global groups to a member slice as an isolated deep copy and ignores empty source or member", () => {
+    expect(copyGlobalGroupsToMemberInDoc(EMPTY_GROUPS, "alice")).toBe(EMPTY_GROUPS);
+
+    let doc = createGroupInDoc(
+      EMPTY_GROUPS,
+      { name: "Platform", color: "blue", icon: { kind: "lucide", name: "Layers" } },
+      "g-plat",
+    );
+    doc = moveProjectInDoc(doc, "p-core", "g-plat");
+    doc = reorderProjectInDoc(doc, "p-core", "g-plat", [], 0);
+
+    expect(copyGlobalGroupsToMemberInDoc(doc, null)).toBe(doc);
+    expect(copyGlobalGroupsToMemberInDoc(doc, "   ")).toBe(doc);
+
+    const copied = copyGlobalGroupsToMemberInDoc(doc, " alice ");
+    expect(copied).not.toBe(doc);
+    expect(copied.byMember.alice).toEqual({
+      groups: [
+        {
+          id: "g-plat",
+          name: "Platform",
+          color: "blue",
+          icon: { kind: "lucide", name: "Layers" },
+          parentId: null,
+        },
+      ],
+      membership: { "p-core": "g-plat" },
+      projectOrder: ["p-core"],
+    });
+    // Icon, membership, and projectOrder are deep-copied (distinct object references)
+    expect(copied.byMember.alice!.groups[0]).not.toBe(copied.groups[0]);
+    expect(copied.byMember.alice!.groups[0]!.icon).not.toBe(copied.groups[0]!.icon);
+    expect(copied.byMember.alice!.membership).not.toBe(copied.membership);
+    expect(copied.byMember.alice!.projectOrder).not.toBe(copied.projectOrder);
+
+    // Mutating personal slice does not affect global, and mutating global does not affect personal
+    const afterPersonalEdit = patchGroupSliceInDoc(copied, "alice", (slice) =>
+      updateGroupInDoc(moveProjectInDoc(slice, "p-personal", "g-plat"), "g-plat", {
+        name: "My Platform",
+        color: "pink",
+        icon: { kind: "emoji", value: "🚀" },
+      }),
+    );
+    expect(afterPersonalEdit.groups[0]!.name).toBe("Platform");
+    expect(afterPersonalEdit.membership["p-personal"]).toBeUndefined();
+    expect(afterPersonalEdit.byMember.alice!.groups[0]!.name).toBe("My Platform");
+    expect(afterPersonalEdit.byMember.alice!.membership["p-personal"]).toBe("g-plat");
+
+    const afterGlobalDelete = patchGroupSliceInDoc(afterPersonalEdit, null, (slice) =>
+      deleteGroupInDoc(slice, "g-plat"),
+    );
+    expect(afterGlobalDelete.groups).toEqual([]);
+    expect(afterGlobalDelete.byMember.alice!.groups.map((g) => g.id)).toEqual(["g-plat"]);
+  });
+
+  it("re-exports dual-space group helpers and schemas from shared/settings and shared/contracts", () => {
+    for (const mod of [settingsModule, contractsModule]) {
+      expect(mod.EMPTY_GROUPS_SLICE).toEqual(EMPTY_GROUPS_SLICE);
+      expect(mod.GroupsSliceSchema).toBe(GroupsSliceSchema);
+      expect(mod.normalizeGroupScopeMemberId).toBe(normalizeGroupScopeMemberId);
+      expect(mod.resolveGroupsSlice).toBe(resolveGroupsSlice);
+      expect(mod.hasGroupsData).toBe(hasGroupsData);
+      expect(mod.hasGroupsOrMembership).toBe(hasGroupsOrMembership);
+      expect(mod.patchGroupSliceInDoc).toBe(patchGroupSliceInDoc);
+      expect(mod.copyGlobalGroupsToMemberInDoc).toBe(copyGlobalGroupsToMemberInDoc);
+    }
+  });
+});
+
+describe("client/groups useGroups dual-space hook", () => {
+  afterEach(() => {
+    resetSidebarPreferencesForTests();
+    mockSettingsState.save.mockClear();
+  });
+
+  function renderUseGroups(memberId?: string | null) {
+    let latest!: ReturnType<typeof useGroups>;
+    function Probe({ targetMemberId }: { targetMemberId?: string | null }) {
+      latest = useGroups(targetMemberId);
+      return null;
+    }
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(Probe, { targetMemberId: memberId }));
+    });
+    return {
+      get current() {
+        return latest;
+      },
+      rerender(nextMemberId?: string | null) {
+        act(() => {
+          renderer.update(React.createElement(Probe, { targetMemberId: nextMemberId }));
+        });
+      },
+      unmount() {
+        act(() => {
+          renderer.unmount();
+        });
+      },
+    };
+  }
+
+  it("resolves scopeMemberId from explicit memberId or defaultMemberId and exposes space flags", async () => {
+    let doc = createGroupInDoc(
+      EMPTY_GROUPS,
+      { name: "Team Core", color: "blue", icon: null },
+      "g-team",
+    );
+    doc = patchGroupSliceInDoc(doc, "alice", (slice) =>
+      createGroupInDoc(slice, { name: "Alice Space", color: "teal", icon: null }, "g-alice"),
+    );
+
+    mockSettingsState.status = "ready";
+    mockSettingsState.revision = 7;
+    mockSettingsState.values = doc;
+    mockSettingsState.save.mockImplementation(async (next) => {
+      mockSettingsState.values = next;
+      mockSettingsState.revision += 1;
+      return true;
+    });
+
+    act(() => {
+      setDefaultMemberId("alice");
+    });
+
+    // Omitted memberId falls back to useDefaultMemberId()[0] ("alice")
+    const aliceHook = renderUseGroups();
+    expect(aliceHook.current.scopeMemberId).toBe("alice");
+    expect(aliceHook.current.fullDocument).toBe(doc);
+    expect(aliceHook.current.groups.groups.map((g) => g.id)).toEqual(["g-alice"]);
+    expect(aliceHook.current.hasGlobalGroups).toBe(true);
+    expect(aliceHook.current.hasPersonalGroups).toBe(true);
+
+    // Explicit null overrides non-null defaultMemberId and resolves global space
+    aliceHook.rerender(null);
+    expect(aliceHook.current.scopeMemberId).toBeNull();
+    expect(aliceHook.current.groups.groups.map((g) => g.id)).toEqual(["g-team"]);
+    expect(aliceHook.current.hasGlobalGroups).toBe(true);
+    expect(aliceHook.current.hasPersonalGroups).toBe(false);
+    await expect(aliceHook.current.copyGlobalToPersonal()).resolves.toBe(false);
+    expect(mockSettingsState.save).not.toHaveBeenCalled();
+
+    // Explicit "bob" starts empty and can copy global groups to personal and mutate independently
+    aliceHook.rerender(" bob ");
+    expect(aliceHook.current.scopeMemberId).toBe("bob");
+    expect(aliceHook.current.groups).toEqual(EMPTY_GROUPS_SLICE);
+    expect(aliceHook.current.hasPersonalGroups).toBe(false);
+
+    await act(async () => {
+      await expect(aliceHook.current.copyGlobalToPersonal()).resolves.toBe(true);
+    });
+    expect(mockSettingsState.save).toHaveBeenCalledTimes(1);
+    const savedAfterCopy = mockSettingsState.values as typeof doc;
+    expect(savedAfterCopy.byMember.bob?.groups.map((g) => g.id)).toEqual(["g-team"]);
+
+    // Scoped createGroup + setProjectOrder mutate only Bob's slice
+    aliceHook.rerender("bob");
+    expect(aliceHook.current.hasPersonalGroups).toBe(true);
+    let createdId: string | null = null;
+    await act(async () => {
+      const res = await aliceHook.current.createGroup(
+        { name: "Bob Local", color: "pink", icon: null },
+        null,
+        "p-bob",
+      );
+      expect(res.ok).toBe(true);
+      createdId = res.id;
+    });
+    expect(createdId).toBeTruthy();
+
+    await act(async () => {
+      await expect(aliceHook.current.setProjectOrder(["p-bob"])).resolves.toBe(true);
+    });
+
+    const finalDoc = mockSettingsState.values as typeof doc;
+    expect(finalDoc.groups.map((g) => g.id)).toEqual(["g-team"]);
+    expect(finalDoc.byMember.alice?.groups.map((g) => g.id)).toEqual(["g-alice"]);
+    expect(finalDoc.byMember.bob?.groups.map((g) => g.id)).toEqual(["g-team", createdId!]);
+    expect(finalDoc.byMember.bob?.membership["p-bob"]).toBe(createdId);
+    expect(finalDoc.byMember.bob?.projectOrder).toEqual(["p-bob"]);
+
+    aliceHook.unmount();
   });
 });
