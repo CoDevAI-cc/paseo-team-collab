@@ -39,6 +39,12 @@ import {
   teamCollabHandoffCrossHostUnlockRpc,
   teamCollabHandoffDetailRpc,
   teamCollabHandoffResolveAnnotationRpc,
+  teamCollabNamingApplyAgentRpc,
+  teamCollabNamingApplyWorkspaceRpc,
+  teamCollabNamingBatchWorkspacesRpc,
+  teamCollabNamingLockWorkspaceRpc,
+  teamCollabNamingPreviewRpc,
+  teamCollabNamingStatusRpc,
   teamCollabNotificationFilterGetRpc,
   teamCollabNotificationFilterSetRpc,
   teamCollabSidebarSavedViewsSetRpc,
@@ -61,7 +67,11 @@ import {
   parseHandoffSlashArgs,
   publishHandoffSlashFeedback,
 } from "./client/handoff-panel.js";
-import { placeTeamCollabSidebar, registerTeamCollabHost } from "./client/host-registry.js";
+import {
+  emitNamingCommandFeedback,
+  placeTeamCollabSidebar,
+  registerTeamCollabHost,
+} from "./client/host-registry.js";
 import {
   messages,
   TEAM_HANDOFF_FILE_PANEL_ID,
@@ -433,6 +443,42 @@ export default function contribute(client: PluginClientContext) {
       }
       return false;
     },
+    getNamingStatus: () => client.rpc(teamCollabNamingStatusRpc, {}),
+    previewNaming: (input) => client.rpc(teamCollabNamingPreviewRpc, input),
+    applyWorkspaceNaming: (input) => client.rpc(teamCollabNamingApplyWorkspaceRpc, input),
+    applyAgentNaming: (input) => client.rpc(teamCollabNamingApplyAgentRpc, input),
+    lockWorkspaceNaming: (input) => client.rpc(teamCollabNamingLockWorkspaceRpc, input),
+    batchNamingWorkspaces: (input) => client.rpc(teamCollabNamingBatchWorkspacesRpc, input),
+    syncNamingSettings: async (naming) => {
+      if (typeof client.rpc !== "function") {
+        return false;
+      }
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const readRes = await client.rpc(teamCollabSettingsRpc.read, {});
+        if (readRes.status !== "ready") {
+          return false;
+        }
+        const baseParsed = TeamCollabSettingsSchema.safeParse(readRes.values);
+        const baseValues = baseParsed.success
+          ? baseParsed.data
+          : TeamCollabSettingsSchema.parse({});
+        const nextValues = {
+          ...baseValues,
+          naming,
+        };
+        const writeRes = await client.rpc(teamCollabSettingsRpc.write, {
+          revision: readRes.revision,
+          values: nextValues as unknown as Record<string, never>,
+        });
+        if (writeRes.status === "saved") {
+          return true;
+        }
+        if (writeRes.status !== "conflict") {
+          return false;
+        }
+      }
+      return false;
+    },
     openUsageScreen: openUsageScreenWithParams,
     openSettingsScreen,
   });
@@ -570,6 +616,21 @@ export default function contribute(client: PluginClientContext) {
   }
 
   // 5. Command Center Shortcuts
+  const translateNaming = (
+    key:
+      | "naming.commandApplied"
+      | "naming.commandUnlocked"
+      | "naming.commandNoAgent"
+      | "naming.commandSkipped"
+      | "naming.commandFailed",
+    params?: Record<string, string>,
+  ): string => {
+    if (typeof client.i18n?.t === "function") {
+      return client.i18n.t(messages, key, params as never);
+    }
+    return key;
+  };
+
   if (typeof client.addCommandCenterItem === "function") {
     cleanups.push(
       client.addCommandCenterItem({
@@ -698,6 +759,104 @@ export default function contribute(client: PluginClientContext) {
         icon: "Volume2",
         context: "global",
         keywords: ["sound", "audio", "tone", "pack", "voice", "settings"],
+        onSelect({ openSettings }) {
+          openSettings(TEAM_SETTINGS_SCREEN_ID);
+        },
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "team-collab-naming-workspace",
+        title: messages.message("command.namingWorkspace"),
+        icon: "Sparkles",
+        context: "workspace",
+        keywords: ["naming", "rename", "title", "autoname", "rule", "workspace"],
+        async onSelect({ workspace, rpc }) {
+          try {
+            const res = await rpc(teamCollabNamingApplyWorkspaceRpc, {
+              workspaceId: workspace.id,
+              forceOverwriteLocked: true,
+              unlock: true,
+              actorMemberId: getDefaultMemberId(),
+            });
+            if (res.applied) {
+              void hostRegistration.entry.fetchSnapshot([workspace.id]).catch(() => {});
+              emitNamingCommandFeedback({
+                kind: "success",
+                message: translateNaming("naming.commandApplied", {
+                  title: res.title ?? workspace.id,
+                }),
+              });
+            } else {
+              const reason = res.skippedReason ?? "unknown";
+              console.warn(`[TeamCollab] Workspace naming skipped (${reason})`);
+              emitNamingCommandFeedback({
+                kind: "info",
+                message: translateNaming("naming.commandSkipped", { reason }),
+              });
+            }
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            console.warn(`[TeamCollab] Workspace naming failed: ${msg}`);
+            emitNamingCommandFeedback({
+              kind: "error",
+              message: translateNaming("naming.commandFailed", { error: msg }),
+            });
+          }
+        },
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "team-collab-naming-agent",
+        title: messages.message("command.namingAgent"),
+        icon: "Sparkles",
+        context: "agent",
+        keywords: ["naming", "rename", "title", "autoname", "rule", "agent"],
+        async onSelect({ agent, workspace, rpc }) {
+          try {
+            const res = await rpc(teamCollabNamingApplyAgentRpc, {
+              agentId: agent.id,
+              forceOverwriteLocked: true,
+              unlock: true,
+              actorMemberId: getDefaultMemberId(),
+            });
+            if (res.applied) {
+              if (workspace?.id) {
+                void hostRegistration.entry.fetchSnapshot([workspace.id]).catch(() => {});
+              }
+              emitNamingCommandFeedback({
+                kind: "success",
+                message: translateNaming("naming.commandApplied", {
+                  title: res.title ?? agent.id,
+                }),
+              });
+            } else {
+              const reason = res.skippedReason ?? "unknown";
+              console.warn(`[TeamCollab] Agent naming skipped (${reason})`);
+              emitNamingCommandFeedback({
+                kind: "info",
+                message: translateNaming("naming.commandSkipped", { reason }),
+              });
+            }
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            console.warn(`[TeamCollab] Agent naming failed: ${msg}`);
+            emitNamingCommandFeedback({
+              kind: "error",
+              message: translateNaming("naming.commandFailed", { error: msg }),
+            });
+          }
+        },
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "team-collab-naming-open-settings",
+        title: messages.message("command.namingSettings"),
+        icon: "Sparkles",
+        context: "global",
+        keywords: ["naming", "rule", "template", "title", "autoname", "settings"],
         onSelect({ openSettings }) {
           openSettings(TEAM_SETTINGS_SCREEN_ID);
         },
@@ -962,6 +1121,176 @@ export default function contribute(client: PluginClientContext) {
           }
 
           context.openSettings(TEAM_SETTINGS_SCREEN_ID);
+        },
+      }),
+    );
+    cleanups.push(
+      client.addSlashCommand({
+        name: "autoname",
+        description: messages.message("slash.autonameDescription"),
+        argumentHint: messages.message("slash.autonameHint"),
+        context: "workspace",
+        async onSubmit(context) {
+          const rawArgs = context.args.trim();
+          const tokenMatch = /^(\S+)(?:\s+([\s\S]*))?$/.exec(rawArgs);
+          const subCmd = tokenMatch?.[1]?.toLowerCase() ?? "";
+          const trailingArgs = tokenMatch?.[2]?.trim() ?? "";
+
+          if (subCmd === "settings" || subCmd === "config") {
+            context.openSettings(TEAM_SETTINGS_SCREEN_ID);
+            return;
+          }
+
+          const findPrimaryWorkspaceAgentId = async (): Promise<string | null> => {
+            if (!context.paseo?.agents?.list) {
+              return null;
+            }
+            let fallbackId: string | null = null;
+            let cursor: string | undefined;
+            for (let pageIdx = 0; pageIdx < 5; pageIdx += 1) {
+              const listed = await context.paseo.agents
+                .list(cursor ? { page: { limit: 200, cursor } } : { page: { limit: 200 } })
+                .catch(() => null);
+              if (!listed) break;
+              for (const entry of listed.entries ?? []) {
+                const ag = (
+                  entry as {
+                    agent?: {
+                      id?: string;
+                      workspaceId?: string | null;
+                      background?: boolean;
+                      archivedAt?: unknown;
+                      parentAgentId?: string | null;
+                    };
+                  }
+                ).agent;
+                if (
+                  !ag?.id ||
+                  ag.workspaceId !== context.workspace.id ||
+                  ag.background ||
+                  ag.archivedAt
+                ) {
+                  continue;
+                }
+                if (!ag.parentAgentId) {
+                  return ag.id;
+                }
+                if (!fallbackId) {
+                  fallbackId = ag.id;
+                }
+              }
+              const nextCursor =
+                listed.pageInfo?.hasMore && listed.pageInfo?.nextCursor
+                  ? listed.pageInfo.nextCursor
+                  : null;
+              if (!nextCursor || nextCursor === cursor) {
+                break;
+              }
+              cursor = nextCursor;
+            }
+            return fallbackId;
+          };
+
+          const actorMemberId = getDefaultMemberId();
+          try {
+            if (subCmd === "agent" || subCmd === "both") {
+              const customPrompt = trailingArgs || null;
+              let appliedTitle: string | null = null;
+              if (subCmd === "both") {
+                const wsRes = await context.rpc(teamCollabNamingApplyWorkspaceRpc, {
+                  workspaceId: context.workspace.id,
+                  prompt: customPrompt,
+                  forceOverwriteLocked: true,
+                  unlock: true,
+                  actorMemberId,
+                });
+                if (wsRes.applied) {
+                  appliedTitle = wsRes.title;
+                }
+              }
+              const primaryAgentId = await findPrimaryWorkspaceAgentId();
+              if (!primaryAgentId) {
+                if (appliedTitle) {
+                  void hostRegistration.entry.fetchSnapshot([context.workspace.id]).catch(() => {});
+                }
+                console.warn("[TeamCollab] /autoname: no active agent found in workspace");
+                emitNamingCommandFeedback({
+                  kind: "info",
+                  message: translateNaming("naming.commandNoAgent"),
+                });
+                return;
+              }
+              const agRes = await context.rpc(teamCollabNamingApplyAgentRpc, {
+                agentId: primaryAgentId,
+                prompt: customPrompt,
+                forceOverwriteLocked: true,
+                unlock: true,
+                actorMemberId,
+              });
+              void hostRegistration.entry.fetchSnapshot([context.workspace.id]).catch(() => {});
+              if (agRes.applied) {
+                emitNamingCommandFeedback({
+                  kind: "success",
+                  message: translateNaming("naming.commandApplied", {
+                    title: agRes.title ?? appliedTitle ?? primaryAgentId,
+                  }),
+                });
+              } else {
+                const reason = agRes.skippedReason ?? "unknown";
+                console.warn(`[TeamCollab] /autoname agent skipped (${reason})`);
+                emitNamingCommandFeedback({
+                  kind: "info",
+                  message: translateNaming("naming.commandSkipped", { reason }),
+                });
+              }
+              return;
+            }
+
+            if (subCmd === "unlock") {
+              await context.rpc(teamCollabNamingLockWorkspaceRpc, {
+                workspaceId: context.workspace.id,
+                locked: false,
+                reason: "manual_rename",
+              });
+            }
+
+            const customPrompt = subCmd === "unlock" ? trailingArgs || null : rawArgs || null;
+            const wsRes = await context.rpc(teamCollabNamingApplyWorkspaceRpc, {
+              workspaceId: context.workspace.id,
+              prompt: customPrompt,
+              forceOverwriteLocked: true,
+              unlock: true,
+              actorMemberId,
+            });
+            void hostRegistration.entry.fetchSnapshot([context.workspace.id]).catch(() => {});
+            if (wsRes.applied) {
+              emitNamingCommandFeedback({
+                kind: "success",
+                message: translateNaming("naming.commandApplied", {
+                  title: wsRes.title ?? context.workspace.id,
+                }),
+              });
+            } else if (subCmd === "unlock") {
+              emitNamingCommandFeedback({
+                kind: "success",
+                message: translateNaming("naming.commandUnlocked"),
+              });
+            } else {
+              const reason = wsRes.skippedReason ?? "unknown";
+              console.warn(`[TeamCollab] /autoname skipped (${reason})`);
+              emitNamingCommandFeedback({
+                kind: "info",
+                message: translateNaming("naming.commandSkipped", { reason }),
+              });
+            }
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            console.warn(`[TeamCollab] /autoname failed: ${msg}`);
+            emitNamingCommandFeedback({
+              kind: "error",
+              message: translateNaming("naming.commandFailed", { error: msg }),
+            });
+          }
         },
       }),
     );

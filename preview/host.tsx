@@ -25,6 +25,7 @@ import {
   CLIENT_NOTIFICATION_FILTER_GET_RPC,
   CLIENT_NOTIFICATION_FILTER_SET_RPC,
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
+  renderNamingTemplate,
 } from "../shared/contracts";
 import {
   buildShowcaseAuditOutput,
@@ -262,6 +263,94 @@ export function initShowcaseHostRegistry(): void {
         conflict: null,
       }),
       probeCrossHost: async () => buildShowcaseCrossHostProbe(hostId),
+      getNamingStatus: async () => ({
+        agentRenameChannel: "cli",
+        cliAvailable: true,
+        cliPathPreview: "/opt/homebrew/bin/paseo",
+        sdkSupportsAgentTitle: false,
+        daemonProviders: [
+          { provider: "gemini", model: "gemini-4-hydrogen", thinkingOptionId: null },
+        ],
+        availableModels: [
+          {
+            provider: "gemini",
+            providerLabel: "Gemini",
+            model: "gemini-4-hydrogen",
+            modelLabel: "Gemini 4 Hydrogen",
+          },
+          {
+            provider: "codex",
+            providerLabel: "Codex",
+            model: "gpt-5.4",
+            modelLabel: "GPT-5.4",
+          },
+        ],
+        projects: SHOWCASE_PROJECTS.map((p) => ({
+          id: p.id,
+          displayName: p.displayName,
+          rootPath: p.rootPath,
+        })),
+      }),
+      previewNaming: async (input) => ({
+        title: renderNamingTemplate(
+          input.settingsDraft?.workspace.template ?? "[{owner}] {action}",
+          {
+            owner: input.ownerName ?? "Alice Chen",
+            ownerId: input.ownerId ?? "alice",
+            team: input.teamId ?? "fe",
+            project: input.projectName ?? "storefront",
+            branch: input.branch ?? "fix/oauth-timeout",
+            issue: input.issueText ?? "#412",
+            role: input.role ?? "architect",
+            date: new Date().toISOString().slice(0, 10),
+            action: "修复 OAuth 登录回调超时",
+            module: "Auth",
+            summary: "处理令牌刷新超时异常",
+            type: "修复",
+          },
+          input.target,
+        ),
+        slots: { action: "修复 OAuth 登录回调超时", module: "Auth", type: "修复" },
+        sourceKind: "llm",
+        usedLlm: true,
+        modelUsed: "gemini/gemini-4-hydrogen",
+        durationMs: 420,
+        degradedReason: null,
+      }),
+      applyWorkspaceNaming: async (input) => ({
+        workspaceId: input.workspaceId,
+        applied: true,
+        skippedReason: null,
+        title: "[Alice Chen] 修复 OAuth 登录回调超时",
+        naming: null,
+      }),
+      applyAgentNaming: async (input) => ({
+        agentId: input.agentId,
+        applied: true,
+        skippedReason: null,
+        title: "[architect] 梳理规则命名模块",
+        delivery: "cli",
+        naming: null,
+      }),
+      lockWorkspaceNaming: async (input) => ({
+        workspaceId: input.workspaceId,
+        locked: input.locked,
+        naming: null,
+      }),
+      batchNamingWorkspaces: async (input) => ({
+        total: input.workspaceIds.length,
+        succeededCount: input.workspaceIds.length,
+        degradedCount: 0,
+        skippedLockedCount: 0,
+        skippedEmptyCount: 0,
+        failedCount: 0,
+        results: input.workspaceIds.map((workspaceId) => ({
+          workspaceId,
+          status: "named" as const,
+          title: "[Alice Chen] 更新 Acme 结账流程",
+          error: null,
+        })),
+      }),
       openUsageScreen: () => {},
       openSettingsScreen: () => {},
     };
@@ -514,6 +603,72 @@ export function useRpc(contract: { name: string }): (input?: unknown) => Promise
         return buildShowcaseAuditOutput(hostId);
       case "team_collab.handoff.detail.request":
         return SHOWCASE_HANDOFF_DETAIL;
+      case "team_collab.naming.status.request":
+        return {
+          agentRenameChannel: "cli",
+          cliAvailable: true,
+          cliPathPreview: "/opt/homebrew/bin/paseo",
+          sdkSupportsAgentTitle: false,
+          daemonProviders: [
+            { provider: "gemini", model: "gemini-4-hydrogen", thinkingOptionId: null },
+          ],
+          availableModels: [
+            {
+              provider: "gemini",
+              providerLabel: "Gemini",
+              model: "gemini-4-hydrogen",
+              modelLabel: "Gemini 4 Hydrogen",
+            },
+            {
+              provider: "codex",
+              providerLabel: "Codex",
+              model: "gpt-5.4",
+              modelLabel: "GPT-5.4",
+            },
+          ],
+          projects: SHOWCASE_PROJECTS.map((p) => ({
+            id: p.id,
+            displayName: p.displayName,
+            rootPath: p.rootPath,
+          })),
+        };
+      case "team_collab.naming.preview.request": {
+        const previewIn = (input ?? {}) as {
+          target?: "workspace" | "agent";
+          settingsDraft?: { workspace?: { template?: string }; agent?: { template?: string } };
+        };
+        const target = previewIn.target === "agent" ? "agent" : "workspace";
+        const tpl =
+          target === "agent"
+            ? (previewIn.settingsDraft?.agent?.template ?? "[{role}] {action}")
+            : (previewIn.settingsDraft?.workspace?.template ?? "[{owner}] {action}");
+        return {
+          title: renderNamingTemplate(
+            tpl,
+            {
+              owner: "Alice Chen",
+              ownerId: "alice",
+              team: "fe",
+              project: "storefront",
+              branch: "fix/oauth-timeout",
+              issue: "#412",
+              role: "architect",
+              date: new Date().toISOString().slice(0, 10),
+              action: "修复 OAuth 登录回调超时",
+              module: "Auth",
+              summary: "处理令牌刷新超时异常",
+              type: "修复",
+            },
+            target,
+          ),
+          slots: { action: "修复 OAuth 登录回调超时", module: "Auth", type: "修复" },
+          sourceKind: "llm",
+          usedLlm: true,
+          modelUsed: "gemini/gemini-4-hydrogen",
+          durationMs: 420,
+          degradedReason: null,
+        };
+      }
       case CLIENT_NOTIFICATION_FILTER_GET_RPC:
       case CLIENT_NOTIFICATION_FILTER_SET_RPC:
         return {

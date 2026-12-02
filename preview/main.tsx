@@ -8,6 +8,7 @@ import type {
 } from "@getpaseo/plugin/client";
 import logoSvgUrl from "../assets/logo.svg";
 import { HandoffPanel } from "../client/handoff-panel";
+import { TeamCollabSettingsScreen } from "../client/settings-screen";
 import { TeamCollabSidebar } from "../client/sidebar-view";
 import { TeamUsageScreen } from "../client/usage-screen";
 import { initShowcaseHostRegistry, theme } from "./host";
@@ -17,7 +18,16 @@ Reflect.set(globalThis, "global", globalThis);
 initShowcaseHostRegistry();
 
 const win = Reflect.get(globalThis, "window") as { location: { search: string } } | undefined;
-const ALLOWED_VIEWS = new Set(["sidebar", "handoff", "board", "triage", "ledger", "audit", "logo"]);
+const ALLOWED_VIEWS = new Set([
+  "sidebar",
+  "handoff",
+  "board",
+  "triage",
+  "ledger",
+  "audit",
+  "settings",
+  "logo",
+]);
 const search = new URLSearchParams(win?.location.search ?? "");
 const rawView = search.get("view");
 const view = rawView && ALLOWED_VIEWS.has(rawView) ? rawView : null;
@@ -131,6 +141,20 @@ function SingleView({ activeView }: { activeView: string }) {
     );
   }
 
+  if (activeView === "settings") {
+    return (
+      <View style={{ flex: 1, height: "100%", backgroundColor: theme.colors.surface0 }}>
+        <TeamCollabSettingsScreen
+          theme={theme}
+          layout={desktopLayout}
+          host={macHost}
+          navigation={hostNavigation}
+          onOpenUsage={() => {}}
+        />
+      </View>
+    );
+  }
+
   // Logo rasterization stage (transparent background, exact 512x512)
   return (
     <View
@@ -154,6 +178,7 @@ const DEMO_TABS = [
   { id: "triage", label: "Live Triage" },
   { id: "ledger", label: "Usage Ledger" },
   { id: "audit", label: "Audit Log" },
+  { id: "settings", label: "Settings & Naming" },
 ] as const;
 
 function PreviewApp() {

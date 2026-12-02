@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
+import {
+  getTeamCollabHostEntry,
+  registerTeamCollabHost,
+  resetTeamCollabHostRegistry,
+} from "../client/host-registry.js";
 import {
   createSystemBotOwnerMetadata,
   type TriagePermissionAction,
@@ -549,6 +553,135 @@ describe("in-place permission approval, quick reply guards & handoff brief forma
         crossMemberChoice: "act_only",
       });
       expect(res2.status).toBe("ok");
+    } finally {
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+    }
+  });
+
+  it("forwards all 7 rule-based naming methods through freezeHostEntry on getTeamCollabHostEntry", async () => {
+    const getNamingStatus = vi.fn(async () => ({
+      agentRenameChannel: "cli" as const,
+      cliAvailable: true,
+      cliPathPreview: "/usr/local/bin/paseo",
+      sdkSupportsAgentTitle: false,
+      daemonProviders: [],
+      availableModels: [],
+      projects: [],
+    }));
+    const previewNaming = vi.fn(async () => ({
+      title: "Fix Auth",
+      usedLlm: false,
+      sourceKind: "deterministic" as const,
+      slots: {},
+      modelUsed: null,
+      degradedReason: null,
+      durationMs: 1,
+    }));
+    const applyWorkspaceNaming = vi.fn(async () => ({
+      workspaceId: "ws_1",
+      applied: true,
+      skippedReason: null,
+      title: "Fix Auth",
+      naming: null,
+    }));
+    const applyAgentNaming = vi.fn(async () => ({
+      agentId: "ag_1",
+      applied: true,
+      skippedReason: null,
+      title: "Review Auth",
+      delivery: "cli" as const,
+      naming: null,
+    }));
+    const lockWorkspaceNaming = vi.fn(async () => ({
+      workspaceId: "ws_1",
+      locked: true,
+      naming: null,
+    }));
+    const batchNamingWorkspaces = vi.fn(async () => ({
+      total: 1,
+      succeededCount: 1,
+      degradedCount: 0,
+      skippedLockedCount: 0,
+      skippedEmptyCount: 0,
+      failedCount: 0,
+      results: [],
+    }));
+    const syncNamingSettings = vi.fn(async () => true);
+
+    const reg = registerTeamCollabHost({
+      hostId: "srv_naming_freeze",
+      assignWorkspace: vi.fn(async (workspaceId: string) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: true,
+      })),
+      fetchSnapshot: vi.fn(
+        async () =>
+          ({
+            hostId: "srv_naming_freeze",
+            hostLabel: "Host",
+            members: [],
+            policies: {
+              allowSharedLocalCheckoutCommit: false,
+              enforceWorktreeOnCreate: true,
+              autoAssignWorktreeOwner: true,
+            },
+            memberToday: {},
+            workspaceUsage: {},
+            workspaceGuards: {},
+            workspaces: [],
+            hasMore: false,
+            nextCursor: null,
+          }) as never,
+      ),
+      getNamingStatus,
+      previewNaming,
+      applyWorkspaceNaming,
+      applyAgentNaming,
+      lockWorkspaceNaming,
+      batchNamingWorkspaces,
+      syncNamingSettings,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    try {
+      const frozen = getTeamCollabHostEntry("srv_naming_freeze");
+      expect(frozen).not.toBeNull();
+      expect(Object.isFrozen(frozen)).toBe(true);
+      await expect(frozen?.getNamingStatus?.()).resolves.toMatchObject({ cliAvailable: true });
+      await expect(
+        frozen?.previewNaming?.({ target: "workspace", prompt: "Fix" }),
+      ).resolves.toMatchObject({ title: "Fix Auth" });
+      await expect(
+        frozen?.applyWorkspaceNaming?.({
+          workspaceId: "ws_1",
+          forceOverwriteLocked: false,
+          unlock: false,
+        }),
+      ).resolves.toMatchObject({ applied: true });
+      await expect(
+        frozen?.applyAgentNaming?.({
+          agentId: "ag_1",
+          forceOverwriteLocked: false,
+          unlock: false,
+        }),
+      ).resolves.toMatchObject({
+        applied: true,
+      });
+      await expect(
+        frozen?.lockWorkspaceNaming?.({
+          workspaceId: "ws_1",
+          locked: true,
+          reason: "manual_rename",
+        }),
+      ).resolves.toMatchObject({ locked: true });
+      await expect(
+        frozen?.batchNamingWorkspaces?.({ workspaceIds: ["ws_1"], forceOverwriteLocked: false }),
+      ).resolves.toMatchObject({ succeededCount: 1, skippedEmptyCount: 0 });
+      await expect(frozen?.syncNamingSettings?.({} as never)).resolves.toBe(true);
     } finally {
       reg.dispose();
       resetTeamCollabHostRegistry();

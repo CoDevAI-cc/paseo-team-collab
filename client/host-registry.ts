@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import type {
   ClientNotificationFilter,
   ClientNotificationFilterResponse,
+  HostNamingSettings,
   HostSoundAlertSettings,
   SavedSidebarView,
   TeamCollabAuditExportInput,
@@ -43,6 +44,17 @@ import type {
   TeamCollabHandoffDetailOutput,
   TeamCollabHandoffResolveAnnotationInput,
   TeamCollabHandoffResolveAnnotationOutput,
+  TeamCollabNamingApplyAgentInput,
+  TeamCollabNamingApplyAgentOutput,
+  TeamCollabNamingApplyWorkspaceInput,
+  TeamCollabNamingApplyWorkspaceOutput,
+  TeamCollabNamingBatchWorkspacesInput,
+  TeamCollabNamingBatchWorkspacesOutput,
+  TeamCollabNamingLockWorkspaceInput,
+  TeamCollabNamingLockWorkspaceOutput,
+  TeamCollabNamingPreviewInput,
+  TeamCollabNamingPreviewOutput,
+  TeamCollabNamingStatusOutput,
   TeamCollabSidebarSnapshotOutput,
   TeamCollabTriageMarkReadInput,
   TeamCollabTriageMarkReadOutput,
@@ -149,6 +161,21 @@ export interface TeamCollabHostEntry {
   openHandoffPanel?(workspaceId: string): void;
   readSoundSettings?(): Promise<HostSoundAlertSettings | null>;
   syncSoundAlerts?(soundAlerts: HostSoundAlertSettings): Promise<boolean>;
+  getNamingStatus?(): Promise<TeamCollabNamingStatusOutput>;
+  previewNaming?(input: TeamCollabNamingPreviewInput): Promise<TeamCollabNamingPreviewOutput>;
+  applyWorkspaceNaming?(
+    input: TeamCollabNamingApplyWorkspaceInput,
+  ): Promise<TeamCollabNamingApplyWorkspaceOutput>;
+  applyAgentNaming?(
+    input: TeamCollabNamingApplyAgentInput,
+  ): Promise<TeamCollabNamingApplyAgentOutput>;
+  lockWorkspaceNaming?(
+    input: TeamCollabNamingLockWorkspaceInput,
+  ): Promise<TeamCollabNamingLockWorkspaceOutput>;
+  batchNamingWorkspaces?(
+    input: TeamCollabNamingBatchWorkspacesInput,
+  ): Promise<TeamCollabNamingBatchWorkspacesOutput>;
+  syncNamingSettings?(naming: HostNamingSettings): Promise<boolean>;
   openUsageScreen(params?: Record<string, string>): void;
   openSettingsScreen(): void;
   latestSnapshot: TeamCollabSidebarSnapshotOutput | null;
@@ -236,6 +263,21 @@ export interface RegisterTeamCollabHostInput {
   openHandoffPanel?(workspaceId: string): void;
   readSoundSettings?(): Promise<HostSoundAlertSettings | null>;
   syncSoundAlerts?(soundAlerts: HostSoundAlertSettings): Promise<boolean>;
+  getNamingStatus?(): Promise<TeamCollabNamingStatusOutput>;
+  previewNaming?(input: TeamCollabNamingPreviewInput): Promise<TeamCollabNamingPreviewOutput>;
+  applyWorkspaceNaming?(
+    input: TeamCollabNamingApplyWorkspaceInput,
+  ): Promise<TeamCollabNamingApplyWorkspaceOutput>;
+  applyAgentNaming?(
+    input: TeamCollabNamingApplyAgentInput,
+  ): Promise<TeamCollabNamingApplyAgentOutput>;
+  lockWorkspaceNaming?(
+    input: TeamCollabNamingLockWorkspaceInput,
+  ): Promise<TeamCollabNamingLockWorkspaceOutput>;
+  batchNamingWorkspaces?(
+    input: TeamCollabNamingBatchWorkspacesInput,
+  ): Promise<TeamCollabNamingBatchWorkspacesOutput>;
+  syncNamingSettings?(naming: HostNamingSettings): Promise<boolean>;
   openUsageScreen(params?: Record<string, string>): void;
   openSettingsScreen(): void;
   latestSnapshot?: TeamCollabSidebarSnapshotOutput | null;
@@ -285,6 +327,11 @@ export interface ActiveTeamCollabWorkspace {
   readonly workspaceId: string;
 }
 
+export interface NamingCommandFeedbackEvent {
+  readonly kind: "success" | "info" | "error";
+  readonly message: string;
+}
+
 interface GlobalRegistryV1State {
   version: 1;
   nextSeq: number;
@@ -298,6 +345,7 @@ interface GlobalRegistryV1State {
   capabilityListeners: Set<() => void>;
   inFlightHostProbes: Map<string, Promise<HostCrossHostCapabilityEntry>>;
   activeWorkspace: ActiveTeamCollabWorkspace | null;
+  namingFeedbackListeners?: Set<(event: NamingCommandFeedbackEvent) => void>;
 }
 
 interface GlobalRegistryContainer {
@@ -460,6 +508,13 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.openHandoffPanel ? { openHandoffPanel: entry.openHandoffPanel } : {}),
     ...(entry.readSoundSettings ? { readSoundSettings: entry.readSoundSettings } : {}),
     ...(entry.syncSoundAlerts ? { syncSoundAlerts: entry.syncSoundAlerts } : {}),
+    ...(entry.getNamingStatus ? { getNamingStatus: entry.getNamingStatus } : {}),
+    ...(entry.previewNaming ? { previewNaming: entry.previewNaming } : {}),
+    ...(entry.applyWorkspaceNaming ? { applyWorkspaceNaming: entry.applyWorkspaceNaming } : {}),
+    ...(entry.applyAgentNaming ? { applyAgentNaming: entry.applyAgentNaming } : {}),
+    ...(entry.lockWorkspaceNaming ? { lockWorkspaceNaming: entry.lockWorkspaceNaming } : {}),
+    ...(entry.batchNamingWorkspaces ? { batchNamingWorkspaces: entry.batchNamingWorkspaces } : {}),
+    ...(entry.syncNamingSettings ? { syncNamingSettings: entry.syncNamingSettings } : {}),
     openUsageScreen: entry.openUsageScreen,
     openSettingsScreen: entry.openSettingsScreen,
     latestSnapshot: entry.latestSnapshot,
@@ -729,6 +784,25 @@ export function registerTeamCollabHost(
     ...(input.readSoundSettings ? { readSoundSettings: () => input.readSoundSettings!() } : {}),
     ...(input.syncSoundAlerts
       ? { syncSoundAlerts: (soundAlerts) => input.syncSoundAlerts!(soundAlerts) }
+      : {}),
+    ...(input.getNamingStatus ? { getNamingStatus: () => input.getNamingStatus!() } : {}),
+    ...(input.previewNaming
+      ? { previewNaming: (previewIn) => input.previewNaming!(previewIn) }
+      : {}),
+    ...(input.applyWorkspaceNaming
+      ? { applyWorkspaceNaming: (applyIn) => input.applyWorkspaceNaming!(applyIn) }
+      : {}),
+    ...(input.applyAgentNaming
+      ? { applyAgentNaming: (applyIn) => input.applyAgentNaming!(applyIn) }
+      : {}),
+    ...(input.lockWorkspaceNaming
+      ? { lockWorkspaceNaming: (lockIn) => input.lockWorkspaceNaming!(lockIn) }
+      : {}),
+    ...(input.batchNamingWorkspaces
+      ? { batchNamingWorkspaces: (batchIn) => input.batchNamingWorkspaces!(batchIn) }
+      : {}),
+    ...(input.syncNamingSettings
+      ? { syncNamingSettings: (naming) => input.syncNamingSettings!(naming) }
       : {}),
     openUsageScreen: (params) => input.openUsageScreen(params),
     openSettingsScreen: () => input.openSettingsScreen(),
@@ -1372,6 +1446,32 @@ export function getActiveTeamCollabWorkspace(): ActiveTeamCollabWorkspace | null
   return getRegistryState().activeWorkspace;
 }
 
+export function emitNamingCommandFeedback(event: NamingCommandFeedbackEvent): void {
+  const state = getRegistryState();
+  const listeners = state.namingFeedbackListeners;
+  if (!listeners || listeners.size === 0) return;
+  for (const listener of Array.from(listeners)) {
+    try {
+      listener(event);
+    } catch {
+      // Ignore feedback listener failure
+    }
+  }
+}
+
+export function subscribeNamingCommandFeedback(
+  listener: (event: NamingCommandFeedbackEvent) => void,
+): () => void {
+  const state = getRegistryState();
+  if (!(state.namingFeedbackListeners instanceof Set)) {
+    state.namingFeedbackListeners = new Set();
+  }
+  state.namingFeedbackListeners.add(listener);
+  return () => {
+    state.namingFeedbackListeners?.delete(listener);
+  };
+}
+
 export function resetTeamCollabHostRegistry(): void {
   const state = getRegistryState();
   for (const participant of state.placements.values()) {
@@ -1402,6 +1502,7 @@ export function resetTeamCollabHostRegistry(): void {
   state.nextSeq = 0;
   state.activeWorkspace = null;
   state.inFlightHostProbes.clear();
+  state.namingFeedbackListeners?.clear();
   if (state.crossHostCapabilities.size > 0) {
     state.crossHostCapabilities.clear();
     emitCrossHostCapabilityChange(state);

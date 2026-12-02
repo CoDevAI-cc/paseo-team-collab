@@ -70,7 +70,11 @@ import {
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
 import { formatHandoffBriefText } from "./handoff-card.js";
-import { callHostHandoffClaim, refreshHostSnapshot } from "./host-registry.js";
+import {
+  callHostHandoffClaim,
+  getTeamCollabHostEntry,
+  refreshHostSnapshot,
+} from "./host-registry.js";
 import { formatHandoffConflictMessage, messages } from "./messages.js";
 import {
   assignCrossHostWorkspace,
@@ -92,6 +96,7 @@ import {
 } from "./ui-primitives.js";
 import {
   canShowFloatingDetailCard,
+  getDefaultMemberId,
   showFloatingDetailCard,
   togglePinnedWorkspace,
   useActiveReorderDrag,
@@ -878,7 +883,18 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     setSavingRename(true);
     try {
       const client = getPaseoClient(item.hostId);
-      await client.workspaces.ref(item.workspaceId).setTitle(trimmed.length > 0 ? trimmed : null);
+      const nextTitle = trimmed.length > 0 ? trimmed : null;
+      await client.workspaces.ref(item.workspaceId).setTitle(nextTitle);
+      const hostEntry = getTeamCollabHostEntry(item.hostId);
+      await hostEntry
+        ?.lockWorkspaceNaming?.({
+          workspaceId: item.workspaceId,
+          locked: nextTitle !== null,
+          title: nextTitle,
+          reason: "manual_rename",
+        })
+        .catch(() => {});
+      void refreshHostSnapshot(item.hostId, [item.workspaceId]).catch(() => {});
       setRenaming(false);
       toast.show(t("sidebarRow.toastRenamed"), { variant: "success" });
     } catch (error) {
@@ -888,6 +904,48 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       setSavingRename(false);
     }
   }, [item.hostId, item.title, item.workspaceId, renameDraft, savingRename, t, toast]);
+
+  const [applyingRuleNaming, setApplyingRuleNaming] = useState(false);
+
+  const handleApplyRuleNaming = useCallback(async () => {
+    if (applyingRuleNaming) return;
+    closeRowMenu();
+    const hostEntry = getTeamCollabHostEntry(item.hostId);
+    if (!hostEntry?.applyWorkspaceNaming) {
+      toast.error(t("sidebarRow.toastRuleNamingUnsupported"));
+      return;
+    }
+    setApplyingRuleNaming(true);
+    try {
+      const res = await hostEntry.applyWorkspaceNaming({
+        workspaceId: item.workspaceId,
+        forceOverwriteLocked: true,
+        unlock: true,
+        actorMemberId: getDefaultMemberId(),
+      });
+      void refreshHostSnapshot(item.hostId, [item.workspaceId]).catch(() => {});
+      if (res.applied && res.title) {
+        if (res.naming?.status === "degraded") {
+          toast.show(t("sidebarRow.toastRuleNamedDegraded", { title: res.title }), {
+            variant: "info",
+          });
+        } else {
+          toast.show(t("sidebarRow.toastRuleNamed", { title: res.title }), {
+            variant: "success",
+          });
+        }
+      } else {
+        toast.show(t("sidebarRow.toastRuleNamingSkipped", { reason: res.skippedReason ?? "" }), {
+          variant: "info",
+        });
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      toast.error(t("sidebarRow.toastRuleNamingFailed", { error: msg }));
+    } finally {
+      setApplyingRuleNaming(false);
+    }
+  }, [applyingRuleNaming, closeRowMenu, item.hostId, item.workspaceId, t, toast]);
 
   const handleRenameKeyPress = useCallback(
     (e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
@@ -3504,6 +3562,18 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                       isCompactOrTouch={isCompactOrTouch}
                       theme={theme}
                       onPress={handleBeginRename}
+                    />
+
+                    <MenuRowButton
+                      icon="Sparkles"
+                      label={
+                        item.naming?.status === "degraded"
+                          ? t("sidebarRow.menuRetryRuleRename")
+                          : t("sidebarRow.menuRuleRename")
+                      }
+                      isCompactOrTouch={isCompactOrTouch}
+                      theme={theme}
+                      onPress={() => void handleApplyRuleNaming()}
                     />
 
                     <MenuRowButton

@@ -5,6 +5,7 @@ import {
   SYSTEM_BOT_MEMBER_ID,
   type BudgetStatusEntry,
   type CacheWarmthEntry,
+  type EntityNamingMetadata,
   type HandoffStatus,
   type IdentityColorName,
   type LiveIssueKind,
@@ -127,6 +128,7 @@ export interface SidebarWorkspaceItem {
   openActionRequiredCount?: number;
   lineageId?: string | null;
   migratedTo?: MigratedToMetadata | null;
+  naming?: EntityNamingMetadata | null;
 }
 
 export interface SidebarWorkspaceHandoffSignal {
