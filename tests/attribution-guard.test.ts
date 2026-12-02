@@ -2522,4 +2522,41 @@ describe("AttributionGuard & command classifier", () => {
     await Promise.resolve();
     expect(setMetadataCalls).toEqual([]);
   });
+
+  it("negative-caches unknown cwds and coalesces concurrent lookup misses without blocking on label sync", async () => {
+    const unknownCwd = path.join(tempRoot, "unmanaged-external-dir");
+    fs.mkdirSync(unknownCwd, { recursive: true });
+    let listCallCount = 0;
+
+    const workspaces = new Map<string, FakeWorkspaceState>();
+    const agents = new Map<string, FakeAgentState>();
+    const ctx = createFakeHookContext(workspaces, agents);
+    const originalList = ctx.paseo.workspaces.list;
+    ctx.paseo.workspaces.list = ((...args: Parameters<typeof originalList>) => {
+      listCallCount += 1;
+      return originalList(...args);
+    }) as typeof ctx.paseo.workspaces.list;
+
+    const guard = new AttributionGuard({
+      secretStore: store,
+      gitConfigurator: new GitConfigurator({ secretStore: store }),
+      getPolicies: () => ({
+        enforceWorktreeOnCreate: true,
+        blockUnclaimedGitCommitPush: true,
+        allowSharedLocalCheckoutCommit: false,
+        retentionDays: 90,
+      }),
+      getSettingsMembers: () => [],
+    });
+
+    await Promise.all([
+      guard.resolveAgentEffectiveOwner({ id: "ag_ext_1", cwd: unknownCwd }, ctx.paseo),
+      guard.resolveAgentEffectiveOwner({ id: "ag_ext_2", cwd: unknownCwd }, ctx.paseo),
+    ]);
+    expect(listCallCount).toBe(1);
+
+    // Subsequent miss within negative TTL hits cache without calling workspaces.list()
+    await guard.resolveAgentEffectiveOwner({ id: "ag_ext_3", cwd: unknownCwd }, ctx.paseo);
+    expect(listCallCount).toBe(1);
+  });
 });

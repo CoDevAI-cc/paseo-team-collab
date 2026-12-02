@@ -126,7 +126,11 @@ import {
 } from "./sidebar-filter-sheet.js";
 import { useWorkspaceHistory } from "./sidebar-history.js";
 import { JumpPill, JumpPills, useJumpToRow, type ScrollableNode } from "./sidebar-jump.js";
-import { SidebarWorkspaceRow } from "./sidebar-row.js";
+import {
+  refreshSharedClockNowMs,
+  SidebarWorkspaceRow,
+  useSharedClockNowMs,
+} from "./sidebar-row.js";
 import { ActionButton, formatUsd, monoFontFamily } from "./ui-primitives.js";
 import {
   dismissActiveFloatingDetailCard,
@@ -158,7 +162,6 @@ import {
 
 const ARCHIVE_SHORTCUT_WINDOW_MS = 5_000;
 const RELATIVE_CLOCK_INTERVAL_MS = 60_000;
-const CACHE_COUNTDOWN_INTERVAL_MS = 1_000;
 const EMPTY_HOST_MEMBERS: readonly TeamMemberProfile[] = [];
 
 type ActiveToolbarDropdown = "perspective" | "filter" | "viewOptions" | "sound" | null;
@@ -376,25 +379,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     });
   }, [closeAllMenus, hasDismissibleFloatingMenu]);
 
-  // Adaptive clock tick: 1s when any item shows a live non-cold cache countdown, otherwise 60s
-  const hasWarmCacheCountdown = useMemo(
-    () =>
-      items.some((item) => {
-        const cw = item.triage?.cacheWarmth ?? item.triage?.topUrgencyBadge?.cacheWarmth ?? null;
-        return Boolean(cw && !cw.compacted && cw.state !== "cold");
-      }),
-    [items],
-  );
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    const intervalMs = hasWarmCacheCountdown
-      ? CACHE_COUNTDOWN_INTERVAL_MS
-      : RELATIVE_CLOCK_INTERVAL_MS;
-    const timer = setInterval(() => {
-      setNowMs(Date.now());
-    }, intervalMs);
-    return () => clearInterval(timer);
-  }, [hasWarmCacheCountdown]);
+  // Sound DND countdown ticks at 60s granularity; per-row clocks are isolated inside SidebarWorkspaceRow
+  const nowMs = useSharedClockNowMs(RELATIVE_CLOCK_INTERVAL_MS);
 
   useEffect(() => {
     const prevMemberId = prevActingMemberIdRef.current;
@@ -1941,7 +1927,6 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             onToggleTouchReorder={handleToggleTouchReorder}
             onTouchReorderMoveTo={handleTouchReorderMoveTo}
             onDropReorder={applySectionReorder}
-            nowMs={nowMs}
             theme={theme}
             layout={layout}
             activeRowRef={resolveRowRef(
@@ -1986,7 +1971,6 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       layout,
       latestSectionItem,
       membersByHost,
-      nowMs,
       prefs.customFields,
       prefs.fieldPlacements,
       prefs.indentation,
@@ -3903,7 +3887,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                   theme={theme}
                   onPress={() => {
                     setSoundDndMinutes(30);
-                    setNowMs(Date.now());
+                    refreshSharedClockNowMs(RELATIVE_CLOCK_INTERVAL_MS);
                     closeAllMenus();
                   }}
                 />
@@ -3915,7 +3899,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                   theme={theme}
                   onPress={() => {
                     setSoundDndMinutes(60);
-                    setNowMs(Date.now());
+                    refreshSharedClockNowMs(RELATIVE_CLOCK_INTERVAL_MS);
                     closeAllMenus();
                   }}
                 />
@@ -3928,7 +3912,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                     theme={theme}
                     onPress={() => {
                       setSoundDndMinutes(null);
-                      setNowMs(Date.now());
+                      refreshSharedClockNowMs(RELATIVE_CLOCK_INTERVAL_MS);
                       closeAllMenus();
                     }}
                   />

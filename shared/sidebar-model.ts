@@ -385,15 +385,48 @@ export function resolveWorkspaceHandoffSignal(
   };
 }
 
-export function matchesSidebarSearch(item: SidebarWorkspaceItem, rawQuery: string): boolean {
-  const trimmed = rawQuery.trim();
-  if (!trimmed) {
+export function deepJsonEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) {
     return true;
   }
-
-  const tokens = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) {
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i += 1) {
+      if (!deepJsonEqual(a[i], b[i])) {
+        return false;
+      }
+    }
     return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) {
+    return false;
+  }
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(objB, key)) {
+      return false;
+    }
+    if (!deepJsonEqual(objA[key], objB[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const searchCandidatesCache = new WeakMap<SidebarWorkspaceItem, readonly string[]>();
+
+function getSidebarSearchCandidates(item: SidebarWorkspaceItem): readonly string[] {
+  const cached = searchCandidatesCache.get(item);
+  if (cached) {
+    return cached;
   }
 
   const candidates: string[] = [];
@@ -429,6 +462,23 @@ export function matchesSidebarSearch(item: SidebarWorkspaceItem, rawQuery: strin
       candidates.push(forgeToken);
     }
   }
+
+  searchCandidatesCache.set(item, candidates);
+  return candidates;
+}
+
+export function matchesSidebarSearch(item: SidebarWorkspaceItem, rawQuery: string): boolean {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) {
+    return true;
+  }
+
+  const tokens = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) {
+    return true;
+  }
+
+  const candidates = getSidebarSearchCandidates(item);
 
   for (const token of tokens) {
     let matchedToken = false;

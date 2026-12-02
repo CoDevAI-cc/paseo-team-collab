@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { promisify } from "node:util";
 import {
   ChangedFilesSummarySchema,
@@ -791,11 +791,15 @@ interface AuditEventRow {
 const MAX_AUDIT_SUMMARY_CODE_POINTS = 300;
 const MAX_AUDIT_DETAIL_CODE_POINTS = 500;
 const MAX_EXPORT_ROWS = 10_000;
+const MAX_STATEMENT_CACHE_SIZE = 256;
+const MAX_COMMIT_CACHE_SIZE = 128;
+const PRUNE_EVERY_N_WRITES = 50;
 
 export class UsageLedger {
   readonly dataDir: string;
   readonly dbPath: string;
   private readonly db: DatabaseSync;
+  private readonly stmtCache = new Map<string, StatementSync>();
   private readonly getRetentionDays: () => number;
   private readonly getAuditRetentionDays: () => number;
   private readonly getRosterMembers?: () => readonly TeamMemberProfile[];
@@ -808,6 +812,12 @@ export class UsageLedger {
     { expiresAt: number; entries: Array<{ email: string; date: string; timestampMs: number }> }
   >();
   private anonTurnSeq = 0;
+  private lastTurnPruneCutoffDate: string | null = null;
+  private turnWritesSincePrune = 0;
+  private lastAuxPruneCutoffDate: string | null = null;
+  private lastAuditPruneCutoffDate: string | null = null;
+  private auditWritesSincePrune = 0;
+  private receiptWritesSinceTrim = 0;
 
   constructor(options?: UsageLedgerOptions) {
     this.dataDir = resolveTeamCollabDataDir(options?.dataDir);
@@ -827,9 +837,85 @@ export class UsageLedger {
     this.initializeSchema();
   }
 
+  private stmt(sql: string): StatementSync {
+    const cached = this.stmtCache.get(sql);
+    if (cached) {
+      return cached;
+    }
+    if (this.stmtCache.size >= MAX_STATEMENT_CACHE_SIZE) {
+      const oldestKey = this.stmtCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.stmtCache.delete(oldestKey);
+      }
+    }
+    const prepared = this.db.prepare(sql);
+    this.stmtCache.set(sql, prepared);
+    return prepared;
+  }
+
+  private getCachedCommits(
+    cacheKey: string,
+    now: number,
+  ): Array<{ email: string; date: string; timestampMs: number }> | null {
+    const cached = this.commitCache.get(cacheKey);
+    if (!cached) {
+      return null;
+    }
+    if (cached.expiresAt <= now) {
+      this.commitCache.delete(cacheKey);
+      return null;
+    }
+    // Refresh insertion order for LRU
+    this.commitCache.delete(cacheKey);
+    this.commitCache.set(cacheKey, cached);
+    return cached.entries;
+  }
+
+  private setCachedCommits(
+    cacheKey: string,
+    expiresAt: number,
+    entries: Array<{ email: string; date: string; timestampMs: number }>,
+    now: number,
+  ): void {
+    if (this.commitCache.has(cacheKey)) {
+      this.commitCache.delete(cacheKey);
+    }
+    if (this.commitCache.size >= MAX_COMMIT_CACHE_SIZE) {
+      for (const [k, v] of this.commitCache.entries()) {
+        if (v.expiresAt <= now) {
+          this.commitCache.delete(k);
+        }
+      }
+      while (this.commitCache.size >= MAX_COMMIT_CACHE_SIZE) {
+        const oldest = this.commitCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.commitCache.delete(oldest);
+      }
+    }
+    this.commitCache.set(cacheKey, { expiresAt, entries });
+  }
+
+  private pruneAuxiliaryRetentionTables(cutoffDate: string, cutoffIso: string): void {
+    this.stmt(`DELETE FROM budget_alert_events WHERE date < ?`).run(cutoffDate);
+    this.stmt(`DELETE FROM cross_host_transfers WHERE updated_at < ?`).run(cutoffIso);
+    this.stmt(
+      `DELETE FROM handoff_annotations WHERE status = 'resolved' AND resolved_at IS NOT NULL AND resolved_at < ?`,
+    ).run(cutoffIso);
+    this.stmt(
+      `
+      DELETE FROM handoff_events
+      WHERE created_at < ?
+        AND seq < (
+          SELECT MAX(h2.seq) FROM handoff_events h2 WHERE h2.workspace_id = handoff_events.workspace_id
+        )
+    `,
+    ).run(cutoffIso);
+  }
+
   private initializeSchema(): void {
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
       PRAGMA busy_timeout = 5000;
 
       CREATE TABLE IF NOT EXISTS turn_events (
@@ -1230,7 +1316,7 @@ export class UsageLedger {
     const isCompleted = outcome === "completed" ? 1 : 0;
     const isFailed = outcome === "failed" ? 1 : 0;
 
-    const insertTurnStmt = this.db.prepare(`
+    const insertTurnStmt = this.stmt(`
       INSERT OR IGNORE INTO turn_events (
         turn_key, turn_id, timestamp, date,
         owner_id, owner_name, owner_email, owner_kind,
@@ -1250,7 +1336,7 @@ export class UsageLedger {
       )
     `);
 
-    const upsertRollupStmt = this.db.prepare(`
+    const upsertRollupStmt = this.stmt(`
       INSERT INTO daily_rollups (
         date, owner_id, owner_name, owner_email, owner_kind,
         provider, model,
@@ -1276,12 +1362,15 @@ export class UsageLedger {
         duration_ms = daily_rollups.duration_ms + excluded.duration_ms
     `);
 
-    const pruneTurnsStmt = this.db.prepare(`
-      DELETE FROM turn_events WHERE date < ?
-    `);
-    const pruneReceiptsAgeStmt = this.db.prepare(`
-      DELETE FROM member_read_receipts WHERE updated_at < ?
-    `);
+    const shouldPruneTurns =
+      this.turnWritesSincePrune === 0 ||
+      this.turnWritesSincePrune >= PRUNE_EVERY_N_WRITES ||
+      cutoffDate !== this.lastTurnPruneCutoffDate;
+    const shouldPruneAux =
+      shouldPruneTurns &&
+      (this.lastAuxPruneCutoffDate === null ||
+        cutoffDate !== this.lastAuxPruneCutoffDate ||
+        this.turnWritesSincePrune >= PRUNE_EVERY_N_WRITES);
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -1336,8 +1425,18 @@ export class UsageLedger {
         );
       }
 
-      pruneTurnsStmt.run(cutoffDate);
-      pruneReceiptsAgeStmt.run(receiptCutoffIso);
+      if (shouldPruneTurns) {
+        this.stmt(`DELETE FROM turn_events WHERE date < ?`).run(cutoffDate);
+        this.stmt(`DELETE FROM member_read_receipts WHERE updated_at < ?`).run(receiptCutoffIso);
+        this.lastTurnPruneCutoffDate = cutoffDate;
+        this.turnWritesSincePrune = 1;
+        if (shouldPruneAux) {
+          this.pruneAuxiliaryRetentionTables(cutoffDate, receiptCutoffIso);
+          this.lastAuxPruneCutoffDate = cutoffDate;
+        }
+      } else {
+        this.turnWritesSincePrune += 1;
+      }
       this.db.exec("COMMIT");
     } catch (err) {
       try {
@@ -1371,7 +1470,7 @@ export class UsageLedger {
     }
 
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const stmt = this.db.prepare(`
+    const stmt = this.stmt(`
       SELECT
         date, owner_id, owner_name, owner_email, owner_kind,
         provider, model,
@@ -1482,7 +1581,7 @@ export class UsageLedger {
       queryParams.push(Math.max(0, options.offset));
     }
 
-    const stmt = this.db.prepare(`
+    const stmt = this.stmt(`
       SELECT
         turn_id, timestamp, date, owner_id, owner_name, owner_email, owner_kind,
         workspace_id, branch, agent_id, provider, model,
@@ -1503,9 +1602,9 @@ export class UsageLedger {
     filter: Parameters<UsageLedger["buildTurnEventsWhereClause"]>[0],
   ): number {
     const { whereSql, params } = this.buildTurnEventsWhereClause(filter);
-    const row = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM turn_events ${whereSql}`)
-      .get(...params) as { cnt?: number | null } | undefined;
+    const row = this.stmt(`SELECT COUNT(*) AS cnt FROM turn_events ${whereSql}`).get(...params) as
+      | { cnt?: number | null }
+      | undefined;
     return toNonNegInt(Number(row?.cnt) || 0);
   }
 
@@ -1531,9 +1630,8 @@ export class UsageLedger {
     has_file_change: number;
   }> {
     const { whereSql, params } = this.buildTurnEventsWhereClause(filter);
-    return this.db
-      .prepare(
-        `
+    return this.stmt(
+      `
         SELECT
           timestamp, date, owner_id, owner_name, owner_email, owner_kind,
           workspace_id, branch, provider, model,
@@ -1552,8 +1650,7 @@ export class UsageLedger {
         FROM turn_events
         ${whereSql}
       `,
-      )
-      .all(...params) as Array<{
+    ).all(...params) as Array<{
       timestamp: string;
       date: string;
       owner_id: string;
@@ -1664,9 +1761,9 @@ export class UsageLedger {
 
         const cacheKey = `${resolvedCommon}::${filter.fromTimestamp ?? filter.fromDate ?? ""}::${filter.toTimestamp ?? filter.toDate ?? ""}`;
         let entries: Array<{ email: string; date: string; timestampMs: number }>;
-        const cached = this.commitCache.get(cacheKey);
-        if (cached && cached.expiresAt > now) {
-          entries = cached.entries;
+        const cached = this.getCachedCommits(cacheKey, now);
+        if (cached) {
+          entries = cached;
         } else {
           const gitArgs = ["log", "--all", "--format=%ae%x09%aI"];
           if (filter.fromTimestamp) {
@@ -1698,10 +1795,7 @@ export class UsageLedger {
               timestampMs: parsedMs,
             });
           }
-          this.commitCache.set(cacheKey, {
-            expiresAt: now + 3_000,
-            entries,
-          });
+          this.setCachedCommits(cacheKey, now + 3_000, entries, now);
         }
 
         for (const item of entries) {
@@ -2492,7 +2586,7 @@ export class UsageLedger {
   } {
     const todayStr = formatLocalDate(options?.referenceNowMs ?? Date.now());
 
-    const memberStmt = this.db.prepare(`
+    const memberStmt = this.stmt(`
       SELECT
         owner_id,
         SUM(turns) AS turns_today,
@@ -2551,7 +2645,7 @@ export class UsageLedger {
       for (let i = 0; i < uniqueIds.length; i += chunkSize) {
         const chunk = uniqueIds.slice(i, i + chunkSize);
         const placeholders = chunk.map(() => "?").join(", ");
-        const wsStmt = this.db.prepare(`
+        const wsStmt = this.stmt(`
           SELECT
             workspace_id,
             COUNT(*) AS turns,
@@ -2575,7 +2669,7 @@ export class UsageLedger {
       return { memberToday, workspaceUsage };
     }
 
-    const allWsStmt = this.db.prepare(`
+    const allWsStmt = this.stmt(`
       SELECT
         workspace_id,
         COUNT(*) AS turns,
@@ -2600,15 +2694,13 @@ export class UsageLedger {
   markReadReceipt(input: MarkReadReceiptInput): ReadReceiptRecord {
     const nowMs = input.nowMs ?? Date.now();
     const nowIso = new Date(nowMs).toISOString();
-    const existingRow = this.db
-      .prepare(
-        `
+    const existingRow = this.stmt(
+      `
         SELECT reader_key, agent_id, workspace_id, completion_at, read_at, snooze_until, ack_issue_key, updated_at
         FROM member_read_receipts
         WHERE reader_key = ? AND agent_id = ?
       `,
-      )
-      .get(input.readerKey, input.agentId) as
+    ).get(input.readerKey, input.agentId) as
       | {
           reader_key: string;
           agent_id: string;
@@ -2653,7 +2745,7 @@ export class UsageLedger {
       snoozeUntil = null;
     }
 
-    const upsertStmt = this.db.prepare(`
+    const upsertStmt = this.stmt(`
       INSERT INTO member_read_receipts (
         reader_key, agent_id, workspace_id, completion_at, read_at, snooze_until, ack_issue_key, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -2666,12 +2758,8 @@ export class UsageLedger {
         updated_at = excluded.updated_at
     `);
 
-    const trimCapStmt = this.db.prepare(`
-      DELETE FROM member_read_receipts
-      WHERE rowid NOT IN (
-        SELECT rowid FROM member_read_receipts ORDER BY updated_at DESC LIMIT ?
-      )
-    `);
+    const shouldTrimCap =
+      this.receiptWritesSinceTrim === 0 || this.receiptWritesSinceTrim >= PRUNE_EVERY_N_WRITES;
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -2685,7 +2773,17 @@ export class UsageLedger {
         ackIssueKey,
         nowIso,
       );
-      trimCapStmt.run(MAX_READ_RECEIPTS);
+      if (shouldTrimCap) {
+        this.stmt(`
+          DELETE FROM member_read_receipts
+          WHERE rowid NOT IN (
+            SELECT rowid FROM member_read_receipts ORDER BY updated_at DESC LIMIT ?
+          )
+        `).run(MAX_READ_RECEIPTS);
+        this.receiptWritesSinceTrim = 1;
+      } else {
+        this.receiptWritesSinceTrim += 1;
+      }
       this.db.exec("COMMIT");
     } catch (err) {
       try {
@@ -2709,15 +2807,13 @@ export class UsageLedger {
   }
 
   getReadReceiptsForReader(readerKey: string): Map<string, ReadReceiptRecord> {
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
         SELECT reader_key, agent_id, workspace_id, completion_at, read_at, snooze_until, ack_issue_key, updated_at
         FROM member_read_receipts
         WHERE reader_key = ?
       `,
-      )
-      .all(readerKey) as Array<{
+    ).all(readerKey) as Array<{
       reader_key: string;
       agent_id: string;
       workspace_id: string | null;
@@ -2770,9 +2866,8 @@ export class UsageLedger {
       ...(lineageId ? { lineageId } : {}),
       ...(migratedTo ? { migratedTo } : {}),
     };
-    this.db
-      .prepare(
-        `
+    this.stmt(
+      `
         INSERT INTO workspace_handoffs (
           workspace_id, previous_owner_id, previous_owner_name,
           current_owner_id, current_owner_name, assigned_at,
@@ -2787,17 +2882,16 @@ export class UsageLedger {
           lineage_id = COALESCE(excluded.lineage_id, workspace_handoffs.lineage_id),
           migrated_to_json = excluded.migrated_to_json
       `,
-      )
-      .run(
-        record.workspaceId,
-        record.previousOwnerId,
-        record.previousOwnerName,
-        record.currentOwnerId,
-        record.currentOwnerName,
-        record.assignedAt,
-        lineageId,
-        migratedToJson,
-      );
+    ).run(
+      record.workspaceId,
+      record.previousOwnerId,
+      record.previousOwnerName,
+      record.currentOwnerId,
+      record.currentOwnerName,
+      record.assignedAt,
+      lineageId,
+      migratedToJson,
+    );
     return record;
   }
 
@@ -2806,9 +2900,9 @@ export class UsageLedger {
     if (!trimmed) {
       return;
     }
-    this.db
-      .prepare(`UPDATE workspace_handoffs SET migrated_to_json = NULL WHERE workspace_id = ?`)
-      .run(trimmed);
+    this.stmt(`UPDATE workspace_handoffs SET migrated_to_json = NULL WHERE workspace_id = ?`).run(
+      trimmed,
+    );
   }
 
   listWorkspaceHandoffs(workspaceIds?: readonly string[]): Map<string, WorkspaceHandoffRecord> {
@@ -2858,17 +2952,15 @@ export class UsageLedger {
       for (let i = 0; i < uniqueIds.length; i += chunkSize) {
         const chunk = uniqueIds.slice(i, i + chunkSize);
         const placeholders = chunk.map(() => "?").join(", ");
-        const rows = this.db
-          .prepare(
-            `
+        const rows = this.stmt(
+          `
             SELECT workspace_id, previous_owner_id, previous_owner_name,
                    current_owner_id, current_owner_name, assigned_at,
                    lineage_id, migrated_to_json
             FROM workspace_handoffs
             WHERE workspace_id IN (${placeholders})
           `,
-          )
-          .all(...chunk) as unknown as HandoffRow[];
+        ).all(...chunk) as unknown as HandoffRow[];
         for (const row of rows) {
           mapRow(row);
         }
@@ -2876,16 +2968,14 @@ export class UsageLedger {
       return result;
     }
 
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
         SELECT workspace_id, previous_owner_id, previous_owner_name,
                current_owner_id, current_owner_name, assigned_at,
                lineage_id, migrated_to_json
         FROM workspace_handoffs
       `,
-      )
-      .all() as unknown as HandoffRow[];
+    ).all() as unknown as HandoffRow[];
     for (const row of rows) {
       mapRow(row);
     }
@@ -2930,9 +3020,8 @@ export class UsageLedger {
     for (let i = 0; i < uniqueIds.length; i += chunkSize) {
       const chunk = uniqueIds.slice(i, i + chunkSize);
       const placeholders = chunk.map(() => "?").join(", ");
-      const rows = this.db
-        .prepare(
-          `
+      const rows = this.stmt(
+        `
           SELECT
             t.turn_id, t.timestamp, t.owner_id, t.owner_name,
             t.workspace_id, t.branch, t.agent_id, t.provider, t.model,
@@ -2948,8 +3037,7 @@ export class UsageLedger {
             GROUP BY agent_id
           ) latest ON latest.max_id = t.id
         `,
-        )
-        .all(...chunk) as unknown as TurnEventRow[];
+      ).all(...chunk) as unknown as TurnEventRow[];
       for (const row of rows) {
         result.set(row.agent_id, this.mapLatestTurnRow(row));
       }
@@ -2976,9 +3064,8 @@ export class UsageLedger {
     for (let i = 0; i < uniqueIds.length; i += chunkSize) {
       const chunk = uniqueIds.slice(i, i + chunkSize);
       const placeholders = chunk.map(() => "?").join(", ");
-      const rows = this.db
-        .prepare(
-          `
+      const rows = this.stmt(
+        `
           SELECT
             turn_id, timestamp, owner_id, owner_name,
             workspace_id, branch, agent_id, provider, model,
@@ -2996,8 +3083,7 @@ export class UsageLedger {
           WHERE rn <= ?
           ORDER BY agent_id, id DESC
         `,
-        )
-        .all(...chunk, safeLimit) as unknown as TurnEventRow[];
+      ).all(...chunk, safeLimit) as unknown as TurnEventRow[];
       for (const row of rows) {
         const list = result.get(row.agent_id) ?? [];
         list.push(this.mapLatestTurnRow(row));
@@ -3022,9 +3108,8 @@ export class UsageLedger {
       for (let i = 0; i < uniqueIds.length; i += chunkSize) {
         const chunk = uniqueIds.slice(i, i + chunkSize);
         const placeholders = chunk.map(() => "?").join(", ");
-        const rows = this.db
-          .prepare(
-            `
+        const rows = this.stmt(
+          `
             SELECT
               t.turn_id, t.timestamp, t.owner_id, t.owner_name,
               t.workspace_id, t.branch, t.agent_id, t.provider, t.model,
@@ -3040,8 +3125,7 @@ export class UsageLedger {
               GROUP BY workspace_id
             ) latest ON latest.max_id = t.id
           `,
-          )
-          .all(...chunk) as unknown as TurnEventRow[];
+        ).all(...chunk) as unknown as TurnEventRow[];
         for (const row of rows) {
           if (row.workspace_id) {
             result.set(row.workspace_id, this.mapLatestTurnRow(row));
@@ -3051,9 +3135,8 @@ export class UsageLedger {
       return result;
     }
 
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
         SELECT
           t.turn_id, t.timestamp, t.owner_id, t.owner_name,
           t.workspace_id, t.branch, t.agent_id, t.provider, t.model,
@@ -3069,8 +3152,7 @@ export class UsageLedger {
           GROUP BY workspace_id
         ) latest ON latest.max_id = t.id
       `,
-      )
-      .all() as unknown as TurnEventRow[];
+    ).all() as unknown as TurnEventRow[];
     for (const row of rows) {
       if (row.workspace_id) {
         result.set(row.workspace_id, this.mapLatestTurnRow(row));
@@ -3085,27 +3167,23 @@ export class UsageLedger {
     byWorkspace: Map<string, number>;
   } {
     const todayStr = formatLocalDate(referenceNowMs ?? Date.now());
-    const memberRows = this.db
-      .prepare(
-        `
+    const memberRows = this.stmt(
+      `
         SELECT owner_id, ROUND(SUM(cost_usd), 8) AS spent_usd
         FROM daily_rollups
         WHERE date = ?
         GROUP BY owner_id
       `,
-      )
-      .all(todayStr) as Array<{ owner_id: string; spent_usd: number | null }>;
+    ).all(todayStr) as Array<{ owner_id: string; spent_usd: number | null }>;
 
-    const wsRows = this.db
-      .prepare(
-        `
+    const wsRows = this.stmt(
+      `
         SELECT workspace_id, ROUND(SUM(cost_usd), 8) AS spent_usd
         FROM turn_events
         WHERE date = ? AND workspace_id IS NOT NULL
         GROUP BY workspace_id
       `,
-      )
-      .all(todayStr) as Array<{ workspace_id: string; spent_usd: number | null }>;
+    ).all(todayStr) as Array<{ workspace_id: string; spent_usd: number | null }>;
 
     const byMember = new Map<string, number>();
     for (const row of memberRows) {
@@ -3120,23 +3198,21 @@ export class UsageLedger {
 
   claimBudgetAlertOnce(input: ClaimBudgetAlertInput): boolean {
     const triggeredAt = input.triggeredAt ?? new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `
+    const res = this.stmt(
+      `
         INSERT OR IGNORE INTO budget_alert_events (
           date, scope_kind, scope_id, level, triggered_at, spent_usd, limit_usd
         ) VALUES (?, ?, ?, ?, ?, ?, ?)
       `,
-      )
-      .run(
-        input.date,
-        input.scopeKind,
-        input.scopeId,
-        input.level,
-        triggeredAt,
-        roundUsd(input.spentUsd),
-        roundUsd(input.limitUsd),
-      );
+    ).run(
+      input.date,
+      input.scopeKind,
+      input.scopeId,
+      input.level,
+      triggeredAt,
+      roundUsd(input.spentUsd),
+      roundUsd(input.limitUsd),
+    );
     const claimed = Number(res.changes) > 0;
     if (claimed) {
       const riskLevel: AuditRiskLevel = input.level === "limit_100" ? "high" : "medium";
@@ -3228,11 +3304,15 @@ export class UsageLedger {
     const refMs = input.referenceNowMs ?? Math.max(Date.now(), tsMs);
     const cutoffDate = computeCutoffDateLocal(refMs, this.effectiveAuditRetentionDays());
 
+    const shouldPruneAudit =
+      this.auditWritesSincePrune === 0 ||
+      this.auditWritesSincePrune >= PRUNE_EVERY_N_WRITES ||
+      cutoffDate !== this.lastAuditPruneCutoffDate;
+
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      this.db
-        .prepare(
-          `
+      this.stmt(
+        `
           INSERT INTO audit_events (
             audit_id, timestamp, date, category, action, risk_level, actor_source,
             actor_id, actor_name, device_reader_id,
@@ -3241,29 +3321,34 @@ export class UsageLedger {
             is_cross_member, is_persistent, summary, detail
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
-        )
-        .run(
-          auditId,
-          timestamp,
-          date,
-          input.category,
-          input.action,
-          input.riskLevel,
-          input.actorSource,
-          input.actorId?.trim() || null,
-          input.actorName?.trim() || null,
-          input.deviceReaderId?.trim() || null,
-          input.targetOwnerId?.trim() || null,
-          input.targetOwnerName?.trim() || null,
-          input.workspaceId?.trim() || null,
-          input.agentId?.trim() || null,
-          input.requestId?.trim() || null,
-          input.isCrossMember ? 1 : 0,
-          input.isPersistent ? 1 : 0,
-          summary,
-          detail,
-        );
-      this.db.prepare(`DELETE FROM audit_events WHERE date < ?`).run(cutoffDate);
+      ).run(
+        auditId,
+        timestamp,
+        date,
+        input.category,
+        input.action,
+        input.riskLevel,
+        input.actorSource,
+        input.actorId?.trim() || null,
+        input.actorName?.trim() || null,
+        input.deviceReaderId?.trim() || null,
+        input.targetOwnerId?.trim() || null,
+        input.targetOwnerName?.trim() || null,
+        input.workspaceId?.trim() || null,
+        input.agentId?.trim() || null,
+        input.requestId?.trim() || null,
+        input.isCrossMember ? 1 : 0,
+        input.isPersistent ? 1 : 0,
+        summary,
+        detail,
+      );
+      if (shouldPruneAudit) {
+        this.stmt(`DELETE FROM audit_events WHERE date < ?`).run(cutoffDate);
+        this.lastAuditPruneCutoffDate = cutoffDate;
+        this.auditWritesSincePrune = 1;
+      } else {
+        this.auditWritesSincePrune += 1;
+      }
       this.db.exec("COMMIT");
     } catch (err) {
       try {
@@ -3381,9 +3466,8 @@ export class UsageLedger {
     );
 
     const existing = requestId
-      ? (this.db
-          .prepare(
-            `
+      ? (this.stmt(
+          `
             SELECT
               audit_id, timestamp, date, category, action, risk_level, actor_source,
               actor_id, actor_name, device_reader_id,
@@ -3395,8 +3479,7 @@ export class UsageLedger {
             ORDER BY id DESC
             LIMIT 1
           `,
-          )
-          .get(requestId) as unknown as AuditEventRow | undefined)
+        ).get(requestId) as unknown as AuditEventRow | undefined)
       : undefined;
 
     if (existing) {
@@ -3509,9 +3592,8 @@ export class UsageLedger {
       const nextTargetOwnerName = input.targetOwnerName?.trim() || existing.target_owner_name;
       const nextWorkspaceId = input.workspaceId?.trim() || existing.workspace_id;
 
-      this.db
-        .prepare(
-          `
+      this.stmt(
+        `
           UPDATE audit_events
           SET category = ?,
               action = ?,
@@ -3529,24 +3611,23 @@ export class UsageLedger {
               detail = ?
           WHERE audit_id = ?
         `,
-        )
-        .run(
-          nextCategory,
-          nextAction,
-          nextRisk,
-          nextSource,
-          nextActorId,
-          nextActorName,
-          nextDeviceId,
-          nextTargetOwnerId,
-          nextTargetOwnerName,
-          nextWorkspaceId,
-          nextCross,
-          nextPersistent,
-          nextSummary,
-          nextDetail,
-          existing.audit_id,
-        );
+      ).run(
+        nextCategory,
+        nextAction,
+        nextRisk,
+        nextSource,
+        nextActorId,
+        nextActorName,
+        nextDeviceId,
+        nextTargetOwnerId,
+        nextTargetOwnerName,
+        nextWorkspaceId,
+        nextCross,
+        nextPersistent,
+        nextSummary,
+        nextDetail,
+        existing.audit_id,
+      );
 
       return this.mapAuditEventRow({
         ...existing,
@@ -3662,16 +3743,14 @@ export class UsageLedger {
     const offset = Math.max(0, input.offset ?? 0);
 
     const riskScope = this.buildAuditWhereClause(input, { includeRiskFilter: false });
-    const riskRows = this.db
-      .prepare(
-        `
+    const riskRows = this.stmt(
+      `
         SELECT risk_level, COUNT(*) AS cnt
         FROM audit_events
         ${riskScope.whereSql}
         GROUP BY risk_level
       `,
-      )
-      .all(...riskScope.params) as Array<{ risk_level: string; cnt: number | null }>;
+    ).all(...riskScope.params) as Array<{ risk_level: string; cnt: number | null }>;
 
     const countsByRisk: AuditRiskCounts = { high: 0, medium: 0, info: 0 };
     for (const r of riskRows) {
@@ -3682,14 +3761,13 @@ export class UsageLedger {
     }
 
     const fullScope = this.buildAuditWhereClause(input, { includeRiskFilter: true });
-    const totalRow = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM audit_events ${fullScope.whereSql}`)
-      .get(...fullScope.params) as { cnt?: number | null } | undefined;
+    const totalRow = this.stmt(
+      `SELECT COUNT(*) AS cnt FROM audit_events ${fullScope.whereSql}`,
+    ).get(...fullScope.params) as { cnt?: number | null } | undefined;
     const totalCount = toNonNegInt(Number(totalRow?.cnt) || 0);
 
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
         SELECT
           audit_id, timestamp, date, category, action, risk_level, actor_source,
           actor_id, actor_name, device_reader_id,
@@ -3702,8 +3780,7 @@ export class UsageLedger {
         LIMIT ?
         OFFSET ?
       `,
-      )
-      .all(...fullScope.params, limit, offset) as unknown as AuditEventRow[];
+    ).all(...fullScope.params, limit, offset) as unknown as AuditEventRow[];
 
     const events = rows.map((row) => this.mapAuditEventRow(row));
     return {
@@ -3718,14 +3795,13 @@ export class UsageLedger {
     const format = input.format ?? "csv";
     const limitRows = Math.max(1, Math.min(MAX_EXPORT_ROWS, input.limitRows ?? MAX_EXPORT_ROWS));
     const fullScope = this.buildAuditWhereClause(input, { includeRiskFilter: true });
-    const totalRow = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM audit_events ${fullScope.whereSql}`)
-      .get(...fullScope.params) as { cnt?: number | null } | undefined;
+    const totalRow = this.stmt(
+      `SELECT COUNT(*) AS cnt FROM audit_events ${fullScope.whereSql}`,
+    ).get(...fullScope.params) as { cnt?: number | null } | undefined;
     const totalCount = toNonNegInt(Number(totalRow?.cnt) || 0);
 
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
         SELECT
           audit_id, timestamp, date, category, action, risk_level, actor_source,
           actor_id, actor_name, device_reader_id,
@@ -3737,8 +3813,7 @@ export class UsageLedger {
         ORDER BY timestamp DESC, id DESC
         LIMIT ?
       `,
-      )
-      .all(...fullScope.params, limitRows) as unknown as AuditEventRow[];
+    ).all(...fullScope.params, limitRows) as unknown as AuditEventRow[];
 
     const events = rows.map((row) => this.mapAuditEventRow(row));
     const truncated = totalCount > events.length;
@@ -3938,10 +4013,10 @@ export class UsageLedger {
     const targetHostId = input.targetHostId?.trim() || null;
     const targetWorkspaceId = input.targetWorkspaceId?.trim() || null;
 
-    const maxSeqStmt = this.db.prepare(
+    const maxSeqStmt = this.stmt(
       `SELECT COALESCE(MAX(seq), 0) AS max_seq FROM handoff_events WHERE workspace_id = ?`,
     );
-    const insertEventStmt = this.db.prepare(`
+    const insertEventStmt = this.stmt(`
       INSERT INTO handoff_events (
         handoff_id, workspace_id, seq, action_kind, status,
         from_owner_id, from_owner_name, from_team_id,
@@ -3958,7 +4033,7 @@ export class UsageLedger {
         ?, ?, ?, ?
       )
     `);
-    const upsertLegacyStmt = this.db.prepare(`
+    const upsertLegacyStmt = this.stmt(`
       INSERT INTO workspace_handoffs (
         workspace_id, previous_owner_id, previous_owner_name,
         current_owner_id, current_owner_name, assigned_at, lineage_id
@@ -4061,9 +4136,8 @@ export class UsageLedger {
       return [];
     }
     const limit = Math.max(1, Math.min(100, Math.trunc(options?.limit ?? 50)));
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
         SELECT
           handoff_id, workspace_id, seq, action_kind, status,
           from_owner_id, from_owner_name, from_team_id,
@@ -4076,8 +4150,7 @@ export class UsageLedger {
         ORDER BY seq DESC, created_at DESC
         LIMIT ?
       `,
-      )
-      .all(trimmedId, limit) as unknown as HandoffEventRow[];
+    ).all(trimmedId, limit) as unknown as HandoffEventRow[];
     return rows.map((row) => this.mapHandoffEventRow(row));
   }
 
@@ -4101,9 +4174,8 @@ export class UsageLedger {
       for (let i = 0; i < uniqueIds.length; i += chunkSize) {
         const chunk = uniqueIds.slice(i, i + chunkSize);
         const placeholders = chunk.map(() => "?").join(", ");
-        const rows = this.db
-          .prepare(
-            `
+        const rows = this.stmt(
+          `
             SELECT
               e.handoff_id, e.workspace_id, e.seq, e.action_kind, e.status,
               e.from_owner_id, e.from_owner_name, e.from_team_id,
@@ -4119,8 +4191,7 @@ export class UsageLedger {
               GROUP BY workspace_id
             ) latest ON latest.workspace_id = e.workspace_id AND latest.max_seq = e.seq
           `,
-          )
-          .all(...chunk) as unknown as HandoffEventRow[];
+        ).all(...chunk) as unknown as HandoffEventRow[];
         for (const row of rows) {
           result.set(row.workspace_id, this.mapHandoffEventRow(row));
         }
@@ -4128,9 +4199,8 @@ export class UsageLedger {
       return result;
     }
 
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
         SELECT
           e.handoff_id, e.workspace_id, e.seq, e.action_kind, e.status,
           e.from_owner_id, e.from_owner_name, e.from_team_id,
@@ -4145,8 +4215,7 @@ export class UsageLedger {
           GROUP BY workspace_id
         ) latest ON latest.workspace_id = e.workspace_id AND latest.max_seq = e.seq
       `,
-      )
-      .all() as unknown as HandoffEventRow[];
+    ).all() as unknown as HandoffEventRow[];
     for (const row of rows) {
       result.set(row.workspace_id, this.mapHandoffEventRow(row));
     }
@@ -4258,13 +4327,11 @@ export class UsageLedger {
       (a, b) => a.seq - b.seq || compareIsoTimestamps(a.createdAt, b.createdAt),
     );
 
-    const checkEventStmt = this.db.prepare(
-      `SELECT 1 AS found FROM handoff_events WHERE handoff_id = ?`,
-    );
-    const maxSeqStmt = this.db.prepare(
+    const checkEventStmt = this.stmt(`SELECT 1 AS found FROM handoff_events WHERE handoff_id = ?`);
+    const maxSeqStmt = this.stmt(
       `SELECT COALESCE(MAX(seq), 0) AS max_seq FROM handoff_events WHERE workspace_id = ?`,
     );
-    const insertEventStmt = this.db.prepare(`
+    const insertEventStmt = this.stmt(`
       INSERT INTO handoff_events (
         handoff_id, workspace_id, seq, action_kind, status,
         from_owner_id, from_owner_name, from_team_id,
@@ -4281,7 +4348,7 @@ export class UsageLedger {
         ?, ?, ?, ?
       )
     `);
-    const upsertLegacyStmt = this.db.prepare(`
+    const upsertLegacyStmt = this.stmt(`
       INSERT INTO workspace_handoffs (
         workspace_id, previous_owner_id, previous_owner_name,
         current_owner_id, current_owner_name, assigned_at,
@@ -4296,16 +4363,16 @@ export class UsageLedger {
         lineage_id = COALESCE(excluded.lineage_id, workspace_handoffs.lineage_id),
         migrated_to_json = NULL
     `);
-    const clearLegacyMigrationStmt = this.db.prepare(`
+    const clearLegacyMigrationStmt = this.stmt(`
       UPDATE workspace_handoffs
       SET migrated_to_json = NULL,
           lineage_id = COALESCE(?, lineage_id)
       WHERE workspace_id = ?
     `);
-    const checkAnnStmt = this.db.prepare(
+    const checkAnnStmt = this.stmt(
       `SELECT workspace_id, status, created_at, resolved_at FROM handoff_annotations WHERE annotation_id = ?`,
     );
-    const insertAnnStmt = this.db.prepare(`
+    const insertAnnStmt = this.stmt(`
       INSERT INTO handoff_annotations (
         annotation_id, workspace_id, handoff_id,
         anchor_type, anchor_key, kind, status,
@@ -4314,7 +4381,7 @@ export class UsageLedger {
         created_at, resolved_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
-    const updateAnnResolvedStmt = this.db.prepare(`
+    const updateAnnResolvedStmt = this.stmt(`
       UPDATE handoff_annotations
       SET status = ?,
           resolution_note = ?,
@@ -4576,9 +4643,8 @@ export class UsageLedger {
     const errorCode = record.errorCode ?? null;
     const message = record.message ?? null;
 
-    this.db
-      .prepare(
-        `
+    this.stmt(
+      `
         INSERT INTO cross_host_transfers (
           transfer_id, status, import_result_json, error_code, message, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?)
@@ -4589,8 +4655,7 @@ export class UsageLedger {
           message = excluded.message,
           updated_at = excluded.updated_at
       `,
-      )
-      .run(record.transferId, record.status, importResultJson, errorCode, message, updatedAt);
+    ).run(record.transferId, record.status, importResultJson, errorCode, message, updatedAt);
 
     return {
       transferId: record.transferId,
@@ -4605,15 +4670,13 @@ export class UsageLedger {
   getCrossHostTransfer(transferId: string): CrossHostTransferRecord | null {
     const trimmed = transferId.trim();
     if (!trimmed) return null;
-    const row = this.db
-      .prepare(
-        `
+    const row = this.stmt(
+      `
         SELECT transfer_id, status, import_result_json, error_code, message, updated_at
         FROM cross_host_transfers
         WHERE transfer_id = ?
       `,
-      )
-      .get(trimmed) as
+    ).get(trimmed) as
       | {
           transfer_id: string;
           status: string;
@@ -4664,9 +4727,8 @@ export class UsageLedger {
     const committedAt = record.committedAt?.trim() || new Date().toISOString();
     const migratedToJson = JSON.stringify(record.migratedTo);
     const eventJson = record.event ? JSON.stringify(record.event) : null;
-    this.db
-      .prepare(
-        `
+    this.stmt(
+      `
         INSERT INTO cross_host_source_commits (
           transfer_id, workspace_id, archived, migrated_to_json, event_json, committed_at
         ) VALUES (?, ?, ?, ?, ?, ?)
@@ -4677,15 +4739,14 @@ export class UsageLedger {
           event_json = COALESCE(excluded.event_json, cross_host_source_commits.event_json),
           committed_at = excluded.committed_at
       `,
-      )
-      .run(
-        record.transferId,
-        record.workspaceId,
-        record.archived ? 1 : 0,
-        migratedToJson,
-        eventJson,
-        committedAt,
-      );
+    ).run(
+      record.transferId,
+      record.workspaceId,
+      record.archived ? 1 : 0,
+      migratedToJson,
+      eventJson,
+      committedAt,
+    );
     return {
       transferId: record.transferId,
       workspaceId: record.workspaceId,
@@ -4699,15 +4760,13 @@ export class UsageLedger {
   getCrossHostSourceCommit(transferId: string): CrossHostSourceCommitRecord | null {
     const trimmed = transferId.trim();
     if (!trimmed) return null;
-    const row = this.db
-      .prepare(
-        `
+    const row = this.stmt(
+      `
         SELECT transfer_id, workspace_id, archived, migrated_to_json, event_json, committed_at
         FROM cross_host_source_commits
         WHERE transfer_id = ?
       `,
-      )
-      .get(trimmed) as
+    ).get(trimmed) as
       | {
           transfer_id: string;
           workspace_id: string;
@@ -4774,9 +4833,8 @@ export class UsageLedger {
     const authorTeamId = normalizeTeamSlug(input.authorTeamId);
     const createdAt = input.createdAt?.trim() || new Date().toISOString();
 
-    this.db
-      .prepare(
-        `
+    this.stmt(
+      `
         INSERT INTO handoff_annotations (
           annotation_id, workspace_id, handoff_id,
           anchor_type, anchor_key, kind, status,
@@ -4785,20 +4843,19 @@ export class UsageLedger {
           created_at, resolved_at
         ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL)
       `,
-      )
-      .run(
-        annotationId,
-        workspaceId,
-        handoffId,
-        input.anchorType,
-        anchorKey,
-        input.kind,
-        authorId,
-        authorName,
-        authorTeamId,
-        body,
-        createdAt,
-      );
+    ).run(
+      annotationId,
+      workspaceId,
+      handoffId,
+      input.anchorType,
+      anchorKey,
+      input.kind,
+      authorId,
+      authorName,
+      authorTeamId,
+      body,
+      createdAt,
+    );
 
     return {
       annotationId,
@@ -4826,9 +4883,8 @@ export class UsageLedger {
       return null;
     }
 
-    const existing = this.db
-      .prepare(
-        `
+    const existing = this.stmt(
+      `
         SELECT
           annotation_id, workspace_id, handoff_id,
           anchor_type, anchor_key, kind, status,
@@ -4838,8 +4894,7 @@ export class UsageLedger {
         FROM handoff_annotations
         WHERE annotation_id = ?
       `,
-      )
-      .get(annotationId) as unknown as HandoffAnnotationRow | undefined;
+    ).get(annotationId) as unknown as HandoffAnnotationRow | undefined;
 
     if (!existing) {
       return null;
@@ -4857,9 +4912,8 @@ export class UsageLedger {
         MAX_HANDOFF_RESOLUTION_NOTE_CODE_POINTS,
       );
 
-      this.db
-        .prepare(
-          `
+      this.stmt(
+        `
           UPDATE handoff_annotations
           SET status = 'resolved',
               resolution_note = ?,
@@ -4868,8 +4922,7 @@ export class UsageLedger {
               resolved_at = ?
           WHERE annotation_id = ?
         `,
-        )
-        .run(resolutionNote, resolvedById, resolvedByName, resolvedAt, annotationId);
+      ).run(resolutionNote, resolvedById, resolvedByName, resolvedAt, annotationId);
 
       return this.mapHandoffAnnotationRow({
         ...existing,
@@ -4882,9 +4935,8 @@ export class UsageLedger {
     }
 
     // Reopen annotation
-    this.db
-      .prepare(
-        `
+    this.stmt(
+      `
         UPDATE handoff_annotations
         SET status = 'open',
             resolution_note = NULL,
@@ -4893,8 +4945,7 @@ export class UsageLedger {
             resolved_at = NULL
         WHERE annotation_id = ?
       `,
-      )
-      .run(annotationId);
+    ).run(annotationId);
 
     return this.mapHandoffAnnotationRow({
       ...existing,
@@ -4916,9 +4967,8 @@ export class UsageLedger {
     }
 
     if (options?.status) {
-      const rows = this.db
-        .prepare(
-          `
+      const rows = this.stmt(
+        `
           SELECT
             annotation_id, workspace_id, handoff_id,
             anchor_type, anchor_key, kind, status,
@@ -4929,14 +4979,12 @@ export class UsageLedger {
           WHERE workspace_id = ? AND status = ?
           ORDER BY created_at ASC, rowid ASC
         `,
-        )
-        .all(trimmedId, options.status) as unknown as HandoffAnnotationRow[];
+      ).all(trimmedId, options.status) as unknown as HandoffAnnotationRow[];
       return rows.map((row) => this.mapHandoffAnnotationRow(row));
     }
 
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
         SELECT
           annotation_id, workspace_id, handoff_id,
           anchor_type, anchor_key, kind, status,
@@ -4947,8 +4995,7 @@ export class UsageLedger {
         WHERE workspace_id = ?
         ORDER BY created_at ASC, rowid ASC
       `,
-      )
-      .all(trimmedId) as unknown as HandoffAnnotationRow[];
+    ).all(trimmedId) as unknown as HandoffAnnotationRow[];
     return rows.map((row) => this.mapHandoffAnnotationRow(row));
   }
 
@@ -4980,9 +5027,8 @@ export class UsageLedger {
       for (let i = 0; i < uniqueIds.length; i += chunkSize) {
         const chunk = uniqueIds.slice(i, i + chunkSize);
         const placeholders = chunk.map(() => "?").join(", ");
-        const rows = this.db
-          .prepare(
-            `
+        const rows = this.stmt(
+          `
             SELECT
               workspace_id,
               COUNT(*) AS open_count,
@@ -4991,8 +5037,7 @@ export class UsageLedger {
             WHERE status = 'open' AND workspace_id IN (${placeholders})
             GROUP BY workspace_id
           `,
-          )
-          .all(...chunk) as unknown as CountRow[];
+        ).all(...chunk) as unknown as CountRow[];
         for (const row of rows) {
           mapRow(row);
         }
@@ -5000,9 +5045,8 @@ export class UsageLedger {
       return result;
     }
 
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
         SELECT
           workspace_id,
           COUNT(*) AS open_count,
@@ -5011,8 +5055,7 @@ export class UsageLedger {
         WHERE status = 'open'
         GROUP BY workspace_id
       `,
-      )
-      .all() as unknown as CountRow[];
+    ).all() as unknown as CountRow[];
     for (const row of rows) {
       mapRow(row);
     }
@@ -5029,6 +5072,8 @@ export class UsageLedger {
   }
 
   close(): void {
+    this.stmtCache.clear();
+    this.commitCache.clear();
     if (this.db.isOpen) {
       this.db.close();
     }

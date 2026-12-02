@@ -280,15 +280,55 @@ function isUnsetOk(res: GitRunResult): boolean {
   return res.ok || res.code === 5;
 }
 
+const GIT_INSPECT_CACHE_TTL_MS = 10_000;
+const MAX_GIT_INSPECT_CACHE_SIZE = 512;
+
+interface CachedGitInspection {
+  expiresAt: number;
+  headPath: string | null;
+  headMtimeMs: number | null;
+  inspection: GitDirectoryInspection;
+}
+
+function readMtimeMs(filePath: string | null): number | null {
+  if (!filePath) return null;
+  try {
+    return fs.statSync(filePath).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
 export class GitConfigurator {
   private readonly secretStore: SecretStore;
   private readonly hostTeaConfigPaths: string[];
   private readonly explicitRealTeaBin?: string;
+  private readonly inspectCache = new Map<string, CachedGitInspection>();
+  private readonly inFlightInspections = new Map<string, Promise<GitDirectoryInspection>>();
+  private globalInspectGen = 0;
+  private inspectKeyGenSeq = 0;
+  private readonly inspectGenByKey = new Map<string, number>();
 
   constructor(options: GitConfiguratorOptions) {
     this.secretStore = options.secretStore;
     this.explicitRealTeaBin = options.realTeaBin;
     this.hostTeaConfigPaths = options.hostTeaConfigPaths ?? getDefaultHostTeaConfigPaths();
+  }
+
+  invalidateInspectCache(cwd?: string): void {
+    if (!cwd) {
+      this.globalInspectGen += 1;
+      this.inspectCache.clear();
+      this.inspectGenByKey.clear();
+      this.inFlightInspections.clear();
+      return;
+    }
+    const resolved = safeRealpath(cwd);
+    this.inspectCache.delete(cwd);
+    this.inspectCache.delete(resolved);
+    this.inFlightInspections.delete(resolved);
+    this.inspectKeyGenSeq += 1;
+    this.inspectGenByKey.set(resolved, this.inspectKeyGenSeq);
   }
 
   private async runGit(cwd: string, args: string[]): Promise<GitRunResult> {
@@ -323,6 +363,63 @@ export class GitConfigurator {
       currentBranch: null,
     };
     if (!cwd) return empty;
+    const cacheKey = safeRealpath(cwd);
+    const now = Date.now();
+    const cached = this.inspectCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      if (!cached.inspection.isGitRepo) {
+        return cached.inspection;
+      }
+      if (
+        cached.inspection.hasCommits &&
+        cached.headMtimeMs !== null &&
+        readMtimeMs(cached.headPath) === cached.headMtimeMs
+      ) {
+        return cached.inspection;
+      }
+    }
+
+    const inFlight = this.inFlightInspections.get(cacheKey);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const startGlobalGen = this.globalInspectGen;
+    const startKeyGen = this.inspectGenByKey.get(cacheKey) ?? 0;
+
+    const run = this.inspectGitDirectoryUncached(cwd, empty).then((inspection) => {
+      const currentKeyGen = this.inspectGenByKey.get(cacheKey) ?? 0;
+      if (this.globalInspectGen === startGlobalGen && currentKeyGen === startKeyGen) {
+        if (this.inspectCache.size >= MAX_GIT_INSPECT_CACHE_SIZE) {
+          const oldestKey = this.inspectCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            this.inspectCache.delete(oldestKey);
+          }
+        }
+        const headPath = inspection.gitDir ? path.join(inspection.gitDir, "HEAD") : null;
+        this.inspectCache.set(cacheKey, {
+          expiresAt: Date.now() + GIT_INSPECT_CACHE_TTL_MS,
+          headPath,
+          headMtimeMs: readMtimeMs(headPath),
+          inspection,
+        });
+      }
+      return inspection;
+    });
+
+    const tracked = run.finally(() => {
+      if (this.inFlightInspections.get(cacheKey) === tracked) {
+        this.inFlightInspections.delete(cacheKey);
+      }
+    });
+    this.inFlightInspections.set(cacheKey, tracked);
+    return tracked;
+  }
+
+  private async inspectGitDirectoryUncached(
+    cwd: string,
+    empty: GitDirectoryInspection,
+  ): Promise<GitDirectoryInspection> {
     try {
       if (!fs.statSync(cwd).isDirectory()) {
         return empty;
@@ -348,8 +445,10 @@ export class GitConfigurator {
     const resolvedCommonDir = safeRealpath(path.resolve(cwd, lines[2]));
     const isWorktree = resolvedGitDir !== resolvedCommonDir;
 
-    const headCheck = await this.runGit(cwd, ["rev-parse", "--verify", "HEAD"]);
-    const branchRes = await this.runGit(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    const [headCheck, branchRes] = await Promise.all([
+      this.runGit(cwd, ["rev-parse", "--verify", "HEAD"]),
+      this.runGit(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]),
+    ]);
 
     return {
       isGitRepo: true,

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { Platform } from "react-native";
 import type { PluginAgentSnapshot, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
@@ -70,6 +70,7 @@ import {
 } from "../shared/forge-links.js";
 import { normalizeWorkspaceLabelKey } from "../shared/identity-palette.js";
 import {
+  deepJsonEqual,
   makeWorkspaceKey,
   resolveWorkspaceTopUrgencyBadge,
   type SidebarAgentStatus,
@@ -90,6 +91,7 @@ import {
 import { getDeviceReaderId, readLocalHostIds, useSidebarPreferences } from "./web.js";
 import {
   getLiveWorkspaceRecord,
+  getRosterRefreshVersion,
   subscribeLiveWorkspaces,
   useRosterRefreshVersion,
 } from "./workspace-store.js";
@@ -1102,12 +1104,25 @@ let activeConsumerCount = 0;
 
 const remoteWorkspaceListeners = new Set<() => void>();
 let remoteWorkspaceVersion = 0;
+let remoteNotifyScheduled = false;
 
-function notifyRemoteWorkspaces(): void {
+function flushRemoteWorkspaceNotifications(): void {
+  if (!remoteNotifyScheduled) {
+    return;
+  }
+  remoteNotifyScheduled = false;
   remoteWorkspaceVersion += 1;
   for (const listener of remoteWorkspaceListeners) {
     listener();
   }
+}
+
+function notifyRemoteWorkspaces(): void {
+  if (remoteNotifyScheduled) {
+    return;
+  }
+  remoteNotifyScheduled = true;
+  queueMicrotask(flushRemoteWorkspaceNotifications);
 }
 
 function subscribeRemoteWorkspaces(listener: () => void): () => void {
@@ -1663,6 +1678,9 @@ export function resetRemoteWorkspacesForTests(): void {
   activeMergedPrPromptsByKey.clear();
   dismissedMergedPrKeys.clear();
   mergedPrPromptsSnapshot = EMPTY_MERGED_PR_PROMPTS;
+  lastHandledRosterRefreshVersion = getRosterRefreshVersion();
+  remoteNotifyScheduled = false;
+  resetSharedPollersForTests();
   customClientConnect = null;
 }
 
@@ -2426,6 +2444,239 @@ export function buildSidebarWorkspaceItem(
   };
 }
 
+const initialSnapshotFetchAttempted = new WeakSet<TeamCollabHostEntry["fetchSnapshot"]>();
+let lastHandledRosterRefreshVersion = 0;
+
+interface SnapshotPollConsumer {
+  hostIdsKey: string;
+  intervalMs: number;
+}
+
+const snapshotPollConsumers = new Map<symbol, SnapshotPollConsumer>();
+let sharedSnapshotPollTimer: ReturnType<typeof setInterval> | null = null;
+let sharedSnapshotPollIntervalMs = 0;
+
+function reconcileSharedSnapshotPollTimer(): void {
+  let minInterval = Infinity;
+  for (const c of snapshotPollConsumers.values()) {
+    if (c.intervalMs > 0 && c.intervalMs < minInterval) {
+      minInterval = c.intervalMs;
+    }
+  }
+  if (!Number.isFinite(minInterval)) {
+    if (sharedSnapshotPollTimer !== null) {
+      clearInterval(sharedSnapshotPollTimer);
+      sharedSnapshotPollTimer = null;
+    }
+    sharedSnapshotPollIntervalMs = 0;
+    return;
+  }
+  if (sharedSnapshotPollTimer !== null && sharedSnapshotPollIntervalMs === minInterval) {
+    return;
+  }
+  if (sharedSnapshotPollTimer !== null) {
+    clearInterval(sharedSnapshotPollTimer);
+  }
+  sharedSnapshotPollIntervalMs = minInterval;
+  sharedSnapshotPollTimer = setInterval(() => {
+    const ids = new Set<string>();
+    for (const c of snapshotPollConsumers.values()) {
+      if (c.intervalMs <= 0 || !c.hostIdsKey) continue;
+      for (const id of c.hostIdsKey.split(",")) {
+        if (id) ids.add(id);
+      }
+    }
+    for (const id of ids) {
+      void refreshHostSnapshot(id).catch(() => {});
+    }
+  }, minInterval);
+}
+
+interface SharedTriageFeed {
+  key: string;
+  actingMemberId: string | null;
+  consumers: Map<symbol, { pollMs: number }>;
+  activePollMs: number;
+  timer: ReturnType<typeof setInterval> | null;
+  inFlight: boolean;
+  pendingRefetch: boolean;
+  fetchEpoch: number;
+  lastTriggerSignature: string;
+  latestResult: FederatedTriageResult | null;
+  snapshotsByHost: Map<string, TeamCollabTriageSnapshotOutput>;
+  latestHosts: readonly TeamCollabHostEntry[];
+  latestHostLabels: ReadonlyMap<string, string>;
+  listeners: Set<() => void>;
+}
+
+const sharedTriageFeeds = new Map<string, SharedTriageFeed>();
+
+function triageResultsEqual(
+  prev: FederatedTriageResult | null,
+  next: FederatedTriageResult,
+): boolean {
+  if (!prev) return false;
+  return (
+    deepJsonEqual(prev.hostStatuses, next.hostStatuses) &&
+    deepJsonEqual(prev.counts, next.counts) &&
+    deepJsonEqual(prev.items, next.items) &&
+    deepJsonEqual(prev.handoffs, next.handoffs) &&
+    deepJsonEqual(prev.cacheWarmth, next.cacheWarmth) &&
+    deepJsonEqual(prev.budgetStatuses, next.budgetStatuses) &&
+    deepJsonEqual(prev.degradedHosts, next.degradedHosts)
+  );
+}
+
+function getOrCreateSharedTriageFeed(actingMemberId: string | null): SharedTriageFeed {
+  const key = actingMemberId ?? "__all__";
+  let feed = sharedTriageFeeds.get(key);
+  if (!feed) {
+    feed = {
+      key,
+      actingMemberId,
+      consumers: new Map(),
+      activePollMs: 0,
+      timer: null,
+      inFlight: false,
+      pendingRefetch: false,
+      fetchEpoch: 0,
+      lastTriggerSignature: "",
+      latestResult: null,
+      snapshotsByHost: new Map(),
+      latestHosts: [],
+      latestHostLabels: new Map(),
+      listeners: new Set(),
+    };
+    sharedTriageFeeds.set(key, feed);
+  }
+  return feed;
+}
+
+function emitSharedTriageFeed(feed: SharedTriageFeed): void {
+  for (const listener of feed.listeners) {
+    listener();
+  }
+}
+
+async function runSharedTriageFetch(feed: SharedTriageFeed, useRevision: boolean): Promise<void> {
+  if (feed.consumers.size === 0) return;
+  if (feed.latestHosts.length === 0) {
+    feed.fetchEpoch += 1;
+    if (feed.latestResult !== null || feed.snapshotsByHost.size > 0) {
+      feed.latestResult = null;
+      feed.snapshotsByHost = new Map();
+      emitSharedTriageFeed(feed);
+    }
+    return;
+  }
+  if (feed.inFlight) {
+    feed.pendingRefetch = true;
+    return;
+  }
+  feed.inFlight = true;
+  const epochAtStart = feed.fetchEpoch;
+  try {
+    const res = await fetchFederatedTriageSnapshot({
+      hosts: feed.latestHosts,
+      hostLabels: feed.latestHostLabels,
+      memberId: feed.actingMemberId,
+      deviceReaderId: getDeviceReaderId(),
+      includeIdle: false,
+      previousByHost: useRevision ? feed.snapshotsByHost : undefined,
+    });
+    if (feed.consumers.size === 0) return;
+    if (feed.latestHosts.length === 0) {
+      if (feed.latestResult !== null || feed.snapshotsByHost.size > 0) {
+        feed.latestResult = null;
+        feed.snapshotsByHost = new Map();
+        emitSharedTriageFeed(feed);
+      }
+      return;
+    }
+    if (feed.fetchEpoch !== epochAtStart) {
+      feed.pendingRefetch = true;
+      return;
+    }
+    feed.snapshotsByHost = res.snapshotsByHost;
+    if (!triageResultsEqual(feed.latestResult, res)) {
+      feed.latestResult = res;
+      emitSharedTriageFeed(feed);
+    }
+  } catch {
+    // Sidebar continues seamlessly using base workspace/agent state
+  } finally {
+    feed.inFlight = false;
+    if (feed.pendingRefetch && feed.consumers.size > 0 && feed.latestHosts.length > 0) {
+      feed.pendingRefetch = false;
+      void runSharedTriageFetch(feed, true);
+    } else {
+      feed.pendingRefetch = false;
+    }
+  }
+}
+
+function syncSharedTriageFeedTimer(feed: SharedTriageFeed): void {
+  let minPollMs = Infinity;
+  for (const entry of feed.consumers.values()) {
+    if (entry.pollMs > 0 && entry.pollMs < minPollMs) {
+      minPollMs = entry.pollMs;
+    }
+  }
+  if (!Number.isFinite(minPollMs) || feed.latestHosts.length === 0 || feed.consumers.size === 0) {
+    if (feed.timer !== null) {
+      clearInterval(feed.timer);
+      feed.timer = null;
+    }
+    feed.activePollMs = 0;
+    return;
+  }
+  if (feed.timer !== null && feed.activePollMs === minPollMs) {
+    return;
+  }
+  if (feed.timer !== null) {
+    clearInterval(feed.timer);
+  }
+  feed.activePollMs = minPollMs;
+  feed.timer = setInterval(() => {
+    void runSharedTriageFetch(feed, true);
+  }, minPollMs);
+}
+
+function resetSharedPollersForTests(): void {
+  snapshotPollConsumers.clear();
+  if (sharedSnapshotPollTimer !== null) {
+    clearInterval(sharedSnapshotPollTimer);
+    sharedSnapshotPollTimer = null;
+  }
+  sharedSnapshotPollIntervalMs = 0;
+  for (const feed of sharedTriageFeeds.values()) {
+    if (feed.timer !== null) {
+      clearInterval(feed.timer);
+      feed.timer = null;
+    }
+    feed.consumers.clear();
+    feed.listeners.clear();
+  }
+  sharedTriageFeeds.clear();
+}
+
+export function sidebarWorkspaceItemsEqual(
+  a: SidebarWorkspaceItem,
+  b: SidebarWorkspaceItem,
+): boolean {
+  if (a === b) return true;
+  if (
+    a.key !== b.key ||
+    a.lastActivityAtMs !== b.lastActivityAtMs ||
+    a.agentStatus !== b.agentStatus ||
+    a.pinned !== b.pinned ||
+    a.runningAgentCount !== b.runningAgentCount
+  ) {
+    return false;
+  }
+  return deepJsonEqual(a, b);
+}
+
 export function usePeriodicHostSnapshotRefresh(intervalMs = 30_000): void {
   const teamHosts = useTeamCollabHosts();
   const rosterRefreshVersion = useRosterRefreshVersion();
@@ -2439,36 +2690,37 @@ export function usePeriodicHostSnapshotRefresh(intervalMs = 30_000): void {
         .join(","),
     [teamHosts],
   );
+  const hostCount = teamHosts.length;
 
   useEffect(() => {
-    for (const entry of teamHosts) {
-      if (entry.latestSnapshot === null) {
+    for (const entry of getTeamCollabHosts()) {
+      if (
+        entry.latestSnapshot === null &&
+        !initialSnapshotFetchAttempted.has(entry.fetchSnapshot)
+      ) {
+        initialSnapshotFetchAttempted.add(entry.fetchSnapshot);
         void entry.fetchSnapshot().catch(() => {});
       }
     }
-  }, [teamHosts]);
+  }, [hostCount, hostIdsKey]);
 
   useEffect(() => {
-    if (rosterRefreshVersion === 0) {
+    if (rosterRefreshVersion === 0 || rosterRefreshVersion <= lastHandledRosterRefreshVersion) {
       return;
     }
-    for (const entry of teamHosts) {
+    lastHandledRosterRefreshVersion = rosterRefreshVersion;
+    for (const entry of getTeamCollabHosts()) {
       void entry.fetchSnapshot().catch(() => {});
     }
-  }, [rosterRefreshVersion, teamHosts]);
+  }, [rosterRefreshVersion]);
 
   useEffect(() => {
-    if (intervalMs <= 0) {
-      return;
-    }
-    const timer = setInterval(() => {
-      const ids = hostIdsKey ? hostIdsKey.split(",") : [];
-      for (const id of ids) {
-        void refreshHostSnapshot(id).catch(() => {});
-      }
-    }, intervalMs);
+    const token = Symbol("snapshot-poll");
+    snapshotPollConsumers.set(token, { hostIdsKey, intervalMs });
+    reconcileSharedSnapshotPollTimer();
     return () => {
-      clearInterval(timer);
+      snapshotPollConsumers.delete(token);
+      reconcileSharedSnapshotPollTimer();
     };
   }, [hostIdsKey, intervalMs]);
 }
@@ -2587,60 +2839,105 @@ export function useAggregatedSidebarWorkspaces(
   const [prefs] = useSidebarPreferences();
   const rosterRefreshVersion = useRosterRefreshVersion();
 
-  const [federatedTriage, setFederatedTriage] = useState<FederatedTriageResult | null>(null);
-  const triageSnapshotsRef = useRef<Map<string, TeamCollabTriageSnapshotOutput>>(new Map());
-
   const hostLabelMapForTriage = useMemo(
     () => new Map(hosts.map((h) => [h.serverId, h.label])),
     [hosts],
   );
+  const triageHostKey = useMemo(
+    () =>
+      `${teamHosts.length}:${teamHosts
+        .map((h) => h.hostId ?? "")
+        .filter(Boolean)
+        .sort()
+        .join(",")}`,
+    [teamHosts],
+  );
 
-  useEffect(() => {
-    triageSnapshotsRef.current = new Map();
-  }, [actingMemberId]);
+  const teamHostsRef = useRef(teamHosts);
+  teamHostsRef.current = teamHosts;
+  const hostLabelMapForTriageRef = useRef(hostLabelMapForTriage);
+  hostLabelMapForTriageRef.current = hostLabelMapForTriage;
+  const triageConsumerTokenRef = useRef<symbol | null>(null);
+  if (triageConsumerTokenRef.current === null) {
+    triageConsumerTokenRef.current = Symbol("triage-consumer");
+  }
 
-  useEffect(() => {
-    if (teamHosts.length === 0) {
-      setFederatedTriage(null);
-      return;
-    }
-    let cancelled = false;
-    const pollMs = Math.max(15_000, Math.min(refreshIntervalMs, 30_000));
-
-    const fetchNow = async (useRevision: boolean) => {
-      try {
-        const res = await fetchFederatedTriageSnapshot({
-          hosts: teamHosts,
-          hostLabels: hostLabelMapForTriage,
-          memberId: actingMemberId,
-          deviceReaderId: getDeviceReaderId(),
-          includeIdle: false,
-          previousByHost: useRevision ? triageSnapshotsRef.current : undefined,
-        });
-        if (cancelled) return;
-        triageSnapshotsRef.current = res.snapshotsByHost;
-        setFederatedTriage(res);
-      } catch {
-        // Sidebar continues seamlessly using base workspace/agent state
-      }
-    };
-
-    void fetchNow(false);
-    if (refreshIntervalMs <= 0) {
+  const triageKey = actingMemberId ?? "__all__";
+  const subscribeTriage = useMemo(() => {
+    return (listener: () => void) => {
+      const feed = getOrCreateSharedTriageFeed(actingMemberId);
+      feed.listeners.add(listener);
       return () => {
-        cancelled = true;
+        feed.listeners.delete(listener);
       };
-    }
+    };
+  }, [actingMemberId]);
+  const getTriageSnapshot = useMemo(() => {
+    return () => sharedTriageFeeds.get(triageKey)?.latestResult ?? null;
+  }, [triageKey]);
 
-    const timer = setInterval(() => {
-      void fetchNow(true);
-    }, pollMs);
+  const federatedTriage = useSyncExternalStore(
+    subscribeTriage,
+    getTriageSnapshot,
+    getTriageSnapshot,
+  );
+
+  // Lifecycle-only effect: acquire/release consumer membership strictly per actingMemberId
+  useEffect(() => {
+    const token = triageConsumerTokenRef.current!;
+    const feed = getOrCreateSharedTriageFeed(actingMemberId);
+    feed.consumers.set(token, { pollMs: 0 });
 
     return () => {
-      cancelled = true;
-      clearInterval(timer);
+      feed.consumers.delete(token);
+      syncSharedTriageFeedTimer(feed);
+      if (feed.consumers.size === 0) {
+        if (feed.timer !== null) {
+          clearInterval(feed.timer);
+          feed.timer = null;
+        }
+        sharedTriageFeeds.delete(feed.key);
+      }
     };
-  }, [actingMemberId, hostLabelMapForTriage, refreshIntervalMs, rosterRefreshVersion, teamHosts]);
+  }, [actingMemberId]);
+
+  // Sync fresh host entries & labels without bumping fetchEpoch or triggering a fetch
+  useEffect(() => {
+    const feed = sharedTriageFeeds.get(triageKey);
+    if (feed) {
+      feed.latestHosts = teamHosts;
+      feed.latestHostLabels = hostLabelMapForTriage;
+    }
+  }, [hostLabelMapForTriage, teamHosts, triageKey]);
+
+  // Coordination effect: sync latest hosts, pollMs, and trigger fetches without destroying the feed
+  useEffect(() => {
+    const token = triageConsumerTokenRef.current!;
+    const feed = getOrCreateSharedTriageFeed(actingMemberId);
+    const pollMs =
+      refreshIntervalMs <= 0 ? 0 : Math.max(15_000, Math.min(refreshIntervalMs, 30_000));
+    feed.consumers.set(token, { pollMs });
+
+    const prevHostCount = feed.latestHosts.length;
+    feed.latestHosts = teamHostsRef.current;
+    feed.latestHostLabels = hostLabelMapForTriageRef.current;
+    if (prevHostCount !== feed.latestHosts.length || feed.latestHosts.length === 0) {
+      feed.fetchEpoch += 1;
+    }
+
+    syncSharedTriageFeedTimer(feed);
+    const triggerSignature = `${rosterRefreshVersion}:${triageHostKey}`;
+    if (
+      feed.lastTriggerSignature !== triggerSignature ||
+      (feed.latestResult === null && !feed.inFlight)
+    ) {
+      if (feed.lastTriggerSignature !== triggerSignature) {
+        feed.fetchEpoch += 1;
+      }
+      feed.lastTriggerSignature = triggerSignature;
+      void runSharedTriageFetch(feed, feed.snapshotsByHost.size > 0);
+    }
+  }, [actingMemberId, refreshIntervalMs, rosterRefreshVersion, triageHostKey]);
 
   const onlineHostIds = useMemo(
     () => hosts.filter((h) => h.status === "online").map((h) => h.serverId),
@@ -2985,6 +3282,9 @@ export function useAggregatedSidebarWorkspaces(
 
   const pinnedSet = useMemo(() => new Set(prefs.pinnedKeys), [prefs.pinnedKeys]);
 
+  const prevItemsByKeyRef = useRef<Map<string, SidebarWorkspaceItem>>(new Map());
+  const prevItemsArrayRef = useRef<readonly SidebarWorkspaceItem[]>([]);
+
   const { items, workspaceRefsByKey } = useMemo(() => {
     void remoteVersion;
     void catalogVersion;
@@ -3026,6 +3326,8 @@ export function useAggregatedSidebarWorkspaces(
     }
 
     const builtItems: SidebarWorkspaceItem[] = [];
+    const nextByKey = new Map<string, SidebarWorkspaceItem>();
+    const prevByKey = prevItemsByKeyRef.current;
 
     for (const [key, ref] of refsMap.entries()) {
       const { hostId, id: workspaceId } = ref;
@@ -3041,29 +3343,39 @@ export function useAggregatedSidebarWorkspaces(
         liveRemote?.projectId ?? projected?.projectId ?? "",
       );
 
-      builtItems.push(
-        buildSidebarWorkspaceItem({
-          hostId,
-          workspaceId,
-          hostName: hostLabelMap.get(hostId) ?? hostId,
-          teamCollabEnabledOnHost: teamHostById.has(hostId),
-          projected,
-          liveRemote,
-          projectNameOverride: projectNameByKey.get(projectRefKey) ?? null,
-          agentInfo: agentsByWorkspaceKey.get(key) ?? null,
-          usage: usageByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
-          hostPolicies: policiesByHost.get(hostId) ?? null,
-          baseGuard: guardByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
-          baseTriage: triageByWorkspaceKey.get(key) ?? null,
-          wsHandoff: handoffByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
-          wsBudget: wsBudgetByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
-          pinned: pinnedSet.has(key),
-        }),
-      );
+      const candidate = buildSidebarWorkspaceItem({
+        hostId,
+        workspaceId,
+        hostName: hostLabelMap.get(hostId) ?? hostId,
+        teamCollabEnabledOnHost: teamHostById.has(hostId),
+        projected,
+        liveRemote,
+        projectNameOverride: projectNameByKey.get(projectRefKey) ?? null,
+        agentInfo: agentsByWorkspaceKey.get(key) ?? null,
+        usage: usageByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
+        hostPolicies: policiesByHost.get(hostId) ?? null,
+        baseGuard: guardByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
+        baseTriage: triageByWorkspaceKey.get(key) ?? null,
+        wsHandoff: handoffByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
+        wsBudget: wsBudgetByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
+        pinned: pinnedSet.has(key),
+      });
+      const prev = prevByKey.get(key);
+      const stableItem = prev && sidebarWorkspaceItemsEqual(prev, candidate) ? prev : candidate;
+      nextByKey.set(key, stableItem);
+      builtItems.push(stableItem);
     }
 
+    prevItemsByKeyRef.current = nextByKey;
+    const prevArr = prevItemsArrayRef.current;
+    const finalItems =
+      prevArr.length === builtItems.length && prevArr.every((item, idx) => item === builtItems[idx])
+        ? prevArr
+        : builtItems;
+    prevItemsArrayRef.current = finalItems;
+
     return {
-      items: builtItems,
+      items: finalItems,
       workspaceRefsByKey: refsMap,
     };
   }, [
