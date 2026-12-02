@@ -97,6 +97,7 @@ export interface TeamCollabHostEntry {
   setNotificationFilter?(
     filter: ClientNotificationFilter,
   ): Promise<ClientNotificationFilterResponse>;
+  readNotificationFilter?(): Promise<ClientNotificationFilter | null>;
   createHandoff?(input: TeamCollabHandoffCreateInput): Promise<TeamCollabHandoffCreateOutput>;
   claimHandoff?(input: TeamCollabHandoffClaimInput): Promise<TeamCollabHandoffClaimOutput>;
   fetchHandoffDetail?(input: TeamCollabHandoffDetailInput): Promise<TeamCollabHandoffDetailOutput>;
@@ -183,6 +184,7 @@ export interface RegisterTeamCollabHostInput {
   setNotificationFilter?(
     filter: ClientNotificationFilter,
   ): Promise<ClientNotificationFilterResponse>;
+  readNotificationFilter?(): Promise<ClientNotificationFilter | null>;
   createHandoff?(input: TeamCollabHandoffCreateInput): Promise<TeamCollabHandoffCreateOutput>;
   claimHandoff?(input: TeamCollabHandoffClaimInput): Promise<TeamCollabHandoffClaimOutput>;
   fetchHandoffDetail?(input: TeamCollabHandoffDetailInput): Promise<TeamCollabHandoffDetailOutput>;
@@ -420,6 +422,9 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.fetchAuditEvents ? { fetchAuditEvents: entry.fetchAuditEvents } : {}),
     ...(entry.exportAuditEvents ? { exportAuditEvents: entry.exportAuditEvents } : {}),
     ...(entry.setNotificationFilter ? { setNotificationFilter: entry.setNotificationFilter } : {}),
+    ...(entry.readNotificationFilter
+      ? { readNotificationFilter: entry.readNotificationFilter }
+      : {}),
     ...(entry.createHandoff ? { createHandoff: entry.createHandoff } : {}),
     ...(entry.claimHandoff ? { claimHandoff: entry.claimHandoff } : {}),
     ...(entry.fetchHandoffDetail ? { fetchHandoffDetail: entry.fetchHandoffDetail } : {}),
@@ -729,6 +734,9 @@ export function registerTeamCollabHost(
     openSettingsScreen: () => input.openSettingsScreen(),
     ...(input.setNotificationFilter
       ? { setNotificationFilter: (filter) => input.setNotificationFilter!(filter) }
+      : {}),
+    ...(input.readNotificationFilter
+      ? { readNotificationFilter: () => input.readNotificationFilter!() }
       : {}),
   };
 

@@ -796,9 +796,14 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         syncableHosts.map((host) => host.setNotificationFilter!(notifyFilter)),
       );
       let succeeded = 0;
-      for (const item of results) {
-        if (item.status === "fulfilled" && item.value.supported) {
-          succeeded += 1;
+      for (let i = 0; i < results.length; i += 1) {
+        const item = results[i]!;
+        const targetHost = syncableHosts[i]!;
+        if (item.status === "fulfilled") {
+          setHostNotificationFilterCache(targetHost.hostId, item.value.filter);
+          if (item.value.supported) {
+            succeeded += 1;
+          }
         }
       }
       if (succeeded === syncableHosts.length) {

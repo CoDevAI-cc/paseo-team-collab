@@ -3,13 +3,19 @@ import {
   buildMergedPrDismissKey,
   classifyBatchArchiveCandidate,
   evaluateAuthoritativeMergeTransition,
+  filterMergedPrPromptsByNotificationFilter,
   reconcileAuthoritativeMergeTransitions,
   selectIdleOverDaysKeys,
   selectSafeCleanMergedKeys,
   summarizeBatchArchiveSelection,
   verifyWorkspaceArchiveResult,
+  type MergedPullRequestPromptCandidate,
   type TrackedPullRequestBaseline,
 } from "../shared/batch-archive.js";
+import {
+  DEFAULT_CLIENT_NOTIFICATION_FILTER,
+  type ClientNotificationFilter,
+} from "../shared/contracts.js";
 import type { WorkspaceChangeRequestSummary } from "../shared/forge-links.js";
 import { makeWorkspaceKey, type SidebarWorkspaceItem } from "../shared/sidebar-model.js";
 
@@ -351,5 +357,90 @@ describe("shared/batch-archive — lazy authoritative PR merge baseline & batch 
     );
 
     expect(keys).toEqual([oldSafe.key]);
+  });
+
+  it("filters merged PR archive prompts by per-host device notification filter", () => {
+    const makeCandidate = (
+      hostId: string,
+      workspaceId: string,
+      owner: SidebarWorkspaceItem["owner"],
+    ): MergedPullRequestPromptCandidate => {
+      const cr = makeAuthoritativePr({ state: "merged" });
+      return {
+        item: makeItem({ hostId, workspaceId, owner, changeRequest: cr }),
+        changeRequest: cr,
+        dismissKey: `${hostId}:${workspaceId}#${cr.url}`,
+      };
+    };
+
+    const jerryOwned = makeCandidate("host-a", "ws_jerry", {
+      id: "jerry",
+      name: "Jerry",
+      email: "jerry@acme.test",
+      kind: "member",
+      assignedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const aliceOwned = makeCandidate("host-a", "ws_alice", {
+      id: "alice",
+      name: "Alice",
+      email: "alice@acme.test",
+      kind: "member",
+      assignedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const unclaimed = makeCandidate("host-a", "ws_unclaimed", null);
+    const botOwned = makeCandidate("host-a", "ws_bot", {
+      id: "system-bot",
+      name: "System Bot",
+      email: "bot@acme.test",
+      kind: "bot",
+      assignedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const hostBBob = makeCandidate("host-b", "ws_bob", {
+      id: "bob",
+      name: "Bob",
+      email: "bob@acme.test",
+      kind: "member",
+      assignedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const hostCPending = makeCandidate("host-c", "ws_pending", {
+      id: "carol",
+      name: "Carol",
+      email: "carol@acme.test",
+      kind: "member",
+      assignedAt: "2026-01-01T00:00:00.000Z",
+    });
+
+    const candidates = [jerryOwned, aliceOwned, unclaimed, botOwned, hostBBob, hostCPending];
+
+    // Selected mode on host-a, all mode on host-b, unresolved on host-c (suppressed until loaded)
+    const filters = new Map<string, ClientNotificationFilter>([
+      [
+        "host-a",
+        {
+          ...DEFAULT_CLIENT_NOTIFICATION_FILTER,
+          mode: "selected",
+          ownerIds: ["jerry"],
+          includeUnclaimed: false,
+          includeSystemBot: false,
+        },
+      ],
+      ["host-b", DEFAULT_CLIENT_NOTIFICATION_FILTER],
+    ]);
+
+    expect(
+      filterMergedPrPromptsByNotificationFilter(candidates, filters).map((c) => c.item.workspaceId),
+    ).toEqual(["ws_jerry", "ws_bob"]);
+
+    // Include unclaimed + system-bot when enabled
+    filters.set("host-a", {
+      ...DEFAULT_CLIENT_NOTIFICATION_FILTER,
+      mode: "selected",
+      ownerIds: ["jerry"],
+      includeUnclaimed: true,
+      includeSystemBot: true,
+    });
+    expect(
+      filterMergedPrPromptsByNotificationFilter(candidates, filters).map((c) => c.item.workspaceId),
+    ).toEqual(["ws_jerry", "ws_unclaimed", "ws_bot", "ws_bob"]);
   });
 });

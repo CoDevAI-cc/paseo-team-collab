@@ -1,6 +1,7 @@
 import { Platform } from "react-native";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  getTeamCollabHostEntry,
   registerTeamCollabHost,
   resetTeamCollabHostRegistry,
   setActiveTeamCollabWorkspace,
@@ -13,7 +14,9 @@ import {
   type RemoteWorkspaceHostClient,
 } from "../client/remote-workspaces.js";
 import {
+  ensureHostNotificationFilterStatus,
   flushSoundPlaybackQueueForTests,
+  getHostNotificationFiltersSnapshot,
   getSoundEngineDebugSnapshotForTests,
   handleIncomingSoundAlertEvent,
   previewSoundPack,
@@ -21,8 +24,10 @@ import {
   registerHostSoundRuntime,
   resetSoundEngineForTests,
   setHostSoundAlertSettingsCache,
+  subscribeHostNotificationFilters,
   synthesizeToneWavBase64,
 } from "../client/sound-engine.js";
+import { DEFAULT_CLIENT_NOTIFICATION_FILTER } from "../shared/contracts.js";
 import {
   isWebAppFocused,
   playWebAudioToneFallback,
@@ -616,6 +621,108 @@ describe("client sound engine, WAV synthesis, and workspace overrides", () => {
     } finally {
       rt.dispose();
       reg.dispose();
+    }
+  });
+
+  it("forwards readNotificationFilter via host-registry, publishes filter snapshots, and avoids fail-open on transient errors", async () => {
+    let listenerCount = 0;
+    const unsub = subscribeHostNotificationFilters(() => {
+      listenerCount += 1;
+    });
+
+    const makeMockHostInput = (
+      hostId: string,
+      hostLabel: string,
+      readNotificationFilter?: () => Promise<typeof DEFAULT_CLIENT_NOTIFICATION_FILTER | null>,
+    ) => ({
+      hostId,
+      assignWorkspace: async () => ({
+        workspaceId: "ws-1",
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId,
+        hostLabel,
+        enabled: true,
+        members: [],
+        labels: [],
+        labelColors: [],
+        savedViews: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+        budgetStatuses: [],
+        handoffs: [],
+      }),
+      ...(readNotificationFilter ? { readNotificationFilter } : {}),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const unsupportedHost = registerTeamCollabHost(makeMockHostInput("host-legacy", "Legacy"));
+
+    let shouldFail = true;
+    const supportedHost = registerTeamCollabHost(
+      makeMockHostInput("host-modern", "Modern", async () => {
+        if (shouldFail) {
+          return null;
+        }
+        return {
+          ...DEFAULT_CLIENT_NOTIFICATION_FILTER,
+          mode: "selected",
+          ownerIds: ["jerry"],
+        };
+      }),
+    );
+
+    const rt = registerHostSoundRuntime({
+      hostId: "host-runtime",
+      playAudio: null,
+    });
+
+    try {
+      expect(typeof getTeamCollabHostEntry("host-modern")?.readNotificationFilter).toBe("function");
+
+      // Legacy host without reader -> unsupported
+      expect(await ensureHostNotificationFilterStatus("host-legacy")).toEqual({
+        status: "unsupported",
+      });
+
+      // Transient null read -> unavailable (must NOT cache or fail-open)
+      expect(await ensureHostNotificationFilterStatus("host-modern")).toEqual({
+        status: "unavailable",
+      });
+      expect(getHostNotificationFiltersSnapshot().has("host-modern")).toBe(false);
+
+      // Recovery on retry -> loaded and published to subscribers
+      shouldFail = false;
+      const recovered = await ensureHostNotificationFilterStatus("host-modern");
+      expect(recovered.status).toBe("loaded");
+      expect(getHostNotificationFiltersSnapshot().get("host-modern")?.ownerIds).toEqual(["jerry"]);
+      expect(listenerCount).toBeGreaterThanOrEqual(1);
+
+      // HostSoundRuntimeHandle.setNotificationFilter also publishes snapshot
+      const prevCount = listenerCount;
+      rt.setNotificationFilter({
+        ...DEFAULT_CLIENT_NOTIFICATION_FILTER,
+        mode: "selected",
+        ownerIds: ["alice"],
+      });
+      expect(getHostNotificationFiltersSnapshot().get("host-runtime")?.ownerIds).toEqual(["alice"]);
+      expect(listenerCount).toBe(prevCount + 1);
+    } finally {
+      unsub();
+      rt.dispose();
+      supportedHost.dispose();
+      unsupportedHost.dispose();
     }
   });
 });

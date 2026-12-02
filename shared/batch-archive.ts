@@ -1,3 +1,4 @@
+import { type ClientNotificationFilter, matchesNotificationMemberScope } from "./contracts.js";
 import type { ChangeRequestState, WorkspaceChangeRequestSummary } from "./forge-links.js";
 import { resolveWorkspaceRunningState, type SidebarWorkspaceItem } from "./sidebar-model.js";
 
@@ -158,6 +159,35 @@ export function reconcileAuthoritativeMergeTransitions(
     nextMap,
     promptCandidates,
   };
+}
+
+/**
+ * Filters merged PR archive prompts using each host's device notification filter.
+ * When a host's filter has not been resolved yet (`undefined`), suppresses prompts
+ * until either the filter loads or a fallback filter is explicitly provided.
+ */
+export function filterMergedPrPromptsByNotificationFilter(
+  candidates: readonly MergedPullRequestPromptCandidate[],
+  filtersByHost: ReadonlyMap<string, ClientNotificationFilter>,
+  options?: {
+    fallbackFilter?: ClientNotificationFilter | null;
+  },
+): MergedPullRequestPromptCandidate[] {
+  if (candidates.length === 0) {
+    return [];
+  }
+  const fallback = options?.fallbackFilter ?? null;
+  return candidates.filter((candidate) => {
+    const filter = filtersByHost.get(candidate.item.hostId) ?? fallback;
+    if (!filter) {
+      return false;
+    }
+    const owner = candidate.item.owner;
+    return matchesNotificationMemberScope(filter, {
+      ownerId: owner?.id ?? null,
+      ownerKind: owner ? owner.kind : "unclaimed",
+    });
+  });
 }
 
 export function classifyBatchArchiveCandidate(

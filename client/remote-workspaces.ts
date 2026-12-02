@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Platform } from "react-native";
 import type { PluginAgentSnapshot, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
@@ -11,11 +11,13 @@ import {
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import {
+  filterMergedPrPromptsByNotificationFilter,
   reconcileAuthoritativeMergeTransitions,
   type MergedPullRequestPromptCandidate,
   type TrackedPullRequestBaseline,
 } from "../shared/batch-archive.js";
 import {
+  DEFAULT_CLIENT_NOTIFICATION_FILTER,
   parseWorkspaceColorMetadata,
   parseWorkspaceIconMetadata,
   parseWorkspaceLineageId,
@@ -89,6 +91,11 @@ import {
   useTeamCollabHosts,
   type TeamCollabHostEntry,
 } from "./host-registry.js";
+import {
+  ensureHostNotificationFilterStatus,
+  getHostNotificationFiltersSnapshot,
+  subscribeHostNotificationFilters,
+} from "./sound-engine.js";
 import { getDeviceReaderId, readLocalHostIds, useSidebarPreferenceSelector } from "./web.js";
 import {
   getLiveWorkspaceRecord,
@@ -3402,10 +3409,68 @@ export function useAggregatedSidebarWorkspaces(
     getMergedPrPromptsSnapshot,
     getMergedPrPromptsSnapshot,
   );
+  const notificationFiltersByHost = useSyncExternalStore(
+    subscribeHostNotificationFilters,
+    getHostNotificationFiltersSnapshot,
+    getHostNotificationFiltersSnapshot,
+  );
+  const [unsupportedNotifyHostIds, setUnsupportedNotifyHostIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
 
   useEffect(() => {
     reconcileModuleMergedPrPrompts(items);
   }, [items]);
+
+  useEffect(() => {
+    const candidateHostIds = new Set<string>();
+    for (const candidate of mergedPrPrompts) {
+      const hostId = candidate.item.hostId;
+      if (hostId && !unsupportedNotifyHostIds.has(hostId)) {
+        candidateHostIds.add(hostId);
+      }
+    }
+    if (candidateHostIds.size === 0) {
+      return;
+    }
+    let cancelled = false;
+    for (const hostId of candidateHostIds) {
+      void ensureHostNotificationFilterStatus(hostId).then((result) => {
+        if (cancelled || result.status !== "unsupported") {
+          return;
+        }
+        setUnsupportedNotifyHostIds((prev) => {
+          if (prev.has(hostId)) {
+            return prev;
+          }
+          const next = new Set(prev);
+          next.add(hostId);
+          return next;
+        });
+      });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [mergedPrPrompts, hosts, unsupportedNotifyHostIds]);
+
+  const effectiveFiltersByHost = useMemo(() => {
+    if (unsupportedNotifyHostIds.size === 0) {
+      return notificationFiltersByHost;
+    }
+    const merged = new Map(notificationFiltersByHost);
+    for (const hostId of unsupportedNotifyHostIds) {
+      if (!merged.has(hostId)) {
+        merged.set(hostId, DEFAULT_CLIENT_NOTIFICATION_FILTER);
+      }
+    }
+    return merged;
+  }, [notificationFiltersByHost, unsupportedNotifyHostIds]);
+
+  const visibleMergedPrPrompts = useMemo(
+    () => filterMergedPrPromptsByNotificationFilter(mergedPrPrompts, effectiveFiltersByHost),
+    [mergedPrPrompts, effectiveFiltersByHost],
+  );
 
   const connectedHostCount = useMemo(
     () => Math.max(onlineHostIds.length, hosts.length),
@@ -3423,7 +3488,7 @@ export function useAggregatedSidebarWorkspaces(
     memberBudgetByHost,
     labelColorsByHost,
     savedViews,
-    mergedPrPrompts,
+    mergedPrPrompts: visibleMergedPrPrompts,
     allEnabledMembers,
     primaryHostEntry,
     connectedHostCount,

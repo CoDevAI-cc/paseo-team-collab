@@ -147,6 +147,7 @@ export default function contribute(client: PluginClientContext) {
   let latestSoundAlerts: HostSoundAlertSettings | null = null;
   let latestSoundSettingsRevision: string | null = null;
   let latestNotifyFilter: ClientNotificationFilter | null = null;
+  let notifyFilterSeq = 0;
   const hostIdListeners = new Set<() => void>();
 
   const readAndCacheHostSoundSettings = async (): Promise<HostSoundAlertSettings | null> => {
@@ -180,9 +181,13 @@ export default function contribute(client: PluginClientContext) {
     if (typeof client.rpc !== "function") {
       return null;
     }
+    const seq = ++notifyFilterSeq;
     try {
       const res = await client.rpc(teamCollabNotificationFilterGetRpc, {});
       if (res?.filter) {
+        if (seq !== notifyFilterSeq) {
+          return latestNotifyFilter ?? res.filter;
+        }
         latestNotifyFilter = res.filter;
         if (resolvedHostId) {
           setHostNotificationFilterCache(resolvedHostId, res.filter);
@@ -214,6 +219,8 @@ export default function contribute(client: PluginClientContext) {
     }
     if (latestNotifyFilter) {
       setHostNotificationFilterCache(trimmed, latestNotifyFilter);
+    } else {
+      void readAndCacheNotificationFilter();
     }
     hostRegistration.setHostId(trimmed);
     for (const listener of hostIdListeners) {
@@ -284,8 +291,9 @@ export default function contribute(client: PluginClientContext) {
         ...input,
       }),
     setNotificationFilter: async (filter) => {
+      const seq = ++notifyFilterSeq;
       const res = await client.rpc(teamCollabNotificationFilterSetRpc, filter);
-      if (res?.filter) {
+      if (res?.filter && seq === notifyFilterSeq) {
         latestNotifyFilter = res.filter;
         if (resolvedHostId) {
           setHostNotificationFilterCache(resolvedHostId, res.filter);
@@ -293,6 +301,7 @@ export default function contribute(client: PluginClientContext) {
       }
       return res;
     },
+    readNotificationFilter: readAndCacheNotificationFilter,
     saveSavedViews: (views) => client.rpc(teamCollabSidebarSavedViewsSetRpc, { views: [...views] }),
     createHandoff: async (input) => {
       const res = await client.rpc(teamCollabHandoffCreateRpc, input);
