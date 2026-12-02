@@ -2029,12 +2029,34 @@ export function canShowFloatingDetailCard(): boolean {
   return Boolean(doc?.body);
 }
 
+export interface FloatingDetailRowCopyActionSpec {
+  label: string;
+  copiedLabel?: string;
+  onPress: () => void | boolean | Promise<void | boolean>;
+}
+
+export interface FloatingDetailRowLinkSpec {
+  label: string;
+  color?: string;
+  mono?: boolean;
+  onPress: () => void | Promise<void>;
+}
+
 export interface FloatingDetailRowSpec {
   label: string;
-  value: string;
+  value?: string;
   subvalue?: string | null;
   valueColor?: string;
   mono?: boolean;
+  copyAction?: FloatingDetailRowCopyActionSpec | null;
+  links?: readonly FloatingDetailRowLinkSpec[];
+}
+
+export interface FloatingDetailAlertSpec {
+  text: string;
+  severity: "warning" | "danger";
+  actionLabel?: string;
+  onAction?: () => void | Promise<void>;
 }
 
 export interface FloatingDetailCardColors {
@@ -2043,12 +2065,15 @@ export interface FloatingDetailCardColors {
   border: string;
   foreground: string;
   foregroundMuted: string;
+  statusWarning?: string;
+  statusDanger?: string;
+  accent?: string;
 }
 
 export interface FloatingDetailCardActionSpec {
   label: string;
   copiedLabel?: string;
-  onPress: () => void | Promise<void>;
+  onPress: () => void | boolean | Promise<void | boolean>;
 }
 
 export interface FloatingDetailLabelStyleSpec {
@@ -2059,20 +2084,25 @@ export interface FloatingDetailLabelStyleSpec {
 
 export interface FloatingDetailCardUpdateSpec {
   title: string;
+  subtitle?: string | null;
+  subtitleColor?: string;
   ariaLabel: string;
   closeAriaLabel?: string;
+  alerts?: readonly FloatingDetailAlertSpec[];
   rows: readonly FloatingDetailRowSpec[];
   labels: readonly string[];
   labelStyles?: readonly (FloatingDetailLabelStyleSpec | null)[];
   labelsHeading?: string;
+  emptyHint?: string | null;
   actionButton?: FloatingDetailCardActionSpec | null;
+  secondaryActionButton?: FloatingDetailCardActionSpec | null;
   colors: FloatingDetailCardColors;
 }
 
 export interface FloatingDetailCardSpec extends FloatingDetailCardUpdateSpec {
   anchor: { x: number; y: number; width: number; height: number };
   fontSource?: unknown;
-  onPointerPresence?: (inside: boolean) => void;
+  ignorePointerDownNodes?: readonly unknown[];
   onDismiss?: () => void;
 }
 
@@ -2108,9 +2138,25 @@ function readElementFontFamily(source: unknown): string {
 
 interface FloatingDetailRowDomSlot {
   blockEl: MinimalDomNode;
+  labelRowEl: MinimalDomNode;
   labelEl: MinimalDomNode;
+  copyBtnEl: MinimalDomNode;
   valueEl: MinimalDomNode;
   subvalueEl: MinimalDomNode;
+  linksWrapEl: MinimalDomNode;
+  linkBtnSlots: Array<{
+    btnEl: MinimalDomNode;
+    currentSpec: FloatingDetailRowLinkSpec | null;
+  }>;
+  currentCopyAction: FloatingDetailRowCopyActionSpec | null;
+  copyFeedbackTimer: ReturnType<typeof setTimeout> | null;
+}
+
+interface FloatingDetailAlertDomSlot {
+  boxEl: MinimalDomNode;
+  textEl: MinimalDomNode;
+  actionBtnEl: MinimalDomNode;
+  currentAction: (() => void | Promise<void>) | null;
 }
 
 let activeFloatingCardDismiss: ((notifyOwner: boolean) => void) | null = null;
@@ -2174,7 +2220,7 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
     return NOOP_FLOATING_CARD_HANDLE;
   }
 
-  // Enforce global mutual exclusion so at most one tooltip exists on screen
+  // Enforce global mutual exclusion so at most one detail card exists on screen
   activeFloatingCardDismiss?.(true);
 
   const makeDiv = (style: Record<string, string>, text?: string): MinimalDomNode => {
@@ -2186,7 +2232,17 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
     return el;
   };
 
-  const bridgeGap = 8;
+  const makeButton = (style: Record<string, string>, text?: string): MinimalDomNode => {
+    const el = doc.createElement("button");
+    el.setAttribute("type", "button");
+    Object.assign(el.style, style);
+    if (text !== undefined) {
+      el.textContent = text;
+    }
+    return el;
+  };
+
+  const anchorGap = 6;
   const edgeMargin = 12;
 
   const root = makeDiv({
@@ -2195,89 +2251,116 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
     pointerEvents: "auto",
     boxSizing: "border-box",
     visibility: "hidden",
-    padding: `0 ${bridgeGap}px`,
-    maxWidth: "min(360px, calc(100vw - 16px))",
+    maxWidth: "min(380px, calc(100vw - 16px))",
     fontFamily: readElementFontFamily(spec.fontSource),
     fontSize: "12px",
     lineHeight: "1.45",
     textAlign: "left",
     fontVariantNumeric: "tabular-nums",
   });
-  root.setAttribute("role", "tooltip");
-  root.addEventListener("pointerenter", () => spec.onPointerPresence?.(true));
-  root.addEventListener("pointerleave", () => spec.onPointerPresence?.(false));
+  root.setAttribute("role", "dialog");
 
   const card = makeDiv({
     boxSizing: "border-box",
-    minWidth: "248px",
-    maxWidth: "336px",
+    minWidth: "260px",
+    maxWidth: "364px",
+    maxHeight: "min(76vh, 520px)",
+    overflowY: "auto",
     padding: "12px",
     borderRadius: "10px",
     border: `1px solid ${spec.colors.border}`,
     backgroundColor: spec.colors.surface1,
     color: spec.colors.foreground,
-    boxShadow: "0 8px 24px rgba(0, 0, 0, 0.22)",
+    boxShadow: "0 10px 28px rgba(0, 0, 0, 0.24)",
     display: "flex",
     flexDirection: "column",
     gap: "8px",
   });
   root.appendChild(card);
 
+  // card.children[0]: headerRowEl (titleEl + closeBtnEl)
   const headerRowEl = makeDiv({
     display: "flex",
     alignItems: "flex-start",
     justifyContent: "space-between",
     gap: "8px",
-    paddingBottom: "4px",
+    paddingBottom: "6px",
     borderBottom: `1px solid ${spec.colors.border}`,
   });
   const titleEl = makeDiv({
     flex: "1",
     minWidth: "0",
     fontSize: "13px",
-    fontWeight: "500",
+    fontWeight: "600",
     color: spec.colors.foreground,
     overflowWrap: "anywhere",
   });
-  const closeBtnEl = doc.createElement("button");
-  closeBtnEl.setAttribute("type", "button");
+  const closeBtnEl = makeButton(
+    {
+      flexShrink: "0",
+      width: "20px",
+      height: "20px",
+      padding: "0",
+      border: "none",
+      borderRadius: "4px",
+      backgroundColor: "transparent",
+      color: spec.colors.foregroundMuted,
+      fontSize: "15px",
+      lineHeight: "20px",
+      textAlign: "center",
+      cursor: "pointer",
+      fontFamily: "inherit",
+      outline: "none",
+      display: "inline-flex",
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    "×",
+  );
   closeBtnEl.setAttribute("aria-label", spec.closeAriaLabel ?? "Close");
-  closeBtnEl.textContent = "×";
-  Object.assign(closeBtnEl.style, {
-    flexShrink: "0",
-    width: "20px",
-    height: "20px",
-    padding: "0",
-    border: "none",
-    borderRadius: "4px",
-    backgroundColor: "transparent",
-    color: spec.colors.foregroundMuted,
-    fontSize: "15px",
-    lineHeight: "20px",
-    textAlign: "center",
-    cursor: "pointer",
-    fontFamily: "inherit",
-    outline: "none",
-    display: "inline-flex",
-    alignItems: "center",
-    justifyContent: "center",
-  });
   headerRowEl.appendChild(titleEl);
   headerRowEl.appendChild(closeBtnEl);
   card.appendChild(headerRowEl);
 
+  const subtitleEl = makeDiv({
+    display: "none",
+    fontSize: "11px",
+    fontWeight: "400",
+    lineHeight: "1.4",
+    color: spec.colors.foregroundMuted,
+    paddingBottom: "6px",
+    borderBottom: `1px solid ${spec.colors.border}`,
+    overflowWrap: "anywhere",
+  });
+  card.appendChild(subtitleEl);
+
+  const alertsContainer = makeDiv({
+    display: "none",
+    flexDirection: "column",
+    gap: "6px",
+  });
+  card.appendChild(alertsContainer);
+
   const rowsContainer = makeDiv({
-    display: "flex",
+    display: "none",
     flexDirection: "column",
     gap: "8px",
   });
   card.appendChild(rowsContainer);
 
+  const emptyHintEl = makeDiv({
+    display: "none",
+    fontSize: "11px",
+    color: spec.colors.foregroundMuted,
+    padding: "2px 0",
+  });
+  card.appendChild(emptyHintEl);
+
   const labelsBlock = makeDiv({
     display: "none",
     flexDirection: "column",
     gap: "4px",
-    paddingTop: "4px",
+    paddingTop: "6px",
     borderTop: `1px solid ${spec.colors.border}`,
   });
   const labelsHeadingEl = makeDiv({
@@ -2297,51 +2380,91 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
 
   const actionFooter = makeDiv({
     display: "none",
+    gap: "6px",
     paddingTop: "8px",
     borderTop: `1px solid ${spec.colors.border}`,
   });
-  const actionBtnEl = doc.createElement("button");
-  actionBtnEl.setAttribute("type", "button");
-  Object.assign(actionBtnEl.style, {
-    width: "100%",
-    padding: "6px 10px",
-    borderRadius: "6px",
-    fontSize: "11px",
-    fontWeight: "500",
-    cursor: "pointer",
-    textAlign: "center",
-    fontFamily: "inherit",
-    outline: "none",
-  });
-  let currentActionSpec: FloatingDetailCardActionSpec | null = null;
-  let actionFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
-  actionBtnEl.addEventListener("click", () => {
-    const activeAction = currentActionSpec;
-    if (!activeAction) {
-      return;
-    }
-    void Promise.resolve(activeAction.onPress())
-      .then(() => {
-        if (activeAction.copiedLabel) {
-          actionBtnEl.textContent = activeAction.copiedLabel;
-          if (actionFeedbackTimer !== null) {
-            clearTimeout(actionFeedbackTimer);
+
+  const makeFooterActionSlot = () => {
+    const btnEl = makeButton({
+      flex: "1",
+      minWidth: "0",
+      padding: "6px 10px",
+      borderRadius: "6px",
+      fontSize: "11px",
+      fontWeight: "500",
+      cursor: "pointer",
+      textAlign: "center",
+      fontFamily: "inherit",
+      outline: "none",
+    });
+    const slot: {
+      btnEl: MinimalDomNode;
+      spec: FloatingDetailCardActionSpec | null;
+      timer: ReturnType<typeof setTimeout> | null;
+    } = {
+      btnEl,
+      spec: null,
+      timer: null,
+    };
+    btnEl.addEventListener("click", (event) => {
+      (event as MinimalKeyboardOrMouseEvent | undefined)?.stopPropagation?.();
+      const activeAction = slot.spec;
+      if (!activeAction) {
+        return;
+      }
+      void Promise.resolve(activeAction.onPress())
+        .then((result) => {
+          if (closed || result === false) {
+            return;
           }
-          actionFeedbackTimer = setTimeout(() => {
-            actionFeedbackTimer = null;
-            if (currentActionSpec) {
-              actionBtnEl.textContent = currentActionSpec.label;
+          if (activeAction.copiedLabel) {
+            btnEl.textContent = activeAction.copiedLabel;
+            if (slot.timer !== null) {
+              clearTimeout(slot.timer);
             }
-          }, 1800);
-        }
-      })
-      .catch(() => {});
-  });
-  actionFooter.appendChild(actionBtnEl);
+            slot.timer = setTimeout(() => {
+              slot.timer = null;
+              if (!closed && slot.spec) {
+                btnEl.textContent = slot.spec.label;
+              }
+            }, 1800);
+          }
+        })
+        .catch(() => {});
+    });
+    actionFooter.appendChild(btnEl);
+    return slot;
+  };
+
+  const primaryActionSlot = makeFooterActionSlot();
+  const secondaryActionSlot = makeFooterActionSlot();
   card.appendChild(actionFooter);
 
+  const alertSlots: FloatingDetailAlertDomSlot[] = [];
   const rowSlots: FloatingDetailRowDomSlot[] = [];
   const chipSlots: MinimalDomNode[] = [];
+
+  const applyFooterSlot = (
+    slot: ReturnType<typeof makeFooterActionSlot>,
+    nextSpec: FloatingDetailCardActionSpec | null | undefined,
+    colors: FloatingDetailCardColors,
+  ): boolean => {
+    slot.spec = nextSpec ?? null;
+    if (!nextSpec) {
+      slot.btnEl.style.display = "none";
+      slot.btnEl.textContent = "";
+      return false;
+    }
+    slot.btnEl.style.display = "block";
+    slot.btnEl.textContent = nextSpec.label;
+    Object.assign(slot.btnEl.style, {
+      color: colors.foreground,
+      backgroundColor: colors.surface2,
+      border: `1px solid ${colors.border}`,
+    });
+    return true;
+  };
 
   const applyContent = (payload: FloatingDetailCardUpdateSpec) => {
     root.setAttribute("aria-label", payload.ariaLabel);
@@ -2353,13 +2476,123 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
 
     titleEl.textContent = payload.title;
     closeBtnEl.setAttribute("aria-label", payload.closeAriaLabel ?? "Close");
-    Object.assign(headerRowEl.style, {
-      borderBottom: `1px solid ${payload.colors.border}`,
-    });
     Object.assign(titleEl.style, {
       color: payload.colors.foreground,
     });
     closeBtnEl.style.color = payload.colors.foregroundMuted;
+
+    const hasSubtitle = Boolean(payload.subtitle && payload.subtitle.trim());
+    if (hasSubtitle) {
+      headerRowEl.style.paddingBottom = "2px";
+      headerRowEl.style.borderBottom = "none";
+      subtitleEl.textContent = payload.subtitle ?? "";
+      Object.assign(subtitleEl.style, {
+        display: "block",
+        color: payload.subtitleColor ?? payload.colors.foregroundMuted,
+        borderBottom: `1px solid ${payload.colors.border}`,
+      });
+    } else {
+      headerRowEl.style.paddingBottom = "6px";
+      headerRowEl.style.borderBottom = `1px solid ${payload.colors.border}`;
+      subtitleEl.textContent = "";
+      subtitleEl.style.display = "none";
+    }
+
+    const alerts = payload.alerts ?? [];
+    if (alerts.length > 0) {
+      alertsContainer.style.display = "flex";
+      for (let i = 0; i < alerts.length; i += 1) {
+        const alert = alerts[i];
+        let aSlot = alertSlots[i];
+        if (!aSlot) {
+          const boxEl = makeDiv({
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "8px",
+            padding: "6px 8px",
+            borderRadius: "6px",
+            border: `1px solid ${payload.colors.border}`,
+            backgroundColor: payload.colors.surface2,
+          });
+          const textEl = makeDiv({
+            flex: "1",
+            minWidth: "0",
+            fontSize: "11px",
+            fontWeight: "500",
+            overflowWrap: "anywhere",
+          });
+          const actionBtnEl = makeButton({
+            flexShrink: "0",
+            padding: "2px 6px",
+            borderRadius: "4px",
+            fontSize: "10px",
+            fontWeight: "500",
+            cursor: "pointer",
+            fontFamily: "inherit",
+            outline: "none",
+          });
+          const createdSlot: FloatingDetailAlertDomSlot = {
+            boxEl,
+            textEl,
+            actionBtnEl,
+            currentAction: null,
+          };
+          actionBtnEl.addEventListener("click", (event) => {
+            (event as MinimalKeyboardOrMouseEvent | undefined)?.stopPropagation?.();
+            if (createdSlot.currentAction) {
+              void Promise.resolve(createdSlot.currentAction()).catch(() => {});
+            }
+          });
+          boxEl.appendChild(textEl);
+          boxEl.appendChild(actionBtnEl);
+          alertsContainer.appendChild(boxEl);
+          aSlot = createdSlot;
+          alertSlots.push(aSlot);
+        }
+
+        const dangerColor = payload.colors.statusDanger ?? "#ef4444";
+        const warnColor = payload.colors.statusWarning ?? "#f59e0b";
+        const sevColor = alert.severity === "danger" ? dangerColor : warnColor;
+        Object.assign(aSlot.boxEl.style, {
+          backgroundColor: payload.colors.surface2,
+          border: `1px solid ${sevColor}`,
+        });
+        aSlot.textEl.textContent = alert.text;
+        aSlot.textEl.style.color = sevColor;
+
+        if (alert.actionLabel && alert.onAction) {
+          aSlot.currentAction = alert.onAction;
+          aSlot.actionBtnEl.textContent = alert.actionLabel;
+          Object.assign(aSlot.actionBtnEl.style, {
+            display: "inline-flex",
+            color: payload.colors.foreground,
+            backgroundColor: payload.colors.surface1,
+            border: `1px solid ${payload.colors.border}`,
+          });
+        } else {
+          aSlot.currentAction = null;
+          aSlot.actionBtnEl.textContent = "";
+          aSlot.actionBtnEl.style.display = "none";
+        }
+      }
+      while (alertSlots.length > alerts.length) {
+        const removed = alertSlots.pop();
+        removed?.boxEl.remove();
+      }
+    } else {
+      alertsContainer.style.display = "none";
+      while (alertSlots.length > 0) {
+        const removed = alertSlots.pop();
+        removed?.boxEl.remove();
+      }
+    }
+
+    if (payload.rows.length > 0) {
+      rowsContainer.style.display = "flex";
+    } else {
+      rowsContainer.style.display = "none";
+    }
 
     for (let i = 0; i < payload.rows.length; i += 1) {
       const row = payload.rows[i];
@@ -2370,10 +2603,27 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
           flexDirection: "column",
           gap: "2px",
         });
+        const labelRowEl = makeDiv({
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: "8px",
+        });
         const labelEl = makeDiv({
           fontSize: "11px",
           fontWeight: "500",
           color: payload.colors.foregroundMuted,
+        });
+        const copyBtnEl = makeButton({
+          display: "none",
+          flexShrink: "0",
+          padding: "1px 6px",
+          borderRadius: "4px",
+          fontSize: "10px",
+          fontWeight: "500",
+          cursor: "pointer",
+          fontFamily: "inherit",
+          outline: "none",
         });
         const valueEl = makeDiv({
           fontSize: "12px",
@@ -2386,22 +2636,96 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
           fontWeight: "400",
           overflowWrap: "anywhere",
         });
-        blockEl.appendChild(labelEl);
+        const linksWrapEl = makeDiv({
+          display: "none",
+          flexWrap: "wrap",
+          gap: "4px",
+          paddingTop: "2px",
+        });
+        labelRowEl.appendChild(labelEl);
+        labelRowEl.appendChild(copyBtnEl);
+        blockEl.appendChild(labelRowEl);
         blockEl.appendChild(valueEl);
         blockEl.appendChild(subvalueEl);
+        blockEl.appendChild(linksWrapEl);
         rowsContainer.appendChild(blockEl);
-        slot = { blockEl, labelEl, valueEl, subvalueEl };
+
+        const createdSlot: FloatingDetailRowDomSlot = {
+          blockEl,
+          labelRowEl,
+          labelEl,
+          copyBtnEl,
+          valueEl,
+          subvalueEl,
+          linksWrapEl,
+          linkBtnSlots: [],
+          currentCopyAction: null,
+          copyFeedbackTimer: null,
+        };
+        copyBtnEl.addEventListener("click", (event) => {
+          (event as MinimalKeyboardOrMouseEvent | undefined)?.stopPropagation?.();
+          const action = createdSlot.currentCopyAction;
+          if (!action) {
+            return;
+          }
+          void Promise.resolve(action.onPress())
+            .then((result) => {
+              if (closed || result === false) {
+                return;
+              }
+              if (action.copiedLabel) {
+                copyBtnEl.textContent = action.copiedLabel;
+                if (createdSlot.copyFeedbackTimer !== null) {
+                  clearTimeout(createdSlot.copyFeedbackTimer);
+                }
+                createdSlot.copyFeedbackTimer = setTimeout(() => {
+                  createdSlot.copyFeedbackTimer = null;
+                  if (!closed && createdSlot.currentCopyAction) {
+                    copyBtnEl.textContent = createdSlot.currentCopyAction.label;
+                  }
+                }, 1500);
+              }
+            })
+            .catch(() => {});
+        });
+        slot = createdSlot;
         rowSlots.push(slot);
       }
 
       slot.labelEl.textContent = row.label;
       slot.labelEl.style.color = payload.colors.foregroundMuted;
 
-      slot.valueEl.textContent = row.value;
-      Object.assign(slot.valueEl.style, {
-        color: row.valueColor ?? payload.colors.foreground,
-        fontFamily: row.mono ? DEFAULT_WEB_MONO : "inherit",
-      });
+      slot.currentCopyAction = row.copyAction ?? null;
+      if (row.copyAction) {
+        if (slot.copyFeedbackTimer === null) {
+          slot.copyBtnEl.textContent = row.copyAction.label;
+        }
+        Object.assign(slot.copyBtnEl.style, {
+          display: "inline-flex",
+          color: payload.colors.foregroundMuted,
+          backgroundColor: payload.colors.surface2,
+          border: `1px solid ${payload.colors.border}`,
+        });
+      } else {
+        if (slot.copyFeedbackTimer !== null) {
+          clearTimeout(slot.copyFeedbackTimer);
+          slot.copyFeedbackTimer = null;
+        }
+        slot.copyBtnEl.textContent = "";
+        slot.copyBtnEl.style.display = "none";
+      }
+
+      if (row.value) {
+        slot.valueEl.textContent = row.value;
+        Object.assign(slot.valueEl.style, {
+          display: "block",
+          color: row.valueColor ?? payload.colors.foreground,
+          fontFamily: row.mono ? DEFAULT_WEB_MONO : "inherit",
+        });
+      } else {
+        slot.valueEl.textContent = "";
+        slot.valueEl.style.display = "none";
+      }
 
       if (row.subvalue) {
         slot.subvalueEl.textContent = row.subvalue;
@@ -2414,11 +2738,83 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
         slot.subvalueEl.textContent = "";
         slot.subvalueEl.style.display = "none";
       }
+
+      const rowLinks = row.links ?? [];
+      if (rowLinks.length > 0) {
+        slot.linksWrapEl.style.display = "flex";
+        for (let lIdx = 0; lIdx < rowLinks.length; lIdx += 1) {
+          const linkSpec = rowLinks[lIdx];
+          let linkSlot = slot.linkBtnSlots[lIdx];
+          if (!linkSlot) {
+            const btnEl = makeButton({
+              padding: "2px 7px",
+              borderRadius: "6px",
+              fontSize: "11px",
+              fontWeight: "500",
+              cursor: "pointer",
+              textAlign: "left",
+              fontFamily: "inherit",
+              outline: "none",
+              maxWidth: "100%",
+              overflowWrap: "anywhere",
+            });
+            const createdLinkSlot: {
+              btnEl: MinimalDomNode;
+              currentSpec: FloatingDetailRowLinkSpec | null;
+            } = {
+              btnEl,
+              currentSpec: null,
+            };
+            btnEl.addEventListener("click", (event) => {
+              (event as MinimalKeyboardOrMouseEvent | undefined)?.stopPropagation?.();
+              if (createdLinkSlot.currentSpec) {
+                void Promise.resolve(createdLinkSlot.currentSpec.onPress()).catch(() => {});
+              }
+            });
+            slot.linksWrapEl.appendChild(btnEl);
+            linkSlot = createdLinkSlot;
+            slot.linkBtnSlots.push(linkSlot);
+          }
+          linkSlot.currentSpec = linkSpec;
+          linkSlot.btnEl.textContent = `${linkSpec.label} ↗`;
+          Object.assign(linkSlot.btnEl.style, {
+            color: linkSpec.color ?? payload.colors.accent ?? payload.colors.foreground,
+            backgroundColor: payload.colors.surface2,
+            border: `1px solid ${payload.colors.border}`,
+            fontFamily: linkSpec.mono ? DEFAULT_WEB_MONO : "inherit",
+          });
+        }
+        while (slot.linkBtnSlots.length > rowLinks.length) {
+          const removedLink = slot.linkBtnSlots.pop();
+          removedLink?.btnEl.remove();
+        }
+      } else {
+        slot.linksWrapEl.style.display = "none";
+        while (slot.linkBtnSlots.length > 0) {
+          const removedLink = slot.linkBtnSlots.pop();
+          removedLink?.btnEl.remove();
+        }
+      }
     }
 
     while (rowSlots.length > payload.rows.length) {
       const removed = rowSlots.pop();
-      removed?.blockEl.remove();
+      if (removed) {
+        if (removed.copyFeedbackTimer !== null) {
+          clearTimeout(removed.copyFeedbackTimer);
+          removed.copyFeedbackTimer = null;
+        }
+        removed.blockEl.remove();
+      }
+    }
+
+    if (payload.emptyHint && payload.rows.length === 0 && alerts.length === 0) {
+      emptyHintEl.textContent = payload.emptyHint;
+      emptyHintEl.style.display = "block";
+      emptyHintEl.style.color = payload.colors.foregroundMuted;
+    } else {
+      emptyHintEl.textContent = "";
+      emptyHintEl.style.display = "none";
     }
 
     if (payload.labels.length > 0) {
@@ -2468,21 +2864,19 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
       labelsBlock.style.display = "none";
     }
 
-    currentActionSpec = payload.actionButton ?? null;
-    if (currentActionSpec) {
+    const hasPrimary = applyFooterSlot(primaryActionSlot, payload.actionButton, payload.colors);
+    const hasSecondary = applyFooterSlot(
+      secondaryActionSlot,
+      payload.secondaryActionButton,
+      payload.colors,
+    );
+    if (hasPrimary || hasSecondary) {
       Object.assign(actionFooter.style, {
-        display: "block",
+        display: "flex",
         borderTop: `1px solid ${payload.colors.border}`,
-      });
-      actionBtnEl.textContent = currentActionSpec.label;
-      Object.assign(actionBtnEl.style, {
-        color: payload.colors.foreground,
-        backgroundColor: payload.colors.surface2,
-        border: `1px solid ${payload.colors.border}`,
       });
     } else {
       actionFooter.style.display = "none";
-      actionBtnEl.textContent = "";
     }
   };
 
@@ -2491,13 +2885,13 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
 
   const computeAndApplyPosition = () => {
     const rect = root.getBoundingClientRect();
-    let left = spec.anchor.x + spec.anchor.width;
-    if (left + rect.width > win.innerWidth - edgeMargin + bridgeGap) {
-      const leftCandidate = spec.anchor.x - rect.width;
-      if (leftCandidate >= edgeMargin - bridgeGap) {
+    let left = spec.anchor.x + spec.anchor.width + anchorGap;
+    if (left + rect.width > win.innerWidth - edgeMargin) {
+      const leftCandidate = spec.anchor.x - rect.width - anchorGap;
+      if (leftCandidate >= edgeMargin) {
         left = leftCandidate;
       } else {
-        left = Math.max(edgeMargin - bridgeGap, win.innerWidth - edgeMargin - rect.width);
+        left = Math.max(edgeMargin, win.innerWidth - edgeMargin - rect.width);
       }
     }
     const top = Math.max(
@@ -2519,14 +2913,24 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
       return;
     }
     closed = true;
-    if (actionFeedbackTimer !== null) {
-      clearTimeout(actionFeedbackTimer);
-      actionFeedbackTimer = null;
+    if (primaryActionSlot.timer !== null) {
+      clearTimeout(primaryActionSlot.timer);
+      primaryActionSlot.timer = null;
+    }
+    if (secondaryActionSlot.timer !== null) {
+      clearTimeout(secondaryActionSlot.timer);
+      secondaryActionSlot.timer = null;
+    }
+    for (const rSlot of rowSlots) {
+      if (rSlot.copyFeedbackTimer !== null) {
+        clearTimeout(rSlot.copyFeedbackTimer);
+        rSlot.copyFeedbackTimer = null;
+      }
     }
     if (activeFloatingCardDismiss === teardown) {
       activeFloatingCardDismiss = null;
     }
-    win.removeEventListener("scroll", onGlobalDismiss, true);
+    win.removeEventListener("scroll", onGlobalScroll, true);
     win.removeEventListener("blur", onGlobalDismiss);
     win.removeEventListener("resize", onGlobalDismiss);
     win.removeEventListener("pointerdown", onGlobalPointerDown, true);
@@ -2541,16 +2945,36 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
     teardown(true);
   };
 
-  const onGlobalPointerDown = (event: MinimalKeyboardOrMouseEvent) => {
-    const target = event.target;
+  const onGlobalScroll = (event: MinimalKeyboardOrMouseEvent) => {
+    const target = event?.target;
     if (target && (target === root || root.contains?.(target))) {
       return;
     }
     teardown(true);
   };
 
+  const onGlobalPointerDown = (event: MinimalKeyboardOrMouseEvent) => {
+    const target = event.target;
+    if (target && (target === root || root.contains?.(target))) {
+      return;
+    }
+    if (target && spec.ignorePointerDownNodes) {
+      for (const candidate of spec.ignorePointerDownNodes) {
+        if (candidate && typeof candidate === "object") {
+          const domCandidate = candidate as MinimalDomNode;
+          if (domCandidate === target || domCandidate.contains?.(target)) {
+            return;
+          }
+        }
+      }
+    }
+    teardown(true);
+  };
+
   const onGlobalKeyDown = (event: MinimalKeyboardOrMouseEvent) => {
     if (!event.isComposing && event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation?.();
       teardown(true);
     }
   };
@@ -2568,7 +2992,7 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
     closeBtnEl.style.color = spec.colors.foregroundMuted;
   });
 
-  win.addEventListener("scroll", onGlobalDismiss, true);
+  win.addEventListener("scroll", onGlobalScroll, true);
   win.addEventListener("blur", onGlobalDismiss);
   win.addEventListener("resize", onGlobalDismiss);
   win.addEventListener("pointerdown", onGlobalPointerDown, true);
