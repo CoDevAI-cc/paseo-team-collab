@@ -608,7 +608,9 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         setNotifyFilterSupported(Boolean(res?.supported));
         if (res?.filter) {
           setNotifyFilter(res.filter);
-          setHostNotificationFilterCache(host?.id, res.filter);
+          if (res.supported) {
+            setHostNotificationFilterCache(host?.id, res.filter);
+          }
           if (res.filter.ownerIds.length > 0) {
             setRememberedNotifyOwnerIds(res.filter.ownerIds);
           }
@@ -840,11 +842,9 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
       for (let i = 0; i < results.length; i += 1) {
         const item = results[i]!;
         const targetHost = syncableHosts[i]!;
-        if (item.status === "fulfilled") {
+        if (item.status === "fulfilled" && item.value.supported) {
           setHostNotificationFilterCache(targetHost.hostId, item.value.filter);
-          if (item.value.supported) {
-            succeeded += 1;
-          }
+          succeeded += 1;
         }
       }
       if (succeeded === syncableHosts.length) {

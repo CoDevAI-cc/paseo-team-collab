@@ -725,4 +725,58 @@ describe("client sound engine, WAV synthesis, and workspace overrides", () => {
       unsupportedHost.dispose();
     }
   });
+
+  it("suppresses other owners when follow_notification_filter fails to load or falls back across hosts", async () => {
+    const playAudioMock = vi.fn(async () => {});
+    const rtWithFailingFilter = registerHostSoundRuntime({
+      hostId: "host-failing-filter",
+      playAudio: playAudioMock,
+      readSoundSettings: async () => DEFAULT_HOST_SOUND_ALERT_SETTINGS,
+      readNotificationFilter: async () => null,
+    });
+
+    try {
+      // 1. Host has a filter reader that returns null -> must suppress (no fail-open to "all")
+      const blocked = await handleIncomingSoundAlertEvent(
+        makeSoundEvent({
+          eventId: "evt_fail_open_guard_1",
+          hostId: "host-failing-filter",
+          ownerId: "bob",
+          ownerName: "Bob",
+        }),
+        { nowMs: 1_000 },
+      );
+      expect(blocked).toMatchObject({ shouldPlay: false, reason: "filtered" });
+
+      // 2. Host without filter reader inherits selected filter from another cached host or defaultMemberId
+      rtWithFailingFilter.setNotificationFilter({
+        ...DEFAULT_CLIENT_NOTIFICATION_FILTER,
+        mode: "selected",
+        ownerIds: ["jerry"],
+      });
+      const bobOnOtherHost = await handleIncomingSoundAlertEvent(
+        makeSoundEvent({
+          eventId: "evt_cross_host_bob",
+          hostId: "host-without-reader",
+          ownerId: "bob",
+          ownerName: "Bob",
+        }),
+        { nowMs: 2_000 },
+      );
+      expect(bobOnOtherHost).toMatchObject({ shouldPlay: false, reason: "filtered" });
+
+      const jerryOnOtherHost = await handleIncomingSoundAlertEvent(
+        makeSoundEvent({
+          eventId: "evt_cross_host_jerry",
+          hostId: "host-without-reader",
+          ownerId: "jerry",
+          ownerName: "Jerry",
+        }),
+        { nowMs: 3_000 },
+      );
+      expect(jerryOnOtherHost).toMatchObject({ shouldPlay: true, reason: "play" });
+    } finally {
+      rtWithFailingFilter.dispose();
+    }
+  });
 });

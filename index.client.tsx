@@ -194,6 +194,9 @@ export default function contribute(client: PluginClientContext) {
     const seq = ++notifyFilterSeq;
     try {
       const res = await client.rpc(teamCollabNotificationFilterGetRpc, {});
+      if (res?.supported === false) {
+        return null;
+      }
       if (res?.filter) {
         if (seq !== notifyFilterSeq) {
           return latestNotifyFilter ?? res.filter;

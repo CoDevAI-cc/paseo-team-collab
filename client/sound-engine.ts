@@ -714,12 +714,56 @@ export async function handleIncomingSoundAlertEvent(
   }
 
   const nowMs = options?.nowMs ?? Date.now();
-  const [hostSettings, notificationFilter] = await Promise.all([
+  const [hostSettings, resolvedNotificationFilter] = await Promise.all([
     resolveHostSoundSettings(state, event.hostId, event.hostSettingsRevision, nowMs),
     resolveHostNotificationFilter(state, event.hostId, nowMs),
   ]);
   const devicePrefs = getDeviceSoundPreferences();
   const defaultMemberId = getDefaultMemberId();
+
+  let effectiveNotificationFilter = resolvedNotificationFilter;
+  if (devicePrefs.scopeMode === "follow_notification_filter" && !effectiveNotificationFilter) {
+    const hasFilterReader = findNotificationFilterReaderForHost(state, event.hostId) !== null;
+    // Check if another connected host already has a loaded filter (e.g. before this host's runtime bound or when unsupported/unavailable).
+    for (const entry of state.hostNotificationFilterCache.values()) {
+      if (entry.filter.mode === "selected") {
+        effectiveNotificationFilter = entry.filter;
+        break;
+      }
+      effectiveNotificationFilter ??= entry.filter;
+    }
+    if (!effectiveNotificationFilter && defaultMemberId) {
+      effectiveNotificationFilter = {
+        mode: "selected",
+        ownerIds: [defaultMemberId],
+        includeUnclaimed: false,
+        includeSystemBot: false,
+        events: {
+          agentFinished: true,
+          agentPermission: true,
+          agentError: true,
+          terminal: true,
+          plugin: true,
+        },
+      };
+    } else if (!effectiveNotificationFilter && hasFilterReader) {
+      // Host exposes notification filtering but failed to load or returned unsupported without a fallback: fail closed.
+      effectiveNotificationFilter = {
+        mode: "selected",
+        ownerIds: [],
+        includeUnclaimed: false,
+        includeSystemBot: false,
+        events: {
+          agentFinished: true,
+          agentPermission: true,
+          agentError: true,
+          terminal: true,
+          plugin: true,
+        },
+      };
+    }
+  }
+
   const memberTeams = resolveMemberTeamsForSound(event.hostId, defaultMemberId);
   let workspaceOverride = null;
   if (event.workspaceId) {
@@ -755,7 +799,7 @@ export async function handleIncomingSoundAlertEvent(
     devicePrefs,
     defaultMemberId,
     memberTeams,
-    notificationFilter,
+    notificationFilter: effectiveNotificationFilter,
     workspaceOverride,
     isAppFocused,
     isActiveWorkspace,
