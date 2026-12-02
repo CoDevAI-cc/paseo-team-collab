@@ -71,7 +71,7 @@ interface QueuedSoundItem {
 }
 
 interface SoundEngineGlobalState {
-  version: 2;
+  version: 3;
   nextRuntimeSeq: number;
   runtimes: Map<string, RegisteredHostSoundRuntime>;
   hostSettingsCache: Map<string, CachedHostSettingsEntry>;
@@ -88,6 +88,8 @@ interface SoundEngineGlobalState {
   wavCache: Map<string, string>;
   playbackQueue: QueuedSoundItem[];
   drainingPromise: Promise<void> | null;
+  notificationFilterListeners: Set<() => void>;
+  notificationFilterSnapshot: ReadonlyMap<string, ClientNotificationFilter>;
 }
 
 interface SoundEngineGlobalContainer {
@@ -96,9 +98,9 @@ interface SoundEngineGlobalContainer {
 
 function getEngineState(): SoundEngineGlobalState {
   const root = globalThis as SoundEngineGlobalContainer;
-  if (!root.__teamCollabSoundEngine || root.__teamCollabSoundEngine.version !== 2) {
+  if (!root.__teamCollabSoundEngine || root.__teamCollabSoundEngine.version !== 3) {
     root.__teamCollabSoundEngine = {
-      version: 2,
+      version: 3,
       nextRuntimeSeq: 0,
       runtimes: new Map(),
       hostSettingsCache: new Map(),
@@ -115,6 +117,8 @@ function getEngineState(): SoundEngineGlobalState {
       wavCache: new Map(),
       playbackQueue: [],
       drainingPromise: null,
+      notificationFilterListeners: new Set(),
+      notificationFilterSnapshot: new Map(),
     };
   }
   return root.__teamCollabSoundEngine;
@@ -326,10 +330,7 @@ export function registerHostSoundRuntime(options: {
     },
     setNotificationFilter(filter: ClientNotificationFilter) {
       if (disposed || !runtime.hostId) return;
-      state.hostNotificationFilterCache.set(runtime.hostId, {
-        filter,
-        updatedAtMs: Date.now(),
-      });
+      setHostNotificationFilterCache(runtime.hostId, filter);
     },
     dispose() {
       if (disposed) return;
@@ -363,16 +364,48 @@ export function getHostSoundAlertSettingsCache(
   return getEngineState().hostSettingsCache.get(trimmed)?.settings ?? null;
 }
 
+function publishHostNotificationFilterSnapshot(state: SoundEngineGlobalState): void {
+  const next = new Map<string, ClientNotificationFilter>();
+  for (const [hostId, entry] of state.hostNotificationFilterCache.entries()) {
+    next.set(hostId, entry.filter);
+  }
+  state.notificationFilterSnapshot = next;
+  for (const listener of state.notificationFilterListeners) {
+    try {
+      listener();
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+}
+
+export function subscribeHostNotificationFilters(listener: () => void): () => void {
+  const state = getEngineState();
+  state.notificationFilterListeners.add(listener);
+  return () => {
+    state.notificationFilterListeners.delete(listener);
+  };
+}
+
+export function getHostNotificationFiltersSnapshot(): ReadonlyMap<
+  string,
+  ClientNotificationFilter
+> {
+  return getEngineState().notificationFilterSnapshot;
+}
+
 export function setHostNotificationFilterCache(
   hostId: string | null | undefined,
   filter: ClientNotificationFilter,
 ): void {
   const trimmed = hostId?.trim();
   if (!trimmed) return;
-  getEngineState().hostNotificationFilterCache.set(trimmed, {
+  const state = getEngineState();
+  state.hostNotificationFilterCache.set(trimmed, {
     filter,
     updatedAtMs: Date.now(),
   });
+  publishHostNotificationFilterSnapshot(state);
 }
 
 export function getHostNotificationFilterCache(
@@ -405,7 +438,8 @@ function findNotificationFilterReaderForHost(
       return runtime.readNotificationFilter;
     }
   }
-  return null;
+  const entry = getTeamCollabHostEntry(hostId);
+  return entry?.readNotificationFilter ?? null;
 }
 
 async function resolveHostSoundSettings(
@@ -484,6 +518,7 @@ async function resolveHostNotificationFilter(
           filter: loaded,
           updatedAtMs: Date.now(),
         });
+        publishHostNotificationFilterSnapshot(state);
         return loaded;
       }
       return cached?.filter ?? null;
@@ -496,6 +531,30 @@ async function resolveHostNotificationFilter(
     });
   state.inFlightFilterReads.set(hostId, promise);
   return promise;
+}
+
+export type HostNotificationFilterLoadStatus =
+  | { readonly status: "loaded"; readonly filter: ClientNotificationFilter }
+  | { readonly status: "unsupported" }
+  | { readonly status: "unavailable" };
+
+export async function ensureHostNotificationFilterStatus(
+  hostId: string | null | undefined,
+): Promise<HostNotificationFilterLoadStatus> {
+  const trimmed = hostId?.trim();
+  if (!trimmed) {
+    return { status: "unavailable" };
+  }
+  const state = getEngineState();
+  const filter = await resolveHostNotificationFilter(state, trimmed, Date.now());
+  if (filter) {
+    return { status: "loaded", filter };
+  }
+  const hasReader = findNotificationFilterReaderForHost(state, trimmed) !== null;
+  if (!hasReader && getTeamCollabHostEntry(trimmed)) {
+    return { status: "unsupported" };
+  }
+  return { status: "unavailable" };
 }
 
 function resolveMemberTeamsForSound(

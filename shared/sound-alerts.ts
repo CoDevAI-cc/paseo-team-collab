@@ -1,12 +1,13 @@
 import { z } from "zod";
-import type {
-  ClientNotificationFilter,
-  ClientNotificationFilterEvents,
-  HandoffStatus,
-  HandoffTargetKind,
-  LiveIssueKind,
-  TurnNudgeKind,
-  TurnStopKind,
+import {
+  type ClientNotificationFilter,
+  type ClientNotificationFilterEvents,
+  type HandoffStatus,
+  type HandoffTargetKind,
+  type LiveIssueKind,
+  matchesNotificationMemberScope,
+  type TurnNudgeKind,
+  type TurnStopKind,
 } from "./contracts.js";
 import {
   buildTriagePermissionSummary,
@@ -1099,14 +1100,10 @@ function passesMemberScope(params: {
     }
   }
 
-  const ownerId = event.ownerId?.trim() || null;
-  if (event.ownerKind === "bot" || ownerId === "system-bot") {
-    return scope.includeSystemBot || scope.ownerIds.includes("system-bot");
-  }
-  if (!ownerId || ownerId === "unclaimed" || event.ownerKind === "unclaimed") {
-    return scope.includeUnclaimed;
-  }
-  return scope.ownerIds.includes(ownerId);
+  return matchesNotificationMemberScope(scope, {
+    ownerId: event.ownerId,
+    ownerKind: event.ownerKind,
+  });
 }
 
 function isWithinCooldown(

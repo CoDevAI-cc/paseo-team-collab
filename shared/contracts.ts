@@ -1609,6 +1609,35 @@ export const ClientNotificationFilterSchema = z.object({
 });
 export type ClientNotificationFilter = z.infer<typeof ClientNotificationFilterSchema>;
 export type ClientNotificationFilterInput = z.input<typeof ClientNotificationFilterSchema>;
+export type NotificationMemberScope = Omit<
+  Pick<ClientNotificationFilter, "mode" | "ownerIds" | "includeUnclaimed" | "includeSystemBot">,
+  "ownerIds"
+> & {
+  ownerIds: readonly string[];
+};
+
+/**
+ * Matches a workspace/event owner against a device notification member scope.
+ */
+export function matchesNotificationMemberScope(
+  scope: NotificationMemberScope,
+  owner: {
+    ownerId?: string | null;
+    ownerKind?: "member" | "bot" | "unclaimed" | null;
+  },
+): boolean {
+  if (scope.mode === "all") {
+    return true;
+  }
+  const ownerId = owner.ownerId?.trim() || null;
+  if (owner.ownerKind === "bot" || ownerId === "system-bot") {
+    return scope.includeSystemBot || scope.ownerIds.includes("system-bot");
+  }
+  if (!ownerId || ownerId === "unclaimed" || owner.ownerKind === "unclaimed") {
+    return scope.includeUnclaimed;
+  }
+  return scope.ownerIds.includes(ownerId);
+}
 
 export const DEFAULT_CLIENT_NOTIFICATION_FILTER: ClientNotificationFilter = {
   mode: "all",
