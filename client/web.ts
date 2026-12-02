@@ -2060,6 +2060,7 @@ export interface FloatingDetailLabelStyleSpec {
 export interface FloatingDetailCardUpdateSpec {
   title: string;
   ariaLabel: string;
+  closeAriaLabel?: string;
   rows: readonly FloatingDetailRowSpec[];
   labels: readonly string[];
   labelStyles?: readonly (FloatingDetailLabelStyleSpec | null)[];
@@ -2222,15 +2223,48 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
   });
   root.appendChild(card);
 
+  const headerRowEl = makeDiv({
+    display: "flex",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: "8px",
+    paddingBottom: "4px",
+    borderBottom: `1px solid ${spec.colors.border}`,
+  });
   const titleEl = makeDiv({
+    flex: "1",
+    minWidth: "0",
     fontSize: "13px",
     fontWeight: "500",
     color: spec.colors.foreground,
     overflowWrap: "anywhere",
-    paddingBottom: "4px",
-    borderBottom: `1px solid ${spec.colors.border}`,
   });
-  card.appendChild(titleEl);
+  const closeBtnEl = doc.createElement("button");
+  closeBtnEl.setAttribute("type", "button");
+  closeBtnEl.setAttribute("aria-label", spec.closeAriaLabel ?? "Close");
+  closeBtnEl.textContent = "×";
+  Object.assign(closeBtnEl.style, {
+    flexShrink: "0",
+    width: "20px",
+    height: "20px",
+    padding: "0",
+    border: "none",
+    borderRadius: "4px",
+    backgroundColor: "transparent",
+    color: spec.colors.foregroundMuted,
+    fontSize: "15px",
+    lineHeight: "20px",
+    textAlign: "center",
+    cursor: "pointer",
+    fontFamily: "inherit",
+    outline: "none",
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+  });
+  headerRowEl.appendChild(titleEl);
+  headerRowEl.appendChild(closeBtnEl);
+  card.appendChild(headerRowEl);
 
   const rowsContainer = makeDiv({
     display: "flex",
@@ -2318,10 +2352,14 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
     });
 
     titleEl.textContent = payload.title;
-    Object.assign(titleEl.style, {
-      color: payload.colors.foreground,
+    closeBtnEl.setAttribute("aria-label", payload.closeAriaLabel ?? "Close");
+    Object.assign(headerRowEl.style, {
       borderBottom: `1px solid ${payload.colors.border}`,
     });
+    Object.assign(titleEl.style, {
+      color: payload.colors.foreground,
+    });
+    closeBtnEl.style.color = payload.colors.foregroundMuted;
 
     for (let i = 0; i < payload.rows.length; i += 1) {
       const row = payload.rows[i];
@@ -2490,6 +2528,8 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
     }
     win.removeEventListener("scroll", onGlobalDismiss, true);
     win.removeEventListener("blur", onGlobalDismiss);
+    win.removeEventListener("resize", onGlobalDismiss);
+    win.removeEventListener("pointerdown", onGlobalPointerDown, true);
     win.removeEventListener("keydown", onGlobalKeyDown, true);
     root.remove();
     if (notifyOwner) {
@@ -2501,14 +2541,37 @@ export function showFloatingDetailCard(spec: FloatingDetailCardSpec): FloatingDe
     teardown(true);
   };
 
+  const onGlobalPointerDown = (event: MinimalKeyboardOrMouseEvent) => {
+    const target = event.target;
+    if (target && (target === root || root.contains?.(target))) {
+      return;
+    }
+    teardown(true);
+  };
+
   const onGlobalKeyDown = (event: MinimalKeyboardOrMouseEvent) => {
     if (!event.isComposing && event.key === "Escape") {
       teardown(true);
     }
   };
 
+  closeBtnEl.addEventListener("click", (event) => {
+    (event as MinimalKeyboardOrMouseEvent | undefined)?.stopPropagation?.();
+    teardown(true);
+  });
+  closeBtnEl.addEventListener("pointerenter", () => {
+    closeBtnEl.style.backgroundColor = spec.colors.surface2;
+    closeBtnEl.style.color = spec.colors.foreground;
+  });
+  closeBtnEl.addEventListener("pointerleave", () => {
+    closeBtnEl.style.backgroundColor = "transparent";
+    closeBtnEl.style.color = spec.colors.foregroundMuted;
+  });
+
   win.addEventListener("scroll", onGlobalDismiss, true);
   win.addEventListener("blur", onGlobalDismiss);
+  win.addEventListener("resize", onGlobalDismiss);
+  win.addEventListener("pointerdown", onGlobalPointerDown, true);
   win.addEventListener("keydown", onGlobalKeyDown, true);
   activeFloatingCardDismiss = teardown;
 

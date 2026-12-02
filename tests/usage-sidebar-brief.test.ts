@@ -164,6 +164,7 @@ describe("UsageLedger.querySidebarBriefs & teamCollabSidebarSnapshotRpc", () => 
       outputTokens: 1300,
       totalCostUsd: 0.65,
       todayCostUsd: 0.25,
+      totalDurationMs: 0,
       commitCount: 0,
       lastTurnAt: todayMorning.toISOString(),
     });

@@ -88,6 +88,7 @@ import {
   computeCacheWarmthDisplay,
   computeRunElapsedParts,
   formatCompactNumber,
+  formatDurationMs,
   formatUsd,
   InteractiveLinkChip,
   monoFontFamily,
@@ -1345,9 +1346,23 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     let statusText = t("sidebarRow.detailAgentIdle");
     let statusColor = theme.colors.foregroundMuted;
     if (isMainRunning) {
-      statusText = t("sidebarRow.detailAgentRunning", {
-        count: Math.max(1, runningState.runningCount),
-      });
+      const totalRunning = Math.max(1, runningState.runningCount);
+      const subCount = Math.max(0, item.runningSubagentCount ?? 0);
+      if (subCount > 0 && totalRunning > subCount) {
+        statusText = t(
+          subCount === 1
+            ? "sidebarRow.detailAgentRunningWithSub"
+            : "sidebarRow.detailAgentRunningWithSubPlural",
+          {
+            count: totalRunning,
+            subCount,
+          },
+        );
+      } else if (totalRunning === 1) {
+        statusText = t("sidebarRow.detailAgentRunningOne");
+      } else {
+        statusText = t("sidebarRow.detailAgentRunning", { count: totalRunning });
+      }
       statusColor = theme.colors.accent;
     } else if (item.agentStatus === "needs_input") {
       statusText = t("sidebarRow.detailAgentNeedsInput");
@@ -1356,15 +1371,21 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       statusText = t("sidebarRow.detailAgentError");
       statusColor = theme.colors.statusDanger;
     } else if (isDelegatedRunning) {
-      statusText = t("sidebarRow.detailAgentDelegatedRunning", {
-        count: Math.max(1, runningState.delegatedRunningCount),
-      });
+      const subCount = Math.max(1, runningState.delegatedRunningCount);
+      statusText =
+        subCount === 1
+          ? t("sidebarRow.detailAgentDelegatedRunningOne")
+          : t("sidebarRow.detailAgentDelegatedRunning", { count: subCount });
       statusColor = theme.colors.accent;
     }
 
     const agentSubParts: string[] = [];
-    if (item.agentLabel) agentSubParts.push(item.agentLabel);
-    if (item.modelLabel) agentSubParts.push(item.modelLabel);
+    if ((isMainRunning || isDelegatedRunning) && item.runningAgentSummary) {
+      agentSubParts.push(item.runningAgentSummary);
+    } else {
+      if (item.agentLabel) agentSubParts.push(item.agentLabel);
+      if (item.modelLabel) agentSubParts.push(item.modelLabel);
+    }
     if (item.thinkingLabel) agentSubParts.push(item.thinkingLabel);
     if (item.currentModeId === "plan") {
       agentSubParts.push(t("sidebarRow.planModeBadge"));
@@ -1387,6 +1408,58 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       subvalue: agentSubParts.length > 0 ? agentSubParts.join(" · ") : undefined,
       valueColor: statusColor,
     });
+
+    // 6b. Workspace duration & active execution time
+    const formatWorkspaceDuration = (ms: number): string => {
+      const totalHours = Math.floor(ms / 3_600_000);
+      if (totalHours >= 24) {
+        const days = Math.floor(totalHours / 24);
+        const remHours = totalHours % 24;
+        return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+      }
+      return formatDurationMs(ms);
+    };
+    const workspaceAgeMs = item.createdAtMs > 0 ? Math.max(0, nowMs - item.createdAtMs) : null;
+    const currentRunMs =
+      isActiveRunning && item.runStartedAtMs && item.runStartedAtMs > 0
+        ? Math.max(0, nowMs - item.runStartedAtMs)
+        : null;
+    const agentTotalMs =
+      item.usage?.totalDurationMs && item.usage.totalDurationMs > 0
+        ? item.usage.totalDurationMs
+        : null;
+    const durationPrimaryParts: string[] = [];
+    if (workspaceAgeMs !== null) {
+      durationPrimaryParts.push(
+        t("sidebarRow.detailDurationWorkspaceAge", {
+          duration: formatWorkspaceDuration(workspaceAgeMs),
+        }),
+      );
+    }
+    if (currentRunMs !== null) {
+      durationPrimaryParts.push(
+        t("sidebarRow.detailDurationCurrentRun", {
+          duration: formatWorkspaceDuration(currentRunMs),
+        }),
+      );
+    }
+    const agentTotalStr =
+      agentTotalMs !== null
+        ? t("sidebarRow.detailDurationAgentTotal", {
+            duration: formatWorkspaceDuration(agentTotalMs),
+          })
+        : null;
+    if (durationPrimaryParts.length > 0 || agentTotalStr) {
+      rows.push({
+        label: t("sidebarRow.detailDurationLabel"),
+        value:
+          durationPrimaryParts.length > 0
+            ? durationPrimaryParts.join(" · ")
+            : (agentTotalStr ?? ""),
+        subvalue: durationPrimaryParts.length > 0 ? (agentTotalStr ?? undefined) : undefined,
+        mono: true,
+      });
+    }
 
     // 7. Workspace Note
     if (item.note) {
@@ -1464,10 +1537,12 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     handoffBrief,
     handoffSignal,
     hostIdentityColor,
+    isActiveRunning,
     isDelegatedRunning,
     isMainRunning,
     item,
     mergedStatusColor,
+    nowMs,
     ownerIdentityColor,
     pendingTeamColor,
     runningState.delegatedRunningCount,
@@ -1499,6 +1574,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     () => ({
       title: item.title,
       ariaLabel: `${item.title} — ${t("sidebarRow.detailsAction")}`,
+      closeAriaLabel: t("sidebarRow.detailCloseAction"),
       rows: detailRows,
       labels: item.labels,
       labelStyles: floatingLabelStyles,
@@ -1552,6 +1628,10 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
 
     measurable.measureInWindow((x, y, width, height) => {
       if (cancelled || width <= 0 || height <= 0) {
+        return;
+      }
+      if (!pointerOnRowRef.current && !pointerOnFloatingRef.current) {
+        setHoverCardOpen(false);
         return;
       }
       const handle = showFloatingDetailCard({

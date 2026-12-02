@@ -2705,6 +2705,7 @@ export class UsageLedger {
       output_tokens: number | null;
       total_cost_usd: number | null;
       today_cost_usd: number | null;
+      total_duration_ms: number | null;
       last_turn_at: string | null;
     }
 
@@ -2716,6 +2717,7 @@ export class UsageLedger {
       outputTokens: toNonNegInt(Number(row.output_tokens) || 0),
       totalCostUsd: roundUsd(Number(row.total_cost_usd) || 0),
       todayCostUsd: roundUsd(Number(row.today_cost_usd) || 0),
+      totalDurationMs: toNonNegInt(Number(row.total_duration_ms) || 0),
       commitCount: 0,
       lastTurnAt: row.last_turn_at ?? null,
     });
@@ -2743,6 +2745,7 @@ export class UsageLedger {
             SUM(output_tokens) AS output_tokens,
             ROUND(SUM(cost_usd), 8) AS total_cost_usd,
             ROUND(SUM(CASE WHEN date = ? THEN cost_usd ELSE 0 END), 8) AS today_cost_usd,
+            SUM(duration_ms) AS total_duration_ms,
             MAX(timestamp) AS last_turn_at
           FROM turn_events
           WHERE workspace_id IN (${placeholders})
@@ -2767,6 +2770,7 @@ export class UsageLedger {
         SUM(output_tokens) AS output_tokens,
         ROUND(SUM(cost_usd), 8) AS total_cost_usd,
         ROUND(SUM(CASE WHEN date = ? THEN cost_usd ELSE 0 END), 8) AS today_cost_usd,
+        SUM(duration_ms) AS total_duration_ms,
         MAX(timestamp) AS last_turn_at
       FROM turn_events
       WHERE workspace_id IS NOT NULL

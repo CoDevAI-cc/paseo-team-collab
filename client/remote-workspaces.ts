@@ -189,6 +189,7 @@ export interface AggregatedAgentInfo {
   runningAgentCount: number;
   runningMainCount: number;
   runningSubagentCount: number;
+  runningAgents?: readonly { provider: string | null; model: string | null; isSubagent: boolean }[];
   provider: string | null;
   model: string | null;
   thinkingOptionId: string | null;
@@ -2122,14 +2123,22 @@ export function aggregateWorkspaceAgents(list: readonly ProjectedAgentMeta[]): A
   let mainAgent: ProjectedAgentMeta | null = null;
   let fallbackOwner: WorkspaceOwnerMetadata | null = null;
   let backgroundWorkCount = 0;
+  const runningAgents: { provider: string | null; model: string | null; isSubagent: boolean }[] =
+    [];
 
   for (const ag of list) {
     if (ag.status === "running" || ag.status === "initializing") {
-      if (ag.parentAgentId) {
+      const isSubagent = Boolean(ag.parentAgentId);
+      if (isSubagent) {
         runningSubagentCount += 1;
       } else {
         runningMainCount += 1;
       }
+      runningAgents.push({
+        provider: ag.provider ?? null,
+        model: ag.model ?? null,
+        isSubagent,
+      });
     }
     if (ag.attentionReason === "permission") {
       hasPermissionWait = true;
@@ -2167,6 +2176,7 @@ export function aggregateWorkspaceAgents(list: readonly ProjectedAgentMeta[]): A
     runningAgentCount: runningCount,
     runningMainCount,
     runningSubagentCount,
+    runningAgents,
     provider: mainAgent?.provider ?? null,
     model: mainAgent?.model ?? null,
     thinkingOptionId: mainAgent?.thinkingOptionId ?? null,
@@ -2301,6 +2311,24 @@ export function buildSidebarWorkspaceItem(
     agentInfo?.thinkingOptionId ?? null,
   );
 
+  let runningAgentSummary: string | null = null;
+  const activeAgents = agentInfo?.runningAgents ?? [];
+  if (activeAgents.length > 0) {
+    const labelCounts = new Map<string, number>();
+    for (const active of activeAgents) {
+      const resolved = resolveAgentReadableLabels(hostId, active.provider, active.model, null);
+      const label = [resolved.agentLabel, resolved.modelLabel].filter(Boolean).join(" · ");
+      if (label) {
+        labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
+      }
+    }
+    if (labelCounts.size > 0) {
+      runningAgentSummary = Array.from(labelCounts.entries())
+        .map(([label, count]) => (count > 1 ? `${label} ×${count}` : label))
+        .join(", ");
+    }
+  }
+
   const createdAtMs = maxTimestampMs([liveRemote?.createdAt, projected?.createdAt]);
   // Only substantive conversation/turn signals advance "recent" ordering so clicking/focusing
   // a workspace (activityAt), status transitions (statusEnteredAt), or metadata writebacks
@@ -2426,6 +2454,9 @@ export function buildSidebarWorkspaceItem(
     triage,
     agentStatus,
     runningAgentCount,
+    runningMainCount: agentInfo?.runningMainCount,
+    runningSubagentCount: agentInfo?.runningSubagentCount,
+    runningAgentSummary,
     agentLabel,
     modelLabel,
     thinkingLabel,

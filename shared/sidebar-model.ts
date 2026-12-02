@@ -101,6 +101,9 @@ export interface SidebarWorkspaceItem {
   triage?: SidebarWorkspaceTriageSummary | null;
   agentStatus: SidebarAgentStatus;
   runningAgentCount: number;
+  runningMainCount?: number;
+  runningSubagentCount?: number;
+  runningAgentSummary?: string | null;
   agentLabel?: string | null;
   modelLabel?: string | null;
   thinkingLabel?: string | null;
