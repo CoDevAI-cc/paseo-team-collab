@@ -55,6 +55,7 @@ import type {
   TeamCollabWorkspaceAssignOutput,
   WorkspaceHandoffBrief,
 } from "../shared/contracts.js";
+import { deepJsonEqual } from "../shared/sidebar-model.js";
 import { readLocalHostIds } from "./web.js";
 
 export type HostCrossHostCapabilityStatus = "unknown" | "supported" | "unsupported";
@@ -262,6 +263,7 @@ interface InternalHostRecord {
   instanceId: string;
   order: number;
   entry: TeamCollabHostEntry;
+  frozenEntry?: TeamCollabHostEntry;
 }
 
 interface InternalPlacementParticipant {
@@ -391,97 +393,96 @@ function clearHostCrossHostCapability(state: GlobalRegistryV1State, hostId: stri
   }
 }
 
+function snapshotsEqual(
+  a: TeamCollabSidebarSnapshotOutput | null,
+  b: TeamCollabSidebarSnapshotOutput | null,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b) {
+    return false;
+  }
+  return deepJsonEqual(a, b);
+}
+
+function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
+  return Object.freeze({
+    hostId: entry.hostId,
+    assignWorkspace: entry.assignWorkspace,
+    fetchSnapshot: entry.fetchSnapshot,
+    ...(entry.saveSavedViews ? { saveSavedViews: entry.saveSavedViews } : {}),
+    ...(entry.fetchTriageSnapshot ? { fetchTriageSnapshot: entry.fetchTriageSnapshot } : {}),
+    ...(entry.markTriageRead ? { markTriageRead: entry.markTriageRead } : {}),
+    ...(entry.fetchUsageLedger ? { fetchUsageLedger: entry.fetchUsageLedger } : {}),
+    ...(entry.exportUsageLedger ? { exportUsageLedger: entry.exportUsageLedger } : {}),
+    ...(entry.recordPermissionAudit ? { recordPermissionAudit: entry.recordPermissionAudit } : {}),
+    ...(entry.fetchAuditEvents ? { fetchAuditEvents: entry.fetchAuditEvents } : {}),
+    ...(entry.exportAuditEvents ? { exportAuditEvents: entry.exportAuditEvents } : {}),
+    ...(entry.setNotificationFilter ? { setNotificationFilter: entry.setNotificationFilter } : {}),
+    ...(entry.createHandoff ? { createHandoff: entry.createHandoff } : {}),
+    ...(entry.claimHandoff ? { claimHandoff: entry.claimHandoff } : {}),
+    ...(entry.fetchHandoffDetail ? { fetchHandoffDetail: entry.fetchHandoffDetail } : {}),
+    ...(entry.addHandoffAnnotation ? { addHandoffAnnotation: entry.addHandoffAnnotation } : {}),
+    ...(entry.resolveHandoffAnnotation
+      ? { resolveHandoffAnnotation: entry.resolveHandoffAnnotation }
+      : {}),
+    ...(entry.probeCrossHost ? { probeCrossHost: entry.probeCrossHost } : {}),
+    ...(entry.preflightCrossHost ? { preflightCrossHost: entry.preflightCrossHost } : {}),
+    ...(entry.startCrossHostExport ? { startCrossHostExport: entry.startCrossHostExport } : {}),
+    ...(entry.pullCrossHostArchiveChunk
+      ? { pullCrossHostArchiveChunk: entry.pullCrossHostArchiveChunk }
+      : {}),
+    ...(entry.pullCrossHostArchiveChunkBin
+      ? { pullCrossHostArchiveChunkBin: entry.pullCrossHostArchiveChunkBin }
+      : {}),
+    ...(entry.stageCrossHostArchiveChunk
+      ? { stageCrossHostArchiveChunk: entry.stageCrossHostArchiveChunk }
+      : {}),
+    ...(entry.stageCrossHostArchiveChunkBin
+      ? { stageCrossHostArchiveChunkBin: entry.stageCrossHostArchiveChunkBin }
+      : {}),
+    ...(entry.startCrossHostImport ? { startCrossHostImport: entry.startCrossHostImport } : {}),
+    ...(entry.getCrossHostJobStatus ? { getCrossHostJobStatus: entry.getCrossHostJobStatus } : {}),
+    ...(entry.getCrossHostStatus ? { getCrossHostStatus: entry.getCrossHostStatus } : {}),
+    ...(entry.commitCrossHostSource ? { commitCrossHostSource: entry.commitCrossHostSource } : {}),
+    ...(entry.unlockCrossHostWorkspace
+      ? { unlockCrossHostWorkspace: entry.unlockCrossHostWorkspace }
+      : {}),
+    ...(entry.startCrossHostTransfer
+      ? { startCrossHostTransfer: entry.startCrossHostTransfer }
+      : {}),
+    ...(entry.openHandoffPanel ? { openHandoffPanel: entry.openHandoffPanel } : {}),
+    ...(entry.readSoundSettings ? { readSoundSettings: entry.readSoundSettings } : {}),
+    ...(entry.syncSoundAlerts ? { syncSoundAlerts: entry.syncSoundAlerts } : {}),
+    openUsageScreen: entry.openUsageScreen,
+    openSettingsScreen: entry.openSettingsScreen,
+    latestSnapshot: entry.latestSnapshot,
+  });
+}
+
 function rebuildAndEmitHostSnapshot(state: GlobalRegistryV1State): void {
   const nextList: TeamCollabHostEntry[] = [];
   for (const record of state.instances.values()) {
-    nextList.push(
-      Object.freeze({
-        hostId: record.entry.hostId,
-        assignWorkspace: record.entry.assignWorkspace,
-        fetchSnapshot: record.entry.fetchSnapshot,
-        ...(record.entry.saveSavedViews ? { saveSavedViews: record.entry.saveSavedViews } : {}),
-        ...(record.entry.fetchTriageSnapshot
-          ? { fetchTriageSnapshot: record.entry.fetchTriageSnapshot }
-          : {}),
-        ...(record.entry.markTriageRead ? { markTriageRead: record.entry.markTriageRead } : {}),
-        ...(record.entry.fetchUsageLedger
-          ? { fetchUsageLedger: record.entry.fetchUsageLedger }
-          : {}),
-        ...(record.entry.exportUsageLedger
-          ? { exportUsageLedger: record.entry.exportUsageLedger }
-          : {}),
-        ...(record.entry.recordPermissionAudit
-          ? { recordPermissionAudit: record.entry.recordPermissionAudit }
-          : {}),
-        ...(record.entry.fetchAuditEvents
-          ? { fetchAuditEvents: record.entry.fetchAuditEvents }
-          : {}),
-        ...(record.entry.exportAuditEvents
-          ? { exportAuditEvents: record.entry.exportAuditEvents }
-          : {}),
-        ...(record.entry.setNotificationFilter
-          ? { setNotificationFilter: record.entry.setNotificationFilter }
-          : {}),
-        ...(record.entry.createHandoff ? { createHandoff: record.entry.createHandoff } : {}),
-        ...(record.entry.claimHandoff ? { claimHandoff: record.entry.claimHandoff } : {}),
-        ...(record.entry.fetchHandoffDetail
-          ? { fetchHandoffDetail: record.entry.fetchHandoffDetail }
-          : {}),
-        ...(record.entry.addHandoffAnnotation
-          ? { addHandoffAnnotation: record.entry.addHandoffAnnotation }
-          : {}),
-        ...(record.entry.resolveHandoffAnnotation
-          ? { resolveHandoffAnnotation: record.entry.resolveHandoffAnnotation }
-          : {}),
-        ...(record.entry.probeCrossHost ? { probeCrossHost: record.entry.probeCrossHost } : {}),
-        ...(record.entry.preflightCrossHost
-          ? { preflightCrossHost: record.entry.preflightCrossHost }
-          : {}),
-        ...(record.entry.startCrossHostExport
-          ? { startCrossHostExport: record.entry.startCrossHostExport }
-          : {}),
-        ...(record.entry.pullCrossHostArchiveChunk
-          ? { pullCrossHostArchiveChunk: record.entry.pullCrossHostArchiveChunk }
-          : {}),
-        ...(record.entry.pullCrossHostArchiveChunkBin
-          ? { pullCrossHostArchiveChunkBin: record.entry.pullCrossHostArchiveChunkBin }
-          : {}),
-        ...(record.entry.stageCrossHostArchiveChunk
-          ? { stageCrossHostArchiveChunk: record.entry.stageCrossHostArchiveChunk }
-          : {}),
-        ...(record.entry.stageCrossHostArchiveChunkBin
-          ? { stageCrossHostArchiveChunkBin: record.entry.stageCrossHostArchiveChunkBin }
-          : {}),
-        ...(record.entry.startCrossHostImport
-          ? { startCrossHostImport: record.entry.startCrossHostImport }
-          : {}),
-        ...(record.entry.getCrossHostJobStatus
-          ? { getCrossHostJobStatus: record.entry.getCrossHostJobStatus }
-          : {}),
-        ...(record.entry.getCrossHostStatus
-          ? { getCrossHostStatus: record.entry.getCrossHostStatus }
-          : {}),
-        ...(record.entry.commitCrossHostSource
-          ? { commitCrossHostSource: record.entry.commitCrossHostSource }
-          : {}),
-        ...(record.entry.unlockCrossHostWorkspace
-          ? { unlockCrossHostWorkspace: record.entry.unlockCrossHostWorkspace }
-          : {}),
-        ...(record.entry.startCrossHostTransfer
-          ? { startCrossHostTransfer: record.entry.startCrossHostTransfer }
-          : {}),
-        ...(record.entry.openHandoffPanel
-          ? { openHandoffPanel: record.entry.openHandoffPanel }
-          : {}),
-        ...(record.entry.readSoundSettings
-          ? { readSoundSettings: record.entry.readSoundSettings }
-          : {}),
-        ...(record.entry.syncSoundAlerts ? { syncSoundAlerts: record.entry.syncSoundAlerts } : {}),
-        openUsageScreen: record.entry.openUsageScreen,
-        openSettingsScreen: record.entry.openSettingsScreen,
-        latestSnapshot: record.entry.latestSnapshot,
-      }),
-    );
+    const prevFrozen = record.frozenEntry;
+    if (
+      prevFrozen &&
+      prevFrozen.hostId === record.entry.hostId &&
+      prevFrozen.latestSnapshot === record.entry.latestSnapshot
+    ) {
+      nextList.push(prevFrozen);
+    } else {
+      const frozen = freezeHostEntry(record.entry);
+      record.frozenEntry = frozen;
+      nextList.push(frozen);
+    }
+  }
+  const prevSnapshot = state.snapshot;
+  if (
+    prevSnapshot.length === nextList.length &&
+    prevSnapshot.every((item, idx) => item === nextList[idx])
+  ) {
+    return;
   }
   state.snapshot = Object.freeze(nextList);
   for (const listener of state.listeners) {
@@ -547,27 +548,71 @@ export function registerTeamCollabHost(
   const order = ++state.nextSeq;
   const instanceId = `host_inst_${order}`;
   let disposed = false;
+  let inFlightFullSnapshot: Promise<TeamCollabSidebarSnapshotOutput> | null = null;
+  const inFlightPartialSnapshots = new Map<string, Promise<TeamCollabSidebarSnapshotOutput>>();
+
+  const runFetchSnapshot = async (
+    workspaceIds?: string[],
+  ): Promise<TeamCollabSidebarSnapshotOutput> => {
+    const snap = await input.fetchSnapshot(workspaceIds);
+    if (!disposed) {
+      let changed = false;
+      if (entry.hostId === null && snap.hostId) {
+        entry.hostId = snap.hostId;
+        clearHostCrossHostCapability(state, snap.hostId);
+        changed = true;
+      }
+      const nextSnapshot = mergePartialSnapshot(entry.latestSnapshot, snap, workspaceIds);
+      if (!snapshotsEqual(entry.latestSnapshot, nextSnapshot)) {
+        entry.latestSnapshot = nextSnapshot;
+        changed = true;
+      }
+      if (changed) {
+        rebuildAndEmitHostSnapshot(state);
+      }
+    }
+    return snap;
+  };
 
   const entry: TeamCollabHostEntry = {
     hostId: input.hostId,
     latestSnapshot: input.latestSnapshot ?? null,
     assignWorkspace: (workspaceId, memberId) => input.assignWorkspace(workspaceId, memberId),
-    fetchSnapshot: async (workspaceIds) => {
-      const snap = await input.fetchSnapshot(workspaceIds);
-      if (!disposed) {
-        if (entry.hostId === null && snap.hostId) {
-          entry.hostId = snap.hostId;
+    fetchSnapshot: (workspaceIds) => {
+      if (workspaceIds === undefined) {
+        if (inFlightFullSnapshot) {
+          return inFlightFullSnapshot;
         }
-        entry.latestSnapshot = mergePartialSnapshot(entry.latestSnapshot, snap, workspaceIds);
-        rebuildAndEmitHostSnapshot(state);
+        const promise = runFetchSnapshot(undefined).finally(() => {
+          if (inFlightFullSnapshot === promise) {
+            inFlightFullSnapshot = null;
+          }
+        });
+        inFlightFullSnapshot = promise;
+        return promise;
       }
-      return snap;
+      const key = [...workspaceIds].sort().join("\u0000");
+      const existing = inFlightPartialSnapshots.get(key);
+      if (existing) {
+        return existing;
+      }
+      const promise = runFetchSnapshot(workspaceIds).finally(() => {
+        if (inFlightPartialSnapshots.get(key) === promise) {
+          inFlightPartialSnapshots.delete(key);
+        }
+      });
+      inFlightPartialSnapshots.set(key, promise);
+      return promise;
     },
     ...(input.saveSavedViews
       ? {
           saveSavedViews: async (views) => {
             const res = await input.saveSavedViews!(views);
-            if (!disposed && entry.latestSnapshot) {
+            if (
+              !disposed &&
+              entry.latestSnapshot &&
+              !deepJsonEqual(entry.latestSnapshot.savedViews, res.savedViews)
+            ) {
               entry.latestSnapshot = {
                 ...entry.latestSnapshot,
                 savedViews: res.savedViews,
@@ -710,18 +755,27 @@ export function registerTeamCollabHost(
       if (disposed) {
         return;
       }
+      let changed = false;
       if (entry.hostId === null && snapshot?.hostId) {
         entry.hostId = snapshot.hostId;
         clearHostCrossHostCapability(state, snapshot.hostId);
+        changed = true;
       }
-      entry.latestSnapshot = snapshot;
-      rebuildAndEmitHostSnapshot(state);
+      if (!snapshotsEqual(entry.latestSnapshot, snapshot)) {
+        entry.latestSnapshot = snapshot;
+        changed = true;
+      }
+      if (changed) {
+        rebuildAndEmitHostSnapshot(state);
+      }
     },
     dispose() {
       if (disposed) {
         return;
       }
       disposed = true;
+      inFlightFullSnapshot = null;
+      inFlightPartialSnapshots.clear();
       const prevHostId = entry.hostId;
       if (state.instances.delete(instanceId)) {
         clearHostCrossHostCapability(state, prevHostId);

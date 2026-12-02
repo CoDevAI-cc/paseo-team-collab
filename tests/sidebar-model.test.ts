@@ -17,6 +17,7 @@ import {
   computeMemberTriageCounts,
   computeQuickFilterCounts,
   computeSecondaryAlertCount,
+  computeSidebarFilterSummary,
   computeToggleAllSectionsStoredIds,
   groupSidebarItems,
   isWorkspaceRunning,
@@ -1521,5 +1522,84 @@ describe("sidebar contracts & pure domain model", () => {
       "status:running",
       "status:error",
     ]);
+  });
+
+  it("computeSidebarFilterSummary computes counts, triage, secondary alerts, and filtered items in one pass", () => {
+    const aliceMine = makeItem({
+      workspaceId: "ws_mine",
+      title: "Auth migration",
+      owner: makeMemberOwner("alice", "Alice"),
+      triage: {
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        unreadCount: 2,
+        delegatedRunningCount: 0,
+        totalActionableCount: 1,
+        topUrgencyBadge: { kind: "unread", tone: "accent", count: 2 },
+        cacheWarmth: null,
+        handoff: null,
+        budgetStatus: null,
+      },
+    });
+    const teamPending = makeItem({
+      workspaceId: "ws_team",
+      title: "Auth button",
+      owner: null,
+      pendingTeam: {
+        teamId: "qa",
+        handoffId: "hf_qa",
+        status: "handed_off",
+        fromOwnerId: "bob",
+        fromOwnerName: "Bob",
+        fromTeamId: "fe",
+        assignedAt: "2026-11-28T10:00:00.000Z",
+      },
+      triage: {
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        unreadCount: 1,
+        delegatedRunningCount: 0,
+        totalActionableCount: 1,
+        topUrgencyBadge: { kind: "unread", tone: "accent", count: 1 },
+        cacheWarmth: null,
+        handoff: null,
+        budgetStatus: null,
+      },
+    });
+    const unclaimedClean = makeItem({
+      workspaceId: "ws_unclaimed",
+      title: "Billing cleanup",
+      owner: null,
+    });
+    const botItem = makeItem({
+      workspaceId: "ws_bot",
+      title: "Auth nightly bot",
+      owner: createSystemBotOwnerMetadata("CI Bot"),
+    });
+
+    const allItems = [aliceMine, teamPending, unclaimedClean, botItem];
+    const summary = computeSidebarFilterSummary({
+      items: allItems,
+      searchQuery: "auth",
+      quickFilter: "mine",
+      actingMemberId: "alice",
+      actingMemberTeams: ["qa"],
+      matchesExtraFilter: (item) => item.workspaceId !== "ws_bot",
+    });
+
+    expect(summary.filterCounts).toEqual(
+      computeQuickFilterCounts(allItems, "auth", "alice", ["qa"]),
+    );
+    expect(summary.memberTriageCounts).toEqual(
+      computeMemberTriageCounts(allItems, "auth", "alice", ["qa"]),
+    );
+    expect(summary.secondaryAlertCount).toBe(
+      computeSecondaryAlertCount(allItems, "auth", "alice", ["qa"]),
+    );
+    expect(summary.filteredItems.map((it) => it.workspaceId)).toEqual(["ws_mine", "ws_team"]);
   });
 });

@@ -47,7 +47,13 @@ import {
   refreshHostSnapshot,
   registerTeamCollabHost,
   resetTeamCollabHostRegistry,
+  subscribeTeamCollabHosts,
 } from "../client/host-registry.js";
+import {
+  resetRemoteWorkspacesForTests,
+  usePeriodicHostSnapshotRefresh,
+} from "../client/remote-workspaces.js";
+import { notifyRosterUpdated } from "../client/workspace-store.js";
 import { createWorkspaceHistory } from "../client/sidebar-history.js";
 import {
   bindSidebarDeviceSettingsBridge,
@@ -71,7 +77,9 @@ import {
   togglePinnedWorkspace,
   updateSidebarPreferences,
   useDefaultMemberId,
+  useSidebarPreferenceSelector,
   useSidebarPreferences,
+  useSoundPreferences,
 } from "../client/web.js";
 
 function makeSnapshot(hostId: string): TeamCollabSidebarSnapshotOutput {
@@ -2816,5 +2824,258 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
     regFull.dispose();
     regLegacy.dispose();
     regOffline.dispose();
+  });
+
+  it("coalesces concurrent fetchSnapshot calls per host and suppresses emits when snapshot content is unchanged", async () => {
+    let fetchCount = 0;
+    let resolveFetch: ((snap: TeamCollabSidebarSnapshotOutput) => void) | null = null;
+    const reg = registerTeamCollabHost({
+      hostId: "srv_dedup",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: () => {
+        fetchCount += 1;
+        return new Promise<TeamCollabSidebarSnapshotOutput>((resolve) => {
+          resolveFetch = resolve;
+        });
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const listener = vi.fn();
+    const unsub = subscribeTeamCollabHosts(listener);
+
+    // Concurrent calls share one in-flight RPC
+    const p1 = refreshHostSnapshot("srv_dedup");
+    const p2 = refreshHostSnapshot("srv_dedup");
+    expect(fetchCount).toBe(1);
+
+    resolveFetch!(makeSnapshot("srv_dedup"));
+    await Promise.all([p1, p2]);
+    const snapAfterFirst = getTeamCollabHosts();
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // Second fetch with identical content does NOT emit or change array reference
+    const p3 = refreshHostSnapshot("srv_dedup");
+    expect(fetchCount).toBe(2);
+    resolveFetch!(makeSnapshot("srv_dedup"));
+    await p3;
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(getTeamCollabHosts()).toBe(snapAfterFirst);
+
+    // Third fetch with different content DOES emit
+    const p4 = refreshHostSnapshot("srv_dedup");
+    resolveFetch!({
+      ...makeSnapshot("srv_dedup"),
+      memberToday: [{ ownerId: "alice", turnsToday: 3, costTodayUsd: 0.75 }],
+    });
+    await p4;
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(getTeamCollabHosts()).not.toBe(snapAfterFirst);
+
+    unsub();
+    reg.dispose();
+  });
+
+  it("does not re-enter fetch loop when notifyRosterUpdated fires with usePeriodicHostSnapshotRefresh", async () => {
+    vi.useFakeTimers();
+    resetRemoteWorkspacesForTests();
+    let fetchCountA = 0;
+    let fetchCountB = 0;
+
+    const regA = registerTeamCollabHost({
+      hostId: "srv_r1",
+      latestSnapshot: makeSnapshot("srv_r1"),
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        fetchCountA += 1;
+        return {
+          ...makeSnapshot("srv_r1"),
+          memberToday: [{ ownerId: "alice", turnsToday: fetchCountA, costTodayUsd: 0.1 }],
+        };
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    const regB = registerTeamCollabHost({
+      hostId: "srv_r2",
+      latestSnapshot: makeSnapshot("srv_r2"),
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        fetchCountB += 1;
+        return {
+          ...makeSnapshot("srv_r2"),
+          memberToday: [{ ownerId: "alice", turnsToday: fetchCountB, costTodayUsd: 0.2 }],
+        };
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    function ProbeHarness() {
+      usePeriodicHostSnapshotRefresh(30_000);
+      return null;
+    }
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(ProbeHarness));
+      });
+      expect(fetchCountA).toBe(0);
+      expect(fetchCountB).toBe(0);
+
+      await act(async () => {
+        notifyRosterUpdated();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+
+      expect(fetchCountA).toBe(1);
+      expect(fetchCountB).toBe(1);
+    } finally {
+      await act(async () => {
+        renderer?.unmount();
+      });
+      regA.dispose();
+      regB.dispose();
+      resetRemoteWorkspacesForTests();
+      vi.useRealTimers();
+    }
+  });
+
+  it("shares a single periodic snapshot polling timer across multiple mounted consumers", async () => {
+    vi.useFakeTimers();
+    resetRemoteWorkspacesForTests();
+    let fetchCount = 0;
+
+    const reg = registerTeamCollabHost({
+      hostId: "srv_shared_poll",
+      latestSnapshot: makeSnapshot("srv_shared_poll"),
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        fetchCount += 1;
+        return makeSnapshot("srv_shared_poll");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+    });
+
+    function Consumer() {
+      usePeriodicHostSnapshotRefresh(30_000);
+      return null;
+    }
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(
+            React.Fragment,
+            null,
+            React.createElement(Consumer),
+            React.createElement(Consumer),
+            React.createElement(Consumer),
+          ),
+        );
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(fetchCount).toBe(1);
+    } finally {
+      await act(async () => {
+        renderer?.unmount();
+      });
+      reg.dispose();
+      resetRemoteWorkspacesForTests();
+      vi.useRealTimers();
+    }
+  });
+
+  it("useSidebarPreferenceSelector ignores unrelated preference updates", async () => {
+    resetSidebarPreferencesForTests();
+    let groupByRenderCount = 0;
+    let soundRenderCount = 0;
+    let lastGroupBy = "";
+
+    function GroupByOnlyConsumer() {
+      groupByRenderCount += 1;
+      lastGroupBy = useSidebarPreferenceSelector((p) => p.groupBy);
+      return null;
+    }
+
+    function SoundOnlyConsumer() {
+      soundRenderCount += 1;
+      useSoundPreferences();
+      return null;
+    }
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(
+            React.Fragment,
+            null,
+            React.createElement(GroupByOnlyConsumer),
+            React.createElement(SoundOnlyConsumer),
+          ),
+        );
+      });
+      const initialGroupByRenders = groupByRenderCount;
+      const initialSoundRenders = soundRenderCount;
+      expect(lastGroupBy).toBe("owner");
+
+      // Changing soundPrefs must NOT re-render a consumer subscribed only to groupBy
+      await act(async () => {
+        updateSidebarPreferences({
+          soundPrefs: {
+            ...getSidebarPreferences().soundPrefs,
+            muted: true,
+          },
+        });
+      });
+      expect(groupByRenderCount).toBe(initialGroupByRenders);
+      expect(soundRenderCount).toBeGreaterThan(initialSoundRenders);
+      const afterSoundUpdateRenders = soundRenderCount;
+
+      // Changing groupBy SHOULD re-render GroupByOnlyConsumer but MUST NOT re-render SoundOnlyConsumer
+      await act(async () => {
+        updateSidebarPreferences({ groupBy: "project" });
+      });
+      expect(groupByRenderCount).toBeGreaterThan(initialGroupByRenders);
+      expect(lastGroupBy).toBe("project");
+      expect(soundRenderCount).toBe(afterSoundUpdateRenders);
+    } finally {
+      await act(async () => {
+        renderer?.unmount();
+      });
+      resetSidebarPreferencesForTests();
+    }
   });
 });

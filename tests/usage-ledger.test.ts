@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import contribute from "../index.server.js";
 import {
@@ -2542,6 +2542,159 @@ describe("UsageLedger (node:sqlite) & full plugin integration", () => {
       outputTokens: 150,
       costUsd: 0.04,
     });
+
+    ledger.close();
+  });
+
+  it("caches prepared statements, uses WAL synchronous=NORMAL, and prunes auxiliary tables safely", () => {
+    const ledger = new UsageLedger({ dataDir, getRetentionDays: () => 30 });
+    const internalDb = (ledger as unknown as { db: DatabaseSync }).db;
+    const syncRow = internalDb.prepare("PRAGMA synchronous").get() as { synchronous?: number };
+    expect(syncRow.synchronous).toBe(1); // NORMAL in SQLite WAL
+
+    const originalPrepare = internalDb.prepare.bind(internalDb);
+    let prepareCalls = 0;
+    internalDb.prepare = ((sql: string) => {
+      prepareCalls += 1;
+      return originalPrepare(sql);
+    }) as typeof internalDb.prepare;
+
+    const aliceOwner = {
+      id: "alice",
+      name: "Alice",
+      email: "alice@team.local",
+      kind: "member" as const,
+      assignedAt: "2026-01-01T00:00:00.000Z",
+    };
+
+    for (let i = 1; i <= 5; i += 1) {
+      ledger.recordTurnEnd({
+        agentId: "ag_stmt",
+        turnId: `t_stmt_${i}`,
+        finishedAt: "2026-11-30T10:00:00.000Z",
+        owner: aliceOwner,
+        workspaceId: "wks_stmt",
+        provider: "claude",
+        model: "claude-sonnet-4-5",
+        outcome: "completed",
+        referenceNowMs: Date.parse("2026-11-30T12:00:00.000Z"),
+      });
+    }
+    const preparesAfterFiveTurns = prepareCalls;
+    for (let i = 6; i <= 10; i += 1) {
+      ledger.recordTurnEnd({
+        agentId: "ag_stmt",
+        turnId: `t_stmt_${i}`,
+        finishedAt: "2026-11-30T10:01:00.000Z",
+        owner: aliceOwner,
+        workspaceId: "wks_stmt",
+        provider: "claude",
+        model: "claude-sonnet-4-5",
+        outcome: "completed",
+        referenceNowMs: Date.parse("2026-11-30T12:00:00.000Z"),
+      });
+    }
+    // Second batch on same day should compile zero new statements
+    expect(prepareCalls).toBe(preparesAfterFiveTurns);
+
+    // Seed old auxiliary rows before retention cutoff (30 days before 2026-11-30)
+    internalDb
+      .prepare(
+        `INSERT INTO budget_alert_events (date, scope_kind, scope_id, level, triggered_at, spent_usd, limit_usd) VALUES (?, 'member', 'alice', 'warn', ?, 5, 10)`,
+      )
+      .run("2026-09-01", "2026-09-01T10:00:00.000Z");
+    internalDb
+      .prepare(
+        `INSERT INTO cross_host_transfers (transfer_id, status, updated_at) VALUES ('tr_old', 'completed', ?)`,
+      )
+      .run("2026-09-01T10:00:00.000Z");
+    internalDb
+      .prepare(
+        `INSERT INTO handoff_events (handoff_id, workspace_id, seq, action_kind, status, to_target_kind, created_at) VALUES ('ho_1', 'wks_stmt', 1, 'handoff', 'claimed', 'member', ?)`,
+      )
+      .run("2026-09-01T10:00:00.000Z");
+    internalDb
+      .prepare(
+        `INSERT INTO handoff_events (handoff_id, workspace_id, seq, action_kind, status, to_target_kind, created_at) VALUES ('ho_2', 'wks_stmt', 2, 'handoff', 'pending', 'member', ?)`,
+      )
+      .run("2026-09-02T10:00:00.000Z");
+    internalDb
+      .prepare(
+        `INSERT INTO handoff_annotations (annotation_id, workspace_id, anchor_type, anchor_key, kind, status, author_id, author_name, body, created_at, resolved_at) VALUES ('ann_open', 'wks_stmt', 'workspace', 'general', 'note', 'open', 'alice', 'Alice', 'Keep open', '2026-09-01T10:00:00.000Z', NULL)`,
+      )
+      .run();
+    internalDb
+      .prepare(
+        `INSERT INTO handoff_annotations (annotation_id, workspace_id, anchor_type, anchor_key, kind, status, author_id, author_name, body, created_at, resolved_at) VALUES ('ann_resolved', 'wks_stmt', 'workspace', 'general', 'note', 'resolved', 'alice', 'Alice', 'Old resolved', '2026-09-01T10:00:00.000Z', '2026-09-02T10:00:00.000Z')`,
+      )
+      .run();
+
+    // Advance reference day to trigger retention prune
+    ledger.recordTurnEnd({
+      agentId: "ag_stmt",
+      turnId: "t_stmt_next_day",
+      finishedAt: "2026-12-01T10:00:00.000Z",
+      owner: aliceOwner,
+      workspaceId: "wks_stmt",
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      outcome: "completed",
+      referenceNowMs: Date.parse("2026-12-01T12:00:00.000Z"),
+    });
+
+    const alertCnt = (
+      internalDb.prepare(`SELECT COUNT(*) AS c FROM budget_alert_events`).get() as { c: number }
+    ).c;
+    const transferCnt = (
+      internalDb.prepare(`SELECT COUNT(*) AS c FROM cross_host_transfers`).get() as { c: number }
+    ).c;
+    const handoffIds = (
+      internalDb.prepare(`SELECT handoff_id FROM handoff_events ORDER BY seq ASC`).all() as Array<{
+        handoff_id: string;
+      }>
+    ).map((r) => r.handoff_id);
+    const annIds = (
+      internalDb.prepare(`SELECT annotation_id FROM handoff_annotations`).all() as Array<{
+        annotation_id: string;
+      }>
+    ).map((r) => r.annotation_id);
+
+    expect(alertCnt).toBe(0);
+    expect(transferCnt).toBe(0);
+    expect(handoffIds).toEqual(["ho_2"]); // latest event preserved even if old
+    expect(annIds).toEqual(["ann_open"]); // open annotation preserved, old resolved pruned
+
+    ledger.close();
+  });
+
+  it("caches resolved git common-dir across repeated queryUsage calls without re-running rev-parse", async () => {
+    const repoDir = path.join(tempRoot, "repo-commit-cache");
+    fs.mkdirSync(repoDir, { recursive: true });
+    git(repoDir, ["init", "-b", "main"]);
+    git(repoDir, ["config", "user.name", "Alice"]);
+    git(repoDir, ["config", "user.email", "alice@team.local"]);
+    fs.writeFileSync(path.join(repoDir, "a.txt"), "hello\n", "utf8");
+    git(repoDir, ["add", "a.txt"]);
+    git(repoDir, ["commit", "-m", "init"]);
+
+    const ledger = new UsageLedger({ dataDir });
+    ledger.registerRepoDirectory(repoDir);
+
+    const resolveSpy = vi.spyOn(
+      ledger as unknown as {
+        resolveRepoCommonDir: (dir: string, now: number) => Promise<string | null>;
+      },
+      "resolveRepoCommonDir",
+    );
+
+    const first = await ledger.queryUsage({ limitTurns: 10 });
+    expect(resolveSpy).toHaveBeenCalledTimes(1);
+    const cacheMap = (ledger as unknown as { commonRepoDirCache: Map<string, unknown> })
+      .commonRepoDirCache;
+    expect(cacheMap.size).toBe(1);
+
+    const second = await ledger.queryUsage({ limitTurns: 10 });
+    expect(second.totals.commitCount).toBe(first.totals.commitCount);
 
     ledger.close();
   });

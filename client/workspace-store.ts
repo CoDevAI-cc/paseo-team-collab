@@ -207,6 +207,10 @@ export function subscribeRosterUpdated(listener: () => void): () => void {
   };
 }
 
+export function getRosterRefreshVersion(): number {
+  return rosterRefreshVersion;
+}
+
 export function useRosterRefreshVersion(): number {
   return useSyncExternalStore(
     subscribeRosterUpdated,

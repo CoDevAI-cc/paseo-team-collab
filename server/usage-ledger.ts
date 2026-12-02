@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { promisify } from "node:util";
 import {
   ChangedFilesSummarySchema,
@@ -791,11 +791,53 @@ interface AuditEventRow {
 const MAX_AUDIT_SUMMARY_CODE_POINTS = 300;
 const MAX_AUDIT_DETAIL_CODE_POINTS = 500;
 const MAX_EXPORT_ROWS = 10_000;
+const MAX_STATEMENT_CACHE_SIZE = 256;
+const MAX_COMMIT_CACHE_SIZE = 128;
+const MAX_COMMON_DIR_CACHE_SIZE = 512;
+const COMMON_DIR_CACHE_TTL_MS = 60_000;
+const COMMIT_CACHE_TTL_MS = 3_000;
+const GIT_CONCURRENCY_LIMIT = 4;
+const PRUNE_EVERY_N_WRITES = 50;
+
+const HAS_FILE_CHANGE_SQL = `(
+  CASE
+    WHEN changed_files_json IS NOT NULL
+      AND json_valid(changed_files_json) = 1
+      AND (
+        COALESCE(CAST(json_extract(changed_files_json, '$.totalFiles') AS INTEGER), 0) > 0
+        OR COALESCE(json_array_length(changed_files_json, '$.files'), 0) > 0
+        OR COALESCE(CAST(json_extract(changed_files_json, '$.editCount') AS INTEGER), 0) > 0
+      )
+    THEN 1
+    ELSE 0
+  END
+)`;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results: R[] = Array.from({ length: items.length });
+  let nextIdx = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      results[idx] = await worker(items[idx]!);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
 
 export class UsageLedger {
   readonly dataDir: string;
   readonly dbPath: string;
   private readonly db: DatabaseSync;
+  private readonly stmtCache = new Map<string, StatementSync>();
   private readonly getRetentionDays: () => number;
   private readonly getAuditRetentionDays: () => number;
   private readonly getRosterMembers?: () => readonly TeamMemberProfile[];
@@ -807,7 +849,17 @@ export class UsageLedger {
     string,
     { expiresAt: number; entries: Array<{ email: string; date: string; timestampMs: number }> }
   >();
+  private readonly commonRepoDirCache = new Map<
+    string,
+    { expiresAt: number; commonDir: string | null }
+  >();
   private anonTurnSeq = 0;
+  private lastTurnPruneCutoffDate: string | null = null;
+  private turnWritesSincePrune = 0;
+  private lastAuxPruneCutoffDate: string | null = null;
+  private lastAuditPruneCutoffDate: string | null = null;
+  private auditWritesSincePrune = 0;
+  private receiptWritesSinceTrim = 0;
 
   constructor(options?: UsageLedgerOptions) {
     this.dataDir = resolveTeamCollabDataDir(options?.dataDir);
@@ -827,9 +879,85 @@ export class UsageLedger {
     this.initializeSchema();
   }
 
+  private stmt(sql: string): StatementSync {
+    const cached = this.stmtCache.get(sql);
+    if (cached) {
+      return cached;
+    }
+    if (this.stmtCache.size >= MAX_STATEMENT_CACHE_SIZE) {
+      const oldestKey = this.stmtCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.stmtCache.delete(oldestKey);
+      }
+    }
+    const prepared = this.db.prepare(sql);
+    this.stmtCache.set(sql, prepared);
+    return prepared;
+  }
+
+  private getCachedCommits(
+    cacheKey: string,
+    now: number,
+  ): Array<{ email: string; date: string; timestampMs: number }> | null {
+    const cached = this.commitCache.get(cacheKey);
+    if (!cached) {
+      return null;
+    }
+    if (cached.expiresAt <= now) {
+      this.commitCache.delete(cacheKey);
+      return null;
+    }
+    // Refresh insertion order for LRU
+    this.commitCache.delete(cacheKey);
+    this.commitCache.set(cacheKey, cached);
+    return cached.entries;
+  }
+
+  private setCachedCommits(
+    cacheKey: string,
+    expiresAt: number,
+    entries: Array<{ email: string; date: string; timestampMs: number }>,
+    now: number,
+  ): void {
+    if (this.commitCache.has(cacheKey)) {
+      this.commitCache.delete(cacheKey);
+    }
+    if (this.commitCache.size >= MAX_COMMIT_CACHE_SIZE) {
+      for (const [k, v] of this.commitCache.entries()) {
+        if (v.expiresAt <= now) {
+          this.commitCache.delete(k);
+        }
+      }
+      while (this.commitCache.size >= MAX_COMMIT_CACHE_SIZE) {
+        const oldest = this.commitCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.commitCache.delete(oldest);
+      }
+    }
+    this.commitCache.set(cacheKey, { expiresAt, entries });
+  }
+
+  private pruneAuxiliaryRetentionTables(cutoffDate: string, cutoffIso: string): void {
+    this.stmt(`DELETE FROM budget_alert_events WHERE date < ?`).run(cutoffDate);
+    this.stmt(`DELETE FROM cross_host_transfers WHERE updated_at < ?`).run(cutoffIso);
+    this.stmt(
+      `DELETE FROM handoff_annotations WHERE status = 'resolved' AND resolved_at IS NOT NULL AND resolved_at < ?`,
+    ).run(cutoffIso);
+    this.stmt(
+      `
+      DELETE FROM handoff_events
+      WHERE created_at < ?
+        AND seq < (
+          SELECT MAX(h2.seq) FROM handoff_events h2 WHERE h2.workspace_id = handoff_events.workspace_id
+        )
+    `,
+    ).run(cutoffIso);
+  }
+
   private initializeSchema(): void {
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
       PRAGMA busy_timeout = 5000;
 
       CREATE TABLE IF NOT EXISTS turn_events (
@@ -1230,7 +1358,7 @@ export class UsageLedger {
     const isCompleted = outcome === "completed" ? 1 : 0;
     const isFailed = outcome === "failed" ? 1 : 0;
 
-    const insertTurnStmt = this.db.prepare(`
+    const insertTurnStmt = this.stmt(`
       INSERT OR IGNORE INTO turn_events (
         turn_key, turn_id, timestamp, date,
         owner_id, owner_name, owner_email, owner_kind,
@@ -1250,7 +1378,7 @@ export class UsageLedger {
       )
     `);
 
-    const upsertRollupStmt = this.db.prepare(`
+    const upsertRollupStmt = this.stmt(`
       INSERT INTO daily_rollups (
         date, owner_id, owner_name, owner_email, owner_kind,
         provider, model,
@@ -1276,12 +1404,15 @@ export class UsageLedger {
         duration_ms = daily_rollups.duration_ms + excluded.duration_ms
     `);
 
-    const pruneTurnsStmt = this.db.prepare(`
-      DELETE FROM turn_events WHERE date < ?
-    `);
-    const pruneReceiptsAgeStmt = this.db.prepare(`
-      DELETE FROM member_read_receipts WHERE updated_at < ?
-    `);
+    const shouldPruneTurns =
+      this.turnWritesSincePrune === 0 ||
+      this.turnWritesSincePrune >= PRUNE_EVERY_N_WRITES ||
+      cutoffDate !== this.lastTurnPruneCutoffDate;
+    const shouldPruneAux =
+      shouldPruneTurns &&
+      (this.lastAuxPruneCutoffDate === null ||
+        cutoffDate !== this.lastAuxPruneCutoffDate ||
+        this.turnWritesSincePrune >= PRUNE_EVERY_N_WRITES);
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -1336,8 +1467,18 @@ export class UsageLedger {
         );
       }
 
-      pruneTurnsStmt.run(cutoffDate);
-      pruneReceiptsAgeStmt.run(receiptCutoffIso);
+      if (shouldPruneTurns) {
+        this.stmt(`DELETE FROM turn_events WHERE date < ?`).run(cutoffDate);
+        this.stmt(`DELETE FROM member_read_receipts WHERE updated_at < ?`).run(receiptCutoffIso);
+        this.lastTurnPruneCutoffDate = cutoffDate;
+        this.turnWritesSincePrune = 1;
+        if (shouldPruneAux) {
+          this.pruneAuxiliaryRetentionTables(cutoffDate, receiptCutoffIso);
+          this.lastAuxPruneCutoffDate = cutoffDate;
+        }
+      } else {
+        this.turnWritesSincePrune += 1;
+      }
       this.db.exec("COMMIT");
     } catch (err) {
       try {
@@ -1371,7 +1512,7 @@ export class UsageLedger {
     }
 
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const stmt = this.db.prepare(`
+    const stmt = this.stmt(`
       SELECT
         date, owner_id, owner_name, owner_email, owner_kind,
         provider, model,
@@ -1482,7 +1623,7 @@ export class UsageLedger {
       queryParams.push(Math.max(0, options.offset));
     }
 
-    const stmt = this.db.prepare(`
+    const stmt = this.stmt(`
       SELECT
         turn_id, timestamp, date, owner_id, owner_name, owner_email, owner_kind,
         workspace_id, branch, agent_id, provider, model,
@@ -1503,105 +1644,309 @@ export class UsageLedger {
     filter: Parameters<UsageLedger["buildTurnEventsWhereClause"]>[0],
   ): number {
     const { whereSql, params } = this.buildTurnEventsWhereClause(filter);
-    const row = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM turn_events ${whereSql}`)
-      .get(...params) as { cnt?: number | null } | undefined;
+    const row = this.stmt(`SELECT COUNT(*) AS cnt FROM turn_events ${whereSql}`).get(...params) as
+      | { cnt?: number | null }
+      | undefined;
     return toNonNegInt(Number(row?.cnt) || 0);
   }
 
-  private queryTurnAnalyticsRows(
+  private formatUtcOffsetModifier(utcOffsetMinutes?: number): string | null {
+    if (typeof utcOffsetMinutes === "number" && Number.isFinite(utcOffsetMinutes)) {
+      const clamped = Math.max(-840, Math.min(840, Math.trunc(utcOffsetMinutes)));
+      return `${clamped >= 0 ? "+" : "-"}${Math.abs(clamped)} minutes`;
+    }
+    return null;
+  }
+
+  private queryTurnRollupsAggregated(
     filter: Parameters<UsageLedger["buildTurnEventsWhereClause"]>[0],
-  ): Array<{
-    timestamp: string;
-    date: string;
-    owner_id: string;
-    owner_name: string;
-    owner_email: string;
-    owner_kind: string;
-    workspace_id: string | null;
-    branch: string | null;
-    provider: string;
-    model: string | null;
-    duration_ms: number;
-    input_tokens: number;
-    cached_input_tokens: number;
-    output_tokens: number;
-    cost_usd: number;
-    outcome: string;
-    has_file_change: number;
-  }> {
+    utcOffsetMinutes?: number,
+  ): RollupRow[] {
     const { whereSql, params } = this.buildTurnEventsWhereClause(filter);
-    return this.db
-      .prepare(
+    const modifier = this.formatUtcOffsetModifier(utcOffsetMinutes);
+    if (modifier !== null) {
+      return this.stmt(
         `
+          SELECT
+            COALESCE(strftime('%Y-%m-%d', timestamp, ?), date) AS date,
+            owner_id,
+            MAX(owner_name) AS owner_name,
+            MAX(owner_email) AS owner_email,
+            MAX(owner_kind) AS owner_kind,
+            COALESCE(NULLIF(provider, ''), 'unknown') AS provider,
+            COALESCE(NULLIF(TRIM(model), ''), 'unknown') AS model,
+            COUNT(*) AS turns,
+            SUM(CASE WHEN outcome = 'completed' THEN 1 ELSE 0 END) AS completed_turns,
+            SUM(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END) AS failed_turns,
+            SUM(input_tokens) AS input_tokens,
+            SUM(cached_input_tokens) AS cached_input_tokens,
+            SUM(output_tokens) AS output_tokens,
+            SUM(cost_usd) AS cost_usd,
+            SUM(duration_ms) AS duration_ms
+          FROM turn_events
+          ${whereSql}
+          GROUP BY COALESCE(strftime('%Y-%m-%d', timestamp, ?), date), owner_id, COALESCE(NULLIF(provider, ''), 'unknown'), COALESCE(NULLIF(TRIM(model), ''), 'unknown')
+          ORDER BY date ASC, owner_id ASC, provider ASC, model ASC
+        `,
+      ).all(modifier, ...params, modifier) as unknown as RollupRow[];
+    }
+    return this.stmt(
+      `
         SELECT
-          timestamp, date, owner_id, owner_name, owner_email, owner_kind,
-          workspace_id, branch, provider, model,
-          duration_ms, input_tokens, cached_input_tokens, output_tokens, cost_usd, outcome,
-          CASE
-            WHEN changed_files_json IS NOT NULL
-              AND json_valid(changed_files_json) = 1
-              AND (
-                COALESCE(CAST(json_extract(changed_files_json, '$.totalFiles') AS INTEGER), 0) > 0
-                OR COALESCE(json_array_length(changed_files_json, '$.files'), 0) > 0
-                OR COALESCE(CAST(json_extract(changed_files_json, '$.editCount') AS INTEGER), 0) > 0
-              )
-            THEN 1
-            ELSE 0
-          END AS has_file_change
+          date,
+          owner_id,
+          MAX(owner_name) AS owner_name,
+          MAX(owner_email) AS owner_email,
+          MAX(owner_kind) AS owner_kind,
+          COALESCE(NULLIF(provider, ''), 'unknown') AS provider,
+          COALESCE(NULLIF(TRIM(model), ''), 'unknown') AS model,
+          COUNT(*) AS turns,
+          SUM(CASE WHEN outcome = 'completed' THEN 1 ELSE 0 END) AS completed_turns,
+          SUM(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END) AS failed_turns,
+          SUM(input_tokens) AS input_tokens,
+          SUM(cached_input_tokens) AS cached_input_tokens,
+          SUM(output_tokens) AS output_tokens,
+          SUM(cost_usd) AS cost_usd,
+          SUM(duration_ms) AS duration_ms
+        FROM turn_events
+        ${whereSql}
+        GROUP BY date, owner_id, COALESCE(NULLIF(provider, ''), 'unknown'), COALESCE(NULLIF(TRIM(model), ''), 'unknown')
+        ORDER BY date ASC, owner_id ASC, provider ASC, model ASC
+      `,
+    ).all(...params) as unknown as RollupRow[];
+  }
+
+  private queryEfficiencySummarySql(
+    filter: Parameters<UsageLedger["buildTurnEventsWhereClause"]>[0],
+  ): UsageEfficiencySummary {
+    const { whereSql, params } = this.buildTurnEventsWhereClause(filter);
+    const row = this.stmt(
+      `
+        SELECT
+          SUM(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END) AS failed_turns,
+          SUM(CASE WHEN outcome = 'failed' THEN cost_usd ELSE 0 END) AS failed_cost_usd,
+          SUM(CASE WHEN outcome = 'canceled' THEN 1 ELSE 0 END) AS canceled_turns,
+          SUM(input_tokens) AS input_tokens,
+          SUM(cached_input_tokens) AS cached_input_tokens,
+          SUM(CASE WHEN ${HAS_FILE_CHANGE_SQL} = 0 AND (cost_usd >= 0.05 OR input_tokens + output_tokens >= 10000) THEN 1 ELSE 0 END) AS zero_change_high_cost_turns,
+          SUM(CASE WHEN ${HAS_FILE_CHANGE_SQL} = 0 AND (cost_usd >= 0.05 OR input_tokens + output_tokens >= 10000) THEN cost_usd ELSE 0 END) AS zero_change_cost_usd
         FROM turn_events
         ${whereSql}
       `,
-      )
-      .all(...params) as Array<{
-      timestamp: string;
-      date: string;
-      owner_id: string;
-      owner_name: string;
-      owner_email: string;
-      owner_kind: string;
-      workspace_id: string | null;
-      branch: string | null;
-      provider: string;
-      model: string | null;
-      duration_ms: number;
+    ).get(...params) as
+      | {
+          failed_turns?: number | null;
+          failed_cost_usd?: number | null;
+          canceled_turns?: number | null;
+          input_tokens?: number | null;
+          cached_input_tokens?: number | null;
+          zero_change_high_cost_turns?: number | null;
+          zero_change_cost_usd?: number | null;
+        }
+      | undefined;
+
+    const effInputTokens = Number(row?.input_tokens) || 0;
+    const effCachedTokens = Number(row?.cached_input_tokens) || 0;
+    const cacheDenominator = effInputTokens + effCachedTokens;
+    return {
+      failedCostUsd: roundUsd(Number(row?.failed_cost_usd) || 0),
+      failedTurns: Number(row?.failed_turns) || 0,
+      canceledTurns: Number(row?.canceled_turns) || 0,
+      zeroChangeHighCostTurns: Number(row?.zero_change_high_cost_turns) || 0,
+      zeroChangeCostUsd: roundUsd(Number(row?.zero_change_cost_usd) || 0),
+      cacheEligibleInputTokens: cacheDenominator,
+      cachedInputTokens: effCachedTokens,
+      cacheHitRatePct:
+        cacheDenominator > 0 ? Math.round((effCachedTokens / cacheDenominator) * 1000) / 10 : 0,
+    };
+  }
+
+  private queryWorkspaceBreakdownSql(
+    filter: Parameters<UsageLedger["buildTurnEventsWhereClause"]>[0],
+  ): WorkspaceUsageDetail[] {
+    const { whereSql, params } = this.buildTurnEventsWhereClause(filter);
+    const rows = this.stmt(
+      `
+        SELECT
+          COALESCE(NULLIF(TRIM(workspace_id), ''), '${UNASSIGNED_WORKSPACE_ID}') AS workspace_id,
+          MIN(CASE WHEN branch IS NOT NULL AND TRIM(branch) != '' THEN printf('%012d:%s', id, branch) END) AS first_branch_tagged,
+          MIN(printf('%012d:%s', id, owner_id)) AS first_owner_id_tagged,
+          MIN(printf('%012d:%s', id, owner_name)) AS first_owner_name_tagged,
+          COUNT(*) AS turns,
+          SUM(CASE WHEN outcome = 'completed' THEN 1 ELSE 0 END) AS completed_turns,
+          SUM(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END) AS failed_turns,
+          SUM(input_tokens) AS input_tokens,
+          SUM(cached_input_tokens) AS cached_input_tokens,
+          SUM(output_tokens) AS output_tokens,
+          SUM(cost_usd) AS cost_usd,
+          SUM(duration_ms) AS duration_ms,
+          SUM(CASE WHEN ${HAS_FILE_CHANGE_SQL} = 0 THEN 1 ELSE 0 END) AS zero_change_turns
+        FROM turn_events
+        ${whereSql}
+        GROUP BY COALESCE(NULLIF(TRIM(workspace_id), ''), '${UNASSIGNED_WORKSPACE_ID}')
+      `,
+    ).all(...params) as Array<{
+      workspace_id: string;
+      first_branch_tagged: string | null;
+      first_owner_id_tagged: string | null;
+      first_owner_name_tagged: string | null;
+      turns: number;
+      completed_turns: number;
+      failed_turns: number;
       input_tokens: number;
       cached_input_tokens: number;
       output_tokens: number;
       cost_usd: number;
-      outcome: string;
-      has_file_change: number;
+      duration_ms: number;
+      zero_change_turns: number;
     }>;
+
+    const stripTag = (tagged: string | null): string | null => {
+      if (!tagged) return null;
+      const colon = tagged.indexOf(":");
+      return colon >= 0 ? tagged.slice(colon + 1) : tagged;
+    };
+
+    return rows
+      .map((r) => ({
+        workspaceId: r.workspace_id,
+        branch: stripTag(r.first_branch_tagged),
+        ownerId: stripTag(r.first_owner_id_tagged) ?? "",
+        ownerName: stripTag(r.first_owner_name_tagged) ?? "",
+        turns: Number(r.turns) || 0,
+        completedTurns: Number(r.completed_turns) || 0,
+        failedTurns: Number(r.failed_turns) || 0,
+        inputTokens: Number(r.input_tokens) || 0,
+        cachedInputTokens: Number(r.cached_input_tokens) || 0,
+        outputTokens: Number(r.output_tokens) || 0,
+        totalCostUsd: roundUsd(Number(r.cost_usd) || 0),
+        durationMs: Number(r.duration_ms) || 0,
+        zeroChangeTurns: Number(r.zero_change_turns) || 0,
+      }))
+      .sort(
+        (a, b) =>
+          b.totalCostUsd - a.totalCostUsd ||
+          b.turns - a.turns ||
+          a.workspaceId.localeCompare(b.workspaceId),
+      );
   }
 
-  private resolveLocalDateForTimestamp(
-    timestampIso: string,
-    fallbackDate: string,
+  private queryModelBreakdownSql(
+    filter: Parameters<UsageLedger["buildTurnEventsWhereClause"]>[0],
+  ): ModelUsageDetail[] {
+    const { whereSql, params } = this.buildTurnEventsWhereClause(filter);
+    const rows = this.stmt(
+      `
+        SELECT
+          COALESCE(NULLIF(provider, ''), 'unknown') AS provider,
+          COALESCE(NULLIF(TRIM(model), ''), 'unknown') AS model,
+          COUNT(*) AS turns,
+          SUM(CASE WHEN outcome = 'completed' THEN 1 ELSE 0 END) AS completed_turns,
+          SUM(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END) AS failed_turns,
+          SUM(input_tokens) AS input_tokens,
+          SUM(cached_input_tokens) AS cached_input_tokens,
+          SUM(output_tokens) AS output_tokens,
+          SUM(cost_usd) AS cost_usd,
+          SUM(duration_ms) AS duration_ms
+        FROM turn_events
+        ${whereSql}
+        GROUP BY COALESCE(NULLIF(provider, ''), 'unknown'), COALESCE(NULLIF(TRIM(model), ''), 'unknown')
+      `,
+    ).all(...params) as Array<{
+      provider: string;
+      model: string;
+      turns: number;
+      completed_turns: number;
+      failed_turns: number;
+      input_tokens: number;
+      cached_input_tokens: number;
+      output_tokens: number;
+      cost_usd: number;
+      duration_ms: number;
+    }>;
+
+    return rows
+      .map((r) => ({
+        provider: r.provider,
+        model: r.model,
+        turns: Number(r.turns) || 0,
+        completedTurns: Number(r.completed_turns) || 0,
+        failedTurns: Number(r.failed_turns) || 0,
+        inputTokens: Number(r.input_tokens) || 0,
+        cachedInputTokens: Number(r.cached_input_tokens) || 0,
+        outputTokens: Number(r.output_tokens) || 0,
+        totalCostUsd: roundUsd(Number(r.cost_usd) || 0),
+        durationMs: Number(r.duration_ms) || 0,
+      }))
+      .sort(
+        (a, b) =>
+          b.totalCostUsd - a.totalCostUsd || b.turns - a.turns || a.model.localeCompare(b.model),
+      );
+  }
+
+  private queryHourlySeriesSql(
+    filter: Parameters<UsageLedger["buildTurnEventsWhereClause"]>[0],
     utcOffsetMinutes?: number,
-  ): string {
-    if (typeof utcOffsetMinutes !== "number" || !Number.isFinite(utcOffsetMinutes)) {
-      return fallbackDate;
-    }
-    const ms = parseIsoTimestampMs(timestampIso);
-    if (ms === null) {
-      return fallbackDate;
-    }
-    const shifted = new Date(ms + utcOffsetMinutes * 60_000);
-    const year = shifted.getUTCFullYear();
-    const month = String(shifted.getUTCMonth() + 1).padStart(2, "0");
-    const day = String(shifted.getUTCDate()).padStart(2, "0");
-    return `${year}-${month}-${day}`;
-  }
+  ): HourlyUsagePoint[] {
+    const { whereSql, params } = this.buildTurnEventsWhereClause(filter);
+    const modifier = this.formatUtcOffsetModifier(utcOffsetMinutes) ?? "localtime";
+    const rows = this.stmt(
+      `
+        SELECT
+          COALESCE(CAST(strftime('%H', timestamp, ?) AS INTEGER), 0) AS hour,
+          COUNT(*) AS turns,
+          SUM(CASE WHEN outcome = 'completed' THEN 1 ELSE 0 END) AS completed_turns,
+          SUM(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END) AS failed_turns,
+          SUM(input_tokens) AS input_tokens,
+          SUM(cached_input_tokens) AS cached_input_tokens,
+          SUM(output_tokens) AS output_tokens,
+          SUM(cost_usd) AS cost_usd,
+          SUM(duration_ms) AS duration_ms
+        FROM turn_events
+        ${whereSql}
+        GROUP BY COALESCE(CAST(strftime('%H', timestamp, ?) AS INTEGER), 0)
+      `,
+    ).all(modifier, ...params, modifier) as Array<{
+      hour: number;
+      turns: number;
+      completed_turns: number;
+      failed_turns: number;
+      input_tokens: number;
+      cached_input_tokens: number;
+      output_tokens: number;
+      cost_usd: number;
+      duration_ms: number;
+    }>;
 
-  private resolveLocalHourForTimestamp(timestampIso: string, utcOffsetMinutes?: number): number {
-    const ms = parseIsoTimestampMs(timestampIso);
-    if (ms === null) {
-      return 0;
+    const buckets: HourlyUsagePoint[] = Array.from({ length: 24 }, (_, hour) => ({
+      hour,
+      turns: 0,
+      completedTurns: 0,
+      failedTurns: 0,
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      totalCostUsd: 0,
+      durationMs: 0,
+    }));
+
+    for (const r of rows) {
+      const h = Math.trunc(Number(r.hour));
+      if (h >= 0 && h < 24) {
+        buckets[h] = {
+          hour: h,
+          turns: Number(r.turns) || 0,
+          completedTurns: Number(r.completed_turns) || 0,
+          failedTurns: Number(r.failed_turns) || 0,
+          inputTokens: Number(r.input_tokens) || 0,
+          cachedInputTokens: Number(r.cached_input_tokens) || 0,
+          outputTokens: Number(r.output_tokens) || 0,
+          totalCostUsd: roundUsd(Number(r.cost_usd) || 0),
+          durationMs: Number(r.duration_ms) || 0,
+        };
+      }
     }
-    if (typeof utcOffsetMinutes === "number" && Number.isFinite(utcOffsetMinutes)) {
-      return new Date(ms + utcOffsetMinutes * 60_000).getUTCHours();
-    }
-    return new Date(ms).getHours();
+    return buckets;
   }
 
   private shouldComputeHourlySeries(input: {
@@ -1623,6 +1968,63 @@ export class UsageLedger {
     return false;
   }
 
+  private async resolveRepoCommonDir(dir: string, now: number): Promise<string | null> {
+    const cached = this.commonRepoDirCache.get(dir);
+    if (cached) {
+      if (cached.expiresAt > now) {
+        this.commonRepoDirCache.delete(dir);
+        this.commonRepoDirCache.set(dir, cached);
+        return cached.commonDir;
+      }
+      this.commonRepoDirCache.delete(dir);
+    }
+    let resolvedCommon: string | null = null;
+    let shouldCache = true;
+    try {
+      if (fs.existsSync(dir)) {
+        const commonOut = await execFileAsync("git", ["rev-parse", "--git-common-dir"], {
+          cwd: dir,
+          timeout: 1_500,
+          env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        });
+        const rawCommon = commonOut.stdout.trim();
+        if (rawCommon) {
+          try {
+            resolvedCommon = fs.realpathSync(path.resolve(dir, rawCommon));
+          } catch {
+            resolvedCommon = path.resolve(dir, rawCommon);
+          }
+        }
+      }
+    } catch (err) {
+      resolvedCommon = null;
+      const execErr = err as { killed?: boolean; signal?: string | null; code?: unknown } | null;
+      if (execErr?.killed || execErr?.signal || execErr?.code === "ETIMEDOUT") {
+        shouldCache = false;
+      }
+    }
+    if (shouldCache) {
+      const writeNow = Date.now();
+      if (this.commonRepoDirCache.size >= MAX_COMMON_DIR_CACHE_SIZE) {
+        for (const [k, v] of this.commonRepoDirCache) {
+          if (v.expiresAt <= writeNow) {
+            this.commonRepoDirCache.delete(k);
+          }
+        }
+        while (this.commonRepoDirCache.size >= MAX_COMMON_DIR_CACHE_SIZE) {
+          const oldest = this.commonRepoDirCache.keys().next().value;
+          if (oldest === undefined) break;
+          this.commonRepoDirCache.delete(oldest);
+        }
+      }
+      this.commonRepoDirCache.set(dir, {
+        expiresAt: writeNow + COMMON_DIR_CACHE_TTL_MS,
+        commonDir: resolvedCommon,
+      });
+    }
+    return resolvedCommon;
+  }
+
   private async countCommitsByEmail(filter: {
     fromDate?: string;
     toDate?: string;
@@ -1637,37 +2039,31 @@ export class UsageLedger {
     const fromMs = filter.fromTimestamp ? parseIsoTimestampMs(filter.fromTimestamp) : null;
     const toMs = filter.toTimestamp ? parseIsoTimestampMs(filter.toTimestamp) : null;
     const useTsWindow = fromMs !== null || toMs !== null;
-
-    const seenCommonDirs = new Set<string>();
     const now = Date.now();
 
-    for (const dir of this.knownRepoDirs) {
-      try {
-        if (!fs.existsSync(dir)) continue;
-        const commonOut = await execFileAsync("git", ["rev-parse", "--git-common-dir"], {
-          cwd: dir,
-          timeout: 1_500,
-          env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-        });
-        const rawCommon = commonOut.stdout.trim();
-        if (!rawCommon) continue;
-        let resolvedCommon: string;
-        try {
-          resolvedCommon = fs.realpathSync(path.resolve(dir, rawCommon));
-        } catch {
-          resolvedCommon = path.resolve(dir, rawCommon);
-        }
-        if (seenCommonDirs.has(resolvedCommon)) {
-          continue;
-        }
-        seenCommonDirs.add(resolvedCommon);
+    const dirs = Array.from(this.knownRepoDirs);
+    const resolvedDirs = await mapWithConcurrency(dirs, GIT_CONCURRENCY_LIMIT, async (dir) => ({
+      dir,
+      commonDir: await this.resolveRepoCommonDir(dir, now),
+    }));
 
-        const cacheKey = `${resolvedCommon}::${filter.fromTimestamp ?? filter.fromDate ?? ""}::${filter.toTimestamp ?? filter.toDate ?? ""}`;
-        let entries: Array<{ email: string; date: string; timestampMs: number }>;
-        const cached = this.commitCache.get(cacheKey);
-        if (cached && cached.expiresAt > now) {
-          entries = cached.entries;
-        } else {
+    const uniqueRepos = new Map<string, string>();
+    for (const item of resolvedDirs) {
+      if (item.commonDir && !uniqueRepos.has(item.commonDir)) {
+        uniqueRepos.set(item.commonDir, item.dir);
+      }
+    }
+
+    const repoEntriesList = await mapWithConcurrency(
+      Array.from(uniqueRepos.entries()),
+      GIT_CONCURRENCY_LIMIT,
+      async ([resolvedCommon, dir]) => {
+        try {
+          const cacheKey = `${resolvedCommon}::${filter.fromTimestamp ?? filter.fromDate ?? ""}::${filter.toTimestamp ?? filter.toDate ?? ""}`;
+          const cached = this.getCachedCommits(cacheKey, now);
+          if (cached) {
+            return cached;
+          }
           const gitArgs = ["log", "--all", "--format=%ae%x09%aI"];
           if (filter.fromTimestamp) {
             gitArgs.push(`--since=${filter.fromTimestamp}`);
@@ -1685,7 +2081,7 @@ export class UsageLedger {
             maxBuffer: 8 * 1024 * 1024,
             env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
           });
-          entries = [];
+          const entries: Array<{ email: string; date: string; timestampMs: number }> = [];
           for (const line of logOut.stdout.split(/\r?\n/)) {
             if (!line) continue;
             const tab = line.indexOf("\t");
@@ -1698,24 +2094,30 @@ export class UsageLedger {
               timestampMs: parsedMs,
             });
           }
-          this.commitCache.set(cacheKey, {
-            expiresAt: now + 3_000,
+          const cacheWriteNow = Date.now();
+          this.setCachedCommits(
+            cacheKey,
+            cacheWriteNow + COMMIT_CACHE_TTL_MS,
             entries,
-          });
+            cacheWriteNow,
+          );
+          return entries;
+        } catch {
+          return [];
         }
+      },
+    );
 
-        for (const item of entries) {
-          if (useTsWindow) {
-            if (fromMs !== null && item.timestampMs < fromMs) continue;
-            if (toMs !== null && item.timestampMs > toMs) continue;
-          } else {
-            if (filter.fromDate && item.date < filter.fromDate) continue;
-            if (filter.toDate && item.date > filter.toDate) continue;
-          }
-          counts.set(item.email, (counts.get(item.email) ?? 0) + 1);
+    for (const entries of repoEntriesList) {
+      for (const item of entries) {
+        if (useTsWindow) {
+          if (fromMs !== null && item.timestampMs < fromMs) continue;
+          if (toMs !== null && item.timestampMs > toMs) continue;
+        } else {
+          if (filter.fromDate && item.date < filter.fromDate) continue;
+          if (filter.toDate && item.date > filter.toDate) continue;
         }
-      } catch {
-        // Silently degrade to 0 on git error or timeout
+        counts.set(item.email, (counts.get(item.email) ?? 0) + 1);
       }
     }
 
@@ -1778,7 +2180,6 @@ export class UsageLedger {
       offset: offsetTurns,
     });
     const hasMoreTurns = offsetTurns + pagedTurnRows.length < totalMatchingTurns;
-    const analyticsTurnRows = this.queryTurnAnalyticsRows(turnFilter);
 
     const commitCountsByEmail = await this.countCommitsByEmail({
       fromDate: input.fromDate,
@@ -1920,47 +2321,27 @@ export class UsageLedger {
       dailyEntry.durationMs += row.durationMs;
     };
 
-    if (usesTurnLevelFilter) {
-      for (const t of analyticsTurnRows) {
-        accumulatePrimaryRow({
-          date: this.resolveLocalDateForTimestamp(t.timestamp, t.date, input.utcOffsetMinutes),
-          ownerId: t.owner_id,
-          ownerName: t.owner_name,
-          ownerEmail: t.owner_email,
-          ownerKind: t.owner_kind,
-          provider: t.provider || "unknown",
-          model: t.model?.trim() || "unknown",
-          turns: 1,
-          completedTurns: t.outcome === "completed" ? 1 : 0,
-          failedTurns: t.outcome === "failed" ? 1 : 0,
-          inputTokens: Number(t.input_tokens) || 0,
-          cachedInputTokens: Number(t.cached_input_tokens) || 0,
-          outputTokens: Number(t.output_tokens) || 0,
-          costUsd: roundUsd(Number(t.cost_usd) || 0),
-          durationMs: Number(t.duration_ms) || 0,
-        });
-      }
-    } else {
-      const rollupRows = this.queryRollupRows(input);
-      for (const row of rollupRows) {
-        accumulatePrimaryRow({
-          date: row.date,
-          ownerId: row.owner_id,
-          ownerName: row.owner_name,
-          ownerEmail: row.owner_email,
-          ownerKind: row.owner_kind,
-          provider: row.provider,
-          model: row.model,
-          turns: Number(row.turns) || 0,
-          completedTurns: Number(row.completed_turns) || 0,
-          failedTurns: Number(row.failed_turns) || 0,
-          inputTokens: Number(row.input_tokens) || 0,
-          cachedInputTokens: Number(row.cached_input_tokens) || 0,
-          outputTokens: Number(row.output_tokens) || 0,
-          costUsd: roundUsd(Number(row.cost_usd) || 0),
-          durationMs: Number(row.duration_ms) || 0,
-        });
-      }
+    const primaryRows = usesTurnLevelFilter
+      ? this.queryTurnRollupsAggregated(turnFilter, input.utcOffsetMinutes)
+      : this.queryRollupRows(input);
+    for (const row of primaryRows) {
+      accumulatePrimaryRow({
+        date: row.date,
+        ownerId: row.owner_id,
+        ownerName: row.owner_name,
+        ownerEmail: row.owner_email,
+        ownerKind: row.owner_kind,
+        provider: row.provider,
+        model: row.model,
+        turns: Number(row.turns) || 0,
+        completedTurns: Number(row.completed_turns) || 0,
+        failedTurns: Number(row.failed_turns) || 0,
+        inputTokens: Number(row.input_tokens) || 0,
+        cachedInputTokens: Number(row.cached_input_tokens) || 0,
+        outputTokens: Number(row.output_tokens) || 0,
+        costUsd: roundUsd(Number(row.cost_usd) || 0),
+        durationMs: Number(row.duration_ms) || 0,
+      });
     }
 
     // Backfill roster members who authored Git commits in the window even with 0 AI turns
@@ -2029,161 +2410,13 @@ export class UsageLedger {
       a.date !== b.date ? a.date.localeCompare(b.date) : a.ownerId.localeCompare(b.ownerId),
     );
 
-    // Secondary dimensions: byWorkspace, byModel, efficiency, and optional hourlySeries
-    const workspaceMap = new Map<string, WorkspaceUsageDetail>();
-    const globalModelMap = new Map<string, ModelUsageDetail>();
-    const computeHourly = this.shouldComputeHourlySeries(input);
-    const hourlyBuckets: HourlyUsagePoint[] | undefined = computeHourly
-      ? Array.from({ length: 24 }, (_, hour) => ({
-          hour,
-          turns: 0,
-          completedTurns: 0,
-          failedTurns: 0,
-          inputTokens: 0,
-          cachedInputTokens: 0,
-          outputTokens: 0,
-          totalCostUsd: 0,
-          durationMs: 0,
-        }))
+    // Secondary dimensions pushed down to SQLite GROUP BY: byWorkspace, byModel, efficiency, optional hourlySeries
+    const byWorkspace = this.queryWorkspaceBreakdownSql(turnFilter);
+    const byModel = this.queryModelBreakdownSql(turnFilter);
+    const efficiency = this.queryEfficiencySummarySql(turnFilter);
+    const hourlyBuckets = this.shouldComputeHourlySeries(input)
+      ? this.queryHourlySeriesSql(turnFilter, input.utcOffsetMinutes)
       : undefined;
-
-    let failedCostUsd = 0;
-    let effFailedTurns = 0;
-    let canceledTurns = 0;
-    let zeroChangeHighCostTurns = 0;
-    let zeroChangeCostUsd = 0;
-    let effInputTokens = 0;
-    let effCachedTokens = 0;
-
-    for (const t of analyticsTurnRows) {
-      const inputTokens = Number(t.input_tokens) || 0;
-      const cachedInputTokens = Number(t.cached_input_tokens) || 0;
-      const outputTokens = Number(t.output_tokens) || 0;
-      const costUsd = roundUsd(Number(t.cost_usd) || 0);
-      const durationMs = Number(t.duration_ms) || 0;
-      const isCompleted = t.outcome === "completed" ? 1 : 0;
-      const isFailed = t.outcome === "failed" ? 1 : 0;
-      const isCanceled = t.outcome === "canceled" ? 1 : 0;
-      const hasFileChange = Number(t.has_file_change) === 1;
-      const isZeroChange = !hasFileChange;
-      const isHighCost = costUsd >= 0.05 || inputTokens + outputTokens >= 10_000;
-
-      if (isFailed) {
-        effFailedTurns += 1;
-        failedCostUsd = roundUsd(failedCostUsd + costUsd);
-      }
-      if (isCanceled) {
-        canceledTurns += 1;
-      }
-      if (isZeroChange && isHighCost) {
-        zeroChangeHighCostTurns += 1;
-        zeroChangeCostUsd = roundUsd(zeroChangeCostUsd + costUsd);
-      }
-      effInputTokens += inputTokens;
-      effCachedTokens += cachedInputTokens;
-
-      const wsId = t.workspace_id?.trim() || UNASSIGNED_WORKSPACE_ID;
-      let wsEntry = workspaceMap.get(wsId);
-      if (!wsEntry) {
-        wsEntry = {
-          workspaceId: wsId,
-          branch: t.branch ?? null,
-          ownerId: t.owner_id,
-          ownerName: t.owner_name,
-          turns: 0,
-          completedTurns: 0,
-          failedTurns: 0,
-          inputTokens: 0,
-          cachedInputTokens: 0,
-          outputTokens: 0,
-          totalCostUsd: 0,
-          durationMs: 0,
-          zeroChangeTurns: 0,
-        };
-        workspaceMap.set(wsId, wsEntry);
-      } else {
-        if (!wsEntry.branch && t.branch) {
-          wsEntry.branch = t.branch;
-        }
-      }
-      wsEntry.turns += 1;
-      wsEntry.completedTurns += isCompleted;
-      wsEntry.failedTurns += isFailed;
-      wsEntry.inputTokens += inputTokens;
-      wsEntry.cachedInputTokens += cachedInputTokens;
-      wsEntry.outputTokens += outputTokens;
-      wsEntry.totalCostUsd = roundUsd(wsEntry.totalCostUsd + costUsd);
-      wsEntry.durationMs += durationMs;
-      if (isZeroChange) {
-        wsEntry.zeroChangeTurns += 1;
-      }
-
-      const prov = t.provider || "unknown";
-      const mod = t.model?.trim() || "unknown";
-      const gmKey = `${prov}::${mod}`;
-      let gmEntry = globalModelMap.get(gmKey);
-      if (!gmEntry) {
-        gmEntry = {
-          provider: prov,
-          model: mod,
-          turns: 0,
-          completedTurns: 0,
-          failedTurns: 0,
-          inputTokens: 0,
-          cachedInputTokens: 0,
-          outputTokens: 0,
-          totalCostUsd: 0,
-          durationMs: 0,
-        };
-        globalModelMap.set(gmKey, gmEntry);
-      }
-      gmEntry.turns += 1;
-      gmEntry.completedTurns += isCompleted;
-      gmEntry.failedTurns += isFailed;
-      gmEntry.inputTokens += inputTokens;
-      gmEntry.cachedInputTokens += cachedInputTokens;
-      gmEntry.outputTokens += outputTokens;
-      gmEntry.totalCostUsd = roundUsd(gmEntry.totalCostUsd + costUsd);
-      gmEntry.durationMs += durationMs;
-
-      if (hourlyBuckets) {
-        const hour = this.resolveLocalHourForTimestamp(t.timestamp, input.utcOffsetMinutes);
-        const bucket = hourlyBuckets[hour];
-        if (bucket) {
-          bucket.turns += 1;
-          bucket.completedTurns += isCompleted;
-          bucket.failedTurns += isFailed;
-          bucket.inputTokens += inputTokens;
-          bucket.cachedInputTokens += cachedInputTokens;
-          bucket.outputTokens += outputTokens;
-          bucket.totalCostUsd = roundUsd(bucket.totalCostUsd + costUsd);
-          bucket.durationMs += durationMs;
-        }
-      }
-    }
-
-    const byWorkspace = Array.from(workspaceMap.values()).sort(
-      (a, b) =>
-        b.totalCostUsd - a.totalCostUsd ||
-        b.turns - a.turns ||
-        a.workspaceId.localeCompare(b.workspaceId),
-    );
-    const byModel = Array.from(globalModelMap.values()).sort(
-      (a, b) =>
-        b.totalCostUsd - a.totalCostUsd || b.turns - a.turns || a.model.localeCompare(b.model),
-    );
-    const cacheDenominator = effInputTokens + effCachedTokens;
-    const efficiency: UsageEfficiencySummary = {
-      failedCostUsd,
-      failedTurns: effFailedTurns,
-      canceledTurns,
-      zeroChangeHighCostTurns,
-      zeroChangeCostUsd,
-      cacheEligibleInputTokens: cacheDenominator,
-      cachedInputTokens: effCachedTokens,
-      cacheHitRatePct:
-        cacheDenominator > 0 ? Math.round((effCachedTokens / cacheDenominator) * 1000) / 10 : 0,
-    };
 
     const recentTurns: RecentTurnRecord[] = pagedTurnRows.map((t) => this.mapTurnRowToRecord(t));
 
@@ -2324,63 +2557,13 @@ export class UsageLedger {
     };
     const { usesTurnLevelFilter } = this.buildTurnEventsWhereClause(rollupsFilter);
 
-    let rollupRows: RollupRow[];
-    if (usesTurnLevelFilter) {
-      const turnRows = this.queryTurnAnalyticsRows(rollupsFilter);
-      const rollupMap = new Map<string, RollupRow>();
-      for (const t of turnRows) {
-        const localDate = this.resolveLocalDateForTimestamp(
-          t.timestamp,
-          t.date,
-          input.utcOffsetMinutes,
-        );
-        const prov = t.provider || "unknown";
-        const mod = t.model?.trim() || "unknown";
-        const key = `${localDate}::${t.owner_id}::${prov}::${mod}`;
-        let bucket = rollupMap.get(key);
-        if (!bucket) {
-          bucket = {
-            date: localDate,
-            owner_id: t.owner_id,
-            owner_name: t.owner_name,
-            owner_email: t.owner_email,
-            owner_kind: t.owner_kind,
-            provider: prov,
-            model: mod,
-            turns: 0,
-            completed_turns: 0,
-            failed_turns: 0,
-            input_tokens: 0,
-            cached_input_tokens: 0,
-            output_tokens: 0,
-            cost_usd: 0,
-            duration_ms: 0,
-          };
-          rollupMap.set(key, bucket);
-        }
-        bucket.turns += 1;
-        bucket.completed_turns += t.outcome === "completed" ? 1 : 0;
-        bucket.failed_turns += t.outcome === "failed" ? 1 : 0;
-        bucket.input_tokens += Number(t.input_tokens) || 0;
-        bucket.cached_input_tokens += Number(t.cached_input_tokens) || 0;
-        bucket.output_tokens += Number(t.output_tokens) || 0;
-        bucket.cost_usd = roundUsd(bucket.cost_usd + (Number(t.cost_usd) || 0));
-        bucket.duration_ms += Number(t.duration_ms) || 0;
-      }
-      rollupRows = Array.from(rollupMap.values()).sort(
-        (a, b) =>
-          a.date.localeCompare(b.date) ||
-          a.owner_id.localeCompare(b.owner_id) ||
-          a.provider.localeCompare(b.provider) ||
-          a.model.localeCompare(b.model),
-      );
-    } else {
-      rollupRows = this.queryRollupRows({
-        fromDate: input.fromDate,
-        toDate: input.toDate,
-        memberId: input.memberId,
-      });
-    }
+    const rollupRows: RollupRow[] = usesTurnLevelFilter
+      ? this.queryTurnRollupsAggregated(rollupsFilter, input.utcOffsetMinutes)
+      : this.queryRollupRows({
+          fromDate: input.fromDate,
+          toDate: input.toDate,
+          memberId: input.memberId,
+        });
 
     const truncated = rollupRows.length > limitRows;
     const cappedRollupRows = rollupRows.slice(0, limitRows);
@@ -2492,7 +2675,7 @@ export class UsageLedger {
   } {
     const todayStr = formatLocalDate(options?.referenceNowMs ?? Date.now());
 
-    const memberStmt = this.db.prepare(`
+    const memberStmt = this.stmt(`
       SELECT
         owner_id,
         SUM(turns) AS turns_today,
@@ -2551,7 +2734,7 @@ export class UsageLedger {
       for (let i = 0; i < uniqueIds.length; i += chunkSize) {
         const chunk = uniqueIds.slice(i, i + chunkSize);
         const placeholders = chunk.map(() => "?").join(", ");
-        const wsStmt = this.db.prepare(`
+        const wsStmt = this.stmt(`
           SELECT
             workspace_id,
             COUNT(*) AS turns,
@@ -2575,7 +2758,7 @@ export class UsageLedger {
       return { memberToday, workspaceUsage };
     }
 
-    const allWsStmt = this.db.prepare(`
+    const allWsStmt = this.stmt(`
       SELECT
         workspace_id,
         COUNT(*) AS turns,
@@ -2600,15 +2783,13 @@ export class UsageLedger {
   markReadReceipt(input: MarkReadReceiptInput): ReadReceiptRecord {
     const nowMs = input.nowMs ?? Date.now();
     const nowIso = new Date(nowMs).toISOString();
-    const existingRow = this.db
-      .prepare(
-        `
+    const existingRow = this.stmt(
+      `
         SELECT reader_key, agent_id, workspace_id, completion_at, read_at, snooze_until, ack_issue_key, updated_at
         FROM member_read_receipts
         WHERE reader_key = ? AND agent_id = ?
       `,
-      )
-      .get(input.readerKey, input.agentId) as
+    ).get(input.readerKey, input.agentId) as
       | {
           reader_key: string;
           agent_id: string;
@@ -2653,7 +2834,7 @@ export class UsageLedger {
       snoozeUntil = null;
     }
 
-    const upsertStmt = this.db.prepare(`
+    const upsertStmt = this.stmt(`
       INSERT INTO member_read_receipts (
         reader_key, agent_id, workspace_id, completion_at, read_at, snooze_until, ack_issue_key, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -2666,12 +2847,8 @@ export class UsageLedger {
         updated_at = excluded.updated_at
     `);
 
-    const trimCapStmt = this.db.prepare(`
-      DELETE FROM member_read_receipts
-      WHERE rowid NOT IN (
-        SELECT rowid FROM member_read_receipts ORDER BY updated_at DESC LIMIT ?
-      )
-    `);
+    const shouldTrimCap =
+      this.receiptWritesSinceTrim === 0 || this.receiptWritesSinceTrim >= PRUNE_EVERY_N_WRITES;
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -2685,7 +2862,17 @@ export class UsageLedger {
         ackIssueKey,
         nowIso,
       );
-      trimCapStmt.run(MAX_READ_RECEIPTS);
+      if (shouldTrimCap) {
+        this.stmt(`
+          DELETE FROM member_read_receipts
+          WHERE rowid NOT IN (
+            SELECT rowid FROM member_read_receipts ORDER BY updated_at DESC LIMIT ?
+          )
+        `).run(MAX_READ_RECEIPTS);
+        this.receiptWritesSinceTrim = 1;
+      } else {
+        this.receiptWritesSinceTrim += 1;
+      }
       this.db.exec("COMMIT");
     } catch (err) {
       try {
@@ -2709,15 +2896,13 @@ export class UsageLedger {
   }
 
   getReadReceiptsForReader(readerKey: string): Map<string, ReadReceiptRecord> {
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
         SELECT reader_key, agent_id, workspace_id, completion_at, read_at, snooze_until, ack_issue_key, updated_at
         FROM member_read_receipts
         WHERE reader_key = ?
       `,
-      )
-      .all(readerKey) as Array<{
+    ).all(readerKey) as Array<{
       reader_key: string;
       agent_id: string;
       workspace_id: string | null;
@@ -2770,9 +2955,8 @@ export class UsageLedger {
       ...(lineageId ? { lineageId } : {}),
       ...(migratedTo ? { migratedTo } : {}),
     };
-    this.db
-      .prepare(
-        `
+    this.stmt(
+      `
         INSERT INTO workspace_handoffs (
           workspace_id, previous_owner_id, previous_owner_name,
           current_owner_id, current_owner_name, assigned_at,
@@ -2787,17 +2971,16 @@ export class UsageLedger {
           lineage_id = COALESCE(excluded.lineage_id, workspace_handoffs.lineage_id),
           migrated_to_json = excluded.migrated_to_json
       `,
-      )
-      .run(
-        record.workspaceId,
-        record.previousOwnerId,
-        record.previousOwnerName,
-        record.currentOwnerId,
-        record.currentOwnerName,
-        record.assignedAt,
-        lineageId,
-        migratedToJson,
-      );
+    ).run(
+      record.workspaceId,
+      record.previousOwnerId,
+      record.previousOwnerName,
+      record.currentOwnerId,
+      record.currentOwnerName,
+      record.assignedAt,
+      lineageId,
+      migratedToJson,
+    );
     return record;
   }
 
@@ -2806,9 +2989,9 @@ export class UsageLedger {
     if (!trimmed) {
       return;
     }
-    this.db
-      .prepare(`UPDATE workspace_handoffs SET migrated_to_json = NULL WHERE workspace_id = ?`)
-      .run(trimmed);
+    this.stmt(`UPDATE workspace_handoffs SET migrated_to_json = NULL WHERE workspace_id = ?`).run(
+      trimmed,
+    );
   }
 
   listWorkspaceHandoffs(workspaceIds?: readonly string[]): Map<string, WorkspaceHandoffRecord> {
@@ -2858,17 +3041,15 @@ export class UsageLedger {
       for (let i = 0; i < uniqueIds.length; i += chunkSize) {
         const chunk = uniqueIds.slice(i, i + chunkSize);
         const placeholders = chunk.map(() => "?").join(", ");
-        const rows = this.db
-          .prepare(
-            `
+        const rows = this.stmt(
+          `
             SELECT workspace_id, previous_owner_id, previous_owner_name,
                    current_owner_id, current_owner_name, assigned_at,
                    lineage_id, migrated_to_json
             FROM workspace_handoffs
             WHERE workspace_id IN (${placeholders})
           `,
-          )
-          .all(...chunk) as unknown as HandoffRow[];
+        ).all(...chunk) as unknown as HandoffRow[];
         for (const row of rows) {
           mapRow(row);
         }
@@ -2876,16 +3057,14 @@ export class UsageLedger {
       return result;
     }
 
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
         SELECT workspace_id, previous_owner_id, previous_owner_name,
                current_owner_id, current_owner_name, assigned_at,
                lineage_id, migrated_to_json
         FROM workspace_handoffs
       `,
-      )
-      .all() as unknown as HandoffRow[];
+    ).all() as unknown as HandoffRow[];
     for (const row of rows) {
       mapRow(row);
     }
@@ -2930,9 +3109,8 @@ export class UsageLedger {
     for (let i = 0; i < uniqueIds.length; i += chunkSize) {
       const chunk = uniqueIds.slice(i, i + chunkSize);
       const placeholders = chunk.map(() => "?").join(", ");
-      const rows = this.db
-        .prepare(
-          `
+      const rows = this.stmt(
+        `
           SELECT
             t.turn_id, t.timestamp, t.owner_id, t.owner_name,
             t.workspace_id, t.branch, t.agent_id, t.provider, t.model,
@@ -2948,8 +3126,7 @@ export class UsageLedger {
             GROUP BY agent_id
           ) latest ON latest.max_id = t.id
         `,
-        )
-        .all(...chunk) as unknown as TurnEventRow[];
+      ).all(...chunk) as unknown as TurnEventRow[];
       for (const row of rows) {
         result.set(row.agent_id, this.mapLatestTurnRow(row));
       }
@@ -2976,9 +3153,8 @@ export class UsageLedger {
     for (let i = 0; i < uniqueIds.length; i += chunkSize) {
       const chunk = uniqueIds.slice(i, i + chunkSize);
       const placeholders = chunk.map(() => "?").join(", ");
-      const rows = this.db
-        .prepare(
-          `
+      const rows = this.stmt(
+        `
           SELECT
             turn_id, timestamp, owner_id, owner_name,
             workspace_id, branch, agent_id, provider, model,
@@ -2996,8 +3172,7 @@ export class UsageLedger {
           WHERE rn <= ?
           ORDER BY agent_id, id DESC
         `,
-        )
-        .all(...chunk, safeLimit) as unknown as TurnEventRow[];
+      ).all(...chunk, safeLimit) as unknown as TurnEventRow[];
       for (const row of rows) {
         const list = result.get(row.agent_id) ?? [];
         list.push(this.mapLatestTurnRow(row));
@@ -3022,9 +3197,8 @@ export class UsageLedger {
       for (let i = 0; i < uniqueIds.length; i += chunkSize) {
         const chunk = uniqueIds.slice(i, i + chunkSize);
         const placeholders = chunk.map(() => "?").join(", ");
-        const rows = this.db
-          .prepare(
-            `
+        const rows = this.stmt(
+          `
             SELECT
               t.turn_id, t.timestamp, t.owner_id, t.owner_name,
               t.workspace_id, t.branch, t.agent_id, t.provider, t.model,
@@ -3040,8 +3214,7 @@ export class UsageLedger {
               GROUP BY workspace_id
             ) latest ON latest.max_id = t.id
           `,
-          )
-          .all(...chunk) as unknown as TurnEventRow[];
+        ).all(...chunk) as unknown as TurnEventRow[];
         for (const row of rows) {
           if (row.workspace_id) {
             result.set(row.workspace_id, this.mapLatestTurnRow(row));
@@ -3051,9 +3224,8 @@ export class UsageLedger {
       return result;
     }
 
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
         SELECT
           t.turn_id, t.timestamp, t.owner_id, t.owner_name,
           t.workspace_id, t.branch, t.agent_id, t.provider, t.model,
@@ -3069,8 +3241,7 @@ export class UsageLedger {
           GROUP BY workspace_id
         ) latest ON latest.max_id = t.id
       `,
-      )
-      .all() as unknown as TurnEventRow[];
+    ).all() as unknown as TurnEventRow[];
     for (const row of rows) {
       if (row.workspace_id) {
         result.set(row.workspace_id, this.mapLatestTurnRow(row));
@@ -3085,27 +3256,23 @@ export class UsageLedger {
     byWorkspace: Map<string, number>;
   } {
     const todayStr = formatLocalDate(referenceNowMs ?? Date.now());
-    const memberRows = this.db
-      .prepare(
-        `
+    const memberRows = this.stmt(
+      `
         SELECT owner_id, ROUND(SUM(cost_usd), 8) AS spent_usd
         FROM daily_rollups
         WHERE date = ?
         GROUP BY owner_id
       `,
-      )
-      .all(todayStr) as Array<{ owner_id: string; spent_usd: number | null }>;
+    ).all(todayStr) as Array<{ owner_id: string; spent_usd: number | null }>;
 
-    const wsRows = this.db
-      .prepare(
-        `
+    const wsRows = this.stmt(
+      `
         SELECT workspace_id, ROUND(SUM(cost_usd), 8) AS spent_usd
         FROM turn_events
         WHERE date = ? AND workspace_id IS NOT NULL
         GROUP BY workspace_id
       `,
-      )
-      .all(todayStr) as Array<{ workspace_id: string; spent_usd: number | null }>;
+    ).all(todayStr) as Array<{ workspace_id: string; spent_usd: number | null }>;
 
     const byMember = new Map<string, number>();
     for (const row of memberRows) {
@@ -3120,23 +3287,21 @@ export class UsageLedger {
 
   claimBudgetAlertOnce(input: ClaimBudgetAlertInput): boolean {
     const triggeredAt = input.triggeredAt ?? new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `
+    const res = this.stmt(
+      `
         INSERT OR IGNORE INTO budget_alert_events (
           date, scope_kind, scope_id, level, triggered_at, spent_usd, limit_usd
         ) VALUES (?, ?, ?, ?, ?, ?, ?)
       `,
-      )
-      .run(
-        input.date,
-        input.scopeKind,
-        input.scopeId,
-        input.level,
-        triggeredAt,
-        roundUsd(input.spentUsd),
-        roundUsd(input.limitUsd),
-      );
+    ).run(
+      input.date,
+      input.scopeKind,
+      input.scopeId,
+      input.level,
+      triggeredAt,
+      roundUsd(input.spentUsd),
+      roundUsd(input.limitUsd),
+    );
     const claimed = Number(res.changes) > 0;
     if (claimed) {
       const riskLevel: AuditRiskLevel = input.level === "limit_100" ? "high" : "medium";
@@ -3228,11 +3393,15 @@ export class UsageLedger {
     const refMs = input.referenceNowMs ?? Math.max(Date.now(), tsMs);
     const cutoffDate = computeCutoffDateLocal(refMs, this.effectiveAuditRetentionDays());
 
+    const shouldPruneAudit =
+      this.auditWritesSincePrune === 0 ||
+      this.auditWritesSincePrune >= PRUNE_EVERY_N_WRITES ||
+      cutoffDate !== this.lastAuditPruneCutoffDate;
+
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      this.db
-        .prepare(
-          `
+      this.stmt(
+        `
           INSERT INTO audit_events (
             audit_id, timestamp, date, category, action, risk_level, actor_source,
             actor_id, actor_name, device_reader_id,
@@ -3241,29 +3410,34 @@ export class UsageLedger {
             is_cross_member, is_persistent, summary, detail
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
-        )
-        .run(
-          auditId,
-          timestamp,
-          date,
-          input.category,
-          input.action,
-          input.riskLevel,
-          input.actorSource,
-          input.actorId?.trim() || null,
-          input.actorName?.trim() || null,
-          input.deviceReaderId?.trim() || null,
-          input.targetOwnerId?.trim() || null,
-          input.targetOwnerName?.trim() || null,
-          input.workspaceId?.trim() || null,
-          input.agentId?.trim() || null,
-          input.requestId?.trim() || null,
-          input.isCrossMember ? 1 : 0,
-          input.isPersistent ? 1 : 0,
-          summary,
-          detail,
-        );
-      this.db.prepare(`DELETE FROM audit_events WHERE date < ?`).run(cutoffDate);
+      ).run(
+        auditId,
+        timestamp,
+        date,
+        input.category,
+        input.action,
+        input.riskLevel,
+        input.actorSource,
+        input.actorId?.trim() || null,
+        input.actorName?.trim() || null,
+        input.deviceReaderId?.trim() || null,
+        input.targetOwnerId?.trim() || null,
+        input.targetOwnerName?.trim() || null,
+        input.workspaceId?.trim() || null,
+        input.agentId?.trim() || null,
+        input.requestId?.trim() || null,
+        input.isCrossMember ? 1 : 0,
+        input.isPersistent ? 1 : 0,
+        summary,
+        detail,
+      );
+      if (shouldPruneAudit) {
+        this.stmt(`DELETE FROM audit_events WHERE date < ?`).run(cutoffDate);
+        this.lastAuditPruneCutoffDate = cutoffDate;
+        this.auditWritesSincePrune = 1;
+      } else {
+        this.auditWritesSincePrune += 1;
+      }
       this.db.exec("COMMIT");
     } catch (err) {
       try {
@@ -3381,9 +3555,8 @@ export class UsageLedger {
     );
 
     const existing = requestId
-      ? (this.db
-          .prepare(
-            `
+      ? (this.stmt(
+          `
             SELECT
               audit_id, timestamp, date, category, action, risk_level, actor_source,
               actor_id, actor_name, device_reader_id,
@@ -3395,8 +3568,7 @@ export class UsageLedger {
             ORDER BY id DESC
             LIMIT 1
           `,
-          )
-          .get(requestId) as unknown as AuditEventRow | undefined)
+        ).get(requestId) as unknown as AuditEventRow | undefined)
       : undefined;
 
     if (existing) {
@@ -3509,9 +3681,8 @@ export class UsageLedger {
       const nextTargetOwnerName = input.targetOwnerName?.trim() || existing.target_owner_name;
       const nextWorkspaceId = input.workspaceId?.trim() || existing.workspace_id;
 
-      this.db
-        .prepare(
-          `
+      this.stmt(
+        `
           UPDATE audit_events
           SET category = ?,
               action = ?,
@@ -3529,24 +3700,23 @@ export class UsageLedger {
               detail = ?
           WHERE audit_id = ?
         `,
-        )
-        .run(
-          nextCategory,
-          nextAction,
-          nextRisk,
-          nextSource,
-          nextActorId,
-          nextActorName,
-          nextDeviceId,
-          nextTargetOwnerId,
-          nextTargetOwnerName,
-          nextWorkspaceId,
-          nextCross,
-          nextPersistent,
-          nextSummary,
-          nextDetail,
-          existing.audit_id,
-        );
+      ).run(
+        nextCategory,
+        nextAction,
+        nextRisk,
+        nextSource,
+        nextActorId,
+        nextActorName,
+        nextDeviceId,
+        nextTargetOwnerId,
+        nextTargetOwnerName,
+        nextWorkspaceId,
+        nextCross,
+        nextPersistent,
+        nextSummary,
+        nextDetail,
+        existing.audit_id,
+      );
 
       return this.mapAuditEventRow({
         ...existing,
@@ -3662,16 +3832,14 @@ export class UsageLedger {
     const offset = Math.max(0, input.offset ?? 0);
 
     const riskScope = this.buildAuditWhereClause(input, { includeRiskFilter: false });
-    const riskRows = this.db
-      .prepare(
-        `
+    const riskRows = this.stmt(
+      `
         SELECT risk_level, COUNT(*) AS cnt
         FROM audit_events
         ${riskScope.whereSql}
         GROUP BY risk_level
       `,
-      )
-      .all(...riskScope.params) as Array<{ risk_level: string; cnt: number | null }>;
+    ).all(...riskScope.params) as Array<{ risk_level: string; cnt: number | null }>;
 
     const countsByRisk: AuditRiskCounts = { high: 0, medium: 0, info: 0 };
     for (const r of riskRows) {
@@ -3682,14 +3850,13 @@ export class UsageLedger {
     }
 
     const fullScope = this.buildAuditWhereClause(input, { includeRiskFilter: true });
-    const totalRow = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM audit_events ${fullScope.whereSql}`)
-      .get(...fullScope.params) as { cnt?: number | null } | undefined;
+    const totalRow = this.stmt(
+      `SELECT COUNT(*) AS cnt FROM audit_events ${fullScope.whereSql}`,
+    ).get(...fullScope.params) as { cnt?: number | null } | undefined;
     const totalCount = toNonNegInt(Number(totalRow?.cnt) || 0);
 
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
         SELECT
           audit_id, timestamp, date, category, action, risk_level, actor_source,
           actor_id, actor_name, device_reader_id,
@@ -3702,8 +3869,7 @@ export class UsageLedger {
         LIMIT ?
         OFFSET ?
       `,
-      )
-      .all(...fullScope.params, limit, offset) as unknown as AuditEventRow[];
+    ).all(...fullScope.params, limit, offset) as unknown as AuditEventRow[];
 
     const events = rows.map((row) => this.mapAuditEventRow(row));
     return {
@@ -3718,14 +3884,13 @@ export class UsageLedger {
     const format = input.format ?? "csv";
     const limitRows = Math.max(1, Math.min(MAX_EXPORT_ROWS, input.limitRows ?? MAX_EXPORT_ROWS));
     const fullScope = this.buildAuditWhereClause(input, { includeRiskFilter: true });
-    const totalRow = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM audit_events ${fullScope.whereSql}`)
-      .get(...fullScope.params) as { cnt?: number | null } | undefined;
+    const totalRow = this.stmt(
+      `SELECT COUNT(*) AS cnt FROM audit_events ${fullScope.whereSql}`,
+    ).get(...fullScope.params) as { cnt?: number | null } | undefined;
     const totalCount = toNonNegInt(Number(totalRow?.cnt) || 0);
 
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
         SELECT
           audit_id, timestamp, date, category, action, risk_level, actor_source,
           actor_id, actor_name, device_reader_id,
@@ -3737,8 +3902,7 @@ export class UsageLedger {
         ORDER BY timestamp DESC, id DESC
         LIMIT ?
       `,
-      )
-      .all(...fullScope.params, limitRows) as unknown as AuditEventRow[];
+    ).all(...fullScope.params, limitRows) as unknown as AuditEventRow[];
 
     const events = rows.map((row) => this.mapAuditEventRow(row));
     const truncated = totalCount > events.length;
@@ -3938,10 +4102,10 @@ export class UsageLedger {
     const targetHostId = input.targetHostId?.trim() || null;
     const targetWorkspaceId = input.targetWorkspaceId?.trim() || null;
 
-    const maxSeqStmt = this.db.prepare(
+    const maxSeqStmt = this.stmt(
       `SELECT COALESCE(MAX(seq), 0) AS max_seq FROM handoff_events WHERE workspace_id = ?`,
     );
-    const insertEventStmt = this.db.prepare(`
+    const insertEventStmt = this.stmt(`
       INSERT INTO handoff_events (
         handoff_id, workspace_id, seq, action_kind, status,
         from_owner_id, from_owner_name, from_team_id,
@@ -3958,7 +4122,7 @@ export class UsageLedger {
         ?, ?, ?, ?
       )
     `);
-    const upsertLegacyStmt = this.db.prepare(`
+    const upsertLegacyStmt = this.stmt(`
       INSERT INTO workspace_handoffs (
         workspace_id, previous_owner_id, previous_owner_name,
         current_owner_id, current_owner_name, assigned_at, lineage_id
@@ -4061,9 +4225,8 @@ export class UsageLedger {
       return [];
     }
     const limit = Math.max(1, Math.min(100, Math.trunc(options?.limit ?? 50)));
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
         SELECT
           handoff_id, workspace_id, seq, action_kind, status,
           from_owner_id, from_owner_name, from_team_id,
@@ -4076,8 +4239,7 @@ export class UsageLedger {
         ORDER BY seq DESC, created_at DESC
         LIMIT ?
       `,
-      )
-      .all(trimmedId, limit) as unknown as HandoffEventRow[];
+    ).all(trimmedId, limit) as unknown as HandoffEventRow[];
     return rows.map((row) => this.mapHandoffEventRow(row));
   }
 
@@ -4101,9 +4263,8 @@ export class UsageLedger {
       for (let i = 0; i < uniqueIds.length; i += chunkSize) {
         const chunk = uniqueIds.slice(i, i + chunkSize);
         const placeholders = chunk.map(() => "?").join(", ");
-        const rows = this.db
-          .prepare(
-            `
+        const rows = this.stmt(
+          `
             SELECT
               e.handoff_id, e.workspace_id, e.seq, e.action_kind, e.status,
               e.from_owner_id, e.from_owner_name, e.from_team_id,
@@ -4119,8 +4280,7 @@ export class UsageLedger {
               GROUP BY workspace_id
             ) latest ON latest.workspace_id = e.workspace_id AND latest.max_seq = e.seq
           `,
-          )
-          .all(...chunk) as unknown as HandoffEventRow[];
+        ).all(...chunk) as unknown as HandoffEventRow[];
         for (const row of rows) {
           result.set(row.workspace_id, this.mapHandoffEventRow(row));
         }
@@ -4128,9 +4288,8 @@ export class UsageLedger {
       return result;
     }
 
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
         SELECT
           e.handoff_id, e.workspace_id, e.seq, e.action_kind, e.status,
           e.from_owner_id, e.from_owner_name, e.from_team_id,
@@ -4145,8 +4304,7 @@ export class UsageLedger {
           GROUP BY workspace_id
         ) latest ON latest.workspace_id = e.workspace_id AND latest.max_seq = e.seq
       `,
-      )
-      .all() as unknown as HandoffEventRow[];
+    ).all() as unknown as HandoffEventRow[];
     for (const row of rows) {
       result.set(row.workspace_id, this.mapHandoffEventRow(row));
     }
@@ -4258,13 +4416,11 @@ export class UsageLedger {
       (a, b) => a.seq - b.seq || compareIsoTimestamps(a.createdAt, b.createdAt),
     );
 
-    const checkEventStmt = this.db.prepare(
-      `SELECT 1 AS found FROM handoff_events WHERE handoff_id = ?`,
-    );
-    const maxSeqStmt = this.db.prepare(
+    const checkEventStmt = this.stmt(`SELECT 1 AS found FROM handoff_events WHERE handoff_id = ?`);
+    const maxSeqStmt = this.stmt(
       `SELECT COALESCE(MAX(seq), 0) AS max_seq FROM handoff_events WHERE workspace_id = ?`,
     );
-    const insertEventStmt = this.db.prepare(`
+    const insertEventStmt = this.stmt(`
       INSERT INTO handoff_events (
         handoff_id, workspace_id, seq, action_kind, status,
         from_owner_id, from_owner_name, from_team_id,
@@ -4281,7 +4437,7 @@ export class UsageLedger {
         ?, ?, ?, ?
       )
     `);
-    const upsertLegacyStmt = this.db.prepare(`
+    const upsertLegacyStmt = this.stmt(`
       INSERT INTO workspace_handoffs (
         workspace_id, previous_owner_id, previous_owner_name,
         current_owner_id, current_owner_name, assigned_at,
@@ -4296,16 +4452,16 @@ export class UsageLedger {
         lineage_id = COALESCE(excluded.lineage_id, workspace_handoffs.lineage_id),
         migrated_to_json = NULL
     `);
-    const clearLegacyMigrationStmt = this.db.prepare(`
+    const clearLegacyMigrationStmt = this.stmt(`
       UPDATE workspace_handoffs
       SET migrated_to_json = NULL,
           lineage_id = COALESCE(?, lineage_id)
       WHERE workspace_id = ?
     `);
-    const checkAnnStmt = this.db.prepare(
+    const checkAnnStmt = this.stmt(
       `SELECT workspace_id, status, created_at, resolved_at FROM handoff_annotations WHERE annotation_id = ?`,
     );
-    const insertAnnStmt = this.db.prepare(`
+    const insertAnnStmt = this.stmt(`
       INSERT INTO handoff_annotations (
         annotation_id, workspace_id, handoff_id,
         anchor_type, anchor_key, kind, status,
@@ -4314,7 +4470,7 @@ export class UsageLedger {
         created_at, resolved_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
-    const updateAnnResolvedStmt = this.db.prepare(`
+    const updateAnnResolvedStmt = this.stmt(`
       UPDATE handoff_annotations
       SET status = ?,
           resolution_note = ?,
@@ -4576,9 +4732,8 @@ export class UsageLedger {
     const errorCode = record.errorCode ?? null;
     const message = record.message ?? null;
 
-    this.db
-      .prepare(
-        `
+    this.stmt(
+      `
         INSERT INTO cross_host_transfers (
           transfer_id, status, import_result_json, error_code, message, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?)
@@ -4589,8 +4744,7 @@ export class UsageLedger {
           message = excluded.message,
           updated_at = excluded.updated_at
       `,
-      )
-      .run(record.transferId, record.status, importResultJson, errorCode, message, updatedAt);
+    ).run(record.transferId, record.status, importResultJson, errorCode, message, updatedAt);
 
     return {
       transferId: record.transferId,
@@ -4605,15 +4759,13 @@ export class UsageLedger {
   getCrossHostTransfer(transferId: string): CrossHostTransferRecord | null {
     const trimmed = transferId.trim();
     if (!trimmed) return null;
-    const row = this.db
-      .prepare(
-        `
+    const row = this.stmt(
+      `
         SELECT transfer_id, status, import_result_json, error_code, message, updated_at
         FROM cross_host_transfers
         WHERE transfer_id = ?
       `,
-      )
-      .get(trimmed) as
+    ).get(trimmed) as
       | {
           transfer_id: string;
           status: string;
@@ -4664,9 +4816,8 @@ export class UsageLedger {
     const committedAt = record.committedAt?.trim() || new Date().toISOString();
     const migratedToJson = JSON.stringify(record.migratedTo);
     const eventJson = record.event ? JSON.stringify(record.event) : null;
-    this.db
-      .prepare(
-        `
+    this.stmt(
+      `
         INSERT INTO cross_host_source_commits (
           transfer_id, workspace_id, archived, migrated_to_json, event_json, committed_at
         ) VALUES (?, ?, ?, ?, ?, ?)
@@ -4677,15 +4828,14 @@ export class UsageLedger {
           event_json = COALESCE(excluded.event_json, cross_host_source_commits.event_json),
           committed_at = excluded.committed_at
       `,
-      )
-      .run(
-        record.transferId,
-        record.workspaceId,
-        record.archived ? 1 : 0,
-        migratedToJson,
-        eventJson,
-        committedAt,
-      );
+    ).run(
+      record.transferId,
+      record.workspaceId,
+      record.archived ? 1 : 0,
+      migratedToJson,
+      eventJson,
+      committedAt,
+    );
     return {
       transferId: record.transferId,
       workspaceId: record.workspaceId,
@@ -4699,15 +4849,13 @@ export class UsageLedger {
   getCrossHostSourceCommit(transferId: string): CrossHostSourceCommitRecord | null {
     const trimmed = transferId.trim();
     if (!trimmed) return null;
-    const row = this.db
-      .prepare(
-        `
+    const row = this.stmt(
+      `
         SELECT transfer_id, workspace_id, archived, migrated_to_json, event_json, committed_at
         FROM cross_host_source_commits
         WHERE transfer_id = ?
       `,
-      )
-      .get(trimmed) as
+    ).get(trimmed) as
       | {
           transfer_id: string;
           workspace_id: string;
@@ -4774,9 +4922,8 @@ export class UsageLedger {
     const authorTeamId = normalizeTeamSlug(input.authorTeamId);
     const createdAt = input.createdAt?.trim() || new Date().toISOString();
 
-    this.db
-      .prepare(
-        `
+    this.stmt(
+      `
         INSERT INTO handoff_annotations (
           annotation_id, workspace_id, handoff_id,
           anchor_type, anchor_key, kind, status,
@@ -4785,20 +4932,19 @@ export class UsageLedger {
           created_at, resolved_at
         ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL)
       `,
-      )
-      .run(
-        annotationId,
-        workspaceId,
-        handoffId,
-        input.anchorType,
-        anchorKey,
-        input.kind,
-        authorId,
-        authorName,
-        authorTeamId,
-        body,
-        createdAt,
-      );
+    ).run(
+      annotationId,
+      workspaceId,
+      handoffId,
+      input.anchorType,
+      anchorKey,
+      input.kind,
+      authorId,
+      authorName,
+      authorTeamId,
+      body,
+      createdAt,
+    );
 
     return {
       annotationId,
@@ -4826,9 +4972,8 @@ export class UsageLedger {
       return null;
     }
 
-    const existing = this.db
-      .prepare(
-        `
+    const existing = this.stmt(
+      `
         SELECT
           annotation_id, workspace_id, handoff_id,
           anchor_type, anchor_key, kind, status,
@@ -4838,8 +4983,7 @@ export class UsageLedger {
         FROM handoff_annotations
         WHERE annotation_id = ?
       `,
-      )
-      .get(annotationId) as unknown as HandoffAnnotationRow | undefined;
+    ).get(annotationId) as unknown as HandoffAnnotationRow | undefined;
 
     if (!existing) {
       return null;
@@ -4857,9 +5001,8 @@ export class UsageLedger {
         MAX_HANDOFF_RESOLUTION_NOTE_CODE_POINTS,
       );
 
-      this.db
-        .prepare(
-          `
+      this.stmt(
+        `
           UPDATE handoff_annotations
           SET status = 'resolved',
               resolution_note = ?,
@@ -4868,8 +5011,7 @@ export class UsageLedger {
               resolved_at = ?
           WHERE annotation_id = ?
         `,
-        )
-        .run(resolutionNote, resolvedById, resolvedByName, resolvedAt, annotationId);
+      ).run(resolutionNote, resolvedById, resolvedByName, resolvedAt, annotationId);
 
       return this.mapHandoffAnnotationRow({
         ...existing,
@@ -4882,9 +5024,8 @@ export class UsageLedger {
     }
 
     // Reopen annotation
-    this.db
-      .prepare(
-        `
+    this.stmt(
+      `
         UPDATE handoff_annotations
         SET status = 'open',
             resolution_note = NULL,
@@ -4893,8 +5034,7 @@ export class UsageLedger {
             resolved_at = NULL
         WHERE annotation_id = ?
       `,
-      )
-      .run(annotationId);
+    ).run(annotationId);
 
     return this.mapHandoffAnnotationRow({
       ...existing,
@@ -4916,9 +5056,8 @@ export class UsageLedger {
     }
 
     if (options?.status) {
-      const rows = this.db
-        .prepare(
-          `
+      const rows = this.stmt(
+        `
           SELECT
             annotation_id, workspace_id, handoff_id,
             anchor_type, anchor_key, kind, status,
@@ -4929,14 +5068,12 @@ export class UsageLedger {
           WHERE workspace_id = ? AND status = ?
           ORDER BY created_at ASC, rowid ASC
         `,
-        )
-        .all(trimmedId, options.status) as unknown as HandoffAnnotationRow[];
+      ).all(trimmedId, options.status) as unknown as HandoffAnnotationRow[];
       return rows.map((row) => this.mapHandoffAnnotationRow(row));
     }
 
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
         SELECT
           annotation_id, workspace_id, handoff_id,
           anchor_type, anchor_key, kind, status,
@@ -4947,8 +5084,7 @@ export class UsageLedger {
         WHERE workspace_id = ?
         ORDER BY created_at ASC, rowid ASC
       `,
-      )
-      .all(trimmedId) as unknown as HandoffAnnotationRow[];
+    ).all(trimmedId) as unknown as HandoffAnnotationRow[];
     return rows.map((row) => this.mapHandoffAnnotationRow(row));
   }
 
@@ -4980,9 +5116,8 @@ export class UsageLedger {
       for (let i = 0; i < uniqueIds.length; i += chunkSize) {
         const chunk = uniqueIds.slice(i, i + chunkSize);
         const placeholders = chunk.map(() => "?").join(", ");
-        const rows = this.db
-          .prepare(
-            `
+        const rows = this.stmt(
+          `
             SELECT
               workspace_id,
               COUNT(*) AS open_count,
@@ -4991,8 +5126,7 @@ export class UsageLedger {
             WHERE status = 'open' AND workspace_id IN (${placeholders})
             GROUP BY workspace_id
           `,
-          )
-          .all(...chunk) as unknown as CountRow[];
+        ).all(...chunk) as unknown as CountRow[];
         for (const row of rows) {
           mapRow(row);
         }
@@ -5000,9 +5134,8 @@ export class UsageLedger {
       return result;
     }
 
-    const rows = this.db
-      .prepare(
-        `
+    const rows = this.stmt(
+      `
         SELECT
           workspace_id,
           COUNT(*) AS open_count,
@@ -5011,8 +5144,7 @@ export class UsageLedger {
         WHERE status = 'open'
         GROUP BY workspace_id
       `,
-      )
-      .all() as unknown as CountRow[];
+    ).all() as unknown as CountRow[];
     for (const row of rows) {
       mapRow(row);
     }
@@ -5029,6 +5161,9 @@ export class UsageLedger {
   }
 
   close(): void {
+    this.stmtCache.clear();
+    this.commitCache.clear();
+    this.commonRepoDirCache.clear();
     if (this.db.isOpen) {
       this.db.close();
     }

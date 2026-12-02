@@ -186,12 +186,34 @@ export default function contribute(
   let cachedHostId: string | null = null;
   let cachedHostLabel: string | null = null;
   const hostLabelsById = new Map<string, string>();
-  let snapshotCache: { expiresAt: number; value: TeamCollabSidebarSnapshotOutput } | null = null;
+  let snapshotCache: {
+    expiresAt: number;
+    briefsDirty: boolean;
+    briefsVersion: number;
+    activeWorkspaces: Array<{
+      id: string;
+      workspaceDirectory?: string | null;
+      projectRootPath?: string | null;
+      workspaceKind?: string | null;
+      branch?: string | null;
+      metadata?: unknown;
+    }>;
+    value: TeamCollabSidebarSnapshotOutput;
+  } | null = null;
   let snapshotGeneration = 0;
+  let briefsEpoch = 0;
 
   const invalidateSnapshotCache = () => {
     snapshotGeneration += 1;
     snapshotCache = null;
+  };
+
+  const markSnapshotBriefsDirty = () => {
+    briefsEpoch += 1;
+    if (snapshotCache) {
+      snapshotCache.briefsDirty = true;
+      snapshotCache.briefsVersion = briefsEpoch;
+    }
   };
 
   const getPolicies = (): TeamCollabPolicies => ({
@@ -734,11 +756,42 @@ export default function contribute(
     const isUnfiltered = requestedWorkspaceIds === undefined;
 
     if (isUnfiltered && snapshotCache && snapshotCache.expiresAt > Date.now()) {
-      return {
-        ...snapshotCache.value,
-        labelColors: labelColorsReader.read(),
-        savedViews: savedViewsStore.list(),
-      };
+      const genAtCacheRead = snapshotGeneration;
+      let refreshedValue: TeamCollabSidebarSnapshotOutput | null = null;
+      for (
+        let attempt = 0;
+        attempt < 2 && snapshotCache && snapshotCache.briefsDirty;
+        attempt += 1
+      ) {
+        const versionAtRead = snapshotCache.briefsVersion;
+        const { memberToday, workspaceUsage } = usageLedger.querySidebarBriefs();
+        const budgetStatuses = triageMonitor.computeBudgetStatuses();
+        const handoffs = await triageMonitor.buildWorkspaceHandoffBriefs(
+          snapshotCache.activeWorkspaces,
+        );
+        if (!snapshotCache || snapshotGeneration !== genAtCacheRead) {
+          break;
+        }
+        refreshedValue = {
+          ...snapshotCache.value,
+          memberToday,
+          workspaceUsage,
+          budgetStatuses,
+          handoffs,
+        };
+        if (snapshotCache.briefsVersion === versionAtRead) {
+          snapshotCache.value = refreshedValue;
+          snapshotCache.briefsDirty = false;
+          break;
+        }
+      }
+      if (snapshotCache && snapshotGeneration === genAtCacheRead) {
+        return {
+          ...(refreshedValue ?? snapshotCache.value),
+          labelColors: labelColorsReader.read(),
+          savedViews: savedViewsStore.list(),
+        };
+      }
     }
 
     const genAtStart = snapshotGeneration;
@@ -777,6 +830,7 @@ export default function contribute(
 
     const policies = getPolicies();
     const members = secretStore.getEffectiveRoster(cachedSettings.members);
+    const briefsEpochAtQuery = briefsEpoch;
     const { memberToday, workspaceUsage } = usageLedger.querySidebarBriefs({
       workspaceIds: requestedWorkspaceIds,
     });
@@ -802,6 +856,9 @@ export default function contribute(
     if (isUnfiltered && genAtStart === snapshotGeneration) {
       snapshotCache = {
         expiresAt: Date.now() + SIDEBAR_SNAPSHOT_CACHE_TTL_MS,
+        briefsDirty: briefsEpoch !== briefsEpochAtQuery,
+        briefsVersion: briefsEpoch,
+        activeWorkspaces,
         value: baseSnapshot,
       };
     }
@@ -1475,19 +1532,37 @@ export default function contribute(
     return crossHostHandoff.startTransfer(input, paseo);
   });
 
+  let lastUsageRepoSyncAtMs = 0;
+  let inFlightUsageRepoSync: Promise<void> | null = null;
+
   // 5. Usage Query RPC
   server.handle(teamCollabUsageQueryRpc, async (input, { paseo }) => {
-    try {
-      const entries = await listAllWorkspaces(paseo);
-      for (const ws of entries) {
-        if (ws.archivingAt) continue;
-        const dir = ws.workspaceDirectory ?? ws.projectRootPath;
-        if (dir) {
-          usageLedger.registerRepoDirectory(dir);
+    const now = Date.now();
+    if (inFlightUsageRepoSync) {
+      await inFlightUsageRepoSync;
+    } else if (now - lastUsageRepoSyncAtMs >= 30_000) {
+      let syncTask: Promise<void> | null = null;
+      syncTask = (async () => {
+        try {
+          const entries = await listAllWorkspaces(paseo);
+          for (const ws of entries) {
+            if (ws.archivingAt) continue;
+            const dir = ws.workspaceDirectory ?? ws.projectRootPath;
+            if (dir) {
+              usageLedger.registerRepoDirectory(dir);
+            }
+          }
+          lastUsageRepoSyncAtMs = Date.now();
+        } catch {
+          // Ignore workspace discovery errors during query
+        } finally {
+          if (inFlightUsageRepoSync === syncTask) {
+            inFlightUsageRepoSync = null;
+          }
         }
-      }
-    } catch {
-      // Ignore workspace discovery errors during query
+      })();
+      inFlightUsageRepoSync = syncTask;
+      await syncTask;
     }
     const result = await usageLedger.queryUsage(input);
     return {
@@ -1870,7 +1945,14 @@ export default function contribute(
     if (context.paseo?.agents?.ref) {
       try {
         const handle = context.paseo.agents.ref(agent.id);
-        const refreshed = await handle.refresh().catch(() => null);
+        const [refreshed, fetchedTimeline] = await Promise.all([
+          handle.refresh().catch(() => null),
+          handle.timeline?.refetch
+            ? handle.timeline
+                .refetch({ direction: "tail", limit: 1, wholeTurns: true })
+                .catch(() => null)
+            : Promise.resolve(null),
+        ]);
         const snap = refreshed?.agent ?? handle.current?.() ?? null;
         currentUsage = snap?.lastUsage ?? undefined;
         model = snap?.model ?? snap?.runtimeInfo?.model ?? null;
@@ -1883,12 +1965,7 @@ export default function contribute(
         if (snap?.title) {
           snapTitle = snap.title;
         }
-
-        if (handle.timeline?.refetch) {
-          timelinePage = await handle.timeline
-            .refetch({ direction: "tail", limit: 1, wholeTurns: true })
-            .catch(() => null);
-        }
+        timelinePage = fetchedTimeline;
       } catch {
         // Ignore snapshot/timeline inspection errors
       }
@@ -2011,7 +2088,7 @@ export default function contribute(
     }
 
     triageMonitor.bumpRevision();
-    invalidateSnapshotCache();
+    markSnapshotBriefsDirty();
 
     // If workspace owner changed while this turn was running, reload session now for the next turn
     await attributionGuard.handleAgentTurnAfterReloadIfNeeded(agent.id, context.paseo);

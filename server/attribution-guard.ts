@@ -967,6 +967,9 @@ export class AttributionGuard {
 
   private readonly workspaceById = new Map<string, CachedWorkspaceEntry>();
   private readonly workspaceIdsByCwd = new Map<string, Set<string>>();
+  private readonly negativeCwdCache = new Map<string, number>();
+  private inFlightWorkspaceSync: Promise<void> | null = null;
+  private inFlightWorkspaceSyncWithLabels = false;
   private readonly agentOwnerById = new Map<string, WorkspaceOwnerMetadata | null>();
   private readonly agentLabelsById = new Map<string, Record<string, string>>();
   private readonly explicitlyClearedAgentIds = new Set<string>();
@@ -1103,6 +1106,7 @@ export class AttributionGuard {
       migratedTo,
     });
     if (normalizedCwd) {
+      this.negativeCwdCache.delete(normalizedCwd);
       let idSet = this.workspaceIdsByCwd.get(normalizedCwd);
       if (!idSet) {
         idSet = new Set<string>();
@@ -1196,32 +1200,64 @@ export class AttributionGuard {
     }
   }
 
-  private async syncWorkspacesFromDaemon(paseo?: PaseoApiType | null): Promise<void> {
+  private async syncWorkspacesFromDaemon(
+    paseo?: PaseoApiType | null,
+    options?: { syncLabels?: boolean },
+  ): Promise<void> {
     if (!paseo?.workspaces?.list) return;
-    try {
-      const listed = await paseo.workspaces.list();
-      for (const entry of listed.entries ?? []) {
-        if (entry.archivingAt) {
-          this.forgetWorkspace(entry.id);
-          continue;
-        }
-        const wsCwd = entry.workspaceDirectory ?? entry.projectRootPath;
-        if (!wsCwd) continue;
-        const owner = parseWorkspaceOwnerMetadata(entry.metadata);
-        const pendingTeam = parseWorkspacePendingTeamMetadata(entry.metadata);
-        const migratedTo = parseWorkspaceMigratedToMetadata(entry.metadata);
-        this.cacheWorkspace(entry.id, wsCwd, owner, pendingTeam, migratedTo);
-        await this.syncWorkspaceOwnerLabel(
-          entry.id,
-          owner,
-          (entry as { labels?: readonly unknown[] }).labels,
-          paseo,
-          pendingTeam,
-        );
+    const shouldSyncLabels = options?.syncLabels !== false;
+    while (this.inFlightWorkspaceSync) {
+      const coveredLabels = this.inFlightWorkspaceSyncWithLabels;
+      await this.inFlightWorkspaceSync;
+      if (!shouldSyncLabels || coveredLabels) {
+        return;
       }
-    } catch {
-      // Ignore daemon workspace listing failure
     }
+
+    const run = (async () => {
+      try {
+        const listed = await paseo.workspaces.list!();
+        const labelRepairTasks: Array<Promise<void>> = [];
+        for (const entry of listed.entries ?? []) {
+          if (entry.archivingAt) {
+            this.forgetWorkspace(entry.id);
+            continue;
+          }
+          const wsCwd = entry.workspaceDirectory ?? entry.projectRootPath;
+          if (!wsCwd) continue;
+          const owner = parseWorkspaceOwnerMetadata(entry.metadata);
+          const pendingTeam = parseWorkspacePendingTeamMetadata(entry.metadata);
+          const migratedTo = parseWorkspaceMigratedToMetadata(entry.metadata);
+          this.cacheWorkspace(entry.id, wsCwd, owner, pendingTeam, migratedTo);
+          if (shouldSyncLabels) {
+            labelRepairTasks.push(
+              this.syncWorkspaceOwnerLabel(
+                entry.id,
+                owner,
+                (entry as { labels?: readonly unknown[] }).labels,
+                paseo,
+                pendingTeam,
+              ),
+            );
+          }
+        }
+        if (labelRepairTasks.length > 0) {
+          await Promise.allSettled(labelRepairTasks);
+        }
+      } catch {
+        // Ignore daemon workspace listing failure
+      }
+    })();
+
+    const tracked = run.finally(() => {
+      if (this.inFlightWorkspaceSync === tracked) {
+        this.inFlightWorkspaceSync = null;
+        this.inFlightWorkspaceSyncWithLabels = false;
+      }
+    });
+    this.inFlightWorkspaceSyncWithLabels = shouldSyncLabels;
+    this.inFlightWorkspaceSync = tracked;
+    await tracked;
   }
 
   private async lookupWorkspaceById(
@@ -1260,8 +1296,26 @@ export class AttributionGuard {
     if (cached) {
       return cached;
     }
-    await this.syncWorkspacesFromDaemon(paseo);
-    return this.pickCachedWorkspaceForCwd(normTarget);
+    const now = Date.now();
+    const negExpiresAt = this.negativeCwdCache.get(normTarget);
+    if (negExpiresAt !== undefined && negExpiresAt > now) {
+      return null;
+    }
+    if (negExpiresAt !== undefined) {
+      this.negativeCwdCache.delete(normTarget);
+    }
+    await this.syncWorkspacesFromDaemon(paseo, { syncLabels: false });
+    const resolved = this.pickCachedWorkspaceForCwd(normTarget);
+    if (!resolved) {
+      if (this.negativeCwdCache.size >= 500) {
+        const oldest = this.negativeCwdCache.keys().next().value;
+        if (oldest !== undefined) {
+          this.negativeCwdCache.delete(oldest);
+        }
+      }
+      this.negativeCwdCache.set(normTarget, Date.now() + 15_000);
+    }
+    return resolved;
   }
 
   private resolveUnattendedWorkflowOwner(params: {

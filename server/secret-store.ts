@@ -280,6 +280,16 @@ export class SecretStore {
     importedIds: string[];
     discoveredAccounts: DiscoveredHostAccount[];
   }> | null = null;
+  private secretsCache: {
+    mtimeMs: number;
+    size: number;
+    payload: SecretsFilePayload;
+  } | null = null;
+  private rosterCache: {
+    mtimeMs: number;
+    size: number;
+    payload: RosterFilePayload;
+  } | null = null;
 
   constructor(options?: SecretStoreOptions) {
     this.dataDir = resolveTeamCollabDataDir(options?.dataDir);
@@ -341,29 +351,60 @@ export class SecretStore {
   }
 
   private readSecretsFile(): SecretsFilePayload {
-    if (!fs.existsSync(this.secretsPath)) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(this.secretsPath);
+    } catch {
+      this.secretsCache = null;
       return { version: 1, secrets: {} };
+    }
+    if (
+      this.secretsCache &&
+      this.secretsCache.mtimeMs === stat.mtimeMs &&
+      this.secretsCache.size === stat.size
+    ) {
+      return { version: 1, secrets: { ...this.secretsCache.payload.secrets } };
     }
     try {
       const parsed = JSON.parse(
         fs.readFileSync(this.secretsPath, "utf8"),
       ) as Partial<SecretsFilePayload>;
       if (parsed && typeof parsed.secrets === "object" && parsed.secrets !== null) {
-        return { version: 1, secrets: { ...parsed.secrets } };
+        const payload: SecretsFilePayload = { version: 1, secrets: { ...parsed.secrets } };
+        this.secretsCache = { mtimeMs: stat.mtimeMs, size: stat.size, payload };
+        return { version: 1, secrets: { ...payload.secrets } };
       }
     } catch {
       // Fall back to empty store on corrupted JSON
     }
+    this.secretsCache = null;
     return { version: 1, secrets: {} };
   }
 
   private writeSecretsFile(payload: SecretsFilePayload): void {
+    this.secretsCache = null;
     writeFileAtomicSecure(this.secretsPath, `${JSON.stringify(payload, null, 2)}\n`, 0o600);
   }
 
   private readRosterFile(): RosterFilePayload {
-    if (!fs.existsSync(this.rosterPath)) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(this.rosterPath);
+    } catch {
+      this.rosterCache = null;
       return { version: 1, members: [], removedIds: [] };
+    }
+    if (
+      this.rosterCache &&
+      this.rosterCache.mtimeMs === stat.mtimeMs &&
+      this.rosterCache.size === stat.size
+    ) {
+      return {
+        version: 1,
+        members: [...this.rosterCache.payload.members],
+        removedIds: [...this.rosterCache.payload.removedIds],
+        ...(this.rosterCache.payload.initialHostSeeded === true ? { initialHostSeeded: true } : {}),
+      };
     }
     try {
       const parsed = JSON.parse(
@@ -381,18 +422,27 @@ export class SecretStore {
       const removedIds = Array.isArray(parsed?.removedIds)
         ? parsed.removedIds.filter((id): id is string => typeof id === "string" && id.length > 0)
         : [];
-      return {
+      const payload: RosterFilePayload = {
         version: 1,
         members: validMembers,
         removedIds,
         ...(parsed?.initialHostSeeded === true ? { initialHostSeeded: true } : {}),
       };
+      this.rosterCache = { mtimeMs: stat.mtimeMs, size: stat.size, payload };
+      return {
+        version: 1,
+        members: [...payload.members],
+        removedIds: [...payload.removedIds],
+        ...(payload.initialHostSeeded === true ? { initialHostSeeded: true } : {}),
+      };
     } catch {
+      this.rosterCache = null;
       return { version: 1, members: [], removedIds: [] };
     }
   }
 
   private writeRosterFile(payload: RosterFilePayload): void {
+    this.rosterCache = null;
     writeFileAtomicSecure(this.rosterPath, `${JSON.stringify(payload, null, 2)}\n`, 0o600);
   }
 

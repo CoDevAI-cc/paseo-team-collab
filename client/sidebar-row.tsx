@@ -1,4 +1,12 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   Platform,
   Pressable,
@@ -186,7 +194,7 @@ export interface SidebarWorkspaceRowProps {
     toKey: string,
     position: "before" | "after",
   ): void;
-  nowMs: number;
+  nowMs?: number;
   theme: PluginTheme;
   layout: PluginHostProps["layout"];
   activeRowRef?: (node: unknown) => void;
@@ -236,6 +244,89 @@ function formatGitBranchSummary(
   return projectName ?? noBranchLabel;
 }
 
+interface SharedClockBucket {
+  nowMs: number;
+  timer: ReturnType<typeof setInterval> | null;
+  listeners: Set<() => void>;
+}
+
+const sharedClockBuckets = new Map<number, SharedClockBucket>();
+const noopClockSubscribe = () => () => {};
+
+function getSharedClockBucket(intervalMs: number): SharedClockBucket {
+  let bucket = sharedClockBuckets.get(intervalMs);
+  if (!bucket) {
+    bucket = {
+      nowMs: Date.now(),
+      timer: null,
+      listeners: new Set(),
+    };
+    sharedClockBuckets.set(intervalMs, bucket);
+  }
+  return bucket;
+}
+
+export function refreshSharedClockNowMs(intervalMs: number): void {
+  const bucket = sharedClockBuckets.get(intervalMs);
+  if (!bucket) {
+    return;
+  }
+  bucket.nowMs = Date.now();
+  for (const cb of bucket.listeners) {
+    cb();
+  }
+}
+
+export function useSharedClockNowMs(intervalMs: number, disabled = false): number {
+  const fallbackNowRef = useRef<number | null>(null);
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      if (disabled || intervalMs <= 0) {
+        return noopClockSubscribe();
+      }
+      const bucket = getSharedClockBucket(intervalMs);
+      bucket.listeners.add(listener);
+      if (bucket.timer === null) {
+        bucket.nowMs = Date.now();
+        bucket.timer = setInterval(() => {
+          bucket.nowMs = Date.now();
+          for (const cb of bucket.listeners) {
+            cb();
+          }
+        }, intervalMs);
+      }
+      return () => {
+        bucket.listeners.delete(listener);
+        if (bucket.listeners.size === 0) {
+          if (bucket.timer !== null) {
+            clearInterval(bucket.timer);
+            bucket.timer = null;
+          }
+          sharedClockBuckets.delete(intervalMs);
+        }
+      };
+    },
+    [disabled, intervalMs],
+  );
+
+  const getSnapshot = useCallback(() => {
+    if (disabled || intervalMs <= 0) {
+      return 0;
+    }
+    const existing = sharedClockBuckets.get(intervalMs);
+    if (existing) {
+      fallbackNowRef.current = existing.nowMs;
+      return existing.nowMs;
+    }
+    if (fallbackNowRef.current === null) {
+      fallbackNowRef.current = Date.now();
+    }
+    return fallbackNowRef.current;
+  }, [disabled, intervalMs]);
+
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
 export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   item,
   sectionId = "",
@@ -269,7 +360,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   onToggleTouchReorder,
   onTouchReorderMoveTo,
   onDropReorder,
-  nowMs,
+  nowMs: nowMsProp,
   theme,
   layout,
   activeRowRef,
@@ -916,6 +1007,18 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     [handoffSignal.pendingTeamId, isDark],
   );
   const topUrgencyBadge = item.triage?.topUrgencyBadge ?? null;
+  const needsOneSecondClock = Boolean(
+    placements.urgency !== "hidden" &&
+    topUrgencyBadge?.kind === "cache_warmth" &&
+    topUrgencyBadge.cacheWarmth &&
+    !topUrgencyBadge.cacheWarmth.compacted &&
+    topUrgencyBadge.cacheWarmth.state !== "cold",
+  );
+  const subscribedClockNowMs = useSharedClockNowMs(
+    needsOneSecondClock ? 1_000 : 60_000,
+    nowMsProp !== undefined,
+  );
+  const nowMs = nowMsProp ?? subscribedClockNowMs;
   const urgencyHasError =
     topUrgencyBadge?.kind === "stop_error" || topUrgencyBadge?.kind === "live_issue";
   const urgencyHasWarn =

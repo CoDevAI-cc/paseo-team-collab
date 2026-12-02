@@ -27,6 +27,7 @@ import {
   type SoundNoteSpec,
 } from "../shared/contracts.js";
 import {
+  deepJsonEqual,
   mergeVisibleOrder,
   moveKey,
   type SidebarGroupBy,
@@ -1442,6 +1443,37 @@ function useEnsureSidebarDeviceSettingsBridge(): void {
   }, [deviceRevision, deviceStatus, hasBridge]);
 }
 
+export function useSidebarPreferenceSelector<T>(
+  selector: (prefs: SidebarPreferences) => T,
+  isEqual: (a: T, b: T) => boolean = Object.is,
+): T {
+  useEnsureSidebarDeviceSettingsBridge();
+
+  const selectorRef = useRef(selector);
+  selectorRef.current = selector;
+  const isEqualRef = useRef(isEqual);
+  isEqualRef.current = isEqual;
+  const cachedRef = useRef<{ hasValue: boolean; value: T }>({
+    hasValue: false,
+    value: undefined as T,
+  });
+
+  const getSelectedSnapshot = useCallback(() => {
+    const next = selectorRef.current(getSidebarPreferences());
+    if (cachedRef.current.hasValue && isEqualRef.current(cachedRef.current.value, next)) {
+      return cachedRef.current.value;
+    }
+    cachedRef.current = { hasValue: true, value: next };
+    return next;
+  }, []);
+
+  return useSyncExternalStore(
+    subscribeSidebarPreferences,
+    getSelectedSnapshot,
+    getSelectedSnapshot,
+  );
+}
+
 export function useSidebarPreferences(): readonly [
   SidebarPreferences,
   (patchOrUpdater: SidebarPreferencesUpdater) => SidebarPreferences,
@@ -1471,14 +1503,11 @@ export function useSoundPreferences(): readonly [
   DeviceSoundPreferences,
   (patch: SoundPreferencesPatch) => DeviceSoundPreferences,
 ] {
-  const [prefs, updateSidebarPrefs] = useSidebarPreferences();
-  const updateSoundPrefs = useCallback(
-    (patch: SoundPreferencesPatch) => {
-      return updateSidebarPrefs({ soundPrefs: patch }).soundPrefs;
-    },
-    [updateSidebarPrefs],
-  );
-  return [prefs.soundPrefs, updateSoundPrefs] as const;
+  const soundPrefs = useSidebarPreferenceSelector((p) => p.soundPrefs, deepJsonEqual);
+  const updateSoundPrefs = useCallback((patch: SoundPreferencesPatch) => {
+    return updateSidebarPreferences({ soundPrefs: patch }).soundPrefs;
+  }, []);
+  return [soundPrefs, updateSoundPrefs] as const;
 }
 
 export function isSoundDndActive(

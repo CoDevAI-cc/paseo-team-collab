@@ -385,15 +385,48 @@ export function resolveWorkspaceHandoffSignal(
   };
 }
 
-export function matchesSidebarSearch(item: SidebarWorkspaceItem, rawQuery: string): boolean {
-  const trimmed = rawQuery.trim();
-  if (!trimmed) {
+export function deepJsonEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) {
     return true;
   }
-
-  const tokens = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) {
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i += 1) {
+      if (!deepJsonEqual(a[i], b[i])) {
+        return false;
+      }
+    }
     return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) {
+    return false;
+  }
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(objB, key)) {
+      return false;
+    }
+    if (!deepJsonEqual(objA[key], objB[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const searchCandidatesCache = new WeakMap<SidebarWorkspaceItem, readonly string[]>();
+
+function getSidebarSearchCandidates(item: SidebarWorkspaceItem): readonly string[] {
+  const cached = searchCandidatesCache.get(item);
+  if (cached) {
+    return cached;
   }
 
   const candidates: string[] = [];
@@ -429,6 +462,23 @@ export function matchesSidebarSearch(item: SidebarWorkspaceItem, rawQuery: strin
       candidates.push(forgeToken);
     }
   }
+
+  searchCandidatesCache.set(item, candidates);
+  return candidates;
+}
+
+export function matchesSidebarSearch(item: SidebarWorkspaceItem, rawQuery: string): boolean {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) {
+    return true;
+  }
+
+  const tokens = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) {
+    return true;
+  }
+
+  const candidates = getSidebarSearchCandidates(item);
 
   for (const token of tokens) {
     let matchedToken = false;
@@ -587,43 +637,143 @@ export function matchesQuickFilter(
   }
 }
 
+export function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export interface SidebarFilterSummaryResult {
+  readonly filterCounts: SidebarFilterCounts;
+  readonly memberTriageCounts: SidebarMemberTriageCounts;
+  readonly secondaryAlertCount: number;
+  readonly filteredItems: SidebarWorkspaceItem[];
+}
+
+function scanSidebarFilterSummary(input: {
+  items: readonly SidebarWorkspaceItem[];
+  searchQuery: string;
+  quickFilter: SidebarQuickFilter;
+  actingMemberId: string | null;
+  actingMemberTeams?: readonly string[] | ReadonlySet<string> | null;
+  matchesExtraFilter?: (item: SidebarWorkspaceItem) => boolean;
+  collectFilteredItems: boolean;
+}): SidebarFilterSummaryResult {
+  const filterCounts: SidebarFilterCounts = {
+    all: 0,
+    mine: 0,
+    unclaimed: 0,
+    attention: 0,
+    bot: 0,
+  };
+  let actionableMine = 0;
+  let unreadMine = 0;
+  let actionableAll = 0;
+  let unreadAll = 0;
+  let secondaryAlertCount = 0;
+  const filteredItems: SidebarWorkspaceItem[] = [];
+
+  for (const item of input.items) {
+    if (!matchesSidebarSearch(item, input.searchQuery)) {
+      continue;
+    }
+
+    filterCounts.all += 1;
+    const isMine = matchesQuickFilter(item, "mine", input.actingMemberId, input.actingMemberTeams);
+    const isUnclaimed = matchesQuickFilter(
+      item,
+      "unclaimed",
+      input.actingMemberId,
+      input.actingMemberTeams,
+    );
+    const isAttention = matchesQuickFilter(
+      item,
+      "attention",
+      input.actingMemberId,
+      input.actingMemberTeams,
+    );
+    const isBot = matchesQuickFilter(item, "bot", input.actingMemberId, input.actingMemberTeams);
+
+    if (isMine) filterCounts.mine += 1;
+    if (isUnclaimed) filterCounts.unclaimed += 1;
+    if (isAttention) filterCounts.attention += 1;
+    if (isBot) filterCounts.bot += 1;
+    if (isUnclaimed || isAttention) {
+      secondaryAlertCount += 1;
+    }
+
+    const triage = item.triage;
+    if (triage) {
+      actionableAll += triage.totalActionableCount;
+      unreadAll += triage.unreadCount;
+      if (
+        input.actingMemberId &&
+        (item.owner?.id === input.actingMemberId ||
+          isWorkspacePendingForMemberTeams(item, input.actingMemberTeams))
+      ) {
+        actionableMine += triage.totalActionableCount;
+        unreadMine += triage.unreadCount;
+      }
+    }
+
+    if (input.collectFilteredItems) {
+      const matchesSelectedQuick =
+        input.quickFilter === "all" ||
+        (input.quickFilter === "mine" && isMine) ||
+        (input.quickFilter === "unclaimed" && isUnclaimed) ||
+        (input.quickFilter === "attention" && isAttention) ||
+        (input.quickFilter === "bot" && isBot);
+
+      if (matchesSelectedQuick && (!input.matchesExtraFilter || input.matchesExtraFilter(item))) {
+        filteredItems.push(item);
+      }
+    }
+  }
+
+  return {
+    filterCounts,
+    memberTriageCounts: {
+      actionableMine,
+      unreadMine,
+      actionableAll,
+      unreadAll,
+    },
+    secondaryAlertCount,
+    filteredItems,
+  };
+}
+
+export function computeSidebarFilterSummary(input: {
+  items: readonly SidebarWorkspaceItem[];
+  searchQuery: string;
+  quickFilter: SidebarQuickFilter;
+  actingMemberId: string | null;
+  actingMemberTeams?: readonly string[] | ReadonlySet<string> | null;
+  matchesExtraFilter?: (item: SidebarWorkspaceItem) => boolean;
+}): SidebarFilterSummaryResult {
+  return scanSidebarFilterSummary({
+    ...input,
+    collectFilteredItems: true,
+  });
+}
+
 export function computeMemberTriageCounts(
   items: readonly SidebarWorkspaceItem[],
   searchQuery: string,
   actingMemberId: string | null,
   actingMemberTeams?: readonly string[] | ReadonlySet<string> | null,
 ): SidebarMemberTriageCounts {
-  let actionableMine = 0;
-  let unreadMine = 0;
-  let actionableAll = 0;
-  let unreadAll = 0;
-
-  for (const item of items) {
-    if (!matchesSidebarSearch(item, searchQuery)) {
-      continue;
-    }
-    const triage = item.triage;
-    if (!triage) {
-      continue;
-    }
-    actionableAll += triage.totalActionableCount;
-    unreadAll += triage.unreadCount;
-    if (
-      actingMemberId &&
-      (item.owner?.id === actingMemberId ||
-        isWorkspacePendingForMemberTeams(item, actingMemberTeams))
-    ) {
-      actionableMine += triage.totalActionableCount;
-      unreadMine += triage.unreadCount;
-    }
-  }
-
-  return {
-    actionableMine,
-    unreadMine,
-    actionableAll,
-    unreadAll,
-  };
+  return scanSidebarFilterSummary({
+    items,
+    searchQuery,
+    quickFilter: "all",
+    actingMemberId,
+    actingMemberTeams,
+    collectFilteredItems: false,
+  }).memberTriageCounts;
 }
 
 export function computeQuickFilterCounts(
@@ -632,30 +782,14 @@ export function computeQuickFilterCounts(
   actingMemberId: string | null,
   actingMemberTeams?: readonly string[] | ReadonlySet<string> | null,
 ): SidebarFilterCounts {
-  const counts: SidebarFilterCounts = {
-    all: 0,
-    mine: 0,
-    unclaimed: 0,
-    attention: 0,
-    bot: 0,
-  };
-
-  for (const item of items) {
-    if (!matchesSidebarSearch(item, searchQuery)) {
-      continue;
-    }
-    counts.all += 1;
-    if (matchesQuickFilter(item, "mine", actingMemberId, actingMemberTeams)) counts.mine += 1;
-    if (matchesQuickFilter(item, "unclaimed", actingMemberId, actingMemberTeams)) {
-      counts.unclaimed += 1;
-    }
-    if (matchesQuickFilter(item, "attention", actingMemberId, actingMemberTeams)) {
-      counts.attention += 1;
-    }
-    if (matchesQuickFilter(item, "bot", actingMemberId, actingMemberTeams)) counts.bot += 1;
-  }
-
-  return counts;
+  return scanSidebarFilterSummary({
+    items,
+    searchQuery,
+    quickFilter: "all",
+    actingMemberId,
+    actingMemberTeams,
+    collectFilteredItems: false,
+  }).filterCounts;
 }
 
 export function computeSecondaryAlertCount(
@@ -664,19 +798,14 @@ export function computeSecondaryAlertCount(
   actingMemberId: string | null,
   actingMemberTeams?: readonly string[] | ReadonlySet<string> | null,
 ): number {
-  let count = 0;
-  for (const item of items) {
-    if (!matchesSidebarSearch(item, searchQuery)) {
-      continue;
-    }
-    if (
-      matchesQuickFilter(item, "unclaimed", actingMemberId, actingMemberTeams) ||
-      matchesQuickFilter(item, "attention", actingMemberId, actingMemberTeams)
-    ) {
-      count += 1;
-    }
-  }
-  return count;
+  return scanSidebarFilterSummary({
+    items,
+    searchQuery,
+    quickFilter: "all",
+    actingMemberId,
+    actingMemberTeams,
+    collectFilteredItems: false,
+  }).secondaryAlertCount;
 }
 
 function compareWorkspaceKeys(aKey: string, bKey: string): number {

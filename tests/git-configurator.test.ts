@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginHookContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { AttributionGuard } from "../server/attribution-guard.js";
 import { buildSshCommand, GitConfigurator } from "../server/git-configurator.js";
@@ -868,5 +868,85 @@ describe("GitConfigurator (real git init + git worktree)", () => {
         "github.com",
       ),
     ).toBeNull();
+  });
+
+  it("caches inspectGitDirectory across repeated calls and invalidates immediately on branch change", async () => {
+    const configurator = new GitConfigurator({ secretStore: store });
+    const runGitSpy = vi.spyOn(
+      configurator as unknown as {
+        runGit: (
+          cwd: string,
+          args: string[],
+        ) => Promise<{ ok: boolean; code: number | null; stdout: string; stderr: string }>;
+      },
+      "runGit",
+    );
+
+    const first = await configurator.inspectGitDirectory(worktreeDir);
+    expect(first.currentBranch).toBe("feat/alice");
+    const callsAfterFirst = runGitSpy.mock.calls.length;
+    expect(callsAfterFirst).toBe(3);
+
+    const second = await configurator.inspectGitDirectory(worktreeDir);
+    expect(second).toEqual(first);
+    expect(runGitSpy.mock.calls.length).toBe(callsAfterFirst);
+
+    git(worktreeDir, ["checkout", "-b", "feat/bob"]);
+    const third = await configurator.inspectGitDirectory(worktreeDir);
+    expect(third.currentBranch).toBe("feat/bob");
+    expect(runGitSpy.mock.calls.length).toBeGreaterThan(callsAfterFirst);
+
+    // 1. Keyed invalidation for another dir must NOT break cache for worktreeDir
+    const callsBeforeOtherInv = runGitSpy.mock.calls.length;
+    configurator.invalidateInspectCache(mainRepoDir);
+    expect(await configurator.inspectGitDirectory(worktreeDir)).toEqual(third);
+    expect(runGitSpy.mock.calls.length).toBe(callsBeforeOtherInv);
+
+    // 2. Global invalidation clears cache AND allows subsequent calls to re-populate cache
+    configurator.invalidateInspectCache();
+    const afterGlobalFirst = await configurator.inspectGitDirectory(worktreeDir);
+    expect(afterGlobalFirst).toEqual(third);
+    const callsAfterGlobalFirst = runGitSpy.mock.calls.length;
+    expect(callsAfterGlobalFirst).toBeGreaterThan(callsBeforeOtherInv);
+    expect(await configurator.inspectGitDirectory(worktreeDir)).toEqual(third);
+    expect(runGitSpy.mock.calls.length).toBe(callsAfterGlobalFirst);
+
+    // 3. Invalidation while inspection is in-flight prevents stale backfill and recovers cache
+    configurator.invalidateInspectCache(worktreeDir);
+    const originalUncached = (
+      configurator as unknown as {
+        inspectGitDirectoryUncached: (cwd: string, empty: unknown) => Promise<unknown>;
+      }
+    ).inspectGitDirectoryUncached.bind(configurator);
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let intercepted = false;
+    vi.spyOn(
+      configurator as unknown as {
+        inspectGitDirectoryUncached: (cwd: string, empty: unknown) => Promise<unknown>;
+      },
+      "inspectGitDirectoryUncached",
+    ).mockImplementation(async (cwd, empty) => {
+      if (!intercepted) {
+        intercepted = true;
+        await gate;
+      }
+      return originalUncached(cwd, empty);
+    });
+
+    const staleInFlight = configurator.inspectGitDirectory(worktreeDir);
+    configurator.invalidateInspectCache(worktreeDir);
+    releaseFirst();
+    await staleInFlight;
+
+    // Must miss once (stale backfill blocked), then hit cache on next call
+    const callsBeforeRecovery = runGitSpy.mock.calls.length;
+    await configurator.inspectGitDirectory(worktreeDir);
+    const callsAfterRecovery = runGitSpy.mock.calls.length;
+    expect(callsAfterRecovery).toBeGreaterThan(callsBeforeRecovery);
+    await configurator.inspectGitDirectory(worktreeDir);
+    expect(runGitSpy.mock.calls.length).toBe(callsAfterRecovery);
   });
 });

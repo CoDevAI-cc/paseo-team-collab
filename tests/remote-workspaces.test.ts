@@ -22,6 +22,7 @@ import {
   saveCrossHostSavedViews,
   saveCrossHostWorkspaceAppearance,
   saveCrossHostWorkspaceNote,
+  sidebarWorkspaceItemsEqual,
   syncWatchedHostIds,
   WORKSPACE_LIST_PAGE_LIMIT,
   type RemoteWorkspaceHostClient,
@@ -2140,5 +2141,81 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
     });
 
     expect(withoutCreatedAt.lastActivityAtMs).toBe(Date.parse("2026-12-01T12:50:00.000Z"));
+  });
+
+  it("compares SidebarWorkspaceItem structurally for reference stability across updates", () => {
+    const baseItem = buildSidebarWorkspaceItem({
+      hostId: "srv_m4",
+      workspaceId: "ws_stable",
+      hostName: "m4",
+      teamCollabEnabledOnHost: true,
+      projected: null,
+      liveRemote: makeWorkspaceEntry("ws_stable", {
+        labels: ["WT", "backend"],
+        gitRuntime: { currentBranch: "main" },
+      }),
+      agentInfo: null,
+      usage: {
+        workspaceId: "ws_stable",
+        turns: 10,
+        inputTokens: 1000,
+        cachedInputTokens: 200,
+        outputTokens: 300,
+        totalCostUsd: 1.5,
+        todayCostUsd: 0.42,
+        commitCount: 2,
+        lastTurnAt: "2026-12-01T09:15:00.000Z",
+        lastPrUrl: null,
+      },
+      hostPolicies: null,
+      baseGuard: null,
+      baseTriage: null,
+      wsHandoff: null,
+      wsBudget: null,
+      pinned: false,
+    });
+
+    const clonedEqualItem = buildSidebarWorkspaceItem({
+      hostId: "srv_m4",
+      workspaceId: "ws_stable",
+      hostName: "m4",
+      teamCollabEnabledOnHost: true,
+      projected: null,
+      liveRemote: makeWorkspaceEntry("ws_stable", {
+        labels: ["WT", "backend"],
+        gitRuntime: { currentBranch: "main" },
+      }),
+      agentInfo: null,
+      usage: {
+        workspaceId: "ws_stable",
+        turns: 10,
+        inputTokens: 1000,
+        cachedInputTokens: 200,
+        outputTokens: 300,
+        totalCostUsd: 1.5,
+        todayCostUsd: 0.42,
+        commitCount: 2,
+        lastTurnAt: "2026-12-01T09:15:00.000Z",
+        lastPrUrl: null,
+      },
+      hostPolicies: null,
+      baseGuard: null,
+      baseTriage: null,
+      wsHandoff: null,
+      wsBudget: null,
+      pinned: false,
+    });
+
+    expect(clonedEqualItem).not.toBe(baseItem);
+    expect(sidebarWorkspaceItemsEqual(baseItem, clonedEqualItem)).toBe(true);
+
+    const changedUsageItem = {
+      ...clonedEqualItem,
+      usage: {
+        ...clonedEqualItem.usage!,
+        turns: 11,
+      },
+    };
+    expect(sidebarWorkspaceItemsEqual(baseItem, changedUsageItem)).toBe(false);
   });
 });

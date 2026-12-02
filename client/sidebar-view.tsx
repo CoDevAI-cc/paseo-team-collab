@@ -5,6 +5,7 @@ import {
   StyleSheet,
   Text,
   View,
+  type LayoutChangeEvent,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   type TextInputKeyPressEventData,
@@ -66,15 +67,12 @@ import {
   buildPinnedSection,
   buildProjectGroupTree,
   collectProjectTreeCollapseIds,
-  computeMemberTriageCounts,
-  computeQuickFilterCounts,
-  computeSecondaryAlertCount,
+  computeSidebarFilterSummary,
   computeToggleAllSectionsStoredIds,
+  deepJsonEqual,
   groupCollapseId,
   groupSidebarItems,
   makeWorkspaceKey,
-  matchesQuickFilter,
-  matchesSidebarSearch,
   projectCollapseId,
   requiresTeammateRunningConfirmation,
   resolveCollapsedSectionSet,
@@ -126,7 +124,17 @@ import {
 } from "./sidebar-filter-sheet.js";
 import { useWorkspaceHistory } from "./sidebar-history.js";
 import { JumpPill, JumpPills, useJumpToRow, type ScrollableNode } from "./sidebar-jump.js";
-import { SidebarWorkspaceRow } from "./sidebar-row.js";
+import {
+  refreshSharedClockNowMs,
+  SidebarWorkspaceRow,
+  useSharedClockNowMs,
+} from "./sidebar-row.js";
+import {
+  estimateSidebarRowHeight,
+  SidebarViewportStore,
+  VIRTUALIZATION_THRESHOLD_ROWS,
+  VirtualizedSectionRows,
+} from "./sidebar-virtual.js";
 import { ActionButton, formatUsd, monoFontFamily } from "./ui-primitives.js";
 import {
   dismissActiveFloatingDetailCard,
@@ -143,22 +151,24 @@ import {
   subscribeWebOverlayDismiss,
   toggleCollapsedGroup,
   toggleSoundMuted,
+  updateSidebarPreferences,
   useActiveProjectDrag,
   useActiveWorkspaceDrag,
   useDefaultMemberId,
-  useSidebarPreferences,
+  useSidebarPreferenceSelector,
+  useSoundPreferences,
   useWebOwnerDropTarget,
   useWebProjectDragSource,
   useWebProjectDropTarget,
   useWebSectionDragSource,
   useWebSectionDropTarget,
+  type SidebarPreferences,
   type SidebarProjectDragPayload,
   type SidebarWorkspaceDragPayload,
 } from "./web.js";
 
 const ARCHIVE_SHORTCUT_WINDOW_MS = 5_000;
 const RELATIVE_CLOCK_INTERVAL_MS = 60_000;
-const CACHE_COUNTDOWN_INTERVAL_MS = 1_000;
 const EMPTY_HOST_MEMBERS: readonly TeamMemberProfile[] = [];
 
 type ActiveToolbarDropdown = "perspective" | "filter" | "viewOptions" | "sound" | null;
@@ -170,6 +180,11 @@ interface PendingDropConfirmation {
 }
 
 const EXPAND_SCROLL_SETTLE_MS = 60;
+const ESTIMATED_HEADER_HEIGHT_PX = 34;
+const ESTIMATED_SHOW_MORE_HEIGHT_PX = 30;
+const ESTIMATED_EMPTY_HINT_HEIGHT_PX = 40;
+
+const sidebarItemKey = (item: SidebarWorkspaceItem): string => item.key;
 
 function resolveRowRef(
   key: string,
@@ -187,6 +202,17 @@ function resolveRowRef(
   return undefined;
 }
 
+function selectSidebarListPreferences(
+  prefs: SidebarPreferences,
+): Omit<SidebarPreferences, "soundPrefs" | "useBracketHistoryShortcuts"> {
+  const {
+    soundPrefs: _soundPrefs,
+    useBracketHistoryShortcuts: _useBracketHistoryShortcuts,
+    ...rest
+  } = prefs;
+  return rest;
+}
+
 export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   theme,
   layout,
@@ -201,7 +227,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const isDark = isDarkSurface(theme.colors.surface0);
 
   const [actingMemberId, setActingMemberId] = useDefaultMemberId();
-  const [prefs, updatePrefs] = useSidebarPreferences();
+  const prefs = useSidebarPreferenceSelector(selectSidebarListPreferences, deepJsonEqual);
+  const updatePrefs = updateSidebarPreferences;
   let effectiveDensityMode: SidebarDensityMode = prefs.densityMode;
   if (!prefs.densityModeUserSet && isCompactOrTouch) {
     effectiveDensityMode = "compact";
@@ -219,6 +246,45 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     () => resolveSidebarDensityMetrics(prefs.textSize, prefs.rowHeight, prefs.indentation),
     [prefs.indentation, prefs.rowHeight, prefs.textSize],
   );
+  const viewportStore = useMemo(() => new SidebarViewportStore(), []);
+  const rowPositionMapRef = useRef<
+    Map<string, { layoutNodeId: string; sectionId: string; rowIndex: number }>
+  >(new Map());
+  const estimatedRowHeight = useMemo(
+    () =>
+      estimateSidebarRowHeight({
+        rowPaddingVertical: densityMetrics.rowPaddingVertical,
+        titleLineHeight: densityMetrics.titleLineHeight,
+        titleLines: prefs.titleLines,
+      }),
+    [densityMetrics.rowPaddingVertical, densityMetrics.titleLineHeight, prefs.titleLines],
+  );
+  const viewportRowStyleKey = useMemo(
+    () =>
+      JSON.stringify([
+        effectiveDensityMode,
+        prefs.rowHeight,
+        prefs.textSize,
+        prefs.titleLines,
+        prefs.indentation,
+        prefs.labelLimit,
+        prefs.customFields,
+        prefs.fieldPlacements,
+      ]),
+    [
+      effectiveDensityMode,
+      prefs.customFields,
+      prefs.fieldPlacements,
+      prefs.indentation,
+      prefs.labelLimit,
+      prefs.rowHeight,
+      prefs.textSize,
+      prefs.titleLines,
+    ],
+  );
+  useEffect(() => {
+    viewportStore.syncDisplayConfig(viewportRowStyleKey, prefs.groupBy);
+  }, [prefs.groupBy, viewportRowStyleKey, viewportStore]);
 
   const {
     items,
@@ -282,10 +348,6 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const userExplicitQuickFilterRef = useRef(false);
   const prevActingMemberIdRef = useRef<string | null>(actingMemberId);
   const searchComposingRef = useRef(false);
-
-  const [perspectiveHovered, setPerspectiveHovered] = useState(false);
-  const [secondaryFilterHovered, setSecondaryFilterHovered] = useState(false);
-  const [secondaryClearHovered, setSecondaryClearHovered] = useState(false);
 
   const perspectiveTriggerNodeRef = useRef<unknown>(null);
   const filterTriggerNodeRef = useRef<unknown>(null);
@@ -376,26 +438,6 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     });
   }, [closeAllMenus, hasDismissibleFloatingMenu]);
 
-  // Adaptive clock tick: 1s when any item shows a live non-cold cache countdown, otherwise 60s
-  const hasWarmCacheCountdown = useMemo(
-    () =>
-      items.some((item) => {
-        const cw = item.triage?.cacheWarmth ?? item.triage?.topUrgencyBadge?.cacheWarmth ?? null;
-        return Boolean(cw && !cw.compacted && cw.state !== "cold");
-      }),
-    [items],
-  );
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    const intervalMs = hasWarmCacheCountdown
-      ? CACHE_COUNTDOWN_INTERVAL_MS
-      : RELATIVE_CLOCK_INTERVAL_MS;
-    const timer = setInterval(() => {
-      setNowMs(Date.now());
-    }, intervalMs);
-    return () => clearInterval(timer);
-  }, [hasWarmCacheCountdown]);
-
   useEffect(() => {
     const prevMemberId = prevActingMemberIdRef.current;
     prevActingMemberIdRef.current = actingMemberId;
@@ -427,33 +469,6 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       setActiveTeamCollabWorkspace(null);
     };
   }, [activeWsHostId, activeWsId]);
-
-  const soundPrefs = prefs.soundPrefs;
-  const soundDndActive = isSoundDndActive(soundPrefs, nowMs);
-  const soundDndRemainingMin = useMemo(() => {
-    if (!soundDndActive || typeof soundPrefs.dndUntil !== "number") {
-      return 0;
-    }
-    return Math.max(1, Math.ceil((soundPrefs.dndUntil - nowMs) / 60_000));
-  }, [nowMs, soundDndActive, soundPrefs.dndUntil]);
-
-  let soundToolbarIcon: "Volume2" | "VolumeX" | "BellOff" = "Volume2";
-  if (!soundPrefs.enabled || soundPrefs.muted) {
-    soundToolbarIcon = "VolumeX";
-  } else if (soundDndActive) {
-    soundToolbarIcon = "BellOff";
-  }
-
-  let soundStatusSummary = t("sidebarView.soundStatusActive", {
-    volume: Math.round(soundPrefs.volume * 100),
-  });
-  if (!soundPrefs.enabled) {
-    soundStatusSummary = t("sidebarView.soundStatusDisabled");
-  } else if (soundPrefs.muted) {
-    soundStatusSummary = t("sidebarView.soundStatusMuted");
-  } else if (soundDndActive) {
-    soundStatusSummary = t("sidebarView.soundStatusDnd", { minutes: soundDndRemainingMin });
-  }
 
   const isWorkspaceAvailable = useCallback(
     (key: string) => workspaceRefsByKey.has(key),
@@ -589,61 +604,26 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     }
   }, [actingMemberId, active.workspace, itemsByKey, t, toast]);
 
-  const latestKeyboardHandlersRef = useRef({
-    back: handleHistoryBack,
-    forward: handleHistoryForward,
-    archive: handleArchiveShortcutTrigger,
-  });
-  latestKeyboardHandlersRef.current = {
-    back: handleHistoryBack,
-    forward: handleHistoryForward,
-    archive: handleArchiveShortcutTrigger,
-  };
-
-  useEffect(() => {
-    return subscribeSidebarKeyboardShortcuts({
-      useBracketShortcuts: prefs.useBracketHistoryShortcuts,
-      onNavigateHistory: (dir) => {
-        if (dir < 0) {
-          latestKeyboardHandlersRef.current.back();
-        } else {
-          latestKeyboardHandlersRef.current.forward();
-        }
-      },
-      onTriggerArchive: () => {
-        latestKeyboardHandlersRef.current.archive();
-      },
-    });
-  }, [prefs.useBracketHistoryShortcuts]);
-
   const actingMemberTeams = useMemo(
     () => resolveMemberTeams(actingMemberId, membersByHost),
     [actingMemberId, membersByHost],
   );
 
-  const filterCounts = useMemo(
-    () => computeQuickFilterCounts(items, searchQuery, actingMemberId, actingMemberTeams),
-    [actingMemberId, actingMemberTeams, items, searchQuery],
-  );
-
-  const memberTriageCounts = useMemo(
-    () => computeMemberTriageCounts(items, searchQuery, actingMemberId, actingMemberTeams),
-    [actingMemberId, actingMemberTeams, items, searchQuery],
+  const { filterCounts, memberTriageCounts, secondaryAlertCount, filteredItems } = useMemo(
+    () =>
+      computeSidebarFilterSummary({
+        items,
+        searchQuery,
+        quickFilter,
+        actingMemberId,
+        actingMemberTeams,
+        matchesExtraFilter: (item) => matchesFacetFilters(item, facetFilters),
+      }),
+    [actingMemberId, actingMemberTeams, facetFilters, items, quickFilter, searchQuery],
   );
   const perspectiveActionableCount = actingMemberId
     ? memberTriageCounts.actionableMine
     : memberTriageCounts.actionableAll;
-
-  const filteredItems = useMemo(
-    () =>
-      items.filter(
-        (item) =>
-          matchesSidebarSearch(item, searchQuery) &&
-          matchesQuickFilter(item, quickFilter, actingMemberId, actingMemberTeams) &&
-          matchesFacetFilters(item, facetFilters),
-      ),
-    [actingMemberId, actingMemberTeams, facetFilters, items, quickFilter, searchQuery],
-  );
 
   const hasFacetSelections = !isEmptyFacetFilters(facetFilters);
   const activeFacetCount = useMemo(() => countActiveFacetSelections(facetFilters), [facetFilters]);
@@ -1198,15 +1178,68 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       : collapsedSet.has(latestSection.id)),
   );
 
+  const activeJumpSectionId = activeSection?.id ?? null;
+  const activeJumpFallback = useMemo(
+    () => ({
+      rowHeight: estimatedRowHeight,
+      getViewportHeight: () => viewportStore.getViewportHeight(),
+      getEstimatedOffsetY: () => {
+        if (!activeWorkspaceKey || !activeJumpSectionId) {
+          return null;
+        }
+        const pos = rowPositionMapRef.current.get(
+          `${activeJumpSectionId}\u0000${activeWorkspaceKey}`,
+        );
+        if (!pos) {
+          return null;
+        }
+        return viewportStore.getRowEstimatedContentY(
+          pos.layoutNodeId,
+          pos.sectionId,
+          pos.rowIndex,
+          estimatedRowHeight,
+        );
+      },
+    }),
+    [activeJumpSectionId, activeWorkspaceKey, estimatedRowHeight, viewportStore],
+  );
+
+  const latestJumpKey = latestSectionItem?.key ?? null;
+  const latestJumpSectionId = latestSection?.id ?? null;
+  const latestJumpFallback = useMemo(
+    () => ({
+      rowHeight: estimatedRowHeight,
+      getViewportHeight: () => viewportStore.getViewportHeight(),
+      getEstimatedOffsetY: () => {
+        if (!latestJumpKey || !latestJumpSectionId) {
+          return null;
+        }
+        const pos = rowPositionMapRef.current.get(`${latestJumpSectionId}\u0000${latestJumpKey}`);
+        if (!pos) {
+          return null;
+        }
+        return viewportStore.getRowEstimatedContentY(
+          pos.layoutNodeId,
+          pos.sectionId,
+          pos.rowIndex,
+          estimatedRowHeight,
+        );
+      },
+    }),
+    [estimatedRowHeight, latestJumpKey, latestJumpSectionId, viewportStore],
+  );
+
   const activeJump = useJumpToRow(
     scrollListRef,
     activeListed && !isActiveSectionCollapsed,
     activeWorkspaceKey,
+    activeJumpFallback,
   );
   const latestJump = useJumpToRow(
     scrollListRef,
     latestSectionItem !== null && latestSection !== null && !isLatestSectionCollapsed,
     latestSectionItem?.key ?? null,
+    latestJumpFallback,
   );
 
   const sectionCapFor = useCallback(
@@ -1307,11 +1340,6 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const showActivePill =
     activeListed && (isActiveSectionCollapsed || activeJump.offscreen !== null);
   const showLatestPill = !showActivePill && latestJump.offscreen !== null;
-
-  const shortcutLabels = useMemo(
-    () => getHistoryShortcutLabels(prefs.useBracketHistoryShortcuts),
-    [prefs.useBracketHistoryShortcuts],
-  );
 
   const groupByOptions: readonly { value: SidebarGroupBy; label: string }[] = useMemo(
     () => [
@@ -1548,11 +1576,6 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         ? null
         : (filterCapsules.find((cap) => cap.id === quickFilter) ?? null),
     [filterCapsules, quickFilter],
-  );
-
-  const secondaryAlertCount = useMemo(
-    () => computeSecondaryAlertCount(items, searchQuery, actingMemberId, actingMemberTeams),
-    [actingMemberId, actingMemberTeams, items, searchQuery],
   );
 
   const defaultDensityForDevice: SidebarDensityMode = isCompactOrTouch ? "compact" : "standard";
@@ -1873,6 +1896,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     [applySectionReorder, touchReorderTarget],
   );
 
+  const virtualizationEnabled = filteredItems.length > VIRTUALIZATION_THRESHOLD_ROWS;
+
   const renderSectionRowList = useCallback(
     (
       sectionId: string,
@@ -1881,6 +1906,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       visibleItems: readonly SidebarWorkspaceItem[],
       emptyPlaceholder: boolean,
       sectionKind?: SidebarGroupSection["kind"],
+      estimatedTopY = 0,
     ) => {
       if (visibleItems.length === 0) {
         if (!emptyPlaceholder || totalItemsCount > 0) {
@@ -1903,66 +1929,89 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       const allowRowBodyReorderDrag =
         Platform.OS === "web" && prefs.manualOrder && sectionKind !== "pinned";
       const isTouchSectionActive = touchReorderTarget?.sectionId === sectionId;
-      return visibleItems.map((wsItem, rowIndex) => {
-        const rowMenuKey = `${sectionId}\u0000${wsItem.key}`;
-        const isRowMenuOpen = activeRowMenuKey === rowMenuKey;
-        return (
-          <SidebarWorkspaceRow
-            key={wsItem.key}
-            item={wsItem}
-            sectionId={sectionId}
-            active={wsItem.key === activeWorkspaceKey}
-            isMenuOpen={isRowMenuOpen}
-            actingMemberId={actingMemberId}
-            hostMembers={membersByHost.get(wsItem.hostId) ?? EMPTY_HOST_MEMBERS}
-            labelColorsForHost={labelColorsByHost.get(wsItem.hostId) ?? null}
-            showHostBadge={connectedHostCount > 1}
-            hideOwnerInRow={hideOwnerInRow}
-            titleLines={prefs.titleLines}
-            densityMode={effectiveDensityMode}
-            textSize={prefs.textSize}
-            rowHeight={prefs.rowHeight}
-            indentation={prefs.indentation}
-            customFields={prefs.customFields}
-            fieldPlacements={prefs.fieldPlacements}
-            labelLimit={prefs.labelLimit}
-            batchSelectMode={batchMode}
-            batchSelected={batchSelectedSet.has(wsItem.key)}
-            onToggleBatchSelect={handleToggleBatchSelectKey}
-            dragEnabled={isOwnerDragMode && wsItem.teamCollabEnabledOnHost}
-            reorderEnabled={sectionReorderEnabled}
-            allowRowBodyReorderDrag={allowRowBodyReorderDrag}
-            isTouchReordering={isTouchSectionActive && touchReorderTarget?.key === wsItem.key}
-            isTouchReorderActiveInSection={isTouchSectionActive}
-            canMoveUp={rowIndex > 0}
-            canMoveDown={rowIndex < visibleItems.length - 1}
-            onMoveUp={handleMoveUp}
-            onMoveDown={handleMoveDown}
-            onToggleTouchReorder={handleToggleTouchReorder}
-            onTouchReorderMoveTo={handleTouchReorderMoveTo}
-            onDropReorder={applySectionReorder}
-            nowMs={nowMs}
-            theme={theme}
-            layout={layout}
-            activeRowRef={resolveRowRef(
-              wsItem.key,
-              rowActiveKey,
-              rowLatestKey,
-              setActiveRowNode,
-              setLatestRowNode,
-            )}
-            menuRowRef={isRowMenuOpen ? setOpenMenuRowNode : undefined}
-            menuKey={rowMenuKey}
-            onToggleMenu={handleToggleRowMenu}
-            onOpenWorkspace={handleOpenWorkspaceItem}
-            onOpenHandoff={handleOpenHandoffForItem}
-            onOpenSettings={handleOpenSettings}
-          />
-        );
-      });
+
+      let pinnedKey: string | null = null;
+      if (activeDrag) {
+        pinnedKey = activeDrag.key;
+      } else if (touchReorderTarget?.sectionId === sectionId) {
+        pinnedKey = touchReorderTarget.key;
+      } else if (activeRowMenuKey && activeRowMenuKey.startsWith(`${sectionId}\u0000`)) {
+        pinnedKey = activeRowMenuKey.slice(sectionId.length + 1);
+      }
+
+      return (
+        <VirtualizedSectionRows
+          enabled={virtualizationEnabled}
+          viewportStore={viewportStore}
+          sectionId={sectionId}
+          layoutNodeId={`rows:${sectionId}`}
+          estimatedTopY={estimatedTopY}
+          estimatedRowHeight={estimatedRowHeight}
+          items={visibleItems}
+          getKey={sidebarItemKey}
+          pinnedKey={pinnedKey}
+          renderRow={(wsItem, rowIndex, totalCount) => {
+            const rowMenuKey = `${sectionId}\u0000${wsItem.key}`;
+            const isRowMenuOpen = activeRowMenuKey === rowMenuKey;
+            return (
+              <SidebarWorkspaceRow
+                key={wsItem.key}
+                item={wsItem}
+                sectionId={sectionId}
+                active={wsItem.key === activeWorkspaceKey}
+                isMenuOpen={isRowMenuOpen}
+                actingMemberId={actingMemberId}
+                hostMembers={membersByHost.get(wsItem.hostId) ?? EMPTY_HOST_MEMBERS}
+                labelColorsForHost={labelColorsByHost.get(wsItem.hostId) ?? null}
+                showHostBadge={connectedHostCount > 1}
+                hideOwnerInRow={hideOwnerInRow}
+                titleLines={prefs.titleLines}
+                densityMode={effectiveDensityMode}
+                textSize={prefs.textSize}
+                rowHeight={prefs.rowHeight}
+                indentation={prefs.indentation}
+                customFields={prefs.customFields}
+                fieldPlacements={prefs.fieldPlacements}
+                labelLimit={prefs.labelLimit}
+                batchSelectMode={batchMode}
+                batchSelected={batchSelectedSet.has(wsItem.key)}
+                onToggleBatchSelect={handleToggleBatchSelectKey}
+                dragEnabled={isOwnerDragMode && wsItem.teamCollabEnabledOnHost}
+                reorderEnabled={sectionReorderEnabled}
+                allowRowBodyReorderDrag={allowRowBodyReorderDrag}
+                isTouchReordering={isTouchSectionActive && touchReorderTarget?.key === wsItem.key}
+                isTouchReorderActiveInSection={isTouchSectionActive}
+                canMoveUp={rowIndex > 0}
+                canMoveDown={rowIndex < totalCount - 1}
+                onMoveUp={handleMoveUp}
+                onMoveDown={handleMoveDown}
+                onToggleTouchReorder={handleToggleTouchReorder}
+                onTouchReorderMoveTo={handleTouchReorderMoveTo}
+                onDropReorder={applySectionReorder}
+                theme={theme}
+                layout={layout}
+                activeRowRef={resolveRowRef(
+                  wsItem.key,
+                  rowActiveKey,
+                  rowLatestKey,
+                  setActiveRowNode,
+                  setLatestRowNode,
+                )}
+                menuRowRef={isRowMenuOpen ? setOpenMenuRowNode : undefined}
+                menuKey={rowMenuKey}
+                onToggleMenu={handleToggleRowMenu}
+                onOpenWorkspace={handleOpenWorkspaceItem}
+                onOpenHandoff={handleOpenHandoffForItem}
+                onOpenSettings={handleOpenSettings}
+              />
+            );
+          }}
+        />
+      );
     },
     [
       actingMemberId,
+      activeDrag,
       activeRowMenuKey,
       activeSectionId,
       activeWorkspaceKey,
@@ -1971,6 +2020,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       batchSelectedSet,
       connectedHostCount,
       effectiveDensityMode,
+      estimatedRowHeight,
       handleMoveDown,
       handleMoveUp,
       handleOpenHandoffForItem,
@@ -1986,7 +2036,6 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       layout,
       latestSectionItem,
       membersByHost,
-      nowMs,
       prefs.customFields,
       prefs.fieldPlacements,
       prefs.indentation,
@@ -2001,11 +2050,17 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       t,
       theme,
       touchReorderTarget,
+      viewportStore,
+      virtualizationEnabled,
     ],
   );
 
   const renderSectionRows = useCallback(
-    (section: SidebarGroupSection, visibleItems: readonly SidebarWorkspaceItem[]) => {
+    (
+      section: SidebarGroupSection,
+      visibleItems: readonly SidebarWorkspaceItem[],
+      estimatedTopY = 0,
+    ) => {
       const hideOwnerInRow =
         prefs.groupBy === "owner" &&
         (section.kind === "mine" || section.kind === "member" || section.kind === "bot");
@@ -2016,6 +2071,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         visibleItems,
         true,
         section.kind,
+        estimatedTopY,
       );
     },
     [prefs.groupBy, renderSectionRowList],
@@ -2229,7 +2285,19 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       proj: SidebarProjectBucket,
       siblingKeys: readonly string[],
       indexInSiblings: number,
-      opts?: { indentLevel?: 0 | 1; showHeader?: boolean },
+      opts?: {
+        indentLevel?: 0 | 1;
+        showHeader?: boolean;
+        parentLayoutId?: string;
+        estimatedTopY?: number;
+        onRegisterSection?: (
+          sectionId: string,
+          layoutNodeId: string,
+          topY: number,
+          visibleItems: readonly SidebarWorkspaceItem[],
+          hasShowMore?: boolean,
+        ) => void;
+      },
     ) => {
       const indentLevel = opts?.indentLevel ?? 0;
       const showHeader = opts?.showHeader ?? true;
@@ -2252,6 +2320,21 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         keyOf: (it) => it.key,
         activityMsOf: (it) => it.lastActivityAtMs,
       });
+
+      const baseTopY = opts?.estimatedTopY ?? 0;
+      const rowsTopY = baseTopY + (showHeader ? ESTIMATED_HEADER_HEIGHT_PX : 0);
+      const slotLayoutId = `projwrap:${collapseId}`;
+      const rowsLayoutId = `rows:${collapseId}`;
+      const parentLayoutId = opts?.parentLayoutId ?? null;
+      if (!isCollapsed) {
+        opts?.onRegisterSection?.(
+          collapseId,
+          rowsLayoutId,
+          rowsTopY,
+          capped.visible,
+          capped.hiddenCount > 0,
+        );
+      }
 
       const topWorkspaceItem =
         prefs.openTopWorkspaceOn === "single" ? (proj.items[0] ?? null) : null;
@@ -2302,10 +2385,26 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           dropEnabled={isProjectDragMode}
           theme={theme}
           onDropProject={handleDropProjectOnProject}
+          onLayout={(event) => {
+            viewportStore.setLayoutNode(
+              slotLayoutId,
+              parentLayoutId,
+              event.nativeEvent.layout.y,
+              event.nativeEvent.layout.height,
+            );
+          }}
         >
           {headerNode}
           {!isCollapsed ? (
             <View
+              onLayout={(event) => {
+                viewportStore.setLayoutNode(
+                  rowsLayoutId,
+                  slotLayoutId,
+                  event.nativeEvent.layout.y,
+                  event.nativeEvent.layout.height,
+                );
+              }}
               style={[
                 styles.sectionRowsStack,
                 { paddingHorizontal: densityMetrics.sectionRowsPaddingHorizontal },
@@ -2319,6 +2418,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                 capped.visible,
                 false,
                 "project",
+                rowsTopY,
               )}
               {capped.hiddenCount > 0 ? (
                 <ShowMoreRow
@@ -2358,6 +2458,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       resolveProjectRefForBucket,
       t,
       theme,
+      viewportStore,
     ],
   );
 
@@ -2421,6 +2522,37 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       zIndex: number;
       node: React.ReactNode;
     }> = [];
+    const nextRowPositions = new Map<
+      string,
+      { layoutNodeId: string; sectionId: string; rowIndex: number }
+    >();
+    let cursorY = 0;
+
+    const registerSection = (
+      sectionId: string,
+      layoutNodeId: string,
+      topY: number,
+      visibleItems: readonly SidebarWorkspaceItem[],
+      hasShowMore = false,
+    ) => {
+      viewportStore.setEstimatedSection(
+        layoutNodeId,
+        topY,
+        visibleItems.length,
+        estimatedRowHeight,
+      );
+      for (let rowIdx = 0; rowIdx < visibleItems.length; rowIdx += 1) {
+        nextRowPositions.set(`${sectionId}\u0000${visibleItems[rowIdx]!.key}`, {
+          layoutNodeId,
+          sectionId,
+          rowIndex: rowIdx,
+        });
+      }
+      cursorY =
+        topY +
+        visibleItems.length * estimatedRowHeight +
+        (hasShowMore ? ESTIMATED_SHOW_MORE_HEIGHT_PX : 0);
+    };
 
     if (prefs.groupBy === "project" && projectTree) {
       const { topGroups, ungroupedProjects } = projectTree;
@@ -2431,6 +2563,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         !pinnedSection &&
         emptyStateView
       ) {
+        rowPositionMapRef.current = nextRowPositions;
         entries.push({
           key: "empty-state",
           sticky: false,
@@ -2469,22 +2602,37 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             />
           ),
         });
+        cursorY += ESTIMATED_HEADER_HEIGHT_PX;
         if (!isPinnedCollapsed) {
           const cappedPinned = cappedSectionsById.get(pinnedSection.id);
           const visiblePinned = cappedPinned?.visible ?? pinnedSection.items;
           const hiddenPinned = cappedPinned?.hiddenCount ?? 0;
+          const pinnedTopY = cursorY;
+          const pinnedLayoutId = `rows:${pinnedSection.id}`;
+          registerSection(pinnedSection.id, pinnedLayoutId, pinnedTopY, visiblePinned);
+          if (hiddenPinned > 0) {
+            cursorY += ESTIMATED_SHOW_MORE_HEIGHT_PX;
+          }
           entries.push({
             key: `body:${pinnedSection.id}`,
             sticky: false,
             zIndex: hasOpenPinnedMenu ? 200 : 28,
             node: (
               <View
+                onLayout={(event) => {
+                  viewportStore.setLayoutNode(
+                    pinnedLayoutId,
+                    `body:${pinnedSection.id}`,
+                    event.nativeEvent.layout.y,
+                    event.nativeEvent.layout.height,
+                  );
+                }}
                 style={[
                   styles.sectionRowsStack,
                   { paddingHorizontal: densityMetrics.sectionRowsPaddingHorizontal },
                 ]}
               >
-                {renderSectionRows(pinnedSection, visiblePinned)}
+                {renderSectionRows(pinnedSection, visiblePinned, pinnedTopY)}
                 {hiddenPinned > 0 ? (
                   <ShowMoreRow
                     hiddenCount={hiddenPinned}
@@ -2553,24 +2701,45 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           ),
         });
 
+        cursorY += ESTIMATED_HEADER_HEIGHT_PX;
         if (!isTopCollapsed) {
+          const topBodyEntryId = `body:${topCollapseId}`;
+          const topGroupBodyLayoutId = `${topCollapseId}:body`;
           entries.push({
-            key: `body:${topCollapseId}`,
+            key: topBodyEntryId,
             sticky: false,
             zIndex: bodyHasOpenMenu(topBuckets) ? 200 : Math.min(25, topGroups.length - idx + 5),
             node: (
               <View style={styles.sectionRowsStack}>
                 <GroupDropSlot
                   groupId={topNode.group.id}
-                  slotKey={`${topCollapseId}:body`}
+                  slotKey={topGroupBodyLayoutId}
                   dropEnabled={isProjectDragMode}
                   isBody
                   theme={theme}
                   onDropProject={handleDropProjectOnGroup}
+                  onLayout={(event) => {
+                    viewportStore.setLayoutNode(
+                      topGroupBodyLayoutId,
+                      topBodyEntryId,
+                      event.nativeEvent.layout.y,
+                      event.nativeEvent.layout.height,
+                    );
+                  }}
                 >
-                  {topNode.directProjects.map((proj, pIdx) =>
-                    renderProjectBucketBlock(proj, topDirectKeys, pIdx, { indentLevel: 0 }),
-                  )}
+                  {topNode.directProjects.map((proj, pIdx) => {
+                    const beforeCursor = cursorY;
+                    const block = renderProjectBucketBlock(proj, topDirectKeys, pIdx, {
+                      indentLevel: 0,
+                      parentLayoutId: topGroupBodyLayoutId,
+                      estimatedTopY: beforeCursor,
+                      onRegisterSection: registerSection,
+                    });
+                    if (cursorY === beforeCursor) {
+                      cursorY += ESTIMATED_HEADER_HEIGHT_PX;
+                    }
+                    return block;
+                  })}
                   {topNode.directProjects.length === 0 && topNode.subgroups.length === 0 ? (
                     <View style={styles.emptyDropPlaceholder}>
                       <Text
@@ -2588,8 +2757,22 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                   const subCollapseId = groupCollapseId(subNode.group.id);
                   const isSubCollapsed = !isSearchOrFilterActive && collapsedSet.has(subCollapseId);
                   const subProjectKeys = subNode.projects.map((p) => p.projectKey);
+                  const subWrapLayoutId = `subwrap:${subCollapseId}`;
+                  const subBodyLayoutId = `${subCollapseId}:body`;
+                  cursorY += ESTIMATED_HEADER_HEIGHT_PX;
                   return (
-                    <View key={subCollapseId} style={styles.subgroupBlock}>
+                    <View
+                      key={subCollapseId}
+                      onLayout={(event) => {
+                        viewportStore.setLayoutNode(
+                          subWrapLayoutId,
+                          topBodyEntryId,
+                          event.nativeEvent.layout.y,
+                          event.nativeEvent.layout.height,
+                        );
+                      }}
+                      style={styles.subgroupBlock}
+                    >
                       <GroupDropSlot
                         groupId={subNode.group.id}
                         slotKey={`${subCollapseId}:hdr`}
@@ -2622,18 +2805,34 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                       {!isSubCollapsed ? (
                         <GroupDropSlot
                           groupId={subNode.group.id}
-                          slotKey={`${subCollapseId}:body`}
+                          slotKey={subBodyLayoutId}
                           dropEnabled={isProjectDragMode}
                           isBody
                           theme={theme}
                           onDropProject={handleDropProjectOnGroup}
+                          onLayout={(event) => {
+                            viewportStore.setLayoutNode(
+                              subBodyLayoutId,
+                              subWrapLayoutId,
+                              event.nativeEvent.layout.y,
+                              event.nativeEvent.layout.height,
+                            );
+                          }}
                         >
                           {subNode.projects.length > 0 ? (
-                            subNode.projects.map((proj, sIdx) =>
-                              renderProjectBucketBlock(proj, subProjectKeys, sIdx, {
+                            subNode.projects.map((proj, sIdx) => {
+                              const beforeCursor = cursorY;
+                              const block = renderProjectBucketBlock(proj, subProjectKeys, sIdx, {
                                 indentLevel: 1,
-                              }),
-                            )
+                                parentLayoutId: subBodyLayoutId,
+                                estimatedTopY: beforeCursor,
+                                onRegisterSection: registerSection,
+                              });
+                              if (cursorY === beforeCursor) {
+                                cursorY += ESTIMATED_HEADER_HEIGHT_PX;
+                              }
+                              return block;
+                            })
                           ) : (
                             <View style={styles.emptyDropPlaceholder}>
                               <Text
@@ -2725,6 +2924,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           ),
         });
 
+        cursorY += ESTIMATED_HEADER_HEIGHT_PX;
         if (!isProjCollapsed) {
           const cap =
             isSearchOrFilterActive || expandedGroups.has(projCollapseId)
@@ -2740,8 +2940,16 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             keyOf: (it) => it.key,
             activityMsOf: (it) => it.lastActivityAtMs,
           });
+          const projBodyEntryId = `body:${projCollapseId}`;
+          const projWrapLayoutId = `projwrap:${projCollapseId}`;
+          const projRowsLayoutId = `rows:${projCollapseId}`;
+          const projTopY = cursorY;
+          registerSection(projCollapseId, projRowsLayoutId, projTopY, capped.visible);
+          if (capped.hiddenCount > 0) {
+            cursorY += ESTIMATED_SHOW_MORE_HEIGHT_PX;
+          }
           entries.push({
-            key: `body:${projCollapseId}`,
+            key: projBodyEntryId,
             sticky: false,
             zIndex: bodyHasOpenMenu([proj])
               ? 200
@@ -2754,8 +2962,24 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                 dropEnabled={isProjectDragMode}
                 theme={theme}
                 onDropProject={handleDropProjectOnProject}
+                onLayout={(event) => {
+                  viewportStore.setLayoutNode(
+                    projWrapLayoutId,
+                    projBodyEntryId,
+                    event.nativeEvent.layout.y,
+                    event.nativeEvent.layout.height,
+                  );
+                }}
               >
                 <View
+                  onLayout={(event) => {
+                    viewportStore.setLayoutNode(
+                      projRowsLayoutId,
+                      projWrapLayoutId,
+                      event.nativeEvent.layout.y,
+                      event.nativeEvent.layout.height,
+                    );
+                  }}
                   style={[
                     styles.sectionRowsStack,
                     { paddingHorizontal: densityMetrics.sectionRowsPaddingHorizontal },
@@ -2768,6 +2992,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                     capped.visible,
                     false,
                     "project",
+                    projTopY,
                   )}
                   {capped.hiddenCount > 0 ? (
                     <ShowMoreRow
@@ -2815,10 +3040,12 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         });
       }
 
+      rowPositionMapRef.current = nextRowPositions;
       return entries;
     }
 
     if (sections.length === 0 && emptyStateView) {
+      rowPositionMapRef.current = nextRowPositions;
       entries.push({
         key: "empty-state",
         sticky: false,
@@ -2918,14 +3145,27 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             </OwnerDropTargetSlot>
           ),
         });
+        cursorY += ESTIMATED_HEADER_HEIGHT_PX;
       }
 
       if (!isCollapsed) {
         const capped = cappedSectionsById.get(sec.id);
         const visibleItems = capped?.visible ?? sec.items;
         const hiddenCount = capped?.hiddenCount ?? 0;
+        const secBodyEntryId = `body:${sec.id}`;
+        const ownerWrapLayoutId = `ownerwrap:${sec.id}`;
+        const secRowsLayoutId = `rows:${sec.id}`;
+        const secTopY = cursorY;
+        if (visibleItems.length > 0) {
+          registerSection(sec.id, secRowsLayoutId, secTopY, visibleItems);
+        } else if (sec.items.length === 0) {
+          cursorY += ESTIMATED_EMPTY_HINT_HEIGHT_PX;
+        }
+        if (hiddenCount > 0) {
+          cursorY += ESTIMATED_SHOW_MORE_HEIGHT_PX;
+        }
         entries.push({
-          key: `body:${sec.id}`,
+          key: secBodyEntryId,
           sticky: false,
           zIndex: hasOpenRowMenu ? 200 : Math.min(25, sections.length - idx + 1),
           node: (
@@ -2935,14 +3175,30 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               isBody
               theme={theme}
               onDropWorkspace={handleDropWorkspaceOnSection}
+              onLayout={(event) => {
+                viewportStore.setLayoutNode(
+                  ownerWrapLayoutId,
+                  secBodyEntryId,
+                  event.nativeEvent.layout.y,
+                  event.nativeEvent.layout.height,
+                );
+              }}
             >
               <View
+                onLayout={(event) => {
+                  viewportStore.setLayoutNode(
+                    secRowsLayoutId,
+                    ownerWrapLayoutId,
+                    event.nativeEvent.layout.y,
+                    event.nativeEvent.layout.height,
+                  );
+                }}
                 style={[
                   styles.sectionRowsStack,
                   { paddingHorizontal: densityMetrics.sectionRowsPaddingHorizontal },
                 ]}
               >
-                {renderSectionRows(sec, visibleItems)}
+                {renderSectionRows(sec, visibleItems, secTopY)}
                 {hiddenCount > 0 ? (
                   <ShowMoreRow
                     hiddenCount={hiddenCount}
@@ -2958,6 +3214,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       }
     }
 
+    rowPositionMapRef.current = nextRowPositions;
     return entries;
   }, [
     activeProjectDrag,
@@ -2970,6 +3227,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     densityMetrics.sectionHeaderFontSize,
     densityMetrics.sectionRowsPaddingHorizontal,
     emptyStateView,
+    estimatedRowHeight,
     expandedGroups,
     handleDropProjectOnGroup,
     handleDropProjectOnProject,
@@ -3007,6 +3265,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     sections,
     t,
     theme,
+    viewportStore,
   ]);
 
   const scrollHeaderIndices = useMemo(
@@ -3094,47 +3353,17 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       >
         {/* Row 1: Operator Perspective Selector + Usage / History / Settings Nav */}
         <View style={styles.identityNavRow}>
-          <Pressable
-            ref={setPerspectiveTriggerNode}
-            accessibilityRole="button"
-            accessibilityState={{ expanded: openDropdown === "perspective" }}
-            accessibilityLabel={t("sidebarView.perspectivePickerLabel")}
-            onHoverIn={() => setPerspectiveHovered(true)}
-            onHoverOut={() => setPerspectiveHovered(false)}
+          <PerspectiveTriggerButton
+            buttonRef={setPerspectiveTriggerNode}
+            expanded={openDropdown === "perspective"}
+            actingMemberId={actingMemberId}
+            isCompactOrTouch={isCompactOrTouch}
+            mono={mono}
+            theme={theme}
+            pickerLabel={t("sidebarView.perspectivePickerLabel")}
+            allLabel={t("sidebarView.perspectiveAll")}
             onPress={handleTogglePerspectiveDropdown}
-            style={({ pressed }) => [
-              styles.perspectiveTrigger,
-              {
-                minHeight: isCompactOrTouch ? 32 : 26,
-                backgroundColor:
-                  openDropdown === "perspective" || perspectiveHovered
-                    ? theme.colors.surface2
-                    : theme.colors.surface1,
-                borderColor:
-                  openDropdown === "perspective" ? theme.colors.accent : theme.colors.border,
-              },
-              pressed && styles.pressedDim,
-            ]}
-          >
-            <Icon
-              name={actingMemberId ? "UserCheck" : "Users"}
-              size={13}
-              color={actingMemberId ? theme.colors.accent : theme.colors.foregroundMuted}
-            />
-            <Text
-              numberOfLines={1}
-              style={[
-                styles.perspectiveLabel,
-                {
-                  color: theme.colors.foreground,
-                  fontFamily: actingMemberId ? mono : undefined,
-                },
-              ]}
-            >
-              {actingMemberId ? `@${actingMemberId}` : t("sidebarView.perspectiveAll")}
-            </Text>
-            <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
-          </Pressable>
+          />
 
           <View style={styles.navActionsGroup}>
             <ToolbarIconButton
@@ -3150,39 +3379,20 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               theme={theme}
               onPress={handleOpenUsageToolbar}
             />
-            <ToolbarIconButton
-              icon="ArrowLeft"
-              label={
-                shortcutLabels
-                  ? t("sidebarView.navBack", { shortcut: shortcutLabels.back })
-                  : t("sidebarView.navBackPlain")
-              }
-              disabled={!history.canGoBack}
+            <SidebarHistoryNavControls
+              canGoBack={history.canGoBack}
+              canGoForward={history.canGoForward}
               isCompactOrTouch={isCompactOrTouch}
               theme={theme}
-              onPress={handleToolbarBack}
+              onToolbarBack={handleToolbarBack}
+              onToolbarForward={handleToolbarForward}
+              onShortcutBack={handleHistoryBack}
+              onShortcutForward={handleHistoryForward}
+              onArchiveShortcut={handleArchiveShortcutTrigger}
             />
-            <ToolbarIconButton
-              icon="ArrowRight"
-              label={
-                shortcutLabels
-                  ? t("sidebarView.navForward", {
-                      shortcut: shortcutLabels.forward,
-                    })
-                  : t("sidebarView.navForwardPlain")
-              }
-              disabled={!history.canGoForward}
-              isCompactOrTouch={isCompactOrTouch}
-              theme={theme}
-              onPress={handleToolbarForward}
-            />
-            <ToolbarIconButton
+            <SidebarSoundTrigger
               buttonRef={setSoundTriggerNode}
-              icon={soundToolbarIcon}
-              label={t("sidebarView.navSound")}
-              active={openDropdown === "sound" || soundPrefs.muted || soundDndActive}
-              expanded={openDropdown === "sound"}
-              badgeDot={!soundPrefs.enabled || soundPrefs.muted || soundDndActive}
+              open={openDropdown === "sound"}
               isCompactOrTouch={isCompactOrTouch}
               theme={theme}
               onPress={handleToggleSoundDropdown}
@@ -3202,114 +3412,18 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         <View style={styles.filterToolbarRow}>
           <View style={styles.filterPrimaryGroup}>
             {activeSecondaryFilter ? (
-              <View
-                style={[
-                  styles.activeSecondaryFilterGroup,
-                  {
-                    backgroundColor: theme.colors.surface2,
-                    borderColor:
-                      activeSecondaryFilter.id === "unclaimed"
-                        ? theme.colors.statusWarning
-                        : theme.colors.accent,
-                  },
-                ]}
-              >
-                <Pressable
-                  ref={setFilterTriggerNode}
-                  accessibilityRole="button"
-                  accessibilityState={{ expanded: openDropdown === "filter" }}
-                  accessibilityLabel={`${activeSecondaryFilter.label} ${activeSecondaryFilter.count} · ${t("sidebarView.moreFilters")}`}
-                  onHoverIn={() => setSecondaryFilterHovered(true)}
-                  onHoverOut={() => setSecondaryFilterHovered(false)}
-                  onPress={() => {
-                    setSecondaryFilterHovered(false);
-                    handleToggleFilterDropdown();
-                  }}
-                  style={({ pressed }) => [
-                    styles.activeSecondaryFilterMain,
-                    {
-                      height: isCompactOrTouch ? 30 : 24,
-                      backgroundColor: secondaryFilterHovered
-                        ? theme.colors.surface1
-                        : "transparent",
-                    },
-                    pressed && styles.pressedDim,
-                  ]}
-                >
-                  <Icon
-                    name={activeSecondaryFilter.icon}
-                    size={12}
-                    color={
-                      activeSecondaryFilter.id === "unclaimed"
-                        ? theme.colors.statusWarning
-                        : theme.colors.accent
-                    }
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={[
-                      styles.filterSegmentLabel,
-                      {
-                        color: theme.colors.foreground,
-                        fontWeight: "500",
-                        fontFamily: activeSecondaryFilter.mono ? mono : undefined,
-                      },
-                    ]}
-                  >
-                    {activeSecondaryFilter.label}
-                  </Text>
-                  <Text
-                    numberOfLines={1}
-                    style={[
-                      styles.filterSegmentCount,
-                      {
-                        color:
-                          activeSecondaryFilter.id === "unclaimed"
-                            ? theme.colors.statusWarning
-                            : theme.colors.accent,
-                        fontFamily: mono,
-                      },
-                    ]}
-                  >
-                    {activeSecondaryFilter.count}
-                  </Text>
-                  <Icon name="ChevronDown" size={11} color={theme.colors.foregroundMuted} />
-                </Pressable>
-
-                <View
-                  style={[styles.activeSecondaryDivider, { backgroundColor: theme.colors.border }]}
-                />
-
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={t("sidebarView.clearFilter")}
-                  onHoverIn={() => setSecondaryClearHovered(true)}
-                  onHoverOut={() => setSecondaryClearHovered(false)}
-                  onPress={() => {
-                    setSecondaryClearHovered(false);
-                    handleSelectQuickFilter("all");
-                  }}
-                  style={({ pressed }) => [
-                    styles.activeSecondaryClearBtn,
-                    {
-                      height: isCompactOrTouch ? 30 : 24,
-                      minWidth: isCompactOrTouch ? 28 : 22,
-                      backgroundColor: secondaryClearHovered
-                        ? theme.colors.surface1
-                        : "transparent",
-                    },
-                    pressed && styles.pressedDim,
-                  ]}
-                >
-                  <Icon
-                    name="X"
-                    size={12}
-                    color={
-                      secondaryClearHovered ? theme.colors.foreground : theme.colors.foregroundMuted
-                    }
-                  />
-                </Pressable>
-              </View>
+              <ActiveSecondaryFilterPill
+                buttonRef={setFilterTriggerNode}
+                filter={activeSecondaryFilter}
+                expanded={openDropdown === "filter"}
+                moreFiltersLabel={t("sidebarView.moreFilters")}
+                clearFilterLabel={t("sidebarView.clearFilter")}
+                isCompactOrTouch={isCompactOrTouch}
+                mono={mono}
+                theme={theme}
+                onOpenMenu={handleToggleFilterDropdown}
+                onClear={() => handleSelectQuickFilter("all")}
+              />
             ) : (
               <>
                 <View
@@ -3863,92 +3977,14 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             ) : null}
 
             {openDropdown === "sound" ? (
-              <>
-                <Text
-                  numberOfLines={1}
-                  style={[styles.dropdownSectionLabel, { color: theme.colors.foreground }]}
-                >
-                  {t("sidebarView.soundMenuTitle")}
-                </Text>
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.dropdownSectionLabel,
-                    { color: theme.colors.foregroundMuted, fontFamily: mono },
-                  ]}
-                >
-                  {soundStatusSummary}
-                </Text>
-                <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
-                <DropdownChoiceItem
-                  icon={soundPrefs.muted ? "Volume2" : "VolumeX"}
-                  label={
-                    soundPrefs.muted
-                      ? t("sidebarView.soundToggleUnmute")
-                      : t("sidebarView.soundToggleMute")
-                  }
-                  selected={soundPrefs.muted}
-                  isCompactOrTouch={isCompactOrTouch}
-                  theme={theme}
-                  onPress={() => {
-                    toggleSoundMuted();
-                    closeAllMenus();
-                  }}
-                />
-                <DropdownChoiceItem
-                  icon="BellOff"
-                  label={t("sidebarView.soundDnd30m")}
-                  selected={false}
-                  isCompactOrTouch={isCompactOrTouch}
-                  theme={theme}
-                  onPress={() => {
-                    setSoundDndMinutes(30);
-                    setNowMs(Date.now());
-                    closeAllMenus();
-                  }}
-                />
-                <DropdownChoiceItem
-                  icon="BellOff"
-                  label={t("sidebarView.soundDnd1h")}
-                  selected={false}
-                  isCompactOrTouch={isCompactOrTouch}
-                  theme={theme}
-                  onPress={() => {
-                    setSoundDndMinutes(60);
-                    setNowMs(Date.now());
-                    closeAllMenus();
-                  }}
-                />
-                {soundDndActive ? (
-                  <DropdownChoiceItem
-                    icon="Volume2"
-                    label={t("sidebarView.soundClearDnd")}
-                    selected={false}
-                    isCompactOrTouch={isCompactOrTouch}
-                    theme={theme}
-                    onPress={() => {
-                      setSoundDndMinutes(null);
-                      setNowMs(Date.now());
-                      closeAllMenus();
-                    }}
-                  />
-                ) : null}
-                {primaryHostEntry ? (
-                  <>
-                    <View
-                      style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
-                    />
-                    <DropdownChoiceItem
-                      icon="Settings"
-                      label={t("sidebarView.soundOpenSettings")}
-                      selected={false}
-                      isCompactOrTouch={isCompactOrTouch}
-                      theme={theme}
-                      onPress={handleOpenSettings}
-                    />
-                  </>
-                ) : null}
-              </>
+              <SidebarSoundDropdownContent
+                hasPrimaryHost={Boolean(primaryHostEntry)}
+                isCompactOrTouch={isCompactOrTouch}
+                mono={mono}
+                theme={theme}
+                onCloseMenus={closeAllMenus}
+                onOpenSettings={handleOpenSettings}
+              />
             ) : null}
           </View>
         ) : null}
@@ -4082,14 +4118,17 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             }
             dismissActiveFloatingDetailCard();
           }
+          viewportStore.setScrollY(nextY);
           activeJump.onScroll(nextY);
           latestJump.onScroll(nextY);
         }}
-        onLayout={() => {
+        onLayout={(event: LayoutChangeEvent) => {
+          viewportStore.setViewportHeight(event.nativeEvent.layout.height);
           activeJump.remeasure();
           latestJump.remeasure();
         }}
-        onContentSizeChange={() => {
+        onContentSizeChange={(_w, contentHeight) => {
+          viewportStore.clampScrollY(contentHeight);
           activeJump.remeasure();
           latestJump.remeasure();
         }}
@@ -4105,6 +4144,14 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         {scrollEntries.map((entry) => (
           <View
             key={entry.key}
+            onLayout={(event) => {
+              viewportStore.setLayoutNode(
+                entry.key,
+                null,
+                event.nativeEvent.layout.y,
+                event.nativeEvent.layout.height,
+              );
+            }}
             style={
               entry.sticky
                 ? [
@@ -4397,6 +4444,7 @@ const OwnerDropTargetSlot = memo(function OwnerDropTargetSlot({
   isBody = false,
   theme,
   onDropWorkspace,
+  onLayout,
   children,
 }: {
   section: SidebarGroupSection;
@@ -4404,6 +4452,7 @@ const OwnerDropTargetSlot = memo(function OwnerDropTargetSlot({
   isBody?: boolean;
   theme: PluginTheme;
   onDropWorkspace(payload: SidebarWorkspaceDragPayload, section: SidebarGroupSection): void;
+  onLayout?(event: LayoutChangeEvent): void;
   children: React.ReactNode;
 }) {
   const canAcceptDrop = useCallback(
@@ -4432,6 +4481,7 @@ const OwnerDropTargetSlot = memo(function OwnerDropTargetSlot({
   return (
     <View
       ref={dropRef}
+      onLayout={onLayout}
       style={[
         isBody ? styles.dropBodyInner : styles.dropHeaderInner,
         {
@@ -5086,6 +5136,445 @@ const DropdownChoiceItem = memo(function DropdownChoiceItem({
   );
 });
 
+const PerspectiveTriggerButton = memo(function PerspectiveTriggerButton({
+  buttonRef,
+  expanded,
+  actingMemberId,
+  isCompactOrTouch,
+  mono,
+  theme,
+  pickerLabel,
+  allLabel,
+  onPress,
+}: {
+  buttonRef: (node: unknown) => void;
+  expanded: boolean;
+  actingMemberId: string | null;
+  isCompactOrTouch: boolean;
+  mono: string;
+  theme: PluginTheme;
+  pickerLabel: string;
+  allLabel: string;
+  onPress(): void;
+}) {
+  const [hovered, setHovered] = useState(false);
+
+  return (
+    <Pressable
+      ref={buttonRef}
+      accessibilityRole="button"
+      accessibilityState={{ expanded }}
+      accessibilityLabel={pickerLabel}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.perspectiveTrigger,
+        {
+          minHeight: isCompactOrTouch ? 32 : 26,
+          backgroundColor: expanded || hovered ? theme.colors.surface2 : theme.colors.surface1,
+          borderColor: expanded ? theme.colors.accent : theme.colors.border,
+        },
+        pressed && styles.pressedDim,
+      ]}
+    >
+      <Icon
+        name={actingMemberId ? "UserCheck" : "Users"}
+        size={13}
+        color={actingMemberId ? theme.colors.accent : theme.colors.foregroundMuted}
+      />
+      <Text
+        numberOfLines={1}
+        style={[
+          styles.perspectiveLabel,
+          {
+            color: theme.colors.foreground,
+            fontFamily: actingMemberId ? mono : undefined,
+          },
+        ]}
+      >
+        {actingMemberId ? `@${actingMemberId}` : allLabel}
+      </Text>
+      <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
+    </Pressable>
+  );
+});
+
+const ActiveSecondaryFilterPill = memo(function ActiveSecondaryFilterPill({
+  buttonRef,
+  filter,
+  expanded,
+  moreFiltersLabel,
+  clearFilterLabel,
+  isCompactOrTouch,
+  mono,
+  theme,
+  onOpenMenu,
+  onClear,
+}: {
+  buttonRef: (node: unknown) => void;
+  filter: {
+    id: SidebarQuickFilter;
+    icon: string;
+    label: string;
+    count: number;
+    mono?: boolean;
+  };
+  expanded: boolean;
+  moreFiltersLabel: string;
+  clearFilterLabel: string;
+  isCompactOrTouch: boolean;
+  mono: string;
+  theme: PluginTheme;
+  onOpenMenu(): void;
+  onClear(): void;
+}) {
+  const [filterHovered, setFilterHovered] = useState(false);
+  const [clearHovered, setClearHovered] = useState(false);
+  const accentColor = filter.id === "unclaimed" ? theme.colors.statusWarning : theme.colors.accent;
+
+  return (
+    <View
+      style={[
+        styles.activeSecondaryFilterGroup,
+        {
+          backgroundColor: theme.colors.surface2,
+          borderColor: accentColor,
+        },
+      ]}
+    >
+      <Pressable
+        ref={buttonRef}
+        accessibilityRole="button"
+        accessibilityState={{ expanded }}
+        accessibilityLabel={`${filter.label} ${filter.count} · ${moreFiltersLabel}`}
+        onHoverIn={() => setFilterHovered(true)}
+        onHoverOut={() => setFilterHovered(false)}
+        onPress={() => {
+          setFilterHovered(false);
+          onOpenMenu();
+        }}
+        style={({ pressed }) => [
+          styles.activeSecondaryFilterMain,
+          {
+            height: isCompactOrTouch ? 30 : 24,
+            backgroundColor: filterHovered ? theme.colors.surface1 : "transparent",
+          },
+          pressed && styles.pressedDim,
+        ]}
+      >
+        <Icon name={filter.icon} size={12} color={accentColor} />
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.filterSegmentLabel,
+            {
+              color: theme.colors.foreground,
+              fontWeight: "500",
+              fontFamily: filter.mono ? mono : undefined,
+            },
+          ]}
+        >
+          {filter.label}
+        </Text>
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.filterSegmentCount,
+            {
+              color: accentColor,
+              fontFamily: mono,
+            },
+          ]}
+        >
+          {filter.count}
+        </Text>
+        <Icon name="ChevronDown" size={11} color={theme.colors.foregroundMuted} />
+      </Pressable>
+
+      <View style={[styles.activeSecondaryDivider, { backgroundColor: theme.colors.border }]} />
+
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={clearFilterLabel}
+        onHoverIn={() => setClearHovered(true)}
+        onHoverOut={() => setClearHovered(false)}
+        onPress={() => {
+          setClearHovered(false);
+          onClear();
+        }}
+        style={({ pressed }) => [
+          styles.activeSecondaryClearBtn,
+          {
+            height: isCompactOrTouch ? 30 : 24,
+            minWidth: isCompactOrTouch ? 28 : 22,
+            backgroundColor: clearHovered ? theme.colors.surface1 : "transparent",
+          },
+          pressed && styles.pressedDim,
+        ]}
+      >
+        <Icon
+          name="X"
+          size={12}
+          color={clearHovered ? theme.colors.foreground : theme.colors.foregroundMuted}
+        />
+      </Pressable>
+    </View>
+  );
+});
+
+const SidebarHistoryNavControls = memo(function SidebarHistoryNavControls({
+  canGoBack,
+  canGoForward,
+  isCompactOrTouch,
+  theme,
+  onToolbarBack,
+  onToolbarForward,
+  onShortcutBack,
+  onShortcutForward,
+  onArchiveShortcut,
+}: {
+  canGoBack: boolean;
+  canGoForward: boolean;
+  isCompactOrTouch: boolean;
+  theme: PluginTheme;
+  onToolbarBack(): void;
+  onToolbarForward(): void;
+  onShortcutBack(): void;
+  onShortcutForward(): void;
+  onArchiveShortcut(): void;
+}) {
+  const { t } = useTranslation(messages);
+  const useBracketHistoryShortcuts = useSidebarPreferenceSelector(
+    (p) => p.useBracketHistoryShortcuts,
+  );
+  const shortcutLabels = useMemo(
+    () => getHistoryShortcutLabels(useBracketHistoryShortcuts),
+    [useBracketHistoryShortcuts],
+  );
+
+  const latestKeyboardHandlersRef = useRef({
+    back: onShortcutBack,
+    forward: onShortcutForward,
+    archive: onArchiveShortcut,
+  });
+  latestKeyboardHandlersRef.current = {
+    back: onShortcutBack,
+    forward: onShortcutForward,
+    archive: onArchiveShortcut,
+  };
+
+  useEffect(() => {
+    return subscribeSidebarKeyboardShortcuts({
+      useBracketShortcuts: useBracketHistoryShortcuts,
+      onNavigateHistory: (dir) => {
+        if (dir < 0) {
+          latestKeyboardHandlersRef.current.back();
+        } else {
+          latestKeyboardHandlersRef.current.forward();
+        }
+      },
+      onTriggerArchive: () => {
+        latestKeyboardHandlersRef.current.archive();
+      },
+    });
+  }, [useBracketHistoryShortcuts]);
+
+  return (
+    <>
+      <ToolbarIconButton
+        icon="ArrowLeft"
+        label={
+          shortcutLabels
+            ? t("sidebarView.navBack", { shortcut: shortcutLabels.back })
+            : t("sidebarView.navBackPlain")
+        }
+        disabled={!canGoBack}
+        isCompactOrTouch={isCompactOrTouch}
+        theme={theme}
+        onPress={onToolbarBack}
+      />
+      <ToolbarIconButton
+        icon="ArrowRight"
+        label={
+          shortcutLabels
+            ? t("sidebarView.navForward", {
+                shortcut: shortcutLabels.forward,
+              })
+            : t("sidebarView.navForwardPlain")
+        }
+        disabled={!canGoForward}
+        isCompactOrTouch={isCompactOrTouch}
+        theme={theme}
+        onPress={onToolbarForward}
+      />
+    </>
+  );
+});
+
+const SidebarSoundTrigger = memo(function SidebarSoundTrigger({
+  buttonRef,
+  open,
+  isCompactOrTouch,
+  theme,
+  onPress,
+}: {
+  buttonRef: (node: unknown) => void;
+  open: boolean;
+  isCompactOrTouch: boolean;
+  theme: PluginTheme;
+  onPress(): void;
+}) {
+  const { t } = useTranslation(messages);
+  const [soundPrefs] = useSoundPreferences();
+  const nowMs = useSharedClockNowMs(RELATIVE_CLOCK_INTERVAL_MS);
+  const soundDndActive = isSoundDndActive(soundPrefs, nowMs);
+
+  let soundToolbarIcon: "Volume2" | "VolumeX" | "BellOff" = "Volume2";
+  if (!soundPrefs.enabled || soundPrefs.muted) {
+    soundToolbarIcon = "VolumeX";
+  } else if (soundDndActive) {
+    soundToolbarIcon = "BellOff";
+  }
+
+  return (
+    <ToolbarIconButton
+      buttonRef={buttonRef}
+      icon={soundToolbarIcon}
+      label={t("sidebarView.navSound")}
+      active={open || soundPrefs.muted || soundDndActive}
+      expanded={open}
+      badgeDot={!soundPrefs.enabled || soundPrefs.muted || soundDndActive}
+      isCompactOrTouch={isCompactOrTouch}
+      theme={theme}
+      onPress={onPress}
+    />
+  );
+});
+
+const SidebarSoundDropdownContent = memo(function SidebarSoundDropdownContent({
+  hasPrimaryHost,
+  isCompactOrTouch,
+  mono,
+  theme,
+  onCloseMenus,
+  onOpenSettings,
+}: {
+  hasPrimaryHost: boolean;
+  isCompactOrTouch: boolean;
+  mono: string;
+  theme: PluginTheme;
+  onCloseMenus(): void;
+  onOpenSettings(): void;
+}) {
+  const { t } = useTranslation(messages);
+  const [soundPrefs] = useSoundPreferences();
+  const nowMs = useSharedClockNowMs(RELATIVE_CLOCK_INTERVAL_MS);
+  const soundDndActive = isSoundDndActive(soundPrefs, nowMs);
+  const soundDndRemainingMin = useMemo(() => {
+    if (!soundDndActive || typeof soundPrefs.dndUntil !== "number") {
+      return 0;
+    }
+    return Math.max(1, Math.ceil((soundPrefs.dndUntil - nowMs) / 60_000));
+  }, [nowMs, soundDndActive, soundPrefs.dndUntil]);
+
+  let soundStatusSummary = t("sidebarView.soundStatusActive", {
+    volume: Math.round(soundPrefs.volume * 100),
+  });
+  if (!soundPrefs.enabled) {
+    soundStatusSummary = t("sidebarView.soundStatusDisabled");
+  } else if (soundPrefs.muted) {
+    soundStatusSummary = t("sidebarView.soundStatusMuted");
+  } else if (soundDndActive) {
+    soundStatusSummary = t("sidebarView.soundStatusDnd", { minutes: soundDndRemainingMin });
+  }
+
+  return (
+    <>
+      <Text
+        numberOfLines={1}
+        style={[styles.dropdownSectionLabel, { color: theme.colors.foreground }]}
+      >
+        {t("sidebarView.soundMenuTitle")}
+      </Text>
+      <Text
+        numberOfLines={1}
+        style={[
+          styles.dropdownSectionLabel,
+          { color: theme.colors.foregroundMuted, fontFamily: mono },
+        ]}
+      >
+        {soundStatusSummary}
+      </Text>
+      <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+      <DropdownChoiceItem
+        icon={soundPrefs.muted ? "Volume2" : "VolumeX"}
+        label={
+          soundPrefs.muted ? t("sidebarView.soundToggleUnmute") : t("sidebarView.soundToggleMute")
+        }
+        selected={soundPrefs.muted}
+        isCompactOrTouch={isCompactOrTouch}
+        theme={theme}
+        onPress={() => {
+          toggleSoundMuted();
+          onCloseMenus();
+        }}
+      />
+      <DropdownChoiceItem
+        icon="BellOff"
+        label={t("sidebarView.soundDnd30m")}
+        selected={false}
+        isCompactOrTouch={isCompactOrTouch}
+        theme={theme}
+        onPress={() => {
+          setSoundDndMinutes(30);
+          refreshSharedClockNowMs(RELATIVE_CLOCK_INTERVAL_MS);
+          onCloseMenus();
+        }}
+      />
+      <DropdownChoiceItem
+        icon="BellOff"
+        label={t("sidebarView.soundDnd1h")}
+        selected={false}
+        isCompactOrTouch={isCompactOrTouch}
+        theme={theme}
+        onPress={() => {
+          setSoundDndMinutes(60);
+          refreshSharedClockNowMs(RELATIVE_CLOCK_INTERVAL_MS);
+          onCloseMenus();
+        }}
+      />
+      {soundDndActive ? (
+        <DropdownChoiceItem
+          icon="Volume2"
+          label={t("sidebarView.soundClearDnd")}
+          selected={false}
+          isCompactOrTouch={isCompactOrTouch}
+          theme={theme}
+          onPress={() => {
+            setSoundDndMinutes(null);
+            refreshSharedClockNowMs(RELATIVE_CLOCK_INTERVAL_MS);
+            onCloseMenus();
+          }}
+        />
+      ) : null}
+      {hasPrimaryHost ? (
+        <>
+          <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+          <DropdownChoiceItem
+            icon="Settings"
+            label={t("sidebarView.soundOpenSettings")}
+            selected={false}
+            isCompactOrTouch={isCompactOrTouch}
+            theme={theme}
+            onPress={onOpenSettings}
+          />
+        </>
+      ) : null}
+    </>
+  );
+});
+
 const CompactSegmentedRow = memo(function CompactSegmentedRow<T extends string>({
   label,
   options,
@@ -5269,6 +5758,7 @@ const GroupDropSlot = memo(function GroupDropSlot({
   isBody = false,
   theme,
   onDropProject,
+  onLayout,
   children,
 }: {
   groupId: string | null;
@@ -5277,6 +5767,7 @@ const GroupDropSlot = memo(function GroupDropSlot({
   isBody?: boolean;
   theme: PluginTheme;
   onDropProject(payload: SidebarProjectDragPayload, targetGroupId: string | null): void;
+  onLayout?(event: LayoutChangeEvent): void;
   children: React.ReactNode;
 }) {
   const canAccept = useCallback(
@@ -5304,6 +5795,7 @@ const GroupDropSlot = memo(function GroupDropSlot({
   return (
     <View
       ref={dropRef}
+      onLayout={onLayout}
       style={[
         isBody ? styles.dropBodyInner : styles.dropHeaderInner,
         {
@@ -5324,6 +5816,7 @@ const ProjectDropSlot = memo(function ProjectDropSlot({
   dropEnabled,
   theme,
   onDropProject,
+  onLayout,
   children,
 }: {
   targetProject: SidebarProjectBucket;
@@ -5337,6 +5830,7 @@ const ProjectDropSlot = memo(function ProjectDropSlot({
     siblingKeys: readonly string[],
     targetIndex: number,
   ): void;
+  onLayout?(event: LayoutChangeEvent): void;
   children: React.ReactNode;
 }) {
   const canAccept = useCallback(
@@ -5364,6 +5858,7 @@ const ProjectDropSlot = memo(function ProjectDropSlot({
   return (
     <View
       ref={dropRef}
+      onLayout={onLayout}
       style={[
         styles.dropHeaderInner,
         {
