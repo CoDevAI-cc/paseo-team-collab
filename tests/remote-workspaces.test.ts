@@ -261,9 +261,9 @@ function createFakeDomEnvironment() {
     createElement: (tag: string) => makeElement(tag),
   };
 
-  const getTooltips = () => body.children.filter((el) => el.attributes.get("role") === "tooltip");
+  const getDialogs = () => body.children.filter((el) => el.attributes.get("role") === "dialog");
 
-  return { body, fakeWindow, fakeDocument, getTooltips };
+  return { body, fakeWindow, fakeDocument, getDialogs };
 }
 
 describe("remote-workspaces pagination, provider/consumer lifecycle, guard parity & client UI invariants", () => {
@@ -681,8 +681,8 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
     });
   });
 
-  it("enforces single-instance floating hover card, in-place DOM updates without remounting, and Escape/scroll dismissal", () => {
-    const { fakeWindow, fakeDocument, getTooltips } = createFakeDomEnvironment();
+  it("enforces single-instance click-triggered floating detail dialog, in-place DOM updates, interactive actions, and Escape/outside dismissal", async () => {
+    const { fakeWindow, fakeDocument, getDialogs } = createFakeDomEnvironment();
     Object.defineProperty(globalThis, "document", { value: fakeDocument, configurable: true });
     Object.defineProperty(globalThis, "window", { value: fakeWindow, configurable: true });
 
@@ -690,28 +690,70 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
     const handle1 = showFloatingDetailCard({
       anchor: { x: 20, y: 40, width: 240, height: 36 },
       title: "Workspace One",
+      subtitle: "@alice · Worktree",
       ariaLabel: "Workspace One — Details",
       rows: [{ label: "Status", value: "Running · 1" }],
       labels: ["alpha"],
-      labelsHeading: "Labels",
+      labelsHeading: "More labels",
       colors: TEST_CARD_COLORS,
       onDismiss: () => {
         firstDismissed += 1;
       },
     });
 
-    expect(getTooltips()).toHaveLength(1);
-    const firstNode = getTooltips()[0];
+    expect(getDialogs()).toHaveLength(1);
+    const firstNode = getDialogs()[0];
 
-    // Opening a second hover card immediately closes the first one (singleton guarantee)
+    // Opening a second detail dialog immediately closes the first one (singleton guarantee)
     let secondDismissed = 0;
+    let copyCount = 0;
+    let linkClicks = 0;
+    let alertActions = 0;
+    const triggerButton = fakeDocument.createElement("button");
+
     const handle2 = showFloatingDetailCard({
       anchor: { x: 20, y: 84, width: 240, height: 36 },
       title: "Workspace Two",
+      subtitle: "@bob · m4 · Worktree",
       ariaLabel: "Workspace Two — Details",
-      rows: [{ label: "Usage", value: "$1.20", mono: true }],
+      ignorePointerDownNodes: [triggerButton],
+      alerts: [
+        {
+          text: "PR #42 · Conflict",
+          severity: "danger",
+          actionLabel: "Open",
+          onAction: () => {
+            alertActions += 1;
+          },
+        },
+      ],
+      rows: [
+        {
+          label: "Path",
+          value: "/repo/ws-2",
+          mono: true,
+          copyAction: {
+            label: "Copy",
+            copiedLabel: "Copied",
+            onPress: () => {
+              copyCount += 1;
+            },
+          },
+        },
+        {
+          label: "Links",
+          links: [
+            {
+              label: "PR #42 · Fix popup",
+              onPress: () => {
+                linkClicks += 1;
+              },
+            },
+          ],
+        },
+      ],
       labels: [],
-      labelsHeading: "Labels",
+      labelsHeading: "More labels",
       colors: TEST_CARD_COLORS,
       onDismiss: () => {
         secondDismissed += 1;
@@ -719,72 +761,177 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
     });
 
     expect(firstDismissed).toBe(1);
-    expect(getTooltips()).toHaveLength(1);
-    const secondRoot = getTooltips()[0];
+    expect(getDialogs()).toHaveLength(1);
+    const secondRoot = getDialogs()[0];
     expect(secondRoot).not.toBe(firstNode);
+
+    // Clicking the ignored trigger button does not dismiss the dialog prematurely
+    fakeWindow.dispatch("pointerdown", { target: triggerButton });
+    expect(getDialogs()).toHaveLength(1);
 
     // In-place update mutates textContent without replacing root or card DOM node
     const cardNodeBefore = secondRoot.children[0];
     handle2.update({
       title: "Workspace Two Renamed",
+      subtitle: "@bob · m4 · Worktree",
       ariaLabel: "Workspace Two Renamed — Details",
-      rows: [{ label: "Usage", value: "$2.45", subvalue: "12 turns", mono: true }],
-      labels: ["@alice"],
-      labelsHeading: "Labels",
+      alerts: [
+        {
+          text: "PR #42 · Conflict",
+          severity: "danger",
+          actionLabel: "Open",
+          onAction: () => {
+            alertActions += 1;
+          },
+        },
+      ],
+      rows: [
+        {
+          label: "Path",
+          value: "/repo/ws-2",
+          mono: true,
+          copyAction: {
+            label: "Copy",
+            copiedLabel: "Copied",
+            onPress: () => {
+              copyCount += 1;
+            },
+          },
+        },
+        {
+          label: "Usage",
+          value: "$2.45",
+          subvalue: "12 turns",
+          mono: true,
+        },
+        {
+          label: "Links",
+          links: [
+            {
+              label: "PR #42 · Fix popup",
+              onPress: () => {
+                linkClicks += 1;
+              },
+            },
+          ],
+        },
+      ],
+      labels: ["overflow-tag"],
+      labelsHeading: "More labels",
       colors: TEST_CARD_COLORS,
     });
 
-    expect(getTooltips()).toHaveLength(1);
-    expect(getTooltips()[0]).toBe(secondRoot);
+    expect(getDialogs()).toHaveLength(1);
+    expect(getDialogs()[0]).toBe(secondRoot);
     expect(secondRoot.children[0]).toBe(cardNodeBefore);
     const headerRow = cardNodeBefore.children[0];
     expect(headerRow.children[0].textContent).toBe("Workspace Two Renamed");
     const closeButton = headerRow.children[1];
     expect(closeButton.textContent).toBe("×");
 
-    // Pressing Escape dismisses the active hover card immediately
-    fakeWindow.dispatch("keydown", { key: "Escape" });
-    expect(getTooltips()).toHaveLength(0);
+    // Interactive alert button, copy button, and inline link fire cleanly
+    const alertsContainer = cardNodeBefore.children[2];
+    const alertActionBtn = alertsContainer.children[0].children[1];
+    for (const fn of alertActionBtn.listeners.get("click") ?? []) {
+      fn({});
+    }
+    expect(alertActions).toBe(1);
+
+    const rowsContainer = cardNodeBefore.children[3];
+    const copyBtn = rowsContainer.children[0].children[0].children[1];
+    for (const fn of copyBtn.listeners.get("click") ?? []) {
+      fn({});
+    }
+    await Promise.resolve();
+    expect(copyCount).toBe(1);
+    expect(copyBtn.textContent).toBe("Copied");
+
+    const linkBtn = rowsContainer.children[2].children[3].children[0];
+    for (const fn of linkBtn.listeners.get("click") ?? []) {
+      fn({});
+    }
+    expect(linkClicks).toBe(1);
+
+    // Scrolling inside the dialog keeps it open; scrolling outside closes it
+    fakeWindow.dispatch("scroll", { target: cardNodeBefore });
+    expect(getDialogs()).toHaveLength(1);
+    fakeWindow.dispatch("scroll", { target: fakeDocument.body });
+    expect(getDialogs()).toHaveLength(0);
     expect(secondDismissed).toBe(1);
 
-    // Clicking the close button (×) dismisses the hover card
+    // Pressing Escape dismisses the active dialog immediately
+    let escapeDismissed = 0;
+    showFloatingDetailCard({
+      anchor: { x: 20, y: 120, width: 240, height: 36 },
+      title: "Workspace Escape",
+      ariaLabel: "Workspace Escape — Details",
+      rows: [{ label: "Path", value: "/repo/ws-esc" }],
+      labels: [],
+      colors: TEST_CARD_COLORS,
+      onDismiss: () => {
+        escapeDismissed += 1;
+      },
+    });
+    expect(getDialogs()).toHaveLength(1);
+    fakeWindow.dispatch("keydown", { key: "Escape" });
+    expect(getDialogs()).toHaveLength(0);
+    expect(escapeDismissed).toBe(1);
+
+    // Clicking the close button (×) dismisses the dialog; failed copy keeps original label
     let thirdDismissed = 0;
     showFloatingDetailCard({
       anchor: { x: 20, y: 120, width: 240, height: 36 },
       title: "Workspace Three",
       ariaLabel: "Workspace Three — Details",
       closeAriaLabel: "Close",
-      rows: [{ label: "Status", value: "Idle" }],
+      rows: [
+        {
+          label: "Path",
+          value: "/repo/ws-3",
+          copyAction: {
+            label: "Copy",
+            copiedLabel: "Copied",
+            onPress: async () => false,
+          },
+        },
+      ],
       labels: [],
       colors: TEST_CARD_COLORS,
       onDismiss: () => {
         thirdDismissed += 1;
       },
     });
-    expect(getTooltips()).toHaveLength(1);
-    const thirdCloseButton = getTooltips()[0].children[0].children[0].children[1];
+    expect(getDialogs()).toHaveLength(1);
+    const thirdCopyButton =
+      getDialogs()[0].children[0].children[3].children[0].children[0].children[1];
+    for (const fn of thirdCopyButton.listeners.get("click") ?? []) {
+      fn({});
+    }
+    await Promise.resolve();
+    expect(thirdCopyButton.textContent).toBe("Copy");
+    const thirdCloseButton = getDialogs()[0].children[0].children[0].children[1];
     for (const fn of thirdCloseButton.listeners.get("click") ?? []) {
       fn({});
     }
-    expect(getTooltips()).toHaveLength(0);
+    expect(getDialogs()).toHaveLength(0);
     expect(thirdDismissed).toBe(1);
 
-    // Clicking outside the hover card dismisses it
+    // Clicking outside the dialog dismisses it
     let fourthDismissed = 0;
     showFloatingDetailCard({
       anchor: { x: 20, y: 160, width: 240, height: 36 },
       title: "Workspace Four",
       ariaLabel: "Workspace Four — Details",
-      rows: [{ label: "Status", value: "Idle" }],
+      rows: [{ label: "Path", value: "/repo/ws-4" }],
       labels: [],
       colors: TEST_CARD_COLORS,
       onDismiss: () => {
         fourthDismissed += 1;
       },
     });
-    expect(getTooltips()).toHaveLength(1);
+    expect(getDialogs()).toHaveLength(1);
     fakeWindow.dispatch("pointerdown", { target: fakeDocument.body });
-    expect(getTooltips()).toHaveLength(0);
+    expect(getDialogs()).toHaveLength(0);
     expect(fourthDismissed).toBe(1);
 
     handle1.close();

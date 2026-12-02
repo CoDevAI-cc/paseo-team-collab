@@ -30,7 +30,6 @@ import {
   MAX_WORKSPACE_NOTE_CODE_POINTS,
   serializeWorkspaceSoundOverrideMetadata,
   SOUND_PACK_IDS,
-  SYSTEM_BOT_DEFAULT_EMAIL,
   SYSTEM_BOT_MEMBER_ID,
   WORKSPACE_ICON_NAMES,
   type IdentityColorName,
@@ -69,6 +68,10 @@ import {
   resolveWorkspaceRunningState,
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
+import {
+  buildWorkspaceDetailModel,
+  MAX_INLINE_ISSUE_CHIPS,
+} from "../shared/workspace-detail-model.js";
 import { formatHandoffBriefText } from "./handoff-card.js";
 import {
   callHostHandoffClaim,
@@ -111,12 +114,9 @@ import {
   type FloatingDetailRowSpec,
 } from "./web.js";
 
-const HOVER_DETAIL_DELAY_MS = 500;
-const HOVER_CLOSE_GRACE_MS = 120;
 const ARCHIVE_CONFIRM_TIMEOUT_MS = 5_000;
 const SOLID_DANGER_FOREGROUND = "#ffffff";
 const SOLID_SWATCH_CHECK_FOREGROUND = "#ffffff";
-const MAX_INLINE_ISSUE_CHIPS = 3;
 
 const COLOR_LABEL_KEYS = Object.freeze({
   violet: "sidebarRow.colorViolet",
@@ -234,20 +234,6 @@ function computeRelativeTimeParts(activityAtMs: number, nowMs: number): Relative
   }
   const days = Math.floor(hours / 24);
   return { unit: "days", count: days };
-}
-
-function formatGitBranchSummary(
-  projectName: string | null | undefined,
-  branch: string | null | undefined,
-  noBranchLabel: string,
-): string {
-  if (branch && projectName) {
-    return `${projectName} › ${branch}`;
-  }
-  if (branch) {
-    return branch;
-  }
-  return projectName ?? noBranchLabel;
 }
 
 interface SharedClockBucket {
@@ -431,19 +417,16 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const [archiveConfirmOpen, setArchiveConfirmOpen] = useState(false);
   const [archivingBusy, setArchivingBusy] = useState(false);
 
-  const [hoverCardOpen, setHoverCardOpen] = useState(false);
-  const [mobileDetailExpanded, setMobileDetailExpanded] = useState(false);
+  const [detailOpen, setDetailOpen] = useState(false);
 
   const rowNodeRef = useRef<View | null>(null);
-  const pointerOnRowRef = useRef(false);
-  const pointerOnFloatingRef = useRef(false);
+  const infoButtonNodeRef = useRef<unknown>(null);
   const floatingCardHandleRef = useRef<FloatingDetailCardHandle | null>(null);
-  const hoverOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const effectiveMenuKey = menuKey ?? item.key;
   const menuOpen = isMenuOpen;
   const latestMenuOpenRef = useRef(menuOpen);
+  const prevMenuOpenRef = useRef(menuOpen);
   latestMenuOpenRef.current = menuOpen;
 
   const closeRowMenu = useCallback(() => {
@@ -515,23 +498,6 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     [activeRowRef, dragRef, menuRowRef, reorderBodyDragRef, reorderDropRef],
   );
 
-  const clearHoverTimers = useCallback(() => {
-    if (hoverOpenTimerRef.current !== null) {
-      clearTimeout(hoverOpenTimerRef.current);
-      hoverOpenTimerRef.current = null;
-    }
-    if (hoverCloseTimerRef.current !== null) {
-      clearTimeout(hoverCloseTimerRef.current);
-      hoverCloseTimerRef.current = null;
-    }
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      clearHoverTimers();
-    };
-  }, [clearHoverTimers]);
-
   useEffect(() => {
     const currentKey = effectiveMenuKey;
     return () => {
@@ -554,8 +520,10 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   }, [archiveConfirmOpen]);
 
   useEffect(() => {
+    const menuJustOpened = menuOpen && !prevMenuOpenRef.current;
+    prevMenuOpenRef.current = menuOpen;
     if (
-      menuOpen ||
+      menuJustOpened ||
       renaming ||
       editingNote ||
       editingAppearance ||
@@ -564,13 +532,11 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       pendingTeammateAction !== null ||
       archiveConfirmOpen
     ) {
-      clearHoverTimers();
-      setHoverCardOpen(false);
+      setDetailOpen(false);
     }
   }, [
     archiveConfirmOpen,
     batchSelectMode,
-    clearHoverTimers,
     editingAppearance,
     editingNote,
     isAnyDragging,
@@ -578,69 +544,14 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     pendingTeammateAction,
     renaming,
   ]);
-
-  const scheduleCloseHoverCardIfOutside = useCallback(() => {
-    if (hoverCloseTimerRef.current !== null) {
-      clearTimeout(hoverCloseTimerRef.current);
-    }
-    hoverCloseTimerRef.current = setTimeout(() => {
-      hoverCloseTimerRef.current = null;
-      if (!pointerOnRowRef.current && !pointerOnFloatingRef.current) {
-        setHoverCardOpen(false);
-      }
-    }, HOVER_CLOSE_GRACE_MS);
-  }, []);
 
   const handlePointerEnter = useCallback(() => {
-    pointerOnRowRef.current = true;
     setIsRowHovered(true);
-    if (hoverCloseTimerRef.current !== null) {
-      clearTimeout(hoverCloseTimerRef.current);
-      hoverCloseTimerRef.current = null;
-    }
-    if (
-      !isCompactOrTouch &&
-      canShowFloatingDetailCard() &&
-      !menuOpen &&
-      !renaming &&
-      !editingNote &&
-      !editingAppearance &&
-      !batchSelectMode &&
-      !isAnyDragging &&
-      pendingTeammateAction === null &&
-      !archiveConfirmOpen
-    ) {
-      if (hoverOpenTimerRef.current !== null) {
-        clearTimeout(hoverOpenTimerRef.current);
-      }
-      hoverOpenTimerRef.current = setTimeout(() => {
-        hoverOpenTimerRef.current = null;
-        if (pointerOnRowRef.current) {
-          setHoverCardOpen(true);
-        }
-      }, HOVER_DETAIL_DELAY_MS);
-    }
-  }, [
-    archiveConfirmOpen,
-    batchSelectMode,
-    editingAppearance,
-    editingNote,
-    isAnyDragging,
-    isCompactOrTouch,
-    menuOpen,
-    pendingTeammateAction,
-    renaming,
-  ]);
+  }, []);
 
   const handlePointerLeave = useCallback(() => {
-    pointerOnRowRef.current = false;
     setIsRowHovered(false);
-    if (hoverOpenTimerRef.current !== null) {
-      clearTimeout(hoverOpenTimerRef.current);
-      hoverOpenTimerRef.current = null;
-    }
-    scheduleCloseHoverCardIfOutside();
-  }, [scheduleCloseHoverCardIfOutside]);
+  }, []);
 
   const handleOpenExternalSafe = useCallback(
     (url: string) => {
@@ -1035,23 +946,47 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     }
   }, []);
 
+  const copyPathOnly = useCallback(async (): Promise<boolean> => {
+    if (!item.cwd) return false;
+    try {
+      await copyText(item.cwd);
+      toast.show(t("sidebarRow.toastPathCopied"), { variant: "success" });
+      return true;
+    } catch {
+      toast.error(t("sidebarRow.toastCopyFailed"));
+      return false;
+    }
+  }, [item.cwd, t, toast]);
+
+  const copyBranchOnly = useCallback(async (): Promise<boolean> => {
+    if (!item.branch) return false;
+    try {
+      await copyText(item.branch);
+      toast.show(t("sidebarRow.toastBranchCopied"), { variant: "success" });
+      return true;
+    } catch {
+      toast.error(t("sidebarRow.toastCopyFailed"));
+      return false;
+    }
+  }, [item.branch, t, toast]);
+
   const handleCopyPath = useCallback(() => {
     closeRowMenu();
-    if (!item.cwd) return;
-    void copyText(item.cwd).then(
-      () => toast.show(t("sidebarRow.toastPathCopied"), { variant: "success" }),
-      () => toast.error(t("sidebarRow.toastCopyFailed")),
-    );
-  }, [closeRowMenu, item.cwd, t, toast]);
+    void copyPathOnly();
+  }, [closeRowMenu, copyPathOnly]);
 
   const handleCopyBranch = useCallback(() => {
     closeRowMenu();
-    if (!item.branch) return;
-    void copyText(item.branch).then(
-      () => toast.show(t("sidebarRow.toastBranchCopied"), { variant: "success" }),
-      () => toast.error(t("sidebarRow.toastCopyFailed")),
-    );
-  }, [closeRowMenu, item.branch, t, toast]);
+    void copyBranchOnly();
+  }, [closeRowMenu, copyBranchOnly]);
+
+  const handleOpenExternalUrlAsync = useCallback(
+    (url: string) =>
+      openExternalUrl(url).catch(() => {
+        toast.error(t("handoff.toastOpenLinkFailed"));
+      }),
+    [t, toast],
+  );
 
   const handoffBrief = item.triage?.handoff ?? null;
   const handoffSignal = useMemo(() => resolveWorkspaceHandoffSignal(item), [item]);
@@ -1084,7 +1019,6 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     topUrgencyBadge?.kind === "permission" || topUrgencyBadge?.kind === "question";
 
   const runningState = resolveWorkspaceRunningState(item);
-  const isMainRunning = runningState.isMainRunning;
   const isDelegatedRunning = runningState.isDelegatedRunning;
   const isActiveRunning = runningState.isRunning;
   const isWarning =
@@ -1108,452 +1042,120 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     return resolveMemberIdentityColor(item.owner.id, isDark);
   }, [isBotOwner, isDark, item.owner, theme.colors.accent, theme.colors.foregroundMuted]);
 
-  const handleCopyHandoff = useCallback(async () => {
-    if (!handoffBrief) return;
+  const handleCopyHandoff = useCallback(async (): Promise<boolean> => {
+    if (!handoffBrief) return false;
     const text = formatHandoffBriefText(handoffBrief, {
       hostLabel: item.hostName ?? item.hostId,
       workspaceTitle: item.title,
       t: (key, params) => t(key, params),
     });
-    if (!text) return;
+    if (!text) return false;
     try {
       await copyText(text);
       toast.show(t("handoff.toastCopied"), { variant: "success" });
+      return true;
     } catch {
       toast.error(t("handoff.toastCopyFailed"));
+      return false;
     }
   }, [handoffBrief, item.hostId, item.hostName, item.title, t, toast]);
 
-  const detailRows: readonly FloatingDetailRowSpec[] = useMemo(() => {
-    const rows: FloatingDetailRowSpec[] = [];
+  const formatWorkspaceDuration = useCallback((ms: number): string => {
+    const totalHours = Math.floor(ms / 3_600_000);
+    if (totalHours >= 24) {
+      const days = Math.floor(totalHours / 24);
+      const remHours = totalHours % 24;
+      return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+    }
+    return formatDurationMs(ms);
+  }, []);
 
-    // 1. Owner attribution & migrated-out status
-    if (item.migratedTo) {
-      rows.push({
-        label: t("sidebarRow.detailMigratedLabel"),
-        value: t("sidebarRow.detailMigratedValue", {
+  const detailModel = useMemo(() => {
+    const migratedAlertText = item.migratedTo
+      ? t("sidebarRow.detailMigratedValue", {
           host: item.migratedTo.targetHostLabel,
           branch: item.migratedTo.targetBranch,
-        }),
-        subvalue: item.migratedTo.targetWorkspaceId,
-        valueColor: theme.colors.statusWarning,
-        mono: true,
-      });
-    }
+        })
+      : null;
 
-    if (item.owner) {
-      const isBot = item.owner.kind === "bot" || item.owner.id === SYSTEM_BOT_MEMBER_ID;
-      rows.push({
-        label: t("sidebarRow.detailOwnerLabel"),
-        value: `${item.owner.name} (@${item.owner.id})`,
-        subvalue: isBot
-          ? t("sidebarRow.detailOwnerBot", {
-              email: item.owner.email || SYSTEM_BOT_DEFAULT_EMAIL,
-            })
-          : item.owner.email,
-        valueColor: ownerIdentityColor,
-      });
-    } else if (item.teamCollabEnabledOnHost && handoffSignal.pendingTeamId && pendingTeamColor) {
-      rows.push({
-        label: t("sidebarRow.detailPendingTeamLabel"),
-        value: t("sidebarRow.detailPendingTeamValue", { team: handoffSignal.pendingTeamId }),
-        subvalue: handoffSignal.hasChangesRequested
-          ? t("sidebarRow.handoffChangesBadge")
-          : t("handoff.statusHandedOff"),
-        valueColor: pendingTeamColor,
-        mono: true,
-      });
-    } else if (item.teamCollabEnabledOnHost) {
-      rows.push({
-        label: t("sidebarRow.detailOwnerLabel"),
-        value: t("sidebarRow.detailOwnerUnclaimed"),
-        valueColor: theme.colors.statusWarning,
-      });
-    } else {
-      rows.push({
-        label: t("sidebarRow.detailOwnerLabel"),
-        value: t("sidebarRow.detailOwnerExternal"),
-        valueColor: theme.colors.foregroundMuted,
-      });
-    }
-
-    if (handoffSignal.openAnnotationCount > 0) {
-      rows.push({
-        label: t("sidebarRow.detailAnnotationsLabel"),
-        value: t("sidebarRow.detailAnnotationsValue", {
-          total: handoffSignal.openAnnotationCount,
-          actionRequired: handoffSignal.openActionRequiredCount,
-        }),
-        valueColor:
-          handoffSignal.openActionRequiredCount > 0
-            ? theme.colors.statusDanger
-            : theme.colors.statusWarning,
-      });
-    }
-
-    // 2. Safety isolation & commit guard
-    if (item.guard?.commitPushBlocked) {
-      const blockText =
-        item.guard.blockReason === "unclaimed_workspace"
-          ? t("sidebarRow.detailGuardBlockedUnclaimed")
-          : t("sidebarRow.detailGuardBlockedShared");
-      rows.push({
-        label: t("sidebarRow.detailGuardLabel"),
-        value: blockText,
-        valueColor: theme.colors.statusWarning,
-      });
-    } else if (item.isWorktree) {
-      rows.push({
-        label: t("sidebarRow.detailGuardLabel"),
-        value: t("sidebarRow.detailGuardWorktreeOk"),
-        valueColor: theme.colors.statusSuccess,
-      });
-    } else if (item.teamCollabEnabledOnHost) {
-      rows.push({
-        label: t("sidebarRow.detailGuardLabel"),
-        value: t("sidebarRow.detailGuardSharedOk"),
-        valueColor: theme.colors.foregroundMuted,
-      });
-    }
-
-    // 3. Host & directory path
-    rows.push({
-      label: t("sidebarRow.detailHostLabel"),
-      value: item.hostName ?? item.hostId,
-      subvalue: item.cwd ?? undefined,
-      valueColor: hostIdentityColor,
-      mono: Boolean(item.cwd),
+    return buildWorkspaceDetailModel({
+      item,
+      showHostBadge,
+      densityMode,
+      customFields,
+      fieldPlacements,
+      labelLimit,
+      nowMs,
+      colors: {
+        foreground: theme.colors.foreground,
+        foregroundMuted: theme.colors.foregroundMuted,
+        accent: theme.colors.accent,
+        statusWarning: theme.colors.statusWarning,
+        statusDanger: theme.colors.statusDanger,
+        statusSuccess: theme.colors.statusSuccess,
+        ownerColor: ownerIdentityColor,
+        mergedStatusColor,
+      },
+      t: (key, params) => t(key as never, params as never),
+      formatDuration: formatWorkspaceDuration,
+      formatCompactNumber,
+      formatUsd,
+      migratedAlertText,
+      onCopyPath: copyPathOnly,
+      onCopyBranch: copyBranchOnly,
+      onOpenUrl: handleOpenExternalUrlAsync,
     });
-
-    // 4. Git branch, diffStat & status
-    const gitStateParts: string[] = [];
-    if (item.gitStateKnown === false) {
-      gitStateParts.push(t("sidebarRow.detailGitUnknown"));
-    } else if (item.gitDirty) {
-      gitStateParts.push(t("sidebarRow.detailGitDirty"));
-    } else {
-      gitStateParts.push(t("sidebarRow.detailGitClean"));
-    }
-    if (item.gitAhead && item.gitAhead > 0) {
-      gitStateParts.push(`↑${item.gitAhead}`);
-    }
-    if (item.gitBehind && item.gitBehind > 0) {
-      gitStateParts.push(`↓${item.gitBehind}`);
-    }
-    if (item.diffStat && (item.diffStat.additions > 0 || item.diffStat.deletions > 0)) {
-      gitStateParts.push(`+${item.diffStat.additions} / -${item.diffStat.deletions}`);
-    }
-    rows.push({
-      label: t("sidebarRow.detailGitLabel"),
-      value: formatGitBranchSummary(
-        item.projectName,
-        item.branch,
-        t("sidebarRow.detailGitNoBranch"),
-      ),
-      subvalue: gitStateParts.join(" · "),
-      valueColor: item.gitDirty ? theme.colors.statusWarning : theme.colors.foreground,
-      mono: true,
-    });
-
-    // 5. Pull / Merge Request + CI + Conflict + Linked Issues + Service Ports
-    if (item.changeRequest) {
-      const cr = item.changeRequest;
-      const prefix = cr.forgeKind === "gitlab" ? "MR !" : "PR #";
-      const idStr = cr.number !== null ? `${prefix}${cr.number}` : cr.url;
-      let stateLabel = t("sidebarRow.prStateUnknown");
-      let prColor = theme.colors.foregroundMuted;
-      if (cr.state === "open") {
-        stateLabel = t("sidebarRow.prStateOpen");
-        prColor = theme.colors.statusSuccess;
-      } else if (cr.state === "draft") {
-        stateLabel = t("sidebarRow.prStateDraft");
-      } else if (cr.state === "merged") {
-        stateLabel = t("sidebarRow.prStateMerged");
-        prColor = mergedStatusColor;
-      } else if (cr.state === "closed") {
-        stateLabel = t("sidebarRow.prStateClosed");
-        prColor = theme.colors.statusDanger;
-      }
-      if (cr.hasConflict) {
-        prColor = theme.colors.statusDanger;
-      }
-
-      const prMetaParts: string[] = [stateLabel];
-      if (cr.checksStatus === "success") {
-        prMetaParts.push(t("sidebarRow.prChecksSuccess"));
-      } else if (cr.checksStatus === "failure") {
-        prMetaParts.push(t("sidebarRow.prChecksFailure"));
-      } else if (cr.checksStatus === "pending") {
-        prMetaParts.push(t("sidebarRow.prChecksPending"));
-      }
-      if (cr.reviewDecision === "approved") {
-        prMetaParts.push(t("sidebarRow.prReviewApproved"));
-      } else if (cr.reviewDecision === "changes_requested") {
-        prMetaParts.push(t("sidebarRow.prReviewChangesRequested"));
-      } else if (cr.reviewDecision === "pending") {
-        prMetaParts.push(t("sidebarRow.prReviewPending"));
-      }
-      if (cr.hasConflict) {
-        prMetaParts.push(t("sidebarRow.prConflictBadge"));
-      }
-
-      rows.push({
-        label: t("sidebarRow.detailPrLabel"),
-        value: cr.title ? `${idStr} · ${cr.title}` : idStr,
-        subvalue: `${prMetaParts.join(" · ")} · ${cr.url}`,
-        valueColor: prColor,
-      });
-    }
-
-    if (item.linkedIssues && item.linkedIssues.length > 0) {
-      rows.push({
-        label: t("sidebarRow.detailIssuesLabel"),
-        value: item.linkedIssues.map((iss) => iss.label).join(" · "),
-        subvalue: item.linkedIssues.find((iss) => Boolean(iss.url))?.url ?? undefined,
-        mono: true,
-      });
-    }
-
-    if (item.servicePorts && item.servicePorts.length > 0) {
-      const portLabels = item.servicePorts.map((svc) => {
-        let stText = t("sidebarRow.detailPortRunning");
-        if (svc.status === "healthy") {
-          stText = t("sidebarRow.detailPortHealthy");
-        } else if (svc.status === "error") {
-          stText = t("sidebarRow.detailPortError");
-        }
-        return `:${svc.port} (${svc.scriptName} · ${stText})`;
-      });
-      const firstProxy = item.servicePorts.find((svc) => Boolean(svc.proxyUrl))?.proxyUrl ?? null;
-      const hasErroredPort = item.servicePorts.some((svc) => svc.status === "error");
-      const hasHealthyPort = item.servicePorts.some((svc) => svc.status === "healthy");
-      let portValueColor = theme.colors.foreground;
-      if (hasErroredPort) {
-        portValueColor = theme.colors.statusDanger;
-      } else if (hasHealthyPort) {
-        portValueColor = theme.colors.statusSuccess;
-      }
-      rows.push({
-        label: t("sidebarRow.detailPortsLabel"),
-        value: portLabels.join(" · "),
-        subvalue: firstProxy ?? undefined,
-        valueColor: portValueColor,
-        mono: true,
-      });
-    }
-
-    // 6. Agent / Model / Thinking / Mode / Background processes
-    let statusText = t("sidebarRow.detailAgentIdle");
-    let statusColor = theme.colors.foregroundMuted;
-    if (isMainRunning) {
-      const totalRunning = Math.max(1, runningState.runningCount);
-      const subCount = Math.max(0, item.runningSubagentCount ?? 0);
-      if (subCount > 0 && totalRunning > subCount) {
-        statusText = t(
-          subCount === 1
-            ? "sidebarRow.detailAgentRunningWithSub"
-            : "sidebarRow.detailAgentRunningWithSubPlural",
-          {
-            count: totalRunning,
-            subCount,
-          },
-        );
-      } else if (totalRunning === 1) {
-        statusText = t("sidebarRow.detailAgentRunningOne");
-      } else {
-        statusText = t("sidebarRow.detailAgentRunning", { count: totalRunning });
-      }
-      statusColor = theme.colors.accent;
-    } else if (item.agentStatus === "needs_input") {
-      statusText = t("sidebarRow.detailAgentNeedsInput");
-      statusColor = theme.colors.statusWarning;
-    } else if (item.agentStatus === "error") {
-      statusText = t("sidebarRow.detailAgentError");
-      statusColor = theme.colors.statusDanger;
-    } else if (isDelegatedRunning) {
-      const subCount = Math.max(1, runningState.delegatedRunningCount);
-      statusText =
-        subCount === 1
-          ? t("sidebarRow.detailAgentDelegatedRunningOne")
-          : t("sidebarRow.detailAgentDelegatedRunning", { count: subCount });
-      statusColor = theme.colors.accent;
-    }
-
-    const agentSubParts: string[] = [];
-    if ((isMainRunning || isDelegatedRunning) && item.runningAgentSummary) {
-      agentSubParts.push(item.runningAgentSummary);
-    } else {
-      if (item.agentLabel) agentSubParts.push(item.agentLabel);
-      if (item.modelLabel) agentSubParts.push(item.modelLabel);
-    }
-    if (item.thinkingLabel) agentSubParts.push(item.thinkingLabel);
-    if (item.currentModeId === "plan") {
-      agentSubParts.push(t("sidebarRow.planModeBadge"));
-    }
-    if (item.todoProgress && item.todoProgress.total > 0) {
-      agentSubParts.push(
-        t("triage.todoProgressLine", {
-          completed: item.todoProgress.completed,
-          total: item.todoProgress.total,
-        }),
-      );
-    }
-    if ((item.backgroundWorkCount ?? 0) > 0) {
-      agentSubParts.push(t("sidebarRow.detailBgWorkSub", { count: item.backgroundWorkCount ?? 0 }));
-    }
-
-    rows.push({
-      label: t("sidebarRow.detailAgentLabel"),
-      value: statusText,
-      subvalue: agentSubParts.length > 0 ? agentSubParts.join(" · ") : undefined,
-      valueColor: statusColor,
-    });
-
-    // 6b. Workspace duration & active execution time
-    const formatWorkspaceDuration = (ms: number): string => {
-      const totalHours = Math.floor(ms / 3_600_000);
-      if (totalHours >= 24) {
-        const days = Math.floor(totalHours / 24);
-        const remHours = totalHours % 24;
-        return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
-      }
-      return formatDurationMs(ms);
-    };
-    const workspaceAgeMs = item.createdAtMs > 0 ? Math.max(0, nowMs - item.createdAtMs) : null;
-    const currentRunMs =
-      isActiveRunning && item.runStartedAtMs && item.runStartedAtMs > 0
-        ? Math.max(0, nowMs - item.runStartedAtMs)
-        : null;
-    const agentTotalMs =
-      item.usage?.totalDurationMs && item.usage.totalDurationMs > 0
-        ? item.usage.totalDurationMs
-        : null;
-    const durationPrimaryParts: string[] = [];
-    if (workspaceAgeMs !== null) {
-      durationPrimaryParts.push(
-        t("sidebarRow.detailDurationWorkspaceAge", {
-          duration: formatWorkspaceDuration(workspaceAgeMs),
-        }),
-      );
-    }
-    if (currentRunMs !== null) {
-      durationPrimaryParts.push(
-        t("sidebarRow.detailDurationCurrentRun", {
-          duration: formatWorkspaceDuration(currentRunMs),
-        }),
-      );
-    }
-    const agentTotalStr =
-      agentTotalMs !== null
-        ? t("sidebarRow.detailDurationAgentTotal", {
-            duration: formatWorkspaceDuration(agentTotalMs),
-          })
-        : null;
-    if (durationPrimaryParts.length > 0 || agentTotalStr) {
-      rows.push({
-        label: t("sidebarRow.detailDurationLabel"),
-        value:
-          durationPrimaryParts.length > 0
-            ? durationPrimaryParts.join(" · ")
-            : (agentTotalStr ?? ""),
-        subvalue: durationPrimaryParts.length > 0 ? (agentTotalStr ?? undefined) : undefined,
-        mono: true,
-      });
-    }
-
-    // 7. Workspace Note
-    if (item.note) {
-      rows.push({
-        label: t("sidebarRow.detailNoteLabel"),
-        value: item.note,
-        valueColor: theme.colors.foreground,
-      });
-    }
-
-    // 8. Workspace usage statistics
-    if (item.usage && (item.usage.turns > 0 || item.usage.totalCostUsd > 0)) {
-      rows.push({
-        label: t("sidebarRow.detailUsageLabel"),
-        value: t("sidebarRow.detailUsageCost", {
-          total: formatUsd(item.usage.totalCostUsd),
-          today: formatUsd(item.usage.todayCostUsd),
-        }),
-        subvalue: t("sidebarRow.detailUsageSummary", {
-          turns: item.usage.turns,
-          input: formatCompactNumber(item.usage.inputTokens),
-          output: formatCompactNumber(item.usage.outputTokens),
-        }),
-        mono: true,
-      });
-    } else if (item.teamCollabEnabledOnHost) {
-      rows.push({
-        label: t("sidebarRow.detailUsageLabel"),
-        value: t("sidebarRow.detailUsageNone"),
-        valueColor: theme.colors.foregroundMuted,
-      });
-    }
-
-    // 9. Latest workspace handoff brief
-    if (handoffBrief) {
-      const summaryParts: string[] = [];
-      if (handoffBrief.previousOwnerName) {
-        summaryParts.push(t("handoff.previousOwnerOnly", { from: handoffBrief.previousOwnerName }));
-      }
-      if (handoffBrief.blockingSummary) {
-        summaryParts.push(handoffBrief.blockingSummary);
-      }
-      const primaryText =
-        handoffBrief.resultSummary ||
-        handoffBrief.blockingSummary ||
-        handoffBrief.promptPreview ||
-        summaryParts.join(" · ");
-      const fileCount = handoffBrief.changedFiles
-        ? Math.max(handoffBrief.changedFiles.totalFiles, handoffBrief.changedFiles.files.length)
-        : 0;
-      const subParts: string[] = [];
-      if (handoffBrief.previousOwnerName && primaryText !== summaryParts.join(" · ")) {
-        subParts.push(t("handoff.previousOwnerOnly", { from: handoffBrief.previousOwnerName }));
-      }
-      if (fileCount > 0) {
-        subParts.push(t("triage.changedFilesShort", { count: fileCount }));
-      }
-      if (handoffBrief.prUrl) {
-        subParts.push(handoffBrief.prUrl);
-      }
-      if (primaryText) {
-        rows.push({
-          label: t("handoff.title"),
-          value: primaryText,
-          subvalue: subParts.length > 0 ? subParts.join(" · ") : undefined,
-          valueColor: handoffBrief.blockingSummary
-            ? theme.colors.statusWarning
-            : theme.colors.foreground,
-        });
-      }
-    }
-
-    return rows;
   }, [
-    handoffBrief,
-    handoffSignal,
-    hostIdentityColor,
-    isActiveRunning,
-    isDelegatedRunning,
-    isMainRunning,
+    copyBranchOnly,
+    copyPathOnly,
+    customFields,
+    densityMode,
+    fieldPlacements,
+    formatWorkspaceDuration,
+    handleOpenExternalUrlAsync,
     item,
+    labelLimit,
     mergedStatusColor,
     nowMs,
     ownerIdentityColor,
-    pendingTeamColor,
-    runningState.delegatedRunningCount,
-    runningState.runningCount,
+    showHostBadge,
     t,
-    theme.colors,
+    theme.colors.accent,
+    theme.colors.foreground,
+    theme.colors.foregroundMuted,
+    theme.colors.statusDanger,
+    theme.colors.statusSuccess,
+    theme.colors.statusWarning,
   ]);
+
+  const detailRows: readonly FloatingDetailRowSpec[] = useMemo(
+    () =>
+      detailModel.rows.map((row) => ({
+        label: row.label,
+        value: row.value,
+        subvalue: row.subvalue,
+        valueColor: row.valueColor,
+        mono: row.mono,
+        copyAction: row.copyAction
+          ? {
+              label: row.copyAction.label,
+              copiedLabel: row.copyAction.copiedLabel,
+              onPress: row.copyAction.onCopy,
+            }
+          : null,
+        links: row.links?.map((link) => ({
+          label: link.label,
+          color: link.color,
+          mono: link.mono,
+          onPress: link.onPress,
+        })),
+      })),
+    [detailModel.rows],
+  );
 
   const floatingLabelStyles: readonly (FloatingDetailLabelStyleSpec | null)[] = useMemo(
     () =>
-      item.labels.map((lbl) => {
+      detailModel.overflowLabels.map((lbl) => {
         if (!labelColorsForHost) {
           return null;
         }
@@ -1567,112 +1169,135 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
           borderColor: "transparent",
         };
       }),
-    [isDark, item.labels, labelColorsForHost],
+    [detailModel.overflowLabels, isDark, labelColorsForHost],
   );
 
-  const floatingPayload: FloatingDetailCardUpdateSpec = useMemo(
-    () => ({
+  const floatingPayload: FloatingDetailCardUpdateSpec = useMemo(() => {
+    const canOpenHandoff = Boolean(item.teamCollabEnabledOnHost && onOpenHandoff);
+    let actionButton: FloatingDetailCardUpdateSpec["actionButton"] = null;
+    let secondaryActionButton: FloatingDetailCardUpdateSpec["secondaryActionButton"] = null;
+
+    if (canOpenHandoff && onOpenHandoff) {
+      actionButton = {
+        label: t("sidebarRow.menuOpenHandoff"),
+        onPress: () => {
+          setDetailOpen(false);
+          onOpenHandoff(item);
+        },
+      };
+      if (handoffBrief) {
+        secondaryActionButton = {
+          label: t("handoff.copyAction"),
+          copiedLabel: t("handoff.copiedAction"),
+          onPress: handleCopyHandoff,
+        };
+      }
+    } else if (handoffBrief) {
+      actionButton = {
+        label: t("handoff.copyAction"),
+        copiedLabel: t("handoff.copiedAction"),
+        onPress: handleCopyHandoff,
+      };
+    }
+
+    return {
       title: item.title,
+      subtitle: detailModel.subtitle,
+      subtitleColor: detailModel.subtitleColor,
       ariaLabel: `${item.title} — ${t("sidebarRow.detailsAction")}`,
       closeAriaLabel: t("sidebarRow.detailCloseAction"),
+      alerts: detailModel.alerts.map((alert) => ({
+        text: alert.text,
+        severity: alert.severity,
+        actionLabel: alert.actionLabel,
+        onAction: alert.onAction,
+      })),
       rows: detailRows,
-      labels: item.labels,
+      labels: detailModel.overflowLabels,
       labelStyles: floatingLabelStyles,
-      labelsHeading: t("sidebarRow.detailLabelsLabel"),
-      actionButton: handoffBrief
-        ? {
-            label: t("handoff.copyAction"),
-            copiedLabel: t("handoff.copiedAction"),
-            onPress: handleCopyHandoff,
-          }
-        : null,
+      labelsHeading: t("sidebarRow.detailOverflowLabelsLabel"),
+      emptyHint: detailModel.emptyHint,
+      actionButton,
+      secondaryActionButton,
       colors: {
         surface1: theme.colors.surface1,
         surface2: theme.colors.surface2,
         border: theme.colors.border,
         foreground: theme.colors.foreground,
         foregroundMuted: theme.colors.foregroundMuted,
+        statusWarning: theme.colors.statusWarning,
+        statusDanger: theme.colors.statusDanger,
+        accent: theme.colors.accent,
       },
-    }),
-    [
-      detailRows,
-      floatingLabelStyles,
-      handleCopyHandoff,
-      handoffBrief,
-      item.labels,
-      item.title,
-      t,
-      theme.colors,
-    ],
-  );
+    };
+  }, [
+    detailModel.alerts,
+    detailModel.emptyHint,
+    detailModel.overflowLabels,
+    detailModel.subtitle,
+    detailModel.subtitleColor,
+    detailRows,
+    floatingLabelStyles,
+    handleCopyHandoff,
+    handoffBrief,
+    item,
+    onOpenHandoff,
+    t,
+    theme.colors,
+  ]);
 
   const latestFloatingPayloadRef = useRef(floatingPayload);
   latestFloatingPayloadRef.current = floatingPayload;
 
-  const latestScheduleCloseRef = useRef(scheduleCloseHoverCardIfOutside);
-  latestScheduleCloseRef.current = scheduleCloseHoverCardIfOutside;
-
   useEffect(() => {
-    if (!hoverCardOpen || isCompactOrTouch || !canShowFloatingDetailCard()) {
+    if (!detailOpen || isCompactOrTouch || !canShowFloatingDetailCard()) {
       floatingCardHandleRef.current?.close();
       floatingCardHandleRef.current = null;
-      pointerOnFloatingRef.current = false;
       return;
     }
     const measurable = rowNodeRef.current as MeasurableView | null;
     if (!measurable?.measureInWindow) {
+      setDetailOpen(false);
       return;
     }
 
     let cancelled = false;
 
     measurable.measureInWindow((x, y, width, height) => {
-      if (cancelled || width <= 0 || height <= 0) {
+      if (cancelled) {
         return;
       }
-      if (!pointerOnRowRef.current && !pointerOnFloatingRef.current) {
-        setHoverCardOpen(false);
+      if (width <= 0 || height <= 0) {
+        setDetailOpen(false);
         return;
       }
+      const ignoreNodes = infoButtonNodeRef.current ? [infoButtonNodeRef.current] : undefined;
       const handle = showFloatingDetailCard({
         anchor: { x, y, width, height },
         fontSource: rowNodeRef.current,
+        ignorePointerDownNodes: ignoreNodes,
         ...latestFloatingPayloadRef.current,
-        onPointerPresence: (inside) => {
-          pointerOnFloatingRef.current = inside;
-          if (inside) {
-            if (hoverCloseTimerRef.current !== null) {
-              clearTimeout(hoverCloseTimerRef.current);
-              hoverCloseTimerRef.current = null;
-            }
-          } else {
-            latestScheduleCloseRef.current();
-          }
-        },
         onDismiss: () => {
           floatingCardHandleRef.current = null;
-          pointerOnFloatingRef.current = false;
-          setHoverCardOpen(false);
+          setDetailOpen(false);
         },
       });
       floatingCardHandleRef.current = handle;
-      handle.update(latestFloatingPayloadRef.current);
     });
 
     return () => {
       cancelled = true;
-      pointerOnFloatingRef.current = false;
       floatingCardHandleRef.current?.close();
       floatingCardHandleRef.current = null;
     };
-  }, [hoverCardOpen, isCompactOrTouch]);
+  }, [detailOpen, isCompactOrTouch]);
 
   useEffect(() => {
-    if (!hoverCardOpen || !floatingCardHandleRef.current) {
+    if (!detailOpen || isCompactOrTouch || !floatingCardHandleRef.current) {
       return;
     }
     floatingCardHandleRef.current.update(floatingPayload);
-  }, [floatingPayload, hoverCardOpen]);
+  }, [detailOpen, floatingPayload, isCompactOrTouch]);
 
   const customColor = item.color ?? null;
   const customIcon = item.icon ?? null;
@@ -1703,7 +1328,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     rowBackground = theme.colors.surface2;
   } else if (active) {
     rowBackground = theme.colors.surface2;
-  } else if (isRowHovered || menuOpen || editingAppearance) {
+  } else if (isRowHovered || menuOpen || editingAppearance || (!isCompactOrTouch && detailOpen)) {
     rowBackground = theme.colors.surface1;
   }
 
@@ -1723,14 +1348,27 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   }, [item.lastActivityAtMs, nowMs, t]);
 
   const showKebab =
-    !batchSelectMode && (isCompactOrTouch || isRowHovered || menuOpen || editingAppearance);
+    !batchSelectMode &&
+    (isCompactOrTouch ||
+      isRowHovered ||
+      menuOpen ||
+      editingAppearance ||
+      (!isCompactOrTouch && detailOpen));
+  const showInfoDetailBtn =
+    !batchSelectMode &&
+    (isCompactOrTouch ||
+      isRowHovered ||
+      menuOpen ||
+      editingAppearance ||
+      (!isCompactOrTouch && detailOpen));
   const showQuickAppearanceBtn =
     !batchSelectMode &&
     !isCompactOrTouch &&
     !showQuickClaimButton &&
-    (isRowHovered || menuOpen || editingAppearance);
+    (isRowHovered || menuOpen || editingAppearance || detailOpen);
   const showActionOverlay =
-    !batchSelectMode && (showQuickClaimButton || showKebab || showQuickAppearanceBtn);
+    !batchSelectMode &&
+    (showQuickClaimButton || showInfoDetailBtn || showKebab || showQuickAppearanceBtn);
 
   // Constant right padding on Line 1 based on non-hover structural state so hover NEVER shifts text wrapping
   let titleRightClearance = 0;
@@ -2466,10 +2104,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   ]);
 
   const handleRowLongPress = useMemo(
-    () =>
-      isCompactOrTouch && !batchSelectMode
-        ? () => setMobileDetailExpanded((prev) => !prev)
-        : undefined,
+    () => (isCompactOrTouch && !batchSelectMode ? () => setDetailOpen((prev) => !prev) : undefined),
     [batchSelectMode, isCompactOrTouch],
   );
 
@@ -3012,7 +2647,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                       fontSize: density.metaFontSize,
                       lineHeight: density.titleLineHeight,
                       color: theme.colors.foregroundMuted,
-                      opacity: showKebab || showQuickAppearanceBtn ? 0 : 1,
+                      opacity: showKebab || showInfoDetailBtn || showQuickAppearanceBtn ? 0 : 1,
                     },
                   ]}
                 >
@@ -3099,14 +2734,25 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                 </Pressable>
               ) : null}
 
-              {isCompactOrTouch ? (
+              {showInfoDetailBtn ? (
                 <RowIconButton
+                  buttonRef={(node) => {
+                    infoButtonNodeRef.current = node;
+                  }}
                   icon="Info"
                   label={t("sidebarRow.detailsAction")}
-                  compactTouch
-                  active={mobileDetailExpanded}
+                  compactTouch={isCompactOrTouch}
+                  active={detailOpen}
                   theme={theme}
-                  onPress={() => setMobileDetailExpanded((prev) => !prev)}
+                  onPress={() => {
+                    closeRowMenu();
+                    setEditingAppearance(false);
+                    setRenaming(false);
+                    setEditingNote(false);
+                    setPendingTeammateAction(null);
+                    setArchiveConfirmOpen(false);
+                    setDetailOpen((prev) => !prev);
+                  }}
                 />
               ) : null}
 
@@ -3472,7 +3118,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       ) : null}
 
       {/* Sibling #6: Mobile / Compact Expandable Detail Panel */}
-      {isCompactOrTouch && mobileDetailExpanded ? (
+      {isCompactOrTouch && detailOpen ? (
         <View
           style={[
             styles.mobileDetailBox,
@@ -3482,22 +3128,76 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
             },
           ]}
         >
-          {detailRows.map((dRow) => (
-            <View key={dRow.label} style={styles.mobileDetailField}>
-              <Text style={[styles.mobileDetailLabel, { color: theme.colors.foregroundMuted }]}>
-                {dRow.label}
-              </Text>
-              <Text
+          {detailModel.subtitle ? (
+            <Text
+              style={[
+                styles.mobileDetailSubtitle,
+                { color: detailModel.subtitleColor ?? theme.colors.foregroundMuted },
+              ]}
+            >
+              {detailModel.subtitle}
+            </Text>
+          ) : null}
+
+          {detailModel.alerts.map((alert) => {
+            const sevColor =
+              alert.severity === "danger" ? theme.colors.statusDanger : theme.colors.statusWarning;
+            return (
+              <View
+                key={alert.id}
                 style={[
-                  styles.mobileDetailValue,
+                  styles.mobileDetailAlert,
                   {
-                    color: dRow.valueColor ?? theme.colors.foreground,
-                    fontFamily: dRow.mono ? mono : undefined,
+                    backgroundColor: theme.colors.surface2,
+                    borderColor: sevColor,
                   },
                 ]}
               >
-                {dRow.value}
-              </Text>
+                <Text style={[styles.mobileDetailAlertText, { color: sevColor }]}>
+                  {alert.text}
+                </Text>
+                {alert.actionLabel && alert.onAction ? (
+                  <InlineSmallButton
+                    label={alert.actionLabel}
+                    variant="secondary"
+                    isCompactOrTouch
+                    theme={theme}
+                    onPress={() => void alert.onAction?.()}
+                  />
+                ) : null}
+              </View>
+            );
+          })}
+
+          {detailModel.rows.map((dRow) => (
+            <View key={dRow.id} style={styles.mobileDetailField}>
+              <View style={styles.mobileDetailLabelRow}>
+                <Text style={[styles.mobileDetailLabel, { color: theme.colors.foregroundMuted }]}>
+                  {dRow.label}
+                </Text>
+                {dRow.copyAction ? (
+                  <InlineSmallButton
+                    label={dRow.copyAction.label}
+                    variant="ghost"
+                    isCompactOrTouch
+                    theme={theme}
+                    onPress={() => void dRow.copyAction?.onCopy()}
+                  />
+                ) : null}
+              </View>
+              {dRow.value ? (
+                <Text
+                  style={[
+                    styles.mobileDetailValue,
+                    {
+                      color: dRow.valueColor ?? theme.colors.foreground,
+                      fontFamily: dRow.mono ? mono : undefined,
+                    },
+                  ]}
+                >
+                  {dRow.value}
+                </Text>
+              ) : null}
               {dRow.subvalue ? (
                 <Text
                   style={[
@@ -3511,11 +3211,38 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                   {dRow.subvalue}
                 </Text>
               ) : null}
+              {dRow.links && dRow.links.length > 0 ? (
+                <View style={styles.mobileDetailLinksWrap}>
+                  {dRow.links.map((link) => (
+                    <InteractiveLinkChip
+                      key={link.id}
+                      label={link.label}
+                      accessibilityLabel={t("sidebarRow.openExternalLinkLabel", {
+                        label: link.label,
+                      })}
+                      textColor={link.color ?? theme.colors.accent}
+                      monoFont={link.mono ? mono : undefined}
+                      compactTouch
+                      theme={theme}
+                      onPress={() => void link.onPress()}
+                    />
+                  ))}
+                </View>
+              ) : null}
             </View>
           ))}
-          {item.labels.length > 0 ? (
+
+          {detailModel.emptyHint &&
+          detailModel.rows.length === 0 &&
+          detailModel.alerts.length === 0 ? (
+            <Text style={[styles.mobileDetailEmpty, { color: theme.colors.foregroundMuted }]}>
+              {detailModel.emptyHint}
+            </Text>
+          ) : null}
+
+          {detailModel.overflowLabels.length > 0 ? (
             <View style={styles.mobileLabelsWrap}>
-              {item.labels.map((tag) => (
+              {detailModel.overflowLabels.map((tag) => (
                 <WorkspaceLabelPill
                   key={tag}
                   label={tag}
@@ -3526,35 +3253,40 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
               ))}
             </View>
           ) : null}
-          <View style={styles.mobileActionsWrap}>
-            {item.teamCollabEnabledOnHost && onOpenHandoff ? (
-              <InlineSmallButton
-                label={t("sidebarRow.menuOpenHandoff")}
-                variant="secondary"
-                isCompactOrTouch={isCompactOrTouch}
-                theme={theme}
-                onPress={() => onOpenHandoff(item)}
-              />
-            ) : null}
-            {item.changeRequest ? (
-              <InlineSmallButton
-                label={t("sidebarRow.menuOpenPr")}
-                variant="secondary"
-                isCompactOrTouch={isCompactOrTouch}
-                theme={theme}
-                onPress={() => handleOpenExternalSafe(item.changeRequest!.url)}
-              />
-            ) : null}
-            {handoffBrief ? (
-              <InlineSmallButton
-                label={t("handoff.copyAction")}
-                variant="secondary"
-                isCompactOrTouch={isCompactOrTouch}
-                theme={theme}
-                onPress={() => void handleCopyHandoff()}
-              />
-            ) : null}
-          </View>
+
+          {Boolean(item.teamCollabEnabledOnHost && onOpenHandoff) ||
+          Boolean(item.changeRequest) ||
+          Boolean(handoffBrief) ? (
+            <View style={styles.mobileActionsWrap}>
+              {item.teamCollabEnabledOnHost && onOpenHandoff ? (
+                <InlineSmallButton
+                  label={t("sidebarRow.menuOpenHandoff")}
+                  variant="secondary"
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => onOpenHandoff(item)}
+                />
+              ) : null}
+              {item.changeRequest ? (
+                <InlineSmallButton
+                  label={t("sidebarRow.menuOpenPr")}
+                  variant="secondary"
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => handleOpenExternalSafe(item.changeRequest!.url)}
+                />
+              ) : null}
+              {handoffBrief ? (
+                <InlineSmallButton
+                  label={t("handoff.copyAction")}
+                  variant="secondary"
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => void handleCopyHandoff()}
+                />
+              ) : null}
+            </View>
+          ) : null}
         </View>
       ) : null}
 
@@ -3565,6 +3297,20 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
               <>
                 {menuSubmode === "main" ? (
                   <>
+                    <MenuRowButton
+                      icon="Info"
+                      label={t("sidebarRow.detailsAction")}
+                      isCompactOrTouch={isCompactOrTouch}
+                      theme={theme}
+                      onPress={() => {
+                        closeRowMenu();
+                        setEditingAppearance(false);
+                        setRenaming(false);
+                        setEditingNote(false);
+                        setDetailOpen(true);
+                      }}
+                    />
+
                     {item.teamCollabEnabledOnHost && onOpenHandoff ? (
                       <MenuRowButton
                         icon="ArrowRightLeft"
@@ -3916,6 +3662,7 @@ const BatchSelectCheckbox = memo(function BatchSelectCheckbox({
 });
 
 const RowIconButton = memo(function RowIconButton({
+  buttonRef,
   icon,
   label,
   compactTouch,
@@ -3925,6 +3672,7 @@ const RowIconButton = memo(function RowIconButton({
   theme,
   onPress,
 }: {
+  buttonRef?: (node: unknown) => void;
   icon: string;
   label: string;
   compactTouch: boolean;
@@ -3945,6 +3693,7 @@ const RowIconButton = memo(function RowIconButton({
 
   return (
     <Pressable
+      ref={buttonRef as never}
       accessibilityRole="button"
       accessibilityLabel={label}
       disabled={disabled}
@@ -4658,8 +4407,34 @@ const styles = StyleSheet.create({
     borderBottomLeftRadius: 8,
     borderBottomRightRadius: 8,
   },
+  mobileDetailSubtitle: {
+    fontSize: 11,
+    fontWeight: "400",
+    lineHeight: 15,
+  },
+  mobileDetailAlert: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  mobileDetailAlertText: {
+    flex: 1,
+    fontSize: 11,
+    fontWeight: "500",
+  },
   mobileDetailField: {
     gap: 2,
+  },
+  mobileDetailLabelRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
   },
   mobileDetailLabel: {
     fontSize: 11,
@@ -4670,6 +4445,16 @@ const styles = StyleSheet.create({
     fontWeight: "400",
   },
   mobileDetailSubvalue: {
+    fontSize: 11,
+    fontWeight: "400",
+  },
+  mobileDetailLinksWrap: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 4,
+    paddingTop: 2,
+  },
+  mobileDetailEmpty: {
     fontSize: 11,
     fontWeight: "400",
   },

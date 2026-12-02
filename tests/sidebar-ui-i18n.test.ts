@@ -533,6 +533,9 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     expect(rowSrc).toContain("sidebarRow.migratedToBadge");
     expect(rowSrc).toContain("sidebarRow.detailMigratedValue");
     expect(rowSrc).toContain("isUnclaimedOnTeamHost && !isMigratedOut");
+    expect(rowSrc).toContain("buildWorkspaceDetailModel");
+    expect(rowSrc).toContain("sidebarRow.detailsAction");
+    expect(rowSrc).not.toContain("HOVER_DETAIL_DELAY_MS");
     expect(findMaxNestedPressableDepth(rowSrc)).toBeLessThanOrEqual(1);
 
     const migratedMeta = {
