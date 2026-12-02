@@ -1234,4 +1234,137 @@ describe("index.server.ts naming hooks & RPC isolation", () => {
     manager.dispose();
     manager2.dispose();
   });
+
+  it("does not lock prompt-derived default config.title as explicit_create and skips lock when naming is disabled", () => {
+    const mock = createMockPaseo();
+    const settings = cloneDefaultHostNamingSettings();
+    settings.enabled = true;
+    settings.agent.enabled = true;
+    settings.agent.template = "[{role}]";
+
+    const manager = new NamingManager({
+      getNamingSettings: () => settings,
+      getRoster: () => [],
+      runWorkspaceMutation: async (_id, fn) => fn(),
+      cliLocator: () => null,
+      now: () => 1_700_000_000_000,
+    });
+
+    const initialPrompt =
+      "拿取最新版本，分析该项目的架构，应该怎样做自动化CI打包？\n\n不要完全参考本地的GitLab CI文件，那个可能已经过期";
+
+    // 1. Workspace created with prompt-derived truncated title -> not locked, rendered by rule or deferred
+    const wsBefore = manager.handleWorkspaceCreateBefore(
+      {
+        request: {
+          title: "拿取最新版本，分析该项目的架构，应该怎样做自动化CI打包？",
+          source: { kind: "worktree", cwd: "/srv/repos/ezcloud" },
+          firstAgentContext: { prompt: initialPrompt },
+        } as unknown as PluginHooks["workspace.create.before"]["request"],
+      },
+      { paseo: mock.paseo, signal: new AbortController().signal },
+    );
+    expect(parseEntityNamingMetadata(wsBefore?.metadata)?.locked).not.toBe(true);
+
+    manager.handleWorkspaceCreateAfter(
+      {
+        workspace: {
+          id: "ws_prompt_default",
+          projectId: "proj_ez",
+          cwd: "/srv/worktrees/snotty-manatee",
+          metadata: wsBefore?.metadata ? { ...wsBefore.metadata } : {},
+        } as unknown as Parameters<NamingManager["handleWorkspaceCreateAfter"]>[0]["workspace"],
+      },
+      { paseo: mock.paseo, signal: new AbortController().signal },
+    );
+
+    // 2. Agent created after workspace.create.after with config.title == initialPrompt -> not locked, gets deterministic rule title
+    const agPromptTitle = manager.handleAgentCreateBefore(
+      {
+        request: {
+          workspaceId: "ws_prompt_default",
+          config: {
+            cwd: "/srv/worktrees/snotty-manatee",
+            title: initialPrompt,
+          },
+          metadata: { agentHarness: { role: "architect" } },
+        } as unknown as PluginHooks["agent.create.before"]["request"],
+      },
+      { paseo: mock.paseo, signal: new AbortController().signal },
+    );
+    expect(agPromptTitle?.config?.title).toBe("[architect]");
+    expect(parseEntityNamingMetadata(agPromptTitle?.metadata)?.locked).toBe(false);
+
+    // 3. Explicit user title different from prompt -> still locks as explicit_create
+    const agExplicit = manager.handleAgentCreateBefore(
+      {
+        request: {
+          workspaceId: "ws_prompt_default",
+          initialPrompt,
+          config: {
+            cwd: "/srv/worktrees/snotty-manatee",
+            title: "My Custom Architect Session",
+          },
+          metadata: { agentHarness: { role: "architect" } },
+        } as unknown as PluginHooks["agent.create.before"]["request"],
+      },
+      { paseo: mock.paseo, signal: new AbortController().signal },
+    );
+    const explicitMeta = parseEntityNamingMetadata(agExplicit?.metadata);
+    expect(explicitMeta?.locked).toBe(true);
+    expect(explicitMeta?.lockedReason).toBe("explicit_create");
+
+    // 4. When naming.enabled is false (and no overrides), explicit title does not stamp manual_locked
+    const disabledSettings = cloneDefaultHostNamingSettings();
+    disabledSettings.enabled = false;
+    const disabledManager = new NamingManager({
+      getNamingSettings: () => disabledSettings,
+      getRoster: () => [],
+      runWorkspaceMutation: async (_id, fn) => fn(),
+      cliLocator: () => null,
+      now: () => 1_700_000_000_000,
+    });
+    const agWhenDisabled = disabledManager.handleAgentCreateBefore(
+      {
+        request: {
+          workspaceId: "ws_prompt_default",
+          config: {
+            cwd: "/srv/worktrees/snotty-manatee",
+            title: initialPrompt,
+          },
+        } as unknown as PluginHooks["agent.create.before"]["request"],
+      },
+      { paseo: mock.paseo, signal: new AbortController().signal },
+    );
+    expect(agWhenDisabled).toBeUndefined();
+
+    // 5. When host naming is enabled but workspace naming is disabled, explicit workspace title is not locked and pendingToken is kept
+    const wsDisabledSettings = cloneDefaultHostNamingSettings();
+    wsDisabledSettings.enabled = true;
+    wsDisabledSettings.workspace.enabled = false;
+    wsDisabledSettings.agent.enabled = true;
+    const wsDisabledManager = new NamingManager({
+      getNamingSettings: () => wsDisabledSettings,
+      getRoster: () => [],
+      runWorkspaceMutation: async (_id, fn) => fn(),
+      cliLocator: () => null,
+      now: () => 1_700_000_000_000,
+    });
+    const wsWhenWsDisabled = wsDisabledManager.handleWorkspaceCreateBefore(
+      {
+        request: {
+          title: "Explicit Workspace Title",
+          source: { kind: "worktree", cwd: "/srv/repos/ezcloud" },
+          firstAgentContext: { prompt: initialPrompt },
+        } as unknown as PluginHooks["workspace.create.before"]["request"],
+      },
+      { paseo: mock.paseo, signal: new AbortController().signal },
+    );
+    expect(parseEntityNamingMetadata(wsWhenWsDisabled?.metadata)).toBeNull();
+    expect(wsWhenWsDisabled?.metadata?.["team-collab.namingPendingToken"]).toBeTypeOf("string");
+
+    manager.dispose();
+    disabledManager.dispose();
+    wsDisabledManager.dispose();
+  });
 });

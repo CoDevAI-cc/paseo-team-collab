@@ -126,6 +126,7 @@ interface WorkspaceProjectInfo {
   projectName: string | null;
   rootPath: string | null;
   hasAuthoritativeProjectInfo: boolean;
+  initialPrompt?: string | null;
 }
 
 interface RaceGuardEntry {
@@ -139,6 +140,31 @@ function asNonEmptyString(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+function collapseWhitespace(raw: string): string {
+  return raw.replace(/\s+/g, " ").trim();
+}
+
+function isPromptDerivedDefaultTitle(
+  title: string | null,
+  prompt: string | null | undefined,
+): boolean {
+  if (!title || !prompt) return false;
+  const normTitle = collapseWhitespace(title);
+  const normPrompt = collapseWhitespace(prompt);
+  if (!normTitle || !normPrompt) return false;
+  if (normTitle === normPrompt) return true;
+  const firstPromptLine =
+    prompt
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? "";
+  if (firstPromptLine && normTitle === collapseWhitespace(firstPromptLine)) {
+    return true;
+  }
+  const stripped = normTitle.replace(/(?:\.{3}|…)$/, "").trim();
+  return stripped.length >= 16 && normPrompt.startsWith(stripped);
 }
 
 function normalizePath(raw: string | null | undefined): string {
@@ -368,12 +394,19 @@ export class NamingManager {
       projectName?: string | null;
       rootPath?: string | null;
       hasAuthoritativeProjectInfo: boolean;
+      initialPrompt?: string | null;
     },
   ): void {
     const wsId = asNonEmptyString(workspaceId);
     if (!wsId) return;
     const existing = this.workspaceProjectCache.get(wsId);
     if (existing?.hasAuthoritativeProjectInfo && !info.hasAuthoritativeProjectInfo) {
+      if (info.initialPrompt && !existing.initialPrompt) {
+        this.workspaceProjectCache.set(wsId, {
+          ...existing,
+          initialPrompt: asNonEmptyString(info.initialPrompt),
+        });
+      }
       return;
     }
     if (!existing && this.workspaceProjectCache.size >= MAX_WORKSPACE_PROJECT_CACHE) {
@@ -388,6 +421,7 @@ export class NamingManager {
       rootPath: asNonEmptyString(info.rootPath) ?? existing?.rootPath ?? null,
       hasAuthoritativeProjectInfo:
         info.hasAuthoritativeProjectInfo || Boolean(existing?.hasAuthoritativeProjectInfo),
+      initialPrompt: asNonEmptyString(info.initialPrompt) ?? existing?.initialPrompt ?? null,
     });
   }
 
@@ -1010,7 +1044,16 @@ export class NamingManager {
       return pendingToken;
     };
 
-    if (explicitTitle) {
+    const isExplicitUserTitle =
+      Boolean(explicitTitle) && !isPromptDerivedDefaultTitle(explicitTitle, prompt);
+    const rule = resolveEffectiveNamingRule(settings, "workspace", {
+      projectId,
+      projectName,
+      rootPath: cwd,
+    });
+    const mayMatchWorkspaceOverride = settings.projectOverrides.length > 0 && !projectId && !cwd;
+
+    if (isExplicitUserTitle && explicitTitle && (rule.enabled || mayMatchWorkspaceOverride)) {
       const lockMeta: EntityNamingMetadata = {
         status: "manual_locked",
         locked: true,
@@ -1032,11 +1075,6 @@ export class NamingManager {
       };
     }
 
-    const rule = resolveEffectiveNamingRule(settings, "workspace", {
-      projectId,
-      projectName,
-      rootPath: cwd,
-    });
     if (!rule.enabled) {
       const pendingToken =
         settings.enabled || settings.projectOverrides.length > 0
@@ -1147,6 +1185,7 @@ export class NamingManager {
       projectName: effectiveProjectName,
       rootPath: effectiveRootPath,
       hasAuthoritativeProjectInfo: hasAuthoritativeRoot,
+      initialPrompt: pending?.prompt ?? null,
     });
 
     const clearPendingTokenMeta = () => {
@@ -1238,23 +1277,6 @@ export class NamingManager {
     }
 
     const explicitTitle = asNonEmptyString(request.config?.title);
-    if (explicitTitle) {
-      const lockMeta: EntityNamingMetadata = {
-        status: "manual_locked",
-        locked: true,
-        lockedReason: "explicit_create",
-        appliedTitle: explicitTitle,
-        namedAt: new Date(this.now()).toISOString(),
-      };
-      return {
-        ...request,
-        metadata: {
-          ...request.metadata,
-          [TEAM_COLLAB_NAMING_META_KEY]: lockMeta,
-        },
-      };
-    }
-
     const settings = this.getNamingSettings();
     const cwd = asNonEmptyString(request.config?.cwd);
     const cachedWsProject = request.workspaceId
@@ -1277,6 +1299,7 @@ export class NamingManager {
       settings.projectOverrides.length > 0 &&
       !cachedWsProject?.hasAuthoritativeProjectInfo &&
       Boolean(request.workspaceId);
+
     if (!rule.enabled && !mayMatchProjectOverride) {
       return;
     }
@@ -1284,10 +1307,34 @@ export class NamingManager {
       return;
     }
 
+    const prompt =
+      asNonEmptyString(requestRecord.initialPrompt) ??
+      asNonEmptyString(requestRecord.prompt) ??
+      cachedWsProject?.initialPrompt ??
+      (request.workspaceId
+        ? (this.pendingWsCreationsById.get(request.workspaceId)?.prompt ?? null)
+        : null) ??
+      (cwd ? (this.pendingWsCreationsByCwd.get(normalizePath(cwd))?.prompt ?? null) : null);
+
+    if (explicitTitle && !isPromptDerivedDefaultTitle(explicitTitle, prompt)) {
+      const lockMeta: EntityNamingMetadata = {
+        status: "manual_locked",
+        locked: true,
+        lockedReason: "explicit_create",
+        appliedTitle: explicitTitle,
+        namedAt: new Date(this.now()).toISOString(),
+      };
+      return {
+        ...request,
+        metadata: {
+          ...request.metadata,
+          [TEAM_COLLAB_NAMING_META_KEY]: lockMeta,
+        },
+      };
+    }
+
     const harness = extractAgentHarnessSnapshot(request.metadata);
     const role = harness?.role ?? asNonEmptyString(requestLabels?.role) ?? null;
-    const prompt =
-      asNonEmptyString(requestRecord.initialPrompt) ?? asNonEmptyString(requestRecord.prompt);
     const extraction = extractTemplateVariables(rule.template);
 
     if (
