@@ -1,6 +1,6 @@
 {
   "name": "@paseo-plugin/team-collab",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "private": true,
   "description": "Multi-developer Git worktree identity isolation, secret credential routing, team handoff board, and per-member usage ledger for Paseo",
   "keywords": [
