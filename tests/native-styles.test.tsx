@@ -254,7 +254,9 @@ import { AgentCarryoverCard } from "../client/agent-carryover-card.js";
 import { AuditView } from "../client/audit-view.js";
 import { FlowBoardView } from "../client/flow-board-view.js";
 import { HandoffPanel } from "../client/handoff-panel.js";
+import { NamingSettingsSection } from "../client/naming-settings-section.js";
 import { getTeamCollabHosts, resetTeamCollabHostRegistry } from "../client/host-registry.js";
+import { cloneDefaultHostNamingSettings } from "../shared/contracts.js";
 import { TurningChevron } from "../client/motion.js";
 import { PrLinksScreen } from "../client/pr-links-screen.js";
 import { AppearanceEditorModal, GroupEditorModal } from "../client/group-editor.js";
@@ -1166,5 +1168,32 @@ describe("native-safe styles across all client UI surfaces", () => {
     ).toBe(0);
 
     resetSidebarPreferencesForTests();
+  });
+
+  it("renders NamingSettingsSection on ios, android, and web with zero web-only styles and live preview support", async () => {
+    const namingSettings = cloneDefaultHostNamingSettings();
+    namingSettings.enabled = true;
+    const onSave = vi.fn(async () => true);
+
+    for (const platform of ["ios", "android", "web"] as const) {
+      setPlatformOs(platform);
+      const tree = await renderAndFlush(
+        <NamingSettingsSection
+          theme={previewHost.theme}
+          layout={
+            {
+              compact: platform !== "web",
+              platform,
+            } as unknown as PluginHostProps["layout"]
+          }
+          hostNamingSettings={namingSettings}
+          hostEditable={true}
+          hostSaving={false}
+          syncableNamingHosts={[]}
+          onSaveHostNamingSettings={onSave}
+        />,
+      );
+      assertNativeSafeTree(tree.root, `NamingSettingsSection(${platform})`);
+    }
   });
 });

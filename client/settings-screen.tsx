@@ -28,6 +28,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import {
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
+  DEFAULT_HOST_NAMING_SETTINGS,
   DEFAULT_HOST_SOUND_ALERT_SETTINGS,
   DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
@@ -48,6 +49,7 @@ import {
   type DetectedServerHint,
   type DiscoveredHostAccount,
   type GitProviderKind,
+  type HostNamingSettings,
   type HostSoundAlertSettings,
   type MemberCredentialsInput,
   type MemberCredentialStatus,
@@ -70,6 +72,7 @@ import {
 import { CUSTOM_FIELD_TO_FIELD_PLACEMENT } from "../shared/faceted-filters.js";
 import { useTeamCollabHosts } from "./host-registry.js";
 import { messages } from "./messages.js";
+import { NamingSettingsSection } from "./naming-settings-section.js";
 import { setHostNotificationFilterCache, setHostSoundAlertSettingsCache } from "./sound-engine.js";
 import { SoundSettingsSection } from "./sound-settings-section.js";
 import {
@@ -743,6 +746,44 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     () =>
       connectedHosts.filter((hostEntry) => Boolean(hostEntry.hostId && hostEntry.syncSoundAlerts)),
     [connectedHosts],
+  );
+
+  const syncableNamingHosts = useMemo(
+    () =>
+      connectedHosts.filter((hostEntry) =>
+        Boolean(hostEntry.hostId && hostEntry.syncNamingSettings),
+      ),
+    [connectedHosts],
+  );
+
+  const effectiveNamingSettings: HostNamingSettings = useMemo(() => {
+    if (settings.status === "ready" && settings.values.naming) {
+      return settings.values.naming;
+    }
+    return DEFAULT_HOST_NAMING_SETTINGS;
+  }, [settings]);
+
+  const handleSaveHostNamingSettings = useCallback(
+    async (nextNaming: HostNamingSettings): Promise<boolean> => {
+      if (settings.status !== "ready" || settings.saving) {
+        return false;
+      }
+      const nextValues: TeamCollabSettings = {
+        ...settings.values,
+        naming: nextNaming,
+      };
+      const saved = await settings.save(nextValues, settings.revision);
+      if (saved) {
+        notifyRosterUpdated();
+        toast.show(t("naming.toastSaved"), { variant: "success" });
+        return true;
+      }
+      if (settings.saveError) {
+        toast.error(t("naming.toastSaveFailed", { error: settings.saveError }));
+      }
+      return false;
+    },
+    [settings, t, toast],
   );
 
   const effectiveSoundAlerts: HostSoundAlertSettings = useMemo(() => {
@@ -2065,6 +2106,17 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         hostSaving={settings.status === "ready" ? settings.saving : false}
         syncableSoundHosts={syncableSoundHosts}
         onSaveHostSoundSettings={handleSaveHostSoundSettings}
+      />
+
+      {/* 1d. Rule-Based Naming Section */}
+      <NamingSettingsSection
+        theme={theme}
+        layout={layout}
+        hostNamingSettings={effectiveNamingSettings}
+        hostEditable={policiesEditable}
+        hostSaving={settings.status === "ready" ? settings.saving : false}
+        syncableNamingHosts={syncableNamingHosts}
+        onSaveHostNamingSettings={handleSaveHostNamingSettings}
       />
 
       {/* 2. Team Roster & Masked Credentials Section */}

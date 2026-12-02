@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
   DEFAULT_DEVICE_SOUND_PREFERENCES,
+  DEFAULT_HOST_NAMING_SETTINGS,
   DEFAULT_HOST_SOUND_ALERT_SETTINGS,
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
@@ -136,6 +137,7 @@ describe("persisted settings schemas & evolution guards", () => {
       dailyMemberBudgetUsd: 0,
       dailyWorkspaceBudgetUsd: 42.5,
       soundAlerts: DEFAULT_HOST_SOUND_ALERT_SETTINGS,
+      naming: DEFAULT_HOST_NAMING_SETTINGS,
     });
 
     const parsedHostBadMembers = TeamCollabSettingsSchema.parse({
@@ -471,6 +473,80 @@ describe("persisted settings schemas & evolution guards", () => {
     ).toEqual({
       ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
       owner: "hidden",
+    });
+  });
+
+  it("falls back per-field on unknown/corrupted naming settings while preserving valid siblings", () => {
+    const parsed = TeamCollabSettingsSchema.parse({
+      retentionDays: 45,
+      naming: {
+        enabled: true,
+        language: "klingon",
+        modelOverride: { provider: "codex", model: "gpt-5.4", thinkingOptionId: 123 },
+        workspace: {
+          enabled: "yes",
+          language: "en",
+          presetId: "future-preset",
+          template: "[{team}] {action}",
+          extraInstructions: 999,
+        },
+        agent: {
+          enabled: false,
+          inheritWorkspaceRule: true,
+          language: "future-lang",
+          presetId: "role_action",
+          template: "[{role}] {action}",
+          includeSubagents: "invalid",
+        },
+        projectOverrides: [
+          {
+            id: "proj-1",
+            projectId: "proj-1",
+            language: "future",
+            enabled: false,
+            workspace: {
+              template: "{issue} {action}",
+              language: "auto",
+            },
+          },
+        ],
+      },
+    });
+
+    expect(parsed.retentionDays).toBe(45);
+    expect(parsed.naming.enabled).toBe(true);
+    expect(parsed.naming.language).toBe("zh-CN");
+    expect(parsed.naming.modelOverride).toEqual({
+      provider: "codex",
+      model: "gpt-5.4",
+      thinkingOptionId: null,
+    });
+    expect(parsed.naming.workspace).toEqual({
+      enabled: true,
+      language: "en",
+      presetId: "owner_action",
+      template: "[{team}] {action}",
+      extraInstructions: "",
+    });
+    expect(parsed.naming.agent).toEqual({
+      enabled: false,
+      inheritWorkspaceRule: true,
+      language: "inherit",
+      presetId: "role_action",
+      template: "[{role}] {action}",
+      extraInstructions: "",
+      includeSubagents: false,
+    });
+    expect(parsed.naming.projectOverrides).toHaveLength(1);
+    expect(parsed.naming.projectOverrides[0]).toMatchObject({
+      id: "proj-1",
+      projectId: "proj-1",
+      enabled: false,
+      language: "inherit",
+      workspace: {
+        template: "{issue} {action}",
+        language: "auto",
+      },
     });
   });
 });

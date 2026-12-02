@@ -4,11 +4,13 @@ import type { PluginHandlerContext, PluginNotifications } from "@getpaseo/plugin
 import {
   TEAM_COLLAB_MIGRATED_TO_META_KEY,
   formatTeamWorkspaceLabel,
+  isInternalNamingAgent,
   normalizeTeamSlug,
   parseWorkspaceLineageId,
   parseWorkspaceMigratedToMetadata,
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
+  resolveEffectiveAgentTitle,
   resolveReaderKey,
   type BudgetLevel,
   type BudgetStatusEntry,
@@ -385,7 +387,7 @@ export class TriageMonitor {
       const agent =
         "agent" in rawEntry && rawEntry.agent ? rawEntry.agent : (rawEntry as RawAgentRecord);
       if (!agent || typeof agent.id !== "string") continue;
-      if (agent.archivedAt || agent.background) continue;
+      if (agent.archivedAt || agent.background || isInternalNamingAgent(agent)) continue;
       agents.push(agent);
     }
     return agents;
@@ -1282,7 +1284,7 @@ export class TriageMonitor {
         parentAgentId,
         isSubagent: Boolean(parentAgentId),
         activeChildCount,
-        title: ag.title ?? null,
+        title: resolveEffectiveAgentTitle(ag.title, ag.metadata),
         provider: ag.provider ?? latestTurn?.provider ?? "unknown",
         model: ag.model ?? ag.runtimeInfo?.model ?? latestTurn?.model ?? null,
         branch: ws?.branch ?? latestTurn?.branch ?? null,

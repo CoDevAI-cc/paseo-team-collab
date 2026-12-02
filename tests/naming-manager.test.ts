@@ -1,0 +1,1237 @@
+// @vitest-environment node
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { PluginHookContext, PluginHooks, PluginServerContext } from "@getpaseo/plugin/server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import contribute from "../index.server.js";
+import { NamingManager } from "../server/naming-manager.js";
+import {
+  cloneDefaultHostNamingSettings,
+  DEFAULT_TEAM_COLLAB_SETTINGS,
+  parseEntityNamingMetadata,
+  resolveEffectiveAgentTitle,
+  TEAM_COLLAB_INTERNAL_META_KEY,
+  TEAM_COLLAB_INTERNAL_NAMING_VALUE,
+  TEAM_COLLAB_NAMING_META_KEY,
+  TEAM_COLLAB_OWNER_META_KEY,
+  teamCollabNamingApplyWorkspaceRpc,
+  teamCollabNamingLockWorkspaceRpc,
+  teamCollabNamingStatusRpc,
+  teamCollabSettings,
+  teamCollabUsageQueryRpc,
+  type HostNamingSettings,
+  type TeamCollabSettings,
+  type TeamMemberProfile,
+} from "../shared/contracts.js";
+
+interface FakeWs {
+  id: string;
+  projectId: string;
+  projectDisplayName: string;
+  projectRootPath: string;
+  workspaceDirectory: string;
+  name: string;
+  title: string | null;
+  archivingAt: string | null;
+  labels: string[];
+  metadata: Record<string, unknown>;
+  gitRuntime?: { currentBranch: string | null } | null;
+  githubRuntime?: { pullRequest?: { number?: number; title: string; url: string } | null } | null;
+}
+
+interface FakeAgent {
+  id: string;
+  workspaceId: string | null;
+  parentAgentId: string | null;
+  provider: string;
+  cwd: string;
+  title: string | null;
+  background: boolean;
+  archivedAt: string | null;
+  labels: Record<string, string>;
+  metadata: Record<string, unknown>;
+  timelineEntries?: unknown[];
+}
+
+function createMockPaseo(options?: {
+  sdkSupportsAgentSetTitle?: boolean;
+  llmResponder?: (opts: {
+    prompt?: string;
+    outputSchema?: Record<string, unknown>;
+    provider?: string;
+  }) => Promise<{
+    status: "idle" | "error" | "timeout";
+    lastMessage: string | null;
+    error?: string | null;
+  }>;
+  daemonProviders?: Array<{ provider: string; model?: string; thinkingOptionId?: string }>;
+}) {
+  const workspaces = new Map<string, FakeWs>();
+  const agents = new Map<string, FakeAgent>();
+  const createdBgAgents: Array<Record<string, unknown>> = [];
+  const agentSdkSetTitleCalls: Array<{ agentId: string; title: string }> = [];
+
+  const paseo = {
+    config: {
+      get: async () => ({
+        requestId: "req_cfg",
+        config: {
+          metadataGeneration: {
+            providers: options?.daemonProviders ?? [
+              { provider: "gemini", model: "gemini-4-hydrogen" },
+            ],
+          },
+        },
+      }),
+    },
+    providers: {
+      snapshot: async () => ({
+        entries: [
+          {
+            provider: "gemini",
+            label: "Gemini",
+            models: [{ id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" }],
+          },
+          {
+            provider: "codex",
+            label: "Codex",
+            models: [{ id: "gpt-5.4-mini", label: "GPT-5.4 Mini" }],
+          },
+        ],
+      }),
+    },
+    projects: {
+      list: async () => ({
+        requestId: "req_proj",
+        projects: [
+          {
+            projectId: "proj_1",
+            projectDisplayName: "acme/storefront",
+            projectRootPath: "/srv/acme/storefront",
+            projectKind: "git" as const,
+          },
+        ],
+      }),
+    },
+    workspaces: {
+      list: async () => ({
+        entries: Array.from(workspaces.values()),
+        pageInfo: { hasMore: false, nextCursor: null },
+      }),
+      ref: (id: string) => ({
+        id,
+        current: () => workspaces.get(id) ?? null,
+        refresh: async () => workspaces.get(id) ?? null,
+        setTitle: async (title: string | null) => {
+          const ws = workspaces.get(id);
+          if (!ws) throw new Error(`Workspace ${id} not found`);
+          ws.title = title;
+          return { title };
+        },
+        setMetadata: async (patch: Record<string, unknown>) => {
+          const ws = workspaces.get(id);
+          if (!ws) throw new Error(`Workspace ${id} not found`);
+          for (const [k, v] of Object.entries(patch)) {
+            if (v === null) delete ws.metadata[k];
+            else ws.metadata[k] = v;
+          }
+        },
+        setLabel: async (label: string, opts: { assigned: boolean }) => {
+          const ws = workspaces.get(id);
+          if (!ws) return { labels: [] };
+          const set = new Set(ws.labels);
+          if (opts.assigned) set.add(label);
+          else set.delete(label);
+          ws.labels = Array.from(set);
+          return { labels: ws.labels };
+        },
+      }),
+    },
+    agents: {
+      list: async () => ({
+        entries: Array.from(agents.values()).map((agent) => ({ agent })),
+        pageInfo: { hasMore: false, nextCursor: null },
+      }),
+      create: async (opts: Record<string, unknown>) => {
+        createdBgAgents.push(opts);
+        const id = (opts.agentId as string | undefined) ?? `bg_${createdBgAgents.length}`;
+        const response = options?.llmResponder
+          ? await options.llmResponder({
+              prompt: opts.prompt as string | undefined,
+              outputSchema: opts.outputSchema as Record<string, unknown> | undefined,
+              provider: (opts.config as { provider?: string } | undefined)?.provider,
+            })
+          : {
+              status: "idle" as const,
+              lastMessage: JSON.stringify({
+                action: "修复 OAuth 回调超时",
+                module: "Auth",
+                type: "修复",
+              }),
+              error: null,
+            };
+        return {
+          id,
+          waitForFinish: async () => ({
+            status: response.status,
+            final: null,
+            error: response.error ?? null,
+            lastMessage: response.lastMessage,
+          }),
+        };
+      },
+      ref: (id: string) => {
+        const base = {
+          id,
+          current: () => agents.get(id) ?? null,
+          refresh: async () => {
+            const ag = agents.get(id);
+            return ag ? { agent: ag, project: { projectId: "proj_1" } } : null;
+          },
+          setMetadata: async (patch: Record<string, unknown>) => {
+            const ag = agents.get(id);
+            if (!ag) return;
+            for (const [k, v] of Object.entries(patch)) {
+              if (v === null) delete ag.metadata[k];
+              else ag.metadata[k] = v;
+            }
+          },
+          timeline: {
+            refetch: async () => ({
+              entries: agents.get(id)?.timelineEntries ?? [],
+            }),
+          },
+          reload: async () => null,
+        };
+        if (options?.sdkSupportsAgentSetTitle) {
+          return {
+            ...base,
+            setTitle: async (title: string) => {
+              const ag = agents.get(id);
+              if (ag) ag.title = title;
+              agentSdkSetTitleCalls.push({ agentId: id, title });
+              return { title };
+            },
+          };
+        }
+        return base;
+      },
+    },
+  };
+
+  return {
+    paseo: paseo as unknown as PluginHookContext["paseo"],
+    workspaces,
+    agents,
+    createdBgAgents,
+    agentSdkSetTitleCalls,
+  };
+}
+
+describe("NamingManager & server naming integration", () => {
+  it("skips LLM for deterministic templates and invokes background agent for semantic slots", async () => {
+    const settings: HostNamingSettings = cloneDefaultHostNamingSettings();
+    settings.enabled = true;
+    settings.workspace.template = "[{owner}] {project} ({branch})";
+
+    const roster: TeamMemberProfile[] = [
+      {
+        id: "alice",
+        name: "Alice Chen",
+        email: "alice@acme.example",
+        teams: ["fe"],
+        enabled: true,
+      },
+    ];
+    const mock = createMockPaseo();
+    const manager = new NamingManager({
+      getNamingSettings: () => settings,
+      getRoster: () => roster,
+      runWorkspaceMutation: async (_id, fn) => fn(),
+      cliLocator: () => null,
+      raceGuardProbeDelaysMs: [],
+    });
+
+    // 1. Deterministic workspace creation: synchronous title with zero LLM calls
+    const beforeRes = manager.handleWorkspaceCreateBefore(
+      {
+        request: {
+          source: {
+            kind: "worktree",
+            cwd: "/srv/acme/storefront",
+            projectId: "proj_1",
+            action: "branch-off",
+            branchName: "feat/apple-pay",
+          },
+          metadata: {
+            [TEAM_COLLAB_OWNER_META_KEY]: {
+              id: "alice",
+              name: "Alice Chen",
+              email: "alice@acme.example",
+              kind: "member",
+              assignedAt: "2026-12-02T00:00:00.000Z",
+            },
+          },
+        } as PluginHooks["workspace.create.before"]["request"],
+      },
+      { paseo: mock.paseo, signal: new AbortController().signal },
+    );
+
+    expect(beforeRes?.title).toBe("[Alice Chen] storefront (feat/apple-pay)");
+    expect(mock.createdBgAgents).toHaveLength(0);
+
+    // 2. Semantic workspace naming via applyWorkspaceNaming invokes background + autoArchive agent
+    settings.workspace.template = "[{owner}] {action}";
+    mock.workspaces.set("ws_1", {
+      id: "ws_1",
+      projectId: "proj_1",
+      projectDisplayName: "acme/storefront",
+      projectRootPath: "/srv/acme/storefront",
+      workspaceDirectory: "/srv/acme/storefront/.wt",
+      name: "wt-1",
+      title: "New workspace",
+      archivingAt: null,
+      labels: [],
+      metadata: {
+        [TEAM_COLLAB_OWNER_META_KEY]: {
+          id: "alice",
+          name: "Alice Chen",
+          email: "alice@acme.example",
+          kind: "member",
+          assignedAt: "2026-12-02T00:00:00.000Z",
+        },
+      },
+      gitRuntime: { currentBranch: "fix/oauth-timeout" },
+    });
+
+    const applied = await manager.applyWorkspaceNaming("ws_1", mock.paseo, {
+      prompt: "Fix OAuth callback timeout",
+    });
+
+    expect(applied.applied).toBe(true);
+    expect(applied.title).toBe("[Alice Chen] 修复 OAuth 回调超时");
+    expect(mock.createdBgAgents).toHaveLength(1);
+    expect(mock.createdBgAgents[0]).toMatchObject({
+      background: true,
+      autoArchive: true,
+      labels: { [TEAM_COLLAB_INTERNAL_META_KEY]: TEAM_COLLAB_INTERNAL_NAMING_VALUE },
+      metadata: { [TEAM_COLLAB_INTERNAL_META_KEY]: TEAM_COLLAB_INTERNAL_NAMING_VALUE },
+    });
+    expect(mock.createdBgAgents[0]?.outputSchema).toBeTruthy();
+    expect(mock.workspaces.get("ws_1")?.title).toBe("[Alice Chen] 修复 OAuth 回调超时");
+
+    manager.dispose();
+  });
+
+  it("respects manual lock, guards 45s native race overwrites, and detects external renames later", async () => {
+    vi.useFakeTimers();
+    try {
+      const settings = cloneDefaultHostNamingSettings();
+      settings.enabled = true;
+      settings.workspace.template = "[{owner}] {action}";
+
+      const mock = createMockPaseo();
+      const manager = new NamingManager({
+        getNamingSettings: () => settings,
+        getRoster: () => [
+          { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["fe"], enabled: true },
+          { id: "bob", name: "Bob", email: "bob@acme.example", teams: ["be"], enabled: true },
+        ],
+        runWorkspaceMutation: async (_id, fn) => fn(),
+        cliLocator: () => null,
+        now: () => Date.now(),
+        raceGuardWindowMs: 45_000,
+        raceGuardProbeDelaysMs: [4_000, 12_000],
+      });
+
+      // Explicit title on create -> locked immediately
+      const explicitRes = manager.handleWorkspaceCreateBefore(
+        {
+          request: {
+            title: "My Custom Workspace",
+            source: { kind: "directory", path: "/srv/acme/storefront", projectId: "proj_1" },
+          } as PluginHooks["workspace.create.before"]["request"],
+        },
+        { paseo: mock.paseo, signal: new AbortController().signal },
+      );
+      expect(parseEntityNamingMetadata(explicitRes?.metadata)?.locked).toBe(true);
+
+      // Apply rule naming to ws_race, then simulate native metadataGeneration overwriting to English at t=3s
+      mock.workspaces.set("ws_race", {
+        id: "ws_race",
+        projectId: "proj_1",
+        projectDisplayName: "acme/storefront",
+        projectRootPath: "/srv/acme/storefront",
+        workspaceDirectory: "/srv/acme/storefront",
+        name: "ws_race",
+        title: null,
+        archivingAt: null,
+        labels: [],
+        metadata: {
+          [TEAM_COLLAB_OWNER_META_KEY]: {
+            id: "alice",
+            name: "Alice",
+            email: "alice@acme.example",
+            kind: "member",
+            assignedAt: "2026-12-02T00:00:00.000Z",
+          },
+        },
+      });
+
+      await manager.applyWorkspaceNaming("ws_race", mock.paseo, { prompt: "Fix OAuth timeout" });
+      expect(mock.workspaces.get("ws_race")?.title).toBe("[Alice] 修复 OAuth 回调超时");
+
+      // Simulate native Paseo background overwrite
+      mock.workspaces.get("ws_race")!.title = "Fix OAuth timeout";
+      await vi.advanceTimersByTimeAsync(4_100);
+      expect(mock.workspaces.get("ws_race")?.title).toBe("[Alice] 修复 OAuth 回调超时");
+
+      // Zero-token ownership rerender when owner changes to Bob (within race guard window or matching appliedTitle)
+      mock.workspaces.get("ws_race")!.metadata[TEAM_COLLAB_OWNER_META_KEY] = {
+        id: "bob",
+        name: "Bob",
+        email: "bob@acme.example",
+        kind: "member",
+        assignedAt: "2026-12-02T00:01:00.000Z",
+      };
+      const llmCountBefore = mock.createdBgAgents.length;
+      const synced = await manager.syncWorkspaceOwnershipTitle("ws_race", mock.paseo);
+      expect(synced).toBe(true);
+      expect(mock.workspaces.get("ws_race")?.title).toBe("[Bob] 修复 OAuth 回调超时");
+      expect(mock.createdBgAgents.length).toBe(llmCountBefore);
+
+      // Advance past 45s race guard window and simulate external manual rename
+      await vi.advanceTimersByTimeAsync(50_000);
+      mock.workspaces.get("ws_race")!.title = "Externally Renamed By User";
+      mock.workspaces.get("ws_race")!.metadata[TEAM_COLLAB_OWNER_META_KEY] = {
+        id: "alice",
+        name: "Alice",
+        email: "alice@acme.example",
+        kind: "member",
+        assignedAt: "2026-12-02T00:05:00.000Z",
+      };
+      const syncedAfterExternal = await manager.syncWorkspaceOwnershipTitle("ws_race", mock.paseo);
+      expect(syncedAfterExternal).toBe(false);
+      expect(mock.workspaces.get("ws_race")?.title).toBe("Externally Renamed By User");
+      expect(
+        parseEntityNamingMetadata(mock.workspaces.get("ws_race")?.metadata)?.lockedReason,
+      ).toBe("external_rename");
+
+      manager.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("supports 3-tier Agent rename delivery (SDK -> safe execFile CLI -> metadata fallback) and subagent boundaries", async () => {
+    const settings = cloneDefaultHostNamingSettings();
+    settings.enabled = true;
+    settings.agent.template = "[{role}] {action}";
+    settings.agent.includeSubagents = false;
+
+    const cliCalls: Array<{ file: string; args: readonly string[] }> = [];
+
+    // Tier 1: SDK setTitle
+    const sdkMock = createMockPaseo({ sdkSupportsAgentSetTitle: true });
+    sdkMock.agents.set("ag_sdk", {
+      id: "ag_sdk",
+      workspaceId: null,
+      parentAgentId: null,
+      provider: "gemini",
+      cwd: "/srv/acme/storefront",
+      title: null,
+      background: false,
+      archivedAt: null,
+      labels: {},
+      metadata: { agentHarness: { role: "architect" } },
+    });
+
+    const sdkManager = new NamingManager({
+      getNamingSettings: () => settings,
+      getRoster: () => [],
+      runWorkspaceMutation: async (_id, fn) => fn(),
+      cliLocator: () => "/usr/local/bin/paseo",
+      cliExecFile: async (file, args) => {
+        cliCalls.push({ file, args });
+        return { stdout: "", stderr: "" };
+      },
+    });
+    const sdkStatus = await sdkManager.getStatus(sdkMock.paseo);
+    expect(sdkStatus.agentRenameChannel).toBe("native_sdk");
+    const sdkRes = await sdkManager.applyAgentNaming("ag_sdk", sdkMock.paseo, {
+      prompt: "Design naming module",
+    });
+    expect(sdkRes.delivery).toBe("native_sdk");
+    expect(sdkMock.agentSdkSetTitleCalls).toHaveLength(1);
+    expect(cliCalls).toHaveLength(0);
+
+    // Tier 2: CLI fallback with leading-dash injection protection
+    const cliMock = createMockPaseo({
+      sdkSupportsAgentSetTitle: false,
+      llmResponder: async () => ({
+        status: "idle",
+        lastMessage: JSON.stringify({ action: "test --flag-safe-title" }),
+      }),
+    });
+    cliMock.agents.set("ag_cli", {
+      id: "ag_cli",
+      workspaceId: null,
+      parentAgentId: null,
+      provider: "gemini",
+      cwd: "/srv/acme/storefront",
+      title: null,
+      background: false,
+      archivedAt: null,
+      labels: {},
+      metadata: {},
+    });
+    settings.agent.template = "{action}";
+    const cliManager = new NamingManager({
+      getNamingSettings: () => settings,
+      getRoster: () => [],
+      runWorkspaceMutation: async (_id, fn) => fn(),
+      paseoHome: "/tmp/paseo-home",
+      cliLocator: () => "/opt/homebrew/bin/paseo",
+      cliExecFile: async (file, args) => {
+        cliCalls.push({ file, args });
+        return { stdout: "", stderr: "" };
+      },
+    });
+    const cliStatus = await cliManager.getStatus(cliMock.paseo);
+    expect(cliStatus.agentRenameChannel).toBe("cli");
+    const cliRes = await cliManager.applyAgentNaming("ag_cli", cliMock.paseo, {
+      prompt: "Test dash safety",
+    });
+    expect(cliRes.delivery).toBe("cli");
+    expect(cliCalls[0]).toEqual({
+      file: "/opt/homebrew/bin/paseo",
+      args: [
+        "--home",
+        "/tmp/paseo-home",
+        "agent",
+        "update",
+        "ag_cli",
+        "--name=test --flag-safe-title",
+      ],
+    });
+
+    // Tier 3: Metadata-only fallback when no CLI is installed
+    const metaMock = createMockPaseo({ sdkSupportsAgentSetTitle: false });
+    metaMock.agents.set("ag_meta", {
+      id: "ag_meta",
+      workspaceId: null,
+      parentAgentId: null,
+      provider: "gemini",
+      cwd: "/srv/acme/storefront",
+      title: "Original Native Title",
+      background: false,
+      archivedAt: null,
+      labels: {},
+      metadata: { agentHarness: { role: "reviewer" } },
+    });
+    settings.agent.template = "[{role}] {action}";
+    const metaManager = new NamingManager({
+      getNamingSettings: () => settings,
+      getRoster: () => [],
+      runWorkspaceMutation: async (_id, fn) => fn(),
+      cliLocator: () => null,
+    });
+    const metaRes = await metaManager.applyAgentNaming("ag_meta", metaMock.paseo, {
+      prompt: "Review PR",
+    });
+    expect(metaRes.delivery).toBe("metadata_only");
+    expect(
+      resolveEffectiveAgentTitle(
+        metaMock.agents.get("ag_meta")!.title,
+        metaMock.agents.get("ag_meta")!.metadata,
+      ),
+    ).toBe("[reviewer] 修复 OAuth 回调超时");
+
+    // Subagent skipping by default vs includeSubagents=true
+    const subBeforeSkipped = metaManager.handleAgentCreateBefore(
+      {
+        request: {
+          workspaceId: null,
+          parentAgentId: "ag_parent",
+          config: { provider: "gemini", cwd: "/srv/acme/storefront" },
+          metadata: {},
+        } as unknown as PluginHooks["agent.create.before"]["request"],
+      },
+      { paseo: metaMock.paseo, signal: new AbortController().signal },
+    );
+    expect(subBeforeSkipped).toBeUndefined();
+
+    settings.agent.includeSubagents = true;
+    settings.agent.template = "[{role}] subagent";
+    const subBeforeIncluded = metaManager.handleAgentCreateBefore(
+      {
+        request: {
+          workspaceId: null,
+          parentAgentId: "ag_parent",
+          config: { provider: "gemini", cwd: "/srv/acme/storefront" },
+          metadata: { agentHarness: { role: "qa" } },
+        } as unknown as PluginHooks["agent.create.before"]["request"],
+      },
+      { paseo: metaMock.paseo, signal: new AbortController().signal },
+    );
+    expect(subBeforeIncluded?.config.title).toBe("[qa] subagent");
+
+    sdkManager.dispose();
+    cliManager.dispose();
+    metaManager.dispose();
+  });
+
+  it("degrades gracefully on LLM failure and runs batch rename skipping locked items unless forced", async () => {
+    const settings = cloneDefaultHostNamingSettings();
+    settings.enabled = true;
+    settings.workspace.template = "{action}";
+
+    const mock = createMockPaseo({
+      llmResponder: async () => ({
+        status: "timeout",
+        lastMessage: null,
+        error: "timeout",
+      }),
+    });
+
+    mock.workspaces.set("ws_degrade", {
+      id: "ws_degrade",
+      projectId: "proj_1",
+      projectDisplayName: "acme/storefront",
+      projectRootPath: "/srv/acme/storefront",
+      workspaceDirectory: "/srv/acme/storefront",
+      name: "ws_degrade",
+      title: null,
+      archivingAt: null,
+      labels: [],
+      metadata: {},
+      gitRuntime: { currentBranch: "fix/login-crash" },
+      githubRuntime: {
+        pullRequest: {
+          number: 42,
+          title: "Fix login crash on Safari",
+          url: "https://example.com/pr/42",
+        },
+      },
+    });
+
+    mock.workspaces.set("ws_locked", {
+      id: "ws_locked",
+      projectId: "proj_1",
+      projectDisplayName: "acme/storefront",
+      projectRootPath: "/srv/acme/storefront",
+      workspaceDirectory: "/srv/acme/storefront",
+      name: "ws_locked",
+      title: "Locked Custom Name",
+      archivingAt: null,
+      labels: [],
+      metadata: {
+        [TEAM_COLLAB_NAMING_META_KEY]: {
+          status: "manual_locked",
+          locked: true,
+          lockedReason: "manual_rename",
+          appliedTitle: "Locked Custom Name",
+          namedAt: "2026-12-02T00:00:00.000Z",
+        },
+      },
+    });
+
+    const manager = new NamingManager({
+      getNamingSettings: () => settings,
+      getRoster: () => [],
+      runWorkspaceMutation: async (_id, fn) => fn(),
+      cliLocator: () => null,
+      raceGuardProbeDelaysMs: [],
+    });
+
+    const batchSkip = await manager.batchApplyWorkspaceNaming({
+      workspaceIds: ["ws_degrade", "ws_locked"],
+      forceOverwriteLocked: false,
+      paseo: mock.paseo,
+    });
+
+    expect(batchSkip.total).toBe(2);
+    expect(batchSkip.skippedLockedCount).toBe(1);
+    expect(batchSkip.degradedCount).toBe(1);
+    expect(batchSkip.succeededCount).toBe(1);
+    expect(mock.workspaces.get("ws_degrade")?.title).toBe("Fix login crash on Safari");
+    expect(parseEntityNamingMetadata(mock.workspaces.get("ws_degrade")?.metadata)?.status).toBe(
+      "degraded",
+    );
+    expect(mock.workspaces.get("ws_locked")?.title).toBe("Locked Custom Name");
+
+    // Force overwrite unlocked locked item
+    mock.workspaces.get("ws_locked")!.gitRuntime = { currentBranch: "feat/cart" };
+    mock.workspaces.get("ws_locked")!.githubRuntime = {
+      pullRequest: {
+        number: 99,
+        title: "Add shopping cart persistence",
+        url: "https://example.com/pr/99",
+      },
+    };
+    const batchForced = await manager.batchApplyWorkspaceNaming({
+      workspaceIds: ["ws_locked"],
+      forceOverwriteLocked: true,
+      paseo: mock.paseo,
+    });
+    expect(batchForced.skippedLockedCount).toBe(0);
+    expect(batchForced.succeededCount).toBe(1);
+    expect(mock.workspaces.get("ws_locked")?.title).toBe("Add shopping cart persistence");
+    expect(parseEntityNamingMetadata(mock.workspaces.get("ws_locked")?.metadata)?.locked).toBe(
+      false,
+    );
+
+    manager.dispose();
+  });
+});
+
+describe("index.server.ts naming hooks & RPC isolation", () => {
+  let tmpDir: string;
+  let teardown: (() => void | Promise<void>) | undefined;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-naming-server-"));
+  });
+
+  afterEach(async () => {
+    await teardown?.();
+    teardown = undefined;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("exempts internal naming background agents from usage ledger, sound alerts, and recursive naming while wiring RPCs", async () => {
+    const rpcHandlers = new Map<
+      string,
+      (input: unknown, ctx: { paseo: unknown }) => Promise<unknown>
+    >();
+    const hooks = new Map<string, Array<(payload: unknown, ctx: unknown) => Promise<unknown>>>();
+    let activeSettings: TeamCollabSettings = {
+      ...DEFAULT_TEAM_COLLAB_SETTINGS,
+      members: [
+        { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["fe"], enabled: true },
+      ],
+      naming: {
+        ...cloneDefaultHostNamingSettings(),
+        enabled: true,
+        workspace: {
+          enabled: true,
+          language: "zh-CN",
+          presetId: "owner_action",
+          template: "[{owner}] {action}",
+          extraInstructions: "",
+        },
+      },
+    };
+
+    const server: PluginServerContext = {
+      registerSettings(def) {
+        return {
+          read: async () => ({
+            status: "ready" as const,
+            revision: "rev_1",
+            values:
+              def.id === teamCollabSettings.id
+                ? def.schema.parse(activeSettings)
+                : def.schema.parse({}),
+          }),
+          subscribe: () => () => {},
+        };
+      },
+      handle(contract, handler) {
+        if ("output" in contract) {
+          rpcHandlers.set(contract.name, handler as never);
+        }
+      },
+      addHook(name, handler) {
+        const arr = hooks.get(name) ?? [];
+        arr.push(handler as never);
+        hooks.set(name, arr);
+        return () => {};
+      },
+      on: () => () => {},
+      before: () => () => {},
+      registerProvider: () => {},
+      registerUsageSource: () => {},
+      registerWorktreeManager: () => () => {},
+      registerTunnelProvider: () => () => {},
+      notifications: { send: async () => ({ status: "deduplicated" }) },
+    };
+
+    teardown = contribute(server, { dataDir: tmpDir });
+    const mock = createMockPaseo();
+    mock.workspaces.set("ws_s1", {
+      id: "ws_s1",
+      projectId: "proj_1",
+      projectDisplayName: "acme/storefront",
+      projectRootPath: tmpDir,
+      workspaceDirectory: tmpDir,
+      name: "ws_s1",
+      title: "Original",
+      archivingAt: null,
+      labels: [],
+      metadata: {
+        [TEAM_COLLAB_OWNER_META_KEY]: {
+          id: "alice",
+          name: "Alice",
+          email: "alice@acme.example",
+          kind: "member",
+          assignedAt: "2026-12-02T00:00:00.000Z",
+        },
+      },
+    });
+
+    // 1. Trigger naming via RPC
+    const statusRes = await rpcHandlers.get(teamCollabNamingStatusRpc.name)!(
+      {},
+      { paseo: mock.paseo },
+    );
+    expect(statusRes).toMatchObject({
+      daemonProviders: [{ provider: "gemini", model: "gemini-4-hydrogen" }],
+    });
+
+    const applyRes = await rpcHandlers.get(teamCollabNamingApplyWorkspaceRpc.name)!(
+      {
+        workspaceId: "ws_s1",
+        prompt: "Fix OAuth timeout",
+        forceOverwriteLocked: true,
+        unlock: true,
+      },
+      { paseo: mock.paseo },
+    );
+    expect(applyRes).toMatchObject({
+      applied: true,
+      title: "[Alice] 修复 OAuth 回调超时",
+    });
+
+    // 2. Simulate internal naming agent lifecycle hooks -> must be completely exempted from usageLedger
+    const internalAgent = {
+      id: "ag_internal_naming",
+      workspaceId: "ws_s1",
+      parentAgentId: null,
+      provider: "gemini",
+      cwd: tmpDir,
+      title: null,
+      background: true,
+      metadata: { [TEAM_COLLAB_INTERNAL_META_KEY]: TEAM_COLLAB_INTERNAL_NAMING_VALUE },
+    };
+    for (const h of hooks.get("agent.create.after") ?? []) {
+      await h(
+        { agent: internalAgent },
+        { paseo: mock.paseo, signal: new AbortController().signal },
+      );
+    }
+    for (const h of hooks.get("agent.turn.before") ?? []) {
+      await h(
+        { agent: internalAgent, turnId: "t1" },
+        { paseo: mock.paseo, signal: new AbortController().signal },
+      );
+    }
+    for (const h of hooks.get("agent.turn.after") ?? []) {
+      await h(
+        { agent: internalAgent, turnId: "t1", outcome: { kind: "completed" } },
+        { paseo: mock.paseo, signal: new AbortController().signal },
+      );
+    }
+
+    const usageRes = (await rpcHandlers.get(teamCollabUsageQueryRpc.name)!(
+      {},
+      { paseo: mock.paseo },
+    )) as {
+      totals: { turns: number };
+    };
+    expect(usageRes.totals.turns).toBe(0);
+
+    // 3. Lock & ownership sync RPCs
+    const lockRes = await rpcHandlers.get(teamCollabNamingLockWorkspaceRpc.name)!(
+      { workspaceId: "ws_s1", locked: true, title: "Manual Title" },
+      { paseo: mock.paseo },
+    );
+    expect(lockRes).toMatchObject({ locked: true });
+  });
+
+  it("prevents degraded infinite retries, carries worktree create context via token, honors project override on worktree agents, and tracks skippedEmptyCount", async () => {
+    const mock = createMockPaseo();
+    const settings = cloneDefaultHostNamingSettings();
+    settings.enabled = false;
+    settings.projectOverrides = [
+      {
+        id: "ovr_storefront",
+        projectId: "proj_1",
+        projectName: "storefront",
+        rootPath: "/srv/repos/storefront",
+        enabled: true,
+        language: "zh-CN",
+        modelOverride: null,
+        workspace: {
+          enabled: true,
+          language: "inherit",
+          presetId: "action_only",
+          template: "[{project}] {action}",
+          extraInstructions: null,
+        },
+        agent: {
+          enabled: true,
+          inheritWorkspaceRule: false,
+          language: "inherit",
+          presetId: "role_action",
+          template: "[{role}] {action}",
+          extraInstructions: null,
+          includeSubagents: false,
+        },
+      },
+    ];
+
+    let llmCalls = 0;
+    const origCreate = mock.paseo.agents.create.bind(mock.paseo.agents);
+    mock.paseo.agents.create = vi.fn(async (opts: Parameters<typeof origCreate>[0]) => {
+      llmCalls += 1;
+      if (opts.cwd === "/tmp/fail-degraded") {
+        throw new Error("timeout");
+      }
+      return origCreate(opts);
+    });
+
+    const manager = new NamingManager({
+      getNamingSettings: () => settings,
+      getRoster: () => [],
+      runWorkspaceMutation: async (_id, fn) => fn(),
+      cliLocator: () => null,
+      now: () => 1_700_000_000_000,
+    });
+
+    // 1. Degraded status should stop subsequent turns from retrying automatically
+    mock.workspaces.set("ws_deg", {
+      id: "ws_deg",
+      projectId: "proj_1",
+      projectDisplayName: "storefront",
+      projectRootPath: "/tmp/fail-degraded",
+      workspaceDirectory: "/tmp/fail-degraded",
+      name: "ws_deg",
+      title: "[storefront] 兜底标题",
+      archivingAt: null,
+      labels: [],
+      metadata: {
+        [TEAM_COLLAB_NAMING_META_KEY]: {
+          status: "degraded",
+          locked: false,
+          appliedTitle: "[storefront] 兜底标题",
+          namedAt: "2026-12-02T00:00:00.000Z",
+        },
+      },
+    });
+    mock.agents.set("ag_deg", {
+      id: "ag_deg",
+      workspaceId: "ws_deg",
+      parentAgentId: null,
+      provider: "gemini",
+      cwd: "/tmp/fail-degraded",
+      title: "[planner] 兜底代理标题",
+      background: false,
+      archivedAt: null,
+      labels: {},
+      metadata: {
+        [TEAM_COLLAB_NAMING_META_KEY]: {
+          status: "degraded",
+          locked: false,
+          appliedTitle: "[planner] 兜底代理标题",
+          namedAt: "2026-12-02T00:00:00.000Z",
+        },
+      },
+    });
+    manager.handleAgentTurnPrompt({
+      agent: {
+        id: "ag_deg",
+        workspaceId: "ws_deg",
+        parentAgentId: null,
+        cwd: "/tmp/fail-degraded",
+        title: "[planner] 兜底代理标题",
+        background: false,
+        metadata: mock.agents.get("ag_deg")!.metadata,
+      },
+      prompt: "Another follow-up prompt",
+      paseo: mock.paseo,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(llmCalls).toBe(0);
+
+    // 2. Worktree creation: create.before reads repo path /srv/repos/storefront, create.after receives worktree path
+    const beforeModified = manager.handleWorkspaceCreateBefore(
+      {
+        request: {
+          source: { kind: "directory", path: "/srv/repos/storefront", projectId: "proj_1" },
+          firstAgentContext: { prompt: "Fix OAuth timeout" },
+          metadata: {},
+        } as unknown as PluginHooks["workspace.create.before"]["request"],
+      },
+      { paseo: mock.paseo, signal: new AbortController().signal },
+    );
+    mock.workspaces.set("ws_wt_after", {
+      id: "ws_wt_after",
+      projectId: "proj_1",
+      projectDisplayName: "storefront",
+      projectRootPath: "/srv/repos/storefront",
+      workspaceDirectory: "/srv/worktrees/ws_wt_after",
+      name: "ws_wt_after",
+      title: null,
+      archivingAt: null,
+      labels: [],
+      metadata: { ...(beforeModified?.metadata ?? {}) },
+    });
+    manager.handleWorkspaceCreateAfter(
+      {
+        workspace: {
+          id: "ws_wt_after",
+          name: "ws_wt_after",
+          cwd: "/srv/worktrees/ws_wt_after",
+          projectId: "proj_1",
+          metadata: { ...(beforeModified?.metadata ?? {}) },
+        } as unknown as Parameters<NamingManager["handleWorkspaceCreateAfter"]>[0]["workspace"],
+      },
+      { paseo: mock.paseo, signal: new AbortController().signal },
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(mock.workspaces.get("ws_wt_after")?.title).toBe("[storefront] 修复 OAuth 回调超时");
+
+    // 3. Worktree agent with host.enabled = false still matches project override via wsSnap.projectRootPath
+    mock.agents.set("ag_wt", {
+      id: "ag_wt",
+      workspaceId: "ws_wt_after",
+      parentAgentId: null,
+      provider: "gemini",
+      cwd: "/srv/worktrees/ws_wt_after",
+      title: null,
+      background: false,
+      archivedAt: null,
+      labels: {},
+      metadata: { agentHarness: { role: "architect" } },
+    });
+    manager.handleAgentTurnPrompt({
+      agent: {
+        id: "ag_wt",
+        workspaceId: "ws_wt_after",
+        parentAgentId: null,
+        cwd: "/srv/worktrees/ws_wt_after",
+        title: null,
+        background: false,
+        metadata: { agentHarness: { role: "architect" } },
+      },
+      prompt: "Design OAuth callback fix",
+      paseo: mock.paseo,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(parseEntityNamingMetadata(mock.agents.get("ag_wt")?.metadata)?.appliedTitle).toBe(
+      "[architect] 修复 OAuth 回调超时",
+    );
+
+    // 4. Batch rename reports skipped_empty separately from failedCount
+    mock.workspaces.set("ws_empty_batch", {
+      id: "ws_empty_batch",
+      projectId: "proj_1",
+      projectDisplayName: "storefront",
+      projectRootPath: "/srv/repos/storefront",
+      workspaceDirectory: "/srv/repos/storefront",
+      name: "ws_empty_batch",
+      title: null,
+      archivingAt: null,
+      labels: [],
+      metadata: {},
+    });
+    const batchRes = await manager.batchApplyWorkspaceNaming({
+      workspaceIds: ["ws_empty_batch"],
+      forceOverwriteLocked: false,
+      paseo: mock.paseo,
+    });
+    expect(batchRes.skippedEmptyCount).toBe(1);
+    expect(batchRes.failedCount).toBe(0);
+
+    manager.dispose();
+  });
+
+  it("preserves authoritative source rootPath on blank worktree creation and honors projectOverrides without bypassing via host defaults", async () => {
+    const mock = createMockPaseo();
+    const settings = cloneDefaultHostNamingSettings();
+    settings.enabled = false;
+    settings.projectOverrides = [
+      {
+        id: "ovr_path_only",
+        projectId: null,
+        projectName: null,
+        rootPath: "/srv/repos/override-repo",
+        enabled: true,
+        language: "zh-CN",
+        modelOverride: null,
+        workspace: {
+          enabled: true,
+          language: "inherit",
+          presetId: "action_only",
+          template: "[ws] {action}",
+          extraInstructions: null,
+        },
+        agent: {
+          enabled: true,
+          inheritWorkspaceRule: false,
+          language: "inherit",
+          presetId: "custom",
+          template: "[{role}]",
+          extraInstructions: null,
+          includeSubagents: false,
+        },
+      },
+    ];
+
+    const manager = new NamingManager({
+      getNamingSettings: () => settings,
+      getRoster: () => [],
+      runWorkspaceMutation: async (_id, fn) => fn(),
+      cliLocator: () => null,
+      now: () => 1_700_000_000_000,
+    });
+
+    // Blank worktree creation (no prompt) must carry source.path into workspaceProjectCache
+    const beforeBlank = manager.handleWorkspaceCreateBefore(
+      {
+        request: {
+          source: { kind: "directory", path: "/srv/repos/override-repo" },
+          metadata: {},
+        } as unknown as PluginHooks["workspace.create.before"]["request"],
+      },
+      { paseo: mock.paseo, signal: new AbortController().signal },
+    );
+    mock.workspaces.set("ws_blank_wt", {
+      id: "ws_blank_wt",
+      projectId: "proj_override",
+      projectDisplayName: "override-repo",
+      projectRootPath: "/srv/repos/override-repo",
+      workspaceDirectory: "/srv/worktrees/blank-wt-1",
+      name: "ws_blank_wt",
+      title: null,
+      archivingAt: null,
+      labels: [],
+      metadata: { ...(beforeBlank?.metadata ?? {}) },
+    });
+    manager.handleWorkspaceCreateAfter(
+      {
+        workspace: {
+          id: "ws_blank_wt",
+          name: "ws_blank_wt",
+          cwd: "/srv/worktrees/blank-wt-1",
+          projectId: null,
+          metadata: { ...(beforeBlank?.metadata ?? {}) },
+        } as unknown as Parameters<NamingManager["handleWorkspaceCreateAfter"]>[0]["workspace"],
+      },
+      { paseo: mock.paseo, signal: new AbortController().signal },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    // Transient pending token should be cleaned up on non-applied create.after
+    expect(
+      mock.workspaces.get("ws_blank_wt")?.metadata["team-collab.namingPendingToken"],
+    ).toBeUndefined();
+
+    // Agent created without prompt inside that blank worktree gets deterministic override title via cached rootPath
+    const agBefore = manager.handleAgentCreateBefore(
+      {
+        request: {
+          workspaceId: "ws_blank_wt",
+          config: { cwd: "/srv/worktrees/blank-wt-1" },
+          metadata: { agentHarness: { role: "architect" } },
+        } as unknown as PluginHooks["agent.create.before"]["request"],
+      },
+      { paseo: mock.paseo, signal: new AbortController().signal },
+    );
+    expect(agBefore?.config?.title).toBe("[architect]");
+
+    // Reverse: host enabled + project override disabled by rootPath, uncached worktree after restart -> must NOT stamp host default synchronously
+    const settings2 = cloneDefaultHostNamingSettings();
+    settings2.enabled = true;
+    settings2.agent.enabled = true;
+    settings2.agent.template = "[{role}]";
+    settings2.projectOverrides = [
+      {
+        id: "ovr_disable",
+        projectId: null,
+        projectName: null,
+        rootPath: "/srv/repos/disabled-repo",
+        enabled: false,
+        language: "inherit",
+        modelOverride: null,
+        workspace: {
+          enabled: null,
+          language: "inherit",
+          presetId: null,
+          template: null,
+          extraInstructions: null,
+        },
+        agent: {
+          enabled: null,
+          inheritWorkspaceRule: null,
+          language: "inherit",
+          presetId: null,
+          template: null,
+          extraInstructions: null,
+          includeSubagents: null,
+        },
+      },
+    ];
+    const manager2 = new NamingManager({
+      getNamingSettings: () => settings2,
+      getRoster: () => [],
+      runWorkspaceMutation: async (_id, fn) => fn(),
+      cliLocator: () => null,
+      now: () => 1_700_000_000_000,
+    });
+    mock.workspaces.set("ws_uncached_disabled", {
+      id: "ws_uncached_disabled",
+      projectId: "proj_disabled",
+      projectDisplayName: "disabled-repo",
+      projectRootPath: "/srv/repos/disabled-repo",
+      workspaceDirectory: "/srv/worktrees/disabled-wt",
+      name: "ws_uncached_disabled",
+      title: null,
+      archivingAt: null,
+      labels: [],
+      metadata: {},
+    });
+    mock.agents.set("ag_uncached_disabled", {
+      id: "ag_uncached_disabled",
+      workspaceId: "ws_uncached_disabled",
+      parentAgentId: null,
+      provider: "gemini",
+      cwd: "/srv/worktrees/disabled-wt",
+      title: null,
+      background: false,
+      archivedAt: null,
+      labels: {},
+      metadata: { agentHarness: { role: "backend" } },
+    });
+    const agDisabledBefore = manager2.handleAgentCreateBefore(
+      {
+        request: {
+          agentId: "ag_uncached_disabled",
+          workspaceId: "ws_uncached_disabled",
+          config: { cwd: "/srv/worktrees/disabled-wt" },
+          metadata: { agentHarness: { role: "backend" } },
+        } as unknown as PluginHooks["agent.create.before"]["request"],
+      },
+      { paseo: mock.paseo, signal: new AbortController().signal },
+    );
+    expect(agDisabledBefore?.config?.title).toBeUndefined();
+    manager2.handleAgentCreateAfter(
+      {
+        agent: {
+          id: "ag_uncached_disabled",
+          workspaceId: "ws_uncached_disabled",
+          parentAgentId: null,
+          cwd: "/srv/worktrees/disabled-wt",
+          metadata: { agentHarness: { role: "backend" } },
+        } as unknown as Parameters<NamingManager["handleAgentCreateAfter"]>[0]["agent"],
+      },
+      { paseo: mock.paseo, signal: new AbortController().signal },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    expect(parseEntityNamingMetadata(mock.agents.get("ag_uncached_disabled")?.metadata)).toBeNull();
+
+    manager.dispose();
+    manager2.dispose();
+  });
+});

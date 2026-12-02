@@ -1,5 +1,5 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { getPaseoClient, useHosts, useTranslation } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
@@ -12,8 +12,10 @@ import {
   type BatchArchiveRiskReason,
 } from "../shared/batch-archive.js";
 import type { SidebarWorkspaceItem } from "../shared/sidebar-model.js";
+import { getTeamCollabHostEntry, refreshHostSnapshot } from "./host-registry.js";
 import { messages } from "./messages.js";
 import { ActionButton } from "./ui-primitives.js";
+import { getDefaultMemberId } from "./web.js";
 
 export const DEFAULT_BATCH_CONCURRENCY_PER_HOST = 3;
 
@@ -181,6 +183,12 @@ export const BatchArchiveBar = memo(function BatchArchiveBar({
 
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [archiving, setArchiving] = useState(false);
+  const [renameConfirmOpen, setRenameConfirmOpen] = useState(false);
+  const [renamingBatch, setRenamingBatch] = useState(false);
+  const [forceOverwriteLocked, setForceOverwriteLocked] = useState(false);
+  const [renameProgress, setRenameProgress] = useState<{ done: number; total: number } | null>(
+    null,
+  );
 
   const latestItemsByKeyRef = useRef(itemsByKey);
   latestItemsByKeyRef.current = itemsByKey;
@@ -193,11 +201,34 @@ export const BatchArchiveBar = memo(function BatchArchiveBar({
     [actingMemberId, items, selectedKeys],
   );
 
+  const selectedItemsForRename = useMemo(() => {
+    const out: SidebarWorkspaceItem[] = [];
+    for (const key of selectedKeys) {
+      const item = itemsByKey.get(key);
+      if (item) {
+        out.push(item);
+      }
+    }
+    return out;
+  }, [itemsByKey, selectedKeys]);
+
+  const lockedSelectedCount = useMemo(
+    () => selectedItemsForRename.filter((it) => Boolean(it.naming?.locked)).length,
+    [selectedItemsForRename],
+  );
+
   useEffect(() => {
     if (summary.executableItems.length === 0 && confirmOpen && !archiving) {
       setConfirmOpen(false);
     }
   }, [archiving, confirmOpen, summary.executableItems.length]);
+
+  useEffect(() => {
+    if (selectedItemsForRename.length === 0 && renameConfirmOpen && !renamingBatch) {
+      setRenameConfirmOpen(false);
+      setForceOverwriteLocked(false);
+    }
+  }, [renameConfirmOpen, renamingBatch, selectedItemsForRename.length]);
 
   const formatRiskReason = useCallback(
     (reason: BatchArchiveRiskReason): string => {
@@ -321,8 +352,99 @@ export const BatchArchiveBar = memo(function BatchArchiveBar({
     toast,
   ]);
 
+  const handleExecuteBatchRename = useCallback(async () => {
+    if (renamingBatch || selectedItemsForRename.length === 0) {
+      return;
+    }
+    setRenamingBatch(true);
+    const total = selectedItemsForRename.length;
+    setRenameProgress({ done: 0, total });
+
+    try {
+      const byHost = new Map<string, string[]>();
+      for (const it of selectedItemsForRename) {
+        const list = byHost.get(it.hostId) ?? [];
+        list.push(it.workspaceId);
+        byHost.set(it.hostId, list);
+      }
+
+      let succeeded = 0;
+      let skippedLocked = 0;
+      let skippedEmpty = 0;
+      let degraded = 0;
+      let failed = 0;
+      let processed = 0;
+      const actorMemberId = getDefaultMemberId();
+
+      const CHUNK_SIZE = 3;
+      for (const [hostId, wsIds] of byHost.entries()) {
+        const hostEntry = getTeamCollabHostEntry(hostId);
+        if (!hostEntry?.batchNamingWorkspaces) {
+          failed += wsIds.length;
+          processed += wsIds.length;
+          setRenameProgress({ done: processed, total });
+          continue;
+        }
+        for (let i = 0; i < wsIds.length; i += CHUNK_SIZE) {
+          const chunk = wsIds.slice(i, i + CHUNK_SIZE);
+          try {
+            const res = await hostEntry.batchNamingWorkspaces({
+              workspaceIds: chunk,
+              forceOverwriteLocked,
+              actorMemberId,
+            });
+            succeeded += res.succeededCount;
+            skippedLocked += res.skippedLockedCount;
+            skippedEmpty += res.skippedEmptyCount ?? 0;
+            degraded += res.degradedCount;
+            failed += res.failedCount;
+          } catch {
+            failed += chunk.length;
+          }
+          processed += chunk.length;
+          setRenameProgress({ done: Math.min(total, processed), total });
+        }
+        void refreshHostSnapshot(hostId, wsIds).catch(() => {});
+      }
+
+      setRenameConfirmOpen(false);
+      setForceOverwriteLocked(false);
+      onChangeSelectedKeys([]);
+      onExitBatchMode();
+
+      if (failed === 0 && skippedLocked === 0 && skippedEmpty === 0 && degraded === 0) {
+        toast.show(t("batchRename.toastSuccess", { count: succeeded }), { variant: "success" });
+      } else {
+        toast.show(
+          t("batchRename.toastSummary", {
+            succeeded,
+            skippedLocked,
+            skippedEmpty,
+            degraded,
+            failed,
+          }),
+          { variant: failed > 0 ? "info" : "success" },
+        );
+      }
+    } finally {
+      setRenamingBatch(false);
+      setRenameProgress(null);
+      setForceOverwriteLocked(false);
+    }
+  }, [
+    forceOverwriteLocked,
+    onChangeSelectedKeys,
+    onExitBatchMode,
+    renamingBatch,
+    selectedItemsForRename,
+    t,
+    toast,
+  ]);
+
   const executableCount = summary.executableItems.length;
+  const renameCount = selectedItemsForRename.length;
   const hasRisks = summary.requiresRiskConfirmation;
+  const busy = archiving || renamingBatch;
 
   let borderColor = theme.colors.border;
   if (confirmOpen && hasRisks) {
@@ -374,14 +496,79 @@ export const BatchArchiveBar = memo(function BatchArchiveBar({
           label={t("batchArchive.cancelAction")}
           variant="ghost"
           compactSize
-          disabled={archiving}
+          disabled={busy}
           theme={theme}
           compactLayout={compactLayout}
           onPress={onExitBatchMode}
         />
       </View>
 
-      {confirmOpen ? (
+      {renameConfirmOpen ? (
+        <View style={styles.confirmBlock}>
+          <View style={styles.confirmPromptRow}>
+            <Icon name="Sparkles" size={14} color={theme.colors.accent} />
+            <Text style={[styles.confirmPromptText, { color: theme.colors.foreground }]}>
+              {t("batchRename.confirmPrompt", {
+                count: renameCount,
+                locked: lockedSelectedCount,
+              })}
+            </Text>
+          </View>
+          <Pressable
+            disabled={renamingBatch}
+            onPress={() => setForceOverwriteLocked((prev) => !prev)}
+            style={({ pressed }) => [
+              styles.overwriteToggleRow,
+              {
+                backgroundColor: theme.colors.surface0,
+                borderColor: forceOverwriteLocked ? theme.colors.accent : theme.colors.border,
+              },
+              pressed && { opacity: 0.8 },
+            ]}
+          >
+            <Icon
+              name={forceOverwriteLocked ? "CheckSquare" : "Square"}
+              size={14}
+              color={forceOverwriteLocked ? theme.colors.accent : theme.colors.foregroundMuted}
+            />
+            <Text style={[styles.overwriteToggleText, { color: theme.colors.foreground }]}>
+              {t("batchRename.forceOverwriteLabel")}
+            </Text>
+          </Pressable>
+          <View style={styles.actionsRowRight}>
+            <ActionButton
+              label={t("batchArchive.backToSelectionAction")}
+              variant="ghost"
+              compactSize
+              disabled={renamingBatch}
+              theme={theme}
+              compactLayout={compactLayout}
+              onPress={() => {
+                setRenameConfirmOpen(false);
+                setForceOverwriteLocked(false);
+              }}
+            />
+            <ActionButton
+              label={
+                renamingBatch && renameProgress
+                  ? t("batchRename.runningProgress", {
+                      done: renameProgress.done,
+                      total: renameProgress.total,
+                    })
+                  : t("batchRename.confirmAction", { count: renameCount })
+              }
+              variant="primary"
+              compactSize
+              disabled={renamingBatch || renameCount === 0}
+              theme={theme}
+              compactLayout={compactLayout}
+              onPress={() => void handleExecuteBatchRename()}
+            />
+          </View>
+        </View>
+      ) : null}
+
+      {!renameConfirmOpen && confirmOpen ? (
         <View style={styles.confirmBlock}>
           <View style={styles.confirmPromptRow}>
             {hasRisks ? (
@@ -470,14 +657,16 @@ export const BatchArchiveBar = memo(function BatchArchiveBar({
             />
           </View>
         </View>
-      ) : (
+      ) : null}
+
+      {!renameConfirmOpen && !confirmOpen ? (
         <View style={styles.selectionControlsRow}>
           <View style={styles.selectionLeftActions}>
             <ActionButton
               label={t("batchArchive.selectSafeMergedAction")}
               variant="outline"
               compactSize
-              disabled={archiving}
+              disabled={busy}
               theme={theme}
               compactLayout={compactLayout}
               onPress={handleSelectSafeMerged}
@@ -486,7 +675,7 @@ export const BatchArchiveBar = memo(function BatchArchiveBar({
               label={t("batchArchive.selectIdleOver7dAction")}
               variant="outline"
               compactSize
-              disabled={archiving}
+              disabled={busy}
               theme={theme}
               compactLayout={compactLayout}
               onPress={handleSelectIdleOver7Days}
@@ -496,24 +685,41 @@ export const BatchArchiveBar = memo(function BatchArchiveBar({
                 label={t("batchArchive.clearSelectionAction")}
                 variant="ghost"
                 compactSize
-                disabled={archiving}
+                disabled={busy}
                 theme={theme}
                 compactLayout={compactLayout}
                 onPress={() => onChangeSelectedKeys([])}
               />
             ) : null}
           </View>
-          <ActionButton
-            label={t("batchArchive.archiveCountAction", { count: executableCount })}
-            variant={hasRisks ? "danger" : "primary"}
-            compactSize
-            disabled={archiving || executableCount === 0}
-            theme={theme}
-            compactLayout={compactLayout}
-            onPress={() => setConfirmOpen(true)}
-          />
+          <View style={styles.selectionRightActions}>
+            <ActionButton
+              label={t("batchRename.triggerAction", { count: renameCount })}
+              variant="outline"
+              compactSize
+              disabled={busy || renameCount === 0}
+              theme={theme}
+              compactLayout={compactLayout}
+              onPress={() => {
+                setConfirmOpen(false);
+                setRenameConfirmOpen(true);
+              }}
+            />
+            <ActionButton
+              label={t("batchArchive.archiveCountAction", { count: executableCount })}
+              variant={hasRisks ? "danger" : "primary"}
+              compactSize
+              disabled={busy || executableCount === 0}
+              theme={theme}
+              compactLayout={compactLayout}
+              onPress={() => {
+                setRenameConfirmOpen(false);
+                setConfirmOpen(true);
+              }}
+            />
+          </View>
         </View>
-      )}
+      ) : null}
     </View>
   );
 });
@@ -615,5 +821,23 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "flex-end",
     gap: 8,
+  },
+  selectionRightActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  overwriteToggleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  overwriteToggleText: {
+    flex: 1,
+    fontSize: 12,
   },
 });

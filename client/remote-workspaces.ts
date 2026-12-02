@@ -18,6 +18,7 @@ import {
 } from "../shared/batch-archive.js";
 import {
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
+  parseEntityNamingMetadata,
   parseWorkspaceColorMetadata,
   parseWorkspaceIconMetadata,
   parseWorkspaceLineageId,
@@ -306,6 +307,8 @@ function mergedPrPromptListsEqual(
       itemA.isWorktree !== itemB.isWorktree ||
       itemA.teamCollabEnabledOnHost !== itemB.teamCollabEnabledOnHost ||
       (itemA.owner?.id ?? null) !== (itemB.owner?.id ?? null) ||
+      (itemA.naming?.locked ?? false) !== (itemB.naming?.locked ?? false) ||
+      (itemA.naming?.status ?? null) !== (itemB.naming?.status ?? null) ||
       (itemA.changeRequest?.isAuthoritative ?? null) !==
         (itemB.changeRequest?.isAuthoritative ?? null) ||
       (itemA.changeRequest?.state ?? null) !== (itemB.changeRequest?.state ?? null)
@@ -2356,6 +2359,7 @@ export function buildSidebarWorkspaceItem(
   const note = resolveEffectiveWorkspaceNote(hostId, workspaceId, liveRemote?.metadata);
   const icon = resolveEffectiveWorkspaceIcon(hostId, workspaceId, liveRemote?.metadata);
   const color = resolveEffectiveWorkspaceColor(hostId, workspaceId, liveRemote?.metadata);
+  const naming = parseEntityNamingMetadata(liveRemote?.metadata);
 
   let pendingTeam: PendingTeamMetadata | null = null;
   if (optimistic && optimistic.pendingTeam !== undefined) {
@@ -2449,6 +2453,7 @@ export function buildSidebarWorkspaceItem(
     openActionRequiredCount,
     lineageId,
     migratedTo,
+    naming,
   };
 }
 

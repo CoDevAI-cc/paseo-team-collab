@@ -13,6 +13,7 @@ import {
 } from "./server/handoff-file-mirror.js";
 import { discoverHostSshKeys, type HostDiscoveryOptions } from "./server/host-discovery.js";
 import { LabelColorsReader } from "./server/label-colors.js";
+import { NamingManager } from "./server/naming-manager.js";
 import { SavedViewsStore } from "./server/saved-views-store.js";
 import { SecretStore } from "./server/secret-store.js";
 import { SoundAlertHub } from "./server/sound-alert-hub.js";
@@ -27,6 +28,7 @@ import {
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
   parseWorkspaceSoundOverrideMetadata,
+  resolveEffectiveAgentTitle,
   teamCollabAuditExportRpc,
   teamCollabAuditQueryRpc,
   teamCollabAuditRecordPermissionRpc,
@@ -50,6 +52,12 @@ import {
   teamCollabHandoffResolveAnnotationRpc,
   teamCollabMemberRemoveRpc,
   teamCollabMemberUpsertRpc,
+  teamCollabNamingApplyAgentRpc,
+  teamCollabNamingApplyWorkspaceRpc,
+  teamCollabNamingBatchWorkspacesRpc,
+  teamCollabNamingLockWorkspaceRpc,
+  teamCollabNamingPreviewRpc,
+  teamCollabNamingStatusRpc,
   teamCollabNotificationFilterGetRpc,
   teamCollabNotificationFilterSetRpc,
   teamCollabRosterStatusRpc,
@@ -480,7 +488,7 @@ export default function contribute(
             workspaceLabels: wsMeta?.workspaceLabels ?? [],
             workspaceOverride: wsMeta?.workspaceOverride ?? null,
             hostSettingsRevision: cachedSoundSettingsRevision,
-            agentTitle: agent.title ?? null,
+            agentTitle: resolveEffectiveAgentTitle(agent.title, agent.metadata),
             isSubagent: Boolean(parentAgentId),
             isBackground: Boolean(agent.background),
             agentHarnessRole: harness?.role ?? null,
@@ -567,6 +575,17 @@ export default function contribute(
     getPolicies,
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     resolveHostIdentity,
+    onWorkspaceMutated: () => {
+      triageMonitor.bumpRevision();
+      invalidateSnapshotCache();
+    },
+  });
+  const namingManager = new NamingManager({
+    getNamingSettings: () => cachedSettings.naming,
+    getRoster: () => secretStore.getEffectiveRoster(cachedSettings.members),
+    runWorkspaceMutation: (workspaceId, fn) =>
+      attributionGuard.runWorkspaceMutation(workspaceId, fn),
+    paseoHome: options?.paseoHome,
     onWorkspaceMutated: () => {
       triageMonitor.bumpRevision();
       invalidateSnapshotCache();
@@ -747,6 +766,9 @@ export default function contribute(
     }
     triageMonitor.bumpRevision();
     invalidateSnapshotCache();
+    if (prevId !== nextId) {
+      void namingManager.syncWorkspaceOwnershipTitle(input.workspaceId, paseo).catch(() => {});
+    }
     return assigned;
   });
 
@@ -1199,6 +1221,7 @@ export default function contribute(
       });
       triageMonitor.bumpRevision();
       invalidateSnapshotCache();
+      void namingManager.syncWorkspaceOwnershipTitle(input.workspaceId, paseo).catch(() => {});
 
       return {
         workspaceId: input.workspaceId,
@@ -1313,6 +1336,7 @@ export default function contribute(
 
       triageMonitor.bumpRevision();
       invalidateSnapshotCache();
+      void namingManager.syncWorkspaceOwnershipTitle(input.workspaceId, paseo).catch(() => {});
 
       return {
         workspaceId: input.workspaceId,
@@ -1632,6 +1656,67 @@ export default function contribute(
     soundAlertHub.addSubscriber(push, signal);
   });
 
+  // 9. Rule-Based Naming RPCs
+  server.handle(teamCollabNamingStatusRpc, async (_input, { paseo }) => {
+    await initialSettingsReady;
+    return namingManager.getStatus(paseo);
+  });
+  server.handle(teamCollabNamingPreviewRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    return namingManager.previewNaming(input, paseo);
+  });
+  server.handle(teamCollabNamingApplyWorkspaceRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    const res = await namingManager.applyWorkspaceNaming(input.workspaceId, paseo, {
+      prompt: input.prompt ?? null,
+      forceOverwriteLocked: input.forceOverwriteLocked,
+      unlock: input.unlock,
+      ignoreEnabledFlags: true,
+    });
+    if (res.applied) {
+      triageMonitor.bumpRevision();
+      invalidateSnapshotCache();
+    }
+    return res;
+  });
+  server.handle(teamCollabNamingApplyAgentRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    const res = await namingManager.applyAgentNaming(input.agentId, paseo, {
+      prompt: input.prompt ?? null,
+      forceOverwriteLocked: input.forceOverwriteLocked,
+      unlock: input.unlock,
+      ignoreEnabledFlags: true,
+    });
+    if (res.applied) {
+      triageMonitor.bumpRevision();
+      invalidateSnapshotCache();
+    }
+    return res;
+  });
+  server.handle(teamCollabNamingLockWorkspaceRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    return namingManager.lockWorkspaceTitle({
+      workspaceId: input.workspaceId,
+      locked: input.locked,
+      title: input.title ?? null,
+      reason: input.reason,
+      paseo,
+    });
+  });
+  server.handle(teamCollabNamingBatchWorkspacesRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    const res = await namingManager.batchApplyWorkspaceNaming({
+      workspaceIds: input.workspaceIds,
+      forceOverwriteLocked: input.forceOverwriteLocked,
+      paseo,
+    });
+    if (res.succeededCount > 0) {
+      triageMonitor.bumpRevision();
+      invalidateSnapshotCache();
+    }
+    return res;
+  });
+
   const pendingPermissionMetaByRequestId = new Map<
     string,
     {
@@ -1646,19 +1731,32 @@ export default function contribute(
   >();
 
   // Lifecycle Hooks
-  const removeWorkspaceCreateBefore = server.addHook("workspace.create.before", (payload, ctx) =>
-    attributionGuard.handleWorkspaceCreateBefore(payload, ctx),
+  const removeWorkspaceCreateBefore = server.addHook(
+    "workspace.create.before",
+    async (payload, ctx) => {
+      const guardResult = await attributionGuard.handleWorkspaceCreateBefore(payload, ctx);
+      const effectiveRequest = guardResult ?? payload.request;
+      const namingResult = namingManager.handleWorkspaceCreateBefore(
+        { request: effectiveRequest },
+        ctx,
+      );
+      return namingResult ?? guardResult;
+    },
   );
   const removeWorkspaceCreateAfter = server.addHook(
     "workspace.create.after",
     async (payload, ctx) => {
       await attributionGuard.handleWorkspaceCreateAfter(payload, ctx);
+      namingManager.handleWorkspaceCreateAfter(payload, ctx);
       invalidateSnapshotCache();
     },
   );
   const removeWorkspaceArchiveAfter = server.addHook(
     "workspace.archive.after",
     async (payload, ctx) => {
+      if (payload.workspace?.id) {
+        namingManager.handleWorkspaceArchiveAfter(payload.workspace.id);
+      }
       await attributionGuard.handleWorkspaceArchiveAfter(payload, ctx);
       try {
         const ws = payload.workspace;
@@ -1688,15 +1786,48 @@ export default function contribute(
       invalidateSnapshotCache();
     },
   );
-  const removeAgentCreateBefore = server.addHook("agent.create.before", (payload, ctx) =>
-    attributionGuard.handleAgentCreateBefore(payload, ctx),
-  );
+  const removeAgentCreateBefore = server.addHook("agent.create.before", async (payload, ctx) => {
+    const reqRec = payload.request as Record<string, unknown>;
+    if (
+      reqRec.background === true ||
+      reqRec.internal === true ||
+      namingManager.isInternalAgent({
+        id: typeof reqRec.agentId === "string" ? reqRec.agentId : null,
+        labels:
+          reqRec.labels && typeof reqRec.labels === "object"
+            ? (reqRec.labels as Record<string, unknown>)
+            : null,
+        metadata: payload.request.metadata,
+      })
+    ) {
+      if (typeof reqRec.agentId === "string" && reqRec.agentId.trim()) {
+        namingManager.registerInternalAgent(reqRec.agentId);
+      }
+      return;
+    }
+    const guardResult = await attributionGuard.handleAgentCreateBefore(payload, ctx);
+    const effectiveRequest = guardResult
+      ? {
+          ...guardResult,
+          workspaceId: guardResult.workspaceId ?? payload.request.workspaceId,
+        }
+      : payload.request;
+    const namingResult = namingManager.handleAgentCreateBefore({ request: effectiveRequest }, ctx);
+    return namingResult ?? guardResult;
+  });
   const removeAgentCreateAfter = server.addHook("agent.create.after", async (payload, ctx) => {
     if (!payload.agent) return;
+    if (payload.agent.background || namingManager.isInternalAgent(payload.agent)) {
+      return;
+    }
     triageMonitor.markAgentLive(payload.agent.id);
     await attributionGuard.handleAgentCreateAfter(payload, ctx);
+    namingManager.handleAgentCreateAfter(payload, ctx);
   });
   const removeAgentOpenBefore = server.addHook("agent.open.before", (payload, ctx) => {
+    if (payload.request?.background || namingManager.isInternalAgent(payload.request)) {
+      return Promise.resolve();
+    }
     if (payload.request?.agentId) {
       triageMonitor.markAgentLive(payload.request.agentId);
     }
@@ -1705,6 +1836,9 @@ export default function contribute(
   const removeAgentPermissionBefore = server.addHook(
     "agent.permission.before",
     async (payload, ctx) => {
+      if (payload.agent?.background || namingManager.isInternalAgent(payload.agent)) {
+        return;
+      }
       if (payload.agent?.id) {
         triageMonitor.markAgentLive(payload.agent.id);
       }
@@ -1803,7 +1937,7 @@ export default function contribute(
             workspaceLabels: wsSnap?.labels ?? [],
             workspaceOverride: wsSoundOverride,
             hostSettingsRevision: cachedSoundSettingsRevision,
-            agentTitle: snapTitle,
+            agentTitle: resolveEffectiveAgentTitle(snapTitle, snapMetadata),
             isSubagent: Boolean(parentAgentId),
             isBackground: Boolean(agent.background),
             agentHarnessRole: harness?.role ?? null,
@@ -1819,6 +1953,9 @@ export default function contribute(
     "agent.permission.after",
     async (payload, ctx) => {
       if (!payload.agent?.id) return;
+      if (payload.agent.background || namingManager.isInternalAgent(payload.agent)) {
+        return;
+      }
       triageMonitor.recordPermissionAfter(payload.agent.id, payload.resolution);
       try {
         const meta = pendingPermissionMetaByRequestId.get(payload.requestId);
@@ -1890,6 +2027,9 @@ export default function contribute(
   const removeAgentTurnBefore = server.addHook("agent.turn.before", async (payload, context) => {
     const { agent, turnId } = payload;
     if (!agent) return;
+    if (agent.background || namingManager.isInternalAgent(agent)) {
+      return;
+    }
     triageMonitor.markAgentLive(agent.id);
     triageMonitor.clearLiveIssueForAgent(agent.id);
     if (agent.cwd) {
@@ -1917,11 +2057,46 @@ export default function contribute(
       startedAtMs,
       baselineUsage,
     });
+
+    if (
+      (cachedSettings.naming.enabled || cachedSettings.naming.projectOverrides.length > 0) &&
+      context.paseo?.agents?.ref
+    ) {
+      void (async () => {
+        try {
+          const handle = context.paseo.agents.ref(agent.id);
+          const tl = await handle.timeline
+            ?.refetch?.({ direction: "tail", limit: 1, wholeTurns: true })
+            .catch(() => null);
+          const turnArtifacts = extractTurnArtifacts(tl, turnId, agent.cwd);
+          if (turnArtifacts.promptPreview) {
+            namingManager.handleAgentTurnPrompt({
+              agent: {
+                id: agent.id,
+                workspaceId: agent.workspaceId,
+                parentAgentId: agent.parentAgentId,
+                cwd: agent.cwd,
+                title: agent.title,
+                background: Boolean(agent.background),
+                metadata: (agent.metadata ?? {}) as Record<string, unknown>,
+              },
+              prompt: turnArtifacts.promptPreview,
+              paseo: context.paseo,
+            });
+          }
+        } catch {
+          // Ignore early turn-before naming lookup failure
+        }
+      })();
+    }
   });
 
   const removeAgentTurnAfter = server.addHook("agent.turn.after", async (payload, context) => {
     const { agent, turnId, outcome } = payload;
     if (!agent) return;
+    if (agent.background || namingManager.isInternalAgent(agent)) {
+      return;
+    }
     const exactStartKey = `${agent.id}:${turnId ?? "__active__"}`;
     const activeStartKey = `${agent.id}:__active__`;
     const recordedStartMs =
@@ -2077,7 +2252,7 @@ export default function contribute(
         workspaceLabels: wsSnap?.labels ?? [],
         workspaceOverride: wsSoundOverride,
         hostSettingsRevision: cachedSoundSettingsRevision,
-        agentTitle: snapTitle,
+        agentTitle: resolveEffectiveAgentTitle(snapTitle, snapMetadata),
         isSubagent: Boolean(parentAgentId),
         isBackground: Boolean(agent.background),
         agentHarnessRole: harness?.role ?? null,
@@ -2092,6 +2267,21 @@ export default function contribute(
 
     // If workspace owner changed while this turn was running, reload session now for the next turn
     await attributionGuard.handleAgentTurnAfterReloadIfNeeded(agent.id, context.paseo);
+
+    // Trigger deferred naming for blank-created workspace/agent on first captured user prompt
+    namingManager.handleAgentTurnPrompt({
+      agent: {
+        id: agent.id,
+        workspaceId: effectiveWorkspaceId ?? null,
+        parentAgentId: agent.parentAgentId,
+        cwd: effectiveCwd || agent.cwd,
+        title: snapTitle,
+        background: Boolean(agent.background),
+        metadata: (snapMetadata ?? {}) as Record<string, unknown>,
+      },
+      prompt: artifacts.promptPreview,
+      paseo: context.paseo,
+    });
   });
 
   const clearAgentTurnTiming = (agentId: string) => {
@@ -2108,6 +2298,7 @@ export default function contribute(
     clearAgentTurnTiming(agent.id);
     triageMonitor.markAgentGone(agent.id);
     attributionGuard.forgetAgent(agent.id);
+    namingManager.forgetAgent(agent.id);
     usageLedger.forgetAgent(agent.id);
   });
 
@@ -2116,6 +2307,7 @@ export default function contribute(
     clearAgentTurnTiming(agent.id);
     triageMonitor.markAgentGone(agent.id);
     attributionGuard.markAgentGone(agent.id);
+    namingManager.forgetAgent(agent.id);
     usageLedger.forgetAgent(agent.id);
   });
 
@@ -2134,6 +2326,7 @@ export default function contribute(
     removeAgentTurnAfter();
     removeAgentCloseAfter();
     removeAgentArchiveAfter();
+    namingManager.dispose();
     soundAlertHub.dispose();
     turnStartedAtMsByKey.clear();
     blockedPermissionRequestIds.clear();

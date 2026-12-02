@@ -107,6 +107,7 @@ import {
   getTeamCollabHostEntry,
   openHostHandoffPanel,
   setActiveTeamCollabWorkspace,
+  subscribeNamingCommandFeedback,
 } from "./host-registry.js";
 import { messages } from "./messages.js";
 import { TurningChevron } from "./motion.js";
@@ -222,6 +223,12 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 }: PluginSidebarViewProps) {
   const { t } = useTranslation(messages);
   const toast = useToast();
+
+  useEffect(() => {
+    return subscribeNamingCommandFeedback((event) => {
+      toast.show(event.message, { variant: event.kind });
+    });
+  }, [toast]);
   const mono = monoFontFamily(layout.platform);
   const isCompactOrTouch = layout.compact || layout.platform !== "web";
   const isDark = isDarkSurface(theme.colors.surface0);
