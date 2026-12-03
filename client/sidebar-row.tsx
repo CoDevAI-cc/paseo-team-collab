@@ -63,6 +63,7 @@ import {
   resolveWorkspaceLabelColors,
 } from "../shared/identity-palette.js";
 import {
+  isActionableCommitBlock,
   requiresTeammateRunningConfirmation,
   resolveWorkspaceHandoffSignal,
   resolveWorkspaceRunningState,
@@ -1021,8 +1022,10 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const runningState = resolveWorkspaceRunningState(item);
   const isDelegatedRunning = runningState.isDelegatedRunning;
   const isActiveRunning = runningState.isRunning;
-  const isWarning =
-    item.agentStatus === "needs_input" || Boolean(item.guard?.commitPushBlocked) || urgencyHasWarn;
+  const hasHandoffBlocker =
+    handoffSignal.hasChangesRequested || handoffSignal.openActionRequiredCount > 0;
+  const isWarning = item.agentStatus === "needs_input" || urgencyHasWarn;
+  const isUnclaimedCommitBlocked = isActionableCommitBlock(item.guard);
   const isError = item.agentStatus === "error" || urgencyHasError || item.setupStatus === "failed";
   const isMigratedOut = Boolean(item.migratedTo);
   const isUnclaimedOnTeamHost = item.teamCollabEnabledOnHost && item.owner === null;
@@ -1311,7 +1314,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   );
 
   let railColor: string | null = null;
-  if (isError || handoffSignal.hasChangesRequested || handoffSignal.openActionRequiredCount > 0) {
+  if (isError || hasHandoffBlocker) {
     railColor = theme.colors.statusDanger;
   } else if (isWarning) {
     railColor = theme.colors.statusWarning;
@@ -1321,6 +1324,8 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     railColor = customColorFg;
   } else if (active) {
     railColor = theme.colors.accent;
+  } else if (isUnclaimedCommitBlocked) {
+    railColor = theme.colors.statusWarning;
   }
 
   let rowBackground = "transparent";
@@ -1415,7 +1420,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const metaIconSize = Math.max(10, density.iconSize - 2);
 
   let leadingStatusNode: React.ReactNode = null;
-  if (isError) {
+  if (isError || hasHandoffBlocker) {
     leadingStatusNode = (
       <View style={[styles.statusDot, { backgroundColor: theme.colors.statusDanger }]} />
     );
@@ -1435,6 +1440,10 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
             : t("sidebarRow.urgencyRunning")
         }
       />
+    );
+  } else if (isUnclaimedCommitBlocked && !customColorFg && !active) {
+    leadingStatusNode = (
+      <View style={[styles.statusDot, { backgroundColor: theme.colors.statusWarning }]} />
     );
   }
 

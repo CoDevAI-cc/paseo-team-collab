@@ -609,6 +609,11 @@ export function resolveQuickFilterOnMemberHydration(
   return current;
 }
 
+/** 返回是否属于需要用户认领介入的 Commit/Push 拦截（排除策略性的共享主目录提示 `shared_main_checkout`）。 */
+export function isActionableCommitBlock(guard?: WorkspaceGuardState | null): boolean {
+  return Boolean(guard?.commitPushBlocked) && guard?.blockReason !== "shared_main_checkout";
+}
+
 export function matchesQuickFilter(
   item: SidebarWorkspaceItem,
   filter: SidebarQuickFilter,
@@ -631,7 +636,7 @@ export function matchesQuickFilter(
       return (
         item.agentStatus === "needs_input" ||
         item.agentStatus === "error" ||
-        Boolean(item.guard?.commitPushBlocked) ||
+        isActionableCommitBlock(item.guard) ||
         Boolean(item.triage && item.triage.totalActionableCount > 0) ||
         handoffSignal.hasChangesRequested ||
         handoffSignal.openActionRequiredCount > 0

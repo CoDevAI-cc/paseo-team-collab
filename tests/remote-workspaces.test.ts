@@ -679,6 +679,23 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
       commitPushBlocked: true,
       blockReason: "unclaimed_workspace",
     });
+
+    // Unclaimed non-git directory -> never blocked
+    expect(
+      deriveFallbackGuardState({
+        workspaceId: "ws_nongit",
+        isWorktree: false,
+        projectKind: "non_git",
+        owner: null,
+        policies: strictPolicies,
+      }),
+    ).toEqual({
+      workspaceId: "ws_nongit",
+      isWorktree: false,
+      isSharedMainCheckout: false,
+      commitPushBlocked: false,
+      blockReason: "none",
+    });
   });
 
   it("enforces single-instance click-triggered floating detail dialog, in-place DOM updates, interactive actions, and Escape/outside dismissal", async () => {
@@ -2407,5 +2424,47 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
       },
     };
     expect(sidebarWorkspaceItemsEqual(baseItem, changedUsageItem)).toBe(false);
+  });
+
+  it("does not force unclaimed commitPushBlocked onto non-git directories during buildSidebarWorkspaceItem", () => {
+    const item = buildSidebarWorkspaceItem({
+      hostId: "srv_m4",
+      workspaceId: "ws_plain_dir",
+      hostName: "m4",
+      teamCollabEnabledOnHost: true,
+      projected: null,
+      liveRemote: makeWorkspaceEntry("ws_plain_dir", {
+        projectKind: "non_git",
+        workspaceKind: "directory",
+        metadata: {},
+      }),
+      agentInfo: null,
+      usage: null,
+      hostPolicies: {
+        enforceWorktreeOnCreate: true,
+        blockUnclaimedGitCommitPush: true,
+        allowSharedLocalCheckoutCommit: false,
+        retentionDays: 30,
+      },
+      baseGuard: {
+        workspaceId: "ws_plain_dir",
+        isWorktree: false,
+        isSharedMainCheckout: false,
+        commitPushBlocked: false,
+        blockReason: "none",
+      },
+      baseTriage: null,
+      wsHandoff: null,
+      wsBudget: null,
+      pinned: false,
+    });
+
+    expect(item.guard).toEqual({
+      workspaceId: "ws_plain_dir",
+      isWorktree: false,
+      isSharedMainCheckout: false,
+      commitPushBlocked: false,
+      blockReason: "none",
+    });
   });
 });
