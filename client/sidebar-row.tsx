@@ -67,6 +67,7 @@ import {
   requiresTeammateRunningConfirmation,
   resolveWorkspaceHandoffSignal,
   resolveWorkspaceRunningState,
+  resolveWorkspaceStatusBucket,
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
 import {
@@ -1014,19 +1015,15 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     nowMsProp !== undefined,
   );
   const nowMs = nowMsProp ?? subscribedClockNowMs;
-  const urgencyHasError =
-    topUrgencyBadge?.kind === "stop_error" || topUrgencyBadge?.kind === "live_issue";
-  const urgencyHasWarn =
-    topUrgencyBadge?.kind === "permission" || topUrgencyBadge?.kind === "question";
-
   const runningState = resolveWorkspaceRunningState(item);
   const isDelegatedRunning = runningState.isDelegatedRunning;
   const isActiveRunning = runningState.isRunning;
-  const hasHandoffBlocker =
-    handoffSignal.hasChangesRequested || handoffSignal.openActionRequiredCount > 0;
-  const isWarning = item.agentStatus === "needs_input" || urgencyHasWarn;
+  const statusBucket = resolveWorkspaceStatusBucket(item);
+  const isWarning = statusBucket === "needs_input";
   const isUnclaimedCommitBlocked = isActionableCommitBlock(item.guard);
-  const isError = item.agentStatus === "error" || urgencyHasError || item.setupStatus === "failed";
+  const isError = statusBucket === "error";
+  const isUnread = statusBucket === "unread";
+  const isRunningStatus = statusBucket === "running";
   const isMigratedOut = Boolean(item.migratedTo);
   const isUnclaimedOnTeamHost = item.teamCollabEnabledOnHost && item.owner === null;
   const showQuickClaimButton = isUnclaimedOnTeamHost && !isMigratedOut;
@@ -1314,11 +1311,11 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   );
 
   let railColor: string | null = null;
-  if (isError || hasHandoffBlocker) {
+  if (isError) {
     railColor = theme.colors.statusDanger;
   } else if (isWarning) {
     railColor = theme.colors.statusWarning;
-  } else if (isActiveRunning) {
+  } else if (isRunningStatus) {
     railColor = theme.colors.accent;
   } else if (customColorFg) {
     railColor = customColorFg;
@@ -1420,7 +1417,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const metaIconSize = Math.max(10, density.iconSize - 2);
 
   let leadingStatusNode: React.ReactNode = null;
-  if (isError || hasHandoffBlocker) {
+  if (isError) {
     leadingStatusNode = (
       <View style={[styles.statusDot, { backgroundColor: theme.colors.statusDanger }]} />
     );
@@ -1428,7 +1425,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     leadingStatusNode = (
       <View style={[styles.statusDot, { backgroundColor: theme.colors.statusWarning }]} />
     );
-  } else if (isActiveRunning) {
+  } else if (isRunningStatus) {
     leadingStatusNode = (
       <StatusSpinner
         size={Math.max(10, density.iconSize - 1)}
@@ -1439,6 +1436,12 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
             ? t("sidebarRow.urgencyDelegatedRunning")
             : t("sidebarRow.urgencyRunning")
         }
+      />
+    );
+  } else if (isUnread) {
+    leadingStatusNode = (
+      <View
+        style={[styles.statusDot, { backgroundColor: resolveIdentityForeground("sky", isDark) }]}
       />
     );
   } else if (isUnclaimedCommitBlocked && !customColorFg && !active) {

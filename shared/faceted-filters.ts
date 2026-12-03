@@ -17,15 +17,16 @@ import {
 } from "./contracts.js";
 import {
   matchesQuickFilter,
-  resolveWorkspaceRunningState,
+  resolveWorkspaceStatusBucket,
   type SidebarWorkspaceItem,
 } from "./sidebar-model.js";
 
 export const ALL_STATUS_FACETS: readonly SidebarStatusFacet[] = [
-  "running",
   "needs_input",
-  "attention",
   "error",
+  "unread",
+  "running",
+  "attention",
   "idle",
 ] as const;
 
@@ -163,27 +164,10 @@ export function matchesStatusFacetOption(
   item: SidebarWorkspaceItem,
   option: SidebarStatusFacet,
 ): boolean {
-  const running = resolveWorkspaceRunningState(item).isRunning;
-  switch (option) {
-    case "running":
-      return running;
-    case "needs_input":
-      return (
-        item.agentStatus === "needs_input" ||
-        (item.triage?.permissionCount ?? 0) > 0 ||
-        (item.triage?.questionCount ?? 0) > 0
-      );
-    case "attention":
-      return matchesQuickFilter(item, "attention", null);
-    case "error":
-      return (
-        item.agentStatus === "error" ||
-        (item.triage?.errorCount ?? 0) > 0 ||
-        (item.triage?.liveIssueCount ?? 0) > 0
-      );
-    case "idle":
-      return !running && item.agentStatus === "idle";
+  if (option === "attention") {
+    return matchesQuickFilter(item, "attention", null);
   }
+  return resolveWorkspaceStatusBucket(item) === option;
 }
 
 function matchesProjectFacetOption(item: SidebarWorkspaceItem, projectKey: string): boolean {
@@ -390,10 +374,11 @@ export function computeFacetCounts(
   const opts = collectDefaultOptions(items, filters, availableOptions);
 
   const statusCounts: Record<SidebarStatusFacet, number> = {
-    running: 0,
     needs_input: 0,
-    attention: 0,
     error: 0,
+    unread: 0,
+    running: 0,
+    attention: 0,
     idle: 0,
   };
   const hostCounts: Record<string, number> = {};

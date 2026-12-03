@@ -107,6 +107,7 @@ export const SavedViewsQuickBar = memo(function SavedViewsQuickBar({
       else if (st === "needs_input") label = t("filterSheet.statusNeedsInput");
       else if (st === "attention") label = t("filterSheet.statusAttention");
       else if (st === "error") label = t("filterSheet.statusError");
+      else if (st === "unread") label = t("filterSheet.statusUnread");
       else if (st === "idle") label = t("filterSheet.statusIdle");
       chips.push({ key: `st:${st}`, dimension: "statuses", rawValue: st, label });
     }
@@ -596,10 +597,11 @@ export const SidebarFilterSheet = memo(function SidebarFilterSheet({
 
   const statusOptions: ReadonlyArray<{ value: SidebarStatusFacet; label: string }> = useMemo(
     () => [
-      { value: "running", label: t("filterSheet.statusRunning") },
       { value: "needs_input", label: t("filterSheet.statusNeedsInput") },
-      { value: "attention", label: t("filterSheet.statusAttention") },
       { value: "error", label: t("filterSheet.statusError") },
+      { value: "unread", label: t("filterSheet.statusUnread") },
+      { value: "running", label: t("filterSheet.statusRunning") },
+      { value: "attention", label: t("filterSheet.statusAttention") },
       { value: "idle", label: t("filterSheet.statusIdle") },
     ],
     [t],

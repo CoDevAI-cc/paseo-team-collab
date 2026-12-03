@@ -894,9 +894,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             ? t("sidebarView.groupUncategorized")
             : sec.title;
         case "status":
-          if (sec.id === "status:running") return t("sidebarView.statusRunning");
           if (sec.id === "status:needs_input") return t("sidebarView.statusNeedsInput");
           if (sec.id === "status:error") return t("sidebarView.statusError");
+          if (sec.id === "status:unread") return t("sidebarView.statusUnread");
+          if (sec.id === "status:running") return t("sidebarView.statusRunning");
           return t("sidebarView.statusIdle");
         case "label":
           return sec.labelKey === "__unlabelled__" ? t("sidebarView.groupUnlabelled") : sec.title;
@@ -4753,21 +4754,29 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
             hashIdentityColor(`label:${section.labelKey ?? section.title}`),
             isDark,
           ));
+  } else if (section.kind === "status") {
+    if (section.id === "status:needs_input") {
+      leadingIcon = "MessageSquare";
+      leadingColor = theme.colors.statusWarning;
+    } else if (section.id === "status:error") {
+      leadingIcon = "CircleAlert";
+      leadingColor = theme.colors.statusDanger;
+    } else if (section.id === "status:unread") {
+      leadingIcon = "Check";
+      leadingColor = resolveIdentityForeground("sky", isDark);
+    } else if (section.id === "status:running") {
+      leadingIcon = "Activity";
+      leadingColor = theme.colors.accent;
+    } else {
+      leadingIcon = "Clock";
+      leadingColor = theme.colors.foregroundMuted;
+    }
   }
 
-  const collapsedUrgency = !expanded ? resolveSectionUrgency(section.items) : null;
-  let collapsedUrgencyColor: string | null = null;
-  let collapsedUrgencyLabel: string | null = null;
-  if (collapsedUrgency === "needs_input") {
-    collapsedUrgencyColor = theme.colors.statusWarning;
-    collapsedUrgencyLabel = t("sidebarView.urgencyNeedsInput");
-  } else if (collapsedUrgency === "error") {
-    collapsedUrgencyColor = theme.colors.statusDanger;
-    collapsedUrgencyLabel = t("sidebarView.urgencyError");
-  } else if (collapsedUrgency === "running") {
-    collapsedUrgencyColor = theme.colors.accent;
-    collapsedUrgencyLabel = t("sidebarView.urgencyRunning");
-  }
+  const collapsedUrgencyDot =
+    section.kind !== "status" ? resolveUrgencyDotSpec(section.items, expanded, theme, t) : null;
+  const collapsedUrgencyColor = collapsedUrgencyDot?.color ?? null;
+  const collapsedUrgencyLabel = collapsedUrgencyDot?.label ?? null;
 
   let titleColor = theme.colors.foregroundMuted;
   if (section.kind === "team") {
@@ -4894,7 +4903,7 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
       )}
 
       {/* Lightweight Running Summary */}
-      {section.runningCount > 0 ? (
+      {section.runningCount > 0 && section.id !== "status:running" ? (
         <Text
           numberOfLines={1}
           style={[styles.sectionRunningStat, { color: theme.colors.accent, fontFamily: mono }]}
@@ -6159,6 +6168,7 @@ function resolveUrgencyDotSpec(
     key:
       | "sidebarView.urgencyNeedsInput"
       | "sidebarView.urgencyError"
+      | "sidebarView.urgencyUnread"
       | "sidebarView.urgencyRunning",
   ) => string,
 ): { color: string; label: string } | null {
@@ -6169,6 +6179,12 @@ function resolveUrgencyDotSpec(
   }
   if (urgency === "error") {
     return { color: theme.colors.statusDanger, label: t("sidebarView.urgencyError") };
+  }
+  if (urgency === "unread") {
+    return {
+      color: resolveIdentityForeground("sky", isDarkSurface(theme.colors.surface0)),
+      label: t("sidebarView.urgencyUnread"),
+    };
   }
   if (urgency === "running") {
     return { color: theme.colors.accent, label: t("sidebarView.urgencyRunning") };

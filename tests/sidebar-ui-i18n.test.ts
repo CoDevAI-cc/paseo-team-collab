@@ -299,6 +299,10 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     expect(viewSource).toContain("collapsedByDefault");
     expect(viewSource).toContain("openTopWorkspaceOn");
     expect(viewSource).toContain("navigation.openProject");
+    expect(viewSource).toContain('section.kind !== "status"');
+    expect(viewSource).toContain('section.id !== "status:running"');
+    expect(viewSource).toContain('sec.id === "status:unread"');
+    expect(filterSheetSource).toContain('t("filterSheet.statusUnread")');
 
     expect(rowSource).toContain("filterDisplayWorkspaceLabels");
     expect(rowSource).toContain("hasWorktreeLabel");

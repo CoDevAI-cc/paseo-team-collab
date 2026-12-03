@@ -40,6 +40,7 @@ export type SidebarGroupBy = "owner" | "host" | "project" | "pr" | "status" | "l
 export type SidebarSortBy = "recent" | "name" | "newest";
 export type SidebarQuickFilter = "all" | "mine" | "unclaimed" | "attention" | "bot";
 export type SidebarAgentStatus = "running" | "needs_input" | "error" | "idle";
+export type SidebarStatusBucket = "needs_input" | "error" | "unread" | "running" | "idle";
 
 export type SidebarUrgencyBadgeKind =
   | "permission"
@@ -245,10 +246,55 @@ export function isWorkspaceRunning(item: SidebarWorkspaceItem): boolean {
   return resolveWorkspaceRunningState(item).isRunning;
 }
 
+/**
+ * 统一解析工作区在状态分组与筛选中的唯一主状态桶：
+ * 1. 待确认 (`needs_input`)：权限审批、Agent 提问、待输入或初始化阻塞；
+ * 2. 运行时故障 (`error`)：实时卡死/死循环、错误停止或初始化失败；
+ * 3. 运行中 (`running`)：主/子代理活跃执行中或工作区初始化中（运行修复优先于静态交接打回及未读）；
+ * 4. 空闲态协作打回 (`error`)：交接被退回或存在待处理批注；
+ * 5. 待查阅 (`unread`)：本轮已完成且尚未查阅；
+ * 6. 空闲 (`idle`)：其余默认状态。
+ */
+export function resolveWorkspaceStatusBucket(item: SidebarWorkspaceItem): SidebarStatusBucket {
+  const triage = item.triage;
+  if (
+    (triage?.permissionCount ?? 0) > 0 ||
+    (triage?.questionCount ?? 0) > 0 ||
+    item.agentStatus === "needs_input" ||
+    item.setupStatus === "blocked"
+  ) {
+    return "needs_input";
+  }
+
+  if (
+    (triage?.liveIssueCount ?? 0) > 0 ||
+    (triage?.errorCount ?? 0) > 0 ||
+    item.agentStatus === "error" ||
+    item.setupStatus === "failed"
+  ) {
+    return "error";
+  }
+
+  if (isWorkspaceRunning(item) || item.setupStatus === "running") {
+    return "running";
+  }
+
+  const handoffSignal = resolveWorkspaceHandoffSignal(item);
+  if (handoffSignal.hasChangesRequested || handoffSignal.openActionRequiredCount > 0) {
+    return "error";
+  }
+
+  if ((triage?.unreadCount ?? 0) > 0) {
+    return "unread";
+  }
+
+  return "idle";
+}
+
 function countRunningWorkspaces(items: readonly SidebarWorkspaceItem[]): number {
   let count = 0;
   for (const item of items) {
-    if (isWorkspaceRunning(item)) {
+    if (resolveWorkspaceStatusBucket(item) === "running") {
       count += 1;
     }
   }
@@ -1141,10 +1187,11 @@ function sumSectionTriageCounts(items: readonly SidebarWorkspaceItem[]): {
   return { actionableCount, unreadCount };
 }
 
-const STATUS_GROUP_ORDER: ReadonlyArray<{ status: SidebarAgentStatus; title: string }> = [
-  { status: "running", title: "Running" },
+const STATUS_GROUP_ORDER: ReadonlyArray<{ status: SidebarStatusBucket; title: string }> = [
   { status: "needs_input", title: "Needs Input" },
   { status: "error", title: "Error" },
+  { status: "unread", title: "Unread" },
+  { status: "running", title: "Running" },
   { status: "idle", title: "Idle" },
 ];
 
@@ -1377,12 +1424,13 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
   }
 
   if (groupBy === "status") {
-    const buckets = new Map<SidebarAgentStatus, SidebarWorkspaceItem[]>();
+    const buckets = new Map<SidebarStatusBucket, SidebarWorkspaceItem[]>();
     for (const item of items) {
-      let list = buckets.get(item.agentStatus);
+      const statusBucket = resolveWorkspaceStatusBucket(item);
+      let list = buckets.get(statusBucket);
       if (!list) {
         list = [];
-        buckets.set(item.agentStatus, list);
+        buckets.set(statusBucket, list);
       }
       list.push(item);
     }
@@ -1690,47 +1738,35 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
   return finalizeSections(sections);
 }
 
-export type SidebarSectionUrgency = "needs_input" | "error" | "running";
+export type SidebarSectionUrgency = "needs_input" | "error" | "unread" | "running";
 
 /**
  * Resolves the highest-priority urgency state across a section's items for collapsed
- * section dot indicators (`needs_input` > `error` > `running`, or `null` when all idle).
+ * section dot indicators (`needs_input` > `error` > `unread` > `running`, or `null` when all idle).
  */
 export function resolveSectionUrgency(
   items: readonly SidebarWorkspaceItem[],
 ): SidebarSectionUrgency | null {
   let hasError = false;
+  let hasUnread = false;
   let hasRunning = false;
 
   for (const item of items) {
-    const triage = item.triage;
-    if (
-      item.agentStatus === "needs_input" ||
-      (triage &&
-        (triage.permissionCount > 0 || triage.questionCount > 0 || triage.stopKind === "asks_user"))
-    ) {
+    const bucket = resolveWorkspaceStatusBucket(item);
+    if (bucket === "needs_input") {
       return "needs_input";
     }
-
-    const isErrorStop =
-      triage?.stopKind === "failed" ||
-      triage?.stopKind === "quota" ||
-      triage?.stopKind === "unfinished" ||
-      triage?.stopKind === "silent";
-
-    if (
-      item.agentStatus === "error" ||
-      item.handoffStatus === "changes_requested" ||
-      (item.openActionRequiredCount ?? 0) > 0 ||
-      (triage && (triage.errorCount > 0 || triage.liveIssueCount > 0 || isErrorStop))
-    ) {
+    if (bucket === "error") {
       hasError = true;
-    } else if (isWorkspaceRunning(item)) {
+    } else if (bucket === "unread") {
+      hasUnread = true;
+    } else if (bucket === "running") {
       hasRunning = true;
     }
   }
 
   if (hasError) return "error";
+  if (hasUnread) return "unread";
   if (hasRunning) return "running";
   return null;
 }

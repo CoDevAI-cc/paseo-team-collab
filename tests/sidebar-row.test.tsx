@@ -353,4 +353,75 @@ describe("SidebarWorkspaceRow status rail and leading indicator priorities", () 
       { backgroundColor: MOCK_THEME.colors.statusDanger },
     ]);
   });
+
+  it("shows sky leading dot for idle unread rows without adding a rail, while running takes precedence", () => {
+    const unreadIdle = makeRowItem({
+      triage: {
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        unreadCount: 1,
+        delegatedRunningCount: 0,
+        totalActionableCount: 1,
+        topUrgencyBadge: { kind: "unread", tone: "accent", count: 1 },
+        cacheWarmth: null,
+        handoff: null,
+        budgetStatus: null,
+      },
+    });
+    const unreadTree = renderRow(unreadIdle);
+    mounted.push(unreadTree);
+    expect(findStatusRails(unreadTree.root)).toEqual([]);
+    const dots = findStatusDots(unreadTree.root);
+    expect(dots).toHaveLength(1);
+    expect(typeof dots[0]?.backgroundColor).toBe("string");
+    expect(dots[0]?.backgroundColor).not.toBe(MOCK_THEME.colors.statusWarning);
+    expect(dots[0]?.backgroundColor).not.toBe(MOCK_THEME.colors.statusDanger);
+
+    const unreadRunning = makeRowItem({
+      ...unreadIdle,
+      agentStatus: "running",
+      runningAgentCount: 1,
+    });
+    const runningTree = renderRow(unreadRunning);
+    mounted.push(runningTree);
+    expect(findStatusDots(runningTree.root)).toEqual([]);
+    expect(hasRunningSpinner(runningTree.root)).toBe(true);
+
+    const questionWithoutBadge = makeRowItem({
+      triage: {
+        permissionCount: 0,
+        questionCount: 1,
+        errorCount: 0,
+        liveIssueCount: 0,
+        unreadCount: 1,
+        delegatedRunningCount: 0,
+        totalActionableCount: 2,
+        topUrgencyBadge: null,
+        cacheWarmth: null,
+        handoff: null,
+        budgetStatus: null,
+      },
+    });
+    const questionTree = renderRow(questionWithoutBadge);
+    mounted.push(questionTree);
+    expect(findStatusRails(questionTree.root)).toEqual([
+      { backgroundColor: MOCK_THEME.colors.statusWarning },
+    ]);
+    expect(findStatusDots(questionTree.root)).toEqual([
+      { backgroundColor: MOCK_THEME.colors.statusWarning },
+    ]);
+
+    const runningFixChangesRequested = makeRowItem({
+      agentStatus: "running",
+      runningAgentCount: 1,
+      handoffStatus: "changes_requested",
+    });
+    const fixTree = renderRow(runningFixChangesRequested);
+    mounted.push(fixTree);
+    expect(findStatusRails(fixTree.root)).toEqual([{ backgroundColor: MOCK_THEME.colors.accent }]);
+    expect(findStatusDots(fixTree.root)).toEqual([]);
+    expect(hasRunningSpinner(fixTree.root)).toBe(true);
+  });
 });

@@ -95,6 +95,10 @@ function makeItem(
     todoProgress: overrides.todoProgress,
     runStartedAtMs: overrides.runStartedAtMs,
     note: overrides.note,
+    handoffStatus: overrides.handoffStatus,
+    openAnnotationCount: overrides.openAnnotationCount,
+    openActionRequiredCount: overrides.openActionRequiredCount,
+    pendingTeam: overrides.pendingTeam,
   };
 }
 
@@ -330,6 +334,86 @@ describe("shared/faceted-filters, settings/contracts extensions & SavedViewsStor
       "=team:be": 0,
       "🔥": 1,
       "=urgent": 0,
+    });
+  });
+
+  it("aligns status facet matching and counts with the 5-bucket status model including unread", () => {
+    const baseTriage = {
+      permissionCount: 0,
+      questionCount: 0,
+      errorCount: 0,
+      liveIssueCount: 0,
+      unreadCount: 0,
+      delegatedRunningCount: 0,
+      totalActionableCount: 0,
+      topUrgencyBadge: null,
+      cacheWarmth: null,
+      handoff: null,
+      budgetStatus: null,
+    };
+
+    const items: SidebarWorkspaceItem[] = [
+      makeItem({
+        workspaceId: "ws_q_running",
+        agentStatus: "running",
+        runningAgentCount: 1,
+        triage: { ...baseTriage, questionCount: 1, runningCount: 1, totalActionableCount: 1 },
+      }),
+      makeItem({
+        workspaceId: "ws_unread",
+        agentStatus: "idle",
+        triage: { ...baseTriage, unreadCount: 1, totalActionableCount: 1 },
+      }),
+      makeItem({
+        workspaceId: "ws_running",
+        agentStatus: "running",
+        runningAgentCount: 1,
+      }),
+      makeItem({
+        workspaceId: "ws_changes",
+        agentStatus: "idle",
+        handoffStatus: "changes_requested",
+      }),
+      makeItem({
+        workspaceId: "ws_idle",
+        agentStatus: "idle",
+      }),
+    ];
+
+    expect(
+      items
+        .filter((i) => matchesFacetFilters(i, { ...EMPTY_FILTERS, statuses: ["needs_input"] }))
+        .map((i) => i.workspaceId),
+    ).toEqual(["ws_q_running"]);
+    expect(
+      items
+        .filter((i) => matchesFacetFilters(i, { ...EMPTY_FILTERS, statuses: ["running"] }))
+        .map((i) => i.workspaceId),
+    ).toEqual(["ws_running"]);
+    expect(
+      items
+        .filter((i) => matchesFacetFilters(i, { ...EMPTY_FILTERS, statuses: ["unread"] }))
+        .map((i) => i.workspaceId),
+    ).toEqual(["ws_unread"]);
+    expect(
+      items
+        .filter((i) => matchesFacetFilters(i, { ...EMPTY_FILTERS, statuses: ["error"] }))
+        .map((i) => i.workspaceId),
+    ).toEqual(["ws_changes"]);
+    expect(
+      items
+        .filter((i) => matchesFacetFilters(i, { ...EMPTY_FILTERS, statuses: ["idle"] }))
+        .map((i) => i.workspaceId),
+    ).toEqual(["ws_idle"]);
+
+    const counts = computeFacetCounts(items, EMPTY_FILTERS);
+    expect(counts.statuses).toEqual({
+      needs_input: 1,
+      error: 1,
+      unread: 1,
+      running: 1,
+      attention: 3,
+      idle: 1,
     });
   });
 
