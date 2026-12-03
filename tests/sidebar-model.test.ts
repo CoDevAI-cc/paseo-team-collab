@@ -37,6 +37,7 @@ import {
   resolveQuickFilterOnPerspectiveChange,
   resolveWorkspaceHandoffSignal,
   resolveWorkspaceRunningState,
+  resolveWorkspaceStatusBucket,
   resolveWorkspaceTopUrgencyBadge,
   sortSidebarItems,
   type SidebarWorkspaceItem,
@@ -94,6 +95,7 @@ function makeItem(
     createdAtMs: overrides.createdAtMs ?? 1_700_000_000_000,
     lastActivityAtMs: overrides.lastActivityAtMs ?? 1_700_000_000_000,
     pinned: overrides.pinned ?? false,
+    ...(overrides.setupStatus !== undefined ? { setupStatus: overrides.setupStatus } : {}),
     ...(overrides.pendingTeam !== undefined ? { pendingTeam: overrides.pendingTeam } : {}),
     ...(overrides.handoffStatus !== undefined ? { handoffStatus: overrides.handoffStatus } : {}),
     ...(overrides.openAnnotationCount !== undefined
@@ -460,10 +462,28 @@ describe("sidebar contracts & pure domain model", () => {
     expect(withEmptyMine[0].items).toEqual([]);
   });
 
-  it("supports project, status (running -> needs_input -> error -> idle), and flat grouping modes", () => {
+  it("supports project, status (needs_input -> error -> unread -> running -> idle), and flat grouping modes", () => {
     const items: SidebarWorkspaceItem[] = [
       makeItem({ workspaceId: "ws_idle", projectName: null, agentStatus: "idle" }),
       makeItem({ workspaceId: "ws_err", projectName: "Core", agentStatus: "error" }),
+      makeItem({
+        workspaceId: "ws_unread",
+        projectName: "Core",
+        agentStatus: "idle",
+        triage: {
+          permissionCount: 0,
+          questionCount: 0,
+          errorCount: 0,
+          liveIssueCount: 0,
+          unreadCount: 1,
+          delegatedRunningCount: 0,
+          totalActionableCount: 1,
+          topUrgencyBadge: { kind: "unread", tone: "accent", count: 1 },
+          cacheWarmth: null,
+          handoff: null,
+          budgetStatus: null,
+        },
+      }),
       makeItem({ workspaceId: "ws_input", projectName: "App", agentStatus: "needs_input" }),
       makeItem({
         workspaceId: "ws_run",
@@ -488,9 +508,10 @@ describe("sidebar contracts & pure domain model", () => {
       actingMemberId: null,
     });
     expect(byStatus.map((s) => s.id)).toEqual([
-      "status:running",
       "status:needs_input",
       "status:error",
+      "status:unread",
+      "status:running",
       "status:idle",
     ]);
 
@@ -502,7 +523,133 @@ describe("sidebar contracts & pure domain model", () => {
     });
     expect(flat).toHaveLength(1);
     expect(flat[0].kind).toBe("flat");
-    expect(flat[0].items).toHaveLength(4);
+    expect(flat[0].items).toHaveLength(5);
+  });
+
+  it("fuses triage, setup, and handoff signals in resolveWorkspaceStatusBucket and excludes blocked running workspaces from runningCount", () => {
+    const emptyTriage = {
+      permissionCount: 0,
+      questionCount: 0,
+      errorCount: 0,
+      liveIssueCount: 0,
+      unreadCount: 0,
+      delegatedRunningCount: 0,
+      totalActionableCount: 0,
+      topUrgencyBadge: null,
+      cacheWarmth: null,
+      handoff: null,
+      budgetStatus: null,
+    };
+
+    const questionWhileRunning = makeItem({
+      workspaceId: "ws_q",
+      agentStatus: "running",
+      runningAgentCount: 1,
+      triage: { ...emptyTriage, questionCount: 1, runningCount: 1, totalActionableCount: 1 },
+    });
+    const stuckWhileRunning = makeItem({
+      workspaceId: "ws_stuck",
+      agentStatus: "running",
+      runningAgentCount: 1,
+      triage: { ...emptyTriage, liveIssueCount: 1, runningCount: 1, totalActionableCount: 1 },
+    });
+    const setupBlocked = makeItem({
+      workspaceId: "ws_setup_blocked",
+      setupStatus: "blocked",
+    });
+    const setupFailed = makeItem({
+      workspaceId: "ws_setup_failed",
+      setupStatus: "failed",
+    });
+    const setupRunning = makeItem({
+      workspaceId: "ws_setup_running",
+      setupStatus: "running",
+    });
+    const idleChangesRequested = makeItem({
+      workspaceId: "ws_changes_idle",
+      handoffStatus: "changes_requested",
+    });
+    const runningFixChangesRequested = makeItem({
+      workspaceId: "ws_changes_fix",
+      agentStatus: "running",
+      runningAgentCount: 1,
+      handoffStatus: "changes_requested",
+    });
+    const unreadRunning = makeItem({
+      workspaceId: "ws_unread_run",
+      agentStatus: "running",
+      runningAgentCount: 1,
+      triage: { ...emptyTriage, unreadCount: 1, runningCount: 1, totalActionableCount: 1 },
+    });
+    const unclaimedOnly = makeItem({
+      workspaceId: "ws_unclaimed_guard",
+      owner: null,
+      guard: {
+        workspaceId: "ws_unclaimed_guard",
+        isWorktree: true,
+        isSharedMainCheckout: false,
+        commitPushBlocked: true,
+        blockReason: "unclaimed_workspace",
+      },
+    });
+    const pendingTeamOnly = makeItem({
+      workspaceId: "ws_pending_team",
+      owner: null,
+      pendingTeam: {
+        teamId: "qa",
+        handoffId: "hf_1",
+        status: "handed_off",
+        fromOwnerId: "alice",
+        fromOwnerName: "Alice",
+        fromTeamId: "fe",
+        assignedAt: "2026-12-01T00:00:00.000Z",
+      },
+    });
+
+    expect(resolveWorkspaceStatusBucket(questionWhileRunning)).toBe("needs_input");
+    expect(isWorkspaceRunning(questionWhileRunning)).toBe(true);
+    expect(resolveWorkspaceStatusBucket(stuckWhileRunning)).toBe("error");
+    expect(resolveWorkspaceStatusBucket(setupBlocked)).toBe("needs_input");
+    expect(resolveWorkspaceStatusBucket(setupFailed)).toBe("error");
+    expect(resolveWorkspaceStatusBucket(setupRunning)).toBe("running");
+    expect(resolveWorkspaceStatusBucket(idleChangesRequested)).toBe("error");
+    expect(resolveWorkspaceStatusBucket(runningFixChangesRequested)).toBe("running");
+    expect(resolveWorkspaceStatusBucket(unreadRunning)).toBe("running");
+    expect(resolveWorkspaceStatusBucket(unclaimedOnly)).toBe("idle");
+    expect(resolveWorkspaceStatusBucket(pendingTeamOnly)).toBe("idle");
+
+    const sections = groupSidebarItems({
+      items: [
+        questionWhileRunning,
+        stuckWhileRunning,
+        setupBlocked,
+        setupFailed,
+        setupRunning,
+        idleChangesRequested,
+        runningFixChangesRequested,
+        unreadRunning,
+        unclaimedOnly,
+        pendingTeamOnly,
+      ],
+      groupBy: "status",
+      sortBy: "name",
+      actingMemberId: null,
+    });
+
+    expect(sections.map((s) => [s.id, s.items.length, s.runningCount])).toEqual([
+      ["status:needs_input", 2, 0],
+      ["status:error", 3, 0],
+      ["status:running", 3, 3],
+      ["status:idle", 2, 0],
+    ]);
+
+    const flatSections = groupSidebarItems({
+      items: [questionWhileRunning, stuckWhileRunning, runningFixChangesRequested],
+      groupBy: "none",
+      sortBy: "name",
+      actingMemberId: null,
+    });
+    expect(flatSections[0]?.runningCount).toBe(1);
   });
 
   it("requires confirmation only when acting on a teammate's actively running workspace", () => {
@@ -1266,20 +1413,56 @@ describe("sidebar contracts & pure domain model", () => {
     expect(sections[3]?.items.map((i) => i.workspaceId)).toEqual(["ws_plain"]);
   });
 
-  it("resolves section urgency priority: needs_input > error > running > null", () => {
+  it("resolves section urgency priority: needs_input > error > unread > running > null", () => {
     const idle = makeItem({ workspaceId: "idle", agentStatus: "idle" });
+    const readAsksUser = makeItem({
+      workspaceId: "read_asks",
+      agentStatus: "idle",
+      triage: {
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        unreadCount: 0,
+        delegatedRunningCount: 0,
+        stopKind: "asks_user",
+        totalActionableCount: 0,
+        topUrgencyBadge: null,
+        cacheWarmth: null,
+        handoff: null,
+        budgetStatus: null,
+      },
+    });
     const running = makeItem({
       workspaceId: "running",
       agentStatus: "running",
       runningAgentCount: 1,
     });
+    const unread = makeItem({
+      workspaceId: "unread",
+      agentStatus: "idle",
+      triage: {
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        unreadCount: 1,
+        delegatedRunningCount: 0,
+        totalActionableCount: 1,
+        topUrgencyBadge: { kind: "unread", tone: "accent", count: 1 },
+        cacheWarmth: null,
+        handoff: null,
+        budgetStatus: null,
+      },
+    });
     const err = makeItem({ workspaceId: "err", agentStatus: "error" });
     const input = makeItem({ workspaceId: "input", agentStatus: "needs_input" });
 
-    expect(resolveSectionUrgency([idle])).toBeNull();
+    expect(resolveSectionUrgency([idle, readAsksUser])).toBeNull();
     expect(resolveSectionUrgency([idle, running])).toBe("running");
-    expect(resolveSectionUrgency([running, err])).toBe("error");
-    expect(resolveSectionUrgency([running, err, input])).toBe("needs_input");
+    expect(resolveSectionUrgency([running, unread])).toBe("unread");
+    expect(resolveSectionUrgency([unread, err])).toBe("error");
+    expect(resolveSectionUrgency([running, unread, err, input])).toBe("needs_input");
   });
 
   it("inverts collapsed section set semantics when collapsedByDefault is enabled", () => {
@@ -1518,8 +1701,8 @@ describe("sidebar contracts & pure domain model", () => {
     });
     expect(defaultSections.map((s) => s.id)).toEqual([
       "pinned",
-      "status:running",
       "status:error",
+      "status:running",
       "status:idle",
     ]);
 
