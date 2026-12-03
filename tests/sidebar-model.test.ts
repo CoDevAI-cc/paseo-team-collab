@@ -247,6 +247,22 @@ describe("sidebar contracts & pure domain model", () => {
     expect(computeSecondaryAlertCount(items, "auth", "alice")).toBe(2);
     expect(computeSecondaryAlertCount(items, "migration", "alice")).toBe(1);
     expect(computeSecondaryAlertCount(items, "nonexistent", "alice")).toBe(0);
+
+    // shared_main_checkout (Shared dir) alone must NOT pollute the attention filter
+    const sharedMainItem = makeItem({
+      workspaceId: "ws_shared_main",
+      title: "Local Main Repo",
+      owner: makeMemberOwner("alice", "Alice"),
+      isWorktree: false,
+      guard: {
+        workspaceId: "ws_shared_main",
+        isWorktree: false,
+        isSharedMainCheckout: true,
+        commitPushBlocked: true,
+        blockReason: "shared_main_checkout",
+      },
+    });
+    expect(matchesQuickFilter(sharedMainItem, "attention", "alice")).toBe(false);
   });
 
   it("defaults sidebar quick filter to mine when an acting member is selected and preserves specialty filters on perspective changes", () => {

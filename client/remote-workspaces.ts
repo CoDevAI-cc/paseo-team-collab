@@ -2087,9 +2087,9 @@ export function deriveFallbackGuardState(params: {
   if (!policies) {
     return null;
   }
-  const isSharedMainCheckout =
-    projectKind === "git" && !isWorktree && !policies.allowSharedLocalCheckoutCommit;
-  if (!owner && policies.blockUnclaimedGitCommitPush) {
+  const isGitRepo = projectKind === "git" || isWorktree;
+  const isSharedMainCheckout = isGitRepo && !isWorktree && !policies.allowSharedLocalCheckoutCommit;
+  if (isGitRepo && !owner && policies.blockUnclaimedGitCommitPush) {
     return {
       workspaceId,
       isWorktree,
@@ -2276,6 +2276,7 @@ export function buildSidebarWorkspaceItem(
         policies: hostPolicies,
       });
     } else if (
+      (projectKind === "git" || isWorktree) &&
       owner === null &&
       hostPolicies?.blockUnclaimedGitCommitPush &&
       !guard.commitPushBlocked

@@ -3102,7 +3102,7 @@ export class AttributionGuard {
     if (migratedTo) {
       commitPushBlocked = true;
       blockReason = isSharedMainCheckout ? "shared_main_checkout" : "unclaimed_workspace";
-    } else if (!owner && effectivePolicies.blockUnclaimedGitCommitPush) {
+    } else if (isGitRepo && !owner && effectivePolicies.blockUnclaimedGitCommitPush) {
       commitPushBlocked = true;
       blockReason = "unclaimed_workspace";
     } else if (isSharedMainCheckout) {

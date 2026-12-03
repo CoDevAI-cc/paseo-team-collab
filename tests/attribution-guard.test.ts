@@ -1079,6 +1079,24 @@ describe("AttributionGuard & command classifier", () => {
       commitPushBlocked: true,
       blockReason: "unclaimed_workspace",
     });
+
+    // Unclaimed non-git directory -> must NOT block commit/push
+    const nonGitDir = path.join(tempRoot, "plain-non-git-dir");
+    fs.mkdirSync(nonGitDir, { recursive: true });
+    expect(
+      await guard.evaluateWorkspaceGuardState({
+        id: "ws_nongit_unclaimed",
+        workspaceDirectory: nonGitDir,
+        workspaceKind: "directory",
+        metadata: {},
+      }),
+    ).toEqual({
+      workspaceId: "ws_nongit_unclaimed",
+      isWorktree: false,
+      isSharedMainCheckout: false,
+      commitPushBlocked: false,
+      blockReason: "none",
+    });
   });
 
   it("clears personal credentials & blocks commits when handing off to @team:<slug>, then injects member credentials on claim", async () => {
