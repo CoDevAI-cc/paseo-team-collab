@@ -176,6 +176,70 @@ function normalizePath(raw: string | null | undefined): string {
   }
 }
 
+function isFilesystemRoot(candidate: string): boolean {
+  const parsed = path.parse(candidate);
+  return candidate === parsed.root || candidate === "/" || candidate === "\\";
+}
+
+function isPathWithin(candidate: string, parentDir: string): boolean {
+  const rel = path.relative(parentDir, candidate);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function isUnsafeNamingCwd(
+  candidate: string | null | undefined,
+  paseoHome: string | null,
+): boolean {
+  const trimmed = asNonEmptyString(candidate);
+  if (!trimmed) return true;
+  const resolved = path.resolve(trimmed);
+  if (isFilesystemRoot(trimmed) || isFilesystemRoot(resolved)) {
+    return true;
+  }
+  const worktreeSegmentRe = /(?:^|[\\/])\.paseo[\\/]worktrees(?:[\\/]|$)/i;
+  if (worktreeSegmentRe.test(trimmed) || worktreeSegmentRe.test(resolved)) {
+    return true;
+  }
+  const effectivePaseoHome = paseoHome ?? path.join(os.homedir(), ".paseo");
+  const worktreesRoot = path.resolve(effectivePaseoHome, "worktrees");
+  if (isPathWithin(resolved, worktreesRoot)) {
+    return true;
+  }
+  const normCandidate = normalizePath(trimmed);
+  const normWorktrees = normalizePath(worktreesRoot);
+  if (isFilesystemRoot(normCandidate) || isPathWithin(normCandidate, normWorktrees)) {
+    return true;
+  }
+  return false;
+}
+
+function isUnsupportedOutputSchemaError(value: unknown): boolean {
+  let msg = "";
+  if (value instanceof Error) {
+    msg = value.message;
+  } else if (typeof value === "string") {
+    msg = value;
+  } else if (
+    value &&
+    typeof value === "object" &&
+    "message" in value &&
+    typeof (value as { message?: unknown }).message === "string"
+  ) {
+    msg = (value as { message: string }).message;
+  }
+  if (!msg) return false;
+  const lower = msg.toLowerCase();
+  if (lower.includes("prompt.output_schema")) {
+    return true;
+  }
+  return (
+    (lower.includes("output_schema") || lower.includes("outputschema")) &&
+    (lower.includes("not support") ||
+      lower.includes("unsupported") ||
+      lower.includes("not implemented"))
+  );
+}
+
 function formatDateYmd(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10);
 }
@@ -335,6 +399,7 @@ export class NamingManager {
   private readonly pendingAgentCreationsById = new Map<string, PendingAgentCreationContext>();
   private readonly pendingAgentCreationsByCwd = new Map<string, PendingAgentCreationContext>();
   private readonly workspaceProjectCache = new Map<string, WorkspaceProjectInfo>();
+  private readonly providersWithoutOutputSchema = new Set<string>(["antigravity"]);
   private readonly inFlightNamingKeys = new Set<string>();
   private readonly raceGuardsByWorkspaceId = new Map<string, RaceGuardEntry>();
   private readonly agentMutationQueue = new Map<string, Promise<unknown>>();
@@ -439,6 +504,8 @@ export class NamingManager {
     this.pendingAgentCreationsById.clear();
     this.pendingAgentCreationsByCwd.clear();
     this.workspaceProjectCache.clear();
+    this.providersWithoutOutputSchema.clear();
+    this.providersWithoutOutputSchema.add("antigravity");
     this.internalAgentIds.clear();
     this.inFlightNamingKeys.clear();
     while (this.llmWaitQueue.length > 0) {
@@ -675,11 +742,154 @@ export class NamingManager {
     };
   }
 
+  private async resolveSafeNamingCwd(
+    paseo: PaseoApiType | null | undefined,
+    options: {
+      preferredRoots?: ReadonlyArray<string | null | undefined>;
+      fallbackCwds?: ReadonlyArray<string | null | undefined>;
+      projectId?: string | null;
+      projectName?: string | null;
+      allowAnyRegisteredProject?: boolean;
+    },
+  ): Promise<string | null> {
+    const pickSafe = (candidates?: ReadonlyArray<string | null | undefined>): string | null => {
+      if (!candidates) return null;
+      for (const candidate of candidates) {
+        const clean = asNonEmptyString(candidate);
+        if (clean && !isUnsafeNamingCwd(clean, this.paseoHome)) {
+          return clean;
+        }
+      }
+      return null;
+    };
+
+    const preferred = pickSafe(options.preferredRoots);
+    if (preferred) {
+      return preferred;
+    }
+
+    const projectId = asNonEmptyString(options.projectId);
+    const projectName = asNonEmptyString(options.projectName);
+    if ((projectId || projectName || options.allowAnyRegisteredProject) && paseo?.projects?.list) {
+      try {
+        const listed = await paseo.projects.list();
+        const projects = listed?.projects ?? [];
+        if (projectId) {
+          const byId = projects.find(
+            (p) =>
+              p?.projectId === projectId && !isUnsafeNamingCwd(p.projectRootPath, this.paseoHome),
+          );
+          if (byId?.projectRootPath) {
+            return byId.projectRootPath.trim();
+          }
+        }
+        if (projectName) {
+          const byName = projects.find(
+            (p) =>
+              (p?.projectDisplayName === projectName ||
+                path.basename(p?.projectRootPath || "") === projectName) &&
+              !isUnsafeNamingCwd(p?.projectRootPath, this.paseoHome),
+          );
+          if (byName?.projectRootPath) {
+            return byName.projectRootPath.trim();
+          }
+        }
+        if (options.allowAnyRegisteredProject) {
+          const firstSafe = projects.find(
+            (p) => p?.projectRootPath && !isUnsafeNamingCwd(p.projectRootPath, this.paseoHome),
+          );
+          if (firstSafe?.projectRootPath) {
+            return firstSafe.projectRootPath.trim();
+          }
+        }
+      } catch {
+        // Ignore project lookup failure
+      }
+    }
+
+    if (options.allowAnyRegisteredProject && paseo?.workspaces?.list) {
+      try {
+        const listed = await paseo.workspaces.list({ page: { limit: 20 } });
+        for (const ws of listed?.entries ?? []) {
+          if (!ws || ws.archivingAt || ws.background) continue;
+          const root = asNonEmptyString(ws.projectRootPath);
+          if (root && !isUnsafeNamingCwd(root, this.paseoHome)) {
+            return root;
+          }
+        }
+      } catch {
+        // Ignore workspace fallback lookup failure
+      }
+    }
+
+    return pickSafe(options.fallbackCwds);
+  }
+
+  private async cleanupInternalNamingResources(params: {
+    paseo: PaseoApiType;
+    agentId: string;
+    handle: {
+      workspaceId?: string | null;
+      archivedAt?: string | null;
+      refresh?: () => Promise<{
+        agent?: { workspaceId?: string | null; archivedAt?: string | null } | null;
+      } | null>;
+      archive?: () => Promise<unknown>;
+    } | null;
+    sourceWorkspaceId: string | null;
+  }): Promise<void> {
+    let createdWorkspaceId = asNonEmptyString(params.handle?.workspaceId);
+    let archivedAt = params.handle?.archivedAt ?? null;
+    let agentExists = Boolean(params.handle);
+
+    if (!createdWorkspaceId || !params.handle) {
+      const ref = params.handle?.refresh
+        ? params.handle
+        : (params.paseo.agents?.ref?.(params.agentId) as
+            | {
+                refresh?: () => Promise<{
+                  agent?: { workspaceId?: string | null; archivedAt?: string | null } | null;
+                } | null>;
+              }
+            | undefined);
+      const refreshed = await ref?.refresh?.().catch(() => null);
+      if (refreshed?.agent) {
+        agentExists = true;
+        createdWorkspaceId = asNonEmptyString(refreshed.agent.workspaceId) ?? createdWorkspaceId;
+        archivedAt = refreshed.agent.archivedAt ?? archivedAt;
+      }
+    }
+
+    if (agentExists && !archivedAt) {
+      if (typeof params.handle?.archive === "function") {
+        await params.handle.archive().catch(() => {});
+      } else {
+        const ref = params.paseo.agents?.ref?.(params.agentId) as
+          | { archive?: () => Promise<unknown> }
+          | undefined;
+        await ref?.archive?.().catch(() => {});
+      }
+    }
+
+    // Only archive a transient background workspace created for this naming call; NEVER archive sourceWorkspaceId.
+    if (createdWorkspaceId && createdWorkspaceId !== params.sourceWorkspaceId) {
+      if (typeof params.paseo.workspaces?.archive === "function") {
+        await params.paseo.workspaces.archive(createdWorkspaceId).catch(() => {});
+      } else if (typeof params.paseo.workspaces?.ref === "function") {
+        const wsRef = params.paseo.workspaces.ref(createdWorkspaceId) as
+          | { archive?: () => Promise<unknown> }
+          | undefined;
+        await wsRef?.archive?.().catch(() => {});
+      }
+    }
+  }
+
   private async extractSemanticSlotsViaLlm(params: {
     paseo: PaseoApiType | null | undefined;
     rule: EffectiveNamingRule;
     requiredSlots: readonly SemanticNamingSlot[];
-    cwd: string;
+    cwd?: string | null;
+    workspaceId?: string | null;
     promptText?: string | null;
     projectName?: string | null;
     branch?: string | null;
@@ -706,12 +916,33 @@ export class NamingManager {
       rule.language,
     );
 
-    if (!paseo?.agents?.create) {
+    const sourceWorkspaceId = asNonEmptyString(params.workspaceId);
+    const wsHandle =
+      sourceWorkspaceId && paseo?.workspaces?.ref ? paseo.workspaces.ref(sourceWorkspaceId) : null;
+    const wsAgents = (
+      wsHandle as {
+        agents?: { create?: (opts: Record<string, unknown>) => Promise<unknown> };
+      } | null
+    )?.agents;
+    const hasWsAgentCreate = typeof wsAgents?.create === "function";
+    const safeCwd =
+      params.cwd && !isUnsafeNamingCwd(params.cwd, this.paseoHome) ? params.cwd.trim() : null;
+
+    if (!hasWsAgentCreate && !paseo?.agents?.create) {
       return {
         slots: fallback,
         sourceKind: "fallback",
         modelUsed: null,
         degradedReason: "agents.create unavailable",
+      };
+    }
+
+    if (!hasWsAgentCreate && !safeCwd) {
+      return {
+        slots: fallback,
+        sourceKind: "fallback",
+        modelUsed: null,
+        degradedReason: "unsafe_or_missing_cwd",
       };
     }
 
@@ -740,7 +971,7 @@ export class NamingManager {
       ? `${chosenProvider.provider}/${chosenProvider.model}`
       : chosenProvider.provider;
 
-    const prompt = buildNamingExtractionPrompt({
+    const basePrompt = buildNamingExtractionPrompt({
       target: rule.target,
       language: rule.language,
       requiredSlots,
@@ -754,35 +985,119 @@ export class NamingManager {
       teamId: params.teamId,
       role: params.role,
     });
-    const outputSchema = buildNamingOutputSchema(requiredSlots);
+    const normalizedProv = chosenProvider.provider.trim().toLowerCase();
+    const baseProvider = normalizedProv.split("/")[0] ?? normalizedProv;
+    // Providers without `prompt.output_schema` support (e.g. antigravity or cached failures)
+    // omit outputSchema so `parseStructuredSemanticSlots` parses JSON directly from assistant text.
+    const supportsOutputSchema = !this.providersWithoutOutputSchema.has(baseProvider);
+    const outputSchema = supportsOutputSchema ? buildNamingOutputSchema(requiredSlots) : undefined;
 
-    const internalAgentId = crypto.randomUUID();
-    this.registerInternalAgent(internalAgentId);
+    type CreatedNamingHandle = {
+      id?: string;
+      workspaceId?: string | null;
+      archivedAt?: string | null;
+      refresh?: () => Promise<{
+        agent?: { workspaceId?: string | null; archivedAt?: string | null } | null;
+      } | null>;
+      archive?: () => Promise<unknown>;
+      waitForFinish: (timeoutMs?: number) => Promise<{
+        status: string;
+        lastMessage?: string | null;
+        error?: string | null;
+      }>;
+    };
+
+    const runNamingAttempt = async (schemaToUse?: Record<string, unknown>) => {
+      const internalAgentId = crypto.randomUUID();
+      this.registerInternalAgent(internalAgentId);
+      const effectivePrompt = schemaToUse
+        ? basePrompt
+        : `${basePrompt}\n- Output ONLY a single valid JSON object with those keys (no commentary).`;
+      const sharedAgentOpts = {
+        agentId: internalAgentId,
+        config: {
+          provider: providerSpec,
+          ...(chosenProvider.thinkingOptionId
+            ? { thinkingOptionId: chosenProvider.thinkingOptionId }
+            : {}),
+        },
+        prompt: effectivePrompt,
+        background: true,
+        autoArchive: true,
+        ...(schemaToUse ? { outputSchema: schemaToUse } : {}),
+        labels: {
+          [TEAM_COLLAB_INTERNAL_META_KEY]: TEAM_COLLAB_INTERNAL_NAMING_VALUE,
+        },
+        metadata: {
+          [TEAM_COLLAB_INTERNAL_META_KEY]: TEAM_COLLAB_INTERNAL_NAMING_VALUE,
+        },
+      };
+
+      let handle: CreatedNamingHandle | null = null;
+      try {
+        if (hasWsAgentCreate && wsAgents?.create) {
+          try {
+            handle = (await wsAgents.create(sharedAgentOpts)) as CreatedNamingHandle;
+          } catch (wsErr) {
+            const msg = wsErr instanceof Error ? wsErr.message : String(wsErr);
+            if (msg.includes("has no available directory") && safeCwd && paseo?.agents?.create) {
+              handle = (await paseo.agents.create({
+                ...sharedAgentOpts,
+                cwd: safeCwd,
+              })) as CreatedNamingHandle;
+            } else {
+              throw wsErr;
+            }
+          }
+        } else if (paseo?.agents?.create && safeCwd) {
+          handle = (await paseo.agents.create({
+            ...sharedAgentOpts,
+            cwd: safeCwd,
+          })) as CreatedNamingHandle;
+        } else {
+          throw new Error("unsafe_or_missing_cwd");
+        }
+        return await handle.waitForFinish(this.llmTimeoutMs);
+      } finally {
+        if (paseo) {
+          const createdAgentId = asNonEmptyString(handle?.id) ?? internalAgentId;
+          if (createdAgentId !== internalAgentId) {
+            this.registerInternalAgent(createdAgentId);
+          }
+          await this.cleanupInternalNamingResources({
+            paseo,
+            agentId: createdAgentId,
+            handle,
+            sourceWorkspaceId,
+          });
+        }
+      }
+    };
 
     try {
       return await this.withLlmConcurrencyLimit(async () => {
-        const handle = await paseo.agents.create({
-          agentId: internalAgentId,
-          config: {
-            provider: providerSpec,
-            ...(chosenProvider.thinkingOptionId
-              ? { thinkingOptionId: chosenProvider.thinkingOptionId }
-              : {}),
-          },
-          cwd: params.cwd || process.cwd(),
-          prompt,
-          background: true,
-          autoArchive: true,
-          outputSchema,
-          labels: {
-            [TEAM_COLLAB_INTERNAL_META_KEY]: TEAM_COLLAB_INTERNAL_NAMING_VALUE,
-          },
-          metadata: {
-            [TEAM_COLLAB_INTERNAL_META_KEY]: TEAM_COLLAB_INTERNAL_NAMING_VALUE,
-          },
-        });
-
-        const result = await handle.waitForFinish(this.llmTimeoutMs);
+        let result: Awaited<ReturnType<typeof runNamingAttempt>>;
+        let retriedWithoutSchema = false;
+        try {
+          result = await runNamingAttempt(outputSchema);
+        } catch (attemptError) {
+          if (outputSchema && isUnsupportedOutputSchemaError(attemptError)) {
+            this.providersWithoutOutputSchema.add(baseProvider);
+            retriedWithoutSchema = true;
+            result = await runNamingAttempt(undefined);
+          } else {
+            throw attemptError;
+          }
+        }
+        if (
+          !retriedWithoutSchema &&
+          outputSchema &&
+          result.status !== "idle" &&
+          isUnsupportedOutputSchemaError(result.error)
+        ) {
+          this.providersWithoutOutputSchema.add(baseProvider);
+          result = await runNamingAttempt(undefined);
+        }
         if (result.status !== "idle") {
           return {
             slots: fallback,
@@ -869,11 +1184,17 @@ export class NamingManager {
       };
     }
 
+    const safePreviewCwd = await this.resolveSafeNamingCwd(paseo, {
+      preferredRoots: [input.rootPath],
+      projectId: input.projectId,
+      projectName: input.projectName,
+      allowAnyRegisteredProject: true,
+    });
     const llmRes = await this.extractSemanticSlotsViaLlm({
       paseo,
       rule,
       requiredSlots: extraction.semanticSlots,
-      cwd: input.rootPath?.trim() || process.cwd(),
+      cwd: safePreviewCwd,
       promptText: input.prompt,
       projectName: input.projectName,
       branch: input.branch,
@@ -1841,11 +2162,24 @@ export class NamingManager {
       let degradedReason: string | null = null;
 
       if (extraction.requiresLlm) {
+        const cachedWsProject = this.workspaceProjectCache.get(workspaceId);
+        const safeWsCwd = await this.resolveSafeNamingCwd(paseo, {
+          preferredRoots: [
+            initialSnap.projectRootPath,
+            cachedWsProject?.hasAuthoritativeProjectInfo ? cachedWsProject.rootPath : null,
+          ],
+          fallbackCwds: [
+            initialSnap.workspaceKind !== "worktree" ? initialSnap.workspaceDirectory : null,
+          ],
+          projectId: initialSnap.projectId,
+          projectName,
+        });
         const llmRes = await this.extractSemanticSlotsViaLlm({
           paseo,
           rule,
           requiredSlots: extraction.semanticSlots,
-          cwd: initialSnap.workspaceDirectory ?? initialSnap.projectRootPath ?? process.cwd(),
+          workspaceId,
+          cwd: safeWsCwd,
           promptText: promptText ?? prTitle ?? issueText ?? initialSnap.title ?? initialSnap.name,
           projectName,
           branch,
@@ -2267,11 +2601,33 @@ export class NamingManager {
       let degradedReason: string | null = null;
 
       if (extraction.requiresLlm) {
+        const cachedWsProject = snap.workspaceId
+          ? this.workspaceProjectCache.get(snap.workspaceId)
+          : undefined;
+        const checkout = refreshed?.project?.checkout;
+        const isWorktreeWorkspace =
+          (wsSnap?.workspaceKind as string | undefined) === "worktree" ||
+          Boolean(checkout?.isPaseoOwnedWorktree);
+        const safeAgentCwd = await this.resolveSafeNamingCwd(paseo, {
+          preferredRoots: [
+            asNonEmptyString(wsSnap?.projectRootPath),
+            asNonEmptyString(checkout?.mainRepoRoot),
+            cachedWsProject?.hasAuthoritativeProjectInfo ? cachedWsProject.rootPath : null,
+          ],
+          fallbackCwds: [
+            checkout && !checkout.isPaseoOwnedWorktree ? asNonEmptyString(checkout.cwd) : null,
+            !isWorktreeWorkspace ? asNonEmptyString(wsSnap?.workspaceDirectory) : null,
+            !isWorktreeWorkspace ? asNonEmptyString(snap.cwd) : null,
+          ],
+          projectId: wsProjectId,
+          projectName,
+        });
         const llmRes = await this.extractSemanticSlotsViaLlm({
           paseo,
           rule,
           requiredSlots: extraction.semanticSlots,
-          cwd: snap.cwd || process.cwd(),
+          workspaceId: snap.workspaceId ?? null,
+          cwd: safeAgentCwd,
           promptText: promptText ?? snap.title ?? issueText,
           projectName,
           branch,
