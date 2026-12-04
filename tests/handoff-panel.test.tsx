@@ -18,6 +18,7 @@ import type {
   TeamCollabHandoffResolveAnnotationInput,
   TeamMemberProfile,
 } from "../shared/contracts.js";
+import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
 import type {
   ExecuteCrossHostHandoffInput,
   ExecuteCrossHostHandoffResult,
@@ -76,6 +77,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 import {
   buildAgentReworkPrompt,
   HandoffPanel,
+  buildHandoffNoteDraft,
   parseHandoffSlashArgs,
 } from "../client/handoff-panel.js";
 
@@ -1770,5 +1772,635 @@ describe("handoff-panel helpers and HandoffPanel interactions", () => {
     await act(async () => {
       renderer.unmount();
     });
+  });
+
+  it("renders member/team picker before target host and preserves selected member across host preflight", async () => {
+    const eligibleProbe: TeamCollabHandoffCrossHostProbeOutput = {
+      ok: true,
+      supported: true,
+      protocolVersion: 1,
+      hostId: "srv_local",
+      hostLabel: "Local Mac",
+      maxArchiveBytes: 100 * 1024 * 1024,
+      maxLocalRepoArchiveBytes: 250 * 1024 * 1024,
+      chunkSizeBytes: 2 * 1024 * 1024,
+      supportsBinaryPayloads: true,
+      connectedHostIds: ["srv_nuc"],
+      workspaceId: "ws_auth",
+      eligible: true,
+      isMainCheckout: false,
+      errorCode: null,
+      message: null,
+      fingerprint: {
+        normalizedRemoteUrls: ["https://github.com/acme/paseo.git"],
+        rootCommitSha: "0000root",
+        headSha: "def5678",
+        currentBranch: "feat/member-first",
+        relativeSubdir: "",
+        isWorktree: true,
+      },
+      sourceDigest: null,
+      lineageId: "lin_mf_1",
+      migratedTo: null,
+    };
+
+    const onPreflightCrossHost = vi.fn(
+      async (): Promise<TeamCollabHandoffCrossHostPreflightOutput> => ({
+        ok: true,
+        errorCode: null,
+        message: null,
+        matchedProjects: [
+          {
+            projectId: "proj_nuc_1",
+            projectName: "paseo",
+            rootPath: "/home/nuc/code/paseo",
+            matchKind: "exact",
+            matchedRemoteUrls: ["https://github.com/acme/paseo.git"],
+            rootCommitMatched: true,
+          },
+        ],
+        recommendedProjectId: "proj_nuc_1",
+        suggestedNewProjectPath: "/home/nuc/code/paseo-new",
+        newProjectPathConflict: false,
+        branchPlan: {
+          resolution: "create",
+          requestedBranch: "feat/member-first",
+          resolvedBranch: "feat/member-first",
+          reusedWorkspaceId: null,
+          reusedWorkspacePath: null,
+          reason: null,
+        },
+        targetKnownBranchShas: [],
+        targetHeadSha: null,
+        targetMembers: [
+          {
+            id: "carol",
+            name: "Carol",
+            email: "carol@example.com",
+            teams: ["qa"],
+            enabled: true,
+          },
+        ],
+        targetTeams: ["qa"],
+        suggestedTargetMemberId: "carol",
+      }),
+    );
+
+    const executedInputs: ExecuteCrossHostHandoffInput[] = [];
+    const onExecuteCrossHostHandoff = vi.fn(
+      async (params: ExecuteCrossHostHandoffInput): Promise<ExecuteCrossHostHandoffResult> => {
+        executedInputs.push(params);
+        return {
+          ok: true,
+          channel: "daemon_direct",
+          transferId: "xfer_mf_1",
+          lineageId: "lin_mf_1",
+          targetHostId: "srv_nuc",
+          targetHostLabel: "Linux NUC",
+          targetWorkspaceId: "ws_nuc_mf",
+          targetBranch: "feat/member-first",
+          targetCommitSha: "def5678",
+          branchResolution: "create",
+          sourceCommitted: true,
+          sourceArchived: false,
+          launchedAgentId: null,
+          reconciledAfterDisconnect: false,
+          migratedTo: {
+            targetHostId: "srv_nuc",
+            targetHostLabel: "Linux NUC",
+            targetWorkspaceId: "ws_nuc_mf",
+            targetBranch: "feat/member-first",
+            targetCommitSha: "def5678",
+            lineageId: "lin_mf_1",
+            migratedAt: "2026-12-04T07:00:00.000Z",
+            transferId: "xfer_mf_1",
+          },
+        };
+      },
+    );
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(HandoffPanel, {
+          workspaceId: "ws_auth",
+          hostId: "srv_local",
+          theme: MOCK_THEME,
+          layout: DESKTOP_LAYOUT,
+          initialDetail: makeInitialDetail(),
+          initialProbe: eligibleProbe,
+          compatibleHostsOverride: [
+            { hostId: "srv_local", hostLabel: "Local Mac" },
+            { hostId: "srv_nuc", hostLabel: "Linux NUC" },
+          ],
+          rosterMembersOverride: ROSTER_MEMBERS,
+          actingMemberIdOverride: "bob",
+          onPreflightCrossHost,
+          onExecuteCrossHostHandoff,
+        }),
+      );
+    });
+
+    const initialText = collectText(renderer.root);
+    const teamIdx = initialText.indexOf("Target team");
+    const initialHostIdx = initialText.indexOf("Target host");
+    expect(teamIdx).toBeGreaterThan(-1);
+    expect(initialHostIdx).toBeGreaterThan(teamIdx);
+
+    // Step 1: Switch to Member tab and select Alice first (before picking target host)
+    await act(async () => {
+      findPressableByText(renderer.root, "Member").props.onPress();
+    });
+    const memberTabText = collectText(renderer.root);
+    const memberIdx = memberTabText.indexOf("Target member");
+    const hostIdx = memberTabText.indexOf("Target host");
+    expect(memberIdx).toBeGreaterThan(-1);
+    expect(hostIdx).toBeGreaterThan(memberIdx);
+
+    await act(async () => {
+      findPressableByText(renderer.root, "Alice").props.onPress();
+    });
+
+    // Step 2: Switch to Linux NUC; preflight returns suggestedTargetMemberId: "carol"
+    await act(async () => {
+      await findPressableByText(renderer.root, "Linux NUC").props.onPress();
+    });
+
+    const afterText = collectText(renderer.root);
+    // Alice must NOT be overwritten by carol, and missing-on-host warning is shown
+    expect(afterText).toContain(
+      "@alice is not configured on Linux NUC; switch target host or configure members on target",
+    );
+
+    // Transfer still uses the user-selected Alice rather than suggested carol
+    await act(async () => {
+      await findPressableByText(renderer.root, "Transfer to host").props.onPress();
+    });
+    expect(executedInputs).toHaveLength(1);
+    expect(executedInputs[0]).toMatchObject({
+      targetHostId: "srv_nuc",
+      targetMemberId: "alice",
+    });
+
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
+
+  it("aggregates remote snapshot members, auto-selects unique matching remote host, clears stale preflight on host switch, and preserves team choice", async () => {
+    resetTeamCollabHostRegistry();
+    const eligibleProbe: TeamCollabHandoffCrossHostProbeOutput = {
+      ok: true,
+      supported: true,
+      protocolVersion: 1,
+      hostId: "srv_local",
+      hostLabel: "Local Mac",
+      maxArchiveBytes: 100 * 1024 * 1024,
+      maxLocalRepoArchiveBytes: 250 * 1024 * 1024,
+      chunkSizeBytes: 2 * 1024 * 1024,
+      supportsBinaryPayloads: true,
+      connectedHostIds: ["srv_nuc1", "srv_nuc2"],
+      workspaceId: "ws_auth",
+      eligible: true,
+      isMainCheckout: false,
+      errorCode: null,
+      message: null,
+      fingerprint: {
+        normalizedRemoteUrls: ["https://github.com/acme/paseo.git"],
+        rootCommitSha: "0000root",
+        headSha: "def5678",
+        currentBranch: "feat/agg",
+        relativeSubdir: "",
+        isWorktree: true,
+      },
+      sourceDigest: null,
+      lineageId: "lin_agg_1",
+      migratedTo: null,
+    };
+
+    const makeSnapshot = (members: TeamMemberProfile[]) => ({
+      generatedAt: "2026-12-04T07:00:00.000Z",
+      hostId: "srv",
+      hostLabel: "Remote",
+      members,
+      workspaces: [],
+      handoffs: [],
+      budgetStatuses: [],
+      savedViews: [],
+      policies: {
+        enforceWorktreeOnCreate: true,
+        blockUnclaimedGitCommitPush: true,
+        allowSharedLocalCheckoutCommit: true,
+        retentionDays: 90,
+        dailyMemberBudgetUsd: 0,
+        dailyWorkspaceBudgetUsd: 0,
+      },
+      memberToday: [],
+      workspaceUsage: [],
+      workspaceGuards: [],
+    });
+
+    registerTeamCollabHost({
+      hostId: "srv_nuc1",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      latestSnapshot: makeSnapshot([
+        { id: "jett", name: "Jett", email: "jett@example.com", teams: ["backend"], enabled: true },
+        { id: "shared", name: "Shared", email: "shared@example.com", teams: ["qa"], enabled: true },
+      ]),
+    });
+    registerTeamCollabHost({
+      hostId: "srv_nuc2",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      latestSnapshot: makeSnapshot([
+        { id: "shared", name: "Shared", email: "shared@example.com", teams: ["qa"], enabled: true },
+      ]),
+    });
+
+    const onPreflightCrossHost = vi.fn(
+      async (targetHostId: string): Promise<TeamCollabHandoffCrossHostPreflightOutput> => {
+        if (targetHostId === "srv_nuc1") {
+          return {
+            ok: true,
+            errorCode: null,
+            message: null,
+            matchedProjects: [],
+            recommendedProjectId: null,
+            suggestedNewProjectPath: "/home/nuc1/code/paseo",
+            newProjectPathConflict: false,
+            branchPlan: {
+              resolution: "create",
+              requestedBranch: "feat/agg",
+              resolvedBranch: "feat/agg",
+              reusedWorkspaceId: null,
+              reusedWorkspacePath: null,
+              reason: null,
+            },
+            targetKnownBranchShas: [],
+            targetHeadSha: null,
+            targetMembers: [
+              {
+                id: "jett",
+                name: "Jett",
+                email: "jett@example.com",
+                teams: ["backend"],
+                enabled: true,
+              },
+            ],
+            targetTeams: ["backend"],
+            suggestedTargetMemberId: "jett",
+          };
+        }
+        return {
+          ok: true,
+          errorCode: null,
+          message: null,
+          matchedProjects: [],
+          recommendedProjectId: null,
+          suggestedNewProjectPath: "/home/nuc2/code/paseo",
+          newProjectPathConflict: false,
+          branchPlan: {
+            resolution: "create",
+            requestedBranch: "feat/agg",
+            resolvedBranch: "feat/agg",
+            reusedWorkspaceId: null,
+            reusedWorkspacePath: null,
+            reason: null,
+          },
+          targetKnownBranchShas: [],
+          targetHeadSha: null,
+          targetMembers: [],
+          targetTeams: [],
+          suggestedTargetMemberId: null,
+        };
+      },
+    );
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(HandoffPanel, {
+            workspaceId: "ws_auth",
+            hostId: "srv_local",
+            theme: MOCK_THEME,
+            layout: DESKTOP_LAYOUT,
+            initialDetail: makeInitialDetail(),
+            initialProbe: eligibleProbe,
+            compatibleHostsOverride: [
+              { hostId: "srv_local", hostLabel: "Local Mac" },
+              { hostId: "srv_nuc1", hostLabel: "NUC 1" },
+              { hostId: "srv_nuc2", hostLabel: "NUC 2" },
+            ],
+            rosterMembersOverride: [],
+            actingMemberIdOverride: "jerry",
+            onPreflightCrossHost,
+          }),
+        );
+      });
+
+      // Switch to Member tab: Jett and Shared appear from registeredHosts snapshots even with empty local roster
+      await act(async () => {
+        findPressableByText(renderer.root, "Member").props.onPress();
+      });
+      const memberText = collectText(renderer.root);
+      expect(memberText).toContain("Jett");
+      expect(memberText).toContain("Shared");
+
+      // Clicking "Shared" (present on both srv_nuc1 and srv_nuc2) must NOT auto-switch host
+      await act(async () => {
+        findPressableByText(renderer.root, "Shared").props.onPress();
+      });
+      expect(onPreflightCrossHost).toHaveBeenCalledTimes(0);
+
+      // Clicking "Jett" (unique to srv_nuc1, absent on local) auto-selects srv_nuc1 and runs preflight
+      await act(async () => {
+        await findPressableByText(renderer.root, "Jett").props.onPress();
+      });
+      expect(onPreflightCrossHost).toHaveBeenCalledTimes(1);
+      expect(onPreflightCrossHost).toHaveBeenLastCalledWith("srv_nuc1", expect.anything());
+
+      // Switching to NUC 2 (0 enabled members) clears stale srv_nuc1 preflight and surfaces both empty & missing warnings
+      await act(async () => {
+        await findPressableByText(renderer.root, "NUC 2").props.onPress();
+      });
+      expect(onPreflightCrossHost).toHaveBeenLastCalledWith("srv_nuc2", expect.anything());
+      const nuc2Text = collectText(renderer.root);
+      expect(nuc2Text).toContain(
+        "No enabled members on target host; select a team pool or configure members on target",
+      );
+      expect(nuc2Text).toContain(
+        "@jett is not configured on NUC 2; switch target host or configure members on target",
+      );
+
+      // Switching to Team tab, selecting @team:qa, then switching back to NUC 1 keeps Team mode (not overwritten by suggestedTargetMemberId: "jett")
+      await act(async () => {
+        findPressableByText(renderer.root, "Team").props.onPress();
+      });
+      await act(async () => {
+        findPressableByText(renderer.root, "@team:qa").props.onPress();
+      });
+      await act(async () => {
+        await findPressableByText(renderer.root, "NUC 1").props.onPress();
+      });
+      expect(collectText(renderer.root)).toContain("Target team");
+
+      await act(async () => {
+        renderer.unmount();
+      });
+    } finally {
+      resetTeamCollabHostRegistry();
+    }
+  });
+
+  it("auto-prefills handoff note from summary/changedFiles and supports manual regenerate via Fill from context", async () => {
+    const draft = buildHandoffNoteDraft({
+      resultSummary: "Root cause identified in search filter.",
+      openActionRequiredNotes: ["Verify migration script"],
+      changedFiles: ["src/search.ts", "src/filter.ts"],
+      branch: "feat/fix-search",
+    });
+    expect(draft).toContain("Root cause identified in search filter.");
+    expect(draft).toContain("Action required:\n- Verify migration script");
+    expect(draft).toContain("Changed files (feat/fix-search):\n- src/search.ts\n- src/filter.ts");
+
+    const baseDetail = makeInitialDetail();
+    const richDetail: TeamCollabHandoffDetailOutput = {
+      ...baseDetail,
+      brief: {
+        ...baseDetail.brief!,
+        resultSummary: "API contract updated and verified.",
+      },
+      changedFiles: ["server/api.ts"],
+    };
+
+    const createdInputs: TeamCollabHandoffCreateInput[] = [];
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(HandoffPanel, {
+          workspaceId: "ws_auth",
+          hostId: "srv_local",
+          theme: MOCK_THEME,
+          layout: DESKTOP_LAYOUT,
+          initialDetail: richDetail,
+          rosterMembersOverride: ROSTER_MEMBERS,
+          actingMemberIdOverride: "bob",
+          onCreateHandoff: async (input) => {
+            createdInputs.push(input);
+            return {
+              workspaceId: "ws_auth",
+              ok: true,
+              owner: null,
+              pendingTeam: {
+                teamId: "qa",
+                handoffId: "hof_draft_1",
+                status: "handed_off",
+                fromOwnerId: "bob",
+                fromOwnerName: "Bob",
+                fromTeamId: "qa",
+                assignedAt: "2026-12-04T07:45:00.000Z",
+              },
+              isWorktree: true,
+              gitConfigured: true,
+              mirrorPath: ".paseo/HANDOFF.md",
+              mirrorSynced: true,
+              conflict: null,
+              blockedByRunningAgents: [],
+              brief: richDetail.brief,
+              event: null,
+            };
+          },
+        }),
+      );
+    });
+
+    // Wait for auto-prefill effect
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const noteInput = renderer.root.findAll(
+      (node) => String(node.type) === "MockTextInput" && node.props?.maxLength === 2000,
+    )[0];
+    expect(String(noteInput.props.value)).toContain("API contract updated and verified.");
+    expect(String(noteInput.props.value)).toContain("- server/api.ts");
+
+    // User edits note manually -> must not be overwritten, and clicking "Fill from context" restores draft
+    await act(async () => {
+      noteInput.props.onChangeText("Custom note");
+    });
+    expect(
+      renderer.root.findAll(
+        (node) => String(node.type) === "MockTextInput" && node.props?.maxLength === 2000,
+      )[0].props.value,
+    ).toBe("Custom note");
+
+    await act(async () => {
+      findPressableByText(renderer.root, "Fill from context").props.onPress();
+    });
+    expect(
+      String(
+        renderer.root.findAll(
+          (node) => String(node.type) === "MockTextInput" && node.props?.maxLength === 2000,
+        )[0].props.value,
+      ),
+    ).toContain("API contract updated and verified.");
+
+    await act(async () => {
+      findPressableByText(renderer.root, "@team:qa").props.onPress();
+    });
+    await act(async () => {
+      await findPressableByText(renderer.root, "Hand off").props.onPress();
+    });
+    expect(createdInputs).toHaveLength(1);
+    expect(createdInputs[0]?.note).toContain("API contract updated and verified.");
+
+    // After submit, note stays cleared and is not immediately refilled with the same draft
+    expect(
+      renderer.root.findAll(
+        (node) => String(node.type) === "MockTextInput" && node.props?.maxLength === 2000,
+      )[0].props.value,
+    ).toBe("");
+
+    // Emoji-heavy summary clamps strictly within UTF-16 length 2000 without unpaired surrogates
+    const emojiDraft = buildHandoffNoteDraft({
+      resultSummary: "🚀".repeat(1200),
+    });
+    expect(emojiDraft.length).toBeLessThanOrEqual(2000);
+    expect(emojiDraft.endsWith("…")).toBe(true);
+    const beforeEllipsis = emojiDraft.charCodeAt(emojiDraft.length - 2);
+    expect(beforeEllipsis < 0xd800 || beforeEllipsis > 0xdbff).toBe(true);
+
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
+
+  it("warns and blocks local submit when a remote-only multi-host member is selected while staying on local host", async () => {
+    resetTeamCollabHostRegistry();
+    const eligibleProbe: TeamCollabHandoffCrossHostProbeOutput = {
+      ok: true,
+      supported: true,
+      protocolVersion: 1,
+      hostId: "srv_local",
+      hostLabel: "Local Mac",
+      maxArchiveBytes: 100 * 1024 * 1024,
+      maxLocalRepoArchiveBytes: 250 * 1024 * 1024,
+      chunkSizeBytes: 2 * 1024 * 1024,
+      supportsBinaryPayloads: true,
+      connectedHostIds: ["srv_nuc1", "srv_nuc2"],
+      workspaceId: "ws_auth",
+      eligible: true,
+      isMainCheckout: false,
+      errorCode: null,
+      message: null,
+      fingerprint: {
+        normalizedRemoteUrls: ["https://github.com/acme/paseo.git"],
+        rootCommitSha: "0000root",
+        headSha: "def5678",
+        currentBranch: "feat/local-block",
+        relativeSubdir: "",
+        isWorktree: true,
+      },
+      sourceDigest: null,
+      lineageId: "lin_lb_1",
+      migratedTo: null,
+    };
+
+    const makeSnap = (members: TeamMemberProfile[]) => ({
+      generatedAt: "2026-12-04T07:00:00.000Z",
+      hostId: "srv",
+      hostLabel: "Remote",
+      members,
+      workspaces: [],
+      handoffs: [],
+      budgetStatuses: [],
+      savedViews: [],
+      policies: {
+        enforceWorktreeOnCreate: true,
+        blockUnclaimedGitCommitPush: true,
+        allowSharedLocalCheckoutCommit: true,
+        retentionDays: 90,
+        dailyMemberBudgetUsd: 0,
+        dailyWorkspaceBudgetUsd: 0,
+      },
+      memberToday: [],
+      workspaceUsage: [],
+      workspaceGuards: [],
+    });
+
+    registerTeamCollabHost({
+      hostId: "srv_nuc1",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      latestSnapshot: makeSnap([
+        { id: "shared", name: "Shared", email: "shared@example.com", teams: ["qa"], enabled: true },
+      ]),
+    });
+    registerTeamCollabHost({
+      hostId: "srv_nuc2",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      latestSnapshot: makeSnap([
+        { id: "shared", name: "Shared", email: "shared@example.com", teams: ["qa"], enabled: true },
+      ]),
+    });
+
+    const onCreateHandoff = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(HandoffPanel, {
+            workspaceId: "ws_auth",
+            hostId: "srv_local",
+            theme: MOCK_THEME,
+            layout: DESKTOP_LAYOUT,
+            initialDetail: makeInitialDetail(),
+            initialProbe: eligibleProbe,
+            compatibleHostsOverride: [
+              { hostId: "srv_local", hostLabel: "Local Mac" },
+              { hostId: "srv_nuc1", hostLabel: "NUC 1" },
+              { hostId: "srv_nuc2", hostLabel: "NUC 2" },
+            ],
+            rosterMembersOverride: [],
+            actingMemberIdOverride: "jerry",
+            onCreateHandoff,
+          }),
+        );
+      });
+
+      await act(async () => {
+        findPressableByText(renderer.root, "Member").props.onPress();
+      });
+      await act(async () => {
+        findPressableByText(renderer.root, "Shared").props.onPress();
+      });
+
+      expect(collectText(renderer.root)).toContain(
+        "@shared is not configured on Local Mac; switch target host or configure members on target",
+      );
+
+      await act(async () => {
+        await findPressableByText(renderer.root, "Hand off").props.onPress();
+      });
+      expect(onCreateHandoff).not.toHaveBeenCalled();
+
+      await act(async () => {
+        renderer.unmount();
+      });
+    } finally {
+      resetTeamCollabHostRegistry();
+    }
   });
 });
