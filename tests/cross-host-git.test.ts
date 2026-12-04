@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   applyGitPackageToWorktree,
   cloneAndPrepareTargetRepo,
+  collectBranchChangedFiles,
   collectTargetRepoRefs,
   exportGitPackageToDir,
   importBundleRefsToRepo,
@@ -871,5 +872,45 @@ describe("cross-host-git: working tree digest, branch planning, packaging & land
     if (!impRes.ok) {
       expect(impRes.message).toMatch(/invalid target branch name/i);
     }
+  });
+
+  it("collectBranchChangedFiles collects committed feature-branch files while excluding .paseo/HANDOFF.md", async () => {
+    const repoDir = path.join(tempRoot, "branch-files-repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    git(repoDir, ["init", "-b", "main"]);
+    fs.writeFileSync(path.join(repoDir, "README.md"), "root\n", "utf8");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "init"]);
+
+    // On main itself -> returns []
+    expect(await collectBranchChangedFiles(repoDir)).toEqual([]);
+
+    // On feature branch with committed changes + .paseo/HANDOFF.md -> returns committed files only
+    git(repoDir, ["checkout", "-b", "feat/handoff-context"]);
+    fs.mkdirSync(path.join(repoDir, "src"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, ".paseo"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, "src/index.ts"), "export const x = 1;\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, ".paseo/HANDOFF.md"), "# handoff\n", "utf8");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "feat change"]);
+
+    const changed = await collectBranchChangedFiles(repoDir);
+    expect(changed).toEqual(["src/index.ts"]);
+
+    // Feature branch whose only diff vs main is .paseo/HANDOFF.md -> returns [] (does not leak main's README.md)
+    git(repoDir, ["checkout", "-b", "feat/empty-diff", "main"]);
+    fs.mkdirSync(path.join(repoDir, ".paseo"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, ".paseo/HANDOFF.md"), "# only mirror\n", "utf8");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "only handoff mirror"]);
+    expect(await collectBranchChangedFiles(repoDir)).toEqual([]);
+
+    // Feature branch with non-ASCII path -> unescaped UTF-8 filename
+    git(repoDir, ["checkout", "-b", "feat/unicode-path", "main"]);
+    fs.mkdirSync(path.join(repoDir, "docs"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, "docs/说明.md"), "# doc\n", "utf8");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "add unicode doc"]);
+    expect(await collectBranchChangedFiles(repoDir)).toEqual(["docs/说明.md"]);
   });
 });

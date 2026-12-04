@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { AttributionGuard } from "./server/attribution-guard.js";
 import { CacheWarmthInspector } from "./server/cache-warmth.js";
+import { collectBranchChangedFiles } from "./server/cross-host-git.js";
 import { CrossHostHandoffCoordinator } from "./server/cross-host-handoff.js";
 import { GitConfigurator } from "./server/git-configurator.js";
 import {
@@ -1154,11 +1155,15 @@ export default function contribute(
         };
       }
 
-      const gitTree = await inspectWorkspaceGitWorkingTree(guardResult.workspaceCwd);
+      const [gitTree, branchChangedFiles] = await Promise.all([
+        inspectWorkspaceGitWorkingTree(guardResult.workspaceCwd),
+        collectBranchChangedFiles(guardResult.workspaceCwd),
+      ]);
       const latestTurn =
         usageLedger.getLatestTurnByWorkspaceIds([input.workspaceId]).get(input.workspaceId) ?? null;
       const changedFileSet = new Set<string>();
       for (const f of gitTree.dirtyFiles) changedFileSet.add(f);
+      for (const f of branchChangedFiles) changedFileSet.add(f);
       for (const f of latestTurn?.changedFiles?.files ?? []) changedFileSet.add(f);
 
       const targetMember =
@@ -1296,11 +1301,15 @@ export default function contribute(
       if (!toTeamId && member?.teams?.length) {
         toTeamId = normalizeTeamSlug(member.teams[0]);
       }
-      const gitTree = await inspectWorkspaceGitWorkingTree(claimResult.workspaceCwd);
+      const [gitTree, branchChangedFiles] = await Promise.all([
+        inspectWorkspaceGitWorkingTree(claimResult.workspaceCwd),
+        collectBranchChangedFiles(claimResult.workspaceCwd),
+      ]);
       const latestTurn =
         usageLedger.getLatestTurnByWorkspaceIds([input.workspaceId]).get(input.workspaceId) ?? null;
       const changedFileSet = new Set<string>();
       for (const f of gitTree.dirtyFiles) changedFileSet.add(f);
+      for (const f of branchChangedFiles) changedFileSet.add(f);
       for (const f of latestTurn?.changedFiles?.files ?? []) changedFileSet.add(f);
 
       const event = usageLedger.appendHandoffEvent({
@@ -1388,14 +1397,16 @@ export default function contribute(
       resolveHostLabel: (id) => hostLabelsById.get(id) ?? null,
     });
 
-    const [briefs, gitTree] = await Promise.all([
+    const [briefs, gitTree, branchChangedFiles] = await Promise.all([
       wsSnap ? triageMonitor.buildWorkspaceHandoffBriefs([wsSnap]) : Promise.resolve([]),
       inspectWorkspaceGitWorkingTree(workspaceDir),
+      collectBranchChangedFiles(workspaceDir),
     ]);
     const brief = briefs[0] ?? null;
 
     const changedFileSet = new Set<string>();
     for (const f of gitTree.dirtyFiles) changedFileSet.add(f);
+    for (const f of branchChangedFiles) changedFileSet.add(f);
     for (const f of events[0]?.changedFiles ?? []) changedFileSet.add(f);
     for (const f of brief?.changedFiles?.files ?? []) changedFileSet.add(f);
 

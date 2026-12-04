@@ -86,6 +86,7 @@ import {
   applyGitPackageToWorktree,
   captureWorktreeRollbackBaseline,
   cloneAndPrepareTargetRepo,
+  collectBranchChangedFiles,
   collectTargetRepoRefs,
   exportGitPackageToDir,
   importBundleRefsToRepo,
@@ -973,8 +974,15 @@ export class CrossHostHandoffCoordinator {
       }
     }
 
+    const branchChangedFiles = workspaceDir
+      ? await collectBranchChangedFiles(workspaceDir).catch(() => [] as string[])
+      : [];
+
     const changedFileSet = new Set<string>();
     for (const f of dirtyFiles) {
+      if (f.trim()) changedFileSet.add(f.trim());
+    }
+    for (const f of branchChangedFiles) {
       if (f.trim()) changedFileSet.add(f.trim());
     }
     for (const f of latestTurn?.changedFiles?.files ?? []) {

@@ -941,6 +941,118 @@ export async function inspectWorkingTreeDigest(
   };
 }
 
+const DEFAULT_BASE_BRANCH_CANDIDATES = [
+  "origin/HEAD",
+  "origin/main",
+  "main",
+  "origin/master",
+  "master",
+] as const;
+
+/** Collects committed files changed on the current feature branch (falling back to HEAD) while excluding `.paseo/HANDOFF.md`. */
+export async function collectBranchChangedFiles(
+  workspaceDir: string | null | undefined,
+  options?: { maxFiles?: number },
+): Promise<string[]> {
+  if (!workspaceDir || !workspaceDir.trim()) {
+    return [];
+  }
+  const maxFiles = Math.max(1, Math.min(options?.maxFiles ?? 30, 100));
+  try {
+    const branchRes = await runGit(workspaceDir, ["rev-parse", "--abbrev-ref", "HEAD"], {
+      timeoutMs: 1_500,
+    }).catch(() => null);
+    const currentBranch = branchRes?.stdout.trim() ?? "";
+    if (
+      !currentBranch ||
+      currentBranch === "HEAD" ||
+      currentBranch === "main" ||
+      currentBranch === "master"
+    ) {
+      return [];
+    }
+
+    let baseRef: string | null = null;
+    for (const candidate of DEFAULT_BASE_BRANCH_CANDIDATES) {
+      if (candidate === currentBranch) continue;
+      const verified = await runGit(workspaceDir, ["rev-parse", "--verify", "--quiet", candidate], {
+        timeoutMs: 1_500,
+      }).catch(() => null);
+      if (verified?.stdout.trim()) {
+        baseRef = candidate;
+        break;
+      }
+    }
+
+    let diffOut = "";
+    let comparedAgainstBase = false;
+    if (baseRef) {
+      const mergeBaseRes = await runGit(workspaceDir, ["merge-base", baseRef, "HEAD"], {
+        timeoutMs: 1_500,
+      }).catch(() => null);
+      const mergeBase = mergeBaseRes?.stdout.trim();
+      if (mergeBase && /^[0-9a-f]{40,64}$/i.test(mergeBase)) {
+        const diffRes = await runGit(
+          workspaceDir,
+          [
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-only",
+            "-z",
+            `${mergeBase}..HEAD`,
+            "--",
+            ".",
+            ":(exclude).paseo/HANDOFF.md",
+          ],
+          { timeoutMs: 1_500 },
+        ).catch(() => null);
+        if (diffRes !== null) {
+          comparedAgainstBase = true;
+          diffOut = diffRes.stdout;
+        }
+      }
+    }
+
+    if (!comparedAgainstBase) {
+      const headDiff = await runGit(
+        workspaceDir,
+        [
+          "-c",
+          "core.quotepath=false",
+          "diff-tree",
+          "--root",
+          "-m",
+          "--first-parent",
+          "--no-commit-id",
+          "--name-only",
+          "-z",
+          "-r",
+          "HEAD",
+          "--",
+          ".",
+          ":(exclude).paseo/HANDOFF.md",
+        ],
+        { timeoutMs: 1_500 },
+      ).catch(() => null);
+      diffOut = headDiff?.stdout ?? "";
+    }
+
+    const files: string[] = [];
+    const seen = new Set<string>();
+    for (const rawEntry of diffOut.split("\0")) {
+      const file = rawEntry.trim();
+      if (!file || seen.has(file)) continue;
+      seen.add(file);
+      files.push(file);
+      if (files.length >= maxFiles) break;
+    }
+    return files;
+  } catch {
+    return [];
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Preflight Branch & Reuse Planning
 // ---------------------------------------------------------------------------
