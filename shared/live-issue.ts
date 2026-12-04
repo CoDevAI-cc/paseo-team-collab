@@ -19,6 +19,21 @@ const LONG_WAIT_POLLING_PATTERNS: readonly RegExp[] = [
   /\bwhile\s+true\b/i,
 ];
 
+const ASYNC_SUBAGENT_TOOL_NAMES = new Set([
+  "invoke_subagent",
+  "run_workflow",
+  "create_agent",
+  "mcp__paseo__create_agent",
+  "mcp_paseo_create_agent",
+]);
+
+function isAsyncSubagentTool(call: ParsedToolCall | null | undefined): boolean {
+  if (!call) {
+    return false;
+  }
+  return call.detailType === "sub_agent" || ASYNC_SUBAGENT_TOOL_NAMES.has(call.name);
+}
+
 export function isLongWaitOrPollingCommand(command: string | null | undefined): boolean {
   if (!command || !command.trim()) {
     return false;
@@ -276,8 +291,14 @@ export function detectLiveIssue(input: DetectLiveIssueInput): LiveIssue | null {
       break;
     }
   }
+  const lastTool = toolCalls.length > 0 ? toolCalls[toolCalls.length - 1] : null;
   const isWaitingSubagent =
-    (input.activeChildCount ?? 0) > 0 || runningTool?.detailType === "sub_agent";
+    (input.activeChildCount ?? 0) > 0 ||
+    isAsyncSubagentTool(runningTool) ||
+    (!runningTool &&
+      lastTool !== null &&
+      lastTool.status !== "failed" &&
+      isAsyncSubagentTool(lastTool));
   const isPollingCommand = Boolean(
     runningTool?.command && isLongWaitOrPollingCommand(runningTool.command),
   );
