@@ -1202,7 +1202,12 @@ export class TriageMonitor {
         counts.permission += 1;
       } else if (
         hasQuestionPermission ||
-        (asksUser && ag.requiresAttention === true && status !== "running" && !isRead && !isSnoozed)
+        (!parentAgentId &&
+          asksUser &&
+          ag.requiresAttention === true &&
+          status !== "running" &&
+          !isRead &&
+          !isSnoozed)
       ) {
         stage = "question";
         counts.question += 1;

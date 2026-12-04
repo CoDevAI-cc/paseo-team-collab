@@ -1556,7 +1556,27 @@ describe("server/triage-monitor & index.server integration", () => {
     expect(childRunning?.isSubagent).toBe(true);
     expect(childRunning?.stage).toBe("running");
 
-    // Once child finishes with requiresAttention=true & attentionReason="finished", child is excluded from unread while parent becomes unread
+    // Once child finishes with requiresAttention=true & attentionReason="finished" (even with asksUser=true), child is excluded from unread/question while parent becomes unread
+    ledger.recordTurnEnd({
+      agentId: "ag_label_child",
+      turnId: "turn_child_asks",
+      finishedAt: "2026-11-28T11:55:00.000Z",
+      owner: aliceOwner,
+      workspaceId: "ws_label_sub",
+      branch: "feat/label-sub",
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      currentUsage: {
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        outputTokens: 50,
+        totalCostUsd: 0.01,
+      },
+      outcome: "completed",
+      stopKind: "asks_user",
+      asksUser: true,
+      referenceNowMs: fakeNowMs,
+    });
     childStatus = "idle";
     childRequiresAttention = true;
     childAttentionReason = "finished";
@@ -1573,8 +1593,10 @@ describe("server/triage-monitor & index.server integration", () => {
     expect(parentFinished?.activeChildCount).toBe(0);
     expect(childFinished?.parentAgentId).toBe("ag_main_parent");
     expect(childFinished?.isSubagent).toBe(true);
+    expect(childFinished?.asksUser).toBe(true);
     expect(childFinished?.stage).toBe("idle");
     expect(snapFinished.counts.unread).toBe(1);
+    expect(snapFinished.counts.question).toBe(0);
 
     monitor.dispose();
     ledger.close();

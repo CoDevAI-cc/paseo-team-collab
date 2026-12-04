@@ -166,6 +166,102 @@ describe("shared/live-issue", () => {
     });
     expect(polling50m?.kind).toBe("stuck");
     expect(polling50m?.key).toContain("45m");
+
+    // Completed async invoke_subagent dispatch waiting for wakeup -> exempt up to 45m
+    const invokeSubagent12m = detectLiveIssue({
+      entries: [
+        {
+          timestamp: new Date(twelveMinAgo).toISOString(),
+          item: {
+            type: "tool_call",
+            callId: "sub1",
+            name: "invoke_subagent",
+            status: "completed",
+            error: null,
+            detail: { type: "unknown", input: { TypeName: "impl-worker" } },
+          },
+        },
+      ],
+      nowMs: baseNow,
+      lastActivityAtMs: twelveMinAgo,
+      activeChildCount: 0,
+    });
+    expect(invokeSubagent12m).toBeNull();
+
+    const invokeSubagent50m = detectLiveIssue({
+      entries: [
+        {
+          timestamp: new Date(fiftyMinAgo).toISOString(),
+          item: {
+            type: "tool_call",
+            callId: "sub2",
+            name: "invoke_subagent",
+            status: "completed",
+            error: null,
+            detail: { type: "unknown", input: { TypeName: "impl-worker" } },
+          },
+        },
+      ],
+      nowMs: baseNow,
+      lastActivityAtMs: fiftyMinAgo,
+      activeChildCount: 0,
+    });
+    expect(invokeSubagent50m?.kind).toBe("stuck");
+    expect(invokeSubagent50m?.key).toContain("45m");
+
+    // Failed invoke_subagent or invoke_subagent followed by normal tool is NOT exempt
+    const invokeSubagentFailed12m = detectLiveIssue({
+      entries: [
+        {
+          timestamp: new Date(twelveMinAgo).toISOString(),
+          item: {
+            type: "tool_call",
+            callId: "sub3",
+            name: "invoke_subagent",
+            status: "failed",
+            error: "boom",
+            detail: { type: "unknown", input: { TypeName: "impl-worker" } },
+          },
+        },
+      ],
+      nowMs: baseNow,
+      lastActivityAtMs: twelveMinAgo,
+      activeChildCount: 0,
+    });
+    expect(invokeSubagentFailed12m?.kind).toBe("stuck");
+    expect(invokeSubagentFailed12m?.key).toBe("stuck:10m");
+
+    const invokeThenRead12m = detectLiveIssue({
+      entries: [
+        {
+          timestamp: new Date(twelveMinAgo).toISOString(),
+          item: {
+            type: "tool_call",
+            callId: "sub4",
+            name: "invoke_subagent",
+            status: "completed",
+            error: null,
+            detail: { type: "unknown" },
+          },
+        },
+        {
+          timestamp: new Date(twelveMinAgo).toISOString(),
+          item: {
+            type: "tool_call",
+            callId: "r1",
+            name: "read_file",
+            status: "completed",
+            error: null,
+            detail: { type: "read", filePath: "a.ts" },
+          },
+        },
+      ],
+      nowMs: baseNow,
+      lastActivityAtMs: twelveMinAgo,
+      activeChildCount: 0,
+    });
+    expect(invokeThenRead12m?.kind).toBe("stuck");
+    expect(invokeThenRead12m?.key).toBe("stuck:10m");
   });
 
   it("extracts latest todo progress from timeline entries", () => {
