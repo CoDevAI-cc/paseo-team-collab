@@ -56,10 +56,19 @@ interface FakeAgent {
 
 function createMockPaseo(options?: {
   sdkSupportsAgentSetTitle?: boolean;
+  workspaceAgentsCreate?: boolean;
+  simulateTransientWorkspace?: boolean;
+  projects?: Array<{
+    projectId: string;
+    projectDisplayName: string;
+    projectRootPath: string;
+    projectKind: "git" | "non_git" | "directory";
+  }>;
   llmResponder?: (opts: {
     prompt?: string;
     outputSchema?: Record<string, unknown>;
     provider?: string;
+    cwd?: string;
   }) => Promise<{
     status: "idle" | "error" | "timeout";
     lastMessage: string | null;
@@ -70,7 +79,64 @@ function createMockPaseo(options?: {
   const workspaces = new Map<string, FakeWs>();
   const agents = new Map<string, FakeAgent>();
   const createdBgAgents: Array<Record<string, unknown>> = [];
+  const createdWsAgents: Array<{ workspaceId: string; opts: Record<string, unknown> }> = [];
+  const archivedAgentIds: string[] = [];
+  const archivedWorkspaceIds: string[] = [];
   const agentSdkSetTitleCalls: Array<{ agentId: string; title: string }> = [];
+  const projectList = options?.projects ?? [
+    {
+      projectId: "proj_1",
+      projectDisplayName: "acme/storefront",
+      projectRootPath: "/srv/acme/storefront",
+      projectKind: "git" as const,
+    },
+  ];
+
+  const buildAgentHandle = (opts: Record<string, unknown>, id: string, wsId: string | null) => {
+    let archivedAt: string | null = null;
+    return {
+      id,
+      workspaceId: wsId,
+      get archivedAt() {
+        return archivedAt;
+      },
+      refresh: async () => {
+        const ag = agents.get(id);
+        return ag ? { agent: ag, project: null } : null;
+      },
+      archive: async () => {
+        archivedAt = "2026-12-04T00:00:00.000Z";
+        archivedAgentIds.push(id);
+        const ag = agents.get(id);
+        if (ag) ag.archivedAt = archivedAt;
+        return { archivedAt };
+      },
+      waitForFinish: async () => {
+        const response = options?.llmResponder
+          ? await options.llmResponder({
+              prompt: opts.prompt as string | undefined,
+              outputSchema: opts.outputSchema as Record<string, unknown> | undefined,
+              provider: (opts.config as { provider?: string } | undefined)?.provider,
+              cwd: opts.cwd as string | undefined,
+            })
+          : {
+              status: "idle" as const,
+              lastMessage: JSON.stringify({
+                action: "修复 OAuth 回调超时",
+                module: "Auth",
+                type: "修复",
+              }),
+              error: null,
+            };
+        return {
+          status: response.status,
+          final: null,
+          error: response.error ?? null,
+          lastMessage: response.lastMessage,
+        };
+      },
+    };
+  };
 
   const paseo = {
     config: {
@@ -104,14 +170,7 @@ function createMockPaseo(options?: {
     projects: {
       list: async () => ({
         requestId: "req_proj",
-        projects: [
-          {
-            projectId: "proj_1",
-            projectDisplayName: "acme/storefront",
-            projectRootPath: "/srv/acme/storefront",
-            projectKind: "git" as const,
-          },
-        ],
+        projects: projectList,
       }),
     },
     workspaces: {
@@ -119,6 +178,17 @@ function createMockPaseo(options?: {
         entries: Array.from(workspaces.values()),
         pageInfo: { hasMore: false, nextCursor: null },
       }),
+      archive: async (id: string) => {
+        archivedWorkspaceIds.push(id);
+        const ws = workspaces.get(id);
+        if (ws) ws.archivingAt = "2026-12-04T00:00:00.000Z";
+        return {
+          requestId: "req_arch_ws",
+          workspaceId: id,
+          archivedAt: "2026-12-04T00:00:00.000Z",
+          error: null,
+        };
+      },
       ref: (id: string) => ({
         id,
         current: () => workspaces.get(id) ?? null,
@@ -146,6 +216,46 @@ function createMockPaseo(options?: {
           ws.labels = Array.from(set);
           return { labels: ws.labels };
         },
+        archive: async () => {
+          archivedWorkspaceIds.push(id);
+          const ws = workspaces.get(id);
+          if (ws) ws.archivingAt = "2026-12-04T00:00:00.000Z";
+          return {
+            requestId: "req_arch_ws",
+            workspaceId: id,
+            archivedAt: "2026-12-04T00:00:00.000Z",
+            error: null,
+          };
+        },
+        ...(options?.workspaceAgentsCreate
+          ? {
+              agents: {
+                create: async (opts: Record<string, unknown>) => {
+                  const ws = workspaces.get(id);
+                  if (!ws?.workspaceDirectory) {
+                    throw new Error(`Workspace ${id} has no available directory`);
+                  }
+                  createdWsAgents.push({ workspaceId: id, opts });
+                  const agentId =
+                    (opts.agentId as string | undefined) ?? `ws_bg_${createdWsAgents.length}`;
+                  agents.set(agentId, {
+                    id: agentId,
+                    workspaceId: id,
+                    parentAgentId: null,
+                    provider:
+                      (opts.config as { provider?: string } | undefined)?.provider ?? "gemini",
+                    cwd: ws.workspaceDirectory,
+                    title: null,
+                    background: true,
+                    archivedAt: null,
+                    labels: (opts.labels as Record<string, string>) ?? {},
+                    metadata: (opts.metadata as Record<string, unknown>) ?? {},
+                  });
+                  return buildAgentHandle(opts, agentId, id);
+                },
+              },
+            }
+          : {}),
       }),
     },
     agents: {
@@ -156,30 +266,36 @@ function createMockPaseo(options?: {
       create: async (opts: Record<string, unknown>) => {
         createdBgAgents.push(opts);
         const id = (opts.agentId as string | undefined) ?? `bg_${createdBgAgents.length}`;
-        const response = options?.llmResponder
-          ? await options.llmResponder({
-              prompt: opts.prompt as string | undefined,
-              outputSchema: opts.outputSchema as Record<string, unknown> | undefined,
-              provider: (opts.config as { provider?: string } | undefined)?.provider,
-            })
-          : {
-              status: "idle" as const,
-              lastMessage: JSON.stringify({
-                action: "修复 OAuth 回调超时",
-                module: "Auth",
-                type: "修复",
-              }),
-              error: null,
-            };
-        return {
+        const transientWsId = options?.simulateTransientWorkspace
+          ? `bg_ws_${createdBgAgents.length}`
+          : null;
+        if (transientWsId) {
+          workspaces.set(transientWsId, {
+            id: transientWsId,
+            projectId: "proj_leaked",
+            projectDisplayName: String(opts.cwd ?? ""),
+            projectRootPath: String(opts.cwd ?? ""),
+            workspaceDirectory: String(opts.cwd ?? ""),
+            name: String(opts.prompt ?? "").slice(0, 60),
+            title: String(opts.prompt ?? "").slice(0, 60),
+            archivingAt: null,
+            labels: [],
+            metadata: {},
+          });
+        }
+        agents.set(id, {
           id,
-          waitForFinish: async () => ({
-            status: response.status,
-            final: null,
-            error: response.error ?? null,
-            lastMessage: response.lastMessage,
-          }),
-        };
+          workspaceId: transientWsId,
+          parentAgentId: null,
+          provider: (opts.config as { provider?: string } | undefined)?.provider ?? "gemini",
+          cwd: String(opts.cwd ?? ""),
+          title: null,
+          background: Boolean(opts.background),
+          archivedAt: null,
+          labels: (opts.labels as Record<string, string>) ?? {},
+          metadata: (opts.metadata as Record<string, unknown>) ?? {},
+        });
+        return buildAgentHandle(opts, id, transientWsId);
       },
       ref: (id: string) => {
         const base = {
@@ -188,6 +304,12 @@ function createMockPaseo(options?: {
           refresh: async () => {
             const ag = agents.get(id);
             return ag ? { agent: ag, project: { projectId: "proj_1" } } : null;
+          },
+          archive: async () => {
+            archivedAgentIds.push(id);
+            const ag = agents.get(id);
+            if (ag) ag.archivedAt = "2026-12-04T00:00:00.000Z";
+            return { archivedAt: "2026-12-04T00:00:00.000Z" };
           },
           setMetadata: async (patch: Record<string, unknown>) => {
             const ag = agents.get(id);
@@ -225,6 +347,9 @@ function createMockPaseo(options?: {
     workspaces,
     agents,
     createdBgAgents,
+    createdWsAgents,
+    archivedAgentIds,
+    archivedWorkspaceIds,
     agentSdkSetTitleCalls,
   };
 }
@@ -1366,5 +1491,489 @@ describe("index.server.ts naming hooks & RPC isolation", () => {
     manager.dispose();
     disabledManager.dispose();
     wsDisabledManager.dispose();
+  });
+
+  it("omits outputSchema for antigravity provider and parses JSON from assistant text", async () => {
+    const settings = cloneDefaultHostNamingSettings();
+    settings.enabled = true;
+    settings.workspace.template = "[{owner}] {action}";
+
+    const mock = createMockPaseo({
+      daemonProviders: [{ provider: "antigravity", model: "gemini-4-hydrogen" }],
+      llmResponder: async ({ outputSchema }) => {
+        if (outputSchema !== undefined) {
+          return {
+            status: "error",
+            lastMessage: null,
+            error: "Provider does not support prompt.output_schema",
+          };
+        }
+        return {
+          status: "idle",
+          lastMessage: '```json\n{"action":"排查登录失败"}\n```',
+          error: null,
+        };
+      },
+    });
+
+    const manager = new NamingManager({
+      getNamingSettings: () => settings,
+      getRoster: () => [],
+      runWorkspaceMutation: async (_id, fn) => fn(),
+      cliLocator: () => null,
+      raceGuardProbeDelaysMs: [],
+    });
+
+    const preview = await manager.previewNaming(
+      {
+        target: "workspace",
+        ownerId: "alice",
+        ownerName: "Alice",
+        prompt: "Investigate login failure",
+      },
+      mock.paseo,
+    );
+
+    expect(preview.sourceKind).toBe("llm");
+    expect(preview.degradedReason).toBeNull();
+    expect(preview.title).toBe("[Alice] 排查登录失败");
+    expect(mock.createdBgAgents).toHaveLength(1);
+    expect(mock.createdBgAgents[0]?.outputSchema).toBeUndefined();
+    expect("outputSchema" in (mock.createdBgAgents[0] ?? {})).toBe(false);
+
+    // Also handle provider specs passed with slash (e.g. "antigravity/gemini-4-hydrogen")
+    const slashPreview = await manager.previewNaming(
+      {
+        target: "workspace",
+        ownerId: "alice",
+        ownerName: "Alice",
+        prompt: "Investigate login failure",
+        settingsDraft: {
+          ...settings,
+          workspace: {
+            ...settings.workspace,
+          },
+          modelOverride: {
+            provider: "antigravity/gemini-4-hydrogen",
+            model: null,
+            thinkingOptionId: null,
+          },
+        },
+      },
+      mock.paseo,
+    );
+
+    expect(slashPreview.sourceKind).toBe("llm");
+    expect(mock.createdBgAgents).toHaveLength(2);
+    expect("outputSchema" in (mock.createdBgAgents[1] ?? {})).toBe(false);
+
+    manager.dispose();
+  });
+
+  it("retries once without outputSchema when another provider rejects prompt.output_schema", async () => {
+    const settings = cloneDefaultHostNamingSettings();
+    settings.enabled = true;
+    settings.workspace.template = "{action}";
+
+    // 1. Rejection returned via waitForFinish error field
+    const waitErrorMock = createMockPaseo({
+      daemonProviders: [{ provider: "custom-acp", model: "model-v1" }],
+      llmResponder: async ({ outputSchema }) => {
+        if (outputSchema !== undefined) {
+          return {
+            status: "error",
+            lastMessage: null,
+            error: "Provider does not support prompt.output_schema",
+          };
+        }
+        return {
+          status: "idle",
+          lastMessage: '{"action":"优化索引构建"}',
+          error: null,
+        };
+      },
+    });
+
+    const manager = new NamingManager({
+      getNamingSettings: () => settings,
+      getRoster: () => [],
+      runWorkspaceMutation: async (_id, fn) => fn(),
+      cliLocator: () => null,
+      raceGuardProbeDelaysMs: [],
+    });
+
+    const retriedFromWaitError = await manager.previewNaming(
+      {
+        target: "workspace",
+        prompt: "Optimize index build",
+      },
+      waitErrorMock.paseo,
+    );
+
+    expect(retriedFromWaitError.sourceKind).toBe("llm");
+    expect(retriedFromWaitError.degradedReason).toBeNull();
+    expect(retriedFromWaitError.title).toBe("优化索引构建");
+    expect(waitErrorMock.createdBgAgents).toHaveLength(2);
+    expect(waitErrorMock.createdBgAgents[0]?.outputSchema).toBeTruthy();
+    expect("outputSchema" in (waitErrorMock.createdBgAgents[1] ?? {})).toBe(false);
+    expect(waitErrorMock.createdBgAgents[0]?.agentId).not.toBe(
+      waitErrorMock.createdBgAgents[1]?.agentId,
+    );
+
+    // 2. Rejection thrown directly by agents.create
+    const createThrowMock = createMockPaseo({
+      daemonProviders: [{ provider: "custom-acp-throw", model: "model-v1" }],
+      llmResponder: async () => ({
+        status: "idle",
+        lastMessage: '{"action":"修复缓存穿透"}',
+        error: null,
+      }),
+    });
+    const origCreateThrow = createThrowMock.paseo.agents.create.bind(createThrowMock.paseo.agents);
+    createThrowMock.paseo.agents.create = async (opts) => {
+      if (opts.outputSchema !== undefined) {
+        createThrowMock.createdBgAgents.push(opts as unknown as Record<string, unknown>);
+        throw new Error("Provider does not support prompt.output_schema");
+      }
+      return origCreateThrow(opts);
+    };
+
+    const retriedFromThrow = await manager.previewNaming(
+      {
+        target: "workspace",
+        prompt: "Fix cache penetration",
+      },
+      createThrowMock.paseo,
+    );
+
+    expect(retriedFromThrow.sourceKind).toBe("llm");
+    expect(retriedFromThrow.title).toBe("修复缓存穿透");
+    expect(createThrowMock.createdBgAgents).toHaveLength(2);
+    expect(createThrowMock.createdBgAgents[0]?.outputSchema).toBeTruthy();
+    expect("outputSchema" in (createThrowMock.createdBgAgents[1] ?? {})).toBe(false);
+
+    // 3. Unrelated provider error does not trigger retry without outputSchema
+    const otherErrorMock = createMockPaseo({
+      daemonProviders: [{ provider: "codex", model: "gpt-5.4-mini" }],
+      llmResponder: async () => ({
+        status: "error",
+        lastMessage: null,
+        error: "upstream rate limit",
+      }),
+    });
+
+    const nonRetried = await manager.previewNaming(
+      {
+        target: "workspace",
+        prompt: "Fix rate limit handling",
+      },
+      otherErrorMock.paseo,
+    );
+
+    expect(nonRetried.sourceKind).toBe("fallback");
+    expect(nonRetried.degradedReason).toBe("upstream rate limit");
+    expect(otherErrorMock.createdBgAgents).toHaveLength(1);
+
+    manager.dispose();
+  });
+
+  it("never passes worktree paths or '/' to paseo.agents.create and reuses projectRootPath or workspaceId", async () => {
+    const settings = cloneDefaultHostNamingSettings();
+    settings.enabled = true;
+    settings.workspace.template = "[{project}] {action}";
+    settings.agent.template = "[{role}] {action}";
+
+    // 1. When wsHandle.agents.create is unavailable (fallback to paseo.agents.create),
+    //    both workspace and agent naming on a worktree use projectRootPath, never worktree path.
+    const fallbackMock = createMockPaseo({
+      workspaceAgentsCreate: false,
+      simulateTransientWorkspace: true,
+      projects: [
+        {
+          projectId: "proj_repo",
+          projectDisplayName: "my-repo",
+          projectRootPath: "/srv/repos/my-repo",
+          projectKind: "git",
+        },
+      ],
+    });
+    fallbackMock.workspaces.set("ws_wt_leak", {
+      id: "ws_wt_leak",
+      projectId: "proj_repo",
+      projectDisplayName: "my-repo",
+      projectRootPath: "/srv/repos/my-repo",
+      workspaceDirectory: "/Users/jerry/.paseo/worktrees/3vm2zok2/stupid-anaconda",
+      name: "stupid-anaconda",
+      title: null,
+      archivingAt: null,
+      labels: [],
+      metadata: {},
+    });
+    fallbackMock.agents.set("ag_wt_leak", {
+      id: "ag_wt_leak",
+      workspaceId: "ws_wt_leak",
+      parentAgentId: null,
+      provider: "gemini",
+      cwd: "/Users/jerry/.paseo/worktrees/3vm2zok2/stupid-anaconda",
+      title: null,
+      background: false,
+      archivedAt: null,
+      labels: {},
+      metadata: { agentHarness: { role: "backend" } },
+    });
+
+    const manager = new NamingManager({
+      getNamingSettings: () => settings,
+      getRoster: () => [],
+      runWorkspaceMutation: async (_id, fn) => fn(),
+      cliLocator: () => null,
+      paseoHome: "/Users/jerry/.paseo",
+      raceGuardProbeDelaysMs: [],
+    });
+
+    const wsRes = await manager.applyWorkspaceNaming("ws_wt_leak", fallbackMock.paseo, {
+      prompt: "Fix worktree leak",
+    });
+    expect(wsRes.applied).toBe(true);
+    expect(fallbackMock.createdBgAgents[0]?.cwd).toBe("/srv/repos/my-repo");
+    expect(fallbackMock.archivedAgentIds).toHaveLength(1);
+    expect(fallbackMock.archivedWorkspaceIds).toEqual(["bg_ws_1"]);
+
+    const agRes = await manager.applyAgentNaming("ag_wt_leak", fallbackMock.paseo, {
+      prompt: "Fix worktree leak",
+    });
+    expect(agRes.applied).toBe(true);
+    expect(fallbackMock.createdBgAgents[1]?.cwd).toBe("/srv/repos/my-repo");
+    expect(fallbackMock.archivedAgentIds).toHaveLength(2);
+    expect(fallbackMock.archivedWorkspaceIds).toEqual(["bg_ws_1", "bg_ws_2"]);
+    expect(fallbackMock.archivedWorkspaceIds).not.toContain("ws_wt_leak");
+
+    // 2. When wsHandle.agents.create IS available, reuse source workspaceId directly
+    //    (zero calls to paseo.agents.create and NEVER archive the source workspace).
+    const wsScopedMock = createMockPaseo({
+      workspaceAgentsCreate: true,
+      simulateTransientWorkspace: true,
+    });
+    wsScopedMock.workspaces.set("ws_wt_scoped", {
+      id: "ws_wt_scoped",
+      projectId: "proj_repo",
+      projectDisplayName: "my-repo",
+      projectRootPath: "/srv/repos/my-repo",
+      workspaceDirectory: "/Users/jerry/.paseo/worktrees/3vm2zok2/helpful-moose",
+      name: "helpful-moose",
+      title: null,
+      archivingAt: null,
+      labels: [],
+      metadata: {},
+    });
+    wsScopedMock.agents.set("ag_wt_scoped", {
+      id: "ag_wt_scoped",
+      workspaceId: "ws_wt_scoped",
+      parentAgentId: null,
+      provider: "gemini",
+      cwd: "/Users/jerry/.paseo/worktrees/3vm2zok2/helpful-moose",
+      title: null,
+      background: false,
+      archivedAt: null,
+      labels: {},
+      metadata: { agentHarness: { role: "backend" } },
+    });
+
+    await manager.applyWorkspaceNaming("ws_wt_scoped", wsScopedMock.paseo, {
+      prompt: "Reuse workspace handle",
+    });
+    await manager.applyAgentNaming("ag_wt_scoped", wsScopedMock.paseo, {
+      prompt: "Reuse workspace handle",
+    });
+    expect(wsScopedMock.createdBgAgents).toHaveLength(0);
+    expect(wsScopedMock.createdWsAgents).toHaveLength(2);
+    expect(wsScopedMock.createdWsAgents[0]?.workspaceId).toBe("ws_wt_scoped");
+    expect(wsScopedMock.createdWsAgents[1]?.workspaceId).toBe("ws_wt_scoped");
+    expect(wsScopedMock.archivedAgentIds).toHaveLength(2);
+    expect(wsScopedMock.archivedWorkspaceIds).toEqual([]);
+
+    // 3. Standalone worktree agent (workspaceId=null) with no safe project root refuses to call agents.create
+    const orphanMock = createMockPaseo({ projects: [] });
+    orphanMock.agents.set("ag_orphan_wt", {
+      id: "ag_orphan_wt",
+      workspaceId: null,
+      parentAgentId: null,
+      provider: "gemini",
+      cwd: "/Users/jerry/.paseo/worktrees/3vm2zok2/snotty-manatee",
+      title: null,
+      background: false,
+      archivedAt: null,
+      labels: {},
+      metadata: { agentHarness: { role: "qa" } },
+    });
+    const orphanRes = await manager.applyAgentNaming("ag_orphan_wt", orphanMock.paseo, {
+      prompt: "Verify worktree guard",
+    });
+    expect(orphanRes.applied).toBe(true);
+    expect(orphanRes.naming?.status).toBe("degraded");
+    expect(orphanMock.createdBgAgents).toHaveLength(0);
+
+    // 4. previewNaming without rootPath reuses registered projectRootPath instead of process.cwd() ('/')
+    //    and skips agents.create cleanly when no non-root, non-worktree project exists.
+    const noProjectsMock = createMockPaseo({ projects: [] });
+    const noProjPreview = await manager.previewNaming(
+      {
+        target: "workspace",
+        rootPath: "/",
+        prompt: "Preview without projects",
+      },
+      noProjectsMock.paseo,
+    );
+    expect(noProjPreview.sourceKind).toBe("fallback");
+    expect(noProjectsMock.createdBgAgents).toHaveLength(0);
+
+    const wtPreview = await manager.previewNaming(
+      {
+        target: "workspace",
+        rootPath: "/Users/jerry/.paseo/worktrees/abc/wt-preview",
+        prompt: "Preview with worktree rootPath",
+      },
+      noProjectsMock.paseo,
+    );
+    expect(wtPreview.sourceKind).toBe("fallback");
+    expect(noProjectsMock.createdBgAgents).toHaveLength(0);
+
+    const registeredMock = createMockPaseo({
+      simulateTransientWorkspace: true,
+      projects: [
+        {
+          projectId: "proj_slash",
+          projectDisplayName: "root",
+          projectRootPath: "/",
+          projectKind: "non_git",
+        },
+        {
+          projectId: "proj_real",
+          projectDisplayName: "real-app",
+          projectRootPath: "/srv/repos/real-app",
+          projectKind: "git",
+        },
+      ],
+    });
+    const okPreview = await manager.previewNaming(
+      {
+        target: "workspace",
+        prompt: "Preview with registered project",
+      },
+      registeredMock.paseo,
+    );
+    expect(okPreview.sourceKind).toBe("llm");
+    expect(registeredMock.createdBgAgents[0]?.cwd).toBe("/srv/repos/real-app");
+    expect(registeredMock.archivedAgentIds).toHaveLength(1);
+    expect(registeredMock.archivedWorkspaceIds).toEqual(["bg_ws_1"]);
+
+    manager.dispose();
+  });
+
+  it("archives failed naming agents and transient workspaces on output_schema error, timeout, or create failure, and caches unsupported providers", async () => {
+    const settings = cloneDefaultHostNamingSettings();
+    settings.enabled = true;
+    settings.workspace.template = "{action}";
+
+    // 1. Provider rejects output_schema on 1st call -> cleanup failed attempt, retry without outputSchema succeeds,
+    //    and 2nd naming call skips outputSchema immediately (zero failed agents spammed).
+    const cacheMock = createMockPaseo({
+      simulateTransientWorkspace: true,
+      daemonProviders: [{ provider: "new-provider", model: "fast-1" }],
+      llmResponder: async ({ outputSchema }) => {
+        if (outputSchema !== undefined) {
+          return {
+            status: "error",
+            lastMessage: null,
+            error: "Provider does not support prompt.output_schema",
+          };
+        }
+        return {
+          status: "idle",
+          lastMessage: '{"action":"清理孤儿工作区"}',
+          error: null,
+        };
+      },
+    });
+    const manager = new NamingManager({
+      getNamingSettings: () => settings,
+      getRoster: () => [],
+      runWorkspaceMutation: async (_id, fn) => fn(),
+      cliLocator: () => null,
+      raceGuardProbeDelaysMs: [],
+    });
+
+    const firstRes = await manager.previewNaming(
+      {
+        target: "workspace",
+        rootPath: "/srv/acme/storefront",
+        prompt: "Clean orphan workspaces",
+      },
+      cacheMock.paseo,
+    );
+    expect(firstRes.sourceKind).toBe("llm");
+    expect(firstRes.title).toBe("清理孤儿工作区");
+    expect(cacheMock.createdBgAgents).toHaveLength(2);
+    expect(cacheMock.archivedAgentIds).toHaveLength(2);
+    expect(cacheMock.archivedWorkspaceIds).toEqual(["bg_ws_1", "bg_ws_2"]);
+
+    // Second call with same provider must omit outputSchema from the start (only 1 agent created)
+    const secondRes = await manager.previewNaming(
+      {
+        target: "workspace",
+        rootPath: "/srv/acme/storefront",
+        prompt: "Second naming call",
+      },
+      cacheMock.paseo,
+    );
+    expect(secondRes.sourceKind).toBe("llm");
+    expect(cacheMock.createdBgAgents).toHaveLength(3);
+    expect("outputSchema" in (cacheMock.createdBgAgents[2] ?? {})).toBe(false);
+    expect(cacheMock.archivedAgentIds).toHaveLength(3);
+    expect(cacheMock.archivedWorkspaceIds).toEqual(["bg_ws_1", "bg_ws_2", "bg_ws_3"]);
+
+    // 2. Timeout / rejection in waitForFinish still cleans up both agent and transient workspace in finally
+    const timeoutMock = createMockPaseo({
+      simulateTransientWorkspace: true,
+      daemonProviders: [{ provider: "codex", model: "gpt-5.4-mini" }],
+      llmResponder: async () => {
+        throw new Error("waitForFinish timed out");
+      },
+    });
+    const timeoutRes = await manager.previewNaming(
+      {
+        target: "workspace",
+        rootPath: "/srv/acme/storefront",
+        prompt: "Trigger timeout cleanup",
+      },
+      timeoutMock.paseo,
+    );
+    expect(timeoutRes.sourceKind).toBe("fallback");
+    expect(timeoutRes.degradedReason).toBe("waitForFinish timed out");
+    expect(timeoutMock.archivedAgentIds).toHaveLength(1);
+    expect(timeoutMock.archivedWorkspaceIds).toEqual(["bg_ws_1"]);
+
+    // 3. If agents.create throws after creating an agent/workspace on daemon, finally recovers via agents.ref(id).refresh()
+    const partialThrowMock = createMockPaseo({
+      simulateTransientWorkspace: true,
+    });
+    const origCreate = partialThrowMock.paseo.agents.create.bind(partialThrowMock.paseo.agents);
+    partialThrowMock.paseo.agents.create = async (opts) => {
+      await origCreate(opts);
+      throw new Error("post-create stream setup failed");
+    };
+    const partialRes = await manager.previewNaming(
+      {
+        target: "workspace",
+        rootPath: "/srv/acme/storefront",
+        prompt: "Trigger partial create failure cleanup",
+      },
+      partialThrowMock.paseo,
+    );
+    expect(partialRes.sourceKind).toBe("fallback");
+    expect(partialThrowMock.archivedAgentIds).toHaveLength(1);
+    expect(partialThrowMock.archivedWorkspaceIds).toEqual(["bg_ws_1"]);
+
+    manager.dispose();
   });
 });
