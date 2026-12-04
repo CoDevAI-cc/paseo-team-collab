@@ -13,6 +13,7 @@ import {
 } from "./server/handoff-file-mirror.js";
 import { discoverHostSshKeys, type HostDiscoveryOptions } from "./server/host-discovery.js";
 import { LabelColorsReader } from "./server/label-colors.js";
+import { ModelsDevPricingService } from "./server/models-dev-pricing.js";
 import { NamingManager } from "./server/naming-manager.js";
 import { SavedViewsStore } from "./server/saved-views-store.js";
 import { SecretStore } from "./server/secret-store.js";
@@ -52,6 +53,8 @@ import {
   teamCollabHandoffResolveAnnotationRpc,
   teamCollabMemberRemoveRpc,
   teamCollabMemberUpsertRpc,
+  teamCollabModelPricingLookupRpc,
+  teamCollabModelPricingRefreshRpc,
   teamCollabNamingApplyAgentRpc,
   teamCollabNamingApplyWorkspaceRpc,
   teamCollabNamingBatchWorkspacesRpc,
@@ -63,6 +66,7 @@ import {
   teamCollabRosterStatusRpc,
   teamCollabSettings,
   teamCollabSidebarSavedViewsSetRpc,
+  teamCollabUsageBackfillCostRpc,
   teamCollabSidebarSnapshotRpc,
   teamCollabSoundEventsSubscription,
   teamCollabSyncHostAccountsRpc,
@@ -251,11 +255,19 @@ export default function contribute(
       ? [...options.hostDiscovery.hostTeaConfigPaths]
       : undefined,
   });
+  const modelsDevPricing = new ModelsDevPricingService({
+    dataDir: secretStore.dataDir,
+    getEnabled: () => cachedSettings.modelsDevEnabled,
+    getEndpointUrl: () => cachedSettings.modelsDevEndpointUrl,
+    getOverrides: () => cachedSettings.modelsDevPriceOverrides,
+  });
+
   const usageLedger = new UsageLedger({
     dataDir: secretStore.dataDir,
     getRetentionDays: () => cachedSettings.retentionDays,
     getAuditRetentionDays: () => cachedSettings.auditRetentionDays,
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
+    estimateTurnCost: (input) => modelsDevPricing.estimateTurnCost(input),
   });
 
   const recordPolicyDiffAudit = (prev: TeamCollabSettings, next: TeamCollabSettings): void => {
@@ -333,6 +345,7 @@ export default function contribute(
     .catch((error) => {
       console.error("[TeamCollab] Failed to read initial settings:", error);
     });
+  void initialSettingsReady.then(() => modelsDevPricing.ensureWarm());
   const cacheWarmth = new CacheWarmthInspector({
     claudeProjectsDirs: options?.claudeProjectsDirs,
   });
@@ -1598,6 +1611,25 @@ export default function contribute(
   // 6. Usage Export RPC
   server.handle(teamCollabUsageExportRpc, async (input) => {
     return usageLedger.exportUsage(input);
+  });
+
+  // 6a. Model Pricing (models.dev) & Backfill RPCs
+  server.handle(teamCollabModelPricingLookupRpc, async (input) => {
+    await initialSettingsReady;
+    return modelsDevPricing.lookup(input);
+  });
+
+  server.handle(teamCollabModelPricingRefreshRpc, async () => {
+    await initialSettingsReady;
+    return modelsDevPricing.refresh();
+  });
+
+  server.handle(teamCollabUsageBackfillCostRpc, async (input) => {
+    await initialSettingsReady;
+    if (!input.dryRun) {
+      await modelsDevPricing.ensureWarm();
+    }
+    return usageLedger.backfillZeroCostTurns({ dryRun: input.dryRun });
   });
 
   // 6b. Audit Trail RPCs

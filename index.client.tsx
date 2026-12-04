@@ -42,6 +42,8 @@ import {
   teamCollabNamingApplyAgentRpc,
   teamCollabNamingApplyWorkspaceRpc,
   teamCollabNamingBatchWorkspacesRpc,
+  teamCollabModelPricingLookupRpc,
+  teamCollabModelPricingRefreshRpc,
   teamCollabNamingLockWorkspaceRpc,
   teamCollabNamingPreviewRpc,
   teamCollabNamingStatusRpc,
@@ -52,6 +54,7 @@ import {
   teamCollabSoundEventsSubscription,
   teamCollabTriageMarkReadRpc,
   teamCollabTriageSnapshotRpc,
+  teamCollabUsageBackfillCostRpc,
   teamCollabUsageExportRpc,
   teamCollabUsageQueryRpc,
   teamCollabWorkspaceAssignRpc,
@@ -288,6 +291,18 @@ export default function contribute(client: PluginClientContext) {
     exportUsageLedger: (input) =>
       client.rpc(teamCollabUsageExportRpc, {
         format: "csv",
+        ...input,
+      }),
+    lookupModelPricing: (input) =>
+      client.rpc(teamCollabModelPricingLookupRpc, {
+        query: "",
+        limit: 20,
+        ...input,
+      }),
+    refreshModelPricing: () => client.rpc(teamCollabModelPricingRefreshRpc, {}),
+    backfillUsageCost: (input) =>
+      client.rpc(teamCollabUsageBackfillCostRpc, {
+        dryRun: false,
         ...input,
       }),
     recordPermissionAudit: (input) => client.rpc(teamCollabAuditRecordPermissionRpc, input),

@@ -39,6 +39,8 @@ import {
   TEAM_SLUG_PATTERN,
   teamCollabMemberRemoveRpc,
   teamCollabMemberUpsertRpc,
+  teamCollabModelPricingLookupRpc,
+  teamCollabModelPricingRefreshRpc,
   teamCollabNotificationFilterGetRpc,
   teamCollabNotificationFilterSetRpc,
   teamCollabRosterStatusRpc,
@@ -48,6 +50,7 @@ import {
   type ClientNotificationFilterEvents,
   type DetectedServerHint,
   type DiscoveredHostAccount,
+  type ModelPriceOverride,
   type GitProviderKind,
   type HostNamingSettings,
   type HostSoundAlertSettings,
@@ -521,6 +524,8 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   const settings = useSettings(teamCollabSettings);
   const queryRoster = useRpc(teamCollabRosterStatusRpc);
   const syncHostAccounts = useRpc(teamCollabSyncHostAccountsRpc);
+  const lookupModelPricing = useRpc(teamCollabModelPricingLookupRpc);
+  const refreshModelPricing = useRpc(teamCollabModelPricingRefreshRpc);
   const upsertMember = useRpc(teamCollabMemberUpsertRpc);
   const removeMember = useRpc(teamCollabMemberRemoveRpc);
   const getNotificationFilter = useRpc(teamCollabNotificationFilterGetRpc);
@@ -563,6 +568,16 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   const [memberBudgetError, setMemberBudgetError] = useState<OptionalErrorText>(null);
   const [workspaceBudgetError, setWorkspaceBudgetError] = useState<OptionalErrorText>(null);
   const budgetImeComposingRef = useRef(false);
+
+  const [modelsDevEndpointDraft, setModelsDevEndpointDraft] = useState<string>(
+    DEFAULT_TEAM_COLLAB_SETTINGS.modelsDevEndpointUrl,
+  );
+  const [modelsDevCachedCount, setModelsDevCachedCount] = useState<number | null>(null);
+  const [modelsDevRefreshing, setModelsDevRefreshing] = useState(false);
+  const [overridePatternDraft, setOverridePatternDraft] = useState("");
+  const [overrideInputDraft, setOverrideInputDraft] = useState("");
+  const [overrideOutputDraft, setOverrideOutputDraft] = useState("");
+  const [overrideCacheDraft, setOverrideCacheDraft] = useState("");
   const [loadingRoster, setLoadingRoster] = useState(true);
 
   const [modalOpen, setModalOpen] = useState(false);
@@ -928,10 +943,64 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     setWorkspaceBudgetError(null);
   }, [effectivePolicies.dailyMemberBudgetUsd, effectivePolicies.dailyWorkspaceBudgetUsd]);
 
+  const persistedEndpointUrl =
+    settings.status === "ready" ? settings.values.modelsDevEndpointUrl : "";
+  useEffect(() => {
+    if (settings.status === "ready") {
+      setModelsDevEndpointDraft(
+        persistedEndpointUrl || DEFAULT_TEAM_COLLAB_SETTINGS.modelsDevEndpointUrl,
+      );
+    }
+  }, [persistedEndpointUrl, settings.status]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void lookupModelPricing({ query: "", limit: 1 })
+      .then((res) => {
+        if (!cancelled) {
+          setModelsDevCachedCount(res.totalModels);
+        }
+      })
+      .catch(() => {
+        // Ignore initial status probe failure
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [lookupModelPricing]);
+
+  const handleRefreshModelsDev = useCallback(async () => {
+    if (modelsDevRefreshing) return;
+    setModelsDevRefreshing(true);
+    try {
+      const res = await refreshModelPricing({});
+      setModelsDevCachedCount(res.totalModels);
+      if (res.ok) {
+        toast.show(t("settings.modelsDevRefreshSuccess", { count: res.totalModels }), {
+          variant: "success",
+        });
+      } else {
+        toast.error(
+          t("settings.modelsDevRefreshError", {
+            error: res.error ?? t("settings.unknownError"),
+          }),
+        );
+      }
+    } catch (err) {
+      toast.error(
+        t("settings.modelsDevRefreshError", {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    } finally {
+      setModelsDevRefreshing(false);
+    }
+  }, [modelsDevRefreshing, refreshModelPricing, t, toast]);
+
   const updatePolicy = useCallback(
-    async (patch: Partial<Omit<TeamCollabSettings, "members">>) => {
+    async (patch: Partial<Omit<TeamCollabSettings, "members">>): Promise<boolean> => {
       if (settings.status !== "ready" || settings.saving) {
-        return;
+        return false;
       }
       const nextValues: TeamCollabSettings = {
         ...settings.values,
@@ -944,11 +1013,77 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         }
         notifyRosterUpdated();
         toast.show(t("settings.toastPolicySaved"), { variant: "success" });
-      } else if (settings.saveError) {
+        return true;
+      }
+      if (settings.saveError) {
         toast.error(t("settings.toastSaveFailed", { error: settings.saveError }));
       }
+      return false;
     },
     [host?.id, settings, t, toast],
+  );
+
+  const handleAddPriceOverride = useCallback(async () => {
+    if (settings.status !== "ready") return;
+    const pattern = overridePatternDraft.trim();
+    const inputText = overrideInputDraft.trim();
+    const outputText = overrideOutputDraft.trim();
+    const cacheText = overrideCacheDraft.trim();
+    const inputRate = inputText ? Number(inputText) : Number.NaN;
+    const outputRate = outputText ? Number(outputText) : Number.NaN;
+    const cacheRate = cacheText ? Number(cacheText) : undefined;
+    if (
+      !pattern ||
+      pattern.length > 128 ||
+      !Number.isFinite(inputRate) ||
+      inputRate < 0 ||
+      inputRate > 10000 ||
+      !Number.isFinite(outputRate) ||
+      outputRate < 0 ||
+      outputRate > 10000 ||
+      (cacheRate !== undefined &&
+        (!Number.isFinite(cacheRate) || cacheRate < 0 || cacheRate > 10000))
+    ) {
+      toast.error(t("settings.modelsDevOverrideInvalid"));
+      return;
+    }
+    const nextOverride: ModelPriceOverride = {
+      pattern,
+      inputPerMillionUsd: inputRate,
+      outputPerMillionUsd: outputRate,
+      ...(cacheRate !== undefined ? { cacheReadPerMillionUsd: cacheRate } : {}),
+    };
+    const existing = settings.values.modelsDevPriceOverrides ?? [];
+    const filtered = existing.filter(
+      (item) => item.pattern.toLowerCase() !== pattern.toLowerCase(),
+    );
+    const ok = await updatePolicy({ modelsDevPriceOverrides: [...filtered, nextOverride] });
+    if (ok) {
+      setOverridePatternDraft("");
+      setOverrideInputDraft("");
+      setOverrideOutputDraft("");
+      setOverrideCacheDraft("");
+    }
+  }, [
+    overrideCacheDraft,
+    overrideInputDraft,
+    overrideOutputDraft,
+    overridePatternDraft,
+    settings,
+    t,
+    toast,
+    updatePolicy,
+  ]);
+
+  const handleRemovePriceOverride = useCallback(
+    (patternToRemove: string) => {
+      if (settings.status !== "ready") return;
+      const existing = settings.values.modelsDevPriceOverrides ?? [];
+      void updatePolicy({
+        modelsDevPriceOverrides: existing.filter((item) => item.pattern !== patternToRemove),
+      });
+    },
+    [settings, updatePolicy],
   );
 
   const handleSaveBudgetField = useCallback(
@@ -2562,7 +2697,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
             hint={t("settings.policyDailyMemberBudgetHint")}
             error={memberBudgetError}
           >
-            <View style={styles.budgetInputRow}>
+            <View style={[styles.budgetInputRow, styles.endpointInputRow]}>
               <TextInput
                 editable={policiesEditable}
                 value={memberBudgetDraft}
@@ -2627,7 +2762,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
             hint={t("settings.policyDailyWorkspaceBudgetHint")}
             error={workspaceBudgetError}
           >
-            <View style={styles.budgetInputRow}>
+            <View style={[styles.budgetInputRow, styles.endpointInputRow]}>
               <TextInput
                 editable={policiesEditable}
                 value={workspaceBudgetDraft}
@@ -2687,6 +2822,216 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                   handleSaveBudgetField("dailyWorkspaceBudgetUsd", workspaceBudgetDraft)
                 }
               />
+            </View>
+          </SettingsRow>
+        </SettingsCard>
+      </SettingsSection>
+
+      {/* Section: Model Pricing (models.dev) */}
+      <SettingsSection title={t("settings.modelsDevSectionTitle")}>
+        <SettingsCard>
+          <SettingsSwitch
+            label={t("settings.modelsDevEnabledLabel")}
+            hint={t("settings.modelsDevEnabledDesc")}
+            value={
+              settings.status === "ready"
+                ? settings.values.modelsDevEnabled
+                : DEFAULT_TEAM_COLLAB_SETTINGS.modelsDevEnabled
+            }
+            disabled={!policiesEditable}
+            onValueChange={(next) => void updatePolicy({ modelsDevEnabled: next })}
+          />
+
+          <SettingsRow
+            label={t("settings.modelsDevEndpointLabel")}
+            hint={
+              modelsDevCachedCount !== null && modelsDevCachedCount > 0
+                ? `${t("settings.modelsDevEndpointDesc")} (${t("settings.modelsDevCacheStatus", { count: modelsDevCachedCount })})`
+                : `${t("settings.modelsDevEndpointDesc")} (${t("settings.modelsDevCacheEmpty")})`
+            }
+          >
+            <View style={[styles.budgetInputRow, styles.endpointInputRow]}>
+              <TextInput
+                value={modelsDevEndpointDraft}
+                onChangeText={setModelsDevEndpointDraft}
+                editable={policiesEditable}
+                placeholder={DEFAULT_TEAM_COLLAB_SETTINGS.modelsDevEndpointUrl}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={[
+                  styles.endpointInput,
+                  {
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                    fontFamily: mono,
+                  },
+                ]}
+              />
+              <ActionButton
+                label={t("settings.saveBudgetAction")}
+                variant="secondary"
+                compactSize
+                disabled={!policiesEditable}
+                theme={theme}
+                compactLayout={layout.compact}
+                onPress={() => {
+                  const candidate =
+                    modelsDevEndpointDraft.trim() ||
+                    DEFAULT_TEAM_COLLAB_SETTINGS.modelsDevEndpointUrl;
+                  let validUrl = false;
+                  try {
+                    const parsed = new URL(candidate);
+                    validUrl = parsed.protocol === "http:" || parsed.protocol === "https:";
+                  } catch {
+                    validUrl = false;
+                  }
+                  if (!validUrl) {
+                    toast.error(t("settings.modelsDevEndpointInvalid"));
+                    return;
+                  }
+                  void updatePolicy({ modelsDevEndpointUrl: candidate });
+                }}
+              />
+              <ActionButton
+                label={
+                  modelsDevRefreshing
+                    ? t("settings.modelsDevRefreshingAction")
+                    : t("settings.modelsDevRefreshAction")
+                }
+                variant="outline"
+                compactSize
+                disabled={modelsDevRefreshing}
+                theme={theme}
+                compactLayout={layout.compact}
+                onPress={() => void handleRefreshModelsDev()}
+              />
+            </View>
+          </SettingsRow>
+
+          <SettingsRow
+            label={t("settings.modelsDevOverridesLabel")}
+            hint={t("settings.modelsDevOverridesDesc")}
+          >
+            <View style={styles.overridesWrap}>
+              <View style={styles.overrideInputRow}>
+                <TextInput
+                  value={overridePatternDraft}
+                  onChangeText={setOverridePatternDraft}
+                  editable={policiesEditable}
+                  placeholder={t("settings.modelsDevPatternPlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={[
+                    styles.overridePatternInput,
+                    {
+                      color: theme.colors.foreground,
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      fontFamily: mono,
+                    },
+                  ]}
+                />
+                <TextInput
+                  value={overrideInputDraft}
+                  onChangeText={setOverrideInputDraft}
+                  editable={policiesEditable}
+                  keyboardType="decimal-pad"
+                  placeholder={t("settings.modelsDevInputRatePlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={[
+                    styles.overrideRateInput,
+                    {
+                      color: theme.colors.foreground,
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      fontFamily: mono,
+                    },
+                  ]}
+                />
+                <TextInput
+                  value={overrideOutputDraft}
+                  onChangeText={setOverrideOutputDraft}
+                  editable={policiesEditable}
+                  keyboardType="decimal-pad"
+                  placeholder={t("settings.modelsDevOutputRatePlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={[
+                    styles.overrideRateInput,
+                    {
+                      color: theme.colors.foreground,
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      fontFamily: mono,
+                    },
+                  ]}
+                />
+                <TextInput
+                  value={overrideCacheDraft}
+                  onChangeText={setOverrideCacheDraft}
+                  editable={policiesEditable}
+                  keyboardType="decimal-pad"
+                  placeholder={t("settings.modelsDevCacheRatePlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={[
+                    styles.overrideRateInput,
+                    {
+                      color: theme.colors.foreground,
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      fontFamily: mono,
+                    },
+                  ]}
+                />
+                <ActionButton
+                  label={t("settings.modelsDevAddOverrideAction")}
+                  variant="secondary"
+                  compactSize
+                  disabled={!policiesEditable}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => void handleAddPriceOverride()}
+                />
+              </View>
+
+              {settings.status === "ready" &&
+              (settings.values.modelsDevPriceOverrides?.length ?? 0) > 0 ? (
+                <View style={styles.overridesList}>
+                  {settings.values.modelsDevPriceOverrides.map((ov) => (
+                    <View
+                      key={ov.pattern}
+                      style={[
+                        styles.overrideItemRow,
+                        {
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.overrideItemText,
+                          { color: theme.colors.foreground, fontFamily: mono },
+                        ]}
+                      >
+                        {ov.pattern} · ${ov.inputPerMillionUsd} /{" "}
+                        {ov.cacheReadPerMillionUsd !== undefined
+                          ? `$${ov.cacheReadPerMillionUsd}`
+                          : "—"}{" "}
+                        / ${ov.outputPerMillionUsd}
+                      </Text>
+                      <ActionButton
+                        label={t("settings.modelsDevRemoveOverrideAction")}
+                        variant="outline"
+                        compactSize
+                        disabled={!policiesEditable}
+                        theme={theme}
+                        compactLayout={layout.compact}
+                        onPress={() => handleRemovePriceOverride(ov.pattern)}
+                      />
+                    </View>
+                  ))}
+                </View>
+              ) : null}
             </View>
           </SettingsRow>
         </SettingsCard>
@@ -4079,5 +4424,61 @@ const styles = StyleSheet.create({
   },
   customTeamInputFlex: {
     flex: 1,
+  },
+  endpointInputRow: {
+    flexWrap: "wrap",
+  },
+  endpointInput: {
+    minWidth: 200,
+    flex: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: 1,
+    fontSize: 12,
+  },
+  overridesWrap: {
+    gap: 8,
+    flex: 1,
+  },
+  overrideInputRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+  },
+  overridePatternInput: {
+    minWidth: 130,
+    flex: 1.5,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: 1,
+    fontSize: 12,
+  },
+  overrideRateInput: {
+    width: 82,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: 1,
+    fontSize: 12,
+  },
+  overridesList: {
+    gap: 6,
+  },
+  overrideItemRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  overrideItemText: {
+    flex: 1,
+    fontSize: 11,
   },
 });

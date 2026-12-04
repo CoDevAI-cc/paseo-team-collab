@@ -2,6 +2,12 @@ import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { escapeCsvCell } from "./csv.js";
 import {
+  ModelPriceEntrySchema,
+  ModelPriceOverrideSchema,
+  type ModelPriceEntry,
+  type ModelPriceOverride,
+} from "./model-pricing.js";
+import {
   WorkspaceLabelColorEntrySchema,
   type IdentityColorName,
   type WorkspaceLabelColorEntry,
@@ -2975,3 +2981,79 @@ export type TeamCollabNamingBatchWorkspacesInput = z.infer<
 export type TeamCollabNamingBatchWorkspacesOutput = z.infer<
   typeof teamCollabNamingBatchWorkspacesRpc.output
 >;
+
+export const teamCollabModelPricingLookupRpc = defineRpc({
+  name: "team_collab.model_pricing.lookup.request",
+  input: z
+    .object({
+      query: z.string().max(128).optional().default(""),
+      provider: z.string().max(64).optional(),
+      model: z.string().max(128).optional(),
+      limit: z.number().int().min(1).max(100).optional().default(30),
+    })
+    .optional()
+    .default({ query: "", limit: 30 }),
+  output: z.object({
+    enabled: z.boolean(),
+    endpointUrl: z.string(),
+    lastFetchedAt: z.string().nullable().default(null),
+    totalModels: z.number().int().nonnegative(),
+    stale: z.boolean(),
+    lastError: z.string().nullable().default(null),
+    matches: z.array(ModelPriceEntrySchema),
+    resolved: z
+      .object({
+        entry: ModelPriceEntrySchema,
+        source: z.enum(["override", "models_dev"]),
+        matchKind: z.enum(["override", "exact_provider_model", "exact_model", "normalized_model"]),
+      })
+      .nullable()
+      .default(null),
+  }),
+});
+export type TeamCollabModelPricingLookupInput = z.infer<
+  typeof teamCollabModelPricingLookupRpc.input
+>;
+export type TeamCollabModelPricingLookupOutput = z.infer<
+  typeof teamCollabModelPricingLookupRpc.output
+>;
+
+export const teamCollabModelPricingRefreshRpc = defineRpc({
+  name: "team_collab.model_pricing.refresh.request",
+  input: z.object({}).optional().default({}),
+  output: z.object({
+    ok: z.boolean(),
+    totalModels: z.number().int().nonnegative(),
+    lastFetchedAt: z.string().nullable().default(null),
+    error: z.string().nullable().default(null),
+  }),
+});
+export type TeamCollabModelPricingRefreshOutput = z.infer<
+  typeof teamCollabModelPricingRefreshRpc.output
+>;
+
+export const teamCollabUsageBackfillCostRpc = defineRpc({
+  name: "team_collab.usage.backfill_cost.request",
+  input: z
+    .object({
+      dryRun: z.boolean().optional().default(false),
+    })
+    .optional()
+    .default({ dryRun: false }),
+  output: z.object({
+    scannedTurns: z.number().int().nonnegative(),
+    matchedTurns: z.number().int().nonnegative(),
+    updatedTurns: z.number().int().nonnegative(),
+    totalAddedCostUsd: z.number().nonnegative(),
+  }),
+});
+export type TeamCollabUsageBackfillCostOutput = z.infer<
+  typeof teamCollabUsageBackfillCostRpc.output
+>;
+
+export {
+  ModelPriceEntrySchema,
+  ModelPriceOverrideSchema,
+  type ModelPriceEntry,
+  type ModelPriceOverride,
+};

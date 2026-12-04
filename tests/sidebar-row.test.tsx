@@ -61,7 +61,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   };
 });
 
-import { SidebarWorkspaceRow } from "../client/sidebar-row.js";
+import { computeFloatingMenuPlacement, SidebarWorkspaceRow } from "../client/sidebar-row.js";
 
 const MOCK_THEME = {
   colors: {
@@ -423,5 +423,144 @@ describe("SidebarWorkspaceRow status rail and leading indicator priorities", () 
     expect(findStatusRails(fixTree.root)).toEqual([{ backgroundColor: MOCK_THEME.colors.accent }]);
     expect(findStatusDots(fixTree.root)).toEqual([]);
     expect(hasRunningSpinner(fixTree.root)).toBe(true);
+  });
+
+  it("organizes row menu into quick-action strip, customize submenu, compact copy chips, and reachable archive", () => {
+    const item = makeRowItem({
+      cwd: "/tmp/repo/wt",
+      branch: "feat/menu-ui",
+      owner: {
+        kind: "member",
+        id: "alice",
+        name: "Alice",
+        email: "alice@example.com",
+        assignedAt: "2026-12-01T00:00:00Z",
+      },
+      changeRequest: {
+        number: 1,
+        title: "Test PR",
+        url: "https://example.com/pr/1",
+        state: "open",
+        forgeKind: "github",
+        checksStatus: "none",
+        reviewDecision: "pending",
+        hasConflict: false,
+        isAuthoritative: true,
+      },
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      tree = TestRenderer.create(
+        <SidebarWorkspaceRow
+          item={item}
+          active={true}
+          isMenuOpen={true}
+          actingMemberId="alice"
+          hostMembers={[{ id: "alice", name: "Alice", email: "alice@example.com", enabled: true }]}
+          showHostBadge={false}
+          titleLines={2}
+          dragEnabled={false}
+          theme={MOCK_THEME}
+          layout={DESKTOP_LAYOUT}
+          onToggleMenu={() => {}}
+          onOpenWorkspace={() => {}}
+          onOpenHandoff={() => {}}
+          onOpenSettings={() => {}}
+        />,
+      );
+    });
+    mounted.push(tree);
+
+    const menuItems = tree.root.findAll(
+      (n) => (n.props as { accessibilityRole?: string }).accessibilityRole === "menuitem",
+    );
+    const labels = menuItems.map(
+      (n) => (n.props as { accessibilityLabel?: string }).accessibilityLabel,
+    );
+
+    // Quick strip + core actions + compact copy + archive are in main menu
+    expect(labels).toContain(enMessages.sidebarRow.menuPin);
+    expect(labels).toContain(enMessages.sidebarRow.detailsAction);
+    expect(labels).toContain(enMessages.sidebarRow.menuAppearance);
+    expect(labels).toContain(enMessages.sidebarRow.menuOpenPr);
+    expect(labels).toContain(enMessages.sidebarRow.menuOpenHandoff);
+    expect(labels).toContain(enMessages.sidebarRow.menuAssignMember);
+    expect(labels).toContain(enMessages.sidebarRow.menuCustomize);
+    expect(labels).toContain(enMessages.sidebarRow.menuCopyPath);
+    expect(labels).toContain(enMessages.sidebarRow.menuCopyBranch);
+    expect(labels).toContain(enMessages.sidebarRow.menuArchive);
+
+    // Secondary customize/release items are moved out of main menu
+    expect(labels).not.toContain(enMessages.sidebarRow.menuRename);
+    expect(labels).not.toContain(enMessages.sidebarRow.menuRuleRename);
+    expect(labels).not.toContain(enMessages.sidebarRow.menuReleaseOwner);
+
+    // Clicking "Customize & edit" opens the customize submenu
+    const customizeBtn = menuItems.find(
+      (n) =>
+        (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+        enMessages.sidebarRow.menuCustomize,
+    );
+    expect(customizeBtn).toBeDefined();
+    act(() => {
+      (customizeBtn!.props as { onPress: () => void }).onPress();
+    });
+
+    const customizeLabels = tree.root
+      .findAll((n) => (n.props as { accessibilityRole?: string }).accessibilityRole === "menuitem")
+      .map((n) => (n.props as { accessibilityLabel?: string }).accessibilityLabel);
+    expect(customizeLabels).toContain(enMessages.sidebarRow.menuBackToActions);
+    expect(customizeLabels).toContain(enMessages.sidebarRow.menuRename);
+    expect(customizeLabels).toContain(enMessages.sidebarRow.menuRuleRename);
+    expect(customizeLabels).toContain(enMessages.sidebarRow.menuAddNote);
+    expect(customizeLabels).toContain(enMessages.sidebarRow.menuSound);
+
+    // Back to main, then into "Assign to member" to verify "Release owner" is present
+    const backBtn = tree.root
+      .findAll((n) => (n.props as { accessibilityRole?: string }).accessibilityRole === "menuitem")
+      .find(
+        (n) =>
+          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+          enMessages.sidebarRow.menuBackToActions,
+      );
+    act(() => {
+      (backBtn!.props as { onPress: () => void }).onPress();
+    });
+
+    const assignBtn = tree.root
+      .findAll((n) => (n.props as { accessibilityRole?: string }).accessibilityRole === "menuitem")
+      .find(
+        (n) =>
+          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+          enMessages.sidebarRow.menuAssignMember,
+      );
+    act(() => {
+      (assignBtn!.props as { onPress: () => void }).onPress();
+    });
+
+    const assignLabels = tree.root
+      .findAll((n) => (n.props as { accessibilityRole?: string }).accessibilityRole === "menuitem")
+      .map((n) => (n.props as { accessibilityLabel?: string }).accessibilityLabel);
+    expect(assignLabels).toContain(enMessages.sidebarRow.menuReleaseOwner);
+  });
+
+  it("computes floating menu placement and clamps maxHeight to scroll container bounds", () => {
+    // Row near the bottom of ScrollView (y=380 inside list bounds y=80..480)
+    // spaceBelow = 480 - (380 + 32) - 18 = 50, spaceAbove = 380 - 80 - 18 = 282 -> flips upward
+    const nearBottom = computeFloatingMenuPlacement(380, 80, 480);
+    expect(nearBottom.openUpward).toBe(true);
+    expect(nearBottom.maxHeight).toBe(282);
+
+    // Row near the top of ScrollView (y=120 inside list bounds y=80..480)
+    // spaceBelow = 480 - (120 + 32) - 18 = 310, spaceAbove = 120 - 80 - 18 = 22 -> opens downward
+    const nearTop = computeFloatingMenuPlacement(120, 80, 480);
+    expect(nearTop.openUpward).toBe(false);
+    expect(nearTop.maxHeight).toBe(310);
+
+    // Short ScrollView where spaceBelow < 280 and spaceBelow >= spaceAbove -> stays downward, clamped
+    const tightBelow = computeFloatingMenuPlacement(200, 80, 440);
+    expect(tightBelow.openUpward).toBe(false);
+    expect(tightBelow.maxHeight).toBe(190);
   });
 });

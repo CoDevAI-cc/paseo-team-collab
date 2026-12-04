@@ -138,14 +138,24 @@ describe("persisted settings schemas & evolution guards", () => {
       dailyWorkspaceBudgetUsd: 42.5,
       soundAlerts: DEFAULT_HOST_SOUND_ALERT_SETTINGS,
       naming: DEFAULT_HOST_NAMING_SETTINGS,
+      modelsDevEnabled: true,
+      modelsDevEndpointUrl: "https://models.dev/api.json",
+      modelsDevPriceOverrides: [],
     });
 
     const parsedHostBadMembers = TeamCollabSettingsSchema.parse({
       members: "not-an-array",
       retentionDays: 30,
+      modelsDevEndpointUrl: "ftp://not-http.example",
+      modelsDevPriceOverrides: [
+        { pattern: "gpt-5*", inputPerMillionUsd: 2.5, outputPerMillionUsd: 10 },
+        { pattern: "", inputPerMillionUsd: -1, outputPerMillionUsd: "bad" },
+      ],
     });
     expect(parsedHostBadMembers.members).toEqual([]);
     expect(parsedHostBadMembers.retentionDays).toBe(30);
+    expect(parsedHostBadMembers.modelsDevEndpointUrl).toBe("https://models.dev/api.json");
+    expect(parsedHostBadMembers.modelsDevPriceOverrides).toEqual([]);
 
     const parsedHostFutureMemberProvider = TeamCollabSettingsSchema.parse({
       members: [

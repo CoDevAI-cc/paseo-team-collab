@@ -2,6 +2,11 @@ import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { IDENTITY_COLOR_NAMES, type IdentityColorName } from "./identity-palette.js";
 import {
+  DEFAULT_MODELS_DEV_ENDPOINT_URL,
+  ModelPriceOverrideSchema,
+  type ModelPriceOverride,
+} from "./model-pricing.js";
+import {
   cloneDefaultHostSoundAlertSettings,
   cloneDefaultDeviceSoundPreferences,
   DEFAULT_DEVICE_SOUND_PREFERENCES,
@@ -458,6 +463,24 @@ export const TeamCollabSettingsSchema = z.object({
   naming: HostNamingSettingsSchema.catch(() => cloneDefaultHostNamingSettings()).default(() =>
     cloneDefaultHostNamingSettings(),
   ),
+  modelsDevEnabled: z.boolean().catch(true).default(true),
+  modelsDevEndpointUrl: z
+    .string()
+    .trim()
+    .refine((val) => {
+      try {
+        const parsed = new URL(val);
+        return parsed.protocol === "http:" || parsed.protocol === "https:";
+      } catch {
+        return false;
+      }
+    }, "Invalid HTTP(S) URL")
+    .catch(DEFAULT_MODELS_DEV_ENDPOINT_URL)
+    .default(DEFAULT_MODELS_DEV_ENDPOINT_URL),
+  modelsDevPriceOverrides: z
+    .array(ModelPriceOverrideSchema)
+    .catch(() => [] as ModelPriceOverride[])
+    .default(() => []),
 });
 export type TeamCollabSettings = z.infer<typeof TeamCollabSettingsSchema>;
 
@@ -472,6 +495,9 @@ export const DEFAULT_TEAM_COLLAB_SETTINGS: TeamCollabSettings = {
   dailyWorkspaceBudgetUsd: 0,
   soundAlerts: cloneDefaultHostSoundAlertSettings(),
   naming: cloneDefaultHostNamingSettings(),
+  modelsDevEnabled: true,
+  modelsDevEndpointUrl: DEFAULT_MODELS_DEV_ENDPOINT_URL,
+  modelsDevPriceOverrides: [],
 };
 
 export const teamCollabSettings = defineSettings({

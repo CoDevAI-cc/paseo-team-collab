@@ -227,6 +227,75 @@ export function initShowcaseHostRegistry(): void {
         content: "",
         rowCount: 0,
       }),
+      lookupModelPricing: async (input) => {
+        const all = [
+          {
+            providerId: "anthropic",
+            providerName: "Anthropic",
+            modelId: "claude-sonnet-4-5",
+            name: "Claude Sonnet 4.5",
+            inputPerMillionUsd: 3,
+            outputPerMillionUsd: 15,
+            cacheReadPerMillionUsd: 0.3,
+            cacheWritePerMillionUsd: 3.75,
+            reasoningPerMillionUsd: null,
+            contextWindow: 200000,
+            maxOutput: 16384,
+          },
+          {
+            providerId: "openai",
+            providerName: "OpenAI",
+            modelId: "gpt-5.4",
+            name: "GPT-5.4",
+            inputPerMillionUsd: 2.5,
+            outputPerMillionUsd: 10,
+            cacheReadPerMillionUsd: 0.25,
+            cacheWritePerMillionUsd: null,
+            reasoningPerMillionUsd: null,
+            contextWindow: 128000,
+            maxOutput: 16384,
+          },
+          {
+            providerId: "google",
+            providerName: "Google",
+            modelId: "gemini-2.5-pro",
+            name: "Gemini 2.5 Pro",
+            inputPerMillionUsd: 1.25,
+            outputPerMillionUsd: 10,
+            cacheReadPerMillionUsd: 0.31,
+            cacheWritePerMillionUsd: null,
+            reasoningPerMillionUsd: null,
+            contextWindow: 1000000,
+            maxOutput: 65536,
+          },
+        ];
+        const q = (input?.query ?? "").trim().toLowerCase();
+        const matches = q
+          ? all.filter((m) => `${m.providerId}/${m.modelId} ${m.name}`.toLowerCase().includes(q))
+          : all;
+        return {
+          enabled: true,
+          endpointUrl: "https://models.dev/api.json",
+          lastFetchedAt: new Date().toISOString(),
+          totalModels: all.length,
+          stale: false,
+          lastError: null,
+          matches,
+          resolved: null,
+        };
+      },
+      refreshModelPricing: async () => ({
+        ok: true,
+        totalModels: 3,
+        lastFetchedAt: new Date().toISOString(),
+        error: null,
+      }),
+      backfillUsageCost: async () => ({
+        scannedTurns: 12,
+        matchedTurns: 3,
+        updatedTurns: 3,
+        totalAddedCostUsd: 1.42,
+      }),
       fetchAuditEvents: async () => audit,
       exportAuditEvents: async () => ({
         format: "csv",

@@ -2027,6 +2027,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                   setLatestRowNode,
                 )}
                 menuRowRef={isRowMenuOpen ? setOpenMenuRowNode : undefined}
+                scrollContainerRef={scrollListRef}
                 menuKey={rowMenuKey}
                 onToggleMenu={handleToggleRowMenu}
                 onOpenWorkspace={handleOpenWorkspaceItem}
@@ -4307,7 +4308,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       </ScrollView>
 
       {/* Floating jump pills: back to the active or latest workspace when it is out of view */}
-      {showActivePill || showLatestPill ? (
+      {!activeRowMenuKey && (showActivePill || showLatestPill) ? (
         <JumpPills>
           {showActivePill ? (
             <JumpPill

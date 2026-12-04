@@ -6,6 +6,7 @@ import React, {
   useRef,
   useState,
   useSyncExternalStore,
+  type RefObject,
 } from "react";
 import {
   Platform,
@@ -152,7 +153,27 @@ const ICON_LABEL_KEYS = Object.freeze({
   Star: "sidebarRow.iconStar",
 } as const);
 
-type MenuSubmode = "main" | "assign" | "sound";
+export function computeFloatingMenuPlacement(
+  rowY: number,
+  boundsTop: number,
+  boundsBottom: number,
+): { readonly openUpward: boolean; readonly maxHeight: number } {
+  // Reserve 10px for floatingMenu outer padding (4*2) + border (1*2)
+  const spaceBelow = boundsBottom - (rowY + 32) - 18;
+  const spaceAbove = rowY - boundsTop - 18;
+  if (spaceBelow < 280 && spaceAbove > spaceBelow) {
+    return {
+      openUpward: true,
+      maxHeight: Math.max(80, Math.min(360, spaceAbove)),
+    };
+  }
+  return {
+    openUpward: false,
+    maxHeight: Math.max(80, Math.min(360, spaceBelow)),
+  };
+}
+
+type MenuSubmode = "main" | "assign" | "customize" | "sound";
 
 type PendingTeammateAction =
   | { readonly kind: "assign"; readonly targetMemberId: string | null }
@@ -207,6 +228,7 @@ export interface SidebarWorkspaceRowProps {
   layout: PluginHostProps["layout"];
   activeRowRef?: (node: unknown) => void;
   menuRowRef?: (node: unknown) => void;
+  scrollContainerRef?: RefObject<MeasurableView | null>;
   menuKey?: string;
   onToggleMenu(key: string, open: boolean): void;
   onOpenWorkspace(item: SidebarWorkspaceItem): void;
@@ -359,6 +381,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   layout,
   activeRowRef,
   menuRowRef,
+  scrollContainerRef,
   menuKey,
   onToggleMenu,
   onOpenWorkspace,
@@ -397,8 +420,9 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const [isRowHovered, setIsRowHovered] = useState(false);
   const [menuSubmode, setMenuSubmode] = useState<MenuSubmode>("main");
   const [menuOpenedFromMain, setMenuOpenedFromMain] = useState(false);
+  const [soundBackSubmode, setSoundBackSubmode] = useState<"main" | "customize">("main");
   const [menuOpenUpward, setMenuOpenUpward] = useState(false);
-  const [floatingMenuMaxHeight, setFloatingMenuMaxHeight] = useState(460);
+  const [floatingMenuMaxHeight, setFloatingMenuMaxHeight] = useState(360);
 
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState(item.title);
@@ -583,22 +607,36 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     (mode: MenuSubmode, fromMain: boolean) => {
       if (!isCompactOrTouch) {
         const measurable = rowNodeRef.current as MeasurableView | null;
+        const listMeasurable = scrollContainerRef?.current ?? null;
         const winHeight =
           Platform.OS === "web"
             ? ((globalThis as { window?: { innerHeight?: number } }).window?.innerHeight ?? 800)
             : 800;
-        const fallbackMax = Math.max(220, Math.min(460, winHeight - 100));
+        const fallbackMax = Math.max(180, Math.min(360, winHeight - 104));
+
+        const applyPlacement = (rowY: number, boundsTop: number, boundsBottom: number) => {
+          const placement = computeFloatingMenuPlacement(rowY, boundsTop, boundsBottom);
+          setMenuOpenUpward(placement.openUpward);
+          setFloatingMenuMaxHeight(placement.maxHeight);
+        };
+
         if (measurable?.measureInWindow) {
           try {
-            measurable.measureInWindow((_x, y, _w, h) => {
-              const spaceBelow = winHeight - (y + (h || 36)) - 16;
-              const spaceAbove = y - 16;
-              if (spaceBelow < 420 && spaceAbove > spaceBelow) {
-                setMenuOpenUpward(true);
-                setFloatingMenuMaxHeight(Math.max(180, Math.min(460, spaceAbove)));
+            measurable.measureInWindow((_x, y) => {
+              if (listMeasurable?.measureInWindow) {
+                try {
+                  listMeasurable.measureInWindow((_lx, ly, _lw, lh) => {
+                    if (lh > 0) {
+                      applyPlacement(y, ly, ly + lh);
+                    } else {
+                      applyPlacement(y, 16, winHeight - 88);
+                    }
+                  });
+                } catch {
+                  applyPlacement(y, 16, winHeight - 88);
+                }
               } else {
-                setMenuOpenUpward(false);
-                setFloatingMenuMaxHeight(Math.max(180, Math.min(460, spaceBelow)));
+                applyPlacement(y, 16, winHeight - 88);
               }
             });
           } catch {
@@ -611,10 +649,11 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
         }
       }
       setMenuOpenedFromMain(fromMain);
+      setSoundBackSubmode("main");
       setMenuSubmode(mode);
       onToggleMenu(effectiveMenuKey, true);
     },
-    [effectiveMenuKey, isCompactOrTouch, onToggleMenu],
+    [effectiveMenuKey, isCompactOrTouch, onToggleMenu, scrollContainerRef],
   );
 
   const executeAssign = useCallback(
@@ -3309,19 +3348,59 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
               <>
                 {menuSubmode === "main" ? (
                   <>
-                    <MenuRowButton
-                      icon="Info"
-                      label={t("sidebarRow.detailsAction")}
-                      isCompactOrTouch={isCompactOrTouch}
-                      theme={theme}
-                      onPress={() => {
-                        closeRowMenu();
-                        setEditingAppearance(false);
-                        setRenaming(false);
-                        setEditingNote(false);
-                        setDetailOpen(true);
-                      }}
-                    />
+                    <View style={styles.quickActionStrip}>
+                      <MenuQuickTile
+                        icon="Pin"
+                        label={item.pinned ? t("sidebarRow.quickUnpin") : t("sidebarRow.quickPin")}
+                        accessibilityLabel={
+                          item.pinned ? t("sidebarRow.menuUnpin") : t("sidebarRow.menuPin")
+                        }
+                        active={item.pinned}
+                        isCompactOrTouch={isCompactOrTouch}
+                        theme={theme}
+                        onPress={() => {
+                          closeRowMenu();
+                          togglePinnedWorkspace(item.key);
+                        }}
+                      />
+                      <MenuQuickTile
+                        icon="Info"
+                        label={t("sidebarRow.quickDetails")}
+                        accessibilityLabel={t("sidebarRow.detailsAction")}
+                        isCompactOrTouch={isCompactOrTouch}
+                        theme={theme}
+                        onPress={() => {
+                          closeRowMenu();
+                          setEditingAppearance(false);
+                          setRenaming(false);
+                          setEditingNote(false);
+                          setDetailOpen(true);
+                        }}
+                      />
+                      <MenuQuickTile
+                        icon="Palette"
+                        label={t("sidebarRow.quickAppearance")}
+                        accessibilityLabel={t("sidebarRow.menuAppearance")}
+                        isCompactOrTouch={isCompactOrTouch}
+                        theme={theme}
+                        onPress={handleOpenAppearancePicker}
+                      />
+                      {item.changeRequest ? (
+                        <MenuQuickTile
+                          icon="ExternalLink"
+                          label={t("sidebarRow.quickOpenPr")}
+                          accessibilityLabel={t("sidebarRow.menuOpenPr")}
+                          isCompactOrTouch={isCompactOrTouch}
+                          theme={theme}
+                          onPress={() => {
+                            closeRowMenu();
+                            handleOpenExternalSafe(item.changeRequest!.url);
+                          }}
+                        />
+                      ) : null}
+                    </View>
+
+                    <View style={[styles.menuDivider, { backgroundColor: theme.colors.border }]} />
 
                     {item.teamCollabEnabledOnHost && onOpenHandoff ? (
                       <MenuRowButton
@@ -3347,52 +3426,62 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                       />
                     ) : null}
 
-                    {item.teamCollabEnabledOnHost && item.owner !== null ? (
-                      <MenuRowButton
-                        icon="UserMinus"
-                        label={t("sidebarRow.menuReleaseOwner")}
-                        isCompactOrTouch={isCompactOrTouch}
-                        theme={theme}
-                        onPress={() => requestAssign(null)}
-                      />
-                    ) : null}
-
                     <MenuRowButton
-                      icon="Pin"
-                      label={item.pinned ? t("sidebarRow.menuUnpin") : t("sidebarRow.menuPin")}
+                      icon="SlidersHorizontal"
+                      label={t("sidebarRow.menuCustomize")}
+                      trailingChevron
                       isCompactOrTouch={isCompactOrTouch}
                       theme={theme}
-                      onPress={() => {
-                        closeRowMenu();
-                        togglePinnedWorkspace(item.key);
-                      }}
+                      onPress={() => setMenuSubmode("customize")}
                     />
 
-                    {reorderEnabled && canMoveUp ? (
-                      <MenuRowButton
-                        icon="ArrowUp"
-                        label={t("sidebarRow.moveUpAction")}
-                        isCompactOrTouch={isCompactOrTouch}
-                        theme={theme}
-                        onPress={() => {
-                          closeRowMenu();
-                          onMoveUp?.(sectionId, item.key);
-                        }}
-                      />
+                    {item.cwd || item.branch ? (
+                      <View style={styles.compactCopyRow}>
+                        {item.cwd ? (
+                          <MenuCompactChip
+                            icon="Copy"
+                            label={t("sidebarRow.copyPathShort")}
+                            accessibilityLabel={t("sidebarRow.menuCopyPath")}
+                            isCompactOrTouch={isCompactOrTouch}
+                            theme={theme}
+                            onPress={handleCopyPath}
+                          />
+                        ) : null}
+                        {item.branch ? (
+                          <MenuCompactChip
+                            icon="GitBranch"
+                            label={t("sidebarRow.copyBranchShort")}
+                            accessibilityLabel={t("sidebarRow.menuCopyBranch")}
+                            isCompactOrTouch={isCompactOrTouch}
+                            theme={theme}
+                            onPress={handleCopyBranch}
+                          />
+                        ) : null}
+                      </View>
                     ) : null}
 
-                    {reorderEnabled && canMoveDown ? (
-                      <MenuRowButton
-                        icon="ArrowDown"
-                        label={t("sidebarRow.moveDownAction")}
-                        isCompactOrTouch={isCompactOrTouch}
-                        theme={theme}
-                        onPress={() => {
-                          closeRowMenu();
-                          onMoveDown?.(sectionId, item.key);
-                        }}
-                      />
-                    ) : null}
+                    <View style={[styles.menuDivider, { backgroundColor: theme.colors.border }]} />
+
+                    <MenuRowButton
+                      icon="Archive"
+                      label={t("sidebarRow.menuArchive")}
+                      danger
+                      isCompactOrTouch={isCompactOrTouch}
+                      theme={theme}
+                      onPress={handleRequestArchive}
+                    />
+                  </>
+                ) : null}
+                {menuSubmode === "customize" ? (
+                  <>
+                    <MenuRowButton
+                      icon="ArrowLeft"
+                      label={t("sidebarRow.menuBackToActions")}
+                      isCompactOrTouch={isCompactOrTouch}
+                      theme={theme}
+                      onPress={() => setMenuSubmode("main")}
+                    />
+                    <View style={[styles.menuDivider, { backgroundColor: theme.colors.border }]} />
 
                     <MenuRowButton
                       icon="Pencil"
@@ -3436,52 +3525,43 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                       trailingChevron
                       isCompactOrTouch={isCompactOrTouch}
                       theme={theme}
-                      onPress={() => setMenuSubmode("sound")}
+                      onPress={() => {
+                        setSoundBackSubmode("customize");
+                        setMenuSubmode("sound");
+                      }}
                     />
 
-                    {item.changeRequest ? (
+                    {reorderEnabled && (canMoveUp || canMoveDown) ? (
+                      <View
+                        style={[styles.menuDivider, { backgroundColor: theme.colors.border }]}
+                      />
+                    ) : null}
+
+                    {reorderEnabled && canMoveUp ? (
                       <MenuRowButton
-                        icon="ExternalLink"
-                        label={t("sidebarRow.menuOpenPr")}
+                        icon="ArrowUp"
+                        label={t("sidebarRow.moveUpAction")}
                         isCompactOrTouch={isCompactOrTouch}
                         theme={theme}
                         onPress={() => {
                           closeRowMenu();
-                          handleOpenExternalSafe(item.changeRequest!.url);
+                          onMoveUp?.(sectionId, item.key);
                         }}
                       />
                     ) : null}
 
-                    {item.cwd ? (
+                    {reorderEnabled && canMoveDown ? (
                       <MenuRowButton
-                        icon="Copy"
-                        label={t("sidebarRow.menuCopyPath")}
+                        icon="ArrowDown"
+                        label={t("sidebarRow.moveDownAction")}
                         isCompactOrTouch={isCompactOrTouch}
                         theme={theme}
-                        onPress={handleCopyPath}
+                        onPress={() => {
+                          closeRowMenu();
+                          onMoveDown?.(sectionId, item.key);
+                        }}
                       />
                     ) : null}
-
-                    {item.branch ? (
-                      <MenuRowButton
-                        icon="GitBranch"
-                        label={t("sidebarRow.menuCopyBranch")}
-                        isCompactOrTouch={isCompactOrTouch}
-                        theme={theme}
-                        onPress={handleCopyBranch}
-                      />
-                    ) : null}
-
-                    <View style={[styles.menuDivider, { backgroundColor: theme.colors.border }]} />
-
-                    <MenuRowButton
-                      icon="Archive"
-                      label={t("sidebarRow.menuArchive")}
-                      danger
-                      isCompactOrTouch={isCompactOrTouch}
-                      theme={theme}
-                      onPress={handleRequestArchive}
-                    />
                   </>
                 ) : null}
                 {menuSubmode === "sound" ? (
@@ -3491,7 +3571,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                     showBack={menuOpenedFromMain}
                     isCompactOrTouch={isCompactOrTouch}
                     theme={theme}
-                    onBack={() => setMenuSubmode("main")}
+                    onBack={() => setMenuSubmode(soundBackSubmode)}
                     onDone={closeRowMenu}
                   />
                 ) : null}
@@ -3505,6 +3585,21 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                           isCompactOrTouch={isCompactOrTouch}
                           theme={theme}
                           onPress={() => setMenuSubmode("main")}
+                        />
+                        <View
+                          style={[styles.menuDivider, { backgroundColor: theme.colors.border }]}
+                        />
+                      </>
+                    ) : null}
+
+                    {item.teamCollabEnabledOnHost && item.owner !== null ? (
+                      <>
+                        <MenuRowButton
+                          icon="UserMinus"
+                          label={t("sidebarRow.menuReleaseOwner")}
+                          isCompactOrTouch={isCompactOrTouch}
+                          theme={theme}
+                          onPress={() => requestAssign(null)}
                         />
                         <View
                           style={[styles.menuDivider, { backgroundColor: theme.colors.border }]}
@@ -3570,6 +3665,8 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
               let rowMenuModalTitle = item.title;
               if (menuSubmode === "assign") {
                 rowMenuModalTitle = t("sidebarRow.menuAssignMember");
+              } else if (menuSubmode === "customize") {
+                rowMenuModalTitle = t("sidebarRow.menuCustomize");
               } else if (menuSubmode === "sound") {
                 rowMenuModalTitle = t("sidebarRow.menuSound");
               }
@@ -3952,6 +4049,101 @@ const RowSoundSubmenu = memo(function RowSoundSubmenu({
         );
       })}
     </>
+  );
+});
+
+const MenuQuickTile = memo(function MenuQuickTile({
+  icon,
+  label,
+  accessibilityLabel,
+  active = false,
+  isCompactOrTouch,
+  theme,
+  onPress,
+}: {
+  icon: string;
+  label: string;
+  accessibilityLabel: string;
+  active?: boolean;
+  isCompactOrTouch: boolean;
+  theme: PluginTheme;
+  onPress(): void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const fgColor = active ? theme.colors.accent : theme.colors.foregroundMuted;
+
+  return (
+    <Pressable
+      accessibilityRole="menuitem"
+      accessibilityLabel={accessibilityLabel}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.quickActionTile,
+        {
+          minHeight: isCompactOrTouch ? 44 : 38,
+          backgroundColor: hovered || active ? theme.colors.surface2 : "transparent",
+        },
+        pressed && styles.pressedDim,
+      ]}
+    >
+      <Icon name={icon} size={13} color={fgColor} />
+      <Text
+        numberOfLines={1}
+        style={[
+          styles.quickActionLabel,
+          { color: active ? theme.colors.accent : theme.colors.foreground },
+        ]}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  );
+});
+
+const MenuCompactChip = memo(function MenuCompactChip({
+  icon,
+  label,
+  accessibilityLabel,
+  isCompactOrTouch,
+  theme,
+  onPress,
+}: {
+  icon: string;
+  label: string;
+  accessibilityLabel: string;
+  isCompactOrTouch: boolean;
+  theme: PluginTheme;
+  onPress(): void;
+}) {
+  const [hovered, setHovered] = useState(false);
+
+  return (
+    <Pressable
+      accessibilityRole="menuitem"
+      accessibilityLabel={accessibilityLabel}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.compactCopyChip,
+        {
+          minHeight: isCompactOrTouch ? 34 : 28,
+          backgroundColor: hovered ? theme.colors.surface2 : theme.colors.surface0,
+          borderColor: theme.colors.border,
+        },
+        pressed && styles.pressedDim,
+      ]}
+    >
+      <Icon name={icon} size={12} color={theme.colors.foregroundMuted} />
+      <Text
+        numberOfLines={1}
+        style={[styles.compactCopyLabel, { color: theme.colors.foregroundMuted }]}
+      >
+        {label}
+      </Text>
+    </Pressable>
   );
 });
 
@@ -4485,7 +4677,7 @@ const styles = StyleSheet.create({
   floatingMenu: {
     position: "absolute",
     right: 8,
-    minWidth: 196,
+    minWidth: 220,
     maxWidth: 260,
     padding: 4,
     borderRadius: 8,
@@ -4520,6 +4712,50 @@ const styles = StyleSheet.create({
     flex: 1,
     fontSize: 12,
     fontWeight: "400",
+  },
+  quickActionStrip: {
+    flexDirection: "row",
+    alignItems: "stretch",
+    gap: 2,
+    paddingHorizontal: 2,
+    paddingBottom: 2,
+  },
+  quickActionTile: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 3,
+    paddingHorizontal: 4,
+    paddingVertical: 5,
+    borderRadius: 6,
+  },
+  quickActionLabel: {
+    flexShrink: 1,
+    fontSize: 10,
+    fontWeight: "500",
+  },
+  compactCopyRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 4,
+    paddingVertical: 2,
+  },
+  compactCopyChip: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+    paddingHorizontal: 6,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  compactCopyLabel: {
+    flexShrink: 1,
+    fontSize: 11,
+    fontWeight: "500",
   },
   menuDivider: {
     height: StyleSheet.hairlineWidth,
