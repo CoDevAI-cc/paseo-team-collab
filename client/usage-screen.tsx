@@ -28,16 +28,21 @@ import {
 import {
   SYSTEM_BOT_DEFAULT_NAME,
   SYSTEM_BOT_MEMBER_ID,
+  teamCollabModelPricingLookupRpc,
+  teamCollabModelPricingRefreshRpc,
   teamCollabRosterStatusRpc,
   teamCollabTriageSnapshotRpc,
+  teamCollabUsageBackfillCostRpc,
   teamCollabUsageExportRpc,
   teamCollabUsageQueryRpc,
   type BudgetStatusEntry,
   type DailyUsagePoint,
   type HourlyUsagePoint,
   type MemberUsageSummary,
+  type ModelPriceEntry,
   type ModelUsageDetail,
   type RosterMemberStatus,
+  type TeamCollabModelPricingLookupOutput,
   type TeamCollabTriageSnapshotOutput,
   type TeamMemberProfile,
   type TurnStopKind,
@@ -160,6 +165,13 @@ export const TeamSidebarFooterItem = memo(function TeamSidebarFooterItem({
   );
 });
 
+function formatUnitRateUsd(rate: number): string {
+  if (rate > 0 && rate < 0.1) {
+    return `$${rate.toFixed(4).replace(/0+$/, "").replace(/\.$/, "")}`;
+  }
+  return `$${rate.toFixed(2)}`;
+}
+
 export type TeamUsageScreenProps = PluginScreenProps & {
   onOpenSettings(): void;
 };
@@ -181,6 +193,9 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
   const queryUsageDirect = useRpc(teamCollabUsageQueryRpc);
   const queryTriageDirect = useRpc(teamCollabTriageSnapshotRpc);
   const exportUsageDirect = useRpc(teamCollabUsageExportRpc);
+  const lookupModelPricingDirect = useRpc(teamCollabModelPricingLookupRpc);
+  const refreshModelPricingDirect = useRpc(teamCollabModelPricingRefreshRpc);
+  const backfillUsageCostDirect = useRpc(teamCollabUsageBackfillCostRpc);
 
   const [defaultMemberId, setDefaultMemberId] = useDefaultMemberId();
   const rosterRefreshVersion = useRosterRefreshVersion();
@@ -205,6 +220,16 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
   const [visibleTurnLimit, setVisibleTurnLimit] = useState<number>(LEDGER_PAGE_SIZE);
   const searchImeComposingRef = useRef(false);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [pricingPanelOpen, setPricingPanelOpen] = useState(false);
+  const [pricingQuery, setPricingQuery] = useState("");
+  const [pricingResult, setPricingResult] = useState<TeamCollabModelPricingLookupOutput | null>(
+    null,
+  );
+  const [pricingLoading, setPricingLoading] = useState(false);
+  const [pricingError, setPricingError] = useState<string | null>(null);
+  const [pricingRefreshing, setPricingRefreshing] = useState(false);
+  const [backfillingCost, setBackfillingCost] = useState(false);
+  const pricingLookupSeqRef = useRef(0);
 
   useEffect(() => {
     const rawTab = params?.tab?.trim().toLowerCase();
@@ -1026,6 +1051,181 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
     [navigation],
   );
 
+  const pricingTargetHostEntry = useMemo(() => {
+    if (selectedHostId !== ALL_HOSTS_FILTER) {
+      return teamHosts.find((h) => h.hostId === selectedHostId) ?? null;
+    }
+    return teamHosts.find((h) => h.hostId === host.id) ?? teamHosts[0] ?? null;
+  }, [host.id, selectedHostId, teamHosts]);
+
+  const isExplicitRemoteHost = selectedHostId !== ALL_HOSTS_FILTER && selectedHostId !== host.id;
+
+  const fetchPricingLookup = useCallback(
+    async (queryText: string) => {
+      const seq = ++pricingLookupSeqRef.current;
+      if (isExplicitRemoteHost && !pricingTargetHostEntry?.lookupModelPricing) {
+        setPricingLoading(false);
+        setPricingResult(null);
+        setPricingError(t("usage.hostPricingUnsupported"));
+        return;
+      }
+      setPricingLoading(true);
+      setPricingError(null);
+      try {
+        const res = pricingTargetHostEntry?.lookupModelPricing
+          ? await pricingTargetHostEntry.lookupModelPricing({ query: queryText, limit: 20 })
+          : await lookupModelPricingDirect({ query: queryText, limit: 20 });
+        if (seq === pricingLookupSeqRef.current) {
+          setPricingResult(res);
+        }
+      } catch (err) {
+        if (seq === pricingLookupSeqRef.current) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setPricingError(msg);
+          toast.error(msg);
+        }
+      } finally {
+        if (seq === pricingLookupSeqRef.current) {
+          setPricingLoading(false);
+        }
+      }
+    },
+    [isExplicitRemoteHost, lookupModelPricingDirect, pricingTargetHostEntry, t, toast],
+  );
+
+  useEffect(() => {
+    if (!pricingPanelOpen) return;
+    const timer = setTimeout(() => {
+      void fetchPricingLookup(pricingQuery);
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [fetchPricingLookup, pricingPanelOpen, pricingQuery]);
+
+  const handleRefreshModelPricing = useCallback(async () => {
+    if (pricingRefreshing) return;
+    if (isExplicitRemoteHost && !pricingTargetHostEntry?.refreshModelPricing) {
+      toast.error(t("usage.hostPricingUnsupported"));
+      return;
+    }
+    setPricingRefreshing(true);
+    try {
+      const res = pricingTargetHostEntry?.refreshModelPricing
+        ? await pricingTargetHostEntry.refreshModelPricing()
+        : await refreshModelPricingDirect({});
+      if (res.ok) {
+        toast.show(t("settings.modelsDevRefreshSuccess", { count: res.totalModels }), {
+          variant: "success",
+        });
+        await fetchPricingLookup(pricingQuery);
+      } else {
+        toast.error(
+          t("settings.modelsDevRefreshError", {
+            error: res.error ?? t("settings.unknownError"),
+          }),
+        );
+      }
+    } catch (err) {
+      toast.error(
+        t("settings.modelsDevRefreshError", {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    } finally {
+      setPricingRefreshing(false);
+    }
+  }, [
+    fetchPricingLookup,
+    isExplicitRemoteHost,
+    pricingQuery,
+    pricingRefreshing,
+    pricingTargetHostEntry,
+    refreshModelPricingDirect,
+    t,
+    toast,
+  ]);
+
+  const handleBackfillZeroCost = useCallback(async () => {
+    if (backfillingCost) return;
+    if (isExplicitRemoteHost && !pricingTargetHostEntry?.backfillUsageCost) {
+      toast.error(t("usage.hostPricingUnsupported"));
+      return;
+    }
+    setBackfillingCost(true);
+    try {
+      let targetEntries: typeof teamHosts = [];
+      if (selectedHostId === ALL_HOSTS_FILTER) {
+        targetEntries = teamHosts.filter((h) => Boolean(h.backfillUsageCost));
+      } else if (pricingTargetHostEntry?.backfillUsageCost) {
+        targetEntries = [pricingTargetHostEntry];
+      }
+
+      let totalUpdated = 0;
+      let totalAddedUsd = 0;
+      let fulfilledCount = 0;
+      const errors: string[] = [];
+
+      if (targetEntries.length > 0) {
+        const settled = await Promise.allSettled(
+          targetEntries.map((entry) => entry.backfillUsageCost!({ dryRun: false })),
+        );
+        for (const r of settled) {
+          if (r.status === "fulfilled") {
+            fulfilledCount += 1;
+            totalUpdated += r.value.updatedTurns;
+            totalAddedUsd += r.value.totalAddedCostUsd;
+          } else {
+            errors.push(r.reason instanceof Error ? r.reason.message : String(r.reason));
+          }
+        }
+      } else {
+        const res = await backfillUsageCostDirect({ dryRun: false });
+        fulfilledCount = 1;
+        totalUpdated = res.updatedTurns;
+        totalAddedUsd = res.totalAddedCostUsd;
+      }
+
+      if (fulfilledCount === 0 && errors.length > 0) {
+        toast.error(t("usage.backfillCostError", { error: errors[0] }));
+        return;
+      }
+
+      if (totalUpdated > 0) {
+        toast.show(
+          t("usage.backfillCostDone", {
+            updated: totalUpdated,
+            added: formatUsd(totalAddedUsd),
+          }),
+          { variant: "success" },
+        );
+        triggerRefresh();
+      } else if (errors.length === 0) {
+        toast.show(t("usage.backfillCostNone"), { variant: "info" });
+      }
+
+      if (errors.length > 0) {
+        toast.error(t("usage.backfillCostError", { error: errors[0] }));
+      }
+    } catch (err) {
+      toast.error(
+        t("usage.backfillCostError", {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    } finally {
+      setBackfillingCost(false);
+    }
+  }, [
+    backfillUsageCostDirect,
+    backfillingCost,
+    isExplicitRemoteHost,
+    pricingTargetHostEntry,
+    selectedHostId,
+    t,
+    teamHosts,
+    toast,
+    triggerRefresh,
+  ]);
+
   return (
     <ScrollView
       style={[styles.scrollRoot, { backgroundColor: theme.colors.surface0 }]}
@@ -1363,9 +1563,216 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
                     compactLayout={layout.compact}
                     onPress={() => void handleExport("turns", "json")}
                   />
+                  <ActionButton
+                    label={t("usage.modelPricingButton")}
+                    icon="DollarSign"
+                    variant={pricingPanelOpen ? "secondary" : "outline"}
+                    compactSize
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() => setPricingPanelOpen((prev) => !prev)}
+                  />
+                  <ActionButton
+                    label={
+                      backfillingCost
+                        ? t("usage.backfillingCostButton")
+                        : t("usage.backfillCostButton")
+                    }
+                    icon="RefreshCw"
+                    variant="outline"
+                    compactSize
+                    disabled={backfillingCost}
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() => void handleBackfillZeroCost()}
+                  />
                 </View>
               </View>
             </View>
+
+            {pricingPanelOpen ? (
+              <View
+                style={[
+                  styles.pricingPanelCard,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <View style={styles.pricingHeaderRow}>
+                  <View style={styles.pricingTitleWrap}>
+                    <Text style={[styles.pricingTitle, { color: theme.colors.foreground }]}>
+                      {t("usage.modelPricingTitle")}
+                    </Text>
+                    <Text style={[styles.pricingMeta, { color: theme.colors.foregroundMuted }]}>
+                      {(() => {
+                        if (pricingError) {
+                          return t("usage.modelPricingLoadError", { error: pricingError });
+                        }
+                        if (!pricingResult) {
+                          return "...";
+                        }
+                        if (!pricingResult.enabled) {
+                          return t("usage.modelPricingDisabled");
+                        }
+                        return t("usage.modelPricingCacheSummary", {
+                          count: pricingResult.totalModels,
+                          status: pricingResult.stale
+                            ? t("usage.modelPricingStale")
+                            : t("usage.modelPricingFresh"),
+                        });
+                      })()}
+                    </Text>
+                  </View>
+                  <ActionButton
+                    label={
+                      pricingRefreshing
+                        ? t("settings.modelsDevRefreshingAction")
+                        : t("settings.modelsDevRefreshAction")
+                    }
+                    icon="RefreshCw"
+                    variant="outline"
+                    compactSize
+                    disabled={pricingRefreshing}
+                    theme={theme}
+                    compactLayout={layout.compact}
+                    onPress={() => void handleRefreshModelPricing()}
+                  />
+                </View>
+
+                <View
+                  style={[
+                    styles.searchWrap,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      maxWidth: "100%",
+                    },
+                  ]}
+                >
+                  <Icon name="Search" size={13} color={theme.colors.foregroundMuted} />
+                  <TextInput
+                    value={pricingQuery}
+                    onChangeText={setPricingQuery}
+                    placeholder={t("usage.modelPricingSearchPlaceholder")}
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={[styles.searchInput, { color: theme.colors.foreground }]}
+                  />
+                </View>
+
+                {pricingLoading && !pricingResult ? (
+                  <Text style={[styles.pricingMeta, { color: theme.colors.foregroundMuted }]}>
+                    ...
+                  </Text>
+                ) : null}
+                {!pricingLoading && pricingError ? (
+                  <Text style={[styles.pricingMeta, { color: theme.colors.statusDanger }]}>
+                    {t("usage.modelPricingLoadError", { error: pricingError })}
+                  </Text>
+                ) : null}
+                {!pricingError && pricingResult && pricingResult.matches.length > 0 ? (
+                  <View style={styles.pricingTable}>
+                    <View
+                      style={[
+                        styles.pricingTableHeader,
+                        { borderBottomColor: theme.colors.border },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.pricingColModel,
+                          styles.pricingHeaderCell,
+                          { color: theme.colors.foregroundMuted },
+                        ]}
+                      >
+                        {t("usage.modelPricingColModel")}
+                      </Text>
+                      <Text
+                        style={[
+                          styles.pricingColNum,
+                          styles.pricingHeaderCell,
+                          { color: theme.colors.foregroundMuted },
+                        ]}
+                      >
+                        {t("usage.modelPricingColInput")}
+                      </Text>
+                      <Text
+                        style={[
+                          styles.pricingColNum,
+                          styles.pricingHeaderCell,
+                          { color: theme.colors.foregroundMuted },
+                        ]}
+                      >
+                        {t("usage.modelPricingColCache")}
+                      </Text>
+                      <Text
+                        style={[
+                          styles.pricingColNum,
+                          styles.pricingHeaderCell,
+                          { color: theme.colors.foregroundMuted },
+                        ]}
+                      >
+                        {t("usage.modelPricingColOutput")}
+                      </Text>
+                    </View>
+                    {pricingResult.matches.slice(0, 20).map((entry: ModelPriceEntry) => (
+                      <View
+                        key={`${entry.providerId}/${entry.modelId}`}
+                        style={[styles.pricingTableRow, { borderBottomColor: theme.colors.border }]}
+                      >
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            styles.pricingColModel,
+                            styles.pricingCellText,
+                            { color: theme.colors.foreground, fontFamily: mono },
+                          ]}
+                        >
+                          {entry.providerId}/{entry.modelId}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.pricingColNum,
+                            styles.pricingCellText,
+                            { color: theme.colors.foreground, fontFamily: mono },
+                          ]}
+                        >
+                          {formatUnitRateUsd(entry.inputPerMillionUsd)}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.pricingColNum,
+                            styles.pricingCellText,
+                            { color: theme.colors.foregroundMuted, fontFamily: mono },
+                          ]}
+                        >
+                          {entry.cacheReadPerMillionUsd !== null
+                            ? formatUnitRateUsd(entry.cacheReadPerMillionUsd)
+                            : "—"}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.pricingColNum,
+                            styles.pricingCellText,
+                            { color: theme.colors.foreground, fontFamily: mono },
+                          ]}
+                        >
+                          {formatUnitRateUsd(entry.outputPerMillionUsd)}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+                {!pricingLoading &&
+                !pricingError &&
+                (!pricingResult || pricingResult.matches.length === 0) ? (
+                  <Text style={[styles.pricingMeta, { color: theme.colors.foregroundMuted }]}>
+                    {t("usage.modelPricingEmpty")}
+                  </Text>
+                ) : null}
+              </View>
+            ) : null}
 
             {usageError ? (
               <View
@@ -3695,5 +4102,62 @@ const styles = StyleSheet.create({
   loadMoreRow: {
     alignItems: "center",
     paddingTop: 4,
+  },
+  pricingPanelCard: {
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 12,
+    gap: 10,
+  },
+  pricingHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    flexWrap: "wrap",
+  },
+  pricingTitleWrap: {
+    flex: 1,
+    minWidth: 160,
+    gap: 2,
+  },
+  pricingTitle: {
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  pricingMeta: {
+    fontSize: 11,
+  },
+  pricingTable: {
+    gap: 2,
+  },
+  pricingTableHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingBottom: 6,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 6,
+  },
+  pricingTableRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingVertical: 5,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 6,
+  },
+  pricingHeaderCell: {
+    fontSize: 10,
+    fontWeight: "600",
+  },
+  pricingCellText: {
+    fontSize: 11,
+  },
+  pricingColModel: {
+    flex: 2.2,
+    minWidth: 120,
+  },
+  pricingColNum: {
+    flex: 0.9,
+    textAlign: "right",
   },
 });

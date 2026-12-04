@@ -715,11 +715,20 @@ interface TurnEventRow {
   quota_reset_at: string | null;
 }
 
+export type TurnCostEstimator = (input: {
+  provider: string;
+  model: string | null;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+}) => { costUsd: number; costSource: "models_dev" | "override" } | null;
+
 export interface UsageLedgerOptions {
   dataDir?: string;
   getRetentionDays?: () => number;
   getAuditRetentionDays?: () => number;
   getRosterMembers?: () => readonly TeamMemberProfile[];
+  estimateTurnCost?: TurnCostEstimator;
 }
 
 export interface RecordAuditEventInput {
@@ -841,6 +850,7 @@ export class UsageLedger {
   private readonly getRetentionDays: () => number;
   private readonly getAuditRetentionDays: () => number;
   private readonly getRosterMembers?: () => readonly TeamMemberProfile[];
+  private readonly estimateTurnCost?: TurnCostEstimator;
   private readonly turnStarts = new Map<string, TurnStartState>();
   private readonly settledTurnKeys = new Set<string>();
   private readonly lastSeenUsageByAgent = new Map<string, RawUsageSnapshot>();
@@ -869,6 +879,7 @@ export class UsageLedger {
     this.getAuditRetentionDays =
       options?.getAuditRetentionDays ?? (() => Math.max(180, this.getRetentionDays()));
     this.getRosterMembers = options?.getRosterMembers;
+    this.estimateTurnCost = options?.estimateTurnCost;
 
     this.db = new DatabaseSync(this.dbPath);
     try {
@@ -980,6 +991,7 @@ export class UsageLedger {
         cached_input_tokens INTEGER NOT NULL DEFAULT 0,
         output_tokens INTEGER NOT NULL DEFAULT 0,
         cost_usd REAL NOT NULL DEFAULT 0,
+        cost_source TEXT NOT NULL DEFAULT 'reported',
         outcome TEXT NOT NULL,
         prompt_preview TEXT,
         result_summary TEXT,
@@ -1210,6 +1222,7 @@ export class UsageLedger {
       { name: "nudge_kind", definition: "TEXT" },
       { name: "nudge_quote", definition: "TEXT" },
       { name: "quota_reset_at", definition: "TEXT" },
+      { name: "cost_source", definition: "TEXT NOT NULL DEFAULT 'reported'" },
     ];
 
     for (const col of requiredColumns) {
@@ -1358,12 +1371,33 @@ export class UsageLedger {
     const isCompleted = outcome === "completed" ? 1 : 0;
     const isFailed = outcome === "failed" ? 1 : 0;
 
+    let effectiveCostUsd = delta.costUsd;
+    let costSource: "reported" | "models_dev" | "override" | "none" =
+      delta.costUsd > 0 ? "reported" : "none";
+    if (
+      effectiveCostUsd === 0 &&
+      (delta.inputTokens > 0 || delta.outputTokens > 0) &&
+      this.estimateTurnCost
+    ) {
+      const est = this.estimateTurnCost({
+        provider,
+        model: modelNullable,
+        inputTokens: delta.inputTokens,
+        cachedInputTokens: delta.cachedInputTokens,
+        outputTokens: delta.outputTokens,
+      });
+      if (est && est.costUsd > 0) {
+        effectiveCostUsd = est.costUsd;
+        costSource = est.costSource;
+      }
+    }
+
     const insertTurnStmt = this.stmt(`
       INSERT OR IGNORE INTO turn_events (
         turn_key, turn_id, timestamp, date,
         owner_id, owner_name, owner_email, owner_kind,
         workspace_id, branch, agent_id, provider, model,
-        duration_ms, input_tokens, cached_input_tokens, output_tokens, cost_usd,
+        duration_ms, input_tokens, cached_input_tokens, output_tokens, cost_usd, cost_source,
         outcome, prompt_preview,
         result_summary, changed_files_json, tool_call_count, pr_url,
         stop_kind, asks_user, nudge_kind, nudge_quote, quota_reset_at
@@ -1371,7 +1405,7 @@ export class UsageLedger {
         ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?,
         ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?, ?
@@ -1434,7 +1468,8 @@ export class UsageLedger {
         delta.inputTokens,
         delta.cachedInputTokens,
         delta.outputTokens,
-        delta.costUsd,
+        effectiveCostUsd,
+        costSource,
         outcome,
         promptPreview,
         resultSummary,
@@ -1462,7 +1497,7 @@ export class UsageLedger {
           delta.inputTokens,
           delta.cachedInputTokens,
           delta.outputTokens,
-          delta.costUsd,
+          effectiveCostUsd,
           durationMs,
         );
       }
@@ -5153,6 +5188,119 @@ export class UsageLedger {
       mapRow(row);
     }
     return result;
+  }
+
+  backfillZeroCostTurns(options?: { readonly dryRun?: boolean }): {
+    scannedTurns: number;
+    matchedTurns: number;
+    updatedTurns: number;
+    totalAddedCostUsd: number;
+  } {
+    if (!this.estimateTurnCost) {
+      return { scannedTurns: 0, matchedTurns: 0, updatedTurns: 0, totalAddedCostUsd: 0 };
+    }
+
+    const dryRun = Boolean(options?.dryRun);
+    const candidates = this.stmt(
+      `
+        SELECT id, date, owner_id, provider, model, input_tokens, cached_input_tokens, output_tokens
+        FROM turn_events
+        WHERE cost_usd = 0 AND (input_tokens > 0 OR output_tokens > 0)
+      `,
+    ).all() as Array<{
+      id: number;
+      date: string;
+      owner_id: string;
+      provider: string;
+      model: string | null;
+      input_tokens: number;
+      cached_input_tokens: number;
+      output_tokens: number;
+    }>;
+
+    const updates: Array<{
+      id: number;
+      date: string;
+      ownerId: string;
+      provider: string;
+      modelForRollup: string;
+      costUsd: number;
+      costSource: "models_dev" | "override";
+    }> = [];
+    let totalAddedCostUsd = 0;
+
+    for (const row of candidates) {
+      const est = this.estimateTurnCost({
+        provider: row.provider,
+        model: row.model,
+        inputTokens: row.input_tokens,
+        cachedInputTokens: row.cached_input_tokens,
+        outputTokens: row.output_tokens,
+      });
+      if (!est || est.costUsd <= 0) {
+        continue;
+      }
+      updates.push({
+        id: row.id,
+        date: row.date,
+        ownerId: row.owner_id,
+        provider: row.provider,
+        modelForRollup: row.model?.trim() || "unknown",
+        costUsd: est.costUsd,
+        costSource: est.costSource,
+      });
+      totalAddedCostUsd += est.costUsd;
+    }
+
+    totalAddedCostUsd = roundUsd(totalAddedCostUsd);
+    if (dryRun || updates.length === 0) {
+      return {
+        scannedTurns: candidates.length,
+        matchedTurns: updates.length,
+        updatedTurns: 0,
+        totalAddedCostUsd,
+      };
+    }
+
+    const updateTurnStmt = this.stmt(
+      `UPDATE turn_events SET cost_usd = ?, cost_source = ? WHERE id = ? AND cost_usd = 0`,
+    );
+    const updateRollupStmt = this.stmt(
+      `
+        UPDATE daily_rollups
+        SET cost_usd = ROUND(cost_usd + ?, 8)
+        WHERE date = ? AND owner_id = ? AND provider = ? AND model = ?
+      `,
+    );
+
+    let updatedTurns = 0;
+    let appliedAddedCostUsd = 0;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const u of updates) {
+        const res = updateTurnStmt.run(u.costUsd, u.costSource, u.id);
+        if (Number(res.changes) > 0) {
+          updatedTurns += 1;
+          appliedAddedCostUsd += u.costUsd;
+          updateRollupStmt.run(u.costUsd, u.date, u.ownerId, u.provider, u.modelForRollup);
+        }
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback errors
+      }
+      throw err;
+    }
+
+    return {
+      scannedTurns: candidates.length,
+      matchedTurns: updates.length,
+      updatedTurns,
+      totalAddedCostUsd: roundUsd(appliedAddedCostUsd),
+    };
   }
 
   forgetAgent(agentId: string): void {

@@ -45,7 +45,7 @@ Enable under **Settings → Sidebar → Sidebar view**.
 - **Sorting (`Sort`)**: Order workspaces by **Recent**, **Name**, or **Newest**.
 - **Filtering & Search**: Filter across five dimensions (owner, team `@team:<slug>`, host, PR/merge status, and activity status), pin favorite workspaces/groups, and save recurring combinations as **Saved Views** (persisted on the host).
 - **Display Density**: Choose **Compact**, **Standard**, or **Custom** field toggles (`showProjectBranch`, `showProgressAndElapsed`, `showPrConflict`, `showLinkedIssues`, `showPorts`, `showSetupStatus`, `showLabels`, `showModelAndMode`, `showDiffStat`, `showBackgroundWork`, `showNote`, `showResultSummary`), plus **1–3 title lines**, **label limit** (`1`, `2`, `3`, `all`), and **Sticky group headers**.
-- **Inline Editing & Batch Archive**: Hover a row for quick icon/color picker, short workspace notes (up to 280 Unicode code points), rename, or batch-select rows for tiered-validation archiving (warning on active agents, dirty Git worktrees, or unmerged changes).
+- **Inline Editing, Compact Row Menu & Batch Archive**: Hover a row for quick icon/color picker, details, or the compact `...` action menu—featuring a top quick-action strip (Pin, Details, Style, PR), collaboration actions (**Open handoff panel**, **Assign to member** with **Release owner**), a **Customize & edit** submenu (Rename, Rename by rule, Appearance, Note, Sound, Reorder), side-by-side **Copy path / Copy branch** chips, and **Archive workspace** (automatically clamped and flipped within the scroll viewport so it stays reachable). Batch-select rows for tiered-validation archiving (warning on active agents, dirty Git worktrees, or unmerged changes).
 - **Keyboard Navigation**: Enable `useBracketHistoryShortcuts` under plugin sidebar settings to navigate recently visited workspaces with shortcut keys without conflicting with Paseo's defaults.
 
 ## 4. In-Place Handoff, Anchored Annotations, and Flow Board
@@ -77,7 +77,7 @@ Open **Team Hub** via the sidebar footer or Command Center (`team-collab-open-us
 
 - **Live Triage**: Tracks per-`(readerKey, agentId)` read watermarks, acknowledged issue fingerprints, and 1-hour snoozes. Flags `waiting_permission`, `looping` (repeated identical tool calls), `stuck`, `waiting_input`, and `failed` turns, with estimated Prompt Cache warmth countdowns.
 - **In-Place Actions**: Approve or deny eligible permission requests directly from Triage. Persistent grants (`always` / `session` / `workspace`) and cross-member interventions require explicit inline confirmation and are recorded in the Audit Log.
-- **Usage Ledger**: Aggregates per-turn token counts, cache read/write tokens, estimated USD cost, stop classifications, and redacted summaries across online hosts, with CSV/JSON export.
+- **Usage Ledger & `models.dev` Pricing**: Aggregates per-turn token counts, cache read/write tokens, estimated USD cost, stop classifications, and redacted summaries across online hosts, with CSV/JSON export. When an agent reports token usage without `totalCostUsd`, Team Collab automatically estimates cost using the daemon-cached `models.dev` catalog (`models-dev-cache.json`, 24h TTL, configurable endpoint & custom price overrides under **Settings → Plugins → Team Collab**), and provides an inline **Model Pricing** lookup panel and **Backfill $0** action in the ledger toolbar.
 - **Audit Log**: Records permission decisions, handoffs, cross-host migrations, and attribution guard blocks with CSV/JSON export.
 
 ## 7. Sound Alerts, Voice-by-Owner, and Task Rules

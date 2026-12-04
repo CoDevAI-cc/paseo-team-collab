@@ -44,6 +44,9 @@ import type {
   TeamCollabHandoffDetailOutput,
   TeamCollabHandoffResolveAnnotationInput,
   TeamCollabHandoffResolveAnnotationOutput,
+  TeamCollabModelPricingLookupInput,
+  TeamCollabModelPricingLookupOutput,
+  TeamCollabModelPricingRefreshOutput,
   TeamCollabNamingApplyAgentInput,
   TeamCollabNamingApplyAgentOutput,
   TeamCollabNamingApplyWorkspaceInput,
@@ -60,6 +63,7 @@ import type {
   TeamCollabTriageMarkReadOutput,
   TeamCollabTriageSnapshotInput,
   TeamCollabTriageSnapshotOutput,
+  TeamCollabUsageBackfillCostOutput,
   TeamCollabUsageExportInput,
   TeamCollabUsageExportOutput,
   TeamCollabUsageQueryInput,
@@ -97,6 +101,11 @@ export interface TeamCollabHostEntry {
   exportUsageLedger?(
     input?: Partial<TeamCollabUsageExportInput>,
   ): Promise<TeamCollabUsageExportOutput>;
+  lookupModelPricing?(
+    input?: Partial<TeamCollabModelPricingLookupInput>,
+  ): Promise<TeamCollabModelPricingLookupOutput>;
+  refreshModelPricing?(): Promise<TeamCollabModelPricingRefreshOutput>;
+  backfillUsageCost?(input?: { dryRun?: boolean }): Promise<TeamCollabUsageBackfillCostOutput>;
   recordPermissionAudit?(
     input: TeamCollabAuditRecordPermissionInput,
   ): Promise<TeamCollabAuditRecordPermissionOutput>;
@@ -199,6 +208,11 @@ export interface RegisterTeamCollabHostInput {
   exportUsageLedger?(
     input?: Partial<TeamCollabUsageExportInput>,
   ): Promise<TeamCollabUsageExportOutput>;
+  lookupModelPricing?(
+    input?: Partial<TeamCollabModelPricingLookupInput>,
+  ): Promise<TeamCollabModelPricingLookupOutput>;
+  refreshModelPricing?(): Promise<TeamCollabModelPricingRefreshOutput>;
+  backfillUsageCost?(input?: { dryRun?: boolean }): Promise<TeamCollabUsageBackfillCostOutput>;
   recordPermissionAudit?(
     input: TeamCollabAuditRecordPermissionInput,
   ): Promise<TeamCollabAuditRecordPermissionOutput>;
@@ -466,6 +480,9 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.markTriageRead ? { markTriageRead: entry.markTriageRead } : {}),
     ...(entry.fetchUsageLedger ? { fetchUsageLedger: entry.fetchUsageLedger } : {}),
     ...(entry.exportUsageLedger ? { exportUsageLedger: entry.exportUsageLedger } : {}),
+    ...(entry.lookupModelPricing ? { lookupModelPricing: entry.lookupModelPricing } : {}),
+    ...(entry.refreshModelPricing ? { refreshModelPricing: entry.refreshModelPricing } : {}),
+    ...(entry.backfillUsageCost ? { backfillUsageCost: entry.backfillUsageCost } : {}),
     ...(entry.recordPermissionAudit ? { recordPermissionAudit: entry.recordPermissionAudit } : {}),
     ...(entry.fetchAuditEvents ? { fetchAuditEvents: entry.fetchAuditEvents } : {}),
     ...(entry.exportAuditEvents ? { exportAuditEvents: entry.exportAuditEvents } : {}),
@@ -703,6 +720,15 @@ export function registerTeamCollabHost(
       : {}),
     ...(input.exportUsageLedger
       ? { exportUsageLedger: (exportInput) => input.exportUsageLedger!(exportInput) }
+      : {}),
+    ...(input.lookupModelPricing
+      ? { lookupModelPricing: (lookupInput) => input.lookupModelPricing!(lookupInput) }
+      : {}),
+    ...(input.refreshModelPricing
+      ? { refreshModelPricing: () => input.refreshModelPricing!() }
+      : {}),
+    ...(input.backfillUsageCost
+      ? { backfillUsageCost: (backfillInput) => input.backfillUsageCost!(backfillInput) }
       : {}),
     ...(input.recordPermissionAudit
       ? { recordPermissionAudit: (auditInput) => input.recordPermissionAudit!(auditInput) }

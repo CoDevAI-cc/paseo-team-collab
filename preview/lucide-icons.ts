@@ -113,6 +113,10 @@ export const PREVIEW_LUCIDE_ICONS: Record<string, SvgShape[]> = {
     ["path", { d: "M3 5V19A9 3 0 0 0 21 19V5" }],
     ["path", { d: "M3 12A9 3 0 0 0 21 12" }],
   ],
+  "dollar-sign": [
+    ["line", { x1: "12", x2: "12", y1: "2", y2: "22" }],
+    ["path", { d: "M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6" }],
+  ],
   download: [
     ["path", { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }],
     ["polyline", { points: "7 10 12 15 17 10" }],
