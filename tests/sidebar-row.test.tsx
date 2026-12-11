@@ -5,7 +5,11 @@ import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import enMessages from "../client/locales/en.json";
 import { WorkspaceHandoffBriefSchema } from "../shared/contracts.js";
-import { makeWorkspaceKey, type SidebarWorkspaceItem } from "../shared/sidebar-model.js";
+import {
+  makeWorkspaceKey,
+  type SidebarSortBy,
+  type SidebarWorkspaceItem,
+} from "../shared/sidebar-model.js";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -131,12 +135,17 @@ function flattenStyle(style: unknown): Record<string, unknown> {
   return typeof style === "object" ? (style as Record<string, unknown>) : {};
 }
 
-function renderRow(item: SidebarWorkspaceItem, active = false): TestRenderer.ReactTestRenderer {
+function renderRow(
+  item: SidebarWorkspaceItem,
+  active = false,
+  sortBy?: SidebarSortBy,
+): TestRenderer.ReactTestRenderer {
   let renderer!: TestRenderer.ReactTestRenderer;
   act(() => {
     renderer = TestRenderer.create(
       React.createElement(SidebarWorkspaceRow, {
         item,
+        sortBy,
         active,
         isMenuOpen: false,
         actingMemberId: "jerry",
@@ -562,5 +571,23 @@ describe("SidebarWorkspaceRow status rail and leading indicator priorities", () 
     const tightBelow = computeFloatingMenuPlacement(200, 80, 440);
     expect(tightBelow.openUpward).toBe(false);
     expect(tightBelow.maxHeight).toBe(190);
+  });
+
+  it("displays lastInteractionAtMs relative time in recent sort mode and lastActivityAtMs in other modes", () => {
+    const nowMs = 1_700_000_010_000;
+    const item = makeRowItem({
+      lastActivityAtMs: nowMs - 2 * 60_000, // 2m ago
+      lastInteractionAtMs: nowMs - 3 * 3_600_000, // 3h ago
+    });
+
+    const recentTree = renderRow(item, false, "recent");
+    mounted.push(recentTree);
+    expect(collectTextContent(recentTree.root)).toContain("3h");
+    expect(collectTextContent(recentTree.root)).not.toContain("2m");
+
+    const nameTree = renderRow(item, false, "name");
+    mounted.push(nameTree);
+    expect(collectTextContent(nameTree.root)).toContain("2m");
+    expect(collectTextContent(nameTree.root)).not.toContain("3h");
   });
 });

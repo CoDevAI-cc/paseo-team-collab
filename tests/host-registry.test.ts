@@ -630,6 +630,9 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
             ],
             labelColors: [{ name: "WT", color: "emerald" }],
             savedViews: initialViews,
+            workspaceInteractions: [
+              { workspaceId: "ws_1", lastPermissionAt: "2026-11-28T09:00:00.000Z" },
+            ],
           };
         }
         // Partial snapshot omitting labelColors and savedViews
@@ -643,6 +646,9 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
               commitPushBlocked: false,
               blockReason: "none",
             },
+          ],
+          workspaceInteractions: [
+            { workspaceId: "ws_2", lastPermissionAt: "2026-11-28T10:30:00.000Z" },
           ],
         };
       },
@@ -664,6 +670,10 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
     expect(afterPartial?.workspaceGuards.map((g) => g.workspaceId).sort()).toEqual([
       "ws_1",
       "ws_2",
+    ]);
+    expect(afterPartial?.workspaceInteractions).toEqual([
+      { workspaceId: "ws_1", lastPermissionAt: "2026-11-28T09:00:00.000Z" },
+      { workspaceId: "ws_2", lastPermissionAt: "2026-11-28T10:30:00.000Z" },
     ]);
     expect(afterPartial?.labelColors).toEqual([{ name: "WT", color: "emerald" }]);
     expect(afterPartial?.savedViews).toEqual(initialViews);

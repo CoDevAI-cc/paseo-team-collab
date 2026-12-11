@@ -53,6 +53,7 @@ import {
   type TurnStopKind,
   type WorkspaceGuardState,
   type WorkspaceHandoffBrief,
+  type WorkspaceInteractionBrief,
   type WorkspaceOwnerMetadata,
   type WorkspaceSoundOverride,
   type WorkspaceUsageBrief,
@@ -1785,6 +1786,7 @@ interface WorkspaceTriageAccumulator {
   activeTurnStartedAt: string | null;
   resultSummary: string | null;
   resultSummaryFromUnread: boolean;
+  lastUserMessageAt: string | null;
 }
 
 function createEmptyWorkspaceTriageAccumulator(): WorkspaceTriageAccumulator {
@@ -1805,6 +1807,7 @@ function createEmptyWorkspaceTriageAccumulator(): WorkspaceTriageAccumulator {
     activeTurnStartedAt: null,
     resultSummary: null,
     resultSummaryFromUnread: false,
+    lastUserMessageAt: null,
   };
 }
 
@@ -1906,6 +1909,14 @@ export function buildTriageSummaryByWorkspaceKey(
       }
     }
 
+    if (!item.isSubagent && item.lastUserMessageAt) {
+      const candidateMs = parseIsoMs(item.lastUserMessageAt);
+      const currentMs = parseIsoMs(bucket.lastUserMessageAt);
+      if (candidateMs > currentMs) {
+        bucket.lastUserMessageAt = item.lastUserMessageAt;
+      }
+    }
+
     bucket.cacheWarmth = mergeEarliestCacheWarmth(bucket.cacheWarmth, item.cacheWarmth, nowMs);
   }
 
@@ -1966,6 +1977,7 @@ export function buildTriageSummaryByWorkspaceKey(
       todoProgress: b.todoProgress,
       activeTurnStartedAt: b.activeTurnStartedAt,
       resultSummary: b.resultSummary,
+      lastUserMessageAt: b.lastUserMessageAt,
     });
   }
 
@@ -2073,6 +2085,7 @@ export function reconcileWorkspaceTriageSummary(
     todoProgress: baseTriage?.todoProgress ?? null,
     activeTurnStartedAt: baseTriage?.activeTurnStartedAt ?? null,
     resultSummary: baseTriage?.resultSummary ?? handoff?.resultSummary ?? null,
+    lastUserMessageAt: baseTriage?.lastUserMessageAt ?? null,
   };
 }
 
@@ -2202,6 +2215,7 @@ export interface BuildSidebarWorkspaceItemParams {
   baseTriage: SidebarWorkspaceTriageSummary | null;
   wsHandoff: WorkspaceHandoffBrief | null;
   wsBudget: BudgetStatusEntry | null;
+  wsInteraction?: WorkspaceInteractionBrief | null;
   pinned: boolean;
 }
 
@@ -2223,6 +2237,7 @@ export function buildSidebarWorkspaceItem(
     baseTriage,
     wsHandoff,
     wsBudget,
+    wsInteraction,
     pinned,
   } = params;
 
@@ -2342,6 +2357,17 @@ export function buildSidebarWorkspaceItem(
   ]);
   const lastActivityAtMs =
     substantiveActivityAtMs || createdAtMs || maxTimestampMs([liveRemote?.activityAt]);
+
+  // "Latest interaction" ordering only advances on human-initiated signals
+  // (prompt/message/question reply or explicit permission approval/denial),
+  // ignoring agent-only turn completion, subagents, focus clicks, and policy guards.
+  const humanInteractionAtMs = maxTimestampMs([
+    liveRemote?.lastUserMessageAt,
+    projected?.lastPromptAt,
+    baseTriage?.lastUserMessageAt,
+    wsInteraction?.lastPermissionAt,
+  ]);
+  const lastInteractionAtMs = humanInteractionAtMs || createdAtMs || lastActivityAtMs;
 
   const effectiveBudget = wsBudget ?? usage?.budgetStatus ?? null;
   const triage = reconcileWorkspaceTriageSummary({
@@ -2464,6 +2490,7 @@ export function buildSidebarWorkspaceItem(
     labels,
     createdAtMs,
     lastActivityAtMs,
+    lastInteractionAtMs,
     pinned,
     projectKind,
     gitStateKnown,
@@ -2713,6 +2740,7 @@ export function sidebarWorkspaceItemsEqual(
   if (
     a.key !== b.key ||
     a.lastActivityAtMs !== b.lastActivityAtMs ||
+    a.lastInteractionAtMs !== b.lastInteractionAtMs ||
     a.agentStatus !== b.agentStatus ||
     a.pinned !== b.pinned ||
     a.runningAgentCount !== b.runningAgentCount
@@ -3159,6 +3187,7 @@ export function useAggregatedSidebarWorkspaces(
     mergedSavedViews,
     hasHostSavedViews,
     usageByHostAndWs,
+    interactionByHostAndWs,
     guardByHostAndWs,
     handoffByHostAndWs,
     wsBudgetByHostAndWs,
@@ -3173,6 +3202,7 @@ export function useAggregatedSidebarWorkspaces(
     const memberBudgetMap = new Map<string, Map<string, BudgetStatusEntry>>();
     const labelColorsMap = new Map<string, ReadonlyMap<string, IdentityColor>>();
     const usageMap = new Map<string, ReadonlyMap<string, WorkspaceUsageBrief>>();
+    const interactionMap = new Map<string, Map<string, WorkspaceInteractionBrief>>();
     const guardMap = new Map<string, ReadonlyMap<string, WorkspaceGuardState>>();
     const handoffMap = new Map<string, Map<string, WorkspaceHandoffBrief>>();
     const wsBudgetMap = new Map<string, Map<string, BudgetStatusEntry>>();
@@ -3204,6 +3234,11 @@ export function useAggregatedSidebarWorkspaces(
         entry.hostId,
         new Map(snap.workspaceUsage.map((item) => [item.workspaceId, item])),
       );
+      const hostInteractions = new Map<string, WorkspaceInteractionBrief>();
+      for (const item of snap.workspaceInteractions ?? []) {
+        hostInteractions.set(item.workspaceId, item);
+      }
+      interactionMap.set(entry.hostId, hostInteractions);
       guardMap.set(
         entry.hostId,
         new Map(snap.workspaceGuards.map((item) => [item.workspaceId, item])),
@@ -3249,7 +3284,7 @@ export function useAggregatedSidebarWorkspaces(
       }
     }
 
-    // Merge fresher triage handoffs & budget statuses when available
+    // Merge fresher triage handoffs, interactions & budget statuses when available
     for (const h of federatedTriage?.handoffs ?? []) {
       let map = handoffMap.get(h.hostId);
       if (!map) {
@@ -3257,6 +3292,20 @@ export function useAggregatedSidebarWorkspaces(
         handoffMap.set(h.hostId, map);
       }
       map.set(h.workspaceId, h);
+    }
+    for (const inter of federatedTriage?.workspaceInteractions ?? []) {
+      let map = interactionMap.get(inter.hostId);
+      if (!map) {
+        map = new Map();
+        interactionMap.set(inter.hostId, map);
+      }
+      const prev = map.get(inter.workspaceId);
+      if (!prev || parseIsoMs(inter.lastPermissionAt) >= parseIsoMs(prev.lastPermissionAt)) {
+        map.set(inter.workspaceId, {
+          workspaceId: inter.workspaceId,
+          lastPermissionAt: inter.lastPermissionAt,
+        });
+      }
     }
     for (const b of federatedTriage?.budgetStatuses ?? []) {
       if (b.scopeKind === "member") {
@@ -3297,6 +3346,7 @@ export function useAggregatedSidebarWorkspaces(
       mergedSavedViews: nextMergedSavedViews,
       hasHostSavedViews: hostSavedViewLists.length > 0,
       usageByHostAndWs: usageMap,
+      interactionByHostAndWs: interactionMap,
       guardByHostAndWs: guardMap,
       handoffByHostAndWs: handoffMap,
       wsBudgetByHostAndWs: wsBudgetMap,
@@ -3307,6 +3357,7 @@ export function useAggregatedSidebarWorkspaces(
   }, [
     federatedTriage?.budgetStatuses,
     federatedTriage?.handoffs,
+    federatedTriage?.workspaceInteractions,
     localHostIds,
     onlineHostSet,
     optimisticVer,
@@ -3403,6 +3454,7 @@ export function useAggregatedSidebarWorkspaces(
         baseTriage: triageByWorkspaceKey.get(key) ?? null,
         wsHandoff: handoffByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
         wsBudget: wsBudgetByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
+        wsInteraction: interactionByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
         pinned: pinnedSet.has(key),
       });
       const prev = prevByKey.get(key);
@@ -3429,6 +3481,7 @@ export function useAggregatedSidebarWorkspaces(
     guardByHostAndWs,
     handoffByHostAndWs,
     hostLabelMap,
+    interactionByHostAndWs,
     optimisticVer,
     pinnedSet,
     policiesByHost,

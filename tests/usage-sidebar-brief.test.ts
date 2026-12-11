@@ -424,4 +424,58 @@ describe("UsageLedger.querySidebarBriefs & teamCollabSidebarSnapshotRpc", () => 
       await cleanup();
     }
   });
+
+  it("queries human permission interactions while excluding policy_guard blocks and supporting zero-turn workspaces", () => {
+    const ledger = new UsageLedger({ dataDir });
+
+    // Human native approval on ws_zero_turns (no turn_events rows)
+    ledger.recordPermissionAudit({
+      requestId: "req_native_allow",
+      agentId: "ag_1",
+      workspaceId: "ws_zero_turns",
+      behavior: "allow",
+      actorSource: "native_session",
+      actorId: "alice",
+      actorName: "Alice",
+      timestamp: "2026-12-01T09:00:00.000Z",
+    });
+    // Later in-place UI denial on ws_mixed
+    ledger.recordPermissionAudit({
+      requestId: "req_ui_deny",
+      agentId: "ag_2",
+      workspaceId: "ws_mixed",
+      behavior: "deny",
+      actorSource: "in_place_ui",
+      actorId: "bob",
+      actorName: "Bob",
+      timestamp: "2026-12-01T10:30:00.000Z",
+    });
+    // Policy guard block on ws_guard_only must be excluded
+    ledger.recordPermissionAudit({
+      requestId: "req_guard_block",
+      agentId: "ag_3",
+      workspaceId: "ws_guard_only",
+      behavior: "deny",
+      actorSource: "policy_guard",
+      command: "git push",
+      reason: "unclaimed",
+      timestamp: "2026-12-01T12:00:00.000Z",
+    });
+
+    const full = ledger.querySidebarBriefs({
+      referenceNowMs: Date.parse("2026-12-01T12:00:00.000Z"),
+    });
+    expect(full.workspaceInteractions).toEqual([
+      { workspaceId: "ws_mixed", lastPermissionAt: "2026-12-01T10:30:00.000Z" },
+      { workspaceId: "ws_zero_turns", lastPermissionAt: "2026-12-01T09:00:00.000Z" },
+    ]);
+
+    const filtered = ledger.queryWorkspaceInteractionBriefs(["ws_zero_turns", "ws_guard_only"]);
+    expect(filtered).toEqual([
+      { workspaceId: "ws_zero_turns", lastPermissionAt: "2026-12-01T09:00:00.000Z" },
+    ]);
+
+    expect(ledger.queryWorkspaceInteractionBriefs([])).toEqual([]);
+    ledger.close();
+  });
 });

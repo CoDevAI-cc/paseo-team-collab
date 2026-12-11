@@ -83,6 +83,7 @@ import {
   resolveSectionTopWorkspace,
   resolveSectionUrgency,
   resolveWorkspaceAncestorCollapseIds,
+  resolveWorkspaceInteractionAtMs,
   setSectionIdsCollapsed,
   UNCATEGORIZED_PROJECT_KEY,
   type SidebarGroupBy,
@@ -1181,8 +1182,12 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   );
 
   const latestSectionItem = useMemo(
-    () => findLatestSectionItem(sections, activeWorkspaceKey),
-    [activeWorkspaceKey, sections],
+    () =>
+      findLatestSectionItem(sections, activeWorkspaceKey, {
+        timestampOf: (it) =>
+          prefs.sortBy === "recent" ? resolveWorkspaceInteractionAtMs(it) : it.lastActivityAtMs,
+      }),
+    [activeWorkspaceKey, prefs.sortBy, sections],
   );
   const latestSection = useMemo(
     () =>
@@ -1986,6 +1991,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               <SidebarWorkspaceRow
                 key={wsItem.key}
                 item={wsItem}
+                sortBy={prefs.sortBy}
                 sectionId={sectionId}
                 active={wsItem.key === activeWorkspaceKey}
                 isMenuOpen={isRowMenuOpen}
@@ -2072,6 +2078,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       prefs.labelLimit,
       prefs.manualOrder,
       prefs.rowHeight,
+      prefs.sortBy,
       prefs.textSize,
       prefs.titleLines,
       setActiveRowNode,

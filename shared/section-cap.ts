@@ -75,18 +75,23 @@ export function capSectionItems<T>(
  * Find the section holding the most recently active workspace so the sidebar
  * can offer a "Latest" jump when that row is collapsed, capped, or scrolled away.
  */
-export function findLatestSectionItem(
-  sections: readonly { id: string; items: readonly { key: string; lastActivityAtMs: number }[] }[],
+export function findLatestSectionItem<
+  T extends { readonly key: string; readonly lastActivityAtMs: number },
+>(
+  sections: readonly { id: string; items: readonly T[] }[],
   excludeKey: string | null,
+  options?: { timestampOf?: (item: T) => number },
 ): { key: string; sectionId: string } | null {
+  const timestampOf = options?.timestampOf ?? ((item: T) => item.lastActivityAtMs);
   let best: { key: string; sectionId: string; at: number } | null = null;
   for (const section of sections) {
     for (const item of section.items) {
       if (item.key === excludeKey) {
         continue;
       }
-      if (best === null || item.lastActivityAtMs > best.at) {
-        best = { key: item.key, sectionId: section.id, at: item.lastActivityAtMs };
+      const at = timestampOf(item);
+      if (best === null || at > best.at) {
+        best = { key: item.key, sectionId: section.id, at };
       }
     }
   }

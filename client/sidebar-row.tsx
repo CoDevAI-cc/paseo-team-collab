@@ -67,8 +67,10 @@ import {
   isActionableCommitBlock,
   requiresTeammateRunningConfirmation,
   resolveWorkspaceHandoffSignal,
+  resolveWorkspaceInteractionAtMs,
   resolveWorkspaceRunningState,
   resolveWorkspaceStatusBucket,
+  type SidebarSortBy,
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
 import {
@@ -187,6 +189,7 @@ interface MeasurableView {
 
 export interface SidebarWorkspaceRowProps {
   item: SidebarWorkspaceItem;
+  sortBy?: SidebarSortBy;
   sectionId?: string;
   active: boolean;
   isMenuOpen: boolean;
@@ -345,6 +348,7 @@ export function useSharedClockNowMs(intervalMs: number, disabled = false): numbe
 
 export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   item,
+  sortBy = "recent",
   sectionId = "",
   active,
   isMenuOpen,
@@ -1373,8 +1377,10 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     rowBackground = theme.colors.surface1;
   }
 
+  const displayTimestampMs =
+    sortBy === "recent" ? resolveWorkspaceInteractionAtMs(item) : item.lastActivityAtMs;
   const relativeTime = useMemo(() => {
-    const parts = computeRelativeTimeParts(item.lastActivityAtMs, nowMs);
+    const parts = computeRelativeTimeParts(displayTimestampMs, nowMs);
     if (!parts) return null;
     switch (parts.unit) {
       case "now":
@@ -1386,7 +1392,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
       case "days":
         return t("sidebarRow.timeDays", { count: parts.count });
     }
-  }, [item.lastActivityAtMs, nowMs, t]);
+  }, [displayTimestampMs, nowMs, t]);
 
   const showKebab =
     !batchSelectMode &&

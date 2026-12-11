@@ -2467,4 +2467,198 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
       blockReason: "none",
     });
   });
+
+  it("advances lastInteractionAtMs only on human prompts, non-subagent triage user messages, and permission approvals", () => {
+    const agentInfo = aggregateWorkspaceAgents([
+      {
+        id: "ag_main",
+        parentAgentId: null,
+        provider: "antigravity",
+        model: "gemini-4-hydrogen",
+        thinkingOptionId: null,
+        status: "idle",
+        attentionReason: null,
+        lastActivityAt: "2026-12-01T11:30:00.000Z",
+        updatedAt: "2026-12-01T12:00:00.000Z",
+        createdAt: "2026-12-01T07:00:00.000Z",
+        owner: null,
+      },
+    ]);
+
+    const item = buildSidebarWorkspaceItem({
+      hostId: "srv_m4",
+      workspaceId: "ws_human_vs_agent",
+      hostName: "m4",
+      teamCollabEnabledOnHost: true,
+      projected: {
+        id: "ws_human_vs_agent",
+        hostId: "srv_m4",
+        title: "Human vs Agent",
+        defaultName: "human-vs-agent",
+        projectId: "proj_1",
+        projectName: "Paseo",
+        projectKind: "git",
+        branch: "feat/interact",
+        directory: "/repo/.wt/interact",
+        kind: "worktree",
+        indicator: "done",
+        labels: [],
+        createdAt: "2026-12-01T07:00:00.000Z",
+        lastPromptAt: "2026-12-01T09:00:00.000Z",
+        statusEnteredAt: "2026-12-01T12:45:00.000Z",
+      },
+      liveRemote: makeWorkspaceEntry("ws_human_vs_agent", {
+        createdAt: "2026-12-01T07:00:00.000Z",
+        activityAt: "2026-12-01T12:55:00.000Z",
+        lastUserMessageAt: "2026-12-01T08:30:00.000Z",
+      }),
+      agentInfo,
+      usage: {
+        workspaceId: "ws_human_vs_agent",
+        turns: 2,
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        outputTokens: 50,
+        totalCostUsd: 0.01,
+        todayCostUsd: 0.01,
+        commitCount: 0,
+        lastTurnAt: "2026-12-01T11:45:00.000Z",
+        lastPrUrl: null,
+      },
+      hostPolicies: null,
+      baseGuard: null,
+      baseTriage: {
+        permissionCount: 0,
+        questionCount: 0,
+        errorCount: 0,
+        liveIssueCount: 0,
+        unreadCount: 0,
+        delegatedRunningCount: 0,
+        totalActionableCount: 0,
+        topUrgencyBadge: null,
+        cacheWarmth: null,
+        handoff: null,
+        budgetStatus: null,
+        lastUserMessageAt: "2026-12-01T09:30:00.000Z",
+      },
+      wsHandoff: null,
+      wsBudget: null,
+      wsInteraction: {
+        workspaceId: "ws_human_vs_agent",
+        lastPermissionAt: "2026-12-01T10:15:00.000Z",
+      },
+      pinned: false,
+    });
+
+    // Agent/usage activity is at 11:45, but human interaction stays at 10:15 (permission approval)
+    expect(item.lastActivityAtMs).toBe(Date.parse("2026-12-01T11:45:00.000Z"));
+    expect(item.lastInteractionAtMs).toBe(Date.parse("2026-12-01T10:15:00.000Z"));
+
+    // Falling back to createdAtMs when only agent turns/activity exist (no human prompt or approval)
+    const botItem = buildSidebarWorkspaceItem({
+      hostId: "srv_m4",
+      workspaceId: "ws_bot_only",
+      hostName: "m4",
+      teamCollabEnabledOnHost: true,
+      projected: null,
+      liveRemote: makeWorkspaceEntry("ws_bot_only", {
+        createdAt: "2026-12-01T06:00:00.000Z",
+        activityAt: "2026-12-01T12:55:00.000Z",
+        lastUserMessageAt: null,
+      }),
+      agentInfo,
+      usage: {
+        workspaceId: "ws_bot_only",
+        turns: 1,
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        outputTokens: 50,
+        totalCostUsd: 0.01,
+        todayCostUsd: 0.01,
+        commitCount: 0,
+        lastTurnAt: "2026-12-01T12:40:00.000Z",
+        lastPrUrl: null,
+      },
+      hostPolicies: null,
+      baseGuard: null,
+      baseTriage: null,
+      wsHandoff: null,
+      wsBudget: null,
+      wsInteraction: null,
+      pinned: false,
+    });
+    expect(botItem.lastActivityAtMs).toBe(Date.parse("2026-12-01T12:40:00.000Z"));
+    expect(botItem.lastInteractionAtMs).toBe(Date.parse("2026-12-01T06:00:00.000Z"));
+
+    // Subagent triage lastUserMessageAt must not pollute workspace human interaction timestamp
+    const baseTriageItem = {
+      hostId: "srv_m4",
+      hostLabel: "m4",
+      basicMode: false,
+      parentAgentId: null,
+      activeChildCount: 0,
+      title: "Agent",
+      provider: "claude",
+      model: "sonnet-4",
+      branch: "feat/interact",
+      status: "running" as const,
+      owner: null,
+      stage: "running" as const,
+      priority: 50,
+      attentionReason: null,
+      requiresAttention: false,
+      stopKind: null,
+      asksUser: false,
+      nudgeKind: null,
+      nudgeQuote: null,
+      quotaResetAt: null,
+      liveIssue: null,
+      todoProgress: null,
+      pendingPermissions: [],
+      promptPreview: null,
+      resultSummary: null,
+      changedFiles: null,
+      toolCallCount: 0,
+      prUrl: null,
+      cacheWarmth: null,
+      lastActivityAt: "2026-12-01T12:50:00.000Z",
+      lastTurnEndedAt: null,
+      activeTurnId: "turn_1",
+      isRead: true,
+      isSnoozed: false,
+      snoozeUntil: null,
+      acknowledgedIssueKey: null,
+    };
+    const triageSummary = buildTriageSummaryByWorkspaceKey({
+      items: [
+        {
+          ...baseTriageItem,
+          agentId: "ag_sub",
+          parentAgentId: "ag_main",
+          workspaceId: "ws_sub_test",
+          isSubagent: true,
+          lastUserMessageAt: "2026-12-01T12:50:00.000Z",
+        },
+        {
+          ...baseTriageItem,
+          agentId: "ag_main",
+          workspaceId: "ws_sub_test",
+          isSubagent: false,
+          priority: 40,
+          lastUserMessageAt: "2026-12-01T08:00:00.000Z",
+        },
+      ],
+      cacheWarmth: [],
+    });
+    expect(triageSummary.get(makeWorkspaceKey("srv_m4", "ws_sub_test"))?.lastUserMessageAt).toBe(
+      "2026-12-01T08:00:00.000Z",
+    );
+
+    // Structural comparator detects lastInteractionAtMs changes
+    const updatedInteractionItem = {
+      ...item,
+      lastInteractionAtMs: Date.parse("2026-12-01T11:00:00.000Z"),
+    };
+    expect(sidebarWorkspaceItemsEqual(item, updatedInteractionItem)).toBe(false);
+  });
 });

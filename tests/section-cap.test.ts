@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { capSectionItems, cutoffOf } from "../shared/section-cap.js";
+import { capSectionItems, cutoffOf, findLatestSectionItem } from "../shared/section-cap.js";
 
 interface StubItem {
   key: string;
@@ -52,5 +52,34 @@ describe("section-cap", () => {
 
     expect(res.visible.map((i) => i.key)).toEqual(["recent", "old-pinned"]);
     expect(res.hiddenCount).toBe(1);
+  });
+
+  it("finds latest section item using custom timestampOf selector", () => {
+    const sections = [
+      {
+        id: "sec_a",
+        items: [
+          { key: "ws_bg", lastActivityAtMs: 900, lastInteractionAtMs: 100 },
+          { key: "ws_active", lastActivityAtMs: 200, lastInteractionAtMs: 800 },
+        ],
+      },
+      {
+        id: "sec_b",
+        items: [{ key: "ws_human", lastActivityAtMs: 300, lastInteractionAtMs: 500 }],
+      },
+    ];
+
+    expect(findLatestSectionItem(sections, "ws_active")).toEqual({
+      key: "ws_bg",
+      sectionId: "sec_a",
+    });
+    expect(
+      findLatestSectionItem(sections, "ws_active", {
+        timestampOf: (item) => item.lastInteractionAtMs,
+      }),
+    ).toEqual({
+      key: "ws_human",
+      sectionId: "sec_b",
+    });
   });
 });

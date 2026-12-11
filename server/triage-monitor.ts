@@ -1527,6 +1527,9 @@ export class TriageMonitor {
       filteredWorkspaces,
       blockingByWorkspace,
     );
+    const workspaceInteractions = this.usageLedger.queryWorkspaceInteractionBriefs(
+      filterWsSet ? Array.from(filterWsSet) : undefined,
+    );
     const budgetStatuses = this.computeBudgetStatuses(nowMs);
     this.lastFullComputeAtMs = nowMs;
 
@@ -1539,6 +1542,7 @@ export class TriageMonitor {
       monitorActive: this.isMonitorActive(),
       items,
       handoffs,
+      workspaceInteractions,
       cacheWarmth: cacheWarmthList,
       budgetStatuses,
       counts,
