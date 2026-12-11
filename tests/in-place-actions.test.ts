@@ -440,10 +440,29 @@ describe("in-place permission approval, quick reply guards & handoff brief forma
     expect(keyLive).toBe("turn_99:loop:Edit");
   });
 
-  it("records in_place_ui permission audit on host and succeeds even if audit RPC rejects", async () => {
+  it("records in_place_ui permission audit on host, triggers targeted snapshot refresh, and succeeds even if audit RPC rejects", async () => {
     const auditSpy = vi.fn(async () => ({
       recorded: true,
       auditId: "aud_perm_1",
+    }));
+    const fetchSnapshotSpy = vi.fn(async () => ({
+      hostId: "srv_perm_audit",
+      generatedAt: "2026-11-30T08:00:00.000Z",
+      teamName: "Team",
+      members: [],
+      workspaces: [],
+      memberToday: [],
+      workspaceUsage: [],
+      workspaceInteractions: [
+        { workspaceId: "ws_p1", lastPermissionAt: "2026-12-01T10:00:00.000Z" },
+      ],
+      workspaceGuards: [],
+      policies: {
+        enforceWorktreeOnCreate: false,
+        blockUnclaimedGitCommitPush: false,
+        allowSharedLocalCheckoutCommit: false,
+        retentionDays: 90,
+      },
     }));
     const reg = registerTeamCollabHost({
       hostId: "srv_perm_audit",
@@ -453,22 +472,7 @@ describe("in-place permission approval, quick reply guards & handoff brief forma
         gitConfigured: true,
         isWorktree: true,
       }),
-      fetchSnapshot: async () => ({
-        hostId: "srv_perm_audit",
-        generatedAt: "2026-11-30T08:00:00.000Z",
-        teamName: "Team",
-        members: [],
-        workspaces: [],
-        memberToday: [],
-        workspaceUsage: [],
-        workspaceGuards: [],
-        policies: {
-          enforceWorktreeOnCreate: false,
-          blockUnclaimedGitCommitPush: false,
-          allowSharedLocalCheckoutCommit: false,
-          retentionDays: 90,
-        },
-      }),
+      fetchSnapshot: fetchSnapshotSpy,
       recordPermissionAudit: auditSpy,
       openUsageScreen: () => {},
       openSettingsScreen: () => {},
@@ -523,6 +527,7 @@ describe("in-place permission approval, quick reply guards & handoff brief forma
         crossMemberChoice: "act_only",
       });
       expect(res.status).toBe("ok");
+      expect(fetchSnapshotSpy).toHaveBeenCalledWith(["ws_p1"]);
       expect(auditSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           requestId: "req_p1",

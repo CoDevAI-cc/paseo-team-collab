@@ -31,7 +31,7 @@ import {
   type PermissionResponsePayload,
 } from "../shared/permission-view.js";
 import { redactSecrets } from "../shared/turn-classifier.js";
-import { getTeamCollabHostEntry } from "./host-registry.js";
+import { getTeamCollabHostEntry, refreshHostSnapshot } from "./host-registry.js";
 import { messages } from "./messages.js";
 import { assignCrossHostWorkspace } from "./remote-workspaces.js";
 import { ActionButton, monoFontFamily, StatusTag } from "./ui-primitives.js";
@@ -279,6 +279,9 @@ export async function executeSafeInPlacePermission(params: {
       });
 
     const after = await handle.refresh().catch(() => null);
+    if (params.workspaceId) {
+      void refreshHostSnapshot(params.hostId, [params.workspaceId]).catch(() => {});
+    }
     const stillPending = Boolean(
       after?.agent?.pendingPermissions?.some((req) => req.id === params.requestId),
     );

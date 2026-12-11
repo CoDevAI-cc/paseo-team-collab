@@ -1477,6 +1477,12 @@ export const WorkspaceUsageBriefSchema = z.object({
 });
 export type WorkspaceUsageBrief = z.infer<typeof WorkspaceUsageBriefSchema>;
 
+export const WorkspaceInteractionBriefSchema = z.object({
+  workspaceId: z.string(),
+  lastPermissionAt: z.string().nullable().default(null),
+});
+export type WorkspaceInteractionBrief = z.infer<typeof WorkspaceInteractionBriefSchema>;
+
 export const MemberTodayBriefSchema = z.object({
   ownerId: z.string(),
   turnsToday: z.number().int().nonnegative(),
@@ -1564,6 +1570,7 @@ export const teamCollabSidebarSnapshotRpc = defineRpc({
     policies: TeamCollabPoliciesSchema,
     memberToday: z.array(MemberTodayBriefSchema),
     workspaceUsage: z.array(WorkspaceUsageBriefSchema),
+    workspaceInteractions: z.array(WorkspaceInteractionBriefSchema).optional(),
     workspaceGuards: z.array(WorkspaceGuardStateSchema),
     budgetStatuses: z.array(BudgetStatusEntrySchema).optional(),
     handoffs: z.array(WorkspaceHandoffBriefSchema).optional(),
@@ -1607,6 +1614,7 @@ export const teamCollabTriageSnapshotRpc = defineRpc({
     monitorActive: z.boolean().default(false),
     items: z.array(TriageItemSchema).default([]),
     handoffs: z.array(WorkspaceHandoffBriefSchema).default([]),
+    workspaceInteractions: z.array(WorkspaceInteractionBriefSchema).optional(),
     cacheWarmth: z.array(CacheWarmthEntrySchema).default([]),
     budgetStatuses: z.array(BudgetStatusEntrySchema).default([]),
     counts: TriageCountsSchema.default({

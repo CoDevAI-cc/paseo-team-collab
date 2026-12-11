@@ -578,16 +578,23 @@ function mergePartialSnapshot(
 
   const updatedIds = new Set(workspaceIds);
   const usageMap = new Map(previous.workspaceUsage.map((u) => [u.workspaceId, u]));
+  const interactionMap = new Map(
+    (previous.workspaceInteractions ?? []).map((item) => [item.workspaceId, item]),
+  );
   const guardMap = new Map(previous.workspaceGuards.map((g) => [g.workspaceId, g]));
   const handoffMap = new Map((previous.handoffs ?? []).map((h) => [h.workspaceId, h]));
 
   for (const id of updatedIds) {
     usageMap.delete(id);
+    interactionMap.delete(id);
     guardMap.delete(id);
     handoffMap.delete(id);
   }
   for (const u of incoming.workspaceUsage) {
     usageMap.set(u.workspaceId, u);
+  }
+  for (const item of incoming.workspaceInteractions ?? []) {
+    interactionMap.set(item.workspaceId, item);
   }
   for (const g of incoming.workspaceGuards) {
     guardMap.set(g.workspaceId, g);
@@ -601,6 +608,10 @@ function mergePartialSnapshot(
     incoming.handoffs !== undefined || previous.handoffs !== undefined
       ? Array.from(handoffMap.values())
       : undefined;
+  const mergedInteractions =
+    incoming.workspaceInteractions !== undefined || previous.workspaceInteractions !== undefined
+      ? Array.from(interactionMap.values())
+      : undefined;
   const mergedLabelColors = incoming.labelColors ?? previous.labelColors;
   const mergedSavedViews = incoming.savedViews ?? previous.savedViews;
 
@@ -610,6 +621,7 @@ function mergePartialSnapshot(
     policies: incoming.policies,
     memberToday: incoming.memberToday,
     workspaceUsage: Array.from(usageMap.values()),
+    ...(mergedInteractions !== undefined ? { workspaceInteractions: mergedInteractions } : {}),
     workspaceGuards: Array.from(guardMap.values()),
     ...(mergedBudgetStatuses !== undefined ? { budgetStatuses: mergedBudgetStatuses } : {}),
     ...(mergedHandoffs !== undefined ? { handoffs: mergedHandoffs } : {}),

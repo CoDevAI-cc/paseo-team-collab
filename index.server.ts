@@ -800,7 +800,8 @@ export default function contribute(
         attempt += 1
       ) {
         const versionAtRead = snapshotCache.briefsVersion;
-        const { memberToday, workspaceUsage } = usageLedger.querySidebarBriefs();
+        const { memberToday, workspaceUsage, workspaceInteractions } =
+          usageLedger.querySidebarBriefs();
         const budgetStatuses = triageMonitor.computeBudgetStatuses();
         const handoffs = await triageMonitor.buildWorkspaceHandoffBriefs(
           snapshotCache.activeWorkspaces,
@@ -812,6 +813,7 @@ export default function contribute(
           ...snapshotCache.value,
           memberToday,
           workspaceUsage,
+          workspaceInteractions,
           budgetStatuses,
           handoffs,
         };
@@ -867,7 +869,7 @@ export default function contribute(
     const policies = getPolicies();
     const members = secretStore.getEffectiveRoster(cachedSettings.members);
     const briefsEpochAtQuery = briefsEpoch;
-    const { memberToday, workspaceUsage } = usageLedger.querySidebarBriefs({
+    const { memberToday, workspaceUsage, workspaceInteractions } = usageLedger.querySidebarBriefs({
       workspaceIds: requestedWorkspaceIds,
     });
     const workspaceGuards = await Promise.all(
@@ -884,6 +886,7 @@ export default function contribute(
       policies,
       memberToday,
       workspaceUsage,
+      workspaceInteractions,
       workspaceGuards,
       budgetStatuses,
       handoffs,
@@ -1668,6 +1671,10 @@ export default function contribute(
       filePath: input.filePath ?? null,
       toolName: input.toolName ?? null,
     });
+    if (event.category === "permission") {
+      markSnapshotBriefsDirty();
+      triageMonitor.bumpRevision();
+    }
     return {
       recorded: true,
       auditId: event.auditId,
@@ -2045,7 +2052,7 @@ export default function contribute(
               behavior: "allow",
             }));
 
-        usageLedger.recordPermissionAudit({
+        const event = usageLedger.recordPermissionAudit({
           requestId: payload.requestId,
           agentId: payload.agent.id,
           workspaceId,
@@ -2061,6 +2068,10 @@ export default function contribute(
           filePath: meta?.filePath ?? null,
           toolName: meta?.toolName ?? null,
         });
+        if (event.category === "permission") {
+          markSnapshotBriefsDirty();
+          triageMonitor.bumpRevision();
+        }
       } catch (error) {
         console.warn("[TeamCollab] Failed to record agent.permission.after audit:", error);
       }

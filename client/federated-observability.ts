@@ -31,6 +31,7 @@ import {
   type UsageExportScope,
   type UsageTotals,
   type WorkspaceHandoffBrief,
+  type WorkspaceInteractionBrief,
   type WorkspaceUsageDetail,
 } from "../shared/contracts.js";
 import { extractAgentHarnessSnapshot } from "../shared/flow-board-model.js";
@@ -64,6 +65,11 @@ export interface FederatedWorkspaceHandoff extends WorkspaceHandoffBrief {
   hostLabel: string;
 }
 
+export interface FederatedWorkspaceInteraction extends WorkspaceInteractionBrief {
+  hostId: string;
+  hostLabel: string;
+}
+
 export interface FederatedBudgetStatus extends BudgetStatusEntry {
   hostId: string;
   hostLabel: string;
@@ -77,6 +83,7 @@ export interface FederatedCacheWarmth extends CacheWarmthEntry {
 export interface FederatedTriageResult {
   items: FederatedTriageItem[];
   handoffs: FederatedWorkspaceHandoff[];
+  workspaceInteractions?: FederatedWorkspaceInteraction[];
   cacheWarmth: FederatedCacheWarmth[];
   budgetStatuses: FederatedBudgetStatus[];
   counts: TriageCounts;
@@ -391,6 +398,7 @@ async function buildBasicFallbackForHost(params: {
 }): Promise<{
   items: FederatedTriageItem[];
   handoffs: FederatedWorkspaceHandoff[];
+  workspaceInteractions: FederatedWorkspaceInteraction[];
   budgetStatuses: FederatedBudgetStatus[];
   counts: TriageCounts;
 }> {
@@ -399,10 +407,16 @@ async function buildBasicFallbackForHost(params: {
   const items: FederatedTriageItem[] = [];
   const filterWsSet = workspaceIds && workspaceIds.length > 0 ? new Set(workspaceIds) : null;
 
-  // Fallback handoffs & budget statuses from latest sidebar snapshot if available
+  // Fallback handoffs, interactions & budget statuses from latest sidebar snapshot if available
   const handoffs: FederatedWorkspaceHandoff[] = (entry.latestSnapshot?.handoffs ?? [])
     .filter((h) => !filterWsSet || filterWsSet.has(h.workspaceId))
     .map((h) => ({ ...h, hostId, hostLabel }));
+
+  const workspaceInteractions: FederatedWorkspaceInteraction[] = (
+    entry.latestSnapshot?.workspaceInteractions ?? []
+  )
+    .filter((item) => !filterWsSet || filterWsSet.has(item.workspaceId))
+    .map((item) => ({ ...item, hostId, hostLabel }));
 
   const budgetStatuses: FederatedBudgetStatus[] = (entry.latestSnapshot?.budgetStatuses ?? []).map(
     (b) => ({ ...b, hostId, hostLabel }),
@@ -410,7 +424,7 @@ async function buildBasicFallbackForHost(params: {
 
   const client = clientResolver(hostId);
   if (!client?.agents?.list) {
-    return { items, handoffs, budgetStatuses, counts };
+    return { items, handoffs, workspaceInteractions, budgetStatuses, counts };
   }
 
   const [agentsRes, wsRes] = await Promise.all([
@@ -540,7 +554,7 @@ async function buildBasicFallbackForHost(params: {
     });
   }
 
-  return { items, handoffs, budgetStatuses, counts };
+  return { items, handoffs, workspaceInteractions, budgetStatuses, counts };
 }
 
 export async function fetchFederatedTriageSnapshot(
@@ -555,6 +569,7 @@ export async function fetchFederatedTriageSnapshot(
 
   const allItems: FederatedTriageItem[] = [];
   const allHandoffs: FederatedWorkspaceHandoff[] = [];
+  const allWorkspaceInteractions: FederatedWorkspaceInteraction[] = [];
   const allCacheWarmth: FederatedCacheWarmth[] = [];
   const allBudgetStatuses: FederatedBudgetStatus[] = [];
   const hostStatuses: FederatedHostStatus[] = [];
@@ -586,6 +601,7 @@ export async function fetchFederatedTriageSnapshot(
         },
         items: basic.items,
         handoffs: basic.handoffs,
+        workspaceInteractions: basic.workspaceInteractions,
         cacheWarmth: [] as FederatedCacheWarmth[],
         budgetStatuses: basic.budgetStatuses,
         counts: basic.counts,
@@ -641,6 +657,11 @@ export async function fetchFederatedTriageSnapshot(
           hostId: resolvedHostId,
           hostLabel: resolvedLabel,
         })),
+        workspaceInteractions: (effectiveSnap.workspaceInteractions ?? []).map((item) => ({
+          ...item,
+          hostId: resolvedHostId,
+          hostLabel: resolvedLabel,
+        })),
         cacheWarmth: effectiveSnap.cacheWarmth.map((c) => ({
           ...c,
           hostId: resolvedHostId,
@@ -675,6 +696,7 @@ export async function fetchFederatedTriageSnapshot(
           },
           items: basic.items,
           handoffs: basic.handoffs,
+          workspaceInteractions: basic.workspaceInteractions,
           cacheWarmth: [] as FederatedCacheWarmth[],
           budgetStatuses: basic.budgetStatuses,
           counts: basic.counts,
@@ -694,6 +716,7 @@ export async function fetchFederatedTriageSnapshot(
         },
         items: [] as FederatedTriageItem[],
         handoffs: [] as FederatedWorkspaceHandoff[],
+        workspaceInteractions: [] as FederatedWorkspaceInteraction[],
         cacheWarmth: [] as FederatedCacheWarmth[],
         budgetStatuses: [] as FederatedBudgetStatus[],
         counts: emptyTriageCounts(),
@@ -714,6 +737,7 @@ export async function fetchFederatedTriageSnapshot(
     }
     allItems.push(...res.items);
     allHandoffs.push(...res.handoffs);
+    allWorkspaceInteractions.push(...res.workspaceInteractions);
     allCacheWarmth.push(...res.cacheWarmth);
     allBudgetStatuses.push(...res.budgetStatuses);
 
@@ -749,6 +773,7 @@ export async function fetchFederatedTriageSnapshot(
   return {
     items: allItems,
     handoffs: allHandoffs,
+    workspaceInteractions: allWorkspaceInteractions,
     cacheWarmth: allCacheWarmth,
     budgetStatuses: allBudgetStatuses,
     counts: totals,

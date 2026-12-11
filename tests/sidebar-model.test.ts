@@ -94,6 +94,9 @@ function makeItem(
     labels: overrides.labels ?? [],
     createdAtMs: overrides.createdAtMs ?? 1_700_000_000_000,
     lastActivityAtMs: overrides.lastActivityAtMs ?? 1_700_000_000_000,
+    ...(overrides.lastInteractionAtMs !== undefined
+      ? { lastInteractionAtMs: overrides.lastInteractionAtMs }
+      : {}),
     pinned: overrides.pinned ?? false,
     ...(overrides.setupStatus !== undefined ? { setupStatus: overrides.setupStatus } : {}),
     ...(overrides.pendingTeam !== undefined ? { pendingTeam: overrides.pendingTeam } : {}),
@@ -1800,5 +1803,28 @@ describe("sidebar contracts & pure domain model", () => {
       computeSecondaryAlertCount(allItems, "auth", "alice", ["qa"]),
     );
     expect(summary.filteredItems.map((it) => it.workspaceId)).toEqual(["ws_mine", "ws_team"]);
+  });
+
+  it("sorts recent mode by lastInteractionAtMs ahead of lastActivityAtMs and falls back when omitted", () => {
+    const backgroundBusy = makeItem({
+      workspaceId: "ws_bg_busy",
+      lastActivityAtMs: 900,
+      lastInteractionAtMs: 200,
+    });
+    const humanActive = makeItem({
+      workspaceId: "ws_human",
+      lastActivityAtMs: 300,
+      lastInteractionAtMs: 600,
+    });
+    const legacyFallback = makeItem({
+      workspaceId: "ws_legacy",
+      lastActivityAtMs: 450,
+    });
+
+    expect(
+      sortSidebarItems([backgroundBusy, humanActive, legacyFallback], "recent").map(
+        (i) => i.workspaceId,
+      ),
+    ).toEqual(["ws_human", "ws_legacy", "ws_bg_busy"]);
   });
 });

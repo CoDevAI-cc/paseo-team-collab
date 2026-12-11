@@ -79,6 +79,7 @@ export interface SidebarWorkspaceTriageSummary {
   todoProgress?: TodoProgress | null;
   activeTurnStartedAt?: string | null;
   resultSummary?: string | null;
+  lastUserMessageAt?: string | null;
 }
 
 export interface SidebarWorkspaceItem {
@@ -111,6 +112,7 @@ export interface SidebarWorkspaceItem {
   labels: readonly string[];
   createdAtMs: number;
   lastActivityAtMs: number;
+  lastInteractionAtMs?: number;
   pinned: boolean;
   projectKind?: "git" | "non_git" | "directory";
   gitStateKnown?: boolean;
@@ -874,6 +876,14 @@ function compareWorkspaceKeys(aKey: string, bKey: string): number {
   return 0;
 }
 
+export function resolveWorkspaceInteractionAtMs(
+  item: Pick<SidebarWorkspaceItem, "lastInteractionAtMs" | "lastActivityAtMs">,
+): number {
+  return typeof item.lastInteractionAtMs === "number" && Number.isFinite(item.lastInteractionAtMs)
+    ? item.lastInteractionAtMs
+    : item.lastActivityAtMs;
+}
+
 export function sortSidebarItems(
   items: readonly SidebarWorkspaceItem[],
   sortBy: SidebarSortBy,
@@ -884,8 +894,10 @@ export function sortSidebarItems(
     }
 
     if (sortBy === "recent") {
-      if (b.lastActivityAtMs !== a.lastActivityAtMs) {
-        return b.lastActivityAtMs - a.lastActivityAtMs;
+      const aInteraction = resolveWorkspaceInteractionAtMs(a);
+      const bInteraction = resolveWorkspaceInteractionAtMs(b);
+      if (bInteraction !== aInteraction) {
+        return bInteraction - aInteraction;
       }
     } else if (sortBy === "name") {
       const titleCmp = a.title.localeCompare(b.title);

@@ -56,6 +56,7 @@ import {
   type TurnStopKind,
   type UsageEfficiencySummary,
   type UsageTotals,
+  type WorkspaceInteractionBrief,
   type WorkspaceOwnerMetadata,
   type WorkspaceUsageBrief,
   type WorkspaceUsageDetail,
@@ -1162,6 +1163,7 @@ export class UsageLedger {
       CREATE INDEX IF NOT EXISTS idx_audit_events_request_id ON audit_events(request_id) WHERE request_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_audit_events_actor ON audit_events(actor_id, timestamp DESC) WHERE actor_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_audit_events_workspace ON audit_events(workspace_id, timestamp DESC) WHERE workspace_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_audit_events_permission_ws ON audit_events(workspace_id, timestamp DESC) WHERE workspace_id IS NOT NULL AND category = 'permission';
     `);
 
     this.migrateTurnEventsColumns();
@@ -2704,9 +2706,69 @@ export class UsageLedger {
     };
   }
 
+  queryWorkspaceInteractionBriefs(workspaceIds?: readonly string[]): WorkspaceInteractionBrief[] {
+    interface InteractionRow {
+      workspace_id: string;
+      last_permission_at: string | null;
+    }
+
+    const mapRow = (row: InteractionRow): WorkspaceInteractionBrief => ({
+      workspaceId: row.workspace_id,
+      lastPermissionAt: row.last_permission_at ?? null,
+    });
+
+    if (workspaceIds !== undefined) {
+      const uniqueIds = Array.from(
+        new Set(workspaceIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
+      );
+      if (uniqueIds.length === 0) {
+        return [];
+      }
+
+      const result: WorkspaceInteractionBrief[] = [];
+      const chunkSize = 500;
+      for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+        const chunk = uniqueIds.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const stmt = this.stmt(`
+          SELECT
+            workspace_id,
+            MAX(timestamp) AS last_permission_at
+          FROM audit_events
+          WHERE workspace_id IN (${placeholders})
+            AND category = 'permission'
+            AND actor_source IN ('native_session', 'in_place_ui')
+          GROUP BY workspace_id
+          ORDER BY workspace_id ASC
+        `);
+        const rows = stmt.all(...chunk) as unknown as InteractionRow[];
+        for (const row of rows) {
+          result.push(mapRow(row));
+        }
+      }
+      result.sort((a, b) => a.workspaceId.localeCompare(b.workspaceId));
+      return result;
+    }
+
+    const allStmt = this.stmt(`
+      SELECT
+        workspace_id,
+        MAX(timestamp) AS last_permission_at
+      FROM audit_events
+      WHERE workspace_id IS NOT NULL
+        AND category = 'permission'
+        AND actor_source IN ('native_session', 'in_place_ui')
+      GROUP BY workspace_id
+      ORDER BY workspace_id ASC
+    `);
+    const rows = allStmt.all() as unknown as InteractionRow[];
+    return rows.map(mapRow);
+  }
+
   querySidebarBriefs(options?: { workspaceIds?: readonly string[]; referenceNowMs?: number }): {
     memberToday: MemberTodayBrief[];
     workspaceUsage: WorkspaceUsageBrief[];
+    workspaceInteractions: WorkspaceInteractionBrief[];
   } {
     const todayStr = formatLocalDate(options?.referenceNowMs ?? Date.now());
 
@@ -2763,7 +2825,7 @@ export class UsageLedger {
         new Set(requestedIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
       );
       if (uniqueIds.length === 0) {
-        return { memberToday, workspaceUsage: [] };
+        return { memberToday, workspaceUsage: [], workspaceInteractions: [] };
       }
 
       const workspaceUsage: WorkspaceUsageBrief[] = [];
@@ -2793,7 +2855,8 @@ export class UsageLedger {
         }
       }
       workspaceUsage.sort((a, b) => a.workspaceId.localeCompare(b.workspaceId));
-      return { memberToday, workspaceUsage };
+      const workspaceInteractions = this.queryWorkspaceInteractionBriefs(uniqueIds);
+      return { memberToday, workspaceUsage, workspaceInteractions };
     }
 
     const allWsStmt = this.stmt(`
@@ -2816,6 +2879,7 @@ export class UsageLedger {
     return {
       memberToday,
       workspaceUsage: allWsRows.map(mapWorkspaceRow),
+      workspaceInteractions: this.queryWorkspaceInteractionBriefs(),
     };
   }
 
