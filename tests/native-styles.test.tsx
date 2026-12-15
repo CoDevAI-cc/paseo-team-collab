@@ -12,6 +12,7 @@ import {
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 import TestRenderer, { type ReactTestInstance } from "react-test-renderer";
 import type { PluginHostNavigationActions, PluginHostProps } from "@getpaseo/plugin/client";
+import { ScrollView as UiScrollView } from "@getpaseo/plugin/client/ui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import enMessages from "../client/locales/en.json";
 import * as previewHost from "../preview/host.js";
@@ -266,7 +267,7 @@ import { useGroups } from "../client/groups.js";
 import { MoveGroupModal, MoveProjectModal } from "../client/move-project.js";
 import { ProjectMenuModal } from "../client/project-menu.js";
 import { TeamCollabSettingsScreen } from "../client/settings-screen.js";
-import { TeamCollabSidebar } from "../client/sidebar-view.js";
+import { computeSidebarOverlayBounds, TeamCollabSidebar } from "../client/sidebar-view.js";
 import { TriageView } from "../client/triage-view.js";
 import { StatusSpinner } from "../client/ui-primitives.js";
 import { TeamUsageScreen } from "../client/usage-screen.js";
@@ -1414,6 +1415,191 @@ describe("native-safe styles across all client UI surfaces", () => {
         });
         resetSidebarPreferencesForTests();
       }
+    },
+  );
+
+  it("computes bounded overlay sizes for short and narrow sidebars", () => {
+    expect(
+      computeSidebarOverlayBounds({
+        rootHeight: 0,
+        rootWidth: 0,
+        topChromeHeight: 0,
+        isCompactOrTouch: false,
+      }),
+    ).toEqual({
+      dropdownMaxHeight: 380,
+      dropdownMaxWidth: 288,
+      filterSheetMaxScrollHeight: 340,
+    });
+
+    expect(
+      computeSidebarOverlayBounds({
+        rootHeight: 0,
+        rootWidth: 0,
+        topChromeHeight: 0,
+        isCompactOrTouch: true,
+      }),
+    ).toEqual({
+      dropdownMaxHeight: 420,
+      dropdownMaxWidth: 288,
+      filterSheetMaxScrollHeight: 380,
+    });
+
+    expect(
+      computeSidebarOverlayBounds({
+        rootHeight: 360,
+        rootWidth: 200,
+        topChromeHeight: 84,
+        isCompactOrTouch: true,
+      }),
+    ).toEqual({
+      dropdownMaxHeight: 252,
+      dropdownMaxWidth: 184,
+      filterSheetMaxScrollHeight: 212,
+    });
+
+    expect(
+      computeSidebarOverlayBounds({
+        rootHeight: 100,
+        rootWidth: 120,
+        topChromeHeight: 80,
+        isCompactOrTouch: false,
+      }),
+    ).toEqual({
+      dropdownMaxHeight: 48,
+      dropdownMaxWidth: 160,
+      filterSheetMaxScrollHeight: 80,
+    });
+  });
+
+  it.each(["web", "ios", "android"] as const)(
+    "isolates TeamCollabSidebar root stacking context, clips overflow, and bounds open menus on %s",
+    async (platform) => {
+      setPlatformOs(platform);
+      vi.spyOn(AccessibilityInfo, "isReduceMotionEnabled").mockResolvedValue(false);
+      vi.spyOn(AccessibilityInfo, "addEventListener").mockReturnValue({
+        remove: vi.fn(),
+      } as unknown as ReturnType<typeof AccessibilityInfo.addEventListener>);
+
+      resetTeamCollabHostRegistry();
+      previewHost.initShowcaseHostRegistry();
+      resetSidebarPreferencesForTests();
+
+      const layout = makeLayout(platform, platform !== "web");
+      const sidebarTree = await renderAndFlush(
+        <TeamCollabSidebar
+          theme={previewHost.theme}
+          layout={layout}
+          active={{ workspace: null, agent: null }}
+          navigation={{
+            openWorkspace: () => {},
+            openAgent: () => {},
+            openTerminal: () => {},
+            openProject: () => {},
+          }}
+          dismiss={() => {}}
+        />,
+      );
+
+      // Root View isolates zIndex: 0 and clips overflow so inner layers cannot cover Paseo chrome.
+      const rootView = sidebarTree.root.children[0] as ReactTestInstance;
+      const rootStyle = StyleSheet.flatten(
+        (rootView.props as { style?: unknown }).style as never,
+      ) as Record<string, unknown>;
+      expect(rootStyle.zIndex).toBe(0);
+      expect(rootStyle.overflow).toBe("hidden");
+      expect(rootStyle.minHeight).toBe(0);
+
+      const layoutViews = sidebarTree.root.findAll(
+        (n) => typeof (n.props as { onLayout?: unknown }).onLayout === "function",
+      );
+      const rootLayoutNode = layoutViews[0]!;
+      const topChromeNode = layoutViews[1]!;
+
+      await act(async () => {
+        (
+          rootLayoutNode.props as {
+            onLayout: (e: { nativeEvent: { layout: { width: number; height: number } } }) => void;
+          }
+        ).onLayout({
+          nativeEvent: { layout: { width: 200, height: 340 } },
+        });
+        (
+          topChromeNode.props as {
+            onLayout: (e: { nativeEvent: { layout: { width: number; height: number } } }) => void;
+          }
+        ).onLayout({
+          nativeEvent: { layout: { width: 200, height: 80 } },
+        });
+      });
+
+      const pressButtonByLabel = async (match: (label: string) => boolean) => {
+        const btn = sidebarTree.root.find(
+          (n) =>
+            n.type === Pressable &&
+            typeof (n.props as { accessibilityLabel?: unknown }).accessibilityLabel === "string" &&
+            match((n.props as { accessibilityLabel: string }).accessibilityLabel),
+        );
+        await act(async () => {
+          (btn.props as { onPress: () => void }).onPress();
+        });
+      };
+
+      // Open perspective dropdown: verify menu maxWidth/minWidth and bounded ScrollView maxHeight
+      await pressButtonByLabel((label) =>
+        label.startsWith(enMessages.sidebarView.perspectivePickerLabel),
+      );
+      assertNativeSafeTree(sidebarTree.root, `TeamCollabSidebar[perspective](${platform})`);
+      const perspectiveMenu = sidebarTree.root.find(
+        (n) => (n.props as { accessibilityRole?: string }).accessibilityRole === "menu",
+      );
+      const perspectiveMenuStyle = StyleSheet.flatten(
+        (perspectiveMenu.props as { style?: unknown }).style as never,
+      ) as Record<string, unknown>;
+      expect(perspectiveMenuStyle.maxWidth).toBe(184);
+      expect(perspectiveMenuStyle.minWidth).toBe(184);
+      const perspectiveScroll = perspectiveMenu.find((n) => n.type === UiScrollView);
+      const perspectiveScrollStyle = StyleSheet.flatten(
+        (perspectiveScroll.props as { style?: unknown }).style as never,
+      ) as Record<string, unknown>;
+      expect(perspectiveScrollStyle.maxHeight).toBe(236);
+
+      // Open viewOptions dropdown: single ScrollView bounded by available height
+      await pressButtonByLabel((label) => label.startsWith("View options · "));
+      assertNativeSafeTree(sidebarTree.root, `TeamCollabSidebar[viewOptions](${platform})`);
+      const viewOptionsMenu = sidebarTree.root.find(
+        (n) => (n.props as { accessibilityRole?: string }).accessibilityRole === "menu",
+      );
+      const viewOptionsScrolls = viewOptionsMenu.findAll((n) => n.type === UiScrollView);
+      expect(viewOptionsScrolls.length).toBe(1);
+      const viewOptionsScrollStyle = StyleSheet.flatten(
+        (viewOptionsScrolls[0]!.props as { style?: unknown }).style as never,
+      ) as Record<string, unknown>;
+      expect(viewOptionsScrollStyle.maxHeight).toBe(236);
+
+      // Open filter sheet: verify scroll maxHeight and flexShrink: 1 container
+      await pressButtonByLabel((label) => label.startsWith(enMessages.sidebarView.moreFilters));
+      assertNativeSafeTree(sidebarTree.root, `TeamCollabSidebar[filter](${platform})`);
+      const scrollViews = sidebarTree.root.findAll((n) => n.type === UiScrollView);
+      const filterScrollNode = scrollViews.find((node) => {
+        const flat = StyleSheet.flatten((node.props as { style?: unknown }).style as never) as
+          | Record<string, unknown>
+          | undefined;
+        return flat?.maxHeight === 196 && flat?.minHeight === 0;
+      });
+      expect(filterScrollNode).toBeDefined();
+      const sheetContainer = sidebarTree.root.find((n) => {
+        if (typeof n.type === "string") return false;
+        const flat = StyleSheet.flatten((n.props as { style?: unknown }).style as never) as
+          | Record<string, unknown>
+          | undefined;
+        return flat?.zIndex === 45;
+      });
+      const sheetContainerStyle = StyleSheet.flatten(
+        (sheetContainer.props as { style?: unknown }).style as never,
+      ) as Record<string, unknown>;
+      expect(sheetContainerStyle.flexShrink).toBe(1);
+      expect(sheetContainerStyle.minHeight).toBe(0);
     },
   );
 });

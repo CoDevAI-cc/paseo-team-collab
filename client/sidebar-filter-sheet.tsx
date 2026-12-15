@@ -309,6 +309,7 @@ export interface SidebarFilterSheetProps {
   labelColorsByHost: ReadonlyMap<string, ReadonlyMap<string, IdentityColorName>>;
   compactLayout: boolean;
   isCompactOrTouch: boolean;
+  maxScrollHeight?: number;
   mono: string;
   theme: PluginTheme;
   sheetRef?: (node: unknown) => void;
@@ -333,6 +334,7 @@ export const SidebarFilterSheet = memo(function SidebarFilterSheet({
   labelColorsByHost,
   compactLayout,
   isCompactOrTouch,
+  maxScrollHeight,
   mono,
   theme,
   sheetRef,
@@ -677,7 +679,10 @@ export const SidebarFilterSheet = memo(function SidebarFilterSheet({
 
       <ScrollView
         keyboardShouldPersistTaps="handled"
-        style={[styles.sheetScroll, { maxHeight: isCompactOrTouch ? 380 : 340 }]}
+        style={[
+          styles.sheetScroll,
+          { maxHeight: maxScrollHeight ?? (isCompactOrTouch ? 380 : 340) },
+        ]}
         contentContainerStyle={styles.sheetScrollContent}
       >
         {/* 1. Quick Scope */}
@@ -1176,6 +1181,8 @@ const styles = StyleSheet.create({
     marginTop: 4,
     borderRadius: 8,
     borderWidth: 1,
+    flexShrink: 1,
+    minHeight: 0,
     overflow: "hidden",
     zIndex: 45,
   },
@@ -1200,6 +1207,7 @@ const styles = StyleSheet.create({
   },
   sheetScroll: {
     flexGrow: 0,
+    minHeight: 0,
   },
   sheetScrollContent: {
     padding: 12,
