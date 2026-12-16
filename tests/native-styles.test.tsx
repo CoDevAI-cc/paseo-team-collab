@@ -370,21 +370,19 @@ function getIgnoredRnwInternalKeys(node: ReactTestInstance): ReadonlySet<string>
   ) {
     ignored.add("cursor");
   }
-  const switchAncestor =
-    p1?.type === Switch ? p1 : p2?.type === Switch ? p2 : p3?.type === Switch ? p3 : null;
+  const findAncestorByType = (targetType: unknown): ReactTestInstance | null => {
+    if (p1?.type === targetType) return p1;
+    if (p2?.type === targetType) return p2;
+    if (p3?.type === targetType) return p3;
+    return null;
+  };
+  const switchAncestor = findAncestorByType(Switch);
   if (switchAncestor) {
     if (!parentHasStyleKey(switchAncestor, "cursor")) ignored.add("cursor");
     if (!parentHasStyleKey(switchAncestor, "userSelect")) ignored.add("userSelect");
     if (!parentHasStyleKey(switchAncestor, "boxShadow")) ignored.add("boxShadow");
   }
-  const scrollAncestor =
-    p1?.type === RNScrollView
-      ? p1
-      : p2?.type === RNScrollView
-        ? p2
-        : p3?.type === RNScrollView
-          ? p3
-          : null;
+  const scrollAncestor = findAncestorByType(RNScrollView);
   if (scrollAncestor) {
     if (!parentHasStyleKey(scrollAncestor, "overflowX")) ignored.add("overflowX");
     if (!parentHasStyleKey(scrollAncestor, "overflowY")) ignored.add("overflowY");

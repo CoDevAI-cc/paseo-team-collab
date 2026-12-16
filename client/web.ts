@@ -66,6 +66,10 @@ export interface SidebarPreferences {
   sectionRowLimit: number;
   sectionAgeLimitDays: number;
   soundPrefs: DeviceSoundPreferences;
+  botDockCollapsed: boolean;
+  botDockDismissed: boolean;
+  pinnedBotKeys: string[];
+  botOrder: string[];
 }
 
 export type SoundPreferencesPatch = Partial<Omit<DeviceSoundPreferences, "customScope">> & {
@@ -106,6 +110,10 @@ export const DEFAULT_SIDEBAR_PREFERENCES: Readonly<SidebarPreferences> = Object.
       ownerIds: [...DEFAULT_DEVICE_SOUND_PREFERENCES.customScope.ownerIds],
     },
   },
+  botDockCollapsed: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botDockCollapsed,
+  botDockDismissed: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botDockDismissed,
+  pinnedBotKeys: [...DEFAULT_SIDEBAR_DEVICE_PREFERENCES.pinnedBotKeys],
+  botOrder: [...DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botOrder],
 });
 
 export interface DevicePrefsSettingsBridge {
@@ -400,6 +408,10 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     sectionRowLimit: prefs.sectionRowLimit,
     sectionAgeLimitDays: prefs.sectionAgeLimitDays,
     soundPrefs: cloneSoundPrefs(prefs.soundPrefs),
+    botDockCollapsed: prefs.botDockCollapsed,
+    botDockDismissed: prefs.botDockDismissed,
+    pinnedBotKeys: [...prefs.pinnedBotKeys],
+    botOrder: [...prefs.botOrder],
   };
 }
 
@@ -607,6 +619,16 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
     sectionRowLimit: normalizeSectionRowLimit(obj.sectionRowLimit),
     sectionAgeLimitDays: normalizeSectionAgeLimitDays(obj.sectionAgeLimitDays),
     soundPrefs: normalizeSoundPrefs(obj.soundPrefs),
+    botDockCollapsed:
+      typeof obj.botDockCollapsed === "boolean"
+        ? obj.botDockCollapsed
+        : DEFAULT_SIDEBAR_PREFERENCES.botDockCollapsed,
+    botDockDismissed:
+      typeof obj.botDockDismissed === "boolean"
+        ? obj.botDockDismissed
+        : DEFAULT_SIDEBAR_PREFERENCES.botDockDismissed,
+    pinnedBotKeys: sanitizeStringArray(obj.pinnedBotKeys),
+    botOrder: sanitizeStringArray(obj.botOrder),
   };
 }
 
@@ -697,7 +719,11 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     stringArraysEqual(a.pinnedOrder, b.pinnedOrder) &&
     workspaceOrderEqual(a.workspaceOrder, b.workspaceOrder) &&
     workspaceOrderEqual(a.sectionOrder, b.sectionOrder) &&
-    stringArraysEqual(a.collapsedGroups, b.collapsedGroups)
+    stringArraysEqual(a.collapsedGroups, b.collapsedGroups) &&
+    a.botDockCollapsed === b.botDockCollapsed &&
+    a.botDockDismissed === b.botDockDismissed &&
+    stringArraysEqual(a.pinnedBotKeys, b.pinnedBotKeys) &&
+    stringArraysEqual(a.botOrder, b.botOrder)
   );
 }
 
@@ -793,6 +819,18 @@ function diffSidebarPreferences(
   }
   if (!stringArraysEqual(prev.collapsedGroups, next.collapsedGroups)) {
     diff.collapsedGroups = [...next.collapsedGroups];
+  }
+  if (prev.botDockCollapsed !== next.botDockCollapsed) {
+    diff.botDockCollapsed = next.botDockCollapsed;
+  }
+  if (prev.botDockDismissed !== next.botDockDismissed) {
+    diff.botDockDismissed = next.botDockDismissed;
+  }
+  if (!stringArraysEqual(prev.pinnedBotKeys, next.pinnedBotKeys)) {
+    diff.pinnedBotKeys = [...next.pinnedBotKeys];
+  }
+  if (!stringArraysEqual(prev.botOrder, next.botOrder)) {
+    diff.botOrder = [...next.botOrder];
   }
   if (!customFieldsEqual(prev.customFields, next.customFields)) {
     const cfDiff: Partial<SidebarCustomFields> = {};
@@ -3965,4 +4003,89 @@ export function useWebSectionDropTarget(options: {
     dropRef,
     dropIndicatorPosition,
   };
+}
+
+export function togglePinnedBot(botKey: string): void {
+  updateSidebarPreferences((prev) => {
+    const exists = prev.pinnedBotKeys.includes(botKey);
+    const nextPinned = exists
+      ? prev.pinnedBotKeys.filter((k) => k !== botKey)
+      : [botKey, ...prev.pinnedBotKeys];
+    return { pinnedBotKeys: nextPinned };
+  });
+}
+
+export function reorderBotKeys(orderedKeys: readonly string[]): void {
+  updateSidebarPreferences({
+    botOrder: Array.from(new Set(orderedKeys.filter((k) => k.length > 0))),
+  });
+}
+
+interface MinimalWebFile {
+  size: number;
+}
+
+interface MinimalWebFileInput {
+  type: string;
+  accept: string;
+  files?: { [index: number]: MinimalWebFile | undefined } | null;
+  onchange: (() => void) | null;
+  oncancel: (() => void) | null;
+  click(): void;
+  remove(): void;
+}
+
+interface MinimalWebFileReader {
+  result: string | ArrayBuffer | null;
+  onload: (() => void) | null;
+  onerror: (() => void) | null;
+  readAsDataURL(file: MinimalWebFile): void;
+}
+
+export async function pickImageFileAsDataUri(
+  maxBytes: number = 256 * 1024,
+): Promise<string | null> {
+  if (Platform.OS !== "web") {
+    return null;
+  }
+  const webGlobals = globalThis as {
+    document?: { createElement?: (tag: string) => MinimalWebFileInput };
+    FileReader?: new () => MinimalWebFileReader;
+  };
+  if (
+    !webGlobals.document ||
+    typeof webGlobals.document.createElement !== "function" ||
+    typeof webGlobals.FileReader !== "function"
+  ) {
+    return null;
+  }
+  const createInput = webGlobals.document.createElement.bind(webGlobals.document);
+  const FileReaderCtor = webGlobals.FileReader;
+  return new Promise<string | null>((resolve) => {
+    const input = createInput("input");
+    input.type = "file";
+    input.accept = "image/png,image/jpeg,image/webp,image/gif";
+    let settled = false;
+    const finish = (value: string | null) => {
+      if (settled) return;
+      settled = true;
+      input.remove();
+      resolve(value);
+    };
+    input.onchange = () => {
+      const file = input.files?.[0];
+      if (!file || file.size > maxBytes) {
+        finish(null);
+        return;
+      }
+      const reader = new FileReaderCtor();
+      reader.onload = () => {
+        finish(typeof reader.result === "string" ? reader.result : null);
+      };
+      reader.onerror = () => finish(null);
+      reader.readAsDataURL(file);
+    };
+    input.oncancel = () => finish(null);
+    input.click();
+  });
 }

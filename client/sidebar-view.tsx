@@ -95,6 +95,7 @@ import {
 } from "../shared/sidebar-model.js";
 import { useAppearance } from "./appearance.js";
 import { BatchArchiveBar } from "./batch-archive-bar.js";
+import { BotDock } from "./bot-dock.js";
 import {
   AppearanceEditorModal,
   GroupEditorModal,
@@ -4356,6 +4357,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           </View>
         </View>
       ) : null}
+
+      <BotDock theme={theme} actorMemberId={actingMemberId} isCompactOrTouch={isCompactOrTouch} />
 
       {/* Main Grouped Workspace Scroll List (strictly 1-to-1 flat View children) */}
       <ScrollView

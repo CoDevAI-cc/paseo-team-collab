@@ -29,6 +29,7 @@ import {
   teamCollabHandoffDetailRpc,
   teamCollabHandoffResolveAnnotationRpc,
   teamCollabRosterStatusRpc,
+  teamCollabTextOptimizeRpc,
   type CrossHostBranchPlan,
   type CrossHostTargetMode,
   type HandoffAnnotation,
@@ -53,6 +54,7 @@ import {
   type TeamCollabHandoffDetailOutput,
   type TeamCollabHandoffResolveAnnotationInput,
   type TeamCollabHandoffResolveAnnotationOutput,
+  type TeamCollabTextOptimizeInput,
   type TeamMemberProfile,
   type WorkspaceHandoffBrief,
 } from "../shared/contracts.js";
@@ -61,6 +63,7 @@ import {
   isDarkSurface,
   resolveIdentityForeground,
 } from "../shared/identity-palette.js";
+import { AgentTextAssist } from "./agent-text-assist.js";
 import {
   executeCrossHostHandoff,
   unlockCrossHostWorkspaceOnHost,
@@ -410,12 +413,17 @@ export const HandoffPanel = memo(function HandoffPanel({
   const annotateRpc = useRpc(teamCollabHandoffAnnotateRpc);
   const resolveAnnotationRpc = useRpc(teamCollabHandoffResolveAnnotationRpc);
   const rosterRpc = useRpc(teamCollabRosterStatusRpc);
+  const optimizeTextRpc = useRpc(teamCollabTextOptimizeRpc);
   const detailRpcRef = useRef(detailRpc);
   detailRpcRef.current = detailRpc;
   const rosterRpcRef = useRef(rosterRpc);
   rosterRpcRef.current = rosterRpc;
 
   const registeredHosts = useTeamCollabHosts();
+  const optimizeHostEntry = hostId ? registeredHosts.find((h) => h.hostId === hostId) : null;
+  const optimizeTextFn =
+    optimizeHostEntry?.optimizeText ??
+    ((input: TeamCollabTextOptimizeInput) => optimizeTextRpc(input));
   const hostCapabilities = useHostCrossHostCapabilities();
 
   const [storedMemberId] = useDefaultMemberId();
@@ -443,6 +451,7 @@ export const HandoffPanel = memo(function HandoffPanel({
   const [dispatchingMode, setDispatchingMode] = useState<"current" | "new" | null>(null);
 
   const [handoffNote, setHandoffNote] = useState("");
+  const [noteResetNonce, setNoteResetNonce] = useState(0);
   const [targetKind, setTargetKind] = useState<HandoffTargetKind>("team");
   const [selectedTeamSlug, setSelectedTeamSlug] = useState<string>("");
   const [customTeamInput, setCustomTeamInput] = useState<string>("");
@@ -1413,6 +1422,7 @@ export const HandoffPanel = memo(function HandoffPanel({
         noteTouchedRef.current = true;
         lastAutoDraftRef.current = "";
         setHandoffNote("");
+        setNoteResetNonce((n) => n + 1);
         syncOptimisticState(res.owner, res.pendingTeam, res.isWorktree);
         setDetail((prev) =>
           prev
@@ -1578,6 +1588,7 @@ export const HandoffPanel = memo(function HandoffPanel({
         noteTouchedRef.current = true;
         lastAutoDraftRef.current = "";
         setHandoffNote("");
+        setNoteResetNonce((n) => n + 1);
         setCrossHostProgress(null);
         setCrossHostSuccessResult(res);
         if (res.migratedTo && !res.sourceArchived) {
@@ -2200,6 +2211,24 @@ export const HandoffPanel = memo(function HandoffPanel({
               }
               theme={theme}
               compactLayout={layout.compact}
+              disabled={savingAnnotation}
+            />
+            <AgentTextAssist
+              theme={theme}
+              fieldKind="handoff_annotation"
+              value={activeDraft.body}
+              onApply={(nextText) =>
+                setActiveDraft((prev) => (prev ? { ...prev, body: nextText } : prev))
+              }
+              onOptimize={optimizeTextFn}
+              actorMemberId={actingMemberId}
+              resetKey={`${workspaceId}:${activeDraft.anchorType}:${activeDraft.anchorKey ?? ""}`}
+              contextHints={{
+                workspaceId,
+                kind: activeDraft.kind,
+                anchorType: activeDraft.anchorType,
+                ...(activeDraft.anchorKey ? { anchorKey: activeDraft.anchorKey } : {}),
+              }}
               disabled={savingAnnotation}
             />
             <TextInput
@@ -3548,6 +3577,25 @@ export const HandoffPanel = memo(function HandoffPanel({
                 />
               ) : null}
             </View>
+            <AgentTextAssist
+              theme={theme}
+              fieldKind="handoff_note"
+              value={handoffNote}
+              onApply={(nextText) => {
+                noteTouchedRef.current = true;
+                setHandoffNote(nextText);
+                if (handoffFormError) setHandoffFormError(null);
+              }}
+              onOptimize={optimizeTextFn}
+              actorMemberId={actingMemberId}
+              resetKey={`${workspaceId}:${noteResetNonce}`}
+              contextHints={{
+                workspaceId,
+                targetKind,
+                ...(effectiveBrief?.branch ? { branch: effectiveBrief.branch } : {}),
+              }}
+              disabled={submittingHandoff}
+            />
             <TextInput
               value={handoffNote}
               onChangeText={(text) => {

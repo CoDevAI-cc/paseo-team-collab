@@ -18,6 +18,8 @@ import {
 } from "../shared/batch-archive.js";
 import {
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
+  isManagedBotDirectory,
+  isManagedBotMetadata,
   parseEntityNamingMetadata,
   parseWorkspaceColorMetadata,
   parseWorkspaceIconMetadata,
@@ -2817,7 +2819,10 @@ export interface AggregatedSidebarData {
 }
 
 const visibleWorkspacePredicate = (ws: PluginWorkspaceSnapshot): boolean =>
-  !ws.background && !ws.archivingAt;
+  !ws.background &&
+  !ws.archivingAt &&
+  !isManagedBotMetadata(ws.metadata) &&
+  !isManagedBotDirectory(ws.directory);
 
 const projectWorkspaceGroup = (ws: PluginWorkspaceSnapshot) => {
   const payload: ProjectedWorkspaceMeta = {
@@ -2845,10 +2850,13 @@ const projectWorkspaceGroup = (ws: PluginWorkspaceSnapshot) => {
 };
 
 const visibleAgentPredicate = (ag: PluginAgentSnapshot): boolean =>
-  !ag.background && ag.status !== "closed";
+  !ag.background && ag.status !== "closed" && !isManagedBotMetadata(ag.metadata);
 
 const closedMainAgentPredicate = (ag: PluginAgentSnapshot): boolean =>
-  !ag.background && ag.status === "closed" && !ag.parentAgentId;
+  !ag.background &&
+  ag.status === "closed" &&
+  !ag.parentAgentId &&
+  !isManagedBotMetadata(ag.metadata);
 
 function readAgentHarnessMetadata(metadata: unknown): {
   role: string;
@@ -3406,7 +3414,12 @@ export function useAggregatedSidebarWorkspaces(
     // Include any remote workspaces discovered directly via getPaseoClient(hostId).workspaces.list
     for (const [hostId, hostState] of remoteHostStates.entries()) {
       for (const ws of hostState.workspaces.values()) {
-        if (ws.background || ws.archivingAt) {
+        if (
+          ws.background ||
+          ws.archivingAt ||
+          isManagedBotMetadata(ws.metadata) ||
+          isManagedBotDirectory(ws.workspaceDirectory ?? ws.projectRootPath)
+        ) {
           continue;
         }
         const key = makeWorkspaceKey(hostId, ws.id);
@@ -3430,7 +3443,14 @@ export function useAggregatedSidebarWorkspaces(
       const projected = projectedByKey.get(key) ?? null;
       const liveRemote = remoteHostStates.get(hostId)?.workspaces.get(workspaceId) ?? null;
 
-      if (liveRemote?.background || liveRemote?.archivingAt) {
+      if (
+        liveRemote?.background ||
+        liveRemote?.archivingAt ||
+        isManagedBotMetadata(liveRemote?.metadata) ||
+        isManagedBotDirectory(
+          liveRemote?.workspaceDirectory ?? liveRemote?.projectRootPath ?? projected?.directory,
+        )
+      ) {
         continue;
       }
 

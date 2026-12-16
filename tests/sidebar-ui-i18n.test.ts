@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import en from "../client/locales/en.json";
 import zhCN from "../client/locales/zh-CN.json";
+import { messages } from "../client/messages.js";
 import {
   getTeamCollabHostEntry,
   registerTeamCollabHost,
@@ -170,6 +171,11 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
       "client/audit-view.tsx",
       "client/appearance.ts",
       "client/batch-archive-bar.tsx",
+      "client/bot-avatars.tsx",
+      "client/bot-dock.tsx",
+      "client/bot-editor-modal.tsx",
+      "client/bot-inspector-panels.tsx",
+      "client/bot-workbench-screen.tsx",
       "client/cross-host-handoff.ts",
       "client/federated-observability.ts",
       "client/flow-board-view.tsx",
@@ -265,6 +271,18 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
       path.join(pluginRoot, "client/project-menu.tsx"),
       "utf8",
     );
+    const botModulePaths = [
+      "client/bot-avatars.tsx",
+      "client/bot-dock.tsx",
+      "client/bot-editor-modal.tsx",
+      "client/bot-inspector-panels.tsx",
+      "client/bot-workbench-screen.tsx",
+    ];
+    for (const botRel of botModulePaths) {
+      expect(
+        findMaxNestedPressableDepth(readFileSync(path.join(pluginRoot, botRel), "utf8")),
+      ).toBeLessThanOrEqual(1);
+    }
 
     expect(rowSource).toContain("onPointerEnter={handlePointerEnter}");
     expect(rowSource).toContain("onPointerLeave={handlePointerLeave}");
@@ -595,8 +613,18 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     const enLeaf = collectFlatLeafEntries(en as unknown as Record<string, unknown>);
     const zhLeaf = collectFlatLeafEntries(zhCN as unknown as Record<string, unknown>);
     expect([...zhLeaf.keys()].sort()).toEqual([...enLeaf.keys()].sort());
+    const literalSingleBraceAllowlist = new Set(["bots.eventPromptPlaceholder"]);
+    const singleBraceInterpolationPattern = /(?<!\{)\{[a-zA-Z_][a-zA-Z0-9_]*\}(?!\})/;
     for (const [k, enVal] of enLeaf.entries()) {
       const zhVal = zhLeaf.get(k) ?? "";
+      if (!literalSingleBraceAllowlist.has(k)) {
+        expect(enVal, `Single-brace placeholder in en.${k}`).not.toMatch(
+          singleBraceInterpolationPattern,
+        );
+        expect(zhVal, `Single-brace placeholder in zh-CN.${k}`).not.toMatch(
+          singleBraceInterpolationPattern,
+        );
+      }
       const enPlaceholders = [...enVal.matchAll(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g)]
         .map((m) => m[1])
         .sort();
@@ -604,6 +632,15 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
         .map((m) => m[1])
         .sort();
       expect(zhPlaceholders, `placeholder mismatch on ${k}`).toEqual(enPlaceholders);
+    }
+
+    // Registered translations cover BCP-47 Chinese aliases and canonical locale keys
+    const resourceKeys = Object.keys(messages.resources);
+    expect(resourceKeys).toEqual(
+      expect.arrayContaining(["en", "zh", "zh-CN", "zh-Hans", "zh-Hans-CN"]),
+    );
+    for (const localeKey of resourceKeys) {
+      expect(Intl.getCanonicalLocales(localeKey)[0]).toBe(localeKey);
     }
   });
 });

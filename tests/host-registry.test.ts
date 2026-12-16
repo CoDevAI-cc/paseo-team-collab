@@ -42,12 +42,15 @@ import {
   getTeamCollabHostEntry,
   getTeamCollabHosts,
   isHandoffRpcUnsupportedError,
+  notifyTeamBotsChanged,
   openHostHandoffPanel,
   placeTeamCollabSidebar,
   refreshHostSnapshot,
   registerTeamCollabHost,
   resetTeamCollabHostRegistry,
+  subscribeTeamBotsChanged,
   subscribeTeamCollabHosts,
+  TEAM_COLLAB_SIDEBAR_FEATURE_VERSION,
 } from "../client/host-registry.js";
 import {
   resetRemoteWorkspacesForTests,
@@ -394,6 +397,171 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
     expect(mounted).toEqual([]);
   });
 
+  it("elects a higher featureVersion host over legacy local and smaller remote hosts", () => {
+    const mounted: string[] = [];
+    const localSet = new Set(["srv_a_local"]);
+
+    const makeAdder = (label: string) => () => {
+      mounted.push(`mount:${label}`);
+      return () => {
+        mounted.push(`unmount:${label}`);
+      };
+    };
+
+    const cleanupLocalLegacy = placeTeamCollabSidebar({
+      getHostId: () => "srv_a_local",
+      subscribeHost: () => () => {},
+      localHosts: localSet,
+      addSidebar: makeAdder("local_v0"),
+    });
+    const cleanupRemoteLegacy = placeTeamCollabSidebar({
+      getHostId: () => "srv_b_remote",
+      subscribeHost: () => () => {},
+      localHosts: localSet,
+      addSidebar: makeAdder("remote_v0"),
+    });
+    const cleanupRemoteV2 = placeTeamCollabSidebar({
+      getHostId: () => "srv_z_remote",
+      subscribeHost: () => () => {},
+      localHosts: localSet,
+      featureVersion: TEAM_COLLAB_SIDEBAR_FEATURE_VERSION,
+      addSidebar: makeAdder("remote_v2"),
+    });
+
+    expect(mounted).toEqual(["mount:local_v0", "unmount:local_v0", "mount:remote_v2"]);
+    cleanupRemoteV2();
+    expect(mounted).toEqual([
+      "mount:local_v0",
+      "unmount:local_v0",
+      "mount:remote_v2",
+      "unmount:remote_v2",
+      "mount:local_v0",
+    ]);
+
+    cleanupRemoteLegacy();
+    cleanupLocalLegacy();
+  });
+
+  it("reclaims sidebar ownership in a microtask when evicted by a legacy bundle reconciler", async () => {
+    let activeSidebars = 0;
+    const events: string[] = [];
+    const localSet = new Set(["srv_a_local"]);
+
+    const makeAdder = (label: string) => () => {
+      activeSidebars += 1;
+      events.push(`mount:${label}`);
+      return () => {
+        activeSidebars -= 1;
+        events.push(`unmount:${label}`);
+      };
+    };
+
+    const cleanupLocalLegacy = placeTeamCollabSidebar({
+      getHostId: () => "srv_a_local",
+      subscribeHost: () => () => {},
+      localHosts: localSet,
+      addSidebar: makeAdder("legacy"),
+    });
+    const cleanupRemoteV2 = placeTeamCollabSidebar({
+      getHostId: () => "srv_x_remote",
+      subscribeHost: () => () => {},
+      localHosts: localSet,
+      featureVersion: TEAM_COLLAB_SIDEBAR_FEATURE_VERSION,
+      addSidebar: makeAdder("v2"),
+    });
+
+    expect(activeSidebars).toBe(1);
+    expect(events).toEqual(["mount:legacy", "unmount:legacy", "mount:v2"]);
+
+    // Simulate a legacy bundle reconciler running in globalThis and evicting v2 in favor of legacy
+    const registryRoot = globalThis as {
+      __teamCollabHostRegistry?: {
+        v1?: {
+          placements: Map<
+            number,
+            {
+              featureVersion?: number;
+              addSidebar: () => (() => void) | void;
+              removeSidebar: (() => void) | null;
+            }
+          >;
+        };
+      };
+    };
+    const participants = Array.from(
+      registryRoot.__teamCollabHostRegistry?.v1?.placements.values() ?? [],
+    );
+    const legacyParticipant = participants.find((p) => (p.featureVersion ?? 0) === 0);
+    const v2Participant = participants.find(
+      (p) => (p.featureVersion ?? 0) === TEAM_COLLAB_SIDEBAR_FEATURE_VERSION,
+    );
+    expect(legacyParticipant).toBeDefined();
+    expect(v2Participant?.removeSidebar).toBeTruthy();
+
+    const evictV2 = v2Participant!.removeSidebar!;
+    v2Participant!.removeSidebar = null;
+    evictV2();
+    const legacyCleanup = legacyParticipant!.addSidebar();
+    legacyParticipant!.removeSidebar =
+      typeof legacyCleanup === "function" ? legacyCleanup : () => {};
+
+    // Microtask reclaim puts v2 back in charge cleanly without looping
+    await Promise.resolve();
+    await Promise.resolve();
+    vi.advanceTimersByTime(100);
+
+    expect(activeSidebars).toBe(1);
+    expect(events).toEqual([
+      "mount:legacy",
+      "unmount:legacy",
+      "mount:v2",
+      "unmount:v2",
+      "mount:legacy",
+      "unmount:legacy",
+      "mount:v2",
+    ]);
+
+    cleanupRemoteV2();
+    cleanupLocalLegacy();
+    expect(activeSidebars).toBe(0);
+  });
+
+  it("routes notifyTeamBotsChanged and subscribeTeamBotsChanged via globalThis registry", () => {
+    let count = 0;
+    const unsub = subscribeTeamBotsChanged(() => {
+      count += 1;
+    });
+
+    const registryRoot = globalThis as {
+      __teamCollabHostRegistry?: {
+        v1?: {
+          botChangeListeners?: Set<() => void>;
+        };
+      };
+    };
+    expect(registryRoot.__teamCollabHostRegistry?.v1?.botChangeListeners?.size).toBe(1);
+
+    notifyTeamBotsChanged();
+    expect(count).toBe(1);
+
+    // Simulating another host bundle reading directly from globalThis triggers the same subscriber
+    for (const listener of registryRoot.__teamCollabHostRegistry!.v1!.botChangeListeners!) {
+      listener();
+    }
+    expect(count).toBe(2);
+
+    unsub();
+    notifyTeamBotsChanged();
+    expect(count).toBe(2);
+
+    subscribeTeamBotsChanged(() => {
+      count += 1;
+    });
+    resetTeamCollabHostRegistry();
+    notifyTeamBotsChanged();
+    expect(count).toBe(2);
+  });
+
   it("navigates workspace history back and forward, skips archived workspaces, and enforces maxEntries = 50", () => {
     const history = createWorkspaceHistory(50);
     const activeSet = new Set(["k1", "k2", "k3", "k4"]);
@@ -475,6 +643,10 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
           ownerIds: [...DEFAULT_DEVICE_SOUND_PREFERENCES.customScope.ownerIds],
         },
       },
+      botDockCollapsed: false,
+      botDockDismissed: false,
+      pinnedBotKeys: [],
+      botOrder: [],
     });
 
     updateSidebarPreferences({
@@ -953,6 +1125,10 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
           ownerIds: [...DEFAULT_DEVICE_SOUND_PREFERENCES.customScope.ownerIds],
         },
       },
+      botDockCollapsed: false,
+      botDockDismissed: false,
+      pinnedBotKeys: [],
+      botOrder: [],
     };
     const saveHistory: Array<{ revision: string; memberId: string | null | undefined }> = [];
 

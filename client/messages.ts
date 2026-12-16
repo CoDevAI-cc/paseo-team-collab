@@ -8,11 +8,15 @@ export const TEAM_SETTINGS_SCREEN_ID = "team-collab-settings" as const;
 export const TEAM_LINKS_SCREEN_ID = "team-collab-links" as const;
 export const TEAM_HANDOFF_PANEL_ID = "team-collab-handoff" as const;
 export const TEAM_HANDOFF_FILE_PANEL_ID = "team-collab-handoff-file" as const;
+export const TEAM_BOT_WORKBENCH_SCREEN_ID = "team-collab-bot-workbench" as const;
 
 export const messages = defineTranslations({
   resources: {
     en,
+    zh: zhCN,
     "zh-CN": zhCN,
+    "zh-Hans": zhCN,
+    "zh-Hans-CN": zhCN,
   },
 });
 
