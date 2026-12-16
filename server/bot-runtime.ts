@@ -26,6 +26,7 @@ import type { TriageMonitor } from "./triage-monitor.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
 type PaseoApi = PluginHookContext["paseo"];
+import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
 import {
   BOT_ID_PATTERN,
   canMemberEditBot,
@@ -353,7 +354,9 @@ export class BotRuntime {
     if (paseo?.providers?.snapshot) {
       try {
         const snap = await paseo.providers.snapshot();
-        const entries = snap?.entries ?? [];
+        const entries = extractProviderSnapshotEntries(
+          snap as Parameters<typeof extractProviderSnapshotEntries>[0],
+        );
         const availableEntry =
           entries.find((e) => e.provider && e.enabled !== false && e.status !== "unavailable") ??
           entries.find((e) => Boolean(e.provider));
@@ -384,9 +387,11 @@ export class BotRuntime {
     }
     try {
       const snap = await paseo.providers.snapshot();
-      const entries = snap?.entries ?? [];
+      const entries = extractProviderSnapshotEntries(
+        snap as Parameters<typeof extractProviderSnapshotEntries>[0],
+      );
       const matched = entries.find(
-        (entry) => entry.provider === providerId || (entry as { id?: unknown }).id === providerId,
+        (entry) => entry.provider === providerId || entry.id === providerId,
       );
       return matched ? extractProviderModeIds(matched) : null;
     } catch {

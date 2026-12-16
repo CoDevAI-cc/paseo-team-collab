@@ -2054,6 +2054,8 @@
     "modelModeCustom": "指定 Provider / 模型",
     "modelRefreshCatalog": "刷新目录",
     "modelRefreshingCatalog": "刷新中...",
+    "modelCatalogEmpty": "未获取到宿主机 Provider 目录，可稍后重试或手动填写。",
+    "modelCatalogRefreshFailed": "刷新模型目录失败：{{error}}",
     "modelProvidersLabel": "Provider",
     "modelUnavailableShow": "显示不可用 ({{count}})",
     "modelUnavailableHide": "收起不可用",

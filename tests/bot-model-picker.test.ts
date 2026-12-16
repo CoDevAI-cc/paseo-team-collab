@@ -1,15 +1,20 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildBotModelSubmitPayload,
   detectBotThreadModelDrift,
+  extractProviderSnapshotEntries,
   filterProviderModels,
   findProviderModelOption,
   formatBotModelSummary,
+  mapAvailableProvidersToCatalog,
+  mapProviderSnapshotToCatalog,
   normalizeProviderModelOptions,
+  readProviderCatalogFromApi,
   resolveHostSwitchModelState,
   resolveNextThinkingOptionId,
   resolveProviderSelectionTransition,
   type BotProviderCatalogEntry,
+  type RawHostProviderSnapshot,
 } from "../shared/bot-model-picker.js";
 import { splitBotProviderSpec } from "../shared/bots.js";
 
@@ -448,5 +453,131 @@ describe("shared/bot-model-picker helpers", () => {
         catalog: ctoCatalog,
       }).drifted,
     ).toBe(false);
+  });
+
+  it("decodes wire compactSnapshot with thinkingSets, bounds refresh/waitForReady timeouts, and falls back to listAvailable", async () => {
+    const wireSnapshot: RawHostProviderSnapshot = {
+      entries: [],
+      compactSnapshot: {
+        thinkingSets: [
+          {
+            options: [
+              { id: "low", label: "Low" },
+              { id: "xhigh", label: "Extra High", isDefault: true },
+            ],
+            defaultOptionId: "xhigh",
+          },
+        ],
+        entries: [
+          {
+            provider: "antigravity",
+            label: "Antigravity",
+            status: "ready",
+            enabled: true,
+            models: [
+              {
+                id: "gemini-4-neon",
+                label: "Gemini 4 Neon",
+                isDefault: true,
+                thinkingSet: 0,
+              },
+            ],
+          },
+          {
+            provider: "codex",
+            label: "Codex",
+            status: "unavailable",
+            enabled: false,
+            models: [],
+          },
+        ],
+      },
+    };
+
+    const extracted = extractProviderSnapshotEntries(wireSnapshot);
+    expect(extracted).toHaveLength(2);
+    expect(extracted[0]?.models?.[0]?.thinkingOptions).toEqual([
+      { id: "low", label: "Low" },
+      { id: "xhigh", label: "Extra High", isDefault: true },
+    ]);
+    expect(extracted[0]?.models?.[0]?.defaultThinkingOptionId).toBe("xhigh");
+
+    const catalog = mapProviderSnapshotToCatalog(wireSnapshot);
+    expect(catalog.map((c) => ({ provider: c.provider, available: c.available }))).toEqual([
+      { provider: "antigravity", available: true },
+      { provider: "codex", available: false },
+    ]);
+    expect(catalog[0]?.modelOptions?.[0]?.thinkingOptions?.map((o) => o.id)).toEqual([
+      "low",
+      "xhigh",
+    ]);
+    expect(catalog[0]?.modelOptions?.[0]?.defaultThinkingOptionId).toBe("xhigh");
+
+    expect(
+      mapAvailableProvidersToCatalog([
+        { provider: "antigravity", available: true },
+        { provider: "claude", available: false, error: "CLI missing" },
+      ]),
+    ).toEqual([
+      { provider: "antigravity", available: true, modelOptions: [], models: [] },
+      {
+        provider: "claude",
+        available: false,
+        error: "CLI missing",
+        modelOptions: [],
+        models: [],
+      },
+    ]);
+
+    vi.useFakeTimers();
+    try {
+      // Never-resolving refresh() must time out cleanly and read wire compactSnapshot
+      const slowRefreshPromise = readProviderCatalogFromApi(
+        {
+          refresh: () => new Promise(() => {}),
+          snapshot: async () => wireSnapshot,
+        },
+        { refresh: true, refreshTimeoutMs: 5_000 },
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+      const refreshedCatalog = await slowRefreshPromise;
+      expect(refreshedCatalog.map((c) => c.provider)).toEqual(["antigravity", "codex"]);
+
+      // Never-resolving waitForReady() must settle cleanly within waitForReadyTimeoutMs
+      const slowWaitPromise = readProviderCatalogFromApi(
+        {
+          refresh: async () => ({ acknowledged: true }),
+          snapshot: async () => ({
+            entries: [{ provider: "pi", status: "loading", enabled: true, models: [] }],
+          }),
+          waitForReady: () => new Promise(() => {}),
+        },
+        { refresh: true, waitForReadyTimeoutMs: 3_500 },
+      );
+      await vi.advanceTimersByTimeAsync(3_500);
+      const waitCatalog = await slowWaitPromise;
+      expect(waitCatalog.map((c) => c.provider)).toEqual(["pi"]);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Empty or rejecting snapshot() falls back to listAvailable()
+    const fallbackFromEmpty = await readProviderCatalogFromApi({
+      snapshot: async () => ({ entries: [] }),
+      listAvailable: async () => ({
+        providers: [{ provider: "antigravity", available: true }],
+      }),
+    });
+    expect(fallbackFromEmpty.map((c) => c.provider)).toEqual(["antigravity"]);
+
+    const fallbackFromError = await readProviderCatalogFromApi({
+      snapshot: async () => {
+        throw new Error("socket closed");
+      },
+      listAvailable: async () => ({
+        providers: [{ provider: "glm-acp-agent", available: true }],
+      }),
+    });
+    expect(fallbackFromError.map((c) => c.provider)).toEqual(["glm-acp-agent"]);
   });
 });

@@ -159,6 +159,7 @@ export function BotEditorModal({
     provider: string;
     message: string;
   } | null>(null);
+  const [providerCatalogError, setProviderCatalogError] = useState<string | null>(null);
   const [memoryMode, setMemoryMode] = useState<BotMemoryMode>("local");
   const [soulMarkdown, setSoulMarkdown] = useState("");
   const [mcpTemplates, setMcpTemplates] = useState<BotMcpServerEntry[]>([]);
@@ -181,6 +182,7 @@ export function BotEditorModal({
   const openRef = useRef(open);
   openRef.current = open;
   const mountedRef = useRef(true);
+  const initializedSessionKeyRef = useRef<string | null>(null);
   const providerReqSeqRef = useRef(0);
   const modelReqSeqRef = useRef(0);
   const prevHostForSessionRef = useRef<string | null>(null);
@@ -196,11 +198,29 @@ export function BotEditorModal({
 
   useEffect(() => {
     if (!open) {
+      initializedSessionKeyRef.current = null;
       prevHostForSessionRef.current = null;
       autoSelectModelForProviderRef.current = null;
       setRefreshingProviders(false);
+      setProviderCatalogError(null);
       return;
     }
+    const sessionKey = editingSummary
+      ? `edit:${editingSummary.hostId}:${editingSummary.bot.id}`
+      : `create:${initialTemplateId}`;
+    if (initializedSessionKeyRef.current === sessionKey) {
+      if (!editingSummary && !selectedHostIdRef.current && capableHosts.length > 0) {
+        const resolvedDefaultHost =
+          (defaultHostId && capableHosts.some((h) => h.hostId === defaultHostId)
+            ? defaultHostId
+            : capableHosts[0]?.hostId) ?? "";
+        if (resolvedDefaultHost) {
+          setSelectedHostId(resolvedDefaultHost);
+        }
+      }
+      return;
+    }
+    initializedSessionKeyRef.current = sessionKey;
     attemptedOnDemandProvidersRef.current.clear();
     autoSelectModelForProviderRef.current = null;
     setModelSearchQuery("");
@@ -208,6 +228,7 @@ export function BotEditorModal({
     setShowUnavailableProviders(false);
     setShowManualModelInput(false);
     setProviderModelsError(null);
+    setProviderCatalogError(null);
     setLoadingProviderModels(null);
     if (editingSummary) {
       const bot = editingSummary.bot;
@@ -281,6 +302,7 @@ export function BotEditorModal({
     attemptedOnDemandProvidersRef.current.clear();
     autoSelectModelForProviderRef.current = null;
     setProviderModelsError(null);
+    setProviderCatalogError(null);
     setLoadingProviderModels(null);
     setRefreshingProviders(false);
 
@@ -327,6 +349,9 @@ export function BotEditorModal({
           if (!active || reqSeq !== providerReqSeqRef.current) return;
           const nextCatalog = list ?? [];
           setHostProviders(nextCatalog);
+          if (nextCatalog.length > 0) {
+            setProviderCatalogError(null);
+          }
           if (hostSwitched && !isEditingRef.current) {
             const nextState = resolveHostSwitchModelState({
               isEditing: false,
@@ -516,10 +541,19 @@ export function BotEditorModal({
     modelReqSeqRef.current += 1;
     attemptedOnDemandProvidersRef.current.clear();
     setProviderModelsError(null);
+    setProviderCatalogError(null);
     setLoadingProviderModels(null);
     setRefreshingProviders(true);
+    let safetyTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const list = await refreshFn();
+      const list = await Promise.race([
+        Promise.resolve(refreshFn()),
+        new Promise<never>((_, reject) => {
+          safetyTimer = setTimeout(() => {
+            reject(new Error("Timed out refreshing catalog"));
+          }, 15_000);
+        }),
+      ]);
       if (
         !mountedRef.current ||
         !openRef.current ||
@@ -528,10 +562,30 @@ export function BotEditorModal({
       ) {
         return;
       }
-      setHostProviders(list ?? []);
-    } catch {
-      // Preserve current catalog snapshot if refresh fails transiently
+      if (Array.isArray(list) && list.length > 0) {
+        setHostProviders(list);
+        setProviderCatalogError(null);
+      } else {
+        setHostProviders((prev) => (prev.length > 0 ? prev : []));
+        setProviderCatalogError(t("bots.modelCatalogEmpty"));
+      }
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        openRef.current &&
+        reqSeq === providerReqSeqRef.current &&
+        selectedHostIdRef.current === targetHost
+      ) {
+        setProviderCatalogError(
+          t("bots.modelCatalogRefreshFailed", {
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }
     } finally {
+      if (safetyTimer !== undefined) {
+        clearTimeout(safetyTimer);
+      }
       if (mountedRef.current && reqSeq === providerReqSeqRef.current) {
         setRefreshingProviders(false);
       }
@@ -1539,6 +1593,22 @@ export function BotEditorModal({
               );
             })}
           </View>
+
+          {providerCatalogError ? (
+            <View
+              style={[
+                styles.errorBanner,
+                {
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.statusDanger,
+                },
+              ]}
+            >
+              <Text style={{ color: theme.colors.statusDanger, fontSize: 11, flex: 1 }}>
+                {providerCatalogError}
+              </Text>
+            </View>
+          ) : null}
 
           {modelMode === "auto" ? (
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>

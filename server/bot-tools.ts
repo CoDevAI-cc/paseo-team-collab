@@ -8,6 +8,7 @@ import {
 import { z } from "zod";
 
 type PaseoApi = PluginHookContext["paseo"];
+import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
 import {
   AuditCategorySchema,
   BotEvolutionTargetSchema,
@@ -224,7 +225,9 @@ async function resolveDefaultDispatchProvider(
   if (paseo?.providers?.snapshot) {
     try {
       const snap = await paseo.providers.snapshot();
-      const entries = snap?.entries ?? [];
+      const entries = extractProviderSnapshotEntries(
+        snap as Parameters<typeof extractProviderSnapshotEntries>[0],
+      );
       const available =
         entries.find((e) => e.provider && e.enabled !== false && e.status !== "unavailable") ??
         entries.find((e) => Boolean(e.provider));

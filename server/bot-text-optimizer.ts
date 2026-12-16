@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
+import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
 import {
   canMemberViewBot,
   TEAM_COLLAB_INTERNAL_META_KEY,
@@ -232,7 +233,9 @@ export class BotTextOptimizer {
     if (paseo?.providers?.snapshot) {
       try {
         const snap = await paseo.providers.snapshot();
-        const entries = snap?.entries ?? [];
+        const entries = extractProviderSnapshotEntries(
+          snap as Parameters<typeof extractProviderSnapshotEntries>[0],
+        );
         const available =
           entries.find((e) => e.provider && e.enabled !== false && e.status !== "unavailable") ??
           entries.find((e) => Boolean(e.provider));

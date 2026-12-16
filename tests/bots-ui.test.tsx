@@ -3971,4 +3971,191 @@ describe("Team Bots UI safety, SVG avatars, Dock & Workbench", () => {
       Platform.OS = ORIGINAL_PLATFORM_OS;
     }
   });
+
+  it("handles BotEditorModal catalog refresh errors and empty catalogs cleanly without resetting open form state on background host updates", async () => {
+    Platform.OS = "ios";
+    resetTeamCollabHostRegistry();
+    let refreshAttempt = 0;
+
+    const regM4 = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "m4",
+        members: [],
+        availableTeams: [],
+        workspaces: {},
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+        summary: {
+          memberCount: 0,
+          ownedWorkspaceCount: 0,
+          unclaimedWorkspaceCount: 0,
+          missingIdentityWorkspaceCount: 0,
+          flaggedDriftCount: 0,
+          pendingTeamWorkspaceCount: 0,
+          staleHandoffCount: 0,
+        },
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listMcpRegistry: async () => ({ templates: [], configuredSecretKeys: [] }),
+      createBot: async () => ({ ok: true, summary: SAMPLE_BOT_SUMMARY }),
+      listProviders: async () => [
+        {
+          provider: "antigravity",
+          label: "Antigravity",
+          available: true,
+          models: ["gemini-4-neon"],
+          modelOptions: [{ id: "gemini-4-neon", label: "Gemini 4 Neon", isDefault: true }],
+        },
+      ],
+      refreshProviders: async () => {
+        refreshAttempt += 1;
+        if (refreshAttempt === 1) {
+          throw new Error("Daemon timeout");
+        }
+        if (refreshAttempt === 2) {
+          return [];
+        }
+        return [
+          {
+            provider: "antigravity",
+            label: "Antigravity",
+            available: true,
+            models: ["gemini-4-neon"],
+            modelOptions: [{ id: "gemini-4-neon", label: "Gemini 4 Neon", isDefault: true }],
+          },
+          {
+            provider: "opencode",
+            label: "OpenCode",
+            available: true,
+            models: ["opencode/deepseek-v4.1-flash-free"],
+            modelOptions: [
+              { id: "opencode/deepseek-v4.1-flash-free", label: "DeepSeek V4.1 Flash" },
+            ],
+          },
+        ];
+      },
+    });
+
+    const collectLocalText = (node: ReactTestInstance): string =>
+      node.children.map((c) => (typeof c === "string" ? c : collectLocalText(c))).join(" ");
+    const findBtn = (root: ReactTestInstance, label: string) =>
+      root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectLocalText(n).includes(label));
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    const extraRegistrations: Array<{ dispose(): void }> = [];
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(BotEditorModal, {
+            open: true,
+            onOpenChange: () => {},
+            theme: TEST_THEME,
+            actorMemberId: "jerry",
+            defaultHostId: "m4",
+            initialTemplateId: "conductor",
+          }),
+        );
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+
+      // Switch to custom mode and pick Antigravity + custom bot name
+      await act(async () => {
+        findBtn(renderer!.root, "bots.modelModeCustom")!.props.onPress();
+      });
+      const nameInput = renderer!.root.findAll(
+        (n) =>
+          String(n.type) === "MockTextInput" && n.props?.placeholder === "bots.namePlaceholder",
+      )[0];
+      expect(nameInput).toBeDefined();
+      await act(async () => {
+        nameInput!.props.onChangeText("Custom Bot Unwiped");
+      });
+      expect(collectLocalText(renderer!.root)).toContain("Gemini 4 Neon");
+
+      // Background host list change while modal is open must NOT wipe modelMode or typed name
+      await act(async () => {
+        extraRegistrations.push(
+          registerTeamCollabHost({
+            hostId: "ez-dev2",
+            assignWorkspace: async (workspaceId) => ({
+              workspaceId,
+              owner: null,
+              gitConfigured: false,
+              isWorktree: false,
+            }),
+            fetchSnapshot: async () => {
+              throw new Error("unused");
+            },
+            openUsageScreen: () => {},
+            openSettingsScreen: () => {},
+          }),
+        );
+      });
+      const postHostUpdateText = collectLocalText(renderer!.root);
+      expect(postHostUpdateText).toContain("Gemini 4 Neon");
+      expect(
+        renderer!.root.findAll(
+          (n) =>
+            String(n.type) === "MockTextInput" && n.props?.placeholder === "bots.namePlaceholder",
+        )[0]?.props.value,
+      ).toBe("Custom Bot Unwiped");
+
+      // Refresh attempt 1 (rejects): exits Refreshing state, surfaces error banner, preserves Antigravity
+      await act(async () => {
+        await findBtn(renderer!.root, "bots.modelRefreshCatalog")!.props.onPress();
+      });
+      let refreshedText = collectLocalText(renderer!.root);
+      expect(refreshedText).toContain("bots.modelRefreshCatalog");
+      expect(refreshedText).not.toContain("bots.modelRefreshingCatalog");
+      expect(refreshedText).toContain("bots.modelCatalogRefreshFailed");
+      expect(refreshedText).toContain("Antigravity");
+
+      // Refresh attempt 2 (returns []): surfaces modelCatalogEmpty while preserving existing catalog
+      await act(async () => {
+        await findBtn(renderer!.root, "bots.modelRefreshCatalog")!.props.onPress();
+      });
+      refreshedText = collectLocalText(renderer!.root);
+      expect(refreshedText).toContain("bots.modelCatalogEmpty");
+      expect(refreshedText).toContain("Antigravity");
+
+      // Refresh attempt 3 (returns non-empty catalog): clears error banner and adds OpenCode
+      await act(async () => {
+        await findBtn(renderer!.root, "bots.modelRefreshCatalog")!.props.onPress();
+      });
+      refreshedText = collectLocalText(renderer!.root);
+      expect(refreshedText).not.toContain("bots.modelCatalogEmpty");
+      expect(refreshedText).not.toContain("bots.modelCatalogRefreshFailed");
+      expect(refreshedText).toContain("OpenCode");
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
+      for (const extra of extraRegistrations) {
+        extra.dispose();
+      }
+      regM4.dispose();
+      resetTeamCollabHostRegistry();
+      Platform.OS = ORIGINAL_PLATFORM_OS;
+    }
+  });
 });

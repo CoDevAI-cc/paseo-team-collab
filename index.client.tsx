@@ -95,9 +95,9 @@ import {
   type WorkspaceSoundOverride,
 } from "./shared/contracts.js";
 import {
+  mapRawProviderModels,
   normalizeProviderModelOptions,
-  type BotProviderCatalogEntry,
-  type BotProviderModelOption,
+  readProviderCatalogFromApi,
 } from "./shared/bot-model-picker.js";
 import { AgentBotComposerItem } from "./client/agent-bot-composer.js";
 import { AgentBotsPanel } from "./client/agent-bots-panel.js";
@@ -591,44 +591,37 @@ export default function contribute(client: PluginClientContext) {
     updateBotThread: (input) => client.rpc(teamCollabBotsThreadUpdateRpc, input),
     resolveBotEvolution: (input) => client.rpc(teamCollabBotsEvolutionResolveRpc, input),
     optimizeText: (input) => client.rpc(teamCollabTextOptimizeRpc, input),
-    listProviders: async () => {
-      if (!client.paseo?.providers?.snapshot) {
-        return [];
-      }
-      try {
-        const snap = await client.paseo.providers.snapshot();
-        return mapProviderSnapshotEntries(snap?.entries);
-      } catch {
-        return [];
-      }
-    },
-    refreshProviders: async () => {
-      if (!client.paseo?.providers) {
-        return [];
-      }
-      if (typeof client.paseo.providers.refresh === "function") {
-        await client.paseo.providers.refresh().catch(() => null);
-      }
-      if (typeof client.paseo.providers.waitForReady === "function") {
-        const readySnap = await client.paseo.providers
-          .waitForReady({ timeoutMs: 3_000 })
-          .catch(() => null);
-        if (readySnap?.entries) {
-          return mapProviderSnapshotEntries(readySnap.entries);
-        }
-      }
-      if (typeof client.paseo.providers.snapshot === "function") {
-        const snap = await client.paseo.providers.snapshot();
-        return mapProviderSnapshotEntries(snap?.entries);
-      }
-      return [];
-    },
+    listProviders: () =>
+      readProviderCatalogFromApi(
+        client.paseo?.providers as Parameters<typeof readProviderCatalogFromApi>[0],
+        { refresh: false },
+      ),
+    refreshProviders: () =>
+      readProviderCatalogFromApi(
+        client.paseo?.providers as Parameters<typeof readProviderCatalogFromApi>[0],
+        { refresh: true },
+      ),
     listProviderModels: async (provider) => {
       const listModels = client.paseo?.providers?.listModels;
       if (typeof listModels !== "function") {
         return [];
       }
-      const res = await listModels(provider as never);
+      let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+      let res: Awaited<ReturnType<typeof listModels>>;
+      try {
+        res = await Promise.race([
+          listModels(provider as never),
+          new Promise<never>((_, reject) => {
+            timeoutTimer = setTimeout(() => {
+              reject(new Error("Timed out loading provider models"));
+            }, 20_000);
+          }),
+        ]);
+      } finally {
+        if (timeoutTimer !== undefined) {
+          clearTimeout(timeoutTimer);
+        }
+      }
       if (res?.error) {
         throw new Error(res.error);
       }
@@ -2175,92 +2168,4 @@ export default function contribute(client: PluginClientContext) {
       cleanup();
     }
   };
-}
-
-interface RawHostProviderModel {
-  readonly id?: string | null;
-  readonly label?: string | null;
-  readonly description?: string | null;
-  readonly isDefault?: boolean | null;
-  readonly isSelectable?: boolean | null;
-  readonly legacy?: boolean | null;
-  readonly defaultThinkingOptionId?: string | null;
-  readonly thinkingOptions?:
-    | readonly {
-        readonly id?: string | null;
-        readonly label?: string | null;
-        readonly description?: string | null;
-        readonly isDefault?: boolean | null;
-      }[]
-    | null;
-}
-
-interface RawHostProviderSnapshotEntry {
-  readonly provider?: string | null;
-  readonly label?: string | null;
-  readonly description?: string | null;
-  readonly error?: string | null;
-  readonly enabled?: boolean | null;
-  readonly status?: string | null;
-  readonly shownModels?: readonly string[] | null;
-  readonly models?: readonly RawHostProviderModel[] | null;
-}
-
-function mapRawProviderModels(
-  models: readonly RawHostProviderModel[] | null | undefined,
-): BotProviderModelOption[] {
-  const out: BotProviderModelOption[] = [];
-  for (const raw of models ?? []) {
-    const id = raw?.id?.trim() ?? "";
-    if (!id || raw?.isSelectable === false) continue;
-    const thinking = (raw.thinkingOptions ?? [])
-      .filter((opt) => Boolean(opt?.id?.trim()))
-      .map((opt) => ({
-        id: opt.id!.trim(),
-        label: opt.label?.trim() || opt.id!.trim(),
-        ...(opt.description?.trim() ? { description: opt.description.trim() } : {}),
-        ...(opt.isDefault ? { isDefault: true } : {}),
-      }));
-    out.push({
-      id,
-      label: raw.label?.trim() || id,
-      ...(raw.description?.trim() ? { description: raw.description.trim() } : {}),
-      ...(raw.isDefault ? { isDefault: true } : {}),
-      ...(raw.legacy ? { legacy: true } : {}),
-      ...(thinking.length > 0 ? { thinkingOptions: thinking } : {}),
-      ...(raw.defaultThinkingOptionId?.trim()
-        ? { defaultThinkingOptionId: raw.defaultThinkingOptionId.trim() }
-        : {}),
-    });
-  }
-  return out;
-}
-
-function mapProviderSnapshotEntries(
-  entries: readonly RawHostProviderSnapshotEntry[] | null | undefined,
-): BotProviderCatalogEntry[] {
-  const out: BotProviderCatalogEntry[] = [];
-  for (const entry of entries ?? []) {
-    const provider = entry?.provider?.trim() ?? "";
-    if (!provider) continue;
-    const shownModels = (entry.shownModels ?? []).map((id) => id.trim()).filter(Boolean);
-    const modelOptions = normalizeProviderModelOptions({
-      provider,
-      models: [],
-      available: entry.enabled !== false && entry.status !== "unavailable",
-      shownModels,
-      modelOptions: mapRawProviderModels(entry.models),
-    });
-    out.push({
-      provider,
-      ...(entry.label?.trim() ? { label: entry.label.trim() } : {}),
-      ...(entry.description?.trim() ? { description: entry.description.trim() } : {}),
-      ...(entry.error?.trim() ? { error: entry.error.trim() } : {}),
-      available: entry.enabled !== false && entry.status !== "unavailable",
-      ...(shownModels.length > 0 ? { shownModels } : {}),
-      modelOptions,
-      models: modelOptions.map((m) => m.id),
-    });
-  }
-  return out;
 }

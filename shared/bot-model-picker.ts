@@ -430,3 +430,322 @@ export function detectBotThreadModelDrift(params: {
     liveSummary,
   };
 }
+
+export interface RawHostProviderThinkingOption {
+  readonly id?: string | null;
+  readonly label?: string | null;
+  readonly description?: string | null;
+  readonly isDefault?: boolean | null;
+}
+
+export interface RawHostProviderThinkingSet {
+  readonly options?: readonly RawHostProviderThinkingOption[] | null;
+  readonly defaultOptionId?: string | null;
+}
+
+export interface RawHostProviderModel {
+  readonly id?: string | null;
+  readonly label?: string | null;
+  readonly description?: string | null;
+  readonly isDefault?: boolean | null;
+  readonly isSelectable?: boolean | null;
+  readonly legacy?: boolean | null;
+  readonly defaultThinkingOptionId?: string | null;
+  readonly thinkingSet?: number | null;
+  readonly thinkingOptions?: readonly RawHostProviderThinkingOption[] | null;
+}
+
+export interface RawHostProviderSnapshotEntry {
+  readonly id?: string | null;
+  readonly provider?: string | null;
+  readonly label?: string | null;
+  readonly description?: string | null;
+  readonly error?: string | null;
+  readonly enabled?: boolean | null;
+  readonly status?: string | null;
+  readonly shownModels?: readonly string[] | null;
+  readonly models?: readonly RawHostProviderModel[] | null;
+  readonly modes?: unknown;
+}
+
+export interface RawHostProviderSnapshot {
+  readonly entries?: readonly RawHostProviderSnapshotEntry[] | null;
+  readonly compactSnapshot?: {
+    readonly entries?: readonly RawHostProviderSnapshotEntry[] | null;
+    readonly thinkingSets?: readonly RawHostProviderThinkingSet[] | null;
+  } | null;
+}
+
+export interface RawHostAvailableProviderEntry {
+  readonly provider?: string | null;
+  readonly id?: string | null;
+  readonly available?: boolean | null;
+  readonly error?: string | null;
+}
+
+export interface ProviderCatalogClientApi {
+  readonly snapshot?: () => Promise<RawHostProviderSnapshot | null | undefined>;
+  readonly refresh?: () => Promise<unknown>;
+  readonly waitForReady?: (options?: {
+    timeoutMs?: number;
+  }) => Promise<RawHostProviderSnapshot | null | undefined>;
+  readonly listAvailable?: () => Promise<
+    | {
+        readonly providers?: readonly RawHostAvailableProviderEntry[] | null;
+      }
+    | null
+    | undefined
+  >;
+}
+
+function expandCompactModel(
+  model: RawHostProviderModel,
+  thinkingSets: readonly RawHostProviderThinkingSet[],
+): RawHostProviderModel {
+  if (
+    (!model.thinkingOptions || model.thinkingOptions.length === 0) &&
+    typeof model.thinkingSet === "number" &&
+    model.thinkingSet >= 0 &&
+    model.thinkingSet < thinkingSets.length
+  ) {
+    const set = thinkingSets[model.thinkingSet];
+    if (set) {
+      return {
+        ...model,
+        thinkingOptions: set.options ?? undefined,
+        defaultThinkingOptionId: model.defaultThinkingOptionId ?? set.defaultOptionId ?? undefined,
+      };
+    }
+  }
+  return model;
+}
+
+/**
+ * Extracts normalized provider entries from either expanded `snapshot.entries`
+ * or Paseo wire-format `snapshot.compactSnapshot`.
+ */
+export function extractProviderSnapshotEntries(
+  snapshot: RawHostProviderSnapshot | null | undefined,
+): RawHostProviderSnapshotEntry[] {
+  let rawEntries: readonly RawHostProviderSnapshotEntry[] = [];
+  if (snapshot?.entries && snapshot.entries.length > 0) {
+    rawEntries = snapshot.entries;
+  } else if (snapshot?.compactSnapshot?.entries && snapshot.compactSnapshot.entries.length > 0) {
+    rawEntries = snapshot.compactSnapshot.entries;
+  }
+  if (rawEntries.length === 0) {
+    return [];
+  }
+  const thinkingSets = snapshot?.compactSnapshot?.thinkingSets ?? [];
+  const out: RawHostProviderSnapshotEntry[] = [];
+  for (const entry of rawEntries) {
+    const provider = entry?.provider?.trim() || entry?.id?.trim() || "";
+    if (!provider) continue;
+    const expandedModels =
+      thinkingSets.length > 0 && entry.models
+        ? entry.models.map((m) => (m ? expandCompactModel(m, thinkingSets) : m))
+        : entry.models;
+    out.push({
+      ...entry,
+      provider,
+      ...(expandedModels !== undefined ? { models: expandedModels } : {}),
+    });
+  }
+  return out;
+}
+
+/** Maps raw host model entries (with optional compact `thinkingSets`) to UI options. */
+export function mapRawProviderModels(
+  models: readonly RawHostProviderModel[] | null | undefined,
+  thinkingSets?: readonly RawHostProviderThinkingSet[] | null,
+): BotProviderModelOption[] {
+  const out: BotProviderModelOption[] = [];
+  const sets = thinkingSets ?? [];
+  for (const item of models ?? []) {
+    if (!item) continue;
+    const raw = sets.length > 0 ? expandCompactModel(item, sets) : item;
+    const id = raw.id?.trim() ?? "";
+    if (!id || raw.isSelectable === false) continue;
+    const thinking = (raw.thinkingOptions ?? [])
+      .filter((opt) => Boolean(opt?.id?.trim()))
+      .map((opt) => ({
+        id: opt.id!.trim(),
+        label: opt.label?.trim() || opt.id!.trim(),
+        ...(opt.description?.trim() ? { description: opt.description.trim() } : {}),
+        ...(opt.isDefault ? { isDefault: true } : {}),
+      }));
+    out.push({
+      id,
+      label: raw.label?.trim() || id,
+      ...(raw.description?.trim() ? { description: raw.description.trim() } : {}),
+      ...(raw.isDefault ? { isDefault: true } : {}),
+      ...(raw.legacy ? { legacy: true } : {}),
+      ...(thinking.length > 0 ? { thinkingOptions: thinking } : {}),
+      ...(raw.defaultThinkingOptionId?.trim()
+        ? { defaultThinkingOptionId: raw.defaultThinkingOptionId.trim() }
+        : {}),
+    });
+  }
+  return out;
+}
+
+/** Maps a Paseo `providers.snapshot()` response (wire or expanded) into Bot picker entries. */
+export function mapProviderSnapshotToCatalog(
+  snapshot: RawHostProviderSnapshot | null | undefined,
+): BotProviderCatalogEntry[] {
+  const entries = extractProviderSnapshotEntries(snapshot);
+  const out: BotProviderCatalogEntry[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const provider = entry.provider?.trim() || entry.id?.trim() || "";
+    if (!provider || seen.has(provider)) continue;
+    seen.add(provider);
+    const shownModels = (entry.shownModels ?? [])
+      .map((id) => (typeof id === "string" ? id.trim() : ""))
+      .filter(Boolean);
+    const available = entry.enabled !== false && entry.status !== "unavailable";
+    const modelOptions = normalizeProviderModelOptions({
+      provider,
+      models: [],
+      available,
+      shownModels,
+      modelOptions: mapRawProviderModels(entry.models),
+    });
+    out.push({
+      provider,
+      ...(entry.label?.trim() ? { label: entry.label.trim() } : {}),
+      ...(entry.description?.trim() ? { description: entry.description.trim() } : {}),
+      ...(entry.error?.trim() ? { error: entry.error.trim() } : {}),
+      available,
+      ...(shownModels.length > 0 ? { shownModels } : {}),
+      modelOptions,
+      models: modelOptions.map((m) => m.id),
+    });
+  }
+  return out;
+}
+
+/** Maps `providers.listAvailable()` fallback rows into catalog entries without model lists. */
+export function mapAvailableProvidersToCatalog(
+  entries: readonly RawHostAvailableProviderEntry[] | null | undefined,
+): BotProviderCatalogEntry[] {
+  const out: BotProviderCatalogEntry[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries ?? []) {
+    const provider = entry?.provider?.trim() || entry?.id?.trim() || "";
+    if (!provider || seen.has(provider)) continue;
+    seen.add(provider);
+    out.push({
+      provider,
+      available: Boolean(entry.available),
+      ...(entry.error?.trim() ? { error: entry.error.trim() } : {}),
+      modelOptions: [],
+      models: [],
+    });
+  }
+  return out;
+}
+
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  fallback: () => T,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(
+          () => {
+            resolve(fallback());
+          },
+          Math.max(1, timeoutMs),
+        );
+        const maybeTimer = timer as unknown as { unref?: () => void };
+        if (typeof maybeTimer?.unref === "function") {
+          maybeTimer.unref();
+        }
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/**
+ * Reads and optionally refreshes a Paseo host's provider catalog with bounded timeouts
+ * across `refresh`, `snapshot` (including wire `compactSnapshot`), `waitForReady`, and `listAvailable`.
+ */
+export async function readProviderCatalogFromApi(
+  providersApi: ProviderCatalogClientApi | null | undefined,
+  options?: {
+    readonly refresh?: boolean;
+    readonly refreshTimeoutMs?: number;
+    readonly snapshotTimeoutMs?: number;
+    readonly waitForReadyTimeoutMs?: number;
+    readonly listAvailableTimeoutMs?: number;
+  },
+): Promise<BotProviderCatalogEntry[]> {
+  if (!providersApi) {
+    return [];
+  }
+  const refreshTimeoutMs = options?.refreshTimeoutMs ?? 5_000;
+  const snapshotTimeoutMs = options?.snapshotTimeoutMs ?? 6_000;
+  const waitForReadyTimeoutMs = options?.waitForReadyTimeoutMs ?? 3_500;
+  const listAvailableTimeoutMs = options?.listAvailableTimeoutMs ?? 5_000;
+
+  if (options?.refresh && typeof providersApi.refresh === "function") {
+    await withTimeout(
+      Promise.resolve(providersApi.refresh()).catch(() => null),
+      refreshTimeoutMs,
+      () => null,
+    );
+  }
+
+  const snap =
+    typeof providersApi.snapshot === "function"
+      ? await withTimeout(
+          Promise.resolve(providersApi.snapshot()).catch(() => null),
+          snapshotTimeoutMs,
+          () => null,
+        )
+      : null;
+
+  const rawEntries = extractProviderSnapshotEntries(snap);
+  let catalog = mapProviderSnapshotToCatalog(snap);
+
+  if (
+    options?.refresh &&
+    (catalog.length === 0 || rawEntries.some((entry) => entry.status === "loading")) &&
+    typeof providersApi.waitForReady === "function"
+  ) {
+    const readySnap = await withTimeout(
+      Promise.resolve(
+        providersApi.waitForReady({ timeoutMs: Math.max(500, waitForReadyTimeoutMs - 500) }),
+      ).catch(() => null),
+      waitForReadyTimeoutMs,
+      () => null,
+    );
+    const readyCatalog = mapProviderSnapshotToCatalog(readySnap);
+    if (readyCatalog.length > 0) {
+      catalog = readyCatalog;
+    }
+  }
+
+  if (catalog.length === 0 && typeof providersApi.listAvailable === "function") {
+    const avail = await withTimeout(
+      Promise.resolve(providersApi.listAvailable()).catch(() => null),
+      listAvailableTimeoutMs,
+      () => null,
+    );
+    const availCatalog = mapAvailableProvidersToCatalog(avail?.providers);
+    if (availCatalog.length > 0) {
+      catalog = availCatalog;
+    }
+  }
+
+  return catalog;
+}

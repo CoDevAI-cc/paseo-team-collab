@@ -2054,6 +2054,8 @@
     "modelModeCustom": "Choose provider / model",
     "modelRefreshCatalog": "Refresh catalog",
     "modelRefreshingCatalog": "Refreshing...",
+    "modelCatalogEmpty": "No provider catalog returned by this host. Retry or enter manually.",
+    "modelCatalogRefreshFailed": "Failed to refresh model catalog: {{error}}",
     "modelProvidersLabel": "Provider",
     "modelUnavailableShow": "Show unavailable ({{count}})",
     "modelUnavailableHide": "Hide unavailable",
