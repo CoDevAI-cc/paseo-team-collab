@@ -44,6 +44,40 @@ describe("shared/turn-classifier", () => {
       expect(sanitized).toContain("https://git.team.local/org/repo/pulls/42");
       expect(sanitized).toContain("[REDACTED_PRIVATE_KEY]");
     });
+
+    it("masks inline plaintext passwords in Chinese and English while preserving prose descriptions", () => {
+      const raw = [
+        "临时初始密码：!qEg^&Vt&2HY8d8q（请转交本人首次登录后修改）",
+        "Temp Password: MySecret!99",
+        '"password": "MySecret123"',
+        "**临时初始密码**：`Gitea@2026!`",
+        "**密码：** `InnerColon#88`",
+        "**Password:** BoldColonSecret!",
+        "初始密码：如需指定请提供",
+        "password: optional",
+        "password: empty",
+        "password: enabled.",
+      ].join("\n");
+
+      const sanitized = redactSecrets(raw);
+
+      expect(sanitized).not.toContain("!qEg^&Vt&2HY8d8q");
+      expect(sanitized).not.toContain("MySecret!99");
+      expect(sanitized).not.toContain("MySecret123");
+      expect(sanitized).not.toContain("Gitea@2026!");
+      expect(sanitized).not.toContain("InnerColon#88");
+      expect(sanitized).not.toContain("BoldColonSecret!");
+      expect(sanitized).toContain("临时初始密码：[REDACTED]（请转交本人首次登录后修改）");
+      expect(sanitized).toContain("Temp Password: [REDACTED]");
+      expect(sanitized).toContain('"password": "[REDACTED]"');
+      expect(sanitized).toContain("**临时初始密码**：`[REDACTED]`");
+      expect(sanitized).toContain("**密码：** `[REDACTED]`");
+      expect(sanitized).toContain("**Password:** [REDACTED]");
+      expect(sanitized).toContain("初始密码：如需指定请提供");
+      expect(sanitized).toContain("password: optional");
+      expect(sanitized).toContain("password: empty");
+      expect(sanitized).toContain("password: enabled.");
+    });
   });
 
   describe("parseQuotaResetAt", () => {

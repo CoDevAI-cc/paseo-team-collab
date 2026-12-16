@@ -627,6 +627,7 @@ export const DiscoveredHostAccountSchema = z.object({
 });
 export type DiscoveredHostAccount = z.infer<typeof DiscoveredHostAccountSchema>;
 
+// oxlint-disable-next-line no-control-regex -- intentional CR/LF/NUL validation for credential fields
 const CONTROL_CHAR_PATTERN = /[\r\n\0]/;
 
 export const NoControlCharStringSchema = z
@@ -3058,6 +3059,9 @@ export const teamCollabUsageBackfillCostRpc = defineRpc({
 export type TeamCollabUsageBackfillCostOutput = z.infer<
   typeof teamCollabUsageBackfillCostRpc.output
 >;
+
+export * from "./bots.js";
+export * from "./bot-contracts.js";
 
 export {
   ModelPriceEntrySchema,
