@@ -51,6 +51,7 @@ export interface MemberShimPaths {
   teaConfigPath: string | null;
 }
 
+// oxlint-disable-next-line no-control-regex -- intentional shell/control char guard for git credentials
 const SHELL_INJECTION_CHARS = /[\x00-\x1f\x7f`$;&|><\n\r]/;
 
 function shellQuoteSingle(value: string): string {

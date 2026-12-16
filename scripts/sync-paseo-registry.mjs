@@ -93,7 +93,7 @@ async function ghFetch(apiPath, token, init = {}) {
     "User-Agent": "paseo-team-collab-registry-sync",
     "X-GitHub-Api-Version": "2022-11-28",
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    ...(init.headers ?? {}),
+    ...init.headers,
   };
   const res = await fetch(`https://api.github.com${apiPath}`, {
     ...init,

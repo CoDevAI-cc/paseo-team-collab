@@ -16,7 +16,9 @@ import { formatSshKeyPathPreview, maskSecret } from "./secret-store.js";
 
 const execFileAsync = promisify(execFile);
 
+// oxlint-disable-next-line no-control-regex -- intentional shell/control char guard for SSH paths
 const UNSAFE_SSH_PATH_CHARS = /[\x00-\x1f\x7f`$;&|><\n\r]/;
+// oxlint-disable-next-line no-control-regex -- intentional CR/LF/NUL sanitization guard
 const CONTROL_CHAR_REGEX = /[\r\n\0]/;
 
 export interface ParsedGiteaEndpoint {

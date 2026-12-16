@@ -16,7 +16,6 @@ import {
   TEAM_COLLAB_NOTE_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
   decodeCrossHostChunkFrame,
-  encodeCrossHostChunkFrame,
   teamCollabHandoffCrossHostProbeRpc,
   teamCollabHandoffCrossHostUnlockRpc,
   teamCollabHandoffDetailRpc,
@@ -580,7 +579,7 @@ describe("CrossHostHandoffCoordinator", () => {
               projectId: opts.source.projectId ?? "proj_new",
               cwd: wtPath,
               branch: opts.source.refName,
-              metadata: { ...(opts.metadata ?? {}) },
+              metadata: { ...opts.metadata },
             });
             return makeHandle(wsId);
           },
@@ -2531,27 +2530,30 @@ describe("CrossHostHandoffCoordinator", () => {
     }) => {
       const existingWsMeta: Record<string, unknown> = {};
       let snapshotCalls = 0;
-      const buildSnapshot = (readyOverride?: boolean) => ({
-        entries: [
-          {
-            provider: "codex",
-            status:
-              options.loadingInitially && !readyOverride
-                ? "loading"
-                : options.codexReady
-                  ? "ready"
-                  : "unavailable",
-            enabled: true,
-            models: options.codexReady ? [{ id: "gpt-5.4", isDefault: true }] : [],
-          },
-          {
-            provider: "claude",
-            status: options.loadingInitially && !readyOverride ? "loading" : "ready",
-            enabled: true,
-            models: [{ id: "claude-sonnet-4", isDefault: true }],
-          },
-        ],
-      });
+      const buildSnapshot = (readyOverride?: boolean) => {
+        let codexStatus = "unavailable";
+        if (options.loadingInitially && !readyOverride) {
+          codexStatus = "loading";
+        } else if (options.codexReady) {
+          codexStatus = "ready";
+        }
+        return {
+          entries: [
+            {
+              provider: "codex",
+              status: codexStatus,
+              enabled: true,
+              models: options.codexReady ? [{ id: "gpt-5.4", isDefault: true }] : [],
+            },
+            {
+              provider: "claude",
+              status: options.loadingInitially && !readyOverride ? "loading" : "ready",
+              enabled: true,
+              models: [{ id: "claude-sonnet-4", isDefault: true }],
+            },
+          ],
+        };
+      };
 
       return {
         projects: {
