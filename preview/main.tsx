@@ -7,11 +7,12 @@ import type {
   PluginSidebarViewProps,
 } from "@getpaseo/plugin/client";
 import logoSvgUrl from "../assets/logo.svg";
+import { BotWorkbenchScreen } from "../client/bot-workbench-screen";
 import { HandoffPanel } from "../client/handoff-panel";
 import { TeamCollabSettingsScreen } from "../client/settings-screen";
 import { TeamCollabSidebar } from "../client/sidebar-view";
 import { TeamUsageScreen } from "../client/usage-screen";
-import { initShowcaseHostRegistry, theme } from "./host";
+import { initShowcaseHostRegistry, setPreviewBotNavigationHandler, theme } from "./host";
 import { buildShowcaseCrossHostProbe, SHOWCASE_HANDOFF_DETAIL, SHOWCASE_MEMBERS } from "./showcase";
 
 Reflect.set(globalThis, "global", globalThis);
@@ -20,6 +21,7 @@ initShowcaseHostRegistry();
 const win = Reflect.get(globalThis, "window") as { location: { search: string } } | undefined;
 const ALLOWED_VIEWS = new Set([
   "sidebar",
+  "bots",
   "handoff",
   "board",
   "triage",
@@ -68,7 +70,28 @@ const macHost: PluginHostProps["host"] = {
   label: "mac-studio-01",
 };
 
-function SingleView({ activeView }: { activeView: string }) {
+function SingleView({
+  activeView,
+  botParams,
+}: {
+  activeView: string;
+  botParams?: { hostId: string; botId: string; threadId?: string };
+}) {
+  if (activeView === "bots") {
+    const resolvedTarget = botParams ?? { hostId: "mac-studio-01", botId: "release-conductor" };
+    return (
+      <View style={{ flex: 1, height: "100%", backgroundColor: theme.colors.surface0 }}>
+        <BotWorkbenchScreen
+          theme={theme}
+          layout={desktopLayout}
+          host={macHost}
+          params={resolvedTarget}
+          navigation={hostNavigation}
+        />
+      </View>
+    );
+  }
+
   if (activeView === "sidebar") {
     return (
       <View
@@ -174,6 +197,7 @@ function SingleView({ activeView }: { activeView: string }) {
 const DEMO_TABS = [
   { id: "board", label: "Flow Board" },
   { id: "sidebar", label: "Team Sidebar" },
+  { id: "bots", label: "Team Bots" },
   { id: "handoff", label: "Handoff Panel" },
   { id: "triage", label: "Live Triage" },
   { id: "ledger", label: "Usage Ledger" },
@@ -183,9 +207,22 @@ const DEMO_TABS = [
 
 function PreviewApp() {
   const [tab, setTab] = useState<string>(view ?? "board");
+  const [botTarget, setBotTarget] = useState<{
+    hostId: string;
+    botId: string;
+    threadId?: string;
+  }>({
+    hostId: "mac-studio-01",
+    botId: "release-conductor",
+  });
+
+  setPreviewBotNavigationHandler((target) => {
+    setBotTarget(target);
+    setTab("bots");
+  });
 
   if (view) {
-    return <SingleView activeView={view} />;
+    return <SingleView activeView={view} botParams={botTarget} />;
   }
 
   return (
@@ -233,7 +270,7 @@ function PreviewApp() {
         })}
       </View>
       <View style={{ flex: 1, minHeight: 0 }}>
-        <SingleView activeView={tab} />
+        <SingleView activeView={tab} botParams={botTarget} />
       </View>
     </View>
   );

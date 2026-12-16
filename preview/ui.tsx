@@ -395,3 +395,19 @@ export function SettingsAction({
     </SettingsRow>
   );
 }
+
+export function Loading({ label }: { label?: string; size?: "small" | "large" | number }) {
+  return (
+    <View style={{ padding: 12, justifyContent: "center", alignItems: "center" }}>
+      <Text style={{ color: "#a5acb9", fontSize: 12 }}>{label ?? "Loading..."}</Text>
+    </View>
+  );
+}
+
+export function AgentChat({ agentId }: { agentId: string; composer?: unknown }) {
+  return (
+    <View style={{ flex: 1, padding: 16, justifyContent: "center", alignItems: "center" }}>
+      <Text style={{ color: "#a5acb9", fontSize: 13 }}>Preview AgentChat ({agentId})</Text>
+    </View>
+  );
+}

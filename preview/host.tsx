@@ -19,6 +19,7 @@ import zhCNMessages from "../client/locales/zh-CN.json";
 import {
   getTeamCollabHosts,
   registerTeamCollabHost,
+  type HostProviderOption,
   type TeamCollabHostEntry,
 } from "../client/host-registry";
 import {
@@ -29,11 +30,15 @@ import {
 } from "../shared/contracts";
 import {
   buildShowcaseAuditOutput,
+  buildShowcaseBotBrain,
   buildShowcaseCrossHostProbe,
   buildShowcaseSidebarSnapshot,
   buildShowcaseTriageSnapshot,
   buildShowcaseUsageOutput,
   SHOWCASE_AGENTS,
+  SHOWCASE_BOTS,
+  SHOWCASE_BOT_MCP_TEMPLATES,
+  SHOWCASE_BOT_SKILLS,
   SHOWCASE_HANDOFF_DETAIL,
   SHOWCASE_HOSTS,
   SHOWCASE_PROJECTS,
@@ -66,6 +71,16 @@ export const theme: PluginTheme = {
 
 const listeners = new Set<() => void>();
 let version = 0;
+
+let previewBotNavigationHandler:
+  | ((target: { hostId: string; botId: string; threadId?: string }) => void)
+  | null = null;
+
+export function setPreviewBotNavigationHandler(
+  handler: ((target: { hostId: string; botId: string; threadId?: string }) => void) | null,
+): void {
+  previewBotNavigationHandler = handler;
+}
 
 function emit() {
   version += 1;
@@ -156,6 +171,126 @@ interface BrowserWindowLike {
 function getBrowserWindow(): BrowserWindowLike | undefined {
   return Reflect.get(globalThis, "window") as BrowserWindowLike | undefined;
 }
+
+const PREVIEW_ON_DEMAND_PI_MODELS = [
+  { id: "custom/gemini-flash", label: "Gemini-Flash", isDefault: true },
+  {
+    id: "custom/gemini-pro",
+    label: "Gemini-Pro",
+    thinkingOptions: [
+      { id: "low", label: "Low" },
+      { id: "medium", label: "Medium", isDefault: true },
+      { id: "high", label: "High" },
+    ],
+    defaultThinkingOptionId: "medium",
+  },
+];
+
+const PREVIEW_PROVIDER_CATALOG: readonly HostProviderOption[] = [
+  {
+    provider: "antigravity",
+    label: "Antigravity",
+    available: true,
+    models: [
+      "gemini-4-neon",
+      "gemini-4-hydrogen",
+      "gemini-4-carbon",
+      "gemini-pro-orchestrator-neon",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+      "gemini-3-pro",
+    ],
+    modelOptions: [
+      {
+        id: "gemini-4-neon",
+        label: "Gemini 4 Neon",
+        isDefault: true,
+        thinkingOptions: [
+          { id: "low", label: "Low" },
+          { id: "medium", label: "Medium" },
+          { id: "high", label: "High", isDefault: true },
+          { id: "xhigh", label: "Extra" },
+        ],
+        defaultThinkingOptionId: "high",
+      },
+      {
+        id: "gemini-4-hydrogen",
+        label: "Gemini 4 Hydrogen",
+        thinkingOptions: [
+          { id: "low", label: "Low" },
+          { id: "medium", label: "Medium" },
+          { id: "high", label: "High", isDefault: true },
+          { id: "xhigh", label: "Extra" },
+        ],
+        defaultThinkingOptionId: "high",
+      },
+      {
+        id: "gemini-4-carbon",
+        label: "Gemini 4 Carbon",
+        thinkingOptions: [
+          { id: "low", label: "Low" },
+          { id: "medium", label: "Medium" },
+          { id: "high", label: "High", isDefault: true },
+        ],
+        defaultThinkingOptionId: "high",
+      },
+      { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)" },
+      {
+        id: "claude-opus-5-5",
+        label: "Claude Opus 5.5",
+        thinkingOptions: [
+          { id: "low", label: "Low" },
+          { id: "medium", label: "Medium", isDefault: true },
+          { id: "high", label: "High" },
+        ],
+        defaultThinkingOptionId: "medium",
+      },
+      { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
+      { id: "gemini-3-pro", label: "Gemini 3 Pro", legacy: true },
+    ],
+  },
+  {
+    provider: "opencode",
+    label: "OpenCode",
+    available: true,
+    models: ["opencode/deepseek-v4.1-flash-free", "custom/gemini-pro"],
+    modelOptions: [
+      {
+        id: "opencode/deepseek-v4.1-flash-free",
+        label: "DeepSeek V4.1 Flash",
+        thinkingOptions: [
+          { id: "low", label: "low" },
+          { id: "high", label: "high" },
+        ],
+      },
+      { id: "custom/gemini-pro", label: "Gemini-Pro" },
+    ],
+  },
+  {
+    provider: "pi",
+    label: "Pi",
+    available: true,
+    models: [],
+    modelOptions: [],
+  },
+  {
+    provider: "glm-acp-agent",
+    label: "GLM Agent",
+    available: true,
+    models: ["glm-5.3-flash", "glm-5.4"],
+    modelOptions: [
+      { id: "glm-5.3-flash", label: "GLM-5.3 Flash", isDefault: true },
+      { id: "glm-5.4", label: "GLM-5.4" },
+    ],
+  },
+  {
+    provider: "claude",
+    label: "Claude",
+    available: false,
+    models: ["claude-sonnet-4-5"],
+    modelOptions: [{ id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" }],
+  },
+];
 
 let hostsInitialized = false;
 export function initShowcaseHostRegistry(): void {
@@ -422,6 +557,197 @@ export function initShowcaseHostRegistry(): void {
       }),
       openUsageScreen: () => {},
       openSettingsScreen: () => {},
+      listBots: async () => ({
+        hostId,
+        bots: SHOWCASE_BOTS.filter((b) => b.hostId === hostId),
+      }),
+      getBot: async (input) => {
+        const found = SHOWCASE_BOTS.find((b) => b.bot.id === input.botId) ?? null;
+        return { found: Boolean(found), summary: found };
+      },
+      createBot: async (input) => ({
+        ok: true,
+        summary: {
+          ...SHOWCASE_BOTS[0]!,
+          hostId,
+          bot: {
+            ...SHOWCASE_BOTS[0]!.bot,
+            id: input.id ?? "custom-bot",
+            name: input.name,
+            scope: input.scope ?? "personal",
+          },
+        },
+      }),
+      updateBot: async (input) => {
+        const base = SHOWCASE_BOTS.find((b) => b.bot.id === input.botId) ?? SHOWCASE_BOTS[0]!;
+        return {
+          ok: true,
+          summary: {
+            ...base,
+            bot: {
+              ...base.bot,
+              name: input.name ?? base.bot.name,
+            },
+          },
+        };
+      },
+      deleteBot: async (input) => ({ ok: true, deleted: true, botId: input.botId }),
+      readBotBrain: async (input) => buildShowcaseBotBrain(input.botId),
+      saveBotBrain: async (input) => {
+        const brain = buildShowcaseBotBrain(input.botId);
+        return {
+          ok: true,
+          bot: brain.bot,
+          coreMemoryBytes: brain.coreMemoryBytes,
+          memoryDocs: brain.memoryDocs,
+        };
+      },
+      searchBotMemory: async () => ({ hits: [] }),
+      deleteBotMemory: async () => ({ ok: true, deleted: true, memoryDocs: [] }),
+      uploadBotAvatar: async (input) => ({
+        ok: true,
+        avatarDataUri: input.dataUri,
+        summary: SHOWCASE_BOTS.find((b) => b.bot.id === input.botId) ?? SHOWCASE_BOTS[0]!,
+      }),
+      createBotThread: async (input) => ({
+        ok: true,
+        thread: {
+          threadId: "thr-preview-new",
+          botId: input.botId,
+          agentId: "ag-bot-preview",
+          title: input.title ?? "Topic",
+          isPrimary: false,
+          createdByMemberId: input.actorMemberId,
+          createdAt: new Date().toISOString(),
+          lastActivityAt: new Date().toISOString(),
+        },
+      }),
+      sendBotMessage: async (input) => ({
+        ok: true,
+        threadId: input.threadId ?? "thr-conductor-main",
+        agentId: "ag-bot-conductor",
+      }),
+      markBotRead: async (input) => {
+        const base = SHOWCASE_BOTS.find((b) => b.bot.id === input.botId) ?? SHOWCASE_BOTS[0]!;
+        const clearedThreads = base.threads.map((thr) => {
+          if (input.threadId && thr.threadId !== input.threadId) {
+            return thr;
+          }
+          const nextLiveStatus =
+            thr.liveStatus === "unread" || thr.liveStatus === "needs_input"
+              ? ("idle" as const)
+              : thr.liveStatus;
+          return {
+            ...thr,
+            unread: false,
+            liveStatus: nextLiveStatus,
+          };
+        });
+        return {
+          ok: true,
+          summary: {
+            ...base,
+            status:
+              base.status === "unread" || base.status === "needs_input"
+                ? ("idle" as const)
+                : base.status,
+            unreadCount: 0,
+            needsInputCount: 0,
+            unreadThreadCount: 0,
+            threads: clearedThreads,
+          },
+        };
+      },
+      getAgentBots: async (input) => ({
+        hostId,
+        agentId: input.agentId,
+        attachedBotIds: SHOWCASE_BOTS[0] ? [SHOWCASE_BOTS[0].bot.id] : [],
+        attachedBotRoles: SHOWCASE_BOTS[0]
+          ? {
+              [SHOWCASE_BOTS[0].bot.id]:
+                SHOWCASE_BOTS[0].bot.defaultAttachmentRole ?? "collaborator",
+            }
+          : {},
+        attachedBots: SHOWCASE_BOTS[0] ? [SHOWCASE_BOTS[0]] : [],
+        availableBots: SHOWCASE_BOTS.filter((b) => b.hostId === hostId),
+        delegations: [],
+        ownerClaimed: true,
+        pendingReload: false,
+      }),
+      setAgentBots: async (input) => ({
+        ok: true,
+        hostId,
+        agentId: input.agentId ?? "ag-preview",
+        attachedBotIds: input.botIds,
+        attachedBotRoles: input.botRoles ?? {},
+        attachedBots: SHOWCASE_BOTS.filter((b) => input.botIds.includes(b.bot.id)),
+        reloadStatus: "live" as const,
+      }),
+      listMcpRegistry: async () => ({
+        templates: SHOWCASE_BOT_MCP_TEMPLATES,
+        configuredSecretKeys: ["mcp:mem0:Authorization"],
+      }),
+      upsertMcpTemplate: async () => ({
+        ok: true,
+        templates: SHOWCASE_BOT_MCP_TEMPLATES,
+        configuredSecretKeys: ["mcp:mem0:Authorization"],
+      }),
+      removeMcpTemplate: async () => ({
+        ok: true,
+        removed: true,
+        templates: SHOWCASE_BOT_MCP_TEMPLATES,
+        configuredSecretKeys: ["mcp:mem0:Authorization"],
+      }),
+      testMcpTemplate: async (input) => ({
+        ok: true,
+        transport: "http",
+        statusCode: 200,
+        latencyMs: 42,
+        serverName: `${input.templateId} (Preview)`,
+        protocolVersion: "2025-03-26",
+        toolCount: 4,
+        toolNames: ["memory_search", "memory_write", "list_ops_traces", "get_trace_diagnosis"],
+        error: null,
+      }),
+      saveBotSkill: async () => ({ ok: true, skills: SHOWCASE_BOT_SKILLS }),
+      deleteBotSkill: async () => ({ ok: true, deleted: true, skills: SHOWCASE_BOT_SKILLS }),
+      triggerBotRun: async (input) => ({
+        ok: true,
+        run: {
+          runId: "run_preview_manual",
+          botId: input.botId,
+          source: "manual",
+          triggerId: input.scheduleId ?? "manual",
+          status: "queued",
+          summary: "Preview run queued",
+          createdAt: new Date().toISOString(),
+        },
+      }),
+      resetBotGuardrail: async (input) => {
+        const brain = buildShowcaseBotBrain(input.botId);
+        return {
+          ok: true,
+          summary: SHOWCASE_BOTS.find((b) => b.bot.id === input.botId) ?? SHOWCASE_BOTS[0]!,
+          guardrailStatus: brain.guardrailStatus!,
+        };
+      },
+      testBotWebhook: async () => ({ ok: true, statusCode: 200, error: null }),
+      listProviders: async () => [...PREVIEW_PROVIDER_CATALOG],
+      refreshProviders: async () => [...PREVIEW_PROVIDER_CATALOG],
+      listProviderModels: async (provider) => {
+        if (provider === "pi") {
+          return [...PREVIEW_ON_DEMAND_PI_MODELS];
+        }
+        const found = PREVIEW_PROVIDER_CATALOG.find((entry) => entry.provider === provider);
+        return [...(found?.modelOptions ?? [])];
+      },
+      openBotWorkbench: (params) => {
+        previewBotNavigationHandler?.({
+          hostId: params.hostId || hostId,
+          botId: params.botId,
+          threadId: params.threadId,
+        });
+      },
     };
 
     registerTeamCollabHost(entry);
@@ -843,4 +1169,35 @@ export function useNewWorkspace() {
     setBaseRef: async () => {},
     setBranch: async () => {},
   };
+}
+
+export function useComposer() {
+  return {
+    context: "agent" as const,
+    prompt: "",
+    attachments: [],
+    agent: {
+      provider: "claude",
+      model: null,
+      mode: null,
+      thinking: null,
+      options: {},
+      metadata: {},
+    },
+    setPrompt: () => {},
+    insertText: () => {},
+    focus: async () => {},
+    addAttachment: () => {},
+    removeAttachment: () => {},
+    setProvider: async () => {},
+    setModel: async () => {},
+    setMode: async () => {},
+    setThinking: async () => {},
+    setOptions: async () => {},
+    setMetadata: async () => {},
+  };
+}
+
+export function useComposers() {
+  return [useComposer()];
 }
