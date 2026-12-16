@@ -97,12 +97,32 @@ Configure under **Settings → Plugins → Team Collab** (or use Command Center 
   - Workspace slash command: `/sound`, `/sound mute`, `/sound unmute`, `/sound dnd 30m|1h|off`, `/sound ws mute|unmute|reset|<packId>`.
   - Workspace Header Popover and Sidebar Row Menu quick toggles for per-workspace mute or pack override.
 
-## 8. Where Data Is Stored
+## 8. Team Bots (Orchestration, Ops, Notifications, and Guardrails)
+
+Pin personal or team-shared **Team Bots** in the floating dock at the top of the Team Sidebar (`team-collab-workspaces`). Bots are hosted in isolated directories under `<PASEO_HOME>/plugin-data/team-collab/bots/` and remain hidden from normal workspace lists.
+
+- **Dynamic Bot Dock & Avatars**: No fixed slots—an empty dock displays a compact one-line starter strip (**Conductor**, **Ops**, **Messenger**, or custom). Choose from 3 built-in SVG presets, custom colors, Emoji, Lucide icons, or uploaded images (`<= 256 KB`, validated by image magic bytes). Multi-host setups aggregate bots across connected hosts with host color dots.
+- **Personal vs. Team Scope**:
+  - `personal`: Visible and usable exclusively by `ownerMemberId`; turn spend counts toward that member.
+  - `team`: Shared host-wide or scoped to `teamSlug`; team chat auto-prefixes messages with `[from @memberId]`, while configuration edits remain restricted to owner and `maintainerMemberIds`.
+- **Soul, Dual Memory & MCP Registry**:
+  - `SOUL.md` defines persona and boundaries; `MEMORY.md` + `memory/*.md` are indexed with SQLite FTS5 (`bot_memory_read`, `bot_memory_write`, `bot_memory_search`).
+  - Supports `local`, `mcp` (external Memory MCP), or `hybrid` memory modes. Host MCP templates keep credentials isolated in `secrets.json` (`botSecrets`), never returned in plaintext over RPC.
+- **Skills, Built-In Tools & Webhooks**:
+  - Attach discovered host `SKILL.md` skills (`~/.agents/skills`, `~/.claude/skills`, etc.) or manage per-bot private skills under `skills/<id>/SKILL.md`.
+  - Toggle built-in tool groups (`orchestration`, `ops`, `notify`) covering workspace/agent listing, task dispatch, workspace handoff, live triage, usage/audit queries, in-app + sound teammate alerts, and outbound Webhooks (**Feishu** with optional HMAC signing, **DingTalk**, **WeCom**, **Slack**, **Generic JSON**).
+- **Triggers, `/bot` & Guardrails**:
+  - Invoke or message bots from any workspace via `/bot [list | <name> [message]]` or Command Center (`team-collab-open-bots`).
+  - Configure interval/cron schedules with quiet hours and plugin event subscriptions (`handoff.*`, `triage.live_issue`, `turn.failed`, `turn.pr_created`, `budget.alert`) with cooldown and anti-recursion guards.
+  - Enforce project allowlists (`allowedProjectKeys`), write confirmation policies (`confirm` vs `auto`), daily USD caps, and hourly auto-run limits with automatic circuit-breaker pause and manual **Resume**.
+
+## 9. Where Data Is Stored
 
 | Scope                  | Location                                                       | Contents                                                                      |
 | :--------------------- | :------------------------------------------------------------- | :---------------------------------------------------------------------------- |
 | **Per Host (Daemon)**  | Paseo `host` settings (`team-collab`)                          | Member roster (non-secret fields), policy toggles, retention, daily budgets.  |
-| **Per Host (Secrets)** | `<PASEO_HOME>/plugin-data/team-collab/secrets.json` (`0600`)   | Member SSH key paths and Git/forge tokens (never returned in plaintext).      |
-| **Per Host (SQLite)**  | `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite` (`0600`)   | Usage turns, daily rollups, read receipts, handoffs, annotations, audit logs. |
+| **Per Host (Secrets)** | `<PASEO_HOME>/plugin-data/team-collab/secrets.json` (`0600`)   | Member SSH/Git tokens plus bot & MCP secret credentials (`botSecrets`).       |
+| **Per Host (SQLite)**  | `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite` (`0600`)   | Usage turns (including `bot:<id>`), daily rollups, handoffs, and audit logs.  |
+| **Per Host (Bots)**    | `<PASEO_HOME>/plugin-data/team-collab/bots/` (`0600` / `0700`) | `bots-registry.json`, `bots.sqlite` (threads, FTS5 memory, runs), `<botId>/`. |
 | **Per Host (Views)**   | `<PASEO_HOME>/plugin-data/team-collab/saved-views.json`        | Team-shared sidebar Saved Views.                                              |
-| **Per Device (App)**   | Paseo `device` settings (`sidebar-device-prefs`) + local state | Active identity pick, sidebar grouping/sorting/density/pinned preferences.    |
+| **Per Device (App)**   | Paseo `device` settings (`sidebar-device-prefs`) + local state | Active identity, sidebar grouping/density/pins, and Bot Dock order/collapse.  |

@@ -94,12 +94,32 @@
   - 斜杠命令：`/sound`、`/sound mute`、`/sound unmute`、`/sound dnd 30m|1h|off`、`/sound ws mute|unmute|reset|<packId>`。
   - 工作区顶栏归属 Popover 与侧边栏行三点菜单支持一键静音当前工作区或指定专属音效包。
 
-## 8. 数据归属与存储位置
+## 8. Team Bots（编排、运维、通知与熔断）
 
-| 作用域                   | 存储路径                                                      | 存储内容                                                         |
-| :----------------------- | :------------------------------------------------------------ | :--------------------------------------------------------------- |
-| **宿主机级（插件设置）** | Paseo `host` 设置（`team-collab`）                            | 成员名录（非密钥字段）、策略开关、保留周期、日预算阈值。         |
-| **宿主机级（凭据文件）** | `<PASEO_HOME>/plugin-data/team-collab/secrets.json`（`0600`） | 成员 SSH 私钥路径与 Git 平台 Token（永不以明文经 RPC 返回）。    |
-| **宿主机级（SQLite）**   | `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite`（`0600`） | 单轮用量、日汇总、已读水位、交接事件、批注、预算告警与审计事件。 |
-| **宿主机级（共享视图）** | `<PASEO_HOME>/plugin-data/team-collab/saved-views.json`       | 团队共享的侧边栏命名保存视图。                                   |
-| **设备级（当前客户端）** | Paseo `device` 设置（`sidebar-device-prefs`）与本地状态       | 当前操作者身份切换、侧边栏分组/排序/显示密度/置顶偏好。          |
+可在团队侧边栏（`team-collab-workspaces`）任务列表上方悬停展示个人或团队共享的 **Team Bots**。每个 Bot 在 `<PASEO_HOME>/plugin-data/team-collab/bots/` 拥有独立目录与受管 Agent，不会混入下方普通工作区任务列表。
+
+- **动态 Bot Dock 与形象系统**：不设固定占位槽——未创建时显示单行模板引导条（**编排官** / **运维官** / **联络官** / 自定义）；支持 3 套原创 SVG 预设形象、底色、Emoji、Lucide 图标与本地图片上传（服务端魔数与 256KB 上限校验）。多节点场景下顶部 Dock 自动跨机聚合并以宿主机色点区分。
+- **个人与团队作用域隔离**：
+  - **个人 Bot（`personal`）**：仅创建者（`ownerMemberId`）可见并对话，用量归属该成员。
+  - **团队 Bot（`team`）**：支持全宿主机或按 `teamSlug` 限定团队可见；共享主会话发言自动标注 `[from @memberId]`，修改配置与触发器仅限创建者与 `maintainerMemberIds`。
+- **Soul、双模记忆与 MCP 注册表**：
+  - 在工作台右侧实时编辑 `SOUL.md` 人格边界与 `MEMORY.md` + `memory/*.md` 归档笔记（基于 SQLite FTS5 提供 `bot_memory_read` / `bot_memory_write` / `bot_memory_search` 工具）。
+  - 支持 `local` / `mcp`（外部 Memory MCP）/ `hybrid` 三种记忆模式；宿主机共享 MCP 模板的敏感密钥隔离存入 `secrets.json`（`botSecrets`），绝不明文下发给客户端。
+- **Skills 挂载、内置工具组与外发 Webhook**：
+  - 可一键勾选宿主机 `~/.agents/skills` / `~/.claude/skills` 等目录下的 `SKILL.md` 技能，或在 Bot 目录下的 `skills/<id>/SKILL.md` 编辑私有技能。
+  - 按需开启 `orchestration`（工作区/Agent 列表、任务派发、交接）、`ops`（实时分诊、用量/审计查询）、`notify`（站内定向推送 + 提示音联动 + **飞书加签 / 钉钉 / 企微 / Slack / 通用 JSON** 外发 Webhook）。
+- **三通道触发、`/bot` 与护栏熔断**：
+  - 在任意工作区通过 `/bot [list | <名称或 ID> [消息]]` 或命令中心（`team-collab-open-bots`）直达或唤醒 Bot。
+  - 支持固定间隔/Cron 定时巡检（含静默时段 `HH:MM`）与插件事件订阅（`handoff.*`、`triage.live_issue`、`turn.failed`、`turn.pr_created`、`budget.alert`，含冷却与防重入/防递归隔离）。
+  - 支持项目作用域白名单（`allowedProjectKeys`）、写工具策略（`confirm` 需人工确认 / `auto`）、日费用上限与每小时自动唤醒上限，超限自动熔断并在工作台提供一键 **恢复运行**。
+
+## 9. 数据归属与存储位置
+
+| 作用域                   | 存储路径                                                        | 存储内容                                                                     |
+| :----------------------- | :-------------------------------------------------------------- | :--------------------------------------------------------------------------- |
+| **宿主机级（插件设置）** | Paseo `host` 设置（`team-collab`）                              | 成员名录（非密钥字段）、策略开关、保留周期、日预算阈值。                     |
+| **宿主机级（凭据文件）** | `<PASEO_HOME>/plugin-data/team-collab/secrets.json`（`0600`）   | 成员 Git 凭据以及 Bot Webhook / MCP 密钥（`botSecrets`，永不明文返回）。     |
+| **宿主机级（SQLite）**   | `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite`（`0600`）   | 单轮用量（含 `bot:<id>`）、日汇总、交接事件、批注、预算告警与审计事件。      |
+| **宿主机级（Bots）**     | `<PASEO_HOME>/plugin-data/team-collab/bots/`（`0600` / `0700`） | `bots-registry.json`、`bots.sqlite`（线程、FTS5 记忆、触发记录）及私有目录。 |
+| **宿主机级（共享视图）** | `<PASEO_HOME>/plugin-data/team-collab/saved-views.json`         | 团队共享的侧边栏命名保存视图。                                               |
+| **设备级（当前客户端）** | Paseo `device` 设置（`sidebar-device-prefs`）与本地状态         | 当前身份视角、侧边栏分组/密度/置顶偏好以及 Bot Dock 排序/折叠状态。          |

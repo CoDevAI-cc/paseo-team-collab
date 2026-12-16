@@ -6,37 +6,30 @@ Team Collab (`@paseo-plugin/team-collab`) is a Paseo plugin for single-host and 
 
 - `index.client.tsx` — Client plugin entry (`addSidebarView`, `addNewWorkspaceItem`, `addWorkspaceRowBadgeItem`, `addScreen`, `addSidebarFooterItem`, `addSettingsScreen`, `addTimelineRenderer`, `addWorkspacePanel`, `addFilePanel`, `addCommandCenterItem`, `addSlashCommand`, workspace/agent header buttons and unclaimed composer pills).
 - `index.server.ts` — Daemon plugin entry (`registerSettings`, `handle` RPCs, lifecycle hooks for `workspace.create.*`, `workspace.archive.after`, `worktree.create.after`, `agent.create.*`, `agent.open.before`, `agent.permission.*`, `agent.turn.*`, `agent.close.after`, `agent.archive.after`).
-- `client/` — React Native UI rendered by React Native Web on desktop/web and natively on iOS/Android. Browser-only DOM work belongs exclusively in `client/web.ts` gated by `Platform.OS === "web"`.
-- `server/` — Node.js (`>=22.13.0`) daemon modules (Git worktree configurator, `secrets.json` store, `node:sqlite` usage/audit/handoff ledger, triage monitor, cross-host export/import coordinator, attribution guard).
-- `shared/` — Pure logic, Zod RPC contracts (`shared/contracts.ts`), settings schemas (`shared/settings.ts`), sidebar/board models, turn classifiers, and secret redaction shared by client and daemon.
+- `client/` — React Native UI rendered by React Native Web on desktop/web and natively on iOS/Android. Browser-only DOM work belongs exclusively in `client/web.ts` gated by `Platform.OS === "web"`. Team Bots UI lives in `client/bot-*.tsx` and `client/agent-bot*.tsx`.
+- `server/` — Node.js (`>=22.13.0`) daemon modules (Git worktree configurator, `secrets.json` store, `node:sqlite` usage/audit/handoff ledger, triage monitor, cross-host export/import coordinator, attribution guard, and Team Bots runtime/delegation/memory in `server/bot-*.ts`).
+- `shared/` — Pure logic, Zod RPC contracts (`shared/contracts.ts`, `shared/bot-contracts.ts`), settings schemas (`shared/settings.ts`), Team Bots schemas/model picker (`shared/bots.ts`, `shared/bot-model-picker.ts`), sidebar/board models, turn classifiers, and secret redaction.
 - `preview/` — Dev-only Vite + React Native Web showcase harness (`npm run preview`, fictional Acme Corp fixtures in `preview/showcase.ts`). Excluded from `package.json` `files`.
-- `tests/` — Vitest unit, component, host-module boundary, settings/server guard, native style, and manifest/asset privacy tests. Excluded from `package.json` `files`.
-- `docs/` — End-user documentation (`docs/guide.md`, `docs/guide.zh-CN.md`).
+- `tests/` — Vitest suites, including global AST/UI/i18n invariant guards (`tests/remote-workspaces.test.ts`, `tests/sidebar-ui-i18n.test.ts`) and typed Bot test builders (`tests/helpers/bot-fixtures.ts`). Excluded from `package.json` `files`.
+- `docs/` — End-user guides (`docs/guide.md`, `docs/guide.zh-CN.md`). Read [docs/host-runtime-deltas.md](docs/host-runtime-deltas.md) when calling Paseo host APIs beyond `@getpaseo/plugin@0.18.x` types.
+- `CODING_STANDARDS.md` — Review-only judgment checklist for `code-reviewer` (async races, atomic auth, explicit failures, preserving user state); excluded from `package.json` `files`.
 
 ## Verify Every Change
 
-Run these checks before considering a change complete:
+Use the fast inner loop during iteration, and run the full check suite (matching CI) before completing a change:
 
 ```bash
-npm run typecheck
-npm test
-npm run lint
-npm run format:check
-npm run pack:check
+npm run check:fast   # typecheck, oxlint --deny-warnings, format:check, fast Vitest subset
+npm run check        # full CI suite: typecheck, lint, format:check, npm test, preview build, pack:check
 ```
 
-For visual or interactive UI changes, also build or inspect the fictional preview sandbox:
+For quick agent-readable test output or interactive preview / local daemon reloads:
 
 ```bash
+npm run test:agent
 npx vite build --config preview/vite.config.ts
 npm run preview
-```
-
-When reloading a local Paseo plugin checkout:
-
-```bash
-paseo plugin reload team-collab
-paseo plugin logs team-collab
+paseo plugin reload team-collab && paseo plugin logs team-collab
 ```
 
 ## Paseo Plugin Constraints
