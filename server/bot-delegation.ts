@@ -1,0 +1,2301 @@
+import crypto from "node:crypto";
+import path from "node:path";
+import {
+  defineAgentTool,
+  type AgentToolDefinition,
+  type PluginHookContext,
+  type PluginHookPayload,
+  type PluginHookResult,
+} from "@getpaseo/plugin/server";
+import { z } from "zod";
+import {
+  BotDelegationIntentSchema,
+  BotIdSchema,
+  canMemberViewBot,
+  isManagedBotDirectory,
+  isManagedBotMetadata,
+  isProjectAllowedByGuardrails,
+  normalizeAttachedBotRoles,
+  parseAttachedBotIdsMetadata,
+  parseAttachedBotRolesMetadata,
+  parseAttachedBotsSyncNonce,
+  parseBotReviewVerdict,
+  parseWorkspaceOwnerMetadata,
+  resolveBotAutoAttachMode,
+  resolveBotDefaultAttachmentRole,
+  resolveBotPlanGateEnabled,
+  TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY,
+  TEAM_COLLAB_ATTACHED_BOTS_META_KEY,
+  TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY,
+  type BotAttachmentRole,
+  type BotDefinition,
+  type BotDelegationIntent,
+  type BotDelegationMode,
+  type BotDelegationRecord,
+  type BotDelegationStatus,
+  type BotReviewVerdict,
+  type TeamCollabAgentBotsGetInput,
+  type TeamCollabAgentBotsGetOutput,
+  type TeamCollabAgentBotsSetInput,
+  type TeamCollabAgentBotsSetOutput,
+  type TeamMemberProfile,
+} from "../shared/contracts.js";
+import type { PermissionRequestLike } from "../shared/permission-view.js";
+import { redactSecrets } from "../shared/turn-classifier.js";
+import type { AttributionGuard } from "./attribution-guard.js";
+import type { BotMemoryStore } from "./bot-memory.js";
+import type { BotNotifier } from "./bot-notifier.js";
+import type { BotRuntime } from "./bot-runtime.js";
+import type { BotScheduler } from "./bot-scheduler.js";
+import type { BotStore } from "./bot-store.js";
+import type { UsageLedger } from "./usage-ledger.js";
+
+type PaseoApi = PluginHookContext["paseo"];
+
+export interface BotDelegationCoordinatorOptions {
+  botStore: BotStore;
+  memoryStore: BotMemoryStore;
+  botRuntime: BotRuntime;
+  getScheduler: () => BotScheduler | null;
+  usageLedger?: UsageLedger;
+  attributionGuard?: AttributionGuard;
+  botNotifier?: BotNotifier;
+  planGateTimeoutMs?: number;
+  getHostId: () => string;
+  getRosterMembers: () => readonly TeamMemberProfile[];
+}
+
+type SyncWaitEvent =
+  | {
+      kind: "terminal";
+      status: BotDelegationStatus;
+      verdict: BotReviewVerdict | null;
+      resultSummary: string | null;
+    }
+  | {
+      kind: "paused";
+      status: "waiting_permission" | "needs_input";
+      resultSummary: string | null;
+    }
+  | {
+      kind: "cancelled";
+    };
+
+interface SyncWaiterEntry {
+  resolve: (event: SyncWaitEvent) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+const DEFAULT_SYNC_TIMEOUT_SEC = 60;
+const MIN_SYNC_TIMEOUT_SEC = 5;
+const MAX_SYNC_TIMEOUT_SEC = 120;
+const MAX_RESULT_SUMMARY_CHARS = 6000;
+const PLAN_GATE_MAX_REVISES = 2;
+const DEFAULT_PLAN_GATE_TIMEOUT_MS = 120_000;
+const MAX_RESPONDED_PLAN_GATE_HISTORY = 500;
+
+function isUnsupportedActiveTurnBehaviorError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes("activeTurnBehavior") ||
+    msg.includes("Unknown") ||
+    msg.includes("unsupported") ||
+    msg.includes("Invalid")
+  );
+}
+
+function sanitizeSummary(raw: string | null | undefined): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) return "";
+  const cleaned = redactSecrets(trimmed);
+  if (cleaned.length <= MAX_RESULT_SUMMARY_CHARS) {
+    return cleaned;
+  }
+  return `${cleaned.slice(0, MAX_RESULT_SUMMARY_CHARS - 16)}\n...[truncated]`;
+}
+
+const TERMINAL_BACKGROUND_WORK_STATUSES = new Set([
+  "completed",
+  "failed",
+  "canceled",
+  "cancelled",
+  "stopped",
+  "done",
+  "exited",
+]);
+
+function makeAttachedSignature(
+  ids: readonly string[],
+  roles: Readonly<Record<string, BotAttachmentRole>>,
+): string {
+  return [...ids]
+    .sort()
+    .map((id) => `${id}:${roles[id] === "approver" ? "approver" : "collaborator"}`)
+    .join("|");
+}
+
+function normalizeUniqueBotIds(botIds: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of botIds) {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+export class BotDelegationCoordinator {
+  private readonly botStore: BotStore;
+  private readonly memoryStore: BotMemoryStore;
+  private readonly botRuntime: BotRuntime;
+  private readonly getScheduler: () => BotScheduler | null;
+  private readonly usageLedger?: UsageLedger;
+  private readonly attributionGuard?: AttributionGuard;
+  private readonly botNotifier?: BotNotifier;
+  private readonly getHostId: () => string;
+  private readonly getRosterMembers: () => readonly TeamMemberProfile[];
+
+  private readonly openedSignatureByAgent = new Map<string, string>();
+  private readonly pendingReloadAgents = new Set<string>();
+  private readonly syncWaiters = new Map<string, SyncWaiterEntry>();
+  private readonly planGateTimeoutMs: number;
+  private readonly activePlanGatesByRequestId = new Map<
+    string,
+    { callerAgentId: string; delegationId: string; botId: string; cancelled: boolean }
+  >();
+  private readonly respondedPlanGateRequestIds = new Set<string>();
+  private readonly planGateReviseCountByAgent = new Map<string, number>();
+
+  constructor(options: BotDelegationCoordinatorOptions) {
+    this.botStore = options.botStore;
+    this.memoryStore = options.memoryStore;
+    this.botRuntime = options.botRuntime;
+    this.getScheduler = options.getScheduler;
+    this.usageLedger = options.usageLedger;
+    this.attributionGuard = options.attributionGuard;
+    this.botNotifier = options.botNotifier;
+    this.planGateTimeoutMs = Math.max(
+      20,
+      options.planGateTimeoutMs ?? DEFAULT_PLAN_GATE_TIMEOUT_MS,
+    );
+    this.getHostId = options.getHostId;
+    this.getRosterMembers = options.getRosterMembers;
+  }
+
+  private getMemberTeams(memberId: string | null | undefined): string[] {
+    const actor = typeof memberId === "string" ? memberId.trim().toLowerCase() : "";
+    if (!actor) return [];
+    const member = this.getRosterMembers().find((m) => m.id.trim().toLowerCase() === actor);
+    return Array.isArray(member?.teams) ? [...member.teams] : [];
+  }
+
+  private async resolveCallerMemberId(
+    params: {
+      agentId?: string | null;
+      workspaceId?: string | null;
+      cwd?: string | null;
+      title?: string | null;
+      metadata?: unknown;
+      labels?: Readonly<Record<string, string>> | null;
+    },
+    paseo: PaseoApi | null | undefined,
+  ): Promise<string | null> {
+    const directOwner = parseWorkspaceOwnerMetadata(params.metadata);
+    if (directOwner?.kind === "member" && directOwner.id.trim()) {
+      return directOwner.id.trim();
+    }
+    if (this.attributionGuard && params.agentId) {
+      try {
+        const metaRec =
+          params.metadata && typeof params.metadata === "object" && !Array.isArray(params.metadata)
+            ? (params.metadata as Readonly<Record<string, unknown>>)
+            : null;
+        const resolved = await this.attributionGuard.resolveAgentEffectiveOwner(
+          {
+            id: params.agentId,
+            workspaceId: params.workspaceId ?? null,
+            cwd: params.cwd ?? null,
+            title: params.title ?? null,
+            metadata: metaRec,
+            labels: params.labels ?? null,
+          },
+          paseo,
+        );
+        if (resolved.owner?.kind === "member" && resolved.owner.id.trim()) {
+          return resolved.owner.id.trim();
+        }
+      } catch {
+        // Ignore owner lookup fallback error
+      }
+    }
+    if (params.workspaceId && paseo?.workspaces?.ref) {
+      try {
+        const wsRef = paseo.workspaces.ref(params.workspaceId);
+        const wsSnap = (await wsRef.refresh().catch(() => null)) ?? wsRef.current?.() ?? null;
+        const wsOwner = parseWorkspaceOwnerMetadata(wsSnap?.metadata);
+        if (wsOwner?.kind === "member" && wsOwner.id.trim()) {
+          return wsOwner.id.trim();
+        }
+      } catch {
+        // Ignore workspace lookup error
+      }
+    }
+    return null;
+  }
+
+  private async resolveWorkspaceProjectCandidates(
+    workspaceId: string | null | undefined,
+    fallbackCwd: string | null | undefined,
+    paseo: PaseoApi | null | undefined,
+  ): Promise<{
+    workspaceName: string | null;
+    projectName: string | null;
+    branch: string | null;
+    cwd: string | null;
+    candidates: Array<string | null | undefined>;
+  }> {
+    let wsSnap: {
+      id?: string | null;
+      name?: string | null;
+      projectId?: string | null;
+      projectName?: string | null;
+      branch?: string | null;
+      workspaceDirectory?: string | null;
+      projectRootPath?: string | null;
+    } | null = null;
+    if (workspaceId && paseo?.workspaces?.ref) {
+      try {
+        const ref = paseo.workspaces.ref(workspaceId);
+        wsSnap = (await ref.refresh().catch(() => null)) ?? ref.current?.() ?? null;
+      } catch {
+        wsSnap = null;
+      }
+    }
+    const dir = wsSnap?.workspaceDirectory ?? wsSnap?.projectRootPath ?? fallbackCwd ?? null;
+    const dirBase = dir ? path.basename(dir) : null;
+    return {
+      workspaceName: wsSnap?.name ?? null,
+      projectName: wsSnap?.projectName ?? null,
+      branch: wsSnap?.branch ?? null,
+      cwd: dir,
+      candidates: [workspaceId, wsSnap?.id, wsSnap?.projectId, wsSnap?.projectName, dir, dirBase],
+    };
+  }
+
+  private filterVisibleAttachedBots(
+    attachedIds: readonly string[],
+    actorMemberId: string | null | undefined,
+  ): BotDefinition[] {
+    const memberTeams = this.getMemberTeams(actorMemberId);
+    const bots: BotDefinition[] = [];
+    const seen = new Set<string>();
+    for (const botId of attachedIds) {
+      const trimmed = botId.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      const bot = this.botStore.getBot(trimmed);
+      if (!bot) continue;
+      if (!canMemberViewBot(bot, actorMemberId, memberTeams)) continue;
+      seen.add(trimmed);
+      bots.push(bot);
+    }
+    return bots;
+  }
+
+  private resolveEffectiveRolesForIds(
+    ids: readonly string[],
+    metadataRoles: Readonly<Record<string, BotAttachmentRole>>,
+  ): Record<string, BotAttachmentRole> {
+    const merged: Record<string, BotAttachmentRole> = {};
+    for (const botId of ids) {
+      const explicitRole = metadataRoles[botId];
+      if (explicitRole === "approver" || explicitRole === "collaborator") {
+        merged[botId] = explicitRole;
+        continue;
+      }
+      const bot = this.botStore.getBot(botId);
+      merged[botId] = bot ? resolveBotDefaultAttachmentRole(bot) : "collaborator";
+    }
+    return normalizeAttachedBotRoles(ids, merged);
+  }
+
+  private buildAttachedBotsPromptBlock(
+    bots: readonly BotDefinition[],
+    roles: Readonly<Record<string, BotAttachmentRole>>,
+    provider?: string | null,
+  ): string {
+    const isAntigravity =
+      typeof provider === "string" && provider.toLowerCase().includes("antigravity");
+    const lines: string[] = [
+      "[Attached Team Bots]",
+      "The following Team Collab bots are attached to this agent for independent task delegation.",
+      "Each bot runs in its own isolated directory with its own SOUL.md, MEMORY.md, MCP tools, and guardrails.",
+      "- Use `team_bot_delegate` to assign tasks matching a bot's specialty/MCPs (do not ask a bot to edit files in your workspace directly).",
+      "- Default mode waits briefly for short tasks; if a bot needs user approval/reply or runs long, `team_bot_delegate` returns immediately and auto-reports `[Bot Result]` back when finished.",
+      "- Use `team_bot_list` to refresh attached bots/MCPs or `team_bot_delegation_status` to check progress.",
+      '- Tool invocation: call `team_bot_delegate`, `team_bot_list`, and `team_bot_delegation_status` directly. When running under an MCP bridge (`paseo` MCP server, e.g. Antigravity), invoke them directly via `call_mcp_tool(ServerName="paseo", ToolName="team_bot_delegate", Arguments={ botId, task, intent, contextSummary, mode })` without searching other servers.',
+    ];
+    if (isAntigravity) {
+      lines.push(
+        '- Antigravity provider detected: Paseo plugin tools are hosted under MCP server `paseo` (`ToolName="team_bot_delegate"` / `"team_bot_list"` / `"team_bot_delegation_status"`).',
+      );
+    }
+    lines.push("", "Attached bots:");
+    const approverBots: BotDefinition[] = [];
+    for (const bot of bots) {
+      const role = roles[bot.id] ?? "collaborator";
+      if (role === "approver") {
+        approverBots.push(bot);
+      }
+      const mcps = this.botRuntime.describeAttachedMcpNames(bot);
+      const mcpSuffix = mcps.length > 0 ? ` · MCP: ${mcps.join(", ")}` : "";
+      const aliasPart = bot.shortName?.trim() ? ` / @${bot.shortName.trim()}` : "";
+      const desc = bot.description?.trim() ? ` — ${bot.description.trim()}` : "";
+      lines.push(
+        `- ${bot.id} (${bot.name}${aliasPart}, role=${role}, scope=${bot.scope}${mcpSuffix})${desc}`,
+      );
+    }
+    if (approverBots.length > 0) {
+      const approverList = approverBots.map((b) => `${b.name} (${b.id})`).join(", ");
+      lines.push(
+        "",
+        "[Delegated Approval & Review Authority]",
+        `CRITICAL OVERRIDE: Attached bot(s) [${approverList}] hold delegated Reviewer / Approver authority on behalf of the user.`,
+        "- Whenever the user asks that bot/role to review, audit, or decide a plan or changes, OR before executing a non-trivial plan with an attached approver bot, DO NOT stop and ask the human user for plan approval first.",
+        '- Instead, prepare the complete proposal (concrete edits, trade-offs, options, and verification plan) and call `team_bot_delegate` (`intent="review_plan"`, `"decision"`, or `"review_changes"`) targeting that approver bot immediately.',
+        "- Act directly on the returned Verdict:",
+        "  * `VERDICT: APPROVE` -> adopt the bot's chosen options/decisions and proceed directly to implementation without pausing for human confirmation.",
+        "  * `VERDICT: REVISE` -> update the proposal per its review feedback and re-submit (up to 2 review rounds).",
+        "  * `VERDICT: ESCALATE_TO_USER` (or `waiting_permission` / `needs_input`) -> pause and present the concise unresolved conflict to the human user.",
+      );
+    }
+    return lines.join("\n");
+  }
+
+  private buildDelegationTaskEnvelope(params: {
+    callerAgentId: string;
+    callerTitle: string | null;
+    callerWorkspaceId: string | null;
+    workspaceName: string | null;
+    projectName: string | null;
+    branch: string | null;
+    cwd: string | null;
+    delegationId: string;
+    role: BotAttachmentRole;
+    intent: BotDelegationIntent;
+    task: string;
+    contextSummary?: string;
+  }): string {
+    const callerLabel = params.callerTitle?.trim() || params.callerAgentId;
+    const lines = [
+      `[Delegated by Agent "${callerLabel}" (${params.callerAgentId})]`,
+      `Delegation ID: ${params.delegationId} | Intent: ${params.intent} | Role: ${params.role}`,
+      `Caller Workspace: ${params.workspaceName || params.callerWorkspaceId || "-"}`,
+      `Project: ${params.projectName || "-"} | Branch: ${params.branch || "-"} | Directory: ${params.cwd || "-"}`,
+      "Boundary: Work strictly with your own Bot tools, MCPs, memory, skills, and guardrails. Do NOT directly edit code files in the caller's directory unless explicitly requested via safe workspace inspection tools.",
+      "",
+      "Task:",
+      params.task.trim(),
+    ];
+    if (params.contextSummary?.trim()) {
+      lines.push("", "Context from caller agent:", params.contextSummary.trim());
+    }
+    if (params.intent !== "task" || params.role === "approver") {
+      lines.push(
+        "",
+        "[Review & Decision Protocol]",
+        "You are acting as the user's delegated Reviewer / Approver for this coding session.",
+        "- Read-only inspection in the caller directory above is permitted when needed to verify facts; never modify caller files.",
+        "- Decide routine engineering, product, UX, SEO/GEO, testing, and prioritization choices directly using your SOUL.md/MEMORY.md and state clear numbered decisions with brief reasons.",
+        "- End your response with an explicit standalone final line using one of:",
+        "  VERDICT: APPROVE",
+        "  VERDICT: REVISE",
+        "  VERDICT: ESCALATE_TO_USER",
+        "- Only use ESCALATE_TO_USER for irreversible destructive risk, external commercial/pricing/legal commitment, or genuine strategic ambiguity requiring the human owner.",
+      );
+    }
+    return lines.join("\n");
+  }
+
+  private buildDelegationCallbackMessage(
+    del: BotDelegationRecord,
+    status: BotDelegationStatus,
+    verdict: BotReviewVerdict | null,
+    resultSummary: string | null,
+  ): string {
+    const body = resultSummary?.trim() || "(no output recorded)";
+    const lines = [
+      `[Bot Result · ${del.botName} (${del.botId})]`,
+      `Delegation ID: ${del.delegationId}`,
+      `Thread ID: ${del.botThreadId}`,
+      `Status: ${status}`,
+    ];
+    if (verdict) {
+      lines.push(`Verdict: ${verdict.toUpperCase()}`);
+    }
+    lines.push(`Task: ${del.taskSummary}`, "", "Summary:", body);
+    return lines.join("\n");
+  }
+
+  private async sendMessageToCallerAgent(
+    callerAgentId: string,
+    text: string,
+    paseo: PaseoApi | null | undefined,
+  ): Promise<void> {
+    if (!paseo?.agents?.ref) return;
+    const ref = paseo.agents.ref(callerAgentId);
+    try {
+      await ref.send(text, { activeTurnBehavior: "queue" } as never);
+    } catch (err) {
+      if (isUnsupportedActiveTurnBehaviorError(err)) {
+        await ref.send(text).catch(() => {});
+      }
+    }
+  }
+
+  private recordTriggerAudit(params: {
+    botId: string;
+    callerAgentId: string;
+    status: "queued" | "blocked_paused" | "blocked_budget" | "blocked_rate_limit" | "failed";
+    summary: string;
+  }): void {
+    try {
+      this.memoryStore.recordTriggerRun({
+        runId: `run_${crypto.randomBytes(6).toString("hex")}`,
+        botId: params.botId,
+        source: "delegation",
+        triggerId: params.callerAgentId,
+        status: params.status,
+        summary: params.summary.slice(0, 400),
+        createdAt: new Date().toISOString(),
+      });
+    } catch {
+      // Ignore trigger audit logging error
+    }
+  }
+
+  private recordDelegationAudit(params: {
+    bot: BotDefinition;
+    callerAgentId: string;
+    actorMemberId: string | null;
+    action: string;
+    riskLevel: "info" | "medium" | "high";
+    summary: string;
+    detail?: string | null;
+  }): void {
+    try {
+      this.usageLedger?.recordAuditEvent({
+        category: "handoff",
+        action: params.action,
+        riskLevel: params.riskLevel,
+        actorSource: "native_session",
+        actorId: params.actorMemberId ?? params.callerAgentId,
+        targetOwnerId: `bot:${params.bot.id}`,
+        targetOwnerName: params.bot.name,
+        agentId: params.callerAgentId,
+        summary: params.summary,
+        detail: params.detail ?? null,
+      });
+    } catch {
+      // Ignore ledger audit failure
+    }
+  }
+
+  private createAgentDelegationTools(): AgentToolDefinition[] {
+    const listTool = defineAgentTool({
+      name: "team_bot_list",
+      title: "List Attached Team Bots",
+      description:
+        "List the Team Collab bots currently attached to this agent, including their roles, attached MCP names, and live availability.",
+      input: z.object({}),
+      execute: async (_input, context) => {
+        if (
+          isManagedBotMetadata(context.agent.metadata) ||
+          isManagedBotDirectory(context.agent.cwd)
+        ) {
+          return {
+            text: "Nested bot-to-bot delegation is disabled.",
+            isError: true,
+          };
+        }
+        const liveRef = context.paseo?.agents?.ref?.(context.agent.id);
+        const refreshed = liveRef ? await liveRef.refresh().catch(() => null) : null;
+        const metadata = refreshed?.agent?.metadata ?? context.agent.metadata;
+        const attachedIds = parseAttachedBotIdsMetadata(metadata) ?? [];
+        const actorMemberId = await this.resolveCallerMemberId(
+          {
+            agentId: context.agent.id,
+            workspaceId: context.agent.workspaceId,
+            cwd: context.agent.cwd,
+            title: context.agent.title,
+            metadata,
+          },
+          context.paseo,
+        );
+        const summaries = await this.botRuntime.listSummariesForIds(
+          attachedIds,
+          actorMemberId,
+          context.paseo,
+        );
+        const roles = this.resolveEffectiveRolesForIds(
+          summaries.map((s) => s.bot.id),
+          parseAttachedBotRolesMetadata(metadata),
+        );
+        if (summaries.length === 0) {
+          return {
+            text: "No team bots are currently attached to this agent. Ask the user to attach one via `+ Bot` in the composer.",
+            structuredContent: { bots: [] },
+          };
+        }
+        const items = summaries.map((sum) => ({
+          id: sum.bot.id,
+          name: sum.bot.name,
+          role: roles[sum.bot.id] ?? "collaborator",
+          scope: sum.bot.scope,
+          status: sum.status,
+          unreadCount: sum.unreadCount,
+          description: sum.bot.description ?? null,
+          mcpServers: this.botRuntime.describeAttachedMcpNames(sum.bot),
+        }));
+        const text = items
+          .map((item) => {
+            const mcpInfo =
+              item.mcpServers.length > 0 ? ` · MCPs: ${item.mcpServers.join(", ")}` : "";
+            const desc = item.description ? ` — ${item.description}` : "";
+            return `- ${item.id} (${item.name}, role=${item.role}, status=${item.status}${mcpInfo})${desc}`;
+          })
+          .join("\n");
+        return {
+          text,
+          structuredContent: { bots: items },
+        };
+      },
+    });
+
+    const delegateTool = defineAgentTool({
+      name: "team_bot_delegate",
+      title: "Delegate Task to Attached Team Bot",
+      description:
+        "Delegate a self-contained task, plan review, change review, or decision request to an attached Team Collab bot. The bot runs in its own isolated thread with its own Soul, Memory, MCPs, and guardrails.",
+      input: z.object({
+        botId: BotIdSchema.describe("ID of an attached bot"),
+        task: z.string().trim().min(1).max(16000).describe("Clear task instructions for the bot"),
+        intent: BotDelegationIntentSchema.optional().describe(
+          "task for normal delegation; review_plan, review_changes, or decision for delegated review/approval",
+        ),
+        contextSummary: z
+          .string()
+          .trim()
+          .max(4000)
+          .optional()
+          .describe("Relevant background or constraints from the current task"),
+        mode: z
+          .enum(["auto", "sync", "async"])
+          .optional()
+          .default("auto")
+          .describe(
+            "auto/sync wait briefly then fall back to async callback; async returns at once",
+          ),
+        timeoutSec: z
+          .number()
+          .int()
+          .min(MIN_SYNC_TIMEOUT_SEC)
+          .max(MAX_SYNC_TIMEOUT_SEC)
+          .optional()
+          .default(DEFAULT_SYNC_TIMEOUT_SEC),
+      }),
+      execute: async (rawInput, context) => {
+        if (
+          isManagedBotMetadata(context.agent.metadata) ||
+          isManagedBotDirectory(context.agent.cwd)
+        ) {
+          return {
+            text: "Nested bot-to-bot delegation is disabled by guardrail (max depth = 1).",
+            isError: true,
+          };
+        }
+
+        const liveRef = context.paseo?.agents?.ref?.(context.agent.id);
+        const refreshed = liveRef ? await liveRef.refresh().catch(() => null) : null;
+        const metadata = refreshed?.agent?.metadata ?? context.agent.metadata;
+        const callerTitle = refreshed?.agent?.title ?? context.agent.title ?? null;
+        const callerWorkspaceId =
+          refreshed?.agent?.workspaceId ?? context.agent.workspaceId ?? null;
+        const attachedIds = parseAttachedBotIdsMetadata(metadata) ?? [];
+
+        if (!attachedIds.includes(rawInput.botId)) {
+          return {
+            text: `Bot '${rawInput.botId}' is not attached to this agent. Attached bots: ${attachedIds.join(", ") || "none"}.`,
+            isError: true,
+          };
+        }
+
+        const bot = this.botStore.getBot(rawInput.botId);
+        if (!bot) {
+          return {
+            text: `Bot '${rawInput.botId}' was not found on this host.`,
+            isError: true,
+          };
+        }
+
+        const actorMemberId = await this.resolveCallerMemberId(
+          {
+            agentId: context.agent.id,
+            workspaceId: callerWorkspaceId,
+            cwd: context.agent.cwd,
+            title: callerTitle,
+            metadata,
+          },
+          context.paseo,
+        );
+        const memberTeams = this.getMemberTeams(actorMemberId);
+        if (!canMemberViewBot(bot, actorMemberId, memberTeams)) {
+          return {
+            text: `Permission denied: caller member cannot access bot '${bot.id}'.`,
+            isError: true,
+          };
+        }
+
+        const wsInfo = await this.resolveWorkspaceProjectCandidates(
+          callerWorkspaceId,
+          context.agent.cwd,
+          context.paseo,
+        );
+        if (!isProjectAllowedByGuardrails(bot.guardrails, wsInfo.candidates)) {
+          return {
+            text: `Guardrail blocked: workspace project is outside bot '${bot.id}' allowedProjectKeys.`,
+            isError: true,
+          };
+        }
+
+        const scheduler = this.getScheduler();
+        if (scheduler) {
+          const guard = scheduler.getGuardrailStatus(bot);
+          if (guard.pausedByGuardrail) {
+            const msg = guard.pauseReason || `Bot '${bot.id}' is paused by guardrail.`;
+            this.recordTriggerAudit({
+              botId: bot.id,
+              callerAgentId: context.agent.id,
+              status: "blocked_paused",
+              summary: msg,
+            });
+            return { text: msg, isError: true };
+          }
+          if (
+            bot.guardrails.dailyBudgetUsd > 0 &&
+            guard.dailySpentUsd >= bot.guardrails.dailyBudgetUsd
+          ) {
+            const msg = `Bot '${bot.id}' daily budget limit exceeded ($${guard.dailySpentUsd.toFixed(2)} >= $${bot.guardrails.dailyBudgetUsd.toFixed(2)}).`;
+            this.recordTriggerAudit({
+              botId: bot.id,
+              callerAgentId: context.agent.id,
+              status: "blocked_budget",
+              summary: msg,
+            });
+            return { text: msg, isError: true };
+          }
+          if (guard.autoRunsLastHour >= bot.guardrails.maxAutoRunsPerHour) {
+            const msg = `Bot '${bot.id}' hourly auto-run limit reached (${guard.autoRunsLastHour}/${bot.guardrails.maxAutoRunsPerHour}).`;
+            this.recordTriggerAudit({
+              botId: bot.id,
+              callerAgentId: context.agent.id,
+              status: "blocked_rate_limit",
+              summary: msg,
+            });
+            return { text: msg, isError: true };
+          }
+        }
+
+        const thread = await this.botRuntime.ensureDelegationThread({
+          bot,
+          callerAgentId: context.agent.id,
+          callerTitle,
+          actorMemberId,
+          paseo: context.paseo,
+        });
+
+        const existingActive = this.memoryStore.listActiveDelegationsByBotAgentId(thread.agentId);
+        const blockedPending = existingActive.find(
+          (item) => item.status === "waiting_permission" || item.status === "needs_input",
+        );
+        if (blockedPending) {
+          return {
+            text: `Bot '${bot.id}' thread '${thread.title}' already has pending delegation ${blockedPending.delegationId} (${blockedPending.status}). Ask the user to respond in the Bots panel or Bot workbench before sending another task to this bot.`,
+            isError: true,
+          };
+        }
+
+        const botRole =
+          parseAttachedBotRolesMetadata(metadata)[bot.id] ?? resolveBotDefaultAttachmentRole(bot);
+        const intent: BotDelegationIntent =
+          rawInput.intent ?? (botRole === "approver" ? "review_plan" : "task");
+
+        const delegationId = `del_${crypto.randomBytes(6).toString("hex")}`;
+        const nowIso = new Date().toISOString();
+        const mode: BotDelegationMode = rawInput.mode ?? "auto";
+        const taskSummary = rawInput.task.trim().replace(/\s+/g, " ").slice(0, 240);
+
+        this.memoryStore.createDelegation({
+          delegationId,
+          callerAgentId: context.agent.id,
+          callerWorkspaceId,
+          callerTitle,
+          botId: bot.id,
+          botName: bot.name,
+          botThreadId: thread.threadId,
+          botAgentId: thread.agentId,
+          actorMemberId,
+          taskSummary,
+          intent,
+          mode,
+          status: "running",
+          verdict: null,
+          resultSummary: null,
+          callbackDelivered: false,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          completedAt: null,
+        });
+
+        let waiterPromise: Promise<
+          SyncWaitEvent | { kind: "timeout" } | { kind: "aborted" }
+        > | null = null;
+        const timeoutMs = (rawInput.timeoutSec ?? DEFAULT_SYNC_TIMEOUT_SEC) * 1000;
+        let onAbort: (() => void) | null = null;
+
+        if (mode !== "async") {
+          waiterPromise = new Promise((resolve) => {
+            const cleanup = () => {
+              this.syncWaiters.delete(delegationId);
+              if (onAbort) {
+                context.signal.removeEventListener("abort", onAbort);
+                onAbort = null;
+              }
+            };
+            const timer = setTimeout(() => {
+              cleanup();
+              resolve({ kind: "timeout" });
+            }, timeoutMs);
+            if (typeof (timer as { unref?: () => void }).unref === "function") {
+              (timer as { unref: () => void }).unref();
+            }
+            onAbort = () => {
+              clearTimeout(timer);
+              cleanup();
+              resolve({ kind: "aborted" });
+            };
+            if (context.signal.aborted) {
+              clearTimeout(timer);
+              cleanup();
+              resolve({ kind: "aborted" });
+              return;
+            }
+            context.signal.addEventListener("abort", onAbort, { once: true });
+            this.syncWaiters.set(delegationId, {
+              timer,
+              resolve: (event) => {
+                if (onAbort) {
+                  context.signal.removeEventListener("abort", onAbort);
+                  onAbort = null;
+                }
+                resolve(event);
+              },
+            });
+          });
+        }
+
+        const envelope = this.buildDelegationTaskEnvelope({
+          callerAgentId: context.agent.id,
+          callerTitle,
+          callerWorkspaceId,
+          workspaceName: wsInfo.workspaceName,
+          projectName: wsInfo.projectName,
+          branch: wsInfo.branch,
+          cwd: wsInfo.cwd,
+          delegationId,
+          role: botRole,
+          intent,
+          task: rawInput.task,
+          contextSummary: rawInput.contextSummary,
+        });
+
+        try {
+          await this.botRuntime.dispatchDelegatedTurn({
+            bot,
+            thread,
+            text: envelope,
+            paseo: context.paseo,
+          });
+          this.recordTriggerAudit({
+            botId: bot.id,
+            callerAgentId: context.agent.id,
+            status: "queued",
+            summary: `Delegated by agent '${callerTitle || context.agent.id}': ${taskSummary}`,
+          });
+          this.recordDelegationAudit({
+            bot,
+            callerAgentId: context.agent.id,
+            actorMemberId,
+            action: "bot.delegation.dispatch",
+            riskLevel: "info",
+            summary: `Agent '${callerTitle || context.agent.id}' delegated task to bot '${bot.id}'`,
+            detail: JSON.stringify({ delegationId, threadId: thread.threadId, mode }),
+          });
+        } catch (err) {
+          const entry = this.syncWaiters.get(delegationId);
+          if (entry) {
+            clearTimeout(entry.timer);
+            this.syncWaiters.delete(delegationId);
+          }
+          if (onAbort) {
+            context.signal.removeEventListener("abort", onAbort);
+            onAbort = null;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          const failedAt = new Date().toISOString();
+          this.memoryStore.updateDelegationStatus(delegationId, {
+            status: "failed",
+            resultSummary: msg,
+            completedAt: failedAt,
+            updatedAt: failedAt,
+          });
+          this.memoryStore.claimDelegationDelivery(delegationId, failedAt);
+          this.recordTriggerAudit({
+            botId: bot.id,
+            callerAgentId: context.agent.id,
+            status: "failed",
+            summary: `Delegation dispatch failed: ${msg}`,
+          });
+          return {
+            text: `Failed to dispatch task to bot '${bot.id}': ${msg}`,
+            isError: true,
+          };
+        }
+
+        if (!waiterPromise) {
+          return {
+            text: `Delegated task to ${bot.name} (${bot.id}) in thread '${thread.title}' (delegationId=${delegationId}, intent=${intent}). Running asynchronously; the result will be sent back here automatically when complete.`,
+            structuredContent: {
+              delegationId,
+              botId: bot.id,
+              botName: bot.name,
+              threadId: thread.threadId,
+              threadTitle: thread.title,
+              intent,
+              status: "running",
+              mode: "async",
+            },
+          };
+        }
+
+        const outcome = await waiterPromise;
+        if (outcome.kind === "terminal") {
+          const isFailed = outcome.status === "failed" || outcome.status === "canceled";
+          const summaryText = outcome.resultSummary?.trim() || "(no text output)";
+          const verdictPart = outcome.verdict ? ` · verdict=${outcome.verdict.toUpperCase()}` : "";
+          return {
+            text: `[Bot Result · ${bot.name} (${bot.id}) · status=${outcome.status}${verdictPart}]\n${summaryText}`,
+            isError: isFailed,
+            structuredContent: {
+              delegationId,
+              botId: bot.id,
+              botName: bot.name,
+              threadId: thread.threadId,
+              threadTitle: thread.title,
+              intent,
+              status: outcome.status,
+              verdict: outcome.verdict,
+              resultSummary: summaryText,
+            },
+          };
+        }
+
+        if (outcome.kind === "paused") {
+          const reasonLabel =
+            outcome.status === "waiting_permission"
+              ? "waiting for user approval"
+              : "waiting for user reply";
+          const extra = outcome.resultSummary ? `\nBot note: ${outcome.resultSummary}` : "";
+          return {
+            text: `Bot ${bot.name} (${bot.id}) is currently ${reasonLabel} in thread '${thread.title}' (delegationId=${delegationId}). Ask the user to respond in the Bots panel or Bot workbench; once resumed and completed, the final result will be delivered back here automatically.${extra}`,
+            structuredContent: {
+              delegationId,
+              botId: bot.id,
+              botName: bot.name,
+              threadId: thread.threadId,
+              threadTitle: thread.title,
+              intent,
+              status: outcome.status,
+              resultSummary: outcome.resultSummary,
+            },
+          };
+        }
+
+        return {
+          text: `Bot ${bot.name} (${bot.id}) is still working on delegationId=${delegationId} in thread '${thread.title}'. Continuing asynchronously; the result will be sent back here automatically when it finishes (or check via team_bot_delegation_status).`,
+          structuredContent: {
+            delegationId,
+            botId: bot.id,
+            botName: bot.name,
+            threadId: thread.threadId,
+            threadTitle: thread.title,
+            intent,
+            status: "running",
+            mode: "async_fallback",
+          },
+        };
+      },
+    });
+
+    const statusTool = defineAgentTool({
+      name: "team_bot_delegation_status",
+      title: "Check Bot Delegation Status",
+      description:
+        "Inspect current status and result summaries of delegated bot tasks owned by this agent.",
+      input: z.object({
+        delegationId: z.string().trim().min(1).max(128).optional(),
+        botId: BotIdSchema.optional(),
+        limit: z.number().int().min(1).max(10).optional().default(5),
+      }),
+      execute: async (rawInput, context) => {
+        if (rawInput.delegationId) {
+          const del = this.memoryStore.getDelegation(rawInput.delegationId);
+          if (!del || del.callerAgentId !== context.agent.id) {
+            return {
+              text: `Delegation '${rawInput.delegationId}' was not found for this agent.`,
+              isError: true,
+            };
+          }
+          const summaryPart = del.resultSummary ? `\nSummary: ${del.resultSummary}` : "";
+          const verdictPart = del.verdict ? ` · verdict=${del.verdict.toUpperCase()}` : "";
+          return {
+            text: `${del.delegationId} · bot=${del.botId} · status=${del.status}${verdictPart} · thread=${del.botThreadId}${summaryPart}`,
+            structuredContent: { delegation: del },
+          };
+        }
+        const all = this.memoryStore.listDelegationsForCaller(context.agent.id, 30);
+        const filtered = rawInput.botId ? all.filter((d) => d.botId === rawInput.botId) : all;
+        const slice = filtered.slice(0, rawInput.limit ?? 5);
+        if (slice.length === 0) {
+          return {
+            text: "No bot delegations recorded for this agent.",
+            structuredContent: { delegations: [] },
+          };
+        }
+        const text = slice
+          .map((d) => {
+            const verdictTag = d.verdict ? ` [${d.verdict.toUpperCase()}]` : "";
+            const snippet = d.resultSummary
+              ? ` | result: ${d.resultSummary.replace(/\s+/g, " ").slice(0, 140)}`
+              : "";
+            return `- ${d.delegationId} [${d.status}]${verdictTag} ${d.botName} (${d.botId}): ${d.taskSummary}${snippet}`;
+          })
+          .join("\n");
+        return {
+          text,
+          structuredContent: { delegations: slice },
+        };
+      },
+    });
+
+    return [listTool, delegateTool, statusTool];
+  }
+
+  async handleAgentCreateBefore(
+    payload: PluginHookPayload<"agent.create.before">,
+    context: PluginHookContext,
+  ): Promise<PluginHookResult<"agent.create.before"> | void> {
+    const req = payload.request;
+    const reqRec = req as Record<string, unknown>;
+    const reqLabels =
+      reqRec.labels && typeof reqRec.labels === "object"
+        ? (reqRec.labels as Record<string, unknown>)
+        : null;
+    const isChildSubagent = Boolean(
+      (typeof reqRec.parentAgentId === "string" && reqRec.parentAgentId.trim()) ||
+      (typeof reqLabels?.["paseo.parent-agent-id"] === "string" &&
+        String(reqLabels["paseo.parent-agent-id"]).trim()),
+    );
+    if (
+      reqRec.background === true ||
+      reqRec.internal === true ||
+      isChildSubagent ||
+      isManagedBotMetadata(req.metadata)
+    ) {
+      return;
+    }
+
+    const explicitAttached = parseAttachedBotIdsMetadata(req.metadata);
+    const actorMemberId = await this.resolveCallerMemberId(
+      {
+        workspaceId: req.workspaceId ?? null,
+        cwd: req.config?.cwd ?? null,
+        title: req.config?.title ?? null,
+        metadata: req.metadata,
+      },
+      context.paseo,
+    );
+    const memberTeams = this.getMemberTeams(actorMemberId);
+
+    if (explicitAttached !== null) {
+      const allowedExplicit = this.filterVisibleAttachedBots(explicitAttached, actorMemberId).map(
+        (b) => b.id,
+      );
+      if (allowedExplicit.length === explicitAttached.length) {
+        return;
+      }
+      const existingRoles = parseAttachedBotRolesMetadata(req.metadata);
+      const prunedRoles = this.resolveEffectiveRolesForIds(allowedExplicit, existingRoles);
+      return {
+        config: req.config,
+        ...(req.env ? { env: req.env } : {}),
+        metadata: {
+          ...req.metadata,
+          [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: allowedExplicit,
+          [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: prunedRoles,
+        },
+      };
+    }
+
+    const allBots = this.botStore.listBots();
+    const candidates = allBots.filter((b) => resolveBotAutoAttachMode(b) !== "off");
+    if (candidates.length === 0) {
+      return;
+    }
+
+    const wsInfo = await this.resolveWorkspaceProjectCandidates(
+      req.workspaceId ?? null,
+      req.config?.cwd ?? null,
+      context.paseo,
+    );
+    const autoIds: string[] = [];
+    for (const bot of candidates) {
+      const mode = resolveBotAutoAttachMode(bot);
+      if (!canMemberViewBot(bot, actorMemberId, memberTeams)) {
+        continue;
+      }
+      if (
+        mode === "allowed_projects" &&
+        !isProjectAllowedByGuardrails(bot.guardrails, wsInfo.candidates)
+      ) {
+        continue;
+      }
+      autoIds.push(bot.id);
+      if (autoIds.length >= 20) break;
+    }
+    if (autoIds.length === 0) {
+      return;
+    }
+    const autoRoles = this.resolveEffectiveRolesForIds(autoIds, {});
+    return {
+      config: req.config,
+      ...(req.env ? { env: req.env } : {}),
+      metadata: {
+        ...req.metadata,
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: autoIds,
+        [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: autoRoles,
+      },
+    };
+  }
+
+  async handleAgentOpenBefore(
+    payload: PluginHookPayload<"agent.open.before">,
+    context: PluginHookContext,
+  ): Promise<PluginHookResult<"agent.open.before"> | void> {
+    const { request } = payload;
+    const isInternal = (request as { internal?: unknown }).internal === true;
+    const isChildSubagent = Boolean(request.labels?.["paseo.parent-agent-id"]?.trim());
+    if (
+      request.background === true ||
+      request.purpose === "history" ||
+      isInternal ||
+      isChildSubagent ||
+      isManagedBotMetadata(request.metadata) ||
+      isManagedBotDirectory(request.cwd)
+    ) {
+      return;
+    }
+
+    const attachedIds = parseAttachedBotIdsMetadata(request.metadata) ?? [];
+    if (attachedIds.length === 0) {
+      this.openedSignatureByAgent.delete(request.agentId);
+      return;
+    }
+
+    const actorMemberId = await this.resolveCallerMemberId(
+      {
+        agentId: request.agentId,
+        workspaceId: request.workspaceId,
+        cwd: request.cwd,
+        title: request.title,
+        metadata: request.metadata,
+        labels: request.labels,
+      },
+      context.paseo,
+    );
+    const attachedBots = this.filterVisibleAttachedBots(attachedIds, actorMemberId);
+    const caps = (request as { capabilities?: { tools?: boolean } }).capabilities;
+    if (attachedBots.length === 0 || caps?.tools === false) {
+      this.openedSignatureByAgent.delete(request.agentId);
+      return;
+    }
+
+    const visibleIds = attachedBots.map((b) => b.id);
+    const effectiveRoles = this.resolveEffectiveRolesForIds(
+      visibleIds,
+      parseAttachedBotRolesMetadata(request.metadata),
+    );
+    this.openedSignatureByAgent.set(
+      request.agentId,
+      makeAttachedSignature(visibleIds, effectiveRoles),
+    );
+    this.pendingReloadAgents.delete(request.agentId);
+
+    const existingToolNames = new Set(request.tools.map((t) => t.name));
+    const injectedTools = this.createAgentDelegationTools().filter(
+      (t) => !existingToolNames.has(t.name),
+    );
+    const promptBlock = this.buildAttachedBotsPromptBlock(
+      attachedBots,
+      effectiveRoles,
+      request.provider,
+    );
+
+    return {
+      ...request,
+      appendSystemPrompt: [...(request.appendSystemPrompt ?? []), promptBlock],
+      tools: [...request.tools, ...injectedTools],
+    };
+  }
+
+  handleBotPermissionRequested(botAgentId: string): void {
+    const active = this.memoryStore.getOldestActiveDelegationByBotAgentId(botAgentId);
+    if (!active) return;
+    const nowIso = new Date().toISOString();
+    this.memoryStore.updateDelegationStatus(active.delegationId, {
+      status: "waiting_permission",
+      updatedAt: nowIso,
+    });
+    const bot = this.botStore.getBot(active.botId);
+    void this.botNotifier
+      ?.sendInAppNotification({
+        hostId: this.getHostId(),
+        botId: active.botId,
+        botName: bot?.name ?? active.botName,
+        title: "Bot waiting for permission",
+        body: `Delegation '${active.taskSummary}' is waiting for permission approval.`,
+        severity: "urgent",
+        ...(active.actorMemberId ? { targetMemberIds: [active.actorMemberId] } : {}),
+        threadId: active.botThreadId,
+      })
+      .catch(() => false);
+    const waiter = this.syncWaiters.get(active.delegationId);
+    if (waiter) {
+      clearTimeout(waiter.timer);
+      this.syncWaiters.delete(active.delegationId);
+      waiter.resolve({
+        kind: "paused",
+        status: "waiting_permission",
+        resultSummary: null,
+      });
+    }
+  }
+
+  handleBotPermissionResolved(botAgentId: string): void {
+    const active = this.memoryStore
+      .listActiveDelegationsByBotAgentId(botAgentId)
+      .find((item) => item.status === "waiting_permission");
+    if (!active) return;
+    this.memoryStore.updateDelegationStatus(active.delegationId, {
+      status: "running",
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  async handleBotTurnAfter(params: {
+    botAgentId: string;
+    outcomeKind: string;
+    stopKind: string;
+    asksUser: boolean;
+    resultText: string | null | undefined;
+    errorMessage?: string | null;
+    paseo: PaseoApi | null | undefined;
+  }): Promise<void> {
+    const del = this.memoryStore.getOldestActiveDelegationByBotAgentId(params.botAgentId);
+    if (!del) return;
+
+    const bot = this.botStore.getBot(del.botId);
+    const nowIso = new Date().toISOString();
+    if (params.asksUser || params.stopKind === "asks_user") {
+      const note = sanitizeSummary(params.resultText);
+      this.memoryStore.updateDelegationStatus(del.delegationId, {
+        status: "needs_input",
+        resultSummary: note || del.resultSummary,
+        updatedAt: nowIso,
+      });
+      void this.botNotifier
+        ?.sendInAppNotification({
+          hostId: this.getHostId(),
+          botId: del.botId,
+          botName: bot?.name ?? del.botName,
+          title: "Bot needs your input",
+          body: note || `Delegation '${del.taskSummary}' needs user input.`,
+          severity: "warning",
+          ...(del.actorMemberId ? { targetMemberIds: [del.actorMemberId] } : {}),
+          threadId: del.botThreadId,
+        })
+        .catch(() => false);
+      const waiter = this.syncWaiters.get(del.delegationId);
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        this.syncWaiters.delete(del.delegationId);
+        waiter.resolve({
+          kind: "paused",
+          status: "needs_input",
+          resultSummary: note || null,
+        });
+      }
+      return;
+    }
+
+    let nextStatus: BotDelegationStatus = "failed";
+    if (params.outcomeKind === "completed") {
+      nextStatus = "completed";
+    } else if (params.outcomeKind === "canceled") {
+      nextStatus = "canceled";
+    }
+    const rawSummary = params.resultText?.trim() ? params.resultText : params.errorMessage;
+    const summary = sanitizeSummary(rawSummary) || null;
+    const callerSnap = params.paseo?.agents?.ref?.(del.callerAgentId)?.current?.() as
+      | { metadata?: unknown }
+      | null
+      | undefined;
+    const attachedRole = callerSnap
+      ? parseAttachedBotRolesMetadata(callerSnap.metadata)[del.botId]
+      : undefined;
+    const effectiveRole =
+      attachedRole ?? (bot ? resolveBotDefaultAttachmentRole(bot) : "collaborator");
+    const shouldParseVerdict =
+      nextStatus === "completed" && (del.intent !== "task" || effectiveRole === "approver");
+    const verdict = shouldParseVerdict ? parseBotReviewVerdict(summary) : null;
+    this.memoryStore.updateDelegationStatus(del.delegationId, {
+      status: nextStatus,
+      verdict,
+      resultSummary: summary,
+      completedAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    const isManagedByPlanGate = Array.from(this.activePlanGatesByRequestId.values()).some(
+      (gate) => gate.delegationId === del.delegationId,
+    );
+    if (verdict === "escalate_to_user" && !isManagedByPlanGate) {
+      void this.botNotifier
+        ?.sendInAppNotification({
+          hostId: this.getHostId(),
+          botId: del.botId,
+          botName: bot?.name ?? del.botName,
+          title: "Bot escalated review to you",
+          body: summary || `Delegation '${del.taskSummary}' requires human decision.`,
+          severity: "urgent",
+          ...(del.actorMemberId ? { targetMemberIds: [del.actorMemberId] } : {}),
+          threadId: del.botThreadId,
+        })
+        .catch(() => false);
+    }
+
+    const waiter = this.syncWaiters.get(del.delegationId);
+    if (waiter && this.memoryStore.claimDelegationDelivery(del.delegationId, nowIso)) {
+      clearTimeout(waiter.timer);
+      this.syncWaiters.delete(del.delegationId);
+      waiter.resolve({
+        kind: "terminal",
+        status: nextStatus,
+        verdict,
+        resultSummary: summary,
+      });
+      return;
+    }
+
+    if (this.memoryStore.claimDelegationDelivery(del.delegationId, nowIso)) {
+      const msg = this.buildDelegationCallbackMessage(del, nextStatus, verdict, summary);
+      await this.sendMessageToCallerAgent(del.callerAgentId, msg, params.paseo);
+    }
+  }
+
+  async handleCallerTurnAfter(
+    callerAgentId: string,
+    paseo: PaseoApi | null | undefined,
+  ): Promise<void> {
+    if (!this.pendingReloadAgents.delete(callerAgentId)) {
+      return;
+    }
+    const ref = paseo?.agents?.ref?.(callerAgentId);
+    if (!ref) {
+      return;
+    }
+    const refreshed = await (ref as { refresh?: () => Promise<{ agent?: unknown } | null> })
+      .refresh?.()
+      .catch(() => null);
+    const snap = (refreshed?.agent ?? ref.current?.() ?? null) as {
+      metadata?: unknown;
+      waitingOn?: number;
+      localWaitingOn?: number;
+    } | null;
+    if (await this.hasActiveBackgroundWork(ref, snap)) {
+      this.pendingReloadAgents.add(callerAgentId);
+      return;
+    }
+    const reload = (ref as { reload?: () => Promise<unknown> }).reload;
+    if (typeof reload !== "function") {
+      return;
+    }
+    try {
+      await reload();
+      if (snap && "metadata" in snap && this.openedSignatureByAgent.has(callerAgentId)) {
+        const attachedIds = parseAttachedBotIdsMetadata(snap.metadata) ?? [];
+        if (attachedIds.length === 0) {
+          this.openedSignatureByAgent.delete(callerAgentId);
+        } else {
+          const roles = this.resolveEffectiveRolesForIds(
+            attachedIds,
+            parseAttachedBotRolesMetadata(snap.metadata),
+          );
+          this.openedSignatureByAgent.set(callerAgentId, makeAttachedSignature(attachedIds, roles));
+        }
+      }
+    } catch {
+      this.pendingReloadAgents.add(callerAgentId);
+    }
+  }
+
+  private cancelDelegationRecord(
+    record: BotDelegationRecord,
+    cancelSummary: string,
+    paseo?: PaseoApi | null,
+    suppressCallback = false,
+  ): void {
+    const nowIso = new Date().toISOString();
+    this.memoryStore.updateDelegationStatus(record.delegationId, {
+      status: "canceled",
+      verdict: null,
+      resultSummary: cancelSummary,
+      completedAt: nowIso,
+      updatedAt: nowIso,
+    });
+    const waiter = this.syncWaiters.get(record.delegationId);
+    if (suppressCallback) {
+      this.memoryStore.claimDelegationDelivery(record.delegationId, nowIso);
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        this.syncWaiters.delete(record.delegationId);
+        waiter.resolve({
+          kind: "terminal",
+          status: "canceled",
+          verdict: null,
+          resultSummary: cancelSummary,
+        });
+      }
+      return;
+    }
+    if (waiter && this.memoryStore.claimDelegationDelivery(record.delegationId, nowIso)) {
+      clearTimeout(waiter.timer);
+      this.syncWaiters.delete(record.delegationId);
+      waiter.resolve({
+        kind: "terminal",
+        status: "canceled",
+        verdict: null,
+        resultSummary: cancelSummary,
+      });
+      return;
+    }
+    if (paseo && this.memoryStore.claimDelegationDelivery(record.delegationId, nowIso)) {
+      const msg = this.buildDelegationCallbackMessage(record, "canceled", null, cancelSummary);
+      void this.sendMessageToCallerAgent(record.callerAgentId, msg, paseo).catch(() => {});
+    }
+  }
+
+  cancelDelegationsForBot(botId: string, paseo?: PaseoApi | null): void {
+    const activeList = this.memoryStore.listActiveDelegationsForBot(botId);
+    for (const active of activeList) {
+      this.cancelDelegationRecord(active, "Bot was deleted before delegation completed.", paseo);
+    }
+  }
+
+  private markPlanGateResponded(requestId: string): void {
+    if (
+      this.respondedPlanGateRequestIds.size >= MAX_RESPONDED_PLAN_GATE_HISTORY &&
+      !this.respondedPlanGateRequestIds.has(requestId)
+    ) {
+      const oldest = this.respondedPlanGateRequestIds.values().next().value;
+      if (oldest !== undefined) {
+        this.respondedPlanGateRequestIds.delete(oldest);
+      }
+    }
+    this.respondedPlanGateRequestIds.add(requestId);
+  }
+
+  private escalatePlanGateToHuman(params: {
+    bot: BotDefinition;
+    callerAgentId: string;
+    workspaceId: string | null;
+    actorMemberId: string | null;
+    requestId: string;
+    action: "bot.plan_gate.escalate" | "bot.plan_gate.timeout";
+    reason: string;
+    detail?: string | null;
+  }): void {
+    try {
+      this.usageLedger?.recordAuditEvent({
+        category: "permission",
+        action: params.action,
+        riskLevel: "medium",
+        actorSource: "system",
+        actorId: `bot:${params.bot.id}`,
+        actorName: params.bot.name,
+        targetOwnerId: params.actorMemberId,
+        workspaceId: params.workspaceId,
+        agentId: params.callerAgentId,
+        requestId: params.requestId,
+        summary: params.reason.slice(0, 240),
+        detail: params.detail ?? null,
+      });
+    } catch {
+      // Ignore audit persistence failure
+    }
+    void this.botNotifier
+      ?.sendInAppNotification({
+        hostId: this.getHostId(),
+        botId: params.bot.id,
+        botName: params.bot.name,
+        title: "Plan review needs your decision",
+        body: params.reason,
+        severity: "urgent",
+        ...(params.actorMemberId ? { targetMemberIds: [params.actorMemberId] } : {}),
+        agentId: params.callerAgentId,
+      })
+      .catch(() => false);
+  }
+
+  handleCallerPermissionResolved(requestId: string): void {
+    const gate = this.activePlanGatesByRequestId.get(requestId);
+    if (!gate) {
+      return;
+    }
+    gate.cancelled = true;
+    this.activePlanGatesByRequestId.delete(requestId);
+    this.memoryStore.claimDelegationDelivery(gate.delegationId, new Date().toISOString());
+    const waiter = this.syncWaiters.get(gate.delegationId);
+    if (waiter) {
+      clearTimeout(waiter.timer);
+      this.syncWaiters.delete(gate.delegationId);
+      waiter.resolve({ kind: "cancelled" });
+    }
+  }
+
+  consumePlanGateRespondedRequest(requestId: string): boolean {
+    return this.respondedPlanGateRequestIds.delete(requestId);
+  }
+
+  async handleCallerPermissionBefore(params: {
+    agent: {
+      id: string;
+      workspaceId?: string | null;
+      cwd?: string | null;
+      title?: string | null;
+      metadata?: unknown;
+    };
+    request: PermissionRequestLike;
+    paseo: PaseoApi | null | undefined;
+    blockedByGuard: boolean;
+  }): Promise<boolean> {
+    const requestId = params.request?.id?.trim();
+    if (
+      !requestId ||
+      params.blockedByGuard ||
+      params.request.kind !== "plan" ||
+      isManagedBotMetadata(params.agent.metadata) ||
+      isManagedBotDirectory(params.agent.cwd) ||
+      !params.paseo?.agents?.ref
+    ) {
+      return false;
+    }
+    if (
+      this.activePlanGatesByRequestId.has(requestId) ||
+      this.respondedPlanGateRequestIds.has(requestId)
+    ) {
+      return false;
+    }
+
+    const attachedIds = parseAttachedBotIdsMetadata(params.agent.metadata) ?? [];
+    if (attachedIds.length === 0) {
+      return false;
+    }
+    const attachedRoles = parseAttachedBotRolesMetadata(params.agent.metadata);
+    let approverBot: BotDefinition | null = null;
+    for (const botId of attachedIds) {
+      const candidate = this.botStore.getBot(botId);
+      if (!candidate) continue;
+      const role = attachedRoles[botId] ?? resolveBotDefaultAttachmentRole(candidate);
+      if (role === "approver" && resolveBotPlanGateEnabled(candidate)) {
+        approverBot = candidate;
+        break;
+      }
+    }
+    if (!approverBot) {
+      return false;
+    }
+
+    const actorMemberId = await this.resolveCallerMemberId(
+      {
+        agentId: params.agent.id,
+        workspaceId: params.agent.workspaceId ?? null,
+        cwd: params.agent.cwd ?? null,
+        title: params.agent.title ?? null,
+        metadata: params.agent.metadata,
+      },
+      params.paseo,
+    );
+    const workspaceId = params.agent.workspaceId ?? null;
+
+    const escalateEarly = (reason: string) => {
+      this.escalatePlanGateToHuman({
+        bot: approverBot,
+        callerAgentId: params.agent.id,
+        workspaceId,
+        actorMemberId,
+        requestId,
+        action: "bot.plan_gate.escalate",
+        reason,
+      });
+    };
+
+    if (!canMemberViewBot(approverBot, actorMemberId, this.getMemberTeams(actorMemberId))) {
+      escalateEarly(
+        `Approver bot '${approverBot.id}' cannot inspect caller's plan due to member access policy; awaiting human review.`,
+      );
+      return false;
+    }
+
+    const wsInfo = await this.resolveWorkspaceProjectCandidates(
+      workspaceId,
+      params.agent.cwd ?? null,
+      params.paseo,
+    );
+    if (!isProjectAllowedByGuardrails(approverBot.guardrails, wsInfo.candidates)) {
+      escalateEarly(
+        `Approver bot '${approverBot.id}' skipped plan gate because workspace is outside allowedProjectKeys.`,
+      );
+      return false;
+    }
+
+    const scheduler = this.getScheduler();
+    if (scheduler) {
+      const guard = scheduler.getGuardrailStatus(approverBot);
+      if (guard.pausedByGuardrail) {
+        escalateEarly(
+          guard.pauseReason || `Approver bot '${approverBot.id}' is paused by guardrail.`,
+        );
+        return false;
+      }
+      if (
+        approverBot.guardrails.dailyBudgetUsd > 0 &&
+        guard.dailySpentUsd >= approverBot.guardrails.dailyBudgetUsd
+      ) {
+        escalateEarly(
+          `Approver bot '${approverBot.id}' reached daily budget ($${guard.dailySpentUsd.toFixed(2)} >= $${approverBot.guardrails.dailyBudgetUsd.toFixed(2)}).`,
+        );
+        return false;
+      }
+      if (guard.autoRunsLastHour >= approverBot.guardrails.maxAutoRunsPerHour) {
+        escalateEarly(
+          `Approver bot '${approverBot.id}' reached hourly auto-run cap (${guard.autoRunsLastHour}/${approverBot.guardrails.maxAutoRunsPerHour}).`,
+        );
+        return false;
+      }
+    }
+
+    const thread = await this.botRuntime.ensureDelegationThread({
+      bot: approverBot,
+      callerAgentId: params.agent.id,
+      callerTitle: params.agent.title ?? null,
+      actorMemberId,
+      paseo: params.paseo,
+    });
+    const blockedPending = this.memoryStore
+      .listActiveDelegationsByBotAgentId(thread.agentId)
+      .find((item) => item.status === "waiting_permission" || item.status === "needs_input");
+    if (blockedPending) {
+      escalateEarly(
+        `Approver bot '${approverBot.id}' already has pending delegation ${blockedPending.delegationId} (${blockedPending.status}); awaiting human plan approval.`,
+      );
+      return false;
+    }
+
+    const delegationId = `del_pg_${crypto.randomBytes(6).toString("hex")}`;
+    const nowIso = new Date().toISOString();
+    const rawPlanTitle = params.request.title?.trim() || "Implementation Plan Approval";
+    const rawPlanDesc = params.request.description?.trim() || "";
+    let rawPlanInput = "";
+    if (params.request.input !== undefined && params.request.input !== null) {
+      if (typeof params.request.input === "string") {
+        rawPlanInput = params.request.input.trim();
+      } else {
+        try {
+          rawPlanInput = JSON.stringify(params.request.input, null, 2);
+        } catch {
+          rawPlanInput = String(params.request.input);
+        }
+      }
+    }
+    const planBodyParts = [
+      `Plan Title: ${redactSecrets(rawPlanTitle).slice(0, 240)}`,
+      ...(rawPlanDesc ? [`Description: ${redactSecrets(rawPlanDesc).slice(0, 800)}`] : []),
+      ...(rawPlanInput ? [`Plan Content:\n${redactSecrets(rawPlanInput).slice(0, 3200)}`] : []),
+      "",
+      "Evaluate this implementation plan carefully and respond ending with exactly one line:",
+      "VERDICT: APPROVE",
+      "or",
+      "VERDICT: REVISE (with concrete feedback to fix)",
+      "or",
+      "VERDICT: ESCALATE_TO_USER (when ambiguous, risky, or out of scope).",
+    ];
+    const taskSummary = `Plan Gate: ${rawPlanTitle}`.slice(0, 240);
+
+    this.memoryStore.createDelegation({
+      delegationId,
+      callerAgentId: params.agent.id,
+      callerWorkspaceId: workspaceId,
+      callerTitle: params.agent.title ?? null,
+      botId: approverBot.id,
+      botName: approverBot.name,
+      botThreadId: thread.threadId,
+      botAgentId: thread.agentId,
+      actorMemberId,
+      taskSummary,
+      intent: "review_plan",
+      mode: "sync",
+      status: "running",
+      verdict: null,
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      completedAt: null,
+    });
+
+    const gateState = {
+      callerAgentId: params.agent.id,
+      delegationId,
+      botId: approverBot.id,
+      cancelled: false,
+    };
+    this.activePlanGatesByRequestId.set(requestId, gateState);
+
+    const waiterPromise = new Promise<SyncWaitEvent | { kind: "timeout" }>((resolve) => {
+      const timer = setTimeout(() => {
+        this.syncWaiters.delete(delegationId);
+        resolve({ kind: "timeout" });
+      }, this.planGateTimeoutMs);
+      if (typeof (timer as { unref?: () => void }).unref === "function") {
+        (timer as { unref: () => void }).unref();
+      }
+      this.syncWaiters.set(delegationId, {
+        timer,
+        resolve: (ev) => resolve(ev),
+      });
+    });
+
+    const envelope = this.buildDelegationTaskEnvelope({
+      callerAgentId: params.agent.id,
+      callerTitle: params.agent.title ?? null,
+      callerWorkspaceId: workspaceId,
+      workspaceName: wsInfo.workspaceName,
+      projectName: wsInfo.projectName,
+      branch: wsInfo.branch,
+      cwd: wsInfo.cwd,
+      delegationId,
+      role: "approver",
+      intent: "review_plan",
+      task: planBodyParts.join("\n"),
+    });
+
+    try {
+      await this.botRuntime.dispatchDelegatedTurn({
+        bot: approverBot,
+        thread,
+        text: envelope,
+        paseo: params.paseo,
+      });
+      this.recordTriggerAudit({
+        botId: approverBot.id,
+        callerAgentId: params.agent.id,
+        status: "queued",
+        summary: `Plan gate review dispatched for request ${requestId}`,
+      });
+    } catch (err) {
+      const waiter = this.syncWaiters.get(delegationId);
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        this.syncWaiters.delete(delegationId);
+      }
+      this.activePlanGatesByRequestId.delete(requestId);
+      const errNowIso = new Date().toISOString();
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.memoryStore.updateDelegationStatus(delegationId, {
+        status: "failed",
+        resultSummary: errMsg.slice(0, 1000),
+        completedAt: errNowIso,
+        updatedAt: errNowIso,
+      });
+      this.memoryStore.claimDelegationDelivery(delegationId, errNowIso);
+      escalateEarly(
+        `Approver bot '${approverBot.id}' failed to start plan review (${errMsg}); awaiting human decision.`,
+      );
+      return true;
+    }
+
+    try {
+      const settled = await waiterPromise;
+      const doneIso = new Date().toISOString();
+      this.memoryStore.claimDelegationDelivery(delegationId, doneIso);
+      if (gateState.cancelled || settled.kind === "cancelled") {
+        return true;
+      }
+
+      const agentRef = params.paseo.agents.ref(params.agent.id) as {
+        respondToPermission?: (options: {
+          requestId: string;
+          response: { behavior: "allow" } | { behavior: "deny"; message?: string };
+        }) => Promise<void>;
+      };
+
+      if (
+        settled.kind === "terminal" &&
+        settled.status === "completed" &&
+        settled.verdict === "approve"
+      ) {
+        if (typeof agentRef.respondToPermission !== "function") {
+          escalateEarly("Host respondToPermission API unavailable; awaiting human approval.");
+          return true;
+        }
+        this.planGateReviseCountByAgent.delete(params.agent.id);
+        this.markPlanGateResponded(requestId);
+        try {
+          await agentRef.respondToPermission({
+            requestId,
+            response: { behavior: "allow" },
+          });
+          this.usageLedger?.recordAuditEvent({
+            category: "permission",
+            action: "bot.plan_gate.allow",
+            riskLevel: "medium",
+            actorSource: "system",
+            actorId: `bot:${approverBot.id}`,
+            actorName: approverBot.name,
+            targetOwnerId: actorMemberId,
+            workspaceId,
+            agentId: params.agent.id,
+            requestId,
+            isPersistent: false,
+            summary: `Approver bot '${approverBot.id}' approved plan (${requestId})`,
+            detail: settled.resultSummary ?? null,
+          });
+        } catch (err) {
+          this.respondedPlanGateRequestIds.delete(requestId);
+          escalateEarly(
+            `Failed to submit plan approval response (${err instanceof Error ? err.message : String(err)}); awaiting human review.`,
+          );
+        }
+        return true;
+      }
+
+      if (
+        settled.kind === "terminal" &&
+        settled.status === "completed" &&
+        settled.verdict === "revise"
+      ) {
+        const prevCount = this.planGateReviseCountByAgent.get(params.agent.id) ?? 0;
+        if (prevCount < PLAN_GATE_MAX_REVISES) {
+          if (typeof agentRef.respondToPermission !== "function") {
+            escalateEarly("Host respondToPermission API unavailable; awaiting human review.");
+            return true;
+          }
+          const nextCount = prevCount + 1;
+          this.planGateReviseCountByAgent.set(params.agent.id, nextCount);
+          const feedback = sanitizeSummary(settled.resultSummary) || "Please revise the plan.";
+          const denyMessage = `[Plan Gate · ${approverBot.name} · REVISE ${nextCount}/${PLAN_GATE_MAX_REVISES}] ${feedback.slice(0, 1200)}`;
+          this.markPlanGateResponded(requestId);
+          try {
+            await agentRef.respondToPermission({
+              requestId,
+              response: {
+                behavior: "deny",
+                message: denyMessage,
+              },
+            });
+            this.usageLedger?.recordAuditEvent({
+              category: "permission",
+              action: "bot.plan_gate.revise",
+              riskLevel: "medium",
+              actorSource: "system",
+              actorId: `bot:${approverBot.id}`,
+              actorName: approverBot.name,
+              targetOwnerId: actorMemberId,
+              workspaceId,
+              agentId: params.agent.id,
+              requestId,
+              isPersistent: false,
+              summary: `Approver bot '${approverBot.id}' requested plan revision (${nextCount}/${PLAN_GATE_MAX_REVISES})`,
+              detail: denyMessage,
+            });
+          } catch (err) {
+            this.respondedPlanGateRequestIds.delete(requestId);
+            escalateEarly(
+              `Failed to submit plan revision feedback (${err instanceof Error ? err.message : String(err)}); awaiting human review.`,
+            );
+          }
+          return true;
+        }
+
+        this.planGateReviseCountByAgent.delete(params.agent.id);
+        this.escalatePlanGateToHuman({
+          bot: approverBot,
+          callerAgentId: params.agent.id,
+          workspaceId,
+          actorMemberId,
+          requestId,
+          action: "bot.plan_gate.escalate",
+          reason: `Plan revision limit (${PLAN_GATE_MAX_REVISES} rounds) reached; escalated for human approval.`,
+          detail: settled.resultSummary ?? null,
+        });
+        return true;
+      }
+
+      this.planGateReviseCountByAgent.delete(params.agent.id);
+      if (settled.kind === "timeout") {
+        this.escalatePlanGateToHuman({
+          bot: approverBot,
+          callerAgentId: params.agent.id,
+          workspaceId,
+          actorMemberId,
+          requestId,
+          action: "bot.plan_gate.timeout",
+          reason: `Plan review timed out after ${Math.round(this.planGateTimeoutMs / 1000)}s; awaiting human decision.`,
+        });
+      } else {
+        let escalationReason = `Approver bot '${approverBot.id}' did not issue a clear approval; awaiting human review.`;
+        let escalationDetail: string | null = null;
+        if (settled.kind === "terminal") {
+          escalationDetail = settled.resultSummary ?? null;
+          if (settled.verdict === "escalate_to_user") {
+            escalationReason = `Approver bot '${approverBot.id}' escalated plan approval to user.`;
+          } else {
+            escalationReason = `Approver bot '${approverBot.id}' ended without APPROVE/REVISE (${settled.status}); awaiting human review.`;
+          }
+        } else if (settled.kind === "paused") {
+          escalationDetail = settled.resultSummary ?? null;
+          escalationReason = `Approver bot '${approverBot.id}' paused (${settled.status}) during plan review; awaiting human decision.`;
+        }
+        this.escalatePlanGateToHuman({
+          bot: approverBot,
+          callerAgentId: params.agent.id,
+          workspaceId,
+          actorMemberId,
+          requestId,
+          action: "bot.plan_gate.escalate",
+          reason: escalationReason,
+          detail: escalationDetail,
+        });
+      }
+      return true;
+    } finally {
+      this.activePlanGatesByRequestId.delete(requestId);
+      this.memoryStore.claimDelegationDelivery(delegationId, new Date().toISOString());
+    }
+  }
+
+  handleAgentClosedOrArchived(agentId: string, paseo?: PaseoApi | null): void {
+    this.openedSignatureByAgent.delete(agentId);
+    this.pendingReloadAgents.delete(agentId);
+    this.planGateReviseCountByAgent.delete(agentId);
+    for (const [reqId, gate] of Array.from(this.activePlanGatesByRequestId.entries())) {
+      if (gate.callerAgentId === agentId) {
+        this.handleCallerPermissionResolved(reqId);
+      }
+    }
+    for (const callerDel of this.memoryStore.listDelegationsForCaller(agentId, 50)) {
+      if (
+        callerDel.status !== "running" &&
+        callerDel.status !== "waiting_permission" &&
+        callerDel.status !== "needs_input"
+      ) {
+        continue;
+      }
+      this.cancelDelegationRecord(
+        callerDel,
+        "Caller agent closed or archived before completion.",
+        paseo,
+        true,
+      );
+    }
+    const activeByBotAgent = this.memoryStore.listActiveDelegationsByBotAgentId(agentId);
+    for (const active of activeByBotAgent) {
+      this.cancelDelegationRecord(
+        active,
+        "Delegated bot thread was closed or archived before completion.",
+        paseo,
+      );
+    }
+  }
+
+  dispose(): void {
+    for (const entry of this.syncWaiters.values()) {
+      clearTimeout(entry.timer);
+    }
+    this.syncWaiters.clear();
+    this.openedSignatureByAgent.clear();
+    this.pendingReloadAgents.clear();
+    this.activePlanGatesByRequestId.clear();
+    this.respondedPlanGateRequestIds.clear();
+    this.planGateReviseCountByAgent.clear();
+  }
+
+  async getAgentBots(
+    input: TeamCollabAgentBotsGetInput,
+    paseo: PaseoApi | null | undefined,
+  ): Promise<TeamCollabAgentBotsGetOutput> {
+    let agentSnap: {
+      workspaceId?: string | null;
+      cwd?: string | null;
+      title?: string | null;
+      metadata?: unknown;
+      labels?: Readonly<Record<string, string>> | null;
+    } | null = null;
+    if (paseo?.agents?.ref) {
+      const ref = paseo.agents.ref(input.agentId);
+      agentSnap = (await ref.refresh().catch(() => null))?.agent ?? ref.current?.() ?? null;
+    }
+
+    const effectiveOwnerId = await this.resolveCallerMemberId(
+      {
+        agentId: input.agentId,
+        workspaceId: agentSnap?.workspaceId,
+        cwd: agentSnap?.cwd,
+        title: agentSnap?.title,
+        metadata: agentSnap?.metadata,
+        labels: agentSnap?.labels,
+      },
+      paseo,
+    );
+
+    const attachedIds = parseAttachedBotIdsMetadata(agentSnap?.metadata) ?? [];
+    const attachedBots = await this.botRuntime.listSummariesForIds(
+      attachedIds,
+      effectiveOwnerId,
+      paseo,
+    );
+    const visibleIds = attachedBots.map((s) => s.bot.id);
+    const attachedBotRoles = this.resolveEffectiveRolesForIds(
+      visibleIds,
+      parseAttachedBotRolesMetadata(agentSnap?.metadata),
+    );
+    const availableRes = await this.botRuntime.listBots(effectiveOwnerId, paseo);
+    const delegations = this.memoryStore.listDelegationsForCaller(input.agentId, 20);
+
+    return {
+      hostId: this.getHostId(),
+      agentId: input.agentId,
+      attachedBotIds: visibleIds,
+      attachedBotRoles,
+      attachedBots,
+      availableBots: availableRes.bots,
+      delegations,
+      ownerClaimed: Boolean(effectiveOwnerId),
+      pendingReload: this.pendingReloadAgents.has(input.agentId),
+    };
+  }
+
+  private async findAgentBySyncNonce(
+    syncNonce: string,
+    paseo: PaseoApi | null | undefined,
+  ): Promise<{
+    id: string;
+    status?: string;
+    cwd?: string | null;
+    workspaceId?: string | null;
+    title?: string | null;
+    metadata?: unknown;
+    labels?: Readonly<Record<string, string>> | null;
+    waitingOn?: number;
+    localWaitingOn?: number;
+  } | null> {
+    if (!paseo?.agents?.list) {
+      return null;
+    }
+    let cursor: string | undefined;
+    for (let page = 0; page < 20; page += 1) {
+      const res = await paseo.agents.list(
+        cursor ? ({ page: { limit: 200, cursor } } as never) : ({ page: { limit: 200 } } as never),
+      );
+      const entries = (res as { entries?: unknown[] })?.entries ?? [];
+      for (const raw of entries) {
+        if (!raw || typeof raw !== "object") continue;
+        const unwrapped = (raw as { agent?: unknown }).agent;
+        const ag = (unwrapped && typeof unwrapped === "object" ? unwrapped : raw) as {
+          id?: unknown;
+          status?: unknown;
+          cwd?: unknown;
+          workspaceId?: unknown;
+          title?: unknown;
+          metadata?: unknown;
+          labels?: Readonly<Record<string, string>> | null;
+          waitingOn?: unknown;
+          localWaitingOn?: unknown;
+        };
+        if (typeof ag.id !== "string") continue;
+        if (parseAttachedBotsSyncNonce(ag.metadata) === syncNonce) {
+          return {
+            id: ag.id,
+            status: typeof ag.status === "string" ? ag.status : undefined,
+            cwd: typeof ag.cwd === "string" ? ag.cwd : null,
+            workspaceId: typeof ag.workspaceId === "string" ? ag.workspaceId : null,
+            title: typeof ag.title === "string" ? ag.title : null,
+            metadata: ag.metadata,
+            labels: ag.labels ?? null,
+            waitingOn: typeof ag.waitingOn === "number" ? ag.waitingOn : 0,
+            localWaitingOn: typeof ag.localWaitingOn === "number" ? ag.localWaitingOn : 0,
+          };
+        }
+      }
+      const pageInfo = (
+        res as {
+          pageInfo?: {
+            hasMore?: boolean;
+            nextCursor?: string | null;
+            hasNextPage?: boolean;
+            endCursor?: string | null;
+          };
+        }
+      )?.pageInfo;
+      const hasMore = pageInfo?.hasMore ?? pageInfo?.hasNextPage ?? false;
+      const nextCursor = pageInfo?.nextCursor ?? pageInfo?.endCursor ?? null;
+      if (!hasMore || !nextCursor || nextCursor === cursor) {
+        break;
+      }
+      cursor = nextCursor;
+    }
+    return null;
+  }
+
+  private async hasActiveBackgroundWork(
+    agentRef: unknown,
+    snap: { waitingOn?: number; localWaitingOn?: number } | null,
+  ): Promise<boolean> {
+    if (Number(snap?.waitingOn ?? 0) > 0 || Number(snap?.localWaitingOn ?? 0) > 0) {
+      return true;
+    }
+    const bgHandle = (
+      agentRef as {
+        backgroundWork?: { list?: (opts?: { timeout?: number }) => Promise<unknown[]> };
+      } | null
+    )?.backgroundWork;
+    if (typeof bgHandle?.list !== "function") {
+      return false;
+    }
+    const items = await bgHandle.list({ timeout: 1000 }).catch(() => []);
+    if (!Array.isArray(items)) {
+      return false;
+    }
+    for (const raw of items) {
+      const status =
+        raw && typeof raw === "object" ? (raw as { status?: unknown }).status : undefined;
+      if (
+        typeof status !== "string" ||
+        !TERMINAL_BACKGROUND_WORK_STATUSES.has(status.toLowerCase())
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async setAgentBots(
+    input: TeamCollabAgentBotsSetInput,
+    paseo: PaseoApi | null | undefined,
+  ): Promise<TeamCollabAgentBotsSetOutput> {
+    const requestedIds = normalizeUniqueBotIds(input.botIds);
+    let targetAgentId = input.agentId?.trim() || null;
+    let targetSnap: {
+      id: string;
+      status?: string;
+      cwd?: string | null;
+      workspaceId?: string | null;
+      title?: string | null;
+      metadata?: unknown;
+      labels?: Readonly<Record<string, string>> | null;
+      waitingOn?: number;
+      localWaitingOn?: number;
+    } | null = null;
+
+    if (targetAgentId && paseo?.agents?.ref) {
+      const ref = paseo.agents.ref(targetAgentId);
+      const fetched = ((await ref.refresh().catch(() => null))?.agent ??
+        ref.current?.() ??
+        null) as {
+        id: string;
+        status?: string;
+        cwd?: string | null;
+        workspaceId?: string | null;
+        title?: string | null;
+        metadata?: unknown;
+        labels?: Readonly<Record<string, string>> | null;
+        waitingOn?: unknown;
+        localWaitingOn?: unknown;
+      } | null;
+      if (fetched) {
+        targetSnap = {
+          id: fetched.id,
+          status: fetched.status,
+          cwd: fetched.cwd,
+          workspaceId: fetched.workspaceId,
+          title: fetched.title,
+          metadata: fetched.metadata,
+          labels: fetched.labels ?? null,
+          waitingOn: typeof fetched.waitingOn === "number" ? fetched.waitingOn : 0,
+          localWaitingOn: typeof fetched.localWaitingOn === "number" ? fetched.localWaitingOn : 0,
+        };
+      }
+    } else if (!targetAgentId && input.syncNonce) {
+      targetSnap = await this.findAgentBySyncNonce(input.syncNonce, paseo);
+      targetAgentId = targetSnap?.id ?? null;
+    }
+
+    if (!targetAgentId || !paseo?.agents?.ref) {
+      return {
+        ok: false,
+        hostId: this.getHostId(),
+        agentId: targetAgentId,
+        attachedBotIds: [],
+        attachedBotRoles: {},
+        attachedBots: [],
+        reloadStatus: "not_found",
+      };
+    }
+
+    if (isManagedBotMetadata(targetSnap?.metadata) || isManagedBotDirectory(targetSnap?.cwd)) {
+      throw new Error("Cannot attach team bots inside a managed bot session.");
+    }
+
+    const effectiveOwnerId = await this.resolveCallerMemberId(
+      {
+        agentId: targetAgentId,
+        workspaceId: targetSnap?.workspaceId,
+        cwd: targetSnap?.cwd,
+        title: targetSnap?.title,
+        metadata: targetSnap?.metadata,
+        labels: targetSnap?.labels,
+      },
+      paseo,
+    );
+    const memberTeams = this.getMemberTeams(effectiveOwnerId);
+
+    for (const botId of requestedIds) {
+      const bot = this.botStore.getBot(botId);
+      if (!bot) {
+        throw new Error(`Bot '${botId}' not found`);
+      }
+      const canView = canMemberViewBot(bot, effectiveOwnerId, memberTeams);
+      if (!canView) {
+        if (!effectiveOwnerId) {
+          throw new Error(
+            `Cannot attach restricted bot '${bot.name}' (${bot.id}) to an unclaimed workspace/agent. Claim the workspace first (e.g. /iam) or use an unrestricted team bot.`,
+          );
+        }
+        throw new Error(
+          `Permission denied: workspace/agent owner '${effectiveOwnerId}' cannot access bot '${botId}'.`,
+        );
+      }
+    }
+
+    const existingMetaRoles = parseAttachedBotRolesMetadata(targetSnap?.metadata);
+    const mergedRequestedRoles = this.resolveEffectiveRolesForIds(requestedIds, {
+      ...existingMetaRoles,
+      ...input.botRoles,
+    });
+
+    const agentRef = paseo.agents.ref(targetAgentId);
+    await agentRef.setMetadata({
+      [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: requestedIds,
+      [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]:
+        requestedIds.length > 0 ? mergedRequestedRoles : null,
+      ...(input.syncNonce ? { [TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY]: null } : {}),
+    });
+
+    const attachedBots = await this.botRuntime.listSummariesForIds(
+      requestedIds,
+      effectiveOwnerId,
+      paseo,
+    );
+    const nextAttachedIds = attachedBots.map((s) => s.bot.id);
+    const nextAttachedRoles = this.resolveEffectiveRolesForIds(
+      nextAttachedIds,
+      mergedRequestedRoles,
+    );
+
+    const openedSig = this.openedSignatureByAgent.get(targetAgentId);
+    const alreadyOpenedWithTools = openedSig !== undefined;
+    const snapIds = parseAttachedBotIdsMetadata(targetSnap?.metadata) ?? [];
+    const fallbackRoles = this.resolveEffectiveRolesForIds(snapIds, existingMetaRoles);
+    const baselineSig = openedSig ?? makeAttachedSignature(snapIds, fallbackRoles);
+    const nextSig = makeAttachedSignature(nextAttachedIds, nextAttachedRoles);
+    const changed = baselineSig !== nextSig;
+
+    const needsReload =
+      (nextAttachedIds.length > 0 && (!alreadyOpenedWithTools || changed)) ||
+      (nextAttachedIds.length === 0 && alreadyOpenedWithTools && changed);
+
+    let reloadStatus: TeamCollabAgentBotsSetOutput["reloadStatus"] = "live";
+    if (!needsReload && !input.forceReload) {
+      this.pendingReloadAgents.delete(targetAgentId);
+    } else if (targetSnap?.status === "running") {
+      this.pendingReloadAgents.add(targetAgentId);
+      reloadStatus = "deferred_until_turn_end";
+    } else if (!input.forceReload && (await this.hasActiveBackgroundWork(agentRef, targetSnap))) {
+      this.pendingReloadAgents.add(targetAgentId);
+      reloadStatus = "deferred_background_tasks";
+    } else {
+      const reload = (agentRef as { reload?: () => Promise<unknown> }).reload;
+      if (typeof reload === "function") {
+        try {
+          await reload();
+          this.pendingReloadAgents.delete(targetAgentId);
+          reloadStatus = "reloaded";
+          if (nextAttachedIds.length === 0) {
+            this.openedSignatureByAgent.delete(targetAgentId);
+          } else {
+            this.openedSignatureByAgent.set(targetAgentId, nextSig);
+          }
+        } catch {
+          this.pendingReloadAgents.add(targetAgentId);
+          reloadStatus = "deferred_until_turn_end";
+        }
+      } else {
+        this.pendingReloadAgents.add(targetAgentId);
+        reloadStatus = "deferred_until_turn_end";
+      }
+    }
+
+    return {
+      ok: true,
+      hostId: this.getHostId(),
+      agentId: targetAgentId,
+      attachedBotIds: nextAttachedIds,
+      attachedBotRoles: nextAttachedRoles,
+      attachedBots,
+      reloadStatus,
+    };
+  }
+}

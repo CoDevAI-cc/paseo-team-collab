@@ -78,6 +78,44 @@ const MAX_SETTLED_TURN_KEYS = 2_000;
 const MAX_READ_RECEIPTS = 4_000;
 const SNOOZE_DURATION_MS = 60 * 60_000;
 
+export interface WorkDigestRow {
+  timestamp: string;
+  ownerId: string;
+  ownerName: string;
+  ownerKind: string;
+  workspaceId: string | null;
+  branch: string | null;
+  agentId: string;
+  provider: string;
+  model: string | null;
+  outcome: string;
+  stopKind: string;
+  asksUser: boolean;
+  nudgeKind: string | null;
+  nudgeQuote: string | null;
+  promptPreview: string | null;
+  resultSummary: string | null;
+  changedFiles: string[];
+  prUrl: string | null;
+}
+
+function parseChangedFilesList(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed.filter((v): v is string => typeof v === "string" && v.length > 0).slice(0, 12);
+    }
+    const summary = ChangedFilesSummarySchema.safeParse(parsed);
+    if (summary.success) {
+      return summary.data.files.slice(0, 12);
+    }
+  } catch {
+    // Ignore malformed JSON
+  }
+  return [];
+}
+
 export interface RawUsageSnapshot {
   inputTokens?: number;
   cachedInputTokens?: number;
@@ -5365,6 +5403,130 @@ export class UsageLedger {
       updatedTurns,
       totalAddedCostUsd: roundUsd(appliedAddedCostUsd),
     };
+  }
+
+  getDailyBotSpendUsd(botId: string, dateStr?: string): number {
+    if (!this.db.isOpen) {
+      return 0;
+    }
+    const targetDate = dateStr ?? formatLocalDate(Date.now());
+    const row = this.stmt(
+      `SELECT COALESCE(SUM(cost_usd), 0) AS total FROM turn_events WHERE workspace_id = ? AND date = ?`,
+    ).get(`bot:${botId}`, targetDate) as { total?: number | null } | undefined;
+    return roundUsd(Number(row?.total) || 0);
+  }
+
+  queryWorkDigest(params: {
+    sinceIso: string;
+    ownerId?: string | null;
+    allowedOwnerIds?: readonly string[] | null;
+    includeBotTurns?: boolean;
+    allowedBotWorkspaceId?: string | null;
+    limit?: number;
+  }): WorkDigestRow[] {
+    if (!this.db.isOpen) {
+      return [];
+    }
+    const clauses: string[] = ["timestamp >= ?"];
+    const sqlParams: Array<string | number> = [params.sinceIso];
+
+    const uniqueAllowedOwnerIds = params.allowedOwnerIds
+      ? Array.from(
+          new Set(params.allowedOwnerIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+        )
+      : null;
+
+    if (!params.includeBotTurns || !params.allowedBotWorkspaceId) {
+      if (params.ownerId) {
+        clauses.push("owner_id = ?");
+        sqlParams.push(params.ownerId);
+      } else if (uniqueAllowedOwnerIds) {
+        if (uniqueAllowedOwnerIds.length === 0) {
+          return [];
+        }
+        clauses.push(`owner_id IN (${uniqueAllowedOwnerIds.map(() => "?").join(", ")})`);
+        sqlParams.push(...uniqueAllowedOwnerIds);
+      }
+      clauses.push("COALESCE(workspace_id, '') NOT LIKE 'bot:%'");
+      clauses.push("owner_kind != 'bot'");
+    } else if (params.ownerId) {
+      clauses.push(
+        "((owner_id = ? AND COALESCE(workspace_id, '') NOT LIKE 'bot:%') OR workspace_id = ?)",
+      );
+      sqlParams.push(params.ownerId, params.allowedBotWorkspaceId);
+    } else if (uniqueAllowedOwnerIds) {
+      if (uniqueAllowedOwnerIds.length === 0) {
+        clauses.push("workspace_id = ?");
+        sqlParams.push(params.allowedBotWorkspaceId);
+      } else {
+        clauses.push(
+          `((owner_id IN (${uniqueAllowedOwnerIds.map(() => "?").join(", ")}) AND COALESCE(workspace_id, '') NOT LIKE 'bot:%') OR workspace_id = ?)`,
+        );
+        sqlParams.push(...uniqueAllowedOwnerIds, params.allowedBotWorkspaceId);
+      }
+    } else {
+      clauses.push("(COALESCE(workspace_id, '') NOT LIKE 'bot:%' OR workspace_id = ?)");
+      sqlParams.push(params.allowedBotWorkspaceId);
+    }
+
+    const boundedLimit = Math.max(1, Math.min(100, Math.floor(params.limit ?? 40)));
+    sqlParams.push(boundedLimit);
+
+    const rows = this.db
+      .prepare(
+        `
+          SELECT
+            timestamp, owner_id, owner_name, owner_kind, workspace_id, branch,
+            agent_id, provider, model, outcome, stop_kind, asks_user,
+            nudge_kind, nudge_quote, prompt_preview, result_summary,
+            changed_files_json, pr_url
+          FROM turn_events
+          WHERE ${clauses.join(" AND ")}
+          ORDER BY timestamp DESC, id DESC
+          LIMIT ?
+        `,
+      )
+      .all(...sqlParams) as Array<{
+      timestamp: string;
+      owner_id: string;
+      owner_name: string;
+      owner_kind: string;
+      workspace_id: string | null;
+      branch: string | null;
+      agent_id: string;
+      provider: string;
+      model: string | null;
+      outcome: string;
+      stop_kind: string;
+      asks_user: number | null;
+      nudge_kind: string | null;
+      nudge_quote: string | null;
+      prompt_preview: string | null;
+      result_summary: string | null;
+      changed_files_json: string | null;
+      pr_url: string | null;
+    }>;
+
+    return rows.map((row) => ({
+      timestamp: row.timestamp,
+      ownerId: row.owner_id,
+      ownerName: row.owner_name,
+      ownerKind: row.owner_kind,
+      workspaceId: row.workspace_id,
+      branch: row.branch,
+      agentId: row.agent_id,
+      provider: row.provider,
+      model: row.model,
+      outcome: row.outcome,
+      stopKind: row.stop_kind,
+      asksUser: Boolean(row.asks_user),
+      nudgeKind: row.nudge_kind,
+      nudgeQuote: row.nudge_quote,
+      promptPreview: row.prompt_preview,
+      resultSummary: row.result_summary,
+      changedFiles: parseChangedFilesList(row.changed_files_json),
+      prUrl: row.pr_url,
+    }));
   }
 
   forgetAgent(agentId: string): void {

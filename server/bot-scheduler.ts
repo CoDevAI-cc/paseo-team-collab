@@ -1,0 +1,781 @@
+import crypto from "node:crypto";
+import path from "node:path";
+import type { PluginHookContext } from "@getpaseo/plugin/server";
+import {
+  canMemberEditBot,
+  isProjectAllowedByGuardrails,
+  isWithinQuietHours,
+  matchesSimpleCron,
+  type BotDefinition,
+  type BotEventKind,
+  type BotEventSubscription,
+  type BotGuardrailStatus,
+  type BotRuntimeSummary,
+  type BotSchedule,
+  type BotTriggerRunRecord,
+  type TeamCollabBotsTriggerRunInput,
+} from "../shared/contracts.js";
+import type { BotMemoryStore } from "./bot-memory.js";
+import type { BotNotifier } from "./bot-notifier.js";
+import type { BotRuntime } from "./bot-runtime.js";
+import type { BotStore } from "./bot-store.js";
+import type { UsageLedger } from "./usage-ledger.js";
+
+type PaseoApi = PluginHookContext["paseo"];
+
+export interface BotPluginEventInput {
+  kind: BotEventKind;
+  hostId: string;
+  projectKey?: string | null;
+  projectName?: string | null;
+  workspaceId?: string | null;
+  workspaceName?: string | null;
+  workspaceDir?: string | null;
+  agentId?: string | null;
+  memberId?: string | null;
+  summary: string;
+  isBotOrigin?: boolean;
+  originBotId?: string | null;
+}
+
+const MAX_BUFFERED_EVENTS = 50;
+const BUFFERED_EVENT_TTL_MS = 5 * 60_000;
+
+export interface BotSchedulerOptions {
+  botStore: BotStore;
+  memoryStore: BotMemoryStore;
+  botRuntime: BotRuntime;
+  usageLedger?: UsageLedger;
+  botNotifier?: BotNotifier;
+  getHostId: () => string;
+  onTick?: (paseo: PaseoApi | null, nowMs: number) => void | Promise<void>;
+}
+
+function makeRunId(): string {
+  return `run_${crypto.randomBytes(6).toString("hex")}`;
+}
+
+function formatLocalDate(nowMs: number): string {
+  const d = new Date(nowMs);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function formatMinuteKey(nowMs: number): string {
+  const d = new Date(nowMs);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  const hour = String(d.getHours()).padStart(2, "0");
+  const min = String(d.getMinutes()).padStart(2, "0");
+  return `${year}-${month}-${day}T${hour}:${min}`;
+}
+
+function collectEventProjectCandidates(
+  event: BotPluginEventInput,
+): Array<string | null | undefined> {
+  const dir = typeof event.workspaceDir === "string" ? event.workspaceDir.trim() : "";
+  const dirBase = dir ? path.basename(dir) : null;
+  return [
+    event.projectKey,
+    event.projectName,
+    event.workspaceId,
+    event.workspaceName,
+    event.workspaceDir,
+    dirBase,
+  ];
+}
+
+function interpolateEventTemplate(template: string, event: BotPluginEventInput): string {
+  return template
+    .replaceAll("{workspace}", event.workspaceName || event.workspaceId || "-")
+    .replaceAll("{agent}", event.agentId || "-")
+    .replaceAll("{member}", event.memberId || "-")
+    .replaceAll("{summary}", event.summary || "-")
+    .replaceAll("{project}", event.projectName || event.projectKey || "-");
+}
+
+function matchesProjectFilter(filterText: string | undefined, event: BotPluginEventInput): boolean {
+  const cleaned = filterText?.trim().toLowerCase();
+  if (!cleaned) {
+    return true;
+  }
+  const candidates = collectEventProjectCandidates(event)
+    .map((v) => (typeof v === "string" ? v.trim().toLowerCase() : ""))
+    .filter((v) => v.length > 0);
+  if (candidates.length === 0) {
+    return false;
+  }
+  return candidates.some((cand) => cand === cleaned || cand.includes(cleaned));
+}
+
+export class BotScheduler {
+  private readonly botStore: BotStore;
+  private readonly memoryStore: BotMemoryStore;
+  private readonly botRuntime: BotRuntime;
+  private readonly usageLedger?: UsageLedger;
+  private readonly botNotifier?: BotNotifier;
+  private readonly getHostId: () => string;
+  private readonly onTick?: (paseo: PaseoApi | null, nowMs: number) => void | Promise<void>;
+
+  private readonly lastCronMinuteByTrigger = new Map<string, string>();
+  private readonly inFlightTriggerKeys = new Set<string>();
+  private readonly bufferedEvents: Array<{ event: BotPluginEventInput; enqueuedAtMs: number }> = [];
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private disposed = false;
+
+  constructor(options: BotSchedulerOptions) {
+    this.botStore = options.botStore;
+    this.memoryStore = options.memoryStore;
+    this.botRuntime = options.botRuntime;
+    this.usageLedger = options.usageLedger;
+    this.botNotifier = options.botNotifier;
+    this.getHostId = options.getHostId;
+    this.onTick = options.onTick;
+  }
+
+  getGuardrailStatus(bot: BotDefinition, nowMs: number = Date.now()): BotGuardrailStatus {
+    const dailySpentUsd = this.usageLedger
+      ? this.usageLedger.getDailyBotSpendUsd(bot.id, formatLocalDate(nowMs))
+      : 0;
+    const oneHourAgoIso = new Date(nowMs - 3_600_000).toISOString();
+    const autoRunsLastHour = this.memoryStore.countAutoRunsSince(bot.id, oneHourAgoIso);
+
+    let pauseReason: string | null = null;
+    if (bot.guardrails.pausedByGuardrail) {
+      if (bot.guardrails.dailyBudgetUsd > 0 && dailySpentUsd >= bot.guardrails.dailyBudgetUsd) {
+        pauseReason = `Daily budget exceeded ($${dailySpentUsd.toFixed(2)} >= $${bot.guardrails.dailyBudgetUsd.toFixed(2)})`;
+      } else if (autoRunsLastHour >= bot.guardrails.maxAutoRunsPerHour) {
+        pauseReason = `Hourly auto-run limit reached (${autoRunsLastHour}/${bot.guardrails.maxAutoRunsPerHour})`;
+      } else {
+        pauseReason = "Paused by guardrail circuit breaker";
+      }
+    }
+
+    return {
+      dailySpentUsd,
+      dailyBudgetUsd: bot.guardrails.dailyBudgetUsd,
+      autoRunsLastHour,
+      maxAutoRunsPerHour: bot.guardrails.maxAutoRunsPerHour,
+      pausedByGuardrail: bot.guardrails.pausedByGuardrail,
+      pauseReason,
+    };
+  }
+
+  private pauseBotByGuardrail(bot: BotDefinition, reason: string, nowIso: string): BotDefinition {
+    const updated: BotDefinition = {
+      ...bot,
+      guardrails: {
+        ...bot.guardrails,
+        pausedByGuardrail: true,
+      },
+      updatedAt: nowIso,
+    };
+    this.botStore.upsertBot(updated);
+
+    try {
+      this.usageLedger?.recordAuditEvent({
+        timestamp: nowIso,
+        category: "budget_alert",
+        action: "budget.limit_100",
+        riskLevel: "high",
+        actorSource: "system",
+        actorId: `bot:${bot.id}`,
+        actorName: bot.name,
+        targetOwnerId: bot.ownerMemberId,
+        workspaceId: `bot:${bot.id}`,
+        summary: `Bot '${bot.id}' paused by guardrail: ${reason}`,
+      });
+    } catch {
+      // Ignore audit persistence failure
+    }
+
+    void this.botNotifier
+      ?.sendInAppNotification({
+        hostId: this.getHostId(),
+        botId: bot.id,
+        botName: bot.name,
+        title: "Guardrail Circuit Breaker Triggered",
+        body: reason,
+        severity: "urgent",
+        targetMemberIds: [bot.ownerMemberId],
+      })
+      .catch(() => {});
+
+    return updated;
+  }
+
+  async evaluatePostTurnBudget(botId: string, nowMs: number = Date.now()): Promise<boolean> {
+    if (this.disposed) return false;
+    const bot = this.botStore.getBot(botId);
+    if (!bot || bot.guardrails.pausedByGuardrail || bot.guardrails.dailyBudgetUsd <= 0) {
+      return false;
+    }
+    const spent = this.usageLedger
+      ? this.usageLedger.getDailyBotSpendUsd(bot.id, formatLocalDate(nowMs))
+      : 0;
+    if (spent < bot.guardrails.dailyBudgetUsd) {
+      return false;
+    }
+
+    const nowIso = new Date(nowMs).toISOString();
+    const reason = `Daily budget exceeded ($${spent.toFixed(2)} >= $${bot.guardrails.dailyBudgetUsd.toFixed(2)})`;
+    this.pauseBotByGuardrail(bot, reason, nowIso);
+    this.memoryStore.recordTriggerRun({
+      runId: makeRunId(),
+      botId: bot.id,
+      source: "event",
+      triggerId: "guardrail:budget",
+      status: "blocked_budget",
+      summary: reason,
+      createdAt: nowIso,
+    });
+    return true;
+  }
+
+  checkAutoRunGuardrailsForSource(
+    bot: BotDefinition,
+    source: "schedule" | "event",
+    triggerId: string,
+    nowMs: number = Date.now(),
+  ): BotTriggerRunRecord | null {
+    return this.checkAutoRunGuardrails(bot, source, triggerId, nowMs);
+  }
+
+  getBufferedEventCount(): number {
+    return this.bufferedEvents.length;
+  }
+
+  private pruneExpiredBufferedEvents(nowMs: number): void {
+    if (this.bufferedEvents.length === 0) return;
+    let expiredCount = 0;
+    let firstExpiredWorkspaceId: string | null = null;
+    const kept: Array<{ event: BotPluginEventInput; enqueuedAtMs: number }> = [];
+    for (const item of this.bufferedEvents) {
+      if (nowMs - item.enqueuedAtMs > BUFFERED_EVENT_TTL_MS) {
+        expiredCount += 1;
+        if (!firstExpiredWorkspaceId && item.event.workspaceId) {
+          firstExpiredWorkspaceId = item.event.workspaceId;
+        }
+      } else {
+        kept.push(item);
+      }
+    }
+    if (expiredCount > 0) {
+      this.bufferedEvents.splice(0, this.bufferedEvents.length, ...kept);
+      try {
+        this.usageLedger?.recordAuditEvent({
+          category: "policy_guard",
+          action: "bot.event_buffer.expired",
+          riskLevel: "info",
+          actorSource: "system",
+          workspaceId: firstExpiredWorkspaceId,
+          summary: `Dropped ${expiredCount} expired cold-start bot event(s) older than ${Math.round(BUFFERED_EVENT_TTL_MS / 1000)}s`,
+        });
+      } catch {
+        // Ignore audit persistence failure
+      }
+    }
+  }
+
+  async flushBufferedEvents(
+    paseo: PaseoApi | null,
+    nowMs: number = Date.now(),
+  ): Promise<BotTriggerRunRecord[]> {
+    if (this.disposed || !paseo || this.bufferedEvents.length === 0) {
+      return [];
+    }
+    this.pruneExpiredBufferedEvents(nowMs);
+    if (this.bufferedEvents.length === 0) {
+      return [];
+    }
+    const pending = this.bufferedEvents.splice(0, this.bufferedEvents.length);
+    const flushedRuns: BotTriggerRunRecord[] = [];
+    for (const item of pending) {
+      const runs = await this.handlePluginEvent(item.event, paseo, nowMs);
+      flushedRuns.push(...runs);
+    }
+    return flushedRuns;
+  }
+
+  private checkAutoRunGuardrails(
+    bot: BotDefinition,
+    source: "schedule" | "event",
+    triggerId: string,
+    nowMs: number,
+  ): BotTriggerRunRecord | null {
+    const nowIso = new Date(nowMs).toISOString();
+    if (bot.guardrails.pausedByGuardrail) {
+      const rec: BotTriggerRunRecord = {
+        runId: makeRunId(),
+        botId: bot.id,
+        source,
+        triggerId,
+        status: "blocked_paused",
+        summary: "Bot auto-runs are paused by guardrail",
+        createdAt: nowIso,
+      };
+      this.memoryStore.recordTriggerRun(rec);
+      return rec;
+    }
+
+    const status = this.getGuardrailStatus(bot, nowMs);
+    if (status.dailyBudgetUsd > 0 && status.dailySpentUsd >= status.dailyBudgetUsd) {
+      const reason = `Daily budget exceeded ($${status.dailySpentUsd.toFixed(2)} >= $${status.dailyBudgetUsd.toFixed(2)})`;
+      this.pauseBotByGuardrail(bot, reason, nowIso);
+      const rec: BotTriggerRunRecord = {
+        runId: makeRunId(),
+        botId: bot.id,
+        source,
+        triggerId,
+        status: "blocked_budget",
+        summary: reason,
+        createdAt: nowIso,
+      };
+      this.memoryStore.recordTriggerRun(rec);
+      return rec;
+    }
+
+    if (status.autoRunsLastHour >= status.maxAutoRunsPerHour) {
+      const reason = `Hourly auto-run limit reached (${status.autoRunsLastHour}/${status.maxAutoRunsPerHour})`;
+      this.pauseBotByGuardrail(bot, reason, nowIso);
+      const rec: BotTriggerRunRecord = {
+        runId: makeRunId(),
+        botId: bot.id,
+        source,
+        triggerId,
+        status: "blocked_rate_limit",
+        summary: reason,
+        createdAt: nowIso,
+      };
+      this.memoryStore.recordTriggerRun(rec);
+      return rec;
+    }
+
+    return null;
+  }
+
+  private isScheduleDue(botId: string, schedule: BotSchedule, nowMs: number): boolean {
+    if (!schedule.enabled) return false;
+    const nowDate = new Date(nowMs);
+    if (schedule.kind === "cron") {
+      const expr = schedule.cronExpr?.trim() ?? "";
+      if (!expr || !matchesSimpleCron(expr, nowDate)) {
+        return false;
+      }
+      const key = `${botId}:${schedule.id}`;
+      const minuteKey = formatMinuteKey(nowMs);
+      if (this.lastCronMinuteByTrigger.get(key) === minuteKey) {
+        return false;
+      }
+      const lastIso = this.memoryStore.getLastTriggerRunAt(botId, schedule.id);
+      if (lastIso) {
+        const lastMs = Date.parse(lastIso);
+        if (Number.isFinite(lastMs) && formatMinuteKey(lastMs) === minuteKey) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    const lastIso = this.memoryStore.getLastTriggerRunAt(botId, schedule.id);
+    if (!lastIso) {
+      return true;
+    }
+    const lastMs = Date.parse(lastIso);
+    if (!Number.isFinite(lastMs)) {
+      return true;
+    }
+    return nowMs - lastMs >= schedule.intervalMinutes * 60_000;
+  }
+
+  async tick(paseo: PaseoApi | null, nowMs: number = Date.now()): Promise<BotTriggerRunRecord[]> {
+    if (this.disposed || !paseo) return [];
+    try {
+      await this.onTick?.(paseo, nowMs);
+    } catch {
+      // Ignore optional onTick callback errors
+    }
+    const results: BotTriggerRunRecord[] = [...(await this.flushBufferedEvents(paseo, nowMs))];
+    const bots = this.botStore.listBots();
+    const nowDate = new Date(nowMs);
+    const nowIso = nowDate.toISOString();
+    const minuteKey = formatMinuteKey(nowMs);
+
+    for (const bot of bots) {
+      for (const schedule of bot.schedules) {
+        if (!this.isScheduleDue(bot.id, schedule, nowMs)) {
+          continue;
+        }
+        const lockKey = `${bot.id}:${schedule.id}`;
+        if (this.inFlightTriggerKeys.has(lockKey)) {
+          continue;
+        }
+
+        if (schedule.kind === "cron") {
+          this.lastCronMinuteByTrigger.set(lockKey, minuteKey);
+        }
+
+        if (isWithinQuietHours(nowDate, schedule.quietHoursStart, schedule.quietHoursEnd)) {
+          const skipped: BotTriggerRunRecord = {
+            runId: makeRunId(),
+            botId: bot.id,
+            source: "schedule",
+            triggerId: schedule.id,
+            status: "skipped_quiet_hours",
+            summary: `Skipped '${schedule.name}' during quiet hours`,
+            createdAt: nowIso,
+          };
+          this.memoryStore.recordTriggerRun(skipped);
+          results.push(skipped);
+          continue;
+        }
+
+        const currentBot = this.botStore.getBot(bot.id) ?? bot;
+        const blocked = this.checkAutoRunGuardrails(currentBot, "schedule", schedule.id, nowMs);
+        if (blocked) {
+          results.push(blocked);
+          continue;
+        }
+
+        this.inFlightTriggerKeys.add(lockKey);
+        try {
+          const messageText = `[Scheduled: ${schedule.name}] ${schedule.prompt}`;
+          await this.botRuntime.sendAutomatedMessage(bot.id, messageText, paseo, { schedule });
+          const rec: BotTriggerRunRecord = {
+            runId: makeRunId(),
+            botId: bot.id,
+            source: "schedule",
+            triggerId: schedule.id,
+            status: "queued",
+            summary: `Queued scheduled run '${schedule.name}'`,
+            createdAt: nowIso,
+          };
+          this.memoryStore.recordTriggerRun(rec);
+          results.push(rec);
+        } catch (err) {
+          const rec: BotTriggerRunRecord = {
+            runId: makeRunId(),
+            botId: bot.id,
+            source: "schedule",
+            triggerId: schedule.id,
+            status: "failed",
+            summary: err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240),
+            createdAt: nowIso,
+          };
+          this.memoryStore.recordTriggerRun(rec);
+          results.push(rec);
+        } finally {
+          this.inFlightTriggerKeys.delete(lockKey);
+        }
+      }
+    }
+
+    return results;
+  }
+
+  private matchesEventSubscription(
+    bot: BotDefinition,
+    sub: BotEventSubscription,
+    event: BotPluginEventInput,
+  ): boolean {
+    if (!sub.enabled || sub.eventKind !== event.kind) {
+      return false;
+    }
+    if (
+      bot.guardrails.allowedProjectKeys.length > 0 &&
+      !isProjectAllowedByGuardrails(bot.guardrails, collectEventProjectCandidates(event))
+    ) {
+      return false;
+    }
+    return matchesProjectFilter(sub.projectFilter, event);
+  }
+
+  async handlePluginEvent(
+    event: BotPluginEventInput,
+    paseo: PaseoApi | null,
+    nowMs: number = Date.now(),
+  ): Promise<BotTriggerRunRecord[]> {
+    if (this.disposed || event.isBotOrigin) {
+      return [];
+    }
+
+    if (!paseo) {
+      this.pruneExpiredBufferedEvents(nowMs);
+      if (this.bufferedEvents.length >= MAX_BUFFERED_EVENTS) {
+        const dropped = this.bufferedEvents.shift();
+        try {
+          this.usageLedger?.recordAuditEvent({
+            category: "policy_guard",
+            action: "bot.event_buffer.overflow",
+            riskLevel: "medium",
+            actorSource: "system",
+            workspaceId: dropped?.event.workspaceId ?? null,
+            summary: `Cold-start bot event buffer overflow (${MAX_BUFFERED_EVENTS}); dropped oldest event '${dropped?.event.kind ?? "unknown"}'`,
+          });
+        } catch {
+          // Ignore audit persistence failure
+        }
+      }
+      this.bufferedEvents.push({ event, enqueuedAtMs: nowMs });
+      return [];
+    }
+
+    const results: BotTriggerRunRecord[] = [];
+    const nowIso = new Date(nowMs).toISOString();
+    const bots = this.botStore.listBots();
+
+    for (const bot of bots) {
+      if (event.originBotId && event.originBotId === bot.id) {
+        continue;
+      }
+      for (const sub of bot.eventSubscriptions) {
+        if (!this.matchesEventSubscription(bot, sub, event)) {
+          continue;
+        }
+        const lockKey = `${bot.id}:${sub.id}`;
+        if (this.inFlightTriggerKeys.has(lockKey)) {
+          continue;
+        }
+
+        const cooldownSec = bot.guardrails.eventCooldownSec;
+        if (cooldownSec > 0) {
+          const lastIso = this.memoryStore.getLastTriggerRunAt(bot.id, sub.id);
+          if (lastIso) {
+            const lastMs = Date.parse(lastIso);
+            if (Number.isFinite(lastMs) && nowMs - lastMs < cooldownSec * 1000) {
+              const skipped: BotTriggerRunRecord = {
+                runId: makeRunId(),
+                botId: bot.id,
+                source: "event",
+                triggerId: sub.id,
+                status: "skipped_cooldown",
+                summary: `Skipped ${event.kind} due to ${cooldownSec}s cooldown`,
+                createdAt: nowIso,
+              };
+              this.memoryStore.recordTriggerRun(skipped);
+              results.push(skipped);
+              continue;
+            }
+          }
+        }
+
+        const blocked = this.checkAutoRunGuardrails(
+          this.botStore.getBot(bot.id) ?? bot,
+          "event",
+          sub.id,
+          nowMs,
+        );
+        if (blocked) {
+          results.push(blocked);
+          continue;
+        }
+
+        this.inFlightTriggerKeys.add(lockKey);
+        try {
+          const rendered = interpolateEventTemplate(sub.promptTemplate, event);
+          const messageText = `[Event: ${event.kind}] ${rendered}`;
+          await this.botRuntime.sendAutomatedMessage(bot.id, messageText, paseo);
+          const rec: BotTriggerRunRecord = {
+            runId: makeRunId(),
+            botId: bot.id,
+            source: "event",
+            triggerId: sub.id,
+            status: "queued",
+            summary: `Queued on ${event.kind}: ${event.summary}`.slice(0, 240),
+            createdAt: nowIso,
+          };
+          this.memoryStore.recordTriggerRun(rec);
+          results.push(rec);
+        } catch (err) {
+          const rec: BotTriggerRunRecord = {
+            runId: makeRunId(),
+            botId: bot.id,
+            source: "event",
+            triggerId: sub.id,
+            status: "failed",
+            summary: err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240),
+            createdAt: nowIso,
+          };
+          this.memoryStore.recordTriggerRun(rec);
+          results.push(rec);
+        } finally {
+          this.inFlightTriggerKeys.delete(lockKey);
+        }
+      }
+    }
+
+    return results;
+  }
+
+  async triggerManualRun(
+    input: TeamCollabBotsTriggerRunInput,
+    paseo: PaseoApi | null,
+    nowMs: number = Date.now(),
+  ): Promise<{ ok: boolean; run: BotTriggerRunRecord }> {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    if (!canMemberEditBot(bot, input.actorMemberId)) {
+      throw new Error(`Permission denied: member cannot trigger run on bot '${bot.id}'`);
+    }
+
+    const schedule = input.scheduleId
+      ? (bot.schedules.find((s) => s.id === input.scheduleId) ?? null)
+      : null;
+    const rawPrompt = input.prompt?.trim() || schedule?.prompt?.trim() || "";
+    if (!rawPrompt) {
+      throw new Error("A non-empty prompt or valid scheduleId is required");
+    }
+
+    const triggerId = schedule ? schedule.id : "manual";
+    const nowIso = new Date(nowMs).toISOString();
+    const guardrail = this.getGuardrailStatus(bot, nowMs);
+
+    if (guardrail.pausedByGuardrail) {
+      const rec: BotTriggerRunRecord = {
+        runId: makeRunId(),
+        botId: bot.id,
+        source: "manual",
+        triggerId,
+        status: "blocked_paused",
+        summary: guardrail.pauseReason ?? "Paused by guardrail",
+        createdAt: nowIso,
+      };
+      this.memoryStore.recordTriggerRun(rec);
+      return { ok: false, run: rec };
+    }
+
+    if (guardrail.dailyBudgetUsd > 0 && guardrail.dailySpentUsd >= guardrail.dailyBudgetUsd) {
+      const reason = `Daily budget exceeded ($${guardrail.dailySpentUsd.toFixed(2)} >= $${guardrail.dailyBudgetUsd.toFixed(2)})`;
+      this.pauseBotByGuardrail(bot, reason, nowIso);
+      const rec: BotTriggerRunRecord = {
+        runId: makeRunId(),
+        botId: bot.id,
+        source: "manual",
+        triggerId,
+        status: "blocked_budget",
+        summary: reason,
+        createdAt: nowIso,
+      };
+      this.memoryStore.recordTriggerRun(rec);
+      return { ok: false, run: rec };
+    }
+
+    const formatted = schedule
+      ? `[Scheduled: ${schedule.name}] ${rawPrompt}`
+      : `[Manual Run] ${rawPrompt}`;
+    let targetThreadId: string | undefined;
+    if (schedule && (schedule.threadMode ?? "dedicated") === "dedicated") {
+      try {
+        const dedicatedThread = await this.botRuntime.ensureDedicatedScheduleThread(
+          bot,
+          schedule,
+          paseo,
+        );
+        targetThreadId = dedicatedThread.threadId;
+      } catch {
+        // Fall back to active primary thread if dedicated creation fails
+      }
+    }
+    await this.botRuntime.sendMessage(
+      {
+        botId: bot.id,
+        ...(targetThreadId ? { threadId: targetThreadId } : {}),
+        actorMemberId: input.actorMemberId,
+        text: formatted,
+      },
+      paseo,
+    );
+
+    const rec: BotTriggerRunRecord = {
+      runId: makeRunId(),
+      botId: bot.id,
+      source: "manual",
+      triggerId,
+      status: "queued",
+      summary: schedule
+        ? `Manually ran schedule '${schedule.name}'`
+        : `Manually ran prompt (${rawPrompt.slice(0, 80)})`,
+      createdAt: nowIso,
+    };
+    this.memoryStore.recordTriggerRun(rec);
+    return { ok: true, run: rec };
+  }
+
+  async resetGuardrailPause(
+    botId: string,
+    actorMemberId: string,
+    paseo: PaseoApi | null,
+  ): Promise<{ ok: boolean; summary: BotRuntimeSummary; guardrailStatus: BotGuardrailStatus }> {
+    const existing = this.botStore.getBot(botId);
+    if (!existing) {
+      throw new Error(`Bot '${botId}' not found`);
+    }
+    if (!canMemberEditBot(existing, actorMemberId)) {
+      throw new Error(`Permission denied: member cannot reset guardrails on bot '${botId}'`);
+    }
+
+    const nowIso = new Date().toISOString();
+    const updated: BotDefinition = {
+      ...existing,
+      guardrails: {
+        ...existing.guardrails,
+        pausedByGuardrail: false,
+      },
+      updatedAt: nowIso,
+    };
+    this.botStore.upsertBot(updated);
+
+    try {
+      this.usageLedger?.recordAuditEvent({
+        timestamp: nowIso,
+        category: "policy_change",
+        action: "bot.guardrail_reset",
+        riskLevel: "medium",
+        actorSource: "plugin_rpc",
+        actorId: actorMemberId,
+        workspaceId: `bot:${updated.id}`,
+        summary: `Member @${actorMemberId} resumed bot '${updated.id}' after guardrail pause`,
+      });
+    } catch {
+      // Ignore audit persistence failure
+    }
+
+    const botRes = await this.botRuntime.getBot(updated.id, actorMemberId, paseo);
+    if (!botRes.summary) {
+      throw new Error(`Failed to reload bot '${updated.id}' after guardrail reset`);
+    }
+    return {
+      ok: true,
+      summary: botRes.summary,
+      guardrailStatus: this.getGuardrailStatus(updated),
+    };
+  }
+
+  start(getPaseo: () => PaseoApi | null, intervalMs = 60_000): void {
+    if (this.disposed || this.timer) {
+      return;
+    }
+    this.timer = setInterval(() => {
+      void this.tick(getPaseo()).catch((err) => {
+        console.warn("[TeamCollab] BotScheduler tick failed:", err);
+      });
+    }, intervalMs);
+    this.timer.unref?.();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    this.lastCronMinuteByTrigger.clear();
+    this.inFlightTriggerKeys.clear();
+    this.bufferedEvents.length = 0;
+  }
+}

@@ -4,6 +4,8 @@ import type { PluginHandlerContext, PluginNotifications } from "@getpaseo/plugin
 import {
   TEAM_COLLAB_MIGRATED_TO_META_KEY,
   formatTeamWorkspaceLabel,
+  isInternalBotAgentRecord,
+  isInternalBotWorkspaceRecord,
   isInternalNamingAgent,
   normalizeTeamSlug,
   parseWorkspaceLineageId,
@@ -122,6 +124,13 @@ export interface TriageMonitorOptions {
     hostId?: string | null;
     hostLabel?: string | null;
     workspaceMetadata?: unknown;
+    originBotId?: string | null;
+  }) => void;
+  onBudgetAlert?: (info: {
+    scopeKind: "member" | "workspace";
+    scopeId: string;
+    spentUsd: number;
+    limitUsd: number;
   }) => void;
 }
 
@@ -213,6 +222,7 @@ export class TriageMonitor {
   private readonly idleHibernateMs: number;
   private readonly onLiveIssueDetected?: TriageMonitorOptions["onLiveIssueDetected"];
   private readonly onHandoffNotified?: TriageMonitorOptions["onHandoffNotified"];
+  private readonly onBudgetAlert?: TriageMonitorOptions["onBudgetAlert"];
 
   private readonly liveAgentIds = new Set<string>();
   private readonly permissionDenyInterruptAt = new Map<string, number>();
@@ -248,6 +258,7 @@ export class TriageMonitor {
     this.idleHibernateMs = options.idleHibernateMs ?? DEFAULT_IDLE_HIBERNATE_MS;
     this.onLiveIssueDetected = options.onLiveIssueDetected;
     this.onHandoffNotified = options.onHandoffNotified;
+    this.onBudgetAlert = options.onBudgetAlert;
   }
 
   getRevision(): string {
@@ -355,7 +366,7 @@ export class TriageMonitor {
       } | null;
       for (const ws of result?.entries ?? []) {
         if (!ws || typeof ws.id !== "string" || seenIds.has(ws.id)) continue;
-        if (ws.archivingAt || ws.background) continue;
+        if (ws.archivingAt || isInternalBotWorkspaceRecord(ws)) continue;
         seenIds.add(ws.id);
         merged.push(ws);
       }
@@ -387,7 +398,8 @@ export class TriageMonitor {
       const agent =
         "agent" in rawEntry && rawEntry.agent ? rawEntry.agent : (rawEntry as RawAgentRecord);
       if (!agent || typeof agent.id !== "string") continue;
-      if (agent.archivedAt || agent.background || isInternalNamingAgent(agent)) continue;
+      if (agent.archivedAt || isInternalBotAgentRecord(agent) || isInternalNamingAgent(agent))
+        continue;
       agents.push(agent);
     }
     return agents;
@@ -660,15 +672,23 @@ export class TriageMonitor {
           limitUsd: workspaceLimit,
           triggeredAt: nowIso,
         });
-        if (claimed && this.notifications?.send) {
-          void this.notifications
-            .send({
-              title: "工作区日预算超限",
-              body: `工作区今日累计费用 $${wsSpent.toFixed(2)} 已超过日预算上限 $${workspaceLimit.toFixed(2)}。`,
-              key: `team-collab:budget:workspace:${params.workspaceId}:${spend.date}:limit_100`,
-              open: { type: "workspace", workspaceId: params.workspaceId },
-            })
-            .catch(() => {});
+        if (claimed) {
+          this.onBudgetAlert?.({
+            scopeKind: "workspace",
+            scopeId: params.workspaceId,
+            spentUsd: wsSpent,
+            limitUsd: workspaceLimit,
+          });
+          if (this.notifications?.send) {
+            void this.notifications
+              .send({
+                title: "工作区日预算超限",
+                body: `工作区今日累计费用 $${wsSpent.toFixed(2)} 已超过日预算上限 $${workspaceLimit.toFixed(2)}。`,
+                key: `team-collab:budget:workspace:${params.workspaceId}:${spend.date}:limit_100`,
+                open: { type: "workspace", workspaceId: params.workspaceId },
+              })
+              .catch(() => {});
+          }
         }
       }
     }
@@ -686,20 +706,28 @@ export class TriageMonitor {
           limitUsd: memberLimit,
           triggeredAt: nowIso,
         });
-        if (claimed && this.notifications?.send) {
-          const displayName = params.ownerName?.trim() || `@${params.ownerId}`;
-          void this.notifications
-            .send({
-              title: "成员日预算超限",
-              body: `${displayName} 今日累计费用 $${memberSpent.toFixed(2)} 已超过日预算上限 $${memberLimit.toFixed(2)}。`,
-              key: `team-collab:budget:member:${params.ownerId}:${spend.date}:limit_100`,
-              open: {
-                type: "screen",
-                screenId: "team-usage",
-                params: { memberId: params.ownerId, tab: "ledger" },
-              },
-            })
-            .catch(() => {});
+        if (claimed) {
+          this.onBudgetAlert?.({
+            scopeKind: "member",
+            scopeId: params.ownerId,
+            spentUsd: memberSpent,
+            limitUsd: memberLimit,
+          });
+          if (this.notifications?.send) {
+            const displayName = params.ownerName?.trim() || `@${params.ownerId}`;
+            void this.notifications
+              .send({
+                title: "成员日预算超限",
+                body: `${displayName} 今日累计费用 $${memberSpent.toFixed(2)} 已超过日预算上限 $${memberLimit.toFixed(2)}。`,
+                key: `team-collab:budget:member:${params.ownerId}:${spend.date}:limit_100`,
+                open: {
+                  type: "screen",
+                  screenId: "team-usage",
+                  params: { memberId: params.ownerId, tab: "ledger" },
+                },
+              })
+              .catch(() => {});
+          }
         }
       }
     }
@@ -713,6 +741,7 @@ export class TriageMonitor {
     hostId?: string | null;
     hostLabel?: string | null;
     workspaceMetadata?: unknown;
+    originBotId?: string | null;
   }): void {
     const {
       workspaceId,
@@ -722,6 +751,7 @@ export class TriageMonitor {
       hostId,
       hostLabel,
       workspaceMetadata,
+      originBotId,
     } = params;
     if (event.actionKind !== "handoff" && event.actionKind !== "return_changes") {
       return;
@@ -747,6 +777,7 @@ export class TriageMonitor {
         hostId,
         hostLabel,
         workspaceMetadata,
+        originBotId,
       });
     } catch {
       // Ignore sound/callback errors during handoff notification
