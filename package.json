@@ -1,6 +1,6 @@
 {
   "name": "@paseo-plugin/team-collab",
-  "version": "0.6.3",
+  "version": "0.7.0",
   "private": true,
   "description": "Team Collab & Bots for Paseo: autonomous Team Bots with multi-bot delegation and 5-Tab Workbench, plus Git worktree identity isolation, team handoff boards, and federated usage ledger",
   "keywords": [
