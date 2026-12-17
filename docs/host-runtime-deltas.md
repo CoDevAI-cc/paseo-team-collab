@@ -12,3 +12,19 @@
    - Unknown Lucide names silently render nothing in native Paseo UI hosts. Reuse icon names already verified in `client/` (e.g. `Plus`, `SlidersHorizontal`, `RefreshCw`, `Settings`, `Pencil`, `Archive`, `ShieldAlert`, `Cpu`).
 4. **`defineTranslations` Locale Matching (iOS `zh-Hans-CN`)**
    - `defineTranslations` enforces `Intl.getCanonicalLocales(locale)[0] === locale` and passes exact resource keys to `i18next`. Simplified Chinese clients on iOS report `zh-Hans-CN`; register `"zh"`, `"zh-CN"`, `"zh-Hans"`, and `"zh-Hans-CN"` in `client/messages.ts`.
+5. **`providers.snapshot()` Wire `compactSnapshot` & Unbounded `refresh()` / `waitForReady()`**
+   - Paseo UI clients connect with `providerSnapshots: "wire"`, so `providers.snapshot()` returns `{ entries: [], compactSnapshot: { entries, thinkingSets } }`, and `providers.refresh()` defaults to a 120s wire timeout while `waitForReady()` awaits `observation.ready` before starting its timer.
+   - Always read/refresh providers via `readProviderCatalogFromApi` and `extractProviderSnapshotEntries` in `shared/bot-model-picker.ts` (enforced by `tests/paseo-runtime-invariants.test.ts`), never accessing raw `snap?.entries` or calling `providers.refresh()` directly.
+6. **`WorkspaceSnapshot.projectDisplayName` vs `projectName`**
+   - Live Paseo `WorkspaceSnapshot` objects carry `projectDisplayName` rather than `projectName`; project allowlists and filters must check `projectDisplayName`, `projectName`, `projectId`, `workspaceDirectory`, and basename.
+
+## Confirmed Host Boundaries (Not Available to Plugins)
+
+Verified missing host APIs — do not design around these without first extending `@getpaseo/plugin`:
+
+1. **`PluginComposer` has no `@mention` / caret / prompt subscription API**
+   - `PluginComposer` exposes only `insertText`, `setPrompt`, `focus`, and `metadata`. There is no caret position reader, no `onPromptChange` event listener, and no native mention completion provider. `@Bot` discovery relies on composer/panel attach controls and explicit `attach_required` tool responses (`server/bot-delegation.ts`).
+2. **No plugin-accessible host `naming-manager` SDK**
+   - `@getpaseo/plugin` does not expose Paseo's internal workspace/agent LLM title generator. Lightweight automatic naming (`shared/bots.ts`) runs deterministically on the first message and passively adopts `agent.title` when the host names a blank agent (`paseo.agents.ref(id).setTitle(...)` where supported).
+3. **Local-only `paseo.agents.ref(agentId)` handles**
+   - `paseo.agents.ref(agentId)` addresses agents running on the current daemon host only; cross-host delegation is not supported via direct `agents.ref()`.

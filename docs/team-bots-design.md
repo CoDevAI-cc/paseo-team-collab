@@ -1,5 +1,7 @@
 # Team Bots 架构与 UI 设计方案
 
+> **演进提示**：本文档记录 Team Bots 初版（Phase 1–3）基础设计；2026 认知资产层（`SOUL + AGENTS + 画像 + 只读知识 + 分层记忆 + Skill 包`）与 `codevai-hub` / `acktap` 融合架构见 [team-bots-2026-architecture.md](team-bots-2026-architecture.md) 及 [OpenSpec 变更提案](../openspec/changes/team-bots-cognitive-and-hub-integration/proposal.md)。
+
 ## 1. 目标与定位
 
 在 `team-collab`（`@paseo-plugin/team-collab`）中集成 **Team Bots** 能力，支持个人 Bot 与团队 Bot 两种形态，承担项目编排（orchestrating）、宿主机运维、站内/Webhook 通知队友等协作工作。
