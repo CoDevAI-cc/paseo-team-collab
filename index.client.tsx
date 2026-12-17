@@ -35,14 +35,25 @@ import {
   teamCollabBotsEvolutionResolveRpc,
   teamCollabBotsGetRpc,
   teamCollabBotsGuardrailResetRpc,
+  teamCollabBotsInboxRpc,
+  teamCollabBotsKnowledgeDeleteRpc,
+  teamCollabBotsKnowledgeReadRpc,
+  teamCollabBotsKnowledgeSaveRpc,
   teamCollabBotsListRpc,
   teamCollabBotsMarkReadRpc,
   teamCollabBotsMemoryDeleteRpc,
+  teamCollabBotsMemoryFoldRpc,
   teamCollabBotsMemorySearchRpc,
+  teamCollabBotsProfileGetRpc,
+  teamCollabBotsProfileSaveRpc,
   teamCollabBotsSendRpc,
   teamCollabBotsSkillDeleteRpc,
+  teamCollabBotsSkillFileDeleteRpc,
+  teamCollabBotsSkillFileReadRpc,
+  teamCollabBotsSkillFileSaveRpc,
   teamCollabBotsSkillSaveRpc,
   teamCollabBotsThreadCreateRpc,
+  teamCollabBotsThreadsBatchArchiveRpc,
   teamCollabBotsThreadUpdateRpc,
   teamCollabBotsTriggerRunRpc,
   teamCollabBotsUpdateRpc,
@@ -207,6 +218,7 @@ export default function contribute(client: PluginClientContext) {
     botId: string;
     threadId?: string;
     actorMemberId?: string;
+    inspectorTab?: string;
   }) => {
     client.openScreen?.({
       screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
@@ -215,6 +227,7 @@ export default function contribute(client: PluginClientContext) {
         botId: params.botId,
         ...(params.threadId ? { threadId: params.threadId } : {}),
         ...(params.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
+        ...(params.inspectorTab ? { inspectorTab: params.inspectorTab } : {}),
       },
     });
   };
@@ -565,6 +578,7 @@ export default function contribute(client: PluginClientContext) {
     openUsageScreen: openUsageScreenWithParams,
     openSettingsScreen,
     listBots: (input) => client.rpc(teamCollabBotsListRpc, input ?? {}),
+    getBotInbox: (input) => client.rpc(teamCollabBotsInboxRpc, input ?? {}),
     getBot: (input) => client.rpc(teamCollabBotsGetRpc, input),
     createBot: (input) => client.rpc(teamCollabBotsCreateRpc, input),
     updateBot: (input) => client.rpc(teamCollabBotsUpdateRpc, input),
@@ -585,21 +599,37 @@ export default function contribute(client: PluginClientContext) {
     testMcpTemplate: (input) => client.rpc(teamCollabMcpRegistryTestRpc, input),
     saveBotSkill: (input) => client.rpc(teamCollabBotsSkillSaveRpc, input),
     deleteBotSkill: (input) => client.rpc(teamCollabBotsSkillDeleteRpc, input),
+    readBotSkillFile: (input) => client.rpc(teamCollabBotsSkillFileReadRpc, input),
+    saveBotSkillFile: (input) => client.rpc(teamCollabBotsSkillFileSaveRpc, input),
+    deleteBotSkillFile: (input) => client.rpc(teamCollabBotsSkillFileDeleteRpc, input),
+    getBotProfile: (input) => client.rpc(teamCollabBotsProfileGetRpc, input),
+    saveBotProfile: (input) => client.rpc(teamCollabBotsProfileSaveRpc, input),
+    readBotKnowledge: (input) => client.rpc(teamCollabBotsKnowledgeReadRpc, input),
+    saveBotKnowledge: (input) => client.rpc(teamCollabBotsKnowledgeSaveRpc, input),
+    deleteBotKnowledge: (input) => client.rpc(teamCollabBotsKnowledgeDeleteRpc, input),
+    foldBotMemory: (input) => client.rpc(teamCollabBotsMemoryFoldRpc, input),
     triggerBotRun: (input) => client.rpc(teamCollabBotsTriggerRunRpc, input),
     resetBotGuardrail: (input) => client.rpc(teamCollabBotsGuardrailResetRpc, input),
     testBotWebhook: (input) => client.rpc(teamCollabBotsWebhookTestRpc, input),
     updateBotThread: (input) => client.rpc(teamCollabBotsThreadUpdateRpc, input),
+    batchArchiveBotThreads: (input) => client.rpc(teamCollabBotsThreadsBatchArchiveRpc, input),
     resolveBotEvolution: (input) => client.rpc(teamCollabBotsEvolutionResolveRpc, input),
     optimizeText: (input) => client.rpc(teamCollabTextOptimizeRpc, input),
     listProviders: () =>
       readProviderCatalogFromApi(
         client.paseo?.providers as Parameters<typeof readProviderCatalogFromApi>[0],
-        { refresh: false },
+        {
+          refresh: false,
+          onWarning: (msg) => console.warn(`[TeamCollab] ${msg}`),
+        },
       ),
     refreshProviders: () =>
       readProviderCatalogFromApi(
         client.paseo?.providers as Parameters<typeof readProviderCatalogFromApi>[0],
-        { refresh: true },
+        {
+          refresh: true,
+          onWarning: (msg) => console.warn(`[TeamCollab] ${msg}`),
+        },
       ),
     listProviderModels: async (provider) => {
       const listModels = client.paseo?.providers?.listModels;

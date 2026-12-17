@@ -1,0 +1,959 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
+import type { PluginTheme } from "@getpaseo/plugin";
+import { useTranslation } from "@getpaseo/plugin/client";
+import { Icon, Loading, Modal } from "@getpaseo/plugin/client/ui";
+import {
+  computeBotDockAlertSummary,
+  makeBotDockKey,
+  pickQuickJumpThreads,
+  resolveEvolutionInspectorTab,
+  sortBotsByUrgency,
+  type BotDockScopeFilter,
+  type BotInboxActivityItem,
+  type BotInboxEvolutionItem,
+  type BotInboxNeedsInputItem,
+  type BotRuntimeStatus,
+  type BotRuntimeSummary,
+} from "../shared/contracts.js";
+import { deepJsonEqual } from "../shared/sidebar-model.js";
+import { BotAvatar } from "./bot-avatars.js";
+import {
+  useTeamCollabHosts,
+  type ActiveTeamCollabBot,
+  type BotWorkbenchInspectorTab,
+} from "./host-registry.js";
+import { messages } from "./messages.js";
+
+export interface BotInboxSheetProps {
+  open: boolean;
+  onOpenChange(open: boolean): void;
+  theme: PluginTheme;
+  actorMemberId: string | null;
+  summaries: readonly BotRuntimeSummary[];
+  pinnedBotKeys: readonly string[];
+  botOrder: readonly string[];
+  activeBot: ActiveTeamCollabBot | null;
+  scopeFilter: BotDockScopeFilter;
+  onChangeScopeFilter(filter: BotDockScopeFilter): void;
+  alertSignature: string;
+  onOpenTarget(params: {
+    hostId: string;
+    botId: string;
+    threadId?: string;
+    inspectorTab?: BotWorkbenchInspectorTab;
+  }): void;
+  onTogglePin(item: BotRuntimeSummary): void;
+  onMoveBot(item: BotRuntimeSummary, delta: -1 | 1): void;
+  onOpenMenu(item: BotRuntimeSummary): void;
+  onCreateBot(): void;
+}
+
+interface HostInboxEvolutionItem extends BotInboxEvolutionItem {
+  hostId: string;
+}
+
+interface HostInboxNeedsInputItem extends BotInboxNeedsInputItem {
+  hostId: string;
+}
+
+interface HostInboxActivityItem extends BotInboxActivityItem {
+  hostId: string;
+}
+
+function formatShortTime(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function resolveDotColor(
+  status: BotRuntimeStatus | undefined,
+  unread: boolean | undefined,
+  theme: PluginTheme,
+): string | null {
+  if (status === "waiting_permission" || status === "needs_input") {
+    return theme.colors.statusWarning;
+  }
+  if (status === "error") {
+    return theme.colors.statusDanger;
+  }
+  if (status === "running") {
+    return theme.colors.accent;
+  }
+  if (status === "unread" || unread) {
+    return theme.colors.statusDanger;
+  }
+  return null;
+}
+
+export function BotInboxSheet({
+  open,
+  onOpenChange,
+  theme,
+  actorMemberId,
+  summaries,
+  pinnedBotKeys,
+  botOrder,
+  activeBot,
+  scopeFilter,
+  onChangeScopeFilter,
+  alertSignature,
+  onOpenTarget,
+  onTogglePin,
+  onMoveBot,
+  onOpenMenu,
+  onCreateBot,
+}: BotInboxSheetProps) {
+  const { t } = useTranslation(messages);
+  const hosts = useTeamCollabHosts();
+
+  const [sortMode, setSortMode] = useState<"urgency" | "dock">("urgency");
+  const [loadingInbox, setLoadingInbox] = useState(false);
+  const [needsInputItems, setNeedsInputItems] = useState<HostInboxNeedsInputItem[]>([]);
+  const [evolutionItems, setEvolutionItems] = useState<HostInboxEvolutionItem[]>([]);
+  const [activityItems, setActivityItems] = useState<HostInboxActivityItem[]>([]);
+
+  const mountedRef = useRef(true);
+  const fetchSeqRef = useRef(0);
+  const summariesRef = useRef(summaries);
+  summariesRef.current = summaries;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const capableHosts = useMemo(
+    () => hosts.filter((h) => h.hostId && typeof h.listBots === "function"),
+    [hosts],
+  );
+  const capableHostsRef = useRef(capableHosts);
+  capableHostsRef.current = capableHosts;
+  const capableHostIdsKey = capableHosts.map((h) => h.hostId ?? "").join(",");
+
+  const loadInbox = useCallback(async () => {
+    const seq = ++fetchSeqRef.current;
+    const currentHosts = capableHostsRef.current;
+    if (currentHosts.length === 0) {
+      setNeedsInputItems([]);
+      setEvolutionItems([]);
+      setActivityItems([]);
+      setLoadingInbox(false);
+      return;
+    }
+    setLoadingInbox(true);
+    try {
+      const results = await Promise.all(
+        currentHosts.map(async (host) => {
+          const hostId = host.hostId ?? "";
+          if (typeof host.getBotInbox === "function") {
+            try {
+              const res = await host.getBotInbox({
+                actorMemberId: actorMemberId ?? undefined,
+                sinceHours: 24,
+              });
+              const resolvedHostId = res.hostId || hostId;
+              return {
+                needsInput: (res.needsInput ?? []).map((item) => ({
+                  ...item,
+                  hostId: resolvedHostId,
+                })),
+                pendingEvolution: (res.pendingEvolution ?? []).map((item) => ({
+                  ...item,
+                  hostId: resolvedHostId,
+                })),
+                activities: (res.activities ?? []).map((item) => ({
+                  ...item,
+                  hostId: resolvedHostId,
+                })),
+              };
+            } catch {
+              // Fall back to summary-derived interventions below
+            }
+          }
+
+          const fallbackNeedsInput: HostInboxNeedsInputItem[] = [];
+          for (const summary of summariesRef.current) {
+            if (summary.hostId !== hostId) continue;
+            for (const thr of summary.threads) {
+              if (
+                !thr.archivedAt &&
+                (thr.liveStatus === "waiting_permission" ||
+                  thr.liveStatus === "needs_input" ||
+                  thr.liveStatus === "error")
+              ) {
+                fallbackNeedsInput.push({
+                  hostId,
+                  botId: summary.bot.id,
+                  botName: summary.bot.name,
+                  threadId: thr.threadId,
+                  threadTitle: thr.title,
+                  status: thr.liveStatus,
+                  pendingPermissions: thr.pendingPermissions ?? 0,
+                  lastActivityAt: thr.lastActivityAt,
+                });
+              }
+            }
+          }
+          return {
+            needsInput: fallbackNeedsInput,
+            pendingEvolution: [] as HostInboxEvolutionItem[],
+            activities: [] as HostInboxActivityItem[],
+          };
+        }),
+      );
+
+      if (!mountedRef.current || seq !== fetchSeqRef.current) {
+        return;
+      }
+
+      const sevRank = (status: HostInboxNeedsInputItem["status"]): number => {
+        if (status === "waiting_permission") return 0;
+        if (status === "needs_input") return 1;
+        return 2;
+      };
+
+      const mergedNeedsInput = results
+        .flatMap((r) => r.needsInput)
+        .sort((a, b) => {
+          const sevDiff = sevRank(a.status) - sevRank(b.status);
+          if (sevDiff !== 0) return sevDiff;
+          return b.lastActivityAt.localeCompare(a.lastActivityAt);
+        })
+        .slice(0, 200);
+
+      const mergedEvolution = results
+        .flatMap((r) => r.pendingEvolution)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, 200);
+
+      const mergedActivities = results
+        .flatMap((r) => r.activities)
+        .sort((a, b) => {
+          const cmp = b.at.localeCompare(a.at);
+          if (cmp !== 0) return cmp;
+          return b.id.localeCompare(a.id);
+        })
+        .slice(0, 100);
+
+      setNeedsInputItems((prev) =>
+        deepJsonEqual(prev, mergedNeedsInput) ? prev : mergedNeedsInput,
+      );
+      setEvolutionItems((prev) => (deepJsonEqual(prev, mergedEvolution) ? prev : mergedEvolution));
+      setActivityItems((prev) => (deepJsonEqual(prev, mergedActivities) ? prev : mergedActivities));
+    } finally {
+      if (mountedRef.current && seq === fetchSeqRef.current) {
+        setLoadingInbox(false);
+      }
+    }
+  }, [actorMemberId]);
+
+  useEffect(() => {
+    if (!open) return;
+    void loadInbox();
+  }, [open, alertSignature, capableHostIdsKey, loadInbox]);
+
+  const filteredSummaries = useMemo(() => {
+    if (scopeFilter === "all") return summaries;
+    if (scopeFilter === "team") {
+      return summaries.filter((item) => item.bot.scope === "team");
+    }
+    return summaries.filter(
+      (item) =>
+        item.bot.scope === "personal" ||
+        (actorMemberId && item.bot.ownerMemberId === actorMemberId),
+    );
+  }, [summaries, scopeFilter, actorMemberId]);
+
+  const displayedBots = useMemo(() => {
+    if (sortMode === "dock") {
+      return [...filteredSummaries];
+    }
+    return sortBotsByUrgency(filteredSummaries, pinnedBotKeys, botOrder);
+  }, [filteredSummaries, sortMode, pinnedBotKeys, botOrder]);
+
+  const pinnedSet = useMemo(() => new Set(pinnedBotKeys), [pinnedBotKeys]);
+  const showHostTag = capableHosts.length > 1;
+  const attentionCount = needsInputItems.length + evolutionItems.length;
+
+  const navigateAndClose = (params: {
+    hostId: string;
+    botId: string;
+    threadId?: string;
+    inspectorTab?: BotWorkbenchInspectorTab;
+  }) => {
+    onOpenChange(false);
+    onOpenTarget(params);
+  };
+
+  return (
+    <Modal
+      open={open}
+      onOpenChange={onOpenChange}
+      title={t("bots.inboxTitle")}
+      icon={<Icon name="Bot" size={16} color={theme.colors.accent} />}
+    >
+      <Modal.Content>
+        <View style={styles.root}>
+          <View style={styles.toolbarRow}>
+            <View
+              style={[
+                styles.segment,
+                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+              ]}
+            >
+              {(["all", "team", "mine"] as const).map((nextFilter) => {
+                const active = scopeFilter === nextFilter;
+                let label = t("bots.filterMine");
+                if (nextFilter === "all") label = t("bots.filterAll");
+                else if (nextFilter === "team") label = t("bots.filterTeam");
+                return (
+                  <Pressable
+                    key={nextFilter}
+                    accessibilityRole="button"
+                    onPress={() => onChangeScopeFilter(nextFilter)}
+                    style={[
+                      styles.segmentBtn,
+                      active ? { backgroundColor: theme.colors.surface2 } : null,
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        fontWeight: active ? "600" : "400",
+                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      }}
+                    >
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <View style={styles.toolbarRight}>
+              <View
+                style={[
+                  styles.segment,
+                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                ]}
+              >
+                {(["urgency", "dock"] as const).map((mode) => {
+                  const active = sortMode === mode;
+                  return (
+                    <Pressable
+                      key={mode}
+                      accessibilityRole="button"
+                      onPress={() => setSortMode(mode)}
+                      style={[
+                        styles.segmentBtn,
+                        active ? { backgroundColor: theme.colors.surface2 } : null,
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          fontWeight: active ? "600" : "400",
+                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {mode === "urgency" ? t("bots.inboxSortUrgent") : t("bots.inboxSortDock")}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("bots.newBotTitle")}
+                onPress={() => {
+                  onOpenChange(false);
+                  onCreateBot();
+                }}
+                style={[
+                  styles.newBtn,
+                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="Plus" size={12} color={theme.colors.accent} />
+                <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "500" }}>
+                  {t("bots.newAction")}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+
+          <View style={styles.sectionBlock}>
+            <View style={styles.sectionHeader}>
+              <Text style={[styles.sectionTitle, { color: theme.colors.foregroundMuted }]}>
+                {t("bots.inboxNeedsAttentionTitle", { count: attentionCount })}
+              </Text>
+              {loadingInbox ? <Loading /> : null}
+            </View>
+
+            {attentionCount === 0 ? (
+              <Text style={[styles.emptyHint, { color: theme.colors.foregroundMuted }]}>
+                {t("bots.inboxNeedsAttentionEmpty")}
+              </Text>
+            ) : (
+              <View style={styles.cardList}>
+                {needsInputItems.map((item) => {
+                  let badgeColor = theme.colors.statusWarning;
+                  let statusLabel = t("bots.statusNeedsInput");
+                  if (item.status === "waiting_permission") {
+                    statusLabel = t("bots.statusWaitingPermission");
+                  } else if (item.status === "error") {
+                    badgeColor = theme.colors.statusDanger;
+                    statusLabel = t("bots.statusError");
+                  }
+                  return (
+                    <Pressable
+                      key={`ni:${item.hostId}:${item.botId}:${item.threadId}`}
+                      accessibilityRole="button"
+                      onPress={() =>
+                        navigateAndClose({
+                          hostId: item.hostId,
+                          botId: item.botId,
+                          threadId: item.threadId,
+                        })
+                      }
+                      style={[
+                        styles.inboxCard,
+                        {
+                          backgroundColor: theme.colors.surface1,
+                          borderColor: badgeColor,
+                        },
+                      ]}
+                    >
+                      <View style={styles.inboxCardTop}>
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.cardPrimary, { color: theme.colors.foreground }]}
+                        >
+                          {item.botName} · {item.threadTitle}
+                        </Text>
+                        <View style={[styles.statusBadge, { borderColor: badgeColor }]}>
+                          <Text style={[styles.statusBadgeText, { color: badgeColor }]}>
+                            {statusLabel}
+                          </Text>
+                        </View>
+                      </View>
+                      <Text style={[styles.cardMeta, { color: theme.colors.foregroundMuted }]}>
+                        {showHostTag ? `${item.hostId} · ` : ""}
+                        {formatShortTime(item.lastActivityAt)}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+
+                {evolutionItems.map((item) => {
+                  const targetTab: BotWorkbenchInspectorTab = resolveEvolutionInspectorTab(
+                    item.target,
+                  );
+                  let kindTag = t("bots.inboxEvolutionTagSoul");
+                  if (item.target === "agents") {
+                    kindTag = t("bots.inboxEvolutionTagAgents");
+                  } else if (item.target === "knowledge") {
+                    kindTag = t("bots.inboxEvolutionTagKnowledge", {
+                      path: item.targetPath ?? "knowledge/",
+                    });
+                  } else if (item.target === "private_skill") {
+                    kindTag = t("bots.inboxEvolutionTagSkill", {
+                      skillId: item.skillId ?? "skill",
+                    });
+                  }
+                  return (
+                    <Pressable
+                      key={`ev:${item.hostId}:${item.proposalId}`}
+                      accessibilityRole="button"
+                      onPress={() =>
+                        navigateAndClose({
+                          hostId: item.hostId,
+                          botId: item.botId,
+                          inspectorTab: targetTab,
+                        })
+                      }
+                      style={[
+                        styles.inboxCard,
+                        {
+                          backgroundColor: theme.colors.surface1,
+                          borderColor: theme.colors.accent,
+                        },
+                      ]}
+                    >
+                      <View style={styles.inboxCardTop}>
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.cardPrimary, { color: theme.colors.foreground }]}
+                        >
+                          {item.botName} · {item.title}
+                        </Text>
+                        <View style={[styles.statusBadge, { borderColor: theme.colors.accent }]}>
+                          <Text style={[styles.statusBadgeText, { color: theme.colors.accent }]}>
+                            {kindTag}
+                          </Text>
+                        </View>
+                      </View>
+                      <Text style={[styles.cardMeta, { color: theme.colors.foregroundMuted }]}>
+                        {showHostTag ? `${item.hostId} · ` : ""}
+                        {formatShortTime(item.createdAt)}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            )}
+          </View>
+
+          <View style={styles.sectionBlock}>
+            <Text style={[styles.sectionTitle, { color: theme.colors.foregroundMuted }]}>
+              {t("bots.inboxAllBotsTitle", { count: displayedBots.length })}
+            </Text>
+            <View style={styles.cardList}>
+              {displayedBots.map((item) => {
+                const dockKey = makeBotDockKey(item.hostId, item.bot.id);
+                const isPinned = pinnedSet.has(dockKey);
+                const isActive =
+                  activeBot?.hostId === item.hostId && activeBot?.botId === item.bot.id;
+                const itemAlerts = computeBotDockAlertSummary([item]);
+                const quickThreads = pickQuickJumpThreads(item.threads, 3);
+                return (
+                  <View
+                    key={dockKey}
+                    style={[
+                      styles.botCard,
+                      {
+                        backgroundColor: isActive ? theme.colors.surface2 : theme.colors.surface1,
+                        borderColor: isActive ? theme.colors.accent : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <View style={styles.botRowTop}>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={item.bot.name}
+                        accessibilityState={{ selected: isActive }}
+                        onPress={() =>
+                          navigateAndClose({
+                            hostId: item.hostId,
+                            botId: item.bot.id,
+                          })
+                        }
+                        style={styles.botRowMain}
+                      >
+                        <BotAvatar
+                          avatar={item.bot.avatar}
+                          avatarDataUri={item.avatarDataUri}
+                          size={28}
+                          status={item.status}
+                          scope={item.bot.scope}
+                          hostId={item.hostId}
+                          unreadCount={item.unreadCount}
+                          unreadMessageCount={itemAlerts.unreadMessageCount}
+                          evolutionCount={itemAlerts.evolutionCount}
+                          pinned={isPinned}
+                          showBadges
+                          theme={theme}
+                        />
+                        <View style={styles.botRowMeta}>
+                          <View style={styles.botNameLine}>
+                            <Text
+                              numberOfLines={1}
+                              style={[styles.cardPrimary, { color: theme.colors.foreground }]}
+                            >
+                              {item.bot.name}
+                            </Text>
+                            {isActive ? (
+                              <View
+                                style={[
+                                  styles.currentTag,
+                                  {
+                                    borderColor: theme.colors.accent,
+                                    backgroundColor: theme.colors.surface0,
+                                  },
+                                ]}
+                              >
+                                <Text
+                                  style={[styles.currentTagText, { color: theme.colors.accent }]}
+                                >
+                                  {t("bots.inboxActiveTag")}
+                                </Text>
+                              </View>
+                            ) : null}
+                          </View>
+                          <Text
+                            numberOfLines={1}
+                            style={[styles.cardMeta, { color: theme.colors.foregroundMuted }]}
+                          >
+                            {item.bot.scope === "team"
+                              ? t("bots.scopeTeam")
+                              : t("bots.scopePersonal")}
+                            {showHostTag ? ` · ${item.hostId}` : ""}
+                            {item.activeThreadCount > 0
+                              ? ` · ${t("bots.threadsLabel")} ${item.activeThreadCount}`
+                              : ""}
+                          </Text>
+                        </View>
+                      </Pressable>
+
+                      <View style={styles.botRowActions}>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={isPinned ? t("bots.menuUnpin") : t("bots.menuPin")}
+                          onPress={() => onTogglePin(item)}
+                          hitSlop={4}
+                          style={[
+                            styles.miniActionBtn,
+                            {
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: isPinned ? theme.colors.accent : theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Icon
+                            name="Pin"
+                            size={11}
+                            color={isPinned ? theme.colors.accent : theme.colors.foregroundMuted}
+                          />
+                        </Pressable>
+
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={t("bots.inboxMoveEarlierA11y", {
+                            name: item.bot.name,
+                          })}
+                          onPress={() => onMoveBot(item, -1)}
+                          hitSlop={4}
+                          style={[
+                            styles.miniActionBtn,
+                            {
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Icon name="ArrowUp" size={11} color={theme.colors.foregroundMuted} />
+                        </Pressable>
+
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={t("bots.inboxMoveLaterA11y", {
+                            name: item.bot.name,
+                          })}
+                          onPress={() => onMoveBot(item, 1)}
+                          hitSlop={4}
+                          style={[
+                            styles.miniActionBtn,
+                            {
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Icon name="ArrowDown" size={11} color={theme.colors.foregroundMuted} />
+                        </Pressable>
+
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={t("bots.tileActionsA11y", { name: item.bot.name })}
+                          onPress={() => {
+                            onOpenChange(false);
+                            onOpenMenu(item);
+                          }}
+                          hitSlop={4}
+                          style={[
+                            styles.miniActionBtn,
+                            {
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Icon
+                            name="MoreHorizontal"
+                            size={11}
+                            color={theme.colors.foregroundMuted}
+                          />
+                        </Pressable>
+                      </View>
+                    </View>
+
+                    {quickThreads.length > 0 ? (
+                      <View style={styles.quickThreadsRow}>
+                        {quickThreads.map((thr) => {
+                          const dotColor = resolveDotColor(thr.liveStatus, thr.unread, theme);
+                          return (
+                            <Pressable
+                              key={thr.threadId}
+                              accessibilityRole="button"
+                              onPress={() =>
+                                navigateAndClose({
+                                  hostId: item.hostId,
+                                  botId: item.bot.id,
+                                  threadId: thr.threadId,
+                                })
+                              }
+                              style={[
+                                styles.quickThreadPill,
+                                {
+                                  backgroundColor: theme.colors.surface0,
+                                  borderColor: dotColor ?? theme.colors.border,
+                                },
+                              ]}
+                            >
+                              {dotColor ? (
+                                <View style={[styles.threadDot, { backgroundColor: dotColor }]} />
+                              ) : null}
+                              <Text
+                                numberOfLines={1}
+                                style={[styles.quickThreadText, { color: theme.colors.foreground }]}
+                              >
+                                {thr.title}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
+          </View>
+
+          <View style={styles.sectionBlock}>
+            <Text style={[styles.sectionTitle, { color: theme.colors.foregroundMuted }]}>
+              {t("bots.inboxActivitiesTitle", { count: activityItems.length })}
+            </Text>
+            {activityItems.length === 0 ? (
+              <Text style={[styles.emptyHint, { color: theme.colors.foregroundMuted }]}>
+                {t("bots.inboxActivitiesEmpty")}
+              </Text>
+            ) : (
+              <View style={styles.cardList}>
+                {activityItems.slice(0, 20).map((act) => {
+                  let kindLabel = t("bots.inboxActivityKindEvent");
+                  if (act.kind === "delegation") kindLabel = t("bots.inboxActivityKindDelegation");
+                  else if (act.kind === "schedule") kindLabel = t("bots.inboxActivityKindSchedule");
+                  else if (act.kind === "manual") kindLabel = t("bots.inboxActivityKindManual");
+                  return (
+                    <Pressable
+                      key={`act:${act.hostId}:${act.id}`}
+                      accessibilityRole="button"
+                      onPress={() =>
+                        navigateAndClose({
+                          hostId: act.hostId,
+                          botId: act.botId,
+                          ...(act.threadId ? { threadId: act.threadId } : {}),
+                        })
+                      }
+                      style={[
+                        styles.inboxCard,
+                        {
+                          backgroundColor: theme.colors.surface1,
+                          borderColor: theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <View style={styles.inboxCardTop}>
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.cardPrimary, { color: theme.colors.foreground }]}
+                        >
+                          {act.botName}
+                        </Text>
+                        <Text style={[styles.cardMeta, { color: theme.colors.foregroundMuted }]}>
+                          {kindLabel} · {act.status} · {formatShortTime(act.at)}
+                        </Text>
+                      </View>
+                      <Text
+                        numberOfLines={2}
+                        style={[styles.cardMeta, { color: theme.colors.foregroundMuted }]}
+                      >
+                        {act.summary}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            )}
+          </View>
+        </View>
+      </Modal.Content>
+    </Modal>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {
+    gap: 12,
+  },
+  toolbarRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  toolbarRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  segment: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderRadius: 7,
+    borderWidth: 1,
+    overflow: "hidden",
+  },
+  segmentBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  newBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 7,
+    borderWidth: 1,
+  },
+  sectionBlock: {
+    gap: 6,
+  },
+  sectionHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  sectionTitle: {
+    fontSize: 11,
+    fontWeight: "700",
+    letterSpacing: 0.3,
+  },
+  emptyHint: {
+    fontSize: 12,
+  },
+  cardList: {
+    gap: 6,
+  },
+  inboxCard: {
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 3,
+  },
+  inboxCardTop: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  cardPrimary: {
+    fontSize: 12,
+    fontWeight: "600",
+    flex: 1,
+  },
+  cardMeta: {
+    fontSize: 11,
+  },
+  statusBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  statusBadgeText: {
+    fontSize: 10,
+    fontWeight: "600",
+  },
+  botCard: {
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 6,
+  },
+  botRowTop: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  botRowMain: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  botRowMeta: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  botNameLine: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  currentTag: {
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 5,
+    borderWidth: 1,
+  },
+  currentTagText: {
+    fontSize: 10,
+    fontWeight: "700",
+  },
+  botRowActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    flexShrink: 0,
+  },
+  miniActionBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: 6,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  quickThreadsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 5,
+  },
+  quickThreadPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    maxWidth: 150,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  threadDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  quickThreadText: {
+    fontSize: 10,
+    fontWeight: "500",
+    flexShrink: 1,
+  },
+});

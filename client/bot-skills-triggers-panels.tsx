@@ -110,10 +110,15 @@ export function BotSkillsTriggersPanels({
   const toast = useToast();
   const [busy, setBusy] = useState(false);
 
-  // Private skill draft
+  // Private skill draft & bundle reference management
   const [newSkillId, setNewSkillId] = useState("");
   const [newSkillMarkdown, setNewSkillMarkdown] = useState("");
   const [skillResetNonce, setSkillResetNonce] = useState(0);
+  const [expandedSkillId, setExpandedSkillId] = useState<string | null>(null);
+  const [refPathDraft, setRefPathDraft] = useState("references/guide.md");
+  const [refContentDraft, setRefContentDraft] = useState("");
+  const [loadedBundleRefs, setLoadedBundleRefs] = useState<string[]>([]);
+  const [loadedBundleScripts, setLoadedBundleScripts] = useState<string[]>([]);
 
   // Webhook draft
   const [newWhId, setNewWhId] = useState("");
@@ -550,6 +555,111 @@ export function BotSkillsTriggersPanels({
     }
   };
 
+  const handleOpenSkillFiles = async (sk: BotSkillSummary) => {
+    if (expandedSkillId === sk.id) {
+      setExpandedSkillId(null);
+      return;
+    }
+    setExpandedSkillId(sk.id);
+    const defaultRef = sk.referenceFiles?.[0] ?? "references/guide.md";
+    setRefPathDraft(defaultRef);
+    setLoadedBundleRefs(sk.referenceFiles ?? []);
+    setLoadedBundleScripts(sk.scriptFiles ?? []);
+    if (sk.referenceFiles?.[0] && hostEntry.readBotSkillFile) {
+      setBusy(true);
+      try {
+        const res = await hostEntry.readBotSkillFile({
+          botId: bot.id,
+          skillId: sk.id,
+          relPath: sk.referenceFiles[0],
+          actorMemberId: actorMemberId ?? undefined,
+        });
+        setRefContentDraft(res.content);
+        setLoadedBundleRefs(res.referenceFiles);
+        setLoadedBundleScripts(res.scriptFiles);
+      } catch (error) {
+        toast.error(
+          t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+        );
+      } finally {
+        setBusy(false);
+      }
+    } else {
+      setRefContentDraft("");
+    }
+  };
+
+  const handleLoadSkillReference = async (skillId: string, relPath: string) => {
+    if (!hostEntry.readBotSkillFile) return;
+    setBusy(true);
+    try {
+      const res = await hostEntry.readBotSkillFile({
+        botId: bot.id,
+        skillId,
+        relPath,
+        actorMemberId: actorMemberId ?? undefined,
+      });
+      setRefPathDraft(res.relPath);
+      setRefContentDraft(res.content);
+      setLoadedBundleRefs(res.referenceFiles);
+      setLoadedBundleScripts(res.scriptFiles);
+    } catch (error) {
+      toast.error(
+        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveSkillReference = async (skillId: string) => {
+    if (!canEdit || !actorMemberId || !hostEntry.saveBotSkillFile) return;
+    const targetRel = refPathDraft.trim();
+    if (!targetRel || !refContentDraft.trim()) return;
+    setBusy(true);
+    try {
+      await hostEntry.saveBotSkillFile({
+        botId: bot.id,
+        skillId,
+        relPath: targetRel,
+        content: refContentDraft,
+        actorMemberId,
+      });
+      toast.show(t("bots.toastSkillRefSaved"), { variant: "success" });
+      await onRefreshBrain();
+    } catch (error) {
+      toast.error(
+        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteSkillReference = async (skillId: string, relPath: string) => {
+    if (!canEdit || !actorMemberId || !hostEntry.deleteBotSkillFile) return;
+    setBusy(true);
+    try {
+      await hostEntry.deleteBotSkillFile({
+        botId: bot.id,
+        skillId,
+        relPath,
+        actorMemberId,
+      });
+      toast.show(t("bots.toastSkillRefDeleted"), { variant: "success" });
+      if (refPathDraft === relPath) {
+        setRefContentDraft("");
+      }
+      await onRefreshBrain();
+    } catch (error) {
+      toast.error(
+        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleResolveSkillProposal = async (
     proposal: BotEvolutionProposal,
     decision: "accept" | "reject",
@@ -787,41 +897,210 @@ export function BotSkillsTriggersPanels({
         </Text>
         {privateSkills.length > 0 ? (
           <View style={styles.list}>
-            {privateSkills.map((sk) => (
-              <View
-                key={sk.id}
-                style={[
-                  styles.docRow,
-                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-                ]}
-              >
-                <View style={styles.flexCol}>
-                  <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
-                    {sk.name} ({sk.id})
-                  </Text>
-                  {sk.description ? (
-                    <Text
-                      numberOfLines={2}
-                      style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
-                    >
-                      {sk.description}
-                    </Text>
+            {privateSkills.map((sk) => {
+              const isExpanded = expandedSkillId === sk.id;
+              const refs = isExpanded ? loadedBundleRefs : (sk.referenceFiles ?? []);
+              const scripts = isExpanded ? loadedBundleScripts : (sk.scriptFiles ?? []);
+              return (
+                <View
+                  key={sk.id}
+                  style={[
+                    styles.card,
+                    { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                  ]}
+                >
+                  <View style={styles.rowBetween}>
+                    <View style={styles.flexCol}>
+                      <View style={styles.chipRow}>
+                        <Text
+                          style={{
+                            color: theme.colors.foreground,
+                            fontSize: 12,
+                            fontWeight: "600",
+                          }}
+                        >
+                          {sk.name} ({sk.id})
+                        </Text>
+                        {sk.alwaysLoad ? (
+                          <Text
+                            style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}
+                          >
+                            {t("bots.skillAlwaysLoadBadge")}
+                          </Text>
+                        ) : null}
+                      </View>
+                      {sk.description ? (
+                        <Text
+                          numberOfLines={2}
+                          style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                        >
+                          {sk.description}
+                        </Text>
+                      ) : null}
+                      {sk.whenToUse ? (
+                        <Text
+                          numberOfLines={1}
+                          style={{ color: theme.colors.accent, fontSize: 11 }}
+                        >
+                          {t("bots.skillWhenToUse", { when: sk.whenToUse })}
+                        </Text>
+                      ) : null}
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+                        {t("bots.skillRefsTitle", { count: refs.length })} ·{" "}
+                        {t("bots.skillScriptsReadOnlyTitle", { count: scripts.length })}
+                      </Text>
+                    </View>
+                    <View style={styles.rowActions}>
+                      {hostEntry.readBotSkillFile || hostEntry.saveBotSkillFile ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          disabled={busy}
+                          onPress={() => void handleOpenSkillFiles(sk)}
+                          style={[
+                            styles.chipBtn,
+                            {
+                              backgroundColor: isExpanded
+                                ? theme.colors.surface2
+                                : theme.colors.surface0,
+                              borderColor: isExpanded ? theme.colors.accent : theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                            {t("bots.skillManageFilesAction")}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                      {canEdit ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          disabled={busy}
+                          onPress={() => void handleDeletePrivateSkill(sk.id)}
+                          style={[
+                            styles.smallDangerBtn,
+                            { borderColor: theme.colors.statusDanger },
+                          ]}
+                        >
+                          <Text style={{ color: theme.colors.statusDanger, fontSize: 11 }}>
+                            {t("bots.deleteAction")}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  </View>
+
+                  {isExpanded ? (
+                    <View style={{ gap: 6, paddingTop: 4 }}>
+                      {refs.map((refRel) => (
+                        <View
+                          key={refRel}
+                          style={[
+                            styles.docRow,
+                            {
+                              borderColor: theme.colors.border,
+                              backgroundColor: theme.colors.surface0,
+                            },
+                          ]}
+                        >
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => void handleLoadSkillReference(sk.id, refRel)}
+                            style={{ flex: 1 }}
+                          >
+                            <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                              {refRel}
+                            </Text>
+                          </Pressable>
+                          {canEdit && hostEntry.deleteBotSkillFile ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              disabled={busy}
+                              onPress={() => void handleDeleteSkillReference(sk.id, refRel)}
+                              style={styles.iconBtn}
+                            >
+                              <Icon name="Trash2" size={12} color={theme.colors.statusDanger} />
+                            </Pressable>
+                          ) : null}
+                        </View>
+                      ))}
+
+                      {scripts.length > 0 ? (
+                        <View style={{ gap: 2 }}>
+                          <Text
+                            style={{
+                              color: theme.colors.foregroundMuted,
+                              fontSize: 10,
+                              fontWeight: "600",
+                            }}
+                          >
+                            {t("bots.skillScriptsReadOnlyTitle", { count: scripts.length })}
+                          </Text>
+                          {scripts.map((sc) => (
+                            <Text
+                              key={sc}
+                              style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                            >
+                              {sc}
+                            </Text>
+                          ))}
+                        </View>
+                      ) : null}
+
+                      {canEdit && hostEntry.saveBotSkillFile ? (
+                        <View style={{ gap: 6 }}>
+                          <TextInput
+                            value={refPathDraft}
+                            onChangeText={setRefPathDraft}
+                            placeholder={t("bots.skillRefPathPlaceholder")}
+                            placeholderTextColor={theme.colors.foregroundMuted}
+                            style={[
+                              styles.input,
+                              {
+                                color: theme.colors.foreground,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface0,
+                              },
+                            ]}
+                          />
+                          <TextInput
+                            value={refContentDraft}
+                            onChangeText={setRefContentDraft}
+                            multiline
+                            placeholder={t("bots.skillRefContentPlaceholder")}
+                            placeholderTextColor={theme.colors.foregroundMuted}
+                            style={[
+                              styles.codeAreaSmall,
+                              {
+                                color: theme.colors.foreground,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface0,
+                              },
+                            ]}
+                          />
+                          <Pressable
+                            accessibilityRole="button"
+                            disabled={busy || !refPathDraft.trim() || !refContentDraft.trim()}
+                            onPress={() => void handleSaveSkillReference(sk.id)}
+                            style={[
+                              styles.primaryBtn,
+                              {
+                                backgroundColor: theme.colors.accent,
+                                opacity:
+                                  busy || !refPathDraft.trim() || !refContentDraft.trim() ? 0.5 : 1,
+                              },
+                            ]}
+                          >
+                            <Text style={styles.primaryBtnText}>
+                              {t("bots.skillRefSaveAction")}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      ) : null}
+                    </View>
                   ) : null}
                 </View>
-                {canEdit ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={busy}
-                    onPress={() => void handleDeletePrivateSkill(sk.id)}
-                    style={[styles.smallDangerBtn, { borderColor: theme.colors.statusDanger }]}
-                  >
-                    <Text style={{ color: theme.colors.statusDanger, fontSize: 11 }}>
-                      {t("bots.deleteAction")}
-                    </Text>
-                  </Pressable>
-                ) : null}
-              </View>
-            ))}
+              );
+            })}
           </View>
         ) : null}
 

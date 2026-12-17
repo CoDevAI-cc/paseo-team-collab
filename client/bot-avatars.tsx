@@ -11,7 +11,6 @@ import type {
 import {
   isDarkSurface,
   resolveHostIdentityColor,
-  resolveIdentityBaseColor,
   resolveIdentityForeground,
   resolveIdentityTint,
 } from "../shared/identity-palette.js";
@@ -32,7 +31,10 @@ export interface BotAvatarProps {
   status?: BotRuntimeStatus;
   scope?: BotScope;
   hostId?: string | null;
+  showHostDot?: boolean;
   unreadCount?: number;
+  unreadMessageCount?: number;
+  evolutionCount?: number;
   pinned?: boolean;
   showBadges?: boolean;
   theme: PluginTheme;
@@ -45,14 +47,14 @@ export const BotAvatar = memo(function BotAvatar({
   avatarDataUri,
   size = 40,
   status = "idle",
-  scope,
   hostId,
+  showHostDot = false,
   unreadCount = 0,
+  unreadMessageCount,
+  evolutionCount = 0,
   pinned = false,
   showBadges = true,
   theme,
-  teamBadgeText = "T",
-  personalBadgeText = "Me",
 }: BotAvatarProps) {
   const isDark = isDarkSurface(theme.colors.surface0);
   const reduceMotion = useReduceMotion();
@@ -60,7 +62,6 @@ export const BotAvatar = memo(function BotAvatar({
 
   const colorName = avatar.color ?? "indigo";
   const fgColor = resolveIdentityForeground(colorName, isDark);
-  const baseColor = resolveIdentityBaseColor(colorName);
   const tintColor = resolveIdentityTint(colorName);
 
   const borderRadius = Math.round(size * 0.34);
@@ -68,7 +69,7 @@ export const BotAvatar = memo(function BotAvatar({
 
   let ringColor = theme.colors.border;
   let borderWidth = 1;
-  if (status === "running" || status === "unread") {
+  if (status === "running") {
     ringColor = theme.colors.accent;
     borderWidth = 2;
   } else if (status === "waiting_permission" || status === "needs_input") {
@@ -77,17 +78,14 @@ export const BotAvatar = memo(function BotAvatar({
   } else if (status === "error") {
     ringColor = theme.colors.statusDanger;
     borderWidth = 2;
-  } else if (status === "paused") {
-    ringColor = theme.colors.foregroundMuted;
-    borderWidth = 1.5;
   }
 
-  const hostDotColor = hostId ? resolveHostIdentityColor(hostId, isDark) : null;
+  const hostDotColor = showHostDot && hostId ? resolveHostIdentityColor(hostId, isDark) : null;
   const animatedOpacity =
     status === "running" && !reduceMotion
       ? pulse.interpolate({
           inputRange: [0, 0.5, 1],
-          outputRange: [0.45, 1, 0.45],
+          outputRange: [0.55, 1, 0.55],
         })
       : 1;
 
@@ -125,9 +123,16 @@ export const BotAvatar = memo(function BotAvatar({
     return <Icon icon={{ svg: BOT_PRESET_SVGS[presetId] }} size={iconSize} color={fgColor} />;
   };
 
+  const effectiveUnreadMessages = Math.max(
+    0,
+    unreadMessageCount !== undefined ? unreadMessageCount : unreadCount,
+  );
+  const effectiveEvolution = Math.max(0, evolutionCount);
+
   let statusPillText: string | null = null;
   let statusPillBg: string | null = null;
-  let showRunningDot = false;
+  let statusPillBorder: string = theme.colors.surface0;
+  let statusPillTextColor = "#ffffff";
   if (status === "waiting_permission") {
     statusPillText = "!";
     statusPillBg = theme.colors.statusWarning;
@@ -137,17 +142,21 @@ export const BotAvatar = memo(function BotAvatar({
   } else if (status === "error") {
     statusPillText = "!";
     statusPillBg = theme.colors.statusDanger;
-  } else if (unreadCount > 0 || status === "unread") {
-    const effectiveUnread = Math.max(1, unreadCount);
+  } else if (effectiveUnreadMessages > 0 || (status === "unread" && effectiveEvolution === 0)) {
+    const effectiveUnread = Math.max(1, effectiveUnreadMessages);
     statusPillText = effectiveUnread > 9 ? "9+" : String(effectiveUnread);
     statusPillBg = theme.colors.statusDanger;
-  } else if (status === "running") {
-    showRunningDot = true;
+  } else if (effectiveEvolution > 0) {
+    statusPillText = "✦";
+    statusPillBg = theme.colors.surface1;
+    statusPillBorder = theme.colors.accent;
+    statusPillTextColor = theme.colors.accent;
   }
 
   return (
     <View style={[styles.root, { width: size, height: size }]}>
       <Animated.View
+        testID="bot-avatar-frame"
         style={[
           styles.avatarFrame,
           {
@@ -155,9 +164,9 @@ export const BotAvatar = memo(function BotAvatar({
             height: size,
             borderRadius,
             backgroundColor: tintColor,
-            borderColor: status === "idle" ? baseColor : ringColor,
+            borderColor: ringColor,
             borderWidth,
-            opacity: status === "paused" ? 0.65 : animatedOpacity,
+            opacity: status === "paused" ? 0.6 : animatedOpacity,
           },
         ]}
       >
@@ -166,6 +175,7 @@ export const BotAvatar = memo(function BotAvatar({
 
       {showBadges && hostDotColor ? (
         <View
+          testID="bot-avatar-host-dot"
           style={[
             styles.hostDot,
             {
@@ -176,7 +186,7 @@ export const BotAvatar = memo(function BotAvatar({
         />
       ) : null}
 
-      {showBadges && pinned && !statusPillText && !showRunningDot ? (
+      {showBadges && pinned && !statusPillText ? (
         <View
           style={[
             styles.topRightBadge,
@@ -186,20 +196,8 @@ export const BotAvatar = memo(function BotAvatar({
             },
           ]}
         >
-          <Icon name="Pin" size={8} color={theme.colors.accent} />
+          <Icon name="Pin" size={9} color={theme.colors.foregroundMuted} />
         </View>
-      ) : null}
-
-      {showBadges && showRunningDot ? (
-        <View
-          style={[
-            styles.runningDot,
-            {
-              backgroundColor: theme.colors.accent,
-              borderColor: theme.colors.surface0,
-            },
-          ]}
-        />
       ) : null}
 
       {showBadges && statusPillText && statusPillBg ? (
@@ -208,26 +206,12 @@ export const BotAvatar = memo(function BotAvatar({
             styles.topRightPill,
             {
               backgroundColor: statusPillBg,
-              borderColor: theme.colors.surface0,
+              borderColor: statusPillBorder,
             },
           ]}
         >
-          <Text style={styles.topRightText}>{statusPillText}</Text>
-        </View>
-      ) : null}
-
-      {showBadges && scope ? (
-        <View
-          style={[
-            styles.scopePill,
-            {
-              backgroundColor: scope === "team" ? theme.colors.surface2 : theme.colors.surface1,
-              borderColor: theme.colors.border,
-            },
-          ]}
-        >
-          <Text style={[styles.scopeText, { color: theme.colors.foregroundMuted }]}>
-            {scope === "team" ? teamBadgeText : personalBadgeText}
+          <Text style={[styles.topRightText, { color: statusPillTextColor }]}>
+            {statusPillText}
           </Text>
         </View>
       ) : null}
@@ -250,9 +234,9 @@ const styles = StyleSheet.create({
     position: "absolute",
     top: -2,
     left: -2,
-    width: 9,
-    height: 9,
-    borderRadius: 5,
+    width: 8,
+    height: 8,
+    borderRadius: 4,
     borderWidth: 1.5,
   },
   topRightBadge: {
@@ -270,44 +254,17 @@ const styles = StyleSheet.create({
     position: "absolute",
     top: -4,
     right: -4,
-    minWidth: 15,
-    height: 15,
-    paddingHorizontal: 3,
+    minWidth: 16,
+    height: 16,
+    paddingHorizontal: 4,
     borderRadius: 8,
     borderWidth: 1.5,
     alignItems: "center",
     justifyContent: "center",
   },
-  runningDot: {
-    position: "absolute",
-    top: -2,
-    right: -2,
-    width: 9,
-    height: 9,
-    borderRadius: 5,
-    borderWidth: 1.5,
-  },
   topRightText: {
-    color: "#ffffff",
-    fontSize: 9,
+    fontSize: 10,
     fontWeight: "700",
-    lineHeight: 11,
-  },
-  scopePill: {
-    position: "absolute",
-    bottom: -3,
-    right: -3,
-    minWidth: 14,
-    height: 14,
-    paddingHorizontal: 3,
-    borderRadius: 6,
-    borderWidth: 1,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  scopeText: {
-    fontSize: 8,
-    fontWeight: "700",
-    lineHeight: 10,
+    lineHeight: 12,
   },
 });

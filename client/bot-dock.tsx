@@ -1,32 +1,42 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import {
   BOT_STARTER_TEMPLATES,
+  computeBotDockAlertSummary,
+  computeBotDockDragDrop,
+  computeBotDockReorder,
+  computeBotDockTogglePin,
   makeBotDockKey,
+  pickQuickJumpThreads,
   pickUrgentBotThreadId,
   sortBotsForDock,
   type BotAvatarPresetId,
+  type BotDockScopeFilter,
+  type BotRuntimeStatus,
   type BotRuntimeSummary,
 } from "../shared/contracts.js";
 import { deepJsonEqual } from "../shared/sidebar-model.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotEditorModal } from "./bot-editor-modal.js";
+import { BotInboxSheet } from "./bot-inbox-sheet.js";
 import { messages } from "./messages.js";
 import {
   getTeamCollabHostEntry,
   notifyTeamBotsChanged,
   openHostBotWorkbench,
   subscribeTeamBotsChanged,
+  useActiveTeamCollabBot,
   useTeamCollabHosts,
+  type BotWorkbenchInspectorTab,
 } from "./host-registry.js";
 import {
-  reorderBotKeys,
-  togglePinnedBot,
+  updateBotDockOrder,
   updateSidebarPreferences,
   useSidebarPreferenceSelector,
+  useWebBotDockDragItem,
 } from "./web.js";
 
 export interface BotDockProps {
@@ -38,20 +48,21 @@ export interface BotDockProps {
     botId: string;
     threadId?: string;
     actorMemberId?: string;
+    inspectorTab?: BotWorkbenchInspectorTab;
   }): void;
 }
 
-type DockScopeFilter = "all" | "team" | "mine";
-
 type BotStatusTranslationKey =
-  | "bots.statusWaitingPermission"
-  | "bots.statusNeedsInput"
+  | "bots.dockStatusWaitingPermission"
+  | "bots.dockStatusNeedsInput"
   | "bots.statusError"
-  | "bots.statusDelegated"
+  | "bots.dockStatusDelegated"
   | "bots.statusRunning"
   | "bots.statusUnreadCount"
   | "bots.statusUnread"
-  | "bots.statusPaused";
+  | "bots.dockStatusEvolution"
+  | "bots.statusPaused"
+  | "bots.statusIdle";
 
 interface BotDockStatusMeta {
   label: string;
@@ -71,10 +82,11 @@ function resolveBotDockStatusMeta(
   item: BotRuntimeSummary,
   t: (key: BotStatusTranslationKey, params?: Record<string, string | number>) => string,
   theme: PluginTheme,
-): BotDockStatusMeta | null {
+): BotDockStatusMeta {
+  const alerts = computeBotDockAlertSummary([item]);
   if (item.status === "waiting_permission") {
     return {
-      label: t("bots.statusWaitingPermission"),
+      label: t("bots.dockStatusWaitingPermission"),
       color: theme.colors.statusWarning,
       pillText: "!",
       pillBg: theme.colors.statusWarning,
@@ -84,7 +96,7 @@ function resolveBotDockStatusMeta(
   }
   if (item.status === "needs_input") {
     return {
-      label: t("bots.statusNeedsInput"),
+      label: t("bots.dockStatusNeedsInput"),
       color: theme.colors.statusWarning,
       pillText: "?",
       pillBg: theme.colors.statusWarning,
@@ -104,28 +116,49 @@ function resolveBotDockStatusMeta(
   }
   if (item.status === "running") {
     const label =
-      (item.delegatedRunningCount ?? 0) > 0 ? t("bots.statusDelegated") : t("bots.statusRunning");
+      (item.delegatedRunningCount ?? 0) > 0
+        ? t("bots.dockStatusDelegated")
+        : t("bots.statusRunning");
+    const hasUnreadMsg = alerts.unreadMessageCount > 0;
+    const hasEvolutionOnly = !hasUnreadMsg && alerts.evolutionCount > 0;
+    let pillText: string | null = null;
+    let pillBg: string | null = null;
+    if (hasUnreadMsg) {
+      pillText = formatUnreadPillCount(alerts.unreadMessageCount);
+      pillBg = theme.colors.statusDanger;
+    } else if (hasEvolutionOnly) {
+      pillText = "✦";
+      pillBg = theme.colors.accent;
+    }
     return {
       label,
       color: theme.colors.accent,
-      pillText: item.unreadCount > 0 ? formatUnreadPillCount(item.unreadCount) : null,
-      pillBg: item.unreadCount > 0 ? theme.colors.statusDanger : null,
+      pillText,
+      pillBg,
       chipBorderColor: theme.colors.accent,
       dotColor: theme.colors.accent,
     };
   }
-  if (item.status === "unread" || item.unreadCount > 0) {
-    const label =
-      item.unreadCount > 1
-        ? t("bots.statusUnreadCount", { count: item.unreadCount })
-        : t("bots.statusUnread");
+  if (alerts.unreadMessageCount > 0 || (item.status === "unread" && alerts.evolutionCount === 0)) {
+    const count = Math.max(1, alerts.unreadMessageCount);
+    const label = count > 1 ? t("bots.statusUnreadCount", { count }) : t("bots.statusUnread");
     return {
       label,
-      color: theme.colors.accent,
-      pillText: formatUnreadPillCount(item.unreadCount),
+      color: theme.colors.statusDanger,
+      pillText: formatUnreadPillCount(count),
       pillBg: theme.colors.statusDanger,
-      chipBorderColor: theme.colors.accent,
+      chipBorderColor: theme.colors.statusDanger,
       dotColor: theme.colors.statusDanger,
+    };
+  }
+  if (alerts.evolutionCount > 0) {
+    return {
+      label: t("bots.dockStatusEvolution", { count: alerts.evolutionCount }),
+      color: theme.colors.accent,
+      pillText: "✦",
+      pillBg: theme.colors.accent,
+      chipBorderColor: theme.colors.accent,
+      dotColor: theme.colors.accent,
     };
   }
   if (item.status === "paused") {
@@ -138,23 +171,195 @@ function resolveBotDockStatusMeta(
       dotColor: theme.colors.foregroundMuted,
     };
   }
+  return {
+    label: t("bots.statusIdle"),
+    color: theme.colors.foregroundMuted,
+    pillText: null,
+    pillBg: null,
+    chipBorderColor: theme.colors.border,
+    dotColor: null,
+  };
+}
+
+function resolveThreadDotColor(
+  status: BotRuntimeStatus | undefined,
+  unread: boolean | undefined,
+  theme: PluginTheme,
+): string | null {
+  if (status === "waiting_permission" || status === "needs_input") {
+    return theme.colors.statusWarning;
+  }
+  if (status === "error") {
+    return theme.colors.statusDanger;
+  }
+  if (status === "running") {
+    return theme.colors.accent;
+  }
+  if (status === "unread" || unread) {
+    return theme.colors.statusDanger;
+  }
   return null;
+}
+
+interface BotDockTileProps {
+  item: BotRuntimeSummary;
+  dockKey: string;
+  tileWidth: number;
+  isPinned: boolean;
+  isActive: boolean;
+  isMultiHost: boolean;
+  dragEnabled: boolean;
+  showMoreButton: boolean;
+  theme: PluginTheme;
+  statusMeta: BotDockStatusMeta;
+  actionsA11yLabel: string;
+  onPress(): void;
+  onOpenMenu(): void;
+  onDrop(fromDockKey: string, targetKey: string, position: "before" | "after"): void;
+}
+
+function BotDockTile({
+  item,
+  dockKey,
+  tileWidth,
+  isPinned,
+  isActive,
+  isMultiHost,
+  dragEnabled,
+  showMoreButton,
+  theme,
+  statusMeta,
+  actionsA11yLabel,
+  onPress,
+  onOpenMenu,
+  onDrop,
+}: BotDockTileProps) {
+  const dragItem = useWebBotDockDragItem({
+    enabled: dragEnabled,
+    dockKey,
+    label: item.bot.name,
+    onDrop: (fromDockKey, position) => onDrop(fromDockKey, dockKey, position),
+  });
+  const [moreFocused, setMoreFocused] = useState(false);
+  const displayName = item.bot.shortName || item.bot.name;
+  const itemAlerts = computeBotDockAlertSummary([item]);
+  const revealMoreBtn = Platform.OS === "web" ? dragItem.isRevealed || moreFocused : showMoreButton;
+
+  return (
+    <View
+      ref={dragItem.ref}
+      style={[
+        styles.botTileWrap,
+        { width: tileWidth },
+        isActive
+          ? {
+              backgroundColor: theme.colors.surface2,
+              borderColor: theme.colors.border,
+            }
+          : {
+              borderColor: "transparent",
+            },
+        dragItem.isDragging ? styles.tileDragging : null,
+      ]}
+    >
+      {dragItem.dropIndicatorPosition === "before" ? (
+        <View
+          style={[
+            styles.dropIndicator,
+            styles.dropIndicatorLeft,
+            { backgroundColor: theme.colors.accent },
+          ]}
+        />
+      ) : null}
+      {dragItem.dropIndicatorPosition === "after" ? (
+        <View
+          style={[
+            styles.dropIndicator,
+            styles.dropIndicatorRight,
+            { backgroundColor: theme.colors.accent },
+          ]}
+        />
+      ) : null}
+
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={item.bot.name}
+        accessibilityHint={statusMeta.label}
+        accessibilityState={{ selected: isActive }}
+        onPress={onPress}
+        onLongPress={onOpenMenu}
+        style={({ pressed }) => [styles.botTileMain, pressed ? styles.pressedDim : null]}
+      >
+        <BotAvatar
+          avatar={item.bot.avatar}
+          avatarDataUri={item.avatarDataUri}
+          size={32}
+          status={item.status}
+          hostId={item.hostId}
+          showHostDot={isMultiHost}
+          unreadCount={item.unreadCount}
+          unreadMessageCount={itemAlerts.unreadMessageCount}
+          evolutionCount={itemAlerts.evolutionCount}
+          pinned={isPinned}
+          theme={theme}
+        />
+        <Text numberOfLines={1} style={[styles.botTileName, { color: theme.colors.foreground }]}>
+          {displayName}
+        </Text>
+        <Text numberOfLines={1} style={[styles.botTileStatus, { color: statusMeta.color }]}>
+          {statusMeta.label}
+        </Text>
+      </Pressable>
+
+      {isActive ? (
+        <View
+          testID="bot-tile-active-bar"
+          style={[styles.activeIndicatorBar, { backgroundColor: theme.colors.accent }]}
+        />
+      ) : null}
+
+      {showMoreButton ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={actionsA11yLabel}
+          onPress={onOpenMenu}
+          onFocus={() => setMoreFocused(true)}
+          onBlur={() => setMoreFocused(false)}
+          hitSlop={4}
+          style={[
+            styles.tileMoreBtn,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.border,
+              opacity: revealMoreBtn ? 1 : 0,
+            },
+          ]}
+        >
+          <Icon name="MoreHorizontal" size={12} color={theme.colors.foregroundMuted} />
+        </Pressable>
+      ) : null}
+    </View>
+  );
 }
 
 export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: BotDockProps) {
   const { t } = useTranslation(messages);
   const toast = useToast();
   const hosts = useTeamCollabHosts();
+  const activeBot = useActiveTeamCollabBot();
 
   const botDockCollapsed = useSidebarPreferenceSelector((p) => p.botDockCollapsed);
   const botDockDismissed = useSidebarPreferenceSelector((p) => p.botDockDismissed);
+  const scopeFilter = useSidebarPreferenceSelector((p) => p.botDockScopeFilter);
   const pinnedBotKeys = useSidebarPreferenceSelector((p) => p.pinnedBotKeys);
   const botOrder = useSidebarPreferenceSelector((p) => p.botOrder);
 
-  const [scopeFilter, setScopeFilter] = useState<DockScopeFilter>("all");
   const [summaries, setSummaries] = useState<BotRuntimeSummary[]>([]);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [dockWidth, setDockWidth] = useState(0);
 
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [dockMenuOpen, setDockMenuOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editorTemplateId, setEditorTemplateId] = useState<BotAvatarPresetId>("conductor");
   const [editingSummary, setEditingSummary] = useState<BotRuntimeSummary | null>(null);
@@ -221,13 +426,54 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
     );
   }, [sortedBots, scopeFilter, actorMemberId]);
 
-  const openBot = useCallback(
-    (item: BotRuntimeSummary, threadId?: string) => {
+  const alertSummary = useMemo(() => computeBotDockAlertSummary(summaries), [summaries]);
+  const delegatedRunningTotal = useMemo(
+    () => summaries.reduce((acc, s) => acc + (s.delegatedRunningCount ?? 0), 0),
+    [summaries],
+  );
+  const threadTitleSignature = useMemo(
+    () =>
+      summaries
+        .map((s) => `${s.bot.id}:${s.threads.map((t) => `${t.threadId}=${t.title}`).join(",")}`)
+        .join("|"),
+    [summaries],
+  );
+  const alertSignature = `${alertSummary.interventionCount}:${alertSummary.unreadMessageCount}:${alertSummary.evolutionCount}:${delegatedRunningTotal}:${summaries.length}:${threadTitleSignature}`;
+
+  const handleDockLayout = useCallback((event: LayoutChangeEvent) => {
+    const nextWidth = Math.round(event.nativeEvent.layout.width);
+    setDockWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+  }, []);
+
+  const setScopeFilter = useCallback((nextFilter: BotDockScopeFilter) => {
+    updateSidebarPreferences({ botDockScopeFilter: nextFilter });
+  }, []);
+
+  const cycleScopeFilter = useCallback(() => {
+    let nextFilter: BotDockScopeFilter = "all";
+    if (scopeFilter === "all") nextFilter = "team";
+    else if (scopeFilter === "team") nextFilter = "mine";
+    setScopeFilter(nextFilter);
+  }, [scopeFilter, setScopeFilter]);
+
+  const openBotTarget = useCallback(
+    (params: {
+      hostId: string;
+      botId: string;
+      threadId?: string;
+      inspectorTab?: BotWorkbenchInspectorTab;
+    }) => {
+      const matchedItem = summaries.find(
+        (s) => s.hostId === params.hostId && s.bot.id === params.botId,
+      );
+      const resolvedThreadId =
+        params.threadId ?? (matchedItem ? pickUrgentBotThreadId(matchedItem.threads) : undefined);
       const target = {
-        hostId: item.hostId,
-        botId: item.bot.id,
-        threadId: threadId ?? pickUrgentBotThreadId(item.threads),
+        hostId: params.hostId,
+        botId: params.botId,
+        ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
         ...(actorMemberId ? { actorMemberId } : {}),
+        ...(params.inspectorTab ? { inspectorTab: params.inspectorTab } : {}),
       };
       if (onOpenBot) {
         onOpenBot(target);
@@ -235,7 +481,18 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
       }
       openHostBotWorkbench(target);
     },
-    [actorMemberId, onOpenBot],
+    [actorMemberId, onOpenBot, summaries],
+  );
+
+  const openBot = useCallback(
+    (item: BotRuntimeSummary, threadId?: string) => {
+      openBotTarget({
+        hostId: item.hostId,
+        botId: item.bot.id,
+        threadId: threadId ?? pickUrgentBotThreadId(item.threads),
+      });
+    },
+    [openBotTarget],
   );
 
   const openCreateWizard = useCallback((templateId: BotAvatarPresetId = "conductor") => {
@@ -244,22 +501,84 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
     setEditorOpen(true);
   }, []);
 
-  const handleMoveBot = useCallback(
-    (item: BotRuntimeSummary, delta: -1 | 1) => {
-      const keys = sortedBots.map((s) => makeBotDockKey(s.hostId, s.bot.id));
+  const sortedDockKeys = useMemo(
+    () => sortedBots.map((s) => makeBotDockKey(s.hostId, s.bot.id)),
+    [sortedBots],
+  );
+  const filteredDockKeys = useMemo(
+    () => filteredBots.map((s) => makeBotDockKey(s.hostId, s.bot.id)),
+    [filteredBots],
+  );
+
+  const handleTogglePin = useCallback(
+    (item: BotRuntimeSummary) => {
       const targetKey = makeBotDockKey(item.hostId, item.bot.id);
-      const idx = keys.indexOf(targetKey);
-      const nextIdx = idx + delta;
-      if (idx === -1 || nextIdx < 0 || nextIdx >= keys.length) {
-        return;
-      }
-      const nextKeys = [...keys];
-      const [moved] = nextKeys.splice(idx, 1);
-      nextKeys.splice(nextIdx, 0, moved);
-      reorderBotKeys(nextKeys);
+      const next = computeBotDockTogglePin({
+        sortedKeys: sortedDockKeys,
+        pinnedKeys: pinnedBotKeys,
+        existingOrder: botOrder,
+        targetKey,
+      });
+      updateBotDockOrder(next.pinnedBotKeys, next.botOrder);
       setMenuTarget(null);
     },
-    [sortedBots],
+    [botOrder, pinnedBotKeys, sortedDockKeys],
+  );
+
+  const handleMoveBot = useCallback(
+    (item: BotRuntimeSummary, delta: -1 | 1) => {
+      const targetKey = makeBotDockKey(item.hostId, item.bot.id);
+      if (scopeFilter === "all") {
+        const idx = sortedDockKeys.indexOf(targetKey);
+        const nextIdx = idx + delta;
+        if (idx === -1 || nextIdx < 0 || nextIdx >= sortedDockKeys.length) {
+          return;
+        }
+        const next = computeBotDockReorder({
+          sortedKeys: sortedDockKeys,
+          pinnedKeys: pinnedBotKeys,
+          existingOrder: botOrder,
+          targetKey,
+          targetIndex: nextIdx,
+        });
+        updateBotDockOrder(next.pinnedBotKeys, next.botOrder);
+        setMenuTarget(null);
+        return;
+      }
+
+      const fIdx = filteredDockKeys.indexOf(targetKey);
+      const neighborIdx = fIdx + delta;
+      if (fIdx === -1 || neighborIdx < 0 || neighborIdx >= filteredDockKeys.length) {
+        return;
+      }
+      const neighborKey = filteredDockKeys[neighborIdx]!;
+      const next = computeBotDockDragDrop({
+        sortedKeys: sortedDockKeys,
+        pinnedKeys: pinnedBotKeys,
+        existingOrder: botOrder,
+        sourceKey: targetKey,
+        targetKey: neighborKey,
+        position: delta < 0 ? "before" : "after",
+      });
+      updateBotDockOrder(next.pinnedBotKeys, next.botOrder);
+      setMenuTarget(null);
+    },
+    [botOrder, filteredDockKeys, pinnedBotKeys, scopeFilter, sortedDockKeys],
+  );
+
+  const handleDropBot = useCallback(
+    (sourceKey: string, targetKey: string, position: "before" | "after") => {
+      const next = computeBotDockDragDrop({
+        sortedKeys: sortedDockKeys,
+        pinnedKeys: pinnedBotKeys,
+        existingOrder: botOrder,
+        sourceKey,
+        targetKey,
+        position,
+      });
+      updateBotDockOrder(next.pinnedBotKeys, next.botOrder);
+    },
+    [botOrder, pinnedBotKeys, sortedDockKeys],
   );
 
   const handleNewThreadFromMenu = useCallback(
@@ -308,184 +627,474 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
     return null;
   }
 
-  const pinnedSet = new Set(pinnedBotKeys);
-  const teamBadgeText = t("bots.scopeTeam").slice(0, 1);
-  const personalBadgeText = t("bots.scopePersonal").slice(0, 1);
-
-  const renderModals = () => (
-    <>
-      <BotEditorModal
-        open={editorOpen}
-        onOpenChange={setEditorOpen}
-        theme={theme}
-        actorMemberId={actorMemberId}
-        defaultHostId={capableHosts[0]?.hostId ?? null}
-        initialTemplateId={editorTemplateId}
-        editingSummary={editingSummary}
-        onSaved={(summary) => {
-          if (!editingSummary) {
-            openBot(summary);
-          }
-        }}
-      />
-
-      <Modal
-        open={Boolean(menuTarget)}
-        onOpenChange={(next) => {
-          if (!next) setMenuTarget(null);
-        }}
-        title={menuTarget?.bot.name ?? t("bots.dockTitle")}
-        icon={<Icon name="Bot" size={16} color={theme.colors.accent} />}
-      >
-        <Modal.Content>
-          {menuTarget ? (
-            <View style={styles.menuList}>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => {
-                  const target = menuTarget;
-                  setMenuTarget(null);
-                  openBot(target);
-                }}
-                style={[styles.menuRow, { borderColor: theme.colors.border }]}
-              >
-                <Icon name="MessageSquare" size={14} color={theme.colors.foreground} />
-                <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
-                  {t("bots.menuOpenWorkbench")}
-                </Text>
-              </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => void handleNewThreadFromMenu(menuTarget)}
-                style={[styles.menuRow, { borderColor: theme.colors.border }]}
-              >
-                <Icon name="PlusCircle" size={14} color={theme.colors.foreground} />
-                <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
-                  {t("bots.menuNewThread")}
-                </Text>
-              </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => {
-                  togglePinnedBot(makeBotDockKey(menuTarget.hostId, menuTarget.bot.id));
-                  setMenuTarget(null);
-                }}
-                style={[styles.menuRow, { borderColor: theme.colors.border }]}
-              >
-                <Icon name="Pin" size={14} color={theme.colors.foreground} />
-                <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
-                  {pinnedSet.has(makeBotDockKey(menuTarget.hostId, menuTarget.bot.id))
-                    ? t("bots.menuUnpin")
-                    : t("bots.menuPin")}
-                </Text>
-              </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => handleMoveBot(menuTarget, -1)}
-                style={[styles.menuRow, { borderColor: theme.colors.border }]}
-              >
-                <Icon name="ArrowLeft" size={14} color={theme.colors.foreground} />
-                <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
-                  {t("bots.menuMoveLeft")}
-                </Text>
-              </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => handleMoveBot(menuTarget, 1)}
-                style={[styles.menuRow, { borderColor: theme.colors.border }]}
-              >
-                <Icon name="ArrowRight" size={14} color={theme.colors.foreground} />
-                <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
-                  {t("bots.menuMoveRight")}
-                </Text>
-              </Pressable>
-
-              {menuTarget.canEdit ? (
-                <>
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => {
-                      setEditingSummary(menuTarget);
-                      setMenuTarget(null);
-                      setEditorOpen(true);
-                    }}
-                    style={[styles.menuRow, { borderColor: theme.colors.border }]}
-                  >
-                    <Icon name="Settings" size={14} color={theme.colors.foreground} />
-                    <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
-                      {t("bots.menuEdit")}
-                    </Text>
-                  </Pressable>
-
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => {
-                      setConfirmDeleteTarget(menuTarget);
-                      setMenuTarget(null);
-                    }}
-                    style={[styles.menuRow, { borderColor: theme.colors.border }]}
-                  >
-                    <Icon name="Trash2" size={14} color={theme.colors.statusDanger} />
-                    <Text style={[styles.menuLabel, { color: theme.colors.statusDanger }]}>
-                      {t("bots.menuDelete")}
-                    </Text>
-                  </Pressable>
-                </>
-              ) : null}
-            </View>
-          ) : null}
-        </Modal.Content>
-      </Modal>
-
-      <Modal
-        open={Boolean(confirmDeleteTarget)}
-        onOpenChange={(next) => {
-          if (!next) setConfirmDeleteTarget(null);
-        }}
-        title={t("bots.menuDelete")}
-        icon={<Icon name="Trash2" size={16} color={theme.colors.statusDanger} />}
-      >
-        <Modal.Content>
-          <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>
-            {t("bots.menuDeleteConfirm", { name: confirmDeleteTarget?.bot.name ?? "" })}
-          </Text>
-          <View style={styles.confirmRow}>
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setConfirmDeleteTarget(null)}
-              style={[
-                styles.confirmBtn,
-                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-              ]}
-            >
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
-                {t("bots.cancelAction")}
-              </Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => void handleConfirmDelete()}
-              style={[
-                styles.confirmBtn,
-                {
-                  backgroundColor: theme.colors.statusDanger,
-                  borderColor: theme.colors.statusDanger,
-                },
-              ]}
-            >
-              <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "600" }}>
-                {t("bots.deleteAction")}
-              </Text>
-            </Pressable>
-          </View>
-        </Modal.Content>
-      </Modal>
-    </>
+  const isMultiHost = useMemo(
+    () => capableHosts.length > 1 || new Set(summaries.map((s) => s.hostId)).size > 1,
+    [capableHosts.length, summaries],
   );
+
+  const pinnedSet = new Set(pinnedBotKeys);
+
+  let scopeLabel = t("bots.filterAll");
+  if (scopeFilter === "team") {
+    scopeLabel = t("bots.filterTeam");
+  } else if (scopeFilter === "mine") {
+    scopeLabel = t("bots.filterMine");
+  }
+
+  const effectiveWidth = dockWidth > 0 ? dockWidth : 280;
+  const availableWidth = Math.max(0, effectiveWidth - 24);
+  const isWideDock = availableWidth >= 266;
+  const tileWidth = isWideDock ? 50 : 46;
+  const tileGap = 4;
+  const slotCount = Math.max(3, Math.floor((availableWidth + tileGap) / (tileWidth + tileGap)));
+  const hasExpandedOverflow = filteredBots.length > slotCount;
+  const visibleExpandedBots = hasExpandedOverflow
+    ? filteredBots.slice(0, slotCount - 1)
+    : filteredBots;
+  const expandedOverflowCount = hasExpandedOverflow
+    ? filteredBots.length - visibleExpandedBots.length
+    : 0;
+  const showInlineNewTile = !hasExpandedOverflow && filteredBots.length < slotCount;
+
+  const compactCapacity = Math.max(3, Math.floor((effectiveWidth - 110) / 72));
+  const compactVisibleBots = isCompactOrTouch
+    ? filteredBots.slice(0, compactCapacity)
+    : filteredBots;
+  const compactOverflowCount = isCompactOrTouch
+    ? Math.max(0, filteredBots.length - compactVisibleBots.length)
+    : Math.max(0, filteredBots.length - compactCapacity);
+
+  const renderAlertBadges = () => {
+    if (alertSummary.totalAttentionCount === 0) {
+      return null;
+    }
+    return (
+      <View style={styles.alertPillsRow}>
+        {alertSummary.interventionCount > 0 ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("bots.alertInterventionBadge", {
+              count: alertSummary.interventionCount,
+            })}
+            onPress={() => setInboxOpen(true)}
+            hitSlop={4}
+            style={[
+              styles.alertPill,
+              {
+                backgroundColor: theme.colors.surface1,
+                borderColor: theme.colors.statusWarning,
+              },
+            ]}
+          >
+            <Text style={[styles.alertPillText, { color: theme.colors.statusWarning }]}>
+              ! {alertSummary.interventionCount}
+            </Text>
+          </Pressable>
+        ) : null}
+
+        {alertSummary.unreadMessageCount > 0 ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("bots.alertUnreadBadge", {
+              count: alertSummary.unreadMessageCount,
+            })}
+            onPress={() => setInboxOpen(true)}
+            hitSlop={4}
+            style={[
+              styles.alertPill,
+              {
+                backgroundColor: theme.colors.statusDanger,
+                borderColor: theme.colors.statusDanger,
+              },
+            ]}
+          >
+            <Text style={[styles.alertPillText, { color: "#ffffff" }]}>
+              {alertSummary.unreadMessageCount > 9 ? "9+" : alertSummary.unreadMessageCount}
+            </Text>
+          </Pressable>
+        ) : null}
+
+        {alertSummary.evolutionCount > 0 ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("bots.alertEvolutionBadge", {
+              count: alertSummary.evolutionCount,
+            })}
+            onPress={() => setInboxOpen(true)}
+            hitSlop={4}
+            style={[
+              styles.alertPill,
+              {
+                backgroundColor: theme.colors.surface1,
+                borderColor: theme.colors.accent,
+              },
+            ]}
+          >
+            <Text style={[styles.alertPillText, { color: theme.colors.accent }]}>
+              ✦ {alertSummary.evolutionCount}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+    );
+  };
+
+  const renderModals = () => {
+    const menuQuickThreads = menuTarget ? pickQuickJumpThreads(menuTarget.threads, 3) : [];
+    return (
+      <>
+        <BotInboxSheet
+          open={inboxOpen}
+          onOpenChange={setInboxOpen}
+          theme={theme}
+          actorMemberId={actorMemberId}
+          summaries={sortedBots}
+          pinnedBotKeys={pinnedBotKeys}
+          botOrder={botOrder}
+          activeBot={activeBot}
+          scopeFilter={scopeFilter}
+          onChangeScopeFilter={setScopeFilter}
+          alertSignature={alertSignature}
+          onOpenTarget={openBotTarget}
+          onTogglePin={handleTogglePin}
+          onMoveBot={handleMoveBot}
+          onOpenMenu={(item) => setMenuTarget(item)}
+          onCreateBot={() => openCreateWizard("conductor")}
+        />
+
+        <Modal
+          open={dockMenuOpen}
+          onOpenChange={setDockMenuOpen}
+          title={t("bots.dockMenuTitle")}
+          icon={<Icon name="SlidersHorizontal" size={16} color={theme.colors.foregroundMuted} />}
+        >
+          <Modal.Content>
+            <View style={styles.menuList}>
+              <Text style={[styles.menuSectionLabel, { color: theme.colors.foregroundMuted }]}>
+                {t("bots.dockFilterSection")}
+              </Text>
+              <View style={styles.dockFilterRow}>
+                {(["all", "team", "mine"] as const).map((nextFilter) => {
+                  const active = scopeFilter === nextFilter;
+                  let filterText = t("bots.filterMine");
+                  if (nextFilter === "all") {
+                    filterText = t("bots.filterAll");
+                  } else if (nextFilter === "team") {
+                    filterText = t("bots.filterTeam");
+                  }
+                  return (
+                    <Pressable
+                      key={nextFilter}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      onPress={() => {
+                        setScopeFilter(nextFilter);
+                        setDockMenuOpen(false);
+                      }}
+                      style={[
+                        styles.dockFilterOptionBtn,
+                        {
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          fontWeight: active ? "600" : "500",
+                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {filterText}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <Text style={[styles.menuSectionLabel, { color: theme.colors.foregroundMuted }]}>
+                {t("bots.dockActionsSection")}
+              </Text>
+
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  setDockMenuOpen(false);
+                  openCreateWizard("conductor");
+                }}
+                style={[styles.menuRow, { borderColor: theme.colors.border }]}
+              >
+                <Icon name="Plus" size={14} color={theme.colors.foreground} />
+                <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
+                  {t("bots.newBotTitle")}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  setDockMenuOpen(false);
+                  setInboxOpen(true);
+                }}
+                style={[styles.menuRow, { borderColor: theme.colors.border }]}
+              >
+                <Icon name="Inbox" size={14} color={theme.colors.foreground} />
+                <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
+                  {t("bots.inboxOpenAllAction")}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  setDockMenuOpen(false);
+                  updateSidebarPreferences({ botDockCollapsed: !botDockCollapsed });
+                }}
+                style={[styles.menuRow, { borderColor: theme.colors.border }]}
+              >
+                <Icon
+                  name={botDockCollapsed ? "ChevronDown" : "ChevronUp"}
+                  size={14}
+                  color={theme.colors.foreground}
+                />
+                <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
+                  {botDockCollapsed ? t("bots.expandDock") : t("bots.collapseDock")}
+                </Text>
+              </Pressable>
+            </View>
+          </Modal.Content>
+        </Modal>
+
+        <BotEditorModal
+          open={editorOpen}
+          onOpenChange={setEditorOpen}
+          theme={theme}
+          actorMemberId={actorMemberId}
+          defaultHostId={capableHosts[0]?.hostId ?? null}
+          initialTemplateId={editorTemplateId}
+          editingSummary={editingSummary}
+          onSaved={(summary) => {
+            if (!editingSummary) {
+              openBot(summary);
+            }
+          }}
+        />
+
+        <Modal
+          open={Boolean(menuTarget)}
+          onOpenChange={(next) => {
+            if (!next) setMenuTarget(null);
+          }}
+          title={menuTarget?.bot.name ?? t("bots.dockTitle")}
+          icon={<Icon name="Bot" size={16} color={theme.colors.accent} />}
+        >
+          <Modal.Content>
+            {menuTarget ? (
+              <View style={styles.menuList}>
+                {menuQuickThreads.length > 0 ? (
+                  <View
+                    style={[
+                      styles.menuQuickThreadsBox,
+                      {
+                        backgroundColor: theme.colors.surface1,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.menuQuickThreadsTitle,
+                        { color: theme.colors.foregroundMuted },
+                      ]}
+                    >
+                      {t("bots.quickJumpThreadsTitle")}
+                    </Text>
+                    <View style={styles.menuQuickThreadsRow}>
+                      {menuQuickThreads.map((thr) => {
+                        const dotColor = resolveThreadDotColor(thr.liveStatus, thr.unread, theme);
+                        return (
+                          <Pressable
+                            key={thr.threadId}
+                            accessibilityRole="button"
+                            onPress={() => {
+                              const target = menuTarget;
+                              setMenuTarget(null);
+                              openBot(target, thr.threadId);
+                            }}
+                            style={[
+                              styles.menuQuickThreadChip,
+                              {
+                                backgroundColor: theme.colors.surface0,
+                                borderColor: dotColor ?? theme.colors.border,
+                              },
+                            ]}
+                          >
+                            {dotColor ? (
+                              <View
+                                style={[styles.quickThreadDot, { backgroundColor: dotColor }]}
+                              />
+                            ) : null}
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                styles.menuQuickThreadText,
+                                { color: theme.colors.foreground },
+                              ]}
+                            >
+                              {thr.title}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+                ) : null}
+
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    const target = menuTarget;
+                    setMenuTarget(null);
+                    openBot(target);
+                  }}
+                  style={[styles.menuRow, { borderColor: theme.colors.border }]}
+                >
+                  <Icon name="MessageSquare" size={14} color={theme.colors.foreground} />
+                  <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
+                    {t("bots.menuOpenWorkbench")}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => void handleNewThreadFromMenu(menuTarget)}
+                  style={[styles.menuRow, { borderColor: theme.colors.border }]}
+                >
+                  <Icon name="PlusCircle" size={14} color={theme.colors.foreground} />
+                  <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
+                    {t("bots.menuNewThread")}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => handleTogglePin(menuTarget)}
+                  style={[styles.menuRow, { borderColor: theme.colors.border }]}
+                >
+                  <Icon name="Pin" size={14} color={theme.colors.foreground} />
+                  <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
+                    {pinnedSet.has(makeBotDockKey(menuTarget.hostId, menuTarget.bot.id))
+                      ? t("bots.menuUnpin")
+                      : t("bots.menuPin")}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => handleMoveBot(menuTarget, -1)}
+                  style={[styles.menuRow, { borderColor: theme.colors.border }]}
+                >
+                  <Icon name="ArrowLeft" size={14} color={theme.colors.foreground} />
+                  <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
+                    {t("bots.menuMoveLeft")}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => handleMoveBot(menuTarget, 1)}
+                  style={[styles.menuRow, { borderColor: theme.colors.border }]}
+                >
+                  <Icon name="ArrowRight" size={14} color={theme.colors.foreground} />
+                  <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
+                    {t("bots.menuMoveRight")}
+                  </Text>
+                </Pressable>
+
+                {menuTarget.canEdit ? (
+                  <>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setEditingSummary(menuTarget);
+                        setMenuTarget(null);
+                        setEditorOpen(true);
+                      }}
+                      style={[styles.menuRow, { borderColor: theme.colors.border }]}
+                    >
+                      <Icon name="Settings" size={14} color={theme.colors.foreground} />
+                      <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
+                        {t("bots.menuEdit")}
+                      </Text>
+                    </Pressable>
+
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setConfirmDeleteTarget(menuTarget);
+                        setMenuTarget(null);
+                      }}
+                      style={[styles.menuRow, { borderColor: theme.colors.border }]}
+                    >
+                      <Icon name="Trash2" size={14} color={theme.colors.statusDanger} />
+                      <Text style={[styles.menuLabel, { color: theme.colors.statusDanger }]}>
+                        {t("bots.menuDelete")}
+                      </Text>
+                    </Pressable>
+                  </>
+                ) : null}
+              </View>
+            ) : null}
+          </Modal.Content>
+        </Modal>
+
+        <Modal
+          open={Boolean(confirmDeleteTarget)}
+          onOpenChange={(next) => {
+            if (!next) setConfirmDeleteTarget(null);
+          }}
+          title={t("bots.menuDelete")}
+          icon={<Icon name="Trash2" size={16} color={theme.colors.statusDanger} />}
+        >
+          <Modal.Content>
+            <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>
+              {t("bots.menuDeleteConfirm", { name: confirmDeleteTarget?.bot.name ?? "" })}
+            </Text>
+            <View style={styles.confirmRow}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setConfirmDeleteTarget(null)}
+                style={[
+                  styles.confirmBtn,
+                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                ]}
+              >
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+                  {t("bots.cancelAction")}
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => void handleConfirmDelete()}
+                style={[
+                  styles.confirmBtn,
+                  {
+                    backgroundColor: theme.colors.statusDanger,
+                    borderColor: theme.colors.statusDanger,
+                  },
+                ]}
+              >
+                <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "600" }}>
+                  {t("bots.deleteAction")}
+                </Text>
+              </Pressable>
+            </View>
+          </Modal.Content>
+        </Modal>
+      </>
+    );
+  };
 
   // Empty state: compact starter bar (zero fixed slots; user creates any bot on demand)
   if (summaries.length === 0) {
@@ -494,6 +1103,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
     }
     return (
       <View
+        onLayout={handleDockLayout}
         style={[
           styles.dockContainer,
           {
@@ -567,10 +1177,11 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
     );
   }
 
-  // Collapsed 1-line compact strip
-  if (botDockCollapsed) {
+  // Collapsed or mobile compact 1-line strip
+  if (isCompactOrTouch || botDockCollapsed) {
     return (
       <View
+        onLayout={handleDockLayout}
         style={[
           styles.dockContainer,
           {
@@ -580,32 +1191,65 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
         ]}
       >
         <View style={styles.collapsedRow}>
-          <Text style={[styles.dockHeaderTitle, { color: theme.colors.foregroundMuted }]}>
-            {t("bots.dockTitle")}
-          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("bots.openInboxA11y")}
+            onPress={() => setInboxOpen(true)}
+            hitSlop={4}
+            style={styles.compactTitleBtn}
+          >
+            <Text style={[styles.dockHeaderTitle, { color: theme.colors.foregroundMuted }]}>
+              {t("bots.dockTitle")}
+            </Text>
+          </Pressable>
+
+          {renderAlertBadges()}
+
+          {scopeFilter !== "all" ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={cycleScopeFilter}
+              hitSlop={4}
+              style={[
+                styles.scopeChip,
+                {
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.border,
+                },
+              ]}
+            >
+              <Text style={[styles.scopeChipText, { color: theme.colors.foregroundMuted }]}>
+                {scopeLabel}
+              </Text>
+            </Pressable>
+          ) : null}
+
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
             style={styles.horizontalScroll}
             contentContainerStyle={styles.collapsedChipsContent}
           >
-            {filteredBots.map((item) => {
+            {compactVisibleBots.map((item) => {
               const dockKey = makeBotDockKey(item.hostId, item.bot.id);
               const label = item.bot.shortName || item.bot.name;
               const statusMeta = resolveBotDockStatusMeta(item, t, theme);
+              const isActive =
+                activeBot?.hostId === item.hostId && activeBot?.botId === item.bot.id;
               return (
                 <Pressable
                   key={dockKey}
                   accessibilityRole="button"
                   accessibilityLabel={item.bot.name}
-                  accessibilityHint={statusMeta?.label}
+                  accessibilityHint={statusMeta.label}
+                  accessibilityState={{ selected: isActive }}
                   onPress={() => openBot(item)}
                   onLongPress={() => setMenuTarget(item)}
                   style={[
                     styles.compactChip,
                     {
-                      backgroundColor: theme.colors.surface1,
-                      borderColor: statusMeta ? statusMeta.chipBorderColor : theme.colors.border,
+                      backgroundColor: isActive ? theme.colors.surface2 : theme.colors.surface1,
+                      borderColor: isActive ? theme.colors.accent : statusMeta.chipBorderColor,
                     },
                   ]}
                 >
@@ -623,14 +1267,14 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
                   >
                     {label}
                   </Text>
-                  {statusMeta?.pillText && statusMeta.pillBg ? (
+                  {statusMeta.pillText && statusMeta.pillBg ? (
                     <View
                       style={[styles.compactStatusPill, { backgroundColor: statusMeta.pillBg }]}
                     >
                       <Text style={styles.compactStatusPillText}>{statusMeta.pillText}</Text>
                     </View>
                   ) : null}
-                  {!statusMeta?.pillText && statusMeta?.dotColor ? (
+                  {!statusMeta.pillText && statusMeta.dotColor ? (
                     <View
                       style={[styles.compactStatusDot, { backgroundColor: statusMeta.dotColor }]}
                     />
@@ -639,27 +1283,50 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
               );
             })}
           </ScrollView>
+
+          {compactOverflowCount > 0 || alertSummary.totalAttentionCount > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("bots.openInboxA11y")}
+              onPress={() => setInboxOpen(true)}
+              hitSlop={4}
+              style={[
+                styles.overflowPillBtn,
+                {
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.border,
+                },
+              ]}
+            >
+              <Text style={[styles.overflowPillText, { color: theme.colors.foreground }]}>
+                {compactOverflowCount > 0
+                  ? t("bots.inboxOverflowMore", { count: compactOverflowCount })
+                  : t("bots.inboxOpenAllAction")}
+              </Text>
+            </Pressable>
+          ) : null}
+
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={t("bots.newBotTitle")}
-            onPress={() => openCreateWizard("conductor")}
-            hitSlop={4}
-            style={[
-              styles.iconActionBtn,
-              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-            ]}
-          >
-            <Icon name="Plus" size={12} color={theme.colors.foreground} />
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("bots.expandDock")}
-            onPress={() => updateSidebarPreferences({ botDockCollapsed: false })}
+            accessibilityLabel={t("bots.dockMenuA11y")}
+            onPress={() => setDockMenuOpen(true)}
             hitSlop={4}
             style={styles.iconActionBtnPlain}
           >
-            <Icon name="ChevronDown" size={13} color={theme.colors.foregroundMuted} />
+            <Icon name="MoreHorizontal" size={14} color={theme.colors.foregroundMuted} />
           </Pressable>
+
+          {!isCompactOrTouch ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("bots.expandDock")}
+              onPress={() => updateSidebarPreferences({ botDockCollapsed: false })}
+              hitSlop={4}
+              style={styles.iconActionBtnPlain}
+            >
+              <Icon name="ChevronDown" size={14} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          ) : null}
         </View>
         {renderModals()}
       </View>
@@ -668,6 +1335,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
 
   return (
     <View
+      onLayout={handleDockLayout}
       style={[
         styles.dockContainer,
         {
@@ -677,47 +1345,49 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
       ]}
     >
       <View style={styles.dockHeaderRow}>
-        <Text style={[styles.dockHeaderTitle, { color: theme.colors.foregroundMuted }]}>
-          {t("bots.dockCountTitle", { count: filteredBots.length })}
-        </Text>
-        <View style={styles.dockHeaderRight}>
-          <View
-            style={[
-              styles.scopeSegment,
-              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-            ]}
+        <View style={styles.dockHeaderLeft}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("bots.openInboxA11y")}
+            onPress={() => setInboxOpen(true)}
+            hitSlop={4}
           >
-            {(["all", "team", "mine"] as const).map((nextFilter) => {
-              const active = scopeFilter === nextFilter;
-              let label = t("bots.filterMine");
-              if (nextFilter === "all") {
-                label = t("bots.filterAll");
-              } else if (nextFilter === "team") {
-                label = t("bots.filterTeam");
-              }
-              return (
-                <Pressable
-                  key={nextFilter}
-                  accessibilityRole="button"
-                  onPress={() => setScopeFilter(nextFilter)}
-                  style={[
-                    styles.scopeSegmentBtn,
-                    active ? { backgroundColor: theme.colors.surface2 } : null,
-                  ]}
-                >
-                  <Text
-                    style={{
-                      fontSize: 10,
-                      fontWeight: active ? "600" : "400",
-                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                    }}
-                  >
-                    {label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
+            <Text style={[styles.dockHeaderTitle, { color: theme.colors.foregroundMuted }]}>
+              {t("bots.dockCountTitle", { count: filteredBots.length })}
+            </Text>
+          </Pressable>
+          {renderAlertBadges()}
+          {scopeFilter !== "all" ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("bots.dockClearFilterA11y", { scope: scopeLabel })}
+              onPress={() => setScopeFilter("all")}
+              hitSlop={4}
+              style={[
+                styles.scopeChip,
+                {
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.border,
+                },
+              ]}
+            >
+              <Text style={[styles.scopeChipText, { color: theme.colors.foregroundMuted }]}>
+                {scopeLabel}
+              </Text>
+              <Icon name="X" size={10} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          ) : null}
+        </View>
+        <View style={styles.dockHeaderRight}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("bots.dockMenuA11y")}
+            onPress={() => setDockMenuOpen(true)}
+            hitSlop={4}
+            style={styles.iconActionBtnPlain}
+          >
+            <Icon name="MoreHorizontal" size={14} color={theme.colors.foregroundMuted} />
+          </Pressable>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("bots.collapseDock")}
@@ -725,93 +1395,93 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
             hitSlop={4}
             style={styles.iconActionBtnPlain}
           >
-            <Icon name="ChevronUp" size={13} color={theme.colors.foregroundMuted} />
+            <Icon name="ChevronUp" size={14} color={theme.colors.foregroundMuted} />
           </Pressable>
         </View>
       </View>
 
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={styles.tilesScrollContent}
-      >
-        {filteredBots.map((item) => {
+      <View testID="bot-dock-tiles-row" style={[styles.tilesRow, { gap: tileGap }]}>
+        {visibleExpandedBots.map((item) => {
           const dockKey = makeBotDockKey(item.hostId, item.bot.id);
-          const displayName = item.bot.shortName || item.bot.name;
           const statusMeta = resolveBotDockStatusMeta(item, t, theme);
+          const isActive = activeBot?.hostId === item.hostId && activeBot?.botId === item.bot.id;
           return (
-            <Pressable
+            <BotDockTile
               key={dockKey}
-              accessibilityRole="button"
-              accessibilityLabel={item.bot.name}
-              accessibilityHint={statusMeta?.label}
+              item={item}
+              dockKey={dockKey}
+              tileWidth={tileWidth}
+              isPinned={pinnedSet.has(dockKey)}
+              isActive={isActive}
+              isMultiHost={isMultiHost}
+              dragEnabled={Platform.OS === "web" && !isCompactOrTouch}
+              showMoreButton={!isCompactOrTouch}
+              theme={theme}
+              statusMeta={statusMeta}
+              actionsA11yLabel={t("bots.tileActionsA11y", { name: item.bot.name })}
               onPress={() => openBot(item)}
-              onLongPress={() => setMenuTarget(item)}
-              style={({ pressed }) => [
-                styles.botTile,
-                isCompactOrTouch ? styles.botTileCompact : null,
-                pressed ? styles.pressedDim : null,
-              ]}
-            >
-              <BotAvatar
-                avatar={item.bot.avatar}
-                avatarDataUri={item.avatarDataUri}
-                size={isCompactOrTouch ? 38 : 36}
-                status={item.status}
-                scope={item.bot.scope}
-                hostId={item.hostId}
-                unreadCount={item.unreadCount}
-                pinned={pinnedSet.has(dockKey)}
-                teamBadgeText={teamBadgeText}
-                personalBadgeText={personalBadgeText}
-                theme={theme}
-              />
-              <Text
-                numberOfLines={1}
-                style={[styles.botTileName, { color: theme.colors.foreground }]}
-              >
-                {displayName}
-              </Text>
-              {statusMeta ? (
-                <Text numberOfLines={1} style={[styles.botTileStatus, { color: statusMeta.color }]}>
-                  {statusMeta.label}
-                </Text>
-              ) : null}
-            </Pressable>
+              onOpenMenu={() => setMenuTarget(item)}
+              onDrop={handleDropBot}
+            />
           );
         })}
 
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("bots.newBotTitle")}
-          onPress={() => openCreateWizard("conductor")}
-          style={({ pressed }) => [
-            styles.botTile,
-            isCompactOrTouch ? styles.botTileCompact : null,
-            pressed ? styles.pressedDim : null,
-          ]}
-        >
-          <View
-            style={[
-              styles.addTileBox,
+        {expandedOverflowCount > 0 ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("bots.openInboxA11y")}
+            onPress={() => setInboxOpen(true)}
+            style={({ pressed }) => [
+              styles.ghostTileWrap,
               {
-                width: isCompactOrTouch ? 38 : 36,
-                height: isCompactOrTouch ? 38 : 36,
+                width: tileWidth,
                 borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
               },
+              pressed ? styles.pressedDim : null,
             ]}
           >
-            <Icon name="Plus" size={16} color={theme.colors.foregroundMuted} />
-          </View>
-          <Text
-            numberOfLines={1}
-            style={[styles.botTileName, { color: theme.colors.foregroundMuted }]}
+            <View style={[styles.ghostTileIconBox, { backgroundColor: theme.colors.surface1 }]}>
+              <Text style={[styles.ghostCountText, { color: theme.colors.foreground }]}>
+                {t("bots.inboxOverflowMore", { count: expandedOverflowCount })}
+              </Text>
+            </View>
+            <Text
+              numberOfLines={1}
+              style={[styles.botTileName, { color: theme.colors.foregroundMuted }]}
+            >
+              {t("bots.inboxOverflowSubLabel")}
+            </Text>
+            <Text style={[styles.botTileStatus, { color: theme.colors.foregroundMuted }]}> </Text>
+          </Pressable>
+        ) : null}
+
+        {showInlineNewTile ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("bots.newBotTitle")}
+            onPress={() => openCreateWizard("conductor")}
+            style={({ pressed }) => [
+              styles.ghostTileWrap,
+              {
+                width: tileWidth,
+                borderColor: theme.colors.border,
+              },
+              pressed ? styles.pressedDim : null,
+            ]}
           >
-            {t("bots.newAction")}
-          </Text>
-        </Pressable>
-      </ScrollView>
+            <View style={[styles.ghostTileIconBox, { backgroundColor: theme.colors.surface1 }]}>
+              <Icon name="Plus" size={14} color={theme.colors.foregroundMuted} />
+            </View>
+            <Text
+              numberOfLines={1}
+              style={[styles.botTileName, { color: theme.colors.foregroundMuted }]}
+            >
+              {t("bots.newAction")}
+            </Text>
+            <Text style={[styles.botTileStatus, { color: theme.colors.foregroundMuted }]}> </Text>
+          </Pressable>
+        ) : null}
+      </View>
 
       {renderModals()}
     </View>
@@ -820,11 +1490,10 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
 
 const styles = StyleSheet.create({
   dockContainer: {
-    paddingHorizontal: 10,
-    paddingTop: 6,
-    paddingBottom: 7,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
     borderBottomWidth: 1,
-    gap: 6,
+    gap: 8,
   },
   emptyBarRow: {
     flexDirection: "row",
@@ -840,10 +1509,10 @@ const styles = StyleSheet.create({
   starterPill: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 3,
-    paddingHorizontal: 7,
+    gap: 4,
+    paddingHorizontal: 8,
     paddingVertical: 4,
-    borderRadius: 7,
+    borderRadius: 8,
     borderWidth: 1,
   },
   starterPillText: {
@@ -855,6 +1524,9 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 6,
   },
+  compactTitleBtn: {
+    paddingVertical: 2,
+  },
   horizontalScroll: {
     flex: 1,
     minWidth: 0,
@@ -862,7 +1534,7 @@ const styles = StyleSheet.create({
   collapsedChipsContent: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
+    gap: 6,
     paddingRight: 4,
   },
   compactChip: {
@@ -881,18 +1553,18 @@ const styles = StyleSheet.create({
     flexShrink: 1,
   },
   compactStatusPill: {
-    minWidth: 14,
-    height: 14,
-    paddingHorizontal: 3,
-    borderRadius: 7,
+    minWidth: 16,
+    height: 16,
+    paddingHorizontal: 4,
+    borderRadius: 8,
     alignItems: "center",
     justifyContent: "center",
   },
   compactStatusPillText: {
     color: "#ffffff",
-    fontSize: 9,
+    fontSize: 10,
     fontWeight: "700",
-    lineHeight: 11,
+    lineHeight: 12,
   },
   compactStatusDot: {
     width: 7,
@@ -905,81 +1577,236 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     gap: 8,
   },
+  dockHeaderLeft: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
   dockHeaderTitle: {
-    fontSize: 10,
+    fontSize: 11,
     fontWeight: "700",
-    letterSpacing: 0.4,
+    letterSpacing: 0.2,
   },
   dockHeaderRight: {
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
+    flexShrink: 0,
   },
-  scopeSegment: {
+  alertPillsRow: {
     flexDirection: "row",
     alignItems: "center",
-    borderRadius: 6,
-    borderWidth: 1,
-    overflow: "hidden",
+    gap: 4,
+    flexShrink: 0,
   },
-  scopeSegmentBtn: {
+  alertPill: {
     paddingHorizontal: 6,
     paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  alertPillText: {
+    fontSize: 10,
+    fontWeight: "600",
+    lineHeight: 13,
+  },
+  scopeChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+    borderWidth: 1,
+    flexShrink: 0,
+  },
+  scopeChipText: {
+    fontSize: 10,
+    fontWeight: "600",
+    lineHeight: 13,
+  },
+  overflowPillBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  overflowPillText: {
+    fontSize: 11,
+    fontWeight: "600",
   },
   iconActionBtn: {
-    width: 22,
-    height: 22,
+    width: 24,
+    height: 24,
     borderRadius: 6,
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
   },
   iconActionBtnPlain: {
-    width: 22,
-    height: 22,
+    width: 24,
+    height: 24,
+    borderRadius: 6,
     alignItems: "center",
     justifyContent: "center",
   },
-  tilesScrollContent: {
+  tilesRow: {
     flexDirection: "row",
-    alignItems: "flex-start",
-    gap: 6,
-    paddingTop: 2,
-    paddingRight: 6,
+    alignItems: "stretch",
   },
-  botTile: {
-    width: 56,
+  botTileWrap: {
+    position: "relative",
+    height: 80,
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 1,
+    paddingTop: 6,
+    paddingBottom: 8,
     alignItems: "center",
-    gap: 3,
-    paddingVertical: 2,
   },
-  botTileCompact: {
-    width: 60,
+  tileDragging: {
+    opacity: 0.45,
   },
-  addTileBox: {
+  dropIndicator: {
+    position: "absolute",
+    top: 6,
+    bottom: 6,
+    width: 2,
+    borderRadius: 1,
+  },
+  dropIndicatorLeft: {
+    left: -3,
+  },
+  dropIndicatorRight: {
+    right: -3,
+  },
+  botTileMain: {
+    width: "100%",
+    alignItems: "center",
+    gap: 2,
+  },
+  activeIndicatorBar: {
+    position: "absolute",
+    bottom: 4,
+    width: 20,
+    height: 2,
+    borderRadius: 1,
+    alignSelf: "center",
+  },
+  tileMoreBtn: {
+    position: "absolute",
+    top: 2,
+    right: 2,
+    width: 24,
+    height: 24,
     borderRadius: 12,
     borderWidth: 1,
-    borderStyle: "dashed",
     alignItems: "center",
     justifyContent: "center",
   },
+  ghostTileWrap: {
+    height: 80,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderStyle: "dashed",
+    paddingHorizontal: 1,
+    paddingTop: 6,
+    paddingBottom: 8,
+    alignItems: "center",
+    gap: 2,
+  },
+  ghostTileIconBox: {
+    width: 32,
+    height: 32,
+    borderRadius: 11,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  ghostCountText: {
+    fontSize: 11,
+    fontWeight: "700",
+    lineHeight: 14,
+  },
   botTileName: {
-    fontSize: 10,
-    fontWeight: "500",
+    width: "100%",
+    fontSize: 11,
+    fontWeight: "600",
+    lineHeight: 14,
     textAlign: "center",
-    maxWidth: 56,
   },
   botTileStatus: {
-    fontSize: 9,
-    fontWeight: "600",
+    width: "100%",
+    fontSize: 10,
+    fontWeight: "500",
+    lineHeight: 13,
     textAlign: "center",
-    maxWidth: 56,
   },
   pressedDim: {
     opacity: 0.7,
   },
   menuList: {
+    gap: 8,
+  },
+  menuSectionLabel: {
+    fontSize: 11,
+    fontWeight: "600",
+    marginTop: 2,
+  },
+  dockFilterRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  dockFilterOptionBtn: {
+    flex: 1,
+    paddingVertical: 8,
+    paddingHorizontal: 8,
+    borderRadius: 8,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  menuQuickThreadsBox: {
+    borderWidth: 1,
+    borderRadius: 8,
+    padding: 8,
     gap: 6,
+  },
+  menuQuickThreadsTitle: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  menuQuickThreadsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 5,
+  },
+  menuQuickThreadChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    maxWidth: 140,
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  quickThreadDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  menuQuickThreadText: {
+    fontSize: 11,
+    fontWeight: "500",
+    flexShrink: 1,
   },
   menuRow: {
     flexDirection: "row",

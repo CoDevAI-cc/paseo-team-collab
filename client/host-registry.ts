@@ -31,22 +31,45 @@ import type {
   TeamCollabBotsGetOutput,
   TeamCollabBotsGuardrailResetInput,
   TeamCollabBotsGuardrailResetOutput,
+  TeamCollabBotsInboxInput,
+  TeamCollabBotsInboxOutput,
+  BotWorkbenchInspectorTab,
+  TeamCollabBotsKnowledgeDeleteInput,
+  TeamCollabBotsKnowledgeDeleteOutput,
+  TeamCollabBotsKnowledgeReadInput,
+  TeamCollabBotsKnowledgeReadOutput,
+  TeamCollabBotsKnowledgeSaveInput,
+  TeamCollabBotsKnowledgeSaveOutput,
   TeamCollabBotsListInput,
   TeamCollabBotsListOutput,
   TeamCollabBotsMarkReadInput,
   TeamCollabBotsMarkReadOutput,
   TeamCollabBotsMemoryDeleteInput,
   TeamCollabBotsMemoryDeleteOutput,
+  TeamCollabBotsMemoryFoldInput,
+  TeamCollabBotsMemoryFoldOutput,
   TeamCollabBotsMemorySearchInput,
   TeamCollabBotsMemorySearchOutput,
+  TeamCollabBotsProfileGetInput,
+  TeamCollabBotsProfileGetOutput,
+  TeamCollabBotsProfileSaveInput,
+  TeamCollabBotsProfileSaveOutput,
   TeamCollabBotsSendInput,
   TeamCollabBotsSendOutput,
   TeamCollabBotsSkillDeleteInput,
   TeamCollabBotsSkillDeleteOutput,
+  TeamCollabBotsSkillFileDeleteInput,
+  TeamCollabBotsSkillFileDeleteOutput,
+  TeamCollabBotsSkillFileReadInput,
+  TeamCollabBotsSkillFileReadOutput,
+  TeamCollabBotsSkillFileSaveInput,
+  TeamCollabBotsSkillFileSaveOutput,
   TeamCollabBotsSkillSaveInput,
   TeamCollabBotsSkillSaveOutput,
   TeamCollabBotsThreadCreateInput,
   TeamCollabBotsThreadCreateOutput,
+  TeamCollabBotsThreadsBatchArchiveInput,
+  TeamCollabBotsThreadsBatchArchiveOutput,
   TeamCollabBotsThreadUpdateInput,
   TeamCollabBotsThreadUpdateOutput,
   TeamCollabBotsTriggerRunInput,
@@ -144,6 +167,8 @@ export interface HostCrossHostCapabilityEntry {
 }
 
 export type HostProviderOption = BotProviderCatalogEntry;
+
+export type { BotWorkbenchInspectorTab };
 
 export interface TeamCollabHostEntry {
   hostId: string | null;
@@ -250,6 +275,7 @@ export interface TeamCollabHostEntry {
   openUsageScreen(params?: Record<string, string>): void;
   openSettingsScreen(): void;
   listBots?(input?: Partial<TeamCollabBotsListInput>): Promise<TeamCollabBotsListOutput>;
+  getBotInbox?(input?: Partial<TeamCollabBotsInboxInput>): Promise<TeamCollabBotsInboxOutput>;
   getBot?(input: TeamCollabBotsGetInput): Promise<TeamCollabBotsGetOutput>;
   createBot?(input: TeamCollabBotsCreateInput): Promise<TeamCollabBotsCreateOutput>;
   updateBot?(input: TeamCollabBotsUpdateInput): Promise<TeamCollabBotsUpdateOutput>;
@@ -280,6 +306,27 @@ export interface TeamCollabHostEntry {
   testMcpTemplate?(input: TeamCollabMcpRegistryTestInput): Promise<TeamCollabMcpRegistryTestOutput>;
   saveBotSkill?(input: TeamCollabBotsSkillSaveInput): Promise<TeamCollabBotsSkillSaveOutput>;
   deleteBotSkill?(input: TeamCollabBotsSkillDeleteInput): Promise<TeamCollabBotsSkillDeleteOutput>;
+  readBotSkillFile?(
+    input: TeamCollabBotsSkillFileReadInput,
+  ): Promise<TeamCollabBotsSkillFileReadOutput>;
+  saveBotSkillFile?(
+    input: TeamCollabBotsSkillFileSaveInput,
+  ): Promise<TeamCollabBotsSkillFileSaveOutput>;
+  deleteBotSkillFile?(
+    input: TeamCollabBotsSkillFileDeleteInput,
+  ): Promise<TeamCollabBotsSkillFileDeleteOutput>;
+  getBotProfile?(input: TeamCollabBotsProfileGetInput): Promise<TeamCollabBotsProfileGetOutput>;
+  saveBotProfile?(input: TeamCollabBotsProfileSaveInput): Promise<TeamCollabBotsProfileSaveOutput>;
+  readBotKnowledge?(
+    input: TeamCollabBotsKnowledgeReadInput,
+  ): Promise<TeamCollabBotsKnowledgeReadOutput>;
+  saveBotKnowledge?(
+    input: TeamCollabBotsKnowledgeSaveInput,
+  ): Promise<TeamCollabBotsKnowledgeSaveOutput>;
+  deleteBotKnowledge?(
+    input: TeamCollabBotsKnowledgeDeleteInput,
+  ): Promise<TeamCollabBotsKnowledgeDeleteOutput>;
+  foldBotMemory?(input: TeamCollabBotsMemoryFoldInput): Promise<TeamCollabBotsMemoryFoldOutput>;
   triggerBotRun?(input: TeamCollabBotsTriggerRunInput): Promise<TeamCollabBotsTriggerRunOutput>;
   resetBotGuardrail?(
     input: TeamCollabBotsGuardrailResetInput,
@@ -288,6 +335,9 @@ export interface TeamCollabHostEntry {
   updateBotThread?(
     input: TeamCollabBotsThreadUpdateInput,
   ): Promise<TeamCollabBotsThreadUpdateOutput>;
+  batchArchiveBotThreads?(
+    input: TeamCollabBotsThreadsBatchArchiveInput,
+  ): Promise<TeamCollabBotsThreadsBatchArchiveOutput>;
   resolveBotEvolution?(
     input: TeamCollabBotsEvolutionResolveInput,
   ): Promise<TeamCollabBotsEvolutionResolveOutput>;
@@ -300,6 +350,7 @@ export interface TeamCollabHostEntry {
     botId: string;
     threadId?: string;
     actorMemberId?: string;
+    inspectorTab?: BotWorkbenchInspectorTab;
   }): void;
   getAgentBots?(input: TeamCollabAgentBotsGetInput): Promise<TeamCollabAgentBotsGetOutput>;
   setAgentBots?(input: TeamCollabAgentBotsSetInput): Promise<TeamCollabAgentBotsSetOutput>;
@@ -411,6 +462,7 @@ export interface RegisterTeamCollabHostInput {
   openUsageScreen(params?: Record<string, string>): void;
   openSettingsScreen(): void;
   listBots?(input?: Partial<TeamCollabBotsListInput>): Promise<TeamCollabBotsListOutput>;
+  getBotInbox?(input?: Partial<TeamCollabBotsInboxInput>): Promise<TeamCollabBotsInboxOutput>;
   getBot?(input: TeamCollabBotsGetInput): Promise<TeamCollabBotsGetOutput>;
   createBot?(input: TeamCollabBotsCreateInput): Promise<TeamCollabBotsCreateOutput>;
   updateBot?(input: TeamCollabBotsUpdateInput): Promise<TeamCollabBotsUpdateOutput>;
@@ -441,6 +493,27 @@ export interface RegisterTeamCollabHostInput {
   testMcpTemplate?(input: TeamCollabMcpRegistryTestInput): Promise<TeamCollabMcpRegistryTestOutput>;
   saveBotSkill?(input: TeamCollabBotsSkillSaveInput): Promise<TeamCollabBotsSkillSaveOutput>;
   deleteBotSkill?(input: TeamCollabBotsSkillDeleteInput): Promise<TeamCollabBotsSkillDeleteOutput>;
+  readBotSkillFile?(
+    input: TeamCollabBotsSkillFileReadInput,
+  ): Promise<TeamCollabBotsSkillFileReadOutput>;
+  saveBotSkillFile?(
+    input: TeamCollabBotsSkillFileSaveInput,
+  ): Promise<TeamCollabBotsSkillFileSaveOutput>;
+  deleteBotSkillFile?(
+    input: TeamCollabBotsSkillFileDeleteInput,
+  ): Promise<TeamCollabBotsSkillFileDeleteOutput>;
+  getBotProfile?(input: TeamCollabBotsProfileGetInput): Promise<TeamCollabBotsProfileGetOutput>;
+  saveBotProfile?(input: TeamCollabBotsProfileSaveInput): Promise<TeamCollabBotsProfileSaveOutput>;
+  readBotKnowledge?(
+    input: TeamCollabBotsKnowledgeReadInput,
+  ): Promise<TeamCollabBotsKnowledgeReadOutput>;
+  saveBotKnowledge?(
+    input: TeamCollabBotsKnowledgeSaveInput,
+  ): Promise<TeamCollabBotsKnowledgeSaveOutput>;
+  deleteBotKnowledge?(
+    input: TeamCollabBotsKnowledgeDeleteInput,
+  ): Promise<TeamCollabBotsKnowledgeDeleteOutput>;
+  foldBotMemory?(input: TeamCollabBotsMemoryFoldInput): Promise<TeamCollabBotsMemoryFoldOutput>;
   triggerBotRun?(input: TeamCollabBotsTriggerRunInput): Promise<TeamCollabBotsTriggerRunOutput>;
   resetBotGuardrail?(
     input: TeamCollabBotsGuardrailResetInput,
@@ -449,6 +522,9 @@ export interface RegisterTeamCollabHostInput {
   updateBotThread?(
     input: TeamCollabBotsThreadUpdateInput,
   ): Promise<TeamCollabBotsThreadUpdateOutput>;
+  batchArchiveBotThreads?(
+    input: TeamCollabBotsThreadsBatchArchiveInput,
+  ): Promise<TeamCollabBotsThreadsBatchArchiveOutput>;
   resolveBotEvolution?(
     input: TeamCollabBotsEvolutionResolveInput,
   ): Promise<TeamCollabBotsEvolutionResolveOutput>;
@@ -461,6 +537,7 @@ export interface RegisterTeamCollabHostInput {
     botId: string;
     threadId?: string;
     actorMemberId?: string;
+    inspectorTab?: BotWorkbenchInspectorTab;
   }): void;
   getAgentBots?(input: TeamCollabAgentBotsGetInput): Promise<TeamCollabAgentBotsGetOutput>;
   setAgentBots?(input: TeamCollabAgentBotsSetInput): Promise<TeamCollabAgentBotsSetOutput>;
@@ -514,6 +591,12 @@ export interface ActiveTeamCollabWorkspace {
   readonly workspaceId: string;
 }
 
+export interface ActiveTeamCollabBot {
+  readonly hostId: string;
+  readonly botId: string;
+  readonly threadId: string | null;
+}
+
 export interface NamingCommandFeedbackEvent {
   readonly kind: "success" | "info" | "error";
   readonly message: string;
@@ -532,6 +615,8 @@ interface GlobalRegistryV1State {
   capabilityListeners: Set<() => void>;
   inFlightHostProbes: Map<string, Promise<HostCrossHostCapabilityEntry>>;
   activeWorkspace: ActiveTeamCollabWorkspace | null;
+  activeBot?: ActiveTeamCollabBot | null;
+  activeBotListeners?: Set<() => void>;
   namingFeedbackListeners?: Set<(event: NamingCommandFeedbackEvent) => void>;
   botChangeListeners?: Set<() => void>;
 }
@@ -582,6 +667,8 @@ function getRegistryState(): GlobalRegistryV1State {
       capabilityListeners: new Set(),
       inFlightHostProbes: new Map(),
       activeWorkspace: null,
+      activeBot: null,
+      activeBotListeners: new Set(),
       botChangeListeners: new Set(),
     };
   } else {
@@ -599,6 +686,12 @@ function getRegistryState(): GlobalRegistryV1State {
     }
     if (container.v1.activeWorkspace === undefined) {
       container.v1.activeWorkspace = null;
+    }
+    if (container.v1.activeBot === undefined) {
+      container.v1.activeBot = null;
+    }
+    if (!(container.v1.activeBotListeners instanceof Set)) {
+      container.v1.activeBotListeners = new Set();
     }
     if (!(container.v1.botChangeListeners instanceof Set)) {
       container.v1.botChangeListeners = new Set();
@@ -713,6 +806,7 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     openUsageScreen: entry.openUsageScreen,
     openSettingsScreen: entry.openSettingsScreen,
     ...(entry.listBots ? { listBots: entry.listBots } : {}),
+    ...(entry.getBotInbox ? { getBotInbox: entry.getBotInbox } : {}),
     ...(entry.getBot ? { getBot: entry.getBot } : {}),
     ...(entry.createBot ? { createBot: entry.createBot } : {}),
     ...(entry.updateBot ? { updateBot: entry.updateBot } : {}),
@@ -731,10 +825,22 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.testMcpTemplate ? { testMcpTemplate: entry.testMcpTemplate } : {}),
     ...(entry.saveBotSkill ? { saveBotSkill: entry.saveBotSkill } : {}),
     ...(entry.deleteBotSkill ? { deleteBotSkill: entry.deleteBotSkill } : {}),
+    ...(entry.readBotSkillFile ? { readBotSkillFile: entry.readBotSkillFile } : {}),
+    ...(entry.saveBotSkillFile ? { saveBotSkillFile: entry.saveBotSkillFile } : {}),
+    ...(entry.deleteBotSkillFile ? { deleteBotSkillFile: entry.deleteBotSkillFile } : {}),
+    ...(entry.getBotProfile ? { getBotProfile: entry.getBotProfile } : {}),
+    ...(entry.saveBotProfile ? { saveBotProfile: entry.saveBotProfile } : {}),
+    ...(entry.readBotKnowledge ? { readBotKnowledge: entry.readBotKnowledge } : {}),
+    ...(entry.saveBotKnowledge ? { saveBotKnowledge: entry.saveBotKnowledge } : {}),
+    ...(entry.deleteBotKnowledge ? { deleteBotKnowledge: entry.deleteBotKnowledge } : {}),
+    ...(entry.foldBotMemory ? { foldBotMemory: entry.foldBotMemory } : {}),
     ...(entry.triggerBotRun ? { triggerBotRun: entry.triggerBotRun } : {}),
     ...(entry.resetBotGuardrail ? { resetBotGuardrail: entry.resetBotGuardrail } : {}),
     ...(entry.testBotWebhook ? { testBotWebhook: entry.testBotWebhook } : {}),
     ...(entry.updateBotThread ? { updateBotThread: entry.updateBotThread } : {}),
+    ...(entry.batchArchiveBotThreads
+      ? { batchArchiveBotThreads: entry.batchArchiveBotThreads }
+      : {}),
     ...(entry.resolveBotEvolution ? { resolveBotEvolution: entry.resolveBotEvolution } : {}),
     ...(entry.optimizeText ? { optimizeText: entry.optimizeText } : {}),
     ...(entry.listProviders ? { listProviders: entry.listProviders } : {}),
@@ -1054,6 +1160,7 @@ export function registerTeamCollabHost(
     openUsageScreen: (params) => input.openUsageScreen(params),
     openSettingsScreen: () => input.openSettingsScreen(),
     ...(input.listBots ? { listBots: (i) => input.listBots!(i) } : {}),
+    ...(input.getBotInbox ? { getBotInbox: (i) => input.getBotInbox!(i) } : {}),
     ...(input.getBot ? { getBot: (i) => input.getBot!(i) } : {}),
     ...(input.createBot ? { createBot: (i) => input.createBot!(i) } : {}),
     ...(input.updateBot ? { updateBot: (i) => input.updateBot!(i) } : {}),
@@ -1072,10 +1179,26 @@ export function registerTeamCollabHost(
     ...(input.testMcpTemplate ? { testMcpTemplate: (i) => input.testMcpTemplate!(i) } : {}),
     ...(input.saveBotSkill ? { saveBotSkill: (i) => input.saveBotSkill!(i) } : {}),
     ...(input.deleteBotSkill ? { deleteBotSkill: (i) => input.deleteBotSkill!(i) } : {}),
+    ...(input.readBotSkillFile ? { readBotSkillFile: (i) => input.readBotSkillFile!(i) } : {}),
+    ...(input.saveBotSkillFile ? { saveBotSkillFile: (i) => input.saveBotSkillFile!(i) } : {}),
+    ...(input.deleteBotSkillFile
+      ? { deleteBotSkillFile: (i) => input.deleteBotSkillFile!(i) }
+      : {}),
+    ...(input.getBotProfile ? { getBotProfile: (i) => input.getBotProfile!(i) } : {}),
+    ...(input.saveBotProfile ? { saveBotProfile: (i) => input.saveBotProfile!(i) } : {}),
+    ...(input.readBotKnowledge ? { readBotKnowledge: (i) => input.readBotKnowledge!(i) } : {}),
+    ...(input.saveBotKnowledge ? { saveBotKnowledge: (i) => input.saveBotKnowledge!(i) } : {}),
+    ...(input.deleteBotKnowledge
+      ? { deleteBotKnowledge: (i) => input.deleteBotKnowledge!(i) }
+      : {}),
+    ...(input.foldBotMemory ? { foldBotMemory: (i) => input.foldBotMemory!(i) } : {}),
     ...(input.triggerBotRun ? { triggerBotRun: (i) => input.triggerBotRun!(i) } : {}),
     ...(input.resetBotGuardrail ? { resetBotGuardrail: (i) => input.resetBotGuardrail!(i) } : {}),
     ...(input.testBotWebhook ? { testBotWebhook: (i) => input.testBotWebhook!(i) } : {}),
     ...(input.updateBotThread ? { updateBotThread: (i) => input.updateBotThread!(i) } : {}),
+    ...(input.batchArchiveBotThreads
+      ? { batchArchiveBotThreads: (i) => input.batchArchiveBotThreads!(i) }
+      : {}),
     ...(input.resolveBotEvolution
       ? { resolveBotEvolution: (i) => input.resolveBotEvolution!(i) }
       : {}),
@@ -1549,6 +1672,7 @@ export function openHostBotWorkbench(params: {
   botId: string;
   threadId?: string;
   actorMemberId?: string;
+  inspectorTab?: BotWorkbenchInspectorTab;
 }): boolean {
   const entry = getTeamCollabHostEntry(params.hostId);
   if (entry?.openBotWorkbench) {
@@ -1827,6 +1951,68 @@ export function getActiveTeamCollabWorkspace(): ActiveTeamCollabWorkspace | null
   return getRegistryState().activeWorkspace;
 }
 
+export function setActiveTeamCollabBot(target: ActiveTeamCollabBot | null): void {
+  const state = getRegistryState();
+  const next: ActiveTeamCollabBot | null =
+    target &&
+    typeof target.hostId === "string" &&
+    target.hostId.trim() &&
+    typeof target.botId === "string" &&
+    target.botId.trim()
+      ? Object.freeze({
+          hostId: target.hostId.trim(),
+          botId: target.botId.trim(),
+          threadId:
+            typeof target.threadId === "string" && target.threadId.trim()
+              ? target.threadId.trim()
+              : null,
+        })
+      : null;
+
+  const prev = state.activeBot ?? null;
+  if (
+    prev?.hostId === next?.hostId &&
+    prev?.botId === next?.botId &&
+    prev?.threadId === next?.threadId
+  ) {
+    return;
+  }
+  state.activeBot = next;
+  const listeners = state.activeBotListeners;
+  if (listeners && listeners.size > 0) {
+    for (const listener of Array.from(listeners)) {
+      try {
+        listener();
+      } catch {
+        // Ignore active-bot listener failure
+      }
+    }
+  }
+}
+
+export function getActiveTeamCollabBot(): ActiveTeamCollabBot | null {
+  return getRegistryState().activeBot ?? null;
+}
+
+export function subscribeActiveTeamCollabBot(listener: () => void): () => void {
+  const state = getRegistryState();
+  if (!(state.activeBotListeners instanceof Set)) {
+    state.activeBotListeners = new Set();
+  }
+  state.activeBotListeners.add(listener);
+  return () => {
+    state.activeBotListeners?.delete(listener);
+  };
+}
+
+export function useActiveTeamCollabBot(): ActiveTeamCollabBot | null {
+  return useSyncExternalStore(
+    subscribeActiveTeamCollabBot,
+    getActiveTeamCollabBot,
+    getActiveTeamCollabBot,
+  );
+}
+
 export function emitNamingCommandFeedback(event: NamingCommandFeedbackEvent): void {
   const state = getRegistryState();
   const listeners = state.namingFeedbackListeners;
@@ -1884,6 +2070,8 @@ export function resetTeamCollabHostRegistry(): void {
     state.initialWaitSettled = false;
     state.nextSeq = 0;
     state.activeWorkspace = null;
+    state.activeBot = null;
+    state.activeBotListeners?.clear();
     state.inFlightHostProbes.clear();
     state.namingFeedbackListeners?.clear();
     state.botChangeListeners?.clear();

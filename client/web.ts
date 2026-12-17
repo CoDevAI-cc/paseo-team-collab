@@ -12,6 +12,7 @@ import {
   SIDEBAR_SECTION_ROW_LIMIT_MAX,
   SidebarDevicePreferencesSchema,
   sidebarDevicePreferencesSettings,
+  type BotDockScopeFilter,
   type DeviceSoundPreferences,
   type SidebarCustomFields,
   type SidebarDensityMode,
@@ -68,6 +69,8 @@ export interface SidebarPreferences {
   soundPrefs: DeviceSoundPreferences;
   botDockCollapsed: boolean;
   botDockDismissed: boolean;
+  botDockScopeFilter: BotDockScopeFilter;
+  botWorkbenchInspectorOpen: boolean;
   pinnedBotKeys: string[];
   botOrder: string[];
 }
@@ -112,6 +115,8 @@ export const DEFAULT_SIDEBAR_PREFERENCES: Readonly<SidebarPreferences> = Object.
   },
   botDockCollapsed: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botDockCollapsed,
   botDockDismissed: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botDockDismissed,
+  botDockScopeFilter: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botDockScopeFilter,
+  botWorkbenchInspectorOpen: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botWorkbenchInspectorOpen,
   pinnedBotKeys: [...DEFAULT_SIDEBAR_DEVICE_PREFERENCES.pinnedBotKeys],
   botOrder: [...DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botOrder],
 });
@@ -410,6 +415,8 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     soundPrefs: cloneSoundPrefs(prefs.soundPrefs),
     botDockCollapsed: prefs.botDockCollapsed,
     botDockDismissed: prefs.botDockDismissed,
+    botDockScopeFilter: prefs.botDockScopeFilter,
+    botWorkbenchInspectorOpen: prefs.botWorkbenchInspectorOpen,
     pinnedBotKeys: [...prefs.pinnedBotKeys],
     botOrder: [...prefs.botOrder],
   };
@@ -461,6 +468,10 @@ function isLabelLimit(val: unknown): val is SidebarLabelLimit {
 
 function isOpenTopWorkspaceOn(val: unknown): val is SidebarOpenTopWorkspaceOn {
   return val === "off" || val === "single";
+}
+
+function isBotDockScopeFilter(val: unknown): val is BotDockScopeFilter {
+  return val === "all" || val === "team" || val === "mine";
 }
 
 function normalizeSectionRowLimit(val: unknown): number {
@@ -627,6 +638,13 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
       typeof obj.botDockDismissed === "boolean"
         ? obj.botDockDismissed
         : DEFAULT_SIDEBAR_PREFERENCES.botDockDismissed,
+    botDockScopeFilter: isBotDockScopeFilter(obj.botDockScopeFilter)
+      ? obj.botDockScopeFilter
+      : DEFAULT_SIDEBAR_PREFERENCES.botDockScopeFilter,
+    botWorkbenchInspectorOpen:
+      typeof obj.botWorkbenchInspectorOpen === "boolean"
+        ? obj.botWorkbenchInspectorOpen
+        : DEFAULT_SIDEBAR_PREFERENCES.botWorkbenchInspectorOpen,
     pinnedBotKeys: sanitizeStringArray(obj.pinnedBotKeys),
     botOrder: sanitizeStringArray(obj.botOrder),
   };
@@ -722,6 +740,8 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     stringArraysEqual(a.collapsedGroups, b.collapsedGroups) &&
     a.botDockCollapsed === b.botDockCollapsed &&
     a.botDockDismissed === b.botDockDismissed &&
+    a.botDockScopeFilter === b.botDockScopeFilter &&
+    a.botWorkbenchInspectorOpen === b.botWorkbenchInspectorOpen &&
     stringArraysEqual(a.pinnedBotKeys, b.pinnedBotKeys) &&
     stringArraysEqual(a.botOrder, b.botOrder)
   );
@@ -825,6 +845,12 @@ function diffSidebarPreferences(
   }
   if (prev.botDockDismissed !== next.botDockDismissed) {
     diff.botDockDismissed = next.botDockDismissed;
+  }
+  if (prev.botDockScopeFilter !== next.botDockScopeFilter) {
+    diff.botDockScopeFilter = next.botDockScopeFilter;
+  }
+  if (prev.botWorkbenchInspectorOpen !== next.botWorkbenchInspectorOpen) {
+    diff.botWorkbenchInspectorOpen = next.botWorkbenchInspectorOpen;
   }
   if (!stringArraysEqual(prev.pinnedBotKeys, next.pinnedBotKeys)) {
     diff.pinnedBotKeys = [...next.pinnedBotKeys];
@@ -3062,6 +3088,7 @@ interface MinimalDragEvent {
   preventDefault(): void;
   stopPropagation(): void;
   relatedTarget?: unknown;
+  clientX?: number;
   clientY?: number;
   dataTransfer?: {
     effectAllowed?: string;
@@ -4011,7 +4038,8 @@ export function togglePinnedBot(botKey: string): void {
     const nextPinned = exists
       ? prev.pinnedBotKeys.filter((k) => k !== botKey)
       : [botKey, ...prev.pinnedBotKeys];
-    return { pinnedBotKeys: nextPinned };
+    const nextOrder = exists ? prev.botOrder : Array.from(new Set([botKey, ...prev.botOrder]));
+    return { pinnedBotKeys: nextPinned, botOrder: nextOrder };
   });
 }
 
@@ -4019,6 +4047,253 @@ export function reorderBotKeys(orderedKeys: readonly string[]): void {
   updateSidebarPreferences({
     botOrder: Array.from(new Set(orderedKeys.filter((k) => k.length > 0))),
   });
+}
+
+export function updateBotDockOrder(
+  pinnedBotKeys: readonly string[],
+  botOrder: readonly string[],
+): void {
+  const dedupedPinned = Array.from(new Set(pinnedBotKeys.filter((k) => k.length > 0)));
+  const dedupedOrder = Array.from(
+    new Set([...botOrder.filter((k) => k.length > 0), ...dedupedPinned]),
+  );
+  updateSidebarPreferences({
+    pinnedBotKeys: dedupedPinned,
+    botOrder: dedupedOrder,
+  });
+}
+
+interface BotDockDropIndicator {
+  targetKey: string;
+  position: "before" | "after";
+}
+
+let activeBotDockDragKey: string | null = null;
+let botDockDropIndicator: BotDockDropIndicator | null = null;
+const botDockDragListeners = new Set<() => void>();
+
+function notifyBotDockDragListeners(): void {
+  for (const listener of botDockDragListeners) {
+    listener();
+  }
+}
+
+function setActiveBotDockDragState(nextKey: string | null): void {
+  activeBotDockDragKey = nextKey;
+  if (!nextKey) {
+    botDockDropIndicator = null;
+  }
+  notifyBotDockDragListeners();
+}
+
+function setBotDockDropIndicatorState(next: BotDockDropIndicator | null): void {
+  if (
+    botDockDropIndicator?.targetKey === next?.targetKey &&
+    botDockDropIndicator?.position === next?.position
+  ) {
+    return;
+  }
+  botDockDropIndicator = next;
+  notifyBotDockDragListeners();
+}
+
+function subscribeBotDockDragStore(listener: () => void): () => void {
+  botDockDragListeners.add(listener);
+  return () => {
+    botDockDragListeners.delete(listener);
+  };
+}
+
+function resolveHorizontalDropPosition(
+  domNode: MinimalDomNode,
+  event: MinimalDragEvent | undefined,
+): "before" | "after" {
+  const rect = domNode.getBoundingClientRect();
+  const clientX = typeof event?.clientX === "number" ? event.clientX : rect.left + rect.width / 2;
+  return clientX < rect.left + rect.width / 2 ? "before" : "after";
+}
+
+export function useWebBotDockDragItem(options: {
+  enabled: boolean;
+  dockKey: string;
+  label: string;
+  onDrop(fromDockKey: string, position: "before" | "after"): void;
+}): {
+  ref: (node: unknown) => void;
+  isDragging: boolean;
+  isRevealed: boolean;
+  dropIndicatorPosition: "before" | "after" | null;
+} {
+  const [domNode, setDomNode] = useState<MinimalDomNode | null>(null);
+  const [isHovered, setIsHovered] = useState(false);
+  const [isFocused, setIsFocused] = useState(false);
+  const draggingKey = useSyncExternalStore(
+    subscribeBotDockDragStore,
+    () => activeBotDockDragKey,
+    () => null,
+  );
+  const indicator = useSyncExternalStore(
+    subscribeBotDockDragStore,
+    () => botDockDropIndicator,
+    () => null,
+  );
+  const latestRef = useRef(options);
+  latestRef.current = options;
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !domNode || typeof domNode.addEventListener !== "function") {
+      setIsHovered(false);
+      setIsFocused(false);
+      return;
+    }
+
+    const onPointerEnter = () => {
+      setIsHovered(true);
+    };
+    const onPointerLeave = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      if (event?.relatedTarget && domNode.contains?.(event.relatedTarget)) {
+        return;
+      }
+      setIsHovered(false);
+    };
+    const onFocusIn = () => {
+      setIsFocused(true);
+    };
+    const onFocusOut = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      if (event?.relatedTarget && domNode.contains?.(event.relatedTarget)) {
+        return;
+      }
+      setIsFocused(false);
+    };
+
+    domNode.addEventListener("pointerenter", onPointerEnter);
+    domNode.addEventListener("pointerleave", onPointerLeave);
+    domNode.addEventListener("focusin", onFocusIn);
+    domNode.addEventListener("focusout", onFocusOut);
+    return () => {
+      setIsHovered(false);
+      setIsFocused(false);
+      domNode.removeEventListener?.("pointerenter", onPointerEnter);
+      domNode.removeEventListener?.("pointerleave", onPointerLeave);
+      domNode.removeEventListener?.("focusin", onFocusIn);
+      domNode.removeEventListener?.("focusout", onFocusOut);
+    };
+  }, [domNode]);
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !options.enabled || !domNode) {
+      return;
+    }
+    if (typeof domNode.setAttribute !== "function") {
+      return;
+    }
+    domNode.setAttribute("draggable", "true");
+
+    let dragStartTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearDragStartTimer = () => {
+      if (dragStartTimer !== null) {
+        clearTimeout(dragStartTimer);
+        dragStartTimer = null;
+      }
+    };
+
+    const onDragStart = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.stopPropagation();
+      setActiveWorkspaceDrag(null);
+      if (event?.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData?.("text/plain", latestRef.current.label);
+      }
+      const capturedKey = latestRef.current.dockKey;
+      clearDragStartTimer();
+      dragStartTimer = setTimeout(() => {
+        dragStartTimer = null;
+        setActiveBotDockDragState(capturedKey);
+      }, 0);
+    };
+
+    const onDragEnd = () => {
+      clearDragStartTimer();
+      setActiveBotDockDragState(null);
+    };
+
+    const onDragOver = (rawEvent?: unknown) => {
+      const sourceKey = activeBotDockDragKey;
+      if (!sourceKey || sourceKey === latestRef.current.dockKey) {
+        return;
+      }
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.preventDefault();
+      event?.stopPropagation();
+      if (event?.dataTransfer) {
+        event.dataTransfer.dropEffect = "move";
+      }
+      const position = resolveHorizontalDropPosition(domNode, event);
+      setBotDockDropIndicatorState({
+        targetKey: latestRef.current.dockKey,
+        position,
+      });
+    };
+
+    const onDragLeave = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      if (event?.relatedTarget && domNode.contains?.(event.relatedTarget)) {
+        return;
+      }
+      if (botDockDropIndicator?.targetKey === latestRef.current.dockKey) {
+        setBotDockDropIndicatorState(null);
+      }
+    };
+
+    const onDrop = (rawEvent?: unknown) => {
+      const sourceKey = activeBotDockDragKey;
+      if (!sourceKey || sourceKey === latestRef.current.dockKey) {
+        setBotDockDropIndicatorState(null);
+        return;
+      }
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.preventDefault();
+      event?.stopPropagation();
+      const position = resolveHorizontalDropPosition(domNode, event);
+      setActiveBotDockDragState(null);
+      latestRef.current.onDrop(sourceKey, position);
+    };
+
+    domNode.addEventListener("dragstart", onDragStart);
+    domNode.addEventListener("dragend", onDragEnd);
+    domNode.addEventListener("dragover", onDragOver);
+    domNode.addEventListener("dragleave", onDragLeave);
+    domNode.addEventListener("drop", onDrop);
+    return () => {
+      clearDragStartTimer();
+      if (activeBotDockDragKey === latestRef.current.dockKey) {
+        setActiveBotDockDragState(null);
+      } else if (botDockDropIndicator?.targetKey === latestRef.current.dockKey) {
+        setBotDockDropIndicatorState(null);
+      }
+      domNode.removeAttribute?.("draggable");
+      domNode.removeEventListener?.("dragstart", onDragStart);
+      domNode.removeEventListener?.("dragend", onDragEnd);
+      domNode.removeEventListener?.("dragover", onDragOver);
+      domNode.removeEventListener?.("dragleave", onDragLeave);
+      domNode.removeEventListener?.("drop", onDrop);
+    };
+  }, [domNode, options.enabled]);
+
+  return {
+    ref: useCallback((node: unknown) => {
+      setDomNode((node as MinimalDomNode | null) ?? null);
+    }, []),
+    isDragging: options.enabled && draggingKey === options.dockKey,
+    isRevealed: Platform.OS === "web" ? isHovered || isFocused : false,
+    dropIndicatorPosition:
+      options.enabled && indicator && indicator.targetKey === options.dockKey
+        ? indicator.position
+        : null,
+  };
 }
 
 interface MinimalWebFile {

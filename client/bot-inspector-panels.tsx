@@ -6,26 +6,32 @@ import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/u
 import {
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
   buildDefaultLearningSchedule,
+  DEFAULT_BOT_KNOWLEDGE_POLICY,
+  normalizeBotInspectorTab,
   type BotDefinition,
   type BotEvolutionProposal,
   type BotGuardrailStatus,
+  type BotKnowledgeDocSummary,
   type BotMcpBinding,
   type BotMcpRole,
   type BotMcpServerEntry,
   type BotMcpTransport,
   type BotMemoryDocSummary,
   type BotMemoryMode,
+  type BotProfileScope,
   type BotSkillSummary,
   type BotTriggerRunRecord,
+  type BotWorkbenchInspectorTab,
   type TeamCollabMcpRegistryTestOutput,
 } from "../shared/contracts.js";
 import { AgentTextAssist } from "./agent-text-assist.js";
 import { BotEvolutionProposalsCard, enableBotPeriodicLearning } from "./bot-evolution-proposals.js";
+import { BotKnowledgePanel } from "./bot-knowledge-panel.js";
 import { BotSkillsTriggersPanels } from "./bot-skills-triggers-panels.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { messages } from "./messages.js";
 
-export type BotInspectorTab = "soul" | "memory" | "mcp" | "skills" | "triggers";
+export type BotInspectorTab = BotWorkbenchInspectorTab;
 
 export interface BotInspectorPanelsProps {
   activeTab: BotInspectorTab;
@@ -35,6 +41,13 @@ export interface BotInspectorPanelsProps {
   actorMemberId: string | null;
   canEdit: boolean;
   soulMarkdown: string;
+  agentsMarkdown?: string;
+  agentsIsDefault?: boolean;
+  userMarkdown?: string;
+  inheritedProfileScope?: BotProfileScope | null;
+  inheritedProfileId?: string | null;
+  inheritedProfileMarkdown?: string;
+  knowledgeDocs?: readonly BotKnowledgeDocSummary[];
   coreMemoryMarkdown: string;
   coreMemoryBytes: number;
   memoryDocs: BotMemoryDocSummary[];
@@ -57,6 +70,13 @@ export function BotInspectorPanels({
   actorMemberId,
   canEdit,
   soulMarkdown,
+  agentsMarkdown = "",
+  agentsIsDefault = false,
+  userMarkdown = "",
+  inheritedProfileScope = null,
+  inheritedProfileId = null,
+  inheritedProfileMarkdown = "",
+  knowledgeDocs = [],
   coreMemoryMarkdown,
   coreMemoryBytes,
   memoryDocs,
@@ -72,11 +92,22 @@ export function BotInspectorPanels({
 }: BotInspectorPanelsProps) {
   const { t, locale } = useTranslation(messages);
   const toast = useToast();
+  const resolvedTab = normalizeBotInspectorTab(activeTab) ?? "setup";
 
+  const [setupSubTab, setSetupSubTab] = useState<"soul" | "agents" | "profile">("soul");
   const [soulDraft, setSoulDraft] = useState(soulMarkdown);
+  const [agentsDraft, setAgentsDraft] = useState(agentsMarkdown);
+  const [userDraft, setUserDraft] = useState(userMarkdown);
+  const [sharedProfileDraft, setSharedProfileDraft] = useState(inheritedProfileMarkdown);
   const [coreDraft, setCoreDraft] = useState(coreMemoryMarkdown);
   const [memoryMode, setMemoryMode] = useState<BotMemoryMode>(bot.memoryPolicy.mode);
   const [autoExtract, setAutoExtract] = useState<boolean>(bot.memoryPolicy.autoExtractMemory);
+  const [dailyAutoFold, setDailyAutoFold] = useState<boolean>(
+    bot.memoryPolicy.dailyAutoFold ?? false,
+  );
+  const [recentDailyDays, setRecentDailyDays] = useState<number>(
+    bot.memoryPolicy.recentDailyDays ?? 1,
+  );
   const [searchQuery, setSearchQuery] = useState("");
   const [searchHits, setSearchHits] = useState<Array<{
     relPath: string;
@@ -91,6 +122,9 @@ export function BotInspectorPanels({
   const [noteSaveNonce, setNoteSaveNonce] = useState(0);
   const prevBotIdRef = useRef(bot.id);
   const prevSoulRef = useRef(soulMarkdown);
+  const prevAgentsRef = useRef(agentsMarkdown);
+  const prevUserRef = useRef(userMarkdown);
+  const prevSharedProfileRef = useRef(inheritedProfileMarkdown);
   const prevCoreRef = useRef(coreMemoryMarkdown);
 
   const [editingMcpId, setEditingMcpId] = useState<string | null>(null);
@@ -116,6 +150,9 @@ export function BotInspectorPanels({
     const botChanged = prevBotIdRef.current !== bot.id;
     if (botChanged) {
       setSoulDraft(soulMarkdown);
+      setAgentsDraft(agentsMarkdown);
+      setUserDraft(userMarkdown);
+      setSharedProfileDraft(inheritedProfileMarkdown);
       setCoreDraft(coreMemoryMarkdown);
       setMcpRestartHint(false);
       mcpTestSeqRef.current += 1;
@@ -123,28 +160,48 @@ export function BotInspectorPanels({
       setMcpTestResults({});
     } else {
       setSoulDraft((curr) => (curr === prevSoulRef.current ? soulMarkdown : curr));
+      setAgentsDraft((curr) => (curr === prevAgentsRef.current ? agentsMarkdown : curr));
+      setUserDraft((curr) => (curr === prevUserRef.current ? userMarkdown : curr));
+      setSharedProfileDraft((curr) =>
+        curr === prevSharedProfileRef.current ? inheritedProfileMarkdown : curr,
+      );
       setCoreDraft((curr) => (curr === prevCoreRef.current ? coreMemoryMarkdown : curr));
     }
     prevBotIdRef.current = bot.id;
     prevSoulRef.current = soulMarkdown;
+    prevAgentsRef.current = agentsMarkdown;
+    prevUserRef.current = userMarkdown;
+    prevSharedProfileRef.current = inheritedProfileMarkdown;
     prevCoreRef.current = coreMemoryMarkdown;
     setMemoryMode(bot.memoryPolicy.mode);
     setAutoExtract(bot.memoryPolicy.autoExtractMemory);
+    setDailyAutoFold(bot.memoryPolicy.dailyAutoFold ?? false);
+    setRecentDailyDays(bot.memoryPolicy.recentDailyDays ?? 1);
   }, [
     soulMarkdown,
+    agentsMarkdown,
+    userMarkdown,
+    inheritedProfileMarkdown,
     coreMemoryMarkdown,
     bot.id,
     bot.memoryPolicy.mode,
     bot.memoryPolicy.autoExtractMemory,
+    bot.memoryPolicy.dailyAutoFold,
+    bot.memoryPolicy.recentDailyDays,
   ]);
 
   const soulDirty = soulDraft !== soulMarkdown;
+  const agentsDirty = agentsDraft !== agentsMarkdown;
+  const userDirty = userDraft !== userMarkdown;
+  const sharedProfileDirty = sharedProfileDraft !== inheritedProfileMarkdown;
   const coreDirty = coreDraft !== coreMemoryMarkdown;
   const canSaveBrain = Boolean(canEdit && actorMemberId && hostEntry.saveBotBrain);
 
   const persistBrainPatch = async (
     patch: {
       soulMarkdown?: string;
+      agentsMarkdown?: string;
+      userMarkdown?: string;
       coreMemoryMarkdown?: string;
       memoryPolicy?: BotDefinition["memoryPolicy"];
       archiveRelPath?: string;
@@ -172,16 +229,32 @@ export function BotInspectorPanels({
 
   const handleSaveBrain = async (opts?: { includeNote?: boolean }) => {
     try {
+      let setupPatch: {
+        soulMarkdown?: string;
+        agentsMarkdown?: string;
+        userMarkdown?: string;
+      } = {};
+      if (resolvedTab === "setup") {
+        if (setupSubTab === "soul") {
+          setupPatch = { soulMarkdown: soulDraft };
+        } else if (setupSubTab === "agents") {
+          setupPatch = { agentsMarkdown: agentsDraft };
+        } else {
+          setupPatch = { userMarkdown: userDraft };
+        }
+      }
       await persistBrainPatch(
         {
-          ...(activeTab === "soul" ? { soulMarkdown: soulDraft } : {}),
-          ...(activeTab === "memory"
+          ...setupPatch,
+          ...(resolvedTab === "memory"
             ? {
                 coreMemoryMarkdown: coreDraft,
                 memoryPolicy: {
                   ...bot.memoryPolicy,
                   mode: memoryMode,
                   autoExtractMemory: autoExtract,
+                  dailyAutoFold,
+                  recentDailyDays,
                 },
               }
             : {}),
@@ -198,9 +271,15 @@ export function BotInspectorPanels({
             setNoteContent("");
             setNoteSaveNonce((n) => n + 1);
           } else {
-            if (activeTab === "soul") {
-              prevSoulRef.current = soulDraft;
-            } else if (activeTab === "memory") {
+            if (resolvedTab === "setup") {
+              if (setupSubTab === "soul") {
+                prevSoulRef.current = soulDraft;
+              } else if (setupSubTab === "agents") {
+                prevAgentsRef.current = agentsDraft;
+              } else {
+                prevUserRef.current = userDraft;
+              }
+            } else if (resolvedTab === "memory") {
               prevCoreRef.current = coreDraft;
             }
             setBrainSaveNonce((n) => n + 1);
@@ -211,6 +290,63 @@ export function BotInspectorPanels({
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
       );
+    }
+  };
+
+  const handleSaveSharedProfile = async () => {
+    if (!canEdit || !actorMemberId || !hostEntry.saveBotProfile) return;
+    const targetScope: BotProfileScope =
+      inheritedProfileScope ?? (bot.scope === "personal" ? "member" : "team");
+    const targetId =
+      inheritedProfileId ??
+      (bot.scope === "personal" ? bot.ownerMemberId : (bot.teamSlug ?? "default"));
+    setSaving(true);
+    try {
+      await hostEntry.saveBotProfile({
+        scope: targetScope,
+        targetId,
+        actorMemberId,
+        markdown: sharedProfileDraft,
+      });
+      prevSharedProfileRef.current = sharedProfileDraft;
+      setBrainSaveNonce((n) => n + 1);
+      toast.show(t("bots.toastProfileSaved"), { variant: "success" });
+      await onRefreshBrain();
+    } catch (error) {
+      toast.error(
+        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleFoldDailyMemories = async () => {
+    if (!canEdit || !actorMemberId || !hostEntry.foldBotMemory) return;
+    setSaving(true);
+    try {
+      const res = await hostEntry.foldBotMemory({
+        botId: bot.id,
+        actorMemberId,
+        days: 7,
+        archiveFoldedDaily: true,
+      });
+      prevCoreRef.current = res.coreMemoryMarkdown;
+      setCoreDraft(res.coreMemoryMarkdown);
+      toast.show(
+        t("bots.toastMemoryFolded", {
+          files: res.foldedFiles.length,
+          lines: res.appendedLines,
+        }),
+        { variant: "success" },
+      );
+      await onRefreshBrain();
+    } catch (error) {
+      toast.error(
+        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+      );
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -266,6 +402,10 @@ export function BotInspectorPanels({
     const nextExternalMemoryIds = mcpTemplates
       .filter((entry) => boundTemplateIds.has(entry.id) && entry.role === "memory")
       .map((entry) => entry.id);
+    const nextExternalKnowledgeIds = mcpTemplates
+      .filter((entry) => boundTemplateIds.has(entry.id) && entry.role === "knowledge")
+      .map((entry) => entry.id);
+    const currentKnowledgePolicy = bot.knowledgePolicy ?? DEFAULT_BOT_KNOWLEDGE_POLICY;
 
     setSaving(true);
     try {
@@ -276,6 +416,10 @@ export function BotInspectorPanels({
         memoryPolicy: {
           ...bot.memoryPolicy,
           externalMcpIds: nextExternalMemoryIds,
+        },
+        knowledgePolicy: {
+          ...currentKnowledgePolicy,
+          externalMcpIds: nextExternalKnowledgeIds,
         },
       });
       setMcpRestartHint(true);
@@ -453,11 +597,20 @@ export function BotInspectorPanels({
         const nextExternalMemoryIds = mergedTemplates
           .filter((item) => boundIds.has(item.id) && item.role === "memory")
           .map((item) => item.id);
+        const nextExternalKnowledgeIds = mergedTemplates
+          .filter((item) => boundIds.has(item.id) && item.role === "knowledge")
+          .map((item) => item.id);
+        const currentKnowledgePolicy = bot.knowledgePolicy ?? DEFAULT_BOT_KNOWLEDGE_POLICY;
         const externalMemoryChanged =
           nextExternalMemoryIds.length !== bot.memoryPolicy.externalMcpIds.length ||
           nextExternalMemoryIds.some((id, idx) => bot.memoryPolicy.externalMcpIds[idx] !== id);
+        const externalKnowledgeChanged =
+          nextExternalKnowledgeIds.length !== currentKnowledgePolicy.externalMcpIds.length ||
+          nextExternalKnowledgeIds.some(
+            (id, idx) => currentKnowledgePolicy.externalMcpIds[idx] !== id,
+          );
 
-        if (shouldAutoBind || externalMemoryChanged) {
+        if (shouldAutoBind || externalMemoryChanged || externalKnowledgeChanged) {
           await hostEntry.updateBot({
             botId: bot.id,
             actorMemberId,
@@ -465,6 +618,10 @@ export function BotInspectorPanels({
             memoryPolicy: {
               ...bot.memoryPolicy,
               externalMcpIds: nextExternalMemoryIds,
+            },
+            knowledgePolicy: {
+              ...currentKnowledgePolicy,
+              externalMcpIds: nextExternalKnowledgeIds,
             },
           });
           if (shouldAutoBind) {
@@ -621,6 +778,18 @@ export function BotInspectorPanels({
       setSoulDraft(nextText);
     });
 
+  const handleApplyAndSaveAgents = (nextText: string) =>
+    persistBrainPatch({ agentsMarkdown: nextText }, () => {
+      prevAgentsRef.current = nextText;
+      setAgentsDraft(nextText);
+    });
+
+  const handleApplyAndSaveUserOverride = (nextText: string) =>
+    persistBrainPatch({ userMarkdown: nextText }, () => {
+      prevUserRef.current = nextText;
+      setUserDraft(nextText);
+    });
+
   const handleApplyAndSaveCore = (nextText: string) =>
     persistBrainPatch(
       {
@@ -629,6 +798,8 @@ export function BotInspectorPanels({
           ...bot.memoryPolicy,
           mode: memoryMode,
           autoExtractMemory: autoExtract,
+          dailyAutoFold,
+          recentDailyDays,
         },
       },
       () => {
@@ -693,6 +864,501 @@ export function BotInspectorPanels({
   const pendingSoulProposals = evolutionProposals.filter(
     (p) => p.status === "pending" && p.target === "soul",
   );
+  const pendingAgentsProposals = evolutionProposals.filter(
+    (p) => p.status === "pending" && p.target === "agents",
+  );
+
+  const renderMcpSection = () => (
+    <View style={styles.section}>
+      <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+        {t("bots.mcpRegistryTitle")}
+      </Text>
+
+      {mcpRestartHint && onRolloverThread ? (
+        <View
+          style={[
+            styles.noticeBox,
+            styles.rowBetween,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.accent,
+            },
+          ]}
+        >
+          <Text style={[styles.noticeText, { flex: 1, color: theme.colors.foreground }]}>
+            {t("bots.mcpRestartNotice")}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            disabled={threadBusy}
+            onPress={async () => {
+              const ok = await onRolloverThread();
+              if (ok !== false) {
+                setMcpRestartHint(false);
+              }
+            }}
+            style={[
+              styles.chipBtn,
+              {
+                backgroundColor: theme.colors.accent,
+                borderColor: theme.colors.accent,
+                opacity: threadBusy ? 0.6 : 1,
+              },
+            ]}
+          >
+            <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
+              {t("bots.mcpRolloverNowAction")}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {mcpTemplates.length === 0 ? (
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+          {t("bots.mcpNone")}
+        </Text>
+      ) : (
+        <View style={styles.list}>
+          {mcpTemplates.map((tpl) => {
+            const isBound = bot.mcpBindings.some((b) => b.templateId === tpl.id && b.enabled);
+            const secretRefs = Object.values(tpl.secretRefs);
+            const hasConfiguredSecret = secretRefs.some((ref) =>
+              configuredSecretKeys.includes(ref),
+            );
+            const testResult = mcpTestResults[tpl.id] ?? null;
+            const isTestingThis = testingMcpId === tpl.id;
+            let testStatusLine = "";
+            if (testResult) {
+              if (testResult.ok) {
+                const serverLabel = testResult.serverName ?? tpl.name;
+                testStatusLine =
+                  testResult.toolCount !== null
+                    ? t("bots.mcpTestResultOkTools", {
+                        server: serverLabel,
+                        count: testResult.toolCount,
+                        ms: testResult.latencyMs,
+                      })
+                    : t("bots.mcpTestResultOk", {
+                        server: serverLabel,
+                        ms: testResult.latencyMs,
+                      });
+              } else {
+                testStatusLine = testResult.error ?? t("bots.mcpTestFailed");
+              }
+            }
+            let roleLabel = t("bots.mcpRoleGeneral");
+            if (tpl.role === "memory") {
+              roleLabel = t("bots.mcpRoleMemory");
+            } else if (tpl.role === "knowledge") {
+              roleLabel = t("bots.mcpRoleKnowledge");
+            }
+            return (
+              <View
+                key={tpl.id}
+                style={[
+                  styles.mcpCard,
+                  {
+                    borderColor: isBound ? theme.colors.accent : theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                  },
+                ]}
+              >
+                <View style={styles.mcpCardHeader}>
+                  <View style={{ flex: 1, gap: 3 }}>
+                    <Text
+                      style={{
+                        color: theme.colors.foreground,
+                        fontSize: 12,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {tpl.name} ({tpl.id})
+                    </Text>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                      {tpl.transport} · {roleLabel}
+                      {hasConfiguredSecret ? ` · ${t("bots.mcpSecretConfigured")}` : ""}
+                    </Text>
+                  </View>
+                  {canEdit ? (
+                    <View style={styles.mcpActions}>
+                      {hostEntry.testMcpTemplate ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          disabled={saving || testingMcpId !== null}
+                          onPress={() => void handleTestMcpTemplate(tpl)}
+                          style={[
+                            styles.chipBtn,
+                            {
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: theme.colors.border,
+                              opacity: saving || testingMcpId !== null ? 0.55 : 1,
+                            },
+                          ]}
+                        >
+                          <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                            {isTestingThis ? t("bots.mcpTestingAction") : t("bots.mcpTestAction")}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={t("bots.mcpEditTitle")}
+                        onPress={() => startEditMcpTemplate(tpl)}
+                        style={styles.iconBtn}
+                      >
+                        <Icon name="Pencil" size={13} color={theme.colors.foregroundMuted} />
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => void handleToggleMcpTemplate(tpl)}
+                        style={[
+                          styles.chipBtn,
+                          {
+                            backgroundColor: isBound ? theme.colors.accent : theme.colors.surface0,
+                            borderColor: isBound ? theme.colors.accent : theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            color: isBound ? "#ffffff" : theme.colors.foreground,
+                            fontSize: 11,
+                          }}
+                        >
+                          {isBound ? "ON" : "OFF"}
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => void handleRemoveMcpTemplate(tpl.id)}
+                        style={styles.iconBtn}
+                      >
+                        <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
+                      </Pressable>
+                    </View>
+                  ) : null}
+                </View>
+                {testResult ? (
+                  <View style={[styles.mcpTestResultBox, { borderTopColor: theme.colors.border }]}>
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        color: testResult.ok
+                          ? theme.colors.statusSuccess
+                          : theme.colors.statusDanger,
+                      }}
+                    >
+                      {testStatusLine}
+                    </Text>
+                    {testResult.ok && testResult.toolNames.length > 0 ? (
+                      <Text
+                        numberOfLines={2}
+                        style={{ fontSize: 11, color: theme.colors.foregroundMuted }}
+                      >
+                        {testResult.toolNames.join(", ")}
+                      </Text>
+                    ) : null}
+                  </View>
+                ) : null}
+              </View>
+            );
+          })}
+        </View>
+      )}
+
+      {canEdit ? (
+        <View
+          style={[
+            styles.card,
+            { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+          ]}
+        >
+          <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+            {editingMcpId ? t("bots.mcpEditTitle") : t("bots.mcpAddTitle")}
+          </Text>
+          <TextInput
+            value={newMcpId}
+            onChangeText={setNewMcpId}
+            editable={!editingMcpId}
+            placeholder={t("bots.mcpIdPlaceholder")}
+            placeholderTextColor={theme.colors.foregroundMuted}
+            style={[
+              styles.input,
+              {
+                color: editingMcpId ? theme.colors.foregroundMuted : theme.colors.foreground,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface0,
+              },
+            ]}
+          />
+          <TextInput
+            value={newMcpName}
+            onChangeText={setNewMcpName}
+            placeholder={t("bots.mcpNamePlaceholder")}
+            placeholderTextColor={theme.colors.foregroundMuted}
+            style={[
+              styles.input,
+              {
+                color: theme.colors.foreground,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface0,
+              },
+            ]}
+          />
+          <View style={styles.chipRow}>
+            {(["stdio", "http", "sse"] as const).map((tr) => {
+              const active = newMcpTransport === tr;
+              return (
+                <Pressable
+                  key={tr}
+                  accessibilityRole="button"
+                  onPress={() => {
+                    setNewMcpTransport(tr);
+                    if (
+                      tr === "stdio" &&
+                      newMcpSecretEnvName.trim().toLowerCase() === "authorization"
+                    ) {
+                      setNewMcpSecretEnvName("");
+                    } else if (tr !== "stdio" && newMcpAuthMode === "bearer") {
+                      setNewMcpSecretEnvName("Authorization");
+                    }
+                  }}
+                  style={[
+                    styles.chipBtn,
+                    {
+                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
+                      borderColor: active ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>{tr}</Text>
+                </Pressable>
+              );
+            })}
+            {(["general", "memory", "knowledge"] as const).map((role) => {
+              const active = newMcpRole === role;
+              let roleText = t("bots.mcpRoleGeneral");
+              if (role === "memory") {
+                roleText = t("bots.mcpRoleMemory");
+              } else if (role === "knowledge") {
+                roleText = t("bots.mcpRoleKnowledge");
+              }
+              return (
+                <Pressable
+                  key={role}
+                  accessibilityRole="button"
+                  onPress={() => setNewMcpRole(role)}
+                  style={[
+                    styles.chipBtn,
+                    {
+                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
+                      borderColor: active ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>{roleText}</Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          {newMcpTransport === "stdio" ? (
+            <>
+              <TextInput
+                value={newMcpCommand}
+                onChangeText={setNewMcpCommand}
+                placeholder={t("bots.mcpCommandPlaceholder")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={[
+                  styles.input,
+                  {
+                    color: theme.colors.foreground,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+              />
+              <TextInput
+                value={newMcpArgs}
+                onChangeText={setNewMcpArgs}
+                placeholder={t("bots.mcpArgsPlaceholder")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={[
+                  styles.input,
+                  {
+                    color: theme.colors.foreground,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+              />
+              <TextInput
+                value={newMcpSecretEnvName}
+                onChangeText={setNewMcpSecretEnvName}
+                placeholder={t("bots.mcpSecretEnvPlaceholder")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={[
+                  styles.input,
+                  {
+                    color: theme.colors.foreground,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+              />
+            </>
+          ) : (
+            <>
+              <TextInput
+                value={newMcpUrl}
+                onChangeText={setNewMcpUrl}
+                placeholder={t("bots.mcpUrlPlaceholder")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={[
+                  styles.input,
+                  {
+                    color: theme.colors.foreground,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+              />
+              <View style={styles.chipRow}>
+                {(["bearer", "header"] as const).map((authMode) => {
+                  const active = newMcpAuthMode === authMode;
+                  return (
+                    <Pressable
+                      key={authMode}
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setNewMcpAuthMode(authMode);
+                        if (authMode === "bearer") {
+                          setNewMcpSecretEnvName("Authorization");
+                        } else if (newMcpSecretEnvName.toLowerCase() === "authorization") {
+                          setNewMcpSecretEnvName("");
+                        }
+                      }}
+                      style={[
+                        styles.chipBtn,
+                        {
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                        {authMode === "bearer"
+                          ? t("bots.mcpAuthBearer")
+                          : t("bots.mcpAuthCustomHeader")}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {newMcpAuthMode === "header" ? (
+                <TextInput
+                  value={newMcpSecretEnvName}
+                  onChangeText={setNewMcpSecretEnvName}
+                  placeholder={t("bots.mcpHeaderNamePlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={[
+                    styles.input,
+                    {
+                      color: theme.colors.foreground,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface0,
+                    },
+                  ]}
+                />
+              ) : null}
+            </>
+          )}
+
+          <TextInput
+            value={newMcpSecretVal}
+            onChangeText={setNewMcpSecretVal}
+            secureTextEntry
+            placeholder={(() => {
+              const editedTpl = editingMcpId
+                ? mcpTemplates.find((tpl) => tpl.id === editingMcpId)
+                : undefined;
+              const hasStored = Boolean(
+                editedTpl &&
+                Object.values(editedTpl.secretRefs).some((ref) =>
+                  configuredSecretKeys.includes(ref),
+                ),
+              );
+              if (hasStored) {
+                return t("bots.mcpSecretKeepPlaceholder");
+              }
+              if (newMcpTransport !== "stdio" && newMcpAuthMode === "bearer") {
+                return t("bots.mcpBearerValPlaceholder");
+              }
+              return t("bots.mcpSecretValPlaceholder");
+            })()}
+            placeholderTextColor={theme.colors.foregroundMuted}
+            style={[
+              styles.input,
+              {
+                color: theme.colors.foreground,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface0,
+              },
+            ]}
+          />
+
+          {!editingMcpId ? (
+            <View style={styles.switchRow}>
+              <Switch value={bindNewMcpToBot} onValueChange={setBindNewMcpToBot} />
+              <Text style={{ flex: 1, color: theme.colors.foreground, fontSize: 12 }}>
+                {t("bots.mcpAutoBindToggle")}
+              </Text>
+            </View>
+          ) : null}
+
+          <View style={styles.rowBetween}>
+            {editingMcpId ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={saving}
+                onPress={resetMcpForm}
+                style={[
+                  styles.chipBtn,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                    paddingVertical: 8,
+                    paddingHorizontal: 12,
+                  },
+                ]}
+              >
+                <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                  {t("bots.mcpCancelEditAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              disabled={saving || !newMcpId.trim() || !newMcpName.trim()}
+              onPress={() => void handleAddMcpTemplate()}
+              style={[
+                styles.primaryBtn,
+                {
+                  flex: 1,
+                  backgroundColor: theme.colors.accent,
+                  opacity: saving || !newMcpId.trim() || !newMcpName.trim() ? 0.5 : 1,
+                },
+              ]}
+            >
+              <Text style={styles.primaryBtnText}>
+                {editingMcpId ? t("bots.mcpUpdateAction") : t("bots.mcpAddAction")}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+    </View>
+  );
 
   return (
     <ScrollView style={styles.scroll} contentContainerStyle={styles.container}>
@@ -709,66 +1375,306 @@ export function BotInspectorPanels({
         </View>
       ) : null}
 
-      {activeTab === "soul" ? (
+      {resolvedTab === "setup" ? (
         <View style={styles.section}>
-          <BotEvolutionProposalsCard
-            theme={theme}
-            proposals={pendingSoulProposals}
-            canEdit={canEdit}
-            busy={saving}
-            onResolve={(proposal, decision) => void handleResolveEvolution(proposal, decision)}
-          />
+          <View style={styles.chipRow}>
+            {(["soul", "agents", "profile"] as const).map((sub) => {
+              const active = setupSubTab === sub;
+              let subLabel = t("bots.setupSegSoul");
+              if (sub === "soul" && pendingSoulProposals.length > 0) {
+                subLabel = `${t("bots.setupSegSoul")} (${pendingSoulProposals.length})`;
+              } else if (sub === "agents") {
+                subLabel =
+                  pendingAgentsProposals.length > 0
+                    ? `${t("bots.setupSegAgents")} (${pendingAgentsProposals.length})`
+                    : t("bots.setupSegAgents");
+              } else if (sub === "profile") {
+                subLabel = t("bots.setupSegProfile");
+              }
+              return (
+                <Pressable
+                  key={sub}
+                  accessibilityRole="button"
+                  onPress={() => setSetupSubTab(sub)}
+                  style={[
+                    styles.chipBtn,
+                    {
+                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                      borderColor: active ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      fontSize: 11,
+                      fontWeight: active ? "600" : "400",
+                    }}
+                  >
+                    {subLabel}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
 
-          <AgentTextAssist
-            theme={theme}
-            fieldKind="bot_soul"
-            value={soulDraft}
-            onApply={setSoulDraft}
-            onApplyAndSave={canSaveBrain ? handleApplyAndSaveSoul : undefined}
-            onOptimize={hostEntry.optimizeText}
-            botId={bot.id}
-            actorMemberId={actorMemberId}
-            resetKey={brainSaveNonce}
-            disabled={!canEdit}
-            label={
-              soulDirty
-                ? `${t("bots.soulLabel")} · ${t("bots.unsavedChangesBadge")}`
-                : t("bots.soulLabel")
-            }
-          />
-          <TextInput
-            value={soulDraft}
-            onChangeText={setSoulDraft}
-            editable={canEdit}
-            multiline
-            style={[
-              styles.codeArea,
-              {
-                color: theme.colors.foreground,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-              },
-            ]}
-          />
-          {canEdit ? (
-            <Pressable
-              accessibilityRole="button"
-              disabled={saving}
-              onPress={() => void handleSaveBrain()}
-              style={[
-                styles.primaryBtn,
-                { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 },
-              ]}
-            >
-              <Text style={styles.primaryBtnText}>
-                {saving ? t("bots.savingAction") : t("bots.saveAction")}
-              </Text>
-            </Pressable>
+          {setupSubTab === "soul" ? (
+            <>
+              <BotEvolutionProposalsCard
+                theme={theme}
+                proposals={pendingSoulProposals}
+                canEdit={canEdit}
+                busy={saving}
+                onResolve={(proposal, decision) => void handleResolveEvolution(proposal, decision)}
+              />
+
+              <AgentTextAssist
+                theme={theme}
+                fieldKind="bot_soul"
+                value={soulDraft}
+                onApply={setSoulDraft}
+                onApplyAndSave={canSaveBrain ? handleApplyAndSaveSoul : undefined}
+                onOptimize={hostEntry.optimizeText}
+                botId={bot.id}
+                actorMemberId={actorMemberId}
+                resetKey={brainSaveNonce}
+                disabled={!canEdit}
+                label={
+                  soulDirty
+                    ? `${t("bots.soulLabel")} · ${t("bots.unsavedChangesBadge")}`
+                    : t("bots.soulLabel")
+                }
+              />
+              <TextInput
+                value={soulDraft}
+                onChangeText={setSoulDraft}
+                editable={canEdit}
+                multiline
+                style={[
+                  styles.codeArea,
+                  {
+                    color: theme.colors.foreground,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                  },
+                ]}
+              />
+              {canEdit ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={saving}
+                  onPress={() => void handleSaveBrain()}
+                  style={[
+                    styles.primaryBtn,
+                    { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 },
+                  ]}
+                >
+                  <Text style={styles.primaryBtnText}>
+                    {saving ? t("bots.savingAction") : t("bots.saveAction")}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </>
+          ) : null}
+
+          {setupSubTab === "agents" ? (
+            <>
+              <BotEvolutionProposalsCard
+                theme={theme}
+                proposals={pendingAgentsProposals}
+                canEdit={canEdit}
+                busy={saving}
+                onResolve={(proposal, decision) => void handleResolveEvolution(proposal, decision)}
+              />
+
+              {agentsIsDefault ? (
+                <View
+                  style={[
+                    styles.noticeBox,
+                    { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <Text style={[styles.noticeText, { color: theme.colors.foregroundMuted }]}>
+                    {t("bots.agentsDefaultHint")}
+                  </Text>
+                </View>
+              ) : null}
+
+              <AgentTextAssist
+                theme={theme}
+                fieldKind="bot_agents"
+                value={agentsDraft}
+                onApply={setAgentsDraft}
+                onApplyAndSave={canSaveBrain ? handleApplyAndSaveAgents : undefined}
+                onOptimize={hostEntry.optimizeText}
+                botId={bot.id}
+                actorMemberId={actorMemberId}
+                resetKey={brainSaveNonce}
+                disabled={!canEdit}
+                label={
+                  agentsDirty
+                    ? `${t("bots.agentsLabel")} · ${t("bots.unsavedChangesBadge")}`
+                    : t("bots.agentsLabel")
+                }
+              />
+              <TextInput
+                value={agentsDraft}
+                onChangeText={setAgentsDraft}
+                editable={canEdit}
+                multiline
+                style={[
+                  styles.codeArea,
+                  {
+                    color: theme.colors.foreground,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                  },
+                ]}
+              />
+              {canEdit ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={saving}
+                  onPress={() => void handleSaveBrain()}
+                  style={[
+                    styles.primaryBtn,
+                    { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 },
+                  ]}
+                >
+                  <Text style={styles.primaryBtnText}>
+                    {saving ? t("bots.savingAction") : t("bots.saveAction")}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </>
+          ) : null}
+
+          {setupSubTab === "profile" ? (
+            <>
+              <View
+                style={[
+                  styles.card,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                ]}
+              >
+                <Text style={[styles.sectionSubTitle, { color: theme.colors.foreground }]}>
+                  {inheritedProfileScope === "team" || bot.scope === "team"
+                    ? t("bots.sharedProfileTeamTitle", {
+                        id: inheritedProfileId ?? bot.teamSlug ?? "default",
+                      })
+                    : t("bots.sharedProfileMemberTitle", {
+                        id: inheritedProfileId ?? bot.ownerMemberId,
+                      })}
+                </Text>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                  {t("bots.sharedProfileHint")}
+                </Text>
+                <AgentTextAssist
+                  theme={theme}
+                  fieldKind="bot_profile"
+                  value={sharedProfileDraft}
+                  onApply={setSharedProfileDraft}
+                  onOptimize={hostEntry.optimizeText}
+                  botId={bot.id}
+                  actorMemberId={actorMemberId}
+                  resetKey={brainSaveNonce}
+                  disabled={!canEdit}
+                  label={sharedProfileDirty ? t("bots.unsavedChangesBadge") : undefined}
+                />
+                <TextInput
+                  value={sharedProfileDraft}
+                  onChangeText={setSharedProfileDraft}
+                  editable={canEdit}
+                  multiline
+                  style={[
+                    styles.codeAreaSmall,
+                    {
+                      color: theme.colors.foreground,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface0,
+                    },
+                  ]}
+                />
+                {canEdit && hostEntry.saveBotProfile ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={saving}
+                    onPress={() => void handleSaveSharedProfile()}
+                    style={[
+                      styles.primaryBtn,
+                      { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 },
+                    ]}
+                  >
+                    <Text style={styles.primaryBtnText}>{t("bots.saveSharedProfileAction")}</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+
+              <AgentTextAssist
+                theme={theme}
+                fieldKind="bot_profile"
+                value={userDraft}
+                onApply={setUserDraft}
+                onApplyAndSave={canSaveBrain ? handleApplyAndSaveUserOverride : undefined}
+                onOptimize={hostEntry.optimizeText}
+                botId={bot.id}
+                actorMemberId={actorMemberId}
+                resetKey={brainSaveNonce}
+                disabled={!canEdit}
+                label={
+                  userDirty
+                    ? `${t("bots.userOverrideLabel")} · ${t("bots.unsavedChangesBadge")}`
+                    : t("bots.userOverrideLabel")
+                }
+              />
+              <TextInput
+                value={userDraft}
+                onChangeText={setUserDraft}
+                editable={canEdit}
+                multiline
+                style={[
+                  styles.codeAreaSmall,
+                  {
+                    color: theme.colors.foreground,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                  },
+                ]}
+              />
+              {canEdit ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={saving}
+                  onPress={() => void handleSaveBrain()}
+                  style={[
+                    styles.primaryBtn,
+                    { backgroundColor: theme.colors.accent, opacity: saving ? 0.6 : 1 },
+                  ]}
+                >
+                  <Text style={styles.primaryBtnText}>{t("bots.saveUserOverrideAction")}</Text>
+                </Pressable>
+              ) : null}
+            </>
           ) : null}
         </View>
       ) : null}
 
-      {activeTab === "memory" ? (
+      {resolvedTab === "knowledge" ? (
+        <BotKnowledgePanel
+          theme={theme}
+          hostEntry={hostEntry}
+          bot={bot}
+          actorMemberId={actorMemberId}
+          canEdit={canEdit}
+          knowledgeDocs={knowledgeDocs}
+          mcpTemplates={mcpTemplates}
+          evolutionProposals={evolutionProposals}
+          onRefreshBrain={onRefreshBrain}
+          onResolveEvolution={handleResolveEvolution}
+        />
+      ) : null}
+
+      {resolvedTab === "memory" ? (
         <View style={styles.section}>
           <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
             {t("bots.memorySection")}
@@ -817,6 +1723,41 @@ export function BotInspectorPanels({
             <Switch value={autoExtract} onValueChange={setAutoExtract} disabled={!canEdit} />
           </View>
 
+          <View style={styles.switchRow}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 12, flex: 1 }}>
+              {t("bots.memoryDailyAutoFold")}
+            </Text>
+            <Switch value={dailyAutoFold} onValueChange={setDailyAutoFold} disabled={!canEdit} />
+          </View>
+
+          <View style={styles.rowBetween}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+              {t("bots.memoryRecentDailyLabel")}
+            </Text>
+            <View style={styles.chipRow}>
+              {[0, 1, 2, 3].map((days) => {
+                const active = recentDailyDays === days;
+                return (
+                  <Pressable
+                    key={days}
+                    accessibilityRole="button"
+                    disabled={!canEdit}
+                    onPress={() => setRecentDailyDays(days)}
+                    style={[
+                      styles.chipBtn,
+                      {
+                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                        borderColor: active ? theme.colors.accent : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>{days}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+
           <View
             style={[
               styles.card,
@@ -863,6 +1804,24 @@ export function BotInspectorPanels({
                     {t("bots.learningRunNowAction")}
                   </Text>
                 </Pressable>
+                {hostEntry.foldBotMemory ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={saving}
+                    onPress={() => void handleFoldDailyMemories()}
+                    style={[
+                      styles.chipBtn,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                      {t("bots.memoryFoldAction")}
+                    </Text>
+                  </Pressable>
+                ) : null}
               </View>
             ) : null}
           </View>
@@ -975,40 +1934,65 @@ export function BotInspectorPanels({
             {t("bots.memoryDocsTitle")}
           </Text>
           <View style={styles.list}>
-            {memoryDocs.map((doc) => (
-              <View
-                key={doc.relPath}
-                style={[
-                  styles.docRow,
-                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-                ]}
-              >
-                <View style={{ flex: 1, gap: 2 }}>
-                  <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-                    {doc.relPath}
-                  </Text>
-                  {doc.snippet ? (
-                    <Text
-                      numberOfLines={1}
-                      style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+            {memoryDocs.map((doc) => {
+              let scopeLabel = t("bots.memoryScopeShared");
+              if (doc.scope === "core") {
+                scopeLabel = t("bots.memoryScopeCore");
+              } else if (doc.scope === "daily") {
+                scopeLabel = t("bots.memoryScopeDaily");
+              } else if (doc.scope === "topic") {
+                scopeLabel = t("bots.memoryScopeTopic");
+              } else if (doc.scope === "private") {
+                scopeLabel = t("bots.memoryScopePrivate");
+              }
+              return (
+                <View
+                  key={doc.relPath}
+                  style={[
+                    styles.docRow,
+                    { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                  ]}
+                >
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <View style={styles.chipRow}>
+                      <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                        {doc.relPath}
+                      </Text>
+                      {doc.scope ? (
+                        <Text
+                          style={{
+                            color: theme.colors.accent,
+                            fontSize: 10,
+                            fontWeight: "600",
+                          }}
+                        >
+                          {scopeLabel}
+                        </Text>
+                      ) : null}
+                    </View>
+                    {doc.snippet ? (
+                      <Text
+                        numberOfLines={1}
+                        style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                      >
+                        {doc.snippet}
+                      </Text>
+                    ) : null}
+                  </View>
+                  {canEdit ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => void handleDeleteMemoryDoc(doc.relPath)}
+                      style={[styles.smallDangerBtn, { borderColor: theme.colors.border }]}
                     >
-                      {doc.snippet}
-                    </Text>
+                      <Text style={{ color: theme.colors.statusDanger, fontSize: 11 }}>
+                        {t("bots.memoryDeleteDoc")}
+                      </Text>
+                    </Pressable>
                   ) : null}
                 </View>
-                {canEdit ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => void handleDeleteMemoryDoc(doc.relPath)}
-                    style={[styles.smallDangerBtn, { borderColor: theme.colors.border }]}
-                  >
-                    <Text style={{ color: theme.colors.statusDanger, fontSize: 11 }}>
-                      {t("bots.memoryDeleteDoc")}
-                    </Text>
-                  </Pressable>
-                ) : null}
-              </View>
-            ))}
+              );
+            })}
           </View>
 
           {canEdit ? (
@@ -1081,502 +2065,29 @@ export function BotInspectorPanels({
         </View>
       ) : null}
 
-      {activeTab === "mcp" ? (
+      {resolvedTab === "capabilities" ? (
         <View style={styles.section}>
-          <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
-            {t("bots.mcpRegistryTitle")}
-          </Text>
-
-          {mcpRestartHint && onRolloverThread ? (
-            <View
-              style={[
-                styles.noticeBox,
-                styles.rowBetween,
-                {
-                  backgroundColor: theme.colors.surface1,
-                  borderColor: theme.colors.accent,
-                },
-              ]}
-            >
-              <Text style={[styles.noticeText, { flex: 1, color: theme.colors.foreground }]}>
-                {t("bots.mcpRestartNotice")}
-              </Text>
-              <Pressable
-                accessibilityRole="button"
-                disabled={threadBusy}
-                onPress={async () => {
-                  const ok = await onRolloverThread();
-                  if (ok !== false) {
-                    setMcpRestartHint(false);
-                  }
-                }}
-                style={[
-                  styles.chipBtn,
-                  {
-                    backgroundColor: theme.colors.accent,
-                    borderColor: theme.colors.accent,
-                    opacity: threadBusy ? 0.6 : 1,
-                  },
-                ]}
-              >
-                <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
-                  {t("bots.mcpRolloverNowAction")}
-                </Text>
-              </Pressable>
-            </View>
-          ) : null}
-
-          {mcpTemplates.length === 0 ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              {t("bots.mcpNone")}
-            </Text>
-          ) : (
-            <View style={styles.list}>
-              {mcpTemplates.map((tpl) => {
-                const isBound = bot.mcpBindings.some((b) => b.templateId === tpl.id && b.enabled);
-                const secretRefs = Object.values(tpl.secretRefs);
-                const hasConfiguredSecret = secretRefs.some((ref) =>
-                  configuredSecretKeys.includes(ref),
-                );
-                const testResult = mcpTestResults[tpl.id] ?? null;
-                const isTestingThis = testingMcpId === tpl.id;
-                let testStatusLine = "";
-                if (testResult) {
-                  if (testResult.ok) {
-                    const serverLabel = testResult.serverName ?? tpl.name;
-                    testStatusLine =
-                      testResult.toolCount !== null
-                        ? t("bots.mcpTestResultOkTools", {
-                            server: serverLabel,
-                            count: testResult.toolCount,
-                            ms: testResult.latencyMs,
-                          })
-                        : t("bots.mcpTestResultOk", {
-                            server: serverLabel,
-                            ms: testResult.latencyMs,
-                          });
-                  } else {
-                    testStatusLine = testResult.error ?? t("bots.mcpTestFailed");
-                  }
-                }
-                return (
-                  <View
-                    key={tpl.id}
-                    style={[
-                      styles.mcpCard,
-                      {
-                        borderColor: isBound ? theme.colors.accent : theme.colors.border,
-                        backgroundColor: theme.colors.surface1,
-                      },
-                    ]}
-                  >
-                    <View style={styles.mcpCardHeader}>
-                      <View style={{ flex: 1, gap: 3 }}>
-                        <Text
-                          style={{
-                            color: theme.colors.foreground,
-                            fontSize: 12,
-                            fontWeight: "600",
-                          }}
-                        >
-                          {tpl.name} ({tpl.id})
-                        </Text>
-                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                          {tpl.transport} ·{" "}
-                          {tpl.role === "memory"
-                            ? t("bots.mcpRoleMemory")
-                            : t("bots.mcpRoleGeneral")}
-                          {hasConfiguredSecret ? ` · ${t("bots.mcpSecretConfigured")}` : ""}
-                        </Text>
-                      </View>
-                      {canEdit ? (
-                        <View style={styles.mcpActions}>
-                          {hostEntry.testMcpTemplate ? (
-                            <Pressable
-                              accessibilityRole="button"
-                              disabled={saving || testingMcpId !== null}
-                              onPress={() => void handleTestMcpTemplate(tpl)}
-                              style={[
-                                styles.chipBtn,
-                                {
-                                  backgroundColor: theme.colors.surface0,
-                                  borderColor: theme.colors.border,
-                                  opacity: saving || testingMcpId !== null ? 0.55 : 1,
-                                },
-                              ]}
-                            >
-                              <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
-                                {isTestingThis
-                                  ? t("bots.mcpTestingAction")
-                                  : t("bots.mcpTestAction")}
-                              </Text>
-                            </Pressable>
-                          ) : null}
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={t("bots.mcpEditTitle")}
-                            onPress={() => startEditMcpTemplate(tpl)}
-                            style={styles.iconBtn}
-                          >
-                            <Icon name="Pencil" size={13} color={theme.colors.foregroundMuted} />
-                          </Pressable>
-                          <Pressable
-                            accessibilityRole="button"
-                            onPress={() => void handleToggleMcpTemplate(tpl)}
-                            style={[
-                              styles.chipBtn,
-                              {
-                                backgroundColor: isBound
-                                  ? theme.colors.accent
-                                  : theme.colors.surface0,
-                                borderColor: isBound ? theme.colors.accent : theme.colors.border,
-                              },
-                            ]}
-                          >
-                            <Text
-                              style={{
-                                color: isBound ? "#ffffff" : theme.colors.foreground,
-                                fontSize: 11,
-                              }}
-                            >
-                              {isBound ? "ON" : "OFF"}
-                            </Text>
-                          </Pressable>
-                          <Pressable
-                            accessibilityRole="button"
-                            onPress={() => void handleRemoveMcpTemplate(tpl.id)}
-                            style={styles.iconBtn}
-                          >
-                            <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
-                          </Pressable>
-                        </View>
-                      ) : null}
-                    </View>
-                    {testResult ? (
-                      <View
-                        style={[styles.mcpTestResultBox, { borderTopColor: theme.colors.border }]}
-                      >
-                        <Text
-                          style={{
-                            fontSize: 11,
-                            color: testResult.ok
-                              ? theme.colors.statusSuccess
-                              : theme.colors.statusDanger,
-                          }}
-                        >
-                          {testStatusLine}
-                        </Text>
-                        {testResult.ok && testResult.toolNames.length > 0 ? (
-                          <Text
-                            numberOfLines={2}
-                            style={{ fontSize: 11, color: theme.colors.foregroundMuted }}
-                          >
-                            {testResult.toolNames.join(", ")}
-                          </Text>
-                        ) : null}
-                      </View>
-                    ) : null}
-                  </View>
-                );
-              })}
-            </View>
-          )}
-
-          {canEdit ? (
-            <View
-              style={[
-                styles.card,
-                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-              ]}
-            >
-              <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
-                {editingMcpId ? t("bots.mcpEditTitle") : t("bots.mcpAddTitle")}
-              </Text>
-              <TextInput
-                value={newMcpId}
-                onChangeText={setNewMcpId}
-                editable={!editingMcpId}
-                placeholder={t("bots.mcpIdPlaceholder")}
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={[
-                  styles.input,
-                  {
-                    color: editingMcpId ? theme.colors.foregroundMuted : theme.colors.foreground,
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface0,
-                  },
-                ]}
-              />
-              <TextInput
-                value={newMcpName}
-                onChangeText={setNewMcpName}
-                placeholder={t("bots.mcpNamePlaceholder")}
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={[
-                  styles.input,
-                  {
-                    color: theme.colors.foreground,
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface0,
-                  },
-                ]}
-              />
-              <View style={styles.chipRow}>
-                {(["stdio", "http", "sse"] as const).map((tr) => {
-                  const active = newMcpTransport === tr;
-                  return (
-                    <Pressable
-                      key={tr}
-                      accessibilityRole="button"
-                      onPress={() => {
-                        setNewMcpTransport(tr);
-                        if (
-                          tr === "stdio" &&
-                          newMcpSecretEnvName.trim().toLowerCase() === "authorization"
-                        ) {
-                          setNewMcpSecretEnvName("");
-                        } else if (tr !== "stdio" && newMcpAuthMode === "bearer") {
-                          setNewMcpSecretEnvName("Authorization");
-                        }
-                      }}
-                      style={[
-                        styles.chipBtn,
-                        {
-                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
-                          borderColor: active ? theme.colors.accent : theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>{tr}</Text>
-                    </Pressable>
-                  );
-                })}
-                {(["general", "memory"] as const).map((role) => {
-                  const active = newMcpRole === role;
-                  return (
-                    <Pressable
-                      key={role}
-                      accessibilityRole="button"
-                      onPress={() => setNewMcpRole(role)}
-                      style={[
-                        styles.chipBtn,
-                        {
-                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
-                          borderColor: active ? theme.colors.accent : theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
-                        {role === "memory" ? t("bots.mcpRoleMemory") : t("bots.mcpRoleGeneral")}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-
-              {newMcpTransport === "stdio" ? (
-                <>
-                  <TextInput
-                    value={newMcpCommand}
-                    onChangeText={setNewMcpCommand}
-                    placeholder={t("bots.mcpCommandPlaceholder")}
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    style={[
-                      styles.input,
-                      {
-                        color: theme.colors.foreground,
-                        borderColor: theme.colors.border,
-                        backgroundColor: theme.colors.surface0,
-                      },
-                    ]}
-                  />
-                  <TextInput
-                    value={newMcpArgs}
-                    onChangeText={setNewMcpArgs}
-                    placeholder={t("bots.mcpArgsPlaceholder")}
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    style={[
-                      styles.input,
-                      {
-                        color: theme.colors.foreground,
-                        borderColor: theme.colors.border,
-                        backgroundColor: theme.colors.surface0,
-                      },
-                    ]}
-                  />
-                  <TextInput
-                    value={newMcpSecretEnvName}
-                    onChangeText={setNewMcpSecretEnvName}
-                    placeholder={t("bots.mcpSecretEnvPlaceholder")}
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    style={[
-                      styles.input,
-                      {
-                        color: theme.colors.foreground,
-                        borderColor: theme.colors.border,
-                        backgroundColor: theme.colors.surface0,
-                      },
-                    ]}
-                  />
-                </>
-              ) : (
-                <>
-                  <TextInput
-                    value={newMcpUrl}
-                    onChangeText={setNewMcpUrl}
-                    placeholder={t("bots.mcpUrlPlaceholder")}
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    style={[
-                      styles.input,
-                      {
-                        color: theme.colors.foreground,
-                        borderColor: theme.colors.border,
-                        backgroundColor: theme.colors.surface0,
-                      },
-                    ]}
-                  />
-                  <View style={styles.chipRow}>
-                    {(["bearer", "header"] as const).map((authMode) => {
-                      const active = newMcpAuthMode === authMode;
-                      return (
-                        <Pressable
-                          key={authMode}
-                          accessibilityRole="button"
-                          onPress={() => {
-                            setNewMcpAuthMode(authMode);
-                            if (authMode === "bearer") {
-                              setNewMcpSecretEnvName("Authorization");
-                            } else if (newMcpSecretEnvName.toLowerCase() === "authorization") {
-                              setNewMcpSecretEnvName("");
-                            }
-                          }}
-                          style={[
-                            styles.chipBtn,
-                            {
-                              backgroundColor: active
-                                ? theme.colors.surface2
-                                : theme.colors.surface0,
-                              borderColor: active ? theme.colors.accent : theme.colors.border,
-                            },
-                          ]}
-                        >
-                          <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
-                            {authMode === "bearer"
-                              ? t("bots.mcpAuthBearer")
-                              : t("bots.mcpAuthCustomHeader")}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </View>
-                  {newMcpAuthMode === "header" ? (
-                    <TextInput
-                      value={newMcpSecretEnvName}
-                      onChangeText={setNewMcpSecretEnvName}
-                      placeholder={t("bots.mcpHeaderNamePlaceholder")}
-                      placeholderTextColor={theme.colors.foregroundMuted}
-                      style={[
-                        styles.input,
-                        {
-                          color: theme.colors.foreground,
-                          borderColor: theme.colors.border,
-                          backgroundColor: theme.colors.surface0,
-                        },
-                      ]}
-                    />
-                  ) : null}
-                </>
-              )}
-
-              <TextInput
-                value={newMcpSecretVal}
-                onChangeText={setNewMcpSecretVal}
-                secureTextEntry
-                placeholder={(() => {
-                  const editedTpl = editingMcpId
-                    ? mcpTemplates.find((tpl) => tpl.id === editingMcpId)
-                    : undefined;
-                  const hasStored = Boolean(
-                    editedTpl &&
-                    Object.values(editedTpl.secretRefs).some((ref) =>
-                      configuredSecretKeys.includes(ref),
-                    ),
-                  );
-                  if (hasStored) {
-                    return t("bots.mcpSecretKeepPlaceholder");
-                  }
-                  if (newMcpTransport !== "stdio" && newMcpAuthMode === "bearer") {
-                    return t("bots.mcpBearerValPlaceholder");
-                  }
-                  return t("bots.mcpSecretValPlaceholder");
-                })()}
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={[
-                  styles.input,
-                  {
-                    color: theme.colors.foreground,
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface0,
-                  },
-                ]}
-              />
-
-              {!editingMcpId ? (
-                <View style={styles.switchRow}>
-                  <Switch value={bindNewMcpToBot} onValueChange={setBindNewMcpToBot} />
-                  <Text style={{ flex: 1, color: theme.colors.foreground, fontSize: 12 }}>
-                    {t("bots.mcpAutoBindToggle")}
-                  </Text>
-                </View>
-              ) : null}
-
-              <View style={styles.rowBetween}>
-                {editingMcpId ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={saving}
-                    onPress={resetMcpForm}
-                    style={[
-                      styles.chipBtn,
-                      {
-                        backgroundColor: theme.colors.surface0,
-                        borderColor: theme.colors.border,
-                        paddingVertical: 8,
-                        paddingHorizontal: 12,
-                      },
-                    ]}
-                  >
-                    <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-                      {t("bots.mcpCancelEditAction")}
-                    </Text>
-                  </Pressable>
-                ) : null}
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={saving || !newMcpId.trim() || !newMcpName.trim()}
-                  onPress={() => void handleAddMcpTemplate()}
-                  style={[
-                    styles.primaryBtn,
-                    {
-                      flex: 1,
-                      backgroundColor: theme.colors.accent,
-                      opacity: saving || !newMcpId.trim() || !newMcpName.trim() ? 0.5 : 1,
-                    },
-                  ]}
-                >
-                  <Text style={styles.primaryBtnText}>
-                    {editingMcpId ? t("bots.mcpUpdateAction") : t("bots.mcpAddAction")}
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
-          ) : null}
+          <BotSkillsTriggersPanels
+            activeTab="skills"
+            theme={theme}
+            hostEntry={hostEntry}
+            bot={bot}
+            actorMemberId={actorMemberId}
+            canEdit={canEdit}
+            skills={skills}
+            evolutionProposals={evolutionProposals}
+            configuredSecretKeys={configuredSecretKeys}
+            guardrailStatus={guardrailStatus}
+            recentRuns={recentRuns}
+            onRefreshBrain={onRefreshBrain}
+          />
+          {renderMcpSection()}
         </View>
       ) : null}
 
-      {activeTab === "skills" || activeTab === "triggers" ? (
+      {resolvedTab === "runtime" ? (
         <BotSkillsTriggersPanels
-          activeTab={activeTab}
+          activeTab="triggers"
           theme={theme}
           hostEntry={hostEntry}
           bot={bot}

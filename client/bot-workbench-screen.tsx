@@ -6,12 +6,16 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { type LayoutChangeEvent, Pressable, StyleSheet, Text, View } from "react-native";
 import { useHosts, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { Icon, Loading, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
+  BOT_CANONICAL_INSPECTOR_TABS,
+  normalizeBotInspectorTab,
   pickUrgentBotThreadId,
+  type BotCanonicalInspectorTab,
+  type BotRuntimeStatus,
   type BotRuntimeSummary,
   type BotThreadSummary,
   type TeamCollabBotsBrainReadOutput,
@@ -21,18 +25,43 @@ import { deepJsonEqual } from "../shared/sidebar-model.js";
 import { detectBotThreadModelDrift, formatBotModelSummary } from "../shared/bot-model-picker.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotEditorModal } from "./bot-editor-modal.js";
-import { BotInspectorPanels, type BotInspectorTab } from "./bot-inspector-panels.js";
+import { BotInspectorPanels } from "./bot-inspector-panels.js";
 import {
+  getActiveTeamCollabBot,
   getTeamCollabHostEntry,
   notifyTeamBotsChanged,
+  setActiveTeamCollabBot,
   subscribeTeamBotsChanged,
   useTeamCollabHosts,
   type HostProviderOption,
 } from "./host-registry.js";
-import { useDefaultMemberId } from "./web.js";
+import { ThreadPickerModal } from "./thread-picker.js";
+import { updateSidebarPreferences, useDefaultMemberId, useSidebarPreferences } from "./web.js";
 import { messages } from "./messages.js";
 
-type WorkbenchMobileTab = "chat" | BotInspectorTab;
+type WorkbenchMobileTab = "chat" | BotCanonicalInspectorTab;
+
+export const MAX_TOPBAR_BOT_ACTIONS = 4;
+
+function resolveThreadStatusColor(
+  status: BotRuntimeStatus | undefined,
+  unread: boolean | undefined,
+  theme: PluginScreenProps["theme"],
+): string | null {
+  if (status === "waiting_permission" || status === "needs_input") {
+    return theme.colors.statusWarning;
+  }
+  if (status === "error") {
+    return theme.colors.statusDanger;
+  }
+  if (status === "running") {
+    return theme.colors.accent;
+  }
+  if (status === "unread" || unread === true) {
+    return theme.colors.statusDanger;
+  }
+  return null;
+}
 
 export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: PluginScreenProps) {
   const { t } = useTranslation(messages);
@@ -40,6 +69,11 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const hosts = useTeamCollabHosts();
   const paseoHosts = useHosts();
   const [defaultMemberId, setDefaultMemberId] = useDefaultMemberId();
+  const [sidebarPrefs] = useSidebarPreferences();
+  const inspectorOpen = sidebarPrefs.botWorkbenchInspectorOpen;
+  const setInspectorOpenPersisted = useCallback((nextOpen: boolean) => {
+    updateSidebarPreferences({ botWorkbenchInspectorOpen: nextOpen });
+  }, []);
   const paramActorMemberId =
     typeof params.actorMemberId === "string" && params.actorMemberId.trim()
       ? params.actorMemberId.trim()
@@ -49,6 +83,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const targetHostId = params.hostId || host.id;
   const botId = params.botId || "";
   const requestedThreadId = params.threadId || "";
+  const requestedInspectorTab = normalizeBotInspectorTab(params.inspectorTab);
 
   const hostDisplayName = useMemo(() => {
     const matched = paseoHosts.find((entry) => entry.serverId === targetHostId);
@@ -76,18 +111,20 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const [brain, setBrain] = useState<TeamCollabBotsBrainReadOutput | null>(null);
   const [selectedThreadId, setSelectedThreadId] = useState<string>(requestedThreadId);
   const [mobileTab, setMobileTab] = useState<WorkbenchMobileTab>("chat");
-  const [inspectorTab, setInspectorTab] = useState<BotInspectorTab>("soul");
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorTab, setInspectorTab] = useState<BotCanonicalInspectorTab>("setup");
+  const [desktopSplitWidth, setDesktopSplitWidth] = useState(1200);
   const [editorOpen, setEditorOpen] = useState(false);
-  const [hostProviders, setHostProviders] = useState<HostProviderOption[]>([]);
 
   const [newThreadOpen, setNewThreadOpen] = useState(false);
   const [newThreadTitle, setNewThreadTitle] = useState("");
-  const [renameModalOpen, setRenameModalOpen] = useState(false);
+  const [threadPickerOpen, setThreadPickerOpen] = useState(false);
+  const [renamingThread, setRenamingThread] = useState<BotThreadSummary | null>(null);
   const [renameTitleDraft, setRenameTitleDraft] = useState("");
   const [threadActionsOpen, setThreadActionsOpen] = useState(false);
   useEffect(() => {
     setThreadActionsOpen(false);
+    setThreadPickerOpen(false);
+    setRenamingThread(null);
   }, [botId, targetHostId]);
   const [archivedModalOpen, setArchivedModalOpen] = useState(false);
   const [viewingArchivedThreadId, setViewingArchivedThreadId] = useState<string | null>(null);
@@ -95,6 +132,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const [draftMessage, setDraftMessage] = useState("");
   const [sending, setSending] = useState(false);
   const [refreshSeq, setRefreshSeq] = useState(0);
+  const [hostProviders, setHostProviders] = useState<HostProviderOption[]>([]);
 
   const hostEntryRef = useRef(hostEntry);
   hostEntryRef.current = hostEntry;
@@ -110,6 +148,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   activeTargetKeyRef.current = targetKey;
   const markedReadKeyRef = useRef("");
   const appliedReqThreadRef = useRef("");
+  const appliedReqInspectorRef = useRef("");
 
   useEffect(() => {
     mountedRef.current = true;
@@ -121,6 +160,27 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   useEffect(() => {
     appliedReqThreadRef.current = "";
   }, [targetKey, requestedThreadId]);
+
+  useEffect(() => {
+    appliedReqInspectorRef.current = "";
+  }, [targetKey, requestedInspectorTab]);
+
+  useEffect(() => {
+    if (!requestedInspectorTab) return;
+    const reqKey = `${targetKey}:${requestedInspectorTab}`;
+    if (appliedReqInspectorRef.current === reqKey) return;
+    appliedReqInspectorRef.current = reqKey;
+    setInspectorTab(requestedInspectorTab);
+    setInspectorOpenPersisted(true);
+    setMobileTab(requestedInspectorTab);
+  }, [requestedInspectorTab, setInspectorOpenPersisted, targetKey]);
+
+  const handleDesktopSplitLayout = useCallback((event: LayoutChangeEvent) => {
+    const nextWidth = Math.round(event.nativeEvent.layout.width);
+    if (nextWidth > 0) {
+      setDesktopSplitWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+    }
+  }, []);
 
   const emitTeamBotsChanged = useCallback(() => {
     selfNotifyRef.current = true;
@@ -271,6 +331,33 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     if (candidateThreads.length === 0) return null;
     return candidateThreads.find((thr) => thr.threadId === selectedThreadId) ?? candidateThreads[0];
   }, [threads, summary?.threads, selectedThreadId]);
+
+  const activeThreadId = activeThread?.threadId ?? null;
+  useEffect(() => {
+    if (
+      loadedTargetKeyRef.current !== targetKey ||
+      loading ||
+      loadError ||
+      !targetHostId ||
+      !botId
+    ) {
+      return;
+    }
+    setActiveTeamCollabBot({
+      hostId: targetHostId,
+      botId,
+      threadId: activeThreadId,
+    });
+  }, [activeThreadId, botId, loadError, loading, targetHostId, targetKey]);
+
+  useEffect(() => {
+    return () => {
+      const current = getActiveTeamCollabBot();
+      if (current && current.hostId === targetHostId && current.botId === botId) {
+        setActiveTeamCollabBot(null);
+      }
+    };
+  }, [botId, targetHostId]);
 
   const archivedThreads = brain?.archivedThreads ?? [];
   const viewingArchivedThread: BotThreadSummary | null = useMemo(() => {
@@ -462,8 +549,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         })
       : Promise.resolve(false);
 
-  const handleRenameActiveThread = async () => {
-    if (!hostEntry?.updateBotThread || !summary || !activeThread) return;
+  const handleRenameThreadSubmit = async () => {
+    const targetThread = renamingThread ?? activeThread;
+    if (!hostEntry?.updateBotThread || !summary || !targetThread) return;
     if (!effectiveActorMemberId) {
       toast.error(t("bots.needActorNotice"));
       return;
@@ -474,12 +562,83 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     try {
       await hostEntry.updateBotThread({
         botId: summary.bot.id,
-        threadId: activeThread.threadId,
+        threadId: targetThread.threadId,
         actorMemberId: effectiveActorMemberId,
         title: nextTitle,
       });
-      setRenameModalOpen(false);
+      setRenamingThread(null);
       toast.show(t("bots.toastThreadRenamed", { title: nextTitle }), { variant: "success" });
+      emitTeamBotsChanged();
+      await loadData();
+    } catch (error) {
+      toast.error(
+        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+      );
+    } finally {
+      setThreadBusy(false);
+    }
+  };
+
+  const handleTogglePinThread = async (thread: BotThreadSummary) => {
+    if (!hostEntry?.updateBotThread || !summary) return;
+    if (!effectiveActorMemberId) {
+      toast.error(t("bots.needActorNotice"));
+      return;
+    }
+    setThreadBusy(true);
+    try {
+      await hostEntry.updateBotThread({
+        botId: summary.bot.id,
+        threadId: thread.threadId,
+        actorMemberId: effectiveActorMemberId,
+        pinned: !thread.pinnedAt,
+      });
+      emitTeamBotsChanged();
+      await loadData();
+    } catch (error) {
+      toast.error(
+        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+      );
+    } finally {
+      setThreadBusy(false);
+    }
+  };
+
+  const handleBatchArchiveThreads = async (
+    mode: { kind: "ids"; threadIds: readonly string[] } | { kind: "settled" },
+  ) => {
+    if (!hostEntry?.batchArchiveBotThreads || !summary) return;
+    if (!effectiveActorMemberId) {
+      toast.error(t("bots.needActorNotice"));
+      return;
+    }
+    setThreadBusy(true);
+    try {
+      const res = await hostEntry.batchArchiveBotThreads({
+        botId: summary.bot.id,
+        actorMemberId: effectiveActorMemberId,
+        mode:
+          mode.kind === "ids"
+            ? { kind: "ids", threadIds: [...mode.threadIds] }
+            : { kind: "settled" },
+        reason: "user",
+      });
+      if (selectedThreadId && res.archivedThreadIds.includes(selectedThreadId)) {
+        setSelectedThreadId("");
+      }
+      if (res.failed.length > 0) {
+        toast.show(
+          t("bots.toastThreadsBatchPartial", {
+            archived: res.archivedThreadIds.length,
+            failed: res.failed.length,
+          }),
+          { variant: "warning" },
+        );
+      } else {
+        toast.show(t("bots.toastThreadsBatchArchived", { count: res.archivedThreadIds.length }), {
+          variant: "success",
+        });
+      }
       emitTeamBotsChanged();
       await loadData();
     } catch (error) {
@@ -653,8 +812,11 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
 
   const bot = brain.bot;
   const evolutionProposals = brain.evolutionProposals ?? [];
-  const pendingSoulCount = evolutionProposals.filter(
-    (p) => p.status === "pending" && p.target === "soul",
+  const pendingSetupCount = evolutionProposals.filter(
+    (p) => p.status === "pending" && (p.target === "soul" || p.target === "agents"),
+  ).length;
+  const pendingKnowledgeCount = evolutionProposals.filter(
+    (p) => p.status === "pending" && p.target === "knowledge",
   ).length;
   const pendingSkillCount = evolutionProposals.filter(
     (p) => p.status === "pending" && p.target === "private_skill",
@@ -731,9 +893,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     budgetColor = theme.colors.statusWarning;
   }
   const openTriggersInspector = () => {
-    setInspectorTab("triggers");
-    setInspectorOpen(true);
-    setMobileTab("triggers");
+    setInspectorTab("runtime");
+    setInspectorOpenPersisted(true);
+    setMobileTab("runtime");
   };
 
   const renderChatPane = () => (
@@ -1049,60 +1211,69 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     </View>
   );
 
-  const renderThreadChips = (compactMode: boolean) =>
-    threads.map((thr) => {
-      const active = !viewingArchivedThread && activeThread?.threadId === thr.threadId;
-      let thrDotColor: string | null = null;
-      if (thr.liveStatus === "waiting_permission" || thr.liveStatus === "needs_input") {
-        thrDotColor = theme.colors.statusWarning;
-      } else if (thr.liveStatus === "error") {
-        thrDotColor = theme.colors.statusDanger;
-      } else if (thr.liveStatus === "running") {
-        thrDotColor = theme.colors.accent;
-      } else if (thr.liveStatus === "unread" || thr.unread) {
-        thrDotColor = theme.colors.statusDanger;
-      }
-      return (
-        <Pressable
-          key={thr.threadId}
-          accessibilityRole="button"
-          hitSlop={compactMode ? 4 : undefined}
-          onPress={() => {
-            if (activeThread?.threadId === thr.threadId && activeThreadIsUnread) {
-              markedReadKeyRef.current = "";
-            }
-            setViewingArchivedThreadId(null);
-            setSelectedThreadId(thr.threadId);
-          }}
-          style={[
-            styles.threadChip,
-            compactMode ? styles.threadChipCompact : undefined,
-            {
-              backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
-              borderColor: active ? theme.colors.accent : theme.colors.border,
-            },
-          ]}
-        >
-          {thrDotColor ? (
-            <View style={[styles.threadStatusDot, { backgroundColor: thrDotColor }]} />
-          ) : null}
-          <Text
-            numberOfLines={1}
-            style={{
-              fontSize: compactMode ? 12 : 11,
-              flexShrink: 1,
-              color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-            }}
-          >
-            {thr.title}
-          </Text>
-        </Pressable>
-      );
-    });
+  const activeThreadLabel = displayedThread?.title ?? bot.name;
+  const activeThreadDotColor = displayedThread
+    ? resolveThreadStatusColor(displayedThread.liveStatus, displayedThread.unread, theme)
+    : null;
+  const otherThreadAttention = threads.some(
+    (thr) =>
+      thr.threadId !== activeThread?.threadId &&
+      (thr.liveStatus === "waiting_permission" ||
+        thr.liveStatus === "needs_input" ||
+        thr.liveStatus === "error" ||
+        thr.liveStatus === "unread" ||
+        thr.unread === true ||
+        (thr.pendingPermissions ?? 0) > 0),
+  );
+
+  const renderThreadPickerTrigger = (compactMode: boolean) => (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={t("bots.threadPickerTriggerA11y", { title: activeThreadLabel })}
+      hitSlop={compactMode ? 4 : undefined}
+      onPress={() => setThreadPickerOpen(true)}
+      style={[
+        styles.threadPickerBtn,
+        compactMode ? styles.threadPickerBtnCompact : undefined,
+        {
+          backgroundColor: theme.colors.surface0,
+          borderColor: otherThreadAttention ? theme.colors.statusWarning : theme.colors.border,
+        },
+      ]}
+    >
+      {activeThreadDotColor ? (
+        <View style={[styles.threadStatusDot, { backgroundColor: activeThreadDotColor }]} />
+      ) : null}
+      {displayedThread?.pinnedAt && !viewingArchivedThread ? (
+        <Icon name="Pin" size={11} color={theme.colors.accent} />
+      ) : null}
+      <Text
+        numberOfLines={1}
+        style={{
+          fontSize: compactMode ? 12 : 12,
+          fontWeight: "500",
+          flexShrink: 1,
+          color: theme.colors.foreground,
+        }}
+      >
+        {activeThreadLabel}
+      </Text>
+      {threads.length > 0 ? (
+        <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+          ({threads.length})
+        </Text>
+      ) : null}
+      {otherThreadAttention ? (
+        <View style={[styles.threadStatusDot, { backgroundColor: theme.colors.statusWarning }]} />
+      ) : null}
+      <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
+    </Pressable>
+  );
 
   const budgetPillNode =
     guardrail && guardrail.dailyBudgetUsd > 0 ? (
       <Pressable
+        key="budget"
         accessibilityRole="button"
         hitSlop={4}
         onPress={openTriggersInspector}
@@ -1119,10 +1290,28 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           })}
         </Text>
       </Pressable>
-    ) : null;
+    ) : (
+      <Pressable
+        key="budget"
+        accessibilityRole="button"
+        accessibilityLabel={t("bots.openTriggersAction")}
+        hitSlop={4}
+        onPress={openTriggersInspector}
+        style={[
+          styles.headerBtn,
+          layout.compact ? styles.headerBtnCompact : undefined,
+          { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+        ]}
+      >
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+          {t("bots.tabRuntime")}
+        </Text>
+      </Pressable>
+    );
 
   const settingsBtnNode = brain.canEdit ? (
     <Pressable
+      key="settings"
       accessibilityRole="button"
       accessibilityLabel={t("bots.editBotTitle", { name: bot.name })}
       hitSlop={4}
@@ -1136,6 +1325,54 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       <Icon name="Settings" size={14} color={theme.colors.foreground} />
     </Pressable>
   ) : null;
+
+  const inspectorToggleBtnNode = (
+    <Pressable
+      key="inspector"
+      accessibilityRole="button"
+      onPress={() => setInspectorOpenPersisted(!inspectorOpen)}
+      style={[
+        styles.headerBtn,
+        {
+          backgroundColor: inspectorOpen ? theme.colors.surface2 : theme.colors.surface0,
+          borderColor: inspectorOpen ? theme.colors.accent : theme.colors.border,
+        },
+      ]}
+    >
+      <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+        {t("bots.inspectorToggle")}
+      </Text>
+    </Pressable>
+  );
+
+  const moreActionsBtnNode = (
+    <Pressable
+      key="more"
+      accessibilityRole="button"
+      accessibilityLabel={t("bots.threadActionsMenu")}
+      disabled={threadBusy}
+      onPress={() => setThreadActionsOpen(true)}
+      style={[
+        styles.headerBtn,
+        {
+          backgroundColor: theme.colors.surface0,
+          borderColor: theme.colors.border,
+          opacity: threadBusy ? 0.5 : 1,
+        },
+      ]}
+    >
+      <Icon name="MoreHorizontal" size={14} color={theme.colors.foreground} />
+    </Pressable>
+  );
+
+  const desktopBotActionNodes = [
+    budgetPillNode,
+    settingsBtnNode,
+    inspectorToggleBtnNode,
+    moreActionsBtnNode,
+  ]
+    .filter((node): node is React.ReactElement => node !== null)
+    .slice(0, MAX_TOPBAR_BOT_ACTIONS);
 
   const hasCompactThreadActions = Boolean(
     (activeThread && !viewingArchivedThread) || archivedThreads.length > 0,
@@ -1152,23 +1389,14 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         >
           <View style={styles.headerTopRowCompact}>
             {renderHeaderIdentity(true)}
-            {budgetPillNode || settingsBtnNode ? (
-              <View style={styles.headerCompactActions}>
-                {budgetPillNode}
-                {settingsBtnNode}
-              </View>
-            ) : null}
+            <View style={styles.headerCompactActions}>
+              {guardrail && guardrail.dailyBudgetUsd > 0 ? budgetPillNode : null}
+              {settingsBtnNode}
+            </View>
           </View>
 
           <View style={styles.mobileThreadsRow}>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              style={styles.mobileThreadsScrollBox}
-              contentContainerStyle={styles.threadsScroll}
-            >
-              {renderThreadChips(true)}
-            </ScrollView>
+            {renderThreadPickerTrigger(true)}
             <View style={styles.mobileThreadPinnedActions}>
               <Pressable
                 accessibilityRole="button"
@@ -1218,115 +1446,120 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       >
         {renderHeaderIdentity(false)}
         <View style={styles.headerRight}>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            style={styles.desktopThreadsScrollBox}
-            contentContainerStyle={styles.threadsScroll}
-          >
-            {renderThreadChips(false)}
-          </ScrollView>
-
-          {activeThread && !viewingArchivedThread ? (
-            <>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("bots.renameThreadAction")}
-                disabled={threadBusy}
-                onPress={() => {
-                  setRenameTitleDraft(activeThread.title);
-                  setRenameModalOpen(true);
-                }}
-                style={[
-                  styles.headerBtn,
-                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                ]}
-              >
-                <Icon name="Pencil" size={12} color={theme.colors.foreground} />
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("bots.archiveThreadAction")}
-                disabled={threadBusy}
-                onPress={() => void handleArchiveThread(activeThread)}
-                style={[
-                  styles.headerBtn,
-                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                ]}
-              >
-                <Icon name="Archive" size={12} color={theme.colors.foregroundMuted} />
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                disabled={threadBusy}
-                onPress={() => void handleRolloverThread()}
-                style={[
-                  styles.headerBtn,
-                  {
-                    backgroundColor: theme.colors.surface0,
-                    borderColor: theme.colors.border,
-                    opacity: threadBusy ? 0.5 : 1,
-                  },
-                ]}
-              >
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                  {t("bots.rolloverThreadAction")}
-                </Text>
-              </Pressable>
-            </>
-          ) : null}
-
-          {budgetPillNode}
-
-          {archivedThreads.length > 0 ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setArchivedModalOpen(true)}
-              style={[
-                styles.headerBtn,
-                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-              ]}
-            >
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                {t("bots.archivedThreadsAction", { count: archivedThreads.length })}
-              </Text>
-            </Pressable>
-          ) : null}
-
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setNewThreadOpen(true)}
-            style={[
-              styles.headerBtn,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-            ]}
-          >
-            <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
-              {t("bots.newThreadAction")}
-            </Text>
-          </Pressable>
-
-          {settingsBtnNode}
-
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setInspectorOpen((v) => !v)}
-            style={[
-              styles.headerBtn,
-              {
-                backgroundColor: inspectorOpen ? theme.colors.surface2 : theme.colors.surface0,
-                borderColor: inspectorOpen ? theme.colors.accent : theme.colors.border,
-              },
-            ]}
-          >
-            <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
-              {t("bots.inspectorToggle")}
-            </Text>
-          </Pressable>
+          {renderThreadPickerTrigger(false)}
+          <View testID="bot-workbench-topbar-bot-actions" style={styles.headerRightActions}>
+            {desktopBotActionNodes}
+          </View>
         </View>
       </View>
     );
   };
+
+  const renderDesktopInspectorInner = () => (
+    <>
+      <View
+        style={[
+          styles.inspectorHeaderRow,
+          { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+        ]}
+      >
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={styles.inspectorTabBar}
+          contentContainerStyle={styles.inspectorTabBarContent}
+        >
+          {BOT_CANONICAL_INSPECTOR_TABS.map((tabId) => {
+            const active = inspectorTab === tabId;
+            let label = t("bots.tabRuntime");
+            if (tabId === "setup") {
+              label =
+                pendingSetupCount > 0
+                  ? `${t("bots.tabSetup")} (${pendingSetupCount})`
+                  : t("bots.tabSetup");
+            } else if (tabId === "knowledge") {
+              label =
+                pendingKnowledgeCount > 0
+                  ? `${t("bots.tabKnowledge")} (${pendingKnowledgeCount})`
+                  : t("bots.tabKnowledge");
+            } else if (tabId === "memory") {
+              label = t("bots.tabMemory");
+            } else if (tabId === "capabilities") {
+              label =
+                pendingSkillCount > 0
+                  ? `${t("bots.tabCapabilities")} (${pendingSkillCount})`
+                  : t("bots.tabCapabilities");
+            }
+            return (
+              <Pressable
+                key={tabId}
+                accessibilityRole="button"
+                onPress={() => setInspectorTab(tabId)}
+                style={[
+                  styles.inspectorTabBtn,
+                  active
+                    ? {
+                        backgroundColor: theme.colors.surface2,
+                        borderColor: theme.colors.accent,
+                      }
+                    : { borderColor: "transparent" },
+                ]}
+              >
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontWeight: active ? "600" : "400",
+                    color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                  }}
+                >
+                  {label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("bots.inspectorCloseA11y")}
+          hitSlop={4}
+          onPress={() => setInspectorOpenPersisted(false)}
+          style={[styles.inspectorCloseBtn, { borderColor: theme.colors.border }]}
+        >
+          <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+        </Pressable>
+      </View>
+      <BotInspectorPanels
+        activeTab={inspectorTab}
+        theme={theme}
+        hostEntry={hostEntry}
+        bot={bot}
+        actorMemberId={effectiveActorMemberId}
+        canEdit={brain.canEdit}
+        soulMarkdown={brain.soulMarkdown}
+        agentsMarkdown={brain.agentsMarkdown}
+        agentsIsDefault={brain.agentsIsDefault}
+        userMarkdown={brain.userMarkdown}
+        inheritedProfileScope={brain.inheritedProfileScope}
+        inheritedProfileId={brain.inheritedProfileId}
+        inheritedProfileMarkdown={brain.inheritedProfileMarkdown}
+        knowledgeDocs={brain.knowledgeDocs}
+        coreMemoryMarkdown={brain.coreMemoryMarkdown}
+        coreMemoryBytes={brain.coreMemoryBytes}
+        memoryDocs={brain.memoryDocs}
+        mcpTemplates={brain.mcpTemplates}
+        configuredSecretKeys={brain.configuredSecretKeys}
+        skills={brain.skills}
+        evolutionProposals={evolutionProposals}
+        guardrailStatus={brain.guardrailStatus}
+        recentRuns={brain.recentRuns}
+        onRefreshBrain={refreshBrainAndNotifyDock}
+        onRolloverThread={activeThread ? handleRolloverThread : undefined}
+        threadBusy={threadBusy}
+      />
+    </>
+  );
+
+  const isOverlayInspector = desktopSplitWidth > 0 && desktopSplitWidth < 1100;
 
   return (
     <View style={[styles.screen, { backgroundColor: theme.colors.surface0 }]}>
@@ -1343,25 +1576,28 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
             ]}
             contentContainerStyle={styles.mobileTabsContent}
           >
-            {(["chat", "soul", "memory", "mcp", "skills", "triggers"] as const).map((tabId) => {
+            {(["chat", ...BOT_CANONICAL_INSPECTOR_TABS] as const).map((tabId) => {
               const active = mobileTab === tabId;
-              let label = t("bots.tabTriggers");
+              let label = t("bots.tabRuntime");
               if (tabId === "chat") {
                 label = t("bots.tabChat");
-              } else if (tabId === "soul") {
+              } else if (tabId === "setup") {
                 label =
-                  pendingSoulCount > 0
-                    ? `${t("bots.tabSoul")} (${pendingSoulCount})`
-                    : t("bots.tabSoul");
+                  pendingSetupCount > 0
+                    ? `${t("bots.tabSetup")} (${pendingSetupCount})`
+                    : t("bots.tabSetup");
+              } else if (tabId === "knowledge") {
+                label =
+                  pendingKnowledgeCount > 0
+                    ? `${t("bots.tabKnowledge")} (${pendingKnowledgeCount})`
+                    : t("bots.tabKnowledge");
               } else if (tabId === "memory") {
                 label = t("bots.tabMemory");
-              } else if (tabId === "mcp") {
-                label = t("bots.tabMcp");
-              } else if (tabId === "skills") {
+              } else if (tabId === "capabilities") {
                 label =
                   pendingSkillCount > 0
-                    ? `${t("bots.tabSkills")} (${pendingSkillCount})`
-                    : t("bots.tabSkills");
+                    ? `${t("bots.tabCapabilities")} (${pendingSkillCount})`
+                    : t("bots.tabCapabilities");
               }
               return (
                 <Pressable
@@ -1401,6 +1637,13 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 actorMemberId={effectiveActorMemberId}
                 canEdit={brain.canEdit}
                 soulMarkdown={brain.soulMarkdown}
+                agentsMarkdown={brain.agentsMarkdown}
+                agentsIsDefault={brain.agentsIsDefault}
+                userMarkdown={brain.userMarkdown}
+                inheritedProfileScope={brain.inheritedProfileScope}
+                inheritedProfileId={brain.inheritedProfileId}
+                inheritedProfileMarkdown={brain.inheritedProfileMarkdown}
+                knowledgeDocs={brain.knowledgeDocs}
                 coreMemoryMarkdown={brain.coreMemoryMarkdown}
                 coreMemoryBytes={brain.coreMemoryBytes}
                 memoryDocs={brain.memoryDocs}
@@ -1418,94 +1661,38 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           </View>
         </>
       ) : (
-        <View style={styles.desktopSplit}>
+        <View style={styles.desktopSplit} onLayout={handleDesktopSplitLayout}>
           <View style={styles.desktopLeft}>{renderChatPane()}</View>
-          {inspectorOpen ? (
+          {inspectorOpen && isOverlayInspector ? (
+            <View style={styles.inspectorOverlayLayer} pointerEvents="box-none">
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("bots.inspectorCloseA11y")}
+                onPress={() => setInspectorOpenPersisted(false)}
+                style={styles.inspectorBackdrop}
+              />
+              <View
+                style={[
+                  styles.desktopRight,
+                  styles.desktopRightOverlay,
+                  {
+                    borderLeftColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+              >
+                {renderDesktopInspectorInner()}
+              </View>
+            </View>
+          ) : null}
+          {inspectorOpen && !isOverlayInspector ? (
             <View
               style={[
                 styles.desktopRight,
                 { borderLeftColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
               ]}
             >
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                style={[
-                  styles.inspectorTabBar,
-                  {
-                    backgroundColor: theme.colors.surface1,
-                    borderBottomColor: theme.colors.border,
-                  },
-                ]}
-                contentContainerStyle={styles.inspectorTabBarContent}
-              >
-                {(["soul", "memory", "mcp", "skills", "triggers"] as const).map((tabId) => {
-                  const active = inspectorTab === tabId;
-                  let label = t("bots.tabTriggers");
-                  if (tabId === "soul") {
-                    label =
-                      pendingSoulCount > 0
-                        ? `${t("bots.tabSoul")} (${pendingSoulCount})`
-                        : t("bots.tabSoul");
-                  } else if (tabId === "memory") {
-                    label = t("bots.tabMemory");
-                  } else if (tabId === "mcp") {
-                    label = t("bots.tabMcp");
-                  } else if (tabId === "skills") {
-                    label =
-                      pendingSkillCount > 0
-                        ? `${t("bots.tabSkills")} (${pendingSkillCount})`
-                        : t("bots.tabSkills");
-                  }
-                  return (
-                    <Pressable
-                      key={tabId}
-                      accessibilityRole="button"
-                      onPress={() => setInspectorTab(tabId)}
-                      style={[
-                        styles.inspectorTabBtn,
-                        active
-                          ? {
-                              backgroundColor: theme.colors.surface2,
-                              borderColor: theme.colors.accent,
-                            }
-                          : { borderColor: "transparent" },
-                      ]}
-                    >
-                      <Text
-                        style={{
-                          fontSize: 12,
-                          fontWeight: active ? "600" : "400",
-                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                        }}
-                      >
-                        {label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
-              <BotInspectorPanels
-                activeTab={inspectorTab}
-                theme={theme}
-                hostEntry={hostEntry}
-                bot={bot}
-                actorMemberId={effectiveActorMemberId}
-                canEdit={brain.canEdit}
-                soulMarkdown={brain.soulMarkdown}
-                coreMemoryMarkdown={brain.coreMemoryMarkdown}
-                coreMemoryBytes={brain.coreMemoryBytes}
-                memoryDocs={brain.memoryDocs}
-                mcpTemplates={brain.mcpTemplates}
-                configuredSecretKeys={brain.configuredSecretKeys}
-                skills={brain.skills}
-                evolutionProposals={evolutionProposals}
-                guardrailStatus={brain.guardrailStatus}
-                recentRuns={brain.recentRuns}
-                onRefreshBrain={refreshBrainAndNotifyDock}
-                onRolloverThread={activeThread ? handleRolloverThread : undefined}
-                threadBusy={threadBusy}
-              />
+              {renderDesktopInspectorInner()}
             </View>
           ) : null}
         </View>
@@ -1568,9 +1755,59 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         </Modal.Content>
       </Modal>
 
+      <ThreadPickerModal
+        open={threadPickerOpen}
+        onOpenChange={setThreadPickerOpen}
+        theme={theme}
+        threads={threads}
+        archivedCount={archivedThreads.length}
+        activeThreadId={activeThread?.threadId ?? null}
+        viewingArchivedThread={viewingArchivedThread}
+        isTeamBot={bot.scope === "team"}
+        busy={threadBusy}
+        hasBatchArchive={typeof hostEntry.batchArchiveBotThreads === "function"}
+        onSelectThread={(thr) => {
+          if (activeThread?.threadId === thr.threadId && activeThreadIsUnread) {
+            markedReadKeyRef.current = "";
+          }
+          setViewingArchivedThreadId(null);
+          setSelectedThreadId(thr.threadId);
+          setThreadPickerOpen(false);
+        }}
+        onCreateThread={() => {
+          setThreadPickerOpen(false);
+          setNewThreadOpen(true);
+        }}
+        onTogglePin={(thr) => {
+          void handleTogglePinThread(thr);
+        }}
+        onRenameThread={(thr) => {
+          setThreadPickerOpen(false);
+          setRenameTitleDraft(thr.title);
+          setRenamingThread(thr);
+        }}
+        onArchiveThread={(thr) => {
+          void handleArchiveThread(thr);
+        }}
+        onBatchArchiveIds={(threadIds) => {
+          void handleBatchArchiveThreads({ kind: "ids", threadIds });
+        }}
+        onBatchArchiveSettled={() => {
+          void handleBatchArchiveThreads({ kind: "settled" });
+        }}
+        onOpenArchived={() => {
+          setThreadPickerOpen(false);
+          setArchivedModalOpen(true);
+        }}
+      />
+
       <Modal
-        open={renameModalOpen}
-        onOpenChange={setRenameModalOpen}
+        open={renamingThread !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setRenamingThread(null);
+          }
+        }}
         title={t("bots.renameThreadTitle")}
         icon={<Icon name="Pencil" size={16} color={theme.colors.accent} />}
       >
@@ -1592,7 +1829,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           <View style={styles.modalActions}>
             <Pressable
               accessibilityRole="button"
-              onPress={() => setRenameModalOpen(false)}
+              onPress={() => setRenamingThread(null)}
               style={[
                 styles.secondaryBtn,
                 { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
@@ -1605,7 +1842,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
             <Pressable
               accessibilityRole="button"
               disabled={threadBusy || !renameTitleDraft.trim()}
-              onPress={() => void handleRenameActiveThread()}
+              onPress={() => void handleRenameThreadSubmit()}
               style={[
                 styles.sendBtn,
                 {
@@ -1630,6 +1867,27 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       >
         <Modal.Content>
           <View style={styles.threadActionList}>
+            <Pressable
+              accessibilityRole="button"
+              disabled={threadBusy}
+              onPress={() => {
+                setThreadActionsOpen(false);
+                setNewThreadOpen(true);
+              }}
+              style={[
+                styles.threadActionRow,
+                {
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.border,
+                  opacity: threadBusy ? 0.5 : 1,
+                },
+              ]}
+            >
+              <Icon name="Plus" size={14} color={theme.colors.accent} />
+              <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>
+                {t("bots.newThreadAction")}
+              </Text>
+            </Pressable>
             {activeThread && !viewingArchivedThread ? (
               <>
                 <Pressable
@@ -1637,8 +1895,35 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                   disabled={threadBusy}
                   onPress={() => {
                     setThreadActionsOpen(false);
+                    void handleTogglePinThread(activeThread);
+                  }}
+                  style={[
+                    styles.threadActionRow,
+                    {
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: theme.colors.border,
+                      opacity: threadBusy ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Icon
+                    name="Pin"
+                    size={14}
+                    color={activeThread.pinnedAt ? theme.colors.accent : theme.colors.foreground}
+                  />
+                  <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>
+                    {activeThread.pinnedAt
+                      ? t("bots.threadUnpinAction")
+                      : t("bots.threadPinAction")}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={threadBusy}
+                  onPress={() => {
+                    setThreadActionsOpen(false);
                     setRenameTitleDraft(activeThread.title);
-                    setRenameModalOpen(true);
+                    setRenamingThread(activeThread);
                   }}
                   style={[
                     styles.threadActionRow,
@@ -1741,6 +2026,14 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
             <View style={styles.archivedList}>
               {archivedThreads.map((thr) => {
                 const isPaseoArchived = thr.archivedReason === "paseo_archived";
+                let subLabel = (thr.archivedAt ?? thr.lastActivityAt)
+                  .slice(0, 16)
+                  .replace("T", " ");
+                if (isPaseoArchived) {
+                  subLabel = t("bots.threadPaseoArchivedBadge");
+                } else if (thr.archivedReason === "auto_stale") {
+                  subLabel = t("bots.threadAutoStaleBadge");
+                }
                 return (
                   <View
                     key={thr.threadId}
@@ -1760,9 +2053,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                         {thr.title}
                       </Text>
                       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
-                        {isPaseoArchived
-                          ? t("bots.threadPaseoArchivedBadge")
-                          : (thr.archivedAt ?? thr.lastActivityAt).slice(0, 16).replace("T", " ")}
+                        {subLabel}
                       </Text>
                     </View>
                     <View style={styles.archivedRowActions}>
@@ -1937,20 +2228,32 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     minWidth: 0,
   },
+  headerRightActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
   mobileThreadsRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
   },
-  mobileThreadsScrollBox: {
-    flex: 1,
+  threadPickerBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    maxWidth: 260,
     minWidth: 0,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 7,
+    borderWidth: 1,
   },
-  desktopThreadsScrollBox: {
-    flexGrow: 0,
-    flexShrink: 1,
-    maxWidth: 320,
-    minWidth: 0,
+  threadPickerBtnCompact: {
+    flex: 1,
+    maxWidth: "100%",
+    minHeight: 36,
+    paddingVertical: 7,
   },
   mobileThreadPinnedActions: {
     flexDirection: "row",
@@ -1958,32 +2261,11 @@ const styles = StyleSheet.create({
     gap: 6,
     flexShrink: 0,
   },
-  threadsScroll: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    paddingRight: 4,
-  },
-  threadChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 6,
-    borderWidth: 1,
-    maxWidth: 140,
-  },
-  threadChipCompact: {
-    maxWidth: 180,
-    minHeight: 32,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-  },
   threadStatusDot: {
     width: 6,
     height: 6,
     borderRadius: 3,
+    flexShrink: 0,
   },
   headerBtn: {
     paddingHorizontal: 9,
@@ -2025,6 +2307,7 @@ const styles = StyleSheet.create({
     flex: 1,
     flexDirection: "row",
     minHeight: 0,
+    position: "relative",
   },
   desktopLeft: {
     flex: 1,
@@ -2035,9 +2318,49 @@ const styles = StyleSheet.create({
     borderLeftWidth: 1,
     minHeight: 0,
   },
-  inspectorTabBar: {
-    flexGrow: 0,
+  inspectorOverlayLayer: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 20,
+  },
+  inspectorBackdrop: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: "rgba(0, 0, 0, 0.25)",
+  },
+  desktopRightOverlay: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    width: 340,
+    maxWidth: "90%",
+    zIndex: 21,
+  },
+  inspectorHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
     borderBottomWidth: 1,
+    paddingRight: 6,
+  },
+  inspectorCloseBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: 6,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    marginLeft: 4,
+  },
+  inspectorTabBar: {
+    flex: 1,
+    minWidth: 0,
   },
   inspectorTabBarContent: {
     flexDirection: "row",

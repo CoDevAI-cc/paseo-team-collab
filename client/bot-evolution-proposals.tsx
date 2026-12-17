@@ -42,10 +42,20 @@ export function BotEvolutionProposalsCard({
         {t("bots.evolutionSectionTitle", { count: proposals.length })}
       </Text>
       {proposals.map((proposal) => {
-        const targetLabel =
-          proposal.target === "soul"
-            ? t("bots.evolutionTargetSoul")
-            : t("bots.evolutionTargetSkill", { skillId: proposal.skillId ?? "skill" });
+        let targetLabel = t("bots.evolutionTargetSoul");
+        if (proposal.target === "agents") {
+          targetLabel = t("bots.evolutionTargetAgents");
+        } else if (proposal.target === "knowledge") {
+          targetLabel = t("bots.evolutionTargetKnowledge", {
+            path: proposal.targetPath ?? "knowledge/note.md",
+          });
+        } else if (proposal.target === "private_skill") {
+          const suffix =
+            proposal.targetPath && proposal.targetPath !== "SKILL.md"
+              ? `${proposal.skillId ?? "skill"}/${proposal.targetPath}`
+              : (proposal.skillId ?? "skill");
+          targetLabel = t("bots.evolutionTargetSkill", { skillId: suffix });
+        }
         return (
           <View
             key={proposal.proposalId}
