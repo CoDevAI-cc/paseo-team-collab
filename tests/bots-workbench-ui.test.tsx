@@ -41,9 +41,16 @@ import {
   registerTeamCollabHost,
   resetTeamCollabHostRegistry,
 } from "../client/host-registry.js";
-import { resetSidebarPreferencesForTests } from "../client/web.js";
+import {
+  getSidebarPreferences,
+  makeBotWorkbenchThreadDraftKey,
+  resetSidebarPreferencesForTests,
+  updateBotWorkbenchDraft,
+  updateSidebarPreferences,
+} from "../client/web.js";
 import { messages } from "../client/messages.js";
 import {
+  BOT_WORKBENCH_DRAFT_MAX_ENTRIES,
   classifyMemoryRelPath,
   normalizeBotInspectorTab,
   resolveEvolutionInspectorTab,
@@ -1603,6 +1610,358 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
     } finally {
       if (wbRenderer) {
         await act(async () => wbRenderer!.unmount());
+      }
+      resetSidebarPreferencesForTests();
+      reg.dispose();
+    }
+  });
+
+  it("persists lastThread, LRU-50 draft, inspectorTab, and splitWidth, and supports composer model/mode chips and native agent entry", async () => {
+    setPlatformOs("ios");
+    const updateBotCalls: Array<Record<string, unknown>> = [];
+    const updateThreadCalls: Array<Record<string, unknown>> = [];
+    const createThreadCalls: Array<Record<string, unknown>> = [];
+    const sendMessageCalls: Array<Record<string, unknown>> = [];
+    const openAgentCalls: Array<{ agentId: string; serverId?: string }> = [];
+
+    const thr1: BotThreadSummary = {
+      threadId: "thr_primary",
+      botId: "conductor-1",
+      agentId: "ag_bot_1",
+      title: "Primary",
+      isPrimary: true,
+      createdByMemberId: "jerry",
+      createdAt: "2026-12-17T00:00:00.000Z",
+      lastActivityAt: "2026-12-17T01:00:00.000Z",
+    };
+    const thr2: BotThreadSummary = {
+      threadId: "thr_work",
+      botId: "conductor-1",
+      agentId: "ag_bot_2",
+      title: "Work Thread",
+      isPrimary: false,
+      createdByMemberId: "jerry",
+      createdAt: "2026-12-17T00:10:00.000Z",
+      lastActivityAt: "2026-12-17T02:00:00.000Z",
+    };
+    const thrUnread: BotThreadSummary = {
+      threadId: "thr_unread",
+      botId: "conductor-1",
+      agentId: "ag_bot_3",
+      title: "Unread Thread",
+      isPrimary: false,
+      unread: true,
+      liveStatus: "unread",
+      createdByMemberId: "jerry",
+      createdAt: "2026-12-17T00:20:00.000Z",
+      lastActivityAt: "2026-12-17T03:00:00.000Z",
+    };
+
+    const currentBotSummary: BotRuntimeSummary = {
+      ...SAMPLE_BOT_SUMMARY,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        provider: "claude",
+        model: "claude-sonnet-4-5",
+      },
+      threads: [thr1, thr2, thrUnread],
+      activeThreadCount: 3,
+    };
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async () => ({
+        workspaceId: "ws_1",
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "m4",
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listProviders: async () => [
+        {
+          provider: "claude",
+          label: "Claude",
+          available: true,
+          models: ["claude-sonnet-4-5", "claude-opus-4-5"],
+          modelOptions: [
+            { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" },
+            { id: "claude-opus-4-5", label: "Claude Opus 4.5" },
+          ],
+        },
+      ],
+      getBot: async () => ({ found: true, summary: currentBotSummary }),
+      readBotBrain: async () => ({
+        hostId: "m4",
+        bot: currentBotSummary.bot,
+        canEdit: true,
+        soulMarkdown: "# Soul",
+        agentsMarkdown: "# Agents",
+        agentsIsDefault: true,
+        userMarkdown: "",
+        inheritedProfileScope: null,
+        inheritedProfileId: null,
+        inheritedProfileMarkdown: undefined,
+        knowledgeDocs: [],
+        coreMemoryMarkdown: "",
+        coreMemoryBytes: 0,
+        memoryDocs: [],
+        mcpTemplates: [],
+        configuredSecretKeys: [],
+        skills: [],
+        evolutionProposals: [],
+        threads: currentBotSummary.threads,
+        archivedThreads: [],
+        recentRuns: [],
+        guardrailStatus: {
+          dailyBudgetUsd: 5,
+          dailySpentUsd: 0.4,
+          autoRunsLastHour: 0,
+          maxAutoRunsPerHour: 12,
+          pausedByGuardrail: false,
+          pauseReason: null,
+        },
+      }),
+      updateBot: async (input) => {
+        updateBotCalls.push(input as unknown as Record<string, unknown>);
+        if (typeof input.provider === "string") currentBotSummary.bot.provider = input.provider;
+        if (typeof input.model === "string") currentBotSummary.bot.model = input.model;
+        if (input.guardrails?.writePolicy) {
+          currentBotSummary.bot.guardrails = {
+            ...currentBotSummary.bot.guardrails,
+            writePolicy: input.guardrails.writePolicy,
+          };
+        }
+        return { ok: true, summary: currentBotSummary };
+      },
+      updateBotThread: async (input) => {
+        updateThreadCalls.push(input as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          thread: thr2,
+          summary: currentBotSummary,
+          activeThreads: currentBotSummary.threads,
+          archivedThreads: [],
+        };
+      },
+      createBotThread: async (input) => {
+        createThreadCalls.push(input as unknown as Record<string, unknown>);
+        const created: BotThreadSummary = {
+          threadId: "thr_rolled_over",
+          botId: "conductor-1",
+          agentId: "ag_bot_4",
+          title: input.title ?? "Rolled Over",
+          isPrimary: false,
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-17T04:00:00.000Z",
+          lastActivityAt: "2026-12-17T04:00:00.000Z",
+        };
+        currentBotSummary.threads = [...currentBotSummary.threads, created];
+        return { ok: true, thread: created, summary: currentBotSummary };
+      },
+      sendBotMessage: async (input) => {
+        sendMessageCalls.push(input as unknown as Record<string, unknown>);
+        return { ok: true, threadId: input.threadId ?? "thr_work", agentId: "ag_bot_2" };
+      },
+    });
+
+    // Seed persisted lastThreadByBot to thr_work (even though thr_unread is unread!)
+    updateSidebarPreferences({
+      botWorkbenchInspectorOpen: true,
+      botWorkbenchUi: {
+        lastThreadByBot: { "m4:conductor-1": "thr_work" },
+        draftByThread: {
+          [makeBotWorkbenchThreadDraftKey("m4", "conductor-1", "thr_work")]: "persisted draft",
+        },
+        inspectorTabByBot: {},
+        splitWidth: 1200,
+      },
+    });
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      const mountWorkbench = async (threadIdParam?: string) => {
+        let inst!: TestRenderer.ReactTestRenderer;
+        await act(async () => {
+          inst = TestRenderer.create(
+            <BotWorkbenchScreen
+              theme={TEST_THEME}
+              layout={{ compact: false, width: 1280, height: 800, platform: "ios" } as never}
+              host={{ id: "m4", label: "m4" } as never}
+              params={{
+                hostId: "m4",
+                botId: "conductor-1",
+                actorMemberId: "jerry",
+                ...(threadIdParam ? { threadId: threadIdParam } : {}),
+              }}
+              navigation={{
+                openWorkspace: () => {},
+                openAgent: (target) => openAgentCalls.push(target),
+              }}
+            />,
+          );
+          await new Promise((r) => setTimeout(r, 25));
+        });
+        return inst;
+      };
+
+      renderer = await mountWorkbench();
+
+      // A + B: restored thr_work and its draft (did NOT jump to thr_unread)
+      const textInput = renderer.root.find(
+        (n) =>
+          String(n.type) === "MockTextInput" && n.props?.placeholder === "bots.composerPlaceholder",
+      );
+      expect(textInput.props.value).toBe("persisted draft");
+
+      // Edit draft -> close -> reopen -> still present
+      await act(async () => {
+        textInput.props.onChangeText("updated draft before close");
+      });
+      // C: switch inspector tab to Memory
+      const memoryTab = renderer.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => {
+          const visit = (x: ReactTestInstance | string): string =>
+            typeof x === "string" ? x : x.children.map(visit).join("");
+          return visit(n).includes("bots.tabMemory");
+        });
+      await act(async () => {
+        memoryTab!.props.onPress();
+      });
+      // D: trigger split layout width < 1100
+      const splitContainer = renderer.root.findAll(
+        (n) => typeof n.props?.onLayout === "function",
+      )[0];
+      await act(async () => {
+        splitContainer!.props.onLayout({ nativeEvent: { layout: { width: 960, height: 760 } } });
+      });
+
+      await act(async () => renderer!.unmount());
+      renderer = null;
+
+      // Reopen workbench -> verify lastThread, draft, inspectorTab, and splitWidth persisted
+      renderer = await mountWorkbench();
+      const reopenedInput = renderer.root.find(
+        (n) =>
+          String(n.type) === "MockTextInput" && n.props?.placeholder === "bots.composerPlaceholder",
+      );
+      expect(reopenedInput.props.value).toBe("updated draft before close");
+      expect(getSidebarPreferences().botWorkbenchUi.inspectorTabByBot["m4:conductor-1"]).toBe(
+        "memory",
+      );
+      expect(getSidebarPreferences().botWorkbenchUi.splitWidth).toBe(960);
+
+      // B: send message clears draft in state and persisted preferences
+      const sendBtn = renderer.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => {
+          const visit = (x: ReactTestInstance | string): string =>
+            typeof x === "string" ? x : x.children.map(visit).join("");
+          return visit(n).includes("bots.sendAction");
+        });
+      await act(async () => {
+        await sendBtn!.props.onPress();
+      });
+      expect(sendMessageCalls[0]?.threadId).toBe("thr_work");
+      expect(
+        getSidebarPreferences().botWorkbenchUi.draftByThread[
+          makeBotWorkbenchThreadDraftKey("m4", "conductor-1", "thr_work")
+        ],
+      ).toBeUndefined();
+
+      // P1: composer model & mode chips render and apply changes
+      const modelChip = renderer.root.find(
+        (n) =>
+          n.props?.testID === "bot-composer-model-chip" &&
+          n.parent?.props?.testID !== "bot-composer-model-chip",
+      );
+      await act(async () => {
+        modelChip.props.onPress();
+      });
+      const opusBtn = renderer.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => {
+          const visit = (x: ReactTestInstance | string): string =>
+            typeof x === "string" ? x : x.children.map(visit).join("");
+          return visit(n).includes("Claude Opus 4.5");
+        });
+      expect(opusBtn).toBeDefined();
+      await act(async () => {
+        await opusBtn!.props.onPress();
+      });
+      expect(updateBotCalls[0]?.model).toBe("claude-opus-4-5");
+      expect(createThreadCalls[0]?.rolloverFromThreadId).toBe("thr_work");
+
+      const modeChip = renderer.root.find(
+        (n) =>
+          n.props?.testID === "bot-composer-mode-chip" &&
+          n.parent?.props?.testID !== "bot-composer-mode-chip",
+      );
+      await act(async () => {
+        modeChip.props.onPress();
+      });
+      const autoPolicyBtn = renderer.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => {
+          const visit = (x: ReactTestInstance | string): string =>
+            typeof x === "string" ? x : x.children.map(visit).join("");
+          return visit(n).includes("bots.writePolicyAuto");
+        });
+      await act(async () => {
+        await autoPolicyBtn!.props.onPress();
+      });
+      expect(
+        (updateBotCalls[1]?.guardrails as { writePolicy?: string } | undefined)?.writePolicy,
+      ).toBe("auto");
+      expect(updateThreadCalls.some((c) => c.syncWritePolicyMode === true)).toBe(true);
+
+      // P1.5: open native panel entry inside threadActionsOpen menu
+      const moreBtn = renderer.root.find(
+        (n) =>
+          n.props?.accessibilityLabel === "bots.threadActionsMenu" &&
+          n.parent?.props?.accessibilityLabel !== "bots.threadActionsMenu",
+      );
+      await act(async () => {
+        moreBtn.props.onPress();
+      });
+      const openNativeBtn = renderer.root.find(
+        (n) =>
+          n.props?.testID === "bot-workbench-open-native-action" &&
+          n.parent?.props?.testID !== "bot-workbench-open-native-action",
+      );
+      await act(async () => {
+        openNativeBtn.props.onPress();
+      });
+      expect(openAgentCalls).toEqual([{ agentId: "ag_bot_4", serverId: "m4" }]);
+
+      // LRU draft cap <= 50
+      for (let i = 0; i < BOT_WORKBENCH_DRAFT_MAX_ENTRIES + 5; i += 1) {
+        updateBotWorkbenchDraft(`m4:conductor-1:thr_${i}`, `draft-${i}`);
+      }
+      const drafts = getSidebarPreferences().botWorkbenchUi.draftByThread;
+      expect(Object.keys(drafts)).toHaveLength(BOT_WORKBENCH_DRAFT_MAX_ENTRIES);
+      expect(drafts["m4:conductor-1:thr_0"]).toBeUndefined();
+      expect(drafts[`m4:conductor-1:thr_${BOT_WORKBENCH_DRAFT_MAX_ENTRIES + 4}`]).toBe(
+        `draft-${BOT_WORKBENCH_DRAFT_MAX_ENTRIES + 4}`,
+      );
+      expect(collectNativeViolations(renderer.root)).toEqual([]);
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
       }
       resetSidebarPreferencesForTests();
       reg.dispose();

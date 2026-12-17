@@ -12,17 +12,24 @@ import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { Icon, Loading, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   BOT_CANONICAL_INSPECTOR_TABS,
+  makeBotDockKey,
   normalizeBotInspectorTab,
   pickUrgentBotThreadId,
   type BotCanonicalInspectorTab,
   type BotRuntimeStatus,
   type BotRuntimeSummary,
   type BotThreadSummary,
+  type BotWritePolicy,
   type TeamCollabBotsBrainReadOutput,
 } from "../shared/contracts.js";
 import { detectBotThreadModeDrift, splitBotProviderSpec } from "../shared/bots.js";
 import { deepJsonEqual } from "../shared/sidebar-model.js";
-import { detectBotThreadModelDrift, formatBotModelSummary } from "../shared/bot-model-picker.js";
+import {
+  buildBotModelSubmitPayload,
+  detectBotThreadModelDrift,
+  formatBotModelSummary,
+  resolveNextThinkingOptionId,
+} from "../shared/bot-model-picker.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotEditorModal } from "./bot-editor-modal.js";
 import { BotInspectorPanels } from "./bot-inspector-panels.js";
@@ -36,7 +43,17 @@ import {
   type HostProviderOption,
 } from "./host-registry.js";
 import { ThreadPickerModal } from "./thread-picker.js";
-import { updateSidebarPreferences, useDefaultMemberId, useSidebarPreferences } from "./web.js";
+import {
+  getSidebarPreferences,
+  makeBotWorkbenchThreadDraftKey,
+  updateBotWorkbenchDraft,
+  updateBotWorkbenchInspectorTab,
+  updateBotWorkbenchLastThread,
+  updateBotWorkbenchSplitWidth,
+  updateSidebarPreferences,
+  useDefaultMemberId,
+  useSidebarPreferences,
+} from "./web.js";
 import { messages } from "./messages.js";
 
 type WorkbenchMobileTab = "chat" | BotCanonicalInspectorTab;
@@ -82,8 +99,12 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
 
   const targetHostId = params.hostId || host.id;
   const botId = params.botId || "";
+  const workbenchBotKey = makeBotDockKey(targetHostId, botId);
   const requestedThreadId = params.threadId || "";
   const requestedInspectorTab = normalizeBotInspectorTab(params.inspectorTab);
+  const persistedLastThreadId = sidebarPrefs.botWorkbenchUi.lastThreadByBot[workbenchBotKey] ?? "";
+  const persistedInspectorTab =
+    sidebarPrefs.botWorkbenchUi.inspectorTabByBot[workbenchBotKey] ?? "setup";
 
   const hostDisplayName = useMemo(() => {
     const matched = paseoHosts.find((entry) => entry.serverId === targetHostId);
@@ -109,11 +130,19 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const [loadError, setLoadError] = useState<"permission_denied" | "not_found" | null>(null);
   const [summary, setSummary] = useState<BotRuntimeSummary | null>(null);
   const [brain, setBrain] = useState<TeamCollabBotsBrainReadOutput | null>(null);
-  const [selectedThreadId, setSelectedThreadId] = useState<string>(requestedThreadId);
+  const [selectedThreadId, setSelectedThreadId] = useState<string>(
+    () => requestedThreadId || persistedLastThreadId,
+  );
   const [mobileTab, setMobileTab] = useState<WorkbenchMobileTab>("chat");
-  const [inspectorTab, setInspectorTab] = useState<BotCanonicalInspectorTab>("setup");
-  const [desktopSplitWidth, setDesktopSplitWidth] = useState(1200);
+  const [inspectorTab, setInspectorTab] = useState<BotCanonicalInspectorTab>(
+    () => requestedInspectorTab ?? persistedInspectorTab,
+  );
+  const [desktopSplitWidth, setDesktopSplitWidth] = useState(
+    () => sidebarPrefs.botWorkbenchUi.splitWidth,
+  );
   const [editorOpen, setEditorOpen] = useState(false);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [modePickerOpen, setModePickerOpen] = useState(false);
 
   const [newThreadOpen, setNewThreadOpen] = useState(false);
   const [newThreadTitle, setNewThreadTitle] = useState("");
@@ -165,20 +194,36 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     appliedReqInspectorRef.current = "";
   }, [targetKey, requestedInspectorTab]);
 
+  const selectInspectorTab = useCallback(
+    (tabId: BotCanonicalInspectorTab) => {
+      setInspectorTab(tabId);
+      updateBotWorkbenchInspectorTab(workbenchBotKey, tabId);
+    },
+    [workbenchBotKey],
+  );
+
+  useEffect(() => {
+    if (requestedInspectorTab) return;
+    setInspectorTab(
+      getSidebarPreferences().botWorkbenchUi.inspectorTabByBot[workbenchBotKey] ?? "setup",
+    );
+  }, [requestedInspectorTab, workbenchBotKey]);
+
   useEffect(() => {
     if (!requestedInspectorTab) return;
     const reqKey = `${targetKey}:${requestedInspectorTab}`;
     if (appliedReqInspectorRef.current === reqKey) return;
     appliedReqInspectorRef.current = reqKey;
-    setInspectorTab(requestedInspectorTab);
+    selectInspectorTab(requestedInspectorTab);
     setInspectorOpenPersisted(true);
     setMobileTab(requestedInspectorTab);
-  }, [requestedInspectorTab, setInspectorOpenPersisted, targetKey]);
+  }, [requestedInspectorTab, selectInspectorTab, setInspectorOpenPersisted, targetKey]);
 
   const handleDesktopSplitLayout = useCallback((event: LayoutChangeEvent) => {
     const nextWidth = Math.round(event.nativeEvent.layout.width);
     if (nextWidth > 0) {
       setDesktopSplitWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+      updateBotWorkbenchSplitWidth(nextWidth);
     }
   }, []);
 
@@ -250,6 +295,11 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           brainRes.threads.some((thr) => thr.threadId === requestedThreadId)
         ) {
           return requestedThreadId;
+        }
+        const savedThreadId =
+          getSidebarPreferences().botWorkbenchUi.lastThreadByBot[workbenchBotKey];
+        if (savedThreadId && brainRes.threads.some((thr) => thr.threadId === savedThreadId)) {
+          return savedThreadId;
         }
         return pickUrgentBotThreadId(brainRes.threads) ?? brainRes.threads[0]?.threadId ?? "";
       });
@@ -348,7 +398,32 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       botId,
       threadId: activeThreadId,
     });
-  }, [activeThreadId, botId, loadError, loading, targetHostId, targetKey]);
+    if (activeThreadId) {
+      updateBotWorkbenchLastThread(workbenchBotKey, activeThreadId);
+    }
+  }, [activeThreadId, botId, loadError, loading, targetHostId, targetKey, workbenchBotKey]);
+
+  const activeDraftKey = activeThreadId
+    ? makeBotWorkbenchThreadDraftKey(targetHostId, botId, activeThreadId)
+    : "";
+
+  useEffect(() => {
+    if (!activeDraftKey) {
+      setDraftMessage("");
+      return;
+    }
+    setDraftMessage(getSidebarPreferences().botWorkbenchUi.draftByThread[activeDraftKey] ?? "");
+  }, [activeDraftKey]);
+
+  const handleDraftChange = useCallback(
+    (nextText: string) => {
+      setDraftMessage(nextText);
+      if (activeDraftKey) {
+        updateBotWorkbenchDraft(activeDraftKey, nextText);
+      }
+    },
+    [activeDraftKey],
+  );
 
   useEffect(() => {
     return () => {
@@ -479,6 +554,15 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         text,
       });
       setDraftMessage("");
+      if (activeDraftKey) {
+        updateBotWorkbenchDraft(activeDraftKey, "");
+      }
+      if (res.threadId) {
+        updateBotWorkbenchDraft(
+          makeBotWorkbenchThreadDraftKey(targetHostId, botId, res.threadId),
+          "",
+        );
+      }
       setSelectedThreadId(res.threadId);
       toast.show(t("bots.toastSent", { name: summary.bot.name }), { variant: "success" });
       emitTeamBotsChanged();
@@ -893,9 +977,95 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     budgetColor = theme.colors.statusWarning;
   }
   const openTriggersInspector = () => {
-    setInspectorTab("runtime");
+    selectInspectorTab("runtime");
     setInspectorOpenPersisted(true);
     setMobileTab("runtime");
+  };
+
+  const handleSelectComposerModel = async (providerId: string, modelId: string) => {
+    if (!hostEntry?.updateBot || !summary || !effectiveActorMemberId) return;
+    setThreadBusy(true);
+    try {
+      const nextThinking = resolveNextThinkingOptionId({
+        nextProvider: providerId,
+        nextModel: modelId,
+        currentThinkingOptionId: summary.bot.thinkingOptionId ?? null,
+        catalog: hostProviders,
+      });
+      const payload = buildBotModelSubmitPayload({
+        mode: "custom",
+        provider: providerId,
+        model: modelId,
+        thinkingOptionId: nextThinking,
+        isEditing: true,
+      });
+      await hostEntry.updateBot({
+        botId: summary.bot.id,
+        actorMemberId: effectiveActorMemberId,
+        provider: payload.provider,
+        model: payload.model,
+        thinkingOptionId: payload.thinkingOptionId,
+      });
+      setModelPickerOpen(false);
+      if (activeThread && hostEntry.createBotThread) {
+        await hostEntry
+          .createBotThread({
+            botId: summary.bot.id,
+            actorMemberId: effectiveActorMemberId,
+            rolloverFromThreadId: activeThread.threadId,
+          })
+          .then((res) => {
+            setViewingArchivedThreadId(null);
+            setSelectedThreadId(res.thread.threadId);
+          });
+        toast.show(t("bots.toastModelAppliedNewThread"), { variant: "success" });
+      } else {
+        toast.show(t("bots.toastUpdatedModelNextThread", { name: summary.bot.name }), {
+          variant: "success",
+        });
+      }
+      emitTeamBotsChanged();
+      await loadData();
+    } catch (error) {
+      toast.error(
+        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+      );
+    } finally {
+      setThreadBusy(false);
+    }
+  };
+
+  const handleSelectComposerWritePolicy = async (nextPolicy: BotWritePolicy) => {
+    if (!hostEntry?.updateBot || !summary || !effectiveActorMemberId) return;
+    setThreadBusy(true);
+    try {
+      await hostEntry.updateBot({
+        botId: summary.bot.id,
+        actorMemberId: effectiveActorMemberId,
+        guardrails: {
+          ...summary.bot.guardrails,
+          writePolicy: nextPolicy,
+        },
+      });
+      if (activeThread && hostEntry.updateBotThread) {
+        await hostEntry.updateBotThread({
+          botId: summary.bot.id,
+          threadId: activeThread.threadId,
+          actorMemberId: effectiveActorMemberId,
+          syncWritePolicyMode: true,
+        });
+      }
+      setModePickerOpen(false);
+      toast.show(t("bots.toastModeUpdated"), { variant: "success" });
+      emitTeamBotsChanged();
+      await loadData();
+    } catch (error) {
+      toast.error(
+        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+      );
+    } finally {
+      setThreadBusy(false);
+    }
   };
 
   const renderChatPane = () => (
@@ -1109,6 +1279,89 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         )}
       </View>
 
+      {!viewingArchivedThread ? (
+        <View
+          testID="bot-composer-controls"
+          style={[
+            styles.composerControlsBar,
+            { backgroundColor: theme.colors.surface1, borderTopColor: theme.colors.border },
+          ]}
+        >
+          <Pressable
+            testID="bot-composer-model-chip"
+            accessibilityRole="button"
+            disabled={!brain.canEdit || threadBusy}
+            onPress={() => setModelPickerOpen(true)}
+            style={[
+              styles.composerChip,
+              {
+                backgroundColor: theme.colors.surface0,
+                borderColor: activeThreadModelDrift.drifted
+                  ? theme.colors.statusWarning
+                  : theme.colors.border,
+                opacity: !brain.canEdit || threadBusy ? 0.65 : 1,
+              },
+            ]}
+          >
+            <Icon
+              name="Cpu"
+              size={11}
+              color={
+                activeThreadModelDrift.drifted ? theme.colors.statusWarning : theme.colors.accent
+              }
+            />
+            <Text
+              numberOfLines={1}
+              style={[styles.composerChipText, { color: theme.colors.foreground }]}
+            >
+              {activeThreadModelDrift.drifted && activeThreadModelDrift.liveSummary
+                ? activeThreadModelDrift.liveSummary
+                : modelSummaryText}
+            </Text>
+            {brain.canEdit ? (
+              <Icon name="ChevronDown" size={11} color={theme.colors.foregroundMuted} />
+            ) : null}
+          </Pressable>
+          <Pressable
+            testID="bot-composer-mode-chip"
+            accessibilityRole="button"
+            disabled={!brain.canEdit || threadBusy}
+            onPress={() => setModePickerOpen(true)}
+            style={[
+              styles.composerChip,
+              {
+                backgroundColor: theme.colors.surface0,
+                borderColor: activeThreadModeDrift.drifted
+                  ? theme.colors.statusWarning
+                  : theme.colors.border,
+                opacity: !brain.canEdit || threadBusy ? 0.65 : 1,
+              },
+            ]}
+          >
+            <Icon
+              name={activeThreadModeDrift.drifted ? "ShieldAlert" : "SlidersHorizontal"}
+              size={11}
+              color={
+                activeThreadModeDrift.drifted
+                  ? theme.colors.statusWarning
+                  : theme.colors.foregroundMuted
+              }
+            />
+            <Text
+              numberOfLines={1}
+              style={[styles.composerChipText, { color: theme.colors.foreground }]}
+            >
+              {activeThreadModeDrift.drifted && activeThreadModeDrift.liveModeId
+                ? `${activePolicyLabel} · ${activeThreadModeDrift.liveModeId}`
+                : activePolicyLabel}
+            </Text>
+            {brain.canEdit ? (
+              <Icon name="ChevronDown" size={11} color={theme.colors.foregroundMuted} />
+            ) : null}
+          </Pressable>
+        </View>
+      ) : null}
+
       {!viewingArchivedThread &&
       (!OptionalAgentChat || !displayedThread?.agentId || bot.scope === "team") ? (
         <View
@@ -1119,7 +1372,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         >
           <TextInput
             value={draftMessage}
-            onChangeText={setDraftMessage}
+            onChangeText={handleDraftChange}
             placeholder={t("bots.composerPlaceholder", { name: bot.name })}
             placeholderTextColor={theme.colors.foregroundMuted}
             style={[
@@ -1494,7 +1747,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
               <Pressable
                 key={tabId}
                 accessibilityRole="button"
-                onPress={() => setInspectorTab(tabId)}
+                onPress={() => selectInspectorTab(tabId)}
                 style={[
                   styles.inspectorTabBtn,
                   active
@@ -1867,6 +2120,31 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       >
         <Modal.Content>
           <View style={styles.threadActionList}>
+            {displayedThread?.agentId && navigation?.openAgent ? (
+              <Pressable
+                testID="bot-workbench-open-native-action"
+                accessibilityRole="button"
+                onPress={() => {
+                  setThreadActionsOpen(false);
+                  navigation.openAgent({
+                    agentId: displayedThread.agentId,
+                    serverId: targetHostId,
+                  });
+                }}
+                style={[
+                  styles.threadActionRow,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <Icon name="ExternalLink" size={14} color={theme.colors.accent} />
+                <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>
+                  {t("bots.openNativeAgentAction")}
+                </Text>
+              </Pressable>
+            ) : null}
             <Pressable
               accessibilityRole="button"
               disabled={threadBusy}
@@ -2099,6 +2377,149 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
               })}
             </View>
           )}
+        </Modal.Content>
+      </Modal>
+
+      <Modal
+        open={modelPickerOpen}
+        onOpenChange={setModelPickerOpen}
+        title={t("bots.composerModelModalTitle")}
+        icon={<Icon name="Cpu" size={16} color={theme.colors.accent} />}
+      >
+        <Modal.Content>
+          <View style={styles.threadActionList}>
+            {activeThreadModelDrift.drifted && activeThread ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={threadBusy}
+                onPress={() => {
+                  setModelPickerOpen(false);
+                  void handleRolloverThread();
+                }}
+                style={[
+                  styles.threadActionRow,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.accent,
+                  },
+                ]}
+              >
+                <Icon name="RefreshCw" size={14} color={theme.colors.accent} />
+                <Text style={{ color: theme.colors.accent, fontSize: 13, fontWeight: "600" }}>
+                  {t("bots.threadModelDriftApply")} ({activeThreadModelDrift.configuredSummary})
+                </Text>
+              </Pressable>
+            ) : null}
+            {hostProviders
+              .filter((prov) => prov.available || prov.provider === splitConfiguredModel.provider)
+              .map((prov) =>
+                (prov.modelOptions ?? []).map((opt) => {
+                  const selected =
+                    prov.provider === splitConfiguredModel.provider &&
+                    opt.id === splitConfiguredModel.model;
+                  return (
+                    <Pressable
+                      key={`${prov.provider}:${opt.id}`}
+                      accessibilityRole="button"
+                      disabled={threadBusy}
+                      onPress={() => void handleSelectComposerModel(prov.provider, opt.id)}
+                      style={[
+                        styles.threadActionRow,
+                        {
+                          backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: selected ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          flex: 1,
+                          color: theme.colors.foreground,
+                          fontSize: 13,
+                          fontWeight: selected ? "600" : "400",
+                        }}
+                      >
+                        {prov.label} · {opt.label || opt.id}
+                      </Text>
+                      {selected ? (
+                        <Icon name="Check" size={14} color={theme.colors.accent} />
+                      ) : null}
+                    </Pressable>
+                  );
+                }),
+              )}
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      <Modal
+        open={modePickerOpen}
+        onOpenChange={setModePickerOpen}
+        title={t("bots.composerModeModalTitle")}
+        icon={<Icon name="SlidersHorizontal" size={16} color={theme.colors.accent} />}
+      >
+        <Modal.Content>
+          <View style={styles.threadActionList}>
+            {activeThreadModeDrift.drifted && activeThread ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={threadBusy}
+                onPress={() => {
+                  setModePickerOpen(false);
+                  void handleSyncActiveThreadMode();
+                }}
+                style={[
+                  styles.threadActionRow,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor: theme.colors.accent,
+                  },
+                ]}
+              >
+                <Icon name="RefreshCw" size={14} color={theme.colors.accent} />
+                <Text style={{ color: theme.colors.accent, fontSize: 13, fontWeight: "600" }}>
+                  {t("bots.threadModeDriftSync")} ({activePolicyLabel})
+                </Text>
+              </Pressable>
+            ) : null}
+            {(
+              [
+                { id: "confirm", label: t("bots.writePolicyConfirm") },
+                { id: "safe-auto", label: t("bots.writePolicySafeAuto") },
+                { id: "auto", label: t("bots.writePolicyAuto") },
+              ] as const
+            ).map((option) => {
+              const selected = bot.guardrails.writePolicy === option.id;
+              return (
+                <Pressable
+                  key={option.id}
+                  accessibilityRole="button"
+                  disabled={threadBusy}
+                  onPress={() => void handleSelectComposerWritePolicy(option.id)}
+                  style={[
+                    styles.threadActionRow,
+                    {
+                      backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface1,
+                      borderColor: selected ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      flex: 1,
+                      color: theme.colors.foreground,
+                      fontSize: 13,
+                      fontWeight: selected ? "600" : "400",
+                    }}
+                  >
+                    {option.label}
+                  </Text>
+                  {selected ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
+                </Pressable>
+              );
+            })}
+          </View>
         </Modal.Content>
       </Modal>
 
@@ -2397,6 +2818,29 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     gap: 10,
     padding: 24,
+  },
+  composerControlsBar: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderTopWidth: 1,
+  },
+  composerChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    maxWidth: "100%",
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  composerChipText: {
+    fontSize: 11,
+    fontWeight: "600",
   },
   composerBar: {
     flexDirection: "row",
