@@ -60,7 +60,7 @@ describe("cross-host-git: eligibility & dual-fingerprint matching", () => {
 
     const bareDir = path.join(tempRoot, "bare.git");
     fs.mkdirSync(bareDir, { recursive: true });
-    git(bareDir, ["init", "--bare"]);
+    git(bareDir, ["init", "--bare", "-b", "main"]);
     const bareRes = await inspectGitEligibilityAndFingerprint(bareDir);
     expect(bareRes.ok).toBe(false);
     if (!bareRes.ok) {
@@ -69,7 +69,7 @@ describe("cross-host-git: eligibility & dual-fingerprint matching", () => {
 
     const emptyRepoDir = path.join(tempRoot, "empty-repo");
     fs.mkdirSync(emptyRepoDir, { recursive: true });
-    git(emptyRepoDir, ["init"]);
+    git(emptyRepoDir, ["init", "-b", "main"]);
     const emptyRes = await inspectGitEligibilityAndFingerprint(emptyRepoDir);
     expect(emptyRes.ok).toBe(false);
     if (!emptyRes.ok) {
@@ -407,7 +407,7 @@ describe("cross-host-git: working tree digest, branch planning, packaging & land
     fs.writeFileSync(path.join(srcRepo, "node_modules", "pkg", "index.js"), "ignored\n");
     const nestedRepo = path.join(srcRepo, "vendor", "nested-repo");
     fs.mkdirSync(nestedRepo, { recursive: true });
-    git(nestedRepo, ["init"]);
+    git(nestedRepo, ["init", "-b", "main"]);
     fs.writeFileSync(path.join(nestedRepo, "x.txt"), "nested\n");
     git(nestedRepo, ["add", "x.txt"]);
     git(nestedRepo, ["commit", "-m", "nested"]);
@@ -792,7 +792,7 @@ describe("cross-host-git: working tree digest, branch planning, packaging & land
     const extractInc = path.join(tempRoot, "extract-inc");
     const emptyTarget = path.join(tempRoot, "empty-target");
     fs.mkdirSync(emptyTarget, { recursive: true });
-    git(emptyTarget, ["init"]);
+    git(emptyTarget, ["init", "-b", "main"]);
     await expect(
       importBundleRefsToRepo({
         repoRoot: emptyTarget,

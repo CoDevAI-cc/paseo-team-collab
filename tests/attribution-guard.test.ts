@@ -360,7 +360,7 @@ describe("AttributionGuard & command classifier", () => {
     // 3. Empty git repository with no HEAD commit -> untouched
     const emptyGitDir = path.join(tempRoot, "empty-git");
     fs.mkdirSync(emptyGitDir);
-    git(emptyGitDir, ["init"]);
+    git(emptyGitDir, ["init", "-b", "main"]);
     const emptyGitRes = await guard.handleWorkspaceCreateBefore(
       {
         request: {
