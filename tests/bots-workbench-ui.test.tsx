@@ -14,7 +14,7 @@ const toastMocks = vi.hoisted(() => ({
 type PreviewHostModule = typeof import("../preview/host.js");
 const hostModuleBox = vi.hoisted(() => ({ current: null as PreviewHostModule | null }));
 hostModuleBox.current = previewHost;
-import { StyleSheet } from "react-native";
+import { Pressable, StyleSheet } from "react-native";
 
 const hostsOverrideBox = vi.hoisted(() => ({
   current: null as ReadonlyArray<{ serverId: string; label: string }> | null,
@@ -33,6 +33,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 });
 
 import { AgentTextAssist } from "../client/agent-text-assist.js";
+import { enableBotPeriodicLearning } from "../client/bot-evolution-proposals.js";
 import { BotInspectorPanels } from "../client/bot-inspector-panels.js";
 import { BotSkillsTriggersPanels } from "../client/bot-skills-triggers-panels.js";
 import { BotWorkbenchScreen } from "../client/bot-workbench-screen.js";
@@ -50,6 +51,8 @@ import {
 } from "../client/web.js";
 import { messages } from "../client/messages.js";
 import {
+  BOT_LEARNING_PROMPT_VERSION,
+  BOT_PERIODIC_LEARNING_SCHEDULE_ID,
   BOT_WORKBENCH_DRAFT_MAX_ENTRIES,
   classifyMemoryRelPath,
   normalizeBotInspectorTab,
@@ -2206,6 +2209,237 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       }
       resetSidebarPreferencesForTests();
       reg.dispose();
+    }
+  });
+
+  it("supports expanding long evolution proposals, differentiating profileTarget hints, and upgrading legacy learning prompts", async () => {
+    setPlatformOs("ios");
+    resetTeamCollabHostRegistry();
+    const optimizeCalls: Array<Record<string, unknown>> = [];
+    const updateBotCalls: Array<Record<string, unknown>> = [];
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (wsId) => ({
+        workspaceId: wsId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      optimizeText: async (input) => {
+        optimizeCalls.push(input as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          optimizedText: "# Refined",
+          summary: "Done",
+          providerUsed: "claude",
+          error: null,
+        };
+      },
+      updateBot: async (input) => {
+        updateBotCalls.push(input as unknown as Record<string, unknown>);
+        return { ok: true, summary: SAMPLE_BOT_SUMMARY };
+      },
+    });
+
+    const legacyV2Prompt = [
+      "Run a focused periodic learning cycle for bot 'Conductor' (conductor-1).",
+      "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions.",
+      "5. If you discover a repeatable SOP worth turning into a skill OR a rule improvement for AGENTS.md / SOUL.md / knowledge/ (and it does not conflict with memory/anti-preferences.md), submit it with bot_propose_evolution for user approval instead of editing protected files directly.",
+    ].join("\n");
+
+    const botWithLegacySched = {
+      ...SAMPLE_BOT_SUMMARY.bot,
+      scope: "personal" as const,
+      memoryPolicy: {
+        ...SAMPLE_BOT_SUMMARY.bot.memoryPolicy,
+        mode: "local" as const,
+        autoExtractMemory: false,
+      },
+      schedules: [
+        {
+          id: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+          name: "Nightly Digest",
+          kind: "cron" as const,
+          intervalMinutes: 1440,
+          cronExpr: "15 22 * * 1-5",
+          quietHoursStart: "01:00",
+          quietHoursEnd: "07:00",
+          threadMode: "primary" as const,
+          enabled: false,
+          prompt: legacyV2Prompt,
+        },
+      ],
+    };
+
+    const longMarkdown = [
+      "# Evolved Soul",
+      "- Rule 1: Keep diffs focused.",
+      "- Rule 2: Verify lint and typecheck.",
+      "- Rule 3: Preserve user formatting.",
+      "- Rule 4: Respect sandbox limits.",
+      "- Rule 5: Never skip pack:check before tagging.",
+      "- Rule 6: Report exact verification counts.",
+    ].join("\n");
+
+    const collectLocalText = (node: ReactTestInstance): string =>
+      node.children.map((c) => (typeof c === "string" ? c : collectLocalText(c))).join(" ");
+    const findAllBtns = (root: ReactTestInstance, label: string) =>
+      root
+        .findAll((n) => n.type === Pressable && typeof n.props?.onPress === "function")
+        .filter((n) => collectLocalText(n).includes(label));
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(BotInspectorPanels, {
+            activeTab: "setup",
+            theme: TEST_THEME,
+            hostEntry: reg.entry,
+            bot: botWithLegacySched,
+            actorMemberId: "jerry",
+            canEdit: true,
+            soulMarkdown: "# Soul",
+            agentsMarkdown: "# Agents",
+            userMarkdown: "# User Override",
+            inheritedProfileScope: "member",
+            inheritedProfileId: "jerry",
+            inheritedProfileMarkdown: "# Shared Member Profile",
+            coreMemoryMarkdown: "- Core",
+            coreMemoryBytes: 6,
+            memoryDocs: [],
+            mcpTemplates: [],
+            configuredSecretKeys: [],
+            evolutionProposals: [
+              {
+                proposalId: "evo_long_1",
+                botId: botWithLegacySched.id,
+                target: "soul",
+                skillId: null,
+                title: "Comprehensive Soul Update",
+                rationale: "Long markdown visibility",
+                proposedMarkdown: longMarkdown,
+                status: "pending",
+                decisionNote: null,
+                decidedByMemberId: null,
+                createdAt: "2026-12-18T00:00:00.000Z",
+                decidedAt: null,
+              },
+            ],
+            onRefreshBrain: async () => {},
+          }),
+        );
+      });
+
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+      expect(collectLocalText(renderer!.root)).toContain("bots.evolutionExpandAction");
+      await act(async () => {
+        findAllBtns(renderer!.root, "bots.evolutionExpandAction")[0]!.props.onPress();
+      });
+      expect(collectLocalText(renderer!.root)).toContain("bots.evolutionCollapseAction");
+
+      // Switch to Profile sub-tab -> differentiate shared member vs bot USER.md
+      await act(async () => {
+        findAllBtns(renderer!.root, "bots.setupSegProfile")[0]!.props.onPress();
+      });
+      const profileOptBtns = findAllBtns(renderer!.root, "bots.aiOptimizeAction");
+      expect(profileOptBtns).toHaveLength(2);
+      await act(async () => {
+        profileOptBtns[0]!.props.onPress();
+        profileOptBtns[1]!.props.onPress();
+      });
+      const runBtns = findAllBtns(renderer!.root, "bots.aiOptimizeRun");
+      expect(runBtns).toHaveLength(2);
+      await act(async () => {
+        await runBtns[0]!.props.onPress();
+        await runBtns[1]!.props.onPress();
+      });
+      expect(optimizeCalls[0]?.contextHints).toEqual(
+        expect.objectContaining({ profileTarget: "shared_member", profileId: "jerry" }),
+      );
+      expect(optimizeCalls[1]?.contextHints).toEqual(
+        expect.objectContaining({ profileTarget: "bot_user_override" }),
+      );
+
+      // Re-render on memory tab -> legacy learning prompt hint + one-click upgrade
+      await act(async () => {
+        renderer!.update(
+          React.createElement(BotInspectorPanels, {
+            activeTab: "memory",
+            theme: TEST_THEME,
+            hostEntry: reg.entry,
+            bot: botWithLegacySched,
+            actorMemberId: "jerry",
+            canEdit: true,
+            soulMarkdown: "# Soul",
+            coreMemoryMarkdown: "- Core",
+            coreMemoryBytes: 6,
+            memoryDocs: [],
+            mcpTemplates: [],
+            configuredSecretKeys: [],
+            onRefreshBrain: async () => {},
+          }),
+        );
+      });
+      expect(collectLocalText(renderer!.root)).toContain("bots.learningLegacyPromptHint");
+      const upgradeBtn = findAllBtns(renderer!.root, "bots.learningRefreshPromptAction")[0];
+      expect(upgradeBtn).toBeDefined();
+      await act(async () => {
+        await upgradeBtn!.props.onPress();
+      });
+      expect(updateBotCalls).toHaveLength(1);
+      expect(updateBotCalls[0]!.memoryPolicy).toBeUndefined();
+      const updatedSchedules = (updateBotCalls[0]!.schedules ?? []) as Array<{
+        id: string;
+        enabled: boolean;
+        cronExpr?: string;
+        quietHoursStart?: string;
+        threadMode?: string;
+        prompt: string;
+      }>;
+      const upgraded = updatedSchedules.find((s) => s.id === BOT_PERIODIC_LEARNING_SCHEDULE_ID)!;
+      expect(upgraded.enabled).toBe(false);
+      expect(upgraded.cronExpr).toBe("15 22 * * 1-5");
+      expect(upgraded.quietHoursStart).toBe("01:00");
+      expect(upgraded.threadMode).toBe("primary");
+      expect(upgraded.prompt).toContain(
+        `periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION})`,
+      );
+
+      // Re-enabling a custom-prompt schedule preserves the custom prompt in-place
+      await enableBotPeriodicLearning({
+        bot: {
+          ...botWithLegacySched,
+          schedules: [
+            {
+              ...botWithLegacySched.schedules[0]!,
+              prompt: "Custom user learning prompt",
+            },
+          ],
+        },
+        actorMemberId: "jerry",
+        hostEntry: reg.entry,
+        locale: "en",
+      });
+      expect(updateBotCalls).toHaveLength(2);
+      const reEnabled = (
+        updateBotCalls[1]!.schedules as Array<{ enabled: boolean; prompt: string }>
+      )[0]!;
+      expect(reEnabled.enabled).toBe(true);
+      expect(reEnabled.prompt).toBe("Custom user learning prompt");
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
+      reg.dispose();
+      resetTeamCollabHostRegistry();
     }
   });
 });

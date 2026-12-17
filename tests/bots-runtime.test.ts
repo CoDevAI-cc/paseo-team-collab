@@ -10,7 +10,10 @@ import { BotStore } from "../server/bot-store.js";
 import { BotTextOptimizer } from "../server/bot-text-optimizer.js";
 import { SecretStore } from "../server/secret-store.js";
 import {
+  BOT_LEARNING_PROMPT_VERSION,
+  BOT_PERIODIC_LEARNING_SCHEDULE_ID,
   BOT_THREAD_AUTO_TITLE_MAX_CHARS,
+  buildDefaultLearningSchedule,
   canMemberEditBot,
   canMemberViewBot,
   computeBotDockAlertSummary,
@@ -20,17 +23,20 @@ import {
   detectBotThreadModeDrift,
   formatAutoThreadTitleFromMessage,
   formatDelegationThreadTitle,
+  getDefaultAgentsMarkdown,
   groupAndSortBotThreads,
   isBotThreadEligibleForSettledArchive,
   isBotThreadPlaceholderTitle,
   isInternalBotAgentRecord,
   isInternalBotWorkspaceRecord,
   isInternalOptimizerAgentRecord,
+  isLegacyDefaultLearningPrompt,
   isManagedBotDirectory,
   isValidSimpleCronExpr,
   makeBotDockKey,
   pickQuickJumpThreads,
   pickUrgentBotThreadId,
+  refreshLegacyLearningSchedule,
   resolveBotAgentModeCandidates,
   resolveBotThreadKind,
   resolveMcpSecretHeader,
@@ -3463,5 +3469,369 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       actorMemberId: "jerry",
     });
     expect(delRefRes.deleted).toBe(true);
+  });
+
+  it("injects 5-layer sibling context in BotTextOptimizer, deduplicates/blocks no-op evolution proposals, and upgrades legacy learning schedules", async () => {
+    const capturedPrompts: Array<{ fieldKind: string; prompt: string }> = [];
+    let currentFieldKind = "";
+    let seq = 0;
+
+    const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "antigravity",
+              enabled: true,
+              status: "ready",
+              models: [{ id: "gemini-4-hydrogen" }],
+            },
+          ],
+        }),
+      },
+      workspaces: {
+        create: async () => ({ id: "wks_opt_ctx" }),
+        ref: () => ({
+          setMetadata: async () => {},
+          setLabel: async () => ({ labels: [] }),
+        }),
+      },
+      agents: {
+        create: async (opts: { prompt?: string; labels?: Record<string, unknown> }) => {
+          seq += 1;
+          if (
+            opts.labels?.[TEAM_COLLAB_INTERNAL_META_KEY] === TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE
+          ) {
+            capturedPrompts.push({ fieldKind: currentFieldKind, prompt: opts.prompt ?? "" });
+            return {
+              id: `ag_opt_ctx_${seq}`,
+              workspaceId: "wks_opt_ctx",
+              waitForFinish: async () => ({
+                status: "idle",
+                lastMessage: JSON.stringify({
+                  optimizedText: `# Refined ${currentFieldKind}`,
+                  summary: `Updated ${currentFieldKind}`,
+                }),
+              }),
+              archive: async () => ({}),
+            };
+          }
+          return { id: `ag_bot_ctx_${seq}`, workspaceId: "wks_bot_ctx" };
+        },
+        list: async () => ({ entries: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: () => ({
+          archive: async () => ({}),
+          refresh: async () => ({ agent: { status: "idle", archivedAt: null } }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    runtime.saveProfile({
+      scope: "member",
+      targetId: "jerry",
+      actorMemberId: "jerry",
+      markdown: "# Jerry Shared Profile\nPrefers terse bullet updates in zh-CN.",
+    });
+    const created = await runtime.createBot(
+      {
+        name: "Context Bot",
+        templateId: "conductor",
+        scope: "personal",
+        actorMemberId: "jerry",
+        soulMarkdown: "# Identity Soul\nAct as pragmatic release conductor.",
+        agentsMarkdown: "# AGENTS Manual\nAlways verify pack:check before tagging.",
+        userMarkdown: "# Bot USER Override\nUse strict release table format here.",
+      },
+      mockPaseo,
+    );
+    const botId = created.summary.bot.id;
+    runtime.saveBrain({
+      botId,
+      actorMemberId: "jerry",
+      coreMemoryMarkdown: "# Core Memory\nRemember registry pin PR after tag.",
+    });
+    runtime.saveKnowledge({
+      scope: "bot",
+      botId,
+      relPath: "knowledge/deploy-guide.md",
+      actorMemberId: "jerry",
+      content:
+        "---\ntitle: Deploy Guide\nwhen_to_use: Before tagging releases\n---\nCheck pack:check.",
+    });
+    runtime.savePrivateSkillFile({
+      botId,
+      skillId: "release-sop",
+      relPath: "SKILL.md",
+      actorMemberId: "jerry",
+      content: "---\nname: release-sop\n---\nVerify release gate.",
+    });
+
+    const optimizer = new BotTextOptimizer({
+      botStore,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+
+    const runFieldOpt = async (
+      fieldKind: "bot_soul" | "bot_agents" | "bot_profile" | "bot_skill",
+      contextHints?: Record<string, string>,
+    ) => {
+      currentFieldKind = fieldKind;
+      return optimizer.optimize(
+        {
+          fieldKind,
+          currentText: `Draft for ${fieldKind}`,
+          botId,
+          actorMemberId: "jerry",
+          ...(contextHints ? { contextHints } : {}),
+        },
+        mockPaseo,
+      );
+    };
+
+    await runFieldOpt("bot_soul");
+    await runFieldOpt("bot_agents");
+    await runFieldOpt("bot_profile", { profileTarget: "bot_user_override" });
+    await runFieldOpt("bot_profile", { profileTarget: "shared_member", profileId: "jerry" });
+    await runFieldOpt("bot_skill");
+
+    expect(capturedPrompts[0]?.prompt).toContain("Always verify pack:check before tagging.");
+    expect(capturedPrompts[1]?.prompt).toContain("Act as pragmatic release conductor.");
+    expect(capturedPrompts[1]?.prompt).toContain("Remember registry pin PR after tag.");
+    expect(capturedPrompts[1]?.prompt).toContain("Prefers terse bullet updates in zh-CN.");
+    expect(capturedPrompts[1]?.prompt).toContain("knowledge/deploy-guide.md");
+    expect(capturedPrompts[1]?.prompt).toContain("[private] release-sop");
+    expect(capturedPrompts[2]?.prompt).toContain("Inherited Shared Profile");
+    expect(capturedPrompts[2]?.prompt).toContain("Prefers terse bullet updates in zh-CN.");
+    expect(capturedPrompts[3]?.prompt).toContain("Current AGENTS.md");
+    expect(capturedPrompts[3]?.prompt).not.toContain("Inherited Shared Profile");
+    expect(capturedPrompts[4]?.prompt).toContain("Always verify pack:check before tagging.");
+    expect(capturedPrompts[4]?.prompt).toContain("knowledge/deploy-guide.md");
+    expect(capturedPrompts[4]?.prompt).toContain("[private] release-sop");
+
+    // Optimizer degrades safely if profile ID on a bot has unexpected characters
+    botStore.upsertBot({ ...botStore.getBot(botId)!, scope: "team", teamSlug: "bad team!" });
+    const safeOptRes = await runFieldOpt("bot_soul");
+    expect(safeOptRes.ok).toBe(true);
+    botStore.upsertBot({ ...botStore.getBot(botId)!, scope: "personal", teamSlug: null });
+
+    // Unmaterialized AGENTS.md still rejects starter template as a no-op proposal
+    const unmaterializedBot = (
+      await runtime.createBot(
+        {
+          name: "Default Agents Bot",
+          templateId: "ops",
+          scope: "personal",
+          actorMemberId: "jerry",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+    const unmatDirAgentsPath = path.join(botStore.resolveBotDir(unmaterializedBot.id), "AGENTS.md");
+    fs.rmSync(unmatDirAgentsPath, { force: true });
+    const openedUnmat = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: unmaterializedBot.primaryAgentId!,
+          workspaceId: null,
+          provider: "antigravity/gemini-4-hydrogen",
+          cwd: "/tmp/unmat-bot",
+          reason: "resume",
+          purpose: "interactive",
+          title: unmaterializedBot.name,
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: unmaterializedBot.id },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: mockPaseo, signal: new AbortController().signal },
+    );
+    const unmatEvoTool = new Map(openedUnmat!.tools.map((t) => [t.name, t])).get(
+      "bot_propose_evolution",
+    )!;
+    const noopDefaultAgents = await unmatEvoTool.execute(
+      {
+        target: "agents",
+        title: "Same starter agents",
+        rationale: "Check default no-op",
+        proposedMarkdown: getDefaultAgentsMarkdown("ops", "en"),
+      },
+      { agent: {} as never, paseo: mockPaseo, signal: new AbortController().signal },
+    );
+    expect(noopDefaultAgents.isError).toBe(true);
+
+    // Evolution tool: no-op check & pending dedup
+    const opened = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: created.summary.bot.primaryAgentId!,
+          workspaceId: null,
+          provider: "antigravity/gemini-4-hydrogen",
+          cwd: "/tmp/ctx-bot",
+          reason: "resume",
+          purpose: "interactive",
+          title: created.summary.bot.name,
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: botId },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: mockPaseo, signal: new AbortController().signal },
+    );
+    const evoTool = new Map(opened!.tools.map((t) => [t.name, t])).get("bot_propose_evolution")!;
+    const toolCtx = {
+      agent: {} as never,
+      paseo: mockPaseo,
+      signal: new AbortController().signal,
+    };
+
+    const noopSoul = await evoTool.execute(
+      {
+        target: "soul",
+        title: "No-op Soul",
+        rationale: "Same content",
+        proposedMarkdown: "# Identity Soul\r\nAct as pragmatic release conductor.\n",
+      },
+      toolCtx,
+    );
+    expect(noopSoul.isError).toBe(true);
+    expect(noopSoul.text).toContain("No-op proposal");
+
+    const noopAgents = await evoTool.execute(
+      {
+        target: "agents",
+        title: "No-op Agents",
+        rationale: "Same agents content",
+        proposedMarkdown: "# AGENTS Manual\nAlways verify pack:check before tagging.",
+      },
+      toolCtx,
+    );
+    expect(noopAgents.isError).toBe(true);
+
+    const firstAgents = await evoTool.execute(
+      {
+        target: "agents",
+        title: "Add smoke step",
+        rationale: "Ensure preview works",
+        proposedMarkdown: "# AGENTS Manual\n1. Verify pack:check.\n2. Run preview:verify.",
+      },
+      toolCtx,
+    );
+    expect(firstAgents.isError).toBeUndefined();
+    const firstId = (firstAgents.structuredContent as { proposal: { proposalId: string } }).proposal
+      .proposalId;
+
+    const dupAgents = await evoTool.execute(
+      {
+        target: "agents",
+        title: "Add smoke step again",
+        rationale: "Duplicate retry",
+        proposedMarkdown: "# AGENTS Manual\r\n1. Verify pack:check.\n2. Run preview:verify.\n",
+      },
+      toolCtx,
+    );
+    expect(dupAgents.isError).toBeUndefined();
+    expect(
+      (dupAgents.structuredContent as { deduplicated?: boolean; proposal: { proposalId: string } })
+        .deduplicated,
+    ).toBe(true);
+    expect(
+      (dupAgents.structuredContent as { proposal: { proposalId: string } }).proposal.proposalId,
+    ).toBe(firstId);
+    expect(memoryStore.listEvolutionProposals(botId, { status: "pending" })).toHaveLength(1);
+
+    // Learning schedule v3 & legacy upgrade helpers
+    const defaultSched = buildDefaultLearningSchedule({
+      id: botId,
+      name: "Context Bot",
+      scope: "personal",
+    });
+    expect(defaultSched.prompt).toContain(
+      `periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION})`,
+    );
+    expect(defaultSched.prompt).toContain("target='agents' (AGENTS.md)");
+    expect(isLegacyDefaultLearningPrompt(defaultSched.prompt)).toBe(false);
+
+    const v1LegacyPrompt = [
+      "Run a focused periodic learning cycle for bot 'Context Bot' (context-bot).",
+      "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions.",
+      "3. Summarize into memory/digest-<YYYY-MM-DD>.md via bot_memory_write(target='archive').",
+      "5. Submit with bot_propose_evolution instead of editing SOUL.md directly.",
+    ].join("\n");
+    const v2LegacyPrompt = [
+      "Run a focused periodic learning cycle for bot 'Context Bot' (context-bot).",
+      "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions, repeated corrections/failures, and permission patterns.",
+      "5. If you discover a repeatable SOP worth turning into a skill OR a rule improvement for AGENTS.md / SOUL.md / knowledge/ (and it does not conflict with memory/anti-preferences.md), submit it with bot_propose_evolution for user approval instead of editing protected files directly.",
+    ].join("\n");
+    const customPrompt = "Custom nightly prompt: summarize only backend errors.";
+    expect(isLegacyDefaultLearningPrompt(v1LegacyPrompt)).toBe(true);
+    expect(isLegacyDefaultLearningPrompt(v2LegacyPrompt)).toBe(true);
+    expect(isLegacyDefaultLearningPrompt(customPrompt)).toBe(false);
+
+    const legacyBot = botStore.getBot(botId)!;
+    botStore.upsertBot({
+      ...legacyBot,
+      schedules: [
+        {
+          id: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+          name: "My Digest",
+          kind: "cron",
+          intervalMinutes: 1440,
+          cronExpr: "15 22 * * 1-5",
+          quietHoursStart: "01:00",
+          quietHoursEnd: "07:00",
+          threadMode: "primary",
+          enabled: false,
+          prompt: v2LegacyPrompt,
+        },
+      ],
+    });
+    const customBot = (
+      await runtime.createBot(
+        {
+          name: "Custom Sched Bot",
+          templateId: "ops",
+          scope: "personal",
+          actorMemberId: "jerry",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+    botStore.upsertBot({
+      ...customBot,
+      schedules: [
+        {
+          id: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+          name: "Custom Digest",
+          kind: "cron",
+          intervalMinutes: 1440,
+          cronExpr: "0 20 * * *",
+          threadMode: "dedicated",
+          enabled: true,
+          prompt: customPrompt,
+        },
+      ],
+    });
+
+    const refreshedCount = runtime.refreshLegacyLearningSchedules();
+    expect(refreshedCount).toBe(1);
+    const updatedLegacy = botStore.getBot(botId)!.schedules[0]!;
+    expect(updatedLegacy.prompt).toContain(
+      `periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION})`,
+    );
+    expect(updatedLegacy.cronExpr).toBe("15 22 * * 1-5");
+    expect(updatedLegacy.quietHoursStart).toBe("01:00");
+    expect(updatedLegacy.threadMode).toBe("primary");
+    expect(updatedLegacy.enabled).toBe(false);
+    expect(updatedLegacy.name).toBe("My Digest");
+    expect(botStore.getBot(customBot.id)!.schedules[0]!.prompt).toBe(customPrompt);
+    expect(refreshLegacyLearningSchedule(botStore.getBot(botId)!).refreshed).toBe(false);
   });
 });

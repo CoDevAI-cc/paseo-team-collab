@@ -4,6 +4,7 @@ import type { PluginHookContext } from "@getpaseo/plugin/server";
 import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
 import {
   canMemberViewBot,
+  getDefaultAgentsMarkdown,
   TEAM_COLLAB_INTERNAL_META_KEY,
   TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
   type BotDefinition,
@@ -39,19 +40,19 @@ interface EphemeralOptimizerHandle {
 
 const FIELD_GUIDANCE: Record<TextOptimizeFieldKind, string> = {
   bot_soul:
-    "Markdown system persona (SOUL.md) defining role identity, communication tone, values, and behavioral boundaries. Output clean Markdown headings & concise bullet points.",
+    "Markdown system persona (SOUL.md) defining role identity, communication tone, values, judgment stance, and behavioral boundaries ONLY. Exclude boot routines, step-by-step tool checklists, and repeatable SOPs (those belong in AGENTS.md or SKILL.md) as well as transient session facts/logs (MEMORY.md). Output clean Markdown headings & concise bullet points.",
   bot_agents:
-    "Markdown operating manual (AGENTS.md) defining boot routines, collaboration rules, tool usage conventions, and output format. Keep rules concrete, ordered, and unambiguous.",
+    "Markdown operating manual (AGENTS.md) defining boot routines, collaboration/delegation protocols, tool usage conventions, verification gates, and output format ONLY. Exclude persona/tone essays (SOUL.md), human profile facts (Profile / USER.md), static reference runbooks (knowledge/), and task-specific multi-step SOPs (SKILL.md). Keep rules concrete, ordered, and unambiguous.",
   bot_profile:
-    "Markdown human or team collaboration profile (preferences, timezone, responsibilities, technical stack, communication rules). Keep concise and factual.",
+    "Markdown human or team collaboration profile (timezone, language, responsibilities, technical stack, communication rules). When Form Context specifies profileTarget='bot_user_override', write ONLY bot-specific overrides for USER.md and do NOT duplicate facts already in the inherited shared profile; otherwise keep it reusable across all bots of that member/team.",
   bot_knowledge:
-    "Read-only reference knowledge doc (include optional YAML frontmatter with title and when_to_use, followed by crisp factual architecture/runbook sections).",
+    "Static, read-only reference knowledge doc under knowledge/*.md (include optional YAML frontmatter with title and when_to_use, followed by crisp factual architecture/runbook sections). Exclude volatile session logs (memory/) and persona or operating rules (SOUL.md / AGENTS.md).",
   bot_core_memory:
-    "Curated core memory (MEMORY.md) injected into every prompt. Merge duplicates, remove stale noise, keep crisp bullet points grouped by topic, and obey the byte limit.",
+    "Curated high-signal core memory (MEMORY.md) injected into every turn. Merge duplicates, remove stale noise, keep crisp bullet points grouped by topic, obey coreMemoryMaxBytes, and do NOT duplicate static rules already defined in SOUL.md or AGENTS.md.",
   bot_memory_note:
-    "Detailed Markdown runbook or project knowledge note under memory/*.md. Keep factual, actionable, and cleanly structured.",
+    "Detailed project or session Markdown runbook/note under memory/*.md. Keep factual, dated, actionable, and cleanly searchable.",
   bot_skill:
-    "Agent skill document (SKILL.md). Include concise YAML frontmatter (name, description) followed by clear step-by-step trigger rules, checks, and edge cases.",
+    "Reusable procedural skill document (SKILL.md). Include concise YAML frontmatter (name, description) followed by clear trigger rules, ordered steps, verification checks, and edge cases; avoid duplicating global AGENTS.md policy unless skill-specific.",
   bot_schedule_prompt:
     "Recurring scheduled task prompt for a Team Collab Bot. Specify exact read/inspect tools, conditions, failure handling, notification rule, and expected concise output format.",
   bot_event_prompt:
@@ -127,13 +128,35 @@ function buildOptimizationPrompt(params: {
   input: TeamCollabTextOptimizeInput;
   bot: BotDefinition | null;
   soulMarkdown: string;
+  agentsMarkdown: string;
+  sharedProfileMarkdown: string;
+  userOverrideMarkdown: string;
   coreMemoryMarkdown: string;
+  knowledgeIndexText: string;
+  skillsIndexText: string;
 }): string {
-  const { input, bot, soulMarkdown, coreMemoryMarkdown } = params;
+  const {
+    input,
+    bot,
+    soulMarkdown,
+    agentsMarkdown,
+    sharedProfileMarkdown,
+    userOverrideMarkdown,
+    coreMemoryMarkdown,
+    knowledgeIndexText,
+    skillsIndexText,
+  } = params;
   const languageHint =
     input.locale === "zh-CN"
       ? "Write optimizedText and summary in natural Simplified Chinese (keeping code identifiers, file paths, placeholders, and technical terms in English)."
       : "Write optimizedText and summary in the same language as currentText/instruction (default English if both are empty).";
+
+  const pushSlice = (lines: string[], header: string, text: string, maxChars: number) => {
+    const trimmed = text.trim();
+    if (trimmed) {
+      lines.push(`${header}:\n${trimmed.slice(0, maxChars)}`);
+    }
+  };
 
   const contextLines: string[] = [];
   if (bot) {
@@ -144,12 +167,84 @@ function buildOptimizationPrompt(params: {
       contextLines.push(`Allowed projects: ${bot.guardrails.allowedProjectKeys.join(", ")}`);
     }
     contextLines.push(`Core memory max bytes: ${bot.memoryPolicy.coreMemoryMaxBytes}`);
-    if (input.fieldKind !== "bot_soul" && soulMarkdown.trim()) {
-      contextLines.push(`Current Bot SOUL summary:\n${soulMarkdown.trim().slice(0, 1200)}`);
-    }
-    if (input.fieldKind === "bot_core_memory" || input.fieldKind === "bot_schedule_prompt") {
-      if (coreMemoryMarkdown.trim()) {
-        contextLines.push(`Current MEMORY.md:\n${coreMemoryMarkdown.trim().slice(0, 1500)}`);
+
+    const profileTarget = input.contextHints?.profileTarget?.trim();
+    switch (input.fieldKind) {
+      case "bot_soul": {
+        pushSlice(
+          contextLines,
+          "Current AGENTS.md (operating manual — do NOT duplicate operational procedures in SOUL.md)",
+          agentsMarkdown,
+          1200,
+        );
+        break;
+      }
+      case "bot_agents": {
+        pushSlice(
+          contextLines,
+          "Current SOUL.md (persona — do NOT duplicate tone/values in AGENTS.md)",
+          soulMarkdown,
+          1000,
+        );
+        pushSlice(contextLines, "Current MEMORY.md", coreMemoryMarkdown, 800);
+        const combinedProfile = [sharedProfileMarkdown.trim(), userOverrideMarkdown.trim()]
+          .filter((part) => part.length > 0)
+          .join("\n\n");
+        pushSlice(contextLines, "Current Profile / USER.md summary", combinedProfile, 600);
+        pushSlice(
+          contextLines,
+          "Existing Knowledge Index (do NOT duplicate static reference docs)",
+          knowledgeIndexText,
+          600,
+        );
+        pushSlice(
+          contextLines,
+          "Existing Skills Index (do NOT duplicate procedural SOPs)",
+          skillsIndexText,
+          400,
+        );
+        break;
+      }
+      case "bot_profile": {
+        if (profileTarget === "bot_user_override") {
+          pushSlice(
+            contextLines,
+            "Inherited Shared Profile (do NOT duplicate these facts in USER.md; keep only bot-specific overrides)",
+            sharedProfileMarkdown,
+            1000,
+          );
+          pushSlice(contextLines, "Current SOUL.md", soulMarkdown, 600);
+        } else {
+          pushSlice(contextLines, "Current SOUL.md", soulMarkdown, 600);
+          pushSlice(contextLines, "Current AGENTS.md", agentsMarkdown, 600);
+        }
+        break;
+      }
+      case "bot_skill":
+      case "bot_knowledge":
+      case "bot_schedule_prompt":
+      case "bot_event_prompt": {
+        pushSlice(contextLines, "Current SOUL.md", soulMarkdown, 800);
+        pushSlice(contextLines, "Current AGENTS.md", agentsMarkdown, 1000);
+        pushSlice(contextLines, "Existing Knowledge Index", knowledgeIndexText, 600);
+        pushSlice(contextLines, "Existing Skills Index", skillsIndexText, 400);
+        if (input.fieldKind === "bot_schedule_prompt") {
+          pushSlice(contextLines, "Current MEMORY.md", coreMemoryMarkdown, 1200);
+        }
+        break;
+      }
+      case "bot_core_memory":
+      case "bot_memory_note": {
+        pushSlice(contextLines, "Current SOUL.md", soulMarkdown, 600);
+        pushSlice(contextLines, "Current AGENTS.md", agentsMarkdown, 800);
+        if (input.fieldKind === "bot_core_memory") {
+          pushSlice(contextLines, "Current MEMORY.md", coreMemoryMarkdown, 1500);
+        }
+        break;
+      }
+      default: {
+        pushSlice(contextLines, "Current Bot SOUL summary", soulMarkdown, 1200);
+        break;
       }
     }
   }
@@ -168,7 +263,7 @@ function buildOptimizationPrompt(params: {
     : "Task: Draft a practical, ready-to-use initial version based on Field Purpose, Context, and User Instruction.";
 
   return [
-    "You are an expert engineering & configuration editor inside Team Collab.",
+    "You are an expert engineering & configuration editor inside Team Collab & Bots.",
     `Field Kind: ${input.fieldKind}`,
     `Field Purpose: ${FIELD_GUIDANCE[input.fieldKind]}`,
     modeDirective,
@@ -264,7 +359,12 @@ export class BotTextOptimizer {
   ): Promise<TeamCollabTextOptimizeOutput> {
     let bot: BotDefinition | null = null;
     let soulMarkdown = "";
+    let agentsMarkdown = "";
+    let sharedProfileMarkdown = "";
+    let userOverrideMarkdown = "";
     let coreMemoryMarkdown = "";
+    let knowledgeIndexText = "";
+    let skillsIndexText = "";
 
     if (input.botId) {
       bot = this.botStore.getBot(input.botId);
@@ -288,7 +388,53 @@ export class BotTextOptimizer {
         throw new Error(`Permission denied: member cannot access bot '${bot.id}'`);
       }
       soulMarkdown = this.botStore.readSoul(bot.id);
+      const agentsFile = this.botStore.readAgents(bot.id);
+      agentsMarkdown = agentsFile.exists
+        ? agentsFile.content
+        : getDefaultAgentsMarkdown(bot.templateId, input.locale);
+      try {
+        sharedProfileMarkdown =
+          bot.scope === "team"
+            ? this.botStore.readTeamProfile(bot.teamSlug?.trim() || "default").markdown
+            : this.botStore.readMemberProfile(bot.ownerMemberId).markdown;
+      } catch {
+        sharedProfileMarkdown = "";
+      }
+      userOverrideMarkdown = this.botStore.readUserOverride(bot.id);
       coreMemoryMarkdown = this.botStore.readCoreMemory(bot.id).content;
+
+      try {
+        const kMode = bot.knowledgePolicy?.mode ?? "local";
+        const kLines: string[] = [];
+        if (kMode !== "hub") {
+          const sharedDocs =
+            bot.knowledgePolicy?.includeHostShared === false
+              ? []
+              : this.botStore.listSharedKnowledge();
+          const botDocs = this.botStore.listBotKnowledge(bot.id);
+          for (const doc of [...sharedDocs, ...botDocs].slice(0, 12)) {
+            const detail = doc.whenToUse || doc.title;
+            kLines.push(`- [${doc.scope}] ${doc.relPath}${detail ? ` — ${detail}` : ""}`);
+          }
+        }
+        knowledgeIndexText = kLines.join("\n");
+      } catch {
+        knowledgeIndexText = "";
+      }
+
+      try {
+        const sLines: string[] = [];
+        const privSkills = this.botStore.listPrivateSkills(bot.id);
+        for (const sk of privSkills.slice(0, 10)) {
+          sLines.push(`- [private] ${sk.id}`);
+        }
+        for (const hostSkillId of bot.enabledHostSkillIds.slice(0, 10)) {
+          sLines.push(`- [host] ${hostSkillId}`);
+        }
+        skillsIndexText = sLines.join("\n");
+      } catch {
+        skillsIndexText = "";
+      }
     }
 
     if (!paseo?.agents?.create) {
@@ -306,7 +452,12 @@ export class BotTextOptimizer {
       input,
       bot,
       soulMarkdown,
+      agentsMarkdown,
+      sharedProfileMarkdown,
+      userOverrideMarkdown,
       coreMemoryMarkdown,
+      knowledgeIndexText,
+      skillsIndexText,
     });
     const optimizerDir = this.ensureOptimizerDir();
 

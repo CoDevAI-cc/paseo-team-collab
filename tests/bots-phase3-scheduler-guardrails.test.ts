@@ -11,7 +11,12 @@ import { BotScheduler } from "../server/bot-scheduler.js";
 import { BotStore } from "../server/bot-store.js";
 import { SecretStore } from "../server/secret-store.js";
 import { UsageLedger } from "../server/usage-ledger.js";
-import { isWithinQuietHours, matchesSimpleCron } from "../shared/contracts.js";
+import {
+  BOT_LEARNING_PROMPT_VERSION,
+  BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+  isWithinQuietHours,
+  matchesSimpleCron,
+} from "../shared/contracts.js";
 
 function localDateStr(ms: number): string {
   const d = new Date(ms);
@@ -765,5 +770,111 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     } finally {
       tickScheduler.dispose();
     }
+  });
+
+  it("automatically upgrades legacy periodic-learning prompts on tick() and triggerManualRun() while preserving custom prompts", async () => {
+    const legacyV1Prompt = [
+      "Run a focused periodic learning cycle for bot 'Ops' (ops).",
+      "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions.",
+      "5. Submit with bot_propose_evolution instead of editing SOUL.md directly.",
+    ].join("\n");
+    const legacyV2Prompt = [
+      "Run a focused periodic learning cycle for bot 'Conductor' (conductor).",
+      "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions.",
+      "5. If you discover a repeatable SOP worth turning into a skill OR a rule improvement for AGENTS.md / SOUL.md / knowledge/ (and it does not conflict with memory/anti-preferences.md), submit it with bot_propose_evolution for user approval instead of editing protected files directly.",
+    ].join("\n");
+    const customPrompt = "Custom review prompt: list open Gitea PRs only.";
+
+    const createdA = await runtime.createBot(
+      {
+        name: "Bot A",
+        templateId: "conductor",
+        scope: "personal",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+            name: "Learning V2",
+            kind: "cron",
+            intervalMinutes: 1440,
+            cronExpr: "30 22 * * 1-5",
+            threadMode: "primary",
+            enabled: true,
+            prompt: legacyV2Prompt,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+    const createdB = await runtime.createBot(
+      {
+        name: "Bot B",
+        templateId: "ops",
+        scope: "personal",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+            name: "Learning V1",
+            kind: "interval",
+            intervalMinutes: 5,
+            threadMode: "primary",
+            enabled: true,
+            prompt: legacyV1Prompt,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+    const createdC = await runtime.createBot(
+      {
+        name: "Bot C",
+        templateId: "messenger",
+        scope: "personal",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+            name: "Custom",
+            kind: "interval",
+            intervalMinutes: 60,
+            threadMode: "primary",
+            enabled: true,
+            prompt: customPrompt,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+
+    const botAId = createdA.summary.bot.id;
+    const botBId = createdB.summary.bot.id;
+    const botCId = createdC.summary.bot.id;
+
+    // triggerManualRun upgrades Bot A's v2 prompt
+    await scheduler.triggerManualRun(
+      { botId: botAId, scheduleId: BOT_PERIODIC_LEARNING_SCHEDULE_ID, actorMemberId: "jerry" },
+      mockPaseo,
+    );
+    expect(botStore.getBot(botAId)?.schedules[0]?.prompt).toContain(
+      `periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION})`,
+    );
+    expect(botStore.getBot(botAId)?.schedules[0]?.cronExpr).toBe("30 22 * * 1-5");
+    expect(sentPrompts[0]).toContain(`periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION})`);
+
+    // tick() upgrades Bot B's v1 interval prompt
+    await scheduler.tick(mockPaseo, Date.now());
+    expect(botStore.getBot(botBId)?.schedules[0]?.prompt).toContain(
+      `periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION})`,
+    );
+    expect(sentPrompts.some((p) => p.includes("Learning V1") && p.includes("(v3)"))).toBe(true);
+
+    // Custom prompt on Bot C stays untouched
+    await scheduler.triggerManualRun(
+      { botId: botCId, scheduleId: BOT_PERIODIC_LEARNING_SCHEDULE_ID, actorMemberId: "jerry" },
+      mockPaseo,
+    );
+    expect(botStore.getBot(botCId)?.schedules[0]?.prompt).toBe(customPrompt);
+    expect(sentPrompts[sentPrompts.length - 1]).toContain(customPrompt);
   });
 });

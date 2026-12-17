@@ -1,12 +1,15 @@
-import React from "react";
+import React, { useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
 import {
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
   buildDefaultLearningSchedule,
+  isLegacyDefaultLearningPrompt,
+  refreshLegacyLearningSchedule,
   type BotDefinition,
   type BotEvolutionProposal,
+  type BotSchedule,
 } from "../shared/contracts.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { messages } from "./messages.js";
@@ -27,6 +30,7 @@ export function BotEvolutionProposalsCard({
   onResolve,
 }: BotEvolutionProposalsCardProps) {
   const { t } = useTranslation(messages);
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   if (proposals.length === 0) {
     return null;
   }
@@ -56,6 +60,10 @@ export function BotEvolutionProposalsCard({
               : (proposal.skillId ?? "skill");
           targetLabel = t("bots.evolutionTargetSkill", { skillId: suffix });
         }
+        const isLongMarkdown =
+          proposal.proposedMarkdown.length > 180 ||
+          proposal.proposedMarkdown.split("\n").length > 6;
+        const expanded = Boolean(expandedIds[proposal.proposalId]);
         return (
           <View
             key={proposal.proposalId}
@@ -67,7 +75,12 @@ export function BotEvolutionProposalsCard({
             <View style={styles.headerRow}>
               <Text
                 numberOfLines={1}
-                style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600", flex: 1 }}
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: 12,
+                  fontWeight: "600",
+                  flex: 1,
+                }}
               >
                 {proposal.title}
               </Text>
@@ -78,9 +91,31 @@ export function BotEvolutionProposalsCard({
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
               {proposal.rationale}
             </Text>
-            <Text numberOfLines={6} style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-              {proposal.proposedMarkdown}
-            </Text>
+            {expanded || !isLongMarkdown ? (
+              <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {proposal.proposedMarkdown}
+              </Text>
+            ) : (
+              <Text numberOfLines={6} style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {proposal.proposedMarkdown}
+              </Text>
+            )}
+            {isLongMarkdown ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() =>
+                  setExpandedIds((prev) => ({
+                    ...prev,
+                    [proposal.proposalId]: !expanded,
+                  }))
+                }
+                style={styles.expandBtn}
+              >
+                <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "500" }}>
+                  {expanded ? t("bots.evolutionCollapseAction") : t("bots.evolutionExpandAction")}
+                </Text>
+              </Pressable>
+            ) : null}
             {canEdit ? (
               <View style={styles.actionsRow}>
                 <Pressable
@@ -115,6 +150,23 @@ export function BotEvolutionProposalsCard({
   );
 }
 
+export async function refreshBotPeriodicLearningPrompt(params: {
+  bot: Pick<BotDefinition, "id" | "name" | "scope" | "schedules">;
+  actorMemberId: string;
+  hostEntry: TeamCollabHostEntry;
+  locale: string;
+}): Promise<boolean> {
+  if (!params.hostEntry.updateBot) return false;
+  const { schedules, refreshed } = refreshLegacyLearningSchedule(params.bot, params.locale);
+  if (!refreshed) return false;
+  await params.hostEntry.updateBot({
+    botId: params.bot.id,
+    actorMemberId: params.actorMemberId,
+    schedules,
+  });
+  return true;
+}
+
 export async function enableBotPeriodicLearning(params: {
   bot: Pick<BotDefinition, "id" | "name" | "scope" | "schedules" | "memoryPolicy">;
   actorMemberId: string;
@@ -122,14 +174,27 @@ export async function enableBotPeriodicLearning(params: {
   locale: string;
 }): Promise<boolean> {
   if (!params.hostEntry.updateBot) return false;
-  const nextSchedule = buildDefaultLearningSchedule(params.bot, params.locale);
+  const existing = params.bot.schedules.find((s) => s.id === BOT_PERIODIC_LEARNING_SCHEDULE_ID);
+  const defaultSchedule = buildDefaultLearningSchedule(params.bot, params.locale);
+  let nextSchedules: BotSchedule[];
+  if (existing) {
+    const shouldRefreshPrompt =
+      !existing.prompt.trim() || isLegacyDefaultLearningPrompt(existing.prompt);
+    const updatedExisting: BotSchedule = {
+      ...existing,
+      prompt: shouldRefreshPrompt ? defaultSchedule.prompt : existing.prompt,
+      enabled: true,
+    };
+    nextSchedules = params.bot.schedules.map((s) =>
+      s.id === BOT_PERIODIC_LEARNING_SCHEDULE_ID ? updatedExisting : s,
+    );
+  } else {
+    nextSchedules = [...params.bot.schedules, defaultSchedule];
+  }
   await params.hostEntry.updateBot({
     botId: params.bot.id,
     actorMemberId: params.actorMemberId,
-    schedules: [
-      ...params.bot.schedules.filter((s) => s.id !== BOT_PERIODIC_LEARNING_SCHEDULE_ID),
-      nextSchedule,
-    ],
+    schedules: nextSchedules,
     ...(params.bot.memoryPolicy.mode !== "mcp" && !params.bot.memoryPolicy.autoExtractMemory
       ? {
           memoryPolicy: {
@@ -169,6 +234,11 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
+  },
+  expandBtn: {
+    alignSelf: "flex-start",
+    paddingVertical: 4,
+    paddingHorizontal: 4,
   },
   rejectBtn: {
     paddingHorizontal: 8,

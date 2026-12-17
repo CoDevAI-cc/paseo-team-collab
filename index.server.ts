@@ -349,6 +349,11 @@ export default function contribute(
       const seedBots = Array.isArray(rawBots) ? rawBots : [];
       const seedTemplates = Array.isArray(rawTemplates) ? rawTemplates : [];
       botStore.seedRegistryIfEmpty(seedBots, seedTemplates);
+      try {
+        botRuntime.refreshLegacyLearningSchedules();
+      } catch (err) {
+        console.warn("[TeamCollab] Failed to refresh legacy bot learning schedules:", err);
+      }
     },
   );
   const gitConfigurator = new GitConfigurator({
@@ -854,6 +859,11 @@ export default function contribute(
     executeWorkspaceHandoff: runWorkspaceHandoff,
     addWorkspaceHandoffAnnotation: runWorkspaceHandoffAnnotation,
   });
+  try {
+    botRuntime.refreshLegacyLearningSchedules();
+  } catch (err) {
+    console.warn("[TeamCollab] Failed to refresh legacy bot learning schedules:", err);
+  }
   const reconcileInitialMemberPrimaryBotsIfReady = () => {
     if (reconciledInitialPrimaryPrefs || !hostIdentityResolved) {
       return;

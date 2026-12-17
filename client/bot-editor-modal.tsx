@@ -174,6 +174,7 @@ export function BotEditorModal({
   const [memoryMode, setMemoryMode] = useState<BotMemoryMode>("local");
   const [soulMarkdown, setSoulMarkdown] = useState("");
   const [agentsMarkdown, setAgentsMarkdown] = useState("");
+  const [showAgentsEditor, setShowAgentsEditor] = useState(false);
   const [mcpTemplates, setMcpTemplates] = useState<BotMcpServerEntry[]>([]);
   const [selectedMcpIds, setSelectedMcpIds] = useState<string[]>([]);
   const [hostProviders, setHostProviders] = useState<HostProviderOption[]>([]);
@@ -216,6 +217,7 @@ export function BotEditorModal({
       setRefreshingProviders(false);
       setProviderCatalogError(null);
       setSameHostBots([]);
+      setShowAgentsEditor(false);
       return;
     }
     const sessionKey = editingSummary
@@ -240,6 +242,7 @@ export function BotEditorModal({
     setShowLegacyModels(false);
     setShowUnavailableProviders(false);
     setShowManualModelInput(false);
+    setShowAgentsEditor(false);
     setProviderModelsError(null);
     setProviderCatalogError(null);
     setLoadingProviderModels(null);
@@ -2430,6 +2433,59 @@ export function BotEditorModal({
                   },
                 ]}
               />
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setShowAgentsEditor((prev) => !prev)}
+                style={[
+                  styles.smallActionBtn,
+                  {
+                    backgroundColor: showAgentsEditor
+                      ? theme.colors.surface2
+                      : theme.colors.surface1,
+                    borderColor: showAgentsEditor ? theme.colors.accent : theme.colors.border,
+                  },
+                ]}
+              >
+                <Text
+                  style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "500" }}
+                >
+                  {`${showAgentsEditor ? "▾" : "▸"} ${t("bots.editorAgentsSectionToggle")}`}
+                </Text>
+              </Pressable>
+              {showAgentsEditor ? (
+                <>
+                  <AgentTextAssist
+                    theme={theme}
+                    fieldKind="bot_agents"
+                    value={agentsMarkdown}
+                    onApply={setAgentsMarkdown}
+                    onOptimize={targetHostEntry?.optimizeText}
+                    actorMemberId={actorMemberId}
+                    resetKey={`${open ? 1 : 0}:${starterPresetId}`}
+                    contextHints={{
+                      botName: name.trim(),
+                      templateId: starterPresetId,
+                      scope,
+                    }}
+                    label={t("bots.agentsLabel")}
+                  />
+                  <TextInput
+                    value={agentsMarkdown}
+                    onChangeText={setAgentsMarkdown}
+                    multiline
+                    placeholder={t("bots.agentsLabel")}
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={[
+                      styles.textarea,
+                      {
+                        color: theme.colors.foreground,
+                        borderColor: theme.colors.border,
+                        backgroundColor: theme.colors.surface1,
+                      },
+                    ]}
+                  />
+                </>
+              ) : null}
             </>
           ) : null}
         </View>

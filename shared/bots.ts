@@ -14,6 +14,7 @@ export const TEAM_COLLAB_AGENT_BOTS_PANEL_ID = "team-collab-agent-bots" as const
 export const TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE = "text-optimizer" as const;
 export const TEAM_BOT_WORKBENCH_SCREEN_ID = "team-collab-bot-workbench" as const;
 export const BOT_PERIODIC_LEARNING_SCHEDULE_ID = "periodic-learning" as const;
+export const BOT_LEARNING_PROMPT_VERSION = 3 as const;
 
 export const BOT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const BOT_CORE_MEMORY_DEFAULT_MAX_BYTES = 8192 as const;
@@ -2499,13 +2500,70 @@ export function buildDefaultLearningSchedule(
     threadMode: "dedicated",
     enabled: true,
     prompt: [
-      `Run a focused periodic learning cycle for bot '${bot.name}' (${bot.id}).`,
-      "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions, repeated corrections/failures, and permission patterns.",
-      "2. Call bot_memory_read('MEMORY.md') and bot_memory_read('memory/anti-preferences.md') (ignore missing files).",
-      "3. Summarize project details and durable takeaways into memory/daily/<YYYY-MM-DD>.md (or memory/topics/) via bot_memory_write(target='archive').",
-      "4. Auto-merge & deduplicate stable workflow rules and user preferences into MEMORY.md via bot_memory_write(target='core', mode='replace'), pruning outdated items to fit within coreMemoryMaxBytes.",
-      "5. If you discover a repeatable SOP worth turning into a skill OR a rule improvement for AGENTS.md / SOUL.md / knowledge/ (and it does not conflict with memory/anti-preferences.md), submit it with bot_propose_evolution for user approval instead of editing protected files directly.",
+      `Run a focused periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION}) for bot '${bot.name}' (${bot.id}).`,
+      "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions, repeated corrections/failures, and permission friction.",
+      "2. Inspect current baseline: call bot_memory_read('MEMORY.md'), bot_memory_read('memory/anti-preferences.md'), and bot_knowledge_list() (ignore missing files), and cross-check your injected [Bot Soul], [Bot Operating Manual] (AGENTS.md), and [Skills Index].",
+      "3. Summarize project details and session takeaways into memory/daily/<YYYY-MM-DD>.md (or memory/topics/<slug>.md) via bot_memory_write(target='archive').",
+      "4. Auto-merge & deduplicate durable user preferences and active working context into MEMORY.md via bot_memory_write(target='core', mode='replace'), pruning stale items and avoiding rules already defined in SOUL.md or AGENTS.md to stay within coreMemoryMaxBytes.",
+      "5. If a durable structural improvement emerges (and does not conflict with memory/anti-preferences.md), route it to the single right layer via bot_propose_evolution with the COMPLETE updated Markdown (never edit protected files directly):",
+      "   - target='soul' (SOUL.md): role identity, communication tone, values, judgment stance, or behavioral boundaries ONLY.",
+      "   - target='agents' (AGENTS.md): boot routines, collaboration/delegation protocols, tool usage conventions, verification gates, or output format rules ONLY.",
+      "   - target='private_skill' (skills/<skillId>/SKILL.md or references/*.md): repeatable multi-step SOPs or specialized playbooks (must set skillId).",
+      "   - target='knowledge' (knowledge/<slug>.md): stable read-only reference docs, architecture facts, or runbooks (include title and when_to_use frontmatter).",
+      "6. Skip bot_propose_evolution if no genuinely durable, non-duplicate improvement emerged.",
     ].join("\n"),
+  };
+}
+
+export function isLegacyDefaultLearningPrompt(prompt: string | null | undefined): boolean {
+  const trimmed = typeof prompt === "string" ? prompt.trim() : "";
+  if (!trimmed) {
+    return false;
+  }
+  if (
+    trimmed.includes(`periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION})`) ||
+    trimmed.includes("target='agents' (AGENTS.md)")
+  ) {
+    return false;
+  }
+  if (
+    !trimmed.startsWith("Run a focused periodic learning cycle for bot '") ||
+    !trimmed.includes("bot_recent_work_digest(days=7)")
+  ) {
+    return false;
+  }
+  return (
+    trimmed.includes("memory/digest-<YYYY-MM-DD>.md") ||
+    trimmed.includes("instead of editing SOUL.md directly") ||
+    trimmed.includes("OR a rule improvement for AGENTS.md / SOUL.md / knowledge/")
+  );
+}
+
+export function refreshLegacyLearningSchedule(
+  bot: Pick<BotDefinition, "id" | "name" | "scope" | "schedules">,
+  locale?: string,
+): { schedules: BotSchedule[]; refreshed: boolean } {
+  let refreshed = false;
+  let nextPrompt: string | null = null;
+  const nextSchedules = bot.schedules.map((sched) => {
+    if (
+      sched.id !== BOT_PERIODIC_LEARNING_SCHEDULE_ID ||
+      !isLegacyDefaultLearningPrompt(sched.prompt)
+    ) {
+      return sched;
+    }
+    if (nextPrompt === null) {
+      nextPrompt = buildDefaultLearningSchedule(bot, locale).prompt;
+    }
+    refreshed = true;
+    return {
+      ...sched,
+      prompt: nextPrompt,
+    };
+  });
+  return {
+    schedules: refreshed ? nextSchedules : bot.schedules,
+    refreshed,
   };
 }
 
