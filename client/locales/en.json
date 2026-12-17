@@ -2036,6 +2036,8 @@
     "composerCountBtn": "Bots ({{count}})",
     "composerModalTitle": "Attach Team Bots",
     "composerModalHint": "Attached bots run independently with their own Soul, Memory, MCPs, and guardrails. Approver bots review plans and make routine decisions on your behalf.",
+    "composerAttachSearchPlaceholder": "Search bots by name, @handle, or role...",
+    "composerAttachNoMatches": "No matching bots found.",
     "composerReloadedToast": "Bot tools loaded into this agent session",
     "composerDeferredToast": "Bot attached; tools will load automatically after this turn finishes",
     "composerDeferredBgToast": "Bot attached, but running background tasks prevented immediate reload so your background services stay alive.",

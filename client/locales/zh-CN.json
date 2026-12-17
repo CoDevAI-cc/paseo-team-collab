@@ -2036,6 +2036,8 @@
     "composerCountBtn": "Bot ({{count}})",
     "composerModalTitle": "挂载协同 Bot 处理事务",
     "composerModalHint": "挂载后主 Agent 可委派事务给 Bot；设为「审核官」时，Bot 会替你审核方案并直接拍板常规决策。",
+    "composerAttachSearchPlaceholder": "按名称、@代号或职责搜索 Bot...",
+    "composerAttachNoMatches": "没有匹配的 Bot。",
     "composerReloadedToast": "Bot 协作工具已热加载到当前 Agent",
     "composerDeferredToast": "已挂载 Bot，将在当前回合结束后自动重载生效",
     "composerDeferredBgToast": "已挂载 Bot；检测到当前有后台运行任务，已延迟重载以免中断后台服务。",
