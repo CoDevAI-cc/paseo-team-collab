@@ -365,6 +365,7 @@ export class BotDelegationCoordinator {
         `CRITICAL OVERRIDE: Attached bot(s) [${approverList}] hold delegated Reviewer / Approver authority on behalf of the user.`,
         "- Whenever the user asks that bot/role to review, audit, or decide a plan or changes, OR before executing a non-trivial plan with an attached approver bot, DO NOT stop and ask the human user for plan approval first.",
         '- Instead, prepare the complete proposal (concrete edits, trade-offs, options, and verification plan) and call `team_bot_delegate` (`intent="review_plan"`, `"decision"`, or `"review_changes"`) targeting that approver bot immediately.',
+        '- When calling `intent="review_changes"`, include the changed-file list, explicit hard invariants to verify, and already-green verification check summaries (e.g. `npm run check:agent`) so the reviewer can run a tight incremental audit.',
         "- Act directly on the returned Verdict:",
         "  * `VERDICT: APPROVE` -> adopt the bot's chosen options/decisions and proceed directly to implementation without pausing for human confirmation.",
         "  * `VERDICT: REVISE` -> update the proposal per its review feedback and re-submit (up to 2 review rounds).",
@@ -415,6 +416,13 @@ export class BotDelegationCoordinator {
         "  VERDICT: ESCALATE_TO_USER",
         "- Only use ESCALATE_TO_USER for irreversible destructive risk, external commercial/pricing/legal commitment, or genuine strategic ambiguity requiring the human owner.",
       );
+      if (params.intent === "review_changes") {
+        lines.push(
+          "- Incremental review budget: focus read-only inspection strictly on the caller's listed changed files and invariants.",
+          "- Do not re-run full build/test suites (`npm run check`, full test suites) that the caller already reported passing unless you observe a concrete contradiction.",
+          "- Converge within ~10-15 targeted read-only calls and emit a clear Verdict instead of exhaustively scanning unrelated files.",
+        );
+      }
     }
     return lines.join("\n");
   }
@@ -508,7 +516,7 @@ export class BotDelegationCoordinator {
       name: "team_bot_list",
       title: "List Attached Team Bots",
       description:
-        "List the Team Collab bots currently attached to this agent, including their roles, attached MCP names, and live availability.",
+        "List the Team Collab bots currently attached to this agent (including roles, attached MCP names, and live availability), plus visible unattached bots available on this host.",
       input: z.object({}),
       execute: async (_input, context) => {
         if (
@@ -543,10 +551,39 @@ export class BotDelegationCoordinator {
           summaries.map((s) => s.bot.id),
           parseAttachedBotRolesMetadata(metadata),
         );
+        const attachedSet = new Set(attachedIds);
+        const memberTeams = this.getMemberTeams(actorMemberId);
+        const availableUnattachedBots = this.botStore
+          .listBots()
+          .filter(
+            (bot) => !attachedSet.has(bot.id) && canMemberViewBot(bot, actorMemberId, memberTeams),
+          )
+          .map((bot) => ({
+            id: bot.id,
+            name: bot.name,
+            shortName: bot.shortName ?? null,
+            scope: bot.scope,
+            defaultRole: resolveBotDefaultAttachmentRole(bot),
+            description: bot.description ?? null,
+          }));
+        const unattachedLines = availableUnattachedBots
+          .map((item) => {
+            const alias = item.shortName ? ` / @${item.shortName}` : "";
+            const desc = item.description ? ` — ${item.description}` : "";
+            return `- ${item.id} (${item.name}${alias}, scope=${item.scope}, defaultRole=${item.defaultRole})${desc}`;
+          })
+          .join("\n");
+
         if (summaries.length === 0) {
+          const baseText =
+            "No team bots are currently attached to this agent. Ask the user to attach one via `+ Bot` in the composer or the Bots panel.";
+          const text =
+            availableUnattachedBots.length > 0
+              ? `${baseText}\n\nAvailable bots on this host (visible to caller, not yet attached):\n${unattachedLines}`
+              : baseText;
           return {
-            text: "No team bots are currently attached to this agent. Ask the user to attach one via `+ Bot` in the composer.",
-            structuredContent: { bots: [] },
+            text,
+            structuredContent: { bots: [], availableUnattachedBots },
           };
         }
         const items = summaries.map((sum) => ({
@@ -559,7 +596,7 @@ export class BotDelegationCoordinator {
           description: sum.bot.description ?? null,
           mcpServers: this.botRuntime.describeAttachedMcpNames(sum.bot),
         }));
-        const text = items
+        const attachedText = items
           .map((item) => {
             const mcpInfo =
               item.mcpServers.length > 0 ? ` · MCPs: ${item.mcpServers.join(", ")}` : "";
@@ -567,9 +604,13 @@ export class BotDelegationCoordinator {
             return `- ${item.id} (${item.name}, role=${item.role}, status=${item.status}${mcpInfo})${desc}`;
           })
           .join("\n");
+        const text =
+          availableUnattachedBots.length > 0
+            ? `${attachedText}\n\nAvailable bots on this host (not yet attached — ask the user to attach via \`+ Bot\` in the composer or the Bots panel before delegating):\n${unattachedLines}`
+            : attachedText;
         return {
           text,
-          structuredContent: { bots: items },
+          structuredContent: { bots: items, availableUnattachedBots },
         };
       },
     });
@@ -626,6 +667,38 @@ export class BotDelegationCoordinator {
         const attachedIds = parseAttachedBotIdsMetadata(metadata) ?? [];
 
         if (!attachedIds.includes(rawInput.botId)) {
+          const candidate = this.botStore.getBot(rawInput.botId);
+          if (candidate) {
+            const unattachedActorId = await this.resolveCallerMemberId(
+              {
+                agentId: context.agent.id,
+                workspaceId: callerWorkspaceId,
+                cwd: context.agent.cwd,
+                title: callerTitle,
+                metadata,
+              },
+              context.paseo,
+            );
+            const unattachedTeams = this.getMemberTeams(unattachedActorId);
+            if (canMemberViewBot(candidate, unattachedActorId, unattachedTeams)) {
+              const actionHint = `Ask the user to click '+ Bot' below the composer (or open the Bots panel on this agent) and attach ${candidate.name} (${candidate.id}), then retry delegation.`;
+              return {
+                text: `Bot '${candidate.id}' (${candidate.name}) is available on this host, but is not attached to this agent yet. ${actionHint} Currently attached bots: ${attachedIds.join(", ") || "none"}.`,
+                isError: true,
+                structuredContent: {
+                  errorCode: "attach_required",
+                  attachRequired: true,
+                  botId: candidate.id,
+                  botName: candidate.name,
+                  shortName: candidate.shortName ?? null,
+                  scope: candidate.scope,
+                  defaultRole: resolveBotDefaultAttachmentRole(candidate),
+                  attachedBotIds: attachedIds,
+                  actionHint,
+                },
+              };
+            }
+          }
           return {
             text: `Bot '${rawInput.botId}' is not attached to this agent. Attached bots: ${attachedIds.join(", ") || "none"}.`,
             isError: true,
@@ -708,10 +781,12 @@ export class BotDelegationCoordinator {
           }
         }
 
+        const taskSummary = rawInput.task.trim().replace(/\s+/g, " ").slice(0, 240);
         const thread = await this.botRuntime.ensureDelegationThread({
           bot,
           callerAgentId: context.agent.id,
           callerTitle,
+          taskSummary,
           actorMemberId,
           paseo: context.paseo,
         });
@@ -735,7 +810,6 @@ export class BotDelegationCoordinator {
         const delegationId = `del_${crypto.randomBytes(6).toString("hex")}`;
         const nowIso = new Date().toISOString();
         const mode: BotDelegationMode = rawInput.mode ?? "auto";
-        const taskSummary = rawInput.task.trim().replace(/\s+/g, " ").slice(0, 240);
 
         this.memoryStore.createDelegation({
           delegationId,
@@ -758,6 +832,7 @@ export class BotDelegationCoordinator {
           updatedAt: nowIso,
           completedAt: null,
         });
+        this.memoryStore.setThreadDelegationSettled(thread.threadId, null);
 
         let waiterPromise: Promise<
           SyncWaitEvent | { kind: "timeout" } | { kind: "aborted" }
@@ -862,6 +937,7 @@ export class BotDelegationCoordinator {
             updatedAt: failedAt,
           });
           this.memoryStore.claimDelegationDelivery(delegationId, failedAt);
+          this.markThreadSettledIfIdle(thread.threadId, thread.agentId, failedAt);
           this.recordTriggerAudit({
             botId: bot.id,
             callerAgentId: context.agent.id,
@@ -1170,6 +1246,16 @@ export class BotDelegationCoordinator {
     };
   }
 
+  private markThreadSettledIfIdle(
+    botThreadId: string,
+    botAgentId: string,
+    settledAt: string,
+  ): void {
+    if (this.memoryStore.listActiveDelegationsByBotAgentId(botAgentId).length === 0) {
+      this.memoryStore.setThreadDelegationSettled(botThreadId, settledAt);
+    }
+  }
+
   handleBotPermissionRequested(botAgentId: string): void {
     const active = this.memoryStore.getOldestActiveDelegationByBotAgentId(botAgentId);
     if (!active) return;
@@ -1287,6 +1373,7 @@ export class BotDelegationCoordinator {
       completedAt: nowIso,
       updatedAt: nowIso,
     });
+    this.markThreadSettledIfIdle(del.botThreadId, del.botAgentId, nowIso);
 
     const isManagedByPlanGate = Array.from(this.activePlanGatesByRequestId.values()).some(
       (gate) => gate.delegationId === del.delegationId,
@@ -1385,6 +1472,7 @@ export class BotDelegationCoordinator {
       completedAt: nowIso,
       updatedAt: nowIso,
     });
+    this.markThreadSettledIfIdle(record.botThreadId, record.botAgentId, nowIso);
     const waiter = this.syncWaiters.get(record.delegationId);
     if (suppressCallback) {
       this.memoryStore.claimDelegationDelivery(record.delegationId, nowIso);
@@ -1617,10 +1705,12 @@ export class BotDelegationCoordinator {
       }
     }
 
+    const rawPlanTitle = params.request.title?.trim() || "Implementation Plan Approval";
     const thread = await this.botRuntime.ensureDelegationThread({
       bot: approverBot,
       callerAgentId: params.agent.id,
       callerTitle: params.agent.title ?? null,
+      taskSummary: `Plan Gate: ${rawPlanTitle}`,
       actorMemberId,
       paseo: params.paseo,
     });
@@ -1636,7 +1726,6 @@ export class BotDelegationCoordinator {
 
     const delegationId = `del_pg_${crypto.randomBytes(6).toString("hex")}`;
     const nowIso = new Date().toISOString();
-    const rawPlanTitle = params.request.title?.trim() || "Implementation Plan Approval";
     const rawPlanDesc = params.request.description?.trim() || "";
     let rawPlanInput = "";
     if (params.request.input !== undefined && params.request.input !== null) {
@@ -1685,6 +1774,7 @@ export class BotDelegationCoordinator {
       updatedAt: nowIso,
       completedAt: null,
     });
+    this.memoryStore.setThreadDelegationSettled(thread.threadId, null);
 
     const gateState = {
       callerAgentId: params.agent.id,
@@ -1751,6 +1841,7 @@ export class BotDelegationCoordinator {
         updatedAt: errNowIso,
       });
       this.memoryStore.claimDelegationDelivery(delegationId, errNowIso);
+      this.markThreadSettledIfIdle(thread.threadId, thread.agentId, errNowIso);
       escalateEarly(
         `Approver bot '${approverBot.id}' failed to start plan review (${errMsg}); awaiting human decision.`,
       );

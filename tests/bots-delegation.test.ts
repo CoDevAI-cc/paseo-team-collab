@@ -2509,4 +2509,371 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       gateLedger.close();
     }
   });
+
+  it("formats delegation title with task snippet, sets delegation_settled_at on completion/cancel, and clears it on next delegation", async () => {
+    const harness = createMockPaseoHarness();
+    const created = await runtime.createBot(
+      {
+        id: "ops-m2",
+        name: "M2 Ops",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+
+    const caller: MockAgentState = {
+      id: "ag_caller_m2",
+      cwd: path.join(tmpDir, "repo"),
+      workspaceId: "ws_app",
+      title: "Feature Worker",
+      status: "idle",
+      labels: {},
+      pendingPermissions: [],
+      metadata: {
+        [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER_META,
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: [created.summary.bot.id],
+        [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: { [created.summary.bot.id]: "collaborator" },
+      },
+    };
+    harness.registerAgent(caller);
+
+    const opened = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: caller.id,
+          cwd: caller.cwd,
+          workspaceId: caller.workspaceId,
+          title: caller.title,
+          metadata: caller.metadata,
+          tools: [],
+          appendSystemPrompt: [],
+          mcpServers: {},
+          env: {},
+        },
+      } as never,
+      { paseo: harness.paseo } as never,
+    );
+    const delegateTool = opened!.tools!.find((tool) => tool.name === "team_bot_delegate")!;
+
+    const ctx = makeToolContext(caller, harness.paseo) as never;
+
+    const dispatchRes = await delegateTool.execute(
+      {
+        botId: created.summary.bot.id,
+        task: "Check CI flake in sqlite test runner",
+        mode: "async",
+      },
+      ctx,
+    );
+    const firstDel = memoryStore.listDelegationsForCaller(caller.id, 5)[0]!;
+    expect(firstDel.status).toBe("running");
+
+    const threadAfterDispatch = memoryStore.getThread(firstDel.botThreadId)!;
+    expect(threadAfterDispatch.title).toBe(
+      "Delegate · Feature Worker · Check CI flake in sqlite test runner",
+    );
+    expect(threadAfterDispatch.kind).toBe("delegation");
+    expect(threadAfterDispatch.sourceAgentRef).toBe("m4:ag_caller_m2");
+    expect(threadAfterDispatch.delegationSettledAt).toBeNull();
+    expect(dispatchRes.text).toContain("Running asynchronously");
+
+    await coordinator.handleBotTurnAfter({
+      botAgentId: firstDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "CI flake isolated to shared temp path.",
+      paseo: harness.paseo,
+    });
+
+    const settledThread = memoryStore.getThread(firstDel.botThreadId)!;
+    expect(settledThread.delegationSettledAt).toBeTruthy();
+
+    // Subsequent delegation clears delegationSettledAt while running, and cancel marks it settled again
+    await delegateTool.execute(
+      {
+        botId: created.summary.bot.id,
+        task: "Follow up on teardown",
+        mode: "async",
+      },
+      ctx,
+    );
+    const secondDel = memoryStore.listDelegationsForCaller(caller.id, 5)[0]!;
+    expect(secondDel.delegationId).not.toBe(firstDel.delegationId);
+    expect(memoryStore.getThread(secondDel.botThreadId)?.delegationSettledAt).toBeNull();
+
+    coordinator.handleAgentClosedOrArchived(caller.id, harness.paseo);
+    expect(memoryStore.getThread(secondDel.botThreadId)?.delegationSettledAt).toBeTruthy();
+  });
+
+  it("lists visible unattached bots in team_bot_list and returns non-leaking attach_required guidance in team_bot_delegate", async () => {
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "attached-ops",
+        name: "Attached Ops",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "visible-cto",
+        name: "CTO Bot",
+        shortName: "cto",
+        description: "Reviews specs and architecture",
+        templateId: "conductor",
+        scope: "team",
+        actorMemberId: "jerry",
+        defaultAttachmentRole: "approver",
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "jerry-private",
+        name: "Jerry Private",
+        templateId: "conductor",
+        scope: "personal",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "bob-private",
+        name: "Bob Secret Bot",
+        templateId: "conductor",
+        scope: "personal",
+        actorMemberId: "bob",
+      },
+      harness.paseo,
+    );
+
+    const callerPartial: MockAgentState = {
+      id: "ag_caller_partial",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Partial Attached Caller",
+      status: "running",
+      labels: { owner: "jerry" },
+      metadata: {
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["attached-ops"],
+      },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(callerPartial);
+    const openPartial = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: callerPartial.id,
+          workspaceId: callerPartial.workspaceId,
+          cwd: callerPartial.cwd,
+          reason: "create",
+          purpose: "interactive",
+          title: callerPartial.title,
+          background: false,
+          labels: callerPartial.labels,
+          metadata: callerPartial.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    const listTool = openPartial!.tools!.find((t) => t.name === "team_bot_list")!;
+    const delegateTool = openPartial!.tools!.find((t) => t.name === "team_bot_delegate")!;
+    const ctx = makeToolContext(callerPartial, harness.paseo) as never;
+
+    // 1. Caller with 1 attached bot discovers remaining visible unattached bots (excludes bob-private)
+    const listPartialRes = await listTool.execute({}, ctx);
+    const partialStruct = listPartialRes.structuredContent as {
+      bots: Array<{ id: string }>;
+      availableUnattachedBots: Array<{ id: string; defaultRole: string; shortName: string | null }>;
+    };
+    expect(partialStruct.bots.map((b) => b.id)).toEqual(["attached-ops"]);
+    expect(partialStruct.availableUnattachedBots.map((b) => b.id).sort()).toEqual([
+      "jerry-private",
+      "visible-cto",
+    ]);
+    const ctoHint = partialStruct.availableUnattachedBots.find((b) => b.id === "visible-cto")!;
+    expect(ctoHint.shortName).toBe("cto");
+    expect(ctoHint.defaultRole).toBe("approver");
+    expect(listPartialRes.text).toContain("/ @cto");
+    expect(listPartialRes.text).not.toContain("bob-private");
+
+    // 2. Delegating to visible unattached bot returns actionable attach_required guidance
+    const attachRequiredRes = await delegateTool.execute(
+      { botId: "visible-cto", task: "Review design", mode: "async" },
+      ctx,
+    );
+    expect(attachRequiredRes.isError).toBe(true);
+    expect(attachRequiredRes.text).toContain("+ Bot");
+    expect(attachRequiredRes.text).toContain("CTO Bot");
+    expect(attachRequiredRes.structuredContent).toEqual({
+      errorCode: "attach_required",
+      attachRequired: true,
+      botId: "visible-cto",
+      botName: "CTO Bot",
+      shortName: "cto",
+      scope: "team",
+      defaultRole: "approver",
+      attachedBotIds: ["attached-ops"],
+      actionHint: expect.stringContaining("+ Bot"),
+    });
+
+    // 3. After detaching all bots dynamically, summaries.length === 0 branch still lists visible bots
+    callerPartial.metadata = {};
+    const listEmptyRes = await listTool.execute({}, ctx);
+    const emptyStruct = listEmptyRes.structuredContent as {
+      bots: unknown[];
+      availableUnattachedBots: Array<{ id: string }>;
+    };
+    expect(emptyStruct.bots).toEqual([]);
+    expect(emptyStruct.availableUnattachedBots.map((b) => b.id).sort()).toEqual([
+      "attached-ops",
+      "jerry-private",
+      "visible-cto",
+    ]);
+    expect(listEmptyRes.text).toContain("visible-cto");
+    expect(listEmptyRes.text).not.toContain("bob-private");
+
+    // 4. Invisible private bot (bob-private) and unknown bot produce identical generic non-leaking errors
+    const privateErr = await delegateTool.execute(
+      { botId: "bob-private", task: "Inspect private", mode: "async" },
+      ctx,
+    );
+    const missingErr = await delegateTool.execute(
+      { botId: "nonexistent-bot", task: "Inspect missing", mode: "async" },
+      ctx,
+    );
+    expect(privateErr.isError).toBe(true);
+    expect(privateErr.structuredContent).toBeUndefined();
+    expect(privateErr.text).not.toContain("Bob Secret Bot");
+    expect(privateErr.text).toBe(
+      "Bot 'bob-private' is not attached to this agent. Attached bots: none.",
+    );
+    expect(missingErr.isError).toBe(true);
+    expect(missingErr.structuredContent).toBeUndefined();
+    expect(missingErr.text).toBe(
+      "Bot 'nonexistent-bot' is not attached to this agent. Attached bots: none.",
+    );
+  });
+
+  it("includes incremental review_changes budget guidance in approver prompt and task envelope, but not collaborator task envelopes", async () => {
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "review-cto",
+        name: "Review CTO",
+        shortName: "cto",
+        templateId: "conductor",
+        scope: "team",
+        actorMemberId: "jerry",
+        defaultAttachmentRole: "approver",
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "helper-ops",
+        name: "Helper Ops",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        defaultAttachmentRole: "collaborator",
+      },
+      harness.paseo,
+    );
+
+    const callerAgent: MockAgentState = {
+      id: "ag_caller_review_budget",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Review Budget Caller",
+      status: "running",
+      labels: { owner: "jerry" },
+      metadata: {
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["review-cto", "helper-ops"],
+        [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: {
+          "review-cto": "approver",
+          "helper-ops": "collaborator",
+        },
+      },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(callerAgent);
+
+    const openRes = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: callerAgent.id,
+          workspaceId: callerAgent.workspaceId,
+          cwd: callerAgent.cwd,
+          reason: "create",
+          purpose: "interactive",
+          title: callerAgent.title,
+          background: false,
+          labels: callerAgent.labels,
+          metadata: callerAgent.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo } as never,
+    );
+
+    const systemPrompt = openRes?.appendSystemPrompt?.[0] ?? "";
+    expect(systemPrompt).toContain('intent="review_changes"');
+    expect(systemPrompt).toContain("changed-file list");
+    expect(systemPrompt).toContain("already-green verification");
+
+    const delegateTool = openRes!.tools!.find((t) => t.name === "team_bot_delegate")!;
+    const ctx = makeToolContext(callerAgent, harness.paseo);
+
+    await delegateTool.execute(
+      {
+        botId: "review-cto",
+        task: "Audit changed files cleanly",
+        intent: "review_changes",
+        mode: "async",
+      },
+      ctx as never,
+    );
+    const reviewDel = memoryStore
+      .listDelegationsForCaller(callerAgent.id)
+      .find((d) => d.botId === "review-cto")!;
+    const reviewMessage =
+      harness.sentMessages.find((m) => m.agentId === reviewDel.botAgentId)?.text ?? "";
+    expect(reviewMessage).toContain("[Review & Decision Protocol]");
+    expect(reviewMessage).toContain("Incremental review budget");
+    expect(reviewMessage).toContain("Do not re-run full build/test suites");
+    expect(reviewMessage).toContain("Converge within ~10-15 targeted read-only calls");
+
+    await delegateTool.execute(
+      {
+        botId: "helper-ops",
+        task: "Run regular collaborator lookup",
+        intent: "task",
+        mode: "async",
+      },
+      ctx as never,
+    );
+    const taskDel = memoryStore
+      .listDelegationsForCaller(callerAgent.id)
+      .find((d) => d.botId === "helper-ops")!;
+    const taskMessage =
+      harness.sentMessages.find((m) => m.agentId === taskDel.botAgentId)?.text ?? "";
+    expect(taskMessage).not.toContain("[Review & Decision Protocol]");
+    expect(taskMessage).not.toContain("Incremental review budget");
+    expect(taskMessage).not.toContain("Do not re-run full build/test suites");
+  });
 });

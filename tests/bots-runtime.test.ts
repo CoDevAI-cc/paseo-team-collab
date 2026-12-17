@@ -10,22 +10,37 @@ import { BotStore } from "../server/bot-store.js";
 import { BotTextOptimizer } from "../server/bot-text-optimizer.js";
 import { SecretStore } from "../server/secret-store.js";
 import {
+  BOT_THREAD_AUTO_TITLE_MAX_CHARS,
   canMemberEditBot,
   canMemberViewBot,
+  computeBotDockAlertSummary,
+  computeBotDockDragDrop,
+  computeBotDockReorder,
+  computeBotDockTogglePin,
   detectBotThreadModeDrift,
+  formatAutoThreadTitleFromMessage,
+  formatDelegationThreadTitle,
+  groupAndSortBotThreads,
+  isBotThreadEligibleForSettledArchive,
+  isBotThreadPlaceholderTitle,
   isInternalBotAgentRecord,
   isInternalBotWorkspaceRecord,
   isInternalOptimizerAgentRecord,
   isManagedBotDirectory,
   isValidSimpleCronExpr,
+  makeBotDockKey,
+  pickQuickJumpThreads,
   pickUrgentBotThreadId,
   resolveBotAgentModeCandidates,
+  resolveBotThreadKind,
   resolveMcpSecretHeader,
   sanitizeMcpEndpointHint,
+  sortBotsByUrgency,
   sortBotsForDock,
   splitBotProviderSpec,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_SCOPE_META_KEY,
+  TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
   TEAM_COLLAB_INTERNAL_META_KEY,
   TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
 } from "../shared/contracts.js";
@@ -1866,5 +1881,1587 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       ),
     ).rejects.toThrow(/Unknown model 'ghost-1'/);
     expect(badModelCreateCalls).toBe(1);
+  });
+
+  it("maintains botOrder >= pinnedBotKeys across dock reorder, drag-drop, and pin toggles, and aggregates alerts/urgency/quick-jumps", () => {
+    const items = [
+      { hostId: "m4", bot: { id: "a", name: "Alpha", createdAt: "2026-12-15T01:00:00.000Z" } },
+      { hostId: "m4", bot: { id: "b", name: "Beta", createdAt: "2026-12-15T02:00:00.000Z" } },
+      { hostId: "m4", bot: { id: "c", name: "Gamma", createdAt: "2026-12-15T03:00:00.000Z" } },
+      { hostId: "m4", bot: { id: "d", name: "Delta", createdAt: "2026-12-15T04:00:00.000Z" } },
+    ];
+    const keys = items.map((i) => makeBotDockKey(i.hostId, i.bot.id));
+
+    // Move pinned item left inside pinned zone
+    const r1 = computeBotDockReorder({
+      sortedKeys: keys,
+      pinnedKeys: ["m4:a", "m4:b"],
+      existingOrder: [...keys, "offline:z"],
+      targetKey: "m4:b",
+      targetIndex: 0,
+    });
+    expect(r1.pinnedBotKeys).toEqual(["m4:b", "m4:a"]);
+    expect(r1.botOrder).toEqual(["m4:b", "m4:a", "m4:c", "m4:d", "offline:z"]);
+    expect(sortBotsForDock(items, r1.pinnedBotKeys, r1.botOrder).map((i) => i.bot.id)).toEqual([
+      "b",
+      "a",
+      "c",
+      "d",
+    ]);
+
+    // Move unpinned item across pin boundary (into index 1 where 2 pinned items exist -> pins it)
+    const r2 = computeBotDockReorder({
+      sortedKeys: r1.botOrder.slice(0, 4),
+      pinnedKeys: r1.pinnedBotKeys,
+      existingOrder: r1.botOrder,
+      targetKey: "m4:c",
+      targetIndex: 1,
+    });
+    expect(r2.pinnedBotKeys).toEqual(["m4:b", "m4:c", "m4:a"]);
+    expect(r2.botOrder.slice(0, 4)).toEqual(["m4:b", "m4:c", "m4:a", "m4:d"]);
+    expect(r2.botOrder).toContain("offline:z");
+
+    // Drag-drop pinned item past unpinned item -> unpins it cleanly
+    const r3 = computeBotDockDragDrop({
+      sortedKeys: ["m4:b", "m4:c", "m4:a", "m4:d"],
+      pinnedKeys: ["m4:b", "m4:c", "m4:a"],
+      existingOrder: ["m4:b", "m4:c", "m4:a", "m4:d"],
+      sourceKey: "m4:b",
+      targetKey: "m4:d",
+      position: "after",
+    });
+    expect(r3.pinnedBotKeys).toEqual(["m4:c", "m4:a"]);
+    expect(r3.botOrder).toEqual(["m4:c", "m4:a", "m4:d", "m4:b"]);
+    expect(sortBotsForDock(items, r3.pinnedBotKeys, r3.botOrder).map((i) => i.bot.id)).toEqual([
+      "c",
+      "a",
+      "d",
+      "b",
+    ]);
+
+    // Toggle pin when none pinned -> pins at index 0; toggle unpin -> places right after pinned group
+    const t1 = computeBotDockTogglePin({
+      sortedKeys: ["m4:a", "m4:b", "m4:c"],
+      pinnedKeys: [],
+      existingOrder: ["m4:a", "m4:b", "m4:c"],
+      targetKey: "m4:c",
+    });
+    expect(t1.pinnedBotKeys).toEqual(["m4:c"]);
+    expect(t1.botOrder).toEqual(["m4:c", "m4:a", "m4:b"]);
+
+    const t2 = computeBotDockTogglePin({
+      sortedKeys: t1.botOrder,
+      pinnedKeys: t1.pinnedBotKeys,
+      existingOrder: t1.botOrder,
+      targetKey: "m4:c",
+    });
+    expect(t2.pinnedBotKeys).toEqual([]);
+    expect(t2.botOrder).toEqual(["m4:c", "m4:a", "m4:b"]);
+
+    // Alert separation + urgency sort + quick jump
+    const makeSummary = (
+      id: string,
+      status: "idle" | "running" | "waiting_permission" | "needs_input" | "unread" | "error",
+      extra?: Partial<{
+        unreadCount: number;
+        pendingEvolutionCount: number;
+        needsInputCount: number;
+        unreadThreadCount: number;
+        threads: Array<{
+          threadId: string;
+          botId: string;
+          agentId: string;
+          title: string;
+          isPrimary: boolean;
+          createdByMemberId: string | null;
+          createdAt: string;
+          lastActivityAt: string;
+          liveStatus?:
+            | "idle"
+            | "running"
+            | "waiting_permission"
+            | "needs_input"
+            | "unread"
+            | "error";
+          unread?: boolean;
+        }>;
+      }>,
+    ) => ({
+      bot: {
+        id,
+        name: `Bot ${id}`,
+        templateId: "conductor" as const,
+        avatar: {
+          kind: "preset" as const,
+          presetId: "conductor" as const,
+          color: "indigo" as const,
+        },
+        scope: "personal" as const,
+        ownerMemberId: "jerry",
+        teamSlug: null,
+        maintainerMemberIds: [],
+        primaryAgentId: `ag_${id}`,
+        memoryPolicy: {
+          mode: "local" as const,
+          externalMcpIds: [],
+          autoExtractMemory: false,
+          coreMemoryMaxBytes: 8192,
+        },
+        mcpBindings: [],
+        enabledHostSkillIds: [],
+        enabledBuiltinToolGroups: [],
+        webhooks: [],
+        schedules: [],
+        eventSubscriptions: [],
+        guardrails: {
+          dailyBudgetUsd: 5,
+          maxAutoRunsPerHour: 12,
+          eventCooldownSec: 120,
+          writePolicy: "safe-auto" as const,
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+        },
+        planGateEnabled: true,
+        createdAt: "2026-12-15T01:00:00.000Z",
+        updatedAt: "2026-12-15T01:00:00.000Z",
+      },
+      hostId: "m4",
+      avatarDataUri: null,
+      status,
+      unreadCount: extra?.unreadCount ?? 0,
+      activeThreadCount: extra?.threads?.length ?? 0,
+      pendingEvolutionCount: extra?.pendingEvolutionCount ?? 0,
+      needsInputCount: extra?.needsInputCount ?? 0,
+      unreadThreadCount: extra?.unreadThreadCount ?? 0,
+      threads: extra?.threads ?? [],
+      canEdit: true,
+    });
+
+    const botIdle = makeSummary("idle", "idle");
+    const botUnreadEvo = makeSummary("evo", "unread", {
+      unreadCount: 2,
+      pendingEvolutionCount: 1,
+      unreadThreadCount: 1,
+      threads: [
+        {
+          threadId: "thr_u",
+          botId: "evo",
+          agentId: "ag_u",
+          title: "Unread Topic",
+          isPrimary: true,
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-15T01:00:00.000Z",
+          lastActivityAt: "2026-12-15T02:00:00.000Z",
+          liveStatus: "unread",
+          unread: true,
+        },
+      ],
+    });
+    const botPerm = makeSummary("perm", "waiting_permission", {
+      unreadCount: 1,
+      threads: [
+        {
+          threadId: "thr_p",
+          botId: "perm",
+          agentId: "ag_p",
+          title: "Approve Deploy",
+          isPrimary: false,
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-15T01:00:00.000Z",
+          lastActivityAt: "2026-12-15T03:00:00.000Z",
+          liveStatus: "waiting_permission",
+          unread: true,
+        },
+      ],
+    });
+
+    const alertSummary = computeBotDockAlertSummary([botIdle, botUnreadEvo, botPerm]);
+    expect(alertSummary).toEqual({
+      interventionCount: 1,
+      unreadMessageCount: 1,
+      evolutionCount: 1,
+      runningCount: 0,
+      totalAttentionCount: 3,
+    });
+    expect(
+      sortBotsByUrgency([botIdle, botUnreadEvo, botPerm], ["m4:idle"], []).map((s) => s.bot.id),
+    ).toEqual(["perm", "evo", "idle"]);
+
+    const quick = pickQuickJumpThreads(
+      [
+        {
+          threadId: "t_old",
+          botId: "b1",
+          agentId: "a1",
+          title: "Old",
+          isPrimary: false,
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-15T01:00:00.000Z",
+          lastActivityAt: "2026-12-15T01:00:00.000Z",
+          liveStatus: "idle",
+        },
+        {
+          threadId: "t_primary",
+          botId: "b1",
+          agentId: "a2",
+          title: "Main",
+          isPrimary: true,
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-15T01:00:00.000Z",
+          lastActivityAt: "2026-12-15T02:00:00.000Z",
+          liveStatus: "idle",
+        },
+        {
+          threadId: "t_perm",
+          botId: "b1",
+          agentId: "a3",
+          title: "Urgent",
+          isPrimary: false,
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-15T01:00:00.000Z",
+          lastActivityAt: "2026-12-15T01:30:00.000Z",
+          liveStatus: "waiting_permission",
+        },
+      ],
+      2,
+    );
+    expect(quick.map((t) => t.threadId)).toEqual(["t_perm", "t_primary"]);
+  });
+
+  it("aggregates cross-bot inbox items with visibility checks, stripped proposal markdown, and schedule thread linking", async () => {
+    let seq = 0;
+    const liveEntries: Array<Record<string, unknown>> = [];
+    const mockPaseo = {
+      agents: {
+        create: async () => {
+          seq += 1;
+          return { id: `ag_inbox_${seq}` };
+        },
+        list: async () => ({ entries: liveEntries }),
+        ref: () => ({
+          send: async () => {},
+          refresh: async () => ({ agent: { archivedAt: null } }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const teamCreated = await runtime.createBot(
+      {
+        name: "Core Conductor",
+        templateId: "conductor",
+        scope: "team",
+        teamSlug: "core",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "daily-patrol",
+            name: "Daily Patrol",
+            kind: "interval",
+            intervalMinutes: 60,
+            prompt: "Patrol",
+            threadMode: "dedicated",
+            enabled: true,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+    const hiddenCreated = await runtime.createBot(
+      {
+        name: "Private Bob Bot",
+        templateId: "ops",
+        scope: "personal",
+        actorMemberId: "bob",
+      },
+      mockPaseo,
+    );
+
+    const teamBot = teamCreated.summary.bot;
+    const teamPrimaryThread = teamCreated.summary.threads[0]!;
+    const schedThread = await runtime.ensureDedicatedScheduleThread(
+      teamBot,
+      teamBot.schedules[0]!,
+      mockPaseo,
+    );
+
+    liveEntries.push({
+      id: teamPrimaryThread.agentId,
+      status: "idle",
+      pendingPermissions: [{ id: "perm_x" }],
+    });
+
+    const now = new Date().toISOString();
+    memoryStore.createEvolutionProposal({
+      proposalId: "prop_team_1",
+      botId: teamBot.id,
+      target: "soul",
+      skillId: null,
+      title: "Tighten PR checklist",
+      rationale: "Avoid missed checks",
+      proposedMarkdown: "# Huge Markdown Body That Must Be Stripped",
+      createdAt: now,
+    });
+    memoryStore.createEvolutionProposal({
+      proposalId: "prop_bob_secret",
+      botId: hiddenCreated.summary.bot.id,
+      target: "soul",
+      skillId: null,
+      title: "Secret Bob Proposal",
+      rationale: "Private",
+      proposedMarkdown: "# Private",
+      createdAt: now,
+    });
+
+    memoryStore.createDelegation({
+      delegationId: "del_inbox_1",
+      callerAgentId: "ag_caller_1",
+      callerWorkspaceId: "ws_1",
+      callerTitle: "Fix Sidebar",
+      botId: teamBot.id,
+      botName: teamBot.name,
+      botThreadId: teamPrimaryThread.threadId,
+      botAgentId: teamPrimaryThread.agentId,
+      actorMemberId: "jerry",
+      taskSummary: "Verify dock ordering",
+      intent: "review_plan",
+      mode: "auto",
+      status: "completed",
+      verdict: "approve",
+      resultSummary: "All checks verified.",
+      callbackDelivered: true,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: now,
+    });
+    // Trigger run with source='delegation' should NOT duplicate in trigger runs list
+    memoryStore.recordTriggerRun({
+      runId: "run_del_dup",
+      botId: teamBot.id,
+      source: "delegation",
+      triggerId: "ag_caller_1",
+      status: "queued",
+      summary: "Delegated run duplicate",
+      createdAt: now,
+    });
+    memoryStore.recordTriggerRun({
+      runId: "run_sched_1",
+      botId: teamBot.id,
+      source: "schedule",
+      triggerId: "daily-patrol",
+      status: "queued",
+      summary: "Scheduled patrol queued",
+      createdAt: now,
+    });
+    // Old run beyond 24h must be filtered out when sinceHours=24
+    const oldIso = new Date(Date.now() - 48 * 3_600_000).toISOString();
+    memoryStore.recordTriggerRun({
+      runId: "run_sched_old",
+      botId: teamBot.id,
+      source: "schedule",
+      triggerId: "daily-patrol",
+      status: "queued",
+      summary: "Old patrol",
+      createdAt: oldIso,
+    });
+
+    const inbox = await runtime.getBotInbox({ actorMemberId: "alice", sinceHours: 24 }, mockPaseo);
+    expect(inbox.hostId).toBe("m4");
+    expect(inbox.needsInput).toEqual([
+      expect.objectContaining({
+        botId: teamBot.id,
+        threadId: teamPrimaryThread.threadId,
+        status: "waiting_permission",
+        pendingPermissions: 1,
+      }),
+    ]);
+    expect(inbox.pendingEvolution).toHaveLength(1);
+    expect(inbox.pendingEvolution[0]).toEqual({
+      proposalId: "prop_team_1",
+      botId: teamBot.id,
+      botName: teamBot.name,
+      target: "soul",
+      skillId: null,
+      title: "Tighten PR checklist",
+      createdAt: now,
+    });
+    expect("proposedMarkdown" in inbox.pendingEvolution[0]!).toBe(false);
+
+    expect(inbox.activities.map((a) => a.id).sort()).toEqual(["del_inbox_1", "run_sched_1"]);
+    const schedAct = inbox.activities.find((a) => a.id === "run_sched_1")!;
+    expect(schedAct.kind).toBe("schedule");
+    expect(schedAct.threadId).toBe(schedThread.threadId);
+  });
+
+  it("tightens unread rules to human/intervention threads, sweeps 7d settled delegations as auto_stale with revival, and enforces batch archive + inbox caps", async () => {
+    expect(
+      formatDelegationThreadTitle(
+        "Build Agent",
+        "  # Fix   all failing typecheck errors across monorepo packages cleanly now  ",
+      ),
+    ).toBe("Delegate · Build Agent · Fix all failing typecheck errors across…");
+    expect(formatDelegationThreadTitle("Build Agent", null)).toBe("Delegate · Build Agent");
+
+    let seq = 0;
+    const liveEntries: Array<{
+      id: string;
+      status: string;
+      pendingPermissions?: unknown[];
+    }> = [];
+    const mockPaseo = {
+      agents: {
+        create: async () => {
+          seq += 1;
+          return { id: `ag_m2_${seq}` };
+        },
+        list: async () => ({ entries: liveEntries }),
+        ref: () => ({
+          send: async () => {},
+          setTitle: async () => {},
+          refresh: async () => ({ agent: { archivedAt: null } }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const created = await runtime.createBot(
+      {
+        name: "M2 Patrol",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "nightly",
+            name: "Nightly Patrol",
+            kind: "interval",
+            intervalMinutes: 60,
+            prompt: "Run checks",
+            threadMode: "dedicated",
+            enabled: true,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+    const bot = created.summary.bot;
+    const primaryThread = created.summary.threads[0]!;
+    const humanThread2 = (
+      await runtime.createThread(
+        { botId: bot.id, actorMemberId: "jerry", title: "Human Follow-up" },
+        mockPaseo,
+      )
+    ).thread;
+    const delThread = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_caller_stale",
+      callerTitle: "Lead Agent",
+      taskSummary: "Inspect SQLite index bloat",
+      actorMemberId: "jerry",
+      paseo: mockPaseo,
+    });
+    expect(delThread.kind).toBe("delegation");
+    expect(delThread.sourceAgentRef).toBe("m4:ag_caller_stale");
+    expect(delThread.title).toBe("Delegate · Lead Agent · Inspect SQLite index bloat");
+
+    const schedThread = await runtime.ensureDedicatedScheduleThread(
+      bot,
+      bot.schedules[0]!,
+      mockPaseo,
+    );
+    expect(schedThread.kind).toBe("schedule");
+
+    // Quiet completion on delegation & schedule stays idle/unread=false; human completion sets unread=true
+    const completedAt = "2026-12-16T10:00:00.000Z";
+    memoryStore.recordThreadTurnCompletion(delThread.threadId, {
+      stopKind: "completed",
+      asksUser: false,
+      completedAt,
+    });
+    memoryStore.recordThreadTurnCompletion(schedThread.threadId, {
+      stopKind: "completed",
+      asksUser: false,
+      completedAt,
+    });
+    memoryStore.recordThreadTurnCompletion(humanThread2.threadId, {
+      stopKind: "completed",
+      asksUser: false,
+      completedAt,
+    });
+
+    const quietCheck = await runtime.getBot(bot.id, "jerry", mockPaseo);
+    const qPrimary = quietCheck.summary!.threads.find(
+      (t) => t.threadId === primaryThread.threadId,
+    )!;
+    const qHuman2 = quietCheck.summary!.threads.find((t) => t.threadId === humanThread2.threadId)!;
+    const qDel = quietCheck.summary!.threads.find((t) => t.threadId === delThread.threadId)!;
+    const qSched = quietCheck.summary!.threads.find((t) => t.threadId === schedThread.threadId)!;
+    expect(qPrimary.liveStatus).toBe("idle");
+    expect(qHuman2.liveStatus).toBe("unread");
+    expect(qHuman2.unread).toBe(true);
+    expect(qDel.liveStatus).toBe("idle");
+    expect(qDel.unread).toBe(false);
+    expect(qSched.liveStatus).toBe("idle");
+    expect(qSched.unread).toBe(false);
+    expect(quietCheck.summary!.unreadThreadCount).toBe(1);
+
+    // Delegation asking user surfaces needs_input + unread=true
+    memoryStore.recordThreadTurnCompletion(delThread.threadId, {
+      stopKind: "asks_user",
+      asksUser: true,
+      completedAt: "2026-12-16T10:05:00.000Z",
+    });
+    const asksCheck = await runtime.getBot(bot.id, "jerry", mockPaseo);
+    const qDelAsks = asksCheck.summary!.threads.find((t) => t.threadId === delThread.threadId)!;
+    expect(qDelAsks.liveStatus).toBe("needs_input");
+    expect(qDelAsks.unread).toBe(true);
+    expect(asksCheck.summary!.needsInputCount).toBe(1);
+
+    // Group/sort helper check
+    const grouped = groupAndSortBotThreads(asksCheck.summary!.threads);
+    expect(grouped.human).toHaveLength(2);
+    expect(grouped.delegation).toHaveLength(1);
+    expect(grouped.schedule).toHaveLength(1);
+    expect(grouped.delegationHasActiveOrAlert).toBe(true);
+    expect(grouped.scheduleHasAlertOrUnread).toBe(false);
+
+    // 7d stale sweep archives settled idle delegation, skips live permission & recent settled
+    const nowMs = Date.parse("2026-12-16T12:00:00.000Z");
+    const eightDaysAgo = new Date(nowMs - 8 * 24 * 60 * 60 * 1000).toISOString();
+    const oneDayAgo = new Date(nowMs - 1 * 24 * 60 * 60 * 1000).toISOString();
+
+    memoryStore.touchThreadActivity(delThread.threadId, eightDaysAgo);
+    memoryStore.setThreadDelegationSettled(delThread.threadId, eightDaysAgo);
+
+    const delPerm = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_caller_perm",
+      callerTitle: "Blocked Agent",
+      taskSummary: "Needs permission",
+      actorMemberId: "jerry",
+      paseo: mockPaseo,
+    });
+    memoryStore.touchThreadActivity(delPerm.threadId, eightDaysAgo);
+    memoryStore.setThreadDelegationSettled(delPerm.threadId, eightDaysAgo);
+    liveEntries.push({
+      id: delPerm.agentId,
+      status: "waiting_permission",
+      pendingPermissions: [{ id: "perm_keep_alive" }],
+    });
+
+    const delRecent = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_caller_recent",
+      callerTitle: "Recent Agent",
+      taskSummary: "Settled yesterday",
+      actorMemberId: "jerry",
+      paseo: mockPaseo,
+    });
+    memoryStore.touchThreadActivity(delRecent.threadId, oneDayAgo);
+    memoryStore.setThreadDelegationSettled(delRecent.threadId, oneDayAgo);
+
+    const sweepRes = await runtime.sweepStaleDelegationThreads(mockPaseo, nowMs);
+    expect(sweepRes.archivedThreadIds).toEqual([delThread.threadId]);
+    expect(memoryStore.getThread(delThread.threadId)?.archivedReason).toBe("auto_stale");
+    expect(memoryStore.getThread(delPerm.threadId)?.archivedAt).toBeNull();
+    expect(memoryStore.getThread(delRecent.threadId)?.archivedAt).toBeNull();
+    expect(memoryStore.getThread(humanThread2.threadId)?.archivedAt).toBeNull();
+    expect(memoryStore.getThread(primaryThread.threadId)?.archivedAt).toBeNull();
+
+    // Re-delegating to same caller revives auto_stale thread & clears delegationSettledAt
+    const revivedDel = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_caller_stale",
+      callerTitle: "Lead Agent",
+      taskSummary: "Verify revived channel",
+      actorMemberId: "jerry",
+      paseo: mockPaseo,
+    });
+    expect(revivedDel.threadId).toBe(delThread.threadId);
+    expect(revivedDel.archivedAt).toBeNull();
+    expect(revivedDel.archivedReason).toBeNull();
+    expect(revivedDel.delegationSettledAt).toBeNull();
+    expect(revivedDel.title).toBe("Delegate · Lead Agent · Verify revived channel");
+
+    // Batch archive settled skips live-permission thread & human/primary threads
+    memoryStore.setThreadDelegationSettled(revivedDel.threadId, oneDayAgo);
+    const settledBatch = await runtime.batchArchiveThreads(
+      {
+        botId: bot.id,
+        actorMemberId: "jerry",
+        mode: { kind: "settled" },
+        reason: "user",
+      },
+      mockPaseo,
+    );
+    expect(new Set(settledBatch.archivedThreadIds)).toEqual(
+      new Set([revivedDel.threadId, delRecent.threadId]),
+    );
+    expect(memoryStore.getThread(delPerm.threadId)?.archivedAt).toBeNull();
+    expect(memoryStore.getThread(humanThread2.threadId)?.archivedAt).toBeNull();
+
+    // User-archived deterministic thread is NOT revived on re-delegation (spawns fresh thread ID)
+    const freshAfterUserArchive = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_caller_stale",
+      callerTitle: "Lead Agent",
+      taskSummary: "New session after user archive",
+      actorMemberId: "jerry",
+      paseo: mockPaseo,
+    });
+    expect(freshAfterUserArchive.threadId).not.toBe(revivedDel.threadId);
+    expect(resolveBotThreadKind(freshAfterUserArchive)).toBe("delegation");
+
+    // Manual updateThread pin + auto_stale restore + ids batch archive partial failure
+    const pinnedRes = await runtime.updateThread(
+      {
+        botId: bot.id,
+        threadId: humanThread2.threadId,
+        actorMemberId: "jerry",
+        pinned: true,
+      },
+      mockPaseo,
+    );
+    expect(pinnedRes.thread.pinnedAt).toBeTruthy();
+
+    const idsBatch = await runtime.batchArchiveThreads(
+      {
+        botId: bot.id,
+        actorMemberId: "jerry",
+        mode: { kind: "ids", threadIds: [primaryThread.threadId, humanThread2.threadId] },
+        reason: "user",
+      },
+      mockPaseo,
+    );
+    expect(idsBatch.ok).toBe(false);
+    expect(idsBatch.archivedThreadIds).toEqual([humanThread2.threadId]);
+    expect(idsBatch.failed).toEqual([
+      expect.objectContaining({ threadId: primaryThread.threadId }),
+    ]);
+
+    memoryStore.setThreadArchived(freshAfterUserArchive.threadId, true, "auto_stale");
+    const restoredStale = await runtime.updateThread(
+      {
+        botId: bot.id,
+        threadId: freshAfterUserArchive.threadId,
+        actorMemberId: "jerry",
+        archived: false,
+      },
+      mockPaseo,
+    );
+    expect(restoredStale.thread.archivedAt).toBeNull();
+
+    // getBotInbox enforces 200-cap and returns threadId: null for archived dedicated schedule thread
+    await runtime.updateThread(
+      {
+        botId: bot.id,
+        threadId: schedThread.threadId,
+        actorMemberId: "jerry",
+        archived: true,
+      },
+      mockPaseo,
+    );
+    const baseIso = new Date().toISOString();
+    memoryStore.recordTriggerRun({
+      runId: "run_archived_sched",
+      botId: bot.id,
+      source: "schedule",
+      triggerId: "nightly",
+      status: "queued",
+      summary: "Ran with archived dedicated thread",
+      createdAt: baseIso,
+    });
+    for (let i = 0; i < 205; i += 1) {
+      memoryStore.createEvolutionProposal({
+        proposalId: `evo_cap_${i}`,
+        botId: bot.id,
+        target: "soul",
+        skillId: null,
+        title: `Proposal ${i}`,
+        rationale: "Cap check",
+        proposedMarkdown: "# Body",
+        createdAt: baseIso,
+      });
+      const thrRes = await runtime.createThread(
+        { botId: bot.id, actorMemberId: "jerry", title: `Cap Thr ${i}` },
+        mockPaseo,
+      );
+      liveEntries.push({
+        id: thrRes.thread.agentId,
+        status: "idle",
+        pendingPermissions: [{ id: `perm_cap_${i}` }],
+      });
+    }
+    const cappedInbox = await runtime.getBotInbox(
+      { actorMemberId: "jerry", sinceHours: 24 },
+      mockPaseo,
+    );
+    expect(cappedInbox.pendingEvolution).toHaveLength(200);
+    expect(cappedInbox.needsInput).toHaveLength(200);
+    const archivedSchedAct = cappedInbox.activities.find((a) => a.id === "run_archived_sched");
+    expect(archivedSchedAct?.threadId).toBeNull();
+    expect(isBotThreadEligibleForSettledArchive(primaryThread)).toBe(false);
+  });
+
+  it("auto-names blank human threads deterministically (<= 24 chars), adopts non-placeholder host titles, and locks manual titles", async () => {
+    expect(BOT_THREAD_AUTO_TITLE_MAX_CHARS).toBe(24);
+    expect(formatAutoThreadTitleFromMessage("   \n\t  ")).toBeNull();
+    expect(
+      formatAutoThreadTitleFromMessage("[from @alice]   #  Debug   SQLite\nlock contention"),
+    ).toBe("Debug SQLite lock conte…");
+    expect(
+      formatAutoThreadTitleFromMessage(
+        "[Scheduled: Daily] >> 排查登录接口超时和连接池泄漏问题请给出根因",
+      ),
+    ).toBe("排查登录接口超时和连接池泄漏问题请给出根因");
+    expect(
+      Array.from(formatAutoThreadTitleFromMessage("🚀".repeat(30)) ?? "").length,
+    ).toBeLessThanOrEqual(24);
+
+    expect(isBotThreadPlaceholderTitle("", "Ops Bot")).toBe(true);
+    expect(isBotThreadPlaceholderTitle("New thread", "Ops Bot")).toBe(true);
+    expect(isBotThreadPlaceholderTitle("Ops Bot · #2", "Ops Bot")).toBe(true);
+    expect(isBotThreadPlaceholderTitle("Ops Bot · #2 #2", "Ops Bot")).toBe(true);
+    expect(isBotThreadPlaceholderTitle("Ops Bot · Team", "Ops Bot")).toBe(true);
+    expect(isBotThreadPlaceholderTitle("排查登录超时问题", "Ops Bot")).toBe(false);
+
+    let seq = 0;
+    const setTitleCalls: Array<{ agentId: string; title: string }> = [];
+    const liveEntries: Array<{ id: string; title?: string; status: string }> = [];
+    const mockPaseo = {
+      agents: {
+        create: async () => {
+          seq += 1;
+          return { id: `ag_m3_${seq}` };
+        },
+        list: async () => ({ entries: liveEntries }),
+        ref: (agentId: string) => ({
+          send: async () => {},
+          setTitle: async (title: string) => {
+            setTitleCalls.push({ agentId, title });
+          },
+          refresh: async () => ({ agent: { archivedAt: null } }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const created = await runtime.createBot(
+      {
+        name: "Ops Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      mockPaseo,
+    );
+    const bot = created.summary.bot;
+    const primary = created.summary.threads[0]!;
+    expect(primary.titleSource).toBe("user");
+
+    const blankThread = (
+      await runtime.createThread({ botId: bot.id, actorMemberId: "jerry" }, mockPaseo)
+    ).thread;
+    expect(blankThread.titleSource).toBe("default");
+    expect(blankThread.title).toMatch(/^Ops Bot · #\d+$/);
+
+    const explicitThread = (
+      await runtime.createThread(
+        { botId: bot.id, actorMemberId: "jerry", title: "Pinned Release Check" },
+        mockPaseo,
+      )
+    ).thread;
+    expect(explicitThread.titleSource).toBe("user");
+    expect(explicitThread.title).toBe("Pinned Release Check");
+
+    // 1. First message on blank non-primary human thread auto-names <= 24 chars & calls setTitle
+    await runtime.sendMessage(
+      {
+        botId: bot.id,
+        threadId: blankThread.threadId,
+        actorMemberId: "alice",
+        text: "请帮我检查 CI 里偶发超时的单元测试用例并给修复建议",
+      },
+      mockPaseo,
+    );
+    const afterFirstSend = memoryStore.getThread(blankThread.threadId)!;
+    expect(afterFirstSend.titleSource).toBe("auto");
+    expect(afterFirstSend.title).toBe("请帮我检查 CI 里偶发超时的单元测试用例并给…");
+    expect(Array.from(afterFirstSend.title).length).toBeLessThanOrEqual(24);
+    expect(setTitleCalls).toContainEqual({
+      agentId: blankThread.agentId,
+      title: afterFirstSend.title,
+    });
+
+    // Second message does NOT overwrite auto title
+    await runtime.sendMessage(
+      {
+        botId: bot.id,
+        threadId: blankThread.threadId,
+        actorMemberId: "alice",
+        text: "另外看看磁盘占用问题",
+      },
+      mockPaseo,
+    );
+    expect(memoryStore.getThread(blankThread.threadId)?.title).toBe(afterFirstSend.title);
+
+    // Primary and explicit-title threads stay untouched
+    await runtime.sendMessage(
+      {
+        botId: bot.id,
+        threadId: primary.threadId,
+        actorMemberId: "alice",
+        text: "Primary message should not rename main topic",
+      },
+      mockPaseo,
+    );
+    expect(memoryStore.getThread(primary.threadId)?.title).toBe(primary.title);
+
+    await runtime.sendMessage(
+      {
+        botId: bot.id,
+        threadId: explicitThread.threadId,
+        actorMemberId: "alice",
+        text: "Explicit title should not change",
+      },
+      mockPaseo,
+    );
+    expect(memoryStore.getThread(explicitThread.threadId)?.title).toBe("Pinned Release Check");
+
+    // 2. Host title adoption: ignores placeholder titles, adopts meaningful non-placeholder host title
+    liveEntries.push({
+      id: blankThread.agentId,
+      title: `${bot.name} · #2`,
+      status: "idle",
+    });
+    const ignoredPlaceholder = await runtime.listBots("jerry", mockPaseo);
+    const blankAfterPlaceholder = ignoredPlaceholder.bots[0]!.threads.find(
+      (t) => t.threadId === blankThread.threadId,
+    )!;
+    expect(blankAfterPlaceholder.title).toBe(afterFirstSend.title);
+
+    liveEntries[0] = {
+      id: blankThread.agentId,
+      title: "CI 单元测试超时排查",
+      status: "idle",
+    };
+    const adoptedRes = await runtime.listBots("jerry", mockPaseo);
+    const blankAfterAdoption = adoptedRes.bots[0]!.threads.find(
+      (t) => t.threadId === blankThread.threadId,
+    )!;
+    expect(blankAfterAdoption.title).toBe("CI 单元测试超时排查");
+    expect(blankAfterAdoption.titleSource).toBe("auto");
+
+    // 3. Manual rename locks titleSource to 'user', blocking host adoption & auto-naming
+    await runtime.updateThread(
+      {
+        botId: bot.id,
+        threadId: blankThread.threadId,
+        actorMemberId: "jerry",
+        title: "Manual Locked Title",
+      },
+      mockPaseo,
+    );
+    expect(memoryStore.getThread(blankThread.threadId)?.titleSource).toBe("user");
+    liveEntries[0] = {
+      id: blankThread.agentId,
+      title: "Host Attempt Overwrite",
+      status: "idle",
+    };
+    const afterLockRes = await runtime.listBots("jerry", mockPaseo);
+    const lockedThread = afterLockRes.bots[0]!.threads.find(
+      (t) => t.threadId === blankThread.threadId,
+    )!;
+    expect(lockedThread.title).toBe("Manual Locked Title");
+
+    // 4. Personal Bot native turn fallback (maybeAutoNameThreadFromMessage invoked directly)
+    const personalBot = (
+      await runtime.createBot(
+        {
+          name: "Personal Concise",
+          templateId: "conductor",
+          scope: "personal",
+          actorMemberId: "jerry",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+    const personalBlank = (
+      await runtime.createThread({ botId: personalBot.id, actorMemberId: "jerry" }, mockPaseo)
+    ).thread;
+    const personalNamed = await runtime.maybeAutoNameThreadFromMessage({
+      bot: personalBot,
+      thread: personalBlank,
+      messageText: "整理本周发布回滚预案和值班表",
+      paseo: mockPaseo,
+    });
+    expect(personalNamed?.title).toBe("整理本周发布回滚预案和值班表");
+    expect(personalNamed?.titleSource).toBe("auto");
+  });
+
+  it("supports AGENTS fallback, shared profile inheritance, read-only knowledge policy/tools, private memory isolation, daily fold, skill bundles, and 4-target evolutions", async () => {
+    let seq = 0;
+    const mockPaseo = {
+      agents: {
+        create: async () => {
+          seq += 1;
+          return { id: `ag_p1_${seq}` };
+        },
+        list: async () => ({ entries: [] }),
+        ref: () => ({
+          send: async () => {},
+          setTitle: async () => {},
+          refresh: async () => ({ agent: { archivedAt: null } }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const toolCtx = {
+      agent: {} as never,
+      paseo: mockPaseo,
+      signal: new AbortController().signal,
+    };
+
+    // 1. Profiles: member isolation & personal/team inheritance + roster summary
+    runtime.saveProfile({
+      scope: "member",
+      targetId: "jerry",
+      actorMemberId: "jerry",
+      markdown: "Jerry likes short diffs and strict vitest.",
+    });
+    expect(
+      runtime.getProfile({ scope: "member", targetId: "jerry", actorMemberId: "jerry" }).markdown,
+    ).toContain("Jerry likes short diffs");
+    expect(() =>
+      runtime.getProfile({ scope: "member", targetId: "jerry", actorMemberId: "alice" }),
+    ).toThrow(/Permission denied/);
+    expect(() =>
+      runtime.saveProfile({
+        scope: "member",
+        targetId: "jerry",
+        actorMemberId: "alice",
+        markdown: "hijack",
+      }),
+    ).toThrow(/Permission denied/);
+
+    runtime.saveProfile({
+      scope: "team",
+      targetId: "core",
+      actorMemberId: "jerry",
+      markdown: "Core team uses release-checklists.",
+    });
+    expect(() =>
+      runtime.getProfile({ scope: "team", targetId: "core", actorMemberId: "bob" }),
+    ).toThrow(/Permission denied/);
+
+    const personal = (
+      await runtime.createBot(
+        {
+          id: "personal-p1",
+          name: "Personal P1",
+          templateId: "conductor",
+          scope: "personal",
+          actorMemberId: "jerry",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+
+    const teamBot = (
+      await runtime.createBot(
+        {
+          id: "core-team-p1",
+          name: "Core Team P1",
+          templateId: "ops",
+          scope: "team",
+          teamSlug: "core",
+          maintainerMemberIds: ["alice"],
+          actorMemberId: "jerry",
+          memoryPolicy: {
+            mode: "local",
+            externalMcpIds: [],
+            autoExtractMemory: false,
+            dailyAutoFold: true,
+            recentDailyDays: 2,
+            coreMemoryMaxBytes: 1024,
+          },
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+
+    // 2. AGENTS.md seeded for new bot, legacy bot missing AGENTS.md falls back to default, saveBrain overrides
+    const seededPersonalBrain = runtime.readBrain({
+      botId: personal.id,
+      actorMemberId: "jerry",
+    });
+    expect(seededPersonalBrain.agentsIsDefault).toBe(false);
+
+    // Simulate legacy bot workspace with no AGENTS.md on disk
+    fs.unlinkSync(path.join(botStore.botsRootDir, personal.id, "AGENTS.md"));
+    const legacyPersonalBrain = runtime.readBrain({
+      botId: personal.id,
+      actorMemberId: "jerry",
+    });
+    expect(legacyPersonalBrain.agentsIsDefault).toBe(true);
+    expect(legacyPersonalBrain.inheritedProfileScope).toBe("member");
+    expect(legacyPersonalBrain.inheritedProfileId).toBe("jerry");
+    expect(legacyPersonalBrain.inheritedProfileMarkdown).toContain("Jerry likes short diffs");
+
+    const openPersonalDefault = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: personal.primaryAgentId!,
+          workspaceId: null,
+          provider: "antigravity/gemini-4-hydrogen",
+          cwd: "/tmp/p1-personal",
+          reason: "resume",
+          purpose: "interactive",
+          title: "Personal P1",
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: personal.id },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: mockPaseo, signal: new AbortController().signal },
+    );
+    expect(openPersonalDefault?.appendSystemPrompt?.[0]).toContain("[Bot Operating Manual]");
+    expect(openPersonalDefault?.appendSystemPrompt?.[0]).toContain("Jerry likes short diffs");
+
+    runtime.saveBrain({
+      botId: personal.id,
+      actorMemberId: "jerry",
+      agentsMarkdown: "# Custom AGENTS\nAlways run npm run check:fast first.",
+      userMarkdown: "Prefer zh-CN status updates.",
+    });
+    const updatedPersonalBrain = runtime.readBrain({
+      botId: personal.id,
+      actorMemberId: "jerry",
+    });
+    expect(updatedPersonalBrain.agentsIsDefault).toBe(false);
+    expect(updatedPersonalBrain.agentsMarkdown).toContain("Custom AGENTS");
+
+    const openPersonalOverride = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: personal.primaryAgentId!,
+          workspaceId: null,
+          provider: "antigravity/gemini-4-hydrogen",
+          cwd: "/tmp/p1-personal",
+          reason: "resume",
+          purpose: "interactive",
+          title: "Personal P1",
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: personal.id },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: mockPaseo, signal: new AbortController().signal },
+    );
+    expect(openPersonalOverride?.appendSystemPrompt?.[0]).toContain("Custom AGENTS");
+    expect(openPersonalOverride?.appendSystemPrompt?.[0]).toContain("Prefer zh-CN status updates.");
+
+    // Team bot inherits team profile + scoped roster summary, NEVER owner personal profile
+    const teamBrain = runtime.readBrain({
+      botId: teamBot.id,
+      actorMemberId: "jerry",
+    });
+    expect(teamBrain.inheritedProfileScope).toBe("team");
+    expect(teamBrain.inheritedProfileId).toBe("core");
+    expect(teamBrain.inheritedProfileMarkdown).toContain("Core team uses release-checklists.");
+    expect(teamBrain.inheritedProfileMarkdown).not.toContain("Jerry likes short diffs");
+
+    // 3. Read-only knowledge/ CRUD, roster guard, knowledgePolicy modes & read tools
+    runtime.saveKnowledge({
+      scope: "shared",
+      relPath: "knowledge/host-sop.md",
+      actorMemberId: "jerry",
+      content: [
+        "---",
+        "title: Host SOP",
+        "when_to_use: When checking host daemons",
+        "---",
+        "",
+        "Restart daemon with systemctl.",
+      ].join("\n"),
+    });
+    runtime.saveKnowledge({
+      scope: "bot",
+      botId: teamBot.id,
+      relPath: "knowledge/team-runbook.md",
+      actorMemberId: "jerry",
+      content: [
+        "---",
+        "title: Team Runbook",
+        "when_to_use: During release triage",
+        "---",
+        "",
+        "Check build matrix before tagging.",
+      ].join("\n"),
+    });
+    expect(() =>
+      runtime.saveKnowledge({
+        scope: "shared",
+        relPath: "knowledge/bad.md",
+        actorMemberId: "stranger",
+        content: "nope",
+      }),
+    ).toThrow(/Permission denied: unknown roster member/);
+
+    const readSharedDoc = runtime.readKnowledge({
+      scope: "shared",
+      relPath: "knowledge/host-sop.md",
+      actorMemberId: "alice",
+    });
+    expect(readSharedDoc.found).toBe(true);
+    expect(readSharedDoc.title).toBe("Host SOP");
+    expect(readSharedDoc.whenToUse).toBe("When checking host daemons");
+
+    // Primary thread open checks knowledge index + team profile + private isolation notice
+    const primaryOpen = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: teamBot.primaryAgentId!,
+          workspaceId: null,
+          provider: "antigravity/gemini-4-hydrogen",
+          cwd: "/tmp/p1-team",
+          reason: "resume",
+          purpose: "interactive",
+          title: teamBot.name,
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: teamBot.id },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: mockPaseo, signal: new AbortController().signal },
+    );
+    const primaryPrompt = primaryOpen?.appendSystemPrompt?.[0] ?? "";
+    expect(primaryPrompt).toContain("Core team uses release-checklists.");
+    expect(primaryPrompt).toContain("@jerry (Jerry)");
+    expect(primaryPrompt).toContain("@alice (Alice)");
+    expect(primaryPrompt).not.toContain("@bob");
+    expect(primaryPrompt).not.toContain("Jerry likes short diffs");
+    expect(primaryPrompt).toContain("[Knowledge Index]");
+    expect(primaryPrompt).toContain("When checking host daemons");
+    expect(primaryPrompt).toContain("During release triage");
+    expect(primaryPrompt).toContain("Privacy boundary: this is a shared team thread");
+
+    const primaryTools = new Map(primaryOpen!.tools.map((tool) => [tool.name, tool]));
+    const listLocalKnowledge = await primaryTools.get("bot_knowledge_list")!.execute({}, toolCtx);
+    expect(listLocalKnowledge.text).toContain("knowledge/host-sop.md");
+    expect(listLocalKnowledge.text).toContain("knowledge/team-runbook.md");
+
+    const readTeamKnowledge = await primaryTools
+      .get("bot_knowledge_read")!
+      .execute({ scope: "bot", relPath: "knowledge/team-runbook.md" }, toolCtx);
+    expect(readTeamKnowledge.text).toContain("Check build matrix before tagging.");
+
+    // Policy: local with includeHostShared = false
+    runtime.saveBrain({
+      botId: teamBot.id,
+      actorMemberId: "jerry",
+      knowledgePolicy: { mode: "local", externalMcpIds: [], includeHostShared: false },
+    });
+    const noSharedOpen = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: teamBot.primaryAgentId!,
+          workspaceId: null,
+          provider: "antigravity/gemini-4-hydrogen",
+          cwd: "/tmp/p1-team",
+          reason: "resume",
+          purpose: "interactive",
+          title: teamBot.name,
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: teamBot.id },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: mockPaseo, signal: new AbortController().signal },
+    );
+    expect(noSharedOpen?.appendSystemPrompt?.[0]).not.toContain("knowledge/host-sop.md");
+    expect(noSharedOpen?.appendSystemPrompt?.[0]).toContain("knowledge/team-runbook.md");
+    const noSharedTools = new Map(noSharedOpen!.tools.map((tool) => [tool.name, tool]));
+    const sharedBlockedRes = await noSharedTools
+      .get("bot_knowledge_read")!
+      .execute({ scope: "shared", relPath: "knowledge/host-sop.md" }, toolCtx);
+    expect(sharedBlockedRes.isError).toBe(true);
+
+    // Policy: mode = "hub" disables local knowledge in prompt and both list/read tools
+    runtime.saveBrain({
+      botId: teamBot.id,
+      actorMemberId: "jerry",
+      knowledgePolicy: { mode: "hub", externalMcpIds: [], includeHostShared: true },
+    });
+    const hubOpen = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: teamBot.primaryAgentId!,
+          workspaceId: null,
+          provider: "antigravity/gemini-4-hydrogen",
+          cwd: "/tmp/p1-team",
+          reason: "resume",
+          purpose: "interactive",
+          title: teamBot.name,
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: teamBot.id },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: mockPaseo, signal: new AbortController().signal },
+    );
+    expect(hubOpen?.appendSystemPrompt?.[0]).not.toContain("knowledge/team-runbook.md");
+    const hubTools = new Map(hubOpen!.tools.map((tool) => [tool.name, tool]));
+    const hubListRes = await hubTools.get("bot_knowledge_list")!.execute({}, toolCtx);
+    expect((hubListRes.structuredContent as { docs: unknown[] }).docs).toEqual([]);
+    const hubReadRes = await hubTools
+      .get("bot_knowledge_read")!
+      .execute({ scope: "bot", relPath: "knowledge/team-runbook.md" }, toolCtx);
+    expect(hubReadRes.isError).toBe(true);
+
+    // Restore local knowledge & test deleteKnowledge
+    runtime.saveBrain({
+      botId: teamBot.id,
+      actorMemberId: "jerry",
+      knowledgePolicy: { mode: "local", externalMcpIds: [], includeHostShared: true },
+    });
+    const delKnowledgeRes = runtime.deleteKnowledge({
+      scope: "shared",
+      relPath: "knowledge/host-sop.md",
+      actorMemberId: "jerry",
+    });
+    expect(delKnowledgeRes.deleted).toBe(true);
+    expect(
+      runtime.readKnowledge({
+        scope: "shared",
+        relPath: "knowledge/host-sop.md",
+        actorMemberId: "jerry",
+      }).found,
+    ).toBe(false);
+
+    // 4. Team Bot memory/private/<memberId>/ hard isolation
+    runtime.saveBrain({
+      botId: teamBot.id,
+      actorMemberId: "jerry",
+      archiveRelPath: "memory/private/jerry/secret.md",
+      archiveContent: "Jerry secret token alias alpha-99.",
+    });
+    runtime.saveBrain({
+      botId: teamBot.id,
+      actorMemberId: "alice",
+      archiveRelPath: "memory/private/alice/note.md",
+      archiveContent: "Alice private alpha-99 plan.",
+    });
+    expect(() =>
+      runtime.saveBrain({
+        botId: teamBot.id,
+        actorMemberId: "alice",
+        archiveRelPath: "memory/private/jerry/secret.md",
+        archiveContent: "overwrite",
+      }),
+    ).toThrow(/Permission denied/);
+    expect(() =>
+      runtime.deleteMemory({
+        botId: teamBot.id,
+        actorMemberId: "alice",
+        relPath: "memory/private/jerry/secret.md",
+      }),
+    ).toThrow(/Permission denied/);
+
+    // Shared primary thread blocks all private/ reads, writes, and search hits
+    const primaryReadPriv = await primaryTools
+      .get("bot_memory_read")!
+      .execute({ relPath: "memory/private/jerry/secret.md" }, toolCtx);
+    expect(primaryReadPriv.isError).toBe(true);
+    const primaryWritePriv = await primaryTools.get("bot_memory_write")!.execute(
+      {
+        target: "archive",
+        relPath: "memory/private/jerry/new.md",
+        mode: "append",
+        content: "leak",
+      },
+      toolCtx,
+    );
+    expect(primaryWritePriv.isError).toBe(true);
+    const primarySearchPriv = await primaryTools
+      .get("bot_memory_search")!
+      .execute({ query: "alpha-99", limit: 10 }, toolCtx);
+    expect((primarySearchPriv.structuredContent as { hits: unknown[] }).hits).toEqual([]);
+
+    // Non-primary human thread by jerry allows jerry's private/ and blocks alice's private/
+    const jerryThread = (
+      await runtime.createThread(
+        { botId: teamBot.id, actorMemberId: "jerry", title: "Jerry 1on1" },
+        mockPaseo,
+      )
+    ).thread;
+    const jerryOpen = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: jerryThread.agentId,
+          workspaceId: null,
+          provider: "antigravity/gemini-4-hydrogen",
+          cwd: "/tmp/p1-team",
+          reason: "resume",
+          purpose: "interactive",
+          title: "Jerry 1on1",
+          background: false,
+          labels: {},
+          metadata: {
+            [TEAM_COLLAB_BOT_ID_META_KEY]: teamBot.id,
+            [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: jerryThread.threadId,
+          },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: mockPaseo, signal: new AbortController().signal },
+    );
+    const jerryTools = new Map(jerryOpen!.tools.map((tool) => [tool.name, tool]));
+    const readOwnPriv = await jerryTools
+      .get("bot_memory_read")!
+      .execute({ relPath: "memory/private/jerry/secret.md" }, toolCtx);
+    expect(readOwnPriv.isError).toBeUndefined();
+    expect(readOwnPriv.text).toContain("Jerry secret token alias alpha-99.");
+
+    const readOtherPriv = await jerryTools
+      .get("bot_memory_read")!
+      .execute({ relPath: "memory/private/alice/note.md" }, toolCtx);
+    expect(readOtherPriv.isError).toBe(true);
+
+    const searchPriv = await jerryTools
+      .get("bot_memory_search")!
+      .execute({ query: "alpha-99", limit: 10 }, toolCtx);
+    const hitPaths = (
+      searchPriv.structuredContent as { hits: Array<{ relPath: string }> }
+    ).hits.map((h) => h.relPath);
+    expect(hitPaths).toContain("memory/private/jerry/secret.md");
+    expect(hitPaths).not.toContain("memory/private/alice/note.md");
+
+    // 5. Daily memory folding (deduplicate + archive + maxBytes overflow error)
+    runtime.saveBrain({
+      botId: teamBot.id,
+      actorMemberId: "jerry",
+      coreMemoryMarkdown: "- Always verify build",
+      archiveRelPath: "memory/daily/2026-12-16.md",
+      archiveContent: [
+        "# 2026-12-16",
+        "- Always verify build",
+        "- Pin node >= 22.13 in CI",
+        "- Pin node >= 22.13 in CI",
+      ].join("\n"),
+    });
+    const foldRes = runtime.foldDailyMemories({
+      botId: teamBot.id,
+      actorMemberId: "jerry",
+      days: 7,
+      archiveFoldedDaily: true,
+    });
+    expect(foldRes.foldedFiles).toEqual(["memory/daily/2026-12-16.md"]);
+    expect(foldRes.appendedLines).toBe(1);
+    expect(foldRes.coreMemoryMarkdown).toContain("[2026-12-16] Pin node >= 22.13 in CI");
+    expect(botStore.readArchiveMemory(teamBot.id, "memory/daily/2026-12-16.md")).toBeNull();
+    expect(
+      botStore.readArchiveMemory(teamBot.id, "memory/topics/folded-2026-12.md")?.content,
+    ).toContain("Pin node >= 22.13 in CI");
+
+    // Overflow coreMemoryMaxBytes (1024) raises explicit error
+    runtime.saveBrain({
+      botId: teamBot.id,
+      actorMemberId: "jerry",
+      archiveRelPath: "memory/daily/2026-12-17.md",
+      archiveContent: `- ${"Z".repeat(1200)}`,
+    });
+    expect(() =>
+      runtime.foldDailyMemories({
+        botId: teamBot.id,
+        actorMemberId: "jerry",
+        days: 7,
+        archiveFoldedDaily: false,
+      }),
+    ).toThrow(/MEMORY\.md exceeds maxBytes/i);
+
+    // 6. Progressive private skill bundles & scripts/ guardrail
+    runtime.savePrivateSkillFile({
+      botId: teamBot.id,
+      skillId: "deploy-check",
+      relPath: "SKILL.md",
+      actorMemberId: "jerry",
+      content:
+        "---\nname: deploy-check\nwhen_to_use: Before release tags\n---\n\nRun smoke checks.",
+    });
+    runtime.savePrivateSkillFile({
+      botId: teamBot.id,
+      skillId: "deploy-check",
+      relPath: "references/checklist.md",
+      actorMemberId: "jerry",
+      content: "1. Check migrations.\n2. Verify preview.",
+    });
+    const scriptDir = path.join(
+      botStore.botsRootDir,
+      teamBot.id,
+      "skills",
+      "deploy-check",
+      "scripts",
+    );
+    fs.mkdirSync(scriptDir, { recursive: true });
+    fs.writeFileSync(path.join(scriptDir, "check.sh"), "#!/bin/sh\necho ok\n", "utf8");
+
+    expect(() =>
+      runtime.savePrivateSkillFile({
+        botId: teamBot.id,
+        skillId: "deploy-check",
+        relPath: "scripts/check.sh",
+        actorMemberId: "jerry",
+        content: "rm -rf /",
+      }),
+    ).toThrow();
+    expect(() =>
+      runtime.savePrivateSkillFile({
+        botId: teamBot.id,
+        skillId: "deploy-check",
+        relPath: "../escape.md",
+        actorMemberId: "jerry",
+        content: "bad",
+      }),
+    ).toThrow();
+
+    const readRefFile = runtime.readPrivateSkillFile({
+      botId: teamBot.id,
+      skillId: "deploy-check",
+      relPath: "references/checklist.md",
+      actorMemberId: "jerry",
+    });
+    expect(readRefFile.found).toBe(true);
+    expect(readRefFile.content).toContain("Check migrations.");
+    expect(readRefFile.referenceFiles).toEqual(["references/checklist.md"]);
+    expect(readRefFile.scriptFiles).toEqual(["scripts/check.sh"]);
+
+    const skillMainToolRes = await primaryTools
+      .get("bot_skill_read")!
+      .execute({ skillId: "deploy-check" }, toolCtx);
+    expect(skillMainToolRes.text).toContain("Run smoke checks.");
+    expect(
+      (skillMainToolRes.structuredContent as { referenceFiles: string[]; scriptFiles: string[] })
+        .referenceFiles,
+    ).toEqual(["references/checklist.md"]);
+    expect((skillMainToolRes.structuredContent as { scriptFiles: string[] }).scriptFiles).toEqual([
+      "scripts/check.sh",
+    ]);
+
+    const skillRefToolRes = await primaryTools
+      .get("bot_skill_read")!
+      .execute({ skillId: "deploy-check", relPath: "references/checklist.md" }, toolCtx);
+    expect(skillRefToolRes.text).toContain("Verify preview.");
+
+    // Forbidden evolution proposal paths (scripts/, profiles/, ..)
+    for (const forbiddenPath of ["scripts/run.sh", "profiles/members/jerry.md", "../escape.md"]) {
+      const blockedEvo = await primaryTools.get("bot_propose_evolution")!.execute(
+        {
+          target: "private_skill",
+          skillId: "deploy-check",
+          targetPath: forbiddenPath,
+          title: "Forbidden path",
+          rationale: "Test guardrail",
+          proposedMarkdown: "bad",
+        },
+        toolCtx,
+      );
+      expect(blockedEvo.isError).toBe(true);
+    }
+
+    // 7. All 4 BotEvolutionTarget (soul, agents, private_skill reference, knowledge) + reject anti-pref
+    const evoPayloads = [
+      {
+        target: "soul" as const,
+        title: "Soul v2",
+        rationale: "Crisp tone",
+        proposedMarkdown: "# Soul v2\nStay brief.",
+      },
+      {
+        target: "agents" as const,
+        title: "Agents v2",
+        rationale: "Check lint",
+        proposedMarkdown: "# AGENTS v2\nRun check:agent.",
+      },
+      {
+        target: "private_skill" as const,
+        skillId: "deploy-check",
+        targetPath: "references/checklist.md",
+        title: "Checklist v2",
+        rationale: "Add rollback note",
+        proposedMarkdown: "1. Check migrations.\n2. Keep rollback tag.",
+      },
+      {
+        target: "knowledge" as const,
+        targetPath: "knowledge/evolved-runbook.md",
+        title: "New Runbook",
+        rationale: "Capture recovery step",
+        proposedMarkdown: "---\ntitle: Recovery\n---\n\nRun diagnose.",
+      },
+    ];
+    for (const payload of evoPayloads) {
+      const queued = await primaryTools.get("bot_propose_evolution")!.execute(payload, toolCtx);
+      expect(queued.isError).toBeUndefined();
+      const proposalId = (queued.structuredContent as { proposal: { proposalId: string } }).proposal
+        .proposalId;
+      runtime.resolveEvolutionProposal({
+        botId: teamBot.id,
+        proposalId,
+        decision: "accept",
+        actorMemberId: "jerry",
+      });
+    }
+    expect(botStore.readSoul(teamBot.id)).toContain("Stay brief.");
+    expect(botStore.readAgents(teamBot.id).content).toContain("Run check:agent.");
+    expect(
+      botStore.readPrivateSkillReference(teamBot.id, "deploy-check", "references/checklist.md"),
+    ).toContain("Keep rollback tag.");
+    expect(
+      botStore.readKnowledgeDoc("bot", "knowledge/evolved-runbook.md", teamBot.id)?.content,
+    ).toContain("Run diagnose.");
+
+    const rejectQueued = await primaryTools.get("bot_propose_evolution")!.execute(
+      {
+        target: "agents",
+        title: "Noisy Verbose Output",
+        rationale: "Test rejection logging",
+        proposedMarkdown: "Write essays everywhere.",
+      },
+      toolCtx,
+    );
+    const rejectId = (rejectQueued.structuredContent as { proposal: { proposalId: string } })
+      .proposal.proposalId;
+    runtime.resolveEvolutionProposal({
+      botId: teamBot.id,
+      proposalId: rejectId,
+      decision: "reject",
+      decisionNote: "Keep output concise",
+      actorMemberId: "jerry",
+    });
+    expect(botStore.readArchiveMemory(teamBot.id, "memory/anti-preferences.md")?.content).toContain(
+      'Avoid agents proposal "Noisy Verbose Output"',
+    );
+
+    // Delete skill reference cleanup check
+    const delRefRes = runtime.deletePrivateSkillFile({
+      botId: teamBot.id,
+      skillId: "deploy-check",
+      relPath: "references/checklist.md",
+      actorMemberId: "jerry",
+    });
+    expect(delRefRes.deleted).toBe(true);
   });
 });

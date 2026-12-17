@@ -38,9 +38,11 @@ function assertSubpathInside(rootDir: string, candidatePath: string): string | n
 export function parseSkillFrontmatter(
   markdown: string,
   fallbackId: string,
-): { name: string; description: string } {
+): { name: string; description: string; whenToUse?: string; alwaysLoad?: boolean } {
   let name = fallbackId;
   let description = "";
+  let whenToUse = "";
+  let alwaysLoad = false;
 
   const normalized = markdown.replace(/\r\n/g, "\n");
   const fmMatch = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(normalized);
@@ -61,6 +63,10 @@ export function parseSkillFrontmatter(
         name = val.slice(0, 120);
       } else if (key === "description" && val) {
         description = val.slice(0, 400);
+      } else if ((key === "when_to_use" || key === "whentouse") && val) {
+        whenToUse = val.slice(0, 400);
+      } else if ((key === "always_load" || key === "alwaysload") && val.toLowerCase() === "true") {
+        alwaysLoad = true;
       }
     }
   }
@@ -79,7 +85,12 @@ export function parseSkillFrontmatter(
     }
   }
 
-  return { name, description };
+  return {
+    name,
+    description,
+    ...(whenToUse ? { whenToUse } : {}),
+    ...(alwaysLoad ? { alwaysLoad: true } : {}),
+  };
 }
 
 export function discoverHostSkills(
@@ -179,24 +190,49 @@ export function resolveBotSkills(
     }
   }
 
-  const privateBlocks: string[] = [];
+  const privateIndexLines: string[] = [];
+  const alwaysLoadBlocks: string[] = [];
   for (const priv of privateSkills) {
     const parsed = parseSkillFrontmatter(priv.markdown, priv.id);
+    const bundle = botStore.listPrivateSkillBundleFiles(bot.id, priv.id);
     summaries.push({
       id: priv.id,
       name: parsed.name,
       description: parsed.description,
+      ...(parsed.whenToUse ? { whenToUse: parsed.whenToUse } : {}),
+      ...(parsed.alwaysLoad ? { alwaysLoad: true } : {}),
       source: "private",
       filePath: priv.filePath,
       enabled: true,
+      ...(bundle.referenceFiles.length > 0 ? { referenceFiles: bundle.referenceFiles } : {}),
+      ...(bundle.scriptFiles.length > 0 ? { scriptFiles: bundle.scriptFiles } : {}),
     });
-    const body = stripFrontmatter(priv.markdown);
-    if (body) {
-      privateBlocks.push(`### Private Skill: ${parsed.name} (${priv.id})\n${body}`);
+
+    let descPart = "";
+    if (parsed.whenToUse) {
+      descPart = ` — when: ${parsed.whenToUse}`;
+    } else if (parsed.description) {
+      descPart = ` — ${parsed.description}`;
+    }
+    const metaBadges: string[] = [];
+    if (bundle.referenceFiles.length > 0) {
+      metaBadges.push(`refs: ${bundle.referenceFiles.length}`);
+    }
+    if (bundle.scriptFiles.length > 0) {
+      metaBadges.push(`scripts: ${bundle.scriptFiles.length}`);
+    }
+    const badgeText = metaBadges.length > 0 ? ` (${metaBadges.join(", ")})` : "";
+    privateIndexLines.push(`- ${parsed.name} (${priv.id})${descPart}${badgeText}`);
+
+    if (parsed.alwaysLoad) {
+      const body = stripFrontmatter(priv.markdown);
+      if (body) {
+        alwaysLoadBlocks.push(`### Always-Loaded Skill: ${parsed.name} (${priv.id})\n${body}`);
+      }
     }
   }
 
-  if (enabledHostEntries.length === 0 && privateBlocks.length === 0) {
+  if (enabledHostEntries.length === 0 && privateIndexLines.length === 0) {
     return { summaries, promptBlock: null };
   }
 
@@ -211,9 +247,19 @@ export function resolveBotSkills(
     }
   }
 
-  if (privateBlocks.length > 0) {
+  if (privateIndexLines.length > 0) {
+    if (enabledHostEntries.length > 0) {
+      lines.push("");
+    }
+    lines.push(
+      "Private skill packages (call bot_skill_read(skillId, relPath?) to load SKILL.md or references/*.md on demand):",
+    );
+    lines.push(...privateIndexLines);
+  }
+
+  if (alwaysLoadBlocks.length > 0) {
     lines.push("");
-    lines.push(...privateBlocks);
+    lines.push(...alwaysLoadBlocks);
   }
 
   let promptText = lines.join("\n");

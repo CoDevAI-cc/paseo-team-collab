@@ -3,23 +3,30 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import type {
-  BotDefinition,
-  BotDelegationIntent,
-  BotDelegationMode,
-  BotDelegationRecord,
-  BotDelegationStatus,
-  BotEvolutionProposal,
-  BotEvolutionStatus,
-  BotEvolutionTarget,
-  BotMcpRole,
-  BotMcpTransport,
-  BotMemoryPolicy,
-  BotReviewVerdict,
-  BotThreadSummary,
-  BotTriggerRunRecord,
-  BotTriggerRunStatus,
-  BotTriggerSource,
+import {
+  classifyMemoryRelPath,
+  resolveBotThreadKind,
+  type BotDefinition,
+  type BotDelegationIntent,
+  type BotDelegationMode,
+  type BotDelegationRecord,
+  type BotDelegationStatus,
+  type BotEvolutionProposal,
+  type BotEvolutionStatus,
+  type BotEvolutionTarget,
+  type BotKnowledgeDocSummary,
+  type BotMcpRole,
+  type BotMcpTransport,
+  type BotMemoryPolicy,
+  type BotMemoryScope,
+  type BotReviewVerdict,
+  type BotThreadArchivedReason,
+  type BotThreadKind,
+  type BotThreadSummary,
+  type BotThreadTitleSource,
+  type BotTriggerRunRecord,
+  type BotTriggerRunStatus,
+  type BotTriggerSource,
 } from "../shared/contracts.js";
 
 type BotDelegationRow = {
@@ -82,6 +89,24 @@ export interface BotMemorySearchHit {
   snippet: string;
   updatedAt: string;
   bytes: number;
+  scope?: BotMemoryScope;
+  ownerMemberId?: string | null;
+}
+
+export interface BotMemoryAccessContext {
+  allowPrivate: boolean;
+  memberId?: string | null;
+}
+
+function normalizeMemoryAccess(access?: BotMemoryAccessContext): {
+  allowPrivate: boolean;
+  memberId: string | null;
+} {
+  const memberId = typeof access?.memberId === "string" ? access.memberId.trim().toLowerCase() : "";
+  return {
+    allowPrivate: Boolean(access?.allowPrivate && memberId),
+    memberId: memberId || null,
+  };
 }
 
 function buildSafeFtsMatchQuery(rawQuery: string): string | null {
@@ -130,13 +155,24 @@ interface BotThreadRow {
   last_turn_stop_kind: string | null;
   last_turn_completed_at: string | null;
   last_turn_asks_user: number | null;
+  kind: string | null;
+  source_agent_ref: string | null;
+  pinned_at: string | null;
+  title_source: string | null;
+  delegation_settled_at: string | null;
 }
+
+const THREAD_SELECT_COLS = `thread_id, bot_id, agent_id, title, is_primary, created_by_member_id,
+                created_at, last_activity_at, archived_at, archived_reason,
+                last_turn_stop_kind, last_turn_completed_at, last_turn_asks_user,
+                kind, source_agent_ref, pinned_at, title_source, delegation_settled_at`;
 
 interface BotEvolutionRow {
   proposal_id: string;
   bot_id: string;
   target: string;
   skill_id: string | null;
+  target_path: string | null;
   title: string;
   rationale: string;
   proposed_markdown: string;
@@ -147,10 +183,33 @@ interface BotEvolutionRow {
   decided_at: string | null;
 }
 
+function parseEvolutionTarget(raw: string): BotEvolutionTarget {
+  if (raw === "agents" || raw === "private_skill" || raw === "knowledge") {
+    return raw;
+  }
+  return "soul";
+}
+
 function mapBotThreadRow(row: BotThreadRow): BotThreadSummary {
-  let archivedReason: "user" | "paseo_archived" | null = null;
-  if (row.archived_reason === "user" || row.archived_reason === "paseo_archived") {
+  let archivedReason: BotThreadArchivedReason | null = null;
+  if (
+    row.archived_reason === "user" ||
+    row.archived_reason === "paseo_archived" ||
+    row.archived_reason === "auto_stale"
+  ) {
     archivedReason = row.archived_reason;
+  }
+  const kind: BotThreadKind = resolveBotThreadKind({
+    kind:
+      row.kind === "human" || row.kind === "delegation" || row.kind === "schedule"
+        ? row.kind
+        : undefined,
+    threadId: row.thread_id,
+    title: row.title,
+  });
+  let titleSource: BotThreadTitleSource = "user";
+  if (row.title_source === "auto" || row.title_source === "default") {
+    titleSource = row.title_source;
   }
   return {
     threadId: row.thread_id,
@@ -163,6 +222,11 @@ function mapBotThreadRow(row: BotThreadRow): BotThreadSummary {
     lastActivityAt: row.last_activity_at,
     archivedAt: row.archived_at ?? null,
     archivedReason,
+    kind,
+    sourceAgentRef: row.source_agent_ref ?? null,
+    pinnedAt: row.pinned_at ?? null,
+    titleSource,
+    delegationSettledAt: row.delegation_settled_at ?? null,
     lastTurnStopKind: row.last_turn_stop_kind ?? null,
     lastTurnCompletedAt: row.last_turn_completed_at ?? null,
     lastTurnAsksUser: row.last_turn_asks_user === 1,
@@ -170,7 +234,7 @@ function mapBotThreadRow(row: BotThreadRow): BotThreadSummary {
 }
 
 function mapEvolutionRow(row: BotEvolutionRow): BotEvolutionProposal {
-  const target: BotEvolutionTarget = row.target === "private_skill" ? "private_skill" : "soul";
+  const target = parseEvolutionTarget(row.target);
   let status: BotEvolutionStatus = "pending";
   if (row.status === "accepted" || row.status === "rejected") {
     status = row.status;
@@ -180,6 +244,7 @@ function mapEvolutionRow(row: BotEvolutionRow): BotEvolutionProposal {
     botId: row.bot_id,
     target,
     skillId: row.skill_id,
+    targetPath: row.target_path ?? null,
     title: row.title,
     rationale: row.rationale,
     proposedMarkdown: row.proposed_markdown,
@@ -190,6 +255,8 @@ function mapEvolutionRow(row: BotEvolutionRow): BotEvolutionProposal {
     decidedAt: row.decided_at,
   };
 }
+
+const BOT_MEMORY_SCHEMA_VERSION = 3;
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -226,7 +293,12 @@ export class BotMemoryStore {
         archived_reason TEXT,
         last_turn_stop_kind TEXT,
         last_turn_completed_at TEXT,
-        last_turn_asks_user INTEGER NOT NULL DEFAULT 0
+        last_turn_asks_user INTEGER NOT NULL DEFAULT 0,
+        kind TEXT NOT NULL DEFAULT 'human',
+        source_agent_ref TEXT,
+        pinned_at TEXT,
+        title_source TEXT NOT NULL DEFAULT 'user',
+        delegation_settled_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_bot_threads_bot_id
         ON bot_threads(bot_id, is_primary DESC, last_activity_at DESC);
@@ -245,6 +317,7 @@ export class BotMemoryStore {
         bot_id TEXT NOT NULL,
         target TEXT NOT NULL,
         skill_id TEXT,
+        target_path TEXT,
         title TEXT NOT NULL,
         rationale TEXT NOT NULL,
         proposed_markdown TEXT NOT NULL,
@@ -263,6 +336,8 @@ export class BotMemoryStore {
         content TEXT NOT NULL,
         bytes INTEGER NOT NULL,
         updated_at TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'shared',
+        owner_member_id TEXT,
         PRIMARY KEY (bot_id, rel_path)
       );
 
@@ -359,10 +434,133 @@ export class BotMemoryStore {
         `ALTER TABLE bot_threads ADD COLUMN last_turn_asks_user INTEGER NOT NULL DEFAULT 0`,
       );
     }
+    let addedKindCol = false;
+    if (!existingCols.has("kind")) {
+      this.db.exec(`ALTER TABLE bot_threads ADD COLUMN kind TEXT NOT NULL DEFAULT 'human'`);
+      addedKindCol = true;
+    }
+    if (!existingCols.has("source_agent_ref")) {
+      this.db.exec(`ALTER TABLE bot_threads ADD COLUMN source_agent_ref TEXT`);
+    }
+    if (!existingCols.has("pinned_at")) {
+      this.db.exec(`ALTER TABLE bot_threads ADD COLUMN pinned_at TEXT`);
+    }
+    if (!existingCols.has("title_source")) {
+      this.db.exec(`ALTER TABLE bot_threads ADD COLUMN title_source TEXT NOT NULL DEFAULT 'user'`);
+    }
+    if (!existingCols.has("delegation_settled_at")) {
+      this.db.exec(`ALTER TABLE bot_threads ADD COLUMN delegation_settled_at TEXT`);
+    }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_bot_threads_active
         ON bot_threads(bot_id, archived_at, is_primary DESC, last_activity_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_bot_threads_kind
+        ON bot_threads(bot_id, kind, archived_at, last_activity_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_bot_threads_sweep
+        ON bot_threads(archived_at, kind, delegation_settled_at);
     `);
+
+    const existingEvoCols = new Set(
+      (
+        this.db.prepare(`PRAGMA table_info(bot_evolution_proposals)`).all() as Array<{
+          name: string;
+        }>
+      ).map((c) => c.name),
+    );
+    if (!existingEvoCols.has("target_path")) {
+      this.db.exec(`ALTER TABLE bot_evolution_proposals ADD COLUMN target_path TEXT`);
+    }
+
+    const existingMemDocCols = new Set(
+      (this.db.prepare(`PRAGMA table_info(bot_memory_docs)`).all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    let addedMemDocScope = false;
+    if (!existingMemDocCols.has("scope")) {
+      this.db.exec(`ALTER TABLE bot_memory_docs ADD COLUMN scope TEXT NOT NULL DEFAULT 'shared'`);
+      addedMemDocScope = true;
+    }
+    if (!existingMemDocCols.has("owner_member_id")) {
+      this.db.exec(`ALTER TABLE bot_memory_docs ADD COLUMN owner_member_id TEXT`);
+      addedMemDocScope = true;
+    }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_bot_memory_docs_scope
+        ON bot_memory_docs(bot_id, scope, owner_member_id, updated_at DESC);
+    `);
+
+    const userVersionRow = this.db.prepare(`PRAGMA user_version`).get() as
+      | { user_version?: number }
+      | undefined;
+    const currentUserVersion = Number(userVersionRow?.user_version ?? 0);
+
+    if (addedKindCol || addedMemDocScope || currentUserVersion < BOT_MEMORY_SCHEMA_VERSION) {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        this.db.exec(`
+          UPDATE bot_threads
+          SET kind = 'delegation'
+          WHERE kind = 'human'
+            AND (
+              thread_id LIKE 'thr_del_%'
+              OR title LIKE 'Delegate · %'
+              OR thread_id IN (SELECT bot_thread_id FROM bot_delegations)
+            );
+
+          UPDATE bot_threads
+          SET kind = 'schedule'
+          WHERE kind = 'human'
+            AND (thread_id LIKE 'thr_sched_%' OR title LIKE 'Auto · %');
+
+          UPDATE bot_threads
+          SET delegation_settled_at = (
+            SELECT MAX(COALESCE(d.completed_at, d.updated_at))
+            FROM bot_delegations d
+            WHERE d.bot_thread_id = bot_threads.thread_id
+              AND d.status IN ('completed', 'failed', 'canceled')
+          )
+          WHERE kind = 'delegation'
+            AND delegation_settled_at IS NULL
+            AND EXISTS (
+              SELECT 1 FROM bot_delegations d
+              WHERE d.bot_thread_id = bot_threads.thread_id
+                AND d.status IN ('completed', 'failed', 'canceled')
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM bot_delegations d
+              WHERE d.bot_thread_id = bot_threads.thread_id
+                AND d.status IN ('running', 'waiting_permission', 'needs_input')
+            );
+        `);
+
+        const memRows = this.db
+          .prepare(`SELECT bot_id, rel_path FROM bot_memory_docs`)
+          .all() as Array<{ bot_id: string; rel_path: string }>;
+        const updateDocScopeStmt = this.db.prepare(
+          `UPDATE bot_memory_docs SET scope = ?, owner_member_id = ? WHERE bot_id = ? AND rel_path = ?`,
+        );
+        for (const memRow of memRows) {
+          const classified = classifyMemoryRelPath(memRow.rel_path);
+          updateDocScopeStmt.run(
+            classified.scope,
+            classified.ownerMemberId,
+            memRow.bot_id,
+            memRow.rel_path,
+          );
+        }
+
+        this.db.exec(`PRAGMA user_version = ${BOT_MEMORY_SCHEMA_VERSION};`);
+        this.db.exec("COMMIT");
+      } catch (error) {
+        try {
+          this.db.exec("ROLLBACK");
+        } catch {
+          // Ignore rollback error
+        }
+        throw error;
+      }
+    }
 
     try {
       this.db.exec(`
@@ -381,20 +579,28 @@ export class BotMemoryStore {
 
   upsertThread(thread: BotThreadSummary): void {
     if (this.closed) return;
+    const resolvedKind = resolveBotThreadKind(thread);
+    const resolvedTitleSource: BotThreadTitleSource = thread.titleSource ?? "user";
     this.db
       .prepare(
         `INSERT INTO bot_threads (
            thread_id, bot_id, agent_id, title, is_primary, created_by_member_id,
            created_at, last_activity_at, archived_at, archived_reason,
-           last_turn_stop_kind, last_turn_completed_at, last_turn_asks_user
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           last_turn_stop_kind, last_turn_completed_at, last_turn_asks_user,
+           kind, source_agent_ref, pinned_at, title_source, delegation_settled_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(thread_id) DO UPDATE SET
            agent_id = excluded.agent_id,
            title = excluded.title,
            is_primary = excluded.is_primary,
            last_activity_at = excluded.last_activity_at,
            archived_at = COALESCE(excluded.archived_at, bot_threads.archived_at),
-           archived_reason = COALESCE(excluded.archived_reason, bot_threads.archived_reason)`,
+           archived_reason = COALESCE(excluded.archived_reason, bot_threads.archived_reason),
+           kind = excluded.kind,
+           source_agent_ref = COALESCE(excluded.source_agent_ref, bot_threads.source_agent_ref),
+           pinned_at = COALESCE(excluded.pinned_at, bot_threads.pinned_at),
+           title_source = excluded.title_source,
+           delegation_settled_at = COALESCE(excluded.delegation_settled_at, bot_threads.delegation_settled_at)`,
       )
       .run(
         thread.threadId,
@@ -410,6 +616,11 @@ export class BotMemoryStore {
         thread.lastTurnStopKind ?? null,
         thread.lastTurnCompletedAt ?? null,
         thread.lastTurnAsksUser ? 1 : 0,
+        resolvedKind,
+        thread.sourceAgentRef ?? null,
+        thread.pinnedAt ?? null,
+        resolvedTitleSource,
+        thread.delegationSettledAt ?? null,
       );
   }
 
@@ -529,9 +740,7 @@ export class BotMemoryStore {
     if (this.closed) return null;
     const row = this.db
       .prepare(
-        `SELECT thread_id, bot_id, agent_id, title, is_primary, created_by_member_id,
-                created_at, last_activity_at, archived_at, archived_reason,
-                last_turn_stop_kind, last_turn_completed_at, last_turn_asks_user
+        `SELECT ${THREAD_SELECT_COLS}
          FROM bot_threads
          WHERE thread_id = ?`,
       )
@@ -543,9 +752,7 @@ export class BotMemoryStore {
     if (this.closed) return null;
     const row = this.db
       .prepare(
-        `SELECT thread_id, bot_id, agent_id, title, is_primary, created_by_member_id,
-                created_at, last_activity_at, archived_at, archived_reason,
-                last_turn_stop_kind, last_turn_completed_at, last_turn_asks_user
+        `SELECT ${THREAD_SELECT_COLS}
          FROM bot_threads
          WHERE agent_id = ?`,
       )
@@ -553,20 +760,43 @@ export class BotMemoryStore {
     return row ? mapBotThreadRow(row) : null;
   }
 
-  renameThread(threadId: string, title: string): BotThreadSummary | null {
+  renameThread(
+    threadId: string,
+    title: string,
+    titleSource: BotThreadTitleSource = "user",
+  ): BotThreadSummary | null {
     if (this.closed) return null;
     const trimmed = title.trim();
     if (!trimmed) return null;
     this.db
-      .prepare(`UPDATE bot_threads SET title = ? WHERE thread_id = ?`)
-      .run(trimmed.slice(0, 120), threadId);
+      .prepare(`UPDATE bot_threads SET title = ?, title_source = ? WHERE thread_id = ?`)
+      .run(trimmed.slice(0, 120), titleSource, threadId);
     return this.getThread(threadId);
+  }
+
+  setThreadPinned(
+    threadId: string,
+    pinned: boolean,
+    timestamp: string = new Date().toISOString(),
+  ): BotThreadSummary | null {
+    if (this.closed) return null;
+    this.db
+      .prepare(`UPDATE bot_threads SET pinned_at = ? WHERE thread_id = ?`)
+      .run(pinned ? timestamp : null, threadId);
+    return this.getThread(threadId);
+  }
+
+  setThreadDelegationSettled(threadId: string, settledAt: string | null): void {
+    if (this.closed) return;
+    this.db
+      .prepare(`UPDATE bot_threads SET delegation_settled_at = ? WHERE thread_id = ?`)
+      .run(settledAt, threadId);
   }
 
   setThreadArchived(
     threadId: string,
     archived: boolean,
-    reason: "user" | "paseo_archived" = "user",
+    reason: BotThreadArchivedReason = "user",
     timestamp: string = new Date().toISOString(),
   ): BotThreadSummary | null {
     if (this.closed) return null;
@@ -582,10 +812,43 @@ export class BotMemoryStore {
       this.db
         .prepare(
           `UPDATE bot_threads
-           SET archived_at = NULL, archived_reason = NULL, last_activity_at = ?
+           SET archived_at = NULL, archived_reason = NULL, delegation_settled_at = NULL, last_activity_at = ?
            WHERE thread_id = ?`,
         )
         .run(timestamp, threadId);
+    }
+    return this.getThread(threadId);
+  }
+
+  reviveAutoStaleThread(
+    threadId: string,
+    params?: {
+      title?: string;
+      sourceAgentRef?: string | null;
+      timestamp?: string;
+    },
+  ): BotThreadSummary | null {
+    if (this.closed) return null;
+    const timestamp = params?.timestamp ?? new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE bot_threads
+         SET archived_at = NULL,
+             archived_reason = NULL,
+             delegation_settled_at = NULL,
+             last_activity_at = ?,
+             title = COALESCE(?, title),
+             source_agent_ref = COALESCE(?, source_agent_ref)
+         WHERE thread_id = ? AND archived_at IS NOT NULL AND archived_reason = 'auto_stale'`,
+      )
+      .run(
+        timestamp,
+        params?.title ? params.title.trim().slice(0, 120) : null,
+        params?.sourceAgentRef ?? null,
+        threadId,
+      );
+    if (Number(res.changes ?? 0) === 0) {
+      return null;
     }
     return this.getThread(threadId);
   }
@@ -619,41 +882,159 @@ export class BotMemoryStore {
       .run(threadId, botId);
   }
 
-  listThreads(botId: string, options?: { includeArchived?: boolean }): BotThreadSummary[] {
+  listThreads(
+    botId: string,
+    options?: { includeArchived?: boolean; kind?: BotThreadKind },
+  ): BotThreadSummary[] {
     if (this.closed) return [];
     const includeArchived = options?.includeArchived === true;
-    const rows = includeArchived
-      ? (this.db
-          .prepare(
-            `SELECT thread_id, bot_id, agent_id, title, is_primary, created_by_member_id,
-                    created_at, last_activity_at, archived_at, archived_reason,
-                    last_turn_stop_kind, last_turn_completed_at, last_turn_asks_user
-             FROM bot_threads
-             WHERE bot_id = ?
-             ORDER BY (archived_at IS NOT NULL) ASC, is_primary DESC, COALESCE(archived_at, last_activity_at) DESC`,
-          )
-          .all(botId) as unknown as BotThreadRow[])
-      : (this.db
-          .prepare(
-            `SELECT thread_id, bot_id, agent_id, title, is_primary, created_by_member_id,
-                    created_at, last_activity_at, archived_at, archived_reason,
-                    last_turn_stop_kind, last_turn_completed_at, last_turn_asks_user
-             FROM bot_threads
-             WHERE bot_id = ? AND archived_at IS NULL
-             ORDER BY is_primary DESC, last_activity_at DESC`,
-          )
-          .all(botId) as unknown as BotThreadRow[]);
+    const clauses: string[] = ["bot_id = ?"];
+    const args: Array<string> = [botId];
+    if (!includeArchived) {
+      clauses.push("archived_at IS NULL");
+    }
+    if (options?.kind) {
+      clauses.push("kind = ?");
+      args.push(options.kind);
+    }
+    const orderBy = includeArchived
+      ? `(archived_at IS NOT NULL) ASC, is_primary DESC, (pinned_at IS NOT NULL) DESC, pinned_at DESC, COALESCE(archived_at, last_activity_at) DESC`
+      : `is_primary DESC, (pinned_at IS NOT NULL) DESC, pinned_at DESC, last_activity_at DESC`;
+    const rows = this.db
+      .prepare(
+        `SELECT ${THREAD_SELECT_COLS}
+         FROM bot_threads
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY ${orderBy}`,
+      )
+      .all(...args) as unknown as BotThreadRow[];
 
     return rows.map(mapBotThreadRow);
+  }
+
+  listSettledDelegationThreadsForBot(botId: string): BotThreadSummary[] {
+    if (this.closed) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT ${THREAD_SELECT_COLS}
+         FROM bot_threads
+         WHERE bot_id = ?
+           AND archived_at IS NULL
+           AND is_primary = 0
+           AND kind = 'delegation'
+           AND delegation_settled_at IS NOT NULL
+         ORDER BY delegation_settled_at ASC`,
+      )
+      .all(botId) as unknown as BotThreadRow[];
+    return rows.map(mapBotThreadRow);
+  }
+
+  findStaleSettledDelegationThreads(cutoffIso: string, limit = 200): BotThreadSummary[] {
+    if (this.closed) return [];
+    const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT ${THREAD_SELECT_COLS}
+         FROM bot_threads
+         WHERE archived_at IS NULL
+           AND is_primary = 0
+           AND kind = 'delegation'
+           AND delegation_settled_at IS NOT NULL
+           AND delegation_settled_at <= ?
+           AND last_activity_at <= ?
+         ORDER BY delegation_settled_at ASC
+         LIMIT ?`,
+      )
+      .all(cutoffIso, cutoffIso, bounded) as unknown as BotThreadRow[];
+    return rows.map(mapBotThreadRow);
+  }
+
+  archiveThreadsBatch(params: {
+    botId: string;
+    threadIds: readonly string[];
+    reason: "user" | "auto_stale";
+    timestamp?: string;
+  }): { archivedThreadIds: string[]; failed: Array<{ threadId: string; error: string }> } {
+    if (this.closed) {
+      return {
+        archivedThreadIds: [],
+        failed: params.threadIds.map((threadId) => ({ threadId, error: "Store is closed" })),
+      };
+    }
+    const timestamp = params.timestamp ?? new Date().toISOString();
+    const seen = new Set<string>();
+    const uniqueIds: string[] = [];
+    for (const rawId of params.threadIds) {
+      const id = rawId.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      uniqueIds.push(id);
+    }
+
+    const archivedThreadIds: string[] = [];
+    const failed: Array<{ threadId: string; error: string }> = [];
+    if (uniqueIds.length === 0) {
+      return { archivedThreadIds, failed };
+    }
+
+    const lookupStmt = this.db.prepare(
+      `SELECT thread_id, bot_id, is_primary, archived_at
+       FROM bot_threads
+       WHERE thread_id = ?`,
+    );
+    const updateStmt = this.db.prepare(
+      `UPDATE bot_threads
+       SET archived_at = ?, archived_reason = ?, is_primary = 0
+       WHERE thread_id = ? AND bot_id = ? AND is_primary = 0 AND archived_at IS NULL`,
+    );
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const threadId of uniqueIds) {
+        const row = lookupStmt.get(threadId) as
+          | { thread_id: string; bot_id: string; is_primary: number; archived_at: string | null }
+          | undefined;
+        if (!row) {
+          failed.push({ threadId, error: "Thread not found" });
+          continue;
+        }
+        if (row.bot_id !== params.botId) {
+          failed.push({ threadId, error: "Thread belongs to another bot" });
+          continue;
+        }
+        if (row.is_primary === 1) {
+          failed.push({ threadId, error: "Cannot batch-archive the primary thread" });
+          continue;
+        }
+        if (row.archived_at) {
+          failed.push({ threadId, error: "Thread is already archived" });
+          continue;
+        }
+        const res = updateStmt.run(timestamp, params.reason, threadId, params.botId);
+        if (Number(res.changes ?? 0) > 0) {
+          archivedThreadIds.push(threadId);
+        } else {
+          failed.push({ threadId, error: "Thread state changed concurrently" });
+        }
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback error
+      }
+      throw error;
+    }
+
+    return { archivedThreadIds, failed };
   }
 
   listArchivedThreads(botId: string): BotThreadSummary[] {
     if (this.closed) return [];
     const rows = this.db
       .prepare(
-        `SELECT thread_id, bot_id, agent_id, title, is_primary, created_by_member_id,
-                created_at, last_activity_at, archived_at, archived_reason,
-                last_turn_stop_kind, last_turn_completed_at, last_turn_asks_user
+        `SELECT ${THREAD_SELECT_COLS}
          FROM bot_threads
          WHERE bot_id = ? AND archived_at IS NOT NULL
          ORDER BY archived_at DESC, last_activity_at DESC`,
@@ -846,15 +1227,16 @@ export class BotMemoryStore {
     this.db
       .prepare(
         `INSERT INTO bot_evolution_proposals (
-           proposal_id, bot_id, target, skill_id, title, rationale, proposed_markdown,
+           proposal_id, bot_id, target, skill_id, target_path, title, rationale, proposed_markdown,
            status, decision_note, decided_by_member_id, created_at, decided_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, NULL)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, NULL)`,
       )
       .run(
         proposal.proposalId,
         proposal.botId,
         proposal.target,
         proposal.skillId ?? null,
+        proposal.targetPath ?? null,
         proposal.title.slice(0, 120),
         proposal.rationale.slice(0, 2000),
         proposal.proposedMarkdown.slice(0, 65536),
@@ -867,7 +1249,7 @@ export class BotMemoryStore {
     if (this.closed) return null;
     const row = this.db
       .prepare(
-        `SELECT proposal_id, bot_id, target, skill_id, title, rationale, proposed_markdown,
+        `SELECT proposal_id, bot_id, target, skill_id, target_path, title, rationale, proposed_markdown,
                 status, decision_note, decided_by_member_id, created_at, decided_at
          FROM bot_evolution_proposals
          WHERE proposal_id = ?`,
@@ -895,7 +1277,7 @@ export class BotMemoryStore {
     const rows = options?.status
       ? (this.db
           .prepare(
-            `SELECT proposal_id, bot_id, target, skill_id, title, rationale, proposed_markdown,
+            `SELECT proposal_id, bot_id, target, skill_id, target_path, title, rationale, proposed_markdown,
                     status, decision_note, decided_by_member_id, created_at, decided_at
              FROM bot_evolution_proposals
              WHERE bot_id = ? AND status = ?
@@ -905,7 +1287,7 @@ export class BotMemoryStore {
           .all(botId, options.status, bounded) as unknown as BotEvolutionRow[])
       : (this.db
           .prepare(
-            `SELECT proposal_id, bot_id, target, skill_id, title, rationale, proposed_markdown,
+            `SELECT proposal_id, bot_id, target, skill_id, target_path, title, rationale, proposed_markdown,
                     status, decision_note, decided_by_member_id, created_at, decided_at
              FROM bot_evolution_proposals
              WHERE bot_id = ?
@@ -1266,19 +1648,126 @@ export class BotMemoryStore {
     return typeof row?.created_at === "string" ? row.created_at : null;
   }
 
+  listPendingEvolutionSummariesForBots(
+    botIds: readonly string[],
+    limit = 200,
+  ): Array<{
+    proposalId: string;
+    botId: string;
+    target: BotEvolutionTarget;
+    skillId: string | null;
+    targetPath?: string | null;
+    title: string;
+    createdAt: string;
+  }> {
+    if (this.closed || botIds.length === 0) return [];
+    const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
+    const placeholders = botIds.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT proposal_id, bot_id, target, skill_id, target_path, title, created_at
+         FROM bot_evolution_proposals
+         WHERE status = 'pending' AND bot_id IN (${placeholders})
+         ORDER BY created_at DESC
+         LIMIT ?`,
+      )
+      .all(...botIds, bounded) as Array<{
+      proposal_id: string;
+      bot_id: string;
+      target: string;
+      skill_id: string | null;
+      target_path: string | null;
+      title: string;
+      created_at: string;
+    }>;
+
+    return rows.map((row) => ({
+      proposalId: row.proposal_id,
+      botId: row.bot_id,
+      target: parseEvolutionTarget(row.target),
+      skillId: row.skill_id,
+      ...(row.target_path ? { targetPath: row.target_path } : {}),
+      title: row.title,
+      createdAt: row.created_at,
+    }));
+  }
+
+  listRecentDelegationsForBots(
+    botIds: readonly string[],
+    sinceIso: string,
+    limit = 100,
+  ): BotDelegationRecord[] {
+    if (this.closed || botIds.length === 0) return [];
+    const bounded = Math.max(1, Math.min(100, Math.floor(limit)));
+    const placeholders = botIds.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT ${DELEGATION_SELECT_COLS}
+         FROM bot_delegations
+         WHERE bot_id IN (${placeholders})
+           AND COALESCE(completed_at, updated_at, created_at) >= ?
+         ORDER BY COALESCE(completed_at, updated_at, created_at) DESC
+         LIMIT ?`,
+      )
+      .all(...botIds, sinceIso, bounded) as BotDelegationRow[];
+    return rows.map((row) => this.mapDelegationRow(row));
+  }
+
+  listRecentTriggerRunsForBots(
+    botIds: readonly string[],
+    sinceIso: string,
+    limit = 100,
+  ): BotTriggerRunRecord[] {
+    if (this.closed || botIds.length === 0) return [];
+    const bounded = Math.max(1, Math.min(100, Math.floor(limit)));
+    const placeholders = botIds.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT run_id, bot_id, source, trigger_id, status, summary, created_at
+         FROM bot_trigger_runs
+         WHERE bot_id IN (${placeholders})
+           AND source != 'delegation'
+           AND created_at >= ?
+         ORDER BY created_at DESC
+         LIMIT ?`,
+      )
+      .all(...botIds, sinceIso, bounded) as Array<{
+      run_id: string;
+      bot_id: string;
+      source: string;
+      trigger_id: string | null;
+      status: string;
+      summary: string;
+      created_at: string;
+    }>;
+
+    return rows.map((row) => ({
+      runId: row.run_id,
+      botId: row.bot_id,
+      source: row.source as BotTriggerSource,
+      triggerId: row.trigger_id,
+      status: row.status as BotTriggerRunStatus,
+      summary: row.summary,
+      createdAt: row.created_at,
+    }));
+  }
+
   indexMemoryDoc(botId: string, relPath: string, content: string, updatedAt: string): void {
     if (this.closed) return;
     const bytes = Buffer.byteLength(content, "utf8");
+    const classified = classifyMemoryRelPath(relPath);
     this.db
       .prepare(
-        `INSERT INTO bot_memory_docs (bot_id, rel_path, content, bytes, updated_at)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO bot_memory_docs (bot_id, rel_path, content, bytes, updated_at, scope, owner_member_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(bot_id, rel_path) DO UPDATE SET
            content = excluded.content,
            bytes = excluded.bytes,
-           updated_at = excluded.updated_at`,
+           updated_at = excluded.updated_at,
+           scope = excluded.scope,
+           owner_member_id = excluded.owner_member_id`,
       )
-      .run(botId, relPath, content, bytes, updatedAt);
+      .run(botId, relPath, content, bytes, updatedAt, classified.scope, classified.ownerMemberId);
 
     if (this.ftsEnabled) {
       this.db
@@ -1315,7 +1804,7 @@ export class BotMemoryStore {
       seen.add("MEMORY.md");
     }
 
-    const archives = this.botStore.listArchiveMemories(botId);
+    const archives = this.botStore.listArchiveMemories(botId, { includePrivate: true });
     for (const doc of archives) {
       const loaded = this.botStore.readArchiveMemory(botId, doc.relPath);
       if (loaded) {
@@ -1331,33 +1820,57 @@ export class BotMemoryStore {
     }
   }
 
-  searchMemory(botId: string, query: string, limit = 20): BotMemorySearchHit[] {
+  searchMemory(
+    botId: string,
+    query: string,
+    limit = 20,
+    access?: BotMemoryAccessContext,
+  ): BotMemorySearchHit[] {
     if (this.closed) return [];
     this.syncBotMemoryIndex(botId);
     const trimmedQuery = query.trim();
     const boundedLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+    const normAccess = normalizeMemoryAccess(access);
+    const scopeClause = normAccess.allowPrivate
+      ? `(d.scope != 'private' OR d.owner_member_id = ?)`
+      : `d.scope != 'private'`;
+    const scopeArgs: string[] = normAccess.allowPrivate ? [normAccess.memberId!] : [];
+
+    type SearchRow = {
+      rel_path: string;
+      content: string;
+      bytes: number;
+      updated_at: string;
+      scope: string;
+      owner_member_id: string | null;
+    };
+
+    const mapHit = (row: SearchRow, needle: string): BotMemorySearchHit => ({
+      relPath: row.rel_path,
+      snippet: buildSnippet(row.content, needle),
+      updatedAt: row.updated_at,
+      bytes: row.bytes,
+      scope:
+        row.scope === "core" ||
+        row.scope === "daily" ||
+        row.scope === "topic" ||
+        row.scope === "private"
+          ? row.scope
+          : "shared",
+      ownerMemberId: row.owner_member_id ?? null,
+    });
 
     if (!trimmedQuery) {
       const rows = this.db
         .prepare(
-          `SELECT rel_path, content, bytes, updated_at
-           FROM bot_memory_docs
-           WHERE bot_id = ?
-           ORDER BY updated_at DESC
+          `SELECT d.rel_path, d.content, d.bytes, d.updated_at, d.scope, d.owner_member_id
+           FROM bot_memory_docs d
+           WHERE d.bot_id = ? AND ${scopeClause}
+           ORDER BY d.updated_at DESC
            LIMIT ?`,
         )
-        .all(botId, boundedLimit) as Array<{
-        rel_path: string;
-        content: string;
-        bytes: number;
-        updated_at: string;
-      }>;
-      return rows.map((row) => ({
-        relPath: row.rel_path,
-        snippet: buildSnippet(row.content, ""),
-        updatedAt: row.updated_at,
-        bytes: row.bytes,
-      }));
+        .all(botId, ...scopeArgs, boundedLimit) as SearchRow[];
+      return rows.map((row) => mapHit(row, ""));
     }
 
     if (this.ftsEnabled) {
@@ -1366,26 +1879,16 @@ export class BotMemoryStore {
         try {
           const rows = this.db
             .prepare(
-              `SELECT d.rel_path, d.content, d.bytes, d.updated_at
+              `SELECT d.rel_path, d.content, d.bytes, d.updated_at, d.scope, d.owner_member_id
                FROM bot_memory_fts f
                JOIN bot_memory_docs d
                  ON d.bot_id = f.bot_id AND d.rel_path = f.rel_path
-               WHERE f.bot_id = ? AND bot_memory_fts MATCH ?
+               WHERE f.bot_id = ? AND ${scopeClause} AND bot_memory_fts MATCH ?
                ORDER BY bm25(bot_memory_fts)
                LIMIT ?`,
             )
-            .all(botId, ftsQuery, boundedLimit) as Array<{
-            rel_path: string;
-            content: string;
-            bytes: number;
-            updated_at: string;
-          }>;
-          return rows.map((row) => ({
-            relPath: row.rel_path,
-            snippet: buildSnippet(row.content, trimmedQuery),
-            updatedAt: row.updated_at,
-            bytes: row.bytes,
-          }));
+            .all(botId, ...scopeArgs, ftsQuery, boundedLimit) as SearchRow[];
+          return rows.map((row) => mapHit(row, trimmedQuery));
         } catch {
           // Fall back to LIKE query below if FTS match expression fails
         }
@@ -1395,31 +1898,37 @@ export class BotMemoryStore {
     const pattern = `%${trimmedQuery}%`;
     const rows = this.db
       .prepare(
-        `SELECT rel_path, content, bytes, updated_at
-         FROM bot_memory_docs
-         WHERE bot_id = ? AND (content LIKE ? OR rel_path LIKE ?)
-         ORDER BY updated_at DESC
+        `SELECT d.rel_path, d.content, d.bytes, d.updated_at, d.scope, d.owner_member_id
+         FROM bot_memory_docs d
+         WHERE d.bot_id = ? AND ${scopeClause} AND (d.content LIKE ? OR d.rel_path LIKE ?)
+         ORDER BY d.updated_at DESC
          LIMIT ?`,
       )
-      .all(botId, pattern, pattern, boundedLimit) as Array<{
-      rel_path: string;
-      content: string;
-      bytes: number;
-      updated_at: string;
-    }>;
+      .all(botId, ...scopeArgs, pattern, pattern, boundedLimit) as SearchRow[];
 
-    return rows.map((row) => ({
-      relPath: row.rel_path,
-      snippet: buildSnippet(row.content, trimmedQuery),
-      updatedAt: row.updated_at,
-      bytes: row.bytes,
-    }));
+    return rows.map((row) => mapHit(row, trimmedQuery));
   }
 
-  createBotMemoryTools(botId: string, memoryPolicy: BotMemoryPolicy): AgentToolDefinition[] {
+  createBotMemoryTools(
+    botId: string,
+    memoryPolicy: BotMemoryPolicy,
+    access?: BotMemoryAccessContext,
+  ): AgentToolDefinition[] {
     if (memoryPolicy.mode === "mcp") {
       return [];
     }
+
+    const normAccess = normalizeMemoryAccess(access);
+    const checkPrivateAccess = (relPath: string): string | null => {
+      const classified = classifyMemoryRelPath(relPath);
+      if (classified.scope !== "private") {
+        return null;
+      }
+      if (!normAccess.allowPrivate || classified.ownerMemberId !== normAccess.memberId) {
+        return "Permission denied: private memory under memory/private/<memberId>/ is isolated from shared threads and other members.";
+      }
+      return null;
+    };
 
     const readTool = defineAgentTool({
       name: "bot_memory_read",
@@ -1431,7 +1940,7 @@ export class BotMemoryStore {
           .trim()
           .optional()
           .describe(
-            "Relative path such as 'MEMORY.md' or 'memory/runbook.md'. Defaults to MEMORY.md.",
+            "Relative path such as 'MEMORY.md', 'memory/daily/2026-12-16.md', or 'memory/topics/runbook.md'. Defaults to MEMORY.md.",
           ),
       }),
       execute: ({ relPath }) => {
@@ -1448,11 +1957,16 @@ export class BotMemoryStore {
             },
           };
         }
-        const doc = this.botStore.readArchiveMemory(botId, target);
+        const normalizedTarget = normalizeArchiveMemoryRelPath(target);
+        const deniedMsg = checkPrivateAccess(normalizedTarget);
+        if (deniedMsg) {
+          return { isError: true, text: deniedMsg };
+        }
+        const doc = this.botStore.readArchiveMemory(botId, normalizedTarget);
         if (!doc) {
           return {
             isError: true,
-            text: `Memory file not found: ${target}`,
+            text: `Memory file not found: ${normalizedTarget}`,
           };
         }
         return {
@@ -1466,14 +1980,16 @@ export class BotMemoryStore {
       name: "bot_memory_write",
       title: "Write Bot Memory",
       description:
-        "Persist durable facts to MEMORY.md (core memory) or detailed notes under memory/<topic>.md.",
+        "Persist durable facts to MEMORY.md (core memory), daily logs under memory/daily/YYYY-MM-DD.md, or notes under memory/topics/<topic>.md.",
       input: z.object({
         target: z.enum(["core", "archive"]).default("archive"),
         relPath: z
           .string()
           .trim()
           .optional()
-          .describe("Required when target is 'archive', e.g. 'memory/2026-12-15.md'."),
+          .describe(
+            "Relative path when target is 'archive', e.g. 'memory/daily/2026-12-16.md' or 'memory/topics/deploy.md'.",
+          ),
         mode: z.enum(["append", "replace"]).default("append"),
         content: z.string().min(1).max(65536),
       }),
@@ -1496,9 +2012,12 @@ export class BotMemoryStore {
           };
         }
 
-        const targetPath = normalizeArchiveMemoryRelPath(
-          relPath?.trim() || `memory/${new Date().toISOString().slice(0, 10)}.md`,
-        );
+        const defaultDailyRel = `memory/daily/${new Date().toISOString().slice(0, 10)}.md`;
+        const targetPath = normalizeArchiveMemoryRelPath(relPath?.trim() || defaultDailyRel);
+        const deniedMsg = checkPrivateAccess(targetPath);
+        if (deniedMsg) {
+          return { isError: true, text: deniedMsg };
+        }
         const existing =
           mode === "append"
             ? (this.botStore.readArchiveMemory(botId, targetPath)?.content ?? "")
@@ -1520,13 +2039,13 @@ export class BotMemoryStore {
       name: "bot_memory_search",
       title: "Search Bot Memory",
       description:
-        "Search the bot's local MEMORY.md and archived memory/*.md files using SQLite full-text search.",
+        "Search the bot's local MEMORY.md and accessible memory/*.md files using SQLite full-text search.",
       input: z.object({
         query: z.string().trim().min(1).max(256),
         limit: z.number().int().min(1).max(30).default(10),
       }),
       execute: ({ query, limit }) => {
-        const hits = this.searchMemory(botId, query, limit);
+        const hits = this.searchMemory(botId, query, limit, normAccess);
         if (hits.length === 0) {
           return {
             text: `No local memory hits for "${query}".`,
@@ -1558,23 +2077,44 @@ export class BotMemoryStore {
   }
 }
 
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) {
+    return text;
+  }
+  return `${Buffer.from(text, "utf8").subarray(0, maxBytes).toString("utf8")}\n...(truncated)`;
+}
+
 export function buildBotPromptInstructions(params: {
   bot: BotDefinition;
   soulMarkdown: string;
+  agentsMarkdown?: string;
+  profileMarkdown?: string;
+  userOverrideMarkdown?: string;
   coreMemoryMarkdown: string;
+  recentDailyMemories?: ReadonlyArray<{ date: string; relPath: string; content: string }>;
+  knowledgeDocs?: readonly BotKnowledgeDocSummary[];
+  externalKnowledgeMcpNames?: readonly string[];
   externalMemoryMcpNames: readonly string[];
   attachedMcpServers?: readonly BotAttachedMcpSummary[];
   skillsPromptBlock?: string | null;
   guardrailPromptBlock?: string | null;
+  privateMemoryIsolatedNotice?: boolean;
 }): string {
   const {
     bot,
     soulMarkdown,
+    agentsMarkdown,
+    profileMarkdown,
+    userOverrideMarkdown,
     coreMemoryMarkdown,
+    recentDailyMemories,
+    knowledgeDocs,
+    externalKnowledgeMcpNames,
     externalMemoryMcpNames,
     attachedMcpServers,
     skillsPromptBlock,
     guardrailPromptBlock,
+    privateMemoryIsolatedNotice,
   } = params;
   const sections: string[] = [];
 
@@ -1583,6 +2123,7 @@ export function buildBotPromptInstructions(params: {
     scopeLine = bot.teamSlug ? `Scope: team (${bot.teamSlug})` : "Scope: team (host-wide)";
   }
 
+  // 1. Identity
   sections.push(
     [
       `[Team Collab Bot Identity]`,
@@ -1597,15 +2138,35 @@ export function buildBotPromptInstructions(params: {
     ].join("\n"),
   );
 
+  // 2. Soul (Personality / Values)
   const trimmedSoul = soulMarkdown.trim();
   if (trimmedSoul) {
     sections.push(`[Bot Soul]\n${trimmedSoul}`);
   }
 
-  if (skillsPromptBlock && skillsPromptBlock.trim()) {
-    sections.push(skillsPromptBlock.trim());
+  // 3. Operating Manual (AGENTS.md)
+  const trimmedAgents = agentsMarkdown?.trim() ?? "";
+  if (trimmedAgents) {
+    sections.push(`[Bot Operating Manual]\n${truncateUtf8(trimmedAgents, 8192)}`);
   }
 
+  // 4. User / Team Profile (Shared + Bot local USER.md)
+  const profileParts: string[] = [];
+  if (profileMarkdown && profileMarkdown.trim()) {
+    profileParts.push(
+      bot.scope === "personal"
+        ? `## Owner Profile (@${bot.ownerMemberId})\n${profileMarkdown.trim()}`
+        : `## Team Profile (${bot.teamSlug ?? "default"})\n${profileMarkdown.trim()}`,
+    );
+  }
+  if (userOverrideMarkdown && userOverrideMarkdown.trim()) {
+    profileParts.push(`## Bot Profile Notes (USER.md)\n${userOverrideMarkdown.trim()}`);
+  }
+  if (profileParts.length > 0) {
+    sections.push(`[User / Team Profile]\n${truncateUtf8(profileParts.join("\n\n"), 4096)}`);
+  }
+
+  // 5. Guardrails & Hard Security Floor
   if (guardrailPromptBlock && guardrailPromptBlock.trim()) {
     sections.push(guardrailPromptBlock.trim());
   }
@@ -1617,11 +2178,43 @@ export function buildBotPromptInstructions(params: {
       "- Credentials hygiene: NEVER print plaintext passwords, temporary/initial passwords, API keys, tokens, or SSH private keys in replies or summaries; instruct the user to set/reset credentials out-of-band or via a protected file/admin UI.",
       "- Workspaces & ownership: ALWAYS use bot_create_workspace / bot_assign_workspace / bot_handoff_workspace (when enabled) instead of manually writing team-collab.* metadata.",
       "- Cross-session learning: Use bot_recent_work_digest (when available) to review recent user-agent Q&A, repeated corrections/failures, and permission patterns within your permitted scope.",
-      "- Evolution proposals: NEVER expect direct writes to SOUL.md or private SKILL.md; submit rule/skill improvements via bot_propose_evolution for user approval (MEMORY.md and memory/*.md may be merged/deduplicated via bot_memory_write within coreMemoryMaxBytes).",
-      "- MCP discovery: Check attached MCP server tools and any MCP aliases noted in SOUL.md or MEMORY.md before scanning host config files.",
+      "- Evolution & read-only protection: NEVER directly modify SOUL.md, AGENTS.md, shared profiles, local knowledge/, or skill scripts/; submit improvements for soul, agents, private_skill (SKILL.md or references/*.md), or knowledge via bot_propose_evolution for human approval.",
+      "- MCP discovery: Check attached MCP server tools and any MCP aliases noted in SOUL.md, AGENTS.md, or MEMORY.md before scanning host config files.",
     ].join("\n"),
   );
 
+  // 6. Read-only Knowledge Index
+  const knowledgeMode = bot.knowledgePolicy?.mode ?? "local";
+  const knowledgeLines: string[] = [];
+  if (externalKnowledgeMcpNames && externalKnowledgeMcpNames.length > 0) {
+    knowledgeLines.push(
+      `External Knowledge MCP(s): ${externalKnowledgeMcpNames.join(", ")} (query directly for authoritative repo/wiki context).`,
+    );
+  }
+  if (knowledgeMode !== "hub" && knowledgeDocs && knowledgeDocs.length > 0) {
+    knowledgeLines.push(
+      "Local read-only knowledge docs (call bot_knowledge_read when a doc matches):",
+    );
+    for (const doc of knowledgeDocs) {
+      let hint = "";
+      if (doc.whenToUse) {
+        hint = ` — when: ${doc.whenToUse}`;
+      } else if (doc.title) {
+        hint = ` — ${doc.title}`;
+      }
+      knowledgeLines.push(`- [${doc.scope}] ${doc.relPath}${hint}`);
+    }
+  }
+  if (knowledgeLines.length > 0) {
+    sections.push(`[Knowledge Index]\n${truncateUtf8(knowledgeLines.join("\n"), 4096)}`);
+  }
+
+  // 7. Progressive Skills Index
+  if (skillsPromptBlock && skillsPromptBlock.trim()) {
+    sections.push(skillsPromptBlock.trim());
+  }
+
+  // 8. Attached MCP Servers
   if (attachedMcpServers && attachedMcpServers.length > 0) {
     const cleanOneLine = (val: string) => val.replace(/[\r\n]+/g, " ").trim();
     const serverLines = attachedMcpServers.map((srv) => {
@@ -1638,6 +2231,7 @@ export function buildBotPromptInstructions(params: {
     );
   }
 
+  // 9. Tiered Memory Policy & Core Memory
   const mode = bot.memoryPolicy.mode;
   if (mode === "mcp") {
     const mcpHint =
@@ -1648,27 +2242,38 @@ export function buildBotPromptInstructions(params: {
   } else {
     const trimmedCore = coreMemoryMarkdown.trim();
     const maxBytes = bot.memoryPolicy.coreMemoryMaxBytes;
-    const truncatedCore =
-      Buffer.byteLength(trimmedCore, "utf8") > maxBytes
-        ? `${Buffer.from(trimmedCore, "utf8").subarray(0, maxBytes).toString("utf8")}\n...(truncated)`
-        : trimmedCore;
+    const truncatedCore = truncateUtf8(trimmedCore, maxBytes);
 
     const autoExtractLine = bot.memoryPolicy.autoExtractMemory
-      ? "Auto-extract is enabled: whenever the user states a durable rule, preference, or correction, proactively merge and deduplicate it into MEMORY.md (mode='replace' within byte budget) or memory/learned-YYYY-MM.md."
+      ? "Auto-extract is enabled: whenever the user states a durable rule, preference, or correction, proactively merge and deduplicate it into MEMORY.md (mode='replace' within byte budget) or log under memory/daily/YYYY-MM-DD.md."
       : null;
+
+    const isolationLine =
+      privateMemoryIsolatedNotice && bot.scope === "team"
+        ? "Privacy boundary: this is a shared team thread; member-private notes under memory/private/<memberId>/ are excluded and MUST NOT be surfaced across teammates."
+        : null;
 
     const localNotes = [
       mode === "hybrid"
         ? `[Memory Policy: Hybrid (Local Files + External MCP)]`
         : `[Memory Policy: Local Files + SQLite FTS]`,
       mode === "hybrid" && externalMemoryMcpNames.length > 0
-        ? `Use local tools (bot_memory_read/write/search) for curated core rules (MEMORY.md) and dated/topic notes (memory/*.md), and use external Memory MCP server(s) (${externalMemoryMcpNames.join(", ")}) for cross-session semantic recall without duplicating identical entries.`
-        : "Use bot_memory_read, bot_memory_write, and bot_memory_search to persist durable conventions in MEMORY.md and detailed notes under memory/*.md.",
+        ? `Use local tools (bot_memory_read/write/search) for curated core rules (MEMORY.md), daily logs (memory/daily/YYYY-MM-DD.md), and topic notes (memory/topics/*.md); use external Memory MCP (${externalMemoryMcpNames.join(", ")}) for cross-session recall without duplicating entries.`
+        : "Use bot_memory_read, bot_memory_write, and bot_memory_search to persist durable conventions in MEMORY.md, daily logs under memory/daily/YYYY-MM-DD.md, and topic notes under memory/topics/*.md.",
       ...(autoExtractLine ? [autoExtractLine] : []),
+      ...(isolationLine ? [isolationLine] : []),
       truncatedCore
         ? `## Core Memory (MEMORY.md)\n${truncatedCore}`
         : "## Core Memory (MEMORY.md)\n(empty)",
     ];
+
+    if (recentDailyMemories && recentDailyMemories.length > 0) {
+      const dailyLines = recentDailyMemories.map(
+        (entry) => `### ${entry.date} (${entry.relPath})\n${entry.content.trim()}`,
+      );
+      localNotes.push(`## Recent Daily Logs\n${truncateUtf8(dailyLines.join("\n\n"), 2048)}`);
+    }
+
     sections.push(localNotes.join("\n"));
   }
 

@@ -7,7 +7,7 @@ import type { PluginHookContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotStore, normalizeArchiveMemoryRelPath } from "../server/bot-store.js";
-import { DEFAULT_BOT_MEMORY_POLICY } from "../shared/contracts.js";
+import { BotThreadSummarySchema, DEFAULT_BOT_MEMORY_POLICY } from "../shared/contracts.js";
 
 describe("BotStore and BotMemoryStore", () => {
   let tmpDir: string;
@@ -298,5 +298,244 @@ describe("BotStore and BotMemoryStore", () => {
     memoryStore.deleteBotData("bot-a");
     expect(memoryStore.listThreads("bot-a", { includeArchived: true })).toEqual([]);
     expect(memoryStore.listEvolutionProposals("bot-a")).toEqual([]);
+  });
+
+  it("migrates legacy bot_threads tables, backfills kind/title_source/delegation_settled_at, and handles pin, batch archive, and auto_stale revival", () => {
+    const m2Dir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-bot-m2-legacy-"));
+    try {
+      const m2Store = new BotStore({ dataDir: m2Dir });
+      fs.mkdirSync(m2Store.botsRootDir, { recursive: true });
+      const rawDb = new DatabaseSync(path.join(m2Store.botsRootDir, "bots.sqlite"));
+      rawDb.exec(`
+        CREATE TABLE bot_threads (
+          thread_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          is_primary INTEGER NOT NULL DEFAULT 0,
+          created_by_member_id TEXT,
+          created_at TEXT NOT NULL,
+          last_activity_at TEXT NOT NULL,
+          archived_at TEXT,
+          archived_reason TEXT,
+          last_turn_stop_kind TEXT,
+          last_turn_completed_at TEXT,
+          last_turn_asks_user INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE bot_delegations (
+          delegation_id TEXT PRIMARY KEY,
+          caller_agent_id TEXT NOT NULL,
+          caller_workspace_id TEXT,
+          caller_title TEXT,
+          bot_id TEXT NOT NULL,
+          bot_name TEXT NOT NULL,
+          bot_thread_id TEXT NOT NULL,
+          bot_agent_id TEXT NOT NULL,
+          actor_member_id TEXT,
+          task_summary TEXT NOT NULL,
+          intent TEXT NOT NULL DEFAULT 'task',
+          mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          verdict TEXT,
+          result_summary TEXT,
+          callback_delivered INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        INSERT INTO bot_threads VALUES
+          ('thr_human_old', 'bot-m2', 'ag_h1', 'Main Conversation', 1, 'jerry', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', NULL, NULL, NULL, NULL, 0),
+          ('thr_del_settled', 'bot-m2', 'ag_d1', 'Legacy Worker', 0, 'jerry', '2026-12-01T01:00:00.000Z', '2026-12-01T01:05:00.000Z', NULL, NULL, NULL, NULL, 0),
+          ('thr_del_running', 'bot-m2', 'ag_d2', 'Delegate · Live Task', 0, 'jerry', '2026-12-01T02:00:00.000Z', '2026-12-01T02:05:00.000Z', NULL, NULL, NULL, NULL, 0),
+          ('thr_title_del', 'bot-m2', 'ag_d3', 'Delegate · Prefix Only', 0, 'jerry', '2026-12-01T03:00:00.000Z', '2026-12-01T03:05:00.000Z', NULL, NULL, NULL, NULL, 0),
+          ('thr_linked_del', 'bot-m2', 'ag_d4', 'Custom Linked Thread', 0, 'jerry', '2026-12-01T04:00:00.000Z', '2026-12-01T04:05:00.000Z', NULL, NULL, NULL, NULL, 0),
+          ('thr_sched_old', 'bot-m2', 'ag_s1', 'Auto · Nightly Audit', 0, 'jerry', '2026-12-01T05:00:00.000Z', '2026-12-01T05:05:00.000Z', NULL, NULL, NULL, NULL, 0);
+        INSERT INTO bot_delegations VALUES
+          ('del_1', 'ag_c1', NULL, 'Caller', 'bot-m2', 'Ops', 'thr_del_settled', 'ag_d1', 'jerry', 'Fix build', 'task', 'async', 'completed', NULL, 'Done', 1, '2026-12-01T01:00:00.000Z', '2026-12-01T01:05:00.000Z', '2026-12-01T01:05:00.000Z'),
+          ('del_2', 'ag_c2', NULL, 'Caller', 'bot-m2', 'Ops', 'thr_del_running', 'ag_d2', 'jerry', 'Still running', 'task', 'async', 'running', NULL, NULL, 0, '2026-12-01T02:00:00.000Z', '2026-12-01T02:01:00.000Z', NULL),
+          ('del_3', 'ag_c3', NULL, 'Caller', 'bot-m2', 'Ops', 'thr_linked_del', 'ag_d4', 'jerry', 'Cancelled', 'task', 'async', 'canceled', NULL, NULL, 1, '2026-12-01T04:00:00.000Z', '2026-12-01T04:05:00.000Z', '2026-12-01T04:05:00.000Z');
+      `);
+      rawDb.close();
+
+      const m2Mem = new BotMemoryStore(m2Store);
+      const human = m2Mem.getThread("thr_human_old");
+      expect(human?.kind).toBe("human");
+      expect(human?.titleSource).toBe("user");
+      expect(human?.delegationSettledAt).toBeNull();
+
+      const delSettled = m2Mem.getThread("thr_del_settled");
+      expect(delSettled?.kind).toBe("delegation");
+      expect(delSettled?.titleSource).toBe("user");
+      expect(delSettled?.delegationSettledAt).toBe("2026-12-01T01:05:00.000Z");
+
+      const delRunning = m2Mem.getThread("thr_del_running");
+      expect(delRunning?.kind).toBe("delegation");
+      expect(delRunning?.delegationSettledAt).toBeNull();
+
+      expect(m2Mem.getThread("thr_title_del")?.kind).toBe("delegation");
+      expect(m2Mem.getThread("thr_linked_del")?.kind).toBe("delegation");
+      expect(m2Mem.getThread("thr_linked_del")?.delegationSettledAt).toBe(
+        "2026-12-01T04:05:00.000Z",
+      );
+      expect(m2Mem.getThread("thr_sched_old")?.kind).toBe("schedule");
+
+      expect(m2Mem.listThreads("bot-m2", { kind: "delegation" })).toHaveLength(4);
+      expect(m2Mem.listThreads("bot-m2", { kind: "schedule" })).toHaveLength(1);
+      expect(m2Mem.listThreads("bot-m2", { kind: "human" })).toHaveLength(1);
+
+      // Re-opening store is idempotent
+      m2Mem.close();
+      const reopened = new BotMemoryStore(m2Store);
+      expect(reopened.getThread("thr_del_settled")?.delegationSettledAt).toBe(
+        "2026-12-01T01:05:00.000Z",
+      );
+
+      // Pinning & unpinning
+      const pinned = reopened.setThreadPinned("thr_title_del", true, "2026-12-16T01:00:00.000Z");
+      expect(pinned?.pinnedAt).toBe("2026-12-16T01:00:00.000Z");
+      expect(reopened.setThreadPinned("thr_title_del", false)?.pinnedAt).toBeNull();
+
+      // Batch archive protects isPrimary and reports partial failures
+      const batchRes = reopened.archiveThreadsBatch({
+        botId: "bot-m2",
+        threadIds: ["thr_human_old", "thr_del_settled", "thr_missing"],
+        reason: "auto_stale",
+        timestamp: "2026-12-16T02:00:00.000Z",
+      });
+      expect(batchRes.archivedThreadIds).toEqual(["thr_del_settled"]);
+      expect(batchRes.failed).toHaveLength(2);
+      expect(reopened.getThread("thr_del_settled")?.archivedReason).toBe("auto_stale");
+      expect(reopened.getThread("thr_human_old")?.archivedAt).toBeNull();
+
+      // reviveAutoStaleThread revives auto_stale only (not user archive)
+      const revived = reopened.reviveAutoStaleThread("thr_del_settled", {
+        title: "Delegate · Revived Worker",
+        sourceAgentRef: "m4:ag_c1",
+        timestamp: "2026-12-16T03:00:00.000Z",
+      });
+      expect(revived?.archivedAt).toBeNull();
+      expect(revived?.archivedReason).toBeNull();
+      expect(revived?.delegationSettledAt).toBeNull();
+      expect(revived?.title).toBe("Delegate · Revived Worker");
+      expect(revived?.sourceAgentRef).toBe("m4:ag_c1");
+
+      reopened.setThreadArchived("thr_title_del", true, "user", "2026-12-16T03:30:00.000Z");
+      expect(reopened.reviveAutoStaleThread("thr_title_del")).toBeNull();
+
+      // BotThreadSummarySchema preserves null/undefined and falls back unknown future archivedReason
+      expect(
+        BotThreadSummarySchema.parse({ ...human!, archivedReason: "auto_stale" }).archivedReason,
+      ).toBe("auto_stale");
+      expect(
+        BotThreadSummarySchema.parse({ ...human!, archivedReason: null }).archivedReason,
+      ).toBeNull();
+      const withoutReason = { ...human! };
+      delete withoutReason.archivedReason;
+      expect(BotThreadSummarySchema.parse(withoutReason).archivedReason).toBeUndefined();
+      expect(
+        BotThreadSummarySchema.parse({ ...human!, archivedReason: "future_reason" }).archivedReason,
+      ).toBe("user");
+
+      reopened.close();
+
+      // Verify PRAGMA user_version = 3 (Phase 1 cognitive schema: scope, owner_member_id, target_path)
+      const checkVerDb = new DatabaseSync(path.join(m2Store.botsRootDir, "bots.sqlite"));
+      expect(
+        (checkVerDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(3);
+      const evoCols = (
+        checkVerDb.prepare(`PRAGMA table_info(bot_evolution_proposals)`).all() as Array<{
+          name: string;
+        }>
+      ).map((c) => c.name);
+      expect(evoCols).toContain("target_path");
+      const memDocCols = (
+        checkVerDb.prepare(`PRAGMA table_info(bot_memory_docs)`).all() as Array<{
+          name: string;
+        }>
+      ).map((c) => c.name);
+      expect(memDocCols).toEqual(expect.arrayContaining(["scope", "owner_member_id"]));
+      checkVerDb.close();
+    } finally {
+      fs.rmSync(m2Dir, { recursive: true, force: true });
+    }
+
+    const crashDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-bot-m3-crash-recovery-"));
+    try {
+      const crashStore = new BotStore({ dataDir: crashDir });
+      fs.mkdirSync(crashStore.botsRootDir, { recursive: true });
+      const rawCrashDb = new DatabaseSync(path.join(crashStore.botsRootDir, "bots.sqlite"));
+      rawCrashDb.exec(`
+        CREATE TABLE bot_threads (
+          thread_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          is_primary INTEGER NOT NULL DEFAULT 0,
+          created_by_member_id TEXT,
+          created_at TEXT NOT NULL,
+          last_activity_at TEXT NOT NULL,
+          archived_at TEXT,
+          archived_reason TEXT,
+          last_turn_stop_kind TEXT,
+          last_turn_completed_at TEXT,
+          last_turn_asks_user INTEGER NOT NULL DEFAULT 0,
+          kind TEXT NOT NULL DEFAULT 'human',
+          source_agent_ref TEXT,
+          pinned_at TEXT,
+          title_source TEXT NOT NULL DEFAULT 'user',
+          delegation_settled_at TEXT
+        );
+        CREATE TABLE bot_delegations (
+          delegation_id TEXT PRIMARY KEY,
+          caller_agent_id TEXT NOT NULL,
+          caller_workspace_id TEXT,
+          caller_title TEXT,
+          bot_id TEXT NOT NULL,
+          bot_name TEXT NOT NULL,
+          bot_thread_id TEXT NOT NULL,
+          bot_agent_id TEXT NOT NULL,
+          actor_member_id TEXT,
+          task_summary TEXT NOT NULL,
+          intent TEXT NOT NULL DEFAULT 'task',
+          mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          verdict TEXT,
+          result_summary TEXT,
+          callback_delivered INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        INSERT INTO bot_threads (thread_id, bot_id, agent_id, title, is_primary, created_by_member_id, created_at, last_activity_at, kind)
+        VALUES
+          ('thr_human_keep', 'bot-c', 'ag_h', 'Human Chat', 1, 'jerry', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'human'),
+          ('thr_del_crash', 'bot-c', 'ag_d', 'Legacy Crash Del', 0, 'jerry', '2026-12-01T01:00:00.000Z', '2026-12-01T01:05:00.000Z', 'human'),
+          ('thr_other_crash', 'bot-c', 'ag_s', 'Auto · Crash Job', 0, 'jerry', '2026-12-01T02:00:00.000Z', '2026-12-01T02:05:00.000Z', 'human');
+        INSERT INTO bot_delegations VALUES
+          ('del_crash_1', 'ag_c1', NULL, 'Caller', 'bot-c', 'Ops', 'thr_del_crash', 'ag_d', 'jerry', 'Recover', 'task', 'async', 'completed', NULL, 'Done', 1, '2026-12-01T01:00:00.000Z', '2026-12-01T01:05:00.000Z', '2026-12-01T01:05:00.000Z');
+      `);
+      expect(
+        (rawCrashDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(0);
+      rawCrashDb.close();
+
+      const recoveredMem = new BotMemoryStore(crashStore);
+      expect(recoveredMem.getThread("thr_human_keep")?.kind).toBe("human");
+      expect(recoveredMem.getThread("thr_del_crash")?.kind).toBe("delegation");
+      expect(recoveredMem.getThread("thr_del_crash")?.delegationSettledAt).toBe(
+        "2026-12-01T01:05:00.000Z",
+      );
+      expect(recoveredMem.getThread("thr_other_crash")?.kind).toBe("schedule");
+      recoveredMem.close();
+
+      const afterDb = new DatabaseSync(path.join(crashStore.botsRootDir, "bots.sqlite"));
+      expect(
+        (afterDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(3);
+      afterDb.close();
+    } finally {
+      fs.rmSync(crashDir, { recursive: true, force: true });
+    }
   });
 });

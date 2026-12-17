@@ -6,7 +6,10 @@ import {
   BotDefinitionSchema,
   BotIdSchema,
   BotMcpServerEntrySchema,
+  classifyMemoryRelPath,
   type BotDefinition,
+  type BotKnowledgeDocSummary,
+  type BotKnowledgeScope,
   type BotMcpServerEntry,
   type BotMemoryDocSummary,
 } from "../shared/contracts.js";
@@ -94,17 +97,116 @@ export function normalizeArchiveMemoryRelPath(rawRelPath: string): string {
   return withExt;
 }
 
+export function normalizeProfileId(rawId: string): string {
+  const cleaned = rawId.trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(cleaned)) {
+    throw new Error(`Invalid profile id: ${rawId}`);
+  }
+  return cleaned;
+}
+
+export function normalizeKnowledgeRelPath(rawRelPath: string): string {
+  const cleaned = rawRelPath.replace(/\\/g, "/").trim().replace(/^\/+/, "").replace(/^\.\//, "");
+  if (!cleaned || cleaned.includes("..") || cleaned.includes("\0")) {
+    throw new Error(`Invalid knowledge path: ${rawRelPath}`);
+  }
+  const withPrefix = cleaned.startsWith("knowledge/") ? cleaned : `knowledge/${cleaned}`;
+  const withExt = withPrefix.endsWith(".md") ? withPrefix : `${withPrefix}.md`;
+  if (!/^knowledge\/[a-zA-Z0-9._/-]+\.md$/.test(withExt)) {
+    throw new Error(`Invalid knowledge filename: ${rawRelPath}`);
+  }
+  return withExt;
+}
+
+export function normalizeSkillReferenceRelPath(rawRelPath: string): string {
+  const cleaned = rawRelPath.replace(/\\/g, "/").trim().replace(/^\/+/, "").replace(/^\.\//, "");
+  if (!cleaned || cleaned.includes("..") || cleaned.includes("\0")) {
+    throw new Error(`Invalid skill file path: ${rawRelPath}`);
+  }
+  if (cleaned === "scripts" || cleaned.startsWith("scripts/") || cleaned.includes("/scripts/")) {
+    throw new Error("Modifying skill scripts/ is prohibited");
+  }
+  const withPrefix = cleaned.startsWith("references/") ? cleaned : `references/${cleaned}`;
+  const withExt = withPrefix.endsWith(".md") ? withPrefix : `${withPrefix}.md`;
+  if (!/^references\/(?:[a-zA-Z0-9._-]+\/)?[a-zA-Z0-9._-]+\.md$/.test(withExt)) {
+    throw new Error(`Invalid skill reference path: ${rawRelPath}`);
+  }
+  return withExt;
+}
+
+export function parseKnowledgeFrontmatter(
+  markdown: string,
+  fallbackRelPath: string,
+): { title: string; whenToUse: string; snippet: string } {
+  const normalized = markdown.replace(/\r\n/g, "\n");
+  const baseName = path.basename(fallbackRelPath, ".md") || "knowledge";
+  let title = baseName;
+  let whenToUse = "";
+
+  const fmMatch = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(normalized);
+  if (fmMatch?.[1]) {
+    for (const line of fmMatch[1].split("\n")) {
+      const colonIdx = line.indexOf(":");
+      if (colonIdx === -1) continue;
+      const key = line.slice(0, colonIdx).trim().toLowerCase();
+      let val = line.slice(colonIdx + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1).trim();
+      }
+      if (key === "title" && val) {
+        title = val.slice(0, 120);
+      } else if ((key === "when_to_use" || key === "whentouse" || key === "description") && val) {
+        whenToUse = val.slice(0, 300);
+      }
+    }
+  }
+
+  const body = fmMatch ? normalized.slice(fmMatch[0].length) : normalized;
+  const lines = body
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const headingLine = lines.find((line) => line.startsWith("#"));
+  if (title === baseName && headingLine) {
+    title =
+      headingLine
+        .replace(/^#+\s*/, "")
+        .trim()
+        .slice(0, 120) || baseName;
+  }
+  const snippetSource =
+    lines.find((line) => !line.startsWith("#")) ??
+    (lines[0] ? lines[0].replace(/^#+\s*/, "").trim() : "");
+
+  return {
+    title,
+    whenToUse,
+    snippet: snippetSource.slice(0, 140),
+  };
+}
+
 export class BotStore {
   readonly dataDir: string;
   readonly botsRootDir: string;
+  readonly profilesRootDir: string;
+  readonly sharedKnowledgeDir: string;
   readonly registryPath: string;
   private registryCache: CachedRegistry | null = null;
 
   constructor(options?: { dataDir?: string }) {
     this.dataDir = resolveTeamCollabDataDir(options?.dataDir);
     this.botsRootDir = path.join(this.dataDir, "bots");
+    this.profilesRootDir = path.join(this.dataDir, "profiles");
+    this.sharedKnowledgeDir = path.join(this.dataDir, "knowledge", "shared");
     this.registryPath = path.join(this.botsRootDir, "bots-registry.json");
     ensurePrivateDir(this.botsRootDir);
+    ensurePrivateDir(this.profilesRootDir);
+    ensurePrivateDir(path.join(this.profilesRootDir, "members"));
+    ensurePrivateDir(path.join(this.profilesRootDir, "teams"));
+    ensurePrivateDir(this.sharedKnowledgeDir);
   }
 
   resolveBotDir(botId: string): string {
@@ -118,22 +220,39 @@ export class BotStore {
     return assertSubpathInside(botDir, path.join(botDir, "memory"));
   }
 
+  resolveBotKnowledgeDir(botId: string): string {
+    const botDir = this.resolveBotDir(botId);
+    return assertSubpathInside(botDir, path.join(botDir, "knowledge"));
+  }
+
   resolveBotSkillsDir(botId: string): string {
     const botDir = this.resolveBotDir(botId);
     return assertSubpathInside(botDir, path.join(botDir, "skills"));
   }
 
-  ensureBotDir(botId: string, initialSoul = "", initialCoreMemory = ""): string {
+  ensureBotDir(
+    botId: string,
+    initialSoul = "",
+    initialCoreMemory = "",
+    initialAgents?: string,
+  ): string {
     const botDir = this.resolveBotDir(botId);
     const memoryDir = this.resolveBotMemoryDir(botId);
+    const knowledgeDir = this.resolveBotKnowledgeDir(botId);
     const skillsDir = this.resolveBotSkillsDir(botId);
     ensurePrivateDir(botDir);
     ensurePrivateDir(memoryDir);
+    ensurePrivateDir(knowledgeDir);
     ensurePrivateDir(skillsDir);
 
     const soulPath = path.join(botDir, "SOUL.md");
     if (!fs.existsSync(soulPath)) {
       writeFileAtomicSecure(soulPath, initialSoul, 0o600);
+    }
+
+    const agentsPath = path.join(botDir, "AGENTS.md");
+    if (initialAgents !== undefined && !fs.existsSync(agentsPath)) {
+      writeFileAtomicSecure(agentsPath, initialAgents, 0o600);
     }
 
     const memoryPath = path.join(botDir, "MEMORY.md");
@@ -302,6 +421,99 @@ export class BotStore {
     writeFileAtomicSecure(path.join(botDir, "SOUL.md"), markdown, 0o600);
   }
 
+  readAgents(botId: string): { content: string; exists: boolean } {
+    const botDir = this.resolveBotDir(botId);
+    const agentsPath = path.join(botDir, "AGENTS.md");
+    try {
+      const lstat = fs.lstatSync(agentsPath);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        return { content: "", exists: false };
+      }
+      return { content: fs.readFileSync(agentsPath, "utf8"), exists: true };
+    } catch {
+      return { content: "", exists: false };
+    }
+  }
+
+  writeAgents(botId: string, markdown: string): void {
+    const botDir = this.ensureBotDir(botId);
+    writeFileAtomicSecure(path.join(botDir, "AGENTS.md"), markdown, 0o600);
+  }
+
+  readUserOverride(botId: string): string {
+    const botDir = this.resolveBotDir(botId);
+    const userPath = path.join(botDir, "USER.md");
+    try {
+      const lstat = fs.lstatSync(userPath);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        return "";
+      }
+      return fs.readFileSync(userPath, "utf8");
+    } catch {
+      return "";
+    }
+  }
+
+  writeUserOverride(botId: string, markdown: string): void {
+    const botDir = this.ensureBotDir(botId);
+    writeFileAtomicSecure(path.join(botDir, "USER.md"), markdown, 0o600);
+  }
+
+  private resolveProfilePath(scope: "member" | "team", targetId: string): string {
+    const normalized = normalizeProfileId(targetId);
+    const subDir = scope === "member" ? "members" : "teams";
+    const dir = assertSubpathInside(this.profilesRootDir, path.join(this.profilesRootDir, subDir));
+    ensurePrivateDir(dir);
+    return assertSubpathInside(dir, path.join(dir, `${normalized}.md`));
+  }
+
+  readProfile(
+    scope: "member" | "team",
+    targetId: string,
+  ): { markdown: string; updatedAt: string | null } {
+    const filePath = this.resolveProfilePath(scope, targetId);
+    try {
+      const lstat = fs.lstatSync(filePath);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        return { markdown: "", updatedAt: null };
+      }
+      const stat = fs.statSync(filePath);
+      return {
+        markdown: fs.readFileSync(filePath, "utf8"),
+        updatedAt: stat.mtime.toISOString(),
+      };
+    } catch {
+      return { markdown: "", updatedAt: null };
+    }
+  }
+
+  writeProfile(
+    scope: "member" | "team",
+    targetId: string,
+    markdown: string,
+  ): { markdown: string; updatedAt: string } {
+    const filePath = this.resolveProfilePath(scope, targetId);
+    writeFileAtomicSecure(filePath, markdown, 0o600);
+    const stat = fs.statSync(filePath);
+    return { markdown, updatedAt: stat.mtime.toISOString() };
+  }
+
+  readMemberProfile(memberId: string): { markdown: string; updatedAt: string | null } {
+    return this.readProfile("member", memberId);
+  }
+
+  writeMemberProfile(memberId: string, markdown: string): { markdown: string; updatedAt: string } {
+    return this.writeProfile("member", memberId, markdown);
+  }
+
+  readTeamProfile(teamSlug: string): { markdown: string; updatedAt: string | null } {
+    return this.readProfile("team", teamSlug);
+  }
+
+  writeTeamProfile(teamSlug: string, markdown: string): { markdown: string; updatedAt: string } {
+    return this.writeProfile("team", teamSlug, markdown);
+  }
+
   readCoreMemory(botId: string): { content: string; bytes: number; updatedAt: string } {
     const botDir = this.resolveBotDir(botId);
     const memoryPath = path.join(botDir, "MEMORY.md");
@@ -334,12 +546,19 @@ export class BotStore {
     return { bytes, updatedAt: stat.mtime.toISOString() };
   }
 
-  listArchiveMemories(botId: string): BotMemoryDocSummary[] {
+  listArchiveMemories(
+    botId: string,
+    filter?: { includePrivate?: boolean; allowedPrivateMemberId?: string | null },
+  ): BotMemoryDocSummary[] {
     const botDir = this.resolveBotDir(botId);
     const memoryDir = this.resolveBotMemoryDir(botId);
     if (!fs.existsSync(memoryDir)) {
       return [];
     }
+    const includePrivate = filter?.includePrivate !== false;
+    const allowedPrivateOwner = filter?.allowedPrivateMemberId
+      ? filter.allowedPrivateMemberId.trim().toLowerCase()
+      : null;
     const out: BotMemoryDocSummary[] = [];
     const walk = (dir: string) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -352,6 +571,15 @@ export class BotStore {
         } else if (entry.isFile() && entry.name.endsWith(".md")) {
           const stat = fs.statSync(fullPath);
           const relPath = path.relative(botDir, fullPath).replace(/\\/g, "/");
+          const classified = classifyMemoryRelPath(relPath);
+          if (classified.scope === "private") {
+            if (!includePrivate) {
+              continue;
+            }
+            if (allowedPrivateOwner && classified.ownerMemberId !== allowedPrivateOwner) {
+              continue;
+            }
+          }
           const raw = fs.readFileSync(fullPath, "utf8");
           const firstLine = raw
             .split(/\r?\n/)
@@ -361,6 +589,8 @@ export class BotStore {
             relPath,
             bytes: stat.size,
             updatedAt: stat.mtime.toISOString(),
+            scope: classified.scope,
+            ownerMemberId: classified.ownerMemberId,
             ...(firstLine ? { snippet: firstLine.slice(0, 140) } : {}),
           });
         }
@@ -369,6 +599,182 @@ export class BotStore {
     walk(memoryDir);
     out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     return out;
+  }
+
+  readRecentDailyMemories(
+    botId: string,
+    days: number,
+  ): Array<{ relPath: string; date: string; content: string; updatedAt: string }> {
+    const boundedDays = Math.max(0, Math.min(30, Math.floor(days)));
+    if (boundedDays <= 0) {
+      return [];
+    }
+    const botDir = this.resolveBotDir(botId);
+    const memoryDir = this.resolveBotMemoryDir(botId);
+    const dailyDir = assertSubpathInside(memoryDir, path.join(memoryDir, "daily"));
+    if (!fs.existsSync(dailyDir)) {
+      return [];
+    }
+    const entries: Array<{ relPath: string; date: string; content: string; updatedAt: string }> =
+      [];
+    for (const dirent of fs.readdirSync(dailyDir, { withFileTypes: true })) {
+      if (dirent.isSymbolicLink() || !dirent.isFile() || !dirent.name.endsWith(".md")) {
+        continue;
+      }
+      const fullPath = assertSubpathInside(dailyDir, path.join(dailyDir, dirent.name));
+      const stat = fs.statSync(fullPath);
+      const relPath = path.relative(botDir, fullPath).replace(/\\/g, "/");
+      entries.push({
+        relPath,
+        date: dirent.name.replace(/\.md$/i, ""),
+        content: fs.readFileSync(fullPath, "utf8"),
+        updatedAt: stat.mtime.toISOString(),
+      });
+    }
+    entries.sort((a, b) => b.date.localeCompare(a.date));
+    return entries.slice(0, boundedDays);
+  }
+
+  private resolveKnowledgeTarget(
+    scope: BotKnowledgeScope,
+    relPath: string,
+    botId?: string,
+  ): { rootDir: string; normalized: string; targetPath: string } {
+    const normalized = normalizeKnowledgeRelPath(relPath);
+    const subRel = normalized.slice("knowledge/".length);
+    if (scope === "shared") {
+      ensurePrivateDir(this.sharedKnowledgeDir);
+      return {
+        rootDir: this.sharedKnowledgeDir,
+        normalized,
+        targetPath: assertSubpathInside(
+          this.sharedKnowledgeDir,
+          path.join(this.sharedKnowledgeDir, subRel),
+        ),
+      };
+    }
+    if (!botId) {
+      throw new Error("botId is required for bot-scoped knowledge");
+    }
+    const knowledgeDir = this.resolveBotKnowledgeDir(botId);
+    ensurePrivateDir(knowledgeDir);
+    return {
+      rootDir: knowledgeDir,
+      normalized,
+      targetPath: assertSubpathInside(knowledgeDir, path.join(knowledgeDir, subRel)),
+    };
+  }
+
+  private listKnowledgeInDir(scope: BotKnowledgeScope, rootDir: string): BotKnowledgeDocSummary[] {
+    if (!fs.existsSync(rootDir)) {
+      return [];
+    }
+    const out: BotKnowledgeDocSummary[] = [];
+    const walk = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const fullPath = assertSubpathInside(rootDir, path.join(dir, entry.name));
+        if (entry.isSymbolicLink()) {
+          continue;
+        }
+        if (entry.isDirectory()) {
+          walk(fullPath);
+        } else if (entry.isFile() && entry.name.endsWith(".md")) {
+          const stat = fs.statSync(fullPath);
+          const subRel = path.relative(rootDir, fullPath).replace(/\\/g, "/");
+          const relPath = `knowledge/${subRel}`;
+          const raw = fs.readFileSync(fullPath, "utf8");
+          const meta = parseKnowledgeFrontmatter(raw, relPath);
+          out.push({
+            scope,
+            relPath,
+            title: meta.title,
+            whenToUse: meta.whenToUse,
+            bytes: Buffer.byteLength(raw, "utf8"),
+            updatedAt: stat.mtime.toISOString(),
+            ...(meta.snippet ? { snippet: meta.snippet } : {}),
+          });
+        }
+      }
+    };
+    walk(rootDir);
+    out.sort((a, b) => a.relPath.localeCompare(b.relPath));
+    return out;
+  }
+
+  listSharedKnowledge(): BotKnowledgeDocSummary[] {
+    return this.listKnowledgeInDir("shared", this.sharedKnowledgeDir);
+  }
+
+  listBotKnowledge(botId: string): BotKnowledgeDocSummary[] {
+    return this.listKnowledgeInDir("bot", this.resolveBotKnowledgeDir(botId));
+  }
+
+  readKnowledgeDoc(
+    scope: BotKnowledgeScope,
+    relPath: string,
+    botId?: string,
+  ): {
+    scope: BotKnowledgeScope;
+    relPath: string;
+    title: string;
+    whenToUse: string;
+    content: string;
+    updatedAt: string;
+  } | null {
+    const { normalized, targetPath } = this.resolveKnowledgeTarget(scope, relPath, botId);
+    try {
+      const lstat = fs.lstatSync(targetPath);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        return null;
+      }
+      const stat = fs.statSync(targetPath);
+      const content = fs.readFileSync(targetPath, "utf8");
+      const meta = parseKnowledgeFrontmatter(content, normalized);
+      return {
+        scope,
+        relPath: normalized,
+        title: meta.title,
+        whenToUse: meta.whenToUse,
+        content,
+        updatedAt: stat.mtime.toISOString(),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  writeKnowledgeDoc(
+    scope: BotKnowledgeScope,
+    relPath: string,
+    markdown: string,
+    botId?: string,
+  ): BotKnowledgeDocSummary {
+    if (scope === "bot" && botId) {
+      this.ensureBotDir(botId);
+    }
+    const { normalized, targetPath } = this.resolveKnowledgeTarget(scope, relPath, botId);
+    ensurePrivateDir(path.dirname(targetPath));
+    writeFileAtomicSecure(targetPath, markdown, 0o600);
+    const stat = fs.statSync(targetPath);
+    const meta = parseKnowledgeFrontmatter(markdown, normalized);
+    return {
+      scope,
+      relPath: normalized,
+      title: meta.title,
+      whenToUse: meta.whenToUse,
+      bytes: Buffer.byteLength(markdown, "utf8"),
+      updatedAt: stat.mtime.toISOString(),
+      ...(meta.snippet ? { snippet: meta.snippet } : {}),
+    };
+  }
+
+  deleteKnowledgeDoc(scope: BotKnowledgeScope, relPath: string, botId?: string): boolean {
+    const { targetPath } = this.resolveKnowledgeTarget(scope, relPath, botId);
+    if (!fs.existsSync(targetPath)) {
+      return false;
+    }
+    fs.rmSync(targetPath, { force: true });
+    return true;
   }
 
   readArchiveMemory(
@@ -557,6 +963,96 @@ export class BotStore {
       return false;
     }
     fs.rmSync(skillDir, { recursive: true, force: true });
+    return true;
+  }
+
+  private collectSkillSubfiles(skillDir: string, folderName: "references" | "scripts"): string[] {
+    const subDir = assertSubpathInside(skillDir, path.join(skillDir, folderName));
+    if (!fs.existsSync(subDir)) {
+      return [];
+    }
+    const out: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isSymbolicLink()) {
+          continue;
+        }
+        const fullPath = assertSubpathInside(subDir, path.join(dir, entry.name));
+        if (entry.isDirectory()) {
+          walk(fullPath);
+        } else if (entry.isFile()) {
+          const rel = path.relative(skillDir, fullPath).replace(/\\/g, "/");
+          out.push(rel);
+        }
+      }
+    };
+    walk(subDir);
+    out.sort((a, b) => a.localeCompare(b));
+    return out;
+  }
+
+  listPrivateSkillBundleFiles(
+    botId: string,
+    skillId: string,
+  ): { referenceFiles: string[]; scriptFiles: string[] } {
+    const validSkillId = BotIdSchema.parse(skillId);
+    const skillsDir = this.resolveBotSkillsDir(botId);
+    const skillDir = assertSubpathInside(skillsDir, path.join(skillsDir, validSkillId));
+    if (!fs.existsSync(skillDir)) {
+      return { referenceFiles: [], scriptFiles: [] };
+    }
+    return {
+      referenceFiles: this.collectSkillSubfiles(skillDir, "references").filter((rel) =>
+        rel.endsWith(".md"),
+      ),
+      scriptFiles: this.collectSkillSubfiles(skillDir, "scripts"),
+    };
+  }
+
+  readPrivateSkillReference(botId: string, skillId: string, relPath: string): string | null {
+    const validSkillId = BotIdSchema.parse(skillId);
+    const normalized = normalizeSkillReferenceRelPath(relPath);
+    const skillsDir = this.resolveBotSkillsDir(botId);
+    const skillDir = assertSubpathInside(skillsDir, path.join(skillsDir, validSkillId));
+    const targetFile = assertSubpathInside(skillDir, path.join(skillDir, normalized));
+    try {
+      const lstat = fs.lstatSync(targetFile);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        return null;
+      }
+      return fs.readFileSync(targetFile, "utf8");
+    } catch {
+      return null;
+    }
+  }
+
+  writePrivateSkillReference(
+    botId: string,
+    skillId: string,
+    relPath: string,
+    markdown: string,
+  ): string {
+    const validSkillId = BotIdSchema.parse(skillId);
+    const normalized = normalizeSkillReferenceRelPath(relPath);
+    this.ensureBotDir(botId);
+    const skillsDir = this.resolveBotSkillsDir(botId);
+    const skillDir = assertSubpathInside(skillsDir, path.join(skillsDir, validSkillId));
+    const targetFile = assertSubpathInside(skillDir, path.join(skillDir, normalized));
+    ensurePrivateDir(path.dirname(targetFile));
+    writeFileAtomicSecure(targetFile, markdown, 0o600);
+    return targetFile;
+  }
+
+  deletePrivateSkillReference(botId: string, skillId: string, relPath: string): boolean {
+    const validSkillId = BotIdSchema.parse(skillId);
+    const normalized = normalizeSkillReferenceRelPath(relPath);
+    const skillsDir = this.resolveBotSkillsDir(botId);
+    const skillDir = assertSubpathInside(skillsDir, path.join(skillsDir, validSkillId));
+    const targetFile = assertSubpathInside(skillDir, path.join(skillDir, normalized));
+    if (!fs.existsSync(targetFile)) {
+      return false;
+    }
+    fs.rmSync(targetFile, { force: true });
     return true;
   }
 }

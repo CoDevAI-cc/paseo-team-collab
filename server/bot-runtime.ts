@@ -9,12 +9,12 @@ import {
   buildBotPromptInstructions,
   BotMemoryStore,
   type BotAttachedMcpSummary,
+  type BotMemoryAccessContext,
 } from "./bot-memory.js";
 import { probeMcpServer, type ProviderMcpServerConfig } from "./bot-mcp-probe.js";
 import type { BotNotifier } from "./bot-notifier.js";
 import type { BotScheduler } from "./bot-scheduler.js";
 import { resolveBotSkills } from "./bot-skills.js";
-import { BotStore } from "./bot-store.js";
 import { createBotBuiltinTools } from "./bot-tools.js";
 import type {
   AddWorkspaceHandoffAnnotationInput,
@@ -31,14 +31,21 @@ import {
   BOT_ID_PATTERN,
   canMemberEditBot,
   canMemberViewBot,
+  classifyMemoryRelPath,
   DEFAULT_BOT_AVATAR,
   DEFAULT_BOT_GUARDRAILS,
+  DEFAULT_BOT_KNOWLEDGE_POLICY,
   DEFAULT_BOT_MEMORY_POLICY,
+  formatAutoThreadTitleFromMessage,
   formatBotTeamAttributedMessage,
+  formatDelegationThreadTitle,
   getBotStarterTemplate,
+  getDefaultAgentsMarkdown,
+  isBotThreadPlaceholderTitle,
   isValidSimpleCronExpr,
   parseManagedBotMetadata,
   resolveBotAgentModeCandidates,
+  resolveBotThreadKind,
   resolveMcpSecretHeader,
   sanitizeMcpEndpointHint,
   shouldSyncBotThreadMode,
@@ -48,11 +55,17 @@ import {
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
   type BotAvatar,
   type BotDefinition,
+  type BotInboxActivityItem,
+  type BotInboxActivityKind,
+  type BotInboxNeedsInputItem,
+  type BotKnowledgeDocSummary,
   type BotMcpServerEntry,
+  type BotProfileScope,
   type BotRuntimeStatus,
   type BotRuntimeSummary,
   type BotSchedule,
   type BotThreadSummary,
+  type BotThreadTitleSource,
   type TeamCollabBotsAvatarUploadInput,
   type TeamCollabBotsBrainReadOutput,
   type TeamCollabBotsBrainSaveInput,
@@ -60,14 +73,27 @@ import {
   type TeamCollabBotsDeleteInput,
   type TeamCollabBotsEvolutionResolveInput,
   type TeamCollabBotsEvolutionResolveOutput,
+  type TeamCollabBotsInboxInput,
+  type TeamCollabBotsInboxOutput,
+  type TeamCollabBotsKnowledgeDeleteInput,
+  type TeamCollabBotsKnowledgeReadInput,
+  type TeamCollabBotsKnowledgeSaveInput,
   type TeamCollabBotsMarkReadInput,
   type TeamCollabBotsMarkReadOutput,
   type TeamCollabBotsMemoryDeleteInput,
+  type TeamCollabBotsMemoryFoldInput,
   type TeamCollabBotsMemorySearchInput,
+  type TeamCollabBotsProfileGetInput,
+  type TeamCollabBotsProfileSaveInput,
   type TeamCollabBotsSendInput,
   type TeamCollabBotsSkillDeleteInput,
+  type TeamCollabBotsSkillFileDeleteInput,
+  type TeamCollabBotsSkillFileReadInput,
+  type TeamCollabBotsSkillFileSaveInput,
   type TeamCollabBotsSkillSaveInput,
   type TeamCollabBotsThreadCreateInput,
+  type TeamCollabBotsThreadsBatchArchiveInput,
+  type TeamCollabBotsThreadsBatchArchiveOutput,
   type TeamCollabBotsThreadUpdateInput,
   type TeamCollabBotsThreadUpdateOutput,
   type TeamCollabBotsUpdateInput,
@@ -79,6 +105,13 @@ import {
   type TeamCollabMcpRegistryUpsertInput,
   type TeamMemberProfile,
 } from "../shared/contracts.js";
+import {
+  normalizeArchiveMemoryRelPath,
+  normalizeKnowledgeRelPath,
+  normalizeProfileId,
+  normalizeSkillReferenceRelPath,
+  BotStore,
+} from "./bot-store.js";
 
 export interface BotRuntimeOptions {
   botStore: BotStore;
@@ -168,6 +201,14 @@ function buildStarterAvatar(templateId: string): BotAvatar {
   return { ...DEFAULT_BOT_AVATAR };
 }
 
+function computeDedicatedScheduleThreadId(botId: string, scheduleId: string): string {
+  return `thr_sched_${crypto
+    .createHash("sha256")
+    .update(`${botId}:${scheduleId}`)
+    .digest("hex")
+    .slice(0, 12)}`;
+}
+
 function isUnsupportedActiveTurnBehaviorError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return (
@@ -189,6 +230,7 @@ function pickNonEmptyString(...values: unknown[]): string | null {
 }
 
 interface LiveAgentState {
+  title?: string | null;
   status?: string;
   pendingPermissions?: number;
   error?: boolean;
@@ -239,6 +281,7 @@ function isIsoAfter(
 
 const AUTOMATED_SEND_MARKER_TTL_MS = 30_000;
 const AUTOMATED_SEND_MARKER_PRUNE_MS = 60_000;
+export const DELEGATION_AUTO_STALE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export class BotRuntime {
   private readonly botStore: BotStore;
@@ -560,6 +603,8 @@ export class BotRuntime {
       agentId: createdAgentId,
       title,
       isPrimary: true,
+      kind: "human",
+      titleSource: "user",
       createdByMemberId: actorMemberId ?? bot.ownerMemberId,
       createdAt: now,
       lastActivityAt: now,
@@ -626,6 +671,8 @@ export class BotRuntime {
     let hasUnread = false;
 
     const enrichedThreads: BotThreadSummary[] = rawThreads.map((thread) => {
+      const threadKind = resolveBotThreadKind(thread);
+      const isHumanThread = threadKind === "human";
       const st = liveStates?.get(thread.agentId);
       const pendingPermissions = st?.pendingPermissions ?? 0;
       const waitingOnCount = Math.max(
@@ -663,9 +710,14 @@ export class BotRuntime {
         liveStatus = "needs_input";
       } else if (isLiveError || (isCompletedUnread && isFailedStop)) {
         liveStatus = "error";
-      } else if (isCompletedUnread) {
+      } else if (isCompletedUnread && isHumanThread) {
         liveStatus = "unread";
       }
+
+      const countsAsUnread =
+        liveStatus === "unread" ||
+        liveStatus === "needs_input" ||
+        (liveStatus === "error" && isCompletedUnread);
 
       if (pendingPermissions > 0) {
         pendingPermissionTotal += pendingPermissions;
@@ -673,7 +725,7 @@ export class BotRuntime {
         pendingPermissionTotal += 1;
       }
       delegatedRunningCount += waitingOnCount;
-      if (isCompletedUnread) {
+      if (countsAsUnread) {
         unreadThreadCount += 1;
       }
       if (liveStatus === "needs_input") {
@@ -692,10 +744,26 @@ export class BotRuntime {
         hasUnread = true;
       }
 
+      let effectiveThread = thread;
+      if (
+        st?.title &&
+        !thread.isPrimary &&
+        isHumanThread &&
+        (thread.titleSource === "auto" || thread.titleSource === "default")
+      ) {
+        effectiveThread =
+          this.maybeAdoptHostThreadTitle({
+            bot,
+            thread,
+            hostTitle: st.title,
+          }) ?? thread;
+      }
+
       return {
-        ...thread,
+        ...effectiveThread,
+        kind: threadKind,
         liveStatus,
-        unread: isCompletedUnread,
+        unread: countsAsUnread,
         pendingPermissions,
         waitingOnCount,
         ...(st?.provider ? { liveProvider: st.provider } : {}),
@@ -793,6 +861,7 @@ export class BotRuntime {
           const candidate = unwrapped && typeof unwrapped === "object" ? unwrapped : raw;
           const ag = candidate as {
             id?: unknown;
+            title?: unknown;
             status?: unknown;
             pendingPermissions?: unknown;
             lastError?: unknown;
@@ -843,6 +912,7 @@ export class BotRuntime {
           const currentModeId = pickNonEmptyString(ag.currentModeId, runtimeInfo?.modeId);
           const availableModeIds = extractProviderModeIds(ag);
           map.set(ag.id, {
+            title: pickNonEmptyString(ag.title),
             status: typeof ag.status === "string" ? ag.status : undefined,
             pendingPermissions: pendingCount,
             error: Boolean(ag.lastError) || ag.status === "error",
@@ -891,6 +961,160 @@ export class BotRuntime {
     return {
       hostId: this.getHostId(),
       bots: summaries,
+    };
+  }
+
+  async getBotInbox(
+    input: Partial<TeamCollabBotsInboxInput> | undefined,
+    paseo: PaseoApi | null | undefined,
+  ): Promise<TeamCollabBotsInboxOutput> {
+    const hostId = this.getHostId();
+    const actorMemberId = input?.actorMemberId ?? null;
+    const sinceHours = Math.max(1, Math.min(72, Math.trunc(input?.sinceHours ?? 24)));
+    const sinceIso = new Date(Date.now() - sinceHours * 3_600_000).toISOString();
+
+    const memberTeams = this.getMemberTeams(actorMemberId);
+    const visible = this.botStore
+      .listBots()
+      .filter((bot) => canMemberViewBot(bot, actorMemberId, memberTeams));
+
+    if (visible.length === 0) {
+      return { hostId, pendingEvolution: [], needsInput: [], activities: [] };
+    }
+
+    const botById = new Map(visible.map((bot) => [bot.id, bot]));
+    const botIds = visible.map((bot) => bot.id);
+    const liveStates = await this.fetchLiveAgentStatusMap(paseo);
+
+    const activeThreadsByBot = new Map<string, BotThreadSummary[]>();
+    const activeThreadIdSetByBot = new Map<string, Set<string>>();
+    const needsInputRaw: BotInboxNeedsInputItem[] = [];
+
+    for (const bot of visible) {
+      const rawThreads = this.memoryStore.listThreads(bot.id);
+      const evaluated = this.evaluateThreadsAndRuntimeStatus(
+        bot,
+        actorMemberId,
+        rawThreads,
+        liveStates,
+      );
+      activeThreadsByBot.set(bot.id, evaluated.threads);
+      activeThreadIdSetByBot.set(bot.id, new Set(evaluated.threads.map((thr) => thr.threadId)));
+
+      for (const thr of evaluated.threads) {
+        if (
+          thr.liveStatus === "waiting_permission" ||
+          thr.liveStatus === "needs_input" ||
+          thr.liveStatus === "error"
+        ) {
+          needsInputRaw.push({
+            botId: bot.id,
+            botName: bot.name,
+            threadId: thr.threadId,
+            threadTitle: thr.title,
+            status: thr.liveStatus,
+            pendingPermissions: thr.pendingPermissions ?? 0,
+            lastActivityAt: thr.lastActivityAt,
+          });
+        }
+      }
+    }
+
+    const severityRank = (status: BotInboxNeedsInputItem["status"]): number => {
+      if (status === "waiting_permission") return 0;
+      if (status === "needs_input") return 1;
+      return 2;
+    };
+    needsInputRaw.sort((a, b) => {
+      const sevDiff = severityRank(a.status) - severityRank(b.status);
+      if (sevDiff !== 0) return sevDiff;
+      return b.lastActivityAt.localeCompare(a.lastActivityAt);
+    });
+    const needsInput = needsInputRaw.slice(0, 200);
+
+    const pendingEvolution = this.memoryStore
+      .listPendingEvolutionSummariesForBots(botIds, 200)
+      .map((item) => ({
+        ...item,
+        botName: botById.get(item.botId)?.name ?? item.botId,
+      }))
+      .slice(0, 200);
+
+    const delegations = this.memoryStore.listRecentDelegationsForBots(botIds, sinceIso, 100);
+    const triggerRuns = this.memoryStore.listRecentTriggerRunsForBots(botIds, sinceIso, 100);
+
+    const delegationActivities: BotInboxActivityItem[] = delegations.map((del) => {
+      const botName = botById.get(del.botId)?.name ?? del.botId;
+      const activeIds = activeThreadIdSetByBot.get(del.botId);
+      const summaryText = (del.resultSummary?.trim() || del.taskSummary).slice(0, 240);
+      return {
+        id: del.delegationId,
+        botId: del.botId,
+        botName,
+        kind: "delegation",
+        status: del.status,
+        summary: summaryText,
+        at: del.completedAt || del.updatedAt || del.createdAt,
+        threadId: activeIds?.has(del.botThreadId) ? del.botThreadId : null,
+        triggerRunId: null,
+      };
+    });
+
+    const triggerActivities: BotInboxActivityItem[] = triggerRuns.map((run) => {
+      const bot = botById.get(run.botId);
+      const botName = bot?.name ?? run.botId;
+      let kind: BotInboxActivityKind = "event";
+      if (run.source === "schedule") {
+        kind = "schedule";
+      } else if (run.source === "manual") {
+        kind = "manual";
+      }
+
+      let resolvedThreadId: string | null = null;
+      if (kind === "schedule" && run.triggerId) {
+        const botThreads = activeThreadsByBot.get(run.botId) ?? [];
+        const sched = bot?.schedules.find((s) => s.id === run.triggerId);
+        const usesDedicated = !sched || (sched.threadMode ?? "dedicated") === "dedicated";
+        if (usesDedicated) {
+          const deterministicId = computeDedicatedScheduleThreadId(run.botId, run.triggerId);
+          const dedicatedTitle = sched ? `Auto · ${sched.name}`.slice(0, 120) : null;
+          const matched = botThreads.find(
+            (thr) =>
+              thr.threadId === deterministicId ||
+              (dedicatedTitle !== null && thr.title === dedicatedTitle),
+          );
+          if (matched) {
+            resolvedThreadId = matched.threadId;
+          }
+        }
+      }
+
+      return {
+        id: run.runId,
+        botId: run.botId,
+        botName,
+        kind,
+        status: run.status,
+        summary: run.summary,
+        at: run.createdAt,
+        threadId: resolvedThreadId,
+        triggerRunId: run.runId,
+      };
+    });
+
+    const activities = [...delegationActivities, ...triggerActivities]
+      .sort((a, b) => {
+        const timeCmp = b.at.localeCompare(a.at);
+        if (timeCmp !== 0) return timeCmp;
+        return b.id.localeCompare(a.id);
+      })
+      .slice(0, 100);
+
+    return {
+      hostId,
+      pendingEvolution,
+      needsInput,
+      activities,
     };
   }
 
@@ -948,6 +1172,7 @@ export class BotRuntime {
         ? { thinkingOptionId: input.thinkingOptionId.trim() }
         : {}),
       memoryPolicy: input.memoryPolicy ?? { ...DEFAULT_BOT_MEMORY_POLICY },
+      knowledgePolicy: input.knowledgePolicy ?? { ...DEFAULT_BOT_KNOWLEDGE_POLICY },
       mcpBindings: input.mcpBindings ?? [],
       enabledHostSkillIds: input.enabledHostSkillIds ?? [],
       enabledBuiltinToolGroups:
@@ -970,9 +1195,13 @@ export class BotRuntime {
       input.soulMarkdown ??
       template?.defaultSoulMarkdown ??
       `# Soul: ${bot.name}\n\nYou are ${bot.name}, a specialized Team Collab bot.`;
+    const initialAgents = input.agentsMarkdown ?? getDefaultAgentsMarkdown(input.templateId);
     const initialCoreMemory = input.coreMemoryMarkdown ?? "";
 
-    this.botStore.ensureBotDir(bot.id, initialSoul, initialCoreMemory);
+    this.botStore.ensureBotDir(bot.id, initialSoul, initialCoreMemory, initialAgents);
+    if (input.userMarkdown !== undefined && input.userMarkdown.trim().length > 0) {
+      this.botStore.writeUserOverride(bot.id, input.userMarkdown);
+    }
     if (initialCoreMemory.trim().length > 0) {
       this.memoryStore.indexMemoryDoc(bot.id, "MEMORY.md", initialCoreMemory, now);
     }
@@ -1109,6 +1338,8 @@ export class BotRuntime {
       ...(nextModel ? { model: nextModel } : {}),
       ...(nextThinkingOptionId ? { thinkingOptionId: nextThinkingOptionId } : {}),
       memoryPolicy: input.memoryPolicy ?? existing.memoryPolicy,
+      knowledgePolicy: input.knowledgePolicy ??
+        existing.knowledgePolicy ?? { ...DEFAULT_BOT_KNOWLEDGE_POLICY },
       mcpBindings: input.mcpBindings ?? existing.mcpBindings,
       enabledHostSkillIds: input.enabledHostSkillIds ?? existing.enabledHostSkillIds,
       enabledBuiltinToolGroups: input.enabledBuiltinToolGroups ?? existing.enabledBuiltinToolGroups,
@@ -1293,6 +1524,97 @@ export class BotRuntime {
     this.assertCanView(bot, actorMemberId);
   }
 
+  private resolveBotInheritedProfile(bot: BotDefinition): {
+    scope: BotProfileScope;
+    targetId: string;
+    markdown: string;
+  } {
+    if (bot.scope === "personal") {
+      const targetId = normalizeProfileId(bot.ownerMemberId);
+      const profile = this.botStore.readMemberProfile(targetId);
+      return { scope: "member", targetId, markdown: profile.markdown };
+    }
+    const targetId = normalizeProfileId(bot.teamSlug ?? "default");
+    const profile = this.botStore.readTeamProfile(targetId);
+    return { scope: "team", targetId, markdown: profile.markdown };
+  }
+
+  private listAllLocalKnowledgeDocs(botId: string): BotKnowledgeDocSummary[] {
+    return [...this.botStore.listSharedKnowledge(), ...this.botStore.listBotKnowledge(botId)];
+  }
+
+  private buildTeamRosterSummaryLine(bot: BotDefinition): string {
+    if (bot.scope !== "team") {
+      return "";
+    }
+    const roster = this.getRosterMembers().filter((m) => m.enabled !== false);
+    if (roster.length === 0) {
+      return "";
+    }
+    const targetTeam = bot.teamSlug?.trim().toLowerCase() ?? "";
+    const scoped = targetTeam
+      ? roster.filter((m) =>
+          (m.teams ?? []).some((team) => team.trim().toLowerCase() === targetTeam),
+        )
+      : roster;
+    if (scoped.length === 0) {
+      return "";
+    }
+    const items = scoped
+      .slice(0, 20)
+      .map((m) => (m.name && m.name !== m.id ? `@${m.id} (${m.name})` : `@${m.id}`));
+    return `Team roster: ${items.join(", ")}`;
+  }
+
+  private listAccessibleKnowledgeDocs(bot: BotDefinition): BotKnowledgeDocSummary[] {
+    const mode = bot.knowledgePolicy?.mode ?? "local";
+    if (mode === "hub") {
+      return [];
+    }
+    const shared =
+      bot.knowledgePolicy?.includeHostShared !== false ? this.botStore.listSharedKnowledge() : [];
+    const botDocs = this.botStore.listBotKnowledge(bot.id);
+    return [...shared, ...botDocs];
+  }
+
+  private resolveRuntimeMemoryAccess(
+    bot: BotDefinition,
+    actorMemberId: string | null | undefined,
+  ): BotMemoryAccessContext {
+    if (bot.scope === "personal") {
+      return { allowPrivate: true, memberId: bot.ownerMemberId.trim().toLowerCase() };
+    }
+    const actor = typeof actorMemberId === "string" ? actorMemberId.trim().toLowerCase() : "";
+    return actor
+      ? { allowPrivate: true, memberId: actor }
+      : { allowPrivate: false, memberId: null };
+  }
+
+  private resolveThreadMemoryAccess(
+    bot: BotDefinition,
+    threadId: string | null | undefined,
+    agentId: string | null | undefined,
+  ): BotMemoryAccessContext {
+    if (bot.scope === "personal") {
+      return { allowPrivate: true, memberId: bot.ownerMemberId.trim().toLowerCase() };
+    }
+    const thread =
+      (threadId ? this.memoryStore.getThread(threadId) : null) ??
+      (agentId ? this.memoryStore.getThreadByAgentId(agentId) : null);
+    if (
+      thread &&
+      !thread.isPrimary &&
+      resolveBotThreadKind(thread) === "human" &&
+      thread.createdByMemberId
+    ) {
+      return {
+        allowPrivate: true,
+        memberId: thread.createdByMemberId.trim().toLowerCase(),
+      };
+    }
+    return { allowPrivate: false, memberId: null };
+  }
+
   readBrain(
     input: {
       botId: string;
@@ -1308,8 +1630,20 @@ export class BotRuntime {
 
     this.botStore.ensureBotDir(bot.id);
     const soulMarkdown = this.botStore.readSoul(bot.id);
+    const agentsFile = this.botStore.readAgents(bot.id);
+    const agentsMarkdown = agentsFile.exists
+      ? agentsFile.content
+      : getDefaultAgentsMarkdown(bot.templateId);
+    const agentsIsDefault = !agentsFile.exists;
+    const userMarkdown = this.botStore.readUserOverride(bot.id);
+    const inheritedProfile = this.resolveBotInheritedProfile(bot);
     const core = this.botStore.readCoreMemory(bot.id);
-    const memoryDocs = this.botStore.listArchiveMemories(bot.id);
+    const memAccess = this.resolveRuntimeMemoryAccess(bot, input.actorMemberId);
+    const memoryDocs = this.botStore.listArchiveMemories(bot.id, {
+      includePrivate: memAccess.allowPrivate,
+      allowedPrivateMemberId: memAccess.memberId,
+    });
+    const knowledgeDocs = this.listAccessibleKnowledgeDocs(bot);
     const rawThreads = this.memoryStore.listThreads(bot.id);
     const evaluated = this.evaluateThreadsAndRuntimeStatus(
       bot,
@@ -1329,9 +1663,16 @@ export class BotRuntime {
       hostId: this.getHostId(),
       canEdit: canMemberEditBot(bot, input.actorMemberId),
       soulMarkdown,
+      agentsMarkdown,
+      agentsIsDefault,
+      userMarkdown,
+      inheritedProfileScope: inheritedProfile.scope,
+      inheritedProfileId: inheritedProfile.targetId,
+      inheritedProfileMarkdown: inheritedProfile.markdown,
       coreMemoryMarkdown: core.content,
       coreMemoryBytes: core.bytes,
       memoryDocs,
+      knowledgeDocs,
       mcpTemplates: this.botStore.listMcpTemplates(),
       configuredSecretKeys: this.secretStore.listBotSecretKeys(),
       threads: evaluated.threads,
@@ -1385,11 +1726,25 @@ export class BotRuntime {
       const finalMarkdown = input.editedMarkdown ?? existing.proposedMarkdown;
       if (existing.target === "soul") {
         this.botStore.writeSoul(bot.id, finalMarkdown);
+      } else if (existing.target === "agents") {
+        this.botStore.writeAgents(bot.id, finalMarkdown);
+      } else if (existing.target === "knowledge") {
+        const targetPath = existing.targetPath || "knowledge/evolved-note.md";
+        this.botStore.writeKnowledgeDoc("bot", targetPath, finalMarkdown, bot.id);
       } else {
         if (!existing.skillId) {
           throw new Error(`Evolution proposal '${input.proposalId}' is missing skillId`);
         }
-        this.botStore.writePrivateSkill(bot.id, existing.skillId, finalMarkdown);
+        if (existing.targetPath && existing.targetPath !== "SKILL.md") {
+          this.botStore.writePrivateSkillReference(
+            bot.id,
+            existing.skillId,
+            existing.targetPath,
+            finalMarkdown,
+          );
+        } else {
+          this.botStore.writePrivateSkill(bot.id, existing.skillId, finalMarkdown);
+        }
       }
       const resolved = this.memoryStore.resolveEvolutionProposal({
         proposalId: existing.proposalId,
@@ -1467,10 +1822,11 @@ export class BotRuntime {
     this.assertCanEdit(bot, input.actorMemberId);
 
     let updatedBot = bot;
-    if (input.memoryPolicy) {
+    if (input.memoryPolicy || input.knowledgePolicy) {
       updatedBot = {
         ...bot,
-        memoryPolicy: input.memoryPolicy,
+        ...(input.memoryPolicy ? { memoryPolicy: input.memoryPolicy } : {}),
+        ...(input.knowledgePolicy ? { knowledgePolicy: input.knowledgePolicy } : {}),
         updatedAt: new Date().toISOString(),
       };
       this.botStore.upsertBot(updatedBot);
@@ -1478,6 +1834,12 @@ export class BotRuntime {
 
     if (input.soulMarkdown !== undefined) {
       this.botStore.writeSoul(bot.id, input.soulMarkdown);
+    }
+    if (input.agentsMarkdown !== undefined) {
+      this.botStore.writeAgents(bot.id, input.agentsMarkdown);
+    }
+    if (input.userMarkdown !== undefined) {
+      this.botStore.writeUserOverride(bot.id, input.userMarkdown);
     }
     if (input.coreMemoryMarkdown !== undefined) {
       const saved = this.botStore.writeCoreMemory(
@@ -1493,20 +1855,28 @@ export class BotRuntime {
       );
     }
     if (input.archiveRelPath && input.archiveContent !== undefined) {
-      const saved = this.botStore.writeArchiveMemory(
-        bot.id,
-        input.archiveRelPath,
-        input.archiveContent,
-      );
+      const normalizedRel = normalizeArchiveMemoryRelPath(input.archiveRelPath);
+      const classified = classifyMemoryRelPath(normalizedRel);
+      const actor = input.actorMemberId.trim().toLowerCase();
+      if (classified.scope === "private" && classified.ownerMemberId !== actor) {
+        throw new Error(
+          `Permission denied: cannot write private memory for '@${classified.ownerMemberId}'`,
+        );
+      }
+      const saved = this.botStore.writeArchiveMemory(bot.id, normalizedRel, input.archiveContent);
       this.memoryStore.indexMemoryDoc(bot.id, saved.relPath, input.archiveContent, saved.updatedAt);
     }
 
+    const memAccess = this.resolveRuntimeMemoryAccess(updatedBot, input.actorMemberId);
     const coreAfter = this.botStore.readCoreMemory(bot.id);
     return {
       ok: true,
       bot: updatedBot,
       coreMemoryBytes: coreAfter.bytes,
-      memoryDocs: this.botStore.listArchiveMemories(bot.id),
+      memoryDocs: this.botStore.listArchiveMemories(bot.id, {
+        includePrivate: memAccess.allowPrivate,
+        allowedPrivateMemberId: memAccess.memberId,
+      }),
     };
   }
 
@@ -1516,8 +1886,9 @@ export class BotRuntime {
       throw new Error(`Bot '${input.botId}' not found`);
     }
     this.assertCanView(bot, input.actorMemberId);
+    const access = this.resolveRuntimeMemoryAccess(bot, input.actorMemberId);
     return {
-      hits: this.memoryStore.searchMemory(bot.id, input.query, input.limit),
+      hits: this.memoryStore.searchMemory(bot.id, input.query, input.limit, access),
     };
   }
 
@@ -1527,23 +1898,38 @@ export class BotRuntime {
       throw new Error(`Bot '${input.botId}' not found`);
     }
     this.assertCanEdit(bot, input.actorMemberId);
+    const memAccess = this.resolveRuntimeMemoryAccess(bot, input.actorMemberId);
     if (input.relPath === "MEMORY.md") {
       const saved = this.botStore.writeCoreMemory(bot.id, "", bot.memoryPolicy.coreMemoryMaxBytes);
       this.memoryStore.indexMemoryDoc(bot.id, "MEMORY.md", "", saved.updatedAt);
       return {
         ok: true,
         deleted: true,
-        memoryDocs: this.botStore.listArchiveMemories(bot.id),
+        memoryDocs: this.botStore.listArchiveMemories(bot.id, {
+          includePrivate: memAccess.allowPrivate,
+          allowedPrivateMemberId: memAccess.memberId,
+        }),
       };
     }
-    const deleted = this.botStore.deleteArchiveMemory(bot.id, input.relPath);
+    const normalizedRel = normalizeArchiveMemoryRelPath(input.relPath);
+    const classified = classifyMemoryRelPath(normalizedRel);
+    const actor = input.actorMemberId.trim().toLowerCase();
+    if (classified.scope === "private" && classified.ownerMemberId !== actor) {
+      throw new Error(
+        `Permission denied: cannot delete private memory for '@${classified.ownerMemberId}'`,
+      );
+    }
+    const deleted = this.botStore.deleteArchiveMemory(bot.id, normalizedRel);
     if (deleted) {
-      this.memoryStore.removeMemoryDoc(bot.id, input.relPath);
+      this.memoryStore.removeMemoryDoc(bot.id, normalizedRel);
     }
     return {
       ok: true,
       deleted,
-      memoryDocs: this.botStore.listArchiveMemories(bot.id),
+      memoryDocs: this.botStore.listArchiveMemories(bot.id, {
+        includePrivate: memAccess.allowPrivate,
+        allowedPrivateMemberId: memAccess.memberId,
+      }),
     };
   }
 
@@ -1618,6 +2004,9 @@ export class BotRuntime {
     deterministicId: string;
     title: string;
     randomPrefix: string;
+    kind: "delegation" | "schedule";
+    sourceAgentRef?: string | null;
+    titleSource?: BotThreadTitleSource;
     createdByMemberId: string;
     matchedThread?: BotThreadSummary;
     paseo: PaseoApi | null | undefined;
@@ -1649,6 +2038,9 @@ export class BotRuntime {
       agentId: createdAgentId,
       title: params.title,
       isPrimary: false,
+      kind: params.kind,
+      sourceAgentRef: params.sourceAgentRef ?? null,
+      titleSource: params.titleSource ?? "auto",
       createdByMemberId: params.createdByMemberId,
       createdAt: now,
       lastActivityAt: now,
@@ -1663,11 +2055,7 @@ export class BotRuntime {
     paseo: PaseoApi | null | undefined,
   ): Promise<BotThreadSummary> {
     const dedicatedTitle = `Auto · ${schedule.name}`.slice(0, 120);
-    const deterministicId = `thr_sched_${crypto
-      .createHash("sha256")
-      .update(`${bot.id}:${schedule.id}`)
-      .digest("hex")
-      .slice(0, 12)}`;
+    const deterministicId = computeDedicatedScheduleThreadId(bot.id, schedule.id);
     const activeThreads = this.memoryStore.listThreads(bot.id);
     const matchedThread = activeThreads.find(
       (t) => t.threadId === deterministicId || t.title === dedicatedTitle,
@@ -1677,6 +2065,8 @@ export class BotRuntime {
       deterministicId,
       title: dedicatedTitle,
       randomPrefix: "thr_sched",
+      kind: "schedule",
+      titleSource: "auto",
       createdByMemberId: bot.ownerMemberId,
       matchedThread,
       paseo,
@@ -1687,12 +2077,14 @@ export class BotRuntime {
     bot: BotDefinition;
     callerAgentId: string;
     callerTitle?: string | null;
+    taskSummary?: string | null;
     actorMemberId?: string | null;
     paseo: PaseoApi | null | undefined;
   }): Promise<BotThreadSummary> {
-    const { bot, callerAgentId, callerTitle, actorMemberId, paseo } = params;
+    const { bot, callerAgentId, callerTitle, taskSummary, actorMemberId, paseo } = params;
     const label = callerTitle?.trim() || callerAgentId.slice(0, 8);
-    const delegationTitle = `Delegate · ${label}`.slice(0, 120);
+    const delegationTitle = formatDelegationThreadTitle(label, taskSummary);
+    const sourceAgentRef = `${this.getHostId()}:${callerAgentId}`;
     const deterministicId = `thr_del_${crypto
       .createHash("sha256")
       .update(`${bot.id}:${callerAgentId}`)
@@ -1700,13 +2092,60 @@ export class BotRuntime {
       .slice(0, 12)}`;
     const activeThreads = this.memoryStore.listThreads(bot.id);
     const matchedThread = activeThreads.find(
-      (t) => t.threadId === deterministicId || t.title === delegationTitle,
+      (t) =>
+        t.threadId === deterministicId ||
+        (t.sourceAgentRef &&
+          t.sourceAgentRef === sourceAgentRef &&
+          resolveBotThreadKind(t) === "delegation") ||
+        (t.title === delegationTitle && resolveBotThreadKind(t) === "delegation"),
     );
+    if (matchedThread) {
+      this.memoryStore.setThreadDelegationSettled(matchedThread.threadId, null);
+      return this.memoryStore.getThread(matchedThread.threadId) ?? matchedThread;
+    }
+
+    const existingRow = this.memoryStore.getThread(deterministicId);
+    if (existingRow?.archivedAt && existingRow.archivedReason === "auto_stale") {
+      let agentArchived = false;
+      if (paseo?.agents?.ref) {
+        const refreshed = await paseo.agents
+          .ref(existingRow.agentId)
+          .refresh()
+          .catch(() => null);
+        const hostArchivedAt = refreshed?.agent?.archivedAt ?? null;
+        if (typeof hostArchivedAt === "string" && hostArchivedAt.trim().length > 0) {
+          this.handleManagedAgentArchived(existingRow.agentId, hostArchivedAt);
+          agentArchived = true;
+        }
+      }
+      if (!agentArchived) {
+        const revived = this.memoryStore.reviveAutoStaleThread(existingRow.threadId, {
+          title: delegationTitle,
+          sourceAgentRef,
+          timestamp: new Date().toISOString(),
+        });
+        if (revived) {
+          if (paseo?.agents?.ref) {
+            const ref = paseo.agents.ref(revived.agentId) as {
+              setTitle?: (title: string) => Promise<unknown>;
+            };
+            if (typeof ref?.setTitle === "function") {
+              await ref.setTitle(delegationTitle).catch(() => {});
+            }
+          }
+          return revived;
+        }
+      }
+    }
+
     return this.ensureIsolatedNamedThread({
       bot,
       deterministicId,
       title: delegationTitle,
       randomPrefix: "thr_del",
+      kind: "delegation",
+      sourceAgentRef,
+      titleSource: "auto",
       createdByMemberId: actorMemberId?.trim() || bot.ownerMemberId,
       matchedThread,
       paseo,
@@ -1726,7 +2165,11 @@ export class BotRuntime {
     const activeThreads = this.memoryStore.listThreads(bot.id);
     const allThreads = this.memoryStore.listThreads(bot.id, { includeArchived: true });
     const threadId = `thr_${crypto.randomBytes(6).toString("hex")}`;
-    const baseTitle = input.title?.trim() || `${bot.name} · #${allThreads.length + 1}`;
+    const hasExplicitTitle = typeof input.title === "string" && input.title.trim().length > 0;
+    const baseTitle =
+      hasExplicitTitle && input.title
+        ? input.title.trim()
+        : `${bot.name} · #${allThreads.length + 1}`;
     const activeTitleKeys = new Set(activeThreads.map((t) => t.title.trim().toLowerCase()));
     let title = baseTitle.slice(0, 120);
     if (activeTitleKeys.has(title.toLowerCase())) {
@@ -1770,6 +2213,8 @@ export class BotRuntime {
       agentId,
       title,
       isPrimary,
+      kind: "human",
+      titleSource: !hasExplicitTitle && !isPrimary ? "default" : "user",
       createdByMemberId: input.actorMemberId,
       createdAt: now,
       lastActivityAt: now,
@@ -1807,7 +2252,7 @@ export class BotRuntime {
     }
 
     if (input.title !== undefined) {
-      thread = this.memoryStore.renameThread(thread.threadId, input.title) ?? thread;
+      thread = this.memoryStore.renameThread(thread.threadId, input.title, "user") ?? thread;
       if (paseo?.agents?.ref) {
         const ref = paseo.agents.ref(thread.agentId) as {
           setTitle?: (title: string) => Promise<unknown>;
@@ -1816,6 +2261,10 @@ export class BotRuntime {
           await ref.setTitle(input.title.trim()).catch(() => {});
         }
       }
+    }
+
+    if (input.pinned !== undefined) {
+      thread = this.memoryStore.setThreadPinned(thread.threadId, input.pinned) ?? thread;
     }
 
     if (input.archived === true && !thread.archivedAt) {
@@ -1912,6 +2361,154 @@ export class BotRuntime {
     };
   }
 
+  private isThreadSafeToAutoArchive(
+    thread: BotThreadSummary,
+    liveStates?: Map<string, LiveAgentState>,
+  ): boolean {
+    if (thread.isPrimary || thread.archivedAt) {
+      return false;
+    }
+    if (this.memoryStore.listActiveDelegationsByBotAgentId(thread.agentId).length > 0) {
+      return false;
+    }
+    const st = liveStates?.get(thread.agentId);
+    if (!st) {
+      return true;
+    }
+    const waitingOn = Math.max(
+      st.waitingOn ?? 0,
+      st.localWaitingOn ?? 0,
+      st.backgroundWorkCount ?? 0,
+    );
+    if (
+      (st.pendingPermissions ?? 0) > 0 ||
+      st.requiresAttention === true ||
+      st.status === "running" ||
+      waitingOn > 0
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  async batchArchiveThreads(
+    input: TeamCollabBotsThreadsBatchArchiveInput,
+    paseo: PaseoApi | null | undefined,
+  ): Promise<TeamCollabBotsThreadsBatchArchiveOutput> {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    this.assertCanView(bot, input.actorMemberId);
+
+    let liveStates: Map<string, LiveAgentState> | undefined;
+    let targetIds: string[];
+    if (input.mode.kind === "ids") {
+      targetIds = input.mode.threadIds;
+    } else {
+      const settled = this.memoryStore.listSettledDelegationThreadsForBot(bot.id);
+      if (settled.length > 0) {
+        liveStates = await this.fetchLiveAgentStatusMap(paseo);
+      }
+      targetIds = settled
+        .filter((thr) => this.isThreadSafeToAutoArchive(thr, liveStates))
+        .map((thr) => thr.threadId);
+    }
+
+    if (targetIds.length === 0) {
+      const rawActive = this.memoryStore.listThreads(bot.id);
+      const evaluated = this.evaluateThreadsAndRuntimeStatus(
+        bot,
+        input.actorMemberId,
+        rawActive,
+        liveStates,
+      );
+      return {
+        ok: true,
+        archivedThreadIds: [],
+        failed: [],
+        activeThreads: evaluated.threads,
+        archivedThreads: this.memoryStore.listArchivedThreads(bot.id),
+      };
+    }
+
+    const { archivedThreadIds, failed } = this.memoryStore.archiveThreadsBatch({
+      botId: bot.id,
+      threadIds: targetIds,
+      reason: input.reason ?? "user",
+    });
+
+    if (archivedThreadIds.length > 0) {
+      const latestBot = this.botStore.getBot(bot.id) ?? bot;
+      const remainingRaw = this.memoryStore.listThreads(bot.id);
+      const primaryStillActive = remainingRaw.some(
+        (t) => t.isPrimary || (latestBot.primaryAgentId && t.agentId === latestBot.primaryAgentId),
+      );
+      if (!primaryStillActive) {
+        const nextPrimary = remainingRaw[0] ?? null;
+        if (nextPrimary) {
+          this.memoryStore.promotePrimaryThread(bot.id, nextPrimary.threadId);
+        }
+        this.botStore.upsertBot({
+          ...latestBot,
+          primaryAgentId: nextPrimary ? nextPrimary.agentId : null,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    }
+
+    const rawActive = this.memoryStore.listThreads(bot.id);
+    const evaluated = this.evaluateThreadsAndRuntimeStatus(
+      this.botStore.getBot(bot.id) ?? bot,
+      input.actorMemberId,
+      rawActive,
+      liveStates,
+    );
+    return {
+      ok: failed.length === 0,
+      archivedThreadIds,
+      failed,
+      activeThreads: evaluated.threads,
+      archivedThreads: this.memoryStore.listArchivedThreads(bot.id),
+    };
+  }
+
+  async sweepStaleDelegationThreads(
+    paseo: PaseoApi | null | undefined,
+    nowMs: number = Date.now(),
+  ): Promise<{ archivedThreadIds: string[] }> {
+    const cutoffIso = new Date(nowMs - DELEGATION_AUTO_STALE_TTL_MS).toISOString();
+    const candidates = this.memoryStore.findStaleSettledDelegationThreads(cutoffIso, 200);
+    if (candidates.length === 0) {
+      return { archivedThreadIds: [] };
+    }
+    const liveStates = await this.fetchLiveAgentStatusMap(paseo);
+    const byBot = new Map<string, string[]>();
+    for (const candidate of candidates) {
+      if (!this.isThreadSafeToAutoArchive(candidate, liveStates)) {
+        continue;
+      }
+      const bucket = byBot.get(candidate.botId);
+      if (bucket) {
+        bucket.push(candidate.threadId);
+      } else {
+        byBot.set(candidate.botId, [candidate.threadId]);
+      }
+    }
+    const archivedAtIso = new Date(nowMs).toISOString();
+    const archivedThreadIds: string[] = [];
+    for (const [botId, threadIds] of byBot) {
+      const res = this.memoryStore.archiveThreadsBatch({
+        botId,
+        threadIds,
+        reason: "auto_stale",
+        timestamp: archivedAtIso,
+      });
+      archivedThreadIds.push(...res.archivedThreadIds);
+    }
+    return { archivedThreadIds };
+  }
+
   async sendMessage(
     input: TeamCollabBotsSendInput,
     paseo: PaseoApi | null | undefined,
@@ -1952,11 +2549,73 @@ export class BotRuntime {
       thread.threadId,
       now,
     );
+    await this.maybeAutoNameThreadFromMessage({
+      bot,
+      thread,
+      messageText: input.text,
+      paseo,
+    }).catch(() => {});
     return {
       ok: true,
       threadId: thread.threadId,
       agentId: thread.agentId,
     };
+  }
+
+  async maybeAutoNameThreadFromMessage(params: {
+    bot: BotDefinition;
+    thread: BotThreadSummary;
+    messageText: string | null | undefined;
+    paseo?: PaseoApi | null;
+  }): Promise<BotThreadSummary | null> {
+    const latest = this.memoryStore.getThread(params.thread.threadId) ?? params.thread;
+    if (
+      latest.isPrimary ||
+      latest.archivedAt ||
+      resolveBotThreadKind(latest) !== "human" ||
+      (latest.titleSource ?? "user") !== "default"
+    ) {
+      return null;
+    }
+    const autoTitle = formatAutoThreadTitleFromMessage(params.messageText ?? "");
+    if (!autoTitle) {
+      return null;
+    }
+    const updated = this.memoryStore.renameThread(latest.threadId, autoTitle, "auto");
+    if (updated && params.paseo?.agents?.ref) {
+      const ref = params.paseo.agents.ref(updated.agentId) as {
+        setTitle?: (title: string) => Promise<unknown>;
+      };
+      if (typeof ref?.setTitle === "function") {
+        await ref.setTitle(autoTitle).catch(() => {});
+      }
+    }
+    return updated;
+  }
+
+  maybeAdoptHostThreadTitle(params: {
+    bot: BotDefinition;
+    thread: BotThreadSummary;
+    hostTitle: string | null | undefined;
+  }): BotThreadSummary | null {
+    const latest = this.memoryStore.getThread(params.thread.threadId) ?? params.thread;
+    if (latest.isPrimary || latest.archivedAt || resolveBotThreadKind(latest) !== "human") {
+      return null;
+    }
+    const source = latest.titleSource ?? "user";
+    if (source !== "auto" && source !== "default") {
+      return null;
+    }
+    const candidate =
+      typeof params.hostTitle === "string" ? params.hostTitle.trim().slice(0, 120) : "";
+    if (
+      !candidate ||
+      candidate === latest.title ||
+      isBotThreadPlaceholderTitle(candidate, params.bot.name)
+    ) {
+      return null;
+    }
+    return this.memoryStore.renameThread(latest.threadId, candidate, "auto");
   }
 
   private async sendMarkedTextWithQueueFallback(
@@ -2225,6 +2884,320 @@ export class BotRuntime {
     return { ok: true, deleted, skills: summaries };
   }
 
+  readPrivateSkillFile(input: TeamCollabBotsSkillFileReadInput) {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    this.assertCanView(bot, input.actorMemberId);
+    const bundle = this.botStore.listPrivateSkillBundleFiles(bot.id, input.skillId);
+    const rel = input.relPath?.trim() || "SKILL.md";
+    if (rel === "SKILL.md") {
+      const content = this.botStore.readPrivateSkill(bot.id, input.skillId);
+      return {
+        found: content !== null,
+        skillId: input.skillId,
+        relPath: "SKILL.md",
+        content: content ?? "",
+        ...bundle,
+      };
+    }
+    const normalized = normalizeSkillReferenceRelPath(rel);
+    const content = this.botStore.readPrivateSkillReference(bot.id, input.skillId, normalized);
+    return {
+      found: content !== null,
+      skillId: input.skillId,
+      relPath: normalized,
+      content: content ?? "",
+      ...bundle,
+    };
+  }
+
+  savePrivateSkillFile(input: TeamCollabBotsSkillFileSaveInput) {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    this.assertCanEdit(bot, input.actorMemberId);
+    const rel = input.relPath.trim();
+    if (rel === "SKILL.md") {
+      this.botStore.writePrivateSkill(bot.id, input.skillId, input.content);
+    } else {
+      this.botStore.writePrivateSkillReference(bot.id, input.skillId, rel, input.content);
+    }
+    const { summaries } = resolveBotSkills(bot, this.botStore, this.hostSkillRoots);
+    return { ok: true, skills: summaries };
+  }
+
+  deletePrivateSkillFile(input: TeamCollabBotsSkillFileDeleteInput) {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    this.assertCanEdit(bot, input.actorMemberId);
+    const rel = input.relPath.trim();
+    if (rel === "SKILL.md") {
+      throw new Error("Use skill_delete to delete the entire skill package");
+    }
+    const deleted = this.botStore.deletePrivateSkillReference(bot.id, input.skillId, rel);
+    const { summaries } = resolveBotSkills(bot, this.botStore, this.hostSkillRoots);
+    return { ok: true, deleted, skills: summaries };
+  }
+
+  getProfile(input: TeamCollabBotsProfileGetInput) {
+    const targetId = normalizeProfileId(input.targetId);
+    const actor =
+      typeof input.actorMemberId === "string" ? input.actorMemberId.trim().toLowerCase() : "";
+    if (input.scope === "member") {
+      if (!actor || actor !== targetId) {
+        throw new Error(`Permission denied: cannot read profile for member '@${targetId}'`);
+      }
+      const res = this.botStore.readMemberProfile(targetId);
+      return {
+        scope: "member" as const,
+        targetId,
+        markdown: res.markdown,
+        updatedAt: res.updatedAt,
+        canEdit: true,
+      };
+    }
+    const roster = this.getRosterMembers();
+    const memberTeams = this.getMemberTeams(actor).map((team) => team.trim().toLowerCase());
+    const canAccessTeam =
+      roster.length === 0 ||
+      targetId === "default" ||
+      (Boolean(actor) && memberTeams.includes(targetId));
+    if (!canAccessTeam) {
+      throw new Error(`Permission denied: cannot access team profile '${targetId}'`);
+    }
+    const res = this.botStore.readTeamProfile(targetId);
+    return {
+      scope: "team" as const,
+      targetId,
+      markdown: res.markdown,
+      updatedAt: res.updatedAt,
+      canEdit: Boolean(actor) && canAccessTeam,
+    };
+  }
+
+  saveProfile(input: TeamCollabBotsProfileSaveInput) {
+    const targetId = normalizeProfileId(input.targetId);
+    const actor = input.actorMemberId.trim().toLowerCase();
+    if (!actor) {
+      throw new Error("actorMemberId is required");
+    }
+    if (input.scope === "member") {
+      if (actor !== targetId) {
+        throw new Error(`Permission denied: cannot modify profile for member '@${targetId}'`);
+      }
+      const saved = this.botStore.writeMemberProfile(targetId, input.markdown);
+      return {
+        ok: true,
+        scope: "member" as const,
+        targetId,
+        markdown: saved.markdown,
+        updatedAt: saved.updatedAt,
+      };
+    }
+    const roster = this.getRosterMembers();
+    const memberTeams = this.getMemberTeams(actor).map((team) => team.trim().toLowerCase());
+    const canEditTeam =
+      roster.length === 0 || targetId === "default" || memberTeams.includes(targetId);
+    if (!canEditTeam) {
+      throw new Error(`Permission denied: cannot modify team profile '${targetId}'`);
+    }
+    const saved = this.botStore.writeTeamProfile(targetId, input.markdown);
+    return {
+      ok: true,
+      scope: "team" as const,
+      targetId,
+      markdown: saved.markdown,
+      updatedAt: saved.updatedAt,
+    };
+  }
+
+  readKnowledge(input: TeamCollabBotsKnowledgeReadInput) {
+    let bot: BotDefinition | null = null;
+    if (input.scope === "bot") {
+      if (!input.botId) {
+        throw new Error("botId is required for bot-scoped knowledge");
+      }
+      bot = this.botStore.getBot(input.botId);
+      if (!bot) {
+        throw new Error(`Bot '${input.botId}' not found`);
+      }
+      this.assertCanView(bot, input.actorMemberId);
+    } else if (input.botId) {
+      bot = this.botStore.getBot(input.botId);
+      if (bot) {
+        this.assertCanView(bot, input.actorMemberId);
+      }
+    }
+    const normalized = normalizeKnowledgeRelPath(input.relPath);
+    const loaded = this.botStore.readKnowledgeDoc(
+      input.scope,
+      normalized,
+      input.scope === "bot" ? bot?.id : undefined,
+    );
+    return {
+      found: loaded !== null,
+      scope: input.scope,
+      relPath: normalized,
+      title: loaded?.title ?? normalized,
+      whenToUse: loaded?.whenToUse ?? "",
+      content: loaded?.content ?? "",
+      updatedAt: loaded?.updatedAt ?? null,
+    };
+  }
+
+  private resolveKnowledgeMutationBot(
+    scope: "shared" | "bot",
+    botId: string | undefined,
+    actorMemberId: string,
+  ): BotDefinition | null {
+    if (scope === "bot") {
+      if (!botId) {
+        throw new Error("botId is required for bot-scoped knowledge");
+      }
+      const bot = this.botStore.getBot(botId);
+      if (!bot) {
+        throw new Error(`Bot '${botId}' not found`);
+      }
+      this.assertCanEdit(bot, actorMemberId);
+      return bot;
+    }
+    const actor = actorMemberId.trim().toLowerCase();
+    if (!actor) {
+      throw new Error("actorMemberId is required");
+    }
+    if (botId) {
+      const bot = this.botStore.getBot(botId);
+      if (bot) {
+        this.assertCanEdit(bot, actorMemberId);
+        return bot;
+      }
+    }
+    const roster = this.getRosterMembers();
+    if (
+      roster.length > 0 &&
+      !roster.some((m) => m.enabled !== false && m.id.trim().toLowerCase() === actor)
+    ) {
+      throw new Error(`Permission denied: unknown roster member '@${actor}'`);
+    }
+    return null;
+  }
+
+  saveKnowledge(input: TeamCollabBotsKnowledgeSaveInput) {
+    const bot = this.resolveKnowledgeMutationBot(input.scope, input.botId, input.actorMemberId);
+    const doc = this.botStore.writeKnowledgeDoc(
+      input.scope,
+      input.relPath,
+      input.content,
+      input.scope === "bot" ? bot?.id : undefined,
+    );
+    const knowledgeDocs = bot
+      ? this.listAllLocalKnowledgeDocs(bot.id)
+      : this.botStore.listSharedKnowledge();
+    return { ok: true, doc, knowledgeDocs };
+  }
+
+  deleteKnowledge(input: TeamCollabBotsKnowledgeDeleteInput) {
+    const bot = this.resolveKnowledgeMutationBot(input.scope, input.botId, input.actorMemberId);
+    const deleted = this.botStore.deleteKnowledgeDoc(
+      input.scope,
+      input.relPath,
+      input.scope === "bot" ? bot?.id : undefined,
+    );
+    const knowledgeDocs = bot
+      ? this.listAllLocalKnowledgeDocs(bot.id)
+      : this.botStore.listSharedKnowledge();
+    return { ok: true, deleted, knowledgeDocs };
+  }
+
+  foldDailyMemories(input: TeamCollabBotsMemoryFoldInput) {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    this.assertCanEdit(bot, input.actorMemberId);
+
+    const dailies = this.botStore.readRecentDailyMemories(bot.id, input.days);
+    const coreBefore = this.botStore.readCoreMemory(bot.id).content;
+    const existingSet = new Set(
+      coreBefore
+        .split(/\r?\n/)
+        .map((line) =>
+          line
+            .replace(/^[-*]\s+/, "")
+            .trim()
+            .toLowerCase(),
+        )
+        .filter((line) => line.length > 0),
+    );
+
+    const novelLines: string[] = [];
+    const foldedFiles: string[] = [];
+    for (const daily of dailies) {
+      foldedFiles.push(daily.relPath);
+      for (const rawLine of daily.content.split(/\r?\n/)) {
+        const trimmed = rawLine.trim();
+        if (!trimmed || trimmed.startsWith("#")) continue;
+        const normalized = trimmed.replace(/^[-*]\s+/, "").trim();
+        if (!normalized) continue;
+        const key = normalized.toLowerCase();
+        if (existingSet.has(key)) continue;
+        existingSet.add(key);
+        novelLines.push(`- [${daily.date}] ${normalized}`);
+      }
+    }
+
+    let nextCore = coreBefore;
+    if (novelLines.length > 0) {
+      const base = coreBefore.trimEnd();
+      const block = novelLines.join("\n");
+      nextCore = base.length > 0 ? `${base}\n\n${block}\n` : `# Core Memory\n\n${block}\n`;
+      const savedCore = this.botStore.writeCoreMemory(
+        bot.id,
+        nextCore,
+        bot.memoryPolicy.coreMemoryMaxBytes,
+      );
+      this.memoryStore.indexMemoryDoc(bot.id, "MEMORY.md", nextCore, savedCore.updatedAt);
+    }
+
+    if (input.archiveFoldedDaily && dailies.length > 0) {
+      const ym = dailies[0]?.date.slice(0, 7) || new Date().toISOString().slice(0, 7);
+      const topicRel = normalizeArchiveMemoryRelPath(`memory/topics/folded-${ym}.md`);
+      const existingTopic = this.botStore.readArchiveMemory(bot.id, topicRel)?.content ?? "";
+      const archiveSegments = dailies.map((d) => `## ${d.date}\n${d.content.trim()}`);
+      const nextTopic =
+        existingTopic.trim().length > 0
+          ? `${existingTopic.trimEnd()}\n\n${archiveSegments.join("\n\n")}\n`
+          : `# Folded Daily Logs (${ym})\n\n${archiveSegments.join("\n\n")}\n`;
+      const savedTopic = this.botStore.writeArchiveMemory(bot.id, topicRel, nextTopic);
+      this.memoryStore.indexMemoryDoc(bot.id, savedTopic.relPath, nextTopic, savedTopic.updatedAt);
+
+      for (const daily of dailies) {
+        if (this.botStore.deleteArchiveMemory(bot.id, daily.relPath)) {
+          this.memoryStore.removeMemoryDoc(bot.id, daily.relPath);
+        }
+      }
+    }
+
+    const coreAfter = this.botStore.readCoreMemory(bot.id);
+    const memAccess = this.resolveRuntimeMemoryAccess(bot, input.actorMemberId);
+    return {
+      ok: true,
+      foldedFiles,
+      appendedLines: novelLines.length,
+      coreMemoryBytes: coreAfter.bytes,
+      coreMemoryMarkdown: coreAfter.content,
+      memoryDocs: this.botStore.listArchiveMemories(bot.id, {
+        includePrivate: memAccess.allowPrivate,
+        allowedPrivateMemberId: memAccess.memberId,
+      }),
+    };
+  }
+
   async testWebhookChannel(input: TeamCollabBotsWebhookTestInput) {
     const bot = this.botStore.getBot(input.botId);
     if (!bot) {
@@ -2354,11 +3327,13 @@ export class BotRuntime {
   private resolveBotMcpServers(bot: BotDefinition): {
     mcpServers: Record<string, ProviderMcpServerConfig>;
     externalMemoryMcpNames: string[];
+    externalKnowledgeMcpNames: string[];
     attachedMcpServers: BotAttachedMcpSummary[];
   } {
     const templatesById = new Map(this.botStore.listMcpTemplates().map((tpl) => [tpl.id, tpl]));
     const mcpServers: Record<string, ProviderMcpServerConfig> = {};
     const externalMemoryMcpNames: string[] = [];
+    const externalKnowledgeMcpNames: string[] = [];
     const attachedMcpServers: BotAttachedMcpSummary[] = [];
 
     for (const binding of bot.mcpBindings) {
@@ -2389,9 +3364,21 @@ export class BotRuntime {
       if (isDesignatedMemoryMcp) {
         externalMemoryMcpNames.push(baseEntry.name || baseEntry.id);
       }
+
+      const isDesignatedKnowledgeMcp =
+        effectiveRole === "knowledge" ||
+        (!binding.templateId && (bot.knowledgePolicy?.externalMcpIds ?? []).includes(baseEntry.id));
+      if (isDesignatedKnowledgeMcp) {
+        externalKnowledgeMcpNames.push(baseEntry.name || baseEntry.id);
+      }
     }
 
-    return { mcpServers, externalMemoryMcpNames, attachedMcpServers };
+    return {
+      mcpServers,
+      externalMemoryMcpNames,
+      externalKnowledgeMcpNames,
+      attachedMcpServers,
+    };
   }
 
   async handleAgentOpenBefore(
@@ -2410,8 +3397,21 @@ export class BotRuntime {
 
     this.botStore.ensureBotDir(bot.id);
     const soulMarkdown = this.botStore.readSoul(bot.id);
+    const agentsFile = this.botStore.readAgents(bot.id);
+    const agentsMarkdown = agentsFile.exists
+      ? agentsFile.content
+      : getDefaultAgentsMarkdown(bot.templateId);
+    const inheritedProfile = this.resolveBotInheritedProfile(bot);
+    const rosterLine = this.buildTeamRosterSummaryLine(bot);
+    const effectiveProfileMarkdown = [inheritedProfile.markdown.trim(), rosterLine]
+      .filter((part) => part.length > 0)
+      .join("\n\n");
+    const userOverrideMarkdown = this.botStore.readUserOverride(bot.id);
     const coreMemory = this.botStore.readCoreMemory(bot.id);
-    const { mcpServers, externalMemoryMcpNames, attachedMcpServers } =
+    const recentDailyDays = bot.memoryPolicy.recentDailyDays ?? 1;
+    const recentDailyMemories = this.botStore.readRecentDailyMemories(bot.id, recentDailyDays);
+    const knowledgeDocs = this.listAccessibleKnowledgeDocs(bot);
+    const { mcpServers, externalMemoryMcpNames, externalKnowledgeMcpNames, attachedMcpServers } =
       this.resolveBotMcpServers(bot);
 
     const reqCapabilities = (
@@ -2434,6 +3434,12 @@ export class BotRuntime {
       ? resolveBotSkills(bot, this.botStore, this.hostSkillRoots)
       : { promptBlock: null };
 
+    const reqAgentId =
+      typeof (payload.request as { agentId?: unknown }).agentId === "string"
+        ? (payload.request as { agentId: string }).agentId
+        : null;
+    const threadMemoryAccess = this.resolveThreadMemoryAccess(bot, botMeta.threadId, reqAgentId);
+
     let writePolicyLine = "AUTO (autonomous workspace/agent orchestration permitted within scope)";
     if (bot.guardrails.writePolicy === "confirm") {
       writePolicyLine =
@@ -2455,17 +3461,24 @@ export class BotRuntime {
       ? buildBotPromptInstructions({
           bot,
           soulMarkdown,
+          agentsMarkdown,
+          profileMarkdown: effectiveProfileMarkdown,
+          userOverrideMarkdown,
           coreMemoryMarkdown: coreMemory.content,
+          recentDailyMemories,
+          knowledgeDocs,
+          externalKnowledgeMcpNames,
           externalMemoryMcpNames,
           attachedMcpServers: allowMcp ? attachedMcpServers : [],
           skillsPromptBlock,
           guardrailPromptBlock,
+          privateMemoryIsolatedNotice: bot.scope === "team" && !threadMemoryAccess.allowPrivate,
         })
       : null;
 
     const memoryTools = allowTools
       ? this.memoryStore
-          .createBotMemoryTools(bot.id, bot.memoryPolicy)
+          .createBotMemoryTools(bot.id, bot.memoryPolicy, threadMemoryAccess)
           .filter((tool) => !disabledTools.has(tool.name))
       : [];
 

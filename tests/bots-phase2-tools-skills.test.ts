@@ -578,14 +578,32 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     expect(whTest.ok).toBe(true);
     expect(whTest.statusCode).toBe(200);
 
-    // Private skill size truncation > 16KB
+    // Private skill uses progressive indexing by default (no 16KB prompt truncation) and caps always_load > 16KB
     botStore.writePrivateSkill("conductor", "huge-skill", "x".repeat(20_000));
+    const progressivePrompt = resolveBotSkills(
+      runtime.readBrain({ botId: "conductor", actorMemberId: "jerry" }).bot,
+      botStore,
+      [hostSkillRoot],
+    );
+    expect(progressivePrompt.promptBlock).toContain("bot_skill_read");
+    expect(progressivePrompt.promptBlock).not.toContain("...(truncated)");
+
+    botStore.writePrivateSkill(
+      "conductor",
+      "huge-skill",
+      `---\nname: huge-skill\nalways_load: true\n---\n${"x".repeat(20_000)}`,
+    );
     const resolvedPrompt = resolveBotSkills(
       runtime.readBrain({ botId: "conductor", actorMemberId: "jerry" }).bot,
       botStore,
       [hostSkillRoot],
     );
     expect(resolvedPrompt.promptBlock).toContain("...(truncated)");
+    runtime.deletePrivateSkill({
+      botId: "conductor",
+      actorMemberId: "jerry",
+      skillId: "huge-skill",
+    });
 
     const delSkill = runtime.deletePrivateSkill({
       botId: "conductor",

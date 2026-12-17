@@ -30,7 +30,11 @@ import {
 import type { AttributionGuard } from "./attribution-guard.js";
 import type { BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
-import type { BotStore } from "./bot-store.js";
+import {
+  normalizeKnowledgeRelPath,
+  normalizeSkillReferenceRelPath,
+  type BotStore,
+} from "./bot-store.js";
 import {
   addWorkspaceHandoffAnnotation as runSharedWorkspaceHandoffAnnotation,
   executeWorkspaceHandoff as runSharedWorkspaceHandoff,
@@ -2154,27 +2158,222 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
     tools.push(workDigestTool);
   }
 
+  if (botStore) {
+    const knowledgeListTool = defineAgentTool({
+      name: "bot_knowledge_list",
+      title: "List Read-Only Knowledge Docs",
+      description:
+        "List available read-only reference documents under shared and bot knowledge/ with titles and when_to_use hints.",
+      input: z.object({}),
+      execute: () => {
+        const liveBot = getLiveBot();
+        const mode = liveBot.knowledgePolicy?.mode ?? "local";
+        if (mode === "hub") {
+          return {
+            text: "Knowledge mode is set to 'hub'; query your external knowledge MCP instead.",
+            structuredContent: { docs: [] },
+          };
+        }
+        const shared =
+          liveBot.knowledgePolicy?.includeHostShared !== false
+            ? botStore.listSharedKnowledge()
+            : [];
+        const privateDocs = botStore.listBotKnowledge(liveBot.id);
+        const docs = [...shared, ...privateDocs];
+        if (docs.length === 0) {
+          return {
+            text: "No local read-only knowledge documents found.",
+            structuredContent: { docs },
+          };
+        }
+        const summary = docs
+          .map(
+            (doc) =>
+              `- [${doc.scope}] ${doc.relPath}${doc.whenToUse ? ` (when: ${doc.whenToUse})` : ""}`,
+          )
+          .join("\n");
+        return { text: summary, structuredContent: { docs } };
+      },
+    });
+
+    const knowledgeReadTool = defineAgentTool({
+      name: "bot_knowledge_read",
+      title: "Read Knowledge Document",
+      description:
+        "Read a read-only reference document from shared host knowledge or this bot's knowledge/ directory.",
+      input: z.object({
+        scope: z.enum(["shared", "bot"]).default("bot"),
+        relPath: z
+          .string()
+          .trim()
+          .min(1)
+          .max(200)
+          .describe("Relative path such as 'knowledge/architecture.md'."),
+      }),
+      execute: ({ scope, relPath }) => {
+        const liveBot = getLiveBot();
+        if ((liveBot.knowledgePolicy?.mode ?? "local") === "hub") {
+          return {
+            isError: true,
+            text: "Local knowledge is disabled when knowledgePolicy.mode is 'hub'.",
+          };
+        }
+        if (scope === "shared" && liveBot.knowledgePolicy?.includeHostShared === false) {
+          return {
+            isError: true,
+            text: "Shared host knowledge is disabled for this bot.",
+          };
+        }
+        const normalized = normalizeKnowledgeRelPath(relPath);
+        const doc = botStore.readKnowledgeDoc(
+          scope,
+          normalized,
+          scope === "bot" ? liveBot.id : undefined,
+        );
+        if (!doc) {
+          return {
+            isError: true,
+            text: `Knowledge document not found: [${scope}] ${normalized}`,
+          };
+        }
+        return {
+          text: doc.content,
+          structuredContent: doc,
+        };
+      },
+    });
+
+    const skillReadTool = defineAgentTool({
+      name: "bot_skill_read",
+      title: "Read Private Skill Package",
+      description:
+        "Read a private skill package's SKILL.md or references/*.md file on demand, and inspect its bundle file list.",
+      input: z.object({
+        skillId: BotIdSchema,
+        relPath: z
+          .string()
+          .trim()
+          .min(1)
+          .max(200)
+          .optional()
+          .describe("Defaults to 'SKILL.md'. Pass 'references/<file>.md' to read a reference."),
+      }),
+      execute: ({ skillId, relPath }) => {
+        const liveBot = getLiveBot();
+        const targetRel = relPath?.trim() || "SKILL.md";
+        if (targetRel === "SKILL.md") {
+          const content = botStore.readPrivateSkill(liveBot.id, skillId);
+          if (content === null) {
+            return { isError: true, text: `Private skill not found: ${skillId}` };
+          }
+          const bundle = botStore.listPrivateSkillBundleFiles(liveBot.id, skillId);
+          return {
+            text: content,
+            structuredContent: {
+              skillId,
+              relPath: "SKILL.md",
+              content,
+              ...bundle,
+            },
+          };
+        }
+        const normalizedRef = normalizeSkillReferenceRelPath(targetRel);
+        const content = botStore.readPrivateSkillReference(liveBot.id, skillId, normalizedRef);
+        if (content === null) {
+          return {
+            isError: true,
+            text: `Skill reference not found: ${skillId}/${normalizedRef}`,
+          };
+        }
+        return {
+          text: content,
+          structuredContent: {
+            skillId,
+            relPath: normalizedRef,
+            content,
+          },
+        };
+      },
+    });
+
+    tools.push(knowledgeListTool, knowledgeReadTool, skillReadTool);
+  }
+
   if (botStore && memoryStore) {
     const proposeEvolutionTool = defineAgentTool({
       name: "bot_propose_evolution",
-      title: "Propose SOUL.md or Private Skill Evolution",
+      title: "Propose SOUL, AGENTS, Skill, or Knowledge Evolution",
       description:
-        "Submit a proposed improvement to SOUL.md or a private SKILL.md for human review and 1-click acceptance in Bot Workbench.",
+        "Submit a proposed improvement to SOUL.md, AGENTS.md, a private skill (SKILL.md or references/*.md), or bot knowledge/*.md for human review and approval in Bot Workbench.",
       input: z.object({
         target: BotEvolutionTargetSchema,
         skillId: BotIdSchema.optional(),
+        targetPath: z
+          .string()
+          .trim()
+          .max(200)
+          .optional()
+          .describe(
+            "Optional relative path for target='knowledge' (e.g. 'knowledge/runbook.md') or target='private_skill' (e.g. 'references/guide.md'). scripts/ and profiles/ are forbidden.",
+          ),
         title: z.string().trim().min(1).max(120),
         rationale: z.string().trim().min(1).max(2000),
         proposedMarkdown: z.string().trim().min(1).max(65536),
       }),
       execute: async (input) => {
         const liveBot = getLiveBot();
+        const rawTargetPath = input.targetPath?.trim() ?? "";
+        if (
+          rawTargetPath &&
+          (/\bscripts(?:[\\/]|$)/i.test(rawTargetPath) ||
+            /\bprofiles(?:[\\/]|$)/i.test(rawTargetPath) ||
+            rawTargetPath.includes("..") ||
+            rawTargetPath.includes("\0"))
+        ) {
+          return {
+            text: "Refused: proposals targeting scripts/, shared profiles/, or parent paths are prohibited.",
+            isError: true,
+          };
+        }
+
         if (input.target === "private_skill" && !input.skillId) {
           return {
             text: "skillId is required when target='private_skill'.",
             isError: true,
           };
         }
+
+        let resolvedTargetPath: string | null = null;
+        if (input.target === "knowledge") {
+          const fallbackSlug = input.title
+            .toLowerCase()
+            .replace(/[^a-z0-9._-]+/g, "-")
+            .replace(/^-+|-+$/g, "")
+            .slice(0, 48);
+          const candidate = rawTargetPath || `knowledge/proposed-${fallbackSlug || "note"}.md`;
+          try {
+            resolvedTargetPath = normalizeKnowledgeRelPath(candidate);
+          } catch (err) {
+            return {
+              text: err instanceof Error ? err.message : String(err),
+              isError: true,
+            };
+          }
+        } else if (
+          input.target === "private_skill" &&
+          rawTargetPath &&
+          rawTargetPath !== "SKILL.md"
+        ) {
+          try {
+            resolvedTargetPath = normalizeSkillReferenceRelPath(rawTargetPath);
+          } catch (err) {
+            return {
+              text: err instanceof Error ? err.message : String(err),
+              isError: true,
+            };
+          }
+        }
+
         const pendingCount = memoryStore.countPendingEvolutionProposals(liveBot.id);
         if (pendingCount >= 20) {
           return {
@@ -2187,6 +2386,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           botId: liveBot.id,
           target: input.target,
           skillId: input.target === "private_skill" ? (input.skillId ?? null) : null,
+          targetPath: resolvedTargetPath,
           title: input.title,
           rationale: input.rationale,
           proposedMarkdown: input.proposedMarkdown,
@@ -2201,6 +2401,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             proposalId: proposal.proposalId,
             target: proposal.target,
             skillId: proposal.skillId,
+            targetPath: proposal.targetPath ?? null,
           }),
         });
         return {

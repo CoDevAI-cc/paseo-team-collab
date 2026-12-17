@@ -61,14 +61,25 @@ import {
   teamCollabBotsEvolutionResolveRpc,
   teamCollabBotsGetRpc,
   teamCollabBotsGuardrailResetRpc,
+  teamCollabBotsInboxRpc,
+  teamCollabBotsKnowledgeDeleteRpc,
+  teamCollabBotsKnowledgeReadRpc,
+  teamCollabBotsKnowledgeSaveRpc,
   teamCollabBotsListRpc,
   teamCollabBotsMarkReadRpc,
   teamCollabBotsMemoryDeleteRpc,
+  teamCollabBotsMemoryFoldRpc,
   teamCollabBotsMemorySearchRpc,
+  teamCollabBotsProfileGetRpc,
+  teamCollabBotsProfileSaveRpc,
   teamCollabBotsSendRpc,
   teamCollabBotsSkillDeleteRpc,
+  teamCollabBotsSkillFileDeleteRpc,
+  teamCollabBotsSkillFileReadRpc,
+  teamCollabBotsSkillFileSaveRpc,
   teamCollabBotsSkillSaveRpc,
   teamCollabBotsThreadCreateRpc,
+  teamCollabBotsThreadsBatchArchiveRpc,
   teamCollabBotsThreadUpdateRpc,
   teamCollabBotsTriggerRunRpc,
   teamCollabBotsUpdateRpc,
@@ -799,6 +810,8 @@ export default function contribute(
     executeWorkspaceHandoff: runWorkspaceHandoff,
     addWorkspaceHandoffAnnotation: runWorkspaceHandoffAnnotation,
   });
+  const STALE_DELEGATION_SWEEP_INTERVAL_MS = 30 * 60_000;
+  let lastStaleSweepMs = 0;
   botScheduler = new BotScheduler({
     botStore,
     memoryStore: botMemoryStore,
@@ -808,6 +821,17 @@ export default function contribute(
     getHostId: () => cachedHostId ?? "local",
     onTick: async (paseo, nowMs) => {
       await checkPendingPermissionWaiting(paseo, nowMs);
+      if (
+        lastStaleSweepMs === 0 ||
+        nowMs - lastStaleSweepMs >= STALE_DELEGATION_SWEEP_INTERVAL_MS
+      ) {
+        lastStaleSweepMs = nowMs;
+        try {
+          await botRuntime.sweepStaleDelegationThreads(paseo, nowMs);
+        } catch (err) {
+          console.warn("[TeamCollab] Stale delegation sweep failed:", err);
+        }
+      }
     },
   });
   botScheduler.start(() => latestPaseo);
@@ -1891,6 +1915,12 @@ export default function contribute(
     await resolveHostIdentity(paseo);
     return botRuntime.listBots(input?.actorMemberId ?? null, paseo);
   });
+  server.handle(teamCollabBotsInboxRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(paseo);
+    return botRuntime.getBotInbox(input, paseo);
+  });
   server.handle(teamCollabBotsGetRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     await initialSettingsReady;
@@ -1983,6 +2013,42 @@ export default function contribute(
     await initialSettingsReady;
     return botRuntime.deletePrivateSkill(input);
   });
+  server.handle(teamCollabBotsSkillFileReadRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.readPrivateSkillFile(input);
+  });
+  server.handle(teamCollabBotsSkillFileSaveRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.savePrivateSkillFile(input);
+  });
+  server.handle(teamCollabBotsSkillFileDeleteRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.deletePrivateSkillFile(input);
+  });
+  server.handle(teamCollabBotsProfileGetRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.getProfile(input);
+  });
+  server.handle(teamCollabBotsProfileSaveRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.saveProfile(input);
+  });
+  server.handle(teamCollabBotsKnowledgeReadRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.readKnowledge(input);
+  });
+  server.handle(teamCollabBotsKnowledgeSaveRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.saveKnowledge(input);
+  });
+  server.handle(teamCollabBotsKnowledgeDeleteRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.deleteKnowledge(input);
+  });
+  server.handle(teamCollabBotsMemoryFoldRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.foldDailyMemories(input);
+  });
   server.handle(teamCollabBotsTriggerRunRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     await initialSettingsReady;
@@ -2006,6 +2072,12 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(paseo);
     return botRuntime.updateThread(input, paseo);
+  });
+  server.handle(teamCollabBotsThreadsBatchArchiveRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(paseo);
+    return botRuntime.batchArchiveThreads(input, paseo);
   });
   server.handle(teamCollabBotsEvolutionResolveRpc, async (input) => {
     await initialSettingsReady;
@@ -2844,6 +2916,24 @@ export default function contribute(
             });
           } catch {
             // Ignore thread turn completion persistence errors
+          }
+          try {
+            const activeThread = botMemoryStore.getThread(activeThreadId);
+            if (activeThread) {
+              const named = await botRuntime.maybeAutoNameThreadFromMessage({
+                bot: managedBot,
+                thread: activeThread,
+                messageText: artifacts.promptExtractText ?? artifacts.promptPreview,
+                paseo: context.paseo,
+              });
+              botRuntime.maybeAdoptHostThreadTitle({
+                bot: managedBot,
+                thread: named ?? activeThread,
+                hostTitle: snapTitle,
+              });
+            }
+          } catch {
+            // Ignore auto-naming / host title adoption errors
           }
         }
         const resolvedProvider =

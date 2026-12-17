@@ -39,7 +39,13 @@ interface EphemeralOptimizerHandle {
 
 const FIELD_GUIDANCE: Record<TextOptimizeFieldKind, string> = {
   bot_soul:
-    "Markdown system persona (SOUL.md) defining role identity, responsibilities, guardrails, communication style, and decision boundaries. Output clean Markdown headings & concise bullet points.",
+    "Markdown system persona (SOUL.md) defining role identity, communication tone, values, and behavioral boundaries. Output clean Markdown headings & concise bullet points.",
+  bot_agents:
+    "Markdown operating manual (AGENTS.md) defining boot routines, collaboration rules, tool usage conventions, and output format. Keep rules concrete, ordered, and unambiguous.",
+  bot_profile:
+    "Markdown human or team collaboration profile (preferences, timezone, responsibilities, technical stack, communication rules). Keep concise and factual.",
+  bot_knowledge:
+    "Read-only reference knowledge doc (include optional YAML frontmatter with title and when_to_use, followed by crisp factual architecture/runbook sections).",
   bot_core_memory:
     "Curated core memory (MEMORY.md) injected into every prompt. Merge duplicates, remove stale noise, keep crisp bullet points grouped by topic, and obey the byte limit.",
   bot_memory_note:
