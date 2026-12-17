@@ -12,11 +12,18 @@ import {
   BotGuardrailStatusSchema,
   BotGuardrailsSchema,
   BotIdSchema,
+  BotInboxActivityItemSchema,
+  BotInboxEvolutionItemSchema,
+  BotInboxNeedsInputItemSchema,
+  BotKnowledgeDocSummarySchema,
+  BotKnowledgePolicySchema,
+  BotKnowledgeScopeSchema,
   BotMcpBindingSchema,
   BotMcpServerEntrySchema,
   BotMcpTransportSchema,
   BotMemoryDocSummarySchema,
   BotMemoryPolicySchema,
+  BotProfileScopeSchema,
   BotRuntimeSummarySchema,
   BotScheduleSchema,
   BotScopeSchema,
@@ -49,6 +56,25 @@ export const teamCollabBotsListRpc = defineRpc({
 });
 export type TeamCollabBotsListInput = z.infer<typeof teamCollabBotsListRpc.input>;
 export type TeamCollabBotsListOutput = z.infer<typeof teamCollabBotsListRpc.output>;
+
+export const teamCollabBotsInboxRpc = defineRpc({
+  name: "team_collab.bots.inbox.request",
+  input: z
+    .object({
+      actorMemberId: ActorMemberIdInput,
+      sinceHours: z.number().int().min(1).max(72).default(24),
+    })
+    .optional()
+    .default({ sinceHours: 24 }),
+  output: z.object({
+    hostId: z.string(),
+    pendingEvolution: z.array(BotInboxEvolutionItemSchema).max(200),
+    needsInput: z.array(BotInboxNeedsInputItemSchema).max(200),
+    activities: z.array(BotInboxActivityItemSchema).max(100),
+  }),
+});
+export type TeamCollabBotsInboxInput = z.infer<typeof teamCollabBotsInboxRpc.input>;
+export type TeamCollabBotsInboxOutput = z.infer<typeof teamCollabBotsInboxRpc.output>;
 
 export const teamCollabBotsGetRpc = defineRpc({
   name: "team_collab.bots.get.request",
@@ -86,8 +112,11 @@ export const teamCollabBotsCreateRpc = defineRpc({
     model: z.string().trim().min(1).max(160).optional(),
     thinkingOptionId: z.string().trim().min(1).max(64).optional(),
     soulMarkdown: z.string().max(65536).optional(),
+    agentsMarkdown: z.string().max(65536).optional(),
+    userMarkdown: z.string().max(32768).optional(),
     coreMemoryMarkdown: z.string().max(65536).optional(),
     memoryPolicy: BotMemoryPolicySchema.optional(),
+    knowledgePolicy: BotKnowledgePolicySchema.optional(),
     mcpBindings: z.array(BotMcpBindingSchema).max(32).optional(),
     enabledHostSkillIds: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
     enabledBuiltinToolGroups: z.array(BotBuiltinToolGroupSchema).max(10).optional(),
@@ -124,6 +153,7 @@ export const teamCollabBotsUpdateRpc = defineRpc({
     model: z.string().trim().min(1).max(160).nullable().optional(),
     thinkingOptionId: z.string().trim().min(1).max(64).nullable().optional(),
     memoryPolicy: BotMemoryPolicySchema.optional(),
+    knowledgePolicy: BotKnowledgePolicySchema.optional(),
     mcpBindings: z.array(BotMcpBindingSchema).max(32).optional(),
     enabledHostSkillIds: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
     enabledBuiltinToolGroups: z.array(BotBuiltinToolGroupSchema).max(10).optional(),
@@ -170,9 +200,16 @@ export const teamCollabBotsBrainReadRpc = defineRpc({
     hostId: z.string(),
     canEdit: z.boolean(),
     soulMarkdown: z.string(),
+    agentsMarkdown: z.string().optional(),
+    agentsIsDefault: z.boolean().optional(),
+    userMarkdown: z.string().optional(),
+    inheritedProfileScope: BotProfileScopeSchema.nullable().optional(),
+    inheritedProfileId: z.string().nullable().optional(),
+    inheritedProfileMarkdown: z.string().optional(),
     coreMemoryMarkdown: z.string(),
     coreMemoryBytes: z.number().int().nonnegative(),
     memoryDocs: z.array(BotMemoryDocSummarySchema),
+    knowledgeDocs: z.array(BotKnowledgeDocSummarySchema).optional(),
     mcpTemplates: z.array(BotMcpServerEntrySchema),
     configuredSecretKeys: z.array(z.string()),
     threads: z.array(BotThreadSummarySchema),
@@ -192,10 +229,13 @@ export const teamCollabBotsBrainSaveRpc = defineRpc({
     botId: BotIdSchema,
     actorMemberId: z.string().trim().min(1).max(64),
     soulMarkdown: z.string().max(65536).optional(),
+    agentsMarkdown: z.string().max(65536).optional(),
+    userMarkdown: z.string().max(32768).optional(),
     coreMemoryMarkdown: z.string().max(65536).optional(),
     archiveRelPath: z.string().trim().min(1).max(160).optional(),
     archiveContent: z.string().max(131072).optional(),
     memoryPolicy: BotMemoryPolicySchema.optional(),
+    knowledgePolicy: BotKnowledgePolicySchema.optional(),
   }),
   output: z.object({
     ok: z.boolean(),
@@ -454,6 +494,7 @@ export const teamCollabBotsThreadUpdateRpc = defineRpc({
     actorMemberId: z.string().trim().min(1).max(64),
     title: z.string().trim().min(1).max(120).optional(),
     archived: z.boolean().optional(),
+    pinned: z.boolean().optional(),
     syncWritePolicyMode: z.boolean().optional(),
   }),
   output: z.object({
@@ -465,6 +506,42 @@ export const teamCollabBotsThreadUpdateRpc = defineRpc({
 });
 export type TeamCollabBotsThreadUpdateInput = z.infer<typeof teamCollabBotsThreadUpdateRpc.input>;
 export type TeamCollabBotsThreadUpdateOutput = z.infer<typeof teamCollabBotsThreadUpdateRpc.output>;
+
+export const teamCollabBotsThreadsBatchArchiveRpc = defineRpc({
+  name: "team_collab.bots.threads_batch_archive.request",
+  input: z.object({
+    botId: BotIdSchema,
+    actorMemberId: z.string().trim().min(1).max(64),
+    mode: z.discriminatedUnion("kind", [
+      z.object({
+        kind: z.literal("ids"),
+        threadIds: z.array(z.string().trim().min(1).max(128)).min(1).max(200),
+      }),
+      z.object({
+        kind: z.literal("settled"),
+      }),
+    ]),
+    reason: z.literal("user").default("user"),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    archivedThreadIds: z.array(z.string()),
+    failed: z.array(
+      z.object({
+        threadId: z.string(),
+        error: z.string(),
+      }),
+    ),
+    activeThreads: z.array(BotThreadSummarySchema),
+    archivedThreads: z.array(BotThreadSummarySchema),
+  }),
+});
+export type TeamCollabBotsThreadsBatchArchiveInput = z.infer<
+  typeof teamCollabBotsThreadsBatchArchiveRpc.input
+>;
+export type TeamCollabBotsThreadsBatchArchiveOutput = z.infer<
+  typeof teamCollabBotsThreadsBatchArchiveRpc.output
+>;
 
 export const teamCollabBotsEvolutionResolveRpc = defineRpc({
   name: "team_collab.bots.evolution_resolve.request",
@@ -578,3 +655,186 @@ export const teamCollabAgentBotsSetRpc = defineRpc({
 });
 export type TeamCollabAgentBotsSetInput = z.infer<typeof teamCollabAgentBotsSetRpc.input>;
 export type TeamCollabAgentBotsSetOutput = z.infer<typeof teamCollabAgentBotsSetRpc.output>;
+
+export const teamCollabBotsProfileGetRpc = defineRpc({
+  name: "team_collab.bots.profile_get.request",
+  input: z.object({
+    scope: BotProfileScopeSchema,
+    targetId: z.string().trim().min(1).max(64),
+    actorMemberId: ActorMemberIdInput,
+  }),
+  output: z.object({
+    scope: BotProfileScopeSchema,
+    targetId: z.string(),
+    markdown: z.string(),
+    updatedAt: z.string().nullable().default(null),
+    canEdit: z.boolean(),
+  }),
+});
+export type TeamCollabBotsProfileGetInput = z.infer<typeof teamCollabBotsProfileGetRpc.input>;
+export type TeamCollabBotsProfileGetOutput = z.infer<typeof teamCollabBotsProfileGetRpc.output>;
+
+export const teamCollabBotsProfileSaveRpc = defineRpc({
+  name: "team_collab.bots.profile_save.request",
+  input: z.object({
+    scope: BotProfileScopeSchema,
+    targetId: z.string().trim().min(1).max(64),
+    actorMemberId: z.string().trim().min(1).max(64),
+    markdown: z.string().max(32768),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    scope: BotProfileScopeSchema,
+    targetId: z.string(),
+    markdown: z.string(),
+    updatedAt: z.string(),
+  }),
+});
+export type TeamCollabBotsProfileSaveInput = z.infer<typeof teamCollabBotsProfileSaveRpc.input>;
+export type TeamCollabBotsProfileSaveOutput = z.infer<typeof teamCollabBotsProfileSaveRpc.output>;
+
+export const teamCollabBotsKnowledgeReadRpc = defineRpc({
+  name: "team_collab.bots.knowledge_read.request",
+  input: z.object({
+    botId: BotIdSchema.optional(),
+    scope: BotKnowledgeScopeSchema,
+    relPath: z.string().trim().min(1).max(200),
+    actorMemberId: ActorMemberIdInput,
+  }),
+  output: z.object({
+    found: z.boolean(),
+    scope: BotKnowledgeScopeSchema,
+    relPath: z.string(),
+    title: z.string(),
+    whenToUse: z.string(),
+    content: z.string(),
+    updatedAt: z.string().nullable().default(null),
+  }),
+});
+export type TeamCollabBotsKnowledgeReadInput = z.infer<typeof teamCollabBotsKnowledgeReadRpc.input>;
+export type TeamCollabBotsKnowledgeReadOutput = z.infer<
+  typeof teamCollabBotsKnowledgeReadRpc.output
+>;
+
+export const teamCollabBotsKnowledgeSaveRpc = defineRpc({
+  name: "team_collab.bots.knowledge_save.request",
+  input: z.object({
+    botId: BotIdSchema.optional(),
+    scope: BotKnowledgeScopeSchema,
+    relPath: z.string().trim().min(1).max(200),
+    content: z.string().max(131072),
+    actorMemberId: z.string().trim().min(1).max(64),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    doc: BotKnowledgeDocSummarySchema,
+    knowledgeDocs: z.array(BotKnowledgeDocSummarySchema),
+  }),
+});
+export type TeamCollabBotsKnowledgeSaveInput = z.infer<typeof teamCollabBotsKnowledgeSaveRpc.input>;
+export type TeamCollabBotsKnowledgeSaveOutput = z.infer<
+  typeof teamCollabBotsKnowledgeSaveRpc.output
+>;
+
+export const teamCollabBotsKnowledgeDeleteRpc = defineRpc({
+  name: "team_collab.bots.knowledge_delete.request",
+  input: z.object({
+    botId: BotIdSchema.optional(),
+    scope: BotKnowledgeScopeSchema,
+    relPath: z.string().trim().min(1).max(200),
+    actorMemberId: z.string().trim().min(1).max(64),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    deleted: z.boolean(),
+    knowledgeDocs: z.array(BotKnowledgeDocSummarySchema),
+  }),
+});
+export type TeamCollabBotsKnowledgeDeleteInput = z.infer<
+  typeof teamCollabBotsKnowledgeDeleteRpc.input
+>;
+export type TeamCollabBotsKnowledgeDeleteOutput = z.infer<
+  typeof teamCollabBotsKnowledgeDeleteRpc.output
+>;
+
+export const teamCollabBotsSkillFileReadRpc = defineRpc({
+  name: "team_collab.bots.skill_file_read.request",
+  input: z.object({
+    botId: BotIdSchema,
+    skillId: BotIdSchema,
+    relPath: z.string().trim().min(1).max(200).default("SKILL.md"),
+    actorMemberId: ActorMemberIdInput,
+  }),
+  output: z.object({
+    found: z.boolean(),
+    skillId: z.string(),
+    relPath: z.string(),
+    content: z.string(),
+    referenceFiles: z.array(z.string()).default([]),
+    scriptFiles: z.array(z.string()).default([]),
+  }),
+});
+export type TeamCollabBotsSkillFileReadInput = z.infer<typeof teamCollabBotsSkillFileReadRpc.input>;
+export type TeamCollabBotsSkillFileReadOutput = z.infer<
+  typeof teamCollabBotsSkillFileReadRpc.output
+>;
+
+export const teamCollabBotsSkillFileSaveRpc = defineRpc({
+  name: "team_collab.bots.skill_file_save.request",
+  input: z.object({
+    botId: BotIdSchema,
+    skillId: BotIdSchema,
+    relPath: z.string().trim().min(1).max(200),
+    content: z.string().max(131072),
+    actorMemberId: z.string().trim().min(1).max(64),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    skills: z.array(BotSkillSummarySchema),
+  }),
+});
+export type TeamCollabBotsSkillFileSaveInput = z.infer<typeof teamCollabBotsSkillFileSaveRpc.input>;
+export type TeamCollabBotsSkillFileSaveOutput = z.infer<
+  typeof teamCollabBotsSkillFileSaveRpc.output
+>;
+
+export const teamCollabBotsSkillFileDeleteRpc = defineRpc({
+  name: "team_collab.bots.skill_file_delete.request",
+  input: z.object({
+    botId: BotIdSchema,
+    skillId: BotIdSchema,
+    relPath: z.string().trim().min(1).max(200),
+    actorMemberId: z.string().trim().min(1).max(64),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    deleted: z.boolean(),
+    skills: z.array(BotSkillSummarySchema),
+  }),
+});
+export type TeamCollabBotsSkillFileDeleteInput = z.infer<
+  typeof teamCollabBotsSkillFileDeleteRpc.input
+>;
+export type TeamCollabBotsSkillFileDeleteOutput = z.infer<
+  typeof teamCollabBotsSkillFileDeleteRpc.output
+>;
+
+export const teamCollabBotsMemoryFoldRpc = defineRpc({
+  name: "team_collab.bots.memory_fold.request",
+  input: z.object({
+    botId: BotIdSchema,
+    actorMemberId: z.string().trim().min(1).max(64),
+    days: z.number().int().min(1).max(30).default(7),
+    archiveFoldedDaily: z.boolean().default(true),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    foldedFiles: z.array(z.string()),
+    appendedLines: z.number().int().nonnegative(),
+    coreMemoryBytes: z.number().int().nonnegative(),
+    coreMemoryMarkdown: z.string(),
+    memoryDocs: z.array(BotMemoryDocSummarySchema),
+  }),
+});
+export type TeamCollabBotsMemoryFoldInput = z.infer<typeof teamCollabBotsMemoryFoldRpc.input>;
+export type TeamCollabBotsMemoryFoldOutput = z.infer<typeof teamCollabBotsMemoryFoldRpc.output>;

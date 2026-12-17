@@ -86,6 +86,8 @@ describe("persisted settings schemas & evolution guards", () => {
       soundPrefs: DEFAULT_DEVICE_SOUND_PREFERENCES,
       botDockCollapsed: false,
       botDockDismissed: false,
+      botDockScopeFilter: "all",
+      botWorkbenchInspectorOpen: false,
       pinnedBotKeys: [],
       botOrder: [],
     });
@@ -108,6 +110,23 @@ describe("persisted settings schemas & evolution guards", () => {
       sectionAgeLimitDays: 999,
     });
     expect(parsedInvalidAge.sectionAgeLimitDays).toBe(0);
+
+    const parsedInvalidDockScope = SidebarDevicePreferencesSchema.parse({
+      botDockScopeFilter: "invalid-scope",
+    });
+    expect(parsedInvalidDockScope.botDockScopeFilter).toBe("all");
+    expect(
+      SidebarDevicePreferencesSchema.parse({ botDockScopeFilter: "team" }).botDockScopeFilter,
+    ).toBe("team");
+
+    const parsedInvalidInspectorOpen = SidebarDevicePreferencesSchema.parse({
+      botWorkbenchInspectorOpen: "yes",
+    });
+    expect(parsedInvalidInspectorOpen.botWorkbenchInspectorOpen).toBe(false);
+    expect(
+      SidebarDevicePreferencesSchema.parse({ botWorkbenchInspectorOpen: true })
+        .botWorkbenchInspectorOpen,
+    ).toBe(true);
   });
 
   it("falls back per-field on invalid scalar, array, and nested customFields values while preserving valid siblings", () => {
@@ -232,6 +251,8 @@ describe("persisted settings schemas & evolution guards", () => {
       soundPrefs: DEFAULT_DEVICE_SOUND_PREFERENCES,
       botDockCollapsed: false,
       botDockDismissed: false,
+      botDockScopeFilter: "all",
+      botWorkbenchInspectorOpen: false,
       pinnedBotKeys: [],
       botOrder: [],
     });

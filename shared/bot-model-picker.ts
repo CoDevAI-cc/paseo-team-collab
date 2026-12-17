@@ -646,19 +646,21 @@ export function mapAvailableProvidersToCatalog(
   return out;
 }
 
-async function withTimeout<T>(
+async function withTimeoutResult<T>(
   promise: Promise<T>,
   timeoutMs: number,
-  fallback: () => T,
-): Promise<T> {
+): Promise<{ readonly timedOut: boolean; readonly value: T | null }> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      promise,
-      new Promise<T>((resolve) => {
+      Promise.resolve(promise).then(
+        (value) => ({ timedOut: false, value }),
+        () => ({ timedOut: false, value: null }),
+      ),
+      new Promise<{ readonly timedOut: boolean; readonly value: T | null }>((resolve) => {
         timer = setTimeout(
           () => {
-            resolve(fallback());
+            resolve({ timedOut: true, value: null });
           },
           Math.max(1, timeoutMs),
         );
@@ -687,6 +689,7 @@ export async function readProviderCatalogFromApi(
     readonly snapshotTimeoutMs?: number;
     readonly waitForReadyTimeoutMs?: number;
     readonly listAvailableTimeoutMs?: number;
+    readonly onWarning?: (message: string) => void;
   },
 ): Promise<BotProviderCatalogEntry[]> {
   if (!providersApi) {
@@ -698,21 +701,25 @@ export async function readProviderCatalogFromApi(
   const listAvailableTimeoutMs = options?.listAvailableTimeoutMs ?? 5_000;
 
   if (options?.refresh && typeof providersApi.refresh === "function") {
-    await withTimeout(
-      Promise.resolve(providersApi.refresh()).catch(() => null),
+    const refreshRes = await withTimeoutResult(
+      Promise.resolve(providersApi.refresh()),
       refreshTimeoutMs,
-      () => null,
     );
+    if (refreshRes.timedOut) {
+      options?.onWarning?.(
+        `providers.refresh() timed out after ${refreshTimeoutMs}ms; reading latest snapshot`,
+      );
+    }
   }
 
-  const snap =
+  const snapRes =
     typeof providersApi.snapshot === "function"
-      ? await withTimeout(
-          Promise.resolve(providersApi.snapshot()).catch(() => null),
-          snapshotTimeoutMs,
-          () => null,
-        )
-      : null;
+      ? await withTimeoutResult(Promise.resolve(providersApi.snapshot()), snapshotTimeoutMs)
+      : { timedOut: false, value: null };
+  if (snapRes.timedOut) {
+    options?.onWarning?.(`providers.snapshot() timed out after ${snapshotTimeoutMs}ms`);
+  }
+  const snap = snapRes.value;
 
   const rawEntries = extractProviderSnapshotEntries(snap);
   let catalog = mapProviderSnapshotToCatalog(snap);
@@ -722,27 +729,31 @@ export async function readProviderCatalogFromApi(
     (catalog.length === 0 || rawEntries.some((entry) => entry.status === "loading")) &&
     typeof providersApi.waitForReady === "function"
   ) {
-    const readySnap = await withTimeout(
+    const readyRes = await withTimeoutResult(
       Promise.resolve(
         providersApi.waitForReady({ timeoutMs: Math.max(500, waitForReadyTimeoutMs - 500) }),
-      ).catch(() => null),
+      ),
       waitForReadyTimeoutMs,
-      () => null,
     );
-    const readyCatalog = mapProviderSnapshotToCatalog(readySnap);
+    if (readyRes.timedOut) {
+      options?.onWarning?.(`providers.waitForReady() timed out after ${waitForReadyTimeoutMs}ms`);
+    }
+    const readyCatalog = mapProviderSnapshotToCatalog(readyRes.value);
     if (readyCatalog.length > 0) {
       catalog = readyCatalog;
     }
   }
 
   if (catalog.length === 0 && typeof providersApi.listAvailable === "function") {
-    const avail = await withTimeout(
-      Promise.resolve(providersApi.listAvailable()).catch(() => null),
+    const availRes = await withTimeoutResult(
+      Promise.resolve(providersApi.listAvailable()),
       listAvailableTimeoutMs,
-      () => null,
     );
-    const availCatalog = mapAvailableProvidersToCatalog(avail?.providers);
+    const availCatalog = mapAvailableProvidersToCatalog(availRes.value?.providers);
     if (availCatalog.length > 0) {
+      options?.onWarning?.(
+        "providers.snapshot() returned empty catalog; fell back to providers.listAvailable()",
+      );
       catalog = availCatalog;
     }
   }

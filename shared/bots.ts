@@ -83,6 +83,8 @@ export const BotMemoryPolicySchema = z.object({
     .catch(() => [])
     .default(() => []),
   autoExtractMemory: z.boolean().catch(false).default(false),
+  dailyAutoFold: z.boolean().catch(false).optional(),
+  recentDailyDays: z.number().int().min(0).max(3).catch(1).optional(),
   coreMemoryMaxBytes: z
     .number()
     .int()
@@ -97,13 +99,51 @@ export const DEFAULT_BOT_MEMORY_POLICY: BotMemoryPolicy = {
   mode: "local",
   externalMcpIds: [],
   autoExtractMemory: false,
+  dailyAutoFold: false,
+  recentDailyDays: 1,
   coreMemoryMaxBytes: BOT_CORE_MEMORY_DEFAULT_MAX_BYTES,
 };
+
+export const BotKnowledgeModeSchema = z.enum(["local", "hub", "hybrid"]);
+export type BotKnowledgeMode = z.infer<typeof BotKnowledgeModeSchema>;
+
+export const BotKnowledgeScopeSchema = z.enum(["shared", "bot"]);
+export type BotKnowledgeScope = z.infer<typeof BotKnowledgeScopeSchema>;
+
+export const BotKnowledgePolicySchema = z.object({
+  mode: BotKnowledgeModeSchema.catch("local").default("local"),
+  externalMcpIds: z
+    .array(z.string().trim().min(1).max(64))
+    .catch(() => [])
+    .default(() => []),
+  includeHostShared: z.boolean().catch(true).default(true),
+});
+export type BotKnowledgePolicy = z.infer<typeof BotKnowledgePolicySchema>;
+
+export const DEFAULT_BOT_KNOWLEDGE_POLICY: BotKnowledgePolicy = {
+  mode: "local",
+  externalMcpIds: [],
+  includeHostShared: true,
+};
+
+export const BotKnowledgeDocSummarySchema = z.object({
+  scope: BotKnowledgeScopeSchema,
+  relPath: z.string(),
+  title: z.string(),
+  whenToUse: z.string().default(""),
+  bytes: z.number().int().nonnegative(),
+  updatedAt: z.string(),
+  snippet: z.string().optional(),
+});
+export type BotKnowledgeDocSummary = z.infer<typeof BotKnowledgeDocSummarySchema>;
+
+export const BotProfileScopeSchema = z.enum(["member", "team"]);
+export type BotProfileScope = z.infer<typeof BotProfileScopeSchema>;
 
 export const BotMcpTransportSchema = z.enum(["stdio", "http", "sse"]);
 export type BotMcpTransport = z.infer<typeof BotMcpTransportSchema>;
 
-export const BotMcpRoleSchema = z.enum(["general", "memory"]);
+export const BotMcpRoleSchema = z.enum(["general", "memory", "knowledge"]);
 export type BotMcpRole = z.infer<typeof BotMcpRoleSchema>;
 
 export const BotMcpServerEntrySchema = z.object({
@@ -161,9 +201,13 @@ export const BotSkillSummarySchema = z.object({
   id: z.string().trim().min(1).max(128),
   name: z.string().trim().min(1).max(120),
   description: z.string().max(400).default(""),
+  whenToUse: z.string().max(400).optional(),
+  alwaysLoad: z.boolean().optional(),
   source: z.enum(["host", "private"]),
   filePath: z.string().min(1),
   enabled: z.boolean().default(true),
+  referenceFiles: z.array(z.string()).optional(),
+  scriptFiles: z.array(z.string()).optional(),
 });
 export type BotSkillSummary = z.infer<typeof BotSkillSummarySchema>;
 
@@ -352,6 +396,9 @@ export const BotDefinitionSchema = z.object({
   memoryPolicy: BotMemoryPolicySchema.catch(() => ({ ...DEFAULT_BOT_MEMORY_POLICY })).default(
     () => ({ ...DEFAULT_BOT_MEMORY_POLICY }),
   ),
+  knowledgePolicy: BotKnowledgePolicySchema.catch(() => ({
+    ...DEFAULT_BOT_KNOWLEDGE_POLICY,
+  })).optional(),
   mcpBindings: z
     .array(BotMcpBindingSchema)
     .catch(() => [])
@@ -398,6 +445,15 @@ export const BotRuntimeStatusSchema = z.enum([
 ]);
 export type BotRuntimeStatus = z.infer<typeof BotRuntimeStatusSchema>;
 
+export const BotThreadKindSchema = z.enum(["human", "delegation", "schedule"]);
+export type BotThreadKind = z.infer<typeof BotThreadKindSchema>;
+
+export const BotThreadTitleSourceSchema = z.enum(["user", "auto", "default"]);
+export type BotThreadTitleSource = z.infer<typeof BotThreadTitleSourceSchema>;
+
+export const BotThreadArchivedReasonSchema = z.enum(["user", "paseo_archived", "auto_stale"]);
+export type BotThreadArchivedReason = z.infer<typeof BotThreadArchivedReasonSchema>;
+
 export const BotThreadSummarySchema = z.object({
   threadId: z.string().min(1),
   botId: z.string().min(1),
@@ -408,7 +464,12 @@ export const BotThreadSummarySchema = z.object({
   createdAt: z.string().min(1),
   lastActivityAt: z.string().min(1),
   archivedAt: z.string().nullable().optional(),
-  archivedReason: z.enum(["user", "paseo_archived"]).nullable().optional(),
+  archivedReason: BotThreadArchivedReasonSchema.nullable().optional().catch("user"),
+  kind: BotThreadKindSchema.optional().catch("human"),
+  sourceAgentRef: z.string().nullable().optional(),
+  pinnedAt: z.string().nullable().optional(),
+  titleSource: BotThreadTitleSourceSchema.optional().catch("user"),
+  delegationSettledAt: z.string().nullable().optional(),
   lastTurnStopKind: z.string().nullable().optional(),
   lastTurnCompletedAt: z.string().nullable().optional(),
   lastTurnAsksUser: z.boolean().optional(),
@@ -424,7 +485,7 @@ export const BotThreadSummarySchema = z.object({
 });
 export type BotThreadSummary = z.infer<typeof BotThreadSummarySchema>;
 
-export const BotEvolutionTargetSchema = z.enum(["soul", "private_skill"]);
+export const BotEvolutionTargetSchema = z.enum(["soul", "agents", "private_skill", "knowledge"]);
 export type BotEvolutionTarget = z.infer<typeof BotEvolutionTargetSchema>;
 
 export const BotEvolutionStatusSchema = z.enum(["pending", "accepted", "rejected"]);
@@ -435,6 +496,7 @@ export const BotEvolutionProposalSchema = z.object({
   botId: BotIdSchema,
   target: BotEvolutionTargetSchema,
   skillId: BotIdSchema.nullable().default(null),
+  targetPath: z.string().trim().max(200).nullable().catch(null).optional(),
   title: z.string().trim().min(1).max(120),
   rationale: z.string().trim().min(1).max(2000),
   proposedMarkdown: z.string().min(1).max(65536),
@@ -448,6 +510,9 @@ export type BotEvolutionProposal = z.infer<typeof BotEvolutionProposalSchema>;
 
 export const TextOptimizeFieldKindSchema = z.enum([
   "bot_soul",
+  "bot_agents",
+  "bot_profile",
+  "bot_knowledge",
   "bot_core_memory",
   "bot_memory_note",
   "bot_skill",
@@ -458,6 +523,55 @@ export const TextOptimizeFieldKindSchema = z.enum([
   "generic_text",
 ]);
 export type TextOptimizeFieldKind = z.infer<typeof TextOptimizeFieldKindSchema>;
+
+export const BotDockScopeFilterSchema = z.enum(["all", "team", "mine"]);
+export type BotDockScopeFilter = z.infer<typeof BotDockScopeFilterSchema>;
+
+export const BotInboxEvolutionItemSchema = z.object({
+  proposalId: z.string(),
+  botId: z.string(),
+  botName: z.string(),
+  target: BotEvolutionTargetSchema,
+  skillId: z.string().nullable().default(null),
+  targetPath: z.string().nullable().optional(),
+  title: z.string(),
+  createdAt: z.string(),
+});
+export type BotInboxEvolutionItem = z.infer<typeof BotInboxEvolutionItemSchema>;
+
+export const BotInboxNeedsInputStatusSchema = z.enum([
+  "waiting_permission",
+  "needs_input",
+  "error",
+]);
+export type BotInboxNeedsInputStatus = z.infer<typeof BotInboxNeedsInputStatusSchema>;
+
+export const BotInboxNeedsInputItemSchema = z.object({
+  botId: z.string(),
+  botName: z.string(),
+  threadId: z.string(),
+  threadTitle: z.string(),
+  status: BotInboxNeedsInputStatusSchema,
+  pendingPermissions: z.number().int().nonnegative().default(0),
+  lastActivityAt: z.string(),
+});
+export type BotInboxNeedsInputItem = z.infer<typeof BotInboxNeedsInputItemSchema>;
+
+export const BotInboxActivityKindSchema = z.enum(["delegation", "schedule", "event", "manual"]);
+export type BotInboxActivityKind = z.infer<typeof BotInboxActivityKindSchema>;
+
+export const BotInboxActivityItemSchema = z.object({
+  id: z.string(),
+  botId: z.string(),
+  botName: z.string(),
+  kind: BotInboxActivityKindSchema,
+  status: z.string(),
+  summary: z.string(),
+  at: z.string(),
+  threadId: z.string().nullable().default(null),
+  triggerRunId: z.string().nullable().default(null),
+});
+export type BotInboxActivityItem = z.infer<typeof BotInboxActivityItemSchema>;
 
 export const BotRuntimeSummarySchema = z.object({
   bot: BotDefinitionSchema,
@@ -475,13 +589,78 @@ export const BotRuntimeSummarySchema = z.object({
 });
 export type BotRuntimeSummary = z.infer<typeof BotRuntimeSummarySchema>;
 
+export const BotMemoryScopeSchema = z.enum(["core", "daily", "topic", "private", "shared"]);
+export type BotMemoryScope = z.infer<typeof BotMemoryScopeSchema>;
+
 export const BotMemoryDocSummarySchema = z.object({
   relPath: z.string(),
   bytes: z.number().int().nonnegative(),
   updatedAt: z.string(),
   snippet: z.string().optional(),
+  scope: BotMemoryScopeSchema.optional(),
+  ownerMemberId: z.string().nullable().optional(),
 });
 export type BotMemoryDocSummary = z.infer<typeof BotMemoryDocSummarySchema>;
+
+export function classifyMemoryRelPath(relPath: string): {
+  scope: BotMemoryScope;
+  ownerMemberId: string | null;
+} {
+  const normalized = relPath.replace(/\\/g, "/").trim().replace(/^\/+/, "");
+  if (normalized === "MEMORY.md") {
+    return { scope: "core", ownerMemberId: null };
+  }
+  if (/^memory\/daily\/[a-zA-Z0-9._-]+\.md$/.test(normalized)) {
+    return { scope: "daily", ownerMemberId: null };
+  }
+  if (/^memory\/topics\/.+\.md$/.test(normalized)) {
+    return { scope: "topic", ownerMemberId: null };
+  }
+  const privMatch = /^memory\/private\/([a-zA-Z0-9._-]+)\/.+\.md$/.exec(normalized);
+  if (privMatch?.[1]) {
+    return { scope: "private", ownerMemberId: privMatch[1].toLowerCase() };
+  }
+  return { scope: "shared", ownerMemberId: null };
+}
+
+export const BOT_CANONICAL_INSPECTOR_TABS = [
+  "setup",
+  "knowledge",
+  "memory",
+  "capabilities",
+  "runtime",
+] as const;
+export type BotCanonicalInspectorTab = (typeof BOT_CANONICAL_INSPECTOR_TABS)[number];
+export type BotLegacyInspectorTab = "soul" | "mcp" | "skills" | "triggers";
+export type BotWorkbenchInspectorTab = BotCanonicalInspectorTab | BotLegacyInspectorTab;
+
+export function normalizeBotInspectorTab(
+  raw: string | null | undefined,
+): BotCanonicalInspectorTab | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (
+    trimmed === "setup" ||
+    trimmed === "knowledge" ||
+    trimmed === "memory" ||
+    trimmed === "capabilities" ||
+    trimmed === "runtime"
+  ) {
+    return trimmed;
+  }
+  if (trimmed === "soul") return "setup";
+  if (trimmed === "mcp" || trimmed === "skills") return "capabilities";
+  if (trimmed === "triggers") return "runtime";
+  return null;
+}
+
+export function resolveEvolutionInspectorTab(
+  target: BotEvolutionTarget | string | null | undefined,
+): BotCanonicalInspectorTab {
+  if (target === "knowledge") return "knowledge";
+  if (target === "private_skill") return "capabilities";
+  return "setup";
+}
 
 export const TeamBotsSettingsSchema = z.object({
   bots: z
@@ -541,6 +720,8 @@ export interface BotStarterTemplate {
   readonly recommendedEventSubscriptions: readonly BotEventSubscriptionPreset[];
   readonly defaultSoulMarkdown: string;
   readonly defaultSoulMarkdownZh: string;
+  readonly defaultAgentsMarkdown: string;
+  readonly defaultAgentsMarkdownZh: string;
 }
 
 export const BOT_STARTER_TEMPLATES: readonly BotStarterTemplate[] = Object.freeze([
@@ -603,6 +784,28 @@ export const BOT_STARTER_TEMPLATES: readonly BotStarterTemplate[] = Object.freez
       "## 边界",
       "- 发起高开销多 Agent 并发或破坏性仓库变更前先请求确认。",
       "- 长期团队约定沉淀到 `MEMORY.md`，专题记录写入 `memory/`。",
+    ].join("\n"),
+    defaultAgentsMarkdown: [
+      "# AGENTS.md: Conductor Operating Manual",
+      "",
+      "## Boot Routine",
+      "- Check pending handoffs, active workspaces, and blocked approvals before dispatching new work.",
+      "- Read referenced knowledge docs (`bot_knowledge_read`) and skills (`bot_skill_read`) on demand when tasks match.",
+      "",
+      "## Collaboration Rules",
+      "- Assign explicit `@member` owners for every workspace or handoff step.",
+      "- Keep status updates structured: Conclusion -> Blockers -> Next Actions.",
+    ].join("\n"),
+    defaultAgentsMarkdownZh: [
+      "# AGENTS.md: 编排官作业规程",
+      "",
+      "## 启动例程",
+      "- 派发新任务前先核对待处理交接、运行中 Workspace 与阻塞审批。",
+      "- 遇到匹配场景时按需调用 `bot_knowledge_read` 读取只读知识文档或 `bot_skill_read` 读取技能指引。",
+      "",
+      "## 协作红线",
+      "- 每次交接或创建工作区必须指定明确的 `@member` 责任人。",
+      "- 进度汇报固定三段式：结论 -> 阻塞点 -> 下一步动作。",
     ].join("\n"),
   },
   {
@@ -679,6 +882,28 @@ export const BOT_STARTER_TEMPLATES: readonly BotStarterTemplate[] = Object.freez
       "- 禁止在回复、摘要或记忆中输出明文密码、token、secret 或 SSH 私钥。",
       "- 优先只读诊断；修改 `~/.ssh/*`、建删账号、kill 进程或高危写操作先获用户确认。",
     ].join("\n"),
+    defaultAgentsMarkdown: [
+      "# AGENTS.md: Ops Operating Manual",
+      "",
+      "## Diagnostic Routine",
+      "- Collect verifiable evidence first: `agentId`, `workspaceId`, error text, and recent audit/triage state.",
+      "- Consult runbooks via `bot_knowledge_read` before recommending host or daemon mutations.",
+      "",
+      "## Safety Rules",
+      "- Prefer read-only checks (`bot_triage_summary`, `bot_inspect_agent`, `bot_usage_summary`) first.",
+      "- Never modify `~/.ssh/*`, kill processes, or expose credentials without explicit user approval.",
+    ].join("\n"),
+    defaultAgentsMarkdownZh: [
+      "# AGENTS.md: 运维官作业规程",
+      "",
+      "## 排障例程",
+      "- 先采集可验证事实（`agentId`、`workspaceId`、错误信息、审计/Triage 记录），再给出结论。",
+      "- 变更宿主机或 Daemon 前先用 `bot_knowledge_read` 检索现有运维手册。",
+      "",
+      "## 安全红线",
+      "- 优先调用只读诊断工具（`bot_triage_summary`、`bot_inspect_agent`、`bot_usage_summary`）。",
+      "- 未经确认禁止改写 `~/.ssh/*`、强杀进程或打印任何敏感凭据。",
+    ].join("\n"),
   },
   {
     id: "messenger",
@@ -745,8 +970,64 @@ export const BOT_STARTER_TEMPLATES: readonly BotStarterTemplate[] = Object.freez
       "## 边界",
       "- 发送外部 Webhook 前先核对目标成员/频道与脱敏情况，不在短时间内重复告警。",
     ].join("\n"),
+    defaultAgentsMarkdown: [
+      "# AGENTS.md: Messenger Operating Manual",
+      "",
+      "## Notification Routine",
+      "- Verify target `@member` or webhook channel and deduplicate repeated alerts within short windows.",
+      "- Include concrete PR/workspace references and required next action in every announcement.",
+      "",
+      "## Redaction Rules",
+      "- Strip tokens, secrets, and private member notes before broadcasting to shared team channels.",
+    ].join("\n"),
+    defaultAgentsMarkdownZh: [
+      "# AGENTS.md: 联络官作业规程",
+      "",
+      "## 播报例程",
+      "- 外发 Webhook 前核对目标 `@member` 或频道，并在短窗口内去重防刷屏。",
+      "- 每条通知写清仓库/工作区上下文、当前状态和需要对方处理的动作。",
+      "",
+      "## 脱敏红线",
+      "- 严禁把密钥、凭据或个人隐私记忆转发到共享团队频道。",
+    ].join("\n"),
   },
 ]);
+
+const CUSTOM_DEFAULT_AGENTS_MD = [
+  "# AGENTS.md: Operating Manual",
+  "",
+  "## Boot Routine",
+  "- Read referenced knowledge docs (`bot_knowledge_read`) and skills (`bot_skill_read`) on demand.",
+  "- Log daily session takeaways under `memory/daily/YYYY-MM-DD.md` and fold durable conventions into `MEMORY.md`.",
+  "",
+  "## Boundaries",
+  "- Confirm before destructive operations or modifying external shared assets.",
+  "- Submit rule or skill improvements via `bot_propose_evolution` instead of direct edits.",
+].join("\n");
+
+const CUSTOM_DEFAULT_AGENTS_MD_ZH = [
+  "# AGENTS.md: 作业规程",
+  "",
+  "## 启动例程",
+  "- 遇到特定项目或专题时，按需调用 `bot_knowledge_read` 与 `bot_skill_read` 加载只读知识与技能。",
+  "- 当日关键进展写入 `memory/daily/YYYY-MM-DD.md`，稳定约定定期折叠进 `MEMORY.md`。",
+  "",
+  "## 协作红线",
+  "- 破坏性变更或高风险动作前先请求确认。",
+  "- 规程、人设、私有技能或知识补充统一通过 `bot_propose_evolution` 提交审批。",
+].join("\n");
+
+export function getDefaultAgentsMarkdown(
+  templateId?: string | null,
+  locale?: string | null,
+): string {
+  const isZh = typeof locale === "string" && locale.toLowerCase().startsWith("zh");
+  const tpl = getBotStarterTemplate(templateId);
+  if (tpl) {
+    return isZh ? tpl.defaultAgentsMarkdownZh : tpl.defaultAgentsMarkdown;
+  }
+  return isZh ? CUSTOM_DEFAULT_AGENTS_MD_ZH : CUSTOM_DEFAULT_AGENTS_MD;
+}
 
 export function getBotStarterTemplate(
   templateId: string | null | undefined,
@@ -1113,6 +1394,620 @@ export function sortBotsForDock<
   });
 }
 
+export interface BotDockOrderState {
+  readonly pinnedBotKeys: string[];
+  readonly botOrder: string[];
+}
+
+function dedupeNonEmptyDockKeys(keys: readonly string[] | undefined): string[] {
+  if (!keys) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of keys) {
+    if (typeof raw !== "string" || raw.length === 0 || seen.has(raw)) continue;
+    seen.add(raw);
+    out.push(raw);
+  }
+  return out;
+}
+
+function finalizeBotDockOrder(params: {
+  nextVisibleOrder: readonly string[];
+  nextVisiblePinnedSet: ReadonlySet<string>;
+  visibleSet: ReadonlySet<string>;
+  pinnedKeys: readonly string[];
+  existingOrder?: readonly string[];
+}): BotDockOrderState {
+  const visiblePinned = params.nextVisibleOrder.filter((k) => params.nextVisiblePinnedSet.has(k));
+  const offlinePinned = dedupeNonEmptyDockKeys(params.pinnedKeys).filter(
+    (k) => !params.visibleSet.has(k),
+  );
+  const offlinePinnedSet = new Set(offlinePinned);
+  const offlineOrder = dedupeNonEmptyDockKeys(params.existingOrder).filter(
+    (k) => !params.visibleSet.has(k) && !offlinePinnedSet.has(k),
+  );
+
+  const pinnedBotKeys = dedupeNonEmptyDockKeys([...visiblePinned, ...offlinePinned]);
+  const botOrder = dedupeNonEmptyDockKeys([
+    ...params.nextVisibleOrder,
+    ...offlinePinned,
+    ...offlineOrder,
+  ]);
+  return { pinnedBotKeys, botOrder };
+}
+
+function applyBotDockReorder(params: {
+  sortedKeys: readonly string[];
+  pinnedKeys: readonly string[];
+  existingOrder?: readonly string[];
+  targetKey: string;
+  targetIndex: number;
+  pinnedOverride?: boolean;
+}): BotDockOrderState {
+  const visibleKeys = dedupeNonEmptyDockKeys(params.sortedKeys);
+  const visibleSet = new Set(visibleKeys);
+  const pinnedList = dedupeNonEmptyDockKeys(params.pinnedKeys);
+  const pinnedSet = new Set(pinnedList);
+
+  if (!visibleSet.has(params.targetKey)) {
+    const visiblePinnedSet = new Set(visibleKeys.filter((k) => pinnedSet.has(k)));
+    return finalizeBotDockOrder({
+      nextVisibleOrder: visibleKeys,
+      nextVisiblePinnedSet: visiblePinnedSet,
+      visibleSet,
+      pinnedKeys: pinnedList,
+      existingOrder: params.existingOrder,
+    });
+  }
+
+  const wasPinned = pinnedSet.has(params.targetKey);
+  const remaining = visibleKeys.filter((k) => k !== params.targetKey);
+  const clampedIdx = Math.max(0, Math.min(remaining.length, Math.trunc(params.targetIndex)));
+  const nextVisibleOrder = [
+    ...remaining.slice(0, clampedIdx),
+    params.targetKey,
+    ...remaining.slice(clampedIdx),
+  ];
+
+  const otherPinnedCount = remaining.filter((k) => pinnedSet.has(k)).length;
+  let targetPinned: boolean;
+  if (params.pinnedOverride !== undefined) {
+    targetPinned = params.pinnedOverride;
+  } else if (clampedIdx < otherPinnedCount) {
+    targetPinned = true;
+  } else if (clampedIdx > otherPinnedCount) {
+    targetPinned = false;
+  } else {
+    targetPinned = wasPinned;
+  }
+
+  const nextVisiblePinnedSet = new Set(remaining.filter((k) => pinnedSet.has(k)));
+  if (targetPinned) {
+    nextVisiblePinnedSet.add(params.targetKey);
+  } else {
+    nextVisiblePinnedSet.delete(params.targetKey);
+  }
+
+  return finalizeBotDockOrder({
+    nextVisibleOrder,
+    nextVisiblePinnedSet,
+    visibleSet,
+    pinnedKeys: pinnedList,
+    existingOrder: params.existingOrder,
+  });
+}
+
+/**
+ * Reorder a bot within the visible dock sequence, keeping `botOrder` a superset
+ * of `pinnedBotKeys` and adjusting pin state when crossing the pin boundary.
+ */
+export function computeBotDockReorder(params: {
+  sortedKeys: readonly string[];
+  pinnedKeys: readonly string[];
+  existingOrder?: readonly string[];
+  targetKey: string;
+  targetIndex: number;
+}): BotDockOrderState {
+  return applyBotDockReorder(params);
+}
+
+/**
+ * Reorder a bot via drag-and-drop relative to another visible bot tile.
+ */
+export function computeBotDockDragDrop(params: {
+  sortedKeys: readonly string[];
+  pinnedKeys: readonly string[];
+  existingOrder?: readonly string[];
+  sourceKey: string;
+  targetKey: string;
+  position: "before" | "after";
+}): BotDockOrderState {
+  const visibleKeys = dedupeNonEmptyDockKeys(params.sortedKeys);
+  const visibleSet = new Set(visibleKeys);
+  if (
+    params.sourceKey === params.targetKey ||
+    !visibleSet.has(params.sourceKey) ||
+    !visibleSet.has(params.targetKey)
+  ) {
+    return applyBotDockReorder({
+      sortedKeys: visibleKeys,
+      pinnedKeys: params.pinnedKeys,
+      existingOrder: params.existingOrder,
+      targetKey: "",
+      targetIndex: 0,
+    });
+  }
+  const remaining = visibleKeys.filter((k) => k !== params.sourceKey);
+  const targetIdx = remaining.indexOf(params.targetKey);
+  const insertIdx = params.position === "before" ? targetIdx : targetIdx + 1;
+  return applyBotDockReorder({
+    sortedKeys: visibleKeys,
+    pinnedKeys: params.pinnedKeys,
+    existingOrder: params.existingOrder,
+    targetKey: params.sourceKey,
+    targetIndex: insertIdx,
+  });
+}
+
+/**
+ * Pin a bot to the front or unpin it just past remaining pinned bots while
+ * preserving the `botOrder >= pinnedBotKeys` invariant.
+ */
+export function computeBotDockTogglePin(params: {
+  sortedKeys: readonly string[];
+  pinnedKeys: readonly string[];
+  existingOrder?: readonly string[];
+  targetKey: string;
+}): BotDockOrderState {
+  const visibleKeys = dedupeNonEmptyDockKeys(params.sortedKeys);
+  const pinnedSet = new Set(dedupeNonEmptyDockKeys(params.pinnedKeys));
+  const wasPinned = pinnedSet.has(params.targetKey);
+  const remaining = visibleKeys.filter((k) => k !== params.targetKey);
+  const otherPinnedCount = remaining.filter((k) => pinnedSet.has(k)).length;
+  return applyBotDockReorder({
+    sortedKeys: visibleKeys,
+    pinnedKeys: params.pinnedKeys,
+    existingOrder: params.existingOrder,
+    targetKey: params.targetKey,
+    targetIndex: wasPinned ? otherPinnedCount : 0,
+    pinnedOverride: !wasPinned,
+  });
+}
+
+export interface BotDockAlertSummary {
+  readonly interventionCount: number;
+  readonly unreadMessageCount: number;
+  readonly evolutionCount: number;
+  readonly runningCount: number;
+  readonly totalAttentionCount: number;
+}
+
+function isInterventionStatus(status: BotRuntimeStatus | undefined): boolean {
+  return status === "waiting_permission" || status === "needs_input" || status === "error";
+}
+
+/**
+ * Aggregate human interventions, unread messages, and pending evolution proposals
+ * across bots without double-counting intervention threads or mixing proposals into unread messages.
+ */
+export function computeBotDockAlertSummary(
+  items: readonly BotRuntimeSummary[],
+): BotDockAlertSummary {
+  let interventionCount = 0;
+  let unreadMessageCount = 0;
+  let evolutionCount = 0;
+  let runningCount = 0;
+
+  for (const item of items) {
+    const evolution = Math.max(0, item.pendingEvolutionCount ?? 0);
+    evolutionCount += evolution;
+    if (item.status === "running") {
+      runningCount += 1;
+    }
+
+    const activeThreads = item.threads.filter((thr) => !thr.archivedAt);
+    if (activeThreads.length > 0) {
+      const interventionThreads = activeThreads.filter((thr) =>
+        isInterventionStatus(thr.liveStatus),
+      ).length;
+      let botInterventions = 0;
+      if (interventionThreads > 0) {
+        botInterventions = interventionThreads;
+      } else if (isInterventionStatus(item.status)) {
+        botInterventions = Math.max(1, item.needsInputCount ?? 1);
+      }
+      const pureUnreadThreads = activeThreads.filter(
+        (thr) =>
+          thr.liveStatus === "unread" ||
+          (thr.unread === true && !isInterventionStatus(thr.liveStatus)),
+      ).length;
+      interventionCount += botInterventions;
+      unreadMessageCount += pureUnreadThreads;
+    } else {
+      const botInterventions = isInterventionStatus(item.status)
+        ? Math.max(1, item.needsInputCount ?? 1)
+        : 0;
+      let fallbackUnread: number;
+      if (item.unreadThreadCount === undefined) {
+        fallbackUnread = Math.max(0, item.unreadCount - evolution - botInterventions);
+      } else if (isInterventionStatus(item.status)) {
+        fallbackUnread = Math.max(0, item.unreadThreadCount - botInterventions);
+      } else {
+        fallbackUnread = item.unreadThreadCount;
+      }
+      interventionCount += botInterventions;
+      unreadMessageCount += Math.max(0, fallbackUnread);
+    }
+  }
+
+  return {
+    interventionCount,
+    unreadMessageCount,
+    evolutionCount,
+    runningCount,
+    totalAttentionCount: interventionCount + unreadMessageCount + evolutionCount,
+  };
+}
+
+function botUrgencyRank(item: BotRuntimeSummary): number {
+  if (item.status === "waiting_permission") return 0;
+  if (item.status === "needs_input") return 1;
+  if (item.status === "error") return 2;
+  const summary = computeBotDockAlertSummary([item]);
+  if (item.status === "unread" || summary.unreadMessageCount > 0 || summary.evolutionCount > 0) {
+    return 3;
+  }
+  if (item.status === "running") return 4;
+  if (item.status === "paused") return 5;
+  return 6;
+}
+
+/**
+ * Sort bots by operational urgency, breaking ties with the stable dock order.
+ */
+export function sortBotsByUrgency(
+  items: readonly BotRuntimeSummary[],
+  pinnedKeys: readonly string[],
+  customOrder: readonly string[],
+): BotRuntimeSummary[] {
+  const dockOrdered = sortBotsForDock(items, pinnedKeys, customOrder);
+  const dockIndex = new Map(
+    dockOrdered.map((item, idx) => [makeBotDockKey(item.hostId, item.bot.id), idx]),
+  );
+  return [...dockOrdered].sort((a, b) => {
+    const rankDiff = botUrgencyRank(a) - botUrgencyRank(b);
+    if (rankDiff !== 0) return rankDiff;
+    const idxA = dockIndex.get(makeBotDockKey(a.hostId, a.bot.id)) ?? 0;
+    const idxB = dockIndex.get(makeBotDockKey(b.hostId, b.bot.id)) ?? 0;
+    return idxA - idxB;
+  });
+}
+
+function threadQuickJumpRank(thr: BotThreadSummary): number {
+  if (thr.liveStatus === "waiting_permission") return 0;
+  if (thr.liveStatus === "needs_input") return 1;
+  if (thr.liveStatus === "error") return 2;
+  if (thr.liveStatus === "unread" || thr.unread === true) return 3;
+  if (thr.liveStatus === "running") return 4;
+  if (thr.isPrimary) return 5;
+  return 6;
+}
+
+/**
+ * Pick top active threads for quick-jump shortcuts in Dock menus and Inbox rows.
+ */
+export function pickQuickJumpThreads(
+  threads: readonly BotThreadSummary[],
+  limit = 3,
+): BotThreadSummary[] {
+  const bounded = Math.max(0, Math.trunc(limit));
+  if (bounded === 0) return [];
+  const active = threads.filter((thr) => !thr.archivedAt);
+  return [...active]
+    .sort((a, b) => {
+      const rankDiff = threadQuickJumpRank(a) - threadQuickJumpRank(b);
+      if (rankDiff !== 0) return rankDiff;
+      return b.lastActivityAt.localeCompare(a.lastActivityAt);
+    })
+    .slice(0, bounded);
+}
+
+/**
+ * Resolve thread kind cleanly from explicit column or legacy deterministic ID/title prefixes.
+ */
+export function resolveBotThreadKind(
+  thread: Pick<BotThreadSummary, "kind" | "threadId" | "title">,
+): BotThreadKind {
+  if (thread.kind === "human" || thread.kind === "delegation" || thread.kind === "schedule") {
+    return thread.kind;
+  }
+  if (thread.threadId.startsWith("thr_del_") || thread.title.startsWith("Delegate · ")) {
+    return "delegation";
+  }
+  if (thread.threadId.startsWith("thr_sched_") || thread.title.startsWith("Auto · ")) {
+    return "schedule";
+  }
+  return "human";
+}
+
+export const BOT_THREAD_AUTO_TITLE_MAX_CHARS = 24;
+
+const GENERIC_THREAD_PLACEHOLDER_TITLES = new Set([
+  "new thread",
+  "new chat",
+  "new session",
+  "new conversation",
+  "topic",
+  "untitled",
+  "untitled agent",
+  "untitled thread",
+  "新话题",
+  "新对话",
+  "未命名",
+]);
+
+/**
+ * Derive a deterministic concise human-thread title (<= maxChars code points) from an initial message.
+ */
+export function formatAutoThreadTitleFromMessage(
+  rawText: string,
+  maxChars: number = BOT_THREAD_AUTO_TITLE_MAX_CHARS,
+): string | null {
+  if (!rawText || typeof rawText !== "string") {
+    return null;
+  }
+  let cleaned = rawText.trim();
+  if (!cleaned) {
+    return null;
+  }
+  while (/^\[(?:from\s+@[^\]]+|(?:Scheduled|Manual Run)[^\]]*)\]/i.test(cleaned)) {
+    cleaned = cleaned
+      .replace(/^\[(?:from\s+@[^\]]+|(?:Scheduled|Manual Run)[^\]]*)\]\s*/i, "")
+      .trim();
+  }
+  cleaned = cleaned
+    .replace(/\s+/g, " ")
+    .replace(/^[\s#>*`\-•]+/, "")
+    .trim();
+  if (!cleaned) {
+    return null;
+  }
+  const limit = Math.max(1, Math.floor(maxChars));
+  const chars = Array.from(cleaned);
+  if (chars.length <= limit) {
+    return cleaned;
+  }
+  if (limit === 1) {
+    return chars[0] ?? null;
+  }
+  const head = chars
+    .slice(0, limit - 1)
+    .join("")
+    .trimEnd();
+  return head ? `${head}…` : `${chars[0]}…`;
+}
+
+/**
+ * Return true when a candidate host title is empty, generic, or matches default numbered Bot titles.
+ */
+export function isBotThreadPlaceholderTitle(title: string, botName?: string | null): boolean {
+  if (!title || typeof title !== "string") {
+    return true;
+  }
+  const trimmed = title.trim();
+  if (!trimmed) {
+    return true;
+  }
+  const norm = trimmed.toLowerCase();
+  if (GENERIC_THREAD_PLACEHOLDER_TITLES.has(norm)) {
+    return true;
+  }
+  const normBot = typeof botName === "string" ? botName.trim().toLowerCase() : "";
+  if (
+    normBot &&
+    (norm === normBot || norm === `${normBot} · team` || norm === `${normBot} · main`)
+  ) {
+    return true;
+  }
+  if (/·\s*#\d+(?:\s+#\d+)?$/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Format a readable delegation thread title, appending up to 40 chars of cleaned task text.
+ */
+export function formatDelegationThreadTitle(
+  callerLabel: string,
+  taskSummary?: string | null,
+): string {
+  const cleanCaller = callerLabel.replace(/\s+/g, " ").trim().slice(0, 40) || "Agent";
+  const rawTask = typeof taskSummary === "string" ? taskSummary : "";
+  const cleanTaskBody = rawTask
+    .replace(/\s+/g, " ")
+    .replace(/^[#>\-*•\s]+/, "")
+    .trim();
+  if (!cleanTaskBody) {
+    return `Delegate · ${cleanCaller}`.slice(0, 120);
+  }
+  const cleanTask = cleanTaskBody.length > 40 ? `${cleanTaskBody.slice(0, 39)}…` : cleanTaskBody;
+  return `Delegate · ${cleanCaller} · ${cleanTask}`.slice(0, 120);
+}
+
+/**
+ * Return true when an active non-primary delegation thread has settled and is safe to archive.
+ */
+export function isBotThreadEligibleForSettledArchive(thread: BotThreadSummary): boolean {
+  if (thread.archivedAt || thread.isPrimary) {
+    return false;
+  }
+  if (resolveBotThreadKind(thread) !== "delegation") {
+    return false;
+  }
+  if (!thread.delegationSettledAt) {
+    return false;
+  }
+  if ((thread.pendingPermissions ?? 0) > 0) {
+    return false;
+  }
+  if (
+    thread.liveStatus === "waiting_permission" ||
+    thread.liveStatus === "needs_input" ||
+    thread.liveStatus === "running"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export interface GroupedBotThreads {
+  readonly human: BotThreadSummary[];
+  readonly delegation: BotThreadSummary[];
+  readonly schedule: BotThreadSummary[];
+  readonly totalMatched: number;
+  readonly delegationHasActiveOrAlert: boolean;
+  readonly scheduleHasAlertOrUnread: boolean;
+  readonly settledDelegationCount: number;
+}
+
+function threadInterventionRank(thr: BotThreadSummary): number {
+  if (thr.liveStatus === "waiting_permission") return 0;
+  if (thr.liveStatus === "needs_input") return 1;
+  if (thr.liveStatus === "error") return 2;
+  return 3;
+}
+
+function threadNonHumanRank(thr: BotThreadSummary): number {
+  if (thr.liveStatus === "waiting_permission") return 0;
+  if (thr.liveStatus === "needs_input") return 1;
+  if (thr.liveStatus === "error") return 2;
+  if (thr.liveStatus === "running") return 3;
+  return 4;
+}
+
+function comparePinnedTimestampsDesc(a: BotThreadSummary, b: BotThreadSummary): number {
+  const aPinned = Boolean(a.pinnedAt);
+  const bPinned = Boolean(b.pinnedAt);
+  if (aPinned !== bPinned) {
+    return bPinned ? 1 : -1;
+  }
+  if (aPinned && bPinned) {
+    const cmp = (b.pinnedAt ?? "").localeCompare(a.pinnedAt ?? "");
+    if (cmp !== 0) return cmp;
+  }
+  return 0;
+}
+
+/**
+ * Filter active threads by search query, group into human/delegation/schedule,
+ * sort each group by urgency/pin/primary/recency, and compute collapse-state hints.
+ */
+export function groupAndSortBotThreads(
+  threads: readonly BotThreadSummary[],
+  query?: string,
+): GroupedBotThreads {
+  const active = threads.filter((thr) => !thr.archivedAt);
+
+  let delegationHasActiveOrAlert = false;
+  let scheduleHasAlertOrUnread = false;
+  let settledDelegationCount = 0;
+
+  for (const thr of active) {
+    const kind = resolveBotThreadKind(thr);
+    const hasPending = (thr.pendingPermissions ?? 0) > 0;
+    if (kind === "delegation") {
+      if (
+        hasPending ||
+        thr.liveStatus === "waiting_permission" ||
+        thr.liveStatus === "needs_input" ||
+        thr.liveStatus === "error" ||
+        thr.liveStatus === "running"
+      ) {
+        delegationHasActiveOrAlert = true;
+      }
+      if (isBotThreadEligibleForSettledArchive(thr)) {
+        settledDelegationCount += 1;
+      }
+    } else if (kind === "schedule") {
+      if (
+        hasPending ||
+        thr.unread === true ||
+        thr.liveStatus === "waiting_permission" ||
+        thr.liveStatus === "needs_input" ||
+        thr.liveStatus === "error" ||
+        thr.liveStatus === "unread"
+      ) {
+        scheduleHasAlertOrUnread = true;
+      }
+    }
+  }
+
+  const needle = typeof query === "string" ? query.trim().toLowerCase() : "";
+  const matched = needle
+    ? active.filter((thr) => {
+        const titleMatch = thr.title.toLowerCase().includes(needle);
+        const creatorMatch = (thr.createdByMemberId ?? "").toLowerCase().includes(needle);
+        const refMatch = (thr.sourceAgentRef ?? "").toLowerCase().includes(needle);
+        return titleMatch || creatorMatch || refMatch;
+      })
+    : active;
+
+  const human: BotThreadSummary[] = [];
+  const delegation: BotThreadSummary[] = [];
+  const schedule: BotThreadSummary[] = [];
+
+  for (const thr of matched) {
+    const kind = resolveBotThreadKind(thr);
+    if (kind === "delegation") {
+      delegation.push(thr);
+    } else if (kind === "schedule") {
+      schedule.push(thr);
+    } else {
+      human.push(thr);
+    }
+  }
+
+  human.sort((a, b) => {
+    const intDiff = threadInterventionRank(a) - threadInterventionRank(b);
+    if (intDiff !== 0) return intDiff;
+    const pinDiff = comparePinnedTimestampsDesc(a, b);
+    if (pinDiff !== 0) return pinDiff;
+    if (a.isPrimary !== b.isPrimary) {
+      return b.isPrimary ? 1 : -1;
+    }
+    const activityRank = (thr: BotThreadSummary): number => {
+      if (thr.liveStatus === "running") return 0;
+      if (thr.liveStatus === "unread" || thr.unread === true) return 1;
+      return 2;
+    };
+    const actDiff = activityRank(a) - activityRank(b);
+    if (actDiff !== 0) return actDiff;
+    return b.lastActivityAt.localeCompare(a.lastActivityAt);
+  });
+
+  const sortNonHuman = (a: BotThreadSummary, b: BotThreadSummary): number => {
+    const rankDiff = threadNonHumanRank(a) - threadNonHumanRank(b);
+    if (rankDiff !== 0) return rankDiff;
+    const pinDiff = comparePinnedTimestampsDesc(a, b);
+    if (pinDiff !== 0) return pinDiff;
+    return b.lastActivityAt.localeCompare(a.lastActivityAt);
+  };
+
+  delegation.sort(sortNonHuman);
+  schedule.sort(sortNonHuman);
+
+  return {
+    human,
+    delegation,
+    schedule,
+    totalMatched: matched.length,
+    delegationHasActiveOrAlert,
+    scheduleHasAlertOrUnread,
+    settledDelegationCount,
+  };
+}
+
 export function formatBotTeamAttributedMessage(
   actorMemberId: string | null | undefined,
   text: string,
@@ -1394,9 +2289,9 @@ export function buildDefaultLearningSchedule(
       `Run a focused periodic learning cycle for bot '${bot.name}' (${bot.id}).`,
       "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions, repeated corrections/failures, and permission patterns.",
       "2. Call bot_memory_read('MEMORY.md') and bot_memory_read('memory/anti-preferences.md') (ignore missing files).",
-      "3. Summarize project details and durable takeaways into memory/digest-<YYYY-MM-DD>.md via bot_memory_write(target='archive').",
+      "3. Summarize project details and durable takeaways into memory/daily/<YYYY-MM-DD>.md (or memory/topics/) via bot_memory_write(target='archive').",
       "4. Auto-merge & deduplicate stable workflow rules and user preferences into MEMORY.md via bot_memory_write(target='core', mode='replace'), pruning outdated items to fit within coreMemoryMaxBytes.",
-      "5. If you discover a repeatable SOP worth turning into a skill OR a role rule improvement for SOUL.md (and it does not conflict with memory/anti-preferences.md), submit it with bot_propose_evolution for user approval instead of editing SOUL.md directly.",
+      "5. If you discover a repeatable SOP worth turning into a skill OR a rule improvement for AGENTS.md / SOUL.md / knowledge/ (and it does not conflict with memory/anti-preferences.md), submit it with bot_propose_evolution for user approval instead of editing protected files directly.",
     ].join("\n"),
   };
 }
