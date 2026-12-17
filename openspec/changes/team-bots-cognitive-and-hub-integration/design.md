@@ -59,7 +59,7 @@
   - `team_collab.bots.hub.sync_baseline.request`：从选定 Hub `Blueprint` / `Style` 拉取基线，生成与本地 `SOUL.md` / `AGENTS.md` / `MCP` / `knowledge_loadout` 的差异预览后按确认应用（不静默覆盖手工定制）。
   - `team_collab.bots.hub.promote_skill.request`：将 Bot 成熟私有 Skill 目录包（`SKILL.md` + `references/` + 人类维护的 `scripts/`）打包推送到 Hub 候选并触发 `promote` 流程，返回 Hub PR 链接。
 - **Phase 3（JIT Lease 状态）**：
-  - `team_collab.bots.hub.lease_status.request`：查询当前宿主机各 Bot 的内存态 Lease 摘要（有效 Scope、剩余 TTL、是否挂起等待 `acktap` 审批，**绝不返回 Token 明文**）。
+  - `team_collab.bots.hub.lease_status.request`：查询当前宿主机各 Bot 的内存态 Lease 摘要（有效 Scope、剩余 TTL、是否挂起等待审批及审批渠道，**绝不返回 Token 明文**）。
 
 ---
 
@@ -105,9 +105,9 @@
 ### 4.2 Phase 3：内存态 JIT Lease 注入与降级（`handleAgentOpenBefore`）
 
 - 引入 `HubLeaseBroker`（纯内存 `Map<cacheKey, { token, expiresAt, scopes }>`，**严禁持久化到 `secrets.json`、SQLite 或磁盘**）：
-  1. 若 Bot 启用了 Hub 托管（`hubBinding.enabled`）且存在需要 Hub 凭据的 `hub-knowledge` / `hub-memory` / LLM 网关配置，在 `agent.open.before` 读取宿主机弱设备凭据，携带 `actorMemberId`、`botId`、`requestedScopes`、`blueprintId` 向 `codevai-hub` 发起 `POST /api/agent-keys/lease`。
+  1. 若 Bot 启用了 Hub 托管（`hubBinding.enabled`）且存在需要 Hub 凭据的 `hub-knowledge` / `hub-memory` / LLM 网关配置，在 `agent.open.before` 读取宿主机弱设备凭据，携带 `actorMemberId`、`botId`、`requestedScopes`、`blueprintId` 向 `codevai-hub` 发起 `POST /api/agent-keys/ephemeral`（Hub 侧路径名；本仓内部仍称 Lease）。
   2. 若命中 Hub 策略直发（或仍在 `acktap` Grant 有效期内），拿到短期 `ephemeral_token` 后仅写入本次返回的 `mcpServers[id].headers` 与受控进程 `env` 内存对象。
-  3. 若返回 `approval_pending`（需 `acktap` 手机生物识别放行），在工作台顶部与运行 Tab 展示待审批提示（并向当前会话发出清晰提示要求用户在手机确认后继续），不阻塞宿主机其他非 Hub Bot 运行。
+  3. 若返回 `approval_pending`（`provider` 为 `web`：成员在 Hub 控制台确认；Phase 3b 起可为 `acktap`：手机生物识别）；用 `GET /api/agent-keys/ephemeral/{approval_id}?wait=25` 轮询，在工作台顶部与运行 Tab 展示待审批提示（并向当前会话发出清晰提示要求用户在手机确认后继续），不阻塞宿主机其他非 Hub Bot 运行。
   4. 若无 Hub 配置或 Hub 不可达：Standalone 能力（本地记忆、`knowledge/`、Skills、非 Hub MCP）继续正常工作，绝不连带崩溃。
 
 ---

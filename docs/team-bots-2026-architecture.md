@@ -82,11 +82,11 @@ dataDir/
 
 ### 3.1 独立边界与融合职责
 
-| 项目                    | 独立运行（零外部依赖）                                             | 有机整合职责                                                                                                    | 需补齐演进能力                                                                                         |
-| :---------------------- | :----------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------- |
-| **`paseo-team-collab`** | 跑完整本地 5 层 Bot、本地 `SecretStore` 与 Paseo 原生审批卡        | 协作画像与执行消费端；`agent.open.before` 向 Hub 领**内存态短期 Lease**，长效 Key 不落盘                        | 本地认知层升级、Hub 双向联动与 Skill 回推 PR、内存态 Lease 注入                                        |
-| **`codevai-hub`**       | 独立提供 LLM/MCP 网关、CodeGraph/Wiki、L0–L3 记忆与 Web 控制台审批 | 资产、知识、长期记忆与凭据控制面；托管上游长效密钥，评估风险后签发短期 Lease；审批通道抽象为 `ApprovalProvider` | 新增交互式 `POST /api/agent-keys/lease`、`ApprovalProvider` 与 `acktap` 适配器、Team Bots 双向联动支持 |
-| **`acktap`**            | 独立运行零改造 SSH 硬件生物识别门禁与防篡改审计链                  | 人类硬件审批触达面；处理高危授权与共享机代领个人私密凭据的手机 P-256 签字与 Grant TTL                           | 抽离通用外部审批原语（`POST /v1/external/approvals` 等），保持纯 Go 零依赖且不耦合任何业务资产         |
+| 项目                    | 独立运行（零外部依赖）                                             | 有机整合职责                                                                                                    | 需补齐演进能力                                                                                                     |
+| :---------------------- | :----------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------- |
+| **`paseo-team-collab`** | 跑完整本地 5 层 Bot、本地 `SecretStore` 与 Paseo 原生审批卡        | 协作画像与执行消费端；`agent.open.before` 向 Hub 领**内存态短期 Lease**，长效 Key 不落盘                        | 本地认知层升级、Hub 双向联动与 Skill 回推 PR、内存态 Lease 注入                                                    |
+| **`codevai-hub`**       | 独立提供 LLM/MCP 网关、CodeGraph/Wiki、L0–L3 记忆与 Web 控制台审批 | 资产、知识、长期记忆与凭据控制面；托管上游长效密钥，评估风险后签发短期 Lease；审批通道抽象为 `ApprovalProvider` | 新增 `POST /api/agent-keys/ephemeral`、`ApprovalProvider`（默认 Web，`acktap` 适配器后置）、Team Bots 只读基线接口 |
+| **`acktap`**            | 独立运行零改造 SSH 硬件生物识别门禁与防篡改审计链                  | 人类硬件审批触达面；处理高危授权与共享机代领个人私密凭据的手机 P-256 签字与 Grant TTL                           | 抽离通用外部审批原语（`POST /v1/external/approvals` 等），保持纯 Go 零依赖且不耦合任何业务资产                     |
 
 ### 3.2 枢纽收口模式与零落盘授权时序
 
@@ -99,14 +99,15 @@ sequenceDiagram
     participant Acktap as "acktap 审批服务"
     participant Phone as "成员手机 (P-256 生物识别)"
 
-    Host->>Hub: "POST /api/agent-keys/lease (设备凭据 + memberId + botId + scopes + ttl)"
+    Host->>Hub: "POST /api/agent-keys/ephemeral (设备凭据 + memberId + botId + scopes + ttl)"
     alt "低危配额内只读 (如 hub-knowledge)"
         Hub-->>Host: "直接签发短期 Ephemeral Token (仅驻留内存)"
     else "高危提权或代领个人 private hub-memory (无有效 Grant)"
+        Note over Hub,Phone: "Phase 3a 由 Hub 内置 Web 审批；以下 acktap 链路为 Phase 3b"
         Hub->>Acktap: "POST /v1/external/approvals (脱敏摘要 + 调用链 + ttl + max_cost)"
         Acktap->>Phone: "APNs/FCM 唤醒审批卡片"
         Phone-->>Acktap: "生物识别 P-256 签字放行 + Grant TTL"
-        Acktap-->>Hub: "返回 approval=approved 及 grant_expires_at"
+        Acktap-->>Hub: "长轮询返回 approved 及 grant_ttl_sec"
         Hub-->>Host: "签发短期最小权限 Ephemeral Token (仅注入进程内存)"
     end
     Host->>Hub: "携带 Ephemeral Token 调用 /mcp/servers/hub-knowledge 或 hub-memory"
@@ -128,7 +129,8 @@ sequenceDiagram
 
 1. **Phase 1 — `paseo-team-collab` 本地认知层升级（零外部阻塞）**：落地 `SOUL.md` + `AGENTS.md`、共享成员/团队画像、本地只读 `knowledge/`、三层记忆与团队隐私隔离、标准私有 Skill 目录包渐进加载、工作台 5-Tab 重组及扩展进化目标。
 2. **Phase 2 — `paseo-team-collab` 与 `codevai-hub` 双向联动**：补 `MCP role: "knowledge"`、Hub 一键接入与 `Blueprint`/`Style`/`knowledge_loadout` 同步、成熟私有 Skill / 进化提案人工一键推回 Hub 提团队 PR。
-3. **Phase 3 — `codevai-hub` + `acktap` 零落盘 JIT Lease 闭环**：`acktap` 提供通用外部审批接口 → `codevai-hub` 落地交互式 `lease` 签发与 `ApprovalProvider` → `paseo-team-collab` 切换内存态 Lease 注入。
+3. **Phase 3a — 内存态 Lease + Hub Web 审批**：`codevai-hub` 落地 `POST /api/agent-keys/ephemeral` 与 `ApprovalProvider`（默认 `builtin_web`）→ `paseo-team-collab` 切换内存态 Lease 注入。不依赖 `acktap`。
+   **Phase 3b — 接入 `acktap`**：`acktap` 冻结并实现通用外部审批契约（长轮询，v1 无 Webhook）→ `codevai-hub` 增加 `acktap` 适配器与 Grant 缓存。
 
 ### 4.2 不做清单
 

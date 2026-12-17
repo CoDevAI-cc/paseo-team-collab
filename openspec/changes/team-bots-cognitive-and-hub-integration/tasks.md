@@ -39,12 +39,19 @@
 
 ---
 
-## Phase 3：零落盘内存态 JIT Lease 消费（依赖 `acktap` 与 `codevai-hub` Phase 3 就绪）
+## Phase 3a：零落盘内存态 JIT Lease 消费（依赖 `codevai-hub` H1/H2 就绪，Hub Web 审批，不依赖 `acktap`）
 
 - [ ] **P3.1 内存态 `HubLeaseBroker` 与 `agent.open.before` 注入**
   - 新增纯内存 Lease 管理器（支持按 `(memberId, botId, scopes)` 缓存与 TTL 续期，**严禁落盘至 `secrets.json`、SQLite 或配置文件**）
-  - `handleAgentOpenBefore` 动态申请短期 `ephemeral_token` 注入当前线程进程内存；处理 `approval_pending`（`acktap` 待放行）与失效重签
+  - `handleAgentOpenBefore` 动态申请短期 `ephemeral_token` 注入当前线程进程内存；处理 `approval_pending`（按 `provider` 展示渠道）与失效重签；调用 `POST /api/agent-keys/ephemeral`，轮询 `GET /api/agent-keys/ephemeral/{approval_id}?wait=25`
 - [ ] **P3.2 运行态监控展示与安全审计**
   - 在 `运行` Tab 新增 Hub JIT Lease 状态面板（展示当前生效 Scope、TTL 倒计时与待审批提醒，严禁回传 Token）
   - 补齐安全测试：验证磁盘无任何长效 `Agent Key` 残留、`secrets.json` 与 `bots-registry.json` 零敏感字段泄漏
   - 运行 `npm run check:agent` 全绿并通过跨仓端到端演练
+
+---
+
+## Phase 3b：接入 `acktap` 手机审批（依赖 `acktap` 外部审批契约冻结 + `codevai-hub` acktap 适配器）
+
+- [ ] **P3b.1 审批渠道展示**：`运行` Tab 与工作台提示中区分 `web` / `acktap` 渠道，文案提示在手机确认；本仓不直连 `acktap`，只消费 Hub 返回的 `provider` 与状态
+- [ ] **P3b.2 联调验收**：Hub 开启 `acktap` 适配器后，`approval_pending` 状态流转、Grant 窗口内免重复审批、`acktap` 不可用时 Hub 退回 Web 审批的端到端演练

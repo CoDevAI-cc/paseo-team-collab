@@ -1,62 +1,51 @@
-# 跨仓协作需求单：`codevai-hub` 与 `acktap` 配合接口规范
+# 跨仓协作需求单：`codevai-hub` 与 `acktap`
 
-本文档定义三项目融合演进中，需要 **`codevai-hub`** 与 **`acktap`** 各自独立实现的接口与能力增量。三方必须保持**零强依赖可独立部署**：任意一方未启用另外两方时，原有核心功能仍完整可用。
+三项目必须各自独立部署。任意一方未启用另外两方时，原有核心功能完整可用。
 
----
+> 修订记录（2026-12-17 评审）：H1 路径改为 `ephemeral`，避开 Hub 已有的 `/api/edge/v1/credit/lease`；acktap 接入延后到 Phase 3b；H3 拆分；A1 v1 去掉 Webhook。
+> 两仓的详细规格：Hub `openspec/changes/team-bots-ephemeral-lease/`；acktap `openspec/changes/external-approval-contract/` 与 `docs/V1_2_EXTERNAL_CONTRACT.md`。
 
-## 一、给 `codevai-hub` 的协作需求单
+## 一、`codevai-hub`
 
-### 需求 H1：新增交互式短期凭据签发口 `POST /api/agent-keys/lease`
+| 需求       | 内容                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | 阶段                              |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
+| H3a        | 只读基线摘要：`GET /api/agent-hub/env-daemon/team-bots/baseline`（`Env Credential` 鉴权）；返回 `AgentBlueprint`、`AgentStyle`、`knowledge_loadout`，含 `content_sha256`，无 prompt 全文                                                                                                                                                                                                                                                                                                                                            | Phase 2，**Hub 侧已实现，未提交** |
+| H3a-detail | 蓝图详情按需拉取：`GET /api/agent-hub/env-daemon/team-bots/blueprints/:blueprintId`（同鉴权，支持 `If-None-Match` / `content_sha256` 条件 GET）；单向返回渲染后的 `soul`/`agents`/`style` 正文、`skills`、`knowledge_loadout` 与受治理 `capabilityIntent` 词表（`readOnly` / `canDispatch` / `canMutateWorkspace` / `needsNotify` / `approvalGated`，禁止 `paseoHints`）；**严禁向 Hub 上传本地自定义 Prompt**，diff 与三方合并完全在 Paseo 本地完成（`hubBinding` 必须保留最近一次已应用基线的 `digest` 与内容快照以支持三方合并） | Hub 蓝图联动前提                  |
+| H1         | `POST /api/agent-keys/ephemeral`、`GET /api/agent-keys/ephemeral/{approval_id}?wait=25`；`Env Credential` 鉴权；`member_id`、`bot_id`、`scopes`、`ttl_sec`≤3600、`max_cost_usd`；低危 `200 issued`，需确认 `202 approval_pending`                                                                                                                                                                                                                                                                                                   | Phase 3a                          |
+| H2         | `ApprovalProvider` 接口，默认 `builtin_web`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Phase 3a                          |
+| H2'        | `acktap` 适配器与 Grant TTL 缓存                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Phase 3b                          |
+| H3b        | Skill 目录包（`SKILL.md` + `references/` + `scripts/`）接收，生成 `hub_local` 候选并走 promote 提 PR                                                                                                                                                                                                                                                                                                                                                                                                                                | 后续独立变更                      |
+| H4         | 未配 `acktap` 退化为 Web 审批；未接 Paseo 不影响既有功能                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | 全程                              |
 
-- **背景缺口**：当前 `codevai-hub` 已有 `Agent Key`（支持 `expires_at`、6 域 `scopes`、额度限制）和绑定 Workflow DAG 的 `Run Credential`，但缺少面向共享开发机与 `Team Bots` 的交互式按需领票接口。
-- **接口建议**：
-  - **认证**：宿主机弱设备凭据（`Env Credential`）+ 可选成员绑定证明。
-  - **请求字段**：`member_id`（或 `principal_binding`）、`host_id`、`bot_id`、`blueprint_id`（可选）、`scopes`（最小权限子集，如 `["knowledge"]` 或 `["memory", "llm"]`）、`ttl_sec`（上限 `3600`）、`max_cost_usd`、`purpose`、`process_chain`（可选调用来源说明）。
-  - **响应状态**：
-    - 命中低危直发策略或仍在有效 Grant 窗口：`200 OK`，返回 `{ status: "issued", lease_id, ephemeral_token, expires_at, granted_scopes, grant_expires_at? }`；
-    - 需要人类确认：`202 Accepted`，返回 `{ status: "approval_pending", approval_id, expires_at, provider: "web" | "acktap", message }`，并配套轮询端点 `GET /api/agent-keys/leases/{approval_id}`。
-  - **安全硬约束**：签发的 `ephemeral_token` 不可持久化为长效 Key，默认禁止继承超出本次 `scopes` 与 `max_cost_usd` 的能力；代领涉及 `owner_user_id` 私有 `hub-memory`（`private` 作用域）默认必须进入人工审批（除非命中未过期 Grant）。
+已定决策：lease 元数据单独建表，不给 `agent_keys` 加列；ephemeral key 不含 `hub_control`；`ephemeral_token` 仅首次读取返回；代领成员 `private` 的 `hub-memory` 必须审批（命中未过期 Grant 除外）。
 
-### 需求 H2：抽象可插拔 `ApprovalProvider` 并新增 `acktap` 适配器
+### 控制面（`codevai-hub`）与执行面（`paseo-team-collab`）边界
 
-- **设计要求**：`codevai-hub` 不直接耦合手机推送或生物识别硬件，将高危操作审批（含 `lease` 提权、敏感 `hub-steward`/`hub-control` 动作、`human_tasks`）抽象为统一内部接口 `ApprovalProvider`：
-  - **默认实现**：`builtin_web`（沿用现有控制台待办与 `confirmation_token`），保证 `codevai-hub` 脱离 `acktap` 仍可独立运行。
-  - **扩展实现**：`acktap` 适配器（通过 HTTP 调用 `acktap` 通用审批端点），支持将 Hub 产生的审批请求投递至目标成员手机端，并在 `acktap` 返回 Grant TTL 时在 Hub 侧记录短时授权窗口，避免连续动作重复打扰用户。
+| 资产 / 字段                                                                                               | 归属                           | 同步与安全约束                                                                                                                               |
+| :-------------------------------------------------------------------------------------------------------- | :----------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SOUL.md` / `AGENTS.md` / `Style` / `knowledge` / `skills` 正文                                           | Hub 注册，Paseo 持本地副本     | 通过 `hubBinding`（留存已应用基线 `digest` 与内容快照）+ `content_sha256` 检测更新，本地三方 diff 预览并人工确认后合入，可随时脱离（Detach） |
+| `capabilityIntent`（`readOnly` / `canDispatch` / `canMutateWorkspace` / `needsNotify` / `approvalGated`） | Hub 受治理词表                 | 仅作跨端意向声明（不写 `paseoHints`），由 Paseo 版本化适配器在**创建瞬间**翻译为建议初始配置                                                 |
+| `enabledBuiltinToolGroups` / `writePolicy` / `defaultAttachmentRole`                                      | `paseo-team-collab`            | 仅创建时取默认建议；**与 Hub 基线更新之间零代码同步通道**（不自动提权，也不静默降级本地设置）                                                |
+| `isPrimaryPersonalBot` / `allowedDelegateBotIds` / `allowedProjectKeys` / 预算与护栏 / Paseo 事件订阅     | `paseo-team-collab` 独占       | 蓝图无权声明，完全由本机宿主机裁决                                                                                                           |
+| `scope` / 团队所有权 / `maintainerMemberIds`                                                              | `paseo-team-collab`            | 宿主机本地团队协作事实                                                                                                                       |
+| MCP 绑定                                                                                                  | 混合（意向在 Hub，解析在本地） | 蓝图按能力/名称声明需求；Paseo 匹配本地端点或 Hub Lease，未配置项进入待办清单                                                                |
+| 个人画像（`profiles/members/<id>.md`）                                                                    | Hub（Standalone 回退本地）     | 关于成员的通用偏好由 Hub 同步，个人主 Bot 默认继承                                                                                           |
+| 主机工作记忆（`MEMORY.md` / `daily/`）                                                                    | `paseo-team-collab`（按主机）  | 就地生成不做跨机强同步；跨设备长期经验由 `hub-memory` 承接                                                                                   |
 
-### 需求 H3：完善 Team Bots 双向资产联动接口
+## 二、`acktap`
 
-- **下行读取**：允许经授权的 Paseo 宿主机读取当前成员/团队可见的 `AgentBlueprint`、`AgentStyle` 与 `knowledge_loadout` 摘要，以便在 `paseo-team-collab` 对比差异并初始化或同步 Bot 基线。
-- **上行回流**：新增或开放面向受管 Bot 的标准 Skill 目录包接收端点（支持同时提交 `SKILL.md`、`references/*.md` 与人工维护的 `scripts/*`），在 Hub 侧生成 `hub_local` 候选并衔接现有 `promoteAssetToGitSourceAsync` 流程，经团队成员评审后合入 Git 资产源。
+| 需求    | 内容                                                                                                                             |
+| ------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| A1      | `POST /v1/external/approvals`（必带 `Idempotency-Key`）、`GET /v1/external/approvals/{id}?wait=25`。**v1 不做 Callback Webhook** |
+| A1 签名 | 新增 `acktap-approval-v2`，把展示载荷哈希纳入手机端签名；旧客户端不投递外部审批                                                  |
+| A2      | 上游服务设备 Ed25519 鉴权；事件写入现有哈希审计链，`audit verify` 可校验                                                         |
+| A3      | 纯 Go 标准库零依赖；开关默认关闭；不理解上游的模型、知识、Bot 概念                                                               |
 
-### 需求 H4：独立运行红线
+A1 要改手机端签名协议，先冻结契约并评估 iOS / Android / Dart 影响，再决定是否继续。
 
-- 上述能力在未配置 `acktap` 时必须无缝退化为内置 Web 审批；未接入 Paseo 插件时 `codevai-hub` 自身所有网关、Knowledge、Memory 与 Workflow 功能零影响。
+## 三、实施顺序
 
----
-
-## 二、给 `acktap` 的协作需求单
-
-### 需求 A1：抽离通用外部审批原语（`/v1/external/approvals`）
-
-- **背景缺口**：当前 `acktap` 仅支持固定字段的 SSH 签名审批与 `pre_grant`，`codevai-hub` 无法复用其手机生物识别签字与防篡改审计链。
-- **接口建议**：
-  - **`POST /v1/external/approvals`**：接收上游系统（如 `codevai-hub`）发起的脱敏审批请求，支持 `Idempotency-Key` 防重复创建。
-  - **请求展示载荷（脱敏结构化字段）**：`caller_system`（如 `"codevai-hub"`）、`member_id`、`host_label`、`actor_label`（如 `Bot` 或 `CLI` 名称）、`action_type`（如 `"key_lease"` / `"high_risk_tool"`）、`requested_scopes`、`ttl_sec`、`max_cost_usd`、`summary`（人类可读一行摘要）、`process_chain`、`grant_ttl_max_sec`。
-  - **决策与回执**：复用现有手机端双硬件密钥（Ed25519 + 生物识别解锁 ECDSA P-256）对规范化摘要签名，支持 `"approve" | "deny"` 二元决策与 `0..3600s` Grant TTL；通过 `GET /v1/external/approvals/{id}`（支持长轮询 `?wait=25`）及可选签名 Callback Webhook 向调用方回传结果与审计摘要 ID。
-
-### 需求 A2：上游服务鉴权与防篡改审计
-
-- 沿用 `acktap` 现有简洁鉴权风格（如专用 Service Device Ed25519 签名或受控 HMAC/Bearer 通道，配合时间戳防重放），所有外部审批请求与手机端 P-256 签名结果统一写入现有哈希链审计日志，支持 `acktap-server audit verify` 离线验真。
-
-### 需求 A3：独立运行红线
-
-- 继续保持 Go 服务端纯标准库零第三方依赖设计。
-- 通用外部审批作为可开关的独立协议扩展，不耦合 `codevai-hub` 模型/知识概念或 Paseo 概念；未开启时 `acktap` 原有零改造 SSH 硬件审批与移动/桌面客户端行为零变化。
-
----
-
-## 三、跨仓实施依赖顺序
-
-1. **阶段一（零阻塞）**：`paseo-team-collab` 先行完成本地认知层（`SOUL + AGENTS + 画像 + 本地知识 + 分层记忆 + Skill 包 + 5-Tab`）。
-2. **阶段二（Hub 侧先就绪）**：`codevai-hub` 补齐需求 H3 双向资产接口；`paseo-team-collab` 同步落地双向联动。
-3. **阶段三（先 Acktap 后 Hub 再 Paseo）**：`acktap` 落地 A1–A2 通用审批原语 → `codevai-hub` 落地 H1–H2 短期 Lease 与 `ApprovalProvider(acktap)` → `paseo-team-collab` 切换内存态 Lease 注入。
+1. **Phase 1**：`paseo-team-collab` 本地认知层与 5-Tab，零外部阻塞。
+2. **Phase 2**：Hub 完成 H3a → `paseo-team-collab` 双向联动。
+3. **Phase 3a**：Hub 完成 H1、H2（Web 审批）→ `paseo-team-collab` 内存态 Lease 注入。
+4. **Phase 3b**：`acktap` A1–A2 → Hub 的 `acktap` 适配器 → 联调。
