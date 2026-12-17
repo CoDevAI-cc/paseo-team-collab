@@ -43,6 +43,7 @@ import {
   getTeamCollabHosts,
   isHandoffRpcUnsupportedError,
   notifyTeamBotsChanged,
+  openHostBotWorkbench,
   openHostHandoffPanel,
   placeTeamCollabSidebar,
   refreshHostSnapshot,
@@ -645,6 +646,8 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       },
       botDockCollapsed: false,
       botDockDismissed: false,
+      botDockScopeFilter: "all",
+      botWorkbenchInspectorOpen: false,
       pinnedBotKeys: [],
       botOrder: [],
     });
@@ -1127,6 +1130,8 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       },
       botDockCollapsed: false,
       botDockDismissed: false,
+      botDockScopeFilter: "all",
+      botWorkbenchInspectorOpen: false,
       pinnedBotKeys: [],
       botOrder: [],
     };
@@ -3262,6 +3267,92 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
         renderer?.unmount();
       });
       resetSidebarPreferencesForTests();
+    }
+  });
+
+  it("forwards getBotInbox, batchArchiveBotThreads, and openHostBotWorkbench inspectorTab through host registry", async () => {
+    const inboxCalls: Array<Record<string, unknown>> = [];
+    const batchCalls: Array<Record<string, unknown>> = [];
+    const openCalls: Array<Record<string, unknown>> = [];
+
+    const reg = registerTeamCollabHost({
+      hostId: "srv_bot_reg",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => makeSnapshot("srv_bot_reg"),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBotInbox: async (input) => {
+        inboxCalls.push((input ?? {}) as Record<string, unknown>);
+        return {
+          hostId: "srv_bot_reg",
+          pendingEvolution: [],
+          needsInput: [],
+          activities: [],
+        };
+      },
+      batchArchiveBotThreads: async (input) => {
+        batchCalls.push(input as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          archivedThreadIds: ["thr_1"],
+          failed: [],
+          activeThreads: [],
+          archivedThreads: [],
+        };
+      },
+      openBotWorkbench: (params) => {
+        openCalls.push(params as unknown as Record<string, unknown>);
+      },
+    });
+
+    try {
+      const entry = getTeamCollabHostEntry("srv_bot_reg");
+      expect(entry).not.toBeNull();
+
+      const inboxRes = await entry!.getBotInbox?.({ actorMemberId: "jerry", sinceHours: 12 });
+      expect(inboxRes?.hostId).toBe("srv_bot_reg");
+      expect(inboxCalls).toEqual([{ actorMemberId: "jerry", sinceHours: 12 }]);
+
+      const batchRes = await entry!.batchArchiveBotThreads?.({
+        botId: "ops-bot",
+        actorMemberId: "jerry",
+        mode: { kind: "settled" },
+        reason: "user",
+      });
+      expect(batchRes?.archivedThreadIds).toEqual(["thr_1"]);
+      expect(batchCalls).toEqual([
+        {
+          botId: "ops-bot",
+          actorMemberId: "jerry",
+          mode: { kind: "settled" },
+          reason: "user",
+        },
+      ]);
+
+      const opened = openHostBotWorkbench({
+        hostId: "srv_bot_reg",
+        botId: "ops-bot",
+        threadId: "thr_main",
+        actorMemberId: "jerry",
+        inspectorTab: "soul",
+      });
+      expect(opened).toBe(true);
+      expect(openCalls).toEqual([
+        {
+          hostId: "srv_bot_reg",
+          botId: "ops-bot",
+          threadId: "thr_main",
+          actorMemberId: "jerry",
+          inspectorTab: "soul",
+        },
+      ]);
+    } finally {
+      reg.dispose();
     }
   });
 });

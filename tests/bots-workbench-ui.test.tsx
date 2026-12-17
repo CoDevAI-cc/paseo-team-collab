@@ -1,0 +1,1611 @@
+import React, { act } from "react";
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import TestRenderer, { type ReactTestInstance } from "react-test-renderer";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as previewHost from "../preview/host.js";
+
+const toastMocks = vi.hoisted(() => ({
+  show: vi.fn(),
+  success: vi.fn(),
+  error: vi.fn(),
+  info: vi.fn(),
+}));
+
+type PreviewHostModule = typeof import("../preview/host.js");
+const hostModuleBox = vi.hoisted(() => ({ current: null as PreviewHostModule | null }));
+hostModuleBox.current = previewHost;
+import { StyleSheet } from "react-native";
+
+const hostsOverrideBox = vi.hoisted(() => ({
+  current: null as ReadonlyArray<{ serverId: string; label: string }> | null,
+}));
+
+vi.mock("@getpaseo/plugin/client", async () => {
+  const utils = await import("./helpers/rnw-test-utils.js");
+  return utils.createBotUiClientMock({ hostModuleBox, hostsOverrideBox });
+});
+
+vi.mock("@getpaseo/plugin/client/ui", async () => {
+  const ReactMod = await import("react");
+  const RnMod = await import("react-native");
+  const utils = await import("./helpers/rnw-test-utils.js");
+  return utils.createBotUiComponentsMock(ReactMod, RnMod, toastMocks);
+});
+
+import { AgentTextAssist } from "../client/agent-text-assist.js";
+import { BotInspectorPanels } from "../client/bot-inspector-panels.js";
+import { BotSkillsTriggersPanels } from "../client/bot-skills-triggers-panels.js";
+import { BotWorkbenchScreen } from "../client/bot-workbench-screen.js";
+import {
+  notifyTeamBotsChanged,
+  registerTeamCollabHost,
+  resetTeamCollabHostRegistry,
+} from "../client/host-registry.js";
+import { resetSidebarPreferencesForTests } from "../client/web.js";
+import { messages } from "../client/messages.js";
+import {
+  classifyMemoryRelPath,
+  normalizeBotInspectorTab,
+  resolveEvolutionInspectorTab,
+  type BotRuntimeSummary,
+  type BotThreadSummary,
+} from "../shared/contracts.js";
+import {
+  capturePlatformAndWindow,
+  collectNativeViolations,
+  restorePlatformAndWindow,
+  SAMPLE_BOT_SUMMARY,
+  setPlatformOs,
+  TEST_BOT_THEME as TEST_THEME,
+} from "./helpers/rnw-test-utils.js";
+
+const PLATFORM_WINDOW_SNAPSHOT = capturePlatformAndWindow();
+
+describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
+  afterEach(() => {
+    hostsOverrideBox.current = null;
+    restorePlatformAndWindow(PLATFORM_WINDOW_SNAPSHOT);
+    resetTeamCollabHostRegistry();
+    previewHost.resetPreviewHostState();
+    resetSidebarPreferencesForTests();
+    vi.restoreAllMocks();
+  });
+
+  it("renders AgentTextAssist, soft-archived thread controls, and pending evolution Accept/Reject safely on iOS native", async () => {
+    setPlatformOs("ios");
+    (globalThis as { window?: unknown }).window = {
+      Image: class MockDomImage {
+        src = "";
+      },
+    };
+    resetSidebarPreferencesForTests();
+
+    const updateThreadCalls: Array<Record<string, unknown>> = [];
+    const resolveEvolutionCalls: Array<Record<string, unknown>> = [];
+    const optimizeCalls: Array<Record<string, unknown>> = [];
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => ({
+        found: true,
+        summary: SAMPLE_BOT_SUMMARY,
+      }),
+      updateBotThread: async (input) => {
+        updateThreadCalls.push(input as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          thread: SAMPLE_BOT_SUMMARY.threads[0]!,
+          activeThreads: SAMPLE_BOT_SUMMARY.threads,
+          archivedThreads: [],
+        };
+      },
+      resolveBotEvolution: async (input) => {
+        resolveEvolutionCalls.push(input as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          proposal: {
+            proposalId: input.proposalId,
+            botId: input.botId,
+            target: "soul",
+            skillId: null,
+            title: "Run typecheck first",
+            rationale: "Prevent type errors",
+            proposedMarkdown: "# Evolved",
+            status: input.decision === "accept" ? "accepted" : "rejected",
+            decisionNote: null,
+            decidedByMemberId: input.actorMemberId,
+            createdAt: "2026-12-15T00:00:00.000Z",
+            decidedAt: "2026-12-15T01:00:00.000Z",
+          },
+          proposals: [],
+        };
+      },
+      readBotBrain: async () => ({
+        bot: SAMPLE_BOT_SUMMARY.bot,
+        hostId: "m4",
+        canEdit: true,
+        soulMarkdown: "# Soul",
+        coreMemoryMarkdown: "- Never skip pack:check",
+        coreMemoryBytes: 24,
+        memoryDocs: [],
+        mcpTemplates: [],
+        configuredSecretKeys: [],
+        threads: [
+          {
+            threadId: "thr_active",
+            botId: "conductor-1",
+            agentId: "ag_active",
+            title: "Active Topic",
+            isPrimary: true,
+            createdByMemberId: "jerry",
+            createdAt: "2026-12-15T00:00:00.000Z",
+            lastActivityAt: "2026-12-15T01:00:00.000Z",
+          },
+        ],
+        archivedThreads: [
+          {
+            threadId: "thr_old",
+            botId: "conductor-1",
+            agentId: "ag_old",
+            title: "Old Soft Archived",
+            isPrimary: false,
+            createdByMemberId: "jerry",
+            createdAt: "2026-12-14T00:00:00.000Z",
+            lastActivityAt: "2026-12-14T01:00:00.000Z",
+            archivedAt: "2026-12-14T02:00:00.000Z",
+            archivedReason: "user",
+          },
+        ],
+        evolutionProposals: [
+          {
+            proposalId: "evo_1",
+            botId: "conductor-1",
+            target: "soul",
+            skillId: null,
+            title: "Run typecheck first",
+            rationale: "Prevent type errors",
+            proposedMarkdown: "# Evolved Soul",
+            status: "pending",
+            decisionNote: null,
+            decidedByMemberId: null,
+            createdAt: "2026-12-15T01:00:00.000Z",
+            decidedAt: null,
+          },
+        ],
+        skills: [],
+        recentRuns: [],
+      }),
+    });
+
+    const collectText = (node: ReactTestInstance): string =>
+      node.children
+        .map((child) => (typeof child === "string" ? child : collectText(child)))
+        .join("");
+
+    // 1. AgentTextAssist optimize -> preview -> apply -> undo flow (iOS native safe)
+    let currentAssistText = "Initial draft body";
+    let assistRenderer!: TestRenderer.ReactTestRenderer;
+    const renderAssist = () =>
+      React.createElement(AgentTextAssist, {
+        theme: TEST_THEME,
+        fieldKind: "handoff_note",
+        value: currentAssistText,
+        onApply: (nextText: string) => {
+          currentAssistText = nextText;
+        },
+        onOptimize: async (input) => {
+          optimizeCalls.push(input as unknown as Record<string, unknown>);
+          return {
+            ok: true,
+            optimizedText: "Polished handoff summary",
+            summary: "Added concrete verification steps",
+            providerUsed: "antigravity/gemini-4-hydrogen",
+            error: null,
+          };
+        },
+        actorMemberId: "jerry",
+        label: "Handoff Note",
+      });
+
+    await act(async () => {
+      assistRenderer = TestRenderer.create(renderAssist());
+    });
+    expect(collectNativeViolations(assistRenderer.root)).toEqual([]);
+
+    const expandBtn = assistRenderer.root
+      .findAll((n) => typeof n.props?.onPress === "function")
+      .find((n) => collectText(n).includes("bots.aiOptimizeAction"));
+    expect(expandBtn).toBeDefined();
+    await act(async () => {
+      expandBtn!.props.onPress();
+    });
+
+    const presetBtn = assistRenderer.root
+      .findAll((n) => typeof n.props?.onPress === "function")
+      .find((n) => collectText(n).includes("bots.aiPresetPolish"));
+    expect(presetBtn).toBeDefined();
+    await act(async () => {
+      await presetBtn!.props.onPress();
+    });
+    expect(optimizeCalls).toHaveLength(1);
+    expect(collectText(assistRenderer.root)).toContain("Polished handoff summary");
+
+    const applyBtn = assistRenderer.root
+      .findAll((n) => typeof n.props?.onPress === "function")
+      .find((n) => collectText(n).includes("bots.aiOptimizeApply"));
+    expect(applyBtn).toBeDefined();
+    await act(async () => {
+      applyBtn!.props.onPress();
+    });
+    expect(currentAssistText).toBe("Polished handoff summary");
+
+    await act(async () => {
+      assistRenderer.update(renderAssist());
+    });
+    const undoBtn = assistRenderer.root
+      .findAll((n) => typeof n.props?.onPress === "function")
+      .find((n) => collectText(n).includes("bots.aiOptimizeUndo"));
+    expect(undoBtn).toBeDefined();
+    await act(async () => {
+      undoBtn!.props.onPress();
+    });
+    expect(currentAssistText).toBe("Initial draft body");
+    await act(async () => assistRenderer.unmount());
+
+    // 2. BotWorkbenchScreen hides archived threads from top bar, restores via drawer, and resolves Soul evolution proposals
+    let screenRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      screenRenderer = TestRenderer.create(
+        React.createElement(BotWorkbenchScreen, {
+          theme: TEST_THEME,
+          host: { id: "m4", label: "m4" },
+          layout: { compact: true, platform: "ios" },
+          params: { hostId: "m4", botId: "conductor-1", actorMemberId: "jerry" },
+        }),
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(collectNativeViolations(screenRenderer.root)).toEqual([]);
+
+    const topBarText = collectText(screenRenderer.root);
+    expect(topBarText).toContain("Active Topic");
+    expect(topBarText).not.toContain("Old Soft Archived");
+
+    const threadActionsBtn = screenRenderer.root.findAll(
+      (n) =>
+        typeof n.props?.onPress === "function" &&
+        n.props?.accessibilityLabel === "bots.threadActionsMenu",
+    )[0];
+    expect(threadActionsBtn).toBeDefined();
+    await act(async () => {
+      threadActionsBtn!.props.onPress();
+    });
+    expect(collectNativeViolations(screenRenderer.root)).toEqual([]);
+
+    const archivedPillBtn = screenRenderer.root
+      .findAll((n) => typeof n.props?.onPress === "function")
+      .find((n) => collectText(n).includes("bots.archivedThreadsAction"));
+    expect(archivedPillBtn).toBeDefined();
+    await act(async () => {
+      archivedPillBtn!.props.onPress();
+    });
+    expect(collectText(screenRenderer.root)).toContain("Old Soft Archived");
+
+    const restoreBtn = screenRenderer.root
+      .findAll((n) => typeof n.props?.onPress === "function")
+      .find((n) => collectText(n).includes("bots.restoreThreadAction"));
+    expect(restoreBtn).toBeDefined();
+    await act(async () => {
+      await restoreBtn!.props.onPress();
+    });
+    expect(updateThreadCalls[0]).toEqual(
+      expect.objectContaining({
+        botId: "conductor-1",
+        threadId: "thr_old",
+        archived: false,
+      }),
+    );
+
+    const soulTabBtn = screenRenderer.root
+      .findAll((n) => typeof n.props?.onPress === "function")
+      .find((n) => collectText(n).includes("bots.tabSetup"));
+    expect(soulTabBtn).toBeDefined();
+    await act(async () => {
+      soulTabBtn!.props.onPress();
+    });
+    expect(collectNativeViolations(screenRenderer.root)).toEqual([]);
+    expect(collectText(screenRenderer.root)).toContain("Run typecheck first");
+
+    const acceptBtn = screenRenderer.root
+      .findAll((n) => typeof n.props?.onPress === "function")
+      .find((n) => collectText(n).includes("bots.evolutionAcceptAction"));
+    expect(acceptBtn).toBeDefined();
+    await act(async () => {
+      await acceptBtn!.props.onPress();
+    });
+    expect(resolveEvolutionCalls[0]).toEqual(
+      expect.objectContaining({
+        botId: "conductor-1",
+        proposalId: "evo_1",
+        decision: "accept",
+      }),
+    );
+
+    await act(async () => screenRenderer.unmount());
+    reg.dispose();
+
+    // 3. AgentTextAssist resets state & discards stale async responses when resetKey/context changes
+    let resolveSlow!: (res: {
+      ok: boolean;
+      optimizedText: string;
+      summary: string;
+      providerUsed: string | null;
+      error: string | null;
+    }) => void;
+    let raceRenderer!: TestRenderer.ReactTestRenderer;
+    const renderRace = (resetKey: number) =>
+      React.createElement(AgentTextAssist, {
+        theme: TEST_THEME,
+        fieldKind: "bot_soul",
+        value: "Body",
+        onApply: () => {},
+        onOptimize: () =>
+          new Promise<{
+            ok: boolean;
+            optimizedText: string;
+            summary: string;
+            providerUsed: string | null;
+            error: string | null;
+          }>((resolve) => {
+            resolveSlow = resolve;
+          }),
+        actorMemberId: "jerry",
+        resetKey,
+      });
+
+    await act(async () => {
+      raceRenderer = TestRenderer.create(renderRace(1));
+    });
+    const openBtn = raceRenderer.root
+      .findAll((n) => typeof n.props?.onPress === "function")
+      .find((n) => collectText(n).includes("bots.aiOptimizeAction"));
+    await act(async () => {
+      openBtn!.props.onPress();
+    });
+    const runChip = raceRenderer.root
+      .findAll((n) => typeof n.props?.onPress === "function")
+      .find((n) => collectText(n).includes("bots.aiPresetPolish"));
+    await act(async () => {
+      void runChip!.props.onPress();
+    });
+    // Switch context before slow promise resolves
+    await act(async () => {
+      raceRenderer.update(renderRace(2));
+    });
+    await act(async () => {
+      resolveSlow({
+        ok: true,
+        optimizedText: "STALE_RESULT_SHOULD_IGNORE",
+        summary: "Stale summary",
+        providerUsed: "claude",
+        error: null,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    expect(collectText(raceRenderer.root)).not.toContain("STALE_RESULT_SHOULD_IGNORE");
+    await act(async () => raceRenderer.unmount());
+  });
+
+  it("keeps AgentChat mounted without flashing Loading on background snapshot updates or silent refreshes", async () => {
+    setPlatformOs("ios");
+    (globalThis as { window?: unknown }).window = {
+      Image: class MockDomImage {
+        src = "";
+      },
+    };
+    resetSidebarPreferencesForTests();
+
+    let getBotCount = 0;
+    let readBrainCount = 0;
+    let deferredGetBot: ((res: { found: boolean; summary: BotRuntimeSummary }) => void) | null =
+      null;
+    let deferNextGetBot = false;
+
+    const baseSnapshot = {
+      hostId: "m4",
+      members: [
+        {
+          id: "jerry",
+          name: "Jerry",
+          email: "jerry@acme.example",
+          teams: ["core"],
+          enabled: true,
+        },
+      ],
+      policies: {
+        enforceWorktreeOnCreate: true,
+        blockUnclaimedGitCommitPush: true,
+        allowSharedLocalCheckoutCommit: false,
+        retentionDays: 90,
+      },
+      memberToday: [],
+      workspaceUsage: [],
+      workspaceGuards: [],
+    };
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      latestSnapshot: baseSnapshot,
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => baseSnapshot,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => {
+        getBotCount += 1;
+        if (deferNextGetBot) {
+          return new Promise<{ found: boolean; summary: BotRuntimeSummary }>((resolve) => {
+            deferredGetBot = resolve;
+          });
+        }
+        return { found: true, summary: SAMPLE_BOT_SUMMARY };
+      },
+      readBotBrain: async () => {
+        readBrainCount += 1;
+        return {
+          bot: SAMPLE_BOT_SUMMARY.bot,
+          hostId: "m4",
+          canEdit: true,
+          soulMarkdown: "# Soul",
+          coreMemoryMarkdown: "- Memory",
+          coreMemoryBytes: 8,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          threads: SAMPLE_BOT_SUMMARY.threads,
+          archivedThreads: [],
+          evolutionProposals: [],
+          skills: [],
+          recentRuns: [],
+        };
+      },
+    });
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(BotWorkbenchScreen, {
+          theme: TEST_THEME,
+          host: { id: "m4", label: "m4" },
+          layout: { compact: false, platform: "ios" },
+          params: { hostId: "m4", botId: "conductor-1", actorMemberId: "jerry" },
+        }),
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    });
+
+    expect(getBotCount).toBe(1);
+    expect(readBrainCount).toBe(1);
+    expect(renderer.root.findAll((n) => n.props?.testID === "loading")).toEqual([]);
+    expect(renderer.root.findAll((n) => n.props?.testID === "agent-chat:ag_bot_1")).toHaveLength(1);
+
+    // 1. Background host snapshot update creates a new frozen hostEntry reference, but must NOT reload or show Loading
+    await act(async () => {
+      reg.setLatestSnapshot({
+        ...baseSnapshot,
+        members: [
+          ...baseSnapshot.members,
+          {
+            id: "alice",
+            name: "Alice",
+            email: "alice@acme.example",
+            teams: ["core"],
+            enabled: true,
+          },
+        ],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    });
+    expect(getBotCount).toBe(1);
+    expect(readBrainCount).toBe(1);
+    expect(renderer.root.findAll((n) => n.props?.testID === "loading")).toEqual([]);
+    expect(renderer.root.findAll((n) => n.props?.testID === "agent-chat:ag_bot_1")).toHaveLength(1);
+
+    // 2. External notifyTeamBotsChanged triggers silent refresh WITHOUT unmounting AgentChat or showing Loading
+    deferNextGetBot = true;
+    await act(async () => {
+      notifyTeamBotsChanged();
+    });
+    expect(getBotCount).toBe(2);
+    expect(renderer.root.findAll((n) => n.props?.testID === "loading")).toEqual([]);
+    expect(renderer.root.findAll((n) => n.props?.testID === "agent-chat:ag_bot_1")).toHaveLength(1);
+
+    await act(async () => {
+      deferredGetBot?.({ found: true, summary: SAMPLE_BOT_SUMMARY });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    });
+    expect(readBrainCount).toBe(2);
+    expect(renderer.root.findAll((n) => n.props?.testID === "agent-chat:ag_bot_1")).toHaveLength(1);
+
+    await act(async () => renderer.unmount());
+    reg.dispose();
+  });
+
+  it("supports Apply & Save, dirty-draft protection, budget/rollover workbench controls, create-thread lock, 3-tier writePolicy, and recommended host skills on iOS native", async () => {
+    setPlatformOs("ios");
+    (globalThis as { window?: unknown }).window = {
+      Image: class MockDomImage {
+        src = "";
+      },
+    };
+    resetSidebarPreferencesForTests();
+
+    const collectText = (node: ReactTestInstance): string =>
+      node.children
+        .map((child) => (typeof child === "string" ? child : collectText(child)))
+        .join("");
+
+    // 1. AgentTextAssist "Apply & Save" calls onApplyAndSave and preserves 1-step Undo
+    const applyAndSaveCalls: string[] = [];
+    const onApplyCalls: string[] = [];
+    let assistValue = "Original Soul";
+    let assistRenderer!: TestRenderer.ReactTestRenderer;
+    const renderAssist = () =>
+      React.createElement(AgentTextAssist, {
+        theme: TEST_THEME,
+        fieldKind: "bot_soul",
+        value: assistValue,
+        onApply: (nextText: string) => {
+          onApplyCalls.push(nextText);
+          assistValue = nextText;
+        },
+        onApplyAndSave: async (nextText: string) => {
+          applyAndSaveCalls.push(nextText);
+          assistValue = nextText;
+        },
+        onOptimize: async () => ({
+          ok: true,
+          optimizedText: "Saved Concise Soul",
+          summary: "Condensed",
+          providerUsed: "antigravity/gemini-4-hydrogen",
+          error: null,
+        }),
+        actorMemberId: "jerry",
+      });
+
+    await act(async () => {
+      assistRenderer = TestRenderer.create(renderAssist());
+    });
+    await act(async () => {
+      assistRenderer.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.aiOptimizeAction"))!
+        .props.onPress();
+    });
+    await act(async () => {
+      await assistRenderer.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.aiPresetPolish"))!
+        .props.onPress();
+    });
+    await act(async () => {
+      await assistRenderer.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.aiOptimizeApplyAndSave"))!
+        .props.onPress();
+    });
+    expect(applyAndSaveCalls).toEqual(["Saved Concise Soul"]);
+    await act(async () => {
+      assistRenderer.update(renderAssist());
+    });
+    await act(async () => {
+      assistRenderer.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.aiOptimizeUndo"))!
+        .props.onPress();
+    });
+    expect(onApplyCalls).toEqual(["Original Soul"]);
+    await act(async () => assistRenderer.unmount());
+
+    // 2. Host registry for Inspector, Skills/Triggers, and Workbench checks
+    const updateBotPayloads: Array<Record<string, unknown>> = [];
+    const createThreadPayloads: Array<Record<string, unknown>> = [];
+    let resolveCreateThread!: (res: {
+      ok: boolean;
+      thread: (typeof SAMPLE_BOT_SUMMARY.threads)[0];
+    }) => void;
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => ({ found: true, summary: SAMPLE_BOT_SUMMARY }),
+      updateBot: async (input) => {
+        updateBotPayloads.push(input as unknown as Record<string, unknown>);
+        return { ok: true, summary: SAMPLE_BOT_SUMMARY };
+      },
+      createBotThread: async (input) => {
+        createThreadPayloads.push(input as unknown as Record<string, unknown>);
+        if (input.rolloverFromThreadId) {
+          return {
+            ok: true,
+            thread: {
+              ...SAMPLE_BOT_SUMMARY.threads[0]!,
+              threadId: "thr_rolled",
+              title: "Rolled Over",
+            },
+          };
+        }
+        return new Promise((resolve) => {
+          resolveCreateThread = resolve;
+        });
+      },
+      readBotBrain: async () => ({
+        bot: SAMPLE_BOT_SUMMARY.bot,
+        hostId: "m4",
+        canEdit: true,
+        soulMarkdown: "# Server Soul",
+        coreMemoryMarkdown: "- Server Memory",
+        coreMemoryBytes: 15,
+        memoryDocs: [],
+        mcpTemplates: [],
+        configuredSecretKeys: [],
+        threads: SAMPLE_BOT_SUMMARY.threads,
+        archivedThreads: [],
+        evolutionProposals: [],
+        skills: [],
+        guardrailStatus: {
+          dailySpentUsd: 4.1,
+          dailyBudgetUsd: 5,
+          autoRunsLastHour: 2,
+          maxAutoRunsPerHour: 12,
+          pausedByGuardrail: true,
+          pauseReason: "Daily budget exceeded",
+        },
+        recentRuns: [],
+      }),
+    });
+
+    // 3. BotInspectorPanels preserves dirty soulDraft when props refresh and renders unsaved badge
+    let inspectorRenderer!: TestRenderer.ReactTestRenderer;
+    const renderInspector = (soulFromServer: string) =>
+      React.createElement(BotInspectorPanels, {
+        activeTab: "soul",
+        theme: TEST_THEME,
+        hostEntry: reg.entry,
+        bot: SAMPLE_BOT_SUMMARY.bot,
+        actorMemberId: "jerry",
+        canEdit: true,
+        soulMarkdown: soulFromServer,
+        coreMemoryMarkdown: "- Core",
+        coreMemoryBytes: 6,
+        memoryDocs: [],
+        mcpTemplates: [],
+        configuredSecretKeys: [],
+        onRefreshBrain: async () => {},
+      });
+
+    await act(async () => {
+      inspectorRenderer = TestRenderer.create(renderInspector("# Server V1"));
+    });
+    const soulInput = inspectorRenderer.root.findAll((n) => n.props?.multiline === true).at(0)!;
+    await act(async () => {
+      soulInput.props.onChangeText("# Unsaved User Edit");
+    });
+    expect(collectText(inspectorRenderer.root)).toContain("bots.unsavedChangesBadge");
+
+    await act(async () => {
+      inspectorRenderer.update(renderInspector("# Server V2"));
+    });
+    const refreshedSoulInput = inspectorRenderer.root
+      .findAll((n) => n.props?.multiline === true)
+      .at(0)!;
+    expect(refreshedSoulInput.props.value).toBe("# Unsaved User Edit");
+    await act(async () => inspectorRenderer.unmount());
+
+    // 4. BotSkillsTriggersPanels renders 3 writePolicy chips & enables missing recommended host skills in 1 click
+    let skillsRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      skillsRenderer = TestRenderer.create(
+        React.createElement(BotSkillsTriggersPanels, {
+          activeTab: "skills",
+          theme: TEST_THEME,
+          hostEntry: reg.entry,
+          bot: { ...SAMPLE_BOT_SUMMARY.bot, templateId: "ops", enabledHostSkillIds: [] },
+          actorMemberId: "jerry",
+          canEdit: true,
+          skills: [
+            {
+              id: "gitea",
+              name: "Gitea",
+              description: "Issues & PRs",
+              filePath: "/skills/gitea/SKILL.md",
+              source: "host",
+              enabled: false,
+            },
+            {
+              id: "zzz-other",
+              name: "ZZZ Other",
+              description: "Other",
+              filePath: "/skills/zzz-other/SKILL.md",
+              source: "host",
+              enabled: false,
+            },
+          ],
+          configuredSecretKeys: [],
+          recentRuns: [],
+          onRefreshBrain: async () => {},
+        }),
+      );
+    });
+    expect(collectNativeViolations(skillsRenderer.root)).toEqual([]);
+    const skillsText = collectText(skillsRenderer.root);
+    expect(skillsText).toContain("bots.recommendedBadge");
+    expect(skillsText).toContain("bots.enableRecommendedSkillsAction");
+    await act(async () => {
+      await skillsRenderer.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.enableRecommendedSkillsAction"))!
+        .props.onPress();
+    });
+    expect(updateBotPayloads[0]).toEqual(
+      expect.objectContaining({
+        enabledHostSkillIds: ["gitea"],
+      }),
+    );
+
+    await act(async () => {
+      skillsRenderer.update(
+        React.createElement(BotSkillsTriggersPanels, {
+          activeTab: "triggers",
+          theme: TEST_THEME,
+          hostEntry: reg.entry,
+          bot: {
+            ...SAMPLE_BOT_SUMMARY.bot,
+            guardrails: { ...SAMPLE_BOT_SUMMARY.bot.guardrails, writePolicy: "safe-auto" },
+          },
+          actorMemberId: "jerry",
+          canEdit: true,
+          skills: [],
+          configuredSecretKeys: [],
+          recentRuns: [],
+          onRefreshBrain: async () => {},
+        }),
+      );
+    });
+    expect(collectNativeViolations(skillsRenderer.root)).toEqual([]);
+    const triggersText = collectText(skillsRenderer.root);
+    expect(triggersText).toContain("bots.writePolicyConfirm");
+    expect(triggersText).toContain("bots.writePolicySafeAuto");
+    expect(triggersText).toContain("bots.writePolicyAuto");
+    expect(triggersText).toContain("bots.writePolicySyncHint");
+    expect(triggersText).toContain("bots.scheduleThreadDedicated");
+    await act(async () => skillsRenderer.unmount());
+
+    // 5. BotWorkbenchScreen shows budget pill, paused-auto banner, rollover in More menu, and locks double create-thread
+    let wbRenderer!: TestRenderer.ReactTestRenderer;
+    let wbMounted = false;
+    try {
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            layout: { compact: false, platform: "ios" },
+            params: { hostId: "m4", botId: "conductor-1", actorMemberId: "jerry" },
+          }),
+        );
+        wbMounted = true;
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      });
+      expect(collectNativeViolations(wbRenderer.root)).toEqual([]);
+      const wbText = collectText(wbRenderer.root);
+      expect(wbText).toContain("bots.budgetPillLabel");
+      expect(wbText).toContain("bots.pausedAutoOnlyBanner");
+
+      const moreActionsBtn = wbRenderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.accessibilityLabel === "bots.threadActionsMenu",
+      )[0];
+      expect(moreActionsBtn).toBeDefined();
+      await act(async () => {
+        moreActionsBtn!.props.onPress();
+      });
+      expect(collectText(wbRenderer.root)).toContain("bots.rolloverThreadAction");
+
+      const openNewThreadBtn = wbRenderer.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.newThreadAction"))!;
+      await act(async () => {
+        openNewThreadBtn.props.onPress();
+      });
+      const submitCreateBtn = wbRenderer.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.createThreadAction"))!;
+      await act(async () => {
+        void submitCreateBtn.props.onPress();
+      });
+      // While in flight, button is disabled and shows creating state
+      expect(collectText(wbRenderer.root)).toContain("bots.creatingThreadAction");
+      const lockedBtn = wbRenderer.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.creatingThreadAction"))!;
+      expect(lockedBtn.props.disabled).toBe(true);
+
+      await act(async () => {
+        resolveCreateThread({
+          ok: true,
+          thread: { ...SAMPLE_BOT_SUMMARY.threads[0]!, threadId: "thr_2", title: "Thread 2" },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      });
+      expect(createThreadPayloads).toHaveLength(1);
+    } finally {
+      if (wbMounted) {
+        await act(async () => wbRenderer.unmount());
+      }
+      reg.dispose();
+    }
+  });
+
+  it("renders compact mobile Workbench in 2 rows without thread clipping, resolves host name, shows drift banner, and registers zh-Hans-CN locale aliases", async () => {
+    setPlatformOs("ios");
+    hostsOverrideBox.current = [{ serverId: "srv_xZ0OKidiIshH", label: "m4" }];
+    const createThreadCalls: Array<Record<string, unknown>> = [];
+    const updateThreadCalls: Array<Record<string, unknown>> = [];
+    let currentThreads: BotThreadSummary[] = [
+      {
+        threadId: "thr_cto_main",
+        botId: "cto-91cc85",
+        agentId: "ag_cto_main",
+        title: "产品CTO",
+        isPrimary: true,
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-15T10:00:00.000Z",
+        lastActivityAt: "2026-12-15T10:00:00.000Z",
+        liveStatus: "idle" as const,
+        liveProvider: "opencode",
+        liveModel: "opencode/subq-savant-1.4-free",
+        liveModeId: "default",
+        unread: false,
+        pendingPermissions: 0,
+        waitingOnCount: 0,
+      },
+      {
+        threadId: "thr_del_1",
+        botId: "cto-91cc85",
+        agentId: "ag_del_1",
+        title: "Delegate · 诊断网站 UI/UX 问题",
+        isPrimary: false,
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-15T10:01:00.000Z",
+        lastActivityAt: "2026-12-15T10:01:00.000Z",
+        liveStatus: "unread" as const,
+        liveProvider: "antigravity",
+        liveModel: "gemini-4-neon",
+        liveModeId: "full-access",
+        unread: true,
+        pendingPermissions: 0,
+        waitingOnCount: 0,
+      },
+      {
+        threadId: "thr_del_2",
+        botId: "cto-91cc85",
+        agentId: "ag_del_2",
+        title: "Delegate · 清理 Gitea 分支",
+        isPrimary: false,
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-15T10:02:00.000Z",
+        lastActivityAt: "2026-12-15T10:02:00.000Z",
+        liveStatus: "idle" as const,
+        liveProvider: "antigravity",
+        liveModel: "gemini-4-neon",
+        liveModeId: "build",
+        liveAvailableModeIds: ["build", "plan"],
+        unread: false,
+        pendingPermissions: 0,
+        waitingOnCount: 0,
+      },
+    ];
+
+    let rejectModeSyncOnce = false;
+
+    const summaryBot: BotRuntimeSummary["bot"] = {
+      ...SAMPLE_BOT_SUMMARY.bot,
+      id: "cto-91cc85",
+      name: "产品CTO",
+      shortName: "CTO",
+      scope: "personal",
+      teamSlug: null,
+      primaryAgentId: "ag_cto_main",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      guardrails: {
+        ...SAMPLE_BOT_SUMMARY.bot.guardrails,
+        dailyBudgetUsd: 5,
+        writePolicy: "safe-auto",
+        pausedByGuardrail: false,
+      },
+    };
+
+    const buildSummary = (): BotRuntimeSummary => ({
+      bot: summaryBot,
+      hostId: "srv_xZ0OKidiIshH",
+      avatarDataUri: null,
+      status: "idle",
+      unreadCount: 1,
+      activeThreadCount: currentThreads.length,
+      unreadThreadCount: 1,
+      needsInputCount: 0,
+      delegatedRunningCount: 0,
+      pendingEvolutionCount: 0,
+      canEdit: true,
+      threads: currentThreads,
+    });
+
+    const reg = registerTeamCollabHost({
+      hostId: "srv_xZ0OKidiIshH",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "srv_xZ0OKidiIshH",
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listProviders: async () => [
+        {
+          provider: "antigravity",
+          label: "Antigravity",
+          available: true,
+          models: ["gemini-4-neon"],
+          modelOptions: [{ id: "gemini-4-neon", label: "Gemini 4 Neon" }],
+        },
+        {
+          provider: "opencode",
+          label: "OpenCode",
+          available: true,
+          models: ["opencode/subq-savant-1.4-free"],
+          modelOptions: [{ id: "opencode/subq-savant-1.4-free", label: "SubQ Savant 1.4 Free" }],
+        },
+      ],
+      listBots: async () => ({ hostId: "srv_xZ0OKidiIshH", bots: [buildSummary()] }),
+      getBot: async () => ({
+        found: true,
+        summary: buildSummary(),
+      }),
+      createBot: async () => ({ ok: true, summary: buildSummary() }),
+      readBotBrain: async () => ({
+        bot: summaryBot,
+        hostId: "srv_xZ0OKidiIshH",
+        canEdit: true,
+        soulMarkdown: "# Soul",
+        coreMemoryMarkdown: "# Memory",
+        coreMemoryBytes: 8,
+        memoryDocs: [],
+        mcpTemplates: [],
+        configuredSecretKeys: [],
+        skills: [],
+        availableHostSkills: [],
+        recentRuns: [],
+        threads: currentThreads,
+        archivedThreads: [],
+        evolutionProposals: [],
+        guardrailStatus: {
+          dailySpentUsd: 1.34,
+          dailyBudgetUsd: 5,
+          autoRunsLastHour: 0,
+          maxAutoRunsPerHour: 12,
+          pausedByGuardrail: false,
+          pauseReason: null,
+        },
+      }),
+      createBotThread: async (input) => {
+        createThreadCalls.push(input as unknown as Record<string, unknown>);
+        const nextThread = {
+          threadId: "thr_cto_v2",
+          botId: "cto-91cc85",
+          agentId: "ag_cto_v2",
+          title: "产品CTO (2)",
+          isPrimary: true,
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-15T11:00:00.000Z",
+          lastActivityAt: "2026-12-15T11:00:00.000Z",
+          liveStatus: "idle" as const,
+          liveProvider: "antigravity",
+          liveModel: "gemini-4-neon",
+          unread: false,
+          pendingPermissions: 0,
+          waitingOnCount: 0,
+        };
+        currentThreads = [...currentThreads.slice(1), nextThread];
+        return { ok: true, thread: nextThread };
+      },
+      updateBotThread: async (input) => {
+        updateThreadCalls.push(input as unknown as Record<string, unknown>);
+        if (input.syncWritePolicyMode) {
+          if (rejectModeSyncOnce) {
+            rejectModeSyncOnce = false;
+            throw new Error("Live permission mode switching is unavailable on this host");
+          }
+          currentThreads = currentThreads.map((thr) =>
+            thr.threadId === input.threadId ? { ...thr, liveModeId: "auto" } : thr,
+          );
+        }
+        return {
+          ok: true,
+          thread:
+            currentThreads.find((thr) => thr.threadId === input.threadId) ?? currentThreads[0]!,
+          activeThreads: currentThreads,
+          archivedThreads: [],
+        };
+      },
+      markBotRead: async () => ({ ok: true, summary: buildSummary() }),
+    });
+
+    const collectText = (node: ReactTestInstance): string =>
+      node.children
+        .map((child) => (typeof child === "string" ? child : collectText(child)))
+        .join("");
+
+    let wbRenderer!: TestRenderer.ReactTestRenderer;
+    let mounted = false;
+    try {
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "srv_xZ0OKidiIshH", label: "m4" },
+            layout: { compact: true, platform: "ios" },
+            params: {
+              hostId: "srv_xZ0OKidiIshH",
+              botId: "cto-91cc85",
+              threadId: "thr_cto_main",
+              actorMemberId: "jerry",
+            },
+          }),
+        );
+        mounted = true;
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(collectNativeViolations(wbRenderer!.root)).toEqual([]);
+
+      const renderedText = collectText(wbRenderer!.root);
+      // 1. Readable host display name resolved via useHosts(), not raw srv_... ID
+      expect(renderedText).toContain("m4");
+      expect(renderedText).not.toContain("srv_xZ0OKidiIshH");
+
+      // 2. Row 2 has Current Thread Picker trigger showing active thread & count; ThreadPicker groups all 3 threads cleanly
+      expect(renderedText).toContain("产品CTO");
+      expect(renderedText).toContain("(3)");
+
+      const openPickerAndExpandDelegation = async () => {
+        const triggerBtn = wbRenderer!.root.findAll(
+          (n) =>
+            typeof n.props?.onPress === "function" &&
+            typeof n.props?.accessibilityLabel === "string" &&
+            n.props.accessibilityLabel.startsWith("bots.threadPickerTriggerA11y"),
+        )[0];
+        expect(triggerBtn).toBeDefined();
+        await act(async () => {
+          triggerBtn!.props.onPress();
+        });
+        const delToggleBtn = wbRenderer!.root
+          .findAll((n) => typeof n.props?.onPress === "function")
+          .find((n) => collectText(n).includes("bots.threadPickerGroupDelegation"));
+        if (
+          delToggleBtn &&
+          !collectText(wbRenderer!.root).includes("Delegate · 诊断网站 UI/UX 问题")
+        ) {
+          await act(async () => {
+            delToggleBtn.props.onPress();
+          });
+        }
+      };
+
+      await openPickerAndExpandDelegation();
+      expect(collectNativeViolations(wbRenderer!.root)).toEqual([]);
+      const pickerOpenText = collectText(wbRenderer!.root);
+      expect(pickerOpenText).toContain("Delegate · 诊断网站 UI/UX 问题");
+      expect(pickerOpenText).toContain("Delegate · 清理 Gitea 分支");
+
+      // 3. Row 2 has pinned '+' (newThreadAction) and '⋯' (threadActionsMenu) with >= 32pt height
+      const plusBtn = wbRenderer!.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.accessibilityLabel === "bots.newThreadAction",
+      )[0];
+      const moreBtn = wbRenderer!.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.accessibilityLabel === "bots.threadActionsMenu",
+      )[0];
+      expect(plusBtn).toBeDefined();
+      expect(moreBtn).toBeDefined();
+      expect(
+        (StyleSheet.flatten(moreBtn!.props.style as never) as Record<string, unknown>)?.minHeight,
+      ).toBeGreaterThanOrEqual(32);
+
+      // 4. Drift banner detects live opencode/subq-savant-1.4-free vs bot default antigravity/gemini-4-neon
+      // and stricter mode banner detects liveModeId="default" vs writePolicy="safe-auto"
+      expect(renderedText).toContain("bots.threadModelDriftBanner");
+      expect(renderedText).toContain("bots.threadModeDriftBanner");
+      const applyDriftBtn = wbRenderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.threadModelDriftApply"));
+      expect(applyDriftBtn).toBeDefined();
+
+      const syncModeBtn = wbRenderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.threadModeDriftSync"));
+      expect(syncModeBtn).toBeDefined();
+
+      // Failed sync surfaces error toast and keeps drift banner visible instead of faking success
+      rejectModeSyncOnce = true;
+      toastMocks.error.mockClear();
+      toastMocks.show.mockClear();
+      await act(async () => {
+        await syncModeBtn!.props.onPress();
+      });
+      expect(toastMocks.error).toHaveBeenCalledTimes(1);
+      expect(toastMocks.show).not.toHaveBeenCalledWith(
+        "bots.toastThreadModeSynced",
+        expect.anything(),
+      );
+      expect(collectText(wbRenderer!.root)).toContain("bots.threadModeDriftBanner");
+
+      // Successful sync clears drift banner and shows success toast
+      await act(async () => {
+        await syncModeBtn!.props.onPress();
+      });
+      expect(updateThreadCalls[1]).toEqual(
+        expect.objectContaining({
+          botId: "cto-91cc85",
+          threadId: "thr_cto_main",
+          actorMemberId: "jerry",
+          syncWritePolicyMode: true,
+        }),
+      );
+      expect(toastMocks.show).toHaveBeenCalledWith("bots.toastThreadModeSynced", {
+        variant: "success",
+      });
+      expect(collectText(wbRenderer!.root)).not.toContain("bots.threadModeDriftBanner");
+
+      // Switching to Delegate thread 2 with OpenCode ceiling (liveModeId="build", liveAvailableModeIds=["build","plan"])
+      // does not false-trigger mode drift banner even under auto/safe-auto policy
+      const openCodeCeilBtn = wbRenderer!.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.accessibilityLabel === "Delegate · 清理 Gitea 分支",
+      )[0];
+      expect(openCodeCeilBtn).toBeDefined();
+      await act(async () => {
+        openCodeCeilBtn!.props.onPress();
+      });
+      expect(collectText(wbRenderer!.root)).not.toContain("bots.threadModeDriftBanner");
+
+      // Switching to Delegate thread whose live model matches bot default & liveModeId is more permissive (full-access) hides both banners
+      await openPickerAndExpandDelegation();
+      const delegateBtn = wbRenderer!.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.accessibilityLabel === "Delegate · 诊断网站 UI/UX 问题",
+      )[0];
+      expect(delegateBtn).toBeDefined();
+      await act(async () => {
+        delegateBtn!.props.onPress();
+      });
+      expect(collectText(wbRenderer!.root)).not.toContain("bots.threadModelDriftBanner");
+      expect(collectText(wbRenderer!.root)).not.toContain("bots.threadModeDriftBanner");
+
+      // Switch back to main drifted thread and trigger 1-tap rollover
+      await openPickerAndExpandDelegation();
+      const mainThreadBtn = wbRenderer!.root.findAll(
+        (n) => typeof n.props?.onPress === "function" && n.props?.accessibilityLabel === "产品CTO",
+      )[0];
+      expect(mainThreadBtn).toBeDefined();
+      await act(async () => {
+        mainThreadBtn!.props.onPress();
+      });
+      const driftRolloverBtn = wbRenderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.threadModelDriftApply"));
+      await act(async () => {
+        await driftRolloverBtn!.props.onPress();
+      });
+      expect(createThreadCalls[0]).toEqual(
+        expect.objectContaining({
+          botId: "cto-91cc85",
+          rolloverFromThreadId: "thr_cto_main",
+        }),
+      );
+
+      // 5. Thread Actions menu opens touch-safe actions and transitions to Rename modal cleanly
+      await act(async () => {
+        moreBtn!.props.onPress();
+      });
+      expect(collectNativeViolations(wbRenderer!.root)).toEqual([]);
+      const menuText = collectText(wbRenderer!.root);
+      expect(
+        wbRenderer!.root.findAll(
+          (n) => n.props?.title === "bots.threadActionsTitle" && n.props?.open === true,
+        ).length,
+      ).toBeGreaterThan(0);
+      expect(menuText).toContain("bots.renameThreadAction");
+      expect(menuText).toContain("bots.rolloverThreadAction");
+      expect(menuText).toContain("bots.archiveThreadAction");
+      const renameRow = wbRenderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.renameThreadAction"));
+      await act(async () => {
+        renameRow!.props.onPress();
+      });
+      expect(
+        wbRenderer!.root.findAll(
+          (n) => n.props?.title === "bots.renameThreadTitle" && n.props?.open === true,
+        ).length,
+      ).toBeGreaterThan(0);
+      expect(collectText(wbRenderer!.root)).toContain("bots.renameThreadSave");
+      expect(updateThreadCalls).toHaveLength(2);
+
+      // 6. Chinese BCP-47 canonical locale keys for iOS (zh-Hans-CN -> zhCN)
+      const resourceKeys = Object.keys(messages.resources);
+      expect(resourceKeys).toEqual(
+        expect.arrayContaining(["en", "zh", "zh-CN", "zh-Hans", "zh-Hans-CN"]),
+      );
+      for (const localeKey of resourceKeys) {
+        expect(Intl.getCanonicalLocales(localeKey)[0]).toBe(localeKey);
+      }
+    } finally {
+      if (mounted) {
+        await act(async () => wbRenderer.unmount());
+      }
+      hostsOverrideBox.current = null;
+      reg.dispose();
+    }
+  });
+
+  it("normalizes legacy inspector tabs, classifies memory paths, and renders Setup/Knowledge/Memory Phase 1 controls safely on iOS native", async () => {
+    setPlatformOs("ios");
+    resetSidebarPreferencesForTests();
+
+    // 1. Pure tab/path classification helpers
+    expect(normalizeBotInspectorTab("soul")).toBe("setup");
+    expect(normalizeBotInspectorTab("mcp")).toBe("capabilities");
+    expect(normalizeBotInspectorTab("skills")).toBe("capabilities");
+    expect(normalizeBotInspectorTab("triggers")).toBe("runtime");
+    expect(normalizeBotInspectorTab("setup")).toBe("setup");
+    expect(normalizeBotInspectorTab("knowledge")).toBe("knowledge");
+    expect(normalizeBotInspectorTab("memory")).toBe("memory");
+    expect(normalizeBotInspectorTab("capabilities")).toBe("capabilities");
+    expect(normalizeBotInspectorTab("runtime")).toBe("runtime");
+    expect(normalizeBotInspectorTab("unknown")).toBeNull();
+    expect(normalizeBotInspectorTab(undefined)).toBeNull();
+
+    expect(resolveEvolutionInspectorTab("soul")).toBe("setup");
+    expect(resolveEvolutionInspectorTab("agents")).toBe("setup");
+    expect(resolveEvolutionInspectorTab("private_skill")).toBe("capabilities");
+    expect(resolveEvolutionInspectorTab("knowledge")).toBe("knowledge");
+
+    expect(classifyMemoryRelPath("MEMORY.md")).toEqual({ scope: "core", ownerMemberId: null });
+    expect(classifyMemoryRelPath("memory/daily/2026-12-17.md")).toEqual({
+      scope: "daily",
+      ownerMemberId: null,
+    });
+    expect(classifyMemoryRelPath("memory/topics/ops.md")).toEqual({
+      scope: "topic",
+      ownerMemberId: null,
+    });
+    expect(classifyMemoryRelPath("memory/private/jerry/pref.md")).toEqual({
+      scope: "private",
+      ownerMemberId: "jerry",
+    });
+
+    const saveProfileCalls: Array<Record<string, unknown>> = [];
+    const saveKnowledgeCalls: Array<Record<string, unknown>> = [];
+    const foldMemoryCalls: Array<Record<string, unknown>> = [];
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => ({
+        found: true,
+        summary: SAMPLE_BOT_SUMMARY,
+      }),
+      readBotBrain: async () => ({
+        bot: SAMPLE_BOT_SUMMARY.bot,
+        hostId: "m4",
+        canEdit: true,
+        soulMarkdown: "# Soul",
+        agentsMarkdown: "# Default AGENTS",
+        agentsIsDefault: true,
+        userMarkdown: "",
+        inheritedProfileScope: "team",
+        inheritedProfileId: "core",
+        inheritedProfileMarkdown: "Shared team profile.",
+        coreMemoryMarkdown: "- Never skip verify",
+        coreMemoryBytes: 19,
+        memoryDocs: [
+          {
+            relPath: "memory/daily/2026-12-17.md",
+            bytes: 30,
+            updatedAt: "2026-12-17T01:00:00.000Z",
+            scope: "daily",
+            ownerMemberId: null,
+          },
+        ],
+        knowledgeDocs: [
+          {
+            scope: "shared",
+            relPath: "knowledge/host-sop.md",
+            title: "Host SOP",
+            whenToUse: "When checking daemon status",
+            bytes: 64,
+            updatedAt: "2026-12-17T00:00:00.000Z",
+          },
+        ],
+        mcpTemplates: [],
+        configuredSecretKeys: [],
+        threads: SAMPLE_BOT_SUMMARY.threads,
+        archivedThreads: [],
+        evolutionProposals: [],
+        skills: [],
+        recentRuns: [],
+      }),
+      saveBotProfile: async (input) => {
+        saveProfileCalls.push(input as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          scope: input.scope,
+          targetId: input.targetId,
+          markdown: input.markdown,
+          updatedAt: "2026-12-17T02:00:00.000Z",
+        };
+      },
+      saveBotKnowledge: async (input) => {
+        saveKnowledgeCalls.push(input as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          doc: {
+            scope: input.scope,
+            relPath: input.relPath,
+            title: "Runbook",
+            whenToUse: "",
+            bytes: input.content.length,
+            updatedAt: "2026-12-17T02:00:00.000Z",
+          },
+          knowledgeDocs: [],
+        };
+      },
+      foldBotMemory: async (input) => {
+        foldMemoryCalls.push(input as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          foldedFiles: ["memory/daily/2026-12-17.md"],
+          appendedLines: 1,
+          coreMemoryBytes: 42,
+          coreMemoryMarkdown: "- Never skip verify\n- [2026-12-17] Note",
+          memoryDocs: [],
+        };
+      },
+    });
+
+    const collectText = (node: ReactTestInstance): string =>
+      node.children
+        .map((child) => (typeof child === "string" ? child : collectText(child)))
+        .join("");
+
+    let wbRenderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      // 2. Legacy params.inspectorTab="triggers" routes to runtime tab cleanly
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            layout: { compact: false, platform: "ios" },
+            params: {
+              hostId: "m4",
+              botId: "conductor-1",
+              inspectorTab: "triggers",
+              actorMemberId: "jerry",
+            },
+          }),
+        );
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(collectNativeViolations(wbRenderer!.root)).toEqual([]);
+      expect(collectText(wbRenderer!.root)).toContain("bots.schedulesTitle");
+
+      // Legacy params.inspectorTab="mcp" routes to capabilities tab
+      await act(async () => {
+        wbRenderer!.update(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            layout: { compact: false, platform: "ios" },
+            params: {
+              hostId: "m4",
+              botId: "conductor-1",
+              inspectorTab: "mcp",
+              actorMemberId: "jerry",
+            },
+          }),
+        );
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(collectNativeViolations(wbRenderer!.root)).toEqual([]);
+      expect(collectText(wbRenderer!.root)).toContain("bots.mcpRegistryTitle");
+      expect(collectText(wbRenderer!.root)).toContain("bots.mcpRoleKnowledge");
+      expect(collectText(wbRenderer!.root)).toContain("bots.privateSkillsTitle");
+
+      // 3. Switch to Setup tab -> AGENTS segment & Profile segment (saveBotProfile)
+      const setupBtn = wbRenderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.tabSetup"));
+      expect(setupBtn).toBeDefined();
+      await act(async () => {
+        setupBtn!.props.onPress();
+      });
+
+      const agentsSeg = wbRenderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.setupSegAgents"));
+      expect(agentsSeg).toBeDefined();
+      await act(async () => {
+        agentsSeg!.props.onPress();
+      });
+      expect(collectText(wbRenderer!.root)).toContain("bots.agentsDefaultHint");
+      expect(collectNativeViolations(wbRenderer!.root)).toEqual([]);
+
+      const profileSeg = wbRenderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.setupSegProfile"));
+      expect(profileSeg).toBeDefined();
+      await act(async () => {
+        profileSeg!.props.onPress();
+      });
+      expect(collectText(wbRenderer!.root)).toContain("bots.saveSharedProfileAction");
+      const saveProfileBtn = wbRenderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.saveSharedProfileAction"));
+      await act(async () => {
+        await saveProfileBtn!.props.onPress();
+      });
+      expect(saveProfileCalls[0]).toEqual(
+        expect.objectContaining({
+          scope: "team",
+          targetId: "core",
+          actorMemberId: "jerry",
+        }),
+      );
+
+      // 4. Switch to Knowledge tab -> inspect doc & saveBotKnowledge
+      const knowledgeTabBtn = wbRenderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.tabKnowledge"));
+      expect(knowledgeTabBtn).toBeDefined();
+      await act(async () => {
+        knowledgeTabBtn!.props.onPress();
+      });
+      expect(collectNativeViolations(wbRenderer!.root)).toEqual([]);
+      expect(collectText(wbRenderer!.root)).toContain("Host SOP");
+
+      const pathInput = wbRenderer!.root.find(
+        (n) => n.props?.placeholder === "bots.knowledgePathPlaceholder",
+      );
+      const bodyInput = wbRenderer!.root.find(
+        (n) => n.props?.placeholder === "bots.knowledgeContentPlaceholder",
+      );
+      await act(async () => {
+        pathInput.props.onChangeText("knowledge/release-check.md");
+        bodyInput.props.onChangeText("# Release Check\nVerify build.");
+      });
+      const saveKnowledgeBtn = wbRenderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.knowledgeSaveAction"));
+      await act(async () => {
+        await saveKnowledgeBtn!.props.onPress();
+      });
+      expect(saveKnowledgeCalls[0]).toEqual(
+        expect.objectContaining({
+          botId: "conductor-1",
+          scope: "bot",
+          relPath: "knowledge/release-check.md",
+          actorMemberId: "jerry",
+        }),
+      );
+
+      // 5. Switch to Memory tab -> trigger foldBotMemory
+      const memoryTabBtn = wbRenderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.tabMemory"));
+      expect(memoryTabBtn).toBeDefined();
+      await act(async () => {
+        memoryTabBtn!.props.onPress();
+      });
+      expect(collectNativeViolations(wbRenderer!.root)).toEqual([]);
+      const foldBtn = wbRenderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectText(n).includes("bots.memoryFoldAction"));
+      expect(foldBtn).toBeDefined();
+      await act(async () => {
+        await foldBtn!.props.onPress();
+      });
+      expect(foldMemoryCalls[0]).toEqual(
+        expect.objectContaining({
+          botId: "conductor-1",
+          actorMemberId: "jerry",
+          days: 7,
+          archiveFoldedDaily: true,
+        }),
+      );
+    } finally {
+      if (wbRenderer) {
+        await act(async () => wbRenderer!.unmount());
+      }
+      resetSidebarPreferencesForTests();
+      reg.dispose();
+    }
+  });
+});

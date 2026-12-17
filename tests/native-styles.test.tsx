@@ -477,6 +477,8 @@ describe("native-safe styles across all client UI surfaces", () => {
       });
     }
     resetTeamCollabHostRegistry();
+    previewHost.resetPreviewHostState();
+    resetSidebarPreferencesForTests();
     setPlatformOs(ORIGINAL_PLATFORM_OS);
     vi.restoreAllMocks();
   });
