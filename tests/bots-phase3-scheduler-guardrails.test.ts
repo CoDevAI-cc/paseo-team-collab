@@ -1,0 +1,769 @@
+// @vitest-environment node
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { PluginHookContext } from "@getpaseo/plugin/server";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { BotMemoryStore } from "../server/bot-memory.js";
+import { BotNotifier } from "../server/bot-notifier.js";
+import { BotRuntime } from "../server/bot-runtime.js";
+import { BotScheduler } from "../server/bot-scheduler.js";
+import { BotStore } from "../server/bot-store.js";
+import { SecretStore } from "../server/secret-store.js";
+import { UsageLedger } from "../server/usage-ledger.js";
+import { isWithinQuietHours, matchesSimpleCron } from "../shared/contracts.js";
+
+function localDateStr(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circuit breakers", () => {
+  let tmpDir: string;
+  let secretStore: SecretStore;
+  let botStore: BotStore;
+  let memoryStore: BotMemoryStore;
+  let usageLedger: UsageLedger;
+  let botNotifier: BotNotifier;
+  let runtime: BotRuntime;
+  let scheduler: BotScheduler;
+  let sentPrompts: string[];
+  let notifications: Array<{ title: string; body: string }>;
+  let mockPaseo: PluginHookContext["paseo"];
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-bot-p3-"));
+    secretStore = new SecretStore({ dataDir: tmpDir });
+    botStore = new BotStore({ dataDir: tmpDir });
+    memoryStore = new BotMemoryStore(botStore);
+    usageLedger = new UsageLedger({
+      dataDir: tmpDir,
+      getRetentionDays: () => 30,
+      getAuditRetentionDays: () => 90,
+    });
+    sentPrompts = [];
+    notifications = [];
+
+    botNotifier = new BotNotifier({
+      secretStore,
+      notifications: {
+        send: async (input) => {
+          notifications.push({ title: input.title, body: input.body });
+          return { status: "sent", notificationId: `n_${notifications.length}` };
+        },
+      },
+    });
+
+    mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => ({ id: "ag_bot_sched" }),
+        list: async () => ({ entries: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: () => ({
+          send: async (text: string) => {
+            sentPrompts.push(text);
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    scheduler = undefined as unknown as BotScheduler;
+    runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      usageLedger,
+      botNotifier,
+      getScheduler: () => scheduler,
+    });
+    scheduler = new BotScheduler({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      usageLedger,
+      botNotifier,
+      getHostId: () => "m4",
+    });
+  });
+
+  afterEach(() => {
+    scheduler.dispose();
+    usageLedger.close();
+    memoryStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("evaluates simple 5-field cron expressions and quiet hours including overnight wrap", () => {
+    // Monday 2026-12-14 09:30 local time
+    const mon0930 = new Date(2026, 11, 14, 9, 30, 0, 0);
+    expect(matchesSimpleCron("30 9 * * 1-5", mon0930)).toBe(true);
+    expect(matchesSimpleCron("*/15 9-11 * * 1", mon0930)).toBe(true);
+    expect(matchesSimpleCron("0,30 9 * * 7,1", mon0930)).toBe(true);
+    expect(matchesSimpleCron("45 9 * * 1-5", mon0930)).toBe(false);
+    expect(matchesSimpleCron("invalid cron", mon0930)).toBe(false);
+
+    const late2315 = new Date(2026, 11, 14, 23, 15, 0, 0);
+    const early0730 = new Date(2026, 11, 15, 7, 30, 0, 0);
+    const noon1230 = new Date(2026, 11, 15, 12, 30, 0, 0);
+    expect(isWithinQuietHours(late2315, "22:00", "08:00")).toBe(true);
+    expect(isWithinQuietHours(early0730, "22:00", "08:00")).toBe(true);
+    expect(isWithinQuietHours(noon1230, "22:00", "08:00")).toBe(false);
+    expect(isWithinQuietHours(noon1230, "12:00", "14:00")).toBe(true);
+  });
+
+  it("fires cron/interval schedules, skips quiet hours, and deduplicates same-minute cron ticks", async () => {
+    await runtime.createBot(
+      {
+        id: "ops-patrol",
+        name: "Ops Patrol",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "cron-morning",
+            name: "Morning Triage",
+            kind: "cron",
+            intervalMinutes: 60,
+            cronExpr: "0 9 * * 1-5",
+            prompt: "Summarize blocked PRs",
+            quietHoursStart: "22:00",
+            quietHoursEnd: "08:00",
+            enabled: true,
+          },
+          {
+            id: "interval-quiet",
+            name: "Hourly Health",
+            kind: "interval",
+            intervalMinutes: 60,
+            prompt: "Check worker health",
+            quietHoursStart: "08:30",
+            quietHoursEnd: "09:30",
+            enabled: true,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+
+    // 2026-12-14 09:00 local (Monday): cron-morning fires, interval-quiet skips due to quiet hours
+    const t0900 = new Date(2026, 11, 14, 9, 0, 10, 0).getTime();
+    const runs1 = await scheduler.tick(mockPaseo, t0900);
+    expect(runs1.map((r) => `${r.triggerId}:${r.status}`)).toEqual([
+      "cron-morning:queued",
+      "interval-quiet:skipped_quiet_hours",
+    ]);
+    expect(sentPrompts).toEqual(["[Scheduled: Morning Triage] Summarize blocked PRs"]);
+
+    // Second tick within same minute deduplicates cron-morning
+    const t0900Later = new Date(2026, 11, 14, 9, 0, 50, 0).getTime();
+    const runs2 = await scheduler.tick(mockPaseo, t0900Later);
+    expect(runs2.some((r) => r.triggerId === "cron-morning")).toBe(false);
+    expect(sentPrompts).toHaveLength(1);
+  });
+
+  it("routes plugin events with anti-recursion, project filters, and cooldowns", async () => {
+    await runtime.createBot(
+      {
+        id: "event-watcher",
+        name: "Event Watcher",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        eventSubscriptions: [
+          {
+            id: "live-issue-watch",
+            eventKind: "triage.live_issue",
+            promptTemplate: "Investigate {workspace} ({agent}) for {member}: {summary}",
+            projectFilter: "storefront",
+            enabled: true,
+          },
+        ],
+        guardrails: {
+          dailyBudgetUsd: 5,
+          maxAutoRunsPerHour: 12,
+          eventCooldownSec: 120,
+          writePolicy: "confirm",
+          allowedProjectKeys: ["storefront"],
+          pausedByGuardrail: false,
+        },
+      },
+      mockPaseo,
+    );
+
+    const t0 = Date.now();
+
+    // 1. Bot-originated events must NEVER trigger subscriptions
+    const botOriginRuns = await scheduler.handlePluginEvent(
+      {
+        kind: "triage.live_issue",
+        hostId: "m4",
+        projectKey: "storefront",
+        workspaceId: "ws_1",
+        workspaceName: "Storefront",
+        agentId: "ag_1",
+        memberId: "alice",
+        summary: "Looping",
+        isBotOrigin: true,
+      },
+      mockPaseo,
+      t0,
+    );
+    expect(botOriginRuns).toEqual([]);
+
+    // 2. Non-matching project is ignored
+    const otherProjRuns = await scheduler.handlePluginEvent(
+      {
+        kind: "triage.live_issue",
+        hostId: "m4",
+        projectKey: "payments-api",
+        workspaceId: "ws_2",
+        summary: "Stuck",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0,
+    );
+    expect(otherProjRuns).toEqual([]);
+
+    // 3. Matching event executes and interpolates template
+    const firstRuns = await scheduler.handlePluginEvent(
+      {
+        kind: "triage.live_issue",
+        hostId: "m4",
+        projectKey: "storefront",
+        workspaceId: "ws_1",
+        workspaceName: "Storefront PR #9",
+        agentId: "ag_worker",
+        memberId: "alice",
+        summary: "Repeated permission denial",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0,
+    );
+    expect(firstRuns).toHaveLength(1);
+    expect(firstRuns[0]?.status).toBe("queued");
+    expect(sentPrompts[0]).toBe(
+      "[Event: triage.live_issue] Investigate Storefront PR #9 (ag_worker) for alice: Repeated permission denial",
+    );
+
+    // 4. Event within 120s cooldown is skipped
+    const cooldownRuns = await scheduler.handlePluginEvent(
+      {
+        kind: "triage.live_issue",
+        hostId: "m4",
+        projectKey: "storefront",
+        workspaceId: "ws_1",
+        summary: "Again",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0 + 30_000,
+    );
+    expect(cooldownRuns[0]?.status).toBe("skipped_cooldown");
+    expect(sentPrompts).toHaveLength(1);
+
+    // 5. Event after cooldown fires again
+    const afterCooldownRuns = await scheduler.handlePluginEvent(
+      {
+        kind: "triage.live_issue",
+        hostId: "m4",
+        projectKey: "storefront",
+        workspaceId: "ws_1",
+        summary: "Still stuck",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0 + 125_000,
+    );
+    expect(afterCooldownRuns[0]?.status).toBe("queued");
+    expect(sentPrompts).toHaveLength(2);
+  });
+
+  it("enforces daily USD budget and hourly auto-run circuit breakers with manual resume", async () => {
+    await runtime.createBot(
+      {
+        id: "budget-bot",
+        name: "Budget Bot",
+        templateId: "conductor",
+        scope: "personal",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "hourly-check",
+            name: "Hourly Check",
+            kind: "interval",
+            intervalMinutes: 5,
+            prompt: "Run status sweep",
+            enabled: true,
+          },
+        ],
+        eventSubscriptions: [
+          {
+            id: "fail-watch",
+            eventKind: "turn.failed",
+            promptTemplate: "Analyze failure: {summary}",
+            enabled: true,
+          },
+        ],
+        guardrails: {
+          dailyBudgetUsd: 1.0,
+          maxAutoRunsPerHour: 2,
+          eventCooldownSec: 0,
+          writePolicy: "auto",
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+        },
+      },
+      mockPaseo,
+    );
+
+    const t0 = Date.now();
+    // Use up maxAutoRunsPerHour = 2 via two events
+    const ev1 = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", summary: "Err 1" },
+      mockPaseo,
+      t0,
+    );
+    const ev2 = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", summary: "Err 2" },
+      mockPaseo,
+      t0 + 1000,
+    );
+    expect(ev1[0]?.status).toBe("queued");
+    expect(ev2[0]?.status).toBe("queued");
+
+    // 3rd auto run within the hour trips hourly rate-limit circuit breaker
+    const ev3 = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", summary: "Err 3" },
+      mockPaseo,
+      t0 + 2000,
+    );
+    expect(ev3[0]?.status).toBe("blocked_rate_limit");
+    expect(botStore.getBot("budget-bot")?.guardrails.pausedByGuardrail).toBe(true);
+    expect(notifications.some((n) => n.title.includes("Guardrail"))).toBe(true);
+
+    // Manual trigger is blocked while paused
+    const blockedManual = await scheduler.triggerManualRun(
+      { botId: "budget-bot", actorMemberId: "jerry", prompt: "Try manual while paused" },
+      mockPaseo,
+      t0 + 3000,
+    );
+    expect(blockedManual.ok).toBe(false);
+    expect(blockedManual.run.status).toBe("blocked_paused");
+
+    // Resetting guardrail pause resumes bot
+    const resumed = await scheduler.resetGuardrailPause("budget-bot", "jerry", mockPaseo);
+    expect(resumed.ok).toBe(true);
+    expect(resumed.guardrailStatus.pausedByGuardrail).toBe(false);
+
+    const manualAfterReset = await scheduler.triggerManualRun(
+      { botId: "budget-bot", actorMemberId: "jerry", prompt: "Verify healthy now" },
+      mockPaseo,
+      t0 + 4000,
+    );
+    expect(manualAfterReset.ok).toBe(true);
+    expect(manualAfterReset.run.status).toBe("queued");
+
+    // Now exceed dailyBudgetUsd ($1.00) via UsageLedger turn_events
+    usageLedger.recordTurnEnd({
+      agentId: "ag_bot_sched",
+      turnId: "turn_expensive_1",
+      finishedAt: new Date(t0),
+      owner: {
+        kind: "member",
+        id: "jerry",
+        name: "Jerry",
+        email: "jerry@acme.example",
+        assignedAt: new Date(t0).toISOString(),
+      },
+      workspaceId: "bot:budget-bot",
+      provider: "claude",
+      model: "claude-opus-4-5",
+      currentUsage: { totalCostUsd: 1.35, inputTokens: 1000, outputTokens: 500 },
+      outcome: "completed",
+    });
+
+    expect(usageLedger.getDailyBotSpendUsd("budget-bot", localDateStr(t0))).toBeCloseTo(1.35, 2);
+
+    const tripped = await scheduler.evaluatePostTurnBudget("budget-bot", t0 + 5000);
+    expect(tripped).toBe(true);
+    expect(botStore.getBot("budget-bot")?.guardrails.pausedByGuardrail).toBe(true);
+
+    const brainAfter = runtime.readBrain({ botId: "budget-bot", actorMemberId: "jerry" });
+    expect(brainAfter.guardrailStatus?.pausedByGuardrail).toBe(true);
+    expect(brainAfter.guardrailStatus?.dailySpentUsd).toBeCloseTo(1.35, 2);
+    expect(brainAfter.recentRuns.some((r) => r.status === "blocked_budget")).toBe(true);
+  });
+
+  it("isolates dedicated scheduled checks from primary user thread while honoring threadMode='primary'", async () => {
+    let agentSeq = 0;
+    const sentByAgent = new Map<string, string[]>();
+    const isoPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => {
+          agentSeq += 1;
+          return { id: `ag_iso_${agentSeq}` };
+        },
+        list: async () => ({ entries: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            const list = sentByAgent.get(agentId) ?? [];
+            list.push(text);
+            sentByAgent.set(agentId, list);
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const created = await runtime.createBot(
+      {
+        id: "sched-iso-bot",
+        name: "Sched Iso Bot",
+        templateId: "ops",
+        scope: "personal",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "patrol",
+            name: "Morning Patrol",
+            kind: "cron",
+            intervalMinutes: 1440,
+            cronExpr: "0 9 * * *",
+            prompt: "Run daily check",
+            threadMode: "dedicated",
+            enabled: true,
+          },
+          {
+            id: "inline-sync",
+            name: "Inline Sync",
+            kind: "interval",
+            intervalMinutes: 60,
+            prompt: "Post in primary thread",
+            threadMode: "primary",
+            enabled: true,
+          },
+        ],
+      },
+      isoPaseo,
+    );
+    const primaryAgentId = created.summary.bot.primaryAgentId!;
+
+    // User chats normally on primary thread
+    await runtime.sendMessage(
+      { botId: "sched-iso-bot", actorMemberId: "jerry", text: "Hello main thread" },
+      isoPaseo,
+    );
+    expect(sentByAgent.get(primaryAgentId)).toEqual(["Hello main thread"]);
+
+    // Scheduled tick at 09:00 routes 'patrol' to a dedicated Auto thread, 'inline-sync' to primary
+    const t0900 = new Date(2026, 11, 16, 9, 0, 5, 0).getTime();
+    await scheduler.tick(isoPaseo, t0900);
+
+    const threads = memoryStore.listThreads("sched-iso-bot");
+    const patrolThread = threads.find((t) => t.title === "Auto · Morning Patrol");
+    expect(patrolThread).toBeDefined();
+    expect(patrolThread!.isPrimary).toBe(false);
+    expect(patrolThread!.agentId).not.toBe(primaryAgentId);
+    expect(sentByAgent.get(patrolThread!.agentId)).toEqual([
+      "[Scheduled: Morning Patrol] Run daily check",
+    ]);
+    expect(sentByAgent.get(primaryAgentId)).toEqual([
+      "Hello main thread",
+      "[Scheduled: Inline Sync] Post in primary thread",
+    ]);
+
+    // Manual "Run now" on dedicated schedule reuses the SAME dedicated thread without polluting primary
+    await scheduler.triggerManualRun(
+      { botId: "sched-iso-bot", actorMemberId: "jerry", scheduleId: "patrol" },
+      isoPaseo,
+      t0900 + 60_000,
+    );
+    expect(sentByAgent.get(patrolThread!.agentId)).toHaveLength(2);
+    expect(sentByAgent.get(primaryAgentId)).toHaveLength(2);
+  });
+
+  it("buffers cold-start events when paseo is null, enforces 50-item/5m TTL bounds, and skips tick(null) without failures", async () => {
+    await runtime.createBot(
+      {
+        id: "cold-start-bot",
+        name: "Cold Start Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "due-schedule",
+            name: "Due Sweep",
+            kind: "interval",
+            intervalMinutes: 1,
+            prompt: "Run sweep",
+            enabled: true,
+          },
+        ],
+        eventSubscriptions: [
+          {
+            id: "fail-sub",
+            eventKind: "turn.failed",
+            promptTemplate: "Failure on {project}: {summary}",
+            projectFilter: "checkout",
+            enabled: true,
+          },
+        ],
+        guardrails: {
+          dailyBudgetUsd: 5,
+          maxAutoRunsPerHour: 20,
+          eventCooldownSec: 0,
+          writePolicy: "confirm",
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+        },
+      },
+      mockPaseo,
+    );
+
+    const t0 = Date.now();
+    // tick(null) during cold start skips cleanly with zero failed trigger runs
+    const nullTickRuns = await scheduler.tick(null, t0);
+    expect(nullTickRuns).toEqual([]);
+    expect(memoryStore.listTriggerRuns("cold-start-bot", 20)).toEqual([]);
+
+    // Next tick once paseo is ready still fires the due schedule
+    const readyTickRuns = await scheduler.tick(mockPaseo, t0 + 1000);
+    expect(readyTickRuns.some((r) => r.triggerId === "due-schedule" && r.status === "queued")).toBe(
+      true,
+    );
+
+    // Cold-start event buffer bounds: > 50 entries drops oldest with overflow audit
+    for (let i = 0; i < 52; i += 1) {
+      await scheduler.handlePluginEvent(
+        {
+          kind: "turn.failed",
+          hostId: "m4",
+          projectKey: "checkout",
+          summary: `Cold err ${i}`,
+        },
+        null,
+        t0 + i,
+      );
+    }
+    expect(scheduler.getBufferedEventCount()).toBe(50);
+    const overflowAudit = usageLedger.queryAuditEvents({
+      category: "policy_guard",
+      limit: 20,
+    });
+    expect(overflowAudit.events.some((e) => e.action === "bot.event_buffer.overflow")).toBe(true);
+
+    // Entries older than 5m TTL expire cleanly with audit before replay
+    const staleFlush = await scheduler.flushBufferedEvents(mockPaseo, t0 + 6 * 60_000);
+    expect(staleFlush).toEqual([]);
+    expect(scheduler.getBufferedEventCount()).toBe(0);
+    const expiredAudit = usageLedger.queryAuditEvents({
+      category: "policy_guard",
+      limit: 20,
+    });
+    expect(expiredAudit.events.some((e) => e.action === "bot.event_buffer.expired")).toBe(true);
+
+    // Valid buffered event replays once Paseo becomes available
+    const tFresh = t0 + 7 * 60_000;
+    await scheduler.handlePluginEvent(
+      {
+        kind: "turn.failed",
+        hostId: "m4",
+        projectName: "checkout-web",
+        summary: "Flaky test",
+      },
+      null,
+      tFresh,
+    );
+    expect(scheduler.getBufferedEventCount()).toBe(1);
+    const flushed = await scheduler.flushBufferedEvents(mockPaseo, tFresh + 2_000);
+    expect(flushed).toHaveLength(1);
+    expect(flushed[0]?.status).toBe("queued");
+    expect(sentPrompts.at(-1)).toBe("[Event: turn.failed] Failure on checkout-web: Flaky test");
+  });
+
+  it("matches projectName, workspaceDir, and basename while suppressing originBotId self-trigger", async () => {
+    await runtime.createBot(
+      {
+        id: "bot-a",
+        name: "Bot A",
+        templateId: "conductor",
+        scope: "team",
+        actorMemberId: "jerry",
+        eventSubscriptions: [
+          {
+            id: "handoff-sub-a",
+            eventKind: "handoff.created",
+            promptTemplate: "A saw {summary}",
+            projectFilter: "payment-service",
+            enabled: true,
+          },
+        ],
+        guardrails: {
+          dailyBudgetUsd: 5,
+          maxAutoRunsPerHour: 12,
+          eventCooldownSec: 0,
+          writePolicy: "confirm",
+          allowedProjectKeys: ["payment-service"],
+          pausedByGuardrail: false,
+        },
+      },
+      mockPaseo,
+    );
+    await runtime.createBot(
+      {
+        id: "bot-b",
+        name: "Bot B",
+        templateId: "messenger",
+        scope: "team",
+        actorMemberId: "jerry",
+        eventSubscriptions: [
+          {
+            id: "handoff-sub-b",
+            eventKind: "handoff.created",
+            promptTemplate: "B saw {summary}",
+            projectFilter: "payment-service",
+            enabled: true,
+          },
+        ],
+        guardrails: {
+          dailyBudgetUsd: 5,
+          maxAutoRunsPerHour: 12,
+          eventCooldownSec: 0,
+          writePolicy: "confirm",
+          allowedProjectKeys: ["payment-service"],
+          pausedByGuardrail: false,
+        },
+      },
+      mockPaseo,
+    );
+
+    const runs = await scheduler.handlePluginEvent(
+      {
+        kind: "handoff.created",
+        hostId: "m4",
+        projectKey: "ws_unrelated_id",
+        workspaceId: "ws_unrelated_id",
+        workspaceDir: "/repos/payment-service",
+        summary: "Handed off by Bot A",
+        isBotOrigin: false,
+        originBotId: "bot-a",
+      },
+      mockPaseo,
+    );
+
+    expect(runs).toHaveLength(1);
+    expect(runs[0]?.botId).toBe("bot-b");
+    expect(sentPrompts).toEqual(["[Event: handoff.created] B saw Handed off by Bot A"]);
+  });
+
+  it("routes handoff.claim and permission.waiting events and invokes scheduler onTick callback", async () => {
+    const tickTimestamps: number[] = [];
+    const tickScheduler = new BotScheduler({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      usageLedger,
+      botNotifier,
+      getHostId: () => "m4",
+      onTick: (_paseo, nowMs) => {
+        tickTimestamps.push(nowMs);
+      },
+    });
+    try {
+      await runtime.createBot(
+        {
+          id: "p1-event-bot",
+          name: "P1 Event Bot",
+          templateId: "messenger",
+          scope: "team",
+          actorMemberId: "jerry",
+          eventSubscriptions: [
+            {
+              id: "claim-sub",
+              eventKind: "handoff.claim",
+              promptTemplate: "Claimed {workspace} by {member}: {summary}",
+              enabled: true,
+            },
+            {
+              id: "perm-wait-sub",
+              eventKind: "permission.waiting",
+              promptTemplate: "Waiting >3m {workspace} ({agent}): {summary}",
+              enabled: true,
+            },
+          ],
+          guardrails: {
+            dailyBudgetUsd: 5,
+            maxAutoRunsPerHour: 12,
+            eventCooldownSec: 0,
+            writePolicy: "confirm",
+            allowedProjectKeys: [],
+            pausedByGuardrail: false,
+          },
+        },
+        mockPaseo,
+      );
+
+      const tNow = Date.now();
+      await tickScheduler.tick(mockPaseo, tNow);
+      expect(tickTimestamps).toEqual([tNow]);
+
+      const claimRuns = await tickScheduler.handlePluginEvent(
+        {
+          kind: "handoff.claim",
+          hostId: "m4",
+          workspaceId: "ws_1",
+          workspaceName: "Storefront",
+          memberId: "alice",
+          summary: "@alice claimed Storefront",
+        },
+        mockPaseo,
+        tNow + 100,
+      );
+      expect(claimRuns).toHaveLength(1);
+      expect(claimRuns[0]?.status).toBe("queued");
+
+      const waitRuns = await tickScheduler.handlePluginEvent(
+        {
+          kind: "permission.waiting",
+          hostId: "m4",
+          workspaceId: "ws_1",
+          workspaceName: "Storefront",
+          agentId: "ag_blocked",
+          summary: "Permission 'Bash' waiting >3m",
+        },
+        mockPaseo,
+        tNow + 200,
+      );
+      expect(waitRuns).toHaveLength(1);
+      expect(waitRuns[0]?.status).toBe("queued");
+      expect(sentPrompts).toEqual([
+        "[Event: handoff.claim] Claimed Storefront by alice: @alice claimed Storefront",
+        "[Event: permission.waiting] Waiting >3m Storefront (ag_blocked): Permission 'Bash' waiting >3m",
+      ]);
+    } finally {
+      tickScheduler.dispose();
+    }
+  });
+});

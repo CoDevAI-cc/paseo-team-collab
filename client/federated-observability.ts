@@ -1,6 +1,8 @@
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import {
   escapeCsvCell,
+  isInternalBotAgentRecord,
+  isInternalBotWorkspaceRecord,
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
   resolveEffectiveAgentTitle,
@@ -161,6 +163,9 @@ interface FallbackWorkspaceRecord {
   id: string;
   branch?: string | null;
   gitRuntime?: { currentBranch?: string | null } | null;
+  directory?: string | null;
+  workspaceDirectory?: string | null;
+  projectRootPath?: string | null;
   archivingAt?: string | null;
   background?: boolean;
   metadata?: unknown;
@@ -174,6 +179,7 @@ interface FallbackAgentRecord {
   provider?: string;
   model?: string | null;
   status?: string;
+  cwd?: string | null;
   background?: boolean;
   archivedAt?: string | null;
   requiresAttention?: boolean;
@@ -436,7 +442,7 @@ async function buildBasicFallbackForHost(params: {
 
   const wsById = new Map<string, FallbackWorkspaceRecord>();
   for (const ws of wsRes.entries ?? []) {
-    if (ws && typeof ws.id === "string" && !ws.archivingAt && !ws.background) {
+    if (ws && typeof ws.id === "string" && !ws.archivingAt && !isInternalBotWorkspaceRecord(ws)) {
       wsById.set(ws.id, ws);
     }
   }
@@ -445,7 +451,7 @@ async function buildBasicFallbackForHost(params: {
   for (const raw of agentsRes.entries ?? []) {
     if (!raw || typeof raw !== "object") continue;
     const ag = "agent" in raw && raw.agent ? raw.agent : (raw as FallbackAgentRecord);
-    if (!ag || typeof ag.id !== "string" || ag.archivedAt || ag.background) {
+    if (!ag || typeof ag.id !== "string" || ag.archivedAt || isInternalBotAgentRecord(ag)) {
       continue;
     }
     rawAgents.push(ag);

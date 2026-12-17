@@ -25,9 +25,4 @@ jobs:
           cache: npm
       # Paseo supplies host libraries at runtime; they are devDependencies only.
       - run: npm ci --ignore-scripts
-      - run: npm run typecheck
-      - run: npm run lint
-      - run: npm run format:check
-      - run: npm test
-      - run: npx vite build --config preview/vite.config.ts --outDir ../dist/preview-check
-      - run: npm run pack:check
+      - run: npm run check

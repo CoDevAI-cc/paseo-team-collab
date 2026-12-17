@@ -1101,7 +1101,7 @@ describe("index.server.ts naming hooks & RPC isolation", () => {
       title: null,
       archivingAt: null,
       labels: [],
-      metadata: { ...(beforeModified?.metadata ?? {}) },
+      metadata: { ...beforeModified?.metadata },
     });
     manager.handleWorkspaceCreateAfter(
       {
@@ -1110,7 +1110,7 @@ describe("index.server.ts naming hooks & RPC isolation", () => {
           name: "ws_wt_after",
           cwd: "/srv/worktrees/ws_wt_after",
           projectId: "proj_1",
-          metadata: { ...(beforeModified?.metadata ?? {}) },
+          metadata: { ...beforeModified?.metadata },
         } as unknown as Parameters<NamingManager["handleWorkspaceCreateAfter"]>[0]["workspace"],
       },
       { paseo: mock.paseo, signal: new AbortController().signal },
@@ -1233,7 +1233,7 @@ describe("index.server.ts naming hooks & RPC isolation", () => {
       title: null,
       archivingAt: null,
       labels: [],
-      metadata: { ...(beforeBlank?.metadata ?? {}) },
+      metadata: { ...beforeBlank?.metadata },
     });
     manager.handleWorkspaceCreateAfter(
       {
@@ -1242,7 +1242,7 @@ describe("index.server.ts naming hooks & RPC isolation", () => {
           name: "ws_blank_wt",
           cwd: "/srv/worktrees/blank-wt-1",
           projectId: null,
-          metadata: { ...(beforeBlank?.metadata ?? {}) },
+          metadata: { ...beforeBlank?.metadata },
         } as unknown as Parameters<NamingManager["handleWorkspaceCreateAfter"]>[0]["workspace"],
       },
       { paseo: mock.paseo, signal: new AbortController().signal },

@@ -8,19 +8,57 @@ import type {
 import {
   CrossHostAgentCarryoverTimelineDataSchema,
   HostSoundAlertSettingsSchema,
+  isInternalBotAgentRecord,
+  isInternalBotWorkspaceRecord,
   parseWorkspaceMigratedToMetadata,
+  parseBotSlashArgs,
   parseWorkspaceOwnerMetadata,
   parseWorkspaceSoundOverrideMetadata,
   serializeWorkspaceSoundOverrideMetadata,
   SOUND_PACK_IDS,
   SYSTEM_BOT_MEMBER_ID,
+  TEAM_COLLAB_AGENT_BOTS_PANEL_ID,
   TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_KIND,
   TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION,
   TEAM_COLLAB_SOUND_META_KEY,
   TeamCollabSettingsSchema,
+  teamCollabAgentBotsGetRpc,
+  teamCollabAgentBotsSetRpc,
   teamCollabAuditExportRpc,
   teamCollabAuditQueryRpc,
   teamCollabAuditRecordPermissionRpc,
+  teamCollabBotsAvatarUploadRpc,
+  teamCollabBotsBrainReadRpc,
+  teamCollabBotsBrainSaveRpc,
+  teamCollabBotsCreateRpc,
+  teamCollabBotsDeleteRpc,
+  teamCollabBotsEnsurePrimaryRpc,
+  teamCollabBotsEvolutionResolveRpc,
+  teamCollabBotsGetRpc,
+  teamCollabBotsGuardrailResetRpc,
+  teamCollabBotsInboxRpc,
+  teamCollabBotsKnowledgeDeleteRpc,
+  teamCollabBotsKnowledgeReadRpc,
+  teamCollabBotsKnowledgeSaveRpc,
+  teamCollabBotsListRpc,
+  teamCollabBotsMarkReadRpc,
+  teamCollabBotsMemoryDeleteRpc,
+  teamCollabBotsMemoryFoldRpc,
+  teamCollabBotsMemorySearchRpc,
+  teamCollabBotsProfileGetRpc,
+  teamCollabBotsProfileSaveRpc,
+  teamCollabBotsSendRpc,
+  teamCollabBotsSkillDeleteRpc,
+  teamCollabBotsSkillFileDeleteRpc,
+  teamCollabBotsSkillFileReadRpc,
+  teamCollabBotsSkillFileSaveRpc,
+  teamCollabBotsSkillSaveRpc,
+  teamCollabBotsThreadCreateRpc,
+  teamCollabBotsThreadsBatchArchiveRpc,
+  teamCollabBotsThreadUpdateRpc,
+  teamCollabBotsTriggerRunRpc,
+  teamCollabBotsUpdateRpc,
+  teamCollabBotsWebhookTestRpc,
   teamCollabHandoffAnnotateRpc,
   teamCollabHandoffClaimRpc,
   teamCollabHandoffCreateRpc,
@@ -39,6 +77,10 @@ import {
   teamCollabHandoffCrossHostUnlockRpc,
   teamCollabHandoffDetailRpc,
   teamCollabHandoffResolveAnnotationRpc,
+  teamCollabMcpRegistryListRpc,
+  teamCollabMcpRegistryRemoveRpc,
+  teamCollabMcpRegistryTestRpc,
+  teamCollabMcpRegistryUpsertRpc,
   teamCollabNamingApplyAgentRpc,
   teamCollabNamingApplyWorkspaceRpc,
   teamCollabNamingBatchWorkspacesRpc,
@@ -49,9 +91,11 @@ import {
   teamCollabNamingStatusRpc,
   teamCollabNotificationFilterGetRpc,
   teamCollabNotificationFilterSetRpc,
+  teamCollabSidebarMemberPrefsSetRpc,
   teamCollabSidebarSavedViewsSetRpc,
   teamCollabSidebarSnapshotRpc,
   teamCollabSoundEventsSubscription,
+  teamCollabTextOptimizeRpc,
   teamCollabTriageMarkReadRpc,
   teamCollabTriageSnapshotRpc,
   teamCollabUsageBackfillCostRpc,
@@ -63,7 +107,15 @@ import {
   type SoundPackId,
   type WorkspaceSoundOverride,
 } from "./shared/contracts.js";
+import {
+  mapRawProviderModels,
+  normalizeProviderModelOptions,
+  readProviderCatalogFromApi,
+} from "./shared/bot-model-picker.js";
+import { AgentBotComposerItem } from "./client/agent-bot-composer.js";
+import { AgentBotsPanel } from "./client/agent-bots-panel.js";
 import { AgentCarryoverCard } from "./client/agent-carryover-card.js";
+import { BotWorkbenchScreen } from "./client/bot-workbench-screen.js";
 import {
   HandoffFilePanelHost,
   HandoffWorkspacePanelHost,
@@ -72,11 +124,16 @@ import {
 } from "./client/handoff-panel.js";
 import {
   emitNamingCommandFeedback,
+  getTeamCollabHostEntry,
+  getTeamCollabHosts,
+  notifyTeamBotsChanged,
   placeTeamCollabSidebar,
   registerTeamCollabHost,
+  TEAM_COLLAB_SIDEBAR_FEATURE_VERSION,
 } from "./client/host-registry.js";
 import {
   messages,
+  TEAM_BOT_WORKBENCH_SCREEN_ID,
   TEAM_HANDOFF_FILE_PANEL_ID,
   TEAM_HANDOFF_PANEL_ID,
   TEAM_LINKS_SCREEN_ID,
@@ -124,12 +181,17 @@ interface ObservedWorkspace {
   metadata?: unknown;
   workspaceKind?: string | null;
   gitRuntime?: { currentBranch?: string | null } | null;
+  directory?: string | null;
+  workspaceDirectory?: string | null;
+  projectRootPath?: string | null;
+  background?: boolean;
   archivingAt?: string | null;
 }
 
 interface ObservedAgent {
   id: string;
   workspaceId?: string | null;
+  cwd?: string | null;
   background?: boolean;
   archivedAt?: unknown;
   metadata?: unknown;
@@ -152,6 +214,24 @@ export default function contribute(client: PluginClientContext) {
   };
   const openHandoffPanelForWorkspace = (workspaceId: string) => {
     client.openPanel?.(TEAM_HANDOFF_PANEL_ID, { workspaceId });
+  };
+  const openBotWorkbench = (params: {
+    hostId?: string;
+    botId: string;
+    threadId?: string;
+    actorMemberId?: string;
+    inspectorTab?: string;
+  }) => {
+    client.openScreen?.({
+      screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+      params: {
+        ...(params.hostId ? { hostId: params.hostId } : {}),
+        botId: params.botId,
+        ...(params.threadId ? { threadId: params.threadId } : {}),
+        ...(params.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
+        ...(params.inspectorTab ? { inspectorTab: params.inspectorTab } : {}),
+      },
+    });
   };
 
   // 0. Cross-Host Coordinator Registration & Single-Instance Sidebar Election
@@ -331,6 +411,7 @@ export default function contribute(client: PluginClientContext) {
     },
     readNotificationFilter: readAndCacheNotificationFilter,
     saveSavedViews: (views) => client.rpc(teamCollabSidebarSavedViewsSetRpc, { views: [...views] }),
+    saveMemberPrefs: (prefs) => client.rpc(teamCollabSidebarMemberPrefsSetRpc, { prefs }),
     createHandoff: async (input) => {
       const res = await client.rpc(teamCollabHandoffCreateRpc, input);
       if (res.ok) {
@@ -499,6 +580,94 @@ export default function contribute(client: PluginClientContext) {
     },
     openUsageScreen: openUsageScreenWithParams,
     openSettingsScreen,
+    listBots: (input) => client.rpc(teamCollabBotsListRpc, input ?? {}),
+    getBotInbox: (input) => client.rpc(teamCollabBotsInboxRpc, input ?? {}),
+    getBot: (input) => client.rpc(teamCollabBotsGetRpc, input),
+    createBot: (input) => client.rpc(teamCollabBotsCreateRpc, input),
+    updateBot: (input) => client.rpc(teamCollabBotsUpdateRpc, input),
+    deleteBot: (input) => client.rpc(teamCollabBotsDeleteRpc, input),
+    ensurePrimaryBot: (input) => client.rpc(teamCollabBotsEnsurePrimaryRpc, input),
+    readBotBrain: (input) => client.rpc(teamCollabBotsBrainReadRpc, input),
+    saveBotBrain: (input) => client.rpc(teamCollabBotsBrainSaveRpc, input),
+    searchBotMemory: (input) => client.rpc(teamCollabBotsMemorySearchRpc, input),
+    deleteBotMemory: (input) => client.rpc(teamCollabBotsMemoryDeleteRpc, input),
+    uploadBotAvatar: (input) => client.rpc(teamCollabBotsAvatarUploadRpc, input),
+    createBotThread: (input) => client.rpc(teamCollabBotsThreadCreateRpc, input),
+    sendBotMessage: (input) => client.rpc(teamCollabBotsSendRpc, input),
+    markBotRead: (input) => client.rpc(teamCollabBotsMarkReadRpc, input),
+    getAgentBots: (input) => client.rpc(teamCollabAgentBotsGetRpc, input),
+    setAgentBots: (input) => client.rpc(teamCollabAgentBotsSetRpc, input),
+    listMcpRegistry: () => client.rpc(teamCollabMcpRegistryListRpc, {}),
+    upsertMcpTemplate: (input) => client.rpc(teamCollabMcpRegistryUpsertRpc, input),
+    removeMcpTemplate: (input) => client.rpc(teamCollabMcpRegistryRemoveRpc, input),
+    testMcpTemplate: (input) => client.rpc(teamCollabMcpRegistryTestRpc, input),
+    saveBotSkill: (input) => client.rpc(teamCollabBotsSkillSaveRpc, input),
+    deleteBotSkill: (input) => client.rpc(teamCollabBotsSkillDeleteRpc, input),
+    readBotSkillFile: (input) => client.rpc(teamCollabBotsSkillFileReadRpc, input),
+    saveBotSkillFile: (input) => client.rpc(teamCollabBotsSkillFileSaveRpc, input),
+    deleteBotSkillFile: (input) => client.rpc(teamCollabBotsSkillFileDeleteRpc, input),
+    getBotProfile: (input) => client.rpc(teamCollabBotsProfileGetRpc, input),
+    saveBotProfile: (input) => client.rpc(teamCollabBotsProfileSaveRpc, input),
+    readBotKnowledge: (input) => client.rpc(teamCollabBotsKnowledgeReadRpc, input),
+    saveBotKnowledge: (input) => client.rpc(teamCollabBotsKnowledgeSaveRpc, input),
+    deleteBotKnowledge: (input) => client.rpc(teamCollabBotsKnowledgeDeleteRpc, input),
+    foldBotMemory: (input) => client.rpc(teamCollabBotsMemoryFoldRpc, input),
+    triggerBotRun: (input) => client.rpc(teamCollabBotsTriggerRunRpc, input),
+    resetBotGuardrail: (input) => client.rpc(teamCollabBotsGuardrailResetRpc, input),
+    testBotWebhook: (input) => client.rpc(teamCollabBotsWebhookTestRpc, input),
+    updateBotThread: (input) => client.rpc(teamCollabBotsThreadUpdateRpc, input),
+    batchArchiveBotThreads: (input) => client.rpc(teamCollabBotsThreadsBatchArchiveRpc, input),
+    resolveBotEvolution: (input) => client.rpc(teamCollabBotsEvolutionResolveRpc, input),
+    optimizeText: (input) => client.rpc(teamCollabTextOptimizeRpc, input),
+    listProviders: () =>
+      readProviderCatalogFromApi(
+        client.paseo?.providers as Parameters<typeof readProviderCatalogFromApi>[0],
+        {
+          refresh: false,
+          onWarning: (msg) => console.warn(`[TeamCollab] ${msg}`),
+        },
+      ),
+    refreshProviders: () =>
+      readProviderCatalogFromApi(
+        client.paseo?.providers as Parameters<typeof readProviderCatalogFromApi>[0],
+        {
+          refresh: true,
+          onWarning: (msg) => console.warn(`[TeamCollab] ${msg}`),
+        },
+      ),
+    listProviderModels: async (provider) => {
+      const listModels = client.paseo?.providers?.listModels;
+      if (typeof listModels !== "function") {
+        return [];
+      }
+      let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+      let res: Awaited<ReturnType<typeof listModels>>;
+      try {
+        res = await Promise.race([
+          listModels(provider as never),
+          new Promise<never>((_, reject) => {
+            timeoutTimer = setTimeout(() => {
+              reject(new Error("Timed out loading provider models"));
+            }, 20_000);
+          }),
+        ]);
+      } finally {
+        if (timeoutTimer !== undefined) {
+          clearTimeout(timeoutTimer);
+        }
+      }
+      if (res?.error) {
+        throw new Error(res.error);
+      }
+      const normalized = normalizeProviderModelOptions({
+        provider,
+        models: [],
+        available: true,
+        modelOptions: mapRawProviderModels(res?.models),
+      });
+      return normalized;
+    },
+    openBotWorkbench,
   });
   cleanups.push(() => {
     soundRuntime.dispose();
@@ -517,6 +686,7 @@ export default function contribute(client: PluginClientContext) {
           };
         },
         localHosts: () => readLocalHostIds(),
+        featureVersion: TEAM_COLLAB_SIDEBAR_FEATURE_VERSION,
         addSidebar: () =>
           client.addSidebarView({
             id: "team-collab-workspaces",
@@ -570,6 +740,13 @@ export default function contribute(client: PluginClientContext) {
         Component: (props) => <PrLinksScreen {...props} />,
       }),
     );
+    cleanups.push(
+      client.addScreen({
+        id: TEAM_BOT_WORKBENCH_SCREEN_ID,
+        title: messages.message("bots.workbenchTitle"),
+        Component: (props) => <BotWorkbenchScreen {...props} />,
+      }),
+    );
   }
 
   if (typeof client.addSidebarFooterItem === "function") {
@@ -605,7 +782,28 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
-  // 4b. Workspace Handoff Panel & HANDOFF.md File Panel
+  // 4b. Workspace Handoff Panel, Agent Bots Panel, Composer Bots Item & HANDOFF.md File Panel
+  if (typeof client.addComposerItem === "function") {
+    cleanups.push(
+      client.addComposerItem({
+        id: "team-collab-agent-bots-composer",
+        Component: (props) => <AgentBotComposerItem {...props} />,
+      }),
+    );
+  }
+
+  if (typeof client.addAgentPanel === "function") {
+    cleanups.push(
+      client.addAgentPanel({
+        id: TEAM_COLLAB_AGENT_BOTS_PANEL_ID,
+        title: messages.message("bots.agentPanelTitle"),
+        icon: "Bot",
+        locations: ["workspace", "explorer"],
+        Component: (props) => <AgentBotsPanel {...props} />,
+      }),
+    );
+  }
+
   if (typeof client.addWorkspacePanel === "function") {
     cleanups.push(
       client.addWorkspacePanel({
@@ -877,6 +1075,58 @@ export default function contribute(client: PluginClientContext) {
         keywords: ["naming", "rule", "template", "title", "autoname", "settings"],
         onSelect({ openSettings }) {
           openSettings(TEAM_SETTINGS_SCREEN_ID);
+        },
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "team-collab-open-bots",
+        title: messages.message("command.openBots"),
+        icon: "Bot",
+        context: "global",
+        keywords: ["bot", "bots", "orchestrator", "ops", "messenger", "schedule"],
+        async onSelect({ openScreen }) {
+          const actorMemberId = getDefaultMemberId();
+          const hosts = getTeamCollabHosts().filter((h) => h.hostId && h.listBots);
+          for (const h of hosts) {
+            try {
+              const res = await h.listBots!({ actorMemberId: actorMemberId ?? undefined });
+              const first = res.bots?.[0];
+              if (first) {
+                openScreen({
+                  screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+                  params: {
+                    hostId: first.hostId,
+                    botId: first.bot.id,
+                    ...(actorMemberId ? { actorMemberId } : {}),
+                  },
+                });
+                return;
+              }
+            } catch {
+              // Try next host
+            }
+          }
+          try {
+            const localRes = await client.rpc(teamCollabBotsListRpc, {
+              actorMemberId: actorMemberId ?? undefined,
+            });
+            const firstLocal = localRes.bots?.[0];
+            if (firstLocal) {
+              openScreen({
+                screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+                params: {
+                  hostId: firstLocal.hostId,
+                  botId: firstLocal.bot.id,
+                  ...(actorMemberId ? { actorMemberId } : {}),
+                },
+              });
+              return;
+            }
+          } catch {
+            // Fall through to usage screen if no bots configured
+          }
+          openScreen({ screenId: TEAM_USAGE_SCREEN_ID });
         },
       }),
     );
@@ -1312,6 +1562,176 @@ export default function contribute(client: PluginClientContext) {
         },
       }),
     );
+    cleanups.push(
+      client.addSlashCommand({
+        name: "bot",
+        description: messages.message("slash.botDescription"),
+        argumentHint: messages.message("slash.botHint"),
+        context: "workspace",
+        async onSubmit(context) {
+          const parsed = parseBotSlashArgs(context.args);
+          const actorMemberId = getDefaultMemberId();
+
+          const allSummaries: Array<{
+            hostId: string;
+            id: string;
+            name: string;
+            shortName?: string;
+            primaryAgentId: string | null;
+          }> = [];
+          const capable = getTeamCollabHosts().filter((h) => h.hostId && h.listBots);
+          for (const h of capable) {
+            try {
+              const res = await h.listBots!({ actorMemberId: actorMemberId ?? undefined });
+              for (const item of res.bots ?? []) {
+                allSummaries.push({
+                  hostId: item.hostId,
+                  id: item.bot.id,
+                  name: item.bot.name,
+                  shortName: item.bot.shortName,
+                  primaryAgentId: item.bot.primaryAgentId,
+                });
+              }
+            } catch {
+              // Ignore offline host error
+            }
+          }
+          if (allSummaries.length === 0) {
+            try {
+              const res = await context.rpc(teamCollabBotsListRpc, {
+                actorMemberId: actorMemberId ?? undefined,
+              });
+              for (const item of res.bots ?? []) {
+                allSummaries.push({
+                  hostId: item.hostId,
+                  id: item.bot.id,
+                  name: item.bot.name,
+                  shortName: item.bot.shortName,
+                  primaryAgentId: item.bot.primaryAgentId,
+                });
+              }
+            } catch {
+              // Ignore error
+            }
+          }
+
+          if (parsed.kind === "open_first" || parsed.kind === "list") {
+            const first = allSummaries[0];
+            if (first) {
+              openBotWorkbench({
+                hostId: first.hostId,
+                botId: first.id,
+                ...(actorMemberId ? { actorMemberId } : {}),
+              });
+            } else {
+              openUsageScreenWithParams();
+            }
+            return;
+          }
+
+          const needle = parsed.botQuery.trim().toLowerCase();
+          const matchBot =
+            allSummaries.find(
+              (b) =>
+                b.id.toLowerCase() === needle ||
+                b.shortName?.toLowerCase() === needle ||
+                b.name.toLowerCase() === needle,
+            ) ??
+            allSummaries.find(
+              (b) =>
+                b.id.toLowerCase().startsWith(needle) ||
+                b.shortName?.toLowerCase().startsWith(needle) ||
+                b.name.toLowerCase().startsWith(needle),
+            ) ??
+            allSummaries.find(
+              (b) =>
+                b.id.toLowerCase().includes(needle) ||
+                b.shortName?.toLowerCase().includes(needle) ||
+                b.name.toLowerCase().includes(needle),
+            );
+
+          if (!matchBot) {
+            console.warn(`[TeamCollab] /bot target '${parsed.botQuery}' not found`);
+            return;
+          }
+
+          if (parsed.kind === "open") {
+            openBotWorkbench({
+              hostId: matchBot.hostId,
+              botId: matchBot.id,
+              ...(actorMemberId ? { actorMemberId } : {}),
+            });
+            return;
+          }
+
+          const wsLabel = context.workspace.name?.trim() || context.workspace.id;
+          const composed = `[workspace: ${wsLabel} (${context.workspace.id})] ${parsed.text}`;
+          const targetEntry = getTeamCollabHostEntry(matchBot.hostId);
+          if (targetEntry?.sendBotMessage) {
+            await targetEntry.sendBotMessage({
+              botId: matchBot.id,
+              actorMemberId: actorMemberId ?? undefined,
+              text: composed,
+            });
+          } else {
+            await context.rpc(teamCollabBotsSendRpc, {
+              botId: matchBot.id,
+              actorMemberId: actorMemberId ?? undefined,
+              text: composed,
+            });
+          }
+          notifyTeamBotsChanged();
+          openBotWorkbench({
+            hostId: matchBot.hostId,
+            botId: matchBot.id,
+            ...(actorMemberId ? { actorMemberId } : {}),
+          });
+        },
+      }),
+    );
+  }
+
+  if (typeof client.onNotificationOpen === "function") {
+    cleanups.push(
+      client.onNotificationOpen(({ event, openScreen, navigation }) => {
+        const data = event.data;
+        if (!data || data.kind !== "bot_notify") {
+          return;
+        }
+        const botId = typeof data.botId === "string" ? data.botId : "";
+        const hostId = typeof data.hostId === "string" ? data.hostId : "";
+        const threadId = typeof data.threadId === "string" ? data.threadId.trim() : "";
+        const agentId = typeof data.agentId === "string" ? data.agentId.trim() : "";
+        const workspaceId = typeof data.workspaceId === "string" ? data.workspaceId.trim() : "";
+        if (agentId && typeof navigation?.openAgent === "function") {
+          navigation.openAgent({
+            agentId,
+            ...(hostId ? { serverId: hostId } : {}),
+          });
+          return;
+        }
+        if (workspaceId && typeof navigation?.openWorkspace === "function") {
+          navigation.openWorkspace({
+            workspaceId,
+            ...(hostId ? { serverId: hostId } : {}),
+          });
+          return;
+        }
+        if (!botId) {
+          return;
+        }
+        const actorMemberId = getDefaultMemberId();
+        openScreen({
+          screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+          params: {
+            ...(hostId ? { hostId } : {}),
+            botId,
+            ...(threadId ? { threadId } : {}),
+            ...(actorMemberId ? { actorMemberId } : {}),
+          },
+        });
+      }),
+    );
   }
 
   // 7. Live Workspace & Agent Observation for Header Button + Unclaimed-Only Composer Pill
@@ -1501,8 +1921,8 @@ export default function contribute(client: PluginClientContext) {
     }
     if (
       !agent.workspaceId ||
-      agent.background ||
       agent.archivedAt ||
+      isInternalBotAgentRecord(agent) ||
       (hasWorkspaceStream && !knownWorkspaceIds.has(agent.workspaceId))
     ) {
       removeAgentPill(agent.id);
@@ -1603,7 +2023,17 @@ export default function contribute(client: PluginClientContext) {
     reconcileAll();
   });
 
-  let workspaceSubHandle: { close?: () => void; release?: () => void } | null = null;
+  type SubscriptionHandle = { close?: () => unknown; release?: () => unknown };
+  const releaseSubscriptionHandle = (sub: SubscriptionHandle | null) => {
+    if (!sub) return;
+    if (typeof sub.close === "function") {
+      void Promise.resolve(sub.close()).catch(() => {});
+    } else if (typeof sub.release === "function") {
+      void Promise.resolve(sub.release()).catch(() => {});
+    }
+  };
+
+  let workspaceSubHandle: SubscriptionHandle | null = null;
   let workspaceUnsub: (() => void) | undefined;
 
   if (client.paseo?.workspaces?.list) {
@@ -1618,12 +2048,9 @@ export default function contribute(client: PluginClientContext) {
     void client.paseo.workspaces
       .list(workspaceListArgs)
       .then(({ entries, subscription }) => {
-        const sub = subscription as unknown as {
-          close?: () => void;
-          release?: () => void;
-        };
+        const sub = subscription as unknown as SubscriptionHandle;
         if (stopped) {
-          sub.close?.() ?? void sub.release?.();
+          releaseSubscriptionHandle(sub);
           return undefined;
         }
         workspaceSubHandle = sub;
@@ -1632,7 +2059,7 @@ export default function contribute(client: PluginClientContext) {
           knownWorkspaceIds.clear();
           const activeList: ObservedWorkspace[] = [];
           for (const ws of list) {
-            if (!ws || !ws.id || ws.archivingAt) continue;
+            if (!ws || !ws.id || ws.archivingAt || isInternalBotWorkspaceRecord(ws)) continue;
             knownWorkspaceIds.add(ws.id);
             activeList.push(ws);
           }
@@ -1658,7 +2085,7 @@ export default function contribute(client: PluginClientContext) {
                 }
               } else if (payload.kind === "upsert") {
                 const ws = payload.workspace as ObservedWorkspace;
-                if (ws.archivingAt) {
+                if (ws.archivingAt || isInternalBotWorkspaceRecord(ws)) {
                   knownWorkspaceIds.delete(ws.id);
                   if (!removeLiveWorkspace(ws.id)) {
                     reconcileAll();
@@ -1687,19 +2114,16 @@ export default function contribute(client: PluginClientContext) {
       });
   }
 
-  let agentSubHandle: { close?: () => void; release?: () => void } | null = null;
+  let agentSubHandle: SubscriptionHandle | null = null;
   let agentUnsub: (() => void) | undefined;
 
   if (client.paseo?.agents?.list) {
     void client.paseo.agents
       .list({ subscribe: {}, signal: lifetime.signal })
       .then(({ entries, subscription }) => {
-        const sub = subscription as unknown as {
-          close?: () => void;
-          release?: () => void;
-        };
+        const sub = subscription as unknown as SubscriptionHandle;
         if (stopped) {
-          sub.close?.() ?? void sub.release?.();
+          releaseSubscriptionHandle(sub);
           return undefined;
         }
         agentSubHandle = sub;
@@ -1752,8 +2176,8 @@ export default function contribute(client: PluginClientContext) {
     unsubLiveStore();
     workspaceUnsub?.();
     agentUnsub?.();
-    workspaceSubHandle?.close?.() ?? void workspaceSubHandle?.release?.();
-    agentSubHandle?.close?.() ?? void agentSubHandle?.release?.();
+    releaseSubscriptionHandle(workspaceSubHandle);
+    releaseSubscriptionHandle(agentSubHandle);
 
     for (const { registration } of headerButtons.values()) {
       registration.remove();

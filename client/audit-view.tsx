@@ -20,7 +20,6 @@ import {
   teamCollabAuditQueryRpc,
   type AuditActorSource,
   type AuditCategory,
-  type AuditEvent,
   type AuditRiskLevel,
   type UsageExportFormat,
 } from "../shared/contracts.js";

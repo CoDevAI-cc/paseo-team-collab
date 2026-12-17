@@ -1,6 +1,7 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { IDENTITY_COLOR_NAMES, type IdentityColorName } from "./identity-palette.js";
+import { OfflineMemberPrefsStashSchema } from "./member-prefs.js";
 import {
   DEFAULT_MODELS_DEV_ENDPOINT_URL,
   ModelPriceOverrideSchema,
@@ -156,6 +157,186 @@ import {
   type GroupsDocument,
   type GroupsSlice,
 } from "./groups.js";
+
+import {
+  BOT_AVATAR_MAX_BYTES,
+  BOT_CORE_MEMORY_DEFAULT_MAX_BYTES,
+  BOT_CORE_MEMORY_MAX_BYTES,
+  BOT_CORE_MEMORY_MIN_BYTES,
+  BOT_ID_PATTERN,
+  BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+  BOT_STARTER_TEMPLATES,
+  BotAvatarPresetIdSchema,
+  BotAvatarSchema,
+  BotBuiltinToolGroupSchema,
+  BotDefinitionSchema,
+  BotDockScopeFilterSchema,
+  BotEvolutionProposalSchema,
+  BotEvolutionStatusSchema,
+  BotEvolutionTargetSchema,
+  BotGuardrailsSchema,
+  BotIdSchema,
+  BotMcpBindingSchema,
+  BotMcpRoleSchema,
+  BotMcpServerEntrySchema,
+  BotMcpTransportSchema,
+  BotMemoryDocSummarySchema,
+  BotMemoryModeSchema,
+  BotMemoryPolicySchema,
+  BotRuntimeStatusSchema,
+  BotRuntimeSummarySchema,
+  BotScopeSchema,
+  BotTemplateIdSchema,
+  BotThreadSummarySchema,
+  BotWritePolicySchema,
+  buildDefaultLearningSchedule,
+  canMemberEditBot,
+  canMemberViewBot,
+  DEFAULT_BOT_AVATAR,
+  DEFAULT_BOT_GUARDRAILS,
+  DEFAULT_BOT_MEMORY_POLICY,
+  DEFAULT_TEAM_BOTS_SETTINGS,
+  DEFAULT_TEAM_MCP_REGISTRY_SETTINGS,
+  extractDurablePreferenceCandidate,
+  formatBotTeamAttributedMessage,
+  getBotStarterTemplate,
+  getRecommendedHostSkillIdsForTemplate,
+  isInternalBotAgentRecord,
+  isInternalBotWorkspaceRecord,
+  isInternalOptimizerAgentRecord,
+  isManagedBotDirectory,
+  isManagedBotMetadata,
+  isValidSimpleCronExpr,
+  makeBotDockKey,
+  parseManagedBotMetadata,
+  sortBotsForDock,
+  TEAM_COLLAB_BOT_ID_META_KEY,
+  TEAM_COLLAB_BOT_SCOPE_META_KEY,
+  TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
+  TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
+  teamBotsSettings,
+  TeamBotsSettingsSchema,
+  teamMcpRegistrySettings,
+  TeamMcpRegistrySettingsSchema,
+  TextOptimizeFieldKindSchema,
+  type BotAvatar,
+  type BotAvatarPresetId,
+  type BotBuiltinToolGroup,
+  type BotDefinition,
+  type BotDockScopeFilter,
+  type BotEvolutionProposal,
+  type BotEvolutionStatus,
+  type BotEvolutionTarget,
+  type BotGuardrails,
+  type BotMcpBinding,
+  type BotMcpRole,
+  type BotMcpServerEntry,
+  type BotMcpTransport,
+  type BotMemoryDocSummary,
+  type BotMemoryMode,
+  type BotMemoryPolicy,
+  type BotRuntimeStatus,
+  type BotRuntimeSummary,
+  type BotScope,
+  type BotStarterTemplate,
+  type BotTemplateId,
+  type BotThreadSummary,
+  type BotWritePolicy,
+  type ManagedBotMetadata,
+  type TeamBotsSettings,
+  type TeamMcpRegistrySettings,
+  type TextOptimizeFieldKind,
+} from "./bots.js";
+
+export {
+  BOT_AVATAR_MAX_BYTES,
+  BOT_CORE_MEMORY_DEFAULT_MAX_BYTES,
+  BOT_CORE_MEMORY_MAX_BYTES,
+  BOT_CORE_MEMORY_MIN_BYTES,
+  BOT_ID_PATTERN,
+  BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+  BOT_STARTER_TEMPLATES,
+  BotAvatarPresetIdSchema,
+  BotAvatarSchema,
+  BotBuiltinToolGroupSchema,
+  BotDefinitionSchema,
+  BotDockScopeFilterSchema,
+  BotEvolutionProposalSchema,
+  BotEvolutionStatusSchema,
+  BotEvolutionTargetSchema,
+  BotGuardrailsSchema,
+  BotIdSchema,
+  BotMcpBindingSchema,
+  BotMcpRoleSchema,
+  BotMcpServerEntrySchema,
+  BotMcpTransportSchema,
+  BotMemoryDocSummarySchema,
+  BotMemoryModeSchema,
+  BotMemoryPolicySchema,
+  BotRuntimeStatusSchema,
+  BotRuntimeSummarySchema,
+  BotScopeSchema,
+  BotTemplateIdSchema,
+  BotThreadSummarySchema,
+  BotWritePolicySchema,
+  buildDefaultLearningSchedule,
+  canMemberEditBot,
+  canMemberViewBot,
+  DEFAULT_BOT_AVATAR,
+  DEFAULT_BOT_GUARDRAILS,
+  DEFAULT_BOT_MEMORY_POLICY,
+  DEFAULT_TEAM_BOTS_SETTINGS,
+  DEFAULT_TEAM_MCP_REGISTRY_SETTINGS,
+  extractDurablePreferenceCandidate,
+  formatBotTeamAttributedMessage,
+  getBotStarterTemplate,
+  getRecommendedHostSkillIdsForTemplate,
+  isInternalBotAgentRecord,
+  isInternalBotWorkspaceRecord,
+  isInternalOptimizerAgentRecord,
+  isManagedBotDirectory,
+  isManagedBotMetadata,
+  isValidSimpleCronExpr,
+  makeBotDockKey,
+  parseManagedBotMetadata,
+  sortBotsForDock,
+  TEAM_COLLAB_BOT_ID_META_KEY,
+  TEAM_COLLAB_BOT_SCOPE_META_KEY,
+  TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
+  TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
+  teamBotsSettings,
+  TeamBotsSettingsSchema,
+  teamMcpRegistrySettings,
+  TeamMcpRegistrySettingsSchema,
+  TextOptimizeFieldKindSchema,
+  type BotAvatar,
+  type BotAvatarPresetId,
+  type BotBuiltinToolGroup,
+  type BotDefinition,
+  type BotDockScopeFilter,
+  type BotEvolutionProposal,
+  type BotEvolutionStatus,
+  type BotEvolutionTarget,
+  type BotGuardrails,
+  type BotMcpBinding,
+  type BotMcpRole,
+  type BotMcpServerEntry,
+  type BotMcpTransport,
+  type BotMemoryDocSummary,
+  type BotMemoryMode,
+  type BotMemoryPolicy,
+  type BotRuntimeStatus,
+  type BotRuntimeSummary,
+  type BotScope,
+  type BotStarterTemplate,
+  type BotTemplateId,
+  type BotThreadSummary,
+  type BotWritePolicy,
+  type ManagedBotMetadata,
+  type TeamBotsSettings,
+  type TeamMcpRegistrySettings,
+  type TextOptimizeFieldKind,
+};
 
 export {
   appearanceSettings,
@@ -820,6 +1001,46 @@ const OrderRecordSchema = z
   .catch(() => ({}))
   .default(() => ({}));
 
+export const BOT_WORKBENCH_DRAFT_MAX_ENTRIES = 50;
+
+export const BotWorkbenchUiInspectorTabSchema = z.enum([
+  "setup",
+  "knowledge",
+  "memory",
+  "capabilities",
+  "runtime",
+]);
+export type BotWorkbenchUiInspectorTab = z.infer<typeof BotWorkbenchUiInspectorTabSchema>;
+
+export const BotWorkbenchUiPreferencesSchema = z.object({
+  lastThreadByBot: z
+    .record(z.string().min(1), z.string().min(1))
+    .catch(() => ({}))
+    .default(() => ({})),
+  draftByThread: z
+    .record(z.string().min(1), z.string())
+    .catch(() => ({}))
+    .default(() => ({})),
+  inspectorTabByBot: z
+    .record(z.string().min(1), BotWorkbenchUiInspectorTabSchema)
+    .catch(() => ({}))
+    .default(() => ({})),
+  splitWidth: z.number().finite().int().min(240).max(4096).catch(1200).default(1200),
+});
+export type BotWorkbenchUiPreferences = z.infer<typeof BotWorkbenchUiPreferencesSchema>;
+
+export function cloneDefaultBotWorkbenchUiPreferences(): BotWorkbenchUiPreferences {
+  return {
+    lastThreadByBot: {},
+    draftByThread: {},
+    inspectorTabByBot: {},
+    splitWidth: 1200,
+  };
+}
+
+export const DEFAULT_BOT_WORKBENCH_UI_PREFERENCES: Readonly<BotWorkbenchUiPreferences> =
+  Object.freeze(cloneDefaultBotWorkbenchUiPreferences());
+
 export const SidebarDevicePreferencesSchema = z.object({
   // undefined = pre-upgrade persisted document without defaultMemberId yet; null = explicitly cleared
   defaultMemberId: z.string().nullable().catch(null).optional(),
@@ -866,6 +1087,27 @@ export const SidebarDevicePreferencesSchema = z.object({
   soundPrefs: DeviceSoundPreferencesSchema.catch(() =>
     cloneDefaultDeviceSoundPreferences(),
   ).default(() => cloneDefaultDeviceSoundPreferences()),
+  botDockCollapsed: z.boolean().catch(false).default(false),
+  botDockDismissed: z.boolean().catch(false).default(false),
+  botDockScopeFilter: BotDockScopeFilterSchema.catch("all").default("all"),
+  botWorkbenchInspectorOpen: z.boolean().catch(false).default(false),
+  botWorkbenchUi: BotWorkbenchUiPreferencesSchema.catch(() =>
+    cloneDefaultBotWorkbenchUiPreferences(),
+  ).default(() => cloneDefaultBotWorkbenchUiPreferences()),
+  pinnedBotKeys: z
+    .array(z.string())
+    .catch(() => [])
+    .default(() => []),
+  botOrder: z
+    .array(z.string())
+    .catch(() => [])
+    .default(() => []),
+  botDockUpdatedAt: z.string().min(1).nullable().catch(null).default(null),
+  workspaceOrderUpdatedAt: z.string().min(1).nullable().catch(null).default(null),
+  primaryBotKey: z.string().min(1).max(256).nullable().catch(null).default(null),
+  primaryBotUpdatedAt: z.string().min(1).nullable().catch(null).default(null),
+  syncedPrefsMemberId: z.string().min(1).nullable().catch(null).default(null),
+  offlineMemberPrefsStash: OfflineMemberPrefsStashSchema,
 });
 export type SidebarDevicePreferences = z.infer<typeof SidebarDevicePreferencesSchema>;
 
@@ -896,6 +1138,19 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     sectionRowLimit: SIDEBAR_SECTION_ROW_LIMIT_DEFAULT,
     sectionAgeLimitDays: SIDEBAR_SECTION_AGE_LIMIT_DAYS_DEFAULT,
     soundPrefs: cloneDefaultDeviceSoundPreferences(),
+    botDockCollapsed: false,
+    botDockDismissed: false,
+    botDockScopeFilter: "all",
+    botWorkbenchInspectorOpen: false,
+    botWorkbenchUi: cloneDefaultBotWorkbenchUiPreferences(),
+    pinnedBotKeys: [],
+    botOrder: [],
+    botDockUpdatedAt: null,
+    workspaceOrderUpdatedAt: null,
+    primaryBotKey: null,
+    primaryBotUpdatedAt: null,
+    syncedPrefsMemberId: null,
+    offlineMemberPrefsStash: {},
   },
 );
 

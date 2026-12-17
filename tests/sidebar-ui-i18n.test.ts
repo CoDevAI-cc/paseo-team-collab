@@ -1,9 +1,10 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import en from "../client/locales/en.json";
 import zhCN from "../client/locales/zh-CN.json";
+import { messages } from "../client/messages.js";
 import {
   getTeamCollabHostEntry,
   registerTeamCollabHost,
@@ -32,6 +33,26 @@ import {
 import { makeWorkspaceKey, type SidebarWorkspaceItem } from "../shared/sidebar-model.js";
 
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function collectTypeScriptSources(directory: string): string[] {
+  const results: string[] = [];
+  for (const name of readdirSync(directory)) {
+    const fullPath = path.join(directory, name);
+    if (statSync(fullPath).isDirectory()) {
+      results.push(...collectTypeScriptSources(fullPath));
+    } else if (/\.tsx?$/.test(name) && !name.endsWith(".d.ts")) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+function collectAllClientModules(): string[] {
+  return [
+    path.join(pluginRoot, "index.client.tsx"),
+    ...collectTypeScriptSources(path.join(pluginRoot, "client")),
+  ].map((fullPath) => path.relative(pluginRoot, fullPath).replace(/\\/g, "/"));
+}
 
 function collectFlatLeafEntries(obj: Record<string, unknown>, prefix = ""): Map<string, string> {
   const out = new Map<string, string>();
@@ -164,43 +185,14 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     }
   });
 
-  it("enforces strict @getpaseo/plugin import boundaries and .js relative specifiers across sidebar client modules", () => {
-    const checkedFiles = [
-      "index.client.tsx",
-      "client/audit-view.tsx",
-      "client/appearance.ts",
-      "client/batch-archive-bar.tsx",
-      "client/cross-host-handoff.ts",
-      "client/federated-observability.ts",
-      "client/flow-board-view.tsx",
-      "client/group-editor.tsx",
-      "client/group-menu.tsx",
-      "client/groups.ts",
-      "client/handoff-card.tsx",
-      "client/handoff-panel.tsx",
-      "client/host-registry.ts",
-      "client/in-place-actions.tsx",
-      "client/move-project.tsx",
-      "client/owner-popover.tsx",
-      "client/pr-links-screen.tsx",
-      "client/project-menu.tsx",
-      "client/remote-workspaces.ts",
-      "client/sidebar-filter-sheet.tsx",
-      "client/sidebar-row.tsx",
-      "client/sidebar-view.tsx",
-      "client/sound-engine.ts",
-      "client/sound-settings-section.tsx",
-      "client/triage-view.tsx",
-      "client/usage-screen.tsx",
-      "client/settings-screen.tsx",
-      "client/ui-primitives.tsx",
-      "client/web.ts",
-    ];
+  it("enforces strict @getpaseo/plugin import boundaries and .js relative specifiers across all client modules", () => {
+    const checkedFiles = collectAllClientModules();
 
     const allowedBareSpecifiers = new Set([
       "@getpaseo/plugin",
       "@getpaseo/plugin/client",
       "@getpaseo/plugin/client/ui",
+      "@tanstack/react-query",
       "zod",
       "react",
       "react-native",
@@ -227,60 +219,25 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     }
   });
 
-  it("enforces outer View pointer-hover tracking and zero nested Pressables across sidebar & organizer UI modules", () => {
+  it("enforces outer View pointer-hover tracking and zero nested Pressables across all client UI modules", () => {
+    const clientTsxModules = collectAllClientModules().filter((rel) => rel.endsWith(".tsx"));
+    expect(clientTsxModules.length).toBeGreaterThanOrEqual(20);
+    for (const relPath of clientTsxModules) {
+      const depth = findMaxNestedPressableDepth(
+        readFileSync(path.join(pluginRoot, relPath), "utf8"),
+      );
+      expect(depth, `Nested <Pressable> detected in ${relPath}`).toBeLessThanOrEqual(1);
+    }
+
     const rowSource = readFileSync(path.join(pluginRoot, "client/sidebar-row.tsx"), "utf8");
     const viewSource = readFileSync(path.join(pluginRoot, "client/sidebar-view.tsx"), "utf8");
     const filterSheetSource = readFileSync(
       path.join(pluginRoot, "client/sidebar-filter-sheet.tsx"),
       "utf8",
     );
-    const batchBarSource = readFileSync(
-      path.join(pluginRoot, "client/batch-archive-bar.tsx"),
-      "utf8",
-    );
-    const prLinksSource = readFileSync(path.join(pluginRoot, "client/pr-links-screen.tsx"), "utf8");
-    const handoffPanelSource = readFileSync(
-      path.join(pluginRoot, "client/handoff-panel.tsx"),
-      "utf8",
-    );
-    const flowBoardSource = readFileSync(
-      path.join(pluginRoot, "client/flow-board-view.tsx"),
-      "utf8",
-    );
-    const soundSettingsSource = readFileSync(
-      path.join(pluginRoot, "client/sound-settings-section.tsx"),
-      "utf8",
-    );
-    const popoverSource = readFileSync(path.join(pluginRoot, "client/owner-popover.tsx"), "utf8");
-    const groupEditorSource = readFileSync(
-      path.join(pluginRoot, "client/group-editor.tsx"),
-      "utf8",
-    );
-    const groupMenuSource = readFileSync(path.join(pluginRoot, "client/group-menu.tsx"), "utf8");
-    const moveProjectSource = readFileSync(
-      path.join(pluginRoot, "client/move-project.tsx"),
-      "utf8",
-    );
-    const projectMenuSource = readFileSync(
-      path.join(pluginRoot, "client/project-menu.tsx"),
-      "utf8",
-    );
 
     expect(rowSource).toContain("onPointerEnter={handlePointerEnter}");
     expect(rowSource).toContain("onPointerLeave={handlePointerLeave}");
-    expect(findMaxNestedPressableDepth(rowSource)).toBeLessThanOrEqual(1);
-    expect(findMaxNestedPressableDepth(viewSource)).toBeLessThanOrEqual(1);
-    expect(findMaxNestedPressableDepth(filterSheetSource)).toBeLessThanOrEqual(1);
-    expect(findMaxNestedPressableDepth(batchBarSource)).toBeLessThanOrEqual(1);
-    expect(findMaxNestedPressableDepth(prLinksSource)).toBeLessThanOrEqual(1);
-    expect(findMaxNestedPressableDepth(handoffPanelSource)).toBeLessThanOrEqual(1);
-    expect(findMaxNestedPressableDepth(flowBoardSource)).toBeLessThanOrEqual(1);
-    expect(findMaxNestedPressableDepth(soundSettingsSource)).toBeLessThanOrEqual(1);
-    expect(findMaxNestedPressableDepth(popoverSource)).toBeLessThanOrEqual(1);
-    expect(findMaxNestedPressableDepth(groupEditorSource)).toBeLessThanOrEqual(1);
-    expect(findMaxNestedPressableDepth(groupMenuSource)).toBeLessThanOrEqual(1);
-    expect(findMaxNestedPressableDepth(moveProjectSource)).toBeLessThanOrEqual(1);
-    expect(findMaxNestedPressableDepth(projectMenuSource)).toBeLessThanOrEqual(1);
 
     // Ensure sidebar-view.tsx never reintroduces RNScrollView or flexWrap: "wrap"
     expect(viewSource).not.toContain("RNScrollView");
@@ -595,8 +552,18 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     const enLeaf = collectFlatLeafEntries(en as unknown as Record<string, unknown>);
     const zhLeaf = collectFlatLeafEntries(zhCN as unknown as Record<string, unknown>);
     expect([...zhLeaf.keys()].sort()).toEqual([...enLeaf.keys()].sort());
+    const literalSingleBraceAllowlist = new Set(["bots.eventPromptPlaceholder"]);
+    const singleBraceInterpolationPattern = /(?<!\{)\{[a-zA-Z_][a-zA-Z0-9_]*\}(?!\})/;
     for (const [k, enVal] of enLeaf.entries()) {
       const zhVal = zhLeaf.get(k) ?? "";
+      if (!literalSingleBraceAllowlist.has(k)) {
+        expect(enVal, `Single-brace placeholder in en.${k}`).not.toMatch(
+          singleBraceInterpolationPattern,
+        );
+        expect(zhVal, `Single-brace placeholder in zh-CN.${k}`).not.toMatch(
+          singleBraceInterpolationPattern,
+        );
+      }
       const enPlaceholders = [...enVal.matchAll(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g)]
         .map((m) => m[1])
         .sort();
@@ -604,6 +571,15 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
         .map((m) => m[1])
         .sort();
       expect(zhPlaceholders, `placeholder mismatch on ${k}`).toEqual(enPlaceholders);
+    }
+
+    // Registered translations cover BCP-47 Chinese aliases and canonical locale keys
+    const resourceKeys = Object.keys(messages.resources);
+    expect(resourceKeys).toEqual(
+      expect.arrayContaining(["en", "zh", "zh-CN", "zh-Hans", "zh-Hans-CN"]),
+    );
+    for (const localeKey of resourceKeys) {
+      expect(Intl.getCanonicalLocales(localeKey)[0]).toBe(localeKey);
     }
   });
 });

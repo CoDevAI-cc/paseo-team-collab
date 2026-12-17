@@ -1,19 +1,25 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
+  BotEventKindSchema,
+  DEFAULT_BOT_WORKBENCH_UI_PREFERENCES,
   DEFAULT_DEVICE_SOUND_PREFERENCES,
   DEFAULT_HOST_NAMING_SETTINGS,
   DEFAULT_HOST_SOUND_ALERT_SETTINGS,
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
   DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
+  DEFAULT_TEAM_BOTS_SETTINGS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  DEFAULT_TEAM_MCP_REGISTRY_SETTINGS,
   SidebarCustomFieldsSchema,
   SidebarDevicePreferencesSchema,
   SidebarFieldPlacementsSchema,
   sidebarDevicePreferencesSettings,
+  teamBotsSettings,
   teamCollabMemberUpsertRpc,
   teamCollabSettings,
+  teamMcpRegistrySettings,
   TeamCollabSettingsSchema,
   TeamMemberProfileSchema,
 } from "../shared/contracts.js";
@@ -79,6 +85,19 @@ describe("persisted settings schemas & evolution guards", () => {
       indentation: "standard",
       fieldPlacements: DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
       soundPrefs: DEFAULT_DEVICE_SOUND_PREFERENCES,
+      botDockCollapsed: false,
+      botDockDismissed: false,
+      botDockScopeFilter: "all",
+      botWorkbenchInspectorOpen: false,
+      botWorkbenchUi: DEFAULT_BOT_WORKBENCH_UI_PREFERENCES,
+      pinnedBotKeys: [],
+      botOrder: [],
+      botDockUpdatedAt: null,
+      workspaceOrderUpdatedAt: null,
+      primaryBotKey: null,
+      primaryBotUpdatedAt: null,
+      syncedPrefsMemberId: null,
+      offlineMemberPrefsStash: {},
     });
 
     const parsedTier1 = SidebarDevicePreferencesSchema.parse({
@@ -99,6 +118,53 @@ describe("persisted settings schemas & evolution guards", () => {
       sectionAgeLimitDays: 999,
     });
     expect(parsedInvalidAge.sectionAgeLimitDays).toBe(0);
+
+    const parsedInvalidDockScope = SidebarDevicePreferencesSchema.parse({
+      botDockScopeFilter: "invalid-scope",
+    });
+    expect(parsedInvalidDockScope.botDockScopeFilter).toBe("all");
+    expect(
+      SidebarDevicePreferencesSchema.parse({ botDockScopeFilter: "team" }).botDockScopeFilter,
+    ).toBe("team");
+
+    const parsedInvalidInspectorOpen = SidebarDevicePreferencesSchema.parse({
+      botWorkbenchInspectorOpen: "yes",
+    });
+    expect(parsedInvalidInspectorOpen.botWorkbenchInspectorOpen).toBe(false);
+    expect(
+      SidebarDevicePreferencesSchema.parse({ botWorkbenchInspectorOpen: true })
+        .botWorkbenchInspectorOpen,
+    ).toBe(true);
+
+    const parsedInvalidWorkbenchUi = SidebarDevicePreferencesSchema.parse({
+      botWorkbenchUi: {
+        lastThreadByBot: { "m4:bot-1": "thr_1" },
+        draftByThread: { "m4:bot-1:thr_1": "hello" },
+        inspectorTabByBot: { "m4:bot-1": "invalid-tab", "m4:bot-2": "memory" },
+        splitWidth: 100,
+      },
+    });
+    expect(parsedInvalidWorkbenchUi.botWorkbenchUi).toEqual({
+      lastThreadByBot: { "m4:bot-1": "thr_1" },
+      draftByThread: { "m4:bot-1:thr_1": "hello" },
+      inspectorTabByBot: {},
+      splitWidth: 1200,
+    });
+
+    const parsedValidWorkbenchUi = SidebarDevicePreferencesSchema.parse({
+      botWorkbenchUi: {
+        lastThreadByBot: { "m4:bot-1": "thr_1" },
+        draftByThread: { "m4:bot-1:thr_1": "hello" },
+        inspectorTabByBot: { "m4:bot-2": "memory" },
+        splitWidth: 960,
+      },
+    });
+    expect(parsedValidWorkbenchUi.botWorkbenchUi).toEqual({
+      lastThreadByBot: { "m4:bot-1": "thr_1" },
+      draftByThread: { "m4:bot-1:thr_1": "hello" },
+      inspectorTabByBot: { "m4:bot-2": "memory" },
+      splitWidth: 960,
+    });
   });
 
   it("falls back per-field on invalid scalar, array, and nested customFields values while preserving valid siblings", () => {
@@ -221,6 +287,19 @@ describe("persisted settings schemas & evolution guards", () => {
       indentation: "standard",
       fieldPlacements: DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
       soundPrefs: DEFAULT_DEVICE_SOUND_PREFERENCES,
+      botDockCollapsed: false,
+      botDockDismissed: false,
+      botDockScopeFilter: "all",
+      botWorkbenchInspectorOpen: false,
+      botWorkbenchUi: DEFAULT_BOT_WORKBENCH_UI_PREFERENCES,
+      pinnedBotKeys: [],
+      botOrder: [],
+      botDockUpdatedAt: null,
+      workspaceOrderUpdatedAt: null,
+      primaryBotKey: null,
+      primaryBotUpdatedAt: null,
+      syncedPrefsMemberId: null,
+      offlineMemberPrefsStash: {},
     });
 
     // Completely non-object customFields falls back cleanly to defaults
@@ -267,6 +346,12 @@ describe("persisted settings schemas & evolution guards", () => {
       labelLimit: "2",
       customFields: DEFAULT_SIDEBAR_CUSTOM_FIELDS,
       soundPrefs: DEFAULT_DEVICE_SOUND_PREFERENCES,
+      botDockUpdatedAt: null,
+      workspaceOrderUpdatedAt: null,
+      primaryBotKey: null,
+      primaryBotUpdatedAt: null,
+      syncedPrefsMemberId: null,
+      offlineMemberPrefsStash: {},
     });
     expect(partialDevice.defaultMemberId).toBeUndefined();
   });
@@ -558,5 +643,52 @@ describe("persisted settings schemas & evolution guards", () => {
         language: "auto",
       },
     });
+  });
+
+  it("parses teamBotsSettings and teamMcpRegistrySettings with safe per-field fallbacks", () => {
+    expect(teamBotsSettings.id).toBe("team-bots");
+    expect(teamBotsSettings.scope).toBe("host");
+    expect(teamBotsSettings.version).toBe(1);
+    expect(teamBotsSettings.schema.parse({})).toEqual(DEFAULT_TEAM_BOTS_SETTINGS);
+    expect(teamBotsSettings.schema.parse({ bots: "invalid" })).toEqual(DEFAULT_TEAM_BOTS_SETTINGS);
+
+    expect(teamMcpRegistrySettings.id).toBe("team-mcp-registry");
+    expect(teamMcpRegistrySettings.scope).toBe("host");
+    expect(teamMcpRegistrySettings.version).toBe(1);
+    expect(teamMcpRegistrySettings.schema.parse({})).toEqual(DEFAULT_TEAM_MCP_REGISTRY_SETTINGS);
+    expect(teamMcpRegistrySettings.schema.parse({ templates: "invalid" })).toEqual(
+      DEFAULT_TEAM_MCP_REGISTRY_SETTINGS,
+    );
+
+    const parsedBots = teamBotsSettings.schema.parse({
+      bots: [
+        {
+          id: "release-bot",
+          name: "Release Bot",
+          ownerMemberId: "jerry",
+          templateId: "future-template",
+          scope: "team",
+          avatar: { kind: "unknown" },
+          memoryPolicy: { mode: "hybrid", coreMemoryMaxBytes: -10 },
+          createdAt: "2026-12-15T00:00:00.000Z",
+          updatedAt: "2026-12-15T00:00:00.000Z",
+        },
+      ],
+    });
+    expect(parsedBots.bots).toHaveLength(1);
+    expect(parsedBots.bots[0]?.templateId).toBe("custom");
+    expect(parsedBots.bots[0]?.avatar).toEqual({
+      kind: "preset",
+      presetId: "conductor",
+      color: "indigo",
+    });
+    expect(parsedBots.bots[0]?.memoryPolicy.mode).toBe("hybrid");
+    expect(parsedBots.bots[0]?.memoryPolicy.coreMemoryMaxBytes).toBe(8192);
+    expect(parsedBots.bots[0]?.webhooks).toEqual([]);
+    expect(parsedBots.bots[0]?.schedules).toEqual([]);
+    expect(parsedBots.bots[0]?.eventSubscriptions).toEqual([]);
+    expect(parsedBots.bots[0]?.planGateEnabled).toBe(true);
+    expect(BotEventKindSchema.safeParse("handoff.claim").success).toBe(true);
+    expect(BotEventKindSchema.safeParse("permission.waiting").success).toBe(true);
   });
 });

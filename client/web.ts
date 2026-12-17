@@ -3,16 +3,28 @@ import { Platform } from "react-native";
 import * as PaseoPluginClient from "@getpaseo/plugin/client";
 import type { SettingsState } from "@getpaseo/plugin/client";
 import {
+  BOT_WORKBENCH_DRAFT_MAX_ENTRIES,
+  cloneDefaultBotWorkbenchUiPreferences,
+  cloneOfflineMemberPrefsStash,
   DEFAULT_DEVICE_SOUND_PREFERENCES,
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
   DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
   DeviceSoundPreferencesSchema,
+  nextMonotonicIsoTimestamp,
+  normalizeIsoTimestampOrNull,
+  normalizeMemberPrefsKey,
+  normalizePrimaryBotKey,
+  OfflineMemberPrefsStashSchema,
   SIDEBAR_SECTION_AGE_LIMIT_DAYS_MAX,
   SIDEBAR_SECTION_ROW_LIMIT_MAX,
   SidebarDevicePreferencesSchema,
   sidebarDevicePreferencesSettings,
+  type BotDockScopeFilter,
+  type BotWorkbenchUiInspectorTab,
+  type BotWorkbenchUiPreferences,
   type DeviceSoundPreferences,
+  type OfflineMemberPrefsStashEntry,
   type SidebarCustomFields,
   type SidebarDensityMode,
   type SidebarDevicePreferences,
@@ -66,6 +78,19 @@ export interface SidebarPreferences {
   sectionRowLimit: number;
   sectionAgeLimitDays: number;
   soundPrefs: DeviceSoundPreferences;
+  botDockCollapsed: boolean;
+  botDockDismissed: boolean;
+  botDockScopeFilter: BotDockScopeFilter;
+  botWorkbenchInspectorOpen: boolean;
+  botWorkbenchUi: BotWorkbenchUiPreferences;
+  pinnedBotKeys: string[];
+  botOrder: string[];
+  botDockUpdatedAt: string | null;
+  workspaceOrderUpdatedAt: string | null;
+  primaryBotKey: string | null;
+  primaryBotUpdatedAt: string | null;
+  syncedPrefsMemberId: string | null;
+  offlineMemberPrefsStash: Record<string, OfflineMemberPrefsStashEntry>;
 }
 
 export type SoundPreferencesPatch = Partial<Omit<DeviceSoundPreferences, "customScope">> & {
@@ -75,7 +100,13 @@ export type SoundPreferencesPatch = Partial<Omit<DeviceSoundPreferences, "custom
 export type SidebarPreferencesPatch = Partial<
   Omit<
     SidebarPreferences,
-    "customFields" | "fieldPlacements" | "workspaceOrder" | "sectionOrder" | "soundPrefs"
+    | "customFields"
+    | "fieldPlacements"
+    | "workspaceOrder"
+    | "sectionOrder"
+    | "soundPrefs"
+    | "offlineMemberPrefsStash"
+    | "botWorkbenchUi"
   >
 > & {
   customFields?: Partial<SidebarCustomFields>;
@@ -83,11 +114,24 @@ export type SidebarPreferencesPatch = Partial<
   workspaceOrder?: Record<string, string[]>;
   sectionOrder?: Record<string, string[]>;
   soundPrefs?: SoundPreferencesPatch;
+  offlineMemberPrefsStash?: Record<string, OfflineMemberPrefsStashEntry>;
+  botWorkbenchUi?: Partial<BotWorkbenchUiPreferences>;
 };
 
 export type SidebarPreferencesUpdater =
   | SidebarPreferencesPatch
   | ((prev: SidebarPreferences) => SidebarPreferencesPatch | SidebarPreferences);
+
+export interface UpdateSidebarPreferencesOptions {
+  skipAutoStamp?: boolean;
+  skipMemberSyncNotify?: boolean;
+}
+
+export interface LocalMemberPrefsEditInfo {
+  botDomainChanged: boolean;
+  wsDomainChanged: boolean;
+  primaryDomainChanged: boolean;
+}
 
 export const DEFAULT_SIDEBAR_PREFERENCES: Readonly<SidebarPreferences> = Object.freeze({
   ...DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
@@ -106,6 +150,19 @@ export const DEFAULT_SIDEBAR_PREFERENCES: Readonly<SidebarPreferences> = Object.
       ownerIds: [...DEFAULT_DEVICE_SOUND_PREFERENCES.customScope.ownerIds],
     },
   },
+  botDockCollapsed: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botDockCollapsed,
+  botDockDismissed: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botDockDismissed,
+  botDockScopeFilter: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botDockScopeFilter,
+  botWorkbenchInspectorOpen: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botWorkbenchInspectorOpen,
+  botWorkbenchUi: cloneDefaultBotWorkbenchUiPreferences(),
+  pinnedBotKeys: [...DEFAULT_SIDEBAR_DEVICE_PREFERENCES.pinnedBotKeys],
+  botOrder: [...DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botOrder],
+  botDockUpdatedAt: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botDockUpdatedAt,
+  workspaceOrderUpdatedAt: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.workspaceOrderUpdatedAt,
+  primaryBotKey: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.primaryBotKey,
+  primaryBotUpdatedAt: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.primaryBotUpdatedAt,
+  syncedPrefsMemberId: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.syncedPrefsMemberId,
+  offlineMemberPrefsStash: {},
 });
 
 export interface DevicePrefsSettingsBridge {
@@ -129,6 +186,21 @@ const memberListeners = new Set<() => void>();
 let memorySidebarPrefs: SidebarPreferences = cloneSidebarPreferences(DEFAULT_SIDEBAR_PREFERENCES);
 let hydratedPrefsFromWebStorage = false;
 const prefsListeners = new Set<() => void>();
+const devicePrefsReadyListeners = new Set<() => void>();
+const localMemberPrefsEditListeners = new Set<(info: LocalMemberPrefsEditInfo) => void>();
+
+function emitDevicePrefsReadyListeners(): void {
+  for (const listener of devicePrefsReadyListeners) {
+    listener();
+  }
+}
+
+export function subscribeDevicePrefsReady(listener: () => void): () => void {
+  devicePrefsReadyListeners.add(listener);
+  return () => {
+    devicePrefsReadyListeners.delete(listener);
+  };
+}
 
 const mountedDevicePrefsBridges = new Set<DevicePrefsSettingsBridge>();
 let customUseSettingsHookForTests:
@@ -219,7 +291,7 @@ function getWebLocalStorage(): MinimalWebStorage | null {
   }
 }
 
-function normalizeMemberId(raw: unknown): string | null {
+export function normalizeMemberId(raw: unknown): string | null {
   if (typeof raw !== "string") {
     return null;
   }
@@ -400,6 +472,108 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     sectionRowLimit: prefs.sectionRowLimit,
     sectionAgeLimitDays: prefs.sectionAgeLimitDays,
     soundPrefs: cloneSoundPrefs(prefs.soundPrefs),
+    botDockCollapsed: prefs.botDockCollapsed,
+    botDockDismissed: prefs.botDockDismissed,
+    botDockScopeFilter: prefs.botDockScopeFilter,
+    botWorkbenchInspectorOpen: prefs.botWorkbenchInspectorOpen,
+    botWorkbenchUi: cloneBotWorkbenchUi(prefs.botWorkbenchUi),
+    pinnedBotKeys: [...prefs.pinnedBotKeys],
+    botOrder: [...prefs.botOrder],
+    botDockUpdatedAt: prefs.botDockUpdatedAt,
+    workspaceOrderUpdatedAt: prefs.workspaceOrderUpdatedAt,
+    primaryBotKey: prefs.primaryBotKey,
+    primaryBotUpdatedAt: prefs.primaryBotUpdatedAt,
+    syncedPrefsMemberId: prefs.syncedPrefsMemberId,
+    offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(prefs.offlineMemberPrefsStash),
+  };
+}
+
+function cloneBotWorkbenchUi(ui: BotWorkbenchUiPreferences): BotWorkbenchUiPreferences {
+  return {
+    lastThreadByBot: { ...ui.lastThreadByBot },
+    draftByThread: { ...ui.draftByThread },
+    inspectorTabByBot: { ...ui.inspectorTabByBot },
+    splitWidth: ui.splitWidth,
+  };
+}
+
+function isBotWorkbenchInspectorTab(val: unknown): val is BotWorkbenchUiInspectorTab {
+  return (
+    val === "setup" ||
+    val === "knowledge" ||
+    val === "memory" ||
+    val === "capabilities" ||
+    val === "runtime"
+  );
+}
+
+function normalizeBotWorkbenchSplitWidth(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return 1200;
+  }
+  const rounded = Math.round(raw);
+  return Math.max(240, Math.min(4096, rounded));
+}
+
+function normalizeBotWorkbenchUi(raw: unknown): BotWorkbenchUiPreferences {
+  const defaults = cloneDefaultBotWorkbenchUiPreferences();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return defaults;
+  }
+  const obj = raw as Record<string, unknown>;
+
+  const lastThreadByBot: Record<string, string> = {};
+  if (
+    obj.lastThreadByBot &&
+    typeof obj.lastThreadByBot === "object" &&
+    !Array.isArray(obj.lastThreadByBot)
+  ) {
+    for (const [key, val] of Object.entries(obj.lastThreadByBot as Record<string, unknown>)) {
+      if (key.trim() && typeof val === "string" && val.trim()) {
+        lastThreadByBot[key] = val;
+      }
+    }
+  }
+
+  const draftEntries: Array<[string, string]> = [];
+  if (
+    obj.draftByThread &&
+    typeof obj.draftByThread === "object" &&
+    !Array.isArray(obj.draftByThread)
+  ) {
+    for (const [key, val] of Object.entries(obj.draftByThread as Record<string, unknown>)) {
+      if (key.trim() && typeof val === "string" && val.length > 0) {
+        draftEntries.push([key, val]);
+      }
+    }
+  }
+  const trimmedDraftEntries =
+    draftEntries.length > BOT_WORKBENCH_DRAFT_MAX_ENTRIES
+      ? draftEntries.slice(draftEntries.length - BOT_WORKBENCH_DRAFT_MAX_ENTRIES)
+      : draftEntries;
+  const draftByThread: Record<string, string> = {};
+  for (const [key, val] of trimmedDraftEntries) {
+    draftByThread[key] = val;
+  }
+
+  const inspectorTabByBot: Record<string, BotWorkbenchUiInspectorTab> = {};
+  if (
+    obj.inspectorTabByBot &&
+    typeof obj.inspectorTabByBot === "object" &&
+    !Array.isArray(obj.inspectorTabByBot)
+  ) {
+    for (const [key, val] of Object.entries(obj.inspectorTabByBot as Record<string, unknown>)) {
+      if (key.trim() && isBotWorkbenchInspectorTab(val)) {
+        inspectorTabByBot[key] = val;
+      }
+    }
+  }
+
+  return {
+    lastThreadByBot,
+    draftByThread,
+    inspectorTabByBot,
+    splitWidth: normalizeBotWorkbenchSplitWidth(obj.splitWidth),
   };
 }
 
@@ -449,6 +623,10 @@ function isLabelLimit(val: unknown): val is SidebarLabelLimit {
 
 function isOpenTopWorkspaceOn(val: unknown): val is SidebarOpenTopWorkspaceOn {
   return val === "off" || val === "single";
+}
+
+function isBotDockScopeFilter(val: unknown): val is BotDockScopeFilter {
+  return val === "all" || val === "team" || val === "mine";
 }
 
 function normalizeSectionRowLimit(val: unknown): number {
@@ -551,6 +729,16 @@ function normalizeFieldPlacements(raw: unknown): SidebarFieldPlacements {
   };
 }
 
+function normalizeOfflineMemberPrefsStash(
+  raw: unknown,
+): Record<string, OfflineMemberPrefsStashEntry> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const parsed = OfflineMemberPrefsStashSchema.safeParse(raw);
+  return parsed.success ? cloneOfflineMemberPrefsStash(parsed.data) : {};
+}
+
 function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return cloneSidebarPreferences(DEFAULT_SIDEBAR_PREFERENCES);
@@ -607,6 +795,30 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
     sectionRowLimit: normalizeSectionRowLimit(obj.sectionRowLimit),
     sectionAgeLimitDays: normalizeSectionAgeLimitDays(obj.sectionAgeLimitDays),
     soundPrefs: normalizeSoundPrefs(obj.soundPrefs),
+    botDockCollapsed:
+      typeof obj.botDockCollapsed === "boolean"
+        ? obj.botDockCollapsed
+        : DEFAULT_SIDEBAR_PREFERENCES.botDockCollapsed,
+    botDockDismissed:
+      typeof obj.botDockDismissed === "boolean"
+        ? obj.botDockDismissed
+        : DEFAULT_SIDEBAR_PREFERENCES.botDockDismissed,
+    botDockScopeFilter: isBotDockScopeFilter(obj.botDockScopeFilter)
+      ? obj.botDockScopeFilter
+      : DEFAULT_SIDEBAR_PREFERENCES.botDockScopeFilter,
+    botWorkbenchInspectorOpen:
+      typeof obj.botWorkbenchInspectorOpen === "boolean"
+        ? obj.botWorkbenchInspectorOpen
+        : DEFAULT_SIDEBAR_PREFERENCES.botWorkbenchInspectorOpen,
+    botWorkbenchUi: normalizeBotWorkbenchUi(obj.botWorkbenchUi),
+    pinnedBotKeys: sanitizeStringArray(obj.pinnedBotKeys),
+    botOrder: sanitizeStringArray(obj.botOrder),
+    botDockUpdatedAt: normalizeIsoTimestampOrNull(obj.botDockUpdatedAt),
+    workspaceOrderUpdatedAt: normalizeIsoTimestampOrNull(obj.workspaceOrderUpdatedAt),
+    primaryBotKey: normalizePrimaryBotKey(obj.primaryBotKey),
+    primaryBotUpdatedAt: normalizeIsoTimestampOrNull(obj.primaryBotUpdatedAt),
+    syncedPrefsMemberId: normalizeMemberPrefsKey(obj.syncedPrefsMemberId),
+    offlineMemberPrefsStash: normalizeOfflineMemberPrefsStash(obj.offlineMemberPrefsStash),
   };
 }
 
@@ -697,7 +909,20 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     stringArraysEqual(a.pinnedOrder, b.pinnedOrder) &&
     workspaceOrderEqual(a.workspaceOrder, b.workspaceOrder) &&
     workspaceOrderEqual(a.sectionOrder, b.sectionOrder) &&
-    stringArraysEqual(a.collapsedGroups, b.collapsedGroups)
+    stringArraysEqual(a.collapsedGroups, b.collapsedGroups) &&
+    a.botDockCollapsed === b.botDockCollapsed &&
+    a.botDockDismissed === b.botDockDismissed &&
+    a.botDockScopeFilter === b.botDockScopeFilter &&
+    a.botWorkbenchInspectorOpen === b.botWorkbenchInspectorOpen &&
+    deepJsonEqual(a.botWorkbenchUi, b.botWorkbenchUi) &&
+    stringArraysEqual(a.pinnedBotKeys, b.pinnedBotKeys) &&
+    stringArraysEqual(a.botOrder, b.botOrder) &&
+    a.botDockUpdatedAt === b.botDockUpdatedAt &&
+    a.workspaceOrderUpdatedAt === b.workspaceOrderUpdatedAt &&
+    a.primaryBotKey === b.primaryBotKey &&
+    a.primaryBotUpdatedAt === b.primaryBotUpdatedAt &&
+    a.syncedPrefsMemberId === b.syncedPrefsMemberId &&
+    deepJsonEqual(a.offlineMemberPrefsStash, b.offlineMemberPrefsStash)
   );
 }
 
@@ -794,6 +1019,45 @@ function diffSidebarPreferences(
   if (!stringArraysEqual(prev.collapsedGroups, next.collapsedGroups)) {
     diff.collapsedGroups = [...next.collapsedGroups];
   }
+  if (prev.botDockCollapsed !== next.botDockCollapsed) {
+    diff.botDockCollapsed = next.botDockCollapsed;
+  }
+  if (prev.botDockDismissed !== next.botDockDismissed) {
+    diff.botDockDismissed = next.botDockDismissed;
+  }
+  if (prev.botDockScopeFilter !== next.botDockScopeFilter) {
+    diff.botDockScopeFilter = next.botDockScopeFilter;
+  }
+  if (prev.botWorkbenchInspectorOpen !== next.botWorkbenchInspectorOpen) {
+    diff.botWorkbenchInspectorOpen = next.botWorkbenchInspectorOpen;
+  }
+  if (!deepJsonEqual(prev.botWorkbenchUi, next.botWorkbenchUi)) {
+    diff.botWorkbenchUi = cloneBotWorkbenchUi(next.botWorkbenchUi);
+  }
+  if (!stringArraysEqual(prev.pinnedBotKeys, next.pinnedBotKeys)) {
+    diff.pinnedBotKeys = [...next.pinnedBotKeys];
+  }
+  if (!stringArraysEqual(prev.botOrder, next.botOrder)) {
+    diff.botOrder = [...next.botOrder];
+  }
+  if (prev.botDockUpdatedAt !== next.botDockUpdatedAt) {
+    diff.botDockUpdatedAt = next.botDockUpdatedAt;
+  }
+  if (prev.workspaceOrderUpdatedAt !== next.workspaceOrderUpdatedAt) {
+    diff.workspaceOrderUpdatedAt = next.workspaceOrderUpdatedAt;
+  }
+  if (prev.primaryBotKey !== next.primaryBotKey) {
+    diff.primaryBotKey = next.primaryBotKey;
+  }
+  if (prev.primaryBotUpdatedAt !== next.primaryBotUpdatedAt) {
+    diff.primaryBotUpdatedAt = next.primaryBotUpdatedAt;
+  }
+  if (prev.syncedPrefsMemberId !== next.syncedPrefsMemberId) {
+    diff.syncedPrefsMemberId = next.syncedPrefsMemberId;
+  }
+  if (!deepJsonEqual(prev.offlineMemberPrefsStash, next.offlineMemberPrefsStash)) {
+    diff.offlineMemberPrefsStash = cloneOfflineMemberPrefsStash(next.offlineMemberPrefsStash);
+  }
   if (!customFieldsEqual(prev.customFields, next.customFields)) {
     const cfDiff: Partial<SidebarCustomFields> = {};
     const keys = Object.keys(next.customFields) as Array<keyof SidebarCustomFields>;
@@ -868,6 +1132,11 @@ function mergePendingLocalPatch(
       ...(incoming.sectionOrder
         ? { sectionOrder: cloneWorkspaceOrder(incoming.sectionOrder) }
         : {}),
+      ...(incoming.offlineMemberPrefsStash
+        ? {
+            offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(incoming.offlineMemberPrefsStash),
+          }
+        : {}),
       ...(incoming.soundPrefs
         ? {
             soundPrefs: {
@@ -905,6 +1174,21 @@ function mergePendingLocalPatch(
       : undefined;
   const nextWorkspaceOrder = incoming.workspaceOrder ?? existing.workspaceOrder;
   const nextSectionOrder = incoming.sectionOrder ?? existing.sectionOrder;
+  const nextOfflineStash = incoming.offlineMemberPrefsStash ?? existing.offlineMemberPrefsStash;
+  const mergedBotWorkbenchUi: BotWorkbenchUiPreferences | undefined = incoming.botWorkbenchUi
+    ? normalizeBotWorkbenchUi({
+        lastThreadByBot:
+          incoming.botWorkbenchUi.lastThreadByBot ?? existing.botWorkbenchUi?.lastThreadByBot ?? {},
+        draftByThread:
+          incoming.botWorkbenchUi.draftByThread ?? existing.botWorkbenchUi?.draftByThread ?? {},
+        inspectorTabByBot:
+          incoming.botWorkbenchUi.inspectorTabByBot ??
+          existing.botWorkbenchUi?.inspectorTabByBot ??
+          {},
+        splitWidth:
+          incoming.botWorkbenchUi.splitWidth ?? existing.botWorkbenchUi?.splitWidth ?? 1200,
+      })
+    : undefined;
   return {
     ...existing,
     ...incoming,
@@ -912,7 +1196,11 @@ function mergePendingLocalPatch(
     ...(mergedFieldPlacements ? { fieldPlacements: mergedFieldPlacements } : {}),
     ...(nextWorkspaceOrder ? { workspaceOrder: cloneWorkspaceOrder(nextWorkspaceOrder) } : {}),
     ...(nextSectionOrder ? { sectionOrder: cloneWorkspaceOrder(nextSectionOrder) } : {}),
+    ...(nextOfflineStash
+      ? { offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(nextOfflineStash) }
+      : {}),
     ...(mergedSoundPrefs ? { soundPrefs: mergedSoundPrefs } : {}),
+    ...(mergedBotWorkbenchUi ? { botWorkbenchUi: cloneBotWorkbenchUi(mergedBotWorkbenchUi) } : {}),
   };
 }
 
@@ -923,6 +1211,7 @@ function applySidebarPreferencesState(
   const prev = memorySidebarPrefs;
   const prefsChanged = !sidebarPreferencesEqual(prev, next);
   const memberChanged = prev.defaultMemberId !== next.defaultMemberId;
+  const becameHydrated = !hydratedPrefsFromWebStorage;
   memorySidebarPrefs = cloneSidebarPreferences(next);
   hydratedPrefsFromWebStorage = true;
 
@@ -936,6 +1225,9 @@ function applySidebarPreferencesState(
   }
   if (memberChanged) {
     emitDefaultMemberListeners();
+  }
+  if (becameHydrated) {
+    emitDevicePrefsReadyListeners();
   }
 }
 
@@ -1045,90 +1337,94 @@ export function reconcileSidebarDeviceSettingsBridge(): void {
     return;
   }
 
-  if (snap.revision === "missing") {
-    if (!migratedLegacyWebPrefs) {
-      migratedLegacyWebPrefs = true;
-      const legacyRead = readLegacyWebSidebarPreferences();
-      const legacyMemberId = readLegacyWebDefaultMemberId();
-      if (legacyRead !== null || legacyMemberId !== null || pendingLocalPatch !== null) {
-        let nextPrefs: SidebarPreferences = legacyRead
-          ? legacyRead.prefs
-          : cloneSidebarPreferences(DEFAULT_SIDEBAR_PREFERENCES);
-        if (
-          (!legacyRead || !legacyRead.hasExplicitDefaultMember) &&
-          nextPrefs.defaultMemberId === null &&
-          legacyMemberId !== null
-        ) {
-          nextPrefs = { ...nextPrefs, defaultMemberId: legacyMemberId };
+  try {
+    if (snap.revision === "missing") {
+      if (!migratedLegacyWebPrefs) {
+        migratedLegacyWebPrefs = true;
+        const legacyRead = readLegacyWebSidebarPreferences();
+        const legacyMemberId = readLegacyWebDefaultMemberId();
+        if (legacyRead !== null || legacyMemberId !== null || pendingLocalPatch !== null) {
+          let nextPrefs: SidebarPreferences = legacyRead
+            ? legacyRead.prefs
+            : cloneSidebarPreferences(DEFAULT_SIDEBAR_PREFERENCES);
+          if (
+            (!legacyRead || !legacyRead.hasExplicitDefaultMember) &&
+            nextPrefs.defaultMemberId === null &&
+            legacyMemberId !== null
+          ) {
+            nextPrefs = { ...nextPrefs, defaultMemberId: legacyMemberId };
+          }
+          if (pendingLocalPatch !== null) {
+            nextPrefs = mergeSidebarPreferencesPatch(nextPrefs, pendingLocalPatch);
+          }
+          applySidebarPreferencesState(nextPrefs, { writeWebStorage: true });
+          void enqueueDevicePrefsSave();
+          return;
         }
-        if (pendingLocalPatch !== null) {
-          nextPrefs = mergeSidebarPreferencesPatch(nextPrefs, pendingLocalPatch);
-        }
-        applySidebarPreferencesState(nextPrefs, { writeWebStorage: true });
+      }
+
+      if (pendingLocalPatch !== null) {
+        const merged = mergeSidebarPreferencesPatch(
+          normalizeSidebarPreferences(snap.values),
+          pendingLocalPatch,
+        );
+        applySidebarPreferencesState(merged, { writeWebStorage: true });
         void enqueueDevicePrefsSave();
         return;
       }
+
+      if (!pendingDevicePrefsSave && devicePrefsSaveLoopPromise === null) {
+        lastSyncedDeviceRevision = "missing";
+        const normalized = normalizeSidebarPreferences(snap.values);
+        applySidebarPreferencesState(normalized, { writeWebStorage: false });
+      }
+      return;
     }
 
+    // Device settings already persisted -> never overwrite with legacy Web localStorage
+    migratedLegacyWebPrefs = true;
+
+    if (pendingDevicePrefsSave || devicePrefsSaveLoopPromise !== null) {
+      return;
+    }
+
+    const diskMissingDefaultMemberKey =
+      snap.values === undefined || snap.values.defaultMemberId === undefined;
+
     if (pendingLocalPatch !== null) {
-      const merged = mergeSidebarPreferencesPatch(
-        normalizeSidebarPreferences(snap.values),
-        pendingLocalPatch,
-      );
+      let diskBase = normalizeSidebarPreferences(snap.values);
+      if (diskMissingDefaultMemberKey && pendingLocalPatch.defaultMemberId === undefined) {
+        const legacyMemberId = readLegacyWebDefaultMemberId();
+        if (legacyMemberId !== null) {
+          diskBase = { ...diskBase, defaultMemberId: legacyMemberId };
+        }
+      }
+      const merged = mergeSidebarPreferencesPatch(diskBase, pendingLocalPatch);
+      lastSyncedDeviceRevision = snap.revision;
       applySidebarPreferencesState(merged, { writeWebStorage: true });
       void enqueueDevicePrefsSave();
       return;
     }
 
-    if (!pendingDevicePrefsSave && devicePrefsSaveLoopPromise === null) {
-      lastSyncedDeviceRevision = "missing";
+    if (snap.revision !== lastSyncedDeviceRevision) {
+      lastSyncedDeviceRevision = snap.revision;
       const normalized = normalizeSidebarPreferences(snap.values);
-      applySidebarPreferencesState(normalized, { writeWebStorage: false });
-    }
-    return;
-  }
-
-  // Device settings already persisted -> never overwrite with legacy Web localStorage
-  migratedLegacyWebPrefs = true;
-
-  if (pendingDevicePrefsSave || devicePrefsSaveLoopPromise !== null) {
-    return;
-  }
-
-  const diskMissingDefaultMemberKey =
-    snap.values === undefined || snap.values.defaultMemberId === undefined;
-
-  if (pendingLocalPatch !== null) {
-    let diskBase = normalizeSidebarPreferences(snap.values);
-    if (diskMissingDefaultMemberKey && pendingLocalPatch.defaultMemberId === undefined) {
-      const legacyMemberId = readLegacyWebDefaultMemberId();
-      if (legacyMemberId !== null) {
-        diskBase = { ...diskBase, defaultMemberId: legacyMemberId };
+      if (diskMissingDefaultMemberKey) {
+        const legacyMemberId = readLegacyWebDefaultMemberId();
+        if (legacyMemberId !== null) {
+          const migrated: SidebarPreferences = {
+            ...normalized,
+            defaultMemberId: legacyMemberId,
+          };
+          applySidebarPreferencesState(migrated, { writeWebStorage: true });
+          void enqueueDevicePrefsSave();
+          return;
+        }
       }
+      applySidebarPreferencesState(normalized, { writeWebStorage: true });
     }
-    const merged = mergeSidebarPreferencesPatch(diskBase, pendingLocalPatch);
-    lastSyncedDeviceRevision = snap.revision;
-    applySidebarPreferencesState(merged, { writeWebStorage: true });
-    void enqueueDevicePrefsSave();
-    return;
-  }
-
-  if (snap.revision !== lastSyncedDeviceRevision) {
-    lastSyncedDeviceRevision = snap.revision;
-    const normalized = normalizeSidebarPreferences(snap.values);
-    if (diskMissingDefaultMemberKey) {
-      const legacyMemberId = readLegacyWebDefaultMemberId();
-      if (legacyMemberId !== null) {
-        const migrated: SidebarPreferences = {
-          ...normalized,
-          defaultMemberId: legacyMemberId,
-        };
-        applySidebarPreferencesState(migrated, { writeWebStorage: true });
-        void enqueueDevicePrefsSave();
-        return;
-      }
-    }
-    applySidebarPreferencesState(normalized, { writeWebStorage: true });
+  } finally {
+    emitDevicePrefsReadyListeners();
   }
 }
 
@@ -1192,12 +1488,97 @@ export function getSidebarPreferences(): SidebarPreferences {
   return memorySidebarPrefs;
 }
 
+export function isSidebarDevicePreferencesReady(): boolean {
+  const bridge = getActiveDevicePrefsBridge();
+  if (bridge) {
+    return bridge.getSnapshot().status === "ready";
+  }
+  if (!hydratedPrefsFromWebStorage && Platform.OS === "web") {
+    getSidebarPreferences();
+  }
+  return hydratedPrefsFromWebStorage;
+}
+
+export function subscribeLocalMemberPrefsEdit(
+  listener: (info: LocalMemberPrefsEditInfo) => void,
+): () => void {
+  localMemberPrefsEditListeners.add(listener);
+  return () => {
+    localMemberPrefsEditListeners.delete(listener);
+  };
+}
+
+export type RemoteMemberSyncedPrefsPatch = Partial<
+  Pick<
+    SidebarPreferences,
+    | "pinnedBotKeys"
+    | "botOrder"
+    | "botDockUpdatedAt"
+    | "pinnedKeys"
+    | "pinnedOrder"
+    | "workspaceOrder"
+    | "sectionOrder"
+    | "workspaceOrderUpdatedAt"
+    | "primaryBotKey"
+    | "primaryBotUpdatedAt"
+    | "syncedPrefsMemberId"
+    | "offlineMemberPrefsStash"
+  >
+>;
+
+export function applyRemoteMemberSyncedPrefs(
+  patch: RemoteMemberSyncedPrefsPatch,
+): SidebarPreferences {
+  return updateSidebarPreferences(patch, {
+    skipAutoStamp: true,
+    skipMemberSyncNotify: true,
+  });
+}
+
 export function updateSidebarPreferences(
   patchOrUpdater: SidebarPreferencesUpdater,
+  options?: UpdateSidebarPreferencesOptions,
 ): SidebarPreferences {
   const current = getSidebarPreferences();
   const patch = typeof patchOrUpdater === "function" ? patchOrUpdater(current) : patchOrUpdater;
-  const next = mergeSidebarPreferencesPatch(current, patch);
+  const preliminaryNext = mergeSidebarPreferencesPatch(current, patch);
+  const prelimDiff = diffSidebarPreferences(current, preliminaryNext);
+  const botDomainChanged =
+    prelimDiff.pinnedBotKeys !== undefined || prelimDiff.botOrder !== undefined;
+  const wsDomainChanged =
+    prelimDiff.pinnedKeys !== undefined ||
+    prelimDiff.pinnedOrder !== undefined ||
+    prelimDiff.workspaceOrder !== undefined ||
+    prelimDiff.sectionOrder !== undefined;
+  const primaryDomainChanged = prelimDiff.primaryBotKey !== undefined;
+
+  let next = preliminaryNext;
+  const stampedMemberKey = normalizeMemberPrefsKey(preliminaryNext.defaultMemberId);
+  if (
+    !options?.skipAutoStamp &&
+    stampedMemberKey &&
+    (botDomainChanged || wsDomainChanged || primaryDomainChanged)
+  ) {
+    next = {
+      ...next,
+      ...(botDomainChanged
+        ? { botDockUpdatedAt: nextMonotonicIsoTimestamp(preliminaryNext.botDockUpdatedAt) }
+        : {}),
+      ...(wsDomainChanged
+        ? {
+            workspaceOrderUpdatedAt: nextMonotonicIsoTimestamp(
+              preliminaryNext.workspaceOrderUpdatedAt,
+            ),
+          }
+        : {}),
+      ...(primaryDomainChanged
+        ? {
+            primaryBotUpdatedAt: nextMonotonicIsoTimestamp(preliminaryNext.primaryBotUpdatedAt),
+          }
+        : {}),
+      syncedPrefsMemberId: stampedMemberKey,
+    };
+  }
 
   if (sidebarPreferencesEqual(current, next)) {
     return current;
@@ -1212,6 +1593,20 @@ export function updateSidebarPreferences(
   const activeBridge = getActiveDevicePrefsBridge();
   if (activeBridge && activeBridge.getSnapshot().status === "ready") {
     void enqueueDevicePrefsSave();
+  }
+
+  if (
+    !options?.skipMemberSyncNotify &&
+    (botDomainChanged || wsDomainChanged || primaryDomainChanged)
+  ) {
+    const info: LocalMemberPrefsEditInfo = {
+      botDomainChanged,
+      wsDomainChanged,
+      primaryDomainChanged,
+    };
+    for (const listener of localMemberPrefsEditListeners) {
+      listener(info);
+    }
   }
 
   return memorySidebarPrefs;
@@ -3024,6 +3419,7 @@ interface MinimalDragEvent {
   preventDefault(): void;
   stopPropagation(): void;
   relatedTarget?: unknown;
+  clientX?: number;
   clientY?: number;
   dataTransfer?: {
     effectAllowed?: string;
@@ -3965,4 +4361,456 @@ export function useWebSectionDropTarget(options: {
     dropRef,
     dropIndicatorPosition,
   };
+}
+
+export function togglePinnedBot(botKey: string): void {
+  updateSidebarPreferences((prev) => {
+    const exists = prev.pinnedBotKeys.includes(botKey);
+    const nextPinned = exists
+      ? prev.pinnedBotKeys.filter((k) => k !== botKey)
+      : [botKey, ...prev.pinnedBotKeys];
+    const nextOrder = exists ? prev.botOrder : Array.from(new Set([botKey, ...prev.botOrder]));
+    return { pinnedBotKeys: nextPinned, botOrder: nextOrder };
+  });
+}
+
+export function reorderBotKeys(orderedKeys: readonly string[]): void {
+  updateSidebarPreferences({
+    botOrder: Array.from(new Set(orderedKeys.filter((k) => k.length > 0))),
+  });
+}
+
+export function updateBotDockOrder(
+  pinnedBotKeys: readonly string[],
+  botOrder: readonly string[],
+): void {
+  const dedupedPinned = Array.from(new Set(pinnedBotKeys.filter((k) => k.length > 0)));
+  const dedupedOrder = Array.from(
+    new Set([...botOrder.filter((k) => k.length > 0), ...dedupedPinned]),
+  );
+  updateSidebarPreferences({
+    pinnedBotKeys: dedupedPinned,
+    botOrder: dedupedOrder,
+  });
+}
+
+interface BotDockDropIndicator {
+  targetKey: string;
+  position: "before" | "after";
+}
+
+let activeBotDockDragKey: string | null = null;
+let botDockDropIndicator: BotDockDropIndicator | null = null;
+const botDockDragListeners = new Set<() => void>();
+
+function notifyBotDockDragListeners(): void {
+  for (const listener of botDockDragListeners) {
+    listener();
+  }
+}
+
+function setActiveBotDockDragState(nextKey: string | null): void {
+  activeBotDockDragKey = nextKey;
+  if (!nextKey) {
+    botDockDropIndicator = null;
+  }
+  notifyBotDockDragListeners();
+}
+
+function setBotDockDropIndicatorState(next: BotDockDropIndicator | null): void {
+  if (
+    botDockDropIndicator?.targetKey === next?.targetKey &&
+    botDockDropIndicator?.position === next?.position
+  ) {
+    return;
+  }
+  botDockDropIndicator = next;
+  notifyBotDockDragListeners();
+}
+
+function subscribeBotDockDragStore(listener: () => void): () => void {
+  botDockDragListeners.add(listener);
+  return () => {
+    botDockDragListeners.delete(listener);
+  };
+}
+
+function resolveHorizontalDropPosition(
+  domNode: MinimalDomNode,
+  event: MinimalDragEvent | undefined,
+): "before" | "after" {
+  const rect = domNode.getBoundingClientRect();
+  const clientX = typeof event?.clientX === "number" ? event.clientX : rect.left + rect.width / 2;
+  return clientX < rect.left + rect.width / 2 ? "before" : "after";
+}
+
+export function useWebBotDockDragItem(options: {
+  enabled: boolean;
+  dockKey: string;
+  label: string;
+  onDrop(fromDockKey: string, position: "before" | "after"): void;
+}): {
+  ref: (node: unknown) => void;
+  isDragging: boolean;
+  isRevealed: boolean;
+  dropIndicatorPosition: "before" | "after" | null;
+} {
+  const [domNode, setDomNode] = useState<MinimalDomNode | null>(null);
+  const [isHovered, setIsHovered] = useState(false);
+  const [isFocused, setIsFocused] = useState(false);
+  const draggingKey = useSyncExternalStore(
+    subscribeBotDockDragStore,
+    () => activeBotDockDragKey,
+    () => null,
+  );
+  const indicator = useSyncExternalStore(
+    subscribeBotDockDragStore,
+    () => botDockDropIndicator,
+    () => null,
+  );
+  const latestRef = useRef(options);
+  latestRef.current = options;
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !domNode || typeof domNode.addEventListener !== "function") {
+      setIsHovered(false);
+      setIsFocused(false);
+      return;
+    }
+
+    const onPointerEnter = () => {
+      setIsHovered(true);
+    };
+    const onPointerLeave = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      if (event?.relatedTarget && domNode.contains?.(event.relatedTarget)) {
+        return;
+      }
+      setIsHovered(false);
+    };
+    const onFocusIn = () => {
+      setIsFocused(true);
+    };
+    const onFocusOut = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      if (event?.relatedTarget && domNode.contains?.(event.relatedTarget)) {
+        return;
+      }
+      setIsFocused(false);
+    };
+
+    domNode.addEventListener("pointerenter", onPointerEnter);
+    domNode.addEventListener("pointerleave", onPointerLeave);
+    domNode.addEventListener("focusin", onFocusIn);
+    domNode.addEventListener("focusout", onFocusOut);
+    return () => {
+      setIsHovered(false);
+      setIsFocused(false);
+      domNode.removeEventListener?.("pointerenter", onPointerEnter);
+      domNode.removeEventListener?.("pointerleave", onPointerLeave);
+      domNode.removeEventListener?.("focusin", onFocusIn);
+      domNode.removeEventListener?.("focusout", onFocusOut);
+    };
+  }, [domNode]);
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !options.enabled || !domNode) {
+      return;
+    }
+    if (typeof domNode.setAttribute !== "function") {
+      return;
+    }
+    domNode.setAttribute("draggable", "true");
+
+    let dragStartTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearDragStartTimer = () => {
+      if (dragStartTimer !== null) {
+        clearTimeout(dragStartTimer);
+        dragStartTimer = null;
+      }
+    };
+
+    const onDragStart = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.stopPropagation();
+      setActiveWorkspaceDrag(null);
+      if (event?.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData?.("text/plain", latestRef.current.label);
+      }
+      const capturedKey = latestRef.current.dockKey;
+      clearDragStartTimer();
+      dragStartTimer = setTimeout(() => {
+        dragStartTimer = null;
+        setActiveBotDockDragState(capturedKey);
+      }, 0);
+    };
+
+    const onDragEnd = () => {
+      clearDragStartTimer();
+      setActiveBotDockDragState(null);
+    };
+
+    const onDragOver = (rawEvent?: unknown) => {
+      const sourceKey = activeBotDockDragKey;
+      if (!sourceKey || sourceKey === latestRef.current.dockKey) {
+        return;
+      }
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.preventDefault();
+      event?.stopPropagation();
+      if (event?.dataTransfer) {
+        event.dataTransfer.dropEffect = "move";
+      }
+      const position = resolveHorizontalDropPosition(domNode, event);
+      setBotDockDropIndicatorState({
+        targetKey: latestRef.current.dockKey,
+        position,
+      });
+    };
+
+    const onDragLeave = (rawEvent?: unknown) => {
+      const event = rawEvent as MinimalDragEvent | undefined;
+      if (event?.relatedTarget && domNode.contains?.(event.relatedTarget)) {
+        return;
+      }
+      if (botDockDropIndicator?.targetKey === latestRef.current.dockKey) {
+        setBotDockDropIndicatorState(null);
+      }
+    };
+
+    const onDrop = (rawEvent?: unknown) => {
+      const sourceKey = activeBotDockDragKey;
+      if (!sourceKey || sourceKey === latestRef.current.dockKey) {
+        setBotDockDropIndicatorState(null);
+        return;
+      }
+      const event = rawEvent as MinimalDragEvent | undefined;
+      event?.preventDefault();
+      event?.stopPropagation();
+      const position = resolveHorizontalDropPosition(domNode, event);
+      setActiveBotDockDragState(null);
+      latestRef.current.onDrop(sourceKey, position);
+    };
+
+    domNode.addEventListener("dragstart", onDragStart);
+    domNode.addEventListener("dragend", onDragEnd);
+    domNode.addEventListener("dragover", onDragOver);
+    domNode.addEventListener("dragleave", onDragLeave);
+    domNode.addEventListener("drop", onDrop);
+    return () => {
+      clearDragStartTimer();
+      if (activeBotDockDragKey === latestRef.current.dockKey) {
+        setActiveBotDockDragState(null);
+      } else if (botDockDropIndicator?.targetKey === latestRef.current.dockKey) {
+        setBotDockDropIndicatorState(null);
+      }
+      domNode.removeAttribute?.("draggable");
+      domNode.removeEventListener?.("dragstart", onDragStart);
+      domNode.removeEventListener?.("dragend", onDragEnd);
+      domNode.removeEventListener?.("dragover", onDragOver);
+      domNode.removeEventListener?.("dragleave", onDragLeave);
+      domNode.removeEventListener?.("drop", onDrop);
+    };
+  }, [domNode, options.enabled]);
+
+  return {
+    ref: useCallback((node: unknown) => {
+      setDomNode((node as MinimalDomNode | null) ?? null);
+    }, []),
+    isDragging: options.enabled && draggingKey === options.dockKey,
+    isRevealed: Platform.OS === "web" ? isHovered || isFocused : false,
+    dropIndicatorPosition:
+      options.enabled && indicator && indicator.targetKey === options.dockKey
+        ? indicator.position
+        : null,
+  };
+}
+
+interface MinimalWebFile {
+  size: number;
+}
+
+interface MinimalWebFileInput {
+  type: string;
+  accept: string;
+  files?: { [index: number]: MinimalWebFile | undefined } | null;
+  onchange: (() => void) | null;
+  oncancel: (() => void) | null;
+  click(): void;
+  remove(): void;
+}
+
+interface MinimalWebFileReader {
+  result: string | ArrayBuffer | null;
+  onload: (() => void) | null;
+  onerror: (() => void) | null;
+  readAsDataURL(file: MinimalWebFile): void;
+}
+
+export function makeBotWorkbenchThreadDraftKey(
+  hostId: string,
+  botId: string,
+  threadId: string,
+): string {
+  return `${hostId.trim()}:${botId.trim()}:${threadId.trim()}`;
+}
+
+export function updateBotWorkbenchLastThread(botKey: string, threadId: string): void {
+  const key = botKey.trim();
+  const nextThreadId = threadId.trim();
+  if (!key || !nextThreadId) return;
+  updateSidebarPreferences(
+    (prev) => {
+      if (prev.botWorkbenchUi.lastThreadByBot[key] === nextThreadId) {
+        return prev;
+      }
+      return {
+        botWorkbenchUi: {
+          ...prev.botWorkbenchUi,
+          lastThreadByBot: {
+            ...prev.botWorkbenchUi.lastThreadByBot,
+            [key]: nextThreadId,
+          },
+        },
+      };
+    },
+    { skipAutoStamp: true, skipMemberSyncNotify: true },
+  );
+}
+
+export function updateBotWorkbenchDraft(draftKey: string, text: string): void {
+  const key = draftKey.trim();
+  if (!key) return;
+  updateSidebarPreferences(
+    (prev) => {
+      const current = prev.botWorkbenchUi.draftByThread;
+      const existingVal = current[key];
+      if (!text) {
+        if (!(key in current)) return prev;
+        const nextMap = { ...current };
+        delete nextMap[key];
+        return {
+          botWorkbenchUi: {
+            ...prev.botWorkbenchUi,
+            draftByThread: nextMap,
+          },
+        };
+      }
+      const nextEntries = Object.entries(current).filter(([k]) => k !== key);
+      nextEntries.push([key, text]);
+      const trimmed =
+        nextEntries.length > BOT_WORKBENCH_DRAFT_MAX_ENTRIES
+          ? nextEntries.slice(nextEntries.length - BOT_WORKBENCH_DRAFT_MAX_ENTRIES)
+          : nextEntries;
+      if (existingVal === text && Object.keys(current).length === trimmed.length) {
+        const lastEntry = trimmed[trimmed.length - 1];
+        if (lastEntry && lastEntry[0] === key && lastEntry[1] === text) {
+          return prev;
+        }
+      }
+      const nextMap: Record<string, string> = {};
+      for (const [entryKey, entryVal] of trimmed) {
+        nextMap[entryKey] = entryVal;
+      }
+      return {
+        botWorkbenchUi: {
+          ...prev.botWorkbenchUi,
+          draftByThread: nextMap,
+        },
+      };
+    },
+    { skipAutoStamp: true, skipMemberSyncNotify: true },
+  );
+}
+
+export function updateBotWorkbenchInspectorTab(
+  botKey: string,
+  tab: BotWorkbenchUiInspectorTab,
+): void {
+  const key = botKey.trim();
+  if (!key) return;
+  updateSidebarPreferences(
+    (prev) => {
+      if (prev.botWorkbenchUi.inspectorTabByBot[key] === tab) {
+        return prev;
+      }
+      return {
+        botWorkbenchUi: {
+          ...prev.botWorkbenchUi,
+          inspectorTabByBot: {
+            ...prev.botWorkbenchUi.inspectorTabByBot,
+            [key]: tab,
+          },
+        },
+      };
+    },
+    { skipAutoStamp: true, skipMemberSyncNotify: true },
+  );
+}
+
+export function updateBotWorkbenchSplitWidth(width: number): void {
+  const normalized = normalizeBotWorkbenchSplitWidth(width);
+  updateSidebarPreferences(
+    (prev) => {
+      if (prev.botWorkbenchUi.splitWidth === normalized) {
+        return prev;
+      }
+      return {
+        botWorkbenchUi: {
+          ...prev.botWorkbenchUi,
+          splitWidth: normalized,
+        },
+      };
+    },
+    { skipAutoStamp: true, skipMemberSyncNotify: true },
+  );
+}
+
+export async function pickImageFileAsDataUri(
+  maxBytes: number = 256 * 1024,
+): Promise<string | null> {
+  if (Platform.OS !== "web") {
+    return null;
+  }
+  const webGlobals = globalThis as {
+    document?: { createElement?: (tag: string) => MinimalWebFileInput };
+    FileReader?: new () => MinimalWebFileReader;
+  };
+  if (
+    !webGlobals.document ||
+    typeof webGlobals.document.createElement !== "function" ||
+    typeof webGlobals.FileReader !== "function"
+  ) {
+    return null;
+  }
+  const createInput = webGlobals.document.createElement.bind(webGlobals.document);
+  const FileReaderCtor = webGlobals.FileReader;
+  return new Promise<string | null>((resolve) => {
+    const input = createInput("input");
+    input.type = "file";
+    input.accept = "image/png,image/jpeg,image/webp,image/gif";
+    let settled = false;
+    const finish = (value: string | null) => {
+      if (settled) return;
+      settled = true;
+      input.remove();
+      resolve(value);
+    };
+    input.onchange = () => {
+      const file = input.files?.[0];
+      if (!file || file.size > maxBytes) {
+        finish(null);
+        return;
+      }
+      const reader = new FileReaderCtor();
+      reader.onload = () => {
+        finish(typeof reader.result === "string" ? reader.result : null);
+      };
+      reader.onerror = () => finish(null);
+      reader.readAsDataURL(file);
+    };
+    input.oncancel = () => finish(null);
+    input.click();
+  });
 }

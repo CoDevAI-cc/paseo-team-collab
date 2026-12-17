@@ -1,13 +1,13 @@
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
 <p align="center">
-  <img src="assets/logo.svg" width="120" height="120" alt="Team Collab logo">
+  <img src="assets/logo.svg" width="120" height="120" alt="Team Collab & Bots logo">
 </p>
 
-<h1 align="center">Team Collab</h1>
+<h1 align="center">Team Collab &amp; Bots</h1>
 
 <p align="center">
-  <strong>Multi-developer Git worktree identity isolation, team handoff boards, and federated usage ledgers for <a href="https://paseo.sh">Paseo</a>.</strong>
+  <strong>Humans and autonomous Team Bots working side-by-side across <a href="https://paseo.sh">Paseo</a> hosts — 5-Tab Bot Workbench, multi-bot delegation, Git worktree isolation, handoff flow boards, and federated usage ledgers.</strong>
 </p>
 
 <p align="center">
@@ -19,14 +19,18 @@
   <img alt="Apache-2.0 License" src="https://img.shields.io/badge/license-Apache--2.0-blue">
 </p>
 
-Team Collab is a team collaboration plugin for single-host and multi-host shared Paseo daemons. It provides workspace ownership attribution, Git worktree credential isolation, unclaimed commit/push blocking, federated live triage, multi-team workspace handoff and flow board views, cross-host workspace handoff, and a per-member SQLite usage and audit ledger.
+**Team Collab & Bots** (plugin ID: `team-collab`) turns single-host and multi-host shared Paseo daemons into a unified operating layer where **human developers and persistent autonomous Bots** collaborate in the same workspaces. Spin up role-specialized **Team Bots** with isolated Souls, layered FTS5/Mem0 memory, Skills, MCPs, schedules, and multi-bot delegation (`@cto`, `@ops`)—backed by per-member Git worktree credential isolation, unclaimed commit/push blocking, live triage, team handoff flow boards, cross-host Git handoff, and a federated SQLite usage and audit ledger.
 
 ## Interface Preview
 
 > **Live Interactive Sandbox (No Install Required):** [Open the Acme Corp Preview](https://codevai-cc.github.io/paseo-team-collab/) (100% fictional dataset).
 
 <p align="center">
-  <img src="assets/screenshots/sidebar.png" width="320" alt="Team Collab sidebar grouped by member and team pool with daily spend and worktree guards">
+  <img src="assets/screenshots/bots-workbench.png" width="760" alt="Team Collab & Bots 5-Tab Workbench showcasing multi-bot delegation, FTS5 memory recall, persistent model/mode chips, + Bot attachment, and Capabilities panel">
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/sidebar.png" width="320" alt="Team Collab & Bots sidebar with BotDock, member/team pool grouping, daily spend, and worktree guards">
   &nbsp;
   <img src="assets/screenshots/handoff-panel.png" width="540" alt="Workspace handoff panel with multi-hop history and file-anchored annotations">
 </p>
@@ -47,14 +51,15 @@ Team Collab is a team collaboration plugin for single-host and multi-host shared
 
 ## Core Capabilities
 
-1. **Workspace Ownership and Worktree Enforcement**: Stores member or `system-bot` ownership in `team-collab.owner` metadata. When `enforceWorktreeOnCreate` is enabled, creating a workspace in a local Git main checkout with existing commits is converted into an isolated `worktree`, and child agents inherit the workspace owner.
-2. **Git Worktree Credential Isolation and Environment Injection**: Enables `extensions.worktreeConfig` when binding a member to a worktree so identity and credential routing are scoped to that worktree without altering the main repository. On `agent.open.before`, injects `GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `GH_TOKEN`, `GITEA_TOKEN`, `GITLAB_TOKEN`, and the per-member `tea` CLI shim `PATH`.
-3. **Unclaimed Workspace Commit Protection**: When `blockUnclaimedGitCommitPush` is enabled, unclaimed workspaces and disallowed shared main checkouts append guard instructions to interactive sessions and deny `git commit`, `git push`, `gh pr create`, and `tea pr create` requests during `agent.permission.before`.
-4. **SQLite Federated Usage Ledger and Redacted Summaries**: Uses Node.js built-in `node:sqlite` to record per-turn usage, daily rollups, stop-reason classification, and redacted result summaries. Distinguishes cumulative and per-turn reset providers, aggregates across connected hosts, alerts on daily budget thresholds, and exports CSV/JSON.
-5. **Live Triage and In-Place Actions**: Tracks read watermarks, acknowledged issue fingerprints, and 1-hour snooze state per `(readerKey, agentId)`. Samples active sessions to detect `looping` and `stuck` issues, supports in-place approve/deny on eligible permission requests with inline confirmation for persistent grants and cross-member actions, and estimates Prompt Cache countdowns.
-6. **Team Sidebar View and Safe Batch Archiving**: Registers a federated sidebar view via `addSidebarView` supporting grouping by member, host, project, PR status, or activity, five-dimensional faceted filtering, Saved Views, a link finder screen, and tiered validation for batch archiving.
-7. **Multi-Team In-Place Handoff, Anchored Annotations, and Flow Board**: Supports handing workspaces to a specific member or a `@team:<slug>` pool, persists multi-hop `handoff_events` and section/file-anchored annotations, mirrors sanitized context to `.paseo/HANDOFF.md`, and projects all online workspaces onto a stage or team Flow Board.
-8. **Cross-Host Git Workspace Handoff and Split-Brain Lock**: Transfers Git workspaces, handoff history, annotations, and agent carryover context via asynchronous jobs and chunked transfers (preferring top-level `PCH1` `Uint8Array` frames with Base64 fallback). Verifies repositories by normalized Remote URL and Root Commit SHA, locks migrated source workspaces with `team-collab.migrated-to`, and supports auto-archiving or manual force unlock.
+1. **Autonomous Team Bots & Multi-Bot Orchestration (`BotDock`, `ThreadPicker`, `InboxSheet` & 5-Tab Workbench)**: Host persistent personal and team-shared bots across connected daemons—each with its own `SOUL.md`, `AGENTS.md`, read-only `knowledge/`, layered FTS5 + Mem0 memory, host/private `SKILL.md` packages, MCP bindings, schedules/event triggers, outbound webhooks, and budget circuit-breakers. Orchestrate multi-bot delegation (`@cto`, `@ops`) with approval verdicts (`VERDICT: APPROVE` / `REVISE` / `ESCALATE_TO_USER`) and depth guards, manage conversations via `BotDock`, `ThreadPicker`, and `InboxSheet`, keep `botWorkbenchUi` state persisted across reopens (last active thread, LRU-50 drafts, inspector tab, split width), switch models or write policies via persistent composer chips, attach other bots via `+ Bot` (`@handle` pills), and jump directly to the underlying native agent chat.
+2. **Workspace Ownership and Worktree Enforcement**: Stores member or `system-bot` ownership in `team-collab.owner` metadata. When `enforceWorktreeOnCreate` is enabled, creating a workspace in a local Git main checkout with existing commits is converted into an isolated `worktree`, and child agents inherit the workspace owner.
+3. **Git Worktree Credential Isolation and Environment Injection**: Enables `extensions.worktreeConfig` when binding a member to a worktree so identity and credential routing are scoped to that worktree without altering the main repository. On `agent.open.before`, injects `GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `GH_TOKEN`, `GITEA_TOKEN`, `GITLAB_TOKEN`, and the per-member `tea` CLI shim `PATH`.
+4. **Unclaimed Workspace Commit Protection**: When `blockUnclaimedGitCommitPush` is enabled, unclaimed workspaces and disallowed shared main checkouts append guard instructions to interactive sessions and deny `git commit`, `git push`, `gh pr create`, and `tea pr create` requests during `agent.permission.before`.
+5. **SQLite Federated Usage Ledger and Redacted Summaries**: Uses Node.js built-in `node:sqlite` to record per-turn usage, daily rollups, stop-reason classification, and redacted result summaries. Distinguishes cumulative and per-turn reset providers, aggregates across connected hosts, alerts on daily budget thresholds, and exports CSV/JSON.
+6. **Live Triage and In-Place Actions**: Tracks read watermarks, acknowledged issue fingerprints, and 1-hour snooze state per `(readerKey, agentId)`. Samples active sessions to detect `looping` and `stuck` issues, supports in-place approve/deny on eligible permission requests with inline confirmation for persistent grants and cross-member actions, and estimates Prompt Cache countdowns.
+7. **Team Sidebar View and Safe Batch Archiving**: Registers a federated sidebar view via `addSidebarView` pairing the floating `BotDock` with member/host/project/PR/activity workspace grouping, five-dimensional faceted filtering, Saved Views, a link finder screen, and tiered validation for batch archiving.
+8. **Multi-Team In-Place Handoff, Anchored Annotations, and Flow Board**: Supports handing workspaces to a specific member or a `@team:<slug>` pool, persists multi-hop `handoff_events` and section/file-anchored annotations, mirrors sanitized context to `.paseo/HANDOFF.md`, and projects all online workspaces onto a stage or team Flow Board.
+9. **Cross-Host Git Workspace Handoff and Split-Brain Lock**: Transfers Git workspaces, handoff history, annotations, and agent carryover context via asynchronous jobs and chunked transfers (preferring top-level `PCH1` `Uint8Array` frames with Base64 fallback). Verifies repositories by normalized Remote URL and Root Commit SHA, locks migrated source workspaces with `team-collab.migrated-to`, and supports auto-archiving or manual force unlock.
 
 ## Prerequisites and Trust Boundary
 
@@ -114,19 +119,21 @@ paseo plugin ls
 
 For step-by-step operational details, policy defaults, and multi-host data storage boundaries, see the [User Guide](./docs/guide.md).
 
-- **Plugin Settings**: `Settings → Plugins → Team Collab` to manage the member roster, functional team slugs (such as `fe`, `be`, `qa`), Git/SSH credentials, retention days, daily budget limits, and policy toggles (`enforceWorktreeOnCreate`, `blockUnclaimedGitCommitPush`, `allowSharedLocalCheckoutCommit`).
-- **Sidebar View**: Select the Team Collab sidebar view (`team-collab-workspaces`) under `Settings → Sidebar → Sidebar view`.
+- **Plugin Settings**: `Settings → Plugins → Team Collab & Bots` (ID: `team-collab`) to manage the member roster, functional team slugs (such as `fe`, `be`, `qa`), Git/SSH credentials, retention days, daily budget limits, and policy toggles (`enforceWorktreeOnCreate`, `blockUnclaimedGitCommitPush`, `allowSharedLocalCheckoutCommit`).
+- **Sidebar View & BotDock**: Select the **Team Collab & Bots** sidebar view (`team-collab-workspaces`) under `Settings → Sidebar → Sidebar view` to access the floating `BotDock` and team workspace organizer.
 - **Workspace Slash Commands**:
+  - `/bot [list | <name> [message]]`: List, open, or message autonomous Team Bots from any workspace.
   - `/iam [@member | clear]`: Claim the current workspace for a member, or pass `clear` / `none` to unassign it.
   - `/handoff [@member | @team:<slug>] [note]`: Hand off the current workspace to a member or team pool; invoke without arguments to open the Handoff Panel.
 - **Workspace and File Panels**: Adds the workspace Handoff Panel (`team-collab-handoff`) and associates `HANDOFF.md` with the file panel (`team-collab-handoff-file`).
 - **Command Center Shortcuts**:
+  - `team-collab-open-bots`: Open the Team Bots 5-Tab Workbench (`team-bots`)
   - `team-collab-open-usage`: Open the Team Hub (defaults to Live Triage and Usage Ledger at `team-usage`)
   - `team-collab-open-board`: Open the Multi-Team Flow Board (`team-usage?tab=board`)
   - `team-collab-open-audit`: Open the Security and Permission Audit Log (`team-usage?tab=audit`)
   - `team-collab-open-handoff`: Open the Handoff Panel for the current workspace
   - `team-collab-find-links`: Search workspaces by `#PR`, `!MR`, `#Issue`, branch, or `:port` (`team-collab-links`)
-  - `team-collab-open-settings`: Open Team Collab plugin settings (`team-collab-settings`)
+  - `team-collab-open-settings`: Open Team Collab & Bots plugin settings (`team-collab-settings`)
 
 ## Directory Structure and Runtime Boundaries
 

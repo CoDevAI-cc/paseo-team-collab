@@ -1007,38 +1007,44 @@ describe("shared/sound-alerts", () => {
               },
             ],
           }),
-          ref: (id: string) => ({
-            current: () => ({
-              id,
-              workspaceId:
-                id === "ag_unclaimed" ? "ws_unclaimed" : id === "ag_loop" ? "ws_2" : "ws_1",
-              title: "Checkout Worker",
-              labels: {},
-              metadata: {
-                agentHarness: { role: "backend", phase: "build", currentTier: "sonnet" },
-              },
-            }),
-            refresh: async () => ({
-              agent: {
+          ref: (id: string) => {
+            let workspaceId = "ws_1";
+            if (id === "ag_unclaimed") {
+              workspaceId = "ws_unclaimed";
+            } else if (id === "ag_loop") {
+              workspaceId = "ws_2";
+            }
+            return {
+              current: () => ({
                 id,
-                workspaceId:
-                  id === "ag_unclaimed" ? "ws_unclaimed" : id === "ag_loop" ? "ws_2" : "ws_1",
+                workspaceId,
                 title: "Checkout Worker",
                 labels: {},
                 metadata: {
                   agentHarness: { role: "backend", phase: "build", currentTier: "sonnet" },
                 },
-              },
-            }),
-            timeline: {
-              refetch: async () => ({
-                entries: timelineEntriesByAgent.get(id) ?? [],
               }),
-            },
-            respondToPermission: async (req: { requestId: string; response: unknown }) => {
-              permissionResponses.push(req);
-            },
-          }),
+              refresh: async () => ({
+                agent: {
+                  id,
+                  workspaceId,
+                  title: "Checkout Worker",
+                  labels: {},
+                  metadata: {
+                    agentHarness: { role: "backend", phase: "build", currentTier: "sonnet" },
+                  },
+                },
+              }),
+              timeline: {
+                refetch: async () => ({
+                  entries: timelineEntriesByAgent.get(id) ?? [],
+                }),
+              },
+              respondToPermission: async (req: { requestId: string; response: unknown }) => {
+                permissionResponses.push(req);
+              },
+            };
+          },
         },
       };
 

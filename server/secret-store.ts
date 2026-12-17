@@ -188,6 +188,22 @@ export function resolveEffectivePlatformCredentials(
 interface SecretsFilePayload {
   version: 1;
   secrets: Record<string, MemberSecretRecord>;
+  botSecrets?: Record<string, string>;
+}
+
+const BOT_SECRET_KEY_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
+
+function sanitizeBotSecretsMap(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (BOT_SECRET_KEY_PATTERN.test(k) && typeof v === "string" && v.length > 0) {
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 interface RosterFilePayload {
@@ -356,29 +372,42 @@ export class SecretStore {
       stat = fs.statSync(this.secretsPath);
     } catch {
       this.secretsCache = null;
-      return { version: 1, secrets: {} };
+      return { version: 1, secrets: {}, botSecrets: {} };
     }
     if (
       this.secretsCache &&
       this.secretsCache.mtimeMs === stat.mtimeMs &&
       this.secretsCache.size === stat.size
     ) {
-      return { version: 1, secrets: { ...this.secretsCache.payload.secrets } };
+      return {
+        version: 1,
+        secrets: { ...this.secretsCache.payload.secrets },
+        botSecrets: { ...this.secretsCache.payload.botSecrets },
+      };
     }
     try {
       const parsed = JSON.parse(
         fs.readFileSync(this.secretsPath, "utf8"),
       ) as Partial<SecretsFilePayload>;
       if (parsed && typeof parsed.secrets === "object" && parsed.secrets !== null) {
-        const payload: SecretsFilePayload = { version: 1, secrets: { ...parsed.secrets } };
+        const botSecrets = sanitizeBotSecretsMap(parsed.botSecrets);
+        const payload: SecretsFilePayload = {
+          version: 1,
+          secrets: { ...parsed.secrets },
+          botSecrets,
+        };
         this.secretsCache = { mtimeMs: stat.mtimeMs, size: stat.size, payload };
-        return { version: 1, secrets: { ...payload.secrets } };
+        return {
+          version: 1,
+          secrets: { ...payload.secrets },
+          botSecrets: { ...botSecrets },
+        };
       }
     } catch {
       // Fall back to empty store on corrupted JSON
     }
     this.secretsCache = null;
-    return { version: 1, secrets: {} };
+    return { version: 1, secrets: {}, botSecrets: {} };
   }
 
   private writeSecretsFile(payload: SecretsFilePayload): void {
@@ -1450,5 +1479,58 @@ export class SecretStore {
       sshKeyPathPreview,
       platformCredentials,
     };
+  }
+
+  getBotSecret(secretKey: string): string | null {
+    const trimmed = secretKey.trim();
+    if (!BOT_SECRET_KEY_PATTERN.test(trimmed)) {
+      return null;
+    }
+    const data = this.readSecretsFile();
+    const val = data.botSecrets?.[trimmed];
+    return typeof val === "string" && val.length > 0 ? val : null;
+  }
+
+  setBotSecret(secretKey: string, value: string): void {
+    const trimmed = secretKey.trim();
+    if (!BOT_SECRET_KEY_PATTERN.test(trimmed)) {
+      throw new Error(`Invalid bot secret key: ${secretKey}`);
+    }
+    const data = this.readSecretsFile();
+    const nextBotSecrets = { ...data.botSecrets };
+    if (value.length === 0) {
+      delete nextBotSecrets[trimmed];
+    } else {
+      nextBotSecrets[trimmed] = value;
+    }
+    this.writeSecretsFile({
+      version: 1,
+      secrets: data.secrets,
+      botSecrets: nextBotSecrets,
+    });
+  }
+
+  deleteBotSecret(secretKey: string): boolean {
+    const trimmed = secretKey.trim();
+    if (!BOT_SECRET_KEY_PATTERN.test(trimmed)) {
+      return false;
+    }
+    const data = this.readSecretsFile();
+    const nextBotSecrets = { ...data.botSecrets };
+    if (!(trimmed in nextBotSecrets)) {
+      return false;
+    }
+    delete nextBotSecrets[trimmed];
+    this.writeSecretsFile({
+      version: 1,
+      secrets: data.secrets,
+      botSecrets: nextBotSecrets,
+    });
+    return true;
+  }
+
+  listBotSecretKeys(): string[] {
+    const data = this.readSecretsFile();
+    return Object.keys(data.botSecrets ?? {}).sort();
   }
 }

@@ -1,18 +1,26 @@
 import { Component, createElement, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { Pressable, Text, View } from "react-native";
+import type { PluginTheme } from "@getpaseo/plugin";
 import type {
   PluginHostNavigationActions,
   PluginHostProps,
   PluginSidebarViewProps,
 } from "@getpaseo/plugin/client";
 import logoSvgUrl from "../assets/logo.svg";
+import { BotWorkbenchScreen } from "../client/bot-workbench-screen";
 import { HandoffPanel } from "../client/handoff-panel";
+import { setActiveTeamCollabBot } from "../client/host-registry";
 import { TeamCollabSettingsScreen } from "../client/settings-screen";
 import { TeamCollabSidebar } from "../client/sidebar-view";
 import { TeamUsageScreen } from "../client/usage-screen";
-import { initShowcaseHostRegistry, theme } from "./host";
-import { buildShowcaseCrossHostProbe, SHOWCASE_HANDOFF_DETAIL, SHOWCASE_MEMBERS } from "./showcase";
+import { getPreviewTheme, initShowcaseHostRegistry, setPreviewBotNavigationHandler } from "./host";
+import {
+  buildShowcaseCrossHostProbe,
+  SHOWCASE_BOTS,
+  SHOWCASE_HANDOFF_DETAIL,
+  SHOWCASE_MEMBERS,
+} from "./showcase";
 
 Reflect.set(globalThis, "global", globalThis);
 initShowcaseHostRegistry();
@@ -20,6 +28,7 @@ initShowcaseHostRegistry();
 const win = Reflect.get(globalThis, "window") as { location: { search: string } } | undefined;
 const ALLOWED_VIEWS = new Set([
   "sidebar",
+  "bots",
   "handoff",
   "board",
   "triage",
@@ -31,11 +40,28 @@ const ALLOWED_VIEWS = new Set([
 const search = new URLSearchParams(win?.location.search ?? "");
 const rawView = search.get("view");
 const view = rawView && ALLOWED_VIEWS.has(rawView) ? rawView : null;
+const activeTheme: PluginTheme = getPreviewTheme();
+const rawWidth = Number(search.get("width"));
+const sidebarWidth =
+  Number.isFinite(rawWidth) && rawWidth >= 240 && rawWidth <= 520 ? Math.round(rawWidth) : 390;
+const activeBotParam = search.get("activeBot")?.trim() || null;
+const inspectorTabParam = search.get("inspectorTab")?.trim() || null;
+if (activeBotParam) {
+  const matchedBot = SHOWCASE_BOTS.find((item) => item.bot.id === activeBotParam);
+  if (matchedBot) {
+    setActiveTeamCollabBot({
+      hostId: matchedBot.hostId,
+      botId: matchedBot.bot.id,
+      threadId: matchedBot.threads[0]?.threadId,
+    });
+  }
+}
+
 const doc = Reflect.get(globalThis, "document") as {
   body: { style: { background: string } };
   getElementById(id: string): object | null;
 };
-doc.body.style.background = view === "logo" ? "transparent" : theme.colors.surface0;
+doc.body.style.background = view === "logo" ? "transparent" : activeTheme.colors.surface0;
 
 const desktopLayout: PluginHostProps["layout"] = {
   compact: false,
@@ -47,7 +73,7 @@ const desktopLayout: PluginHostProps["layout"] = {
 const sidebarLayout: PluginHostProps["layout"] = {
   compact: false,
   platform: "web",
-  width: 390,
+  width: sidebarWidth,
   height: 860,
 } as unknown as PluginHostProps["layout"];
 
@@ -68,20 +94,44 @@ const macHost: PluginHostProps["host"] = {
   label: "mac-studio-01",
 };
 
-function SingleView({ activeView }: { activeView: string }) {
+function SingleView({
+  activeView,
+  botParams,
+}: {
+  activeView: string;
+  botParams?: { hostId: string; botId: string; threadId?: string };
+}) {
+  if (activeView === "bots") {
+    const resolvedTarget = {
+      ...(botParams ?? { hostId: "mac-studio-01", botId: "release-conductor" }),
+      ...(inspectorTabParam ? { inspectorTab: inspectorTabParam } : {}),
+    };
+    return (
+      <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
+        <BotWorkbenchScreen
+          theme={activeTheme}
+          layout={desktopLayout}
+          host={macHost}
+          params={resolvedTarget}
+          navigation={hostNavigation}
+        />
+      </View>
+    );
+  }
+
   if (activeView === "sidebar") {
     return (
       <View
         style={{
-          width: 390,
+          width: sidebarWidth,
           height: "100%",
-          backgroundColor: theme.colors.surface0,
+          backgroundColor: activeTheme.colors.surface0,
           borderRightWidth: 1,
-          borderRightColor: theme.colors.border,
+          borderRightColor: activeTheme.colors.border,
         }}
       >
         <TeamCollabSidebar
-          theme={theme}
+          theme={activeTheme}
           layout={sidebarLayout}
           active={{
             workspace: {
@@ -101,11 +151,11 @@ function SingleView({ activeView }: { activeView: string }) {
 
   if (activeView === "handoff") {
     return (
-      <View style={{ flex: 1, height: "100%", backgroundColor: theme.colors.surface0 }}>
+      <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
         <HandoffPanel
           workspaceId="ws-offline-sync"
           hostId="linux-runner-eu"
-          theme={theme}
+          theme={activeTheme}
           layout={desktopLayout}
           navigation={hostNavigation}
           initialDetail={SHOWCASE_HANDOFF_DETAIL}
@@ -127,10 +177,10 @@ function SingleView({ activeView }: { activeView: string }) {
     activeView === "audit"
   ) {
     return (
-      <View style={{ flex: 1, height: "100%", backgroundColor: theme.colors.surface0 }}>
+      <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
         <TeamUsageScreen
           key={activeView}
-          theme={theme}
+          theme={activeTheme}
           layout={desktopLayout}
           host={macHost}
           params={{ tab: activeView }}
@@ -143,9 +193,9 @@ function SingleView({ activeView }: { activeView: string }) {
 
   if (activeView === "settings") {
     return (
-      <View style={{ flex: 1, height: "100%", backgroundColor: theme.colors.surface0 }}>
+      <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
         <TeamCollabSettingsScreen
-          theme={theme}
+          theme={activeTheme}
           layout={desktopLayout}
           host={macHost}
           navigation={hostNavigation}
@@ -174,6 +224,7 @@ function SingleView({ activeView }: { activeView: string }) {
 const DEMO_TABS = [
   { id: "board", label: "Flow Board" },
   { id: "sidebar", label: "Team Sidebar" },
+  { id: "bots", label: "Team Bots" },
   { id: "handoff", label: "Handoff Panel" },
   { id: "triage", label: "Live Triage" },
   { id: "ledger", label: "Usage Ledger" },
@@ -183,13 +234,26 @@ const DEMO_TABS = [
 
 function PreviewApp() {
   const [tab, setTab] = useState<string>(view ?? "board");
+  const [botTarget, setBotTarget] = useState<{
+    hostId: string;
+    botId: string;
+    threadId?: string;
+  }>({
+    hostId: "mac-studio-01",
+    botId: "release-conductor",
+  });
+
+  setPreviewBotNavigationHandler((target) => {
+    setBotTarget(target);
+    setTab("bots");
+  });
 
   if (view) {
-    return <SingleView activeView={view} />;
+    return <SingleView activeView={view} botParams={botTarget} />;
   }
 
   return (
-    <View style={{ flex: 1, height: "100%", backgroundColor: theme.colors.surface0 }}>
+    <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
       <View
         style={{
           flexDirection: "row",
@@ -198,12 +262,12 @@ function PreviewApp() {
           paddingHorizontal: 16,
           paddingVertical: 10,
           borderBottomWidth: 1,
-          borderBottomColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
+          borderBottomColor: activeTheme.colors.border,
+          backgroundColor: activeTheme.colors.surface1,
           flexWrap: "wrap",
         }}
       >
-        <Text style={{ color: theme.colors.foreground, fontWeight: "700", marginRight: 8 }}>
+        <Text style={{ color: activeTheme.colors.foreground, fontWeight: "700", marginRight: 8 }}>
           Team Collab Interactive Preview (Acme Corp Sandbox)
         </Text>
         {DEMO_TABS.map((item) => {
@@ -216,12 +280,14 @@ function PreviewApp() {
                 paddingHorizontal: 10,
                 paddingVertical: 5,
                 borderRadius: 6,
-                backgroundColor: active ? theme.colors.accent : theme.colors.surface2,
+                backgroundColor: active ? activeTheme.colors.accent : activeTheme.colors.surface2,
               }}
             >
               <Text
                 style={{
-                  color: active ? theme.colors.accentForeground : theme.colors.foregroundMuted,
+                  color: active
+                    ? activeTheme.colors.accentForeground
+                    : activeTheme.colors.foregroundMuted,
                   fontSize: 12,
                   fontWeight: active ? "600" : "500",
                 }}
@@ -233,7 +299,7 @@ function PreviewApp() {
         })}
       </View>
       <View style={{ flex: 1, minHeight: 0 }}>
-        <SingleView activeView={tab} />
+        <SingleView activeView={tab} botParams={botTarget} />
       </View>
     </View>
   );

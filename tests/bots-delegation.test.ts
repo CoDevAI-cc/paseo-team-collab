@@ -1,0 +1,2882 @@
+// @vitest-environment node
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type { PluginHookContext } from "@getpaseo/plugin/server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BotDelegationCoordinator } from "../server/bot-delegation.js";
+import { BotMemoryStore } from "../server/bot-memory.js";
+import { BotNotifier } from "../server/bot-notifier.js";
+import { BotRuntime } from "../server/bot-runtime.js";
+import { BotScheduler } from "../server/bot-scheduler.js";
+import { BotStore } from "../server/bot-store.js";
+import { SecretStore } from "../server/secret-store.js";
+import { UsageLedger } from "../server/usage-ledger.js";
+import {
+  DEFAULT_BOT_GUARDRAILS,
+  parseBotReviewVerdict,
+  TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY,
+  TEAM_COLLAB_ATTACHED_BOTS_META_KEY,
+  TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY,
+  TEAM_COLLAB_BOT_ID_META_KEY,
+} from "../shared/bots.js";
+import { TEAM_COLLAB_OWNER_META_KEY, type TeamMemberProfile } from "../shared/settings.js";
+
+const ROSTER: TeamMemberProfile[] = [
+  { id: "jerry", name: "Jerry", email: "jerry@example.com", teams: ["core"], enabled: true },
+  { id: "alice", name: "Alice", email: "alice@example.com", teams: ["design"], enabled: true },
+];
+
+const JERRY_OWNER_META = {
+  id: "jerry",
+  name: "Jerry",
+  email: "jerry@example.com",
+  kind: "member" as const,
+  assignedAt: "2026-12-16T00:00:00.000Z",
+};
+
+const ALICE_OWNER_META = {
+  id: "alice",
+  name: "Alice",
+  email: "alice@example.com",
+  kind: "member" as const,
+  assignedAt: "2026-12-16T00:00:00.000Z",
+};
+
+interface MockAgentState {
+  id: string;
+  workspaceId: string | null;
+  parentAgentId?: string | null;
+  provider?: string;
+  cwd: string;
+  title: string | null;
+  status: "idle" | "running" | "error";
+  background?: boolean;
+  labels: Record<string, string>;
+  metadata: Record<string, unknown>;
+  pendingPermissions: Array<{ id: string }>;
+  capabilities?: { tools?: boolean };
+  waitingOn?: number;
+  localWaitingOn?: number;
+  backgroundItems?: Array<{ id: string; status?: string }>;
+}
+
+function createMockPaseoHarness(options?: { failReloadAgentIds?: Set<string> }) {
+  let seq = 1;
+  const agents = new Map<string, MockAgentState>();
+  const workspaces = new Map<
+    string,
+    {
+      id: string;
+      name: string;
+      projectId: string;
+      projectName: string;
+      workspaceDirectory: string;
+      branch?: string;
+      metadata?: Record<string, unknown>;
+    }
+  >([
+    [
+      "ws_app",
+      {
+        id: "ws_app",
+        name: "paseo-app",
+        projectId: "proj_app",
+        projectName: "paseo-app",
+        workspaceDirectory: "/repos/paseo-app",
+        branch: "feat/bots",
+        metadata: { [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER_META },
+      },
+    ],
+    [
+      "ws_other",
+      {
+        id: "ws_other",
+        name: "billing-svc",
+        projectId: "proj_other",
+        projectName: "billing-svc",
+        workspaceDirectory: "/repos/billing-svc",
+        branch: "main",
+        metadata: { [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER_META },
+      },
+    ],
+  ]);
+  const sentMessages: Array<{ agentId: string; text: string; options?: unknown }> = [];
+  const reloadCalls: string[] = [];
+
+  const toAgentObj = (ag: MockAgentState) => ({
+    id: ag.id,
+    workspaceId: ag.workspaceId,
+    parentAgentId: ag.parentAgentId ?? null,
+    provider: ag.provider ?? "claude",
+    cwd: ag.cwd,
+    title: ag.title,
+    status: ag.status,
+    background: Boolean(ag.background),
+    labels: ag.labels,
+    metadata: ag.metadata,
+    pendingPermissions: ag.pendingPermissions,
+    capabilities: ag.capabilities ?? { tools: true },
+    waitingOn: ag.waitingOn ?? 0,
+    localWaitingOn: ag.localWaitingOn ?? 0,
+  });
+
+  const makeRef = (agentId: string) => ({
+    id: agentId,
+    backgroundWork: {
+      list: async () => agents.get(agentId)?.backgroundItems ?? [],
+    },
+    current: () => {
+      const ag = agents.get(agentId);
+      return ag ? toAgentObj(ag) : null;
+    },
+    refresh: async () => {
+      const ag = agents.get(agentId);
+      if (!ag) throw new Error(`Unknown agent ${agentId}`);
+      return { agent: toAgentObj(ag) };
+    },
+    get: async () => {
+      const ag = agents.get(agentId);
+      if (!ag) throw new Error(`Unknown agent ${agentId}`);
+      return { agent: toAgentObj(ag) };
+    },
+    send: async (text: string, sendOptions?: unknown) => {
+      sentMessages.push({ agentId, text, options: sendOptions });
+    },
+    setMetadata: async (patch: Record<string, unknown>) => {
+      const ag = agents.get(agentId);
+      if (!ag) throw new Error(`Unknown agent ${agentId}`);
+      const next = { ...ag.metadata };
+      for (const [k, v] of Object.entries(patch)) {
+        if (v === null) {
+          delete next[k];
+        } else {
+          next[k] = v;
+        }
+      }
+      ag.metadata = next;
+      return { agent: toAgentObj(ag) };
+    },
+    reload: async () => {
+      reloadCalls.push(agentId);
+      if (options?.failReloadAgentIds?.has(agentId)) {
+        throw new Error("Transient reload failure");
+      }
+    },
+    archive: async () => ({ archivedAt: new Date().toISOString() }),
+  });
+
+  const paseo = {
+    workspaces: {
+      list: async () => ({
+        records: Array.from(workspaces.values()).map((ws) => ({ workspace: ws })),
+        pageInfo: { hasNextPage: false, endCursor: null },
+      }),
+      get: async (id: string) => {
+        const ws = workspaces.get(id);
+        return ws ? { workspace: ws } : null;
+      },
+      ref: (id: string) => ({
+        current: () => workspaces.get(id) ?? null,
+        get: async () => {
+          const ws = workspaces.get(id);
+          return ws ? { workspace: ws } : null;
+        },
+        refresh: async () => workspaces.get(id) ?? null,
+      }),
+    },
+    agents: {
+      create: async (input: {
+        workspaceId?: string | null;
+        provider?: string;
+        cwd?: string;
+        title?: string;
+        background?: boolean;
+        labels?: Record<string, string>;
+        metadata?: Record<string, unknown>;
+      }) => {
+        const id = `ag_bot_${seq++}`;
+        const state: MockAgentState = {
+          id,
+          workspaceId: input.workspaceId ?? null,
+          provider: input.provider ?? "claude",
+          cwd: input.cwd ?? "/tmp/bot",
+          title: input.title ?? null,
+          status: "idle",
+          background: input.background ?? false,
+          labels: input.labels ?? {},
+          metadata: input.metadata ?? {},
+          pendingPermissions: [],
+          capabilities: { tools: true },
+        };
+        agents.set(id, state);
+        return makeRef(id);
+      },
+      get: async (id: string) => {
+        const ag = agents.get(id);
+        return ag ? { agent: toAgentObj(ag) } : null;
+      },
+      list: async () => ({
+        entries: Array.from(agents.values()).map((ag) => ({ agent: toAgentObj(ag) })),
+        pageInfo: { hasNextPage: false, endCursor: null },
+      }),
+      ref: (id: string) => makeRef(id),
+    },
+  } as unknown as PluginHookContext["paseo"];
+
+  return {
+    paseo,
+    agents,
+    workspaces,
+    sentMessages,
+    reloadCalls,
+    registerAgent(state: MockAgentState) {
+      agents.set(state.id, state);
+    },
+  };
+}
+
+function makeToolContext(ag: MockAgentState, paseo: PluginHookContext["paseo"]) {
+  return {
+    agent: {
+      id: ag.id,
+      workspaceId: ag.workspaceId,
+      parentAgentId: ag.parentAgentId ?? null,
+      provider: ag.provider ?? "claude",
+      cwd: ag.cwd,
+      title: ag.title,
+      background: Boolean(ag.background),
+      labels: ag.labels,
+      metadata: ag.metadata,
+    },
+    paseo,
+    signal: new AbortController().signal,
+  };
+}
+
+describe("BotDelegationCoordinator and bot_delegations store", () => {
+  let tmpDir: string;
+  let botStore: BotStore;
+  let memoryStore: BotMemoryStore;
+  let secretStore: SecretStore;
+  let scheduler: BotScheduler;
+  let runtime: BotRuntime;
+  let coordinator: BotDelegationCoordinator;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-delegation-"));
+    botStore = new BotStore({ dataDir: tmpDir });
+    memoryStore = new BotMemoryStore(botStore);
+    secretStore = new SecretStore({ dataDir: tmpDir });
+    runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+      getScheduler: () => scheduler,
+    });
+    scheduler = new BotScheduler({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getHostId: () => "m4",
+    });
+    coordinator = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getScheduler: () => scheduler,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+  });
+
+  afterEach(() => {
+    coordinator.dispose();
+    memoryStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    vi.useRealTimers();
+  });
+
+  it("supports bot_delegations CRUD, atomic delivery claims, countAutoRunsSince, and deleteBotData cleanup", () => {
+    const nowIso = "2026-12-16T00:00:00.000Z";
+    const record = memoryStore.createDelegation({
+      delegationId: "del_1",
+      botId: "ops-bot",
+      botName: "Ops Bot",
+      botThreadId: "thr_del_1",
+      botAgentId: "ag_bot_1",
+      callerAgentId: "ag_caller_1",
+      callerWorkspaceId: "ws_app",
+      callerTitle: "Fix checkout race",
+      actorMemberId: "jerry",
+      taskSummary: "Check CI queue",
+      mode: "sync",
+      status: "running",
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      completedAt: null,
+    });
+    expect(record.delegationId).toBe("del_1");
+    expect(record.status).toBe("running");
+    expect(record.callbackDelivered).toBe(false);
+
+    expect(memoryStore.getDelegation("del_1")?.taskSummary).toBe("Check CI queue");
+    expect(memoryStore.listDelegationsForCaller("ag_caller_1")).toHaveLength(1);
+    expect(memoryStore.getOldestActiveDelegationByBotAgentId("ag_bot_1")?.delegationId).toBe(
+      "del_1",
+    );
+
+    const updated = memoryStore.updateDelegationStatus("del_1", {
+      status: "waiting_permission",
+      resultSummary: "Needs bash permission",
+    });
+    expect(updated?.status).toBe("waiting_permission");
+    expect(memoryStore.getOldestActiveDelegationByBotAgentId("ag_bot_1")?.status).toBe(
+      "waiting_permission",
+    );
+
+    const finished = memoryStore.updateDelegationStatus("del_1", {
+      status: "completed",
+      resultSummary: "All checks green",
+      completedAt: new Date().toISOString(),
+    });
+    expect(finished?.status).toBe("completed");
+    expect(memoryStore.getOldestActiveDelegationByBotAgentId("ag_bot_1")).toBeNull();
+
+    // Only the first atomic claim wins
+    expect(memoryStore.claimDelegationDelivery("del_1")).toBe(true);
+    expect(memoryStore.claimDelegationDelivery("del_1")).toBe(false);
+    expect(memoryStore.getDelegation("del_1")?.callbackDelivered).toBe(true);
+
+    // countAutoRunsSince includes "delegation"
+    memoryStore.recordTriggerRun({
+      runId: "run_del_1",
+      botId: "ops-bot",
+      source: "delegation",
+      triggerId: "del_1",
+      status: "queued",
+      summary: "Delegated run",
+      createdAt: new Date().toISOString(),
+    });
+    const hourAgo = new Date(Date.now() - 3600_000).toISOString();
+    expect(memoryStore.countAutoRunsSince("ops-bot", hourAgo)).toBe(1);
+
+    memoryStore.deleteBotData("ops-bot");
+    expect(memoryStore.getDelegation("del_1")).toBeNull();
+    expect(memoryStore.listDelegationsForCaller("ag_caller_1")).toHaveLength(0);
+  });
+
+  it("auto-attaches visible bots on agent.create.before honoring scope, project guardrails, explicit metadata, and skipping subagents/bots", async () => {
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "bot-all",
+        name: "Global Liaison",
+        templateId: "conductor",
+        scope: "team",
+        actorMemberId: "jerry",
+        autoAttachToAgents: "all",
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "bot-scoped",
+        name: "App Ops",
+        templateId: "ops",
+        scope: "personal",
+        actorMemberId: "jerry",
+        autoAttachToAgents: "allowed_projects",
+        guardrails: { ...DEFAULT_BOT_GUARDRAILS, allowedProjectKeys: ["ws_app"] },
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "bot-off",
+        name: "Manual Bot",
+        templateId: "custom",
+        scope: "team",
+        actorMemberId: "jerry",
+        autoAttachToAgents: "off",
+      },
+      harness.paseo,
+    );
+
+    // Non-matching project excludes allowed_projects bot, keeps "all" bot
+    const otherRes = await coordinator.handleAgentCreateBefore(
+      {
+        request: {
+          workspaceId: "ws_other",
+          config: { cwd: "/repos/billing-svc" },
+          parentAgentId: null,
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER_META },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    expect(otherRes?.metadata?.[TEAM_COLLAB_ATTACHED_BOTS_META_KEY]).toEqual(["bot-all"]);
+
+    // Matching project + Jerry includes both; Alice cannot see Jerry's personal bot
+    const appResJerry = await coordinator.handleAgentCreateBefore(
+      {
+        request: {
+          workspaceId: "ws_app",
+          config: { cwd: "/repos/paseo-app" },
+          parentAgentId: null,
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER_META },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    expect(appResJerry?.metadata?.[TEAM_COLLAB_ATTACHED_BOTS_META_KEY]).toEqual([
+      "bot-all",
+      "bot-scoped",
+    ]);
+
+    const appResAlice = await coordinator.handleAgentCreateBefore(
+      {
+        request: {
+          workspaceId: "ws_app",
+          config: { cwd: "/repos/paseo-app" },
+          parentAgentId: null,
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_OWNER_META_KEY]: ALICE_OWNER_META },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    expect(appResAlice?.metadata?.[TEAM_COLLAB_ATTACHED_BOTS_META_KEY]).toEqual(["bot-all"]);
+
+    // Explicit opt-out or selection skips auto-attach override
+    const explicitEmpty = await coordinator.handleAgentCreateBefore(
+      {
+        request: {
+          workspaceId: "ws_app",
+          config: { cwd: "/repos/paseo-app" },
+          parentAgentId: null,
+          background: false,
+          labels: {},
+          metadata: {
+            [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER_META,
+            [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: [],
+          },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    expect(explicitEmpty).toBeUndefined();
+
+    // Child subagent is skipped
+    const childRes = await coordinator.handleAgentCreateBefore(
+      {
+        request: {
+          workspaceId: "ws_app",
+          cwd: "/repos/paseo-app",
+          parentAgentId: "ag_parent",
+          background: false,
+          labels: {},
+          metadata: {},
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    expect(childRes).toBeUndefined();
+
+    // Managed bot session is skipped
+    const botSessionRes = await coordinator.handleAgentCreateBefore(
+      {
+        request: {
+          workspaceId: null,
+          cwd: botStore.resolveBotDir("bot-all"),
+          parentAgentId: null,
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "bot-all" },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    expect(botSessionRes).toBeUndefined();
+  });
+
+  it("injects delegation tools and prompt on agent.open.before only when bots are attached and tools are enabled", async () => {
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "ops-helper",
+        name: "Ops Helper",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+
+    const openNone = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_none",
+          workspaceId: "ws_app",
+          cwd: "/repos/paseo-app",
+          reason: "create",
+          purpose: "interactive",
+          title: "No Bots",
+          background: false,
+          labels: {},
+          metadata: {},
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    expect(openNone).toBeUndefined();
+
+    const openNoToolsCap = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_disabled_tools",
+          workspaceId: "ws_app",
+          cwd: "/repos/paseo-app",
+          reason: "create",
+          purpose: "interactive",
+          title: "Disabled Tools",
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["ops-helper"] },
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: false },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    expect(openNoToolsCap).toBeUndefined();
+
+    const openAttached = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_caller",
+          workspaceId: "ws_app",
+          cwd: "/repos/paseo-app",
+          reason: "create",
+          purpose: "interactive",
+          title: "Main Feature",
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["ops-helper"] },
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    expect(openAttached).toBeDefined();
+    expect(openAttached?.tools.map((t) => t.name)).toEqual(
+      expect.arrayContaining(["team_bot_list", "team_bot_delegate", "team_bot_delegation_status"]),
+    );
+    expect(openAttached?.appendSystemPrompt?.[0]).toContain("ops-helper");
+  });
+
+  it("handles sync inline completion, dedicated thread reuse, and avoids double callback delivery", async () => {
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "ops-helper",
+        name: "Ops Helper",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+
+    const callerAgent: MockAgentState = {
+      id: "ag_caller_sync",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Deploy Fix",
+      status: "running",
+      labels: { owner: "jerry" },
+      metadata: { [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["ops-helper"] },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(callerAgent);
+
+    const openRes = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: callerAgent.id,
+          workspaceId: callerAgent.workspaceId,
+          cwd: callerAgent.cwd,
+          reason: "create",
+          purpose: "interactive",
+          title: callerAgent.title,
+          background: false,
+          labels: callerAgent.labels,
+          metadata: callerAgent.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    const listTool = openRes!.tools.find((t) => t.name === "team_bot_list")!;
+    const delegateTool = openRes!.tools.find((t) => t.name === "team_bot_delegate")!;
+    const statusTool = openRes!.tools.find((t) => t.name === "team_bot_delegation_status")!;
+    const ctx = makeToolContext(callerAgent, harness.paseo);
+
+    const listResult = await listTool.execute({}, ctx as never);
+    expect(listResult.text).toContain("ops-helper");
+    expect(listResult.text).toContain("Ops Helper");
+
+    // 1. Sync inline completion returns result without sending queued [Bot Result]
+    const syncPromise = delegateTool.execute(
+      {
+        botId: "ops-helper",
+        task: "Inspect CI logs for PR #42",
+        contextSummary: "Branch feat/bots failed smoke check.",
+        mode: "sync",
+        timeoutSec: 30,
+      },
+      ctx as never,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const delegationsAfterDispatch = memoryStore.listDelegationsForCaller(callerAgent.id);
+    expect(delegationsAfterDispatch).toHaveLength(1);
+    const firstDel = delegationsAfterDispatch[0]!;
+    expect(harness.sentMessages.some((m) => m.agentId === firstDel.botAgentId)).toBe(true);
+
+    await coordinator.handleBotTurnAfter({
+      botAgentId: firstDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "CI lint check failed on line 18 of preview.tsx",
+      paseo: harness.paseo,
+    });
+
+    const syncOut = await syncPromise;
+    expect(syncOut.isError).not.toBe(true);
+    expect(syncOut.text).toContain("completed");
+    expect(syncOut.text).toContain("CI lint check failed on line 18 of preview.tsx");
+    expect(harness.sentMessages.filter((m) => m.agentId === callerAgent.id)).toHaveLength(0);
+
+    // Calling handleBotTurnAfter again later does not duplicate delivery
+    await coordinator.handleBotTurnAfter({
+      botAgentId: firstDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "Duplicate",
+      paseo: harness.paseo,
+    });
+    expect(harness.sentMessages.filter((m) => m.agentId === callerAgent.id)).toHaveLength(0);
+
+    // 2. Second delegation from same caller to same bot reuses the exact same thread & botAgentId
+    const asyncOut = await delegateTool.execute(
+      {
+        botId: "ops-helper",
+        task: "Check staging container health",
+        mode: "async",
+      },
+      ctx as never,
+    );
+    expect(asyncOut.isError).not.toBe(true);
+    expect(asyncOut.text).toContain("Running asynchronously");
+    expect(
+      (asyncOut as { structuredContent?: { status?: string } }).structuredContent?.status,
+    ).toBe("running");
+
+    const allCallerDels = memoryStore.listDelegationsForCaller(callerAgent.id);
+    expect(allCallerDels).toHaveLength(2);
+    expect(allCallerDels[0]?.botThreadId).toBe(firstDel.botThreadId);
+    expect(allCallerDels[0]?.botAgentId).toBe(firstDel.botAgentId);
+
+    const brainThreads = memoryStore.listThreads("ops-helper");
+    const delThreads = brainThreads.filter((t) => t.title.startsWith("Delegate · "));
+    expect(delThreads).toHaveLength(1);
+
+    const statusOut = await statusTool.execute(
+      { delegationId: allCallerDels[0]!.delegationId },
+      ctx as never,
+    );
+    expect(statusOut.text).toContain(allCallerDels[0]!.delegationId);
+    expect(statusOut.text).toContain("running");
+
+    // Completing async delegation queues exactly one [Bot Result] back into callerAgent
+    await coordinator.handleBotTurnAfter({
+      botAgentId: firstDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "Staging pod healthy (200 OK)",
+      paseo: harness.paseo,
+    });
+    const callbacks = harness.sentMessages.filter((m) => m.agentId === callerAgent.id);
+    expect(callbacks).toHaveLength(1);
+    expect(callbacks[0]?.text).toContain("[Bot Result ·");
+    expect(callbacks[0]?.text).toContain("Staging pod healthy (200 OK)");
+    expect(callbacks[0]?.options).toEqual({ activeTurnBehavior: "queue" });
+  });
+
+  it("falls back cleanly from sync timeout, waiting_permission, and asks_user to delayed async delivery", async () => {
+    vi.useFakeTimers();
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "ops-helper",
+        name: "Ops Helper",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+
+    const callerAgent: MockAgentState = {
+      id: "ag_caller_async",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Timeout & Pause Tests",
+      status: "running",
+      labels: { owner: "jerry" },
+      metadata: { [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["ops-helper"] },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(callerAgent);
+
+    const openRes = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: callerAgent.id,
+          workspaceId: callerAgent.workspaceId,
+          cwd: callerAgent.cwd,
+          reason: "create",
+          purpose: "interactive",
+          title: callerAgent.title,
+          background: false,
+          labels: callerAgent.labels,
+          metadata: callerAgent.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    const delegateTool = openRes!.tools.find((t) => t.name === "team_bot_delegate")!;
+    const ctx = makeToolContext(callerAgent, harness.paseo);
+
+    // A. Sync timeout -> returns async handoff notice, then completes via queue callback
+    const timeoutPromise = delegateTool.execute(
+      {
+        botId: "ops-helper",
+        task: "Long build diagnostic",
+        mode: "sync",
+        timeoutSec: 5,
+      },
+      ctx as never,
+    );
+    await vi.advanceTimersByTimeAsync(5100);
+    const timedOutResult = await timeoutPromise;
+    expect(timedOutResult.isError).not.toBe(true);
+    expect(timedOutResult.text).toContain("is still working");
+    expect(
+      (timedOutResult as { structuredContent?: { mode?: string } }).structuredContent?.mode,
+    ).toBe("async_fallback");
+    const delA = memoryStore.listDelegationsForCaller(callerAgent.id)[0]!;
+
+    await coordinator.handleBotTurnAfter({
+      botAgentId: delA.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "Finished after timeout",
+      paseo: harness.paseo,
+    });
+    expect(harness.sentMessages.filter((m) => m.agentId === callerAgent.id)).toHaveLength(1);
+    expect(harness.sentMessages.filter((m) => m.agentId === callerAgent.id)[0]?.text).toContain(
+      "Finished after timeout",
+    );
+
+    // B. waiting_permission pauses sync waiter, resumes on handleBotPermissionResolved, delivers after completion
+    const permPromise = delegateTool.execute(
+      {
+        botId: "ops-helper",
+        task: "Restart staging worker",
+        mode: "auto",
+        timeoutSec: 60,
+      },
+      ctx as never,
+    );
+    await vi.advanceTimersByTimeAsync(20);
+    const delB = memoryStore.listDelegationsForCaller(callerAgent.id)[0]!;
+    coordinator.handleBotPermissionRequested(delB.botAgentId);
+    const pausedOut = await permPromise;
+    expect(pausedOut.text).toContain("waiting for user approval");
+    expect(
+      (pausedOut as { structuredContent?: { status?: string } }).structuredContent?.status,
+    ).toBe("waiting_permission");
+    expect(memoryStore.getDelegation(delB.delegationId)?.status).toBe("waiting_permission");
+
+    coordinator.handleBotPermissionResolved(delB.botAgentId);
+    expect(memoryStore.getDelegation(delB.delegationId)?.status).toBe("running");
+
+    await coordinator.handleBotTurnAfter({
+      botAgentId: delB.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "Worker restarted after user approval",
+      paseo: harness.paseo,
+    });
+    expect(harness.sentMessages.filter((m) => m.agentId === callerAgent.id)).toHaveLength(2);
+    expect(harness.sentMessages.filter((m) => m.agentId === callerAgent.id)[1]?.text).toContain(
+      "Worker restarted after user approval",
+    );
+
+    // C. asks_user sets needs_input and resolves waiter immediately, then delivers once user responds & bot completes
+    const askPromise = delegateTool.execute(
+      {
+        botId: "ops-helper",
+        task: "Pick release environment",
+        mode: "sync",
+        timeoutSec: 60,
+      },
+      ctx as never,
+    );
+    await vi.advanceTimersByTimeAsync(20);
+    const delC = memoryStore.listDelegationsForCaller(callerAgent.id)[0]!;
+    await coordinator.handleBotTurnAfter({
+      botAgentId: delC.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "asks_user",
+      asksUser: true,
+      resultText: "Deploy to canary or prod?",
+      paseo: harness.paseo,
+    });
+    const askOut = await askPromise;
+    expect(askOut.text).toContain("waiting for user reply");
+    expect((askOut as { structuredContent?: { status?: string } }).structuredContent?.status).toBe(
+      "needs_input",
+    );
+    expect(askOut.text).toContain("Deploy to canary or prod?");
+    expect(memoryStore.getDelegation(delC.delegationId)?.status).toBe("needs_input");
+    expect(harness.sentMessages.filter((m) => m.agentId === callerAgent.id)).toHaveLength(2);
+
+    await coordinator.handleBotTurnAfter({
+      botAgentId: delC.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "Deployed to canary",
+      paseo: harness.paseo,
+    });
+    expect(harness.sentMessages.filter((m) => m.agentId === callerAgent.id)).toHaveLength(3);
+    expect(harness.sentMessages.filter((m) => m.agentId === callerAgent.id)[2]?.text).toContain(
+      "Deployed to canary",
+    );
+  });
+
+  it("enforces depth=1, project, budget/rate guardrails, and cancels active delegations on agent archive/close", async () => {
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "ops-scoped",
+        name: "Scoped Ops",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        guardrails: {
+          ...DEFAULT_BOT_GUARDRAILS,
+          allowedProjectKeys: ["ws_app"],
+          maxAutoRunsPerHour: 1,
+        },
+      },
+      harness.paseo,
+    );
+
+    const callerOtherProject: MockAgentState = {
+      id: "ag_wrong_ws",
+      workspaceId: "ws_other",
+      cwd: "/repos/billing-svc",
+      title: "Other Service",
+      status: "running",
+      labels: { owner: "jerry" },
+      metadata: { [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["ops-scoped"] },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(callerOtherProject);
+
+    const openOther = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: callerOtherProject.id,
+          workspaceId: callerOtherProject.workspaceId,
+          cwd: callerOtherProject.cwd,
+          reason: "create",
+          purpose: "interactive",
+          title: callerOtherProject.title,
+          background: false,
+          labels: callerOtherProject.labels,
+          metadata: callerOtherProject.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    const delegateOther = openOther!.tools.find((t) => t.name === "team_bot_delegate")!;
+
+    // Project guardrail blocks ws_other
+    const projBlocked = await delegateOther.execute(
+      { botId: "ops-scoped", task: "Do work", mode: "async" },
+      makeToolContext(callerOtherProject, harness.paseo) as never,
+    );
+    expect(projBlocked.isError).toBe(true);
+    expect(projBlocked.text).toContain("allowedProjectKeys");
+
+    // Depth=1 blocks delegation if invoked from inside a bot session context
+    const botCtxAgent: MockAgentState = {
+      id: "ag_bot_caller",
+      workspaceId: null,
+      cwd: botStore.resolveBotDir("ops-scoped"),
+      title: "Ops Bot",
+      status: "running",
+      labels: {},
+      metadata: {
+        [TEAM_COLLAB_BOT_ID_META_KEY]: "ops-scoped",
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["ops-scoped"],
+      },
+      pendingPermissions: [],
+    };
+    const depthBlocked = await delegateOther.execute(
+      { botId: "ops-scoped", task: "Recurse", mode: "async" },
+      makeToolContext(botCtxAgent, harness.paseo) as never,
+    );
+    expect(depthBlocked.isError).toBe(true);
+    expect(depthBlocked.text).toContain("cannot delegate to itself");
+    expect(
+      (depthBlocked as { structuredContent?: { errorCode?: string } }).structuredContent?.errorCode,
+    ).toBe("self_delegation");
+
+    // Rate limit blocks after maxAutoRunsPerHour=1
+    const callerAllowed: MockAgentState = {
+      id: "ag_app_caller",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "App Work",
+      status: "running",
+      labels: { owner: "jerry" },
+      metadata: { [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["ops-scoped"] },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(callerAllowed);
+    const openApp = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: callerAllowed.id,
+          workspaceId: callerAllowed.workspaceId,
+          cwd: callerAllowed.cwd,
+          reason: "create",
+          purpose: "interactive",
+          title: callerAllowed.title,
+          background: false,
+          labels: callerAllowed.labels,
+          metadata: callerAllowed.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    const delegateApp = openApp!.tools.find((t) => t.name === "team_bot_delegate")!;
+    const firstAllowed = await delegateApp.execute(
+      { botId: "ops-scoped", task: "First task", mode: "async" },
+      makeToolContext(callerAllowed, harness.paseo) as never,
+    );
+    expect(firstAllowed.isError).not.toBe(true);
+
+    const secondRateLimited = await delegateApp.execute(
+      { botId: "ops-scoped", task: "Second task", mode: "async" },
+      makeToolContext(callerAllowed, harness.paseo) as never,
+    );
+    expect(secondRateLimited.isError).toBe(true);
+    expect(secondRateLimited.text).toMatch(/rate|limit|hour|guardrail/i);
+
+    // Closing caller agent cancels active delegation and suppresses future caller delivery
+    const activeDel = memoryStore.listDelegationsForCaller(callerAllowed.id)[0]!;
+    expect(activeDel.status).toBe("running");
+    coordinator.handleAgentClosedOrArchived(callerAllowed.id, harness.paseo);
+    const canceledByCaller = memoryStore.getDelegation(activeDel.delegationId);
+    expect(canceledByCaller?.status).toBe("canceled");
+    expect(canceledByCaller?.callbackDelivered).toBe(true);
+    expect(harness.sentMessages.filter((m) => m.agentId === callerAllowed.id)).toHaveLength(0);
+
+    // Archiving a bot delegation thread agent cancels the active delegation and notifies caller
+    const botArchiveCaller: MockAgentState = {
+      id: "ag_bot_archive_caller",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Bot Thread Archive Test",
+      status: "running",
+      labels: { owner: "jerry" },
+      metadata: { [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["ops-archive-test"] },
+      pendingPermissions: [],
+    };
+    await runtime.createBot(
+      {
+        id: "ops-archive-test",
+        name: "Archive Ops",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+    harness.registerAgent(botArchiveCaller);
+    const openArchive = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: botArchiveCaller.id,
+          workspaceId: botArchiveCaller.workspaceId,
+          cwd: botArchiveCaller.cwd,
+          reason: "create",
+          purpose: "interactive",
+          title: botArchiveCaller.title,
+          background: false,
+          labels: botArchiveCaller.labels,
+          metadata: botArchiveCaller.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    const delegateArchive = openArchive!.tools.find((t) => t.name === "team_bot_delegate")!;
+    await delegateArchive.execute(
+      { botId: "ops-archive-test", task: "Check thread archive", mode: "async" },
+      makeToolContext(botArchiveCaller, harness.paseo) as never,
+    );
+    const botDel = memoryStore.listDelegationsForCaller(botArchiveCaller.id)[0]!;
+    coordinator.handleAgentClosedOrArchived(botDel.botAgentId, harness.paseo);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(memoryStore.getDelegation(botDel.delegationId)?.status).toBe("canceled");
+    const archiveCallbacks = harness.sentMessages.filter((m) => m.agentId === botArchiveCaller.id);
+    expect(archiveCallbacks).toHaveLength(1);
+    expect(archiveCallbacks[0]?.text).toContain("Status: canceled");
+  });
+
+  it("supports getAgentBots and setAgentBots across syncNonce, idle reload, busy deferred reload, and failed reload retry", async () => {
+    const harness = createMockPaseoHarness({ failReloadAgentIds: new Set(["ag_fail_reload"]) });
+    await runtime.createBot(
+      {
+        id: "ops-helper",
+        name: "Ops Helper",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+
+    const idleAgent: MockAgentState = {
+      id: "ag_idle",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Idle Agent",
+      status: "idle",
+      labels: { owner: "jerry" },
+      metadata: {
+        [TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY]: "nonce_abc",
+      },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(idleAgent);
+
+    // 1. setAgentBots via syncNonce finds ag_idle, clears syncNonce, and reloads idle agent
+    const setByNonce = await coordinator.setAgentBots(
+      {
+        syncNonce: "nonce_abc",
+        botIds: ["ops-helper"],
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+    expect(setByNonce.ok).toBe(true);
+    expect(setByNonce.agentId).toBe("ag_idle");
+    expect(setByNonce.attachedBotIds).toEqual(["ops-helper"]);
+    expect(setByNonce.reloadStatus).toBe("reloaded");
+    expect(idleAgent.metadata[TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY]).toBeUndefined();
+    expect(harness.reloadCalls).toEqual(["ag_idle"]);
+
+    const fetched = await coordinator.getAgentBots(
+      { agentId: "ag_idle", actorMemberId: "jerry" },
+      harness.paseo,
+    );
+    expect(fetched.attachedBotIds).toEqual(["ops-helper"]);
+    expect(fetched.attachedBots).toHaveLength(1);
+
+    // 2. Running agent defers reload until turn end, then handleCallerTurnAfter triggers reload
+    const runningAgent: MockAgentState = {
+      id: "ag_busy",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Busy Agent",
+      status: "running",
+      labels: { owner: "jerry" },
+      metadata: {},
+      pendingPermissions: [],
+    };
+    harness.registerAgent(runningAgent);
+
+    const setBusy = await coordinator.setAgentBots(
+      {
+        agentId: "ag_busy",
+        botIds: ["ops-helper"],
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+    expect(setBusy.reloadStatus).toBe("deferred_until_turn_end");
+    expect(harness.reloadCalls).toEqual(["ag_idle"]);
+
+    await coordinator.handleCallerTurnAfter("ag_busy", harness.paseo);
+    expect(harness.reloadCalls).toEqual(["ag_idle", "ag_busy"]);
+
+    // 3. Failed reload adds agent to pendingReloadAgents and falls back to deferred_until_turn_end
+    const failReloadAgent: MockAgentState = {
+      id: "ag_fail_reload",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Fail Reload Agent",
+      status: "idle",
+      labels: { owner: "jerry" },
+      metadata: {},
+      pendingPermissions: [],
+    };
+    harness.registerAgent(failReloadAgent);
+
+    const setFail = await coordinator.setAgentBots(
+      {
+        agentId: "ag_fail_reload",
+        botIds: ["ops-helper"],
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+    expect(setFail.ok).toBe(true);
+    expect(setFail.reloadStatus).toBe("deferred_until_turn_end");
+    expect(harness.reloadCalls).toEqual(["ag_idle", "ag_busy", "ag_fail_reload"]);
+
+    // handleCallerTurnAfter attempts deferred reload again cleanly without throwing
+    await coordinator.handleCallerTurnAfter("ag_fail_reload", harness.paseo);
+    expect(harness.reloadCalls).toEqual(["ag_idle", "ag_busy", "ag_fail_reload", "ag_fail_reload"]);
+
+    // 4. Removing all bots cancels any queued deferred reload for that agent
+    await coordinator.setAgentBots(
+      { agentId: "ag_busy", botIds: ["ops-helper"], actorMemberId: "jerry" },
+      harness.paseo,
+    );
+    const cleared = await coordinator.setAgentBots(
+      { agentId: "ag_busy", botIds: [], actorMemberId: "jerry" },
+      harness.paseo,
+    );
+    expect(cleared.reloadStatus).toBe("live");
+    const callsBeforeTurnEnd = harness.reloadCalls.length;
+    await coordinator.handleCallerTurnAfter("ag_busy", harness.paseo);
+    expect(harness.reloadCalls.length).toBe(callsBeforeTurnEnd);
+  });
+
+  it("finds syncNonce across paginated hasMore/nextCursor pages and stops on repeated cursors", async () => {
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "ops-helper",
+        name: "Ops Helper",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+
+    const page1Agent: MockAgentState = {
+      id: "ag_page1",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Page 1",
+      status: "idle",
+      labels: {},
+      metadata: {},
+      pendingPermissions: [],
+    };
+    const page2Agent: MockAgentState = {
+      id: "ag_page2",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Page 2",
+      status: "idle",
+      labels: {},
+      metadata: { [TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY]: "nonce_page2" },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(page1Agent);
+    harness.registerAgent(page2Agent);
+
+    const seenCursors: Array<string | undefined> = [];
+    const paginatedPaseo = {
+      ...harness.paseo,
+      agents: {
+        ...(harness.paseo.agents as object),
+        list: async (opts?: { page?: { limit?: number; cursor?: string } }) => {
+          const cursor = opts?.page?.cursor;
+          seenCursors.push(cursor);
+          if (!cursor) {
+            return {
+              entries: [{ agent: page1Agent }],
+              pageInfo: { hasMore: true, nextCursor: "cursor_2" },
+            };
+          }
+          if (cursor === "cursor_2") {
+            return {
+              entries: [{ agent: page2Agent }],
+              pageInfo: { hasMore: false, nextCursor: null },
+            };
+          }
+          return { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
+        },
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const res = await coordinator.setAgentBots(
+      { syncNonce: "nonce_page2", botIds: ["ops-helper"], actorMemberId: "jerry" },
+      paginatedPaseo,
+    );
+    expect(res.ok).toBe(true);
+    expect(res.agentId).toBe("ag_page2");
+    expect(seenCursors.slice(0, 2)).toEqual([undefined, "cursor_2"]);
+  });
+
+  it("enforces authoritative workspace/agent owner across getAgentBots, setAgentBots, and handleAgentCreateBefore", async () => {
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "team-open",
+        name: "Team Open",
+        templateId: "conductor",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "team-core",
+        name: "Team Core Only",
+        templateId: "ops",
+        scope: "team",
+        teamSlug: "core",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "personal-jerry",
+        name: "Jerry Personal",
+        templateId: "custom",
+        scope: "personal",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+
+    const unclaimedAgent: MockAgentState = {
+      id: "ag_unclaimed",
+      workspaceId: null,
+      cwd: "/tmp/unclaimed",
+      title: "Unclaimed",
+      status: "idle",
+      labels: {},
+      metadata: {},
+      pendingPermissions: [],
+    };
+    const aliceAgent: MockAgentState = {
+      id: "ag_alice",
+      workspaceId: null,
+      cwd: "/tmp/alice",
+      title: "Alice Session",
+      status: "idle",
+      labels: {},
+      metadata: { [TEAM_COLLAB_OWNER_META_KEY]: ALICE_OWNER_META },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(unclaimedAgent);
+    harness.registerAgent(aliceAgent);
+
+    // Even if client passes actorMemberId: "jerry", unclaimed workspace rejects personal & teamSlug bots
+    await expect(
+      coordinator.setAgentBots(
+        { agentId: "ag_unclaimed", botIds: ["personal-jerry"], actorMemberId: "jerry" },
+        harness.paseo,
+      ),
+    ).rejects.toThrow(/unclaimed/i);
+    await expect(
+      coordinator.setAgentBots(
+        { agentId: "ag_unclaimed", botIds: ["team-core"], actorMemberId: "jerry" },
+        harness.paseo,
+      ),
+    ).rejects.toThrow(/unclaimed/i);
+
+    // Unrestricted team bot succeeds on unclaimed workspace
+    const okUnclaimed = await coordinator.setAgentBots(
+      { agentId: "ag_unclaimed", botIds: ["team-open"], actorMemberId: "jerry" },
+      harness.paseo,
+    );
+    expect(okUnclaimed.attachedBotIds).toEqual(["team-open"]);
+
+    // getAgentBots returns only unrestricted team bots for unclaimed agent (matching agent.open.before)
+    const unclaimedView = await coordinator.getAgentBots(
+      { agentId: "ag_unclaimed", actorMemberId: "jerry" },
+      harness.paseo,
+    );
+    expect(unclaimedView.availableBots.map((b) => b.bot.id)).toEqual(["team-open"]);
+
+    // handleAgentCreateBefore strips restricted bots from explicit selection on unclaimed workspace
+    const createExplicitUnclaimed = await coordinator.handleAgentCreateBefore(
+      {
+        request: {
+          workspaceId: null,
+          config: { cwd: "/tmp/unclaimed" },
+          parentAgentId: null,
+          background: false,
+          labels: {},
+          metadata: {
+            [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["personal-jerry", "team-open"],
+          },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    expect(createExplicitUnclaimed?.metadata?.[TEAM_COLLAB_ATTACHED_BOTS_META_KEY]).toEqual([
+      "team-open",
+    ]);
+
+    // Cross-member workspace owned by Alice rejects Jerry's personal bot even if client claims jerry
+    await expect(
+      coordinator.setAgentBots(
+        { agentId: "ag_alice", botIds: ["personal-jerry"], actorMemberId: "jerry" },
+        harness.paseo,
+      ),
+    ).rejects.toThrow(/Permission denied/i);
+  });
+
+  it("reloads an already-opened agent when attached bot list changes, and skips reload when unchanged", async () => {
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      { id: "bot-a", name: "Bot A", templateId: "ops", scope: "team", actorMemberId: "jerry" },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "bot-b",
+        name: "Bot B",
+        templateId: "conductor",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+
+    const openedAgent: MockAgentState = {
+      id: "ag_opened",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Opened Session",
+      status: "idle",
+      labels: {},
+      metadata: { [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["bot-a"] },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(openedAgent);
+
+    await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_opened",
+          workspaceId: "ws_app",
+          cwd: "/repos/paseo-app",
+          reason: "create",
+          purpose: "interactive",
+          title: "Opened Session",
+          background: false,
+          labels: {},
+          metadata: openedAgent.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+
+    // Unchanged set stays "live" with no reload call
+    const unchanged = await coordinator.setAgentBots(
+      { agentId: "ag_opened", botIds: ["bot-a"] },
+      harness.paseo,
+    );
+    expect(unchanged.reloadStatus).toBe("live");
+    expect(harness.reloadCalls).toHaveLength(0);
+
+    // Adding bot-b triggers reload so [Attached Team Bots] refreshes
+    const incrementalIdle = await coordinator.setAgentBots(
+      { agentId: "ag_opened", botIds: ["bot-a", "bot-b"] },
+      harness.paseo,
+    );
+    expect(incrementalIdle.reloadStatus).toBe("reloaded");
+    expect(harness.reloadCalls).toEqual(["ag_opened"]);
+
+    // While running, replacing bots defers reload until turn end
+    openedAgent.status = "running";
+    const incrementalBusy = await coordinator.setAgentBots(
+      { agentId: "ag_opened", botIds: ["bot-b"] },
+      harness.paseo,
+    );
+    expect(incrementalBusy.reloadStatus).toBe("deferred_until_turn_end");
+    await coordinator.handleCallerTurnAfter("ag_opened", harness.paseo);
+    expect(harness.reloadCalls).toEqual(["ag_opened", "ag_opened"]);
+
+    // Detaching all bots after tools were opened also triggers reload to drop stale prompt/tools
+    openedAgent.status = "idle";
+    const detachAll = await coordinator.setAgentBots(
+      { agentId: "ag_opened", botIds: [] },
+      harness.paseo,
+    );
+    expect(detachAll.reloadStatus).toBe("reloaded");
+    expect(harness.reloadCalls).toEqual(["ag_opened", "ag_opened", "ag_opened"]);
+
+    // Simulates AgentBotComposerItem syncNonce flow where composer.setMetadata mutates metadata BEFORE setAgentBots
+    await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_opened",
+          workspaceId: "ws_app",
+          cwd: "/repos/paseo-app",
+          reason: "resume",
+          purpose: "interactive",
+          title: "Opened Session",
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["bot-a"] },
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    openedAgent.metadata = {
+      [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["bot-a", "bot-b"],
+      [TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY]: "nonce_composer_add",
+    };
+    const composerAppend = await coordinator.setAgentBots(
+      { syncNonce: "nonce_composer_add", botIds: ["bot-a", "bot-b"] },
+      harness.paseo,
+    );
+    expect(composerAppend.reloadStatus).toBe("reloaded");
+    expect(harness.reloadCalls).toEqual(["ag_opened", "ag_opened", "ag_opened", "ag_opened"]);
+
+    openedAgent.metadata = {
+      [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: [],
+      [TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY]: "nonce_composer_clear",
+    };
+    const composerClear = await coordinator.setAgentBots(
+      { syncNonce: "nonce_composer_clear", botIds: [] },
+      harness.paseo,
+    );
+    expect(composerClear.reloadStatus).toBe("reloaded");
+    expect(harness.reloadCalls).toEqual([
+      "ag_opened",
+      "ag_opened",
+      "ag_opened",
+      "ag_opened",
+      "ag_opened",
+    ]);
+
+    // Subsequent empty no-op stays live with no extra reload
+    const composerEmptyNoop = await coordinator.setAgentBots(
+      { agentId: "ag_opened", botIds: [] },
+      harness.paseo,
+    );
+    expect(composerEmptyNoop.reloadStatus).toBe("live");
+    expect(harness.reloadCalls).toHaveLength(5);
+  });
+
+  it("blocks concurrent delegation on shared thread while paused, prioritizes running over paused, and handles failed dispatch / deleteBot cleanup / archived thread reuse", async () => {
+    runtime.setBeforeDeleteBotHook((botId, paseo) =>
+      coordinator.cancelDelegationsForBot(botId, paseo),
+    );
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "ops-guard",
+        name: "Guarded Ops",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        guardrails: { ...DEFAULT_BOT_GUARDRAILS, maxAutoRunsPerHour: 2 },
+      },
+      harness.paseo,
+    );
+
+    const callerAgent: MockAgentState = {
+      id: "ag_caller_guard",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Guard Test",
+      status: "running",
+      labels: {},
+      metadata: { [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["ops-guard"] },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(callerAgent);
+
+    const openRes = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: callerAgent.id,
+          workspaceId: callerAgent.workspaceId,
+          cwd: callerAgent.cwd,
+          reason: "create",
+          purpose: "interactive",
+          title: callerAgent.title,
+          background: false,
+          labels: {},
+          metadata: callerAgent.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    const delegateTool = openRes!.tools.find((t) => t.name === "team_bot_delegate")!;
+    const ctx = makeToolContext(callerAgent, harness.paseo);
+
+    // 1. Dispatch failure does NOT consume maxAutoRunsPerHour quota
+    const spyDispatch = vi
+      .spyOn(runtime, "dispatchDelegatedTurn")
+      .mockRejectedValueOnce(new Error("Transient send error"));
+    const failedDispatch = await delegateTool.execute(
+      { botId: "ops-guard", task: "First attempt fails", mode: "async" },
+      ctx as never,
+    );
+    expect(failedDispatch.isError).toBe(true);
+    spyDispatch.mockRestore();
+
+    const hourAgo = new Date(Date.now() - 3600_000).toISOString();
+    expect(memoryStore.countAutoRunsSince("ops-guard", hourAgo)).toBe(0);
+
+    // Following delegation succeeds since failed dispatch didn't burn quota
+    const validAsync = await delegateTool.execute(
+      { botId: "ops-guard", task: "Needs human input", mode: "async" },
+      ctx as never,
+    );
+    expect(validAsync.isError).not.toBe(true);
+    expect(memoryStore.countAutoRunsSince("ops-guard", hourAgo)).toBe(1);
+
+    const activeDel = memoryStore.listDelegationsForCaller(callerAgent.id)[0]!;
+    await coordinator.handleBotTurnAfter({
+      botAgentId: activeDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "asks_user",
+      asksUser: true,
+      resultText: "Confirm env?",
+      paseo: harness.paseo,
+    });
+    expect(memoryStore.getDelegation(activeDel.delegationId)?.status).toBe("needs_input");
+
+    // 2. Concurrent delegation on same shared thread while needs_input is blocked
+    const concurrentBlocked = await delegateTool.execute(
+      { botId: "ops-guard", task: "Second task while paused", mode: "async" },
+      ctx as never,
+    );
+    expect(concurrentBlocked.isError).toBe(true);
+    expect(concurrentBlocked.text).toContain("needs_input");
+    expect(concurrentBlocked.text).toContain(activeDel.delegationId);
+
+    // Also verify listActiveDelegationsByBotAgentId prioritizes running over needs_input
+    memoryStore.createDelegation({
+      delegationId: "del_running_newer",
+      callerAgentId: callerAgent.id,
+      callerWorkspaceId: "ws_app",
+      callerTitle: "Guard Test",
+      botId: "ops-guard",
+      botName: "Guarded Ops",
+      botThreadId: activeDel.botThreadId,
+      botAgentId: activeDel.botAgentId,
+      actorMemberId: "jerry",
+      taskSummary: "Newer running row",
+      mode: "async",
+      status: "running",
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: "2099-01-01T00:00:00.000Z",
+      updatedAt: "2099-01-01T00:00:00.000Z",
+      completedAt: null,
+    });
+    expect(
+      memoryStore.getOldestActiveDelegationByBotAgentId(activeDel.botAgentId)?.delegationId,
+    ).toBe("del_running_newer");
+
+    // 3. deleteBot cancels active delegations & notifies caller BEFORE wiping SQLite rows
+    await runtime.deleteBot({ botId: "ops-guard", actorMemberId: "jerry" }, harness.paseo);
+    expect(memoryStore.listDelegationsForCaller(callerAgent.id)).toHaveLength(0);
+    const deleteCallbacks = harness.sentMessages.filter((m) => m.agentId === callerAgent.id);
+    expect(deleteCallbacks.length).toBeGreaterThanOrEqual(1);
+    expect(deleteCallbacks.some((c) => c.text.includes("Status: canceled"))).toBe(true);
+
+    // 4. Archiving a delegation thread spawns one replacement and subsequently reuses it by title
+    const createdReuse = await runtime.createBot(
+      {
+        id: "ops-reuse",
+        name: "Reuse Ops",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+    const th1 = await runtime.ensureDelegationThread({
+      bot: createdReuse.summary.bot,
+      callerAgentId: "ag_reuse_caller",
+      callerTitle: "Refactor Auth",
+      actorMemberId: "jerry",
+      paseo: harness.paseo,
+    });
+    memoryStore.markThreadArchivedByAgentId(th1.agentId, new Date().toISOString());
+
+    const th2 = await runtime.ensureDelegationThread({
+      bot: createdReuse.summary.bot,
+      callerAgentId: "ag_reuse_caller",
+      callerTitle: "Refactor Auth",
+      actorMemberId: "jerry",
+      paseo: harness.paseo,
+    });
+    expect(th2.threadId).not.toBe(th1.threadId);
+    expect(th2.title).toBe(th1.title);
+
+    const th3 = await runtime.ensureDelegationThread({
+      bot: createdReuse.summary.bot,
+      callerAgentId: "ag_reuse_caller",
+      callerTitle: "Refactor Auth",
+      actorMemberId: "jerry",
+      paseo: harness.paseo,
+    });
+    expect(th3.threadId).toBe(th2.threadId);
+  });
+
+  it("parses review verdicts cleanly, migrates legacy bot_delegations tables, and protects running background work during reload", async () => {
+    // 1. parseBotReviewVerdict edge cases
+    expect(parseBotReviewVerdict("All good.\nVERDICT: APPROVE")).toBe("approve");
+    expect(parseBotReviewVerdict("DECISION: REVISE")).toBe("revise");
+    expect(parseBotReviewVerdict("需要你拍板。\n裁决：ESCALATE_TO_USER")).toBe("escalate_to_user");
+    expect(parseBotReviewVerdict("DECISION: ESCALATE")).toBe("escalate_to_user");
+    expect(
+      parseBotReviewVerdict(
+        "Rules mention VERDICT: REVISE earlier in prose.\n\nFinal decision:\nVERDICT: APPROVE",
+      ),
+    ).toBe("approve");
+    expect(parseBotReviewVerdict("**VERDICT: APPROVE**")).toBe("approve");
+    expect(parseBotReviewVerdict("[DECISION: REVISE]")).toBe("revise");
+    expect(parseBotReviewVerdict("General status update with no verdict line.")).toBeNull();
+    expect(parseBotReviewVerdict("- Decision: approve or revise depending on CI")).toBeNull();
+    expect(parseBotReviewVerdict("VERDICT: APPROVE if tests pass")).toBeNull();
+    expect(parseBotReviewVerdict("```markdown\nVERDICT: APPROVE\n```\nDone.")).toBeNull();
+    expect(parseBotReviewVerdict("~~~\nDECISION: REVISE\n~~~\nPending.")).toBeNull();
+
+    // 2. Additive SQLite migration on legacy table without intent/verdict columns
+    const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-legacy-del-"));
+    try {
+      const legacyStore = new BotStore({ dataDir: legacyDir });
+      const rawDb = new DatabaseSync(path.join(legacyStore.botsRootDir, "bots.sqlite"));
+      rawDb.exec(`
+        CREATE TABLE bot_delegations (
+          delegation_id TEXT PRIMARY KEY,
+          caller_agent_id TEXT NOT NULL,
+          caller_workspace_id TEXT,
+          caller_title TEXT,
+          bot_id TEXT NOT NULL,
+          bot_name TEXT NOT NULL,
+          bot_thread_id TEXT NOT NULL,
+          bot_agent_id TEXT NOT NULL,
+          actor_member_id TEXT,
+          task_summary TEXT NOT NULL,
+          mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          result_summary TEXT,
+          callback_delivered INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        INSERT INTO bot_delegations (
+          delegation_id, caller_agent_id, bot_id, bot_name, bot_thread_id, bot_agent_id,
+          task_summary, mode, status, callback_delivered, created_at, updated_at
+        ) VALUES (
+          'del_legacy_1', 'ag_old', 'cto-bot', 'CTO', 'thr_1', 'ag_b1',
+          'Legacy row', 'auto', 'completed', 1, '2026-12-15T00:00:00.000Z', '2026-12-15T00:00:00.000Z'
+        );
+      `);
+      rawDb.close();
+
+      const migratedMemory = new BotMemoryStore(legacyStore);
+      const migratedRow = migratedMemory.getDelegation("del_legacy_1");
+      expect(migratedRow?.intent).toBe("task");
+      expect(migratedRow?.verdict).toBeNull();
+      migratedMemory.close();
+    } finally {
+      fs.rmSync(legacyDir, { recursive: true, force: true });
+    }
+
+    // 3. Approver auto-attach, Antigravity MCP prompt, role toggle reload, [Review & Decision Protocol], and verdicts
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "cto-bot",
+        name: "Product CTO",
+        description: "Approves plans and architectural choices",
+        templateId: "conductor",
+        scope: "team",
+        actorMemberId: "jerry",
+        autoAttachToAgents: "all",
+        defaultAttachmentRole: "approver",
+      },
+      harness.paseo,
+    );
+
+    const createRes = await coordinator.handleAgentCreateBefore(
+      {
+        request: {
+          workspaceId: "ws_app",
+          config: { cwd: "/repos/paseo-app" },
+          parentAgentId: null,
+          background: false,
+          labels: {},
+          metadata: {},
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    expect(createRes?.metadata?.[TEAM_COLLAB_ATTACHED_BOTS_META_KEY]).toEqual(["cto-bot"]);
+    expect(createRes?.metadata?.[TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]).toEqual({
+      "cto-bot": "approver",
+    });
+
+    const agApprover: MockAgentState = {
+      id: "ag_antigravity",
+      workspaceId: "ws_app",
+      provider: "antigravity",
+      cwd: "/repos/paseo-app",
+      title: "SEO Optimization",
+      status: "running",
+      labels: {},
+      metadata: {
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["cto-bot"],
+        [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: { "cto-bot": "approver" },
+      },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(agApprover);
+
+    const openRes = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: agApprover.id,
+          workspaceId: agApprover.workspaceId,
+          provider: "antigravity",
+          cwd: agApprover.cwd,
+          reason: "create",
+          purpose: "interactive",
+          title: agApprover.title,
+          background: false,
+          labels: {},
+          metadata: agApprover.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    const promptText = openRes?.appendSystemPrompt?.[0] ?? "";
+    expect(promptText).toContain("[Delegated Approval & Review Authority]");
+    expect(promptText).toContain('ServerName="paseo"');
+    expect(promptText).toContain("role=approver");
+
+    const listTool = openRes!.tools.find((t) => t.name === "team_bot_list")!;
+    const delegateTool = openRes!.tools.find((t) => t.name === "team_bot_delegate")!;
+    const statusTool = openRes!.tools.find((t) => t.name === "team_bot_delegation_status")!;
+    const ctx = makeToolContext(agApprover, harness.paseo);
+
+    const listedOut = await listTool.execute({}, ctx as never);
+    expect(listedOut.text).toContain("role=approver");
+
+    // Defaults intent to review_plan for approver bot, injects [Review & Decision Protocol], captures APPROVE verdict
+    const approvePromise = delegateTool.execute(
+      {
+        botId: "cto-bot",
+        task: "Review SEO/GEO optimization plan and pick robots.txt & H1 options",
+        mode: "sync",
+        timeoutSec: 30,
+      },
+      ctx as never,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const firstDel = memoryStore.listDelegationsForCaller(agApprover.id)[0]!;
+    expect(firstDel.intent).toBe("review_plan");
+    const sentToBot = harness.sentMessages.find((m) => m.agentId === firstDel.botAgentId);
+    expect(sentToBot?.text).toContain("[Review & Decision Protocol]");
+
+    await coordinator.handleBotTurnAfter({
+      botAgentId: firstDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "1. Allow all crawlers.\n2. Overview /docs/.\nVERDICT: APPROVE",
+      paseo: harness.paseo,
+    });
+    const approveOut = await approvePromise;
+    expect(approveOut.text).toContain("verdict=APPROVE");
+    expect(
+      (approveOut as { structuredContent?: { verdict?: string } }).structuredContent?.verdict,
+    ).toBe("approve");
+    expect(memoryStore.getDelegation(firstDel.delegationId)?.verdict).toBe("approve");
+
+    const statusCheck = await statusTool.execute(
+      { delegationId: firstDel.delegationId },
+      ctx as never,
+    );
+    expect(statusCheck.text).toContain("verdict=APPROVE");
+
+    // Async verdict delivery carries Verdict: REVISE in [Bot Result]
+    await delegateTool.execute(
+      {
+        botId: "cto-bot",
+        task: "Review PR diff before merge",
+        intent: "review_changes",
+        mode: "async",
+      },
+      ctx as never,
+    );
+    const secondDel = memoryStore.listDelegationsForCaller(agApprover.id)[0]!;
+    expect(secondDel.intent).toBe("review_changes");
+    await coordinator.handleBotTurnAfter({
+      botAgentId: secondDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "Fix canonical tag first.\n裁决：REVISE",
+      paseo: harness.paseo,
+    });
+    const callerCallback = harness.sentMessages.find(
+      (m) => m.agentId === agApprover.id && m.text.includes(secondDel.delegationId),
+    );
+    expect(callerCallback?.text).toContain("Verdict: REVISE");
+    expect(memoryStore.getDelegation(secondDel.delegationId)?.verdict).toBe("revise");
+
+    // Flipping collaborator <-> approver triggers reload on idle session
+    agApprover.status = "idle";
+    const toggleRoleRes = await coordinator.setAgentBots(
+      {
+        agentId: agApprover.id,
+        botIds: ["cto-bot"],
+        botRoles: { "cto-bot": "collaborator" },
+      },
+      harness.paseo,
+    );
+    expect(toggleRoleRes.reloadStatus).toBe("reloaded");
+    expect(toggleRoleRes.attachedBotRoles).toEqual({ "cto-bot": "collaborator" });
+
+    // Background-task-safe reload: running background server blocks unforced reload AND handleCallerTurnAfter
+    agApprover.backgroundItems = [{ id: "bg_preview_srv", status: "running" }];
+    const reloadsBeforeDeferred = harness.reloadCalls.length;
+    const deferredBg = await coordinator.setAgentBots(
+      {
+        agentId: agApprover.id,
+        botIds: ["cto-bot"],
+        botRoles: { "cto-bot": "approver" },
+      },
+      harness.paseo,
+    );
+    expect(deferredBg.reloadStatus).toBe("deferred_background_tasks");
+    expect(
+      (await coordinator.getAgentBots({ agentId: agApprover.id }, harness.paseo)).pendingReload,
+    ).toBe(true);
+
+    // Next turn ending MUST NOT reload or kill running background work
+    await coordinator.handleCallerTurnAfter(agApprover.id, harness.paseo);
+    expect(harness.reloadCalls.length).toBe(reloadsBeforeDeferred);
+    expect(
+      (await coordinator.getAgentBots({ agentId: agApprover.id }, harness.paseo)).pendingReload,
+    ).toBe(true);
+
+    // Reverting back to opened signature clears pendingReload without spurious reload
+    const revertedRes = await coordinator.setAgentBots(
+      {
+        agentId: agApprover.id,
+        botIds: ["cto-bot"],
+        botRoles: { "cto-bot": "collaborator" },
+      },
+      harness.paseo,
+    );
+    expect(revertedRes.reloadStatus).toBe("live");
+    expect(
+      (await coordinator.getAgentBots({ agentId: agApprover.id }, harness.paseo)).pendingReload,
+    ).toBe(false);
+    await coordinator.handleCallerTurnAfter(agApprover.id, harness.paseo);
+    expect(harness.reloadCalls.length).toBe(reloadsBeforeDeferred);
+
+    // Once background work becomes terminal ("cancelled"), handleCallerTurnAfter completes queued reload
+    const deferredAgain = await coordinator.setAgentBots(
+      {
+        agentId: agApprover.id,
+        botIds: ["cto-bot"],
+        botRoles: { "cto-bot": "approver" },
+      },
+      harness.paseo,
+    );
+    expect(deferredAgain.reloadStatus).toBe("deferred_background_tasks");
+    agApprover.backgroundItems = [{ id: "bg_preview_srv", status: "cancelled" }];
+    await coordinator.handleCallerTurnAfter(agApprover.id, harness.paseo);
+    expect(harness.reloadCalls.length).toBe(reloadsBeforeDeferred + 1);
+    expect(
+      (await coordinator.getAgentBots({ agentId: agApprover.id }, harness.paseo)).pendingReload,
+    ).toBe(false);
+
+    // Collaborator task-intent does not falsely attach verdict; forceReload overrides active background work and clears pendingReload
+    agApprover.backgroundItems = [{ id: "bg_preview_srv_2", status: "running" }];
+    const queuedBeforeForce = await coordinator.setAgentBots(
+      {
+        agentId: agApprover.id,
+        botIds: ["cto-bot"],
+        botRoles: { "cto-bot": "collaborator" },
+      },
+      harness.paseo,
+    );
+    expect(queuedBeforeForce.reloadStatus).toBe("deferred_background_tasks");
+    expect(
+      (await coordinator.getAgentBots({ agentId: agApprover.id }, harness.paseo)).pendingReload,
+    ).toBe(true);
+
+    const forcedReload = await coordinator.setAgentBots(
+      {
+        agentId: agApprover.id,
+        botIds: ["cto-bot"],
+        botRoles: { "cto-bot": "collaborator" },
+        forceReload: true,
+      },
+      harness.paseo,
+    );
+    expect(forcedReload.reloadStatus).toBe("reloaded");
+    expect(harness.reloadCalls.length).toBe(reloadsBeforeDeferred + 2);
+    expect(
+      (await coordinator.getAgentBots({ agentId: agApprover.id }, harness.paseo)).pendingReload,
+    ).toBe(false);
+
+    // Subsequent turn end must not trigger a redundant reload after forceReload already cleared it
+    agApprover.backgroundItems = [{ id: "bg_preview_srv_2", status: "completed" }];
+    await coordinator.handleCallerTurnAfter(agApprover.id, harness.paseo);
+    expect(harness.reloadCalls.length).toBe(reloadsBeforeDeferred + 2);
+    const taskRes = await delegateTool.execute(
+      {
+        botId: "cto-bot",
+        task: "Run script only",
+        intent: "task",
+        mode: "async",
+      },
+      ctx as never,
+    );
+    expect((taskRes.structuredContent as { intent?: string }).intent).toBe("task");
+    const taskDel = memoryStore.listDelegationsForCaller(agApprover.id)[0]!;
+    await coordinator.handleBotTurnAfter({
+      botAgentId: taskDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "VERDICT: APPROVE",
+      paseo: harness.paseo,
+    });
+    expect(memoryStore.getDelegation(taskDel.delegationId)?.verdict).toBeNull();
+  });
+
+  it("includes shortName alias in attached bot prompt block and notifies caller on permission wait, needs_input, and escalate_to_user", async () => {
+    const notifications: Array<{
+      title: string;
+      body: string;
+      open?: unknown;
+      data?: Record<string, unknown>;
+    }> = [];
+    const localNotifier = new BotNotifier({
+      secretStore,
+      notifications: {
+        send: async (input) => {
+          notifications.push({
+            title: input.title,
+            body: input.body,
+            open: input.open,
+            data: input.data as Record<string, unknown> | undefined,
+          });
+          return { status: "sent", notificationId: `n_${notifications.length}` };
+        },
+      },
+    });
+    const notifyCoordinator = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getScheduler: () => scheduler,
+      botNotifier: localNotifier,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "cto-alias-bot",
+        name: "Product CTO",
+        shortName: "cto",
+        description: "Architectural gatekeeper",
+        templateId: "conductor",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+
+    const callerAgent: MockAgentState = {
+      id: "ag_caller_notify",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Notify Escalation Caller",
+      status: "running",
+      labels: { owner: "jerry" },
+      metadata: {
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["cto-alias-bot"],
+      },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(callerAgent);
+
+    const openRes = await notifyCoordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: callerAgent.id,
+          workspaceId: callerAgent.workspaceId,
+          cwd: callerAgent.cwd,
+          reason: "create",
+          purpose: "interactive",
+          title: callerAgent.title,
+          background: false,
+          labels: callerAgent.labels,
+          metadata: callerAgent.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      } as never,
+      { paseo: harness.paseo } as never,
+    );
+    expect(openRes?.appendSystemPrompt?.[0]).toContain("cto-alias-bot (Product CTO / @cto");
+
+    const delegateTool = openRes!.tools!.find((t) => t.name === "team_bot_delegate")!;
+    const ctx = makeToolContext(callerAgent, harness.paseo);
+
+    // 1. waiting_permission emits urgent alert pointing to bot thread
+    await delegateTool.execute(
+      { botId: "cto-alias-bot", task: "Check prod release", intent: "review_plan", mode: "async" },
+      ctx as never,
+    );
+    const del1 = memoryStore.listDelegationsForCaller(callerAgent.id)[0]!;
+    notifyCoordinator.handleBotPermissionRequested(del1.botAgentId);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(notifications[0]?.data?.severity).toBe("urgent");
+    expect(notifications[0]?.data?.threadId).toBe(del1.botThreadId);
+
+    // 2. needs_input emits warning alert with threadId
+    await notifyCoordinator.handleBotTurnAfter({
+      botAgentId: del1.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "asks_user",
+      asksUser: true,
+      resultText: "Which deployment ring should I inspect?",
+      paseo: harness.paseo,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(notifications[1]?.data?.severity).toBe("warning");
+    expect(notifications[1]?.data?.threadId).toBe(del1.botThreadId);
+
+    // 3. escalate_to_user emits urgent alert with threadId
+    await notifyCoordinator.handleBotTurnAfter({
+      botAgentId: del1.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "Requires VP approval.\n\nVERDICT: ESCALATE_TO_USER",
+      paseo: harness.paseo,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(notifications[2]?.data?.severity).toBe("urgent");
+    expect(notifications[2]?.data?.threadId).toBe(del1.botThreadId);
+    notifyCoordinator.dispose();
+  });
+
+  it("handles native Plan Approval Gate across APPROVE, REVISE x2 -> ESCALATE, ESCALATE_TO_USER, timeout, null path, and human resolution", async () => {
+    const notifications: Array<{
+      title: string;
+      body: string;
+      data?: Record<string, unknown>;
+    }> = [];
+    const gateLedger = new UsageLedger({
+      dataDir: tmpDir,
+      getRetentionDays: () => 30,
+      getAuditRetentionDays: () => 90,
+    });
+    const gateNotifier = new BotNotifier({
+      secretStore,
+      notifications: {
+        send: async (input) => {
+          notifications.push({
+            title: input.title,
+            body: input.body,
+            data: input.data as Record<string, unknown> | undefined,
+          });
+          return { status: "sent", notificationId: `n_pg_${notifications.length}` };
+        },
+      },
+    });
+    const gateCoordinator = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getScheduler: () => scheduler,
+      usageLedger: gateLedger,
+      botNotifier: gateNotifier,
+      planGateTimeoutMs: 50,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+
+    try {
+      const harness = createMockPaseoHarness();
+      const permissionCalls: Array<{
+        agentId: string;
+        requestId: string;
+        response: { behavior: string; message?: string; updatedPermissions?: unknown };
+      }> = [];
+      const wrappedPaseo = {
+        ...harness.paseo,
+        agents: {
+          ...harness.paseo.agents,
+          ref: (agentId: string) => ({
+            ...harness.paseo.agents.ref(agentId),
+            respondToPermission: async (opts: {
+              requestId: string;
+              response: { behavior: string; message?: string; updatedPermissions?: unknown };
+            }) => {
+              permissionCalls.push({
+                agentId,
+                requestId: opts.requestId,
+                response: opts.response,
+              });
+            },
+          }),
+        },
+      } as unknown as PluginHookContext["paseo"];
+
+      await runtime.createBot(
+        {
+          id: "plan-approver",
+          name: "CTO Gatekeeper",
+          templateId: "conductor",
+          scope: "team",
+          actorMemberId: "jerry",
+          planGateEnabled: true,
+          defaultAttachmentRole: "approver",
+        },
+        wrappedPaseo,
+      );
+      await runtime.createBot(
+        {
+          id: "collab-only",
+          name: "Collab Helper",
+          templateId: "ops",
+          scope: "team",
+          actorMemberId: "jerry",
+          planGateEnabled: true,
+          defaultAttachmentRole: "collaborator",
+        },
+        wrappedPaseo,
+      );
+      await runtime.createBot(
+        {
+          id: "disabled-approver",
+          name: "Disabled Approver",
+          templateId: "conductor",
+          scope: "team",
+          actorMemberId: "jerry",
+          planGateEnabled: false,
+          defaultAttachmentRole: "approver",
+        },
+        wrappedPaseo,
+      );
+
+      const waitForNewDelegation = async (agentId: string, prevCount: number) => {
+        for (let i = 0; i < 40; i += 1) {
+          const list = memoryStore.listDelegationsForCaller(agentId, 50);
+          if (list.length > prevCount) {
+            return list[0]!;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 2));
+        }
+        throw new Error(`Timed out waiting for plan gate delegation on ${agentId}`);
+      };
+
+      const callerApprover: MockAgentState = {
+        id: "ag_plan_caller",
+        workspaceId: "ws_app",
+        cwd: "/repos/paseo-app",
+        title: "Plan Gate Caller",
+        status: "running",
+        labels: { owner: "jerry" },
+        metadata: {
+          [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["plan-approver"],
+          [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: { "plan-approver": "approver" },
+        },
+        pendingPermissions: [],
+      };
+      harness.registerAgent(callerApprover);
+
+      // 1. APPROVE path -> non-persistent allow + audit + consumePlanGateRespondedRequest
+      const p1 = gateCoordinator.handleCallerPermissionBefore({
+        agent: callerApprover,
+        request: {
+          id: "perm_plan_1",
+          kind: "plan",
+          name: "ExitPlanMode",
+          title: "Migration Plan",
+          input: "Step 1: migrate",
+        },
+        paseo: wrappedPaseo,
+        blockedByGuard: false,
+      });
+      const delApprove = await waitForNewDelegation(callerApprover.id, 0);
+      await gateCoordinator.handleBotTurnAfter({
+        botAgentId: delApprove.botAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Looks clean.\nVERDICT: APPROVE",
+        paseo: wrappedPaseo,
+      });
+      expect(await p1).toBe(true);
+      expect(permissionCalls).toHaveLength(1);
+      expect(permissionCalls[0]?.response).toEqual({ behavior: "allow" });
+      expect(permissionCalls[0]?.response.updatedPermissions).toBeUndefined();
+      expect(gateCoordinator.consumePlanGateRespondedRequest("perm_plan_1")).toBe(true);
+      expect(gateCoordinator.consumePlanGateRespondedRequest("perm_plan_1")).toBe(false);
+
+      // 2. REVISE x 2 -> deny with feedback; 3rd REVISE exceeds cap and escalates to human
+      for (const round of [1, 2] as const) {
+        const prev = memoryStore.listDelegationsForCaller(callerApprover.id, 50).length;
+        const pRev = gateCoordinator.handleCallerPermissionBefore({
+          agent: callerApprover,
+          request: {
+            id: `perm_rev_${round}`,
+            kind: "plan",
+            name: "ExitPlanMode",
+            title: `Plan v${round}`,
+          },
+          paseo: wrappedPaseo,
+          blockedByGuard: false,
+        });
+        const delRev = await waitForNewDelegation(callerApprover.id, prev);
+        await gateCoordinator.handleBotTurnAfter({
+          botAgentId: delRev.botAgentId,
+          outcomeKind: "completed",
+          stopKind: "completed",
+          asksUser: false,
+          resultText: `Missing rollback steps (round ${round}).\nVERDICT: REVISE`,
+          paseo: wrappedPaseo,
+        });
+        expect(await pRev).toBe(true);
+        expect(permissionCalls.at(-1)?.requestId).toBe(`perm_rev_${round}`);
+        expect(permissionCalls.at(-1)?.response.behavior).toBe("deny");
+        expect(permissionCalls.at(-1)?.response.message).toContain(`REVISE ${round}/2`);
+      }
+
+      const callsAfterTwoRevises = permissionCalls.length;
+      const notifsBeforeThirdRevise = notifications.length;
+      const prev3 = memoryStore.listDelegationsForCaller(callerApprover.id, 50).length;
+      const pRev3 = gateCoordinator.handleCallerPermissionBefore({
+        agent: callerApprover,
+        request: { id: "perm_rev_3", kind: "plan", name: "ExitPlanMode", title: "Plan v3" },
+        paseo: wrappedPaseo,
+        blockedByGuard: false,
+      });
+      const delRev3 = await waitForNewDelegation(callerApprover.id, prev3);
+      await gateCoordinator.handleBotTurnAfter({
+        botAgentId: delRev3.botAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Still incomplete.\nVERDICT: REVISE",
+        paseo: wrappedPaseo,
+      });
+      expect(await pRev3).toBe(true);
+      expect(permissionCalls).toHaveLength(callsAfterTwoRevises);
+      expect(notifications.length).toBeGreaterThan(notifsBeforeThirdRevise);
+      expect(notifications.at(-1)?.data?.agentId).toBe(callerApprover.id);
+
+      // 3. ESCALATE_TO_USER path -> leaves permission for human + urgent alert + audit
+      const prevEsc = memoryStore.listDelegationsForCaller(callerApprover.id, 50).length;
+      const notifsBeforeEsc = notifications.length;
+      const pEsc = gateCoordinator.handleCallerPermissionBefore({
+        agent: callerApprover,
+        request: {
+          id: "perm_esc_1",
+          kind: "plan",
+          name: "ExitPlanMode",
+          title: "Risky Schema Drop",
+        },
+        paseo: wrappedPaseo,
+        blockedByGuard: false,
+      });
+      const delEsc = await waitForNewDelegation(callerApprover.id, prevEsc);
+      await gateCoordinator.handleBotTurnAfter({
+        botAgentId: delEsc.botAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Destructive DB migration.\nVERDICT: ESCALATE_TO_USER",
+        paseo: wrappedPaseo,
+      });
+      expect(await pEsc).toBe(true);
+      expect(permissionCalls).toHaveLength(callsAfterTwoRevises);
+      expect(notifications.length).toBe(notifsBeforeEsc + 1);
+      expect(notifications.at(-1)?.data?.severity).toBe("urgent");
+
+      // 4. Timeout path -> escalates + claims delivery so late bot turn sends NO callback to caller
+      const prevTo = memoryStore.listDelegationsForCaller(callerApprover.id, 50).length;
+      const sentBeforeTimeout = harness.sentMessages.filter(
+        (m) => m.agentId === callerApprover.id,
+      ).length;
+      const pTimeout = gateCoordinator.handleCallerPermissionBefore({
+        agent: callerApprover,
+        request: {
+          id: "perm_timeout_1",
+          kind: "plan",
+          name: "ExitPlanMode",
+          title: "Slow Review Plan",
+        },
+        paseo: wrappedPaseo,
+        blockedByGuard: false,
+      });
+      const delTimeout = await waitForNewDelegation(callerApprover.id, prevTo);
+      expect(await pTimeout).toBe(true);
+      expect(permissionCalls).toHaveLength(callsAfterTwoRevises);
+      await gateCoordinator.handleBotTurnAfter({
+        botAgentId: delTimeout.botAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Late approval\nVERDICT: APPROVE",
+        paseo: wrappedPaseo,
+      });
+      expect(permissionCalls).toHaveLength(callsAfterTwoRevises);
+      expect(harness.sentMessages.filter((m) => m.agentId === callerApprover.id)).toHaveLength(
+        sentBeforeTimeout,
+      );
+
+      // 5. Null paths -> non-plan kind, blockedByGuard, no approver attached, planGateEnabled=false
+      expect(
+        await gateCoordinator.handleCallerPermissionBefore({
+          agent: callerApprover,
+          request: { id: "perm_tool_1", kind: "tool", name: "Bash", title: "Run shell" },
+          paseo: wrappedPaseo,
+          blockedByGuard: false,
+        }),
+      ).toBe(false);
+      expect(
+        await gateCoordinator.handleCallerPermissionBefore({
+          agent: callerApprover,
+          request: { id: "perm_blocked_1", kind: "plan", name: "ExitPlanMode", title: "Plan" },
+          paseo: wrappedPaseo,
+          blockedByGuard: true,
+        }),
+      ).toBe(false);
+      const callerNoApprover: MockAgentState = {
+        ...callerApprover,
+        id: "ag_no_approver",
+        metadata: {
+          [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["collab-only", "disabled-approver"],
+          [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: {
+            "collab-only": "collaborator",
+            "disabled-approver": "approver",
+          },
+        },
+      };
+      harness.registerAgent(callerNoApprover);
+      expect(
+        await gateCoordinator.handleCallerPermissionBefore({
+          agent: callerNoApprover,
+          request: { id: "perm_null_2", kind: "plan", name: "ExitPlanMode", title: "Plan" },
+          paseo: wrappedPaseo,
+          blockedByGuard: false,
+        }),
+      ).toBe(false);
+
+      // 6. Human resolves early -> in-flight bot approval discarded (single-response idempotency)
+      const prevHuman = memoryStore.listDelegationsForCaller(callerApprover.id, 50).length;
+      const pHuman = gateCoordinator.handleCallerPermissionBefore({
+        agent: callerApprover,
+        request: {
+          id: "perm_human_first",
+          kind: "plan",
+          name: "ExitPlanMode",
+          title: "Human First Plan",
+        },
+        paseo: wrappedPaseo,
+        blockedByGuard: false,
+      });
+      const delHuman = await waitForNewDelegation(callerApprover.id, prevHuman);
+      gateCoordinator.handleCallerPermissionResolved("perm_human_first");
+      expect(await pHuman).toBe(true);
+      await gateCoordinator.handleBotTurnAfter({
+        botAgentId: delHuman.botAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "VERDICT: APPROVE",
+        paseo: wrappedPaseo,
+      });
+      expect(permissionCalls).toHaveLength(callsAfterTwoRevises);
+      expect(gateCoordinator.consumePlanGateRespondedRequest("perm_human_first")).toBe(false);
+
+      const audits = gateLedger.queryAuditEvents({ category: "permission", limit: 30 }).events;
+      const auditActions = audits.map((a) => a.action);
+      expect(auditActions).toEqual(
+        expect.arrayContaining([
+          "bot.plan_gate.allow",
+          "bot.plan_gate.revise",
+          "bot.plan_gate.escalate",
+          "bot.plan_gate.timeout",
+        ]),
+      );
+    } finally {
+      gateCoordinator.dispose();
+      gateLedger.close();
+    }
+  });
+
+  it("formats delegation title with task snippet, sets delegation_settled_at on completion/cancel, and clears it on next delegation", async () => {
+    const harness = createMockPaseoHarness();
+    const created = await runtime.createBot(
+      {
+        id: "ops-m2",
+        name: "M2 Ops",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+
+    const caller: MockAgentState = {
+      id: "ag_caller_m2",
+      cwd: path.join(tmpDir, "repo"),
+      workspaceId: "ws_app",
+      title: "Feature Worker",
+      status: "idle",
+      labels: {},
+      pendingPermissions: [],
+      metadata: {
+        [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER_META,
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: [created.summary.bot.id],
+        [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: { [created.summary.bot.id]: "collaborator" },
+      },
+    };
+    harness.registerAgent(caller);
+
+    const opened = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: caller.id,
+          cwd: caller.cwd,
+          workspaceId: caller.workspaceId,
+          title: caller.title,
+          metadata: caller.metadata,
+          tools: [],
+          appendSystemPrompt: [],
+          mcpServers: {},
+          env: {},
+        },
+      } as never,
+      { paseo: harness.paseo } as never,
+    );
+    const delegateTool = opened!.tools!.find((tool) => tool.name === "team_bot_delegate")!;
+
+    const ctx = makeToolContext(caller, harness.paseo) as never;
+
+    const dispatchRes = await delegateTool.execute(
+      {
+        botId: created.summary.bot.id,
+        task: "Check CI flake in sqlite test runner",
+        mode: "async",
+      },
+      ctx,
+    );
+    const firstDel = memoryStore.listDelegationsForCaller(caller.id, 5)[0]!;
+    expect(firstDel.status).toBe("running");
+
+    const threadAfterDispatch = memoryStore.getThread(firstDel.botThreadId)!;
+    expect(threadAfterDispatch.title).toBe(
+      "Delegate · Feature Worker · Check CI flake in sqlite test runner",
+    );
+    expect(threadAfterDispatch.kind).toBe("delegation");
+    expect(threadAfterDispatch.sourceAgentRef).toBe("m4:ag_caller_m2");
+    expect(threadAfterDispatch.delegationSettledAt).toBeNull();
+    expect(dispatchRes.text).toContain("Running asynchronously");
+
+    await coordinator.handleBotTurnAfter({
+      botAgentId: firstDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "CI flake isolated to shared temp path.",
+      paseo: harness.paseo,
+    });
+
+    const settledThread = memoryStore.getThread(firstDel.botThreadId)!;
+    expect(settledThread.delegationSettledAt).toBeTruthy();
+
+    // Subsequent delegation clears delegationSettledAt while running, and cancel marks it settled again
+    await delegateTool.execute(
+      {
+        botId: created.summary.bot.id,
+        task: "Follow up on teardown",
+        mode: "async",
+      },
+      ctx,
+    );
+    const secondDel = memoryStore.listDelegationsForCaller(caller.id, 5)[0]!;
+    expect(secondDel.delegationId).not.toBe(firstDel.delegationId);
+    expect(memoryStore.getThread(secondDel.botThreadId)?.delegationSettledAt).toBeNull();
+
+    coordinator.handleAgentClosedOrArchived(caller.id, harness.paseo);
+    expect(memoryStore.getThread(secondDel.botThreadId)?.delegationSettledAt).toBeTruthy();
+  });
+
+  it("lists visible unattached bots in team_bot_list and returns non-leaking attach_required guidance in team_bot_delegate", async () => {
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "attached-ops",
+        name: "Attached Ops",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "visible-cto",
+        name: "CTO Bot",
+        shortName: "cto",
+        description: "Reviews specs and architecture",
+        templateId: "conductor",
+        scope: "team",
+        actorMemberId: "jerry",
+        defaultAttachmentRole: "approver",
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "jerry-private",
+        name: "Jerry Private",
+        templateId: "conductor",
+        scope: "personal",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "bob-private",
+        name: "Bob Secret Bot",
+        templateId: "conductor",
+        scope: "personal",
+        actorMemberId: "bob",
+      },
+      harness.paseo,
+    );
+
+    const callerPartial: MockAgentState = {
+      id: "ag_caller_partial",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Partial Attached Caller",
+      status: "running",
+      labels: { owner: "jerry" },
+      metadata: {
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["attached-ops"],
+      },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(callerPartial);
+    const openPartial = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: callerPartial.id,
+          workspaceId: callerPartial.workspaceId,
+          cwd: callerPartial.cwd,
+          reason: "create",
+          purpose: "interactive",
+          title: callerPartial.title,
+          background: false,
+          labels: callerPartial.labels,
+          metadata: callerPartial.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    const listTool = openPartial!.tools!.find((t) => t.name === "team_bot_list")!;
+    const delegateTool = openPartial!.tools!.find((t) => t.name === "team_bot_delegate")!;
+    const ctx = makeToolContext(callerPartial, harness.paseo) as never;
+
+    // 1. Caller with 1 attached bot discovers remaining visible unattached bots (excludes bob-private)
+    const listPartialRes = await listTool.execute({}, ctx);
+    const partialStruct = listPartialRes.structuredContent as {
+      bots: Array<{ id: string }>;
+      availableUnattachedBots: Array<{ id: string; defaultRole: string; shortName: string | null }>;
+    };
+    expect(partialStruct.bots.map((b) => b.id)).toEqual(["attached-ops"]);
+    expect(partialStruct.availableUnattachedBots.map((b) => b.id).sort()).toEqual([
+      "jerry-private",
+      "visible-cto",
+    ]);
+    const ctoHint = partialStruct.availableUnattachedBots.find((b) => b.id === "visible-cto")!;
+    expect(ctoHint.shortName).toBe("cto");
+    expect(ctoHint.defaultRole).toBe("approver");
+    expect(listPartialRes.text).toContain("/ @cto");
+    expect(listPartialRes.text).not.toContain("bob-private");
+
+    // 2. Delegating to visible unattached bot returns actionable attach_required guidance
+    const attachRequiredRes = await delegateTool.execute(
+      { botId: "visible-cto", task: "Review design", mode: "async" },
+      ctx,
+    );
+    expect(attachRequiredRes.isError).toBe(true);
+    expect(attachRequiredRes.text).toContain("+ Bot");
+    expect(attachRequiredRes.text).toContain("CTO Bot");
+    expect(attachRequiredRes.structuredContent).toEqual({
+      errorCode: "attach_required",
+      attachRequired: true,
+      botId: "visible-cto",
+      botName: "CTO Bot",
+      shortName: "cto",
+      scope: "team",
+      defaultRole: "approver",
+      attachedBotIds: ["attached-ops"],
+      actionHint: expect.stringContaining("+ Bot"),
+    });
+
+    // 3. After detaching all bots dynamically, summaries.length === 0 branch still lists visible bots
+    callerPartial.metadata = {};
+    const listEmptyRes = await listTool.execute({}, ctx);
+    const emptyStruct = listEmptyRes.structuredContent as {
+      bots: unknown[];
+      availableUnattachedBots: Array<{ id: string }>;
+    };
+    expect(emptyStruct.bots).toEqual([]);
+    expect(emptyStruct.availableUnattachedBots.map((b) => b.id).sort()).toEqual([
+      "attached-ops",
+      "jerry-private",
+      "visible-cto",
+    ]);
+    expect(listEmptyRes.text).toContain("visible-cto");
+    expect(listEmptyRes.text).not.toContain("bob-private");
+
+    // 4. Invisible private bot (bob-private) and unknown bot produce identical generic non-leaking errors
+    const privateErr = await delegateTool.execute(
+      { botId: "bob-private", task: "Inspect private", mode: "async" },
+      ctx,
+    );
+    const missingErr = await delegateTool.execute(
+      { botId: "nonexistent-bot", task: "Inspect missing", mode: "async" },
+      ctx,
+    );
+    expect(privateErr.isError).toBe(true);
+    expect(privateErr.structuredContent).toBeUndefined();
+    expect(privateErr.text).not.toContain("Bob Secret Bot");
+    expect(privateErr.text).toBe(
+      "Bot 'bob-private' is not attached to this agent. Attached bots: none.",
+    );
+    expect(missingErr.isError).toBe(true);
+    expect(missingErr.structuredContent).toBeUndefined();
+    expect(missingErr.text).toBe(
+      "Bot 'nonexistent-bot' is not attached to this agent. Attached bots: none.",
+    );
+  });
+
+  it("includes incremental review_changes budget guidance in approver prompt and task envelope, but not collaborator task envelopes", async () => {
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "review-cto",
+        name: "Review CTO",
+        shortName: "cto",
+        templateId: "conductor",
+        scope: "team",
+        actorMemberId: "jerry",
+        defaultAttachmentRole: "approver",
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "helper-ops",
+        name: "Helper Ops",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        defaultAttachmentRole: "collaborator",
+      },
+      harness.paseo,
+    );
+
+    const callerAgent: MockAgentState = {
+      id: "ag_caller_review_budget",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Review Budget Caller",
+      status: "running",
+      labels: { owner: "jerry" },
+      metadata: {
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["review-cto", "helper-ops"],
+        [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: {
+          "review-cto": "approver",
+          "helper-ops": "collaborator",
+        },
+      },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(callerAgent);
+
+    const openRes = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: callerAgent.id,
+          workspaceId: callerAgent.workspaceId,
+          cwd: callerAgent.cwd,
+          reason: "create",
+          purpose: "interactive",
+          title: callerAgent.title,
+          background: false,
+          labels: callerAgent.labels,
+          metadata: callerAgent.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo } as never,
+    );
+
+    const systemPrompt = openRes?.appendSystemPrompt?.[0] ?? "";
+    expect(systemPrompt).toContain('intent="review_changes"');
+    expect(systemPrompt).toContain("changed-file list");
+    expect(systemPrompt).toContain("already-green verification");
+
+    const delegateTool = openRes!.tools!.find((t) => t.name === "team_bot_delegate")!;
+    const ctx = makeToolContext(callerAgent, harness.paseo);
+
+    await delegateTool.execute(
+      {
+        botId: "review-cto",
+        task: "Audit changed files cleanly",
+        intent: "review_changes",
+        mode: "async",
+      },
+      ctx as never,
+    );
+    const reviewDel = memoryStore
+      .listDelegationsForCaller(callerAgent.id)
+      .find((d) => d.botId === "review-cto")!;
+    const reviewMessage =
+      harness.sentMessages.find((m) => m.agentId === reviewDel.botAgentId)?.text ?? "";
+    expect(reviewMessage).toContain("[Review & Decision Protocol]");
+    expect(reviewMessage).toContain("Incremental review budget");
+    expect(reviewMessage).toContain("Do not re-run full build/test suites");
+    expect(reviewMessage).toContain("Converge within ~10-15 targeted read-only calls");
+
+    await delegateTool.execute(
+      {
+        botId: "helper-ops",
+        task: "Run regular collaborator lookup",
+        intent: "task",
+        mode: "async",
+      },
+      ctx as never,
+    );
+    const taskDel = memoryStore
+      .listDelegationsForCaller(callerAgent.id)
+      .find((d) => d.botId === "helper-ops")!;
+    const taskMessage =
+      harness.sentMessages.find((m) => m.agentId === taskDel.botAgentId)?.text ?? "";
+    expect(taskMessage).not.toContain("[Review & Decision Protocol]");
+    expect(taskMessage).not.toContain("Incremental review budget");
+    expect(taskMessage).not.toContain("Do not re-run full build/test suites");
+  });
+});

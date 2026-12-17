@@ -1,12 +1,17 @@
-<img src="../assets/logo.svg" width="64" height="64" alt="Team Collab logo">
+<img src="../assets/logo.svg" width="64" height="64" alt="Team Collab & Bots logo">
 
-# Team Collab: User Guide
+# Team Collab & Bots: User Guide
 
-The operational reference for every Team Collab feature. For installation and architecture boundaries, see the [README](../README.md).
+The operational reference for every **Team Collab & Bots** (plugin ID: `team-collab`) feature. For installation and architecture boundaries, see the [README](../README.md).
+
+> **Two Pillars in One Plugin**:
+>
+> 1. **Autonomous Team Bots (§8)**: Role-specialized bots (`BotDock`, `ThreadPicker`, `InboxSheet`, 5-Tab Workbench, multi-bot delegation `@cto`/`@ops`, persistent composer chips & `+ Bot` attach).
+> 2. **Human Team Workspaces & Governance (§1–§7)**: Member ownership, Git worktree isolation, handoff flow boards, live triage, SQLite usage ledger, and per-member voice alerts.
 
 ## 1. Setting Up Your Team Roster and Policies
 
-Open **Settings → Plugins → Team Collab** (or run Command Center → `team-collab-open-settings`).
+Open **Settings → Plugins → Team Collab & Bots** (or run Command Center → `team-collab-open-settings`).
 
 ### Member Roster (`team-collab` host settings)
 
@@ -30,7 +35,7 @@ Open **Settings → Plugins → Team Collab** (or run Command Center → `team-c
 
 ## 2. Claiming Workspaces and Worktree Isolation
 
-- **When creating a workspace**: Use the **Workspace Owner** picker on the New Workspace screen. If `enforceWorktreeOnCreate` is enabled and the project is a Git repo with commits, Team Collab enforces `worktree` isolation and configures worktree-local Git identity (`extensions.worktreeConfig`).
+- **When creating a workspace**: Use the **Workspace Owner** picker on the New Workspace screen. If `enforceWorktreeOnCreate` is enabled and the project is a Git repo with commits, the plugin enforces `worktree` isolation and configures worktree-local Git identity (`extensions.worktreeConfig`).
 - **In an existing workspace**:
   - Click the owner badge in the workspace header or the **Unclaimed** composer pill to assign a member or `system-bot`.
   - Or use the slash command `/iam @alice` (or `/iam clear` / `/iam none` to unassign).
@@ -77,12 +82,12 @@ Open **Team Hub** via the sidebar footer or Command Center (`team-collab-open-us
 
 - **Live Triage**: Tracks per-`(readerKey, agentId)` read watermarks, acknowledged issue fingerprints, and 1-hour snoozes. Flags `waiting_permission`, `looping` (repeated identical tool calls), `stuck`, `waiting_input`, and `failed` turns, with estimated Prompt Cache warmth countdowns.
 - **In-Place Actions**: Approve or deny eligible permission requests directly from Triage. Persistent grants (`always` / `session` / `workspace`) and cross-member interventions require explicit inline confirmation and are recorded in the Audit Log.
-- **Usage Ledger & `models.dev` Pricing**: Aggregates per-turn token counts, cache read/write tokens, estimated USD cost, stop classifications, and redacted summaries across online hosts, with CSV/JSON export. When an agent reports token usage without `totalCostUsd`, Team Collab automatically estimates cost using the daemon-cached `models.dev` catalog (`models-dev-cache.json`, 24h TTL, configurable endpoint & custom price overrides under **Settings → Plugins → Team Collab**), and provides an inline **Model Pricing** lookup panel and **Backfill $0** action in the ledger toolbar.
+- **Usage Ledger & `models.dev` Pricing**: Aggregates per-turn token counts, cache read/write tokens, estimated USD cost, stop classifications, and redacted summaries across online hosts, with CSV/JSON export. When an agent reports token usage without `totalCostUsd`, the plugin automatically estimates cost using the daemon-cached `models.dev` catalog (`models-dev-cache.json`, 24h TTL, configurable endpoint & custom price overrides under **Settings → Plugins → Team Collab & Bots**), and provides an inline **Model Pricing** lookup panel and **Backfill $0** action in the ledger toolbar.
 - **Audit Log**: Records permission decisions, handoffs, cross-host migrations, and attribution guard blocks with CSV/JSON export.
 
 ## 7. Sound Alerts, Voice-by-Owner, and Task Rules
 
-Configure under **Settings → Plugins → Team Collab** (or use Command Center / `/sound`).
+Configure under **Settings → Plugins → Team Collab & Bots** (or use Command Center / `/sound`).
 
 - **11 Built-In Event Categories**:
   - **Waiting (6)**: Tool/mode approval (`waiting.permission_tool`), High-risk or persistent approval (`waiting.permission_high_risk`), Plan approval (`waiting.permission_plan`), Question modal (`waiting.question_modal`), Trailing question (`waiting.asks_user`), and Handoff / changes requested (`waiting.handoff`).
@@ -97,12 +102,35 @@ Configure under **Settings → Plugins → Team Collab** (or use Command Center 
   - Workspace slash command: `/sound`, `/sound mute`, `/sound unmute`, `/sound dnd 30m|1h|off`, `/sound ws mute|unmute|reset|<packId>`.
   - Workspace Header Popover and Sidebar Row Menu quick toggles for per-workspace mute or pack override.
 
-## 8. Where Data Is Stored
+## 8. Team Bots (Orchestration, Ops, Notifications, and Guardrails)
+
+Pin personal or team-shared **Team Bots** in the floating dock at the top of the Team Sidebar (`team-collab-workspaces`). Bots are hosted in isolated directories under `<PASEO_HOME>/plugin-data/team-collab/bots/` and remain hidden from normal workspace lists.
+
+- **Dynamic Bot Dock & Avatars**: No fixed slots—an empty dock displays a compact one-line starter strip (**Conductor**, **Ops**, **Messenger**, or custom). Choose from 3 built-in SVG presets, custom colors, Emoji, Lucide icons, or uploaded images (`<= 256 KB`, validated by image magic bytes). Multi-host setups aggregate bots across connected hosts with host color dots.
+- **Personal vs. Team Scope**:
+  - `personal`: Visible and usable exclusively by `ownerMemberId`; turn spend counts toward that member.
+  - `team`: Shared host-wide or scoped to `teamSlug`; team chat auto-prefixes messages with `[from @memberId]`, while configuration edits remain restricted to owner and `maintainerMemberIds`.
+- **Soul, Dual Memory & MCP Registry**:
+  - `SOUL.md` defines persona and boundaries; `MEMORY.md` + `memory/*.md` are indexed with SQLite FTS5 (`bot_memory_read`, `bot_memory_write`, `bot_memory_search`).
+  - Supports `local`, `mcp` (external Memory MCP), or `hybrid` memory modes. Host MCP templates keep credentials isolated in `secrets.json` (`botSecrets`), never returned in plaintext over RPC.
+- **Skills, Built-In Tools & Webhooks**:
+  - Attach discovered host `SKILL.md` skills (`~/.agents/skills`, `~/.claude/skills`, etc.) or manage per-bot private skills under `skills/<id>/SKILL.md`.
+  - Toggle built-in tool groups (`orchestration`, `ops`, `notify`) covering workspace/agent listing, task dispatch, workspace handoff, live triage, usage/audit queries, in-app + sound teammate alerts, and outbound Webhooks (**Feishu** with optional HMAC signing, **DingTalk**, **WeCom**, **Slack**, **Generic JSON**).
+- **Triggers, `/bot` & Guardrails**:
+  - Invoke or message bots from any workspace via `/bot [list | <name> [message]]` or Command Center (`team-collab-open-bots`).
+  - Configure interval/cron schedules with quiet hours and plugin event subscriptions (`handoff.*`, `triage.live_issue`, `turn.failed`, `turn.pr_created`, `budget.alert`) with cooldown and anti-recursion guards.
+  - Enforce project allowlists (`allowedProjectKeys`), write confirmation policies (`confirm` vs `auto`), daily USD caps, and hourly auto-run limits with automatic circuit-breaker pause and manual **Resume**.
+- **Workbench Persistence, Quick Chips & Multi-Bot Attach**:
+  - Reopening a Bot restores its last active thread, unsent per-thread drafts (LRU-50), inspector tab, and split width under `sidebar-device-prefs`.
+  - Switch models or write policies directly from persistent composer chips, jump to the underlying native agent chat from the `⋯` menu, or attach other host bots via `+ Bot` (`@handle` pills) before sending.
+
+## 9. Where Data Is Stored
 
 | Scope                  | Location                                                       | Contents                                                                      |
 | :--------------------- | :------------------------------------------------------------- | :---------------------------------------------------------------------------- |
 | **Per Host (Daemon)**  | Paseo `host` settings (`team-collab`)                          | Member roster (non-secret fields), policy toggles, retention, daily budgets.  |
-| **Per Host (Secrets)** | `<PASEO_HOME>/plugin-data/team-collab/secrets.json` (`0600`)   | Member SSH key paths and Git/forge tokens (never returned in plaintext).      |
-| **Per Host (SQLite)**  | `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite` (`0600`)   | Usage turns, daily rollups, read receipts, handoffs, annotations, audit logs. |
+| **Per Host (Secrets)** | `<PASEO_HOME>/plugin-data/team-collab/secrets.json` (`0600`)   | Member SSH/Git tokens plus bot & MCP secret credentials (`botSecrets`).       |
+| **Per Host (SQLite)**  | `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite` (`0600`)   | Usage turns (including `bot:<id>`), daily rollups, handoffs, and audit logs.  |
+| **Per Host (Bots)**    | `<PASEO_HOME>/plugin-data/team-collab/bots/` (`0600` / `0700`) | `bots-registry.json`, `bots.sqlite` (threads, FTS5 memory, runs), `<botId>/`. |
 | **Per Host (Views)**   | `<PASEO_HOME>/plugin-data/team-collab/saved-views.json`        | Team-shared sidebar Saved Views.                                              |
-| **Per Device (App)**   | Paseo `device` settings (`sidebar-device-prefs`) + local state | Active identity pick, sidebar grouping/sorting/density/pinned preferences.    |
+| **Per Device (App)**   | Paseo `device` settings (`sidebar-device-prefs`) + local state | Active identity, sidebar grouping/density/pins, and Bot Dock order/collapse.  |

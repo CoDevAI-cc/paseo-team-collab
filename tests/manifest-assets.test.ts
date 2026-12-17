@@ -4,10 +4,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  BotRuntimeSummarySchema,
   CacheWarmthEntrySchema,
   RosterMemberStatusSchema,
   SavedSidebarViewSchema,
   teamCollabAuditQueryRpc,
+  teamCollabBotsBrainReadRpc,
   teamCollabHandoffCrossHostProbeRpc,
   teamCollabHandoffDetailRpc,
   teamCollabSidebarSnapshotRpc,
@@ -16,10 +18,12 @@ import {
 } from "../shared/contracts.js";
 import {
   buildShowcaseAuditOutput,
+  buildShowcaseBotBrain,
   buildShowcaseCrossHostProbe,
   buildShowcaseSidebarSnapshot,
   buildShowcaseTriageSnapshot,
   buildShowcaseUsageOutput,
+  SHOWCASE_BOTS,
   SHOWCASE_CACHE_WARMTH,
   SHOWCASE_HANDOFF_DETAIL,
   SHOWCASE_HOSTS,
@@ -181,6 +185,12 @@ describe("manifest, assets, version, and overview compliance", () => {
       ).not.toThrow();
       expect(() =>
         teamCollabAuditQueryRpc.output.parse(buildShowcaseAuditOutput(host.serverId)),
+      ).not.toThrow();
+    }
+    for (const botSummary of SHOWCASE_BOTS) {
+      expect(() => BotRuntimeSummarySchema.parse(botSummary)).not.toThrow();
+      expect(() =>
+        teamCollabBotsBrainReadRpc.output.parse(buildShowcaseBotBrain(botSummary.bot.id)),
       ).not.toThrow();
     }
   });

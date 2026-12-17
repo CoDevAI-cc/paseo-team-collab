@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type {
   PluginHookAgent,
   PluginHookContext,
@@ -360,7 +360,7 @@ describe("AttributionGuard & command classifier", () => {
     // 3. Empty git repository with no HEAD commit -> untouched
     const emptyGitDir = path.join(tempRoot, "empty-git");
     fs.mkdirSync(emptyGitDir);
-    git(emptyGitDir, ["init"]);
+    git(emptyGitDir, ["init", "-b", "main"]);
     const emptyGitRes = await guard.handleWorkspaceCreateBefore(
       {
         request: {

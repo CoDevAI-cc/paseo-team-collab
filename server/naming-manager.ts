@@ -10,6 +10,7 @@ import type {
   PluginHookPayload,
   PluginHookResult,
 } from "@getpaseo/plugin/server";
+import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
 import {
   buildFallbackSemanticSlots,
   buildNamingExtractionPrompt,
@@ -659,7 +660,10 @@ export class NamingManager {
     if (paseo?.providers?.snapshot) {
       try {
         const snap = await paseo.providers.snapshot();
-        for (const entry of snap?.entries ?? []) {
+        const entries = extractProviderSnapshotEntries(
+          snap as Parameters<typeof extractProviderSnapshotEntries>[0],
+        );
+        for (const entry of entries) {
           const provId = asNonEmptyString((entry as { provider?: string }).provider);
           if (!provId) continue;
           const provLabel = asNonEmptyString((entry as { label?: string }).label) ?? provId;

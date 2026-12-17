@@ -80,7 +80,7 @@ describe("GitConfigurator (real git init + git worktree)", () => {
 
     const emptyRepo = path.join(tempRoot, "empty-repo");
     fs.mkdirSync(emptyRepo);
-    git(emptyRepo, ["init"]);
+    git(emptyRepo, ["init", "-b", "main"]);
     expect(await configurator.inspectGitDirectory(emptyRepo)).toMatchObject({
       isGitRepo: true,
       isWorktree: false,

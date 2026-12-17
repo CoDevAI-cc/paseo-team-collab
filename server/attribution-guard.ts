@@ -11,6 +11,7 @@ import type {
 import {
   createSystemBotOwnerMetadata,
   formatTeamWorkspaceLabel,
+  isInternalBotWorkspaceRecord,
   isTeamWorkspaceLabel,
   MEMBER_ID_PATTERN,
   normalizeTeamSlug,
@@ -1219,7 +1220,7 @@ export class AttributionGuard {
         const listed = await paseo.workspaces.list!();
         const labelRepairTasks: Array<Promise<void>> = [];
         for (const entry of listed.entries ?? []) {
-          if (entry.archivingAt) {
+          if (entry.archivingAt || isInternalBotWorkspaceRecord(entry)) {
             this.forgetWorkspace(entry.id);
             continue;
           }

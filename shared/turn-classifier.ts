@@ -47,6 +47,28 @@ const SK_KEY_RE = /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}\b/g;
 const GITHUB_TOKEN_RE = /\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})\b/g;
 const GITLAB_TOKEN_RE = /\bglpat-[A-Za-z0-9_-]{16,}\b/g;
 const URL_EMBEDDED_CREDS_RE = /\b(https?:\/\/)([^/\s@:]+):([^/\s@]+)@([^\s]+)/gi;
+const INLINE_PASSWORD_RE =
+  /((?:临时初始密码|初始密码|临时密码|默认密码|新密码|登录密码|密码|initial\s+password|temp(?:orary)?\s+password|default\s+password|new\s+password|password|passwd)(?:\*{1,2}|["'`])?\s*[:：=](?:\*{1,2}(?=\s|["'`]))?\s*(["'`]?))([A-Za-z0-9!@#$%^&*_+=?.:~/-]{6,})(\2)/gi;
+const NON_SECRET_PASSWORD_WORDS = new Set([
+  "[redacted]",
+  "empty",
+  "none",
+  "null",
+  "true",
+  "false",
+  "required",
+  "optional",
+  "default",
+  "enabled",
+  "disabled",
+  "unchanged",
+  "changed",
+  "missing",
+  "invalid",
+  "placeholder",
+  "configured",
+  "unset",
+]);
 
 export function redactSecrets(raw: string): string {
   if (!raw) {
@@ -58,7 +80,17 @@ export function redactSecrets(raw: string): string {
     .replace(SK_KEY_RE, "[REDACTED_KEY]")
     .replace(GITHUB_TOKEN_RE, "[REDACTED_TOKEN]")
     .replace(GITLAB_TOKEN_RE, "[REDACTED_TOKEN]")
-    .replace(URL_EMBEDDED_CREDS_RE, "$1[REDACTED]@$4");
+    .replace(URL_EMBEDDED_CREDS_RE, "$1[REDACTED]@$4")
+    .replace(
+      INLINE_PASSWORD_RE,
+      (full, prefix: string, _openQuote: string, token: string, closeQuote: string) => {
+        const normalized = token.replace(/[.:?!]+$/, "").toLowerCase();
+        if (NON_SECRET_PASSWORD_WORDS.has(normalized)) {
+          return full;
+        }
+        return `${prefix}[REDACTED]${closeQuote}`;
+      },
+    );
 }
 
 export function truncateCodePoints(text: string, maxCodePoints: number): string {
@@ -519,6 +551,7 @@ export function extractMessageText(item: Record<string, unknown>): string | null
 
 export interface ExtractedTurnArtifacts {
   promptPreview: string | null;
+  promptExtractText: string | null;
   assistantText: string | null;
   resultSummary: string | null;
   changedFiles: ChangedFilesSummary | null;
@@ -642,6 +675,7 @@ export function extractTurnArtifacts(
 
   return {
     promptPreview: sanitizeTextPreview(latestUserText, 100),
+    promptExtractText: sanitizeTextPreview(latestUserText, 400),
     assistantText: finalAssistantText,
     resultSummary: sanitizeTextPreview(finalAssistantText, 240, { stripMarkdown: true }),
     changedFiles,

@@ -69,6 +69,19 @@ export interface EmitLiveIssueAlertParams extends SoundAlertContextMetadata {
   liveIssue: LiveIssue;
 }
 
+export interface EmitBotNotificationAlertParams {
+  hostId: string;
+  hostLabel?: string | null;
+  botId: string;
+  botName: string;
+  agentId?: string | null;
+  targetMemberId?: string | null;
+  targetTeamSlug?: string | null;
+  severity: "info" | "warning" | "urgent";
+  title: string;
+  occurredAt?: string;
+}
+
 function resolveOwnerKind(owner: WorkspaceOwnerMetadata | null | undefined): SoundAlertOwnerKind {
   if (!owner) {
     return "unclaimed";
@@ -287,6 +300,55 @@ export class SoundAlertHub {
         occurredAt: params.occurredAt ?? liveIssue.detectedAt,
       }),
       liveIssueKind: liveIssue.kind,
+    };
+    return this.emit(payload) ? payload : null;
+  }
+
+  emitBotNotificationAlert(params: EmitBotNotificationAlertParams): SoundAlertEventPayload | null {
+    const seq = ++this.anonSeq;
+    const eventId = `bot_notify:${params.botId}:${seq}`;
+    const owner: WorkspaceOwnerMetadata = {
+      kind: "bot",
+      id: `bot:${params.botId}`,
+      name: params.botName,
+      email: `${params.botId}@bot.local`,
+      assignedAt: params.occurredAt ?? new Date(this.now()).toISOString(),
+    };
+    const hasSpecificTarget = Boolean(params.targetMemberId || params.targetTeamSlug);
+    const useWaitingHandoff = hasSpecificTarget || params.severity === "info";
+
+    if (useWaitingHandoff) {
+      let targetKind: "member" | "team" = "member";
+      if (params.targetTeamSlug && !params.targetMemberId) {
+        targetKind = "team";
+      }
+      const payload: SoundAlertEventPayload = {
+        ...this.buildBasePayload(eventId, "waiting.handoff", {
+          hostId: params.hostId,
+          hostLabel: params.hostLabel,
+          agentId: params.agentId ?? null,
+          agentTitle: `${params.botName}: ${params.title}`,
+          owner,
+          occurredAt: params.occurredAt,
+        }),
+        handoffStatus: "handed_off",
+        handoffTargetKind: targetKind,
+        handoffTargetId: params.targetMemberId ?? null,
+        handoffTargetTeamId: params.targetTeamSlug ?? null,
+      };
+      return this.emit(payload) ? payload : null;
+    }
+
+    const payload: SoundAlertEventPayload = {
+      ...this.buildBasePayload(eventId, "task.live_issue", {
+        hostId: params.hostId,
+        hostLabel: params.hostLabel,
+        agentId: params.agentId ?? null,
+        agentTitle: `${params.botName}: ${params.title}`,
+        owner,
+        occurredAt: params.occurredAt,
+      }),
+      liveIssueKind: params.severity === "urgent" ? "stuck" : "looping",
     };
     return this.emit(payload) ? payload : null;
   }

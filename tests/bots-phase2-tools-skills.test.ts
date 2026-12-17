@@ -1,0 +1,2109 @@
+// @vitest-environment node
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { PluginHookContext } from "@getpaseo/plugin/server";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { AttributionGuard } from "../server/attribution-guard.js";
+import { BotMemoryStore, buildBotPromptInstructions } from "../server/bot-memory.js";
+import { BotNotifier, formatWebhookPayload, validateWebhookUrl } from "../server/bot-notifier.js";
+import { BotRuntime } from "../server/bot-runtime.js";
+import { BotScheduler } from "../server/bot-scheduler.js";
+import {
+  discoverHostSkills,
+  parseSkillFrontmatter,
+  resolveBotSkills,
+} from "../server/bot-skills.js";
+import { BotStore } from "../server/bot-store.js";
+import { createBotBuiltinTools } from "../server/bot-tools.js";
+import { CacheWarmthInspector } from "../server/cache-warmth.js";
+import { GitConfigurator } from "../server/git-configurator.js";
+import { SecretStore } from "../server/secret-store.js";
+import { SoundAlertHub } from "../server/sound-alert-hub.js";
+import { TriageMonitor } from "../server/triage-monitor.js";
+import { UsageLedger } from "../server/usage-ledger.js";
+import {
+  DEFAULT_BOT_GUARDRAILS,
+  DEFAULT_TEAM_COLLAB_SETTINGS,
+  extractDurablePreferenceCandidate,
+  parseBotSlashArgs,
+  TEAM_BOT_WORKBENCH_SCREEN_ID,
+  TEAM_COLLAB_BOT_ID_META_KEY,
+  TEAM_COLLAB_OWNER_META_KEY,
+  type BotTriggerRunRecord,
+  type SoundAlertEventPayload,
+} from "../shared/contracts.js";
+
+describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => {
+  let tmpDir: string;
+  let hostSkillRoot: string;
+  let secretStore: SecretStore;
+  let botStore: BotStore;
+  let memoryStore: BotMemoryStore;
+  let usageLedger: UsageLedger;
+  let triageMonitor: TriageMonitor;
+  let attributionGuard: AttributionGuard;
+  let soundAlertHub: SoundAlertHub;
+  let botNotifier: BotNotifier;
+  let runtime: BotRuntime;
+  let sentNotifications: Array<{ title: string; body: string; open?: unknown; data?: unknown }>;
+  let fetchedWebhooks: Array<{ url: string; body: Record<string, unknown> }>;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-bot-p2-"));
+    hostSkillRoot = path.join(tmpDir, "host-skills");
+    fs.mkdirSync(path.join(hostSkillRoot, "release-gate"), { recursive: true });
+    fs.writeFileSync(
+      path.join(hostSkillRoot, "release-gate", "SKILL.md"),
+      "---\nname: Release Gate\ndescription: Verify tests and packaging before tagging\n---\n\nAlways run npm run pack:check.\n",
+      "utf8",
+    );
+
+    // Symlink escaping hostSkillRoot must be ignored
+    const outsideSkill = path.join(tmpDir, "outside-skill");
+    fs.mkdirSync(outsideSkill, { recursive: true });
+    fs.writeFileSync(path.join(outsideSkill, "SKILL.md"), "---\nname: Outside\n---\nLeak", "utf8");
+    try {
+      fs.symlinkSync(outsideSkill, path.join(hostSkillRoot, "escaped-link"));
+    } catch {
+      // Ignore if symlink creation is unsupported in restricted environments
+    }
+
+    secretStore = new SecretStore({ dataDir: tmpDir });
+    botStore = new BotStore({ dataDir: tmpDir });
+    memoryStore = new BotMemoryStore(botStore);
+    usageLedger = new UsageLedger({
+      dataDir: tmpDir,
+      getRetentionDays: () => 30,
+      getAuditRetentionDays: () => 90,
+    });
+    const cacheWarmth = new CacheWarmthInspector();
+    triageMonitor = new TriageMonitor({
+      usageLedger,
+      cacheWarmth,
+      getPolicies: () => ({ ...DEFAULT_TEAM_COLLAB_SETTINGS }),
+    });
+    const gitConfigurator = new GitConfigurator({ secretStore });
+    attributionGuard = new AttributionGuard({
+      secretStore,
+      gitConfigurator,
+      getPolicies: () => ({ ...DEFAULT_TEAM_COLLAB_SETTINGS }),
+      getSettingsMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+        { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    soundAlertHub = new SoundAlertHub();
+
+    sentNotifications = [];
+    fetchedWebhooks = [];
+    botNotifier = new BotNotifier({
+      secretStore,
+      soundAlertHub,
+      notifications: {
+        send: async (input) => {
+          sentNotifications.push(input);
+          return { status: "sent", notificationId: `notif_${sentNotifications.length}` };
+        },
+      },
+      fetchImpl: async (url, init) => {
+        fetchedWebhooks.push({
+          url: String(url),
+          body: JSON.parse(init?.body ?? "{}") as Record<string, unknown>,
+        });
+        return { ok: true, status: 200, text: async () => "ok" };
+      },
+    });
+
+    runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+        { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
+      ],
+      usageLedger,
+      triageMonitor,
+      attributionGuard,
+      botNotifier,
+      hostSkillRoots: [hostSkillRoot],
+    });
+  });
+
+  afterEach(() => {
+    soundAlertHub.dispose();
+    triageMonitor.dispose();
+    usageLedger.close();
+    memoryStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("parses /bot slash arguments across open, list, and send forms", () => {
+    expect(parseBotSlashArgs("")).toEqual({ kind: "open_first" });
+    expect(parseBotSlashArgs("list")).toEqual({ kind: "list" });
+    expect(parseBotSlashArgs("@conductor")).toEqual({ kind: "open", botQuery: "conductor" });
+    expect(parseBotSlashArgs("ops check pending permissions")).toEqual({
+      kind: "send",
+      botQuery: "ops",
+      text: "check pending permissions",
+    });
+  });
+
+  it("validates webhook SSRF guards and formats Feishu/DingTalk/WeCom/Slack/Generic payloads", () => {
+    expect(() => validateWebhookUrl("file:///etc/passwd")).toThrow();
+    expect(() => validateWebhookUrl("http://169.254.169.254/latest")).toThrow();
+    expect(() => validateWebhookUrl("http://insecure.example/hook")).toThrow();
+    expect(() => validateWebhookUrl("https://169.254.169.254/hook")).toThrow();
+    expect(validateWebhookUrl("https://open.feishu.cn/open-apis/bot/v2/hook/abc").hostname).toBe(
+      "open.feishu.cn",
+    );
+
+    const feishu = formatWebhookPayload("feishu", {
+      botName: "Conductor",
+      hostId: "m4",
+      title: "Release Ready",
+      body: "All checks green",
+      severity: "info",
+      targets: ["@alice"],
+      signingSecret: "sec_123",
+    });
+    expect(feishu.msg_type).toBe("post");
+    expect(typeof feishu.sign).toBe("string");
+    expect(typeof feishu.timestamp).toBe("string");
+
+    expect(
+      formatWebhookPayload("dingtalk", {
+        botName: "Ops",
+        hostId: "m4",
+        title: "Alert",
+        body: "Disk high",
+        severity: "urgent",
+        targets: ["@team:infra"],
+      }).msgtype,
+    ).toBe("markdown");
+    expect(
+      formatWebhookPayload("wecom", {
+        botName: "Ops",
+        hostId: "m4",
+        title: "Alert",
+        body: "Disk high",
+        severity: "urgent",
+        targets: [],
+      }).msgtype,
+    ).toBe("markdown");
+    expect(
+      formatWebhookPayload("slack", {
+        botName: "Messenger",
+        hostId: "m4",
+        title: "PR Merged",
+        body: "#42",
+        severity: "info",
+        targets: [],
+      }).text,
+    ).toContain("PR Merged");
+  });
+
+  it("discovers host SKILL.md safely, manages private skills, and enforces tool guardrails & webhooks", async () => {
+    expect(parseSkillFrontmatter("# Heading\nFirst useful line\n", "fallback")).toEqual({
+      name: "fallback",
+      description: "First useful line",
+    });
+
+    const hostSkills = discoverHostSkills([hostSkillRoot]);
+    expect(hostSkills.map((s) => s.id)).toEqual(["release-gate"]);
+
+    const sentPrompts: Array<{ agentId: string; text: string }> = [];
+    const createdAgents: Array<{ wsId: string; prompt?: string }> = [];
+    const metadataPatches = new Map<string, Record<string, unknown>>();
+
+    const mockWorkspaces = [
+      {
+        id: "ws_storefront",
+        name: "Storefront Checkout",
+        projectId: "storefront",
+        projectName: "storefront",
+        branch: "feat/checkout",
+        workspaceDirectory: "/tmp/storefront",
+        background: false,
+        archivingAt: null,
+        metadata: {},
+      },
+      {
+        id: "ws_secret",
+        name: "Private Payments",
+        projectId: "secret-repo",
+        projectName: "secret-repo",
+        branch: "main",
+        workspaceDirectory: "/tmp/secret-repo",
+        background: false,
+        archivingAt: null,
+        metadata: {},
+      },
+      {
+        id: "ws_bot_internal",
+        name: "Bot Dir",
+        projectId: "bots",
+        workspaceDirectory: "/tmp/bot",
+        background: false,
+        archivingAt: null,
+        metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "conductor" },
+      },
+    ];
+
+    const mockAgents = [
+      {
+        agent: {
+          id: "ag_allowed",
+          title: "Frontend Worker",
+          workspaceId: "ws_storefront",
+          provider: "claude",
+          status: "idle",
+          cwd: "/tmp/storefront",
+          background: false,
+          metadata: {},
+        },
+      },
+      {
+        agent: {
+          id: "ag_forbidden",
+          title: "Payments Worker",
+          workspaceId: "ws_secret",
+          provider: "claude",
+          status: "idle",
+          cwd: "/tmp/secret-repo",
+          background: false,
+          metadata: {},
+        },
+      },
+      {
+        agent: {
+          id: "ag_bot_1",
+          title: "Conductor",
+          workspaceId: null,
+          provider: "claude",
+          status: "idle",
+          cwd: path.join(tmpDir, "bots", "conductor"),
+          background: false,
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "conductor" },
+        },
+      },
+    ];
+
+    const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      workspaces: {
+        list: async () => ({
+          entries: mockWorkspaces,
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: (wsId: string) => {
+          const found = mockWorkspaces.find((w) => w.id === wsId) ?? null;
+          return {
+            refresh: async () => found,
+            current: () => found,
+            setMetadata: async (patch: Record<string, unknown>) => {
+              metadataPatches.set(wsId, patch);
+            },
+            agents: {
+              create: async (opts: { prompt?: string }) => {
+                createdAgents.push({ wsId, prompt: opts.prompt });
+                return { id: "ag_spawned_1" };
+              },
+            },
+          };
+        },
+      },
+      agents: {
+        list: async () => ({
+          entries: mockAgents,
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        create: async () => ({ id: "ag_bot_1" }),
+        ref: (agentId: string) => {
+          const found = mockAgents.find((a) => a.agent.id === agentId)?.agent ?? null;
+          return {
+            refresh: async () => (found ? { agent: found, project: null } : null),
+            current: () => found,
+            send: async (text: string) => {
+              sentPrompts.push({ agentId, text });
+            },
+            archive: async () => ({ archivedAt: new Date().toISOString() }),
+          };
+        },
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    await runtime.createBot(
+      {
+        id: "conductor",
+        name: "Conductor",
+        templateId: "conductor",
+        scope: "team",
+        actorMemberId: "jerry",
+        enabledHostSkillIds: ["release-gate"],
+        enabledBuiltinToolGroups: ["orchestration", "ops", "notify"],
+        webhooks: [
+          {
+            id: "feishu-main",
+            name: "Core Feishu",
+            provider: "feishu",
+            urlSecretKey: "bot:conductor:webhook:feishu-main",
+            enabled: true,
+          },
+        ],
+        inlineSecretValues: {
+          "bot:conductor:webhook:feishu-main": "https://open.feishu.cn/open-apis/bot/v2/hook/test",
+        },
+        guardrails: {
+          dailyBudgetUsd: 5,
+          maxAutoRunsPerHour: 12,
+          eventCooldownSec: 60,
+          writePolicy: "confirm",
+          allowedProjectKeys: ["storefront"],
+          pausedByGuardrail: false,
+        },
+      },
+      mockPaseo,
+    );
+
+    // Unauthorized edit rejected for private skill
+    expect(() =>
+      runtime.savePrivateSkill({
+        botId: "conductor",
+        actorMemberId: "alice",
+        skillId: "custom-check",
+        markdown: "---\nname: Custom Check\n---\nBody",
+      }),
+    ).toThrow(/Permission denied/);
+
+    const savedSkill = runtime.savePrivateSkill({
+      botId: "conductor",
+      actorMemberId: "jerry",
+      skillId: "custom-check",
+      markdown:
+        "---\nname: Custom Check\ndescription: Checks canary logs\n---\nInspect canary logs.",
+    });
+    expect(savedSkill.skills.map((s) => `${s.source}:${s.id}:${s.enabled}`)).toEqual([
+      "host:release-gate:true",
+      "private:custom-check:true",
+    ]);
+
+    const brain = runtime.readBrain({ botId: "conductor", actorMemberId: "jerry" });
+    expect(brain.skills).toHaveLength(2);
+    expect(brain.recentRuns satisfies BotTriggerRunRecord[]).toEqual([]);
+
+    // Inject tools & skills on agent.open.before
+    const openRes = await runtime.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: "ag_bot_1",
+          workspaceId: null,
+          provider: "claude",
+          cwd: botStore.resolveBotDir("conductor"),
+          reason: "resume",
+          purpose: "interactive",
+          title: "Conductor",
+          background: false,
+          labels: {},
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "conductor" },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: mockPaseo, signal: new AbortController().signal },
+    );
+    expect(openRes?.appendSystemPrompt?.[0]).toContain("[Bot Skills]");
+    expect(openRes?.appendSystemPrompt?.[0]).toContain("Release Gate");
+    expect(openRes?.appendSystemPrompt?.[0]).toContain("Custom Check");
+    expect(openRes?.appendSystemPrompt?.[0]).toContain("[Bot Guardrails]");
+    expect(openRes?.appendSystemPrompt?.[0]).toContain("storefront");
+
+    const toolsByName = new Map(openRes?.tools.map((t) => [t.name, t]));
+    expect(Array.from(toolsByName.keys())).toEqual(
+      expect.arrayContaining([
+        "bot_memory_read",
+        "bot_memory_write",
+        "bot_memory_search",
+        "bot_list_workspaces",
+        "bot_list_agents",
+        "bot_dispatch_agent",
+        "bot_handoff_workspace",
+        "bot_triage_summary",
+        "bot_usage_summary",
+        "bot_audit_recent",
+        "bot_notify_teammates",
+      ]),
+    );
+
+    const toolCtx = {
+      agent: mockAgents[2]!.agent as never,
+      paseo: mockPaseo,
+      signal: new AbortController().signal,
+    };
+
+    // AllowedProjectKeys strictly filters workspaces & agents (and hides bots)
+    const wsRes = await toolsByName.get("bot_list_workspaces")!.execute({ limit: 20 }, toolCtx);
+    expect(
+      (wsRes.structuredContent as { workspaces: Array<{ id: string }> }).workspaces.map(
+        (w) => w.id,
+      ),
+    ).toEqual(["ws_storefront"]);
+
+    const agRes = await toolsByName.get("bot_list_agents")!.execute({ limit: 20 }, toolCtx);
+    expect(
+      (agRes.structuredContent as { agents: Array<{ id: string }> }).agents.map((a) => a.id),
+    ).toEqual(["ag_allowed"]);
+
+    // writePolicy: "confirm" refuses unconfirmed dispatch
+    const unconfirmedRes = await toolsByName.get("bot_dispatch_agent")!.execute(
+      {
+        action: "send",
+        agentId: "ag_allowed",
+        prompt: "Run unit tests",
+        confirmed: false,
+      },
+      toolCtx,
+    );
+    expect(unconfirmedRes.structuredContent).toEqual({ confirmationRequired: true });
+    expect(sentPrompts).toHaveLength(0);
+
+    // Out-of-scope target blocked even when confirmed=true
+    const outOfScopeRes = await toolsByName.get("bot_dispatch_agent")!.execute(
+      {
+        action: "send",
+        agentId: "ag_forbidden",
+        prompt: "Read secret logs",
+        confirmed: true,
+      },
+      toolCtx,
+    );
+    expect(outOfScopeRes.isError).toBe(true);
+    expect(sentPrompts).toHaveLength(0);
+
+    // Confirmed in-scope dispatch succeeds & records audit
+    const confirmedRes = await toolsByName.get("bot_dispatch_agent")!.execute(
+      {
+        action: "send",
+        agentId: "ag_allowed",
+        prompt: "Run vitest suite",
+        confirmed: true,
+      },
+      toolCtx,
+    );
+    expect(confirmedRes.isError).toBeUndefined();
+    expect(sentPrompts).toEqual([
+      { agentId: "ag_allowed", text: "[dispatched by bot:conductor] Run vitest suite" },
+    ]);
+
+    // Confirmed handoff succeeds inside storefront
+    const handoffRes = await toolsByName.get("bot_handoff_workspace")!.execute(
+      {
+        workspaceId: "ws_storefront",
+        targetKind: "member",
+        targetMemberId: "alice",
+        note: "Please review checkout fix",
+        confirmed: true,
+      },
+      toolCtx,
+    );
+    expect(handoffRes.isError).toBeUndefined();
+    expect(metadataPatches.has("ws_storefront")).toBe(true);
+
+    // Sound alert + Paseo notification + Feishu Webhook
+    const emittedSounds: SoundAlertEventPayload[] = [];
+    const unsubSound = soundAlertHub.addSubscriber((ev) => {
+      emittedSounds.push(ev);
+    });
+    const notifyRes = await toolsByName.get("bot_notify_teammates")!.execute(
+      {
+        targetMemberIds: ["alice"],
+        title: "Storefront Ready for QA",
+        body: "PR checks green on ws_storefront",
+        severity: "info",
+        sendWebhooks: true,
+      },
+      toolCtx,
+    );
+    unsubSound();
+    expect(notifyRes.isError).toBeUndefined();
+    expect(sentNotifications).toHaveLength(1);
+    expect(sentNotifications[0]?.open).toEqual({
+      type: "screen",
+      screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+      params: { hostId: "m4", botId: "conductor" },
+    });
+    expect(emittedSounds[0]?.eventKind).toBe("waiting.handoff");
+    expect(emittedSounds[0]?.handoffTargetId).toBe("alice");
+    expect(fetchedWebhooks).toHaveLength(1);
+    expect(fetchedWebhooks[0]?.url).toBe("https://open.feishu.cn/open-apis/bot/v2/hook/test");
+    expect(fetchedWebhooks[0]?.body.msg_type).toBe("post");
+
+    // Audit & Usage query tools return recorded bot events
+    const auditRes = await toolsByName.get("bot_audit_recent")!.execute({ limit: 10 }, toolCtx);
+    const auditEvents = (auditRes.structuredContent as { events: Array<{ action: string }> })
+      .events;
+    expect(auditEvents.map((e) => e.action)).toEqual(
+      expect.arrayContaining([
+        "bot.dispatch_agent.send",
+        "bot.handoff_workspace",
+        "bot.notify_teammates",
+      ]),
+    );
+
+    const usageRes = await toolsByName.get("bot_usage_summary")!.execute({ days: 7 }, toolCtx);
+    expect((usageRes.structuredContent as { totals: { turns: number } }).totals.turns).toBe(0);
+
+    const triageRes = await toolsByName
+      .get("bot_triage_summary")!
+      .execute({ maxItems: 10 }, toolCtx);
+    expect((triageRes.structuredContent as { items: unknown[] }).items).toEqual([]);
+
+    // Webhook test RPC & private skill delete + prompt size cap
+    const whTest = await runtime.testWebhookChannel({
+      botId: "conductor",
+      actorMemberId: "jerry",
+      channelId: "feishu-main",
+      message: "Ping test",
+    });
+    expect(whTest.ok).toBe(true);
+    expect(whTest.statusCode).toBe(200);
+
+    // Private skill uses progressive indexing by default (no 16KB prompt truncation) and caps always_load > 16KB
+    botStore.writePrivateSkill("conductor", "huge-skill", "x".repeat(20_000));
+    const progressivePrompt = resolveBotSkills(
+      runtime.readBrain({ botId: "conductor", actorMemberId: "jerry" }).bot,
+      botStore,
+      [hostSkillRoot],
+    );
+    expect(progressivePrompt.promptBlock).toContain("bot_skill_read");
+    expect(progressivePrompt.promptBlock).not.toContain("...(truncated)");
+
+    botStore.writePrivateSkill(
+      "conductor",
+      "huge-skill",
+      `---\nname: huge-skill\nalways_load: true\n---\n${"x".repeat(20_000)}`,
+    );
+    const resolvedPrompt = resolveBotSkills(
+      runtime.readBrain({ botId: "conductor", actorMemberId: "jerry" }).bot,
+      botStore,
+      [hostSkillRoot],
+    );
+    expect(resolvedPrompt.promptBlock).toContain("...(truncated)");
+    runtime.deletePrivateSkill({
+      botId: "conductor",
+      actorMemberId: "jerry",
+      skillId: "huge-skill",
+    });
+
+    const delSkill = runtime.deletePrivateSkill({
+      botId: "conductor",
+      actorMemberId: "jerry",
+      skillId: "custom-check",
+    });
+    expect(delSkill.deleted).toBe(true);
+  });
+
+  it("provides bot_manage_schedule, bot_create_workspace, and bot_assign_workspace with guardrails and audit tracking", async () => {
+    const bot = botStore.upsertBot({
+      id: "ops-guard",
+      name: "Ops Guard",
+      templateId: "ops",
+      avatar: { kind: "preset", presetId: "ops", color: "teal" },
+      scope: "personal",
+      ownerMemberId: "jerry",
+      teamSlug: null,
+      maintainerMemberIds: [],
+      primaryAgentId: "ag_ops",
+      memoryPolicy: {
+        mode: "local",
+        externalMcpIds: [],
+        autoExtractMemory: false,
+        coreMemoryMaxBytes: 8192,
+      },
+      mcpBindings: [],
+      enabledHostSkillIds: [],
+      enabledBuiltinToolGroups: ["orchestration", "ops"],
+      webhooks: [],
+      schedules: [],
+      eventSubscriptions: [],
+      guardrails: {
+        dailyBudgetUsd: 5,
+        maxAutoRunsPerHour: 12,
+        eventCooldownSec: 120,
+        writePolicy: "confirm",
+        allowedProjectKeys: ["storefront"],
+        pausedByGuardrail: false,
+      },
+      planGateEnabled: true,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    });
+
+    const prompt = buildBotPromptInstructions({
+      bot,
+      soulMarkdown: "# Ops",
+      coreMemoryMarkdown: "",
+      externalMemoryMcpNames: [],
+    });
+    expect(prompt).toContain("[Bot Tooling Conventions]");
+    expect(prompt).toContain("bot_manage_schedule");
+    expect(prompt).toContain("bot_create_workspace");
+
+    const createdWsCalls: Array<Record<string, unknown>> = [];
+    const assignedNotifications: string[] = [];
+    const workspacesById = new Map<
+      string,
+      {
+        id: string;
+        name: string;
+        projectId: string;
+        projectName: string;
+        workspaceDirectory: string;
+        metadata: Record<string, unknown>;
+        labels: string[];
+      }
+    >([
+      [
+        "wks_bot_leak",
+        {
+          id: "wks_bot_leak",
+          name: "bot-ops",
+          projectId: "prj_bot",
+          projectName: "bot-ops",
+          workspaceDirectory: "/Users/jerry/.paseo/plugin-data/team-collab/bots/ops-guard",
+          metadata: {},
+          labels: [],
+        },
+      ],
+    ]);
+
+    const mockPaseo = {
+      projects: {
+        list: async () => ({
+          projects: [
+            {
+              projectId: "prj_storefront",
+              projectDisplayName: "storefront",
+              projectRootPath: "/tmp/storefront",
+              projectKind: "git",
+            },
+            {
+              projectId: "prj_other",
+              projectDisplayName: "other-repo",
+              projectRootPath: "/tmp/other-repo",
+              projectKind: "git",
+            },
+          ],
+        }),
+      },
+      workspaces: {
+        create: async (opts: Record<string, unknown>) => {
+          createdWsCalls.push(opts);
+          const id = "wks_created_1";
+          workspacesById.set(id, {
+            id,
+            name: "Storefront CI",
+            projectId: "prj_storefront",
+            projectName: "storefront",
+            workspaceDirectory: "/tmp/storefront",
+            metadata: {},
+            labels: [],
+          });
+          return { id };
+        },
+        ref: (wsId: string) => {
+          const entry = workspacesById.get(wsId) ?? null;
+          return {
+            refresh: async () => entry,
+            current: () => entry,
+            setMetadata: async (patch: Record<string, unknown>) => {
+              if (!entry) return;
+              for (const [k, v] of Object.entries(patch)) {
+                if (v === null) delete entry.metadata[k];
+                else entry.metadata[k] = v;
+              }
+            },
+            setLabel: async (name: string, opts: { assigned: boolean }) => {
+              if (!entry) return { labels: [] };
+              if (opts.assigned && !entry.labels.includes(name)) entry.labels.push(name);
+              if (!opts.assigned) entry.labels = entry.labels.filter((l) => l !== name);
+              return { labels: entry.labels };
+            },
+          };
+        },
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const tools = createBotBuiltinTools({
+      bot,
+      hostId: "m4",
+      botStore,
+      usageLedger,
+      attributionGuard,
+      getPolicies: () => ({ enforceWorktreeOnCreate: false }),
+      onWorkspaceAssigned: (workspaceId) => {
+        assignedNotifications.push(workspaceId);
+      },
+    });
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    const ctx = {
+      agent: { id: "ag_ops" },
+      paseo: mockPaseo,
+      signal: new AbortController().signal,
+    } as unknown as Parameters<(typeof tools)[number]["execute"]>[1];
+
+    // 1. bot_manage_schedule respects confirm gate, persists schedules, pauses/resumes/deletes
+    const schedBlocked = await byName.get("bot_manage_schedule")!.execute(
+      {
+        action: "upsert",
+        label: "Daily Check",
+        kind: "cron",
+        cron: "0 9 * * *",
+        prompt: "Inspect host",
+        confirmed: false,
+      },
+      ctx,
+    );
+    expect(schedBlocked.structuredContent).toEqual({ confirmationRequired: true });
+
+    const schedUpsert = await byName.get("bot_manage_schedule")!.execute(
+      {
+        action: "upsert",
+        scheduleId: "daily-host",
+        label: "Daily Check",
+        kind: "cron",
+        cron: "0 9 * * *",
+        prompt: "Inspect host",
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(schedUpsert.isError).toBeUndefined();
+    expect(botStore.getBot("ops-guard")?.schedules).toHaveLength(1);
+    expect(botStore.getBot("ops-guard")?.schedules[0]?.cronExpr).toBe("0 9 * * *");
+
+    await byName
+      .get("bot_manage_schedule")!
+      .execute({ action: "pause", scheduleId: "daily-host", confirmed: true }, ctx);
+    expect(botStore.getBot("ops-guard")?.schedules[0]?.enabled).toBe(false);
+
+    await byName
+      .get("bot_manage_schedule")!
+      .execute({ action: "resume", scheduleId: "daily-host", confirmed: true }, ctx);
+    expect(botStore.getBot("ops-guard")?.schedules[0]?.enabled).toBe(true);
+
+    const schedList = await byName
+      .get("bot_manage_schedule")!
+      .execute({ action: "list", confirmed: false }, ctx);
+    expect((schedList.structuredContent as { schedules: unknown[] }).schedules).toHaveLength(1);
+
+    await byName
+      .get("bot_manage_schedule")!
+      .execute({ action: "delete", scheduleId: "daily-host", confirmed: true }, ctx);
+    expect(botStore.getBot("ops-guard")?.schedules).toHaveLength(0);
+
+    // 2. bot_create_workspace blocks managed bot dir & out-of-scope projects, resolves projectId allowlist & assigns owner
+    const botDirRejected = await byName.get("bot_create_workspace")!.execute(
+      {
+        path: "/Users/jerry/.paseo/plugin-data/team-collab/bots/ops-guard",
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(botDirRejected.isError).toBe(true);
+
+    const outOfScopeRejected = await byName.get("bot_create_workspace")!.execute(
+      {
+        projectId: "prj_other",
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(outOfScopeRejected.isError).toBe(true);
+
+    const createdWs = await byName.get("bot_create_workspace")!.execute(
+      {
+        projectId: "prj_storefront",
+        title: "Storefront CI",
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(createdWs.isError).toBeUndefined();
+    expect(createdWsCalls[0]).toEqual({
+      source: { kind: "directory", path: "/tmp/storefront", projectId: "prj_storefront" },
+      title: "Storefront CI",
+    });
+    expect(assignedNotifications).toEqual(["wks_created_1"]);
+
+    // 3. bot_assign_workspace rejects leaked bot directory and audits valid reassignment
+    const assignBotDirErr = await byName
+      .get("bot_assign_workspace")!
+      .execute({ workspaceId: "wks_bot_leak", memberId: "alice", confirmed: true }, ctx);
+    expect(assignBotDirErr.isError).toBe(true);
+
+    const reassigned = await byName
+      .get("bot_assign_workspace")!
+      .execute({ workspaceId: "wks_created_1", memberId: "alice", confirmed: true }, ctx);
+    expect(reassigned.isError).toBeUndefined();
+    expect((reassigned.structuredContent as { owner: { id: string } | null }).owner?.id).toBe(
+      "alice",
+    );
+
+    const auditActions = usageLedger
+      .queryAuditEvents({ limit: 20, offset: 0 })
+      .events.map((e) => e.action);
+    expect(auditActions).toEqual(
+      expect.arrayContaining([
+        "bot.schedule.upsert",
+        "bot.schedule.pause",
+        "bot.schedule.resume",
+        "bot.schedule.delete",
+        "bot.create_workspace",
+        "bot.assign_workspace",
+      ]),
+    );
+
+    // 4. Regression guards:
+    // (a) Mixed valid projectId + out-of-root/unauthorized path is refused
+    const mixedBypass = await byName.get("bot_create_workspace")!.execute(
+      {
+        projectId: "prj_storefront",
+        path: "/tmp/other-repo",
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(mixedBypass.isError).toBe(true);
+    expect(createdWsCalls).toHaveLength(1);
+
+    // (b) Invalid 5-field cron expression is refused by bot_manage_schedule
+    for (const badCron of ["not a cron", "99 9 * * *", "0 9 * * 5-7"]) {
+      const badSched = await byName.get("bot_manage_schedule")!.execute(
+        {
+          action: "upsert",
+          scheduleId: "bad-cron",
+          label: "Bad Cron",
+          kind: "cron",
+          cron: badCron,
+          prompt: "Inspect host",
+          confirmed: true,
+        },
+        ctx,
+      );
+      expect(badSched.isError).toBe(true);
+    }
+
+    // (c) Unknown ownerMemberId is refused BEFORE workspaces.create runs, and live bot updates apply mid-session
+    let rosterCreateCalls = 0;
+    const rosterPaseo = {
+      ...mockPaseo,
+      workspaces: {
+        ...mockPaseo.workspaces,
+        create: async () => {
+          rosterCreateCalls += 1;
+          return { id: "wks_should_not_create" };
+        },
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const rosterTools = createBotBuiltinTools({
+      bot,
+      hostId: "m4",
+      botStore,
+      usageLedger,
+      attributionGuard,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+        { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const rosterCreateWs = rosterTools.find((t) => t.name === "bot_create_workspace")!;
+    const unknownOwnerRes = await rosterCreateWs.execute(
+      {
+        projectId: "prj_storefront",
+        ownerMemberId: "unknown-member",
+        confirmed: true,
+      },
+      { ...ctx, paseo: rosterPaseo },
+    );
+    expect(unknownOwnerRes.isError).toBe(true);
+    expect(rosterCreateCalls).toBe(0);
+
+    // Updating allowedProjectKeys in botStore takes effect on existing tool instances
+    botStore.upsertBot({
+      ...botStore.getBot("ops-guard")!,
+      guardrails: {
+        ...botStore.getBot("ops-guard")!.guardrails,
+        allowedProjectKeys: ["payments"],
+      },
+    });
+    const staleAllowedRes = await rosterCreateWs.execute(
+      {
+        projectId: "prj_storefront",
+        confirmed: true,
+      },
+      { ...ctx, paseo: rosterPaseo },
+    );
+    expect(staleAllowedRes.isError).toBe(true);
+    expect(rosterCreateCalls).toBe(0);
+  });
+
+  it("scopes bot_recent_work_digest by bot ownership/guardrails, queues evolution proposals, and extracts durable preferences", async () => {
+    botStore.ensureBotDir("personal-digest-bot", "# Digest Soul", "- Baseline memory");
+    const bot = botStore.upsertBot({
+      id: "personal-digest-bot",
+      name: "Digest Bot",
+      templateId: "custom",
+      avatar: { kind: "preset", presetId: "conductor", color: "indigo" },
+      scope: "personal",
+      ownerMemberId: "jerry",
+      teamSlug: null,
+      maintainerMemberIds: [],
+      primaryAgentId: "ag_digest",
+      memoryPolicy: {
+        mode: "local",
+        externalMcpIds: [],
+        autoExtractMemory: true,
+        coreMemoryMaxBytes: 8192,
+      },
+      mcpBindings: [],
+      enabledHostSkillIds: [],
+      enabledBuiltinToolGroups: ["orchestration", "ops"],
+      webhooks: [],
+      schedules: [],
+      eventSubscriptions: [],
+      guardrails: {
+        ...DEFAULT_BOT_GUARDRAILS,
+        allowedProjectKeys: ["prj_allowed"],
+      },
+      planGateEnabled: true,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    });
+    botStore.writePrivateSkill(
+      bot.id,
+      "release-skill",
+      "---\nname: Release Skill\ndescription: Check release invariants\n---\nOriginal step.\n",
+    );
+
+    const nowIso = new Date().toISOString();
+    // 1) Owner turn in allowed project with user correction nudge -> included
+    usageLedger.recordTurnEnd({
+      agentId: "ag_u1",
+      turnId: "t1",
+      finishedAt: nowIso,
+      owner: {
+        id: "jerry",
+        name: "Jerry",
+        email: "jerry@acme.example",
+        kind: "member",
+        assignedAt: nowIso,
+      },
+      workspaceId: "prj_allowed",
+      branch: "feat/bots",
+      provider: "antigravity",
+      outcome: "completed",
+      promptPreview: "请记住以后运行 npm test 前先跑 typecheck",
+      resultSummary: "Ran tests cleanly.",
+      changedFiles: {
+        files: ["server/bot-tools.ts"],
+        totalFiles: 1,
+        editCount: 1,
+        shellCount: 0,
+      },
+      stopKind: "completed",
+      nudgeKind: "keep-going",
+      nudgeQuote: "Wait, run typecheck first.",
+    });
+    // 2) Owner turn in disallowed project -> filtered by allowedProjectKeys guardrail
+    usageLedger.recordTurnEnd({
+      agentId: "ag_u2",
+      turnId: "t2",
+      finishedAt: nowIso,
+      owner: {
+        id: "jerry",
+        name: "Jerry",
+        email: "jerry@acme.example",
+        kind: "member",
+        assignedAt: nowIso,
+      },
+      workspaceId: "prj_secret_other",
+      branch: "main",
+      provider: "antigravity",
+      outcome: "failed",
+      promptPreview: "Deploy secret billing service",
+      resultSummary: "Failed",
+      stopKind: "failed",
+    });
+    // 3) Teammate turn -> filtered out by personal bot scope
+    usageLedger.recordTurnEnd({
+      agentId: "ag_u3",
+      turnId: "t3",
+      finishedAt: nowIso,
+      owner: {
+        id: "alice",
+        name: "Alice",
+        email: "alice@acme.example",
+        kind: "member",
+        assignedAt: nowIso,
+      },
+      workspaceId: "prj_allowed",
+      branch: "main",
+      provider: "claude",
+      outcome: "completed",
+      promptPreview: "Alice private question",
+      resultSummary: "Done",
+      stopKind: "completed",
+    });
+    // 4) Bot-authored turn -> excluded by default when includeBotTurns=false
+    usageLedger.recordTurnEnd({
+      agentId: "ag_u4",
+      turnId: "t4",
+      finishedAt: nowIso,
+      owner: {
+        id: "jerry",
+        name: "Jerry",
+        email: "jerry@acme.example",
+        kind: "bot",
+        assignedAt: nowIso,
+      },
+      workspaceId: "prj_allowed",
+      branch: "main",
+      provider: "antigravity",
+      outcome: "completed",
+      promptPreview: "[Scheduled: Nightly] check",
+      resultSummary: "OK",
+      stopKind: "completed",
+    });
+
+    const tools = createBotBuiltinTools({
+      bot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      attributionGuard,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+        { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    const ctx = {
+      agent: { id: "ag_bot_run" },
+      paseo: {} as PluginHookContext["paseo"],
+      signal: new AbortController().signal,
+    } as unknown as Parameters<(typeof tools)[number]["execute"]>[1];
+
+    const digestTool = byName.get("bot_recent_work_digest")!;
+    const digestRes = await digestTool.execute(
+      { days: 7, maxItems: 25, includeBotTurns: false },
+      ctx,
+    );
+    expect(digestRes.isError).toBeUndefined();
+    const digestPayload = digestRes.structuredContent as {
+      counts: { turnsScanned: number; correctionsOrFailures: number };
+      correctionsAndFailures: Array<{ ownerId: string; workspaceId: string | null }>;
+    };
+    expect(digestPayload.counts.turnsScanned).toBe(1);
+    expect(digestPayload.counts.correctionsOrFailures).toBe(1);
+    expect(digestPayload.correctionsAndFailures[0]).toEqual(
+      expect.objectContaining({
+        ownerId: "jerry",
+        workspaceId: "prj_allowed",
+      }),
+    );
+
+    const proposeTool = byName.get("bot_propose_evolution")!;
+    const missingSkillId = await proposeTool.execute(
+      {
+        target: "private_skill",
+        title: "Missing id",
+        rationale: "Test validation",
+        proposedMarkdown: "# Skill",
+      },
+      ctx,
+    );
+    expect(missingSkillId.isError).toBe(true);
+
+    const queued = await proposeTool.execute(
+      {
+        target: "soul",
+        title: "Always verify typecheck",
+        rationale: "User corrected twice",
+        proposedMarkdown: "# Soul\n- Always run npm run typecheck before vitest.",
+      },
+      ctx,
+    );
+    expect(queued.isError).toBeUndefined();
+    expect(memoryStore.listEvolutionProposals(bot.id, { status: "pending" })).toHaveLength(1);
+
+    // Durable preference heuristic extraction (strip [from @member] BEFORE automated prefix check)
+    expect(
+      extractDurablePreferenceCandidate("[from @jerry] 请记住以后优先使用 pnpm 而不是 npm"),
+    ).toBe("请记住以后优先使用 pnpm 而不是 npm");
+    expect(
+      extractDurablePreferenceCandidate(
+        "[from @jerry] [Scheduled: Nightly] Always use strict mode",
+      ),
+    ).toBeNull();
+    expect(
+      extractDurablePreferenceCandidate("[from @alice] [Manual Run] remember to check logs"),
+    ).toBeNull();
+    expect(extractDurablePreferenceCandidate("[Scheduled: Daily] inspect")).toBeNull();
+    expect(extractDurablePreferenceCandidate("好的，谢谢！")).toBeNull();
+
+    // 5. Privacy & guardrail isolation regression checks:
+    // (a) Team bot with includeBotTurns=true must NOT see another member's personal bot turns, only its own bot:* turns + member non-bot turns
+    botStore.ensureBotDir("team-core-bot", "# Core Team Bot", "- Baseline");
+    const teamBot = botStore.upsertBot({
+      id: "team-core-bot",
+      name: "Core Team Bot",
+      templateId: "conductor",
+      avatar: { kind: "preset", presetId: "conductor", color: "indigo" },
+      scope: "team",
+      ownerMemberId: "jerry",
+      teamSlug: "core",
+      maintainerMemberIds: [],
+      primaryAgentId: "ag_team_core",
+      memoryPolicy: {
+        mode: "local",
+        externalMcpIds: [],
+        autoExtractMemory: true,
+        coreMemoryMaxBytes: 8192,
+      },
+      mcpBindings: [],
+      enabledHostSkillIds: [],
+      enabledBuiltinToolGroups: ["orchestration", "ops"],
+      webhooks: [],
+      schedules: [],
+      eventSubscriptions: [],
+      guardrails: {
+        ...DEFAULT_BOT_GUARDRAILS,
+        allowedProjectKeys: ["prj_allowed"],
+      },
+      planGateEnabled: true,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    });
+
+    usageLedger.recordTurnEnd({
+      agentId: "ag_alice_personal_bot",
+      turnId: "t_pbot",
+      finishedAt: nowIso,
+      owner: {
+        id: "alice",
+        name: "Alice",
+        email: "alice@acme.example",
+        kind: "member",
+        assignedAt: nowIso,
+      },
+      workspaceId: "bot:alice-secret-personal",
+      branch: null,
+      provider: "claude",
+      outcome: "completed",
+      promptPreview: "Alice secret personal bot prompt",
+      resultSummary: "Alice secret bot reply",
+      stopKind: "completed",
+    });
+    usageLedger.recordTurnEnd({
+      agentId: "ag_team_core",
+      turnId: "t_tbot",
+      finishedAt: nowIso,
+      owner: {
+        id: "bot:team-core-bot",
+        name: "Core Team Bot",
+        email: "team-core-bot@bot.local",
+        kind: "bot",
+        assignedAt: nowIso,
+      },
+      workspaceId: "bot:team-core-bot",
+      branch: null,
+      provider: "antigravity",
+      outcome: "completed",
+      promptPreview: "Own team bot digest turn",
+      resultSummary: "Team digest ready",
+      stopKind: "completed",
+    });
+
+    // (b) Over 30 non-permission handoff audit events must not crowd out permissionAudit, and disallowed workspaceId is filtered out
+    usageLedger.recordAuditEvent({
+      timestamp: nowIso,
+      category: "permission",
+      action: "permission.approve",
+      riskLevel: "medium",
+      actorSource: "in_place_ui",
+      actorId: "jerry",
+      workspaceId: "prj_allowed",
+      summary: "Allowed workspace permission",
+    });
+    usageLedger.recordAuditEvent({
+      timestamp: nowIso,
+      category: "permission",
+      action: "permission.approve",
+      riskLevel: "high",
+      actorSource: "in_place_ui",
+      actorId: "jerry",
+      workspaceId: "prj_secret_other",
+      summary: "Secret workspace permission must be filtered",
+    });
+    for (let i = 0; i < 32; i += 1) {
+      usageLedger.recordAuditEvent({
+        timestamp: nowIso,
+        category: "handoff",
+        action: "handoff.create",
+        riskLevel: "info",
+        actorSource: "plugin_rpc",
+        actorId: "jerry",
+        workspaceId: "prj_allowed",
+        summary: `Noise handoff ${i}`,
+      });
+    }
+
+    const teamTools = createBotBuiltinTools({
+      bot: teamBot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      attributionGuard,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+        { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const teamDigestTool = teamTools.find((t) => t.name === "bot_recent_work_digest")!;
+    const teamDigestRes = await teamDigestTool.execute(
+      { days: 7, maxItems: 50, includeBotTurns: true },
+      ctx,
+    );
+    const teamPayload = teamDigestRes.structuredContent as {
+      recentHighlights: Array<{ workspaceId: string | null }>;
+      permissionPatterns: Array<{ summary: string }>;
+    };
+    const seenWorkspaces = teamPayload.recentHighlights.map((h) => h.workspaceId);
+    expect(seenWorkspaces).toContain("bot:team-core-bot");
+    expect(seenWorkspaces).not.toContain("bot:alice-secret-personal");
+    expect(teamPayload.permissionPatterns.map((p) => p.summary)).toEqual([
+      "Allowed workspace permission",
+    ]);
+  });
+
+  it("bot_handoff_workspace runs shared pipeline preserving prior human owner, writing HANDOFF.md, and notifying without self-loop", async () => {
+    const repoDir = path.join(tmpDir, "repo-handoff-p0");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "feat/bot-handoff"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Alice"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "alice@acme.example"], {
+      cwd: repoDir,
+      stdio: "ignore",
+    });
+    fs.writeFileSync(path.join(repoDir, "README.md"), "base\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+    fs.writeFileSync(path.join(repoDir, "patch.ts"), "export const fixed = true;\n", "utf8");
+
+    const wsMetadata: Record<string, unknown> = {
+      [TEAM_COLLAB_OWNER_META_KEY]: {
+        kind: "member",
+        id: "alice",
+        name: "Alice",
+        email: "alice@acme.example",
+        assignedAt: "2026-12-16T00:00:00.000Z",
+      },
+    };
+    const sentToBots: Array<{ agentId: string; text: string }> = [];
+    let botSeq = 0;
+    const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      workspaces: {
+        ref: (wsId: string) => ({
+          refresh: async () => ({
+            id: wsId,
+            name: "Storefront Handoff",
+            projectId: "proj_sf",
+            projectDisplayName: "storefront",
+            projectRootPath: repoDir,
+            workspaceDirectory: repoDir,
+            workspaceKind: "worktree",
+            gitRuntime: { currentBranch: "feat/bot-handoff" },
+            metadata: wsMetadata,
+          }),
+          current: () => ({
+            id: wsId,
+            name: "Storefront Handoff",
+            workspaceDirectory: repoDir,
+            projectRootPath: repoDir,
+            metadata: wsMetadata,
+          }),
+          setMetadata: async (patch: Record<string, unknown>) => {
+            for (const [k, v] of Object.entries(patch)) {
+              if (v === null) delete wsMetadata[k];
+              else wsMetadata[k] = v;
+            }
+          },
+          setLabels: async () => {},
+          agents: {
+            list: async () => ({ entries: [] }),
+          },
+        }),
+      },
+      agents: {
+        create: async () => ({ id: `ag_bot_${++botSeq}` }),
+        list: async () => ({ entries: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            sentToBots.push({ agentId, text });
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const localScheduler = new BotScheduler({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      usageLedger,
+      botNotifier,
+      getHostId: () => "m4",
+    });
+
+    const receivedOriginBotIds: Array<string | null> = [];
+    const localTriage = new TriageMonitor({
+      usageLedger,
+      cacheWarmth: new CacheWarmthInspector(),
+      getPolicies: () => ({ ...DEFAULT_TEAM_COLLAB_SETTINGS }),
+      onHandoffNotified: (info) => {
+        receivedOriginBotIds.push(info.originBotId ?? null);
+        void localScheduler.handlePluginEvent(
+          {
+            kind: "handoff.created",
+            hostId: "m4",
+            projectKey: "storefront",
+            projectName: "storefront",
+            workspaceId: info.workspaceId,
+            workspaceName: info.workspaceTitle ?? info.workspaceId,
+            workspaceDir: repoDir,
+            summary: info.event.note || "handoff",
+            isBotOrigin: false,
+            originBotId: info.originBotId ?? null,
+          },
+          mockPaseo,
+        );
+      },
+    });
+
+    await runtime.createBot(
+      {
+        id: "conductor",
+        name: "Conductor",
+        templateId: "conductor",
+        scope: "team",
+        actorMemberId: "jerry",
+        enabledBuiltinToolGroups: ["orchestration", "notify"],
+        eventSubscriptions: [
+          {
+            id: "cond-watch",
+            eventKind: "handoff.created",
+            promptTemplate: "Handle handoff {summary}",
+            enabled: true,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+    await runtime.createBot(
+      {
+        id: "messenger",
+        name: "Messenger",
+        templateId: "messenger",
+        scope: "team",
+        actorMemberId: "jerry",
+        enabledBuiltinToolGroups: ["notify"],
+        eventSubscriptions: [
+          {
+            id: "msg-watch",
+            eventKind: "handoff.created",
+            promptTemplate: "Broadcast {workspace}: {summary}",
+            enabled: true,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+
+    try {
+      const conductorAgentId = botStore.getBot("conductor")!.primaryAgentId!;
+      const messengerAgentId = botStore.getBot("messenger")!.primaryAgentId!;
+      const tools = createBotBuiltinTools({
+        bot: botStore.getBot("conductor")!,
+        hostId: "m4",
+        botStore,
+        memoryStore,
+        usageLedger,
+        triageMonitor: localTriage,
+        attributionGuard,
+        botNotifier,
+        getRosterMembers: () => [
+          {
+            id: "jerry",
+            name: "Jerry",
+            email: "jerry@acme.example",
+            teams: ["core"],
+            enabled: true,
+          },
+          {
+            id: "alice",
+            name: "Alice",
+            email: "alice@acme.example",
+            teams: ["core"],
+            enabled: true,
+          },
+          { id: "carol", name: "Carol", email: "carol@acme.example", teams: ["qa"], enabled: true },
+        ],
+      });
+      const revBefore = localTriage.getRevision();
+      const handoffTool = tools.find((t) => t.name === "bot_handoff_workspace")!;
+      const res = await handoffTool.execute(
+        {
+          workspaceId: "ws_handoff_p0",
+          targetKind: "team",
+          targetTeamSlug: "qa",
+          note: "Ready for QA verification",
+          interruptRunning: false,
+          confirmed: true,
+        },
+        { agent: {} as never, paseo: mockPaseo, signal: new AbortController().signal },
+      );
+
+      expect(res.isError).toBeUndefined();
+      const latestEvent = usageLedger.getLatestHandoffEvent("ws_handoff_p0");
+      expect(latestEvent?.fromOwnerId).toBe("alice");
+      expect(latestEvent?.changedFiles).toContain("patch.ts");
+      expect(
+        usageLedger.deriveSuggestedReturnTarget("ws_handoff_p0", { actorMemberId: "carol" })
+          ?.memberId,
+      ).toBe("alice");
+      expect(fs.existsSync(path.join(repoDir, ".paseo", "HANDOFF.md"))).toBe(true);
+      expect(localTriage.getRevision()).not.toBe(revBefore);
+
+      // Flush async handlePluginEvent microtasks
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(receivedOriginBotIds).toEqual(["conductor"]);
+      expect(sentToBots.some((m) => m.agentId === conductorAgentId)).toBe(false);
+      expect(sentToBots.some((m) => m.agentId === messengerAgentId)).toBe(true);
+    } finally {
+      localScheduler.dispose();
+    }
+  });
+
+  it("bot_create_workspace rejects team bots without ownerMemberId and lists enabled roster + system-bot", async () => {
+    let createCalls = 0;
+    const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      projects: {
+        list: async () => ({
+          entries: [{ id: "proj_sf", displayName: "storefront", rootPath: "/repos/storefront" }],
+        }),
+      },
+      workspaces: {
+        create: async () => {
+          createCalls += 1;
+          return { id: "ws_should_not_create" };
+        },
+      },
+      agents: {
+        create: async () => ({ id: "ag_team_ws_guard" }),
+        list: async () => ({ entries: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: () => ({ archive: async () => ({ archivedAt: new Date().toISOString() }) }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const bot = await runtime.createBot(
+      {
+        id: "team-ws-guard",
+        name: "Team WS Guard",
+        templateId: "conductor",
+        scope: "team",
+        actorMemberId: "jerry",
+        enabledBuiltinToolGroups: ["orchestration"],
+      },
+      mockPaseo,
+    );
+
+    const tools = createBotBuiltinTools({
+      bot: bot.summary.bot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      attributionGuard,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+        { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
+        { id: "bob", name: "Bob", email: "bob@acme.example", teams: ["core"], enabled: false },
+      ],
+    });
+    const createWsTool = tools.find((t) => t.name === "bot_create_workspace")!;
+
+    const resOmitted = await createWsTool.execute(
+      { projectId: "proj_sf", confirmed: true },
+      { agent: {} as never, paseo: mockPaseo, signal: new AbortController().signal },
+    );
+    expect(resOmitted.isError).toBe(true);
+    expect(resOmitted.text).toContain("jerry");
+    expect(resOmitted.text).toContain("alice");
+    expect(resOmitted.text).toContain("system-bot");
+    expect(resOmitted.text).not.toContain("bob");
+    expect(createCalls).toBe(0);
+
+    const resNull = await createWsTool.execute(
+      { projectId: "proj_sf", ownerMemberId: null, confirmed: true },
+      { agent: {} as never, paseo: mockPaseo, signal: new AbortController().signal },
+    );
+    expect(resNull.isError).toBe(true);
+    expect(createCalls).toBe(0);
+  });
+
+  it("persists bot_dispatches for idempotent callbacks to source thread and scopes ops tools", async () => {
+    const sentMessages: Array<{ agentId: string; text: string }> = [];
+    let botSeq = 0;
+    const mockWorkspaces = [
+      {
+        id: "ws_storefront",
+        name: "Storefront",
+        projectDisplayName: "storefront",
+        projectRootPath: "/repos/storefront",
+        metadata: {
+          [TEAM_COLLAB_OWNER_META_KEY]: {
+            kind: "member",
+            id: "jerry",
+            name: "Jerry",
+            email: "jerry@acme.example",
+            assignedAt: "2026-12-16T00:00:00.000Z",
+          },
+        },
+      },
+      {
+        id: "ws_secret",
+        name: "Secret",
+        projectDisplayName: "secret-repo",
+        projectRootPath: "/repos/secret-repo",
+        metadata: {
+          [TEAM_COLLAB_OWNER_META_KEY]: {
+            kind: "member",
+            id: "alice",
+            name: "Alice",
+            email: "alice@acme.example",
+            assignedAt: "2026-12-16T00:00:00.000Z",
+          },
+        },
+      },
+    ];
+    const mockAgentsList = [
+      { agent: { id: "ag_sf", workspaceId: "ws_storefront", cwd: "/repos/storefront" } },
+      { agent: { id: "ag_secret", workspaceId: "ws_secret", cwd: "/repos/secret-repo" } },
+    ];
+    const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      workspaces: {
+        list: async () => ({
+          entries: mockWorkspaces,
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: (wsId: string) => {
+          const found = mockWorkspaces.find((w) => w.id === wsId) ?? null;
+          return { refresh: async () => found, current: () => found };
+        },
+      },
+      agents: {
+        create: async () => ({ id: `ag_bot_cb_${++botSeq}` }),
+        list: async () => ({
+          entries: mockAgentsList,
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: (agentId: string) => {
+          const found = mockAgentsList.find((a) => a.agent.id === agentId)?.agent ?? null;
+          return {
+            refresh: async () => (found ? { agent: found } : null),
+            current: () => found,
+            send: async (text: string) => {
+              sentMessages.push({ agentId, text });
+            },
+            archive: async () => ({ archivedAt: new Date().toISOString() }),
+          };
+        },
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const created = await runtime.createBot(
+      {
+        id: "dispatch-cb-bot",
+        name: "Dispatch CB Bot",
+        templateId: "conductor",
+        scope: "personal",
+        actorMemberId: "jerry",
+        enabledBuiltinToolGroups: ["orchestration", "ops"],
+        guardrails: {
+          ...DEFAULT_BOT_GUARDRAILS,
+          writePolicy: "auto",
+          allowedProjectKeys: ["storefront"],
+        },
+      },
+      mockPaseo,
+    );
+    const secondThread = await runtime.createThread(
+      {
+        botId: "dispatch-cb-bot",
+        actorMemberId: "jerry",
+        title: "Release Track",
+      },
+      mockPaseo,
+    );
+
+    const botDef = botStore.getBot(created.summary.bot.id)!;
+    const tools = createBotBuiltinTools({
+      bot: botDef,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      triageMonitor,
+      attributionGuard,
+      sourceThreadId: secondThread.thread.threadId,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+        { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const dispatchTool = tools.find((t) => t.name === "bot_dispatch_agent")!;
+    const toolCtx = {
+      agent: {} as never,
+      paseo: mockPaseo,
+      signal: new AbortController().signal,
+    };
+
+    const res1 = await dispatchTool.execute(
+      { action: "send", agentId: "ag_sf", prompt: "Build feature", notifyOnComplete: true },
+      toolCtx,
+    );
+    const dispatchId1 = (res1.structuredContent as { dispatchId: string }).dispatchId;
+    expect(memoryStore.getBotDispatch(dispatchId1)?.sourceThreadId).toBe(
+      secondThread.thread.threadId,
+    );
+
+    await runtime.handleDispatchedAgentTurnAfter({
+      agentId: "ag_sf",
+      workspaceId: "ws_storefront",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultSummary: "Implemented checkout validation",
+      changedFiles: ["src/checkout.ts"],
+      paseo: mockPaseo,
+    });
+    // Calling turn-after a second time is a no-op (single delivery)
+    await runtime.handleDispatchedAgentTurnAfter({
+      agentId: "ag_sf",
+      workspaceId: "ws_storefront",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultSummary: "Duplicate",
+      paseo: mockPaseo,
+    });
+
+    const threadCallbacks = sentMessages.filter(
+      (m) =>
+        m.agentId === secondThread.thread.agentId && m.text.includes("[Dispatched Agent Result]"),
+    );
+    expect(threadCallbacks).toHaveLength(1);
+    expect(threadCallbacks[0]?.text).toContain("src/checkout.ts");
+
+    // notifyOnComplete=false skips callback
+    const resSilent = await dispatchTool.execute(
+      { action: "send", agentId: "ag_sf", prompt: "Silent run", notifyOnComplete: false },
+      toolCtx,
+    );
+    const dispatchId2 = (resSilent.structuredContent as { dispatchId: string }).dispatchId;
+    await runtime.handleDispatchedAgentTurnAfter({
+      agentId: "ag_sf",
+      workspaceId: "ws_storefront",
+      outcomeKind: "failed",
+      stopKind: "error",
+      asksUser: false,
+      errorMessage: "OOM",
+      paseo: mockPaseo,
+    });
+    expect(memoryStore.getBotDispatch(dispatchId2)?.status).toBe("failed");
+    expect(
+      sentMessages.filter(
+        (m) => m.agentId === secondThread.thread.agentId && m.text.includes(dispatchId2),
+      ),
+    ).toHaveLength(0);
+
+    // Closed/archived dispatched agent delivers closed notice once
+    await dispatchTool.execute(
+      { action: "send", agentId: "ag_sf", prompt: "Long task", notifyOnComplete: true },
+      toolCtx,
+    );
+    await runtime.handleDispatchedAgentClosedOrArchived("ag_sf", mockPaseo);
+    await runtime.handleDispatchedAgentClosedOrArchived("ag_sf", mockPaseo);
+    expect(
+      sentMessages.filter(
+        (m) =>
+          m.agentId === secondThread.thread.agentId && m.text.includes("[Dispatched Agent Closed]"),
+      ),
+    ).toHaveLength(1);
+
+    // Personal + project scoping on ops tools
+    const usageTool = tools.find((t) => t.name === "bot_usage_summary")!;
+    const otherMemberUsage = await usageTool.execute({ days: 7, memberId: "alice" }, toolCtx);
+    expect(otherMemberUsage.isError).toBe(true);
+
+    const nowIso = new Date().toISOString();
+    usageLedger.recordAuditEvent({
+      timestamp: nowIso,
+      category: "permission",
+      action: "permission.approve",
+      riskLevel: "info",
+      actorSource: "in_place_ui",
+      actorId: "jerry",
+      workspaceId: "ws_storefront",
+      summary: "Jerry storefront audit",
+    });
+    usageLedger.recordAuditEvent({
+      timestamp: nowIso,
+      category: "permission",
+      action: "permission.approve",
+      riskLevel: "high",
+      actorSource: "in_place_ui",
+      actorId: "alice",
+      workspaceId: "ws_secret",
+      summary: "Alice secret audit",
+    });
+    const auditTool = tools.find((t) => t.name === "bot_audit_recent")!;
+    const auditRes = await auditTool.execute({ limit: 20 }, toolCtx);
+    const auditSummaries = (
+      auditRes.structuredContent as { events: Array<{ summary: string }> }
+    ).events.map((e) => e.summary);
+    expect(auditSummaries).toContain("Jerry storefront audit");
+    expect(auditSummaries).not.toContain("Alice secret audit");
+  });
+
+  it("provides bot_inspect_agent, bot_triage_ack, bot_stop_agent, bot_handoff_annotate, and multi-target bot_notify_teammates navigation", async () => {
+    const repoDir = path.join(tmpDir, "repo-p1-tools");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "feat/p1-tools"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Jerry"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "jerry@acme.example"], {
+      cwd: repoDir,
+      stdio: "ignore",
+    });
+    fs.writeFileSync(path.join(repoDir, "app.ts"), "export const x = 1;\n", "utf8");
+    execFileSync("git", ["add", "app.ts"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+
+    let stoppedAgentIds: string[] = [];
+    const wsMetadata: Record<string, unknown> = {
+      [TEAM_COLLAB_OWNER_META_KEY]: {
+        kind: "member",
+        id: "jerry",
+        name: "Jerry",
+        email: "jerry@acme.example",
+        assignedAt: "2026-12-16T00:00:00.000Z",
+      },
+    };
+    const mockWorkspaces = [
+      {
+        id: "ws_sf_p1",
+        name: "Storefront P1",
+        projectDisplayName: "storefront",
+        projectRootPath: repoDir,
+        workspaceDirectory: repoDir,
+        metadata: wsMetadata,
+      },
+      {
+        id: "ws_other_p1",
+        name: "Other Project",
+        projectDisplayName: "payments",
+        projectRootPath: "/repos/payments",
+        workspaceDirectory: "/repos/payments",
+        metadata: {},
+      },
+    ];
+    const mockAgents = [
+      {
+        agent: {
+          id: "ag_worker_p1",
+          workspaceId: "ws_sf_p1",
+          cwd: repoDir,
+          title: "Storefront Worker",
+          status: "running",
+          pendingPermissions: [{ id: "perm_1" }],
+          metadata: {},
+        },
+      },
+      {
+        agent: {
+          id: "ag_other_p1",
+          workspaceId: "ws_other_p1",
+          cwd: "/repos/payments",
+          title: "Payments Worker",
+          status: "running",
+          pendingPermissions: [],
+          metadata: {},
+        },
+      },
+      {
+        agent: {
+          id: "ag_bot_internal",
+          workspaceId: "bot:full-p1-bot",
+          cwd: path.join(tmpDir, "bots", "full-p1-bot"),
+          title: "Bot Thread",
+          status: "idle",
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "full-p1-bot" },
+        },
+      },
+    ];
+
+    const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      workspaces: {
+        list: async () => ({
+          entries: mockWorkspaces,
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: (wsId: string) => {
+          const found = mockWorkspaces.find((w) => w.id === wsId) ?? null;
+          return { refresh: async () => found, current: () => found };
+        },
+      },
+      agents: {
+        create: async () => ({ id: "ag_full_p1" }),
+        list: async () => ({
+          entries: mockAgents,
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: (agentId: string) => {
+          const found = mockAgents.find((a) => a.agent.id === agentId)?.agent ?? null;
+          return {
+            refresh: async () => (found ? { agent: found } : null),
+            current: () => found,
+            stop: async () => {
+              stoppedAgentIds.push(agentId);
+            },
+            archive: async () => ({ archivedAt: new Date().toISOString() }),
+          };
+        },
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    await runtime.createBot(
+      {
+        id: "full-p1-bot",
+        name: "Full P1 Bot",
+        templateId: "conductor",
+        scope: "team",
+        actorMemberId: "jerry",
+        enabledBuiltinToolGroups: ["orchestration", "ops", "notify"],
+        guardrails: {
+          ...DEFAULT_BOT_GUARDRAILS,
+          writePolicy: "confirm",
+          allowedProjectKeys: ["storefront"],
+        },
+      },
+      mockPaseo,
+    );
+
+    usageLedger.recordTurnEnd({
+      agentId: "ag_worker_p1",
+      turnId: "turn_p1_1",
+      finishedAt: new Date().toISOString(),
+      owner: {
+        kind: "member",
+        id: "jerry",
+        name: "Jerry",
+        email: "jerry@acme.example",
+        assignedAt: new Date().toISOString(),
+      },
+      workspaceId: "ws_sf_p1",
+      provider: "claude",
+      outcome: "completed",
+      resultSummary: "Built P1 hook",
+      stopKind: "completed",
+    });
+
+    const tools = new Map(
+      createBotBuiltinTools({
+        bot: botStore.getBot("full-p1-bot")!,
+        hostId: "m4",
+        botStore,
+        memoryStore,
+        usageLedger,
+        triageMonitor,
+        attributionGuard,
+        botNotifier,
+        getRosterMembers: () => [
+          {
+            id: "jerry",
+            name: "Jerry",
+            email: "jerry@acme.example",
+            teams: ["core"],
+            enabled: true,
+          },
+          { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["qa"], enabled: true },
+        ],
+      }).map((t) => [t.name, t]),
+    );
+    const toolCtx = {
+      agent: {} as never,
+      paseo: mockPaseo,
+      signal: new AbortController().signal,
+    };
+
+    // 1. bot_inspect_agent inspects allowed worker & blocks out-of-scope / internal bot
+    const inspectOk = await tools
+      .get("bot_inspect_agent")!
+      .execute({ agentId: "ag_worker_p1" }, toolCtx);
+    expect(inspectOk.isError).toBeUndefined();
+    const inspected = inspectOk.structuredContent as {
+      agentId: string;
+      pendingPermissionCount: number;
+      recentTurns: Array<{ turnId: string }>;
+    };
+    expect(inspected.agentId).toBe("ag_worker_p1");
+    expect(inspected.pendingPermissionCount).toBe(1);
+    expect(inspected.recentTurns.map((t) => t.turnId)).toContain("turn_p1_1");
+
+    const inspectOut = await tools
+      .get("bot_inspect_agent")!
+      .execute({ agentId: "ag_other_p1" }, toolCtx);
+    expect(inspectOut.isError).toBe(true);
+    const inspectBot = await tools
+      .get("bot_inspect_agent")!
+      .execute({ agentId: "ag_bot_internal" }, toolCtx);
+    expect(inspectBot.isError).toBe(true);
+
+    // 2. bot_triage_ack marks read & records audit
+    const ackRes = await tools
+      .get("bot_triage_ack")!
+      .execute({ agentId: "ag_worker_p1", workspaceId: "ws_sf_p1", action: "ack" }, toolCtx);
+    expect(ackRes.isError).toBeUndefined();
+
+    // 3. bot_stop_agent obeys writePolicy="confirm", stops in-scope worker, blocks out-of-scope
+    const stopUnconfirmed = await tools
+      .get("bot_stop_agent")!
+      .execute({ agentId: "ag_worker_p1", confirmed: false }, toolCtx);
+    expect(stopUnconfirmed.structuredContent).toEqual({ confirmationRequired: true });
+    expect(stoppedAgentIds).toEqual([]);
+
+    const stopOk = await tools
+      .get("bot_stop_agent")!
+      .execute({ agentId: "ag_worker_p1", reason: "Loop detected", confirmed: true }, toolCtx);
+    expect(stopOk.isError).toBeUndefined();
+    expect(stoppedAgentIds).toEqual(["ag_worker_p1"]);
+
+    const stopOut = await tools
+      .get("bot_stop_agent")!
+      .execute({ agentId: "ag_other_p1", confirmed: true }, toolCtx);
+    expect(stopOut.isError).toBe(true);
+
+    // 4. bot_handoff_annotate writes annotation & updates .paseo/HANDOFF.md
+    const annRes = await tools.get("bot_handoff_annotate")!.execute(
+      {
+        workspaceId: "ws_sf_p1",
+        anchorType: "file",
+        anchorKey: "app.ts",
+        kind: "action_required",
+        body: "Verify P1 edge test",
+        confirmed: true,
+      },
+      toolCtx,
+    );
+    expect(annRes.isError).toBeUndefined();
+    expect(fs.readFileSync(path.join(repoDir, ".paseo", "HANDOFF.md"), "utf8")).toContain(
+      "Verify P1 edge test",
+    );
+
+    // 5. bot_notify_teammates routes per-target sound alerts and supports workspace/agent deep-link
+    const emitted: SoundAlertEventPayload[] = [];
+    const unsub = soundAlertHub.addSubscriber((ev) => {
+      emitted.push(ev);
+    });
+    const prevNotifs = sentNotifications.length;
+    await tools.get("bot_notify_teammates")!.execute(
+      {
+        targetMemberIds: ["alice", "jerry"],
+        title: "Handoff Ready",
+        body: "Inspect ws_sf_p1",
+        severity: "warning",
+        workspaceId: "ws_sf_p1",
+      },
+      toolCtx,
+    );
+    await tools.get("bot_notify_teammates")!.execute(
+      {
+        targetTeamSlugs: ["qa"],
+        title: "Agent Blocked",
+        body: "Needs check",
+        severity: "urgent",
+        agentId: "ag_worker_p1",
+      },
+      toolCtx,
+    );
+    unsub();
+
+    expect(emitted.filter((e) => e.handoffTargetId === "alice")).toHaveLength(1);
+    expect(emitted.filter((e) => e.handoffTargetId === "jerry")).toHaveLength(1);
+    expect(sentNotifications[prevNotifs]?.open).toEqual({
+      type: "workspace",
+      workspaceId: "ws_sf_p1",
+    });
+    expect(sentNotifications[prevNotifs + 1]?.open).toEqual({
+      type: "agent",
+      agentId: "ag_worker_p1",
+    });
+
+    const auditActions = usageLedger.queryAuditEvents({ limit: 30 }).events.map((ev) => ev.action);
+    expect(auditActions).toEqual(
+      expect.arrayContaining(["bot.triage_ack", "bot.stop_agent", "bot.handoff_annotate"]),
+    );
+  });
+});

@@ -3202,7 +3202,7 @@ export class CrossHostHandoffCoordinator {
       }
       if (params.owner) {
         targetWsMetadata = {
-          ...(targetWsMetadata ?? {}),
+          ...targetWsMetadata,
           [TEAM_COLLAB_OWNER_META_KEY]: params.owner,
         };
       }

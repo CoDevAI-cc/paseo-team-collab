@@ -17,6 +17,16 @@ export default defineConfig({
       },
     ],
   },
+  build: {
+    rolldownOptions: {
+      onwarn(warning, defaultHandler) {
+        if (warning.code === "MODULE_LEVEL_DIRECTIVE" && warning.id?.includes("react-native-web")) {
+          return;
+        }
+        defaultHandler(warning);
+      },
+    },
+  },
   server: {
     host: "127.0.0.1",
     port: 5179,

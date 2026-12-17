@@ -2619,7 +2619,7 @@ const UsageTrendCard = memo(function UsageTrendCard({
   drillBucket,
   onSelectDrill,
   mono,
-  platform,
+  platform: _platform,
   theme,
   compact,
 }: {

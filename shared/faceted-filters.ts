@@ -676,7 +676,7 @@ export function resolveEffectiveRowFields(
 
   const mergedCustom: SidebarCustomFields = {
     ...DEFAULT_SIDEBAR_CUSTOM_FIELDS,
-    ...(customFields ?? {}),
+    ...customFields,
   };
 
   return {

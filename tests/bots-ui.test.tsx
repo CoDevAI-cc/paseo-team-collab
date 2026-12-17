@@ -1,0 +1,1933 @@
+import React, { act } from "react";
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import TestRenderer, { type ReactTestInstance } from "react-test-renderer";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as previewHost from "../preview/host.js";
+
+const toastMocks = vi.hoisted(() => ({
+  show: vi.fn(),
+  success: vi.fn(),
+  error: vi.fn(),
+  info: vi.fn(),
+}));
+
+type PreviewHostModule = typeof import("../preview/host.js");
+const hostModuleBox = vi.hoisted(() => ({ current: null as PreviewHostModule | null }));
+hostModuleBox.current = previewHost;
+import { Platform, ScrollView as RNScrollView, StyleSheet } from "react-native";
+import { findSvgIconProblem } from "@getpaseo/plugin";
+
+const composerMockBox = vi.hoisted(() => ({
+  current: {
+    context: "agent" as "agent" | "draft" | "new-workspace",
+    prompt: "",
+    agent: {
+      id: "ag_1",
+      metadata: {} as Record<string, unknown>,
+    },
+    setMetadata: vi.fn(async (_patch: Record<string, unknown>) => {}),
+    insertText: vi.fn((_text: string) => {}),
+    focus: vi.fn(async () => {}),
+  },
+}));
+
+vi.mock("@getpaseo/plugin/client", async () => {
+  const utils = await import("./helpers/rnw-test-utils.js");
+  return utils.createBotUiClientMock({ hostModuleBox, composerMockBox });
+});
+
+vi.mock("@getpaseo/plugin/client/ui", async () => {
+  const ReactMod = await import("react");
+  const RnMod = await import("react-native");
+  const utils = await import("./helpers/rnw-test-utils.js");
+  return utils.createBotUiComponentsMock(ReactMod, RnMod, toastMocks);
+});
+
+import { BOT_PRESET_SVGS, BotAvatar } from "../client/bot-avatars.js";
+import { BotDock } from "../client/bot-dock.js";
+import { BotEditorModal } from "../client/bot-editor-modal.js";
+import { BotSkillsTriggersPanels } from "../client/bot-skills-triggers-panels.js";
+import { BotWorkbenchScreen } from "../client/bot-workbench-screen.js";
+import {
+  getActiveTeamCollabBot,
+  registerTeamCollabHost,
+  resetTeamCollabHostRegistry,
+  setActiveTeamCollabBot,
+  type BotWorkbenchInspectorTab,
+} from "../client/host-registry.js";
+import {
+  getSidebarPreferences,
+  resetSidebarPreferencesForTests,
+  updateSidebarPreferences,
+} from "../client/web.js";
+import enMessages from "../client/locales/en.json";
+import zhCNMessages from "../client/locales/zh-CN.json";
+import type { BotRuntimeSummary } from "../shared/contracts.js";
+import {
+  capturePlatformAndWindow,
+  collectNativeViolations,
+  restorePlatformAndWindow,
+  SAMPLE_BOT_SUMMARY,
+  setPlatformOs,
+  TEST_BOT_THEME as TEST_THEME,
+} from "./helpers/rnw-test-utils.js";
+
+const PLATFORM_WINDOW_SNAPSHOT = capturePlatformAndWindow();
+const ORIGINAL_PLATFORM_OS = PLATFORM_WINDOW_SNAPSHOT.platformOs;
+
+describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
+  afterEach(() => {
+    restorePlatformAndWindow(PLATFORM_WINDOW_SNAPSHOT);
+    resetTeamCollabHostRegistry();
+    previewHost.resetPreviewHostState();
+    resetSidebarPreferencesForTests();
+    vi.restoreAllMocks();
+  });
+
+  it("validates all 3 default SVG character avatars against findSvgIconProblem", () => {
+    for (const [id, svg] of Object.entries(BOT_PRESET_SVGS)) {
+      expect(findSvgIconProblem(svg), `SVG problem for ${id}`).toBeNull();
+    }
+  });
+
+  it("renders BotAvatar, BotDock (empty, expanded, folded), BotEditorModal, and BotWorkbenchScreen safely on iOS native", async () => {
+    setPlatformOs("ios");
+    (globalThis as { window?: unknown }).window = {
+      Image: class MockDomImage {
+        src = "";
+      },
+    };
+    resetSidebarPreferencesForTests();
+
+    let botsToReturn: BotRuntimeSummary[] = [];
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "m4",
+        members: [
+          {
+            id: "jerry",
+            name: "Jerry",
+            email: "jerry@acme.example",
+            teams: ["core"],
+            enabled: true,
+          },
+        ],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({ hostId: "m4", bots: botsToReturn }),
+      getBot: async () => ({ found: true, summary: SAMPLE_BOT_SUMMARY }),
+      createBot: async () => ({ ok: true, summary: SAMPLE_BOT_SUMMARY }),
+      readBotBrain: async () => ({
+        bot: SAMPLE_BOT_SUMMARY.bot,
+        hostId: "m4",
+        canEdit: true,
+        soulMarkdown: "# Soul",
+        coreMemoryMarkdown: "- Never skip pack:check",
+        coreMemoryBytes: 24,
+        memoryDocs: [
+          { relPath: "memory/notes.md", bytes: 18, updatedAt: "2026-12-15T00:00:00.000Z" },
+        ],
+        mcpTemplates: [
+          {
+            id: "mem0",
+            name: "Mem0",
+            transport: "http",
+            url: "https://mem0.example",
+            args: [],
+            env: {},
+            headers: {},
+            secretRefs: { Authorization: "mcp:mem0:Authorization" },
+            role: "memory",
+            enabled: true,
+          },
+        ],
+        configuredSecretKeys: ["mcp:mem0:Authorization"],
+        threads: SAMPLE_BOT_SUMMARY.threads,
+        archivedThreads: [],
+        evolutionProposals: [],
+        skills: [],
+        recentRuns: [],
+      }),
+      listMcpRegistry: async () => ({ templates: [], configuredSecretKeys: [] }),
+    });
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+
+    // 1. BotAvatar all 4 kinds + semantic ring / badge discipline
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(BotAvatar, {
+            avatar: { kind: "preset", presetId: "conductor", color: "indigo" },
+            status: "running",
+            scope: "team",
+            teamBadgeText: "SCOPE_TEAM",
+            personalBadgeText: "SCOPE_ME",
+            hostId: "m4",
+            unreadCount: 2,
+            theme: TEST_THEME,
+          }),
+          React.createElement(BotAvatar, {
+            avatar: { kind: "emoji", emoji: "🚀", color: "orange" },
+            status: "error",
+            hostId: "m4",
+            showHostDot: true,
+            theme: TEST_THEME,
+          }),
+          React.createElement(BotAvatar, {
+            avatar: { kind: "lucide", iconName: "Bot", color: "teal" },
+            status: "unread",
+            unreadCount: 1,
+            theme: TEST_THEME,
+          }),
+          React.createElement(BotAvatar, {
+            avatar: { kind: "image", hasImage: true, color: "violet" },
+            avatarDataUri: "data:image/png;base64,AAAA",
+            status: "paused",
+            theme: TEST_THEME,
+          }),
+        ),
+      );
+    });
+    expect(collectNativeViolations(renderer.root)).toEqual([]);
+    const avatarFrames = renderer.root.findAll(
+      (n) =>
+        n.props?.testID === "bot-avatar-frame" && n.parent?.props?.testID !== "bot-avatar-frame",
+    );
+    expect(avatarFrames).toHaveLength(4);
+    expect(StyleSheet.flatten(avatarFrames[0]!.props.style)?.borderColor).toBe(
+      TEST_THEME.colors.accent,
+    );
+    expect(StyleSheet.flatten(avatarFrames[0]!.props.style)?.borderWidth).toBe(2);
+    expect(StyleSheet.flatten(avatarFrames[1]!.props.style)?.borderColor).toBe(
+      TEST_THEME.colors.statusDanger,
+    );
+    expect(StyleSheet.flatten(avatarFrames[1]!.props.style)?.borderWidth).toBe(2);
+    expect(StyleSheet.flatten(avatarFrames[2]!.props.style)?.borderColor).toBe(
+      TEST_THEME.colors.border,
+    );
+    expect(StyleSheet.flatten(avatarFrames[2]!.props.style)?.borderWidth).toBe(1);
+    expect(StyleSheet.flatten(avatarFrames[3]!.props.style)?.borderColor).toBe(
+      TEST_THEME.colors.border,
+    );
+    expect(StyleSheet.flatten(avatarFrames[3]!.props.style)?.opacity).toBe(0.6);
+    // Single-host default hides hostDot; explicit showHostDot renders it
+    expect(
+      renderer.root.findAll(
+        (n) =>
+          n.props?.testID === "bot-avatar-host-dot" &&
+          n.parent?.props?.testID !== "bot-avatar-host-dot",
+      ),
+    ).toHaveLength(1);
+    // Scope pill ("T" / "Me") is removed cleanly
+    const collectAvatarText = (node: ReactTestInstance): string =>
+      node.children.map((c) => (typeof c === "string" ? c : collectAvatarText(c))).join("");
+    expect(collectAvatarText(renderer.root)).not.toContain("SCOPE_TEAM");
+    expect(collectAvatarText(renderer.root)).not.toContain("SCOPE_ME");
+    await act(async () => renderer.unmount());
+
+    // 2. BotDock empty starter strip -> populated expanded -> folded strip
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(BotDock, {
+          theme: TEST_THEME,
+          actorMemberId: "jerry",
+          isCompactOrTouch: true,
+        }),
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    });
+    expect(collectNativeViolations(renderer.root)).toEqual([]);
+    await act(async () => renderer.unmount());
+
+    botsToReturn = [SAMPLE_BOT_SUMMARY];
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(BotDock, {
+          theme: TEST_THEME,
+          actorMemberId: "jerry",
+          isCompactOrTouch: false,
+        }),
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    });
+    expect(collectNativeViolations(renderer.root)).toEqual([]);
+    expect(
+      renderer.root.findAll(
+        (n) =>
+          n.props?.accessibilityLabel === "Release Conductor" ||
+          n.props?.["aria-label"] === "Release Conductor",
+      ).length,
+    ).toBeGreaterThan(0);
+
+    await act(async () => {
+      updateSidebarPreferences({ botDockCollapsed: true });
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    });
+    expect(collectNativeViolations(renderer.root)).toEqual([]);
+    await act(async () => renderer.unmount());
+
+    // 3. BotEditorModal
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(BotEditorModal, {
+          open: true,
+          onOpenChange: () => {},
+          theme: TEST_THEME,
+          actorMemberId: "jerry",
+          defaultHostId: "m4",
+        }),
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    });
+    expect(collectNativeViolations(renderer.root)).toEqual([]);
+    await act(async () => renderer.unmount());
+
+    // 4. BotWorkbenchScreen wide & compact
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(BotWorkbenchScreen, {
+          theme: TEST_THEME,
+          host: { id: "m4", label: "m4" },
+          layout: { compact: false, platform: "ios" },
+          params: { hostId: "m4", botId: "conductor-1" },
+        }),
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    });
+    expect(collectNativeViolations(renderer.root)).toEqual([]);
+    expect(renderer.root.findAllByProps({ testID: "agent-chat:ag_bot_1" }).length).toBeGreaterThan(
+      0,
+    );
+    await act(async () => renderer.unmount());
+
+    // 5. BotWorkbenchScreen compact mobile layout
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(BotWorkbenchScreen, {
+          theme: TEST_THEME,
+          host: { id: "m4", label: "m4" },
+          layout: { compact: true, platform: "ios" },
+          params: { hostId: "m4", botId: "conductor-1" },
+        }),
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    });
+    expect(collectNativeViolations(renderer.root)).toEqual([]);
+    await act(async () => renderer.unmount());
+
+    // 6. BotSkillsTriggersPanels on iOS (skills tab + triggers tab)
+    for (const activeTab of ["skills", "triggers"] as const) {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(BotSkillsTriggersPanels, {
+            activeTab,
+            theme: TEST_THEME,
+            hostEntry: {
+              hostId: "m4",
+              assignWorkspace: async () => ({
+                workspaceId: "ws_1",
+                owner: null,
+                gitConfigured: false,
+                isWorktree: false,
+              }),
+              fetchSnapshot: async () => ({
+                hostId: "m4",
+                generatedAt: new Date().toISOString(),
+                members: [],
+                policies: {
+                  enforceWorktreeOnCreate: true,
+                  blockUnclaimedGitCommitPush: true,
+                  allowSharedLocalCheckoutCommit: false,
+                  retentionDays: 90,
+                },
+                memberToday: [],
+                workspaceUsage: [],
+                workspaceGuards: [],
+              }),
+              openUsageScreen: () => {},
+              openSettingsScreen: () => {},
+              latestSnapshot: null,
+            },
+            bot: {
+              ...SAMPLE_BOT_SUMMARY.bot,
+              webhooks: [
+                {
+                  id: "feishu-1",
+                  name: "Release Chat",
+                  provider: "feishu",
+                  urlSecretKey: "bot:conductor-1:webhook:feishu-1",
+                  enabled: true,
+                },
+              ],
+              schedules: [
+                {
+                  id: "daily-patrol",
+                  name: "Morning Sweep",
+                  kind: "cron",
+                  intervalMinutes: 60,
+                  cronExpr: "0 9 * * 1-5",
+                  prompt: "Check PRs",
+                  enabled: true,
+                },
+              ],
+              eventSubscriptions: [
+                {
+                  id: "watch-issue",
+                  eventKind: "triage.live_issue",
+                  promptTemplate: "Check {workspace}",
+                  enabled: true,
+                },
+              ],
+            },
+            actorMemberId: "jerry",
+            canEdit: true,
+            skills: [
+              {
+                id: "release-gate",
+                name: "Release Gate",
+                description: "Verify release checks",
+                source: "host",
+                filePath: "/host/SKILL.md",
+                enabled: true,
+              },
+              {
+                id: "custom-ops",
+                name: "Custom Ops",
+                description: "Private ops skill",
+                source: "private",
+                filePath: "/bot/SKILL.md",
+                enabled: true,
+              },
+            ],
+            configuredSecretKeys: ["bot:conductor-1:webhook:feishu-1"],
+            guardrailStatus: {
+              dailySpentUsd: 1.25,
+              dailyBudgetUsd: 5,
+              autoRunsLastHour: 2,
+              maxAutoRunsPerHour: 12,
+              pausedByGuardrail: true,
+              pauseReason: "Manual pause test",
+            },
+            recentRuns: [
+              {
+                runId: "run_1",
+                botId: "conductor-1",
+                source: "schedule",
+                triggerId: "daily-patrol",
+                status: "queued",
+                summary: "Queued patrol",
+                createdAt: "2026-12-15T09:00:00.000Z",
+              },
+            ],
+            onRefreshBrain: async () => {},
+          }),
+        );
+      });
+      expect(collectNativeViolations(renderer.root)).toEqual([]);
+      await act(async () => renderer.unmount());
+    }
+
+    reg.dispose();
+  });
+
+  it("renders 7-state badges in BotAvatar and expanded/collapsed BotDock, routes urgent thread, and marks unread threads read in BotWorkbenchScreen safely on iOS native", async () => {
+    setPlatformOs("ios");
+    const collectText = (node: ReactTestInstance): string =>
+      node.children
+        .map((child) => (typeof child === "string" ? child : collectText(child)))
+        .join("");
+
+    // 1. i18n bots key parity & double-brace {{var}} check
+    const enBots = (enMessages as { bots: Record<string, string> }).bots;
+    const zhBots = (zhCNMessages as { bots: Record<string, string> }).bots;
+    expect(Object.keys(enBots).sort()).toEqual(Object.keys(zhBots).sort());
+    for (const [key, value] of Object.entries(enBots)) {
+      if (key === "eventPromptPlaceholder") continue;
+      const stripped = value.replace(/\{\{[^}]+\}\}/g, "");
+      expect(stripped, `Single-brace placeholder in en.bots.${key}`).not.toMatch(
+        /\{[a-zA-Z0-9_]+\}/,
+      );
+    }
+    for (const [key, value] of Object.entries(zhBots)) {
+      if (key === "eventPromptPlaceholder") continue;
+      const stripped = value.replace(/\{\{[^}]+\}\}/g, "");
+      expect(stripped, `Single-brace placeholder in zh-CN.bots.${key}`).not.toMatch(
+        /\{[a-zA-Z0-9_]+\}/,
+      );
+    }
+
+    // 2. BotAvatar renders ?, !, unread count, and running live dot cleanly on iOS
+    let avatarRenderer!: TestRenderer.ReactTestRenderer;
+    for (const testCase of [
+      { status: "needs_input" as const, unreadCount: 1, expectedText: "?" },
+      { status: "waiting_permission" as const, unreadCount: 1, expectedText: "!" },
+      { status: "error" as const, unreadCount: 0, expectedText: "!" },
+      { status: "unread" as const, unreadCount: 12, expectedText: "9+" },
+      { status: "running" as const, unreadCount: 0, expectedText: "" },
+    ]) {
+      await act(async () => {
+        avatarRenderer = TestRenderer.create(
+          React.createElement(BotAvatar, {
+            avatar: SAMPLE_BOT_SUMMARY.bot.avatar,
+            status: testCase.status,
+            unreadCount: testCase.unreadCount,
+            scope: "team",
+            hostId: "m4",
+            theme: TEST_THEME,
+          }),
+        );
+      });
+      expect(collectNativeViolations(avatarRenderer.root)).toEqual([]);
+      if (testCase.expectedText) {
+        expect(collectText(avatarRenderer.root)).toContain(testCase.expectedText);
+      }
+      await act(async () => avatarRenderer.unmount());
+    }
+
+    // 3. BotDock expanded & collapsed status indicators + clicking urgent thread
+    const urgentSummary: BotRuntimeSummary = {
+      ...SAMPLE_BOT_SUMMARY,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id: "liaison-1",
+        name: "Smart Liaison",
+        shortName: "Liaison",
+      },
+      status: "needs_input",
+      unreadCount: 1,
+      needsInputCount: 1,
+      unreadThreadCount: 1,
+      activeThreadCount: 2,
+      threads: [
+        {
+          ...SAMPLE_BOT_SUMMARY.threads[0]!,
+          threadId: "thr_main",
+          botId: "liaison-1",
+          title: "Main",
+          liveStatus: "idle",
+          unread: false,
+        },
+        {
+          ...SAMPLE_BOT_SUMMARY.threads[0]!,
+          threadId: "thr_urgent",
+          botId: "liaison-1",
+          agentId: "ag_urgent",
+          title: "Deploy Question",
+          isPrimary: false,
+          liveStatus: "needs_input",
+          unread: true,
+          lastTurnStopKind: "asks_user",
+          lastTurnCompletedAt: "2026-12-15T12:00:00.000Z",
+          lastTurnAsksUser: true,
+        },
+      ],
+    };
+    const delegatedSummary: BotRuntimeSummary = {
+      ...SAMPLE_BOT_SUMMARY,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id: "ops-1",
+        name: "Ops Guard",
+        shortName: "Ops",
+      },
+      status: "running",
+      unreadCount: 0,
+      delegatedRunningCount: 2,
+      threads: [
+        {
+          ...SAMPLE_BOT_SUMMARY.threads[0]!,
+          threadId: "thr_ops",
+          botId: "ops-1",
+          liveStatus: "running",
+          unread: false,
+          waitingOnCount: 2,
+        },
+      ],
+    };
+    const idleSummary: BotRuntimeSummary = {
+      ...SAMPLE_BOT_SUMMARY,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id: "idle-1",
+        name: "Idle Bot",
+        shortName: "Idle",
+      },
+      status: "idle",
+      unreadCount: 0,
+      threads: [
+        {
+          ...SAMPLE_BOT_SUMMARY.threads[0]!,
+          threadId: "thr_idle",
+          botId: "idle-1",
+          liveStatus: "idle",
+          unread: false,
+        },
+      ],
+    };
+
+    const markReadCalls: Array<{
+      botId: string;
+      threadId?: string;
+      actorMemberId?: string | null;
+    }> = [];
+    let brainReadCounter = 0;
+    let getBotCounter = 0;
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "m4",
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({
+        hostId: "m4",
+        bots: [urgentSummary, delegatedSummary, idleSummary],
+      }),
+      getBot: async () => {
+        getBotCounter += 1;
+        return { found: true, summary: urgentSummary };
+      },
+      readBotBrain: async () => {
+        brainReadCounter += 1;
+        return {
+          bot: urgentSummary.bot,
+          hostId: "m4",
+          canEdit: true,
+          soulMarkdown: "# Liaison",
+          coreMemoryMarkdown: "- Memory",
+          coreMemoryBytes: 8,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          threads: urgentSummary.threads,
+          archivedThreads: [],
+          evolutionProposals: [],
+          skills: [],
+          recentRuns: [],
+        };
+      },
+      markBotRead: async (input) => {
+        markReadCalls.push(input);
+        return {
+          ok: true,
+          summary: {
+            ...urgentSummary,
+            status: "idle",
+            unreadCount: 0,
+            needsInputCount: 0,
+            unreadThreadCount: 0,
+            threads: urgentSummary.threads.map((thr) =>
+              thr.threadId === input.threadId ? { ...thr, unread: false, liveStatus: "idle" } : thr,
+            ),
+          },
+        };
+      },
+    });
+
+    const openedTargets: Array<{ hostId: string; botId: string; threadId?: string }> = [];
+    let dockRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      dockRenderer = TestRenderer.create(
+        React.createElement(BotDock, {
+          theme: TEST_THEME,
+          actorMemberId: "jerry",
+          isCompactOrTouch: false,
+          onOpenBot: (target) => openedTargets.push(target),
+        }),
+      );
+    });
+    await act(async () => {
+      updateSidebarPreferences({ botDockCollapsed: false });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(collectNativeViolations(dockRenderer.root)).toEqual([]);
+    const expandedText = collectText(dockRenderer.root);
+    expect(expandedText).toContain("bots.dockStatusNeedsInput");
+    expect(expandedText).toContain("bots.dockStatusDelegated");
+    expect(expandedText).toContain("bots.statusIdle");
+
+    const liaisonBtn = dockRenderer.root
+      .findAll((n) => typeof n.props?.onPress === "function")
+      .find((n) => n.props?.accessibilityLabel === "Smart Liaison")!;
+    expect(liaisonBtn.props.accessibilityHint).toBe("bots.dockStatusNeedsInput");
+    await act(async () => {
+      liaisonBtn.props.onPress();
+    });
+    expect(openedTargets[0]).toEqual(
+      expect.objectContaining({
+        hostId: "m4",
+        botId: "liaison-1",
+        threadId: "thr_urgent",
+      }),
+    );
+
+    // Collapsed mode keeps status indicators (?, running dot) visible
+    await act(async () => {
+      updateSidebarPreferences({ botDockCollapsed: true });
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    });
+    expect(collectNativeViolations(dockRenderer.root)).toEqual([]);
+    const collapsedText = collectText(dockRenderer.root);
+    expect(collapsedText).toContain("?");
+    expect(
+      dockRenderer.root.findAll((n) => n.props?.accessibilityLabel === "Smart Liaison").length,
+    ).toBeGreaterThan(0);
+    await act(async () => dockRenderer.unmount());
+
+    // 4. BotWorkbenchScreen selects requested urgent thread, marks it read once without Loading flash or extra getBot calls
+    let wbRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      wbRenderer = TestRenderer.create(
+        React.createElement(BotWorkbenchScreen, {
+          theme: TEST_THEME,
+          host: { id: "m4", label: "m4" },
+          layout: { compact: false, platform: "ios" },
+          params: {
+            hostId: "m4",
+            botId: "liaison-1",
+            threadId: "thr_urgent",
+            actorMemberId: "jerry",
+          },
+        }),
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(collectNativeViolations(wbRenderer.root)).toEqual([]);
+    expect(markReadCalls).toEqual([
+      expect.objectContaining({
+        botId: "liaison-1",
+        threadId: "thr_urgent",
+      }),
+    ]);
+    expect(getBotCounter).toBe(1);
+    expect(brainReadCounter).toBe(1);
+    expect(wbRenderer.root.findAll((n) => n.props?.testID === "loading")).toHaveLength(0);
+    expect(
+      wbRenderer.root.findAll((n) => n.props?.testID === "agent-chat:ag_urgent").length,
+    ).toBeGreaterThan(0);
+
+    await act(async () => wbRenderer.unmount());
+    reg.dispose();
+  });
+
+  it("renders AgentBotComposerItem, AgentBotsPanel, BotEditorModal autoAttachToAgents cleanly on iOS native and keeps i18n parity", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { Text: RNText } = await import("react-native");
+    const { AgentBotComposerItem } = await import("../client/agent-bot-composer.js");
+    const { AgentBotsPanel } = await import("../client/agent-bots-panel.js");
+    const {
+      TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY,
+      TEAM_COLLAB_ATTACHED_BOTS_META_KEY,
+      TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY,
+      TEAM_COLLAB_BOT_ID_META_KEY,
+    } = await import("../shared/contracts.js");
+
+    const setAgentBotsCalls: Array<Record<string, unknown>> = [];
+    const workbenchOpens: Array<Record<string, unknown>> = [];
+    const updateBotCalls: Array<Record<string, unknown>> = [];
+
+    composerMockBox.current.context = "agent";
+    composerMockBox.current.agent.metadata = {};
+    composerMockBox.current.setMetadata.mockClear();
+    composerMockBox.current.insertText.mockClear();
+    composerMockBox.current.focus.mockClear();
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "m4",
+        members: [],
+        availableTeams: [],
+        workspaces: {},
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+        summary: {
+          memberCount: 0,
+          ownedWorkspaceCount: 0,
+          unclaimedWorkspaceCount: 0,
+          missingIdentityWorkspaceCount: 0,
+          flaggedDriftCount: 0,
+          pendingTeamWorkspaceCount: 0,
+          staleHandoffCount: 0,
+        },
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({
+        hostId: "m4",
+        bots: [
+          SAMPLE_BOT_SUMMARY,
+          {
+            ...SAMPLE_BOT_SUMMARY,
+            bot: {
+              ...SAMPLE_BOT_SUMMARY.bot,
+              id: "cto-legacy",
+              name: "Product CTO",
+              shortName: "CTO",
+              defaultAttachmentRole: "approver" as const,
+            },
+          },
+        ],
+      }),
+      getAgentBots: async (input) => ({
+        hostId: "m4",
+        agentId: input.agentId,
+        attachedBotIds: ["conductor-1"],
+        attachedBotRoles: { "conductor-1": "collaborator" as const },
+        attachedBots: [SAMPLE_BOT_SUMMARY],
+        availableBots: [SAMPLE_BOT_SUMMARY],
+        ownerClaimed: false,
+        pendingReload: input.agentId === "ag_1",
+        delegations: [
+          {
+            delegationId: "del_ui_1",
+            callerAgentId: "ag_1",
+            callerWorkspaceId: "ws_1",
+            callerTitle: "Main Agent",
+            botId: "conductor-1",
+            botName: SAMPLE_BOT_SUMMARY.bot.name,
+            botThreadId: "thr_del_1",
+            botAgentId: "ag_bot_1",
+            actorMemberId: "jerry",
+            taskSummary: "Check release PRs",
+            intent: "review_plan" as const,
+            mode: "auto",
+            status: "waiting_permission",
+            verdict: "approve" as const,
+            resultSummary: "Waiting approval",
+            callbackDelivered: false,
+            createdAt: "2026-12-16T00:00:00.000Z",
+            updatedAt: "2026-12-16T00:00:00.000Z",
+            completedAt: null,
+          },
+        ],
+      }),
+      setAgentBots: async (input) => {
+        setAgentBotsCalls.push(input as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          hostId: "m4",
+          agentId: input.agentId ?? "ag_1",
+          attachedBotIds: input.botIds,
+          attachedBotRoles: input.botRoles ?? {},
+          attachedBots: input.botIds.length > 0 ? [SAMPLE_BOT_SUMMARY] : [],
+          reloadStatus: input.forceReload ? "reloaded" : "reloaded",
+        };
+      },
+      updateBot: async (input) => {
+        updateBotCalls.push(input as unknown as Record<string, unknown>);
+        return { ok: true, summary: SAMPLE_BOT_SUMMARY };
+      },
+      listMcpRegistry: async () => ({ templates: [], configuredSecretKeys: [] }),
+      openBotWorkbench: (params) => {
+        workbenchOpens.push(params as unknown as Record<string, unknown>);
+      },
+    });
+
+    const findPressableWithText = (
+      root: TestRenderer.ReactTestInstance,
+      matcher: string | RegExp,
+    ) => {
+      const pressables = root.findAll((node) => typeof node.props?.onPress === "function");
+      return pressables.find((node) => {
+        const texts = node.findAllByType(RNText);
+        return texts.some((txtNode) => {
+          const content = String(txtNode.props.children ?? "");
+          return typeof matcher === "string" ? content.includes(matcher) : matcher.test(content);
+        });
+      });
+    };
+
+    try {
+      // 1. AgentBotComposerItem hides completely on Bot sessions
+      composerMockBox.current.agent.metadata = { [TEAM_COLLAB_BOT_ID_META_KEY]: "conductor-1" };
+      let renderer!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(AgentBotComposerItem, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+          } as never),
+        );
+      });
+      expect(renderer.toJSON()).toBeNull();
+      await act(async () => renderer.unmount());
+
+      // 2. Normal agent shows + Bot -> opens modal -> attach sets syncNonce + mention inserts @
+      composerMockBox.current.agent.metadata = {};
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(AgentBotComposerItem, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+          } as never),
+        );
+      });
+      expect(collectNativeViolations(renderer.root)).toEqual([]);
+      expect(JSON.stringify(renderer.toJSON())).toContain("bots.composerAddBtn");
+
+      const triggerBtn = findPressableWithText(renderer.root, "bots.composerAddBtn");
+      expect(triggerBtn).toBeDefined();
+      await act(async () => {
+        triggerBtn!.props.onPress();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(collectNativeViolations(renderer.root)).toEqual([]);
+
+      const attachBtn = findPressableWithText(renderer.root, "bots.attachAction");
+      expect(attachBtn).toBeDefined();
+      await act(async () => {
+        await attachBtn!.props.onPress();
+      });
+      expect(composerMockBox.current.setMetadata).toHaveBeenCalledWith(
+        expect.objectContaining({
+          [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["conductor-1"],
+          [TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY]: expect.any(String),
+        }),
+      );
+      expect(setAgentBotsCalls).toHaveLength(1);
+      expect(setAgentBotsCalls[0]).toEqual(
+        expect.objectContaining({
+          botIds: ["conductor-1"],
+          syncNonce: expect.any(String),
+        }),
+      );
+
+      const mentionBtn = findPressableWithText(renderer.root, "bots.mentionAction");
+      expect(mentionBtn).toBeDefined();
+      await act(async () => {
+        await mentionBtn!.props.onPress();
+      });
+      expect(composerMockBox.current.insertText).toHaveBeenCalledWith(
+        expect.stringMatching(/^@.+ /),
+      );
+      await act(async () => renderer.unmount());
+
+      // Role toggle pill in Composer flips collaborator <-> approver and updates role metadata + botRoles
+      composerMockBox.current.agent.metadata = {
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["conductor-1"],
+        [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: { "conductor-1": "collaborator" },
+      };
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(AgentBotComposerItem, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+          } as never),
+        );
+      });
+      const openRoleBtn = findPressableWithText(renderer.root, "bots.composerCountBtn");
+      expect(openRoleBtn).toBeDefined();
+      await act(async () => {
+        openRoleBtn!.props.onPress();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      const roleToggleBtn = findPressableWithText(renderer.root, "bots.roleCollaborator");
+      expect(roleToggleBtn).toBeDefined();
+      await act(async () => {
+        await roleToggleBtn!.props.onPress();
+      });
+      expect(composerMockBox.current.setMetadata).toHaveBeenCalledWith(
+        expect.objectContaining({
+          [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: { "conductor-1": "approver" },
+        }),
+      );
+      expect(setAgentBotsCalls[setAgentBotsCalls.length - 1]).toEqual(
+        expect.objectContaining({
+          botRoles: { "conductor-1": "approver" },
+        }),
+      );
+      await act(async () => renderer.unmount());
+
+      // Shows Bots (N) count label when already attached, and preserves legacy defaultAttachmentRole: "approver"
+      composerMockBox.current.agent.metadata = {
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["cto-legacy"],
+      };
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(AgentBotComposerItem, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+          } as never),
+        );
+      });
+      expect(JSON.stringify(renderer.toJSON())).toContain("bots.composerCountBtn");
+      const openLegacyBtn = findPressableWithText(renderer.root, "bots.composerCountBtn");
+      expect(openLegacyBtn).toBeDefined();
+      await act(async () => {
+        openLegacyBtn!.props.onPress();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      const attachSecondBtn = findPressableWithText(renderer.root, "bots.attachAction");
+      expect(attachSecondBtn).toBeDefined();
+      await act(async () => {
+        await attachSecondBtn!.props.onPress();
+      });
+      expect(setAgentBotsCalls[setAgentBotsCalls.length - 1]).toEqual(
+        expect.objectContaining({
+          botIds: ["cto-legacy", "conductor-1"],
+          botRoles: { "cto-legacy": "approver", "conductor-1": "collaborator" },
+        }),
+      );
+      await act(async () => renderer.unmount());
+
+      // 3. AgentBotsPanel loads attached bots + delegations, shows unclaimed notice, verdict pills, role toggle, and jumps cleanly
+      composerMockBox.current.agent.metadata = {};
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(AgentBotsPanel, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            params: { agentId: "ag_1" },
+          } as never),
+        );
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(collectNativeViolations(renderer.root)).toEqual([]);
+      const panelJson = JSON.stringify(renderer.toJSON());
+      expect(panelJson).toContain("Check release PRs");
+      expect(panelJson).toContain("bots.delegationStatusWaitingPermission");
+      expect(panelJson).toContain("bots.agentPanelUnclaimedHint");
+      expect(panelJson).toContain("bots.verdictApprove");
+      expect(panelJson).toContain("bots.agentPanelForceReloadAction");
+
+      const panelRoleBtn = findPressableWithText(renderer.root, "bots.roleSetApproverAction");
+      expect(panelRoleBtn).toBeDefined();
+      await act(async () => {
+        await panelRoleBtn!.props.onPress();
+      });
+      expect(setAgentBotsCalls[setAgentBotsCalls.length - 1]).toEqual(
+        expect.objectContaining({
+          agentId: "ag_1",
+          botRoles: { "conductor-1": "approver" },
+        }),
+      );
+
+      const respondBtn = findPressableWithText(renderer.root, "bots.delegationRespondAction");
+      expect(respondBtn).toBeDefined();
+      await act(async () => {
+        respondBtn!.props.onPress();
+      });
+      expect(workbenchOpens[0]).toEqual(
+        expect.objectContaining({
+          hostId: "m4",
+          botId: "conductor-1",
+          threadId: "thr_del_1",
+        }),
+      );
+
+      const detachPanelBtn = findPressableWithText(renderer.root, "bots.detachAction");
+      expect(detachPanelBtn).toBeDefined();
+      await act(async () => {
+        await detachPanelBtn!.props.onPress();
+      });
+      expect(setAgentBotsCalls[setAgentBotsCalls.length - 1]).toEqual(
+        expect.objectContaining({
+          agentId: "ag_1",
+          botIds: [],
+        }),
+      );
+      await act(async () => {
+        renderer.update(
+          React.createElement(AgentBotsPanel, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            params: { agentId: "ag_2" },
+          } as never),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(JSON.stringify(renderer.toJSON())).not.toContain("bots.agentPanelForceReloadAction");
+      await act(async () => renderer.unmount());
+
+      // 4. BotEditorModal renders autoAttachToAgents 3-chip selector and saves selected mode
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(BotEditorModal, {
+            open: true,
+            onOpenChange: () => {},
+            theme: TEST_THEME,
+            actorMemberId: "jerry",
+            defaultHostId: "m4",
+            editingSummary: SAMPLE_BOT_SUMMARY,
+          }),
+        );
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(collectNativeViolations(renderer.root)).toEqual([]);
+      const editorJson = JSON.stringify(renderer.toJSON());
+      expect(editorJson).toContain("bots.autoAttachOff");
+      expect(editorJson).toContain("bots.autoAttachAllowedProjects");
+      expect(editorJson).toContain("bots.autoAttachAll");
+      expect(editorJson).toContain("bots.defaultRoleLabel");
+      expect(editorJson).toContain("bots.roleCollaborator");
+      expect(editorJson).toContain("bots.roleApprover");
+
+      const allowedProjectsChip = findPressableWithText(
+        renderer.root,
+        "bots.autoAttachAllowedProjects",
+      );
+      expect(allowedProjectsChip).toBeDefined();
+      await act(async () => {
+        allowedProjectsChip!.props.onPress();
+      });
+
+      const approverRoleChip = findPressableWithText(renderer.root, "bots.roleApprover");
+      expect(approverRoleChip).toBeDefined();
+      await act(async () => {
+        approverRoleChip!.props.onPress();
+      });
+
+      const pressables = renderer.root.findAll((node) => typeof node.props?.onPress === "function");
+      const saveBtn = pressables[pressables.length - 1];
+      expect(saveBtn).toBeDefined();
+      await act(async () => {
+        await saveBtn!.props.onPress();
+      });
+      expect(updateBotCalls[0]).toEqual(
+        expect.objectContaining({
+          botId: SAMPLE_BOT_SUMMARY.bot.id,
+          autoAttachToAgents: "allowed_projects",
+          defaultAttachmentRole: "approver",
+        }),
+      );
+      await act(async () => renderer.unmount());
+
+      // 5. i18n parity for bots.* keys and {{var}} placeholders
+      const enRaw = JSON.parse(
+        fs.readFileSync(path.join(process.cwd(), "client/locales/en.json"), "utf8"),
+      ) as Record<string, Record<string, string>>;
+      const zhRaw = JSON.parse(
+        fs.readFileSync(path.join(process.cwd(), "client/locales/zh-CN.json"), "utf8"),
+      ) as Record<string, Record<string, string>>;
+      const enBots = enRaw.bots ?? {};
+      const zhBots = zhRaw.bots ?? {};
+      expect(Object.keys(enBots).sort()).toEqual(Object.keys(zhBots).sort());
+
+      const extractPlaceholders = (str: string) =>
+        Array.from(str.matchAll(/\{\{(\w+)\}\}/g))
+          .map((m) => m[1])
+          .sort();
+      for (const [key, enVal] of Object.entries(enBots)) {
+        const zhVal = zhBots[key]!;
+        expect(extractPlaceholders(zhVal)).toEqual(extractPlaceholders(enVal));
+        if (key !== "eventPromptPlaceholder") {
+          expect(enVal.replace(/\{\{\w+\}\}/g, "")).not.toMatch(/\{[^{}]+\}/);
+          expect(zhVal.replace(/\{\{\w+\}\}/g, "")).not.toMatch(/\{[^{}]+\}/);
+        }
+      }
+
+      // 6. Strict same-host isolation: host "ez-dev1" never falls back to registered host "m4"
+      let isoRenderer!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        isoRenderer = TestRenderer.create(
+          React.createElement(AgentBotComposerItem, {
+            theme: TEST_THEME,
+            host: { id: "ez-dev1", label: "ez-dev1" },
+          } as never),
+        );
+      });
+      expect(isoRenderer.toJSON()).toBeNull();
+      await act(async () => isoRenderer.unmount());
+
+      await act(async () => {
+        isoRenderer = TestRenderer.create(
+          React.createElement(AgentBotsPanel, {
+            theme: TEST_THEME,
+            host: { id: "ez-dev1", label: "ez-dev1" },
+            params: { agentId: "ag_1" },
+          } as never),
+        );
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      });
+      expect(JSON.stringify(isoRenderer.toJSON())).not.toContain("Check release PRs");
+      await act(async () => isoRenderer.unmount());
+    } finally {
+      reg.dispose();
+    }
+
+    // 7. Handles setAgentBots { ok: false, reloadStatus: "not_found" } rollback + clears dirty syncNonce + aborts mention
+    const notFoundReg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "m4",
+        members: [],
+        availableTeams: [],
+        workspaces: {},
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+        summary: {
+          memberCount: 0,
+          ownedWorkspaceCount: 0,
+          unclaimedWorkspaceCount: 0,
+          missingIdentityWorkspaceCount: 0,
+          flaggedDriftCount: 0,
+          pendingTeamWorkspaceCount: 0,
+          staleHandoffCount: 0,
+        },
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({
+        hostId: "m4",
+        bots: [SAMPLE_BOT_SUMMARY],
+      }),
+      setAgentBots: async () => ({
+        ok: false,
+        hostId: "m4",
+        agentId: null,
+        attachedBotIds: [],
+        attachedBotRoles: {},
+        attachedBots: [],
+        reloadStatus: "not_found",
+      }),
+    });
+
+    try {
+      composerMockBox.current.context = "agent";
+      composerMockBox.current.agent.metadata = {};
+      composerMockBox.current.setMetadata.mockClear();
+      composerMockBox.current.insertText.mockClear();
+
+      let rollbackRenderer!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        rollbackRenderer = TestRenderer.create(
+          React.createElement(AgentBotComposerItem, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+          } as never),
+        );
+      });
+      const openBtn = findPressableWithText(rollbackRenderer.root, "bots.composerAddBtn");
+      expect(openBtn).toBeDefined();
+      await act(async () => {
+        openBtn!.props.onPress();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(
+        rollbackRenderer.root.findAll((node) => node.props?.scrollable === false).length,
+      ).toBeGreaterThanOrEqual(1);
+
+      const mentionBtn = findPressableWithText(rollbackRenderer.root, "bots.mentionAction");
+      expect(mentionBtn).toBeDefined();
+      await act(async () => {
+        await mentionBtn!.props.onPress();
+      });
+
+      expect(composerMockBox.current.insertText).not.toHaveBeenCalled();
+      expect(composerMockBox.current.setMetadata).toHaveBeenLastCalledWith({
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: [],
+        [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: null,
+        [TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY]: null,
+      });
+      expect(JSON.stringify(rollbackRenderer.toJSON())).toContain("bots.composerAddBtn");
+      await act(async () => rollbackRenderer.unmount());
+    } finally {
+      notFoundReg.dispose();
+    }
+  });
+
+  it("renders BotDock active highlight, persisted scopeFilter, pinned move fix, quick-jump menu, +N Live Inbox Sheet routing, and compact 1-line mobile strip safely on iOS native", async () => {
+    setPlatformOs("ios");
+    resetSidebarPreferencesForTests();
+    resetTeamCollabHostRegistry();
+
+    const collectLocalText = (node: ReactTestInstance): string =>
+      node.children.map((c) => (typeof c === "string" ? c : collectLocalText(c))).join(" ");
+
+    const makeTestSummary = (
+      id: string,
+      name: string,
+      scope: "personal" | "team",
+      status: BotRuntimeSummary["status"],
+      extra?: Partial<BotRuntimeSummary>,
+    ): BotRuntimeSummary => ({
+      ...SAMPLE_BOT_SUMMARY,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id,
+        name,
+        shortName: name.slice(0, 6),
+        scope,
+        ownerMemberId: "jerry",
+        createdAt: `2026-12-15T0${id.length}:00:00.000Z`,
+      },
+      hostId: "m4",
+      status,
+      unreadCount: extra?.unreadCount ?? 0,
+      unreadThreadCount: extra?.unreadThreadCount ?? 0,
+      pendingEvolutionCount: extra?.pendingEvolutionCount ?? 0,
+      needsInputCount: extra?.needsInputCount ?? 0,
+      threads: extra?.threads ?? [
+        {
+          ...SAMPLE_BOT_SUMMARY.threads[0]!,
+          threadId: `thr_${id}_main`,
+          botId: id,
+          agentId: `ag_${id}_main`,
+          title: `${name} Main`,
+          liveStatus: status === "waiting_permission" ? "waiting_permission" : "idle",
+          unread: false,
+        },
+      ],
+      ...extra,
+    });
+
+    const botsList: BotRuntimeSummary[] = [
+      makeTestSummary("bot-1", "Conductor Alpha", "team", "idle"),
+      makeTestSummary("bot-2", "Ops Beta", "team", "waiting_permission", {
+        unreadCount: 1,
+        needsInputCount: 1,
+        threads: [
+          {
+            ...SAMPLE_BOT_SUMMARY.threads[0]!,
+            threadId: "thr_ops_perm",
+            botId: "bot-2",
+            agentId: "ag_ops_perm",
+            title: "Approve Restart",
+            isPrimary: false,
+            liveStatus: "waiting_permission",
+            unread: true,
+          },
+        ],
+      }),
+      makeTestSummary("bot-3", "Liaison Gamma", "personal", "unread", {
+        unreadCount: 2,
+        unreadThreadCount: 1,
+        pendingEvolutionCount: 1,
+        threads: [
+          {
+            ...SAMPLE_BOT_SUMMARY.threads[0]!,
+            threadId: "thr_liaison_u",
+            botId: "bot-3",
+            agentId: "ag_liaison_u",
+            title: "Daily Note",
+            isPrimary: true,
+            liveStatus: "unread",
+            unread: true,
+          },
+        ],
+      }),
+      makeTestSummary("bot-4", "QA Delta", "personal", "idle"),
+      makeTestSummary("bot-5", "Sec Epsilon", "team", "idle"),
+      makeTestSummary("bot-6", "Doc Zeta", "team", "idle"),
+    ];
+
+    let inboxCalls = 0;
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({ hostId: "m4", bots: botsList }),
+      getBot: async (input) => {
+        const found = botsList.find((b) => b.bot.id === input.botId) ?? null;
+        return { found: Boolean(found), summary: found };
+      },
+      readBotBrain: async (input) => {
+        const found = botsList.find((b) => b.bot.id === input.botId) ?? botsList[0]!;
+        return {
+          bot: found.bot,
+          hostId: "m4",
+          canEdit: true,
+          soulMarkdown: "# Soul",
+          coreMemoryMarkdown: "# Core",
+          coreMemoryBytes: 6,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          threads: found.threads,
+          archivedThreads: [],
+          evolutionProposals: [],
+          skills: [],
+          guardrailStatus: {
+            dailySpentUsd: 0,
+            dailyBudgetUsd: 5,
+            autoRunsLastHour: 0,
+            maxAutoRunsPerHour: 12,
+            pausedByGuardrail: false,
+            pauseReason: null,
+          },
+          recentRuns: [],
+        };
+      },
+      markBotRead: async (input) => {
+        const found = botsList.find((b) => b.bot.id === input.botId) ?? null;
+        return { ok: true, summary: found };
+      },
+      getBotInbox: async () => {
+        inboxCalls += 1;
+        return {
+          hostId: "m4",
+          needsInput: [
+            {
+              botId: "bot-2",
+              botName: "Ops Beta",
+              threadId: "thr_ops_perm",
+              threadTitle: "Approve Restart",
+              status: "waiting_permission",
+              pendingPermissions: 1,
+              lastActivityAt: "2026-12-15T12:00:00.000Z",
+            },
+          ],
+          pendingEvolution: [
+            {
+              proposalId: "prop_1",
+              botId: "bot-3",
+              botName: "Liaison Gamma",
+              target: "soul",
+              skillId: null,
+              title: "Update greeting SOP",
+              createdAt: "2026-12-15T11:30:00.000Z",
+            },
+          ],
+          activities: [
+            {
+              id: "act_1",
+              botId: "bot-1",
+              botName: "Conductor Alpha",
+              kind: "delegation",
+              status: "completed",
+              summary: "Reviewed PR #42",
+              at: "2026-12-15T11:00:00.000Z",
+              threadId: "thr_bot-1_main",
+              triggerRunId: null,
+            },
+          ],
+        };
+      },
+    });
+
+    const openedTargets: Array<{
+      hostId: string;
+      botId: string;
+      threadId?: string;
+      inspectorTab?: BotWorkbenchInspectorTab;
+    }> = [];
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      setActiveTeamCollabBot({ hostId: "m4", botId: "bot-2", threadId: "thr_ops_perm" });
+
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(BotDock, {
+            theme: TEST_THEME,
+            actorMemberId: "jerry",
+            isCompactOrTouch: false,
+            onOpenBot: (target) => openedTargets.push(target),
+          }),
+        );
+      });
+      await act(async () => {
+        updateSidebarPreferences({
+          botDockCollapsed: false,
+          botDockDismissed: false,
+          botDockScopeFilter: "all",
+          pinnedBotKeys: ["m4:bot-1", "m4:bot-2"],
+          botOrder: ["m4:bot-1", "m4:bot-2", "m4:bot-3", "m4:bot-4", "m4:bot-5", "m4:bot-6"],
+        });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+
+      // Trigger explicit 280px sidebar layout -> I1 fits 5 exact slots (4 bots + "+2" ghost tile, zero ScrollView)
+      const dockRootWithLayout = renderer!.root.findAll(
+        (n) => typeof n.props?.onLayout === "function",
+      )[0];
+      expect(dockRootWithLayout).toBeDefined();
+      await act(async () => {
+        dockRootWithLayout!.props.onLayout({
+          nativeEvent: { layout: { width: 280, height: 112 } },
+        });
+      });
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+
+      // Zero fontSize <= 9 anywhere in BotDock / BotAvatar tree
+      const tooSmallFonts = renderer!.root.findAll((n) => {
+        const flat = StyleSheet.flatten(n.props?.style) as { fontSize?: unknown } | undefined;
+        return typeof flat?.fontSize === "number" && flat.fontSize <= 9;
+      });
+      expect(tooSmallFonts).toEqual([]);
+
+      // Noise removal: single host hides hostDot; no scope pill rendered in BotAvatar
+      expect(renderer!.root.findAll((n) => n.props?.testID === "bot-avatar-host-dot")).toEqual([]);
+      const avatarText = renderer!.root
+        .findAll((n) => n.type === BotAvatar)
+        .map((n) => collectLocalText(n))
+        .join("|");
+      expect(avatarText).not.toContain("Me");
+      expect(avatarText).not.toContain("T");
+
+      // I1: 5 tiles inside bot-dock-tiles-row (4 bots + +2 ghost tile), uniform height 80 / width 46, no ScrollView
+      const getHeightTiles = (targetHeight: number) => {
+        const row = renderer!.root.findAll((n) => n.props?.testID === "bot-dock-tiles-row")[0]!;
+        expect(row.findAll((n) => n.type === RNScrollView)).toEqual([]);
+        return row.findAll((n) => {
+          if (typeof n.type === "string" || typeof n.props?.style === "function") return false;
+          const flat = StyleSheet.flatten(n.props?.style) as
+            | { width?: number; height?: number }
+            | undefined;
+          return flat?.height === targetHeight;
+        });
+      };
+      const tileBoxesNarrow = getHeightTiles(80);
+      expect(tileBoxesNarrow).toHaveLength(5);
+      for (const box of tileBoxesNarrow) {
+        const flatTile = StyleSheet.flatten(box.props.style) as { width?: number; height?: number };
+        expect(flatTile.width).toBe(46);
+        expect(flatTile.height).toBe(80);
+      }
+      expect(collectLocalText(renderer!.root)).toContain("bots.inboxOverflowMore");
+      expect(collectLocalText(renderer!.root)).toContain("bots.inboxOverflowSubLabel");
+
+      // Wide sidebar (>= 300px) bumps tile width to 50px while keeping 80px height
+      await act(async () => {
+        dockRootWithLayout!.props.onLayout({
+          nativeEvent: { layout: { width: 320, height: 112 } },
+        });
+      });
+      const tileBoxesWide = getHeightTiles(80);
+      expect(tileBoxesWide).toHaveLength(5);
+      for (const box of tileBoxesWide) {
+        const flatTile = StyleSheet.flatten(box.props.style) as { width?: number; height?: number };
+        expect(flatTile.width).toBe(50);
+        expect(flatTile.height).toBe(80);
+      }
+      await act(async () => {
+        dockRootWithLayout!.props.onLayout({
+          nativeEvent: { layout: { width: 280, height: 112 } },
+        });
+      });
+
+      // B-Ortho: Active tile (bot-2, waiting_permission) uses surface2 + neutral border + 20x2 bottom accent bar,
+      // while its BotAvatar keeps waiting_permission statusWarning borderWidth=2 ring!
+      const activeTile = renderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => n.props?.accessibilityLabel === "Ops Beta");
+      expect(activeTile?.props.accessibilityState).toEqual({ selected: true });
+      const activeBar = renderer!.root.findAll(
+        (n) =>
+          n.props?.testID === "bot-tile-active-bar" &&
+          n.parent?.props?.testID !== "bot-tile-active-bar",
+      );
+      expect(activeBar).toHaveLength(1);
+      expect(StyleSheet.flatten(activeBar[0]!.props.style)?.backgroundColor).toBe(
+        TEST_THEME.colors.accent,
+      );
+      const opsAvatarFrame = activeTile!.findAll(
+        (n) =>
+          n.props?.testID === "bot-avatar-frame" && n.parent?.props?.testID !== "bot-avatar-frame",
+      )[0]!;
+      const opsFrameStyle = StyleSheet.flatten(opsAvatarFrame.props.style);
+      expect(opsFrameStyle?.borderColor).toBe(TEST_THEME.colors.statusWarning);
+      expect(opsFrameStyle?.borderWidth).toBe(2);
+
+      // Color discipline: unread bot (bot-3) uses statusDanger text & neutral border (no colored ring); idle uses border=1
+      const liaisonTile = renderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => n.props?.accessibilityLabel === "Liaison Gamma")!;
+      const liaisonAvatarStyle = StyleSheet.flatten(
+        liaisonTile.findAll(
+          (n) =>
+            n.props?.testID === "bot-avatar-frame" &&
+            n.parent?.props?.testID !== "bot-avatar-frame",
+        )[0]!.props.style,
+      );
+      expect(liaisonAvatarStyle?.borderColor).toBe(TEST_THEME.colors.border);
+      expect(liaisonAvatarStyle?.borderWidth).toBe(1);
+      const unreadStatusNode = liaisonTile.findAll(
+        (n) =>
+          n.props?.numberOfLines === 1 &&
+          n.parent?.props?.numberOfLines !== 1 &&
+          collectLocalText(n) === "bots.statusUnread",
+      )[0]!;
+      expect(StyleSheet.flatten(unreadStatusNode.props?.style)?.color).toBe(
+        TEST_THEME.colors.statusDanger,
+      );
+
+      // Independent collapse chevron lives directly in header without opening menu
+      const collapseHeaderBtn = renderer!.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.accessibilityLabel === "bots.collapseDock" &&
+          n.parent?.props?.accessibilityLabel !== "bots.collapseDock",
+      )[0];
+      expect(collapseHeaderBtn).toBeDefined();
+
+      // Open Actions menu via sibling ⋯ button for pinned bot-2, verify quick-jump thread, and move left inside pinned zone
+      const menuBtns = renderer!.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.accessibilityLabel === "bots.tileActionsA11y" &&
+          n.parent?.props?.accessibilityLabel !== "bots.tileActionsA11y",
+      );
+      expect(menuBtns.length).toBe(4);
+      await act(async () => {
+        menuBtns[1]!.props.onPress();
+      });
+      expect(collectLocalText(renderer!.root)).toContain("Approve Restart");
+      const moveLeftBtn = renderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectLocalText(n).includes("bots.menuMoveLeft"));
+      expect(moveLeftBtn).toBeDefined();
+      await act(async () => {
+        moveLeftBtn!.props.onPress();
+      });
+
+      // Moving pinned bot-2 left swaps pinned order inside pinned zone and keeps botOrder >= pinnedBotKeys
+      const prefsAfterMove = getSidebarPreferences();
+      expect(prefsAfterMove.pinnedBotKeys).toEqual(["m4:bot-2", "m4:bot-1"]);
+      expect(prefsAfterMove.botOrder.slice(0, 2)).toEqual(["m4:bot-2", "m4:bot-1"]);
+
+      // H1 Header ⋯ options menu sets scopeFilter -> shows clearable filter chip -> resets to "all" -> set "team" again
+      const openDockOptionsAndPick = async (filterText: string) => {
+        const dockMenuBtn = renderer!.root.findAll(
+          (n) =>
+            typeof n.type !== "string" &&
+            typeof n.props?.onPress === "function" &&
+            n.props?.accessibilityLabel === "bots.dockMenuA11y",
+        )[0];
+        expect(dockMenuBtn).toBeDefined();
+        await act(async () => {
+          dockMenuBtn!.props.onPress();
+        });
+        const optionBtn = renderer!.root
+          .findAll((n) => typeof n.props?.onPress === "function")
+          .find((n) => collectLocalText(n) === filterText);
+        expect(optionBtn).toBeDefined();
+        await act(async () => {
+          optionBtn!.props.onPress();
+        });
+      };
+
+      await openDockOptionsAndPick("bots.filterTeam");
+      expect(getSidebarPreferences().botDockScopeFilter).toBe("team");
+      const clearFilterBtn = renderer!.root.findAll(
+        (n) =>
+          typeof n.type !== "string" &&
+          typeof n.props?.onPress === "function" &&
+          typeof n.props?.accessibilityLabel === "string" &&
+          n.props.accessibilityLabel.startsWith("bots.dockClearFilterA11y"),
+      )[0];
+      expect(clearFilterBtn).toBeDefined();
+      await act(async () => {
+        clearFilterBtn!.props.onPress();
+      });
+      expect(getSidebarPreferences().botDockScopeFilter).toBe("all");
+      await openDockOptionsAndPick("bots.filterTeam");
+      expect(getSidebarPreferences().botDockScopeFilter).toBe("team");
+
+      // Open Live Inbox Sheet via +N / inbox trigger (on-demand getBotInbox called once)
+      expect(inboxCalls).toBe(0);
+      const openInboxBtn = renderer!.root.findAll(
+        (n) =>
+          typeof n.type !== "string" &&
+          typeof n.props?.onPress === "function" &&
+          n.props?.accessibilityLabel === "bots.openInboxA11y",
+      )[0];
+      expect(openInboxBtn).toBeDefined();
+      await act(async () => {
+        openInboxBtn!.props.onPress();
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(inboxCalls).toBe(1);
+      const inboxText = collectLocalText(renderer!.root);
+      expect(inboxText).toContain("Approve Restart");
+      expect(inboxText).toContain("Update greeting SOP");
+      expect(inboxText).toContain("Reviewed PR #42");
+
+      // Click pending evolution row -> routes directly to inspectorTab="setup"
+      const evoBtn = renderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectLocalText(n).includes("Update greeting SOP"));
+      expect(evoBtn).toBeDefined();
+      await act(async () => {
+        evoBtn!.props.onPress();
+      });
+      expect(openedTargets.at(-1)).toEqual(
+        expect.objectContaining({
+          hostId: "m4",
+          botId: "bot-3",
+          inspectorTab: "setup",
+        }),
+      );
+
+      // Compact / Mobile mode renders 1-line strip without permanent tile ⋯ buttons and supports long-press menu
+      await act(async () => {
+        renderer!.update(
+          React.createElement(BotDock, {
+            theme: TEST_THEME,
+            actorMemberId: "jerry",
+            isCompactOrTouch: true,
+            onOpenBot: (target) => openedTargets.push(target),
+          }),
+        );
+      });
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+      expect(collectLocalText(renderer!.root)).toContain("bots.filterTeam");
+      expect(
+        renderer!.root.findAll((n) => n.props?.accessibilityLabel === "bots.tileActionsA11y"),
+      ).toEqual([]);
+      const compactBotBtn = renderer!.root
+        .findAll((n) => typeof n.props?.onLongPress === "function")
+        .find((n) => n.props?.accessibilityLabel === "Ops Beta");
+      expect(compactBotBtn).toBeDefined();
+      await act(async () => {
+        compactBotBtn!.props.onLongPress();
+      });
+      expect(collectLocalText(renderer!.root)).toContain("bots.menuOpenWorkbench");
+
+      // BotWorkbenchScreen opens requested inspectorTab and updates activeBot store
+      let wbRenderer: TestRenderer.ReactTestRenderer | null = null;
+      try {
+        await act(async () => {
+          wbRenderer = TestRenderer.create(
+            React.createElement(BotWorkbenchScreen, {
+              theme: TEST_THEME,
+              host: { id: "m4", label: "m4" },
+              layout: { compact: false, platform: "ios" },
+              params: {
+                hostId: "m4",
+                botId: "bot-3",
+                inspectorTab: "skills",
+                actorMemberId: "jerry",
+              },
+            }),
+          );
+        });
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        });
+        expect(collectNativeViolations(wbRenderer!.root)).toEqual([]);
+        expect(collectLocalText(wbRenderer!.root)).toContain("bots.privateSkillsTitle");
+        expect(getActiveTeamCollabBot()).toEqual({
+          hostId: "m4",
+          botId: "bot-3",
+          threadId: "thr_liaison_u",
+        });
+      } finally {
+        if (wbRenderer) {
+          await act(async () => {
+            updateSidebarPreferences({ botWorkbenchInspectorOpen: false });
+          });
+          await act(async () => wbRenderer!.unmount());
+        }
+      }
+      expect(getActiveTeamCollabBot()).toBeNull();
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      resetSidebarPreferencesForTests();
+      Platform.OS = ORIGINAL_PLATFORM_OS;
+    }
+  });
+
+  it("prioritizes persisted lastThreadByBot over unread thread when opening a Bot from BotDock", async () => {
+    setPlatformOs("ios");
+    const openedTargets: Array<{ hostId: string; botId: string; threadId?: string }> = [];
+    const dockSummary: BotRuntimeSummary = {
+      ...SAMPLE_BOT_SUMMARY,
+      threads: [
+        {
+          threadId: "thr_primary",
+          botId: "conductor-1",
+          agentId: "ag_bot_1",
+          title: "Primary",
+          isPrimary: true,
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-17T00:00:00.000Z",
+          lastActivityAt: "2026-12-17T01:00:00.000Z",
+        },
+        {
+          threadId: "thr_saved",
+          botId: "conductor-1",
+          agentId: "ag_bot_2",
+          title: "Saved",
+          isPrimary: false,
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-17T00:10:00.000Z",
+          lastActivityAt: "2026-12-17T02:00:00.000Z",
+        },
+        {
+          threadId: "thr_unread",
+          botId: "conductor-1",
+          agentId: "ag_bot_3",
+          title: "Unread",
+          isPrimary: false,
+          unread: true,
+          liveStatus: "unread",
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-17T00:20:00.000Z",
+          lastActivityAt: "2026-12-17T03:00:00.000Z",
+        },
+      ],
+      activeThreadCount: 3,
+      unreadCount: 1,
+      status: "unread",
+    };
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async () => ({
+        workspaceId: "ws_1",
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "m4",
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({ hostId: "m4", bots: [dockSummary] }),
+    });
+
+    updateSidebarPreferences({
+      botWorkbenchUi: {
+        lastThreadByBot: { "m4:conductor-1": "thr_saved" },
+        draftByThread: {},
+        inspectorTabByBot: {},
+        splitWidth: 1200,
+      },
+    });
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotDock
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            isCompactOrTouch={false}
+            onOpenBot={(target) => openedTargets.push(target)}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      const botTile = renderer!.root.find(
+        (n) =>
+          n.props?.accessibilityLabel === "Release Conductor" &&
+          n.parent?.props?.accessibilityLabel !== "Release Conductor",
+      );
+      await act(async () => {
+        botTile.props.onPress();
+      });
+      expect(openedTargets[0]?.threadId).toBe("thr_saved");
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
+      resetSidebarPreferencesForTests();
+      reg.dispose();
+    }
+  });
+});
