@@ -96,11 +96,21 @@ import {
   type TeamCollabHostEntry,
 } from "./host-registry.js";
 import {
+  ensureMemberPrefsSyncSubscription,
+  reconcileMemberPrefsForSession,
+} from "./member-prefs-sync.js";
+import {
   ensureHostNotificationFilterStatus,
   getHostNotificationFiltersSnapshot,
   subscribeHostNotificationFilters,
 } from "./sound-engine.js";
-import { getDeviceReaderId, readLocalHostIds, useSidebarPreferenceSelector } from "./web.js";
+import {
+  getDeviceReaderId,
+  isSidebarDevicePreferencesReady,
+  readLocalHostIds,
+  subscribeDevicePrefsReady,
+  useSidebarPreferenceSelector,
+} from "./web.js";
 import {
   getLiveWorkspaceRecord,
   getRosterRefreshVersion,
@@ -2918,6 +2928,11 @@ export function useAggregatedSidebarWorkspaces(
   const hosts = useHosts();
   const teamHosts = useTeamCollabHosts();
   const pinnedKeys = useSidebarPreferenceSelector((p) => p.pinnedKeys, stringArraysEqual);
+  const devicePrefsReady = useSyncExternalStore(
+    subscribeDevicePrefsReady,
+    isSidebarDevicePreferencesReady,
+    isSidebarDevicePreferencesReady,
+  );
   const rosterRefreshVersion = useRosterRefreshVersion();
 
   const hostLabelMapForTriage = useMemo(
@@ -3054,6 +3069,15 @@ export function useAggregatedSidebarWorkspaces(
     const list = onlineHostKey ? onlineHostKey.split(",") : [];
     syncWatchedHostIds(list);
   }, [onlineHostKey]);
+
+  useEffect(() => {
+    ensureMemberPrefsSyncSubscription();
+    reconcileMemberPrefsForSession({
+      actingMemberId,
+      onlineHostIds: onlineHostSet,
+      hostEntries: teamHosts,
+    });
+  }, [actingMemberId, devicePrefsReady, onlineHostSet, teamHosts]);
 
   const projectGroups = useProjects({
     groupBy: (proj) => ({ key: proj.ref.key, title: proj.displayName }),

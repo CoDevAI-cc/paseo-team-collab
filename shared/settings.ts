@@ -1,6 +1,7 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { IDENTITY_COLOR_NAMES, type IdentityColorName } from "./identity-palette.js";
+import { OfflineMemberPrefsStashSchema } from "./member-prefs.js";
 import {
   DEFAULT_MODELS_DEV_ENDPOINT_URL,
   ModelPriceOverrideSchema,
@@ -1058,6 +1059,12 @@ export const SidebarDevicePreferencesSchema = z.object({
     .array(z.string())
     .catch(() => [])
     .default(() => []),
+  botDockUpdatedAt: z.string().min(1).nullable().catch(null).default(null),
+  workspaceOrderUpdatedAt: z.string().min(1).nullable().catch(null).default(null),
+  primaryBotKey: z.string().min(1).max(256).nullable().catch(null).default(null),
+  primaryBotUpdatedAt: z.string().min(1).nullable().catch(null).default(null),
+  syncedPrefsMemberId: z.string().min(1).nullable().catch(null).default(null),
+  offlineMemberPrefsStash: OfflineMemberPrefsStashSchema,
 });
 export type SidebarDevicePreferences = z.infer<typeof SidebarDevicePreferencesSchema>;
 
@@ -1094,6 +1101,12 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     botWorkbenchInspectorOpen: false,
     pinnedBotKeys: [],
     botOrder: [],
+    botDockUpdatedAt: null,
+    workspaceOrderUpdatedAt: null,
+    primaryBotKey: null,
+    primaryBotUpdatedAt: null,
+    syncedPrefsMemberId: null,
+    offlineMemberPrefsStash: {},
   },
 );
 

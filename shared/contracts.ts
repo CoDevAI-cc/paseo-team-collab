@@ -1,6 +1,7 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { escapeCsvCell } from "./csv.js";
+import { MemberSyncedPreferencesSchema, type MemberSyncedPreferences } from "./member-prefs.js";
 import {
   ModelPriceEntrySchema,
   ModelPriceOverrideSchema,
@@ -1577,6 +1578,7 @@ export const teamCollabSidebarSnapshotRpc = defineRpc({
     handoffs: z.array(WorkspaceHandoffBriefSchema).optional(),
     labelColors: z.array(WorkspaceLabelColorEntrySchema).default([]),
     savedViews: z.array(SavedSidebarViewSchema).default([]),
+    memberPrefs: z.array(MemberSyncedPreferencesSchema).default([]),
   }),
 });
 
@@ -1587,6 +1589,16 @@ export const teamCollabSidebarSavedViewsSetRpc = defineRpc({
   }),
   output: z.object({
     savedViews: z.array(SavedSidebarViewSchema),
+  }),
+});
+
+export const teamCollabSidebarMemberPrefsSetRpc = defineRpc({
+  name: "team_collab.sidebar.member_prefs.set.request",
+  input: z.object({
+    prefs: MemberSyncedPreferencesSchema,
+  }),
+  output: z.object({
+    prefs: MemberSyncedPreferencesSchema,
   }),
 });
 
@@ -1917,17 +1929,24 @@ export type TeamCollabAuditExportOutput = z.infer<typeof teamCollabAuditExportRp
 export type TeamCollabSidebarSnapshotInput = z.infer<typeof teamCollabSidebarSnapshotRpc.input>;
 export type TeamCollabSidebarSnapshotOutput = Omit<
   z.infer<typeof teamCollabSidebarSnapshotRpc.output>,
-  "members" | "labelColors" | "savedViews"
+  "members" | "labelColors" | "savedViews" | "memberPrefs"
 > & {
   members: TeamMemberProfile[];
   labelColors?: WorkspaceLabelColorEntry[];
   savedViews?: SavedSidebarView[];
+  memberPrefs?: MemberSyncedPreferences[];
 };
 export type TeamCollabSidebarSavedViewsSetInput = z.infer<
   typeof teamCollabSidebarSavedViewsSetRpc.input
 >;
 export type TeamCollabSidebarSavedViewsSetOutput = z.infer<
   typeof teamCollabSidebarSavedViewsSetRpc.output
+>;
+export type TeamCollabSidebarMemberPrefsSetInput = z.infer<
+  typeof teamCollabSidebarMemberPrefsSetRpc.input
+>;
+export type TeamCollabSidebarMemberPrefsSetOutput = z.infer<
+  typeof teamCollabSidebarMemberPrefsSetRpc.output
 >;
 export type TeamCollabTriageSnapshotInput = z.infer<typeof teamCollabTriageSnapshotRpc.input>;
 export type TeamCollabTriageSnapshotOutput = Omit<
@@ -3062,6 +3081,7 @@ export type TeamCollabUsageBackfillCostOutput = z.infer<
 
 export * from "./bots.js";
 export * from "./bot-contracts.js";
+export * from "./member-prefs.js";
 
 export {
   ModelPriceEntrySchema,
