@@ -34,6 +34,9 @@ type BotDelegationRow = {
   caller_agent_id: string;
   caller_workspace_id: string | null;
   caller_title: string | null;
+  caller_bot_id: string | null;
+  depth: number | null;
+  delegation_chain: string | null;
   bot_id: string;
   bot_name: string;
   bot_thread_id: string;
@@ -52,6 +55,7 @@ type BotDelegationRow = {
 };
 
 const DELEGATION_SELECT_COLS = `delegation_id, caller_agent_id, caller_workspace_id, caller_title,
+                caller_bot_id, depth, delegation_chain,
                 bot_id, bot_name, bot_thread_id, bot_agent_id, actor_member_id,
                 task_summary, intent, mode, status, verdict, result_summary, callback_delivered,
                 created_at, updated_at, completed_at`;
@@ -256,7 +260,7 @@ function mapEvolutionRow(row: BotEvolutionRow): BotEvolutionProposal {
   };
 }
 
-const BOT_MEMORY_SCHEMA_VERSION = 3;
+const BOT_MEMORY_SCHEMA_VERSION = 4;
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -358,6 +362,9 @@ export class BotMemoryStore {
         caller_agent_id TEXT NOT NULL,
         caller_workspace_id TEXT,
         caller_title TEXT,
+        caller_bot_id TEXT,
+        depth INTEGER NOT NULL DEFAULT 0,
+        delegation_chain TEXT NOT NULL DEFAULT '[]',
         bot_id TEXT NOT NULL,
         bot_name TEXT NOT NULL,
         bot_thread_id TEXT NOT NULL,
@@ -410,6 +417,17 @@ export class BotMemoryStore {
     }
     if (!existingDelegationCols.has("verdict")) {
       this.db.exec(`ALTER TABLE bot_delegations ADD COLUMN verdict TEXT`);
+    }
+    if (!existingDelegationCols.has("caller_bot_id")) {
+      this.db.exec(`ALTER TABLE bot_delegations ADD COLUMN caller_bot_id TEXT`);
+    }
+    if (!existingDelegationCols.has("depth")) {
+      this.db.exec(`ALTER TABLE bot_delegations ADD COLUMN depth INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!existingDelegationCols.has("delegation_chain")) {
+      this.db.exec(
+        `ALTER TABLE bot_delegations ADD COLUMN delegation_chain TEXT NOT NULL DEFAULT '[]'`,
+      );
     }
 
     const existingCols = new Set(
@@ -1462,11 +1480,27 @@ export class BotMemoryStore {
     ) {
       verdict = row.verdict;
     }
+    let delegationChain: string[] = [];
+    if (typeof row.delegation_chain === "string" && row.delegation_chain.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(row.delegation_chain) as unknown;
+        if (Array.isArray(parsed)) {
+          delegationChain = parsed.filter((item): item is string => typeof item === "string");
+        }
+      } catch {
+        delegationChain = [];
+      }
+    }
+    const rawDepth = Number(row.depth ?? 0);
+    const depth = Number.isFinite(rawDepth) ? Math.max(0, Math.min(8, Math.floor(rawDepth))) : 0;
     return {
       delegationId: row.delegation_id,
       callerAgentId: row.caller_agent_id,
       callerWorkspaceId: row.caller_workspace_id,
       callerTitle: row.caller_title,
+      callerBotId: row.caller_bot_id ?? null,
+      depth,
+      delegationChain,
       botId: row.bot_id,
       botName: row.bot_name,
       botThreadId: row.bot_thread_id,
@@ -1493,16 +1527,20 @@ export class BotMemoryStore {
       .prepare(
         `INSERT INTO bot_delegations (
            delegation_id, caller_agent_id, caller_workspace_id, caller_title,
+           caller_bot_id, depth, delegation_chain,
            bot_id, bot_name, bot_thread_id, bot_agent_id, actor_member_id,
            task_summary, intent, mode, status, verdict, result_summary, callback_delivered,
            created_at, updated_at, completed_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.delegationId,
         record.callerAgentId,
         record.callerWorkspaceId ?? null,
         record.callerTitle ?? null,
+        record.callerBotId ?? null,
+        Math.max(0, Math.floor(record.depth ?? 0)),
+        JSON.stringify(record.delegationChain ?? []),
         record.botId,
         record.botName,
         record.botThreadId,
@@ -1570,6 +1608,20 @@ export class BotMemoryStore {
 
   getOldestActiveDelegationByBotAgentId(botAgentId: string): BotDelegationRecord | null {
     return this.listActiveDelegationsByBotAgentId(botAgentId)[0] ?? null;
+  }
+
+  listActiveDelegationsByCallerAgentId(callerAgentId: string): BotDelegationRecord[] {
+    if (this.closed) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT ${DELEGATION_SELECT_COLS}
+         FROM bot_delegations
+         WHERE caller_agent_id = ?
+           AND status IN ('running', 'waiting_permission', 'needs_input')
+         ORDER BY created_at ASC`,
+      )
+      .all(callerAgentId) as BotDelegationRow[];
+    return rows.map((row) => this.mapDelegationRow(row));
   }
 
   listActiveDelegationsForBot(botId: string): BotDelegationRecord[] {

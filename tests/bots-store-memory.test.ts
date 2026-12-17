@@ -438,11 +438,17 @@ describe("BotStore and BotMemoryStore", () => {
 
       reopened.close();
 
-      // Verify PRAGMA user_version = 3 (Phase 1 cognitive schema: scope, owner_member_id, target_path)
+      // Verify PRAGMA user_version = 4 (Phase 2 delegation schema adds caller_bot_id, depth, delegation_chain)
       const checkVerDb = new DatabaseSync(path.join(m2Store.botsRootDir, "bots.sqlite"));
       expect(
         (checkVerDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(3);
+      ).toBe(4);
+      const delegationCols = (
+        checkVerDb.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(delegationCols).toEqual(
+        expect.arrayContaining(["caller_bot_id", "depth", "delegation_chain"]),
+      );
       const evoCols = (
         checkVerDb.prepare(`PRAGMA table_info(bot_evolution_proposals)`).all() as Array<{
           name: string;
@@ -532,7 +538,7 @@ describe("BotStore and BotMemoryStore", () => {
       const afterDb = new DatabaseSync(path.join(crashStore.botsRootDir, "bots.sqlite"));
       expect(
         (afterDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(3);
+      ).toBe(4);
       afterDb.close();
     } finally {
       fs.rmSync(crashDir, { recursive: true, force: true });

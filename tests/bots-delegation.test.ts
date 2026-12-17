@@ -978,7 +978,10 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       makeToolContext(botCtxAgent, harness.paseo) as never,
     );
     expect(depthBlocked.isError).toBe(true);
-    expect(depthBlocked.text).toContain("depth = 1");
+    expect(depthBlocked.text).toContain("cannot delegate to itself");
+    expect(
+      (depthBlocked as { structuredContent?: { errorCode?: string } }).structuredContent?.errorCode,
+    ).toBe("self_delegation");
 
     // Rate limit blocks after maxAutoRunsPerHour=1
     const callerAllowed: MockAgentState = {

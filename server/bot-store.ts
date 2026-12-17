@@ -355,7 +355,11 @@ export class BotStore {
   }
 
   upsertBot(bot: BotDefinition): BotDefinition {
-    const valid = BotDefinitionSchema.parse(bot);
+    const parsed = BotDefinitionSchema.parse(bot);
+    const valid =
+      parsed.scope === "team" && parsed.isPrimaryPersonalBot
+        ? BotDefinitionSchema.parse({ ...parsed, isPrimaryPersonalBot: false })
+        : parsed;
     const current = this.readRegistry();
     const idx = current.bots.findIndex((b) => b.id === valid.id);
     const nextBots = [...current.bots];
@@ -366,6 +370,80 @@ export class BotStore {
     }
     this.writeRegistry(nextBots, current.mcpTemplates);
     return valid;
+  }
+
+  upsertBotWithPrimaryExclusivity(bot: BotDefinition): {
+    bot: BotDefinition;
+    demotedBotIds: string[];
+  } {
+    const parsed = BotDefinitionSchema.parse(bot);
+    const valid =
+      parsed.scope === "team" && parsed.isPrimaryPersonalBot
+        ? BotDefinitionSchema.parse({ ...parsed, isPrimaryPersonalBot: false })
+        : parsed;
+    const current = this.readRegistry();
+    const ownerKey = valid.ownerMemberId.trim().toLowerCase();
+    const demotedBotIds: string[] = [];
+    const nextBots: BotDefinition[] = [];
+    let replaced = false;
+
+    for (const existing of current.bots) {
+      if (existing.id === valid.id) {
+        nextBots.push(valid);
+        replaced = true;
+        continue;
+      }
+      if (
+        valid.isPrimaryPersonalBot &&
+        existing.scope === "personal" &&
+        existing.ownerMemberId.trim().toLowerCase() === ownerKey &&
+        existing.isPrimaryPersonalBot
+      ) {
+        demotedBotIds.push(existing.id);
+        nextBots.push({
+          ...existing,
+          isPrimaryPersonalBot: false,
+          updatedAt: valid.updatedAt,
+        });
+        continue;
+      }
+      nextBots.push(existing);
+    }
+
+    if (!replaced) {
+      nextBots.push(valid);
+    }
+    this.writeRegistry(nextBots, current.mcpTemplates);
+    return { bot: valid, demotedBotIds };
+  }
+
+  clearPrimaryPersonalBotForMember(memberId: string, updatedAt?: string): string[] {
+    const memberKey = memberId.trim().toLowerCase();
+    if (!memberKey) {
+      return [];
+    }
+    const current = this.readRegistry();
+    const demotedBotIds: string[] = [];
+    const nextUpdatedAt = updatedAt ?? new Date().toISOString();
+    const nextBots = current.bots.map((existing) => {
+      if (
+        existing.scope === "personal" &&
+        existing.ownerMemberId.trim().toLowerCase() === memberKey &&
+        existing.isPrimaryPersonalBot === true
+      ) {
+        demotedBotIds.push(existing.id);
+        return {
+          ...existing,
+          isPrimaryPersonalBot: false,
+          updatedAt: nextUpdatedAt,
+        };
+      }
+      return existing;
+    });
+    if (demotedBotIds.length > 0) {
+      this.writeRegistry(nextBots, current.mcpTemplates);
+    }
+    return demotedBotIds;
   }
 
   removeBotRecord(botId: string): boolean {

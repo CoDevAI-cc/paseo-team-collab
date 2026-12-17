@@ -43,10 +43,13 @@ import {
   getDefaultAgentsMarkdown,
   isBotThreadPlaceholderTitle,
   isValidSimpleCronExpr,
+  makeBotDockKey,
   parseManagedBotMetadata,
+  parsePrimaryBotDockKey,
   resolveBotAgentModeCandidates,
   resolveBotThreadKind,
   resolveMcpSecretHeader,
+  sanitizeAllowedDelegateBotIds,
   sanitizeMcpEndpointHint,
   shouldSyncBotThreadMode,
   splitBotProviderSpec,
@@ -71,6 +74,8 @@ import {
   type TeamCollabBotsBrainSaveInput,
   type TeamCollabBotsCreateInput,
   type TeamCollabBotsDeleteInput,
+  type TeamCollabBotsEnsurePrimaryInput,
+  type TeamCollabBotsEnsurePrimaryOutput,
   type TeamCollabBotsEvolutionResolveInput,
   type TeamCollabBotsEvolutionResolveOutput,
   type TeamCollabBotsInboxInput,
@@ -113,6 +118,13 @@ import {
   BotStore,
 } from "./bot-store.js";
 
+export interface PrimaryPersonalBotChangeEvent {
+  memberId: string;
+  primaryBotKey: string | null;
+  updatedAt: string;
+  clearedBotKey: string | null;
+}
+
 export interface BotRuntimeOptions {
   botStore: BotStore;
   memoryStore: BotMemoryStore;
@@ -127,6 +139,7 @@ export interface BotRuntimeOptions {
   getScheduler?: () => BotScheduler | null;
   getPolicies?: () => { enforceWorktreeOnCreate: boolean };
   onWorkspaceAssigned?: (workspaceId: string, paseo: PaseoApi | null | undefined) => void;
+  onPrimaryPersonalBotChanged?: (event: PrimaryPersonalBotChangeEvent) => void;
   executeWorkspaceHandoff?: (
     input: ExecuteWorkspaceHandoffInput,
     paseo: PaseoApi,
@@ -135,6 +148,14 @@ export interface BotRuntimeOptions {
     input: AddWorkspaceHandoffAnnotationInput,
     paseo: PaseoApi,
   ) => Promise<AddWorkspaceHandoffAnnotationOutput>;
+}
+
+export function computeDelegationThreadId(botId: string, callerAgentId: string): string {
+  return `thr_del_${crypto
+    .createHash("sha256")
+    .update(`${botId}:${callerAgentId}`)
+    .digest("hex")
+    .slice(0, 12)}`;
 }
 
 function slugifyBotId(rawName: string, templateId?: string): string {
@@ -300,6 +321,7 @@ export class BotRuntime {
     workspaceId: string,
     paseo: PaseoApi | null | undefined,
   ) => void;
+  private readonly onPrimaryPersonalBotChanged?: (event: PrimaryPersonalBotChangeEvent) => void;
   private readonly executeWorkspaceHandoff?: (
     input: ExecuteWorkspaceHandoffInput,
     paseo: PaseoApi,
@@ -333,6 +355,7 @@ export class BotRuntime {
     this.getScheduler = options.getScheduler;
     this.getPolicies = options.getPolicies;
     this.onWorkspaceAssigned = options.onWorkspaceAssigned;
+    this.onPrimaryPersonalBotChanged = options.onPrimaryPersonalBotChanged;
     this.executeWorkspaceHandoff = options.executeWorkspaceHandoff;
     this.addWorkspaceHandoffAnnotation = options.addWorkspaceHandoffAnnotation;
   }
@@ -1138,6 +1161,7 @@ export class BotRuntime {
     input: TeamCollabBotsCreateInput,
     paseo: PaseoApi | null | undefined,
   ): Promise<{ ok: boolean; summary: BotRuntimeSummary }> {
+    const actorMemberId = input.actorMemberId.trim();
     const requestedId = input.id?.trim();
     const botId = requestedId || slugifyBotId(input.name, input.templateId);
     if (this.botStore.getBot(botId)) {
@@ -1162,7 +1186,7 @@ export class BotRuntime {
       templateId: input.templateId,
       avatar,
       scope: input.scope,
-      ownerMemberId: input.actorMemberId,
+      ownerMemberId: actorMemberId,
       teamSlug: input.scope === "team" ? (input.teamSlug ?? null) : null,
       maintainerMemberIds: input.maintainerMemberIds ?? [],
       primaryAgentId: null,
@@ -1187,6 +1211,9 @@ export class BotRuntime {
         ? { defaultAttachmentRole: input.defaultAttachmentRole }
         : {}),
       planGateEnabled: input.planGateEnabled ?? true,
+      isPrimaryPersonalBot:
+        input.scope === "personal" ? Boolean(input.isPrimaryPersonalBot) : false,
+      allowedDelegateBotIds: sanitizeAllowedDelegateBotIds(input.allowedDelegateBotIds, botId),
       createdAt: now,
       updatedAt: now,
     };
@@ -1216,7 +1243,15 @@ export class BotRuntime {
       };
     }
 
-    this.botStore.upsertBot(bot);
+    this.botStore.upsertBotWithPrimaryExclusivity(bot);
+    if (bot.scope === "personal" && bot.isPrimaryPersonalBot === true) {
+      this.onPrimaryPersonalBotChanged?.({
+        memberId: bot.ownerMemberId,
+        primaryBotKey: makeBotDockKey(this.getHostId(), bot.id),
+        updatedAt: bot.updatedAt,
+        clearedBotKey: null,
+      });
+    }
 
     // Best-effort eager primary agent creation; falls back to lazy creation on first send.
     try {
@@ -1234,20 +1269,20 @@ export class BotRuntime {
           primaryAgentId: agentId,
           updatedAt: new Date().toISOString(),
         };
-        this.botStore.upsertBot(updatedBot);
+        this.botStore.upsertBotWithPrimaryExclusivity(updatedBot);
         this.memoryStore.upsertThread({
           threadId,
           botId: bot.id,
           agentId,
           title,
           isPrimary: true,
-          createdByMemberId: input.actorMemberId,
+          createdByMemberId: actorMemberId,
           createdAt: now,
           lastActivityAt: now,
         });
         return {
           ok: true,
-          summary: await this.buildSummary(updatedBot, input.actorMemberId, paseo),
+          summary: await this.buildSummary(updatedBot, actorMemberId, paseo),
         };
       }
     } catch {
@@ -1256,7 +1291,7 @@ export class BotRuntime {
 
     return {
       ok: true,
-      summary: await this.buildSummary(bot, input.actorMemberId, paseo),
+      summary: await this.buildSummary(bot, actorMemberId, paseo),
     };
   }
 
@@ -1280,6 +1315,17 @@ export class BotRuntime {
     const nextScope = input.scope ?? existing.scope;
     const candidateTeamSlug = input.teamSlug !== undefined ? input.teamSlug : existing.teamSlug;
     const nextTeamSlug = nextScope === "team" ? candidateTeamSlug : null;
+    let nextIsPrimaryPersonalBot = false;
+    if (nextScope === "personal") {
+      nextIsPrimaryPersonalBot =
+        input.isPrimaryPersonalBot !== undefined
+          ? Boolean(input.isPrimaryPersonalBot)
+          : Boolean(existing.isPrimaryPersonalBot);
+    }
+    const nextAllowedDelegateBotIds =
+      input.allowedDelegateBotIds !== undefined
+        ? sanitizeAllowedDelegateBotIds(input.allowedDelegateBotIds, existing.id)
+        : sanitizeAllowedDelegateBotIds(existing.allowedDelegateBotIds, existing.id);
 
     let nextProvider = existing.provider;
     let nextModel = existing.model;
@@ -1354,6 +1400,8 @@ export class BotRuntime {
         ? { defaultAttachmentRole: input.defaultAttachmentRole ?? existing.defaultAttachmentRole }
         : {}),
       planGateEnabled: input.planGateEnabled ?? existing.planGateEnabled ?? true,
+      isPrimaryPersonalBot: nextIsPrimaryPersonalBot,
+      allowedDelegateBotIds: nextAllowedDelegateBotIds,
       updatedAt: new Date().toISOString(),
     };
 
@@ -1363,7 +1411,25 @@ export class BotRuntime {
     if (!nextModel) delete nextBot.model;
     if (!nextThinkingOptionId) delete nextBot.thinkingOptionId;
 
-    this.botStore.upsertBot(nextBot);
+    const wasPrimary = existing.scope === "personal" && existing.isPrimaryPersonalBot === true;
+    const isNowPrimary = nextBot.scope === "personal" && nextBot.isPrimaryPersonalBot === true;
+
+    this.botStore.upsertBotWithPrimaryExclusivity(nextBot);
+    if (isNowPrimary && !wasPrimary) {
+      this.onPrimaryPersonalBotChanged?.({
+        memberId: nextBot.ownerMemberId,
+        primaryBotKey: makeBotDockKey(this.getHostId(), nextBot.id),
+        updatedAt: nextBot.updatedAt,
+        clearedBotKey: null,
+      });
+    } else if (wasPrimary && !isNowPrimary) {
+      this.onPrimaryPersonalBotChanged?.({
+        memberId: existing.ownerMemberId,
+        primaryBotKey: null,
+        updatedAt: nextBot.updatedAt,
+        clearedBotKey: makeBotDockKey(this.getHostId(), existing.id),
+      });
+    }
     if (nextBot.guardrails.writePolicy !== existing.guardrails.writePolicy && paseo?.agents?.ref) {
       const [liveStates, providerSpec] = await Promise.all([
         this.fetchLiveAgentStatusMap(paseo),
@@ -1432,6 +1498,111 @@ export class BotRuntime {
     };
   }
 
+  async ensurePrimaryBot(
+    input: TeamCollabBotsEnsurePrimaryInput,
+    paseo: PaseoApi | null | undefined,
+  ): Promise<TeamCollabBotsEnsurePrimaryOutput> {
+    const actor = input.actorMemberId.trim();
+    const actorKey = actor.toLowerCase();
+
+    if (input.claimBotId) {
+      const target = this.botStore.getBot(input.claimBotId);
+      if (!target) {
+        throw new Error(`Bot '${input.claimBotId}' not found`);
+      }
+      if (target.scope !== "personal") {
+        throw new Error("Only personal bots can be claimed as your primary personal bot");
+      }
+      this.assertCanEdit(target, actor);
+      const promoted: BotDefinition = {
+        ...target,
+        isPrimaryPersonalBot: true,
+        updatedAt: new Date().toISOString(),
+      };
+      const { bot: saved } = this.botStore.upsertBotWithPrimaryExclusivity(promoted);
+      this.onPrimaryPersonalBotChanged?.({
+        memberId: saved.ownerMemberId,
+        primaryBotKey: makeBotDockKey(this.getHostId(), saved.id),
+        updatedAt: saved.updatedAt,
+        clearedBotKey: null,
+      });
+      return {
+        ok: true,
+        created: false,
+        summary: await this.buildSummary(saved, actor, paseo),
+      };
+    }
+
+    const existingPrimary = this.botStore
+      .listBots()
+      .find(
+        (bot) =>
+          bot.scope === "personal" &&
+          bot.ownerMemberId.trim().toLowerCase() === actorKey &&
+          bot.isPrimaryPersonalBot,
+      );
+    if (existingPrimary) {
+      return {
+        ok: true,
+        created: false,
+        summary: await this.buildSummary(existingPrimary, actor, paseo),
+      };
+    }
+
+    if (input.createIfMissing === false) {
+      return {
+        ok: true,
+        created: false,
+        summary: null,
+      };
+    }
+
+    const baseSlug = slugifyBotId(`${actorKey}-chief`, "conductor");
+    let candidateId = baseSlug;
+    let suffix = 2;
+    while (this.botStore.getBot(candidateId)) {
+      if (suffix > 20) {
+        candidateId = `chief-${crypto.randomBytes(3).toString("hex")}`;
+        break;
+      }
+      candidateId = `${baseSlug.slice(0, 56)}-${suffix}`;
+      suffix += 1;
+    }
+
+    const template = getBotStarterTemplate("conductor");
+    const created = await this.createBot(
+      {
+        id: candidateId,
+        name: "大秘书",
+        shortName: "主Bot",
+        description: "个人主 Bot · 负责任务协调、汇总与可控下游委派",
+        templateId: "conductor",
+        scope: "personal",
+        actorMemberId: actor,
+        isPrimaryPersonalBot: true,
+        ...(input.provider ? { provider: input.provider } : {}),
+        ...(input.model ? { model: input.model } : {}),
+        ...(input.thinkingOptionId ? { thinkingOptionId: input.thinkingOptionId } : {}),
+        enabledBuiltinToolGroups: template
+          ? [...template.recommendedToolGroups]
+          : ["orchestration", "notify"],
+        enabledHostSkillIds: [],
+        webhooks: [],
+        schedules: [],
+        eventSubscriptions: [],
+        guardrails: { ...DEFAULT_BOT_GUARDRAILS, writePolicy: "safe-auto" },
+        allowedDelegateBotIds: [],
+      },
+      paseo,
+    );
+
+    return {
+      ok: true,
+      created: true,
+      summary: created.summary,
+    };
+  }
+
   async deleteBot(
     input: TeamCollabBotsDeleteInput,
     paseo: PaseoApi | null | undefined,
@@ -1463,7 +1634,61 @@ export class BotRuntime {
     this.memoryStore.deleteBotData(existing.id);
     this.botStore.deleteBotDir(existing.id);
     this.botStore.removeBotRecord(existing.id);
+    if (existing.scope === "personal" && existing.isPrimaryPersonalBot === true) {
+      this.onPrimaryPersonalBotChanged?.({
+        memberId: existing.ownerMemberId,
+        primaryBotKey: null,
+        updatedAt: new Date().toISOString(),
+        clearedBotKey: makeBotDockKey(this.getHostId(), existing.id),
+      });
+    }
     return { ok: true, deleted: true, botId: existing.id };
+  }
+
+  reconcilePrimaryPersonalBotFromPrefs(
+    memberId: string,
+    primaryBotKey: string | null,
+    updatedAt?: string,
+  ): { changed: boolean; demotedBotIds: string[]; promotedBotId: string | null } {
+    const memberKey = memberId.trim().toLowerCase();
+    if (!memberKey) {
+      return { changed: false, demotedBotIds: [], promotedBotId: null };
+    }
+    const thisHostId = this.getHostId();
+    const parsed = parsePrimaryBotDockKey(primaryBotKey);
+    if (parsed && parsed.hostId === thisHostId) {
+      const target = this.botStore.getBot(parsed.botId);
+      if (
+        target &&
+        target.scope === "personal" &&
+        target.ownerMemberId.trim().toLowerCase() === memberKey
+      ) {
+        const otherPrimaries = this.botStore
+          .listBots()
+          .filter(
+            (b) =>
+              b.id !== target.id &&
+              b.scope === "personal" &&
+              b.ownerMemberId.trim().toLowerCase() === memberKey &&
+              b.isPrimaryPersonalBot === true,
+          );
+        if (target.isPrimaryPersonalBot === true && otherPrimaries.length === 0) {
+          return { changed: false, demotedBotIds: [], promotedBotId: null };
+        }
+        const { demotedBotIds } = this.botStore.upsertBotWithPrimaryExclusivity({
+          ...target,
+          isPrimaryPersonalBot: true,
+          updatedAt: updatedAt ?? new Date().toISOString(),
+        });
+        return { changed: true, demotedBotIds, promotedBotId: target.id };
+      }
+    }
+    const demotedBotIds = this.botStore.clearPrimaryPersonalBotForMember(memberKey, updatedAt);
+    return {
+      changed: demotedBotIds.length > 0,
+      demotedBotIds,
+      promotedBotId: null,
+    };
   }
 
   handleManagedAgentArchived(agentId: string, archivedAt?: string): void {
@@ -2010,6 +2235,7 @@ export class BotRuntime {
     createdByMemberId: string;
     matchedThread?: BotThreadSummary;
     paseo: PaseoApi | null | undefined;
+    onBeforeCreateThreadAgent?: (threadId: string) => void;
   }): Promise<BotThreadSummary> {
     if (params.matchedThread) {
       return params.matchedThread;
@@ -2018,6 +2244,7 @@ export class BotRuntime {
     const threadId = existingRow
       ? `${params.randomPrefix}_${crypto.randomBytes(6).toString("hex")}`
       : params.deterministicId;
+    params.onBeforeCreateThreadAgent?.(threadId);
     const createdAgentId = await this.createManagedThreadAgent({
       bot: params.bot,
       threadId,
@@ -2080,16 +2307,13 @@ export class BotRuntime {
     taskSummary?: string | null;
     actorMemberId?: string | null;
     paseo: PaseoApi | null | undefined;
+    onBeforeCreateThreadAgent?: (threadId: string) => void;
   }): Promise<BotThreadSummary> {
     const { bot, callerAgentId, callerTitle, taskSummary, actorMemberId, paseo } = params;
     const label = callerTitle?.trim() || callerAgentId.slice(0, 8);
     const delegationTitle = formatDelegationThreadTitle(label, taskSummary);
     const sourceAgentRef = `${this.getHostId()}:${callerAgentId}`;
-    const deterministicId = `thr_del_${crypto
-      .createHash("sha256")
-      .update(`${bot.id}:${callerAgentId}`)
-      .digest("hex")
-      .slice(0, 12)}`;
+    const deterministicId = computeDelegationThreadId(bot.id, callerAgentId);
     const activeThreads = this.memoryStore.listThreads(bot.id);
     const matchedThread = activeThreads.find(
       (t) =>
@@ -2149,6 +2373,7 @@ export class BotRuntime {
       createdByMemberId: actorMemberId?.trim() || bot.ownerMemberId,
       matchedThread,
       paseo,
+      onBeforeCreateThreadAgent: params.onBeforeCreateThreadAgent,
     });
   }
 

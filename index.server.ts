@@ -26,6 +26,7 @@ import {
 } from "./server/handoff-file-mirror.js";
 import { discoverHostSshKeys, type HostDiscoveryOptions } from "./server/host-discovery.js";
 import { LabelColorsReader } from "./server/label-colors.js";
+import { MemberPrefsStore } from "./server/member-prefs-store.js";
 import { ModelsDevPricingService } from "./server/models-dev-pricing.js";
 import { NamingManager } from "./server/naming-manager.js";
 import { SavedViewsStore } from "./server/saved-views-store.js";
@@ -43,6 +44,8 @@ import {
   isInternalOptimizerAgentRecord,
   isManagedBotDirectory,
   isManagedBotMetadata,
+  nextMonotonicIsoTimestamp,
+  normalizeMemberPrefsKey,
   normalizeTeamSlug,
   parseManagedBotMetadata,
   parseWorkspaceOwnerMetadata,
@@ -58,6 +61,7 @@ import {
   teamCollabBotsBrainSaveRpc,
   teamCollabBotsCreateRpc,
   teamCollabBotsDeleteRpc,
+  teamCollabBotsEnsurePrimaryRpc,
   teamCollabBotsEvolutionResolveRpc,
   teamCollabBotsGetRpc,
   teamCollabBotsGuardrailResetRpc,
@@ -124,6 +128,7 @@ import {
   teamCollabNotificationFilterSetRpc,
   teamCollabRosterStatusRpc,
   teamCollabSettings,
+  teamCollabSidebarMemberPrefsSetRpc,
   teamCollabSidebarSavedViewsSetRpc,
   teamCollabUsageBackfillCostRpc,
   teamCollabSidebarSnapshotRpc,
@@ -258,6 +263,8 @@ export default function contribute(
   let hasBaselineSettings = false;
   let cachedHostId: string | null = null;
   let cachedHostLabel: string | null = null;
+  let hostIdentityResolved = false;
+  let reconciledInitialPrimaryPrefs = false;
   const hostLabelsById = new Map<string, string>();
   let snapshotCache: {
     expiresAt: number;
@@ -308,6 +315,9 @@ export default function contribute(
     dataDir: secretStore.dataDir,
   });
   const savedViewsStore = new SavedViewsStore({
+    dataDir: secretStore.dataDir,
+  });
+  const memberPrefsStore = new MemberPrefsStore({
     dataDir: secretStore.dataDir,
   });
   const botStore = new BotStore({
@@ -515,6 +525,7 @@ export default function contribute(
         const hostDir = await paseo.hosts.list();
         if (hostDir?.self?.serverId) {
           cachedHostId = hostDir.self.serverId;
+          hostIdentityResolved = true;
         }
         if (hostDir?.self?.label) {
           cachedHostLabel = hostDir.self.label;
@@ -532,6 +543,8 @@ export default function contribute(
       } catch {
         // Fallback when connectedHosts is unavailable
       }
+    } else if (paseo) {
+      hostIdentityResolved = true;
     }
     return {
       hostId: cachedHostId ?? "local",
@@ -807,9 +820,55 @@ export default function contribute(
         .syncWorkspaceOwnershipTitle(workspaceId, paseo ?? undefined)
         .catch(() => {});
     },
+    onPrimaryPersonalBotChanged: ({ memberId, primaryBotKey, updatedAt, clearedBotKey }) => {
+      const memberKey = normalizeMemberPrefsKey(memberId);
+      if (!memberKey) {
+        return;
+      }
+      const existing = memberPrefsStore.get(memberKey);
+      if (
+        primaryBotKey === null &&
+        clearedBotKey &&
+        existing?.primaryBotKey &&
+        existing.primaryBotKey !== clearedBotKey
+      ) {
+        // Keep authoritative primary already elected on another host
+        return;
+      }
+      const nextTs = nextMonotonicIsoTimestamp(existing?.primaryBotUpdatedAt ?? null, updatedAt);
+      memberPrefsStore.save({
+        memberId: memberKey,
+        pinnedBotKeys: [],
+        botOrder: [],
+        botDockUpdatedAt: null,
+        pinnedKeys: [],
+        pinnedOrder: [],
+        workspaceOrder: {},
+        sectionOrder: {},
+        workspaceOrderUpdatedAt: null,
+        primaryBotKey,
+        primaryBotUpdatedAt: nextTs,
+        updatedAt: nextTs,
+      });
+    },
     executeWorkspaceHandoff: runWorkspaceHandoff,
     addWorkspaceHandoffAnnotation: runWorkspaceHandoffAnnotation,
   });
+  const reconcileInitialMemberPrimaryBotsIfReady = () => {
+    if (reconciledInitialPrimaryPrefs || !hostIdentityResolved) {
+      return;
+    }
+    reconciledInitialPrimaryPrefs = true;
+    for (const pref of memberPrefsStore.list()) {
+      if (pref.primaryBotUpdatedAt) {
+        botRuntime.reconcilePrimaryPersonalBotFromPrefs(
+          pref.memberId,
+          pref.primaryBotKey,
+          pref.primaryBotUpdatedAt,
+        );
+      }
+    }
+  };
   const STALE_DELEGATION_SWEEP_INTERVAL_MS = 30 * 60_000;
   let lastStaleSweepMs = 0;
   botScheduler = new BotScheduler({
@@ -1093,10 +1152,13 @@ export default function contribute(
         }
       }
       if (snapshotCache && snapshotGeneration === genAtCacheRead) {
+        await resolveHostId(paseo);
+        reconcileInitialMemberPrimaryBotsIfReady();
         return {
           ...(refreshedValue ?? snapshotCache.value),
           labelColors: labelColorsReader.read(),
           savedViews: savedViewsStore.list(),
+          memberPrefs: memberPrefsStore.list(),
         };
       }
     }
@@ -1105,6 +1167,7 @@ export default function contribute(
     await initialSeedReady;
 
     const effectiveHostId = await resolveHostId(paseo);
+    reconcileInitialMemberPrimaryBotsIfReady();
 
     const filterSet = requestedWorkspaceIds !== undefined ? new Set(requestedWorkspaceIds) : null;
     const activeWorkspaces: Array<{
@@ -1158,6 +1221,7 @@ export default function contribute(
     const handoffs = await triageMonitor.buildWorkspaceHandoffBriefs(activeWorkspaces);
     const labelColors = labelColorsReader.read();
     const savedViews = savedViewsStore.list();
+    const memberPrefs = memberPrefsStore.list();
 
     const baseSnapshot: TeamCollabSidebarSnapshotOutput = {
       hostId: effectiveHostId,
@@ -1185,6 +1249,7 @@ export default function contribute(
       ...baseSnapshot,
       labelColors,
       savedViews,
+      memberPrefs,
     };
   });
 
@@ -1192,6 +1257,23 @@ export default function contribute(
   server.handle(teamCollabSidebarSavedViewsSetRpc, async (input) => {
     const savedViews = savedViewsStore.save(input.views);
     return { savedViews };
+  });
+
+  // 4b-iii. Member-Scoped Synced Preferences Persistence RPC
+  server.handle(teamCollabSidebarMemberPrefsSetRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(paseo);
+    reconcileInitialMemberPrimaryBotsIfReady();
+    const prefs = memberPrefsStore.save(input.prefs);
+    if (hostIdentityResolved && prefs.primaryBotUpdatedAt) {
+      botRuntime.reconcilePrimaryPersonalBotFromPrefs(
+        prefs.memberId,
+        prefs.primaryBotKey,
+        prefs.primaryBotUpdatedAt,
+      );
+    }
+    return { prefs };
   });
 
   // 4c. Real-Time Triage Snapshot RPC
@@ -1913,37 +1995,50 @@ export default function contribute(
     capturePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(paseo);
+    reconcileInitialMemberPrimaryBotsIfReady();
     return botRuntime.listBots(input?.actorMemberId ?? null, paseo);
   });
   server.handle(teamCollabBotsInboxRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(paseo);
+    reconcileInitialMemberPrimaryBotsIfReady();
     return botRuntime.getBotInbox(input, paseo);
   });
   server.handle(teamCollabBotsGetRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(paseo);
+    reconcileInitialMemberPrimaryBotsIfReady();
     return botRuntime.getBot(input.botId, input.actorMemberId ?? null, paseo);
   });
   server.handle(teamCollabBotsCreateRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(paseo);
+    reconcileInitialMemberPrimaryBotsIfReady();
     return botRuntime.createBot(input, paseo);
   });
   server.handle(teamCollabBotsUpdateRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(paseo);
+    reconcileInitialMemberPrimaryBotsIfReady();
     return botRuntime.updateBot(input, paseo);
   });
   server.handle(teamCollabBotsDeleteRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(paseo);
+    reconcileInitialMemberPrimaryBotsIfReady();
     return botRuntime.deleteBot(input, paseo);
+  });
+  server.handle(teamCollabBotsEnsurePrimaryRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(paseo);
+    reconcileInitialMemberPrimaryBotsIfReady();
+    return botRuntime.ensurePrimaryBot(input, paseo);
   });
   server.handle(teamCollabBotsBrainReadRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
@@ -2318,7 +2413,13 @@ export default function contribute(
       return;
     }
     if (isManagedBotMetadata(payload.request?.metadata)) {
-      return botRuntime.handleAgentOpenBefore(payload, ctx);
+      const runtimeResult = await botRuntime.handleAgentOpenBefore(payload, ctx);
+      const delegationResult = await botDelegation.handleManagedBotOpenBefore(
+        payload,
+        runtimeResult,
+        ctx,
+      );
+      return delegationResult ?? runtimeResult;
     }
     if (payload.request?.background || namingManager.isInternalAgent(payload.request)) {
       return;

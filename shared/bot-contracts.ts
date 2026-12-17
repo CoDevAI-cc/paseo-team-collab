@@ -127,6 +127,8 @@ export const teamCollabBotsCreateRpc = defineRpc({
     autoAttachToAgents: BotAutoAttachModeSchema.optional(),
     defaultAttachmentRole: BotAttachmentRoleSchema.optional(),
     planGateEnabled: z.boolean().optional(),
+    isPrimaryPersonalBot: z.boolean().optional(),
+    allowedDelegateBotIds: z.array(BotIdSchema).max(32).optional(),
     inlineSecretValues: SecretValuesMapInput,
   }),
   output: z.object({
@@ -164,6 +166,8 @@ export const teamCollabBotsUpdateRpc = defineRpc({
     autoAttachToAgents: BotAutoAttachModeSchema.optional(),
     defaultAttachmentRole: BotAttachmentRoleSchema.optional(),
     planGateEnabled: z.boolean().optional(),
+    isPrimaryPersonalBot: z.boolean().optional(),
+    allowedDelegateBotIds: z.array(BotIdSchema).max(32).optional(),
     inlineSecretValues: SecretValuesMapInput,
   }),
   output: z.object({
@@ -188,6 +192,27 @@ export const teamCollabBotsDeleteRpc = defineRpc({
 });
 export type TeamCollabBotsDeleteInput = z.infer<typeof teamCollabBotsDeleteRpc.input>;
 export type TeamCollabBotsDeleteOutput = z.infer<typeof teamCollabBotsDeleteRpc.output>;
+
+export const teamCollabBotsEnsurePrimaryRpc = defineRpc({
+  name: "team_collab.bots.ensure_primary.request",
+  input: z.object({
+    actorMemberId: z.string().trim().min(1).max(64),
+    claimBotId: BotIdSchema.nullable().optional(),
+    createIfMissing: z.boolean().default(true),
+    provider: z.string().trim().min(1).max(120).optional(),
+    model: z.string().trim().min(1).max(160).optional(),
+    thinkingOptionId: z.string().trim().min(1).max(64).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    created: z.boolean(),
+    summary: BotRuntimeSummarySchema.nullable().default(null),
+  }),
+});
+export type TeamCollabBotsEnsurePrimaryInput = z.infer<typeof teamCollabBotsEnsurePrimaryRpc.input>;
+export type TeamCollabBotsEnsurePrimaryOutput = z.infer<
+  typeof teamCollabBotsEnsurePrimaryRpc.output
+>;
 
 export const teamCollabBotsBrainReadRpc = defineRpc({
   name: "team_collab.bots.brain_read.request",

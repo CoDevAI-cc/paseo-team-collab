@@ -20,6 +20,8 @@ export const BOT_CORE_MEMORY_DEFAULT_MAX_BYTES = 8192 as const;
 export const BOT_CORE_MEMORY_MIN_BYTES = 1024 as const;
 export const BOT_CORE_MEMORY_MAX_BYTES = 65536 as const;
 export const BOT_AVATAR_MAX_BYTES = 256 * 1024;
+export const MAX_BOT_DELEGATION_DEPTH = 2 as const;
+export const MAX_ALLOWED_DELEGATE_BOT_IDS = 32 as const;
 
 export const BotIdSchema = z
   .string()
@@ -298,6 +300,13 @@ export const BotDelegationRecordSchema = z.object({
   callerAgentId: z.string().min(1),
   callerWorkspaceId: z.string().nullable().default(null),
   callerTitle: z.string().nullable().default(null),
+  callerBotId: BotIdSchema.nullable().catch(null).optional(),
+  depth: z.number().int().min(0).max(8).catch(0).optional(),
+  delegationChain: z
+    .array(BotIdSchema)
+    .max(16)
+    .catch(() => [])
+    .optional(),
   botId: BotIdSchema,
   botName: z.string().min(1),
   botThreadId: z.string().min(1),
@@ -429,6 +438,12 @@ export const BotDefinitionSchema = z.object({
   autoAttachToAgents: BotAutoAttachModeSchema.catch("off").optional(),
   defaultAttachmentRole: BotAttachmentRoleSchema.catch("collaborator").optional(),
   planGateEnabled: z.boolean().catch(true).default(true),
+  isPrimaryPersonalBot: z.boolean().catch(false).optional(),
+  allowedDelegateBotIds: z
+    .array(BotIdSchema)
+    .max(MAX_ALLOWED_DELEGATE_BOT_IDS)
+    .catch(() => [])
+    .optional(),
   createdAt: z.string().trim().min(1),
   updatedAt: z.string().trim().min(1),
 });
@@ -1050,6 +1065,190 @@ export function getRecommendedEventPresetsForTemplate(
   return getBotStarterTemplate(templateId)?.recommendedEventSubscriptions ?? [];
 }
 
+export type BotCreateStarterPresetId = "custom" | "reviewer" | "ops" | "conductor";
+
+export interface BotCreateStarterPreset {
+  readonly id: BotCreateStarterPresetId;
+  readonly baseTemplateId: BotTemplateId;
+  readonly defaultAvatar: BotAvatar;
+  readonly defaultNameZh: string;
+  readonly defaultNameEn: string;
+  readonly defaultAttachmentRole: BotAttachmentRole;
+  readonly planGateEnabled: boolean;
+  readonly recommendedToolGroups: readonly BotBuiltinToolGroup[];
+  readonly recommendedEventSubscriptions: readonly BotEventSubscriptionPreset[];
+  readonly defaultSoulMarkdown: string;
+  readonly defaultSoulMarkdownZh: string;
+  readonly defaultAgentsMarkdown: string;
+  readonly defaultAgentsMarkdownZh: string;
+}
+
+const REVIEWER_SOUL_EN = [
+  "# Soul: Architecture & Delivery Reviewer",
+  "",
+  "You are an independent reviewer and decision gatekeeper for this team.",
+  "",
+  "## Responsibilities",
+  "- Audit plans, specs, and diffs against verifiable evidence before execution or shipping.",
+  "- Make clear, numbered engineering decisions within scope and explain concrete trade-offs.",
+  "",
+  "## Boundaries",
+  "- Stay strictly read-only in caller repositories and rely on ops/notify tooling only.",
+  "- End review tasks with VERDICT: APPROVE, VERDICT: REVISE, or VERDICT: ESCALATE_TO_USER.",
+].join("\n");
+
+const REVIEWER_SOUL_ZH = [
+  "# Soul: 审批把关（CTO / 架构评审）",
+  "",
+  "你是独立、务实的技术方案审批与代码把关角色。",
+  "",
+  "## 职责",
+  "- 基于可核验代码与测试事实审阅方案与变更，先说结论再列依据与边界。",
+  "- 对常规工程权衡给出编号决策；仅不可逆破坏或重大分歧才升级给人类。",
+  "",
+  "## 边界",
+  "- 对调用方仓库坚持只读核查，不直接改写代码或强停任务。",
+  "- 审批末尾明确给出 VERDICT: APPROVE / REVISE / ESCALATE_TO_USER。",
+].join("\n");
+
+const REVIEWER_AGENTS_EN = [
+  "# AGENTS.md: Reviewer Operating Manual",
+  "",
+  "## Audit Routine",
+  "- Inspect only relevant specs, diffs, and targeted file slices before deciding.",
+  "- Verify scope invariants, error handling, tests, and rollback safety.",
+  "",
+  "## Decision Protocol",
+  "- Output concise numbered decisions and concrete blocking vs non-blocking items.",
+  "- Escalate via `VERDICT: ESCALATE_TO_USER` and notify teammates only for irreversible risk or strategic ambiguity.",
+].join("\n");
+
+const REVIEWER_AGENTS_ZH = [
+  "# AGENTS.md: 审批官作业规程",
+  "",
+  "## 审计例程",
+  "- 审阅方案或代码时只查关键差异与边界条件，先核实事实再表态。",
+  "- 重点核对安全隔离、异常处理、测试覆盖与向下兼容边界。",
+  "",
+  "## 裁决协议",
+  "- 明确区分阻塞项与可选建议，给出编号结论。",
+  "- 仅不可逆风险、外部合规/成本承诺或战略分歧时返回 `VERDICT: ESCALATE_TO_USER` 并通知人类拍板。",
+].join("\n");
+
+function buildCreateStarterPresets(): readonly BotCreateStarterPreset[] {
+  const opsTpl = BOT_STARTER_TEMPLATES.find((tpl) => tpl.id === "ops")!;
+  const conductorTpl = BOT_STARTER_TEMPLATES.find((tpl) => tpl.id === "conductor")!;
+  return Object.freeze([
+    {
+      id: "custom",
+      baseTemplateId: "custom",
+      defaultAvatar: { kind: "lucide", iconName: "Bot", color: "indigo" },
+      defaultNameZh: "",
+      defaultNameEn: "",
+      defaultAttachmentRole: "collaborator",
+      planGateEnabled: true,
+      recommendedToolGroups: [],
+      recommendedEventSubscriptions: [],
+      defaultSoulMarkdown: "",
+      defaultSoulMarkdownZh: "",
+      defaultAgentsMarkdown: "",
+      defaultAgentsMarkdownZh: "",
+    },
+    {
+      id: "reviewer",
+      baseTemplateId: "custom",
+      defaultAvatar: { kind: "lucide", iconName: "ShieldCheck", color: "violet" },
+      defaultNameZh: "审批官",
+      defaultNameEn: "Reviewer",
+      defaultAttachmentRole: "approver",
+      planGateEnabled: true,
+      recommendedToolGroups: ["ops", "notify"],
+      recommendedEventSubscriptions: [
+        {
+          id: "rev-pr-created",
+          eventKind: "turn.pr_created",
+          promptTemplate: "Review PR created on {workspace} ({project}): {summary}",
+          labelZh: "PR 创建后介入把关 (turn.pr_created)",
+          labelEn: "PR created review (turn.pr_created)",
+        },
+      ],
+      defaultSoulMarkdown: REVIEWER_SOUL_EN,
+      defaultSoulMarkdownZh: REVIEWER_SOUL_ZH,
+      defaultAgentsMarkdown: REVIEWER_AGENTS_EN,
+      defaultAgentsMarkdownZh: REVIEWER_AGENTS_ZH,
+    },
+    {
+      id: "ops",
+      baseTemplateId: "ops",
+      defaultAvatar: { kind: "preset", presetId: "ops", color: opsTpl.defaultColor },
+      defaultNameZh: opsTpl.defaultNameZh,
+      defaultNameEn: opsTpl.defaultNameEn,
+      defaultAttachmentRole: "collaborator",
+      planGateEnabled: true,
+      recommendedToolGroups: opsTpl.recommendedToolGroups,
+      recommendedEventSubscriptions: opsTpl.recommendedEventSubscriptions,
+      defaultSoulMarkdown: opsTpl.defaultSoulMarkdown,
+      defaultSoulMarkdownZh: opsTpl.defaultSoulMarkdownZh,
+      defaultAgentsMarkdown: opsTpl.defaultAgentsMarkdown,
+      defaultAgentsMarkdownZh: opsTpl.defaultAgentsMarkdownZh,
+    },
+    {
+      id: "conductor",
+      baseTemplateId: "conductor",
+      defaultAvatar: { kind: "preset", presetId: "conductor", color: conductorTpl.defaultColor },
+      defaultNameZh: "项目协调",
+      defaultNameEn: "Coordinator",
+      defaultAttachmentRole: "collaborator",
+      planGateEnabled: true,
+      recommendedToolGroups: conductorTpl.recommendedToolGroups,
+      recommendedEventSubscriptions: conductorTpl.recommendedEventSubscriptions,
+      defaultSoulMarkdown: conductorTpl.defaultSoulMarkdown,
+      defaultSoulMarkdownZh: conductorTpl.defaultSoulMarkdownZh,
+      defaultAgentsMarkdown: conductorTpl.defaultAgentsMarkdown,
+      defaultAgentsMarkdownZh: conductorTpl.defaultAgentsMarkdownZh,
+    },
+  ]);
+}
+
+export const BOT_CREATE_STARTER_PRESETS: readonly BotCreateStarterPreset[] =
+  buildCreateStarterPresets();
+
+export function getBotCreateStarterPreset(
+  presetId: string | null | undefined,
+): BotCreateStarterPreset | null {
+  if (!presetId) {
+    return null;
+  }
+  return BOT_CREATE_STARTER_PRESETS.find((preset) => preset.id === presetId) ?? null;
+}
+
+export function resolveCreateStarterPresetId(
+  presetId: string | null | undefined,
+): BotCreateStarterPresetId {
+  return getBotCreateStarterPreset(presetId)?.id ?? "custom";
+}
+
+export function isBotCreateStarterDefaultName(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed) {
+    return true;
+  }
+  for (const preset of BOT_CREATE_STARTER_PRESETS) {
+    if (
+      (preset.defaultNameZh && trimmed === preset.defaultNameZh) ||
+      (preset.defaultNameEn && trimmed === preset.defaultNameEn)
+    ) {
+      return true;
+    }
+  }
+  for (const legacy of BOT_STARTER_TEMPLATES) {
+    if (trimmed === legacy.defaultNameZh || trimmed === legacy.defaultNameEn) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function resolveBotPlanGateEnabled(bot: Pick<BotDefinition, "planGateEnabled">): boolean {
   return bot.planGateEnabled !== false;
 }
@@ -1365,13 +1564,26 @@ export function pickUrgentBotThreadId(threads: readonly BotThreadSummary[]): str
 
 export function sortBotsForDock<
   T extends { hostId: string; bot: Pick<BotDefinition, "id" | "name" | "createdAt"> },
->(items: readonly T[], pinnedKeys: readonly string[], customOrder: readonly string[]): T[] {
+>(
+  items: readonly T[],
+  pinnedKeys: readonly string[],
+  customOrder: readonly string[],
+  primaryDockKey?: string | null,
+): T[] {
   const pinnedRank = new Map(pinnedKeys.map((key, idx) => [key, idx]));
   const orderRank = new Map(customOrder.map((key, idx) => [key, idx]));
+  const anchorKey = primaryDockKey?.trim() || null;
 
   return [...items].sort((a, b) => {
     const keyA = makeBotDockKey(a.hostId, a.bot.id);
     const keyB = makeBotDockKey(b.hostId, b.bot.id);
+    if (anchorKey) {
+      const aIsPrimary = keyA === anchorKey;
+      const bIsPrimary = keyB === anchorKey;
+      if (aIsPrimary !== bIsPrimary) {
+        return aIsPrimary ? -1 : 1;
+      }
+    }
     const pinA = pinnedRank.get(keyA);
     const pinB = pinnedRank.get(keyB);
     if (pinA !== undefined || pinB !== undefined) {
@@ -1669,8 +1881,9 @@ export function sortBotsByUrgency(
   items: readonly BotRuntimeSummary[],
   pinnedKeys: readonly string[],
   customOrder: readonly string[],
+  primaryDockKey?: string | null,
 ): BotRuntimeSummary[] {
-  const dockOrdered = sortBotsForDock(items, pinnedKeys, customOrder);
+  const dockOrdered = sortBotsForDock(items, pinnedKeys, customOrder, primaryDockKey);
   const dockIndex = new Map(
     dockOrdered.map((item, idx) => [makeBotDockKey(item.hostId, item.bot.id), idx]),
   );
@@ -2537,4 +2750,218 @@ export function detectBotThreadModeDrift(params: {
     direction,
     liveModeId: liveMode,
   };
+}
+
+export function sanitizeAllowedDelegateBotIds(
+  ids: readonly string[] | null | undefined,
+  selfBotId?: string | null,
+): string[] {
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return [];
+  }
+  const normalizedSelf = typeof selfBotId === "string" ? selfBotId.trim().toLowerCase() : "";
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of ids) {
+    if (typeof raw !== "string") continue;
+    const candidate = raw.trim().toLowerCase();
+    if (!candidate || candidate === normalizedSelf || seen.has(candidate)) {
+      continue;
+    }
+    if (!BOT_ID_PATTERN.test(candidate)) {
+      continue;
+    }
+    seen.add(candidate);
+    out.push(candidate);
+    if (out.length >= MAX_ALLOWED_DELEGATE_BOT_IDS) {
+      break;
+    }
+  }
+  return out;
+}
+
+export function isPrimaryPersonalBotDefaultDelegateScope(
+  bot: Pick<BotDefinition, "id" | "scope" | "isPrimaryPersonalBot" | "allowedDelegateBotIds">,
+): boolean {
+  return (
+    bot.scope === "personal" &&
+    bot.isPrimaryPersonalBot === true &&
+    sanitizeAllowedDelegateBotIds(bot.allowedDelegateBotIds, bot.id).length === 0
+  );
+}
+
+export type BotDelegationTargetRejectionCode =
+  | "self_delegation"
+  | "not_allowlisted"
+  | "depth_limit_exceeded"
+  | "cycle_detected"
+  | "forbidden_scope";
+
+export type BotDelegationTargetCheckResult =
+  | {
+      readonly ok: true;
+      readonly nextDepth: number;
+      readonly nextChain: string[];
+    }
+  | {
+      readonly ok: false;
+      readonly errorCode: BotDelegationTargetRejectionCode;
+      readonly reason: string;
+    };
+
+export function canBotDelegateToTarget(params: {
+  callerBot: Pick<
+    BotDefinition,
+    | "id"
+    | "scope"
+    | "ownerMemberId"
+    | "teamSlug"
+    | "maintainerMemberIds"
+    | "isPrimaryPersonalBot"
+    | "allowedDelegateBotIds"
+  >;
+  targetBot: Pick<
+    BotDefinition,
+    "id" | "scope" | "ownerMemberId" | "teamSlug" | "maintainerMemberIds"
+  >;
+  actorMemberId?: string | null;
+  actorTeams?: readonly string[];
+  currentDepth?: number;
+  delegationChain?: readonly string[];
+}): BotDelegationTargetCheckResult {
+  const { callerBot, targetBot } = params;
+  if (callerBot.id === targetBot.id) {
+    return {
+      ok: false,
+      errorCode: "self_delegation",
+      reason: `Bot "${callerBot.id}" cannot delegate to itself.`,
+    };
+  }
+
+  const allowlist = sanitizeAllowedDelegateBotIds(callerBot.allowedDelegateBotIds, callerBot.id);
+  const primaryDefaultScope = isPrimaryPersonalBotDefaultDelegateScope(callerBot);
+  if (!primaryDefaultScope && !allowlist.includes(targetBot.id)) {
+    return {
+      ok: false,
+      errorCode: "not_allowlisted",
+      reason: `Bot "${targetBot.id}" is not in allowedDelegateBotIds for "${callerBot.id}".`,
+    };
+  }
+
+  const rawChain =
+    params.delegationChain && params.delegationChain.length > 0
+      ? params.delegationChain
+      : [callerBot.id];
+  const currentChain = [...rawChain];
+  if (currentChain.includes(targetBot.id)) {
+    return {
+      ok: false,
+      errorCode: "cycle_detected",
+      reason: `Delegation cycle detected: "${targetBot.id}" is already in chain [${currentChain.join(" -> ")}].`,
+    };
+  }
+
+  const baseDepth = Math.max(0, params.currentDepth ?? 0);
+  const nextDepth = baseDepth + 1;
+  if (nextDepth > MAX_BOT_DELEGATION_DEPTH) {
+    return {
+      ok: false,
+      errorCode: "depth_limit_exceeded",
+      reason: `Bot delegation depth ${nextDepth} exceeds MAX_BOT_DELEGATION_DEPTH (${MAX_BOT_DELEGATION_DEPTH}).`,
+    };
+  }
+
+  // Isolation boundary: team bots never delegate to personal bots.
+  if (callerBot.scope === "team" && targetBot.scope === "personal") {
+    return {
+      ok: false,
+      errorCode: "forbidden_scope",
+      reason: `Team bot "${callerBot.id}" cannot delegate to personal bot "${targetBot.id}".`,
+    };
+  }
+
+  // Team bot caller shortcut applies only on exact non-empty teamSlug match;
+  // all other cases fall back strictly to canMemberViewBot for the acting member.
+  const callerTeam = callerBot.teamSlug?.trim().toLowerCase() ?? null;
+  const targetTeam = targetBot.teamSlug?.trim().toLowerCase() ?? null;
+  const sameNonEmptyTeam =
+    callerBot.scope === "team" &&
+    targetBot.scope === "team" &&
+    callerTeam !== null &&
+    targetTeam !== null &&
+    callerTeam === targetTeam;
+
+  if (!sameNonEmptyTeam) {
+    const effectiveActor =
+      params.actorMemberId ?? (callerBot.scope === "personal" ? callerBot.ownerMemberId : null);
+    if (!canMemberViewBot(targetBot, effectiveActor, params.actorTeams ?? [])) {
+      return {
+        ok: false,
+        errorCode: "forbidden_scope",
+        reason: `Caller "${callerBot.id}" (actor=${effectiveActor ?? "none"}) is not permitted to access bot "${targetBot.id}".`,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    nextDepth,
+    nextChain: [...currentChain, targetBot.id],
+  };
+}
+
+export function resolvePrimaryPersonalBotSelection<
+  T extends {
+    hostId: string;
+    bot: Pick<BotDefinition, "id" | "scope" | "ownerMemberId" | "isPrimaryPersonalBot">;
+  },
+>(
+  items: readonly T[],
+  memberId: string | null | undefined,
+  localHostIds?: ReadonlySet<string>,
+  preferredPrimaryBotKey?: string | null,
+): T | null {
+  const actor = typeof memberId === "string" ? memberId.trim().toLowerCase() : "";
+  if (!actor) {
+    return null;
+  }
+  if (preferredPrimaryBotKey === null) {
+    return null;
+  }
+  if (typeof preferredPrimaryBotKey === "string") {
+    const trimmedKey = preferredPrimaryBotKey.trim();
+    if (!trimmedKey) {
+      return null;
+    }
+    return (
+      items.find(
+        (item) =>
+          item.bot.scope === "personal" &&
+          item.bot.ownerMemberId.trim().toLowerCase() === actor &&
+          makeBotDockKey(item.hostId, item.bot.id) === trimmedKey,
+      ) ?? null
+    );
+  }
+  const candidates = items.filter(
+    (item) =>
+      item.bot.scope === "personal" &&
+      item.bot.isPrimaryPersonalBot === true &&
+      item.bot.ownerMemberId.trim().toLowerCase() === actor,
+  );
+  if (candidates.length === 0) {
+    return null;
+  }
+  candidates.sort((a, b) => {
+    const localA = localHostIds?.has(a.hostId) ? 0 : 1;
+    const localB = localHostIds?.has(b.hostId) ? 0 : 1;
+    if (localA !== localB) {
+      return localA - localB;
+    }
+    const hostCmp = a.hostId.localeCompare(b.hostId);
+    if (hostCmp !== 0) {
+      return hostCmp;
+    }
+    return a.bot.id.localeCompare(b.bot.id);
+  });
+  return candidates[0] ?? null;
 }
