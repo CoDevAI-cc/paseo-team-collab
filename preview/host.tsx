@@ -26,7 +26,13 @@ import {
   CLIENT_NOTIFICATION_FILTER_GET_RPC,
   CLIENT_NOTIFICATION_FILTER_SET_RPC,
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
+  mergeMemberSyncedPreferences,
+  normalizeMemberPrefsKey,
+  parsePrimaryBotDockKey,
   renderNamingTemplate,
+  sanitizeAllowedDelegateBotIds,
+  type BotRuntimeSummary,
+  type MemberSyncedPreferences,
 } from "../shared/contracts";
 import {
   buildShowcaseAuditOutput,
@@ -325,6 +331,26 @@ const PREVIEW_PROVIDER_CATALOG: readonly HostProviderOption[] = [
 ];
 
 let hostsInitialized = false;
+const previewMemberPrefsByHost = new Map<string, Map<string, MemberSyncedPreferences>>();
+
+function savePreviewMemberPrefs(
+  hostId: string,
+  prefs: MemberSyncedPreferences,
+): MemberSyncedPreferences {
+  let hostMap = previewMemberPrefsByHost.get(hostId);
+  if (!hostMap) {
+    hostMap = new Map();
+    previewMemberPrefsByHost.set(hostId, hostMap);
+  }
+  const key = normalizeMemberPrefsKey(prefs.memberId) ?? prefs.memberId;
+  const merged = mergeMemberSyncedPreferences(hostMap.get(key) ?? null, {
+    ...prefs,
+    memberId: key,
+  });
+  hostMap.set(key, merged);
+  return merged;
+}
+
 export function initShowcaseHostRegistry(): void {
   if (hostsInitialized && getTeamCollabHosts().length > 0) return;
   hostsInitialized = true;
@@ -357,6 +383,78 @@ export function initShowcaseHostRegistry(): void {
     const triage = buildShowcaseTriageSnapshot(hostId);
     const usage = buildShowcaseUsageOutput(hostId);
     const audit = buildShowcaseAuditOutput(hostId);
+    let previewBots: BotRuntimeSummary[] = SHOWCASE_BOTS.filter((b) => b.hostId === hostId).map(
+      (b) => ({ ...b, bot: { ...b.bot } }),
+    );
+    const upsertPreviewBot = (summary: BotRuntimeSummary): BotRuntimeSummary => {
+      const normalizedBot = {
+        ...summary.bot,
+        isPrimaryPersonalBot:
+          summary.bot.scope === "team" ? false : Boolean(summary.bot.isPrimaryPersonalBot),
+        allowedDelegateBotIds: sanitizeAllowedDelegateBotIds(
+          summary.bot.allowedDelegateBotIds,
+          summary.bot.id,
+        ),
+      };
+      const nextSummary: BotRuntimeSummary = { ...summary, bot: normalizedBot };
+      const ownerKey = normalizedBot.ownerMemberId.trim().toLowerCase();
+      previewBots = previewBots.map((existing) => {
+        if (existing.bot.id === normalizedBot.id) {
+          return nextSummary;
+        }
+        if (
+          normalizedBot.isPrimaryPersonalBot &&
+          existing.bot.scope === "personal" &&
+          existing.bot.ownerMemberId.trim().toLowerCase() === ownerKey &&
+          existing.bot.isPrimaryPersonalBot
+        ) {
+          return {
+            ...existing,
+            bot: {
+              ...existing.bot,
+              isPrimaryPersonalBot: false,
+            },
+          };
+        }
+        return existing;
+      });
+      if (!previewBots.some((b) => b.bot.id === normalizedBot.id)) {
+        previewBots = [...previewBots, nextSummary];
+      }
+      return nextSummary;
+    };
+
+    const reconcilePreviewPrimaryFromPrefs = (prefs: MemberSyncedPreferences) => {
+      if (!prefs.primaryBotUpdatedAt) {
+        return;
+      }
+      const memberKey = normalizeMemberPrefsKey(prefs.memberId);
+      if (!memberKey) {
+        return;
+      }
+      const parsed = parsePrimaryBotDockKey(prefs.primaryBotKey);
+      previewBots = previewBots.map((summary) => {
+        if (
+          summary.bot.scope !== "personal" ||
+          summary.bot.ownerMemberId.trim().toLowerCase() !== memberKey
+        ) {
+          return summary;
+        }
+        const shouldBePrimary = Boolean(
+          parsed && parsed.hostId === hostId && parsed.botId === summary.bot.id,
+        );
+        if (Boolean(summary.bot.isPrimaryPersonalBot) === shouldBePrimary) {
+          return summary;
+        }
+        return {
+          ...summary,
+          bot: {
+            ...summary.bot,
+            isPrimaryPersonalBot: shouldBePrimary,
+          },
+        };
+      });
+    };
 
     const entry: TeamCollabHostEntry = {
       hostId,
@@ -377,6 +475,11 @@ export function initShowcaseHostRegistry(): void {
       }),
       fetchSnapshot: async () => snapshot,
       saveSavedViews: async (views) => ({ savedViews: [...views] }),
+      saveMemberPrefs: async (prefs) => {
+        const merged = savePreviewMemberPrefs(hostId, prefs);
+        reconcilePreviewPrimaryFromPrefs(merged);
+        return { prefs: merged };
+      },
       fetchTriageSnapshot: async () => triage,
       markTriageRead: async (input) => ({
         readerKey: input.readerKey ?? "member:alice",
@@ -591,7 +694,7 @@ export function initShowcaseHostRegistry(): void {
       openSettingsScreen: () => {},
       listBots: async () => ({
         hostId,
-        bots: SHOWCASE_BOTS.filter((b) => b.hostId === hostId),
+        bots: previewBots,
       }),
       getBotInbox: async () => {
         const hostBots = SHOWCASE_BOTS.filter((b) => b.hostId === hostId);
@@ -648,36 +751,136 @@ export function initShowcaseHostRegistry(): void {
         };
       },
       getBot: async (input) => {
-        const found = SHOWCASE_BOTS.find((b) => b.bot.id === input.botId) ?? null;
+        const found = previewBots.find((b) => b.bot.id === input.botId) ?? null;
         return { found: Boolean(found), summary: found };
       },
-      createBot: async (input) => ({
-        ok: true,
-        summary: {
+      createBot: async (input) => {
+        const botId = input.id ?? `custom-bot-${Date.now()}`;
+        const scope = input.scope ?? "personal";
+        const now = new Date().toISOString();
+        const saved = upsertPreviewBot({
           ...SHOWCASE_BOTS[0]!,
           hostId,
+          status: "idle",
+          unreadCount: 0,
+          activeThreadCount: 1,
+          canEdit: true,
+          threads: [],
           bot: {
             ...SHOWCASE_BOTS[0]!.bot,
-            id: input.id ?? "custom-bot",
+            id: botId,
             name: input.name,
-            scope: input.scope ?? "personal",
+            ...(input.shortName ? { shortName: input.shortName } : {}),
+            scope,
+            ownerMemberId: input.actorMemberId,
+            teamSlug: scope === "team" ? (input.teamSlug ?? null) : null,
+            isPrimaryPersonalBot:
+              scope === "personal" ? Boolean(input.isPrimaryPersonalBot) : false,
+            allowedDelegateBotIds: sanitizeAllowedDelegateBotIds(
+              input.allowedDelegateBotIds,
+              botId,
+            ),
+            createdAt: now,
+            updatedAt: now,
           },
-        },
-      }),
-      updateBot: async (input) => {
-        const base = SHOWCASE_BOTS.find((b) => b.bot.id === input.botId) ?? SHOWCASE_BOTS[0]!;
-        return {
-          ok: true,
-          summary: {
-            ...base,
-            bot: {
-              ...base.bot,
-              name: input.name ?? base.bot.name,
-            },
-          },
-        };
+        });
+        return { ok: true, summary: saved };
       },
-      deleteBot: async (input) => ({ ok: true, deleted: true, botId: input.botId }),
+      updateBot: async (input) => {
+        const base = previewBots.find((b) => b.bot.id === input.botId) ?? SHOWCASE_BOTS[0]!;
+        const nextScope = input.scope ?? base.bot.scope;
+        let nextPrimary = false;
+        if (nextScope === "personal") {
+          nextPrimary =
+            input.isPrimaryPersonalBot !== undefined
+              ? Boolean(input.isPrimaryPersonalBot)
+              : Boolean(base.bot.isPrimaryPersonalBot);
+        }
+        const nextAllowed =
+          input.allowedDelegateBotIds !== undefined
+            ? sanitizeAllowedDelegateBotIds(input.allowedDelegateBotIds, base.bot.id)
+            : sanitizeAllowedDelegateBotIds(base.bot.allowedDelegateBotIds, base.bot.id);
+        let nextTeamSlug: string | null = null;
+        if (nextScope === "team") {
+          nextTeamSlug = input.teamSlug !== undefined ? input.teamSlug : base.bot.teamSlug;
+        }
+        const saved = upsertPreviewBot({
+          ...base,
+          bot: {
+            ...base.bot,
+            name: input.name ?? base.bot.name,
+            scope: nextScope,
+            teamSlug: nextTeamSlug,
+            isPrimaryPersonalBot: nextPrimary,
+            allowedDelegateBotIds: nextAllowed,
+            updatedAt: new Date().toISOString(),
+          },
+        });
+        return { ok: true, summary: saved };
+      },
+      deleteBot: async (input) => {
+        previewBots = previewBots.filter((b) => b.bot.id !== input.botId);
+        return { ok: true, deleted: true, botId: input.botId };
+      },
+      ensurePrimaryBot: async (input) => {
+        const actorKey = input.actorMemberId.trim().toLowerCase();
+        if (input.claimBotId) {
+          const target = previewBots.find((b) => b.bot.id === input.claimBotId);
+          if (!target) {
+            throw new Error(`Bot '${input.claimBotId}' not found`);
+          }
+          if (target.bot.scope !== "personal") {
+            throw new Error("Only personal bots can be claimed as your primary personal bot");
+          }
+          const saved = upsertPreviewBot({
+            ...target,
+            bot: {
+              ...target.bot,
+              isPrimaryPersonalBot: true,
+              updatedAt: new Date().toISOString(),
+            },
+          });
+          return { ok: true, created: false, summary: saved };
+        }
+        const existingPrimary = previewBots.find(
+          (b) =>
+            b.bot.scope === "personal" &&
+            b.bot.ownerMemberId.trim().toLowerCase() === actorKey &&
+            b.bot.isPrimaryPersonalBot,
+        );
+        if (existingPrimary) {
+          return { ok: true, created: false, summary: existingPrimary };
+        }
+        if (input.createIfMissing === false) {
+          return { ok: true, created: false, summary: null };
+        }
+        const now = new Date().toISOString();
+        const createdId = `${actorKey}-chief`;
+        const saved = upsertPreviewBot({
+          ...SHOWCASE_BOTS[0]!,
+          hostId,
+          status: "idle",
+          unreadCount: 0,
+          activeThreadCount: 1,
+          canEdit: true,
+          threads: [],
+          bot: {
+            ...SHOWCASE_BOTS[0]!.bot,
+            id: createdId,
+            name: "大秘书",
+            shortName: "主Bot",
+            templateId: "conductor",
+            scope: "personal",
+            ownerMemberId: input.actorMemberId,
+            teamSlug: null,
+            isPrimaryPersonalBot: true,
+            allowedDelegateBotIds: [],
+            createdAt: now,
+            updatedAt: now,
+          },
+        });
+        return { ok: true, created: true, summary: saved };
+      },
       readBotBrain: async (input) => buildShowcaseBotBrain(input.botId),
       saveBotBrain: async (input) => {
         const brain = buildShowcaseBotBrain(input.botId);
@@ -1215,8 +1418,18 @@ export function useRpc(contract: { name: string }): (input?: unknown) => Promise
           discoveredSshKeys: [],
           detectedServerHint: null,
         };
-      case "team_collab.sidebar.snapshot.request":
-        return buildShowcaseSidebarSnapshot(hostId);
+      case "team_collab.sidebar.snapshot.request": {
+        const snap = buildShowcaseSidebarSnapshot(hostId);
+        const stored = previewMemberPrefsByHost.get(hostId);
+        return stored ? { ...snap, memberPrefs: Array.from(stored.values()) } : snap;
+      }
+      case "team_collab.sidebar.member_prefs.set.request": {
+        const req = input as { prefs?: MemberSyncedPreferences } | undefined;
+        if (!req?.prefs) {
+          throw new Error("Missing member prefs payload");
+        }
+        return { prefs: savePreviewMemberPrefs(hostId, req.prefs) };
+      }
       case "team_collab.triage.snapshot.request":
         return buildShowcaseTriageSnapshot(hostId);
       case "team_collab.usage.query.request":

@@ -650,6 +650,12 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       botWorkbenchInspectorOpen: false,
       pinnedBotKeys: [],
       botOrder: [],
+      botDockUpdatedAt: null,
+      workspaceOrderUpdatedAt: null,
+      primaryBotKey: null,
+      primaryBotUpdatedAt: null,
+      syncedPrefsMemberId: null,
+      offlineMemberPrefsStash: {},
     });
 
     updateSidebarPreferences({
@@ -1134,6 +1140,12 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       botWorkbenchInspectorOpen: false,
       pinnedBotKeys: [],
       botOrder: [],
+      botDockUpdatedAt: null,
+      workspaceOrderUpdatedAt: null,
+      primaryBotKey: null,
+      primaryBotUpdatedAt: null,
+      syncedPrefsMemberId: null,
+      offlineMemberPrefsStash: {},
     };
     const saveHistory: Array<{ revision: string; memberId: string | null | undefined }> = [];
 

@@ -4,7 +4,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import {
-  BOT_STARTER_TEMPLATES,
+  BOT_CREATE_STARTER_PRESETS,
   computeBotDockAlertSummary,
   computeBotDockDragDrop,
   computeBotDockReorder,
@@ -12,8 +12,10 @@ import {
   makeBotDockKey,
   pickQuickJumpThreads,
   pickUrgentBotThreadId,
+  resolvePreferredPrimaryBotKey,
+  resolvePrimaryPersonalBotSelection,
   sortBotsForDock,
-  type BotAvatarPresetId,
+  type BotCreateStarterPresetId,
   type BotDockScopeFilter,
   type BotRuntimeStatus,
   type BotRuntimeSummary,
@@ -24,6 +26,7 @@ import { BotEditorModal } from "./bot-editor-modal.js";
 import { BotInboxSheet } from "./bot-inbox-sheet.js";
 import { messages } from "./messages.js";
 import {
+  demoteOtherHostPrimaryPersonalBots,
   getTeamCollabHostEntry,
   notifyTeamBotsChanged,
   openHostBotWorkbench,
@@ -32,7 +35,9 @@ import {
   useTeamCollabHosts,
   type BotWorkbenchInspectorTab,
 } from "./host-registry.js";
+import { publishPrimaryBotPreference } from "./member-prefs-sync.js";
 import {
+  readLocalHostIds,
   updateBotDockOrder,
   updateSidebarPreferences,
   useSidebarPreferenceSelector,
@@ -206,6 +211,7 @@ interface BotDockTileProps {
   dockKey: string;
   tileWidth: number;
   isPinned: boolean;
+  isPrimary?: boolean;
   isActive: boolean;
   isMultiHost: boolean;
   dragEnabled: boolean;
@@ -223,6 +229,7 @@ function BotDockTile({
   dockKey,
   tileWidth,
   isPinned,
+  isPrimary = false,
   isActive,
   isMultiHost,
   dragEnabled,
@@ -303,9 +310,23 @@ function BotDockTile({
           pinned={isPinned}
           theme={theme}
         />
-        <Text numberOfLines={1} style={[styles.botTileName, { color: theme.colors.foreground }]}>
-          {displayName}
-        </Text>
+        <View style={styles.botTileNameRow}>
+          {isPrimary ? (
+            <View testID={`bot-primary-badge-${item.bot.id}`} style={styles.primaryNameBadge}>
+              <Icon name="Sparkles" size={10} color={theme.colors.accent} />
+            </View>
+          ) : null}
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.botTileName,
+              isPrimary ? styles.botTileNameShrink : null,
+              { color: theme.colors.foreground },
+            ]}
+          >
+            {displayName}
+          </Text>
+        </View>
         <Text numberOfLines={1} style={[styles.botTileStatus, { color: statusMeta.color }]}>
           {statusMeta.label}
         </Text>
@@ -353,15 +374,20 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
   const scopeFilter = useSidebarPreferenceSelector((p) => p.botDockScopeFilter);
   const pinnedBotKeys = useSidebarPreferenceSelector((p) => p.pinnedBotKeys);
   const botOrder = useSidebarPreferenceSelector((p) => p.botOrder);
+  const syncedPrimaryBotKey = useSidebarPreferenceSelector((p) => p.primaryBotKey);
+  const syncedPrimaryBotUpdatedAt = useSidebarPreferenceSelector((p) => p.primaryBotUpdatedAt);
 
   const [summaries, setSummaries] = useState<BotRuntimeSummary[]>([]);
+  const failedListHostIdsRef = useRef<Set<string>>(new Set());
+  const promotingPrimaryRef = useRef(false);
+  const [promotingPrimary, setPromotingPrimary] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const [dockWidth, setDockWidth] = useState(0);
 
   const [inboxOpen, setInboxOpen] = useState(false);
   const [dockMenuOpen, setDockMenuOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
-  const [editorTemplateId, setEditorTemplateId] = useState<BotAvatarPresetId>("conductor");
+  const [editorTemplateId, setEditorTemplateId] = useState<BotCreateStarterPresetId>("custom");
   const [editingSummary, setEditingSummary] = useState<BotRuntimeSummary | null>(null);
   const [menuTarget, setMenuTarget] = useState<BotRuntimeSummary | null>(null);
   const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<BotRuntimeSummary | null>(null);
@@ -383,17 +409,22 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
     }
     let cancelled = false;
     const loadAll = async () => {
+      const nextFailedHosts = new Set<string>();
       const results = await Promise.all(
         capableHostsRef.current.map(async (host) => {
           try {
             const res = await host.listBots!({ actorMemberId: actorMemberId ?? undefined });
             return res.bots ?? [];
           } catch {
+            if (host.hostId) {
+              nextFailedHosts.add(host.hostId);
+            }
             return [];
           }
         }),
       );
       if (cancelled) return;
+      failedListHostIdsRef.current = nextFailedHosts;
       const next = results.flat();
       setSummaries((prev) => (deepJsonEqual(prev, next) ? prev : next));
     };
@@ -409,10 +440,39 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
     };
   }, [capableHostIdsKey, actorMemberId, refreshTick]);
 
-  const sortedBots = useMemo(
-    () => sortBotsForDock(summaries, pinnedBotKeys, botOrder),
-    [summaries, pinnedBotKeys, botOrder],
+  const preferredPrimaryBotKey = useMemo(
+    () =>
+      resolvePreferredPrimaryBotKey({
+        primaryBotKey: syncedPrimaryBotKey,
+        primaryBotUpdatedAt: syncedPrimaryBotUpdatedAt,
+      }),
+    [syncedPrimaryBotKey, syncedPrimaryBotUpdatedAt],
   );
+
+  const selectedPrimaryBot = useMemo(
+    () =>
+      resolvePrimaryPersonalBotSelection(
+        summaries,
+        actorMemberId,
+        readLocalHostIds(),
+        preferredPrimaryBotKey,
+      ),
+    [summaries, actorMemberId, hosts, preferredPrimaryBotKey],
+  );
+  const selectedPrimaryDockKey = selectedPrimaryBot
+    ? makeBotDockKey(selectedPrimaryBot.hostId, selectedPrimaryBot.bot.id)
+    : null;
+
+  const sortedBots = useMemo(
+    () => sortBotsForDock(summaries, pinnedBotKeys, botOrder, selectedPrimaryDockKey),
+    [summaries, pinnedBotKeys, botOrder, selectedPrimaryDockKey],
+  );
+  const primaryCapableHost = useMemo(() => {
+    const withEnsure = capableHosts.filter((h) => typeof h.ensurePrimaryBot === "function");
+    if (withEnsure.length === 0) return null;
+    const localIds = readLocalHostIds();
+    return withEnsure.find((h) => h.hostId && localIds.has(h.hostId)) ?? withEnsure[0]!;
+  }, [capableHosts]);
 
   const filteredBots = useMemo(() => {
     if (scopeFilter === "all") return sortedBots;
@@ -495,7 +555,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
     [openBotTarget],
   );
 
-  const openCreateWizard = useCallback((templateId: BotAvatarPresetId = "conductor") => {
+  const openCreateWizard = useCallback((templateId: BotCreateStarterPresetId = "custom") => {
     setEditingSummary(null);
     setEditorTemplateId(templateId);
     setEditorOpen(true);
@@ -509,12 +569,30 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
     () => filteredBots.map((s) => makeBotDockKey(s.hostId, s.bot.id)),
     [filteredBots],
   );
+  const reorderableSortedKeys = useMemo(
+    () =>
+      selectedPrimaryDockKey
+        ? sortedDockKeys.filter((k) => k !== selectedPrimaryDockKey)
+        : sortedDockKeys,
+    [sortedDockKeys, selectedPrimaryDockKey],
+  );
+  const reorderableFilteredKeys = useMemo(
+    () =>
+      selectedPrimaryDockKey
+        ? filteredDockKeys.filter((k) => k !== selectedPrimaryDockKey)
+        : filteredDockKeys,
+    [filteredDockKeys, selectedPrimaryDockKey],
+  );
 
   const handleTogglePin = useCallback(
     (item: BotRuntimeSummary) => {
       const targetKey = makeBotDockKey(item.hostId, item.bot.id);
+      if (targetKey === selectedPrimaryDockKey) {
+        setMenuTarget(null);
+        return;
+      }
       const next = computeBotDockTogglePin({
-        sortedKeys: sortedDockKeys,
+        sortedKeys: reorderableSortedKeys,
         pinnedKeys: pinnedBotKeys,
         existingOrder: botOrder,
         targetKey,
@@ -522,20 +600,24 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
       updateBotDockOrder(next.pinnedBotKeys, next.botOrder);
       setMenuTarget(null);
     },
-    [botOrder, pinnedBotKeys, sortedDockKeys],
+    [botOrder, pinnedBotKeys, reorderableSortedKeys, selectedPrimaryDockKey],
   );
 
   const handleMoveBot = useCallback(
     (item: BotRuntimeSummary, delta: -1 | 1) => {
       const targetKey = makeBotDockKey(item.hostId, item.bot.id);
+      if (targetKey === selectedPrimaryDockKey) {
+        setMenuTarget(null);
+        return;
+      }
       if (scopeFilter === "all") {
-        const idx = sortedDockKeys.indexOf(targetKey);
+        const idx = reorderableSortedKeys.indexOf(targetKey);
         const nextIdx = idx + delta;
-        if (idx === -1 || nextIdx < 0 || nextIdx >= sortedDockKeys.length) {
+        if (idx === -1 || nextIdx < 0 || nextIdx >= reorderableSortedKeys.length) {
           return;
         }
         const next = computeBotDockReorder({
-          sortedKeys: sortedDockKeys,
+          sortedKeys: reorderableSortedKeys,
           pinnedKeys: pinnedBotKeys,
           existingOrder: botOrder,
           targetKey,
@@ -546,14 +628,14 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
         return;
       }
 
-      const fIdx = filteredDockKeys.indexOf(targetKey);
+      const fIdx = reorderableFilteredKeys.indexOf(targetKey);
       const neighborIdx = fIdx + delta;
-      if (fIdx === -1 || neighborIdx < 0 || neighborIdx >= filteredDockKeys.length) {
+      if (fIdx === -1 || neighborIdx < 0 || neighborIdx >= reorderableFilteredKeys.length) {
         return;
       }
-      const neighborKey = filteredDockKeys[neighborIdx]!;
+      const neighborKey = reorderableFilteredKeys[neighborIdx]!;
       const next = computeBotDockDragDrop({
-        sortedKeys: sortedDockKeys,
+        sortedKeys: reorderableSortedKeys,
         pinnedKeys: pinnedBotKeys,
         existingOrder: botOrder,
         sourceKey: targetKey,
@@ -563,13 +645,34 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
       updateBotDockOrder(next.pinnedBotKeys, next.botOrder);
       setMenuTarget(null);
     },
-    [botOrder, filteredDockKeys, pinnedBotKeys, scopeFilter, sortedDockKeys],
+    [
+      botOrder,
+      pinnedBotKeys,
+      reorderableFilteredKeys,
+      reorderableSortedKeys,
+      scopeFilter,
+      selectedPrimaryDockKey,
+    ],
   );
 
   const handleDropBot = useCallback(
     (sourceKey: string, targetKey: string, position: "before" | "after") => {
+      if (sourceKey === selectedPrimaryDockKey) {
+        return;
+      }
+      if (targetKey === selectedPrimaryDockKey) {
+        const next = computeBotDockReorder({
+          sortedKeys: reorderableSortedKeys,
+          pinnedKeys: pinnedBotKeys,
+          existingOrder: botOrder,
+          targetKey: sourceKey,
+          targetIndex: 0,
+        });
+        updateBotDockOrder(next.pinnedBotKeys, next.botOrder);
+        return;
+      }
       const next = computeBotDockDragDrop({
-        sortedKeys: sortedDockKeys,
+        sortedKeys: reorderableSortedKeys,
         pinnedKeys: pinnedBotKeys,
         existingOrder: botOrder,
         sourceKey,
@@ -578,7 +681,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
       });
       updateBotDockOrder(next.pinnedBotKeys, next.botOrder);
     },
-    [botOrder, pinnedBotKeys, sortedDockKeys],
+    [botOrder, pinnedBotKeys, reorderableSortedKeys, selectedPrimaryDockKey],
   );
 
   const handleNewThreadFromMenu = useCallback(
@@ -610,8 +713,18 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
     if (!target || !actorMemberId) return;
     const entry = getTeamCollabHostEntry(target.hostId);
     if (!entry?.deleteBot) return;
+    const deletedDockKey = makeBotDockKey(target.hostId, target.bot.id);
+    const wasPrimary =
+      selectedPrimaryDockKey !== null
+        ? deletedDockKey === selectedPrimaryDockKey
+        : target.bot.scope === "personal" && target.bot.isPrimaryPersonalBot === true;
     try {
       await entry.deleteBot({ botId: target.bot.id, actorMemberId });
+      if (wasPrimary) {
+        await publishPrimaryBotPreference(actorMemberId, null, undefined, {
+          clearOnlyIfMatchesKey: deletedDockKey,
+        });
+      }
       setConfirmDeleteTarget(null);
       setMenuTarget(null);
       notifyTeamBotsChanged();
@@ -621,16 +734,137 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
         t("bots.toastError", { error: err instanceof Error ? err.message : String(err) }),
       );
     }
-  }, [actorMemberId, confirmDeleteTarget, t, toast]);
+  }, [actorMemberId, confirmDeleteTarget, selectedPrimaryDockKey, t, toast]);
 
-  if (capableHosts.length === 0) {
-    return null;
-  }
+  const demoteOtherHostPrimariesAndNotify = useCallback(
+    async (
+      promotedHostId: string,
+      promotedBotId: string,
+      promotedName: string,
+      created: boolean,
+      preferredUpdatedAt?: string,
+    ) => {
+      if (!actorMemberId) return;
+      const pub = await publishPrimaryBotPreference(
+        actorMemberId,
+        makeBotDockKey(promotedHostId, promotedBotId),
+        preferredUpdatedAt,
+      );
+      const { demoteWarning } = await demoteOtherHostPrimaryPersonalBots({
+        actorMemberId,
+        promotedHostId,
+        knownSummaries: summaries,
+        failedListHostIds: failedListHostIdsRef.current,
+        skipHostIds: pub.succeededHostIds,
+      });
+      const hasPrefSyncWarning = Array.from(pub.failedHostIds).some(
+        (hid) => hid !== promotedHostId,
+      );
+      notifyTeamBotsChanged();
+      if (demoteWarning || hasPrefSyncWarning) {
+        toast.show(t("bots.primaryCrossHostDemoteWarn", { name: promotedName }), {
+          variant: "warning",
+        });
+      } else {
+        toast.show(
+          created
+            ? t("bots.primaryCreatedToast", { name: promotedName })
+            : t("bots.primarySetToast", { name: promotedName }),
+          { variant: "success" },
+        );
+      }
+    },
+    [actorMemberId, summaries, t, toast],
+  );
+
+  const handleClaimPrimaryBot = useCallback(
+    async (target: BotRuntimeSummary) => {
+      if (!actorMemberId) {
+        toast.error(t("bots.needActorNotice"));
+        return;
+      }
+      if (promotingPrimaryRef.current) {
+        return;
+      }
+      const entry = getTeamCollabHostEntry(target.hostId);
+      if (!entry?.ensurePrimaryBot) {
+        return;
+      }
+      promotingPrimaryRef.current = true;
+      setPromotingPrimary(true);
+      try {
+        const res = await entry.ensurePrimaryBot({
+          actorMemberId,
+          claimBotId: target.bot.id,
+          createIfMissing: false,
+        });
+        setMenuTarget(null);
+        await demoteOtherHostPrimariesAndNotify(
+          target.hostId,
+          res.summary?.bot.id ?? target.bot.id,
+          res.summary?.bot.name ?? target.bot.name,
+          false,
+          res.summary?.bot.updatedAt,
+        );
+      } catch (err) {
+        toast.error(
+          t("bots.toastError", { error: err instanceof Error ? err.message : String(err) }),
+        );
+      } finally {
+        promotingPrimaryRef.current = false;
+        setPromotingPrimary(false);
+      }
+    },
+    [actorMemberId, demoteOtherHostPrimariesAndNotify, t, toast],
+  );
+
+  const handleCreatePrimaryBot = useCallback(async () => {
+    if (!actorMemberId) {
+      toast.error(t("bots.needActorNotice"));
+      return;
+    }
+    if (promotingPrimaryRef.current) {
+      return;
+    }
+    const targetHost = primaryCapableHost;
+    if (!targetHost?.hostId || !targetHost.ensurePrimaryBot) {
+      return;
+    }
+    promotingPrimaryRef.current = true;
+    setPromotingPrimary(true);
+    try {
+      const res = await targetHost.ensurePrimaryBot({
+        actorMemberId,
+        createIfMissing: true,
+      });
+      await demoteOtherHostPrimariesAndNotify(
+        targetHost.hostId,
+        res.summary?.bot.id ?? `${actorMemberId.trim().toLowerCase()}-chief`,
+        res.summary?.bot.name ?? t("bots.primaryBadgeLabel"),
+        res.created,
+        res.summary?.bot.updatedAt,
+      );
+      if (res.summary) {
+        openBot(res.summary);
+      }
+    } catch (err) {
+      toast.error(
+        t("bots.toastError", { error: err instanceof Error ? err.message : String(err) }),
+      );
+    } finally {
+      promotingPrimaryRef.current = false;
+      setPromotingPrimary(false);
+    }
+  }, [actorMemberId, demoteOtherHostPrimariesAndNotify, openBot, primaryCapableHost, t, toast]);
 
   const isMultiHost = useMemo(
     () => capableHosts.length > 1 || new Set(summaries.map((s) => s.hostId)).size > 1,
     [capableHosts.length, summaries],
   );
+
+  if (capableHosts.length === 0) {
+    return null;
+  }
 
   const pinnedSet = new Set(pinnedBotKeys);
 
@@ -741,6 +975,9 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
 
   const renderModals = () => {
     const menuQuickThreads = menuTarget ? pickQuickJumpThreads(menuTarget.threads, 3) : [];
+    const isMenuPrimary = menuTarget
+      ? makeBotDockKey(menuTarget.hostId, menuTarget.bot.id) === selectedPrimaryDockKey
+      : false;
     return (
       <>
         <BotInboxSheet
@@ -751,6 +988,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
           summaries={sortedBots}
           pinnedBotKeys={pinnedBotKeys}
           botOrder={botOrder}
+          primaryDockKey={selectedPrimaryDockKey}
           activeBot={activeBot}
           scopeFilter={scopeFilter}
           onChangeScopeFilter={setScopeFilter}
@@ -759,7 +997,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
           onTogglePin={handleTogglePin}
           onMoveBot={handleMoveBot}
           onOpenMenu={(item) => setMenuTarget(item)}
-          onCreateBot={() => openCreateWizard("conductor")}
+          onCreateBot={() => openCreateWizard("custom")}
         />
 
         <Modal
@@ -817,11 +1055,32 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
                 {t("bots.dockActionsSection")}
               </Text>
 
+              {!selectedPrimaryBot && actorMemberId && primaryCapableHost ? (
+                <Pressable
+                  testID="bot-dock-create-primary-action"
+                  disabled={promotingPrimary}
+                  accessibilityRole="button"
+                  onPress={() => {
+                    setDockMenuOpen(false);
+                    void handleCreatePrimaryBot();
+                  }}
+                  style={[
+                    styles.menuRow,
+                    { borderColor: theme.colors.border, opacity: promotingPrimary ? 0.5 : 1 },
+                  ]}
+                >
+                  <Icon name="Sparkles" size={14} color={theme.colors.accent} />
+                  <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
+                    {t("bots.createPrimaryAction")}
+                  </Text>
+                </Pressable>
+              ) : null}
+
               <Pressable
                 accessibilityRole="button"
                 onPress={() => {
                   setDockMenuOpen(false);
-                  openCreateWizard("conductor");
+                  openCreateWizard("custom");
                 }}
                 style={[styles.menuRow, { borderColor: theme.colors.border }]}
               >
@@ -977,40 +1236,93 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
                   </Text>
                 </Pressable>
 
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => handleTogglePin(menuTarget)}
-                  style={[styles.menuRow, { borderColor: theme.colors.border }]}
-                >
-                  <Icon name="Pin" size={14} color={theme.colors.foreground} />
-                  <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
-                    {pinnedSet.has(makeBotDockKey(menuTarget.hostId, menuTarget.bot.id))
-                      ? t("bots.menuUnpin")
-                      : t("bots.menuPin")}
-                  </Text>
-                </Pressable>
+                {!isMenuPrimary ? (
+                  <>
+                    <Pressable
+                      testID={`bot-menu-pin-${menuTarget.bot.id}`}
+                      accessibilityRole="button"
+                      onPress={() => handleTogglePin(menuTarget)}
+                      style={[styles.menuRow, { borderColor: theme.colors.border }]}
+                    >
+                      <Icon name="Pin" size={14} color={theme.colors.foreground} />
+                      <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
+                        {pinnedSet.has(makeBotDockKey(menuTarget.hostId, menuTarget.bot.id))
+                          ? t("bots.menuUnpin")
+                          : t("bots.menuPin")}
+                      </Text>
+                    </Pressable>
 
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => handleMoveBot(menuTarget, -1)}
-                  style={[styles.menuRow, { borderColor: theme.colors.border }]}
-                >
-                  <Icon name="ArrowLeft" size={14} color={theme.colors.foreground} />
-                  <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
-                    {t("bots.menuMoveLeft")}
-                  </Text>
-                </Pressable>
+                    <Pressable
+                      testID={`bot-menu-move-left-${menuTarget.bot.id}`}
+                      accessibilityRole="button"
+                      onPress={() => handleMoveBot(menuTarget, -1)}
+                      style={[styles.menuRow, { borderColor: theme.colors.border }]}
+                    >
+                      <Icon name="ArrowLeft" size={14} color={theme.colors.foreground} />
+                      <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
+                        {t("bots.menuMoveLeft")}
+                      </Text>
+                    </Pressable>
 
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => handleMoveBot(menuTarget, 1)}
-                  style={[styles.menuRow, { borderColor: theme.colors.border }]}
-                >
-                  <Icon name="ArrowRight" size={14} color={theme.colors.foreground} />
-                  <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
-                    {t("bots.menuMoveRight")}
-                  </Text>
-                </Pressable>
+                    <Pressable
+                      testID={`bot-menu-move-right-${menuTarget.bot.id}`}
+                      accessibilityRole="button"
+                      onPress={() => handleMoveBot(menuTarget, 1)}
+                      style={[styles.menuRow, { borderColor: theme.colors.border }]}
+                    >
+                      <Icon name="ArrowRight" size={14} color={theme.colors.foreground} />
+                      <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
+                        {t("bots.menuMoveRight")}
+                      </Text>
+                    </Pressable>
+                  </>
+                ) : null}
+
+                {menuTarget.canEdit &&
+                menuTarget.bot.scope === "personal" &&
+                actorMemberId &&
+                menuTarget.bot.ownerMemberId.trim().toLowerCase() ===
+                  actorMemberId.trim().toLowerCase() &&
+                makeBotDockKey(menuTarget.hostId, menuTarget.bot.id) === selectedPrimaryDockKey ? (
+                  <View
+                    style={[
+                      styles.menuRow,
+                      {
+                        borderColor: theme.colors.accent,
+                        backgroundColor: theme.colors.surface1,
+                      },
+                    ]}
+                  >
+                    <Icon name="Sparkles" size={14} color={theme.colors.accent} />
+                    <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
+                      {t("bots.menuPrimaryAlready")}
+                    </Text>
+                  </View>
+                ) : null}
+
+                {menuTarget.canEdit &&
+                menuTarget.bot.scope === "personal" &&
+                actorMemberId &&
+                menuTarget.bot.ownerMemberId.trim().toLowerCase() ===
+                  actorMemberId.trim().toLowerCase() &&
+                makeBotDockKey(menuTarget.hostId, menuTarget.bot.id) !== selectedPrimaryDockKey &&
+                getTeamCollabHostEntry(menuTarget.hostId)?.ensurePrimaryBot ? (
+                  <Pressable
+                    testID={`bot-menu-set-primary-${menuTarget.bot.id}`}
+                    disabled={promotingPrimary}
+                    accessibilityRole="button"
+                    onPress={() => void handleClaimPrimaryBot(menuTarget)}
+                    style={[
+                      styles.menuRow,
+                      { borderColor: theme.colors.border, opacity: promotingPrimary ? 0.5 : 1 },
+                    ]}
+                  >
+                    <Icon name="Sparkles" size={14} color={theme.colors.accent} />
+                    <Text style={[styles.menuLabel, { color: theme.colors.foreground }]}>
+                      {t("bots.menuSetPrimary")}
+                    </Text>
+                  </Pressable>
+                ) : null}
 
                 {menuTarget.canEdit ? (
                   <>
@@ -1122,18 +1434,19 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
             style={styles.horizontalScroll}
             contentContainerStyle={styles.emptyChipsContent}
           >
-            {BOT_STARTER_TEMPLATES.map((tpl) => {
-              let label = t("bots.templateMessenger");
-              if (tpl.id === "conductor") {
-                label = t("bots.templateConductor");
-              } else if (tpl.id === "ops") {
-                label = t("bots.templateOps");
+            {BOT_CREATE_STARTER_PRESETS.filter((preset) => preset.id !== "custom").map((preset) => {
+              let label = t("bots.starterPresetCoordinator");
+              if (preset.id === "reviewer") {
+                label = t("bots.starterPresetReviewer");
+              } else if (preset.id === "ops") {
+                label = t("bots.starterPresetOps");
               }
               return (
                 <Pressable
-                  key={tpl.id}
+                  key={preset.id}
+                  testID={`bot-dock-starter-${preset.id}`}
                   accessibilityRole="button"
-                  onPress={() => openCreateWizard(tpl.id)}
+                  onPress={() => openCreateWizard(preset.id)}
                   style={[
                     styles.starterPill,
                     {
@@ -1150,10 +1463,30 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
               );
             })}
           </ScrollView>
+          {actorMemberId && primaryCapableHost ? (
+            <Pressable
+              testID="bot-dock-create-primary-btn"
+              disabled={promotingPrimary}
+              accessibilityRole="button"
+              accessibilityLabel={t("bots.createPrimaryAction")}
+              onPress={() => void handleCreatePrimaryBot()}
+              hitSlop={4}
+              style={[
+                styles.iconActionBtn,
+                {
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.border,
+                  opacity: promotingPrimary ? 0.5 : 1,
+                },
+              ]}
+            >
+              <Icon name="Sparkles" size={12} color={theme.colors.accent} />
+            </Pressable>
+          ) : null}
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("bots.newBotTitle")}
-            onPress={() => openCreateWizard("conductor")}
+            onPress={() => openCreateWizard("custom")}
             hitSlop={4}
             style={[
               styles.iconActionBtn,
@@ -1261,6 +1594,14 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
                     showBadges={false}
                     theme={theme}
                   />
+                  {selectedPrimaryDockKey === dockKey ? (
+                    <View
+                      testID={`bot-primary-badge-${item.bot.id}`}
+                      style={styles.primaryNameBadge}
+                    >
+                      <Icon name="Sparkles" size={10} color={theme.colors.accent} />
+                    </View>
+                  ) : null}
                   <Text
                     numberOfLines={1}
                     style={[styles.compactChipLabel, { color: theme.colors.foreground }]}
@@ -1379,6 +1720,19 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
           ) : null}
         </View>
         <View style={styles.dockHeaderRight}>
+          {!selectedPrimaryBot && actorMemberId && primaryCapableHost ? (
+            <Pressable
+              testID="bot-dock-create-primary-btn"
+              disabled={promotingPrimary}
+              accessibilityRole="button"
+              accessibilityLabel={t("bots.createPrimaryAction")}
+              onPress={() => void handleCreatePrimaryBot()}
+              hitSlop={4}
+              style={[styles.iconActionBtnPlain, { opacity: promotingPrimary ? 0.5 : 1 }]}
+            >
+              <Icon name="Sparkles" size={14} color={theme.colors.accent} />
+            </Pressable>
+          ) : null}
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("bots.dockMenuA11y")}
@@ -1412,9 +1766,12 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
               dockKey={dockKey}
               tileWidth={tileWidth}
               isPinned={pinnedSet.has(dockKey)}
+              isPrimary={selectedPrimaryDockKey === dockKey}
               isActive={isActive}
               isMultiHost={isMultiHost}
-              dragEnabled={Platform.OS === "web" && !isCompactOrTouch}
+              dragEnabled={
+                Platform.OS === "web" && !isCompactOrTouch && selectedPrimaryDockKey !== dockKey
+              }
               showMoreButton={!isCompactOrTouch}
               theme={theme}
               statusMeta={statusMeta}
@@ -1459,7 +1816,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("bots.newBotTitle")}
-            onPress={() => openCreateWizard("conductor")}
+            onPress={() => openCreateWizard("custom")}
             style={({ pressed }) => [
               styles.ghostTileWrap,
               {
@@ -1734,12 +2091,28 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     lineHeight: 14,
   },
+  botTileNameRow: {
+    width: "100%",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 2,
+  },
+  primaryNameBadge: {
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
   botTileName: {
     width: "100%",
     fontSize: 11,
     fontWeight: "600",
     lineHeight: 14,
     textAlign: "center",
+  },
+  botTileNameShrink: {
+    width: "auto",
+    flexShrink: 1,
   },
   botTileStatus: {
     width: "100%",

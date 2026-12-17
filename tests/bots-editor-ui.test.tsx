@@ -643,6 +643,13 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
         .find((n) => collectText(n).includes("bots.modelModeCustom"))!
         .props.onPress();
     });
+    const nameInput = editorRenderer.root.findAll(
+      (n) => String(n.type) === "MockTextInput" && n.props?.placeholder === "bots.namePlaceholder",
+    )[0];
+    expect(nameInput).toBeDefined();
+    await act(async () => {
+      nameInput!.props.onChangeText("Smoke Model Bot");
+    });
     await act(async () => {
       editorRenderer.root
         .findAll((n) => typeof n.props?.onPress === "function")
@@ -927,6 +934,14 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
       });
       await act(async () => {
         findPressable(editor.root, "Extra")!.props.onPress();
+      });
+      const firstNameInput = editor.root.findAll(
+        (n) =>
+          String(n.type) === "MockTextInput" && n.props?.placeholder === "bots.namePlaceholder",
+      )[0];
+      expect(firstNameInput).toBeDefined();
+      await act(async () => {
+        firstNameInput!.props.onChangeText("Model Picker Bot");
       });
       await act(async () => {
         await findPressable(editor.root, "bots.createAction")!.props.onPress();

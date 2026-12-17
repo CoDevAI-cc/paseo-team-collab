@@ -33,6 +33,7 @@ export interface BotInboxSheetProps {
   summaries: readonly BotRuntimeSummary[];
   pinnedBotKeys: readonly string[];
   botOrder: readonly string[];
+  primaryDockKey?: string | null;
   activeBot: ActiveTeamCollabBot | null;
   scopeFilter: BotDockScopeFilter;
   onChangeScopeFilter(filter: BotDockScopeFilter): void;
@@ -102,6 +103,7 @@ export function BotInboxSheet({
   scopeFilter,
   onChangeScopeFilter,
   alertSignature,
+  primaryDockKey,
   onOpenTarget,
   onTogglePin,
   onMoveBot,
@@ -275,8 +277,8 @@ export function BotInboxSheet({
     if (sortMode === "dock") {
       return [...filteredSummaries];
     }
-    return sortBotsByUrgency(filteredSummaries, pinnedBotKeys, botOrder);
-  }, [filteredSummaries, sortMode, pinnedBotKeys, botOrder]);
+    return sortBotsByUrgency(filteredSummaries, pinnedBotKeys, botOrder, primaryDockKey);
+  }, [filteredSummaries, sortMode, pinnedBotKeys, botOrder, primaryDockKey]);
 
   const pinnedSet = useMemo(() => new Set(pinnedBotKeys), [pinnedBotKeys]);
   const showHostTag = capableHosts.length > 1;
@@ -520,6 +522,7 @@ export function BotInboxSheet({
               {displayedBots.map((item) => {
                 const dockKey = makeBotDockKey(item.hostId, item.bot.id);
                 const isPinned = pinnedSet.has(dockKey);
+                const isPrimary = Boolean(primaryDockKey && dockKey === primaryDockKey);
                 const isActive =
                   activeBot?.hostId === item.hostId && activeBot?.botId === item.bot.id;
                 const itemAlerts = computeBotDockAlertSummary([item]);
@@ -564,6 +567,9 @@ export function BotInboxSheet({
                         />
                         <View style={styles.botRowMeta}>
                           <View style={styles.botNameLine}>
+                            {isPrimary ? (
+                              <Icon name="Sparkles" size={11} color={theme.colors.accent} />
+                            ) : null}
                             <Text
                               numberOfLines={1}
                               style={[styles.cardPrimary, { color: theme.colors.foreground }]}
@@ -604,61 +610,73 @@ export function BotInboxSheet({
                       </Pressable>
 
                       <View style={styles.botRowActions}>
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel={isPinned ? t("bots.menuUnpin") : t("bots.menuPin")}
-                          onPress={() => onTogglePin(item)}
-                          hitSlop={4}
-                          style={[
-                            styles.miniActionBtn,
-                            {
-                              backgroundColor: theme.colors.surface0,
-                              borderColor: isPinned ? theme.colors.accent : theme.colors.border,
-                            },
-                          ]}
-                        >
-                          <Icon
-                            name="Pin"
-                            size={11}
-                            color={isPinned ? theme.colors.accent : theme.colors.foregroundMuted}
-                          />
-                        </Pressable>
+                        {!isPrimary ? (
+                          <>
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={
+                                isPinned ? t("bots.menuUnpin") : t("bots.menuPin")
+                              }
+                              onPress={() => onTogglePin(item)}
+                              hitSlop={4}
+                              style={[
+                                styles.miniActionBtn,
+                                {
+                                  backgroundColor: theme.colors.surface0,
+                                  borderColor: isPinned ? theme.colors.accent : theme.colors.border,
+                                },
+                              ]}
+                            >
+                              <Icon
+                                name="Pin"
+                                size={11}
+                                color={
+                                  isPinned ? theme.colors.accent : theme.colors.foregroundMuted
+                                }
+                              />
+                            </Pressable>
 
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel={t("bots.inboxMoveEarlierA11y", {
-                            name: item.bot.name,
-                          })}
-                          onPress={() => onMoveBot(item, -1)}
-                          hitSlop={4}
-                          style={[
-                            styles.miniActionBtn,
-                            {
-                              backgroundColor: theme.colors.surface0,
-                              borderColor: theme.colors.border,
-                            },
-                          ]}
-                        >
-                          <Icon name="ArrowUp" size={11} color={theme.colors.foregroundMuted} />
-                        </Pressable>
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={t("bots.inboxMoveEarlierA11y", {
+                                name: item.bot.name,
+                              })}
+                              onPress={() => onMoveBot(item, -1)}
+                              hitSlop={4}
+                              style={[
+                                styles.miniActionBtn,
+                                {
+                                  backgroundColor: theme.colors.surface0,
+                                  borderColor: theme.colors.border,
+                                },
+                              ]}
+                            >
+                              <Icon name="ArrowUp" size={11} color={theme.colors.foregroundMuted} />
+                            </Pressable>
 
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel={t("bots.inboxMoveLaterA11y", {
-                            name: item.bot.name,
-                          })}
-                          onPress={() => onMoveBot(item, 1)}
-                          hitSlop={4}
-                          style={[
-                            styles.miniActionBtn,
-                            {
-                              backgroundColor: theme.colors.surface0,
-                              borderColor: theme.colors.border,
-                            },
-                          ]}
-                        >
-                          <Icon name="ArrowDown" size={11} color={theme.colors.foregroundMuted} />
-                        </Pressable>
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={t("bots.inboxMoveLaterA11y", {
+                                name: item.bot.name,
+                              })}
+                              onPress={() => onMoveBot(item, 1)}
+                              hitSlop={4}
+                              style={[
+                                styles.miniActionBtn,
+                                {
+                                  backgroundColor: theme.colors.surface0,
+                                  borderColor: theme.colors.border,
+                                },
+                              ]}
+                            >
+                              <Icon
+                                name="ArrowDown"
+                                size={11}
+                                color={theme.colors.foregroundMuted}
+                              />
+                            </Pressable>
+                          </>
+                        ) : null}
 
                         <Pressable
                           accessibilityRole="button"

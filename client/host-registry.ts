@@ -4,6 +4,7 @@ import type {
   ClientNotificationFilterResponse,
   HostNamingSettings,
   HostSoundAlertSettings,
+  MemberSyncedPreferences,
   SavedSidebarView,
   TeamCollabAgentBotsGetInput,
   TeamCollabAgentBotsGetOutput,
@@ -25,6 +26,8 @@ import type {
   TeamCollabBotsCreateOutput,
   TeamCollabBotsDeleteInput,
   TeamCollabBotsDeleteOutput,
+  TeamCollabBotsEnsurePrimaryInput,
+  TeamCollabBotsEnsurePrimaryOutput,
   TeamCollabBotsEvolutionResolveInput,
   TeamCollabBotsEvolutionResolveOutput,
   TeamCollabBotsGetInput,
@@ -40,6 +43,7 @@ import type {
   TeamCollabBotsKnowledgeReadOutput,
   TeamCollabBotsKnowledgeSaveInput,
   TeamCollabBotsKnowledgeSaveOutput,
+  BotRuntimeSummary,
   TeamCollabBotsListInput,
   TeamCollabBotsListOutput,
   TeamCollabBotsMarkReadInput,
@@ -147,6 +151,7 @@ import type {
   TeamCollabWorkspaceAssignOutput,
   WorkspaceHandoffBrief,
 } from "../shared/contracts.js";
+import { mergeMemberSyncedPreferences, normalizeMemberPrefsKey } from "../shared/contracts.js";
 import {
   type BotProviderCatalogEntry,
   type BotProviderModelOption,
@@ -178,6 +183,7 @@ export interface TeamCollabHostEntry {
   ): Promise<TeamCollabWorkspaceAssignOutput>;
   fetchSnapshot(workspaceIds?: string[]): Promise<TeamCollabSidebarSnapshotOutput>;
   saveSavedViews?(views: readonly SavedSidebarView[]): Promise<{ savedViews: SavedSidebarView[] }>;
+  saveMemberPrefs?(prefs: MemberSyncedPreferences): Promise<{ prefs: MemberSyncedPreferences }>;
   fetchTriageSnapshot?(
     input?: Partial<TeamCollabTriageSnapshotInput>,
   ): Promise<TeamCollabTriageSnapshotOutput>;
@@ -280,6 +286,9 @@ export interface TeamCollabHostEntry {
   createBot?(input: TeamCollabBotsCreateInput): Promise<TeamCollabBotsCreateOutput>;
   updateBot?(input: TeamCollabBotsUpdateInput): Promise<TeamCollabBotsUpdateOutput>;
   deleteBot?(input: TeamCollabBotsDeleteInput): Promise<TeamCollabBotsDeleteOutput>;
+  ensurePrimaryBot?(
+    input: TeamCollabBotsEnsurePrimaryInput,
+  ): Promise<TeamCollabBotsEnsurePrimaryOutput>;
   readBotBrain?(input: TeamCollabBotsBrainReadInput): Promise<TeamCollabBotsBrainReadOutput>;
   saveBotBrain?(input: TeamCollabBotsBrainSaveInput): Promise<TeamCollabBotsBrainSaveOutput>;
   searchBotMemory?(
@@ -365,6 +374,7 @@ export interface RegisterTeamCollabHostInput {
   ): Promise<TeamCollabWorkspaceAssignOutput>;
   fetchSnapshot(workspaceIds?: string[]): Promise<TeamCollabSidebarSnapshotOutput>;
   saveSavedViews?(views: readonly SavedSidebarView[]): Promise<{ savedViews: SavedSidebarView[] }>;
+  saveMemberPrefs?(prefs: MemberSyncedPreferences): Promise<{ prefs: MemberSyncedPreferences }>;
   fetchTriageSnapshot?(
     input?: Partial<TeamCollabTriageSnapshotInput>,
   ): Promise<TeamCollabTriageSnapshotOutput>;
@@ -467,6 +477,9 @@ export interface RegisterTeamCollabHostInput {
   createBot?(input: TeamCollabBotsCreateInput): Promise<TeamCollabBotsCreateOutput>;
   updateBot?(input: TeamCollabBotsUpdateInput): Promise<TeamCollabBotsUpdateOutput>;
   deleteBot?(input: TeamCollabBotsDeleteInput): Promise<TeamCollabBotsDeleteOutput>;
+  ensurePrimaryBot?(
+    input: TeamCollabBotsEnsurePrimaryInput,
+  ): Promise<TeamCollabBotsEnsurePrimaryOutput>;
   readBotBrain?(input: TeamCollabBotsBrainReadInput): Promise<TeamCollabBotsBrainReadOutput>;
   saveBotBrain?(input: TeamCollabBotsBrainSaveInput): Promise<TeamCollabBotsBrainSaveOutput>;
   searchBotMemory?(
@@ -747,6 +760,7 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     assignWorkspace: entry.assignWorkspace,
     fetchSnapshot: entry.fetchSnapshot,
     ...(entry.saveSavedViews ? { saveSavedViews: entry.saveSavedViews } : {}),
+    ...(entry.saveMemberPrefs ? { saveMemberPrefs: entry.saveMemberPrefs } : {}),
     ...(entry.fetchTriageSnapshot ? { fetchTriageSnapshot: entry.fetchTriageSnapshot } : {}),
     ...(entry.markTriageRead ? { markTriageRead: entry.markTriageRead } : {}),
     ...(entry.fetchUsageLedger ? { fetchUsageLedger: entry.fetchUsageLedger } : {}),
@@ -811,6 +825,7 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.createBot ? { createBot: entry.createBot } : {}),
     ...(entry.updateBot ? { updateBot: entry.updateBot } : {}),
     ...(entry.deleteBot ? { deleteBot: entry.deleteBot } : {}),
+    ...(entry.ensurePrimaryBot ? { ensurePrimaryBot: entry.ensurePrimaryBot } : {}),
     ...(entry.readBotBrain ? { readBotBrain: entry.readBotBrain } : {}),
     ...(entry.saveBotBrain ? { saveBotBrain: entry.saveBotBrain } : {}),
     ...(entry.searchBotMemory ? { searchBotMemory: entry.searchBotMemory } : {}),
@@ -929,6 +944,7 @@ function mergePartialSnapshot(
       : undefined;
   const mergedLabelColors = incoming.labelColors ?? previous.labelColors;
   const mergedSavedViews = incoming.savedViews ?? previous.savedViews;
+  const mergedMemberPrefs = incoming.memberPrefs ?? previous.memberPrefs;
 
   return {
     hostId: incoming.hostId,
@@ -942,6 +958,7 @@ function mergePartialSnapshot(
     ...(mergedHandoffs !== undefined ? { handoffs: mergedHandoffs } : {}),
     ...(mergedLabelColors !== undefined ? { labelColors: mergedLabelColors } : {}),
     ...(mergedSavedViews !== undefined ? { savedViews: mergedSavedViews } : {}),
+    ...(mergedMemberPrefs !== undefined ? { memberPrefs: mergedMemberPrefs } : {}),
   };
 }
 
@@ -1022,6 +1039,37 @@ export function registerTeamCollabHost(
                 savedViews: res.savedViews,
               };
               rebuildAndEmitHostSnapshot(state);
+            }
+            return res;
+          },
+        }
+      : {}),
+    ...(input.saveMemberPrefs
+      ? {
+          saveMemberPrefs: async (prefs) => {
+            const res = await input.saveMemberPrefs!(prefs);
+            if (!disposed && entry.latestSnapshot) {
+              const targetKey = normalizeMemberPrefsKey(res.prefs.memberId);
+              const existingList = entry.latestSnapshot.memberPrefs ?? [];
+              let updated = false;
+              const nextList = existingList.map((item) => {
+                if (normalizeMemberPrefsKey(item.memberId) === targetKey) {
+                  updated = true;
+                  return mergeMemberSyncedPreferences(item, res.prefs);
+                }
+                return item;
+              });
+              if (!updated && targetKey) {
+                nextList.push(res.prefs);
+              }
+              nextList.sort((a, b) => a.memberId.localeCompare(b.memberId));
+              if (!deepJsonEqual(existingList, nextList)) {
+                entry.latestSnapshot = {
+                  ...entry.latestSnapshot,
+                  memberPrefs: nextList,
+                };
+                rebuildAndEmitHostSnapshot(state);
+              }
             }
             return res;
           },
@@ -1165,6 +1213,7 @@ export function registerTeamCollabHost(
     ...(input.createBot ? { createBot: (i) => input.createBot!(i) } : {}),
     ...(input.updateBot ? { updateBot: (i) => input.updateBot!(i) } : {}),
     ...(input.deleteBot ? { deleteBot: (i) => input.deleteBot!(i) } : {}),
+    ...(input.ensurePrimaryBot ? { ensurePrimaryBot: (i) => input.ensurePrimaryBot!(i) } : {}),
     ...(input.readBotBrain ? { readBotBrain: (i) => input.readBotBrain!(i) } : {}),
     ...(input.saveBotBrain ? { saveBotBrain: (i) => input.saveBotBrain!(i) } : {}),
     ...(input.searchBotMemory ? { searchBotMemory: (i) => input.searchBotMemory!(i) } : {}),
@@ -1311,6 +1360,135 @@ export async function refreshHostSnapshot(
     return null;
   }
   return entry.fetchSnapshot(workspaceIds);
+}
+
+const CROSS_HOST_PRIMARY_DEMOTE_TIMEOUT_MS = 5_000;
+
+async function withHostOpTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`${label} timed out`));
+        }, CROSS_HOST_PRIMARY_DEMOTE_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+export async function demoteOtherHostPrimaryPersonalBots(params: {
+  actorMemberId: string;
+  promotedHostId: string;
+  knownSummaries?: readonly BotRuntimeSummary[];
+  failedListHostIds?: ReadonlySet<string>;
+  skipHostIds?: ReadonlySet<string>;
+}): Promise<{ demoteWarning: boolean }> {
+  const actorKey = params.actorMemberId.trim().toLowerCase();
+  if (!actorKey) {
+    return { demoteWarning: false };
+  }
+
+  let demoteWarning = Array.from(params.failedListHostIds ?? []).some(
+    (hid) => hid !== params.promotedHostId && !params.skipHostIds?.has(hid),
+  );
+
+  const staleByHost = new Map<string, Set<string>>();
+  const knownHostIds = new Set<string>();
+  if (params.knownSummaries) {
+    for (const s of params.knownSummaries) {
+      knownHostIds.add(s.hostId);
+      if (
+        s.hostId !== params.promotedHostId &&
+        !params.skipHostIds?.has(s.hostId) &&
+        s.bot.scope === "personal" &&
+        s.bot.isPrimaryPersonalBot &&
+        s.bot.ownerMemberId.trim().toLowerCase() === actorKey
+      ) {
+        const set = staleByHost.get(s.hostId) ?? new Set<string>();
+        set.add(s.bot.id);
+        staleByHost.set(s.hostId, set);
+      }
+    }
+  }
+
+  const otherHosts = getTeamCollabHosts().filter(
+    (h) =>
+      h.hostId &&
+      h.hostId !== params.promotedHostId &&
+      !params.skipHostIds?.has(h.hostId) &&
+      !knownHostIds.has(h.hostId),
+  );
+  if (otherHosts.length > 0) {
+    const probes = await Promise.allSettled(
+      otherHosts.map(async (host) => {
+        if (!host.listBots) {
+          return { hostId: host.hostId!, ids: [] as string[] };
+        }
+        const res = await withHostOpTimeout(
+          host.listBots({ actorMemberId: params.actorMemberId }),
+          `listBots(${host.hostId})`,
+        );
+        const ids = (res.bots ?? [])
+          .filter(
+            (b) =>
+              b.bot.scope === "personal" &&
+              b.bot.isPrimaryPersonalBot &&
+              b.bot.ownerMemberId.trim().toLowerCase() === actorKey,
+          )
+          .map((b) => b.bot.id);
+        return { hostId: host.hostId!, ids };
+      }),
+    );
+    for (const probe of probes) {
+      if (probe.status === "rejected") {
+        demoteWarning = true;
+        continue;
+      }
+      if (probe.value.ids.length > 0) {
+        const set = staleByHost.get(probe.value.hostId) ?? new Set<string>();
+        for (const id of probe.value.ids) {
+          set.add(id);
+        }
+        staleByHost.set(probe.value.hostId, set);
+      }
+    }
+  }
+
+  const targets: Array<{ hostId: string; botId: string }> = [];
+  for (const [hostId, ids] of staleByHost.entries()) {
+    for (const botId of ids) {
+      targets.push({ hostId, botId });
+    }
+  }
+  if (targets.length > 0) {
+    const demoteResults = await Promise.allSettled(
+      targets.map(async ({ hostId, botId }) => {
+        const otherEntry = getTeamCollabHostEntry(hostId);
+        if (!otherEntry?.updateBot) {
+          throw new Error(`Host ${hostId} unavailable`);
+        }
+        await withHostOpTimeout(
+          otherEntry.updateBot({
+            botId,
+            actorMemberId: params.actorMemberId,
+            isPrimaryPersonalBot: false,
+          }),
+          `updateBot(${hostId}:${botId})`,
+        );
+      }),
+    );
+    if (demoteResults.some((r) => r.status === "rejected")) {
+      demoteWarning = true;
+    }
+  }
+
+  return { demoteWarning };
 }
 
 const UNSUPPORTED_HANDOFF_RPC_PATTERNS: readonly RegExp[] = [

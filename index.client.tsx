@@ -32,6 +32,7 @@ import {
   teamCollabBotsBrainSaveRpc,
   teamCollabBotsCreateRpc,
   teamCollabBotsDeleteRpc,
+  teamCollabBotsEnsurePrimaryRpc,
   teamCollabBotsEvolutionResolveRpc,
   teamCollabBotsGetRpc,
   teamCollabBotsGuardrailResetRpc,
@@ -90,6 +91,7 @@ import {
   teamCollabNamingStatusRpc,
   teamCollabNotificationFilterGetRpc,
   teamCollabNotificationFilterSetRpc,
+  teamCollabSidebarMemberPrefsSetRpc,
   teamCollabSidebarSavedViewsSetRpc,
   teamCollabSidebarSnapshotRpc,
   teamCollabSoundEventsSubscription,
@@ -409,6 +411,7 @@ export default function contribute(client: PluginClientContext) {
     },
     readNotificationFilter: readAndCacheNotificationFilter,
     saveSavedViews: (views) => client.rpc(teamCollabSidebarSavedViewsSetRpc, { views: [...views] }),
+    saveMemberPrefs: (prefs) => client.rpc(teamCollabSidebarMemberPrefsSetRpc, { prefs }),
     createHandoff: async (input) => {
       const res = await client.rpc(teamCollabHandoffCreateRpc, input);
       if (res.ok) {
@@ -583,6 +586,7 @@ export default function contribute(client: PluginClientContext) {
     createBot: (input) => client.rpc(teamCollabBotsCreateRpc, input),
     updateBot: (input) => client.rpc(teamCollabBotsUpdateRpc, input),
     deleteBot: (input) => client.rpc(teamCollabBotsDeleteRpc, input),
+    ensurePrimaryBot: (input) => client.rpc(teamCollabBotsEnsurePrimaryRpc, input),
     readBotBrain: (input) => client.rpc(teamCollabBotsBrainReadRpc, input),
     saveBotBrain: (input) => client.rpc(teamCollabBotsBrainSaveRpc, input),
     searchBotMemory: (input) => client.rpc(teamCollabBotsMemorySearchRpc, input),

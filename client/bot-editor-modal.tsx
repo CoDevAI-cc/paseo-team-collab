@@ -4,20 +4,25 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
-  BOT_STARTER_TEMPLATES,
-  getBotStarterTemplate,
-  getRecommendedEventPresetsForTemplate,
+  BOT_CREATE_STARTER_PRESETS,
+  getBotCreateStarterPreset,
+  isBotCreateStarterDefaultName,
+  makeBotDockKey,
+  resolveCreateStarterPresetId,
+  sanitizeAllowedDelegateBotIds,
   splitBotProviderSpec,
   type BotAttachmentRole,
   type BotAvatar as BotAvatarModel,
-  type BotAutoAttachMode,
   type BotAvatarPresetId,
+  type BotAutoAttachMode,
   type BotBuiltinToolGroup,
+  type BotCreateStarterPresetId,
   type BotMcpBinding,
   type BotMcpServerEntry,
   type BotMemoryMode,
   type BotRuntimeSummary,
   type BotScope,
+  type BotTemplateId,
   type IdentityColorName,
   type TeamMemberProfile,
 } from "../shared/contracts.js";
@@ -34,14 +39,16 @@ import {
 } from "../shared/bot-model-picker.js";
 import { IDENTITY_COLOR_NAMES, resolveIdentityBaseColor } from "../shared/identity-palette.js";
 import { AgentTextAssist } from "./agent-text-assist.js";
-import { BotAvatar } from "./bot-avatars.js";
+import { BOT_PRESET_SVGS, BotAvatar } from "./bot-avatars.js";
 import { messages } from "./messages.js";
 import {
+  demoteOtherHostPrimaryPersonalBots,
   getTeamCollabHostEntry,
   notifyTeamBotsChanged,
   useTeamCollabHosts,
   type HostProviderOption,
 } from "./host-registry.js";
+import { publishPrimaryBotPreference } from "./member-prefs-sync.js";
 import { pickImageFileAsDataUri } from "./web.js";
 
 export interface BotEditorModalProps {
@@ -50,7 +57,7 @@ export interface BotEditorModalProps {
   theme: PluginTheme;
   actorMemberId: string | null;
   defaultHostId?: string | null;
-  initialTemplateId?: BotAvatarPresetId;
+  initialTemplateId?: BotCreateStarterPresetId | BotAvatarPresetId;
   editingSummary?: BotRuntimeSummary | null;
   onSaved?(summary: BotRuntimeSummary): void;
 }
@@ -110,7 +117,7 @@ export function BotEditorModal({
   theme,
   actorMemberId,
   defaultHostId,
-  initialTemplateId = "conductor",
+  initialTemplateId = "custom",
   editingSummary = null,
   onSaved,
 }: BotEditorModalProps) {
@@ -126,8 +133,12 @@ export function BotEditorModal({
 
   const isEditing = Boolean(editingSummary);
   const [selectedHostId, setSelectedHostId] = useState<string>("");
-  const [templateId, setTemplateId] = useState<BotAvatarPresetId>(initialTemplateId);
-  const [avatarKind, setAvatarKind] = useState<"preset" | "emoji" | "lucide" | "image">("preset");
+  const [starterPresetId, setStarterPresetId] = useState<BotCreateStarterPresetId>(() =>
+    resolveCreateStarterPresetId(initialTemplateId),
+  );
+  const [templateId, setTemplateId] = useState<BotTemplateId>("custom");
+  const [avatarKind, setAvatarKind] = useState<"preset" | "emoji" | "lucide" | "image">("lucide");
+  const [avatarPresetId, setAvatarPresetId] = useState<BotAvatarPresetId>("conductor");
   const [avatarColor, setAvatarColor] = useState<IdentityColorName>("indigo");
   const [emojiText, setEmojiText] = useState("🤖");
   const [lucideName, setLucideName] = useState("Bot");
@@ -140,10 +151,10 @@ export function BotEditorModal({
   const [defaultAttachmentRole, setDefaultAttachmentRole] =
     useState<BotAttachmentRole>("collaborator");
   const [planGateEnabled, setPlanGateEnabled] = useState(true);
-  const [selectedToolGroups, setSelectedToolGroups] = useState<BotBuiltinToolGroup[]>([
-    "orchestration",
-    "notify",
-  ]);
+  const [isPrimaryPersonalBot, setIsPrimaryPersonalBot] = useState(false);
+  const [allowedDelegateBotIds, setAllowedDelegateBotIds] = useState<string[]>([]);
+  const [sameHostBots, setSameHostBots] = useState<BotRuntimeSummary[]>([]);
+  const [selectedToolGroups, setSelectedToolGroups] = useState<BotBuiltinToolGroup[]>([]);
   const [selectedEventPresetIds, setSelectedEventPresetIds] = useState<string[]>([]);
   const [modelMode, setModelMode] = useState<"auto" | "custom">("auto");
   const [selectedProvider, setSelectedProvider] = useState("");
@@ -162,6 +173,7 @@ export function BotEditorModal({
   const [providerCatalogError, setProviderCatalogError] = useState<string | null>(null);
   const [memoryMode, setMemoryMode] = useState<BotMemoryMode>("local");
   const [soulMarkdown, setSoulMarkdown] = useState("");
+  const [agentsMarkdown, setAgentsMarkdown] = useState("");
   const [mcpTemplates, setMcpTemplates] = useState<BotMcpServerEntry[]>([]);
   const [selectedMcpIds, setSelectedMcpIds] = useState<string[]>([]);
   const [hostProviders, setHostProviders] = useState<HostProviderOption[]>([]);
@@ -203,6 +215,7 @@ export function BotEditorModal({
       autoSelectModelForProviderRef.current = null;
       setRefreshingProviders(false);
       setProviderCatalogError(null);
+      setSameHostBots([]);
       return;
     }
     const sessionKey = editingSummary
@@ -237,10 +250,10 @@ export function BotEditorModal({
       const initModel = initProvider ? (splitSpec.model ?? "") : "";
       const initThinking = initProvider ? (bot.thinkingOptionId ?? "") : "";
       setSelectedHostId(editingSummary.hostId);
-      setTemplateId(
-        bot.templateId === "ops" || bot.templateId === "messenger" ? bot.templateId : "conductor",
-      );
+      setStarterPresetId("custom");
+      setTemplateId(bot.templateId);
       setAvatarKind(bot.avatar.kind);
+      setAvatarPresetId(bot.avatar.kind === "preset" ? bot.avatar.presetId : "conductor");
       setAvatarColor(bot.avatar.color);
       setEmojiText(bot.avatar.kind === "emoji" ? bot.avatar.emoji : "🤖");
       setLucideName(bot.avatar.kind === "lucide" ? bot.avatar.iconName : "Bot");
@@ -252,6 +265,8 @@ export function BotEditorModal({
       setAutoAttachToAgents(bot.autoAttachToAgents ?? "off");
       setDefaultAttachmentRole(bot.defaultAttachmentRole ?? "collaborator");
       setPlanGateEnabled(bot.planGateEnabled !== false);
+      setIsPrimaryPersonalBot(bot.scope === "personal" ? Boolean(bot.isPrimaryPersonalBot) : false);
+      setAllowedDelegateBotIds(sanitizeAllowedDelegateBotIds(bot.allowedDelegateBotIds, bot.id));
       setSelectedToolGroups([...bot.enabledBuiltinToolGroups]);
       setSelectedEventPresetIds([]);
       setModelMode(initProvider ? "custom" : "auto");
@@ -263,29 +278,38 @@ export function BotEditorModal({
         bot.mcpBindings.filter((b) => b.enabled && b.templateId).map((b) => b.templateId as string),
       );
       setSoulMarkdown("");
+      setAgentsMarkdown("");
       return;
     }
 
-    const tpl = getBotStarterTemplate(initialTemplateId) ?? BOT_STARTER_TEMPLATES[0];
+    const preset =
+      getBotCreateStarterPreset(resolveCreateStarterPresetId(initialTemplateId)) ??
+      BOT_CREATE_STARTER_PRESETS[0]!;
     const resolvedDefaultHost =
       (defaultHostId && capableHosts.some((h) => h.hostId === defaultHostId)
         ? defaultHostId
         : capableHosts[0]?.hostId) ?? "";
     setSelectedHostId(resolvedDefaultHost);
-    setTemplateId(tpl.id);
-    setAvatarKind("preset");
-    setAvatarColor(tpl.defaultColor);
-    setEmojiText("🤖");
-    setLucideName("Bot");
+    setStarterPresetId(preset.id);
+    setTemplateId(preset.baseTemplateId);
+    setAvatarKind(preset.defaultAvatar.kind);
+    setAvatarPresetId(
+      preset.defaultAvatar.kind === "preset" ? preset.defaultAvatar.presetId : "conductor",
+    );
+    setAvatarColor(preset.defaultAvatar.color);
+    setEmojiText(preset.defaultAvatar.kind === "emoji" ? preset.defaultAvatar.emoji : "🤖");
+    setLucideName(preset.defaultAvatar.kind === "lucide" ? preset.defaultAvatar.iconName : "Bot");
     setAvatarDataUri(null);
-    setName(isZh ? tpl.defaultNameZh : tpl.defaultNameEn);
+    setName(isZh ? preset.defaultNameZh : preset.defaultNameEn);
     setShortName("");
     setScope("personal");
     setTeamSlug(null);
     setAutoAttachToAgents("off");
-    setDefaultAttachmentRole("collaborator");
-    setPlanGateEnabled(true);
-    setSelectedToolGroups([...tpl.recommendedToolGroups]);
+    setDefaultAttachmentRole(preset.defaultAttachmentRole);
+    setPlanGateEnabled(preset.planGateEnabled);
+    setIsPrimaryPersonalBot(false);
+    setAllowedDelegateBotIds([]);
+    setSelectedToolGroups([...preset.recommendedToolGroups]);
     setSelectedEventPresetIds([]);
     setModelMode("auto");
     setSelectedProvider("");
@@ -293,7 +317,8 @@ export function BotEditorModal({
     setSelectedThinkingOptionId("");
     setMemoryMode("local");
     setSelectedMcpIds([]);
-    setSoulMarkdown(isZh ? tpl.defaultSoulMarkdownZh : tpl.defaultSoulMarkdown);
+    setSoulMarkdown(isZh ? preset.defaultSoulMarkdownZh : preset.defaultSoulMarkdown);
+    setAgentsMarkdown(isZh ? preset.defaultAgentsMarkdownZh : preset.defaultAgentsMarkdown);
   }, [open, editingSummary, initialTemplateId, defaultHostId, capableHosts, isZh]);
 
   useEffect(() => {
@@ -309,6 +334,7 @@ export function BotEditorModal({
     if (!open || !selectedHostId) {
       setMcpTemplates([]);
       setHostProviders([]);
+      setSameHostBots([]);
       return;
     }
 
@@ -320,10 +346,28 @@ export function BotEditorModal({
       setMcpTemplates([]);
       setHostProviders([]);
     }
+    setSameHostBots([]);
 
     const entry = getTeamCollabHostEntry(selectedHostId);
     let active = true;
     const reqSeq = providerReqSeqRef.current;
+
+    if (entry?.listBots) {
+      void entry
+        .listBots({ actorMemberId: actorMemberId ?? undefined })
+        .then((res) => {
+          if (active && reqSeq === providerReqSeqRef.current) {
+            setSameHostBots(res.bots ?? []);
+          }
+        })
+        .catch(() => {
+          if (active && reqSeq === providerReqSeqRef.current) {
+            setSameHostBots([]);
+          }
+        });
+    } else {
+      setSameHostBots([]);
+    }
 
     if (entry?.listMcpRegistry) {
       void entry
@@ -724,25 +768,35 @@ export function BotEditorModal({
     }
     return {
       kind: "preset",
-      presetId: templateId,
+      presetId: avatarPresetId,
       color: avatarColor,
     };
-  }, [avatarKind, emojiText, lucideName, avatarDataUri, templateId, avatarColor]);
+  }, [avatarKind, emojiText, lucideName, avatarDataUri, avatarPresetId, avatarColor]);
 
-  const handlePickTemplate = (nextId: BotAvatarPresetId) => {
-    const tpl = getBotStarterTemplate(nextId);
-    if (!tpl) return;
-    setTemplateId(tpl.id);
-    if (!isEditing) {
-      setAvatarColor(tpl.defaultColor);
-      setName(isZh ? tpl.defaultNameZh : tpl.defaultNameEn);
-      setSoulMarkdown(isZh ? tpl.defaultSoulMarkdownZh : tpl.defaultSoulMarkdown);
-      setSelectedToolGroups([...tpl.recommendedToolGroups]);
-      setSelectedEventPresetIds([]);
-      if (avatarKind === "preset") {
-        setAvatarKind("preset");
-      }
+  const handlePickStarterPreset = (nextId: BotCreateStarterPresetId) => {
+    if (isEditing) return;
+    const preset = getBotCreateStarterPreset(nextId);
+    if (!preset) return;
+    setStarterPresetId(preset.id);
+    setTemplateId(preset.baseTemplateId);
+    setAvatarKind(preset.defaultAvatar.kind);
+    setAvatarColor(preset.defaultAvatar.color);
+    if (preset.defaultAvatar.kind === "preset") {
+      setAvatarPresetId(preset.defaultAvatar.presetId);
+    } else if (preset.defaultAvatar.kind === "lucide") {
+      setLucideName(preset.defaultAvatar.iconName);
+    } else if (preset.defaultAvatar.kind === "emoji") {
+      setEmojiText(preset.defaultAvatar.emoji);
     }
+    if (isBotCreateStarterDefaultName(name)) {
+      setName(isZh ? preset.defaultNameZh : preset.defaultNameEn);
+    }
+    setDefaultAttachmentRole(preset.defaultAttachmentRole);
+    setPlanGateEnabled(preset.planGateEnabled);
+    setSelectedToolGroups([...preset.recommendedToolGroups]);
+    setSelectedEventPresetIds([]);
+    setSoulMarkdown(isZh ? preset.defaultSoulMarkdownZh : preset.defaultSoulMarkdown);
+    setAgentsMarkdown(isZh ? preset.defaultAgentsMarkdownZh : preset.defaultAgentsMarkdown);
   };
 
   const handleToggleToolGroup = (group: BotBuiltinToolGroup) => {
@@ -770,6 +824,82 @@ export function BotEditorModal({
     setSelectedMcpIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
     );
+  };
+
+  const eligibleDelegateTargets = useMemo(
+    () =>
+      sameHostBots.filter((item) => {
+        if (editingSummary && item.bot.id === editingSummary.bot.id) {
+          return false;
+        }
+        if (scope === "team" && item.bot.scope !== "team") {
+          return false;
+        }
+        return true;
+      }),
+    [editingSummary, sameHostBots, scope],
+  );
+
+  const handleToggleDelegateTarget = (targetBotId: string) => {
+    setAllowedDelegateBotIds((prev) =>
+      prev.includes(targetBotId)
+        ? prev.filter((id) => id !== targetBotId)
+        : sanitizeAllowedDelegateBotIds([...prev, targetBotId], editingSummary?.bot.id ?? null),
+    );
+  };
+
+  const handleSelectScope = (nextScope: BotScope) => {
+    setScope(nextScope);
+    if (nextScope === "team") {
+      setIsPrimaryPersonalBot(false);
+      setAllowedDelegateBotIds((prev) =>
+        prev.filter(
+          (id) => sameHostBots.find((item) => item.bot.id === id)?.bot.scope !== "personal",
+        ),
+      );
+    }
+  };
+
+  const finalizeSaveWithCrossHostDemote = async (
+    savedSummary: BotRuntimeSummary,
+    trimmedName: string,
+    defaultSuccessToast: string,
+  ) => {
+    let demoteWarning = false;
+    const wasPrimary = Boolean(
+      editingSummary?.bot.scope === "personal" && editingSummary.bot.isPrimaryPersonalBot,
+    );
+    const isNowPrimary = scope === "personal" && isPrimaryPersonalBot;
+    if (isNowPrimary && actorMemberId) {
+      const pub = await publishPrimaryBotPreference(
+        actorMemberId,
+        makeBotDockKey(selectedHostId, savedSummary.bot.id),
+        savedSummary.bot.updatedAt,
+      );
+      const demoteResult = await demoteOtherHostPrimaryPersonalBots({
+        actorMemberId,
+        promotedHostId: selectedHostId,
+        skipHostIds: pub.succeededHostIds,
+      });
+      const hasPrefSyncWarning = Array.from(pub.failedHostIds).some(
+        (hid) => hid !== selectedHostId,
+      );
+      demoteWarning = demoteResult.demoteWarning || hasPrefSyncWarning;
+    } else if (wasPrimary && !isNowPrimary && actorMemberId) {
+      await publishPrimaryBotPreference(actorMemberId, null, savedSummary.bot.updatedAt, {
+        clearOnlyIfMatchesKey: makeBotDockKey(selectedHostId, savedSummary.bot.id),
+      });
+    }
+    notifyTeamBotsChanged();
+    if (demoteWarning) {
+      toast.show(t("bots.primaryCrossHostDemoteWarn", { name: trimmedName }), {
+        variant: "warning",
+      });
+    } else {
+      toast.show(defaultSuccessToast, { variant: "success" });
+    }
+    onSaved?.(savedSummary);
+    onOpenChange(false);
   };
 
   const handleSubmit = async () => {
@@ -836,6 +966,15 @@ export function BotEditorModal({
           autoAttachToAgents,
           defaultAttachmentRole,
           planGateEnabled,
+          isPrimaryPersonalBot: scope === "personal" ? isPrimaryPersonalBot : false,
+          allowedDelegateBotIds: sanitizeAllowedDelegateBotIds(
+            scope === "team"
+              ? allowedDelegateBotIds.filter(
+                  (id) => sameHostBots.find((b) => b.bot.id === id)?.bot.scope !== "personal",
+                )
+              : allowedDelegateBotIds,
+            editingSummary.bot.id,
+          ),
         });
         let finalSummary = res.summary;
         if (
@@ -851,17 +990,16 @@ export function BotEditorModal({
           });
           finalSummary = uploadRes.summary;
         }
-        notifyTeamBotsChanged();
-        toast.show(
+        await finalizeSaveWithCrossHostDemote(
+          finalSummary,
+          trimmedName,
           modelConfigChanged
             ? t("bots.toastUpdatedModelNextThread", { name: trimmedName })
             : t("bots.toastUpdated", { name: trimmedName }),
-          { variant: "success" },
         );
-        onSaved?.(finalSummary);
-        onOpenChange(false);
       } else if (targetHostEntry.createBot) {
-        const eventPresets = getRecommendedEventPresetsForTemplate(templateId);
+        const eventPresets =
+          getBotCreateStarterPreset(starterPresetId)?.recommendedEventSubscriptions ?? [];
         const eventSubscriptions = eventPresets
           .filter((preset) => selectedEventPresetIds.includes(preset.id))
           .map((preset) => ({
@@ -885,6 +1023,7 @@ export function BotEditorModal({
             ? { thinkingOptionId: modelPayload.thinkingOptionId }
             : {}),
           ...(soulMarkdown.trim() ? { soulMarkdown } : {}),
+          ...(agentsMarkdown.trim() ? { agentsMarkdown } : {}),
           memoryPolicy: {
             mode: memoryMode,
             externalMcpIds,
@@ -897,11 +1036,21 @@ export function BotEditorModal({
           autoAttachToAgents,
           defaultAttachmentRole,
           planGateEnabled,
+          isPrimaryPersonalBot: scope === "personal" ? isPrimaryPersonalBot : false,
+          allowedDelegateBotIds: sanitizeAllowedDelegateBotIds(
+            scope === "team"
+              ? allowedDelegateBotIds.filter(
+                  (id) => sameHostBots.find((b) => b.bot.id === id)?.bot.scope !== "personal",
+                )
+              : allowedDelegateBotIds,
+            null,
+          ),
         });
-        notifyTeamBotsChanged();
-        toast.show(t("bots.toastCreated", { name: trimmedName }), { variant: "success" });
-        onSaved?.(res.summary);
-        onOpenChange(false);
+        await finalizeSaveWithCrossHostDemote(
+          res.summary,
+          trimmedName,
+          t("bots.toastCreated", { name: trimmedName }),
+        );
       }
     } catch (error) {
       toast.error(
@@ -997,34 +1146,29 @@ export function BotEditorModal({
           </View>
         ) : null}
 
-        <View style={styles.section}>
-          <Text style={[styles.sectionLabel, { color: theme.colors.foregroundMuted }]}>
-            {t("bots.avatarSection")}
-          </Text>
-
-          <View style={styles.previewRow}>
-            <BotAvatar
-              avatar={previewAvatar}
-              avatarDataUri={avatarKind === "image" ? avatarDataUri : null}
-              size={52}
-              scope={scope}
-              hostId={selectedHostId || null}
-              theme={theme}
-            />
-            <View style={styles.templateCardsRow}>
-              {BOT_STARTER_TEMPLATES.map((tpl) => {
-                const active = templateId === tpl.id;
-                let label = t("bots.templateMessenger");
-                if (tpl.id === "conductor") {
-                  label = t("bots.templateConductor");
-                } else if (tpl.id === "ops") {
-                  label = t("bots.templateOps");
+        {!isEditing ? (
+          <View testID="bot-editor-starter-presets" style={styles.section}>
+            <Text style={[styles.sectionLabel, { color: theme.colors.foregroundMuted }]}>
+              {t("bots.starterPresetsLabel")}
+            </Text>
+            <View style={styles.chipRow}>
+              {BOT_CREATE_STARTER_PRESETS.map((preset) => {
+                const active = starterPresetId === preset.id;
+                let label = t("bots.starterPresetCustom");
+                if (preset.id === "reviewer") {
+                  label = t("bots.starterPresetReviewer");
+                } else if (preset.id === "ops") {
+                  label = t("bots.starterPresetOps");
+                } else if (preset.id === "conductor") {
+                  label = t("bots.starterPresetCoordinator");
                 }
                 return (
                   <Pressable
-                    key={tpl.id}
+                    key={preset.id}
+                    testID={`bot-editor-starter-${preset.id}`}
                     accessibilityRole="button"
-                    onPress={() => handlePickTemplate(tpl.id)}
+                    accessibilityState={{ selected: active }}
+                    onPress={() => handlePickStarterPreset(preset.id)}
                     style={[
                       styles.chipBtn,
                       {
@@ -1046,12 +1190,27 @@ export function BotEditorModal({
                 );
               })}
             </View>
-          </View>
-          {isEditing ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-              {t("bots.editTemplateAppearanceOnlyHint")}
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+              {t("bots.starterPresetsHint")}
             </Text>
-          ) : null}
+          </View>
+        ) : null}
+
+        <View style={styles.section}>
+          <Text style={[styles.sectionLabel, { color: theme.colors.foregroundMuted }]}>
+            {t("bots.avatarSection")}
+          </Text>
+
+          <View style={styles.previewRow}>
+            <BotAvatar
+              avatar={previewAvatar}
+              avatarDataUri={avatarKind === "image" ? avatarDataUri : null}
+              size={52}
+              scope={scope}
+              hostId={selectedHostId || null}
+              theme={theme}
+            />
+          </View>
 
           <View style={styles.chipRow}>
             {(
@@ -1095,6 +1254,37 @@ export function BotEditorModal({
               );
             })}
           </View>
+
+          {avatarKind === "preset" ? (
+            <View style={styles.chipRow}>
+              {(["conductor", "ops", "messenger"] as const).map((presetGlyph, idx) => {
+                const active = avatarPresetId === presetGlyph;
+                return (
+                  <Pressable
+                    key={presetGlyph}
+                    testID={`bot-editor-avatar-preset-${presetGlyph}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={t("bots.avatarPresetIconA11y", { index: idx + 1 })}
+                    accessibilityState={{ selected: active }}
+                    onPress={() => setAvatarPresetId(presetGlyph)}
+                    style={[
+                      styles.chipBtn,
+                      {
+                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                        borderColor: active ? theme.colors.accent : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Icon
+                      icon={{ svg: BOT_PRESET_SVGS[presetGlyph] }}
+                      size={15}
+                      color={active ? theme.colors.foreground : theme.colors.foregroundMuted}
+                    />
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
 
           {avatarKind === "emoji" ? (
             <TextInput
@@ -1236,7 +1426,7 @@ export function BotEditorModal({
                 <Pressable
                   key={nextScope}
                   accessibilityRole="button"
-                  onPress={() => setScope(nextScope)}
+                  onPress={() => handleSelectScope(nextScope)}
                   style={[
                     styles.chipBtn,
                     {
@@ -1452,6 +1642,98 @@ export function BotEditorModal({
             {t("bots.planGateHint")}
           </Text>
 
+          {scope === "personal" ? (
+            <View style={styles.pickerSubBlock}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {t("bots.primaryBotToggleLabel")}
+              </Text>
+              <View style={styles.chipRow}>
+                {([true, false] as const).map((nextPrimary) => {
+                  const active = isPrimaryPersonalBot === nextPrimary;
+                  return (
+                    <Pressable
+                      key={nextPrimary ? "primary-personal-on" : "primary-personal-off"}
+                      testID={nextPrimary ? "bot-editor-primary-on" : "bot-editor-primary-off"}
+                      accessibilityRole="button"
+                      onPress={() => setIsPrimaryPersonalBot(nextPrimary)}
+                      style={[
+                        styles.chipBtn,
+                        {
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                          fontSize: 11,
+                        }}
+                      >
+                        {nextPrimary
+                          ? t("bots.primaryBotToggleEnabled")
+                          : t("bots.primaryBotToggleDisabled")}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+                {t("bots.primaryBotToggleHint")}
+              </Text>
+            </View>
+          ) : null}
+
+          <View style={styles.pickerSubBlock}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+              {t("bots.delegateAllowlistLabel")}
+            </Text>
+            {eligibleDelegateTargets.length === 0 ? (
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+                {t("bots.delegateAllowlistEmpty")}
+              </Text>
+            ) : (
+              <View style={styles.chipRow}>
+                {eligibleDelegateTargets.map((candidate) => {
+                  const checked = allowedDelegateBotIds.includes(candidate.bot.id);
+                  return (
+                    <Pressable
+                      key={candidate.bot.id}
+                      testID={`bot-editor-delegate-${candidate.bot.id}`}
+                      accessibilityRole="button"
+                      onPress={() => handleToggleDelegateTarget(candidate.bot.id)}
+                      style={[
+                        styles.chipBtn,
+                        {
+                          backgroundColor: checked ? theme.colors.surface2 : theme.colors.surface1,
+                          borderColor: checked ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      {checked ? <Icon name="Check" size={11} color={theme.colors.accent} /> : null}
+                      <Text
+                        style={{
+                          color: checked ? theme.colors.foreground : theme.colors.foregroundMuted,
+                          fontSize: 11,
+                        }}
+                      >
+                        {candidate.bot.name}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            )}
+            <Text
+              testID="bot-editor-delegate-hint"
+              style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}
+            >
+              {scope === "personal" && isPrimaryPersonalBot
+                ? t("bots.delegateAllowlistPrimaryHint")
+                : t("bots.delegateAllowlistHint")}
+            </Text>
+          </View>
+
           {!isEditing ? (
             <>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
@@ -1486,13 +1768,17 @@ export function BotEditorModal({
                 })}
               </View>
 
-              {getRecommendedEventPresetsForTemplate(templateId).length > 0 ? (
+              {(getBotCreateStarterPreset(starterPresetId)?.recommendedEventSubscriptions ?? [])
+                .length > 0 ? (
                 <View style={styles.pickerSubBlock}>
                   <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
                     {t("bots.recommendedEventsLabel")}
                   </Text>
                   <View style={styles.chipRow}>
-                    {getRecommendedEventPresetsForTemplate(templateId).map((preset) => {
+                    {(
+                      getBotCreateStarterPreset(starterPresetId)?.recommendedEventSubscriptions ??
+                      []
+                    ).map((preset) => {
                       const checked = selectedEventPresetIds.includes(preset.id);
                       return (
                         <Pressable
@@ -2121,10 +2407,10 @@ export function BotEditorModal({
                 onApply={setSoulMarkdown}
                 onOptimize={targetHostEntry?.optimizeText}
                 actorMemberId={actorMemberId}
-                resetKey={`${open ? 1 : 0}:${templateId}`}
+                resetKey={`${open ? 1 : 0}:${starterPresetId}`}
                 contextHints={{
                   botName: name.trim(),
-                  templateId,
+                  templateId: starterPresetId,
                   scope,
                 }}
                 label={t("bots.soulLabel")}

@@ -90,6 +90,12 @@ describe("persisted settings schemas & evolution guards", () => {
       botWorkbenchInspectorOpen: false,
       pinnedBotKeys: [],
       botOrder: [],
+      botDockUpdatedAt: null,
+      workspaceOrderUpdatedAt: null,
+      primaryBotKey: null,
+      primaryBotUpdatedAt: null,
+      syncedPrefsMemberId: null,
+      offlineMemberPrefsStash: {},
     });
 
     const parsedTier1 = SidebarDevicePreferencesSchema.parse({
@@ -255,6 +261,12 @@ describe("persisted settings schemas & evolution guards", () => {
       botWorkbenchInspectorOpen: false,
       pinnedBotKeys: [],
       botOrder: [],
+      botDockUpdatedAt: null,
+      workspaceOrderUpdatedAt: null,
+      primaryBotKey: null,
+      primaryBotUpdatedAt: null,
+      syncedPrefsMemberId: null,
+      offlineMemberPrefsStash: {},
     });
 
     // Completely non-object customFields falls back cleanly to defaults
@@ -301,6 +313,12 @@ describe("persisted settings schemas & evolution guards", () => {
       labelLimit: "2",
       customFields: DEFAULT_SIDEBAR_CUSTOM_FIELDS,
       soundPrefs: DEFAULT_DEVICE_SOUND_PREFERENCES,
+      botDockUpdatedAt: null,
+      workspaceOrderUpdatedAt: null,
+      primaryBotKey: null,
+      primaryBotUpdatedAt: null,
+      syncedPrefsMemberId: null,
+      offlineMemberPrefsStash: {},
     });
     expect(partialDevice.defaultMemberId).toBeUndefined();
   });

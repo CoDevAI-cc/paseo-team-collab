@@ -962,6 +962,7 @@ export function buildShowcaseSidebarSnapshot(hostId: string): TeamCollabSidebarS
       { name: "qa", color: "amber" },
     ],
     savedViews: SHOWCASE_SAVED_VIEWS,
+    memberPrefs: [],
   };
 }
 
@@ -1939,6 +1940,8 @@ export const SHOWCASE_BOTS: BotRuntimeSummary[] = [
         pausedByGuardrail: false,
       },
       planGateEnabled: true,
+      isPrimaryPersonalBot: false,
+      allowedDelegateBotIds: ["ops-sentinel"],
       createdAt: agoIso(240),
       updatedAt: agoIso(15),
     },
@@ -2191,6 +2194,8 @@ export const SHOWCASE_BOTS: BotRuntimeSummary[] = [
         pausedByGuardrail: false,
       },
       planGateEnabled: true,
+      isPrimaryPersonalBot: true,
+      allowedDelegateBotIds: ["ops-sentinel"],
       createdAt: agoIso(180),
       updatedAt: agoIso(40),
     },

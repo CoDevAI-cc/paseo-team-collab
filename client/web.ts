@@ -3,17 +3,24 @@ import { Platform } from "react-native";
 import * as PaseoPluginClient from "@getpaseo/plugin/client";
 import type { SettingsState } from "@getpaseo/plugin/client";
 import {
+  cloneOfflineMemberPrefsStash,
   DEFAULT_DEVICE_SOUND_PREFERENCES,
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
   DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
   DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
   DeviceSoundPreferencesSchema,
+  nextMonotonicIsoTimestamp,
+  normalizeIsoTimestampOrNull,
+  normalizeMemberPrefsKey,
+  normalizePrimaryBotKey,
+  OfflineMemberPrefsStashSchema,
   SIDEBAR_SECTION_AGE_LIMIT_DAYS_MAX,
   SIDEBAR_SECTION_ROW_LIMIT_MAX,
   SidebarDevicePreferencesSchema,
   sidebarDevicePreferencesSettings,
   type BotDockScopeFilter,
   type DeviceSoundPreferences,
+  type OfflineMemberPrefsStashEntry,
   type SidebarCustomFields,
   type SidebarDensityMode,
   type SidebarDevicePreferences,
@@ -73,6 +80,12 @@ export interface SidebarPreferences {
   botWorkbenchInspectorOpen: boolean;
   pinnedBotKeys: string[];
   botOrder: string[];
+  botDockUpdatedAt: string | null;
+  workspaceOrderUpdatedAt: string | null;
+  primaryBotKey: string | null;
+  primaryBotUpdatedAt: string | null;
+  syncedPrefsMemberId: string | null;
+  offlineMemberPrefsStash: Record<string, OfflineMemberPrefsStashEntry>;
 }
 
 export type SoundPreferencesPatch = Partial<Omit<DeviceSoundPreferences, "customScope">> & {
@@ -82,7 +95,12 @@ export type SoundPreferencesPatch = Partial<Omit<DeviceSoundPreferences, "custom
 export type SidebarPreferencesPatch = Partial<
   Omit<
     SidebarPreferences,
-    "customFields" | "fieldPlacements" | "workspaceOrder" | "sectionOrder" | "soundPrefs"
+    | "customFields"
+    | "fieldPlacements"
+    | "workspaceOrder"
+    | "sectionOrder"
+    | "soundPrefs"
+    | "offlineMemberPrefsStash"
   >
 > & {
   customFields?: Partial<SidebarCustomFields>;
@@ -90,11 +108,23 @@ export type SidebarPreferencesPatch = Partial<
   workspaceOrder?: Record<string, string[]>;
   sectionOrder?: Record<string, string[]>;
   soundPrefs?: SoundPreferencesPatch;
+  offlineMemberPrefsStash?: Record<string, OfflineMemberPrefsStashEntry>;
 };
 
 export type SidebarPreferencesUpdater =
   | SidebarPreferencesPatch
   | ((prev: SidebarPreferences) => SidebarPreferencesPatch | SidebarPreferences);
+
+export interface UpdateSidebarPreferencesOptions {
+  skipAutoStamp?: boolean;
+  skipMemberSyncNotify?: boolean;
+}
+
+export interface LocalMemberPrefsEditInfo {
+  botDomainChanged: boolean;
+  wsDomainChanged: boolean;
+  primaryDomainChanged: boolean;
+}
 
 export const DEFAULT_SIDEBAR_PREFERENCES: Readonly<SidebarPreferences> = Object.freeze({
   ...DEFAULT_SIDEBAR_DEVICE_PREFERENCES,
@@ -119,6 +149,12 @@ export const DEFAULT_SIDEBAR_PREFERENCES: Readonly<SidebarPreferences> = Object.
   botWorkbenchInspectorOpen: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botWorkbenchInspectorOpen,
   pinnedBotKeys: [...DEFAULT_SIDEBAR_DEVICE_PREFERENCES.pinnedBotKeys],
   botOrder: [...DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botOrder],
+  botDockUpdatedAt: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botDockUpdatedAt,
+  workspaceOrderUpdatedAt: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.workspaceOrderUpdatedAt,
+  primaryBotKey: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.primaryBotKey,
+  primaryBotUpdatedAt: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.primaryBotUpdatedAt,
+  syncedPrefsMemberId: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.syncedPrefsMemberId,
+  offlineMemberPrefsStash: {},
 });
 
 export interface DevicePrefsSettingsBridge {
@@ -142,6 +178,21 @@ const memberListeners = new Set<() => void>();
 let memorySidebarPrefs: SidebarPreferences = cloneSidebarPreferences(DEFAULT_SIDEBAR_PREFERENCES);
 let hydratedPrefsFromWebStorage = false;
 const prefsListeners = new Set<() => void>();
+const devicePrefsReadyListeners = new Set<() => void>();
+const localMemberPrefsEditListeners = new Set<(info: LocalMemberPrefsEditInfo) => void>();
+
+function emitDevicePrefsReadyListeners(): void {
+  for (const listener of devicePrefsReadyListeners) {
+    listener();
+  }
+}
+
+export function subscribeDevicePrefsReady(listener: () => void): () => void {
+  devicePrefsReadyListeners.add(listener);
+  return () => {
+    devicePrefsReadyListeners.delete(listener);
+  };
+}
 
 const mountedDevicePrefsBridges = new Set<DevicePrefsSettingsBridge>();
 let customUseSettingsHookForTests:
@@ -232,7 +283,7 @@ function getWebLocalStorage(): MinimalWebStorage | null {
   }
 }
 
-function normalizeMemberId(raw: unknown): string | null {
+export function normalizeMemberId(raw: unknown): string | null {
   if (typeof raw !== "string") {
     return null;
   }
@@ -419,6 +470,12 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     botWorkbenchInspectorOpen: prefs.botWorkbenchInspectorOpen,
     pinnedBotKeys: [...prefs.pinnedBotKeys],
     botOrder: [...prefs.botOrder],
+    botDockUpdatedAt: prefs.botDockUpdatedAt,
+    workspaceOrderUpdatedAt: prefs.workspaceOrderUpdatedAt,
+    primaryBotKey: prefs.primaryBotKey,
+    primaryBotUpdatedAt: prefs.primaryBotUpdatedAt,
+    syncedPrefsMemberId: prefs.syncedPrefsMemberId,
+    offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(prefs.offlineMemberPrefsStash),
   };
 }
 
@@ -574,6 +631,16 @@ function normalizeFieldPlacements(raw: unknown): SidebarFieldPlacements {
   };
 }
 
+function normalizeOfflineMemberPrefsStash(
+  raw: unknown,
+): Record<string, OfflineMemberPrefsStashEntry> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const parsed = OfflineMemberPrefsStashSchema.safeParse(raw);
+  return parsed.success ? cloneOfflineMemberPrefsStash(parsed.data) : {};
+}
+
 function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return cloneSidebarPreferences(DEFAULT_SIDEBAR_PREFERENCES);
@@ -647,6 +714,12 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
         : DEFAULT_SIDEBAR_PREFERENCES.botWorkbenchInspectorOpen,
     pinnedBotKeys: sanitizeStringArray(obj.pinnedBotKeys),
     botOrder: sanitizeStringArray(obj.botOrder),
+    botDockUpdatedAt: normalizeIsoTimestampOrNull(obj.botDockUpdatedAt),
+    workspaceOrderUpdatedAt: normalizeIsoTimestampOrNull(obj.workspaceOrderUpdatedAt),
+    primaryBotKey: normalizePrimaryBotKey(obj.primaryBotKey),
+    primaryBotUpdatedAt: normalizeIsoTimestampOrNull(obj.primaryBotUpdatedAt),
+    syncedPrefsMemberId: normalizeMemberPrefsKey(obj.syncedPrefsMemberId),
+    offlineMemberPrefsStash: normalizeOfflineMemberPrefsStash(obj.offlineMemberPrefsStash),
   };
 }
 
@@ -743,7 +816,13 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     a.botDockScopeFilter === b.botDockScopeFilter &&
     a.botWorkbenchInspectorOpen === b.botWorkbenchInspectorOpen &&
     stringArraysEqual(a.pinnedBotKeys, b.pinnedBotKeys) &&
-    stringArraysEqual(a.botOrder, b.botOrder)
+    stringArraysEqual(a.botOrder, b.botOrder) &&
+    a.botDockUpdatedAt === b.botDockUpdatedAt &&
+    a.workspaceOrderUpdatedAt === b.workspaceOrderUpdatedAt &&
+    a.primaryBotKey === b.primaryBotKey &&
+    a.primaryBotUpdatedAt === b.primaryBotUpdatedAt &&
+    a.syncedPrefsMemberId === b.syncedPrefsMemberId &&
+    deepJsonEqual(a.offlineMemberPrefsStash, b.offlineMemberPrefsStash)
   );
 }
 
@@ -858,6 +937,24 @@ function diffSidebarPreferences(
   if (!stringArraysEqual(prev.botOrder, next.botOrder)) {
     diff.botOrder = [...next.botOrder];
   }
+  if (prev.botDockUpdatedAt !== next.botDockUpdatedAt) {
+    diff.botDockUpdatedAt = next.botDockUpdatedAt;
+  }
+  if (prev.workspaceOrderUpdatedAt !== next.workspaceOrderUpdatedAt) {
+    diff.workspaceOrderUpdatedAt = next.workspaceOrderUpdatedAt;
+  }
+  if (prev.primaryBotKey !== next.primaryBotKey) {
+    diff.primaryBotKey = next.primaryBotKey;
+  }
+  if (prev.primaryBotUpdatedAt !== next.primaryBotUpdatedAt) {
+    diff.primaryBotUpdatedAt = next.primaryBotUpdatedAt;
+  }
+  if (prev.syncedPrefsMemberId !== next.syncedPrefsMemberId) {
+    diff.syncedPrefsMemberId = next.syncedPrefsMemberId;
+  }
+  if (!deepJsonEqual(prev.offlineMemberPrefsStash, next.offlineMemberPrefsStash)) {
+    diff.offlineMemberPrefsStash = cloneOfflineMemberPrefsStash(next.offlineMemberPrefsStash);
+  }
   if (!customFieldsEqual(prev.customFields, next.customFields)) {
     const cfDiff: Partial<SidebarCustomFields> = {};
     const keys = Object.keys(next.customFields) as Array<keyof SidebarCustomFields>;
@@ -932,6 +1029,11 @@ function mergePendingLocalPatch(
       ...(incoming.sectionOrder
         ? { sectionOrder: cloneWorkspaceOrder(incoming.sectionOrder) }
         : {}),
+      ...(incoming.offlineMemberPrefsStash
+        ? {
+            offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(incoming.offlineMemberPrefsStash),
+          }
+        : {}),
       ...(incoming.soundPrefs
         ? {
             soundPrefs: {
@@ -969,6 +1071,7 @@ function mergePendingLocalPatch(
       : undefined;
   const nextWorkspaceOrder = incoming.workspaceOrder ?? existing.workspaceOrder;
   const nextSectionOrder = incoming.sectionOrder ?? existing.sectionOrder;
+  const nextOfflineStash = incoming.offlineMemberPrefsStash ?? existing.offlineMemberPrefsStash;
   return {
     ...existing,
     ...incoming,
@@ -976,6 +1079,9 @@ function mergePendingLocalPatch(
     ...(mergedFieldPlacements ? { fieldPlacements: mergedFieldPlacements } : {}),
     ...(nextWorkspaceOrder ? { workspaceOrder: cloneWorkspaceOrder(nextWorkspaceOrder) } : {}),
     ...(nextSectionOrder ? { sectionOrder: cloneWorkspaceOrder(nextSectionOrder) } : {}),
+    ...(nextOfflineStash
+      ? { offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(nextOfflineStash) }
+      : {}),
     ...(mergedSoundPrefs ? { soundPrefs: mergedSoundPrefs } : {}),
   };
 }
@@ -987,6 +1093,7 @@ function applySidebarPreferencesState(
   const prev = memorySidebarPrefs;
   const prefsChanged = !sidebarPreferencesEqual(prev, next);
   const memberChanged = prev.defaultMemberId !== next.defaultMemberId;
+  const becameHydrated = !hydratedPrefsFromWebStorage;
   memorySidebarPrefs = cloneSidebarPreferences(next);
   hydratedPrefsFromWebStorage = true;
 
@@ -1000,6 +1107,9 @@ function applySidebarPreferencesState(
   }
   if (memberChanged) {
     emitDefaultMemberListeners();
+  }
+  if (becameHydrated) {
+    emitDevicePrefsReadyListeners();
   }
 }
 
@@ -1109,90 +1219,94 @@ export function reconcileSidebarDeviceSettingsBridge(): void {
     return;
   }
 
-  if (snap.revision === "missing") {
-    if (!migratedLegacyWebPrefs) {
-      migratedLegacyWebPrefs = true;
-      const legacyRead = readLegacyWebSidebarPreferences();
-      const legacyMemberId = readLegacyWebDefaultMemberId();
-      if (legacyRead !== null || legacyMemberId !== null || pendingLocalPatch !== null) {
-        let nextPrefs: SidebarPreferences = legacyRead
-          ? legacyRead.prefs
-          : cloneSidebarPreferences(DEFAULT_SIDEBAR_PREFERENCES);
-        if (
-          (!legacyRead || !legacyRead.hasExplicitDefaultMember) &&
-          nextPrefs.defaultMemberId === null &&
-          legacyMemberId !== null
-        ) {
-          nextPrefs = { ...nextPrefs, defaultMemberId: legacyMemberId };
+  try {
+    if (snap.revision === "missing") {
+      if (!migratedLegacyWebPrefs) {
+        migratedLegacyWebPrefs = true;
+        const legacyRead = readLegacyWebSidebarPreferences();
+        const legacyMemberId = readLegacyWebDefaultMemberId();
+        if (legacyRead !== null || legacyMemberId !== null || pendingLocalPatch !== null) {
+          let nextPrefs: SidebarPreferences = legacyRead
+            ? legacyRead.prefs
+            : cloneSidebarPreferences(DEFAULT_SIDEBAR_PREFERENCES);
+          if (
+            (!legacyRead || !legacyRead.hasExplicitDefaultMember) &&
+            nextPrefs.defaultMemberId === null &&
+            legacyMemberId !== null
+          ) {
+            nextPrefs = { ...nextPrefs, defaultMemberId: legacyMemberId };
+          }
+          if (pendingLocalPatch !== null) {
+            nextPrefs = mergeSidebarPreferencesPatch(nextPrefs, pendingLocalPatch);
+          }
+          applySidebarPreferencesState(nextPrefs, { writeWebStorage: true });
+          void enqueueDevicePrefsSave();
+          return;
         }
-        if (pendingLocalPatch !== null) {
-          nextPrefs = mergeSidebarPreferencesPatch(nextPrefs, pendingLocalPatch);
-        }
-        applySidebarPreferencesState(nextPrefs, { writeWebStorage: true });
+      }
+
+      if (pendingLocalPatch !== null) {
+        const merged = mergeSidebarPreferencesPatch(
+          normalizeSidebarPreferences(snap.values),
+          pendingLocalPatch,
+        );
+        applySidebarPreferencesState(merged, { writeWebStorage: true });
         void enqueueDevicePrefsSave();
         return;
       }
+
+      if (!pendingDevicePrefsSave && devicePrefsSaveLoopPromise === null) {
+        lastSyncedDeviceRevision = "missing";
+        const normalized = normalizeSidebarPreferences(snap.values);
+        applySidebarPreferencesState(normalized, { writeWebStorage: false });
+      }
+      return;
     }
 
+    // Device settings already persisted -> never overwrite with legacy Web localStorage
+    migratedLegacyWebPrefs = true;
+
+    if (pendingDevicePrefsSave || devicePrefsSaveLoopPromise !== null) {
+      return;
+    }
+
+    const diskMissingDefaultMemberKey =
+      snap.values === undefined || snap.values.defaultMemberId === undefined;
+
     if (pendingLocalPatch !== null) {
-      const merged = mergeSidebarPreferencesPatch(
-        normalizeSidebarPreferences(snap.values),
-        pendingLocalPatch,
-      );
+      let diskBase = normalizeSidebarPreferences(snap.values);
+      if (diskMissingDefaultMemberKey && pendingLocalPatch.defaultMemberId === undefined) {
+        const legacyMemberId = readLegacyWebDefaultMemberId();
+        if (legacyMemberId !== null) {
+          diskBase = { ...diskBase, defaultMemberId: legacyMemberId };
+        }
+      }
+      const merged = mergeSidebarPreferencesPatch(diskBase, pendingLocalPatch);
+      lastSyncedDeviceRevision = snap.revision;
       applySidebarPreferencesState(merged, { writeWebStorage: true });
       void enqueueDevicePrefsSave();
       return;
     }
 
-    if (!pendingDevicePrefsSave && devicePrefsSaveLoopPromise === null) {
-      lastSyncedDeviceRevision = "missing";
+    if (snap.revision !== lastSyncedDeviceRevision) {
+      lastSyncedDeviceRevision = snap.revision;
       const normalized = normalizeSidebarPreferences(snap.values);
-      applySidebarPreferencesState(normalized, { writeWebStorage: false });
-    }
-    return;
-  }
-
-  // Device settings already persisted -> never overwrite with legacy Web localStorage
-  migratedLegacyWebPrefs = true;
-
-  if (pendingDevicePrefsSave || devicePrefsSaveLoopPromise !== null) {
-    return;
-  }
-
-  const diskMissingDefaultMemberKey =
-    snap.values === undefined || snap.values.defaultMemberId === undefined;
-
-  if (pendingLocalPatch !== null) {
-    let diskBase = normalizeSidebarPreferences(snap.values);
-    if (diskMissingDefaultMemberKey && pendingLocalPatch.defaultMemberId === undefined) {
-      const legacyMemberId = readLegacyWebDefaultMemberId();
-      if (legacyMemberId !== null) {
-        diskBase = { ...diskBase, defaultMemberId: legacyMemberId };
+      if (diskMissingDefaultMemberKey) {
+        const legacyMemberId = readLegacyWebDefaultMemberId();
+        if (legacyMemberId !== null) {
+          const migrated: SidebarPreferences = {
+            ...normalized,
+            defaultMemberId: legacyMemberId,
+          };
+          applySidebarPreferencesState(migrated, { writeWebStorage: true });
+          void enqueueDevicePrefsSave();
+          return;
+        }
       }
+      applySidebarPreferencesState(normalized, { writeWebStorage: true });
     }
-    const merged = mergeSidebarPreferencesPatch(diskBase, pendingLocalPatch);
-    lastSyncedDeviceRevision = snap.revision;
-    applySidebarPreferencesState(merged, { writeWebStorage: true });
-    void enqueueDevicePrefsSave();
-    return;
-  }
-
-  if (snap.revision !== lastSyncedDeviceRevision) {
-    lastSyncedDeviceRevision = snap.revision;
-    const normalized = normalizeSidebarPreferences(snap.values);
-    if (diskMissingDefaultMemberKey) {
-      const legacyMemberId = readLegacyWebDefaultMemberId();
-      if (legacyMemberId !== null) {
-        const migrated: SidebarPreferences = {
-          ...normalized,
-          defaultMemberId: legacyMemberId,
-        };
-        applySidebarPreferencesState(migrated, { writeWebStorage: true });
-        void enqueueDevicePrefsSave();
-        return;
-      }
-    }
-    applySidebarPreferencesState(normalized, { writeWebStorage: true });
+  } finally {
+    emitDevicePrefsReadyListeners();
   }
 }
 
@@ -1256,12 +1370,97 @@ export function getSidebarPreferences(): SidebarPreferences {
   return memorySidebarPrefs;
 }
 
+export function isSidebarDevicePreferencesReady(): boolean {
+  const bridge = getActiveDevicePrefsBridge();
+  if (bridge) {
+    return bridge.getSnapshot().status === "ready";
+  }
+  if (!hydratedPrefsFromWebStorage && Platform.OS === "web") {
+    getSidebarPreferences();
+  }
+  return hydratedPrefsFromWebStorage;
+}
+
+export function subscribeLocalMemberPrefsEdit(
+  listener: (info: LocalMemberPrefsEditInfo) => void,
+): () => void {
+  localMemberPrefsEditListeners.add(listener);
+  return () => {
+    localMemberPrefsEditListeners.delete(listener);
+  };
+}
+
+export type RemoteMemberSyncedPrefsPatch = Partial<
+  Pick<
+    SidebarPreferences,
+    | "pinnedBotKeys"
+    | "botOrder"
+    | "botDockUpdatedAt"
+    | "pinnedKeys"
+    | "pinnedOrder"
+    | "workspaceOrder"
+    | "sectionOrder"
+    | "workspaceOrderUpdatedAt"
+    | "primaryBotKey"
+    | "primaryBotUpdatedAt"
+    | "syncedPrefsMemberId"
+    | "offlineMemberPrefsStash"
+  >
+>;
+
+export function applyRemoteMemberSyncedPrefs(
+  patch: RemoteMemberSyncedPrefsPatch,
+): SidebarPreferences {
+  return updateSidebarPreferences(patch, {
+    skipAutoStamp: true,
+    skipMemberSyncNotify: true,
+  });
+}
+
 export function updateSidebarPreferences(
   patchOrUpdater: SidebarPreferencesUpdater,
+  options?: UpdateSidebarPreferencesOptions,
 ): SidebarPreferences {
   const current = getSidebarPreferences();
   const patch = typeof patchOrUpdater === "function" ? patchOrUpdater(current) : patchOrUpdater;
-  const next = mergeSidebarPreferencesPatch(current, patch);
+  const preliminaryNext = mergeSidebarPreferencesPatch(current, patch);
+  const prelimDiff = diffSidebarPreferences(current, preliminaryNext);
+  const botDomainChanged =
+    prelimDiff.pinnedBotKeys !== undefined || prelimDiff.botOrder !== undefined;
+  const wsDomainChanged =
+    prelimDiff.pinnedKeys !== undefined ||
+    prelimDiff.pinnedOrder !== undefined ||
+    prelimDiff.workspaceOrder !== undefined ||
+    prelimDiff.sectionOrder !== undefined;
+  const primaryDomainChanged = prelimDiff.primaryBotKey !== undefined;
+
+  let next = preliminaryNext;
+  const stampedMemberKey = normalizeMemberPrefsKey(preliminaryNext.defaultMemberId);
+  if (
+    !options?.skipAutoStamp &&
+    stampedMemberKey &&
+    (botDomainChanged || wsDomainChanged || primaryDomainChanged)
+  ) {
+    next = {
+      ...next,
+      ...(botDomainChanged
+        ? { botDockUpdatedAt: nextMonotonicIsoTimestamp(preliminaryNext.botDockUpdatedAt) }
+        : {}),
+      ...(wsDomainChanged
+        ? {
+            workspaceOrderUpdatedAt: nextMonotonicIsoTimestamp(
+              preliminaryNext.workspaceOrderUpdatedAt,
+            ),
+          }
+        : {}),
+      ...(primaryDomainChanged
+        ? {
+            primaryBotUpdatedAt: nextMonotonicIsoTimestamp(preliminaryNext.primaryBotUpdatedAt),
+          }
+        : {}),
+      syncedPrefsMemberId: stampedMemberKey,
+    };
+  }
 
   if (sidebarPreferencesEqual(current, next)) {
     return current;
@@ -1276,6 +1475,20 @@ export function updateSidebarPreferences(
   const activeBridge = getActiveDevicePrefsBridge();
   if (activeBridge && activeBridge.getSnapshot().status === "ready") {
     void enqueueDevicePrefsSave();
+  }
+
+  if (
+    !options?.skipMemberSyncNotify &&
+    (botDomainChanged || wsDomainChanged || primaryDomainChanged)
+  ) {
+    const info: LocalMemberPrefsEditInfo = {
+      botDomainChanged,
+      wsDomainChanged,
+      primaryDomainChanged,
+    };
+    for (const listener of localMemberPrefsEditListeners) {
+      listener(info);
+    }
   }
 
   return memorySidebarPrefs;
