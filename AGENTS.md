@@ -1,6 +1,6 @@
-# Team Collab: Agent Guide
+# Team Collab & Bots: Agent Guide
 
-Team Collab (`@paseo-plugin/team-collab`) is a Paseo plugin for single-host and multi-host shared Paseo daemons. It adds workspace ownership attribution, Git worktree credential isolation, unclaimed commit/push blocking, a federated SQLite usage and audit ledger, live triage, multi-team handoff and flow boards, and cross-host Git workspace handoff.
+**Team Collab & Bots** (`@paseo-plugin/team-collab`, plugin ID: `team-collab`) is a Paseo plugin for single-host and multi-host shared Paseo daemons. It combines persistent **Team Bots** (`BotDock`, `ThreadPicker`, `InboxSheet`, 5-Tab Workbench, multi-bot delegation, layered FTS5/Mem0 memory, skills, and budget guardrails) with human workspace ownership attribution, Git worktree credential isolation, unclaimed commit/push blocking, a federated SQLite usage and audit ledger, live triage, multi-team handoff and flow boards, and cross-host Git workspace handoff.
 
 ## Repository Layout
 

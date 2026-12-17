@@ -1,12 +1,17 @@
-<img src="../assets/logo.svg" width="64" height="64" alt="Team Collab logo">
+<img src="../assets/logo.svg" width="64" height="64" alt="Team Collab & Bots logo">
 
-# Team Collab 用户指南
+# Team Collab & Bots 用户指南
 
-本指南说明 Team Collab 的各项日常操作、工作流细节与数据归属。安装与架构边界请参阅 [README.zh-CN.md](../README.zh-CN.md)。
+本指南说明 **Team Collab & Bots**（插件 ID 保持 `team-collab`）的各项日常操作、工作流细节与数据归属。安装与架构边界请参阅 [README.zh-CN.md](../README.zh-CN.md)。
+
+> **两大核心支柱**：
+>
+> 1. **自主 Team Bots（第 8 节）**：跨节点托管专职 Bot（`BotDock`、`ThreadPicker`、`InboxSheet`、5-Tab 工作台、多 Bot 委派 `@cto`/`@ops`、composer 常驻 chip 与 `+ Bot` 挂载）。
+> 2. **多人工作区与研发治理（第 1–7 节）**：成员归属、Git Worktree 凭据隔离、交接流转看板、实时分诊、SQLite 用量台账与听声辨人提示音。
 
 ## 1. 配置团队成员名录与防护策略
 
-在 Paseo 中打开 **Settings → Plugins → Team Collab**（或通过命令中心执行 `team-collab-open-settings`）。
+在 Paseo 中打开 **Settings → Plugins → Team Collab & Bots**（或通过命令中心执行 `team-collab-open-settings`）。
 
 ### 成员名录（宿主机级 `team-collab` 配置）
 
@@ -39,7 +44,7 @@
 
 ## 3. 团队侧边栏视图（`team-collab-workspaces`）
 
-在 **Settings → Sidebar → Sidebar view** 中选择 Team Collab 侧边栏视图。
+在 **Settings → Sidebar → Sidebar view** 中选择 **Team Collab & Bots** 侧边栏视图。
 
 - **分组（Group）**：支持按 **归属成员**、**宿主机**、**项目**、**PR 状态**、**活跃状态** 或 **不分组** 排列。
 - **排序（Sort）**：支持按 **最新交互**（仅计入用户发消息、回复提问与权限审批，不受后台轮次干扰）、**名称** 或 **最新创建** 排序。
@@ -79,7 +84,7 @@
 
 ## 7. 多用户与多任务提示音系统
 
-在 **Settings → Plugins → Team Collab** 的「提示音与听声辨人」分区配置（或通过命令中心与 `/sound` 快速控制）。
+在 **Settings → Plugins → Team Collab & Bots** 的「提示音与听声辨人」分区配置（或通过命令中心与 `/sound` 快速控制）。
 
 - **11 类精细事件分类**：
   - **等待确认（6 类）**：普通工具/模式审批（`waiting.permission_tool`）、高危/持久化审批（`waiting.permission_high_risk`）、计划方案审批（`waiting.permission_plan`）、结构化提问弹窗（`waiting.question_modal`）、对话末尾追问（`waiting.asks_user`）、团队交接/批注打回（`waiting.handoff`）。

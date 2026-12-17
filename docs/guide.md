@@ -1,12 +1,17 @@
-<img src="../assets/logo.svg" width="64" height="64" alt="Team Collab logo">
+<img src="../assets/logo.svg" width="64" height="64" alt="Team Collab & Bots logo">
 
-# Team Collab: User Guide
+# Team Collab & Bots: User Guide
 
-The operational reference for every Team Collab feature. For installation and architecture boundaries, see the [README](../README.md).
+The operational reference for every **Team Collab & Bots** (plugin ID: `team-collab`) feature. For installation and architecture boundaries, see the [README](../README.md).
+
+> **Two Pillars in One Plugin**:
+>
+> 1. **Autonomous Team Bots (§8)**: Role-specialized bots (`BotDock`, `ThreadPicker`, `InboxSheet`, 5-Tab Workbench, multi-bot delegation `@cto`/`@ops`, persistent composer chips & `+ Bot` attach).
+> 2. **Human Team Workspaces & Governance (§1–§7)**: Member ownership, Git worktree isolation, handoff flow boards, live triage, SQLite usage ledger, and per-member voice alerts.
 
 ## 1. Setting Up Your Team Roster and Policies
 
-Open **Settings → Plugins → Team Collab** (or run Command Center → `team-collab-open-settings`).
+Open **Settings → Plugins → Team Collab & Bots** (or run Command Center → `team-collab-open-settings`).
 
 ### Member Roster (`team-collab` host settings)
 
@@ -30,7 +35,7 @@ Open **Settings → Plugins → Team Collab** (or run Command Center → `team-c
 
 ## 2. Claiming Workspaces and Worktree Isolation
 
-- **When creating a workspace**: Use the **Workspace Owner** picker on the New Workspace screen. If `enforceWorktreeOnCreate` is enabled and the project is a Git repo with commits, Team Collab enforces `worktree` isolation and configures worktree-local Git identity (`extensions.worktreeConfig`).
+- **When creating a workspace**: Use the **Workspace Owner** picker on the New Workspace screen. If `enforceWorktreeOnCreate` is enabled and the project is a Git repo with commits, the plugin enforces `worktree` isolation and configures worktree-local Git identity (`extensions.worktreeConfig`).
 - **In an existing workspace**:
   - Click the owner badge in the workspace header or the **Unclaimed** composer pill to assign a member or `system-bot`.
   - Or use the slash command `/iam @alice` (or `/iam clear` / `/iam none` to unassign).
@@ -77,12 +82,12 @@ Open **Team Hub** via the sidebar footer or Command Center (`team-collab-open-us
 
 - **Live Triage**: Tracks per-`(readerKey, agentId)` read watermarks, acknowledged issue fingerprints, and 1-hour snoozes. Flags `waiting_permission`, `looping` (repeated identical tool calls), `stuck`, `waiting_input`, and `failed` turns, with estimated Prompt Cache warmth countdowns.
 - **In-Place Actions**: Approve or deny eligible permission requests directly from Triage. Persistent grants (`always` / `session` / `workspace`) and cross-member interventions require explicit inline confirmation and are recorded in the Audit Log.
-- **Usage Ledger & `models.dev` Pricing**: Aggregates per-turn token counts, cache read/write tokens, estimated USD cost, stop classifications, and redacted summaries across online hosts, with CSV/JSON export. When an agent reports token usage without `totalCostUsd`, Team Collab automatically estimates cost using the daemon-cached `models.dev` catalog (`models-dev-cache.json`, 24h TTL, configurable endpoint & custom price overrides under **Settings → Plugins → Team Collab**), and provides an inline **Model Pricing** lookup panel and **Backfill $0** action in the ledger toolbar.
+- **Usage Ledger & `models.dev` Pricing**: Aggregates per-turn token counts, cache read/write tokens, estimated USD cost, stop classifications, and redacted summaries across online hosts, with CSV/JSON export. When an agent reports token usage without `totalCostUsd`, the plugin automatically estimates cost using the daemon-cached `models.dev` catalog (`models-dev-cache.json`, 24h TTL, configurable endpoint & custom price overrides under **Settings → Plugins → Team Collab & Bots**), and provides an inline **Model Pricing** lookup panel and **Backfill $0** action in the ledger toolbar.
 - **Audit Log**: Records permission decisions, handoffs, cross-host migrations, and attribution guard blocks with CSV/JSON export.
 
 ## 7. Sound Alerts, Voice-by-Owner, and Task Rules
 
-Configure under **Settings → Plugins → Team Collab** (or use Command Center / `/sound`).
+Configure under **Settings → Plugins → Team Collab & Bots** (or use Command Center / `/sound`).
 
 - **11 Built-In Event Categories**:
   - **Waiting (6)**: Tool/mode approval (`waiting.permission_tool`), High-risk or persistent approval (`waiting.permission_high_risk`), Plan approval (`waiting.permission_plan`), Question modal (`waiting.question_modal`), Trailing question (`waiting.asks_user`), and Handoff / changes requested (`waiting.handoff`).

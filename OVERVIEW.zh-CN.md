@@ -1,21 +1,22 @@
-# Team Collab
+# Team Collab & Bots
 
-Team Collab 为单机或多节点共享 Paseo 守护进程的研发团队提供工作区归属追踪、Git Worktree 凭据隔离、未认领提交拦截、实时分诊、团队交接流转看板、跨主机 Git 工作区搬运与本地 SQLite 用量台账。
+**Team Collab & Bots**（插件 ID 保持 `team-collab`）面向单机或多节点共享 Paseo 守护进程的研发团队，让**人类成员与自主 Team Bots** 在同一工作台并肩协作——将多 Bot 委派编排与 5-Tab 认知/技能工作台，与工作区归属追踪、Git Worktree 凭据隔离、未认领提交拦截、实时分诊、交接流转看板、跨主机 Git 搬运及本地 SQLite 用量台账融为一体。
 
 ## 核心能力
 
+- **自主 Team Bots 与 5-Tab 工作台**：跨节点托管个人与团队共享 Bot（涵盖 `BotDock`、`ThreadPicker`、`InboxSheet`、Bot 编辑器与 `Setup` / `Knowledge` / `Memory` / `Capabilities` / `Runtime` 5-Tab 工作台）。每个 Bot 拥有独立 `SOUL.md`、`AGENTS.md`、FTS5/Mem0 分层记忆、`SKILL.md` 技能包、MCP 绑定、定时/事件触发、外发 Webhook 与预算熔断护栏；支持多 Bot 委派（`@cto`、`@ops`）与审核裁决、`botWorkbenchUi` 设备级持久化（上次活跃话题、LRU-50 草稿、Inspector Tab、分栏宽度）、composer 常驻模型与权限策略 chip、`+ Bot` 挂载（`@handle` pill）以及原生会话直达。
 - **工作区归属与 Worktree 隔离**：为工作区与子代理记录归属成员（或 `system-bot`）；开启 `enforceWorktreeOnCreate` 后自动将主检出目录创建转为独立 Git Worktree，并仅在 Worktree 级别写入 Git 身份与凭据配置（`extensions.worktreeConfig`）。
 - **未认领提交与推送防护**：开启 `blockUnclaimedGitCommitPush` 后，在未认领工作区与禁止直接提交的共享主检出目录追加提示词约束，并在权限审批阶段拦截 `git commit`、`git push`、`gh pr create` 与 `tea pr create`。
-- **团队侧边栏与保存视图**：提供可选的 **Team Collab** 侧边栏视图（在 `Settings → Sidebar → Sidebar view` 开启），支持多维分组（成员、主机、项目、PR 状态、活跃度、平铺）、五维分面过滤、跨节点同步的 Saved Views、`#PR` / `!MR` / `#Issue` / `:port` 链接速查以及分级风险校验的批量归档。
+- **团队侧边栏、BotDock 与保存视图**：提供可选的 **Team Collab & Bots** 侧边栏视图（在 `Settings → Sidebar → Sidebar view` 开启），将顶部 `BotDock` 与多维分组工作区（成员、主机、项目、PR 状态、活跃度、平铺）、五维分面过滤、跨节点同步的 Saved Views、`#PR` / `!MR` / `#Issue` / `:port` 链接速查及分级风险校验批量归档融为一体。
 - **实时分诊、交接看板与用量台账**：通过多节点 `team-usage` 中枢整合按阅读者隔离的实时分诊（原地审批、循环/卡死检测、Prompt Cache 倒计时、日预算预警）、多团队工作区交接（`@team:<slug>` 待领池、锚定批注、`.paseo/HANDOFF.md` 单向镜像与流转看板）以及按成员维度的 Token/费用台账与 CSV/JSON 导出。
 - **跨主机 Git 工作区 Handoff**：面向已有提交的 Git Worktree，通过增量 `git bundle`、二进制补丁与非忽略未跟踪文件包在已连接 Paseo 主机间安全搬运工作区，具备 Remote + 根提交双指纹匹配、血缘复用与失败自动回滚。
-- **Team Bots 与 5-Tab 工作台**：跨节点托管个人与团队共享 Bot（涵盖 `BotDock`、`ThreadPicker`、`InboxSheet`、Bot 编辑器与 `Setup` / `Knowledge` / `Memory` / `Capabilities` / `Runtime` 5-Tab 工作台），支持 `botWorkbenchUi` 设备级持久化（上次活跃话题、LRU-50 草稿、Inspector Tab、分栏宽度）、composer 常驻模型与权限策略 chip、`+ Bot` 挂载（`@handle` pill）以及原生会话直达。
 
 ## 快速配置
 
-1. 打开 **Settings → Team Collab** 检查或编辑团队成员名录、职能团队标签（如 `fe`、`be`、`qa`）以及各成员的 Git Token 或 SSH 密钥路径。
-2. 按需在 **Settings → Sidebar → Sidebar view** 启用 **Team Collab** 侧边栏视图，并选择默认分组与行密度。
-3. 按节点配置协作策略（`enforceWorktreeOnCreate`、`blockUnclaimedGitCommitPush`、`allowSharedLocalCheckoutCommit`、数据保留天数与日预算阈值）。
+1. 打开 **Settings → Team Collab & Bots** 检查或编辑团队成员名录、职能团队标签（如 `fe`、`be`、`qa`）以及各成员的 Git Token 或 SSH 密钥路径。
+2. 在 **Settings → Sidebar → Sidebar view** 启用 **Team Collab & Bots** 侧边栏视图，展示顶部 `BotDock` 与团队工作区视图。
+3. 从顶部 `BotDock`（或 `/bot`、`team-collab-open-bots`）创建或挂载首批 **Team Bots**，配置 Soul、分层记忆、技能包、委派角色与日预算护栏。
+4. 按节点配置协作策略（`enforceWorktreeOnCreate`、`blockUnclaimedGitCommitPush`、`allowSharedLocalCheckoutCommit`、数据保留天数与日预算阈值）。
 
 ## 宿主机凭据发现、存储与数据处理说明
 
