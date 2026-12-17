@@ -40,6 +40,10 @@ Team Collab 是面向单机或多节点共享 Paseo 守护进程的团队协作�
 </p>
 
 <p align="center">
+  <img src="assets/screenshots/bots-workbench.png" width="760" alt="Team Bots 5-Tab 工作台，展示常驻模型/权限芯片、+ Bot 挂载入口与 SOUL.md 编辑器">
+</p>
+
+<p align="center">
   <img src="assets/screenshots/usage-ledger.png" width="380" alt="跨节点 SQLite 用量台账与日预算阈值告警">
   &nbsp;
   <img src="assets/screenshots/audit-log.png" width="380" alt="安全与权限治理审计日志">
@@ -55,6 +59,7 @@ Team Collab 是面向单机或多节点共享 Paseo 守护进程的团队协作�
 6. **团队侧边栏视图与安全批量归档**：通过 `addSidebarView` 提供多节点聚合侧边栏，支持按成员/节点/项目/PR/状态分组、五维分面过滤、命名保存视图（Saved Views）、链接定位页与分级校验的批量归档。
 7. **多团队原地交接、锚定批注与流转看板**：支持向指定成员或 `@team:<slug>` 团队待领池交接，记录多跳 `handoff_events` 与文件/段落锚定批注并单向镜像至 `.paseo/HANDOFF.md`；流转看板按交接阶段或职能团队投影全部在线节点工作区。
 8. **跨主机 Git 工作区 Handoff 与防脑裂锁**：通过异步 Job 与分片传输（优先 `PCH1` 顶层 `Uint8Array` 二进制帧，支持 Base64 降级）将 Git 工作区、交接历史、批注与 Agent 接续上下文迁移至目标主机，并按 Remote URL + Root Commit SHA 双指纹防错库写入；落地后源工作区进入 `team-collab.migrated-to` 只读锁定态，支持自动归档或人工强制解锁。
+9. **Team Bots 2026（`BotDock`、`ThreadPicker`、`InboxSheet` 与 5-Tab 工作台）**：支持跨节点托管个人与团队共享 Bot，提供 `BotDock`（两极顶栏、`+N` 全量列表、告警聚合徽标与跨节点同步主个人 Bot）、`ThreadPicker`（按人工/委派/定时分组与已结算批量归档）、`InboxSheet`（待办审批、进化提案与 24h 动态聚合）、5-Tab 工作台（`Setup`、`Knowledge`、`Memory`、`Capabilities`、`Runtime`）与 Bot 编辑器；支持 `botWorkbenchUi` 设备级持久化（上次活跃话题、LRU-50 草稿、Inspector Tab 与分栏宽度）、composer 常驻模型/写入策略 chip、`+ Bot` 搜索挂载（`@handle` pill）以及 `⋯` 菜单直达原生 Agent 会话。
 
 ## 前置要求与信任边界
 
@@ -119,8 +124,10 @@ paseo plugin ls
 - **工作区斜杠命令**：
   - `/iam [@member | clear]`：将当前工作区认领给指定成员，或使用 `clear` / `none` 清除归属。
   - `/handoff [@member | @team:<slug>] [note]`：原地将当前工作区交接给成员或团队待领池；不带参数时直接打开交接面板。
+  - `/bot [list | <名称或 ID> [消息]]`：在任意工作区列出或唤醒 Team Bots。
 - **工作区与文件面板**：工作区内提供交接面板（`team-collab-handoff`），打开 `HANDOFF.md` 时自动关联文件视图（`team-collab-handoff-file`）。
 - **命令中心快捷入口**：
+  - `team-collab-open-bots`：打开 Team Bots 工作台（`team-bots`）
   - `team-collab-open-usage`：打开团队中枢（默认进入实时分诊与用量台账 `team-usage`）
   - `team-collab-open-board`：直达多团队流转看板（`team-usage?tab=board`）
   - `team-collab-open-audit`：直达安全与权限审计页（`team-usage?tab=audit`）

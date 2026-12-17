@@ -40,6 +40,10 @@ Team Collab is a team collaboration plugin for single-host and multi-host shared
 </p>
 
 <p align="center">
+  <img src="assets/screenshots/bots-workbench.png" width="760" alt="Team Bots 5-Tab Workbench with persistent model/mode chips, + Bot attachment, and SOUL.md editor">
+</p>
+
+<p align="center">
   <img src="assets/screenshots/usage-ledger.png" width="380" alt="Federated SQLite usage ledger and daily budget warnings">
   &nbsp;
   <img src="assets/screenshots/audit-log.png" width="380" alt="Security and governance audit log">
@@ -55,6 +59,7 @@ Team Collab is a team collaboration plugin for single-host and multi-host shared
 6. **Team Sidebar View and Safe Batch Archiving**: Registers a federated sidebar view via `addSidebarView` supporting grouping by member, host, project, PR status, or activity, five-dimensional faceted filtering, Saved Views, a link finder screen, and tiered validation for batch archiving.
 7. **Multi-Team In-Place Handoff, Anchored Annotations, and Flow Board**: Supports handing workspaces to a specific member or a `@team:<slug>` pool, persists multi-hop `handoff_events` and section/file-anchored annotations, mirrors sanitized context to `.paseo/HANDOFF.md`, and projects all online workspaces onto a stage or team Flow Board.
 8. **Cross-Host Git Workspace Handoff and Split-Brain Lock**: Transfers Git workspaces, handoff history, annotations, and agent carryover context via asynchronous jobs and chunked transfers (preferring top-level `PCH1` `Uint8Array` frames with Base64 fallback). Verifies repositories by normalized Remote URL and Root Commit SHA, locks migrated source workspaces with `team-collab.migrated-to`, and supports auto-archiving or manual force unlock.
+9. **Team Bots 2026 (`BotDock`, `ThreadPicker`, `InboxSheet` & 5-Tab Workbench)**: Hosts isolated personal and team bots across connected daemons with `BotDock` (two-pole header, `+N` overflow, urgent badges, and member-synced primary bot), `ThreadPicker` (grouped human/delegation/schedule threads and batch settled archiving), `InboxSheet` (aggregated approvals, unread items, evolution proposals, and 24h activity), a 5-Tab Workbench (`Setup`, `Knowledge`, `Memory`, `Capabilities`, `Runtime`) + Bot Editor, device-persisted `botWorkbenchUi` state (last active thread, LRU-50 drafts, inspector tab, split width), persistent composer model/mode chips, `+ Bot` multi-bot attachment (`@handle` pills), and direct jump to the underlying native agent chat.
 
 ## Prerequisites and Trust Boundary
 
@@ -119,8 +124,10 @@ For step-by-step operational details, policy defaults, and multi-host data stora
 - **Workspace Slash Commands**:
   - `/iam [@member | clear]`: Claim the current workspace for a member, or pass `clear` / `none` to unassign it.
   - `/handoff [@member | @team:<slug>] [note]`: Hand off the current workspace to a member or team pool; invoke without arguments to open the Handoff Panel.
+  - `/bot [list | <name> [message]]`: List or message Team Bots from any workspace.
 - **Workspace and File Panels**: Adds the workspace Handoff Panel (`team-collab-handoff`) and associates `HANDOFF.md` with the file panel (`team-collab-handoff-file`).
 - **Command Center Shortcuts**:
+  - `team-collab-open-bots`: Open the Team Bots Workbench (`team-bots`)
   - `team-collab-open-usage`: Open the Team Hub (defaults to Live Triage and Usage Ledger at `team-usage`)
   - `team-collab-open-board`: Open the Multi-Team Flow Board (`team-usage?tab=board`)
   - `team-collab-open-audit`: Open the Security and Permission Audit Log (`team-usage?tab=audit`)

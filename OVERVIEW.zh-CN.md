@@ -9,6 +9,7 @@ Team Collab 为单机或多节点共享 Paseo 守护进程的研发团队提供�
 - **团队侧边栏与保存视图**：提供可选的 **Team Collab** 侧边栏视图（在 `Settings → Sidebar → Sidebar view` 开启），支持多维分组（成员、主机、项目、PR 状态、活跃度、平铺）、五维分面过滤、跨节点同步的 Saved Views、`#PR` / `!MR` / `#Issue` / `:port` 链接速查以及分级风险校验的批量归档。
 - **实时分诊、交接看板与用量台账**：通过多节点 `team-usage` 中枢整合按阅读者隔离的实时分诊（原地审批、循环/卡死检测、Prompt Cache 倒计时、日预算预警）、多团队工作区交接（`@team:<slug>` 待领池、锚定批注、`.paseo/HANDOFF.md` 单向镜像与流转看板）以及按成员维度的 Token/费用台账与 CSV/JSON 导出。
 - **跨主机 Git 工作区 Handoff**：面向已有提交的 Git Worktree，通过增量 `git bundle`、二进制补丁与非忽略未跟踪文件包在已连接 Paseo 主机间安全搬运工作区，具备 Remote + 根提交双指纹匹配、血缘复用与失败自动回滚。
+- **Team Bots 与 5-Tab 工作台**：跨节点托管个人与团队共享 Bot（涵盖 `BotDock`、`ThreadPicker`、`InboxSheet`、Bot 编辑器与 `Setup` / `Knowledge` / `Memory` / `Capabilities` / `Runtime` 5-Tab 工作台），支持 `botWorkbenchUi` 设备级持久化（上次活跃话题、LRU-50 草稿、Inspector Tab、分栏宽度）、composer 常驻模型与权限策略 chip、`+ Bot` 挂载（`@handle` pill）以及原生会话直达。
 
 ## 快速配置
 
@@ -34,7 +35,7 @@ Team Collab 为单机或多节点共享 Paseo 守护进程的研发团队提供�
 - **跨主机 Handoff 传输文件**：
   - 跨主机 Git 工作区搬运会将 Worktree 中**未被 `.gitignore` 忽略的未跟踪文件**（例如未被忽略的 `.env` 文件）连同未推送提交和工作区差异一并打包发送到目标 Paseo 主机。命中 `.gitignore` 的文件与嵌套 `.git` 目录会被排除，越界符号链接会被拒绝。
 - **本地 SQLite 台账与脱敏**：
-  - 轮次摘要、已读水位、交接历史、批注、预算预警与审计事件存储在 `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite`（权限 `0600`）。提取的摘要与 `.paseo/HANDOFF.md` 镜像会自动脱敏 Bearer Token、`sk-*`、`ghp_*`、`glpat-*`、URL 内嵌口令与私钥块。
+  - 轮次摘要、已读水位、交接历史、批注、预算预警与审计事件存储在 `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite`（权限 `0600`），Team Bots 线程、FTS5 记忆与触发记录存储在 `<PASEO_HOME>/plugin-data/team-collab/bots/bots.sqlite`（权限 `0600`，Bot Webhook/MCP 凭据隔离在 `secrets.json` `botSecrets`）。提取的摘要与 `.paseo/HANDOFF.md` 镜像会自动脱敏 Bearer Token、`sk-*`、`ghp_*`、`glpat-*`、URL 内嵌口令与私钥块。
 
 ## 运行要求与已知边界
 

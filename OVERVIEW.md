@@ -9,6 +9,7 @@ Team Collab turns a shared single-host or multi-host Paseo daemon into a multi-d
 - **Team sidebar & saved views**: Optional **Team Collab** sidebar view (`Settings → Sidebar → Sidebar view`) with grouping (member, host, project, PR status, activity, flat), five-dimensional faceted filters, synced Saved Views, `#PR` / `!MR` / `#Issue` / `:port` link finder, and risk-checked batch archiving.
 - **Live triage, handoff flow board & usage ledger**: Multi-host `team-usage` hub combining per-reader live triage (in-place tool approval/denial, loop/stuck detection, prompt-cache countdowns, daily budget alerts), multi-team workspace handoff (`@team:<slug>` pools, anchored annotations, `.paseo/HANDOFF.md` mirroring, and Flow Board), and per-member token/cost rollups with CSV/JSON export.
 - **Cross-host Git workspace handoff**: Moves committed Git worktrees between connected Paseo hosts via incremental `git bundle`, binary diffs, and non-ignored untracked archives, with remote/root-commit matching, lineage reuse, and rollback on failure.
+- **Team Bots & 5-Tab Workbench**: Hosts isolated personal and team bots (`BotDock`, `ThreadPicker`, `InboxSheet`, Bot Editor, and a 5-Tab Workbench for `Setup`, `Knowledge`, `Memory`, `Capabilities`, and `Runtime`), with device-persisted `botWorkbenchUi` state (last active thread, LRU-50 drafts, inspector tab, split width), persistent composer model/write-policy chips, `+ Bot` multi-bot attachment (`@handle` pills), and direct jump to the native agent chat.
 
 ## Quick setup
 
@@ -34,7 +35,7 @@ Before installing on a host, note what local files, tokens, network endpoints, a
 - **Cross-host handoff files**:
   - Cross-host Git workspace handoff packs and sends **non-ignored untracked files** in the worktree (such as an un-ignored `.env` file) to the target Paseo host along with unpushed commits and dirty diffs. Files matched by `.gitignore` and nested `.git` directories are excluded, and out-of-tree symlinks are rejected.
 - **Local SQLite ledger & secret redaction**:
-  - Turn summaries, read receipts, handoff history, annotations, budget alerts, and audit events are stored in `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite` (mode `0600`). Extracted summaries and `.paseo/HANDOFF.md` mirrors redact Bearer tokens, `sk-*`, `ghp_*`, `glpat-*`, URL-embedded credentials, and private key blocks.
+  - Turn summaries, read receipts, handoff history, annotations, budget alerts, and audit events are stored in `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite` (mode `0600`), while Team Bots threads, FTS5 memory, and trigger runs are stored in `<PASEO_HOME>/plugin-data/team-collab/bots/bots.sqlite` (mode `0600`, with bot webhook/MCP credentials in `secrets.json` `botSecrets`). Extracted summaries and `.paseo/HANDOFF.md` mirrors redact Bearer tokens, `sk-*`, `ghp_*`, `glpat-*`, URL-embedded credentials, and private key blocks.
 
 ## Requirements and limitations
 
