@@ -22,6 +22,7 @@ const baseUrl = `http://127.0.0.1:${port}`;
 
 const SHOTS = [
   { query: "view=sidebar", file: "sidebar.png", width: 390, height: 860 },
+  { query: "view=bots&inspectorTab=setup", file: "bots-workbench.png", width: 1280, height: 820 },
   { query: "view=board", file: "flow-board.png", width: 1280, height: 820 },
   { query: "view=handoff", file: "handoff-panel.png", width: 1280, height: 820 },
   { query: "view=triage", file: "triage.png", width: 1280, height: 820 },
@@ -250,7 +251,7 @@ async function main() {
 
   const shots = verifyMode ? VERIFY_SHOTS : SHOTS;
   const playwrightPkg = await tryLoadPlaywright();
-  const playwrightCliBin = !playwrightPkg && verifyMode ? await resolvePlaywrightCliBin() : null;
+  const playwrightCliBin = !playwrightPkg ? await resolvePlaywrightCliBin() : null;
   if (!playwrightPkg && !playwrightCliBin) {
     throw new Error(
       "Playwright is not installed. Run `npx playwright install chromium` or `npm i -D playwright` before capturing screenshots.",

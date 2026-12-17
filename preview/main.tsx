@@ -45,6 +45,7 @@ const rawWidth = Number(search.get("width"));
 const sidebarWidth =
   Number.isFinite(rawWidth) && rawWidth >= 240 && rawWidth <= 520 ? Math.round(rawWidth) : 390;
 const activeBotParam = search.get("activeBot")?.trim() || null;
+const inspectorTabParam = search.get("inspectorTab")?.trim() || null;
 if (activeBotParam) {
   const matchedBot = SHOWCASE_BOTS.find((item) => item.bot.id === activeBotParam);
   if (matchedBot) {
@@ -101,7 +102,10 @@ function SingleView({
   botParams?: { hostId: string; botId: string; threadId?: string };
 }) {
   if (activeView === "bots") {
-    const resolvedTarget = botParams ?? { hostId: "mac-studio-01", botId: "release-conductor" };
+    const resolvedTarget = {
+      ...(botParams ?? { hostId: "mac-studio-01", botId: "release-conductor" }),
+      ...(inspectorTabParam ? { inspectorTab: inspectorTabParam } : {}),
+    };
     return (
       <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
         <BotWorkbenchScreen
