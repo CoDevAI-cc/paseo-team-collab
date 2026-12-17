@@ -1,40 +1,36 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Team Collab">
-  <title>Team Collab</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Team Collab &amp; Bots">
+  <title>Team Collab &amp; Bots</title>
   <defs>
     <linearGradient id="tc-tile" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#262B3A"/>
       <stop offset="1" stop-color="#14171F"/>
     </linearGradient>
-    <linearGradient id="tc-bridge" gradientUnits="userSpaceOnUse" x1="92" y1="43" x2="92" y2="85">
-      <stop offset="0" stop-color="#A78BFA"/>
-      <stop offset="0.5" stop-color="#7DD3FC"/>
-      <stop offset="1" stop-color="#34D399"/>
+    <linearGradient id="tc-core" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7DD3FC"/>
+      <stop offset="1" stop-color="#38BDF8"/>
     </linearGradient>
   </defs>
-  <!-- Tile -->
+  <!-- Squircle tile -->
   <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#tc-tile)"/>
-  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="27.25" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1.5"/>
+  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="27.25" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1.5"/>
 
-  <!-- Git worktree trunk and isolated member branches -->
-  <path d="M32 26 V98" fill="none" stroke="#94A3B8" stroke-width="6" stroke-linecap="round"/>
-  <path d="M32 36 C44 36 48 34 62 34 H82" fill="none" stroke="#A78BFA" stroke-opacity="0.7" stroke-width="5.5" stroke-linecap="round"/>
-  <path d="M32 64 H82" fill="none" stroke="#7DD3FC" stroke-opacity="0.7" stroke-width="5.5" stroke-linecap="round"/>
-  <path d="M32 92 C44 92 48 94 62 94 H82" fill="none" stroke="#34D399" stroke-opacity="0.7" stroke-width="5.5" stroke-linecap="round"/>
+  <!-- Orbital collaboration ring -->
+  <circle cx="64" cy="68" r="39.5" fill="none" stroke="#94A3B8" stroke-opacity="0.32" stroke-width="3"/>
 
-  <!-- Handoff relay arc between member lanes -->
-  <path d="M92 43 V55 M92 73 V85" fill="none" stroke="url(#tc-bridge)" stroke-width="3.5" stroke-linecap="round" stroke-dasharray="2 5"/>
+  <!-- Symmetric delegation spokes -->
+  <line x1="64" y1="49.70" x2="64" y2="28.5" stroke="#A78BFA" stroke-width="5.5" stroke-linecap="round"/>
+  <line x1="48.15" y1="77.15" x2="29.79" y2="87.75" stroke="#7DD3FC" stroke-width="5.5" stroke-linecap="round"/>
+  <line x1="79.85" y1="77.15" x2="98.21" y2="87.75" stroke="#34D399" stroke-width="5.5" stroke-linecap="round"/>
 
-  <!-- Trunk origin ring -->
-  <circle cx="32" cy="36" r="7" fill="#181C26" stroke="#E2E8F0" stroke-width="4.5"/>
-  <circle cx="32" cy="92" r="5.5" fill="#94A3B8"/>
+  <!-- Central Conductor Bot hexagon core -->
+  <path d="M 68.16 50.90 L 76.73 55.85 Q 80.89 58.25 80.89 63.05 L 80.89 72.95 Q 80.89 77.75 76.73 80.15 L 68.16 85.10 Q 64 87.5 59.84 85.10 L 51.27 80.15 Q 47.11 77.75 47.11 72.95 L 47.11 63.05 Q 47.11 58.25 51.27 55.85 L 59.84 50.90 Q 64 48.5 68.16 50.90 Z" fill="#151B28" stroke="url(#tc-core)" stroke-width="5" stroke-linejoin="round"/>
 
-  <!-- Three member identity nodes -->
-  <circle cx="92" cy="34" r="10.5" fill="#A78BFA"/>
-  <circle cx="92" cy="34" r="4" fill="#14171F" fill-opacity="0.45"/>
+  <!-- Twin emerald visor capsule eyes -->
+  <rect x="54.0" y="65.4" width="7.6" height="5.2" rx="2.6" fill="#34D399"/>
+  <rect x="66.4" y="65.4" width="7.6" height="5.2" rx="2.6" fill="#34D399"/>
 
-  <circle cx="92" cy="64" r="10.5" fill="#7DD3FC"/>
-  <circle cx="92" cy="64" r="4" fill="#14171F" fill-opacity="0.45"/>
-
-  <circle cx="92" cy="94" r="10.5" fill="#34D399"/>
-  <circle cx="92" cy="94" r="4" fill="#14171F" fill-opacity="0.45"/>
+  <!-- Three specialist orbital nodes -->
+  <circle cx="64" cy="28.5" r="8.5" fill="#A78BFA"/>
+  <circle cx="29.79" cy="87.75" r="8.5" fill="#7DD3FC"/>
+  <circle cx="98.21" cy="87.75" r="8.5" fill="#34D399"/>
 </svg>
