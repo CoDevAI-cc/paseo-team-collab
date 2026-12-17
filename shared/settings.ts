@@ -1001,6 +1001,46 @@ const OrderRecordSchema = z
   .catch(() => ({}))
   .default(() => ({}));
 
+export const BOT_WORKBENCH_DRAFT_MAX_ENTRIES = 50;
+
+export const BotWorkbenchUiInspectorTabSchema = z.enum([
+  "setup",
+  "knowledge",
+  "memory",
+  "capabilities",
+  "runtime",
+]);
+export type BotWorkbenchUiInspectorTab = z.infer<typeof BotWorkbenchUiInspectorTabSchema>;
+
+export const BotWorkbenchUiPreferencesSchema = z.object({
+  lastThreadByBot: z
+    .record(z.string().min(1), z.string().min(1))
+    .catch(() => ({}))
+    .default(() => ({})),
+  draftByThread: z
+    .record(z.string().min(1), z.string())
+    .catch(() => ({}))
+    .default(() => ({})),
+  inspectorTabByBot: z
+    .record(z.string().min(1), BotWorkbenchUiInspectorTabSchema)
+    .catch(() => ({}))
+    .default(() => ({})),
+  splitWidth: z.number().finite().int().min(240).max(4096).catch(1200).default(1200),
+});
+export type BotWorkbenchUiPreferences = z.infer<typeof BotWorkbenchUiPreferencesSchema>;
+
+export function cloneDefaultBotWorkbenchUiPreferences(): BotWorkbenchUiPreferences {
+  return {
+    lastThreadByBot: {},
+    draftByThread: {},
+    inspectorTabByBot: {},
+    splitWidth: 1200,
+  };
+}
+
+export const DEFAULT_BOT_WORKBENCH_UI_PREFERENCES: Readonly<BotWorkbenchUiPreferences> =
+  Object.freeze(cloneDefaultBotWorkbenchUiPreferences());
+
 export const SidebarDevicePreferencesSchema = z.object({
   // undefined = pre-upgrade persisted document without defaultMemberId yet; null = explicitly cleared
   defaultMemberId: z.string().nullable().catch(null).optional(),
@@ -1051,6 +1091,9 @@ export const SidebarDevicePreferencesSchema = z.object({
   botDockDismissed: z.boolean().catch(false).default(false),
   botDockScopeFilter: BotDockScopeFilterSchema.catch("all").default("all"),
   botWorkbenchInspectorOpen: z.boolean().catch(false).default(false),
+  botWorkbenchUi: BotWorkbenchUiPreferencesSchema.catch(() =>
+    cloneDefaultBotWorkbenchUiPreferences(),
+  ).default(() => cloneDefaultBotWorkbenchUiPreferences()),
   pinnedBotKeys: z
     .array(z.string())
     .catch(() => [])
@@ -1099,6 +1142,7 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     botDockDismissed: false,
     botDockScopeFilter: "all",
     botWorkbenchInspectorOpen: false,
+    botWorkbenchUi: cloneDefaultBotWorkbenchUiPreferences(),
     pinnedBotKeys: [],
     botOrder: [],
     botDockUpdatedAt: null,

@@ -3,6 +3,8 @@ import { Platform } from "react-native";
 import * as PaseoPluginClient from "@getpaseo/plugin/client";
 import type { SettingsState } from "@getpaseo/plugin/client";
 import {
+  BOT_WORKBENCH_DRAFT_MAX_ENTRIES,
+  cloneDefaultBotWorkbenchUiPreferences,
   cloneOfflineMemberPrefsStash,
   DEFAULT_DEVICE_SOUND_PREFERENCES,
   DEFAULT_SIDEBAR_CUSTOM_FIELDS,
@@ -19,6 +21,8 @@ import {
   SidebarDevicePreferencesSchema,
   sidebarDevicePreferencesSettings,
   type BotDockScopeFilter,
+  type BotWorkbenchUiInspectorTab,
+  type BotWorkbenchUiPreferences,
   type DeviceSoundPreferences,
   type OfflineMemberPrefsStashEntry,
   type SidebarCustomFields,
@@ -78,6 +82,7 @@ export interface SidebarPreferences {
   botDockDismissed: boolean;
   botDockScopeFilter: BotDockScopeFilter;
   botWorkbenchInspectorOpen: boolean;
+  botWorkbenchUi: BotWorkbenchUiPreferences;
   pinnedBotKeys: string[];
   botOrder: string[];
   botDockUpdatedAt: string | null;
@@ -101,6 +106,7 @@ export type SidebarPreferencesPatch = Partial<
     | "sectionOrder"
     | "soundPrefs"
     | "offlineMemberPrefsStash"
+    | "botWorkbenchUi"
   >
 > & {
   customFields?: Partial<SidebarCustomFields>;
@@ -109,6 +115,7 @@ export type SidebarPreferencesPatch = Partial<
   sectionOrder?: Record<string, string[]>;
   soundPrefs?: SoundPreferencesPatch;
   offlineMemberPrefsStash?: Record<string, OfflineMemberPrefsStashEntry>;
+  botWorkbenchUi?: Partial<BotWorkbenchUiPreferences>;
 };
 
 export type SidebarPreferencesUpdater =
@@ -147,6 +154,7 @@ export const DEFAULT_SIDEBAR_PREFERENCES: Readonly<SidebarPreferences> = Object.
   botDockDismissed: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botDockDismissed,
   botDockScopeFilter: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botDockScopeFilter,
   botWorkbenchInspectorOpen: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botWorkbenchInspectorOpen,
+  botWorkbenchUi: cloneDefaultBotWorkbenchUiPreferences(),
   pinnedBotKeys: [...DEFAULT_SIDEBAR_DEVICE_PREFERENCES.pinnedBotKeys],
   botOrder: [...DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botOrder],
   botDockUpdatedAt: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botDockUpdatedAt,
@@ -468,6 +476,7 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     botDockDismissed: prefs.botDockDismissed,
     botDockScopeFilter: prefs.botDockScopeFilter,
     botWorkbenchInspectorOpen: prefs.botWorkbenchInspectorOpen,
+    botWorkbenchUi: cloneBotWorkbenchUi(prefs.botWorkbenchUi),
     pinnedBotKeys: [...prefs.pinnedBotKeys],
     botOrder: [...prefs.botOrder],
     botDockUpdatedAt: prefs.botDockUpdatedAt,
@@ -476,6 +485,95 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     primaryBotUpdatedAt: prefs.primaryBotUpdatedAt,
     syncedPrefsMemberId: prefs.syncedPrefsMemberId,
     offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(prefs.offlineMemberPrefsStash),
+  };
+}
+
+function cloneBotWorkbenchUi(ui: BotWorkbenchUiPreferences): BotWorkbenchUiPreferences {
+  return {
+    lastThreadByBot: { ...ui.lastThreadByBot },
+    draftByThread: { ...ui.draftByThread },
+    inspectorTabByBot: { ...ui.inspectorTabByBot },
+    splitWidth: ui.splitWidth,
+  };
+}
+
+function isBotWorkbenchInspectorTab(val: unknown): val is BotWorkbenchUiInspectorTab {
+  return (
+    val === "setup" ||
+    val === "knowledge" ||
+    val === "memory" ||
+    val === "capabilities" ||
+    val === "runtime"
+  );
+}
+
+function normalizeBotWorkbenchSplitWidth(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return 1200;
+  }
+  const rounded = Math.round(raw);
+  return Math.max(240, Math.min(4096, rounded));
+}
+
+function normalizeBotWorkbenchUi(raw: unknown): BotWorkbenchUiPreferences {
+  const defaults = cloneDefaultBotWorkbenchUiPreferences();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return defaults;
+  }
+  const obj = raw as Record<string, unknown>;
+
+  const lastThreadByBot: Record<string, string> = {};
+  if (
+    obj.lastThreadByBot &&
+    typeof obj.lastThreadByBot === "object" &&
+    !Array.isArray(obj.lastThreadByBot)
+  ) {
+    for (const [key, val] of Object.entries(obj.lastThreadByBot as Record<string, unknown>)) {
+      if (key.trim() && typeof val === "string" && val.trim()) {
+        lastThreadByBot[key] = val;
+      }
+    }
+  }
+
+  const draftEntries: Array<[string, string]> = [];
+  if (
+    obj.draftByThread &&
+    typeof obj.draftByThread === "object" &&
+    !Array.isArray(obj.draftByThread)
+  ) {
+    for (const [key, val] of Object.entries(obj.draftByThread as Record<string, unknown>)) {
+      if (key.trim() && typeof val === "string" && val.length > 0) {
+        draftEntries.push([key, val]);
+      }
+    }
+  }
+  const trimmedDraftEntries =
+    draftEntries.length > BOT_WORKBENCH_DRAFT_MAX_ENTRIES
+      ? draftEntries.slice(draftEntries.length - BOT_WORKBENCH_DRAFT_MAX_ENTRIES)
+      : draftEntries;
+  const draftByThread: Record<string, string> = {};
+  for (const [key, val] of trimmedDraftEntries) {
+    draftByThread[key] = val;
+  }
+
+  const inspectorTabByBot: Record<string, BotWorkbenchUiInspectorTab> = {};
+  if (
+    obj.inspectorTabByBot &&
+    typeof obj.inspectorTabByBot === "object" &&
+    !Array.isArray(obj.inspectorTabByBot)
+  ) {
+    for (const [key, val] of Object.entries(obj.inspectorTabByBot as Record<string, unknown>)) {
+      if (key.trim() && isBotWorkbenchInspectorTab(val)) {
+        inspectorTabByBot[key] = val;
+      }
+    }
+  }
+
+  return {
+    lastThreadByBot,
+    draftByThread,
+    inspectorTabByBot,
+    splitWidth: normalizeBotWorkbenchSplitWidth(obj.splitWidth),
   };
 }
 
@@ -712,6 +810,7 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
       typeof obj.botWorkbenchInspectorOpen === "boolean"
         ? obj.botWorkbenchInspectorOpen
         : DEFAULT_SIDEBAR_PREFERENCES.botWorkbenchInspectorOpen,
+    botWorkbenchUi: normalizeBotWorkbenchUi(obj.botWorkbenchUi),
     pinnedBotKeys: sanitizeStringArray(obj.pinnedBotKeys),
     botOrder: sanitizeStringArray(obj.botOrder),
     botDockUpdatedAt: normalizeIsoTimestampOrNull(obj.botDockUpdatedAt),
@@ -815,6 +914,7 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     a.botDockDismissed === b.botDockDismissed &&
     a.botDockScopeFilter === b.botDockScopeFilter &&
     a.botWorkbenchInspectorOpen === b.botWorkbenchInspectorOpen &&
+    deepJsonEqual(a.botWorkbenchUi, b.botWorkbenchUi) &&
     stringArraysEqual(a.pinnedBotKeys, b.pinnedBotKeys) &&
     stringArraysEqual(a.botOrder, b.botOrder) &&
     a.botDockUpdatedAt === b.botDockUpdatedAt &&
@@ -930,6 +1030,9 @@ function diffSidebarPreferences(
   }
   if (prev.botWorkbenchInspectorOpen !== next.botWorkbenchInspectorOpen) {
     diff.botWorkbenchInspectorOpen = next.botWorkbenchInspectorOpen;
+  }
+  if (!deepJsonEqual(prev.botWorkbenchUi, next.botWorkbenchUi)) {
+    diff.botWorkbenchUi = cloneBotWorkbenchUi(next.botWorkbenchUi);
   }
   if (!stringArraysEqual(prev.pinnedBotKeys, next.pinnedBotKeys)) {
     diff.pinnedBotKeys = [...next.pinnedBotKeys];
@@ -1072,6 +1175,20 @@ function mergePendingLocalPatch(
   const nextWorkspaceOrder = incoming.workspaceOrder ?? existing.workspaceOrder;
   const nextSectionOrder = incoming.sectionOrder ?? existing.sectionOrder;
   const nextOfflineStash = incoming.offlineMemberPrefsStash ?? existing.offlineMemberPrefsStash;
+  const mergedBotWorkbenchUi: BotWorkbenchUiPreferences | undefined = incoming.botWorkbenchUi
+    ? normalizeBotWorkbenchUi({
+        lastThreadByBot:
+          incoming.botWorkbenchUi.lastThreadByBot ?? existing.botWorkbenchUi?.lastThreadByBot ?? {},
+        draftByThread:
+          incoming.botWorkbenchUi.draftByThread ?? existing.botWorkbenchUi?.draftByThread ?? {},
+        inspectorTabByBot:
+          incoming.botWorkbenchUi.inspectorTabByBot ??
+          existing.botWorkbenchUi?.inspectorTabByBot ??
+          {},
+        splitWidth:
+          incoming.botWorkbenchUi.splitWidth ?? existing.botWorkbenchUi?.splitWidth ?? 1200,
+      })
+    : undefined;
   return {
     ...existing,
     ...incoming,
@@ -1083,6 +1200,7 @@ function mergePendingLocalPatch(
       ? { offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(nextOfflineStash) }
       : {}),
     ...(mergedSoundPrefs ? { soundPrefs: mergedSoundPrefs } : {}),
+    ...(mergedBotWorkbenchUi ? { botWorkbenchUi: cloneBotWorkbenchUi(mergedBotWorkbenchUi) } : {}),
   };
 }
 
@@ -4528,6 +4646,125 @@ interface MinimalWebFileReader {
   onload: (() => void) | null;
   onerror: (() => void) | null;
   readAsDataURL(file: MinimalWebFile): void;
+}
+
+export function makeBotWorkbenchThreadDraftKey(
+  hostId: string,
+  botId: string,
+  threadId: string,
+): string {
+  return `${hostId.trim()}:${botId.trim()}:${threadId.trim()}`;
+}
+
+export function updateBotWorkbenchLastThread(botKey: string, threadId: string): void {
+  const key = botKey.trim();
+  const nextThreadId = threadId.trim();
+  if (!key || !nextThreadId) return;
+  updateSidebarPreferences(
+    (prev) => {
+      if (prev.botWorkbenchUi.lastThreadByBot[key] === nextThreadId) {
+        return prev;
+      }
+      return {
+        botWorkbenchUi: {
+          ...prev.botWorkbenchUi,
+          lastThreadByBot: {
+            ...prev.botWorkbenchUi.lastThreadByBot,
+            [key]: nextThreadId,
+          },
+        },
+      };
+    },
+    { skipAutoStamp: true, skipMemberSyncNotify: true },
+  );
+}
+
+export function updateBotWorkbenchDraft(draftKey: string, text: string): void {
+  const key = draftKey.trim();
+  if (!key) return;
+  updateSidebarPreferences(
+    (prev) => {
+      const current = prev.botWorkbenchUi.draftByThread;
+      const existingVal = current[key];
+      if (!text) {
+        if (!(key in current)) return prev;
+        const nextMap = { ...current };
+        delete nextMap[key];
+        return {
+          botWorkbenchUi: {
+            ...prev.botWorkbenchUi,
+            draftByThread: nextMap,
+          },
+        };
+      }
+      const nextEntries = Object.entries(current).filter(([k]) => k !== key);
+      nextEntries.push([key, text]);
+      const trimmed =
+        nextEntries.length > BOT_WORKBENCH_DRAFT_MAX_ENTRIES
+          ? nextEntries.slice(nextEntries.length - BOT_WORKBENCH_DRAFT_MAX_ENTRIES)
+          : nextEntries;
+      if (existingVal === text && Object.keys(current).length === trimmed.length) {
+        const lastEntry = trimmed[trimmed.length - 1];
+        if (lastEntry && lastEntry[0] === key && lastEntry[1] === text) {
+          return prev;
+        }
+      }
+      const nextMap: Record<string, string> = {};
+      for (const [entryKey, entryVal] of trimmed) {
+        nextMap[entryKey] = entryVal;
+      }
+      return {
+        botWorkbenchUi: {
+          ...prev.botWorkbenchUi,
+          draftByThread: nextMap,
+        },
+      };
+    },
+    { skipAutoStamp: true, skipMemberSyncNotify: true },
+  );
+}
+
+export function updateBotWorkbenchInspectorTab(
+  botKey: string,
+  tab: BotWorkbenchUiInspectorTab,
+): void {
+  const key = botKey.trim();
+  if (!key) return;
+  updateSidebarPreferences(
+    (prev) => {
+      if (prev.botWorkbenchUi.inspectorTabByBot[key] === tab) {
+        return prev;
+      }
+      return {
+        botWorkbenchUi: {
+          ...prev.botWorkbenchUi,
+          inspectorTabByBot: {
+            ...prev.botWorkbenchUi.inspectorTabByBot,
+            [key]: tab,
+          },
+        },
+      };
+    },
+    { skipAutoStamp: true, skipMemberSyncNotify: true },
+  );
+}
+
+export function updateBotWorkbenchSplitWidth(width: number): void {
+  const normalized = normalizeBotWorkbenchSplitWidth(width);
+  updateSidebarPreferences(
+    (prev) => {
+      if (prev.botWorkbenchUi.splitWidth === normalized) {
+        return prev;
+      }
+      return {
+        botWorkbenchUi: {
+          ...prev.botWorkbenchUi,
+          splitWidth: normalized,
+        },
+      };
+    },
+    { skipAutoStamp: true, skipMemberSyncNotify: true },
+  );
 }
 
 export async function pickImageFileAsDataUri(

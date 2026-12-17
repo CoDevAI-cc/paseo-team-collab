@@ -376,6 +376,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
   const botOrder = useSidebarPreferenceSelector((p) => p.botOrder);
   const syncedPrimaryBotKey = useSidebarPreferenceSelector((p) => p.primaryBotKey);
   const syncedPrimaryBotUpdatedAt = useSidebarPreferenceSelector((p) => p.primaryBotUpdatedAt);
+  const lastThreadByBot = useSidebarPreferenceSelector((p) => p.botWorkbenchUi.lastThreadByBot);
 
   const [summaries, setSummaries] = useState<BotRuntimeSummary[]>([]);
   const failedListHostIdsRef = useRef<Set<string>>(new Set());
@@ -526,8 +527,16 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
       const matchedItem = summaries.find(
         (s) => s.hostId === params.hostId && s.bot.id === params.botId,
       );
+      const savedThreadId = lastThreadByBot[makeBotDockKey(params.hostId, params.botId)];
+      const validSavedThreadId =
+        savedThreadId &&
+        (!matchedItem || matchedItem.threads.some((thr) => thr.threadId === savedThreadId))
+          ? savedThreadId
+          : undefined;
       const resolvedThreadId =
-        params.threadId ?? (matchedItem ? pickUrgentBotThreadId(matchedItem.threads) : undefined);
+        params.threadId ??
+        validSavedThreadId ??
+        (matchedItem ? pickUrgentBotThreadId(matchedItem.threads) : undefined);
       const target = {
         hostId: params.hostId,
         botId: params.botId,
@@ -541,7 +550,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
       }
       openHostBotWorkbench(target);
     },
-    [actorMemberId, onOpenBot, summaries],
+    [actorMemberId, lastThreadByBot, onOpenBot, summaries],
   );
 
   const openBot = useCallback(
@@ -549,7 +558,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
       openBotTarget({
         hostId: item.hostId,
         botId: item.bot.id,
-        threadId: threadId ?? pickUrgentBotThreadId(item.threads),
+        ...(threadId ? { threadId } : {}),
       });
     },
     [openBotTarget],

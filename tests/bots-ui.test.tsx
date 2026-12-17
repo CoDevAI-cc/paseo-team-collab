@@ -1819,4 +1819,115 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       Platform.OS = ORIGINAL_PLATFORM_OS;
     }
   });
+
+  it("prioritizes persisted lastThreadByBot over unread thread when opening a Bot from BotDock", async () => {
+    setPlatformOs("ios");
+    const openedTargets: Array<{ hostId: string; botId: string; threadId?: string }> = [];
+    const dockSummary: BotRuntimeSummary = {
+      ...SAMPLE_BOT_SUMMARY,
+      threads: [
+        {
+          threadId: "thr_primary",
+          botId: "conductor-1",
+          agentId: "ag_bot_1",
+          title: "Primary",
+          isPrimary: true,
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-17T00:00:00.000Z",
+          lastActivityAt: "2026-12-17T01:00:00.000Z",
+        },
+        {
+          threadId: "thr_saved",
+          botId: "conductor-1",
+          agentId: "ag_bot_2",
+          title: "Saved",
+          isPrimary: false,
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-17T00:10:00.000Z",
+          lastActivityAt: "2026-12-17T02:00:00.000Z",
+        },
+        {
+          threadId: "thr_unread",
+          botId: "conductor-1",
+          agentId: "ag_bot_3",
+          title: "Unread",
+          isPrimary: false,
+          unread: true,
+          liveStatus: "unread",
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-17T00:20:00.000Z",
+          lastActivityAt: "2026-12-17T03:00:00.000Z",
+        },
+      ],
+      activeThreadCount: 3,
+      unreadCount: 1,
+      status: "unread",
+    };
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async () => ({
+        workspaceId: "ws_1",
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "m4",
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({ hostId: "m4", bots: [dockSummary] }),
+    });
+
+    updateSidebarPreferences({
+      botWorkbenchUi: {
+        lastThreadByBot: { "m4:conductor-1": "thr_saved" },
+        draftByThread: {},
+        inspectorTabByBot: {},
+        splitWidth: 1200,
+      },
+    });
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotDock
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            isCompactOrTouch={false}
+            onOpenBot={(target) => openedTargets.push(target)}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      const botTile = renderer!.root.find(
+        (n) =>
+          n.props?.accessibilityLabel === "Release Conductor" &&
+          n.parent?.props?.accessibilityLabel !== "Release Conductor",
+      );
+      await act(async () => {
+        botTile.props.onPress();
+      });
+      expect(openedTargets[0]?.threadId).toBe("thr_saved");
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
+      resetSidebarPreferencesForTests();
+      reg.dispose();
+    }
+  });
 });

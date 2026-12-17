@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
   BotEventKindSchema,
+  DEFAULT_BOT_WORKBENCH_UI_PREFERENCES,
   DEFAULT_DEVICE_SOUND_PREFERENCES,
   DEFAULT_HOST_NAMING_SETTINGS,
   DEFAULT_HOST_SOUND_ALERT_SETTINGS,
@@ -88,6 +89,7 @@ describe("persisted settings schemas & evolution guards", () => {
       botDockDismissed: false,
       botDockScopeFilter: "all",
       botWorkbenchInspectorOpen: false,
+      botWorkbenchUi: DEFAULT_BOT_WORKBENCH_UI_PREFERENCES,
       pinnedBotKeys: [],
       botOrder: [],
       botDockUpdatedAt: null,
@@ -133,6 +135,36 @@ describe("persisted settings schemas & evolution guards", () => {
       SidebarDevicePreferencesSchema.parse({ botWorkbenchInspectorOpen: true })
         .botWorkbenchInspectorOpen,
     ).toBe(true);
+
+    const parsedInvalidWorkbenchUi = SidebarDevicePreferencesSchema.parse({
+      botWorkbenchUi: {
+        lastThreadByBot: { "m4:bot-1": "thr_1" },
+        draftByThread: { "m4:bot-1:thr_1": "hello" },
+        inspectorTabByBot: { "m4:bot-1": "invalid-tab", "m4:bot-2": "memory" },
+        splitWidth: 100,
+      },
+    });
+    expect(parsedInvalidWorkbenchUi.botWorkbenchUi).toEqual({
+      lastThreadByBot: { "m4:bot-1": "thr_1" },
+      draftByThread: { "m4:bot-1:thr_1": "hello" },
+      inspectorTabByBot: {},
+      splitWidth: 1200,
+    });
+
+    const parsedValidWorkbenchUi = SidebarDevicePreferencesSchema.parse({
+      botWorkbenchUi: {
+        lastThreadByBot: { "m4:bot-1": "thr_1" },
+        draftByThread: { "m4:bot-1:thr_1": "hello" },
+        inspectorTabByBot: { "m4:bot-2": "memory" },
+        splitWidth: 960,
+      },
+    });
+    expect(parsedValidWorkbenchUi.botWorkbenchUi).toEqual({
+      lastThreadByBot: { "m4:bot-1": "thr_1" },
+      draftByThread: { "m4:bot-1:thr_1": "hello" },
+      inspectorTabByBot: { "m4:bot-2": "memory" },
+      splitWidth: 960,
+    });
   });
 
   it("falls back per-field on invalid scalar, array, and nested customFields values while preserving valid siblings", () => {
@@ -259,6 +291,7 @@ describe("persisted settings schemas & evolution guards", () => {
       botDockDismissed: false,
       botDockScopeFilter: "all",
       botWorkbenchInspectorOpen: false,
+      botWorkbenchUi: DEFAULT_BOT_WORKBENCH_UI_PREFERENCES,
       pinnedBotKeys: [],
       botOrder: [],
       botDockUpdatedAt: null,
