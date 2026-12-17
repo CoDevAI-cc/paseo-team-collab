@@ -405,9 +405,154 @@ export function Loading({ label }: { label?: string; size?: "small" | "large" | 
 }
 
 export function AgentChat({ agentId }: { agentId: string; composer?: unknown }) {
+  const isLight =
+    typeof globalThis === "object" &&
+    "window" in globalThis &&
+    new URLSearchParams(
+      (globalThis as { window?: { location?: { search?: string } } }).window?.location?.search ??
+        "",
+    ).get("theme") === "light";
+
+  const c = isLight
+    ? {
+        surface1: "#f6f7f9",
+        surface2: "#eceff4",
+        border: "#dde2ea",
+        fg: "#111827",
+        muted: "#64748b",
+        accent: "#0284c7",
+        success: "#059669",
+        warning: "#d97706",
+      }
+    : {
+        surface1: "#1c202b",
+        surface2: "#242936",
+        border: "#323846",
+        fg: "#e7e9ef",
+        muted: "#9aa4b2",
+        accent: "#7dd3fc",
+        success: "#34d399",
+        warning: "#fbbf24",
+      };
+
+  const toolCalls = [
+    {
+      badge: "FTS5 Memory",
+      badgeColor: c.accent,
+      title: 'bot_memory_search("release runbook")',
+      detail: "2 matches · memory/topics/release-runbook.md · knowledge/release-policy.md",
+      status: "0.1s",
+      statusColor: c.muted,
+    },
+    {
+      badge: "Delegate -> @ops",
+      badgeColor: c.warning,
+      title: 'team_bot_delegate(botId="ops-sentry", intent="task")',
+      detail: "CI green (63/63 suites). acme/billing-api PR #142 awaiting @bob merge.",
+      status: "Done · 3.8s",
+      statusColor: c.success,
+    },
+    {
+      badge: "Delegate -> @cto",
+      badgeColor: c.accent,
+      title: 'team_bot_delegate(botId="cto-architect", intent="review_plan")',
+      detail: "Schema backward-compatible; rollback path verified. Ready once #142 merges.",
+      status: "VERDICT: APPROVE",
+      statusColor: c.success,
+    },
+  ];
+
   return (
-    <View style={{ flex: 1, padding: 16, justifyContent: "center", alignItems: "center" }}>
-      <Text style={{ color: "#a5acb9", fontSize: 13 }}>Preview AgentChat ({agentId})</Text>
-    </View>
+    <RNScrollView
+      style={{ flex: 1 }}
+      contentContainerStyle={{ padding: 16, gap: 12 }}
+      accessibilityLabel={`Preview AgentChat (${agentId})`}
+    >
+      <View
+        style={{
+          alignSelf: "flex-end",
+          maxWidth: "82%",
+          borderRadius: 10,
+          borderWidth: 1,
+          borderColor: c.border,
+          backgroundColor: c.surface2,
+          paddingHorizontal: 12,
+          paddingVertical: 10,
+          gap: 4,
+        }}
+      >
+        <Text style={{ color: c.accent, fontSize: 11, fontWeight: "700" }}>
+          [from @alice] · 2m ago
+        </Text>
+        <Text style={{ color: c.fg, fontSize: 13, lineHeight: 19 }}>
+          @ops @cto Verify acme/storefront v2.4.0 release readiness and check if billing-api handoff
+          has any blockers.
+        </Text>
+      </View>
+
+      <View
+        style={{
+          borderRadius: 10,
+          borderWidth: 1,
+          borderColor: c.border,
+          backgroundColor: c.surface1,
+          padding: 12,
+          gap: 8,
+        }}
+      >
+        <View
+          style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
+        >
+          <Text style={{ color: c.fg, fontSize: 12, fontWeight: "700" }}>
+            Release Conductor · Multi-Bot Orchestration
+          </Text>
+          <Text style={{ color: c.muted, fontSize: 11 }}>{agentId}</Text>
+        </View>
+
+        {toolCalls.map((call) => (
+          <View
+            key={call.title}
+            style={{
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: c.border,
+              backgroundColor: c.surface2,
+              paddingHorizontal: 10,
+              paddingVertical: 8,
+              gap: 3,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+              }}
+            >
+              <Text style={{ color: call.badgeColor, fontSize: 11, fontWeight: "700" }}>
+                {call.badge}
+              </Text>
+              <Text style={{ color: call.statusColor, fontSize: 10, fontWeight: "700" }}>
+                {call.status}
+              </Text>
+            </View>
+            <Text style={{ color: c.fg, fontSize: 11, fontWeight: "600" }}>{call.title}</Text>
+            <Text style={{ color: c.muted, fontSize: 11 }}>{call.detail}</Text>
+          </View>
+        ))}
+
+        <View style={{ paddingTop: 4, gap: 4 }}>
+          <Text style={{ color: c.fg, fontSize: 13, fontWeight: "600" }}>
+            Release v2.4.0 Status: 1 Blocker Remaining
+          </Text>
+          <Text style={{ color: c.fg, fontSize: 12, lineHeight: 18 }}>
+            1. CI & packaging checks passed across mac-studio-01 and linux-runner-eu.{"\n"}
+            2. Waiting on @bob to merge acme/billing-api PR #142 (approved by @cto).{"\n"}
+            3. Ready to dispatch @team:release Feishu notice once #142 lands.
+          </Text>
+        </View>
+      </View>
+    </RNScrollView>
   );
 }
