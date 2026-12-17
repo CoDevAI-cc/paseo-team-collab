@@ -112,6 +112,9 @@
   - 在任意工作区通过 `/bot [list | <名称或 ID> [消息]]` 或命令中心（`team-collab-open-bots`）直达或唤醒 Bot。
   - 支持固定间隔/Cron 定时巡检（含静默时段 `HH:MM`）与插件事件订阅（`handoff.*`、`triage.live_issue`、`turn.failed`、`turn.pr_created`、`budget.alert`，含冷却与防重入/防递归隔离）。
   - 支持项目作用域白名单（`allowedProjectKeys`）、写工具策略（`confirm` 需人工确认 / `auto`）、日费用上限与每小时自动唤醒上限，超限自动熔断并在工作台提供一键 **恢复运行**。
+- **工作台状态记忆、常驻选择器与多 Bot 协同挂载**：
+  - 设备偏好 `sidebar-device-prefs` 自动记住每个 Bot 上次活跃话题、未发送草稿（LRU-50）、Inspector Tab 与桌面分栏宽度。
+  - Composer 上方常驻模型与写入策略 chip 可直接切换并同步生效，`⋯` 菜单支持直达原生 Agent 会话；发送前还可通过 `+ Bot` 搜索并挂载同宿主机其他 Bot（以 `@handle` pill 随消息生效）。
 
 ## 9. 数据归属与存储位置
 

@@ -115,6 +115,9 @@ Pin personal or team-shared **Team Bots** in the floating dock at the top of the
   - Invoke or message bots from any workspace via `/bot [list | <name> [message]]` or Command Center (`team-collab-open-bots`).
   - Configure interval/cron schedules with quiet hours and plugin event subscriptions (`handoff.*`, `triage.live_issue`, `turn.failed`, `turn.pr_created`, `budget.alert`) with cooldown and anti-recursion guards.
   - Enforce project allowlists (`allowedProjectKeys`), write confirmation policies (`confirm` vs `auto`), daily USD caps, and hourly auto-run limits with automatic circuit-breaker pause and manual **Resume**.
+- **Workbench Persistence, Quick Chips & Multi-Bot Attach**:
+  - Reopening a Bot restores its last active thread, unsent per-thread drafts (LRU-50), inspector tab, and split width under `sidebar-device-prefs`.
+  - Switch models or write policies directly from persistent composer chips, jump to the underlying native agent chat from the `⋯` menu, or attach other host bots via `+ Bot` (`@handle` pills) before sending.
 
 ## 9. Where Data Is Stored
 

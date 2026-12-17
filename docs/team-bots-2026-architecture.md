@@ -138,3 +138,22 @@ sequenceDiagram
 - 不引入已淘汰的 `HEARTBEAT.md` 或 `TOOLS.md` 文本清单。
 - 不允许任何 Bot 自动写入 `scripts/`、共享成员/团队画像或只读 `knowledge/`（一律经提案由人类确认）。
 - 不允许因为整合而破坏三个项目各自的独立部署能力。
+
+---
+
+## 五、Bot 工作台持久化与常驻控制条（批次一）
+
+- **设备偏好 `botWorkbenchUi` 命名空间**：扩展 `SidebarDevicePreferencesSchema`（保持 `version: 1`，每字段 `.catch().default()`），持久化 4 项工作台交互状态：
+  - `lastThreadByBot`：打开 Bot 时按 `显式 threadId → lastThreadByBot → 紧急 → 首个` 解析，在工作台切换/新建话题时写入；失效或已归档 ID 自动回退兜底，不因未读角标抢跳当前话题。
+  - `draftByThread`：按 `hostId:botId:threadId` 键持久化未发送草稿，发送成功后立即清除，LRU 上限 50 条。
+  - `inspectorTabByBot`：按 Bot 记忆右侧 Inspector Tab（默认为 `setup`）。
+  - `splitWidth`：全局记忆桌面端工作台容器宽度（`240–4096`，默认 `1200`；`< 1100` 时 Inspector 自动切换浮层抽屉）。
+- **Composer 常驻模型与写入策略芯片**：在 composer 上方常驻渲染模型 chip（`bot-composer-model-chip`，复用 `shared/bot-model-picker.ts` 切换默认模型并创建 rollover 新话题）与写入策略 chip（`bot-composer-mode-chip`，更新 `guardrails.writePolicy` 并调用 `updateBotThread` `syncWritePolicyMode` 同步活跃线程）；顶部漂移横幅保留作状态提醒。
+- **原生会话直达入口**：在工作台 `⋯` 话题操作菜单中提供「原生页面打开」（`navigation.openAgent`），无论是否渲染 `AgentChat` 均可直接跳转到该线程底层 Agent 会话。
+
+---
+
+## 六、工作台 Composer 挂载协同 Bot（批次二）
+
+- **交互链路**：composer 控制栏提供 `+ Bot` 挂载入口 → 点击打开可搜索同宿主机 Bot 选择弹窗（自动排除当前 Bot 自身）→ 选中后在输入区上方以可移除 `@handle` pill 展示 → 发送时先调用 `setAgentBots`（与 `getAgentBots` 已有挂载合并）写入当前线程 `agentId`，再将未手写的 `@handle` 前缀注入消息文本通过 `sendBotMessage` 发出，发送成功后清空待挂载 pill。
+- **协议复用**：完全复用现有 `setAgentBots` / `sendBotMessage` RPC 与 `server/bot-delegation.ts` Phase-2 委派深度/权限守卫，未改动 `send` 基础协议字段。
