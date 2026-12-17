@@ -1,25 +1,48 @@
 #!/usr/bin/env node
 /**
  * Capture sanitized screenshots from the fictional `npm run preview` sandbox
- * into assets/screenshots/*.png using Playwright (if installed).
+ * into assets/screenshots/*.png (default) or dist/preview-verify/*.png (--verify).
  */
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const outDir = path.join(rootDir, "assets", "screenshots");
-const port = 5189;
+const verifyMode = process.argv.includes("--verify");
+const outDir = verifyMode
+  ? path.join(rootDir, "dist", "preview-verify")
+  : path.join(rootDir, "assets", "screenshots");
+const port = verifyMode ? 5191 : 5189;
 const baseUrl = `http://127.0.0.1:${port}`;
 
 const SHOTS = [
-  { view: "sidebar", file: "sidebar.png", width: 390, height: 860 },
-  { view: "board", file: "flow-board.png", width: 1280, height: 820 },
-  { view: "handoff", file: "handoff-panel.png", width: 1280, height: 820 },
-  { view: "triage", file: "triage.png", width: 1280, height: 820 },
-  { view: "ledger", file: "usage-ledger.png", width: 1280, height: 820 },
-  { view: "audit", file: "audit-log.png", width: 1280, height: 820 },
+  { query: "view=sidebar", file: "sidebar.png", width: 390, height: 860 },
+  { query: "view=board", file: "flow-board.png", width: 1280, height: 820 },
+  { query: "view=handoff", file: "handoff-panel.png", width: 1280, height: 820 },
+  { query: "view=triage", file: "triage.png", width: 1280, height: 820 },
+  { query: "view=ledger", file: "usage-ledger.png", width: 1280, height: 820 },
+  { query: "view=audit", file: "audit-log.png", width: 1280, height: 820 },
+];
+
+const VERIFY_SHOTS = [
+  {
+    query: "view=sidebar&width=280&activeBot=release-conductor",
+    file: "sidebar-280-dark.png",
+    width: 340,
+    height: 520,
+  },
+  {
+    query: "view=sidebar&width=280&theme=light&activeBot=release-conductor",
+    file: "sidebar-280-light.png",
+    width: 340,
+    height: 520,
+  },
+  { query: "view=bots", file: "bots-dark.png", width: 1280, height: 820 },
 ];
 
 async function waitForServer(url, serverState, timeoutMs = 15000) {
@@ -42,13 +65,165 @@ async function waitForServer(url, serverState, timeoutMs = 15000) {
   throw new Error(`Preview server did not start at ${url} within ${timeoutMs}ms`);
 }
 
-async function loadPlaywright() {
+async function tryLoadPlaywright() {
   try {
     return await import("playwright");
   } catch {
-    throw new Error(
-      "Playwright is not installed. Run `npx playwright install chromium` or `npm i -D playwright` before capturing screenshots.",
-    );
+    return null;
+  }
+}
+
+async function resolvePlaywrightCliBin() {
+  const candidates = [
+    process.env.PLAYWRIGHT_CLI_PATH,
+    "playwright-cli",
+    process.env.VOLTA_HOME ? path.join(process.env.VOLTA_HOME, "bin", "playwright-cli") : null,
+    path.join(os.homedir(), ".volta", "bin", "playwright-cli"),
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (candidate !== "playwright-cli" && !existsSync(candidate)) {
+      continue;
+    }
+    try {
+      await execFileAsync(candidate, ["--version"], { cwd: rootDir });
+      return candidate;
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+async function runPlaywrightCli(cliBin, session, args, workDir) {
+  const { stdout, stderr } = await execFileAsync(cliBin, [`-s=${session}`, ...args], {
+    cwd: workDir,
+    maxBuffer: 1024 * 1024,
+  });
+  return `${stdout}\n${stderr}`.trim();
+}
+
+function extractCliEvalResult(rawOutput) {
+  const match = rawOutput.match(/### Result\s*\n([\s\S]*?)(?:\n### |\n*$)/);
+  const body = (match ? match[1] : rawOutput).trim();
+  if (body.startsWith('"') && body.endsWith('"')) {
+    try {
+      return String(JSON.parse(body));
+    } catch {
+      return body.slice(1, -1);
+    }
+  }
+  return body;
+}
+
+function extractCliConsoleErrors(rawOutput) {
+  const lines = rawOutput
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("### ") && !line.startsWith("```"));
+  return lines.filter(
+    (line) =>
+      !/^no\s+console\s+(messages|errors)/i.test(line) &&
+      !/^\(no\s+/i.test(line) &&
+      !/^total\s+messages:\s*0\b/i.test(line) &&
+      (/\bERROR\b/i.test(line) || /\[error\]/i.test(line) || /^-\s+error/i.test(line)),
+  );
+}
+
+async function captureWithPlaywrightPkg(playwrightPkg, shots) {
+  const { chromium } = playwrightPkg;
+  const browser = await chromium.launch();
+  try {
+    for (const shot of shots) {
+      const page = await browser.newPage({
+        viewport: { width: shot.width, height: shot.height },
+        deviceScaleFactor: 2,
+      });
+      const pageErrors = [];
+      const consoleErrors = [];
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+      page.on("console", (msg) => {
+        if (msg.type() === "error") {
+          consoleErrors.push(msg.text());
+        }
+      });
+
+      await page.goto(`${baseUrl}/?${shot.query}`, { waitUntil: "networkidle" });
+      await page.waitForTimeout(300);
+
+      const errOverlay = await page.evaluate(() => {
+        const errEl = document.getElementById("err");
+        return errEl && errEl.textContent ? errEl.textContent.trim() : "";
+      });
+      if (errOverlay || pageErrors.length > 0 || consoleErrors.length > 0) {
+        throw new Error(
+          `Preview render error on ${shot.query}: ${
+            errOverlay || [...pageErrors, ...consoleErrors].join("; ")
+          }`,
+        );
+      }
+
+      const outPath = path.join(outDir, shot.file);
+      await page.screenshot({ path: outPath });
+      await page.close();
+      console.log(`Captured ${path.relative(rootDir, outPath)} (${shot.width}x${shot.height}@2x)`);
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+async function captureWithPlaywrightCli(cliBin, shots) {
+  const session = "team-collab-verify";
+  let opened = false;
+  try {
+    for (let i = 0; i < shots.length; i += 1) {
+      const shot = shots[i];
+      const url = `${baseUrl}/?${shot.query}`;
+      if (!opened) {
+        await runPlaywrightCli(cliBin, session, ["open", url], outDir);
+        opened = true;
+      } else {
+        await runPlaywrightCli(cliBin, session, ["goto", url], outDir);
+      }
+      await runPlaywrightCli(
+        cliBin,
+        session,
+        ["resize", String(shot.width), String(shot.height)],
+        outDir,
+      );
+      await runPlaywrightCli(cliBin, session, ["reload"], outDir);
+      await new Promise((r) => setTimeout(r, 350));
+
+      const evalRaw = await runPlaywrightCli(
+        cliBin,
+        session,
+        ["eval", "() => document.getElementById('err')?.textContent?.trim() || ''"],
+        outDir,
+      );
+      const errOverlay = extractCliEvalResult(evalRaw).trim();
+      const consoleRaw = await runPlaywrightCli(
+        cliBin,
+        session,
+        ["console", "error", "--clear"],
+        outDir,
+      );
+      const consoleErrors = extractCliConsoleErrors(consoleRaw);
+      if (errOverlay || consoleErrors.length > 0) {
+        throw new Error(
+          `Preview render error on ${shot.query}: ${errOverlay || consoleErrors.join("; ")}`,
+        );
+      }
+
+      const outPath = path.join(outDir, shot.file);
+      await runPlaywrightCli(cliBin, session, ["screenshot", `--filename=${outPath}`], outDir);
+      console.log(`Captured ${path.relative(rootDir, outPath)} (${shot.width}x${shot.height})`);
+    }
+  } finally {
+    if (opened) {
+      await runPlaywrightCli(cliBin, session, ["close"], outDir).catch(() => {});
+    }
+    rmSync(path.join(outDir, ".playwright-cli"), { recursive: true, force: true });
   }
 }
 
@@ -73,7 +248,15 @@ async function main() {
     throw new Error(`Vite CLI entry not found at ${viteEntry}. Run npm ci first.`);
   }
 
-  const { chromium } = await loadPlaywright();
+  const shots = verifyMode ? VERIFY_SHOTS : SHOTS;
+  const playwrightPkg = await tryLoadPlaywright();
+  const playwrightCliBin = !playwrightPkg && verifyMode ? await resolvePlaywrightCliBin() : null;
+  if (!playwrightPkg && !playwrightCliBin) {
+    throw new Error(
+      "Playwright is not installed. Run `npx playwright install chromium` or `npm i -D playwright` before capturing screenshots.",
+    );
+  }
+
   mkdirSync(outDir, { recursive: true });
 
   const server = spawn(
@@ -109,35 +292,13 @@ async function main() {
 
   try {
     await waitForServer(baseUrl, serverState);
-    const browser = await chromium.launch();
-    try {
-      for (const shot of SHOTS) {
-        const page = await browser.newPage({
-          viewport: { width: shot.width, height: shot.height },
-          deviceScaleFactor: 2,
-        });
-        const pageErrors = [];
-        page.on("pageerror", (err) => pageErrors.push(err.message));
-
-        await page.goto(`${baseUrl}/?view=${shot.view}`, { waitUntil: "networkidle" });
-        await page.waitForTimeout(300);
-
-        const errOverlay = await page.evaluate(() => {
-          const errEl = document.getElementById("err");
-          return errEl && errEl.textContent ? errEl.textContent.trim() : "";
-        });
-        if (errOverlay || pageErrors.length > 0) {
-          throw new Error(
-            `Preview render error on view=${shot.view}: ${errOverlay || pageErrors.join("; ")}`,
-          );
-        }
-
-        await page.screenshot({ path: path.join(outDir, shot.file) });
-        await page.close();
-        console.log(`Captured ${shot.file} (${shot.width}x${shot.height}@2x)`);
-      }
-    } finally {
-      await browser.close();
+    if (playwrightPkg) {
+      await captureWithPlaywrightPkg(playwrightPkg, shots);
+    } else {
+      await captureWithPlaywrightCli(playwrightCliBin, shots);
+    }
+    if (verifyMode) {
+      console.log(`Verified ${shots.length} preview views (0 console/page errors)`);
     }
   } finally {
     serverState.stopping = true;

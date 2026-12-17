@@ -37,6 +37,7 @@ import {
   buildShowcaseUsageOutput,
   SHOWCASE_AGENTS,
   SHOWCASE_BOTS,
+  SHOWCASE_BOT_KNOWLEDGE_DOCS,
   SHOWCASE_BOT_MCP_TEMPLATES,
   SHOWCASE_BOT_SKILLS,
   SHOWCASE_HANDOFF_DETAIL,
@@ -68,6 +69,37 @@ export const theme: PluginTheme = {
     statusInfo: "#38bdf8",
   },
 } as unknown as PluginTheme;
+
+export const lightTheme: PluginTheme = {
+  id: "paseo-light-preview",
+  name: "Paseo Light",
+  mode: "light",
+  colors: {
+    surface0: "#ffffff",
+    surface1: "#f6f7f9",
+    surface2: "#eceff4",
+    surface3: "#e2e6ee",
+    foreground: "#111827",
+    foregroundMuted: "#64748b",
+    border: "#dde2ea",
+    primary: "#4f46e5",
+    primaryForeground: "#ffffff",
+    accent: "#0284c7",
+    accentForeground: "#ffffff",
+    statusSuccess: "#059669",
+    statusWarning: "#d97706",
+    statusDanger: "#dc2626",
+    statusInfo: "#0284c7",
+  },
+} as unknown as PluginTheme;
+
+export function getPreviewTheme(): PluginTheme {
+  const search = getBrowserWindow()?.location?.search;
+  if (search && new URLSearchParams(search).get("theme") === "light") {
+    return lightTheme;
+  }
+  return theme;
+}
 
 const listeners = new Set<() => void>();
 let version = 0;
@@ -561,6 +593,60 @@ export function initShowcaseHostRegistry(): void {
         hostId,
         bots: SHOWCASE_BOTS.filter((b) => b.hostId === hostId),
       }),
+      getBotInbox: async () => {
+        const hostBots = SHOWCASE_BOTS.filter((b) => b.hostId === hostId);
+        const needsInput = hostBots.flatMap((summary) =>
+          summary.threads
+            .filter(
+              (thr) =>
+                !thr.archivedAt &&
+                (thr.liveStatus === "waiting_permission" ||
+                  thr.liveStatus === "needs_input" ||
+                  thr.liveStatus === "error"),
+            )
+            .map((thr) => ({
+              botId: summary.bot.id,
+              botName: summary.bot.name,
+              threadId: thr.threadId,
+              threadTitle: thr.title,
+              status: thr.liveStatus as "waiting_permission" | "needs_input" | "error",
+              pendingPermissions: thr.pendingPermissions ?? 0,
+              lastActivityAt: thr.lastActivityAt,
+            })),
+        );
+        const pendingEvolution = hostBots.flatMap((summary) =>
+          (summary.pendingEvolutionCount ?? 0) > 0
+            ? [
+                {
+                  proposalId: `prop-${summary.bot.id}-1`,
+                  botId: summary.bot.id,
+                  botName: summary.bot.name,
+                  target: "soul" as const,
+                  skillId: null,
+                  title: "Refine triage escalation checklist",
+                  createdAt: new Date(Date.now() - 45 * 60_000).toISOString(),
+                },
+              ]
+            : [],
+        );
+        const activities = hostBots.map((summary, idx) => ({
+          id: `act-${summary.bot.id}-${idx}`,
+          botId: summary.bot.id,
+          botName: summary.bot.name,
+          kind: (idx % 2 === 0 ? "delegation" : "schedule") as "delegation" | "schedule",
+          status: "completed",
+          summary: `${summary.bot.name} checked active Acme Corp workspaces`,
+          at: new Date(Date.now() - (idx + 1) * 18 * 60_000).toISOString(),
+          threadId: summary.threads[0]?.threadId ?? null,
+          triggerRunId: null,
+        }));
+        return {
+          hostId,
+          pendingEvolution,
+          needsInput,
+          activities,
+        };
+      },
       getBot: async (input) => {
         const found = SHOWCASE_BOTS.find((b) => b.bot.id === input.botId) ?? null;
         return { found: Boolean(found), summary: found };
@@ -711,6 +797,78 @@ export function initShowcaseHostRegistry(): void {
       }),
       saveBotSkill: async () => ({ ok: true, skills: SHOWCASE_BOT_SKILLS }),
       deleteBotSkill: async () => ({ ok: true, deleted: true, skills: SHOWCASE_BOT_SKILLS }),
+      readBotSkillFile: async (input) => ({
+        found: true,
+        skillId: input.skillId,
+        relPath: input.relPath ?? "SKILL.md",
+        content:
+          input.relPath && input.relPath !== "SKILL.md"
+            ? "# Checklist\n- Verify release notes\n- Confirm QA signoff"
+            : "---\nname: Shift Handoff Summary\nwhen_to_use: Shift changes\n---\nCompile blocked PRs.",
+        referenceFiles: ["references/checklist.md"],
+        scriptFiles: ["scripts/verify-handoff.sh"],
+      }),
+      saveBotSkillFile: async () => ({ ok: true, skills: SHOWCASE_BOT_SKILLS }),
+      deleteBotSkillFile: async () => ({ ok: true, deleted: true, skills: SHOWCASE_BOT_SKILLS }),
+      getBotProfile: async (input) => ({
+        scope: input.scope,
+        targetId: input.targetId,
+        markdown:
+          input.scope === "member"
+            ? "# Member Profile\n- Stack: TypeScript, React Native"
+            : "# Team Profile\n- @alice: Auth\n- @bob: Payments",
+        updatedAt: new Date().toISOString(),
+        canEdit: true,
+      }),
+      saveBotProfile: async (input) => ({
+        ok: true,
+        scope: input.scope,
+        targetId: input.targetId,
+        markdown: input.markdown,
+        updatedAt: new Date().toISOString(),
+      }),
+      readBotKnowledge: async (input) => {
+        const hit = SHOWCASE_BOT_KNOWLEDGE_DOCS.find(
+          (d) => d.scope === input.scope && d.relPath === input.relPath,
+        );
+        return {
+          found: Boolean(hit),
+          scope: input.scope,
+          relPath: input.relPath,
+          title: hit?.title ?? input.relPath,
+          whenToUse: hit?.whenToUse ?? "",
+          content: hit ? `# ${hit.title}\n\n${hit.snippet ?? ""}` : "",
+          updatedAt: hit?.updatedAt ?? null,
+        };
+      },
+      saveBotKnowledge: async (input) => ({
+        ok: true,
+        doc: {
+          scope: input.scope,
+          relPath: input.relPath,
+          title: input.relPath,
+          whenToUse: "",
+          bytes: input.content.length,
+          updatedAt: new Date().toISOString(),
+        },
+        knowledgeDocs: SHOWCASE_BOT_KNOWLEDGE_DOCS,
+      }),
+      deleteBotKnowledge: async () => ({
+        ok: true,
+        deleted: true,
+        knowledgeDocs: SHOWCASE_BOT_KNOWLEDGE_DOCS,
+      }),
+      foldBotMemory: async (input) => {
+        const brain = buildShowcaseBotBrain(input.botId);
+        return {
+          ok: true,
+          foldedFiles: ["memory/daily/2026-12-16.md"],
+          appendedLines: 1,
+          coreMemoryBytes: brain.coreMemoryBytes,
+          coreMemoryMarkdown: brain.coreMemoryMarkdown,
+          memoryDocs: brain.memoryDocs,
+        };
+      },
       triggerBotRun: async (input) => ({
         ok: true,
         run: {
@@ -732,6 +890,71 @@ export function initShowcaseHostRegistry(): void {
         };
       },
       testBotWebhook: async () => ({ ok: true, statusCode: 200, error: null }),
+      updateBotThread: async (input) => {
+        const brain = buildShowcaseBotBrain(input.botId);
+        const nowIso = new Date().toISOString();
+        const all = [...brain.threads, ...(brain.archivedThreads ?? [])];
+        const target = all.find((t) => t.threadId === input.threadId) ?? brain.threads[0]!;
+        const updated = {
+          ...target,
+          ...(input.title !== undefined
+            ? { title: input.title, titleSource: "user" as const }
+            : {}),
+          ...(input.pinned !== undefined ? { pinnedAt: input.pinned ? nowIso : null } : {}),
+          ...(input.archived === true
+            ? { archivedAt: nowIso, archivedReason: "user" as const }
+            : {}),
+          ...(input.archived === false ? { archivedAt: null, archivedReason: null } : {}),
+        };
+        return {
+          ok: true,
+          thread: updated,
+          activeThreads: brain.threads
+            .map((t) => (t.threadId === updated.threadId ? updated : t))
+            .filter((t) => !t.archivedAt),
+          archivedThreads: (brain.archivedThreads ?? []).filter(
+            (t) => t.threadId !== updated.threadId,
+          ),
+        };
+      },
+      batchArchiveBotThreads: async (input) => {
+        const brain = buildShowcaseBotBrain(input.botId);
+        const nowIso = new Date().toISOString();
+        const targetIds =
+          input.mode.kind === "ids"
+            ? input.mode.threadIds
+            : brain.threads
+                .filter(
+                  (t) => !t.isPrimary && t.kind === "delegation" && Boolean(t.delegationSettledAt),
+                )
+                .map((t) => t.threadId);
+        const archivedThreadIds: string[] = [];
+        const failed: Array<{ threadId: string; error: string }> = [];
+        const archivedSet = new Set<string>();
+        for (const id of targetIds) {
+          const thr = brain.threads.find((t) => t.threadId === id);
+          if (!thr) {
+            failed.push({ threadId: id, error: "Thread not found" });
+          } else if (thr.isPrimary) {
+            failed.push({ threadId: id, error: "Cannot batch-archive the primary thread" });
+          } else {
+            archivedThreadIds.push(id);
+            archivedSet.add(id);
+          }
+        }
+        return {
+          ok: failed.length === 0,
+          archivedThreadIds,
+          failed,
+          activeThreads: brain.threads.filter((t) => !archivedSet.has(t.threadId)),
+          archivedThreads: [
+            ...brain.threads
+              .filter((t) => archivedSet.has(t.threadId))
+              .map((t) => ({ ...t, archivedAt: nowIso, archivedReason: "user" as const })),
+            ...(brain.archivedThreads ?? []),
+          ],
+        };
+      },
       listProviders: async () => [...PREVIEW_PROVIDER_CATALOG],
       refreshProviders: async () => [...PREVIEW_PROVIDER_CATALOG],
       listProviderModels: async (provider) => {
@@ -898,53 +1121,57 @@ export function useProject<T>(
   return found ? selector(found as unknown as PluginProjectSnapshot) : null;
 }
 
-const devicePrefsValues: Record<string, unknown> = {
-  "team-collab": {
-    soundAlerts: {
-      shortTaskMaxMs: 30_000,
-      shortTaskMode: "subtle",
-      longTaskMinMs: 120_000,
-      memberConfigs: {
-        alice: { packId: "chime", eventTones: {} },
-        bob: { packId: "marimba", eventTones: {} },
-        charlie: { packId: "warm", eventTones: {} },
-        "system-bot": { packId: "minimal", eventTones: {} },
+function createInitialDevicePrefsValues(): Record<string, unknown> {
+  return {
+    "team-collab": {
+      soundAlerts: {
+        shortTaskMaxMs: 30_000,
+        shortTaskMode: "subtle",
+        longTaskMinMs: 120_000,
+        memberConfigs: {
+          alice: { packId: "chime", eventTones: {} },
+          bob: { packId: "marimba", eventTones: {} },
+          charlie: { packId: "warm", eventTones: {} },
+          "system-bot": { packId: "minimal", eventTones: {} },
+        },
+        rules: [
+          {
+            id: "rule-qa-handoff",
+            name: "QA Team Review",
+            enabled: true,
+            projects: [],
+            labels: ["@team:qa"],
+            roles: [],
+            keywords: [],
+            minDurationMs: null,
+            maxDurationMs: null,
+            eventScope: "waiting",
+            action: "pack",
+            packId: "bell",
+            toneId: null,
+          },
+          {
+            id: "rule-long-security",
+            name: "Security Long Run",
+            enabled: true,
+            projects: ["auth-gateway"],
+            labels: ["security"],
+            roles: ["review"],
+            keywords: [],
+            minDurationMs: 120_000,
+            maxDurationMs: null,
+            eventScope: "task.completed",
+            action: "tone",
+            toneId: "bell.task.completed.long",
+            packId: null,
+          },
+        ],
       },
-      rules: [
-        {
-          id: "rule-qa-handoff",
-          name: "QA Team Review",
-          enabled: true,
-          projects: [],
-          labels: ["@team:qa"],
-          roles: [],
-          keywords: [],
-          minDurationMs: null,
-          maxDurationMs: null,
-          eventScope: "waiting",
-          action: "pack",
-          packId: "bell",
-          toneId: null,
-        },
-        {
-          id: "rule-long-security",
-          name: "Security Long Run",
-          enabled: true,
-          projects: ["auth-gateway"],
-          labels: ["security"],
-          roles: ["review"],
-          keywords: [],
-          minDurationMs: 120_000,
-          maxDurationMs: null,
-          eventScope: "task.completed",
-          action: "tone",
-          toneId: "bell.task.completed.long",
-          packId: null,
-        },
-      ],
     },
-  },
-};
+  };
+}
+
+let devicePrefsValues: Record<string, unknown> = createInitialDevicePrefsValues();
 export function useSettings<Schema extends ZodType>(
   definition: SettingsDefinition<Schema>,
 ): SettingsState<Schema> {
@@ -1200,4 +1427,12 @@ export function useComposer() {
 
 export function useComposers() {
   return [useComposer()];
+}
+
+export function resetPreviewHostState(): void {
+  devicePrefsValues = createInitialDevicePrefsValues();
+  hostsInitialized = false;
+  previewBotNavigationHandler = null;
+  rpcHandlerCache.clear();
+  emit();
 }
