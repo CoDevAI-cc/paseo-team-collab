@@ -141,13 +141,18 @@ sequenceDiagram
 
 ---
 
-## 五、Bot 工作台持久化与原生聊天控制（批次一）
+## 五、Bot 工作台持久化、手动 Primary 与原生聊天控制（批次一 / Phase 1 修订）
 
 - **设备偏好 `botWorkbenchUi` 命名空间**：扩展 `SidebarDevicePreferencesSchema`（保持 `version: 1`，每字段 `.catch().default()`），持久化 4 项工作台交互状态：
-  - `lastThreadByBot`：打开 Bot 时按 `显式 threadId → lastThreadByBot → 紧急 → 首个` 解析，在工作台切换/新建话题时写入；失效或已归档 ID 自动回退兜底，不因未读角标抢跳当前话题。
+  - `lastThreadByBot`：进入 Bot 默认按 **D1 强 Primary 优先级**解析——`prev（仅工作台已挂载同 targetKey 刷新时保留当前线程）→ 显式 requestedThreadId → Primary 线程 → 有效 lastThreadByBot → 紧急 → 首个活跃`；在工作台切换/新建话题及手动设为 Primary 成功后同步写入，失效或已归档 ID 自动回退兜底。紧急提醒角标与 `InboxSheet` 待处理项仍通过显式 `threadId` 直达紧急话题。
   - `draftByThread`：按 `hostId:botId:threadId` 键持久化未发送草稿，发送成功后立即清除，LRU 上限 50 条。
   - `inspectorTabByBot`：按 Bot 记忆右侧 Inspector Tab（默认为 `setup`）。
   - `splitWidth`：全局记忆桌面端工作台容器宽度（`240–4096`，默认 `1200`；`< 1100` 时 Inspector 自动切换浮层抽屉）。
+- **手动切换 Primary 线程与不变量（`server/bot-memory.ts`、`server/bot-runtime.ts`、`shared/bot-contracts.ts`）**：
+  - **SQLite v5 唯一索引**：`bots.sqlite` schema 升级至 `5`，迁移时在 `BEGIN IMMEDIATE` 事务内清除已归档行 `is_primary` 并对同 Bot 多余活跃 Primary 按 `(kind = 'human') DESC, last_activity_at DESC, created_at DESC, thread_id ASC` 去重后创建局部唯一索引 `idx_bot_threads_single_primary ON bot_threads(bot_id) WHERE is_primary = 1 AND archived_at IS NULL`。
+  - **RPC 与原子切换**：复用 `team_collab.bots.thread_update.request`（新增 `setPrimary: z.literal(true).optional()`）；后端先完成 `assertCanEdit` 鉴权、活跃状态与 `kind === "human"` 校验，再在 `BEGIN IMMEDIATE` 事务内分两步原子降级旧 Primary 并提升目标话题；客户端强制校验 `res.ok && res.thread?.isPrimary === true`，防止旧版 daemon 静默忽略后弹出假成功提示。
+  - **归档/删除自动回退与路由防串台**：单个归档、批量归档、外部归档同步或线程硬删除触发当前 Primary 失效时，自动在同事务内回退提升最近活跃的普通 `human` 线程并同步 `bot.primaryAgentId`（若无则清空）；未指定 `threadId` 的新入站走当前 Primary，而在途 `bot_delegations` 与 `bot_dispatch_agent` 回传通过 `strictThreadId: true` 严格回到原 `threadId`（原线程已归档则记失败而不串台到新 Primary）。
+  - **团队 Bot 隐私隔离实时生效**：`BotMemoryStore.createBotMemoryTools` 接收动态 `BotMemoryAccessProvider`，每次调用 `bot_memory_read` / `bot_memory_write` / `bot_memory_search` 时实时通过 `resolveThreadMemoryAccess` 查询数据库最新 `isPrimary` 状态（私有话题升为 Primary 后无需重启即刻落入共享隔离约束），并保留对空闲团队 Bot Agent 的 best-effort `reloadManagedAgentIfIdle()` 提示词刷新。
 - **模型与权限控制分工**：工作台复用 Paseo 原生 `<AgentChat>` 处理当前会话的模型与权限切换，不再在输入框下方叠放自绘常驻控件条；Bot 持久默认模型与护栏策略统一由顶栏模型入口、Bot 编辑器与 Inspector 面板管理，仅在发生偏离时显示顶部漂移横幅。
 - **原生会话直达入口**：在工作台 `⋯` 话题操作菜单中提供「原生页面打开」（`navigation.openAgent`），无论是否渲染 `AgentChat` 均可直接跳转到该线程底层 Agent 会话（从而查看完整宿主 Composer Pills 等原生标签页能力）。
 
