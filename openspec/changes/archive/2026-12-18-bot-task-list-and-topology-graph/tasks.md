@@ -92,8 +92,8 @@
 - [x] **G-3：双语文档同步更新**
   - 同步更新 `docs/team-bots-2026-architecture.md`、`docs/guide.md`、`docs/guide.zh-CN.md`、`README.md`、`README.zh-CN.md`、`OVERVIEW.md`、`OVERVIEW.zh-CN.md` 中关于 Bot Task List 与全局协同拓扑图/任务推进图的说明与架构图，确保通过 `tests/manifest-assets.test.ts`。
 
-- [ ] **G-4：Track L / Tier 2 独立双轴审查**
+- [x] **G-4：Track L / Tier 2 独立双轴审查**
   - 交付/合入前走 Track L（Tier 2）独立只读双轴审查（`Standards` + `Spec`）并逐项核验 `CODING_STANDARDS.md` 5 条人工判断准则（异步竞态与序列号保护、请求级原子鉴权、显式失败与完整分页、保留用户状态与显式 `null` 清空、280px/Workbench/图谱视觉正交）。
 
-- [ ] **G-5：OpenSpec 归档校验**
+- [x] **G-5：OpenSpec 归档校验**
   - Phase 2 与 Phase 3 全部任务完成并勾选 `[x]` 后，执行 `openspec archive bot-task-list-and-topology-graph`（归档至 `openspec/changes/archive/YYYY-MM-DD-bot-task-list-and-topology-graph/`），运行 `openspec validate --archived` 确认该变更验证通过。
