@@ -166,14 +166,14 @@ describe("persisted settings schemas & evolution guards", () => {
       botWorkbenchUi: {
         lastThreadByBot: { "m4:bot-1": "thr_1" },
         draftByThread: { "m4:bot-1:thr_1": "hello" },
-        inspectorTabByBot: { "m4:bot-2": "memory" },
+        inspectorTabByBot: { "m4:bot-1": "tasks", "m4:bot-2": "memory" },
         splitWidth: 960,
       },
     });
     expect(parsedValidWorkbenchUi.botWorkbenchUi).toEqual({
       lastThreadByBot: { "m4:bot-1": "thr_1" },
       draftByThread: { "m4:bot-1:thr_1": "hello" },
-      inspectorTabByBot: { "m4:bot-2": "memory" },
+      inspectorTabByBot: { "m4:bot-1": "tasks", "m4:bot-2": "memory" },
       splitWidth: 960,
     });
   });

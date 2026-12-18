@@ -6,26 +6,26 @@
 
 ## Phase 2：Bot Task List（结构化台账、自动补建与双端交互）
 
-- [ ] **P2-T1：Shared 任务契约、设置兼容与常量定义**
+- [x] **P2-T1：Shared 任务契约、设置兼容与常量定义**
   - 新增 `shared/bot-tasks.ts`：定义 `BotTaskStatusSchema`（`pending | in_progress | waiting | blocked | done | cancelled`）、`BotTaskPrioritySchema`、`BotTaskRecordSchema`、`BotTaskLinkSchema`、`BotTaskDeliverableSchema`、`BotTaskEventSchema`、`BotTaskDriftStateSchema`、`BotTaskTimelineCardDataSchema`，以及 DAG 环检测、`sortActiveTasksForPrompt`、`formatActiveBotTasksPromptBlock`（`2048 bytes` / `12` 条上限）纯函数。
   - 更新 `shared/bots.ts`：`BOT_CANONICAL_INSPECTOR_TABS` 与 `BotWorkbenchUiInspectorTabSchema` 增补 `"tasks"`（作为默认首 Tab 备选）；`BotRuntimeSummarySchema` 新增 `activeTaskCount` 与 `driftAlertTaskCount`（`.catch(0).default(0)`）。
   - 更新 `shared/settings.ts`（保持 `version: 1`）：扩展 `BotWorkbenchUiInspectorTabSchema` 支持 `"tasks"`。
   - 更新 `shared/bot-contracts.ts` 与 `shared/contracts.ts`：新增并导出 `team_collab.bots.tasks_list.request`、`team_collab.bots.task_get.request`、`team_collab.bots.task_create.request`、`team_collab.bots.task_update.request`、`team_collab.bots.task_link.request`、`team_collab.bots.task_dispatch.request` 与订阅 `team_collab.bots.tasks.events`；新增常量 `TEAM_COLLAB_TASK_ID_META_KEY` 与 `TEAM_COLLAB_BOT_TASK_TIMELINE_KIND`。
 
-- [ ] **P2-T2：`bots.sqlite` 幂等迁移与持久化方法（`server/bot-memory.ts`）**
+- [x] **P2-T2：`bots.sqlite` 幂等迁移与持久化方法（`server/bot-memory.ts`）**
   - 并行中的 Phase 1 已占用 `v5`（`bot_threads` 唯一主线程约束），合入主干后目标版本为 **`v6`**；本分支先行将 `BOT_MEMORY_SCHEMA_VERSION` 设为 `5` 并加注释说明“合并 Phase 1 (v5) 后 rebase 升至 `6`”，并在 `initializeSchema()` 启用 `PRAGMA journal_mode = WAL; synchronous = NORMAL; busy_timeout = 5000;`。
   - 100% 幂等创建 5 张新表（`bot_tasks`、`bot_task_dependencies`、`bot_task_links`、`bot_task_deliverables`、`bot_task_events`）及复合/部分索引，禁止依赖 `currentUserVersion === 4` 硬条件。
   - 使用 `PRAGMA table_info(...)` 幂等为 `bot_dispatches`、`bot_delegations`、`bot_trigger_runs` 增量增加 `task_id TEXT` 及辅助索引，并在 `BEGIN IMMEDIATE` 中提交 `PRAGMA user_version = ${BOT_MEMORY_SCHEMA_VERSION}`。
   - 调整 `deleteBotData(botId)`：将未终结任务软取消（`status='cancelled'`, `blocked_reason='Owner bot deleted'`），保留任务历史与跨 Bot 树不断链。
   - 实现 `BotMemoryStore` 事务级 CRUD、依赖读写、**`parentTaskId` 改挂时的环检/深度校验与同事务级联重算全部子孙节点 `root_task_id`**、链接去重绑定、交付物写入、事件审计与查询方法。
 
-- [ ] **P2-T3：统一任务域服务 `BotTaskService`（`server/bot-task-service.ts`）**
+- [x] **P2-T3：统一任务域服务 `BotTaskService`（`server/bot-task-service.ts`）**
   - 实现请求级原子鉴权（`canMemberViewBot` / `canMemberEditBot` / 团队协作写权限与转派双边检查，以及 **Bot 工具写边界：仅 `owner_bot_id === liveBot.id` 或具备目标 Bot 可见/委派权的 `requester_id === "bot:" + liveBot.id` 可写**）、`parentTaskId` 与 `dependsOn` 环路/深度（`<= 6`）拦截、`root_task_id` 级联重算、显式 `null` 清空字段语义。
   - 实现分页拉取 `paseo.agents.list`（兼容 `hasMore`/`nextCursor` 与 `hasNextPage`/`endCursor`，`2s` 短期快照缓存，禁调 `timeline.refetch()`）以只读映射执行态与未满足前置依赖。
   - 实现 `in_progress` 红色漂移待验收告警判定（含 15s 空闲宽限 / 60s 运行中 `"settling"` 防抖逻辑）。
   - 实现安全向 Bot 线程写入 `team-collab-bot-task-card` 时间线卡片（检测存活状态与 `timeline.append`）、内存事件总线推送 `team_collab.bots.tasks.events`、以及 `[Active Bot Tasks]` 上下文注入构建。
 
-- [ ] **P2-T4：`bot_task_*` 内置工具与派发/委派/Hook 自动补建**
+- [x] **P2-T4：`bot_task_*` 内置工具与派发/委派/Hook 自动补建**
   - 新增 `server/bot-task-tools.ts`：实现 `bot_task_list`、`bot_task_get`、`bot_task_create`、`bot_task_update`、`bot_task_link`，在 `server/bot-runtime.ts` 默认向托管 Bot 注入并受 `disabledTools` 管控。
   - 更新 `server/bot-tools.ts`：`bot_dispatch_agent` 与 `bot_handoff_workspace` 支持可选 `taskId`/`taskTitle`，缺省自动补建 Task、写 `bot_dispatches.task_id` 并同步返回 `taskId`。
   - 更新 `server/bot-delegation.ts`：`team_bot_delegate` 支持可选 `taskId`/`parentTaskId`，缺省自动补建关联 Task、写 `bot_delegations.task_id` 并在委派入站信封及 `[Bot Result]` 回调透传 `Task ID`。
@@ -33,17 +33,17 @@
   - 更新 `index.server.ts`：调整 `agent.create.before`、`agent.create.after`、`agent.turn.after`、`agent.close.after`、`agent.archive.after` 过滤顺序，识别由受管 Bot 线程调用原生 `create_agent`（覆盖 `background: true` 与 `background: false`）派生的子 Agent（按 `parentAgentId` / `labels["paseo.parent-agent-id"]`），去重后自动绑定或补建 Task（`native_create_agent_hook`），回写子 Agent `metadata["team-collab.task-id"]` 并在父线程插入任务卡片。
   - 更新 `server/bot-scheduler.ts`：定时/事件触发执行并生成交付物或派发任务时支持将 `task_id` 回写 `bot_trigger_runs.task_id`。
 
-- [ ] **P2-T5：Phase 2 服务端 RPC 与 Subscription 接线（`index.server.ts`）**
+- [x] **P2-T5：Phase 2 服务端 RPC 与 Subscription 接线（`index.server.ts`）**
   - 注册 Phase 2 新增 6 个 RPC handler 与 `team_collab.bots.tasks.events` 推送订阅。
   - 在 `BotRuntime.buildSummary` / `listBots` 汇总每个 Bot 的 `activeTaskCount` 与 `driftAlertTaskCount`（仅对可见 Bot 统计）。
 
-- [ ] **P2-T6：Phase 2 客户端双通道 UI 与实时联动**
+- [x] **P2-T6：Phase 2 客户端双通道 UI 与实时联动**
   - 新增 `client/bot-task-timeline-card.tsx` 并在 `index.client.tsx` 通过 `client.addTimelineRenderer` 注册（默认单行紧凑卡片、零嵌套 `<Pressable>`、展开显示详情与定位按钮）。
   - 新增 `client/bot-tasks-panel.tsx` 与 `client/bot-task-editor-modal.tsx`：接入 `BotWorkbenchScreen` 右侧 Inspector 首个 Tab `"tasks"`；支持筛选、搜索（带 `isComposing` 保护）、人工 CRUD、红色漂移待验收提示与快捷操作、以及「立即派给 Bot 执行」按钮。
   - 扩展 `client/host-registry.ts`：封装任务 RPC 调用、订阅监听与 `requestFocusBotTask` 聚焦总线，支持从聊天卡片或 `BotInboxSheet` 直达并高亮任务。
   - 同步更新 `client/locales/en.json` 与 `client/locales/zh-CN.json`（100% key 与插值对齐，无禁用黑话）。
 
-- [ ] **P2-T7：Phase 2 自动化测试**
+- [x] **P2-T7：Phase 2 自动化测试**
   - 新增/扩充服务端测试：覆盖 v0/v4/Phase-1 v5 幂等 SQLite 无损迁移与降级兼容性、删除 Bot 软取消、**`parentTaskId` 改挂环检/深度校验与同事务级联重算全部子孙 `root_task_id`**、**Bot 写权限边界（禁止无关 Bot 越权修改他人任务）**、DAG `dependsOn` 环拦截、显式 `null` 清空、`bot_task_*` 权限、派发/委派/交接自动补建与去重、原生 `create_agent`（覆盖 `background: true` 与 `background: false`）Hook 兜底、漂移判定与 15s/60s 防抖、`[Active Bot Tasks]` `2048 bytes` 截断排序。
   - 扩充客户端测试：`tests/native-styles.test.tsx` 纳入 `BotTaskTimelineCard` 与 `BotTasksPanel`（iOS/Android 双平台校验）、`tests/paseo-runtime-invariants.test.ts`（Icon 白名单与 `fontSize >= 10`）、`tests/sidebar-ui-i18n.test.ts` 与 `tests/server-entry.test.ts`。
 

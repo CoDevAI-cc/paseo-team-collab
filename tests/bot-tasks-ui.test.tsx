@@ -1,0 +1,790 @@
+import React, { act } from "react";
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import TestRenderer, { type ReactTestInstance } from "react-test-renderer";
+import { Pressable, StyleSheet } from "react-native";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as previewHost from "../preview/host.js";
+
+const toastMocks = vi.hoisted(() => ({
+  show: vi.fn(),
+  success: vi.fn(),
+  error: vi.fn(),
+  info: vi.fn(),
+}));
+
+type PreviewHostModule = typeof import("../preview/host.js");
+const hostModuleBox = vi.hoisted(() => ({ current: null as PreviewHostModule | null }));
+hostModuleBox.current = previewHost;
+
+const hostsOverrideBox = vi.hoisted(() => ({
+  current: null as ReadonlyArray<{ serverId: string; label: string }> | null,
+}));
+
+vi.mock("@getpaseo/plugin/client", async () => {
+  const utils = await import("./helpers/rnw-test-utils.js");
+  return utils.createBotUiClientMock({ hostModuleBox, hostsOverrideBox });
+});
+
+vi.mock("@getpaseo/plugin/client/ui", async () => {
+  const ReactMod = await import("react");
+  const RnMod = await import("react-native");
+  const utils = await import("./helpers/rnw-test-utils.js");
+  return utils.createBotUiComponentsMock(ReactMod, RnMod, toastMocks);
+});
+
+import { BotInboxSheet } from "../client/bot-inbox-sheet.js";
+import { BotTaskEditorModal } from "../client/bot-task-editor-modal.js";
+import { BotTaskTimelineCard } from "../client/bot-task-timeline-card.js";
+import { BotTasksPanel } from "../client/bot-tasks-panel.js";
+import { BotWorkbenchScreen, MAX_TOPBAR_BOT_ACTIONS } from "../client/bot-workbench-screen.js";
+import {
+  consumePendingFocusBotTask,
+  registerTeamCollabHost,
+  requestFocusBotTask,
+  resetTeamCollabHostRegistry,
+  type RegisterTeamCollabHostInput,
+} from "../client/host-registry.js";
+import {
+  resetSidebarPreferencesForTests,
+  updateBotWorkbenchInspectorTab,
+  updateSidebarPreferences,
+} from "../client/web.js";
+import {
+  TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
+  TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
+  type BotTaskRecord,
+} from "../shared/contracts.js";
+import {
+  capturePlatformAndWindow,
+  collectNativeViolations,
+  restorePlatformAndWindow,
+  SAMPLE_BOT_SUMMARY,
+  setPlatformOs,
+  TEST_BOT_THEME as TEST_THEME,
+} from "./helpers/rnw-test-utils.js";
+
+const PLATFORM_WINDOW_SNAPSHOT = capturePlatformAndWindow();
+
+function makeTask(overrides: Partial<BotTaskRecord> = {}): BotTaskRecord {
+  const taskId = overrides.taskId ?? "tsk_1";
+  return {
+    taskId,
+    rootTaskId: overrides.rootTaskId ?? taskId,
+    parentTaskId: null,
+    title: "Verify Checkout Release",
+    summary: "Run smoke checks and post PR status",
+    status: "pending",
+    priority: "normal",
+    ownerBotId: SAMPLE_BOT_SUMMARY.bot.id,
+    ownerBotName: SAMPLE_BOT_SUMMARY.bot.name,
+    requesterKind: "member",
+    requesterId: "jerry",
+    sourceThreadId: "thr_1",
+    sourceAgentId: "ag_bot_1",
+    sourceScheduleId: null,
+    sourceTriggerRunId: null,
+    openspecRef: null,
+    blockedReason: null,
+    acceptanceCriteria: [],
+    autoCreated: false,
+    autoCreateSource: null,
+    startedAt: null,
+    completedAt: null,
+    createdAt: "2026-12-18T08:00:00.000Z",
+    updatedAt: "2026-12-18T09:00:00.000Z",
+    dependsOn: [],
+    unmetDependencies: [],
+    links: [],
+    deliverables: [],
+    executionSummary: {
+      activeCount: 0,
+      terminalCount: 0,
+      failedCount: 0,
+      lastTerminalAt: null,
+      links: [],
+    },
+    driftState: "none",
+    driftReason: null,
+    ...overrides,
+  };
+}
+
+function collectText(node: ReactTestInstance): string {
+  return node.children
+    .map((child) => (typeof child === "string" ? child : collectText(child)))
+    .join(" ");
+}
+
+function makeBaseHostInput(
+  overrides: Partial<RegisterTeamCollabHostInput> = {},
+): RegisterTeamCollabHostInput {
+  return {
+    hostId: "m4",
+    assignWorkspace: async (workspaceId) => ({
+      workspaceId,
+      owner: null,
+      gitConfigured: true,
+      isWorktree: true,
+    }),
+    fetchSnapshot: async () => {
+      throw new Error("unused");
+    },
+    openUsageScreen: () => {},
+    openSettingsScreen: () => {},
+    ...overrides,
+  };
+}
+
+async function flushUi(rounds = 3): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+}
+
+describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workbench, Inbox", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    hostsOverrideBox.current = null;
+    restorePlatformAndWindow(PLATFORM_WINDOW_SNAPSHOT);
+    resetTeamCollabHostRegistry();
+    previewHost.resetPreviewHostState();
+    resetSidebarPreferencesForTests();
+    vi.restoreAllMocks();
+    toastMocks.show.mockClear();
+    toastMocks.error.mockClear();
+  });
+
+  it("renders BotTaskTimelineCard compactly without nested Pressables, expands detail, and triggers locate", async () => {
+    setPlatformOs("ios");
+    const locateCalls: Array<{ botId: string; taskId: string }> = [];
+
+    let renderer: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        <BotTaskTimelineCard
+          theme={TEST_THEME}
+          layout={{ compact: false, platform: "ios", width: 800, height: 600 } as never}
+          host={{ id: "m4", label: "m4" } as never}
+          agentId="ag_bot_1"
+          timestamp={new Date()}
+          hostId="m4"
+          onLocateTask={(botId, taskId) => {
+            locateCalls.push({ botId, taskId });
+          }}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
+            version: TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
+            data: {
+              taskId: "tsk_card_1",
+              rootTaskId: "tsk_card_1",
+              botId: "conductor-1",
+              title: "Deploy checkout patch",
+              action: "status_changed",
+              status: "blocked",
+              previousStatus: "in_progress",
+              priority: "high",
+              autoCreated: true,
+              summarySnippet: "Blocked waiting for migration review",
+              blockedReason: "DB lock active",
+              deliverablesPreview: [
+                {
+                  kind: "pr",
+                  label: "PR #55",
+                  ref: "https://git.acme.example/acme/checkout/pull/55",
+                },
+              ],
+              eventAt: "2026-12-18T10:15:00.000Z",
+            },
+          }}
+        />,
+      );
+    });
+
+    // Zero nested <Pressable> inside Pressable
+    const pressables = renderer!.root.findAll((n) => n.type === Pressable);
+    expect(pressables.length).toBe(2);
+    for (const p of pressables) {
+      const innerPressables = p.findAll((n) => n !== p && n.type === Pressable);
+      expect(innerPressables).toHaveLength(0);
+    }
+    expect(collectNativeViolations(renderer!.root)).toEqual([]);
+
+    // Collapsed by default: detail view not mounted
+    expect(
+      renderer!.root.findAll((n) => n.props?.testID === "bot-task-timeline-detail-tsk_card_1"),
+    ).toHaveLength(0);
+
+    // Click toggle Pressable -> reveals details
+    await act(async () => {
+      pressables[0]!.props.onPress();
+    });
+    const detail = renderer!.root.find(
+      (n) => n.props?.testID === "bot-task-timeline-detail-tsk_card_1",
+    );
+    expect(collectText(detail)).toContain("tsk_card_1");
+    expect(collectText(detail)).toContain("bots.tasksBlockedLabel");
+    expect(collectText(detail)).toContain("pull/55");
+
+    // Click locate Pressable -> calls onLocateTask
+    await act(async () => {
+      pressables[1]!.props.onPress();
+    });
+    expect(locateCalls).toEqual([{ botId: "conductor-1", taskId: "tsk_card_1" }]);
+  });
+
+  it("handles BotTasksPanel filters, search debounce, drift quick actions, two-step dependency confirm, read-only hiding, and loadSeq race protection", async () => {
+    setPlatformOs("ios");
+    const listCalls: Array<Record<string, unknown>> = [];
+    const updateCalls: Array<Record<string, unknown>> = [];
+    const dispatchCalls: Array<Record<string, unknown>> = [];
+    const switchedThreads: string[] = [];
+
+    const driftTask = makeTask({
+      taskId: "tsk_drift",
+      title: "Fix Staging Smoke",
+      status: "in_progress",
+      driftState: "needs_review",
+      driftReason: "execution_finished_unconfirmed",
+      sourceThreadId: "thr_drift",
+    });
+    const depBlockedTask = makeTask({
+      taskId: "tsk_deps",
+      title: "Deploy Production",
+      status: "pending",
+      unmetDependencies: [
+        {
+          taskId: "tsk_drift",
+          title: "Fix Staging Smoke",
+          status: "in_progress",
+          ownerBotId: "conductor-1",
+        },
+      ],
+    });
+
+    // Controlled deferred for first call to test loadSeqRef race protection
+    let resolveSlowFirst!: (val: {
+      hostId: string;
+      tasks: BotTaskRecord[];
+      counts: {
+        total: number;
+        active: number;
+        pending: number;
+        inProgress: number;
+        waiting: number;
+        blocked: number;
+        done: number;
+        cancelled: number;
+        driftAlert: number;
+      };
+      nextCursor: null;
+    }) => void;
+    let callSeq = 0;
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBotTasks: async (input) => {
+          callSeq += 1;
+          listCalls.push((input ?? {}) as Record<string, unknown>);
+          if (callSeq === 1) {
+            return await new Promise((resolve) => {
+              resolveSlowFirst = resolve;
+            });
+          }
+          if (input?.onlyDriftAlert) {
+            return {
+              hostId: "m4",
+              tasks: [driftTask],
+              counts: {
+                total: 2,
+                active: 2,
+                pending: 1,
+                inProgress: 1,
+                waiting: 0,
+                blocked: 0,
+                done: 0,
+                cancelled: 0,
+                driftAlert: 1,
+              },
+              nextCursor: null,
+            };
+          }
+          return {
+            hostId: "m4",
+            tasks: [driftTask, depBlockedTask],
+            counts: {
+              total: 2,
+              active: 2,
+              pending: 1,
+              inProgress: 1,
+              waiting: 0,
+              blocked: 0,
+              done: 0,
+              cancelled: 0,
+              driftAlert: 1,
+            },
+            nextCursor: null,
+          };
+        },
+        updateBotTask: async (input) => {
+          updateCalls.push(input as unknown as Record<string, unknown>);
+          return { ok: true, task: { ...driftTask, status: input.status ?? driftTask.status } };
+        },
+        dispatchBotTask: async (input) => {
+          dispatchCalls.push(input as unknown as Record<string, unknown>);
+          return {
+            ok: true,
+            task: { ...depBlockedTask, status: "in_progress" },
+            threadId: "thr_exec",
+            agentId: "ag_bot_1",
+          };
+        },
+      }),
+    );
+
+    let panelRenderer: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+          onSwitchToThread={(tid) => switchedThreads.push(tid)}
+        />,
+      );
+    });
+
+    // Switch filter immediately BEFORE slow call #1 settles
+    const driftFilterBtn = panelRenderer!.root.find(
+      (n) => n.props?.testID === "bot-tasks-filter-drift",
+    );
+    await act(async () => {
+      driftFilterBtn.props.onPress();
+    });
+    await flushUi();
+    expect(
+      panelRenderer!.root.findAll((n) => n.props?.testID === "bot-task-item-tsk_drift"),
+    ).toHaveLength(1);
+    expect(
+      panelRenderer!.root.findAll((n) => n.props?.testID === "bot-task-item-tsk_deps"),
+    ).toHaveLength(0);
+
+    // Resolve slow first response (contains BOTH tasks); stale response MUST be ignored!
+    await act(async () => {
+      resolveSlowFirst({
+        hostId: "m4",
+        tasks: [driftTask, depBlockedTask],
+        counts: {
+          total: 2,
+          active: 2,
+          pending: 1,
+          inProgress: 1,
+          waiting: 0,
+          blocked: 0,
+          done: 0,
+          cancelled: 0,
+          driftAlert: 1,
+        },
+        nextCursor: null,
+      });
+    });
+    await flushUi();
+    expect(
+      panelRenderer!.root.findAll((n) => n.props?.testID === "bot-task-item-tsk_deps"),
+    ).toHaveLength(0);
+
+    // Test drift quick actions: Mark Done + Open Thread
+    const openThreadBtn = panelRenderer!.root.find(
+      (n) => n.props?.testID === "bot-task-open-thread-tsk_drift",
+    );
+    await act(async () => {
+      openThreadBtn.props.onPress();
+    });
+    expect(switchedThreads).toEqual(["thr_drift"]);
+
+    const markDoneBtn = panelRenderer!.root.find(
+      (n) => n.props?.testID === "bot-task-drift-done-tsk_drift",
+    );
+    await act(async () => {
+      await markDoneBtn.props.onPress();
+    });
+    await flushUi();
+    expect(updateCalls[0]).toEqual(
+      expect.objectContaining({
+        taskId: "tsk_drift",
+        status: "done",
+      }),
+    );
+
+    // Switch back to active filter and test Dispatch two-step force confirm on unmet dependencies
+    const activeFilterBtn = panelRenderer!.root.find(
+      (n) => n.props?.testID === "bot-tasks-filter-active",
+    );
+    await act(async () => {
+      activeFilterBtn.props.onPress();
+    });
+    await flushUi();
+    const dispatchBtn = panelRenderer!.root.find(
+      (n) => n.props?.testID === "bot-task-dispatch-btn-tsk_deps",
+    );
+    await act(async () => {
+      dispatchBtn.props.onPress();
+    });
+    // Inline confirm banner shown; dispatch NOT sent yet
+    expect(dispatchCalls).toHaveLength(0);
+    const forceYesBtn = panelRenderer!.root.find(
+      (n) => n.props?.testID === "bot-task-force-confirm-yes-tsk_deps",
+    );
+    await act(async () => {
+      await forceYesBtn.props.onPress();
+    });
+    await flushUi();
+    expect(dispatchCalls[0]).toEqual(
+      expect.objectContaining({
+        taskId: "tsk_deps",
+        ignoreDependencies: true,
+      }),
+    );
+    expect(switchedThreads).toContain("thr_exec");
+
+    // Search debounce test
+    vi.useFakeTimers();
+    const searchInput = panelRenderer!.root.find(
+      (n) => n.props?.testID === "bot-tasks-search-input",
+    );
+    await act(async () => {
+      searchInput.props.onChangeText("Smoke");
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(220);
+    });
+    await flushUi();
+    expect(listCalls.some((c) => c.search === "Smoke")).toBe(true);
+    vi.useRealTimers();
+
+    // Read-only view omits ALL mutation controls
+    await act(async () => {
+      panelRenderer!.update(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId={null}
+          canEdit={false}
+        />,
+      );
+    });
+    await flushUi();
+    expect(
+      panelRenderer!.root.findAll((n) => n.props?.testID === "bot-tasks-new-btn"),
+    ).toHaveLength(0);
+    expect(
+      panelRenderer!.root.findAll((n) => n.props?.testID === "bot-task-dispatch-btn-tsk_deps"),
+    ).toHaveLength(0);
+    expect(
+      panelRenderer!.root.findAll((n) => n.props?.testID === "bot-task-edit-btn-tsk_deps"),
+    ).toHaveLength(0);
+    expect(
+      panelRenderer!.root.findAll((n) => n.props?.testID === "bot-task-drift-done-tsk_drift"),
+    ).toHaveLength(0);
+  });
+
+  it("submits create as pending and passes explicit null when clearing nullable fields in BotTaskEditorModal", async () => {
+    setPlatformOs("ios");
+    const createCalls: Array<Record<string, unknown>> = [];
+    const updateCalls: Array<Record<string, unknown>> = [];
+
+    const secBot = { ...SAMPLE_BOT_SUMMARY.bot, id: "sec-bot", name: "Security Bot" };
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBots: async () => ({
+          hostId: "m4",
+          bots: [SAMPLE_BOT_SUMMARY, { ...SAMPLE_BOT_SUMMARY, bot: secBot }],
+        }),
+        createBotTask: async (input) => {
+          createCalls.push(input as unknown as Record<string, unknown>);
+          return { ok: true, task: makeTask({ taskId: "tsk_new_1", title: input.title }) };
+        },
+        updateBotTask: async (input) => {
+          updateCalls.push(input as unknown as Record<string, unknown>);
+          return { ok: true, task: makeTask({ taskId: input.taskId }) };
+        },
+      }),
+    );
+
+    // 1. Create mode defaults status = "pending"
+    let modalRenderer: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      modalRenderer = TestRenderer.create(
+        <BotTaskEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+        />,
+      );
+    });
+    await flushUi();
+    expect(
+      modalRenderer!.root.findAll((n) => n.props?.testID === "bot-task-editor-status-pending"),
+    ).toHaveLength(0);
+
+    await act(async () => {
+      modalRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-editor-title-input")
+        .props.onChangeText("Manual Task");
+    });
+    await act(async () => {
+      await modalRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-editor-submit-btn")
+        .props.onPress();
+    });
+    await flushUi();
+    expect(createCalls[0]).toEqual(
+      expect.objectContaining({
+        title: "Manual Task",
+        status: "pending",
+        ownerBotId: "conductor-1",
+      }),
+    );
+
+    // 2. Edit mode: clear blockedReason, openspecRef, parentTaskId and reassign ownerBotId -> explicit null sent
+    const editingTask = makeTask({
+      taskId: "tsk_edit_1",
+      status: "blocked",
+      parentTaskId: "tsk_parent",
+      blockedReason: "Waiting approval",
+      openspecRef: "feat-alpha",
+    });
+    await act(async () => {
+      modalRenderer!.update(
+        <BotTaskEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          editingTask={editingTask}
+        />,
+      );
+    });
+    await flushUi();
+
+    await act(async () => {
+      modalRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-editor-parent-input")
+        .props.onChangeText("");
+      modalRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-editor-blocked-input")
+        .props.onChangeText("");
+      modalRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-editor-openspec-input")
+        .props.onChangeText("");
+      modalRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-editor-status-in_progress")
+        .props.onPress();
+      modalRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-editor-owner-sec-bot")
+        .props.onPress();
+    });
+    await act(async () => {
+      await modalRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-editor-submit-btn")
+        .props.onPress();
+    });
+    await flushUi();
+
+    expect(updateCalls[0]).toEqual(
+      expect.objectContaining({
+        taskId: "tsk_edit_1",
+        status: "in_progress",
+        ownerBotId: "sec-bot",
+        parentTaskId: null,
+        blockedReason: null,
+        openspecRef: null,
+      }),
+    );
+  });
+
+  it("opens BotWorkbenchScreen on tasks tab by default, honors persisted tab, reacts to requestFocusBotTask, keeps MAX_TOPBAR_BOT_ACTIONS=4, and routes from BotInboxSheet drift items", async () => {
+    setPlatformOs("ios");
+    resetSidebarPreferencesForTests();
+
+    const driftTask = makeTask({
+      taskId: "tsk_wb_drift",
+      title: "Review Nightly Failure",
+      status: "in_progress",
+      driftState: "needs_review",
+      driftReason: "execution_failed_or_closed",
+    });
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBots: async () => ({
+          hostId: "m4",
+          bots: [
+            {
+              ...SAMPLE_BOT_SUMMARY,
+              activeTaskCount: 1,
+              driftAlertTaskCount: 1,
+            },
+          ],
+        }),
+        getBot: async () => ({
+          found: true,
+          summary: {
+            ...SAMPLE_BOT_SUMMARY,
+            activeTaskCount: 1,
+            driftAlertTaskCount: 1,
+          },
+        }),
+        readBotBrain: async () => ({
+          bot: SAMPLE_BOT_SUMMARY.bot,
+          hostId: "m4",
+          canEdit: true,
+          soulMarkdown: "# Soul",
+          coreMemoryMarkdown: "- Check CI",
+          coreMemoryBytes: 10,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          threads: SAMPLE_BOT_SUMMARY.threads,
+          archivedThreads: [],
+          evolutionProposals: [],
+          skills: [],
+          recentRuns: [],
+        }),
+        listBotTasks: async () => ({
+          hostId: "m4",
+          tasks: [driftTask],
+          counts: {
+            total: 1,
+            active: 1,
+            pending: 0,
+            inProgress: 1,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            driftAlert: 1,
+          },
+          nextCursor: null,
+        }),
+        getBotInbox: async () => ({
+          hostId: "m4",
+          needsInput: [],
+          pendingEvolution: [],
+          activities: [],
+        }),
+      }),
+    );
+
+    // 1. Opening inspector on a new bot defaults to "tasks" tab
+    updateSidebarPreferences({ botWorkbenchInspectorOpen: true });
+    let wbRenderer: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      wbRenderer = TestRenderer.create(
+        <BotWorkbenchScreen
+          theme={TEST_THEME}
+          layout={{ compact: false, platform: "ios", width: 1280, height: 800 } as never}
+          host={{ id: "m4", label: "m4" } as never}
+          params={{ hostId: "m4", botId: "conductor-1", actorMemberId: "jerry" }}
+          navigation={{ openWorkspace: () => {}, openAgent: () => {} } as never}
+        />,
+      );
+    });
+    await flushUi();
+
+    expect(MAX_TOPBAR_BOT_ACTIONS).toBe(4);
+    const topbarRow = wbRenderer!.root.find(
+      (n) => n.props?.testID === "bot-workbench-topbar-bot-actions",
+    );
+    expect(topbarRow.children.length).toBeLessThanOrEqual(4);
+    expect(wbRenderer!.root.findAll((n) => n.props?.testID === "bot-tasks-panel")).toHaveLength(1);
+    expect(
+      wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-inspector-drift-dot"),
+    ).toHaveLength(1);
+
+    // 2. Persisted inspectorTabByBot wins over default; closed inspector + requestFocusBotTask auto-opens on "tasks" & highlights task
+    updateBotWorkbenchInspectorTab("m4:conductor-1", "memory");
+    updateSidebarPreferences({ botWorkbenchInspectorOpen: false });
+    await act(async () => {
+      wbRenderer!.unmount();
+    });
+    await act(async () => {
+      wbRenderer = TestRenderer.create(
+        <BotWorkbenchScreen
+          theme={TEST_THEME}
+          layout={{ compact: false, platform: "ios", width: 1280, height: 800 } as never}
+          host={{ id: "m4", label: "m4" } as never}
+          params={{ hostId: "m4", botId: "conductor-1", actorMemberId: "jerry" }}
+          navigation={{ openWorkspace: () => {}, openAgent: () => {} } as never}
+        />,
+      );
+    });
+    await flushUi();
+    expect(wbRenderer!.root.findAll((n) => n.props?.testID === "bot-tasks-panel")).toHaveLength(0);
+
+    await act(async () => {
+      requestFocusBotTask({ hostId: "m4", botId: "conductor-1", taskId: "tsk_wb_drift" });
+    });
+    await flushUi();
+    expect(wbRenderer!.root.findAll((n) => n.props?.testID === "bot-tasks-panel")).toHaveLength(1);
+    const highlighted = wbRenderer!.root.find(
+      (n) => n.props?.testID === "bot-task-item-tsk_wb_drift",
+    );
+    const flatStyle = StyleSheet.flatten(highlighted.props.style) as Record<string, unknown>;
+    expect(flatStyle.backgroundColor).toBe(TEST_THEME.colors.surface2);
+    expect(consumePendingFocusBotTask("m4", "conductor-1")).toBe("tsk_wb_drift");
+
+    // 3. BotInboxSheet fetches drift tasks and opens target workbench on tasks tab + highlights
+    const openedTargets: Array<Record<string, unknown>> = [];
+    let inboxRenderer: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      inboxRenderer = TestRenderer.create(
+        <BotInboxSheet
+          open
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          actorMemberId="jerry"
+          summaries={[SAMPLE_BOT_SUMMARY]}
+          pinnedBotKeys={[]}
+          botOrder={[]}
+          activeBot={null}
+          scopeFilter="all"
+          onChangeScopeFilter={() => {}}
+          alertSignature="sig-1"
+          onOpenTarget={(params) => openedTargets.push(params)}
+          onTogglePin={() => {}}
+          onMoveBot={() => {}}
+          onOpenMenu={() => {}}
+          onCreateBot={() => {}}
+        />,
+      );
+    });
+    await flushUi();
+
+    const driftInboxCard = inboxRenderer!.root.find(
+      (n) => n.props?.testID === "bot-inbox-drift-task-tsk_wb_drift",
+    );
+    await act(async () => {
+      driftInboxCard.props.onPress();
+    });
+    expect(openedTargets[0]).toEqual(
+      expect.objectContaining({
+        hostId: "m4",
+        botId: "conductor-1",
+        inspectorTab: "tasks",
+        focusTaskId: "tsk_wb_drift",
+      }),
+    );
+    void reg;
+  });
+});
