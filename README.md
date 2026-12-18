@@ -26,7 +26,13 @@
 > **Live Interactive Sandbox (No Install Required):** [Open the Acme Corp Preview](https://codevai-cc.github.io/paseo-team-collab/) (100% fictional dataset).
 
 <p align="center">
-  <img src="assets/screenshots/bots-workbench.png" width="760" alt="Team Collab & Bots 5-Tab Workbench showcasing multi-bot delegation, FTS5 memory recall, and Capabilities panel">
+  <img src="assets/screenshots/bots-workbench.png" width="760" alt="Team Collab & Bots Workbench showcasing multi-bot delegation, structured Tasks inspector, and Capabilities panel">
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/bot-graph-topology.png" width="380" alt="3-tier Bot Collaboration Topology Graph with dynamic dual-layer edges and +N archived folding">
+  &nbsp;
+  <img src="assets/screenshots/bot-graph-flow.png" width="380" alt="Root-Task Flow DAG with Bot swimlanes, dependency status, blockers, and deliverables">
 </p>
 
 <p align="center">
@@ -51,7 +57,7 @@
 
 ## Core Capabilities
 
-1. **Autonomous Team Bots & Multi-Bot Orchestration (`BotDock`, `ThreadPicker`, `InboxSheet` & 5-Tab Workbench)**: Host persistent personal and team-shared bots across connected daemons—each with its own `SOUL.md`, `AGENTS.md`, inherited member/team profiles + local `USER.md`, read-only `knowledge/`, layered FTS5 + Mem0 memory, host/private `SKILL.md` packages, MCP bindings, timezone-aware schedules/event triggers (`bot_manage_schedule` with optional IANA `timezone`, `effectiveTimezone`, and offset-aware `nextRunAt`), outbound webhooks, and budget circuit-breakers. Optimize prompts across all 5 layers via `AgentTextAssist` (injecting sibling layers to avoid duplication, distinguishing shared profiles from `bot_user_override`, plus a collapsible `AGENTS.md` editor in Bot Editor) and run v3 periodic learning with human-approved 4-target evolution proposals (`soul` / `agents` / `private_skill` / `knowledge`, automatic and one-click legacy prompt refresh, no-op/duplicate proposal guards, and expandable full-Markdown review). Includes a `harness-curator` seed template (`server/bot-templates/harness-curator/` with `trace-diagnosis`, `harness-propose`, `regression-eval` 36-task suite + checkers, and `pareto-select`) plus curator-grade read-only tools (`bot_usage_turns`, `bot_usage_summary` with `groupBy="bot"`, 500-item `bot_audit_recent` / untruncated `bot_recent_work_digest` with `turnId`, and foreground `bot_dispatch_agent` create `background: false`). Orchestrate multi-bot delegation (`@cto`, `@ops`) with approval verdicts (`VERDICT: APPROVE` / `REVISE` / `ESCALATE_TO_USER`) and depth guards, manage conversations via `BotDock`, `ThreadPicker`, and `InboxSheet`, keep `botWorkbenchUi` state persisted across reopens (last active thread, LRU-50 drafts, inspector tab, split width), and jump directly to the underlying native agent chat.
+1. **Autonomous Team Bots, Structured Tasks & Collaboration Graph (`BotDock`, `ThreadPicker`, `InboxSheet` & `team-collab-bot-graph`)**: Host persistent personal and team-shared bots across connected daemons—each with `SOUL.md`, `AGENTS.md`, inherited/local `USER.md`, read-only `knowledge/`, layered FTS5 + Mem0 memory, host/private `SKILL.md` packages, MCP bindings, timezone-aware triggers (`bot_manage_schedule` with optional IANA `timezone`), webhooks, and budget guardrails. Track structured tasks in `bots.sqlite` (`Tasks` inspector tab, `bot_task_*` tools, auto-creation on multi-step work/`bot_dispatch_agent`/`bot_handoff_workspace`/`team_bot_delegate`/`agent.create.after`, compact `[Active Bot Tasks]` prompt injection, inline `BotTaskTimelineCard` updates, and fact-vs-business drift review alerts). Visualize cross-member/trigger/bot/workspace collaboration in **Global Topology** (3-tier canvas, pure dynamic active + toggleable 30-day history `Bot <-> Bot` edges, `+N archived` folding, and in-drawer `InPlacePermissionPanel` approvals) and **Task Flow DAG** (Kahn-layered Bot swimlanes/trees bidirectionally linked to topology subgraphs). Includes the 5-layer cross-layer AI text optimizer, v3 periodic learning with 4-target evolution proposals, `harness-curator` seed template, and observability tools (`bot_usage_turns`, `bot_usage_summary`, `bot_audit_recent`, `bot_recent_work_digest`), plus multi-bot delegation (`@cto`, `@ops`) and device-persisted `botWorkbenchUi` + `botGraphShowHistory30d` preferences.
 2. **Workspace Ownership and Worktree Enforcement**: Stores member or `system-bot` ownership in `team-collab.owner` metadata. When `enforceWorktreeOnCreate` is enabled, creating a workspace in a local Git main checkout with existing commits is converted into an isolated `worktree`, and child agents inherit the workspace owner.
 3. **Git Worktree Credential Isolation and Environment Injection**: Enables `extensions.worktreeConfig` when binding a member to a worktree so identity and credential routing are scoped to that worktree without altering the main repository. On `agent.open.before`, injects `GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `GH_TOKEN`, `GITEA_TOKEN`, `GITLAB_TOKEN`, and the per-member `tea` CLI shim `PATH`.
 4. **Unclaimed Workspace Commit Protection**: When `blockUnclaimedGitCommitPush` is enabled, unclaimed workspaces and disallowed shared main checkouts append guard instructions to interactive sessions and deny `git commit`, `git push`, `gh pr create`, and `tea pr create` requests during `agent.permission.before`.
@@ -127,7 +133,8 @@ For step-by-step operational details, policy defaults, and multi-host data stora
   - `/handoff [@member | @team:<slug>] [note]`: Hand off the current workspace to a member or team pool; invoke without arguments to open the Handoff Panel.
 - **Workspace and File Panels**: Adds the workspace Handoff Panel (`team-collab-handoff`) and associates `HANDOFF.md` with the file panel (`team-collab-handoff-file`).
 - **Command Center Shortcuts**:
-  - `team-collab-open-bots`: Open the Team Bots 5-Tab Workbench (`team-bots`)
+  - `team-collab-open-bots`: Open the Team Bots Workbench (`team-collab-bot-workbench`)
+  - `team-collab-open-bot-graph`: Open the Bot Collaboration Topology & Task Flow Graph (`team-collab-bot-graph`)
   - `team-collab-open-usage`: Open the Team Hub (defaults to Live Triage and Usage Ledger at `team-usage`)
   - `team-collab-open-board`: Open the Multi-Team Flow Board (`team-usage?tab=board`)
   - `team-collab-open-audit`: Open the Security and Permission Audit Log (`team-usage?tab=audit`)

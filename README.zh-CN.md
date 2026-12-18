@@ -26,7 +26,13 @@
 > **在线交互式预览（免安装）：** [打开 Acme Corp 虚构演示沙盒](https://codevai-cc.github.io/paseo-team-collab/)（全脱敏虚构数据）。
 
 <p align="center">
-  <img src="assets/screenshots/bots-workbench.png" width="760" alt="Team Collab & Bots 5-Tab 工作台，展示多 Bot 委派协同、FTS5 记忆检索与 Capabilities 面板">
+  <img src="assets/screenshots/bots-workbench.png" width="760" alt="Team Collab & Bots 工作台，展示结构化任务清单、多 Bot 委派协同与 Capabilities 面板">
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/bot-graph-topology.png" width="380" alt="三层 Bot 全局协同拓扑图，展示动态双层协作边与 +N 已归档折叠">
+  &nbsp;
+  <img src="assets/screenshots/bot-graph-flow.png" width="380" alt="根任务横向推进 DAG，展示 Bot 泳道、依赖阻塞状态与交付物">
 </p>
 
 <p align="center">
@@ -51,7 +57,7 @@
 
 ## 核心能力
 
-1. **自主 Team Bots 与多 Bot 协同编排（`BotDock`、`ThreadPicker`、`InboxSheet` 与 5-Tab 工作台）**：跨宿主机托管个人与团队共享 Bot，每个 Bot 拥有独立 `SOUL.md`、`AGENTS.md`、继承成员/团队画像与局部 `USER.md`、只读 `knowledge/`、FTS5 + Mem0 分层记忆、宿主机/私有 `SKILL.md` 技能包、MCP 绑定、支持 IANA 时区的定时与事件触发器（`bot_manage_schedule` 支持 `timezone`、`effectiveTimezone` 与带偏移 `nextRunAt`）、外发 Webhook 及预算熔断护栏。内置五层跨层感知 AI 文本优化（`AgentTextAssist` 按层注入关联上下文防止内容重复，区分共享画像与 `bot_user_override` 局部覆写，并在 Bot 编辑器提供可折叠 `AGENTS.md` 面板）以及 v3 定期复盘与 4 目标人工审批进化提案（`soul` / `agents` / `private_skill` / `knowledge`，支持旧模板自动/一键升级、空改动与重复提案拦截及长提案展开全文审阅），同时提供 `harness-curator` 种子模板（`server/bot-templates/harness-curator/`，含 `trace-diagnosis`、`harness-propose`、`regression-eval` 36 题回归集与 checkers、`pareto-select`）及配套可观测工具（`bot_usage_turns`、`bot_usage_summary` `groupBy="bot"`、上限 500 的 `bot_audit_recent` / 解除截断并带 `turnId` 的 `bot_recent_work_digest`，以及 `bot_dispatch_agent` 创建强制前台 `background: false`）。支持多 Bot 委派（`@cto`、`@ops`）与审核裁决协议（`VERDICT: APPROVE` / `REVISE` / `ESCALATE_TO_USER`）和深度守卫；通过 `BotDock`、`ThreadPicker`、`InboxSheet` 统一调度，提供 `botWorkbenchUi` 设备持久化（上次活跃话题、LRU-50 草稿、Inspector Tab、分栏宽度）以及 `⋯` 菜单直达原生 Agent 会话。
+1. **自主 Team Bots、结构化任务清单与协作拓扑图（`BotDock`、`ThreadPicker`、`InboxSheet` 与 `team-collab-bot-graph`）**：跨宿主机托管个人与团队共享 Bot，每个 Bot 拥有独立 `SOUL.md`、`AGENTS.md`、继承/局部 `USER.md`、只读 `knowledge/`、FTS5 + Mem0 分层记忆、技能包、MCP 绑定、支持 IANA 时区的定时/事件触发（`bot_manage_schedule`）、外发 Webhook 与预算熔断护栏。基于 `bots.sqlite` 统一管理结构化任务（工作台默认 `Tasks` Tab、`bot_task_*` 工具、多步与派发/委派/交接/子代理创建自动补建、精简 `[Active Bot Tasks]` 上下文注入、线程紧凑卡片与执行态/业务态红色漂移告警）；通过 **全局协同拓扑图**（三层画布、纯动态活跃实线与近 30 天历史虚线、`+N 已归档` 折叠与抽屉内 `InPlacePermissionPanel` 原地审批）与 **任务推进图**（Kahn 分层 Bot 泳道/任务树与拓扑高亮双向联动）可视化全链路协作，并内置五层文本优化、v3 定期进化、`harness-curator` 模板及设备级持久化 `botWorkbenchUi` / `botGraphShowHistory30d`。
 2. **工作区身份归属与 Worktree 强制隔离**：通过 `team-collab.owner` 元数据标记成员或 `system-bot` 归属；开启 `enforceWorktreeOnCreate` 后，在已有提交的本地 Git 主检出目录创建工作区时自动转换为独立 `worktree`，并由工作区内新建子代理继承归属。
 3. **Git Worktree 凭据隔离与环境变量注入**：绑定成员至 Worktree 时启用 `extensions.worktreeConfig`，仅向该 Worktree 写入身份与凭据路由配置，不污染主仓库；会话启动（`agent.open.before`）按归属成员注入 `GIT_AUTHOR_*`、`GIT_COMMITTER_*`、`GH_TOKEN`、`GITEA_TOKEN`、`GITLAB_TOKEN` 及 `tea` CLI 包装器 `PATH`。
 4. **未认领工作区提交防护**：开启 `blockUnclaimedGitCommitPush` 后，未认领工作区及默认禁止直接提交的共享主检出目录会在交互式会话追加系统提示约束，并在 `agent.permission.before` 拦截 `git commit`、`git push`、`gh pr create` 与 `tea pr create`。
@@ -127,7 +133,8 @@ paseo plugin ls
   - `/handoff [@member | @team:<slug>] [note]`：原地将当前工作区交接给成员或团队待领池；不带参数时直接打开交接面板。
 - **工作区与文件面板**：工作区内提供交接面板（`team-collab-handoff`），打开 `HANDOFF.md` 时自动关联文件视图（`team-collab-handoff-file`）。
 - **命令中心快捷入口**：
-  - `team-collab-open-bots`：打开 Team Bots 5-Tab 工作台（`team-bots`）
+  - `team-collab-open-bots`：打开 Team Bots 工作台（`team-collab-bot-workbench`）
+  - `team-collab-open-bot-graph`：打开 Bot 全局协同拓扑与任务推进图（`team-collab-bot-graph`）
   - `team-collab-open-usage`：打开团队中枢（默认进入实时分诊与用量台账 `team-usage`）
   - `team-collab-open-board`：直达多团队流转看板（`team-usage?tab=board`）
   - `team-collab-open-audit`：直达安全与权限审计页（`team-usage?tab=audit`）

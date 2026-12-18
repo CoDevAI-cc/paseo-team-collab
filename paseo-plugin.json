@@ -14,6 +14,8 @@
   "icon": "assets/logo.png",
   "media": [
     "assets/screenshots/bots-workbench.png",
+    "assets/screenshots/bot-graph-topology.png",
+    "assets/screenshots/bot-graph-flow.png",
     "assets/screenshots/sidebar.png",
     "assets/screenshots/flow-board.png",
     "assets/screenshots/handoff-panel.png",

@@ -129,17 +129,20 @@
   - 支持项目作用域白名单（`allowedProjectKeys`）、写工具策略（`confirm` 需人工确认 / `auto`）、日费用上限与每小时自动唤醒上限，超限自动熔断并在工作台提供一键 **恢复运行**。
 - **Harness Curator 种子模板（`server/bot-templates/harness-curator/`）**：
   - 启用周级 Harness 评测与提案闭环时，在 `BotDock` 新建团队 Bot（开启 `orchestration`、`ops`、`notify` 工具组；跨 Bot 巡检可保持 `allowedProjectKeys: []`），将 `server/bot-templates/harness-curator/` 下的 `SOUL.md`、`AGENTS.md` 与 `skills/`（含 `trace-diagnosis`、`harness-propose`、`regression-eval` 36 题回归集与 checkers、`pareto-select`）复制到 `<PASEO_HOME>/plugin-data/team-collab/bots/<botId>/`，再通过 `bot_manage_schedule` 配置每周定时巡检即可。
+- **结构化任务清单（`Tasks` Tab）、协同拓扑图与任务推进图**：
+  - **Bot Task List（`Tasks` Tab 与 `bot_task_*` 工具）**：工作台默认首 Tab 为 `Tasks`，集中展示该 Bot 的结构化任务（业务态与实时 Agent 执行态分离，执行已结束但业务仍为进行中时显示红色待验收告警）。单轮简单问答不建单；多步需求或调用 `bot_dispatch_agent`、`bot_handoff_workspace`、`team_bot_delegate` 及受管 Bot 调起原生子 Agent（`agent.create.after`）未传 `taskId` 时自动补建并同步渲染线程单行卡片；每次会话注入至多 12 条 / 2048 bytes 精简活跃任务摘要；人工可随时在面板新建、编辑、转派、结单或点击「立即派给 Bot 执行」。
+  - **全局协同拓扑图与任务推进图（`team-collab-bot-graph`）**：可从 `BotDock`、Bot `Tasks` 工具栏、`team-usage` 顶栏或命令中心（`team-collab-open-bot-graph`）打开。**全局协同拓扑图**按三层（成员与触发器 → Bots → 工作区与 Agents）展示纯动态双层 `Bot ↔ Bot` 协作连线（当前活跃实线 + 可一键开关并设备级持久化 `botGraphShowHistory30d` 的近 30 天历史虚线），自动将已归档 Agent 折叠为 `+N 已归档` 计数徽章，点击可在右侧抽屉原地处理 `pending permission` 审批并直跳会话或工作区；**任务推进图**按单根任务切换 Bot 泳道或 DAG 树，清晰呈现子任务拆解、依赖满足情况、耗时、阻塞原因与交付物，并与拓扑子图双向联动。图谱接口严格按调用成员过滤私有 Bot 隐私边界。
 - **工作台状态记忆与原生会话直达**：
-  - 设备偏好 `sidebar-device-prefs` 自动记住每个 Bot 上次活跃话题、未发送草稿（LRU-50）、Inspector Tab 与桌面分栏宽度。
+  - 设备偏好 `sidebar-device-prefs` 自动记住每个 Bot 上次活跃话题、未发送草稿（LRU-50）、Inspector Tab、桌面分栏宽度以及 `botGraphShowHistory30d` 开关。
   - 当前会话的模型与权限切换直接使用内嵌原生 `<AgentChat>` 控件，Bot 默认配置在顶栏模型徽标或 Inspector 中调整，并可通过 `⋯` 菜单一键跳转原生 Agent 会话（`+ Bot` 挂载仅用于人类 Agent 会话）。
 
 ## 9. 数据归属与存储位置
 
-| 作用域                   | 存储路径                                                        | 存储内容                                                                                |
-| :----------------------- | :-------------------------------------------------------------- | :-------------------------------------------------------------------------------------- |
-| **宿主机级（插件设置）** | Paseo `host` 设置（`team-collab`）                              | 成员名录（非密钥字段）、策略开关、保留周期、日预算阈值。                                |
-| **宿主机级（凭据文件）** | `<PASEO_HOME>/plugin-data/team-collab/secrets.json`（`0600`）   | 成员 Git 凭据以及 Bot Webhook / MCP 密钥（`botSecrets`，永不明文返回）。                |
-| **宿主机级（SQLite）**   | `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite`（`0600`）   | 单轮用量（含 `bot:<id>`）、日汇总、交接事件、批注、预算告警与审计事件。                 |
-| **宿主机级（Bots）**     | `<PASEO_HOME>/plugin-data/team-collab/bots/`（`0600` / `0700`） | `bots-registry.json`、`bots.sqlite`（线程、FTS5 记忆、触发记录）及私有目录。            |
-| **宿主机级（共享视图）** | `<PASEO_HOME>/plugin-data/team-collab/saved-views.json`         | 团队共享的侧边栏命名保存视图。                                                          |
-| **设备级（当前客户端）** | Paseo `device` 设置（`sidebar-device-prefs`）与本地状态         | 当前身份视角、`languageOverride`、侧边栏分组/密度/置顶偏好以及 Bot Dock 排序/折叠状态。 |
+| 作用域                   | 存储路径                                                        | 存储内容                                                                                         |
+| :----------------------- | :-------------------------------------------------------------- | :----------------------------------------------------------------------------------------------- |
+| **宿主机级（插件设置）** | Paseo `host` 设置（`team-collab`）                              | 成员名录（非密钥字段）、策略开关、保留周期、日预算阈值。                                         |
+| **宿主机级（凭据文件）** | `<PASEO_HOME>/plugin-data/team-collab/secrets.json`（`0600`）   | 成员 Git 凭据以及 Bot Webhook / MCP 密钥（`botSecrets`，永不明文返回）。                         |
+| **宿主机级（SQLite）**   | `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite`（`0600`）   | 单轮用量（含 `bot:<id>`）、日汇总、交接事件、批注、预算告警与审计事件。                          |
+| **宿主机级（Bots）**     | `<PASEO_HOME>/plugin-data/team-collab/bots/`（`0600` / `0700`） | `bots-registry.json`、`bots.sqlite`（线程、结构化任务与关联表、FTS5 记忆、触发记录）及私有目录。 |
+| **宿主机级（共享视图）** | `<PASEO_HOME>/plugin-data/team-collab/saved-views.json`         | 团队共享的侧边栏命名保存视图。                                                                   |
+| **设备级（当前客户端）** | Paseo `device` 设置（`sidebar-device-prefs`）与本地状态         | 当前身份视角、`languageOverride`、侧边栏分组/密度/置顶偏好以及 Bot Dock 排序/折叠状态。          |
