@@ -2472,10 +2472,16 @@ export default function contribute(
   const removeAgentCreateAfter = server.addHook("agent.create.after", async (payload, ctx) => {
     capturePaseo(ctx?.paseo);
     if (!payload.agent) return;
+    const rawLabels = (payload.agent as { labels?: Record<string, unknown> }).labels;
+    const hasParentAgentId = Boolean(
+      payload.agent.parentAgentId?.trim() ||
+        (typeof rawLabels?.["paseo.parent-agent-id"] === "string" &&
+          rawLabels["paseo.parent-agent-id"].trim()),
+    );
     if (
       isInternalOptimizerAgentRecord(payload.agent) ||
-      isManagedBotMetadata(payload.agent.metadata) ||
-      namingManager.isInternalAgent(payload.agent)
+      namingManager.isInternalAgent(payload.agent) ||
+      (isManagedBotMetadata(payload.agent.metadata) && !hasParentAgentId)
     ) {
       return;
     }
@@ -2491,7 +2497,7 @@ export default function contribute(
       },
       ctx?.paseo,
     );
-    if (payload.agent.background) {
+    if (payload.agent.background || isManagedBotMetadata(payload.agent.metadata)) {
       return;
     }
     triageMonitor.markAgentLive(payload.agent.id);
@@ -3316,13 +3322,6 @@ export default function contribute(
         changedFiles: artifacts.changedFiles?.files ?? [],
         paseo: context.paseo,
       });
-      await botTaskService.handleLinkedAgentTurnAfter({
-        agentId: agent.id,
-        workspaceId: effectiveWorkspaceId ?? null,
-        outcomeKind,
-        prUrl: artifacts.prUrl,
-        paseo: context.paseo,
-      });
 
       // If workspace owner changed while this turn was running, reload session now for the next turn
       await attributionGuard.handleAgentTurnAfterReloadIfNeeded(agent.id, context.paseo);
@@ -3339,6 +3338,16 @@ export default function contribute(
           metadata: (snapMetadata ?? {}) as Record<string, unknown>,
         },
         prompt: artifacts.promptPreview,
+        paseo: context.paseo,
+      });
+    }
+
+    if (botTaskService.hasLinkedTaskForAgent(agent.id)) {
+      await botTaskService.handleLinkedAgentTurnAfter({
+        agentId: agent.id,
+        workspaceId: effectiveWorkspaceId ?? null,
+        outcomeKind,
+        prUrl: artifacts.prUrl,
         paseo: context.paseo,
       });
     }

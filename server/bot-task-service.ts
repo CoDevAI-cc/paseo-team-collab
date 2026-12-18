@@ -2093,7 +2093,7 @@ export class BotTaskService {
     if (
       wsKey &&
       !explicitTaskId &&
-      agent.background === false &&
+      agent.background !== true &&
       (this.pendingPluginDispatchWorkspaces.get(wsKey) ?? 0) > 0
     ) {
       return { captured: false, taskId: null, autoCreated: false };
