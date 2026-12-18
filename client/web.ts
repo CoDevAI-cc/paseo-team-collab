@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Platform } from "react-native";
 import * as PaseoPluginClient from "@getpaseo/plugin/client";
 import type { SettingsState } from "@getpaseo/plugin/client";
@@ -4855,4 +4855,70 @@ export async function pickImageFileAsDataUri(
     input.oncancel = () => finish(null);
     input.click();
   });
+}
+
+export interface GraphSvgPathSpec {
+  readonly edgeKey: string;
+  readonly d: string;
+  readonly stroke: string;
+  readonly strokeWidth: number;
+  readonly dashed?: boolean;
+  readonly opacity?: number;
+  readonly arrowPoints?: string;
+}
+
+export function GraphEdgeSvgOverlay({
+  width,
+  height,
+  paths,
+}: {
+  width: number;
+  height: number;
+  paths: readonly GraphSvgPathSpec[];
+}): React.ReactElement | null {
+  if (Platform.OS !== "web" || paths.length === 0) {
+    return null;
+  }
+  return React.createElement(
+    "svg",
+    {
+      width,
+      height,
+      viewBox: `0 0 ${Math.max(1, width)} ${Math.max(1, height)}`,
+      style: {
+        position: "absolute",
+        top: 0,
+        left: 0,
+        width,
+        height,
+        pointerEvents: "none",
+        overflow: "visible",
+      },
+    },
+    ...paths.flatMap((p) => {
+      const elements: React.ReactElement[] = [
+        React.createElement("path", {
+          key: `path:${p.edgeKey}`,
+          d: p.d,
+          fill: "none",
+          stroke: p.stroke,
+          strokeWidth: p.strokeWidth,
+          strokeLinecap: "round",
+          opacity: p.opacity ?? 1,
+          ...(p.dashed ? { strokeDasharray: "5 4" } : {}),
+        }),
+      ];
+      if (p.arrowPoints) {
+        elements.push(
+          React.createElement("polygon", {
+            key: `arrow:${p.edgeKey}`,
+            points: p.arrowPoints,
+            fill: p.stroke,
+            opacity: p.opacity ?? 1,
+          }),
+        );
+      }
+      return elements;
+    }),
+  );
 }

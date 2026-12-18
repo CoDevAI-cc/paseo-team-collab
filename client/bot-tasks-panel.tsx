@@ -15,6 +15,7 @@ import {
 } from "./bot-task-timeline-card.js";
 import {
   notifyBotTasksChanged,
+  openHostBotGraph,
   subscribeBotTasksChanged,
   type TeamCollabHostEntry,
 } from "./host-registry.js";
@@ -299,6 +300,36 @@ export function BotTasksPanel({
         </View>
 
         <View style={styles.headerActions}>
+          <Pressable
+            testID="bot-tasks-open-graph-btn"
+            accessibilityRole="button"
+            accessibilityLabel={t("bots.openGraphAction")}
+            onPress={() => {
+              if (hostEntry.openBotGraph) {
+                hostEntry.openBotGraph({
+                  tab: "topology",
+                  focusBotId: bot.id,
+                  ...(actorMemberId ? { actorMemberId } : {}),
+                });
+              } else {
+                openHostBotGraph({
+                  hostId: hostEntry.hostId,
+                  tab: "topology",
+                  focusBotId: bot.id,
+                  ...(actorMemberId ? { actorMemberId } : {}),
+                });
+              }
+            }}
+            style={[
+              styles.smallBtn,
+              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+            ]}
+          >
+            <Icon name="GitMerge" size={11} color={theme.colors.accent} />
+            <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+              {t("bots.openGraphAction")}
+            </Text>
+          </Pressable>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("bots.tasksRefreshAction")}
@@ -794,8 +825,76 @@ export function BotTasksPanel({
                     </Text>
                   </Pressable>
                 ) : null}
+
+                <Pressable
+                  testID={`bot-task-flow-btn-${task.taskId}`}
+                  accessibilityRole="button"
+                  onPress={() => {
+                    if (hostEntry.openBotGraph) {
+                      hostEntry.openBotGraph({
+                        tab: "task_flow",
+                        rootTaskId: task.rootTaskId,
+                        ...(actorMemberId ? { actorMemberId } : {}),
+                      });
+                    } else {
+                      openHostBotGraph({
+                        hostId: hostEntry.hostId,
+                        tab: "task_flow",
+                        rootTaskId: task.rootTaskId,
+                        ...(actorMemberId ? { actorMemberId } : {}),
+                      });
+                    }
+                  }}
+                  style={[
+                    styles.actionBtn,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon name="GitBranch" size={11} color={theme.colors.accent} />
+                  <Text style={{ fontSize: 11, color: theme.colors.accent }}>
+                    {t("bots.tasksOpenFlowAction")}
+                  </Text>
+                </Pressable>
               </View>
-            ) : null}
+            ) : (
+              <View style={styles.actionRow}>
+                <Pressable
+                  testID={`bot-task-flow-btn-${task.taskId}`}
+                  accessibilityRole="button"
+                  onPress={() => {
+                    if (hostEntry.openBotGraph) {
+                      hostEntry.openBotGraph({
+                        tab: "task_flow",
+                        rootTaskId: task.rootTaskId,
+                        ...(actorMemberId ? { actorMemberId } : {}),
+                      });
+                    } else {
+                      openHostBotGraph({
+                        hostId: hostEntry.hostId,
+                        tab: "task_flow",
+                        rootTaskId: task.rootTaskId,
+                        ...(actorMemberId ? { actorMemberId } : {}),
+                      });
+                    }
+                  }}
+                  style={[
+                    styles.actionBtn,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon name="GitBranch" size={11} color={theme.colors.accent} />
+                  <Text style={{ fontSize: 11, color: theme.colors.accent }}>
+                    {t("bots.tasksOpenFlowAction")}
+                  </Text>
+                </Pressable>
+              </View>
+            )}
           </View>
         );
       })}

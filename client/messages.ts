@@ -15,6 +15,7 @@ export const TEAM_LINKS_SCREEN_ID = "team-collab-links" as const;
 export const TEAM_HANDOFF_PANEL_ID = "team-collab-handoff" as const;
 export const TEAM_HANDOFF_FILE_PANEL_ID = "team-collab-handoff-file" as const;
 export const TEAM_BOT_WORKBENCH_SCREEN_ID = "team-collab-bot-workbench" as const;
+export const TEAM_BOT_GRAPH_SCREEN_ID = "team-collab-bot-graph" as const;
 
 export const messages = defineTranslations({
   resources: {

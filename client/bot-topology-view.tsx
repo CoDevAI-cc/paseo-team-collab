@@ -1,0 +1,1057 @@
+import React, { useMemo, useState } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
+import type { PluginHostProps } from "@getpaseo/plugin/client";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import {
+  computeTopologyCanvasLayout,
+  computeTopologyHighlightSubgraph,
+  filterTopologyEdgesByHistoryToggle,
+  type BotGraphSeverity,
+  type BotGraphTopologyAgentSummary,
+  type BotGraphTopologyBotNode,
+  type BotGraphTopologyEdge,
+  type BotGraphTopologyMemberNode,
+  type BotGraphTopologyPayload,
+  type BotGraphTopologyTriggerNode,
+  type BotGraphTopologyWorkspaceGroup,
+} from "../shared/contracts.js";
+import { BotAvatar } from "./bot-avatars.js";
+import type { BotGraphSelection } from "./bot-graph-detail-drawer.js";
+import { useTeamCollabTranslation } from "./messages.js";
+import { GraphEdgeSvgOverlay, type GraphSvgPathSpec } from "./web.js";
+
+export interface BotTopologyViewProps {
+  topology: BotGraphTopologyPayload;
+  showHistory30d: boolean;
+  focusRootTaskId: string | null;
+  focusNodeKey: string | null;
+  selectedKey: string | null;
+  containerWidth: number;
+  theme: PluginHostProps["theme"];
+  onSelect(selection: BotGraphSelection): void;
+  onClearFocus(): void;
+}
+
+function resolveEdgeStrokeColor(
+  edge: BotGraphTopologyEdge,
+  theme: PluginHostProps["theme"],
+): string {
+  if (edge.kind === "bot_bot_history_30d") {
+    return theme.colors.foregroundMuted;
+  }
+  if (edge.severity === "danger") {
+    return theme.colors.statusDanger;
+  }
+  if (edge.severity === "warning") {
+    return theme.colors.statusWarning;
+  }
+  if (edge.kind === "bot_bot_active") {
+    return theme.colors.accent;
+  }
+  return theme.colors.border;
+}
+
+function resolveEdgeStrokeWidth(edge: BotGraphTopologyEdge): number {
+  if (edge.kind === "bot_bot_active") {
+    return edge.severity === "danger" ? 2.6 : 2.1;
+  }
+  if (edge.kind === "bot_bot_history_30d") {
+    return 1.5;
+  }
+  return 1.4;
+}
+
+function resolveAgentStatusColor(
+  agent: BotGraphTopologyAgentSummary,
+  theme: PluginHostProps["theme"],
+): string {
+  if (agent.pendingPermissions.length > 0 || agent.runtimeStatus === "failed") {
+    return theme.colors.statusDanger;
+  }
+  if (agent.runtimeStatus === "waiting_permission" || agent.runtimeStatus === "needs_input") {
+    return theme.colors.statusWarning;
+  }
+  if (agent.runtimeStatus === "running" || agent.runtimeStatus === "initializing") {
+    return theme.colors.accent;
+  }
+  return theme.colors.foregroundMuted;
+}
+
+function resolveSeverityBorderColor(
+  severity: BotGraphSeverity,
+  selected: boolean,
+  theme: PluginHostProps["theme"],
+): string {
+  if (selected) return theme.colors.accent;
+  if (severity === "danger") return theme.colors.statusDanger;
+  if (severity === "warning") return theme.colors.statusWarning;
+  return theme.colors.border;
+}
+
+export function BotTopologyView({
+  topology,
+  showHistory30d,
+  focusRootTaskId,
+  focusNodeKey,
+  selectedKey,
+  containerWidth,
+  theme,
+  onSelect,
+  onClearFocus,
+}: BotTopologyViewProps) {
+  const { t } = useTeamCollabTranslation();
+  const [tier0Open, setTier0Open] = useState(true);
+  const [tier1Open, setTier1Open] = useState(true);
+  const [tier2Open, setTier2Open] = useState(true);
+
+  const visibleEdges = useMemo(
+    () => filterTopologyEdgesByHistoryToggle(topology.edges, showHistory30d),
+    [topology.edges, showHistory30d],
+  );
+
+  const focus = useMemo(
+    () => computeTopologyHighlightSubgraph(topology, { focusRootTaskId, focusNodeKey }),
+    [topology, focusRootTaskId, focusNodeKey],
+  );
+
+  const isWideCanvas = containerWidth >= 900;
+
+  const canvasLayout = useMemo(
+    () =>
+      isWideCanvas
+        ? computeTopologyCanvasLayout(topology, {
+            width: Math.max(920, containerWidth - 24),
+            showHistory30d,
+          })
+        : null,
+    [isWideCanvas, topology, containerWidth, showHistory30d],
+  );
+
+  const memberByKey = useMemo(
+    () => new Map<string, BotGraphTopologyMemberNode>(topology.members.map((m) => [m.nodeKey, m])),
+    [topology.members],
+  );
+  const triggerByKey = useMemo(
+    () =>
+      new Map<string, BotGraphTopologyTriggerNode>(topology.triggers.map((tr) => [tr.nodeKey, tr])),
+    [topology.triggers],
+  );
+  const botByKey = useMemo(
+    () => new Map<string, BotGraphTopologyBotNode>(topology.bots.map((b) => [b.nodeKey, b])),
+    [topology.bots],
+  );
+
+  const nodeOpacity = (nodeKey: string): number => {
+    if (!focus.active) return 1;
+    return focus.highlightedNodeKeys.has(nodeKey) ? 1 : 0.3;
+  };
+
+  if (
+    topology.members.length === 0 &&
+    topology.triggers.length === 0 &&
+    topology.bots.length === 0 &&
+    topology.workspaceGroups.length === 0
+  ) {
+    return (
+      <View
+        testID="bot-topology-empty"
+        style={[
+          styles.emptyCard,
+          { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+        ]}
+      >
+        <Icon name="GitMerge" size={20} color={theme.colors.foregroundMuted} />
+        <Text style={{ fontSize: 13, fontWeight: "600", color: theme.colors.foreground }}>
+          {t("botGraph.topologyEmptyTitle")}
+        </Text>
+        <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted, textAlign: "center" }}>
+          {t("botGraph.topologyEmptyHint")}
+        </Text>
+      </View>
+    );
+  }
+
+  const renderFocusBanner = () => {
+    if (!focus.active) return null;
+    return (
+      <View
+        style={[
+          styles.focusBanner,
+          { backgroundColor: theme.colors.surface1, borderColor: theme.colors.accent },
+        ]}
+      >
+        <Icon name="Filter" size={12} color={theme.colors.accent} />
+        <Text style={{ fontSize: 11, color: theme.colors.foreground, flex: 1 }}>
+          {t("botGraph.focusActiveBanner", {
+            target: focusRootTaskId || focusNodeKey || "",
+          })}
+        </Text>
+        <Pressable
+          testID="bot-topology-clear-focus-btn"
+          accessibilityRole="button"
+          onPress={onClearFocus}
+          style={[styles.clearFocusBtn, { borderColor: theme.colors.border }]}
+        >
+          <Text style={{ fontSize: 11, color: theme.colors.accent }}>
+            {t("botGraph.clearFocusAction")}
+          </Text>
+        </Pressable>
+      </View>
+    );
+  };
+
+  if (!isWideCanvas || !canvasLayout) {
+    const botToBotEdges = visibleEdges.filter(
+      (e) => e.kind === "bot_bot_active" || e.kind === "bot_bot_history_30d",
+    );
+
+    const renderArchivedChip = (wg: BotGraphTopologyWorkspaceGroup) => {
+      if (wg.archivedCount <= 0) return null;
+      return (
+        <Pressable
+          testID={`graph-archived-${wg.nodeKey}`}
+          accessibilityRole="button"
+          onPress={() => onSelect({ kind: "archived_agents", workspace: wg })}
+          style={[
+            styles.archivedPill,
+            { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+          ]}
+        >
+          <Icon name="Archive" size={11} color={theme.colors.foregroundMuted} />
+          <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+            {t("botGraph.archivedCountBadge", { count: wg.archivedCount })}
+          </Text>
+        </Pressable>
+      );
+    };
+
+    return (
+      <ScrollView style={styles.narrowScroll} contentContainerStyle={styles.narrowContent}>
+        {renderFocusBanner()}
+
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => setTier0Open((v) => !v)}
+          style={[styles.tierSectionHeader, { borderColor: theme.colors.border }]}
+        >
+          <Icon
+            name={tier0Open ? "ChevronDown" : "ChevronRight"}
+            size={13}
+            color={theme.colors.foregroundMuted}
+          />
+          <Text style={[styles.tierTitle, { color: theme.colors.foreground }]}>
+            {t("botGraph.tier0Header")} ({topology.members.length + topology.triggers.length})
+          </Text>
+        </Pressable>
+        {tier0Open ? (
+          <View style={styles.cardList}>
+            {topology.members.map((m) => (
+              <Pressable
+                key={m.nodeKey}
+                testID={`graph-node-${m.nodeKey}`}
+                accessibilityRole="button"
+                onPress={() => onSelect({ kind: "member", member: m })}
+                style={[
+                  styles.compactCard,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor:
+                      selectedKey === m.nodeKey ? theme.colors.accent : theme.colors.border,
+                    opacity: nodeOpacity(m.nodeKey),
+                  },
+                ]}
+              >
+                <Icon name="Users" size={13} color={theme.colors.accent} />
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}>
+                    {m.name}
+                  </Text>
+                  <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                    {t("botGraph.memberBotsCount", { count: m.activeBotCount })} ·{" "}
+                    {t("botGraph.activeTasksCount", { count: m.activeTaskCount })}
+                  </Text>
+                </View>
+              </Pressable>
+            ))}
+            {topology.triggers.map((tr) => (
+              <Pressable
+                key={tr.nodeKey}
+                testID={`graph-node-${tr.nodeKey}`}
+                accessibilityRole="button"
+                onPress={() => onSelect({ kind: "trigger", trigger: tr })}
+                style={[
+                  styles.compactCard,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor:
+                      selectedKey === tr.nodeKey ? theme.colors.accent : theme.colors.border,
+                    opacity: nodeOpacity(tr.nodeKey),
+                  },
+                ]}
+              >
+                <Icon name="Zap" size={13} color={theme.colors.statusWarning} />
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}>
+                    {tr.label}
+                  </Text>
+                  <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                    {t("botGraph.recentRunsCount", { count: tr.recentRunCount })}
+                  </Text>
+                </View>
+              </Pressable>
+            ))}
+          </View>
+        ) : null}
+
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => setTier1Open((v) => !v)}
+          style={[styles.tierSectionHeader, { borderColor: theme.colors.border }]}
+        >
+          <Icon
+            name={tier1Open ? "ChevronDown" : "ChevronRight"}
+            size={13}
+            color={theme.colors.foregroundMuted}
+          />
+          <Text style={[styles.tierTitle, { color: theme.colors.foreground }]}>
+            {t("botGraph.tier1Header")} ({topology.bots.length})
+          </Text>
+        </Pressable>
+        {tier1Open ? (
+          <View style={styles.cardList}>
+            {topology.bots.map((b) => {
+              let sev: BotGraphSeverity = "normal";
+              if (
+                b.driftAlertTaskCount > 0 ||
+                b.waitingPermissionCount > 0 ||
+                b.status === "error"
+              ) {
+                sev = "danger";
+              } else if (b.status === "needs_input") {
+                sev = "warning";
+              }
+              return (
+                <Pressable
+                  key={b.nodeKey}
+                  testID={`graph-node-${b.nodeKey}`}
+                  accessibilityRole="button"
+                  onPress={() => onSelect({ kind: "bot", bot: b })}
+                  style={[
+                    styles.compactCard,
+                    {
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: resolveSeverityBorderColor(
+                        sev,
+                        selectedKey === b.nodeKey,
+                        theme,
+                      ),
+                      opacity: nodeOpacity(b.nodeKey),
+                    },
+                  ]}
+                >
+                  <BotAvatar
+                    avatar={b.avatar}
+                    avatarDataUri={b.avatarDataUri}
+                    size={28}
+                    status={b.status}
+                    scope={b.scope}
+                    showBadges={false}
+                    theme={theme}
+                  />
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <Text
+                      style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}
+                    >
+                      {b.name}
+                    </Text>
+                    <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                      {t("botGraph.activeTasksCount", { count: b.activeTaskCount })}
+                      {b.waitingPermissionCount > 0 ? ` · ⚠ ${b.waitingPermissionCount}` : ""}
+                    </Text>
+                  </View>
+                </Pressable>
+              );
+            })}
+
+            {botToBotEdges.length > 0 ? (
+              <View style={styles.connectorPillsWrap}>
+                {botToBotEdges.map((edge) => {
+                  const fromName =
+                    botByKey.get(edge.fromNodeKey)?.shortName ??
+                    botByKey.get(edge.fromNodeKey)?.name ??
+                    edge.fromNodeKey;
+                  const toName =
+                    botByKey.get(edge.toNodeKey)?.shortName ??
+                    botByKey.get(edge.toNodeKey)?.name ??
+                    edge.toNodeKey;
+                  const color = resolveEdgeStrokeColor(edge, theme);
+                  return (
+                    <Pressable
+                      key={edge.edgeKey}
+                      testID={`graph-edge-${edge.edgeKey}`}
+                      accessibilityRole="button"
+                      onPress={() => onSelect({ kind: "edge", edge })}
+                      style={[
+                        styles.connectorPill,
+                        {
+                          borderColor: color,
+                          backgroundColor: theme.colors.surface0,
+                          borderStyle: edge.kind === "bot_bot_history_30d" ? "dashed" : "solid",
+                        },
+                      ]}
+                    >
+                      <Icon name="ArrowRightLeft" size={11} color={color} />
+                      <Text style={{ fontSize: 11, color }}>
+                        {fromName} → {toName} ({edge.count})
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => setTier2Open((v) => !v)}
+          style={[styles.tierSectionHeader, { borderColor: theme.colors.border }]}
+        >
+          <Icon
+            name={tier2Open ? "ChevronDown" : "ChevronRight"}
+            size={13}
+            color={theme.colors.foregroundMuted}
+          />
+          <Text style={[styles.tierTitle, { color: theme.colors.foreground }]}>
+            {t("botGraph.tier2Header")} ({topology.workspaceGroups.length})
+          </Text>
+        </Pressable>
+        {tier2Open ? (
+          <View style={styles.cardList}>
+            {topology.workspaceGroups.map((wg) => (
+              <View
+                key={wg.nodeKey}
+                style={[
+                  styles.wsGroupBoxCompact,
+                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                ]}
+              >
+                <Pressable
+                  testID={`graph-node-${wg.nodeKey}`}
+                  accessibilityRole="button"
+                  onPress={() => onSelect({ kind: "workspace", workspace: wg })}
+                  style={styles.wsHeaderBtn}
+                >
+                  <Icon name="Server" size={12} color={theme.colors.accent} />
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      fontWeight: "600",
+                      color: theme.colors.foreground,
+                      flex: 1,
+                    }}
+                  >
+                    {wg.name}
+                  </Text>
+                </Pressable>
+                {wg.activeAgents.map((ag) => (
+                  <Pressable
+                    key={ag.nodeKey}
+                    testID={`graph-node-${ag.nodeKey}`}
+                    accessibilityRole="button"
+                    onPress={() => onSelect({ kind: "agent", agent: ag })}
+                    style={[
+                      styles.agentChipCompact,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: resolveAgentStatusColor(ag, theme),
+                      },
+                    ]}
+                  >
+                    <Icon name="Terminal" size={11} color={resolveAgentStatusColor(ag, theme)} />
+                    <Text style={{ fontSize: 11, color: theme.colors.foreground, flex: 1 }}>
+                      {ag.title}
+                    </Text>
+                  </Pressable>
+                ))}
+                {renderArchivedChip(wg)}
+              </View>
+            ))}
+          </View>
+        ) : null}
+      </ScrollView>
+    );
+  }
+
+  const svgPaths: GraphSvgPathSpec[] = canvasLayout.edgePaths.map((ep) => {
+    const dimmed = focus.active && !focus.highlightedEdgeKeys.has(ep.edge.edgeKey);
+    let opacity = ep.isDashed ? 0.72 : 0.92;
+    if (dimmed) opacity = 0.16;
+    return {
+      edgeKey: ep.edge.edgeKey,
+      d: ep.d,
+      stroke: resolveEdgeStrokeColor(ep.edge, theme),
+      strokeWidth: resolveEdgeStrokeWidth(ep.edge),
+      dashed: ep.isDashed,
+      opacity,
+      arrowPoints: ep.arrowPoints,
+    };
+  });
+
+  const tierLabels = [
+    t("botGraph.tier0Header"),
+    t("botGraph.tier1Header"),
+    t("botGraph.tier2Header"),
+  ];
+
+  return (
+    <View style={styles.wideWrap}>
+      {renderFocusBanner()}
+      <ScrollView horizontal style={styles.wideScroll}>
+        <ScrollView style={styles.wideVerticalScroll}>
+          <View
+            testID="bot-topology-canvas"
+            style={{
+              width: canvasLayout.width,
+              height: canvasLayout.height,
+              position: "relative",
+            }}
+          >
+            {canvasLayout.tierHeaders.map((th, idx) => (
+              <View
+                key={`th:${th.tier}`}
+                style={{
+                  position: "absolute",
+                  left: th.x,
+                  top: 8,
+                  width: th.width,
+                }}
+              >
+                <Text
+                  style={{ fontSize: 11, fontWeight: "700", color: theme.colors.foregroundMuted }}
+                >
+                  {tierLabels[idx] ?? ""}
+                </Text>
+              </View>
+            ))}
+
+            <GraphEdgeSvgOverlay
+              width={canvasLayout.width}
+              height={canvasLayout.height}
+              paths={svgPaths}
+            />
+
+            {canvasLayout.memberRects.map((rect) => {
+              const m = memberByKey.get(rect.nodeKey);
+              if (!m) return null;
+              return (
+                <Pressable
+                  key={rect.nodeKey}
+                  testID={`graph-node-${rect.nodeKey}`}
+                  accessibilityRole="button"
+                  onPress={() => onSelect({ kind: "member", member: m })}
+                  style={[
+                    styles.absCard,
+                    {
+                      left: rect.x,
+                      top: rect.y,
+                      width: rect.width,
+                      height: rect.height,
+                      backgroundColor: theme.colors.surface1,
+                      borderColor:
+                        selectedKey === rect.nodeKey ? theme.colors.accent : theme.colors.border,
+                      opacity: nodeOpacity(rect.nodeKey),
+                    },
+                  ]}
+                >
+                  <View style={styles.cardTopRow}>
+                    <Icon name="Users" size={13} color={theme.colors.accent} />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: 12,
+                        fontWeight: "600",
+                        color: theme.colors.foreground,
+                        flex: 1,
+                      }}
+                    >
+                      {m.name}
+                    </Text>
+                  </View>
+                  <Text
+                    numberOfLines={1}
+                    style={{ fontSize: 11, color: theme.colors.foregroundMuted }}
+                  >
+                    {t("botGraph.memberBotsCount", { count: m.activeBotCount })} ·{" "}
+                    {t("botGraph.activeTasksCount", { count: m.activeTaskCount })}
+                  </Text>
+                </Pressable>
+              );
+            })}
+
+            {canvasLayout.triggerRects.map((rect) => {
+              const tr = triggerByKey.get(rect.nodeKey);
+              if (!tr) return null;
+              return (
+                <Pressable
+                  key={rect.nodeKey}
+                  testID={`graph-node-${rect.nodeKey}`}
+                  accessibilityRole="button"
+                  onPress={() => onSelect({ kind: "trigger", trigger: tr })}
+                  style={[
+                    styles.absCard,
+                    {
+                      left: rect.x,
+                      top: rect.y,
+                      width: rect.width,
+                      height: rect.height,
+                      backgroundColor: theme.colors.surface1,
+                      borderColor:
+                        selectedKey === rect.nodeKey ? theme.colors.accent : theme.colors.border,
+                      opacity: nodeOpacity(rect.nodeKey),
+                    },
+                  ]}
+                >
+                  <View style={styles.cardTopRow}>
+                    <Icon name="Zap" size={12} color={theme.colors.statusWarning} />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: 11,
+                        fontWeight: "600",
+                        color: theme.colors.foreground,
+                        flex: 1,
+                      }}
+                    >
+                      {tr.label}
+                    </Text>
+                  </View>
+                  <Text
+                    numberOfLines={1}
+                    style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+                  >
+                    {t("botGraph.recentRunsCount", { count: tr.recentRunCount })}
+                  </Text>
+                </Pressable>
+              );
+            })}
+
+            {canvasLayout.botRects.map((rect) => {
+              const b = botByKey.get(rect.nodeKey);
+              if (!b) return null;
+              let sev: BotGraphSeverity = "normal";
+              if (
+                b.driftAlertTaskCount > 0 ||
+                b.waitingPermissionCount > 0 ||
+                b.status === "error"
+              ) {
+                sev = "danger";
+              } else if (b.status === "needs_input") {
+                sev = "warning";
+              }
+              return (
+                <Pressable
+                  key={rect.nodeKey}
+                  testID={`graph-node-${rect.nodeKey}`}
+                  accessibilityRole="button"
+                  onPress={() => onSelect({ kind: "bot", bot: b })}
+                  style={[
+                    styles.absCard,
+                    {
+                      left: rect.x,
+                      top: rect.y,
+                      width: rect.width,
+                      height: rect.height,
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: resolveSeverityBorderColor(
+                        sev,
+                        selectedKey === rect.nodeKey,
+                        theme,
+                      ),
+                      opacity: nodeOpacity(rect.nodeKey),
+                    },
+                  ]}
+                >
+                  <View style={styles.cardTopRow}>
+                    <BotAvatar
+                      avatar={b.avatar}
+                      avatarDataUri={b.avatarDataUri}
+                      size={26}
+                      status={b.status}
+                      scope={b.scope}
+                      showBadges={false}
+                      theme={theme}
+                    />
+                    <View style={{ flex: 1 }}>
+                      <Text
+                        numberOfLines={1}
+                        style={{ fontSize: 12, fontWeight: "700", color: theme.colors.foreground }}
+                      >
+                        {b.name}
+                      </Text>
+                      <Text
+                        numberOfLines={1}
+                        style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+                      >
+                        {b.scope === "team" ? t("botGraph.scopeTeam") : t("botGraph.scopePersonal")}{" "}
+                        · {b.status}
+                      </Text>
+                    </View>
+                  </View>
+                  <View style={styles.cardBottomRow}>
+                    <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                      {t("botGraph.activeTasksCount", { count: b.activeTaskCount })}
+                    </Text>
+                    {b.driftAlertTaskCount > 0 || b.waitingPermissionCount > 0 ? (
+                      <Text
+                        style={{
+                          fontSize: 10,
+                          fontWeight: "700",
+                          color: theme.colors.statusDanger,
+                        }}
+                      >
+                        {b.waitingPermissionCount > 0
+                          ? `⚠ ${b.waitingPermissionCount}`
+                          : t("botGraph.driftAlertCount", { count: b.driftAlertTaskCount })}
+                      </Text>
+                    ) : null}
+                  </View>
+                </Pressable>
+              );
+            })}
+
+            {canvasLayout.workspaceLayouts.map((wl) => {
+              const wg = wl.workspaceGroup;
+              const wsSelected = selectedKey === wg.nodeKey;
+              return (
+                <View
+                  key={wg.nodeKey}
+                  style={[
+                    styles.absWorkspaceBox,
+                    {
+                      left: wl.x,
+                      top: wl.y,
+                      width: wl.width,
+                      height: wl.height,
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: wsSelected ? theme.colors.accent : theme.colors.border,
+                      opacity: nodeOpacity(wg.nodeKey),
+                    },
+                  ]}
+                >
+                  <Pressable
+                    testID={`graph-node-${wg.nodeKey}`}
+                    accessibilityRole="button"
+                    onPress={() => onSelect({ kind: "workspace", workspace: wg })}
+                    style={styles.absWsHeaderBtn}
+                  >
+                    <Icon name="Server" size={12} color={theme.colors.accent} />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: 12,
+                        fontWeight: "600",
+                        color: theme.colors.foreground,
+                        flex: 1,
+                      }}
+                    >
+                      {wg.name}
+                    </Text>
+                    {wg.branch ? (
+                      <Text
+                        numberOfLines={1}
+                        style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+                      >
+                        {wg.branch}
+                      </Text>
+                    ) : null}
+                  </Pressable>
+
+                  {wl.agentRects.map((agRect) => {
+                    const ag = wg.activeAgents.find((a) => a.nodeKey === agRect.nodeKey);
+                    if (!ag) return null;
+                    const agColor = resolveAgentStatusColor(ag, theme);
+                    const agSelected = selectedKey === ag.nodeKey;
+                    return (
+                      <Pressable
+                        key={ag.nodeKey}
+                        testID={`graph-node-${ag.nodeKey}`}
+                        accessibilityRole="button"
+                        onPress={() => onSelect({ kind: "agent", agent: ag })}
+                        style={[
+                          styles.absAgentCard,
+                          {
+                            left: agRect.x - wl.x,
+                            top: agRect.y - wl.y,
+                            width: agRect.width,
+                            height: agRect.height,
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: agSelected ? theme.colors.accent : agColor,
+                            opacity: nodeOpacity(ag.nodeKey),
+                          },
+                        ]}
+                      >
+                        <View style={styles.cardTopRow}>
+                          <Icon name="Terminal" size={11} color={agColor} />
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              fontSize: 11,
+                              fontWeight: "500",
+                              color: theme.colors.foreground,
+                              flex: 1,
+                            }}
+                          >
+                            {ag.title}
+                          </Text>
+                          {ag.pendingPermissions.length > 0 ? (
+                            <Text
+                              style={{
+                                fontSize: 10,
+                                fontWeight: "700",
+                                color: theme.colors.statusDanger,
+                              }}
+                            >
+                              ⚠ {ag.pendingPermissions.length}
+                            </Text>
+                          ) : null}
+                        </View>
+                        <Text
+                          numberOfLines={1}
+                          style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+                        >
+                          {ag.runtimeStatus}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+
+                  {wg.archivedCount > 0 ? (
+                    <Pressable
+                      testID={`graph-archived-${wg.nodeKey}`}
+                      accessibilityRole="button"
+                      onPress={() => onSelect({ kind: "archived_agents", workspace: wg })}
+                      style={[
+                        styles.absArchivedFooter,
+                        {
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Icon name="Archive" size={10} color={theme.colors.foregroundMuted} />
+                      <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                        {t("botGraph.archivedCountBadge", { count: wg.archivedCount })}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              );
+            })}
+
+            {canvasLayout.edgePaths.map((ep) => {
+              const isBotEdge =
+                ep.edge.kind === "bot_bot_active" || ep.edge.kind === "bot_bot_history_30d";
+              if (!isBotEdge && ep.edge.count <= 1 && ep.edge.severity === "normal") {
+                return null;
+              }
+              const color = resolveEdgeStrokeColor(ep.edge, theme);
+              const dimmed = focus.active && !focus.highlightedEdgeKeys.has(ep.edge.edgeKey);
+              return (
+                <Pressable
+                  key={`cap:${ep.edge.edgeKey}`}
+                  testID={`graph-edge-${ep.edge.edgeKey}`}
+                  accessibilityRole="button"
+                  onPress={() => onSelect({ kind: "edge", edge: ep.edge })}
+                  style={[
+                    styles.edgeCapsule,
+                    {
+                      left: Math.max(4, ep.midX - 18),
+                      top: Math.max(4, ep.midY - 10),
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: selectedKey === ep.edge.edgeKey ? theme.colors.accent : color,
+                      opacity: dimmed ? 0.25 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={{ fontSize: 10, fontWeight: "700", color }}>{ep.edge.count}</Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </ScrollView>
+      </ScrollView>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  wideWrap: {
+    flex: 1,
+    gap: 8,
+  },
+  wideScroll: {
+    flex: 1,
+  },
+  wideVerticalScroll: {
+    flex: 1,
+  },
+  narrowScroll: {
+    flex: 1,
+  },
+  narrowContent: {
+    gap: 10,
+    paddingBottom: 20,
+  },
+  emptyCard: {
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 24,
+    alignItems: "center",
+    gap: 8,
+  },
+  focusBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  clearFocusBtn: {
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  absCard: {
+    position: "absolute",
+    borderWidth: 1,
+    borderRadius: 9,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    justifyContent: "space-between",
+  },
+  cardTopRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+  },
+  cardBottomRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 6,
+  },
+  absWorkspaceBox: {
+    position: "absolute",
+    borderWidth: 1,
+    borderRadius: 10,
+    overflow: "hidden",
+  },
+  absWsHeaderBtn: {
+    height: 40,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 10,
+  },
+  absAgentCard: {
+    position: "absolute",
+    borderWidth: 1,
+    borderRadius: 7,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    justifyContent: "space-between",
+  },
+  absArchivedFooter: {
+    position: "absolute",
+    left: 10,
+    right: 10,
+    bottom: 6,
+    height: 24,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+  },
+  edgeCapsule: {
+    position: "absolute",
+    minWidth: 32,
+    height: 20,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 6,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  tierSectionHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingBottom: 6,
+    borderBottomWidth: 1,
+  },
+  tierTitle: {
+    fontSize: 12,
+    fontWeight: "700",
+  },
+  cardList: {
+    gap: 8,
+  },
+  compactCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    borderWidth: 1,
+    borderRadius: 8,
+    padding: 9,
+  },
+  connectorPillsWrap: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  connectorPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+  },
+  wsGroupBoxCompact: {
+    borderWidth: 1,
+    borderRadius: 9,
+    padding: 9,
+    gap: 6,
+  },
+  wsHeaderBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  agentChipCompact: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: 7,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+  },
+  archivedPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    alignSelf: "flex-start",
+  },
+});

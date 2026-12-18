@@ -36,6 +36,7 @@ import type {
   TeamCollabBotsGuardrailResetOutput,
   TeamCollabBotsInboxInput,
   TeamCollabBotsInboxOutput,
+  BotGraphViewMode,
   BotWorkbenchInspectorTab,
   TeamCollabBotsKnowledgeDeleteInput,
   TeamCollabBotsKnowledgeDeleteOutput,
@@ -88,8 +89,12 @@ import type {
   TeamCollabBotsTaskLinkOutput,
   TeamCollabBotsTasksListInput,
   TeamCollabBotsTasksListOutput,
+  TeamCollabBotsTaskFlowInput,
+  TeamCollabBotsTaskFlowOutput,
   TeamCollabBotsTaskUpdateInput,
   TeamCollabBotsTaskUpdateOutput,
+  TeamCollabBotsTopologyInput,
+  TeamCollabBotsTopologyOutput,
   TeamCollabBotsUpdateInput,
   TeamCollabBotsUpdateOutput,
   TeamCollabBotsWebhookTestInput,
@@ -374,6 +379,15 @@ export interface TeamCollabHostEntry {
     inspectorTab?: BotWorkbenchInspectorTab;
     focusTaskId?: string;
   }): void;
+  openBotGraph?(params: {
+    hostId?: string | null;
+    tab?: BotGraphViewMode;
+    rootTaskId?: string;
+    focusBotId?: string;
+    actorMemberId?: string;
+  }): void;
+  getBotTopology?(input?: TeamCollabBotsTopologyInput): Promise<TeamCollabBotsTopologyOutput>;
+  getBotTaskFlow?(input: TeamCollabBotsTaskFlowInput): Promise<TeamCollabBotsTaskFlowOutput>;
   listBotTasks?(
     input?: Partial<TeamCollabBotsTasksListInput>,
   ): Promise<TeamCollabBotsTasksListOutput>;
@@ -576,6 +590,15 @@ export interface RegisterTeamCollabHostInput {
     inspectorTab?: BotWorkbenchInspectorTab;
     focusTaskId?: string;
   }): void;
+  openBotGraph?(params: {
+    hostId?: string | null;
+    tab?: BotGraphViewMode;
+    rootTaskId?: string;
+    focusBotId?: string;
+    actorMemberId?: string;
+  }): void;
+  getBotTopology?(input?: TeamCollabBotsTopologyInput): Promise<TeamCollabBotsTopologyOutput>;
+  getBotTaskFlow?(input: TeamCollabBotsTaskFlowInput): Promise<TeamCollabBotsTaskFlowOutput>;
   listBotTasks?(
     input?: Partial<TeamCollabBotsTasksListInput>,
   ): Promise<TeamCollabBotsTasksListOutput>;
@@ -912,6 +935,9 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.listProviderModels ? { listProviderModels: entry.listProviderModels } : {}),
     ...(entry.refreshProviders ? { refreshProviders: entry.refreshProviders } : {}),
     ...(entry.openBotWorkbench ? { openBotWorkbench: entry.openBotWorkbench } : {}),
+    ...(entry.openBotGraph ? { openBotGraph: entry.openBotGraph } : {}),
+    ...(entry.getBotTopology ? { getBotTopology: entry.getBotTopology } : {}),
+    ...(entry.getBotTaskFlow ? { getBotTaskFlow: entry.getBotTaskFlow } : {}),
     ...(entry.listBotTasks ? { listBotTasks: entry.listBotTasks } : {}),
     ...(entry.getBotTask ? { getBotTask: entry.getBotTask } : {}),
     ...(entry.createBotTask ? { createBotTask: entry.createBotTask } : {}),
@@ -1314,6 +1340,9 @@ export function registerTeamCollabHost(
       : {}),
     ...(input.refreshProviders ? { refreshProviders: () => input.refreshProviders!() } : {}),
     ...(input.openBotWorkbench ? { openBotWorkbench: (p) => input.openBotWorkbench!(p) } : {}),
+    ...(input.openBotGraph ? { openBotGraph: (p) => input.openBotGraph!(p) } : {}),
+    ...(input.getBotTopology ? { getBotTopology: (i) => input.getBotTopology!(i) } : {}),
+    ...(input.getBotTaskFlow ? { getBotTaskFlow: (i) => input.getBotTaskFlow!(i) } : {}),
     ...(input.listBotTasks ? { listBotTasks: (i) => input.listBotTasks!(i) } : {}),
     ...(input.getBotTask ? { getBotTask: (i) => input.getBotTask!(i) } : {}),
     ...(input.createBotTask ? { createBotTask: (i) => input.createBotTask!(i) } : {}),
@@ -2000,6 +2029,28 @@ export function openHostBotWorkbench(params: {
     return false;
   }
   fallback.openBotWorkbench(params);
+  return true;
+}
+
+export function openHostBotGraph(params: {
+  hostId?: string | null;
+  tab?: BotGraphViewMode;
+  rootTaskId?: string;
+  focusBotId?: string;
+  actorMemberId?: string;
+}): boolean {
+  const entry = params.hostId
+    ? getTeamCollabHostEntry(params.hostId)
+    : (getTeamCollabHosts()[0] ?? null);
+  if (entry?.openBotGraph) {
+    entry.openBotGraph(params);
+    return true;
+  }
+  const fallback = getTeamCollabHosts().find((h) => typeof h.openBotGraph === "function");
+  if (!fallback?.openBotGraph) {
+    return false;
+  }
+  fallback.openBotGraph(params);
   return true;
 }
 

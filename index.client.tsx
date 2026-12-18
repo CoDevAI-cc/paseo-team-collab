@@ -62,7 +62,9 @@ import {
   teamCollabBotsTaskLinkRpc,
   teamCollabBotsTasksEventsSubscription,
   teamCollabBotsTasksListRpc,
+  teamCollabBotsTaskFlowRpc,
   teamCollabBotsTaskUpdateRpc,
+  teamCollabBotsTopologyRpc,
   teamCollabBotsThreadCreateRpc,
   teamCollabBotsThreadsBatchArchiveRpc,
   teamCollabBotsThreadUpdateRpc,
@@ -126,6 +128,7 @@ import { AgentBotComposerItem } from "./client/agent-bot-composer.js";
 import { AgentBotsPanel } from "./client/agent-bots-panel.js";
 import { AgentCarryoverCard } from "./client/agent-carryover-card.js";
 import { BotTaskTimelineCard } from "./client/bot-task-timeline-card.js";
+import { BotGraphScreen } from "./client/bot-graph-screen.js";
 import { BotWorkbenchScreen } from "./client/bot-workbench-screen.js";
 import {
   HandoffFilePanelHost,
@@ -146,6 +149,7 @@ import {
 } from "./client/host-registry.js";
 import {
   messages,
+  TEAM_BOT_GRAPH_SCREEN_ID,
   TEAM_BOT_WORKBENCH_SCREEN_ID,
   TEAM_HANDOFF_FILE_PANEL_ID,
   TEAM_HANDOFF_PANEL_ID,
@@ -246,6 +250,25 @@ export default function contribute(client: PluginClientContext) {
         ...(params.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
         ...(params.inspectorTab ? { inspectorTab: params.inspectorTab } : {}),
         ...(params.focusTaskId ? { focusTaskId: params.focusTaskId } : {}),
+      },
+    });
+  };
+
+  const openBotGraph = (params: {
+    hostId?: string | null;
+    tab?: string;
+    rootTaskId?: string;
+    focusBotId?: string;
+    actorMemberId?: string;
+  }) => {
+    client.openScreen?.({
+      screenId: TEAM_BOT_GRAPH_SCREEN_ID,
+      params: {
+        ...(params.hostId ? { hostId: params.hostId } : {}),
+        ...(params.tab ? { tab: params.tab } : {}),
+        ...(params.rootTaskId ? { rootTaskId: params.rootTaskId } : {}),
+        ...(params.focusBotId ? { focusBotId: params.focusBotId } : {}),
+        ...(params.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
       },
     });
   };
@@ -641,6 +664,9 @@ export default function contribute(client: PluginClientContext) {
     updateBotTask: (input) => client.rpc(teamCollabBotsTaskUpdateRpc, input),
     linkBotTask: (input) => client.rpc(teamCollabBotsTaskLinkRpc, input),
     dispatchBotTask: (input) => client.rpc(teamCollabBotsTaskDispatchRpc, input),
+    getBotTopology: (input) => client.rpc(teamCollabBotsTopologyRpc, input ?? {}),
+    getBotTaskFlow: (input) => client.rpc(teamCollabBotsTaskFlowRpc, input),
+    openBotGraph,
     listProviders: () =>
       readProviderCatalogFromApi(
         client.paseo?.providers as Parameters<typeof readProviderCatalogFromApi>[0],
@@ -767,6 +793,13 @@ export default function contribute(client: PluginClientContext) {
         id: TEAM_BOT_WORKBENCH_SCREEN_ID,
         title: messages.message("bots.workbenchTitle"),
         Component: (props) => <BotWorkbenchScreen {...props} />,
+      }),
+    );
+    cleanups.push(
+      client.addScreen({
+        id: TEAM_BOT_GRAPH_SCREEN_ID,
+        title: messages.message("botGraph.screenTitle"),
+        Component: (props) => <BotGraphScreen {...props} />,
       }),
     );
   }
@@ -1178,6 +1211,27 @@ export default function contribute(client: PluginClientContext) {
             // Fall through to usage screen if no bots configured
           }
           openScreen({ screenId: TEAM_USAGE_SCREEN_ID });
+        },
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "team-collab-open-bot-graph",
+        title: messages.message("command.openBotGraph"),
+        icon: "GitMerge",
+        context: "global",
+        keywords: ["bot", "bots", "graph", "topology", "flow", "dag", "collaboration"],
+        onSelect({ openScreen }) {
+          const actorMemberId = getDefaultMemberId();
+          const firstHost = getTeamCollabHosts().find((h) => h.hostId);
+          openScreen({
+            screenId: TEAM_BOT_GRAPH_SCREEN_ID,
+            params: {
+              ...(firstHost?.hostId ? { hostId: firstHost.hostId } : {}),
+              tab: "topology",
+              ...(actorMemberId ? { actorMemberId } : {}),
+            },
+          });
         },
       }),
     );

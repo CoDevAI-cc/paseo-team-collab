@@ -28,6 +28,7 @@ import {
   demoteOtherHostPrimaryPersonalBots,
   getTeamCollabHostEntry,
   notifyTeamBotsChanged,
+  openHostBotGraph,
   openHostBotWorkbench,
   subscribeTeamBotsChanged,
   useActiveTeamCollabBot,
@@ -1731,6 +1732,24 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
           ) : null}
         </View>
         <View style={styles.dockHeaderRight}>
+          {capableHosts.length > 0 ? (
+            <Pressable
+              testID="bot-dock-open-graph-btn"
+              accessibilityRole="button"
+              accessibilityLabel={t("bots.openGraphAction")}
+              onPress={() =>
+                openHostBotGraph({
+                  hostId: primaryCapableHost?.hostId ?? capableHosts[0]?.hostId,
+                  tab: "topology",
+                  ...(actorMemberId ? { actorMemberId } : {}),
+                })
+              }
+              hitSlop={4}
+              style={styles.iconActionBtnPlain}
+            >
+              <Icon name="GitMerge" size={14} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          ) : null}
           {!selectedPrimaryBot && actorMemberId && primaryCapableHost ? (
             <Pressable
               testID="bot-dock-create-primary-btn"
