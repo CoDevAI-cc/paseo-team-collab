@@ -124,6 +124,7 @@ export class BotTaskService {
     map: Map<string, LiveAgentMeta>;
   } | null = null;
   private readonly terminalAtByTargetId = new Map<string, string>();
+  private readonly pendingPluginDispatchWorkspaces = new Map<string, number>();
   private readonly subscribers = new Set<SubscriberEntry>();
   private revision = 0;
 
@@ -145,10 +146,105 @@ export class BotTaskService {
     this.dispatchSender = sender;
   }
 
+  beginPluginDispatchCreate(workspaceId: string): void {
+    const key = workspaceId.trim();
+    if (!key) return;
+    this.pendingPluginDispatchWorkspaces.set(
+      key,
+      (this.pendingPluginDispatchWorkspaces.get(key) ?? 0) + 1,
+    );
+  }
+
+  endPluginDispatchCreate(workspaceId: string): void {
+    const key = workspaceId.trim();
+    if (!key) return;
+    const prev = this.pendingPluginDispatchWorkspaces.get(key) ?? 0;
+    if (prev <= 1) {
+      this.pendingPluginDispatchWorkspaces.delete(key);
+    } else {
+      this.pendingPluginDispatchWorkspaces.set(key, prev - 1);
+    }
+  }
+
+  assertBotCanBindTask(callerBot: BotDefinition, taskId: string): void {
+    const found = this.memoryStore.getTask(taskId.trim());
+    if (!found) {
+      throw new Error(`Task '${taskId}' not found.`);
+    }
+    this.assertBotCanMutateTask(callerBot, found);
+  }
+
+  validateDelegationTaskRefs(params: {
+    callerBot?: BotDefinition | null;
+    requestedTaskId?: string | null;
+    requestedParentTaskId?: string | null;
+  }): void {
+    if (params.requestedTaskId?.trim()) {
+      const found = this.memoryStore.getTask(params.requestedTaskId.trim());
+      if (!found) {
+        throw new Error(`Task '${params.requestedTaskId}' not found.`);
+      }
+      if (params.callerBot && !this.canBotViewTask(params.callerBot, found)) {
+        throw new Error(`Permission denied: cannot access task '${params.requestedTaskId}'.`);
+      }
+    }
+    if (params.requestedParentTaskId?.trim()) {
+      const parent = this.memoryStore.getTask(params.requestedParentTaskId.trim());
+      if (!parent) {
+        throw new Error(`Parent task '${params.requestedParentTaskId}' not found.`);
+      }
+      if (params.callerBot && !this.canBotViewTask(params.callerBot, parent)) {
+        throw new Error(
+          `Permission denied: cannot link parent task '${params.requestedParentTaskId}'.`,
+        );
+      }
+    }
+  }
+
+  notifyDelegationUpdated(
+    delegation: {
+      delegationId: string;
+      botId: string;
+      callerBotId?: string | null;
+      botAgentId: string;
+      taskId?: string | null;
+      status: string;
+    },
+    nowIso: string = new Date().toISOString(),
+  ): void {
+    this.invalidateLiveAgentCache();
+    if (
+      delegation.status === "completed" ||
+      delegation.status === "failed" ||
+      delegation.status === "canceled"
+    ) {
+      this.terminalAtByTargetId.set(delegation.delegationId, nowIso);
+      this.terminalAtByTargetId.set(delegation.botAgentId, nowIso);
+    }
+    const taskId =
+      delegation.taskId?.trim() ||
+      this.memoryStore.findTaskIdsByLink("delegation", delegation.delegationId)[0] ||
+      null;
+    if (!taskId) return;
+    const task = this.memoryStore.getTask(taskId);
+    const botIds = [
+      delegation.botId,
+      ...(delegation.callerBotId ? [delegation.callerBotId] : []),
+      ...(task ? [task.ownerBotId] : []),
+    ];
+    this.emitTaskChange({
+      botIds,
+      taskId,
+      eventKind: "updated",
+      updatedAt: nowIso,
+    });
+  }
+
   dispose(): void {
     this.subscribers.clear();
     this.liveAgentCache = null;
     this.terminalAtByTargetId.clear();
+    this.pendingPluginDispatchWorkspaces.clear();
   }
 
   invalidateLiveAgentCache(): void {
@@ -1992,6 +2088,16 @@ export class BotTaskService {
 
     const ownerBotId = parentThread?.botId ?? parentLinkedTask?.ownerBotId ?? null;
     const explicitTaskId = pickTaskIdFromMetaAndLabels(agent.metadata, agent.labels);
+
+    const wsKey = agent.workspaceId?.trim() || "";
+    if (
+      wsKey &&
+      !explicitTaskId &&
+      agent.background === false &&
+      (this.pendingPluginDispatchWorkspaces.get(wsKey) ?? 0) > 0
+    ) {
+      return { captured: false, taskId: null, autoCreated: false };
+    }
 
     if (!ownerBotId && !explicitTaskId) {
       return { captured: false, taskId: null, autoCreated: false };

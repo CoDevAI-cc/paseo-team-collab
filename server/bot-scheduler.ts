@@ -246,6 +246,10 @@ export class BotScheduler {
     return this.checkAutoRunGuardrails(bot, source, triggerId, nowMs);
   }
 
+  linkTriggerRunToTask(runId: string, taskId: string | null): void {
+    this.memoryStore.setTriggerRunTaskId(runId, taskId);
+  }
+
   getBufferedEventCount(): number {
     return this.bufferedEvents.length;
   }

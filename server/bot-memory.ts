@@ -1480,7 +1480,7 @@ export class BotMemoryStore {
       .prepare(
         `SELECT * FROM bot_dispatches
          WHERE target_agent_id = ?
-         ORDER BY created_at DESC
+         ORDER BY created_at DESC, rowid DESC
          LIMIT ?`,
       )
       .all(targetAgentId.trim(), bounded) as Record<string, unknown>[];
@@ -1499,7 +1499,7 @@ export class BotMemoryStore {
       .prepare(
         `SELECT * FROM bot_dispatches
          WHERE target_agent_id IN (${placeholders})
-         ORDER BY created_at DESC`,
+         ORDER BY created_at DESC, rowid DESC`,
       )
       .all(...unique) as Record<string, unknown>[];
     for (const row of rows) {
@@ -1763,7 +1763,7 @@ export class BotMemoryStore {
         `SELECT run_id, bot_id, source, trigger_id, status, summary, task_id, created_at
          FROM bot_trigger_runs
          WHERE bot_id = ?
-         ORDER BY created_at DESC
+         ORDER BY created_at DESC, rowid DESC
          LIMIT ?`,
       )
       .all(botId, bounded) as Array<{
@@ -1937,7 +1937,7 @@ export class BotMemoryStore {
         `SELECT ${DELEGATION_SELECT_COLS}
          FROM bot_delegations
          WHERE bot_agent_id IN (${placeholders})
-         ORDER BY created_at DESC`,
+         ORDER BY created_at DESC, rowid DESC`,
       )
       .all(...unique) as BotDelegationRow[];
     for (const row of rows) {
@@ -1969,7 +1969,7 @@ export class BotMemoryStore {
         `SELECT ${DELEGATION_SELECT_COLS}
          FROM bot_delegations
          WHERE caller_agent_id = ?
-         ORDER BY created_at DESC
+         ORDER BY created_at DESC, rowid DESC
          LIMIT ?`,
       )
       .all(callerAgentId, bounded) as BotDelegationRow[];
@@ -3639,6 +3639,7 @@ export function buildBotPromptInstructions(params: {
   attachedMcpServers?: readonly BotAttachedMcpSummary[];
   skillsPromptBlock?: string | null;
   guardrailPromptBlock?: string | null;
+  activeTasksPromptBlock?: string | null;
   privateMemoryIsolatedNotice?: boolean;
 }): string {
   const {
@@ -3655,6 +3656,7 @@ export function buildBotPromptInstructions(params: {
     attachedMcpServers,
     skillsPromptBlock,
     guardrailPromptBlock,
+    activeTasksPromptBlock,
     privateMemoryIsolatedNotice,
   } = params;
   const sections: string[] = [];
@@ -3715,6 +3717,8 @@ export function buildBotPromptInstructions(params: {
   sections.push(
     [
       "[Bot Tooling Conventions]",
+      "- Structured tasks (bot_task_*): NEVER create tasks for single-turn Q&A, status checks, or simple confirmations. DO create/update tasks with bot_task_create and bot_task_update for multi-step work, deliverables (PR/commit/files/OpenSpec), workspace dispatches, and cross-bot delegations.",
+      "- Dispatching agents: For routine restricted-workspace dispatches, prefer bot_dispatch_agent (auto-creates/links taskId cleanly within allowedProjectKeys). When operating guidelines require Paseo native create_agent (e.g. explicit foreground background=false or custom provider/mode), call bot_task_create first and pass labels[\"team-collab.task-id\"] = \"<taskId>\" (if omitted, the runtime hook auto-backfills a task).",
       "- Recurring schedules/cron/reminders: ALWAYS use bot_manage_schedule (when available) instead of Paseo create_heartbeat/create_schedule so schedules run in isolated threads, stay visible in Bot Workbench, and obey budget, quiet-hours, and rate-limit guardrails.",
       "- Credentials hygiene: NEVER print plaintext passwords, temporary/initial passwords, API keys, tokens, or SSH private keys in replies or summaries; instruct the user to set/reset credentials out-of-band or via a protected file/admin UI.",
       "- Workspaces & ownership: ALWAYS use bot_create_workspace / bot_assign_workspace / bot_handoff_workspace (when enabled) instead of manually writing team-collab.* metadata.",
@@ -3723,6 +3727,11 @@ export function buildBotPromptInstructions(params: {
       "- MCP discovery: Check attached MCP server tools and any MCP aliases noted in SOUL.md, AGENTS.md, or MEMORY.md before scanning host config files.",
     ].join("\n"),
   );
+
+  // 5b. Active Bot Tasks Summary (omitted cleanly when zero active tasks)
+  if (activeTasksPromptBlock && activeTasksPromptBlock.trim()) {
+    sections.push(activeTasksPromptBlock.trim());
+  }
 
   // 6. Read-only Knowledge Index
   const knowledgeMode = bot.knowledgePolicy?.mode ?? "local";

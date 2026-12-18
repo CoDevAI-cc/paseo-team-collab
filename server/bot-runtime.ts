@@ -15,6 +15,8 @@ import { probeMcpServer, type ProviderMcpServerConfig } from "./bot-mcp-probe.js
 import type { BotNotifier } from "./bot-notifier.js";
 import type { BotScheduler } from "./bot-scheduler.js";
 import { resolveBotSkills } from "./bot-skills.js";
+import { createBotTaskTools } from "./bot-task-tools.js";
+import type { BotTaskService } from "./bot-task-service.js";
 import { createBotBuiltinTools } from "./bot-tools.js";
 import type {
   AddWorkspaceHandoffAnnotationInput,
@@ -133,6 +135,7 @@ export interface BotRuntimeOptions {
   getHostId: () => string;
   getRosterMembers: () => readonly TeamMemberProfile[];
   usageLedger?: UsageLedger;
+  botTaskService?: BotTaskService;
   triageMonitor?: TriageMonitor;
   attributionGuard?: AttributionGuard;
   botNotifier?: BotNotifier;
@@ -312,6 +315,7 @@ export class BotRuntime {
   private readonly getHostId: () => string;
   private readonly getRosterMembers: () => readonly TeamMemberProfile[];
   private readonly usageLedger?: UsageLedger;
+  private botTaskService?: BotTaskService;
   private readonly triageMonitor?: TriageMonitor;
   private readonly attributionGuard?: AttributionGuard;
   private readonly botNotifier?: BotNotifier;
@@ -342,6 +346,10 @@ export class BotRuntime {
     this.beforeDeleteBotHook = hook;
   }
 
+  setBotTaskService(service: BotTaskService | undefined): void {
+    this.botTaskService = service;
+  }
+
   constructor(options: BotRuntimeOptions) {
     this.botStore = options.botStore;
     this.memoryStore = options.memoryStore;
@@ -349,6 +357,7 @@ export class BotRuntime {
     this.getHostId = options.getHostId;
     this.getRosterMembers = options.getRosterMembers;
     this.usageLedger = options.usageLedger;
+    this.botTaskService = options.botTaskService;
     this.triageMonitor = options.triageMonitor;
     this.attributionGuard = options.attributionGuard;
     this.botNotifier = options.botNotifier;
@@ -830,6 +839,7 @@ export class BotRuntime {
     actorMemberId: string | null | undefined,
     paseo: PaseoApi | null | undefined,
     agentStates?: Map<string, LiveAgentState>,
+    precomputedTaskCounts?: { activeTaskCount: number; driftAlertTaskCount: number },
   ): Promise<BotRuntimeSummary> {
     const rawThreads = this.memoryStore.listThreads(bot.id);
     const avatarDataUri =
@@ -847,6 +857,12 @@ export class BotRuntime {
       liveStates,
     );
 
+    const taskCounts =
+      precomputedTaskCounts ??
+      (this.botTaskService
+        ? (await this.botTaskService.getBotTaskSummaryCountsMap([bot.id], paseo)).get(bot.id)
+        : undefined);
+
     return {
       bot,
       hostId: this.getHostId(),
@@ -858,6 +874,12 @@ export class BotRuntime {
       pendingEvolutionCount: evaluated.pendingEvolutionCount,
       needsInputCount: evaluated.needsInputCount,
       unreadThreadCount: evaluated.unreadThreadCount,
+      ...(taskCounts
+        ? {
+            activeTaskCount: taskCounts.activeTaskCount,
+            driftAlertTaskCount: taskCounts.driftAlertTaskCount,
+          }
+        : {}),
       threads: evaluated.threads,
       canEdit: canMemberEditBot(bot, actorMemberId),
     };
@@ -979,8 +1001,17 @@ export class BotRuntime {
       canMemberViewBot(bot, actorMemberId, this.getMemberTeams(actorMemberId)),
     );
     const liveMap = visible.length > 0 ? await this.fetchLiveAgentStatusMap(paseo) : new Map();
+    const taskCountsMap =
+      visible.length > 0 && this.botTaskService
+        ? await this.botTaskService.getBotTaskSummaryCountsMap(
+            visible.map((b) => b.id),
+            paseo,
+          )
+        : null;
     const summaries = await Promise.all(
-      visible.map((bot) => this.buildSummary(bot, actorMemberId, paseo, liveMap)),
+      visible.map((bot) =>
+        this.buildSummary(bot, actorMemberId, paseo, liveMap, taskCountsMap?.get(bot.id)),
+      ),
     );
     return {
       hostId: this.getHostId(),
@@ -2216,8 +2247,16 @@ export class BotRuntime {
       return [];
     }
     const liveMap = await this.fetchLiveAgentStatusMap(paseo);
+    const taskCountsMap = this.botTaskService
+      ? await this.botTaskService.getBotTaskSummaryCountsMap(
+          resolvedBots.map((b) => b.id),
+          paseo,
+        )
+      : null;
     return Promise.all(
-      resolvedBots.map((bot) => this.buildSummary(bot, actorMemberId, paseo, liveMap)),
+      resolvedBots.map((bot) =>
+        this.buildSummary(bot, actorMemberId, paseo, liveMap, taskCountsMap?.get(bot.id)),
+      ),
     );
   }
 
@@ -2975,6 +3014,7 @@ export class BotRuntime {
       const lines = [
         "[Dispatched Agent Result]",
         `Dispatch ID: ${dispatch.dispatchId}`,
+        ...(dispatch.taskId ? [`Task ID: ${dispatch.taskId}`] : []),
         `Agent ID: ${dispatch.targetAgentId}`,
         ...(workspaceId ? [`Workspace ID: ${workspaceId}`] : []),
         `Status: ${nextStatus}`,
@@ -2996,6 +3036,7 @@ export class BotRuntime {
             0,
             240,
           ),
+          ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
           createdAt: nowIso,
         });
       } catch (err) {
@@ -3006,9 +3047,20 @@ export class BotRuntime {
           triggerId,
           status: "failed",
           summary: (err instanceof Error ? err.message : String(err)).slice(0, 240),
+          ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
           createdAt: nowIso,
         });
       }
+    }
+    if (this.botTaskService) {
+      await this.botTaskService.handleLinkedAgentTurnAfter({
+        agentId: params.agentId,
+        workspaceId: params.workspaceId ?? null,
+        outcomeKind: params.outcomeKind,
+        prUrl: params.prUrl,
+        paseo: params.paseo,
+        nowIso,
+      });
     }
   }
 
@@ -3051,6 +3103,7 @@ export class BotRuntime {
       const lines = [
         "[Dispatched Agent Closed]",
         `Dispatch ID: ${dispatch.dispatchId}`,
+        ...(dispatch.taskId ? [`Task ID: ${dispatch.taskId}`] : []),
         `Agent ID: ${dispatch.targetAgentId}`,
         ...(dispatch.workspaceId ? [`Workspace ID: ${dispatch.workspaceId}`] : []),
         "Status: closed",
@@ -3067,12 +3120,14 @@ export class BotRuntime {
           triggerId,
           status: "queued",
           summary: `Dispatched agent ${dispatch.targetAgentId} closed/archived`.slice(0, 240),
+          ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
           createdAt: nowIso,
         });
       } catch {
         // Best-effort closed notification
       }
     }
+    this.botTaskService?.handleLinkedAgentClosedOrArchived(agentId, "closed", nowIso);
   }
 
   async dispatchDelegatedTurn(params: {
@@ -3609,7 +3664,7 @@ export class BotRuntime {
 
   async handleAgentOpenBefore(
     payload: PluginHookPayload<"agent.open.before">,
-    _context: PluginHookContext,
+    context: PluginHookContext,
   ): Promise<PluginHookResult<"agent.open.before">> {
     const botMeta = parseManagedBotMetadata(payload.request.metadata);
     if (!botMeta) {
@@ -3683,6 +3738,21 @@ export class BotRuntime {
     ];
     const guardrailPromptBlock = guardrailLines.join("\n");
 
+    const sourceThreadId =
+      botMeta.threadId ??
+      (reqAgentId
+        ? (this.memoryStore.getThreadByAgentId(reqAgentId)?.threadId ?? null)
+        : null);
+
+    const activeTasksPromptBlock =
+      allowPrompt && this.botTaskService
+        ? await this.botTaskService.buildActiveTasksPromptBlock(
+            bot.id,
+            sourceThreadId,
+            context?.paseo,
+          )
+        : null;
+
     const nextPromptBlock = allowPrompt
       ? buildBotPromptInstructions({
           bot,
@@ -3698,6 +3768,7 @@ export class BotRuntime {
           attachedMcpServers: allowMcp ? attachedMcpServers : [],
           skillsPromptBlock,
           guardrailPromptBlock,
+          activeTasksPromptBlock,
           privateMemoryIsolatedNotice: bot.scope === "team" && !threadMemoryAccess.allowPrivate,
         })
       : null;
@@ -3708,19 +3779,13 @@ export class BotRuntime {
           .filter((tool) => !disabledTools.has(tool.name))
       : [];
 
-    const sourceThreadId =
-      botMeta.threadId ??
-      (typeof (payload.request as { agentId?: unknown }).agentId === "string"
-        ? (this.memoryStore.getThreadByAgentId((payload.request as { agentId: string }).agentId)
-            ?.threadId ?? null)
-        : null);
-
     const builtinTools = allowTools
       ? createBotBuiltinTools({
           bot,
           hostId: this.getHostId(),
           botStore: this.botStore,
           memoryStore: this.memoryStore,
+          botTaskService: this.botTaskService,
           usageLedger: this.usageLedger,
           triageMonitor: this.triageMonitor,
           attributionGuard: this.attributionGuard,
@@ -3735,7 +3800,19 @@ export class BotRuntime {
         })
       : [];
 
-    const combinedInjectedTools = [...memoryTools, ...builtinTools];
+    const taskTools =
+      allowTools && this.botTaskService
+        ? createBotTaskTools({
+            bot,
+            botStore: this.botStore,
+            botTaskService: this.botTaskService,
+            sourceThreadId,
+            sourceAgentId: reqAgentId,
+            disabledTools,
+          })
+        : [];
+
+    const combinedInjectedTools = [...memoryTools, ...builtinTools, ...taskTools];
 
     const nextEnv: Record<string, string> = {
       ...payload.request.env,
