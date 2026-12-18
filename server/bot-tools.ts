@@ -731,6 +731,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         const handle = await resolvedWs.wsRef.agents.create({
           config: { provider: providerSpec },
           prompt: `[dispatched by bot:${liveBot.id}] ${input.prompt}`,
+          background: false,
           ...(input.title ? { title: input.title } : {}),
         });
         recordBotAudit(usageLedger, liveBot, {
