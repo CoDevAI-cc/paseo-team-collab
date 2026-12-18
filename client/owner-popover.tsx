@@ -1,11 +1,6 @@
 import React, { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import {
-  useRpc,
-  useTranslation,
-  useWorkspace,
-  type PluginButtonContentProps,
-} from "@getpaseo/plugin/client";
+import { useRpc, useWorkspace, type PluginButtonContentProps } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import {
   parseWorkspaceOwnerMetadata,
@@ -38,7 +33,7 @@ import {
 } from "../shared/identity-palette.js";
 import { HandoffBriefCard } from "./handoff-card.js";
 import { isHandoffRpcUnsupportedError } from "./host-registry.js";
-import { formatHandoffConflictMessage, messages } from "./messages.js";
+import { formatHandoffConflictMessage, useTeamCollabTranslation } from "./messages.js";
 import {
   saveCrossHostWorkspaceSoundOverride,
   useWorkspaceSoundOverride,
@@ -96,7 +91,7 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
   onOpenUsage,
   onOpenHandoff,
 }: WorkspaceOwnerPopoverProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
   const isDark = isDarkSurface(theme.colors.surface0);
   const queryRoster = useRpc(teamCollabRosterStatusRpc);

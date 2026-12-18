@@ -1,11 +1,7 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import {
-  useTranslation,
-  type PluginHostNavigationActions,
-  type PluginHostProps,
-} from "@getpaseo/plugin/client";
+import { type PluginHostNavigationActions, type PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import {
   formatTeamWorkspaceLabel,
@@ -33,7 +29,7 @@ import {
   refreshHostSnapshot,
 } from "./host-registry.js";
 import { InPlacePermissionPanel, InPlaceQuickReplyPanel } from "./in-place-actions.js";
-import { formatHandoffConflictMessage, messages } from "./messages.js";
+import { formatHandoffConflictMessage, useTeamCollabTranslation } from "./messages.js";
 import { assignCrossHostWorkspace, setOptimisticCrossHostOwner } from "./remote-workspaces.js";
 import {
   ActionButton,
@@ -143,7 +139,7 @@ export const TriageView = memo(function TriageView({
   onOpenHandoff,
   onRefresh,
 }: TriageViewProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
   const mono = monoFontFamily(layout.platform);
 
@@ -749,7 +745,7 @@ export const CacheWarmthPill = memo(function CacheWarmthPill({
   platform: PluginHostProps["layout"]["platform"];
   theme: PluginTheme;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const display = computeCacheWarmthDisplay(entry, nowMs);
 
   let label = "";
@@ -794,7 +790,7 @@ const TriageItemCard = memo(function TriageItemCard({
   onMarkRead(action: TriageMarkReadAction): void;
   onOpenAgent?: () => void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
 
   const isDark = isDarkSurface(theme.colors.surface0);
   let railColor = theme.colors.border;

@@ -13,6 +13,8 @@ The operational reference for every **Team Collab & Bots** (plugin ID: `team-col
 
 Open **Settings → Plugins → Team Collab & Bots** (or run Command Center → `team-collab-open-settings`).
 
+- **This device (`sidebar-device-prefs`)**: Select your default member identity and optionally set **Plugin language** (`languageOverride`: `auto` | `zh-CN` | `en`, default `auto`) to follow the Paseo host locale or explicitly override all plugin surfaces on this device.
+
 ### Member Roster (`team-collab` host settings)
 
 - **Member ID**: Lowercase identifier matching `/^[a-z0-9][a-z0-9._-]{0,63}$/` (used for `@member` claims, worktree isolation, and SQLite ledger attribution).
@@ -129,11 +131,11 @@ Pin personal or team-shared **Team Bots** in the floating dock at the top of the
 
 ## 9. Where Data Is Stored
 
-| Scope                  | Location                                                       | Contents                                                                      |
-| :--------------------- | :------------------------------------------------------------- | :---------------------------------------------------------------------------- |
-| **Per Host (Daemon)**  | Paseo `host` settings (`team-collab`)                          | Member roster (non-secret fields), policy toggles, retention, daily budgets.  |
-| **Per Host (Secrets)** | `<PASEO_HOME>/plugin-data/team-collab/secrets.json` (`0600`)   | Member SSH/Git tokens plus bot & MCP secret credentials (`botSecrets`).       |
-| **Per Host (SQLite)**  | `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite` (`0600`)   | Usage turns (including `bot:<id>`), daily rollups, handoffs, and audit logs.  |
-| **Per Host (Bots)**    | `<PASEO_HOME>/plugin-data/team-collab/bots/` (`0600` / `0700`) | `bots-registry.json`, `bots.sqlite` (threads, FTS5 memory, runs), `<botId>/`. |
-| **Per Host (Views)**   | `<PASEO_HOME>/plugin-data/team-collab/saved-views.json`        | Team-shared sidebar Saved Views.                                              |
-| **Per Device (App)**   | Paseo `device` settings (`sidebar-device-prefs`) + local state | Active identity, sidebar grouping/density/pins, and Bot Dock order/collapse.  |
+| Scope                  | Location                                                       | Contents                                                                                         |
+| :--------------------- | :------------------------------------------------------------- | :----------------------------------------------------------------------------------------------- |
+| **Per Host (Daemon)**  | Paseo `host` settings (`team-collab`)                          | Member roster (non-secret fields), policy toggles, retention, daily budgets.                     |
+| **Per Host (Secrets)** | `<PASEO_HOME>/plugin-data/team-collab/secrets.json` (`0600`)   | Member SSH/Git tokens plus bot & MCP secret credentials (`botSecrets`).                          |
+| **Per Host (SQLite)**  | `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite` (`0600`)   | Usage turns (including `bot:<id>`), daily rollups, handoffs, and audit logs.                     |
+| **Per Host (Bots)**    | `<PASEO_HOME>/plugin-data/team-collab/bots/` (`0600` / `0700`) | `bots-registry.json`, `bots.sqlite` (threads, FTS5 memory, runs), `<botId>/`.                    |
+| **Per Host (Views)**   | `<PASEO_HOME>/plugin-data/team-collab/saved-views.json`        | Team-shared sidebar Saved Views.                                                                 |
+| **Per Device (App)**   | Paseo `device` settings (`sidebar-device-prefs`) + local state | Active identity, `languageOverride`, sidebar grouping/density/pins, and Bot Dock order/collapse. |

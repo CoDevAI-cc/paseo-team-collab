@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
@@ -25,7 +24,7 @@ import {
 import { AgentTextAssist } from "./agent-text-assist.js";
 import { BotEvolutionProposalsCard, enableBotPeriodicLearning } from "./bot-evolution-proposals.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 
 export interface BotSkillsTriggersPanelsProps {
   activeTab: "skills" | "triggers";
@@ -106,7 +105,7 @@ export function BotSkillsTriggersPanels({
   recentRuns,
   onRefreshBrain,
 }: BotSkillsTriggersPanelsProps) {
-  const { t, locale } = useTranslation(messages);
+  const { t, locale } = useTeamCollabTranslation();
   const toast = useToast();
   const [busy, setBusy] = useState(false);
 

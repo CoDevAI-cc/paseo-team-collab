@@ -7,7 +7,7 @@ import React, {
   useState,
 } from "react";
 import { type LayoutChangeEvent, Pressable, StyleSheet, Text, View } from "react-native";
-import { useHosts, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { useHosts, type PluginScreenProps } from "@getpaseo/plugin/client";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { Icon, Loading, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
@@ -48,7 +48,7 @@ import {
   useDefaultMemberId,
   useSidebarPreferences,
 } from "./web.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 
 type WorkbenchMobileTab = "chat" | BotCanonicalInspectorTab;
 
@@ -75,7 +75,7 @@ function resolveThreadStatusColor(
 }
 
 export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: PluginScreenProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
   const hosts = useTeamCollabHosts();
   const paseoHosts = useHosts();

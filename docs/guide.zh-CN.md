@@ -13,6 +13,8 @@
 
 在 Paseo 中打开 **Settings → Plugins → Team Collab & Bots**（或通过命令中心执行 `team-collab-open-settings`）。
 
+- **当前终端偏好（`sidebar-device-prefs`）**：可设置当前终端默认成员身份，以及 **插件界面语言**（`languageOverride`：`auto` | `zh-CN` | `en`，默认 `auto` 跟随宿主语言；设为显式值时可覆盖全部插件界面的显示语言）。
+
 ### 成员名录（宿主机级 `team-collab` 配置）
 
 - **Member ID**：小写标识，匹配 `/^[a-z0-9][a-z0-9._-]{0,63}$/`（用于 `/iam` 认领、Worktree 隔离及 SQLite 用量台账归因）。
@@ -126,11 +128,11 @@
 
 ## 9. 数据归属与存储位置
 
-| 作用域                   | 存储路径                                                        | 存储内容                                                                     |
-| :----------------------- | :-------------------------------------------------------------- | :--------------------------------------------------------------------------- |
-| **宿主机级（插件设置）** | Paseo `host` 设置（`team-collab`）                              | 成员名录（非密钥字段）、策略开关、保留周期、日预算阈值。                     |
-| **宿主机级（凭据文件）** | `<PASEO_HOME>/plugin-data/team-collab/secrets.json`（`0600`）   | 成员 Git 凭据以及 Bot Webhook / MCP 密钥（`botSecrets`，永不明文返回）。     |
-| **宿主机级（SQLite）**   | `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite`（`0600`）   | 单轮用量（含 `bot:<id>`）、日汇总、交接事件、批注、预算告警与审计事件。      |
-| **宿主机级（Bots）**     | `<PASEO_HOME>/plugin-data/team-collab/bots/`（`0600` / `0700`） | `bots-registry.json`、`bots.sqlite`（线程、FTS5 记忆、触发记录）及私有目录。 |
-| **宿主机级（共享视图）** | `<PASEO_HOME>/plugin-data/team-collab/saved-views.json`         | 团队共享的侧边栏命名保存视图。                                               |
-| **设备级（当前客户端）** | Paseo `device` 设置（`sidebar-device-prefs`）与本地状态         | 当前身份视角、侧边栏分组/密度/置顶偏好以及 Bot Dock 排序/折叠状态。          |
+| 作用域                   | 存储路径                                                        | 存储内容                                                                                |
+| :----------------------- | :-------------------------------------------------------------- | :-------------------------------------------------------------------------------------- |
+| **宿主机级（插件设置）** | Paseo `host` 设置（`team-collab`）                              | 成员名录（非密钥字段）、策略开关、保留周期、日预算阈值。                                |
+| **宿主机级（凭据文件）** | `<PASEO_HOME>/plugin-data/team-collab/secrets.json`（`0600`）   | 成员 Git 凭据以及 Bot Webhook / MCP 密钥（`botSecrets`，永不明文返回）。                |
+| **宿主机级（SQLite）**   | `<PASEO_HOME>/plugin-data/team-collab/usage.sqlite`（`0600`）   | 单轮用量（含 `bot:<id>`）、日汇总、交接事件、批注、预算告警与审计事件。                 |
+| **宿主机级（Bots）**     | `<PASEO_HOME>/plugin-data/team-collab/bots/`（`0600` / `0700`） | `bots-registry.json`、`bots.sqlite`（线程、FTS5 记忆、触发记录）及私有目录。            |
+| **宿主机级（共享视图）** | `<PASEO_HOME>/plugin-data/team-collab/saved-views.json`         | 团队共享的侧边栏命名保存视图。                                                          |
+| **设备级（当前客户端）** | Paseo `device` 设置（`sidebar-device-prefs`）与本地状态         | 当前身份视角、`languageOverride`、侧边栏分组/密度/置顶偏好以及 Bot Dock 排序/折叠状态。 |

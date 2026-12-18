@@ -98,6 +98,7 @@ describe("persisted settings schemas & evolution guards", () => {
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
+      languageOverride: "auto",
     });
 
     const parsedTier1 = SidebarDevicePreferencesSchema.parse({
@@ -135,6 +136,16 @@ describe("persisted settings schemas & evolution guards", () => {
       SidebarDevicePreferencesSchema.parse({ botWorkbenchInspectorOpen: true })
         .botWorkbenchInspectorOpen,
     ).toBe(true);
+
+    expect(SidebarDevicePreferencesSchema.parse({ languageOverride: "fr" }).languageOverride).toBe(
+      "auto",
+    );
+    expect(
+      SidebarDevicePreferencesSchema.parse({ languageOverride: "zh-CN" }).languageOverride,
+    ).toBe("zh-CN");
+    expect(SidebarDevicePreferencesSchema.parse({ languageOverride: "en" }).languageOverride).toBe(
+      "en",
+    );
 
     const parsedInvalidWorkbenchUi = SidebarDevicePreferencesSchema.parse({
       botWorkbenchUi: {
@@ -300,6 +311,7 @@ describe("persisted settings schemas & evolution guards", () => {
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
+      languageOverride: "auto",
     });
 
     // Completely non-object customFields falls back cleanly to defaults
@@ -352,6 +364,7 @@ describe("persisted settings schemas & evolution guards", () => {
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
+      languageOverride: "auto",
     });
     expect(partialDevice.defaultMemberId).toBeUndefined();
   });
@@ -511,6 +524,7 @@ describe("persisted settings schemas & evolution guards", () => {
         rowHeight: expect.any(Object),
         indentation: expect.any(Object),
         fieldPlacements: expect.any(Object),
+        languageOverride: expect.any(Object),
       }),
     });
   });

@@ -10,7 +10,6 @@ import {
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
   getPaseoClient,
-  useTranslation,
   type PluginHostNavigationActions,
   type PluginHostProps,
 } from "@getpaseo/plugin/client";
@@ -32,7 +31,7 @@ import {
 } from "../shared/permission-view.js";
 import { redactSecrets } from "../shared/turn-classifier.js";
 import { getTeamCollabHostEntry, refreshHostSnapshot } from "./host-registry.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 import { assignCrossHostWorkspace } from "./remote-workspaces.js";
 import { ActionButton, monoFontFamily, StatusTag } from "./ui-primitives.js";
 import { getDeviceReaderId } from "./web.js";
@@ -415,7 +414,7 @@ export const InPlacePermissionPanel = memo(function InPlacePermissionPanel({
   layout,
   onCompleted,
 }: InPlacePermissionPanelProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
   const mono = monoFontFamily(layout.platform);
 
@@ -853,7 +852,7 @@ export const InPlaceQuickReplyPanel = memo(function InPlaceQuickReplyPanel({
   layout,
   onSent,
 }: InPlaceQuickReplyPanelProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
 
   const [inputExpanded, setInputExpanded] = useState(false);

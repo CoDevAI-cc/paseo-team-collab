@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
@@ -34,7 +33,7 @@ import {
 import { BotKnowledgePanel } from "./bot-knowledge-panel.js";
 import { BotSkillsTriggersPanels } from "./bot-skills-triggers-panels.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 
 export type BotInspectorTab = BotWorkbenchInspectorTab;
 
@@ -95,7 +94,7 @@ export function BotInspectorPanels({
   onRolloverThread,
   threadBusy = false,
 }: BotInspectorPanelsProps) {
-  const { t, locale } = useTranslation(messages);
+  const { t, locale } = useTeamCollabTranslation();
   const toast = useToast();
   const resolvedTab = normalizeBotInspectorTab(activeTab) ?? "setup";
 
