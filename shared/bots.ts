@@ -1798,6 +1798,7 @@ export interface BotDockAlertSummary {
   readonly interventionCount: number;
   readonly unreadMessageCount: number;
   readonly evolutionCount: number;
+  readonly driftAlertTaskCount: number;
   readonly runningCount: number;
   readonly totalAttentionCount: number;
 }
@@ -1816,11 +1817,13 @@ export function computeBotDockAlertSummary(
   let interventionCount = 0;
   let unreadMessageCount = 0;
   let evolutionCount = 0;
+  let driftAlertTaskCount = 0;
   let runningCount = 0;
 
   for (const item of items) {
     const evolution = Math.max(0, item.pendingEvolutionCount ?? 0);
     evolutionCount += evolution;
+    driftAlertTaskCount += Math.max(0, item.driftAlertTaskCount ?? 0);
     if (item.status === "running") {
       runningCount += 1;
     }
@@ -1864,8 +1867,10 @@ export function computeBotDockAlertSummary(
     interventionCount,
     unreadMessageCount,
     evolutionCount,
+    driftAlertTaskCount,
     runningCount,
-    totalAttentionCount: interventionCount + unreadMessageCount + evolutionCount,
+    totalAttentionCount:
+      interventionCount + unreadMessageCount + evolutionCount + driftAlertTaskCount,
   };
 }
 
@@ -1874,7 +1879,12 @@ function botUrgencyRank(item: BotRuntimeSummary): number {
   if (item.status === "needs_input") return 1;
   if (item.status === "error") return 2;
   const summary = computeBotDockAlertSummary([item]);
-  if (item.status === "unread" || summary.unreadMessageCount > 0 || summary.evolutionCount > 0) {
+  if (
+    item.status === "unread" ||
+    summary.unreadMessageCount > 0 ||
+    summary.evolutionCount > 0 ||
+    summary.driftAlertTaskCount > 0
+  ) {
     return 3;
   }
   if (item.status === "running") return 4;

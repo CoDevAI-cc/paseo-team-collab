@@ -63,6 +63,12 @@ export const BotGraphTopologyAgentSummarySchema = z.object({
 });
 export type BotGraphTopologyAgentSummary = z.infer<typeof BotGraphTopologyAgentSummarySchema>;
 
+export const BotGraphPendingPermissionEntrySchema = z.object({
+  agentId: z.string().min(1),
+  permission: TriagePermissionSummarySchema,
+});
+export type BotGraphPendingPermissionEntry = z.infer<typeof BotGraphPendingPermissionEntrySchema>;
+
 export const BotGraphTopologyBotNodeSchema = z.object({
   nodeKey: z.string().min(1),
   botId: BotIdSchema,
@@ -81,6 +87,7 @@ export const BotGraphTopologyBotNodeSchema = z.object({
   primaryThreadId: z.string().nullable().default(null),
   primaryAgentId: z.string().nullable().default(null),
   pendingPermissions: z.array(TriagePermissionSummarySchema).default([]),
+  pendingPermissionEntries: z.array(BotGraphPendingPermissionEntrySchema).default([]),
   relatedTaskIds: z.array(z.string()).default([]),
 });
 export type BotGraphTopologyBotNode = z.infer<typeof BotGraphTopologyBotNodeSchema>;
@@ -479,6 +486,32 @@ export function computeTopologyHighlightSubgraph(
         edgeKeys.add(edge.edgeKey);
         nodeKeys.add(edge.fromNodeKey);
         nodeKeys.add(edge.toNodeKey);
+      }
+    }
+    const visibleBotKeySet = new Set(payload.bots.map((b) => b.nodeKey));
+    for (const bot of payload.bots) {
+      if (bot.relatedTaskIds.includes(focusRoot)) {
+        nodeKeys.add(bot.nodeKey);
+      }
+    }
+    for (const choice of payload.rootTaskChoices) {
+      if (choice.rootTaskId === focusRoot) {
+        const botKey = `bot:${choice.ownerBotId}`;
+        if (visibleBotKeySet.has(botKey)) {
+          nodeKeys.add(botKey);
+        }
+      }
+    }
+    for (const wg of payload.workspaceGroups) {
+      for (const ag of wg.activeAgents) {
+        if (ag.relatedTaskIds.includes(focusRoot)) {
+          nodeKeys.add(ag.nodeKey);
+        }
+      }
+      for (const ag of wg.archivedAgents) {
+        if (ag.relatedTaskIds.includes(focusRoot)) {
+          nodeKeys.add(wg.nodeKey);
+        }
       }
     }
   }

@@ -1194,6 +1194,8 @@ export class BotDelegationCoordinator {
           try {
             this.botTaskService.validateDelegationTaskRefs({
               callerBot,
+              actorMemberId,
+              targetBotId: bot.id,
               requestedTaskId: rawInput.taskId,
               requestedParentTaskId: rawInput.parentTaskId,
             });
@@ -1302,21 +1304,44 @@ export class BotDelegationCoordinator {
         }
 
         if (this.botTaskService) {
-          const taskRes = await this.botTaskService.ensureTaskForDelegation({
-            callerBot,
-            callerAgentId: context.agent.id,
-            targetBot: bot,
-            targetThreadId: thread.threadId,
-            targetAgentId: thread.agentId,
-            delegationId,
-            actorMemberId,
-            taskSummary,
-            requestedTaskId: rawInput.taskId,
-            requestedParentTaskId: rawInput.parentTaskId,
-            paseo: context.paseo as never,
-          });
-          taskId = taskRes.taskId;
-          taskAutoCreated = taskRes.autoCreated;
+          try {
+            const taskRes = await this.botTaskService.ensureTaskForDelegation({
+              callerBot,
+              callerAgentId: context.agent.id,
+              targetBot: bot,
+              targetThreadId: thread.threadId,
+              targetAgentId: thread.agentId,
+              delegationId,
+              actorMemberId,
+              taskSummary,
+              requestedTaskId: rawInput.taskId,
+              requestedParentTaskId: rawInput.parentTaskId,
+              paseo: context.paseo as never,
+            });
+            taskId = taskRes.taskId;
+            taskAutoCreated = taskRes.autoCreated;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const failedAt = new Date().toISOString();
+            this.memoryStore.updateDelegationStatus(delegationId, {
+              status: "failed",
+              resultSummary: msg,
+              completedAt: failedAt,
+              updatedAt: failedAt,
+            });
+            this.memoryStore.claimDelegationDelivery(delegationId, failedAt);
+            this.markThreadSettledIfIdle(thread.threadId, thread.agentId, failedAt);
+            this.recordTriggerAudit({
+              botId: bot.id,
+              callerAgentId: context.agent.id,
+              status: "failed",
+              summary: `Delegation task binding failed: ${msg}`,
+            });
+            return {
+              text: `Failed to bind task for delegation to bot '${bot.id}': ${msg}`,
+              isError: true,
+            };
+          }
         }
 
         let waiterPromise: Promise<

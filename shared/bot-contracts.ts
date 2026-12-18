@@ -1,7 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
-  BotTaskAutoCreateSourceSchema,
   BotTaskChangeEventSchema,
   BotTaskDeliverableInputSchema,
   BotTaskDetailSchema,
@@ -11,7 +10,6 @@ import {
   BotTaskListCountsSchema,
   BotTaskPrioritySchema,
   BotTaskRecordSchema,
-  BotTaskRequesterKindSchema,
   BotTaskStatusSchema,
 } from "./bot-tasks.js";
 import { BotGraphTaskFlowPayloadSchema, BotGraphTopologyPayloadSchema } from "./bot-graph-model.js";
@@ -937,10 +935,6 @@ export const teamCollabBotsTaskCreateRpc = defineRpc({
     acceptanceCriteria: z.array(z.string().trim().min(1).max(300)).max(20).optional(),
     sourceThreadId: z.string().trim().min(1).max(128).nullable().optional(),
     sourceAgentId: z.string().trim().min(1).max(128).nullable().optional(),
-    requesterKind: BotTaskRequesterKindSchema.optional(),
-    requesterId: z.string().trim().max(128).nullable().optional(),
-    autoCreated: z.boolean().optional(),
-    autoCreateSource: BotTaskAutoCreateSourceSchema.nullable().optional(),
   }),
   output: z.object({
     ok: z.boolean(),

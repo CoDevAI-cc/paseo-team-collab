@@ -1319,60 +1319,62 @@ export class BotMemoryStore {
   deleteBotData(botId: string): void {
     if (this.closed) return;
     const nowIso = new Date().toISOString();
-    // Soft-cancel open tasks owned by the deleted bot so cross-bot trees & history remain intact.
-    const openOwnedRows = this.db
-      .prepare(
-        `SELECT task_id, status
-         FROM bot_tasks
-         WHERE owner_bot_id = ?
-           AND status IN ('pending', 'in_progress', 'waiting', 'blocked')`,
-      )
-      .all(botId) as Array<{ task_id: string; status: string }>;
-    if (openOwnedRows.length > 0) {
-      this.db
+    this.withImmediateTx(() => {
+      // Soft-cancel open tasks owned by the deleted bot so cross-bot trees & history remain intact.
+      const openOwnedRows = this.db
         .prepare(
-          `UPDATE bot_tasks
-           SET status = 'cancelled',
-               blocked_reason = 'Owner bot deleted',
-               completed_at = COALESCE(completed_at, ?),
-               updated_at = ?
+          `SELECT task_id, status
+           FROM bot_tasks
            WHERE owner_bot_id = ?
              AND status IN ('pending', 'in_progress', 'waiting', 'blocked')`,
         )
-        .run(nowIso, nowIso, botId);
-      const insertEvt = this.db.prepare(
-        `INSERT INTO bot_task_events (
-           event_id, task_id, event_kind, actor_kind, actor_id,
-           from_status, to_status, from_bot_id, to_bot_id, summary, detail_json, created_at
-         ) VALUES (?, ?, 'status_changed', 'system', ?, ?, 'cancelled', ?, ?, 'Owner bot deleted; task soft-cancelled', NULL, ?)`,
-      );
-      for (const row of openOwnedRows) {
-        insertEvt.run(
-          `tev_${globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`,
-          row.task_id,
-          `bot:${botId}`,
-          row.status,
-          botId,
-          botId,
-          nowIso,
+        .all(botId) as Array<{ task_id: string; status: string }>;
+      if (openOwnedRows.length > 0) {
+        this.db
+          .prepare(
+            `UPDATE bot_tasks
+             SET status = 'cancelled',
+                 blocked_reason = 'Owner bot deleted',
+                 completed_at = COALESCE(completed_at, ?),
+                 updated_at = ?
+             WHERE owner_bot_id = ?
+               AND status IN ('pending', 'in_progress', 'waiting', 'blocked')`,
+          )
+          .run(nowIso, nowIso, botId);
+        const insertEvt = this.db.prepare(
+          `INSERT INTO bot_task_events (
+             event_id, task_id, event_kind, actor_kind, actor_id,
+             from_status, to_status, from_bot_id, to_bot_id, summary, detail_json, created_at
+           ) VALUES (?, ?, 'status_changed', 'system', ?, ?, 'cancelled', ?, ?, 'Owner bot deleted; task soft-cancelled', NULL, ?)`,
         );
+        for (const row of openOwnedRows) {
+          insertEvt.run(
+            `tev_${globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`,
+            row.task_id,
+            `bot:${botId}`,
+            row.status,
+            botId,
+            botId,
+            nowIso,
+          );
+        }
       }
-    }
-    this.db
-      .prepare(
-        `DELETE FROM bot_thread_reads
-         WHERE thread_id IN (SELECT thread_id FROM bot_threads WHERE bot_id = ?)`,
-      )
-      .run(botId);
-    this.db.prepare(`DELETE FROM bot_threads WHERE bot_id = ?`).run(botId);
-    this.db.prepare(`DELETE FROM bot_memory_docs WHERE bot_id = ?`).run(botId);
-    this.db.prepare(`DELETE FROM bot_trigger_runs WHERE bot_id = ?`).run(botId);
-    this.db.prepare(`DELETE FROM bot_evolution_proposals WHERE bot_id = ?`).run(botId);
-    this.db.prepare(`DELETE FROM bot_delegations WHERE bot_id = ?`).run(botId);
-    this.db.prepare(`DELETE FROM bot_dispatches WHERE source_bot_id = ?`).run(botId);
-    if (this.ftsEnabled) {
-      this.db.prepare(`DELETE FROM bot_memory_fts WHERE bot_id = ?`).run(botId);
-    }
+      this.db
+        .prepare(
+          `DELETE FROM bot_thread_reads
+           WHERE thread_id IN (SELECT thread_id FROM bot_threads WHERE bot_id = ?)`,
+        )
+        .run(botId);
+      this.db.prepare(`DELETE FROM bot_threads WHERE bot_id = ?`).run(botId);
+      this.db.prepare(`DELETE FROM bot_memory_docs WHERE bot_id = ?`).run(botId);
+      this.db.prepare(`DELETE FROM bot_trigger_runs WHERE bot_id = ?`).run(botId);
+      this.db.prepare(`DELETE FROM bot_evolution_proposals WHERE bot_id = ?`).run(botId);
+      this.db.prepare(`DELETE FROM bot_delegations WHERE bot_id = ?`).run(botId);
+      this.db.prepare(`DELETE FROM bot_dispatches WHERE source_bot_id = ?`).run(botId);
+      if (this.ftsEnabled) {
+        this.db.prepare(`DELETE FROM bot_memory_fts WHERE bot_id = ?`).run(botId);
+      }
+    });
   }
 
   private mapBotDispatchRow(row: Record<string, unknown>): BotDispatchRecord {
@@ -3002,6 +3004,21 @@ export class BotMemoryStore {
     return this.getTaskInner(taskId.trim());
   }
 
+  getTaskDepth(taskId: string): number {
+    if (this.closed || !taskId.trim()) return 0;
+    let currentId: string | null = taskId.trim();
+    if (!this.getTaskInner(currentId)) return 0;
+    let depth = 0;
+    const visited = new Set<string>();
+    while (currentId && depth < 32) {
+      if (visited.has(currentId)) break;
+      visited.add(currentId);
+      depth += 1;
+      currentId = this.getParentIdInner(currentId);
+    }
+    return depth;
+  }
+
   getTasksByIds(taskIds: readonly string[]): BotTaskDbRow[] {
     if (this.closed || taskIds.length === 0) return [];
     const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
@@ -3023,6 +3040,7 @@ export class BotMemoryStore {
 
   listTasks(filters: {
     ownerBotIds?: readonly string[];
+    requesterId?: string;
     statuses?: readonly BotTaskStatus[];
     rootTaskId?: string;
     sourceThreadId?: string;
@@ -3042,6 +3060,10 @@ export class BotMemoryStore {
       }
       where.push(`owner_bot_id IN (${filters.ownerBotIds.map(() => "?").join(", ")})`);
       args.push(...filters.ownerBotIds);
+    }
+    if (filters.requesterId?.trim()) {
+      where.push(`requester_id = ?`);
+      args.push(filters.requesterId.trim());
     }
     if (filters.statuses && filters.statuses.length > 0) {
       where.push(`status IN (${filters.statuses.map(() => "?").join(", ")})`);
