@@ -13,7 +13,7 @@
 
 ## 快速配置
 
-1. 打开 **Settings → Team Collab & Bots** 检查或编辑团队成员名录、职能团队标签（如 `fe`、`be`、`qa`）以及各成员的 Git Token 或 SSH 密钥路径。
+1. 打开 **Settings → Team Collab & Bots** 检查或编辑团队成员名录、职能团队标签（如 `fe`、`be`、`qa`）、各成员的 Git Token 或 SSH 密钥路径，以及 **当前终端** 设备偏好（默认成员身份与 **插件界面语言** 覆盖 `languageOverride`：`auto` | `zh-CN` | `en`）。
 2. 在 **Settings → Sidebar → Sidebar view** 启用 **Team Collab & Bots** 侧边栏视图，展示顶部 `BotDock` 与团队工作区视图。
 3. 从顶部 `BotDock`（或 `/bot`、`team-collab-open-bots`）创建或挂载首批 **Team Bots**，配置 Soul、分层记忆、技能包、委派角色与日预算护栏。
 4. 按节点配置协作策略（`enforceWorktreeOnCreate`、`blockUnclaimedGitCommitPush`、`allowSharedLocalCheckoutCommit`、数据保留天数与日预算阈值）。
