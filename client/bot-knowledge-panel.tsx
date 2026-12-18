@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   DEFAULT_BOT_KNOWLEDGE_POLICY,
@@ -15,7 +14,7 @@ import {
 import { AgentTextAssist } from "./agent-text-assist.js";
 import { BotEvolutionProposalsCard } from "./bot-evolution-proposals.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 
 export interface BotKnowledgePanelProps {
   theme: PluginTheme;
@@ -42,7 +41,7 @@ export function BotKnowledgePanel({
   onRefreshBrain,
   onResolveEvolution,
 }: BotKnowledgePanelProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
 
   const initialPolicy = bot.knowledgePolicy ?? DEFAULT_BOT_KNOWLEDGE_POLICY;

@@ -9,11 +9,7 @@ import {
   type TextInputKeyPressEventData,
 } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import {
-  useTranslation,
-  type PluginHostNavigationActions,
-  type PluginHostProps,
-} from "@getpaseo/plugin/client";
+import { type PluginHostNavigationActions, type PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   formatTeamWorkspaceLabel,
@@ -51,7 +47,7 @@ import {
   openHostHandoffPanel,
   refreshHostSnapshot,
 } from "./host-registry.js";
-import { formatHandoffConflictMessage, messages } from "./messages.js";
+import { formatHandoffConflictMessage, useTeamCollabTranslation } from "./messages.js";
 import {
   assignCrossHostWorkspace,
   setOptimisticCrossHostOwner,
@@ -311,7 +307,7 @@ const FlowBoardContent = memo(function FlowBoardContent({
   onClaimCard,
   onReturnCard,
 }: FlowBoardContentProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
   const mono = monoFontFamily(layout.platform);
   const isDark = isDarkSurface(theme.colors.surface0);
@@ -885,7 +881,7 @@ const AgentRoleTrackStrip = memo(function AgentRoleTrackStrip({
   mono: string;
   theme: PluginTheme;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
 
   if (!track.hasHarnessMetadata) {
     let fallbackColor = theme.colors.foregroundMuted;
@@ -1052,7 +1048,7 @@ const FlowBoardCardTile = memo(function FlowBoardCardTile({
   onOpenAgent?: () => void;
   onOpenWorkspace?: () => void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
 
   const stage: FlowBoardStageId = card.stage ?? "active";
   let railColor = theme.colors.border;

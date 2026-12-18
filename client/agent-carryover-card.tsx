@@ -1,9 +1,10 @@
 import React, { memo, useMemo } from "react";
 import { Platform, StyleSheet, Text, View } from "react-native";
-import { useTranslation, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { CrossHostAgentCarryoverTimelineData } from "../shared/contracts.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
+import { useEnsureSidebarDeviceSettingsBridge } from "./web.js";
 
 function singleLineText(raw: string | null | undefined, maxLen = 140): string {
   if (!raw) return "";
@@ -18,7 +19,8 @@ export const AgentCarryoverCard = memo(function AgentCarryoverCard(
 ) {
   const { item, theme } = props;
   const payload = item.data;
-  const { t } = useTranslation(messages);
+  useEnsureSidebarDeviceSettingsBridge();
+  const { t } = useTeamCollabTranslation();
   const mono = Platform.select({ ios: "Menlo", android: "monospace", default: "monospace" });
 
   const styles = useMemo(

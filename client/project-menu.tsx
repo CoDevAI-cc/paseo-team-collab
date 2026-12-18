@@ -1,10 +1,10 @@
 import React, { memo, useEffect, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useProject, useTranslation, type ProjectRef } from "@getpaseo/plugin/client";
+import { useProject, type ProjectRef } from "@getpaseo/plugin/client";
 import { copyText, Modal, useToast } from "@getpaseo/plugin/client/ui";
 import { ModalMenuItem } from "./group-editor.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 import type { ProjectTarget } from "./move-project.js";
 
 export interface ProjectMenuTarget extends ProjectTarget {
@@ -34,7 +34,7 @@ const ProjectSnapshotItems = memo(function ProjectSnapshotItems({
   onCopyPath(path: string): void;
   theme: PluginTheme;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const rootPath = useProject(reference, (project) => project.rootPath) ?? fallbackPath ?? null;
 
   return (
@@ -79,7 +79,7 @@ export const ProjectMenuModal = memo(function ProjectMenuModal({
   onClose(): void;
   theme: PluginTheme;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);

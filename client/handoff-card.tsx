@@ -1,7 +1,7 @@
 import React, { memo, useCallback, useEffect, useRef, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { openExternalUrl, useTranslation, type PluginHostProps } from "@getpaseo/plugin/client";
+import { openExternalUrl, type PluginHostProps } from "@getpaseo/plugin/client";
 import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
 import type { WorkspaceHandoffBrief } from "../shared/contracts.js";
 import {
@@ -9,7 +9,7 @@ import {
   isDarkSurface,
   resolveIdentityForeground,
 } from "../shared/identity-palette.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 import {
   ActionButton,
   formatShortTimestamp,
@@ -205,7 +205,7 @@ export const HandoffBriefCard = memo(function HandoffBriefCard({
   canClaim = false,
   claimBusy = false,
 }: HandoffBriefCardProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
   const mono = monoFontFamily(layout.platform);
   const isDark = isDarkSurface(theme.colors.surface0);

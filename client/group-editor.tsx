@@ -9,12 +9,11 @@ import {
   type TextInputKeyPressEventData,
 } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { GROUP_COLORS, resolveGroupColorHex, type Appearance } from "../shared/appearance.js";
 import type { Group, GroupColor, GroupIcon } from "../shared/groups.js";
 import { useGroups, type GroupDraft } from "./groups.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 import { ActionButton } from "./ui-primitives.js";
 
 export function groupColorValue(color: GroupColor | null | undefined, theme: PluginTheme): string {
@@ -191,7 +190,7 @@ export const ModalBackButton = memo(function ModalBackButton({
   onPress(): void;
   theme: PluginTheme;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const [hovered, setHovered] = useState(false);
   return (
     <Pressable
@@ -227,7 +226,7 @@ export const AppearanceFields = memo(function AppearanceFields({
   onEmojiChange(text: string): void;
   theme: PluginTheme;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const accent = groupColorValue(value.color, theme);
 
   return (
@@ -374,7 +373,7 @@ export const GroupEditorModal = memo(function GroupEditorModal({
   onClose(): void;
   theme: PluginTheme;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const { state, scopeMemberId, createGroup, updateGroup } = useGroups(memberId);
   const [draft, setDraft] = useState<GroupDraft>(EMPTY_DRAFT);
   const [emoji, setEmoji] = useState("");
@@ -567,7 +566,7 @@ export const AppearanceEditorModal = memo(function AppearanceEditorModal({
   onClose(): void;
   theme: PluginTheme;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const [draft, setDraft] = useState<Appearance>(value);
   const [emoji, setEmoji] = useState("");
   const [busy, setBusy] = useState(false);

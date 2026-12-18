@@ -24,6 +24,7 @@ import {
   type BotWorkbenchUiInspectorTab,
   type BotWorkbenchUiPreferences,
   type DeviceSoundPreferences,
+  type LanguageOverride,
   type OfflineMemberPrefsStashEntry,
   type SidebarCustomFields,
   type SidebarDensityMode,
@@ -91,6 +92,7 @@ export interface SidebarPreferences {
   primaryBotUpdatedAt: string | null;
   syncedPrefsMemberId: string | null;
   offlineMemberPrefsStash: Record<string, OfflineMemberPrefsStashEntry>;
+  languageOverride: LanguageOverride;
 }
 
 export type SoundPreferencesPatch = Partial<Omit<DeviceSoundPreferences, "customScope">> & {
@@ -485,6 +487,7 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     primaryBotUpdatedAt: prefs.primaryBotUpdatedAt,
     syncedPrefsMemberId: prefs.syncedPrefsMemberId,
     offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(prefs.offlineMemberPrefsStash),
+    languageOverride: prefs.languageOverride,
   };
 }
 
@@ -627,6 +630,10 @@ function isOpenTopWorkspaceOn(val: unknown): val is SidebarOpenTopWorkspaceOn {
 
 function isBotDockScopeFilter(val: unknown): val is BotDockScopeFilter {
   return val === "all" || val === "team" || val === "mine";
+}
+
+function isLanguageOverride(val: unknown): val is LanguageOverride {
+  return val === "auto" || val === "zh-CN" || val === "en";
 }
 
 function normalizeSectionRowLimit(val: unknown): number {
@@ -819,6 +826,9 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
     primaryBotUpdatedAt: normalizeIsoTimestampOrNull(obj.primaryBotUpdatedAt),
     syncedPrefsMemberId: normalizeMemberPrefsKey(obj.syncedPrefsMemberId),
     offlineMemberPrefsStash: normalizeOfflineMemberPrefsStash(obj.offlineMemberPrefsStash),
+    languageOverride: isLanguageOverride(obj.languageOverride)
+      ? obj.languageOverride
+      : DEFAULT_SIDEBAR_PREFERENCES.languageOverride,
   };
 }
 
@@ -922,7 +932,8 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     a.primaryBotKey === b.primaryBotKey &&
     a.primaryBotUpdatedAt === b.primaryBotUpdatedAt &&
     a.syncedPrefsMemberId === b.syncedPrefsMemberId &&
-    deepJsonEqual(a.offlineMemberPrefsStash, b.offlineMemberPrefsStash)
+    deepJsonEqual(a.offlineMemberPrefsStash, b.offlineMemberPrefsStash) &&
+    a.languageOverride === b.languageOverride
   );
 }
 
@@ -1057,6 +1068,9 @@ function diffSidebarPreferences(
   }
   if (!deepJsonEqual(prev.offlineMemberPrefsStash, next.offlineMemberPrefsStash)) {
     diff.offlineMemberPrefsStash = cloneOfflineMemberPrefsStash(next.offlineMemberPrefsStash);
+  }
+  if (prev.languageOverride !== next.languageOverride) {
+    diff.languageOverride = next.languageOverride;
   }
   if (!customFieldsEqual(prev.customFields, next.customFields)) {
     const cfDiff: Partial<SidebarCustomFields> = {};
@@ -1760,7 +1774,7 @@ function useOptionalSidebarDeviceSettings(): SettingsState<
   }
 }
 
-function useEnsureSidebarDeviceSettingsBridge(): void {
+export function useEnsureSidebarDeviceSettingsBridge(): void {
   const deviceSettings = useOptionalSidebarDeviceSettings();
   const latestDeviceSettingsRef = useRef(deviceSettings);
   latestDeviceSettingsRef.current = deviceSettings;
@@ -1884,6 +1898,22 @@ export function useSidebarPreferences(): readonly [
     return updateSidebarPreferences(patchOrUpdater);
   }, []);
   return [prefs, update] as const;
+}
+
+export function getLanguageOverride(): LanguageOverride {
+  return getSidebarPreferences().languageOverride;
+}
+
+export function setLanguageOverride(next: LanguageOverride): SidebarPreferences {
+  return updateSidebarPreferences({ languageOverride: next });
+}
+
+export function useLanguageOverride(): LanguageOverride {
+  return useSyncExternalStore(
+    subscribeSidebarPreferences,
+    getLanguageOverride,
+    getLanguageOverride,
+  );
 }
 
 export function getDeviceSoundPreferences(): DeviceSoundPreferences {

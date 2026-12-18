@@ -4,7 +4,7 @@
 
 ## 核心能力
 
-- **自主 Team Bots 与 5-Tab 工作台**：跨节点托管个人与团队共享 Bot（涵盖 `BotDock`、`ThreadPicker`、`InboxSheet`、Bot 编辑器与 `Setup` / `Knowledge` / `Memory` / `Capabilities` / `Runtime` 5-Tab 工作台）。每个 Bot 拥有独立 `SOUL.md`、`AGENTS.md`、FTS5/Mem0 分层记忆、`SKILL.md` 技能包、MCP 绑定、支持 IANA 时区的定时/事件触发（`bot_manage_schedule` 支持 `timezone`、`effectiveTimezone` 与带偏移 `nextRunAt`）、外发 Webhook 与预算熔断护栏；内置 `harness-curator` 种子模板（`server/bot-templates/harness-curator/`，4 个技能包与 36 题回归集/检查器）及配套可观测工具（`bot_usage_turns`、`bot_usage_summary` `groupBy="bot"`、上限 500 的 `bot_audit_recent` / 解除截断并带 `turnId` 的 `bot_recent_work_digest`、以及 `bot_dispatch_agent` 创建强制前台 `background: false`）。支持多 Bot 委派（`@cto`、`@ops`）与审核裁决、`botWorkbenchUi` 设备级持久化（上次活跃话题、LRU-50 草稿、Inspector Tab、分栏宽度）、composer 常驻模型与权限策略 chip、`+ Bot` 挂载（`@handle` pill）以及原生会话直达。
+- **自主 Team Bots 与 5-Tab 工作台**：跨节点托管个人与团队共享 Bot（涵盖 `BotDock`、`ThreadPicker`、`InboxSheet`、支持折叠编辑 `AGENTS.md` 的 Bot 编辑器与 `Setup` / `Knowledge` / `Memory` / `Capabilities` / `Runtime` 5-Tab 工作台）。每个 Bot 拥有独立 `SOUL.md`、`AGENTS.md`、继承/局部 `USER.md` 画像、只读 `knowledge/`、FTS5/Mem0 分层记忆、`SKILL.md` 技能包、MCP 绑定、支持 IANA 时区的定时/事件触发（`bot_manage_schedule` 支持 `timezone`、`effectiveTimezone` 与带偏移 `nextRunAt`）、外发 Webhook 与预算熔断护栏；内置五层跨层感知 AI 文本优化器（避免 `SOUL.md`、`AGENTS.md`、共享/局部画像、`knowledge/`、`MEMORY.md` 与 `SKILL.md` 内容重复）、v3 定期复盘与 4 目标人工审批进化提案（`soul` / `agents` / `private_skill` / `knowledge`，含旧模板自动/一键升级及空改动/重复提案去重）、`harness-curator` 种子模板（`server/bot-templates/harness-curator/`，4 个技能包与 36 题回归集/检查器）及配套可观测工具（`bot_usage_turns`、`bot_usage_summary` `groupBy="bot"`、上限 500 的 `bot_audit_recent` / 解除截断并带 `turnId` 的 `bot_recent_work_digest`、以及 `bot_dispatch_agent` 创建强制前台 `background: false`）；支持多 Bot 委派（`@cto`、`@ops`）与审核裁决、`botWorkbenchUi` 设备级持久化（上次活跃话题、LRU-50 草稿、Inspector Tab、分栏宽度）以及原生会话直达。
 - **工作区归属与 Worktree 隔离**：为工作区与子代理记录归属成员（或 `system-bot`）；开启 `enforceWorktreeOnCreate` 后自动将主检出目录创建转为独立 Git Worktree，并仅在 Worktree 级别写入 Git 身份与凭据配置（`extensions.worktreeConfig`）。
 - **未认领提交与推送防护**：开启 `blockUnclaimedGitCommitPush` 后，在未认领工作区与禁止直接提交的共享主检出目录追加提示词约束，并在权限审批阶段拦截 `git commit`、`git push`、`gh pr create` 与 `tea pr create`。
 - **团队侧边栏、BotDock 与保存视图**：提供可选的 **Team Collab & Bots** 侧边栏视图（在 `Settings → Sidebar → Sidebar view` 开启），将顶部 `BotDock` 与多维分组工作区（成员、主机、项目、PR 状态、活跃度、平铺）、五维分面过滤、跨节点同步的 Saved Views、`#PR` / `!MR` / `#Issue` / `:port` 链接速查及分级风险校验批量归档融为一体。
@@ -13,7 +13,7 @@
 
 ## 快速配置
 
-1. 打开 **Settings → Team Collab & Bots** 检查或编辑团队成员名录、职能团队标签（如 `fe`、`be`、`qa`）以及各成员的 Git Token 或 SSH 密钥路径。
+1. 打开 **Settings → Team Collab & Bots** 检查或编辑团队成员名录、职能团队标签（如 `fe`、`be`、`qa`）、各成员的 Git Token 或 SSH 密钥路径，以及 **当前终端** 设备偏好（默认成员身份与 **插件界面语言** 覆盖 `languageOverride`：`auto` | `zh-CN` | `en`）。
 2. 在 **Settings → Sidebar → Sidebar view** 启用 **Team Collab & Bots** 侧边栏视图，展示顶部 `BotDock` 与团队工作区视图。
 3. 从顶部 `BotDock`（或 `/bot`、`team-collab-open-bots`）创建或挂载首批 **Team Bots**，配置 Soul、分层记忆、技能包、委派角色与日预算护栏。
 4. 按节点配置协作策略（`enforceWorktreeOnCreate`、`blockUnclaimedGitCommitPush`、`allowSharedLocalCheckoutCommit`、数据保留天数与日预算阈值）。

@@ -1,7 +1,13 @@
-import { defineTranslations } from "@getpaseo/plugin/client";
-import type { CrossHostErrorCode, HandoffConflictInfo } from "../shared/contracts.js";
+import { useCallback, useMemo } from "react";
+import { defineTranslations, useTranslation as useHostTranslation } from "@getpaseo/plugin/client";
+import type {
+  CrossHostErrorCode,
+  HandoffConflictInfo,
+  LanguageOverride,
+} from "../shared/contracts.js";
 import en from "./locales/en.json";
 import zhCN from "./locales/zh-CN.json";
+import { getLanguageOverride, useLanguageOverride } from "./web.js";
 
 export const TEAM_USAGE_SCREEN_ID = "team-usage" as const;
 export const TEAM_SETTINGS_SCREEN_ID = "team-collab-settings" as const;
@@ -19,6 +25,111 @@ export const messages = defineTranslations({
     "zh-Hans-CN": zhCN,
   },
 });
+
+function flattenLocaleResource(
+  resource: Record<string, unknown>,
+  prefix = "",
+  out: Map<string, string> = new Map(),
+): Map<string, string> {
+  for (const [k, v] of Object.entries(resource)) {
+    const next = prefix ? `${prefix}.${k}` : k;
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      flattenLocaleResource(v as Record<string, unknown>, next, out);
+    } else if (typeof v === "string") {
+      out.set(next, v);
+    }
+  }
+  return out;
+}
+
+const BUNDLED_LOCALE_MAPS: Readonly<Record<"en" | "zh-CN", ReadonlyMap<string, string>>> = {
+  en: flattenLocaleResource(en as Record<string, unknown>),
+  "zh-CN": flattenLocaleResource(zhCN as Record<string, unknown>),
+};
+
+export function resolveBundledTranslation(
+  locale: "zh-CN" | "en",
+  key: string,
+  params?: Record<string, string | number>,
+): string {
+  const primary = BUNDLED_LOCALE_MAPS[locale];
+  const fallback = BUNDLED_LOCALE_MAPS.en;
+  let template = primary.get(key);
+  if (template === undefined && params && typeof params.count === "number") {
+    const pluralSuffix = locale === "en" && params.count === 1 ? "_one" : "_other";
+    template = primary.get(`${key}${pluralSuffix}`) ?? primary.get(`${key}_other`);
+  }
+  if (template === undefined) {
+    template = fallback.get(key);
+    if (template === undefined && params && typeof params.count === "number") {
+      const pluralSuffix = params.count === 1 ? "_one" : "_other";
+      template = fallback.get(`${key}${pluralSuffix}`) ?? fallback.get(`${key}_other`);
+    }
+  }
+  if (template === undefined) {
+    return key;
+  }
+  if (!params) {
+    return template;
+  }
+  return template.replace(/\{\{-?\s*([^},\s]+)(?:[^}]*)\}\}/g, (match, name: string) => {
+    const val = params[name];
+    return val === undefined ? match : String(val);
+  });
+}
+
+export type TeamCollabTranslateFn = ReturnType<typeof useHostTranslation<typeof en>>["t"];
+
+export function useTeamCollabTranslation(): {
+  locale: string;
+  hostLocale: string;
+  languageOverride: LanguageOverride;
+  t: TeamCollabTranslateFn;
+} {
+  const host = useHostTranslation(messages);
+  const languageOverride = useLanguageOverride();
+  const locale = languageOverride === "auto" ? host.locale : languageOverride;
+  const t = useCallback<TeamCollabTranslateFn>(
+    ((key: string, ...args: unknown[]) => {
+      if (languageOverride === "zh-CN" || languageOverride === "en") {
+        const params =
+          args[0] && typeof args[0] === "object"
+            ? (args[0] as Record<string, string | number>)
+            : undefined;
+        return resolveBundledTranslation(languageOverride, key, params);
+      }
+      return (host.t as (k: string, ...rest: unknown[]) => string)(key, ...args);
+    }) as TeamCollabTranslateFn,
+    [host.t, languageOverride],
+  );
+  return useMemo(
+    () => ({
+      locale,
+      hostLocale: host.locale,
+      languageOverride,
+      t,
+    }),
+    [host.locale, languageOverride, locale, t],
+  );
+}
+
+export function translateWithLanguageOverride(
+  hostTranslate:
+    | ((key: string, params?: Record<string, string | number>) => string)
+    | null
+    | undefined,
+  key: string,
+  params?: Record<string, string | number>,
+  override: LanguageOverride = getLanguageOverride(),
+): string {
+  if (override === "zh-CN" || override === "en") {
+    return resolveBundledTranslation(override, key, params);
+  }
+  if (typeof hostTranslate === "function") {
+    return hostTranslate(key, params);
+  }
+  return resolveBundledTranslation("en", key, params);
+}
 
 export type HandoffConflictKey =
   | "handoffPanel.conflictAlreadyClaimed"

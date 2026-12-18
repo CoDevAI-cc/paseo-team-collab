@@ -33,13 +33,13 @@ Team Bots 落地后，各成员与团队 Bot 的 `SOUL.md`、`AGENTS.md` 与私�
 
 ## 3. 交付范围
 
-| 模块 / 资产                                           | 交付内容                                                                                           |
-| :---------------------------------------------------- | :------------------------------------------------------------------------------------------------- |
-| `server/bot-templates/harness-curator/`               | `SOUL.md`、`AGENTS.md`、4 个技能包与 36 题回归集/检查器；`AGENTS.md` 第 1 步对齐内置工具采集       |
-| `shared/bots.ts` & `server/bot-scheduler.ts`          | `BotScheduleSchema.timezone`、`matchesSimpleCronParts`、`computeScheduleNextRunAt`、按时区求值调度 |
-| `server/usage-ledger.ts` & `server/bot-tools.ts`      | `bot_dispatch_agent` `background: false`、`bot_manage_schedule` 时区/回显、`bot_usage_turns`、`bot_usage_summary(groupBy)`、500 上限与 `turnId` |
-| `tests/`                                              | 覆盖 dispatch 前台约束、时区与 `nextRunAt`、`groupBy="bot"`、`bot_usage_turns` 过滤/隔离、digest 大窗口不截断 |
-| `docs/`、`README*.md`、`OVERVIEW*.md`                 | 英中双语文档与架构文档同步补齐                                                                     |
+| 模块 / 资产                                      | 交付内容                                                                                                                                        |
+| :----------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `server/bot-templates/harness-curator/`          | `SOUL.md`、`AGENTS.md`、4 个技能包与 36 题回归集/检查器；`AGENTS.md` 第 1 步对齐内置工具采集                                                    |
+| `shared/bots.ts` & `server/bot-scheduler.ts`     | `BotScheduleSchema.timezone`、`matchesSimpleCronParts`、`computeScheduleNextRunAt`、按时区求值调度                                              |
+| `server/usage-ledger.ts` & `server/bot-tools.ts` | `bot_dispatch_agent` `background: false`、`bot_manage_schedule` 时区/回显、`bot_usage_turns`、`bot_usage_summary(groupBy)`、500 上限与 `turnId` |
+| `tests/`                                         | 覆盖 dispatch 前台约束、时区与 `nextRunAt`、`groupBy="bot"`、`bot_usage_turns` 过滤/隔离、digest 大窗口不截断                                   |
+| `docs/`、`README*.md`、`OVERVIEW*.md`            | 英中双语文档与架构文档同步补齐                                                                                                                  |
 
 ---
 

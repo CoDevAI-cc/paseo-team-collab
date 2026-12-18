@@ -1,12 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
   buildDefaultLearningSchedule,
   DEFAULT_BOT_KNOWLEDGE_POLICY,
+  isLegacyDefaultLearningPrompt,
   normalizeBotInspectorTab,
   type BotDefinition,
   type BotEvolutionProposal,
@@ -25,11 +25,15 @@ import {
   type TeamCollabMcpRegistryTestOutput,
 } from "../shared/contracts.js";
 import { AgentTextAssist } from "./agent-text-assist.js";
-import { BotEvolutionProposalsCard, enableBotPeriodicLearning } from "./bot-evolution-proposals.js";
+import {
+  BotEvolutionProposalsCard,
+  enableBotPeriodicLearning,
+  refreshBotPeriodicLearningPrompt,
+} from "./bot-evolution-proposals.js";
 import { BotKnowledgePanel } from "./bot-knowledge-panel.js";
 import { BotSkillsTriggersPanels } from "./bot-skills-triggers-panels.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 
 export type BotInspectorTab = BotWorkbenchInspectorTab;
 
@@ -90,7 +94,7 @@ export function BotInspectorPanels({
   onRolloverThread,
   threadBusy = false,
 }: BotInspectorPanelsProps) {
-  const { t, locale } = useTranslation(messages);
+  const { t, locale } = useTeamCollabTranslation();
   const toast = useToast();
   const resolvedTab = normalizeBotInspectorTab(activeTab) ?? "setup";
 
@@ -861,6 +865,33 @@ export function BotInspectorPanels({
     }
   };
 
+  const handleRefreshPeriodicLearningPrompt = async () => {
+    if (!canEdit || !actorMemberId) return;
+    setSaving(true);
+    try {
+      const updated = await refreshBotPeriodicLearningPrompt({
+        bot,
+        actorMemberId,
+        hostEntry,
+        locale,
+      });
+      if (updated) {
+        toast.show(t("bots.toastLearningRefreshed"), { variant: "success" });
+        await onRefreshBrain();
+      }
+    } catch (error) {
+      toast.error(
+        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const isLegacyLearningSchedule = Boolean(
+    learningSchedule && isLegacyDefaultLearningPrompt(learningSchedule.prompt),
+  );
+
   const pendingSoulProposals = evolutionProposals.filter(
     (p) => p.status === "pending" && p.target === "soul",
   );
@@ -1578,6 +1609,15 @@ export function BotInspectorPanels({
                   botId={bot.id}
                   actorMemberId={actorMemberId}
                   resetKey={brainSaveNonce}
+                  contextHints={{
+                    profileTarget:
+                      inheritedProfileScope === "team" || bot.scope === "team"
+                        ? "shared_team"
+                        : "shared_member",
+                    profileId:
+                      inheritedProfileId ??
+                      (bot.scope === "team" ? (bot.teamSlug ?? "default") : bot.ownerMemberId),
+                  }}
                   disabled={!canEdit}
                   label={sharedProfileDirty ? t("bots.unsavedChangesBadge") : undefined}
                 />
@@ -1620,6 +1660,7 @@ export function BotInspectorPanels({
                 botId={bot.id}
                 actorMemberId={actorMemberId}
                 resetKey={brainSaveNonce}
+                contextHints={{ profileTarget: "bot_user_override" }}
                 disabled={!canEdit}
                 label={
                   userDirty
@@ -1774,6 +1815,11 @@ export function BotInspectorPanels({
                   })
                 : t("bots.learningScheduleDisabled")}
             </Text>
+            {isLegacyLearningSchedule ? (
+              <Text style={{ color: theme.colors.statusWarning, fontSize: 11 }}>
+                {t("bots.learningLegacyPromptHint")}
+              </Text>
+            ) : null}
             {canEdit ? (
               <View style={styles.chipRow}>
                 {!learningSchedule || !learningSchedule.enabled ? (
@@ -1788,6 +1834,26 @@ export function BotInspectorPanels({
                   >
                     <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "600" }}>
                       {t("bots.learningEnableAction")}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                {isLegacyLearningSchedule ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={saving}
+                    onPress={() => void handleRefreshPeriodicLearningPrompt()}
+                    style={[
+                      styles.chipBtn,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.statusWarning,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{ color: theme.colors.statusWarning, fontSize: 11, fontWeight: "600" }}
+                    >
+                      {t("bots.learningRefreshPromptAction")}
                     </Text>
                   </Pressable>
                 ) : null}

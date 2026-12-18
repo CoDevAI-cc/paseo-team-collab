@@ -14,7 +14,7 @@ const toastMocks = vi.hoisted(() => ({
 type PreviewHostModule = typeof import("../preview/host.js");
 const hostModuleBox = vi.hoisted(() => ({ current: null as PreviewHostModule | null }));
 hostModuleBox.current = previewHost;
-import { Platform } from "react-native";
+import { Platform, Pressable } from "react-native";
 
 vi.mock("@getpaseo/plugin/client", async () => {
   const utils = await import("./helpers/rnw-test-utils.js");
@@ -1547,6 +1547,112 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
         extra.dispose();
       }
       regM4.dispose();
+      resetTeamCollabHostRegistry();
+      Platform.OS = ORIGINAL_PLATFORM_OS;
+    }
+  });
+
+  it("expands AGENTS.md editor section in create mode and sends fieldKind bot_agents to optimizeText", async () => {
+    Platform.OS = "ios";
+    resetTeamCollabHostRegistry();
+    const optimizeCalls: Array<Record<string, unknown>> = [];
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listProviders: async () => [],
+      createBot: async () => ({ ok: true, summary: SAMPLE_BOT_SUMMARY }),
+      optimizeText: async (input) => {
+        optimizeCalls.push(input as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          optimizedText: "# Optimized AGENTS\n- Always run check:agent",
+          summary: "Added verification gate",
+          providerUsed: "claude",
+          error: null,
+        };
+      },
+    });
+
+    const collectLocalText = (node: ReactTestInstance): string =>
+      node.children.map((c) => (typeof c === "string" ? c : collectLocalText(c))).join(" ");
+    const findAllBtns = (root: ReactTestInstance, label: string) =>
+      root
+        .findAll((n) => n.type === Pressable && typeof n.props?.onPress === "function")
+        .filter((n) => collectLocalText(n).includes(label));
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(BotEditorModal, {
+            open: true,
+            onOpenChange: () => {},
+            theme: TEST_THEME,
+            actorMemberId: "jerry",
+            defaultHostId: "m4",
+            initialTemplateId: "conductor",
+          }),
+        );
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+
+      // Initially AGENTS.md section is collapsed
+      expect(collectLocalText(renderer!.root)).toContain("bots.editorAgentsSectionToggle");
+      expect(
+        renderer!.root.findAll(
+          (n) => String(n.type) === "MockTextInput" && n.props?.placeholder === "bots.agentsLabel",
+        ),
+      ).toHaveLength(0);
+
+      // Expand AGENTS.md section
+      const toggleBtn = findAllBtns(renderer!.root, "bots.editorAgentsSectionToggle")[0];
+      expect(toggleBtn).toBeDefined();
+      await act(async () => {
+        toggleBtn!.props.onPress();
+      });
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+      expect(
+        renderer!.root.findAll(
+          (n) => String(n.type) === "MockTextInput" && n.props?.placeholder === "bots.agentsLabel",
+        ),
+      ).toHaveLength(1);
+
+      // Expand the newly visible AGENTS AgentTextAssist and trigger AI optimize
+      const optimizeBtns = findAllBtns(renderer!.root, "bots.aiOptimizeAction");
+      expect(optimizeBtns.length).toBeGreaterThanOrEqual(2);
+      await act(async () => {
+        optimizeBtns[optimizeBtns.length - 1]!.props.onPress();
+      });
+      const runBtns = findAllBtns(renderer!.root, "bots.aiOptimizeRun");
+      expect(runBtns.length).toBeGreaterThan(0);
+      await act(async () => {
+        await runBtns[runBtns.length - 1]!.props.onPress();
+      });
+
+      expect(optimizeCalls[optimizeCalls.length - 1]).toEqual(
+        expect.objectContaining({
+          fieldKind: "bot_agents",
+        }),
+      );
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
+      reg.dispose();
       resetTeamCollabHostRegistry();
       Platform.OS = ORIGINAL_PLATFORM_OS;
     }

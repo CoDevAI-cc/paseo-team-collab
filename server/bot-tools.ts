@@ -15,6 +15,7 @@ import {
   BotIdSchema,
   BotScheduleSchema,
   computeScheduleNextRunAt,
+  getDefaultAgentsMarkdown,
   isInternalBotAgentRecord,
   isInternalBotWorkspaceRecord,
   isManagedBotDirectory,
@@ -2524,9 +2525,11 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       name: "bot_propose_evolution",
       title: "Propose SOUL, AGENTS, Skill, or Knowledge Evolution",
       description:
-        "Submit a proposed improvement to SOUL.md, AGENTS.md, a private skill (SKILL.md or references/*.md), or bot knowledge/*.md for human review and approval in Bot Workbench.",
+        "Submit a complete replacement improvement to one of the 4 protected bot layers for human approval: soul (SOUL.md: identity/tone/values), agents (AGENTS.md: boot/collaboration/tool/output rules), private_skill (skills/<skillId>/SKILL.md or references/*.md: repeatable multi-step SOP, requires skillId), or knowledge (knowledge/<slug>.md: static reference doc).",
       input: z.object({
-        target: BotEvolutionTargetSchema,
+        target: BotEvolutionTargetSchema.describe(
+          "Single target layer: 'soul' (identity/tone/values ONLY), 'agents' (operating/collaboration/tool/output manual ONLY), 'private_skill' (repeatable SOP, requires skillId), or 'knowledge' (static read-only reference doc).",
+        ),
         skillId: BotIdSchema.optional(),
         targetPath: z
           .string()
@@ -2538,7 +2541,14 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           ),
         title: z.string().trim().min(1).max(120),
         rationale: z.string().trim().min(1).max(2000),
-        proposedMarkdown: z.string().trim().min(1).max(65536),
+        proposedMarkdown: z
+          .string()
+          .trim()
+          .min(1)
+          .max(65536)
+          .describe(
+            "Complete updated Markdown content to replace the target file (never submit partial diff snippets).",
+          ),
       }),
       execute: async (input) => {
         const liveBot = getLiveBot();
@@ -2594,6 +2604,74 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           }
         }
 
+        const normalizeEvolutionMarkdown = (value: string): string =>
+          value.replace(/\r\n/g, "\n").trim();
+        const proposedNormalized = normalizeEvolutionMarkdown(input.proposedMarkdown);
+        const normalizedSkillId = input.target === "private_skill" ? (input.skillId ?? null) : null;
+
+        let currentContent = "";
+        let matchesDefaultTemplate = false;
+        if (input.target === "soul") {
+          currentContent = botStore.readSoul(liveBot.id);
+        } else if (input.target === "agents") {
+          const agentsFile = botStore.readAgents(liveBot.id);
+          currentContent = agentsFile.exists ? agentsFile.content : "";
+          if (!agentsFile.exists) {
+            const defaultEn = normalizeEvolutionMarkdown(
+              getDefaultAgentsMarkdown(liveBot.templateId, "en"),
+            );
+            const defaultZh = normalizeEvolutionMarkdown(
+              getDefaultAgentsMarkdown(liveBot.templateId, "zh-CN"),
+            );
+            matchesDefaultTemplate =
+              proposedNormalized === defaultEn || proposedNormalized === defaultZh;
+          }
+        } else if (input.target === "knowledge" && resolvedTargetPath) {
+          currentContent =
+            botStore.readKnowledgeDoc("bot", resolvedTargetPath, liveBot.id)?.content ?? "";
+        } else if (input.target === "private_skill" && input.skillId) {
+          currentContent = resolvedTargetPath
+            ? (botStore.readPrivateSkillReference(liveBot.id, input.skillId, resolvedTargetPath) ??
+              "")
+            : (botStore.readPrivateSkill(liveBot.id, input.skillId) ?? "");
+        }
+        const currentNormalized = normalizeEvolutionMarkdown(currentContent);
+        if (
+          matchesDefaultTemplate ||
+          (currentNormalized && currentNormalized === proposedNormalized)
+        ) {
+          return {
+            text: "No-op proposal: proposedMarkdown matches the current file content.",
+            isError: true,
+          };
+        }
+
+        const existingPending = memoryStore
+          .listEvolutionProposals(liveBot.id, { status: "pending", limit: 30 })
+          .find(
+            (p) =>
+              p.target === input.target &&
+              (p.skillId ?? null) === normalizedSkillId &&
+              (p.targetPath ?? null) === resolvedTargetPath &&
+              normalizeEvolutionMarkdown(p.proposedMarkdown) === proposedNormalized,
+          );
+        if (existingPending) {
+          return {
+            text: JSON.stringify(
+              {
+                ok: true,
+                deduplicated: true,
+                proposalId: existingPending.proposalId,
+                status: existingPending.status,
+                note: "An identical pending evolution proposal already exists.",
+              },
+              null,
+              2,
+            ),
+            structuredContent: { ok: true, deduplicated: true, proposal: existingPending },
+          };
+        }
+
         const pendingCount = memoryStore.countPendingEvolutionProposals(liveBot.id);
         if (pendingCount >= 20) {
           return {
@@ -2605,7 +2683,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           proposalId: `evo_${crypto.randomBytes(6).toString("hex")}`,
           botId: liveBot.id,
           target: input.target,
-          skillId: input.target === "private_skill" ? (input.skillId ?? null) : null,
+          skillId: normalizedSkillId,
           targetPath: resolvedTargetPath,
           title: input.title,
           rationale: input.rationale,

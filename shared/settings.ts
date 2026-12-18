@@ -164,6 +164,7 @@ import {
   BOT_CORE_MEMORY_MAX_BYTES,
   BOT_CORE_MEMORY_MIN_BYTES,
   BOT_ID_PATTERN,
+  BOT_LEARNING_PROMPT_VERSION,
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
   BOT_STARTER_TEMPLATES,
   BotAvatarPresetIdSchema,
@@ -204,11 +205,13 @@ import {
   isInternalBotAgentRecord,
   isInternalBotWorkspaceRecord,
   isInternalOptimizerAgentRecord,
+  isLegacyDefaultLearningPrompt,
   isManagedBotDirectory,
   isManagedBotMetadata,
   isValidSimpleCronExpr,
   makeBotDockKey,
   parseManagedBotMetadata,
+  refreshLegacyLearningSchedule,
   sortBotsForDock,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_SCOPE_META_KEY,
@@ -254,6 +257,7 @@ export {
   BOT_CORE_MEMORY_MAX_BYTES,
   BOT_CORE_MEMORY_MIN_BYTES,
   BOT_ID_PATTERN,
+  BOT_LEARNING_PROMPT_VERSION,
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
   BOT_STARTER_TEMPLATES,
   BotAvatarPresetIdSchema,
@@ -294,11 +298,13 @@ export {
   isInternalBotAgentRecord,
   isInternalBotWorkspaceRecord,
   isInternalOptimizerAgentRecord,
+  isLegacyDefaultLearningPrompt,
   isManagedBotDirectory,
   isManagedBotMetadata,
   isValidSimpleCronExpr,
   makeBotDockKey,
   parseManagedBotMetadata,
+  refreshLegacyLearningSchedule,
   sortBotsForDock,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_SCOPE_META_KEY,
@@ -888,6 +894,10 @@ export const SidebarTitleLinesSchema = z.union([z.literal(1), z.literal(2), z.li
 export const SidebarDensityModeSchema = z.enum(["compact", "standard", "custom"]);
 export type SidebarDensityMode = z.infer<typeof SidebarDensityModeSchema>;
 
+export const LanguageOverrideSchema = z.enum(["auto", "zh-CN", "en"]);
+export type LanguageOverride = z.infer<typeof LanguageOverrideSchema>;
+export const DEFAULT_LANGUAGE_OVERRIDE: LanguageOverride = "auto";
+
 export const SidebarOpenTopWorkspaceOnSchema = z.enum(["off", "single"]);
 export type SidebarOpenTopWorkspaceOn = z.infer<typeof SidebarOpenTopWorkspaceOnSchema>;
 
@@ -1108,6 +1118,7 @@ export const SidebarDevicePreferencesSchema = z.object({
   primaryBotUpdatedAt: z.string().min(1).nullable().catch(null).default(null),
   syncedPrefsMemberId: z.string().min(1).nullable().catch(null).default(null),
   offlineMemberPrefsStash: OfflineMemberPrefsStashSchema,
+  languageOverride: LanguageOverrideSchema.catch("auto").default("auto"),
 });
 export type SidebarDevicePreferences = z.infer<typeof SidebarDevicePreferencesSchema>;
 
@@ -1151,6 +1162,7 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     primaryBotUpdatedAt: null,
     syncedPrefsMemberId: null,
     offlineMemberPrefsStash: {},
+    languageOverride: "auto",
   },
 );
 

@@ -26,7 +26,7 @@
 > **在线交互式预览（免安装）：** [打开 Acme Corp 虚构演示沙盒](https://codevai-cc.github.io/paseo-team-collab/)（全脱敏虚构数据）。
 
 <p align="center">
-  <img src="assets/screenshots/bots-workbench.png" width="760" alt="Team Collab & Bots 5-Tab 工作台，展示多 Bot 委派协同、FTS5 记忆检索、常驻模型/权限芯片、+ Bot 挂载与 Capabilities 面板">
+  <img src="assets/screenshots/bots-workbench.png" width="760" alt="Team Collab & Bots 5-Tab 工作台，展示多 Bot 委派协同、FTS5 记忆检索与 Capabilities 面板">
 </p>
 
 <p align="center">
@@ -51,7 +51,7 @@
 
 ## 核心能力
 
-1. **自主 Team Bots 与多 Bot 协同编排（`BotDock`、`ThreadPicker`、`InboxSheet` 与 5-Tab 工作台）**：跨宿主机托管个人与团队共享 Bot，每个 Bot 拥有独立 `SOUL.md`、`AGENTS.md`、只读 `knowledge/`、FTS5 + Mem0 分层记忆、宿主机/私有 `SKILL.md` 技能包、MCP 绑定、支持 IANA 时区的定时与事件触发器（`bot_manage_schedule` 支持 `timezone`、`effectiveTimezone` 与带偏移 `nextRunAt`）、外发 Webhook 及预算熔断护栏。内置 `harness-curator` 种子模板（`server/bot-templates/harness-curator/`，含 `trace-diagnosis`、`harness-propose`、`regression-eval` 36 题回归集与 checkers、`pareto-select`）及配套可观测工具（`bot_usage_turns`、`bot_usage_summary` `groupBy="bot"`、上限 500 的 `bot_audit_recent` / 解除截断并带 `turnId` 的 `bot_recent_work_digest`，以及 `bot_dispatch_agent` 创建强制前台 `background: false`）。支持多 Bot 委派（`@cto`、`@ops`）与审核裁决协议（`VERDICT: APPROVE` / `REVISE` / `ESCALATE_TO_USER`）和深度守卫；通过 `BotDock`、`ThreadPicker`、`InboxSheet` 统一调度，提供 `botWorkbenchUi` 设备持久化（上次活跃话题、LRU-50 草稿、Inspector Tab、分栏宽度）、composer 常驻模型/写入策略 chip、`+ Bot` 搜索挂载（`@handle` pill）以及 `⋯` 菜单直达原生 Agent 会话。
+1. **自主 Team Bots 与多 Bot 协同编排（`BotDock`、`ThreadPicker`、`InboxSheet` 与 5-Tab 工作台）**：跨宿主机托管个人与团队共享 Bot，每个 Bot 拥有独立 `SOUL.md`、`AGENTS.md`、继承成员/团队画像与局部 `USER.md`、只读 `knowledge/`、FTS5 + Mem0 分层记忆、宿主机/私有 `SKILL.md` 技能包、MCP 绑定、支持 IANA 时区的定时与事件触发器（`bot_manage_schedule` 支持 `timezone`、`effectiveTimezone` 与带偏移 `nextRunAt`）、外发 Webhook 及预算熔断护栏。内置五层跨层感知 AI 文本优化（`AgentTextAssist` 按层注入关联上下文防止内容重复，区分共享画像与 `bot_user_override` 局部覆写，并在 Bot 编辑器提供可折叠 `AGENTS.md` 面板）以及 v3 定期复盘与 4 目标人工审批进化提案（`soul` / `agents` / `private_skill` / `knowledge`，支持旧模板自动/一键升级、空改动与重复提案拦截及长提案展开全文审阅），同时提供 `harness-curator` 种子模板（`server/bot-templates/harness-curator/`，含 `trace-diagnosis`、`harness-propose`、`regression-eval` 36 题回归集与 checkers、`pareto-select`）及配套可观测工具（`bot_usage_turns`、`bot_usage_summary` `groupBy="bot"`、上限 500 的 `bot_audit_recent` / 解除截断并带 `turnId` 的 `bot_recent_work_digest`，以及 `bot_dispatch_agent` 创建强制前台 `background: false`）。支持多 Bot 委派（`@cto`、`@ops`）与审核裁决协议（`VERDICT: APPROVE` / `REVISE` / `ESCALATE_TO_USER`）和深度守卫；通过 `BotDock`、`ThreadPicker`、`InboxSheet` 统一调度，提供 `botWorkbenchUi` 设备持久化（上次活跃话题、LRU-50 草稿、Inspector Tab、分栏宽度）以及 `⋯` 菜单直达原生 Agent 会话。
 2. **工作区身份归属与 Worktree 强制隔离**：通过 `team-collab.owner` 元数据标记成员或 `system-bot` 归属；开启 `enforceWorktreeOnCreate` 后，在已有提交的本地 Git 主检出目录创建工作区时自动转换为独立 `worktree`，并由工作区内新建子代理继承归属。
 3. **Git Worktree 凭据隔离与环境变量注入**：绑定成员至 Worktree 时启用 `extensions.worktreeConfig`，仅向该 Worktree 写入身份与凭据路由配置，不污染主仓库；会话启动（`agent.open.before`）按归属成员注入 `GIT_AUTHOR_*`、`GIT_COMMITTER_*`、`GH_TOKEN`、`GITEA_TOKEN`、`GITLAB_TOKEN` 及 `tea` CLI 包装器 `PATH`。
 4. **未认领工作区提交防护**：开启 `blockUnclaimedGitCommitPush` 后，未认领工作区及默认禁止直接提交的共享主检出目录会在交互式会话追加系统提示约束，并在 `agent.permission.before` 拦截 `git commit`、`git push`、`gh pr create` 与 `tea pr create`。
@@ -119,7 +119,7 @@ paseo plugin ls
 
 各项操作的完整交互说明、策略默认值及宿主机/设备级数据归属请参阅 [用户指南](./docs/guide.zh-CN.md)。
 
-- **插件设置页**：`Settings → Plugins → Team Collab & Bots`（插件 ID：`team-collab`），维护成员名录、职能团队标识（如 `fe`、`be`、`qa`）、Git/SSH 凭据、保留天数、日预算阈值与防护策略开关（`enforceWorktreeOnCreate`、`blockUnclaimedGitCommitPush`、`allowSharedLocalCheckoutCommit`）。
+- **插件设置页**：`Settings → Plugins → Team Collab & Bots`（插件 ID：`team-collab`），配置当前终端设备偏好（`sidebar-device-prefs`，含默认成员身份与 **插件界面语言** 覆盖 `languageOverride`：`auto` | `zh-CN` | `en`），并维护成员名录、职能团队标识（如 `fe`、`be`、`qa`）、Git/SSH 凭据、保留天数、日预算阈值与防护策略开关（`enforceWorktreeOnCreate`、`blockUnclaimedGitCommitPush`、`allowSharedLocalCheckoutCommit`）。
 - **侧边栏视图与 BotDock**：在 `Settings → Sidebar → Sidebar view` 中启用 **Team Collab & Bots** 侧边栏视图（`team-collab-workspaces`），即可在顶部使用 `BotDock` 并管理多节点工作区。
 - **工作区斜杠命令**：
   - `/bot [list | <名称或 ID> [消息]]`：在任意工作区列出、打开或直接唤醒自主 Team Bots。
@@ -157,14 +157,15 @@ paseo plugin ls
 
 ## 标准版 Paseo 兼容与已知边界
 
-| 场景                             | 标准版（upstream）Paseo 下的实际行为                                                                                                                                                                                                |
-| :------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 跨主机 Handoff 传输通道          | 探测到宿主机未暴露 `plugins.invoke` 时，`probe` 返回 `supportsDaemonDirect: false`，客户端自动走 App 客户端分片中转通道（`app_relay`）；即使先尝试直连失败，也会复用同一 `transferId` 自动降级完成传输。                            |
-| 设备级按归属成员通知过滤         | 宿主未提供自定义通知过滤协议时，设置页对应模块自动降级为只读提示，不影响其他功能。                                                                                                                                                  |
-| `agent.create.before` 归属识别   | 不依赖自定义扩展字段 `request.labels`；当标准版 `agent.open.before` 携带 `request.labels`（如 `gitea-workflow`）且 `request.metadata` 缺少归属时，采用非阻塞 fire-and-forget 异步回写 `team-collab.owner`（不阻塞 Hook 生命周期）。 |
-| `agent.lastUsage` 局部或空壳快照 | `UsageLedger` 忽略不含有限计数器的空壳对象（如 compact 后的纯 `contextWindowUsedTokens`），并对缺失 `totalCostUsd` 的部分快照按字段合并基线，避免误判单轮重置与重复计费。                                                           |
-| 共享主检出目录提交               | 默认禁止在非 Worktree 的 Git 主检出目录直接提交或推送，需显式开启 `allowSharedLocalCheckoutCommit` 才会放行。                                                                                                                       |
-| 跨主机 Handoff 覆盖范围          | 仅支持至少包含一次提交（非 unborn HEAD）的 Git 仓库工作区；不传输 `.gitignore` 忽略文件、成员个人 Git 凭据或底层 Agent CLI 私有会话状态。                                                                                           |
+| 场景                                   | 标准版（upstream）Paseo 下的实际行为                                                                                                                                                                                                                                              |
+| :------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 跨主机 Handoff 传输通道                | 探测到宿主机未暴露 `plugins.invoke` 时，`probe` 返回 `supportsDaemonDirect: false`，客户端自动走 App 客户端分片中转通道（`app_relay`）；即使先尝试直连失败，也会复用同一 `transferId` 自动降级完成传输。                                                                          |
+| 设备级按归属成员通知过滤               | 宿主未提供自定义通知过滤协议时，设置页对应模块自动降级为只读提示，不影响其他功能。                                                                                                                                                                                                |
+| `agent.create.before` 归属识别         | 不依赖自定义扩展字段 `request.labels`；当标准版 `agent.open.before` 携带 `request.labels`（如 `gitea-workflow`）且 `request.metadata` 缺少归属时，采用非阻塞 fire-and-forget 异步回写 `team-collab.owner`（不阻塞 Hook 生命周期）。                                               |
+| `agent.lastUsage` 局部或空壳快照       | `UsageLedger` 忽略不含有限计数器的空壳对象（如 compact 后的纯 `contextWindowUsedTokens`），并对缺失 `totalCostUsd` 的部分快照按字段合并基线，避免误判单轮重置与重复计费。                                                                                                         |
+| 共享主检出目录提交                     | 默认禁止在非 Worktree 的 Git 主检出目录直接提交或推送，需显式开启 `allowSharedLocalCheckoutCommit` 才会放行。                                                                                                                                                                     |
+| 跨主机 Handoff 覆盖范围                | 仅支持至少包含一次提交（非 unborn HEAD）的 Git 仓库工作区；不传输 `.gitignore` 忽略文件、成员个人 Git 凭据或底层 Agent CLI 私有会话状态。                                                                                                                                         |
+| 插件界面语言覆盖（`languageOverride`） | 默认 `auto` 跟随宿主传入的语言。当宿主页面在中文应用设置下仍传入英文标签时，可在 **Settings → Plugins → Team Collab & Bots → 当前终端 → 插件界面语言** 选择 `简体中文` 或 `English`，在当前设备上覆盖全部插件界面的显示语言（保存在 `sidebar-device-prefs`，保持 `version: 1`）。 |
 
 ## 本地开发、测试与打包
 

@@ -1,6 +1,6 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
-import { useTranslation, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import {
   Icon,
   Modal,
@@ -37,7 +37,7 @@ import {
   type SoundVoiceMode,
 } from "../shared/contracts.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 import { previewSoundPack, previewSoundTone } from "./sound-engine.js";
 import {
   ActionButton,
@@ -129,7 +129,7 @@ export const SoundSettingsSection = memo(function SoundSettingsSection({
   syncableSoundHosts,
   onSaveHostSoundSettings,
 }: SoundSettingsSectionProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
   const mono = monoFontFamily(layout.platform);
   const [soundPrefs, updateSoundPrefs] = useSoundPreferences();

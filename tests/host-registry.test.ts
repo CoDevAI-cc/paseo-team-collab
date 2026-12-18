@@ -662,6 +662,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
+      languageOverride: "auto",
     });
 
     updateSidebarPreferences({
@@ -1158,6 +1159,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
+      languageOverride: "auto",
     };
     const saveHistory: Array<{ revision: string; memberId: string | null | undefined }> = [];
 

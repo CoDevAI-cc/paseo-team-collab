@@ -7,7 +7,7 @@ import React, {
   useState,
 } from "react";
 import { type LayoutChangeEvent, Pressable, StyleSheet, Text, View } from "react-native";
-import { useHosts, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { useHosts, type PluginScreenProps } from "@getpaseo/plugin/client";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { Icon, Loading, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
@@ -15,22 +15,15 @@ import {
   makeBotDockKey,
   normalizeBotInspectorTab,
   pickUrgentBotThreadId,
-  type BotAttachmentRole,
   type BotCanonicalInspectorTab,
   type BotRuntimeStatus,
   type BotRuntimeSummary,
   type BotThreadSummary,
-  type BotWritePolicy,
   type TeamCollabBotsBrainReadOutput,
 } from "../shared/contracts.js";
 import { detectBotThreadModeDrift, splitBotProviderSpec } from "../shared/bots.js";
 import { deepJsonEqual } from "../shared/sidebar-model.js";
-import {
-  buildBotModelSubmitPayload,
-  detectBotThreadModelDrift,
-  formatBotModelSummary,
-  resolveNextThinkingOptionId,
-} from "../shared/bot-model-picker.js";
+import { detectBotThreadModelDrift, formatBotModelSummary } from "../shared/bot-model-picker.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotEditorModal } from "./bot-editor-modal.js";
 import { BotInspectorPanels } from "./bot-inspector-panels.js";
@@ -55,7 +48,7 @@ import {
   useDefaultMemberId,
   useSidebarPreferences,
 } from "./web.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 
 type WorkbenchMobileTab = "chat" | BotCanonicalInspectorTab;
 
@@ -82,7 +75,7 @@ function resolveThreadStatusColor(
 }
 
 export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: PluginScreenProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
   const hosts = useTeamCollabHosts();
   const paseoHosts = useHosts();
@@ -142,15 +135,6 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     () => sidebarPrefs.botWorkbenchUi.splitWidth,
   );
   const [editorOpen, setEditorOpen] = useState(false);
-  const [modelPickerOpen, setModelPickerOpen] = useState(false);
-  const [modePickerOpen, setModePickerOpen] = useState(false);
-  const [attachModalOpen, setAttachModalOpen] = useState(false);
-  const [attachSearch, setAttachSearch] = useState("");
-  const [attachableBots, setAttachableBots] = useState<BotRuntimeSummary[]>([]);
-  const [loadingAttachableBots, setLoadingAttachableBots] = useState(false);
-  const [pendingAttachedBots, setPendingAttachedBots] = useState<
-    Array<{ botId: string; handle: string; name: string; role: BotAttachmentRole }>
-  >([]);
 
   const [newThreadOpen, setNewThreadOpen] = useState(false);
   const [newThreadTitle, setNewThreadTitle] = useState("");
@@ -162,9 +146,6 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     setThreadActionsOpen(false);
     setThreadPickerOpen(false);
     setRenamingThread(null);
-    setAttachModalOpen(false);
-    setAttachSearch("");
-    setPendingAttachedBots([]);
   }, [botId, targetHostId]);
   const [archivedModalOpen, setArchivedModalOpen] = useState(false);
   const [viewingArchivedThreadId, setViewingArchivedThreadId] = useState<string | null>(null);
@@ -553,117 +534,18 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       ? (candidateAgentChat as ComponentType<{ agentId: string; composer?: unknown }>)
       : null;
 
-  const loadAttachableBots = useCallback(async () => {
-    const listBots = hostEntryRef.current?.listBots;
-    if (!hostEntryRef.current || typeof listBots !== "function") {
-      setAttachableBots([]);
-      return;
-    }
-    setLoadingAttachableBots(true);
-    try {
-      const res = await listBots({ actorMemberId: effectiveActorMemberId ?? undefined });
-      if (mountedRef.current) {
-        setAttachableBots((res.bots ?? []).filter((item) => item.bot.id !== botId));
-      }
-    } catch {
-      // Ignore transient host list failure
-    } finally {
-      if (mountedRef.current) {
-        setLoadingAttachableBots(false);
-      }
-    }
-  }, [botId, effectiveActorMemberId]);
-
-  useEffect(() => {
-    if (!attachModalOpen) return;
-    void loadAttachableBots();
-  }, [attachModalOpen, loadAttachableBots]);
-
-  const filteredAttachableBots = useMemo(() => {
-    const q = attachSearch.trim().toLowerCase();
-    if (!q) return attachableBots;
-    return attachableBots.filter((item) => {
-      const handle = (item.bot.shortName || "").toLowerCase();
-      return (
-        item.bot.name.toLowerCase().includes(q) ||
-        item.bot.id.toLowerCase().includes(q) ||
-        handle.includes(q) ||
-        (item.bot.description ?? "").toLowerCase().includes(q)
-      );
-    });
-  }, [attachSearch, attachableBots]);
-
-  const handleTogglePendingAttachBot = useCallback((item: BotRuntimeSummary) => {
-    const handle = (item.bot.shortName || item.bot.name).trim();
-    const role: BotAttachmentRole =
-      item.bot.defaultAttachmentRole === "approver" ? "approver" : "collaborator";
-    setPendingAttachedBots((prev) => {
-      if (prev.some((entry) => entry.botId === item.bot.id)) {
-        return prev.filter((entry) => entry.botId !== item.bot.id);
-      }
-      return [...prev, { botId: item.bot.id, handle, name: item.bot.name, role }];
-    });
-  }, []);
-
-  const handleRemovePendingAttachBot = useCallback((targetBotId: string) => {
-    setPendingAttachedBots((prev) => prev.filter((entry) => entry.botId !== targetBotId));
-  }, []);
-
   const handleSendMessage = async () => {
     const text = draftMessage.trim();
     if (!text || !hostEntry?.sendBotMessage || !summary) return;
     setSending(true);
     try {
-      if (
-        pendingAttachedBots.length > 0 &&
-        activeThread?.agentId &&
-        typeof hostEntry.setAgentBots === "function"
-      ) {
-        let baseIds: string[] = [];
-        let baseRoles: Record<string, BotAttachmentRole> = {};
-        if (typeof hostEntry.getAgentBots === "function") {
-          const currentAttached = await hostEntry
-            .getAgentBots({
-              agentId: activeThread.agentId,
-              actorMemberId: effectiveActorMemberId ?? undefined,
-            })
-            .catch(() => null);
-          if (currentAttached) {
-            baseIds = [...currentAttached.attachedBotIds];
-            baseRoles = { ...currentAttached.attachedBotRoles };
-          }
-        }
-        const mergedIds = Array.from(
-          new Set([...baseIds, ...pendingAttachedBots.map((entry) => entry.botId)]),
-        );
-        const mergedRoles: Record<string, BotAttachmentRole> = { ...baseRoles };
-        for (const entry of pendingAttachedBots) {
-          if (!mergedRoles[entry.botId]) {
-            mergedRoles[entry.botId] = entry.role;
-          }
-        }
-        await hostEntry.setAgentBots({
-          agentId: activeThread.agentId,
-          botIds: mergedIds,
-          botRoles: mergedRoles,
-          actorMemberId: effectiveActorMemberId ?? undefined,
-        });
-      }
-
-      const missingMentions = pendingAttachedBots
-        .map((entry) => `@${entry.handle}`)
-        .filter((mention) => !text.includes(mention));
-      const outboundText =
-        missingMentions.length > 0 ? `${missingMentions.join(" ")} ${text}` : text;
-
       const res = await hostEntry.sendBotMessage({
         botId: summary.bot.id,
         ...(activeThread?.threadId ? { threadId: activeThread.threadId } : {}),
         actorMemberId: effectiveActorMemberId ?? undefined,
-        text: outboundText,
+        text,
       });
       setDraftMessage("");
-      setPendingAttachedBots([]);
       if (activeDraftKey) {
         updateBotWorkbenchDraft(activeDraftKey, "");
       }
@@ -1092,92 +974,6 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     setMobileTab("runtime");
   };
 
-  const handleSelectComposerModel = async (providerId: string, modelId: string) => {
-    if (!hostEntry?.updateBot || !summary || !effectiveActorMemberId) return;
-    setThreadBusy(true);
-    try {
-      const nextThinking = resolveNextThinkingOptionId({
-        nextProvider: providerId,
-        nextModel: modelId,
-        currentThinkingOptionId: summary.bot.thinkingOptionId ?? null,
-        catalog: hostProviders,
-      });
-      const payload = buildBotModelSubmitPayload({
-        mode: "custom",
-        provider: providerId,
-        model: modelId,
-        thinkingOptionId: nextThinking,
-        isEditing: true,
-      });
-      await hostEntry.updateBot({
-        botId: summary.bot.id,
-        actorMemberId: effectiveActorMemberId,
-        provider: payload.provider,
-        model: payload.model,
-        thinkingOptionId: payload.thinkingOptionId,
-      });
-      setModelPickerOpen(false);
-      if (activeThread && hostEntry.createBotThread) {
-        await hostEntry
-          .createBotThread({
-            botId: summary.bot.id,
-            actorMemberId: effectiveActorMemberId,
-            rolloverFromThreadId: activeThread.threadId,
-          })
-          .then((res) => {
-            setViewingArchivedThreadId(null);
-            setSelectedThreadId(res.thread.threadId);
-          });
-        toast.show(t("bots.toastModelAppliedNewThread"), { variant: "success" });
-      } else {
-        toast.show(t("bots.toastUpdatedModelNextThread", { name: summary.bot.name }), {
-          variant: "success",
-        });
-      }
-      emitTeamBotsChanged();
-      await loadData();
-    } catch (error) {
-      toast.error(
-        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
-      );
-    } finally {
-      setThreadBusy(false);
-    }
-  };
-
-  const handleSelectComposerWritePolicy = async (nextPolicy: BotWritePolicy) => {
-    if (!hostEntry?.updateBot || !summary || !effectiveActorMemberId) return;
-    setThreadBusy(true);
-    try {
-      await hostEntry.updateBot({
-        botId: summary.bot.id,
-        actorMemberId: effectiveActorMemberId,
-        guardrails: {
-          ...summary.bot.guardrails,
-          writePolicy: nextPolicy,
-        },
-      });
-      if (activeThread && hostEntry.updateBotThread) {
-        await hostEntry.updateBotThread({
-          botId: summary.bot.id,
-          threadId: activeThread.threadId,
-          actorMemberId: effectiveActorMemberId,
-          syncWritePolicyMode: true,
-        });
-      }
-      setModePickerOpen(false);
-      toast.show(t("bots.toastModeUpdated"), { variant: "success" });
-      emitTeamBotsChanged();
-      await loadData();
-    } catch (error) {
-      toast.error(
-        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
-      );
-    } finally {
-      setThreadBusy(false);
-    }
-  };
-
   const renderChatPane = () => (
     <View style={styles.chatPane}>
       {viewingArchivedThread ? (
@@ -1388,164 +1184,6 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           </View>
         )}
       </View>
-
-      {!viewingArchivedThread ? (
-        <View
-          testID="bot-composer-controls"
-          style={[
-            styles.composerControlsBar,
-            { backgroundColor: theme.colors.surface1, borderTopColor: theme.colors.border },
-          ]}
-        >
-          <Pressable
-            testID="bot-composer-model-chip"
-            accessibilityRole="button"
-            disabled={!brain.canEdit || threadBusy}
-            onPress={() => setModelPickerOpen(true)}
-            style={[
-              styles.composerChip,
-              {
-                backgroundColor: theme.colors.surface0,
-                borderColor: activeThreadModelDrift.drifted
-                  ? theme.colors.statusWarning
-                  : theme.colors.border,
-                opacity: !brain.canEdit || threadBusy ? 0.65 : 1,
-              },
-            ]}
-          >
-            <Icon
-              name="Cpu"
-              size={11}
-              color={
-                activeThreadModelDrift.drifted ? theme.colors.statusWarning : theme.colors.accent
-              }
-            />
-            <Text
-              numberOfLines={1}
-              style={[styles.composerChipText, { color: theme.colors.foreground }]}
-            >
-              {activeThreadModelDrift.drifted && activeThreadModelDrift.liveSummary
-                ? activeThreadModelDrift.liveSummary
-                : modelSummaryText}
-            </Text>
-            {brain.canEdit ? (
-              <Icon name="ChevronDown" size={11} color={theme.colors.foregroundMuted} />
-            ) : null}
-          </Pressable>
-          <Pressable
-            testID="bot-composer-mode-chip"
-            accessibilityRole="button"
-            disabled={!brain.canEdit || threadBusy}
-            onPress={() => setModePickerOpen(true)}
-            style={[
-              styles.composerChip,
-              {
-                backgroundColor: theme.colors.surface0,
-                borderColor: activeThreadModeDrift.drifted
-                  ? theme.colors.statusWarning
-                  : theme.colors.border,
-                opacity: !brain.canEdit || threadBusy ? 0.65 : 1,
-              },
-            ]}
-          >
-            <Icon
-              name={activeThreadModeDrift.drifted ? "ShieldAlert" : "SlidersHorizontal"}
-              size={11}
-              color={
-                activeThreadModeDrift.drifted
-                  ? theme.colors.statusWarning
-                  : theme.colors.foregroundMuted
-              }
-            />
-            <Text
-              numberOfLines={1}
-              style={[styles.composerChipText, { color: theme.colors.foreground }]}
-            >
-              {activeThreadModeDrift.drifted && activeThreadModeDrift.liveModeId
-                ? `${activePolicyLabel} · ${activeThreadModeDrift.liveModeId}`
-                : activePolicyLabel}
-            </Text>
-            {brain.canEdit ? (
-              <Icon name="ChevronDown" size={11} color={theme.colors.foregroundMuted} />
-            ) : null}
-          </Pressable>
-          {typeof hostEntry.listBots === "function" ? (
-            <Pressable
-              testID="bot-composer-attach-btn"
-              accessibilityRole="button"
-              accessibilityLabel={t("bots.composerBtnA11y")}
-              disabled={threadBusy || sending}
-              onPress={() => setAttachModalOpen(true)}
-              style={[
-                styles.composerChip,
-                {
-                  backgroundColor:
-                    pendingAttachedBots.length > 0 ? theme.colors.surface2 : theme.colors.surface0,
-                  borderColor:
-                    pendingAttachedBots.length > 0 ? theme.colors.accent : theme.colors.border,
-                  opacity: threadBusy || sending ? 0.65 : 1,
-                },
-              ]}
-            >
-              <Icon
-                name="Bot"
-                size={11}
-                color={
-                  pendingAttachedBots.length > 0
-                    ? theme.colors.accent
-                    : theme.colors.foregroundMuted
-                }
-              />
-              <Text
-                numberOfLines={1}
-                style={[styles.composerChipText, { color: theme.colors.foreground }]}
-              >
-                {pendingAttachedBots.length > 0
-                  ? t("bots.composerCountBtn", { count: pendingAttachedBots.length })
-                  : t("bots.composerAddBtn")}
-              </Text>
-            </Pressable>
-          ) : null}
-        </View>
-      ) : null}
-
-      {!viewingArchivedThread && pendingAttachedBots.length > 0 ? (
-        <View
-          testID="bot-composer-attached-pills"
-          style={[
-            styles.attachedPillsRow,
-            { backgroundColor: theme.colors.surface1, borderTopColor: theme.colors.border },
-          ]}
-        >
-          {pendingAttachedBots.map((entry) => (
-            <View
-              key={entry.botId}
-              testID={`bot-composer-attached-pill-${entry.botId}`}
-              style={[
-                styles.attachedPill,
-                { backgroundColor: theme.colors.surface2, borderColor: theme.colors.accent },
-              ]}
-            >
-              <Text
-                numberOfLines={1}
-                style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "600" }}
-              >
-                @{entry.handle}
-              </Text>
-              <Pressable
-                testID={`bot-composer-attached-remove-${entry.botId}`}
-                accessibilityRole="button"
-                accessibilityLabel={entry.name}
-                hitSlop={4}
-                onPress={() => handleRemovePendingAttachBot(entry.botId)}
-                style={styles.attachedPillRemove}
-              >
-                <Icon name="X" size={10} color={theme.colors.foregroundMuted} />
-              </Pressable>
-            </View>
-          ))}
-        </View>
-      ) : null}
 
       {!viewingArchivedThread &&
       (!OptionalAgentChat || !displayedThread?.agentId || bot.scope === "team") ? (
@@ -2565,257 +2203,6 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         </Modal.Content>
       </Modal>
 
-      <Modal
-        open={modelPickerOpen}
-        onOpenChange={setModelPickerOpen}
-        title={t("bots.composerModelModalTitle")}
-        icon={<Icon name="Cpu" size={16} color={theme.colors.accent} />}
-      >
-        <Modal.Content>
-          <View style={styles.threadActionList}>
-            {activeThreadModelDrift.drifted && activeThread ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={threadBusy}
-                onPress={() => {
-                  setModelPickerOpen(false);
-                  void handleRolloverThread();
-                }}
-                style={[
-                  styles.threadActionRow,
-                  {
-                    backgroundColor: theme.colors.surface1,
-                    borderColor: theme.colors.accent,
-                  },
-                ]}
-              >
-                <Icon name="RefreshCw" size={14} color={theme.colors.accent} />
-                <Text style={{ color: theme.colors.accent, fontSize: 13, fontWeight: "600" }}>
-                  {t("bots.threadModelDriftApply")} ({activeThreadModelDrift.configuredSummary})
-                </Text>
-              </Pressable>
-            ) : null}
-            {hostProviders
-              .filter((prov) => prov.available || prov.provider === splitConfiguredModel.provider)
-              .map((prov) =>
-                (prov.modelOptions ?? []).map((opt) => {
-                  const selected =
-                    prov.provider === splitConfiguredModel.provider &&
-                    opt.id === splitConfiguredModel.model;
-                  return (
-                    <Pressable
-                      key={`${prov.provider}:${opt.id}`}
-                      accessibilityRole="button"
-                      disabled={threadBusy}
-                      onPress={() => void handleSelectComposerModel(prov.provider, opt.id)}
-                      style={[
-                        styles.threadActionRow,
-                        {
-                          backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface1,
-                          borderColor: selected ? theme.colors.accent : theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          flex: 1,
-                          color: theme.colors.foreground,
-                          fontSize: 13,
-                          fontWeight: selected ? "600" : "400",
-                        }}
-                      >
-                        {prov.label} · {opt.label || opt.id}
-                      </Text>
-                      {selected ? (
-                        <Icon name="Check" size={14} color={theme.colors.accent} />
-                      ) : null}
-                    </Pressable>
-                  );
-                }),
-              )}
-          </View>
-        </Modal.Content>
-      </Modal>
-
-      <Modal
-        open={modePickerOpen}
-        onOpenChange={setModePickerOpen}
-        title={t("bots.composerModeModalTitle")}
-        icon={<Icon name="SlidersHorizontal" size={16} color={theme.colors.accent} />}
-      >
-        <Modal.Content>
-          <View style={styles.threadActionList}>
-            {activeThreadModeDrift.drifted && activeThread ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={threadBusy}
-                onPress={() => {
-                  setModePickerOpen(false);
-                  void handleSyncActiveThreadMode();
-                }}
-                style={[
-                  styles.threadActionRow,
-                  {
-                    backgroundColor: theme.colors.surface1,
-                    borderColor: theme.colors.accent,
-                  },
-                ]}
-              >
-                <Icon name="RefreshCw" size={14} color={theme.colors.accent} />
-                <Text style={{ color: theme.colors.accent, fontSize: 13, fontWeight: "600" }}>
-                  {t("bots.threadModeDriftSync")} ({activePolicyLabel})
-                </Text>
-              </Pressable>
-            ) : null}
-            {(
-              [
-                { id: "confirm", label: t("bots.writePolicyConfirm") },
-                { id: "safe-auto", label: t("bots.writePolicySafeAuto") },
-                { id: "auto", label: t("bots.writePolicyAuto") },
-              ] as const
-            ).map((option) => {
-              const selected = bot.guardrails.writePolicy === option.id;
-              return (
-                <Pressable
-                  key={option.id}
-                  accessibilityRole="button"
-                  disabled={threadBusy}
-                  onPress={() => void handleSelectComposerWritePolicy(option.id)}
-                  style={[
-                    styles.threadActionRow,
-                    {
-                      backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface1,
-                      borderColor: selected ? theme.colors.accent : theme.colors.border,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={{
-                      flex: 1,
-                      color: theme.colors.foreground,
-                      fontSize: 13,
-                      fontWeight: selected ? "600" : "400",
-                    }}
-                  >
-                    {option.label}
-                  </Text>
-                  {selected ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
-                </Pressable>
-              );
-            })}
-          </View>
-        </Modal.Content>
-      </Modal>
-
-      <Modal
-        open={attachModalOpen}
-        onOpenChange={setAttachModalOpen}
-        title={t("bots.composerModalTitle")}
-        icon={<Icon name="Bot" size={16} color={theme.colors.accent} />}
-      >
-        <Modal.Content scrollable={false}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, marginBottom: 8 }}>
-            {t("bots.composerModalHint")}
-          </Text>
-          <View
-            style={[
-              styles.attachSearchBox,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-            ]}
-          >
-            <Icon name="Search" size={13} color={theme.colors.foregroundMuted} />
-            <TextInput
-              testID="bot-composer-attach-search"
-              value={attachSearch}
-              onChangeText={setAttachSearch}
-              placeholder={t("bots.composerAttachSearchPlaceholder")}
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={[styles.attachSearchInput, { color: theme.colors.foreground }]}
-            />
-          </View>
-          {loadingAttachableBots && attachableBots.length === 0 ? (
-            <Text
-              style={{ color: theme.colors.foregroundMuted, fontSize: 12, paddingVertical: 12 }}
-            >
-              {t("bots.loadingBots")}
-            </Text>
-          ) : null}
-          {!loadingAttachableBots && attachableBots.length === 0 ? (
-            <Text
-              style={{ color: theme.colors.foregroundMuted, fontSize: 12, paddingVertical: 12 }}
-            >
-              {t("bots.agentPanelEmptyAvailable")}
-            </Text>
-          ) : null}
-          {!loadingAttachableBots &&
-          attachableBots.length > 0 &&
-          filteredAttachableBots.length === 0 ? (
-            <Text
-              style={{ color: theme.colors.foregroundMuted, fontSize: 12, paddingVertical: 12 }}
-            >
-              {t("bots.composerAttachNoMatches")}
-            </Text>
-          ) : null}
-          <ScrollView
-            style={styles.attachListScroll}
-            contentContainerStyle={styles.threadActionList}
-          >
-            {filteredAttachableBots.map((item) => {
-              const selected = pendingAttachedBots.some((entry) => entry.botId === item.bot.id);
-              const handleLabel = item.bot.shortName || item.bot.name;
-              return (
-                <Pressable
-                  key={item.bot.id}
-                  testID={`bot-composer-attach-option-${item.bot.id}`}
-                  accessibilityRole="button"
-                  onPress={() => handleTogglePendingAttachBot(item)}
-                  style={[
-                    styles.threadActionRow,
-                    {
-                      backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface1,
-                      borderColor: selected ? theme.colors.accent : theme.colors.border,
-                    },
-                  ]}
-                >
-                  <BotAvatar
-                    avatar={item.bot.avatar}
-                    avatarDataUri={item.avatarDataUri}
-                    size={24}
-                    status={item.status}
-                    scope={item.bot.scope}
-                    hostId={item.hostId}
-                    showBadges={false}
-                    theme={theme}
-                  />
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text
-                      numberOfLines={1}
-                      style={{
-                        color: theme.colors.foreground,
-                        fontSize: 13,
-                        fontWeight: selected ? "600" : "500",
-                      }}
-                    >
-                      {item.bot.name} (@{handleLabel})
-                    </Text>
-                    {item.bot.description ? (
-                      <Text
-                        numberOfLines={1}
-                        style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
-                      >
-                        {item.bot.description}
-                      </Text>
-                    ) : null}
-                  </View>
-                  {selected ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        </Modal.Content>
-      </Modal>
-
       <BotEditorModal
         open={editorOpen}
         onOpenChange={setEditorOpen}
@@ -3111,68 +2498,6 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     gap: 10,
     padding: 24,
-  },
-  composerControlsBar: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderTopWidth: 1,
-  },
-  composerChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    maxWidth: "100%",
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 6,
-    borderWidth: 1,
-  },
-  composerChipText: {
-    fontSize: 11,
-    fontWeight: "600",
-  },
-  attachedPillsRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderTopWidth: 1,
-  },
-  attachedPill: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
-    borderWidth: 1,
-  },
-  attachedPillRemove: {
-    padding: 2,
-  },
-  attachSearchBox: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    marginBottom: 8,
-  },
-  attachSearchInput: {
-    flex: 1,
-    fontSize: 13,
-    paddingVertical: 0,
-  },
-  attachListScroll: {
-    maxHeight: 280,
   },
   composerBar: {
     flexDirection: "row",
