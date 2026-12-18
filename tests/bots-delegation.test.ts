@@ -2879,4 +2879,122 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
     expect(taskMessage).not.toContain("Incremental review budget");
     expect(taskMessage).not.toContain("Do not re-run full build/test suites");
   });
+
+  it("delivers in-flight delegation callbacks strictly to original caller thread even when both bots switch Primary mid-flight", async () => {
+    const harness = createMockPaseoHarness();
+    const botA = (
+      await runtime.createBot(
+        {
+          id: "bot-chain-a",
+          name: "Bot A",
+          templateId: "conductor",
+          scope: "personal",
+          actorMemberId: "jerry",
+          allowedDelegateBotIds: ["bot-chain-b"],
+        },
+        harness.paseo,
+      )
+    ).summary.bot;
+    const botB = (
+      await runtime.createBot(
+        {
+          id: "bot-chain-b",
+          name: "Bot B",
+          templateId: "ops",
+          scope: "personal",
+          actorMemberId: "jerry",
+        },
+        harness.paseo,
+      )
+    ).summary.bot;
+
+    const thrA1 = memoryStore.listThreads(botA.id)[0]!;
+    const thrA2 = (
+      await runtime.createThread(
+        { botId: botA.id, actorMemberId: "jerry", title: "A2" },
+        harness.paseo,
+      )
+    ).thread;
+    const thrB2 = (
+      await runtime.createThread(
+        { botId: botB.id, actorMemberId: "jerry", title: "B2" },
+        harness.paseo,
+      )
+    ).thread;
+
+    const agentA1 = harness.agents.get(thrA1.agentId)!;
+    const openedA1 = await coordinator.handleManagedBotOpenBefore(
+      {
+        request: {
+          agentId: agentA1.id,
+          workspaceId: null,
+          cwd: agentA1.cwd,
+          reason: "resume",
+          purpose: "interactive",
+          title: agentA1.title,
+          background: false,
+          labels: agentA1.labels,
+          metadata: agentA1.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      undefined,
+      { paseo: harness.paseo } as never,
+    );
+    const delegateTool = openedA1!.tools!.find((t) => t.name === "team_bot_delegate")!;
+    const startRes = await delegateTool.execute(
+      {
+        botId: botB.id,
+        task: "Inspect telemetry while primary switches",
+        mode: "async",
+      },
+      makeToolContext(agentA1, harness.paseo) as never,
+    );
+    expect(startRes.isError).toBeUndefined();
+    const delegationId = (startRes.structuredContent as { delegationId: string }).delegationId;
+    const delBefore = memoryStore.getDelegation(delegationId)!;
+    expect(delBefore.callerAgentId).toBe(thrA1.agentId);
+
+    // Switch Primary on BOTH Bot A (thrA1 -> thrA2) and Bot B (thrB1 -> thrB2) while delegation is in flight
+    await runtime.updateThread(
+      { botId: botA.id, threadId: thrA2.threadId, actorMemberId: "jerry", setPrimary: true },
+      harness.paseo,
+    );
+    await runtime.updateThread(
+      { botId: botB.id, threadId: thrB2.threadId, actorMemberId: "jerry", setPrimary: true },
+      harness.paseo,
+    );
+    expect(botStore.getBot(botA.id)?.primaryAgentId).toBe(thrA2.agentId);
+    expect(botStore.getBot(botB.id)?.primaryAgentId).toBe(thrB2.agentId);
+
+    // Complete Bot B's delegated turn -> callback MUST go strictly to thrA1.agentId (NOT thrA2) and reference original botThreadId
+    await coordinator.handleBotTurnAfter({
+      botAgentId: delBefore.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "Telemetry clean",
+      paseo: harness.paseo,
+    });
+
+    const delAfter = memoryStore.getDelegation(delegationId)!;
+    expect(delAfter.status).toBe("completed");
+    expect(delAfter.botThreadId).toBe(delBefore.botThreadId);
+    expect(
+      harness.sentMessages.some(
+        (m) =>
+          m.agentId === thrA1.agentId &&
+          m.text.includes("[Bot Result") &&
+          m.text.includes(`Thread ID: ${delBefore.botThreadId}`),
+      ),
+    ).toBe(true);
+    expect(
+      harness.sentMessages.some(
+        (m) => m.agentId === thrA2.agentId && m.text.includes("[Bot Result"),
+      ),
+    ).toBe(false);
+  });
 });

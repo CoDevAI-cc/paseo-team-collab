@@ -34,11 +34,13 @@ import {
   isManagedBotDirectory,
   isValidSimpleCronExpr,
   makeBotDockKey,
+  pickPrimaryBotThreadId,
   pickQuickJumpThreads,
   pickUrgentBotThreadId,
   refreshLegacyLearningSchedule,
   resolveBotAgentModeCandidates,
   resolveBotThreadKind,
+  resolveDefaultBotThreadId,
   resolveMcpSecretHeader,
   sanitizeMcpEndpointHint,
   sortBotsByUrgency,
@@ -2804,6 +2806,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
 
   it("supports AGENTS fallback, shared profile inheritance, read-only knowledge policy/tools, private memory isolation, daily fold, skill bundles, and 4-target evolutions", async () => {
     let seq = 0;
+    const reloadCalls: string[] = [];
     const mockPaseo = {
       agents: {
         create: async () => {
@@ -2811,10 +2814,13 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
           return { id: `ag_p1_${seq}` };
         },
         list: async () => ({ entries: [] }),
-        ref: () => ({
+        ref: (agentId: string) => ({
           send: async () => {},
           setTitle: async () => {},
-          refresh: async () => ({ agent: { archivedAt: null } }),
+          refresh: async () => ({ agent: { id: agentId, status: "idle", archivedAt: null } }),
+          reload: async () => {
+            reloadCalls.push(agentId);
+          },
         }),
       },
     } as unknown as PluginHookContext["paseo"];
@@ -3255,6 +3261,58 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     ).hits.map((h) => h.relPath);
     expect(hitPaths).toContain("memory/private/jerry/secret.md");
     expect(hitPaths).not.toContain("memory/private/alice/note.md");
+
+    // Promoting jerryThread to Primary on Team Bot triggers best-effort idle reload AND immediately
+    // enforces shared private-memory isolation on already-injected bot_memory_* tools via live DB lookup
+    const prevPrimaryTeamThread = memoryStore.listThreads(teamBot.id).find((t) => t.isPrimary)!;
+    reloadCalls.length = 0;
+    const promotedTeamRes = await runtime.updateThread(
+      {
+        botId: teamBot.id,
+        threadId: jerryThread.threadId,
+        actorMemberId: "jerry",
+        setPrimary: true,
+      },
+      mockPaseo,
+    );
+    expect(promotedTeamRes.thread.isPrimary).toBe(true);
+    expect(reloadCalls).toContain(jerryThread.agentId);
+    expect(reloadCalls).toContain(prevPrimaryTeamThread.agentId);
+
+    const readAfterPromote = await jerryTools
+      .get("bot_memory_read")!
+      .execute({ relPath: "memory/private/jerry/secret.md" }, toolCtx);
+    expect(readAfterPromote.isError).toBe(true);
+    const writeAfterPromote = await jerryTools.get("bot_memory_write")!.execute(
+      {
+        target: "archive",
+        relPath: "memory/private/jerry/promoted-leak.md",
+        mode: "append",
+        content: "should not write",
+      },
+      toolCtx,
+    );
+    expect(writeAfterPromote.isError).toBe(true);
+    const searchAfterPromote = await jerryTools
+      .get("bot_memory_search")!
+      .execute({ query: "alpha-99", limit: 10 }, toolCtx);
+    expect((searchAfterPromote.structuredContent as { hits: unknown[] }).hits).toEqual([]);
+
+    // Demote back to original primary -> jerry's thread immediately regains access to its own private memory
+    await runtime.updateThread(
+      {
+        botId: teamBot.id,
+        threadId: prevPrimaryTeamThread.threadId,
+        actorMemberId: "jerry",
+        setPrimary: true,
+      },
+      mockPaseo,
+    );
+    const readAfterDemote = await jerryTools
+      .get("bot_memory_read")!
+      .execute({ relPath: "memory/private/jerry/secret.md" }, toolCtx);
+    expect(readAfterDemote.isError).toBeUndefined();
+    expect(readAfterDemote.text).toContain("Jerry secret token alias alpha-99.");
 
     // 5. Daily memory folding (deduplicate + archive + maxBytes overflow error)
     runtime.saveBrain({
@@ -3833,5 +3891,349 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(updatedLegacy.name).toBe("My Digest");
     expect(botStore.getBot(customBot.id)!.schedules[0]!.prompt).toBe(customPrompt);
     expect(refreshLegacyLearningSchedule(botStore.getBot(botId)!).refreshed).toBe(false);
+  });
+
+  it("enforces manual Primary thread permissions, atomic switch, archive/delete fallback, inbound routing, and dispatch callback isolation", async () => {
+    let seq = 0;
+    const sentMessages: Array<{ agentId: string; text: string }> = [];
+    const archivedOnHost = new Set<string>();
+    const missingOnHost = new Set<string>();
+
+    const mockPaseo = {
+      agents: {
+        create: async () => {
+          seq += 1;
+          return { id: `ag_mp_${seq}` };
+        },
+        list: async () => ({ entries: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            sentMessages.push({ agentId, text });
+          },
+          setTitle: async () => {},
+          refresh: async () => {
+            if (missingOnHost.has(agentId)) {
+              throw new Error(`Unknown agent ${agentId}`);
+            }
+            return {
+              agent: {
+                id: agentId,
+                status: "idle",
+                archivedAt: archivedOnHost.has(agentId) ? "2026-12-18T10:00:00.000Z" : null,
+              },
+            };
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    // 1. Personal bot: only owner can setPrimary; unauthorized call leaves title untouched (atomic upfront check)
+    const personalBot = (
+      await runtime.createBot(
+        {
+          id: "manual-pri-personal",
+          name: "Personal Primary",
+          templateId: "conductor",
+          scope: "personal",
+          actorMemberId: "jerry",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+    const pThr1 = memoryStore.listThreads(personalBot.id)[0]!;
+    const pThr2 = (
+      await runtime.createThread(
+        { botId: personalBot.id, actorMemberId: "jerry", title: "Secondary" },
+        mockPaseo,
+      )
+    ).thread;
+    await expect(
+      runtime.updateThread(
+        {
+          botId: personalBot.id,
+          threadId: pThr2.threadId,
+          actorMemberId: "alice",
+          title: "Tampered",
+          setPrimary: true,
+        },
+        mockPaseo,
+      ),
+    ).rejects.toThrow(/permission/i);
+    expect(memoryStore.getThread(pThr2.threadId)?.title).toBe("Secondary");
+    expect(memoryStore.getThread(pThr2.threadId)?.isPrimary).toBe(false);
+    expect(memoryStore.getThread(pThr1.threadId)?.isPrimary).toBe(true);
+
+    // 2. Team bot: regular member denied (even with title patch); owner & maintainer allowed
+    const teamBot = (
+      await runtime.createBot(
+        {
+          id: "manual-pri-team",
+          name: "Team Primary",
+          templateId: "ops",
+          scope: "team",
+          teamSlug: "core",
+          maintainerMemberIds: ["alice"],
+          actorMemberId: "jerry",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+    const tThr1 = memoryStore.listThreads(teamBot.id)[0]!;
+    const tThr2 = (
+      await runtime.createThread(
+        { botId: teamBot.id, actorMemberId: "jerry", title: "Team Secondary" },
+        mockPaseo,
+      )
+    ).thread;
+    const tThrPinnedOlder = (
+      await runtime.createThread(
+        { botId: teamBot.id, actorMemberId: "jerry", title: "Pinned Older" },
+        mockPaseo,
+      )
+    ).thread;
+    await runtime.updateThread(
+      {
+        botId: teamBot.id,
+        threadId: tThrPinnedOlder.threadId,
+        actorMemberId: "jerry",
+        pinned: true,
+      },
+      mockPaseo,
+    );
+    // Make tThr2 strictly more recently active than tThrPinnedOlder
+    memoryStore.touchThreadActivity(tThr2.threadId, "2026-12-18T11:00:00.000Z");
+    memoryStore.touchThreadActivity(tThrPinnedOlder.threadId, "2026-12-18T09:00:00.000Z");
+
+    await expect(
+      runtime.updateThread(
+        {
+          botId: teamBot.id,
+          threadId: tThr2.threadId,
+          actorMemberId: "bob",
+          title: "Unauthorized",
+          setPrimary: true,
+        },
+        mockPaseo,
+      ),
+    ).rejects.toThrow(/permission/i);
+    expect(memoryStore.getThread(tThr2.threadId)?.title).toBe("Team Secondary");
+
+    // Maintainer alice promotes tThr2 -> atomic switch + groupAndSortBotThreads puts Primary before pinned thread
+    const alicePromoted = await runtime.updateThread(
+      {
+        botId: teamBot.id,
+        threadId: tThr2.threadId,
+        actorMemberId: "alice",
+        setPrimary: true,
+      },
+      mockPaseo,
+    );
+    expect(alicePromoted.thread.isPrimary).toBe(true);
+    expect(alicePromoted.activeThreads.filter((t) => t.isPrimary).map((t) => t.threadId)).toEqual([
+      tThr2.threadId,
+    ]);
+    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBe(tThr2.agentId);
+    const grouped = groupAndSortBotThreads(alicePromoted.activeThreads);
+    expect(grouped.human[0]?.threadId).toBe(tThr2.threadId);
+    expect(pickPrimaryBotThreadId(alicePromoted.activeThreads)).toBe(tThr2.threadId);
+    expect(
+      resolveDefaultBotThreadId({
+        threads: alicePromoted.activeThreads,
+        lastThreadId: tThrPinnedOlder.threadId,
+      }),
+    ).toBe(tThr2.threadId);
+
+    // 3. Rejects archived, archived+setPrimary combo, delegation/schedule, and externally archived/deleted agents
+    const delThread = await runtime.ensureDelegationThread({
+      bot: botStore.getBot(teamBot.id)!,
+      callerAgentId: "ag_caller_x",
+      callerTitle: "Caller",
+      taskSummary: "Task",
+      actorMemberId: "jerry",
+      paseo: mockPaseo,
+    });
+    const schedThread = await runtime.ensureDedicatedScheduleThread(
+      botStore.getBot(teamBot.id)!,
+      {
+        id: "sched_1",
+        name: "Patrol",
+        kind: "interval",
+        intervalMinutes: 60,
+        threadMode: "dedicated",
+        enabled: true,
+        prompt: "Check",
+      },
+      mockPaseo,
+    );
+    await expect(
+      runtime.updateThread(
+        {
+          botId: teamBot.id,
+          threadId: delThread.threadId,
+          actorMemberId: "jerry",
+          setPrimary: true,
+        },
+        mockPaseo,
+      ),
+    ).rejects.toThrow(/human/i);
+    await expect(
+      runtime.updateThread(
+        {
+          botId: teamBot.id,
+          threadId: schedThread.threadId,
+          actorMemberId: "jerry",
+          setPrimary: true,
+        },
+        mockPaseo,
+      ),
+    ).rejects.toThrow(/human/i);
+    await expect(
+      runtime.updateThread(
+        {
+          botId: teamBot.id,
+          threadId: tThrPinnedOlder.threadId,
+          actorMemberId: "jerry",
+          archived: true,
+          setPrimary: true,
+        },
+        mockPaseo,
+      ),
+    ).rejects.toThrow(/archived/i);
+
+    await runtime.updateThread(
+      { botId: teamBot.id, threadId: tThr1.threadId, actorMemberId: "jerry", archived: true },
+      mockPaseo,
+    );
+    await expect(
+      runtime.updateThread(
+        { botId: teamBot.id, threadId: tThr1.threadId, actorMemberId: "jerry", setPrimary: true },
+        mockPaseo,
+      ),
+    ).rejects.toThrow(/archived/i);
+    await runtime.updateThread(
+      { botId: teamBot.id, threadId: tThr1.threadId, actorMemberId: "jerry", archived: false },
+      mockPaseo,
+    );
+    memoryStore.touchThreadActivity(tThr1.threadId, "2026-12-18T12:00:00.000Z");
+
+    // 4. Inbound default routing & dispatch callback anti-cross-talk
+    await runtime.sendMessage(
+      { botId: teamBot.id, actorMemberId: "jerry", text: "Hello new primary" },
+      mockPaseo,
+    );
+    expect(sentMessages.at(-1)?.agentId).toBe(tThr2.agentId);
+
+    // Dispatch started from tThr2 -> switch primary to tThr1 -> callback MUST still go to tThr2
+    const dspActive = memoryStore.createBotDispatch({
+      sourceBotId: teamBot.id,
+      sourceThreadId: tThr2.threadId,
+      targetAgentId: "ag_worker_1",
+      workspaceId: "ws_1",
+      action: "send",
+      notifyOnComplete: true,
+      promptPreview: "Run check",
+    });
+    await runtime.updateThread(
+      { botId: teamBot.id, threadId: tThr1.threadId, actorMemberId: "jerry", setPrimary: true },
+      mockPaseo,
+    );
+    await runtime.handleDispatchedAgentTurnAfter({
+      agentId: "ag_worker_1",
+      workspaceId: "ws_1",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultSummary: "Worker 1 done",
+      paseo: mockPaseo,
+    });
+    expect(sentMessages.at(-1)).toEqual(
+      expect.objectContaining({
+        agentId: tThr2.agentId,
+        text: expect.stringContaining(dspActive.dispatchId),
+      }),
+    );
+
+    // Dispatch started from tThrPinnedOlder -> archive tThrPinnedOlder -> callback MUST NOT cross-route to tThr1
+    const dspArchived = memoryStore.createBotDispatch({
+      sourceBotId: teamBot.id,
+      sourceThreadId: tThrPinnedOlder.threadId,
+      targetAgentId: "ag_worker_2",
+      workspaceId: "ws_1",
+      action: "send",
+      notifyOnComplete: true,
+      promptPreview: "Run archived test",
+    });
+    await runtime.updateThread(
+      {
+        botId: teamBot.id,
+        threadId: tThrPinnedOlder.threadId,
+        actorMemberId: "jerry",
+        archived: true,
+      },
+      mockPaseo,
+    );
+    const sentCountBefore = sentMessages.length;
+    await runtime.handleDispatchedAgentTurnAfter({
+      agentId: "ag_worker_2",
+      workspaceId: "ws_1",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultSummary: "Worker 2 done",
+      paseo: mockPaseo,
+    });
+    expect(sentMessages).toHaveLength(sentCountBefore);
+    expect(
+      memoryStore
+        .listTriggerRuns(teamBot.id, 10)
+        .some((r) => r.triggerId === `dispatch:${dspArchived.dispatchId}` && r.status === "failed"),
+    ).toBe(true);
+
+    // Restore tThrPinnedOlder (older activity than tThr2) and test external agent deletion + archive fallback
+    await runtime.updateThread(
+      {
+        botId: teamBot.id,
+        threadId: tThrPinnedOlder.threadId,
+        actorMemberId: "jerry",
+        archived: false,
+      },
+      mockPaseo,
+    );
+    memoryStore.touchThreadActivity(tThrPinnedOlder.threadId, "2026-12-18T08:00:00.000Z");
+    memoryStore.touchThreadActivity(tThr2.threadId, "2026-12-18T13:00:00.000Z");
+
+    // External Paseo deletion on tThr1 (current Primary) when trying setPrimary on deleted target or reconciling
+    missingOnHost.add(tThr2.agentId);
+    await expect(
+      runtime.updateThread(
+        { botId: teamBot.id, threadId: tThr2.threadId, actorMemberId: "jerry", setPrimary: true },
+        mockPaseo,
+      ),
+    ).rejects.toThrow(/deleted|archived/i);
+    expect(memoryStore.getThread(tThr2.threadId)?.archivedReason).toBe("paseo_archived");
+
+    // Archive current Primary tThr1 -> falls back to tThrPinnedOlder (only remaining human, ignores delThread/schedThread)
+    const archFallback = await runtime.updateThread(
+      { botId: teamBot.id, threadId: tThr1.threadId, actorMemberId: "jerry", archived: true },
+      mockPaseo,
+    );
+    expect(archFallback.activeThreads.filter((t) => t.isPrimary).map((t) => t.threadId)).toEqual([
+      tThrPinnedOlder.threadId,
+    ]);
+
+    // Delete remaining human thread tThrPinnedOlder -> primaryAgentId clears to null; next sendMessage creates new human Primary
+    const delLast = runtime.handleManagedThreadDeleted(teamBot.id, tThrPinnedOlder.threadId);
+    expect(delLast.deleted).toBe(true);
+    expect(delLast.nextPrimary).toBeNull();
+    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBeNull();
+
+    const sentAfterClear = await runtime.sendMessage(
+      { botId: teamBot.id, actorMemberId: "jerry", text: "Fresh start" },
+      mockPaseo,
+    );
+    expect(sentAfterClear.threadId).not.toBe(delThread.threadId);
+    expect(sentAfterClear.threadId).not.toBe(schedThread.threadId);
+    expect(memoryStore.getThread(sentAfterClear.threadId)?.kind).toBe("human");
+    expect(memoryStore.getThread(sentAfterClear.threadId)?.isPrimary).toBe(true);
   });
 });
