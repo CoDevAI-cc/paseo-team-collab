@@ -51,7 +51,7 @@
 
 ## 核心能力
 
-1. **自主 Team Bots 与多 Bot 协同编排（`BotDock`、`ThreadPicker`、`InboxSheet` 与 5-Tab 工作台）**：跨宿主机托管个人与团队共享 Bot，每个 Bot 拥有独立 `SOUL.md`、`AGENTS.md`、只读 `knowledge/`、FTS5 + Mem0 分层记忆、宿主机/私有 `SKILL.md` 技能包、MCP 绑定、定时与事件触发器、外发 Webhook 及预算熔断护栏。支持多 Bot 委派（`@cto`、`@ops`）与审核裁决协议（`VERDICT: APPROVE` / `REVISE` / `ESCALATE_TO_USER`）和深度守卫；通过 `BotDock`、`ThreadPicker`、`InboxSheet` 统一调度，提供 `botWorkbenchUi` 设备持久化（上次活跃话题、LRU-50 草稿、Inspector Tab、分栏宽度）、composer 常驻模型/写入策略 chip、`+ Bot` 搜索挂载（`@handle` pill）以及 `⋯` 菜单直达原生 Agent 会话。
+1. **自主 Team Bots 与多 Bot 协同编排（`BotDock`、`ThreadPicker`、`InboxSheet` 与 5-Tab 工作台）**：跨宿主机托管个人与团队共享 Bot，每个 Bot 拥有独立 `SOUL.md`、`AGENTS.md`、只读 `knowledge/`、FTS5 + Mem0 分层记忆、宿主机/私有 `SKILL.md` 技能包、MCP 绑定、定时与事件触发器、外发 Webhook 及预算熔断护栏。支持多 Bot 委派（`@cto`、`@ops`）与审核裁决协议（`VERDICT: APPROVE` / `REVISE` / `ESCALATE_TO_USER`）和深度守卫；通过 `BotDock`、`ThreadPicker`、`InboxSheet` 统一调度，提供 `botWorkbenchUi` 设备持久化（上次活跃话题、LRU-50 草稿、Inspector Tab、分栏宽度）以及 `⋯` 菜单直达原生 Agent 会话。
 2. **工作区身份归属与 Worktree 强制隔离**：通过 `team-collab.owner` 元数据标记成员或 `system-bot` 归属；开启 `enforceWorktreeOnCreate` 后，在已有提交的本地 Git 主检出目录创建工作区时自动转换为独立 `worktree`，并由工作区内新建子代理继承归属。
 3. **Git Worktree 凭据隔离与环境变量注入**：绑定成员至 Worktree 时启用 `extensions.worktreeConfig`，仅向该 Worktree 写入身份与凭据路由配置，不污染主仓库；会话启动（`agent.open.before`）按归属成员注入 `GIT_AUTHOR_*`、`GIT_COMMITTER_*`、`GH_TOKEN`、`GITEA_TOKEN`、`GITLAB_TOKEN` 及 `tea` CLI 包装器 `PATH`。
 4. **未认领工作区提交防护**：开启 `blockUnclaimedGitCommitPush` 后，未认领工作区及默认禁止直接提交的共享主检出目录会在交互式会话追加系统提示约束，并在 `agent.permission.before` 拦截 `git commit`、`git push`、`gh pr create` 与 `tea pr create`。

@@ -6,7 +6,7 @@
 
 > **两大核心支柱**：
 >
-> 1. **自主 Team Bots（第 8 节）**：跨节点托管专职 Bot（`BotDock`、`ThreadPicker`、`InboxSheet`、5-Tab 工作台、多 Bot 委派 `@cto`/`@ops`、composer 常驻 chip 与 `+ Bot` 挂载）。
+> 1. **自主 Team Bots（第 8 节）**：跨节点托管专职 Bot（`BotDock`、`ThreadPicker`、`InboxSheet`、5-Tab 工作台、多 Bot 委派 `@cto`/`@ops`、工作台状态持久化）。
 > 2. **多人工作区与研发治理（第 1–7 节）**：成员归属、Git Worktree 凭据隔离、交接流转看板、实时分诊、SQLite 用量台账与听声辨人提示音。
 
 ## 1. 配置团队成员名录与防护策略
@@ -117,9 +117,9 @@
   - 在任意工作区通过 `/bot [list | <名称或 ID> [消息]]` 或命令中心（`team-collab-open-bots`）直达或唤醒 Bot。
   - 支持固定间隔/Cron 定时巡检（含静默时段 `HH:MM`）与插件事件订阅（`handoff.*`、`triage.live_issue`、`turn.failed`、`turn.pr_created`、`budget.alert`，含冷却与防重入/防递归隔离）。
   - 支持项目作用域白名单（`allowedProjectKeys`）、写工具策略（`confirm` 需人工确认 / `auto`）、日费用上限与每小时自动唤醒上限，超限自动熔断并在工作台提供一键 **恢复运行**。
-- **工作台状态记忆、常驻选择器与多 Bot 协同挂载**：
+- **工作台状态记忆与原生会话直达**：
   - 设备偏好 `sidebar-device-prefs` 自动记住每个 Bot 上次活跃话题、未发送草稿（LRU-50）、Inspector Tab 与桌面分栏宽度。
-  - Composer 上方常驻模型与写入策略 chip 可直接切换并同步生效，`⋯` 菜单支持直达原生 Agent 会话；发送前还可通过 `+ Bot` 搜索并挂载同宿主机其他 Bot（以 `@handle` pill 随消息生效）。
+  - 当前会话的模型与权限切换直接使用内嵌原生 `<AgentChat>` 控件，Bot 默认配置在顶栏模型徽标或 Inspector 中调整，并可通过 `⋯` 菜单一键跳转原生 Agent 会话（`+ Bot` 挂载仅用于人类 Agent 会话）。
 
 ## 9. 数据归属与存储位置
 

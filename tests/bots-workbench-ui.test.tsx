@@ -1619,11 +1619,8 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
     }
   });
 
-  it("persists lastThread, LRU-50 draft, inspectorTab, and splitWidth, and supports composer model/mode chips and native agent entry", async () => {
+  it("persists lastThread, LRU-50 draft, inspectorTab, and splitWidth, omits redundant composer controls, and supports native agent entry", async () => {
     setPlatformOs("ios");
-    const updateBotCalls: Array<Record<string, unknown>> = [];
-    const updateThreadCalls: Array<Record<string, unknown>> = [];
-    const createThreadCalls: Array<Record<string, unknown>> = [];
     const sendMessageCalls: Array<Record<string, unknown>> = [];
     const openAgentCalls: Array<{ agentId: string; serverId?: string }> = [];
 
@@ -1738,43 +1735,6 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
           pauseReason: null,
         },
       }),
-      updateBot: async (input) => {
-        updateBotCalls.push(input as unknown as Record<string, unknown>);
-        if (typeof input.provider === "string") currentBotSummary.bot.provider = input.provider;
-        if (typeof input.model === "string") currentBotSummary.bot.model = input.model;
-        if (input.guardrails?.writePolicy) {
-          currentBotSummary.bot.guardrails = {
-            ...currentBotSummary.bot.guardrails,
-            writePolicy: input.guardrails.writePolicy,
-          };
-        }
-        return { ok: true, summary: currentBotSummary };
-      },
-      updateBotThread: async (input) => {
-        updateThreadCalls.push(input as unknown as Record<string, unknown>);
-        return {
-          ok: true,
-          thread: thr2,
-          summary: currentBotSummary,
-          activeThreads: currentBotSummary.threads,
-          archivedThreads: [],
-        };
-      },
-      createBotThread: async (input) => {
-        createThreadCalls.push(input as unknown as Record<string, unknown>);
-        const created: BotThreadSummary = {
-          threadId: "thr_rolled_over",
-          botId: "conductor-1",
-          agentId: "ag_bot_4",
-          title: input.title ?? "Rolled Over",
-          isPrimary: false,
-          createdByMemberId: "jerry",
-          createdAt: "2026-12-17T04:00:00.000Z",
-          lastActivityAt: "2026-12-17T04:00:00.000Z",
-        };
-        currentBotSummary.threads = [...currentBotSummary.threads, created];
-        return { ok: true, thread: created, summary: currentBotSummary };
-      },
       sendBotMessage: async (input) => {
         sendMessageCalls.push(input as unknown as Record<string, unknown>);
         return { ok: true, threadId: input.threadId ?? "thr_work", agentId: "ag_bot_2" };
@@ -1886,51 +1846,10 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         ],
       ).toBeUndefined();
 
-      // P1: composer model & mode chips render and apply changes
-      const modelChip = renderer.root.find(
-        (n) =>
-          n.props?.testID === "bot-composer-model-chip" &&
-          n.parent?.props?.testID !== "bot-composer-model-chip",
-      );
-      await act(async () => {
-        modelChip.props.onPress();
-      });
-      const opusBtn = renderer.root
-        .findAll((n) => typeof n.props?.onPress === "function")
-        .find((n) => {
-          const visit = (x: ReactTestInstance | string): string =>
-            typeof x === "string" ? x : x.children.map(visit).join("");
-          return visit(n).includes("Claude Opus 4.5");
-        });
-      expect(opusBtn).toBeDefined();
-      await act(async () => {
-        await opusBtn!.props.onPress();
-      });
-      expect(updateBotCalls[0]?.model).toBe("claude-opus-4-5");
-      expect(createThreadCalls[0]?.rolloverFromThreadId).toBe("thr_work");
-
-      const modeChip = renderer.root.find(
-        (n) =>
-          n.props?.testID === "bot-composer-mode-chip" &&
-          n.parent?.props?.testID !== "bot-composer-mode-chip",
-      );
-      await act(async () => {
-        modeChip.props.onPress();
-      });
-      const autoPolicyBtn = renderer.root
-        .findAll((n) => typeof n.props?.onPress === "function")
-        .find((n) => {
-          const visit = (x: ReactTestInstance | string): string =>
-            typeof x === "string" ? x : x.children.map(visit).join("");
-          return visit(n).includes("bots.writePolicyAuto");
-        });
-      await act(async () => {
-        await autoPolicyBtn!.props.onPress();
-      });
+      // Redundant workbench composer control bar is omitted
       expect(
-        (updateBotCalls[1]?.guardrails as { writePolicy?: string } | undefined)?.writePolicy,
-      ).toBe("auto");
-      expect(updateThreadCalls.some((c) => c.syncWritePolicyMode === true)).toBe(true);
+        renderer.root.findAll((n) => n.props?.testID === "bot-composer-controls"),
+      ).toHaveLength(0);
 
       // P1.5: open native panel entry inside threadActionsOpen menu
       const moreBtn = renderer.root.find(
@@ -1949,7 +1868,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       await act(async () => {
         openNativeBtn.props.onPress();
       });
-      expect(openAgentCalls).toEqual([{ agentId: "ag_bot_4", serverId: "m4" }]);
+      expect(openAgentCalls).toEqual([{ agentId: "ag_bot_2", serverId: "m4" }]);
 
       // LRU draft cap <= 50
       for (let i = 0; i < BOT_WORKBENCH_DRAFT_MAX_ENTRIES + 5; i += 1) {
@@ -1962,247 +1881,6 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         `draft-${BOT_WORKBENCH_DRAFT_MAX_ENTRIES + 4}`,
       );
       expect(collectNativeViolations(renderer.root)).toEqual([]);
-    } finally {
-      if (renderer) {
-        await act(async () => renderer!.unmount());
-      }
-      resetSidebarPreferencesForTests();
-      reg.dispose();
-    }
-  });
-
-  it("supports attaching other bots in workbench composer (search, pill, clear, and send payload)", async () => {
-    setPlatformOs("ios");
-    const setAgentBotsCalls: Array<Record<string, unknown>> = [];
-    const sendMessageCalls: Array<Record<string, unknown>> = [];
-
-    const mainBot: BotRuntimeSummary = {
-      ...SAMPLE_BOT_SUMMARY,
-      threads: [
-        {
-          threadId: "thr_main",
-          botId: "conductor-1",
-          agentId: "ag_bot_main",
-          title: "Main",
-          isPrimary: true,
-          createdByMemberId: "jerry",
-          createdAt: "2026-12-17T00:00:00.000Z",
-          lastActivityAt: "2026-12-17T01:00:00.000Z",
-        },
-      ],
-    };
-
-    const helperCto: BotRuntimeSummary = {
-      ...SAMPLE_BOT_SUMMARY,
-      bot: {
-        ...SAMPLE_BOT_SUMMARY.bot,
-        id: "cto-bot",
-        name: "Product CTO",
-        shortName: "cto",
-        description: "Reviews specs",
-        defaultAttachmentRole: "approver",
-      },
-      threads: [],
-    };
-    const helperOps: BotRuntimeSummary = {
-      ...SAMPLE_BOT_SUMMARY,
-      bot: {
-        ...SAMPLE_BOT_SUMMARY.bot,
-        id: "ops-bot",
-        name: "OPS",
-        shortName: "ops",
-        description: "Checks logs",
-        defaultAttachmentRole: "collaborator",
-      },
-      threads: [],
-    };
-
-    const reg = registerTeamCollabHost({
-      hostId: "m4",
-      assignWorkspace: async () => ({
-        workspaceId: "ws_1",
-        owner: null,
-        gitConfigured: true,
-        isWorktree: true,
-      }),
-      fetchSnapshot: async () => ({
-        hostId: "m4",
-        members: [],
-        policies: {
-          enforceWorktreeOnCreate: true,
-          blockUnclaimedGitCommitPush: true,
-          allowSharedLocalCheckoutCommit: false,
-          retentionDays: 90,
-        },
-        memberToday: [],
-        workspaceUsage: [],
-        workspaceGuards: [],
-      }),
-      openUsageScreen: () => {},
-      openSettingsScreen: () => {},
-      listBots: async () => ({ hostId: "m4", bots: [mainBot, helperCto, helperOps] }),
-      getAgentBots: async () => ({
-        hostId: "m4",
-        agentId: "ag_bot_main",
-        attachedBotIds: [],
-        attachedBotRoles: {},
-        attachedBots: [],
-        availableBots: [],
-        delegations: [],
-        ownerClaimed: true,
-        pendingReload: false,
-      }),
-      setAgentBots: async (input) => {
-        setAgentBotsCalls.push(input as unknown as Record<string, unknown>);
-        return {
-          ok: true,
-          hostId: "m4",
-          agentId: "ag_bot_main",
-          attachedBotIds: input.botIds,
-          attachedBotRoles: input.botRoles ?? {},
-          attachedBots: [],
-          reloadStatus: "reloaded",
-        };
-      },
-      getBot: async () => ({ found: true, summary: mainBot }),
-      readBotBrain: async () => ({
-        hostId: "m4",
-        bot: mainBot.bot,
-        canEdit: true,
-        soulMarkdown: "# Soul",
-        agentsMarkdown: "# Agents",
-        agentsIsDefault: true,
-        userMarkdown: "",
-        inheritedProfileScope: null,
-        inheritedProfileId: null,
-        inheritedProfileMarkdown: undefined,
-        knowledgeDocs: [],
-        coreMemoryMarkdown: "",
-        coreMemoryBytes: 0,
-        memoryDocs: [],
-        mcpTemplates: [],
-        configuredSecretKeys: [],
-        skills: [],
-        evolutionProposals: [],
-        threads: mainBot.threads,
-        archivedThreads: [],
-        recentRuns: [],
-        guardrailStatus: {
-          dailyBudgetUsd: 5,
-          dailySpentUsd: 0.4,
-          autoRunsLastHour: 0,
-          maxAutoRunsPerHour: 12,
-          pausedByGuardrail: false,
-          pauseReason: null,
-        },
-      }),
-      sendBotMessage: async (input) => {
-        sendMessageCalls.push(input as unknown as Record<string, unknown>);
-        return { ok: true, threadId: input.threadId ?? "thr_main", agentId: "ag_bot_main" };
-      },
-    });
-
-    let renderer: TestRenderer.ReactTestRenderer | null = null;
-    try {
-      await act(async () => {
-        renderer = TestRenderer.create(
-          <BotWorkbenchScreen
-            theme={TEST_THEME}
-            layout={{ compact: false, width: 1280, height: 800, platform: "ios" } as never}
-            host={{ id: "m4", label: "m4" } as never}
-            params={{ hostId: "m4", botId: "conductor-1", actorMemberId: "jerry" }}
-            navigation={{ openWorkspace: () => {}, openAgent: () => {} }}
-          />,
-        );
-        await new Promise((r) => setTimeout(r, 25));
-      });
-
-      // 1. Entry button exists
-      const attachBtn = renderer!.root.find(
-        (n) =>
-          n.props?.testID === "bot-composer-attach-btn" &&
-          n.parent?.props?.testID !== "bot-composer-attach-btn",
-      );
-      await act(async () => {
-        attachBtn.props.onPress();
-        await new Promise((r) => setTimeout(r, 15));
-      });
-
-      // 2. Search filters out non-matching bots (and excludes self)
-      const searchInput = renderer!.root.find(
-        (n) =>
-          n.props?.testID === "bot-composer-attach-search" &&
-          n.parent?.props?.testID !== "bot-composer-attach-search",
-      );
-      await act(async () => {
-        searchInput.props.onChangeText("cto");
-      });
-      expect(
-        renderer!.root.findAll((n) => n.props?.testID === "bot-composer-attach-option-ops-bot"),
-      ).toHaveLength(0);
-
-      // 3. Select CTO bot -> pill renders
-      const ctoOption = renderer!.root.find(
-        (n) =>
-          n.props?.testID === "bot-composer-attach-option-cto-bot" &&
-          n.parent?.props?.testID !== "bot-composer-attach-option-cto-bot",
-      );
-      await act(async () => {
-        ctoOption.props.onPress();
-      });
-      expect(
-        renderer!.root.findAll((n) => n.props?.testID === "bot-composer-attached-pill-cto-bot")
-          .length,
-      ).toBeGreaterThan(0);
-
-      // 4. Clear mount via pill remove button -> pill disappears
-      const removePillBtn = renderer!.root.find(
-        (n) =>
-          n.props?.testID === "bot-composer-attached-remove-cto-bot" &&
-          n.parent?.props?.testID !== "bot-composer-attached-remove-cto-bot",
-      );
-      await act(async () => {
-        removePillBtn.props.onPress();
-      });
-      expect(
-        renderer!.root.findAll((n) => n.props?.testID === "bot-composer-attached-pill-cto-bot"),
-      ).toHaveLength(0);
-
-      // 5. Re-select CTO bot, enter text, send -> setAgentBots + @cto in sendBotMessage, pill cleared
-      await act(async () => {
-        ctoOption.props.onPress();
-      });
-      const composerInput = renderer!.root.find(
-        (n) =>
-          String(n.type) === "MockTextInput" && n.props?.placeholder === "bots.composerPlaceholder",
-      );
-      await act(async () => {
-        composerInput.props.onChangeText("Review this spec");
-      });
-      const sendBtn = renderer!.root
-        .findAll((n) => typeof n.props?.onPress === "function")
-        .find((n) => {
-          const visit = (x: ReactTestInstance | string): string =>
-            typeof x === "string" ? x : x.children.map(visit).join("");
-          return visit(n).includes("bots.sendAction");
-        });
-      await act(async () => {
-        await sendBtn!.props.onPress();
-      });
-
-      expect(setAgentBotsCalls).toHaveLength(1);
-      expect(setAgentBotsCalls[0]).toEqual(
-        expect.objectContaining({
-          agentId: "ag_bot_main",
-          botIds: ["cto-bot"],
-          botRoles: { "cto-bot": "approver" },
-        }),
-      );
-      expect(sendMessageCalls[0]?.text).toBe("@cto Review this spec");
-      expect(
-        renderer!.root.findAll((n) => n.props?.testID === "bot-composer-attached-pill-cto-bot"),
-      ).toHaveLength(0);
-      expect(collectNativeViolations(renderer!.root)).toEqual([]);
     } finally {
       if (renderer) {
         await act(async () => renderer!.unmount());

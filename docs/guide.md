@@ -6,7 +6,7 @@ The operational reference for every **Team Collab & Bots** (plugin ID: `team-col
 
 > **Two Pillars in One Plugin**:
 >
-> 1. **Autonomous Team Bots (§8)**: Role-specialized bots (`BotDock`, `ThreadPicker`, `InboxSheet`, 5-Tab Workbench, multi-bot delegation `@cto`/`@ops`, persistent composer chips & `+ Bot` attach).
+> 1. **Autonomous Team Bots (§8)**: Role-specialized bots (`BotDock`, `ThreadPicker`, `InboxSheet`, 5-Tab Workbench, multi-bot delegation `@cto`/`@ops`, persisted workbench UI state).
 > 2. **Human Team Workspaces & Governance (§1–§7)**: Member ownership, Git worktree isolation, handoff flow boards, live triage, SQLite usage ledger, and per-member voice alerts.
 
 ## 1. Setting Up Your Team Roster and Policies
@@ -120,9 +120,9 @@ Pin personal or team-shared **Team Bots** in the floating dock at the top of the
   - Invoke or message bots from any workspace via `/bot [list | <name> [message]]` or Command Center (`team-collab-open-bots`).
   - Configure interval/cron schedules with quiet hours and plugin event subscriptions (`handoff.*`, `triage.live_issue`, `turn.failed`, `turn.pr_created`, `budget.alert`) with cooldown and anti-recursion guards.
   - Enforce project allowlists (`allowedProjectKeys`), write confirmation policies (`confirm` vs `auto`), daily USD caps, and hourly auto-run limits with automatic circuit-breaker pause and manual **Resume**.
-- **Workbench Persistence, Quick Chips & Multi-Bot Attach**:
+- **Workbench Persistence & Native Agent Jump**:
   - Reopening a Bot restores its last active thread, unsent per-thread drafts (LRU-50), inspector tab, and split width under `sidebar-device-prefs`.
-  - Switch models or write policies directly from persistent composer chips, jump to the underlying native agent chat from the `⋯` menu, or attach other host bots via `+ Bot` (`@handle` pills) before sending.
+  - Switch the active thread's model or permission mode directly in embedded native `<AgentChat>` controls, adjust persistent bot defaults from the header model badge or Inspector, and jump to the underlying native agent tab from the `⋯` menu (`+ Bot` attachment remains on human-agent sessions).
 
 ## 9. Where Data Is Stored
 
