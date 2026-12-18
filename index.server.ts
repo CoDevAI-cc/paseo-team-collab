@@ -354,6 +354,11 @@ export default function contribute(
       } catch (err) {
         console.warn("[TeamCollab] Failed to refresh legacy bot learning schedules:", err);
       }
+      try {
+        botRuntime.reconcileBotPrimaryAgentIds();
+      } catch (err) {
+        console.warn("[TeamCollab] Failed to reconcile bot primary agent ids:", err);
+      }
     },
   );
   const gitConfigurator = new GitConfigurator({
@@ -863,6 +868,11 @@ export default function contribute(
     botRuntime.refreshLegacyLearningSchedules();
   } catch (err) {
     console.warn("[TeamCollab] Failed to refresh legacy bot learning schedules:", err);
+  }
+  try {
+    botRuntime.reconcileBotPrimaryAgentIds();
+  } catch (err) {
+    console.warn("[TeamCollab] Failed to reconcile bot primary agent ids:", err);
   }
   const reconcileInitialMemberPrimaryBotsIfReady = () => {
     if (reconciledInitialPrimaryPrefs || !hostIdentityResolved) {

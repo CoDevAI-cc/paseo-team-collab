@@ -699,6 +699,111 @@ describe("BotStore and BotMemoryStore", () => {
       expect(del2.nextPrimary).toBeNull();
       expect(mem.listThreads("bot-v5").some((t) => t.isPrimary)).toBe(false);
 
+      // Item #8: upsertThread with isPrimary=true targeting an already-archived threadId keeps active Primary intact
+      mem.upsertThread({
+        threadId: "thr_active_keep",
+        botId: "bot-v5",
+        agentId: "ag_active_keep",
+        title: "Active Keep",
+        isPrimary: true,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T00:00:00.000Z",
+        lastActivityAt: "2026-12-17T01:00:00.000Z",
+      });
+      mem.upsertThread({
+        threadId: "thr_archived_target",
+        botId: "bot-v5",
+        agentId: "ag_arch_target",
+        title: "Archived Target",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T00:05:00.000Z",
+        lastActivityAt: "2026-12-17T00:10:00.000Z",
+        archivedAt: "2026-12-17T00:15:00.000Z",
+        archivedReason: "user",
+      });
+      // Caller attempts stale upsert with isPrimary=true and no archivedAt field
+      mem.upsertThread({
+        threadId: "thr_archived_target",
+        botId: "bot-v5",
+        agentId: "ag_arch_target",
+        title: "Archived Target Stale Write",
+        isPrimary: true,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T00:05:00.000Z",
+        lastActivityAt: "2026-12-17T00:20:00.000Z",
+      });
+      expect(mem.getThread("thr_active_keep")?.isPrimary).toBe(true);
+      expect(mem.getThread("thr_archived_target")?.isPrimary).toBe(false);
+      expect(mem.getThread("thr_archived_target")?.archivedAt).toBe("2026-12-17T00:15:00.000Z");
+
+      // Item #3: markThreadArchivedByAgentIdWithFallback with paseo_archived + forceFallback=true repairs drifted primary
+      mem.upsertThread({
+        threadId: "thr_paseo_done",
+        botId: "bot-v5",
+        agentId: "ag_paseo_done",
+        title: "Paseo Archived Before",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T00:02:00.000Z",
+        lastActivityAt: "2026-12-17T00:03:00.000Z",
+        archivedAt: "2026-12-17T00:04:00.000Z",
+        archivedReason: "paseo_archived",
+      });
+      const idempFalse = mem.markThreadArchivedByAgentIdWithFallback(
+        "ag_paseo_done",
+        "2026-12-18T00:00:00.000Z",
+        false,
+      );
+      expect(idempFalse.wasPrimary).toBe(false);
+      expect(idempFalse.nextPrimary).toBeNull();
+
+      const idempForcedWithExisting = mem.markThreadArchivedByAgentIdWithFallback(
+        "ag_paseo_done",
+        "2026-12-18T00:00:00.000Z",
+        true,
+      );
+      expect(idempForcedWithExisting.wasPrimary).toBe(true);
+      expect(idempForcedWithExisting.nextPrimary?.threadId).toBe("thr_active_keep");
+
+      // When no active primary exists at all, forceFallback=true promotes fallback human thread
+      mem.upsertThread({
+        threadId: "thr_orphan_human",
+        botId: "bot-v5b",
+        agentId: "ag_orphan_human",
+        title: "Orphan Human",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T02:00:00.000Z",
+        lastActivityAt: "2026-12-17T03:00:00.000Z",
+      });
+      mem.upsertThread({
+        threadId: "thr_paseo_drifted",
+        botId: "bot-v5b",
+        agentId: "ag_paseo_drifted",
+        title: "Drifted Old Primary",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T01:00:00.000Z",
+        lastActivityAt: "2026-12-17T01:30:00.000Z",
+        archivedAt: "2026-12-17T01:45:00.000Z",
+        archivedReason: "paseo_archived",
+      });
+      const idempPromoted = mem.markThreadArchivedByAgentIdWithFallback(
+        "ag_paseo_drifted",
+        "2026-12-18T00:00:00.000Z",
+        true,
+      );
+      expect(idempPromoted.wasPrimary).toBe(true);
+      expect(idempPromoted.nextPrimary?.threadId).toBe("thr_orphan_human");
+      expect(mem.getThread("thr_orphan_human")?.isPrimary).toBe(true);
+
       mem.close();
     } finally {
       fs.rmSync(migDir, { recursive: true, force: true });

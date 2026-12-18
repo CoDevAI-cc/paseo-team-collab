@@ -538,7 +538,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
             requestedThreadId: params.threadId,
             lastThreadId: validSavedThreadId,
           })
-        : (params.threadId ?? validSavedThreadId);
+        : params.threadId;
       const target = {
         hostId: params.hostId,
         botId: params.botId,

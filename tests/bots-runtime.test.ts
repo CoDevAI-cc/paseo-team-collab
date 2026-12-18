@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotRuntime } from "../server/bot-runtime.js";
 import { BotStore } from "../server/bot-store.js";
@@ -4235,5 +4235,239 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(sentAfterClear.threadId).not.toBe(schedThread.threadId);
     expect(memoryStore.getThread(sentAfterClear.threadId)?.kind).toBe("human");
     expect(memoryStore.getThread(sentAfterClear.threadId)?.isPrimary).toBe(true);
+  });
+
+  it("handles refresh() null/{agent:null}, idle reload fail-closed, bots.json compensation rollback, drift alignment, and batch/dispatch primary guards", async () => {
+    let seq = 0;
+    const sentMessages: Array<{ agentId: string; text: string }> = [];
+    const reloadCalls: string[] = [];
+    const nullRefreshAgents = new Set<string>();
+    const emptyAgentEnvelopeAgents = new Set<string>();
+    const transientErrorAgents = new Set<string>();
+
+    const mockPaseo = {
+      agents: {
+        create: async () => {
+          seq += 1;
+          return { id: `ag_rev_${seq}` };
+        },
+        list: async () => ({ entries: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            sentMessages.push({ agentId, text });
+          },
+          setTitle: async () => {},
+          refresh: async () => {
+            if (nullRefreshAgents.has(agentId)) {
+              return null;
+            }
+            if (emptyAgentEnvelopeAgents.has(agentId)) {
+              return { agent: null };
+            }
+            if (transientErrorAgents.has(agentId)) {
+              throw new Error("ECONNRESET temporary network jitter");
+            }
+            return { agent: { id: agentId, status: "idle", archivedAt: null } };
+          },
+          reload: async () => {
+            reloadCalls.push(agentId);
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const teamBot = (
+      await runtime.createBot(
+        {
+          id: "team-review-reg",
+          name: "Team Review Reg",
+          templateId: "conductor",
+          scope: "team",
+          teamSlug: "core",
+          actorMemberId: "jerry",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+    const thr1 = memoryStore.listThreads(teamBot.id)[0]!;
+    const thr2 = (
+      await runtime.createThread(
+        { botId: teamBot.id, actorMemberId: "alice", title: "Human 2" },
+        mockPaseo,
+      )
+    ).thread;
+    const thr3 = (
+      await runtime.createThread(
+        { botId: teamBot.id, actorMemberId: "jerry", title: "Human 3" },
+        mockPaseo,
+      )
+    ).thread;
+
+    // 1. Item #7: reloadManagedAgentIfIdle skips reload when snap is null (previous Primary thr1 returns null -> skipped; thr3 reloads)
+    nullRefreshAgents.add(thr1.agentId);
+    await runtime.updateThread(
+      { botId: teamBot.id, threadId: thr3.threadId, actorMemberId: "jerry", setPrimary: true },
+      mockPaseo,
+    );
+    expect(reloadCalls).toEqual([thr3.agentId]);
+    expect(reloadCalls).not.toContain(thr1.agentId);
+    nullRefreshAgents.clear();
+
+    reloadCalls.length = 0;
+    // Now switch back to thr1 while thr3's refresh returns null (previousPrimary reload fail-closed)
+    emptyAgentEnvelopeAgents.add(thr3.agentId);
+    await runtime.updateThread(
+      { botId: teamBot.id, threadId: thr1.threadId, actorMemberId: "jerry", setPrimary: true },
+      mockPaseo,
+    );
+    expect(reloadCalls).toEqual([thr1.agentId]);
+    expect(reloadCalls).not.toContain(thr3.agentId);
+    emptyAgentEnvelopeAgents.clear();
+
+    // 2. Item #1: refresh() returning null or { agent: null } detects deleted agents; transient ECONNRESET does not
+    nullRefreshAgents.add(thr2.agentId);
+    await expect(
+      runtime.updateThread(
+        { botId: teamBot.id, threadId: thr2.threadId, actorMemberId: "jerry", setPrimary: true },
+        mockPaseo,
+      ),
+    ).rejects.toThrow(/deleted|archived/i);
+    expect(memoryStore.getThread(thr2.threadId)?.archivedReason).toBe("paseo_archived");
+
+    // Transient network error on thr3 must NOT mark thr3 archived; { agent: null } on current Primary thr1 MUST archive & fallback to thr3
+    transientErrorAgents.add(thr3.agentId);
+    emptyAgentEnvelopeAgents.add(thr1.agentId);
+    await runtime.reconcileArchivedThreads(teamBot.id, mockPaseo);
+    expect(memoryStore.getThread(thr3.threadId)?.archivedAt).toBeNull();
+    expect(memoryStore.getThread(thr1.threadId)?.archivedReason).toBe("paseo_archived");
+    expect(memoryStore.getThread(thr3.threadId)?.isPrimary).toBe(true);
+    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBe(thr3.agentId);
+    transientErrorAgents.clear();
+    emptyAgentEnvelopeAgents.clear();
+
+    // 3. Item #3: Idempotent reconcile/handleManagedAgentArchived with drifted historical primaryAgentId repairs rather than nulling
+    const thr4 = (
+      await runtime.createThread(
+        { botId: teamBot.id, actorMemberId: "jerry", title: "Human 4" },
+        mockPaseo,
+      )
+    ).thread;
+    memoryStore.touchThreadActivity(thr4.threadId, "2026-12-18T11:00:00.000Z");
+    // Corrupt botStore.primaryAgentId back to already paseo_archived thr1.agentId
+    botStore.upsertBot({ ...botStore.getBot(teamBot.id)!, primaryAgentId: thr1.agentId });
+    runtime.handleManagedAgentArchived(thr1.agentId, "2026-12-18T10:00:00.000Z");
+    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBe(thr3.agentId);
+
+    // 4. Item #4: bots.json write failure during updateThread(setPrimary) compensates SQLite back to thr3
+    const upsertSpy = vi.spyOn(botStore, "upsertBot").mockImplementationOnce(() => {
+      throw new Error("EIO: disk full writing bots.json");
+    });
+    await expect(
+      runtime.updateThread(
+        { botId: teamBot.id, threadId: thr4.threadId, actorMemberId: "jerry", setPrimary: true },
+        mockPaseo,
+      ),
+    ).rejects.toThrow(/EIO: disk full/);
+    upsertSpy.mockRestore();
+    expect(memoryStore.getThread(thr3.threadId)?.isPrimary).toBe(true);
+    expect(memoryStore.getThread(thr4.threadId)?.isPrimary).toBe(false);
+    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBe(thr3.agentId);
+
+    // 5. Item #4: reconcileBotPrimaryAgentIds & read paths heal primaryAgentId drift (both active mismatch and archived-only nulling)
+    botStore.upsertBot({ ...botStore.getBot(teamBot.id)!, primaryAgentId: thr1.agentId });
+    expect(runtime.reconcileBotPrimaryAgentIds()).toBe(1);
+    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBe(thr3.agentId);
+
+    // Read-path self-healing when drift happens externally
+    botStore.upsertBot({ ...botStore.getBot(teamBot.id)!, primaryAgentId: thr4.agentId });
+    const summaryAligned = await runtime.getBot(teamBot.id, "jerry", mockPaseo);
+    expect(summaryAligned.summary?.bot.primaryAgentId).toBe(thr3.agentId);
+    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBe(thr3.agentId);
+
+    // Bot whose only historical primary was archived clears primaryAgentId to null on reconcileBotPrimaryAgentIds
+    const soloBot = (
+      await runtime.createBot(
+        {
+          id: "solo-drift",
+          name: "Solo Drift",
+          templateId: "ops",
+          scope: "personal",
+          actorMemberId: "jerry",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+    const soloThr = memoryStore.listThreads(soloBot.id)[0]!;
+    memoryStore.setThreadArchived(soloThr.threadId, true, "user");
+    botStore.upsertBot({ ...botStore.getBot(soloBot.id)!, primaryAgentId: soloThr.agentId });
+    expect(runtime.reconcileBotPrimaryAgentIds()).toBe(1);
+    expect(botStore.getBot(soloBot.id)?.primaryAgentId).toBeNull();
+
+    // 6. Group 4a: batchArchiveThreads rejects primary & preserves/repairs fallback + closed dispatch strictThreadId
+    const thr5 = (
+      await runtime.createThread(
+        { botId: teamBot.id, actorMemberId: "jerry", title: "Human 5" },
+        mockPaseo,
+      )
+    ).thread;
+    memoryStore.touchThreadActivity(thr5.threadId, "2026-12-18T12:00:00.000Z");
+    const batchRes = await runtime.batchArchiveThreads(
+      {
+        botId: teamBot.id,
+        actorMemberId: "jerry",
+        mode: { kind: "ids", threadIds: [thr3.threadId, thr4.threadId] },
+        reason: "user",
+      },
+      mockPaseo,
+    );
+    expect(batchRes.ok).toBe(false);
+    expect(batchRes.archivedThreadIds).toEqual([thr4.threadId]);
+    expect(batchRes.failed).toEqual([
+      expect.objectContaining({
+        threadId: thr3.threadId,
+        error: expect.stringMatching(/primary/i),
+      }),
+    ]);
+    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBe(thr3.agentId);
+
+    // Closed/archived dispatched worker targeting archived sourceThreadId thr4 MUST NOT cross-route to thr3
+    const dspClosed = memoryStore.createBotDispatch({
+      sourceBotId: teamBot.id,
+      sourceThreadId: thr4.threadId,
+      targetAgentId: "ag_worker_closed",
+      workspaceId: "ws_closed",
+      action: "create",
+      notifyOnComplete: true,
+      promptPreview: "Do work from thr4",
+    });
+    const sentCountBeforeClose = sentMessages.length;
+    await runtime.handleDispatchedAgentClosedOrArchived("ag_worker_closed", mockPaseo);
+    expect(sentMessages).toHaveLength(sentCountBeforeClose);
+    expect(
+      memoryStore
+        .listTriggerRuns(teamBot.id, 20)
+        .some((r) => r.triggerId === `dispatch:${dspClosed.dispatchId}` && r.status === "failed"),
+    ).toBe(true);
+
+    // Artificially archive thr3 without fallback -> batchArchiveThreads repairs missing Primary by promoting thr5
+    const thr6 = (
+      await runtime.createThread(
+        { botId: teamBot.id, actorMemberId: "jerry", title: "Human 6" },
+        mockPaseo,
+      )
+    ).thread;
+    memoryStore.setThreadArchived(thr3.threadId, true, "user");
+    const batchFallbackRes = await runtime.batchArchiveThreads(
+      {
+        botId: teamBot.id,
+        actorMemberId: "jerry",
+        mode: { kind: "ids", threadIds: [thr6.threadId] },
+        reason: "user",
+      },
+      mockPaseo,
+    );
+    expect(batchFallbackRes.archivedThreadIds).toEqual([thr6.threadId]);
+    expect(memoryStore.getThread(thr5.threadId)?.isPrimary).toBe(true);
+    expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBe(thr5.agentId);
   });
 });

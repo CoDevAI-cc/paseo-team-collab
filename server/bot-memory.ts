@@ -648,7 +648,11 @@ export class BotMemoryStore {
     const resolvedTitleSource: BotThreadTitleSource = thread.titleSource ?? "user";
     const effectiveIsPrimary = !thread.archivedAt && thread.isPrimary;
     const executeUpsert = () => {
-      if (effectiveIsPrimary) {
+      const existingRow = this.db
+        .prepare(`SELECT archived_at FROM bot_threads WHERE thread_id = ?`)
+        .get(thread.threadId) as { archived_at: string | null } | undefined;
+      const shouldPromotePrimary = effectiveIsPrimary && !existingRow?.archived_at;
+      if (shouldPromotePrimary) {
         this.db
           .prepare(
             `UPDATE bot_threads
@@ -686,7 +690,7 @@ export class BotMemoryStore {
           thread.botId,
           thread.agentId,
           thread.title,
-          effectiveIsPrimary ? 1 : 0,
+          shouldPromotePrimary ? 1 : 0,
           thread.createdByMemberId ?? null,
           thread.createdAt,
           thread.lastActivityAt,
@@ -1163,7 +1167,17 @@ export class BotMemoryStore {
       return { thread: null, wasPrimary: false, nextPrimary: null };
     }
     if (existing.archivedAt && existing.archivedReason === "paseo_archived") {
-      return { thread: existing, wasPrimary: false, nextPrimary: null };
+      if (!forceFallback) {
+        return { thread: existing, wasPrimary: false, nextPrimary: null };
+      }
+      return this.runInImmediateTx(() => {
+        const current = this.getThread(existing.threadId);
+        if (!current) {
+          return { thread: null, wasPrimary: false, nextPrimary: null };
+        }
+        const nextPrimary = this.promoteFallbackPrimaryInTx(current.botId, current.threadId);
+        return { thread: current, wasPrimary: true, nextPrimary };
+      });
     }
     return this.archiveThreadWithPrimaryFallback({
       botId: existing.botId,

@@ -2997,4 +2997,243 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       ),
     ).toBe(false);
   });
+
+  it("blocks delegation callbacks to soft-archived caller bot threads and fails deferred parent cleanly", async () => {
+    const harness = createMockPaseoHarness();
+
+    const botChild = (
+      await runtime.createBot(
+        {
+          id: "bot-arch-child",
+          name: "Arch Child",
+          templateId: "ops",
+          scope: "personal",
+          actorMemberId: "jerry",
+        },
+        harness.paseo,
+      )
+    ).summary.bot;
+    const botMid = (
+      await runtime.createBot(
+        {
+          id: "bot-arch-mid",
+          name: "Arch Mid",
+          templateId: "ops",
+          scope: "personal",
+          actorMemberId: "jerry",
+          allowedDelegateBotIds: [botChild.id],
+        },
+        harness.paseo,
+      )
+    ).summary.bot;
+    const botRoot = (
+      await runtime.createBot(
+        {
+          id: "bot-arch-root",
+          name: "Arch Root",
+          templateId: "conductor",
+          scope: "personal",
+          actorMemberId: "jerry",
+          allowedDelegateBotIds: [botMid.id],
+        },
+        harness.paseo,
+      )
+    ).summary.bot;
+
+    const thrRoot = memoryStore.listThreads(botRoot.id)[0]!;
+    const thrMid1 = memoryStore.listThreads(botMid.id)[0]!;
+    const thrMid2 = (
+      await runtime.createThread(
+        { botId: botMid.id, actorMemberId: "jerry", title: "Mid Secondary" },
+        harness.paseo,
+      )
+    ).thread;
+    // Set Mid Secondary as Primary so archiving Mid1 does not have to pick at runtime
+    await runtime.updateThread(
+      { botId: botMid.id, threadId: thrMid2.threadId, actorMemberId: "jerry", setPrimary: true },
+      harness.paseo,
+    );
+
+    // 1. Root delegates to Mid -> creates parent delegation on Mid's delegated/main thread; use Mid1 explicitly via tool call
+    const openRoot = await coordinator.handleManagedBotOpenBefore(
+      {
+        request: {
+          agentId: thrRoot.agentId,
+          workspaceId: null,
+          cwd: botStore.resolveBotDir(botRoot.id),
+          reason: "resume",
+          purpose: "interactive",
+          title: thrRoot.title,
+          background: false,
+          labels: {},
+          metadata: {
+            "team-collab.bot": botRoot.id,
+            "team-collab.bot-scope": "personal",
+            "team-collab.bot-thread": thrRoot.threadId,
+          },
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      undefined,
+      { paseo: harness.paseo } as never,
+    );
+    const rootDelegateTool = openRoot!.tools!.find((t) => t.name === "team_bot_delegate")!;
+    const parentStart = await rootDelegateTool.execute(
+      {
+        botId: botMid.id,
+        task: "Coordinate child check",
+        mode: "async",
+      },
+      makeToolContext(harness.agents.get(thrRoot.agentId)!, harness.paseo) as never,
+    );
+    const parentDelId = (parentStart.structuredContent as { delegationId: string }).delegationId;
+    const parentDel = memoryStore.getDelegation(parentDelId)!;
+
+    // 2. Inside parentDel.botAgentId, Mid delegates to Child
+    const midAgent = harness.agents.get(parentDel.botAgentId)!;
+    const openMid = await coordinator.handleManagedBotOpenBefore(
+      {
+        request: {
+          agentId: midAgent.id,
+          workspaceId: null,
+          cwd: midAgent.cwd,
+          reason: "resume",
+          purpose: "interactive",
+          title: midAgent.title,
+          background: false,
+          labels: midAgent.labels,
+          metadata: midAgent.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      undefined,
+      { paseo: harness.paseo } as never,
+    );
+    const midDelegateTool = openMid!.tools!.find((t) => t.name === "team_bot_delegate")!;
+    const childStart = await midDelegateTool.execute(
+      {
+        botId: botChild.id,
+        task: "Child leaf work",
+        mode: "async",
+      },
+      makeToolContext(midAgent, harness.paseo) as never,
+    );
+    const childDelId = (childStart.structuredContent as { delegationId: string }).delegationId;
+    const childDel = memoryStore.getDelegation(childDelId)!;
+
+    // Mid's turn ends waiting on Child -> parentDel moves to deferred wait
+    await coordinator.handleBotTurnAfter({
+      botAgentId: parentDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "Waiting for child",
+      paseo: harness.paseo,
+    });
+
+    // Soft-archive Mid's caller thread BEFORE Child completes (underlying Paseo agent still alive in harness!)
+    await runtime.updateThread(
+      {
+        botId: botMid.id,
+        threadId: parentDel.botThreadId,
+        actorMemberId: "jerry",
+        archived: true,
+      },
+      harness.paseo,
+    );
+    const sentBeforeChildFinish = harness.sentMessages.length;
+
+    // Child finishes -> must NOT send to soft-archived parentDel.botAgentId or Mid's new Primary thrMid2,
+    // and MUST fail deferred parentDel and deliver failure back to live thrRoot.agentId
+    await coordinator.handleBotTurnAfter({
+      botAgentId: childDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "Child finished late",
+      paseo: harness.paseo,
+    });
+
+    const newMsgs = harness.sentMessages.slice(sentBeforeChildFinish);
+    expect(newMsgs.some((m) => m.agentId === parentDel.botAgentId)).toBe(false);
+    expect(newMsgs.some((m) => m.agentId === thrMid2.agentId)).toBe(false);
+    expect(newMsgs.some((m) => m.agentId === thrMid1.agentId)).toBe(false);
+    expect(
+      newMsgs.some(
+        (m) =>
+          m.agentId === thrRoot.agentId &&
+          m.text.includes("[Bot Result") &&
+          m.text.includes("Status: failed"),
+      ),
+    ).toBe(true);
+    expect(memoryStore.getDelegation(parentDelId)?.status).toBe("failed");
+
+    // Also test cancelDelegationsForBot when Mid human caller thread is soft-archived
+    const botChild2 = (
+      await runtime.createBot(
+        {
+          id: "bot-arch-child-2",
+          name: "Arch Child 2",
+          templateId: "ops",
+          scope: "personal",
+          actorMemberId: "jerry",
+        },
+        harness.paseo,
+      )
+    ).summary.bot;
+    botStore.upsertBot({
+      ...botStore.getBot(botMid.id)!,
+      allowedDelegateBotIds: [botChild.id, botChild2.id],
+    });
+    const midPrimaryAgent = harness.agents.get(thrMid2.agentId)!;
+    const openMid2 = await coordinator.handleManagedBotOpenBefore(
+      {
+        request: {
+          agentId: midPrimaryAgent.id,
+          workspaceId: null,
+          cwd: midPrimaryAgent.cwd,
+          reason: "resume",
+          purpose: "interactive",
+          title: midPrimaryAgent.title,
+          background: false,
+          labels: midPrimaryAgent.labels,
+          metadata: midPrimaryAgent.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      undefined,
+      { paseo: harness.paseo } as never,
+    );
+    const midDelegate2 = openMid2!.tools!.find((t) => t.name === "team_bot_delegate")!;
+    await midDelegate2.execute(
+      { botId: botChild2.id, task: "Cancel check", mode: "async" },
+      makeToolContext(midPrimaryAgent, harness.paseo) as never,
+    );
+    // Soft-archive thrMid2 (primary fallback promotes thrMid1 if restored? No, thrMid1 is archived too, so create thrMid3 first so Mid has another active Primary)
+    const thrMid3 = (
+      await runtime.createThread(
+        { botId: botMid.id, actorMemberId: "jerry", title: "Mid Third" },
+        harness.paseo,
+      )
+    ).thread;
+    await runtime.updateThread(
+      { botId: botMid.id, threadId: thrMid2.threadId, actorMemberId: "jerry", archived: true },
+      harness.paseo,
+    );
+    const sentBeforeCancel = harness.sentMessages.length;
+    coordinator.cancelDelegationsForBot(botChild2.id, harness.paseo);
+    await new Promise((r) => setTimeout(r, 15));
+    const cancelMsgs = harness.sentMessages.slice(sentBeforeCancel);
+    expect(cancelMsgs.some((m) => m.agentId === thrMid2.agentId)).toBe(false);
+    expect(cancelMsgs.some((m) => m.agentId === thrMid3.agentId)).toBe(false);
+  });
 });

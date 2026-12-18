@@ -2359,4 +2359,445 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       resetTeamCollabHostRegistry();
     }
   });
+
+  it("drops out-of-order handleSetPrimaryThread responses and stale 6s poll / markBotRead snapshots", async () => {
+    setPlatformOs("ios");
+    vi.useFakeTimers();
+    toastMocks.show.mockClear();
+    toastMocks.error.mockClear();
+
+    const deferred = <T,>() => {
+      let resolve!: (val: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    const initialThreads: BotThreadSummary[] = [
+      {
+        threadId: "thr_p1",
+        botId: "conductor-1",
+        agentId: "ag_1",
+        title: "Primary One",
+        isPrimary: true,
+        kind: "human",
+        unread: true,
+        liveStatus: "unread",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T00:00:00.000Z",
+        lastActivityAt: "2026-12-17T01:00:00.000Z",
+      },
+      {
+        threadId: "thr_p2",
+        botId: "conductor-1",
+        agentId: "ag_2",
+        title: "Topic Two",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T00:10:00.000Z",
+        lastActivityAt: "2026-12-17T02:00:00.000Z",
+      },
+      {
+        threadId: "thr_p3",
+        botId: "conductor-1",
+        agentId: "ag_3",
+        title: "Topic Three",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T00:20:00.000Z",
+        lastActivityAt: "2026-12-17T03:00:00.000Z",
+      },
+    ];
+
+    let serverThreads = initialThreads.map((t) => ({ ...t }));
+    let getBotCallCount = 0;
+    const pollDef = deferred<{ found: boolean; summary: BotRuntimeSummary | null }>();
+    const markReadDef = deferred<{ ok: boolean; summary: BotRuntimeSummary }>();
+    const setPrimaryP2Def = deferred<{
+      ok: boolean;
+      thread: BotThreadSummary;
+      activeThreads: BotThreadSummary[];
+      archivedThreads: BotThreadSummary[];
+    }>();
+    const setPrimaryP3Def = deferred<{
+      ok: boolean;
+      thread: BotThreadSummary;
+      activeThreads: BotThreadSummary[];
+      archivedThreads: BotThreadSummary[];
+    }>();
+
+    const makeSummary = (threadsList: BotThreadSummary[]): BotRuntimeSummary => ({
+      ...SAMPLE_BOT_SUMMARY,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        primaryAgentId: threadsList.find((t) => t.isPrimary)?.agentId ?? "ag_1",
+      },
+      threads: threadsList,
+      activeThreadCount: threadsList.length,
+    });
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async () => ({
+        workspaceId: "ws_1",
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "m4",
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => {
+        getBotCallCount += 1;
+        // Call #1: initial mount; Call #2: 6s background poll held pending; Call #3+: loadData after setPrimary
+        if (getBotCallCount === 2) {
+          return pollDef.promise;
+        }
+        return { found: true, summary: makeSummary(serverThreads) };
+      },
+      readBotBrain: async () => {
+        const s = makeSummary(serverThreads);
+        return {
+          hostId: "m4",
+          bot: s.bot,
+          canEdit: true,
+          soulMarkdown: "# Soul",
+          coreMemoryMarkdown: "",
+          coreMemoryBytes: 0,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          skills: [],
+          evolutionProposals: [],
+          threads: s.threads,
+          archivedThreads: [],
+          recentRuns: [],
+        };
+      },
+      markBotRead: async () => markReadDef.promise,
+      updateBotThread: async (input) => {
+        if (input.threadId === "thr_p2") {
+          return setPrimaryP2Def.promise;
+        }
+        return setPrimaryP3Def.promise;
+      },
+    });
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: false, width: 1280, height: 800, platform: "ios" } as never}
+            host={{ id: "m4", label: "m4" } as never}
+            params={{ hostId: "m4", botId: "conductor-1", actorMemberId: "jerry" }}
+          />,
+        );
+        await vi.advanceTimersByTimeAsync(50);
+      });
+
+      // Advance 6_000ms so the background getBot poll (#2) AND initial markBotRead are both in-flight BEFORE setPrimary
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6_000);
+      });
+      expect(getBotCallCount).toBe(2);
+
+      const findUnique = (id: string) =>
+        renderer!.root.findAll((n) => n.props?.testID === id && n.parent?.props?.testID !== id)[0];
+
+      const pickerTrigger = renderer!.root.find(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          typeof n.props?.accessibilityLabel === "string" &&
+          n.props.accessibilityLabel.startsWith("bots.threadPickerTriggerA11y"),
+      );
+      await act(async () => {
+        pickerTrigger.props.onPress();
+      });
+
+      // Start #1: Set Primary -> thr_p2 (held pending)
+      await act(async () => {
+        findUnique("thread-row-more-thr_p2")!.props.onPress();
+      });
+      await act(async () => {
+        void findUnique("thread-set-primary-thr_p2")!.props.onPress();
+      });
+
+      // Start #2 before #1 resolves: Set Primary -> thr_p3 (higher threadMutationSeqRef)
+      await act(async () => {
+        findUnique("thread-row-more-thr_p3")!.props.onPress();
+      });
+      await act(async () => {
+        void findUnique("thread-set-primary-thr_p3")!.props.onPress();
+      });
+
+      // Resolve #2 FIRST (server final state has thr_p3 Primary)
+      const p3List = initialThreads.map((t) => ({ ...t, isPrimary: t.threadId === "thr_p3" }));
+      serverThreads = p3List;
+      await act(async () => {
+        setPrimaryP3Def.resolve({
+          ok: true,
+          thread: p3List[2]!,
+          activeThreads: p3List,
+          archivedThreads: [],
+        });
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      expect(getSidebarPreferences().botWorkbenchUi.lastThreadByBot["m4:conductor-1"]).toBe(
+        "thr_p3",
+      );
+
+      // Now resolve #1 LATE with stale thr_p2 Primary -> MUST be discarded!
+      const p2List = initialThreads.map((t) => ({ ...t, isPrimary: t.threadId === "thr_p2" }));
+      await act(async () => {
+        setPrimaryP2Def.resolve({
+          ok: true,
+          thread: p2List[1]!,
+          activeThreads: p2List,
+          archivedThreads: [],
+        });
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      expect(getSidebarPreferences().botWorkbenchUi.lastThreadByBot["m4:conductor-1"]).toBe(
+        "thr_p3",
+      );
+
+      // Now resolve BOTH stale 6s poll AND stale markBotRead with initial thr_p1 Primary -> MUST be dropped by summaryEpochRef!
+      const staleP1Summary = makeSummary(initialThreads);
+      await act(async () => {
+        pollDef.resolve({ found: true, summary: staleP1Summary });
+        markReadDef.resolve({ ok: true, summary: staleP1Summary });
+        await vi.advanceTimersByTimeAsync(20);
+      });
+
+      // Check UI state in ThreadPicker: thr_p3 MUST still be Primary (disabled), thr_p1 & thr_p2 must NOT be Primary
+      await act(async () => {
+        findUnique("thread-row-more-thr_p3")!.props.onPress();
+      });
+      expect(findUnique("thread-set-primary-thr_p3")?.props.disabled).toBe(true);
+      await act(async () => {
+        findUnique("thread-row-more-thr_p1")!.props.onPress();
+      });
+      expect(findUnique("thread-set-primary-thr_p1")?.props.disabled).toBe(false);
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
+      vi.useRealTimers();
+      resetSidebarPreferencesForTests();
+      reg.dispose();
+    }
+  });
+
+  it("keeps prev selected thread on same-targetKey refresh and resets to new Bot Primary on botId switch", async () => {
+    setPlatformOs("ios");
+    const threadsByBot: Record<string, BotThreadSummary[]> = {
+      "bot-a": [
+        {
+          threadId: "thr_a1",
+          botId: "bot-a",
+          agentId: "ag_a1",
+          title: "Bot A Primary",
+          isPrimary: true,
+          kind: "human",
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-17T00:00:00.000Z",
+          lastActivityAt: "2026-12-17T01:00:00.000Z",
+        },
+        {
+          threadId: "thr_a2",
+          botId: "bot-a",
+          agentId: "ag_a2",
+          title: "Bot A Secondary",
+          isPrimary: false,
+          kind: "human",
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-17T00:10:00.000Z",
+          lastActivityAt: "2026-12-17T02:00:00.000Z",
+        },
+      ],
+      "bot-b": [
+        {
+          threadId: "thr_b1",
+          botId: "bot-b",
+          agentId: "ag_b1",
+          title: "Bot B Primary",
+          isPrimary: true,
+          kind: "human",
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-17T00:00:00.000Z",
+          lastActivityAt: "2026-12-17T01:00:00.000Z",
+        },
+        {
+          threadId: "thr_b2",
+          botId: "bot-b",
+          agentId: "ag_b2",
+          title: "Bot B Secondary",
+          isPrimary: false,
+          kind: "human",
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-17T00:10:00.000Z",
+          lastActivityAt: "2026-12-17T02:00:00.000Z",
+        },
+      ],
+    };
+
+    const makeBotSummary = (botId: string): BotRuntimeSummary => {
+      const threads = threadsByBot[botId]!;
+      return {
+        ...SAMPLE_BOT_SUMMARY,
+        bot: {
+          ...SAMPLE_BOT_SUMMARY.bot,
+          id: botId,
+          name: botId === "bot-a" ? "Bot A" : "Bot B",
+          primaryAgentId: threads[0]!.agentId,
+        },
+        threads,
+        activeThreadCount: threads.length,
+      };
+    };
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async () => ({
+        workspaceId: "ws_1",
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "m4",
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async ({ botId }) => ({ found: true, summary: makeBotSummary(botId) }),
+      readBotBrain: async ({ botId }) => {
+        const s = makeBotSummary(botId);
+        return {
+          hostId: "m4",
+          bot: s.bot,
+          canEdit: true,
+          soulMarkdown: "# Soul",
+          coreMemoryMarkdown: "",
+          coreMemoryBytes: 0,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          skills: [],
+          evolutionProposals: [],
+          threads: s.threads,
+          archivedThreads: [],
+          recentRuns: [],
+        };
+      },
+    });
+
+    // Save stale lastThreadByBot for bot-b so we verify D1 resets to bot-b's Primary (thr_b1)
+    updateSidebarPreferences({
+      botWorkbenchUi: {
+        lastThreadByBot: { "m4:bot-b": "thr_b2" },
+        draftByThread: {},
+        inspectorTabByBot: {},
+        splitWidth: 1200,
+      },
+    });
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: false, width: 1280, height: 800, platform: "ios" } as never}
+            host={{ id: "m4", label: "m4" } as never}
+            params={{ hostId: "m4", botId: "bot-a", actorMemberId: "jerry" }}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 25));
+      });
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_a1").length,
+      ).toBeGreaterThan(0);
+
+      // Select secondary thread thr_a2 on bot-a via ThreadPicker
+      const pickerTrigger = renderer!.root.find(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          typeof n.props?.accessibilityLabel === "string" &&
+          n.props.accessibilityLabel.startsWith("bots.threadPickerTriggerA11y"),
+      );
+      await act(async () => {
+        pickerTrigger.props.onPress();
+      });
+      const rowA2 = renderer!.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.accessibilityLabel === "Bot A Secondary",
+      )[0]!;
+      await act(async () => {
+        rowA2.props.onPress();
+      });
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_a2").length,
+      ).toBeGreaterThan(0);
+
+      // Same-targetKey refresh via notifyTeamBotsChanged() MUST preserve prev (ag_a2)
+      await act(async () => {
+        notifyTeamBotsChanged();
+        await new Promise((r) => setTimeout(r, 25));
+      });
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_a2").length,
+      ).toBeGreaterThan(0);
+
+      // Switch botId to bot-b -> MUST reset to bot-b's Primary (ag_b1), NOT keep thr_a2 or jump to thr_b2
+      await act(async () => {
+        renderer!.update(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: false, width: 1280, height: 800, platform: "ios" } as never}
+            host={{ id: "m4", label: "m4" } as never}
+            params={{ hostId: "m4", botId: "bot-b", actorMemberId: "jerry" }}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_b1").length,
+      ).toBeGreaterThan(0);
+      expect(renderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_a2")).toHaveLength(0);
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
+      resetSidebarPreferencesForTests();
+      reg.dispose();
+    }
+  });
 });

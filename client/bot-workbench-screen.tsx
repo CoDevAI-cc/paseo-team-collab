@@ -186,11 +186,14 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const targetKey = `${resolvedHostId}:${botId}:${effectiveActorMemberId ?? ""}`;
   const loadedTargetKeyRef = useRef<string | null>(null);
   const loadSeqRef = useRef(0);
+  const threadMutationSeqRef = useRef(0);
+  const summaryEpochRef = useRef(0);
   const providerSeqRef = useRef(0);
   const selfNotifyRef = useRef(false);
   const mountedRef = useRef(true);
   const activeTargetKeyRef = useRef(targetKey);
   activeTargetKeyRef.current = targetKey;
+  const prevTargetKeyRef = useRef(targetKey);
   const markedReadKeyRef = useRef("");
   const appliedReqThreadRef = useRef("");
   const appliedReqInspectorRef = useRef("");
@@ -201,6 +204,18 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (prevTargetKeyRef.current === targetKey) {
+      return;
+    }
+    prevTargetKeyRef.current = targetKey;
+    threadMutationSeqRef.current += 1;
+    summaryEpochRef.current += 1;
+    setThreadBusy(false);
+    setSelectedThreadId(requestedThreadId);
+    setViewingArchivedThreadId(null);
+  }, [targetKey, requestedThreadId]);
 
   useEffect(() => {
     appliedReqThreadRef.current = "";
@@ -301,6 +316,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       if (seq !== loadSeqRef.current) return;
       const isSameLoadedTarget = loadedTargetKeyRef.current === targetKey;
       loadedTargetKeyRef.current = targetKey;
+      summaryEpochRef.current += 1;
       setSummary(botRes.summary);
       setBrain(brainRes);
       setSelectedThreadId((prev) => {
@@ -495,6 +511,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     }
     markedReadKeyRef.current = activeThreadMarkKey;
     const capturedTargetKey = targetKey;
+    const capturedEpoch = summaryEpochRef.current;
     void markBotRead({
       botId,
       threadId: activeThread.threadId,
@@ -504,7 +521,8 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         if (
           !mountedRef.current ||
           activeTargetKeyRef.current !== capturedTargetKey ||
-          loadedTargetKeyRef.current !== capturedTargetKey
+          loadedTargetKeyRef.current !== capturedTargetKey ||
+          summaryEpochRef.current !== capturedEpoch
         ) {
           return;
         }
@@ -539,6 +557,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       if (!currentGetBot) {
         return;
       }
+      const capturedEpoch = summaryEpochRef.current;
       void currentGetBot({
         botId,
         actorMemberId: effectiveActorMemberId ?? undefined,
@@ -548,6 +567,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           if (
             !mountedRef.current ||
             activeTargetKeyRef.current !== capturedTargetKey ||
+            summaryEpochRef.current !== capturedEpoch ||
             !nextSummary
           ) {
             return;
@@ -601,6 +621,36 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     }
   };
 
+  const isCurrentThreadMutation = (capturedTargetKey: string, mutationSeq: number): boolean =>
+    mountedRef.current &&
+    activeTargetKeyRef.current === capturedTargetKey &&
+    mutationSeq === threadMutationSeqRef.current;
+
+  const beginThreadMutation = () => {
+    const capturedTargetKey = targetKey;
+    const mutationSeq = ++threadMutationSeqRef.current;
+    setThreadBusy(true);
+    return {
+      isCurrent: () => isCurrentThreadMutation(capturedTargetKey, mutationSeq),
+      commitLocalEpoch: () => {
+        summaryEpochRef.current += 1;
+        loadSeqRef.current += 1;
+      },
+      handleError: (error: unknown) => {
+        if (isCurrentThreadMutation(capturedTargetKey, mutationSeq)) {
+          toast.error(
+            t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+          );
+        }
+      },
+      finish: () => {
+        if (mountedRef.current && mutationSeq === threadMutationSeqRef.current) {
+          setThreadBusy(false);
+        }
+      },
+    };
+  };
+
   const runCreateThread = async (options?: {
     title?: string;
     rolloverFromThreadId?: string;
@@ -612,7 +662,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       toast.error(t("bots.needActorNotice"));
       return false;
     }
-    setThreadBusy(true);
+    const mutation = beginThreadMutation();
     try {
       const res = await hostEntry.createBotThread({
         botId: summary.bot.id,
@@ -622,10 +672,14 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           ? { rolloverFromThreadId: options.rolloverFromThreadId }
           : {}),
       });
+      if (!mutation.isCurrent()) {
+        return false;
+      }
       if (options?.closeModal) {
         setNewThreadTitle("");
         setNewThreadOpen(false);
       }
+      mutation.commitLocalEpoch();
       setViewingArchivedThreadId(null);
       setSelectedThreadId(res.thread.threadId);
       if (options?.successToast) {
@@ -635,12 +689,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       await loadData();
       return true;
     } catch (error) {
-      toast.error(
-        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
-      );
+      mutation.handleError(error);
       return false;
     } finally {
-      setThreadBusy(false);
+      mutation.finish();
     }
   };
 
@@ -667,7 +719,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     }
     const nextTitle = renameTitleDraft.trim();
     if (!nextTitle) return;
-    setThreadBusy(true);
+    const mutation = beginThreadMutation();
     try {
       await hostEntry.updateBotThread({
         botId: summary.bot.id,
@@ -675,16 +727,18 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         actorMemberId: effectiveActorMemberId,
         title: nextTitle,
       });
+      if (!mutation.isCurrent()) {
+        return;
+      }
+      mutation.commitLocalEpoch();
       setRenamingThread(null);
       toast.show(t("bots.toastThreadRenamed", { title: nextTitle }), { variant: "success" });
       emitTeamBotsChanged();
       await loadData();
     } catch (error) {
-      toast.error(
-        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
-      );
+      mutation.handleError(error);
     } finally {
-      setThreadBusy(false);
+      mutation.finish();
     }
   };
 
@@ -694,7 +748,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       toast.error(t("bots.needActorNotice"));
       return;
     }
-    setThreadBusy(true);
+    const mutation = beginThreadMutation();
     try {
       await hostEntry.updateBotThread({
         botId: summary.bot.id,
@@ -702,14 +756,16 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         actorMemberId: effectiveActorMemberId,
         pinned: !thread.pinnedAt,
       });
+      if (!mutation.isCurrent()) {
+        return;
+      }
+      mutation.commitLocalEpoch();
       emitTeamBotsChanged();
       await loadData();
     } catch (error) {
-      toast.error(
-        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
-      );
+      mutation.handleError(error);
     } finally {
-      setThreadBusy(false);
+      mutation.finish();
     }
   };
 
@@ -719,8 +775,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       toast.error(t("bots.needActorNotice"));
       return;
     }
-    const capturedTargetKey = targetKey;
-    setThreadBusy(true);
+    const mutation = beginThreadMutation();
     try {
       const res = await hostEntry.updateBotThread({
         botId: summary.bot.id,
@@ -728,13 +783,14 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         actorMemberId: effectiveActorMemberId,
         setPrimary: true,
       });
-      if (!mountedRef.current || activeTargetKeyRef.current !== capturedTargetKey) {
+      if (!mutation.isCurrent()) {
         return;
       }
       if (!res?.ok || res.thread?.isPrimary !== true) {
         toast.error(t("bots.threadSetPrimaryUnsupported"));
         return;
       }
+      mutation.commitLocalEpoch();
       updateBotWorkbenchLastThread(workbenchBotKey, res.thread.threadId);
       setBrain((prev) =>
         prev
@@ -762,15 +818,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       emitTeamBotsChanged();
       await loadData();
     } catch (error) {
-      if (mountedRef.current && activeTargetKeyRef.current === capturedTargetKey) {
-        toast.error(
-          t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
-        );
-      }
+      mutation.handleError(error);
     } finally {
-      if (mountedRef.current) {
-        setThreadBusy(false);
-      }
+      mutation.finish();
     }
   };
 
@@ -782,7 +832,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       toast.error(t("bots.needActorNotice"));
       return;
     }
-    setThreadBusy(true);
+    const mutation = beginThreadMutation();
     try {
       const res = await hostEntry.batchArchiveBotThreads({
         botId: summary.bot.id,
@@ -793,6 +843,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
             : { kind: "settled" },
         reason: "user",
       });
+      if (!mutation.isCurrent()) {
+        return;
+      }
+      mutation.commitLocalEpoch();
       if (selectedThreadId && res.archivedThreadIds.includes(selectedThreadId)) {
         setSelectedThreadId("");
       }
@@ -812,11 +866,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       emitTeamBotsChanged();
       await loadData();
     } catch (error) {
-      toast.error(
-        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
-      );
+      mutation.handleError(error);
     } finally {
-      setThreadBusy(false);
+      mutation.finish();
     }
   };
 
@@ -826,7 +878,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       toast.error(t("bots.needActorNotice"));
       return;
     }
-    setThreadBusy(true);
+    const mutation = beginThreadMutation();
     try {
       await hostEntry.updateBotThread({
         botId: summary.bot.id,
@@ -834,6 +886,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         actorMemberId: effectiveActorMemberId,
         archived: true,
       });
+      if (!mutation.isCurrent()) {
+        return;
+      }
+      mutation.commitLocalEpoch();
       if (selectedThreadId === thread.threadId) {
         setSelectedThreadId("");
       }
@@ -841,11 +897,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       emitTeamBotsChanged();
       await loadData();
     } catch (error) {
-      toast.error(
-        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
-      );
+      mutation.handleError(error);
     } finally {
-      setThreadBusy(false);
+      mutation.finish();
     }
   };
 
@@ -855,7 +909,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       toast.error(t("bots.needActorNotice"));
       return;
     }
-    setThreadBusy(true);
+    const mutation = beginThreadMutation();
     try {
       await hostEntry.updateBotThread({
         botId: summary.bot.id,
@@ -863,6 +917,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         actorMemberId: effectiveActorMemberId,
         archived: false,
       });
+      if (!mutation.isCurrent()) {
+        return;
+      }
+      mutation.commitLocalEpoch();
       setViewingArchivedThreadId(null);
       setArchivedModalOpen(false);
       setSelectedThreadId(thread.threadId);
@@ -870,11 +928,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       emitTeamBotsChanged();
       await loadData();
     } catch (error) {
-      toast.error(
-        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
-      );
+      mutation.handleError(error);
     } finally {
-      setThreadBusy(false);
+      mutation.finish();
     }
   };
 
@@ -884,7 +940,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       toast.error(t("bots.needActorNotice"));
       return;
     }
-    setThreadBusy(true);
+    const mutation = beginThreadMutation();
     try {
       await hostEntry.updateBotThread({
         botId: summary.bot.id,
@@ -892,15 +948,17 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         actorMemberId: effectiveActorMemberId,
         syncWritePolicyMode: true,
       });
+      if (!mutation.isCurrent()) {
+        return;
+      }
+      mutation.commitLocalEpoch();
       toast.show(t("bots.toastThreadModeSynced"), { variant: "success" });
       emitTeamBotsChanged();
       await loadData();
     } catch (error) {
-      toast.error(
-        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
-      );
+      mutation.handleError(error);
     } finally {
-      setThreadBusy(false);
+      mutation.finish();
     }
   };
 

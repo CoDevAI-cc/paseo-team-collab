@@ -1973,4 +1973,156 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       reg.dispose();
     }
   });
+
+  it("does not elevate persisted lastThreadByBot to explicit threadId on BotDock cold start", async () => {
+    setPlatformOs("ios");
+    const openedTargets: Array<{ hostId: string; botId: string; threadId?: string }> = [];
+
+    // Loaded summaries only contain conductor-1; cold-bot is not in summaries yet
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async () => ({
+        workspaceId: "ws_1",
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "m4",
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({ hostId: "m4", bots: [SAMPLE_BOT_SUMMARY] }),
+      getBotInbox: async () => ({
+        hostId: "m4",
+        needsInput: [
+          {
+            botId: "cold-bot",
+            botName: "Cold Bot",
+            threadId: "thr_explicit_urgent",
+            threadTitle: "Urgent Check",
+            status: "needs_input",
+            pendingPermissions: 0,
+            lastActivityAt: "2026-12-18T10:00:00.000Z",
+          },
+        ],
+        pendingEvolution: [
+          {
+            botId: "cold-bot",
+            botName: "Cold Bot",
+            proposalId: "evo_cold_1",
+            target: "soul",
+            skillId: null,
+            title: "Refine Soul",
+            createdAt: "2026-12-18T10:05:00.000Z",
+          },
+        ],
+        activities: [],
+      }),
+    });
+
+    updateSidebarPreferences({
+      botDockCollapsed: false,
+      botWorkbenchUi: {
+        lastThreadByBot: { "m4:cold-bot": "thr_stale_saved" },
+        draftByThread: {},
+        inspectorTabByBot: {},
+        splitWidth: 1200,
+      },
+    });
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotDock
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            isCompactOrTouch={false}
+            onOpenBot={(target) => openedTargets.push(target)}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      const openInboxFromMenu = async () => {
+        const menuTrigger = renderer!.root.find(
+          (n) =>
+            n.props?.accessibilityLabel === "bots.dockMenuA11y" &&
+            n.parent?.props?.accessibilityLabel !== "bots.dockMenuA11y",
+        );
+        await act(async () => {
+          menuTrigger.props.onPress();
+        });
+        const inboxAction = renderer!.root
+          .findAll((n) => typeof n.props?.onPress === "function")
+          .find((n) => {
+            const visit = (x: ReactTestInstance | string): string =>
+              typeof x === "string" ? x : x.children.map(visit).join("");
+            return visit(n).includes("bots.inboxOpenAllAction");
+          })!;
+        await act(async () => {
+          inboxAction.props.onPress();
+          await new Promise((r) => setTimeout(r, 25));
+        });
+      };
+
+      // 1. Evolution item for unloaded bot opens without threadId -> must NOT pass thr_stale_saved as explicit threadId
+      await openInboxFromMenu();
+      const evoCard = renderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => {
+          const visit = (x: ReactTestInstance | string): string =>
+            typeof x === "string" ? x : x.children.map(visit).join("");
+          return visit(n).includes("Cold Bot") && visit(n).includes("Refine Soul");
+        })!;
+      await act(async () => {
+        evoCard.props.onPress();
+      });
+      expect(openedTargets[0]).toEqual(
+        expect.objectContaining({
+          hostId: "m4",
+          botId: "cold-bot",
+          inspectorTab: "setup",
+        }),
+      );
+      expect(openedTargets[0]?.threadId).toBeUndefined();
+
+      // 2. Explicit urgent item preserves explicit threadId even when matchedItem is absent
+      await openInboxFromMenu();
+      const urgentCard = renderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => {
+          const visit = (x: ReactTestInstance | string): string =>
+            typeof x === "string" ? x : x.children.map(visit).join("");
+          return visit(n).includes("Cold Bot") && visit(n).includes("Urgent Check");
+        })!;
+      await act(async () => {
+        urgentCard.props.onPress();
+      });
+      expect(openedTargets[1]).toEqual(
+        expect.objectContaining({
+          hostId: "m4",
+          botId: "cold-bot",
+          threadId: "thr_explicit_urgent",
+        }),
+      );
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
+      resetSidebarPreferencesForTests();
+      reg.dispose();
+    }
+  });
 });
