@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   BOT_CREATE_STARTER_PRESETS,
@@ -40,7 +39,7 @@ import {
 import { IDENTITY_COLOR_NAMES, resolveIdentityBaseColor } from "../shared/identity-palette.js";
 import { AgentTextAssist } from "./agent-text-assist.js";
 import { BOT_PRESET_SVGS, BotAvatar } from "./bot-avatars.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 import {
   demoteOtherHostPrimaryPersonalBots,
   getTeamCollabHostEntry,
@@ -121,7 +120,7 @@ export function BotEditorModal({
   editingSummary = null,
   onSaved,
 }: BotEditorModalProps) {
-  const { t, locale } = useTranslation(messages);
+  const { t, locale } = useTeamCollabTranslation();
   const toast = useToast();
   const hosts = useTeamCollabHosts();
   const isZh = locale.toLowerCase().startsWith("zh");

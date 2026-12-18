@@ -1,14 +1,13 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import type {
   TeamCollabTextOptimizeInput,
   TeamCollabTextOptimizeOutput,
   TextOptimizeFieldKind,
 } from "../shared/contracts.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 
 export interface AgentTextAssistProps {
   theme: PluginTheme;
@@ -39,7 +38,7 @@ export function AgentTextAssist({
   label,
   resetKey,
 }: AgentTextAssistProps) {
-  const { t, locale } = useTranslation(messages);
+  const { t, locale } = useTeamCollabTranslation();
   const toast = useToast();
 
   const [expanded, setExpanded] = useState(false);

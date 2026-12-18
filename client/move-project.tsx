@@ -1,7 +1,6 @@
 import React, { memo, useEffect, useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import {
   groupOfProject,
@@ -12,7 +11,7 @@ import {
 } from "../shared/groups.js";
 import { groupColorValue, GroupIconView, ModalBackButton } from "./group-editor.js";
 import { useGroups } from "./groups.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 
 export interface ProjectTarget {
   key: string;
@@ -125,7 +124,7 @@ export const MoveProjectModal = memo(function MoveProjectModal({
   onNewGroup(project: ProjectTarget): void;
   theme: PluginTheme;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const {
     state,
     groups,
@@ -289,7 +288,7 @@ export const MoveGroupModal = memo(function MoveGroupModal({
   onClose(): void;
   theme: PluginTheme;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const { state, groups, moveGroup } = useGroups(memberId);
   const [busy, setBusy] = useState(false);
 

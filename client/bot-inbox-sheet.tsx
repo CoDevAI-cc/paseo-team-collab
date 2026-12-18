@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Loading, Modal } from "@getpaseo/plugin/client/ui";
 import {
   computeBotDockAlertSummary,
@@ -23,7 +22,7 @@ import {
   type ActiveTeamCollabBot,
   type BotWorkbenchInspectorTab,
 } from "./host-registry.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 
 export interface BotInboxSheetProps {
   open: boolean;
@@ -110,7 +109,7 @@ export function BotInboxSheet({
   onOpenMenu,
   onCreateBot,
 }: BotInboxSheetProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const hosts = useTeamCollabHosts();
 
   const [sortMode, setSortMode] = useState<"urgency" | "dock">("urgency");

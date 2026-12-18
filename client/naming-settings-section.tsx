@@ -1,6 +1,6 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
-import { useRpc, useTranslation, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import {
   Icon,
   Modal,
@@ -36,7 +36,7 @@ import {
   type TeamCollabNamingStatusOutput,
 } from "../shared/contracts.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 import {
   ActionButton,
   monoFontFamily,
@@ -136,7 +136,7 @@ export const NamingSettingsSection = memo(function NamingSettingsSection({
   syncableNamingHosts,
   onSaveHostNamingSettings,
 }: NamingSettingsSectionProps) {
-  const { t, locale } = useTranslation(messages);
+  const { t, locale } = useTeamCollabTranslation();
   const toast = useToast();
   const mono = monoFontFamily(layout.platform);
   const fetchNamingStatus = useRpc(teamCollabNamingStatusRpc);

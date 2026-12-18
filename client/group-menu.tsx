@@ -1,12 +1,11 @@
 import React, { memo, useEffect, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useTranslation } from "@getpaseo/plugin/client";
 import { Modal } from "@getpaseo/plugin/client/ui";
 import type { Group } from "../shared/groups.js";
 import { ModalMenuItem } from "./group-editor.js";
 import { useGroups } from "./groups.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 import { ActionButton } from "./ui-primitives.js";
 
 type MenuPage = "menu" | "delete";
@@ -45,7 +44,7 @@ export const GroupMenuModal = memo(function GroupMenuModal({
   onClose(): void;
   theme: PluginTheme;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const { state, deleteGroup, moveGroupStep } = useGroups(memberId);
   const [page, setPage] = useState<MenuPage>("menu");
   const [busy, setBusy] = useState(false);

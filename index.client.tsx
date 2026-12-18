@@ -139,6 +139,7 @@ import {
   TEAM_LINKS_SCREEN_ID,
   TEAM_SETTINGS_SCREEN_ID,
   TEAM_USAGE_SCREEN_ID,
+  translateWithLanguageOverride,
 } from "./client/messages.js";
 import { NewWorkspaceOwnerItem } from "./client/new-workspace-owner.js";
 import { WorkspaceOwnerPopover } from "./client/owner-popover.js";
@@ -841,10 +842,12 @@ export default function contribute(client: PluginClientContext) {
       | "naming.commandFailed",
     params?: Record<string, string>,
   ): string => {
-    if (typeof client.i18n?.t === "function") {
-      return client.i18n.t(messages, key, params as never);
-    }
-    return key;
+    const hostTranslate =
+      typeof client.i18n?.t === "function"
+        ? (k: string, p?: Record<string, string | number>) =>
+            client.i18n.t(messages, k as never, p as never)
+        : null;
+    return translateWithLanguageOverride(hostTranslate, key, params);
   };
 
   if (typeof client.addCommandCenterItem === "function") {

@@ -8,12 +8,7 @@ import {
   type NativeSyntheticEvent,
   type TextInputKeyPressEventData,
 } from "react-native";
-import {
-  useRpc,
-  useSettings,
-  useTranslation,
-  type PluginSurfaceProps,
-} from "@getpaseo/plugin/client";
+import { useRpc, useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import {
   Icon,
   Modal,
@@ -54,6 +49,7 @@ import {
   type GitProviderKind,
   type HostNamingSettings,
   type HostSoundAlertSettings,
+  type LanguageOverride,
   type MemberCredentialsInput,
   type MemberCredentialStatus,
   type PlatformCredentialInput,
@@ -74,7 +70,7 @@ import {
 } from "../shared/identity-palette.js";
 import { CUSTOM_FIELD_TO_FIELD_PLACEMENT } from "../shared/faceted-filters.js";
 import { useTeamCollabHosts } from "./host-registry.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 import { NamingSettingsSection } from "./naming-settings-section.js";
 import { setHostNotificationFilterCache, setHostSoundAlertSettingsCache } from "./sound-engine.js";
 import { SoundSettingsSection } from "./sound-settings-section.js";
@@ -225,7 +221,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   host,
   onOpenUsage,
 }: TeamCollabSettingsScreenProps) {
-  const { t } = useTranslation(messages);
+  const { t, hostLocale } = useTeamCollabTranslation();
   const toast = useToast();
 
   const getDiscoveredSourceLabel = useCallback(
@@ -1217,6 +1213,15 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     [t],
   );
 
+  const languageOverrideOptions: readonly SegmentedOption<LanguageOverride>[] = useMemo(
+    () => [
+      { value: "auto", label: t("settings.languageOverrideAuto") },
+      { value: "zh-CN", label: t("settings.languageOverrideZhCN") },
+      { value: "en", label: t("settings.languageOverrideEn") },
+    ],
+    [t],
+  );
+
   const customFieldRows: ReadonlyArray<{
     key: keyof SidebarCustomFields;
     label: string;
@@ -1849,6 +1854,18 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
             options={deviceSelectOptions}
             onValueChange={(next) => setDefaultMemberId(next === NONE_DEVICE_MEMBER ? null : next)}
           />
+          <SettingsRow
+            label={t("settings.languageOverrideLabel")}
+            hint={t("settings.languageOverrideHint", { hostLocale: hostLocale || "unknown" })}
+          >
+            <SegmentedTabs<LanguageOverride>
+              options={languageOverrideOptions}
+              value={sidebarPrefs.languageOverride}
+              onChange={(val) => updateSidebarPrefs({ languageOverride: val })}
+              theme={theme}
+              compactLayout={layout.compact}
+            />
+          </SettingsRow>
           <SettingsAction
             label={t("settings.openUsageLabel")}
             hint={t("settings.openUsageHint")}

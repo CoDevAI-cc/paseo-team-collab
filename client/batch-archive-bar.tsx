@@ -1,7 +1,7 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { getPaseoClient, useHosts, useTranslation } from "@getpaseo/plugin/client";
+import { getPaseoClient, useHosts } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import {
   classifyBatchArchiveCandidate,
@@ -13,7 +13,7 @@ import {
 } from "../shared/batch-archive.js";
 import type { SidebarWorkspaceItem } from "../shared/sidebar-model.js";
 import { getTeamCollabHostEntry, refreshHostSnapshot } from "./host-registry.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 import { ActionButton } from "./ui-primitives.js";
 import { getDefaultMemberId } from "./web.js";
 
@@ -177,7 +177,7 @@ export const BatchArchiveBar = memo(function BatchArchiveBar({
   onChangeSelectedKeys,
   onExitBatchMode,
 }: BatchArchiveBarProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
   const hosts = useHosts();
 

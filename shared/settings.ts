@@ -888,6 +888,10 @@ export const SidebarTitleLinesSchema = z.union([z.literal(1), z.literal(2), z.li
 export const SidebarDensityModeSchema = z.enum(["compact", "standard", "custom"]);
 export type SidebarDensityMode = z.infer<typeof SidebarDensityModeSchema>;
 
+export const LanguageOverrideSchema = z.enum(["auto", "zh-CN", "en"]);
+export type LanguageOverride = z.infer<typeof LanguageOverrideSchema>;
+export const DEFAULT_LANGUAGE_OVERRIDE: LanguageOverride = "auto";
+
 export const SidebarOpenTopWorkspaceOnSchema = z.enum(["off", "single"]);
 export type SidebarOpenTopWorkspaceOn = z.infer<typeof SidebarOpenTopWorkspaceOnSchema>;
 
@@ -1108,6 +1112,7 @@ export const SidebarDevicePreferencesSchema = z.object({
   primaryBotUpdatedAt: z.string().min(1).nullable().catch(null).default(null),
   syncedPrefsMemberId: z.string().min(1).nullable().catch(null).default(null),
   offlineMemberPrefsStash: OfflineMemberPrefsStashSchema,
+  languageOverride: LanguageOverrideSchema.catch("auto").default("auto"),
 });
 export type SidebarDevicePreferences = z.infer<typeof SidebarDevicePreferencesSchema>;
 
@@ -1151,6 +1156,7 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     primaryBotUpdatedAt: null,
     syncedPrefsMemberId: null,
     offlineMemberPrefsStash: {},
+    languageOverride: "auto",
   },
 );
 

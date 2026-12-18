@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { useComposer, useTranslation, type PluginComposerItemProps } from "@getpaseo/plugin/client";
+import { useComposer, type PluginComposerItemProps } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import {
   isManagedBotMetadata,
@@ -20,7 +20,7 @@ import {
   subscribeTeamBotsChanged,
   useTeamCollabHosts,
 } from "./host-registry.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 import { useDefaultMemberId } from "./web.js";
 
 function makeSyncNonce(): string {
@@ -29,7 +29,7 @@ function makeSyncNonce(): string {
 
 export function AgentBotComposerItem({ theme, host }: PluginComposerItemProps) {
   const composer = useComposer();
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
   const hosts = useTeamCollabHosts();
   const [actorMemberId] = useDefaultMemberId();

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useComposers, useTranslation, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
+import { useComposers, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
 import { Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import type {
   BotAttachmentRole,
@@ -20,7 +20,7 @@ import {
   subscribeTeamBotsChanged,
   useTeamCollabHosts,
 } from "./host-registry.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 import { useDefaultMemberId } from "./web.js";
 
 function resolveBotStatusLabel(
@@ -126,7 +126,7 @@ function resolveVerdictBadgeStyle(
 }
 
 export function AgentBotsPanel({ theme, host, params }: PluginAgentPanelProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
   const hosts = useTeamCollabHosts();
   const [actorMemberId] = useDefaultMemberId();

@@ -1,7 +1,7 @@
 import React, { act } from "react";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 import TestRenderer from "react-test-renderer";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
   PluginTranslationProvider,
@@ -40,6 +40,8 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 });
 
 import { ThreadPickerModal } from "../client/thread-picker.js";
+import { useTeamCollabTranslation } from "../client/messages.js";
+import { resetSidebarPreferencesForTests, setLanguageOverride } from "../client/web.js";
 
 const SAMPLE_THREADS: readonly BotThreadSummary[] = [
   makeBotThreadSummary({
@@ -123,7 +125,12 @@ function renderPickerWithRuntime(runtime: PluginTranslationRuntime) {
 }
 
 describe("ThreadPickerModal real-runtime i18n", () => {
+  beforeEach(() => {
+    resetSidebarPreferencesForTests();
+  });
+
   afterEach(() => {
+    resetSidebarPreferencesForTests();
     vi.clearAllMocks();
   });
 
@@ -221,6 +228,125 @@ describe("ThreadPickerModal real-runtime i18n", () => {
       expect(allText).toContain("Topics (2)");
       expect(allText).toContain("+ Thread");
       expect(allText).toContain("Select");
+    } finally {
+      if (renderer) {
+        await act(async () => {
+          renderer!.unmount();
+        });
+      }
+      runtime.dispose();
+    }
+  });
+
+  it("overrides en-class host locale to Chinese across Modal title and body when languageOverride is zh-CN, and reverts cleanly on auto", async () => {
+    const controller = createControllableLocaleSource("en");
+    const runtime = new PluginTranslationRuntime(controller.source);
+    let latestTranslationMeta: {
+      locale: string;
+      hostLocale: string;
+      languageOverride: string;
+    } | null = null;
+    function TranslationProbe() {
+      const { locale, hostLocale, languageOverride } = useTeamCollabTranslation();
+      latestTranslationMeta = { locale, hostLocale, languageOverride };
+      return null;
+    }
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <PluginTranslationProvider runtime={runtime}>
+            <TranslationProbe />
+            <ThreadPickerModal
+              open={true}
+              onOpenChange={() => {}}
+              theme={TEST_BOT_THEME as unknown as PluginTheme}
+              threads={SAMPLE_THREADS}
+              archivedCount={0}
+              activeThreadId="thr_primary"
+              viewingArchivedThread={null}
+              isTeamBot={false}
+              busy={false}
+              hasBatchArchive={true}
+              onSelectThread={() => {}}
+              onCreateThread={() => {}}
+              onTogglePin={() => {}}
+              onRenameThread={() => {}}
+              onArchiveThread={() => {}}
+              onBatchArchiveIds={() => {}}
+              onBatchArchiveSettled={() => {}}
+              onOpenArchived={() => {}}
+            />
+          </PluginTranslationProvider>,
+        );
+      });
+
+      expect(latestTranslationMeta).toEqual({
+        locale: "en",
+        hostLocale: "en",
+        languageOverride: "auto",
+      });
+      expect(collectTextContent(renderer!.root).join("\n")).toContain("Threads (4)");
+
+      await act(async () => {
+        setLanguageOverride("zh-CN");
+      });
+
+      expect(latestTranslationMeta).toEqual({
+        locale: "zh-CN",
+        hostLocale: "en",
+        languageOverride: "zh-CN",
+      });
+      const titleNode = renderer!.root.find(
+        (n) => n.props?.testID === "modal-title" && n.parent?.props?.testID !== "modal-title",
+      );
+      expect(collectTextContent(titleNode).join("")).toBe("话题列表 (4)");
+      const searchInput = renderer!.root.find((n) => String(n.type) === "MockTextInput");
+      expect(searchInput.props.placeholder).toBe("搜索话题、调用方或 @成员...");
+      const zhText = collectTextContent(renderer!.root).join("\n");
+      expect(zhText).toContain("人工话题 (2)");
+      expect(zhText).toContain("委派任务 (1)");
+      expect(zhText).toContain("定时任务 (1)");
+      expect(zhText).toContain("+ 新话题");
+      expect(zhText).toContain("多选");
+      expect(zhText).not.toContain("Threads (4)");
+
+      // Switching back to auto restores host-following behavior
+      await act(async () => {
+        setLanguageOverride("auto");
+      });
+      expect(latestTranslationMeta).toEqual({
+        locale: "en",
+        hostLocale: "en",
+        languageOverride: "auto",
+      });
+      expect(collectTextContent(renderer!.root).join("\n")).toContain("Threads (4)");
+
+      // Host change still propagates when in auto mode
+      await act(async () => {
+        controller.setLocale("zh-CN");
+      });
+      expect(latestTranslationMeta).toEqual({
+        locale: "zh-CN",
+        hostLocale: "zh-CN",
+        languageOverride: "auto",
+      });
+      expect(collectTextContent(renderer!.root).join("\n")).toContain("话题列表 (4)");
+
+      // Explicit en override wins over zh-CN host locale
+      await act(async () => {
+        setLanguageOverride("en");
+      });
+      expect(latestTranslationMeta).toEqual({
+        locale: "en",
+        hostLocale: "zh-CN",
+        languageOverride: "en",
+      });
+      const forcedEnText = collectTextContent(renderer!.root).join("\n");
+      expect(forcedEnText).toContain("Threads (4)");
+      expect(forcedEnText).toContain("Topics (2)");
+      expect(forcedEnText).not.toContain("话题列表 (4)");
     } finally {
       if (renderer) {
         await act(async () => {

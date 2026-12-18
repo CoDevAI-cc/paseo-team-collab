@@ -13,7 +13,6 @@ import {
   openExternalUrl,
   useHosts,
   useRpc,
-  useTranslation,
   type PluginScreenProps,
   type PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
@@ -62,7 +61,7 @@ import {
 } from "./federated-observability.js";
 import { FlowBoardView } from "./flow-board-view.js";
 import { openHostHandoffPanel, refreshHostSnapshot, useTeamCollabHosts } from "./host-registry.js";
-import { messages, TEAM_USAGE_SCREEN_ID } from "./messages.js";
+import { TEAM_USAGE_SCREEN_ID, useTeamCollabTranslation } from "./messages.js";
 import { TriageView } from "./triage-view.js";
 import {
   ActionButton,
@@ -148,7 +147,7 @@ export const TeamSidebarFooterItem = memo(function TeamSidebarFooterItem({
   currentScreen,
   openScreen,
 }: PluginSidebarItemProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const [defaultMemberId] = useDefaultMemberId();
 
   const label = defaultMemberId
@@ -184,7 +183,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
   navigation,
   onOpenSettings,
 }: TeamUsageScreenProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
 
   const allHosts = useHosts();
@@ -2643,7 +2642,7 @@ const UsageTrendCard = memo(function UsageTrendCard({
   theme: PluginScreenProps["theme"];
   compact: boolean;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const isHourly =
     rangePreset === "today" && Array.isArray(hourlySeries) && hourlySeries.length > 0;
 
@@ -2860,7 +2859,7 @@ const MemberUsageRow = memo(function MemberUsageRow({
   theme: PluginScreenProps["theme"];
   onPress?(): void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const isBot = row.kind === "bot" || row.ownerId === SYSTEM_BOT_MEMBER_ID;
   let weight = row.totalCostUsd;
   if (metricKind === "tokens") weight = row.inputTokens + row.outputTokens;
@@ -3112,7 +3111,7 @@ const WorkspaceUsageRankRow = memo(function WorkspaceUsageRankRow({
   theme: PluginScreenProps["theme"];
   onPress(): void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   let weight = row.totalCostUsd;
   if (metricKind === "tokens") weight = row.inputTokens + row.outputTokens;
   else if (metricKind === "turns") weight = row.turns;
@@ -3318,7 +3317,7 @@ const ModelUsageRankRow = memo(function ModelUsageRankRow({
   theme: PluginScreenProps["theme"];
   onPress(): void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   let weight = row.totalCostUsd;
   if (metricKind === "tokens") weight = row.inputTokens + row.outputTokens;
   else if (metricKind === "turns") weight = row.turns;
@@ -3550,7 +3549,7 @@ const RecentTurnRow = memo(function RecentTurnRow({
   noPromptLabel: string;
   onOpenWorkspace?: () => void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
 
   const stopDisplay = resolveStopDisplay(turn.stopKind, turn.outcome, theme);

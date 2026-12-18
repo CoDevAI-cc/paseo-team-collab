@@ -582,4 +582,21 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
       expect(Intl.getCanonicalLocales(localeKey)[0]).toBe(localeKey);
     }
   });
+
+  it("routes all client UI modules through useTeamCollabTranslation instead of direct useTranslation", () => {
+    const clientTsxModules = collectAllClientModules().filter((rel) => rel.endsWith(".tsx"));
+    const directImportPattern =
+      /import\s*\{[^}]*\buseTranslation\b[^}]*\}\s*from\s*["']@getpaseo\/plugin\/client["']/;
+    const directCallPattern = /\buseTranslation\s*\(\s*messages\s*\)/;
+    const offenders: string[] = [];
+
+    for (const relPath of clientTsxModules) {
+      const source = readFileSync(path.join(pluginRoot, relPath), "utf8");
+      if (directImportPattern.test(source) || directCallPattern.test(source)) {
+        offenders.push(relPath);
+      }
+    }
+
+    expect(offenders).toEqual([]);
+  });
 });
