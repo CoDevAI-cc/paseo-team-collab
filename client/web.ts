@@ -502,6 +502,7 @@ function cloneBotWorkbenchUi(ui: BotWorkbenchUiPreferences): BotWorkbenchUiPrefe
 
 function isBotWorkbenchInspectorTab(val: unknown): val is BotWorkbenchUiInspectorTab {
   return (
+    val === "tasks" ||
     val === "setup" ||
     val === "knowledge" ||
     val === "memory" ||

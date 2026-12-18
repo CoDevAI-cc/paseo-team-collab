@@ -53,6 +53,7 @@ export interface BotDockProps {
     threadId?: string;
     actorMemberId?: string;
     inspectorTab?: BotWorkbenchInspectorTab;
+    focusTaskId?: string;
   }): void;
 }
 
@@ -522,6 +523,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
       botId: string;
       threadId?: string;
       inspectorTab?: BotWorkbenchInspectorTab;
+      focusTaskId?: string;
     }) => {
       const matchedItem = summaries.find(
         (s) => s.hostId === params.hostId && s.bot.id === params.botId,
@@ -542,6 +544,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
         ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
         ...(actorMemberId ? { actorMemberId } : {}),
         ...(params.inspectorTab ? { inspectorTab: params.inspectorTab } : {}),
+        ...(params.focusTaskId ? { focusTaskId: params.focusTaskId } : {}),
       };
       if (onOpenBot) {
         onOpenBot(target);

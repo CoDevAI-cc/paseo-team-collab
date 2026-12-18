@@ -14,10 +14,12 @@ import {
   type BotInboxNeedsInputItem,
   type BotRuntimeStatus,
   type BotRuntimeSummary,
+  type BotTaskRecord,
 } from "../shared/contracts.js";
 import { deepJsonEqual } from "../shared/sidebar-model.js";
 import { BotAvatar } from "./bot-avatars.js";
 import {
+  requestFocusBotTask,
   useTeamCollabHosts,
   type ActiveTeamCollabBot,
   type BotWorkbenchInspectorTab,
@@ -42,6 +44,7 @@ export interface BotInboxSheetProps {
     botId: string;
     threadId?: string;
     inspectorTab?: BotWorkbenchInspectorTab;
+    focusTaskId?: string;
   }): void;
   onTogglePin(item: BotRuntimeSummary): void;
   onMoveBot(item: BotRuntimeSummary, delta: -1 | 1): void;
@@ -59,6 +62,11 @@ interface HostInboxNeedsInputItem extends BotInboxNeedsInputItem {
 
 interface HostInboxActivityItem extends BotInboxActivityItem {
   hostId: string;
+}
+
+interface HostInboxDriftTaskItem {
+  hostId: string;
+  task: BotTaskRecord;
 }
 
 function formatShortTime(iso: string): string {
@@ -117,6 +125,7 @@ export function BotInboxSheet({
   const [needsInputItems, setNeedsInputItems] = useState<HostInboxNeedsInputItem[]>([]);
   const [evolutionItems, setEvolutionItems] = useState<HostInboxEvolutionItem[]>([]);
   const [activityItems, setActivityItems] = useState<HostInboxActivityItem[]>([]);
+  const [driftTaskItems, setDriftTaskItems] = useState<HostInboxDriftTaskItem[]>([]);
 
   const mountedRef = useRef(true);
   const fetchSeqRef = useRef(0);
@@ -145,6 +154,7 @@ export function BotInboxSheet({
       setNeedsInputItems([]);
       setEvolutionItems([]);
       setActivityItems([]);
+      setDriftTaskItems([]);
       setLoadingInbox(false);
       return;
     }
@@ -153,12 +163,32 @@ export function BotInboxSheet({
       const results = await Promise.all(
         currentHosts.map(async (host) => {
           const hostId = host.hostId ?? "";
+          const driftTasksPromise: Promise<HostInboxDriftTaskItem[]> =
+            typeof host.listBotTasks === "function"
+              ? host
+                  .listBotTasks({
+                    actorMemberId: actorMemberId ?? undefined,
+                    onlyDriftAlert: true,
+                    limit: 50,
+                  })
+                  .then((res) =>
+                    (res.tasks ?? []).map((task) => ({
+                      hostId: res.hostId || hostId,
+                      task,
+                    })),
+                  )
+                  .catch(() => [])
+              : Promise.resolve([]);
+
           if (typeof host.getBotInbox === "function") {
             try {
-              const res = await host.getBotInbox({
-                actorMemberId: actorMemberId ?? undefined,
-                sinceHours: 24,
-              });
+              const [res, driftTasks] = await Promise.all([
+                host.getBotInbox({
+                  actorMemberId: actorMemberId ?? undefined,
+                  sinceHours: 24,
+                }),
+                driftTasksPromise,
+              ]);
               const resolvedHostId = res.hostId || hostId;
               return {
                 needsInput: (res.needsInput ?? []).map((item) => ({
@@ -173,12 +203,17 @@ export function BotInboxSheet({
                   ...item,
                   hostId: resolvedHostId,
                 })),
+                driftTasks: driftTasks.map((entry) => ({
+                  hostId: entry.hostId || resolvedHostId,
+                  task: entry.task,
+                })),
               };
             } catch {
               // Fall back to summary-derived interventions below
             }
           }
 
+          const driftTasks = await driftTasksPromise;
           const fallbackNeedsInput: HostInboxNeedsInputItem[] = [];
           for (const summary of summariesRef.current) {
             if (summary.hostId !== hostId) continue;
@@ -206,6 +241,7 @@ export function BotInboxSheet({
             needsInput: fallbackNeedsInput,
             pendingEvolution: [] as HostInboxEvolutionItem[],
             activities: [] as HostInboxActivityItem[],
+            driftTasks,
           };
         }),
       );
@@ -243,11 +279,17 @@ export function BotInboxSheet({
         })
         .slice(0, 100);
 
+      const mergedDriftTasks = results
+        .flatMap((r) => r.driftTasks)
+        .sort((a, b) => b.task.updatedAt.localeCompare(a.task.updatedAt))
+        .slice(0, 100);
+
       setNeedsInputItems((prev) =>
         deepJsonEqual(prev, mergedNeedsInput) ? prev : mergedNeedsInput,
       );
       setEvolutionItems((prev) => (deepJsonEqual(prev, mergedEvolution) ? prev : mergedEvolution));
       setActivityItems((prev) => (deepJsonEqual(prev, mergedActivities) ? prev : mergedActivities));
+      setDriftTaskItems((prev) => (deepJsonEqual(prev, mergedDriftTasks) ? prev : mergedDriftTasks));
     } finally {
       if (mountedRef.current && seq === fetchSeqRef.current) {
         setLoadingInbox(false);
@@ -281,13 +323,15 @@ export function BotInboxSheet({
 
   const pinnedSet = useMemo(() => new Set(pinnedBotKeys), [pinnedBotKeys]);
   const showHostTag = capableHosts.length > 1;
-  const attentionCount = needsInputItems.length + evolutionItems.length;
+  const attentionCount =
+    needsInputItems.length + evolutionItems.length + driftTaskItems.length;
 
   const navigateAndClose = (params: {
     hostId: string;
     botId: string;
     threadId?: string;
     inspectorTab?: BotWorkbenchInspectorTab;
+    focusTaskId?: string;
   }) => {
     onOpenChange(false);
     onOpenTarget(params);
@@ -505,6 +549,62 @@ export function BotInboxSheet({
                       <Text style={[styles.cardMeta, { color: theme.colors.foregroundMuted }]}>
                         {showHostTag ? `${item.hostId} · ` : ""}
                         {formatShortTime(item.createdAt)}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+
+                {driftTaskItems.map((entry) => {
+                  const task = entry.task;
+                  return (
+                    <Pressable
+                      key={`dt:${entry.hostId}:${task.taskId}`}
+                      testID={`bot-inbox-drift-task-${task.taskId}`}
+                      accessibilityRole="button"
+                      onPress={() => {
+                        requestFocusBotTask({
+                          hostId: entry.hostId,
+                          botId: task.ownerBotId,
+                          taskId: task.taskId,
+                        });
+                        navigateAndClose({
+                          hostId: entry.hostId,
+                          botId: task.ownerBotId,
+                          inspectorTab: "tasks",
+                          focusTaskId: task.taskId,
+                        });
+                      }}
+                      style={[
+                        styles.inboxCard,
+                        {
+                          backgroundColor: theme.colors.surface1,
+                          borderColor: theme.colors.statusDanger,
+                        },
+                      ]}
+                    >
+                      <View style={styles.inboxCardTop}>
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.cardPrimary, { color: theme.colors.foreground }]}
+                        >
+                          {task.ownerBotName ?? task.ownerBotId} · {task.title}
+                        </Text>
+                        <View
+                          style={[
+                            styles.statusBadge,
+                            { borderColor: theme.colors.statusDanger },
+                          ]}
+                        >
+                          <Text
+                            style={[styles.statusBadgeText, { color: theme.colors.statusDanger }]}
+                          >
+                            {t("bots.inboxDriftTaskTag")}
+                          </Text>
+                        </View>
+                      </View>
+                      <Text style={[styles.cardMeta, { color: theme.colors.foregroundMuted }]}>
+                        {showHostTag ? `${entry.hostId} · ` : ""}
+                        {formatShortTime(task.updatedAt)}
                       </Text>
                     </Pressable>
                   );

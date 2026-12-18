@@ -99,12 +99,18 @@ function SingleView({
   botParams,
 }: {
   activeView: string;
-  botParams?: { hostId: string; botId: string; threadId?: string };
+  botParams?: {
+    hostId: string;
+    botId: string;
+    threadId?: string;
+    inspectorTab?: string;
+    focusTaskId?: string;
+  };
 }) {
   if (activeView === "bots") {
     const resolvedTarget = {
       ...(botParams ?? { hostId: "mac-studio-01", botId: "release-conductor" }),
-      ...(inspectorTabParam ? { inspectorTab: inspectorTabParam } : {}),
+      ...(inspectorTabParam && !botParams?.inspectorTab ? { inspectorTab: inspectorTabParam } : {}),
     };
     return (
       <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
@@ -238,6 +244,8 @@ function PreviewApp() {
     hostId: string;
     botId: string;
     threadId?: string;
+    inspectorTab?: string;
+    focusTaskId?: string;
   }>({
     hostId: "mac-studio-01",
     botId: "release-conductor",

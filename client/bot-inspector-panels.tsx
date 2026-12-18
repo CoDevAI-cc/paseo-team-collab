@@ -32,6 +32,7 @@ import {
 } from "./bot-evolution-proposals.js";
 import { BotKnowledgePanel } from "./bot-knowledge-panel.js";
 import { BotSkillsTriggersPanels } from "./bot-skills-triggers-panels.js";
+import { BotTasksPanel } from "./bot-tasks-panel.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
 
@@ -64,6 +65,12 @@ export interface BotInspectorPanelsProps {
   onRefreshBrain(): Promise<void>;
   onRolloverThread?: () => Promise<boolean | void> | boolean | void;
   threadBusy?: boolean;
+  canEditTasks?: boolean;
+  sourceThreadId?: string | null;
+  focusedTaskId?: string | null;
+  onFocusTaskConsumed?: () => void;
+  onSwitchToThread?: (threadId: string) => void;
+  onTasksChanged?: () => void;
 }
 
 export function BotInspectorPanels({
@@ -93,10 +100,16 @@ export function BotInspectorPanels({
   onRefreshBrain,
   onRolloverThread,
   threadBusy = false,
+  canEditTasks,
+  sourceThreadId = null,
+  focusedTaskId = null,
+  onFocusTaskConsumed,
+  onSwitchToThread,
+  onTasksChanged,
 }: BotInspectorPanelsProps) {
   const { t, locale } = useTeamCollabTranslation();
   const toast = useToast();
-  const resolvedTab = normalizeBotInspectorTab(activeTab) ?? "setup";
+  const resolvedTab = normalizeBotInspectorTab(activeTab) ?? "tasks";
 
   const [setupSubTab, setSetupSubTab] = useState<"soul" | "agents" | "profile">("soul");
   const [soulDraft, setSoulDraft] = useState(soulMarkdown);
@@ -1391,9 +1404,11 @@ export function BotInspectorPanels({
     </View>
   );
 
+  const showReadOnlyNotice = resolvedTab === "tasks" ? !(canEditTasks ?? canEdit) : !canEdit;
+
   return (
     <ScrollView style={styles.scroll} contentContainerStyle={styles.container}>
-      {!canEdit ? (
+      {showReadOnlyNotice ? (
         <View
           style={[
             styles.noticeBox,
@@ -1404,6 +1419,21 @@ export function BotInspectorPanels({
             {t("bots.readOnlyNotice")}
           </Text>
         </View>
+      ) : null}
+
+      {resolvedTab === "tasks" ? (
+        <BotTasksPanel
+          theme={theme}
+          hostEntry={hostEntry}
+          bot={bot}
+          actorMemberId={actorMemberId}
+          canEdit={canEditTasks ?? canEdit}
+          sourceThreadId={sourceThreadId}
+          focusedTaskId={focusedTaskId}
+          onFocusTaskConsumed={onFocusTaskConsumed}
+          onSwitchToThread={onSwitchToThread}
+          onTasksChanged={onTasksChanged}
+        />
       ) : null}
 
       {resolvedTab === "setup" ? (

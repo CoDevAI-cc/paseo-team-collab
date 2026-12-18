@@ -78,6 +78,18 @@ import type {
   TeamCollabBotsThreadUpdateOutput,
   TeamCollabBotsTriggerRunInput,
   TeamCollabBotsTriggerRunOutput,
+  TeamCollabBotsTaskCreateInput,
+  TeamCollabBotsTaskCreateOutput,
+  TeamCollabBotsTaskDispatchInput,
+  TeamCollabBotsTaskDispatchOutput,
+  TeamCollabBotsTaskGetInput,
+  TeamCollabBotsTaskGetOutput,
+  TeamCollabBotsTaskLinkInput,
+  TeamCollabBotsTaskLinkOutput,
+  TeamCollabBotsTasksListInput,
+  TeamCollabBotsTasksListOutput,
+  TeamCollabBotsTaskUpdateInput,
+  TeamCollabBotsTaskUpdateOutput,
   TeamCollabBotsUpdateInput,
   TeamCollabBotsUpdateOutput,
   TeamCollabBotsWebhookTestInput,
@@ -360,7 +372,16 @@ export interface TeamCollabHostEntry {
     threadId?: string;
     actorMemberId?: string;
     inspectorTab?: BotWorkbenchInspectorTab;
+    focusTaskId?: string;
   }): void;
+  listBotTasks?(input?: Partial<TeamCollabBotsTasksListInput>): Promise<TeamCollabBotsTasksListOutput>;
+  getBotTask?(input: TeamCollabBotsTaskGetInput): Promise<TeamCollabBotsTaskGetOutput>;
+  createBotTask?(input: TeamCollabBotsTaskCreateInput): Promise<TeamCollabBotsTaskCreateOutput>;
+  updateBotTask?(input: TeamCollabBotsTaskUpdateInput): Promise<TeamCollabBotsTaskUpdateOutput>;
+  linkBotTask?(input: TeamCollabBotsTaskLinkInput): Promise<TeamCollabBotsTaskLinkOutput>;
+  dispatchBotTask?(
+    input: TeamCollabBotsTaskDispatchInput,
+  ): Promise<TeamCollabBotsTaskDispatchOutput>;
   getAgentBots?(input: TeamCollabAgentBotsGetInput): Promise<TeamCollabAgentBotsGetOutput>;
   setAgentBots?(input: TeamCollabAgentBotsSetInput): Promise<TeamCollabAgentBotsSetOutput>;
   latestSnapshot: TeamCollabSidebarSnapshotOutput | null;
@@ -551,7 +572,16 @@ export interface RegisterTeamCollabHostInput {
     threadId?: string;
     actorMemberId?: string;
     inspectorTab?: BotWorkbenchInspectorTab;
+    focusTaskId?: string;
   }): void;
+  listBotTasks?(input?: Partial<TeamCollabBotsTasksListInput>): Promise<TeamCollabBotsTasksListOutput>;
+  getBotTask?(input: TeamCollabBotsTaskGetInput): Promise<TeamCollabBotsTaskGetOutput>;
+  createBotTask?(input: TeamCollabBotsTaskCreateInput): Promise<TeamCollabBotsTaskCreateOutput>;
+  updateBotTask?(input: TeamCollabBotsTaskUpdateInput): Promise<TeamCollabBotsTaskUpdateOutput>;
+  linkBotTask?(input: TeamCollabBotsTaskLinkInput): Promise<TeamCollabBotsTaskLinkOutput>;
+  dispatchBotTask?(
+    input: TeamCollabBotsTaskDispatchInput,
+  ): Promise<TeamCollabBotsTaskDispatchOutput>;
   getAgentBots?(input: TeamCollabAgentBotsGetInput): Promise<TeamCollabAgentBotsGetOutput>;
   setAgentBots?(input: TeamCollabAgentBotsSetInput): Promise<TeamCollabAgentBotsSetOutput>;
   latestSnapshot?: TeamCollabSidebarSnapshotOutput | null;
@@ -615,6 +645,13 @@ export interface NamingCommandFeedbackEvent {
   readonly message: string;
 }
 
+export interface FocusBotTaskRequest {
+  readonly hostId: string;
+  readonly botId: string;
+  readonly taskId: string;
+  readonly seq: number;
+}
+
 interface GlobalRegistryV1State {
   version: 1;
   nextSeq: number;
@@ -632,6 +669,9 @@ interface GlobalRegistryV1State {
   activeBotListeners?: Set<() => void>;
   namingFeedbackListeners?: Set<(event: NamingCommandFeedbackEvent) => void>;
   botChangeListeners?: Set<() => void>;
+  botTaskChangeListeners?: Set<() => void>;
+  focusBotTaskListeners?: Set<(req: FocusBotTaskRequest) => void>;
+  pendingFocusBotTask?: FocusBotTaskRequest | null;
 }
 
 interface GlobalRegistryContainer {
@@ -708,6 +748,12 @@ function getRegistryState(): GlobalRegistryV1State {
     }
     if (!(container.v1.botChangeListeners instanceof Set)) {
       container.v1.botChangeListeners = new Set();
+    }
+    if (!(container.v1.botTaskChangeListeners instanceof Set)) {
+      container.v1.botTaskChangeListeners = new Set();
+    }
+    if (!(container.v1.focusBotTaskListeners instanceof Set)) {
+      container.v1.focusBotTaskListeners = new Set();
     }
   }
   return container.v1;
@@ -1845,12 +1891,88 @@ export function subscribeTeamBotsChanged(listener: () => void): () => void {
   };
 }
 
+export function notifyBotTasksChanged(): void {
+  const listeners = getRegistryState().botTaskChangeListeners;
+  if (!listeners || listeners.size === 0) return;
+  for (const listener of Array.from(listeners)) {
+    try {
+      listener();
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+}
+
+export function subscribeBotTasksChanged(listener: () => void): () => void {
+  const state = getRegistryState();
+  if (!(state.botTaskChangeListeners instanceof Set)) {
+    state.botTaskChangeListeners = new Set();
+  }
+  state.botTaskChangeListeners.add(listener);
+  return () => {
+    state.botTaskChangeListeners?.delete(listener);
+  };
+}
+
+export function requestFocusBotTask(target: {
+  hostId: string;
+  botId: string;
+  taskId: string;
+}): void {
+  const hostId = target.hostId.trim();
+  const botId = target.botId.trim();
+  const taskId = target.taskId.trim();
+  if (!hostId || !botId || !taskId) return;
+  const state = getRegistryState();
+  state.nextSeq += 1;
+  const req: FocusBotTaskRequest = Object.freeze({
+    hostId,
+    botId,
+    taskId,
+    seq: state.nextSeq,
+  });
+  state.pendingFocusBotTask = req;
+  const listeners = state.focusBotTaskListeners;
+  if (listeners && listeners.size > 0) {
+    for (const listener of Array.from(listeners)) {
+      try {
+        listener(req);
+      } catch {
+        // Ignore focus listener errors
+      }
+    }
+  }
+}
+
+export function consumePendingFocusBotTask(hostId: string, botId: string): string | null {
+  const state = getRegistryState();
+  const pending = state.pendingFocusBotTask;
+  if (!pending) return null;
+  if (pending.hostId === hostId && pending.botId === botId) {
+    state.pendingFocusBotTask = null;
+    return pending.taskId;
+  }
+  return null;
+}
+
+export function subscribeFocusBotTask(listener: (req: FocusBotTaskRequest) => void): () => void {
+  const state = getRegistryState();
+  if (!(state.focusBotTaskListeners instanceof Set)) {
+    state.focusBotTaskListeners = new Set();
+  }
+  state.focusBotTaskListeners.add(listener);
+  return () => {
+    state.focusBotTaskListeners?.delete(listener);
+  };
+}
+
 export function openHostBotWorkbench(params: {
   hostId: string;
   botId: string;
   threadId?: string;
   actorMemberId?: string;
   inspectorTab?: BotWorkbenchInspectorTab;
+  focusTaskId?: string;
 }): boolean {
   const entry = getTeamCollabHostEntry(params.hostId);
   if (entry?.openBotWorkbench) {
@@ -2253,6 +2375,9 @@ export function resetTeamCollabHostRegistry(): void {
     state.inFlightHostProbes.clear();
     state.namingFeedbackListeners?.clear();
     state.botChangeListeners?.clear();
+    state.botTaskChangeListeners?.clear();
+    state.focusBotTaskListeners?.clear();
+    state.pendingFocusBotTask = null;
     if (state.crossHostCapabilities.size > 0) {
       state.crossHostCapabilities.clear();
       emitCrossHostCapabilityChange(state);
