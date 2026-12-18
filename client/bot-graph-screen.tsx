@@ -374,6 +374,12 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
                     accessibilityRole="button"
                     onPress={() => {
                       if (hId !== resolvedHostId) {
+                        setSelection(null);
+                        setFlow(null);
+                        setSelectedRootTaskId(null);
+                        setFocusRootTaskId(null);
+                        setFocusNodeKey(null);
+                        setPendingHighlightTaskId(null);
                         setSelectedHostId(hId);
                       }
                     }}

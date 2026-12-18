@@ -598,6 +598,15 @@ describe("Team Bots Phase 3: BotGraphService", () => {
       relation: "observes",
       nowIso: "2026-12-18T10:20:00.000Z",
     });
+    // Also test kind="workspace" with omitted/null workspaceId referencing private bot's workspace via targetId
+    memoryStore.addTaskLink({
+      taskId: visibleChild.taskId,
+      kind: "workspace",
+      targetId: "ws-bob-priv-2",
+      workspaceId: null,
+      relation: "observes",
+      nowIso: "2026-12-18T10:21:00.000Z",
+    });
     // Archived agent linked to child task & Trigger run linked to child task (LOW #13 rootTaskId mapping)
     memoryStore.addTaskLink({
       taskId: visibleChild.taskId,
@@ -637,6 +646,19 @@ describe("Team Bots Phase 3: BotGraphService", () => {
                 {
                   id: "ws-bob-priv",
                   name: "bob-private-ws",
+                  metadata: {
+                    [TEAM_COLLAB_OWNER_META_KEY]: {
+                      id: "bob-priv",
+                      name: "Bob Private",
+                      email: "bob-priv@acme.example",
+                      kind: "bot",
+                      assignedAt: "2026-12-18T00:00:00.000Z",
+                    },
+                  },
+                },
+                {
+                  id: "ws-bob-priv-2",
+                  name: "bob-private-ws-2",
                   metadata: {
                     [TEAM_COLLAB_OWNER_META_KEY]: {
                       id: "bob-priv",
@@ -719,10 +741,12 @@ describe("Team Bots Phase 3: BotGraphService", () => {
       }),
     ]);
 
-    // MEDIUM #7 & HIGH #4: ws-team-shared fetched from page 2, ws-bob-priv excluded from nodes & edges
+    // MEDIUM #7 & HIGH #4: ws-team-shared fetched from page 2, ws-bob-priv & ws-bob-priv-2 excluded from nodes & edges
     expect(topo.workspaceGroups.some((wg) => wg.workspaceId === "ws-team-shared")).toBe(true);
     expect(topo.workspaceGroups.some((wg) => wg.workspaceId === "ws-bob-priv")).toBe(false);
+    expect(topo.workspaceGroups.some((wg) => wg.workspaceId === "ws-bob-priv-2")).toBe(false);
     expect(topo.edges.some((e) => e.toNodeKey === "ws:ws-bob-priv")).toBe(false);
+    expect(topo.edges.some((e) => e.toNodeKey === "ws:ws-bob-priv-2")).toBe(false);
 
     // HIGH #4: private root ID must NEVER appear in rootTaskChoices or edges
     expect(topo.rootTaskChoices.some((c) => c.rootTaskId === privRoot.taskId)).toBe(false);
@@ -756,9 +780,23 @@ describe("Team Bots Phase 3: BotGraphService", () => {
     const childFlowNode = childFlow.tasks[0]!;
     expect(childFlowNode.rootTaskId).toBe(visibleChild.taskId);
     expect(childFlowNode.links.some((l) => l.targetId === "ag_priv_grandchild")).toBe(false);
+    expect(
+      childFlowNode.links.some(
+        (l) =>
+          l.kind === "workspace" &&
+          (l.targetId === "ws-bob-priv" || l.targetId === "ws-bob-priv-2"),
+      ),
+    ).toBe(false);
     expect(childFlowNode.executionSummary.links.some((l) => l.targetBotId === bobPriv.id)).toBe(
       false,
     );
+    expect(
+      childFlowNode.executionSummary.links.some(
+        (l) =>
+          l.kind === "workspace" &&
+          (l.targetId === "ws-bob-priv" || l.targetId === "ws-bob-priv-2"),
+      ),
+    ).toBe(false);
     expect(childFlowNode.mountedAgents.some((a) => a.agentId === "ag_priv_grandchild")).toBe(false);
     expect(childFlowNode.mountedAgents.some((a) => a.agentId === "ag_arch_team")).toBe(true);
   });

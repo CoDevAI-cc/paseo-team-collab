@@ -203,7 +203,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       fs.rmSync(dirV0, { recursive: true, force: true });
     }
 
-    // 2. Pre-existing Phase-1 v5 DB (already user_version = 5 with unique primary thread index, WITHOUT bot_tasks)
+    // 2. Pre-existing Phase-1 v5 DB (already user_version = 5 with idx_bot_threads_single_primary & active Primary data, WITHOUT bot_tasks)
     const dirP1V5 = fs.mkdtempSync(path.join(os.tmpdir(), "bot-mig-p1v5-"));
     try {
       const storeP1 = new BotStore({ dataDir: dirP1V5 });
@@ -222,12 +222,39 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
           last_activity_at TEXT NOT NULL,
           archived_at TEXT
         );
-        CREATE UNIQUE INDEX uq_bot_threads_single_primary ON bot_threads(bot_id) WHERE is_primary = 1 AND archived_at IS NULL;
-        PRAGMA user_version = 5;
+        CREATE UNIQUE INDEX idx_bot_threads_single_primary ON bot_threads(bot_id) WHERE is_primary = 1 AND archived_at IS NULL;
+        INSERT INTO bot_threads (
+          thread_id, bot_id, agent_id, title, kind, is_primary, created_by_member_id, created_at, last_activity_at
+        ) VALUES
+          ('thr_pri_v5', 'b1', 'ag_pri_v5', 'V5 Primary', 'human', 1, 'alice', '2026-12-10T00:00:00.000Z', '2026-12-10T05:00:00.000Z'),
+          ('thr_sec_v5', 'b1', 'ag_sec_v5', 'V5 Secondary', 'human', 0, 'alice', '2026-12-11T00:00:00.000Z', '2026-12-11T05:00:00.000Z');
         CREATE TABLE bot_delegations (
-          delegation_id TEXT PRIMARY KEY, caller_agent_id TEXT NOT NULL, bot_id TEXT NOT NULL, bot_name TEXT NOT NULL,
-          bot_thread_id TEXT NOT NULL, bot_agent_id TEXT NOT NULL, task_summary TEXT NOT NULL, mode TEXT NOT NULL,
-          status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+          delegation_id TEXT PRIMARY KEY,
+          caller_agent_id TEXT NOT NULL,
+          caller_workspace_id TEXT,
+          caller_title TEXT,
+          bot_id TEXT NOT NULL,
+          bot_name TEXT NOT NULL,
+          bot_thread_id TEXT NOT NULL,
+          bot_agent_id TEXT NOT NULL,
+          actor_member_id TEXT,
+          task_summary TEXT NOT NULL,
+          mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          result_summary TEXT,
+          callback_delivered INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        INSERT INTO bot_delegations (
+          delegation_id, caller_agent_id, caller_workspace_id, caller_title, bot_id, bot_name,
+          bot_thread_id, bot_agent_id, actor_member_id, task_summary, mode, status,
+          result_summary, callback_delivered, created_at, updated_at, completed_at
+        ) VALUES (
+          'del_v5_keep', 'ag_caller', NULL, 'Caller', 'b1', 'Bot 1',
+          'thr_pri_v5', 'ag_pri_v5', 'alice', 'Keep v5 row', 'async', 'completed',
+          'Done', 1, '2026-12-10T01:00:00.000Z', '2026-12-10T02:00:00.000Z', '2026-12-10T02:00:00.000Z'
         );
         CREATE TABLE bot_dispatches (
           dispatch_id TEXT PRIMARY KEY, source_bot_id TEXT NOT NULL, target_agent_id TEXT NOT NULL, workspace_id TEXT NOT NULL,
@@ -236,13 +263,20 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
         CREATE TABLE bot_trigger_runs (
           run_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, source TEXT NOT NULL, status TEXT NOT NULL, summary TEXT NOT NULL, created_at TEXT NOT NULL
         );
+        PRAGMA user_version = 5;
       `);
       rawDb.close();
 
       const memP1 = new BotMemoryStore(storeP1);
+      expect(memP1.getThread("thr_pri_v5")?.isPrimary).toBe(true);
+      expect(memP1.getThread("thr_sec_v5")?.isPrimary).toBe(false);
+      expect(memP1.getDelegation("del_v5_keep")?.taskSummary).toBe("Keep v5 row");
       memP1.close();
 
       const verifyDb = new DatabaseSync(path.join(storeP1.botsRootDir, "bots.sqlite"));
+      expect(
+        (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(6);
       const disCols = (
         verifyDb.prepare(`PRAGMA table_info(bot_dispatches)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -263,6 +297,115 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       verifyDb.close();
     } finally {
       fs.rmSync(dirP1V5, { recursive: true, force: true });
+    }
+
+    // 2b. Pre-existing v4 DB (dirty duplicate/archived/delegation Primary flags, NO idx_bot_threads_single_primary, NO bot_tasks) -> v6
+    const dirV4 = fs.mkdtempSync(path.join(os.tmpdir(), "bot-mig-v4-"));
+    try {
+      const storeV4 = new BotStore({ dataDir: dirV4 });
+      fs.mkdirSync(storeV4.botsRootDir, { recursive: true });
+      const rawV4Db = new DatabaseSync(path.join(storeV4.botsRootDir, "bots.sqlite"));
+      rawV4Db.exec(`
+        CREATE TABLE bot_threads (
+          thread_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL UNIQUE,
+          title TEXT NOT NULL,
+          is_primary INTEGER NOT NULL DEFAULT 0,
+          created_by_member_id TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          last_activity_at TEXT NOT NULL,
+          archived_at TEXT,
+          archived_reason TEXT,
+          last_turn_stop_kind TEXT,
+          last_turn_completed_at TEXT,
+          last_turn_asks_user INTEGER NOT NULL DEFAULT 0,
+          kind TEXT NOT NULL DEFAULT 'human',
+          source_agent_ref TEXT,
+          pinned_at TEXT,
+          title_source TEXT NOT NULL DEFAULT 'user',
+          delegation_settled_at TEXT
+        );
+        INSERT INTO bot_threads (
+          thread_id, bot_id, agent_id, title, is_primary, created_by_member_id,
+          created_at, last_activity_at, archived_at, kind
+        ) VALUES
+          ('thr_v4_old', 'b4', 'ag_1', 'Old Pri', 1, 'alice', '2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z', NULL, 'human'),
+          ('thr_v4_new', 'b4', 'ag_2', 'New Pri', 1, 'alice', '2026-12-03T00:00:00.000Z', '2026-12-04T00:00:00.000Z', NULL, 'human'),
+          ('thr_v4_del', 'b4', 'ag_3', 'Del Pri', 1, 'alice', '2026-12-05T00:00:00.000Z', '2026-12-06T00:00:00.000Z', NULL, 'delegation'),
+          ('thr_v4_arch', 'b4', 'ag_4', 'Arch Pri', 1, 'alice', '2026-12-07T00:00:00.000Z', '2026-12-08T00:00:00.000Z', '2026-12-09T00:00:00.000Z', 'human');
+        CREATE TABLE bot_delegations (
+          delegation_id TEXT PRIMARY KEY,
+          caller_agent_id TEXT NOT NULL,
+          caller_workspace_id TEXT,
+          caller_title TEXT,
+          bot_id TEXT NOT NULL,
+          bot_name TEXT NOT NULL,
+          bot_thread_id TEXT NOT NULL,
+          bot_agent_id TEXT NOT NULL,
+          actor_member_id TEXT,
+          task_summary TEXT NOT NULL,
+          mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          result_summary TEXT,
+          callback_delivered INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        INSERT INTO bot_delegations (
+          delegation_id, caller_agent_id, caller_workspace_id, caller_title, bot_id, bot_name,
+          bot_thread_id, bot_agent_id, actor_member_id, task_summary, mode, status,
+          result_summary, callback_delivered, created_at, updated_at, completed_at
+        ) VALUES (
+          'del_v4_keep', 'ag_c', NULL, 'Caller', 'b4', 'Bot 4',
+          'thr_v4_del', 'ag_3', 'alice', 'Keep v4 delegation', 'async', 'completed',
+          'Done', 1, '2026-12-05T00:00:00.000Z', '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z'
+        );
+        PRAGMA user_version = 4;
+      `);
+      rawV4Db.close();
+
+      const memV4 = new BotMemoryStore(storeV4);
+      const activeV4Threads = memV4.listThreads("b4");
+      expect(activeV4Threads.filter((t) => t.isPrimary).map((t) => t.threadId)).toEqual([
+        "thr_v4_new",
+      ]);
+      expect(memV4.getThread("thr_v4_old")?.isPrimary).toBe(false);
+      expect(memV4.getThread("thr_v4_del")?.isPrimary).toBe(false);
+      expect(memV4.getThread("thr_v4_arch")?.isPrimary).toBe(false);
+      expect(memV4.getDelegation("del_v4_keep")?.taskSummary).toBe("Keep v4 delegation");
+      memV4.close();
+
+      const verifyV4Db = new DatabaseSync(path.join(storeV4.botsRootDir, "bots.sqlite"));
+      expect(
+        (verifyV4Db.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(6);
+      const v4Tables = (
+        verifyV4Db
+          .prepare(`SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`)
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      expect(v4Tables).toEqual(
+        expect.arrayContaining([
+          "bot_tasks",
+          "bot_task_dependencies",
+          "bot_task_links",
+          "bot_task_deliverables",
+          "bot_task_events",
+        ]),
+      );
+      expect(() =>
+        verifyV4Db
+          .prepare(
+            `INSERT INTO bot_threads (thread_id, bot_id, agent_id, title, is_primary, created_by_member_id, created_at, last_activity_at)
+             VALUES ('thr_v4_dup', 'b4', 'ag_dup', 'Dup', 1, 'alice', '2026-12-10T00:00:00.000Z', '2026-12-10T00:00:00.000Z')`,
+          )
+          .run(),
+      ).toThrow(/UNIQUE/i);
+      verifyV4Db.close();
+    } finally {
+      fs.rmSync(dirV4, { recursive: true, force: true });
     }
 
     // 3. Unknown future enum values degrade cleanly under Zod .catch(...)

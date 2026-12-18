@@ -1841,8 +1841,9 @@ export class BotGraphService {
           return false;
         }
       }
-      if (link.workspaceId) {
-        const ws = workspacesById.get(link.workspaceId);
+      const wsId = link.workspaceId ?? (link.kind === "workspace" ? link.targetId : null);
+      if (wsId) {
+        const ws = workspacesById.get(wsId);
         const wsBotId = extractWorkspaceBotOwnerId(ws?.ownerKind, ws?.ownerId);
         if (wsBotId && invisibleBotIdSet.has(wsBotId)) {
           return false;
