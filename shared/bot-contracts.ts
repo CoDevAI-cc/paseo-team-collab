@@ -533,6 +533,7 @@ export const teamCollabBotsThreadUpdateRpc = defineRpc({
     title: z.string().trim().min(1).max(120).optional(),
     archived: z.boolean().optional(),
     pinned: z.boolean().optional(),
+    setPrimary: z.literal(true).optional(),
     syncWritePolicyMode: z.boolean().optional(),
   }),
   output: z.object({

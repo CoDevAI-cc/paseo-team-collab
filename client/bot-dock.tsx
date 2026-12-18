@@ -10,7 +10,7 @@ import {
   computeBotDockTogglePin,
   makeBotDockKey,
   pickQuickJumpThreads,
-  pickUrgentBotThreadId,
+  resolveDefaultBotThreadId,
   resolvePreferredPrimaryBotKey,
   resolvePrimaryPersonalBotSelection,
   sortBotsForDock,
@@ -535,10 +535,13 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
         (!matchedItem || matchedItem.threads.some((thr) => thr.threadId === savedThreadId))
           ? savedThreadId
           : undefined;
-      const resolvedThreadId =
-        params.threadId ??
-        validSavedThreadId ??
-        (matchedItem ? pickUrgentBotThreadId(matchedItem.threads) : undefined);
+      const resolvedThreadId = matchedItem
+        ? resolveDefaultBotThreadId({
+            threads: matchedItem.threads,
+            requestedThreadId: params.threadId,
+            lastThreadId: validSavedThreadId,
+          })
+        : params.threadId;
       const target = {
         hostId: params.hostId,
         botId: params.botId,

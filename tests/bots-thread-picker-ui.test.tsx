@@ -528,4 +528,307 @@ describe("ThreadPicker & Inspector Drawer UI safety", () => {
       Platform.OS = ORIGINAL_PLATFORM_OS;
     }
   });
+
+  it("supports setting Primary human thread from ThreadPicker more menu, guards unsupported daemon, and enforces canEdit permission on iOS native", async () => {
+    const collectLocalText = (node: ReactTestInstance): string =>
+      node.children
+        .map((child) => (typeof child === "string" ? child : collectLocalText(child)))
+        .join("");
+
+    Platform.OS = "ios";
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+    updateSidebarPreferences({ defaultMemberId: "jerry", botWorkbenchInspectorOpen: false });
+    toastMocks.show.mockClear();
+    toastMocks.error.mockClear();
+
+    const bot: BotRuntimeSummary["bot"] = {
+      ...SAMPLE_BOT_SUMMARY.bot,
+      id: "bot-picker-primary-1",
+      name: "PrimaryOps",
+      shortName: "PO",
+      scope: "team",
+      teamSlug: "core",
+      ownerMemberId: "jerry",
+      maintainerMemberIds: ["alice"],
+      primaryAgentId: "ag_p1",
+    };
+
+    let canEdit = true;
+    let simulateOldDaemon = true;
+    let primaryAgentId = "ag_p1";
+    let activeThreads: BotThreadSummary[] = [
+      {
+        threadId: "thr_p1",
+        botId: bot.id,
+        agentId: "ag_p1",
+        title: "Primary Topic",
+        isPrimary: true,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-16T08:00:00.000Z",
+        lastActivityAt: "2026-12-16T09:00:00.000Z",
+        liveStatus: "idle",
+      },
+      {
+        threadId: "thr_p2",
+        botId: bot.id,
+        agentId: "ag_p2",
+        title: "Feature Topic",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "alice",
+        createdAt: "2026-12-16T08:10:00.000Z",
+        lastActivityAt: "2026-12-16T08:20:00.000Z",
+        liveStatus: "idle",
+      },
+      {
+        threadId: "thr_p3",
+        botId: bot.id,
+        agentId: "ag_p3",
+        title: "Pinned Topic",
+        isPrimary: false,
+        kind: "human",
+        pinnedAt: "2026-12-16T08:30:00.000Z",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-16T08:15:00.000Z",
+        lastActivityAt: "2026-12-16T08:30:00.000Z",
+        liveStatus: "idle",
+      },
+      {
+        threadId: "thr_del",
+        botId: bot.id,
+        agentId: "ag_del",
+        title: "Delegate · Task",
+        isPrimary: false,
+        kind: "delegation",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-16T08:25:00.000Z",
+        lastActivityAt: "2026-12-16T09:10:00.000Z",
+        liveStatus: "idle",
+      },
+    ];
+    const updateCalls: Array<Record<string, unknown>> = [];
+
+    const buildSummary = (): BotRuntimeSummary => ({
+      ...SAMPLE_BOT_SUMMARY,
+      bot: { ...bot, primaryAgentId },
+      hostId: "m4",
+      canEdit,
+      threads: activeThreads,
+      activeThreadCount: activeThreads.length,
+    });
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "m4",
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => ({ found: true, summary: buildSummary() }),
+      readBotBrain: async () => {
+        const s = buildSummary();
+        return {
+          bot: s.bot,
+          hostId: "m4",
+          canEdit,
+          soulMarkdown: "# Soul",
+          coreMemoryMarkdown: "# Core",
+          coreMemoryBytes: 6,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          skills: [],
+          recentRuns: [],
+          threads: s.threads,
+          archivedThreads: [],
+          evolutionProposals: [],
+        };
+      },
+      updateBotThread: async (input) => {
+        updateCalls.push(input as unknown as Record<string, unknown>);
+        if (input.setPrimary) {
+          if (simulateOldDaemon) {
+            const unchanged = activeThreads.find((t) => t.threadId === input.threadId)!;
+            return { ok: true, thread: unchanged, activeThreads, archivedThreads: [] };
+          }
+          activeThreads = activeThreads.map((t) => ({
+            ...t,
+            isPrimary: t.threadId === input.threadId,
+          }));
+          const updated = activeThreads.find((t) => t.threadId === input.threadId)!;
+          primaryAgentId = updated.agentId;
+          return { ok: true, thread: updated, activeThreads, archivedThreads: [] };
+        }
+        const fallback = activeThreads.find((t) => t.threadId === input.threadId)!;
+        return { ok: true, thread: fallback, activeThreads, archivedThreads: [] };
+      },
+      markBotRead: async () => ({ ok: true, summary: buildSummary() }),
+    });
+
+    let wbRenderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            layout: { compact: false, platform: "ios" },
+            params: { hostId: "m4", botId: bot.id, actorMemberId: "jerry" },
+          }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+
+      const findUniqueTestId = (id: string) =>
+        wbRenderer!.root.findAll(
+          (n) => n.props?.testID === id && n.parent?.props?.testID !== id,
+        )[0];
+
+      const openPicker = async () => {
+        const trigger = wbRenderer!.root.findAll(
+          (n) =>
+            typeof n.props?.onPress === "function" &&
+            typeof n.props?.accessibilityLabel === "string" &&
+            n.props.accessibilityLabel.startsWith("bots.threadPickerTriggerA11y"),
+        )[0]!;
+        await act(async () => {
+          trigger.props.onPress();
+        });
+      };
+
+      await openPicker();
+      expect(collectNativeViolations(wbRenderer!.root)).toEqual([]);
+
+      // 1. Primary row more menu -> Set Primary button visible and disabled
+      await act(async () => {
+        findUniqueTestId("thread-row-more-thr_p1")!.props.onPress();
+      });
+      const currentPrimaryAction = findUniqueTestId("thread-set-primary-thr_p1");
+      expect(currentPrimaryAction).toBeDefined();
+      expect(currentPrimaryAction!.props.disabled).toBe(true);
+
+      // 2. Delegation row more menu -> Set Primary button omitted
+      const delToggle = wbRenderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectLocalText(n).includes("bots.threadPickerGroupDelegation"))!;
+      await act(async () => {
+        delToggle.props.onPress();
+      });
+      await act(async () => {
+        findUniqueTestId("thread-row-more-thr_del")!.props.onPress();
+      });
+      expect(findUniqueTestId("thread-set-primary-thr_del")).toBeUndefined();
+      // Expanding another row collapses previous row's inline strip
+      expect(findUniqueTestId("thread-set-primary-thr_p1")).toBeUndefined();
+
+      // 3. Secondary human row more menu -> older daemon guard blocks fake success
+      await act(async () => {
+        findUniqueTestId("thread-row-more-thr_p2")!.props.onPress();
+      });
+      const secActionOld = findUniqueTestId("thread-set-primary-thr_p2");
+      expect(secActionOld).toBeDefined();
+      expect(secActionOld!.props.disabled).toBe(false);
+      await act(async () => {
+        await secActionOld!.props.onPress();
+      });
+      expect(toastMocks.error).toHaveBeenCalledWith("bots.threadSetPrimaryUnsupported");
+      expect(toastMocks.show).not.toHaveBeenCalledWith("bots.toastThreadPrimarySet", {
+        variant: "success",
+      });
+      expect(getSidebarPreferences().botWorkbenchUi.lastThreadByBot[`m4:${bot.id}`]).toBe("thr_p1");
+
+      // 4. Modern daemon atomic swap -> sets Primary, updates lastThreadByBot, moves row above pinned
+      simulateOldDaemon = false;
+      await act(async () => {
+        findUniqueTestId("thread-row-more-thr_p2")!.props.onPress();
+      });
+      await act(async () => {
+        await findUniqueTestId("thread-set-primary-thr_p2")!.props.onPress();
+      });
+      expect(updateCalls).toContainEqual(
+        expect.objectContaining({
+          botId: bot.id,
+          threadId: "thr_p2",
+          actorMemberId: "jerry",
+          setPrimary: true,
+        }),
+      );
+      expect(toastMocks.show).toHaveBeenCalledWith("bots.toastThreadPrimarySet", {
+        variant: "success",
+      });
+      expect(getSidebarPreferences().botWorkbenchUi.lastThreadByBot[`m4:${bot.id}`]).toBe("thr_p2");
+
+      // Re-check row ordering in modal: Primary (Feature Topic) > Pinned (Pinned Topic) > Demoted (Primary Topic)
+      const modalText = wbRenderer!.root
+        .findAll((n) => n.props?.testID === "modal")
+        .map((n) => collectLocalText(n))
+        .join("");
+      const idxFeature = modalText.indexOf("Feature Topic");
+      const idxPinned = modalText.indexOf("Pinned Topic");
+      const idxOldPrimary = modalText.indexOf("Primary Topic");
+      expect(idxFeature).toBeGreaterThanOrEqual(0);
+      expect(idxPinned).toBeGreaterThan(idxFeature);
+      expect(idxOldPrimary).toBeGreaterThan(idxPinned);
+
+      // New Primary is now disabled; old Primary is now enabled
+      await act(async () => {
+        findUniqueTestId("thread-row-more-thr_p2")!.props.onPress();
+      });
+      expect(findUniqueTestId("thread-set-primary-thr_p2")?.props.disabled).toBe(true);
+      await act(async () => {
+        findUniqueTestId("thread-row-more-thr_p1")!.props.onPress();
+      });
+      expect(findUniqueTestId("thread-set-primary-thr_p1")?.props.disabled).toBe(false);
+      expect(collectNativeViolations(wbRenderer!.root)).toEqual([]);
+
+      // 5. Read-only member (canEdit=false) -> hides Set Primary on human rows
+      canEdit = false;
+      await act(async () => wbRenderer!.unmount());
+      wbRenderer = null;
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            layout: { compact: false, platform: "ios" },
+            params: { hostId: "m4", botId: bot.id, actorMemberId: "bob" },
+          }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      await openPicker();
+      await act(async () => {
+        findUniqueTestId("thread-row-more-thr_p1")!.props.onPress();
+      });
+      expect(findUniqueTestId("thread-set-primary-thr_p1")).toBeUndefined();
+      expect(findUniqueTestId("thread-rename-thr_p1")).toBeDefined();
+      expect(collectNativeViolations(wbRenderer!.root)).toEqual([]);
+    } finally {
+      if (wbRenderer) {
+        await act(async () => wbRenderer!.unmount());
+      }
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      resetSidebarPreferencesForTests();
+      Platform.OS = ORIGINAL_PLATFORM_OS;
+    }
+  });
 });

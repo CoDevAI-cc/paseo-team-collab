@@ -244,6 +244,11 @@ function isUnsupportedActiveTurnBehaviorError(err: unknown): boolean {
   );
 }
 
+function isAgentNotFoundError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(?:not\s*found|404|does\s+not\s+exist|unknown\s+agent)\b/i.test(msg);
+}
+
 function pickNonEmptyString(...values: unknown[]): string | null {
   for (const value of values) {
     if (typeof value === "string") {
@@ -599,6 +604,176 @@ export class BotRuntime {
     return handle?.id ?? null;
   }
 
+  private syncBotPrimaryAgentId(
+    botId: string,
+    nextPrimaryAgentId: string | null,
+    timestamp?: string,
+  ): void {
+    const latestBot = this.botStore.getBot(botId);
+    if (!latestBot || latestBot.primaryAgentId === nextPrimaryAgentId) {
+      return;
+    }
+    this.botStore.upsertBot({
+      ...latestBot,
+      primaryAgentId: nextPrimaryAgentId,
+      updatedAt: timestamp ?? new Date().toISOString(),
+    });
+  }
+
+  private alignBotPrimaryAgentId(
+    bot: BotDefinition,
+    activeThreads?: readonly BotThreadSummary[],
+  ): BotDefinition {
+    const threads = activeThreads ?? this.memoryStore.listThreads(bot.id);
+    const activePrimary = threads.find((thr) => thr.isPrimary) ?? null;
+    if (activePrimary) {
+      if (bot.primaryAgentId === activePrimary.agentId) {
+        return bot;
+      }
+      try {
+        this.syncBotPrimaryAgentId(bot.id, activePrimary.agentId);
+      } catch {
+        return { ...bot, primaryAgentId: activePrimary.agentId };
+      }
+      return this.botStore.getBot(bot.id) ?? { ...bot, primaryAgentId: activePrimary.agentId };
+    }
+    if (bot.primaryAgentId) {
+      const tracked = this.memoryStore.getThreadByAgentId(bot.primaryAgentId);
+      if (tracked && tracked.botId === bot.id && (tracked.archivedAt || !tracked.isPrimary)) {
+        try {
+          this.syncBotPrimaryAgentId(bot.id, null);
+        } catch {
+          return { ...bot, primaryAgentId: null };
+        }
+        return this.botStore.getBot(bot.id) ?? { ...bot, primaryAgentId: null };
+      }
+    }
+    return bot;
+  }
+
+  reconcileBotPrimaryAgentIds(): number {
+    let alignedCount = 0;
+    for (const bot of this.botStore.listBots()) {
+      const aligned = this.alignBotPrimaryAgentId(bot);
+      if (aligned.primaryAgentId !== bot.primaryAgentId) {
+        alignedCount += 1;
+      }
+    }
+    return alignedCount;
+  }
+
+  private async inspectManagedAgentRefreshState(
+    agentId: string,
+    paseo: PaseoApi | null | undefined,
+  ): Promise<{ deleted: boolean; archivedAt: string | null }> {
+    const ref = paseo?.agents?.ref?.(agentId) as
+      | { refresh?: () => Promise<{ agent?: { archivedAt?: unknown } | null } | null> }
+      | undefined;
+    if (typeof ref?.refresh !== "function") {
+      return { deleted: false, archivedAt: null };
+    }
+    let refreshed: { agent?: { archivedAt?: unknown } | null } | null = null;
+    let refreshResolved = false;
+    let agentNotFound = false;
+    try {
+      refreshed = await ref.refresh();
+      refreshResolved = true;
+    } catch (err) {
+      if (isAgentNotFoundError(err)) {
+        agentNotFound = true;
+      }
+    }
+    const deleted = agentNotFound || (refreshResolved && (!refreshed || !refreshed.agent));
+    if (deleted) {
+      return { deleted: true, archivedAt: null };
+    }
+    const rawArchivedAt = refreshed?.agent?.archivedAt;
+    const archivedAt =
+      typeof rawArchivedAt === "string" && rawArchivedAt.trim().length > 0 ? rawArchivedAt : null;
+    return { deleted: false, archivedAt };
+  }
+
+  private async reloadManagedAgentIfIdle(
+    agentId: string,
+    paseo: PaseoApi | null | undefined,
+  ): Promise<void> {
+    const ref = paseo?.agents?.ref?.(agentId) as
+      | {
+          current?: () => {
+            status?: unknown;
+            waitingOn?: unknown;
+            localWaitingOn?: unknown;
+            backgroundWork?: { count?: unknown };
+          } | null;
+          refresh?: () => Promise<{
+            agent?: {
+              status?: unknown;
+              waitingOn?: unknown;
+              localWaitingOn?: unknown;
+              backgroundWork?: { count?: unknown };
+            } | null;
+          } | null>;
+          backgroundWork?: { list?: () => Promise<Array<{ status?: string }>> };
+          reload?: () => Promise<unknown>;
+        }
+      | undefined;
+    if (!ref || typeof ref.reload !== "function") {
+      return;
+    }
+    try {
+      const refreshed = await ref.refresh?.().catch(() => null);
+      const snap = refreshed?.agent ?? ref.current?.() ?? null;
+      if (!snap) {
+        return;
+      }
+      const bgCount =
+        snap?.backgroundWork && typeof snap.backgroundWork === "object"
+          ? toNonNegCount(snap.backgroundWork.count)
+          : 0;
+      if (
+        snap?.status === "running" ||
+        toNonNegCount(snap?.waitingOn) > 0 ||
+        toNonNegCount(snap?.localWaitingOn) > 0 ||
+        bgCount > 0
+      ) {
+        return;
+      }
+      if (typeof ref.backgroundWork?.list === "function") {
+        const items = await ref.backgroundWork.list().catch(() => []);
+        const hasActiveBg =
+          Array.isArray(items) &&
+          items.some((item) => {
+            const st = typeof item?.status === "string" ? item.status.trim().toLowerCase() : "";
+            return (
+              st !== "completed" &&
+              st !== "failed" &&
+              st !== "canceled" &&
+              st !== "cancelled" &&
+              st !== "stopped" &&
+              st !== "done" &&
+              st !== "exited"
+            );
+          });
+        if (hasActiveBg) {
+          return;
+        }
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        ref.reload(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 1_500);
+        }),
+      ]).finally(() => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+      });
+    } catch {
+      // Best-effort agent prompt/tool refresh on idle agent
+    }
+  }
+
   private async ensureThreadAgent(params: {
     bot: BotDefinition;
     requestedThreadId?: string;
@@ -613,9 +788,17 @@ export class BotRuntime {
         return matched;
       }
     }
-    const primary = threads.find((t) => t.isPrimary) ?? threads[0];
+    const primary = threads.find((t) => t.isPrimary);
     if (primary) {
       return primary;
+    }
+    const fallbackHuman = this.memoryStore.findFallbackPrimaryThread(bot.id);
+    if (fallbackHuman) {
+      const promoted = this.memoryStore.setPrimaryThread(bot.id, fallbackHuman.threadId, {
+        requireHuman: true,
+      });
+      this.syncBotPrimaryAgentId(bot.id, promoted.thread.agentId);
+      return promoted.thread;
     }
 
     const threadId = `thr_${crypto.randomBytes(6).toString("hex")}`;
@@ -643,13 +826,7 @@ export class BotRuntime {
       lastActivityAt: now,
     };
     this.memoryStore.upsertThread(record);
-    if (bot.primaryAgentId !== createdAgentId) {
-      this.botStore.upsertBot({
-        ...bot,
-        primaryAgentId: createdAgentId,
-        updatedAt: now,
-      });
-    }
+    this.syncBotPrimaryAgentId(bot.id, createdAgentId, now);
     return record;
   }
 
@@ -842,8 +1019,9 @@ export class BotRuntime {
     precomputedTaskCounts?: { activeTaskCount: number; driftAlertTaskCount: number },
   ): Promise<BotRuntimeSummary> {
     const rawThreads = this.memoryStore.listThreads(bot.id);
+    const alignedBot = this.alignBotPrimaryAgentId(bot, rawThreads);
     const avatarDataUri =
-      bot.avatar.kind === "image" ? this.botStore.readAvatarDataUri(bot.id) : null;
+      alignedBot.avatar.kind === "image" ? this.botStore.readAvatarDataUri(alignedBot.id) : null;
 
     let liveStates = agentStates;
     if (!liveStates && paseo?.agents?.list && rawThreads.length > 0) {
@@ -851,7 +1029,7 @@ export class BotRuntime {
     }
 
     const evaluated = this.evaluateThreadsAndRuntimeStatus(
-      bot,
+      alignedBot,
       actorMemberId,
       rawThreads,
       liveStates,
@@ -864,7 +1042,7 @@ export class BotRuntime {
         : undefined);
 
     return {
-      bot,
+      bot: alignedBot,
       hostId: this.getHostId(),
       avatarDataUri,
       status: evaluated.status,
@@ -881,7 +1059,7 @@ export class BotRuntime {
           }
         : {}),
       threads: evaluated.threads,
-      canEdit: canMemberEditBot(bot, actorMemberId),
+      canEdit: canMemberEditBot(alignedBot, actorMemberId),
     };
   }
 
@@ -1724,21 +1902,55 @@ export class BotRuntime {
   }
 
   handleManagedAgentArchived(agentId: string, archivedAt?: string): void {
-    const archivedThread = this.memoryStore.markThreadArchivedByAgentId(agentId, archivedAt);
-    if (!archivedThread) return;
-    const bot = this.botStore.getBot(archivedThread.botId);
-    if (bot && bot.primaryAgentId === agentId) {
-      const remaining = this.memoryStore.listThreads(bot.id);
-      const nextPrimary = remaining[0] ?? null;
-      if (nextPrimary) {
-        this.memoryStore.promotePrimaryThread(bot.id, nextPrimary.threadId);
-      }
-      this.botStore.upsertBot({
-        ...bot,
-        primaryAgentId: nextPrimary ? nextPrimary.agentId : null,
-        updatedAt: new Date().toISOString(),
-      });
+    const existing = this.memoryStore.getThreadByAgentId(agentId);
+    if (!existing) return;
+    const bot = this.botStore.getBot(existing.botId);
+    const forceFallback = Boolean(bot && bot.primaryAgentId === agentId);
+    const res = this.memoryStore.markThreadArchivedByAgentIdWithFallback(
+      agentId,
+      archivedAt,
+      forceFallback,
+    );
+    if (!res.thread) return;
+    if (bot && (res.wasPrimary || bot.primaryAgentId === agentId)) {
+      this.syncBotPrimaryAgentId(bot.id, res.nextPrimary ? res.nextPrimary.agentId : null);
     }
+  }
+
+  handleManagedThreadDeleted(
+    botId: string,
+    threadId: string,
+  ): {
+    deleted: boolean;
+    wasPrimary: boolean;
+    deletedThread: BotThreadSummary | null;
+    nextPrimary: BotThreadSummary | null;
+  } {
+    const existing = this.memoryStore.getThread(threadId);
+    const bot = this.botStore.getBot(botId);
+    const wasRegistryPrimary = Boolean(existing && bot && bot.primaryAgentId === existing.agentId);
+    const res = this.memoryStore.deleteThreadWithPrimaryFallback(botId, threadId);
+    if (!res.deleted) {
+      return res;
+    }
+    let nextPrimary = res.nextPrimary;
+    if (bot && (res.wasPrimary || wasRegistryPrimary)) {
+      if (!nextPrimary) {
+        const activePrimary = this.memoryStore.listThreads(bot.id).find((t) => t.isPrimary) ?? null;
+        if (activePrimary) {
+          nextPrimary = activePrimary;
+        } else {
+          const fallback = this.memoryStore.findFallbackPrimaryThread(bot.id);
+          if (fallback) {
+            nextPrimary = this.memoryStore.setPrimaryThread(bot.id, fallback.threadId, {
+              requireHuman: true,
+            }).thread;
+          }
+        }
+      }
+      this.syncBotPrimaryAgentId(bot.id, nextPrimary ? nextPrimary.agentId : null);
+    }
+    return { ...res, nextPrimary };
   }
 
   async reconcileArchivedThreads(
@@ -1760,14 +1972,13 @@ export class BotRuntime {
         }
         continue;
       }
-      if (!paseo.agents?.ref) continue;
-      const refreshed = await paseo.agents
-        .ref(thread.agentId)
-        .refresh()
-        .catch(() => null);
-      const archivedAt = refreshed?.agent?.archivedAt ?? null;
-      if (typeof archivedAt === "string" && archivedAt.trim().length > 0) {
-        this.handleManagedAgentArchived(thread.agentId, archivedAt);
+      const refreshState = await this.inspectManagedAgentRefreshState(thread.agentId, paseo);
+      if (refreshState.deleted) {
+        this.handleManagedAgentArchived(thread.agentId, new Date().toISOString());
+        continue;
+      }
+      if (refreshState.archivedAt) {
+        this.handleManagedAgentArchived(thread.agentId, refreshState.archivedAt);
       }
     }
     return liveMap;
@@ -1902,23 +2113,26 @@ export class BotRuntime {
     });
     const knowledgeDocs = this.listAccessibleKnowledgeDocs(bot);
     const rawThreads = this.memoryStore.listThreads(bot.id);
+    const alignedBot = this.alignBotPrimaryAgentId(bot, rawThreads);
     const evaluated = this.evaluateThreadsAndRuntimeStatus(
-      bot,
+      alignedBot,
       input.actorMemberId,
       rawThreads,
       liveStates,
     );
-    const archivedThreads = this.memoryStore.listArchivedThreads(bot.id);
-    const evolutionProposals = this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 });
-    const { summaries: skills } = resolveBotSkills(bot, this.botStore, this.hostSkillRoots);
+    const archivedThreads = this.memoryStore.listArchivedThreads(alignedBot.id);
+    const evolutionProposals = this.memoryStore.listEvolutionProposals(alignedBot.id, {
+      limit: 30,
+    });
+    const { summaries: skills } = resolveBotSkills(alignedBot, this.botStore, this.hostSkillRoots);
     const scheduler = this.getScheduler?.() ?? null;
-    const guardrailStatus = scheduler ? scheduler.getGuardrailStatus(bot) : undefined;
-    const recentRuns = this.memoryStore.listTriggerRuns(bot.id, 25);
+    const guardrailStatus = scheduler ? scheduler.getGuardrailStatus(alignedBot) : undefined;
+    const recentRuns = this.memoryStore.listTriggerRuns(alignedBot.id, 25);
 
     return {
-      bot,
+      bot: alignedBot,
       hostId: this.getHostId(),
-      canEdit: canMemberEditBot(bot, input.actorMemberId),
+      canEdit: canMemberEditBot(alignedBot, input.actorMemberId),
       soulMarkdown,
       agentsMarkdown,
       agentsIsDefault,
@@ -2471,7 +2685,8 @@ export class BotRuntime {
     }
 
     const remainingActive = this.memoryStore.listThreads(bot.id);
-    const isPrimary = remainingActive.length === 0 || archivedSourcePrimary;
+    const hasActivePrimary = remainingActive.some((t) => t.isPrimary);
+    const isPrimary = archivedSourcePrimary || !hasActivePrimary;
     const thread: BotThreadSummary = {
       threadId,
       botId: bot.id,
@@ -2486,13 +2701,7 @@ export class BotRuntime {
     };
     this.memoryStore.upsertThread(thread);
     if (isPrimary) {
-      this.memoryStore.promotePrimaryThread(bot.id, threadId);
-      const latestBot = this.botStore.getBot(bot.id) ?? bot;
-      this.botStore.upsertBot({
-        ...latestBot,
-        primaryAgentId: agentId,
-        updatedAt: now,
-      });
+      this.syncBotPrimaryAgentId(bot.id, agentId, now);
     }
     return { ok: true, thread };
   }
@@ -2512,8 +2721,26 @@ export class BotRuntime {
       throw new Error(`Thread '${input.threadId}' not found on bot '${bot.id}'`);
     }
 
-    if (input.syncWritePolicyMode === true) {
+    if (input.syncWritePolicyMode === true || input.setPrimary === true) {
       this.assertCanEdit(bot, input.actorMemberId);
+    }
+
+    if (input.setPrimary === true) {
+      if (input.archived === true || thread.archivedAt) {
+        throw new Error("Cannot set an archived thread as primary");
+      }
+      if (resolveBotThreadKind(thread) !== "human") {
+        throw new Error("Only active human threads can be set as primary");
+      }
+      const refreshState = await this.inspectManagedAgentRefreshState(thread.agentId, paseo);
+      if (refreshState.archivedAt) {
+        this.handleManagedAgentArchived(thread.agentId, refreshState.archivedAt);
+        throw new Error("Cannot set an archived thread as primary");
+      }
+      if (refreshState.deleted) {
+        this.handleManagedAgentArchived(thread.agentId, new Date().toISOString());
+        throw new Error("Cannot set a deleted or archived thread as primary");
+      }
     }
 
     if (input.title !== undefined) {
@@ -2532,20 +2759,77 @@ export class BotRuntime {
       thread = this.memoryStore.setThreadPinned(thread.threadId, input.pinned) ?? thread;
     }
 
-    if (input.archived === true && !thread.archivedAt) {
-      thread = this.memoryStore.setThreadArchived(thread.threadId, true, "user") ?? thread;
-      const latestBot = this.botStore.getBot(bot.id) ?? bot;
-      if (latestBot.primaryAgentId === thread.agentId) {
-        const remaining = this.memoryStore.listThreads(bot.id);
-        const nextPrimary = remaining[0] ?? null;
-        if (nextPrimary) {
-          this.memoryStore.promotePrimaryThread(bot.id, nextPrimary.threadId);
+    if (input.setPrimary === true) {
+      const promoted = this.memoryStore.setPrimaryThread(bot.id, thread.threadId, {
+        requireHuman: true,
+      });
+      thread = promoted.thread;
+      try {
+        this.syncBotPrimaryAgentId(bot.id, thread.agentId);
+      } catch (err) {
+        if (
+          promoted.previousPrimaryThreadId &&
+          promoted.previousPrimaryThreadId !== promoted.thread.threadId
+        ) {
+          try {
+            this.memoryStore.setPrimaryThread(bot.id, promoted.previousPrimaryThreadId, {
+              requireHuman: false,
+            });
+          } catch {
+            // Best-effort compensation rollback
+          }
         }
-        this.botStore.upsertBot({
-          ...latestBot,
-          primaryAgentId: nextPrimary ? nextPrimary.agentId : null,
-          updatedAt: new Date().toISOString(),
+        throw err;
+      }
+      try {
+        this.usageLedger?.recordAuditEvent({
+          category: "policy_change",
+          action: "bot.thread.set_primary",
+          riskLevel: "info",
+          actorSource: "plugin_rpc",
+          actorId: input.actorMemberId,
+          targetOwnerId: `bot:${bot.id}`,
+          targetOwnerName: bot.name,
+          agentId: thread.agentId,
+          summary: `Set thread '${thread.title}' (${thread.threadId}) as primary for bot '${bot.id}'`,
+          detail: JSON.stringify({
+            threadId: thread.threadId,
+            previousPrimaryThreadId: promoted.previousPrimaryThreadId,
+          }),
         });
+      } catch {
+        // Ignore audit persistence failure
+      }
+      if (
+        bot.scope === "team" &&
+        promoted.previousPrimaryThreadId !== thread.threadId &&
+        paseo?.agents?.ref
+      ) {
+        const reloadTargets = [thread.agentId];
+        if (promoted.previousPrimaryThreadId) {
+          const prevThread = this.memoryStore.getThread(promoted.previousPrimaryThreadId);
+          if (prevThread && !prevThread.archivedAt && prevThread.agentId !== thread.agentId) {
+            reloadTargets.push(prevThread.agentId);
+          }
+        }
+        await Promise.allSettled(
+          reloadTargets.map((agentId) => this.reloadManagedAgentIfIdle(agentId, paseo)),
+        );
+      }
+    } else if (input.archived === true && !thread.archivedAt) {
+      const latestBot = this.botStore.getBot(bot.id) ?? bot;
+      const archiveRes = this.memoryStore.archiveThreadWithPrimaryFallback({
+        botId: bot.id,
+        threadId: thread.threadId,
+        reason: "user",
+        forceFallback: latestBot.primaryAgentId === thread.agentId,
+      });
+      thread = archiveRes.thread ?? thread;
+      if (archiveRes.wasPrimary || latestBot.primaryAgentId === thread.agentId) {
+        this.syncBotPrimaryAgentId(
+          bot.id,
+          archiveRes.nextPrimary ? archiveRes.nextPrimary.agentId : null,
+        );
       }
     } else if (input.archived === false && thread.archivedAt) {
       if (thread.archivedReason === "paseo_archived") {
@@ -2554,15 +2838,14 @@ export class BotRuntime {
         );
       }
       thread = this.memoryStore.setThreadArchived(thread.threadId, false, "user") ?? thread;
-      const latestBot = this.botStore.getBot(bot.id) ?? bot;
-      if (!latestBot.primaryAgentId) {
-        this.memoryStore.promotePrimaryThread(bot.id, thread.threadId);
-        this.botStore.upsertBot({
-          ...latestBot,
-          primaryAgentId: thread.agentId,
-          updatedAt: new Date().toISOString(),
-        });
-        thread = this.memoryStore.getThread(thread.threadId) ?? thread;
+      const hasActivePrimary = this.memoryStore.listThreads(bot.id).some((t) => t.isPrimary);
+      if (!hasActivePrimary && resolveBotThreadKind(thread) === "human") {
+        thread = this.memoryStore.setPrimaryThread(bot.id, thread.threadId, {
+          requireHuman: true,
+        }).thread;
+        this.syncBotPrimaryAgentId(bot.id, thread.agentId);
+      } else if (!hasActivePrimary) {
+        this.syncBotPrimaryAgentId(bot.id, null);
       }
     }
 
@@ -2704,21 +2987,16 @@ export class BotRuntime {
     });
 
     if (archivedThreadIds.length > 0) {
-      const latestBot = this.botStore.getBot(bot.id) ?? bot;
       const remainingRaw = this.memoryStore.listThreads(bot.id);
-      const primaryStillActive = remainingRaw.some(
-        (t) => t.isPrimary || (latestBot.primaryAgentId && t.agentId === latestBot.primaryAgentId),
-      );
-      if (!primaryStillActive) {
-        const nextPrimary = remainingRaw[0] ?? null;
+      const activePrimary = remainingRaw.find((t) => t.isPrimary) ?? null;
+      if (!activePrimary) {
+        const nextPrimary = this.memoryStore.findFallbackPrimaryThread(bot.id);
         if (nextPrimary) {
-          this.memoryStore.promotePrimaryThread(bot.id, nextPrimary.threadId);
+          this.memoryStore.setPrimaryThread(bot.id, nextPrimary.threadId, { requireHuman: true });
         }
-        this.botStore.upsertBot({
-          ...latestBot,
-          primaryAgentId: nextPrimary ? nextPrimary.agentId : null,
-          updatedAt: new Date().toISOString(),
-        });
+        this.syncBotPrimaryAgentId(bot.id, nextPrimary ? nextPrimary.agentId : null);
+      } else {
+        this.syncBotPrimaryAgentId(bot.id, activePrimary.agentId);
       }
     }
 
@@ -2914,7 +3192,7 @@ export class BotRuntime {
     botId: string,
     text: string,
     paseo: PaseoApi | null | undefined,
-    options?: { schedule?: BotSchedule; threadId?: string | null },
+    options?: { schedule?: BotSchedule; threadId?: string | null; strictThreadId?: boolean },
   ): Promise<{ ok: boolean; threadId: string; agentId: string }> {
     const bot = this.botStore.getBot(botId);
     if (!bot) {
@@ -2927,19 +3205,32 @@ export class BotRuntime {
     const useDedicated =
       options?.schedule !== undefined &&
       (options.schedule.threadMode ?? "dedicated") === "dedicated";
-    const requestedThreadId =
-      options?.threadId &&
-      this.memoryStore.listThreads(bot.id).some((thr) => thr.threadId === options.threadId)
-        ? options.threadId
-        : undefined;
-    const thread = useDedicated
-      ? await this.ensureDedicatedScheduleThread(bot, options.schedule!, paseo)
-      : await this.ensureThreadAgent({
-          bot,
-          ...(requestedThreadId ? { requestedThreadId } : {}),
-          actorMemberId: bot.ownerMemberId,
-          paseo,
-        });
+    let thread: BotThreadSummary;
+    if (options?.strictThreadId && options.threadId) {
+      const matched = this.memoryStore
+        .listThreads(bot.id)
+        .find((thr) => thr.threadId === options.threadId);
+      if (!matched) {
+        throw new Error(
+          `Target thread '${options.threadId}' is archived or unavailable; skipped automated callback to avoid cross-routing`,
+        );
+      }
+      thread = matched;
+    } else {
+      const requestedThreadId =
+        options?.threadId &&
+        this.memoryStore.listThreads(bot.id).some((thr) => thr.threadId === options.threadId)
+          ? options.threadId
+          : undefined;
+      thread = useDedicated
+        ? await this.ensureDedicatedScheduleThread(bot, options.schedule!, paseo)
+        : await this.ensureThreadAgent({
+            bot,
+            ...(requestedThreadId ? { requestedThreadId } : {}),
+            actorMemberId: bot.ownerMemberId,
+            paseo,
+          });
+    }
     await this.sendMarkedTextWithQueueFallback(thread.agentId, text, paseo);
 
     const now = new Date().toISOString();
@@ -3023,9 +3314,14 @@ export class BotRuntime {
         `Summary:\n${(rawSummary ?? "(no summary)").slice(0, 1200)}`,
       ];
       try {
-        await this.sendAutomatedMessage(bot.id, lines.join("\n"), params.paseo, {
-          threadId: dispatch.sourceThreadId,
-        });
+        await this.sendAutomatedMessage(
+          bot.id,
+          lines.join("\n"),
+          params.paseo,
+          dispatch.sourceThreadId
+            ? { threadId: dispatch.sourceThreadId, strictThreadId: true }
+            : undefined,
+        );
         this.memoryStore.recordTriggerRun({
           runId: `run_${crypto.randomBytes(6).toString("hex")}`,
           botId: bot.id,
@@ -3100,9 +3396,14 @@ export class BotRuntime {
         "Summary: Target agent was closed or archived before completing its active turn.",
       ];
       try {
-        await this.sendAutomatedMessage(bot.id, lines.join("\n"), paseo, {
-          threadId: dispatch.sourceThreadId,
-        });
+        await this.sendAutomatedMessage(
+          bot.id,
+          lines.join("\n"),
+          paseo,
+          dispatch.sourceThreadId
+            ? { threadId: dispatch.sourceThreadId, strictThreadId: true }
+            : undefined,
+        );
         this.memoryStore.recordTriggerRun({
           runId: `run_${crypto.randomBytes(6).toString("hex")}`,
           botId: bot.id,
@@ -3113,8 +3414,16 @@ export class BotRuntime {
           ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
           createdAt: nowIso,
         });
-      } catch {
-        // Best-effort closed notification
+      } catch (err) {
+        this.memoryStore.recordTriggerRun({
+          runId: `run_${crypto.randomBytes(6).toString("hex")}`,
+          botId: bot.id,
+          source: "event",
+          triggerId,
+          status: "failed",
+          summary: (err instanceof Error ? err.message : String(err)).slice(0, 240),
+          createdAt: nowIso,
+        });
       }
     }
   }
@@ -3762,7 +4071,10 @@ export class BotRuntime {
 
     const memoryTools = allowTools
       ? this.memoryStore
-          .createBotMemoryTools(bot.id, bot.memoryPolicy, threadMemoryAccess)
+          .createBotMemoryTools(bot.id, bot.memoryPolicy, () => {
+            const liveBot = this.botStore.getBot(bot.id) ?? bot;
+            return this.resolveThreadMemoryAccess(liveBot, botMeta.threadId, reqAgentId);
+          })
           .filter((tool) => !disabledTools.has(tool.name))
       : [];
 

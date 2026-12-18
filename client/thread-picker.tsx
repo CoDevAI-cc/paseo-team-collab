@@ -17,12 +17,14 @@ export interface ThreadPickerBodyProps {
   activeThreadId: string | null;
   viewingArchivedThread: BotThreadSummary | null;
   isTeamBot: boolean;
+  canEdit?: boolean;
   busy: boolean;
   hasBatchArchive: boolean;
   resetSignal?: number;
   onSelectThread(thread: BotThreadSummary): void;
   onCreateThread(): void;
   onTogglePin(thread: BotThreadSummary): void;
+  onSetPrimaryThread?(thread: BotThreadSummary): void;
   onRenameThread(thread: BotThreadSummary): void;
   onArchiveThread(thread: BotThreadSummary): void;
   onBatchArchiveIds(threadIds: readonly string[]): void;
@@ -90,12 +92,14 @@ export function ThreadPickerBody({
   activeThreadId,
   viewingArchivedThread,
   isTeamBot,
+  canEdit = false,
   busy,
   hasBatchArchive,
   resetSignal = 0,
   onSelectThread,
   onCreateThread,
   onTogglePin,
+  onSetPrimaryThread,
   onRenameThread,
   onArchiveThread,
   onBatchArchiveIds,
@@ -106,6 +110,7 @@ export function ThreadPickerBody({
   const [query, setQuery] = useState("");
   const [multiSelect, setMultiSelect] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [expandedMenuThreadId, setExpandedMenuThreadId] = useState<string | null>(null);
   const [delegationCollapsedOverride, setDelegationCollapsedOverride] = useState<boolean | null>(
     null,
   );
@@ -115,6 +120,7 @@ export function ThreadPickerBody({
     setQuery("");
     setMultiSelect(false);
     setSelectedIds([]);
+    setExpandedMenuThreadId(null);
     setDelegationCollapsedOverride(null);
     setScheduleCollapsedOverride(null);
   }, [resetSignal]);
@@ -178,6 +184,10 @@ export function ThreadPickerBody({
     }
     const showCreator = Boolean((isTeamBot || thr.createdByMemberId) && thr.createdByMemberId);
     const pendingCount = thr.pendingPermissions ?? 0;
+    const isMenuExpanded = !multiSelect && expandedMenuThreadId === thr.threadId;
+    const canManagePrimary = Boolean(
+      canEdit && onSetPrimaryThread && !thr.archivedAt && kind === "human",
+    );
 
     let rowBorderColor = theme.colors.border;
     let rowBackground = theme.colors.surface1;
@@ -193,153 +203,234 @@ export function ThreadPickerBody({
       <View
         key={thr.threadId}
         style={[
-          styles.rowOuter,
+          styles.rowCard,
           {
             backgroundColor: rowBackground,
             borderColor: rowBorderColor,
           },
         ]}
       >
-        {multiSelect ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`select:${thr.threadId}`}
-            disabled={busy || thr.isPrimary}
-            onPress={() => toggleSelectId(thr.threadId)}
-            style={[
-              styles.checkboxBtn,
-              {
-                borderColor: isChecked ? theme.colors.accent : theme.colors.border,
-                backgroundColor: isChecked ? theme.colors.accent : theme.colors.surface0,
-                opacity: thr.isPrimary ? 0.35 : 1,
-              },
-            ]}
-          >
-            {isChecked ? <Icon name="Check" size={11} color="#ffffff" /> : null}
-          </Pressable>
-        ) : null}
-
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={thr.title}
-          disabled={multiSelect && thr.isPrimary}
-          onPress={() => {
-            if (multiSelect) {
-              if (!thr.isPrimary) {
-                toggleSelectId(thr.threadId);
-              }
-              return;
-            }
-            onSelectThread(thr);
-          }}
-          style={styles.rowMain}
-        >
-          <View style={styles.rowTitleLine}>
-            {dotColor ? <View style={[styles.statusDot, { backgroundColor: dotColor }]} /> : null}
-            {thr.pinnedAt ? <Icon name="Pin" size={11} color={theme.colors.accent} /> : null}
-            <Text
-              numberOfLines={1}
+        <View style={styles.rowOuter}>
+          {multiSelect ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`select:${thr.threadId}`}
+              disabled={busy || thr.isPrimary}
+              onPress={() => toggleSelectId(thr.threadId)}
               style={[
-                styles.rowTitleText,
+                styles.checkboxBtn,
                 {
-                  color: theme.colors.foreground,
-                  fontWeight: isSelectedActive ? "600" : "500",
+                  borderColor: isChecked ? theme.colors.accent : theme.colors.border,
+                  backgroundColor: isChecked ? theme.colors.accent : theme.colors.surface0,
+                  opacity: thr.isPrimary ? 0.35 : 1,
                 },
               ]}
             >
-              {thr.title}
-            </Text>
-          </View>
+              {isChecked ? <Icon name="Check" size={11} color="#ffffff" /> : null}
+            </Pressable>
+          ) : null}
 
-          <View style={styles.rowMetaLine}>
-            {thr.isPrimary ? (
-              <View
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={thr.title}
+            disabled={multiSelect && thr.isPrimary}
+            onPress={() => {
+              if (multiSelect) {
+                if (!thr.isPrimary) {
+                  toggleSelectId(thr.threadId);
+                }
+                return;
+              }
+              setExpandedMenuThreadId(null);
+              onSelectThread(thr);
+            }}
+            style={styles.rowMain}
+          >
+            <View style={styles.rowTitleLine}>
+              {dotColor ? <View style={[styles.statusDot, { backgroundColor: dotColor }]} /> : null}
+              {thr.pinnedAt ? <Icon name="Pin" size={11} color={theme.colors.accent} /> : null}
+              <Text
+                numberOfLines={1}
                 style={[
-                  styles.metaTag,
-                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                ]}
-              >
-                <Text style={[styles.metaTagText, { color: theme.colors.accent }]}>
-                  {t("bots.threadPrimaryBadge")}
-                </Text>
-              </View>
-            ) : null}
-            {isDelegationSettled ? (
-              <View
-                style={[
-                  styles.metaTag,
-                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                ]}
-              >
-                <Text style={[styles.metaTagText, { color: theme.colors.foregroundMuted }]}>
-                  {t("bots.threadSettledBadge")}
-                </Text>
-              </View>
-            ) : null}
-            {pendingCount > 0 ? (
-              <View
-                style={[
-                  styles.metaTag,
+                  styles.rowTitleText,
                   {
-                    backgroundColor: theme.colors.surface0,
-                    borderColor: theme.colors.statusWarning,
+                    color: theme.colors.foreground,
+                    fontWeight: isSelectedActive ? "600" : "500",
                   },
                 ]}
               >
-                <Text style={[styles.metaTagText, { color: theme.colors.statusWarning }]}>
-                  {t("bots.threadPendingPermPill", { count: pendingCount })}
-                </Text>
-              </View>
-            ) : null}
-            {showCreator && thr.createdByMemberId ? (
-              <Text
-                numberOfLines={1}
-                style={[styles.metaText, { color: theme.colors.foregroundMuted }]}
-              >
-                @{thr.createdByMemberId}
+                {thr.title}
               </Text>
-            ) : null}
-            {relTime ? (
-              <Text style={[styles.metaText, { color: theme.colors.foregroundMuted }]}>
-                {relTime}
-              </Text>
-            ) : null}
-          </View>
-        </Pressable>
+            </View>
 
-        {!multiSelect ? (
-          <View style={styles.rowActions}>
+            <View style={styles.rowMetaLine}>
+              {thr.isPrimary ? (
+                <View
+                  style={[
+                    styles.metaTag,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <Text style={[styles.metaTagText, { color: theme.colors.accent }]}>
+                    {t("bots.threadPrimaryBadge")}
+                  </Text>
+                </View>
+              ) : null}
+              {isDelegationSettled ? (
+                <View
+                  style={[
+                    styles.metaTag,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <Text style={[styles.metaTagText, { color: theme.colors.foregroundMuted }]}>
+                    {t("bots.threadSettledBadge")}
+                  </Text>
+                </View>
+              ) : null}
+              {pendingCount > 0 ? (
+                <View
+                  style={[
+                    styles.metaTag,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.statusWarning,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.metaTagText, { color: theme.colors.statusWarning }]}>
+                    {t("bots.threadPendingPermPill", { count: pendingCount })}
+                  </Text>
+                </View>
+              ) : null}
+              {showCreator && thr.createdByMemberId ? (
+                <Text
+                  numberOfLines={1}
+                  style={[styles.metaText, { color: theme.colors.foregroundMuted }]}
+                >
+                  @{thr.createdByMemberId}
+                </Text>
+              ) : null}
+              {relTime ? (
+                <Text style={[styles.metaText, { color: theme.colors.foregroundMuted }]}>
+                  {relTime}
+                </Text>
+              ) : null}
+            </View>
+          </Pressable>
+
+          {!multiSelect ? (
+            <View style={styles.rowActions}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={
+                  thr.pinnedAt ? t("bots.threadUnpinAction") : t("bots.threadPinAction")
+                }
+                disabled={busy}
+                hitSlop={4}
+                onPress={() => onTogglePin(thr)}
+                style={[
+                  styles.iconActionBtn,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: thr.pinnedAt ? theme.colors.accent : theme.colors.border,
+                    opacity: busy ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Icon
+                  name="Pin"
+                  size={11}
+                  color={thr.pinnedAt ? theme.colors.accent : theme.colors.foregroundMuted}
+                />
+              </Pressable>
+              <Pressable
+                testID={`thread-row-more-${thr.threadId}`}
+                accessibilityRole="button"
+                accessibilityLabel={t("bots.threadRowMoreA11y", { title: thr.title })}
+                accessibilityState={{ expanded: isMenuExpanded }}
+                disabled={busy}
+                hitSlop={4}
+                onPress={() =>
+                  setExpandedMenuThreadId((prev) => (prev === thr.threadId ? null : thr.threadId))
+                }
+                style={[
+                  styles.iconActionBtn,
+                  {
+                    backgroundColor: isMenuExpanded ? theme.colors.surface2 : theme.colors.surface0,
+                    borderColor: isMenuExpanded ? theme.colors.accent : theme.colors.border,
+                    opacity: busy ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Icon
+                  name="MoreHorizontal"
+                  size={12}
+                  color={isMenuExpanded ? theme.colors.accent : theme.colors.foregroundMuted}
+                />
+              </Pressable>
+            </View>
+          ) : null}
+        </View>
+
+        {isMenuExpanded ? (
+          <View style={[styles.rowExpandedActions, { borderTopColor: theme.colors.border }]}>
+            {canManagePrimary ? (
+              <Pressable
+                testID={`thread-set-primary-${thr.threadId}`}
+                accessibilityRole="button"
+                accessibilityLabel={
+                  thr.isPrimary
+                    ? t("bots.threadAlreadyPrimaryLabel")
+                    : t("bots.threadSetPrimaryAction")
+                }
+                accessibilityState={{ disabled: busy || thr.isPrimary }}
+                disabled={busy || thr.isPrimary}
+                onPress={() => {
+                  if (thr.isPrimary) return;
+                  setExpandedMenuThreadId(null);
+                  onSetPrimaryThread?.(thr);
+                }}
+                style={[
+                  styles.expandedActionBtn,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: thr.isPrimary ? theme.colors.border : theme.colors.accent,
+                    opacity: busy || thr.isPrimary ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Icon
+                  name="Sparkles"
+                  size={11}
+                  color={thr.isPrimary ? theme.colors.foregroundMuted : theme.colors.accent}
+                />
+                <Text
+                  style={[
+                    styles.expandedActionText,
+                    {
+                      color: thr.isPrimary ? theme.colors.foregroundMuted : theme.colors.foreground,
+                    },
+                  ]}
+                >
+                  {thr.isPrimary
+                    ? t("bots.threadAlreadyPrimaryLabel")
+                    : t("bots.threadSetPrimaryAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+
             <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={
-                thr.pinnedAt ? t("bots.threadUnpinAction") : t("bots.threadPinAction")
-              }
-              disabled={busy}
-              hitSlop={4}
-              onPress={() => onTogglePin(thr)}
-              style={[
-                styles.iconActionBtn,
-                {
-                  backgroundColor: theme.colors.surface0,
-                  borderColor: thr.pinnedAt ? theme.colors.accent : theme.colors.border,
-                  opacity: busy ? 0.5 : 1,
-                },
-              ]}
-            >
-              <Icon
-                name="Pin"
-                size={11}
-                color={thr.pinnedAt ? theme.colors.accent : theme.colors.foregroundMuted}
-              />
-            </Pressable>
-            <Pressable
+              testID={`thread-rename-${thr.threadId}`}
               accessibilityRole="button"
               accessibilityLabel={t("bots.renameThreadAction")}
               disabled={busy}
-              hitSlop={4}
-              onPress={() => onRenameThread(thr)}
+              onPress={() => {
+                setExpandedMenuThreadId(null);
+                onRenameThread(thr);
+              }}
               style={[
-                styles.iconActionBtn,
+                styles.expandedActionBtn,
                 {
                   backgroundColor: theme.colors.surface0,
                   borderColor: theme.colors.border,
@@ -348,15 +439,22 @@ export function ThreadPickerBody({
               ]}
             >
               <Icon name="Pencil" size={11} color={theme.colors.foregroundMuted} />
+              <Text style={[styles.expandedActionText, { color: theme.colors.foreground }]}>
+                {t("bots.renameThreadAction")}
+              </Text>
             </Pressable>
+
             <Pressable
+              testID={`thread-archive-${thr.threadId}`}
               accessibilityRole="button"
               accessibilityLabel={t("bots.archiveThreadAction")}
               disabled={busy}
-              hitSlop={4}
-              onPress={() => onArchiveThread(thr)}
+              onPress={() => {
+                setExpandedMenuThreadId(null);
+                onArchiveThread(thr);
+              }}
               style={[
-                styles.iconActionBtn,
+                styles.expandedActionBtn,
                 {
                   backgroundColor: theme.colors.surface0,
                   borderColor: theme.colors.border,
@@ -364,7 +462,10 @@ export function ThreadPickerBody({
                 },
               ]}
             >
-              <Icon name="Archive" size={11} color={theme.colors.foregroundMuted} />
+              <Icon name="Archive" size={11} color={theme.colors.statusWarning} />
+              <Text style={[styles.expandedActionText, { color: theme.colors.statusWarning }]}>
+                {t("bots.archiveThreadAction")}
+              </Text>
             </Pressable>
           </View>
         ) : null}
@@ -426,6 +527,7 @@ export function ThreadPickerBody({
             accessibilityRole="button"
             disabled={busy}
             onPress={() => {
+              setExpandedMenuThreadId(null);
               setMultiSelect((prev) => {
                 if (prev) {
                   setSelectedIds([]);
@@ -721,14 +823,38 @@ const styles = StyleSheet.create({
   groupList: {
     gap: 6,
   },
-  rowOuter: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
+  rowCard: {
     borderWidth: 1,
     borderRadius: 8,
     paddingHorizontal: 10,
     paddingVertical: 8,
+    gap: 8,
+  },
+  rowOuter: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  rowExpandedActions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    borderTopWidth: 1,
+    paddingTop: 7,
+  },
+  expandedActionBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  expandedActionText: {
+    fontSize: 11,
+    fontWeight: "500",
   },
   checkboxBtn: {
     width: 18,

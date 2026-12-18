@@ -32,11 +32,13 @@ import {
   normalizeMemberPrefsKey,
   parsePrimaryBotDockKey,
   renderNamingTemplate,
+  resolveBotThreadKind,
   sanitizeAllowedDelegateBotIds,
   type BotGraphViewMode,
   type BotRuntimeSummary,
   type BotTaskListCounts,
   type BotTaskRecord,
+  type BotThreadSummary,
   type MemberSyncedPreferences,
 } from "../shared/contracts";
 import {
@@ -428,7 +430,17 @@ export function initShowcaseHostRegistry(): void {
     const usage = buildShowcaseUsageOutput(hostId);
     const audit = buildShowcaseAuditOutput(hostId);
     let previewBots: BotRuntimeSummary[] = SHOWCASE_BOTS.filter((b) => b.hostId === hostId).map(
-      (b) => ({ ...b, bot: { ...b.bot } }),
+      (b) => ({
+        ...b,
+        bot: { ...b.bot },
+        threads: b.threads.map((thr) => ({ ...thr })),
+      }),
+    );
+    const previewArchivedByBot = new Map<string, BotThreadSummary[]>(
+      previewBots.map((b) => [
+        b.bot.id,
+        (buildShowcaseBotBrain(b.bot.id).archivedThreads ?? []).map((thr) => ({ ...thr })),
+      ]),
     );
     const hostBotIds = new Set(previewBots.map((b) => b.bot.id));
     let previewTasks: BotTaskRecord[] = SHOWCASE_BOT_TASKS.filter((t) =>
@@ -971,7 +983,19 @@ export function initShowcaseHostRegistry(): void {
         });
         return { ok: true, created: true, summary: saved };
       },
-      readBotBrain: async (input) => buildShowcaseBotBrain(input.botId),
+      readBotBrain: async (input) => {
+        const base = buildShowcaseBotBrain(input.botId);
+        const liveSummary = previewBots.find((b) => b.bot.id === input.botId);
+        if (!liveSummary) {
+          return base;
+        }
+        return {
+          ...base,
+          bot: liveSummary.bot,
+          threads: liveSummary.threads,
+          archivedThreads: previewArchivedByBot.get(input.botId) ?? base.archivedThreads ?? [],
+        };
+      },
       saveBotBrain: async (input) => {
         const brain = buildShowcaseBotBrain(input.botId);
         return {
@@ -1184,30 +1208,113 @@ export function initShowcaseHostRegistry(): void {
       },
       testBotWebhook: async () => ({ ok: true, statusCode: 200, error: null }),
       updateBotThread: async (input) => {
-        const brain = buildShowcaseBotBrain(input.botId);
         const nowIso = new Date().toISOString();
-        const all = [...brain.threads, ...(brain.archivedThreads ?? [])];
-        const target = all.find((t) => t.threadId === input.threadId) ?? brain.threads[0]!;
-        const updated = {
-          ...target,
+        const liveBot = previewBots.find((b) => b.bot.id === input.botId) ?? null;
+        const baseBrain = buildShowcaseBotBrain(input.botId);
+        let activeList: BotThreadSummary[] = liveBot
+          ? liveBot.threads.map((t) => ({ ...t }))
+          : baseBrain.threads.map((t) => ({ ...t }));
+        let archivedList: BotThreadSummary[] = (
+          previewArchivedByBot.get(input.botId) ??
+          baseBrain.archivedThreads ??
+          []
+        ).map((t) => ({ ...t }));
+
+        const existingTarget =
+          activeList.find((t) => t.threadId === input.threadId) ??
+          archivedList.find((t) => t.threadId === input.threadId) ??
+          activeList[0];
+        if (!existingTarget) {
+          throw new Error(`Thread '${input.threadId}' not found on bot '${input.botId}'`);
+        }
+
+        if (input.setPrimary === true) {
+          if (input.archived === true || existingTarget.archivedAt) {
+            throw new Error("Cannot set an archived thread as primary");
+          }
+          if (resolveBotThreadKind(existingTarget) !== "human") {
+            throw new Error("Only active human threads can be set as primary");
+          }
+        }
+
+        let updated: BotThreadSummary = {
+          ...existingTarget,
           ...(input.title !== undefined
             ? { title: input.title, titleSource: "user" as const }
             : {}),
           ...(input.pinned !== undefined ? { pinnedAt: input.pinned ? nowIso : null } : {}),
-          ...(input.archived === true
-            ? { archivedAt: nowIso, archivedReason: "user" as const }
-            : {}),
-          ...(input.archived === false ? { archivedAt: null, archivedReason: null } : {}),
         };
+
+        let nextPrimaryAgentId = liveBot?.bot.primaryAgentId ?? baseBrain.bot.primaryAgentId;
+
+        if (input.setPrimary === true) {
+          updated = { ...updated, isPrimary: true };
+          activeList = activeList.map((t) =>
+            t.threadId === updated.threadId ? updated : { ...t, isPrimary: false },
+          );
+          nextPrimaryAgentId = updated.agentId;
+        } else if (input.archived === true && !updated.archivedAt) {
+          const wasPrimary = updated.isPrimary || nextPrimaryAgentId === updated.agentId;
+          updated = {
+            ...updated,
+            archivedAt: nowIso,
+            archivedReason: "user",
+            isPrimary: false,
+          };
+          activeList = activeList.filter((t) => t.threadId !== updated.threadId);
+          archivedList = [updated, ...archivedList.filter((t) => t.threadId !== updated.threadId)];
+          if (wasPrimary) {
+            const fallback = [...activeList]
+              .filter((t) => resolveBotThreadKind(t) === "human")
+              .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt))[0];
+            if (fallback) {
+              activeList = activeList.map((t) =>
+                t.threadId === fallback.threadId ? { ...t, isPrimary: true } : t,
+              );
+              nextPrimaryAgentId = fallback.agentId;
+            } else {
+              nextPrimaryAgentId = null;
+            }
+          }
+        } else if (input.archived === false && updated.archivedAt) {
+          const hasPrimary = activeList.some((t) => t.isPrimary);
+          const promoteRestored = !hasPrimary && resolveBotThreadKind(updated) === "human";
+          updated = {
+            ...updated,
+            archivedAt: null,
+            archivedReason: null,
+            isPrimary: promoteRestored,
+          };
+          archivedList = archivedList.filter((t) => t.threadId !== updated.threadId);
+          activeList = [updated, ...activeList];
+          if (promoteRestored) {
+            nextPrimaryAgentId = updated.agentId;
+          }
+        } else if (!updated.archivedAt) {
+          activeList = activeList.map((t) => (t.threadId === updated.threadId ? updated : t));
+        } else {
+          archivedList = archivedList.map((t) => (t.threadId === updated.threadId ? updated : t));
+        }
+
+        if (liveBot) {
+          upsertPreviewBot({
+            ...liveBot,
+            bot: {
+              ...liveBot.bot,
+              primaryAgentId: nextPrimaryAgentId,
+              updatedAt: nowIso,
+            },
+            threads: activeList,
+            activeThreadCount: activeList.length,
+          });
+          previewArchivedByBot.set(input.botId, archivedList);
+        }
+
         return {
           ok: true,
           thread: updated,
-          activeThreads: brain.threads
-            .map((t) => (t.threadId === updated.threadId ? updated : t))
-            .filter((t) => !t.archivedAt),
-          archivedThreads: (brain.archivedThreads ?? []).filter(
-            (t) => t.threadId !== updated.threadId,
-          ),
+          activeThreads: activeList,
+          archivedThreads: archivedList,
         };
       },
       batchArchiveBotThreads: async (input) => {
