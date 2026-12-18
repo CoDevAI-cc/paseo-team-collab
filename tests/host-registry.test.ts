@@ -662,6 +662,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
+      botGraphShowHistory30d: true,
       languageOverride: "auto",
     });
 
@@ -1159,6 +1160,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
+      botGraphShowHistory30d: true,
       languageOverride: "auto",
     };
     const saveHistory: Array<{ revision: string; memberId: string | null | undefined }> = [];

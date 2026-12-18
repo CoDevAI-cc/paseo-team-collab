@@ -14,6 +14,7 @@ import {
   BotTaskRequesterKindSchema,
   BotTaskStatusSchema,
 } from "./bot-tasks.js";
+import { BotGraphTaskFlowPayloadSchema, BotGraphTopologyPayloadSchema } from "./bot-graph-model.js";
 import {
   BotAttachmentRoleSchema,
   BotAutoAttachModeSchema,
@@ -1030,3 +1031,29 @@ export const teamCollabBotsTasksEventsSubscription = defineSubscription({
 export type TeamCollabBotsTasksEventsSubscriptionEvent = z.infer<
   typeof teamCollabBotsTasksEventsSubscription.event
 >;
+
+export const teamCollabBotsTopologyRpc = defineRpc({
+  name: "team_collab.bots.topology.request",
+  input: z
+    .object({
+      actorMemberId: ActorMemberIdInput,
+      includeHistory30d: z.boolean().optional().default(true),
+      focusRootTaskId: BotTaskIdSchema.nullable().optional(),
+    })
+    .optional()
+    .default({ includeHistory30d: true }),
+  output: BotGraphTopologyPayloadSchema,
+});
+export type TeamCollabBotsTopologyInput = z.infer<typeof teamCollabBotsTopologyRpc.input>;
+export type TeamCollabBotsTopologyOutput = z.infer<typeof teamCollabBotsTopologyRpc.output>;
+
+export const teamCollabBotsTaskFlowRpc = defineRpc({
+  name: "team_collab.bots.task_flow.request",
+  input: z.object({
+    actorMemberId: ActorMemberIdInput,
+    rootTaskId: BotTaskIdSchema,
+  }),
+  output: BotGraphTaskFlowPayloadSchema,
+});
+export type TeamCollabBotsTaskFlowInput = z.infer<typeof teamCollabBotsTaskFlowRpc.input>;
+export type TeamCollabBotsTaskFlowOutput = z.infer<typeof teamCollabBotsTaskFlowRpc.output>;

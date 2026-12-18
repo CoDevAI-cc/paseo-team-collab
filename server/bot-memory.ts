@@ -3602,6 +3602,111 @@ export class BotMemoryStore {
     return rows.map((r) => this.mapTaskEventRow(r)).reverse();
   }
 
+  listTasksByRootTaskId(rootTaskId: string, limit = 500): BotTaskDbRow[] {
+    if (this.closed || !rootTaskId.trim()) return [];
+    const bounded = Math.max(1, Math.min(500, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_tasks
+         WHERE root_task_id = ?
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT ?`,
+      )
+      .all(rootTaskId.trim(), bounded) as Record<string, unknown>[];
+    return rows.map((r) => this.mapBotTaskRow(r));
+  }
+
+  listRecentTasksForBots(botIds: readonly string[], sinceIso: string, limit = 500): BotTaskDbRow[] {
+    if (this.closed || botIds.length === 0) return [];
+    const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return [];
+    const bounded = Math.max(1, Math.min(500, Math.floor(limit)));
+    const placeholders = unique.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_tasks
+         WHERE owner_bot_id IN (${placeholders})
+           AND (status IN ('pending', 'in_progress', 'waiting', 'blocked') OR updated_at >= ?)
+         ORDER BY updated_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(...unique, sinceIso, bounded) as Record<string, unknown>[];
+    return rows.map((r) => this.mapBotTaskRow(r));
+  }
+
+  listRecentDelegationsForGraph(
+    botIds: readonly string[],
+    sinceIso: string,
+    limit = 200,
+  ): BotDelegationRecord[] {
+    if (this.closed || botIds.length === 0) return [];
+    const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return [];
+    const bounded = Math.max(1, Math.min(500, Math.floor(limit)));
+    const placeholders = unique.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT ${DELEGATION_SELECT_COLS}
+         FROM bot_delegations
+         WHERE (bot_id IN (${placeholders}) OR caller_bot_id IN (${placeholders}))
+           AND (
+             status IN ('running', 'waiting_permission', 'needs_input')
+             OR COALESCE(completed_at, updated_at, created_at) >= ?
+           )
+         ORDER BY COALESCE(completed_at, updated_at, created_at) DESC
+         LIMIT ?`,
+      )
+      .all(...unique, ...unique, sinceIso, bounded) as BotDelegationRow[];
+    return rows.map((row) => this.mapDelegationRow(row));
+  }
+
+  listRecentTaskEventsForBots(
+    botIds: readonly string[],
+    sinceIso: string,
+    limit = 300,
+  ): BotTaskEvent[] {
+    if (this.closed || botIds.length === 0) return [];
+    const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return [];
+    const bounded = Math.max(1, Math.min(500, Math.floor(limit)));
+    const placeholders = unique.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_task_events
+         WHERE (from_bot_id IN (${placeholders}) OR to_bot_id IN (${placeholders}))
+           AND created_at >= ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(...unique, ...unique, sinceIso, bounded) as Record<string, unknown>[];
+    return rows.map((r) => this.mapTaskEventRow(r));
+  }
+
+  listRecentDispatchesForBots(
+    botIds: readonly string[],
+    sinceIso: string,
+    limit = 200,
+  ): BotDispatchRecord[] {
+    if (this.closed || botIds.length === 0) return [];
+    const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return [];
+    const bounded = Math.max(1, Math.min(500, Math.floor(limit)));
+    const placeholders = unique.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_dispatches
+         WHERE source_bot_id IN (${placeholders})
+           AND (
+             status = 'running'
+             OR COALESCE(completed_at, updated_at, created_at) >= ?
+           )
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(...unique, sinceIso, bounded) as Record<string, unknown>[];
+    return rows.map((r) => this.mapBotDispatchRow(r));
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;

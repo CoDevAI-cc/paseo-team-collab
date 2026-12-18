@@ -98,6 +98,7 @@ describe("persisted settings schemas & evolution guards", () => {
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
+      botGraphShowHistory30d: true,
       languageOverride: "auto",
     });
 
@@ -311,8 +312,18 @@ describe("persisted settings schemas & evolution guards", () => {
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
+      botGraphShowHistory30d: true,
       languageOverride: "auto",
     });
+
+    const parsedFallbackGraph = SidebarDevicePreferencesSchema.parse({
+      botGraphShowHistory30d: "invalid",
+    });
+    expect(parsedFallbackGraph.botGraphShowHistory30d).toBe(true);
+    const parsedDisabledGraph = SidebarDevicePreferencesSchema.parse({
+      botGraphShowHistory30d: false,
+    });
+    expect(parsedDisabledGraph.botGraphShowHistory30d).toBe(false);
 
     // Completely non-object customFields falls back cleanly to defaults
     const parsedNonObjectCustomFields = SidebarDevicePreferencesSchema.parse({

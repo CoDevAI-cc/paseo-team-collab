@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import type { PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { AttributionGuard } from "./server/attribution-guard.js";
 import { BotDelegationCoordinator } from "./server/bot-delegation.js";
+import { BotGraphService } from "./server/bot-graph-service.js";
 import { BotMemoryStore } from "./server/bot-memory.js";
 import { BotNotifier } from "./server/bot-notifier.js";
 import { BotRuntime } from "./server/bot-runtime.js";
@@ -92,7 +93,9 @@ import {
   teamCollabBotsTaskLinkRpc,
   teamCollabBotsTasksEventsSubscription,
   teamCollabBotsTasksListRpc,
+  teamCollabBotsTaskFlowRpc,
   teamCollabBotsTaskUpdateRpc,
+  teamCollabBotsTopologyRpc,
   teamCollabBotsTriggerRunRpc,
   teamCollabBotsUpdateRpc,
   teamCollabBotsWebhookTestRpc,
@@ -821,6 +824,16 @@ export default function contribute(
         invalidateSnapshotCache();
       },
     });
+  const botGraphService = new BotGraphService({
+    botStore,
+    memoryStore: botMemoryStore,
+    taskService: botTaskService,
+    usageLedger,
+    getHostId: () => cachedHostId ?? "local",
+    getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
+    getPaseo: () => latestPaseo,
+    listWorkspaces: (paseo) => listAllWorkspaces(paseo as never),
+  });
   const botRuntime = new BotRuntime({
     botStore,
     memoryStore: botMemoryStore,
@@ -2272,6 +2285,27 @@ export default function contribute(
   });
   server.handle(teamCollabBotsTasksEventsSubscription, (input, { push, signal }) => {
     botTaskService.addSubscriber(push, signal, input?.botId);
+  });
+  server.handle(teamCollabBotsTopologyRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(paseo);
+    return botGraphService.getTopology({
+      actorMemberId: input.actorMemberId ?? null,
+      includeHistory30d: input.includeHistory30d,
+      focusRootTaskId: input.focusRootTaskId ?? null,
+      paseo,
+    });
+  });
+  server.handle(teamCollabBotsTaskFlowRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(paseo);
+    return botGraphService.getTaskFlow({
+      actorMemberId: input.actorMemberId ?? null,
+      rootTaskId: input.rootTaskId,
+      paseo,
+    });
   });
 
   const PERMISSION_WAITING_THRESHOLD_MS = 180_000;

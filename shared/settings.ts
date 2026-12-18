@@ -1119,6 +1119,7 @@ export const SidebarDevicePreferencesSchema = z.object({
   primaryBotUpdatedAt: z.string().min(1).nullable().catch(null).default(null),
   syncedPrefsMemberId: z.string().min(1).nullable().catch(null).default(null),
   offlineMemberPrefsStash: OfflineMemberPrefsStashSchema,
+  botGraphShowHistory30d: z.boolean().catch(true).default(true),
   languageOverride: LanguageOverrideSchema.catch("auto").default("auto"),
 });
 export type SidebarDevicePreferences = z.infer<typeof SidebarDevicePreferencesSchema>;
@@ -1163,6 +1164,7 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     primaryBotUpdatedAt: null,
     syncedPrefsMemberId: null,
     offlineMemberPrefsStash: {},
+    botGraphShowHistory30d: true,
     languageOverride: "auto",
   },
 );

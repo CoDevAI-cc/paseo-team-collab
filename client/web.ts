@@ -92,6 +92,7 @@ export interface SidebarPreferences {
   primaryBotUpdatedAt: string | null;
   syncedPrefsMemberId: string | null;
   offlineMemberPrefsStash: Record<string, OfflineMemberPrefsStashEntry>;
+  botGraphShowHistory30d: boolean;
   languageOverride: LanguageOverride;
 }
 
@@ -165,6 +166,7 @@ export const DEFAULT_SIDEBAR_PREFERENCES: Readonly<SidebarPreferences> = Object.
   primaryBotUpdatedAt: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.primaryBotUpdatedAt,
   syncedPrefsMemberId: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.syncedPrefsMemberId,
   offlineMemberPrefsStash: {},
+  botGraphShowHistory30d: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botGraphShowHistory30d,
 });
 
 export interface DevicePrefsSettingsBridge {
@@ -487,6 +489,7 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     primaryBotUpdatedAt: prefs.primaryBotUpdatedAt,
     syncedPrefsMemberId: prefs.syncedPrefsMemberId,
     offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(prefs.offlineMemberPrefsStash),
+    botGraphShowHistory30d: prefs.botGraphShowHistory30d,
     languageOverride: prefs.languageOverride,
   };
 }
@@ -827,6 +830,10 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
     primaryBotUpdatedAt: normalizeIsoTimestampOrNull(obj.primaryBotUpdatedAt),
     syncedPrefsMemberId: normalizeMemberPrefsKey(obj.syncedPrefsMemberId),
     offlineMemberPrefsStash: normalizeOfflineMemberPrefsStash(obj.offlineMemberPrefsStash),
+    botGraphShowHistory30d:
+      typeof obj.botGraphShowHistory30d === "boolean"
+        ? obj.botGraphShowHistory30d
+        : DEFAULT_SIDEBAR_PREFERENCES.botGraphShowHistory30d,
     languageOverride: isLanguageOverride(obj.languageOverride)
       ? obj.languageOverride
       : DEFAULT_SIDEBAR_PREFERENCES.languageOverride,
@@ -934,6 +941,7 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     a.primaryBotUpdatedAt === b.primaryBotUpdatedAt &&
     a.syncedPrefsMemberId === b.syncedPrefsMemberId &&
     deepJsonEqual(a.offlineMemberPrefsStash, b.offlineMemberPrefsStash) &&
+    a.botGraphShowHistory30d === b.botGraphShowHistory30d &&
     a.languageOverride === b.languageOverride
   );
 }
@@ -1069,6 +1077,9 @@ function diffSidebarPreferences(
   }
   if (!deepJsonEqual(prev.offlineMemberPrefsStash, next.offlineMemberPrefsStash)) {
     diff.offlineMemberPrefsStash = cloneOfflineMemberPrefsStash(next.offlineMemberPrefsStash);
+  }
+  if (prev.botGraphShowHistory30d !== next.botGraphShowHistory30d) {
+    diff.botGraphShowHistory30d = next.botGraphShowHistory30d;
   }
   if (prev.languageOverride !== next.languageOverride) {
     diff.languageOverride = next.languageOverride;

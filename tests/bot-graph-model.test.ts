@@ -1,0 +1,536 @@
+// @vitest-environment node
+import { describe, expect, it } from "vitest";
+import {
+  computeTaskFlowCanvasLayout,
+  computeTaskFlowDagLayers,
+  computeTopologyCanvasLayout,
+  computeTopologyHighlightSubgraph,
+  filterTopologyEdgesByHistoryToggle,
+  foldArchivedAgentsByWorkspace,
+  formatTaskDurationCompact,
+  mergeDynamicBotToBotEdges,
+  type BotGraphTaskFlowEdge,
+  type BotGraphTaskFlowLane,
+  type BotGraphTaskFlowNode,
+  type BotGraphTaskFlowPayload,
+  type BotGraphTopologyAgentSummary,
+  type BotGraphTopologyPayload,
+  type WorkspaceMetadataLike,
+} from "../shared/contracts.js";
+
+function makeAgent(
+  overrides: Partial<BotGraphTopologyAgentSummary> & { agentId: string },
+): BotGraphTopologyAgentSummary {
+  return {
+    nodeKey: `agent:${overrides.agentId}`,
+    title: overrides.title ?? overrides.agentId,
+    workspaceId: overrides.workspaceId ?? null,
+    ownerBotId: overrides.ownerBotId ?? "bot-1",
+    runtimeStatus: overrides.runtimeStatus ?? "running",
+    isArchived: overrides.isArchived ?? false,
+    pendingPermissions: overrides.pendingPermissions ?? [],
+    relatedTaskIds: overrides.relatedTaskIds ?? [],
+    lastActivityAt: overrides.lastActivityAt ?? "2026-12-18T10:00:00.000Z",
+    ...overrides,
+  };
+}
+
+describe("shared/bot-graph-model", () => {
+  it("folds archived and closed agents per workspace and includes empty referenced workspaces", () => {
+    const workspaces = new Map<string, WorkspaceMetadataLike>([
+      [
+        "ws-api",
+        {
+          workspaceId: "ws-api",
+          name: "api-server",
+          branch: "main",
+          ownerId: "bot:bot-1",
+          ownerName: "Conductor",
+        },
+      ],
+      [
+        "ws-web",
+        {
+          workspaceId: "ws-web",
+          name: "web-app",
+          branch: "feat/graph",
+          ownerId: "member:alice",
+          ownerName: "Alice",
+        },
+      ],
+    ]);
+
+    const groups = foldArchivedAgentsByWorkspace({
+      agents: [
+        makeAgent({
+          agentId: "ag-active",
+          workspaceId: "ws-api",
+          runtimeStatus: "running",
+          isArchived: false,
+        }),
+        makeAgent({
+          agentId: "ag-arch-1",
+          workspaceId: "ws-api",
+          runtimeStatus: "archived",
+          isArchived: true,
+          lastActivityAt: "2026-12-18T09:00:00.000Z",
+        }),
+        makeAgent({
+          agentId: "ag-arch-2",
+          workspaceId: "ws-api",
+          runtimeStatus: "closed",
+          isArchived: false,
+          lastActivityAt: "2026-12-18T11:00:00.000Z",
+        }),
+        makeAgent({
+          agentId: "ag-direct",
+          workspaceId: null,
+          runtimeStatus: "idle",
+          isArchived: false,
+        }),
+      ],
+      workspacesById: workspaces,
+      referencedWorkspaceIds: new Set(["ws-api", "ws-web"]),
+    });
+
+    expect(groups.map((g) => g.nodeKey)).toEqual(["ws:ws-api", "ws:ws-web", "ws:__direct__"]);
+    const apiGroup = groups[0]!;
+    expect(apiGroup.activeAgents.map((a) => a.agentId)).toEqual(["ag-active"]);
+    expect(apiGroup.archivedCount).toBe(2);
+    expect(apiGroup.archivedAgents.map((a) => a.agentId)).toEqual(["ag-arch-2", "ag-arch-1"]);
+
+    const webGroup = groups[1]!;
+    expect(webGroup.activeAgents).toHaveLength(0);
+    expect(webGroup.archivedCount).toBe(0);
+
+    const directGroup = groups[2]!;
+    expect(directGroup.workspaceId).toBeNull();
+    expect(directGroup.activeAgents.map((a) => a.agentId)).toEqual(["ag-direct"]);
+  });
+
+  it("merges dynamic Bot<->Bot edge signals with deduplication, max severity on active, and history toggle filtering", () => {
+    const merged = mergeDynamicBotToBotEdges([
+      {
+        fromBotId: "bot-a",
+        toBotId: "bot-b",
+        layer: "active",
+        severity: "normal",
+        item: {
+          kind: "delegation",
+          id: "del-1",
+          title: "Delegate API",
+          status: "running",
+          rootTaskId: "tsk-1",
+          createdAt: "2026-12-18T09:00:00.000Z",
+        },
+      },
+      {
+        fromBotId: "bot-a",
+        toBotId: "bot-b",
+        layer: "active",
+        severity: "danger",
+        item: {
+          kind: "task",
+          id: "tsk-2",
+          title: "Blocked PR",
+          status: "blocked",
+          rootTaskId: "tsk-1",
+          createdAt: "2026-12-18T10:00:00.000Z",
+        },
+      },
+      {
+        fromBotId: "bot-a",
+        toBotId: "bot-b",
+        layer: "active",
+        severity: "normal",
+        item: {
+          kind: "task",
+          id: "tsk-2",
+          title: "Duplicate task entry",
+          status: "blocked",
+          rootTaskId: "tsk-1",
+          createdAt: "2026-12-18T10:00:00.000Z",
+        },
+      },
+      {
+        fromBotId: "bot-b",
+        toBotId: "bot-a",
+        layer: "history_30d",
+        severity: "danger",
+        item: {
+          kind: "delegation",
+          id: "del-old",
+          title: "Past review",
+          status: "completed",
+          rootTaskId: "tsk-old",
+          createdAt: "2026-12-10T10:00:00.000Z",
+        },
+      },
+      {
+        fromBotId: "bot-a",
+        toBotId: "bot-a",
+        layer: "active",
+        severity: "danger",
+        item: {
+          kind: "task",
+          id: "self",
+          title: "Self edge ignored",
+          status: "blocked",
+          rootTaskId: null,
+          createdAt: "2026-12-18T10:00:00.000Z",
+        },
+      },
+    ]);
+
+    expect(merged).toHaveLength(2);
+    expect(merged[0]?.kind).toBe("bot_bot_active");
+    expect(merged[0]?.count).toBe(2);
+    expect(merged[0]?.severity).toBe("danger");
+    expect(merged[0]?.rootTaskIds).toEqual(["tsk-1"]);
+
+    expect(merged[1]?.kind).toBe("bot_bot_history_30d");
+    expect(merged[1]?.severity).toBe("normal");
+
+    const activeOnly = filterTopologyEdgesByHistoryToggle(merged, false);
+    expect(activeOnly).toHaveLength(1);
+    expect(activeOnly[0]?.kind).toBe("bot_bot_active");
+  });
+
+  it("computes deterministic 3-tier topology layout with non-overlapping rects and highlight subgraph", () => {
+    const payload: BotGraphTopologyPayload = {
+      hostId: "mac-studio-01",
+      generatedAt: "2026-12-18T12:00:00.000Z",
+      members: [
+        {
+          nodeKey: "member:alice",
+          memberId: "alice",
+          name: "Alice",
+          activeBotCount: 2,
+          activeTaskCount: 1,
+        },
+      ],
+      triggers: [
+        {
+          nodeKey: "trig:schedule:bot-1:nightly",
+          kind: "schedule",
+          label: "Nightly",
+          activeTaskCount: 1,
+          recentRunCount: 2,
+        },
+      ],
+      bots: [
+        {
+          nodeKey: "bot:bot-1",
+          botId: "bot-1",
+          name: "Conductor",
+          shortName: "Cond",
+          scope: "team",
+          teamSlug: "release",
+          avatar: { kind: "preset", presetId: "ops", color: "teal" },
+          avatarDataUri: null,
+          status: "running",
+          activeTaskCount: 2,
+          driftAlertTaskCount: 0,
+          waitingPermissionCount: 0,
+          primaryThreadId: "thr-1",
+          primaryAgentId: "ag-bot-1",
+          pendingPermissions: [],
+          relatedTaskIds: ["tsk-root"],
+        },
+        {
+          nodeKey: "bot:bot-2",
+          botId: "bot-2",
+          name: "Reviewer",
+          shortName: "Rev",
+          scope: "team",
+          teamSlug: "release",
+          avatar: { kind: "preset", presetId: "conductor", color: "blue" },
+          avatarDataUri: null,
+          status: "idle",
+          activeTaskCount: 1,
+          driftAlertTaskCount: 0,
+          waitingPermissionCount: 0,
+          primaryThreadId: "thr-2",
+          primaryAgentId: "ag-bot-2",
+          pendingPermissions: [],
+          relatedTaskIds: ["tsk-sub"],
+        },
+      ],
+      workspaceGroups: [
+        {
+          nodeKey: "ws:ws-1",
+          workspaceId: "ws-1",
+          name: "api-repo",
+          branch: "main",
+          ownerId: "bot:bot-1",
+          ownerName: "Conductor",
+          activeAgents: [makeAgent({ agentId: "ag-w1", workspaceId: "ws-1", ownerBotId: "bot-1" })],
+          archivedAgents: [
+            makeAgent({
+              agentId: "ag-w0",
+              workspaceId: "ws-1",
+              ownerBotId: "bot-1",
+              isArchived: true,
+              runtimeStatus: "archived",
+            }),
+          ],
+          archivedCount: 1,
+        },
+      ],
+      edges: [
+        {
+          edgeKey: "member_bot:member:alice->bot:bot-1",
+          kind: "member_bot",
+          fromNodeKey: "member:alice",
+          toNodeKey: "bot:bot-1",
+          count: 1,
+          severity: "normal",
+          rootTaskIds: ["tsk-root"],
+          items: [],
+        },
+        {
+          edgeKey: "bot_bot_active:bot-1->bot-2",
+          kind: "bot_bot_active",
+          fromNodeKey: "bot:bot-1",
+          toNodeKey: "bot:bot-2",
+          count: 1,
+          severity: "normal",
+          rootTaskIds: ["tsk-root"],
+          items: [],
+        },
+        {
+          edgeKey: "bot_bot_history_30d:bot-2->bot-1",
+          kind: "bot_bot_history_30d",
+          fromNodeKey: "bot:bot-2",
+          toNodeKey: "bot:bot-1",
+          count: 2,
+          severity: "normal",
+          rootTaskIds: [],
+          items: [],
+        },
+        {
+          edgeKey: "bot_agent:bot:bot-1->agent:ag-w1",
+          kind: "bot_agent",
+          fromNodeKey: "bot:bot-1",
+          toNodeKey: "agent:ag-w1",
+          count: 1,
+          severity: "normal",
+          rootTaskIds: ["tsk-root"],
+          items: [],
+        },
+      ],
+      rootTaskChoices: [],
+    };
+
+    const withHistory = computeTopologyCanvasLayout(payload, { width: 1000, showHistory30d: true });
+    expect(withHistory.tierHeaders[0]!.x).toBeLessThan(withHistory.tierHeaders[1]!.x);
+    expect(withHistory.tierHeaders[1]!.x).toBeLessThan(withHistory.tierHeaders[2]!.x);
+    expect(withHistory.botRects[0]!.y + withHistory.botRects[0]!.height).toBeLessThanOrEqual(
+      withHistory.botRects[1]!.y,
+    );
+    expect(withHistory.edgePaths).toHaveLength(4);
+    expect(
+      withHistory.edgePaths.some((p) => p.edge.kind === "bot_bot_history_30d" && p.isDashed),
+    ).toBe(true);
+
+    const withoutHistory = computeTopologyCanvasLayout(payload, {
+      width: 1000,
+      showHistory30d: false,
+    });
+    expect(withoutHistory.edgePaths).toHaveLength(3);
+    expect(withoutHistory.edgePaths.some((p) => p.edge.kind === "bot_bot_history_30d")).toBe(false);
+
+    const focus = computeTopologyHighlightSubgraph(payload, { focusRootTaskId: "tsk-root" });
+    expect(focus.active).toBe(true);
+    expect(focus.highlightedNodeKeys.has("bot:bot-1")).toBe(true);
+    expect(focus.highlightedNodeKeys.has("agent:ag-w1")).toBe(true);
+    expect(focus.highlightedEdgeKeys.has("bot_bot_history_30d:bot-2->bot-1")).toBe(false);
+  });
+
+  it("layers Task Flow DAG deterministically with cycle tolerance and builds non-overlapping swimlane/tree layouts", () => {
+    const tasks: BotGraphTaskFlowNode[] = [
+      {
+        taskId: "tsk-root",
+        rootTaskId: "tsk-root",
+        parentTaskId: null,
+        title: "Root Release",
+        summary: "",
+        status: "in_progress",
+        priority: "high",
+        ownerBotId: "bot-cond",
+        ownerBotName: "Conductor",
+        driftState: "none",
+        driftReason: null,
+        blockedReason: null,
+        unmetDependencies: [],
+        links: [],
+        deliverables: [],
+        executionSummary: {
+          activeCount: 0,
+          terminalCount: 0,
+          failedCount: 0,
+          lastTerminalAt: null,
+          links: [],
+        },
+        startedAt: "2026-12-18T10:00:00.000Z",
+        completedAt: null,
+        createdAt: "2026-12-18T10:00:00.000Z",
+        updatedAt: "2026-12-18T10:00:00.000Z",
+        durationMs: 900_000,
+        columnIndex: 0,
+        laneIndex: 0,
+        treeRowIndex: 0,
+        mountedAgents: [],
+      },
+      {
+        taskId: "tsk-api",
+        rootTaskId: "tsk-root",
+        parentTaskId: "tsk-root",
+        title: "Build API",
+        summary: "",
+        status: "done",
+        priority: "normal",
+        ownerBotId: "bot-eng",
+        ownerBotName: "Backend Eng",
+        driftState: "none",
+        driftReason: null,
+        blockedReason: null,
+        unmetDependencies: [],
+        links: [],
+        deliverables: [],
+        executionSummary: {
+          activeCount: 0,
+          terminalCount: 0,
+          failedCount: 0,
+          lastTerminalAt: null,
+          links: [],
+        },
+        startedAt: "2026-12-18T10:02:00.000Z",
+        completedAt: "2026-12-18T10:07:00.000Z",
+        createdAt: "2026-12-18T10:01:00.000Z",
+        updatedAt: "2026-12-18T10:07:00.000Z",
+        durationMs: 300_000,
+        columnIndex: 0,
+        laneIndex: 1,
+        treeRowIndex: 1,
+        mountedAgents: [],
+      },
+      {
+        taskId: "tsk-verify",
+        rootTaskId: "tsk-root",
+        parentTaskId: "tsk-root",
+        title: "Verify E2E",
+        summary: "",
+        status: "blocked",
+        priority: "urgent",
+        ownerBotId: "bot-cond",
+        ownerBotName: "Conductor",
+        driftState: "needs_review",
+        driftReason: "execution_finished_unconfirmed",
+        blockedReason: "Waiting on API merge",
+        unmetDependencies: [],
+        links: [],
+        deliverables: [],
+        executionSummary: {
+          activeCount: 0,
+          terminalCount: 1,
+          failedCount: 0,
+          lastTerminalAt: null,
+          links: [],
+        },
+        startedAt: "2026-12-18T10:08:00.000Z",
+        completedAt: null,
+        createdAt: "2026-12-18T10:02:00.000Z",
+        updatedAt: "2026-12-18T10:08:00.000Z",
+        durationMs: 420_000,
+        columnIndex: 0,
+        laneIndex: 0,
+        treeRowIndex: 2,
+        mountedAgents: [],
+      },
+    ];
+
+    const edges: BotGraphTaskFlowEdge[] = [
+      {
+        edgeKey: "p1",
+        kind: "parent",
+        fromTaskId: "tsk-root",
+        toTaskId: "tsk-api",
+        crossBot: true,
+      },
+      {
+        edgeKey: "p2",
+        kind: "parent",
+        fromTaskId: "tsk-root",
+        toTaskId: "tsk-verify",
+        crossBot: false,
+      },
+      {
+        edgeKey: "d1",
+        kind: "depends_on",
+        fromTaskId: "tsk-api",
+        toTaskId: "tsk-verify",
+        satisfied: false,
+        crossBot: true,
+      },
+    ];
+
+    const layered = computeTaskFlowDagLayers(tasks, edges);
+    expect(layered.columnByTaskId.get("tsk-root")).toBe(0);
+    expect(layered.columnByTaskId.get("tsk-api")).toBe(1);
+    expect(layered.columnByTaskId.get("tsk-verify")).toBe(2);
+
+    // Cycle safety: introducing a back-edge does not infinite-loop
+    const cyclic = computeTaskFlowDagLayers(tasks, [
+      ...edges,
+      {
+        edgeKey: "cyc",
+        kind: "depends_on",
+        fromTaskId: "tsk-verify",
+        toTaskId: "tsk-root",
+        crossBot: false,
+      },
+    ]);
+    expect(cyclic.columnByTaskId.size).toBe(3);
+
+    const hydratedTasks = tasks.map((t) => ({
+      ...t,
+      columnIndex: layered.columnByTaskId.get(t.taskId) ?? 0,
+      treeRowIndex: layered.treeRowByTaskId.get(t.taskId) ?? 0,
+    }));
+    const lanes: BotGraphTaskFlowLane[] = [
+      { botId: "bot-cond", botName: "Conductor", laneIndex: 0 },
+      { botId: "bot-eng", botName: "Backend Eng", laneIndex: 1 },
+    ];
+    const flowPayload: BotGraphTaskFlowPayload = {
+      hostId: "mac-studio-01",
+      generatedAt: "2026-12-18T10:15:00.000Z",
+      rootTaskId: "tsk-root",
+      rootTask: hydratedTasks[0]!,
+      tasks: hydratedTasks,
+      edges,
+      lanes,
+    };
+
+    const swim = computeTaskFlowCanvasLayout(flowPayload, { mode: "swimlane" });
+    expect(swim.swimlanes).toHaveLength(2);
+    expect(swim.nodeRects).toHaveLength(3);
+    const rRoot = swim.nodeRects.find((r) => r.node.taskId === "tsk-root")!;
+    const rApi = swim.nodeRects.find((r) => r.node.taskId === "tsk-api")!;
+    const rVerify = swim.nodeRects.find((r) => r.node.taskId === "tsk-verify")!;
+    expect(rRoot.x + rRoot.width).toBeLessThanOrEqual(rApi.x);
+    expect(rApi.x + rApi.width).toBeLessThanOrEqual(rVerify.x);
+    expect(rRoot.y).toBeLessThan(rApi.y);
+    expect(swim.edgePaths.find((e) => e.edge.kind === "depends_on")?.isDashed).toBe(true);
+
+    const tree = computeTaskFlowCanvasLayout(flowPayload, { mode: "tree" });
+    expect(tree.swimlanes).toHaveLength(0);
+    expect(tree.nodeRects[0]!.y + tree.nodeRects[0]!.height).toBeLessThan(tree.nodeRects[1]!.y);
+
+    expect(formatTaskDurationCompact(null)).toBe("--");
+    expect(formatTaskDurationCompact(45_000)).toBe("45s");
+    expect(formatTaskDurationCompact(5 * 60_000)).toBe("5m");
+    expect(formatTaskDurationCompact(90 * 60_000)).toBe("1h 30m");
+    expect(formatTaskDurationCompact(27 * 3600_000)).toBe("1d 3h");
+  });
+});

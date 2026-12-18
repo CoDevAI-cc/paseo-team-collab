@@ -38,6 +38,11 @@ import {
   type BotTaskTimelineCardData,
   type BotTaskUnmetDependency,
 } from "../shared/contracts.js";
+import {
+  buildTriagePermissionSummary,
+  type PermissionRequestLike,
+  type TriagePermissionSummary,
+} from "../shared/permission-view.js";
 import type { TeamMemberProfile } from "../shared/settings.js";
 import { BotMemoryStore, type BotDispatchRecord, type BotTaskDbRow } from "./bot-memory.js";
 import { BotStore } from "./bot-store.js";
@@ -51,15 +56,18 @@ type PaseoApi =
       };
     };
 
-interface LiveAgentMeta {
+export interface LiveAgentMeta {
   id: string;
   title: string | null;
   status: string | null;
   archivedAt: string | null;
+  workspaceId: string | null;
+  lastActivityAt: string | null;
   error: boolean;
   requiresAttention: boolean;
   attentionReason: string | null;
   pendingPermissions: number;
+  pendingPermissionSummaries: TriagePermissionSummary[];
   waitingOn: number;
   localWaitingOn: number;
   parentAgentId: string | null;
@@ -232,6 +240,33 @@ export class BotTaskService {
       eventKind: "updated",
       updatedAt: nowIso,
     });
+  }
+
+  canMemberViewBotRecord(
+    bot: BotDefinition | null,
+    actorMemberId: string | null | undefined,
+    taskRequesterId?: string | null,
+  ): boolean {
+    return this.assertMemberCanViewBot(bot, actorMemberId, taskRequesterId);
+  }
+
+  async fetchLiveAgentsSnapshotForGraph(
+    paseo?: PaseoApi | null,
+    nowMs: number = Date.now(),
+  ): Promise<Map<string, LiveAgentMeta> | null> {
+    return this.fetchLiveAgentMetaMap(paseo, nowMs);
+  }
+
+  hydrateTasksForGraph(params: {
+    rows: readonly BotTaskDbRow[];
+    liveMap: Map<string, LiveAgentMeta> | null;
+    nowMs: number;
+  }): BotTaskRecord[] {
+    return this.hydrateTaskRecords(params);
+  }
+
+  mapRuntimeStatusFromLive(live: LiveAgentMeta): BotTaskLinkRuntimeStatus {
+    return this.mapLiveAgentToRuntimeStatus(live);
   }
 
   dispose(): void {
@@ -422,9 +457,49 @@ export class BotTaskService {
             ag.labels && typeof ag.labels === "object"
               ? (ag.labels as Record<string, unknown>)
               : null;
-          const pendingPerms = Array.isArray(ag.pendingPermissions)
-            ? ag.pendingPermissions.length
-            : 0;
+          const rawPerms = Array.isArray(ag.pendingPermissions) ? ag.pendingPermissions : [];
+          const pendingPerms = rawPerms.length;
+          const pendingPermissionSummaries: TriagePermissionSummary[] = [];
+          for (const rawPerm of rawPerms) {
+            if (!rawPerm || typeof rawPerm !== "object") continue;
+            const permRec = rawPerm as Record<string, unknown>;
+            const permLike: PermissionRequestLike = {
+              id: typeof permRec.id === "string" && permRec.id.trim() ? permRec.id.trim() : "perm",
+              kind: typeof permRec.kind === "string" ? permRec.kind : "other",
+              name:
+                typeof permRec.name === "string" && permRec.name.trim()
+                  ? permRec.name.trim()
+                  : "permission",
+              title: typeof permRec.title === "string" ? permRec.title : null,
+              description: typeof permRec.description === "string" ? permRec.description : null,
+              input:
+                permRec.input &&
+                (typeof permRec.input === "object" || typeof permRec.input === "string")
+                  ? (permRec.input as Record<string, unknown> | string)
+                  : null,
+              detail:
+                permRec.detail && typeof permRec.detail === "object"
+                  ? (permRec.detail as Record<string, unknown>)
+                  : null,
+              suggestions: Array.isArray(permRec.suggestions)
+                ? (permRec.suggestions as Array<Record<string, unknown>>)
+                : null,
+              actions: Array.isArray(permRec.actions)
+                ? (permRec.actions as PermissionRequestLike["actions"])
+                : null,
+            };
+            pendingPermissionSummaries.push(buildTriagePermissionSummary(permLike));
+          }
+          const workspaceId =
+            typeof ag.workspaceId === "string" && ag.workspaceId.trim().length > 0
+              ? ag.workspaceId.trim()
+              : null;
+          let lastActivityAt: string | null = null;
+          if (typeof ag.updatedAt === "string" && ag.updatedAt.trim()) {
+            lastActivityAt = ag.updatedAt.trim();
+          } else if (typeof ag.lastActivityAt === "string" && ag.lastActivityAt.trim()) {
+            lastActivityAt = ag.lastActivityAt.trim();
+          }
           const archivedAt =
             typeof ag.archivedAt === "string" && ag.archivedAt.trim().length > 0
               ? ag.archivedAt.trim()
@@ -443,6 +518,8 @@ export class BotTaskService {
             title: typeof ag.title === "string" && ag.title.trim() ? ag.title.trim() : null,
             status: typeof ag.status === "string" ? ag.status : null,
             archivedAt,
+            workspaceId,
+            lastActivityAt,
             error: Boolean(ag.lastError) || ag.status === "error",
             requiresAttention: ag.requiresAttention === true,
             attentionReason:
@@ -450,6 +527,7 @@ export class BotTaskService {
                 ? ag.attentionReason.trim().toLowerCase()
                 : null,
             pendingPermissions: pendingPerms,
+            pendingPermissionSummaries,
             waitingOn: Number.isFinite(Number(ag.waitingOn))
               ? Math.max(0, Number(ag.waitingOn))
               : 0,
