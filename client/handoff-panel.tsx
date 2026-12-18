@@ -12,7 +12,6 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import {
   getPaseoClient,
   useRpc,
-  useTranslation,
   type PluginFilePanelProps,
   type PluginHostNavigationActions,
   type PluginHostProps,
@@ -81,7 +80,11 @@ import {
   useHostCrossHostCapabilities,
   useTeamCollabHosts,
 } from "./host-registry.js";
-import { formatCrossHostErrorMessage, formatHandoffConflictMessage, messages } from "./messages.js";
+import {
+  formatCrossHostErrorMessage,
+  formatHandoffConflictMessage,
+  useTeamCollabTranslation,
+} from "./messages.js";
 import {
   resolveEffectiveWorkspaceColor,
   resolveEffectiveWorkspaceIcon,
@@ -400,7 +403,7 @@ export const HandoffPanel = memo(function HandoffPanel({
   onDispatchCurrentSession,
   onDispatchNewSession,
 }: HandoffPanelProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const tRef = useRef(t);
   tRef.current = t;
   const toast = useToast();

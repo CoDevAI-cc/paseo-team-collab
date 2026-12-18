@@ -13,7 +13,7 @@
 
 ## Quick setup
 
-1. Open **Settings → Team Collab & Bots** to review or edit the team member roster, team tags (such as `fe`, `be`, `qa`), and per-member Git tokens or SSH key paths.
+1. Open **Settings → Team Collab & Bots** to review or edit the team member roster, team tags (such as `fe`, `be`, `qa`), per-member Git tokens or SSH key paths, and per-device preferences under **This device** (default member identity and explicit **Plugin language** override `languageOverride`: `auto` | `zh-CN` | `en`).
 2. Enable the **Team Collab & Bots** sidebar view under **Settings → Sidebar → Sidebar view** to surface the floating `BotDock` alongside team workspaces.
 3. Create or attach your first **Team Bots** from `BotDock` (or `/bot` / `team-collab-open-bots`) to configure Souls, memory, skills, delegation roles, and budget guardrails.
 4. Configure workspace policies (`enforceWorktreeOnCreate`, `blockUnclaimedGitCommitPush`, `allowSharedLocalCheckoutCommit`, retention days, and optional daily budgets) per host.

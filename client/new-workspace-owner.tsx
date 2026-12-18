@@ -1,10 +1,5 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  useNewWorkspace,
-  useRpc,
-  useTranslation,
-  type PluginNewWorkspaceItemProps,
-} from "@getpaseo/plugin/client";
+import { useNewWorkspace, useRpc, type PluginNewWorkspaceItemProps } from "@getpaseo/plugin/client";
 import { Select } from "@getpaseo/plugin/client/ui";
 import {
   parseWorkspaceOwnerMetadata,
@@ -13,7 +8,7 @@ import {
   type RosterMemberStatus,
   type TeamCollabPolicies,
 } from "../shared/contracts.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 import { useDefaultMemberId } from "./web.js";
 import { useRosterRefreshVersion } from "./workspace-store.js";
 
@@ -23,7 +18,7 @@ type OptionalProjectKey = string | null;
 export const NewWorkspaceOwnerItem = memo(function NewWorkspaceOwnerItem(
   _props: PluginNewWorkspaceItemProps,
 ) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const newWorkspace = useNewWorkspace();
   const queryRoster = useRpc(teamCollabRosterStatusRpc);
   const [defaultMemberId, setDefaultMemberId] = useDefaultMemberId();

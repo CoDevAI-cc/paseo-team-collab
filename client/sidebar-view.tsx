@@ -13,7 +13,6 @@ import {
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
   getPaseoClient,
-  useTranslation,
   type PluginSidebarViewProps,
   type ProjectRef,
 } from "@getpaseo/plugin/client";
@@ -111,7 +110,7 @@ import {
   setActiveTeamCollabWorkspace,
   subscribeNamingCommandFeedback,
 } from "./host-registry.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 import { TurningChevron } from "./motion.js";
 import { MoveGroupModal, MoveProjectModal, type ProjectTarget } from "./move-project.js";
 import { ProjectMenuModal, type ProjectMenuTarget } from "./project-menu.js";
@@ -273,7 +272,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   navigation,
   dismiss,
 }: PluginSidebarViewProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
 
   useEffect(() => {
@@ -4629,7 +4628,7 @@ const ShippedMergeBanner = memo(function ShippedMergeBanner({
   onArchive(): void;
   onDismiss(): void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const mergedColor = resolveMergedStatusColor(isDark);
   const cr = candidate.changeRequest;
   const sigil = cr.forgeKind === "gitlab" ? "!" : "#";
@@ -4792,7 +4791,7 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
   onNewWorkspace?: () => void;
   onOpenMenu?: () => void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const [costHovered, setCostHovered] = useState(false);
   const [chevronHovered, setChevronHovered] = useState(false);
   const [titleHovered, setTitleHovered] = useState(false);
@@ -5614,7 +5613,7 @@ const SidebarHistoryNavControls = memo(function SidebarHistoryNavControls({
   onShortcutForward(): void;
   onArchiveShortcut(): void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const useBracketHistoryShortcuts = useSidebarPreferenceSelector(
     (p) => p.useBracketHistoryShortcuts,
   );
@@ -5695,7 +5694,7 @@ const SidebarSoundTrigger = memo(function SidebarSoundTrigger({
   theme: PluginTheme;
   onPress(): void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const [soundPrefs] = useSoundPreferences();
   const nowMs = useSharedClockNowMs(RELATIVE_CLOCK_INTERVAL_MS);
   const soundDndActive = isSoundDndActive(soundPrefs, nowMs);
@@ -5737,7 +5736,7 @@ const SidebarSoundDropdownContent = memo(function SidebarSoundDropdownContent({
   onCloseMenus(): void;
   onOpenSettings(): void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const [soundPrefs] = useSoundPreferences();
   const nowMs = useSharedClockNowMs(RELATIVE_CLOCK_INTERVAL_MS);
   const soundDndActive = isSoundDndActive(soundPrefs, nowMs);
@@ -5997,7 +5996,7 @@ const ShowMoreRow = memo(function ShowMoreRow({
   theme: PluginTheme;
   onPress(): void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const label = t("sidebarView.showMoreRows", { count: hiddenCount });
   const [hovered, setHovered] = useState(false);
   const contentColor = hovered ? theme.colors.foreground : theme.colors.foregroundMuted;
@@ -6216,7 +6215,7 @@ const SectionMenuModal = memo(function SectionMenuModal({
   onClose(): void;
   theme: PluginTheme;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const idx = target ? reorderableIds.indexOf(target.id) : -1;
   const canMoveUp = idx > 0;
   const canMoveDown = idx >= 0 && idx < reorderableIds.length - 1;
@@ -6389,7 +6388,7 @@ const CustomGroupHeaderBar = memo(function CustomGroupHeaderBar({
   onToggle(): void;
   onOpenMenu(): void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const urgencyDot = resolveUrgencyDotSpec(allItems, expanded, theme, t);
   const titleColor = headingNameColor(
     { color: group.color, icon: group.icon },
@@ -6503,7 +6502,7 @@ const ProjectSectionHeaderBar = memo(function ProjectSectionHeaderBar({
   onNewWorkspace?: () => void;
   onOpenMenu(): void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const [chevronHovered, setChevronHovered] = useState(false);
   const [titleHovered, setTitleHovered] = useState(false);
   const urgencyDot = resolveUrgencyDotSpec(project.items, expanded, theme, t);

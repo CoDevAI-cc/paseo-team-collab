@@ -119,7 +119,7 @@ paseo plugin ls
 
 各项操作的完整交互说明、策略默认值及宿主机/设备级数据归属请参阅 [用户指南](./docs/guide.zh-CN.md)。
 
-- **插件设置页**：`Settings → Plugins → Team Collab & Bots`（插件 ID：`team-collab`），维护成员名录、职能团队标识（如 `fe`、`be`、`qa`）、Git/SSH 凭据、保留天数、日预算阈值与防护策略开关（`enforceWorktreeOnCreate`、`blockUnclaimedGitCommitPush`、`allowSharedLocalCheckoutCommit`）。
+- **插件设置页**：`Settings → Plugins → Team Collab & Bots`（插件 ID：`team-collab`），配置当前终端设备偏好（`sidebar-device-prefs`，含默认成员身份与 **插件界面语言** 覆盖 `languageOverride`：`auto` | `zh-CN` | `en`），并维护成员名录、职能团队标识（如 `fe`、`be`、`qa`）、Git/SSH 凭据、保留天数、日预算阈值与防护策略开关（`enforceWorktreeOnCreate`、`blockUnclaimedGitCommitPush`、`allowSharedLocalCheckoutCommit`）。
 - **侧边栏视图与 BotDock**：在 `Settings → Sidebar → Sidebar view` 中启用 **Team Collab & Bots** 侧边栏视图（`team-collab-workspaces`），即可在顶部使用 `BotDock` 并管理多节点工作区。
 - **工作区斜杠命令**：
   - `/bot [list | <名称或 ID> [消息]]`：在任意工作区列出、打开或直接唤醒自主 Team Bots。
@@ -157,14 +157,15 @@ paseo plugin ls
 
 ## 标准版 Paseo 兼容与已知边界
 
-| 场景                             | 标准版（upstream）Paseo 下的实际行为                                                                                                                                                                                                |
-| :------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 跨主机 Handoff 传输通道          | 探测到宿主机未暴露 `plugins.invoke` 时，`probe` 返回 `supportsDaemonDirect: false`，客户端自动走 App 客户端分片中转通道（`app_relay`）；即使先尝试直连失败，也会复用同一 `transferId` 自动降级完成传输。                            |
-| 设备级按归属成员通知过滤         | 宿主未提供自定义通知过滤协议时，设置页对应模块自动降级为只读提示，不影响其他功能。                                                                                                                                                  |
-| `agent.create.before` 归属识别   | 不依赖自定义扩展字段 `request.labels`；当标准版 `agent.open.before` 携带 `request.labels`（如 `gitea-workflow`）且 `request.metadata` 缺少归属时，采用非阻塞 fire-and-forget 异步回写 `team-collab.owner`（不阻塞 Hook 生命周期）。 |
-| `agent.lastUsage` 局部或空壳快照 | `UsageLedger` 忽略不含有限计数器的空壳对象（如 compact 后的纯 `contextWindowUsedTokens`），并对缺失 `totalCostUsd` 的部分快照按字段合并基线，避免误判单轮重置与重复计费。                                                           |
-| 共享主检出目录提交               | 默认禁止在非 Worktree 的 Git 主检出目录直接提交或推送，需显式开启 `allowSharedLocalCheckoutCommit` 才会放行。                                                                                                                       |
-| 跨主机 Handoff 覆盖范围          | 仅支持至少包含一次提交（非 unborn HEAD）的 Git 仓库工作区；不传输 `.gitignore` 忽略文件、成员个人 Git 凭据或底层 Agent CLI 私有会话状态。                                                                                           |
+| 场景                                   | 标准版（upstream）Paseo 下的实际行为                                                                                                                                                                                                                                              |
+| :------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 跨主机 Handoff 传输通道                | 探测到宿主机未暴露 `plugins.invoke` 时，`probe` 返回 `supportsDaemonDirect: false`，客户端自动走 App 客户端分片中转通道（`app_relay`）；即使先尝试直连失败，也会复用同一 `transferId` 自动降级完成传输。                                                                          |
+| 设备级按归属成员通知过滤               | 宿主未提供自定义通知过滤协议时，设置页对应模块自动降级为只读提示，不影响其他功能。                                                                                                                                                                                                |
+| `agent.create.before` 归属识别         | 不依赖自定义扩展字段 `request.labels`；当标准版 `agent.open.before` 携带 `request.labels`（如 `gitea-workflow`）且 `request.metadata` 缺少归属时，采用非阻塞 fire-and-forget 异步回写 `team-collab.owner`（不阻塞 Hook 生命周期）。                                               |
+| `agent.lastUsage` 局部或空壳快照       | `UsageLedger` 忽略不含有限计数器的空壳对象（如 compact 后的纯 `contextWindowUsedTokens`），并对缺失 `totalCostUsd` 的部分快照按字段合并基线，避免误判单轮重置与重复计费。                                                                                                         |
+| 共享主检出目录提交                     | 默认禁止在非 Worktree 的 Git 主检出目录直接提交或推送，需显式开启 `allowSharedLocalCheckoutCommit` 才会放行。                                                                                                                                                                     |
+| 跨主机 Handoff 覆盖范围                | 仅支持至少包含一次提交（非 unborn HEAD）的 Git 仓库工作区；不传输 `.gitignore` 忽略文件、成员个人 Git 凭据或底层 Agent CLI 私有会话状态。                                                                                                                                         |
+| 插件界面语言覆盖（`languageOverride`） | 默认 `auto` 跟随宿主传入的语言。当宿主页面在中文应用设置下仍传入英文标签时，可在 **Settings → Plugins → Team Collab & Bots → 当前终端 → 插件界面语言** 选择 `简体中文` 或 `English`，在当前设备上覆盖全部插件界面的显示语言（保存在 `sidebar-device-prefs`，保持 `version: 1`）。 |
 
 ## 本地开发、测试与打包
 

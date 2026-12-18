@@ -10,7 +10,6 @@ import {
 } from "react-native";
 import {
   useRpc,
-  useTranslation,
   type PluginHostNavigationActions,
   type PluginHostProps,
 } from "@getpaseo/plugin/client";
@@ -30,7 +29,7 @@ import {
   type FederatedAuditResult,
 } from "./federated-observability.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 import {
   ActionButton,
   monoFontFamily,
@@ -161,7 +160,7 @@ export const AuditView = memo(function AuditView({
   theme,
   layout,
 }: AuditViewProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
   const queryAuditDirect = useRpc(teamCollabAuditQueryRpc);
   const exportAuditDirect = useRpc(teamCollabAuditExportRpc);
@@ -731,7 +730,7 @@ const AuditEventRow = memo(function AuditEventRow({
   theme: PluginHostProps["theme"];
   onOpenWorkspace?: () => void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const [expanded, setExpanded] = useState(false);
 
   const riskDisplay = resolveRiskStyle(event.riskLevel, theme);

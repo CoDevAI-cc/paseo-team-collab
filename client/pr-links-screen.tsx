@@ -9,7 +9,7 @@ import {
   type TextInputKeyPressEventData,
 } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { openExternalUrl, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { openExternalUrl, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { SYSTEM_BOT_MEMBER_ID } from "../shared/contracts.js";
 import {
@@ -23,7 +23,7 @@ import {
   sortSidebarItems,
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 import { useAggregatedSidebarWorkspaces } from "./remote-workspaces.js";
 import {
   ActionButton,
@@ -85,7 +85,7 @@ export const PrLinksScreen = memo(function PrLinksScreen({
   params,
   navigation,
 }: PluginScreenProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
   const mono = monoFontFamily(layout.platform);
   const isDark = isDarkSurface(theme.colors.surface0);
@@ -347,7 +347,7 @@ const WorkspaceLinkResultCard = memo(function WorkspaceLinkResultCard({
   onOpenExternal(url: string): void;
   onOpenWorkspaceBrowser(item: SidebarWorkspaceItem, url: string): void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
 
   const cr = item.changeRequest ?? null;
   const linkedIssues = item.linkedIssues ?? [];

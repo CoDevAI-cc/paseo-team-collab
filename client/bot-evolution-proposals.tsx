@@ -1,7 +1,6 @@
 import React from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useTranslation } from "@getpaseo/plugin/client";
 import {
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
   buildDefaultLearningSchedule,
@@ -9,7 +8,7 @@ import {
   type BotEvolutionProposal,
 } from "../shared/contracts.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 
 export interface BotEvolutionProposalsCardProps {
   theme: PluginTheme;
@@ -26,7 +25,7 @@ export function BotEvolutionProposalsCard({
   busy,
   onResolve,
 }: BotEvolutionProposalsCardProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   if (proposals.length === 0) {
     return null;
   }

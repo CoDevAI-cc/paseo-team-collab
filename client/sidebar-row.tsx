@@ -18,12 +18,7 @@ import {
   type TextInputKeyPressEventData,
 } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import {
-  getPaseoClient,
-  openExternalUrl,
-  useTranslation,
-  type PluginHostProps,
-} from "@getpaseo/plugin/client";
+import { getPaseoClient, openExternalUrl, type PluginHostProps } from "@getpaseo/plugin/client";
 import { copyText, Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { verifyWorkspaceArchiveResult } from "../shared/batch-archive.js";
 import {
@@ -83,7 +78,7 @@ import {
   getTeamCollabHostEntry,
   refreshHostSnapshot,
 } from "./host-registry.js";
-import { formatHandoffConflictMessage, messages } from "./messages.js";
+import { formatHandoffConflictMessage, useTeamCollabTranslation } from "./messages.js";
 import {
   assignCrossHostWorkspace,
   saveCrossHostWorkspaceAppearance,
@@ -392,7 +387,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   onOpenHandoff,
   onOpenSettings,
 }: SidebarWorkspaceRowProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
   const mono = monoFontFamily(layout.platform);
 
@@ -3974,7 +3969,7 @@ const RowSoundSubmenu = memo(function RowSoundSubmenu({
   onBack(): void;
   onDone(): void;
 }) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const toast = useToast();
   const soundOverride = useWorkspaceSoundOverride(hostId, workspaceId);
 

@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import {
   groupAndSortBotThreads,
@@ -9,7 +8,7 @@ import {
   type BotRuntimeStatus,
   type BotThreadSummary,
 } from "../shared/contracts.js";
-import { messages } from "./messages.js";
+import { useTeamCollabTranslation } from "./messages.js";
 
 export interface ThreadPickerBodyProps {
   theme: PluginTheme;
@@ -103,7 +102,7 @@ export function ThreadPickerBody({
   onBatchArchiveSettled,
   onOpenArchived,
 }: ThreadPickerBodyProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const [query, setQuery] = useState("");
   const [multiSelect, setMultiSelect] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -605,7 +604,7 @@ export function ThreadPickerModal({
   theme,
   ...rest
 }: ThreadPickerModalProps) {
-  const { t } = useTranslation(messages);
+  const { t } = useTeamCollabTranslation();
   const [resetSignal, setResetSignal] = useState(0);
 
   useEffect(() => {
