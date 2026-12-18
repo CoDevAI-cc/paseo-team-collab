@@ -17,7 +17,7 @@ import {
 } from "../shared/contracts.js";
 import { BotAvatar } from "./bot-avatars.js";
 import type { BotGraphSelection } from "./bot-graph-detail-drawer.js";
-import { useTeamCollabTranslation } from "./messages.js";
+import { translateCount, useTeamCollabTranslation } from "./messages.js";
 import { GraphEdgeSvgOverlay, type GraphSvgPathSpec } from "./web.js";
 
 export interface BotTopologyViewProps {
@@ -267,8 +267,19 @@ export function BotTopologyView({
                     {m.name}
                   </Text>
                   <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                    {t("botGraph.memberBotsCount", { count: m.activeBotCount })} ·{" "}
-                    {t("botGraph.activeTasksCount", { count: m.activeTaskCount })}
+                    {translateCount(
+                      t,
+                      m.activeBotCount,
+                      "botGraph.memberBotsCountOne",
+                      "botGraph.memberBotsCount",
+                    )}{" "}
+                    ·{" "}
+                    {translateCount(
+                      t,
+                      m.activeTaskCount,
+                      "botGraph.activeTasksCountOne",
+                      "botGraph.activeTasksCount",
+                    )}
                   </Text>
                 </View>
               </Pressable>
@@ -295,7 +306,12 @@ export function BotTopologyView({
                     {tr.label}
                   </Text>
                   <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                    {t("botGraph.recentRunsCount", { count: tr.recentRunCount })}
+                    {translateCount(
+                      t,
+                      tr.recentRunCount,
+                      "botGraph.recentRunsCountOne",
+                      "botGraph.recentRunsCount",
+                    )}
                   </Text>
                 </View>
               </Pressable>
@@ -365,7 +381,12 @@ export function BotTopologyView({
                       {b.name}
                     </Text>
                     <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                      {t("botGraph.activeTasksCount", { count: b.activeTaskCount })}
+                      {translateCount(
+                        t,
+                        b.activeTaskCount,
+                        "botGraph.activeTasksCountOne",
+                        "botGraph.activeTasksCount",
+                      )}
                       {b.waitingPermissionCount > 0 ? ` · ⚠ ${b.waitingPermissionCount}` : ""}
                     </Text>
                   </View>
@@ -582,8 +603,19 @@ export function BotTopologyView({
                     numberOfLines={1}
                     style={{ fontSize: 11, color: theme.colors.foregroundMuted }}
                   >
-                    {t("botGraph.memberBotsCount", { count: m.activeBotCount })} ·{" "}
-                    {t("botGraph.activeTasksCount", { count: m.activeTaskCount })}
+                    {translateCount(
+                      t,
+                      m.activeBotCount,
+                      "botGraph.memberBotsCountOne",
+                      "botGraph.memberBotsCount",
+                    )}{" "}
+                    ·{" "}
+                    {translateCount(
+                      t,
+                      m.activeTaskCount,
+                      "botGraph.activeTasksCountOne",
+                      "botGraph.activeTasksCount",
+                    )}
                   </Text>
                 </Pressable>
               );
@@ -630,7 +662,12 @@ export function BotTopologyView({
                     numberOfLines={1}
                     style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
                   >
-                    {t("botGraph.recentRunsCount", { count: tr.recentRunCount })}
+                    {translateCount(
+                      t,
+                      tr.recentRunCount,
+                      "botGraph.recentRunsCountOne",
+                      "botGraph.recentRunsCount",
+                    )}
                   </Text>
                 </Pressable>
               );
@@ -700,7 +737,12 @@ export function BotTopologyView({
                   </View>
                   <View style={styles.cardBottomRow}>
                     <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                      {t("botGraph.activeTasksCount", { count: b.activeTaskCount })}
+                      {translateCount(
+                        t,
+                        b.activeTaskCount,
+                        "botGraph.activeTasksCountOne",
+                        "botGraph.activeTasksCount",
+                      )}
                     </Text>
                     {b.driftAlertTaskCount > 0 || b.waitingPermissionCount > 0 ? (
                       <Text
@@ -712,7 +754,12 @@ export function BotTopologyView({
                       >
                         {b.waitingPermissionCount > 0
                           ? `⚠ ${b.waitingPermissionCount}`
-                          : t("botGraph.driftAlertCount", { count: b.driftAlertTaskCount })}
+                          : translateCount(
+                              t,
+                              b.driftAlertTaskCount,
+                              "botGraph.driftAlertCountOne",
+                              "botGraph.driftAlertCount",
+                            )}
                       </Text>
                     ) : null}
                   </View>

@@ -19,7 +19,7 @@ import {
   subscribeBotTasksChanged,
   type TeamCollabHostEntry,
 } from "./host-registry.js";
-import { useTeamCollabTranslation } from "./messages.js";
+import { translateCount, useTeamCollabTranslation } from "./messages.js";
 
 export type BotTasksFilterKind = "active" | "drift" | "blocked_waiting" | "closed";
 
@@ -537,7 +537,12 @@ export function BotTasksPanel({
                 <View style={styles.metaInline}>
                   <Icon name="Link" size={11} color={theme.colors.foregroundMuted} />
                   <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                    {t("bots.tasksLinksCount", { count: task.links.length })}
+                    {translateCount(
+                      t,
+                      task.links.length,
+                      "bots.tasksLinksCountOne",
+                      "bots.tasksLinksCount",
+                    )}
                   </Text>
                 </View>
               ) : null}
@@ -545,7 +550,12 @@ export function BotTasksPanel({
                 <View style={styles.metaInline}>
                   <Icon name="FileText" size={11} color={theme.colors.accent} />
                   <Text style={{ fontSize: 11, color: theme.colors.accent }}>
-                    {t("bots.tasksDeliverablesCount", { count: task.deliverables.length })}
+                    {translateCount(
+                      t,
+                      task.deliverables.length,
+                      "bots.tasksDeliverablesCountOne",
+                      "bots.tasksDeliverablesCount",
+                    )}
                   </Text>
                 </View>
               ) : null}
@@ -570,7 +580,12 @@ export function BotTasksPanel({
 
             {task.unmetDependencies.length > 0 ? (
               <Text style={{ fontSize: 11, color: theme.colors.statusWarning }}>
-                {t("bots.tasksUnmetDepsLabel", { count: task.unmetDependencies.length })}
+                {translateCount(
+                  t,
+                  task.unmetDependencies.length,
+                  "bots.tasksUnmetDepsLabelOne",
+                  "bots.tasksUnmetDepsLabel",
+                )}
               </Text>
             ) : null}
 
@@ -695,9 +710,12 @@ export function BotTasksPanel({
                 ]}
               >
                 <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
-                  {t("bots.tasksConfirmForceDispatchTitle", {
-                    count: task.unmetDependencies.length,
-                  })}
+                  {translateCount(
+                    t,
+                    task.unmetDependencies.length,
+                    "bots.tasksConfirmForceDispatchTitleOne",
+                    "bots.tasksConfirmForceDispatchTitle",
+                  )}
                 </Text>
                 <View style={styles.actionRow}>
                   <Pressable

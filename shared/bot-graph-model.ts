@@ -558,15 +558,16 @@ export function computeTopologyCanvasLayout(
   const totalWidth = Math.max(920, Math.round(options.width ?? 1040));
   const padX = 18;
   const topY = 44;
-  const colGap = 112;
-  const usable = totalWidth - padX * 2 - colGap * 2;
-  const tier0W = Math.max(200, Math.round(usable * 0.27));
-  const tier1W = Math.max(230, Math.round(usable * 0.34));
-  const tier2W = Math.max(240, usable - tier0W - tier1W);
+  const gap01 = 100;
+  const gap12 = 176;
+  const usable = totalWidth - padX * 2 - gap01 - gap12;
+  const tier0W = Math.max(196, Math.round(usable * 0.26));
+  const tier1W = Math.max(224, Math.round(usable * 0.34));
+  const tier2W = Math.max(236, usable - tier0W - tier1W);
 
   const tier0X = padX;
-  const tier1X = tier0X + tier0W + colGap;
-  const tier2X = tier1X + tier1W + colGap;
+  const tier1X = tier0X + tier0W + gap01;
+  const tier2X = tier1X + tier1W + gap12;
 
   const rectByKey = new Map<string, TopologyNodeRect>();
   const memberRects: TopologyNodeRect[] = [];
@@ -684,7 +685,7 @@ export function computeTopologyCanvasLayout(
     if (isBotToBot) {
       const slot = botArcIndex;
       botArcIndex += 1;
-      const laneOffset = 34 + (slot % 4) * 20;
+      const laneOffset = 34 + (slot % 4) * 26;
       const startX = fromRect.x + fromRect.width;
       const startY =
         fromRect.y + fromRect.height / 2 + (edge.kind === "bot_bot_history_30d" ? 8 : -8);
@@ -693,7 +694,7 @@ export function computeTopologyCanvasLayout(
       const ctrlX = Math.max(startX, endX) + laneOffset;
       const d = `M ${startX} ${startY} C ${ctrlX} ${startY}, ${ctrlX} ${endY}, ${endX} ${endY}`;
       const midX = 0.125 * startX + 0.75 * ctrlX + 0.125 * endX;
-      const midY = (startY + endY) / 2;
+      const midY = (startY + endY) / 2 + (isDashed ? 11 : -11);
       edgePaths.push({
         edge,
         d,
@@ -713,12 +714,18 @@ export function computeTopologyCanvasLayout(
     const startY = fromRect.y + fromRect.height / 2;
     const endX = toRect.x;
     const endY = toRect.y + toRect.height / 2;
-    const ctrlOffset = Math.max(36, Math.abs(endX - startX) * 0.45);
-    const c1x = startX + ctrlOffset;
-    const c2x = endX - ctrlOffset;
+    const dx = Math.abs(endX - startX);
+    let c1x = startX + Math.max(36, dx * 0.45);
+    let c2x = endX - Math.max(36, dx * 0.45);
+    let midX = (startX + endX) / 2;
+    let midY = (startY + endY) / 2;
+    if (toRect.tier === 2) {
+      c1x = startX + Math.max(54, dx * 0.56);
+      c2x = endX - Math.max(32, dx * 0.28);
+      midX = startX + (endX - startX) * 0.78;
+      midY = startY + (endY - startY) * 0.78;
+    }
     const d = `M ${startX} ${startY} C ${c1x} ${startY}, ${c2x} ${endY}, ${endX} ${endY}`;
-    const midX = (startX + endX) / 2;
-    const midY = (startY + endY) / 2;
     edgePaths.push({
       edge,
       d,

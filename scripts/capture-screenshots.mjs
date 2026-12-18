@@ -23,7 +23,7 @@ const baseUrl = `http://127.0.0.1:${port}`;
 const SHOTS = [
   { query: "view=sidebar", file: "sidebar.png", width: 390, height: 860 },
   {
-    query: "view=bots&inspectorTab=capabilities",
+    query: "view=bots&inspectorTab=tasks",
     file: "bots-workbench.png",
     width: 1280,
     height: 820,

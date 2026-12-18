@@ -25,7 +25,7 @@ import { BotAvatar } from "./bot-avatars.js";
 import { getBotTaskStatusLabelKey, getBotTaskStatusTone } from "./bot-task-timeline-card.js";
 import { openHostBotWorkbench } from "./host-registry.js";
 import { InPlacePermissionPanel } from "./in-place-actions.js";
-import { useTeamCollabTranslation } from "./messages.js";
+import { translateCount, useTeamCollabTranslation } from "./messages.js";
 
 export type BotGraphSelection =
   | { kind: "member"; member: BotGraphTopologyMemberNode }
@@ -152,7 +152,12 @@ export function BotGraphDetailDrawer({
               ]}
             >
               <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
-                {t("botGraph.memberBotsCount", { count: m.activeBotCount })}
+                {translateCount(
+                  t,
+                  m.activeBotCount,
+                  "botGraph.memberBotsCountOne",
+                  "botGraph.memberBotsCount",
+                )}
               </Text>
             </View>
             <View
@@ -162,7 +167,12 @@ export function BotGraphDetailDrawer({
               ]}
             >
               <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
-                {t("botGraph.activeTasksCount", { count: m.activeTaskCount })}
+                {translateCount(
+                  t,
+                  m.activeTaskCount,
+                  "botGraph.activeTasksCountOne",
+                  "botGraph.activeTasksCount",
+                )}
               </Text>
             </View>
           </View>
@@ -195,7 +205,12 @@ export function BotGraphDetailDrawer({
               ]}
             >
               <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
-                {t("botGraph.recentRunsCount", { count: tr.recentRunCount })}
+                {translateCount(
+                  t,
+                  tr.recentRunCount,
+                  "botGraph.recentRunsCountOne",
+                  "botGraph.recentRunsCount",
+                )}
               </Text>
             </View>
             <View
@@ -205,7 +220,12 @@ export function BotGraphDetailDrawer({
               ]}
             >
               <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
-                {t("botGraph.activeTasksCount", { count: tr.activeTaskCount })}
+                {translateCount(
+                  t,
+                  tr.activeTaskCount,
+                  "botGraph.activeTasksCountOne",
+                  "botGraph.activeTasksCount",
+                )}
               </Text>
             </View>
           </View>
@@ -256,7 +276,12 @@ export function BotGraphDetailDrawer({
               ]}
             >
               <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
-                {t("botGraph.activeTasksCount", { count: b.activeTaskCount })}
+                {translateCount(
+                  t,
+                  b.activeTaskCount,
+                  "botGraph.activeTasksCountOne",
+                  "botGraph.activeTasksCount",
+                )}
               </Text>
             </View>
             {b.driftAlertTaskCount > 0 ? (
@@ -270,7 +295,12 @@ export function BotGraphDetailDrawer({
                 ]}
               >
                 <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.statusDanger }}>
-                  {t("botGraph.driftAlertCount", { count: b.driftAlertTaskCount })}
+                  {translateCount(
+                    t,
+                    b.driftAlertTaskCount,
+                    "botGraph.driftAlertCountOne",
+                    "botGraph.driftAlertCount",
+                  )}
                 </Text>
               </View>
             ) : null}
@@ -640,7 +670,12 @@ export function BotGraphDetailDrawer({
               ]}
             >
               <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
-                {t("botGraph.edgeItemsCount", { count: edge.count })}
+                {translateCount(
+                  t,
+                  edge.count,
+                  "botGraph.edgeItemsCountOne",
+                  "botGraph.edgeItemsCount",
+                )}
               </Text>
             </View>
           </View>

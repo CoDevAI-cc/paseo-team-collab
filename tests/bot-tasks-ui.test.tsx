@@ -785,6 +785,56 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
         focusTaskId: "tsk_wb_drift",
       }),
     );
+
+    // 4. Unselected Tasks tab with drift alert renders red dot only (never red border/text), while selected Capabilities shows accent highlight
+    await act(async () => {
+      wbRenderer!.unmount();
+    });
+    updateBotWorkbenchInspectorTab("m4:conductor-1", "capabilities");
+    updateSidebarPreferences({ botWorkbenchInspectorOpen: true });
+    let capRenderer: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      capRenderer = TestRenderer.create(
+        <BotWorkbenchScreen
+          theme={TEST_THEME}
+          layout={{ compact: false, platform: "web", width: 1280, height: 800 } as never}
+          host={{ id: "m4", label: "m4" } as never}
+          params={{
+            hostId: "m4",
+            botId: "conductor-1",
+            actorMemberId: "jerry",
+            inspectorTab: "capabilities",
+          }}
+          navigation={{ openWorkspace: () => {}, openAgent: () => {} } as never}
+        />,
+      );
+    });
+    await flushUi();
+
+    const unselectedTasksTab = capRenderer!.root.find(
+      (n) => n.props?.testID === "bot-workbench-inspector-tab-tasks",
+    );
+    const unselectedTasksStyle = StyleSheet.flatten(unselectedTasksTab.props.style) as Record<
+      string,
+      unknown
+    >;
+    expect(unselectedTasksTab.props.accessibilityState).toEqual({ selected: false });
+    expect(unselectedTasksStyle.borderColor).toBe("transparent");
+    expect(
+      capRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-tasks-drift-dot"),
+    ).toHaveLength(1);
+
+    const selectedCapTab = capRenderer!.root.find(
+      (n) => n.props?.testID === "bot-workbench-inspector-tab-capabilities",
+    );
+    const selectedCapStyle = StyleSheet.flatten(selectedCapTab.props.style) as Record<
+      string,
+      unknown
+    >;
+    expect(selectedCapTab.props.accessibilityState).toEqual({ selected: true });
+    expect(selectedCapStyle.borderColor).toBe(TEST_THEME.colors.accent);
+    expect(selectedCapStyle.backgroundColor).toBe(TEST_THEME.colors.surface2);
+
     void reg;
   });
 });

@@ -333,6 +333,22 @@ describe("shared/bot-graph-model", () => {
       withHistory.edgePaths.some((p) => p.edge.kind === "bot_bot_history_30d" && p.isDashed),
     ).toBe(true);
 
+    const botBotActivePath = withHistory.edgePaths.find((p) => p.edge.kind === "bot_bot_active")!;
+    const botBotHistPath = withHistory.edgePaths.find(
+      (p) => p.edge.kind === "bot_bot_history_30d",
+    )!;
+    const botAgentPath = withHistory.edgePaths.find((p) => p.edge.kind === "bot_agent")!;
+    const arcSep = Math.hypot(
+      botBotActivePath.midX - botBotHistPath.midX,
+      botBotActivePath.midY - botBotHistPath.midY,
+    );
+    const arcToAgentSep = Math.hypot(
+      botBotActivePath.midX - botAgentPath.midX,
+      botBotActivePath.midY - botAgentPath.midY,
+    );
+    expect(arcSep).toBeGreaterThanOrEqual(18);
+    expect(arcToAgentSep).toBeGreaterThanOrEqual(18);
+
     const withoutHistory = computeTopologyCanvasLayout(payload, {
       width: 1000,
       showHistory30d: false,

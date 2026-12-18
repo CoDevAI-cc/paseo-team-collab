@@ -224,3 +224,12 @@ export function formatCrossHostErrorMessage(
       return translate("handoffPanel.crossHostError_transfer_failed", { detail });
   }
 }
+
+export function translateCount<KSingular extends string, KPlural extends string>(
+  translate: (key: KSingular | KPlural, params: { count: number }) => string,
+  count: number,
+  singularKey: KSingular,
+  pluralKey: KPlural,
+): string {
+  return translate(count === 1 ? singularKey : pluralKey, { count });
+}
