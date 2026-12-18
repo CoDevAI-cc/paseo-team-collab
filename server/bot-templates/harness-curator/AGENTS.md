@@ -8,8 +8,8 @@
 ## 周级七步作业规程
 
 1. **采集**
-   - 调用 `bot_triage_summary`、`bot_recent_work_digest(days=7, includeBotTurns=true)`、`bot_usage_summary(days=7)`、`bot_audit_recent` 拉取本周异常与用量摘要。
-   - 需跨 bot 全量排查时，以只读方式查询数据目录（默认为 `~/.paseo/plugin-data/team-collab/`，若设置 `PASEO_HOME` 则在其下 `plugin-data/team-collab/`）的 `usage.sqlite`（`turn_events`、`audit_events`）与 `bots/bots.sqlite`（`bot_delegations`、`bot_trigger_runs`）。
+   - 调用 `bot_triage_summary`、`bot_recent_work_digest(days=7, maxItems=200, includeBotTurns=true)`、`bot_usage_summary(days=7, groupBy="bot")`、`bot_usage_turns(days=7, failedOnly=true)`、`bot_usage_turns(days=7, minCostUsd=0.05, limit=200)`、`bot_audit_recent(limit=200)` 拉取本周异常、按 bot/模型维度的用量汇总与按成本排序的原始 turn 明细。
+   - 仅当需要核查委派或触发运行状态（`bot_delegations`、`bot_trigger_runs`）时，以只读方式查询数据目录（默认为 `~/.paseo/plugin-data/team-collab/`，若设置 `PASEO_HOME` 则在其下 `plugin-data/team-collab/`）下的 `bots/bots.sqlite`。
    - 产出：原始失败、用户纠正、护栏拦截与高耗样本集。
 
 2. **诊断**

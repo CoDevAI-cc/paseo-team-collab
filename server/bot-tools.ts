@@ -27,6 +27,7 @@ import {
   SYSTEM_BOT_MEMBER_ID,
   type BotDefinition,
   type BotSchedule,
+  type ModelUsageDetail,
   type TeamCollabHandoffCreateOutput,
   type TeamMemberProfile,
 } from "../shared/contracts.js";
@@ -1591,8 +1592,9 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         days: z.number().int().min(1).max(30).default(7),
         memberId: z.string().trim().min(1).optional(),
         workspaceId: z.string().trim().min(1).optional(),
+        groupBy: z.enum(["member", "bot", "model"]).default("member"),
       }),
-      execute: async ({ days, memberId, workspaceId }, context) => {
+      execute: async ({ days, memberId, workspaceId, groupBy }, context) => {
         if (!usageLedger) {
           return { text: "UsageLedger is unavailable in this runtime.", isError: true };
         }
@@ -1640,6 +1642,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               dailySeries: [],
               recentTurns: [],
               byWorkspace: [],
+              byModel: [],
             };
           } else if (allowedWsIds.length === 1) {
             result = await usageLedger.queryUsage(
@@ -1672,6 +1675,9 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             const byMemberMap = new Map(first.byMember.map((m) => [m.ownerId, { ...m }]));
             const recentTurns = [...first.recentTurns];
             const byWorkspace = [...(first.byWorkspace ?? [])];
+            const byModelMap = new Map<string, ModelUsageDetail>(
+              (first.byModel ?? []).map((m) => [`${m.provider}::${m.model}`, { ...m }]),
+            );
             for (let i = 1; i < perWs.length; i++) {
               const part = perWs[i]!;
               totals.turns += part.totals.turns;
@@ -1699,6 +1705,23 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                   byMemberMap.set(m.ownerId, { ...m });
                 }
               }
+              for (const m of part.byModel ?? []) {
+                const key = `${m.provider}::${m.model}`;
+                const existing = byModelMap.get(key);
+                if (existing) {
+                  existing.turns += m.turns;
+                  existing.completedTurns += m.completedTurns;
+                  existing.failedTurns += m.failedTurns;
+                  existing.inputTokens += m.inputTokens;
+                  existing.cachedInputTokens += m.cachedInputTokens;
+                  existing.outputTokens += m.outputTokens;
+                  existing.totalCostUsd =
+                    Math.round((existing.totalCostUsd + m.totalCostUsd) * 1e8) / 1e8;
+                  existing.durationMs += m.durationMs;
+                } else {
+                  byModelMap.set(key, { ...m });
+                }
+              }
               recentTurns.push(...part.recentTurns);
               if (part.byWorkspace) {
                 byWorkspace.push(...part.byWorkspace);
@@ -1711,6 +1734,12 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               byMember: Array.from(byMemberMap.values()),
               recentTurns: recentTurns.slice(0, 25),
               byWorkspace,
+              byModel: Array.from(byModelMap.values()).sort(
+                (a, b) =>
+                  b.totalCostUsd - a.totalCostUsd ||
+                  b.turns - a.turns ||
+                  a.model.localeCompare(b.model),
+              ),
             };
           }
         } else {
@@ -1724,6 +1753,92 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             },
             { rosterMembers },
           );
+        }
+
+        if (groupBy === "bot") {
+          const byBotMap = new Map<
+            string,
+            {
+              botId: string;
+              turns: number;
+              failedTurns: number;
+              inputTokens: number;
+              cachedInputTokens: number;
+              outputTokens: number;
+              totalCostUsd: number;
+            }
+          >();
+          for (const ws of result.byWorkspace ?? []) {
+            const botId =
+              ws.workspaceId.startsWith("bot:") && ws.workspaceId.length > 4
+                ? ws.workspaceId.slice(4)
+                : "non-bot";
+            const existing = byBotMap.get(botId);
+            if (existing) {
+              existing.turns += ws.turns;
+              existing.failedTurns += ws.failedTurns;
+              existing.inputTokens += ws.inputTokens;
+              existing.cachedInputTokens += ws.cachedInputTokens;
+              existing.outputTokens += ws.outputTokens;
+              existing.totalCostUsd =
+                Math.round((existing.totalCostUsd + ws.totalCostUsd) * 1e8) / 1e8;
+            } else {
+              byBotMap.set(botId, {
+                botId,
+                turns: ws.turns,
+                failedTurns: ws.failedTurns,
+                inputTokens: ws.inputTokens,
+                cachedInputTokens: ws.cachedInputTokens,
+                outputTokens: ws.outputTokens,
+                totalCostUsd: ws.totalCostUsd,
+              });
+            }
+          }
+          const byBot = Array.from(byBotMap.values()).sort(
+            (a, b) =>
+              b.totalCostUsd - a.totalCostUsd ||
+              b.turns - a.turns ||
+              a.botId.localeCompare(b.botId),
+          );
+          return {
+            text: JSON.stringify(
+              {
+                fromDate,
+                toDate,
+                groupBy,
+                totals: result.totals,
+                byBot,
+              },
+              null,
+              2,
+            ),
+            structuredContent: {
+              ...result,
+              groupBy,
+              byBot,
+            },
+          };
+        }
+
+        if (groupBy === "model") {
+          const byModel = result.byModel ?? [];
+          return {
+            text: JSON.stringify(
+              {
+                fromDate,
+                toDate,
+                groupBy,
+                totals: result.totals,
+                byModel,
+              },
+              null,
+              2,
+            ),
+            structuredContent: {
+              ...result,
+              groupBy,
+            },
+          };
         }
 
         return {
@@ -1742,13 +1857,68 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       },
     });
 
+    const usageTurnsTool = defineAgentTool({
+      name: "bot_usage_turns",
+      title: "Query Usage Turn Events",
+      description:
+        "Query turn-level usage and outcome records from UsageLedger ordered by cost descending.",
+      input: z.object({
+        days: z.number().int().min(1).max(30).default(7),
+        limit: z.number().int().min(1).max(200).default(50),
+        minCostUsd: z.number().min(0).optional(),
+        failedOnly: z.boolean().optional(),
+      }),
+      execute: async ({ days, limit, minCostUsd, failedOnly }, context) => {
+        if (!usageLedger) {
+          return { text: "UsageLedger is unavailable in this runtime.", isError: true };
+        }
+        const liveBot = getLiveBot();
+        const effectiveMemberId = liveBot.scope === "personal" ? liveBot.ownerMemberId : undefined;
+        const hasProjectScope = liveBot.guardrails.allowedProjectKeys.length > 0;
+        const wsScope = hasProjectScope
+          ? await collectWorkspaceCandidatesById(context.paseo, liveBot)
+          : null;
+
+        let allowedWsIds: string[] | undefined;
+        if (wsScope && wsScope.listed) {
+          allowedWsIds = Array.from(wsScope.allowedWorkspaceIds).slice(0, 20);
+          if (allowedWsIds.length === 0) {
+            const emptyPayload = { days, total: 0, turns: [] };
+            return {
+              text: JSON.stringify(emptyPayload, null, 2),
+              structuredContent: emptyPayload,
+            };
+          }
+        }
+
+        const sinceIso = new Date(Date.now() - days * 86_400_000).toISOString();
+        const res = usageLedger.queryUsageTurns({
+          sinceIso,
+          ...(effectiveMemberId ? { memberId: effectiveMemberId } : {}),
+          ...(allowedWsIds ? { workspaceIds: allowedWsIds } : {}),
+          ...(minCostUsd !== undefined ? { minCostUsd } : {}),
+          ...(failedOnly !== undefined ? { failedOnly } : {}),
+          limit,
+        });
+        const payload = {
+          days,
+          total: res.total,
+          turns: res.turns,
+        };
+        return {
+          text: JSON.stringify(payload, null, 2),
+          structuredContent: payload,
+        };
+      },
+    });
+
     const auditRecentTool = defineAgentTool({
       name: "bot_audit_recent",
       title: "Query Recent Security & Audit Events",
       description:
         "Query recent permission decisions, policy guard blocks, handoffs, and budget alerts from UsageLedger.",
       input: z.object({
-        limit: z.number().int().min(1).max(50).default(20),
+        limit: z.number().int().min(1).max(500).default(20),
         category: AuditCategorySchema.optional(),
       }),
       execute: async ({ limit, category }, context) => {
@@ -1759,7 +1929,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         const isPersonal = liveBot.scope === "personal";
         const hasProjectScope = liveBot.guardrails.allowedProjectKeys.length > 0;
         const fetchLimit =
-          isPersonal || hasProjectScope ? Math.min(200, Math.max(limit * 4, 50)) : limit;
+          isPersonal || hasProjectScope ? Math.min(500, Math.max(limit * 4, 50)) : limit;
         const res = usageLedger.queryAuditEvents({
           limit: fetchLimit,
           offset: 0,
@@ -2016,6 +2186,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       inspectAgentTool,
       triageAckTool,
       usageSummaryTool,
+      usageTurnsTool,
       auditRecentTool,
     );
   }
@@ -2092,7 +2263,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         "Inspect recent user-agent conversation turns, repeated user corrections/failures, and permission patterns within this bot's permitted scope for memory & learning distillation.",
       input: z.object({
         days: z.number().int().min(1).max(30).default(7),
-        maxItems: z.number().int().min(1).max(50).default(25),
+        maxItems: z.number().int().min(1).max(500).default(25),
         includeBotTurns: z.boolean().default(false),
       }),
       execute: async ({ days, maxItems, includeBotTurns }) => {
@@ -2117,7 +2288,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           ...(allowedOwnerIds ? { allowedOwnerIds } : {}),
           includeBotTurns,
           allowedBotWorkspaceId: ownBotWorkspaceId,
-          limit: Math.min(100, maxItems * 2),
+          limit: maxItems * 2,
         });
 
         const scopedTurns = rawTurns

@@ -79,6 +79,7 @@ const MAX_READ_RECEIPTS = 4_000;
 const SNOOZE_DURATION_MS = 60 * 60_000;
 
 export interface WorkDigestRow {
+  turnId?: string | null;
   timestamp: string;
   ownerId: string;
   ownerName: string;
@@ -97,6 +98,19 @@ export interface WorkDigestRow {
   resultSummary: string | null;
   changedFiles: string[];
   prUrl: string | null;
+}
+
+export interface UsageTurnSummaryRow {
+  turnId: string | null;
+  workspaceId: string | null;
+  agentId: string;
+  model: string | null;
+  outcome: string;
+  stopKind: TurnStopKind;
+  inputTokens: number;
+  outputTokens: number;
+  totalCostUsd: number;
+  startedAt: string;
 }
 
 function parseChangedFilesList(raw: string | null | undefined): string[] {
@@ -5469,14 +5483,14 @@ export class UsageLedger {
       sqlParams.push(params.allowedBotWorkspaceId);
     }
 
-    const boundedLimit = Math.max(1, Math.min(100, Math.floor(params.limit ?? 40)));
+    const boundedLimit = Math.max(1, Math.min(MAX_EXPORT_ROWS, Math.floor(params.limit ?? 40)));
     sqlParams.push(boundedLimit);
 
     const rows = this.db
       .prepare(
         `
           SELECT
-            timestamp, owner_id, owner_name, owner_kind, workspace_id, branch,
+            turn_id, timestamp, owner_id, owner_name, owner_kind, workspace_id, branch,
             agent_id, provider, model, outcome, stop_kind, asks_user,
             nudge_kind, nudge_quote, prompt_preview, result_summary,
             changed_files_json, pr_url
@@ -5487,6 +5501,7 @@ export class UsageLedger {
         `,
       )
       .all(...sqlParams) as Array<{
+      turn_id: string | null;
       timestamp: string;
       owner_id: string;
       owner_name: string;
@@ -5508,6 +5523,7 @@ export class UsageLedger {
     }>;
 
     return rows.map((row) => ({
+      ...(row.turn_id ? { turnId: row.turn_id } : {}),
       timestamp: row.timestamp,
       ownerId: row.owner_id,
       ownerName: row.owner_name,
@@ -5527,6 +5543,94 @@ export class UsageLedger {
       changedFiles: parseChangedFilesList(row.changed_files_json),
       prUrl: row.pr_url,
     }));
+  }
+
+  queryUsageTurns(params: {
+    sinceIso: string;
+    memberId?: string | null;
+    workspaceIds?: readonly string[] | null;
+    minCostUsd?: number;
+    failedOnly?: boolean;
+    limit?: number;
+  }): { total: number; turns: UsageTurnSummaryRow[] } {
+    if (!this.db.isOpen) {
+      return { total: 0, turns: [] };
+    }
+    const clauses: string[] = ["timestamp >= ?"];
+    const sqlParams: Array<string | number> = [params.sinceIso];
+
+    if (params.memberId) {
+      clauses.push("owner_id = ?");
+      sqlParams.push(params.memberId);
+    }
+
+    if (params.workspaceIds) {
+      const uniqueWs = Array.from(
+        new Set(params.workspaceIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+      );
+      if (uniqueWs.length === 0) {
+        return { total: 0, turns: [] };
+      }
+      clauses.push(`workspace_id IN (${uniqueWs.map(() => "?").join(", ")})`);
+      sqlParams.push(...uniqueWs);
+    }
+
+    if (params.failedOnly) {
+      clauses.push("(outcome = 'failed' OR stop_kind = 'failed')");
+    }
+
+    if (typeof params.minCostUsd === "number" && Number.isFinite(params.minCostUsd)) {
+      clauses.push("cost_usd >= ?");
+      sqlParams.push(params.minCostUsd);
+    }
+
+    const whereSql = `WHERE ${clauses.join(" AND ")}`;
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM turn_events ${whereSql}`)
+      .get(...sqlParams) as { cnt?: number | null } | undefined;
+    const total = toNonNegInt(Number(countRow?.cnt) || 0);
+
+    const boundedLimit = Math.max(1, Math.min(200, Math.floor(params.limit ?? 50)));
+    const rows = this.db
+      .prepare(
+        `
+          SELECT
+            turn_id, workspace_id, agent_id, model, outcome, stop_kind,
+            input_tokens, output_tokens, cost_usd, timestamp
+          FROM turn_events
+          ${whereSql}
+          ORDER BY cost_usd DESC, timestamp DESC, id DESC
+          LIMIT ?
+        `,
+      )
+      .all(...sqlParams, boundedLimit) as Array<{
+      turn_id: string | null;
+      workspace_id: string | null;
+      agent_id: string;
+      model: string | null;
+      outcome: string;
+      stop_kind: string;
+      input_tokens: number;
+      output_tokens: number;
+      cost_usd: number;
+      timestamp: string;
+    }>;
+
+    return {
+      total,
+      turns: rows.map((row) => ({
+        turnId: row.turn_id ?? null,
+        workspaceId: row.workspace_id ?? null,
+        agentId: row.agent_id,
+        model: row.model ?? null,
+        outcome: row.outcome,
+        stopKind: normalizeStopKind(row.stop_kind, row.outcome),
+        inputTokens: Number(row.input_tokens) || 0,
+        outputTokens: Number(row.output_tokens) || 0,
+        totalCostUsd: roundUsd(Number(row.cost_usd) || 0),
+        startedAt: row.timestamp,
+      })),
+    };
   }
 
   forgetAgent(agentId: string): void {

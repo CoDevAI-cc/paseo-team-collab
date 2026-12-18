@@ -440,6 +440,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         "bot_handoff_workspace",
         "bot_triage_summary",
         "bot_usage_summary",
+        "bot_usage_turns",
         "bot_audit_recent",
         "bot_notify_teammates",
       ]),
@@ -1119,6 +1120,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     expect(digestPayload.counts.correctionsOrFailures).toBe(1);
     expect(digestPayload.correctionsAndFailures[0]).toEqual(
       expect.objectContaining({
+        turnId: "t1",
         ownerId: "jerry",
         workspaceId: "prj_allowed",
       }),
@@ -2105,5 +2107,339 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     expect(auditActions).toEqual(
       expect.arrayContaining(["bot.triage_ack", "bot.stop_agent", "bot.handoff_annotate"]),
     );
+  });
+
+  it("supports groupBy='bot' on bot_usage_summary, bot_usage_turns filtering/scoping, high-limit bot_audit_recent, and untruncated bot_recent_work_digest with turnId", async () => {
+    const teamCurator = botStore.upsertBot({
+      id: "curator-test",
+      name: "Curator Test",
+      templateId: "ops",
+      avatar: { kind: "preset", presetId: "ops", color: "indigo" },
+      scope: "team",
+      ownerMemberId: "jerry",
+      teamSlug: null,
+      maintainerMemberIds: [],
+      primaryAgentId: "ag_curator",
+      memoryPolicy: {
+        mode: "local",
+        externalMcpIds: [],
+        autoExtractMemory: true,
+        coreMemoryMaxBytes: 8192,
+      },
+      mcpBindings: [],
+      enabledHostSkillIds: [],
+      enabledBuiltinToolGroups: ["ops"],
+      webhooks: [],
+      schedules: [],
+      eventSubscriptions: [],
+      guardrails: {
+        ...DEFAULT_BOT_GUARDRAILS,
+        allowedProjectKeys: [],
+      },
+      planGateEnabled: true,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    });
+
+    const personalBot = botStore.upsertBot({
+      id: "jerry-personal-usage",
+      name: "Jerry Personal Usage",
+      templateId: "ops",
+      avatar: { kind: "preset", presetId: "ops", color: "indigo" },
+      scope: "personal",
+      ownerMemberId: "jerry",
+      teamSlug: null,
+      maintainerMemberIds: [],
+      primaryAgentId: "ag_jerry_u",
+      memoryPolicy: {
+        mode: "local",
+        externalMcpIds: [],
+        autoExtractMemory: true,
+        coreMemoryMaxBytes: 8192,
+      },
+      mcpBindings: [],
+      enabledHostSkillIds: [],
+      enabledBuiltinToolGroups: ["ops"],
+      webhooks: [],
+      schedules: [],
+      eventSubscriptions: [],
+      guardrails: {
+        ...DEFAULT_BOT_GUARDRAILS,
+        allowedProjectKeys: [],
+      },
+      planGateEnabled: true,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    });
+
+    const nowMs = Date.now();
+    const recentIso = new Date(nowMs - 3_600_000).toISOString();
+    const staleIso = new Date(nowMs - 10 * 86_400_000).toISOString();
+
+    const jerryOwner = {
+      id: "jerry",
+      name: "Jerry",
+      email: "jerry@acme.example",
+      kind: "member" as const,
+      assignedAt: recentIso,
+    };
+    const aliceOwner = {
+      id: "alice",
+      name: "Alice",
+      email: "alice@acme.example",
+      kind: "member" as const,
+      assignedAt: recentIso,
+    };
+
+    // Bot & non-bot turns for groupBy="bot" and bot_usage_turns
+    usageLedger.recordTurnEnd({
+      agentId: "ag_cur_1",
+      turnId: "turn_cur_1",
+      finishedAt: recentIso,
+      owner: jerryOwner,
+      workspaceId: "bot:curator-test",
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      outcome: "completed",
+      currentUsage: {
+        inputTokens: 1000,
+        cachedInputTokens: 200,
+        outputTokens: 300,
+        totalCostUsd: 0.4,
+      },
+    });
+    usageLedger.recordTurnEnd({
+      agentId: "ag_ops_1",
+      turnId: "turn_ops_fail",
+      finishedAt: recentIso,
+      owner: jerryOwner,
+      workspaceId: "bot:ops-guard",
+      provider: "claude",
+      model: "claude-opus-4-5",
+      outcome: "failed",
+      stopKind: "failed",
+      currentUsage: {
+        inputTokens: 2000,
+        cachedInputTokens: 100,
+        outputTokens: 400,
+        totalCostUsd: 0.9,
+      },
+    });
+    usageLedger.recordTurnEnd({
+      agentId: "ag_ws_1",
+      turnId: "turn_ws_1",
+      finishedAt: recentIso,
+      owner: jerryOwner,
+      workspaceId: "ws_alpha",
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      outcome: "completed",
+      currentUsage: {
+        inputTokens: 500,
+        cachedInputTokens: 50,
+        outputTokens: 150,
+        totalCostUsd: 0.2,
+      },
+    });
+    usageLedger.recordTurnEnd({
+      agentId: "ag_ws_2",
+      turnId: "turn_ws_2_fail",
+      finishedAt: recentIso,
+      owner: aliceOwner,
+      workspaceId: "ws_beta",
+      provider: "claude",
+      model: "claude-opus-4-5",
+      outcome: "failed",
+      stopKind: "failed",
+      currentUsage: {
+        inputTokens: 1500,
+        cachedInputTokens: 0,
+        outputTokens: 250,
+        totalCostUsd: 0.7,
+      },
+    });
+    // Old turn outside 3-day window
+    usageLedger.recordTurnEnd({
+      agentId: "ag_old",
+      turnId: "turn_old_expensive",
+      finishedAt: staleIso,
+      owner: jerryOwner,
+      workspaceId: "ws_alpha",
+      provider: "claude",
+      model: "claude-opus-4-5",
+      outcome: "failed",
+      stopKind: "failed",
+      currentUsage: {
+        inputTokens: 5000,
+        cachedInputTokens: 0,
+        outputTokens: 1000,
+        totalCostUsd: 2.5,
+      },
+    });
+
+    const teamTools = createBotBuiltinTools({
+      bot: teamCurator,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+    });
+    const teamByName = new Map(teamTools.map((t) => [t.name, t]));
+    const personalTools = createBotBuiltinTools({
+      bot: personalBot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+    });
+    const personalByName = new Map(personalTools.map((t) => [t.name, t]));
+    const toolCtx = {
+      agent: { id: "ag_curator" },
+      paseo: {} as PluginHookContext["paseo"],
+      signal: new AbortController().signal,
+    } as never;
+
+    // 1. bot_usage_summary groupBy="bot"
+    const botSummaryRes = await teamByName
+      .get("bot_usage_summary")!
+      .execute({ days: 7, groupBy: "bot" }, toolCtx);
+    expect(botSummaryRes.isError).toBeUndefined();
+    const byBot = (
+      botSummaryRes.structuredContent as {
+        byBot: Array<{
+          botId: string;
+          turns: number;
+          failedTurns: number;
+          inputTokens: number;
+          cachedInputTokens: number;
+          outputTokens: number;
+          totalCostUsd: number;
+        }>;
+      }
+    ).byBot;
+    expect(byBot.find((b) => b.botId === "ops-guard")).toEqual({
+      botId: "ops-guard",
+      turns: 1,
+      failedTurns: 1,
+      inputTokens: 2000,
+      cachedInputTokens: 100,
+      outputTokens: 400,
+      totalCostUsd: 0.9,
+    });
+    expect(byBot.find((b) => b.botId === "non-bot")).toEqual({
+      botId: "non-bot",
+      turns: 2,
+      failedTurns: 1,
+      inputTokens: 2000,
+      cachedInputTokens: 50,
+      outputTokens: 400,
+      totalCostUsd: 0.9,
+    });
+    expect(byBot.find((b) => b.botId === "curator-test")).toEqual({
+      botId: "curator-test",
+      turns: 1,
+      failedTurns: 0,
+      inputTokens: 1000,
+      cachedInputTokens: 200,
+      outputTokens: 300,
+      totalCostUsd: 0.4,
+    });
+
+    // 2. bot_usage_turns: window, failedOnly, minCostUsd, limit vs total, and personal scope isolation
+    const allRecentTurns = await teamByName
+      .get("bot_usage_turns")!
+      .execute({ days: 3, limit: 2 }, toolCtx);
+    const allRecentSc = allRecentTurns.structuredContent as {
+      days: number;
+      total: number;
+      turns: Array<{
+        turnId: string | null;
+        totalCostUsd: number;
+        startedAt: string;
+        outcome: string;
+      }>;
+    };
+    expect(allRecentSc.days).toBe(3);
+    expect(allRecentSc.total).toBe(4);
+    expect(allRecentSc.turns).toHaveLength(2);
+    expect(allRecentSc.turns.map((t) => t.turnId)).toEqual(["turn_ops_fail", "turn_ws_2_fail"]);
+    expect(allRecentSc.turns[0]?.startedAt).toBe(recentIso);
+
+    const failedMinCostTurns = await teamByName
+      .get("bot_usage_turns")!
+      .execute({ days: 3, failedOnly: true, minCostUsd: 0.8, limit: 50 }, toolCtx);
+    const failedMinSc = failedMinCostTurns.structuredContent as {
+      total: number;
+      turns: Array<{ turnId: string | null }>;
+    };
+    expect(failedMinSc.total).toBe(1);
+    expect(failedMinSc.turns.map((t) => t.turnId)).toEqual(["turn_ops_fail"]);
+
+    const windowTurns = await teamByName
+      .get("bot_usage_turns")!
+      .execute({ days: 15, minCostUsd: 2.0, limit: 50 }, toolCtx);
+    expect(
+      (windowTurns.structuredContent as { turns: Array<{ turnId: string | null }> }).turns.map(
+        (t) => t.turnId,
+      ),
+    ).toEqual(["turn_old_expensive"]);
+
+    // Personal bot must NOT see alice's turn_ws_2_fail
+    const personalTurns = await personalByName
+      .get("bot_usage_turns")!
+      .execute({ days: 3, limit: 50 }, toolCtx);
+    const personalIds = (
+      personalTurns.structuredContent as { turns: Array<{ turnId: string | null }> }
+    ).turns.map((t) => t.turnId);
+    expect(personalIds).toEqual(["turn_ops_fail", "turn_cur_1", "turn_ws_1"]);
+    expect(personalIds).not.toContain("turn_ws_2_fail");
+
+    // 3. bot_audit_recent supports limit up to 500 (no longer capped at 50)
+    for (let i = 0; i < 65; i += 1) {
+      usageLedger.recordAuditEvent({
+        timestamp: recentIso,
+        category: "policy_guard",
+        action: `audit.bulk.${i}`,
+        riskLevel: "info",
+        actorSource: "system",
+        actorId: "jerry",
+        summary: `Bulk audit ${i}`,
+      });
+    }
+    const bulkAuditRes = await teamByName.get("bot_audit_recent")!.execute({ limit: 120 }, toolCtx);
+    expect(
+      (bulkAuditRes.structuredContent as { events: unknown[] }).events.length,
+    ).toBeGreaterThanOrEqual(65);
+
+    // 4. bot_recent_work_digest large window (> 100 turns) no longer truncates and includes turnId
+    for (let i = 0; i < 126; i += 1) {
+      usageLedger.recordTurnEnd({
+        agentId: `ag_bulk_${i}`,
+        turnId: `turn_bulk_${i}`,
+        finishedAt: recentIso,
+        owner: jerryOwner,
+        workspaceId: "ws_alpha",
+        provider: "claude",
+        model: "claude-sonnet-4-5",
+        outcome: i === 0 ? "failed" : "completed",
+        stopKind: i === 0 ? "failed" : "completed",
+        promptPreview: `Bulk task ${i}`,
+        resultSummary: `Summary ${i}`,
+      });
+    }
+    const largeDigestRes = await teamByName
+      .get("bot_recent_work_digest")!
+      .execute({ days: 7, maxItems: 200, includeBotTurns: true }, toolCtx);
+    const largeDigestSc = largeDigestRes.structuredContent as {
+      counts: { turnsScanned: number };
+      correctionsAndFailures: Array<{ turnId?: string | null }>;
+      recentHighlights: Array<{ turnId?: string | null }>;
+    };
+    // 4 recent turns from above (including bot:curator-test) + 126 bulk turns = 129 (bot:ops-guard excluded unless own bot)
+    // Wait: teamCurator's ownBotWorkspaceId is "bot:curator-test", so bot:ops-guard is excluded by queryWorkDigest;
+    // 3 non-ops-guard recent turns + 126 bulk turns = 129 turns in scope!
+    expect(largeDigestSc.counts.turnsScanned).toBe(129);
+    expect(largeDigestSc.correctionsAndFailures.some((r) => r.turnId === "turn_bulk_0")).toBe(true);
+    expect(largeDigestSc.recentHighlights.some((r) => typeof r.turnId === "string")).toBe(true);
   });
 });
