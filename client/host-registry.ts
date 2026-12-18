@@ -383,6 +383,7 @@ export interface TeamCollabHostEntry {
     hostId?: string | null;
     tab?: BotGraphViewMode;
     rootTaskId?: string;
+    taskId?: string;
     focusBotId?: string;
     actorMemberId?: string;
   }): void;
@@ -594,6 +595,7 @@ export interface RegisterTeamCollabHostInput {
     hostId?: string | null;
     tab?: BotGraphViewMode;
     rootTaskId?: string;
+    taskId?: string;
     focusBotId?: string;
     actorMemberId?: string;
   }): void;
@@ -2036,6 +2038,7 @@ export function openHostBotGraph(params: {
   hostId?: string | null;
   tab?: BotGraphViewMode;
   rootTaskId?: string;
+  taskId?: string;
   focusBotId?: string;
   actorMemberId?: string;
 }): boolean {

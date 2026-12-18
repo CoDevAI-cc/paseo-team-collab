@@ -11,6 +11,7 @@ import { BotNotifier } from "../server/bot-notifier.js";
 import { BotRuntime } from "../server/bot-runtime.js";
 import { BotScheduler } from "../server/bot-scheduler.js";
 import { BotStore } from "../server/bot-store.js";
+import { BotTaskService } from "../server/bot-task-service.js";
 import { SecretStore } from "../server/secret-store.js";
 import { UsageLedger } from "../server/usage-ledger.js";
 import {
@@ -21,6 +22,7 @@ import {
   TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY,
   TEAM_COLLAB_BOT_ID_META_KEY,
 } from "../shared/bots.js";
+import { BOT_TASK_MAX_TREE_DEPTH } from "../shared/contracts.js";
 import { TEAM_COLLAB_OWNER_META_KEY, type TeamMemberProfile } from "../shared/settings.js";
 
 const ROSTER: TeamMemberProfile[] = [
@@ -2878,5 +2880,151 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
     expect(taskMessage).not.toContain("[Review & Decision Protocol]");
     expect(taskMessage).not.toContain("Incremental review budget");
     expect(taskMessage).not.toContain("Do not re-run full build/test suites");
+  });
+
+  it("enforces task write permissions on team_bot_delegate and cleans up running delegations if ensureTaskForDelegation fails (HIGH #2, #5)", async () => {
+    const harness = createMockPaseoHarness();
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    const localCoordinator = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      botTaskService: taskService,
+      getScheduler: () => scheduler,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+
+    const targetCreated = await runtime.createBot(
+      {
+        actorMemberId: "jerry",
+        name: "Helper Ops",
+        templateId: "ops",
+        scope: "team",
+        teamSlug: "core",
+      },
+      harness.paseo,
+    );
+    const foreignOwnerTask = memoryStore.createTask({
+      title: "Alice personal task",
+      ownerBotId: "alice-only-bot",
+      requesterKind: "member",
+      requesterId: "alice",
+    });
+
+    const caller: MockAgentState = {
+      id: "ag_caller_sec",
+      cwd: path.join(tmpDir, "repo"),
+      workspaceId: "ws_sec",
+      title: "Jerry Agent",
+      status: "idle",
+      labels: {},
+      pendingPermissions: [],
+      capabilities: { tools: true },
+      metadata: {
+        [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER_META,
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: [targetCreated.summary.bot.id],
+        [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: {
+          [targetCreated.summary.bot.id]: "collaborator",
+        },
+      },
+    };
+    harness.registerAgent(caller);
+
+    const openRes = await localCoordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: caller.id,
+          cwd: caller.cwd,
+          workspaceId: caller.workspaceId,
+          title: caller.title,
+          metadata: caller.metadata,
+          tools: [],
+          appendSystemPrompt: [],
+          mcpServers: {},
+          env: {},
+        },
+      } as never,
+      { paseo: harness.paseo } as never,
+    );
+    const delegateTool = openRes!.tools!.find((t) => t.name === "team_bot_delegate")!;
+    const ctx = makeToolContext(caller, harness.paseo) as never;
+
+    // Member cannot bind unauthorized foreign task via team_bot_delegate
+    const deniedRes = await delegateTool.execute(
+      {
+        botId: targetCreated.summary.bot.id,
+        task: "Try hijack",
+        taskId: foreignOwnerTask.taskId,
+        parentTaskId: foreignOwnerTask.taskId,
+        mode: "async",
+      },
+      ctx,
+    );
+    expect(deniedRes.isError).toBe(true);
+    expect(deniedRes.text).toMatch(/Permission denied|not found/i);
+
+    // Parent depth >= BOT_TASK_MAX_TREE_DEPTH rejected cleanly
+    let deepTask = memoryStore.createTask({
+      title: "Root 1",
+      ownerBotId: targetCreated.summary.bot.id,
+      requesterKind: "member",
+      requesterId: "jerry",
+    });
+    for (let d = 2; d <= BOT_TASK_MAX_TREE_DEPTH; d += 1) {
+      deepTask = memoryStore.createTask({
+        title: `Level ${d}`,
+        ownerBotId: targetCreated.summary.bot.id,
+        requesterKind: "member",
+        requesterId: "jerry",
+        parentTaskId: deepTask.taskId,
+      });
+    }
+    const depthRes = await delegateTool.execute(
+      {
+        botId: targetCreated.summary.bot.id,
+        task: "Too deep",
+        parentTaskId: deepTask.taskId,
+        mode: "async",
+      },
+      ctx,
+    );
+    expect(depthRes.isError).toBe(true);
+    expect(depthRes.text).toMatch(/depth exceeds/i);
+
+    // If ensureTaskForDelegation throws after delegation record creation, mark delegation failed so thread isn't deadlocked
+    const ensureSpy = vi
+      .spyOn(taskService, "ensureTaskForDelegation")
+      .mockRejectedValueOnce(new Error("Simulated SQLite task bind failure"));
+    const bindFailRes = await delegateTool.execute(
+      {
+        botId: targetCreated.summary.bot.id,
+        task: "First attempt fails binding",
+        mode: "async",
+      },
+      ctx,
+    );
+    expect(bindFailRes.isError).toBe(true);
+    expect(bindFailRes.text).toContain("Simulated SQLite task bind failure");
+    const failedDel = memoryStore.listDelegationsForCaller(caller.id, 5)[0]!;
+    expect(failedDel.status).toBe("failed");
+
+    ensureSpy.mockRestore();
+    // Next delegation on the SAME thread succeeds (not blocked by runningConflict)
+    const retryRes = await delegateTool.execute(
+      {
+        botId: targetCreated.summary.bot.id,
+        task: "Second attempt succeeds",
+        mode: "async",
+      },
+      ctx,
+    );
+    expect(retryRes.isError).not.toBe(true);
+    localCoordinator.dispose();
   });
 });

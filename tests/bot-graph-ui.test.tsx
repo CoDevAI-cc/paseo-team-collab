@@ -36,8 +36,9 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   };
 });
 
+import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
-import { resetTeamCollabHostRegistry } from "../client/host-registry.js";
+import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
 import { getSidebarPreferences, resetSidebarPreferencesForTests } from "../client/web.js";
 import { buildShowcaseBotTaskFlow, buildShowcaseBotTopology } from "../preview/showcase.js";
 import {
@@ -60,6 +61,7 @@ async function flush() {
 
 describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.clearAllMocks();
     previewHost.resetPreviewHostState();
     resetSidebarPreferencesForTests();
@@ -185,5 +187,264 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     expect(flow.lanes.length).toBe(3);
     expect(flow.tasks.length).toBe(4);
     expect(flow.edges.some((e) => e.kind === "depends_on" && e.satisfied === false)).toBe(true);
+  });
+
+  it("routes non-primary pendingPermissionEntries to their real agentId even when primaryAgentId is null (HIGH #3)", async () => {
+    setPlatformOs("web");
+    const respondCalls: Array<{ agentId: string; requestId: string }> = [];
+    let drawerApproved = false;
+    vi.spyOn(previewHost, "getPaseoClient").mockReturnValue({
+      agents: {
+        ref: (agentId: string) => ({
+          refresh: async () => ({
+            agent: {
+              id: agentId,
+              pendingPermissions: drawerApproved
+                ? []
+                : [{ id: "perm_side_thread_1", kind: "tool", name: "Bash", title: "Run check" }],
+            },
+          }),
+          respondToPermission: async (opts: { requestId: string }) => {
+            respondCalls.push({ agentId, requestId: opts.requestId });
+            drawerApproved = true;
+          },
+          send: async () => {},
+        }),
+      },
+    } as never);
+
+    const topo = buildShowcaseBotTopology("mac-studio-01");
+    const baseBot = topo.bots[0]!;
+    const sidePerm = {
+      requestId: "perm_side_thread_1",
+      kind: "tool" as const,
+      name: "Bash",
+      title: "Approve side thread execution",
+      description: "Run non-primary worker check",
+      command: "npm test",
+      filePath: null,
+      canApproveInPlace: true,
+      actions: [
+        {
+          id: "allow",
+          label: "Allow",
+          behavior: "allow" as const,
+          variant: "primary" as const,
+          isPersistent: false,
+        },
+      ],
+    };
+
+    const layout = { compact: false, platform: "web" as const, width: 1280, height: 820 } as never;
+    const onPermDone = vi.fn();
+    let drawerTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      drawerTree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{
+            kind: "bot",
+            bot: {
+              ...baseBot,
+              primaryAgentId: null,
+              waitingPermissionCount: 1,
+              pendingPermissions: [sidePerm],
+              pendingPermissionEntries: [{ agentId: "ag_side_thread_99", permission: sidePerm }],
+            },
+          }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={topo}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={onPermDone}
+        />,
+      );
+      await flush();
+    });
+
+    const allowBtn = drawerTree.root.find(
+      (n) => (n.props as { accessibilityLabel?: string }).accessibilityLabel === "Allow",
+    );
+    await act(async () => {
+      await (allowBtn.props as { onPress: () => Promise<void> }).onPress();
+      await flush();
+    });
+
+    expect(respondCalls).toEqual([
+      { agentId: "ag_side_thread_99", requestId: "perm_side_thread_1" },
+    ]);
+    expect(onPermDone).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      drawerTree.unmount();
+    });
+  });
+
+  it("resets state on host change, syncs drawer after permission approval, highlights params.taskId, and guards against unmount setState (MEDIUM #6)", async () => {
+    setPlatformOs("web");
+    const topoHost1 = buildShowcaseBotTopology("host-1");
+    const flowHost1 = buildShowcaseBotTaskFlow("host-1", "tsk_checkout_cutover");
+    const topoHost2 = buildShowcaseBotTopology("host-2");
+
+    let resolvedPerm = false;
+    const respondCalls: string[] = [];
+    vi.spyOn(previewHost, "getPaseoClient").mockReturnValue({
+      agents: {
+        ref: (agentId: string) => ({
+          refresh: async () => ({
+            agent: {
+              id: agentId,
+              pendingPermissions: resolvedPerm
+                ? []
+                : [
+                    {
+                      id: "perm_showcase_pay_1",
+                      kind: "tool",
+                      name: "Bash",
+                      title: "Run Safari Pay smoke verification script",
+                    },
+                  ],
+            },
+          }),
+          respondToPermission: async () => {
+            respondCalls.push(agentId);
+            resolvedPerm = true;
+          },
+          send: async () => {},
+        }),
+      },
+    } as never);
+
+    let resolveSlowHost2!: (val: ReturnType<typeof buildShowcaseBotTopology>) => void;
+    const slowHost2Promise = new Promise<ReturnType<typeof buildShowcaseBotTopology>>((resolve) => {
+      resolveSlowHost2 = resolve;
+    });
+
+    const reg1 = registerTeamCollabHost({
+      hostId: "host-1",
+      assignWorkspace: async (ws) => ({
+        workspaceId: ws,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBotTopology: async () => {
+        if (!resolvedPerm) return topoHost1;
+        return {
+          ...topoHost1,
+          workspaceGroups: topoHost1.workspaceGroups.map((wg) => ({
+            ...wg,
+            activeAgents: wg.activeAgents.map((ag) => ({ ...ag, pendingPermissions: [] })),
+          })),
+        };
+      },
+      getBotTaskFlow: async () => flowHost1,
+    });
+    const reg2 = registerTeamCollabHost({
+      hostId: "host-2",
+      assignWorkspace: async (ws) => ({
+        workspaceId: ws,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBotTopology: async () => slowHost2Promise,
+      getBotTaskFlow: async () => buildShowcaseBotTaskFlow("host-2", "tsk_checkout_cutover"),
+    });
+
+    const layout = { compact: false, platform: "web" as const, width: 1280, height: 820 } as never;
+    const hosts = [
+      { id: "host-1", serverId: "host-1", label: "Host 1" },
+      { id: "host-2", serverId: "host-2", label: "Host 2" },
+    ];
+
+    // 1. params.taskId highlights specific child task node on initial Task Flow open
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotGraphScreen
+          theme={TEST_THEME}
+          host={hosts[0] as never}
+          layout={layout}
+          params={{
+            hostId: "host-1",
+            tab: "task_flow",
+            rootTaskId: "tsk_checkout_cutover",
+            taskId: "tsk_cutover_ledger",
+            actorMemberId: "alice",
+          }}
+        />,
+      );
+      await flush();
+    });
+
+    const drawerSelectedChild = findByTestIdUnique(tree.root, "bot-graph-detail-drawer");
+    expect(collectTextContent(drawerSelectedChild).join(" ")).toContain(
+      "Reconcile webhook settlement ledger balance",
+    );
+
+    // 2. Switch to Topology, select agent with pending permission, approve -> drawer immediately clears stale permission
+    const topoTab = tree.root.find(
+      (n) =>
+        (n.props as { accessibilityLabel?: string }).accessibilityLabel === "botGraph.tabTopology",
+    );
+    await act(async () => {
+      (topoTab.props as { onPress: () => void }).onPress();
+      await flush();
+    });
+    const permAgentBtn = findByTestIdUnique(tree.root, "graph-node-agent:ag-pay-verify");
+    await act(async () => {
+      (permAgentBtn.props as { onPress: () => void }).onPress();
+      await flush();
+    });
+    const allowBtn = tree.root.find(
+      (n) => (n.props as { accessibilityLabel?: string }).accessibilityLabel === "Allow",
+    );
+    await act(async () => {
+      await (allowBtn.props as { onPress: () => Promise<void> }).onPress();
+      await flush();
+    });
+    expect(respondCalls).toEqual(["ag-pay-verify"]);
+    const syncedDrawer = findByTestIdUnique(tree.root, "bot-graph-detail-drawer");
+    expect(
+      syncedDrawer.findAll(
+        (n) => (n.props as { accessibilityLabel?: string }).accessibilityLabel === "Allow",
+      ),
+    ).toHaveLength(0);
+
+    // 3. Switch host pill -> clears drawer selection immediately, and unmount before slow fetch settles causes no errors
+    const host2Pill = findByTestIdUnique(tree.root, "bot-graph-host-pill-host-2");
+    await act(async () => {
+      (host2Pill.props as { onPress: () => void }).onPress();
+      await flush();
+    });
+    expect(tree.root.findAll((n) => n.props?.testID === "bot-graph-detail-drawer")).toHaveLength(0);
+
+    const consoleErrSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    await act(async () => {
+      tree.unmount();
+    });
+    await act(async () => {
+      resolveSlowHost2(topoHost2);
+      await flush();
+    });
+    expect(consoleErrSpy).not.toHaveBeenCalled();
+
+    reg1.dispose();
+    reg2.dispose();
   });
 });

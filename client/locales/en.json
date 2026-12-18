@@ -2121,6 +2121,8 @@
     "alertInterventionBadge": "{{count}} need attention",
     "alertUnreadBadge": "{{count}} unread",
     "alertEvolutionBadge": "{{count}} proposals",
+    "alertDriftTasksBadgeOne": "{{count}} task needs review",
+    "alertDriftTasksBadge": "{{count}} tasks need review",
     "quickJumpThreadsTitle": "Jump to thread",
     "inboxTitle": "Bots Inbox & Directory",
     "inboxNeedsAttentionTitle": "Needs your attention ({{count}})",

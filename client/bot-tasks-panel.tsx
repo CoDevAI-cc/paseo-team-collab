@@ -852,6 +852,7 @@ export function BotTasksPanel({
                       hostEntry.openBotGraph({
                         tab: "task_flow",
                         rootTaskId: task.rootTaskId,
+                        taskId: task.taskId,
                         ...(actorMemberId ? { actorMemberId } : {}),
                       });
                     } else {
@@ -859,6 +860,7 @@ export function BotTasksPanel({
                         hostId: hostEntry.hostId,
                         tab: "task_flow",
                         rootTaskId: task.rootTaskId,
+                        taskId: task.taskId,
                         ...(actorMemberId ? { actorMemberId } : {}),
                       });
                     }
@@ -887,6 +889,7 @@ export function BotTasksPanel({
                       hostEntry.openBotGraph({
                         tab: "task_flow",
                         rootTaskId: task.rootTaskId,
+                        taskId: task.taskId,
                         ...(actorMemberId ? { actorMemberId } : {}),
                       });
                     } else {
@@ -894,6 +897,7 @@ export function BotTasksPanel({
                         hostId: hostEntry.hostId,
                         tab: "task_flow",
                         rootTaskId: task.rootTaskId,
+                        taskId: task.taskId,
                         ...(actorMemberId ? { actorMemberId } : {}),
                       });
                     }

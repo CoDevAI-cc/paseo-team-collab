@@ -23,7 +23,7 @@ import { deepJsonEqual } from "../shared/sidebar-model.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotEditorModal } from "./bot-editor-modal.js";
 import { BotInboxSheet } from "./bot-inbox-sheet.js";
-import { useTeamCollabTranslation } from "./messages.js";
+import { translateCount, useTeamCollabTranslation } from "./messages.js";
 import {
   demoteOtherHostPrimaryPersonalBots,
   getTeamCollabHostEntry,
@@ -500,7 +500,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
         .join("|"),
     [summaries],
   );
-  const alertSignature = `${alertSummary.interventionCount}:${alertSummary.unreadMessageCount}:${alertSummary.evolutionCount}:${delegatedRunningTotal}:${summaries.length}:${threadTitleSignature}`;
+  const alertSignature = `${alertSummary.interventionCount}:${alertSummary.unreadMessageCount}:${alertSummary.evolutionCount}:${alertSummary.driftAlertTaskCount}:${delegatedRunningTotal}:${summaries.length}:${threadTitleSignature}`;
 
   const handleDockLayout = useCallback((event: LayoutChangeEvent) => {
     const nextWidth = Math.round(event.nativeEvent.layout.width);
@@ -978,6 +978,33 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
           >
             <Text style={[styles.alertPillText, { color: theme.colors.accent }]}>
               ✦ {alertSummary.evolutionCount}
+            </Text>
+          </Pressable>
+        ) : null}
+
+        {alertSummary.driftAlertTaskCount > 0 ? (
+          <Pressable
+            testID="bot-dock-drift-alert-badge"
+            accessibilityRole="button"
+            accessibilityLabel={translateCount(
+              t,
+              alertSummary.driftAlertTaskCount,
+              "bots.alertDriftTasksBadgeOne",
+              "bots.alertDriftTasksBadge",
+            )}
+            onPress={() => setInboxOpen(true)}
+            hitSlop={4}
+            style={[
+              styles.alertPill,
+              {
+                backgroundColor: theme.colors.surface1,
+                borderColor: theme.colors.statusDanger,
+              },
+            ]}
+          >
+            <Icon name="AlertTriangle" size={10} color={theme.colors.statusDanger} />
+            <Text style={[styles.alertPillText, { color: theme.colors.statusDanger }]}>
+              {alertSummary.driftAlertTaskCount}
             </Text>
           </Pressable>
         ) : null}
@@ -1989,6 +2016,8 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   alertPill: {
+    flexDirection: "row",
+    gap: 3,
     paddingHorizontal: 6,
     paddingVertical: 2,
     borderRadius: 999,

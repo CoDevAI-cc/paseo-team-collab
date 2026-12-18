@@ -66,6 +66,7 @@ import type { BotRuntimeSummary } from "../shared/contracts.js";
 import {
   capturePlatformAndWindow,
   collectNativeViolations,
+  collectTextContent,
   restorePlatformAndWindow,
   SAMPLE_BOT_SUMMARY,
   setPlatformOs,
@@ -1922,6 +1923,77 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
         botTile.props.onPress();
       });
       expect(openedTargets[0]?.threadId).toBe("thr_saved");
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
+      resetSidebarPreferencesForTests();
+      reg.dispose();
+    }
+  });
+
+  it("renders BotDock drift alert pill badge safely on iOS when driftAlertTaskCount > 0 (MEDIUM #9)", async () => {
+    setPlatformOs("ios");
+    const driftBot: BotRuntimeSummary = {
+      ...SAMPLE_BOT_SUMMARY,
+      status: "idle",
+      unreadCount: 0,
+      driftAlertTaskCount: 2,
+      threads: [
+        {
+          threadId: "thr_primary",
+          botId: "conductor-1",
+          agentId: "ag_bot_1",
+          title: "Main",
+          isPrimary: true,
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-17T00:00:00.000Z",
+          lastActivityAt: "2026-12-17T01:00:00.000Z",
+        },
+      ],
+    };
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (ws) => ({
+        workspaceId: ws,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({
+        hostId: "m4",
+        bots: [driftBot],
+        memberRoster: [],
+      }),
+    });
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotDock
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            isCompactOrTouch={false}
+            onOpenBot={() => {}}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      const badge = renderer!.root.find((n) => n.props?.testID === "bot-dock-drift-alert-badge");
+      expect(badge).toBeDefined();
+      expect(collectTextContent(badge).join(" ")).toContain("2");
+      const tooSmallFonts = renderer!.root.findAll((n) => {
+        const flat = StyleSheet.flatten(n.props?.style) as { fontSize?: unknown } | undefined;
+        return typeof flat?.fontSize === "number" && flat.fontSize <= 9;
+      });
+      expect(tooSmallFonts).toEqual([]);
     } finally {
       if (renderer) {
         await act(async () => renderer!.unmount());

@@ -54,6 +54,8 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
     typeof params.rootTaskId === "string" && params.rootTaskId.trim()
       ? params.rootTaskId.trim()
       : null;
+  const paramTaskId =
+    typeof params.taskId === "string" && params.taskId.trim() ? params.taskId.trim() : null;
   const paramFocusBotId =
     typeof params.focusBotId === "string" && params.focusBotId.trim()
       ? params.focusBotId.trim()
@@ -74,6 +76,7 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
   const [focusNodeKey, setFocusNodeKey] = useState<string | null>(
     paramFocusBotId ? `bot:${paramFocusBotId}` : null,
   );
+  const [pendingHighlightTaskId, setPendingHighlightTaskId] = useState<string | null>(paramTaskId);
   const [selection, setSelection] = useState<BotGraphSelection | null>(null);
 
   const [topology, setTopology] = useState<BotGraphTopologyPayload | null>(null);
@@ -82,6 +85,14 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
   const [loadingFlow, setLoadingFlow] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [containerWidth, setContainerWidth] = useState<number>(layout.compact ? 360 : 1200);
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (paramHostId) {
@@ -97,10 +108,13 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
       setSelectedRootTaskId(paramRootTaskId);
       setFocusRootTaskId(paramRootTaskId);
     }
+    if (paramTaskId) {
+      setPendingHighlightTaskId(paramTaskId);
+    }
     if (paramFocusBotId) {
       setFocusNodeKey(`bot:${paramFocusBotId}`);
     }
-  }, [params.tab, paramRootTaskId, paramFocusBotId]);
+  }, [params.tab, paramRootTaskId, paramTaskId, paramFocusBotId]);
 
   const resolvedHostId = useMemo(() => {
     if (selectedHostId && getTeamCollabHostEntry(selectedHostId)) {
@@ -117,15 +131,35 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
     [resolvedHostId],
   );
 
-  const topoSeqRef = useRef(0);
-  const flowSeqRef = useRef(0);
-
-  const loadTopology = useCallback(async () => {
-    if (!activeHostEntry?.getBotTopology) {
-      setTopology(null);
+  const prevHostIdRef = useRef<string>(resolvedHostId);
+  useEffect(() => {
+    if (prevHostIdRef.current === resolvedHostId) {
       return;
     }
+    prevHostIdRef.current = resolvedHostId;
+    const matchesParamHost = Boolean(paramHostId && paramHostId === resolvedHostId);
+    setSelection(null);
+    setFlow(null);
+    setTopology(null);
+    setErrorMsg(null);
+    setSelectedRootTaskId(matchesParamHost ? paramRootTaskId : null);
+    setFocusRootTaskId(matchesParamHost ? paramRootTaskId : null);
+    setFocusNodeKey(matchesParamHost && paramFocusBotId ? `bot:${paramFocusBotId}` : null);
+    setPendingHighlightTaskId(matchesParamHost ? paramTaskId : null);
+  }, [resolvedHostId, paramHostId, paramRootTaskId, paramFocusBotId, paramTaskId]);
+
+  const topoSeqRef = useRef(0);
+  const flowSeqRef = useRef(0);
+  const selectedRootTaskIdRef = useRef<string | null>(selectedRootTaskId);
+  selectedRootTaskIdRef.current = selectedRootTaskId;
+
+  const loadTopology = useCallback(async () => {
     const seq = ++topoSeqRef.current;
+    if (!activeHostEntry?.getBotTopology) {
+      setTopology(null);
+      setLoadingTopo(false);
+      return;
+    }
     setLoadingTopo(true);
     setErrorMsg(null);
     try {
@@ -134,34 +168,29 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
         includeHistory30d: showHistory30d,
         ...(focusRootTaskId ? { focusRootTaskId } : {}),
       });
-      if (seq !== topoSeqRef.current) return;
+      if (!mountedRef.current || seq !== topoSeqRef.current) return;
       setTopology(payload);
-      if (!selectedRootTaskId && payload.rootTaskChoices.length > 0) {
+      if (!selectedRootTaskIdRef.current && payload.rootTaskChoices.length > 0) {
         setSelectedRootTaskId(payload.rootTaskChoices[0]!.rootTaskId);
       }
     } catch (err) {
-      if (seq !== topoSeqRef.current) return;
+      if (!mountedRef.current || seq !== topoSeqRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      if (seq === topoSeqRef.current) {
+      if (mountedRef.current && seq === topoSeqRef.current) {
         setLoadingTopo(false);
       }
     }
-  }, [
-    activeHostEntry,
-    effectiveActorMemberId,
-    showHistory30d,
-    focusRootTaskId,
-    selectedRootTaskId,
-  ]);
+  }, [activeHostEntry, effectiveActorMemberId, showHistory30d, focusRootTaskId]);
 
   const loadTaskFlow = useCallback(
     async (rootId: string | null) => {
+      const seq = ++flowSeqRef.current;
       if (!activeHostEntry?.getBotTaskFlow || !rootId) {
         setFlow(null);
+        setLoadingFlow(false);
         return;
       }
-      const seq = ++flowSeqRef.current;
       setLoadingFlow(true);
       setErrorMsg(null);
       try {
@@ -169,13 +198,13 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
           actorMemberId: effectiveActorMemberId,
           rootTaskId: rootId,
         });
-        if (seq !== flowSeqRef.current) return;
+        if (!mountedRef.current || seq !== flowSeqRef.current) return;
         setFlow(payload);
       } catch (err) {
-        if (seq !== flowSeqRef.current) return;
+        if (!mountedRef.current || seq !== flowSeqRef.current) return;
         setErrorMsg(err instanceof Error ? err.message : String(err));
       } finally {
-        if (seq === flowSeqRef.current) {
+        if (mountedRef.current && seq === flowSeqRef.current) {
           setLoadingFlow(false);
         }
       }
@@ -188,10 +217,21 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
   }, [loadTopology]);
 
   useEffect(() => {
-    if (viewMode === "task_flow" && selectedRootTaskId) {
+    if (viewMode === "task_flow") {
       void loadTaskFlow(selectedRootTaskId);
     }
   }, [viewMode, selectedRootTaskId, loadTaskFlow]);
+
+  useEffect(() => {
+    if (viewMode !== "task_flow" || !pendingHighlightTaskId || !flow) {
+      return;
+    }
+    const matched = flow.tasks.find((task) => task.taskId === pendingHighlightTaskId);
+    if (matched) {
+      setSelection({ kind: "task_node", task: matched });
+      setPendingHighlightTaskId(null);
+    }
+  }, [viewMode, pendingHighlightTaskId, flow]);
 
   useEffect(() => {
     return subscribeBotTasksChanged(() => {
@@ -202,8 +242,10 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
     });
   }, [loadTopology, loadTaskFlow, viewMode, selectedRootTaskId]);
 
-  const handleOpenTaskFlow = useCallback((rootTaskId: string) => {
+  const handleOpenTaskFlow = useCallback((rootTaskId: string, taskId?: string | null) => {
+    const cleanTaskId = taskId?.trim() || null;
     setSelectedRootTaskId(rootTaskId);
+    setPendingHighlightTaskId(cleanTaskId);
     setViewMode("task_flow");
     setSelection(null);
   }, []);
@@ -212,6 +254,7 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
     (loc: { rootTaskId?: string | null; nodeKey?: string | null }) => {
       setFocusRootTaskId(loc.rootTaskId ?? null);
       setFocusNodeKey(loc.nodeKey ?? null);
+      setPendingHighlightTaskId(null);
       setViewMode("topology");
       setSelection(null);
     },
@@ -233,8 +276,71 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
     [t],
   );
 
+  const resolvedSelection = useMemo<BotGraphSelection | null>(() => {
+    if (!selection) return null;
+    if (selection.kind === "task_node") {
+      if (!flow) return null;
+      const fresh = flow.tasks.find((item) => item.taskId === selection.task.taskId);
+      return fresh ? { kind: "task_node", task: fresh } : null;
+    }
+    if (selection.kind === "agent") {
+      if (viewMode === "task_flow" && flow) {
+        for (const tNode of flow.tasks) {
+          const foundInFlow = tNode.mountedAgents.find(
+            (a) => a.agentId === selection.agent.agentId,
+          );
+          if (foundInFlow) {
+            return { kind: "agent", agent: foundInFlow };
+          }
+        }
+      }
+      if (topology) {
+        for (const wg of topology.workspaceGroups) {
+          const found =
+            wg.activeAgents.find((a) => a.agentId === selection.agent.agentId) ??
+            wg.archivedAgents.find((a) => a.agentId === selection.agent.agentId);
+          if (found) {
+            return { kind: "agent", agent: found };
+          }
+        }
+      }
+      if (flow) {
+        for (const tNode of flow.tasks) {
+          const foundInFlow = tNode.mountedAgents.find(
+            (a) => a.agentId === selection.agent.agentId,
+          );
+          if (foundInFlow) {
+            return { kind: "agent", agent: foundInFlow };
+          }
+        }
+      }
+      return null;
+    }
+    if (!topology) return selection;
+    if (selection.kind === "member") {
+      const fresh = topology.members.find((m) => m.nodeKey === selection.member.nodeKey);
+      return fresh ? { kind: "member", member: fresh } : null;
+    }
+    if (selection.kind === "trigger") {
+      const fresh = topology.triggers.find((tr) => tr.nodeKey === selection.trigger.nodeKey);
+      return fresh ? { kind: "trigger", trigger: fresh } : null;
+    }
+    if (selection.kind === "bot") {
+      const fresh = topology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
+      return fresh ? { kind: "bot", bot: fresh } : null;
+    }
+    if (selection.kind === "workspace" || selection.kind === "archived_agents") {
+      const fresh = topology.workspaceGroups.find(
+        (wg) => wg.nodeKey === selection.workspace.nodeKey,
+      );
+      return fresh ? { kind: selection.kind, workspace: fresh } : null;
+    }
+    const fresh = topology.edges.find((e) => e.edgeKey === selection.edge.edgeKey);
+    return fresh ? { kind: "edge", edge: fresh } : null;
+  }, [selection, topology, flow, viewMode]);
+
   const wideDesktop = containerWidth >= 1100;
-  const selectedKey = getSelectionKey(selection);
+  const selectedKey = getSelectionKey(resolvedSelection);
 
   return (
     <View
@@ -264,8 +370,13 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
                 return (
                   <Pressable
                     key={hId}
+                    testID={`bot-graph-host-pill-${hId}`}
                     accessibilityRole="button"
-                    onPress={() => setSelectedHostId(hId)}
+                    onPress={() => {
+                      if (hId !== resolvedHostId) {
+                        setSelectedHostId(hId);
+                      }
+                    }}
                     style={[
                       styles.hostPill,
                       {
@@ -297,6 +408,7 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
             onChange={(next) => {
               setViewMode(next);
               setSelection(null);
+              setPendingHighlightTaskId(null);
             }}
             theme={theme}
             compactLayout={layout.compact}
@@ -375,7 +487,9 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
               focusRootTaskId={focusRootTaskId}
               focusNodeKey={focusNodeKey}
               selectedKey={selectedKey}
-              containerWidth={wideDesktop && selection ? containerWidth - 396 : containerWidth - 24}
+              containerWidth={
+                wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
+              }
               theme={theme}
               onSelect={(nextSel) => setSelection(nextSel)}
               onClearFocus={() => {
@@ -392,13 +506,16 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
               flow={flow}
               loading={loadingFlow}
               layoutMode={layoutMode}
-              selectedTaskId={selectedKey}
-              containerWidth={wideDesktop && selection ? containerWidth - 396 : containerWidth - 24}
+              selectedTaskId={selectedKey ?? pendingHighlightTaskId}
+              containerWidth={
+                wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
+              }
               compactLayout={layout.compact}
               theme={theme}
               onSelectRootTask={(rootId) => {
                 setSelectedRootTaskId(rootId);
                 setSelection(null);
+                setPendingHighlightTaskId(null);
               }}
               onChangeLayoutMode={setLayoutMode}
               onSelectTask={(task) => setSelection({ kind: "task_node", task })}
@@ -409,7 +526,7 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
         </View>
 
         <BotGraphDetailDrawer
-          selection={selection}
+          selection={resolvedSelection}
           hostId={resolvedHostId}
           actorMemberId={effectiveActorMemberId}
           topology={topology}
@@ -418,7 +535,10 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
           theme={theme}
           layout={layout}
           navigation={navigation}
-          onClose={() => setSelection(null)}
+          onClose={() => {
+            setSelection(null);
+            setPendingHighlightTaskId(null);
+          }}
           onOpenTaskFlow={handleOpenTaskFlow}
           onLocateInTopology={handleLocateInTopology}
           onPermissionCompleted={() => {

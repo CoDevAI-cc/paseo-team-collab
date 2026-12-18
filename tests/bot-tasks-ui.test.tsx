@@ -837,4 +837,99 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
 
     void reg;
   });
+
+  it("preserves user draft in BotTaskEditorModal when parent refreshes same task object, and resets on close/reopen (MEDIUM #8)", async () => {
+    setPlatformOs("web");
+    const reg = registerTeamCollabHost(makeBaseHostInput());
+    const initialTask = makeTask({
+      taskId: "tsk_draft_keep",
+      title: "Original Title",
+      summary: "Original summary",
+    });
+
+    let modalRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      modalRenderer = TestRenderer.create(
+        <BotTaskEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          editingTask={initialTask}
+        />,
+      );
+    });
+    await flushUi();
+
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.props?.testID === "bot-task-editor-title-input")
+        .props.onChangeText("Unsaved Local Draft");
+    });
+
+    // Parent passes a fresh object reference for the SAME taskId -> user draft must be preserved
+    const refreshedSameIdTask = makeTask({
+      taskId: "tsk_draft_keep",
+      title: "Background Refreshed Title",
+      summary: "Refreshed summary",
+    });
+    await act(async () => {
+      modalRenderer.update(
+        <BotTaskEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          editingTask={refreshedSameIdTask}
+        />,
+      );
+    });
+    await flushUi();
+
+    expect(
+      modalRenderer.root.find((n) => n.props?.testID === "bot-task-editor-title-input").props.value,
+    ).toBe("Unsaved Local Draft");
+
+    // Closing resets session init key so reopening loads fresh props
+    await act(async () => {
+      modalRenderer.update(
+        <BotTaskEditorModal
+          open={false}
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          editingTask={refreshedSameIdTask}
+        />,
+      );
+    });
+    await act(async () => {
+      modalRenderer.update(
+        <BotTaskEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          editingTask={refreshedSameIdTask}
+        />,
+      );
+    });
+    await flushUi();
+
+    expect(
+      modalRenderer.root.find((n) => n.props?.testID === "bot-task-editor-title-input").props.value,
+    ).toBe("Background Refreshed Title");
+
+    await act(async () => {
+      modalRenderer.unmount();
+    });
+    reg.dispose();
+  });
 });

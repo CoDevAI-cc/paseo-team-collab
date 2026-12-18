@@ -9,6 +9,7 @@ import { copyText, Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/cl
 import {
   formatTaskDurationCompact,
   SYSTEM_BOT_DEFAULT_EMAIL,
+  type BotGraphPendingPermissionEntry,
   type BotGraphTaskFlowNode,
   type BotGraphTaskFlowPayload,
   type BotGraphTopologyAgentSummary,
@@ -48,7 +49,7 @@ export interface BotGraphDetailDrawerProps {
   layout: PluginHostProps["layout"];
   navigation?: PluginScreenProps["navigation"];
   onClose(): void;
-  onOpenTaskFlow(rootTaskId: string): void;
+  onOpenTaskFlow(rootTaskId: string, taskId?: string | null): void;
   onLocateInTopology(params: { rootTaskId?: string | null; nodeKey?: string | null }): void;
   onPermissionCompleted(): void;
 }
@@ -101,21 +102,20 @@ export function BotGraphDetailDrawer({
     headerTitle = selection.task.title;
   }
 
-  const renderPermissionList = (
-    agentId: string,
+  const renderPermissionEntries = (
+    entries: readonly BotGraphPendingPermissionEntry[],
     workspaceId: string | null,
     owner: WorkspaceOwnerMetadata | null,
-    permissions: readonly TriagePermissionSummary[],
   ) => {
-    if (permissions.length === 0) return null;
+    if (entries.length === 0) return null;
     return (
       <View style={styles.sectionBlock}>
         <Text style={[styles.sectionTitle, { color: theme.colors.statusWarning }]}>
-          {t("botGraph.pendingPermissionsSection", { count: permissions.length })}
+          {t("botGraph.pendingPermissionsSection", { count: entries.length })}
         </Text>
-        {permissions.map((perm) => (
+        {entries.map((entry) => (
           <View
-            key={perm.requestId}
+            key={`${entry.agentId}:${entry.permission.requestId}`}
             style={[
               styles.permCard,
               { backgroundColor: theme.colors.surface0, borderColor: theme.colors.statusWarning },
@@ -123,9 +123,9 @@ export function BotGraphDetailDrawer({
           >
             <InPlacePermissionPanel
               hostId={hostId}
-              agentId={agentId}
+              agentId={entry.agentId}
               workspaceId={workspaceId}
-              permission={perm}
+              permission={entry.permission}
               owner={owner}
               actingMemberId={actorMemberId}
               navigation={navigation}
@@ -138,6 +138,18 @@ export function BotGraphDetailDrawer({
       </View>
     );
   };
+
+  const renderPermissionList = (
+    agentId: string,
+    workspaceId: string | null,
+    owner: WorkspaceOwnerMetadata | null,
+    permissions: readonly TriagePermissionSummary[],
+  ) =>
+    renderPermissionEntries(
+      permissions.map((permission) => ({ agentId, permission })),
+      workspaceId,
+      owner,
+    );
 
   const renderBody = () => {
     if (selection.kind === "member") {
@@ -368,9 +380,21 @@ export function BotGraphDetailDrawer({
             ) : null}
           </View>
 
-          {b.primaryAgentId
-            ? renderPermissionList(b.primaryAgentId, null, botOwner, b.pendingPermissions)
-            : null}
+          {(() => {
+            let botPermissionEntries = b.pendingPermissionEntries;
+            if (
+              botPermissionEntries.length === 0 &&
+              b.pendingPermissions.length > 0 &&
+              b.primaryAgentId
+            ) {
+              const fallbackAgentId = b.primaryAgentId;
+              botPermissionEntries = b.pendingPermissions.map((permission) => ({
+                agentId: fallbackAgentId,
+                permission,
+              }));
+            }
+            return renderPermissionEntries(botPermissionEntries, null, botOwner);
+          })()}
 
           {relatedRoots.length > 0 ? (
             <View style={styles.sectionBlock}>
@@ -400,7 +424,7 @@ export function BotGraphDetailDrawer({
                     <Pressable
                       testID={`bot-graph-drawer-flow-btn-${rc.rootTaskId}`}
                       accessibilityRole="button"
-                      onPress={() => onOpenTaskFlow(rc.rootTaskId)}
+                      onPress={() => onOpenTaskFlow(rc.rootTaskId, rc.rootTaskId)}
                       style={[
                         styles.smallBtn,
                         {
@@ -500,7 +524,7 @@ export function BotGraphDetailDrawer({
             {ag.relatedTaskIds[0] ? (
               <Pressable
                 accessibilityRole="button"
-                onPress={() => onOpenTaskFlow(ag.relatedTaskIds[0]!)}
+                onPress={() => onOpenTaskFlow(ag.relatedTaskIds[0]!, ag.relatedTaskIds[0]!)}
                 style={[
                   styles.btn,
                   { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
@@ -705,7 +729,9 @@ export function BotGraphDetailDrawer({
                       <Pressable
                         testID={`bot-graph-edge-item-flow-${item.rootTaskId}`}
                         accessibilityRole="button"
-                        onPress={() => onOpenTaskFlow(item.rootTaskId!)}
+                        onPress={() =>
+                          onOpenTaskFlow(item.rootTaskId!, item.kind === "task" ? item.id : null)
+                        }
                         style={[
                           styles.smallBtn,
                           {

@@ -258,6 +258,7 @@ export default function contribute(client: PluginClientContext) {
     hostId?: string | null;
     tab?: string;
     rootTaskId?: string;
+    taskId?: string;
     focusBotId?: string;
     actorMemberId?: string;
   }) => {
@@ -267,6 +268,7 @@ export default function contribute(client: PluginClientContext) {
         ...(params.hostId ? { hostId: params.hostId } : {}),
         ...(params.tab ? { tab: params.tab } : {}),
         ...(params.rootTaskId ? { rootTaskId: params.rootTaskId } : {}),
+        ...(params.taskId ? { taskId: params.taskId } : {}),
         ...(params.focusBotId ? { focusBotId: params.focusBotId } : {}),
         ...(params.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
       },

@@ -2121,6 +2121,8 @@
     "alertInterventionBadge": "{{count}} 待处理",
     "alertUnreadBadge": "{{count}} 未读",
     "alertEvolutionBadge": "{{count}} 进化提案",
+    "alertDriftTasksBadgeOne": "{{count}} 项任务待验收",
+    "alertDriftTasksBadge": "{{count}} 项任务待验收",
     "quickJumpThreadsTitle": "直达话题",
     "inboxTitle": "Bots 收件箱与全量列表",
     "inboxNeedsAttentionTitle": "待我处理 ({{count}})",

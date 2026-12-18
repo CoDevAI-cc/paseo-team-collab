@@ -2765,6 +2765,7 @@ export function buildShowcaseBotTopology(
         primaryThreadId: conductor.threads[0]?.threadId ?? null,
         primaryAgentId: conductor.bot.primaryAgentId ?? null,
         pendingPermissions: [],
+        pendingPermissionEntries: [],
         relatedTaskIds: ["tsk_checkout_cutover", "tsk_release_notes_prep"],
       },
       {
@@ -2783,6 +2784,7 @@ export function buildShowcaseBotTopology(
         primaryThreadId: qaBot.threads[0]?.threadId ?? null,
         primaryAgentId: qaBot.bot.primaryAgentId ?? null,
         pendingPermissions: [],
+        pendingPermissionEntries: [],
         relatedTaskIds: ["tsk_checkout_cutover"],
       },
       {
@@ -2801,6 +2803,7 @@ export function buildShowcaseBotTopology(
         primaryThreadId: messenger.threads[0]?.threadId ?? null,
         primaryAgentId: messenger.bot.primaryAgentId ?? null,
         pendingPermissions: [],
+        pendingPermissionEntries: [],
         relatedTaskIds: ["tsk_cutover_announce"],
       },
     ],

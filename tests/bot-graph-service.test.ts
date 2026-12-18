@@ -9,6 +9,7 @@ import { BotStore } from "../server/bot-store.js";
 import { BotTaskService } from "../server/bot-task-service.js";
 import {
   DEFAULT_BOT_GUARDRAILS,
+  TEAM_COLLAB_OWNER_META_KEY,
   type BotDefinition,
   type TeamMemberProfile,
 } from "../shared/contracts.js";
@@ -524,5 +525,241 @@ describe("Team Bots Phase 3: BotGraphService", () => {
     const depEdge = flow.edges.find((e) => e.kind === "depends_on");
     expect(depEdge?.satisfied).toBe(true);
     expect(depEdge?.crossBot).toBe(true);
+  });
+
+  it("records non-primary thread pendingPermissionEntries, prunes multi-hop invisible agents and private root leaks, supports GraphQL pagination, and maps trigger/archived roots (HIGH #3, #4, MEDIUM #7, LOW #13)", async () => {
+    const teamBot = makeTeamBot("bot-team", "Team Bot", "alice");
+    const bobPriv = makeBotDefinition({
+      id: "bob-priv",
+      name: "Bob Private Secret Bot",
+      scope: "personal",
+      ownerMemberId: "bob",
+      primaryAgentId: "ag_bob_priv",
+    });
+    botStore.upsertBot(teamBot);
+    botStore.upsertBot(bobPriv);
+
+    // Non-primary thread on teamBot holds a pending permission while primary has none
+    memoryStore.upsertThread({
+      threadId: "thr_team_primary",
+      botId: teamBot.id,
+      agentId: "ag_team_primary",
+      title: "Main Thread",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-18T09:00:00.000Z",
+      lastActivityAt: "2026-12-18T09:00:00.000Z",
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_team_side",
+      botId: teamBot.id,
+      agentId: "ag_team_side",
+      title: "Side Thread",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-18T09:10:00.000Z",
+      lastActivityAt: "2026-12-18T11:20:00.000Z",
+    });
+
+    // Private root owned by bobPriv -> visible child owned by teamBot + private link/subagent/workspace
+    const privRoot = memoryStore.createTask({
+      title: "SECRET_PRIVATE_ROOT",
+      status: "in_progress",
+      ownerBotId: bobPriv.id,
+      requesterKind: "member",
+      requesterId: "bob",
+      nowIso: "2026-12-18T10:00:00.000Z",
+    });
+    const visibleChild = memoryStore.createTask({
+      title: "Public Team Child Task",
+      parentTaskId: privRoot.taskId,
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-18T10:15:00.000Z",
+    });
+    // Cross-link referencing bobPriv & bobPriv's workspace directly on visibleChild
+    memoryStore.addTaskLink({
+      taskId: visibleChild.taskId,
+      kind: "agent",
+      targetId: "ag_priv_grandchild",
+      targetBotId: bobPriv.id,
+      workspaceId: "ws-bob-priv",
+      relation: "delegates",
+      label: "SECRET_PRIV_LABEL",
+      nowIso: "2026-12-18T10:20:00.000Z",
+    });
+    memoryStore.addTaskLink({
+      taskId: visibleChild.taskId,
+      kind: "workspace",
+      targetId: "ws-bob-priv",
+      workspaceId: "ws-bob-priv",
+      relation: "observes",
+      nowIso: "2026-12-18T10:20:00.000Z",
+    });
+    // Archived agent linked to child task & Trigger run linked to child task (LOW #13 rootTaskId mapping)
+    memoryStore.addTaskLink({
+      taskId: visibleChild.taskId,
+      kind: "agent",
+      targetId: "ag_arch_team",
+      workspaceId: "ws-team-shared",
+      targetBotId: teamBot.id,
+      relation: "executes",
+      nowIso: "2026-12-18T10:25:00.000Z",
+    });
+    memoryStore.recordTriggerRun({
+      runId: "run_trig_1",
+      botId: teamBot.id,
+      source: "schedule",
+      triggerId: "sch_daily",
+      status: "queued",
+      summary: "Daily check",
+      taskId: visibleChild.taskId,
+      createdAt: "2026-12-18T10:30:00.000Z",
+    });
+
+    const graphService = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+    });
+
+    // Multi-page workspaces via GraphQL hasNextPage/endCursor (MEDIUM #7) and multi-hop grandchild ordered BEFORE parent (HIGH #4)
+    const mockPaseo = {
+      workspaces: {
+        list: async ({ page }: { page?: { cursor?: string } } = {}) => {
+          if (!page?.cursor) {
+            return {
+              entries: [
+                {
+                  id: "ws-bob-priv",
+                  name: "bob-private-ws",
+                  metadata: {
+                    [TEAM_COLLAB_OWNER_META_KEY]: {
+                      id: "bob-priv",
+                      name: "Bob Private",
+                      email: "bob-priv@acme.example",
+                      kind: "bot",
+                      assignedAt: "2026-12-18T00:00:00.000Z",
+                    },
+                  },
+                },
+              ],
+              pageInfo: { hasNextPage: true, endCursor: "page2" },
+            };
+          }
+          return {
+            entries: [
+              {
+                id: "ws-team-shared",
+                name: "team-shared-ws",
+                branch: "main",
+              },
+            ],
+            pageInfo: { hasNextPage: false, endCursor: null },
+          };
+        },
+      },
+      agents: {
+        list: async () => ({
+          entries: [
+            // Grandchild ordered BEFORE parent in Map!
+            {
+              id: "ag_priv_grandchild",
+              title: "Grandchild under priv",
+              parentAgentId: "ag_priv_child",
+              status: "running",
+            },
+            {
+              id: "ag_priv_child",
+              title: "Child under priv bot",
+              parentAgentId: "ag_bob_priv",
+              status: "running",
+            },
+            {
+              id: "ag_arch_team",
+              title: "Archived team worker",
+              workspaceId: "ws-team-shared",
+              archivedAt: "2026-12-18T10:28:00.000Z",
+              status: "closed",
+            },
+            {
+              id: "ag_team_primary",
+              title: "Team Primary",
+              status: "idle",
+            },
+            {
+              id: "ag_team_side",
+              title: "Team Side Thread",
+              status: "idle",
+              pendingPermissions: [
+                { id: "perm_side_1", kind: "tool", name: "bash", title: "Run side deploy" },
+              ],
+            },
+          ],
+        }),
+      },
+    };
+
+    const topo = await graphService.getTopology({
+      actorMemberId: "alice",
+      paseo: mockPaseo as never,
+      nowMs: Date.parse("2026-12-18T11:30:00.000Z"),
+    });
+
+    // HIGH #3: pendingPermissionEntries preserves true non-primary agentId
+    const teamNode = topo.bots.find((b) => b.botId === teamBot.id)!;
+    expect(teamNode.pendingPermissionEntries).toEqual([
+      expect.objectContaining({
+        agentId: "ag_team_side",
+        permission: expect.objectContaining({ requestId: "perm_side_1" }),
+      }),
+    ]);
+
+    // MEDIUM #7 & HIGH #4: ws-team-shared fetched from page 2, ws-bob-priv excluded from nodes & edges
+    expect(topo.workspaceGroups.some((wg) => wg.workspaceId === "ws-team-shared")).toBe(true);
+    expect(topo.workspaceGroups.some((wg) => wg.workspaceId === "ws-bob-priv")).toBe(false);
+    expect(topo.edges.some((e) => e.toNodeKey === "ws:ws-bob-priv")).toBe(false);
+
+    // HIGH #4: private root ID must NEVER appear in rootTaskChoices or edges
+    expect(topo.rootTaskChoices.some((c) => c.rootTaskId === privRoot.taskId)).toBe(false);
+    expect(topo.rootTaskChoices.some((c) => c.rootTaskId === visibleChild.taskId)).toBe(true);
+
+    // LOW #13: trigger & archived agent edges map to visible rootTaskId (visibleChild.taskId alias)
+    const trigEdge = topo.edges.find((e) => e.kind === "trigger_bot");
+    expect(trigEdge?.rootTaskIds).toContain(visibleChild.taskId);
+    const archWsEdge = topo.edges.find(
+      (e) => e.kind === "bot_workspace" && e.toNodeKey === "ws:ws-team-shared",
+    );
+    expect(archWsEdge?.rootTaskIds).toContain(visibleChild.taskId);
+
+    // HIGH #4: direct access to invisible privRoot throws with original requestedId, never exposing anything
+    await expect(
+      graphService.getTaskFlow({
+        actorMemberId: "alice",
+        rootTaskId: privRoot.taskId,
+        paseo: mockPaseo as never,
+      }),
+    ).rejects.toThrow(`Permission denied: cannot view task flow '${privRoot.taskId}'.`);
+
+    // HIGH #4: opening from visibleChild returns visible subgraph and filters invisible links/agents
+    const childFlow = await graphService.getTaskFlow({
+      actorMemberId: "alice",
+      rootTaskId: visibleChild.taskId,
+      paseo: mockPaseo as never,
+      nowMs: Date.parse("2026-12-18T11:30:00.000Z"),
+    });
+    expect(childFlow.rootTaskId).toBe(visibleChild.taskId);
+    const childFlowNode = childFlow.tasks[0]!;
+    expect(childFlowNode.rootTaskId).toBe(visibleChild.taskId);
+    expect(childFlowNode.links.some((l) => l.targetId === "ag_priv_grandchild")).toBe(false);
+    expect(childFlowNode.executionSummary.links.some((l) => l.targetBotId === bobPriv.id)).toBe(
+      false,
+    );
+    expect(childFlowNode.mountedAgents.some((a) => a.agentId === "ag_priv_grandchild")).toBe(false);
+    expect(childFlowNode.mountedAgents.some((a) => a.agentId === "ag_arch_team")).toBe(true);
   });
 });

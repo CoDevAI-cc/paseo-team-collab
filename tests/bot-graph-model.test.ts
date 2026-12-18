@@ -235,6 +235,7 @@ describe("shared/bot-graph-model", () => {
           primaryThreadId: "thr-1",
           primaryAgentId: "ag-bot-1",
           pendingPermissions: [],
+          pendingPermissionEntries: [],
           relatedTaskIds: ["tsk-root"],
         },
         {
@@ -253,6 +254,7 @@ describe("shared/bot-graph-model", () => {
           primaryThreadId: "thr-2",
           primaryAgentId: "ag-bot-2",
           pendingPermissions: [],
+          pendingPermissionEntries: [],
           relatedTaskIds: ["tsk-sub"],
         },
       ],
@@ -548,5 +550,77 @@ describe("shared/bot-graph-model", () => {
     expect(formatTaskDurationCompact(5 * 60_000)).toBe("5m");
     expect(formatTaskDurationCompact(90 * 60_000)).toBe("1h 30m");
     expect(formatTaskDurationCompact(27 * 3600_000)).toBe("1d 3h");
+  });
+
+  it("highlights edgeless standalone root tasks on associated bot nodes and workspace agents (LOW #13)", () => {
+    const edgelessTopology: BotGraphTopologyPayload = {
+      hostId: "mac-studio-01",
+      generatedAt: "2026-12-18T10:00:00.000Z",
+      members: [],
+      triggers: [],
+      bots: [
+        {
+          nodeKey: "bot:solo-bot",
+          botId: "solo-bot",
+          name: "Solo Bot",
+          shortName: "Solo",
+          scope: "team",
+          teamSlug: "release",
+          avatar: { kind: "preset", presetId: "conductor", color: "blue" },
+          avatarDataUri: null,
+          status: "idle",
+          activeTaskCount: 1,
+          driftAlertTaskCount: 0,
+          waitingPermissionCount: 0,
+          primaryThreadId: "thr-solo",
+          primaryAgentId: "ag-solo",
+          pendingPermissions: [],
+          pendingPermissionEntries: [],
+          relatedTaskIds: ["tsk_edgeless_root"],
+        },
+      ],
+      workspaceGroups: [
+        {
+          nodeKey: "ws:ws-solo",
+          workspaceId: "ws-solo",
+          name: "solo-ws",
+          branch: "main",
+          ownerId: null,
+          ownerName: null,
+          activeAgents: [
+            makeAgent({
+              agentId: "ag-worker-solo",
+              ownerBotId: "solo-bot",
+              relatedTaskIds: ["tsk_edgeless_root"],
+            }),
+          ],
+          archivedAgents: [],
+          archivedCount: 0,
+        },
+      ],
+      edges: [],
+      rootTaskChoices: [
+        {
+          rootTaskId: "tsk_edgeless_root",
+          title: "Standalone root task",
+          status: "pending",
+          priority: "normal",
+          ownerBotId: "solo-bot",
+          ownerBotName: "Solo Bot",
+          totalTasks: 1,
+          activeTasks: 1,
+          blockedTasks: 0,
+          driftAlertTasks: 0,
+          updatedAt: "2026-12-18T10:00:00.000Z",
+        },
+      ],
+    };
+
+    const res = computeTopologyHighlightSubgraph(edgelessTopology, {
+      focusRootTaskId: "tsk_edgeless_root",
+    });
+    expect(res.active).toBe(true);
+    expect(res.highlightedNodeKeys.has("bot:solo-bot")).toBe(true);
+    expect(res.highlightedNodeKeys.has("agent:ag-worker-solo")).toBe(true);
   });
 });

@@ -86,6 +86,7 @@ export function BotTaskEditorModal({
 
   const mountedRef = useRef(true);
   const botsSeqRef = useRef(0);
+  const lastInitKeyRef = useRef<string | null>(null);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -93,8 +94,20 @@ export function BotTaskEditorModal({
     };
   }, []);
 
+  let sessionKey: string | null = null;
+  if (open) {
+    sessionKey = editingTask ? `edit:${editingTask.taskId}` : `create:${bot.id}`;
+  }
+
   useEffect(() => {
-    if (!open) return;
+    if (!open || !sessionKey) {
+      lastInitKeyRef.current = null;
+      return;
+    }
+    if (lastInitKeyRef.current === sessionKey) {
+      return;
+    }
+    lastInitKeyRef.current = sessionKey;
     if (editingTask) {
       setTitle(editingTask.title);
       setSummary(editingTask.summary);
@@ -124,7 +137,7 @@ export function BotTaskEditorModal({
     setPendingDeliverables([]);
     setDelivRef("");
     setDelivLabel("");
-  }, [bot.id, editingTask, open]);
+  }, [bot.id, editingTask, open, sessionKey]);
 
   useEffect(() => {
     if (!open) return;
