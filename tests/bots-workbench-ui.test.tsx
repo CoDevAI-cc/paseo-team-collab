@@ -1619,7 +1619,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
     }
   });
 
-  it("persists lastThread, LRU-50 draft, inspectorTab, and splitWidth, omits redundant composer controls, and supports native agent entry", async () => {
+  it("prioritizes Primary under D1, falls back to lastThread, persists LRU-50 draft/inspectorTab/splitWidth, omits redundant composer controls, and supports native agent entry", async () => {
     setPlatformOs("ios");
     const sendMessageCalls: Array<Record<string, unknown>> = [];
     const openAgentCalls: Array<{ agentId: string; serverId?: string }> = [];
@@ -1630,6 +1630,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       agentId: "ag_bot_1",
       title: "Primary",
       isPrimary: true,
+      kind: "human",
       createdByMemberId: "jerry",
       createdAt: "2026-12-17T00:00:00.000Z",
       lastActivityAt: "2026-12-17T01:00:00.000Z",
@@ -1640,6 +1641,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       agentId: "ag_bot_2",
       title: "Work Thread",
       isPrimary: false,
+      kind: "human",
       createdByMemberId: "jerry",
       createdAt: "2026-12-17T00:10:00.000Z",
       lastActivityAt: "2026-12-17T02:00:00.000Z",
@@ -1650,6 +1652,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       agentId: "ag_bot_3",
       title: "Unread Thread",
       isPrimary: false,
+      kind: "human",
       unread: true,
       liveStatus: "unread",
       createdByMemberId: "jerry",
@@ -1657,16 +1660,17 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       lastActivityAt: "2026-12-17T03:00:00.000Z",
     };
 
-    const currentBotSummary: BotRuntimeSummary = {
+    let currentThreads: BotThreadSummary[] = [thr1, thr2, thrUnread];
+    const buildSummary = (): BotRuntimeSummary => ({
       ...SAMPLE_BOT_SUMMARY,
       bot: {
         ...SAMPLE_BOT_SUMMARY.bot,
         provider: "claude",
         model: "claude-sonnet-4-5",
       },
-      threads: [thr1, thr2, thrUnread],
-      activeThreadCount: 3,
-    };
+      threads: currentThreads,
+      activeThreadCount: currentThreads.length,
+    });
 
     const reg = registerTeamCollabHost({
       hostId: "m4",
@@ -1703,45 +1707,48 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
           ],
         },
       ],
-      getBot: async () => ({ found: true, summary: currentBotSummary }),
-      readBotBrain: async () => ({
-        hostId: "m4",
-        bot: currentBotSummary.bot,
-        canEdit: true,
-        soulMarkdown: "# Soul",
-        agentsMarkdown: "# Agents",
-        agentsIsDefault: true,
-        userMarkdown: "",
-        inheritedProfileScope: null,
-        inheritedProfileId: null,
-        inheritedProfileMarkdown: undefined,
-        knowledgeDocs: [],
-        coreMemoryMarkdown: "",
-        coreMemoryBytes: 0,
-        memoryDocs: [],
-        mcpTemplates: [],
-        configuredSecretKeys: [],
-        skills: [],
-        evolutionProposals: [],
-        threads: currentBotSummary.threads,
-        archivedThreads: [],
-        recentRuns: [],
-        guardrailStatus: {
-          dailyBudgetUsd: 5,
-          dailySpentUsd: 0.4,
-          autoRunsLastHour: 0,
-          maxAutoRunsPerHour: 12,
-          pausedByGuardrail: false,
-          pauseReason: null,
-        },
-      }),
+      getBot: async () => ({ found: true, summary: buildSummary() }),
+      readBotBrain: async () => {
+        const s = buildSummary();
+        return {
+          hostId: "m4",
+          bot: s.bot,
+          canEdit: true,
+          soulMarkdown: "# Soul",
+          agentsMarkdown: "# Agents",
+          agentsIsDefault: true,
+          userMarkdown: "",
+          inheritedProfileScope: null,
+          inheritedProfileId: null,
+          inheritedProfileMarkdown: undefined,
+          knowledgeDocs: [],
+          coreMemoryMarkdown: "",
+          coreMemoryBytes: 0,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          skills: [],
+          evolutionProposals: [],
+          threads: s.threads,
+          archivedThreads: [],
+          recentRuns: [],
+          guardrailStatus: {
+            dailyBudgetUsd: 5,
+            dailySpentUsd: 0.4,
+            autoRunsLastHour: 0,
+            maxAutoRunsPerHour: 12,
+            pausedByGuardrail: false,
+            pauseReason: null,
+          },
+        };
+      },
       sendBotMessage: async (input) => {
         sendMessageCalls.push(input as unknown as Record<string, unknown>);
         return { ok: true, threadId: input.threadId ?? "thr_work", agentId: "ag_bot_2" };
       },
     });
 
-    // Seed persisted lastThreadByBot to thr_work (even though thr_unread is unread!)
+    // Seed persisted lastThreadByBot to thr_work (even though thr_primary is Primary and thr_unread is unread!)
     updateSidebarPreferences({
       botWorkbenchInspectorOpen: true,
       botWorkbenchUi: {
@@ -1781,6 +1788,27 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         return inst;
       };
 
+      // D1: Fresh mount without threadId opens Primary (thr_primary) even when lastThreadByBot is thr_work
+      renderer = await mountWorkbench();
+      const primaryInput = renderer.root.find(
+        (n) =>
+          String(n.type) === "MockTextInput" && n.props?.placeholder === "bots.composerPlaceholder",
+      );
+      expect(primaryInput.props.value).toBe("");
+      expect(
+        renderer.root.findAll((n) => n.props?.testID === "agent-chat:ag_bot_1").length,
+      ).toBeGreaterThan(0);
+      await act(async () => renderer!.unmount());
+      renderer = null;
+
+      // D1 fallback: When no active Primary exists, opens saved lastThreadByBot (thr_work) over thr_unread
+      currentThreads = [thr1, thr2, thrUnread].map((t) => ({ ...t, isPrimary: false }));
+      updateSidebarPreferences({
+        botWorkbenchUi: {
+          ...getSidebarPreferences().botWorkbenchUi,
+          lastThreadByBot: { "m4:conductor-1": "thr_work" },
+        },
+      });
       renderer = await mountWorkbench();
 
       // A + B: restored thr_work and its draft (did NOT jump to thr_unread)
@@ -1881,6 +1909,217 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         `draft-${BOT_WORKBENCH_DRAFT_MAX_ENTRIES + 4}`,
       );
       expect(collectNativeViolations(renderer.root)).toEqual([]);
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
+      resetSidebarPreferencesForTests();
+      reg.dispose();
+    }
+  });
+
+  it("exposes topbar Set Primary action strictly for editable active human threads and syncs state immediately", async () => {
+    setPlatformOs("ios");
+    toastMocks.show.mockClear();
+    toastMocks.error.mockClear();
+
+    const updateCalls: Array<Record<string, unknown>> = [];
+    let canEdit = true;
+    let threads: BotThreadSummary[] = [
+      {
+        threadId: "thr_primary",
+        botId: "conductor-1",
+        agentId: "ag_bot_1",
+        title: "Primary Thread",
+        isPrimary: true,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T00:00:00.000Z",
+        lastActivityAt: "2026-12-17T01:00:00.000Z",
+      },
+      {
+        threadId: "thr_work",
+        botId: "conductor-1",
+        agentId: "ag_bot_2",
+        title: "Work Thread",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T00:10:00.000Z",
+        lastActivityAt: "2026-12-17T02:00:00.000Z",
+      },
+      {
+        threadId: "thr_del",
+        botId: "conductor-1",
+        agentId: "ag_bot_3",
+        title: "Delegate · Audit",
+        isPrimary: false,
+        kind: "delegation",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T00:20:00.000Z",
+        lastActivityAt: "2026-12-17T03:00:00.000Z",
+      },
+    ];
+    let primaryAgentId = "ag_bot_1";
+
+    const buildSummary = (): BotRuntimeSummary => ({
+      ...SAMPLE_BOT_SUMMARY,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        primaryAgentId,
+      },
+      canEdit,
+      threads,
+      activeThreadCount: threads.length,
+    });
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async () => ({
+        workspaceId: "ws_1",
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "m4",
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => ({ found: true, summary: buildSummary() }),
+      readBotBrain: async () => {
+        const s = buildSummary();
+        return {
+          hostId: "m4",
+          bot: s.bot,
+          canEdit,
+          soulMarkdown: "# Soul",
+          coreMemoryMarkdown: "",
+          coreMemoryBytes: 0,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          skills: [],
+          evolutionProposals: [],
+          threads: s.threads,
+          archivedThreads: [],
+          recentRuns: [],
+        };
+      },
+      updateBotThread: async (input) => {
+        updateCalls.push(input as unknown as Record<string, unknown>);
+        if (input.setPrimary) {
+          threads = threads.map((thr) => ({
+            ...thr,
+            isPrimary: thr.threadId === input.threadId,
+          }));
+          const nextPrimary = threads.find((thr) => thr.threadId === input.threadId)!;
+          primaryAgentId = nextPrimary.agentId;
+        }
+        const updated = threads.find((thr) => thr.threadId === input.threadId)!;
+        return { ok: true, thread: updated, activeThreads: threads, archivedThreads: [] };
+      },
+      markBotRead: async () => ({ ok: true, summary: buildSummary() }),
+    });
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      const mountWithThread = async (threadId: string) => {
+        if (renderer) {
+          await act(async () => renderer!.unmount());
+          renderer = null;
+        }
+        await act(async () => {
+          renderer = TestRenderer.create(
+            <BotWorkbenchScreen
+              theme={TEST_THEME}
+              layout={{ compact: false, width: 1280, height: 800, platform: "ios" } as never}
+              host={{ id: "m4", label: "m4" } as never}
+              params={{
+                hostId: "m4",
+                botId: "conductor-1",
+                threadId,
+                actorMemberId: "jerry",
+              }}
+            />,
+          );
+          await new Promise((r) => setTimeout(r, 25));
+        });
+      };
+
+      const openThreadActions = async () => {
+        const moreBtn = renderer!.root.find(
+          (n) =>
+            n.props?.accessibilityLabel === "bots.threadActionsMenu" &&
+            n.parent?.props?.accessibilityLabel !== "bots.threadActionsMenu",
+        );
+        await act(async () => {
+          moreBtn.props.onPress();
+        });
+      };
+
+      // 1. Non-primary human thread with canEdit=true -> enabled Set Primary -> sets primary & syncs lastThreadByBot
+      await mountWithThread("thr_work");
+      await openThreadActions();
+      const setPrimaryBtn = renderer!.root.find(
+        (n) =>
+          n.props?.testID === "bot-workbench-set-primary-action" &&
+          n.parent?.props?.testID !== "bot-workbench-set-primary-action",
+      );
+      expect(setPrimaryBtn.props.disabled).toBe(false);
+      await act(async () => {
+        await setPrimaryBtn.props.onPress();
+      });
+      expect(updateCalls).toContainEqual(
+        expect.objectContaining({
+          botId: "conductor-1",
+          threadId: "thr_work",
+          actorMemberId: "jerry",
+          setPrimary: true,
+        }),
+      );
+      expect(getSidebarPreferences().botWorkbenchUi.lastThreadByBot["m4:conductor-1"]).toBe(
+        "thr_work",
+      );
+      expect(toastMocks.show).toHaveBeenCalledWith("bots.toastThreadPrimarySet", {
+        variant: "success",
+      });
+
+      // 2. Active thread is now Primary -> action renders disabled
+      await openThreadActions();
+      const disabledBtn = renderer!.root.find(
+        (n) =>
+          n.props?.testID === "bot-workbench-set-primary-action" &&
+          n.parent?.props?.testID !== "bot-workbench-set-primary-action",
+      );
+      expect(disabledBtn.props.disabled).toBe(true);
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+
+      // 3. Non-human (delegation) thread -> Set Primary action hidden
+      await mountWithThread("thr_del");
+      await openThreadActions();
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-workbench-set-primary-action"),
+      ).toHaveLength(0);
+
+      // 4. Read-only user (canEdit=false) on non-primary human thread -> Set Primary action hidden
+      canEdit = false;
+      await mountWithThread("thr_primary");
+      await openThreadActions();
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-workbench-set-primary-action"),
+      ).toHaveLength(0);
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
     } finally {
       if (renderer) {
         await act(async () => renderer!.unmount());
