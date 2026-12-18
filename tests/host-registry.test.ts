@@ -43,6 +43,7 @@ import {
   getTeamCollabHosts,
   isHandoffRpcUnsupportedError,
   notifyTeamBotsChanged,
+  openHostBotGraph,
   openHostBotWorkbench,
   openHostHandoffPanel,
   placeTeamCollabSidebar,
@@ -3336,6 +3337,28 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
       openBotWorkbench: (params) => {
         openCalls.push(params as unknown as Record<string, unknown>);
       },
+      getBotTopology: async () => ({
+        hostId: "srv_bot_reg",
+        generatedAt: "2026-12-18T12:00:00.000Z",
+        members: [],
+        triggers: [],
+        bots: [],
+        workspaceGroups: [],
+        edges: [],
+        rootTaskChoices: [],
+      }),
+      getBotTaskFlow: async (input) => ({
+        hostId: "srv_bot_reg",
+        generatedAt: "2026-12-18T12:00:00.000Z",
+        rootTaskId: input.rootTaskId,
+        rootTask: null,
+        tasks: [],
+        edges: [],
+        lanes: [],
+      }),
+      openBotGraph: (params) => {
+        openCalls.push({ kind: "graph", ...params });
+      },
     });
 
     try {
@@ -3379,6 +3402,28 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
           inspectorTab: "soul",
         },
       ]);
+
+      const graphTopo = await entry!.getBotTopology?.({ actorMemberId: "jerry" });
+      expect(graphTopo?.hostId).toBe("srv_bot_reg");
+      const graphFlow = await entry!.getBotTaskFlow?.({
+        actorMemberId: "jerry",
+        rootTaskId: "tsk_root",
+      });
+      expect(graphFlow?.rootTaskId).toBe("tsk_root");
+      const openedGraph = openHostBotGraph({
+        hostId: "srv_bot_reg",
+        tab: "task_flow",
+        rootTaskId: "tsk_root",
+        actorMemberId: "jerry",
+      });
+      expect(openedGraph).toBe(true);
+      expect(openCalls[1]).toEqual({
+        kind: "graph",
+        hostId: "srv_bot_reg",
+        tab: "task_flow",
+        rootTaskId: "tsk_root",
+        actorMemberId: "jerry",
+      });
     } finally {
       reg.dispose();
     }

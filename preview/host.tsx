@@ -33,6 +33,7 @@ import {
   parsePrimaryBotDockKey,
   renderNamingTemplate,
   sanitizeAllowedDelegateBotIds,
+  type BotGraphViewMode,
   type BotRuntimeSummary,
   type BotTaskListCounts,
   type BotTaskRecord,
@@ -41,6 +42,8 @@ import {
 import {
   buildShowcaseAuditOutput,
   buildShowcaseBotBrain,
+  buildShowcaseBotTaskFlow,
+  buildShowcaseBotTopology,
   buildShowcaseCrossHostProbe,
   buildShowcaseSidebarSnapshot,
   buildShowcaseTriageSnapshot,
@@ -137,6 +140,28 @@ export function setPreviewBotNavigationHandler(
     | null,
 ): void {
   previewBotNavigationHandler = handler;
+}
+
+let previewBotGraphNavigationHandler:
+  | ((target: {
+      hostId: string;
+      tab?: BotGraphViewMode;
+      rootTaskId?: string;
+      focusBotId?: string;
+    }) => void)
+  | null = null;
+
+export function setPreviewBotGraphNavigationHandler(
+  handler:
+    | ((target: {
+        hostId: string;
+        tab?: BotGraphViewMode;
+        rootTaskId?: string;
+        focusBotId?: string;
+      }) => void)
+    | null,
+): void {
+  previewBotGraphNavigationHandler = handler;
 }
 
 function emit() {
@@ -1413,6 +1438,18 @@ export function initShowcaseHostRegistry(): void {
           agentId: thread?.agentId ?? "ag-bot-conductor",
         };
       },
+      getBotTopology: async (input) =>
+        buildShowcaseBotTopology(hostId, { includeHistory30d: input?.includeHistory30d }),
+      getBotTaskFlow: async (input) => buildShowcaseBotTaskFlow(hostId, input.rootTaskId),
+      openBotGraph: (params) => {
+        const targetHost = params.hostId || hostId;
+        previewBotGraphNavigationHandler?.({
+          hostId: targetHost,
+          tab: params.tab,
+          rootTaskId: params.rootTaskId,
+          focusBotId: params.focusBotId,
+        });
+      },
       openBotWorkbench: (params) => {
         const targetHost = params.hostId || hostId;
         if (params.focusTaskId) {
@@ -1902,6 +1939,7 @@ export function resetPreviewHostState(): void {
   devicePrefsValues = createInitialDevicePrefsValues();
   hostsInitialized = false;
   previewBotNavigationHandler = null;
+  previewBotGraphNavigationHandler = null;
   rpcHandlerCache.clear();
   emit();
 }

@@ -10,6 +10,8 @@ import {
   SavedSidebarViewSchema,
   teamCollabAuditQueryRpc,
   teamCollabBotsBrainReadRpc,
+  teamCollabBotsTaskFlowRpc,
+  teamCollabBotsTopologyRpc,
   teamCollabHandoffCrossHostProbeRpc,
   teamCollabHandoffDetailRpc,
   teamCollabSidebarSnapshotRpc,
@@ -19,6 +21,8 @@ import {
 import {
   buildShowcaseAuditOutput,
   buildShowcaseBotBrain,
+  buildShowcaseBotTaskFlow,
+  buildShowcaseBotTopology,
   buildShowcaseCrossHostProbe,
   buildShowcaseSidebarSnapshot,
   buildShowcaseTriageSnapshot,
@@ -185,6 +189,14 @@ describe("manifest, assets, version, and overview compliance", () => {
       ).not.toThrow();
       expect(() =>
         teamCollabAuditQueryRpc.output.parse(buildShowcaseAuditOutput(host.serverId)),
+      ).not.toThrow();
+      expect(() =>
+        teamCollabBotsTopologyRpc.output.parse(buildShowcaseBotTopology(host.serverId)),
+      ).not.toThrow();
+      expect(() =>
+        teamCollabBotsTaskFlowRpc.output.parse(
+          buildShowcaseBotTaskFlow(host.serverId, "tsk_checkout_cutover"),
+        ),
       ).not.toThrow();
     }
     for (const botSummary of SHOWCASE_BOTS) {

@@ -81,7 +81,7 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
   const [loadingTopo, setLoadingTopo] = useState(false);
   const [loadingFlow, setLoadingFlow] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [containerWidth, setContainerWidth] = useState<number>(layout.compact ? 360 : 1080);
+  const [containerWidth, setContainerWidth] = useState<number>(layout.compact ? 360 : 1200);
 
   useEffect(() => {
     if (paramHostId) {

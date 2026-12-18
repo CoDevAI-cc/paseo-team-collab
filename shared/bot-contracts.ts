@@ -1044,7 +1044,7 @@ export const teamCollabBotsTopologyRpc = defineRpc({
     .default({ includeHistory30d: true }),
   output: BotGraphTopologyPayloadSchema,
 });
-export type TeamCollabBotsTopologyInput = z.infer<typeof teamCollabBotsTopologyRpc.input>;
+export type TeamCollabBotsTopologyInput = z.input<typeof teamCollabBotsTopologyRpc.input>;
 export type TeamCollabBotsTopologyOutput = z.infer<typeof teamCollabBotsTopologyRpc.output>;
 
 export const teamCollabBotsTaskFlowRpc = defineRpc({

@@ -17,6 +17,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import enMessages from "../client/locales/en.json";
 import * as previewHost from "../preview/host.js";
 import {
+  buildShowcaseBotTaskFlow,
+  buildShowcaseBotTopology,
   buildShowcaseCrossHostProbe,
   buildShowcaseTriageSnapshot,
   SHOWCASE_BOTS,
@@ -257,9 +259,13 @@ import {
 } from "../client/web.js";
 import { AgentCarryoverCard } from "../client/agent-carryover-card.js";
 import { AuditView } from "../client/audit-view.js";
+import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
+import { BotGraphScreen } from "../client/bot-graph-screen.js";
 import { BotTaskEditorModal } from "../client/bot-task-editor-modal.js";
+import { BotTaskFlowView } from "../client/bot-task-flow-view.js";
 import { BotTaskTimelineCard } from "../client/bot-task-timeline-card.js";
 import { BotTasksPanel } from "../client/bot-tasks-panel.js";
+import { BotTopologyView } from "../client/bot-topology-view.js";
 import { FlowBoardView } from "../client/flow-board-view.js";
 import { HandoffPanel } from "../client/handoff-panel.js";
 import { NamingSettingsSection } from "../client/naming-settings-section.js";
@@ -828,6 +834,88 @@ describe("native-safe styles across all client UI surfaces", () => {
         />,
       );
       assertNativeSafeTree(taskEditorTree.root, `BotTaskEditorModal(${platform})`);
+
+      const assertNoSvg = (rootNode: ReactTestInstance, label: string) => {
+        const svgs = rootNode.findAll(
+          (n) => typeof n.type === "string" && n.type.toLowerCase() === "svg",
+        );
+        expect(svgs, `${label} must not emit <svg> on ${platform}`).toHaveLength(0);
+      };
+
+      const showcaseTopo = buildShowcaseBotTopology("mac-studio-01");
+      const showcaseFlow = buildShowcaseBotTaskFlow("mac-studio-01", "tsk_checkout_cutover");
+      const permAgent = showcaseTopo.workspaceGroups[0]!.activeAgents.find(
+        (ag) => ag.pendingPermissions.length > 0,
+      )!;
+
+      const graphScreenTopoTree = await renderAndFlush(
+        <BotGraphScreen
+          theme={previewHost.theme}
+          layout={layout}
+          host={host}
+          params={{ hostId: "mac-studio-01", tab: "topology", actorMemberId: "alice" }}
+          navigation={HOST_NAV}
+        />,
+      );
+      assertNativeSafeTree(graphScreenTopoTree.root, `BotGraphScreen[topology](${platform})`);
+      assertNoSvg(graphScreenTopoTree.root, "BotGraphScreen[topology]");
+
+      const graphTopoCompactTree = await renderAndFlush(
+        <BotTopologyView
+          topology={showcaseTopo}
+          showHistory30d
+          focusRootTaskId={null}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={360}
+          theme={previewHost.theme}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      assertNativeSafeTree(graphTopoCompactTree.root, `BotTopologyView[compact](${platform})`);
+      assertNoSvg(graphTopoCompactTree.root, "BotTopologyView[compact]");
+
+      const graphFlowTree = await renderAndFlush(
+        <BotTaskFlowView
+          rootTaskChoices={showcaseTopo.rootTaskChoices}
+          selectedRootTaskId="tsk_checkout_cutover"
+          flow={showcaseFlow}
+          loading={false}
+          layoutMode="swimlane"
+          selectedTaskId={null}
+          containerWidth={360}
+          compactLayout
+          theme={previewHost.theme}
+          onSelectRootTask={() => {}}
+          onChangeLayoutMode={() => {}}
+          onSelectTask={() => {}}
+          onLocateInTopology={() => {}}
+          onSelectAgent={() => {}}
+        />,
+      );
+      assertNativeSafeTree(graphFlowTree.root, `BotTaskFlowView[compact](${platform})`);
+      assertNoSvg(graphFlowTree.root, "BotTaskFlowView[compact]");
+
+      const graphDrawerTree = await renderAndFlush(
+        <BotGraphDetailDrawer
+          selection={{ kind: "agent", agent: permAgent }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={showcaseTopo}
+          flow={showcaseFlow}
+          wideDesktop={false}
+          theme={previewHost.theme}
+          layout={layout}
+          navigation={HOST_NAV}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      assertNativeSafeTree(graphDrawerTree.root, `BotGraphDetailDrawer(${platform})`);
+      assertNoSvg(graphDrawerTree.root, "BotGraphDetailDrawer");
 
       // 10. WorkspaceOwnerBadge
       const ownerBadgeTree = await renderAndFlush(

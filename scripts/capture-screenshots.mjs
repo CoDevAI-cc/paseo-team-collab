@@ -28,6 +28,18 @@ const SHOTS = [
     width: 1280,
     height: 820,
   },
+  {
+    query: "view=bot-graph&tab=topology",
+    file: "bot-graph-topology.png",
+    width: 1280,
+    height: 820,
+  },
+  {
+    query: "view=bot-graph&tab=task_flow&rootTaskId=tsk_checkout_cutover",
+    file: "bot-graph-flow.png",
+    width: 1280,
+    height: 820,
+  },
   { query: "view=board", file: "flow-board.png", width: 1280, height: 820 },
   { query: "view=handoff", file: "handoff-panel.png", width: 1280, height: 820 },
   { query: "view=triage", file: "triage.png", width: 1280, height: 820 },
@@ -49,6 +61,19 @@ const VERIFY_SHOTS = [
     height: 520,
   },
   { query: "view=bots", file: "bots-dark.png", width: 1280, height: 820 },
+  { query: "view=bots&inspectorTab=tasks", file: "bots-tasks-dark.png", width: 1280, height: 820 },
+  {
+    query: "view=bot-graph&tab=topology",
+    file: "bot-graph-topology-dark.png",
+    width: 1280,
+    height: 820,
+  },
+  {
+    query: "view=bot-graph&tab=task_flow&rootTaskId=tsk_checkout_cutover",
+    file: "bot-graph-flow-dark.png",
+    width: 1280,
+    height: 820,
+  },
 ];
 
 async function waitForServer(url, serverState, timeoutMs = 15000) {
