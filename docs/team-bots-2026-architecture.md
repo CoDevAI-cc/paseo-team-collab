@@ -157,3 +157,19 @@ sequenceDiagram
 
 - **交互链路**：composer 控制栏提供 `+ Bot` 挂载入口 → 点击打开可搜索同宿主机 Bot 选择弹窗（自动排除当前 Bot 自身）→ 选中后在输入区上方以可移除 `@handle` pill 展示 → 发送时先调用 `setAgentBots`（与 `getAgentBots` 已有挂载合并）写入当前线程 `agentId`，再将未手写的 `@handle` 前缀注入消息文本通过 `sendBotMessage` 发出，发送成功后清空待挂载 pill。
 - **协议复用**：完全复用现有 `setAgentBots` / `sendBotMessage` RPC 与 `server/bot-delegation.ts` Phase-2 委派深度/权限守卫，未改动 `send` 基础协议字段。
+
+---
+
+## 七、Harness Curator 闭环自优化与可观测工具增强
+
+- **定位与目录资产（`server/bot-templates/harness-curator/`）**：提供面向 Team Bots 的周级 Harness 评测与提案种子模板，包含 `SOUL.md`、`AGENTS.md`、4 个渐进式技能包（`trace-diagnosis`、`harness-propose`、`regression-eval`、`pareto-select`）以及与检查器一一对应的 36 题固定回归集（`skills/regression-eval/references/regression-set.md` 与 `checkers.md`）。自身资产改动走 `bot_propose_evolution` 审批，跨 Bot 优化仅交付证据包与可回滚 diff。
+- **工具化采集链路（替代直读 `usage.sqlite`）**：`AGENTS.md` 第 1 步「采集」统一改由只读内置工具拉取全量事实，不再直接查询 `usage.sqlite`：
+  1. `bot_usage_turns(days, limit<=200, minCostUsd?, failedOnly?)`：按时间窗、Bot 归属（`personal` 仅限 `ownerMemberId`）与允许工作区过滤 `turn_events`，按 `cost_usd` 降序返回明细及过滤后总数 `total`（不受 `limit` 截断）；
+  2. `bot_usage_summary(groupBy="member" | "bot" | "model")`：`groupBy="bot"` 按 `workspace_id` 的 `bot:` 前缀聚合为 `byBot`（非 Bot 工作区归入 `"non-bot"`），保持既有作用域与工作区白名单守卫；
+  3. `bot_audit_recent(limit<=500)`：上限从 50 提升至 500（同步放宽 `personal` / 项目白名单作用域拉取上限）；
+  4. `bot_recent_work_digest(maxItems<=500)`：`maxItems` 上限升至 500，`UsageLedger.queryWorkDigest` 解除 `100` 行硬截断并改为按 `maxItems * 2` 扫描，返回的 `correctionsAndFailures` 与 `recentHighlights` 在源行含 `turn_id` 时携带 `turnId`。
+- **调度时区与 `nextRunAt` 语义**：
+  - `BotScheduleSchema` 新增可选 IANA 时区字段 `timezone`（工具层使用 `Intl.DateTimeFormat` 校验非法时区并报错，Schema 层不抛异常）；
+  - `shared/bots.ts` 抽出 `matchesSimpleCronParts(expr, parts)`，`matchesSimpleCron(expr, date)` 保持导出并改用本地分量转发调用；`BotScheduler.isScheduleDue` 在存在 `schedule.timezone` 时通过 `Intl.DateTimeFormat("en-US", { timeZone, hourCycle: "h23", ... }).formatToParts` 取分量求值，未配置时沿用宿主本地时区；
+  - `bot_manage_schedule` 的 `list` 与 `upsert` 返回 `effectiveTimezone`（`schedule.timezone ?? 宿主默认时区`）和带偏移的 ISO 8601 `nextRunAt`（`cron` 从下一整分钟起最多步进 10080 分钟匹配，未命中返回 `null`；`interval` 为 `lastTriggerAt + intervalMinutes`，无触发记录返回 `null`）。
+- **派发前台可见性约束**：`bot_dispatch_agent(action="create")` 调用 `wsRef.agents.create` 时显式传入 `background: false`，防止被调起的回归评测或协作子会话继承 Bot 自身的后台隐藏属性。
