@@ -107,9 +107,12 @@
 - **个人与团队作用域隔离**：
   - **个人 Bot（`personal`）**：仅创建者（`ownerMemberId`）可见并对话，用量归属该成员。
   - **团队 Bot（`team`）**：支持全宿主机或按 `teamSlug` 限定团队可见；共享主会话发言自动标注 `[from @memberId]`，修改配置与触发器仅限创建者与 `maintainerMemberIds`。
-- **Soul、双模记忆与 MCP 注册表**：
-  - 在工作台右侧实时编辑 `SOUL.md` 人格边界与 `MEMORY.md` + `memory/*.md` 归档笔记（基于 SQLite FTS5 提供 `bot_memory_read` / `bot_memory_write` / `bot_memory_search` 工具）。
+- **五层认知资产、双模记忆与 MCP 注册表**：
+  - 将 Bot 配置拆分为五层正交资产：`SOUL.md`（人设、语气与边界）、`AGENTS.md`（作业规程、启动例程与协作/工具规则）、继承的成员/团队画像与可选局部补充 `USER.md`、只读 `knowledge/*.md`（含 `when_to_use` 索引），以及基于 SQLite FTS5 的分层记忆 `MEMORY.md` + `memory/{daily,topics,private}`（提供 `bot_memory_read` / `bot_memory_write` / `bot_memory_search`）。
   - 支持 `local` / `mcp`（外部 Memory MCP）/ `hybrid` 三种记忆模式；宿主机共享 MCP 模板的敏感密钥隔离存入 `secrets.json`（`botSecrets`），绝不明文下发给客户端。
+- **五层 AI 文本优化与定期进化机制**：
+  - **跨层感知 AI 文本优化（`AgentTextAssist`）**：优化 `SOUL.md`、`AGENTS.md`、共享/局部画像（通过 `profileTarget` 区分共享画像与 `USER.md` 局部覆写 `bot_user_override`）、`knowledge/*.md`、`MEMORY.md`、`memory/*.md`、`SKILL.md` 及定时/事件提示词时，服务端自动注入关联认知层并按层防重复，保持各层职责正交。Bot 编辑器同步内置可折叠的「作业规程 (`AGENTS.md`)」及 AI 优化入口。
+  - **定期复盘（v3）与 4 目标进化提案**：内置 `periodic-learning` 日程（v3）按五层基线审计近期会话，自动合并偏好至 `MEMORY.md`，并通过 `bot_propose_evolution` 将结构化改动精准路由至单一受保护层（`soul` / `agents` / `private_skill` / `knowledge`）提交完整替换 Markdown 待人工确认；服务端拦截与现行文件或默认 `AGENTS.md` 模板一致的空改动，并对相同待审提案自动去重。未修改的旧版默认学习模板会在守护进程启动与调度触发时自动升级（自定义提示词原样保留），也可在工作台「记忆」面板点击「升级进化模板」一键升级；长提案支持「展开全文 / 收起」后再采纳或拒绝。
 - **Skills 挂载、内置工具组与外发 Webhook**：
   - 可一键勾选宿主机 `~/.agents/skills` / `~/.claude/skills` 等目录下的 `SKILL.md` 技能，或在 Bot 目录下的 `skills/<id>/SKILL.md` 编辑私有技能。
   - 按需开启 `orchestration`（工作区/Agent 列表、任务派发、交接）、`ops`（实时分诊、用量/审计查询）、`notify`（站内定向推送 + 提示音联动 + **飞书加签 / 钉钉 / 企微 / Slack / 通用 JSON** 外发 Webhook）。

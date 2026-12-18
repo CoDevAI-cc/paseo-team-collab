@@ -1,6 +1,6 @@
 # Team Bots 架构与 UI 设计方案
 
-> **演进提示**：本文档记录 Team Bots 初版（Phase 1–3）基础设计；2026 认知资产层（`SOUL + AGENTS + 画像 + 只读知识 + 分层记忆 + Skill 包`）与 `codevai-hub` / `acktap` 融合架构见 [team-bots-2026-architecture.md](team-bots-2026-architecture.md) 及 [OpenSpec 变更提案](../openspec/changes/team-bots-cognitive-and-hub-integration/proposal.md)。
+> **演进提示**：本文档记录 Team Bots 初版（Phase 1–3）基础设计；2026 认知资产层（`SOUL + AGENTS + 画像 + 只读知识 + 分层记忆 + Skill 包`）与 `codevai-hub` / `acktap` 融合架构见 [team-bots-2026-architecture.md](team-bots-2026-architecture.md) 及 [OpenSpec 变更提案](../openspec/changes/archive/2026-12-17-team-bots-cognitive-and-hub-integration/proposal.md)。
 
 ## 1. 目标与定位
 

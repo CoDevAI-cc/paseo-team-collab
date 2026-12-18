@@ -2,7 +2,7 @@
 
 > **结论先行**：`Team Bots` 从早期的“单 `SOUL.md` + 单层 `MEMORY.md`”升级为**五层正交认知资产**（人设、规程与画像、只读知识、分层记忆、渐进式技能包）；同时与 `codevai-hub`、`acktap` 坚持**各自零强依赖、可独立运行**，整合时走**枢纽收口模式**——宿主机不落盘长效 `Agent Key`，由 `paseo-team-collab` 在唤醒瞬间向 `codevai-hub` 申请内存态短期 Lease，高危提权或代领个人私有凭据时由 Hub 经 `acktap` 唤醒手机生物识别放行。
 
-早期基础版设计与 Phase 1–3 验收基准见 [team-bots-design.md](team-bots-design.md)；精确 Schema、RPC 与目录契约见 [OpenSpec 提案](../openspec/changes/team-bots-cognitive-and-hub-integration/proposal.md) 及 [技术设计](../openspec/changes/team-bots-cognitive-and-hub-integration/design.md)。
+早期基础版设计与 Phase 1–3 验收基准见 [team-bots-design.md](team-bots-design.md)；精确 Schema、RPC 与目录契约见 [OpenSpec 提案](../openspec/changes/archive/2026-12-17-team-bots-cognitive-and-hub-integration/proposal.md) 及 [技术设计](../openspec/changes/archive/2026-12-17-team-bots-cognitive-and-hub-integration/design.md)。
 
 ---
 
@@ -156,3 +156,18 @@ sequenceDiagram
 ## 六、协同 Bot 挂载范围与委派分工（批次二修订）
 
 - **人类 Agent 与托管 Bot 的分工**：人类工作区 Agent 的原生输入框继续保留 `AgentBotComposerItem`（`+ Bot` 入口 → 选择器 → 写入 `team-collab.attachedBots` 元数据与 `@handle`）。托管 Bot 会话因服务端 `server/bot-delegation.ts`（`setAgentBots`）禁止自身被挂载，跨 Bot 协同统一由配置项 `allowedDelegateBotIds` 与 `team_bot_delegate` 工具驱动；工作台曾加装的冗余 `+ Bot` 控制条与弹窗已移除。
+
+---
+
+## 七、五层 AI 文本优化与进化机制升级
+
+- **五层跨层感知文本优化（`server/bot-text-optimizer.ts`）**：
+  - `BotTextOptimizer.optimize()` 为目标 Bot 加载全套五层基线上下文：`SOUL.md`、`AGENTS.md`（不存在时回退 `getDefaultAgentsMarkdown(bot.templateId, locale)`）、继承的共享成员/团队画像、局部 `USER.md`、`MEMORY.md`、本地可用 `knowledge/` 索引（至多 12 条，含 `when_to_use` / `title`）及私有/宿主机 `skills` 索引（各至多 10 条）。
+  - `buildOptimizationPrompt()` 按 `fieldKind` 精确裁剪注入切片并显式声明正交防重复约束（例如优化 `bot_soul` 时注入 `AGENTS.md` 防止把作业规程写进 `SOUL.md`；优化 `bot_agents` 时注入 `SOUL.md`、`MEMORY.md`、合并画像、`knowledge/` 索引与 `skills` 索引；优化 `bot_profile` 且 `contextHints.profileTarget === "bot_user_override"` 时注入继承共享画像防止 `USER.md` 重复）。
+  - 客户端同步在 `client/bot-inspector-panels.tsx` 传入 `profileTarget`（`shared_team` / `shared_member` / `bot_user_override`）与 `profileId`，并在 `client/bot-editor-modal.tsx` 新增可折叠的「作业规程 (`AGENTS.md`)」编辑与 `bot_agents` 优化区。
+- **定期复盘 v3 与旧模板自动刷新（`shared/bots.ts`、`server/bot-runtime.ts`、`server/bot-scheduler.ts`、`index.server.ts`）**：
+  - 将默认定期学习模板升级至 `BOT_LEARNING_PROMPT_VERSION = 3`，要求按五层基线先对照 `[Bot Soul]`、`[Bot Operating Manual]`、`[Skills Index]` 与 `bot_knowledge_list()`，再把可复用结构化改进通过 `bot_propose_evolution` 路由到单一正确目标层并提交完整 Markdown。
+  - 新增 `isLegacyDefaultLearningPrompt()` 与 `refreshLegacyLearningSchedule()`：仅匹配未修改的旧版默认学习模板（自定义 prompt 保持原样），在插件启动、注册表初始化（`botRuntime.refreshLegacyLearningSchedules()`）及调度器定时/手动触发（`resolveUpToDateSchedule()`）时自动刷新；并在工作台「记忆」面板（`client/bot-inspector-panels.tsx` + `client/bot-evolution-proposals.tsx`）提供旧模板提醒与一键「升级进化模板」按钮。
+- **进化提案全量契约与防噪门禁（`server/bot-tools.ts`、`client/bot-evolution-proposals.tsx`）**：
+  - `bot_propose_evolution` 要求 `proposedMarkdown` 为完整替换文本，执行阶段对行尾与空白归一化后拦截空改动（含 `target='agents'` 且文件尚未落盘时与中英文默认模板一致的情况），并对同 `target` / `skillId` / `targetPath` / `proposedMarkdown` 的待审提案返回 `{ ok: true, deduplicated: true }` 避免重复堆积。
+  - `BotEvolutionProposalsCard` 对超过 180 字符或 6 行的提案正文提供「展开全文 / 收起」切换，方便人工完整审阅后再采纳或拒绝。
