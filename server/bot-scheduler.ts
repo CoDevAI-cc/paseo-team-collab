@@ -2,10 +2,13 @@ import crypto from "node:crypto";
 import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import {
+  BOT_PERIODIC_LEARNING_SCHEDULE_ID,
   canMemberEditBot,
+  isLegacyDefaultLearningPrompt,
   isProjectAllowedByGuardrails,
   isWithinQuietHours,
   matchesSimpleCron,
+  refreshLegacyLearningSchedule,
   type BotDefinition,
   type BotEventKind,
   type BotEventSubscription,
@@ -391,6 +394,26 @@ export class BotScheduler {
     return nowMs - lastMs >= schedule.intervalMinutes * 60_000;
   }
 
+  private resolveUpToDateSchedule(bot: BotDefinition, schedule: BotSchedule): BotSchedule {
+    if (
+      schedule.id !== BOT_PERIODIC_LEARNING_SCHEDULE_ID ||
+      !isLegacyDefaultLearningPrompt(schedule.prompt)
+    ) {
+      return schedule;
+    }
+    const latestBot = this.botStore.getBot(bot.id) ?? bot;
+    const { schedules, refreshed } = refreshLegacyLearningSchedule(latestBot);
+    if (refreshed) {
+      this.botStore.upsertBot({
+        ...latestBot,
+        schedules,
+        updatedAt: new Date().toISOString(),
+      });
+      return schedules.find((s) => s.id === schedule.id) ?? schedule;
+    }
+    return schedule;
+  }
+
   async tick(paseo: PaseoApi | null, nowMs: number = Date.now()): Promise<BotTriggerRunRecord[]> {
     if (this.disposed || !paseo) return [];
     try {
@@ -442,8 +465,11 @@ export class BotScheduler {
 
         this.inFlightTriggerKeys.add(lockKey);
         try {
-          const messageText = `[Scheduled: ${schedule.name}] ${schedule.prompt}`;
-          await this.botRuntime.sendAutomatedMessage(bot.id, messageText, paseo, { schedule });
+          const activeSchedule = this.resolveUpToDateSchedule(currentBot, schedule);
+          const messageText = `[Scheduled: ${activeSchedule.name}] ${activeSchedule.prompt}`;
+          await this.botRuntime.sendAutomatedMessage(bot.id, messageText, paseo, {
+            schedule: activeSchedule,
+          });
           const rec: BotTriggerRunRecord = {
             runId: makeRunId(),
             botId: bot.id,
@@ -623,9 +649,10 @@ export class BotScheduler {
       throw new Error(`Permission denied: member cannot trigger run on bot '${bot.id}'`);
     }
 
-    const schedule = input.scheduleId
+    const rawSchedule = input.scheduleId
       ? (bot.schedules.find((s) => s.id === input.scheduleId) ?? null)
       : null;
+    const schedule = rawSchedule ? this.resolveUpToDateSchedule(bot, rawSchedule) : null;
     const rawPrompt = input.prompt?.trim() || schedule?.prompt?.trim() || "";
     if (!rawPrompt) {
       throw new Error("A non-empty prompt or valid scheduleId is required");

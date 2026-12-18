@@ -2,7 +2,7 @@
 
 > **结论先行**：`Team Bots` 从早期的“单 `SOUL.md` + 单层 `MEMORY.md`”升级为**五层正交认知资产**（人设、规程与画像、只读知识、分层记忆、渐进式技能包）；同时与 `codevai-hub`、`acktap` 坚持**各自零强依赖、可独立运行**，整合时走**枢纽收口模式**——宿主机不落盘长效 `Agent Key`，由 `paseo-team-collab` 在唤醒瞬间向 `codevai-hub` 申请内存态短期 Lease，高危提权或代领个人私有凭据时由 Hub 经 `acktap` 唤醒手机生物识别放行。
 
-早期基础版设计与 Phase 1–3 验收基准见 [team-bots-design.md](team-bots-design.md)；精确 Schema、RPC 与目录契约见 [OpenSpec 提案](../openspec/changes/team-bots-cognitive-and-hub-integration/proposal.md) 及 [技术设计](../openspec/changes/team-bots-cognitive-and-hub-integration/design.md)。
+早期基础版设计与 Phase 1–3 验收基准见 [team-bots-design.md](team-bots-design.md)；精确 Schema、RPC 与目录契约见 [OpenSpec 提案](../openspec/changes/archive/2026-12-17-team-bots-cognitive-and-hub-integration/proposal.md) 及 [技术设计](../openspec/changes/archive/2026-12-17-team-bots-cognitive-and-hub-integration/design.md)。
 
 ---
 
@@ -141,19 +141,33 @@ sequenceDiagram
 
 ---
 
-## 五、Bot 工作台持久化与常驻控制条（批次一）
+## 五、Bot 工作台持久化与原生聊天控制（批次一）
 
 - **设备偏好 `botWorkbenchUi` 命名空间**：扩展 `SidebarDevicePreferencesSchema`（保持 `version: 1`，每字段 `.catch().default()`），持久化 4 项工作台交互状态：
   - `lastThreadByBot`：打开 Bot 时按 `显式 threadId → lastThreadByBot → 紧急 → 首个` 解析，在工作台切换/新建话题时写入；失效或已归档 ID 自动回退兜底，不因未读角标抢跳当前话题。
   - `draftByThread`：按 `hostId:botId:threadId` 键持久化未发送草稿，发送成功后立即清除，LRU 上限 50 条。
   - `inspectorTabByBot`：按 Bot 记忆右侧 Inspector Tab（默认为 `setup`）。
   - `splitWidth`：全局记忆桌面端工作台容器宽度（`240–4096`，默认 `1200`；`< 1100` 时 Inspector 自动切换浮层抽屉）。
-- **Composer 常驻模型与写入策略芯片**：在 composer 上方常驻渲染模型 chip（`bot-composer-model-chip`，复用 `shared/bot-model-picker.ts` 切换默认模型并创建 rollover 新话题）与写入策略 chip（`bot-composer-mode-chip`，更新 `guardrails.writePolicy` 并调用 `updateBotThread` `syncWritePolicyMode` 同步活跃线程）；顶部漂移横幅保留作状态提醒。
-- **原生会话直达入口**：在工作台 `⋯` 话题操作菜单中提供「原生页面打开」（`navigation.openAgent`），无论是否渲染 `AgentChat` 均可直接跳转到该线程底层 Agent 会话。
+- **模型与权限控制分工**：工作台复用 Paseo 原生 `<AgentChat>` 处理当前会话的模型与权限切换，不再在输入框下方叠放自绘常驻控件条；Bot 持久默认模型与护栏策略统一由顶栏模型入口、Bot 编辑器与 Inspector 面板管理，仅在发生偏离时显示顶部漂移横幅。
+- **原生会话直达入口**：在工作台 `⋯` 话题操作菜单中提供「原生页面打开」（`navigation.openAgent`），无论是否渲染 `AgentChat` 均可直接跳转到该线程底层 Agent 会话（从而查看完整宿主 Composer Pills 等原生标签页能力）。
 
 ---
 
-## 六、工作台 Composer 挂载协同 Bot（批次二）
+## 六、协同 Bot 挂载范围与委派分工（批次二修订）
 
-- **交互链路**：composer 控制栏提供 `+ Bot` 挂载入口 → 点击打开可搜索同宿主机 Bot 选择弹窗（自动排除当前 Bot 自身）→ 选中后在输入区上方以可移除 `@handle` pill 展示 → 发送时先调用 `setAgentBots`（与 `getAgentBots` 已有挂载合并）写入当前线程 `agentId`，再将未手写的 `@handle` 前缀注入消息文本通过 `sendBotMessage` 发出，发送成功后清空待挂载 pill。
-- **协议复用**：完全复用现有 `setAgentBots` / `sendBotMessage` RPC 与 `server/bot-delegation.ts` Phase-2 委派深度/权限守卫，未改动 `send` 基础协议字段。
+- **人类 Agent 与托管 Bot 的分工**：人类工作区 Agent 的原生输入框继续保留 `AgentBotComposerItem`（`+ Bot` 入口 → 选择器 → 写入 `team-collab.attachedBots` 元数据与 `@handle`）。托管 Bot 会话因服务端 `server/bot-delegation.ts`（`setAgentBots`）禁止自身被挂载，跨 Bot 协同统一由配置项 `allowedDelegateBotIds` 与 `team_bot_delegate` 工具驱动；工作台曾加装的冗余 `+ Bot` 控制条与弹窗已移除。
+
+---
+
+## 七、五层 AI 文本优化与进化机制升级
+
+- **五层跨层感知文本优化（`server/bot-text-optimizer.ts`）**：
+  - `BotTextOptimizer.optimize()` 为目标 Bot 加载全套五层基线上下文：`SOUL.md`、`AGENTS.md`（不存在时回退 `getDefaultAgentsMarkdown(bot.templateId, locale)`）、继承的共享成员/团队画像、局部 `USER.md`、`MEMORY.md`、本地可用 `knowledge/` 索引（至多 12 条，含 `when_to_use` / `title`）及私有/宿主机 `skills` 索引（各至多 10 条）。
+  - `buildOptimizationPrompt()` 按 `fieldKind` 精确裁剪注入切片并显式声明正交防重复约束（例如优化 `bot_soul` 时注入 `AGENTS.md` 防止把作业规程写进 `SOUL.md`；优化 `bot_agents` 时注入 `SOUL.md`、`MEMORY.md`、合并画像、`knowledge/` 索引与 `skills` 索引；优化 `bot_profile` 且 `contextHints.profileTarget === "bot_user_override"` 时注入继承共享画像防止 `USER.md` 重复）。
+  - 客户端同步在 `client/bot-inspector-panels.tsx` 传入 `profileTarget`（`shared_team` / `shared_member` / `bot_user_override`）与 `profileId`，并在 `client/bot-editor-modal.tsx` 新增可折叠的「作业规程 (`AGENTS.md`)」编辑与 `bot_agents` 优化区。
+- **定期复盘 v3 与旧模板自动刷新（`shared/bots.ts`、`server/bot-runtime.ts`、`server/bot-scheduler.ts`、`index.server.ts`）**：
+  - 将默认定期学习模板升级至 `BOT_LEARNING_PROMPT_VERSION = 3`，要求按五层基线先对照 `[Bot Soul]`、`[Bot Operating Manual]`、`[Skills Index]` 与 `bot_knowledge_list()`，再把可复用结构化改进通过 `bot_propose_evolution` 路由到单一正确目标层并提交完整 Markdown。
+  - 新增 `isLegacyDefaultLearningPrompt()` 与 `refreshLegacyLearningSchedule()`：仅匹配未修改的旧版默认学习模板（自定义 prompt 保持原样），在插件启动、注册表初始化（`botRuntime.refreshLegacyLearningSchedules()`）及调度器定时/手动触发（`resolveUpToDateSchedule()`）时自动刷新；并在工作台「记忆」面板（`client/bot-inspector-panels.tsx` + `client/bot-evolution-proposals.tsx`）提供旧模板提醒与一键「升级进化模板」按钮。
+- **进化提案全量契约与防噪门禁（`server/bot-tools.ts`、`client/bot-evolution-proposals.tsx`）**：
+  - `bot_propose_evolution` 要求 `proposedMarkdown` 为完整替换文本，执行阶段对行尾与空白归一化后拦截空改动（含 `target='agents'` 且文件尚未落盘时与中英文默认模板一致的情况），并对同 `target` / `skillId` / `targetPath` / `proposedMarkdown` 的待审提案返回 `{ ok: true, deduplicated: true }` 避免重复堆积。
+  - `BotEvolutionProposalsCard` 对超过 180 字符或 6 行的提案正文提供「展开全文 / 收起」切换，方便人工完整审阅后再采纳或拒绝。

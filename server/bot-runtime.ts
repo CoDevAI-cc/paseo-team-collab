@@ -46,6 +46,7 @@ import {
   makeBotDockKey,
   parseManagedBotMetadata,
   parsePrimaryBotDockKey,
+  refreshLegacyLearningSchedule,
   resolveBotAgentModeCandidates,
   resolveBotThreadKind,
   resolveMcpSecretHeader,
@@ -3766,5 +3767,23 @@ export class BotRuntime {
       tools: nextTools,
       mcpServers: nextMcpServers,
     };
+  }
+
+  refreshLegacyLearningSchedules(locale?: string): number {
+    let refreshedCount = 0;
+    const nowIso = new Date().toISOString();
+    for (const bot of this.botStore.listBots()) {
+      const { schedules, refreshed } = refreshLegacyLearningSchedule(bot, locale);
+      if (!refreshed) {
+        continue;
+      }
+      this.botStore.upsertBot({
+        ...bot,
+        schedules,
+        updatedAt: nowIso,
+      });
+      refreshedCount += 1;
+    }
+    return refreshedCount;
   }
 }

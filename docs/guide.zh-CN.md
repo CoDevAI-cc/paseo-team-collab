@@ -6,7 +6,7 @@
 
 > **两大核心支柱**：
 >
-> 1. **自主 Team Bots（第 8 节）**：跨节点托管专职 Bot（`BotDock`、`ThreadPicker`、`InboxSheet`、5-Tab 工作台、多 Bot 委派 `@cto`/`@ops`、composer 常驻 chip 与 `+ Bot` 挂载）。
+> 1. **自主 Team Bots（第 8 节）**：跨节点托管专职 Bot（`BotDock`、`ThreadPicker`、`InboxSheet`、5-Tab 工作台、多 Bot 委派 `@cto`/`@ops`、工作台状态持久化）。
 > 2. **多人工作区与研发治理（第 1–7 节）**：成员归属、Git Worktree 凭据隔离、交接流转看板、实时分诊、SQLite 用量台账与听声辨人提示音。
 
 ## 1. 配置团队成员名录与防护策略
@@ -109,9 +109,12 @@
 - **个人与团队作用域隔离**：
   - **个人 Bot（`personal`）**：仅创建者（`ownerMemberId`）可见并对话，用量归属该成员。
   - **团队 Bot（`team`）**：支持全宿主机或按 `teamSlug` 限定团队可见；共享主会话发言自动标注 `[from @memberId]`，修改配置与触发器仅限创建者与 `maintainerMemberIds`。
-- **Soul、双模记忆与 MCP 注册表**：
-  - 在工作台右侧实时编辑 `SOUL.md` 人格边界与 `MEMORY.md` + `memory/*.md` 归档笔记（基于 SQLite FTS5 提供 `bot_memory_read` / `bot_memory_write` / `bot_memory_search` 工具）。
+- **五层认知资产、双模记忆与 MCP 注册表**：
+  - 将 Bot 配置拆分为五层正交资产：`SOUL.md`（人设、语气与边界）、`AGENTS.md`（作业规程、启动例程与协作/工具规则）、继承的成员/团队画像与可选局部补充 `USER.md`、只读 `knowledge/*.md`（含 `when_to_use` 索引），以及基于 SQLite FTS5 的分层记忆 `MEMORY.md` + `memory/{daily,topics,private}`（提供 `bot_memory_read` / `bot_memory_write` / `bot_memory_search`）。
   - 支持 `local` / `mcp`（外部 Memory MCP）/ `hybrid` 三种记忆模式；宿主机共享 MCP 模板的敏感密钥隔离存入 `secrets.json`（`botSecrets`），绝不明文下发给客户端。
+- **五层 AI 文本优化与定期进化机制**：
+  - **跨层感知 AI 文本优化（`AgentTextAssist`）**：优化 `SOUL.md`、`AGENTS.md`、共享/局部画像（通过 `profileTarget` 区分共享画像与 `USER.md` 局部覆写 `bot_user_override`）、`knowledge/*.md`、`MEMORY.md`、`memory/*.md`、`SKILL.md` 及定时/事件提示词时，服务端自动注入关联认知层并按层防重复，保持各层职责正交。Bot 编辑器同步内置可折叠的「作业规程 (`AGENTS.md`)」及 AI 优化入口。
+  - **定期复盘（v3）与 4 目标进化提案**：内置 `periodic-learning` 日程（v3）按五层基线审计近期会话，自动合并偏好至 `MEMORY.md`，并通过 `bot_propose_evolution` 将结构化改动精准路由至单一受保护层（`soul` / `agents` / `private_skill` / `knowledge`）提交完整替换 Markdown 待人工确认；服务端拦截与现行文件或默认 `AGENTS.md` 模板一致的空改动，并对相同待审提案自动去重。未修改的旧版默认学习模板会在守护进程启动与调度触发时自动升级（自定义提示词原样保留），也可在工作台「记忆」面板点击「升级进化模板」一键升级；长提案支持「展开全文 / 收起」后再采纳或拒绝。
 - **Skills 挂载、内置工具组与外发 Webhook**：
   - 可一键勾选宿主机 `~/.agents/skills` / `~/.claude/skills` 等目录下的 `SKILL.md` 技能，或在 Bot 目录下的 `skills/<id>/SKILL.md` 编辑私有技能。
   - 按需开启 `orchestration`（工作区/Agent 列表、任务派发、交接）、`ops`（实时分诊、用量/审计查询）、`notify`（站内定向推送 + 提示音联动 + **飞书加签 / 钉钉 / 企微 / Slack / 通用 JSON** 外发 Webhook）。
@@ -119,9 +122,9 @@
   - 在任意工作区通过 `/bot [list | <名称或 ID> [消息]]` 或命令中心（`team-collab-open-bots`）直达或唤醒 Bot。
   - 支持固定间隔/Cron 定时巡检（含静默时段 `HH:MM`）与插件事件订阅（`handoff.*`、`triage.live_issue`、`turn.failed`、`turn.pr_created`、`budget.alert`，含冷却与防重入/防递归隔离）。
   - 支持项目作用域白名单（`allowedProjectKeys`）、写工具策略（`confirm` 需人工确认 / `auto`）、日费用上限与每小时自动唤醒上限，超限自动熔断并在工作台提供一键 **恢复运行**。
-- **工作台状态记忆、常驻选择器与多 Bot 协同挂载**：
+- **工作台状态记忆与原生会话直达**：
   - 设备偏好 `sidebar-device-prefs` 自动记住每个 Bot 上次活跃话题、未发送草稿（LRU-50）、Inspector Tab 与桌面分栏宽度。
-  - Composer 上方常驻模型与写入策略 chip 可直接切换并同步生效，`⋯` 菜单支持直达原生 Agent 会话；发送前还可通过 `+ Bot` 搜索并挂载同宿主机其他 Bot（以 `@handle` pill 随消息生效）。
+  - 当前会话的模型与权限切换直接使用内嵌原生 `<AgentChat>` 控件，Bot 默认配置在顶栏模型徽标或 Inspector 中调整，并可通过 `⋯` 菜单一键跳转原生 Agent 会话（`+ Bot` 挂载仅用于人类 Agent 会话）。
 
 ## 9. 数据归属与存储位置
 

@@ -29,3 +29,5 @@ Verified missing host APIs — do not design around these without first extendin
    - `@getpaseo/plugin` does not expose Paseo's internal workspace/agent LLM title generator. Lightweight automatic naming (`shared/bots.ts`) runs deterministically on the first message and passively adopts `agent.title` when the host names a blank agent (`paseo.agents.ref(id).setTitle(...)` where supported).
 3. **Local-only `paseo.agents.ref(agentId)` handles**
    - `paseo.agents.ref(agentId)` addresses agents running on the current daemon host only; cross-host delegation is not supported via direct `agents.ref()`.
+4. **Embedded `<AgentChat>` does not render the Composer Pill Bar**
+   - `<AgentChat agentId={id} />` accepts only `agentId` and `composer?: false | { controls?: "all" | "none"; placeholder?: string }` (timeline and composer sit inside a host-owned boundary). Built-in pills and sibling plugin `addComposerPillItem`/`addComposerPill` entries mount only on visible native Agent tabs, so plugins cannot render or inject the pill bar inside embedded bot workbench views—use native tab jump (`navigation.openAgent`) when full native pills are needed.

@@ -6,7 +6,7 @@ The operational reference for every **Team Collab & Bots** (plugin ID: `team-col
 
 > **Two Pillars in One Plugin**:
 >
-> 1. **Autonomous Team Bots (§8)**: Role-specialized bots (`BotDock`, `ThreadPicker`, `InboxSheet`, 5-Tab Workbench, multi-bot delegation `@cto`/`@ops`, persistent composer chips & `+ Bot` attach).
+> 1. **Autonomous Team Bots (§8)**: Role-specialized bots (`BotDock`, `ThreadPicker`, `InboxSheet`, 5-Tab Workbench, multi-bot delegation `@cto`/`@ops`, persisted workbench UI state).
 > 2. **Human Team Workspaces & Governance (§1–§7)**: Member ownership, Git worktree isolation, handoff flow boards, live triage, SQLite usage ledger, and per-member voice alerts.
 
 ## 1. Setting Up Your Team Roster and Policies
@@ -112,9 +112,12 @@ Pin personal or team-shared **Team Bots** in the floating dock at the top of the
 - **Personal vs. Team Scope**:
   - `personal`: Visible and usable exclusively by `ownerMemberId`; turn spend counts toward that member.
   - `team`: Shared host-wide or scoped to `teamSlug`; team chat auto-prefixes messages with `[from @memberId]`, while configuration edits remain restricted to owner and `maintainerMemberIds`.
-- **Soul, Dual Memory & MCP Registry**:
-  - `SOUL.md` defines persona and boundaries; `MEMORY.md` + `memory/*.md` are indexed with SQLite FTS5 (`bot_memory_read`, `bot_memory_write`, `bot_memory_search`).
+- **5-Layer Cognitive Assets, Dual Memory & MCP Registry**:
+  - Organizes each bot into 5 orthogonal layers: `SOUL.md` (persona, tone, values), `AGENTS.md` (operating manual, boot routines, collaboration/tool rules), inherited member/team profiles plus optional bot-local `USER.md` overrides, read-only `knowledge/*.md` (`when_to_use` index), and layered `MEMORY.md` + `memory/{daily,topics,private}` indexed with SQLite FTS5 (`bot_memory_read`, `bot_memory_write`, `bot_memory_search`).
   - Supports `local`, `mcp` (external Memory MCP), or `hybrid` memory modes. Host MCP templates keep credentials isolated in `secrets.json` (`botSecrets`), never returned in plaintext over RPC.
+- **5-Layer AI Text Optimizer & Periodic Evolution**:
+  - **Cross-Layer AI Text Optimizer (`AgentTextAssist`)**: Optimizing `SOUL.md`, `AGENTS.md`, shared or bot-override profiles (`profileTarget: "bot_user_override"` vs shared member/team profile), `knowledge/*.md`, `MEMORY.md`, `memory/*.md`, `SKILL.md`, or schedule/event prompts automatically injects the bot's relevant sibling layers so persona, operating rules, shared profile facts, static docs, and core memory stay orthogonal without duplication. The Bot Editor modal also includes a collapsible **Operating manual (`AGENTS.md`)** section with built-in AI optimization.
+  - **Periodic Learning (v3) & 4-Target Evolution Proposals**: The built-in `periodic-learning` schedule (v3) audits recent work against all 5 layers, merges durable preferences into `MEMORY.md`, and routes structural improvements via `bot_propose_evolution` to a single protected layer (`soul`, `agents`, `private_skill`, or `knowledge`) with complete replacement Markdown for human approval. `bot_propose_evolution` rejects no-op proposals matching current content (or default `AGENTS.md` templates) and deduplicates identical pending proposals (`deduplicated: true`). Unmodified pre-v3 learning prompts refresh automatically on daemon startup and scheduler runs (preserving custom prompts), and can also be upgraded one-click from the Inspector **Memory** tab; long proposals support **Show full content / Collapse** before accepting or rejecting.
 - **Skills, Built-In Tools & Webhooks**:
   - Attach discovered host `SKILL.md` skills (`~/.agents/skills`, `~/.claude/skills`, etc.) or manage per-bot private skills under `skills/<id>/SKILL.md`.
   - Toggle built-in tool groups (`orchestration`, `ops`, `notify`) covering workspace/agent listing, task dispatch, workspace handoff, live triage, usage/audit queries, in-app + sound teammate alerts, and outbound Webhooks (**Feishu** with optional HMAC signing, **DingTalk**, **WeCom**, **Slack**, **Generic JSON**).
@@ -122,9 +125,9 @@ Pin personal or team-shared **Team Bots** in the floating dock at the top of the
   - Invoke or message bots from any workspace via `/bot [list | <name> [message]]` or Command Center (`team-collab-open-bots`).
   - Configure interval/cron schedules with quiet hours and plugin event subscriptions (`handoff.*`, `triage.live_issue`, `turn.failed`, `turn.pr_created`, `budget.alert`) with cooldown and anti-recursion guards.
   - Enforce project allowlists (`allowedProjectKeys`), write confirmation policies (`confirm` vs `auto`), daily USD caps, and hourly auto-run limits with automatic circuit-breaker pause and manual **Resume**.
-- **Workbench Persistence, Quick Chips & Multi-Bot Attach**:
+- **Workbench Persistence & Native Agent Jump**:
   - Reopening a Bot restores its last active thread, unsent per-thread drafts (LRU-50), inspector tab, and split width under `sidebar-device-prefs`.
-  - Switch models or write policies directly from persistent composer chips, jump to the underlying native agent chat from the `⋯` menu, or attach other host bots via `+ Bot` (`@handle` pills) before sending.
+  - Switch the active thread's model or permission mode directly in embedded native `<AgentChat>` controls, adjust persistent bot defaults from the header model badge or Inspector, and jump to the underlying native agent tab from the `⋯` menu (`+ Bot` attachment remains on human-agent sessions).
 
 ## 9. Where Data Is Stored
 
