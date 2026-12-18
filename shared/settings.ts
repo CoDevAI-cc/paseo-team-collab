@@ -1014,6 +1014,7 @@ const OrderRecordSchema = z
 export const BOT_WORKBENCH_DRAFT_MAX_ENTRIES = 50;
 
 export const BotWorkbenchUiInspectorTabSchema = z.enum([
+  "tasks",
   "setup",
   "knowledge",
   "memory",

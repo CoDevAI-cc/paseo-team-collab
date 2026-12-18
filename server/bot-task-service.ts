@@ -1,0 +1,2264 @@
+import type { PluginHookContext } from "@getpaseo/plugin/server";
+import {
+  BOT_TASK_DRIFT_IDLE_GRACE_MS,
+  BOT_TASK_DRIFT_RUNNING_GRACE_MS,
+  TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
+  TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
+  TEAM_COLLAB_TASK_ID_META_KEY,
+  canBotDelegateToTarget,
+  canMemberEditBot,
+  canMemberViewBot,
+  formatActiveBotTasksPromptBlock,
+  isBotTaskActiveStatus,
+  isBotTaskLinkActiveRuntimeStatus,
+  isBotTaskLinkFailureRuntimeStatus,
+  isBotTaskLinkTerminalRuntimeStatus,
+  isBotTaskTerminalStatus,
+  type BotDefinition,
+  type BotDelegationRecord,
+  type BotTaskActorKind,
+  type BotTaskAutoCreateSource,
+  type BotTaskChangeEvent,
+  type BotTaskDeliverable,
+  type BotTaskDeliverableInput,
+  type BotTaskDetail,
+  type BotTaskDriftReason,
+  type BotTaskDriftState,
+  type BotTaskEventKind,
+  type BotTaskExecutionLinkSummary,
+  type BotTaskLink,
+  type BotTaskLinkKind,
+  type BotTaskLinkRelation,
+  type BotTaskLinkRuntimeStatus,
+  type BotTaskListCounts,
+  type BotTaskPriority,
+  type BotTaskRecord,
+  type BotTaskRequesterKind,
+  type BotTaskStatus,
+  type BotTaskTimelineCardAction,
+  type BotTaskTimelineCardData,
+  type BotTaskUnmetDependency,
+} from "../shared/contracts.js";
+import type { TeamMemberProfile } from "../shared/settings.js";
+import {
+  BotMemoryStore,
+  type BotDispatchRecord,
+  type BotTaskDbRow,
+} from "./bot-memory.js";
+import { BotStore } from "./bot-store.js";
+
+type PaseoApi = PluginHookContext["paseo"] | {
+  agents?: {
+    list?: (input?: unknown) => Promise<unknown>;
+    ref?: (agentId: string) => unknown;
+  };
+};
+
+interface LiveAgentMeta {
+  id: string;
+  title: string | null;
+  status: string | null;
+  archivedAt: string | null;
+  error: boolean;
+  requiresAttention: boolean;
+  attentionReason: string | null;
+  pendingPermissions: number;
+  waitingOn: number;
+  localWaitingOn: number;
+  parentAgentId: string | null;
+  metadataTaskId: string | null;
+}
+
+type SubscriberEntry = {
+  push: (event: BotTaskChangeEvent) => void;
+  botId?: string;
+};
+
+export type TaskDispatchSender = (params: {
+  botId: string;
+  threadId?: string | null;
+  actorMemberId: string;
+  message: string;
+  paseo?: unknown;
+  forceNewThread?: boolean;
+}) => Promise<{ ok: boolean; threadId: string; agentId: string }>;
+
+const LIVE_AGENT_CACHE_TTL_MS = 2000;
+
+function pickTaskIdFromMetaAndLabels(
+  metadata: unknown,
+  labels: unknown,
+): string | null {
+  if (metadata && typeof metadata === "object") {
+    const val = (metadata as Record<string, unknown>)[TEAM_COLLAB_TASK_ID_META_KEY];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  if (labels && typeof labels === "object") {
+    const val = (labels as Record<string, unknown>)[TEAM_COLLAB_TASK_ID_META_KEY];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
+function buildCompactSummarySnippet(raw: string | null | undefined): string | null {
+  const clean = (raw ?? "").replace(/\s+/g, " ").trim();
+  if (!clean) return null;
+  return clean.length > 240 ? `${clean.slice(0, 239)}…` : clean;
+}
+
+export class BotTaskService {
+  private readonly botStore: BotStore;
+  private readonly memoryStore: BotMemoryStore;
+  private readonly getHostId: () => string;
+  private readonly getRosterMembers: () => ReadonlyArray<Pick<TeamMemberProfile, "id" | "teams">>;
+  private readonly getPaseo?: () => PaseoApi | null | undefined;
+  private dispatchSender: TaskDispatchSender | null = null;
+
+  private liveAgentCache: {
+    paseo: PaseoApi;
+    fetchedAtMs: number;
+    map: Map<string, LiveAgentMeta>;
+  } | null = null;
+  private readonly terminalAtByTargetId = new Map<string, string>();
+  private readonly subscribers = new Set<SubscriberEntry>();
+  private revision = 0;
+
+  constructor(deps: {
+    botStore: BotStore;
+    memoryStore: BotMemoryStore;
+    getHostId: () => string;
+    getRosterMembers: () => ReadonlyArray<Pick<TeamMemberProfile, "id" | "teams">>;
+    getPaseo?: () => PaseoApi | null | undefined;
+  }) {
+    this.botStore = deps.botStore;
+    this.memoryStore = deps.memoryStore;
+    this.getHostId = deps.getHostId;
+    this.getRosterMembers = deps.getRosterMembers;
+    this.getPaseo = deps.getPaseo;
+  }
+
+  setDispatchSender(sender: TaskDispatchSender): void {
+    this.dispatchSender = sender;
+  }
+
+  dispose(): void {
+    this.subscribers.clear();
+    this.liveAgentCache = null;
+    this.terminalAtByTargetId.clear();
+  }
+
+  invalidateLiveAgentCache(): void {
+    this.liveAgentCache = null;
+  }
+
+  addSubscriber(
+    push: (event: BotTaskChangeEvent) => void,
+    signal: AbortSignal,
+    filterBotId?: string,
+  ): void {
+    if (signal.aborted) return;
+    const entry: SubscriberEntry = { push, botId: filterBotId };
+    this.subscribers.add(entry);
+    signal.addEventListener(
+      "abort",
+      () => {
+        this.subscribers.delete(entry);
+      },
+      { once: true },
+    );
+  }
+
+  private emitTaskChange(params: {
+    botIds: readonly string[];
+    taskId?: string | null;
+    eventKind?: BotTaskEventKind | "sync";
+    updatedAt?: string;
+  }): void {
+    this.revision += 1;
+    const event: BotTaskChangeEvent = {
+      revision: this.revision,
+      hostId: this.getHostId(),
+      botIds: Array.from(new Set(params.botIds.filter(Boolean))),
+      taskId: params.taskId ?? null,
+      eventKind: params.eventKind ?? "updated",
+      updatedAt: params.updatedAt ?? new Date().toISOString(),
+    };
+    for (const sub of this.subscribers) {
+      if (sub.botId && !event.botIds.includes(sub.botId)) {
+        continue;
+      }
+      try {
+        sub.push(event);
+      } catch {
+        this.subscribers.delete(sub);
+      }
+    }
+  }
+
+  private resolveMemberTeams(memberId: string | null | undefined): string[] {
+    const clean = typeof memberId === "string" ? memberId.trim().toLowerCase() : "";
+    if (!clean) return [];
+    const roster = this.getRosterMembers();
+    const matched = roster.find((m) => m.id.trim().toLowerCase() === clean);
+    return matched?.teams ? [...matched.teams] : [];
+  }
+
+  private assertMemberCanViewBot(
+    bot: BotDefinition | null,
+    actorMemberId: string | null | undefined,
+    taskRequesterId?: string | null,
+  ): boolean {
+    if (!bot) {
+      // Owner bot was deleted; allow authenticated roster members or original requester to view soft-cancelled history.
+      const actor = typeof actorMemberId === "string" ? actorMemberId.trim().toLowerCase() : "";
+      if (!actor) return false;
+      if (taskRequesterId && taskRequesterId.toLowerCase() === actor) return true;
+      const roster = this.getRosterMembers();
+      return roster.length === 0 || roster.some((m) => m.id.trim().toLowerCase() === actor);
+    }
+    return canMemberViewBot(bot, actorMemberId, this.resolveMemberTeams(actorMemberId));
+  }
+
+  private canMemberWriteBot(
+    bot: BotDefinition,
+    actorMemberId: string | null | undefined,
+  ): boolean {
+    const actor = typeof actorMemberId === "string" ? actorMemberId.trim().toLowerCase() : "";
+    if (!actor) return false;
+    if (canMemberEditBot(bot, actorMemberId)) {
+      return true;
+    }
+    if (bot.scope !== "team") {
+      return false;
+    }
+    const teams = this.resolveMemberTeams(actorMemberId);
+    if (!canMemberViewBot(bot, actorMemberId, teams)) {
+      return false;
+    }
+    if (bot.teamSlug) {
+      return true;
+    }
+    const roster = this.getRosterMembers();
+    return roster.length === 0 || roster.some((m) => m.id.trim().toLowerCase() === actor);
+  }
+
+  private canBotAccessTargetBot(
+    callerBot: BotDefinition,
+    targetBot: BotDefinition,
+  ): boolean {
+    if (callerBot.id === targetBot.id) {
+      return true;
+    }
+    const ownerTeams = this.resolveMemberTeams(callerBot.ownerMemberId);
+    const delCheck = canBotDelegateToTarget({
+      callerBot,
+      targetBot,
+      actorMemberId: callerBot.ownerMemberId,
+      actorTeams: ownerTeams,
+    });
+    if (delCheck.ok) {
+      return true;
+    }
+    if (targetBot.scope === "team") {
+      return canMemberViewBot(targetBot, callerBot.ownerMemberId, ownerTeams);
+    }
+    return (
+      callerBot.scope === "personal" &&
+      targetBot.scope === "personal" &&
+      callerBot.ownerMemberId.trim().toLowerCase() ===
+        targetBot.ownerMemberId.trim().toLowerCase()
+    );
+  }
+
+  private canBotViewTask(callerBot: BotDefinition, task: BotTaskDbRow): boolean {
+    if (task.ownerBotId === callerBot.id) {
+      return true;
+    }
+    if (task.requesterId === `bot:${callerBot.id}`) {
+      return true;
+    }
+    const targetBot = this.botStore.getBot(task.ownerBotId);
+    if (!targetBot) {
+      return false;
+    }
+    return this.canBotAccessTargetBot(callerBot, targetBot);
+  }
+
+  private assertBotCanMutateTask(callerBot: BotDefinition, task: BotTaskDbRow): void {
+    if (task.ownerBotId === callerBot.id) {
+      return;
+    }
+    if (task.requesterId === `bot:${callerBot.id}`) {
+      const targetBot = this.botStore.getBot(task.ownerBotId);
+      if (targetBot && this.canBotAccessTargetBot(callerBot, targetBot)) {
+        return;
+      }
+    }
+    throw new Error(
+      `Permission denied: bot '${callerBot.id}' cannot modify task '${task.taskId}' owned by '${task.ownerBotId}'.`,
+    );
+  }
+
+  private async fetchLiveAgentMetaMap(
+    paseo: PaseoApi | null | undefined,
+    nowMs = Date.now(),
+  ): Promise<Map<string, LiveAgentMeta> | null> {
+    const activePaseo = paseo ?? this.getPaseo?.();
+    if (!activePaseo?.agents?.list) {
+      return null;
+    }
+    if (
+      this.liveAgentCache &&
+      this.liveAgentCache.paseo === activePaseo &&
+      nowMs - this.liveAgentCache.fetchedAtMs < LIVE_AGENT_CACHE_TTL_MS
+    ) {
+      return this.liveAgentCache.map;
+    }
+
+    const map = new Map<string, LiveAgentMeta>();
+    try {
+      let cursor: string | undefined;
+      for (let page = 0; page < 20; page += 1) {
+        const res = await activePaseo.agents.list(
+          cursor
+            ? ({ includeBackground: true, page: { limit: 200, cursor } } as never)
+            : ({ includeBackground: true, page: { limit: 200 } } as never),
+        );
+        const entries = (res as { entries?: unknown[] })?.entries ?? [];
+        for (const raw of entries) {
+          if (!raw || typeof raw !== "object") continue;
+          const unwrapped = (raw as { agent?: unknown }).agent;
+          const candidate = unwrapped && typeof unwrapped === "object" ? unwrapped : raw;
+          const ag = candidate as Record<string, unknown>;
+          if (typeof ag.id !== "string" || !ag.id.trim()) continue;
+          const labels =
+            ag.labels && typeof ag.labels === "object"
+              ? (ag.labels as Record<string, unknown>)
+              : null;
+          const pendingPerms = Array.isArray(ag.pendingPermissions)
+            ? ag.pendingPermissions.length
+            : 0;
+          const archivedAt =
+            typeof ag.archivedAt === "string" && ag.archivedAt.trim().length > 0
+              ? ag.archivedAt.trim()
+              : null;
+          const parentFromLabels =
+            typeof labels?.["paseo.parent-agent-id"] === "string"
+              ? labels["paseo.parent-agent-id"].trim()
+              : null;
+          const parentAgentId =
+            typeof ag.parentAgentId === "string" && ag.parentAgentId.trim()
+              ? ag.parentAgentId.trim()
+              : parentFromLabels;
+
+          map.set(ag.id, {
+            id: ag.id,
+            title: typeof ag.title === "string" && ag.title.trim() ? ag.title.trim() : null,
+            status: typeof ag.status === "string" ? ag.status : null,
+            archivedAt,
+            error: Boolean(ag.lastError) || ag.status === "error",
+            requiresAttention: ag.requiresAttention === true,
+            attentionReason:
+              typeof ag.attentionReason === "string" ? ag.attentionReason.trim().toLowerCase() : null,
+            pendingPermissions: pendingPerms,
+            waitingOn: Number.isFinite(Number(ag.waitingOn)) ? Math.max(0, Number(ag.waitingOn)) : 0,
+            localWaitingOn: Number.isFinite(Number(ag.localWaitingOn))
+              ? Math.max(0, Number(ag.localWaitingOn))
+              : 0,
+            parentAgentId,
+            metadataTaskId: pickTaskIdFromMetaAndLabels(ag.metadata, labels),
+          });
+        }
+
+        const pageInfo = (
+          res as {
+            pageInfo?: {
+              hasMore?: boolean;
+              nextCursor?: string | null;
+              hasNextPage?: boolean;
+              endCursor?: string | null;
+            };
+          }
+        )?.pageInfo;
+        const hasMore = pageInfo?.hasMore ?? pageInfo?.hasNextPage ?? false;
+        const nextCursor = pageInfo?.nextCursor ?? pageInfo?.endCursor ?? null;
+        if (!hasMore || !nextCursor || nextCursor === cursor) {
+          break;
+        }
+        cursor = nextCursor;
+      }
+
+      this.liveAgentCache = {
+        paseo: activePaseo,
+        fetchedAtMs: nowMs,
+        map,
+      };
+      return map;
+    } catch {
+      return null;
+    }
+  }
+
+  private mapLiveAgentToRuntimeStatus(live: LiveAgentMeta): BotTaskLinkRuntimeStatus {
+    if (live.archivedAt) return "archived";
+    if (live.status === "closed") return "closed";
+    if (live.pendingPermissions > 0) return "waiting_permission";
+    if (
+      live.error ||
+      live.status === "error" ||
+      (live.requiresAttention && live.attentionReason === "error")
+    ) {
+      return "failed";
+    }
+    if (live.status === "initializing") return "initializing";
+    if (live.status === "running" || live.waitingOn > 0 || live.localWaitingOn > 0) {
+      return "running";
+    }
+    if (live.status === "idle") return "idle";
+    return "unknown";
+  }
+
+  private hydrateTaskRecords(params: {
+    rows: readonly BotTaskDbRow[];
+    liveMap: Map<string, LiveAgentMeta> | null;
+    nowMs: number;
+  }): BotTaskRecord[] {
+    const { rows, liveMap, nowMs } = params;
+    if (rows.length === 0) return [];
+
+    const taskIds = rows.map((r) => r.taskId);
+    const depsMap = this.memoryStore.listTaskDependenciesForTasks(taskIds);
+    const linksMap = this.memoryStore.listTaskLinksForTasks(taskIds);
+    const deliverablesMap = this.memoryStore.listTaskDeliverablesForTasks(taskIds);
+
+    // Collect referenced dependency tasks in one query.
+    const allDepIds = Array.from(new Set(Array.from(depsMap.values()).flat()));
+    const depRowsById = new Map<string, BotTaskDbRow>();
+    for (const r of rows) {
+      depRowsById.set(r.taskId, r);
+    }
+    const missingDepIds = allDepIds.filter((id) => !depRowsById.has(id));
+    if (missingDepIds.length > 0) {
+      for (const depRow of this.memoryStore.getTasksByIds(missingDepIds)) {
+        depRowsById.set(depRow.taskId, depRow);
+      }
+    }
+
+    // Collect referenced dispatch & delegation targets for runtime mapping.
+    const agentTargets: string[] = [];
+    const dispatchById = new Map<string, BotDispatchRecord>();
+    const delegationById = new Map<string, BotDelegationRecord>();
+    for (const links of linksMap.values()) {
+      for (const link of links) {
+        if (link.kind === "agent") {
+          agentTargets.push(link.targetId);
+        } else if (link.kind === "dispatch" && !dispatchById.has(link.targetId)) {
+          const d = this.memoryStore.getBotDispatch(link.targetId);
+          if (d) {
+            dispatchById.set(d.dispatchId, d);
+            agentTargets.push(d.targetAgentId);
+          }
+        } else if (link.kind === "delegation" && !delegationById.has(link.targetId)) {
+          const del = this.memoryStore.getDelegation(link.targetId);
+          if (del) {
+            delegationById.set(del.delegationId, del);
+            agentTargets.push(del.botAgentId);
+          }
+        }
+      }
+    }
+    const latestDispatchByAgent = this.memoryStore.listLatestDispatchesByTargetAgentIds(agentTargets);
+    const latestDelegationByAgent = this.memoryStore.getLatestDelegationsByBotAgentIds(agentTargets);
+
+    const botNameById = new Map<string, string>();
+    for (const b of this.botStore.listBots()) {
+      botNameById.set(b.id, b.name);
+    }
+
+    return rows.map((row) => {
+      const dependsOn = depsMap.get(row.taskId) ?? [];
+      const unmetDependencies: BotTaskUnmetDependency[] = [];
+      for (const depId of dependsOn) {
+        const dep = depRowsById.get(depId);
+        if (!dep) continue;
+        if (dep.status !== "done") {
+          unmetDependencies.push({
+            taskId: dep.taskId,
+            title: dep.title,
+            status: dep.status,
+            ownerBotId: dep.ownerBotId,
+          });
+        }
+      }
+
+      const rawLinks = linksMap.get(row.taskId) ?? [];
+      const deliverables = deliverablesMap.get(row.taskId) ?? [];
+      const execLinkSummaries: BotTaskExecutionLinkSummary[] = [];
+      let activeCount = 0;
+      let terminalCount = 0;
+      let failedCount = 0;
+      let latestTerminalMs = 0;
+
+      const hydratedLinks: BotTaskLink[] = rawLinks.map((link) => {
+        let runtimeStatus: BotTaskLinkRuntimeStatus = "unknown";
+        let pendingPermissions = 0;
+        let terminalAtIso: string | null = null;
+
+        if (link.kind === "agent") {
+          const live = liveMap?.get(link.targetId) ?? null;
+          const dispatch = latestDispatchByAgent.get(link.targetId) ?? null;
+          const delegation = latestDelegationByAgent.get(link.targetId) ?? null;
+          const cachedTermAt = this.terminalAtByTargetId.get(link.targetId) ?? null;
+
+          if (live) {
+            runtimeStatus = this.mapLiveAgentToRuntimeStatus(live);
+            pendingPermissions = live.pendingPermissions;
+            if (runtimeStatus === "idle") {
+              if (dispatch && dispatch.status !== "running") {
+                runtimeStatus = dispatch.status;
+              } else if (
+                delegation &&
+                (delegation.status === "completed" ||
+                  delegation.status === "failed" ||
+                  delegation.status === "canceled")
+              ) {
+                runtimeStatus = delegation.status;
+              }
+            }
+          } else if (dispatch) {
+            if (dispatch.status === "running") {
+              runtimeStatus = liveMap ? "closed" : "running";
+            } else {
+              runtimeStatus = dispatch.status;
+            }
+          } else if (delegation) {
+            if (
+              delegation.status === "running" ||
+              delegation.status === "waiting_permission" ||
+              delegation.status === "needs_input"
+            ) {
+              runtimeStatus = liveMap ? "closed" : delegation.status;
+            } else {
+              runtimeStatus = delegation.status;
+            }
+          } else if (liveMap) {
+            runtimeStatus = "closed";
+          }
+
+          terminalAtIso =
+            cachedTermAt ??
+            dispatch?.completedAt ??
+            (dispatch && dispatch.status !== "running" ? dispatch.updatedAt : null) ??
+            delegation?.completedAt ??
+            (delegation &&
+            delegation.status !== "running" &&
+            delegation.status !== "waiting_permission" &&
+            delegation.status !== "needs_input"
+              ? delegation.updatedAt
+              : null);
+        } else if (link.kind === "dispatch") {
+          const dispatch = dispatchById.get(link.targetId);
+          if (dispatch) {
+            if (dispatch.status === "running") {
+              const live = liveMap?.get(dispatch.targetAgentId);
+              if (live) {
+                runtimeStatus = this.mapLiveAgentToRuntimeStatus(live);
+                pendingPermissions = live.pendingPermissions;
+              } else {
+                runtimeStatus = liveMap ? "closed" : "running";
+              }
+            } else {
+              runtimeStatus = dispatch.status;
+              terminalAtIso = dispatch.completedAt ?? dispatch.updatedAt;
+            }
+          } else if (liveMap) {
+            runtimeStatus = "unknown";
+          }
+        } else if (link.kind === "delegation") {
+          const del = delegationById.get(link.targetId);
+          if (del) {
+            if (
+              del.status === "running" ||
+              del.status === "waiting_permission" ||
+              del.status === "needs_input"
+            ) {
+              const live = liveMap?.get(del.botAgentId);
+              if (live) {
+                const liveSt = this.mapLiveAgentToRuntimeStatus(live);
+                runtimeStatus =
+                  liveSt === "idle" ? del.status : liveSt;
+                pendingPermissions = live.pendingPermissions;
+              } else {
+                runtimeStatus = liveMap ? "closed" : del.status;
+              }
+            } else {
+              runtimeStatus = del.status;
+              terminalAtIso = del.completedAt ?? del.updatedAt;
+            }
+          }
+        } else if (link.kind === "thread") {
+          const thr = this.memoryStore.getThread(link.targetId);
+          const live = thr ? liveMap?.get(thr.agentId) : undefined;
+          if (live) {
+            runtimeStatus = this.mapLiveAgentToRuntimeStatus(live);
+            pendingPermissions = live.pendingPermissions;
+          } else if (thr?.archivedAt) {
+            runtimeStatus = "archived";
+            terminalAtIso = thr.archivedAt;
+          }
+        }
+
+        const isExecRelation = link.relation === "executes" || link.relation === "delegates";
+        if (isExecRelation && (link.kind === "agent" || link.kind === "dispatch" || link.kind === "delegation")) {
+          if (isBotTaskLinkActiveRuntimeStatus(runtimeStatus)) {
+            activeCount += 1;
+          } else if (isBotTaskLinkTerminalRuntimeStatus(runtimeStatus)) {
+            terminalCount += 1;
+            if (isBotTaskLinkFailureRuntimeStatus(runtimeStatus)) {
+              failedCount += 1;
+            }
+            const parsedMs = terminalAtIso ? Date.parse(terminalAtIso) : Date.parse(link.createdAt);
+            if (Number.isFinite(parsedMs) && parsedMs > latestTerminalMs) {
+              latestTerminalMs = parsedMs;
+            }
+          }
+          execLinkSummaries.push({
+            linkId: link.linkId,
+            kind: link.kind,
+            targetId: link.targetId,
+            relation: link.relation,
+            targetBotId: link.targetBotId ?? null,
+            workspaceId: link.workspaceId ?? null,
+            label: link.label ?? null,
+            runtimeStatus,
+            pendingPermissions,
+          });
+        }
+
+        return {
+          ...link,
+          runtimeStatus,
+          ...(terminalAtIso ? { lastActivityAt: terminalAtIso } : {}),
+          ...(pendingPermissions > 0 ? { pendingPermissions } : {}),
+        };
+      });
+
+      const lastTerminalAt =
+        latestTerminalMs > 0 ? new Date(latestTerminalMs).toISOString() : null;
+
+      // Drift alert evaluation (only when business status === 'in_progress')
+      let driftState: BotTaskDriftState = "none";
+      let driftReason: BotTaskDriftReason | null = null;
+      if (
+        row.status === "in_progress" &&
+        execLinkSummaries.length > 0 &&
+        activeCount === 0 &&
+        terminalCount > 0
+      ) {
+        const sourceThread = row.sourceThreadId
+          ? this.memoryStore.getThread(row.sourceThreadId)
+          : null;
+        const botThreads = sourceThread ? [sourceThread] : this.memoryStore.listThreads(row.ownerBotId);
+        const primaryBotThread = botThreads.find((t) => t.isPrimary) ?? botThreads[0] ?? null;
+        const botLive = primaryBotThread ? liveMap?.get(primaryBotThread.agentId) : undefined;
+        const isBotThreadRunning = Boolean(
+          botLive &&
+            (botLive.status === "running" || botLive.waitingOn > 0 || botLive.localWaitingOn > 0),
+        );
+
+        const effectiveTerminalMs =
+          latestTerminalMs > 0 ? latestTerminalMs : Date.parse(row.updatedAt) || nowMs;
+        const elapsedMs = Math.max(0, nowMs - effectiveTerminalMs);
+
+        if (failedCount > 0 && !isBotThreadRunning) {
+          driftState = "needs_review";
+          driftReason = "execution_failed_or_closed";
+        } else {
+          const graceMs = isBotThreadRunning
+            ? BOT_TASK_DRIFT_RUNNING_GRACE_MS
+            : BOT_TASK_DRIFT_IDLE_GRACE_MS;
+          if (elapsedMs <= graceMs) {
+            driftState = "settling";
+          } else {
+            driftState = "needs_review";
+            driftReason =
+              failedCount > 0
+                ? "execution_failed_or_closed"
+                : "execution_finished_unconfirmed";
+          }
+        }
+      }
+
+      return {
+        ...row,
+        ownerBotName: botNameById.get(row.ownerBotId) ?? row.ownerBotId,
+        dependsOn,
+        unmetDependencies,
+        links: hydratedLinks,
+        deliverables,
+        executionSummary: {
+          activeCount,
+          terminalCount,
+          failedCount,
+          lastTerminalAt,
+          links: execLinkSummaries,
+        },
+        driftState,
+        driftReason,
+      };
+    });
+  }
+
+  private async appendTimelineCardSafe(params: {
+    threadId: string | null | undefined;
+    task: BotTaskRecord;
+    action: BotTaskTimelineCardAction;
+    previousStatus?: BotTaskStatus | null;
+    paseo?: PaseoApi | null;
+  }): Promise<void> {
+    const threadId = params.threadId?.trim();
+    if (!threadId) return;
+    const thread = this.memoryStore.getThread(threadId);
+    if (!thread || thread.archivedAt) return;
+    const activePaseo = params.paseo ?? this.getPaseo?.();
+    if (!activePaseo?.agents?.ref) return;
+
+    try {
+      const handle = activePaseo.agents.ref(thread.agentId) as
+        | {
+            current?: () => { status?: unknown; archivedAt?: unknown } | null | undefined;
+            timeline?: { append?: (item: unknown) => Promise<unknown> };
+          }
+        | null
+        | undefined;
+      const snap = handle?.current?.();
+      if (snap && (snap.status === "closed" || snap.archivedAt)) {
+        return;
+      }
+      const timeline = handle?.timeline;
+      if (typeof timeline?.append !== "function") {
+        return;
+      }
+
+      const data: BotTaskTimelineCardData = {
+        taskId: params.task.taskId,
+        rootTaskId: params.task.rootTaskId,
+        botId: params.task.ownerBotId,
+        title: params.task.title,
+        action: params.action,
+        status: params.task.status,
+        ...(params.previousStatus ? { previousStatus: params.previousStatus } : {}),
+        priority: params.task.priority,
+        autoCreated: params.task.autoCreated,
+        summarySnippet: buildCompactSummarySnippet(params.task.summary),
+        blockedReason: params.task.blockedReason ?? null,
+        deliverablesPreview: params.task.deliverables.slice(0, 3).map((d) => ({
+          kind: d.kind,
+          label: d.label,
+          ref: d.ref,
+        })),
+        eventAt: params.task.updatedAt,
+      };
+
+      await timeline.append({
+        type: "plugin",
+        id: `tcard_${globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`,
+        kind: TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
+        version: TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
+        data,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[TeamCollab] Failed to append bot task timeline card (${params.task.taskId}): ${msg}`);
+    }
+  }
+
+  // ======================== Member RPC Operations ========================
+
+  async listTasksForMember(params: {
+    actorMemberId?: string | null;
+    botId?: string;
+    statuses?: readonly BotTaskStatus[];
+    onlyDriftAlert?: boolean;
+    rootTaskId?: string;
+    sourceThreadId?: string;
+    search?: string;
+    includeClosed?: boolean;
+    limit?: number;
+    cursor?: string;
+    paseo?: PaseoApi | null;
+    nowMs?: number;
+  }): Promise<{
+    hostId: string;
+    tasks: BotTaskRecord[];
+    counts: BotTaskListCounts;
+    nextCursor: string | null;
+  }> {
+    const nowMs = params.nowMs ?? Date.now();
+    const allBots = this.botStore.listBots();
+    const botsById = new Map(allBots.map((b) => [b.id, b]));
+    const visibleBotIds: string[] = [];
+
+    if (params.botId) {
+      const targetBot = botsById.get(params.botId) ?? null;
+      if (!targetBot) {
+        throw new Error(`Bot '${params.botId}' not found.`);
+      }
+      if (!this.assertMemberCanViewBot(targetBot, params.actorMemberId)) {
+        throw new Error(`Permission denied: cannot view tasks for bot '${params.botId}'.`);
+      }
+      visibleBotIds.push(targetBot.id);
+    } else {
+      for (const bot of allBots) {
+        if (this.assertMemberCanViewBot(bot, params.actorMemberId)) {
+          visibleBotIds.push(bot.id);
+        }
+      }
+    }
+
+    const offset = params.cursor ? Math.max(0, Number.parseInt(params.cursor, 10) || 0) : 0;
+    const limit = Math.max(1, Math.min(200, Math.floor(params.limit ?? 50)));
+    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo, nowMs);
+
+    const baseCounts = this.memoryStore.getTaskCountsForBots(visibleBotIds);
+    // Compute exact driftAlert count over active in_progress tasks for these visible bots.
+    const inProgressRows =
+      baseCounts.inProgress > 0
+        ? this.memoryStore.listTasks({
+            ownerBotIds: visibleBotIds,
+            statuses: ["in_progress"],
+            limit: 200,
+          }).rows
+        : [];
+    const hydratedInProgress = this.hydrateTaskRecords({
+      rows: inProgressRows,
+      liveMap,
+      nowMs,
+    });
+    const driftTaskIds = new Set(
+      hydratedInProgress
+        .filter((t) => t.driftState === "needs_review")
+        .map((t) => t.taskId),
+    );
+    const counts: BotTaskListCounts = {
+      ...baseCounts,
+      driftAlert: driftTaskIds.size,
+    };
+
+    if (params.onlyDriftAlert) {
+      const filtered = hydratedInProgress.filter((t) => {
+        if (t.driftState !== "needs_review") return false;
+        if (params.rootTaskId && t.rootTaskId !== params.rootTaskId) return false;
+        if (params.sourceThreadId && t.sourceThreadId !== params.sourceThreadId) return false;
+        if (params.search?.trim()) {
+          const needle = params.search.trim().toLowerCase();
+          return (
+            t.title.toLowerCase().includes(needle) ||
+            t.summary.toLowerCase().includes(needle) ||
+            t.taskId.toLowerCase().includes(needle)
+          );
+        }
+        return true;
+      });
+      const slice = filtered.slice(offset, offset + limit);
+      const nextCursor = offset + slice.length < filtered.length ? String(offset + slice.length) : null;
+      return {
+        hostId: this.getHostId(),
+        tasks: slice,
+        counts,
+        nextCursor,
+      };
+    }
+
+    const queried = this.memoryStore.listTasks({
+      ownerBotIds: visibleBotIds,
+      statuses: params.statuses,
+      rootTaskId: params.rootTaskId,
+      sourceThreadId: params.sourceThreadId,
+      search: params.search,
+      includeClosed: params.includeClosed,
+      limit,
+      offset,
+    });
+
+    const hydrated = this.hydrateTaskRecords({
+      rows: queried.rows,
+      liveMap,
+      nowMs,
+    });
+
+    return {
+      hostId: this.getHostId(),
+      tasks: hydrated,
+      counts,
+      nextCursor: queried.hasMore ? String(offset + queried.rows.length) : null,
+    };
+  }
+
+  async getTaskForMember(params: {
+    actorMemberId?: string | null;
+    taskId: string;
+    paseo?: PaseoApi | null;
+    nowMs?: number;
+  }): Promise<{ found: boolean; detail: BotTaskDetail | null; canEdit: boolean }> {
+    const raw = this.memoryStore.getTask(params.taskId);
+    if (!raw) {
+      return { found: false, detail: null, canEdit: false };
+    }
+    const ownerBot = this.botStore.getBot(raw.ownerBotId);
+    if (!this.assertMemberCanViewBot(ownerBot, params.actorMemberId, raw.requesterId)) {
+      throw new Error(`Permission denied: cannot view task '${params.taskId}'.`);
+    }
+    const canEdit = ownerBot ? this.canMemberWriteBot(ownerBot, params.actorMemberId) : false;
+    const nowMs = params.nowMs ?? Date.now();
+    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo, nowMs);
+    const [task] = this.hydrateTaskRecords({ rows: [raw], liveMap, nowMs });
+    if (!task) {
+      return { found: false, detail: null, canEdit: false };
+    }
+
+    const events = this.memoryStore.listTaskEvents(raw.taskId, 30);
+    const parentRaw = raw.parentTaskId ? this.memoryStore.getTask(raw.parentTaskId) : null;
+    const parentVisible =
+      parentRaw &&
+      this.assertMemberCanViewBot(
+        this.botStore.getBot(parentRaw.ownerBotId),
+        params.actorMemberId,
+        parentRaw.requesterId,
+      )
+        ? parentRaw
+        : null;
+
+    const childRaws = this.memoryStore.listChildTasks(raw.taskId).filter((child) =>
+      this.assertMemberCanViewBot(
+        this.botStore.getBot(child.ownerBotId),
+        params.actorMemberId,
+        child.requesterId,
+      ),
+    );
+    const childHydrated = this.hydrateTaskRecords({ rows: childRaws, liveMap, nowMs });
+
+    return {
+      found: true,
+      canEdit,
+      detail: {
+        task,
+        events,
+        parentTask: parentVisible
+          ? {
+              taskId: parentVisible.taskId,
+              title: parentVisible.title,
+              status: parentVisible.status,
+              ownerBotId: parentVisible.ownerBotId,
+            }
+          : null,
+        childTasks: childHydrated.map((c) => ({
+          taskId: c.taskId,
+          title: c.title,
+          status: c.status,
+          ownerBotId: c.ownerBotId,
+          driftState: c.driftState,
+        })),
+      },
+    };
+  }
+
+  async createTaskForMember(params: {
+    actorMemberId: string;
+    ownerBotId: string;
+    title: string;
+    summary?: string;
+    status?: BotTaskStatus;
+    priority?: BotTaskPriority;
+    parentTaskId?: string | null;
+    dependsOn?: readonly string[];
+    openspecRef?: string | null;
+    blockedReason?: string | null;
+    acceptanceCriteria?: readonly string[];
+    sourceThreadId?: string | null;
+    sourceAgentId?: string | null;
+    requesterKind?: BotTaskRequesterKind;
+    requesterId?: string | null;
+    autoCreated?: boolean;
+    autoCreateSource?: BotTaskAutoCreateSource | null;
+    paseo?: PaseoApi | null;
+  }): Promise<{ ok: boolean; task: BotTaskRecord }> {
+    const actor = params.actorMemberId.trim();
+    if (!actor) {
+      throw new Error("Permission denied: actorMemberId is required to create a task.");
+    }
+    const ownerBot = this.botStore.getBot(params.ownerBotId);
+    if (!ownerBot) {
+      throw new Error(`Target bot '${params.ownerBotId}' not found.`);
+    }
+    if (!this.canMemberWriteBot(ownerBot, actor)) {
+      throw new Error(`Permission denied: cannot create tasks for bot '${params.ownerBotId}'.`);
+    }
+
+    const created = this.memoryStore.createTask({
+      parentTaskId: params.parentTaskId ?? null,
+      title: params.title,
+      summary: params.summary ?? "",
+      status: params.status ?? "pending",
+      priority: params.priority ?? "normal",
+      ownerBotId: ownerBot.id,
+      requesterKind: params.requesterKind ?? "member",
+      requesterId: params.requesterId ?? actor,
+      sourceThreadId: params.sourceThreadId ?? null,
+      sourceAgentId: params.sourceAgentId ?? null,
+      openspecRef: params.openspecRef ?? null,
+      blockedReason: params.blockedReason ?? null,
+      acceptanceCriteria: params.acceptanceCriteria,
+      autoCreated: Boolean(params.autoCreated),
+      autoCreateSource: params.autoCreateSource ?? null,
+      dependsOn: params.dependsOn,
+      eventActorKind: "member",
+      eventActorId: actor,
+    });
+
+    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
+    const [task] = this.hydrateTaskRecords({
+      rows: [created],
+      liveMap,
+      nowMs: Date.now(),
+    });
+    if (task!.sourceThreadId) {
+      await this.appendTimelineCardSafe({
+        threadId: task!.sourceThreadId,
+        task: task!,
+        action: task!.autoCreated ? "auto_created" : "created",
+        paseo: params.paseo,
+      });
+    }
+    this.emitTaskChange({
+      botIds: [ownerBot.id],
+      taskId: task!.taskId,
+      eventKind: task!.autoCreated ? "auto_created" : "created",
+      updatedAt: task!.updatedAt,
+    });
+    // NOTE: Manually creating a `pending` task MUST NOT reload/interrupt open idle bot sessions (Preserves Prompt Cache).
+    return { ok: true, task: task! };
+  }
+
+  async updateTaskForMember(params: {
+    actorMemberId: string;
+    taskId: string;
+    title?: string;
+    summary?: string;
+    status?: BotTaskStatus;
+    priority?: BotTaskPriority;
+    ownerBotId?: string;
+    parentTaskId?: string | null;
+    dependsOn?: readonly string[];
+    blockedReason?: string | null;
+    openspecRef?: string | null;
+    acceptanceCriteria?: readonly string[];
+    deliverablesAdd?: readonly BotTaskDeliverableInput[];
+    deliverablesRemoveIds?: readonly string[];
+    paseo?: PaseoApi | null;
+  }): Promise<{ ok: boolean; task: BotTaskRecord }> {
+    const actor = params.actorMemberId.trim();
+    if (!actor) {
+      throw new Error("Permission denied: actorMemberId is required to update a task.");
+    }
+    const existing = this.memoryStore.getTask(params.taskId);
+    if (!existing) {
+      throw new Error(`Task '${params.taskId}' not found.`);
+    }
+    const currentBot = this.botStore.getBot(existing.ownerBotId);
+    if (!currentBot || !this.canMemberWriteBot(currentBot, actor)) {
+      throw new Error(
+        `Permission denied: cannot update tasks for bot '${existing.ownerBotId}'.`,
+      );
+    }
+    let nextOwnerBot: BotDefinition | null = null;
+    if (params.ownerBotId && params.ownerBotId !== existing.ownerBotId) {
+      nextOwnerBot = this.botStore.getBot(params.ownerBotId);
+      if (!nextOwnerBot) {
+        throw new Error(`Target bot '${params.ownerBotId}' not found.`);
+      }
+      if (!this.canMemberWriteBot(nextOwnerBot, actor)) {
+        throw new Error(
+          `Permission denied: cannot reassign task to bot '${params.ownerBotId}'.`,
+        );
+      }
+    }
+
+    const updated = this.memoryStore.updateTask(params.taskId, {
+      title: params.title,
+      summary: params.summary,
+      status: params.status,
+      priority: params.priority,
+      ownerBotId: params.ownerBotId,
+      parentTaskId: params.parentTaskId,
+      dependsOn: params.dependsOn,
+      blockedReason: params.blockedReason,
+      openspecRef: params.openspecRef,
+      acceptanceCriteria: params.acceptanceCriteria,
+      deliverablesAdd: params.deliverablesAdd?.map((d) => ({ ...d, createdBy: `member:${actor}` })),
+      deliverablesRemoveIds: params.deliverablesRemoveIds,
+      eventActorKind: "member",
+      eventActorId: actor,
+    });
+
+    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
+    const [task] = this.hydrateTaskRecords({
+      rows: [updated.task],
+      liveMap,
+      nowMs: Date.now(),
+    });
+    if (
+      (updated.statusChanged || updated.reassigned || (params.deliverablesAdd?.length ?? 0) > 0) &&
+      task!.sourceThreadId
+    ) {
+      const cardAction: BotTaskTimelineCardAction = updated.reassigned
+        ? "reassigned"
+        : updated.statusChanged
+          ? "status_changed"
+          : "deliverable_added";
+      await this.appendTimelineCardSafe({
+        threadId: task!.sourceThreadId,
+        task: task!,
+        action: cardAction,
+        previousStatus: updated.previousStatus,
+        paseo: params.paseo,
+      });
+    }
+    this.emitTaskChange({
+      botIds: [updated.previousOwnerBotId, updated.task.ownerBotId],
+      taskId: task!.taskId,
+      eventKind: updated.reassigned
+        ? "reassigned"
+        : updated.statusChanged
+          ? "status_changed"
+          : "updated",
+      updatedAt: task!.updatedAt,
+    });
+    return { ok: true, task: task! };
+  }
+
+  async linkTaskForMember(params: {
+    actorMemberId: string;
+    taskId: string;
+    kind: BotTaskLinkKind;
+    targetId: string;
+    hostId?: string | null;
+    workspaceId?: string | null;
+    targetBotId?: string | null;
+    relation?: BotTaskLinkRelation;
+    label?: string | null;
+    deliverable?: BotTaskDeliverableInput;
+    paseo?: PaseoApi | null;
+  }): Promise<{ ok: boolean; task: BotTaskRecord; deduplicated: boolean }> {
+    const actor = params.actorMemberId.trim();
+    if (!actor) {
+      throw new Error("Permission denied: actorMemberId is required to link a task.");
+    }
+    const existing = this.memoryStore.getTask(params.taskId);
+    if (!existing) {
+      throw new Error(`Task '${params.taskId}' not found.`);
+    }
+    const ownerBot = this.botStore.getBot(existing.ownerBotId);
+    if (!ownerBot || !this.canMemberWriteBot(ownerBot, actor)) {
+      throw new Error(
+        `Permission denied: cannot link entities to task for bot '${existing.ownerBotId}'.`,
+      );
+    }
+
+    const res = this.memoryStore.addTaskLink({
+      taskId: params.taskId,
+      kind: params.kind,
+      targetId: params.targetId,
+      hostId: params.hostId ?? this.getHostId(),
+      workspaceId: params.workspaceId ?? null,
+      targetBotId: params.targetBotId ?? null,
+      relation: params.relation ?? "executes",
+      label: params.label ?? null,
+      deliverable: params.deliverable ? { ...params.deliverable, createdBy: `member:${actor}` } : null,
+      actorKind: "member",
+      actorId: actor,
+    });
+
+    const refreshed = this.memoryStore.getTask(params.taskId)!;
+    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
+    const [task] = this.hydrateTaskRecords({
+      rows: [refreshed],
+      liveMap,
+      nowMs: Date.now(),
+    });
+    if (!res.deduplicated || res.deliverableAdded) {
+      this.emitTaskChange({
+        botIds: [task!.ownerBotId],
+        taskId: task!.taskId,
+        eventKind: res.deliverableAdded ? "deliverable_added" : "linked",
+        updatedAt: task!.updatedAt,
+      });
+    }
+    return { ok: true, task: task!, deduplicated: res.deduplicated };
+  }
+
+  async dispatchTaskToBot(params: {
+    actorMemberId: string;
+    taskId: string;
+    threadId?: string | null;
+    promptNote?: string | null;
+    ignoreDependencies?: boolean;
+    paseo?: PaseoApi | null;
+  }): Promise<{ ok: boolean; task: BotTaskRecord; threadId: string; agentId: string }> {
+    const actor = params.actorMemberId.trim();
+    if (!actor) {
+      throw new Error("Permission denied: actorMemberId is required to dispatch a task.");
+    }
+    const existing = this.memoryStore.getTask(params.taskId);
+    if (!existing) {
+      throw new Error(`Task '${params.taskId}' not found.`);
+    }
+    const ownerBot = this.botStore.getBot(existing.ownerBotId);
+    if (!ownerBot || !this.canMemberWriteBot(ownerBot, actor)) {
+      throw new Error(
+        `Permission denied: cannot dispatch tasks for bot '${existing.ownerBotId}'.`,
+      );
+    }
+    if (isBotTaskTerminalStatus(existing.status)) {
+      throw new Error(`Cannot dispatch task '${existing.taskId}' because its status is '${existing.status}'.`);
+    }
+
+    const depIds = this.memoryStore.listTaskDependencies(existing.taskId);
+    if (depIds.length > 0 && !params.ignoreDependencies) {
+      const depTasks = this.memoryStore.getTasksByIds(depIds);
+      const unmet = depTasks.filter((d) => d.status !== "done");
+      if (unmet.length > 0) {
+        const names = unmet.map((u) => `${u.taskId} (${u.title}: ${u.status})`).join(", ");
+        throw new Error(`Task '${existing.taskId}' is waiting on unmet dependencies: ${names}`);
+      }
+    }
+
+    if (!this.dispatchSender) {
+      throw new Error("Bot runtime dispatcher is not initialized.");
+    }
+
+    const updated = this.memoryStore.updateTask(existing.taskId, {
+      status: "in_progress",
+      blockedReason: null,
+      eventKind: "dispatched_to_bot",
+      eventActorKind: "member",
+      eventActorId: actor,
+      eventSummary: `Dispatched task to bot '${ownerBot.id}'`,
+    });
+
+    const lines = [
+      `[Task Assigned: ${existing.taskId}] ${existing.title}`,
+      ...(existing.summary.trim() ? [`Summary: ${existing.summary.trim()}`] : []),
+      ...(existing.acceptanceCriteria.length > 0
+        ? [`Acceptance Criteria:\n${existing.acceptanceCriteria.map((c) => `- ${c}`).join("\n")}`]
+        : []),
+      ...(existing.openspecRef ? [`OpenSpec: ${existing.openspecRef}`] : []),
+      ...(params.promptNote?.trim() ? [`Note: ${params.promptNote.trim()}`] : []),
+      `Keep this task updated with bot_task_update(taskId="${existing.taskId}", ...) as you execute and complete it.`,
+    ];
+
+    const targetThreadId =
+      params.threadId?.trim() || existing.sourceThreadId || null;
+    const sendRes = await this.dispatchSender({
+      botId: ownerBot.id,
+      threadId: targetThreadId,
+      actorMemberId: actor,
+      message: lines.join("\n"),
+      paseo: params.paseo,
+    });
+
+    this.memoryStore.addTaskLink({
+      taskId: existing.taskId,
+      kind: "thread",
+      targetId: sendRes.threadId,
+      hostId: this.getHostId(),
+      targetBotId: ownerBot.id,
+      relation: "origin",
+      label: ownerBot.name,
+      actorKind: "member",
+      actorId: actor,
+    });
+
+    const finalRaw = this.memoryStore.getTask(existing.taskId) ?? updated.task;
+    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
+    const [task] = this.hydrateTaskRecords({
+      rows: [finalRaw],
+      liveMap,
+      nowMs: Date.now(),
+    });
+    await this.appendTimelineCardSafe({
+      threadId: sendRes.threadId,
+      task: task!,
+      action: "dispatched_to_bot",
+      previousStatus: updated.previousStatus,
+      paseo: params.paseo,
+    });
+    this.emitTaskChange({
+      botIds: [ownerBot.id],
+      taskId: task!.taskId,
+      eventKind: "dispatched_to_bot",
+      updatedAt: task!.updatedAt,
+    });
+
+    return {
+      ok: true,
+      task: task!,
+      threadId: sendRes.threadId,
+      agentId: sendRes.agentId,
+    };
+  }
+
+  // ======================== Bot Tool Operations ========================
+
+  async listTasksForBotTool(params: {
+    bot: BotDefinition;
+    statuses?: readonly BotTaskStatus[];
+    includeClosed?: boolean;
+    scope?: "mine" | "related";
+    limit?: number;
+    paseo?: PaseoApi | null;
+  }): Promise<BotTaskRecord[]> {
+    const scope = params.scope ?? "mine";
+    const limit = Math.max(1, Math.min(50, Math.floor(params.limit ?? 20)));
+    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
+
+    if (scope === "mine") {
+      const queried = this.memoryStore.listTasks({
+        ownerBotIds: [params.bot.id],
+        statuses: params.statuses,
+        includeClosed: params.includeClosed ?? false,
+        limit,
+      });
+      return this.hydrateTaskRecords({ rows: queried.rows, liveMap, nowMs: Date.now() });
+    }
+
+    // "related": tasks owned by bot OR requested by bot OR sharing a rootTaskId with its tasks, filtered by bot access.
+    const ownRows = this.memoryStore.listTasks({
+      ownerBotIds: [params.bot.id],
+      includeClosed: true,
+      limit: 100,
+    }).rows;
+    const rootIds = new Set(ownRows.map((r) => r.rootTaskId));
+    const collected = new Map<string, BotTaskDbRow>();
+    for (const rootId of rootIds) {
+      const treeRows = this.memoryStore.listTasks({
+        rootTaskId: rootId,
+        statuses: params.statuses,
+        includeClosed: params.includeClosed ?? false,
+        limit: 100,
+      }).rows;
+      for (const r of treeRows) {
+        if (this.canBotViewTask(params.bot, r)) {
+          collected.set(r.taskId, r);
+        }
+      }
+    }
+    for (const r of ownRows) {
+      if (!params.statuses || params.statuses.includes(r.status)) {
+        if (params.includeClosed || isBotTaskActiveStatus(r.status)) {
+          collected.set(r.taskId, r);
+        }
+      }
+    }
+    const merged = Array.from(collected.values()).slice(0, limit);
+    return this.hydrateTaskRecords({ rows: merged, liveMap, nowMs: Date.now() });
+  }
+
+  async getTaskForBotTool(params: {
+    bot: BotDefinition;
+    taskId: string;
+    paseo?: PaseoApi | null;
+  }): Promise<BotTaskDetail> {
+    const raw = this.memoryStore.getTask(params.taskId);
+    if (!raw) {
+      throw new Error(`Task '${params.taskId}' not found.`);
+    }
+    if (!this.canBotViewTask(params.bot, raw)) {
+      throw new Error(`Permission denied: bot '${params.bot.id}' cannot access task '${params.taskId}'.`);
+    }
+    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
+    const [task] = this.hydrateTaskRecords({ rows: [raw], liveMap, nowMs: Date.now() });
+    const events = this.memoryStore.listTaskEvents(raw.taskId, 20);
+    const parentRaw = raw.parentTaskId ? this.memoryStore.getTask(raw.parentTaskId) : null;
+    const childRaws = this.memoryStore
+      .listChildTasks(raw.taskId)
+      .filter((c) => this.canBotViewTask(params.bot, c));
+    const childHydrated = this.hydrateTaskRecords({ rows: childRaws, liveMap, nowMs: Date.now() });
+
+    return {
+      task: task!,
+      events,
+      parentTask:
+        parentRaw && this.canBotViewTask(params.bot, parentRaw)
+          ? {
+              taskId: parentRaw.taskId,
+              title: parentRaw.title,
+              status: parentRaw.status,
+              ownerBotId: parentRaw.ownerBotId,
+            }
+          : null,
+      childTasks: childHydrated.map((c) => ({
+        taskId: c.taskId,
+        title: c.title,
+        status: c.status,
+        ownerBotId: c.ownerBotId,
+        driftState: c.driftState,
+      })),
+    };
+  }
+
+  async createTaskForBotTool(params: {
+    callerBot: BotDefinition;
+    title: string;
+    summary?: string;
+    status?: BotTaskStatus;
+    priority?: BotTaskPriority;
+    ownerBotId?: string;
+    parentTaskId?: string | null;
+    dependsOn?: readonly string[];
+    openspecRef?: string | null;
+    blockedReason?: string | null;
+    acceptanceCriteria?: readonly string[];
+    sourceThreadId?: string | null;
+    sourceAgentId?: string | null;
+    paseo?: PaseoApi | null;
+  }): Promise<BotTaskRecord> {
+    const targetBotId = params.ownerBotId?.trim() || params.callerBot.id;
+    const targetBot = this.botStore.getBot(targetBotId);
+    if (!targetBot) {
+      throw new Error(`Target bot '${targetBotId}' not found.`);
+    }
+    if (!this.canBotAccessTargetBot(params.callerBot, targetBot)) {
+      throw new Error(
+        `Permission denied: bot '${params.callerBot.id}' cannot create tasks owned by '${targetBotId}'.`,
+      );
+    }
+
+    const isCrossBot = targetBot.id !== params.callerBot.id;
+    const created = this.memoryStore.createTask({
+      parentTaskId: params.parentTaskId ?? null,
+      title: params.title,
+      summary: params.summary ?? "",
+      status: params.status ?? "pending",
+      priority: params.priority ?? "normal",
+      ownerBotId: targetBot.id,
+      requesterKind: "bot",
+      requesterId: `bot:${params.callerBot.id}`,
+      sourceThreadId: isCrossBot ? null : (params.sourceThreadId ?? null),
+      sourceAgentId: params.sourceAgentId ?? null,
+      openspecRef: params.openspecRef ?? null,
+      blockedReason: params.blockedReason ?? null,
+      acceptanceCriteria: params.acceptanceCriteria,
+      dependsOn: params.dependsOn,
+      initialLinks: params.sourceThreadId && !isCrossBot
+        ? [
+            {
+              kind: "thread",
+              targetId: params.sourceThreadId,
+              hostId: this.getHostId(),
+              targetBotId: params.callerBot.id,
+              relation: "origin",
+              label: params.callerBot.name,
+            },
+          ]
+        : undefined,
+      eventActorKind: "bot",
+      eventActorId: params.callerBot.id,
+    });
+
+    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
+    const [task] = this.hydrateTaskRecords({ rows: [created], liveMap, nowMs: Date.now() });
+    const cardThreadId = params.sourceThreadId ?? task!.sourceThreadId;
+    if (cardThreadId) {
+      await this.appendTimelineCardSafe({
+        threadId: cardThreadId,
+        task: task!,
+        action: "created",
+        paseo: params.paseo,
+      });
+    }
+    this.emitTaskChange({
+      botIds: [params.callerBot.id, targetBot.id],
+      taskId: task!.taskId,
+      eventKind: "created",
+      updatedAt: task!.updatedAt,
+    });
+    return task!;
+  }
+
+  async updateTaskForBotTool(params: {
+    callerBot: BotDefinition;
+    taskId: string;
+    title?: string;
+    summary?: string;
+    status?: BotTaskStatus;
+    priority?: BotTaskPriority;
+    ownerBotId?: string;
+    parentTaskId?: string | null;
+    dependsOn?: readonly string[];
+    blockedReason?: string | null;
+    openspecRef?: string | null;
+    acceptanceCriteria?: readonly string[];
+    deliverablesAdd?: readonly BotTaskDeliverableInput[];
+    paseo?: PaseoApi | null;
+  }): Promise<BotTaskRecord> {
+    const existing = this.memoryStore.getTask(params.taskId);
+    if (!existing) {
+      throw new Error(`Task '${params.taskId}' not found.`);
+    }
+    this.assertBotCanMutateTask(params.callerBot, existing);
+
+    if (params.ownerBotId && params.ownerBotId !== existing.ownerBotId) {
+      const nextBot = this.botStore.getBot(params.ownerBotId);
+      if (!nextBot) {
+        throw new Error(`Target bot '${params.ownerBotId}' not found.`);
+      }
+      if (!this.canBotAccessTargetBot(params.callerBot, nextBot)) {
+        throw new Error(
+          `Permission denied: bot '${params.callerBot.id}' cannot reassign task '${params.taskId}' to '${params.ownerBotId}'.`,
+        );
+      }
+    }
+
+    const updated = this.memoryStore.updateTask(params.taskId, {
+      title: params.title,
+      summary: params.summary,
+      status: params.status,
+      priority: params.priority,
+      ownerBotId: params.ownerBotId,
+      parentTaskId: params.parentTaskId,
+      dependsOn: params.dependsOn,
+      blockedReason: params.blockedReason,
+      openspecRef: params.openspecRef,
+      acceptanceCriteria: params.acceptanceCriteria,
+      deliverablesAdd: params.deliverablesAdd?.map((d) => ({
+        ...d,
+        createdBy: `bot:${params.callerBot.id}`,
+      })),
+      eventActorKind: "bot",
+      eventActorId: params.callerBot.id,
+    });
+
+    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
+    const [task] = this.hydrateTaskRecords({ rows: [updated.task], liveMap, nowMs: Date.now() });
+    if (
+      (updated.statusChanged || updated.reassigned || (params.deliverablesAdd?.length ?? 0) > 0) &&
+      task!.sourceThreadId
+    ) {
+      const cardAction: BotTaskTimelineCardAction = updated.reassigned
+        ? "reassigned"
+        : updated.statusChanged
+          ? "status_changed"
+          : "deliverable_added";
+      await this.appendTimelineCardSafe({
+        threadId: task!.sourceThreadId,
+        task: task!,
+        action: cardAction,
+        previousStatus: updated.previousStatus,
+        paseo: params.paseo,
+      });
+    }
+    this.emitTaskChange({
+      botIds: [params.callerBot.id, updated.previousOwnerBotId, updated.task.ownerBotId],
+      taskId: task!.taskId,
+      eventKind: updated.reassigned
+        ? "reassigned"
+        : updated.statusChanged
+          ? "status_changed"
+          : "updated",
+      updatedAt: task!.updatedAt,
+    });
+    return task!;
+  }
+
+  async linkTaskForBotTool(params: {
+    callerBot: BotDefinition;
+    taskId: string;
+    kind: BotTaskLinkKind;
+    targetId: string;
+    workspaceId?: string | null;
+    targetBotId?: string | null;
+    relation?: BotTaskLinkRelation;
+    label?: string | null;
+    deliverable?: BotTaskDeliverableInput;
+    paseo?: PaseoApi | null;
+  }): Promise<{ task: BotTaskRecord; deduplicated: boolean }> {
+    const existing = this.memoryStore.getTask(params.taskId);
+    if (!existing) {
+      throw new Error(`Task '${params.taskId}' not found.`);
+    }
+    this.assertBotCanMutateTask(params.callerBot, existing);
+
+    const res = this.memoryStore.addTaskLink({
+      taskId: params.taskId,
+      kind: params.kind,
+      targetId: params.targetId,
+      hostId: this.getHostId(),
+      workspaceId: params.workspaceId ?? null,
+      targetBotId: params.targetBotId ?? null,
+      relation: params.relation ?? "executes",
+      label: params.label ?? null,
+      deliverable: params.deliverable
+        ? { ...params.deliverable, createdBy: `bot:${params.callerBot.id}` }
+        : null,
+      actorKind: "bot",
+      actorId: params.callerBot.id,
+    });
+
+    const refreshed = this.memoryStore.getTask(params.taskId)!;
+    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
+    const [task] = this.hydrateTaskRecords({ rows: [refreshed], liveMap, nowMs: Date.now() });
+    if (!res.deduplicated || res.deliverableAdded) {
+      this.emitTaskChange({
+        botIds: [params.callerBot.id, task!.ownerBotId],
+        taskId: task!.taskId,
+        eventKind: res.deliverableAdded ? "deliverable_added" : "linked",
+        updatedAt: task!.updatedAt,
+      });
+    }
+    return { task: task!, deduplicated: res.deduplicated };
+  }
+
+  // ==================== Auto-Backfill & Lifecycle Hooks ====================
+
+  async ensureTaskForDispatch(params: {
+    bot: BotDefinition;
+    sourceThreadId: string | null;
+    targetAgentId: string;
+    workspaceId: string | null;
+    dispatchId: string;
+    requestedTaskId?: string | null;
+    requestedTitle?: string | null;
+    promptPreview: string;
+    paseo?: PaseoApi | null;
+  }): Promise<{ taskId: string; autoCreated: boolean; task: BotTaskRecord }> {
+    const cleanRequestedId = params.requestedTaskId?.trim() || null;
+    let taskRow: BotTaskDbRow | null = null;
+    let autoCreated = false;
+
+    if (cleanRequestedId) {
+      const found = this.memoryStore.getTask(cleanRequestedId);
+      if (!found) {
+        throw new Error(`Task '${cleanRequestedId}' not found.`);
+      }
+      this.assertBotCanMutateTask(params.bot, found);
+      if (found.status === "pending" || found.status === "waiting") {
+        taskRow = this.memoryStore.updateTask(found.taskId, {
+          status: "in_progress",
+          eventActorKind: "bot",
+          eventActorId: params.bot.id,
+          eventSummary: `Started task via dispatch ${params.dispatchId}`,
+        }).task;
+      } else {
+        taskRow = found;
+      }
+    } else {
+      const rawTitle =
+        params.requestedTitle?.trim() ||
+        params.promptPreview.replace(/\s+/g, " ").trim().slice(0, 80) ||
+        `Dispatch ${params.targetAgentId.slice(0, 12)}`;
+      taskRow = this.memoryStore.createTask({
+        title: rawTitle,
+        summary: params.promptPreview.slice(0, 1000),
+        status: "in_progress",
+        priority: "normal",
+        ownerBotId: params.bot.id,
+        requesterKind: "bot",
+        requesterId: `bot:${params.bot.id}`,
+        sourceThreadId: params.sourceThreadId,
+        autoCreated: true,
+        autoCreateSource: "dispatch",
+        eventActorKind: "system",
+        eventActorId: params.bot.id,
+        eventSummary: `Auto-created from bot_dispatch_agent (${params.dispatchId})`,
+      });
+      autoCreated = true;
+    }
+
+    this.memoryStore.setBotDispatchTaskId(params.dispatchId, taskRow.taskId);
+    this.memoryStore.addTaskLink({
+      taskId: taskRow.taskId,
+      kind: "agent",
+      targetId: params.targetAgentId,
+      hostId: this.getHostId(),
+      workspaceId: params.workspaceId,
+      targetBotId: params.bot.id,
+      relation: "executes",
+      label: params.targetAgentId,
+      actorKind: "system",
+      actorId: params.bot.id,
+    });
+    this.memoryStore.addTaskLink({
+      taskId: taskRow.taskId,
+      kind: "dispatch",
+      targetId: params.dispatchId,
+      hostId: this.getHostId(),
+      workspaceId: params.workspaceId,
+      targetBotId: params.bot.id,
+      relation: "executes",
+      label: params.dispatchId,
+      actorKind: "system",
+      actorId: params.bot.id,
+    });
+    if (params.workspaceId) {
+      this.memoryStore.addTaskLink({
+        taskId: taskRow.taskId,
+        kind: "workspace",
+        targetId: params.workspaceId,
+        hostId: this.getHostId(),
+        workspaceId: params.workspaceId,
+        relation: "observes",
+        actorKind: "system",
+        actorId: params.bot.id,
+      });
+    }
+
+    const refreshed = this.memoryStore.getTask(taskRow.taskId)!;
+    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
+    const [task] = this.hydrateTaskRecords({ rows: [refreshed], liveMap, nowMs: Date.now() });
+    if (autoCreated && params.sourceThreadId) {
+      await this.appendTimelineCardSafe({
+        threadId: params.sourceThreadId,
+        task: task!,
+        action: "auto_created",
+        paseo: params.paseo,
+      });
+    }
+    this.emitTaskChange({
+      botIds: [params.bot.id, refreshed.ownerBotId],
+      taskId: task!.taskId,
+      eventKind: autoCreated ? "auto_created" : "linked",
+      updatedAt: task!.updatedAt,
+    });
+    return { taskId: task!.taskId, autoCreated, task: task! };
+  }
+
+  async ensureTaskForDelegation(params: {
+    callerBot?: BotDefinition | null;
+    callerAgentId: string;
+    targetBot: BotDefinition;
+    targetThreadId: string;
+    targetAgentId: string;
+    delegationId: string;
+    actorMemberId?: string | null;
+    taskSummary: string;
+    requestedTaskId?: string | null;
+    requestedParentTaskId?: string | null;
+    paseo?: PaseoApi | null;
+  }): Promise<{ taskId: string; autoCreated: boolean; task: BotTaskRecord }> {
+    const cleanTaskId = params.requestedTaskId?.trim() || null;
+    let cleanParentId = params.requestedParentTaskId?.trim() || null;
+    let taskRow: BotTaskDbRow | null = null;
+    let autoCreated = false;
+
+    if (cleanTaskId) {
+      const existing = this.memoryStore.getTask(cleanTaskId);
+      if (!existing) {
+        throw new Error(`Task '${cleanTaskId}' not found.`);
+      }
+      if (params.callerBot && !this.canBotViewTask(params.callerBot, existing)) {
+        throw new Error(`Permission denied: cannot access task '${cleanTaskId}'.`);
+      }
+      // If caller passed their own parent task while delegating across bots, spawn a child task under targetBot!
+      if (existing.ownerBotId !== params.targetBot.id && !cleanParentId) {
+        cleanParentId = existing.taskId;
+      } else {
+        taskRow =
+          existing.status === "pending"
+            ? this.memoryStore.updateTask(existing.taskId, {
+                status: "in_progress",
+                eventActorKind: params.callerBot ? "bot" : "member",
+                eventActorId: params.callerBot?.id ?? params.actorMemberId ?? null,
+              }).task
+            : existing;
+      }
+    }
+
+    if (!taskRow) {
+      if (cleanParentId) {
+        const parentTask = this.memoryStore.getTask(cleanParentId);
+        if (!parentTask) {
+          throw new Error(`Parent task '${cleanParentId}' not found.`);
+        }
+      }
+      const cleanTitle =
+        params.taskSummary.replace(/\s+/g, " ").trim().slice(0, 100) ||
+        `Delegate to ${params.targetBot.name}`;
+      taskRow = this.memoryStore.createTask({
+        parentTaskId: cleanParentId,
+        title: cleanTitle,
+        summary: params.taskSummary.slice(0, 2000),
+        status: "in_progress",
+        priority: "normal",
+        ownerBotId: params.targetBot.id,
+        requesterKind: params.callerBot ? "bot" : "member",
+        requesterId: params.callerBot
+          ? `bot:${params.callerBot.id}`
+          : params.actorMemberId ?? params.callerAgentId,
+        sourceThreadId: params.targetThreadId,
+        sourceAgentId: params.callerAgentId,
+        autoCreated: true,
+        autoCreateSource: "delegation",
+        eventActorKind: "system",
+        eventActorId: params.callerBot?.id ?? params.actorMemberId ?? null,
+        eventSummary: `Auto-created from delegation (${params.delegationId})`,
+      });
+      autoCreated = true;
+    }
+
+    this.memoryStore.setDelegationTaskId(params.delegationId, taskRow.taskId);
+    this.memoryStore.addTaskLink({
+      taskId: taskRow.taskId,
+      kind: "delegation",
+      targetId: params.delegationId,
+      hostId: this.getHostId(),
+      targetBotId: params.targetBot.id,
+      relation: "delegates",
+      label: params.targetBot.name,
+      actorKind: "system",
+      actorId: params.callerBot?.id ?? params.actorMemberId ?? null,
+    });
+    this.memoryStore.addTaskLink({
+      taskId: taskRow.taskId,
+      kind: "thread",
+      targetId: params.targetThreadId,
+      hostId: this.getHostId(),
+      targetBotId: params.targetBot.id,
+      relation: "origin",
+      label: params.targetBot.name,
+      actorKind: "system",
+      actorId: params.targetBot.id,
+    });
+
+    const refreshed = this.memoryStore.getTask(taskRow.taskId)!;
+    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
+    const [task] = this.hydrateTaskRecords({ rows: [refreshed], liveMap, nowMs: Date.now() });
+    await this.appendTimelineCardSafe({
+      threadId: params.targetThreadId,
+      task: task!,
+      action: autoCreated ? "auto_created" : "dispatched_to_bot",
+      paseo: params.paseo,
+    });
+    this.emitTaskChange({
+      botIds: [params.targetBot.id, ...(params.callerBot ? [params.callerBot.id] : [])],
+      taskId: task!.taskId,
+      eventKind: autoCreated ? "auto_created" : "linked",
+      updatedAt: task!.updatedAt,
+    });
+    return { taskId: task!.taskId, autoCreated, task: task! };
+  }
+
+  async ensureTaskForHandoff(params: {
+    bot: BotDefinition;
+    sourceThreadId: string | null;
+    workspaceId: string;
+    handoffId?: string | null;
+    targetMemberId?: string | null;
+    targetTeam?: string | null;
+    summary: string;
+    requestedTaskId?: string | null;
+    paseo?: PaseoApi | null;
+  }): Promise<{ taskId: string; autoCreated: boolean; task: BotTaskRecord }> {
+    const cleanRequestedId = params.requestedTaskId?.trim() || null;
+    let taskRow: BotTaskDbRow | null = null;
+    let autoCreated = false;
+
+    if (cleanRequestedId) {
+      const existing = this.memoryStore.getTask(cleanRequestedId);
+      if (!existing) {
+        throw new Error(`Task '${cleanRequestedId}' not found.`);
+      }
+      this.assertBotCanMutateTask(params.bot, existing);
+      taskRow =
+        existing.status === "pending" || existing.status === "in_progress"
+          ? this.memoryStore.updateTask(existing.taskId, {
+              status: "waiting",
+              blockedReason: `Handed off to ${params.targetMemberId || params.targetTeam || "teammate"}`,
+              eventActorKind: "bot",
+              eventActorId: params.bot.id,
+            }).task
+          : existing;
+    } else {
+      const targetLabel = params.targetMemberId || params.targetTeam || "teammate";
+      taskRow = this.memoryStore.createTask({
+        title: `Handoff ${params.workspaceId} -> ${targetLabel}`.slice(0, 160),
+        summary: params.summary.slice(0, 2000),
+        status: "waiting",
+        priority: "normal",
+        ownerBotId: params.bot.id,
+        requesterKind: "bot",
+        requesterId: `bot:${params.bot.id}`,
+        sourceThreadId: params.sourceThreadId,
+        blockedReason: `Waiting on handoff acceptance (${targetLabel})`,
+        autoCreated: true,
+        autoCreateSource: "handoff",
+        eventActorKind: "system",
+        eventActorId: params.bot.id,
+      });
+      autoCreated = true;
+    }
+
+    this.memoryStore.addTaskLink({
+      taskId: taskRow.taskId,
+      kind: "workspace",
+      targetId: params.workspaceId,
+      hostId: this.getHostId(),
+      workspaceId: params.workspaceId,
+      relation: "hands_off",
+      label: params.workspaceId,
+      actorKind: "system",
+      actorId: params.bot.id,
+    });
+    if (params.handoffId?.trim()) {
+      this.memoryStore.addTaskLink({
+        taskId: taskRow.taskId,
+        kind: "handoff",
+        targetId: params.handoffId.trim(),
+        hostId: this.getHostId(),
+        workspaceId: params.workspaceId,
+        relation: "hands_off",
+        actorKind: "system",
+        actorId: params.bot.id,
+      });
+    }
+
+    const refreshed = this.memoryStore.getTask(taskRow.taskId)!;
+    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
+    const [task] = this.hydrateTaskRecords({ rows: [refreshed], liveMap, nowMs: Date.now() });
+    if (autoCreated && params.sourceThreadId) {
+      await this.appendTimelineCardSafe({
+        threadId: params.sourceThreadId,
+        task: task!,
+        action: "auto_created",
+        paseo: params.paseo,
+      });
+    }
+    this.emitTaskChange({
+      botIds: [params.bot.id],
+      taskId: task!.taskId,
+      eventKind: autoCreated ? "auto_created" : "linked",
+      updatedAt: task!.updatedAt,
+    });
+    return { taskId: task!.taskId, autoCreated, task: task! };
+  }
+
+  /**
+   * Captures child agents spawned by managed bots via Paseo native `create_agent`
+   * (covering both inherited `background: true` and explicit foreground `background: false`).
+   */
+  async handleNativeCreateAgentAfter(
+    agent: {
+      id: string;
+      title?: string | null;
+      workspaceId?: string | null;
+      parentAgentId?: string | null;
+      background?: boolean | null;
+      metadata?: Record<string, unknown> | null;
+      labels?: Record<string, unknown> | null;
+    },
+    paseo?: PaseoApi | null,
+  ): Promise<{ captured: boolean; taskId: string | null; autoCreated: boolean }> {
+    this.invalidateLiveAgentCache();
+    // Deduplicate against bot_dispatches & existing bot_task_links.
+    const existingDispatches = this.memoryStore.listDispatchesByTargetAgentId(agent.id, 1);
+    const existingLinkedTaskIds = this.memoryStore.findTaskIdsByLink("agent", agent.id);
+    if (existingDispatches.length > 0 || existingLinkedTaskIds.length > 0) {
+      return {
+        captured: false,
+        taskId: existingLinkedTaskIds[0] ?? existingDispatches[0]?.taskId ?? null,
+        autoCreated: false,
+      };
+    }
+
+    const parentAgentId =
+      agent.parentAgentId?.trim() ||
+      (typeof agent.labels?.["paseo.parent-agent-id"] === "string"
+        ? agent.labels["paseo.parent-agent-id"].trim()
+        : "") ||
+      null;
+    const parentThread = parentAgentId
+      ? this.memoryStore.getThreadByAgentId(parentAgentId)
+      : null;
+    const parentLinkedTaskId = parentAgentId
+      ? (this.memoryStore.findTaskIdsByLink("agent", parentAgentId)[0] ?? null)
+      : null;
+    const parentLinkedTask = parentLinkedTaskId
+      ? this.memoryStore.getTask(parentLinkedTaskId)
+      : null;
+
+    const ownerBotId = parentThread?.botId ?? parentLinkedTask?.ownerBotId ?? null;
+    const explicitTaskId = pickTaskIdFromMetaAndLabels(agent.metadata, agent.labels);
+
+    if (!ownerBotId && !explicitTaskId) {
+      return { captured: false, taskId: null, autoCreated: false };
+    }
+
+    const ownerBot = ownerBotId ? this.botStore.getBot(ownerBotId) : null;
+    let taskRow: BotTaskDbRow | null = null;
+    let autoCreated = false;
+
+    if (explicitTaskId) {
+      const candidate = this.memoryStore.getTask(explicitTaskId);
+      if (candidate) {
+        let permitted = true;
+        if (ownerBot) {
+          try {
+            this.assertBotCanMutateTask(ownerBot, candidate);
+          } catch {
+            permitted = false;
+          }
+        }
+        if (permitted) {
+          taskRow =
+            candidate.status === "pending"
+              ? this.memoryStore.updateTask(candidate.taskId, {
+                  status: "in_progress",
+                  eventActorKind: "hook",
+                  eventActorId: agent.id,
+                  eventSummary: `Bound native create_agent child ${agent.id}`,
+                }).task
+              : candidate;
+        }
+      }
+    }
+
+    if (!taskRow && ownerBot) {
+      const fallbackTitle =
+        agent.title?.trim() || `Subagent ${agent.id.slice(0, 12)}`;
+      taskRow = this.memoryStore.createTask({
+        parentTaskId: parentLinkedTask?.taskId ?? null,
+        title: fallbackTitle.slice(0, 160),
+        summary: `Captured from native create_agent child ${agent.id}`,
+        status: "in_progress",
+        priority: "normal",
+        ownerBotId: ownerBot.id,
+        requesterKind: "bot",
+        requesterId: `bot:${ownerBot.id}`,
+        sourceThreadId: parentThread?.threadId ?? parentLinkedTask?.sourceThreadId ?? null,
+        sourceAgentId: parentAgentId,
+        autoCreated: true,
+        autoCreateSource: "native_create_agent_hook",
+        eventActorKind: "hook",
+        eventActorId: agent.id,
+        eventSummary: `Auto-created via agent.create.after for ${agent.id}`,
+      });
+      autoCreated = true;
+    }
+
+    if (!taskRow) {
+      return { captured: false, taskId: null, autoCreated: false };
+    }
+
+    this.memoryStore.addTaskLink({
+      taskId: taskRow.taskId,
+      kind: "agent",
+      targetId: agent.id,
+      hostId: this.getHostId(),
+      workspaceId: agent.workspaceId ?? null,
+      targetBotId: taskRow.ownerBotId,
+      relation: "executes",
+      label: agent.title?.trim() || agent.id,
+      actorKind: "hook",
+      actorId: agent.id,
+    });
+    if (agent.workspaceId) {
+      this.memoryStore.addTaskLink({
+        taskId: taskRow.taskId,
+        kind: "workspace",
+        targetId: agent.workspaceId,
+        hostId: this.getHostId(),
+        workspaceId: agent.workspaceId,
+        relation: "observes",
+        actorKind: "hook",
+        actorId: agent.id,
+      });
+    }
+
+    const activePaseo = paseo ?? this.getPaseo?.();
+    if (activePaseo?.agents?.ref) {
+      try {
+        const handle = activePaseo.agents.ref(agent.id) as {
+          setMetadata?: (meta: Record<string, unknown>) => Promise<unknown>;
+        } | null;
+        if (typeof handle?.setMetadata === "function") {
+          await handle
+            .setMetadata({ [TEAM_COLLAB_TASK_ID_META_KEY]: taskRow.taskId })
+            .catch(() => {});
+        }
+      } catch {
+        // Ignore setMetadata errors if agent handle is unavailable
+      }
+    }
+
+    const refreshed = this.memoryStore.getTask(taskRow.taskId)!;
+    const liveMap = await this.fetchLiveAgentMetaMap(activePaseo);
+    const [task] = this.hydrateTaskRecords({ rows: [refreshed], liveMap, nowMs: Date.now() });
+    const cardThreadId = parentThread?.threadId ?? refreshed.sourceThreadId;
+    if (autoCreated && cardThreadId) {
+      await this.appendTimelineCardSafe({
+        threadId: cardThreadId,
+        task: task!,
+        action: "auto_created",
+        paseo: activePaseo,
+      });
+    }
+    this.emitTaskChange({
+      botIds: [taskRow.ownerBotId],
+      taskId: task!.taskId,
+      eventKind: autoCreated ? "auto_created" : "linked",
+      updatedAt: task!.updatedAt,
+    });
+    return { captured: true, taskId: task!.taskId, autoCreated };
+  }
+
+  hasLinkedTaskForAgent(agentId: string): boolean {
+    if (!agentId.trim()) return false;
+    return this.memoryStore.findTaskIdsByLink("agent", agentId.trim()).length > 0;
+  }
+
+  async handleLinkedAgentTurnAfter(params: {
+    agentId: string;
+    workspaceId?: string | null;
+    outcomeKind?: string;
+    prUrl?: string | null;
+    paseo?: PaseoApi | null;
+    nowIso?: string;
+  }): Promise<void> {
+    this.invalidateLiveAgentCache();
+    const taskIds = this.memoryStore.findTaskIdsByLink("agent", params.agentId);
+    if (taskIds.length === 0) return;
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    this.terminalAtByTargetId.set(params.agentId, nowIso);
+    const affectedBots: string[] = [];
+
+    for (const taskId of taskIds) {
+      const task = this.memoryStore.getTask(taskId);
+      if (!task) continue;
+      affectedBots.push(task.ownerBotId);
+      if (params.prUrl?.trim()) {
+        this.memoryStore.addTaskDeliverable(
+          taskId,
+          {
+            kind: "pr",
+            label: params.prUrl.trim(),
+            ref: params.prUrl.trim(),
+            workspaceId: params.workspaceId ?? null,
+            agentId: params.agentId,
+            createdBy: `hook:${params.agentId}`,
+          },
+          { actorKind: "hook", actorId: params.agentId, nowIso },
+        );
+      }
+    }
+
+    if (affectedBots.length > 0) {
+      this.emitTaskChange({
+        botIds: affectedBots,
+        taskId: taskIds[0] ?? null,
+        eventKind: params.prUrl ? "deliverable_added" : "updated",
+        updatedAt: nowIso,
+      });
+    }
+  }
+
+  handleLinkedAgentClosedOrArchived(
+    agentId: string,
+    _reason: "closed" | "archived",
+    nowIso: string = new Date().toISOString(),
+  ): void {
+    this.invalidateLiveAgentCache();
+    const taskIds = this.memoryStore.findTaskIdsByLink("agent", agentId);
+    if (taskIds.length === 0) return;
+    this.terminalAtByTargetId.set(agentId, nowIso);
+    const affectedBots: string[] = [];
+    for (const taskId of taskIds) {
+      const task = this.memoryStore.getTask(taskId);
+      if (task) {
+        affectedBots.push(task.ownerBotId);
+      }
+    }
+    if (affectedBots.length > 0) {
+      this.emitTaskChange({
+        botIds: affectedBots,
+        taskId: taskIds[0] ?? null,
+        eventKind: "updated",
+        updatedAt: nowIso,
+      });
+    }
+  }
+
+  // ==================== Prompt Injection & Summary Counts ====================
+
+  async buildActiveTasksPromptBlock(
+    botId: string,
+    currentThreadId: string | null,
+    paseo?: PaseoApi | null,
+  ): Promise<string | null> {
+    const activeRows = this.memoryStore.listTasks({
+      ownerBotIds: [botId],
+      includeClosed: false,
+      limit: 60,
+    }).rows;
+    if (activeRows.length === 0) {
+      return null;
+    }
+    const liveMap = await this.fetchLiveAgentMetaMap(paseo);
+    const hydrated = this.hydrateTaskRecords({
+      rows: activeRows,
+      liveMap,
+      nowMs: Date.now(),
+    });
+    return formatActiveBotTasksPromptBlock(hydrated, currentThreadId);
+  }
+
+  async getBotTaskSummaryCountsMap(
+    botIds: readonly string[],
+    paseo?: PaseoApi | null,
+    nowMs = Date.now(),
+  ): Promise<Map<string, { activeTaskCount: number; driftAlertTaskCount: number }>> {
+    const out = new Map<string, { activeTaskCount: number; driftAlertTaskCount: number }>();
+    if (botIds.length === 0) return out;
+    const uniqueBotIds = Array.from(new Set(botIds.filter(Boolean)));
+    const activeCountByBot = this.memoryStore.countActiveTasksByBotIds(uniqueBotIds);
+    for (const botId of uniqueBotIds) {
+      out.set(botId, {
+        activeTaskCount: activeCountByBot.get(botId) ?? 0,
+        driftAlertTaskCount: 0,
+      });
+    }
+    const inProgressRows = this.memoryStore.listTasks({
+      ownerBotIds: uniqueBotIds,
+      statuses: ["in_progress"],
+      limit: 200,
+    }).rows;
+    if (inProgressRows.length === 0) {
+      return out;
+    }
+    const liveMap = await this.fetchLiveAgentMetaMap(paseo, nowMs);
+    const hydratedInProgress = this.hydrateTaskRecords({
+      rows: inProgressRows,
+      liveMap,
+      nowMs,
+    });
+    for (const task of hydratedInProgress) {
+      if (task.driftState !== "needs_review") continue;
+      const counts = out.get(task.ownerBotId);
+      if (counts) {
+        counts.driftAlertTaskCount += 1;
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Utility returning hydrated deliverables for timeline cards or dispatch callbacks.
+   */
+  getTaskDeliverables(taskId: string): BotTaskDeliverable[] {
+    return this.memoryStore.listTaskDeliverables(taskId);
+  }
+}

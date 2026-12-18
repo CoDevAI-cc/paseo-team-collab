@@ -321,6 +321,7 @@ export const BotDelegationRecordSchema = z.object({
   verdict: BotReviewVerdictSchema.nullable().catch(null).optional(),
   resultSummary: z.string().nullable().default(null),
   callbackDelivered: z.boolean().default(false),
+  taskId: z.string().nullable().catch(null).optional(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
   completedAt: z.string().nullable().default(null),
@@ -345,6 +346,7 @@ export const BotTriggerRunRecordSchema = z.object({
   triggerId: z.string().nullable().default(null),
   status: BotTriggerRunStatusSchema,
   summary: z.string().max(400),
+  taskId: z.string().nullable().catch(null).optional(),
   createdAt: z.string().min(1),
 });
 export type BotTriggerRunRecord = z.infer<typeof BotTriggerRunRecordSchema>;
@@ -601,6 +603,8 @@ export const BotRuntimeSummarySchema = z.object({
   pendingEvolutionCount: z.number().int().nonnegative().optional(),
   needsInputCount: z.number().int().nonnegative().optional(),
   unreadThreadCount: z.number().int().nonnegative().optional(),
+  activeTaskCount: z.number().int().nonnegative().catch(0).optional(),
+  driftAlertTaskCount: z.number().int().nonnegative().catch(0).optional(),
   threads: z.array(BotThreadSummarySchema).default([]),
   canEdit: z.boolean().default(false),
 });
@@ -641,6 +645,7 @@ export function classifyMemoryRelPath(relPath: string): {
 }
 
 export const BOT_CANONICAL_INSPECTOR_TABS = [
+  "tasks",
   "setup",
   "knowledge",
   "memory",
@@ -657,6 +662,7 @@ export function normalizeBotInspectorTab(
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim().toLowerCase();
   if (
+    trimmed === "tasks" ||
     trimmed === "setup" ||
     trimmed === "knowledge" ||
     trimmed === "memory" ||

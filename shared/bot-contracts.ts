@@ -1,5 +1,19 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import {
+  BotTaskAutoCreateSourceSchema,
+  BotTaskChangeEventSchema,
+  BotTaskDeliverableInputSchema,
+  BotTaskDetailSchema,
+  BotTaskIdSchema,
+  BotTaskLinkKindSchema,
+  BotTaskLinkRelationSchema,
+  BotTaskListCountsSchema,
+  BotTaskPrioritySchema,
+  BotTaskRecordSchema,
+  BotTaskRequesterKindSchema,
+  BotTaskStatusSchema,
+} from "./bot-tasks.js";
 import {
   BotAttachmentRoleSchema,
   BotAutoAttachModeSchema,
@@ -863,3 +877,156 @@ export const teamCollabBotsMemoryFoldRpc = defineRpc({
 });
 export type TeamCollabBotsMemoryFoldInput = z.infer<typeof teamCollabBotsMemoryFoldRpc.input>;
 export type TeamCollabBotsMemoryFoldOutput = z.infer<typeof teamCollabBotsMemoryFoldRpc.output>;
+
+export const teamCollabBotsTasksListRpc = defineRpc({
+  name: "team_collab.bots.tasks_list.request",
+  input: z
+    .object({
+      actorMemberId: ActorMemberIdInput,
+      botId: BotIdSchema.optional(),
+      statuses: z.array(BotTaskStatusSchema).max(6).optional(),
+      onlyDriftAlert: z.boolean().optional(),
+      rootTaskId: BotTaskIdSchema.optional(),
+      sourceThreadId: z.string().trim().min(1).max(128).optional(),
+      search: z.string().trim().max(200).optional(),
+      includeClosed: z.boolean().optional().default(false),
+      limit: z.number().int().min(1).max(200).optional().default(50),
+      cursor: z.string().trim().min(1).max(128).optional(),
+    })
+    .optional()
+    .default({ includeClosed: false, limit: 50 }),
+  output: z.object({
+    hostId: z.string(),
+    tasks: z.array(BotTaskRecordSchema),
+    counts: BotTaskListCountsSchema,
+    nextCursor: z.string().nullable().optional(),
+  }),
+});
+export type TeamCollabBotsTasksListInput = z.infer<typeof teamCollabBotsTasksListRpc.input>;
+export type TeamCollabBotsTasksListOutput = z.infer<typeof teamCollabBotsTasksListRpc.output>;
+
+export const teamCollabBotsTaskGetRpc = defineRpc({
+  name: "team_collab.bots.task_get.request",
+  input: z.object({
+    actorMemberId: ActorMemberIdInput,
+    taskId: BotTaskIdSchema,
+  }),
+  output: z.object({
+    found: z.boolean(),
+    detail: BotTaskDetailSchema.nullable().default(null),
+    canEdit: z.boolean().default(false),
+  }),
+});
+export type TeamCollabBotsTaskGetInput = z.infer<typeof teamCollabBotsTaskGetRpc.input>;
+export type TeamCollabBotsTaskGetOutput = z.infer<typeof teamCollabBotsTaskGetRpc.output>;
+
+export const teamCollabBotsTaskCreateRpc = defineRpc({
+  name: "team_collab.bots.task_create.request",
+  input: z.object({
+    actorMemberId: z.string().trim().min(1).max(64),
+    ownerBotId: BotIdSchema,
+    title: z.string().trim().min(1).max(160),
+    summary: z.string().max(4000).optional().default(""),
+    status: BotTaskStatusSchema.optional().default("pending"),
+    priority: BotTaskPrioritySchema.optional().default("normal"),
+    parentTaskId: BotTaskIdSchema.nullable().optional(),
+    dependsOn: z.array(BotTaskIdSchema).max(20).optional(),
+    openspecRef: z.string().trim().max(240).nullable().optional(),
+    blockedReason: z.string().trim().max(500).nullable().optional(),
+    acceptanceCriteria: z.array(z.string().trim().min(1).max(300)).max(20).optional(),
+    sourceThreadId: z.string().trim().min(1).max(128).nullable().optional(),
+    sourceAgentId: z.string().trim().min(1).max(128).nullable().optional(),
+    requesterKind: BotTaskRequesterKindSchema.optional(),
+    requesterId: z.string().trim().max(128).nullable().optional(),
+    autoCreated: z.boolean().optional(),
+    autoCreateSource: BotTaskAutoCreateSourceSchema.nullable().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    task: BotTaskRecordSchema,
+  }),
+});
+export type TeamCollabBotsTaskCreateInput = z.infer<typeof teamCollabBotsTaskCreateRpc.input>;
+export type TeamCollabBotsTaskCreateOutput = z.infer<typeof teamCollabBotsTaskCreateRpc.output>;
+
+export const teamCollabBotsTaskUpdateRpc = defineRpc({
+  name: "team_collab.bots.task_update.request",
+  input: z.object({
+    actorMemberId: z.string().trim().min(1).max(64),
+    taskId: BotTaskIdSchema,
+    title: z.string().trim().min(1).max(160).optional(),
+    summary: z.string().max(4000).optional(),
+    status: BotTaskStatusSchema.optional(),
+    priority: BotTaskPrioritySchema.optional(),
+    ownerBotId: BotIdSchema.optional(),
+    parentTaskId: BotTaskIdSchema.nullable().optional(),
+    dependsOn: z.array(BotTaskIdSchema).max(20).optional(),
+    blockedReason: z.string().trim().max(500).nullable().optional(),
+    openspecRef: z.string().trim().max(240).nullable().optional(),
+    acceptanceCriteria: z.array(z.string().trim().min(1).max(300)).max(20).optional(),
+    deliverablesAdd: z.array(BotTaskDeliverableInputSchema).max(10).optional(),
+    deliverablesRemoveIds: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    task: BotTaskRecordSchema,
+  }),
+});
+export type TeamCollabBotsTaskUpdateInput = z.infer<typeof teamCollabBotsTaskUpdateRpc.input>;
+export type TeamCollabBotsTaskUpdateOutput = z.infer<typeof teamCollabBotsTaskUpdateRpc.output>;
+
+export const teamCollabBotsTaskLinkRpc = defineRpc({
+  name: "team_collab.bots.task_link.request",
+  input: z.object({
+    actorMemberId: z.string().trim().min(1).max(64),
+    taskId: BotTaskIdSchema,
+    kind: BotTaskLinkKindSchema,
+    targetId: z.string().trim().min(1).max(200),
+    hostId: z.string().trim().max(128).nullable().optional(),
+    workspaceId: z.string().trim().max(128).nullable().optional(),
+    targetBotId: z.string().trim().max(64).nullable().optional(),
+    relation: BotTaskLinkRelationSchema.optional().default("executes"),
+    label: z.string().trim().max(160).nullable().optional(),
+    deliverable: BotTaskDeliverableInputSchema.optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    task: BotTaskRecordSchema,
+    deduplicated: z.boolean().default(false),
+  }),
+});
+export type TeamCollabBotsTaskLinkInput = z.infer<typeof teamCollabBotsTaskLinkRpc.input>;
+export type TeamCollabBotsTaskLinkOutput = z.infer<typeof teamCollabBotsTaskLinkRpc.output>;
+
+export const teamCollabBotsTaskDispatchRpc = defineRpc({
+  name: "team_collab.bots.task_dispatch.request",
+  input: z.object({
+    actorMemberId: z.string().trim().min(1).max(64),
+    taskId: BotTaskIdSchema,
+    threadId: z.string().trim().min(1).max(128).nullable().optional(),
+    promptNote: z.string().trim().max(2000).nullable().optional(),
+    ignoreDependencies: z.boolean().optional().default(false),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    task: BotTaskRecordSchema,
+    threadId: z.string(),
+    agentId: z.string(),
+  }),
+});
+export type TeamCollabBotsTaskDispatchInput = z.infer<typeof teamCollabBotsTaskDispatchRpc.input>;
+export type TeamCollabBotsTaskDispatchOutput = z.infer<typeof teamCollabBotsTaskDispatchRpc.output>;
+
+export const teamCollabBotsTasksEventsSubscription = defineSubscription({
+  name: "team_collab.bots.tasks.events",
+  input: z
+    .object({
+      botId: BotIdSchema.optional(),
+    })
+    .optional()
+    .default({}),
+  event: BotTaskChangeEventSchema,
+});
+export type TeamCollabBotsTasksEventsSubscriptionEvent = z.infer<
+  typeof teamCollabBotsTasksEventsSubscription.event
+>;

@@ -3100,6 +3100,7 @@ export type TeamCollabUsageBackfillCostOutput = z.infer<
 >;
 
 export * from "./bots.js";
+export * from "./bot-tasks.js";
 export * from "./bot-contracts.js";
 export * from "./member-prefs.js";
 
