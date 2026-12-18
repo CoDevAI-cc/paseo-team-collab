@@ -663,9 +663,9 @@ export class BotMemoryStore {
     `);
 
     const existingTriggerRunCols = new Set(
-      (
-        this.db.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>
-      ).map((c) => c.name),
+      (this.db.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
     );
     if (!existingTriggerRunCols.has("task_id")) {
       this.db.exec(`ALTER TABLE bot_trigger_runs ADD COLUMN task_id TEXT`);
@@ -2599,9 +2599,9 @@ export class BotMemoryStore {
   }
 
   private getTaskInner(taskId: string): BotTaskDbRow | null {
-    const row = this.db
-      .prepare(`SELECT * FROM bot_tasks WHERE task_id = ?`)
-      .get(taskId) as Record<string, unknown> | undefined;
+    const row = this.db.prepare(`SELECT * FROM bot_tasks WHERE task_id = ?`).get(taskId) as
+      | Record<string, unknown>
+      | undefined;
     return row ? this.mapBotTaskRow(row) : null;
   }
 
@@ -2690,9 +2690,7 @@ export class BotMemoryStore {
     createdAt: string;
   }): { link: BotTaskLink; deduplicated: boolean } {
     const existing = this.db
-      .prepare(
-        `SELECT * FROM bot_task_links WHERE task_id = ? AND kind = ? AND target_id = ?`,
-      )
+      .prepare(`SELECT * FROM bot_task_links WHERE task_id = ? AND kind = ? AND target_id = ?`)
       .get(input.taskId, input.kind, input.targetId) as Record<string, unknown> | undefined;
     if (existing) {
       return { link: this.mapTaskLinkRow(existing), deduplicated: true };
@@ -2867,7 +2865,8 @@ export class BotMemoryStore {
     return this.withImmediateTx(() => {
       const nowIso = input.nowIso?.trim() || new Date().toISOString();
       const taskId =
-        input.taskId?.trim() || `tsk_${globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+        input.taskId?.trim() ||
+        `tsk_${globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
       const parentTaskId = input.parentTaskId?.trim() || null;
       let rootTaskId = taskId;
 
@@ -2988,7 +2987,9 @@ export class BotMemoryStore {
         toStatus: status,
         fromBotId: null,
         toBotId: input.ownerBotId,
-        summary: input.eventSummary ?? (input.autoCreated ? `Auto-created task: ${title}` : `Created task: ${title}`),
+        summary:
+          input.eventSummary ??
+          (input.autoCreated ? `Auto-created task: ${title}` : `Created task: ${title}`),
         createdAt: nowIso,
       });
 
@@ -3230,9 +3231,7 @@ export class BotMemoryStore {
       }
 
       if (patch.dependsOn !== undefined) {
-        const nextDeps = Array.from(
-          new Set(patch.dependsOn.map((d) => d.trim()).filter(Boolean)),
-        );
+        const nextDeps = Array.from(new Set(patch.dependsOn.map((d) => d.trim()).filter(Boolean)));
         for (const depId of nextDeps) {
           if (depId === taskId) {
             throw new Error(`Task '${taskId}' cannot depend on itself`);
@@ -3264,18 +3263,15 @@ export class BotMemoryStore {
       const nextSummary =
         patch.summary !== undefined ? patch.summary.slice(0, 4000) : existing.summary;
       const nextPriority = patch.priority ?? existing.priority;
-      const nextBlockedReason =
-        patch.blockedReason !== undefined
-          ? patch.blockedReason === null
-            ? null
-            : patch.blockedReason.trim() || null
-          : existing.blockedReason;
-      const nextOpenspecRef =
-        patch.openspecRef !== undefined
-          ? patch.openspecRef === null
-            ? null
-            : patch.openspecRef.trim() || null
-          : existing.openspecRef;
+      let nextBlockedReason = existing.blockedReason;
+      if (patch.blockedReason !== undefined) {
+        nextBlockedReason =
+          patch.blockedReason === null ? null : patch.blockedReason.trim() || null;
+      }
+      let nextOpenspecRef = existing.openspecRef;
+      if (patch.openspecRef !== undefined) {
+        nextOpenspecRef = patch.openspecRef === null ? null : patch.openspecRef.trim() || null;
+      }
       const nextCriteria =
         patch.acceptanceCriteria !== undefined
           ? patch.acceptanceCriteria
@@ -3284,13 +3280,12 @@ export class BotMemoryStore {
               .slice(0, 20)
           : existing.acceptanceCriteria;
 
-      const nextStartedAt =
-        existing.startedAt ?? (nextStatus === "in_progress" ? nowIso : null);
-      const nextCompletedAt = isBotTaskTerminalStatus(nextStatus)
-        ? existing.status === nextStatus && existing.completedAt
-          ? existing.completedAt
-          : nowIso
-        : null;
+      const nextStartedAt = existing.startedAt ?? (nextStatus === "in_progress" ? nowIso : null);
+      let nextCompletedAt: string | null = null;
+      if (isBotTaskTerminalStatus(nextStatus)) {
+        nextCompletedAt =
+          existing.status === nextStatus && existing.completedAt ? existing.completedAt : nowIso;
+      }
 
       this.db
         .prepare(
@@ -3345,15 +3340,16 @@ export class BotMemoryStore {
         }
       }
 
-      const defaultEventKind: BotTaskEventKind = patch.eventKind
-        ? patch.eventKind
-        : reassigned
-          ? "reassigned"
-          : statusChanged
-            ? "status_changed"
-            : addedDeliverables > 0
-              ? "deliverable_added"
-              : "updated";
+      let defaultEventKind: BotTaskEventKind = "updated";
+      if (patch.eventKind) {
+        defaultEventKind = patch.eventKind;
+      } else if (reassigned) {
+        defaultEventKind = "reassigned";
+      } else if (statusChanged) {
+        defaultEventKind = "status_changed";
+      } else if (addedDeliverables > 0) {
+        defaultEventKind = "deliverable_added";
+      }
       const summaryParts: string[] = [];
       if (statusChanged) {
         summaryParts.push(`status ${existing.status} -> ${nextStatus}`);
@@ -3718,7 +3714,7 @@ export function buildBotPromptInstructions(params: {
     [
       "[Bot Tooling Conventions]",
       "- Structured tasks (bot_task_*): NEVER create tasks for single-turn Q&A, status checks, or simple confirmations. DO create/update tasks with bot_task_create and bot_task_update for multi-step work, deliverables (PR/commit/files/OpenSpec), workspace dispatches, and cross-bot delegations.",
-      "- Dispatching agents: For routine restricted-workspace dispatches, prefer bot_dispatch_agent (auto-creates/links taskId cleanly within allowedProjectKeys). When operating guidelines require Paseo native create_agent (e.g. explicit foreground background=false or custom provider/mode), call bot_task_create first and pass labels[\"team-collab.task-id\"] = \"<taskId>\" (if omitted, the runtime hook auto-backfills a task).",
+      '- Dispatching agents: For routine restricted-workspace dispatches, prefer bot_dispatch_agent (auto-creates/links taskId cleanly within allowedProjectKeys). When operating guidelines require Paseo native create_agent (e.g. explicit foreground background=false or custom provider/mode), call bot_task_create first and pass labels["team-collab.task-id"] = "<taskId>" (if omitted, the runtime hook auto-backfills a task).',
       "- Recurring schedules/cron/reminders: ALWAYS use bot_manage_schedule (when available) instead of Paseo create_heartbeat/create_schedule so schedules run in isolated threads, stay visible in Bot Workbench, and obey budget, quiet-hours, and rate-limit guardrails.",
       "- Credentials hygiene: NEVER print plaintext passwords, temporary/initial passwords, API keys, tokens, or SSH private keys in replies or summaries; instruct the user to set/reset credentials out-of-band or via a protected file/admin UI.",
       "- Workspaces & ownership: ALWAYS use bot_create_workspace / bot_assign_workspace / bot_handoff_workspace (when enabled) instead of manually writing team-collab.* metadata.",

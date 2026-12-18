@@ -410,9 +410,7 @@ export function initShowcaseHostRegistry(): void {
       hostBotIds.has(t.ownerBotId),
     ).map((t) => ({ ...t }));
     const computePreviewTaskCounts = (botId?: string): BotTaskListCounts => {
-      const scoped = botId
-        ? previewTasks.filter((t) => t.ownerBotId === botId)
-        : previewTasks;
+      const scoped = botId ? previewTasks.filter((t) => t.ownerBotId === botId) : previewTasks;
       let active = 0;
       let pending = 0;
       let inProgress = 0;
@@ -1236,9 +1234,7 @@ export function initShowcaseHostRegistry(): void {
       },
       listBotTasks: async (input) => {
         const botId = input?.botId;
-        let items = botId
-          ? previewTasks.filter((t) => t.ownerBotId === botId)
-          : [...previewTasks];
+        let items = botId ? previewTasks.filter((t) => t.ownerBotId === botId) : [...previewTasks];
         if (input?.onlyDriftAlert) {
           items = items.filter((t) => t.driftState === "needs_review");
         } else if (input?.statuses && input.statuses.length > 0) {
@@ -1353,8 +1349,7 @@ export function initShowcaseHostRegistry(): void {
           dependsOn: input.dependsOn ?? existing.dependsOn,
           blockedReason:
             input.blockedReason !== undefined ? input.blockedReason : existing.blockedReason,
-          openspecRef:
-            input.openspecRef !== undefined ? input.openspecRef : existing.openspecRef,
+          openspecRef: input.openspecRef !== undefined ? input.openspecRef : existing.openspecRef,
           acceptanceCriteria: input.acceptanceCriteria ?? existing.acceptanceCriteria,
           deliverables: [
             ...existing.deliverables.filter((d) => !removeIds.has(d.deliverableId)),

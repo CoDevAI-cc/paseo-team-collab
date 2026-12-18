@@ -374,7 +374,9 @@ export interface TeamCollabHostEntry {
     inspectorTab?: BotWorkbenchInspectorTab;
     focusTaskId?: string;
   }): void;
-  listBotTasks?(input?: Partial<TeamCollabBotsTasksListInput>): Promise<TeamCollabBotsTasksListOutput>;
+  listBotTasks?(
+    input?: Partial<TeamCollabBotsTasksListInput>,
+  ): Promise<TeamCollabBotsTasksListOutput>;
   getBotTask?(input: TeamCollabBotsTaskGetInput): Promise<TeamCollabBotsTaskGetOutput>;
   createBotTask?(input: TeamCollabBotsTaskCreateInput): Promise<TeamCollabBotsTaskCreateOutput>;
   updateBotTask?(input: TeamCollabBotsTaskUpdateInput): Promise<TeamCollabBotsTaskUpdateOutput>;
@@ -574,7 +576,9 @@ export interface RegisterTeamCollabHostInput {
     inspectorTab?: BotWorkbenchInspectorTab;
     focusTaskId?: string;
   }): void;
-  listBotTasks?(input?: Partial<TeamCollabBotsTasksListInput>): Promise<TeamCollabBotsTasksListOutput>;
+  listBotTasks?(
+    input?: Partial<TeamCollabBotsTasksListInput>,
+  ): Promise<TeamCollabBotsTasksListOutput>;
   getBotTask?(input: TeamCollabBotsTaskGetInput): Promise<TeamCollabBotsTaskGetOutput>;
   createBotTask?(input: TeamCollabBotsTaskCreateInput): Promise<TeamCollabBotsTaskCreateOutput>;
   updateBotTask?(input: TeamCollabBotsTaskUpdateInput): Promise<TeamCollabBotsTaskUpdateOutput>;

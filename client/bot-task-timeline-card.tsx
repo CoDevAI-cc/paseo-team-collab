@@ -211,10 +211,7 @@ export const BotTaskTimelineCard = memo(function BotTaskTimelineCard(
     }
     const active = getActiveTeamCollabBot();
     const resolvedHostId =
-      hostId?.trim() ||
-      active?.hostId ||
-      getTeamCollabHosts()[0]?.hostId ||
-      "local";
+      hostId?.trim() || active?.hostId || getTeamCollabHosts()[0]?.hostId || "local";
     requestFocusBotTask({
       hostId: resolvedHostId,
       botId: payload.botId,
@@ -276,9 +273,7 @@ export const BotTaskTimelineCard = memo(function BotTaskTimelineCard(
         <View testID={`bot-task-timeline-detail-${payload.taskId}`} style={styles.detailBox}>
           <View style={styles.detailMetaRow}>
             <Text style={styles.monoMeta}>{payload.taskId}</Text>
-            <Text style={styles.monoMeta}>
-              {t(getBotTaskPriorityLabelKey(payload.priority))}
-            </Text>
+            <Text style={styles.monoMeta}>{t(getBotTaskPriorityLabelKey(payload.priority))}</Text>
             {payload.eventAt ? (
               <Text style={styles.monoMeta}>{formatCompactTime(payload.eventAt)}</Text>
             ) : null}

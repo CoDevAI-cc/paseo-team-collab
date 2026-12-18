@@ -2238,7 +2238,7 @@ export default function contribute(
     capturePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(paseo);
-    return botTaskService.listTasksForMember({ ...(input ?? {}), paseo });
+    return botTaskService.listTasksForMember({ ...input, paseo });
   });
   server.handle(teamCollabBotsTaskGetRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
@@ -2475,8 +2475,8 @@ export default function contribute(
     const rawLabels = (payload.agent as { labels?: Record<string, unknown> }).labels;
     const hasParentAgentId = Boolean(
       payload.agent.parentAgentId?.trim() ||
-        (typeof rawLabels?.["paseo.parent-agent-id"] === "string" &&
-          rawLabels["paseo.parent-agent-id"].trim()),
+      (typeof rawLabels?.["paseo.parent-agent-id"] === "string" &&
+        rawLabels["paseo.parent-agent-id"].trim()),
     );
     if (
       isInternalOptimizerAgentRecord(payload.agent) ||

@@ -34,13 +34,7 @@ export type BotTaskStatus = z.infer<typeof BotTaskStatusSchema>;
 export const BotTaskPrioritySchema = z.enum(["urgent", "high", "normal", "low"]);
 export type BotTaskPriority = z.infer<typeof BotTaskPrioritySchema>;
 
-export const BotTaskRequesterKindSchema = z.enum([
-  "member",
-  "bot",
-  "schedule",
-  "event",
-  "system",
-]);
+export const BotTaskRequesterKindSchema = z.enum(["member", "bot", "schedule", "event", "system"]);
 export type BotTaskRequesterKind = z.infer<typeof BotTaskRequesterKindSchema>;
 
 export const BotTaskAutoCreateSourceSchema = z.enum([
@@ -220,7 +214,10 @@ export const BotTaskRecordSchema = z.object({
   sourceTriggerRunId: z.string().trim().max(128).nullable().default(null),
   openspecRef: z.string().trim().max(240).nullable().default(null),
   blockedReason: z.string().trim().max(500).nullable().default(null),
-  acceptanceCriteria: z.array(z.string().trim().min(1).max(300)).max(BOT_TASK_MAX_ACCEPTANCE_CRITERIA).default([]),
+  acceptanceCriteria: z
+    .array(z.string().trim().min(1).max(300))
+    .max(BOT_TASK_MAX_ACCEPTANCE_CRITERIA)
+    .default([]),
   autoCreated: z.boolean().default(false),
   autoCreateSource: BotTaskAutoCreateSourceSchema.nullable().default(null),
   startedAt: z.string().nullable().default(null),
@@ -324,7 +321,9 @@ export function isBotTaskTerminalStatus(status: BotTaskStatus): boolean {
 }
 
 export function isBotTaskActiveStatus(status: BotTaskStatus): boolean {
-  return status === "pending" || status === "in_progress" || status === "waiting" || status === "blocked";
+  return (
+    status === "pending" || status === "in_progress" || status === "waiting" || status === "blocked"
+  );
 }
 
 export function isBotTaskLinkActiveRuntimeStatus(status: BotTaskLinkRuntimeStatus): boolean {
@@ -682,7 +681,10 @@ export function formatActiveBotTasksPromptBlock(
   if (sorted.length === 0) {
     return null;
   }
-  const maxItems = Math.max(1, Math.min(BOT_TASK_PROMPT_MAX_ITEMS, options?.maxItems ?? BOT_TASK_PROMPT_MAX_ITEMS));
+  const maxItems = Math.max(
+    1,
+    Math.min(BOT_TASK_PROMPT_MAX_ITEMS, options?.maxItems ?? BOT_TASK_PROMPT_MAX_ITEMS),
+  );
   const maxBytes = Math.max(256, options?.maxBytes ?? BOT_TASK_PROMPT_MAX_BYTES);
   const lineMaxBytes = Math.max(64, options?.lineMaxBytes ?? BOT_TASK_PROMPT_LINE_MAX_BYTES);
 

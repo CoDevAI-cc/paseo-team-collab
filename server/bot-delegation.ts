@@ -986,7 +986,9 @@ export class BotDelegationCoordinator {
           .describe(
             "auto/sync wait briefly then fall back to async callback; async returns at once",
           ),
-        taskId: BotTaskIdSchema.optional().describe("Existing task ID to bind or spawn subtask from"),
+        taskId: BotTaskIdSchema.optional().describe(
+          "Existing task ID to bind or spawn subtask from",
+        ),
         parentTaskId: BotTaskIdSchema.optional().describe(
           "Optional parent task ID when delegating a subtask across bots",
         ),

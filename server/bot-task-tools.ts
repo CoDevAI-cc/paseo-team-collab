@@ -9,6 +9,7 @@ import {
   BotTaskPrioritySchema,
   BotTaskStatusSchema,
   type BotDefinition,
+  type BotTaskStatus,
 } from "../shared/contracts.js";
 import type { BotStore } from "./bot-store.js";
 import type { BotTaskService } from "./bot-task-service.js";
@@ -46,11 +47,10 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
     }),
     execute: async (input, context) => {
       try {
-        const statuses = input.statuses
-          ? Array.isArray(input.statuses)
-            ? input.statuses
-            : [input.statuses]
-          : undefined;
+        let statuses: BotTaskStatus[] | undefined;
+        if (input.statuses) {
+          statuses = Array.isArray(input.statuses) ? input.statuses : [input.statuses];
+        }
         const tasks = await botTaskService.listTasksForBotTool({
           bot: getLiveBot(),
           statuses,
@@ -68,12 +68,12 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
         const summary = tasks
           .map((t) => {
             const driftTag = t.driftState === "needs_review" ? " [NEEDS_REVIEW]" : "";
-            const execTag =
-              t.executionSummary.activeCount > 0
-                ? ` active=${t.executionSummary.activeCount}`
-                : t.executionSummary.terminalCount > 0
-                  ? ` terminal=${t.executionSummary.terminalCount}`
-                  : "";
+            let execTag = "";
+            if (t.executionSummary.activeCount > 0) {
+              execTag = ` active=${t.executionSummary.activeCount}`;
+            } else if (t.executionSummary.terminalCount > 0) {
+              execTag = ` terminal=${t.executionSummary.terminalCount}`;
+            }
             return `- ${t.taskId} [${t.status}${driftTag}, ${t.priority}] ${t.title} (owner=${t.ownerBotId}${execTag})`;
           })
           .join("\n");

@@ -3740,9 +3740,7 @@ export class BotRuntime {
 
     const sourceThreadId =
       botMeta.threadId ??
-      (reqAgentId
-        ? (this.memoryStore.getThreadByAgentId(reqAgentId)?.threadId ?? null)
-        : null);
+      (reqAgentId ? (this.memoryStore.getThreadByAgentId(reqAgentId)?.threadId ?? null) : null);
 
     const activeTasksPromptBlock =
       allowPrompt && this.botTaskService

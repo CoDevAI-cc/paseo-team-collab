@@ -11,10 +11,7 @@ import {
   type BotTaskRecord,
   type BotTaskStatus,
 } from "../shared/contracts.js";
-import {
-  getBotTaskPriorityLabelKey,
-  getBotTaskStatusLabelKey,
-} from "./bot-task-timeline-card.js";
+import { getBotTaskPriorityLabelKey, getBotTaskStatusLabelKey } from "./bot-task-timeline-card.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
 
@@ -213,6 +210,27 @@ export function BotTaskEditorModal({
         const cleanBlocked = blockedReason.trim();
         const cleanSpec = openspecRef.trim();
 
+        const nextParentPatch: { parentTaskId?: string | null } = {};
+        if (cleanParent) {
+          nextParentPatch.parentTaskId = cleanParent;
+        } else if (editingTask.parentTaskId) {
+          nextParentPatch.parentTaskId = null;
+        }
+
+        const nextBlockedPatch: { blockedReason?: string | null } = {};
+        if (cleanBlocked) {
+          nextBlockedPatch.blockedReason = cleanBlocked;
+        } else if (editingTask.blockedReason) {
+          nextBlockedPatch.blockedReason = null;
+        }
+
+        const nextSpecPatch: { openspecRef?: string | null } = {};
+        if (cleanSpec) {
+          nextSpecPatch.openspecRef = cleanSpec;
+        } else if (editingTask.openspecRef) {
+          nextSpecPatch.openspecRef = null;
+        }
+
         const res = await hostEntry.updateBotTask({
           actorMemberId,
           taskId: editingTask.taskId,
@@ -221,22 +239,10 @@ export function BotTaskEditorModal({
           status,
           priority,
           ownerBotId,
-          ...(cleanParent
-            ? { parentTaskId: cleanParent }
-            : editingTask.parentTaskId
-              ? { parentTaskId: null }
-              : {}),
+          ...nextParentPatch,
           dependsOn: parsedDependsOn,
-          ...(cleanBlocked
-            ? { blockedReason: cleanBlocked }
-            : editingTask.blockedReason
-              ? { blockedReason: null }
-              : {}),
-          ...(cleanSpec
-            ? { openspecRef: cleanSpec }
-            : editingTask.openspecRef
-              ? { openspecRef: null }
-              : {}),
+          ...nextBlockedPatch,
+          ...nextSpecPatch,
           acceptanceCriteria: parsedCriteria,
           ...(pendingDeliverables.length > 0 ? { deliverablesAdd: pendingDeliverables } : {}),
           ...(removedDeliverableIds.length > 0
@@ -594,9 +600,7 @@ export function BotTaskEditorModal({
                 <Pressable
                   accessibilityRole="button"
                   hitSlop={4}
-                  onPress={() =>
-                    setRemovedDeliverableIds((prev) => [...prev, d.deliverableId])
-                  }
+                  onPress={() => setRemovedDeliverableIds((prev) => [...prev, d.deliverableId])}
                 >
                   <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
                 </Pressable>
@@ -620,9 +624,7 @@ export function BotTaskEditorModal({
                 <Pressable
                   accessibilityRole="button"
                   hitSlop={4}
-                  onPress={() =>
-                    setPendingDeliverables((prev) => prev.filter((_, i) => i !== idx))
-                  }
+                  onPress={() => setPendingDeliverables((prev) => prev.filter((_, i) => i !== idx))}
                 >
                   <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
                 </Pressable>
@@ -737,9 +739,7 @@ export function BotTaskEditorModal({
               <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "600" }}>
                 {submitting
                   ? t("bots.savingAction")
-                  : isEditing
-                    ? t("bots.tasksSaveSubmit")
-                    : t("bots.tasksCreateSubmit")}
+                  : t(isEditing ? "bots.tasksSaveSubmit" : "bots.tasksCreateSubmit")}
               </Text>
             </Pressable>
           </View>

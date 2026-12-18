@@ -289,7 +289,9 @@ export function BotInboxSheet({
       );
       setEvolutionItems((prev) => (deepJsonEqual(prev, mergedEvolution) ? prev : mergedEvolution));
       setActivityItems((prev) => (deepJsonEqual(prev, mergedActivities) ? prev : mergedActivities));
-      setDriftTaskItems((prev) => (deepJsonEqual(prev, mergedDriftTasks) ? prev : mergedDriftTasks));
+      setDriftTaskItems((prev) =>
+        deepJsonEqual(prev, mergedDriftTasks) ? prev : mergedDriftTasks,
+      );
     } finally {
       if (mountedRef.current && seq === fetchSeqRef.current) {
         setLoadingInbox(false);
@@ -323,8 +325,7 @@ export function BotInboxSheet({
 
   const pinnedSet = useMemo(() => new Set(pinnedBotKeys), [pinnedBotKeys]);
   const showHostTag = capableHosts.length > 1;
-  const attentionCount =
-    needsInputItems.length + evolutionItems.length + driftTaskItems.length;
+  const attentionCount = needsInputItems.length + evolutionItems.length + driftTaskItems.length;
 
   const navigateAndClose = (params: {
     hostId: string;
@@ -590,10 +591,7 @@ export function BotInboxSheet({
                           {task.ownerBotName ?? task.ownerBotId} · {task.title}
                         </Text>
                         <View
-                          style={[
-                            styles.statusBadge,
-                            { borderColor: theme.colors.statusDanger },
-                          ]}
+                          style={[styles.statusBadge, { borderColor: theme.colors.statusDanger }]}
                         >
                           <Text
                             style={[styles.statusBadgeText, { color: theme.colors.statusDanger }]}

@@ -16,7 +16,6 @@ import {
   isBotTaskTerminalStatus,
   type BotDefinition,
   type BotDelegationRecord,
-  type BotTaskActorKind,
   type BotTaskAutoCreateSource,
   type BotTaskChangeEvent,
   type BotTaskDeliverable,
@@ -40,19 +39,17 @@ import {
   type BotTaskUnmetDependency,
 } from "../shared/contracts.js";
 import type { TeamMemberProfile } from "../shared/settings.js";
-import {
-  BotMemoryStore,
-  type BotDispatchRecord,
-  type BotTaskDbRow,
-} from "./bot-memory.js";
+import { BotMemoryStore, type BotDispatchRecord, type BotTaskDbRow } from "./bot-memory.js";
 import { BotStore } from "./bot-store.js";
 
-type PaseoApi = PluginHookContext["paseo"] | {
-  agents?: {
-    list?: (input?: unknown) => Promise<unknown>;
-    ref?: (agentId: string) => unknown;
-  };
-};
+type PaseoApi =
+  | PluginHookContext["paseo"]
+  | {
+      agents?: {
+        list?: (input?: unknown) => Promise<unknown>;
+        ref?: (agentId: string) => unknown;
+      };
+    };
 
 interface LiveAgentMeta {
   id: string;
@@ -85,10 +82,7 @@ export type TaskDispatchSender = (params: {
 
 const LIVE_AGENT_CACHE_TTL_MS = 2000;
 
-function pickTaskIdFromMetaAndLabels(
-  metadata: unknown,
-  labels: unknown,
-): string | null {
+function pickTaskIdFromMetaAndLabels(metadata: unknown, labels: unknown): string | null {
   if (metadata && typeof metadata === "object") {
     const val = (metadata as Record<string, unknown>)[TEAM_COLLAB_TASK_ID_META_KEY];
     if (typeof val === "string" && val.trim()) {
@@ -319,10 +313,7 @@ export class BotTaskService {
     return canMemberViewBot(bot, actorMemberId, this.resolveMemberTeams(actorMemberId));
   }
 
-  private canMemberWriteBot(
-    bot: BotDefinition,
-    actorMemberId: string | null | undefined,
-  ): boolean {
+  private canMemberWriteBot(bot: BotDefinition, actorMemberId: string | null | undefined): boolean {
     const actor = typeof actorMemberId === "string" ? actorMemberId.trim().toLowerCase() : "";
     if (!actor) return false;
     if (canMemberEditBot(bot, actorMemberId)) {
@@ -342,10 +333,7 @@ export class BotTaskService {
     return roster.length === 0 || roster.some((m) => m.id.trim().toLowerCase() === actor);
   }
 
-  private canBotAccessTargetBot(
-    callerBot: BotDefinition,
-    targetBot: BotDefinition,
-  ): boolean {
+  private canBotAccessTargetBot(callerBot: BotDefinition, targetBot: BotDefinition): boolean {
     if (callerBot.id === targetBot.id) {
       return true;
     }
@@ -365,8 +353,7 @@ export class BotTaskService {
     return (
       callerBot.scope === "personal" &&
       targetBot.scope === "personal" &&
-      callerBot.ownerMemberId.trim().toLowerCase() ===
-        targetBot.ownerMemberId.trim().toLowerCase()
+      callerBot.ownerMemberId.trim().toLowerCase() === targetBot.ownerMemberId.trim().toLowerCase()
     );
   }
 
@@ -459,9 +446,13 @@ export class BotTaskService {
             error: Boolean(ag.lastError) || ag.status === "error",
             requiresAttention: ag.requiresAttention === true,
             attentionReason:
-              typeof ag.attentionReason === "string" ? ag.attentionReason.trim().toLowerCase() : null,
+              typeof ag.attentionReason === "string"
+                ? ag.attentionReason.trim().toLowerCase()
+                : null,
             pendingPermissions: pendingPerms,
-            waitingOn: Number.isFinite(Number(ag.waitingOn)) ? Math.max(0, Number(ag.waitingOn)) : 0,
+            waitingOn: Number.isFinite(Number(ag.waitingOn))
+              ? Math.max(0, Number(ag.waitingOn))
+              : 0,
             localWaitingOn: Number.isFinite(Number(ag.localWaitingOn))
               ? Math.max(0, Number(ag.localWaitingOn))
               : 0,
@@ -567,8 +558,10 @@ export class BotTaskService {
         }
       }
     }
-    const latestDispatchByAgent = this.memoryStore.listLatestDispatchesByTargetAgentIds(agentTargets);
-    const latestDelegationByAgent = this.memoryStore.getLatestDelegationsByBotAgentIds(agentTargets);
+    const latestDispatchByAgent =
+      this.memoryStore.listLatestDispatchesByTargetAgentIds(agentTargets);
+    const latestDelegationByAgent =
+      this.memoryStore.getLatestDelegationsByBotAgentIds(agentTargets);
 
     const botNameById = new Map<string, string>();
     for (const b of this.botStore.listBots()) {
@@ -685,8 +678,7 @@ export class BotTaskService {
               const live = liveMap?.get(del.botAgentId);
               if (live) {
                 const liveSt = this.mapLiveAgentToRuntimeStatus(live);
-                runtimeStatus =
-                  liveSt === "idle" ? del.status : liveSt;
+                runtimeStatus = liveSt === "idle" ? del.status : liveSt;
                 pendingPermissions = live.pendingPermissions;
               } else {
                 runtimeStatus = liveMap ? "closed" : del.status;
@@ -709,7 +701,10 @@ export class BotTaskService {
         }
 
         const isExecRelation = link.relation === "executes" || link.relation === "delegates";
-        if (isExecRelation && (link.kind === "agent" || link.kind === "dispatch" || link.kind === "delegation")) {
+        if (
+          isExecRelation &&
+          (link.kind === "agent" || link.kind === "dispatch" || link.kind === "delegation")
+        ) {
           if (isBotTaskLinkActiveRuntimeStatus(runtimeStatus)) {
             activeCount += 1;
           } else if (isBotTaskLinkTerminalRuntimeStatus(runtimeStatus)) {
@@ -743,8 +738,7 @@ export class BotTaskService {
         };
       });
 
-      const lastTerminalAt =
-        latestTerminalMs > 0 ? new Date(latestTerminalMs).toISOString() : null;
+      const lastTerminalAt = latestTerminalMs > 0 ? new Date(latestTerminalMs).toISOString() : null;
 
       // Drift alert evaluation (only when business status === 'in_progress')
       let driftState: BotTaskDriftState = "none";
@@ -758,12 +752,14 @@ export class BotTaskService {
         const sourceThread = row.sourceThreadId
           ? this.memoryStore.getThread(row.sourceThreadId)
           : null;
-        const botThreads = sourceThread ? [sourceThread] : this.memoryStore.listThreads(row.ownerBotId);
+        const botThreads = sourceThread
+          ? [sourceThread]
+          : this.memoryStore.listThreads(row.ownerBotId);
         const primaryBotThread = botThreads.find((t) => t.isPrimary) ?? botThreads[0] ?? null;
         const botLive = primaryBotThread ? liveMap?.get(primaryBotThread.agentId) : undefined;
         const isBotThreadRunning = Boolean(
           botLive &&
-            (botLive.status === "running" || botLive.waitingOn > 0 || botLive.localWaitingOn > 0),
+          (botLive.status === "running" || botLive.waitingOn > 0 || botLive.localWaitingOn > 0),
         );
 
         const effectiveTerminalMs =
@@ -782,9 +778,7 @@ export class BotTaskService {
           } else {
             driftState = "needs_review";
             driftReason =
-              failedCount > 0
-                ? "execution_failed_or_closed"
-                : "execution_finished_unconfirmed";
+              failedCount > 0 ? "execution_failed_or_closed" : "execution_finished_unconfirmed";
           }
         }
       }
@@ -869,7 +863,9 @@ export class BotTaskService {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`[TeamCollab] Failed to append bot task timeline card (${params.task.taskId}): ${msg}`);
+      console.warn(
+        `[TeamCollab] Failed to append bot task timeline card (${params.task.taskId}): ${msg}`,
+      );
     }
   }
 
@@ -936,9 +932,7 @@ export class BotTaskService {
       nowMs,
     });
     const driftTaskIds = new Set(
-      hydratedInProgress
-        .filter((t) => t.driftState === "needs_review")
-        .map((t) => t.taskId),
+      hydratedInProgress.filter((t) => t.driftState === "needs_review").map((t) => t.taskId),
     );
     const counts: BotTaskListCounts = {
       ...baseCounts,
@@ -961,7 +955,8 @@ export class BotTaskService {
         return true;
       });
       const slice = filtered.slice(offset, offset + limit);
-      const nextCursor = offset + slice.length < filtered.length ? String(offset + slice.length) : null;
+      const nextCursor =
+        offset + slice.length < filtered.length ? String(offset + slice.length) : null;
       return {
         hostId: this.getHostId(),
         tasks: slice,
@@ -1029,13 +1024,15 @@ export class BotTaskService {
         ? parentRaw
         : null;
 
-    const childRaws = this.memoryStore.listChildTasks(raw.taskId).filter((child) =>
-      this.assertMemberCanViewBot(
-        this.botStore.getBot(child.ownerBotId),
-        params.actorMemberId,
-        child.requesterId,
-      ),
-    );
+    const childRaws = this.memoryStore
+      .listChildTasks(raw.taskId)
+      .filter((child) =>
+        this.assertMemberCanViewBot(
+          this.botStore.getBot(child.ownerBotId),
+          params.actorMemberId,
+          child.requesterId,
+        ),
+      );
     const childHydrated = this.hydrateTaskRecords({ rows: childRaws, liveMap, nowMs });
 
     return {
@@ -1167,9 +1164,7 @@ export class BotTaskService {
     }
     const currentBot = this.botStore.getBot(existing.ownerBotId);
     if (!currentBot || !this.canMemberWriteBot(currentBot, actor)) {
-      throw new Error(
-        `Permission denied: cannot update tasks for bot '${existing.ownerBotId}'.`,
-      );
+      throw new Error(`Permission denied: cannot update tasks for bot '${existing.ownerBotId}'.`);
     }
     let nextOwnerBot: BotDefinition | null = null;
     if (params.ownerBotId && params.ownerBotId !== existing.ownerBotId) {
@@ -1178,9 +1173,7 @@ export class BotTaskService {
         throw new Error(`Target bot '${params.ownerBotId}' not found.`);
       }
       if (!this.canMemberWriteBot(nextOwnerBot, actor)) {
-        throw new Error(
-          `Permission denied: cannot reassign task to bot '${params.ownerBotId}'.`,
-        );
+        throw new Error(`Permission denied: cannot reassign task to bot '${params.ownerBotId}'.`);
       }
     }
 
@@ -1211,11 +1204,12 @@ export class BotTaskService {
       (updated.statusChanged || updated.reassigned || (params.deliverablesAdd?.length ?? 0) > 0) &&
       task!.sourceThreadId
     ) {
-      const cardAction: BotTaskTimelineCardAction = updated.reassigned
-        ? "reassigned"
-        : updated.statusChanged
-          ? "status_changed"
-          : "deliverable_added";
+      let cardAction: BotTaskTimelineCardAction = "deliverable_added";
+      if (updated.reassigned) {
+        cardAction = "reassigned";
+      } else if (updated.statusChanged) {
+        cardAction = "status_changed";
+      }
       await this.appendTimelineCardSafe({
         threadId: task!.sourceThreadId,
         task: task!,
@@ -1224,14 +1218,16 @@ export class BotTaskService {
         paseo: params.paseo,
       });
     }
+    let eventKind: BotTaskEventKind = "updated";
+    if (updated.reassigned) {
+      eventKind = "reassigned";
+    } else if (updated.statusChanged) {
+      eventKind = "status_changed";
+    }
     this.emitTaskChange({
       botIds: [updated.previousOwnerBotId, updated.task.ownerBotId],
       taskId: task!.taskId,
-      eventKind: updated.reassigned
-        ? "reassigned"
-        : updated.statusChanged
-          ? "status_changed"
-          : "updated",
+      eventKind,
       updatedAt: task!.updatedAt,
     });
     return { ok: true, task: task! };
@@ -1274,7 +1270,9 @@ export class BotTaskService {
       targetBotId: params.targetBotId ?? null,
       relation: params.relation ?? "executes",
       label: params.label ?? null,
-      deliverable: params.deliverable ? { ...params.deliverable, createdBy: `member:${actor}` } : null,
+      deliverable: params.deliverable
+        ? { ...params.deliverable, createdBy: `member:${actor}` }
+        : null,
       actorKind: "member",
       actorId: actor,
     });
@@ -1315,12 +1313,12 @@ export class BotTaskService {
     }
     const ownerBot = this.botStore.getBot(existing.ownerBotId);
     if (!ownerBot || !this.canMemberWriteBot(ownerBot, actor)) {
-      throw new Error(
-        `Permission denied: cannot dispatch tasks for bot '${existing.ownerBotId}'.`,
-      );
+      throw new Error(`Permission denied: cannot dispatch tasks for bot '${existing.ownerBotId}'.`);
     }
     if (isBotTaskTerminalStatus(existing.status)) {
-      throw new Error(`Cannot dispatch task '${existing.taskId}' because its status is '${existing.status}'.`);
+      throw new Error(
+        `Cannot dispatch task '${existing.taskId}' because its status is '${existing.status}'.`,
+      );
     }
 
     const depIds = this.memoryStore.listTaskDependencies(existing.taskId);
@@ -1357,8 +1355,7 @@ export class BotTaskService {
       `Keep this task updated with bot_task_update(taskId="${existing.taskId}", ...) as you execute and complete it.`,
     ];
 
-    const targetThreadId =
-      params.threadId?.trim() || existing.sourceThreadId || null;
+    const targetThreadId = params.threadId?.trim() || existing.sourceThreadId || null;
     const sendRes = await this.dispatchSender({
       botId: ownerBot.id,
       threadId: targetThreadId,
@@ -1474,7 +1471,9 @@ export class BotTaskService {
       throw new Error(`Task '${params.taskId}' not found.`);
     }
     if (!this.canBotViewTask(params.bot, raw)) {
-      throw new Error(`Permission denied: bot '${params.bot.id}' cannot access task '${params.taskId}'.`);
+      throw new Error(
+        `Permission denied: bot '${params.bot.id}' cannot access task '${params.taskId}'.`,
+      );
     }
     const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
     const [task] = this.hydrateTaskRecords({ rows: [raw], liveMap, nowMs: Date.now() });
@@ -1550,18 +1549,19 @@ export class BotTaskService {
       blockedReason: params.blockedReason ?? null,
       acceptanceCriteria: params.acceptanceCriteria,
       dependsOn: params.dependsOn,
-      initialLinks: params.sourceThreadId && !isCrossBot
-        ? [
-            {
-              kind: "thread",
-              targetId: params.sourceThreadId,
-              hostId: this.getHostId(),
-              targetBotId: params.callerBot.id,
-              relation: "origin",
-              label: params.callerBot.name,
-            },
-          ]
-        : undefined,
+      initialLinks:
+        params.sourceThreadId && !isCrossBot
+          ? [
+              {
+                kind: "thread",
+                targetId: params.sourceThreadId,
+                hostId: this.getHostId(),
+                targetBotId: params.callerBot.id,
+                relation: "origin",
+                label: params.callerBot.name,
+              },
+            ]
+          : undefined,
       eventActorKind: "bot",
       eventActorId: params.callerBot.id,
     });
@@ -1645,11 +1645,12 @@ export class BotTaskService {
       (updated.statusChanged || updated.reassigned || (params.deliverablesAdd?.length ?? 0) > 0) &&
       task!.sourceThreadId
     ) {
-      const cardAction: BotTaskTimelineCardAction = updated.reassigned
-        ? "reassigned"
-        : updated.statusChanged
-          ? "status_changed"
-          : "deliverable_added";
+      let cardAction: BotTaskTimelineCardAction = "deliverable_added";
+      if (updated.reassigned) {
+        cardAction = "reassigned";
+      } else if (updated.statusChanged) {
+        cardAction = "status_changed";
+      }
       await this.appendTimelineCardSafe({
         threadId: task!.sourceThreadId,
         task: task!,
@@ -1658,14 +1659,16 @@ export class BotTaskService {
         paseo: params.paseo,
       });
     }
+    let eventKind: BotTaskEventKind = "updated";
+    if (updated.reassigned) {
+      eventKind = "reassigned";
+    } else if (updated.statusChanged) {
+      eventKind = "status_changed";
+    }
     this.emitTaskChange({
       botIds: [params.callerBot.id, updated.previousOwnerBotId, updated.task.ownerBotId],
       taskId: task!.taskId,
-      eventKind: updated.reassigned
-        ? "reassigned"
-        : updated.statusChanged
-          ? "status_changed"
-          : "updated",
+      eventKind,
       updatedAt: task!.updatedAt,
     });
     return task!;
@@ -1894,7 +1897,7 @@ export class BotTaskService {
         requesterKind: params.callerBot ? "bot" : "member",
         requesterId: params.callerBot
           ? `bot:${params.callerBot.id}`
-          : params.actorMemberId ?? params.callerAgentId,
+          : (params.actorMemberId ?? params.callerAgentId),
         sourceThreadId: params.targetThreadId,
         sourceAgentId: params.callerAgentId,
         autoCreated: true,
@@ -2076,9 +2079,7 @@ export class BotTaskService {
         ? agent.labels["paseo.parent-agent-id"].trim()
         : "") ||
       null;
-    const parentThread = parentAgentId
-      ? this.memoryStore.getThreadByAgentId(parentAgentId)
-      : null;
+    const parentThread = parentAgentId ? this.memoryStore.getThreadByAgentId(parentAgentId) : null;
     const parentLinkedTaskId = parentAgentId
       ? (this.memoryStore.findTaskIdsByLink("agent", parentAgentId)[0] ?? null)
       : null;
@@ -2133,8 +2134,7 @@ export class BotTaskService {
     }
 
     if (!taskRow && ownerBot) {
-      const fallbackTitle =
-        agent.title?.trim() || `Subagent ${agent.id.slice(0, 12)}`;
+      const fallbackTitle = agent.title?.trim() || `Subagent ${agent.id.slice(0, 12)}`;
       taskRow = this.memoryStore.createTask({
         parentTaskId: parentLinkedTask?.taskId ?? null,
         title: fallbackTitle.slice(0, 160),

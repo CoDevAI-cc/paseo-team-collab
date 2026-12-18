@@ -135,8 +135,8 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     () => requestedThreadId || persistedLastThreadId,
   );
   const [mobileTab, setMobileTab] = useState<WorkbenchMobileTab>("chat");
-  const [inspectorTab, setInspectorTab] = useState<BotCanonicalInspectorTab>(
-    () => (requestedFocusTaskId ? "tasks" : (requestedInspectorTab ?? persistedInspectorTab)),
+  const [inspectorTab, setInspectorTab] = useState<BotCanonicalInspectorTab>(() =>
+    requestedFocusTaskId ? "tasks" : (requestedInspectorTab ?? persistedInspectorTab),
   );
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(
     () => requestedFocusTaskId || null,
@@ -1479,6 +1479,13 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       ? `${t("bots.inspectorToggle")} (${activeTaskCount})`
       : t("bots.inspectorToggle");
 
+  let inspectorBorderColor = theme.colors.border;
+  if (driftAlertTaskCount > 0) {
+    inspectorBorderColor = theme.colors.statusDanger;
+  } else if (inspectorOpen) {
+    inspectorBorderColor = theme.colors.accent;
+  }
+
   const inspectorToggleBtnNode = (
     <Pressable
       key="inspector"
@@ -1488,12 +1495,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         styles.headerBtn,
         {
           backgroundColor: inspectorOpen ? theme.colors.surface2 : theme.colors.surface0,
-          borderColor:
-            driftAlertTaskCount > 0
-              ? theme.colors.statusDanger
-              : inspectorOpen
-                ? theme.colors.accent
-                : theme.colors.border,
+          borderColor: inspectorBorderColor,
         },
       ]}
     >
@@ -1660,6 +1662,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                   ? `${t("bots.tabCapabilities")} (${pendingSkillCount})`
                   : t("bots.tabCapabilities");
             }
+            let tabTextColor = active ? theme.colors.foreground : theme.colors.foregroundMuted;
+            if (isTasksDrift) {
+              tabTextColor = theme.colors.statusDanger;
+            }
             return (
               <Pressable
                 key={tabId}
@@ -1679,11 +1685,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                   style={{
                     fontSize: 12,
                     fontWeight: active ? "600" : "400",
-                    color: isTasksDrift
-                      ? theme.colors.statusDanger
-                      : active
-                        ? theme.colors.foreground
-                        : theme.colors.foregroundMuted,
+                    color: tabTextColor,
                   }}
                 >
                   {label}
@@ -1785,6 +1787,12 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                     ? `${t("bots.tabCapabilities")} (${pendingSkillCount})`
                     : t("bots.tabCapabilities");
               }
+              let mobileTabTextColor = active
+                ? theme.colors.foreground
+                : theme.colors.foregroundMuted;
+              if (isTasksDrift) {
+                mobileTabTextColor = theme.colors.statusDanger;
+              }
               return (
                 <Pressable
                   key={tabId}
@@ -1806,11 +1814,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                     style={{
                       fontSize: 12,
                       fontWeight: active ? "600" : "400",
-                      color: isTasksDrift
-                        ? theme.colors.statusDanger
-                        : active
-                          ? theme.colors.foreground
-                          : theme.colors.foregroundMuted,
+                      color: mobileTabTextColor,
                     }}
                   >
                     {label}

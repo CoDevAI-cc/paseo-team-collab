@@ -131,16 +131,20 @@ export function BotTasksPanel({
         setLoading(true);
       }
       try {
+        let filterParams: Partial<Parameters<NonNullable<TeamCollabHostEntry["listBotTasks"]>>[0]>;
+        if (filter === "drift") {
+          filterParams = { onlyDriftAlert: true, includeClosed: false };
+        } else if (filter === "blocked_waiting") {
+          filterParams = { statuses: ["blocked", "waiting"], includeClosed: false };
+        } else if (filter === "closed") {
+          filterParams = { statuses: ["done", "cancelled"], includeClosed: true };
+        } else {
+          filterParams = { includeClosed: false };
+        }
         const res = await hostEntry.listBotTasks({
           actorMemberId: actorMemberId ?? undefined,
           botId: bot.id,
-          ...(filter === "drift"
-            ? { onlyDriftAlert: true, includeClosed: false }
-            : filter === "blocked_waiting"
-              ? { statuses: ["blocked", "waiting"], includeClosed: false }
-              : filter === "closed"
-                ? { statuses: ["done", "cancelled"], includeClosed: true }
-                : { includeClosed: false }),
+          ...filterParams,
           ...(searchQuery ? { search: searchQuery } : {}),
           limit: 100,
         });
@@ -335,6 +339,18 @@ export function BotTasksPanel({
         {filterChips.map((chip) => {
           const active = filter === chip.id;
           const isDriftWarn = chip.id === "drift" && counts.driftAlert > 0;
+          let chipBorderColor = theme.colors.border;
+          if (isDriftWarn) {
+            chipBorderColor = theme.colors.statusDanger;
+          } else if (active) {
+            chipBorderColor = theme.colors.accent;
+          }
+          let chipTextColor = theme.colors.foregroundMuted;
+          if (isDriftWarn) {
+            chipTextColor = theme.colors.statusDanger;
+          } else if (active) {
+            chipTextColor = theme.colors.foreground;
+          }
           return (
             <Pressable
               key={chip.id}
@@ -346,13 +362,7 @@ export function BotTasksPanel({
                 styles.chipBtn,
                 {
                   backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                  borderColor: active
-                    ? isDriftWarn
-                      ? theme.colors.statusDanger
-                      : theme.colors.accent
-                    : isDriftWarn
-                      ? theme.colors.statusDanger
-                      : theme.colors.border,
+                  borderColor: chipBorderColor,
                 },
               ]}
             >
@@ -360,13 +370,7 @@ export function BotTasksPanel({
                 style={{
                   fontSize: 11,
                   fontWeight: active ? "600" : "400",
-                  color: active
-                    ? isDriftWarn
-                      ? theme.colors.statusDanger
-                      : theme.colors.foreground
-                    : isDriftWarn
-                      ? theme.colors.statusDanger
-                      : theme.colors.foregroundMuted,
+                  color: chipTextColor,
                 }}
               >
                 {chip.label}
@@ -436,6 +440,12 @@ export function BotTasksPanel({
         const isConfirmingForce = confirmForceDispatchId === task.taskId;
         const statusTone = getBotTaskStatusTone(task.status, theme);
         const isClosed = task.status === "done" || task.status === "cancelled";
+        let cardBorderColor = theme.colors.border;
+        if (isDrift) {
+          cardBorderColor = theme.colors.statusDanger;
+        } else if (isFocused) {
+          cardBorderColor = theme.colors.accent;
+        }
 
         return (
           <View
@@ -445,16 +455,15 @@ export function BotTasksPanel({
               styles.taskCard,
               {
                 backgroundColor: isFocused ? theme.colors.surface2 : theme.colors.surface1,
-                borderColor: isDrift
-                  ? theme.colors.statusDanger
-                  : isFocused
-                    ? theme.colors.accent
-                    : theme.colors.border,
+                borderColor: cardBorderColor,
               },
             ]}
           >
             <View style={styles.taskTopRow}>
-              <Text numberOfLines={2} style={[styles.taskTitle, { color: theme.colors.foreground }]}>
+              <Text
+                numberOfLines={2}
+                style={[styles.taskTitle, { color: theme.colors.foreground }]}
+              >
                 {task.title}
               </Text>
               <View style={styles.badgeGroup}>
@@ -517,10 +526,7 @@ export function BotTasksPanel({
             </View>
 
             {task.summary ? (
-              <Text
-                numberOfLines={2}
-                style={{ fontSize: 12, color: theme.colors.foregroundMuted }}
-              >
+              <Text numberOfLines={2} style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
                 {task.summary}
               </Text>
             ) : null}
@@ -567,7 +573,14 @@ export function BotTasksPanel({
               >
                 <View style={styles.driftTitleRow}>
                   <Icon name="AlertTriangle" size={13} color={theme.colors.statusDanger} />
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.statusDanger, flex: 1 }}>
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: "600",
+                      color: theme.colors.statusDanger,
+                      flex: 1,
+                    }}
+                  >
                     {task.driftReason === "execution_failed_or_closed"
                       ? t("bots.tasksDriftFailedTitle")
                       : t("bots.tasksDriftTitle")}
