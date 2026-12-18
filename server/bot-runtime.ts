@@ -3052,16 +3052,6 @@ export class BotRuntime {
         });
       }
     }
-    if (this.botTaskService) {
-      await this.botTaskService.handleLinkedAgentTurnAfter({
-        agentId: params.agentId,
-        workspaceId: params.workspaceId ?? null,
-        outcomeKind: params.outcomeKind,
-        prUrl: params.prUrl,
-        paseo: params.paseo,
-        nowIso,
-      });
-    }
   }
 
   async handleDispatchedAgentClosedOrArchived(
@@ -3127,7 +3117,6 @@ export class BotRuntime {
         // Best-effort closed notification
       }
     }
-    this.botTaskService?.handleLinkedAgentClosedOrArchived(agentId, "closed", nowIso);
   }
 
   async dispatchDelegatedTurn(params: {

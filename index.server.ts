@@ -2519,18 +2519,25 @@ export default function contribute(
     ) {
       return;
     }
-    await botTaskService.handleNativeCreateAgentAfter(
-      payload.agent as unknown as {
-        id: string;
-        title?: string | null;
-        workspaceId?: string | null;
-        parentAgentId?: string | null;
-        background?: boolean | null;
-        metadata?: Record<string, unknown> | null;
-        labels?: Record<string, unknown> | null;
-      },
-      ctx?.paseo,
-    );
+    try {
+      await botTaskService.handleNativeCreateAgentAfter(
+        payload.agent as unknown as {
+          id: string;
+          title?: string | null;
+          workspaceId?: string | null;
+          parentAgentId?: string | null;
+          background?: boolean | null;
+          metadata?: Record<string, unknown> | null;
+          labels?: Record<string, unknown> | null;
+        },
+        ctx?.paseo,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[TeamCollab] agent.create.after task capture failed (${payload.agent.id}): ${msg}`,
+      );
+    }
     if (payload.agent.background || isManagedBotMetadata(payload.agent.metadata)) {
       return;
     }
