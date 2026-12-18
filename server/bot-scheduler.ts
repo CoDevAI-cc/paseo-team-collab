@@ -3,9 +3,11 @@ import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import {
   canMemberEditBot,
+  getCronDatePartsInTimeZone,
   isProjectAllowedByGuardrails,
   isWithinQuietHours,
   matchesSimpleCron,
+  matchesSimpleCronParts,
   type BotDefinition,
   type BotEventKind,
   type BotEventSubscription,
@@ -13,8 +15,11 @@ import {
   type BotRuntimeSummary,
   type BotSchedule,
   type BotTriggerRunRecord,
+  type SimpleCronDateParts,
   type TeamCollabBotsTriggerRunInput,
 } from "../shared/contracts.js";
+
+export { matchesSimpleCron, matchesSimpleCronParts, type SimpleCronDateParts };
 import type { BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
 import type { BotRuntime } from "./bot-runtime.js";
@@ -64,13 +69,7 @@ function formatLocalDate(nowMs: number): string {
 }
 
 function formatMinuteKey(nowMs: number): string {
-  const d = new Date(nowMs);
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  const hour = String(d.getHours()).padStart(2, "0");
-  const min = String(d.getMinutes()).padStart(2, "0");
-  return `${year}-${month}-${day}T${hour}:${min}`;
+  return new Date(nowMs).toISOString().slice(0, 16);
 }
 
 function collectEventProjectCandidates(
@@ -362,7 +361,21 @@ export class BotScheduler {
     const nowDate = new Date(nowMs);
     if (schedule.kind === "cron") {
       const expr = schedule.cronExpr?.trim() ?? "";
-      if (!expr || !matchesSimpleCron(expr, nowDate)) {
+      if (!expr) {
+        return false;
+      }
+      const tz = schedule.timezone?.trim();
+      let matched = false;
+      if (tz) {
+        try {
+          matched = matchesSimpleCronParts(expr, getCronDatePartsInTimeZone(nowDate, tz));
+        } catch {
+          return false;
+        }
+      } else {
+        matched = matchesSimpleCron(expr, nowDate);
+      }
+      if (!matched) {
         return false;
       }
       const key = `${botId}:${schedule.id}`;

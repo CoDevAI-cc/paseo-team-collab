@@ -14,13 +14,16 @@ import {
   BotEvolutionTargetSchema,
   BotIdSchema,
   BotScheduleSchema,
+  computeScheduleNextRunAt,
   isInternalBotAgentRecord,
   isInternalBotWorkspaceRecord,
   isManagedBotDirectory,
   isManagedBotMetadata,
   isProjectAllowedByGuardrails,
+  isValidIanaTimeZone,
   isValidSimpleCronExpr,
   parseWorkspaceOwnerMetadata,
+  resolveEffectiveTimeZone,
   SYSTEM_BOT_MEMBER_ID,
   type BotDefinition,
   type BotSchedule,
@@ -271,6 +274,17 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
   const tools: AgentToolDefinition[] = [];
 
   if (botStore) {
+    const enrichScheduleForTool = (liveBotId: string, schedule: BotSchedule, nowMs: number) => {
+      const effectiveTimezone = resolveEffectiveTimeZone(schedule.timezone);
+      const lastTriggerAt = memoryStore?.getLastTriggerRunAt(liveBotId, schedule.id) ?? null;
+      const nextRunAt = computeScheduleNextRunAt(schedule, { nowMs, lastTriggerAt });
+      return {
+        ...schedule,
+        effectiveTimezone,
+        nextRunAt,
+      };
+    };
+
     const manageScheduleTool = defineAgentTool({
       name: "bot_manage_schedule",
       title: "Manage Bot Recurring Schedules",
@@ -283,6 +297,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         kind: z.enum(["interval", "cron"]).optional(),
         intervalMinutes: z.number().int().min(5).max(10080).optional(),
         cron: z.string().trim().min(1).max(120).optional(),
+        timezone: z.string().trim().max(64).optional(),
         prompt: z.string().trim().min(1).max(4000).optional(),
         quietHoursStart: z.string().trim().min(1).max(10).optional(),
         quietHoursEnd: z.string().trim().min(1).max(10).optional(),
@@ -293,10 +308,14 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       execute: async (input) => {
         const liveBot = botStore.getBot(bot.id) ?? bot;
         if (input.action === "list") {
+          const nowMs = Date.now();
+          const enrichedSchedules = liveBot.schedules.map((s) =>
+            enrichScheduleForTool(liveBot.id, s, nowMs),
+          );
           return {
             text: JSON.stringify(
               {
-                schedules: liveBot.schedules,
+                schedules: enrichedSchedules,
                 pausedByGuardrail: liveBot.guardrails.pausedByGuardrail,
                 dailyBudgetUsd: liveBot.guardrails.dailyBudgetUsd,
                 maxAutoRunsPerHour: liveBot.guardrails.maxAutoRunsPerHour,
@@ -305,7 +324,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               2,
             ),
             structuredContent: {
-              schedules: liveBot.schedules,
+              schedules: enrichedSchedules,
               pausedByGuardrail: liveBot.guardrails.pausedByGuardrail,
               dailyBudgetUsd: liveBot.guardrails.dailyBudgetUsd,
               maxAutoRunsPerHour: liveBot.guardrails.maxAutoRunsPerHour,
@@ -351,12 +370,21 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               isError: true,
             };
           }
+          const resolvedTimezone =
+            input.timezone !== undefined ? input.timezone : existing?.timezone;
+          if (resolvedTimezone !== undefined && !isValidIanaTimeZone(resolvedTimezone)) {
+            return {
+              text: `Invalid IANA timezone '${resolvedTimezone}'. Expected a valid IANA time zone name such as 'Asia/Shanghai' or 'UTC'.`,
+              isError: true,
+            };
+          }
           const candidate: Record<string, unknown> = {
             id: resolvedId,
             name: input.label?.trim() || existing?.name || "Scheduled Check",
             kind: resolvedKind,
             intervalMinutes: input.intervalMinutes ?? existing?.intervalMinutes ?? 60,
             ...(resolvedCron?.trim() ? { cronExpr: resolvedCron.trim() } : {}),
+            ...(resolvedTimezone ? { timezone: resolvedTimezone } : {}),
             prompt: resolvedPrompt.trim(),
             ...(input.quietHoursStart?.trim() || existing?.quietHoursStart
               ? { quietHoursStart: input.quietHoursStart?.trim() || existing?.quietHoursStart }
@@ -397,9 +425,29 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             summary: `Bot '${liveBot.id}' saved schedule '${parsed.data.id}' (${parsed.data.kind})`,
             detail: JSON.stringify(parsed.data),
           });
+          const nowMs = Date.now();
+          const enrichedSchedule = enrichScheduleForTool(liveBot.id, parsed.data, nowMs);
+          const enrichedSchedules = nextSchedules.map((s) =>
+            enrichScheduleForTool(liveBot.id, s, nowMs),
+          );
           return {
-            text: JSON.stringify({ ok: true, schedule: parsed.data }, null, 2),
-            structuredContent: { ok: true, schedule: parsed.data, schedules: nextSchedules },
+            text: JSON.stringify(
+              {
+                ok: true,
+                schedule: enrichedSchedule,
+                effectiveTimezone: enrichedSchedule.effectiveTimezone,
+                nextRunAt: enrichedSchedule.nextRunAt,
+              },
+              null,
+              2,
+            ),
+            structuredContent: {
+              ok: true,
+              schedule: enrichedSchedule,
+              effectiveTimezone: enrichedSchedule.effectiveTimezone,
+              nextRunAt: enrichedSchedule.nextRunAt,
+              schedules: enrichedSchedules,
+            },
           };
         }
 

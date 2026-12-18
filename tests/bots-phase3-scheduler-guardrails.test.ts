@@ -3,15 +3,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotNotifier } from "../server/bot-notifier.js";
 import { BotRuntime } from "../server/bot-runtime.js";
-import { BotScheduler } from "../server/bot-scheduler.js";
+import { BotScheduler, matchesSimpleCronParts } from "../server/bot-scheduler.js";
 import { BotStore } from "../server/bot-store.js";
+import { createBotBuiltinTools } from "../server/bot-tools.js";
 import { SecretStore } from "../server/secret-store.js";
 import { UsageLedger } from "../server/usage-ledger.js";
-import { isWithinQuietHours, matchesSimpleCron } from "../shared/contracts.js";
+import {
+  computeScheduleNextRunAt,
+  isWithinQuietHours,
+  matchesSimpleCron,
+} from "../shared/contracts.js";
 
 function localDateStr(ms: number): string {
   const d = new Date(ms);
@@ -764,6 +769,236 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       ]);
     } finally {
       tickScheduler.dispose();
+    }
+  });
+
+  it("evaluates cron schedules in explicit IANA timezone independent of process TZ, rejects invalid timezones, and reports effectiveTimezone and nextRunAt", async () => {
+    // (a) Asia/Shanghai '30 9 * * 1' matches 2026-12-21T01:30Z (Mon 09:30 +08:00) and not 01:31Z,
+    // regardless of process.env.TZ
+    expect(
+      matchesSimpleCronParts("30 9 * * 1", {
+        minute: 30,
+        hour: 9,
+        dom: 21,
+        month: 12,
+        dow: 1,
+      }),
+    ).toBe(true);
+    expect(
+      matchesSimpleCronParts("30 9 * * 1", {
+        minute: 31,
+        hour: 9,
+        dom: 21,
+        month: 12,
+        dow: 1,
+      }),
+    ).toBe(false);
+
+    await runtime.createBot(
+      {
+        id: "tz-bot",
+        name: "Timezone Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "shanghai-mon",
+            name: "Shanghai Monday",
+            kind: "cron",
+            intervalMinutes: 60,
+            cronExpr: "30 9 * * 1",
+            timezone: "Asia/Shanghai",
+            prompt: "Run Monday check",
+            enabled: true,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+
+    const prevTz = process.env.TZ;
+    process.env.TZ = "America/New_York";
+    try {
+      const nonMatchRuns = await scheduler.tick(mockPaseo, Date.parse("2026-12-21T01:31:00.000Z"));
+      expect(nonMatchRuns.some((r) => r.triggerId === "shanghai-mon")).toBe(false);
+
+      const matchRuns = await scheduler.tick(mockPaseo, Date.parse("2026-12-21T01:30:00.000Z"));
+      expect(matchRuns.some((r) => r.triggerId === "shanghai-mon" && r.status === "queued")).toBe(
+        true,
+      );
+    } finally {
+      if (prevTz === undefined) {
+        delete process.env.TZ;
+      } else {
+        process.env.TZ = prevTz;
+      }
+    }
+
+    const bot = botStore.getBot("tz-bot")!;
+    const tools = createBotBuiltinTools({
+      bot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+    });
+    const scheduleTool = tools.find((t) => t.name === "bot_manage_schedule")!;
+    const toolCtx = {
+      agent: { id: "ag_tz" },
+      paseo: mockPaseo,
+      signal: new AbortController().signal,
+    } as never;
+
+    // (b) Invalid IANA timezone returns tool error without throwing from zod
+    for (const badTz of ["Mars/Olympus", ""]) {
+      const badRes = await scheduleTool.execute(
+        {
+          action: "upsert",
+          scheduleId: "bad-tz",
+          label: "Bad TZ",
+          kind: "cron",
+          cron: "0 9 * * *",
+          timezone: badTz,
+          prompt: "Check",
+          confirmed: true,
+        },
+        toolCtx,
+      );
+      expect(badRes.isError).toBe(true);
+    }
+
+    // (c) nextRunAt matches effectiveTimezone (ISO 8601 with offset) for cron, impossible cron, and interval
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(Date.parse("2026-12-21T01:00:15.000Z"));
+
+      const cronUpsert = await scheduleTool.execute(
+        {
+          action: "upsert",
+          scheduleId: "shanghai-mon",
+          label: "Shanghai Monday",
+          kind: "cron",
+          cron: "30 9 * * 1",
+          timezone: "Asia/Shanghai",
+          prompt: "Run Monday check",
+          confirmed: true,
+        },
+        toolCtx,
+      );
+      expect(cronUpsert.isError).toBeUndefined();
+      const cronUpsertSc = cronUpsert.structuredContent as {
+        effectiveTimezone: string;
+        nextRunAt: string | null;
+        schedule: { effectiveTimezone: string; nextRunAt: string | null };
+      };
+      expect(cronUpsertSc.effectiveTimezone).toBe("Asia/Shanghai");
+      expect(cronUpsertSc.nextRunAt).toBe("2026-12-21T09:30:00+08:00");
+      expect(cronUpsertSc.schedule.nextRunAt).toBe("2026-12-21T09:30:00+08:00");
+
+      const impossibleUpsert = await scheduleTool.execute(
+        {
+          action: "upsert",
+          scheduleId: "feb-31",
+          label: "Impossible",
+          kind: "cron",
+          cron: "0 0 31 2 *",
+          timezone: "Asia/Shanghai",
+          prompt: "Never fires",
+          confirmed: true,
+        },
+        toolCtx,
+      );
+      expect(
+        (impossibleUpsert.structuredContent as { nextRunAt: string | null }).nextRunAt,
+      ).toBeNull();
+
+      const intervalUpsert = await scheduleTool.execute(
+        {
+          action: "upsert",
+          scheduleId: "interval-tz",
+          label: "Interval TZ",
+          kind: "interval",
+          intervalMinutes: 30,
+          timezone: "Asia/Shanghai",
+          prompt: "Heartbeat",
+          confirmed: true,
+        },
+        toolCtx,
+      );
+      expect(
+        (intervalUpsert.structuredContent as { nextRunAt: string | null }).nextRunAt,
+      ).toBeNull();
+
+      // Record a trigger run for interval-tz and check nextRunAt = lastTriggerAt + 30m in Asia/Shanghai
+      memoryStore.recordTriggerRun({
+        runId: "run_interval_tz_1",
+        botId: "tz-bot",
+        source: "schedule",
+        triggerId: "interval-tz",
+        status: "queued",
+        summary: "ok",
+        createdAt: "2026-12-21T01:00:00.000Z",
+      });
+
+      // (d) Omitting timezone preserves local timezone behavior and resolves effectiveTimezone to host zone
+      const localUpsert = await scheduleTool.execute(
+        {
+          action: "upsert",
+          scheduleId: "local-default",
+          label: "Local Default",
+          kind: "cron",
+          cron: "15 10 * * *",
+          prompt: "Local cron",
+          confirmed: true,
+        },
+        toolCtx,
+      );
+      expect(localUpsert.isError).toBeUndefined();
+
+      const listRes = await scheduleTool.execute({ action: "list" }, toolCtx);
+      const listItems = (
+        listRes.structuredContent as {
+          schedules: Array<{
+            id: string;
+            timezone?: string;
+            effectiveTimezone: string;
+            nextRunAt: string | null;
+          }>;
+        }
+      ).schedules;
+
+      const shanghaiEntry = listItems.find((s) => s.id === "shanghai-mon")!;
+      expect(shanghaiEntry.effectiveTimezone).toBe("Asia/Shanghai");
+      expect(shanghaiEntry.nextRunAt).toBe("2026-12-21T09:30:00+08:00");
+
+      const feb31Entry = listItems.find((s) => s.id === "feb-31")!;
+      expect(feb31Entry.nextRunAt).toBeNull();
+
+      const intervalEntry = listItems.find((s) => s.id === "interval-tz")!;
+      expect(intervalEntry.effectiveTimezone).toBe("Asia/Shanghai");
+      expect(intervalEntry.nextRunAt).toBe("2026-12-21T09:30:00+08:00");
+
+      const localEntry = listItems.find((s) => s.id === "local-default")!;
+      expect(localEntry.timezone).toBeUndefined();
+      expect(localEntry.effectiveTimezone).toBe(
+        Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+      );
+      expect(localEntry.nextRunAt).toMatch(/^\d{4}-\d{2}-\d{2}T10:15:00[+-]\d{2}:\d{2}$/);
+
+      // Exactly on matching minute 01:30:00Z steps from NEXT whole minute (01:31Z -> next week)
+      const exactNext = computeScheduleNextRunAt(
+        {
+          kind: "cron",
+          cronExpr: "30 9 * * 1",
+          intervalMinutes: 60,
+          timezone: "Asia/Shanghai",
+        },
+        { nowMs: Date.parse("2026-12-21T01:30:00.000Z") },
+      );
+      expect(exactNext).toBe("2026-12-28T09:30:00+08:00");
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

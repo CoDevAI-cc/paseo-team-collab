@@ -227,6 +227,7 @@ export const BotScheduleSchema = z.object({
   kind: BotScheduleKindSchema.catch("interval").default("interval"),
   intervalMinutes: z.number().int().min(5).max(10080).catch(60).default(60),
   cronExpr: z.string().trim().max(120).optional(),
+  timezone: z.string().trim().max(64).optional(),
   prompt: z.string().trim().min(1).max(4000),
   quietHoursStart: z.string().trim().regex(HHMM_REGEX).optional(),
   quietHoursEnd: z.string().trim().regex(HHMM_REGEX).optional(),
@@ -2419,7 +2420,125 @@ export function isValidSimpleCronExpr(expr: string): boolean {
   );
 }
 
-export function matchesSimpleCron(expr: string, date: Date): boolean {
+export interface SimpleCronDateParts {
+  minute: number;
+  hour: number;
+  dom: number;
+  month: number;
+  dow: number;
+}
+
+const WEEKDAY_SHORT_TO_DOW: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+export function isValidIanaTimeZone(timeZone: string): boolean {
+  const trimmed = timeZone.trim();
+  if (!trimmed) {
+    return false;
+  }
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveEffectiveTimeZone(timeZone?: string | null): string {
+  const trimmed = typeof timeZone === "string" ? timeZone.trim() : "";
+  if (trimmed) {
+    return trimmed;
+  }
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+}
+
+export function getCronDatePartsInTimeZone(date: Date, timeZone?: string): SimpleCronDateParts {
+  const trimmedTz = typeof timeZone === "string" ? timeZone.trim() : "";
+  if (!trimmedTz) {
+    return {
+      minute: date.getMinutes(),
+      hour: date.getHours(),
+      dom: date.getDate(),
+      month: date.getMonth() + 1,
+      dow: date.getDay(),
+    };
+  }
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: trimmedTz,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+    weekday: "short",
+  }).formatToParts(date);
+  let minute = 0;
+  let hour = 0;
+  let dom = 1;
+  let month = 1;
+  let dow = 0;
+  for (const part of parts) {
+    if (part.type === "minute") minute = Number(part.value);
+    else if (part.type === "hour") hour = Number(part.value) % 24;
+    else if (part.type === "day") dom = Number(part.value);
+    else if (part.type === "month") month = Number(part.value);
+    else if (part.type === "weekday") dow = WEEKDAY_SHORT_TO_DOW[part.value] ?? 0;
+  }
+  return { minute, hour, dom, month, dow };
+}
+
+export function formatIsoWithOffsetInTimeZone(ms: number, timeZone: string): string {
+  const date = new Date(ms);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).formatToParts(date);
+  let year = "1970";
+  let month = "01";
+  let day = "01";
+  let hour = "00";
+  let minute = "00";
+  let second = "00";
+  for (const part of parts) {
+    if (part.type === "year") year = part.value;
+    else if (part.type === "month") month = part.value;
+    else if (part.type === "day") day = part.value;
+    else if (part.type === "hour") hour = String(Number(part.value) % 24).padStart(2, "0");
+    else if (part.type === "minute") minute = part.value;
+    else if (part.type === "second") second = part.value;
+  }
+  const utcWallMs = Date.UTC(
+    Number(year),
+    Number(month) - 1,
+    Number(day),
+    Number(hour),
+    Number(minute),
+    Number(second),
+  );
+  const baseSecMs = Math.floor(ms / 1000) * 1000;
+  const offsetMinutes = Math.round((utcWallMs - baseSecMs) / 60_000);
+  const sign = offsetMinutes >= 0 ? "+" : "-";
+  const absMinutes = Math.abs(offsetMinutes);
+  const offsetHh = String(Math.floor(absMinutes / 60)).padStart(2, "0");
+  const offsetMm = String(absMinutes % 60).padStart(2, "0");
+  return `${year}-${month}-${day}T${hour}:${minute}:${second}${sign}${offsetHh}:${offsetMm}`;
+}
+
+export function matchesSimpleCronParts(expr: string, parts: SimpleCronDateParts): boolean {
   const fields = expr.trim().split(/\s+/);
   if (fields.length !== 5) {
     return false;
@@ -2428,20 +2547,58 @@ export function matchesSimpleCron(expr: string, date: Date): boolean {
   if (!minExpr || !hourExpr || !domExpr || !monExpr || !dowExpr) {
     return false;
   }
-  const minute = date.getMinutes();
-  const hour = date.getHours();
-  const dom = date.getDate();
-  const month = date.getMonth() + 1;
-  const dow = date.getDay();
   const normalizedDowExpr = dowExpr.replace(/\b7\b/g, "0");
 
   return (
-    matchCronField(minExpr, minute, 0, 59) &&
-    matchCronField(hourExpr, hour, 0, 23) &&
-    matchCronField(domExpr, dom, 1, 31) &&
-    matchCronField(monExpr, month, 1, 12) &&
-    matchCronField(normalizedDowExpr, dow, 0, 6)
+    matchCronField(minExpr, parts.minute, 0, 59) &&
+    matchCronField(hourExpr, parts.hour, 0, 23) &&
+    matchCronField(domExpr, parts.dom, 1, 31) &&
+    matchCronField(monExpr, parts.month, 1, 12) &&
+    matchCronField(normalizedDowExpr, parts.dow, 0, 6)
   );
+}
+
+export function matchesSimpleCron(expr: string, date: Date): boolean {
+  return matchesSimpleCronParts(expr, getCronDatePartsInTimeZone(date));
+}
+
+export function computeScheduleNextRunAt(
+  schedule: Pick<BotSchedule, "kind" | "cronExpr" | "intervalMinutes" | "timezone">,
+  options: { nowMs?: number; lastTriggerAt?: string | null } = {},
+): string | null {
+  const nowMs = options.nowMs ?? Date.now();
+  const effectiveTimeZone = resolveEffectiveTimeZone(schedule.timezone);
+  if (!isValidIanaTimeZone(effectiveTimeZone)) {
+    return null;
+  }
+
+  if (schedule.kind === "cron") {
+    const expr = schedule.cronExpr?.trim() ?? "";
+    if (!expr || !isValidSimpleCronExpr(expr)) {
+      return null;
+    }
+    const explicitTz = schedule.timezone?.trim() || undefined;
+    const firstNextMinuteMs = Math.floor(nowMs / 60_000) * 60_000 + 60_000;
+    for (let step = 0; step < 10_080; step += 1) {
+      const candidateMs = firstNextMinuteMs + step * 60_000;
+      const parts = getCronDatePartsInTimeZone(new Date(candidateMs), explicitTz);
+      if (matchesSimpleCronParts(expr, parts)) {
+        return formatIsoWithOffsetInTimeZone(candidateMs, effectiveTimeZone);
+      }
+    }
+    return null;
+  }
+
+  const lastIso = options.lastTriggerAt;
+  if (!lastIso) {
+    return null;
+  }
+  const lastMs = Date.parse(lastIso);
+  if (!Number.isFinite(lastMs)) {
+    return null;
+  }
+  const nextMs = lastMs + schedule.intervalMinutes * 60_000;
+  return formatIsoWithOffsetInTimeZone(nextMs, effectiveTimeZone);
 }
 
 function parseHHMMToMinutes(hhmm: string | undefined): number | null {
