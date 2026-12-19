@@ -53,6 +53,10 @@ const MANAGED_SESSION_ENV_KEYS = [
   "GH_TOKEN",
   "GITHUB_TOKEN",
   "GITEA_TOKEN",
+  "GITEA_INSTANCE_URL",
+  "GITEA_CLI_HOST",
+  "GITEA_CLI_USER",
+  "GITEA_CLI_CONFIG_DIR",
   "GITLAB_TOKEN",
   "GITLAB_HOST",
   "TEAM_COLLAB_OWNER_ID",
@@ -226,14 +230,50 @@ const GIT_FLAGS_WITH_VALUE = new Set([
   "--config-env",
 ]);
 
-const FORGE_CLI_FLAGS_WITH_VALUE = new Set([
+// Verified against `gt help environment` (v2.3.0): strictly exclude boolean flags (-y, --yes, --no-input, --debug, --interactive, -h, --help, --version)
+const GT_FLAGS_WITH_VALUE = new Set([
   "-R",
   "--repo",
+  "--host",
+  "--user",
+  "--sudo",
+  "--remote",
+  "--cwd",
+  "--json",
+  "-q",
+  "--jq",
+  "--template",
+  "--csv",
+]);
+
+// Verified against `tea --help` / `tea pr --help` (v0.16.0): strictly exclude boolean flags (--debug, --vvv, --comments, -h, --help, -v, --version)
+const TEA_FLAGS_WITH_VALUE = new Set([
+  "-r",
+  "--repo",
+  "-R",
+  "--remote",
   "-l",
   "--login",
-  "--hostname",
   "-o",
   "--output",
+  "-f",
+  "--fields",
+  "--state",
+  "-p",
+  "--page",
+  "--limit",
+  "--lm",
+]);
+
+// Verified against `gh --help` / `gh pr create --help` / `gh api --help`: strictly exclude boolean flags (--help, --version)
+const GH_FLAGS_WITH_VALUE = new Set([
+  "-R",
+  "--repo",
+  "--hostname",
+  "-q",
+  "--jq",
+  "-t",
+  "--template",
 ]);
 
 const SUDO_FLAGS_WITH_VALUE = new Set([
@@ -543,25 +583,52 @@ export function isProtectedGitWriteCommand(rawCommand: string, depth = 0): boole
       continue;
     }
 
-    if (bin === "gh" || bin === "tea") {
+    if (bin === "gh" || bin === "gt" || bin === "tea") {
+      let valueFlags: ReadonlySet<string>;
+      if (bin === "gt") {
+        valueFlags = GT_FLAGS_WITH_VALUE;
+      } else if (bin === "tea") {
+        valueFlags = TEA_FLAGS_WITH_VALUE;
+      } else {
+        valueFlags = GH_FLAGS_WITH_VALUE;
+      }
       const positional: string[] = [];
+      let endOfFlags = false;
       for (let i = 0; i < args.length; i += 1) {
         const a = args[i];
-        if (FORGE_CLI_FLAGS_WITH_VALUE.has(a)) {
-          i += 1;
+        if (!endOfFlags && a === "--") {
+          endOfFlags = true;
           continue;
         }
-        if (a.startsWith("-")) {
-          continue;
+        if (!endOfFlags) {
+          if (valueFlags.has(a)) {
+            i += 1;
+            continue;
+          }
+          if (a.startsWith("-")) {
+            continue;
+          }
         }
         positional.push(a.toLowerCase());
         if (positional.length >= 2) break;
       }
-      if (
-        positional.length >= 2 &&
-        (positional[0] === "pr" || positional[0] === "pull" || positional[0] === "pulls") &&
-        positional[1] === "create"
-      ) {
+      if (bin === "gt") {
+        if (
+          positional.length >= 2 &&
+          positional[0] === "pr" &&
+          (positional[1] === "create" || positional[1] === "new")
+        ) {
+          return true;
+        }
+      } else if (bin === "tea") {
+        if (
+          positional.length >= 2 &&
+          (positional[0] === "pr" || positional[0] === "pull" || positional[0] === "pulls") &&
+          positional[1] === "create"
+        ) {
+          return true;
+        }
+      } else if (positional.length >= 2 && positional[0] === "pr" && positional[1] === "create") {
         return true;
       }
     }
@@ -804,13 +871,13 @@ function buildUnclaimedGuardSystemPrompt(reason: "unclaimed" | "shared_main_chec
   if (reason === "shared_main_checkout") {
     return [
       "[Team Collab Guard] 当前工作区位于多人共享的本地 Git 主检出目录（Main Checkout），策略已禁止在主目录直接提交或推送。",
-      "严禁执行 `git commit`、`git push`、`gh pr create` 或 `tea pr create`。",
+      "严禁执行 `git commit`、`git push`、`gh pr create`、`gt pr create` 或 `tea pr create`。",
       "如需提交代码，请创建独立的 Git Worktree 工作区并认领成员身份，或在插件设置中显式开启 allowSharedLocalCheckoutCommit。",
     ].join("\n");
   }
   return [
     "[Team Collab Guard] 当前工作区尚未认领团队成员身份（Unclaimed）。",
-    "在完成身份绑定前，严禁执行 `git commit`、`git push`、`gh pr create` 或 `tea pr create`（只读命令如 `git status`、`git diff`、`git log` 可正常执行）。",
+    "在完成身份绑定前，严禁执行 `git commit`、`git push`、`gh pr create`、`gt pr create` 或 `tea pr create`（只读命令如 `git status`、`git diff`、`git log` 可正常执行）。",
     "请提示用户先在界面右上角成员选择器、输入框身份胶囊，或输入 `/iam <memberId>` 绑定归属成员后再执行提交与推送。",
   ].join("\n");
 }
@@ -818,7 +885,7 @@ function buildUnclaimedGuardSystemPrompt(reason: "unclaimed" | "shared_main_chec
 function buildMigratedGuardSystemPrompt(migratedTo: MigratedToMetadata): string {
   return [
     `[Team Collab Guard] 当前工作区已迁出至主机「${migratedTo.targetHostLabel}」的分支 \`${migratedTo.targetBranch}\`（工作区 ${migratedTo.targetWorkspaceId}），当前本地副本处于只读锁定态。`,
-    "严禁执行 `git commit`、`git push`、`gh pr create` 或 `tea pr create`。",
+    "严禁执行 `git commit`、`git push`、`gh pr create`、`gt pr create` 或 `tea pr create`。",
     "请前往目标主机继续开发；若目标主机已失联，可先在 Handoff 面板执行「强制本地解锁」后再恢复本地提交。",
   ].join("\n");
 }
@@ -2886,6 +2953,16 @@ export class AttributionGuard {
       const giteaEntry = pickPlatformToken("gitea");
       if (giteaEntry?.token) {
         nextEnv.GITEA_TOKEN = giteaEntry.token;
+        const effectiveGiteaUrl = this.gitConfigurator.resolveEffectiveGiteaUrl(
+          giteaEntry.serverUrl,
+          "gitea",
+        );
+        if (effectiveGiteaUrl) {
+          nextEnv.GITEA_INSTANCE_URL = effectiveGiteaUrl;
+        }
+      }
+      if (shims.gtConfigDir) {
+        nextEnv.GITEA_CLI_CONFIG_DIR = shims.gtConfigDir;
       }
 
       const gitlabEntry = pickPlatformToken("gitlab");
@@ -2895,12 +2972,11 @@ export class AttributionGuard {
           this.gitConfigurator.resolveEffectiveGiteaUrl(gitlabEntry.serverUrl, "gitlab") ??
           "https://gitlab.com";
       }
-      if (shims.teaShimDir) {
+      const shimDir = shims.cliShimDir ?? shims.teaShimDir;
+      if (shimDir) {
         const basePath = nextEnv.PATH || process.env.PATH || "";
         const parts = basePath.split(path.delimiter).filter(Boolean);
-        nextEnv.PATH = [shims.teaShimDir, ...parts.filter((p) => p !== shims.teaShimDir)].join(
-          path.delimiter,
-        );
+        nextEnv.PATH = [shimDir, ...parts.filter((p) => p !== shimDir)].join(path.delimiter);
       }
 
       if (
