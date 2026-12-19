@@ -65,6 +65,7 @@ import {
   resolveWorkspaceInteractionAtMs,
   resolveWorkspaceRunningState,
   resolveWorkspaceStatusBucket,
+  type SidebarGroupBy,
   type SidebarSortBy,
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
@@ -184,6 +185,7 @@ interface MeasurableView {
 
 export interface SidebarWorkspaceRowProps {
   item: SidebarWorkspaceItem;
+  groupBy?: SidebarGroupBy;
   sortBy?: SidebarSortBy;
   sectionId?: string;
   active: boolean;
@@ -343,6 +345,7 @@ export function useSharedClockNowMs(intervalMs: number, disabled = false): numbe
 
 export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   item,
+  groupBy,
   sortBy = "recent",
   sectionId = "",
   active,
@@ -1490,6 +1493,75 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     );
   }
 
+  let dispatchedBotBadgeNode: React.ReactNode = null;
+  const botAttribution = item.botAttribution;
+  if (botAttribution?.primaryBot) {
+    const primaryBot = botAttribution.primaryBot;
+    const otherCount = botAttribution.otherBots.length;
+    let botTint = theme.colors.foregroundMuted;
+    if (!primaryBot.isDeleted && primaryBot.color) {
+      botTint = resolveIdentityForeground(primaryBot.color, isDark);
+    }
+    if (groupBy === "bot") {
+      if (otherCount > 0) {
+        dispatchedBotBadgeNode = (
+          <View
+            accessibilityLabel={t("sidebarRow.otherBotsBadgeLabel", { count: otherCount })}
+            style={[
+              styles.inlinePillBadge,
+              styles.dispatchedBotPill,
+              {
+                backgroundColor: theme.colors.surface2,
+                borderColor: theme.colors.border,
+              },
+            ]}
+          >
+            <Icon name="Bot" size={metaIconSize} color={theme.colors.foregroundMuted} />
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.inlinePillText,
+                pillTextStyle,
+                { color: theme.colors.foregroundMuted },
+              ]}
+            >
+              {`+${otherCount}`}
+            </Text>
+          </View>
+        );
+      }
+    } else if (densityMode !== "compact") {
+      const displayBotName = primaryBot.shortName || primaryBot.name;
+      const labelText = otherCount > 0 ? `${displayBotName} +${otherCount}` : displayBotName;
+      dispatchedBotBadgeNode = (
+        <View
+          accessibilityLabel={
+            otherCount > 0
+              ? `${displayBotName} (${t("sidebarRow.otherBotsBadgeLabel", { count: otherCount })})`
+              : displayBotName
+          }
+          style={[
+            styles.inlinePillBadge,
+            styles.dispatchedBotPill,
+            {
+              backgroundColor: theme.colors.surface2,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <Icon name="Bot" size={metaIconSize} color={botTint} />
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="tail"
+            style={[styles.inlinePillText, pillTextStyle, { color: botTint }]}
+          >
+            {labelText}
+          </Text>
+        </View>
+      );
+    }
+  }
+
   let attributionBadgeNode: React.ReactNode = null;
   if (placements.owner !== "hidden") {
     if (item.owner) {
@@ -2222,6 +2294,11 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
     }
     if (attributionBadgeNode && placements.owner === targetLine) {
       nonLinkNodes.push(<React.Fragment key="owner">{attributionBadgeNode}</React.Fragment>);
+    }
+    if (dispatchedBotBadgeNode && ownerLine === targetLine) {
+      nonLinkNodes.push(
+        <React.Fragment key="dispatched-bot">{dispatchedBotBadgeNode}</React.Fragment>,
+      );
     }
     if (handoffAnnotationBadgeNode && ownerLine === targetLine) {
       nonLinkNodes.push(
@@ -4773,6 +4850,9 @@ const styles = StyleSheet.create({
   },
   disabledDim: {
     opacity: 0.5,
+  },
+  dispatchedBotPill: {
+    maxWidth: 112,
   },
   pressedDim: {
     opacity: 0.78,

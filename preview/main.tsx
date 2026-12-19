@@ -55,6 +55,15 @@ const activeBotParam = search.get("activeBot")?.trim() || null;
 const inspectorTabParam = search.get("inspectorTab")?.trim() || null;
 const graphTabParam = search.get("tab")?.trim() === "task_flow" ? "task_flow" : "topology";
 const graphRootTaskParam = search.get("rootTaskId")?.trim() || null;
+const groupByParam = search.get("groupBy")?.trim() || null;
+if (groupByParam === "bot") {
+  const storage = (
+    Reflect.get(globalThis, "window") as {
+      localStorage?: { setItem(k: string, v: string): void };
+    }
+  )?.localStorage;
+  storage?.setItem("team-collab.sidebar-prefs.v1", JSON.stringify({ groupBy: "bot" }));
+}
 if (activeBotParam) {
   const matchedBot = SHOWCASE_BOTS.find((item) => item.bot.id === activeBotParam);
   if (matchedBot) {

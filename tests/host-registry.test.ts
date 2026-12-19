@@ -3430,4 +3430,174 @@ describe("federated cross-host observability aggregation & mixed-version fallbac
       reg.dispose();
     }
   });
+
+  it("merges partial workspaceBots, keys in-flight full snapshots by actor, and drops out-of-order responses", async () => {
+    const makeBaseSnap = (
+      workspaceBots: TeamCollabSidebarSnapshotOutput["workspaceBots"],
+      botCatalog?: TeamCollabSidebarSnapshotOutput["botCatalog"],
+    ): TeamCollabSidebarSnapshotOutput => ({
+      hostId: "srv_bot_race",
+      members: [],
+      policies: { ...DEFAULT_TEAM_COLLAB_SETTINGS },
+      memberToday: [],
+      workspaceUsage: [],
+      workspaceGuards: [],
+      workspaceBots,
+      ...(botCatalog !== undefined ? { botCatalog } : {}),
+      labelColors: [],
+      savedViews: [],
+      memberPrefs: [],
+    });
+
+    let resolveAlice!: (snap: TeamCollabSidebarSnapshotOutput) => void;
+    let resolveBob!: (snap: TeamCollabSidebarSnapshotOutput) => void;
+    const callActors: Array<string | null | undefined> = [];
+
+    const reg = registerTeamCollabHost({
+      hostId: "srv_bot_race",
+      latestSnapshot: makeBaseSnap(
+        [
+          {
+            workspaceId: "ws_keep",
+            participants: [
+              {
+                botId: "keep-bot",
+                hasActiveAgent: false,
+                activeAgentLastActivityAt: null,
+                hasActiveTask: true,
+                activeTaskUpdatedAt: "2026-12-01T10:00:00.000Z",
+                firstSeenAt: "2026-12-01T09:00:00.000Z",
+                lastActivityAt: "2026-12-01T10:00:00.000Z",
+                isDeleted: false,
+              },
+            ],
+          },
+          {
+            workspaceId: "ws_replace",
+            participants: [
+              {
+                botId: "old-bot",
+                hasActiveAgent: false,
+                activeAgentLastActivityAt: null,
+                hasActiveTask: false,
+                activeTaskUpdatedAt: null,
+                firstSeenAt: "2026-12-01T08:00:00.000Z",
+                lastActivityAt: "2026-12-01T08:00:00.000Z",
+                isDeleted: false,
+              },
+            ],
+          },
+        ],
+        [
+          {
+            botId: "keep-bot",
+            name: "Keep Bot",
+            scope: "team",
+            ownerMemberId: "alice",
+          },
+        ],
+      ),
+      latestSnapshotActorKey: "alice",
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      assignWorkspace: async (wsId) => ({
+        workspaceId: wsId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async (wsIds, options) => {
+        callActors.push(options?.actorMemberId);
+        if (wsIds && wsIds.length > 0) {
+          return makeBaseSnap([
+            {
+              workspaceId: "ws_replace",
+              participants: [
+                {
+                  botId: "new-bot",
+                  hasActiveAgent: true,
+                  activeAgentLastActivityAt: "2026-12-01T12:00:00.000Z",
+                  hasActiveTask: false,
+                  activeTaskUpdatedAt: null,
+                  firstSeenAt: "2026-12-01T11:00:00.000Z",
+                  lastActivityAt: "2026-12-01T12:00:00.000Z",
+                  isDeleted: false,
+                },
+              ],
+            },
+          ]);
+        }
+        return new Promise<TeamCollabSidebarSnapshotOutput>((resolve) => {
+          if (options?.actorMemberId === "alice") {
+            resolveAlice = resolve;
+          } else {
+            resolveBob = resolve;
+          }
+        });
+      },
+    });
+
+    try {
+      // 1. Partial snapshot merges workspaceBots by workspaceId and preserves botCatalog
+      await reg.entry.fetchSnapshot(["ws_replace"], { actorMemberId: "alice" });
+      const afterPartial = getTeamCollabHostEntry("srv_bot_race")?.latestSnapshot;
+      expect(
+        afterPartial?.workspaceBots?.map((w) => [w.workspaceId, w.participants[0]?.botId]),
+      ).toEqual([
+        ["ws_keep", "keep-bot"],
+        ["ws_replace", "new-bot"],
+      ]);
+      expect(afterPartial?.botCatalog?.map((b) => b.botId)).toEqual(["keep-bot"]);
+
+      // 2. Concurrent fetches for alice and bob do NOT coalesce, and out-of-order alice reply is dropped
+      const pAlice = reg.entry.fetchSnapshot(undefined, { actorMemberId: "alice" });
+      const pBob = reg.entry.fetchSnapshot(undefined, { actorMemberId: "bob" });
+      expect(pAlice).not.toBe(pBob);
+      expect(callActors).toEqual(["alice", "alice", "bob"]);
+
+      // Bob finishes first (newer seq), then Alice finishes later (older seq)
+      resolveBob(
+        makeBaseSnap(
+          [
+            {
+              workspaceId: "ws_bob",
+              participants: [],
+            },
+          ],
+          [],
+        ),
+      );
+      await pBob;
+      expect(getTeamCollabHostEntry("srv_bot_race")?.latestSnapshotActorKey).toBe("bob");
+      expect(
+        getTeamCollabHostEntry("srv_bot_race")?.latestSnapshot?.workspaceBots?.map(
+          (w) => w.workspaceId,
+        ),
+      ).toEqual(["ws_bob"]);
+
+      resolveAlice(
+        makeBaseSnap(
+          [
+            {
+              workspaceId: "ws_stale_alice",
+              participants: [],
+            },
+          ],
+          [
+            {
+              botId: "alice-secret",
+              name: "Alice Secret",
+              scope: "personal",
+              ownerMemberId: "alice",
+            },
+          ],
+        ),
+      );
+      await pAlice;
+      expect(getTeamCollabHostEntry("srv_bot_race")?.latestSnapshotActorKey).toBe("bob");
+      expect(getTeamCollabHostEntry("srv_bot_race")?.latestSnapshot?.botCatalog).toEqual([]);
+    } finally {
+      reg.dispose();
+    }
+  });
 });

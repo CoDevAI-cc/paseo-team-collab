@@ -587,6 +587,7 @@ function normalizeBotWorkbenchUi(raw: unknown): BotWorkbenchUiPreferences {
 function isSidebarGroupBy(val: unknown): val is SidebarGroupBy {
   return (
     val === "owner" ||
+    val === "bot" ||
     val === "host" ||
     val === "project" ||
     val === "pr" ||

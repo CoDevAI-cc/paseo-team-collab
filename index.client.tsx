@@ -383,11 +383,11 @@ export default function contribute(client: PluginClientContext) {
       }
       return res;
     },
-    fetchSnapshot: async (workspaceIds) => {
-      const snap = await client.rpc(
-        teamCollabSidebarSnapshotRpc,
-        workspaceIds ? { workspaceIds } : {},
-      );
+    fetchSnapshot: async (workspaceIds, options) => {
+      const snap = await client.rpc(teamCollabSidebarSnapshotRpc, {
+        ...(workspaceIds ? { workspaceIds } : {}),
+        ...(options?.actorMemberId !== undefined ? { actorMemberId: options.actorMemberId } : {}),
+      });
       if (snap.hostId) {
         publishResolvedHostId(snap.hostId);
       }

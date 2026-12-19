@@ -1,3 +1,5 @@
+import React, { act } from "react";
+import TestRenderer from "react-test-renderer";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,6 +26,7 @@ import {
   saveCrossHostWorkspaceNote,
   sidebarWorkspaceItemsEqual,
   syncWatchedHostIds,
+  usePeriodicHostSnapshotRefresh,
   WORKSPACE_LIST_PAGE_LIMIT,
   type RemoteWorkspaceHostClient,
   type RemoteWorkspaceListPage,
@@ -40,6 +43,7 @@ import {
 } from "../client/web.js";
 import {
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
   type SavedSidebarView,
   type SidebarFacetFilters,
@@ -2668,5 +2672,189 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
       lastInteractionAtMs: Date.parse("2026-12-01T11:00:00.000Z"),
     };
     expect(sidebarWorkspaceItemsEqual(item, updatedInteractionItem)).toBe(false);
+  });
+
+  it("merges dual-source botAttribution with legacy host fallback and fail-closed personal bot privacy", () => {
+    const metadataBot = {
+      botId: "release-bot",
+      botName: "Release Bot",
+      botShortName: "Rel",
+      botScope: "team" as const,
+      ownerMemberId: "alice",
+      teamSlug: "release",
+      dispatchedAt: "2026-12-01T08:00:00.000Z",
+      source: "create_workspace" as const,
+    };
+
+    // Dual-source merge: active SQLite participant overrides initial metadata bot as primary
+    const merged = buildSidebarWorkspaceItem({
+      hostId: "srv_m4",
+      workspaceId: "ws_dual",
+      hostName: "m4",
+      teamCollabEnabledOnHost: true,
+      projected: null,
+      liveRemote: makeWorkspaceEntry("ws_dual", {
+        metadata: {
+          [TEAM_COLLAB_OWNER_META_KEY]: {
+            id: "alice",
+            name: "Alice",
+            email: "alice@acme.example",
+            kind: "member",
+            assignedAt: "2026-12-01T08:00:00.000Z",
+          },
+          [TEAM_COLLAB_DISPATCHED_BOT_META_KEY]: metadataBot,
+        },
+      }),
+      projectNameOverride: "app",
+      agentInfo: null,
+      usage: null,
+      hostPolicies: { ...DEFAULT_TEAM_COLLAB_SETTINGS },
+      baseGuard: null,
+      baseTriage: null,
+      wsHandoff: null,
+      wsBudget: null,
+      serverBotBrief: {
+        workspaceId: "ws_dual",
+        participants: [
+          {
+            botId: "qa-bot",
+            botName: "QA Bot",
+            botShortName: "QA",
+            color: "emerald",
+            hasActiveAgent: true,
+            activeAgentLastActivityAt: "2026-12-01T10:00:00.000Z",
+            hasActiveTask: false,
+            activeTaskUpdatedAt: null,
+            firstSeenAt: "2026-12-01T09:00:00.000Z",
+            lastActivityAt: "2026-12-01T10:00:00.000Z",
+            isDeleted: false,
+          },
+          {
+            botId: "alice-private",
+            botName: "Alice Private",
+            hasActiveAgent: true,
+            activeAgentLastActivityAt: "2026-12-01T11:00:00.000Z",
+            hasActiveTask: false,
+            activeTaskUpdatedAt: null,
+            firstSeenAt: "2026-12-01T09:30:00.000Z",
+            lastActivityAt: "2026-12-01T11:00:00.000Z",
+            isDeleted: false,
+          },
+        ],
+      },
+      botCatalogById: new Map([
+        [
+          "qa-bot",
+          {
+            botId: "qa-bot",
+            name: "QA Bot",
+            shortName: "QA",
+            color: "emerald",
+            scope: "team",
+            ownerMemberId: "alice",
+            teamSlug: "release",
+          },
+        ],
+        [
+          "alice-private",
+          {
+            botId: "alice-private",
+            name: "Alice Private",
+            scope: "personal",
+            ownerMemberId: "alice",
+            teamSlug: null,
+          },
+        ],
+      ]),
+      botCatalogKnown: true,
+      actingMemberId: "carol",
+      actingMemberTeams: ["release"],
+      pinned: false,
+    });
+    expect(merged.botAttribution?.primaryBotId).toBe("qa-bot");
+    expect(merged.botAttribution?.otherBots.map((b) => b.botId)).toEqual(["release-bot"]);
+
+    // Legacy host (no serverBotBrief, unknown catalog) falls back to metadata
+    const legacy = buildSidebarWorkspaceItem({
+      hostId: "srv_old",
+      workspaceId: "ws_legacy",
+      hostName: "old",
+      teamCollabEnabledOnHost: true,
+      projected: null,
+      liveRemote: makeWorkspaceEntry("ws_legacy", {
+        metadata: { [TEAM_COLLAB_DISPATCHED_BOT_META_KEY]: metadataBot },
+      }),
+      projectNameOverride: "app",
+      agentInfo: null,
+      usage: null,
+      hostPolicies: { ...DEFAULT_TEAM_COLLAB_SETTINGS },
+      baseGuard: null,
+      baseTriage: null,
+      wsHandoff: null,
+      wsBudget: null,
+      serverBotBrief: null,
+      botCatalogById: null,
+      botCatalogKnown: false,
+      actingMemberId: "carol",
+      actingMemberTeams: ["release"],
+      pinned: false,
+    });
+    expect(legacy.botAttribution?.primaryBotId).toBe("release-bot");
+  });
+
+  it("H3 refreshes host snapshots immediately when actingMemberId changes", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const fetchCalls: Array<string | null | undefined> = [];
+    const baseSnap = {
+      hostId: "srv_h3",
+      members: [],
+      policies: { ...DEFAULT_TEAM_COLLAB_SETTINGS },
+      memberToday: [],
+      workspaceUsage: [],
+      workspaceGuards: [],
+      labelColors: [],
+      savedViews: [],
+      memberPrefs: [],
+    };
+    const reg = registerTeamCollabHost({
+      hostId: "srv_h3",
+      latestSnapshot: baseSnap,
+      latestSnapshotActorKey: "alice",
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      assignWorkspace: async (wsId) => ({
+        workspaceId: wsId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async (_ids, options) => {
+        fetchCalls.push(options?.actorMemberId);
+        return baseSnap;
+      },
+    });
+
+    function Probe({ actor }: { actor: string | null }) {
+      usePeriodicHostSnapshotRefresh(30_000, actor);
+      return null;
+    }
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(Probe, { actor: "alice" }));
+      });
+      expect(fetchCalls).toEqual([]);
+
+      await act(async () => {
+        renderer.update(React.createElement(Probe, { actor: "bob" }));
+      });
+      expect(fetchCalls).toEqual(["bob"]);
+    } finally {
+      await act(async () => {
+        renderer?.unmount();
+      });
+      reg.dispose();
+    }
   });
 });

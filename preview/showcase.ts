@@ -1,8 +1,10 @@
 // 100% fictional Acme Corp engineering team showcase data for README & Registry screenshots.
 // Never put real hostnames, repository URLs, developer emails, paths, or tokens in this file.
 import {
+  canMemberViewBot,
   computeTaskFlowDagLayers,
   filterTopologyEdgesByHistoryToggle,
+  TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
   type BotGraphTaskFlowEdge,
   type BotGraphTaskFlowLane,
   type BotGraphTaskFlowNode,
@@ -19,6 +21,7 @@ import {
   HandoffEvent,
   RosterMemberStatus,
   SavedSidebarView,
+  type SidebarBotCatalogEntry,
   TeamCollabAuditQueryOutput,
   TeamCollabBotsBrainReadOutput,
   TeamCollabHandoffCrossHostProbeOutput,
@@ -28,6 +31,7 @@ import {
   TeamCollabUsageQueryOutput,
   TeamMemberProfile,
   TriageItem,
+  type WorkspaceBotSummaryBrief,
   WorkspaceHandoffBrief,
 } from "../shared/contracts";
 
@@ -183,6 +187,17 @@ export const SHOWCASE_WORKSPACES = [
         kind: "member",
         assignedAt: agoIso(170),
       },
+      [TEAM_COLLAB_DISPATCHED_BOT_META_KEY]: {
+        botId: "release-conductor",
+        botName: "Release Conductor",
+        botShortName: "Conductor",
+        botScope: "team",
+        ownerMemberId: "alice",
+        teamSlug: null,
+        originHostId: "mac-studio-01",
+        dispatchedAt: agoIso(165),
+        source: "create_workspace",
+      },
       "team-collab.note": "Need QA pass on Safari payment sheet retry edge case",
       "team-collab.icon": "Rocket",
       "team-collab.color": "violet",
@@ -221,6 +236,17 @@ export const SHOWCASE_WORKSPACES = [
         email: "bob@acme.example",
         kind: "member",
         assignedAt: agoIso(310),
+      },
+      [TEAM_COLLAB_DISPATCHED_BOT_META_KEY]: {
+        botId: "ops-sentinel",
+        botName: "Ops Sentinel",
+        botShortName: "Ops",
+        botScope: "team",
+        ownerMemberId: "bob",
+        teamSlug: "infra",
+        originHostId: "linux-runner-eu",
+        dispatchedAt: agoIso(305),
+        source: "dispatch",
       },
       "team-collab.note": "Redis Lua CAS lock script ready; awaiting migration approval",
       "team-collab.icon": "Database",
@@ -842,7 +868,99 @@ export const SHOWCASE_SAVED_VIEWS: SavedSidebarView[] = [
     updatedAt: agoIso(120),
     deletedAt: null,
   },
+  {
+    id: "sv-bot-dispatches",
+    name: "Bot Dispatches",
+    query: "",
+    quickFilter: "bot",
+    groupBy: "bot",
+    facets: {
+      statuses: [],
+      hostIds: [],
+      projectKeys: [],
+      labels: [],
+      prStates: [],
+      botIds: [],
+    },
+    updatedAt: agoIso(30),
+    deletedAt: null,
+  },
 ];
+
+export const SHOWCASE_WORKSPACE_BOTS: Record<string, WorkspaceBotSummaryBrief[]> = {
+  "mac-studio-01": [
+    {
+      workspaceId: "ws-apple-pay",
+      participants: [
+        {
+          botId: "release-conductor",
+          botName: "Release Conductor",
+          botShortName: "Conductor",
+          color: "indigo",
+          hasActiveAgent: true,
+          activeAgentLastActivityAt: agoIso(4),
+          hasActiveTask: true,
+          activeTaskUpdatedAt: agoIso(5),
+          firstSeenAt: agoIso(165),
+          lastActivityAt: agoIso(4),
+          isDeleted: false,
+        },
+        {
+          botId: "qa-triage",
+          botName: "QA Triage",
+          botShortName: "QA",
+          color: "emerald",
+          hasActiveAgent: false,
+          activeAgentLastActivityAt: null,
+          hasActiveTask: false,
+          activeTaskUpdatedAt: null,
+          firstSeenAt: agoIso(90),
+          lastActivityAt: agoIso(25),
+          isDeleted: false,
+        },
+      ],
+    },
+    {
+      // Legacy SQLite-only workspace (no team-collab.dispatched-bot metadata)
+      workspaceId: "ws-jwt-rotation",
+      participants: [
+        {
+          botId: "qa-triage",
+          botName: "QA Triage",
+          botShortName: "QA",
+          color: "emerald",
+          hasActiveAgent: false,
+          activeAgentLastActivityAt: null,
+          hasActiveTask: true,
+          activeTaskUpdatedAt: agoIso(19),
+          firstSeenAt: agoIso(120),
+          lastActivityAt: agoIso(19),
+          isDeleted: false,
+        },
+      ],
+    },
+  ],
+  "linux-runner-eu": [
+    {
+      workspaceId: "ws-webhook-retry",
+      participants: [
+        {
+          botId: "ops-sentinel",
+          botName: "Ops Sentinel",
+          botShortName: "Ops",
+          color: "teal",
+          hasActiveAgent: false,
+          activeAgentLastActivityAt: null,
+          hasActiveTask: true,
+          activeTaskUpdatedAt: agoIso(9),
+          firstSeenAt: agoIso(305),
+          lastActivityAt: agoIso(9),
+          isDeleted: false,
+        },
+      ],
+    },
+  ],
+};
 
 export function buildShowcaseCrossHostProbe(hostId: string): TeamCollabHandoffCrossHostProbeOutput {
   return {
@@ -860,7 +978,30 @@ export function buildShowcaseCrossHostProbe(hostId: string): TeamCollabHandoffCr
   };
 }
 
-export function buildShowcaseSidebarSnapshot(hostId: string): TeamCollabSidebarSnapshotOutput {
+export function buildShowcaseSidebarSnapshot(
+  hostId: string,
+  actorMemberId: string | null = "alice",
+): TeamCollabSidebarSnapshotOutput {
+  const actorTeams = SHOWCASE_MEMBERS.find((m) => m.id === actorMemberId)?.teams ?? [];
+  const botCatalog: SidebarBotCatalogEntry[] = SHOWCASE_BOTS.filter(
+    (entry) => entry.hostId === hostId && canMemberViewBot(entry.bot, actorMemberId, actorTeams),
+  ).map((entry) => ({
+    botId: entry.bot.id,
+    name: entry.bot.name,
+    ...(entry.bot.shortName ? { shortName: entry.bot.shortName } : {}),
+    color: entry.bot.avatar.color,
+    scope: entry.bot.scope,
+    ownerMemberId: entry.bot.ownerMemberId,
+    teamSlug: entry.bot.teamSlug ?? null,
+    maintainerMemberIds: entry.bot.maintainerMemberIds,
+  }));
+  const visibleBotIds = new Set(botCatalog.map((b) => b.botId));
+  const workspaceBots: WorkspaceBotSummaryBrief[] = (SHOWCASE_WORKSPACE_BOTS[hostId] ?? [])
+    .map((entry) => ({
+      workspaceId: entry.workspaceId,
+      participants: entry.participants.filter((p) => visibleBotIds.has(p.botId)),
+    }))
+    .filter((entry) => entry.participants.length > 0);
   return {
     hostId,
     members: SHOWCASE_MEMBERS,
@@ -964,6 +1105,8 @@ export function buildShowcaseSidebarSnapshot(hostId: string): TeamCollabSidebarS
     workspaceGuards: [],
     budgetStatuses: SHOWCASE_BUDGETS[hostId] ?? [],
     handoffs: SHOWCASE_HANDOFF_BRIEFS[hostId] ?? [],
+    workspaceBots,
+    botCatalog,
     labelColors: [
       { name: "priority:p1", color: "red" },
       { name: "team:be", color: "sky" },

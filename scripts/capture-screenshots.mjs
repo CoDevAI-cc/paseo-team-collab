@@ -60,6 +60,18 @@ const VERIFY_SHOTS = [
     width: 340,
     height: 520,
   },
+  {
+    query: "view=sidebar&width=280&groupBy=bot",
+    file: "sidebar-280-bot-dark.png",
+    width: 340,
+    height: 620,
+  },
+  {
+    query: "view=sidebar&width=280&theme=light&groupBy=bot",
+    file: "sidebar-280-bot-light.png",
+    width: 340,
+    height: 620,
+  },
   { query: "view=bots", file: "bots-dark.png", width: 1280, height: 820 },
   { query: "view=bots&inspectorTab=tasks", file: "bots-tasks-dark.png", width: 1280, height: 820 },
   {

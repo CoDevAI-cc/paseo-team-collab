@@ -561,6 +561,7 @@ export function initShowcaseHostRegistry(): void {
     const entry: TeamCollabHostEntry = {
       hostId,
       latestSnapshot: snapshot,
+      latestSnapshotActorKey: "alice",
       assignWorkspace: async (workspaceId, memberId) => ({
         workspaceId,
         owner: memberId
@@ -575,7 +576,8 @@ export function initShowcaseHostRegistry(): void {
         gitConfigured: true,
         isWorktree: true,
       }),
-      fetchSnapshot: async () => snapshot,
+      fetchSnapshot: async (_workspaceIds, options) =>
+        buildShowcaseSidebarSnapshot(hostId, options?.actorMemberId ?? "alice"),
       saveSavedViews: async (views) => ({ savedViews: [...views] }),
       saveMemberPrefs: async (prefs) => {
         const merged = savePreviewMemberPrefs(hostId, prefs);

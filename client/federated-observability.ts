@@ -17,6 +17,7 @@ import {
   type MemberUsageSummary,
   type ModelUsageDetail,
   type RecentTurnRecord,
+  type SidebarBotCatalogEntry,
   type TeamCollabAuditExportInput,
   type TeamCollabAuditQueryInput,
   type TeamCollabTriageMarkReadInput,
@@ -32,6 +33,7 @@ import {
   type UsageExportFormat,
   type UsageExportScope,
   type UsageTotals,
+  type WorkspaceBotSummaryBrief,
   type WorkspaceHandoffBrief,
   type WorkspaceInteractionBrief,
   type WorkspaceUsageDetail,
@@ -92,6 +94,9 @@ export interface FederatedTriageResult {
   hostStatuses: FederatedHostStatus[];
   degradedHosts: FederatedHostStatus[];
   snapshotsByHost: Map<string, TeamCollabTriageSnapshotOutput>;
+  workspaceBotsByHost?: Map<string, Map<string, WorkspaceBotSummaryBrief>>;
+  botCatalogByHost?: Map<string, readonly SidebarBotCatalogEntry[]>;
+  actorKey?: string;
 }
 
 export interface FederatedRecentTurnRecord extends RecentTurnRecord {
@@ -581,6 +586,9 @@ export async function fetchFederatedTriageSnapshot(
   const hostStatuses: FederatedHostStatus[] = [];
   const degradedHosts: FederatedHostStatus[] = [];
   const snapshotsByHost = new Map<string, TeamCollabTriageSnapshotOutput>();
+  const workspaceBotsByHost = new Map<string, Map<string, WorkspaceBotSummaryBrief>>();
+  const botCatalogByHost = new Map<string, readonly SidebarBotCatalogEntry[]>();
+  const currentActorKey = (memberId ?? "").trim().toLowerCase();
   const totals = emptyTriageCounts();
 
   const tasks = targets.map(async (entry, idx) => {
@@ -740,6 +748,15 @@ export async function fetchFederatedTriageSnapshot(
     }
     if (res.snapshot) {
       snapshotsByHost.set(res.status.hostId, res.snapshot);
+      if (res.snapshot.workspaceBots !== undefined) {
+        workspaceBotsByHost.set(
+          res.status.hostId,
+          new Map(res.snapshot.workspaceBots.map((b) => [b.workspaceId, b])),
+        );
+      }
+      if (res.snapshot.botCatalog !== undefined) {
+        botCatalogByHost.set(res.status.hostId, res.snapshot.botCatalog);
+      }
     }
     allItems.push(...res.items);
     allHandoffs.push(...res.handoffs);
@@ -786,6 +803,9 @@ export async function fetchFederatedTriageSnapshot(
     hostStatuses,
     degradedHosts,
     snapshotsByHost,
+    workspaceBotsByHost,
+    botCatalogByHost,
+    actorKey: currentActorKey,
   };
 }
 
