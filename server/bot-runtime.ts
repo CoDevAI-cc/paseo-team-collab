@@ -42,6 +42,7 @@ import {
   getBotStarterTemplate,
   getDefaultAgentsMarkdown,
   isBotThreadPlaceholderTitle,
+  isValidIanaTimeZone,
   isValidSimpleCronExpr,
   makeBotDockKey,
   parseManagedBotMetadata,
@@ -399,13 +400,21 @@ export class BotRuntime {
   }
 
   private assertValidSchedules(
-    schedules?: ReadonlyArray<{ id: string; kind: string; cronExpr?: string }>,
+    schedules?: ReadonlyArray<{ id: string; kind: string; cronExpr?: string; timezone?: string }>,
   ): void {
     for (const sched of schedules ?? []) {
       if (sched.kind === "cron") {
         const expr = sched.cronExpr?.trim() ?? "";
         if (!expr || !isValidSimpleCronExpr(expr)) {
           throw new Error(`Invalid 5-field cron expression '${expr}' for schedule '${sched.id}'`);
+        }
+      }
+      if (sched.timezone !== undefined) {
+        const tz = sched.timezone.trim();
+        if (!tz || !isValidIanaTimeZone(tz)) {
+          throw new Error(
+            `Invalid IANA timezone '${sched.timezone}' for schedule '${sched.id}'. Expected a valid IANA time zone name such as 'Asia/Shanghai' or 'UTC'.`,
+          );
         }
       }
     }

@@ -8,8 +8,8 @@
 ## 周级七步作业规程
 
 1. **采集**
-   - 调用 `bot_triage_summary`、`bot_recent_work_digest(days=7, maxItems=200, includeBotTurns=true)`、`bot_usage_summary(days=7, groupBy="bot")`、`bot_usage_turns(days=7, failedOnly=true)`、`bot_usage_turns(days=7, minCostUsd=0.05, limit=200)`、`bot_audit_recent(limit=200)` 拉取本周异常、按 bot/模型维度的用量汇总与按成本排序的原始 turn 明细。
-   - 仅当需要核查委派或触发运行状态（`bot_delegations`、`bot_trigger_runs`）时，以只读方式查询数据目录（默认为 `~/.paseo/plugin-data/team-collab/`，若设置 `PASEO_HOME` 则在其下 `plugin-data/team-collab/`）下的 `bots/bots.sqlite`。
+   - 调用 `bot_triage_summary`、`bot_recent_work_digest(days=7, maxItems=200, includeBotTurns=true)`、`bot_usage_summary(days=7, groupBy="bot")`、`bot_usage_turns(days=7, failedOnly=true, limit=200)`、`bot_usage_turns(days=7, minCostUsd=0.05, limit=200)`、`bot_audit_recent(limit=200)` 拉取本周异常、按 bot/模型维度的用量汇总与按成本排序的原始 turn 明细（含 `toolCallCount`、`cachedInputTokens`、`nudgeKind`）。
+   - 上述内置只读工具为主采集链路；仅当需要核查委派或触发运行状态（`bot_delegations`、`bot_trigger_runs`）或按 `agent_id` 做精确 SQL 聚合补充时，以只读方式查询数据目录（默认为 `~/.paseo/plugin-data/team-collab/`，若设置 `PASEO_HOME` 则在其下 `plugin-data/team-collab/`）下的 `bots/bots.sqlite` 或 `usage.sqlite`。
    - 产出：原始失败、用户纠正、护栏拦截与高耗样本集。
 
 2. **诊断**
@@ -24,7 +24,7 @@
 
 4. **回归**
    - 调用 `bot_skill_read(skillId="regression-eval")` 及参考文档 `references/regression-set.md`、`references/checkers.md`。
-   - 调用 `bot_dispatch_agent(action="create")` 将回归集逐条派发执行（前台推进，默认 `provider="antigravity/gemini-pro-orchestrator-neon"`），同时跑完 baseline 与候选变体，按 checkers 逐条验算。
+   - 调用 `bot_dispatch_agent(action="create")` 将回归集逐条派发执行（前台推进；默认省略 `provider` 沿用当前 Bot/宿主默认模型，或传入调用方显式指定的 `<provider>/<model>`），同时跑完 baseline 与候选变体，按 checkers 逐条验算。
    - 产出：Baseline vs 候选分数表（合格率、平均工具调用数、平均轮次、token 成本）。
 
 5. **选型**

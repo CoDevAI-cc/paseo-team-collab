@@ -4470,4 +4470,89 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(memoryStore.getThread(thr5.threadId)?.isPrimary).toBe(true);
     expect(botStore.getBot(teamBot.id)?.primaryAgentId).toBe(thr5.agentId);
   });
+
+  it("rejects invalid schedule timezone values in createBot and updateBot without mutating store", async () => {
+    const mockPaseo = {
+      providers: { snapshot: async () => ({ providers: [] }) },
+      workspaces: { list: async () => ({ entries: [] }) },
+      agents: { create: async () => ({ id: "ag_tz_unused" }) },
+    } as unknown as PluginHookContext["paseo"];
+
+    for (const badTz of ["Mars/Olympus", ""]) {
+      await expect(
+        runtime.createBot(
+          {
+            id: "bad-tz-create",
+            name: "Bad TZ",
+            templateId: "ops",
+            scope: "team",
+            actorMemberId: "jerry",
+            schedules: [
+              {
+                id: "s1",
+                name: "S1",
+                kind: "cron",
+                intervalMinutes: 60,
+                cronExpr: "0 9 * * *",
+                timezone: badTz,
+                prompt: "Check",
+                enabled: true,
+              },
+            ],
+          },
+          mockPaseo,
+        ),
+      ).rejects.toThrow(/Invalid IANA timezone/);
+      expect(botStore.getBot("bad-tz-create")).toBeNull();
+    }
+
+    await runtime.createBot(
+      {
+        id: "valid-tz-bot",
+        name: "Valid TZ",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "s1",
+            name: "S1",
+            kind: "cron",
+            intervalMinutes: 60,
+            cronExpr: "0 9 * * *",
+            timezone: "Asia/Shanghai",
+            prompt: "Original",
+            enabled: true,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+
+    for (const badTz of ["Mars/Olympus", ""]) {
+      await expect(
+        runtime.updateBot(
+          {
+            botId: "valid-tz-bot",
+            actorMemberId: "jerry",
+            schedules: [
+              {
+                id: "s1",
+                name: "S1",
+                kind: "cron",
+                intervalMinutes: 60,
+                cronExpr: "0 9 * * *",
+                timezone: badTz,
+                prompt: "Mutated",
+                enabled: true,
+              },
+            ],
+          },
+          mockPaseo,
+        ),
+      ).rejects.toThrow(/Invalid IANA timezone/);
+      expect(botStore.getBot("valid-tz-bot")?.schedules[0]?.timezone).toBe("Asia/Shanghai");
+      expect(botStore.getBot("valid-tz-bot")?.schedules[0]?.prompt).toBe("Original");
+    }
+  });
 });
