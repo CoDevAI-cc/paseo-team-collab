@@ -76,6 +76,6 @@
 
 ## 验收门禁（G1–G3）
 
-- [ ] **G1 全量自动化门禁**：运行 `npm run check:agent`（typecheck + `oxlint --deny-warnings` + `oxfmt --check` + 全量 Vitest + Vite preview build + `npm pack --dry-run`）全部通过。
-- [ ] **G2 真实浏览器视觉回归**：运行 `npm run preview:verify`，确认 280px Dark/Light 侧栏与设置页/Workbench 零 console 报错。
+- [x] **G1 全量自动化门禁**：运行 `npm run check:agent`（typecheck + `oxlint --deny-warnings` + `oxfmt --check` + 全量 Vitest + Vite preview build + `npm pack --dry-run`）全部通过。
+- [x] **G2 真实浏览器视觉回归**：运行 `npm run preview:verify`，确认 280px Dark/Light 侧栏与设置页/Workbench 零 console 报错。
 - [ ] **G3 真机只读冒烟与归档校验**：执行 `paseo plugin reload team-collab`，在认领工作区新开会话中运行 `gt auth status`（exit 0）与 `gt api user --jq '.login'`（exit 0，不打印 token）；核验 `shims/<memberId>/gt` 权限 `0700`、`xdg/<memberId>/gitea-cli/credentials/*.json` 权限 `0600`；完成后执行 `openspec archive gitea-cli-gt-migration` 与 `openspec validate --archived`。
