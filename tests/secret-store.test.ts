@@ -1,15 +1,17 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import contribute from "../index.server.js";
 import {
   computeGtCredentialFileHash,
   discoverHostAccounts,
+  discoverHostAccountsWithSecrets,
   discoverHostSshKeys,
   findHostTeaLoginByNameAsync,
   getDefaultHostGtConfigDirs,
+  readHostGitGlobalIdentity,
 } from "../server/host-discovery.js";
 import { maskSecret, SecretStore } from "../server/secret-store.js";
 import {
@@ -1832,7 +1834,7 @@ describe("SecretStore & maskSecret", () => {
       fakeGtBin,
       [
         "#!/bin/sh",
-        'if [ -n "${GITEA_TOKEN+SET}" ] || [ -n "${GITEA_INSTANCE_URL+SET}" ]; then',
+        'if [ -n "${GITEA_TOKEN+SET}" ] || [ -n "${GITEA_INSTANCE_URL+SET}" ] || [ -n "${GITEA_CLI_HOST+SET}" ] || [ -n "${GITEA_CLI_USER+SET}" ]; then',
         '  echo "env_leaked" >&2',
         "  exit 9",
         "fi",
@@ -1851,8 +1853,12 @@ describe("SecretStore & maskSecret", () => {
 
     const prevToken = process.env.GITEA_TOKEN;
     const prevHost = process.env.GITEA_INSTANCE_URL;
+    const prevCliHost = process.env.GITEA_CLI_HOST;
+    const prevCliUser = process.env.GITEA_CLI_USER;
     process.env.GITEA_TOKEN = "should_be_stripped";
     process.env.GITEA_INSTANCE_URL = "https://wrong.host";
+    process.env.GITEA_CLI_HOST = "https://wrong-cli.host";
+    process.env.GITEA_CLI_USER = "wrong_user";
     try {
       const startMs = Date.now();
       const accounts = await discoverHostAccounts({
@@ -1904,6 +1910,10 @@ describe("SecretStore & maskSecret", () => {
       else process.env.GITEA_TOKEN = prevToken;
       if (prevHost === undefined) delete process.env.GITEA_INSTANCE_URL;
       else process.env.GITEA_INSTANCE_URL = prevHost;
+      if (prevCliHost === undefined) delete process.env.GITEA_CLI_HOST;
+      else process.env.GITEA_CLI_HOST = prevCliHost;
+      if (prevCliUser === undefined) delete process.env.GITEA_CLI_USER;
+      else process.env.GITEA_CLI_USER = prevCliUser;
     }
 
     // Passing hostTeaConfigPaths: [] with neither homeDir nor hostGtConfigDirs must not scan host gt config
@@ -1934,5 +1944,125 @@ describe("SecretStore & maskSecret", () => {
     const storeSrc = fs.readFileSync(path.resolve("server/secret-store.ts"), "utf8");
     expect(discoverySrc).not.toContain("execFileSync");
     expect(storeSrc).not.toContain("execFileSync");
+  });
+
+  it("preserves already-resolved gt keyring tokens when another account exceeds the Stage A budget", async () => {
+    const gtConfigDir = path.join(tempDir, "gt-partial-cfg");
+    fs.mkdirSync(gtConfigDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(gtConfigDir, "hosts.yml"),
+      [
+        'version: "1"',
+        "hosts:",
+        "    https://git.partial.local:",
+        "        user: fastuser",
+        "        users:",
+        "            fastuser:",
+        "                auth_method: token",
+        "                credential_store: keyring",
+        "            slowuser:",
+        "                auth_method: token",
+        "                credential_store: keyring",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const accounts = await discoverHostAccountsWithSecrets({
+      hostGtConfigDirs: [gtConfigDir],
+      hostTeaConfigPaths: [],
+      timeoutMs: 120,
+      skipNetworkFetch: true,
+      gitGlobalIdentity: { name: null, email: null },
+      readGtTokenAsync: async ({ username, signal }) => {
+        if (username === "fastuser") {
+          return "gta_fast_partial_1234";
+        }
+        return new Promise<string | null>((resolve) => {
+          const timer = setTimeout(() => resolve("gta_slow_never_9999"), 2000);
+          signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve(null);
+            },
+            { once: true },
+          );
+        });
+      },
+    });
+
+    expect(accounts).toHaveLength(2);
+    const fast = accounts.find((a) => a.publicAccount.giteaUsername === "fastuser");
+    const slow = accounts.find((a) => a.publicAccount.giteaUsername === "slowuser");
+    expect(fast).toBeDefined();
+    expect(fast?.rawToken).toBe("gta_fast_partial_1234");
+    expect(fast?.publicAccount).toMatchObject({
+      hasToken: true,
+      tokenPreview: "••••1234",
+    });
+    expect(slow).toBeDefined();
+    expect(slow?.rawToken).toBeNull();
+    expect(slow?.publicAccount).toMatchObject({
+      hasToken: false,
+      tokenPreview: null,
+    });
+  });
+
+  it("skips Stage B without spawning git config or profile fetches when Stage A exhausts budget, and honors AbortSignal in readHostGitGlobalIdentity", async () => {
+    const gtConfigDir = path.join(tempDir, "gt-exhaust-cfg");
+    fs.mkdirSync(gtConfigDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(gtConfigDir, "hosts.yml"),
+      [
+        'version: "1"',
+        "hosts:",
+        "    https://git.exhaust.local:",
+        "        user: slowuser",
+        "        users:",
+        "            slowuser:",
+        "                auth_method: token",
+        "                credential_store: keyring",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const gitGlobalSpy = vi.fn(async () => ({
+      name: "Should Not Run",
+      email: "nope@example.com",
+    }));
+    const fetchProfileSpy = vi.fn(async () => null);
+
+    const accounts = await discoverHostAccounts({
+      hostGtConfigDirs: [gtConfigDir],
+      hostTeaConfigPaths: [],
+      timeoutMs: 80,
+      gitGlobalIdentity: gitGlobalSpy,
+      fetchUserProfile: fetchProfileSpy,
+      readGtTokenAsync: async ({ signal }) =>
+        new Promise<string | null>((resolve) => {
+          const timer = setTimeout(() => resolve("gta_slow_never_0000"), 2000);
+          signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve(null);
+            },
+            { once: true },
+          );
+        }),
+    });
+
+    expect(accounts).toHaveLength(1);
+    expect(gitGlobalSpy).toHaveBeenCalledTimes(0);
+    expect(fetchProfileSpy).toHaveBeenCalledTimes(0);
+
+    const ac = new AbortController();
+    ac.abort();
+    expect(await readHostGitGlobalIdentity({ signal: ac.signal })).toEqual({
+      name: null,
+      email: null,
+    });
   });
 });

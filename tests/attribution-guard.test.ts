@@ -335,6 +335,17 @@ describe("AttributionGuard & command classifier", () => {
     expect(isProtectedGitWriteCommand("env -u FOO git diff")).toBe(false);
   });
 
+  it("blocks gt combined short flags (pflag) with value-taking flag at tail or inline", () => {
+    expect(isProtectedGitWriteCommand("gt -yR org/repo pr create")).toBe(true);
+    expect(isProtectedGitWriteCommand("gt -yR org/repo pr new")).toBe(true);
+    expect(isProtectedGitWriteCommand("gt -yq '.number' pr create")).toBe(true);
+    expect(isProtectedGitWriteCommand("gt -yRorg/repo pr create")).toBe(true);
+    expect(isProtectedGitWriteCommand("gt -Rfooq pr create")).toBe(true);
+    expect(isProtectedGitWriteCommand("gt -yRfooq pr create")).toBe(true);
+    expect(isProtectedGitWriteCommand("gt -yR org/repo pr list")).toBe(false);
+    expect(isProtectedGitWriteCommand("gt -yq '.number' pr list")).toBe(false);
+  });
+
   it("converts main git checkout directory workspace creation into worktree, while skipping empty or non-git directories", async () => {
     const guard = new AttributionGuard({
       secretStore: store,

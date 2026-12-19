@@ -605,6 +605,17 @@ export function isProtectedGitWriteCommand(rawCommand: string, depth = 0): boole
             i += 1;
             continue;
           }
+          if (/^-[a-zA-Z]{2,}$/.test(a)) {
+            for (let k = 1; k < a.length; k += 1) {
+              if (valueFlags.has(`-${a[k]}`)) {
+                if (k === a.length - 1) {
+                  i += 1;
+                }
+                break;
+              }
+            }
+            continue;
+          }
           if (a.startsWith("-")) {
             continue;
           }

@@ -1084,6 +1084,41 @@ describe("GitConfigurator (real git init + git worktree)", () => {
       `CFG=${expectedGtDir} TOK= INST= HOST= ARGS=pr list -R secondary.gt.local/sub/org/repo`,
     );
 
+    // Attached no-space -R<host/owner/repo> also unsets foreign host and preserves same host
+    const diffAttachedRepoOut = execFileSync(
+      shims.gtShimBin!,
+      ["pr", "list", "-Rsecondary.gt.local/sub/org/repo"],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GITEA_TOKEN: "gta_frank_primary_1111",
+          GITEA_INSTANCE_URL: "https://primary.gt.local",
+          GITEA_CLI_HOST: "https://primary.gt.local",
+        },
+      },
+    ).trim();
+    expect(diffAttachedRepoOut).toBe(
+      `CFG=${expectedGtDir} TOK= INST= HOST= ARGS=pr list -Rsecondary.gt.local/sub/org/repo`,
+    );
+
+    const sameAttachedRepoOut = execFileSync(
+      shims.gtShimBin!,
+      ["pr", "list", "-Rprimary.gt.local/org/repo"],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GITEA_TOKEN: "gta_frank_primary_1111",
+          GITEA_INSTANCE_URL: "https://primary.gt.local",
+          GITEA_CLI_HOST: "https://primary.gt.local",
+        },
+      },
+    ).trim();
+    expect(sameAttachedRepoOut).toBe(
+      `CFG=${expectedGtDir} TOK=SET INST=SET HOST=SET ARGS=pr list -Rprimary.gt.local/org/repo`,
+    );
+
     // 2. Removing secondary instance prunes its stale credentials/<hash>.json file
     store.upsertMember(frank, {
       platformCredentials: [

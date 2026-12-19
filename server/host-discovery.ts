@@ -757,6 +757,7 @@ async function hydrateGtKeyringTokensAsync(
     excludeDataDir?: string;
     readGtTokenAsync?: ReadGtTokenAsyncFn;
     overallSignal?: AbortSignal;
+    onTimeout?: () => void;
   },
 ): Promise<ParsedTeaLogin[]> {
   const needsLookup = logins.some(
@@ -775,11 +776,12 @@ async function hydrateGtKeyringTokensAsync(
   const onOverallAbort = () => stageController.abort();
   options.overallSignal?.addEventListener("abort", onOverallAbort, { once: true });
   const perCallTimeout = Math.min(1500, options.budgetMs);
+  const hydrated: ParsedTeaLogin[] = [...logins];
 
   try {
-    return await withTimeout(
+    const resolved = await withTimeout(
       Promise.all(
-        logins.map(async (login) => {
+        logins.map(async (login, idx) => {
           if (
             login.source !== "gt" ||
             login.token ||
@@ -801,13 +803,20 @@ async function hydrateGtKeyringTokensAsync(
             timeoutMs: perCallTimeout,
             signal: stageController.signal,
           });
-          return token ? { ...login, token } : login;
+          if (token) {
+            hydrated[idx] = { ...login, token };
+          }
+          return hydrated[idx];
         }),
       ),
       options.budgetMs,
-      [...logins],
-      () => stageController.abort(),
+      hydrated,
+      () => {
+        options.onTimeout?.();
+        stageController.abort();
+      },
     );
+    return [...resolved];
   } finally {
     options.overallSignal?.removeEventListener("abort", onOverallAbort);
   }
@@ -1545,7 +1554,11 @@ function normalizeEmailLocalPart(raw: string): string {
 export async function readHostGitGlobalIdentity(options?: {
   timeoutMs?: number;
   gitConfigFile?: string;
+  signal?: AbortSignal;
 }): Promise<GitGlobalIdentity> {
+  if (options?.signal?.aborted) {
+    return { name: null, email: null };
+  }
   const timeoutMs = options?.timeoutMs ?? 1500;
   const scopeArgs = options?.gitConfigFile ? ["--file", options.gitConfigFile] : ["--global"];
 
@@ -1553,6 +1566,7 @@ export async function readHostGitGlobalIdentity(options?: {
     try {
       const { stdout } = await execFileAsync("git", ["config", ...scopeArgs, "--get", key], {
         timeout: timeoutMs,
+        signal: options?.signal,
         env: {
           ...process.env,
           GIT_TERMINAL_PROMPT: "0",
@@ -1795,12 +1809,16 @@ export async function discoverHostAccountsWithSecrets(
   const overallController = new AbortController();
 
   // Stage A: hydrate gt keyring tokens asynchronously within total budget (never synchronous)
+  let stageATimedOut = false;
   const gtLogins = await hydrateGtKeyringTokensAsync(gtLoginsRaw, {
     budgetMs,
     realGtBin: options?.realGtBin,
     excludeDataDir: options?.excludeDataDir,
     readGtTokenAsync: options?.readGtTokenAsync,
     overallSignal: overallController.signal,
+    onTimeout: () => {
+      stageATimedOut = true;
+    },
   });
 
   // Deduplication applies ONLY to discovery display and auto-seeding
@@ -1810,61 +1828,70 @@ export async function discoverHostAccountsWithSecrets(
     ...glabLogins,
     ...ghLogins,
   ]);
-  const remainingBudgetMs = Math.max(0, budgetMs - (Date.now() - startedAtMs));
+  const remainingBudgetMs = stageATimedOut ? 0 : Math.max(0, budgetMs - (Date.now() - startedAtMs));
 
-  const resolveGitGlobal = async (): Promise<GitGlobalIdentity> => {
-    if (options?.gitGlobalIdentity) {
-      if (typeof options.gitGlobalIdentity === "function") {
-        return options.gitGlobalIdentity();
+  let gitGlobal: GitGlobalIdentity = { name: null, email: null };
+  let apiProfiles: (GiteaUserProfileResponse | null)[] = allCliLogins.map(() => null);
+
+  if (remainingBudgetMs > 0) {
+    const resolveGitGlobal = async (): Promise<GitGlobalIdentity> => {
+      if (options?.gitGlobalIdentity) {
+        if (typeof options.gitGlobalIdentity === "function") {
+          return options.gitGlobalIdentity();
+        }
+        return options.gitGlobalIdentity;
       }
-      return options.gitGlobalIdentity;
-    }
-    return readHostGitGlobalIdentity({
-      timeoutMs: Math.max(100, Math.min(1500, remainingBudgetMs || budgetMs)),
-      gitConfigFile: options?.gitGlobalConfigPath,
-    });
-  };
+      return readHostGitGlobalIdentity({
+        timeoutMs: Math.min(1500, remainingBudgetMs),
+        gitConfigFile: options?.gitGlobalConfigPath,
+        signal: overallController.signal,
+      });
+    };
 
-  const fetchProfileFn: FetchGiteaUserProfileFn | null =
-    options?.skipNetworkFetch || options?.fetchUserProfile === null
-      ? null
-      : (options?.fetchUserProfile ?? defaultFetchGiteaUserProfile);
+    const fetchProfileFn: FetchGiteaUserProfileFn | null =
+      options?.skipNetworkFetch || options?.fetchUserProfile === null
+        ? null
+        : (options?.fetchUserProfile ?? defaultFetchGiteaUserProfile);
 
-  const [gitGlobal, apiProfiles] = await withTimeout(
-    Promise.all([
-      resolveGitGlobal().catch((): GitGlobalIdentity => ({ name: null, email: null })),
-      Promise.all(
-        allCliLogins.map(async (login) => {
-          const src = login.source ?? "tea";
-          const isGiteaSource = src === "gt" || src === "tea";
-          if (!isGiteaSource || !fetchProfileFn || !login.token || !login.giteaUrl) {
-            return null;
-          }
-          const reqController = new AbortController();
-          const onOverallAbort = () => reqController.abort();
-          overallController.signal.addEventListener("abort", onOverallAbort, { once: true });
-          try {
-            return await withTimeout(
-              fetchProfileFn({
-                baseUrl: login.giteaUrl,
-                token: login.token,
-                loginName: login.loginName,
-                signal: reqController.signal,
-              }).catch(() => null),
-              Math.max(100, Math.min(2000, remainingBudgetMs || budgetMs)),
-              null,
-              () => reqController.abort(),
-            );
-          } finally {
-            overallController.signal.removeEventListener("abort", onOverallAbort);
-          }
-        }),
-      ),
-    ]),
-    remainingBudgetMs,
-    [{ name: null, email: null }, allCliLogins.map(() => null)] as const,
-    () => overallController.abort(),
-  );
+    [gitGlobal, apiProfiles] = await withTimeout(
+      Promise.all([
+        resolveGitGlobal().catch((): GitGlobalIdentity => ({ name: null, email: null })),
+        Promise.all(
+          allCliLogins.map(async (login) => {
+            const src = login.source ?? "tea";
+            const isGiteaSource = src === "gt" || src === "tea";
+            if (!isGiteaSource || !fetchProfileFn || !login.token || !login.giteaUrl) {
+              return null;
+            }
+            const reqController = new AbortController();
+            const onOverallAbort = () => reqController.abort();
+            overallController.signal.addEventListener("abort", onOverallAbort, { once: true });
+            try {
+              return await withTimeout(
+                fetchProfileFn({
+                  baseUrl: login.giteaUrl,
+                  token: login.token,
+                  loginName: login.loginName,
+                  signal: reqController.signal,
+                }).catch(() => null),
+                Math.min(2000, remainingBudgetMs),
+                null,
+                () => reqController.abort(),
+              );
+            } finally {
+              overallController.signal.removeEventListener("abort", onOverallAbort);
+            }
+          }),
+        ),
+      ]),
+      remainingBudgetMs,
+      [{ name: null, email: null }, allCliLogins.map(() => null)] as [
+        GitGlobalIdentity,
+        (GiteaUserProfileResponse | null)[],
+      ],
+      () => overallController.abort(),
+    );
+  }
 
   const gitGlobalName = gitGlobal.name?.trim() || null;
   const gitGlobalEmail = isValidEmailAddress(gitGlobal.email) ? gitGlobal.email.trim() : null;
