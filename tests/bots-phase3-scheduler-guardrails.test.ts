@@ -999,9 +999,157 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
         { nowMs: Date.parse("2026-12-21T01:30:00.000Z") },
       );
       expect(exactNext).toBe("2026-12-28T09:30:00+08:00");
+
+      // Explicit null clears timezone back to host default
+      const clearedUpsert = await scheduleTool.execute(
+        {
+          action: "upsert",
+          scheduleId: "shanghai-mon",
+          timezone: null,
+          confirmed: true,
+        },
+        toolCtx,
+      );
+      expect(clearedUpsert.isError).toBeUndefined();
+      const clearedSc = clearedUpsert.structuredContent as {
+        effectiveTimezone: string;
+        schedule: { timezone?: string; effectiveTimezone: string };
+      };
+      expect(clearedSc.schedule.timezone).toBeUndefined();
+      expect(clearedSc.effectiveTimezone).toBe(
+        Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+      );
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("evaluates quiet hours in schedule.timezone, skips DST fall-back duplicates, and computes nextRunAt across DST and monthly crons", async () => {
+    const prevTz = process.env.TZ;
+    process.env.TZ = "UTC";
+    try {
+      // 2026-12-21T15:00Z = 15:00 UTC (active) = 23:00 Asia/Shanghai (within 22:00-08:00 quiet hours)
+      const probeDate = new Date("2026-12-21T15:00:00.000Z");
+      expect(isWithinQuietHours(probeDate, "22:00", "08:00", "Asia/Shanghai")).toBe(true);
+      expect(isWithinQuietHours(probeDate, "22:00", "08:00", "UTC")).toBe(false);
+      // Invalid timezone falls back to host local (UTC here)
+      expect(isWithinQuietHours(probeDate, "22:00", "08:00", "Mars/Olympus")).toBe(false);
+
+      await runtime.createBot(
+        {
+          id: "dst-tz-bot",
+          name: "DST TZ Bot",
+          templateId: "ops",
+          scope: "team",
+          actorMemberId: "jerry",
+          schedules: [
+            {
+              id: "shanghai-quiet",
+              name: "Shanghai Quiet",
+              kind: "cron",
+              intervalMinutes: 60,
+              cronExpr: "0 23 * * *",
+              timezone: "Asia/Shanghai",
+              quietHoursStart: "22:00",
+              quietHoursEnd: "08:00",
+              prompt: "Should be skipped in Shanghai quiet hours",
+              enabled: true,
+            },
+            {
+              id: "ny-dst-overlap",
+              name: "NY DST Overlap",
+              kind: "cron",
+              intervalMinutes: 60,
+              cronExpr: "30 1 * * 0",
+              timezone: "America/New_York",
+              prompt: "Run once at 01:30 local wall clock",
+              enabled: true,
+            },
+          ],
+        },
+        mockPaseo,
+      );
+
+      // Quiet hours evaluated in Asia/Shanghai (23:00 -> skipped even though UTC is 15:00)
+      const quietRuns = await scheduler.tick(mockPaseo, Date.parse("2026-12-21T15:00:00.000Z"));
+      expect(
+        quietRuns.some(
+          (r) => r.triggerId === "shanghai-quiet" && r.status === "skipped_quiet_hours",
+        ),
+      ).toBe(true);
+
+      // DST fall-back overlapping hour on 2026-11-01 in America/New_York:
+      // 05:30Z = 01:30 EDT (fires), 06:30Z = 01:30 EST (deduplicated by wall-clock minute key)
+      const firstFallBack = await scheduler.tick(mockPaseo, Date.parse("2026-11-01T05:30:00.000Z"));
+      expect(
+        firstFallBack.some((r) => r.triggerId === "ny-dst-overlap" && r.status === "queued"),
+      ).toBe(true);
+      const secondFallBack = await scheduler.tick(
+        mockPaseo,
+        Date.parse("2026-11-01T06:30:00.000Z"),
+      );
+      expect(secondFallBack.some((r) => r.triggerId === "ny-dst-overlap")).toBe(false);
+    } finally {
+      if (prevTz === undefined) {
+        delete process.env.TZ;
+      } else {
+        process.env.TZ = prevTz;
+      }
+    }
+
+    // DST fall-back week (> 10,080 minutes away due to 25h Sunday)
+    expect(
+      computeScheduleNextRunAt(
+        {
+          kind: "cron",
+          cronExpr: "30 9 * * 1",
+          intervalMinutes: 60,
+          timezone: "America/New_York",
+        },
+        { nowMs: Date.parse("2026-10-26T13:30:00.000Z") },
+      ),
+    ).toBe("2026-11-02T09:30:00-05:00");
+
+    // DST spring-forward missing hour (02:30 skipped on 2026-03-08 -> next valid 2026-03-09 02:30 EDT)
+    expect(
+      computeScheduleNextRunAt(
+        {
+          kind: "cron",
+          cronExpr: "30 2 * * *",
+          intervalMinutes: 60,
+          timezone: "America/New_York",
+        },
+        { nowMs: Date.parse("2026-03-08T06:00:00.000Z") },
+      ),
+    ).toBe("2026-03-09T02:30:00-04:00");
+
+    // Monthly cron across ~30 days
+    expect(
+      computeScheduleNextRunAt(
+        {
+          kind: "cron",
+          cronExpr: "0 9 1 * *",
+          intervalMinutes: 60,
+          timezone: "Asia/Shanghai",
+        },
+        { nowMs: Date.parse("2026-10-02T00:00:00.000Z") },
+      ),
+    ).toBe("2026-11-01T09:00:00+08:00");
+
+    // Impossible cron terminates cleanly with null via field-skipping
+    const t0 = performance.now();
+    expect(
+      computeScheduleNextRunAt(
+        {
+          kind: "cron",
+          cronExpr: "0 0 31 2 *",
+          intervalMinutes: 60,
+          timezone: "Asia/Shanghai",
+        },
+        { nowMs: Date.parse("2026-01-01T00:00:00.000Z") },
+      ),
+    ).toBeNull();
+    expect(performance.now() - t0).toBeLessThan(200);
   });
 
   it("automatically upgrades legacy periodic-learning prompts on tick() and triggerManualRun() while preserving custom prompts", async () => {

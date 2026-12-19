@@ -2936,4 +2936,106 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       reg.dispose();
     }
   });
+
+  it("preserves existing schedule timezone when overwriting a schedule with the same id in BotSkillsTriggersPanels", async () => {
+    resetTeamCollabHostRegistry();
+    const updateBotCalls: Array<Record<string, unknown>> = [];
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (wsId) => ({
+        workspaceId: wsId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      updateBot: async (input) => {
+        updateBotCalls.push(input as unknown as Record<string, unknown>);
+        return { ok: true, summary: SAMPLE_BOT_SUMMARY };
+      },
+    });
+    const collectLocalText = (node: ReactTestInstance): string =>
+      node.children.map((c) => (typeof c === "string" ? c : collectLocalText(c))).join(" ");
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(BotSkillsTriggersPanels, {
+            activeTab: "triggers",
+            theme: TEST_THEME,
+            hostEntry: reg.entry,
+            bot: {
+              ...SAMPLE_BOT_SUMMARY.bot,
+              schedules: [
+                {
+                  id: "weekly-audit",
+                  name: "Weekly Audit",
+                  kind: "cron",
+                  intervalMinutes: 1440,
+                  cronExpr: "0 9 * * 1",
+                  timezone: "Asia/Shanghai",
+                  prompt: "Old prompt",
+                  threadMode: "dedicated",
+                  enabled: true,
+                },
+              ],
+            },
+            actorMemberId: "jerry",
+            canEdit: true,
+            skills: [],
+            configuredSecretKeys: [],
+            recentRuns: [],
+            onRefreshBrain: async () => {},
+          }),
+        );
+      });
+
+      const findInputByPlaceholder = (placeholder: string) =>
+        renderer!.root.find(
+          (n) => typeof n.props?.onChangeText === "function" && n.props.placeholder === placeholder,
+        );
+
+      await act(async () => {
+        findInputByPlaceholder("bots.scheduleIdPlaceholder").props.onChangeText("weekly-audit");
+        findInputByPlaceholder("bots.scheduleNamePlaceholder").props.onChangeText(
+          "Weekly Audit Updated",
+        );
+        findInputByPlaceholder("bots.schedulePromptPlaceholder").props.onChangeText("New prompt");
+      });
+
+      const saveBtn = renderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => collectLocalText(n).includes("bots.addScheduleAction"));
+      expect(saveBtn).toBeDefined();
+      await act(async () => {
+        await saveBtn!.props.onPress();
+      });
+
+      expect(updateBotCalls).toHaveLength(1);
+      const savedSchedules = updateBotCalls[0]!.schedules as Array<{
+        id: string;
+        name: string;
+        timezone?: string;
+        prompt: string;
+      }>;
+      expect(savedSchedules).toEqual([
+        expect.objectContaining({
+          id: "weekly-audit",
+          name: "Weekly Audit Updated",
+          timezone: "Asia/Shanghai",
+          prompt: "New prompt",
+        }),
+      ]);
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+    }
+  });
 });
