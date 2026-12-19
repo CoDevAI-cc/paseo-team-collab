@@ -1727,7 +1727,12 @@ export function useProject<T>(
 }
 
 function createInitialDevicePrefsValues(): Record<string, unknown> {
+  const search = new URLSearchParams(getBrowserWindow()?.location?.search ?? "");
+  const groupByParam = search.get("groupBy")?.trim();
   return {
+    ...(groupByParam === "bot"
+      ? { "sidebar-device-prefs": { groupBy: "bot", defaultMemberId: "alice" } }
+      : {}),
     "team-collab": {
       soundAlerts: {
         shortTaskMaxMs: 30_000,
