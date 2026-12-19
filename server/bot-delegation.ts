@@ -11,6 +11,7 @@ import { z } from "zod";
 import {
   BotDelegationIntentSchema,
   BotIdSchema,
+  BotTaskIdSchema,
   canBotDelegateToTarget,
   canMemberViewBot,
   isManagedBotDirectory,
@@ -55,6 +56,7 @@ import type { BotNotifier } from "./bot-notifier.js";
 import { computeDelegationThreadId, type BotRuntime } from "./bot-runtime.js";
 import type { BotScheduler } from "./bot-scheduler.js";
 import type { BotStore } from "./bot-store.js";
+import type { BotTaskService } from "./bot-task-service.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
 type PaseoApi = PluginHookContext["paseo"];
@@ -63,6 +65,7 @@ export interface BotDelegationCoordinatorOptions {
   botStore: BotStore;
   memoryStore: BotMemoryStore;
   botRuntime: BotRuntime;
+  botTaskService?: BotTaskService;
   getScheduler: () => BotScheduler | null;
   usageLedger?: UsageLedger;
   attributionGuard?: AttributionGuard;
@@ -158,6 +161,7 @@ export class BotDelegationCoordinator {
   private readonly botStore: BotStore;
   private readonly memoryStore: BotMemoryStore;
   private readonly botRuntime: BotRuntime;
+  private readonly botTaskService?: BotTaskService;
   private readonly getScheduler: () => BotScheduler | null;
   private readonly usageLedger?: UsageLedger;
   private readonly attributionGuard?: AttributionGuard;
@@ -184,6 +188,7 @@ export class BotDelegationCoordinator {
     this.botStore = options.botStore;
     this.memoryStore = options.memoryStore;
     this.botRuntime = options.botRuntime;
+    this.botTaskService = options.botTaskService;
     this.getScheduler = options.getScheduler;
     this.usageLedger = options.usageLedger;
     this.attributionGuard = options.attributionGuard;
@@ -395,6 +400,7 @@ export class BotDelegationCoordinator {
     branch: string | null;
     cwd: string | null;
     delegationId: string;
+    taskId?: string | null;
     role: BotAttachmentRole;
     intent: BotDelegationIntent;
     task: string;
@@ -403,7 +409,7 @@ export class BotDelegationCoordinator {
     const callerLabel = params.callerTitle?.trim() || params.callerAgentId;
     const lines = [
       `[Delegated by Agent "${callerLabel}" (${params.callerAgentId})]`,
-      `Delegation ID: ${params.delegationId} | Intent: ${params.intent} | Role: ${params.role}`,
+      `Delegation ID: ${params.delegationId}${params.taskId ? ` | Task ID: ${params.taskId}` : ""} | Intent: ${params.intent} | Role: ${params.role}`,
       `Caller Workspace: ${params.workspaceName || params.callerWorkspaceId || "-"}`,
       `Project: ${params.projectName || "-"} | Branch: ${params.branch || "-"} | Directory: ${params.cwd || "-"}`,
       "Boundary: Work strictly with your own Bot tools, MCPs, memory, skills, and guardrails. Do NOT directly edit code files in the caller's directory unless explicitly requested via safe workspace inspection tools.",
@@ -448,6 +454,7 @@ export class BotDelegationCoordinator {
     const lines = [
       `[Bot Result · ${del.botName} (${del.botId})]`,
       `Delegation ID: ${del.delegationId}`,
+      ...(del.taskId ? [`Task ID: ${del.taskId}`] : []),
       `Thread ID: ${del.botThreadId}`,
       `Status: ${status}`,
     ];
@@ -1003,6 +1010,12 @@ export class BotDelegationCoordinator {
           .describe(
             "auto/sync wait briefly then fall back to async callback; async returns at once",
           ),
+        taskId: BotTaskIdSchema.optional().describe(
+          "Existing task ID to bind or spawn subtask from",
+        ),
+        parentTaskId: BotTaskIdSchema.optional().describe(
+          "Optional parent task ID when delegating a subtask across bots",
+        ),
         timeoutSec: z
           .number()
           .int()
@@ -1016,6 +1029,7 @@ export class BotDelegationCoordinator {
           isManagedBotMetadata(context.agent.metadata) || isManagedBotDirectory(context.agent.cwd);
 
         let bot: BotDefinition | null = null;
+        let callerBot: BotDefinition | null = null;
         let actorMemberId: string | null = null;
         let callerTitle: string | null = context.agent.title ?? null;
         let callerWorkspaceId: string | null = context.agent.workspaceId ?? null;
@@ -1067,6 +1081,7 @@ export class BotDelegationCoordinator {
           callerWorkspaceId = callerCtx.parentDel?.callerWorkspaceId ?? null;
           guardrailWorkspaceDir = null;
           botRole = resolveBotDefaultAttachmentRole(bot);
+          callerBot = callerCtx.callerBot;
           callerBotId = callerCtx.callerBot.id;
           nextDepth = check.nextDepth;
           nextChain = check.nextChain;
@@ -1199,6 +1214,22 @@ export class BotDelegationCoordinator {
         }
 
         const taskSummary = rawInput.task.trim().replace(/\s+/g, " ").slice(0, 240);
+        if (this.botTaskService && (rawInput.taskId || rawInput.parentTaskId)) {
+          try {
+            this.botTaskService.validateDelegationTaskRefs({
+              callerBot,
+              actorMemberId,
+              targetBotId: bot.id,
+              requestedTaskId: rawInput.taskId,
+              requestedParentTaskId: rawInput.parentTaskId,
+            });
+          } catch (err) {
+            return {
+              text: err instanceof Error ? err.message : String(err),
+              isError: true,
+            };
+          }
+        }
         const expectedThreadId = computeDelegationThreadId(bot.id, context.agent.id);
         let createdActualThreadId: string | null = null;
         this.pendingOpenContextByThreadId.set(expectedThreadId, {
@@ -1211,6 +1242,8 @@ export class BotDelegationCoordinator {
         let intent!: BotDelegationIntent;
         let delegationId!: string;
         let mode!: BotDelegationMode;
+        let taskId: string | null = null;
+        let taskAutoCreated = false;
         try {
           thread = await this.botRuntime.ensureDelegationThread({
             bot,
@@ -1294,6 +1327,47 @@ export class BotDelegationCoordinator {
           return { text: "Delegation creation aborted.", isError: true };
         }
 
+        if (this.botTaskService) {
+          try {
+            const taskRes = await this.botTaskService.ensureTaskForDelegation({
+              callerBot,
+              callerAgentId: context.agent.id,
+              targetBot: bot,
+              targetThreadId: thread.threadId,
+              targetAgentId: thread.agentId,
+              delegationId,
+              actorMemberId,
+              taskSummary,
+              requestedTaskId: rawInput.taskId,
+              requestedParentTaskId: rawInput.parentTaskId,
+              paseo: context.paseo as never,
+            });
+            taskId = taskRes.taskId;
+            taskAutoCreated = taskRes.autoCreated;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const failedAt = new Date().toISOString();
+            this.memoryStore.updateDelegationStatus(delegationId, {
+              status: "failed",
+              resultSummary: msg,
+              completedAt: failedAt,
+              updatedAt: failedAt,
+            });
+            this.memoryStore.claimDelegationDelivery(delegationId, failedAt);
+            this.markThreadSettledIfIdle(thread.threadId, thread.agentId, failedAt);
+            this.recordTriggerAudit({
+              botId: bot.id,
+              callerAgentId: context.agent.id,
+              status: "failed",
+              summary: `Delegation task binding failed: ${msg}`,
+            });
+            return {
+              text: `Failed to bind task for delegation to bot '${bot.id}': ${msg}`,
+              isError: true,
+            };
+          }
+        }
+
         let waiterPromise: Promise<
           SyncWaitEvent | { kind: "timeout" } | { kind: "aborted" }
         > | null = null;
@@ -1350,6 +1424,7 @@ export class BotDelegationCoordinator {
           branch: wsInfo.branch,
           cwd: wsInfo.cwd,
           delegationId,
+          taskId,
           role: botRole,
           intent,
           task: rawInput.task,
@@ -1419,9 +1494,10 @@ export class BotDelegationCoordinator {
 
         if (!waiterPromise) {
           return {
-            text: `Delegated task to ${bot.name} (${bot.id}) in thread '${thread.title}' (delegationId=${delegationId}, intent=${intent}). Running asynchronously; the result will be sent back here automatically when complete.`,
+            text: `Delegated task to ${bot.name} (${bot.id}) in thread '${thread.title}' (delegationId=${delegationId}${taskId ? `, taskId=${taskId}` : ""}, intent=${intent}). Running asynchronously; the result will be sent back here automatically when complete.`,
             structuredContent: {
               delegationId,
+              ...(taskId ? { taskId, taskAutoCreated } : {}),
               botId: bot.id,
               botName: bot.name,
               threadId: thread.threadId,
@@ -1439,10 +1515,11 @@ export class BotDelegationCoordinator {
           const summaryText = outcome.resultSummary?.trim() || "(no text output)";
           const verdictPart = outcome.verdict ? ` · verdict=${outcome.verdict.toUpperCase()}` : "";
           return {
-            text: `[Bot Result · ${bot.name} (${bot.id}) · status=${outcome.status}${verdictPart}]\n${summaryText}`,
+            text: `[Bot Result · ${bot.name} (${bot.id})${taskId ? ` · Task ID: ${taskId}` : ""} · status=${outcome.status}${verdictPart}]\n${summaryText}`,
             isError: isFailed,
             structuredContent: {
               delegationId,
+              ...(taskId ? { taskId, taskAutoCreated } : {}),
               botId: bot.id,
               botName: bot.name,
               threadId: thread.threadId,
@@ -1462,9 +1539,10 @@ export class BotDelegationCoordinator {
               : "waiting for user reply";
           const extra = outcome.resultSummary ? `\nBot note: ${outcome.resultSummary}` : "";
           return {
-            text: `Bot ${bot.name} (${bot.id}) is currently ${reasonLabel} in thread '${thread.title}' (delegationId=${delegationId}). Ask the user to respond in the Bots panel or Bot workbench; once resumed and completed, the final result will be delivered back here automatically.${extra}`,
+            text: `Bot ${bot.name} (${bot.id}) is currently ${reasonLabel} in thread '${thread.title}' (delegationId=${delegationId}${taskId ? `, taskId=${taskId}` : ""}). Ask the user to respond in the Bots panel or Bot workbench; once resumed and completed, the final result will be delivered back here automatically.${extra}`,
             structuredContent: {
               delegationId,
+              ...(taskId ? { taskId, taskAutoCreated } : {}),
               botId: bot.id,
               botName: bot.name,
               threadId: thread.threadId,
@@ -1477,9 +1555,10 @@ export class BotDelegationCoordinator {
         }
 
         return {
-          text: `Bot ${bot.name} (${bot.id}) is still working on delegationId=${delegationId} in thread '${thread.title}'. Continuing asynchronously; the result will be sent back here automatically when it finishes (or check via team_bot_delegation_status).`,
+          text: `Bot ${bot.name} (${bot.id}) is still working on delegationId=${delegationId}${taskId ? ` (taskId=${taskId})` : ""} in thread '${thread.title}'. Continuing asynchronously; the result will be sent back here automatically when it finishes (or check via team_bot_delegation_status).`,
           structuredContent: {
             delegationId,
+            ...(taskId ? { taskId, taskAutoCreated } : {}),
             botId: bot.id,
             botName: bot.name,
             threadId: thread.threadId,
@@ -1936,6 +2015,7 @@ export class BotDelegationCoordinator {
       completedAt: nowIso,
       updatedAt: nowIso,
     });
+    this.botTaskService?.notifyDelegationUpdated({ ...del, status: nextStatus }, nowIso);
     this.markThreadSettledIfIdle(del.botThreadId, del.botAgentId, nowIso);
     this.resumeAncestorsIfUnblocked(del, nowIso);
 
@@ -2044,6 +2124,7 @@ export class BotDelegationCoordinator {
       completedAt: nowIso,
       updatedAt: nowIso,
     });
+    this.botTaskService?.notifyDelegationUpdated({ ...record, status: "canceled" }, nowIso);
     this.markThreadSettledIfIdle(record.botThreadId, record.botAgentId, nowIso);
     this.resumeAncestorsIfUnblocked(record, nowIso);
     const waiter = this.syncWaiters.get(record.delegationId);

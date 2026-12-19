@@ -14,6 +14,7 @@ import {
   BotEvolutionTargetSchema,
   BotIdSchema,
   BotScheduleSchema,
+  BotTaskIdSchema,
   computeScheduleNextRunAt,
   getDefaultAgentsMarkdown,
   isInternalBotAgentRecord,
@@ -40,6 +41,7 @@ import {
   normalizeSkillReferenceRelPath,
   type BotStore,
 } from "./bot-store.js";
+import type { BotTaskService } from "./bot-task-service.js";
 import {
   addWorkspaceHandoffAnnotation as runSharedWorkspaceHandoffAnnotation,
   executeWorkspaceHandoff as runSharedWorkspaceHandoff,
@@ -55,6 +57,7 @@ export interface BotBuiltinToolsOptions {
   hostId: string;
   botStore?: BotStore;
   memoryStore?: BotMemoryStore;
+  botTaskService?: BotTaskService;
   usageLedger?: UsageLedger;
   triageMonitor?: TriageMonitor;
   attributionGuard?: AttributionGuard;
@@ -255,6 +258,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
     hostId,
     botStore,
     memoryStore,
+    botTaskService,
     usageLedger,
     triageMonitor,
     attributionGuard,
@@ -690,6 +694,8 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         prompt: z.string().trim().min(1).max(16384),
         title: z.string().trim().min(1).max(120).optional(),
         provider: z.string().trim().min(1).max(120).optional(),
+        taskId: BotTaskIdSchema.optional(),
+        taskTitle: z.string().trim().min(1).max(160).optional(),
         notifyOnComplete: z.boolean().default(true),
         confirmed: z.boolean().default(false),
       }),
@@ -698,6 +704,16 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         const gateErr = getConfirmGateError(liveBot, input.confirmed, botStore);
         if (gateErr) {
           return gateErr;
+        }
+        if (input.taskId && botTaskService) {
+          try {
+            botTaskService.assertBotCanBindTask(liveBot, input.taskId);
+          } catch (err) {
+            return {
+              text: err instanceof Error ? err.message : String(err),
+              isError: true,
+            };
+          }
         }
 
         if (input.action === "send") {
@@ -752,15 +768,31 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             action: "send",
             notifyOnComplete: input.notifyOnComplete,
             promptPreview: input.prompt,
+            taskId: input.taskId ?? null,
           });
+          const taskRes =
+            botTaskService && dispatch
+              ? await botTaskService.ensureTaskForDispatch({
+                  bot: liveBot,
+                  sourceThreadId: sourceThreadId ?? null,
+                  targetAgentId: input.agentId,
+                  workspaceId: ag?.workspaceId ?? null,
+                  dispatchId: dispatch.dispatchId,
+                  requestedTaskId: input.taskId,
+                  requestedTitle: input.taskTitle ?? input.title ?? null,
+                  promptPreview: input.prompt,
+                  paseo: context.paseo as never,
+                })
+              : null;
           return {
-            text: `Queued prompt on agent '${input.agentId}'.`,
+            text: `Queued prompt on agent '${input.agentId}'${taskRes ? ` (taskId=${taskRes.taskId})` : ""}.`,
             structuredContent: {
               action: "send",
               agentId: input.agentId,
               ...(dispatch
                 ? { dispatchId: dispatch.dispatchId, notifyOnComplete: dispatch.notifyOnComplete }
                 : {}),
+              ...(taskRes ? { taskId: taskRes.taskId, taskAutoCreated: taskRes.autoCreated } : {}),
             },
           };
         }
@@ -778,12 +810,18 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           liveBot,
           context.paseo,
         );
-        const handle = await resolvedWs.wsRef.agents.create({
-          config: { provider: providerSpec },
-          prompt: `[dispatched by bot:${liveBot.id}] ${input.prompt}`,
-          background: false,
-          ...(input.title ? { title: input.title } : {}),
-        });
+        botTaskService?.beginPluginDispatchCreate(input.workspaceId);
+        let handle: Awaited<ReturnType<typeof resolvedWs.wsRef.agents.create>>;
+        try {
+          handle = await resolvedWs.wsRef.agents.create({
+            config: { provider: providerSpec },
+            prompt: `[dispatched by bot:${liveBot.id}] ${input.prompt}`,
+            background: false,
+            ...(input.title ? { title: input.title } : {}),
+          });
+        } finally {
+          botTaskService?.endPluginDispatchCreate(input.workspaceId);
+        }
         recordBotAudit(usageLedger, liveBot, {
           category: "workspace_lifecycle",
           action: "bot.dispatch_agent.create",
@@ -800,9 +838,24 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           action: "create",
           notifyOnComplete: input.notifyOnComplete,
           promptPreview: input.prompt,
+          taskId: input.taskId ?? null,
         });
+        const taskRes =
+          botTaskService && dispatch
+            ? await botTaskService.ensureTaskForDispatch({
+                bot: liveBot,
+                sourceThreadId: sourceThreadId ?? null,
+                targetAgentId: handle.id,
+                workspaceId: input.workspaceId,
+                dispatchId: dispatch.dispatchId,
+                requestedTaskId: input.taskId,
+                requestedTitle: input.taskTitle ?? input.title ?? null,
+                promptPreview: input.prompt,
+                paseo: context.paseo as never,
+              })
+            : null;
         return {
-          text: `Created agent '${handle.id}' in workspace '${input.workspaceId}'.`,
+          text: `Created agent '${handle.id}' in workspace '${input.workspaceId}'${taskRes ? ` (taskId=${taskRes.taskId})` : ""}.`,
           structuredContent: {
             action: "create",
             agentId: handle.id,
@@ -810,6 +863,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             ...(dispatch
               ? { dispatchId: dispatch.dispatchId, notifyOnComplete: dispatch.notifyOnComplete }
               : {}),
+            ...(taskRes ? { taskId: taskRes.taskId, taskAutoCreated: taskRes.autoCreated } : {}),
           },
         };
       },
@@ -826,6 +880,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         targetMemberId: z.string().trim().min(1).optional(),
         targetTeamSlug: z.string().trim().min(1).optional(),
         note: z.string().trim().max(500).optional(),
+        taskId: BotTaskIdSchema.optional(),
         interruptRunning: z.boolean().default(false),
         confirmed: z.boolean().default(false),
       }),
@@ -837,6 +892,16 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         const gateErr = getConfirmGateError(liveBot, input.confirmed, botStore);
         if (gateErr) {
           return gateErr;
+        }
+        if (input.taskId && botTaskService) {
+          try {
+            botTaskService.assertBotCanBindTask(liveBot, input.taskId);
+          } catch (err) {
+            return {
+              text: err instanceof Error ? err.message : String(err),
+              isError: true,
+            };
+          }
         }
         if (input.targetKind === "member" && !input.targetMemberId) {
           return { text: "targetMemberId is required when targetKind='member'.", isError: true };
@@ -887,11 +952,25 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             };
           }
           const finalHandoffId = execRes.event?.handoffId ?? null;
+          const taskRes = botTaskService
+            ? await botTaskService.ensureTaskForHandoff({
+                bot: liveBot,
+                sourceThreadId: sourceThreadId ?? null,
+                workspaceId: input.workspaceId,
+                handoffId: finalHandoffId,
+                targetMemberId: input.targetMemberId ?? null,
+                targetTeam: input.targetTeamSlug ?? null,
+                summary: input.note ?? `Handed off workspace ${input.workspaceId}`,
+                requestedTaskId: input.taskId,
+                paseo: context.paseo as never,
+              })
+            : null;
           return {
-            text: `Handed off workspace '${input.workspaceId}' (handoffId: ${finalHandoffId ?? "-"}).`,
+            text: `Handed off workspace '${input.workspaceId}' (handoffId: ${finalHandoffId ?? "-"}${taskRes ? `, taskId: ${taskRes.taskId}` : ""}).`,
             structuredContent: {
               ok: true,
               handoffId: finalHandoffId,
+              ...(taskRes ? { taskId: taskRes.taskId, taskAutoCreated: taskRes.autoCreated } : {}),
               owner: execRes.owner,
               pendingTeam: execRes.pendingTeam,
               mirrorSynced: execRes.mirrorSynced,
@@ -960,9 +1039,28 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           detail: input.note ?? null,
         });
 
+        const taskRes = botTaskService
+          ? await botTaskService.ensureTaskForHandoff({
+              bot: liveBot,
+              sourceThreadId: sourceThreadId ?? null,
+              workspaceId: input.workspaceId,
+              handoffId,
+              targetMemberId: input.targetMemberId ?? null,
+              targetTeam: input.targetTeamSlug ?? null,
+              summary: input.note ?? `Handed off workspace ${input.workspaceId}`,
+              requestedTaskId: input.taskId,
+              paseo: context.paseo as never,
+            })
+          : null;
+
         return {
-          text: `Handed off workspace '${input.workspaceId}' (handoffId: ${handoffId}).`,
-          structuredContent: { ok: true, handoffId, owner: guardRes.owner },
+          text: `Handed off workspace '${input.workspaceId}' (handoffId: ${handoffId}${taskRes ? `, taskId: ${taskRes.taskId}` : ""}).`,
+          structuredContent: {
+            ok: true,
+            handoffId,
+            ...(taskRes ? { taskId: taskRes.taskId, taskAutoCreated: taskRes.autoCreated } : {}),
+            owner: guardRes.owner,
+          },
         };
       },
     });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Platform } from "react-native";
 import * as PaseoPluginClient from "@getpaseo/plugin/client";
 import type { SettingsState } from "@getpaseo/plugin/client";
@@ -92,6 +92,7 @@ export interface SidebarPreferences {
   primaryBotUpdatedAt: string | null;
   syncedPrefsMemberId: string | null;
   offlineMemberPrefsStash: Record<string, OfflineMemberPrefsStashEntry>;
+  botGraphShowHistory30d: boolean;
   languageOverride: LanguageOverride;
 }
 
@@ -165,6 +166,7 @@ export const DEFAULT_SIDEBAR_PREFERENCES: Readonly<SidebarPreferences> = Object.
   primaryBotUpdatedAt: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.primaryBotUpdatedAt,
   syncedPrefsMemberId: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.syncedPrefsMemberId,
   offlineMemberPrefsStash: {},
+  botGraphShowHistory30d: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botGraphShowHistory30d,
 });
 
 export interface DevicePrefsSettingsBridge {
@@ -487,6 +489,7 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     primaryBotUpdatedAt: prefs.primaryBotUpdatedAt,
     syncedPrefsMemberId: prefs.syncedPrefsMemberId,
     offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(prefs.offlineMemberPrefsStash),
+    botGraphShowHistory30d: prefs.botGraphShowHistory30d,
     languageOverride: prefs.languageOverride,
   };
 }
@@ -502,6 +505,7 @@ function cloneBotWorkbenchUi(ui: BotWorkbenchUiPreferences): BotWorkbenchUiPrefe
 
 function isBotWorkbenchInspectorTab(val: unknown): val is BotWorkbenchUiInspectorTab {
   return (
+    val === "tasks" ||
     val === "setup" ||
     val === "knowledge" ||
     val === "memory" ||
@@ -826,6 +830,10 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
     primaryBotUpdatedAt: normalizeIsoTimestampOrNull(obj.primaryBotUpdatedAt),
     syncedPrefsMemberId: normalizeMemberPrefsKey(obj.syncedPrefsMemberId),
     offlineMemberPrefsStash: normalizeOfflineMemberPrefsStash(obj.offlineMemberPrefsStash),
+    botGraphShowHistory30d:
+      typeof obj.botGraphShowHistory30d === "boolean"
+        ? obj.botGraphShowHistory30d
+        : DEFAULT_SIDEBAR_PREFERENCES.botGraphShowHistory30d,
     languageOverride: isLanguageOverride(obj.languageOverride)
       ? obj.languageOverride
       : DEFAULT_SIDEBAR_PREFERENCES.languageOverride,
@@ -933,6 +941,7 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     a.primaryBotUpdatedAt === b.primaryBotUpdatedAt &&
     a.syncedPrefsMemberId === b.syncedPrefsMemberId &&
     deepJsonEqual(a.offlineMemberPrefsStash, b.offlineMemberPrefsStash) &&
+    a.botGraphShowHistory30d === b.botGraphShowHistory30d &&
     a.languageOverride === b.languageOverride
   );
 }
@@ -1068,6 +1077,9 @@ function diffSidebarPreferences(
   }
   if (!deepJsonEqual(prev.offlineMemberPrefsStash, next.offlineMemberPrefsStash)) {
     diff.offlineMemberPrefsStash = cloneOfflineMemberPrefsStash(next.offlineMemberPrefsStash);
+  }
+  if (prev.botGraphShowHistory30d !== next.botGraphShowHistory30d) {
+    diff.botGraphShowHistory30d = next.botGraphShowHistory30d;
   }
   if (prev.languageOverride !== next.languageOverride) {
     diff.languageOverride = next.languageOverride;
@@ -4843,4 +4855,70 @@ export async function pickImageFileAsDataUri(
     input.oncancel = () => finish(null);
     input.click();
   });
+}
+
+export interface GraphSvgPathSpec {
+  readonly edgeKey: string;
+  readonly d: string;
+  readonly stroke: string;
+  readonly strokeWidth: number;
+  readonly dashed?: boolean;
+  readonly opacity?: number;
+  readonly arrowPoints?: string;
+}
+
+export function GraphEdgeSvgOverlay({
+  width,
+  height,
+  paths,
+}: {
+  width: number;
+  height: number;
+  paths: readonly GraphSvgPathSpec[];
+}): React.ReactElement | null {
+  if (Platform.OS !== "web" || paths.length === 0) {
+    return null;
+  }
+  return React.createElement(
+    "svg",
+    {
+      width,
+      height,
+      viewBox: `0 0 ${Math.max(1, width)} ${Math.max(1, height)}`,
+      style: {
+        position: "absolute",
+        top: 0,
+        left: 0,
+        width,
+        height,
+        pointerEvents: "none",
+        overflow: "visible",
+      },
+    },
+    ...paths.flatMap((p) => {
+      const elements: React.ReactElement[] = [
+        React.createElement("path", {
+          key: `path:${p.edgeKey}`,
+          d: p.d,
+          fill: "none",
+          stroke: p.stroke,
+          strokeWidth: p.strokeWidth,
+          strokeLinecap: "round",
+          opacity: p.opacity ?? 1,
+          ...(p.dashed ? { strokeDasharray: "5 4" } : {}),
+        }),
+      ];
+      if (p.arrowPoints) {
+        elements.push(
+          React.createElement("polygon", {
+            key: `arrow:${p.edgeKey}`,
+            points: p.arrowPoints,
+            fill: p.stroke,
+            opacity: p.opacity ?? 1,
+          }),
+        );
+      }
+      return elements;
+    }),
+  );
 }

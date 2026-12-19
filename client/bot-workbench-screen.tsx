@@ -6,7 +6,14 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { type LayoutChangeEvent, Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  type LayoutChangeEvent,
+  Pressable,
+  ScrollView as RNScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
 import { useHosts, type PluginScreenProps } from "@getpaseo/plugin/client";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { Icon, Loading, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
@@ -30,10 +37,13 @@ import { BotAvatar } from "./bot-avatars.js";
 import { BotEditorModal } from "./bot-editor-modal.js";
 import { BotInspectorPanels } from "./bot-inspector-panels.js";
 import {
+  consumePendingFocusBotTask,
   getActiveTeamCollabBot,
   getTeamCollabHostEntry,
   notifyTeamBotsChanged,
   setActiveTeamCollabBot,
+  subscribeBotTasksChanged,
+  subscribeFocusBotTask,
   subscribeTeamBotsChanged,
   useTeamCollabHosts,
   type HostProviderOption,
@@ -123,8 +133,12 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const workbenchBotKey = makeBotDockKey(targetHostId, botId);
   const requestedThreadId = params.threadId || "";
   const requestedInspectorTab = normalizeBotInspectorTab(params.inspectorTab);
+  const requestedFocusTaskId =
+    typeof params.focusTaskId === "string" && params.focusTaskId.trim()
+      ? params.focusTaskId.trim()
+      : "";
   const persistedInspectorTab =
-    sidebarPrefs.botWorkbenchUi.inspectorTabByBot[workbenchBotKey] ?? "setup";
+    sidebarPrefs.botWorkbenchUi.inspectorTabByBot[workbenchBotKey] ?? "tasks";
 
   const hostDisplayName = useMemo(() => {
     const matched = paseoHosts.find((entry) => entry.serverId === targetHostId);
@@ -152,8 +166,26 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const [brain, setBrain] = useState<TeamCollabBotsBrainReadOutput | null>(null);
   const [selectedThreadId, setSelectedThreadId] = useState<string>(() => requestedThreadId);
   const [mobileTab, setMobileTab] = useState<WorkbenchMobileTab>("chat");
-  const [inspectorTab, setInspectorTab] = useState<BotCanonicalInspectorTab>(
-    () => requestedInspectorTab ?? persistedInspectorTab,
+  const [inspectorTab, setInspectorTab] = useState<BotCanonicalInspectorTab>(() =>
+    requestedFocusTaskId ? "tasks" : (requestedInspectorTab ?? persistedInspectorTab),
+  );
+  const inspectorTabScrollRef = useRef<RNScrollView | null>(null);
+  const inspectorTabLayoutsRef = useRef<
+    Partial<Record<BotCanonicalInspectorTab, { x: number; width: number }>>
+  >({});
+  const scrollInspectorTabIntoView = useCallback((tabId: BotCanonicalInspectorTab) => {
+    const rect = inspectorTabLayoutsRef.current[tabId];
+    if (!rect) return;
+    inspectorTabScrollRef.current?.scrollTo?.({
+      x: Math.max(0, rect.x - 12),
+      animated: false,
+    });
+  }, []);
+  useEffect(() => {
+    scrollInspectorTabIntoView(inspectorTab);
+  }, [inspectorTab, scrollInspectorTabIntoView]);
+  const [focusedTaskId, setFocusedTaskId] = useState<string | null>(
+    () => requestedFocusTaskId || null,
   );
   const [desktopSplitWidth, setDesktopSplitWidth] = useState(
     () => sidebarPrefs.botWorkbenchUi.splitWidth,
@@ -234,11 +266,43 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   );
 
   useEffect(() => {
-    if (requestedInspectorTab) return;
+    if (requestedInspectorTab || requestedFocusTaskId) return;
     setInspectorTab(
-      getSidebarPreferences().botWorkbenchUi.inspectorTabByBot[workbenchBotKey] ?? "setup",
+      getSidebarPreferences().botWorkbenchUi.inspectorTabByBot[workbenchBotKey] ?? "tasks",
     );
-  }, [requestedInspectorTab, workbenchBotKey]);
+  }, [requestedFocusTaskId, requestedInspectorTab, workbenchBotKey]);
+
+  useEffect(() => {
+    if (!requestedFocusTaskId) return;
+    setFocusedTaskId(requestedFocusTaskId);
+    selectInspectorTab("tasks");
+    setInspectorOpenPersisted(true);
+    setMobileTab("tasks");
+  }, [requestedFocusTaskId, selectInspectorTab, setInspectorOpenPersisted]);
+
+  useEffect(() => {
+    const pending =
+      consumePendingFocusBotTask(targetHostId, botId) ??
+      (resolvedHostId && resolvedHostId !== targetHostId
+        ? consumePendingFocusBotTask(resolvedHostId, botId)
+        : null);
+    if (pending) {
+      setFocusedTaskId(pending);
+      selectInspectorTab("tasks");
+      setInspectorOpenPersisted(true);
+      setMobileTab("tasks");
+    }
+    return subscribeFocusBotTask((req) => {
+      if (req.botId !== botId) return;
+      if (req.hostId && req.hostId !== targetHostId && req.hostId !== resolvedHostId) {
+        return;
+      }
+      setFocusedTaskId(req.taskId);
+      selectInspectorTab("tasks");
+      setInspectorOpenPersisted(true);
+      setMobileTab("tasks");
+    });
+  }, [botId, resolvedHostId, selectInspectorTab, setInspectorOpenPersisted, targetHostId]);
 
   useEffect(() => {
     if (!requestedInspectorTab) return;
@@ -270,6 +334,15 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   useEffect(
     () =>
       subscribeTeamBotsChanged(() => {
+        if (selfNotifyRef.current) return;
+        setRefreshSeq((n) => n + 1);
+      }),
+    [],
+  );
+
+  useEffect(
+    () =>
+      subscribeBotTasksChanged(() => {
         if (selfNotifyRef.current) return;
         setRefreshSeq((n) => n + 1);
       }),
@@ -363,6 +436,24 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     await loadData();
     emitTeamBotsChanged();
   }, [loadData, emitTeamBotsChanged]);
+
+  const handleFocusTaskConsumed = useCallback(() => {
+    setFocusedTaskId(null);
+  }, []);
+
+  const handleSwitchToTaskThread = useCallback(
+    (threadId: string) => {
+      const clean = threadId.trim();
+      if (!clean) return;
+      setViewingArchivedThreadId(null);
+      setSelectedThreadId(clean);
+      if (layout.compact) {
+        setMobileTab("chat");
+      }
+      void loadData();
+    },
+    [layout.compact, loadData],
+  );
 
   useEffect(() => {
     if (loadedTargetKeyRef.current !== targetKey) {
@@ -1039,6 +1130,9 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   }
 
   const bot = brain.bot;
+  const canEditTasks = Boolean(effectiveActorMemberId && (brain.canEdit || bot.scope === "team"));
+  const activeTaskCount = summary.activeTaskCount ?? 0;
+  const driftAlertTaskCount = summary.driftAlertTaskCount ?? 0;
   const evolutionProposals = brain.evolutionProposals ?? [];
   const pendingSetupCount = evolutionProposals.filter(
     (p) => p.status === "pending" && (p.target === "soul" || p.target === "agents"),
@@ -1554,6 +1648,18 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     </Pressable>
   ) : null;
 
+  const inspectorBtnLabel =
+    activeTaskCount > 0
+      ? `${t("bots.inspectorToggle")} (${activeTaskCount})`
+      : t("bots.inspectorToggle");
+
+  let inspectorBorderColor = theme.colors.border;
+  if (driftAlertTaskCount > 0) {
+    inspectorBorderColor = theme.colors.statusDanger;
+  } else if (inspectorOpen) {
+    inspectorBorderColor = theme.colors.accent;
+  }
+
   const inspectorToggleBtnNode = (
     <Pressable
       key="inspector"
@@ -1563,13 +1669,19 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         styles.headerBtn,
         {
           backgroundColor: inspectorOpen ? theme.colors.surface2 : theme.colors.surface0,
-          borderColor: inspectorOpen ? theme.colors.accent : theme.colors.border,
+          borderColor: inspectorBorderColor,
         },
       ]}
     >
-      <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
-        {t("bots.inspectorToggle")}
-      </Text>
+      <View style={styles.inspectorToggleInner}>
+        {driftAlertTaskCount > 0 ? (
+          <View
+            testID="bot-workbench-inspector-drift-dot"
+            style={[styles.threadStatusDot, { backgroundColor: theme.colors.statusDanger }]}
+          />
+        ) : null}
+        <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>{inspectorBtnLabel}</Text>
+      </View>
     </Pressable>
   );
 
@@ -1691,7 +1803,8 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
         ]}
       >
-        <ScrollView
+        <RNScrollView
+          ref={inspectorTabScrollRef}
           horizontal
           showsHorizontalScrollIndicator={false}
           style={styles.inspectorTabBar}
@@ -1700,7 +1813,13 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           {BOT_CANONICAL_INSPECTOR_TABS.map((tabId) => {
             const active = inspectorTab === tabId;
             let label = t("bots.tabRuntime");
-            if (tabId === "setup") {
+            const isTasksDrift = tabId === "tasks" && driftAlertTaskCount > 0;
+            if (tabId === "tasks") {
+              label =
+                activeTaskCount > 0
+                  ? `${t("bots.tabTasks")} (${activeTaskCount})`
+                  : t("bots.tabTasks");
+            } else if (tabId === "setup") {
               label =
                 pendingSetupCount > 0
                   ? `${t("bots.tabSetup")} (${pendingSetupCount})`
@@ -1718,10 +1837,20 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                   ? `${t("bots.tabCapabilities")} (${pendingSkillCount})`
                   : t("bots.tabCapabilities");
             }
+            const tabTextColor = active ? theme.colors.foreground : theme.colors.foregroundMuted;
             return (
               <Pressable
                 key={tabId}
+                testID={`bot-workbench-inspector-tab-${tabId}`}
                 accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                onLayout={(ev) => {
+                  const { x, width } = ev.nativeEvent.layout;
+                  inspectorTabLayoutsRef.current[tabId] = { x, width };
+                  if (tabId === inspectorTab) {
+                    scrollInspectorTabIntoView(tabId);
+                  }
+                }}
                 onPress={() => selectInspectorTab(tabId)}
                 style={[
                   styles.inspectorTabBtn,
@@ -1737,15 +1866,21 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                   style={{
                     fontSize: 12,
                     fontWeight: active ? "600" : "400",
-                    color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                    color: tabTextColor,
                   }}
                 >
                   {label}
                 </Text>
+                {isTasksDrift ? (
+                  <View
+                    testID="bot-workbench-tasks-drift-dot"
+                    style={[styles.inspectorTabDot, { backgroundColor: theme.colors.statusDanger }]}
+                  />
+                ) : null}
               </Pressable>
             );
           })}
-        </ScrollView>
+        </RNScrollView>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("bots.inspectorCloseA11y")}
@@ -1783,6 +1918,12 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         onRefreshBrain={refreshBrainAndNotifyDock}
         onRolloverThread={activeThread ? handleRolloverThread : undefined}
         threadBusy={threadBusy}
+        canEditTasks={canEditTasks}
+        sourceThreadId={activeThread?.threadId ?? null}
+        focusedTaskId={focusedTaskId}
+        onFocusTaskConsumed={handleFocusTaskConsumed}
+        onSwitchToThread={handleSwitchToTaskThread}
+        onTasksChanged={emitTeamBotsChanged}
       />
     </>
   );
@@ -1807,8 +1948,14 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
             {(["chat", ...BOT_CANONICAL_INSPECTOR_TABS] as const).map((tabId) => {
               const active = mobileTab === tabId;
               let label = t("bots.tabRuntime");
+              const isTasksDrift = tabId === "tasks" && driftAlertTaskCount > 0;
               if (tabId === "chat") {
                 label = t("bots.tabChat");
+              } else if (tabId === "tasks") {
+                label =
+                  activeTaskCount > 0
+                    ? `${t("bots.tabTasks")} (${activeTaskCount})`
+                    : t("bots.tabTasks");
               } else if (tabId === "setup") {
                 label =
                   pendingSetupCount > 0
@@ -1827,15 +1974,22 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                     ? `${t("bots.tabCapabilities")} (${pendingSkillCount})`
                     : t("bots.tabCapabilities");
               }
+              const mobileTabTextColor = active
+                ? theme.colors.foreground
+                : theme.colors.foregroundMuted;
               return (
                 <Pressable
                   key={tabId}
                   accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
                   onPress={() => setMobileTab(tabId)}
                   style={[
                     styles.mobileTabBtn,
                     active
-                      ? { borderBottomColor: theme.colors.accent, borderBottomWidth: 2 }
+                      ? {
+                          borderBottomColor: theme.colors.accent,
+                          borderBottomWidth: 2,
+                        }
                       : null,
                   ]}
                 >
@@ -1843,11 +1997,20 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                     style={{
                       fontSize: 12,
                       fontWeight: active ? "600" : "400",
-                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      color: mobileTabTextColor,
                     }}
                   >
                     {label}
                   </Text>
+                  {isTasksDrift ? (
+                    <View
+                      testID="bot-workbench-mobile-tasks-drift-dot"
+                      style={[
+                        styles.inspectorTabDot,
+                        { backgroundColor: theme.colors.statusDanger },
+                      ]}
+                    />
+                  ) : null}
                 </Pressable>
               );
             })}
@@ -1884,6 +2047,12 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 onRefreshBrain={refreshBrainAndNotifyDock}
                 onRolloverThread={activeThread ? handleRolloverThread : undefined}
                 threadBusy={threadBusy}
+                canEditTasks={canEditTasks}
+                sourceThreadId={activeThread?.threadId ?? null}
+                focusedTaskId={focusedTaskId}
+                onFocusTaskConsumed={handleFocusTaskConsumed}
+                onSwitchToThread={handleSwitchToTaskThread}
+                onTasksChanged={emitTeamBotsChanged}
               />
             )}
           </View>
@@ -2574,6 +2743,11 @@ const styles = StyleSheet.create({
     borderRadius: 7,
     borderWidth: 1,
   },
+  inspectorToggleInner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+  },
   headerBtnCompact: {
     minWidth: 32,
     minHeight: 32,
@@ -2594,6 +2768,8 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   mobileTabBtn: {
+    flexDirection: "row",
+    gap: 5,
     paddingHorizontal: 10,
     alignItems: "center",
     justifyContent: "center",
@@ -2670,11 +2846,18 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   inspectorTabBtn: {
+    flexDirection: "row",
+    gap: 5,
     alignItems: "center",
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: 7,
     borderWidth: 1,
+  },
+  inspectorTabDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
   },
   chatPane: {
     flex: 1,

@@ -23,8 +23,20 @@ const baseUrl = `http://127.0.0.1:${port}`;
 const SHOTS = [
   { query: "view=sidebar", file: "sidebar.png", width: 390, height: 860 },
   {
-    query: "view=bots&inspectorTab=capabilities",
+    query: "view=bots&inspectorTab=tasks",
     file: "bots-workbench.png",
+    width: 1280,
+    height: 820,
+  },
+  {
+    query: "view=bot-graph&tab=topology",
+    file: "bot-graph-topology.png",
+    width: 1280,
+    height: 820,
+  },
+  {
+    query: "view=bot-graph&tab=task_flow&rootTaskId=tsk_checkout_cutover",
+    file: "bot-graph-flow.png",
     width: 1280,
     height: 820,
   },
@@ -49,6 +61,19 @@ const VERIFY_SHOTS = [
     height: 520,
   },
   { query: "view=bots", file: "bots-dark.png", width: 1280, height: 820 },
+  { query: "view=bots&inspectorTab=tasks", file: "bots-tasks-dark.png", width: 1280, height: 820 },
+  {
+    query: "view=bot-graph&tab=topology",
+    file: "bot-graph-topology-dark.png",
+    width: 1280,
+    height: 820,
+  },
+  {
+    query: "view=bot-graph&tab=task_flow&rootTaskId=tsk_checkout_cutover",
+    file: "bot-graph-flow-dark.png",
+    width: 1280,
+    height: 820,
+  },
 ];
 
 async function waitForServer(url, serverState, timeoutMs = 15000) {

@@ -1,9 +1,31 @@
-import type {
-  TriagePermissionAction,
-  TriagePermissionKind,
-  TriagePermissionSummary,
-} from "./contracts.js";
+import { z } from "zod";
 import { redactSecrets } from "./turn-classifier.js";
+
+export const TriagePermissionKindSchema = z.enum(["tool", "plan", "question", "mode", "other"]);
+export type TriagePermissionKind = z.infer<typeof TriagePermissionKindSchema>;
+
+export const TriagePermissionActionSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  behavior: z.enum(["allow", "deny"]),
+  variant: z.enum(["primary", "secondary", "danger"]).optional(),
+  intent: z.enum(["implement", "implement_resume", "dismiss"]).optional(),
+  isPersistent: z.boolean().default(false),
+});
+export type TriagePermissionAction = z.infer<typeof TriagePermissionActionSchema>;
+
+export const TriagePermissionSummarySchema = z.object({
+  requestId: z.string(),
+  kind: TriagePermissionKindSchema,
+  name: z.string(),
+  title: z.string().nullable().default(null),
+  description: z.string().nullable().default(null),
+  command: z.string().nullable().default(null),
+  filePath: z.string().nullable().default(null),
+  canApproveInPlace: z.boolean().default(false),
+  actions: z.array(TriagePermissionActionSchema).default([]),
+});
+export type TriagePermissionSummary = z.infer<typeof TriagePermissionSummarySchema>;
 
 export interface PermissionActionLike {
   id: string;

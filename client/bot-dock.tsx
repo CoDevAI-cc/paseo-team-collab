@@ -23,11 +23,12 @@ import { deepJsonEqual } from "../shared/sidebar-model.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotEditorModal } from "./bot-editor-modal.js";
 import { BotInboxSheet } from "./bot-inbox-sheet.js";
-import { useTeamCollabTranslation } from "./messages.js";
+import { translateCount, useTeamCollabTranslation } from "./messages.js";
 import {
   demoteOtherHostPrimaryPersonalBots,
   getTeamCollabHostEntry,
   notifyTeamBotsChanged,
+  openHostBotGraph,
   openHostBotWorkbench,
   subscribeTeamBotsChanged,
   useActiveTeamCollabBot,
@@ -53,6 +54,7 @@ export interface BotDockProps {
     threadId?: string;
     actorMemberId?: string;
     inspectorTab?: BotWorkbenchInspectorTab;
+    focusTaskId?: string;
   }): void;
 }
 
@@ -498,7 +500,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
         .join("|"),
     [summaries],
   );
-  const alertSignature = `${alertSummary.interventionCount}:${alertSummary.unreadMessageCount}:${alertSummary.evolutionCount}:${delegatedRunningTotal}:${summaries.length}:${threadTitleSignature}`;
+  const alertSignature = `${alertSummary.interventionCount}:${alertSummary.unreadMessageCount}:${alertSummary.evolutionCount}:${alertSummary.driftAlertTaskCount}:${delegatedRunningTotal}:${summaries.length}:${threadTitleSignature}`;
 
   const handleDockLayout = useCallback((event: LayoutChangeEvent) => {
     const nextWidth = Math.round(event.nativeEvent.layout.width);
@@ -522,6 +524,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
       botId: string;
       threadId?: string;
       inspectorTab?: BotWorkbenchInspectorTab;
+      focusTaskId?: string;
     }) => {
       const matchedItem = summaries.find(
         (s) => s.hostId === params.hostId && s.bot.id === params.botId,
@@ -545,6 +548,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
         ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
         ...(actorMemberId ? { actorMemberId } : {}),
         ...(params.inspectorTab ? { inspectorTab: params.inspectorTab } : {}),
+        ...(params.focusTaskId ? { focusTaskId: params.focusTaskId } : {}),
       };
       if (onOpenBot) {
         onOpenBot(target);
@@ -977,6 +981,33 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
           >
             <Text style={[styles.alertPillText, { color: theme.colors.accent }]}>
               ✦ {alertSummary.evolutionCount}
+            </Text>
+          </Pressable>
+        ) : null}
+
+        {alertSummary.driftAlertTaskCount > 0 ? (
+          <Pressable
+            testID="bot-dock-drift-alert-badge"
+            accessibilityRole="button"
+            accessibilityLabel={translateCount(
+              t,
+              alertSummary.driftAlertTaskCount,
+              "bots.alertDriftTasksBadgeOne",
+              "bots.alertDriftTasksBadge",
+            )}
+            onPress={() => setInboxOpen(true)}
+            hitSlop={4}
+            style={[
+              styles.alertPill,
+              {
+                backgroundColor: theme.colors.surface1,
+                borderColor: theme.colors.statusDanger,
+              },
+            ]}
+          >
+            <Icon name="AlertTriangle" size={10} color={theme.colors.statusDanger} />
+            <Text style={[styles.alertPillText, { color: theme.colors.statusDanger }]}>
+              {alertSummary.driftAlertTaskCount}
             </Text>
           </Pressable>
         ) : null}
@@ -1731,6 +1762,24 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
           ) : null}
         </View>
         <View style={styles.dockHeaderRight}>
+          {capableHosts.length > 0 ? (
+            <Pressable
+              testID="bot-dock-open-graph-btn"
+              accessibilityRole="button"
+              accessibilityLabel={t("bots.openGraphAction")}
+              onPress={() =>
+                openHostBotGraph({
+                  hostId: primaryCapableHost?.hostId ?? capableHosts[0]?.hostId,
+                  tab: "topology",
+                  ...(actorMemberId ? { actorMemberId } : {}),
+                })
+              }
+              hitSlop={4}
+              style={styles.iconActionBtnPlain}
+            >
+              <Icon name="GitMerge" size={14} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          ) : null}
           {!selectedPrimaryBot && actorMemberId && primaryCapableHost ? (
             <Pressable
               testID="bot-dock-create-primary-btn"
@@ -1970,6 +2019,8 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   alertPill: {
+    flexDirection: "row",
+    gap: 3,
     paddingHorizontal: 6,
     paddingVertical: 2,
     borderRadius: 999,

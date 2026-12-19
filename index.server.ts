@@ -5,11 +5,13 @@ import { promisify } from "node:util";
 import type { PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { AttributionGuard } from "./server/attribution-guard.js";
 import { BotDelegationCoordinator } from "./server/bot-delegation.js";
+import { BotGraphService } from "./server/bot-graph-service.js";
 import { BotMemoryStore } from "./server/bot-memory.js";
 import { BotNotifier } from "./server/bot-notifier.js";
 import { BotRuntime } from "./server/bot-runtime.js";
 import { BotScheduler } from "./server/bot-scheduler.js";
 import { BotStore } from "./server/bot-store.js";
+import { BotTaskService } from "./server/bot-task-service.js";
 import { BotTextOptimizer } from "./server/bot-text-optimizer.js";
 import { CacheWarmthInspector } from "./server/cache-warmth.js";
 import { collectBranchChangedFiles } from "./server/cross-host-git.js";
@@ -85,6 +87,15 @@ import {
   teamCollabBotsThreadCreateRpc,
   teamCollabBotsThreadsBatchArchiveRpc,
   teamCollabBotsThreadUpdateRpc,
+  teamCollabBotsTaskCreateRpc,
+  teamCollabBotsTaskDispatchRpc,
+  teamCollabBotsTaskGetRpc,
+  teamCollabBotsTaskLinkRpc,
+  teamCollabBotsTasksEventsSubscription,
+  teamCollabBotsTasksListRpc,
+  teamCollabBotsTaskFlowRpc,
+  teamCollabBotsTaskUpdateRpc,
+  teamCollabBotsTopologyRpc,
   teamCollabBotsTriggerRunRpc,
   teamCollabBotsUpdateRpc,
   teamCollabBotsWebhookTestRpc,
@@ -326,6 +337,13 @@ export default function contribute(
   const botMemoryStore = new BotMemoryStore(botStore);
   let latestPaseo: PluginHookContext["paseo"] | null = null;
   let botScheduler: BotScheduler | null = null;
+  const botTaskService = new BotTaskService({
+    botStore,
+    memoryStore: botMemoryStore,
+    getHostId: () => cachedHostId ?? "local",
+    getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
+    getPaseo: () => latestPaseo,
+  });
   const capturePaseo = (paseo: PluginHookContext["paseo"] | null | undefined) => {
     if (!paseo) return;
     const wasMissing = !latestPaseo;
@@ -811,6 +829,16 @@ export default function contribute(
         invalidateSnapshotCache();
       },
     });
+  const botGraphService = new BotGraphService({
+    botStore,
+    memoryStore: botMemoryStore,
+    taskService: botTaskService,
+    usageLedger,
+    getHostId: () => cachedHostId ?? "local",
+    getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
+    getPaseo: () => latestPaseo,
+    listWorkspaces: (paseo) => listAllWorkspaces(paseo as never),
+  });
   const botRuntime = new BotRuntime({
     botStore,
     memoryStore: botMemoryStore,
@@ -818,6 +846,7 @@ export default function contribute(
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     usageLedger,
+    botTaskService,
     triageMonitor,
     attributionGuard,
     botNotifier,
@@ -918,6 +947,7 @@ export default function contribute(
     botStore,
     memoryStore: botMemoryStore,
     botRuntime,
+    botTaskService,
     getScheduler: () => botScheduler ?? null,
     usageLedger,
     attributionGuard,
@@ -928,6 +958,17 @@ export default function contribute(
   botRuntime.setBeforeDeleteBotHook((botId, paseo) => {
     botDelegation.cancelDelegationsForBot(botId, paseo);
   });
+  botTaskService.setDispatchSender(({ botId, threadId, actorMemberId, message, paseo }) =>
+    botRuntime.sendMessage(
+      {
+        botId,
+        ...(threadId ? { threadId } : {}),
+        actorMemberId,
+        text: message,
+      },
+      (paseo ?? latestPaseo) as PluginHookContext["paseo"],
+    ),
+  );
   const crossHostHandoff = new CrossHostHandoffCoordinator({
     secretStore,
     usageLedger,
@@ -2216,6 +2257,66 @@ export default function contribute(
     await resolveHostIdentity(paseo);
     return botDelegation.setAgentBots(input, paseo);
   });
+  server.handle(teamCollabBotsTasksListRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(paseo);
+    return botTaskService.listTasksForMember({ ...input, paseo });
+  });
+  server.handle(teamCollabBotsTaskGetRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(paseo);
+    return botTaskService.getTaskForMember({ ...input, paseo });
+  });
+  server.handle(teamCollabBotsTaskCreateRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(paseo);
+    return botTaskService.createTaskForMember({ ...input, paseo });
+  });
+  server.handle(teamCollabBotsTaskUpdateRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(paseo);
+    return botTaskService.updateTaskForMember({ ...input, paseo });
+  });
+  server.handle(teamCollabBotsTaskLinkRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(paseo);
+    return botTaskService.linkTaskForMember({ ...input, paseo });
+  });
+  server.handle(teamCollabBotsTaskDispatchRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(paseo);
+    return botTaskService.dispatchTaskToBot({ ...input, paseo });
+  });
+  server.handle(teamCollabBotsTasksEventsSubscription, (input, { push, signal }) => {
+    botTaskService.addSubscriber(push, signal, input?.botId);
+  });
+  server.handle(teamCollabBotsTopologyRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(paseo);
+    return botGraphService.getTopology({
+      actorMemberId: input.actorMemberId ?? null,
+      includeHistory30d: input.includeHistory30d,
+      focusRootTaskId: input.focusRootTaskId ?? null,
+      paseo,
+    });
+  });
+  server.handle(teamCollabBotsTaskFlowRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(paseo);
+    return botGraphService.getTaskFlow({
+      actorMemberId: input.actorMemberId ?? null,
+      rootTaskId: input.rootTaskId,
+      paseo,
+    });
+  });
 
   const PERMISSION_WAITING_THRESHOLD_MS = 180_000;
   const pendingPermissionMetaByRequestId = new Map<
@@ -2415,12 +2516,39 @@ export default function contribute(
   const removeAgentCreateAfter = server.addHook("agent.create.after", async (payload, ctx) => {
     capturePaseo(ctx?.paseo);
     if (!payload.agent) return;
+    const rawLabels = (payload.agent as { labels?: Record<string, unknown> }).labels;
+    const hasParentAgentId = Boolean(
+      payload.agent.parentAgentId?.trim() ||
+      (typeof rawLabels?.["paseo.parent-agent-id"] === "string" &&
+        rawLabels["paseo.parent-agent-id"].trim()),
+    );
     if (
-      payload.agent.background ||
       isInternalOptimizerAgentRecord(payload.agent) ||
-      isManagedBotMetadata(payload.agent.metadata) ||
-      namingManager.isInternalAgent(payload.agent)
+      namingManager.isInternalAgent(payload.agent) ||
+      (isManagedBotMetadata(payload.agent.metadata) && !hasParentAgentId)
     ) {
+      return;
+    }
+    try {
+      await botTaskService.handleNativeCreateAgentAfter(
+        payload.agent as unknown as {
+          id: string;
+          title?: string | null;
+          workspaceId?: string | null;
+          parentAgentId?: string | null;
+          background?: boolean | null;
+          metadata?: Record<string, unknown> | null;
+          labels?: Record<string, unknown> | null;
+        },
+        ctx?.paseo,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[TeamCollab] agent.create.after task capture failed (${payload.agent.id}): ${msg}`,
+      );
+    }
+    if (payload.agent.background || isManagedBotMetadata(payload.agent.metadata)) {
       return;
     }
     triageMonitor.markAgentLive(payload.agent.id);
@@ -2756,6 +2884,9 @@ export default function contribute(
     }
     const isManagedBot = isManagedBotMetadata(agent.metadata) || isManagedBotDirectory(agent.cwd);
     if (!isManagedBot && agent.background) {
+      if (botTaskService.hasLinkedTaskForAgent(agent.id)) {
+        botTaskService.invalidateLiveAgentCache();
+      }
       return;
     }
     if (isManagedBot) {
@@ -2857,6 +2988,14 @@ export default function contribute(
     }
     const isManagedBot = isManagedBotMetadata(agent.metadata) || isManagedBotDirectory(agent.cwd);
     if (!isManagedBot && agent.background) {
+      if (botTaskService.hasLinkedTaskForAgent(agent.id)) {
+        await botTaskService.handleLinkedAgentTurnAfter({
+          agentId: agent.id,
+          workspaceId: agent.workspaceId ?? null,
+          outcomeKind: outcome?.kind ?? "completed",
+          paseo: context.paseo,
+        });
+      }
       return;
     }
     const exactStartKey = `${agent.id}:${turnId ?? "__active__"}`;
@@ -3253,6 +3392,16 @@ export default function contribute(
         paseo: context.paseo,
       });
     }
+
+    if (botTaskService.hasLinkedTaskForAgent(agent.id)) {
+      await botTaskService.handleLinkedAgentTurnAfter({
+        agentId: agent.id,
+        workspaceId: effectiveWorkspaceId ?? null,
+        outcomeKind,
+        prUrl: artifacts.prUrl,
+        paseo: context.paseo,
+      });
+    }
   });
 
   const clearAgentTurnTiming = (agentId: string) => {
@@ -3277,6 +3426,7 @@ export default function contribute(
     void botRuntime
       .handleDispatchedAgentClosedOrArchived(agent.id, ctx?.paseo ?? latestPaseo)
       .catch(() => {});
+    botTaskService.handleLinkedAgentClosedOrArchived(agent.id, "closed");
   });
 
   const removeAgentArchiveAfter = server.addHook(
@@ -3295,6 +3445,7 @@ export default function contribute(
       void botRuntime
         .handleDispatchedAgentClosedOrArchived(agent.id, ctx?.paseo ?? latestPaseo)
         .catch(() => {});
+      botTaskService.handleLinkedAgentClosedOrArchived(agent.id, "archived");
     },
   );
 
@@ -3324,6 +3475,7 @@ export default function contribute(
     cacheWarmth.clearCache();
     botDelegation.dispose();
     botScheduler.dispose();
+    botTaskService.dispose();
     botMemoryStore.close();
     usageLedger.close();
   };

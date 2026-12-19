@@ -17,8 +17,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import enMessages from "../client/locales/en.json";
 import * as previewHost from "../preview/host.js";
 import {
+  buildShowcaseBotTaskFlow,
+  buildShowcaseBotTopology,
   buildShowcaseCrossHostProbe,
   buildShowcaseTriageSnapshot,
+  SHOWCASE_BOTS,
+  SHOWCASE_BOT_TASKS,
   SHOWCASE_HANDOFF_DETAIL,
   SHOWCASE_HOSTS,
   SHOWCASE_MEMBERS,
@@ -96,6 +100,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
       ReactMod.createElement(RnMod.View, {
         accessibilityLabel: `icon:${typeof icon === "string" ? icon : (name ?? "svg")}`,
       }),
+    Loading: () => ReactMod.createElement(RnMod.View, { testID: "loading" }),
     Modal: Object.assign(
       ({
         open,
@@ -254,11 +259,26 @@ import {
 } from "../client/web.js";
 import { AgentCarryoverCard } from "../client/agent-carryover-card.js";
 import { AuditView } from "../client/audit-view.js";
+import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
+import { BotGraphScreen } from "../client/bot-graph-screen.js";
+import { BotTaskEditorModal } from "../client/bot-task-editor-modal.js";
+import { BotTaskFlowView } from "../client/bot-task-flow-view.js";
+import { BotTaskTimelineCard } from "../client/bot-task-timeline-card.js";
+import { BotTasksPanel } from "../client/bot-tasks-panel.js";
+import { BotTopologyView } from "../client/bot-topology-view.js";
 import { FlowBoardView } from "../client/flow-board-view.js";
 import { HandoffPanel } from "../client/handoff-panel.js";
 import { NamingSettingsSection } from "../client/naming-settings-section.js";
-import { getTeamCollabHosts, resetTeamCollabHostRegistry } from "../client/host-registry.js";
-import { cloneDefaultHostNamingSettings } from "../shared/contracts.js";
+import {
+  getTeamCollabHostEntry,
+  getTeamCollabHosts,
+  resetTeamCollabHostRegistry,
+} from "../client/host-registry.js";
+import {
+  cloneDefaultHostNamingSettings,
+  TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
+  TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
+} from "../shared/contracts.js";
 import { TurningChevron } from "../client/motion.js";
 import { PrLinksScreen } from "../client/pr-links-screen.js";
 import { AppearanceEditorModal, GroupEditorModal } from "../client/group-editor.js";
@@ -749,6 +769,153 @@ describe("native-safe styles across all client UI surfaces", () => {
         />,
       );
       assertNativeSafeTree(carryoverTree.root, `AgentCarryoverCard(${platform})`);
+
+      // 9b. BotTaskTimelineCard + BotTasksPanel + BotTaskEditorModal
+      const taskCardTree = await renderAndFlush(
+        <BotTaskTimelineCard
+          theme={previewHost.theme}
+          layout={layout}
+          host={host}
+          agentId="ag-bot-conductor"
+          timestamp={new Date()}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
+            version: TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
+            data: {
+              taskId: SHOWCASE_BOT_TASKS[0]!.taskId,
+              rootTaskId: SHOWCASE_BOT_TASKS[0]!.rootTaskId,
+              botId: SHOWCASE_BOT_TASKS[0]!.ownerBotId,
+              title: SHOWCASE_BOT_TASKS[0]!.title,
+              action: "status_changed",
+              status: "in_progress",
+              previousStatus: "pending",
+              priority: "urgent",
+              autoCreated: false,
+              summarySnippet: SHOWCASE_BOT_TASKS[0]!.summary,
+              blockedReason: null,
+              deliverablesPreview: [
+                {
+                  kind: "pr",
+                  label: "PR #418",
+                  ref: "https://git.acme.example/acme/checkout/pull/418",
+                },
+              ],
+              eventAt: new Date().toISOString(),
+            },
+          }}
+        />,
+      );
+      assertNativeSafeTree(taskCardTree.root, `BotTaskTimelineCard(${platform})`);
+
+      const previewMacHost = getTeamCollabHostEntry("mac-studio-01")!;
+      const previewBot = SHOWCASE_BOTS[0]!.bot;
+      const tasksPanelTree = await renderAndFlush(
+        <BotTasksPanel
+          theme={previewHost.theme}
+          hostEntry={previewMacHost}
+          bot={previewBot}
+          actorMemberId="alice"
+          canEdit
+          sourceThreadId="thr-conductor-main"
+        />,
+      );
+      assertNativeSafeTree(tasksPanelTree.root, `BotTasksPanel(${platform})`);
+
+      const taskEditorTree = await renderAndFlush(
+        <BotTaskEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={previewHost.theme}
+          hostEntry={previewMacHost}
+          bot={previewBot}
+          actorMemberId="alice"
+          editingTask={SHOWCASE_BOT_TASKS[0]!}
+        />,
+      );
+      assertNativeSafeTree(taskEditorTree.root, `BotTaskEditorModal(${platform})`);
+
+      const assertNoSvg = (rootNode: ReactTestInstance, label: string) => {
+        const svgs = rootNode.findAll(
+          (n) => typeof n.type === "string" && n.type.toLowerCase() === "svg",
+        );
+        expect(svgs, `${label} must not emit <svg> on ${platform}`).toHaveLength(0);
+      };
+
+      const showcaseTopo = buildShowcaseBotTopology("mac-studio-01");
+      const showcaseFlow = buildShowcaseBotTaskFlow("mac-studio-01", "tsk_checkout_cutover");
+      const permAgent = showcaseTopo.workspaceGroups[0]!.activeAgents.find(
+        (ag) => ag.pendingPermissions.length > 0,
+      )!;
+
+      const graphScreenTopoTree = await renderAndFlush(
+        <BotGraphScreen
+          theme={previewHost.theme}
+          layout={layout}
+          host={host}
+          params={{ hostId: "mac-studio-01", tab: "topology", actorMemberId: "alice" }}
+          navigation={HOST_NAV}
+        />,
+      );
+      assertNativeSafeTree(graphScreenTopoTree.root, `BotGraphScreen[topology](${platform})`);
+      assertNoSvg(graphScreenTopoTree.root, "BotGraphScreen[topology]");
+
+      const graphTopoCompactTree = await renderAndFlush(
+        <BotTopologyView
+          topology={showcaseTopo}
+          showHistory30d
+          focusRootTaskId={null}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={360}
+          theme={previewHost.theme}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      assertNativeSafeTree(graphTopoCompactTree.root, `BotTopologyView[compact](${platform})`);
+      assertNoSvg(graphTopoCompactTree.root, "BotTopologyView[compact]");
+
+      const graphFlowTree = await renderAndFlush(
+        <BotTaskFlowView
+          rootTaskChoices={showcaseTopo.rootTaskChoices}
+          selectedRootTaskId="tsk_checkout_cutover"
+          flow={showcaseFlow}
+          loading={false}
+          layoutMode="swimlane"
+          selectedTaskId={null}
+          containerWidth={360}
+          compactLayout
+          theme={previewHost.theme}
+          onSelectRootTask={() => {}}
+          onChangeLayoutMode={() => {}}
+          onSelectTask={() => {}}
+          onLocateInTopology={() => {}}
+          onSelectAgent={() => {}}
+        />,
+      );
+      assertNativeSafeTree(graphFlowTree.root, `BotTaskFlowView[compact](${platform})`);
+      assertNoSvg(graphFlowTree.root, "BotTaskFlowView[compact]");
+
+      const graphDrawerTree = await renderAndFlush(
+        <BotGraphDetailDrawer
+          selection={{ kind: "agent", agent: permAgent }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={showcaseTopo}
+          flow={showcaseFlow}
+          wideDesktop={false}
+          theme={previewHost.theme}
+          layout={layout}
+          navigation={HOST_NAV}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      assertNativeSafeTree(graphDrawerTree.root, `BotGraphDetailDrawer(${platform})`);
+      assertNoSvg(graphDrawerTree.root, "BotGraphDetailDrawer");
 
       // 10. WorkspaceOwnerBadge
       const ownerBadgeTree = await renderAndFlush(

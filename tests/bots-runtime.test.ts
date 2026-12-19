@@ -1973,6 +1973,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       extra?: Partial<{
         unreadCount: number;
         pendingEvolutionCount: number;
+        driftAlertTaskCount: number;
         needsInputCount: number;
         unreadThreadCount: number;
         threads: Array<{
@@ -2039,6 +2040,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       unreadCount: extra?.unreadCount ?? 0,
       activeThreadCount: extra?.threads?.length ?? 0,
       pendingEvolutionCount: extra?.pendingEvolutionCount ?? 0,
+      driftAlertTaskCount: extra?.driftAlertTaskCount ?? 0,
       needsInputCount: extra?.needsInputCount ?? 0,
       unreadThreadCount: extra?.unreadThreadCount ?? 0,
       threads: extra?.threads ?? [],
@@ -2088,9 +2090,23 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       interventionCount: 1,
       unreadMessageCount: 1,
       evolutionCount: 1,
+      driftAlertTaskCount: 0,
       runningCount: 0,
       totalAttentionCount: 3,
     });
+
+    const botWithDrift = makeSummary("drift-bot", "idle", {
+      unreadCount: 0,
+      driftAlertTaskCount: 2,
+      threads: [],
+    });
+    const driftSummary = computeBotDockAlertSummary([botIdle, botWithDrift]);
+    expect(driftSummary.driftAlertTaskCount).toBe(2);
+    expect(driftSummary.totalAttentionCount).toBe(2);
+    expect(sortBotsByUrgency([botIdle, botWithDrift], [], []).map((s) => s.bot.id)).toEqual([
+      "drift-bot",
+      "idle",
+    ]);
     expect(
       sortBotsByUrgency([botIdle, botUnreadEvo, botPerm], ["m4:idle"], []).map((s) => s.bot.id),
     ).toEqual(["perm", "evo", "idle"]);

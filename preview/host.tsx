@@ -18,7 +18,9 @@ import enMessages from "../client/locales/en.json";
 import zhCNMessages from "../client/locales/zh-CN.json";
 import {
   getTeamCollabHosts,
+  notifyBotTasksChanged,
   registerTeamCollabHost,
+  requestFocusBotTask,
   type HostProviderOption,
   type TeamCollabHostEntry,
 } from "../client/host-registry";
@@ -32,13 +34,18 @@ import {
   renderNamingTemplate,
   resolveBotThreadKind,
   sanitizeAllowedDelegateBotIds,
+  type BotGraphViewMode,
   type BotRuntimeSummary,
+  type BotTaskListCounts,
+  type BotTaskRecord,
   type BotThreadSummary,
   type MemberSyncedPreferences,
 } from "../shared/contracts";
 import {
   buildShowcaseAuditOutput,
   buildShowcaseBotBrain,
+  buildShowcaseBotTaskFlow,
+  buildShowcaseBotTopology,
   buildShowcaseCrossHostProbe,
   buildShowcaseSidebarSnapshot,
   buildShowcaseTriageSnapshot,
@@ -48,6 +55,7 @@ import {
   SHOWCASE_BOT_KNOWLEDGE_DOCS,
   SHOWCASE_BOT_MCP_TEMPLATES,
   SHOWCASE_BOT_SKILLS,
+  SHOWCASE_BOT_TASKS,
   SHOWCASE_HANDOFF_DETAIL,
   SHOWCASE_HOSTS,
   SHOWCASE_PROJECTS,
@@ -113,13 +121,49 @@ const listeners = new Set<() => void>();
 let version = 0;
 
 let previewBotNavigationHandler:
-  | ((target: { hostId: string; botId: string; threadId?: string }) => void)
+  | ((target: {
+      hostId: string;
+      botId: string;
+      threadId?: string;
+      inspectorTab?: string;
+      focusTaskId?: string;
+    }) => void)
   | null = null;
 
 export function setPreviewBotNavigationHandler(
-  handler: ((target: { hostId: string; botId: string; threadId?: string }) => void) | null,
+  handler:
+    | ((target: {
+        hostId: string;
+        botId: string;
+        threadId?: string;
+        inspectorTab?: string;
+        focusTaskId?: string;
+      }) => void)
+    | null,
 ): void {
   previewBotNavigationHandler = handler;
+}
+
+let previewBotGraphNavigationHandler:
+  | ((target: {
+      hostId: string;
+      tab?: BotGraphViewMode;
+      rootTaskId?: string;
+      focusBotId?: string;
+    }) => void)
+  | null = null;
+
+export function setPreviewBotGraphNavigationHandler(
+  handler:
+    | ((target: {
+        hostId: string;
+        tab?: BotGraphViewMode;
+        rootTaskId?: string;
+        focusBotId?: string;
+      }) => void)
+    | null,
+): void {
+  previewBotGraphNavigationHandler = handler;
 }
 
 function emit() {
@@ -398,6 +442,52 @@ export function initShowcaseHostRegistry(): void {
         (buildShowcaseBotBrain(b.bot.id).archivedThreads ?? []).map((thr) => ({ ...thr })),
       ]),
     );
+    const hostBotIds = new Set(previewBots.map((b) => b.bot.id));
+    let previewTasks: BotTaskRecord[] = SHOWCASE_BOT_TASKS.filter((t) =>
+      hostBotIds.has(t.ownerBotId),
+    ).map((t) => ({ ...t }));
+    const computePreviewTaskCounts = (botId?: string): BotTaskListCounts => {
+      const scoped = botId ? previewTasks.filter((t) => t.ownerBotId === botId) : previewTasks;
+      let active = 0;
+      let pending = 0;
+      let inProgress = 0;
+      let waiting = 0;
+      let blocked = 0;
+      let done = 0;
+      let cancelled = 0;
+      let driftAlert = 0;
+      for (const task of scoped) {
+        if (task.status === "pending") {
+          pending += 1;
+          active += 1;
+        } else if (task.status === "in_progress") {
+          inProgress += 1;
+          active += 1;
+        } else if (task.status === "waiting") {
+          waiting += 1;
+          active += 1;
+        } else if (task.status === "blocked") {
+          blocked += 1;
+          active += 1;
+        } else if (task.status === "done") {
+          done += 1;
+        } else if (task.status === "cancelled") {
+          cancelled += 1;
+        }
+        if (task.driftState === "needs_review") driftAlert += 1;
+      }
+      return {
+        total: scoped.length,
+        active,
+        pending,
+        inProgress,
+        waiting,
+        blocked,
+        done,
+        cancelled,
+        driftAlert,
+      };
+    };
     const upsertPreviewBot = (summary: BotRuntimeSummary): BotRuntimeSummary => {
       const normalizedBot = {
         ...summary.bot,
@@ -1274,11 +1364,214 @@ export function initShowcaseHostRegistry(): void {
         const found = PREVIEW_PROVIDER_CATALOG.find((entry) => entry.provider === provider);
         return [...(found?.modelOptions ?? [])];
       },
+      listBotTasks: async (input) => {
+        const botId = input?.botId;
+        let items = botId ? previewTasks.filter((t) => t.ownerBotId === botId) : [...previewTasks];
+        if (input?.onlyDriftAlert) {
+          items = items.filter((t) => t.driftState === "needs_review");
+        } else if (input?.statuses && input.statuses.length > 0) {
+          const allowed = new Set(input.statuses);
+          items = items.filter((t) => allowed.has(t.status));
+        } else if (!input?.includeClosed) {
+          items = items.filter((t) => t.status !== "done" && t.status !== "cancelled");
+        }
+        if (input?.search?.trim()) {
+          const q = input.search.trim().toLowerCase();
+          items = items.filter(
+            (t) =>
+              t.title.toLowerCase().includes(q) ||
+              t.taskId.toLowerCase().includes(q) ||
+              t.summary.toLowerCase().includes(q),
+          );
+        }
+        const limit = input?.limit ?? 50;
+        return {
+          hostId,
+          tasks: items.slice(0, limit),
+          counts: computePreviewTaskCounts(botId),
+          nextCursor: null,
+        };
+      },
+      getBotTask: async (input) => {
+        const found = previewTasks.find((t) => t.taskId === input.taskId) ?? null;
+        return {
+          found: Boolean(found),
+          detail: found
+            ? {
+                task: found,
+                events: [],
+                parentTask: null,
+                childTasks: [],
+              }
+            : null,
+          canEdit: Boolean(found && input.actorMemberId),
+        };
+      },
+      createBotTask: async (input) => {
+        const now = new Date().toISOString();
+        const taskId = `tsk_preview_${Date.now().toString(36)}`;
+        const owner = previewBots.find((b) => b.bot.id === input.ownerBotId);
+        const created: BotTaskRecord = {
+          taskId,
+          rootTaskId: input.parentTaskId ?? taskId,
+          parentTaskId: input.parentTaskId ?? null,
+          title: input.title,
+          summary: input.summary ?? "",
+          status: input.status ?? "pending",
+          priority: input.priority ?? "normal",
+          ownerBotId: input.ownerBotId,
+          ownerBotName: owner?.bot.name ?? input.ownerBotId,
+          requesterKind: "member",
+          requesterId: input.actorMemberId,
+          sourceThreadId: input.sourceThreadId ?? null,
+          sourceAgentId: input.sourceAgentId ?? null,
+          sourceScheduleId: null,
+          sourceTriggerRunId: null,
+          openspecRef: input.openspecRef ?? null,
+          blockedReason: input.blockedReason ?? null,
+          acceptanceCriteria: input.acceptanceCriteria ?? [],
+          autoCreated: false,
+          autoCreateSource: null,
+          startedAt: null,
+          completedAt: null,
+          createdAt: now,
+          updatedAt: now,
+          dependsOn: input.dependsOn ?? [],
+          unmetDependencies: [],
+          links: [],
+          deliverables: [],
+          executionSummary: {
+            activeCount: 0,
+            terminalCount: 0,
+            failedCount: 0,
+            lastTerminalAt: null,
+            links: [],
+          },
+          driftState: "none",
+          driftReason: null,
+        };
+        previewTasks = [created, ...previewTasks];
+        notifyBotTasksChanged();
+        return { ok: true, task: created };
+      },
+      updateBotTask: async (input) => {
+        const existing = previewTasks.find((t) => t.taskId === input.taskId);
+        if (!existing) throw new Error(`Task ${input.taskId} not found`);
+        const now = new Date().toISOString();
+        const nextStatus = input.status ?? existing.status;
+        const removeIds = new Set(input.deliverablesRemoveIds ?? []);
+        const added = (input.deliverablesAdd ?? []).map((d, idx) => ({
+          ...d,
+          deliverableId: `deliv_prev_${Date.now().toString(36)}_${idx}`,
+          taskId: existing.taskId,
+          workspaceId: d.workspaceId ?? null,
+          agentId: d.agentId ?? null,
+          createdBy: input.actorMemberId,
+          createdAt: now,
+        }));
+        const nextTask: BotTaskRecord = {
+          ...existing,
+          title: input.title ?? existing.title,
+          summary: input.summary ?? existing.summary,
+          status: nextStatus,
+          priority: input.priority ?? existing.priority,
+          ownerBotId: input.ownerBotId ?? existing.ownerBotId,
+          parentTaskId:
+            input.parentTaskId !== undefined ? input.parentTaskId : existing.parentTaskId,
+          dependsOn: input.dependsOn ?? existing.dependsOn,
+          blockedReason:
+            input.blockedReason !== undefined ? input.blockedReason : existing.blockedReason,
+          openspecRef: input.openspecRef !== undefined ? input.openspecRef : existing.openspecRef,
+          acceptanceCriteria: input.acceptanceCriteria ?? existing.acceptanceCriteria,
+          deliverables: [
+            ...existing.deliverables.filter((d) => !removeIds.has(d.deliverableId)),
+            ...added,
+          ],
+          driftState: nextStatus === "in_progress" ? existing.driftState : "none",
+          driftReason: nextStatus === "in_progress" ? existing.driftReason : null,
+          updatedAt: now,
+        };
+        previewTasks = previewTasks.map((t) => (t.taskId === nextTask.taskId ? nextTask : t));
+        notifyBotTasksChanged();
+        return { ok: true, task: nextTask };
+      },
+      linkBotTask: async (input) => {
+        const existing = previewTasks.find((t) => t.taskId === input.taskId);
+        if (!existing) throw new Error(`Task ${input.taskId} not found`);
+        const now = new Date().toISOString();
+        const nextTask: BotTaskRecord = {
+          ...existing,
+          links: [
+            ...existing.links,
+            {
+              linkId: `lnk_prev_${Date.now().toString(36)}`,
+              taskId: existing.taskId,
+              kind: input.kind,
+              targetId: input.targetId,
+              hostId: input.hostId ?? hostId,
+              workspaceId: input.workspaceId ?? null,
+              targetBotId: input.targetBotId ?? null,
+              relation: input.relation ?? "executes",
+              label: input.label ?? null,
+              createdAt: now,
+            },
+          ],
+          updatedAt: now,
+        };
+        previewTasks = previewTasks.map((t) => (t.taskId === nextTask.taskId ? nextTask : t));
+        notifyBotTasksChanged();
+        return { ok: true, task: nextTask, deduplicated: false };
+      },
+      dispatchBotTask: async (input) => {
+        const existing = previewTasks.find((t) => t.taskId === input.taskId);
+        if (!existing) throw new Error(`Task ${input.taskId} not found`);
+        const owner = previewBots.find((b) => b.bot.id === existing.ownerBotId);
+        const thread =
+          owner?.threads.find((t) => t.threadId === input.threadId) ??
+          owner?.threads.find((t) => t.threadId === existing.sourceThreadId) ??
+          owner?.threads[0];
+        const nextTask: BotTaskRecord = {
+          ...existing,
+          status: "in_progress",
+          sourceThreadId: thread?.threadId ?? existing.sourceThreadId,
+          updatedAt: new Date().toISOString(),
+        };
+        previewTasks = previewTasks.map((t) => (t.taskId === nextTask.taskId ? nextTask : t));
+        notifyBotTasksChanged();
+        return {
+          ok: true,
+          task: nextTask,
+          threadId: thread?.threadId ?? "thr-conductor-main",
+          agentId: thread?.agentId ?? "ag-bot-conductor",
+        };
+      },
+      getBotTopology: async (input) =>
+        buildShowcaseBotTopology(hostId, { includeHistory30d: input?.includeHistory30d }),
+      getBotTaskFlow: async (input) => buildShowcaseBotTaskFlow(hostId, input.rootTaskId),
+      openBotGraph: (params) => {
+        const targetHost = params.hostId || hostId;
+        previewBotGraphNavigationHandler?.({
+          hostId: targetHost,
+          tab: params.tab,
+          rootTaskId: params.rootTaskId,
+          focusBotId: params.focusBotId,
+        });
+      },
       openBotWorkbench: (params) => {
+        const targetHost = params.hostId || hostId;
+        if (params.focusTaskId) {
+          requestFocusBotTask({
+            hostId: targetHost,
+            botId: params.botId,
+            taskId: params.focusTaskId,
+          });
+        }
         previewBotNavigationHandler?.({
-          hostId: params.hostId || hostId,
+          hostId: targetHost,
           botId: params.botId,
           threadId: params.threadId,
+          inspectorTab: params.inspectorTab,
+          focusTaskId: params.focusTaskId,
         });
       },
     };
@@ -1753,6 +2046,7 @@ export function resetPreviewHostState(): void {
   devicePrefsValues = createInitialDevicePrefsValues();
   hostsInitialized = false;
   previewBotNavigationHandler = null;
+  previewBotGraphNavigationHandler = null;
   rpcHandlerCache.clear();
   emit();
 }

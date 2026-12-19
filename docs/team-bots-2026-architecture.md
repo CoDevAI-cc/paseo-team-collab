@@ -64,17 +64,18 @@ dataDir/
 | **私有 `skills/<id>/SKILL.md` 与 `references/`** | 支持           | 禁止直接写     | `private_skill` 提案，审批后落盘并可推 Hub PR | 仅注入索引（可选 `always_load`）       |
 | **私有 `skills/<id>/scripts/`**                  | 支持           | **严格禁止**   | **严格禁止**                                  | 执行受 `writePolicy` 与 Paseo 审批拦截 |
 
-### 2.3 工作台右侧 5 大正交 Tab
+### 2.3 工作台右侧 Tab 结构（默认 `Tasks` + 5 大正交 Tab）
 
-取代早期平铺的 `Soul | 记忆 | MCP | 技能 | 触发`，旧路由参数自动映射兼容：
+在早期 5 大认知/运行 Tab（`Setup` / `Knowledge` / `Memory` / `Capabilities` / `Runtime`）基础上，工作台右侧栏首位新增默认 Tab **`Tasks`**（旧路由参数 `soul`/`mcp`/`skills`/`triggers` 仍自动映射兼容；已有 `inspectorTabByBot` 记忆值保留不覆盖）：
 
-| 新 Tab   | 承载内容                                                                                              | 映射来源（兼容旧链接） |
-| :------- | :---------------------------------------------------------------------------------------------------- | :--------------------- |
-| **设定** | `SOUL.md`、`AGENTS.md`、继承画像预览与 `USER.md` 补充、Hub `Blueprint`/`Style` 基线                   | 原 `soul`              |
-| **知识** | `hub-knowledge`（CodeGraph + LLM-Wiki 绑定）+ 本地只读 `knowledge/` 索引管理                          | 新增                   |
-| **记忆** | `MEMORY.md` / `daily` / `topics` / `private` 策略、定期折叠、本地 FTS 搜索、`hub-memory`              | 原 `memory`            |
-| **能力** | 宿主机 Skills + 私有 Skill 目录包（含一键推回 Hub PR）、MCP 服务器（含 `knowledge` 角色）、内置工具组 | 原 `skills`、`mcp`     |
-| **运行** | 定时与事件触发、Webhook、预算/写策略护栏、Hub JIT Lease 授权状态                                      | 原 `triggers`          |
+| Tab       | 承载内容                                                                                              | 映射来源（兼容旧链接）     |
+| :-------- | :---------------------------------------------------------------------------------------------------- | :------------------------- |
+| **Tasks** | 当前 Bot 结构化任务清单（含筛选/搜索、红色漂移告警、人工新建/指派/状态维护与一键派发）                | Phase 2 新增（默认首 Tab） |
+| **设定**  | `SOUL.md`、`AGENTS.md`、继承画像预览与 `USER.md` 补充、Hub `Blueprint`/`Style` 基线                   | 原 `soul`                  |
+| **知识**  | `hub-knowledge`（CodeGraph + LLM-Wiki 绑定）+ 本地只读 `knowledge/` 索引管理                          | 新增                       |
+| **记忆**  | `MEMORY.md` / `daily` / `topics` / `private` 策略、定期折叠、本地 FTS 搜索、`hub-memory`              | 原 `memory`                |
+| **能力**  | 宿主机 Skills + 私有 Skill 目录包（含一键推回 Hub PR）、MCP 服务器（含 `knowledge` 角色）、内置工具组 | 原 `skills`、`mcp`         |
+| **运行**  | 定时与事件触发、Webhook、预算/写策略护栏、Hub JIT Lease 授权状态                                      | 原 `triggers`              |
 
 ---
 
@@ -192,3 +193,17 @@ sequenceDiagram
   - `shared/bots.ts` 缓存 `Intl.DateTimeFormat` 实例（Map 上限 64）并抽出 `matchesSimpleCronParts(expr, parts)`，`matchesSimpleCron(expr, date)` 保持导出；`BotScheduler.isScheduleDue`、`isWithinQuietHours` 与墙钟分钟去重键 `formatMinuteKey` 均按 `schedule.timezone` 计算（防跨时区静默时段误判与 DST 回拨重叠小时重复触发）；
   - `bot_manage_schedule` 的 `list` 与 `upsert` 返回 `effectiveTimezone`（`schedule.timezone ?? 宿主默认时区`）和带偏移的 ISO 8601 `nextRunAt`（`cron` 按月/日/时/分字段跳步扫描最多 366 天，确保月级 Cron 与 DST 回拨周准确解析，未命中返回 `null`；`interval` 为 `lastTriggerAt + intervalMinutes`，无触发记录返回 `null`）。
 - **派发前台可见性约束**：`bot_dispatch_agent(action="create")` 调用 `wsRef.agents.create` 时显式传入 `background: false`，防止被调起的回归评测或协作子会话继承 Bot 自身的后台隐藏属性。
+
+---
+
+## 九、Bot Task List 与全局协同拓扑 / 任务推进图（Phase 2 & Phase 3）
+
+- **统一结构化 Task 模型（`shared/bot-tasks.ts`、`server/bot-memory.ts`、`server/bot-task-service.ts`）**：
+  - 在 `bots.sqlite` 新增 `bot_tasks`、`bot_task_dependencies`、`bot_task_links`、`bot_task_deliverables`、`bot_task_events` 5 张表，并为 `bot_dispatches`、`bot_delegations`、`bot_trigger_runs` 幂等增补 `task_id` 列；删除 Bot 时将未终结任务软取消保留历史树。
+  - `BotTaskService` 在单事务内检验 `parentTaskId` 与 `dependsOn` 环路及树深（上限 6 层）并级联重算子孙节点 `root_task_id`；通过 Paseo `agents.list` 2s 缓存实时读取关联 Agent 执行态，并与业务态比对输出红色漂移待验收告警（含 15s 空闲 / 60s 运行防抖）。
+  - 会话启动时向受管 Bot 注入精简 `[Active Bot Tasks]`（上限 12 条 / 2048 bytes）；多步任务或调用 `bot_dispatch_agent` / `bot_handoff_workspace` / `team_bot_delegate` / 原生 `create_agent`（由 `agent.create.after` 识别受管 Bot 子代理兜底）未传 `taskId` 时自动补建关联 Task，并在线程插入单行紧凑 `BotTaskTimelineCard` 与同步 Inspector `Tasks` 列表。
+- **全局协同拓扑图与任务推进图（`shared/bot-graph-model.ts`、`server/bot-graph-service.ts`、`client/bot-graph-screen.tsx`）**：
+  - **全局协同拓扑图（`BotTopologyView`）**：固定三层水平布局（`成员与触发器 → Team Bots → 工作区与 Agents`），宽屏经 `client/web.ts` 中严格 `Platform.OS === "web"` 门控的 `GraphEdgeSvgOverlay` 绘制曲线箭头，移动端自动降级为纯 React Native 折叠层级与连接标签。`Bot ↔ Bot` 连线完全由真实委派、跨 Bot 任务、事件与交接动态聚合（活跃实线含计数与告警色 + 可通过 `botGraphShowHistory30d` 开关控制的近 30 天历史虚线），不读取静态配置。工作区内已归档/关闭 Agent 自动折叠为 `+N 已归档` 计数徽章。
+  - **右侧详情抽屉（`BotGraphDetailDrawer`）**：复用 `InPlacePermissionPanel` 在抽屉内原地审批或拒绝关联 Agent 权限请求，查看 30 天历史协作清单、产出物与关联根任务，并一键跳转线程、工作区或原生 Agent。
+  - **任务推进图（`BotTaskFlowView`）**：按 `rootTaskId` 基于 Kahn 算法进行 DAG 分层，支持「Bot 泳道 / DAG 任务树」切换，区分父子拆解、前置依赖（虚线未满足 / 绿色已满足）与跨 Bot 转交，显示任务耗时、阻塞原因与交付物，并与拓扑图高亮子图双向联动。
+  - **隐私裁剪**：`BotGraphService` 在请求级按调用成员执行 `canMemberViewBot` 过滤，绝不向无权成员暴露他人私有 Bot 节点、跨 Bot 边或子任务。

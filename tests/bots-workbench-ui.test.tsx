@@ -1330,6 +1330,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
     expect(normalizeBotInspectorTab("mcp")).toBe("capabilities");
     expect(normalizeBotInspectorTab("skills")).toBe("capabilities");
     expect(normalizeBotInspectorTab("triggers")).toBe("runtime");
+    expect(normalizeBotInspectorTab("tasks")).toBe("tasks");
     expect(normalizeBotInspectorTab("setup")).toBe("setup");
     expect(normalizeBotInspectorTab("knowledge")).toBe("knowledge");
     expect(normalizeBotInspectorTab("memory")).toBe("memory");

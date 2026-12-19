@@ -321,6 +321,7 @@ export const BotDelegationRecordSchema = z.object({
   verdict: BotReviewVerdictSchema.nullable().catch(null).optional(),
   resultSummary: z.string().nullable().default(null),
   callbackDelivered: z.boolean().default(false),
+  taskId: z.string().nullable().catch(null).optional(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
   completedAt: z.string().nullable().default(null),
@@ -345,6 +346,7 @@ export const BotTriggerRunRecordSchema = z.object({
   triggerId: z.string().nullable().default(null),
   status: BotTriggerRunStatusSchema,
   summary: z.string().max(400),
+  taskId: z.string().nullable().catch(null).optional(),
   createdAt: z.string().min(1),
 });
 export type BotTriggerRunRecord = z.infer<typeof BotTriggerRunRecordSchema>;
@@ -601,6 +603,8 @@ export const BotRuntimeSummarySchema = z.object({
   pendingEvolutionCount: z.number().int().nonnegative().optional(),
   needsInputCount: z.number().int().nonnegative().optional(),
   unreadThreadCount: z.number().int().nonnegative().optional(),
+  activeTaskCount: z.number().int().nonnegative().catch(0).optional(),
+  driftAlertTaskCount: z.number().int().nonnegative().catch(0).optional(),
   threads: z.array(BotThreadSummarySchema).default([]),
   canEdit: z.boolean().default(false),
 });
@@ -641,6 +645,7 @@ export function classifyMemoryRelPath(relPath: string): {
 }
 
 export const BOT_CANONICAL_INSPECTOR_TABS = [
+  "tasks",
   "setup",
   "knowledge",
   "memory",
@@ -657,6 +662,7 @@ export function normalizeBotInspectorTab(
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim().toLowerCase();
   if (
+    trimmed === "tasks" ||
     trimmed === "setup" ||
     trimmed === "knowledge" ||
     trimmed === "memory" ||
@@ -1824,6 +1830,7 @@ export interface BotDockAlertSummary {
   readonly interventionCount: number;
   readonly unreadMessageCount: number;
   readonly evolutionCount: number;
+  readonly driftAlertTaskCount: number;
   readonly runningCount: number;
   readonly totalAttentionCount: number;
 }
@@ -1842,11 +1849,13 @@ export function computeBotDockAlertSummary(
   let interventionCount = 0;
   let unreadMessageCount = 0;
   let evolutionCount = 0;
+  let driftAlertTaskCount = 0;
   let runningCount = 0;
 
   for (const item of items) {
     const evolution = Math.max(0, item.pendingEvolutionCount ?? 0);
     evolutionCount += evolution;
+    driftAlertTaskCount += Math.max(0, item.driftAlertTaskCount ?? 0);
     if (item.status === "running") {
       runningCount += 1;
     }
@@ -1890,8 +1899,10 @@ export function computeBotDockAlertSummary(
     interventionCount,
     unreadMessageCount,
     evolutionCount,
+    driftAlertTaskCount,
     runningCount,
-    totalAttentionCount: interventionCount + unreadMessageCount + evolutionCount,
+    totalAttentionCount:
+      interventionCount + unreadMessageCount + evolutionCount + driftAlertTaskCount,
   };
 }
 
@@ -1900,7 +1911,12 @@ function botUrgencyRank(item: BotRuntimeSummary): number {
   if (item.status === "needs_input") return 1;
   if (item.status === "error") return 2;
   const summary = computeBotDockAlertSummary([item]);
-  if (item.status === "unread" || summary.unreadMessageCount > 0 || summary.evolutionCount > 0) {
+  if (
+    item.status === "unread" ||
+    summary.unreadMessageCount > 0 ||
+    summary.evolutionCount > 0 ||
+    summary.driftAlertTaskCount > 0
+  ) {
     return 3;
   }
   if (item.status === "running") return 4;

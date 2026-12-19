@@ -1,0 +1,105 @@
+# Spec Delta
+
+## Purpose
+
+Define unified SQLite persistence, creation thresholds, automatic task backfill on dispatch and delegation, factual-vs-business status separation with drift alerts, dual in-chat/workbench UI controls, and bounded prompt injection for Team Collab Bot Tasks.
+
+## ADDED Requirements
+
+### Requirement: Unified Bot Task Persistence and Lossless SQLite Migration
+
+The plugin SHALL store Bot tasks, dependencies, links, deliverables, and events in `dataDir/bots/bots.sqlite`, using idempotent migrations (`CREATE TABLE/INDEX IF NOT EXISTS`, `PRAGMA table_info`) targeting `v6` after merging Phase 1 (`v5`, `5` pre-rebase without `user_version === 4` checks). Single-bot views filter by `owner_bot_id`.
+
+#### Scenario: Existing v4 or Phase 1 v5 database upgrades idempotently on startup
+
+- **WHEN** `BotMemoryStore` opens an existing `bots.sqlite` at `PRAGMA user_version = 4` (or Phase 1 `v5`) containing historical rows
+- **THEN** all 5 task tables and indexes are created idempotently, missing `task_id` columns are appended to `bot_dispatches`, `bot_delegations`, and `bot_trigger_runs`, `PRAGMA user_version` advances to the store target version, and all existing rows remain intact and readable
+
+#### Scenario: Deleting an owner bot preserves cross-bot task history
+
+- **WHEN** a bot referenced as `owner_bot_id` on tasks is deleted via `deleteBotData`
+- **THEN** open tasks owned by that bot are soft-cancelled (`status = 'cancelled'`, `blocked_reason = 'Owner bot deleted'`) instead of hard-deleting `bot_tasks` rows, preserving `root_task_id` trees and dependency edges
+
+### Requirement: Task Creation Threshold and Built-in `bot_task_*` Toolset
+
+Bots MUST NOT create tasks for single-turn Q&A and SHALL use `bot_task_*` for multi-step/delegated work. `bot_task_update`/`bot_task_link` MUST enforce bot write ACL (`owner_bot_id` or permitted `bot:` requester), reject cyclic `dependsOn`/`parentTaskId` graphs (depth `<= 6`), recompute descendant `root_task_id` on reparenting, and clear fields on `null`.
+
+#### Scenario: Cyclic dependency update is rejected atomically
+
+- **WHEN** a bot or user calls `bot_task_update` or `bot_task_create` with a `dependsOn` edge that introduces a cycle (or points to the task itself)
+- **THEN** the operation fails with a descriptive error before writing any database changes
+
+#### Scenario: Reparenting parentTaskId validates cycles/depth and cascade-recomputes root_task_id
+
+- **WHEN** `bot_task_update` sets `parentTaskId` to another task or `null` (splitting into an independent root)
+- **THEN** parent-child cycle detection and max tree depth (`<= 6`) are validated before mutation; invalid reparenting fails atomically, and valid reparenting updates `root_task_id` for the task and all descendant subtasks inside one SQLite transaction
+
+#### Scenario: Unauthorized bot cannot mutate or link another bot's task
+
+- **WHEN** Bot C invokes `bot_task_update` or `bot_task_link` on a task owned by Bot B (`requester_id` is neither `bot:C` nor allowed)
+- **THEN** the request fails with an authorization error without modifying any task data or events
+
+#### Scenario: Explicit null clears optional task metadata
+
+- **WHEN** `bot_task_update` is called with `blockedReason: null` or `openspecRef: null` while omitting `summary`
+- **THEN** `blocked_reason` or `openspec_ref` is cleared to `NULL` in SQLite while `summary` retains its previous value
+
+### Requirement: Automatic Task Backfill on Dispatch, Delegation, Handoff, and Native `create_agent` Hook
+
+Plugin dispatch tools without `taskId` SHALL auto-create and return `taskId` synchronously. For Paseo native `create_agent` (covering both `background: true` and `false` managed-bot child agents), hooks MUST bypass the `background` early-return, deduplicate against `bot_dispatches`, bind `labels["team-collab.task-id"]`, or backfill a task asynchronously.
+
+#### Scenario: Plugin dispatch without taskId auto-creates and returns taskId
+
+- **WHEN** a managed bot calls `bot_dispatch_agent(action="create")` omitting `taskId`
+- **THEN** a task with `status = 'in_progress'`, `auto_created = 1`, and `auto_create_source = 'dispatch'` is persisted, linked to the agent and `dispatchId`, and `taskId` is returned synchronously in `structuredContent` and included in `[Dispatched Agent Result]` callbacks
+
+#### Scenario: Bot-to-bot delegation auto-creates child task in target bot scope
+
+- **WHEN** Bot A invokes `team_bot_delegate` targeting Bot B with `parentTaskId` (or without `taskId`)
+- **THEN** a task owned by Bot B is created (inheriting `root_task_id` when `parentTaskId` is given), linked to `delegationId`, persisted on `bot_delegations.task_id`, returned synchronously as `taskId`, and passed in both the delegation prompt envelope and `[Bot Result]` callback
+
+#### Scenario: Native `create_agent` child agent (`background: true` or `false`) is captured without duplication
+
+- **WHEN** a managed bot invokes Paseo native `create_agent` (either inheriting `background: true` or passing `background: false`) with or without `labels["team-collab.task-id"]`
+- **THEN** `agent.create.after` matches the child agent via `parentAgentId`, skips duplicate creation if already linked by `bot_dispatches`, binds `labels["team-collab.task-id"]` or creates a `native_create_agent_hook` task, appends a timeline card to the parent bot thread, and exposes the `taskId` on subsequent `[Active Bot Tasks]` context injections
+
+### Requirement: Separation of Factual Execution State and Business Status with Drift Alerting
+
+The plugin SHALL derive factual execution state read-only from paginated Paseo `agents.list` snapshots (never calling `timeline.refetch` on closed agents) and fallback records, and MUST NOT auto-overwrite business `status` (`pending | in_progress | waiting | blocked | done | cancelled`). When `in_progress` outlives terminal executions past the debounce window, UI SHALL raise a red drift alert.
+
+#### Scenario: Execution finishes while business status remains in_progress past grace window
+
+- **WHEN** a task has `status = 'in_progress'`, at least one `executes` or `delegates` link, zero active executions, and its last linked agent finished `completed` or `idle` past the `15s` idle (`60s` running-bot settling) debounce window (or immediately on `failed`/`closed`/`archived` when the bot is idle)
+- **THEN** `driftState` transitions to `'needs_review'` and UI surfaces a red pending-verification alert with quick actions to mark `done`, mark `blocked`, or open the thread
+
+### Requirement: Dual In-Chat Timeline Card and Synchronized Workbench Task List with Human CRUD
+
+Bot task changes SHALL append a compact single-row `team-collab-bot-task-card` timeline item to the source thread while syncing live with the Workbench `"tasks"` panel via `team_collab.bots.tasks.events`. Authorized humans MUST be able to create `pending` tasks, edit, reassign, cancel, and run one-click `"Dispatch to Bot Now"`, while read-only viewers see no write controls.
+
+#### Scenario: Compact timeline card expands and focuses the workbench task list
+
+- **WHEN** a `team-collab-bot-task-card` item renders in a thread timeline
+- **THEN** it displays as a compact single-line summary by default without nested `<Pressable>` elements, expands on press to show summary and deliverables, and navigates/focuses the matching item in the `"tasks"` inspector panel
+
+#### Scenario: Human creates pending task and dispatches it to a bot
+
+- **WHEN** an authorized member creates a task from the Workbench `"tasks"` panel and clicks `"Dispatch to Bot Now"`
+- **THEN** the task is created with `status = 'pending'`, and dispatching atomically verifies authorization, transitions `status` to `'in_progress'`, sends `[Task Assigned: <taskId>]` to the target bot thread, appends a timeline card, and switches focus to that thread
+
+### Requirement: Bounded Active Task Context Injection into Bot Sessions
+
+During `agent.open.before` for managed bot sessions, `BotRuntime` SHALL inject an `[Active Bot Tasks]` prompt section ordered deterministically (current thread first, `needs_review` drift tasks, `in_progress`, `blocked`/`waiting`, `pending`) bounded strictly to at most `12` tasks and `2048` UTF-8 bytes, and omit it when zero active tasks exist. Manual `pending` UI creation MUST NOT force-`reload()` open idle sessions.
+
+#### Scenario: Large backlog truncates deterministically within 2048 bytes
+
+- **WHEN** a bot owns 30 active tasks when a session opens
+- **THEN** `[Active Bot Tasks]` includes highest-priority tasks first up to `12` items and `2048` UTF-8 bytes, appending a `+N more` hint directing the bot to `bot_task_list`, while an open idle bot session is not forcibly reloaded upon manual UI task creation
+
+### Requirement: Concept Boundaries with Threads, OpenSpec, and Schedules
+
+Tasks SHALL reference `sourceThreadId` (Threads remain conversation containers), optional `openspecRef` / `openspec` deliverables (OpenSpec remains the repository specification source), and optional `sourceScheduleId` / `sourceTriggerRunId` only for concrete work produced by a trigger run. Unfired schedule definitions MUST NOT populate the Task List.
+
+#### Scenario: Recurring schedule configuration does not pollute Task List
+
+- **WHEN** a bot has 5 configured recurring entries in `bot.schedules` that have not created concrete tasks
+- **THEN** `bot_task_list` and the Workbench `"tasks"` panel return 0 schedule configuration entries while still permitting triggered runs that execute multi-step work to attach `sourceScheduleId` to produced tasks

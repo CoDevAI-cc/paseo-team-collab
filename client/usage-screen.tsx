@@ -60,7 +60,12 @@ import {
   type FederatedWorkspaceUsageDetail,
 } from "./federated-observability.js";
 import { FlowBoardView } from "./flow-board-view.js";
-import { openHostHandoffPanel, refreshHostSnapshot, useTeamCollabHosts } from "./host-registry.js";
+import {
+  openHostBotGraph,
+  openHostHandoffPanel,
+  refreshHostSnapshot,
+  useTeamCollabHosts,
+} from "./host-registry.js";
 import { TEAM_USAGE_SCREEN_ID, useTeamCollabTranslation } from "./messages.js";
 import { TriageView } from "./triage-view.js";
 import {
@@ -1272,6 +1277,22 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
             )}
 
             <View style={styles.exportRow}>
+              <ActionButton
+                accessibilityLabel={t("usage.openBotGraphAction")}
+                label={layout.compact ? undefined : t("usage.openBotGraphAction")}
+                icon="GitMerge"
+                variant="outline"
+                compactSize
+                theme={theme}
+                compactLayout={layout.compact}
+                onPress={() =>
+                  openHostBotGraph({
+                    hostId: selectedHostId === ALL_HOSTS_FILTER ? host.id : selectedHostId,
+                    tab: "topology",
+                    ...(defaultMemberId ? { actorMemberId: defaultMemberId } : {}),
+                  })
+                }
+              />
               <ActionButton
                 accessibilityLabel={t("usage.refreshAction")}
                 icon="RefreshCw"
