@@ -24,6 +24,7 @@ import {
   BotTaskRecordSchema,
   DEFAULT_BOT_GUARDRAILS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
   TEAM_COLLAB_TASK_ID_META_KEY,
   teamCollabBotsTaskCreateRpc,
@@ -1456,5 +1457,285 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       limit: 205,
     });
     expect(cancelledRows.totalCount).toBe(205);
+  });
+
+  it("enforces H1 fail-closed visibility for deleted bots and H2 legacy link resolution in buildWorkspaceBotBriefs", async () => {
+    const db = new DatabaseSync(path.join(botStore.botsRootDir, "bots.sqlite"));
+    try {
+      // Create tasks for: deleted team bot (tombstone), deleted personal bot (tombstone),
+      // legacy deleted bot (no tombstone, metadata team scope), legacy deleted bot (no tombstone, no scope, requester alice),
+      // and legacy task link rows (workspace_id = NULL).
+      const teamDelBot = makeBot({
+        id: "team-del",
+        name: "Old Release Bot",
+        shortName: "OldRel",
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: "release",
+      });
+      const personalDelBot = makeBot({
+        id: "pers-del",
+        name: "Alice Old Helper",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+      });
+
+      const tTeamDel = memoryStore.createTask({
+        title: "Team deleted task",
+        status: "in_progress",
+        ownerBotId: teamDelBot.id,
+        requesterKind: "member",
+        requesterId: "alice",
+        nowIso: "2026-12-10T08:00:00.000Z",
+      });
+      memoryStore.addTaskLink({
+        taskId: tTeamDel.taskId,
+        kind: "workspace",
+        targetId: "ws_tomb_team",
+        workspaceId: "ws_tomb_team",
+        nowIso: "2026-12-10T08:00:00.000Z",
+      });
+      memoryStore.deleteBotData(teamDelBot.id, teamDelBot);
+
+      const tPersDel = memoryStore.createTask({
+        title: "Personal deleted task",
+        status: "in_progress",
+        ownerBotId: personalDelBot.id,
+        requesterKind: "member",
+        requesterId: "alice",
+        nowIso: "2026-12-10T08:05:00.000Z",
+      });
+      memoryStore.addTaskLink({
+        taskId: tPersDel.taskId,
+        kind: "workspace",
+        targetId: "ws_tomb_pers",
+        workspaceId: "ws_tomb_pers",
+        nowIso: "2026-12-10T08:05:00.000Z",
+      });
+      memoryStore.deleteBotData(personalDelBot.id, personalDelBot);
+
+      // No tombstone, ws.metadata team scope
+      const tMetaTeam = memoryStore.createTask({
+        title: "Meta scoped deleted task",
+        status: "done",
+        ownerBotId: "meta-team-del",
+        requesterKind: "member",
+        requesterId: "alice",
+        nowIso: "2026-12-10T09:00:00.000Z",
+      });
+      // H2: legacy kind='workspace' link with workspace_id = NULL
+      db.prepare(
+        `INSERT INTO bot_task_links (link_id, task_id, kind, target_id, workspace_id, relation, created_at)
+         VALUES (?, ?, 'workspace', ?, NULL, 'observes', ?)`,
+      ).run("tlk_legacy_ws_1", tMetaTeam.taskId, "ws_legacy_meta", "2026-12-10T09:00:00.000Z");
+
+      // No tombstone, no ws.metadata scope -> requester-only fail-closed
+      const tNoScope = memoryStore.createTask({
+        title: "Unknown scope deleted task",
+        status: "cancelled",
+        ownerBotId: "orphan-del",
+        requesterKind: "member",
+        requesterId: "alice",
+        nowIso: "2026-12-10T10:00:00.000Z",
+      });
+      // H2: legacy kind='agent' link with workspace_id = NULL (resolved via liveMap)
+      db.prepare(
+        `INSERT INTO bot_task_links (link_id, task_id, kind, target_id, workspace_id, relation, created_at)
+         VALUES (?, ?, 'agent', ?, NULL, 'executes', ?)`,
+      ).run("tlk_legacy_ag_1", tNoScope.taskId, "ag_legacy_live", "2026-12-10T10:00:00.000Z");
+
+      // Live personal bot task (should be hidden from carol/bob)
+      const tLivePers = memoryStore.createTask({
+        title: "Alice live private task",
+        status: "in_progress",
+        ownerBotId: personalAliceBot.id,
+        requesterKind: "member",
+        requesterId: "alice",
+        nowIso: "2026-12-10T11:00:00.000Z",
+      });
+      memoryStore.addTaskLink({
+        taskId: tLivePers.taskId,
+        kind: "agent",
+        targetId: "ag_running_live",
+        workspaceId: "ws_live_mixed",
+        nowIso: "2026-12-10T11:00:00.000Z",
+      });
+      // Live team bot task on same workspace (with archived agent -> hasActiveAgent must be false)
+      const tLiveTeam = memoryStore.createTask({
+        title: "Team done task",
+        status: "done",
+        ownerBotId: teamBot.id,
+        requesterKind: "member",
+        requesterId: "carol",
+        nowIso: "2026-12-10T11:05:00.000Z",
+      });
+      memoryStore.addTaskLink({
+        taskId: tLiveTeam.taskId,
+        kind: "agent",
+        targetId: "ag_archived_live",
+        workspaceId: "ws_live_mixed",
+        nowIso: "2026-12-10T11:05:00.000Z",
+      });
+
+      const workspacesById = new Map<string, { metadata?: unknown }>([
+        [
+          "ws_legacy_meta",
+          {
+            metadata: {
+              [TEAM_COLLAB_DISPATCHED_BOT_META_KEY]: {
+                botId: "meta-team-del",
+                botName: "Legacy Team Bot",
+                botScope: "team",
+                ownerMemberId: "alice",
+                teamSlug: "release",
+                dispatchedAt: "2026-12-10T09:00:00.000Z",
+                source: "dispatch",
+              },
+            },
+          },
+        ],
+      ]);
+
+      const mockPaseo = {
+        agents: {
+          list: async () => ({
+            entries: [
+              {
+                id: "ag_legacy_live",
+                workspaceId: "ws_legacy_agent",
+                status: "idle",
+                lastActivityAt: "2026-12-10T10:05:00.000Z",
+              },
+              {
+                id: "ag_running_live",
+                workspaceId: "ws_live_mixed",
+                status: "running",
+                lastActivityAt: "2026-12-10T11:10:00.000Z",
+              },
+              {
+                id: "ag_archived_live",
+                workspaceId: "ws_live_mixed",
+                status: "running",
+                archivedAt: "2026-12-10T11:09:00.000Z",
+                lastActivityAt: "2026-12-10T11:08:00.000Z",
+              },
+            ],
+          }),
+        },
+      } as never;
+
+      // Alice sees all of hers + release team bots
+      const aliceBriefs = await taskService.buildWorkspaceBotBriefs({
+        workspacesById,
+        actorMemberId: "alice",
+        paseo: mockPaseo,
+        nowMs: Date.parse("2026-12-10T12:00:00.000Z"),
+      });
+      const aliceByWs = new Map(
+        aliceBriefs.workspaceBots.map((w) => [w.workspaceId, w.participants]),
+      );
+      expect(aliceByWs.get("ws_tomb_team")?.map((p) => [p.botId, p.isDeleted])).toEqual([
+        ["team-del", true],
+      ]);
+      expect(aliceByWs.get("ws_tomb_pers")?.map((p) => [p.botId, p.isDeleted])).toEqual([
+        ["pers-del", true],
+      ]);
+      expect(aliceByWs.get("ws_legacy_meta")?.[0]).toMatchObject({
+        botId: "meta-team-del",
+        isDeleted: true,
+        hasActiveTask: false,
+      });
+      expect(aliceByWs.get("ws_legacy_agent")?.[0]).toMatchObject({
+        botId: "orphan-del",
+        isDeleted: true,
+        hasActiveAgent: false,
+        hasActiveTask: false,
+      });
+      const aliceMixed = aliceByWs.get("ws_live_mixed")!;
+      expect(aliceMixed.find((p) => p.botId === personalAliceBot.id)?.hasActiveAgent).toBe(true);
+      expect(aliceMixed.find((p) => p.botId === teamBot.id)).toMatchObject({
+        hasActiveAgent: false,
+        hasActiveTask: false,
+      });
+
+      // Filtered query still resolves legacy kind='agent' row via liveMap (H2)
+      const filteredLegacy = await taskService.buildWorkspaceBotBriefs({
+        workspaceIds: ["ws_legacy_agent"],
+        workspacesById,
+        actorMemberId: "alice",
+        paseo: mockPaseo,
+        nowMs: Date.parse("2026-12-10T12:00:00.000Z"),
+      });
+      expect(filteredLegacy.workspaceBots.map((w) => w.workspaceId)).toEqual(["ws_legacy_agent"]);
+
+      // Carol (same release team) sees team-del and meta-team-del, NEVER pers-del / orphan-del / personalAliceBot
+      const carolBriefs = await taskService.buildWorkspaceBotBriefs({
+        workspacesById,
+        actorMemberId: "carol",
+        paseo: mockPaseo,
+        nowMs: Date.parse("2026-12-10T12:00:00.000Z"),
+      });
+      const carolByWs = new Map(
+        carolBriefs.workspaceBots.map((w) => [w.workspaceId, w.participants.map((p) => p.botId)]),
+      );
+      expect(carolByWs.get("ws_tomb_team")).toEqual(["team-del"]);
+      expect(carolByWs.get("ws_legacy_meta")).toEqual(["meta-team-del"]);
+      expect(carolByWs.has("ws_tomb_pers")).toBe(false);
+      expect(carolByWs.has("ws_legacy_agent")).toBe(false);
+      expect(carolByWs.get("ws_live_mixed")).toEqual([teamBot.id]);
+
+      // Bob (infra team) sees NONE of them (strict H1 fail-closed)
+      const bobBriefs = await taskService.buildWorkspaceBotBriefs({
+        workspacesById,
+        actorMemberId: "bob",
+        paseo: mockPaseo,
+        nowMs: Date.parse("2026-12-10T12:00:00.000Z"),
+      });
+      expect(bobBriefs.workspaceBots).toEqual([]);
+      expect(bobBriefs.botCatalog).toEqual([]);
+
+      // Recreating bot clears tombstone
+      expect(memoryStore.listBotTombstones(["team-del"]).size).toBe(1);
+      memoryStore.clearBotTombstone("team-del");
+      expect(memoryStore.listBotTombstones(["team-del"]).size).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("caps workspace bot participants at 32", async () => {
+    for (let i = 0; i < 36; i += 1) {
+      const bot = makeBot({
+        id: `cap-bot-${String(i).padStart(2, "0")}`,
+        name: `Cap Bot ${i}`,
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: "release",
+      });
+      botStore.upsertBot(bot);
+      const task = memoryStore.createTask({
+        title: `Cap task ${i}`,
+        status: "in_progress",
+        ownerBotId: bot.id,
+        requesterKind: "member",
+        requesterId: "alice",
+        nowIso: `2026-12-11T00:${String(i).padStart(2, "0")}:00.000Z`,
+      });
+      memoryStore.addTaskLink({
+        taskId: task.taskId,
+        kind: "workspace",
+        targetId: "ws_cap_test",
+        workspaceId: "ws_cap_test",
+        nowIso: `2026-12-11T00:${String(i).padStart(2, "0")}:00.000Z`,
+      });
+    }
+    const res = await taskService.buildWorkspaceBotBriefs({
+      workspaceIds: ["ws_cap_test"],
+      actorMemberId: "alice",
+      paseo: { agents: { list: async () => ({ entries: [] }) } } as never,
+    });
+    expect(res.workspaceBots).toHaveLength(1);
+    expect(res.workspaceBots[0]!.participants).toHaveLength(32);
   });
 });

@@ -610,6 +610,14 @@ export default function contribute(
     getPolicies,
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     notifications: server.notifications,
+    queryWorkspaceBots: ({ workspaceIds, workspacesById, actorMemberId, paseo, nowMs }) =>
+      botTaskService.buildWorkspaceBotBriefs({
+        workspaceIds,
+        workspacesById,
+        actorMemberId,
+        paseo,
+        nowMs,
+      }),
     onLiveIssueDetected: ({ agent, liveIssue, paseo }) => {
       capturePaseo(paseo);
       void (async () => {
@@ -739,6 +747,10 @@ export default function contribute(
         )
         .catch(() => {});
     },
+  });
+  botTaskService.setOnTaskChange(() => {
+    invalidateSnapshotCache();
+    triageMonitor.bumpRevision();
   });
   const knownRepoDirs = new Set<string>();
   const trackRepoDir = (cwd: string) => {
@@ -1215,8 +1227,31 @@ export default function contribute(
       if (snapshotCache && snapshotGeneration === genAtCacheRead) {
         await resolveHostId(paseo);
         reconcileInitialMemberPrimaryBotsIfReady();
+        const cachedWorkspacesById = new Map(
+          snapshotCache.activeWorkspaces.map((ws) => [ws.id, ws] as const),
+        );
+        let botBriefs: {
+          workspaceBots: NonNullable<TeamCollabSidebarSnapshotOutput["workspaceBots"]>;
+          botCatalog: NonNullable<TeamCollabSidebarSnapshotOutput["botCatalog"]>;
+        } | null = null;
+        try {
+          botBriefs = await botTaskService.buildWorkspaceBotBriefs({
+            workspaceIds: requestedWorkspaceIds,
+            workspacesById: cachedWorkspacesById,
+            actorMemberId: input?.actorMemberId ?? null,
+            paseo,
+          });
+        } catch {
+          botBriefs = null;
+        }
         return {
           ...(refreshedValue ?? snapshotCache.value),
+          ...(botBriefs
+            ? {
+                workspaceBots: botBriefs.workspaceBots,
+                botCatalog: botBriefs.botCatalog,
+              }
+            : {}),
           labelColors: labelColorsReader.read(),
           savedViews: savedViewsStore.list(),
           memberPrefs: memberPrefsStore.list(),
@@ -1308,6 +1343,23 @@ export default function contribute(
 
     return {
       ...baseSnapshot,
+      ...(await (async () => {
+        try {
+          const workspacesById = new Map(activeWorkspaces.map((ws) => [ws.id, ws] as const));
+          const botBriefs = await botTaskService.buildWorkspaceBotBriefs({
+            workspaceIds: requestedWorkspaceIds,
+            workspacesById,
+            actorMemberId: input?.actorMemberId ?? null,
+            paseo,
+          });
+          return {
+            workspaceBots: botBriefs.workspaceBots,
+            botCatalog: botBriefs.botCatalog,
+          };
+        } catch {
+          return {};
+        }
+      })()),
       labelColors,
       savedViews,
       memberPrefs,
@@ -2078,21 +2130,30 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(paseo);
     reconcileInitialMemberPrimaryBotsIfReady();
-    return botRuntime.createBot(input, paseo);
+    const res = await botRuntime.createBot(input, paseo);
+    invalidateSnapshotCache();
+    triageMonitor.bumpRevision();
+    return res;
   });
   server.handle(teamCollabBotsUpdateRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(paseo);
     reconcileInitialMemberPrimaryBotsIfReady();
-    return botRuntime.updateBot(input, paseo);
+    const res = await botRuntime.updateBot(input, paseo);
+    invalidateSnapshotCache();
+    triageMonitor.bumpRevision();
+    return res;
   });
   server.handle(teamCollabBotsDeleteRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(paseo);
     reconcileInitialMemberPrimaryBotsIfReady();
-    return botRuntime.deleteBot(input, paseo);
+    const res = await botRuntime.deleteBot(input, paseo);
+    invalidateSnapshotCache();
+    triageMonitor.bumpRevision();
+    return res;
   });
   server.handle(teamCollabBotsEnsurePrimaryRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
@@ -3373,6 +3434,8 @@ export default function contribute(
         changedFiles: artifacts.changedFiles?.files ?? [],
         paseo: context.paseo,
       });
+      invalidateSnapshotCache();
+      triageMonitor.bumpRevision();
 
       // If workspace owner changed while this turn was running, reload session now for the next turn
       await attributionGuard.handleAgentTurnAfterReloadIfNeeded(agent.id, context.paseo);

@@ -12,6 +12,7 @@ import {
   TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_KIND,
   TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION,
   TEAM_COLLAB_COLOR_META_KEY,
+  TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
   TEAM_COLLAB_ICON_META_KEY,
   TEAM_COLLAB_LINEAGE_ID_META_KEY,
   TEAM_COLLAB_MIGRATED_TO_META_KEY,
@@ -21,6 +22,7 @@ import {
   decodeCrossHostChunkFrame,
   encodeCrossHostChunkFrame,
   normalizeTeamSlug,
+  parseWorkspaceDispatchedBotMetadata,
   parseWorkspaceLineageId,
   parseWorkspaceMigratedToMetadata,
   sanitizeCrossHostCollaborationSummaryFields,
@@ -2035,6 +2037,11 @@ export class CrossHostHandoffCoordinator {
           const sanitizedNote = sanitizeWorkspaceNoteInput(input.collaboration.note);
           const sanitizedIcon = sanitizeWorkspaceIconInput(input.collaboration.icon);
           const sanitizedColor = sanitizeWorkspaceColorInput(input.collaboration.color);
+          const sanitizedDispatchedBot = parseWorkspaceDispatchedBotMetadata(
+            input.collaboration.dispatchedBot
+              ? { [TEAM_COLLAB_DISPATCHED_BOT_META_KEY]: input.collaboration.dispatchedBot }
+              : null,
+          );
 
           let branchPlan: CrossHostBranchPlan;
           if (createdNewProject) {
@@ -2152,6 +2159,8 @@ export class CrossHostHandoffCoordinator {
                         [TEAM_COLLAB_NOTE_META_KEY]: prevMeta[TEAM_COLLAB_NOTE_META_KEY] ?? null,
                         [TEAM_COLLAB_ICON_META_KEY]: prevMeta[TEAM_COLLAB_ICON_META_KEY] ?? null,
                         [TEAM_COLLAB_COLOR_META_KEY]: prevMeta[TEAM_COLLAB_COLOR_META_KEY] ?? null,
+                        [TEAM_COLLAB_DISPATCHED_BOT_META_KEY]:
+                          prevMeta[TEAM_COLLAB_DISPATCHED_BOT_META_KEY] ?? null,
                       } as Parameters<typeof handle.setMetadata>[0])
                       .catch(() => {});
                   }
@@ -2179,6 +2188,7 @@ export class CrossHostHandoffCoordinator {
                     note: sanitizedNote,
                     icon: sanitizedIcon,
                     color: sanitizedColor,
+                    ...(sanitizedDispatchedBot ? { dispatchedBot: sanitizedDispatchedBot } : {}),
                   },
                   paseo,
                 );
@@ -2241,6 +2251,10 @@ export class CrossHostHandoffCoordinator {
           if (sanitizedNote) metadata[TEAM_COLLAB_NOTE_META_KEY] = sanitizedNote;
           if (sanitizedIcon) metadata[TEAM_COLLAB_ICON_META_KEY] = sanitizedIcon;
           if (sanitizedColor) metadata[TEAM_COLLAB_COLOR_META_KEY] = sanitizedColor;
+          if (sanitizedDispatchedBot) {
+            metadata[TEAM_COLLAB_DISPATCHED_BOT_META_KEY] =
+              sanitizedDispatchedBot as WorkspaceCreateMeta[string];
+          }
 
           const createdHandle = await paseo.workspaces.create({
             source: {
@@ -4041,6 +4055,7 @@ export class CrossHostHandoffCoordinator {
               | string
               | undefined,
           ),
+          dispatchedBot: parseWorkspaceDispatchedBotMetadata(params.snap.metadata),
           handoffNote: input.note ?? null,
           checklist: input.checklist !== undefined ? input.checklist : (events[0]?.checklist ?? []),
           actorMemberId: actorMember?.id ?? input.actorMemberId ?? null,

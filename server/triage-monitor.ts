@@ -20,6 +20,7 @@ import {
   type HandoffEvent,
   type LiveIssue,
   type PendingTeamMetadata,
+  type SidebarBotCatalogEntry,
   type TeamCollabPolicies,
   type TeamCollabTriageMarkReadInput,
   type TeamCollabTriageMarkReadOutput,
@@ -31,6 +32,7 @@ import {
   type TriageCounts,
   type TriageItem,
   type TriageStage,
+  type WorkspaceBotSummaryBrief,
   type WorkspaceHandoffBrief,
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
@@ -132,6 +134,16 @@ export interface TriageMonitorOptions {
     spentUsd: number;
     limitUsd: number;
   }) => void;
+  queryWorkspaceBots?: (params: {
+    workspaceIds?: readonly string[];
+    workspacesById: ReadonlyMap<string, { metadata?: unknown }>;
+    actorMemberId: string | null;
+    paseo: PaseoApiType;
+    nowMs: number;
+  }) => Promise<{
+    workspaceBots: WorkspaceBotSummaryBrief[];
+    botCatalog: SidebarBotCatalogEntry[];
+  }>;
 }
 
 function normalizeAgentStatus(raw: string | undefined): TriageAgentStatus {
@@ -223,6 +235,7 @@ export class TriageMonitor {
   private readonly onLiveIssueDetected?: TriageMonitorOptions["onLiveIssueDetected"];
   private readonly onHandoffNotified?: TriageMonitorOptions["onHandoffNotified"];
   private readonly onBudgetAlert?: TriageMonitorOptions["onBudgetAlert"];
+  private readonly queryWorkspaceBots?: TriageMonitorOptions["queryWorkspaceBots"];
 
   private readonly liveAgentIds = new Set<string>();
   private readonly permissionDenyInterruptAt = new Map<string, number>();
@@ -259,6 +272,7 @@ export class TriageMonitor {
     this.onLiveIssueDetected = options.onLiveIssueDetected;
     this.onHandoffNotified = options.onHandoffNotified;
     this.onBudgetAlert = options.onBudgetAlert;
+    this.queryWorkspaceBots = options.queryWorkspaceBots;
   }
 
   getRevision(): string {
@@ -1562,6 +1576,27 @@ export class TriageMonitor {
       filterWsSet ? Array.from(filterWsSet) : undefined,
     );
     const budgetStatuses = this.computeBudgetStatuses(nowMs);
+    let botBriefs: {
+      workspaceBots: WorkspaceBotSummaryBrief[];
+      botCatalog: SidebarBotCatalogEntry[];
+    } | null = null;
+    if (this.queryWorkspaceBots) {
+      const actorMemberId =
+        input.memberId?.trim() ||
+        (readerKey.startsWith("member:") ? readerKey.slice("member:".length).trim() : null) ||
+        null;
+      try {
+        botBriefs = await this.queryWorkspaceBots({
+          workspaceIds: filterWsSet ? Array.from(filterWsSet) : undefined,
+          workspacesById: workspaceById,
+          actorMemberId,
+          paseo,
+          nowMs,
+        });
+      } catch {
+        botBriefs = null;
+      }
+    }
     this.lastFullComputeAtMs = nowMs;
 
     return {
@@ -1576,6 +1611,12 @@ export class TriageMonitor {
       workspaceInteractions,
       cacheWarmth: cacheWarmthList,
       budgetStatuses,
+      ...(botBriefs
+        ? {
+            workspaceBots: botBriefs.workspaceBots,
+            botCatalog: botBriefs.botCatalog,
+          }
+        : {}),
       counts,
     };
   }

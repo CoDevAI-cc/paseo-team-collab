@@ -597,4 +597,40 @@ describe("cross-host workspace metadata & lineage helpers", () => {
     expect(parsed.resultSummary?.length).toBeLessThanOrEqual(2000);
     expect(parsed.changedFiles?.length).toBeLessThanOrEqual(100);
   });
+
+  it("round-trips optional dispatchedBot metadata inside CrossHostCollaborationPayloadSchema", () => {
+    const withBot = CrossHostCollaborationPayloadSchema.parse({
+      lineageId: "lin_bot_meta_1",
+      sourceHostId: "srv_a",
+      sourceWorkspaceId: "ws_bot_1",
+      targetKind: "member",
+      targetMemberId: "alice",
+      dispatchedBot: {
+        botId: "release-bot",
+        botName: "Release Bot",
+        botShortName: "Rel",
+        botScope: "team",
+        ownerMemberId: "alice",
+        teamSlug: "release",
+        originHostId: "srv_a",
+        dispatchedAt: "2026-12-19T10:00:00.000Z",
+        source: "create_workspace",
+      },
+    });
+    expect(withBot.dispatchedBot).toMatchObject({
+      botId: "release-bot",
+      botShortName: "Rel",
+      botScope: "team",
+      source: "create_workspace",
+    });
+
+    const withoutBot = CrossHostCollaborationPayloadSchema.parse({
+      lineageId: "lin_bot_meta_2",
+      sourceHostId: "srv_a",
+      sourceWorkspaceId: "ws_bot_2",
+      targetKind: "member",
+      targetMemberId: "alice",
+    });
+    expect(withoutBot.dispatchedBot).toBeUndefined();
+  });
 });

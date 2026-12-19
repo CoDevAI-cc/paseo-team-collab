@@ -1463,6 +1463,7 @@ export class BotRuntime {
     }
 
     this.botStore.upsertBotWithPrimaryExclusivity(bot);
+    this.memoryStore.clearBotTombstone(bot.id);
     if (bot.scope === "personal" && bot.isPrimaryPersonalBot === true) {
       this.onPrimaryPersonalBotChanged?.({
         memberId: bot.ownerMemberId,
@@ -1850,7 +1851,7 @@ export class BotRuntime {
         this.secretStore.deleteBotSecret(secretKey);
       }
     }
-    this.memoryStore.deleteBotData(existing.id);
+    this.memoryStore.deleteBotData(existing.id, existing);
     this.botStore.deleteBotDir(existing.id);
     this.botStore.removeBotRecord(existing.id);
     if (existing.scope === "personal" && existing.isPrimaryPersonalBot === true) {

@@ -784,6 +784,15 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                   paseo: context.paseo as never,
                 })
               : null;
+          if (ag?.workspaceId) {
+            await botTaskService?.ensureWorkspaceDispatchedBotMetadata({
+              workspaceId: ag.workspaceId,
+              bot: liveBot,
+              source: "dispatch",
+              hostId,
+              paseo: context.paseo as never,
+            });
+          }
           return {
             text: `Queued prompt on agent '${input.agentId}'${taskRes ? ` (taskId=${taskRes.taskId})` : ""}.`,
             structuredContent: {
@@ -854,6 +863,13 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                 paseo: context.paseo as never,
               })
             : null;
+        await botTaskService?.ensureWorkspaceDispatchedBotMetadata({
+          workspaceId: input.workspaceId,
+          bot: liveBot,
+          source: "dispatch",
+          hostId,
+          paseo: context.paseo as never,
+        });
         return {
           text: `Created agent '${handle.id}' in workspace '${input.workspaceId}'${taskRes ? ` (taskId=${taskRes.taskId})` : ""}.`,
           structuredContent: {
@@ -965,6 +981,13 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                 paseo: context.paseo as never,
               })
             : null;
+          await botTaskService?.ensureWorkspaceDispatchedBotMetadata({
+            workspaceId: input.workspaceId,
+            bot: liveBot,
+            source: "handoff",
+            hostId,
+            paseo: context.paseo as never,
+          });
           return {
             text: `Handed off workspace '${input.workspaceId}' (handoffId: ${finalHandoffId ?? "-"}${taskRes ? `, taskId: ${taskRes.taskId}` : ""}).`,
             structuredContent: {
@@ -1052,6 +1075,14 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               paseo: context.paseo as never,
             })
           : null;
+
+        await botTaskService?.ensureWorkspaceDispatchedBotMetadata({
+          workspaceId: input.workspaceId,
+          bot: liveBot,
+          source: "handoff",
+          hostId,
+          paseo: context.paseo as never,
+        });
 
         return {
           text: `Handed off workspace '${input.workspaceId}' (handoffId: ${handoffId}${taskRes ? `, taskId: ${taskRes.taskId}` : ""}).`,
@@ -1246,6 +1277,14 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           }
           onWorkspaceAssigned?.(handle.id, context.paseo);
         }
+
+        await botTaskService?.ensureWorkspaceDispatchedBotMetadata({
+          workspaceId: handle.id,
+          bot: liveBot,
+          source: "create_workspace",
+          hostId,
+          paseo: context.paseo as never,
+        });
 
         recordBotAudit(usageLedger, liveBot, {
           category: "workspace_lifecycle",

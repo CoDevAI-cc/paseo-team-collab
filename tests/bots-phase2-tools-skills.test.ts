@@ -16,6 +16,7 @@ import {
   resolveBotSkills,
 } from "../server/bot-skills.js";
 import { BotStore } from "../server/bot-store.js";
+import { BotTaskService } from "../server/bot-task-service.js";
 import { createBotBuiltinTools } from "../server/bot-tools.js";
 import { CacheWarmthInspector } from "../server/cache-warmth.js";
 import { GitConfigurator } from "../server/git-configurator.js";
@@ -30,7 +31,9 @@ import {
   parseBotSlashArgs,
   TEAM_BOT_WORKBENCH_SCREEN_ID,
   TEAM_COLLAB_BOT_ID_META_KEY,
+  TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
+  parseWorkspaceDispatchedBotMetadata,
   type BotTriggerRunRecord,
   type SoundAlertEventPayload,
 } from "../shared/contracts.js";
@@ -2981,5 +2984,239 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
       turnsRes.structuredContent as { turns: Array<{ turnId: string | null }> }
     ).turns.map((t) => t.turnId);
     expect(turnIds).toEqual(["turn_own_bot", "turn_p2", "turn_p1"]);
+  });
+
+  it("persists team-collab.dispatched-bot write-once across bot tools without mutating owner or writing on bot_assign_workspace", async () => {
+    const repoDir = path.join(tmpDir, "dispatched-repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const botA = {
+      id: "alpha-bot",
+      name: "Alpha Bot",
+      shortName: "Alpha",
+      scope: "team" as const,
+      ownerMemberId: "jerry",
+      teamSlug: "core",
+      maintainerMemberIds: [],
+      guardrails: {
+        ...DEFAULT_BOT_GUARDRAILS,
+        writePolicy: "safe-auto" as const,
+        allowedProjectKeys: [],
+      },
+      primaryAgentId: "ag_alpha",
+      avatar: {
+        kind: "preset" as const,
+        color: "indigo" as const,
+        updatedAt: null,
+        hasImage: false,
+      },
+      memoryPolicy: {
+        mode: "local" as const,
+        coreMemoryMaxBytes: 4096,
+        autoExtractMemory: false,
+      },
+      modelConfig: { provider: null, model: null, mode: null },
+      allowedDelegateBotIds: [],
+      schedules: [],
+      eventTriggers: [],
+      enabledSkillIds: [],
+      attachedMcpIds: [],
+      enabledBuiltinToolGroups: ["orchestration" as const],
+      rolePrompt: "",
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+      isPrimaryPersonalBot: false,
+      teamVisibility: "team" as const,
+    };
+    const botB = {
+      ...botA,
+      id: "beta-bot",
+      name: "Beta Bot",
+      shortName: "Beta",
+      primaryAgentId: "ag_beta",
+    };
+    botStore.upsertBot(botA as never);
+    botStore.upsertBot(botB as never);
+
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+
+    const wsMetaStore = new Map<string, Record<string, unknown>>([
+      [
+        "ws_assign_only",
+        { [TEAM_COLLAB_OWNER_META_KEY]: { kind: "member", id: "jerry", name: "Jerry" } },
+      ],
+      [
+        "ws_send_existing",
+        { [TEAM_COLLAB_OWNER_META_KEY]: { kind: "member", id: "jerry", name: "Jerry" } },
+      ],
+      [
+        "ws_handoff_only",
+        { [TEAM_COLLAB_OWNER_META_KEY]: { kind: "member", id: "jerry", name: "Jerry" } },
+      ],
+    ]);
+
+    const makeWsRef = (id: string) => ({
+      id,
+      workspaceDirectory: repoDir,
+      projectRootPath: repoDir,
+      refresh: async () => ({
+        id,
+        workspaceDirectory: repoDir,
+        projectRootPath: repoDir,
+        metadata: { ...wsMetaStore.get(id) },
+      }),
+      current: () => ({
+        id,
+        workspaceDirectory: repoDir,
+        projectRootPath: repoDir,
+        metadata: { ...wsMetaStore.get(id) },
+      }),
+      setMetadata: async (patch: Record<string, unknown>) => {
+        wsMetaStore.set(id, { ...wsMetaStore.get(id), ...patch });
+      },
+      agents: {
+        create: async () => ({ id: "ag_dispatched_created" }),
+      },
+    });
+
+    const paseoStub = {
+      workspaces: {
+        create: async () => {
+          wsMetaStore.set("ws_created_by_bot", {});
+          return makeWsRef("ws_created_by_bot");
+        },
+        ref: (id: string) => makeWsRef(id),
+        list: async () => ({
+          entries: Array.from(wsMetaStore.keys()).map((id) => ({
+            id,
+            workspaceDirectory: repoDir,
+            projectRootPath: repoDir,
+            metadata: { ...wsMetaStore.get(id) },
+          })),
+        }),
+      },
+      agents: {
+        ref: (id: string) => ({
+          id,
+          refresh: async () => ({ id, workspaceId: "ws_send_existing" }),
+          current: () => ({ id, workspaceId: "ws_send_existing" }),
+          send: async () => {},
+        }),
+        list: async () => ({ entries: [] }),
+      },
+      providers: {
+        list: async () => ({ entries: [{ id: "claude", available: true }] }),
+      },
+    };
+
+    const toolsA = createBotBuiltinTools({
+      bot: botA as never,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      attributionGuard,
+      triageMonitor,
+      botTaskService: taskService,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const toolsB = createBotBuiltinTools({
+      bot: botB as never,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      attributionGuard,
+      triageMonitor,
+      botTaskService: taskService,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+
+    const ctx = opsToolCtx("ag_alpha", paseoStub);
+
+    // 1. bot_create_workspace writes initial dispatched-bot while owner stays jerry
+    await toolsA
+      .find((t) => t.name === "bot_create_workspace")!
+      .execute({ path: repoDir, ownerMemberId: "jerry", isolation: "local", confirmed: true }, ctx);
+    expect(parseWorkspaceDispatchedBotMetadata(wsMetaStore.get("ws_created_by_bot"))).toMatchObject(
+      {
+        botId: "alpha-bot",
+        botName: "Alpha Bot",
+        botShortName: "Alpha",
+        source: "create_workspace",
+      },
+    );
+    expect(wsMetaStore.get("ws_created_by_bot")?.[TEAM_COLLAB_OWNER_META_KEY]).toMatchObject({
+      id: "jerry",
+    });
+
+    // 2. Second bot dispatching into ws_created_by_bot MUST NOT overwrite alpha-bot
+    await toolsB
+      .find((t) => t.name === "bot_dispatch_agent")!
+      .execute(
+        {
+          action: "create",
+          workspaceId: "ws_created_by_bot",
+          prompt: "follow-up check",
+          provider: "claude",
+          confirmed: true,
+        },
+        opsToolCtx("ag_beta", paseoStub),
+      );
+    expect(parseWorkspaceDispatchedBotMetadata(wsMetaStore.get("ws_created_by_bot"))?.botId).toBe(
+      "alpha-bot",
+    );
+
+    // 3. bot_dispatch_agent send writes dispatched-bot when missing
+    await toolsA
+      .find((t) => t.name === "bot_dispatch_agent")!
+      .execute(
+        {
+          action: "send",
+          agentId: "ag_existing_1",
+          prompt: "run checks",
+          confirmed: true,
+        },
+        ctx,
+      );
+    expect(parseWorkspaceDispatchedBotMetadata(wsMetaStore.get("ws_send_existing"))).toMatchObject({
+      botId: "alpha-bot",
+      source: "dispatch",
+    });
+
+    // 4. bot_handoff_workspace writes dispatched-bot
+    await toolsA
+      .find((t) => t.name === "bot_handoff_workspace")!
+      .execute(
+        {
+          workspaceId: "ws_handoff_only",
+          targetKind: "member",
+          targetMemberId: "jerry",
+          confirmed: true,
+        },
+        ctx,
+      );
+    expect(parseWorkspaceDispatchedBotMetadata(wsMetaStore.get("ws_handoff_only"))).toMatchObject({
+      botId: "alpha-bot",
+      source: "handoff",
+    });
+
+    // 5. bot_assign_workspace MUST NOT write dispatched-bot
+    await toolsA
+      .find((t) => t.name === "bot_assign_workspace")!
+      .execute({ workspaceId: "ws_assign_only", memberId: "jerry", confirmed: true }, ctx);
+    expect(
+      wsMetaStore.get("ws_assign_only")?.[TEAM_COLLAB_DISPATCHED_BOT_META_KEY],
+    ).toBeUndefined();
   });
 });
