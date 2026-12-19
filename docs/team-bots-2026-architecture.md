@@ -162,6 +162,10 @@ sequenceDiagram
 ## 六、协同 Bot 挂载范围与委派分工（批次二修订）
 
 - **人类 Agent 与托管 Bot 的分工**：人类工作区 Agent 的原生输入框继续保留 `AgentBotComposerItem`（`+ Bot` 入口 → 选择器 → 写入 `team-collab.attachedBots` 元数据与 `@handle`）。托管 Bot 会话因服务端 `server/bot-delegation.ts`（`setAgentBots`）禁止自身被挂载，跨 Bot 协同统一由配置项 `allowedDelegateBotIds` 与 `team_bot_delegate` 工具驱动；工作台曾加装的冗余 `+ Bot` 控制条与弹窗已移除。
+- **委派线程隔离与键分区（`server/bot-runtime.ts`、`server/bot-delegation.ts`、`server/bot-task-service.ts`）**：
+  - **去标题兜底与模式分区**：`ensureDelegationThread` 彻底移除 `t.title === delegationTitle` 匹配，仅按确定性 `threadId` 与按模式分区的 `sourceAgentRef` 复用（`reuse_caller` 为 `<hostId>:<callerAgentId>` 且排除 `thr_del_tsk_*`；`per_task` 为 `<hostId>:<callerAgentId>|task:<taskId>` 并用 `lastIndexOf("|task:")` 精确截取；`new_thread` 为 `<hostId>:<callerAgentId>|new` 且每次强制分配唯一随机 `thr_del_<12hex>`，随机生成最多重试 8 次）。Plan Gate 显式使用 `threadMode: "reuse_caller"`。
+  - **确定性线程键与预分配时序**：`reuse_caller` 键为 `thr_del_<sha256(botId:callerAgentId).slice(0,12)>`；`per_task` 键为 `thr_del_tsk_<sha256(botId:taskId).slice(0,12)>`（天然满足 `resolveBotThreadKind` 与 7 天 `auto_stale` 清理/复活）。`team_bot_delegate` 严格在建线程前执行 `validateDelegationTaskRefs`（返回 `{ spawnsChild, existingTaskId }`），拦截非法/无权/超深任务引用且不留孤儿线程；Bot→Bot `auto`、显式 `per_task` 未传 `taskId` 或跨 Bot 传入上游父任务触发 `spawnsChild = true` 时，先预分配 `preallocatedTaskId`（`tsk_<16hex>`）作为线程键并透传给 `ensureTaskForDelegation`。若无 `BotTaskService`，仍按预分配键隔离建线程；若 `ensureTaskForDelegation` 在新建空线程后抛错，优先调用 `archive()` 并标 `paseo_archived`，无 `archive()` 或调用失败时通过 `archiveThreadWithPrimaryFallback(..., reason: "auto_stale")` 清理。
+  - **并发合并与复活保护**：`BotRuntime.inFlightDelegationThreadById` 按 `${botId}:${deterministicId}` 包裹完整确定性解析分支（活跃匹配 + `auto_stale` 复活 + 新建），防止同键并发首次命中重复创建 Agent；`pendingOpenContextByThreadId` 使用单一 `pendingEntry` 并在 `finally` 按引用相等删除。`auto_stale` 复活统一调用 `inspectManagedAgentRefreshState`，检测到 `deleted || archivedAt` 时调用 `handleManagedAgentArchived` 并转入新建替代线程。
 
 ---
 
