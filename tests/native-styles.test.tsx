@@ -821,6 +821,17 @@ describe("native-safe styles across all client UI surfaces", () => {
         />,
       );
       assertNativeSafeTree(tasksPanelTree.root, `BotTasksPanel(${platform})`);
+      const moreBtn = tasksPanelTree.root.findAll(
+        (n) =>
+          typeof n.props?.testID === "string" &&
+          n.props.testID.startsWith("bot-task-more-btn-") &&
+          typeof n.props?.onPress === "function",
+      )[0];
+      expect(moreBtn).toBeDefined();
+      await act(async () => {
+        moreBtn!.props.onPress();
+      });
+      assertNativeSafeTree(tasksPanelTree.root, `BotTasksPanel[more-menu](${platform})`);
 
       const taskEditorTree = await renderAndFlush(
         <BotTaskEditorModal
@@ -834,6 +845,13 @@ describe("native-safe styles across all client UI surfaces", () => {
         />,
       );
       assertNativeSafeTree(taskEditorTree.root, `BotTaskEditorModal(${platform})`);
+      const advToggle = taskEditorTree.root.find(
+        (n) => n.props?.testID === "bot-task-editor-advanced-toggle",
+      );
+      await act(async () => {
+        advToggle.props.onPress();
+      });
+      assertNativeSafeTree(taskEditorTree.root, `BotTaskEditorModal[advanced](${platform})`);
 
       const assertNoSvg = (rootNode: ReactTestInstance, label: string) => {
         const svgs = rootNode.findAll(

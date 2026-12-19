@@ -17,6 +17,10 @@ import {
 } from "../shared/contracts.js";
 import { BotAvatar } from "./bot-avatars.js";
 import type { BotGraphSelection } from "./bot-graph-detail-drawer.js";
+import {
+  getAgentRuntimeStatusLabelKey,
+  getBotRuntimeStatusLabelKey,
+} from "./bot-task-timeline-card.js";
 import { translateCount, useTeamCollabTranslation } from "./messages.js";
 import { GraphEdgeSvgOverlay, type GraphSvgPathSpec } from "./web.js";
 
@@ -141,6 +145,45 @@ export function BotTopologyView({
     [topology.bots],
   );
 
+  const focusTargetLabel = useMemo(() => {
+    if (focusRootTaskId) {
+      const matchedRoot = topology.rootTaskChoices.find((r) => r.rootTaskId === focusRootTaskId);
+      if (matchedRoot?.title) return matchedRoot.title;
+      for (const edge of topology.edges) {
+        const matchedItem = edge.items.find(
+          (item) => item.rootTaskId === focusRootTaskId || item.id === focusRootTaskId,
+        );
+        if (matchedItem?.title) return matchedItem.title;
+      }
+    }
+    if (focusNodeKey) {
+      const matchedBot = botByKey.get(focusNodeKey);
+      if (matchedBot?.name) return matchedBot.name;
+      const matchedMember = memberByKey.get(focusNodeKey);
+      if (matchedMember?.name) return matchedMember.name;
+      const matchedTrigger = triggerByKey.get(focusNodeKey);
+      if (matchedTrigger?.label) return matchedTrigger.label;
+      for (const wg of topology.workspaceGroups) {
+        if (wg.nodeKey === focusNodeKey && wg.name) return wg.name;
+        const activeAg = wg.activeAgents.find((ag) => ag.nodeKey === focusNodeKey);
+        if (activeAg?.title) return activeAg.title;
+        const archivedAg = wg.archivedAgents.find((ag) => ag.nodeKey === focusNodeKey);
+        if (archivedAg?.title) return archivedAg.title;
+      }
+    }
+    return t("botGraph.focusFallbackTarget");
+  }, [
+    botByKey,
+    focusNodeKey,
+    focusRootTaskId,
+    memberByKey,
+    t,
+    topology.edges,
+    topology.rootTaskChoices,
+    topology.workspaceGroups,
+    triggerByKey,
+  ]);
+
   const nodeOpacity = (nodeKey: string): number => {
     if (!focus.active) return 1;
     return focus.highlightedNodeKeys.has(nodeKey) ? 1 : 0.3;
@@ -183,7 +226,7 @@ export function BotTopologyView({
         <Icon name="Filter" size={12} color={theme.colors.accent} />
         <Text style={{ fontSize: 11, color: theme.colors.foreground, flex: 1 }}>
           {t("botGraph.focusActiveBanner", {
-            target: focusRootTaskId || focusNodeKey || "",
+            target: focusTargetLabel,
           })}
         </Text>
         <Pressable
@@ -380,15 +423,30 @@ export function BotTopologyView({
                     >
                       {b.name}
                     </Text>
-                    <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                      {translateCount(
-                        t,
-                        b.activeTaskCount,
-                        "botGraph.activeTasksCountOne",
-                        "botGraph.activeTasksCount",
-                      )}
-                      {b.waitingPermissionCount > 0 ? ` · ⚠ ${b.waitingPermissionCount}` : ""}
-                    </Text>
+                    <View style={styles.inlineMetaRow}>
+                      <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                        {translateCount(
+                          t,
+                          b.activeTaskCount,
+                          "botGraph.activeTasksCountOne",
+                          "botGraph.activeTasksCount",
+                        )}
+                      </Text>
+                      {b.waitingPermissionCount > 0 ? (
+                        <View style={styles.inlineAlertBadge}>
+                          <Icon name="AlertTriangle" size={10} color={theme.colors.statusDanger} />
+                          <Text
+                            style={{
+                              fontSize: 10,
+                              fontWeight: "700",
+                              color: theme.colors.statusDanger,
+                            }}
+                          >
+                            {b.waitingPermissionCount}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
                   </View>
                 </Pressable>
               );
@@ -731,7 +789,7 @@ export function BotTopologyView({
                         style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
                       >
                         {b.scope === "team" ? t("botGraph.scopeTeam") : t("botGraph.scopePersonal")}{" "}
-                        · {b.status}
+                        · {t(getBotRuntimeStatusLabelKey(b.status))}
                       </Text>
                     </View>
                   </View>
@@ -744,7 +802,21 @@ export function BotTopologyView({
                         "botGraph.activeTasksCount",
                       )}
                     </Text>
-                    {b.driftAlertTaskCount > 0 || b.waitingPermissionCount > 0 ? (
+                    {b.waitingPermissionCount > 0 ? (
+                      <View style={styles.inlineAlertBadge}>
+                        <Icon name="AlertTriangle" size={10} color={theme.colors.statusDanger} />
+                        <Text
+                          style={{
+                            fontSize: 10,
+                            fontWeight: "700",
+                            color: theme.colors.statusDanger,
+                          }}
+                        >
+                          {b.waitingPermissionCount}
+                        </Text>
+                      </View>
+                    ) : null}
+                    {b.waitingPermissionCount === 0 && b.driftAlertTaskCount > 0 ? (
                       <Text
                         style={{
                           fontSize: 10,
@@ -752,14 +824,12 @@ export function BotTopologyView({
                           color: theme.colors.statusDanger,
                         }}
                       >
-                        {b.waitingPermissionCount > 0
-                          ? `⚠ ${b.waitingPermissionCount}`
-                          : translateCount(
-                              t,
-                              b.driftAlertTaskCount,
-                              "botGraph.driftAlertCountOne",
-                              "botGraph.driftAlertCount",
-                            )}
+                        {translateCount(
+                          t,
+                          b.driftAlertTaskCount,
+                          "botGraph.driftAlertCountOne",
+                          "botGraph.driftAlertCount",
+                        )}
                       </Text>
                     ) : null}
                   </View>
@@ -852,22 +922,29 @@ export function BotTopologyView({
                             {ag.title}
                           </Text>
                           {ag.pendingPermissions.length > 0 ? (
-                            <Text
-                              style={{
-                                fontSize: 10,
-                                fontWeight: "700",
-                                color: theme.colors.statusDanger,
-                              }}
-                            >
-                              ⚠ {ag.pendingPermissions.length}
-                            </Text>
+                            <View style={styles.inlineAlertBadge}>
+                              <Icon
+                                name="AlertTriangle"
+                                size={10}
+                                color={theme.colors.statusDanger}
+                              />
+                              <Text
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: "700",
+                                  color: theme.colors.statusDanger,
+                                }}
+                              >
+                                {ag.pendingPermissions.length}
+                              </Text>
+                            </View>
                           ) : null}
                         </View>
                         <Text
                           numberOfLines={1}
                           style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
                         >
-                          {ag.runtimeStatus}
+                          {t(getAgentRuntimeStatusLabelKey(ag.runtimeStatus))}
                         </Text>
                       </Pressable>
                     );
@@ -1100,5 +1177,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 4,
     alignSelf: "flex-start",
+  },
+  inlineMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexWrap: "wrap",
+  },
+  inlineAlertBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
   },
 });

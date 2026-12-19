@@ -599,4 +599,17 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
 
     expect(offenders).toEqual([]);
   });
+
+  it("keeps simplified Bot Tasks & Graph strings free of raw task IDs and aligned across locales", () => {
+    expect(en.bots.tasksModalEditTitle).not.toContain("{{id}}");
+    expect(zhCN.bots.tasksModalEditTitle).not.toContain("{{id}}");
+    expect(en.bots.tasksToastCreated).not.toContain("{{id}}");
+    expect(zhCN.bots.tasksToastCreated).not.toContain("{{id}}");
+    expect(en.bots.tasksToastSaved).not.toContain("{{id}}");
+    expect(zhCN.bots.tasksToastSaved).not.toContain("{{id}}");
+    expect(en.botGraph.runtimeStatusWaitingPermission).toBeTruthy();
+    expect(zhCN.botGraph.runtimeStatusWaitingPermission).toBeTruthy();
+    expect(en.bots.tasksEmptyActive).toBeTruthy();
+    expect(zhCN.bots.tasksEmptyActive).toBeTruthy();
+  });
 });

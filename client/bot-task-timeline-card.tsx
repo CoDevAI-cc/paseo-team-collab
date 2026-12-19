@@ -4,6 +4,10 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type {
+  BotGraphEdgeItemSummary,
+  BotRuntimeStatus,
+  BotTaskDeliverableKind,
+  BotTaskLinkRuntimeStatus,
   BotTaskPriority,
   BotTaskStatus,
   BotTaskTimelineCardAction,
@@ -18,13 +22,103 @@ import {
 import { useTeamCollabTranslation } from "./messages.js";
 import { useEnsureSidebarDeviceSettingsBridge } from "./web.js";
 
+const BOT_TASK_STATUS_KEYS = {
+  pending: "bots.tasksStatusPending",
+  in_progress: "bots.tasksStatusInProgress",
+  waiting: "bots.tasksStatusWaiting",
+  blocked: "bots.tasksStatusBlocked",
+  done: "bots.tasksStatusDone",
+  cancelled: "bots.tasksStatusCancelled",
+} as const satisfies Record<BotTaskStatus, string>;
+
+const BOT_RUNTIME_STATUS_KEYS = {
+  idle: "botGraph.runtimeStatusIdle",
+  running: "botGraph.runtimeStatusRunning",
+  waiting_permission: "botGraph.runtimeStatusWaitingPermission",
+  needs_input: "botGraph.runtimeStatusNeedsInput",
+  unread: "botGraph.runtimeStatusUnread",
+  error: "botGraph.runtimeStatusError",
+  paused: "botGraph.runtimeStatusPaused",
+} as const satisfies Record<BotRuntimeStatus, string>;
+
+const AGENT_RUNTIME_STATUS_KEYS = {
+  initializing: "botGraph.runtimeStatusInitializing",
+  running: "botGraph.runtimeStatusRunning",
+  waiting_permission: "botGraph.runtimeStatusWaitingPermission",
+  needs_input: "botGraph.runtimeStatusNeedsInput",
+  idle: "botGraph.runtimeStatusIdle",
+  completed: "botGraph.runtimeStatusCompleted",
+  failed: "botGraph.runtimeStatusFailed",
+  aborted: "botGraph.runtimeStatusAborted",
+  canceled: "botGraph.runtimeStatusCanceled",
+  closed: "botGraph.runtimeStatusClosed",
+  archived: "botGraph.runtimeStatusArchived",
+  unknown: "botGraph.runtimeStatusUnknown",
+} as const satisfies Record<BotTaskLinkRuntimeStatus, string>;
+
+const GRAPH_EDGE_ITEM_KIND_KEYS = {
+  task: "botGraph.edgeItemKindTask",
+  delegation: "botGraph.edgeItemKindDelegation",
+  event: "botGraph.edgeItemKindEvent",
+  handoff: "botGraph.edgeItemKindHandoff",
+} as const satisfies Record<BotGraphEdgeItemSummary["kind"], string>;
+
+const DELIVERABLE_KIND_KEYS = {
+  pr: "bots.tasksDeliverableKindPr",
+  commit: "bots.tasksDeliverableKindCommit",
+  file: "bots.tasksDeliverableKindFile",
+  openspec: "bots.tasksDeliverableKindOpenspec",
+  url: "bots.tasksDeliverableKindUrl",
+  artifact: "bots.tasksDeliverableKindArtifact",
+  note: "bots.tasksDeliverableKindNote",
+} as const satisfies Record<BotTaskDeliverableKind, string>;
+
+const ANY_STATUS_LABEL_KEYS = {
+  ...BOT_TASK_STATUS_KEYS,
+  ...BOT_RUNTIME_STATUS_KEYS,
+  ...AGENT_RUNTIME_STATUS_KEYS,
+  ok: "botGraph.runtimeStatusCompleted",
+  succeeded: "botGraph.runtimeStatusCompleted",
+  handed_off: "handoff.statusHandedOff",
+  claimed: "handoff.statusClaimed",
+  changes_requested: "handoff.statusChangesRequested",
+  queued: "botGraph.triggerStatusQueued",
+  skipped: "botGraph.triggerStatusSkipped",
+  skipped_quiet_hours: "botGraph.triggerStatusSkippedQuietHours",
+  skipped_cooldown: "botGraph.triggerStatusSkippedCooldown",
+  blocked_budget: "botGraph.triggerStatusBlockedBudget",
+  blocked_rate_limit: "botGraph.triggerStatusBlockedRateLimit",
+  blocked_paused: "botGraph.triggerStatusBlockedPaused",
+} as const;
+
 export function getBotTaskStatusLabelKey(status: BotTaskStatus) {
-  if (status === "in_progress") return "bots.tasksStatusInProgress" as const;
-  if (status === "waiting") return "bots.tasksStatusWaiting" as const;
-  if (status === "blocked") return "bots.tasksStatusBlocked" as const;
-  if (status === "done") return "bots.tasksStatusDone" as const;
-  if (status === "cancelled") return "bots.tasksStatusCancelled" as const;
-  return "bots.tasksStatusPending" as const;
+  return BOT_TASK_STATUS_KEYS[status];
+}
+
+export function getBotRuntimeStatusLabelKey(status: BotRuntimeStatus) {
+  return BOT_RUNTIME_STATUS_KEYS[status];
+}
+
+export function getAgentRuntimeStatusLabelKey(status: BotTaskLinkRuntimeStatus) {
+  return AGENT_RUNTIME_STATUS_KEYS[status];
+}
+
+export function getGraphEdgeItemKindLabelKey(kind: BotGraphEdgeItemSummary["kind"]) {
+  return GRAPH_EDGE_ITEM_KIND_KEYS[kind];
+}
+
+export function getDeliverableKindLabelKey(kind: BotTaskDeliverableKind) {
+  return DELIVERABLE_KIND_KEYS[kind];
+}
+
+export type AnyStatusLabelKey = (typeof ANY_STATUS_LABEL_KEYS)[keyof typeof ANY_STATUS_LABEL_KEYS];
+
+export function getAnyBotOrTaskStatusLabelKey(status: string): AnyStatusLabelKey | null {
+  const normalized = status.trim().toLowerCase();
+  if (Object.hasOwn(ANY_STATUS_LABEL_KEYS, normalized)) {
+    return ANY_STATUS_LABEL_KEYS[normalized as keyof typeof ANY_STATUS_LABEL_KEYS];
+  }
+  return null;
 }
 
 export function getBotTaskPriorityLabelKey(priority: BotTaskPriority) {
@@ -140,18 +234,12 @@ export const BotTaskTimelineCard = memo(function BotTaskTimelineCard(
           fontWeight: "600",
           color: statusTone,
         },
-        autoBadge: {
-          borderWidth: 1,
-          borderColor: theme.colors.border,
+        statusDot: {
+          width: 7,
+          height: 7,
           borderRadius: 4,
-          paddingHorizontal: 5,
-          paddingVertical: 1,
-          backgroundColor: theme.colors.surface0,
+          backgroundColor: statusTone,
           flexShrink: 0,
-        },
-        autoBadgeText: {
-          fontSize: 10,
-          color: theme.colors.foregroundMuted,
         },
         locateBtn: {
           flexDirection: "row",
@@ -242,16 +330,11 @@ export const BotTaskTimelineCard = memo(function BotTaskTimelineCard(
             size={12}
             color={theme.colors.foregroundMuted}
           />
-          <Icon name="ListChecks" size={13} color={statusTone} />
+          <View style={styles.statusDot} />
           <Text style={styles.actionTag}>{actionLabel}</Text>
           <Text numberOfLines={1} style={styles.titleText}>
             {payload.title}
           </Text>
-          {payload.autoCreated ? (
-            <View style={styles.autoBadge}>
-              <Text style={styles.autoBadgeText}>{t("bots.tasksAutoBadge")}</Text>
-            </View>
-          ) : null}
           <View style={styles.statusPill}>
             <Text style={styles.statusPillText}>{statusDisplay}</Text>
           </View>
@@ -272,7 +355,6 @@ export const BotTaskTimelineCard = memo(function BotTaskTimelineCard(
       {expanded ? (
         <View testID={`bot-task-timeline-detail-${payload.taskId}`} style={styles.detailBox}>
           <View style={styles.detailMetaRow}>
-            <Text style={styles.monoMeta}>{payload.taskId}</Text>
             <Text style={styles.monoMeta}>{t(getBotTaskPriorityLabelKey(payload.priority))}</Text>
             {payload.eventAt ? (
               <Text style={styles.monoMeta}>{formatCompactTime(payload.eventAt)}</Text>
