@@ -3977,7 +3977,8 @@ export class UsageLedger {
         clauses.push("(actor_id = ? OR target_owner_id = ?)");
         params.push(filter.memberId, filter.memberId);
       }
-    } else if (filter.allowedMemberIds !== undefined) {
+    }
+    if (filter.allowedMemberIds !== undefined) {
       const uniqueMembers = Array.from(
         new Set(filter.allowedMemberIds.map((id) => id.trim()).filter((id) => id.length > 0)),
       );
@@ -5524,6 +5525,7 @@ export class UsageLedger {
     allowedOwnerIds?: readonly string[] | null;
     includeBotTurns?: boolean;
     allowedBotWorkspaceId?: string | null;
+    workspaceIds?: readonly string[] | null;
   }): { whereSql: string; params: Array<string | number> } | null {
     const clauses: string[] = ["timestamp >= ?"];
     const sqlParams: Array<string | number> = [params.sinceIso];
@@ -5567,6 +5569,18 @@ export class UsageLedger {
       sqlParams.push(params.allowedBotWorkspaceId);
     }
 
+    if (params.workspaceIds !== undefined && params.workspaceIds !== null) {
+      const uniqueWs = Array.from(
+        new Set(params.workspaceIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+      );
+      if (uniqueWs.length === 0) {
+        clauses.push("1 = 0");
+      } else {
+        clauses.push(`workspace_id IN (${uniqueWs.map(() => "?").join(", ")})`);
+        sqlParams.push(...uniqueWs);
+      }
+    }
+
     return { whereSql: clauses.join(" AND "), params: sqlParams };
   }
 
@@ -5576,6 +5590,7 @@ export class UsageLedger {
     allowedOwnerIds?: readonly string[] | null;
     includeBotTurns?: boolean;
     allowedBotWorkspaceId?: string | null;
+    workspaceIds?: readonly string[] | null;
     limit?: number;
   }): WorkDigestRow[] {
     if (!this.db.isOpen) {
@@ -5654,6 +5669,7 @@ export class UsageLedger {
     allowedOwnerIds?: readonly string[] | null;
     includeBotTurns?: boolean;
     allowedBotWorkspaceId?: string | null;
+    workspaceIds?: readonly string[] | null;
   }): number {
     if (!this.db.isOpen) {
       return 0;
@@ -5684,18 +5700,17 @@ export class UsageLedger {
     const clauses: string[] = [];
     const sqlParams: Array<string | number> = [];
 
-    if (params.fromDate || params.toDate) {
-      if (params.fromDate) {
-        clauses.push("date >= ?");
-        sqlParams.push(params.fromDate);
-      }
-      if (params.toDate) {
-        clauses.push("date <= ?");
-        sqlParams.push(params.toDate);
-      }
+    if (params.fromDate) {
+      clauses.push("date >= ?");
+      sqlParams.push(params.fromDate);
     } else if (params.sinceIso) {
       clauses.push("timestamp >= ?");
       sqlParams.push(params.sinceIso);
+    }
+
+    if (params.toDate) {
+      clauses.push("date <= ?");
+      sqlParams.push(params.toDate);
     }
 
     if (params.memberId) {

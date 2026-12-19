@@ -84,8 +84,9 @@ export function resolveLocalDateWindow(
 ): { fromDate: string; toDate: string } {
   // UsageLedger buckets turns and audit events by local `date`; derive the window the same way
   // so today's partial-day entries are included and day boundaries stay aligned across tools.
+  const safeDays = Number.isFinite(days) ? Math.max(1, Math.trunc(days)) : 1;
   const startDate = new Date(nowMs);
-  startDate.setDate(startDate.getDate() - (days - 1));
+  startDate.setDate(startDate.getDate() - (safeDays - 1));
   return {
     fromDate: formatLocalDate(startDate),
     toDate: formatLocalDate(nowMs),
@@ -2424,29 +2425,41 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           const teamNeedle = liveBot.teamSlug.trim().toLowerCase();
           allowedOwnerIds = (getRosterMembers?.() ?? [])
             .filter((m) => (m.teams ?? []).some((t) => t.trim().toLowerCase() === teamNeedle))
-            .map((m) => m.id);
+            .map((m) => m.id.trim())
+            .filter((id) => id.length > 0);
         }
 
         const ownBotWorkspaceId = `bot:${liveBot.id}`;
+        const hasProjectScope = liveBot.guardrails.allowedProjectKeys.length > 0;
+        const wsScope = hasProjectScope
+          ? await collectWorkspaceCandidatesById(context?.paseo, liveBot)
+          : null;
+        // Fail closed when allowedProjectKeys cannot be verified against workspaces.list.
+        let allowedWorkspaceIds: string[] | null = null;
+        if (hasProjectScope) {
+          allowedWorkspaceIds = wsScope?.listed
+            ? Array.from(new Set([...wsScope.allowedWorkspaceIds, ownBotWorkspaceId]))
+            : [ownBotWorkspaceId];
+        }
+        const allowedWorkspaceIdSet = allowedWorkspaceIds ? new Set(allowedWorkspaceIds) : null;
+
         const digestScope = {
           sinceIso,
           ...(ownerId ? { ownerId } : {}),
           ...(allowedOwnerIds ? { allowedOwnerIds } : {}),
           includeBotTurns,
           allowedBotWorkspaceId: ownBotWorkspaceId,
+          ...(allowedWorkspaceIds ? { workspaceIds: allowedWorkspaceIds } : {}),
         };
         const rawTurns = usageLedger.queryWorkDigest({ ...digestScope, limit: maxItems * 2 });
         const turnsInWindow = usageLedger.countWorkDigest(digestScope);
 
-        const scopedCandidates = rawTurns.filter(
-          (row) =>
-            row.workspaceId === ownBotWorkspaceId ||
-            isProjectAllowedByGuardrails(liveBot.guardrails, [
-              row.workspaceId,
-              row.branch,
-              ...row.changedFiles.slice(0, 5),
-            ]),
-        );
+        const scopedCandidates = allowedWorkspaceIdSet
+          ? rawTurns.filter((row) => {
+              const wsId = row.workspaceId?.trim() ?? "";
+              return wsId.length > 0 && allowedWorkspaceIdSet.has(wsId);
+            })
+          : rawTurns;
         const truncated = turnsInWindow > maxItems || scopedCandidates.length > maxItems;
         const scopedTurns = scopedCandidates.slice(0, maxItems);
 
@@ -2463,20 +2476,6 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         );
 
         const allowedSet = allowedOwnerIds ? new Set(allowedOwnerIds) : null;
-        const hasProjectScope = liveBot.guardrails.allowedProjectKeys.length > 0;
-        const wsScope = hasProjectScope
-          ? await collectWorkspaceCandidatesById(context?.paseo, liveBot)
-          : null;
-        // Fail closed when allowedProjectKeys cannot be verified against workspaces.list.
-        let allowedWorkspaceIdsForAudit: string[] | null = null;
-        if (hasProjectScope) {
-          allowedWorkspaceIdsForAudit = wsScope?.listed
-            ? Array.from(new Set([...wsScope.allowedWorkspaceIds, ownBotWorkspaceId]))
-            : [ownBotWorkspaceId];
-        }
-        const allowedWorkspaceIdSet = allowedWorkspaceIdsForAudit
-          ? new Set(allowedWorkspaceIdsForAudit)
-          : null;
         // Push ownership/team and workspace scoping into SQL so the scan window is spent on
         // in-scope events instead of being starved by site-wide latest N.
         const auditActorScope: {
@@ -2493,9 +2492,9 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         }
         const auditScope = {
           ...auditActorScope,
-          ...(allowedWorkspaceIdsForAudit
+          ...(allowedWorkspaceIds
             ? {
-                workspaceIds: allowedWorkspaceIdsForAudit,
+                workspaceIds: allowedWorkspaceIds,
                 nullWorkspaceActorId: ownBotWorkspaceId,
               }
             : {}),
@@ -2526,11 +2525,6 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               ) {
                 return false;
               }
-            } else if (
-              ev.workspaceId !== ownBotWorkspaceId &&
-              !isProjectAllowedByGuardrails(liveBot.guardrails, [ev.workspaceId])
-            ) {
-              return false;
             }
             if (ownerId) {
               return (

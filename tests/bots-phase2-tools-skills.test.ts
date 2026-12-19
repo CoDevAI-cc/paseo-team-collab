@@ -16,7 +16,7 @@ import {
   resolveBotSkills,
 } from "../server/bot-skills.js";
 import { BotStore } from "../server/bot-store.js";
-import { createBotBuiltinTools } from "../server/bot-tools.js";
+import { createBotBuiltinTools, resolveLocalDateWindow } from "../server/bot-tools.js";
 import { CacheWarmthInspector } from "../server/cache-warmth.js";
 import { GitConfigurator } from "../server/git-configurator.js";
 import { SecretStore } from "../server/secret-store.js";
@@ -3090,6 +3090,35 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
       expect(
         usageLedger.queryUsageTurns({ fromDate: "2026-12-14", toDate: "2026-12-20" }).total,
       ).toBe(3);
+
+      // Upper-bound toDate excludes 2026-12-20 and combines independently with sinceIso.
+      const toDateRes = usageLedger.queryUsageTurns({
+        fromDate: "2026-12-14",
+        toDate: "2026-12-19",
+      });
+      expect(toDateRes.total).toBe(2);
+      expect(toDateRes.turns.map((t) => t.turnId)).toEqual([
+        "turn_d1_start_ok_1",
+        "turn_d1_start_ok_2",
+      ]);
+
+      const sinceWithToDate = usageLedger.queryUsageTurns({
+        sinceIso: "2026-12-13T16:00:00.000Z",
+        toDate: "2026-12-19",
+      });
+      expect(sinceWithToDate.total).toBe(2);
+      expect(sinceWithToDate.turns.map((t) => t.turnId)).toEqual([
+        "turn_d1_start_ok_1",
+        "turn_d1_start_ok_2",
+      ]);
+
+      // resolveLocalDateWindow handles days=1 and clamps non-positive / non-finite days to 1.
+      const singleDay = { fromDate: "2026-12-20", toDate: "2026-12-20" };
+      expect(resolveLocalDateWindow(1)).toEqual(singleDay);
+      expect(resolveLocalDateWindow(0)).toEqual(singleDay);
+      expect(resolveLocalDateWindow(-5)).toEqual(singleDay);
+      expect(resolveLocalDateWindow(Number.NaN)).toEqual(singleDay);
+      expect(resolveLocalDateWindow(Number.POSITIVE_INFINITY)).toEqual(singleDay);
     } finally {
       if (previousTz === undefined) {
         delete process.env.TZ;
@@ -3370,6 +3399,39 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     expect(emptyMembersOnly.totalCount).toBe(0);
     expect(emptyMembersOnly.events).toEqual([]);
 
+    // memberId and allowedMemberIds must intersect via AND (memberId cannot bypass allowlist).
+    expect(
+      usageLedger.queryAuditEvents({
+        category: "handoff",
+        memberId: "bob",
+        allowedMemberIds: ["jerry", "alice"],
+        limit: 20,
+      }).totalCount,
+    ).toBe(0);
+    expect(
+      usageLedger.queryAuditEvents({
+        category: "handoff",
+        memberId: "jerry",
+        allowedMemberIds: [],
+        limit: 20,
+      }).totalCount,
+    ).toBe(0);
+    expect(
+      usageLedger
+        .queryAuditEvents({
+          category: "handoff",
+          memberId: "jerry",
+          allowedMemberIds: ["jerry", "alice"],
+          limit: 20,
+        })
+        .events.map((e) => e.action),
+    ).toEqual(["handoff.jerry"]);
+
+    // Direct queryWorkDigest / countWorkDigest return empty when workspaceIds=[].
+    const digestSinceIso = new Date(nowMs - 7 * 86_400_000).toISOString();
+    expect(usageLedger.queryWorkDigest({ sinceIso: digestSinceIso, workspaceIds: [] })).toEqual([]);
+    expect(usageLedger.countWorkDigest({ sinceIso: digestSinceIso, workspaceIds: [] })).toBe(0);
+
     // 2. Team bot digest SQL pushdown, limit=200, fail-closed, and permissionEventsTruncated.
     const teamBot = botStore.upsertBot({
       id: "team-digest-sql",
@@ -3461,8 +3523,68 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
       summary: "Own bot permission",
     });
 
+    const turnTs = new Date(nowMs - 60_000).toISOString();
+    const jerryTurnOwner = {
+      id: "jerry",
+      name: "Jerry",
+      email: "jerry@acme.example",
+      kind: "member" as const,
+      assignedAt: turnTs,
+    };
+    usageLedger.recordTurnEnd({
+      agentId: "ag_sf_main",
+      turnId: "turn_sf_main",
+      finishedAt: turnTs,
+      owner: jerryTurnOwner,
+      workspaceId: "ws_sf",
+      branch: "main",
+      provider: "claude",
+      outcome: "completed",
+      stopKind: "completed",
+      promptPreview: "Allowed ws_sf turn",
+      resultSummary: "OK",
+    });
+    usageLedger.recordTurnEnd({
+      agentId: "ag_billing_bypass",
+      turnId: "turn_billing_bypass",
+      finishedAt: turnTs,
+      owner: jerryTurnOwner,
+      workspaceId: "ws_billing",
+      branch: "feat/storefront",
+      provider: "claude",
+      outcome: "failed",
+      stopKind: "failed",
+      promptPreview: "Disallowed ws_billing turn with matching branch name",
+      resultSummary: "Failed",
+    });
+    usageLedger.recordTurnEnd({
+      agentId: "ag_own_digest",
+      turnId: "turn_own_digest",
+      finishedAt: turnTs,
+      owner: {
+        id: "bot:team-digest-sql",
+        name: "Team Digest SQL Bot",
+        email: "team-digest-sql@bot.local",
+        kind: "bot",
+        assignedAt: turnTs,
+      },
+      workspaceId: "bot:team-digest-sql",
+      branch: null,
+      provider: "antigravity",
+      outcome: "completed",
+      stopKind: "completed",
+      promptPreview: "Own bot turn",
+      resultSummary: "OK",
+    });
+
     const roster = [
-      { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      {
+        id: "  jerry  ",
+        name: "Jerry",
+        email: "jerry@acme.example",
+        teams: ["core"],
+        enabled: true,
+      },
       { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
       { id: "bob", name: "Bob", email: "bob@acme.example", teams: ["billing"], enabled: true },
       { id: "dave", name: "Dave", email: "dave@acme.example", teams: ["small"], enabled: true },
@@ -3495,17 +3617,27 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
       truncated: false,
       permissionEventsTruncated: true,
       counts: {
+        turnsInWindow: 2,
+        turnsScanned: 2,
         permissionEventsInWindow: 19,
         permissionEvents: 15,
       },
     };
     expect(normalRes.structuredContent).toMatchObject(expectedNormal);
     expect(JSON.parse(normalRes.text ?? "{}")).toMatchObject(expectedNormal);
-    expect(
-      (normalRes.structuredContent as { permissionPatterns: unknown[] }).permissionPatterns,
-    ).toHaveLength(15);
+    const normalSc = normalRes.structuredContent as {
+      correctionsAndFailures: Array<{ workspaceId: string | null }>;
+      recentHighlights: Array<{ workspaceId: string | null }>;
+      permissionPatterns: unknown[];
+    };
+    expect(normalSc.permissionPatterns).toHaveLength(15);
+    expect(normalSc.correctionsAndFailures).toEqual([]);
+    expect(normalSc.recentHighlights.map((t) => t.workspaceId).sort()).toEqual([
+      "bot:team-digest-sql",
+      "ws_sf",
+    ]);
 
-    // Missing and throwing workspaces.list must fail closed to own bot actor only.
+    // Missing and throwing workspaces.list must fail closed to own bot actor/workspace only.
     for (const badCtx of [
       opsToolCtx("ag_tds", {}),
       opsToolCtx("ag_tds", {
@@ -3522,9 +3654,18 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
       );
       const closedSc = closedRes.structuredContent as {
         permissionEventsTruncated: boolean;
-        counts: { permissionEventsInWindow: number; permissionEvents: number };
+        counts: {
+          turnsInWindow: number;
+          turnsScanned: number;
+          permissionEventsInWindow: number;
+          permissionEvents: number;
+        };
+        recentHighlights: Array<{ workspaceId: string | null }>;
         permissionPatterns: Array<{ summary: string }>;
       };
+      expect(closedSc.counts.turnsInWindow).toBe(1);
+      expect(closedSc.counts.turnsScanned).toBe(1);
+      expect(closedSc.recentHighlights.map((t) => t.workspaceId)).toEqual(["bot:team-digest-sql"]);
       expect(closedSc.counts.permissionEventsInWindow).toBe(1);
       expect(closedSc.counts.permissionEvents).toBe(1);
       expect(closedSc.permissionEventsTruncated).toBe(false);
