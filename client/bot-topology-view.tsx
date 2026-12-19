@@ -149,6 +149,12 @@ export function BotTopologyView({
     if (focusRootTaskId) {
       const matchedRoot = topology.rootTaskChoices.find((r) => r.rootTaskId === focusRootTaskId);
       if (matchedRoot?.title) return matchedRoot.title;
+      for (const edge of topology.edges) {
+        const matchedItem = edge.items.find(
+          (item) => item.rootTaskId === focusRootTaskId || item.id === focusRootTaskId,
+        );
+        if (matchedItem?.title) return matchedItem.title;
+      }
     }
     if (focusNodeKey) {
       const matchedBot = botByKey.get(focusNodeKey);
@@ -157,15 +163,22 @@ export function BotTopologyView({
       if (matchedMember?.name) return matchedMember.name;
       const matchedTrigger = triggerByKey.get(focusNodeKey);
       if (matchedTrigger?.label) return matchedTrigger.label;
-      const matchedWs = topology.workspaceGroups.find((w) => w.nodeKey === focusNodeKey);
-      if (matchedWs?.name) return matchedWs.name;
+      for (const wg of topology.workspaceGroups) {
+        if (wg.nodeKey === focusNodeKey && wg.name) return wg.name;
+        const activeAg = wg.activeAgents.find((ag) => ag.nodeKey === focusNodeKey);
+        if (activeAg?.title) return activeAg.title;
+        const archivedAg = wg.archivedAgents.find((ag) => ag.nodeKey === focusNodeKey);
+        if (archivedAg?.title) return archivedAg.title;
+      }
     }
-    return focusRootTaskId || focusNodeKey || "";
+    return t("botGraph.focusFallbackTarget");
   }, [
     botByKey,
     focusNodeKey,
     focusRootTaskId,
     memberByKey,
+    t,
+    topology.edges,
     topology.rootTaskChoices,
     topology.workspaceGroups,
     triggerByKey,

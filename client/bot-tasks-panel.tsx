@@ -957,10 +957,10 @@ export function BotTasksPanel({
           actorMemberId={actorMemberId}
           editingTask={editingTask}
           sourceThreadId={sourceThreadId}
-          onSaved={(_savedTask, meta) => {
+          onSaved={(savedTask, meta) => {
             emitChanged();
             void loadTasks({ silent: true });
-            if (meta?.dispatchedThreadId && onSwitchToThread) {
+            if (meta?.dispatchedThreadId && onSwitchToThread && savedTask.ownerBotId === bot.id) {
               onSwitchToThread(meta.dispatchedThreadId);
             }
           }}

@@ -82,6 +82,13 @@ const ANY_STATUS_LABEL_KEYS = {
   handed_off: "handoff.statusHandedOff",
   claimed: "handoff.statusClaimed",
   changes_requested: "handoff.statusChangesRequested",
+  queued: "botGraph.triggerStatusQueued",
+  skipped: "botGraph.triggerStatusSkipped",
+  skipped_quiet_hours: "botGraph.triggerStatusSkippedQuietHours",
+  skipped_cooldown: "botGraph.triggerStatusSkippedCooldown",
+  blocked_budget: "botGraph.triggerStatusBlockedBudget",
+  blocked_rate_limit: "botGraph.triggerStatusBlockedRateLimit",
+  blocked_paused: "botGraph.triggerStatusBlockedPaused",
 } as const;
 
 export function getBotTaskStatusLabelKey(status: BotTaskStatus) {
@@ -348,7 +355,6 @@ export const BotTaskTimelineCard = memo(function BotTaskTimelineCard(
       {expanded ? (
         <View testID={`bot-task-timeline-detail-${payload.taskId}`} style={styles.detailBox}>
           <View style={styles.detailMetaRow}>
-            <Text style={styles.monoMeta}>{payload.taskId}</Text>
             <Text style={styles.monoMeta}>{t(getBotTaskPriorityLabelKey(payload.priority))}</Text>
             {payload.eventAt ? (
               <Text style={styles.monoMeta}>{formatCompactTime(payload.eventAt)}</Text>

@@ -122,12 +122,16 @@ export function BotTaskEditorModal({
 
   const mountedRef = useRef(true);
   const botsSeqRef = useRef(0);
+  const submitSeqRef = useRef(0);
+  const submittingRef = useRef(false);
   const lastInitKeyRef = useRef<string | null>(null);
   const initialDraftRef = useRef<InitialAdvancedDraft | null>(null);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      submitSeqRef.current += 1;
+      submittingRef.current = false;
     };
   }, []);
 
@@ -140,12 +144,18 @@ export function BotTaskEditorModal({
     if (!open || !sessionKey) {
       lastInitKeyRef.current = null;
       initialDraftRef.current = null;
+      submitSeqRef.current += 1;
+      submittingRef.current = false;
+      setSubmittingMode(null);
       return;
     }
     if (lastInitKeyRef.current === sessionKey) {
       return;
     }
     lastInitKeyRef.current = sessionKey;
+    submitSeqRef.current += 1;
+    submittingRef.current = false;
+    setSubmittingMode(null);
     setAdvancedOpen(false);
     if (editingTask) {
       const cleanParent = (editingTask.parentTaskId ?? "").trim();
@@ -272,15 +282,26 @@ export function BotTaskEditorModal({
     setDelivLabel("");
   };
 
+  const handleModalOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen && (submitting || submittingRef.current)) {
+      return;
+    }
+    onOpenChange(nextOpen);
+  };
+
   const handleSubmit = async (mode: "save_only" | "save_and_dispatch") => {
     if (!actorMemberId) {
       toast.error(t("bots.needActorNotice"));
       return;
     }
     const cleanTitle = title.trim();
-    if (!cleanTitle || submitting) return;
+    if (!cleanTitle || submittingRef.current || submitting) return;
 
+    submittingRef.current = true;
+    const seq = ++submitSeqRef.current;
     setSubmittingMode(mode);
+    const isStale = () => !mountedRef.current || seq !== submitSeqRef.current;
+
     try {
       if (isEditing && editingTask && hostEntry.updateBotTask) {
         const init = initialDraftRef.current;
@@ -327,6 +348,12 @@ export function BotTaskEditorModal({
         }
 
         const res = await hostEntry.updateBotTask(patch);
+        if (isStale()) {
+          if (mountedRef.current) {
+            onSaved?.(res.task);
+          }
+          return;
+        }
         toast.show(t("bots.tasksToastSaved"), { variant: "success" });
         onSaved?.(res.task);
         onOpenChange(false);
@@ -334,6 +361,7 @@ export function BotTaskEditorModal({
       }
 
       if (!isEditing && hostEntry.createBotTask) {
+        const isSameOwnerBot = ownerBotId === bot.id;
         const res = await hostEntry.createBotTask({
           actorMemberId,
           ownerBotId,
@@ -346,16 +374,45 @@ export function BotTaskEditorModal({
           ...(openspecRef.trim() ? { openspecRef: openspecRef.trim() } : {}),
           ...(blockedReason.trim() ? { blockedReason: blockedReason.trim() } : {}),
           ...(parsedCriteria.length > 0 ? { acceptanceCriteria: parsedCriteria } : {}),
-          ...(sourceThreadId ? { sourceThreadId } : {}),
+          ...(isSameOwnerBot && sourceThreadId ? { sourceThreadId } : {}),
         });
         let finalTask = res.task;
+        if (isStale()) {
+          if (mountedRef.current) {
+            onSaved?.(finalTask);
+          }
+          return;
+        }
         if (pendingDeliverables.length > 0 && hostEntry.updateBotTask) {
-          const updated = await hostEntry.updateBotTask({
-            actorMemberId,
-            taskId: res.task.taskId,
-            deliverablesAdd: pendingDeliverables,
-          });
-          finalTask = updated.task;
+          try {
+            const updated = await hostEntry.updateBotTask({
+              actorMemberId,
+              taskId: res.task.taskId,
+              deliverablesAdd: pendingDeliverables,
+            });
+            finalTask = updated.task;
+            if (isStale()) {
+              if (mountedRef.current) {
+                onSaved?.(finalTask);
+              }
+              return;
+            }
+          } catch (delivError) {
+            if (isStale()) {
+              if (mountedRef.current) {
+                onSaved?.(finalTask);
+              }
+              return;
+            }
+            toast.error(
+              t("bots.tasksToastCreatedDeliverablesFailed", {
+                error: delivError instanceof Error ? delivError.message : String(delivError),
+              }),
+            );
+            onSaved?.(finalTask);
+            onOpenChange(false);
+            return;
+          }
         }
 
         if (mode === "save_and_dispatch" && hostEntry.dispatchBotTask) {
@@ -363,14 +420,26 @@ export function BotTaskEditorModal({
             const dispatched = await hostEntry.dispatchBotTask({
               actorMemberId,
               taskId: finalTask.taskId,
-              ...(sourceThreadId ? { threadId: sourceThreadId } : {}),
+              ...(isSameOwnerBot && sourceThreadId ? { threadId: sourceThreadId } : {}),
               ignoreDependencies: false,
             });
+            if (isStale()) {
+              if (mountedRef.current) {
+                onSaved?.(dispatched.task);
+              }
+              return;
+            }
             toast.show(t("bots.tasksToastCreatedAndDispatched"), { variant: "success" });
             onSaved?.(dispatched.task, { dispatchedThreadId: dispatched.threadId });
             onOpenChange(false);
             return;
           } catch (dispatchError) {
+            if (isStale()) {
+              if (mountedRef.current) {
+                onSaved?.(finalTask);
+              }
+              return;
+            }
             toast.error(
               t("bots.tasksToastCreatedDispatchFailed", {
                 error:
@@ -388,12 +457,16 @@ export function BotTaskEditorModal({
         onOpenChange(false);
       }
     } catch (error) {
+      if (isStale()) return;
       toast.error(
         t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
       );
     } finally {
-      if (mountedRef.current) {
-        setSubmittingMode(null);
+      if (seq === submitSeqRef.current) {
+        submittingRef.current = false;
+        if (mountedRef.current) {
+          setSubmittingMode(null);
+        }
       }
     }
   };
@@ -402,16 +475,13 @@ export function BotTaskEditorModal({
   const showDualCreateActions = !isEditing && Boolean(hostEntry.dispatchBotTask);
   const showBlockedHint =
     isEditing &&
-    Boolean(editingTask) &&
     !advancedOpen &&
-    (editingTask!.status === "blocked" ||
-      editingTask!.status === "waiting" ||
-      Boolean(editingTask!.blockedReason));
+    (status === "blocked" || status === "waiting" || Boolean(blockedReason.trim()));
 
   return (
     <Modal
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={handleModalOpenChange}
       title={isEditing ? t("bots.tasksModalEditTitle") : t("bots.tasksModalCreateTitle")}
       icon={<Icon name="ListChecks" size={16} color={theme.colors.accent} />}
     >
@@ -493,11 +563,7 @@ export function BotTaskEditorModal({
                 ]}
               >
                 <Text style={{ fontSize: 10, color: theme.colors.statusWarning }}>
-                  {t(
-                    getBotTaskStatusLabelKey(
-                      editingTask!.status === "waiting" ? "waiting" : "blocked",
-                    ),
-                  )}
+                  {t(getBotTaskStatusLabelKey(status === "waiting" ? "waiting" : "blocked"))}
                 </Text>
               </View>
             ) : null}
@@ -889,11 +955,17 @@ export function BotTaskEditorModal({
 
           <View style={styles.footer}>
             <Pressable
+              testID="bot-task-editor-cancel-btn"
               accessibilityRole="button"
-              onPress={() => onOpenChange(false)}
+              disabled={submitting}
+              onPress={() => handleModalOpenChange(false)}
               style={[
                 styles.footerBtn,
-                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                {
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.border,
+                  opacity: submitting ? 0.5 : 1,
+                },
               ]}
             >
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>

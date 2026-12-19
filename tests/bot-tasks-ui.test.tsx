@@ -219,14 +219,14 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     ).toHaveLength(0);
     expect(collectText(renderer!.root)).not.toContain("tsk_card_1");
 
-    // Click toggle Pressable -> reveals details
+    // Click toggle Pressable -> reveals details WITHOUT exposing raw taskId
     await act(async () => {
       pressables[0]!.props.onPress();
     });
     const detail = renderer!.root.find(
       (n) => n.props?.testID === "bot-task-timeline-detail-tsk_card_1",
     );
-    expect(collectText(detail)).toContain("tsk_card_1");
+    expect(collectText(detail)).not.toContain("tsk_card_1");
     expect(collectText(detail)).toContain("bots.tasksBlockedLabel");
     expect(collectText(detail)).toContain("pull/55");
 
@@ -1412,6 +1412,426 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     await act(async () => {
       modalRenderer.unmount();
     });
+    reg.dispose();
+  });
+
+  it("guards double-submit, mid-flight close/session-switch/unmount, deliverablesAdd failure, cross-bot dispatch, and draft-reactive blocked hint", async () => {
+    setPlatformOs("ios");
+    const secBot = { ...SAMPLE_BOT_SUMMARY.bot, id: "sec-bot", name: "Security Bot" };
+
+    // 1. Same-frame double-click guard + cancel disabled + Modal onOpenChange(false) blocked while submitting
+    const createCalls: Array<Record<string, unknown>> = [];
+    const onOpenChangeCalls: boolean[] = [];
+    const onSavedCalls: Array<{
+      task: BotTaskRecord;
+      meta?: { dispatchedThreadId?: string | null };
+    }> = [];
+    let resolveCreate!: (val: { ok: boolean; task: BotTaskRecord }) => void;
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBots: async () => ({
+          hostId: "m4",
+          bots: [SAMPLE_BOT_SUMMARY, { ...SAMPLE_BOT_SUMMARY, bot: secBot }],
+        }),
+        createBotTask: async (input) => {
+          createCalls.push(input as unknown as Record<string, unknown>);
+          return await new Promise((resolve) => {
+            resolveCreate = resolve;
+          });
+        },
+        updateBotTask: async () => {
+          throw new Error("Deliverables API failed");
+        },
+        dispatchBotTask: async (input) => ({
+          ok: true,
+          task: makeTask({
+            taskId: input.taskId,
+            ownerBotId: secBot.id,
+            status: "in_progress",
+          }),
+          threadId: "thr_sec_bot_1",
+          agentId: "ag_sec_1",
+        }),
+      }),
+    );
+
+    let modalRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      modalRenderer = TestRenderer.create(
+        <BotTaskEditorModal
+          open
+          onOpenChange={(next) => onOpenChangeCalls.push(next)}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          onSaved={(task, meta) => onSavedCalls.push({ task, meta })}
+        />,
+      );
+    });
+    await flushUi();
+
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.props?.testID === "bot-task-editor-title-input")
+        .props.onChangeText("Double Click Guard");
+    });
+
+    const submitBtn = modalRenderer.root.find(
+      (n) => n.props?.testID === "bot-task-editor-submit-btn",
+    );
+    await act(async () => {
+      void submitBtn.props.onPress();
+      void submitBtn.props.onPress();
+    });
+    expect(createCalls).toHaveLength(1);
+
+    const cancelBtn = modalRenderer.root.find(
+      (n) => n.type === Pressable && n.props?.testID === "bot-task-editor-cancel-btn",
+    );
+    expect(cancelBtn.props.disabled).toBe(true);
+
+    const modalEl = modalRenderer.root.find(
+      (n) =>
+        typeof n.props?.onOpenChange === "function" &&
+        n.props?.title === "bots.tasksModalCreateTitle",
+    );
+    await act(async () => {
+      modalEl.props.onOpenChange(false);
+    });
+    expect(onOpenChangeCalls).toEqual([]);
+
+    // 2. Mid-flight close & session switch -> stale response notifies parent gently without closing new session or sticking busy
+    const otherTask = makeTask({ taskId: "tsk_other", title: "Other Session" });
+    await act(async () => {
+      modalRenderer.update(
+        <BotTaskEditorModal
+          open={false}
+          onOpenChange={(next) => onOpenChangeCalls.push(next)}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          onSaved={(task, meta) => onSavedCalls.push({ task, meta })}
+        />,
+      );
+    });
+    await act(async () => {
+      modalRenderer.update(
+        <BotTaskEditorModal
+          open
+          onOpenChange={(next) => onOpenChangeCalls.push(next)}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          editingTask={otherTask}
+          onSaved={(task, meta) => onSavedCalls.push({ task, meta })}
+        />,
+      );
+    });
+    await flushUi();
+
+    await act(async () => {
+      resolveCreate({
+        ok: true,
+        task: makeTask({ taskId: "tsk_stale_created", title: "Double Click Guard" }),
+      });
+    });
+    await flushUi();
+
+    expect(onSavedCalls.at(-1)?.task.taskId).toBe("tsk_stale_created");
+    expect(onOpenChangeCalls).toEqual([]);
+    const newSessionSubmit = modalRenderer.root.find(
+      (n) => n.type === Pressable && n.props?.testID === "bot-task-editor-submit-btn",
+    );
+    expect(newSessionSubmit.props.disabled).toBe(false);
+
+    // 3. Draft-reactive showBlockedHint on collapsed Advanced toggle
+    const blockedTask = makeTask({
+      taskId: "tsk_blocked_hint",
+      status: "blocked",
+      blockedReason: "Waiting DBA",
+    });
+    await act(async () => {
+      modalRenderer.update(
+        <BotTaskEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          editingTask={blockedTask}
+        />,
+      );
+    });
+    await flushUi();
+    expect(
+      collectText(
+        modalRenderer.root.find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-editor-advanced-toggle",
+        ),
+      ),
+    ).toContain("bots.tasksStatusBlocked");
+
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-advanced-toggle")
+        .props.onPress();
+    });
+    await act(async () => {
+      modalRenderer.root
+        .find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-editor-status-in_progress",
+        )
+        .props.onPress();
+      modalRenderer.root
+        .find((n) => n.props?.testID === "bot-task-editor-blocked-input")
+        .props.onChangeText("");
+    });
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-advanced-toggle")
+        .props.onPress();
+    });
+    expect(
+      collectText(
+        modalRenderer.root.find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-editor-advanced-toggle",
+        ),
+      ),
+    ).not.toContain("bots.tasksStatusBlocked");
+
+    // 4. Unmount mid-flight causes no console errors or state-update crashes
+    const consoleErrSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    await act(async () => {
+      modalRenderer.update(
+        <BotTaskEditorModal
+          open={false}
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+        />,
+      );
+    });
+    await act(async () => {
+      modalRenderer.update(
+        <BotTaskEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+        />,
+      );
+    });
+    await flushUi();
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.props?.testID === "bot-task-editor-title-input")
+        .props.onChangeText("Unmount Mid-Flight");
+    });
+    await act(async () => {
+      void modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-submit-btn")
+        .props.onPress();
+    });
+    await act(async () => {
+      modalRenderer.unmount();
+    });
+    await act(async () => {
+      resolveCreate({
+        ok: true,
+        task: makeTask({ taskId: "tsk_unmounted_created", title: "Unmount Mid-Flight" }),
+      });
+      await Promise.resolve();
+    });
+    expect(consoleErrSpy).not.toHaveBeenCalled();
+
+    // 5. deliverablesAdd partial failure closes modal, calls onSaved, skips dispatchBotTask
+    const dispatchSpy = vi.fn(async () => ({
+      ok: true,
+      task: makeTask({ taskId: "tsk_deliv_fail", status: "in_progress" }),
+      threadId: "thr_should_not_run",
+      agentId: "ag_1",
+    }));
+    const delivReg = registerTeamCollabHost(
+      makeBaseHostInput({
+        createBotTask: async (input) => ({
+          ok: true,
+          task: makeTask({ taskId: "tsk_deliv_fail", title: input.title }),
+        }),
+        updateBotTask: async () => {
+          throw new Error("Deliverables API failed");
+        },
+        dispatchBotTask: dispatchSpy,
+      }),
+    );
+    const delivSaved: BotTaskRecord[] = [];
+    const delivOpenChanges: boolean[] = [];
+    toastMocks.error.mockClear();
+
+    await act(async () => {
+      modalRenderer = TestRenderer.create(
+        <BotTaskEditorModal
+          open
+          onOpenChange={(next) => delivOpenChanges.push(next)}
+          theme={TEST_THEME}
+          hostEntry={delivReg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          onSaved={(task) => delivSaved.push(task)}
+        />,
+      );
+    });
+    await flushUi();
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.props?.testID === "bot-task-editor-title-input")
+        .props.onChangeText("With Deliverable");
+      modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-advanced-toggle")
+        .props.onPress();
+    });
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.props?.placeholder === "bots.tasksAddDeliverablePlaceholder")
+        .props.onChangeText("https://git.acme.example/acme/app/pull/99");
+    });
+    await act(async () => {
+      const addBtn = modalRenderer.root
+        .findAll((n) => n.type === Pressable)
+        .find((n) => collectText(n).includes("bots.tasksAddDeliverableAction"));
+      addBtn!.props.onPress();
+    });
+    await act(async () => {
+      await modalRenderer.root
+        .find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-editor-submit-dispatch-btn",
+        )
+        .props.onPress();
+    });
+    await flushUi();
+
+    expect(toastMocks.error).toHaveBeenCalledWith("bots.tasksToastCreatedDeliverablesFailed");
+    expect(delivSaved.map((t) => t.taskId)).toEqual(["tsk_deliv_fail"]);
+    expect(delivOpenChanges).toContain(false);
+    expect(dispatchSpy).not.toHaveBeenCalled();
+    await act(async () => {
+      modalRenderer.unmount();
+    });
+    delivReg.dispose();
+
+    // 6. Cross-bot create + dispatch inside BotTasksPanel does NOT pass caller sourceThreadId or switch workbench thread
+    const xBotCreateCalls: Array<Record<string, unknown>> = [];
+    const xBotDispatchCalls: Array<Record<string, unknown>> = [];
+    const switchedThreads: string[] = [];
+    const xBotReg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBots: async () => ({
+          hostId: "m4",
+          bots: [SAMPLE_BOT_SUMMARY, { ...SAMPLE_BOT_SUMMARY, bot: secBot }],
+        }),
+        listBotTasks: async () => ({
+          hostId: "m4",
+          tasks: [],
+          counts: {
+            total: 0,
+            active: 0,
+            pending: 0,
+            inProgress: 0,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            driftAlert: 0,
+          },
+          nextCursor: null,
+        }),
+        createBotTask: async (input) => {
+          xBotCreateCalls.push(input as unknown as Record<string, unknown>);
+          return {
+            ok: true,
+            task: makeTask({
+              taskId: "tsk_xbot_1",
+              title: input.title,
+              ownerBotId: input.ownerBotId,
+            }),
+          };
+        },
+        dispatchBotTask: async (input) => {
+          xBotDispatchCalls.push(input as unknown as Record<string, unknown>);
+          return {
+            ok: true,
+            task: makeTask({
+              taskId: input.taskId,
+              ownerBotId: secBot.id,
+              status: "in_progress",
+            }),
+            threadId: "thr_sec_bot_99",
+            agentId: "ag_sec_99",
+          };
+        },
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={xBotReg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+          sourceThreadId="thr_conductor_src"
+          onSwitchToThread={(tid) => switchedThreads.push(tid)}
+        />,
+      );
+    });
+    await flushUi();
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-tasks-new-btn")
+        .props.onPress();
+    });
+    await flushUi();
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-task-editor-title-input")
+        .props.onChangeText("Delegate To Sec Bot");
+      panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-advanced-toggle")
+        .props.onPress();
+    });
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-owner-sec-bot")
+        .props.onPress();
+    });
+    await act(async () => {
+      await panelRenderer.root
+        .find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-editor-submit-dispatch-btn",
+        )
+        .props.onPress();
+    });
+    await flushUi();
+
+    expect(xBotCreateCalls[0]?.ownerBotId).toBe("sec-bot");
+    expect(xBotCreateCalls[0]?.sourceThreadId).toBeUndefined();
+    expect(xBotDispatchCalls[0]?.threadId).toBeUndefined();
+    expect(switchedThreads).toEqual([]);
+
+    await act(async () => {
+      panelRenderer.unmount();
+    });
+    xBotReg.dispose();
     reg.dispose();
   });
 });

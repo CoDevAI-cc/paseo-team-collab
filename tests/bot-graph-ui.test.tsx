@@ -38,6 +38,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 
 import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
+import { BotTopologyView } from "../client/bot-topology-view.js";
 import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
 import * as messagesModule from "../client/messages.js";
 import { getSidebarPreferences, resetSidebarPreferencesForTests } from "../client/web.js";
@@ -516,5 +517,158 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
 
     reg1.dispose();
     reg2.dispose();
+  });
+
+  it("resolves Agent focus labels, uses localized fallback without raw IDs, and translates trigger run statuses in drawer", async () => {
+    setPlatformOs("web");
+    const topo = buildShowcaseBotTopology("mac-studio-01");
+    const focusTargets: Array<string | undefined> = [];
+    const origUseTranslation = messagesModule.useTeamCollabTranslation;
+    vi.spyOn(messagesModule, "useTeamCollabTranslation").mockImplementation(() => {
+      const res = origUseTranslation();
+      const wrappedT = ((key: string, params?: Record<string, unknown>) => {
+        if (key === "botGraph.focusActiveBanner") {
+          focusTargets.push(String(params?.target ?? ""));
+        }
+        return (res.t as (k: string, p?: Record<string, unknown>) => string)(key, params);
+      }) as typeof res.t;
+      return { ...res, t: wrappedT };
+    });
+
+    // 1. Focus on an Agent node resolves its human title
+    let topoTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      topoTree = TestRenderer.create(
+        <BotTopologyView
+          topology={topo}
+          showHistory30d
+          focusRootTaskId={null}
+          focusNodeKey="agent:ag-pay-verify"
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(focusTargets.at(-1)).toBe("Safari Pay Approval Gate");
+    expect(collectTextContent(topoTree.root).join(" ")).not.toContain("agent:ag-pay-verify");
+
+    // 2. Unknown root task / agent ID falls back to localized label, never raw tsk_ or agent: IDs
+    await act(async () => {
+      topoTree.update(
+        <BotTopologyView
+          topology={topo}
+          showHistory30d
+          focusRootTaskId="tsk_unknown_999"
+          focusNodeKey="agent:missing"
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(focusTargets.at(-1)).toBe("botGraph.focusFallbackTarget");
+    const fallbackText = collectTextContent(topoTree.root).join(" ");
+    expect(fallbackText).not.toContain("tsk_unknown_999");
+    expect(fallbackText).not.toContain("agent:missing");
+    await act(async () => {
+      topoTree.unmount();
+    });
+
+    // 3. Edge drawer localizes BotTriggerRunStatus values instead of exposing raw snake_case
+    const layout = { compact: false, platform: "web" as const, width: 1280, height: 820 } as never;
+    let drawerTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      drawerTree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{
+            kind: "edge",
+            edge: {
+              edgeKey: "trigger_bot:sched:morning->bot:release-conductor",
+              kind: "trigger_bot",
+              fromNodeKey: "trigger:sched:morning",
+              toNodeKey: "bot:release-conductor",
+              count: 5,
+              severity: "normal",
+              rootTaskIds: [],
+              items: [
+                {
+                  kind: "event",
+                  id: "run_1",
+                  title: "Morning Run Queued",
+                  status: "queued",
+                  rootTaskId: null,
+                  createdAt: "2026-12-18T08:00:00.000Z",
+                },
+                {
+                  kind: "event",
+                  id: "run_2",
+                  title: "Quiet Hours Check",
+                  status: "skipped_quiet_hours",
+                  rootTaskId: null,
+                  createdAt: "2026-12-18T07:00:00.000Z",
+                },
+                {
+                  kind: "event",
+                  id: "run_3",
+                  title: "Budget Guardrail Check",
+                  status: "blocked_budget",
+                  rootTaskId: null,
+                  createdAt: "2026-12-18T06:00:00.000Z",
+                },
+                {
+                  kind: "event",
+                  id: "run_4",
+                  title: "Rate Limit Check",
+                  status: "blocked_rate_limit",
+                  rootTaskId: null,
+                  createdAt: "2026-12-18T05:00:00.000Z",
+                },
+                {
+                  kind: "event",
+                  id: "run_5",
+                  title: "Cooldown Check",
+                  status: "skipped_cooldown",
+                  rootTaskId: null,
+                  createdAt: "2026-12-18T04:00:00.000Z",
+                },
+              ],
+            },
+          }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={topo}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    const drawerText = collectTextContent(drawerTree.root).join(" ");
+    expect(drawerText).toContain("botGraph.triggerStatusQueued");
+    expect(drawerText).toContain("botGraph.triggerStatusSkippedQuietHours");
+    expect(drawerText).toContain("botGraph.triggerStatusBlockedBudget");
+    expect(drawerText).toContain("botGraph.triggerStatusBlockedRateLimit");
+    expect(drawerText).toContain("botGraph.triggerStatusSkippedCooldown");
+    expect(drawerText).not.toContain("skipped_quiet_hours");
+    expect(drawerText).not.toContain("blocked_budget");
+    expect(drawerText).not.toContain("blocked_rate_limit");
+    expect(drawerText).not.toContain("skipped_cooldown");
+    await act(async () => {
+      drawerTree.unmount();
+    });
   });
 });
