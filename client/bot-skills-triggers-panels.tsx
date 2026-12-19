@@ -406,12 +406,14 @@ export function BotSkillsTriggersPanels({
     const prompt = newSchedPrompt.trim();
     if (!id || !name || !prompt) return;
 
+    const existingSchedule = bot.schedules.find((s) => s.id === id);
     const entry: BotSchedule = {
       id,
       name,
       kind: newSchedKind,
       intervalMinutes: Math.max(5, Math.min(10080, Math.round(Number(newSchedInterval) || 60))),
       ...(newSchedKind === "cron" && newSchedCron.trim() ? { cronExpr: newSchedCron.trim() } : {}),
+      ...(existingSchedule?.timezone ? { timezone: existingSchedule.timezone } : {}),
       prompt,
       ...(newSchedQuietStart.trim() ? { quietHoursStart: newSchedQuietStart.trim() } : {}),
       ...(newSchedQuietEnd.trim() ? { quietHoursEnd: newSchedQuietEnd.trim() } : {}),

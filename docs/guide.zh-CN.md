@@ -117,11 +117,18 @@
   - **定期复盘（v3）与 4 目标进化提案**：内置 `periodic-learning` 日程（v3）按五层基线审计近期会话，自动合并偏好至 `MEMORY.md`，并通过 `bot_propose_evolution` 将结构化改动精准路由至单一受保护层（`soul` / `agents` / `private_skill` / `knowledge`）提交完整替换 Markdown 待人工确认；服务端拦截与现行文件或默认 `AGENTS.md` 模板一致的空改动，并对相同待审提案自动去重。未修改的旧版默认学习模板会在守护进程启动与调度触发时自动升级（自定义提示词原样保留），也可在工作台「记忆」面板点击「升级进化模板」一键升级；长提案支持「展开全文 / 收起」后再采纳或拒绝。
 - **Skills 挂载、内置工具组与外发 Webhook**：
   - 可一键勾选宿主机 `~/.agents/skills` / `~/.claude/skills` 等目录下的 `SKILL.md` 技能，或在 Bot 目录下的 `skills/<id>/SKILL.md` 编辑私有技能。
-  - 按需开启 `orchestration`（工作区/Agent 列表、任务派发、交接）、`ops`（实时分诊、用量/审计查询）、`notify`（站内定向推送 + 提示音联动 + **飞书加签 / 钉钉 / 企微 / Slack / 通用 JSON** 外发 Webhook）。
+  - 按需开启 `orchestration`（工作区/Agent 列表、前台任务派发 `bot_dispatch_agent` 在 `action="create"` 时强制传 `background: false`、交接）、`ops`（实时分诊、用量/审计查询）、`notify`（站内定向推送 + 提示音联动 + **飞书加签 / 钉钉 / 企微 / Slack / 通用 JSON** 外发 Webhook）。
+  - **可观测与审计工具（`ops` 组）**：
+    - `bot_usage_turns`：按时间窗口、Bot 作用域（`personal` 仅看 `ownerMemberId`；项目白名单模式下 `workspaces.list` 不可用时 fail-closed，可用时涵盖至多 200 个允许工作区及自身 `bot:<id>`）、`minCostUsd` 与 `failedOnly` 只读过滤 `turn_events`，按 `cost_usd` 降序返回明细（含 `toolCallCount`、`cachedInputTokens`、`nudgeKind`）并附带不受 `limit`（上限 200）截断的过滤总数 `total`。
+    - `bot_usage_summary`：支持 `groupBy`（`"member"` / `"bot"` / `"model"`），其中 `"bot"` 按 `bot:<id>` 前缀汇总 `byBot` 并将非 Bot 工作区归入 `"non-bot"`；日期窗口使用本地日历日期与 `UsageLedger` 对齐，项目白名单不可核验时 fail-closed，合并至多 200 个允许工作区及自身 `bot:<id>`。
+    - `bot_audit_recent` 与 `bot_recent_work_digest`：查询上限均提升至 `500`；`bot_audit_recent` 在 SQL 层施加 `personal` 与项目白名单过滤（返回准确 `totalCount`、`hasMore`、`countsByRisk`、`truncated`，`workspaces.list` 不可用时 fail-closed）；`bot_recent_work_digest` 返回 `counts.turnsInWindow`、`counts.permissionEventsInWindow`、`truncated`、全量 `correctionsAndFailures`（上限 `maxItems`）以及各最多 15 条的 `recentHighlights` 和 `permissionPatterns`，源行含 `turn_id` 时带出 `turnId`。
 - **三通道触发、`/bot` 与护栏熔断**：
   - 在任意工作区通过 `/bot [list | <名称或 ID> [消息]]` 或命令中心（`team-collab-open-bots`）直达或唤醒 Bot。
-  - 支持固定间隔/Cron 定时巡检（含静默时段 `HH:MM`）与插件事件订阅（`handoff.*`、`triage.live_issue`、`turn.failed`、`turn.pr_created`、`budget.alert`，含冷却与防重入/防递归隔离）。
+  - 通过 `bot_manage_schedule` 配置固定间隔/Cron 定时巡检（含静默时段 `HH:MM` 与可选 IANA `timezone`，如 `"Asia/Shanghai"`；`bot_manage_schedule` 与 `createBot`/`updateBot` RPC 均用 `Intl.DateTimeFormat` 校验合法性，传 `null` 可清空回宿主机默认时区）。静默时段判定与同分钟 Cron 去重均按 `schedule.timezone` 墙钟计算（避免 DST 回拨重叠小时重复触发）；`list` 与 `upsert` 均返回 `effectiveTimezone` 与带偏移的 ISO 8601 `nextRunAt`（`cron` 复用缓存格式化器并按字段跳步扫描最多 366 天，支持月级 Cron 与 DST 切换周；`interval` 为 `lastTriggerAt + intervalMinutes`，未触发过为 `null`）。
+  - 支持插件事件订阅（`handoff.*`、`triage.live_issue`、`turn.failed`、`turn.pr_created`、`budget.alert`，含冷却与防重入/防递归隔离）。
   - 支持项目作用域白名单（`allowedProjectKeys`）、写工具策略（`confirm` 需人工确认 / `auto`）、日费用上限与每小时自动唤醒上限，超限自动熔断并在工作台提供一键 **恢复运行**。
+- **Harness Curator 种子模板（`server/bot-templates/harness-curator/`）**：
+  - 启用周级 Harness 评测与提案闭环时，在 `BotDock` 新建团队 Bot（开启 `orchestration`、`ops`、`notify` 工具组；跨 Bot 巡检可保持 `allowedProjectKeys: []`），将 `server/bot-templates/harness-curator/` 下的 `SOUL.md`、`AGENTS.md` 与 `skills/`（含 `trace-diagnosis`、`harness-propose`、`regression-eval` 36 题回归集与 checkers、`pareto-select`）复制到 `<PASEO_HOME>/plugin-data/team-collab/bots/<botId>/`，再通过 `bot_manage_schedule` 配置每周定时巡检即可。
 - **工作台状态记忆与原生会话直达**：
   - 设备偏好 `sidebar-device-prefs` 自动记住每个 Bot 上次活跃话题、未发送草稿（LRU-50）、Inspector Tab 与桌面分栏宽度。
   - 当前会话的模型与权限切换直接使用内嵌原生 `<AgentChat>` 控件，Bot 默认配置在顶栏模型徽标或 Inspector 中调整，并可通过 `⋯` 菜单一键跳转原生 Agent 会话（`+ Bot` 挂载仅用于人类 Agent 会话）。

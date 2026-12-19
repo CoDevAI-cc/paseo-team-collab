@@ -4,10 +4,13 @@ import type { PluginHookContext } from "@getpaseo/plugin/server";
 import {
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
   canMemberEditBot,
+  formatIsoWithOffsetInTimeZone,
+  getCronDatePartsInTimeZone,
   isLegacyDefaultLearningPrompt,
   isProjectAllowedByGuardrails,
   isWithinQuietHours,
   matchesSimpleCron,
+  matchesSimpleCronParts,
   refreshLegacyLearningSchedule,
   type BotDefinition,
   type BotEventKind,
@@ -16,8 +19,11 @@ import {
   type BotRuntimeSummary,
   type BotSchedule,
   type BotTriggerRunRecord,
+  type SimpleCronDateParts,
   type TeamCollabBotsTriggerRunInput,
 } from "../shared/contracts.js";
+
+export { matchesSimpleCron, matchesSimpleCronParts, type SimpleCronDateParts };
 import type { BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
 import type { BotRuntime } from "./bot-runtime.js";
@@ -66,14 +72,22 @@ function formatLocalDate(nowMs: number): string {
   return `${year}-${month}-${day}`;
 }
 
-function formatMinuteKey(nowMs: number): string {
+function formatMinuteKey(nowMs: number, timeZone?: string): string {
+  const trimmedTz = typeof timeZone === "string" ? timeZone.trim() : "";
+  if (trimmedTz) {
+    try {
+      return formatIsoWithOffsetInTimeZone(nowMs, trimmedTz).slice(0, 16);
+    } catch {
+      // Fall back to host local wall-clock minute key
+    }
+  }
   const d = new Date(nowMs);
   const year = d.getFullYear();
   const month = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");
   const hour = String(d.getHours()).padStart(2, "0");
-  const min = String(d.getMinutes()).padStart(2, "0");
-  return `${year}-${month}-${day}T${hour}:${min}`;
+  const minute = String(d.getMinutes()).padStart(2, "0");
+  return `${year}-${month}-${day}T${hour}:${minute}`;
 }
 
 function collectEventProjectCandidates(
@@ -365,18 +379,32 @@ export class BotScheduler {
     const nowDate = new Date(nowMs);
     if (schedule.kind === "cron") {
       const expr = schedule.cronExpr?.trim() ?? "";
-      if (!expr || !matchesSimpleCron(expr, nowDate)) {
+      if (!expr) {
+        return false;
+      }
+      const tz = schedule.timezone?.trim();
+      let matched = false;
+      if (tz) {
+        try {
+          matched = matchesSimpleCronParts(expr, getCronDatePartsInTimeZone(nowDate, tz));
+        } catch {
+          return false;
+        }
+      } else {
+        matched = matchesSimpleCron(expr, nowDate);
+      }
+      if (!matched) {
         return false;
       }
       const key = `${botId}:${schedule.id}`;
-      const minuteKey = formatMinuteKey(nowMs);
+      const minuteKey = formatMinuteKey(nowMs, schedule.timezone);
       if (this.lastCronMinuteByTrigger.get(key) === minuteKey) {
         return false;
       }
       const lastIso = this.memoryStore.getLastTriggerRunAt(botId, schedule.id);
       if (lastIso) {
         const lastMs = Date.parse(lastIso);
-        if (Number.isFinite(lastMs) && formatMinuteKey(lastMs) === minuteKey) {
+        if (Number.isFinite(lastMs) && formatMinuteKey(lastMs, schedule.timezone) === minuteKey) {
           return false;
         }
       }
@@ -425,7 +453,6 @@ export class BotScheduler {
     const bots = this.botStore.listBots();
     const nowDate = new Date(nowMs);
     const nowIso = nowDate.toISOString();
-    const minuteKey = formatMinuteKey(nowMs);
 
     for (const bot of bots) {
       for (const schedule of bot.schedules) {
@@ -438,10 +465,17 @@ export class BotScheduler {
         }
 
         if (schedule.kind === "cron") {
-          this.lastCronMinuteByTrigger.set(lockKey, minuteKey);
+          this.lastCronMinuteByTrigger.set(lockKey, formatMinuteKey(nowMs, schedule.timezone));
         }
 
-        if (isWithinQuietHours(nowDate, schedule.quietHoursStart, schedule.quietHoursEnd)) {
+        if (
+          isWithinQuietHours(
+            nowDate,
+            schedule.quietHoursStart,
+            schedule.quietHoursEnd,
+            schedule.timezone,
+          )
+        ) {
           const skipped: BotTriggerRunRecord = {
             runId: makeRunId(),
             botId: bot.id,

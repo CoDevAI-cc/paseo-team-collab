@@ -79,6 +79,7 @@ function createPhase2Harness() {
   ]);
   const sentMessages: Array<{ agentId: string; text: string }> = [];
   const cancelCalls: string[] = [];
+  const wsCreateCalls: Array<{ workspaceId: string } & Record<string, unknown>> = [];
 
   const toAgentObj = (ag: MockAgentState) => ({
     id: ag.id,
@@ -150,6 +151,29 @@ function createPhase2Harness() {
           return ws ? { workspace: ws } : null;
         },
         refresh: async () => workspaces.get(id) ?? null,
+        agents: {
+          create: async (input: Record<string, unknown>) => {
+            wsCreateCalls.push({ workspaceId: id, ...input });
+            const agentId = `ag_p2_${seq++}`;
+            agents.set(agentId, {
+              id: agentId,
+              workspaceId: id,
+              provider:
+                typeof (input.config as { provider?: unknown } | undefined)?.provider === "string"
+                  ? (input.config as { provider: string }).provider
+                  : "claude",
+              cwd: workspaces.get(id)?.workspaceDirectory ?? "/repos/paseo-app",
+              title: typeof input.title === "string" ? input.title : null,
+              status: "idle",
+              background: Boolean(input.background),
+              labels: {},
+              metadata: {},
+              pendingPermissions: [],
+              capabilities: { tools: true },
+            });
+            return makeRef(agentId);
+          },
+        },
       }),
     },
     agents: {
@@ -195,6 +219,7 @@ function createPhase2Harness() {
     agents,
     sentMessages,
     cancelCalls,
+    wsCreateCalls,
     registerAgent(state: MockAgentState) {
       agents.set(state.id, state);
     },
@@ -1553,5 +1578,46 @@ describe("Team Bots Phase 2: Primary Personal Bot & Controlled Bot-to-Bot Delega
     expect(condCreate.defaultSoulMarkdown).toBe(condLegacy.defaultSoulMarkdown);
     expect(condCreate.defaultAgentsMarkdown).toBe(condLegacy.defaultAgentsMarkdown);
     expect(condCreate.recommendedToolGroups).toBe(condLegacy.recommendedToolGroups);
+  });
+
+  it("bot_dispatch_agent action='create' passes background: false explicitly to workspace agents.create", async () => {
+    const harness = createPhase2Harness();
+    const created = await runtime.createBot(
+      {
+        id: "dispatch-fg-bot",
+        name: "Dispatch Foreground Bot",
+        templateId: "conductor",
+        scope: "personal",
+        actorMemberId: "jerry",
+        enabledBuiltinToolGroups: ["orchestration"],
+      },
+      harness.paseo,
+    );
+    const bot = botStore.getBot(created.summary.bot.id)!;
+    const primaryThread = memoryStore.listThreads(bot.id)[0]!;
+    const botAgent = harness.agents.get(primaryThread.agentId)!;
+    const tools = createBotBuiltinTools({
+      bot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+    });
+    const dispatchTool = tools.find((t) => t.name === "bot_dispatch_agent")!;
+    const res = await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "ws_app",
+        prompt: "Run foreground evaluation task",
+        title: "Eval Task",
+        provider: "claude/sonnet",
+        confirmed: true,
+      },
+      makeToolCtx(botAgent, harness.paseo) as never,
+    );
+
+    expect(res.isError).toBeUndefined();
+    expect(harness.wsCreateCalls).toHaveLength(1);
+    expect(harness.wsCreateCalls[0]?.workspaceId).toBe("ws_app");
+    expect(harness.wsCreateCalls[0]?.background).toBe(false);
   });
 });

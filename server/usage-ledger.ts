@@ -79,6 +79,7 @@ const MAX_READ_RECEIPTS = 4_000;
 const SNOOZE_DURATION_MS = 60 * 60_000;
 
 export interface WorkDigestRow {
+  turnId?: string | null;
   timestamp: string;
   ownerId: string;
   ownerName: string;
@@ -97,6 +98,22 @@ export interface WorkDigestRow {
   resultSummary: string | null;
   changedFiles: string[];
   prUrl: string | null;
+}
+
+export interface UsageTurnSummaryRow {
+  turnId: string | null;
+  workspaceId: string | null;
+  agentId: string;
+  model: string | null;
+  outcome: string;
+  stopKind: TurnStopKind;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  toolCallCount: number;
+  nudgeKind: TurnNudgeKind | null;
+  totalCostUsd: number;
+  startedAt: string;
 }
 
 function parseChangedFilesList(raw: string | null | undefined): string[] {
@@ -3908,7 +3925,10 @@ export class UsageLedger {
       category?: AuditCategory;
       riskLevel?: AuditRiskLevel;
       memberId?: string;
+      additionalActorIds?: readonly string[];
       workspaceId?: string;
+      workspaceIds?: readonly string[];
+      nullWorkspaceActorId?: string;
       searchQuery?: string;
     },
     options?: { includeRiskFilter?: boolean },
@@ -3941,10 +3961,44 @@ export class UsageLedger {
       params.push(filter.riskLevel);
     }
     if (filter.memberId) {
-      clauses.push("(actor_id = ? OR target_owner_id = ?)");
-      params.push(filter.memberId, filter.memberId);
+      const actorIds = Array.from(
+        new Set(
+          [filter.memberId, ...(filter.additionalActorIds ?? [])]
+            .map((id) => id.trim())
+            .filter((id) => id.length > 0),
+        ),
+      );
+      if (actorIds.length > 1) {
+        const marks = actorIds.map(() => "?").join(", ");
+        clauses.push(`(actor_id IN (${marks}) OR target_owner_id = ?)`);
+        params.push(...actorIds, filter.memberId);
+      } else {
+        clauses.push("(actor_id = ? OR target_owner_id = ?)");
+        params.push(filter.memberId, filter.memberId);
+      }
     }
-    if (filter.workspaceId) {
+    if (filter.workspaceIds !== undefined) {
+      const uniqueWs = Array.from(
+        new Set(filter.workspaceIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+      );
+      const nullActor = filter.nullWorkspaceActorId?.trim() || "";
+      if (uniqueWs.length > 0 && nullActor) {
+        const marks = uniqueWs.map(() => "?").join(", ");
+        clauses.push(
+          `(workspace_id IN (${marks}) OR ((workspace_id IS NULL OR TRIM(workspace_id) = '') AND actor_id = ?))`,
+        );
+        params.push(...uniqueWs, nullActor);
+      } else if (uniqueWs.length > 0) {
+        const marks = uniqueWs.map(() => "?").join(", ");
+        clauses.push(`workspace_id IN (${marks})`);
+        params.push(...uniqueWs);
+      } else if (nullActor) {
+        clauses.push("((workspace_id IS NULL OR TRIM(workspace_id) = '') AND actor_id = ?)");
+        params.push(nullActor);
+      } else {
+        clauses.push("1 = 0");
+      }
+    } else if (filter.workspaceId) {
       if (filter.workspaceId === UNASSIGNED_WORKSPACE_ID) {
         clauses.push("(workspace_id IS NULL OR TRIM(workspace_id) = '')");
       } else {
@@ -3968,12 +4022,34 @@ export class UsageLedger {
     };
   }
 
-  queryAuditEvents(input: TeamCollabAuditQueryInput): TeamCollabAuditQueryOutput {
-    const limit = Math.max(1, Math.min(500, input.limit ?? 60));
-    const offset = Math.max(0, input.offset ?? 0);
+  queryAuditEvents(
+    input: TeamCollabAuditQueryInput & {
+      additionalActorIds?: readonly string[];
+      workspaceIds?: readonly string[];
+      nullWorkspaceActorId?: string;
+    },
+  ): TeamCollabAuditQueryOutput {
+    if (!this.db.isOpen) {
+      return {
+        events: [],
+        totalCount: 0,
+        hasMore: false,
+        countsByRisk: { high: 0, medium: 0, info: 0 },
+      };
+    }
+    const rawLimit =
+      typeof input.limit === "number" && Number.isFinite(input.limit) ? input.limit : 60;
+    const rawOffset =
+      typeof input.offset === "number" && Number.isFinite(input.offset) ? input.offset : 0;
+    const limit = Math.max(1, Math.min(500, Math.floor(rawLimit)));
+    const offset = Math.max(0, Math.floor(rawOffset));
+
+    const hasDynamicInClause =
+      (input.additionalActorIds?.length ?? 0) > 0 || input.workspaceIds !== undefined;
+    const prepare = (sql: string) => (hasDynamicInClause ? this.db.prepare(sql) : this.stmt(sql));
 
     const riskScope = this.buildAuditWhereClause(input, { includeRiskFilter: false });
-    const riskRows = this.stmt(
+    const riskRows = prepare(
       `
         SELECT risk_level, COUNT(*) AS cnt
         FROM audit_events
@@ -3991,12 +4067,12 @@ export class UsageLedger {
     }
 
     const fullScope = this.buildAuditWhereClause(input, { includeRiskFilter: true });
-    const totalRow = this.stmt(
-      `SELECT COUNT(*) AS cnt FROM audit_events ${fullScope.whereSql}`,
-    ).get(...fullScope.params) as { cnt?: number | null } | undefined;
+    const totalRow = prepare(`SELECT COUNT(*) AS cnt FROM audit_events ${fullScope.whereSql}`).get(
+      ...fullScope.params,
+    ) as { cnt?: number | null } | undefined;
     const totalCount = toNonNegInt(Number(totalRow?.cnt) || 0);
 
-    const rows = this.stmt(
+    const rows = prepare(
       `
         SELECT
           audit_id, timestamp, date, category, action, risk_level, actor_source,
@@ -5416,17 +5492,13 @@ export class UsageLedger {
     return roundUsd(Number(row?.total) || 0);
   }
 
-  queryWorkDigest(params: {
+  private buildWorkDigestScope(params: {
     sinceIso: string;
     ownerId?: string | null;
     allowedOwnerIds?: readonly string[] | null;
     includeBotTurns?: boolean;
     allowedBotWorkspaceId?: string | null;
-    limit?: number;
-  }): WorkDigestRow[] {
-    if (!this.db.isOpen) {
-      return [];
-    }
+  }): { whereSql: string; params: Array<string | number> } | null {
     const clauses: string[] = ["timestamp >= ?"];
     const sqlParams: Array<string | number> = [params.sinceIso];
 
@@ -5442,7 +5514,7 @@ export class UsageLedger {
         sqlParams.push(params.ownerId);
       } else if (uniqueAllowedOwnerIds) {
         if (uniqueAllowedOwnerIds.length === 0) {
-          return [];
+          return null;
         }
         clauses.push(`owner_id IN (${uniqueAllowedOwnerIds.map(() => "?").join(", ")})`);
         sqlParams.push(...uniqueAllowedOwnerIds);
@@ -5469,24 +5541,44 @@ export class UsageLedger {
       sqlParams.push(params.allowedBotWorkspaceId);
     }
 
-    const boundedLimit = Math.max(1, Math.min(100, Math.floor(params.limit ?? 40)));
-    sqlParams.push(boundedLimit);
+    return { whereSql: clauses.join(" AND "), params: sqlParams };
+  }
+
+  queryWorkDigest(params: {
+    sinceIso: string;
+    ownerId?: string | null;
+    allowedOwnerIds?: readonly string[] | null;
+    includeBotTurns?: boolean;
+    allowedBotWorkspaceId?: string | null;
+    limit?: number;
+  }): WorkDigestRow[] {
+    if (!this.db.isOpen) {
+      return [];
+    }
+    const scope = this.buildWorkDigestScope(params);
+    if (!scope) {
+      return [];
+    }
+    const rawLimit =
+      typeof params.limit === "number" && Number.isFinite(params.limit) ? params.limit : 40;
+    const boundedLimit = Math.max(1, Math.min(MAX_EXPORT_ROWS, Math.floor(rawLimit)));
 
     const rows = this.db
       .prepare(
         `
           SELECT
-            timestamp, owner_id, owner_name, owner_kind, workspace_id, branch,
+            turn_id, timestamp, owner_id, owner_name, owner_kind, workspace_id, branch,
             agent_id, provider, model, outcome, stop_kind, asks_user,
             nudge_kind, nudge_quote, prompt_preview, result_summary,
             changed_files_json, pr_url
           FROM turn_events
-          WHERE ${clauses.join(" AND ")}
+          WHERE ${scope.whereSql}
           ORDER BY timestamp DESC, id DESC
           LIMIT ?
         `,
       )
-      .all(...sqlParams) as Array<{
+      .all(...scope.params, boundedLimit) as Array<{
+      turn_id: string | null;
       timestamp: string;
       owner_id: string;
       owner_name: string;
@@ -5508,6 +5600,7 @@ export class UsageLedger {
     }>;
 
     return rows.map((row) => ({
+      ...(row.turn_id ? { turnId: row.turn_id } : {}),
       timestamp: row.timestamp,
       ownerId: row.owner_id,
       ownerName: row.owner_name,
@@ -5527,6 +5620,123 @@ export class UsageLedger {
       changedFiles: parseChangedFilesList(row.changed_files_json),
       prUrl: row.pr_url,
     }));
+  }
+
+  countWorkDigest(params: {
+    sinceIso: string;
+    ownerId?: string | null;
+    allowedOwnerIds?: readonly string[] | null;
+    includeBotTurns?: boolean;
+    allowedBotWorkspaceId?: string | null;
+  }): number {
+    if (!this.db.isOpen) {
+      return 0;
+    }
+    const scope = this.buildWorkDigestScope(params);
+    if (!scope) {
+      return 0;
+    }
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM turn_events WHERE ${scope.whereSql}`)
+      .get(...scope.params) as { cnt?: number | null } | undefined;
+    return toNonNegInt(Number(row?.cnt) || 0);
+  }
+
+  queryUsageTurns(params: {
+    sinceIso: string;
+    memberId?: string | null;
+    workspaceIds?: readonly string[] | null;
+    minCostUsd?: number;
+    failedOnly?: boolean;
+    limit?: number;
+  }): { total: number; turns: UsageTurnSummaryRow[] } {
+    if (!this.db.isOpen) {
+      return { total: 0, turns: [] };
+    }
+    const clauses: string[] = ["timestamp >= ?"];
+    const sqlParams: Array<string | number> = [params.sinceIso];
+
+    if (params.memberId) {
+      clauses.push("owner_id = ?");
+      sqlParams.push(params.memberId);
+    }
+
+    if (params.workspaceIds) {
+      const uniqueWs = Array.from(
+        new Set(params.workspaceIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+      );
+      if (uniqueWs.length === 0) {
+        return { total: 0, turns: [] };
+      }
+      clauses.push(`workspace_id IN (${uniqueWs.map(() => "?").join(", ")})`);
+      sqlParams.push(...uniqueWs);
+    }
+
+    if (params.failedOnly) {
+      clauses.push("(outcome = 'failed' OR stop_kind = 'failed')");
+    }
+
+    if (typeof params.minCostUsd === "number" && Number.isFinite(params.minCostUsd)) {
+      clauses.push("cost_usd >= ?");
+      sqlParams.push(params.minCostUsd);
+    }
+
+    const whereSql = `WHERE ${clauses.join(" AND ")}`;
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM turn_events ${whereSql}`)
+      .get(...sqlParams) as { cnt?: number | null } | undefined;
+    const total = toNonNegInt(Number(countRow?.cnt) || 0);
+
+    const rawLimit =
+      typeof params.limit === "number" && Number.isFinite(params.limit) ? params.limit : 50;
+    const boundedLimit = Math.max(1, Math.min(200, Math.floor(rawLimit)));
+    const rows = this.db
+      .prepare(
+        `
+          SELECT
+            turn_id, workspace_id, agent_id, model, outcome, stop_kind,
+            input_tokens, cached_input_tokens, output_tokens, tool_call_count,
+            nudge_kind, cost_usd, timestamp
+          FROM turn_events
+          ${whereSql}
+          ORDER BY cost_usd DESC, timestamp DESC, id DESC
+          LIMIT ?
+        `,
+      )
+      .all(...sqlParams, boundedLimit) as Array<{
+      turn_id: string | null;
+      workspace_id: string | null;
+      agent_id: string;
+      model: string | null;
+      outcome: string;
+      stop_kind: string;
+      input_tokens: number;
+      cached_input_tokens: number;
+      output_tokens: number;
+      tool_call_count: number | null;
+      nudge_kind: string | null;
+      cost_usd: number;
+      timestamp: string;
+    }>;
+
+    return {
+      total,
+      turns: rows.map((row) => ({
+        turnId: row.turn_id ?? null,
+        workspaceId: row.workspace_id ?? null,
+        agentId: row.agent_id,
+        model: row.model ?? null,
+        outcome: row.outcome,
+        stopKind: normalizeStopKind(row.stop_kind, row.outcome),
+        inputTokens: Number(row.input_tokens) || 0,
+        cachedInputTokens: toNonNegInt(Number(row.cached_input_tokens) || 0),
+        outputTokens: Number(row.output_tokens) || 0,
+        toolCallCount: toNonNegInt(Number(row.tool_call_count) || 0),
+        nudgeKind: normalizeNudgeKind(row.nudge_kind),
+        totalCostUsd: roundUsd(Number(row.cost_usd) || 0),
+        startedAt: row.timestamp,
+      })),
+    };
   }
 
   forgetAgent(agentId: string): void {
