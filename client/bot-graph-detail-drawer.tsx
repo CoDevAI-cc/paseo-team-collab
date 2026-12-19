@@ -23,7 +23,14 @@ import {
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
 import { BotAvatar } from "./bot-avatars.js";
-import { getBotTaskStatusLabelKey, getBotTaskStatusTone } from "./bot-task-timeline-card.js";
+import {
+  getAgentRuntimeStatusLabelKey,
+  getAnyBotOrTaskStatusLabelKey,
+  getBotRuntimeStatusLabelKey,
+  getBotTaskStatusLabelKey,
+  getBotTaskStatusTone,
+  getGraphEdgeItemKindLabelKey,
+} from "./bot-task-timeline-card.js";
 import { openHostBotWorkbench } from "./host-registry.js";
 import { InPlacePermissionPanel } from "./in-place-actions.js";
 import { translateCount, useTeamCollabTranslation } from "./messages.js";
@@ -79,6 +86,11 @@ export function BotGraphDetailDrawer({
   if (!selection) {
     return null;
   }
+
+  const formatStatusText = (rawStatus: string): string => {
+    const key = getAnyBotOrTaskStatusLabelKey(rawStatus);
+    return key ? t(key) : rawStatus.replace(/_/g, " ");
+  };
 
   let headerTitle = t("botGraph.drawerTitle");
   if (selection.kind === "bot") {
@@ -188,7 +200,7 @@ export function BotGraphDetailDrawer({
               </Text>
             </View>
           </View>
-          <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>{m.memberId}</Text>
+          <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>@{m.memberId}</Text>
         </View>
       );
     }
@@ -275,7 +287,7 @@ export function BotGraphDetailDrawer({
               </Text>
               <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
                 {b.scope === "team" ? t("botGraph.scopeTeam") : t("botGraph.scopePersonal")} ·{" "}
-                {b.status}
+                {t(getBotRuntimeStatusLabelKey(b.status))}
               </Text>
             </View>
           </View>
@@ -469,7 +481,7 @@ export function BotGraphDetailDrawer({
               ]}
             >
               <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
-                {ag.runtimeStatus}
+                {t(getAgentRuntimeStatusLabelKey(ag.runtimeStatus))}
               </Text>
             </View>
             {ag.isArchived ? (
@@ -485,8 +497,6 @@ export function BotGraphDetailDrawer({
               </View>
             ) : null}
           </View>
-
-          <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{ag.agentId}</Text>
 
           <View style={styles.actionRow}>
             {navigation?.openAgent ? (
@@ -589,7 +599,7 @@ export function BotGraphDetailDrawer({
                   </Text>
                   <View style={styles.rowBetween}>
                     <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                      {ag.runtimeStatus}
+                      {t(getAgentRuntimeStatusLabelKey(ag.runtimeStatus))}
                     </Text>
                     {navigation?.openAgent ? (
                       <Pressable
@@ -632,7 +642,7 @@ export function BotGraphDetailDrawer({
                   <Text style={{ fontSize: 12, color: theme.colors.foreground }}>{ag.title}</Text>
                   <View style={styles.rowBetween}>
                     <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                      {ag.runtimeStatus}
+                      {t(getAgentRuntimeStatusLabelKey(ag.runtimeStatus))}
                     </Text>
                     {navigation?.openAgent ? (
                       <Pressable
@@ -723,7 +733,7 @@ export function BotGraphDetailDrawer({
                   </Text>
                   <View style={styles.rowBetween}>
                     <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                      {item.kind} · {item.status}
+                      {t(getGraphEdgeItemKindLabelKey(item.kind))} · {formatStatusText(item.status)}
                     </Text>
                     {item.rootTaskId ? (
                       <Pressable
@@ -854,7 +864,7 @@ export function BotGraphDetailDrawer({
             </Text>
             {task.unmetDependencies.map((dep) => (
               <Text key={dep.taskId} style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                · {dep.title} ({dep.status})
+                · {dep.title} ({t(getBotTaskStatusLabelKey(dep.status))})
               </Text>
             ))}
           </View>
@@ -912,7 +922,7 @@ export function BotGraphDetailDrawer({
               ]}
             >
               <Text style={{ fontSize: 12, fontWeight: "500", color: theme.colors.foreground }}>
-                {ag.title} ({ag.runtimeStatus})
+                {ag.title} ({t(getAgentRuntimeStatusLabelKey(ag.runtimeStatus))})
               </Text>
               {navigation?.openAgent ? (
                 <View style={styles.actionRow}>

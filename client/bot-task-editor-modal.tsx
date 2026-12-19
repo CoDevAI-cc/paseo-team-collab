@@ -11,7 +11,11 @@ import {
   type BotTaskRecord,
   type BotTaskStatus,
 } from "../shared/contracts.js";
-import { getBotTaskPriorityLabelKey, getBotTaskStatusLabelKey } from "./bot-task-timeline-card.js";
+import {
+  getBotTaskPriorityLabelKey,
+  getBotTaskStatusLabelKey,
+  getDeliverableKindLabelKey,
+} from "./bot-task-timeline-card.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
 
@@ -24,7 +28,34 @@ export interface BotTaskEditorModalProps {
   actorMemberId: string | null;
   editingTask?: BotTaskRecord | null;
   sourceThreadId?: string | null;
-  onSaved?(task: BotTaskRecord): void;
+  onSaved?(task: BotTaskRecord, meta?: { dispatchedThreadId?: string | null }): void;
+}
+
+interface InitialAdvancedDraft {
+  status: BotTaskStatus;
+  priority: BotTaskPriority;
+  ownerBotId: string;
+  parentTaskId: string;
+  dependsOn: string[];
+  blockedReason: string;
+  openspecRef: string;
+  acceptanceCriteria: string[];
+}
+
+function normalizeTokenList(values: readonly string[]): string[] {
+  return Array.from(new Set(values.map((s) => s.trim()).filter(Boolean)));
+}
+
+function normalizeLineList(values: readonly string[]): string[] {
+  return values.map((s) => s.trim()).filter(Boolean);
+}
+
+function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 const ALL_STATUSES: readonly BotTaskStatus[] = [
@@ -79,14 +110,20 @@ export function BotTaskEditorModal({
   const [delivRef, setDelivRef] = useState("");
   const [delivLabel, setDelivLabel] = useState("");
 
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
   const [botOptions, setBotOptions] = useState<Array<{ id: string; name: string }>>([
     { id: bot.id, name: bot.name },
   ]);
-  const [submitting, setSubmitting] = useState(false);
+  const [submittingMode, setSubmittingMode] = useState<"save_only" | "save_and_dispatch" | null>(
+    null,
+  );
+  const submitting = submittingMode !== null;
 
   const mountedRef = useRef(true);
   const botsSeqRef = useRef(0);
   const lastInitKeyRef = useRef<string | null>(null);
+  const initialDraftRef = useRef<InitialAdvancedDraft | null>(null);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -102,13 +139,30 @@ export function BotTaskEditorModal({
   useEffect(() => {
     if (!open || !sessionKey) {
       lastInitKeyRef.current = null;
+      initialDraftRef.current = null;
       return;
     }
     if (lastInitKeyRef.current === sessionKey) {
       return;
     }
     lastInitKeyRef.current = sessionKey;
+    setAdvancedOpen(false);
     if (editingTask) {
+      const cleanParent = (editingTask.parentTaskId ?? "").trim();
+      const cleanBlocked = (editingTask.blockedReason ?? "").trim();
+      const cleanSpec = (editingTask.openspecRef ?? "").trim();
+      const normDeps = normalizeTokenList(editingTask.dependsOn);
+      const normCriteria = normalizeLineList(editingTask.acceptanceCriteria);
+      initialDraftRef.current = {
+        status: editingTask.status,
+        priority: editingTask.priority,
+        ownerBotId: editingTask.ownerBotId,
+        parentTaskId: cleanParent,
+        dependsOn: normDeps,
+        blockedReason: cleanBlocked,
+        openspecRef: cleanSpec,
+        acceptanceCriteria: normCriteria,
+      };
       setTitle(editingTask.title);
       setSummary(editingTask.summary);
       setStatus(editingTask.status);
@@ -121,6 +175,16 @@ export function BotTaskEditorModal({
       setCriteriaText(editingTask.acceptanceCriteria.join("\n"));
       setExistingDeliverables(editingTask.deliverables);
     } else {
+      initialDraftRef.current = {
+        status: "pending",
+        priority: "normal",
+        ownerBotId: bot.id,
+        parentTaskId: "",
+        dependsOn: [],
+        blockedReason: "",
+        openspecRef: "",
+        acceptanceCriteria: [],
+      };
       setTitle("");
       setSummary("");
       setStatus("pending");
@@ -208,7 +272,7 @@ export function BotTaskEditorModal({
     setDelivLabel("");
   };
 
-  const handleSubmit = async () => {
+  const handleSubmit = async (mode: "save_only" | "save_and_dispatch") => {
     if (!actorMemberId) {
       toast.error(t("bots.needActorNotice"));
       return;
@@ -216,53 +280,54 @@ export function BotTaskEditorModal({
     const cleanTitle = title.trim();
     if (!cleanTitle || submitting) return;
 
-    setSubmitting(true);
+    setSubmittingMode(mode);
     try {
       if (isEditing && editingTask && hostEntry.updateBotTask) {
+        const init = initialDraftRef.current;
         const cleanParent = parentTaskId.trim();
         const cleanBlocked = blockedReason.trim();
         const cleanSpec = openspecRef.trim();
 
-        const nextParentPatch: { parentTaskId?: string | null } = {};
-        if (cleanParent) {
-          nextParentPatch.parentTaskId = cleanParent;
-        } else if (editingTask.parentTaskId) {
-          nextParentPatch.parentTaskId = null;
-        }
-
-        const nextBlockedPatch: { blockedReason?: string | null } = {};
-        if (cleanBlocked) {
-          nextBlockedPatch.blockedReason = cleanBlocked;
-        } else if (editingTask.blockedReason) {
-          nextBlockedPatch.blockedReason = null;
-        }
-
-        const nextSpecPatch: { openspecRef?: string | null } = {};
-        if (cleanSpec) {
-          nextSpecPatch.openspecRef = cleanSpec;
-        } else if (editingTask.openspecRef) {
-          nextSpecPatch.openspecRef = null;
-        }
-
-        const res = await hostEntry.updateBotTask({
+        const patch: Parameters<NonNullable<TeamCollabHostEntry["updateBotTask"]>>[0] = {
           actorMemberId,
           taskId: editingTask.taskId,
           title: cleanTitle,
           summary,
-          status,
-          priority,
-          ownerBotId,
-          ...nextParentPatch,
-          dependsOn: parsedDependsOn,
-          ...nextBlockedPatch,
-          ...nextSpecPatch,
-          acceptanceCriteria: parsedCriteria,
-          ...(pendingDeliverables.length > 0 ? { deliverablesAdd: pendingDeliverables } : {}),
-          ...(removedDeliverableIds.length > 0
-            ? { deliverablesRemoveIds: removedDeliverableIds }
-            : {}),
-        });
-        toast.show(t("bots.tasksToastSaved", { id: res.task.taskId }), { variant: "success" });
+        };
+
+        if (init && status !== init.status) {
+          patch.status = status;
+        }
+        if (init && priority !== init.priority) {
+          patch.priority = priority;
+        }
+        if (init && ownerBotId !== init.ownerBotId) {
+          patch.ownerBotId = ownerBotId;
+        }
+        if (init && cleanParent !== init.parentTaskId) {
+          patch.parentTaskId = cleanParent ? cleanParent : null;
+        }
+        if (init && !stringArraysEqual(parsedDependsOn, init.dependsOn)) {
+          patch.dependsOn = parsedDependsOn;
+        }
+        if (init && cleanBlocked !== init.blockedReason) {
+          patch.blockedReason = cleanBlocked ? cleanBlocked : null;
+        }
+        if (init && cleanSpec !== init.openspecRef) {
+          patch.openspecRef = cleanSpec ? cleanSpec : null;
+        }
+        if (init && !stringArraysEqual(parsedCriteria, init.acceptanceCriteria)) {
+          patch.acceptanceCriteria = parsedCriteria;
+        }
+        if (pendingDeliverables.length > 0) {
+          patch.deliverablesAdd = pendingDeliverables;
+        }
+        if (removedDeliverableIds.length > 0) {
+          patch.deliverablesRemoveIds = removedDeliverableIds;
+        }
+
+        const res = await hostEntry.updateBotTask(patch);
+        toast.show(t("bots.tasksToastSaved"), { variant: "success" });
         onSaved?.(res.task);
         onOpenChange(false);
         return;
@@ -292,7 +357,33 @@ export function BotTaskEditorModal({
           });
           finalTask = updated.task;
         }
-        toast.show(t("bots.tasksToastCreated", { id: finalTask.taskId }), { variant: "success" });
+
+        if (mode === "save_and_dispatch" && hostEntry.dispatchBotTask) {
+          try {
+            const dispatched = await hostEntry.dispatchBotTask({
+              actorMemberId,
+              taskId: finalTask.taskId,
+              ...(sourceThreadId ? { threadId: sourceThreadId } : {}),
+              ignoreDependencies: false,
+            });
+            toast.show(t("bots.tasksToastCreatedAndDispatched"), { variant: "success" });
+            onSaved?.(dispatched.task, { dispatchedThreadId: dispatched.threadId });
+            onOpenChange(false);
+            return;
+          } catch (dispatchError) {
+            toast.error(
+              t("bots.tasksToastCreatedDispatchFailed", {
+                error:
+                  dispatchError instanceof Error ? dispatchError.message : String(dispatchError),
+              }),
+            );
+            onSaved?.(finalTask);
+            onOpenChange(false);
+            return;
+          }
+        }
+
+        toast.show(t("bots.tasksToastCreated"), { variant: "success" });
         onSaved?.(finalTask);
         onOpenChange(false);
       }
@@ -302,22 +393,26 @@ export function BotTaskEditorModal({
       );
     } finally {
       if (mountedRef.current) {
-        setSubmitting(false);
+        setSubmittingMode(null);
       }
     }
   };
 
   const canSave = Boolean(actorMemberId && title.trim() && !submitting);
+  const showDualCreateActions = !isEditing && Boolean(hostEntry.dispatchBotTask);
+  const showBlockedHint =
+    isEditing &&
+    Boolean(editingTask) &&
+    !advancedOpen &&
+    (editingTask!.status === "blocked" ||
+      editingTask!.status === "waiting" ||
+      Boolean(editingTask!.blockedReason));
 
   return (
     <Modal
       open={open}
       onOpenChange={onOpenChange}
-      title={
-        isEditing && editingTask
-          ? t("bots.tasksModalEditTitle", { id: editingTask.taskId })
-          : t("bots.tasksModalCreateTitle")
-      }
+      title={isEditing ? t("bots.tasksModalEditTitle") : t("bots.tasksModalCreateTitle")}
       icon={<Icon name="ListChecks" size={16} color={theme.colors.accent} />}
     >
       <Modal.Content>
@@ -366,361 +461,431 @@ export function BotTaskEditorModal({
             />
           </View>
 
-          <View style={styles.field}>
-            <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
-              {t("bots.tasksFieldPriority")}
+          <Pressable
+            testID="bot-task-editor-advanced-toggle"
+            accessibilityRole="button"
+            accessibilityState={{ expanded: advancedOpen }}
+            onPress={() => setAdvancedOpen((prev) => !prev)}
+            style={[
+              styles.advancedToggle,
+              {
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+              },
+            ]}
+          >
+            <Icon
+              name={advancedOpen ? "ChevronDown" : "ChevronRight"}
+              size={13}
+              color={theme.colors.foregroundMuted}
+            />
+            <Text style={{ fontSize: 12, fontWeight: "500", color: theme.colors.foreground }}>
+              {t("bots.tasksAdvancedToggle")}
             </Text>
-            <View style={styles.chipRow}>
-              {ALL_PRIORITIES.map((p) => {
-                const active = priority === p;
-                return (
-                  <Pressable
-                    key={p}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: active }}
-                    onPress={() => setPriority(p)}
-                    style={[
-                      styles.chipBtn,
-                      {
-                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                        borderColor: active ? theme.colors.accent : theme.colors.border,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={{
-                        fontSize: 11,
-                        fontWeight: active ? "600" : "400",
-                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                      }}
-                    >
-                      {t(getBotTaskPriorityLabelKey(p))}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          </View>
+            {showBlockedHint ? (
+              <View
+                style={[
+                  styles.hintChip,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.statusWarning,
+                  },
+                ]}
+              >
+                <Text style={{ fontSize: 10, color: theme.colors.statusWarning }}>
+                  {t(
+                    getBotTaskStatusLabelKey(
+                      editingTask!.status === "waiting" ? "waiting" : "blocked",
+                    ),
+                  )}
+                </Text>
+              </View>
+            ) : null}
+          </Pressable>
 
-          {isEditing ? (
-            <View style={styles.field}>
-              <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
-                {t("bots.tasksFieldStatus")}
-              </Text>
-              <View style={styles.chipRow}>
-                {ALL_STATUSES.map((st) => {
-                  const active = status === st;
-                  return (
-                    <Pressable
-                      key={st}
-                      testID={`bot-task-editor-status-${st}`}
-                      accessibilityRole="button"
-                      accessibilityState={{ selected: active }}
-                      onPress={() => setStatus(st)}
-                      style={[
-                        styles.chipBtn,
-                        {
-                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                          borderColor: active ? theme.colors.accent : theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={{
-                          fontSize: 11,
-                          fontWeight: active ? "600" : "400",
-                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                        }}
+          {advancedOpen ? (
+            <View
+              testID="bot-task-editor-advanced-section"
+              style={[styles.advancedSection, { borderColor: theme.colors.border }]}
+            >
+              {isEditing && editingTask ? (
+                <View style={styles.readonlyIdRow}>
+                  <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
+                    {t("bots.tasksFieldTaskId")}
+                  </Text>
+                  <Text
+                    testID="bot-task-editor-task-id"
+                    selectable
+                    style={[styles.readonlyId, { color: theme.colors.foregroundMuted }]}
+                  >
+                    {editingTask.taskId}
+                  </Text>
+                </View>
+              ) : null}
+
+              <View style={styles.field}>
+                <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
+                  {t("bots.tasksFieldPriority")}
+                </Text>
+                <View style={styles.chipRow}>
+                  {ALL_PRIORITIES.map((p) => {
+                    const active = priority === p;
+                    return (
+                      <Pressable
+                        key={p}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: active }}
+                        onPress={() => setPriority(p)}
+                        style={[
+                          styles.chipBtn,
+                          {
+                            backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                            borderColor: active ? theme.colors.accent : theme.colors.border,
+                          },
+                        ]}
                       >
-                        {t(getBotTaskStatusLabelKey(st))}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            fontWeight: active ? "600" : "400",
+                            color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                          }}
+                        >
+                          {t(getBotTaskPriorityLabelKey(p))}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
               </View>
-            </View>
-          ) : null}
 
-          <View style={styles.field}>
-            <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
-              {t("bots.tasksFieldOwnerBot")}
-            </Text>
-            <View style={styles.chipRow}>
-              {botOptions.map((opt) => {
-                const active = ownerBotId === opt.id;
-                return (
-                  <Pressable
-                    key={opt.id}
-                    testID={`bot-task-editor-owner-${opt.id}`}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: active }}
-                    onPress={() => setOwnerBotId(opt.id)}
+              {isEditing ? (
+                <View style={styles.field}>
+                  <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
+                    {t("bots.tasksFieldStatus")}
+                  </Text>
+                  <View style={styles.chipRow}>
+                    {ALL_STATUSES.map((st) => {
+                      const active = status === st;
+                      return (
+                        <Pressable
+                          key={st}
+                          testID={`bot-task-editor-status-${st}`}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
+                          onPress={() => setStatus(st)}
+                          style={[
+                            styles.chipBtn,
+                            {
+                              backgroundColor: active
+                                ? theme.colors.surface2
+                                : theme.colors.surface1,
+                              borderColor: active ? theme.colors.accent : theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              fontWeight: active ? "600" : "400",
+                              color: active
+                                ? theme.colors.foreground
+                                : theme.colors.foregroundMuted,
+                            }}
+                          >
+                            {t(getBotTaskStatusLabelKey(st))}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+              ) : null}
+
+              <View style={styles.field}>
+                <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
+                  {t("bots.tasksFieldOwnerBot")}
+                </Text>
+                <View style={styles.chipRow}>
+                  {botOptions.map((opt) => {
+                    const active = ownerBotId === opt.id;
+                    return (
+                      <Pressable
+                        key={opt.id}
+                        testID={`bot-task-editor-owner-${opt.id}`}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: active }}
+                        onPress={() => setOwnerBotId(opt.id)}
+                        style={[
+                          styles.chipBtn,
+                          {
+                            backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                            borderColor: active ? theme.colors.accent : theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            fontWeight: active ? "600" : "400",
+                            color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                          }}
+                        >
+                          {opt.name}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+
+              {isEditing || status === "blocked" || status === "waiting" ? (
+                <View style={styles.field}>
+                  <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
+                    {t("bots.tasksFieldBlockedReason")}
+                  </Text>
+                  <TextInput
+                    testID="bot-task-editor-blocked-input"
+                    value={blockedReason}
+                    onChangeText={setBlockedReason}
+                    placeholder={t("bots.tasksFieldBlockedReasonPlaceholder")}
+                    placeholderTextColor={theme.colors.foregroundMuted}
                     style={[
-                      styles.chipBtn,
+                      styles.input,
                       {
-                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                        borderColor: active ? theme.colors.accent : theme.colors.border,
+                        color: theme.colors.foreground,
+                        borderColor: theme.colors.border,
+                        backgroundColor: theme.colors.surface1,
                       },
                     ]}
-                  >
-                    <Text
-                      style={{
-                        fontSize: 11,
-                        fontWeight: active ? "600" : "400",
-                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                      }}
-                    >
-                      {opt.name}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          </View>
+                  />
+                </View>
+              ) : null}
 
-          {isEditing || status === "blocked" || status === "waiting" ? (
-            <View style={styles.field}>
-              <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
-                {t("bots.tasksFieldBlockedReason")}
-              </Text>
-              <TextInput
-                testID="bot-task-editor-blocked-input"
-                value={blockedReason}
-                onChangeText={setBlockedReason}
-                placeholder={t("bots.tasksFieldBlockedReasonPlaceholder")}
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={[
-                  styles.input,
-                  {
-                    color: theme.colors.foreground,
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface1,
-                  },
-                ]}
-              />
-            </View>
-          ) : null}
-
-          <View style={styles.field}>
-            <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
-              {t("bots.tasksFieldParentTask")}
-            </Text>
-            <TextInput
-              testID="bot-task-editor-parent-input"
-              value={parentTaskId}
-              onChangeText={setParentTaskId}
-              placeholder={t("bots.tasksFieldParentTaskPlaceholder")}
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={[
-                styles.input,
-                {
-                  color: theme.colors.foreground,
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                },
-              ]}
-            />
-          </View>
-
-          <View style={styles.field}>
-            <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
-              {t("bots.tasksFieldDependsOn")}
-            </Text>
-            <TextInput
-              testID="bot-task-editor-depends-input"
-              value={dependsOnText}
-              onChangeText={setDependsOnText}
-              placeholder={t("bots.tasksFieldDependsOnPlaceholder")}
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={[
-                styles.input,
-                {
-                  color: theme.colors.foreground,
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                },
-              ]}
-            />
-          </View>
-
-          <View style={styles.field}>
-            <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
-              {t("bots.tasksFieldOpenspecRef")}
-            </Text>
-            <TextInput
-              testID="bot-task-editor-openspec-input"
-              value={openspecRef}
-              onChangeText={setOpenspecRef}
-              placeholder={t("bots.tasksFieldOpenspecRefPlaceholder")}
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={[
-                styles.input,
-                {
-                  color: theme.colors.foreground,
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                },
-              ]}
-            />
-          </View>
-
-          <View style={styles.field}>
-            <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
-              {t("bots.tasksFieldCriteria")}
-            </Text>
-            <TextInput
-              testID="bot-task-editor-criteria-input"
-              value={criteriaText}
-              onChangeText={setCriteriaText}
-              multiline
-              numberOfLines={3}
-              placeholder={t("bots.tasksFieldCriteriaPlaceholder")}
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={[
-                styles.textarea,
-                {
-                  color: theme.colors.foreground,
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                },
-              ]}
-            />
-          </View>
-
-          <View style={styles.field}>
-            <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
-              {t("bots.tasksFieldDeliverables")}
-            </Text>
-            {visibleExistingDeliverables.map((d) => (
-              <View
-                key={d.deliverableId}
-                style={[
-                  styles.delivRow,
-                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-                ]}
-              >
-                <Icon
-                  name={d.kind === "pr" ? "GitPullRequest" : "FileText"}
-                  size={12}
-                  color={theme.colors.accent}
+              <View style={styles.field}>
+                <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
+                  {t("bots.tasksFieldParentTask")}
+                </Text>
+                <TextInput
+                  testID="bot-task-editor-parent-input"
+                  value={parentTaskId}
+                  onChangeText={setParentTaskId}
+                  placeholder={t("bots.tasksFieldParentTaskPlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={[
+                    styles.input,
+                    {
+                      color: theme.colors.foreground,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface1,
+                    },
+                  ]}
                 />
-                <Text
-                  numberOfLines={1}
-                  style={{ fontSize: 11, color: theme.colors.foreground, flex: 1 }}
-                >
-                  {d.label !== d.ref ? `${d.label} (${d.ref})` : d.ref}
-                </Text>
-                <Pressable
-                  accessibilityRole="button"
-                  hitSlop={4}
-                  onPress={() => setRemovedDeliverableIds((prev) => [...prev, d.deliverableId])}
-                >
-                  <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
-                </Pressable>
               </View>
-            ))}
-            {pendingDeliverables.map((d, idx) => (
-              <View
-                key={`pending:${idx}:${d.ref}`}
-                style={[
-                  styles.delivRow,
-                  { backgroundColor: theme.colors.surface2, borderColor: theme.colors.accent },
-                ]}
-              >
-                <Icon name="Plus" size={11} color={theme.colors.accent} />
-                <Text
-                  numberOfLines={1}
-                  style={{ fontSize: 11, color: theme.colors.foreground, flex: 1 }}
-                >
-                  {d.kind}: {d.ref}
+
+              <View style={styles.field}>
+                <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
+                  {t("bots.tasksFieldDependsOn")}
                 </Text>
-                <Pressable
-                  accessibilityRole="button"
-                  hitSlop={4}
-                  onPress={() => setPendingDeliverables((prev) => prev.filter((_, i) => i !== idx))}
-                >
-                  <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
-                </Pressable>
+                <TextInput
+                  testID="bot-task-editor-depends-input"
+                  value={dependsOnText}
+                  onChangeText={setDependsOnText}
+                  placeholder={t("bots.tasksFieldDependsOnPlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={[
+                    styles.input,
+                    {
+                      color: theme.colors.foreground,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface1,
+                    },
+                  ]}
+                />
               </View>
-            ))}
-            <View style={styles.chipRow}>
-              {DELIVERABLE_KINDS.map((kind) => {
-                const active = delivKind === kind;
-                return (
-                  <Pressable
-                    key={kind}
-                    accessibilityRole="button"
-                    onPress={() => setDelivKind(kind)}
+
+              <View style={styles.field}>
+                <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
+                  {t("bots.tasksFieldOpenspecRef")}
+                </Text>
+                <TextInput
+                  testID="bot-task-editor-openspec-input"
+                  value={openspecRef}
+                  onChangeText={setOpenspecRef}
+                  placeholder={t("bots.tasksFieldOpenspecRefPlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={[
+                    styles.input,
+                    {
+                      color: theme.colors.foreground,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface1,
+                    },
+                  ]}
+                />
+              </View>
+
+              <View style={styles.field}>
+                <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
+                  {t("bots.tasksFieldCriteria")}
+                </Text>
+                <TextInput
+                  testID="bot-task-editor-criteria-input"
+                  value={criteriaText}
+                  onChangeText={setCriteriaText}
+                  multiline
+                  numberOfLines={3}
+                  placeholder={t("bots.tasksFieldCriteriaPlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={[
+                    styles.textarea,
+                    {
+                      color: theme.colors.foreground,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface1,
+                    },
+                  ]}
+                />
+              </View>
+
+              <View style={styles.field}>
+                <Text style={[styles.label, { color: theme.colors.foregroundMuted }]}>
+                  {t("bots.tasksFieldDeliverables")}
+                </Text>
+                {visibleExistingDeliverables.map((d) => (
+                  <View
+                    key={d.deliverableId}
                     style={[
-                      styles.miniChip,
+                      styles.delivRow,
+                      { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                    ]}
+                  >
+                    <Icon
+                      name={d.kind === "pr" ? "GitPullRequest" : "FileText"}
+                      size={12}
+                      color={theme.colors.accent}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={{ fontSize: 11, color: theme.colors.foreground, flex: 1 }}
+                    >
+                      {d.label !== d.ref ? `${d.label} (${d.ref})` : d.ref}
+                    </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      hitSlop={4}
+                      onPress={() => setRemovedDeliverableIds((prev) => [...prev, d.deliverableId])}
+                    >
+                      <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+                    </Pressable>
+                  </View>
+                ))}
+                {pendingDeliverables.map((d, idx) => (
+                  <View
+                    key={`pending:${idx}:${d.ref}`}
+                    style={[
+                      styles.delivRow,
+                      { backgroundColor: theme.colors.surface2, borderColor: theme.colors.accent },
+                    ]}
+                  >
+                    <Icon name="Plus" size={11} color={theme.colors.accent} />
+                    <Text
+                      numberOfLines={1}
+                      style={{ fontSize: 11, color: theme.colors.foreground, flex: 1 }}
+                    >
+                      {t(getDeliverableKindLabelKey(d.kind))}: {d.ref}
+                    </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      hitSlop={4}
+                      onPress={() =>
+                        setPendingDeliverables((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                    >
+                      <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+                    </Pressable>
+                  </View>
+                ))}
+                <View style={styles.chipRow}>
+                  {DELIVERABLE_KINDS.map((kind) => {
+                    const active = delivKind === kind;
+                    return (
+                      <Pressable
+                        key={kind}
+                        accessibilityRole="button"
+                        onPress={() => setDelivKind(kind)}
+                        style={[
+                          styles.miniChip,
+                          {
+                            backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                            borderColor: active ? theme.colors.accent : theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 10,
+                            color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                          }}
+                        >
+                          {t(getDeliverableKindLabelKey(kind))}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+                <View style={styles.addDelivRow}>
+                  <TextInput
+                    value={delivRef}
+                    onChangeText={setDelivRef}
+                    placeholder={t("bots.tasksAddDeliverablePlaceholder")}
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={[
+                      styles.input,
+                      styles.flexInput,
                       {
-                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                        borderColor: active ? theme.colors.accent : theme.colors.border,
+                        color: theme.colors.foreground,
+                        borderColor: theme.colors.border,
+                        backgroundColor: theme.colors.surface1,
+                      },
+                    ]}
+                  />
+                  <TextInput
+                    value={delivLabel}
+                    onChangeText={setDelivLabel}
+                    placeholder={t("bots.tasksAddDeliverableLabelPlaceholder")}
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={[
+                      styles.input,
+                      styles.labelInput,
+                      {
+                        color: theme.colors.foreground,
+                        borderColor: theme.colors.border,
+                        backgroundColor: theme.colors.surface1,
+                      },
+                    ]}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={!delivRef.trim()}
+                    onPress={handleAddDeliverable}
+                    style={[
+                      styles.smallBtn,
+                      {
+                        backgroundColor: theme.colors.surface1,
+                        borderColor: theme.colors.border,
+                        opacity: delivRef.trim() ? 1 : 0.45,
                       },
                     ]}
                   >
-                    <Text
-                      style={{
-                        fontSize: 10,
-                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                      }}
-                    >
-                      {kind}
+                    <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                      {t("bots.tasksAddDeliverableAction")}
                     </Text>
                   </Pressable>
-                );
-              })}
+                </View>
+              </View>
             </View>
-            <View style={styles.addDelivRow}>
-              <TextInput
-                value={delivRef}
-                onChangeText={setDelivRef}
-                placeholder={t("bots.tasksAddDeliverablePlaceholder")}
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={[
-                  styles.input,
-                  styles.flexInput,
-                  {
-                    color: theme.colors.foreground,
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface1,
-                  },
-                ]}
-              />
-              <TextInput
-                value={delivLabel}
-                onChangeText={setDelivLabel}
-                placeholder={t("bots.tasksAddDeliverableLabelPlaceholder")}
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={[
-                  styles.input,
-                  styles.labelInput,
-                  {
-                    color: theme.colors.foreground,
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface1,
-                  },
-                ]}
-              />
-              <Pressable
-                accessibilityRole="button"
-                disabled={!delivRef.trim()}
-                onPress={handleAddDeliverable}
-                style={[
-                  styles.smallBtn,
-                  {
-                    backgroundColor: theme.colors.surface1,
-                    borderColor: theme.colors.border,
-                    opacity: delivRef.trim() ? 1 : 0.45,
-                  },
-                ]}
-              >
-                <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
-                  {t("bots.tasksAddDeliverableAction")}
-                </Text>
-              </Pressable>
-            </View>
-          </View>
+          ) : null}
 
           <View style={styles.footer}>
             <Pressable
@@ -739,22 +904,58 @@ export function BotTaskEditorModal({
               testID="bot-task-editor-submit-btn"
               accessibilityRole="button"
               disabled={!canSave}
-              onPress={() => void handleSubmit()}
+              onPress={() => void handleSubmit("save_only")}
               style={[
                 styles.footerBtn,
-                {
-                  backgroundColor: theme.colors.accent,
-                  borderColor: theme.colors.accent,
-                  opacity: canSave ? 1 : 0.5,
-                },
+                showDualCreateActions
+                  ? {
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: theme.colors.accent,
+                      opacity: canSave ? 1 : 0.5,
+                    }
+                  : {
+                      backgroundColor: theme.colors.accent,
+                      borderColor: theme.colors.accent,
+                      opacity: canSave ? 1 : 0.5,
+                    },
               ]}
             >
-              <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "600" }}>
-                {submitting
+              <Text
+                style={{
+                  color: showDualCreateActions ? theme.colors.accent : "#ffffff",
+                  fontSize: 12,
+                  fontWeight: "600",
+                }}
+              >
+                {submittingMode === "save_only"
                   ? t("bots.savingAction")
                   : t(isEditing ? "bots.tasksSaveSubmit" : "bots.tasksCreateSubmit")}
               </Text>
             </Pressable>
+            {showDualCreateActions ? (
+              <Pressable
+                testID="bot-task-editor-submit-dispatch-btn"
+                accessibilityRole="button"
+                disabled={!canSave}
+                onPress={() => void handleSubmit("save_and_dispatch")}
+                style={[
+                  styles.footerBtn,
+                  styles.footerPrimaryWithIcon,
+                  {
+                    backgroundColor: theme.colors.accent,
+                    borderColor: theme.colors.accent,
+                    opacity: canSave ? 1 : 0.5,
+                  },
+                ]}
+              >
+                <Icon name="Play" size={11} color="#ffffff" />
+                <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "600" }}>
+                  {submittingMode === "save_and_dispatch"
+                    ? t("bots.savingAction")
+                    : t("bots.tasksCreateAndDispatchSubmit")}
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
         </View>
       </Modal.Content>
@@ -833,8 +1034,39 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 7,
   },
+  advancedToggle: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  hintChip: {
+    marginLeft: "auto",
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  advancedSection: {
+    gap: 10,
+    paddingLeft: 10,
+    borderLeftWidth: 2,
+  },
+  readonlyIdRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  readonlyId: {
+    fontSize: 11,
+  },
   footer: {
     flexDirection: "row",
+    flexWrap: "wrap",
     justifyContent: "flex-end",
     gap: 8,
     paddingTop: 6,
@@ -844,5 +1076,10 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     paddingHorizontal: 14,
     paddingVertical: 8,
+  },
+  footerPrimaryWithIcon: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
   },
 });
