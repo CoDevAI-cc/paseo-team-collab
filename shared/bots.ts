@@ -297,6 +297,14 @@ export type BotDelegationStatus = z.infer<typeof BotDelegationStatusSchema>;
 export const BotDelegationModeSchema = z.enum(["auto", "sync", "async"]);
 export type BotDelegationMode = z.infer<typeof BotDelegationModeSchema>;
 
+export const BotDelegationThreadModeSchema = z.enum([
+  "auto",
+  "reuse_caller",
+  "per_task",
+  "new_thread",
+]);
+export type BotDelegationThreadMode = z.infer<typeof BotDelegationThreadModeSchema>;
+
 export const BotDelegationRecordSchema = z.object({
   delegationId: z.string().min(1),
   callerAgentId: z.string().min(1),

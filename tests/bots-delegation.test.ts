@@ -8,7 +8,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotDelegationCoordinator } from "../server/bot-delegation.js";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotNotifier } from "../server/bot-notifier.js";
-import { BotRuntime } from "../server/bot-runtime.js";
+import {
+  BotRuntime,
+  computeDelegationThreadId,
+  computeTaskDelegationThreadId,
+} from "../server/bot-runtime.js";
 import { BotScheduler } from "../server/bot-scheduler.js";
 import { BotStore } from "../server/bot-store.js";
 import { BotTaskService } from "../server/bot-task-service.js";
@@ -1669,7 +1673,7 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
     expect(deleteCallbacks.length).toBeGreaterThanOrEqual(1);
     expect(deleteCallbacks.some((c) => c.text.includes("Status: canceled"))).toBe(true);
 
-    // 4. Archiving a delegation thread spawns one replacement and subsequently reuses it by title
+    // 4. Archiving a delegation thread spawns one replacement and subsequently reuses it by sourceAgentRef
     const createdReuse = await runtime.createBot(
       {
         id: "ops-reuse",
@@ -3383,5 +3387,471 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
     const cancelMsgs = harness.sentMessages.slice(sentBeforeCancel);
     expect(cancelMsgs.some((m) => m.agentId === thrMid2.agentId)).toBe(false);
     expect(cancelMsgs.some((m) => m.agentId === thrMid3.agentId)).toBe(false);
+  });
+
+  it("isolates Bot->Bot parallel delegations by taskId, resumes exact per_task threads on follow-up, honors explicit threadMode, prevents Plan Gate title cross-talk, and rolls back unreachable fresh threads", async () => {
+    const harness = createMockPaseoHarness();
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    const localCoordinator = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      botTaskService: taskService,
+      getScheduler: () => scheduler,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+      planGateTimeoutMs: 50,
+    });
+
+    try {
+      const opsBot = (
+        await runtime.createBot(
+          {
+            id: "ops-iso",
+            name: "Iso Ops",
+            templateId: "ops",
+            scope: "team",
+            teamSlug: "core",
+            actorMemberId: "jerry",
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+      const ctoBot = (
+        await runtime.createBot(
+          {
+            id: "cto-iso",
+            name: "Iso CTO",
+            templateId: "conductor",
+            scope: "personal",
+            actorMemberId: "jerry",
+            allowedDelegateBotIds: [opsBot.id],
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+      const approverBot = (
+        await runtime.createBot(
+          {
+            id: "approver-iso",
+            name: "Gatekeeper",
+            templateId: "conductor",
+            scope: "team",
+            teamSlug: "core",
+            actorMemberId: "jerry",
+            planGateEnabled: true,
+            defaultAttachmentRole: "approver",
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+
+      const ctoPrimaryThread = memoryStore.listThreads(ctoBot.id)[0]!;
+      const ctoAgent = harness.agents.get(ctoPrimaryThread.agentId)!;
+      const openCto = await localCoordinator.handleManagedBotOpenBefore(
+        {
+          request: {
+            agentId: ctoAgent.id,
+            workspaceId: null,
+            cwd: ctoAgent.cwd,
+            reason: "resume",
+            purpose: "interactive",
+            title: ctoAgent.title,
+            background: false,
+            labels: ctoAgent.labels,
+            metadata: ctoAgent.metadata,
+            tools: [],
+            env: {},
+            mcpServers: {},
+            capabilities: { tools: true },
+          },
+        } as never,
+        undefined,
+        { paseo: harness.paseo } as never,
+      );
+      const botDelegateTool = openCto!.tools!.find((t) => t.name === "team_bot_delegate")!;
+      const botCtx = makeToolContext(ctoAgent, harness.paseo) as never;
+
+      // Prompt instructs Bot callers to pass returned taskId to resume per-task thread
+      expect((openCto!.appendSystemPrompt ?? []).join("\n")).toContain("per-task thread");
+      expect((openCto!.appendSystemPrompt ?? []).join("\n")).toContain("[Bot Result]");
+
+      // 1. Two independent Bot->Bot delegations without taskId run in parallel on distinct thr_del_tsk_* threads (no bot_busy)
+      const [delA, delB] = await Promise.all([
+        botDelegateTool.execute(
+          { botId: opsBot.id, task: "Check disk usage", mode: "async" },
+          botCtx,
+        ),
+        botDelegateTool.execute(
+          { botId: opsBot.id, task: "Check TLS expiry", mode: "async" },
+          botCtx,
+        ),
+      ]);
+      expect(delA.isError).not.toBe(true);
+      expect(delB.isError).not.toBe(true);
+      const scA = delA.structuredContent as {
+        delegationId: string;
+        taskId: string;
+        threadId: string;
+        threadMode: string;
+      };
+      const scB = delB.structuredContent as {
+        delegationId: string;
+        taskId: string;
+        threadId: string;
+        threadMode: string;
+      };
+      expect(scA.threadMode).toBe("per_task");
+      expect(scB.threadMode).toBe("per_task");
+      expect(scA.threadId).not.toBe(scB.threadId);
+      expect(scA.taskId).not.toBe(scB.taskId);
+      expect(scA.threadId).toBe(computeTaskDelegationThreadId(opsBot.id, scA.taskId));
+      expect(scB.threadId).toBe(computeTaskDelegationThreadId(opsBot.id, scB.taskId));
+
+      // Duplicate concurrent delegation on SAME taskId still triggers bot_busy
+      const dupBusy = await botDelegateTool.execute(
+        { botId: opsBot.id, task: "Duplicate on task A", taskId: scA.taskId, mode: "async" },
+        botCtx,
+      );
+      expect(dupBusy.isError).toBe(true);
+      expect((dupBusy.structuredContent as { errorCode?: string }).errorCode).toBe("bot_busy");
+
+      // Complete A -> callback includes Task ID; follow-up with returned Task ID lands on exact original thread
+      const recA = memoryStore.getDelegation(scA.delegationId)!;
+      await localCoordinator.handleBotTurnAfter({
+        botAgentId: recA.botAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Disk at 82%",
+        paseo: harness.paseo,
+      });
+      const cbA = harness.sentMessages.find(
+        (m) => m.agentId === ctoAgent.id && m.text.includes(`Delegation ID: ${scA.delegationId}`),
+      );
+      expect(cbA?.text).toContain(`Task ID: ${scA.taskId}`);
+
+      const followUpA = await botDelegateTool.execute(
+        {
+          botId: opsBot.id,
+          task: "Clean old logs on /var",
+          taskId: scA.taskId,
+          mode: "async",
+        },
+        botCtx,
+      );
+      expect(followUpA.isError).not.toBe(true);
+      expect((followUpA.structuredContent as { threadId: string }).threadId).toBe(scA.threadId);
+
+      // 2. spawnsChild=true: upstream bot passes its own taskId (without parentTaskId) in parallel
+      const parentTask = memoryStore.createTask({
+        title: "CTO incident umbrella",
+        ownerBotId: ctoBot.id,
+        requesterKind: "bot",
+        requesterId: `bot:${ctoBot.id}`,
+      });
+      const [child1, child2] = await Promise.all([
+        botDelegateTool.execute(
+          { botId: opsBot.id, task: "Inspect pod logs", taskId: parentTask.taskId, mode: "async" },
+          botCtx,
+        ),
+        botDelegateTool.execute(
+          {
+            botId: opsBot.id,
+            task: "Inspect ingress 502s",
+            taskId: parentTask.taskId,
+            mode: "async",
+          },
+          botCtx,
+        ),
+      ]);
+      expect(child1.isError).not.toBe(true);
+      expect(child2.isError).not.toBe(true);
+      const scC1 = child1.structuredContent as {
+        delegationId: string;
+        taskId: string;
+        threadId: string;
+      };
+      const scC2 = child2.structuredContent as {
+        delegationId: string;
+        taskId: string;
+        threadId: string;
+      };
+      expect(scC1.taskId).not.toBe(parentTask.taskId);
+      expect(scC2.taskId).not.toBe(parentTask.taskId);
+      expect(scC1.taskId).not.toBe(scC2.taskId);
+      expect(scC1.threadId).toBe(computeTaskDelegationThreadId(opsBot.id, scC1.taskId));
+      expect(scC2.threadId).toBe(computeTaskDelegationThreadId(opsBot.id, scC2.taskId));
+
+      await localCoordinator.handleBotTurnAfter({
+        botAgentId: memoryStore.getDelegation(scC1.delegationId)!.botAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Pod logs ready",
+        paseo: harness.paseo,
+      });
+      const child1FollowUp = await botDelegateTool.execute(
+        { botId: opsBot.id, task: "Summarize stack trace", taskId: scC1.taskId, mode: "async" },
+        botCtx,
+      );
+      expect(child1FollowUp.isError).not.toBe(true);
+      expect((child1FollowUp.structuredContent as { threadId: string }).threadId).toBe(
+        scC1.threadId,
+      );
+
+      // 3. Invalid/unauthorized taskId under per_task fails BEFORE creating any thread (zero orphans)
+      const foreignTask = memoryStore.createTask({
+        title: "Foreign alice task",
+        ownerBotId: "alice-secret-bot",
+        requesterKind: "member",
+        requesterId: "alice",
+      });
+      const threadsBeforeInvalid = memoryStore.listThreads(opsBot.id).length;
+      const badTaskRes = await botDelegateTool.execute(
+        {
+          botId: opsBot.id,
+          task: "Unauthorized task ref",
+          taskId: foreignTask.taskId,
+          threadMode: "per_task",
+          mode: "async",
+        },
+        botCtx,
+      );
+      expect(badTaskRes.isError).toBe(true);
+      expect(memoryStore.listThreads(opsBot.id)).toHaveLength(threadsBeforeInvalid);
+
+      // 4. ensureTaskForDelegation failure on fresh preallocated Bot->Bot thread archives it (both archive() success and fallback)
+      const ensureSpy = vi
+        .spyOn(taskService, "ensureTaskForDelegation")
+        .mockRejectedValueOnce(new Error("Bind boom with archive"));
+      const beforeFail1 = new Set(memoryStore.listThreads(opsBot.id).map((t) => t.threadId));
+      const failRes1 = await botDelegateTool.execute(
+        { botId: opsBot.id, task: "Fail bind #1", mode: "async" },
+        botCtx,
+      );
+      expect(failRes1.isError).toBe(true);
+      const afterFail1 = memoryStore.listThreads(opsBot.id).map((t) => t.threadId);
+      expect(afterFail1.filter((id) => !beforeFail1.has(id))).toHaveLength(0);
+      const archivedAfterFail1 = memoryStore
+        .listArchivedThreads(opsBot.id)
+        .find((t) => !beforeFail1.has(t.threadId));
+      expect(archivedAfterFail1?.archivedReason).toBe("paseo_archived");
+
+      const origRef = harness.paseo.agents.ref.bind(harness.paseo.agents);
+      const refSpy = vi.spyOn(harness.paseo.agents, "ref").mockImplementation((id) => {
+        const ref = origRef(id);
+        return { ...ref, archive: undefined } as unknown as ReturnType<typeof origRef>;
+      });
+      ensureSpy.mockRejectedValueOnce(new Error("Bind boom without archive"));
+      const beforeFail2 = new Set(
+        memoryStore.listThreads(opsBot.id, { includeArchived: true }).map((t) => t.threadId),
+      );
+      const failRes2 = await botDelegateTool.execute(
+        { botId: opsBot.id, task: "Fail bind #2", mode: "async" },
+        botCtx,
+      );
+      expect(failRes2.isError).toBe(true);
+      const archivedAfterFail2 = memoryStore
+        .listArchivedThreads(opsBot.id)
+        .find((t) => !beforeFail2.has(t.threadId));
+      expect(archivedAfterFail2?.archivedReason).toBe("auto_stale");
+      refSpy.mockRestore();
+      ensureSpy.mockRestore();
+
+      // 5. Human agent default reuse_caller, explicit taskId -> per_task, explicit reuse_caller & new_thread
+      const humanCaller: MockAgentState = {
+        id: "ag_human_iso",
+        cwd: path.join(tmpDir, "repo"),
+        workspaceId: "ws_human_iso",
+        title: "Same Worker Title",
+        status: "idle",
+        labels: {},
+        pendingPermissions: [],
+        capabilities: { tools: true },
+        metadata: {
+          [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER_META,
+          [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: [opsBot.id, approverBot.id],
+          [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: {
+            [opsBot.id]: "collaborator",
+            [approverBot.id]: "approver",
+          },
+        },
+      };
+      harness.registerAgent(humanCaller);
+      const openHuman = await localCoordinator.handleAgentOpenBefore(
+        {
+          request: {
+            agentId: humanCaller.id,
+            cwd: humanCaller.cwd,
+            workspaceId: humanCaller.workspaceId,
+            title: humanCaller.title,
+            metadata: humanCaller.metadata,
+            tools: [],
+            appendSystemPrompt: [],
+            mcpServers: {},
+            env: {},
+          },
+        } as never,
+        { paseo: harness.paseo } as never,
+      );
+      const humanDelegate = openHuman!.tools!.find((t) => t.name === "team_bot_delegate")!;
+      const humanCtx = makeToolContext(humanCaller, harness.paseo) as never;
+
+      const hNew = await humanDelegate.execute(
+        { botId: opsBot.id, task: "Fresh thread task", threadMode: "new_thread", mode: "async" },
+        humanCtx,
+      );
+      const hNewSc = hNew.structuredContent as { threadId: string; threadMode: string };
+      expect(hNewSc.threadMode).toBe("new_thread");
+
+      const hReuse = await humanDelegate.execute(
+        { botId: opsBot.id, task: "Default human caller thread", mode: "async" },
+        humanCtx,
+      );
+      const hReuseSc = hReuse.structuredContent as { threadId: string; threadMode: string };
+      expect(hReuseSc.threadMode).toBe("reuse_caller");
+      expect(hReuseSc.threadId).toBe(computeDelegationThreadId(opsBot.id, humanCaller.id));
+      expect(hReuseSc.threadId).not.toBe(hNewSc.threadId);
+
+      // Concurrent human default delegation hits bot_busy on caller thread
+      const hBusy = await humanDelegate.execute(
+        { botId: opsBot.id, task: "Second concurrent on caller thread", mode: "async" },
+        humanCtx,
+      );
+      expect(hBusy.isError).toBe(true);
+      expect((hBusy.structuredContent as { errorCode?: string }).errorCode).toBe("bot_busy");
+
+      // Explicit taskId on human agent (default auto) switches to per_task in parallel
+      const humanTask = memoryStore.createTask({
+        title: "Human task-scoped work",
+        ownerBotId: opsBot.id,
+        requesterKind: "member",
+        requesterId: "jerry",
+      });
+      const hPerTask = await humanDelegate.execute(
+        { botId: opsBot.id, task: "Work on task", taskId: humanTask.taskId, mode: "async" },
+        humanCtx,
+      );
+      const hPerTaskSc = hPerTask.structuredContent as { threadId: string; threadMode: string };
+      expect(hPerTaskSc.threadMode).toBe("per_task");
+      expect(hPerTaskSc.threadId).toBe(computeTaskDelegationThreadId(opsBot.id, humanTask.taskId));
+
+      // Explicit reuse_caller overrides taskId and never hijacks per_task/new_thread
+      const hForceReuse = await humanDelegate.execute(
+        {
+          botId: opsBot.id,
+          task: "Force caller thread",
+          taskId: humanTask.taskId,
+          threadMode: "reuse_caller",
+          mode: "async",
+        },
+        humanCtx,
+      );
+      expect(hForceReuse.isError).toBe(true);
+      expect((hForceReuse.structuredContent as { threadId?: string }).threadId).toBe(
+        computeDelegationThreadId(opsBot.id, humanCaller.id),
+      );
+
+      // 6. Plan Gate: two callers with identical title & plan title never cross-talk
+      const humanCaller2: MockAgentState = {
+        ...humanCaller,
+        id: "ag_human_iso_2",
+        metadata: { ...humanCaller.metadata },
+      };
+      harness.registerAgent(humanCaller2);
+      const gatePromise1 = localCoordinator.handleCallerPermissionBefore({
+        agent: humanCaller,
+        request: {
+          id: "req_pg_1",
+          kind: "plan",
+          name: "ExitPlanMode",
+          title: "Implementation Plan Approval",
+        },
+        paseo: harness.paseo,
+        blockedByGuard: false,
+      });
+      const gatePromise2 = localCoordinator.handleCallerPermissionBefore({
+        agent: humanCaller2,
+        request: {
+          id: "req_pg_2",
+          kind: "plan",
+          name: "ExitPlanMode",
+          title: "Implementation Plan Approval",
+        },
+        paseo: harness.paseo,
+        blockedByGuard: false,
+      });
+      await Promise.all([gatePromise1, gatePromise2]);
+      const pg1 = memoryStore
+        .listDelegationsForCaller(humanCaller.id)
+        .find((d) => d.intent === "review_plan" && d.botId === approverBot.id)!;
+      const pg2 = memoryStore
+        .listDelegationsForCaller(humanCaller2.id)
+        .find((d) => d.intent === "review_plan" && d.botId === approverBot.id)!;
+      expect(pg1.botThreadId).toBe(computeDelegationThreadId(approverBot.id, humanCaller.id));
+      expect(pg2.botThreadId).toBe(computeDelegationThreadId(approverBot.id, humanCaller2.id));
+      expect(pg1.botThreadId).not.toBe(pg2.botThreadId);
+
+      // 7. Without BotTaskService, Bot->Bot auto / explicit per_task still creates isolated thr_del_tsk_* threads
+      const noTaskCoord = new BotDelegationCoordinator({
+        botStore,
+        memoryStore,
+        botRuntime: runtime,
+        getScheduler: () => scheduler,
+        getHostId: () => "m4",
+        getRosterMembers: () => ROSTER,
+      });
+      try {
+        const openNoTask = await noTaskCoord.handleManagedBotOpenBefore(
+          {
+            request: {
+              agentId: ctoAgent.id,
+              workspaceId: null,
+              cwd: ctoAgent.cwd,
+              reason: "resume",
+              purpose: "interactive",
+              title: ctoAgent.title,
+              background: false,
+              labels: ctoAgent.labels,
+              metadata: ctoAgent.metadata,
+              tools: [],
+              env: {},
+              mcpServers: {},
+              capabilities: { tools: true },
+            },
+          } as never,
+          undefined,
+          { paseo: harness.paseo } as never,
+        );
+        const noTaskDelegate = openNoTask!.tools!.find((t) => t.name === "team_bot_delegate")!;
+        const nt1 = await noTaskDelegate.execute(
+          { botId: opsBot.id, task: "No task svc 1", mode: "async" },
+          botCtx,
+        );
+        const nt2 = await noTaskDelegate.execute(
+          { botId: opsBot.id, task: "No task svc 2", threadMode: "per_task", mode: "async" },
+          botCtx,
+        );
+        expect(nt1.isError).not.toBe(true);
+        expect(nt2.isError).not.toBe(true);
+        const nt1Sc = nt1.structuredContent as { threadId: string; threadMode: string };
+        const nt2Sc = nt2.structuredContent as { threadId: string; threadMode: string };
+        expect(nt1Sc.threadMode).toBe("per_task");
+        expect(nt2Sc.threadMode).toBe("per_task");
+        expect(nt1Sc.threadId.startsWith("thr_del_tsk_")).toBe(true);
+        expect(nt2Sc.threadId.startsWith("thr_del_tsk_")).toBe(true);
+        expect(nt1Sc.threadId).not.toBe(nt2Sc.threadId);
+      } finally {
+        noTaskCoord.dispose();
+      }
+    } finally {
+      localCoordinator.dispose();
+    }
   });
 });

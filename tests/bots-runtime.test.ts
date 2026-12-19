@@ -5,7 +5,11 @@ import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotMemoryStore } from "../server/bot-memory.js";
-import { BotRuntime } from "../server/bot-runtime.js";
+import {
+  BotRuntime,
+  computeDelegationThreadId,
+  computeTaskDelegationThreadId,
+} from "../server/bot-runtime.js";
 import { BotStore } from "../server/bot-store.js";
 import { BotTextOptimizer } from "../server/bot-text-optimizer.js";
 import { SecretStore } from "../server/secret-store.js";
@@ -4570,5 +4574,279 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       expect(botStore.getBot("valid-tz-bot")?.schedules[0]?.timezone).toBe("Asia/Shanghai");
       expect(botStore.getBot("valid-tz-bot")?.schedules[0]?.prompt).toBe("Original");
     }
+  });
+
+  it("isolates delegation threads by taskId/threadMode, removes title fallback, blocks reviving deleted auto_stale agents, and coalesces concurrent creation", async () => {
+    let seq = 0;
+    let createCalls = 0;
+    const deletedAgents = new Set<string>();
+    const archivedAgents = new Set<string>();
+    let gatePromise: Promise<void> | null = null;
+    let releaseGate: (() => void) | null = null;
+    const mockPaseo = {
+      agents: {
+        create: async () => {
+          createCalls += 1;
+          if (gatePromise) {
+            await gatePromise;
+          }
+          seq += 1;
+          return { id: `ag_iso_${seq}` };
+        },
+        list: async () => ({ entries: [] }),
+        ref: (agentId: string) => ({
+          send: async () => {},
+          setTitle: async () => {},
+          refresh: async () => {
+            if (deletedAgents.has(agentId)) {
+              return { agent: null };
+            }
+            return {
+              agent: {
+                archivedAt: archivedAgents.has(agentId) ? "2026-12-16T00:00:00.000Z" : null,
+              },
+            };
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const created = await runtime.createBot(
+      {
+        id: "iso-ops",
+        name: "Iso Ops",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      mockPaseo,
+    );
+    const bot = created.summary.bot;
+
+    // 1. Title fallback removed: two different callers with identical title & taskSummary get distinct threads
+    const tCallerA = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_caller_a",
+      callerTitle: "Plan Gate Worker",
+      taskSummary: "Plan Gate: Implementation Plan Approval",
+      actorMemberId: "jerry",
+      threadMode: "reuse_caller",
+      paseo: mockPaseo,
+    });
+    const tCallerB = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_caller_b",
+      callerTitle: "Plan Gate Worker",
+      taskSummary: "Plan Gate: Implementation Plan Approval",
+      actorMemberId: "jerry",
+      threadMode: "reuse_caller",
+      paseo: mockPaseo,
+    });
+    expect(tCallerA.title).toBe(tCallerB.title);
+    expect(tCallerA.threadId).not.toBe(tCallerB.threadId);
+    expect(tCallerA.threadId).toBe(computeDelegationThreadId(bot.id, "ag_caller_a"));
+    expect(tCallerB.threadId).toBe(computeDelegationThreadId(bot.id, "ag_caller_b"));
+
+    // 2. per_task requires non-empty taskId (fail-closed)
+    await expect(
+      runtime.ensureDelegationThread({
+        bot,
+        callerAgentId: "ag_caller_a",
+        threadMode: "per_task",
+        taskId: "   ",
+        paseo: mockPaseo,
+      }),
+    ).rejects.toThrow(/requires a non-empty taskId/i);
+
+    // 3. per_task deterministic ID, 7d auto_stale sweep, and revival on same taskId
+    const tTask1 = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_cto",
+      callerTitle: "CTO Bot",
+      taskSummary: "Audit nginx config",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_0011223344556677",
+      paseo: mockPaseo,
+    });
+    expect(tTask1.threadId).toBe(computeTaskDelegationThreadId(bot.id, "tsk_0011223344556677"));
+    expect(tTask1.sourceAgentRef).toBe("m4:ag_bot_cto|task:tsk_0011223344556677");
+
+    // Same taskId from another caller reuses the same task thread
+    const tTask1Again = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_other",
+      callerTitle: "Other Bot",
+      taskSummary: "Follow up nginx",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_0011223344556677",
+      paseo: mockPaseo,
+    });
+    expect(tTask1Again.threadId).toBe(tTask1.threadId);
+
+    const nowMs = Date.parse("2026-12-19T12:00:00.000Z");
+    const eightDaysAgo = new Date(nowMs - 8 * 24 * 60 * 60 * 1000).toISOString();
+    memoryStore.touchThreadActivity(tTask1.threadId, eightDaysAgo);
+    memoryStore.setThreadDelegationSettled(tTask1.threadId, eightDaysAgo);
+
+    const swept = await runtime.sweepStaleDelegationThreads(mockPaseo, nowMs);
+    expect(swept.archivedThreadIds).toContain(tTask1.threadId);
+    expect(memoryStore.getThread(tTask1.threadId)?.archivedReason).toBe("auto_stale");
+
+    const revivedTask1 = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_cto",
+      callerTitle: "CTO Bot",
+      taskSummary: "Revive nginx audit",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_0011223344556677",
+      paseo: mockPaseo,
+    });
+    expect(revivedTask1.threadId).toBe(tTask1.threadId);
+    expect(revivedTask1.archivedAt).toBeNull();
+    expect(revivedTask1.delegationSettledAt).toBeNull();
+
+    // 4. auto_stale with deleted underlying Paseo agent must NOT revive dead agent; marks paseo_archived & spawns replacement
+    memoryStore.touchThreadActivity(tTask1.threadId, eightDaysAgo);
+    memoryStore.setThreadDelegationSettled(tTask1.threadId, eightDaysAgo);
+    await runtime.sweepStaleDelegationThreads(mockPaseo, nowMs);
+    expect(memoryStore.getThread(tTask1.threadId)?.archivedReason).toBe("auto_stale");
+    deletedAgents.add(tTask1.agentId);
+
+    const replacedDeleted = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_cto",
+      callerTitle: "CTO Bot",
+      taskSummary: "Re-run after deleted agent",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_0011223344556677",
+      paseo: mockPaseo,
+    });
+    expect(replacedDeleted.threadId).not.toBe(tTask1.threadId);
+    expect(replacedDeleted.threadId.startsWith("thr_del_tsk_")).toBe(true);
+    expect(memoryStore.getThread(tTask1.threadId)?.archivedReason).toBe("paseo_archived");
+
+    // 5. User-archived per_task thread spawns replacement thr_del_tsk_<rand> reused by subsequent same-taskId calls
+    const tTask2 = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_cto",
+      callerTitle: "CTO Bot",
+      taskSummary: "User archived test",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_aabbccddeeff0011",
+      paseo: mockPaseo,
+    });
+    memoryStore.archiveThreadWithPrimaryFallback({
+      botId: bot.id,
+      threadId: tTask2.threadId,
+      reason: "user",
+    });
+    const tTask2Replaced = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_cto",
+      callerTitle: "CTO Bot",
+      taskSummary: "Retry after user archive",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_aabbccddeeff0011",
+      paseo: mockPaseo,
+    });
+    expect(tTask2Replaced.threadId).not.toBe(tTask2.threadId);
+    expect(tTask2Replaced.threadId.startsWith("thr_del_tsk_")).toBe(true);
+    const tTask2Reused = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_third",
+      callerTitle: "Third Bot",
+      taskSummary: "Follow up on replacement",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_aabbccddeeff0011",
+      paseo: mockPaseo,
+    });
+    expect(tTask2Reused.threadId).toBe(tTask2Replaced.threadId);
+
+    // 6. new_thread spawns unique thr_del_<12hex> each time; reuse_caller never matches per_task or new_thread
+    const tNew1 = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_fresh_caller",
+      callerTitle: "Fresh",
+      taskSummary: "Run 1",
+      actorMemberId: "jerry",
+      threadMode: "new_thread",
+      paseo: mockPaseo,
+    });
+    const tNew2 = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_fresh_caller",
+      callerTitle: "Fresh",
+      taskSummary: "Run 2",
+      actorMemberId: "jerry",
+      threadMode: "new_thread",
+      paseo: mockPaseo,
+    });
+    expect(tNew1.threadId).not.toBe(tNew2.threadId);
+    expect(tNew1.sourceAgentRef).toBe("m4:ag_fresh_caller|new");
+    expect(tNew1.threadId.startsWith("thr_del_tsk_")).toBe(false);
+    expect(tNew2.threadId.startsWith("thr_del_tsk_")).toBe(false);
+    await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_fresh_caller",
+      callerTitle: "Fresh",
+      taskSummary: "Task bound",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_9988776655443322",
+      paseo: mockPaseo,
+    });
+    const tFreshReuse = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_fresh_caller",
+      callerTitle: "Fresh",
+      taskSummary: "Caller reuse",
+      actorMemberId: "jerry",
+      threadMode: "reuse_caller",
+      paseo: mockPaseo,
+    });
+    expect(tFreshReuse.threadId).toBe(computeDelegationThreadId(bot.id, "ag_fresh_caller"));
+    expect(tFreshReuse.threadId).not.toBe(tNew1.threadId);
+    expect(tFreshReuse.threadId).not.toBe(tNew2.threadId);
+
+    // 7. inFlightDelegationThreadById coalesces concurrent first-time creation for the same deterministic key
+    createCalls = 0;
+    gatePromise = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const p1 = runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_race_caller",
+      callerTitle: "Race",
+      taskSummary: "Concurrent A",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_deadbeefcafebabe",
+      paseo: mockPaseo,
+    });
+    const p2 = runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_race_caller",
+      callerTitle: "Race",
+      taskSummary: "Concurrent B",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_deadbeefcafebabe",
+      paseo: mockPaseo,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(createCalls).toBe(1);
+    releaseGate!();
+    gatePromise = null;
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(createCalls).toBe(1);
+    expect(r1.threadId).toBe(r2.threadId);
+    expect(r1.agentId).toBe(r2.agentId);
   });
 });
