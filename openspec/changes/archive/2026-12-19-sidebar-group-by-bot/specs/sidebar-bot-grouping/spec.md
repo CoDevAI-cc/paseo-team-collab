@@ -4,7 +4,7 @@
 
 Enable grouping, 6-dimensional faceted filtering, search, unified `quickFilter: "bot"`, and Saved Views compatibility for Team Collab sidebar workspaces attributed to dispatched Bots without altering `team-collab.owner` semantics or `<BotDock />` behavior.
 
-## Requirements
+## ADDED Requirements
 
 ### Requirement: Dispatched Bot Grouping Without Duplicate Rows
 
@@ -59,9 +59,14 @@ Private personal Bots and deleted Bots whose visibility cannot be proven for `ac
 
 #### Scenario: Unprovable deleted Bot fails closed
 
-- **WHEN** a deleted `botId` has neither a tombstone nor `botScope` metadata nor a matching `requester_id` for `actorMemberId`
+- **WHEN** a deleted `botId` has neither a tombstone nor valid `botScope` metadata proving visibility for `actorMemberId`
 - **THEN** `buildWorkspaceBotBriefs` filters out that Bot entry instead of returning `isDeleted: true`
 
 ### Requirement: Narrow-Sidebar Density Safety and Non-Regression
 
 Inline Bot badges SHALL hide primary Bot name in `groupBy: "bot"` (showing only `+N` when multiple Bots participate), hide completely in `compact` density when `groupBy !== "bot"`, stay `fontSize >= 10`, and never alter `<BotDock />` interactions.
+
+#### Scenario: Narrow 280px sidebar displays compact `+N` without duplicating primary Bot name
+
+- **WHEN** the sidebar renders at 280px width with `groupBy: "bot"` for a multi-bot workspace
+- **THEN** the workspace row hides the primary Bot name (already in the group header), shows only a compact `+N` badge (`fontSize >= 10`), and leaves `<BotDock />` interactions unchanged
