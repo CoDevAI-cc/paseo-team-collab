@@ -381,9 +381,13 @@ export default function contribute(
   );
   const gitConfigurator = new GitConfigurator({
     secretStore,
+    hostGtConfigDirs: options?.hostDiscovery?.hostGtConfigDirs
+      ? [...options.hostDiscovery.hostGtConfigDirs]
+      : undefined,
     hostTeaConfigPaths: options?.hostDiscovery?.hostTeaConfigPaths
       ? [...options.hostDiscovery.hostTeaConfigPaths]
       : undefined,
+    realGtBin: options?.hostDiscovery?.realGtBin,
   });
   const modelsDevPricing = new ModelsDevPricingService({
     dataDir: secretStore.dataDir,

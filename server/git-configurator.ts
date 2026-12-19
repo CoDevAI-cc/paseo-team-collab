@@ -10,9 +10,13 @@ import {
   type TeamMemberProfile,
 } from "../shared/contracts.js";
 import {
+  computeGtCredentialFileHash,
+  getDefaultHostGtConfigDirs,
   getDefaultHostTeaConfigPaths,
   inferServerHintFromRemoteUrl,
   parseGiteaEndpoint,
+  parseGtConfigDefaultHost,
+  parseGtHostsFromYaml,
   parseTeaLoginsFromYaml,
   type ParsedGiteaEndpoint,
 } from "./host-discovery.js";
@@ -47,6 +51,9 @@ export interface ApplyWorktreeOwnerResult {
 
 export interface MemberShimPaths {
   credentialScriptPath: string | null;
+  cliShimDir: string | null;
+  gtShimBin: string | null;
+  gtConfigDir: string | null;
   teaShimDir: string | null;
   teaConfigPath: string | null;
 }
@@ -265,7 +272,9 @@ export function parseSshOriginRemote(remoteUrl: string): {
 
 export interface GitConfiguratorOptions {
   secretStore: SecretStore;
+  hostGtConfigDirs?: string[];
   hostTeaConfigPaths?: string[];
+  realGtBin?: string;
   realTeaBin?: string;
 }
 
@@ -302,7 +311,9 @@ function readMtimeMs(filePath: string | null): number | null {
 
 export class GitConfigurator {
   private readonly secretStore: SecretStore;
+  private readonly hostGtConfigDirs: string[];
   private readonly hostTeaConfigPaths: string[];
+  private readonly explicitRealGtBin?: string;
   private readonly explicitRealTeaBin?: string;
   private readonly inspectCache = new Map<string, CachedGitInspection>();
   private readonly inFlightInspections = new Map<string, Promise<GitDirectoryInspection>>();
@@ -312,8 +323,19 @@ export class GitConfigurator {
 
   constructor(options: GitConfiguratorOptions) {
     this.secretStore = options.secretStore;
+    this.explicitRealGtBin = options.realGtBin;
     this.explicitRealTeaBin = options.realTeaBin;
-    this.hostTeaConfigPaths = options.hostTeaConfigPaths ?? getDefaultHostTeaConfigPaths();
+    const isIsolatedTeaOnly =
+      options.hostTeaConfigPaths !== undefined && options.hostGtConfigDirs === undefined;
+    const isIsolatedGtOnly =
+      options.hostGtConfigDirs !== undefined && options.hostTeaConfigPaths === undefined;
+    this.hostGtConfigDirs =
+      options.hostGtConfigDirs ??
+      (isIsolatedTeaOnly
+        ? []
+        : getDefaultHostGtConfigDirs(process.env, os.homedir(), this.secretStore.dataDir));
+    this.hostTeaConfigPaths =
+      options.hostTeaConfigPaths ?? (isIsolatedGtOnly ? [] : getDefaultHostTeaConfigPaths());
   }
 
   invalidateInspectCache(cwd?: string): void {
@@ -547,6 +569,34 @@ export class GitConfigurator {
     if (gitProvider !== "gitea") {
       return null;
     }
+    for (const candidateDir of this.hostGtConfigDirs) {
+      try {
+        if (!fs.existsSync(candidateDir) || !fs.statSync(candidateDir).isDirectory()) {
+          continue;
+        }
+        const configPath = path.join(candidateDir, "config.yml");
+        if (fs.existsSync(configPath) && fs.statSync(configPath).isFile()) {
+          const defaultHost = parseGtConfigDefaultHost(fs.readFileSync(configPath, "utf8"));
+          if (defaultHost) {
+            return defaultHost;
+          }
+        }
+        const hostsPath = path.join(candidateDir, "hosts.yml");
+        if (fs.existsSync(hostsPath) && fs.statSync(hostsPath).isFile()) {
+          const logins = parseGtHostsFromYaml(fs.readFileSync(hostsPath, "utf8"), {
+            configDir: candidateDir,
+          });
+          const preferred =
+            logins.find((entry) => entry.isDefault && entry.giteaUrl) ??
+            logins.find((entry) => Boolean(entry.giteaUrl));
+          if (preferred?.giteaUrl) {
+            return preferred.giteaUrl;
+          }
+        }
+      } catch {
+        // Ignore unreadable host gt config
+      }
+    }
     for (const candidatePath of this.hostTeaConfigPaths) {
       try {
         if (fs.existsSync(candidatePath) && fs.statSync(candidatePath).isFile()) {
@@ -563,9 +613,13 @@ export class GitConfigurator {
     return null;
   }
 
-  private resolveRealTeaBinary(excludeShimDir: string): string | null {
-    if (this.explicitRealTeaBin) {
-      return this.explicitRealTeaBin;
+  private resolveRealBinary(
+    binName: "gt" | "tea",
+    excludeShimDir: string,
+    explicitBin?: string,
+  ): string | null {
+    if (explicitBin) {
+      return explicitBin;
     }
     const normalizedExclude = safeRealpath(excludeShimDir);
     const shimsRoot = safeRealpath(path.join(this.secretStore.dataDir, "shims"));
@@ -576,7 +630,7 @@ export class GitConfigurator {
       if (resolvedDir === normalizedExclude || resolvedDir.startsWith(shimsRoot + path.sep)) {
         continue;
       }
-      const binPath = path.join(dir, "tea");
+      const binPath = path.join(dir, binName);
       try {
         fs.accessSync(binPath, fs.constants.X_OK);
         if (fs.statSync(binPath).isFile()) {
@@ -602,12 +656,17 @@ export class GitConfigurator {
       path.join(binDir, `cred-${memberId}.sh`),
     );
     const xdgMemberDir = assertSubpathInsideDataDir(dataRoot, path.join(dataRoot, "xdg", memberId));
+    const gtConfigDir = assertSubpathInsideDataDir(dataRoot, path.join(xdgMemberDir, "gitea-cli"));
+    const gtCredDir = assertSubpathInsideDataDir(dataRoot, path.join(gtConfigDir, "credentials"));
+    const gtConfigPath = assertSubpathInsideDataDir(dataRoot, path.join(gtConfigDir, "config.yml"));
+    const gtHostsPath = assertSubpathInsideDataDir(dataRoot, path.join(gtConfigDir, "hosts.yml"));
     const teaConfigPath = assertSubpathInsideDataDir(
       dataRoot,
       path.join(xdgMemberDir, "tea", "config.yml"),
     );
-    const teaShimDir = assertSubpathInsideDataDir(dataRoot, path.join(dataRoot, "shims", memberId));
-    const teaShimBin = assertSubpathInsideDataDir(dataRoot, path.join(teaShimDir, "tea"));
+    const cliShimDir = assertSubpathInsideDataDir(dataRoot, path.join(dataRoot, "shims", memberId));
+    const gtShimBin = assertSubpathInsideDataDir(dataRoot, path.join(cliShimDir, "gt"));
+    const teaShimBin = assertSubpathInsideDataDir(dataRoot, path.join(cliShimDir, "tea"));
 
     const platforms = resolveEffectivePlatformCredentials(secrets, member);
     const hasAnyToken =
@@ -636,7 +695,9 @@ export class GitConfigurator {
       ) ??
       "";
     let activeCredScript: string | null = null;
-    let activeTeaShimDir: string | null = null;
+    let activeCliShimDir: string | null = null;
+    let activeGtShimBin: string | null = null;
+    let activeGtConfigDir: string | null = null;
     let activeTeaConfigPath: string | null = null;
 
     if (hasAnyToken) {
@@ -660,24 +721,149 @@ export class GitConfigurator {
 
     if (giteaTokenEntries.length > 0) {
       const yamlLines: string[] = ["logins:"];
+      const gtHostsLines: string[] = ['version: "1"', "hosts:"];
+      const expectedCredFiles = new Set<string>();
+      const primaryBaseUrl = giteaTokenEntries[0].parsed.baseUrl;
+      const gtHostUsers = new Map<
+        string,
+        { activeUser: string; users: Map<string, { token: string }> }
+      >();
+
       giteaTokenEntries.forEach(({ entry, parsed }, idx) => {
         const loginName = idx === 0 ? memberId : `${memberId}-${entry.id}`;
-        const teaUser = entry.username || member.giteaUsername || member.gitUsername || memberId;
+        const giteaUser = entry.username || member.giteaUsername || member.gitUsername || memberId;
         yamlLines.push(
           `- name: ${JSON.stringify(loginName)}`,
           `  url: ${JSON.stringify(parsed.baseUrl)}`,
           `  token: ${JSON.stringify(entry.token)}`,
           `  default: ${idx === 0 ? "true" : "false"}`,
           ...(parsed.hostname ? [`  ssh_host: ${JSON.stringify(parsed.hostname)}`] : []),
-          `  user: ${JSON.stringify(teaUser)}`,
+          `  user: ${JSON.stringify(giteaUser)}`,
         );
+
+        let hostGroup = gtHostUsers.get(parsed.baseUrl);
+        if (!hostGroup) {
+          hostGroup = { activeUser: giteaUser, users: new Map() };
+          gtHostUsers.set(parsed.baseUrl, hostGroup);
+        }
+        hostGroup.users.set(giteaUser, { token: entry.token! });
       });
+
+      for (const [baseUrl, hostGroup] of gtHostUsers.entries()) {
+        gtHostsLines.push(
+          `  ${JSON.stringify(baseUrl)}:`,
+          `    user: ${JSON.stringify(hostGroup.activeUser)}`,
+          "    users:",
+        );
+        for (const [giteaUser, cred] of hostGroup.users.entries()) {
+          gtHostsLines.push(
+            `      ${JSON.stringify(giteaUser)}:`,
+            "        auth_method: token",
+            "        credential_store: file",
+          );
+          const hash = computeGtCredentialFileHash(baseUrl, giteaUser);
+          const filename = `${hash}.json`;
+          expectedCredFiles.add(filename);
+          const credFilePath = assertSubpathInsideDataDir(dataRoot, path.join(gtCredDir, filename));
+          writeFileAtomicSecure(credFilePath, JSON.stringify({ access_token: cred.token }), 0o600);
+        }
+      }
+
+      // Prune stale credential JSON files from removed or rotated instances
+      ensurePrivateDir(gtCredDir);
+      for (const name of fs.readdirSync(gtCredDir)) {
+        if (name.endsWith(".json") && !expectedCredFiles.has(name)) {
+          fs.rmSync(assertSubpathInsideDataDir(dataRoot, path.join(gtCredDir, name)), {
+            force: true,
+          });
+        }
+      }
+
+      const gtConfigLines = ['version: "1"', `default_host: ${JSON.stringify(primaryBaseUrl)}`, ""];
+      writeFileAtomicSecure(gtConfigPath, gtConfigLines.join("\n"), 0o600);
+      writeFileAtomicSecure(gtHostsPath, `${gtHostsLines.join("\n")}\n`, 0o600);
+      activeGtConfigDir = gtConfigDir;
+
       yamlLines.push("");
       writeFileAtomicSecure(teaConfigPath, yamlLines.join("\n"), 0o600);
       activeTeaConfigPath = teaConfigPath;
 
-      ensurePrivateDir(teaShimDir);
-      const realTea = this.resolveRealTeaBinary(teaShimDir);
+      ensurePrivateDir(cliShimDir);
+      const realGt = this.resolveRealBinary("gt", cliShimDir, this.explicitRealGtBin);
+      const multiInstanceUnsetGuard =
+        giteaTokenEntries.length > 1
+          ? [
+              'if [ -n "${GITEA_INSTANCE_URL:-}" ]; then',
+              '  _gt_norm_inst=$(printf "%s" "$GITEA_INSTANCE_URL" | tr "[:upper:]" "[:lower:]" | sed "s:/*$::")',
+              "  _gt_inst_no_scheme=${_gt_norm_inst#http://}",
+              "  _gt_inst_no_scheme=${_gt_inst_no_scheme#https://}",
+              "  _gt_inst_authority=${_gt_inst_no_scheme%%/*}",
+              '  _gt_target_host=""',
+              '  _gt_target_repo=""',
+              '  _gt_expect=""',
+              '  for _gt_arg in "$@"; do',
+              '    if [ -n "$_gt_expect" ]; then',
+              '      if [ "$_gt_expect" = "host" ]; then _gt_target_host=$_gt_arg; else _gt_target_repo=$_gt_arg; fi',
+              '      _gt_expect=""',
+              "      continue",
+              "    fi",
+              '    case "$_gt_arg" in',
+              "      --) break ;;",
+              '      --host) _gt_expect="host" ;;',
+              "      --host=*) _gt_target_host=${_gt_arg#--host=} ;;",
+              '      -R|--repo) _gt_expect="repo" ;;',
+              "      --repo=*) _gt_target_repo=${_gt_arg#--repo=} ;;",
+              "    esac",
+              "  done",
+              "  _gt_conflict=0",
+              '  if [ -n "$_gt_target_host" ]; then',
+              '    _gt_norm_target=$(printf "%s" "$_gt_target_host" | tr "[:upper:]" "[:lower:]" | sed "s:/*$::")',
+              '    if [ "$_gt_norm_target" != "$_gt_norm_inst" ]; then',
+              "      _gt_conflict=1",
+              "    fi",
+              "  fi",
+              '  if [ "$_gt_conflict" -eq 0 ] && [ -n "$_gt_target_repo" ]; then',
+              '    _gt_norm_repo=$(printf "%s" "$_gt_target_repo" | tr "[:upper:]" "[:lower:]")',
+              '    case "$_gt_norm_repo" in',
+              "      http://*|https://*)",
+              '        case "$_gt_norm_repo" in',
+              '          "$_gt_norm_inst"|"$_gt_norm_inst"/*) ;;',
+              "          *) _gt_conflict=1 ;;",
+              "        esac",
+              "        ;;",
+              "      */*/*)",
+              "        _gt_repo_host=${_gt_norm_repo%%/*}",
+              '        if [ "$_gt_repo_host" != "$_gt_inst_authority" ]; then',
+              "          _gt_conflict=1",
+              "        fi",
+              "        ;;",
+              "    esac",
+              "  fi",
+              '  if [ "$_gt_conflict" -eq 1 ]; then',
+              "    unset GITEA_TOKEN GITEA_INSTANCE_URL GITEA_CLI_HOST",
+              "  fi",
+              "fi",
+            ]
+          : [];
+      const gtShimScript = realGt
+        ? [
+            "#!/bin/sh",
+            `export GITEA_CLI_CONFIG_DIR=${shellQuoteSingle(gtConfigDir)}`,
+            ...multiInstanceUnsetGuard,
+            `exec ${shellQuoteSingle(realGt)} "$@"`,
+            "",
+          ].join("\n")
+        : [
+            "#!/bin/sh",
+            `export GITEA_CLI_CONFIG_DIR=${shellQuoteSingle(gtConfigDir)}`,
+            'echo "gt CLI binary not found on host" >&2',
+            "exit 127",
+            "",
+          ].join("\n");
+      writeFileAtomicSecure(gtShimBin, gtShimScript, 0o700);
+      activeGtShimBin = gtShimBin;
+
+      const realTea = this.resolveRealBinary("tea", cliShimDir, this.explicitRealTeaBin);
       const shimScript = realTea
         ? [
             "#!/bin/sh",
@@ -693,15 +879,18 @@ export class GitConfigurator {
             "",
           ].join("\n");
       writeFileAtomicSecure(teaShimBin, shimScript, 0o700);
-      activeTeaShimDir = teaShimDir;
+      activeCliShimDir = cliShimDir;
     } else {
       fs.rmSync(xdgMemberDir, { recursive: true, force: true });
-      fs.rmSync(teaShimDir, { recursive: true, force: true });
+      fs.rmSync(cliShimDir, { recursive: true, force: true });
     }
 
     return {
       credentialScriptPath: activeCredScript,
-      teaShimDir: activeTeaShimDir,
+      cliShimDir: activeCliShimDir,
+      gtShimBin: activeGtShimBin,
+      gtConfigDir: activeGtConfigDir,
+      teaShimDir: activeCliShimDir,
       teaConfigPath: activeTeaConfigPath,
     };
   }
