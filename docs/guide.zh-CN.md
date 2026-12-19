@@ -20,20 +20,20 @@
 - **Member ID**：小写标识，匹配 `/^[a-z0-9][a-z0-9._-]{0,63}$/`（用于 `/iam` 认领、Worktree 隔离及 SQLite 用量台账归因）。
 - **Name & Email**：认领工作区时写入该 Worktree 局部的 Git `user.name` 与 `user.email`。
 - **职能团队（Teams）**：逗号分隔的团队标识（如 `fe`、`be`、`qa`、`ops`），用于 `@team:<slug>` 团队待领池交接与流转看板分组。
-- **Git 凭据（`secrets.json`，权限 `0600`）**：可为成员配置独立的 SSH 私钥路径（`core.sshCommand`）与只写 GitHub / Gitea / GitLab Token（在 `agent.open.before` 时注入 `GH_TOKEN`、`GITEA_TOKEN`、`GITLAB_TOKEN` 与成员专属 `tea` CLI 包装器 `PATH`）。所有读取 RPC 仅返回掩码预览，不回传明文。
-- **从宿主机导入账号**：自动扫描宿主机 `~/.ssh/*`、本机 `gh`/`tea` 配置及 `~/.gitconfig`，辅助快速录入成员信息。
+- **Git 凭据（`secrets.json`，权限 `0600`）**：可为成员配置独立的 SSH 私钥路径（`core.sshCommand`）与只写 GitHub / Gitea / GitLab Token（在 `agent.open.before` 时注入 `GH_TOKEN`、`GITEA_TOKEN`、`GITEA_INSTANCE_URL`、`GITEA_CLI_CONFIG_DIR`、`GITLAB_TOKEN` 与成员专属 `gt`/`tea` CLI 包装器 `PATH`）。所有读取 RPC 仅返回掩码预览，不回传明文。
+- **从宿主机导入账号**：自动扫描宿主机 `~/.ssh/*`、本机 `gt`（`gitea-cli/{config.yml,hosts.yml}`，`file` 存储或异步 `gt auth token` keyring 读取）、兼容旧版 `tea`、`gh` 配置及 `~/.gitconfig`，辅助快速录入成员信息。
 
 ### 防护与台账策略开关
 
-| 配置项                           | 默认值  | 行为说明                                                                                              |
-| :------------------------------- | :------ | :---------------------------------------------------------------------------------------------------- |
-| `enforceWorktreeOnCreate`        | `true`  | 对已有提交的本地 Git 主检出目录创建工作区时，自动强制转换为独立 `worktree` 分支。                     |
-| `blockUnclaimedGitCommitPush`    | `true`  | 在未认领工作区的交互会话追加守护提示，并在权限阶段拦截 `git commit`、`git push`、`gh/tea pr create`。 |
-| `allowSharedLocalCheckoutCommit` | `false` | 默认禁止在非 Worktree 的 Git 主检出目录直接提交或推送，需显式开启才放行。                             |
-| `retentionDays`                  | `90`    | 成员用量台账（`turn_events`）保留天数（7–3650 天）。                                                  |
-| `auditRetentionDays`             | `180`   | 安全与权限治理审计日志（`audit_events`）保留天数（7–3650 天）。                                       |
-| `dailyMemberBudgetUsd`           | `0`     | 单成员每日费用告警阈值（USD，`0` 表示关闭）。                                                         |
-| `dailyWorkspaceBudgetUsd`        | `0`     | 单工作区每日费用告警阈值（USD，`0` 表示关闭）。                                                       |
+| 配置项                           | 默认值  | 行为说明                                                                                                                |
+| :------------------------------- | :------ | :---------------------------------------------------------------------------------------------------------------------- |
+| `enforceWorktreeOnCreate`        | `true`  | 对已有提交的本地 Git 主检出目录创建工作区时，自动强制转换为独立 `worktree` 分支。                                       |
+| `blockUnclaimedGitCommitPush`    | `true`  | 在未认领工作区的交互会话追加守护提示，并在权限阶段拦截 `git commit`、`git push`、`gh/gt/tea pr create` 及 `gt pr new`。 |
+| `allowSharedLocalCheckoutCommit` | `false` | 默认禁止在非 Worktree 的 Git 主检出目录直接提交或推送，需显式开启才放行。                                               |
+| `retentionDays`                  | `90`    | 成员用量台账（`turn_events`）保留天数（7–3650 天）。                                                                    |
+| `auditRetentionDays`             | `180`   | 安全与权限治理审计日志（`audit_events`）保留天数（7–3650 天）。                                                         |
+| `dailyMemberBudgetUsd`           | `0`     | 单成员每日费用告警阈值（USD，`0` 表示关闭）。                                                                           |
+| `dailyWorkspaceBudgetUsd`        | `0`     | 单工作区每日费用告警阈值（USD，`0` 表示关闭）。                                                                         |
 
 ## 2. 工作区认领与 Worktree 隔离
 
