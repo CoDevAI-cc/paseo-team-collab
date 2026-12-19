@@ -2021,7 +2021,14 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
             id: "v1",
             name: "View One",
             query: "",
-            facets: { statuses: [], hostIds: [], projectKeys: [], labels: [], prStates: [] },
+            facets: {
+              statuses: [],
+              hostIds: [],
+              projectKeys: [],
+              labels: [],
+              prStates: [],
+              botIds: [],
+            },
             updatedAt: "2026-11-28T10:00:00.000Z",
           },
         ],
@@ -2055,6 +2062,7 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
       projectKeys: [],
       labels: [],
       prStates: [],
+      botIds: [],
     };
     const active45: SavedSidebarView[] = Array.from({ length: 45 }, (_, idx) => ({
       id: `a_${String(idx).padStart(2, "0")}`,

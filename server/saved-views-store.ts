@@ -59,6 +59,7 @@ export class SavedViewsStore {
           projectKeys: [...view.facets.projectKeys],
           labels: [...view.facets.labels],
           prStates: [...view.facets.prStates],
+          botIds: [...(view.facets.botIds ?? [])],
         },
       }));
     }

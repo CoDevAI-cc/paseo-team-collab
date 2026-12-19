@@ -494,6 +494,7 @@ export const SidebarFilterSheet = memo(function SidebarFilterSheet({
         projectKeys: [...facetFilters.projectKeys],
         labels: [...facetFilters.labels],
         prStates: [...facetFilters.prStates],
+        botIds: [...(facetFilters.botIds ?? [])],
       },
       groupBy,
       updatedAt: nowIso,

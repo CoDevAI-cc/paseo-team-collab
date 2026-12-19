@@ -1765,6 +1765,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         projectKeys: [...view.facets.projectKeys],
         labels: [...view.facets.labels],
         prStates: [...view.facets.prStates],
+        botIds: [...(view.facets.botIds ?? [])],
       });
       if (view.groupBy) {
         updatePrefs({ groupBy: view.groupBy });

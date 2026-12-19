@@ -281,4 +281,80 @@ describe("buildWorkspaceDetailModel", () => {
     expect(blankModel.rows).toEqual([]);
     expect(blankModel.emptyHint).toBe("No extra status or details");
   });
+
+  it("includes dispatched-bot detail row listing primary and secondary bots", () => {
+    const model = buildWorkspaceDetailModel({
+      item: makeItem({
+        botAttribution: {
+          primaryBotId: "qa-triage",
+          primaryBot: {
+            botId: "qa-triage",
+            name: "QA Triage",
+            shortName: "QA",
+            color: "emerald",
+            isInitial: false,
+            hasActiveAgent: true,
+            hasActiveTask: false,
+            activeAtMs: 5_000,
+            firstSeenAtMs: 2_000,
+            lastActivityAtMs: 5_000,
+          },
+          otherBots: [
+            {
+              botId: "release-conductor",
+              name: "Release Conductor",
+              shortName: "RC",
+              color: "indigo",
+              isInitial: true,
+              hasActiveAgent: false,
+              hasActiveTask: false,
+              activeAtMs: 0,
+              firstSeenAtMs: 1_000,
+              lastActivityAtMs: 1_000,
+            },
+          ],
+          allBots: [
+            {
+              botId: "qa-triage",
+              name: "QA Triage",
+              shortName: "QA",
+              color: "emerald",
+              isInitial: false,
+              hasActiveAgent: true,
+              hasActiveTask: false,
+              activeAtMs: 5_000,
+              firstSeenAtMs: 2_000,
+              lastActivityAtMs: 5_000,
+            },
+            {
+              botId: "release-conductor",
+              name: "Release Conductor",
+              shortName: "RC",
+              color: "indigo",
+              isInitial: true,
+              hasActiveAgent: false,
+              hasActiveTask: false,
+              activeAtMs: 0,
+              firstSeenAtMs: 1_000,
+              lastActivityAtMs: 1_000,
+            },
+          ],
+          isSystemBotFallback: false,
+        },
+      }),
+      showHostBadge: false,
+      densityMode: "standard",
+      nowMs: 61_000,
+      colors: TEST_COLORS,
+      t: lookupMessage,
+      formatDuration: (ms) => `${Math.floor(ms / 1000)}s`,
+      formatCompactNumber: (n) => String(n),
+      formatUsd: (v) => `$${v.toFixed(2)}`,
+    });
+
+    const botRow = model.rows.find((r) => r.id === "dispatched-bot");
+    expect(botRow).toBeDefined();
+    expect(botRow?.value).toContain("QA Triage");
+    expect(botRow?.subvalue).toContain("Release Conductor");
+  });
 });
