@@ -22,7 +22,7 @@ when_to_use: 周级优化第 4 步：已生成候选 diff，需要在固定回�
   - 调用 `bot_dispatch_agent`：
     - `action`: `"create"`
     - `workspaceId`: `"<evalWorkspaceId>"`
-    - `provider`: `"antigravity/gemini-pro-orchestrator-neon"`（除非调用方显式指定其它评测模型）
+    - `provider`: 默认省略（沿用当前 Bot 或宿主机默认模型），仅当调用方显式指定评测模型时传入 `<provider>/<model>`
     - `title`: `"eval:<runId>:<caseId>:<variant>"`（如 `eval:2026w51:REG-02:baseline`）
     - `notifyOnComplete`: `true`
   - **并发控制**：前台逐条派发（最多 1–3 条在途），等回执与打分完成后再派下一批，避免触发 `maxAutoRunsPerHour` 限流。
@@ -44,7 +44,7 @@ when_to_use: 周级优化第 4 步：已生成候选 diff，需要在固定回�
 每条派发完成后，汇总以下真实指标（缺失字段写 `N/A`，严禁推算填表）：
 
 - **输出正文**：来自完成回调或 `bot_inspect_agent(agentId, recentTurns=5)` 的最新结果；
-- **工具调用数与轮次**：从只读 `usage.sqlite` 的 `turn_events` 按 `agent_id` 聚合：
+- **工具调用数与轮次**：优先从 `bot_usage_turns(days=7, limit=200)` 读取各 turn 的 `toolCallCount`、`cachedInputTokens`、`nudgeKind` 与 `totalCostUsd` 并按 `agentId` 汇总；需要针对指定 `<targetAgentId>` 做无窗口截断的精确 SQL 聚合时，可按需只读查询 `usage.sqlite` 的 `turn_events` 作补充：
 
 ```bash
 sqlite3 -readonly ~/.paseo/plugin-data/team-collab/usage.sqlite "

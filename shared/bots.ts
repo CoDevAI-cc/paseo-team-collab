@@ -2487,13 +2487,64 @@ const WEEKDAY_SHORT_TO_DOW: Record<string, number> = {
   Sat: 6,
 };
 
+const MAX_DTF_CACHE_SIZE = 64;
+const cronPartsFormatterCache = new Map<string, Intl.DateTimeFormat>();
+const isoOffsetFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function getCachedFormatter(
+  cache: Map<string, Intl.DateTimeFormat>,
+  timeZone: string,
+  options: Intl.DateTimeFormatOptions,
+): Intl.DateTimeFormat {
+  const existing = cache.get(timeZone);
+  if (existing) {
+    return existing;
+  }
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    ...options,
+  });
+  if (cache.size >= MAX_DTF_CACHE_SIZE) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(timeZone, formatter);
+  return formatter;
+}
+
+function getCronPartsFormatter(timeZone: string): Intl.DateTimeFormat {
+  return getCachedFormatter(cronPartsFormatterCache, timeZone, {
+    hourCycle: "h23",
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+    weekday: "short",
+  });
+}
+
+function getIsoOffsetFormatter(timeZone: string): Intl.DateTimeFormat {
+  return getCachedFormatter(isoOffsetFormatterCache, timeZone, {
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
 export function isValidIanaTimeZone(timeZone: string): boolean {
   const trimmed = timeZone.trim();
   if (!trimmed) {
     return false;
   }
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
+    getCronPartsFormatter(trimmed);
     return true;
   } catch {
     return false;
@@ -2519,16 +2570,7 @@ export function getCronDatePartsInTimeZone(date: Date, timeZone?: string): Simpl
       dow: date.getDay(),
     };
   }
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: trimmedTz,
-    hourCycle: "h23",
-    year: "numeric",
-    month: "numeric",
-    day: "numeric",
-    hour: "numeric",
-    minute: "numeric",
-    weekday: "short",
-  }).formatToParts(date);
+  const parts = getCronPartsFormatter(trimmedTz).formatToParts(date);
   let minute = 0;
   let hour = 0;
   let dom = 1;
@@ -2546,16 +2588,7 @@ export function getCronDatePartsInTimeZone(date: Date, timeZone?: string): Simpl
 
 export function formatIsoWithOffsetInTimeZone(ms: number, timeZone: string): string {
   const date = new Date(ms);
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    hourCycle: "h23",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  }).formatToParts(date);
+  const parts = getIsoOffsetFormatter(timeZone).formatToParts(date);
   let year = "1970";
   let month = "01";
   let day = "01";
@@ -2611,6 +2644,56 @@ export function matchesSimpleCron(expr: string, date: Date): boolean {
   return matchesSimpleCronParts(expr, getCronDatePartsInTimeZone(date));
 }
 
+interface SimpleCronMatcher {
+  minutes: boolean[];
+  hours: boolean[];
+  doms: boolean[];
+  months: boolean[];
+  dows: boolean[];
+}
+
+function buildCronFieldTable(field: string, min: number, max: number): boolean[] {
+  const table = Array.from<boolean>({ length: max + 1 }).fill(false);
+  for (let v = min; v <= max; v += 1) {
+    table[v] = matchCronField(field, v, min, max);
+  }
+  return table;
+}
+
+function parseSimpleCronMatcher(expr: string): SimpleCronMatcher | null {
+  const fields = expr.trim().split(/\s+/);
+  if (fields.length !== 5) {
+    return null;
+  }
+  const [minExpr, hourExpr, domExpr, monExpr, dowExpr] = fields;
+  if (!minExpr || !hourExpr || !domExpr || !monExpr || !dowExpr) {
+    return null;
+  }
+  const normalizedDowExpr = dowExpr.replace(/\b7\b/g, "0");
+  return {
+    minutes: buildCronFieldTable(minExpr, 0, 59),
+    hours: buildCronFieldTable(hourExpr, 0, 23),
+    doms: buildCronFieldTable(domExpr, 1, 31),
+    months: buildCronFieldTable(monExpr, 1, 12),
+    dows: buildCronFieldTable(normalizedDowExpr, 0, 6),
+  };
+}
+
+function findNextEnabledIndex(
+  table: readonly boolean[],
+  startExclusive: number,
+  max: number,
+): number {
+  for (let i = startExclusive + 1; i <= max; i += 1) {
+    if (table[i]) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+const CRON_NEXT_RUN_MAX_WINDOW_MS = 366 * 24 * 60 * 60_000;
+
 export function computeScheduleNextRunAt(
   schedule: Pick<BotSchedule, "kind" | "cronExpr" | "intervalMinutes" | "timezone">,
   options: { nowMs?: number; lastTriggerAt?: string | null } = {},
@@ -2626,14 +2709,130 @@ export function computeScheduleNextRunAt(
     if (!expr || !isValidSimpleCronExpr(expr)) {
       return null;
     }
+    const matcher = parseSimpleCronMatcher(expr);
+    if (!matcher) {
+      return null;
+    }
     const explicitTz = schedule.timezone?.trim() || undefined;
     const firstNextMinuteMs = Math.floor(nowMs / 60_000) * 60_000 + 60_000;
-    for (let step = 0; step < 10_080; step += 1) {
-      const candidateMs = firstNextMinuteMs + step * 60_000;
+    const endMs = firstNextMinuteMs + CRON_NEXT_RUN_MAX_WINDOW_MS;
+    let candidateMs = firstNextMinuteMs;
+
+    while (candidateMs < endMs) {
       const parts = getCronDatePartsInTimeZone(new Date(candidateMs), explicitTz);
-      if (matchesSimpleCronParts(expr, parts)) {
-        return formatIsoWithOffsetInTimeZone(candidateMs, effectiveTimeZone);
+
+      if (!matcher.months[parts.month]) {
+        if (parts.dom < 27) {
+          const jumpMs = candidateMs + (27 - parts.dom) * 86_400_000;
+          if (jumpMs < endMs) {
+            const jumpParts = getCronDatePartsInTimeZone(new Date(jumpMs), explicitTz);
+            if (jumpParts.month === parts.month) {
+              candidateMs = jumpMs;
+              continue;
+            }
+          }
+        }
+        const remMinutesInDay = (23 - parts.hour) * 60 + (60 - parts.minute);
+        const probeMs = candidateMs + remMinutesInDay * 60_000;
+        const probeParts = getCronDatePartsInTimeZone(new Date(probeMs), explicitTz);
+        const sameDay = probeParts.month === parts.month && probeParts.dom === parts.dom;
+        if (sameDay || (probeParts.hour === 0 && probeParts.minute === 0)) {
+          candidateMs = probeMs;
+        } else if (remMinutesInDay > 120) {
+          candidateMs += (remMinutesInDay - 120) * 60_000;
+        } else if (remMinutesInDay > 60) {
+          const hourStepMs = candidateMs + (60 - parts.minute) * 60_000;
+          const hourStepParts = getCronDatePartsInTimeZone(new Date(hourStepMs), explicitTz);
+          const hourSameDay =
+            hourStepParts.month === parts.month && hourStepParts.dom === parts.dom;
+          candidateMs = hourSameDay ? hourStepMs : candidateMs + 60_000;
+        } else {
+          candidateMs += 60_000;
+        }
+        continue;
       }
+
+      if (!matcher.doms[parts.dom] || !matcher.dows[parts.dow]) {
+        const remMinutesInDay = (23 - parts.hour) * 60 + (60 - parts.minute);
+        const probeMs = candidateMs + remMinutesInDay * 60_000;
+        const probeParts = getCronDatePartsInTimeZone(new Date(probeMs), explicitTz);
+        const sameDay = probeParts.month === parts.month && probeParts.dom === parts.dom;
+        if (sameDay || (probeParts.hour === 0 && probeParts.minute === 0)) {
+          candidateMs = probeMs;
+        } else if (remMinutesInDay > 120) {
+          candidateMs += (remMinutesInDay - 120) * 60_000;
+        } else if (remMinutesInDay > 60) {
+          const hourStepMs = candidateMs + (60 - parts.minute) * 60_000;
+          const hourStepParts = getCronDatePartsInTimeZone(new Date(hourStepMs), explicitTz);
+          const hourSameDay =
+            hourStepParts.month === parts.month && hourStepParts.dom === parts.dom;
+          candidateMs = hourSameDay ? hourStepMs : candidateMs + 60_000;
+        } else {
+          candidateMs += 60_000;
+        }
+        continue;
+      }
+
+      if (!matcher.hours[parts.hour]) {
+        const nextHour = findNextEnabledIndex(matcher.hours, parts.hour, 23);
+        const targetDeltaMin =
+          nextHour >= 0
+            ? (nextHour - parts.hour - 1) * 60 + (60 - parts.minute)
+            : (23 - parts.hour) * 60 + (60 - parts.minute);
+        const probeMs = candidateMs + targetDeltaMin * 60_000;
+        const probeParts = getCronDatePartsInTimeZone(new Date(probeMs), explicitTz);
+        const sameDay = probeParts.month === parts.month && probeParts.dom === parts.dom;
+        if (
+          (nextHour >= 0 && sameDay && probeParts.hour === nextHour && probeParts.minute === 0) ||
+          (nextHour < 0 && (sameDay || (probeParts.hour === 0 && probeParts.minute === 0)))
+        ) {
+          candidateMs = probeMs;
+        } else {
+          const hourStepMs = candidateMs + (60 - parts.minute) * 60_000;
+          const hourStepParts = getCronDatePartsInTimeZone(new Date(hourStepMs), explicitTz);
+          if (
+            hourStepParts.minute === 0 &&
+            (hourStepParts.hour === parts.hour || hourStepParts.hour === (parts.hour + 1) % 24)
+          ) {
+            candidateMs = hourStepMs;
+          } else {
+            candidateMs += 60_000;
+          }
+        }
+        continue;
+      }
+
+      if (!matcher.minutes[parts.minute]) {
+        const nextMin = findNextEnabledIndex(matcher.minutes, parts.minute, 59);
+        if (nextMin >= 0) {
+          const probeMs = candidateMs + (nextMin - parts.minute) * 60_000;
+          const probeParts = getCronDatePartsInTimeZone(new Date(probeMs), explicitTz);
+          if (
+            probeParts.month === parts.month &&
+            probeParts.dom === parts.dom &&
+            probeParts.hour === parts.hour &&
+            probeParts.minute === nextMin
+          ) {
+            candidateMs = probeMs;
+          } else {
+            candidateMs += 60_000;
+          }
+        } else {
+          const hourStepMs = candidateMs + (60 - parts.minute) * 60_000;
+          const hourStepParts = getCronDatePartsInTimeZone(new Date(hourStepMs), explicitTz);
+          if (
+            hourStepParts.minute === 0 &&
+            (hourStepParts.hour === parts.hour || hourStepParts.hour === (parts.hour + 1) % 24)
+          ) {
+            candidateMs = hourStepMs;
+          } else {
+            candidateMs += 60_000;
+          }
+        }
+        continue;
+      }
+
+      return formatIsoWithOffsetInTimeZone(candidateMs, effectiveTimeZone);
     }
     return null;
   }
@@ -2657,13 +2856,29 @@ function parseHHMMToMinutes(hhmm: string | undefined): number | null {
   return Number(m[1]) * 60 + Number(m[2]);
 }
 
-export function isWithinQuietHours(date: Date, startHHMM?: string, endHHMM?: string): boolean {
+export function isWithinQuietHours(
+  date: Date,
+  startHHMM?: string,
+  endHHMM?: string,
+  timeZone?: string,
+): boolean {
   const start = parseHHMMToMinutes(startHHMM);
   const end = parseHHMMToMinutes(endHHMM);
   if (start === null || end === null || start === end) {
     return false;
   }
-  const current = date.getHours() * 60 + date.getMinutes();
+  const trimmedTz = typeof timeZone === "string" ? timeZone.trim() : "";
+  let current: number;
+  if (trimmedTz) {
+    try {
+      const parts = getCronDatePartsInTimeZone(date, trimmedTz);
+      current = parts.hour * 60 + parts.minute;
+    } catch {
+      current = date.getHours() * 60 + date.getMinutes();
+    }
+  } else {
+    current = date.getHours() * 60 + date.getMinutes();
+  }
   if (start < end) {
     return current >= start && current < end;
   }

@@ -4,6 +4,7 @@ import type { PluginHookContext } from "@getpaseo/plugin/server";
 import {
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
   canMemberEditBot,
+  formatIsoWithOffsetInTimeZone,
   getCronDatePartsInTimeZone,
   isLegacyDefaultLearningPrompt,
   isProjectAllowedByGuardrails,
@@ -71,8 +72,22 @@ function formatLocalDate(nowMs: number): string {
   return `${year}-${month}-${day}`;
 }
 
-function formatMinuteKey(nowMs: number): string {
-  return new Date(nowMs).toISOString().slice(0, 16);
+function formatMinuteKey(nowMs: number, timeZone?: string): string {
+  const trimmedTz = typeof timeZone === "string" ? timeZone.trim() : "";
+  if (trimmedTz) {
+    try {
+      return formatIsoWithOffsetInTimeZone(nowMs, trimmedTz).slice(0, 16);
+    } catch {
+      // Fall back to host local wall-clock minute key
+    }
+  }
+  const d = new Date(nowMs);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  const hour = String(d.getHours()).padStart(2, "0");
+  const minute = String(d.getMinutes()).padStart(2, "0");
+  return `${year}-${month}-${day}T${hour}:${minute}`;
 }
 
 function collectEventProjectCandidates(
@@ -386,14 +401,14 @@ export class BotScheduler {
         return false;
       }
       const key = `${botId}:${schedule.id}`;
-      const minuteKey = formatMinuteKey(nowMs);
+      const minuteKey = formatMinuteKey(nowMs, schedule.timezone);
       if (this.lastCronMinuteByTrigger.get(key) === minuteKey) {
         return false;
       }
       const lastIso = this.memoryStore.getLastTriggerRunAt(botId, schedule.id);
       if (lastIso) {
         const lastMs = Date.parse(lastIso);
-        if (Number.isFinite(lastMs) && formatMinuteKey(lastMs) === minuteKey) {
+        if (Number.isFinite(lastMs) && formatMinuteKey(lastMs, schedule.timezone) === minuteKey) {
           return false;
         }
       }
@@ -442,7 +457,6 @@ export class BotScheduler {
     const bots = this.botStore.listBots();
     const nowDate = new Date(nowMs);
     const nowIso = nowDate.toISOString();
-    const minuteKey = formatMinuteKey(nowMs);
 
     for (const bot of bots) {
       for (const schedule of bot.schedules) {
@@ -455,10 +469,17 @@ export class BotScheduler {
         }
 
         if (schedule.kind === "cron") {
-          this.lastCronMinuteByTrigger.set(lockKey, minuteKey);
+          this.lastCronMinuteByTrigger.set(lockKey, formatMinuteKey(nowMs, schedule.timezone));
         }
 
-        if (isWithinQuietHours(nowDate, schedule.quietHoursStart, schedule.quietHoursEnd)) {
+        if (
+          isWithinQuietHours(
+            nowDate,
+            schedule.quietHoursStart,
+            schedule.quietHoursEnd,
+            schedule.timezone,
+          )
+        ) {
           const skipped: BotTriggerRunRecord = {
             runId: makeRunId(),
             botId: bot.id,
