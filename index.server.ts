@@ -994,12 +994,12 @@ export default function contribute(
     },
   });
 
-  // Background auto-seed on startup so host tea / Git accounts are pre-populated before first UI open
+  // Background auto-seed on startup so host gt / tea / Git accounts are pre-populated before first UI open
   const initialSeedReady = initialSettingsReady
     .then(() => secretStore.seedHostAccountsIfNeeded(cachedSettings.members))
     .catch(() => {});
 
-  // 1. Roster & Policy Status RPC (auto-seeds host tea logins when roster is empty and not removed)
+  // 1. Roster & Policy Status RPC (auto-seeds host gt / tea logins when roster is empty and not removed)
   server.handle(teamCollabRosterStatusRpc, async () => {
     await initialSettingsReady;
     const { discoveredAccounts } = await secretStore.seedHostAccountsIfNeeded(
@@ -1029,7 +1029,7 @@ export default function contribute(
     };
   });
 
-  // 1b. Sync Host Accounts RPC (imports selected or all unimported host tea / git-global accounts)
+  // 1b. Sync Host Accounts RPC (imports selected or all unimported host gt / tea / git-global accounts)
   server.handle(teamCollabSyncHostAccountsRpc, async (input, { paseo }) => {
     await initialSettingsReady;
     const synced = await secretStore.syncHostAccounts(input, cachedSettings.members);
@@ -1062,7 +1062,7 @@ export default function contribute(
 
   // 2. Member Upsert RPC (atomic profile + masked credentials + full workspace discovery & refresh)
   server.handle(teamCollabMemberUpsertRpc, async (input, { paseo }) => {
-    const updated = secretStore.upsertMember(input.member, input.credentials);
+    const updated = await secretStore.upsertMemberAsync(input.member, input.credentials);
     await attributionGuard.refreshMemberWorktrees(updated.id, paseo);
     const credFields: string[] = [];
     if (input.credentials) {
