@@ -97,6 +97,7 @@ export interface FederatedTriageResult {
   workspaceBotsByHost?: Map<string, Map<string, WorkspaceBotSummaryBrief>>;
   botCatalogByHost?: Map<string, readonly SidebarBotCatalogEntry[]>;
   actorKey?: string;
+  readerMemberId?: string | null;
 }
 
 export interface FederatedRecentTurnRecord extends RecentTurnRecord {
@@ -642,7 +643,7 @@ export async function fetchFederatedTriageSnapshot(
       const resolvedHostId = rawSnap.hostId || fallbackHostId;
       const resolvedLabel = options.hostLabels?.get(resolvedHostId) ?? resolvedHostId;
       const effectiveSnap =
-        rawSnap.unchanged && previousSnap
+        rawSnap.unchanged && canUseSinceRevision && previousSnap
           ? {
               ...previousSnap,
               revision: rawSnap.revision,
@@ -806,6 +807,7 @@ export async function fetchFederatedTriageSnapshot(
     workspaceBotsByHost,
     botCatalogByHost,
     actorKey: currentActorKey,
+    readerMemberId: currentActorKey || null,
   };
 }
 

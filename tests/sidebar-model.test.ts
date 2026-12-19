@@ -20,6 +20,7 @@ import {
   computeSidebarFilterSummary,
   computeToggleAllSectionsStoredIds,
   groupSidebarItems,
+  isMetaBotVisibleToActor,
   isWorkspaceRunning,
   makeWorkspaceKey,
   matchesQuickFilter,
@@ -2144,5 +2145,125 @@ describe("sidebar contracts & pure domain model", () => {
     expect(matchesSidebarSearch(wsActive, "bot:bot-a")).toBe(true);
     expect(matchesSidebarSearch(wsActive, "alpha")).toBe(true);
     expect(matchesSidebarSearch(wsActive, "bb")).toBe(true);
+  });
+
+  it("enforces fail-closed isMetaBotVisibleToActor and authoritative botCatalog gating in resolveWorkspaceBotAttribution (HIGH-1)", () => {
+    const missingScopeMeta = {
+      botId: "legacy-no-scope",
+      botName: "Legacy Bot",
+      dispatchedAt: "2026-12-01T08:00:00.000Z",
+      source: "dispatch" as const,
+    };
+    const personalMeta = {
+      botId: "alice-personal",
+      botName: "Alice Helper",
+      botScope: "personal" as const,
+      ownerMemberId: "alice",
+      dispatchedAt: "2026-12-01T08:00:00.000Z",
+      source: "create_workspace" as const,
+    };
+    const staleTeamMeta = {
+      botId: "narrowed-bot",
+      botName: "Narrowed Bot",
+      botShortName: "Nrw",
+      botScope: "team" as const,
+      ownerMemberId: "alice",
+      teamSlug: "release",
+      dispatchedAt: "2026-12-01T08:00:00.000Z",
+      source: "create_workspace" as const,
+    };
+    const openTeamMeta = {
+      botId: "open-team-bot",
+      botName: "Open Bot",
+      botScope: "team" as const,
+      ownerMemberId: "alice",
+      teamSlug: null,
+      dispatchedAt: "2026-12-01T08:00:00.000Z",
+      source: "dispatch" as const,
+    };
+
+    // Missing botScope always fails closed
+    expect(isMetaBotVisibleToActor(missingScopeMeta, "alice", ["release"])).toBe(false);
+    expect(isMetaBotVisibleToActor(personalMeta, null, [])).toBe(false);
+    expect(isMetaBotVisibleToActor(personalMeta, "bob", ["release"])).toBe(false);
+    expect(isMetaBotVisibleToActor(personalMeta, "alice", [])).toBe(true);
+    expect(isMetaBotVisibleToActor(staleTeamMeta, "bob", ["infra"])).toBe(false);
+    expect(isMetaBotVisibleToActor(staleTeamMeta, "carol", ["release"])).toBe(true);
+    expect(isMetaBotVisibleToActor(openTeamMeta, "bob", ["infra"])).toBe(true);
+
+    // team -> personal narrowed bot: stale metadata still claims botScope="team",
+    // but authoritative catalogKnown=true omits it -> teammate MUST NOT see it.
+    expect(
+      resolveWorkspaceBotAttribution({
+        owner: null,
+        metadataBot: staleTeamMeta,
+        serverBrief: null,
+        botCatalogById: new Map(),
+        catalogKnown: true,
+        actingMemberId: "carol",
+        actingMemberTeams: ["release"],
+      }),
+    ).toBeNull();
+
+    // Deleted private bot with stale metadata while catalogKnown=true -> dropped.
+    expect(
+      resolveWorkspaceBotAttribution({
+        owner: null,
+        metadataBot: personalMeta,
+        serverBrief: null,
+        botCatalogById: new Map(),
+        catalogKnown: true,
+        actingMemberId: "alice",
+        actingMemberTeams: ["release"],
+      }),
+    ).toBeNull();
+
+    // Live visible bot with bot_create_workspace-only (no tasks/serverBrief, present in botCatalog) -> visible.
+    const liveOnly = resolveWorkspaceBotAttribution({
+      owner: null,
+      metadataBot: staleTeamMeta,
+      serverBrief: null,
+      botCatalogById: new Map([
+        [
+          "narrowed-bot",
+          {
+            botId: "narrowed-bot",
+            name: "Narrowed Bot",
+            shortName: "Nrw",
+            scope: "team",
+            ownerMemberId: "alice",
+            teamSlug: "release",
+          },
+        ],
+      ]),
+      catalogKnown: true,
+      actingMemberId: "carol",
+      actingMemberTeams: ["release"],
+    });
+    expect(liveOnly?.primaryBotId).toBe("narrowed-bot");
+
+    // Legacy daemon (catalogKnown=false): falls back to fail-closed isMetaBotVisibleToActor.
+    expect(
+      resolveWorkspaceBotAttribution({
+        owner: null,
+        metadataBot: staleTeamMeta,
+        serverBrief: null,
+        botCatalogById: null,
+        catalogKnown: false,
+        actingMemberId: "carol",
+        actingMemberTeams: ["release"],
+      })?.primaryBotId,
+    ).toBe("narrowed-bot");
+    expect(
+      resolveWorkspaceBotAttribution({
+        owner: null,
+        metadataBot: missingScopeMeta,
+        serverBrief: null,
+        botCatalogById: null,
+        catalogKnown: false,
+        actingMemberId: "carol",
+        actingMemberTeams: ["release"],
+      }),
+    ).toBeNull();
   });
 });

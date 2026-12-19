@@ -2660,6 +2660,7 @@ function triageResultsEqual(
   if (!prev) return false;
   return (
     (prev.actorKey ?? "") === (next.actorKey ?? "") &&
+    (prev.readerMemberId ?? null) === (next.readerMemberId ?? null) &&
     deepJsonEqual(prev.hostStatuses, next.hostStatuses) &&
     deepJsonEqual(prev.counts, next.counts) &&
     deepJsonEqual(prev.items, next.items) &&
@@ -3020,6 +3021,73 @@ const projectAgentGroup = (ag: PluginAgentSnapshot) => {
   };
 };
 
+export function extractActorScopedHostBotMaps(params: {
+  teamHosts: readonly TeamCollabHostEntry[];
+  federatedTriage: FederatedTriageResult | null;
+  actingMemberId: string | null;
+}): {
+  workspaceBotsByHostAndWs: Map<string, Map<string, WorkspaceBotSummaryBrief>>;
+  botCatalogByHost: Map<string, readonly SidebarBotCatalogEntry[]>;
+  botCatalogByHostAndId: Map<string, Map<string, SidebarBotCatalogEntry>>;
+  botCatalogKnownByHost: Map<string, boolean>;
+} {
+  const actingMemberKey = (params.actingMemberId ?? "").trim().toLowerCase();
+  const normalizedActingMemberId = actingMemberKey || null;
+  const wsBotsMap = new Map<string, Map<string, WorkspaceBotSummaryBrief>>();
+  const catalogMap = new Map<string, readonly SidebarBotCatalogEntry[]>();
+  const catalogByIdMap = new Map<string, Map<string, SidebarBotCatalogEntry>>();
+  const catalogKnownMap = new Map<string, boolean>();
+
+  for (const entry of params.teamHosts) {
+    if (!entry.hostId || !entry.latestSnapshot) continue;
+    const snap = entry.latestSnapshot;
+    // HIGH-2: Strictly require latestSnapshotActorKey match; never reuse another actor's bots/catalog.
+    const snapshotActorMatches = entry.latestSnapshotActorKey === actingMemberKey;
+    if (snapshotActorMatches) {
+      if (snap.workspaceBots !== undefined) {
+        wsBotsMap.set(
+          entry.hostId,
+          new Map(snap.workspaceBots.map((item) => [item.workspaceId, item])),
+        );
+      }
+      if (snap.botCatalog !== undefined) {
+        catalogMap.set(entry.hostId, snap.botCatalog);
+        catalogByIdMap.set(
+          entry.hostId,
+          new Map(snap.botCatalog.map((item) => [item.botId, item])),
+        );
+        catalogKnownMap.set(entry.hostId, true);
+      }
+    } else if (snap.botCatalog !== undefined) {
+      // Host supports authoritative botCatalog, but cached snapshot is for a different actor:
+      // keep catalogKnown=true with empty maps so stale write-once metadata cannot flash.
+      catalogKnownMap.set(entry.hostId, true);
+    }
+  }
+
+  // HIGH-2: Only overlay federatedTriage bot data when readerMemberId strictly matches current actor.
+  if (
+    params.federatedTriage !== null &&
+    params.federatedTriage.readerMemberId === normalizedActingMemberId
+  ) {
+    for (const [hostId, hostBots] of params.federatedTriage.workspaceBotsByHost?.entries() ?? []) {
+      wsBotsMap.set(hostId, new Map(hostBots));
+    }
+    for (const [hostId, hostCatalog] of params.federatedTriage.botCatalogByHost?.entries() ?? []) {
+      catalogMap.set(hostId, hostCatalog);
+      catalogByIdMap.set(hostId, new Map(hostCatalog.map((item) => [item.botId, item])));
+      catalogKnownMap.set(hostId, true);
+    }
+  }
+
+  return {
+    workspaceBotsByHostAndWs: wsBotsMap,
+    botCatalogByHost: catalogMap,
+    botCatalogByHostAndId: catalogByIdMap,
+    botCatalogKnownByHost: catalogKnownMap,
+  };
+}
+
 export function useAggregatedSidebarWorkspaces(
   refreshIntervalMs = 30_000,
   actingMemberId: string | null = null,
@@ -3347,10 +3415,6 @@ export function useAggregatedSidebarWorkspaces(
     const guardMap = new Map<string, ReadonlyMap<string, WorkspaceGuardState>>();
     const handoffMap = new Map<string, Map<string, WorkspaceHandoffBrief>>();
     const wsBudgetMap = new Map<string, Map<string, BudgetStatusEntry>>();
-    const wsBotsMap = new Map<string, Map<string, WorkspaceBotSummaryBrief>>();
-    const catalogMap = new Map<string, readonly SidebarBotCatalogEntry[]>();
-    const catalogByIdMap = new Map<string, Map<string, SidebarBotCatalogEntry>>();
-    const catalogKnownMap = new Map<string, boolean>();
     const policyMap = new Map<string, TeamCollabPolicies>();
     const dedupedMembers = new Map<string, TeamMemberProfile>();
     const hostSavedViewLists: Array<readonly SavedSidebarView[]> = [];
@@ -3422,26 +3486,6 @@ export function useAggregatedSidebarWorkspaces(
       memberBudgetMap.set(entry.hostId, hostMemberBudgets);
       wsBudgetMap.set(entry.hostId, hostWsBudgets);
 
-      const snapshotActorMatches =
-        entry.latestSnapshotActorKey === undefined ||
-        entry.latestSnapshotActorKey === actingMemberKey;
-      if (snapshotActorMatches) {
-        if (snap.workspaceBots !== undefined) {
-          wsBotsMap.set(
-            entry.hostId,
-            new Map(snap.workspaceBots.map((item) => [item.workspaceId, item])),
-          );
-        }
-        if (snap.botCatalog !== undefined) {
-          catalogMap.set(entry.hostId, snap.botCatalog);
-          catalogByIdMap.set(
-            entry.hostId,
-            new Map(snap.botCatalog.map((item) => [item.botId, item])),
-          );
-          catalogKnownMap.set(entry.hostId, true);
-        }
-      }
-
       for (const m of snap.members) {
         if (m.enabled !== false && !dedupedMembers.has(m.id)) {
           dedupedMembers.set(m.id, m);
@@ -3490,18 +3534,11 @@ export function useAggregatedSidebarWorkspaces(
       }
     }
 
-    // Merge fresher triage workspaceBots & botCatalog strictly when actorKey matches
-    if (federatedTriage && (federatedTriage.actorKey ?? "") === actingMemberKey) {
-      for (const [hostId, hostBots] of federatedTriage.workspaceBotsByHost?.entries() ?? []) {
-        wsBotsMap.set(hostId, new Map(hostBots));
-      }
-      for (const [hostId, hostCatalog] of federatedTriage.botCatalogByHost?.entries() ?? []) {
-        catalogMap.set(hostId, hostCatalog);
-        catalogByIdMap.set(hostId, new Map(hostCatalog.map((item) => [item.botId, item])));
-        catalogKnownMap.set(hostId, true);
-      }
-    }
-
+    const scopedBots = extractActorScopedHostBotMaps({
+      teamHosts,
+      federatedTriage,
+      actingMemberId,
+    });
     const localCachedViews = readSavedViewsCachePure();
     const nextMergedSavedViews = pruneSavedViewsToLimit(
       mergeSavedViewsAcrossHosts([localCachedViews, ...hostSavedViewLists]),
@@ -3527,27 +3564,15 @@ export function useAggregatedSidebarWorkspaces(
       guardByHostAndWs: guardMap,
       handoffByHostAndWs: handoffMap,
       wsBudgetByHostAndWs: wsBudgetMap,
-      workspaceBotsByHostAndWs: wsBotsMap,
-      botCatalogByHost: catalogMap,
-      botCatalogByHostAndId: catalogByIdMap,
-      botCatalogKnownByHost: catalogKnownMap,
+      workspaceBotsByHostAndWs: scopedBots.workspaceBotsByHostAndWs,
+      botCatalogByHost: scopedBots.botCatalogByHost,
+      botCatalogByHostAndId: scopedBots.botCatalogByHostAndId,
+      botCatalogKnownByHost: scopedBots.botCatalogKnownByHost,
       policiesByHost: policyMap,
       allEnabledMembers: sortedEnabledMembers,
       primaryHostEntry: primary,
     };
-  }, [
-    actingMemberKey,
-    federatedTriage?.actorKey,
-    federatedTriage?.botCatalogByHost,
-    federatedTriage?.budgetStatuses,
-    federatedTriage?.handoffs,
-    federatedTriage?.workspaceBotsByHost,
-    federatedTriage?.workspaceInteractions,
-    localHostIds,
-    onlineHostSet,
-    optimisticVer,
-    teamHosts,
-  ]);
+  }, [actingMemberId, federatedTriage, localHostIds, onlineHostSet, optimisticVer, teamHosts]);
 
   useEffect(() => {
     const currentCached = ensureSavedViewsCacheHydrated();

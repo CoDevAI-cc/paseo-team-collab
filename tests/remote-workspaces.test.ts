@@ -13,6 +13,7 @@ import {
   configureRemoteWorkspacesForTests,
   deriveFallbackGuardState,
   dismissMergedPrPrompt,
+  extractActorScopedHostBotMaps,
   getRemoteWorkspacesDebugSnapshotForTests,
   reconcileModuleMergedPrPrompts,
   reconcileWorkspaceTriageSummary,
@@ -34,6 +35,7 @@ import {
   type RemoteWorkspaceSubscriptionObserver,
 } from "../client/remote-workspaces.js";
 import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
+import { fetchFederatedTriageSnapshot } from "../client/federated-observability.js";
 import { makeWorkspaceKey } from "../shared/sidebar-model.js";
 import { classifyBatchArchiveCandidate } from "../shared/batch-archive.js";
 import {
@@ -2744,6 +2746,17 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
       },
       botCatalogById: new Map([
         [
+          "release-bot",
+          {
+            botId: "release-bot",
+            name: "Release Bot",
+            shortName: "Rel",
+            scope: "team",
+            ownerMemberId: "alice",
+            teamSlug: "release",
+          },
+        ],
+        [
           "qa-bot",
           {
             botId: "qa-bot",
@@ -2854,6 +2867,197 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
       await act(async () => {
         renderer?.unmount();
       });
+      reg.dispose();
+    }
+  });
+
+  it("HIGH-2 blocks cross-actor leakage when latestSnapshot is pending or federatedTriage lags a frame", async () => {
+    const aliceHostSnap = {
+      hostId: "srv_iso",
+      members: [],
+      policies: { ...DEFAULT_TEAM_COLLAB_SETTINGS },
+      memberToday: [],
+      workspaceUsage: [],
+      workspaceGuards: [],
+      workspaceBots: [
+        {
+          workspaceId: "ws_priv",
+          participants: [
+            {
+              botId: "alice-secret-bot",
+              botName: "Alice Secret",
+              hasActiveAgent: true,
+              activeAgentLastActivityAt: "2026-12-01T10:00:00.000Z",
+              hasActiveTask: false,
+              activeTaskUpdatedAt: null,
+              firstSeenAt: "2026-12-01T09:00:00.000Z",
+              lastActivityAt: "2026-12-01T10:00:00.000Z",
+              isDeleted: false,
+            },
+          ],
+        },
+      ],
+      botCatalog: [
+        {
+          botId: "alice-secret-bot",
+          name: "Alice Secret",
+          scope: "personal" as const,
+          ownerMemberId: "alice",
+        },
+      ],
+      labelColors: [],
+      savedViews: [],
+      memberPrefs: [],
+    };
+    const reg = registerTeamCollabHost({
+      hostId: "srv_iso",
+      latestSnapshot: aliceHostSnap,
+      latestSnapshotActorKey: "alice",
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      assignWorkspace: async (wsId) => ({
+        workspaceId: wsId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => aliceHostSnap,
+      fetchTriageSnapshot: async (input) => ({
+        hostId: "srv_iso",
+        revision: "rev_2",
+        unchanged: true,
+        generatedAt: "2026-12-01T10:01:00.000Z",
+        readerKey: input?.readerKey ?? "member:bob",
+        monitorActive: true,
+        items: [],
+        handoffs: [],
+        cacheWarmth: [],
+        budgetStatuses: [],
+        counts: {
+          permission: 0,
+          question: 0,
+          error: 0,
+          liveIssue: 0,
+          handoff: 0,
+          unread: 0,
+          running: 0,
+          delegatedRunning: 0,
+          totalActionable: 0,
+        },
+      }),
+    });
+
+    try {
+      const laggingTriage = {
+        items: [],
+        handoffs: [],
+        cacheWarmth: [],
+        budgetStatuses: [],
+        counts: {
+          permission: 0,
+          question: 0,
+          error: 0,
+          liveIssue: 0,
+          handoff: 0,
+          unread: 0,
+          running: 0,
+          delegatedRunning: 0,
+          totalActionable: 0,
+        },
+        hostStatuses: [],
+        degradedHosts: [],
+        snapshotsByHost: new Map(),
+        workspaceBotsByHost: new Map([
+          ["srv_iso", new Map([["ws_priv", aliceHostSnap.workspaceBots[0]!]])],
+        ]),
+        botCatalogByHost: new Map([["srv_iso", aliceHostSnap.botCatalog]]),
+        readerMemberId: "alice",
+      };
+
+      // Switched to bob before latestSnapshot returns and while federatedTriage lags 1 frame on alice
+      const bobMaps = extractActorScopedHostBotMaps({
+        teamHosts: [reg.entry],
+        federatedTriage: laggingTriage,
+        actingMemberId: "bob",
+      });
+      expect(bobMaps.workspaceBotsByHostAndWs.size).toBe(0);
+      expect(bobMaps.botCatalogByHost.size).toBe(0);
+      expect(bobMaps.botCatalogKnownByHost.get("srv_iso")).toBe(true);
+
+      const bobItem = buildSidebarWorkspaceItem({
+        hostId: "srv_iso",
+        workspaceId: "ws_priv",
+        hostName: "iso",
+        teamCollabEnabledOnHost: true,
+        projected: null,
+        liveRemote: makeWorkspaceEntry("ws_priv", {
+          metadata: {
+            [TEAM_COLLAB_DISPATCHED_BOT_META_KEY]: {
+              botId: "alice-secret-bot",
+              botName: "Alice Secret",
+              botScope: "team",
+              ownerMemberId: "alice",
+              teamSlug: "release",
+              dispatchedAt: "2026-12-01T08:00:00.000Z",
+              source: "create_workspace",
+            },
+          },
+        }),
+        projectNameOverride: "app",
+        agentInfo: null,
+        usage: null,
+        hostPolicies: { ...DEFAULT_TEAM_COLLAB_SETTINGS },
+        baseGuard: null,
+        baseTriage: null,
+        wsHandoff: null,
+        wsBudget: null,
+        serverBotBrief: bobMaps.workspaceBotsByHostAndWs.get("srv_iso")?.get("ws_priv") ?? null,
+        botCatalogById: bobMaps.botCatalogByHostAndId.get("srv_iso") ?? null,
+        botCatalogKnown: bobMaps.botCatalogKnownByHost.get("srv_iso") ?? false,
+        actingMemberId: "bob",
+        actingMemberTeams: ["release"],
+        pinned: false,
+      });
+      expect(bobItem.botAttribution).toBeNull();
+
+      // Anonymous view MUST NOT accept a triage frame missing readerMemberId
+      const anonMaps = extractActorScopedHostBotMaps({
+        teamHosts: [reg.entry],
+        federatedTriage: { ...laggingTriage, readerMemberId: undefined },
+        actingMemberId: null,
+      });
+      expect(anonMaps.workspaceBotsByHostAndWs.size).toBe(0);
+      expect(anonMaps.botCatalogByHost.size).toBe(0);
+
+      // fetchFederatedTriageSnapshot never reuses mismatched previousSnap even when unchanged=true
+      const triageRes = await fetchFederatedTriageSnapshot({
+        hosts: [reg.entry],
+        memberId: "bob",
+        previousByHost: new Map([
+          [
+            "srv_iso",
+            {
+              hostId: "srv_iso",
+              revision: "rev_1",
+              unchanged: false,
+              generatedAt: "2026-12-01T10:00:00.000Z",
+              readerKey: "member:alice",
+              monitorActive: true,
+              items: [],
+              handoffs: [],
+              cacheWarmth: [],
+              budgetStatuses: [],
+              workspaceBots: aliceHostSnap.workspaceBots,
+              botCatalog: aliceHostSnap.botCatalog,
+              counts: laggingTriage.counts,
+            },
+          ],
+        ]),
+      });
+      expect(triageRes.readerMemberId).toBe("bob");
+      expect(triageRes.workspaceBotsByHost?.size ?? 0).toBe(0);
+      expect(triageRes.botCatalogByHost?.size ?? 0).toBe(0);
+    } finally {
       reg.dispose();
     }
   });

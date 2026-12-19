@@ -359,6 +359,33 @@ function parseIsoTimeMs(iso: string | null | undefined): number {
   return Number.isFinite(ms) && ms > 0 ? ms : 0;
 }
 
+export function isMetaBotVisibleToActor(
+  metaBot: WorkspaceDispatchedBotMetadata,
+  actingMemberId: string | null | undefined,
+  actingMemberTeams?: readonly string[] | ReadonlySet<string> | null,
+): boolean {
+  if (!metaBot.botScope) {
+    return false;
+  }
+  const actor = typeof actingMemberId === "string" ? actingMemberId.trim().toLowerCase() : "";
+  if (metaBot.botScope === "personal") {
+    const owner =
+      typeof metaBot.ownerMemberId === "string" ? metaBot.ownerMemberId.trim().toLowerCase() : "";
+    return Boolean(actor && owner && owner === actor);
+  }
+  const teamsArray = actingMemberTeams ? Array.from(actingMemberTeams) : [];
+  return canMemberViewBot(
+    {
+      scope: "team",
+      ownerMemberId: metaBot.ownerMemberId ?? "",
+      teamSlug: metaBot.teamSlug ?? null,
+      maintainerMemberIds: [],
+    },
+    actingMemberId ?? null,
+    teamsArray,
+  );
+}
+
 export function resolveWorkspaceBotAttribution(params: {
   owner: WorkspaceOwnerMetadata | null | undefined;
   metadataBot?: WorkspaceDispatchedBotMetadata | null;
@@ -400,39 +427,33 @@ export function resolveWorkspaceBotAttribution(params: {
   let visibleMetaBot: WorkspaceDispatchedBotMetadata | null = null;
   if (metadataBot) {
     const catalogEntry = botCatalogById?.get(metadataBot.botId) ?? null;
-    if (catalogEntry) {
-      if (
-        canMemberViewBot(
-          {
-            scope: catalogEntry.scope,
-            ownerMemberId: catalogEntry.ownerMemberId,
-            teamSlug: catalogEntry.teamSlug ?? null,
-            maintainerMemberIds: catalogEntry.maintainerMemberIds ?? [],
-          },
-          actingMemberId ?? null,
-          teamsArray,
-        )
-      ) {
+    if (catalogKnown) {
+      // Server catalog is authoritative: only accept metadataBot if it is currently visible
+      // in botCatalog (live bot, including bot_create_workspace-only) or in serverBrief
+      // (deleted bot already verified against bot_tombstones). Never fall back to stale metadata.
+      if (catalogEntry) {
+        if (
+          canMemberViewBot(
+            {
+              scope: catalogEntry.scope,
+              ownerMemberId: catalogEntry.ownerMemberId,
+              teamSlug: catalogEntry.teamSlug ?? null,
+              maintainerMemberIds: catalogEntry.maintainerMemberIds ?? [],
+            },
+            actingMemberId ?? null,
+            teamsArray,
+          )
+        ) {
+          visibleMetaBot = metadataBot;
+        }
+      } else if (serverBotIds.has(metadataBot.botId)) {
         visibleMetaBot = metadataBot;
       }
     } else if (serverBotIds.has(metadataBot.botId)) {
       visibleMetaBot = metadataBot;
-    } else if (metadataBot.botScope) {
-      const allowed = canMemberViewBot(
-        {
-          scope: metadataBot.botScope,
-          ownerMemberId: metadataBot.ownerMemberId ?? "",
-          teamSlug: metadataBot.teamSlug ?? null,
-          maintainerMemberIds: [],
-        },
-        actingMemberId ?? null,
-        teamsArray,
-      );
-      if (allowed) {
-        visibleMetaBot = metadataBot;
-      }
+    } else if (isMetaBotVisibleToActor(metadataBot, actingMemberId, teamsArray)) {
+      visibleMetaBot = metadataBot;
     }
-    // Legacy metadata without botScope and absent from both botCatalog and serverBrief fails closed.
   }
 
   const mergedById = new Map<string, SidebarWorkspaceBotParticipant>();

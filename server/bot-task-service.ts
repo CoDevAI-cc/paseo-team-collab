@@ -2744,7 +2744,6 @@ export class BotTaskService {
     botCatalog: SidebarBotCatalogEntry[];
   }> {
     const actorMemberId = params.actorMemberId ?? null;
-    const actorNormalized = (actorMemberId ?? "").trim().toLowerCase();
     const actorTeams = this.resolveMemberTeams(actorMemberId);
 
     const allBots = this.botStore.listBots();
@@ -2787,7 +2786,7 @@ export class BotTaskService {
       activeAgentLastActivityAt: string | null;
       hasActiveTask: boolean;
       activeTaskUpdatedAt: string | null;
-      hasRequesterMatch: boolean;
+      metadataOnly: boolean;
     };
 
     const byWorkspace = new Map<string, Map<string, BotAgg>>();
@@ -2817,7 +2816,12 @@ export class BotTaskService {
       return candidate > current ? candidate : current;
     };
 
-    const getOrCreateAgg = (wsId: string, botId: string, seedIso: string): BotAgg => {
+    const getOrCreateAgg = (
+      wsId: string,
+      botId: string,
+      seedIso: string,
+      metadataOnly = false,
+    ): BotAgg => {
       let botMap = byWorkspace.get(wsId);
       if (!botMap) {
         botMap = new Map<string, BotAgg>();
@@ -2833,9 +2837,11 @@ export class BotTaskService {
           activeAgentLastActivityAt: null,
           hasActiveTask: false,
           activeTaskUpdatedAt: null,
-          hasRequesterMatch: false,
+          metadataOnly,
         };
         botMap.set(botId, agg);
+      } else if (!metadataOnly) {
+        agg.metadataOnly = false;
       }
       if (!liveBotsById.has(botId)) {
         missingBotIds.add(botId);
@@ -2863,14 +2869,6 @@ export class BotTaskService {
       if (isBotTaskActiveStatus(row.taskStatus)) {
         agg.hasActiveTask = true;
         agg.activeTaskUpdatedAt = pickLater(agg.activeTaskUpdatedAt, row.taskUpdatedAt);
-      }
-
-      if (
-        actorNormalized.length > 0 &&
-        row.requesterKind === "member" &&
-        (row.requesterId ?? "").trim().toLowerCase() === actorNormalized
-      ) {
-        agg.hasRequesterMatch = true;
       }
 
       if (row.kind === "agent" && liveMap !== null) {
@@ -2927,6 +2925,17 @@ export class BotTaskService {
         agg.hasActiveAgent = true;
         agg.activeAgentLastActivityAt = pickLater(agg.activeAgentLastActivityAt, d.updatedAt);
       }
+    }
+
+    // HIGH-1: Seed deleted bots referenced only via bot_create_workspace metadata so authorized
+    // tombstones can be emitted cleanly while unauthorized/unproven ones stay fail-closed.
+    for (const [wsId, wsEntry] of params.workspacesById?.entries() ?? []) {
+      if (wsIdSet && !wsIdSet.has(wsId)) continue;
+      const wsMetaBot = parseWorkspaceDispatchedBotMetadata(wsEntry.metadata);
+      if (!wsMetaBot) continue;
+      if (liveBotsById.has(wsMetaBot.botId)) continue;
+      if (byWorkspace.get(wsId)?.has(wsMetaBot.botId)) continue;
+      getOrCreateAgg(wsId, wsMetaBot.botId, wsMetaBot.dispatchedAt, true);
     }
 
     const tombstones =
@@ -2994,7 +3003,7 @@ export class BotTaskService {
           continue;
         }
 
-        if (wsMetaBot && wsMetaBot.botId === agg.botId && wsMetaBot.botScope) {
+        if (!agg.metadataOnly && wsMetaBot && wsMetaBot.botId === agg.botId && wsMetaBot.botScope) {
           const allowed = canMemberViewBot(
             {
               scope: wsMetaBot.botScope,
@@ -3020,27 +3029,9 @@ export class BotTaskService {
             lastActivityAt: agg.lastActivityAt,
             isDeleted: true,
           });
-          continue;
         }
-
-        if (actorNormalized.length > 0 && agg.hasRequesterMatch) {
-          participants.push({
-            botId: agg.botId,
-            ...(wsMetaBot?.botId === agg.botId && wsMetaBot.botName
-              ? { botName: wsMetaBot.botName }
-              : {}),
-            ...(wsMetaBot?.botId === agg.botId && wsMetaBot.botShortName
-              ? { botShortName: wsMetaBot.botShortName }
-              : {}),
-            hasActiveAgent: agg.hasActiveAgent,
-            activeAgentLastActivityAt: agg.activeAgentLastActivityAt,
-            hasActiveTask: agg.hasActiveTask,
-            activeTaskUpdatedAt: agg.activeTaskUpdatedAt,
-            firstSeenAt: agg.firstSeenAt,
-            lastActivityAt: agg.lastActivityAt,
-            isDeleted: true,
-          });
-        }
+        // Strictly fail-closed (HIGH-3): never infer visibility from requesterKind === "member"
+        // or from metadataOnly deleted bots lacking a tombstone record.
       }
 
       if (participants.length === 0) continue;

@@ -4120,16 +4120,23 @@ export class BotMemoryStore {
     if (this.closed) return map;
     if (botIds && botIds.length === 0) return map;
 
-    let rows: Record<string, unknown>[];
+    const WORKSPACE_BOT_SQL_BATCH_SIZE = 400;
+    const rows: Record<string, unknown>[] = [];
     if (botIds && botIds.length > 0) {
       const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
       if (unique.length === 0) return map;
-      const placeholders = unique.map(() => "?").join(", ");
-      rows = this.db
-        .prepare(`SELECT * FROM bot_tombstones WHERE bot_id IN (${placeholders})`)
-        .all(...unique) as Record<string, unknown>[];
+      for (let i = 0; i < unique.length; i += WORKSPACE_BOT_SQL_BATCH_SIZE) {
+        const chunk = unique.slice(i, i + WORKSPACE_BOT_SQL_BATCH_SIZE);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const batchRows = this.db
+          .prepare(`SELECT * FROM bot_tombstones WHERE bot_id IN (${placeholders})`)
+          .all(...chunk) as Record<string, unknown>[];
+        rows.push(...batchRows);
+      }
     } else {
-      rows = this.db.prepare(`SELECT * FROM bot_tombstones`).all() as Record<string, unknown>[];
+      rows.push(
+        ...(this.db.prepare(`SELECT * FROM bot_tombstones`).all() as Record<string, unknown>[]),
+      );
     }
 
     for (const row of rows) {
@@ -4178,39 +4185,7 @@ export class BotMemoryStore {
       return { taskLinks: [], dispatches: [] };
     }
 
-    const linkWhereParts = [
-      `((l.workspace_id IS NOT NULL AND TRIM(l.workspace_id) <> '') OR l.kind = 'workspace' OR l.kind = 'agent')`,
-    ];
-    const linkParams: string[] = [];
-    if (filterIds && filterIds.length > 0) {
-      const placeholders = filterIds.map(() => "?").join(", ");
-      linkWhereParts.push(
-        `(COALESCE(NULLIF(TRIM(l.workspace_id), ''), CASE WHEN l.kind = 'workspace' THEN l.target_id END) IN (${placeholders}) OR (l.kind = 'agent' AND (l.workspace_id IS NULL OR TRIM(l.workspace_id) = '')))`,
-      );
-      linkParams.push(...filterIds);
-    }
-
-    const rawLinks = this.db
-      .prepare(
-        `SELECT
-           l.kind,
-           l.target_id,
-           COALESCE(NULLIF(TRIM(l.workspace_id), ''), CASE WHEN l.kind = 'workspace' THEN l.target_id END) AS resolved_workspace_id,
-           l.created_at AS link_created_at,
-           t.task_id,
-           t.owner_bot_id,
-           t.status AS task_status,
-           t.requester_kind,
-           t.requester_id,
-           t.created_at AS task_created_at,
-           t.updated_at AS task_updated_at
-         FROM bot_task_links l
-         INNER JOIN bot_tasks t ON t.task_id = l.task_id
-         WHERE ${linkWhereParts.join(" AND ")}`,
-      )
-      .all(...linkParams) as Record<string, unknown>[];
-
-    const taskLinks: WorkspaceBotTaskLinkActivityRow[] = rawLinks.map((row) => {
+    const mapRawTaskLinkRow = (row: Record<string, unknown>): WorkspaceBotTaskLinkActivityRow => {
       const resolvedRaw = row.resolved_workspace_id;
       const reqKindRaw = String(row.requester_kind ?? "member");
       const requesterKind: BotTaskRequesterKind =
@@ -4243,25 +4218,9 @@ export class BotMemoryStore {
         taskCreatedAt: String(row.task_created_at ?? ""),
         taskUpdatedAt: String(row.task_updated_at ?? ""),
       };
-    });
+    };
 
-    const dispatchWhereParts = [`workspace_id IS NOT NULL AND TRIM(workspace_id) <> ''`];
-    const dispatchParams: string[] = [];
-    if (filterIds && filterIds.length > 0) {
-      const placeholders = filterIds.map(() => "?").join(", ");
-      dispatchWhereParts.push(`workspace_id IN (${placeholders})`);
-      dispatchParams.push(...filterIds);
-    }
-
-    const rawDispatches = this.db
-      .prepare(
-        `SELECT dispatch_id, source_bot_id, target_agent_id, workspace_id, status, created_at, updated_at, completed_at
-         FROM bot_dispatches
-         WHERE ${dispatchWhereParts.join(" AND ")}`,
-      )
-      .all(...dispatchParams) as Record<string, unknown>[];
-
-    const dispatches: WorkspaceBotDispatchActivityRow[] = rawDispatches.map((row) => {
+    const mapRawDispatchRow = (row: Record<string, unknown>): WorkspaceBotDispatchActivityRow => {
       const statusRaw = String(row.status ?? "running");
       const status: BotDispatchStatus =
         statusRaw === "completed" ||
@@ -4280,7 +4239,118 @@ export class BotMemoryStore {
         updatedAt: String(row.updated_at ?? ""),
         completedAt: typeof row.completed_at === "string" ? row.completed_at : null,
       };
-    });
+    };
+
+    const WORKSPACE_BOT_SQL_BATCH_SIZE = 400;
+    const taskLinks: WorkspaceBotTaskLinkActivityRow[] = [];
+    const dispatches: WorkspaceBotDispatchActivityRow[] = [];
+    const seenLinkIds = new Set<string>();
+
+    if (filterIds && filterIds.length > 0) {
+      for (let i = 0; i < filterIds.length; i += WORKSPACE_BOT_SQL_BATCH_SIZE) {
+        const chunk = filterIds.slice(i, i + WORKSPACE_BOT_SQL_BATCH_SIZE);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const includeAgentNullBranch = i === 0;
+        const rawLinks = this.db
+          .prepare(
+            `WITH matched_links(link_id) AS (
+               SELECT link_id FROM bot_task_links
+               WHERE workspace_id IN (${placeholders})
+               UNION ALL
+               SELECT link_id FROM bot_task_links
+               WHERE kind = 'workspace'
+                 AND target_id IN (${placeholders})
+                 AND (workspace_id IS NULL OR TRIM(workspace_id) = '')
+               ${
+                 includeAgentNullBranch
+                   ? "UNION ALL SELECT link_id FROM bot_task_links WHERE kind = 'agent' AND (workspace_id IS NULL OR TRIM(workspace_id) = '')"
+                   : ""
+               }
+             )
+             SELECT
+               l.link_id,
+               l.kind,
+               l.target_id,
+               COALESCE(NULLIF(TRIM(l.workspace_id), ''), CASE WHEN l.kind = 'workspace' THEN l.target_id END) AS resolved_workspace_id,
+               l.created_at AS link_created_at,
+               t.task_id,
+               t.owner_bot_id,
+               t.status AS task_status,
+               t.requester_kind,
+               t.requester_id,
+               t.created_at AS task_created_at,
+               t.updated_at AS task_updated_at
+             FROM (SELECT DISTINCT link_id FROM matched_links) m
+             INNER JOIN bot_task_links l ON l.link_id = m.link_id
+             INNER JOIN bot_tasks t ON t.task_id = l.task_id`,
+          )
+          .all(...chunk, ...chunk) as Record<string, unknown>[];
+
+        for (const row of rawLinks) {
+          const linkId = String(row.link_id ?? "");
+          if (seenLinkIds.has(linkId)) continue;
+          seenLinkIds.add(linkId);
+          taskLinks.push(mapRawTaskLinkRow(row));
+        }
+
+        const rawDispatches = this.db
+          .prepare(
+            `SELECT dispatch_id, source_bot_id, target_agent_id, workspace_id, status, created_at, updated_at, completed_at
+             FROM bot_dispatches
+             WHERE workspace_id IN (${placeholders})`,
+          )
+          .all(...chunk) as Record<string, unknown>[];
+        for (const row of rawDispatches) {
+          dispatches.push(mapRawDispatchRow(row));
+        }
+      }
+      return { taskLinks, dispatches };
+    }
+
+    const rawLinks = this.db
+      .prepare(
+        `WITH matched_links(link_id) AS (
+           SELECT link_id FROM bot_task_links
+           WHERE workspace_id IS NOT NULL AND TRIM(workspace_id) <> ''
+           UNION ALL
+           SELECT link_id FROM bot_task_links
+           WHERE kind = 'workspace' AND (workspace_id IS NULL OR TRIM(workspace_id) = '')
+           UNION ALL
+           SELECT link_id FROM bot_task_links
+           WHERE kind = 'agent' AND (workspace_id IS NULL OR TRIM(workspace_id) = '')
+         )
+         SELECT
+           l.link_id,
+           l.kind,
+           l.target_id,
+           COALESCE(NULLIF(TRIM(l.workspace_id), ''), CASE WHEN l.kind = 'workspace' THEN l.target_id END) AS resolved_workspace_id,
+           l.created_at AS link_created_at,
+           t.task_id,
+           t.owner_bot_id,
+           t.status AS task_status,
+           t.requester_kind,
+           t.requester_id,
+           t.created_at AS task_created_at,
+           t.updated_at AS task_updated_at
+         FROM (SELECT DISTINCT link_id FROM matched_links) m
+         INNER JOIN bot_task_links l ON l.link_id = m.link_id
+         INNER JOIN bot_tasks t ON t.task_id = l.task_id`,
+      )
+      .all() as Record<string, unknown>[];
+    for (const row of rawLinks) {
+      taskLinks.push(mapRawTaskLinkRow(row));
+    }
+
+    const rawDispatches = this.db
+      .prepare(
+        `SELECT dispatch_id, source_bot_id, target_agent_id, workspace_id, status, created_at, updated_at, completed_at
+         FROM bot_dispatches
+         WHERE workspace_id IS NOT NULL AND TRIM(workspace_id) <> ''`,
+      )
+      .all() as Record<string, unknown>[];
+    for (const row of rawDispatches) {
+      dispatches.push(mapRawDispatchRow(row));
+    }
 
     return { taskLinks, dispatches };
   }

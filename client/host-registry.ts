@@ -628,7 +628,10 @@ export interface TeamCollabHostRegistration {
   readonly instanceId: string;
   readonly entry: TeamCollabHostEntry;
   setHostId(hostId: string | null): void;
-  setLatestSnapshot(snapshot: TeamCollabSidebarSnapshotOutput | null): void;
+  setLatestSnapshot(
+    snapshot: TeamCollabSidebarSnapshotOutput | null,
+    options?: { actorMemberId?: string | null },
+  ): void;
   dispose(): void;
 }
 
@@ -1449,7 +1452,10 @@ export function registerTeamCollabHost(
       clearHostCrossHostCapability(state, nextHostId);
       rebuildAndEmitHostSnapshot(state);
     },
-    setLatestSnapshot(snapshot: TeamCollabSidebarSnapshotOutput | null) {
+    setLatestSnapshot(
+      snapshot: TeamCollabSidebarSnapshotOutput | null,
+      options?: { actorMemberId?: string | null },
+    ) {
       if (disposed) {
         return;
       }
@@ -1458,6 +1464,18 @@ export function registerTeamCollabHost(
         entry.hostId = snapshot.hostId;
         clearHostCrossHostCapability(state, snapshot.hostId);
         changed = true;
+      }
+      if (snapshot === null) {
+        if (entry.latestSnapshotActorKey !== null) {
+          entry.latestSnapshotActorKey = null;
+          changed = true;
+        }
+      } else if (options?.actorMemberId !== undefined) {
+        const nextActorKey = (options.actorMemberId ?? "").trim().toLowerCase();
+        if (entry.latestSnapshotActorKey !== nextActorKey) {
+          entry.latestSnapshotActorKey = nextActorKey;
+          changed = true;
+        }
       }
       if (!snapshotsEqual(entry.latestSnapshot, snapshot)) {
         entry.latestSnapshot = snapshot;
