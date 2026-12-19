@@ -39,6 +39,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
 import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
+import * as messagesModule from "../client/messages.js";
 import { getSidebarPreferences, resetSidebarPreferencesForTests } from "../client/web.js";
 import { buildShowcaseBotTaskFlow, buildShowcaseBotTopology } from "../preview/showcase.js";
 import {
@@ -75,6 +76,18 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     const layout = { compact: false, platform: "web" as const, width: 1280, height: 820 } as never;
     const host = { id: "mac-studio-01", label: "mac-studio-01" } as never;
     const navigation = { openAgent: vi.fn(), openWorkspace: vi.fn() } as never;
+    const focusBannerCalls: Array<Record<string, unknown> | undefined> = [];
+    const origUseTranslation = messagesModule.useTeamCollabTranslation;
+    vi.spyOn(messagesModule, "useTeamCollabTranslation").mockImplementation(() => {
+      const res = origUseTranslation();
+      const wrappedT = ((key: string, params?: Record<string, unknown>) => {
+        if (key === "botGraph.focusActiveBanner") {
+          focusBannerCalls.push(params);
+        }
+        return (res.t as (k: string, p?: Record<string, unknown>) => string)(key, params);
+      }) as typeof res.t;
+      return { ...res, t: wrappedT };
+    });
 
     let tree!: TestRenderer.ReactTestRenderer;
     await act(async () => {
@@ -103,6 +116,13 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     const topologyCanvas = findByTestIdUnique(tree.root, "bot-topology-canvas");
     expect(topologyCanvas).toBeDefined();
     expect(tree.root.findAll((n) => n.type === "svg").length).toBeGreaterThanOrEqual(1);
+    const topoText = collectTextContent(topologyCanvas).join(" ");
+    expect(topoText).not.toContain("waiting_permission");
+    expect(topoText).not.toContain("in_progress");
+    expect(topoText).not.toContain("needs_input");
+    expect(topoText).toContain("botGraph.runtimeStatusWaitingPermission");
+    expect(topoText).toContain("botGraph.runtimeStatusRunning");
+    expect(topoText).toContain("botGraph.runtimeStatusIdle");
 
     // +3 archived badge exists & clicking opens archived agents in detail drawer
     const archivedBtn = findByTestIdUnique(tree.root, "graph-archived-ws:ws-apple-pay");
@@ -138,7 +158,49 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       await flush();
     });
     const drawerWithPerm = findByTestIdUnique(tree.root, "bot-graph-detail-drawer");
-    expect(collectTextContent(drawerWithPerm).join(" ")).toContain("Run Safari Pay smoke");
+    const permDrawerText = collectTextContent(drawerWithPerm).join(" ");
+    expect(permDrawerText).toContain("Run Safari Pay smoke");
+    expect(permDrawerText).not.toContain("waiting_permission");
+    expect(permDrawerText).not.toContain("ag-pay-verify");
+
+    // Click workspace node -> drawer localizes active/archived agent runtime status
+    const wsBtn = findByTestIdUnique(tree.root, "graph-node-ws:ws-apple-pay");
+    await act(async () => {
+      (wsBtn.props as { onPress: () => void }).onPress();
+      await flush();
+    });
+    const wsDrawerText = collectTextContent(
+      findByTestIdUnique(tree.root, "bot-graph-detail-drawer"),
+    ).join(" ");
+    expect(wsDrawerText).not.toContain("waiting_permission");
+    expect(wsDrawerText).not.toContain("in_progress");
+
+    // Click edge -> drawer localizes edge item kind and status
+    const activeEdgeBtn = findByTestIdUnique(
+      tree.root,
+      "graph-edge-bot_bot_active:release-conductor->qa-triage",
+    );
+    await act(async () => {
+      (activeEdgeBtn.props as { onPress: () => void }).onPress();
+      await flush();
+    });
+    const edgeDrawerText = collectTextContent(
+      findByTestIdUnique(tree.root, "bot-graph-detail-drawer"),
+    ).join(" ");
+    expect(edgeDrawerText).not.toContain("in_progress");
+    expect(edgeDrawerText).not.toContain("waiting_permission");
+
+    // Click qa-triage bot -> drawer localizes bot status
+    const qaBotBtn = findByTestIdUnique(tree.root, "graph-node-bot:qa-triage");
+    await act(async () => {
+      (qaBotBtn.props as { onPress: () => void }).onPress();
+      await flush();
+    });
+    const qaDrawerText = collectTextContent(
+      findByTestIdUnique(tree.root, "bot-graph-detail-drawer"),
+    ).join(" ");
+    expect(qaDrawerText).not.toContain("waiting_permission");
+    expect(qaDrawerText).toContain("botGraph.runtimeStatusWaitingPermission");
 
     // Click conductor bot -> drawer lists active root task -> click View Task Flow
     const botNodeBtn = findByTestIdUnique(tree.root, "graph-node-bot:release-conductor");
@@ -175,8 +237,16 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       await flush();
     });
 
-    expect(findByTestIdUnique(tree.root, "bot-topology-canvas")).toBeDefined();
+    const topoAfterLocate = findByTestIdUnique(tree.root, "bot-topology-canvas");
+    expect(topoAfterLocate).toBeDefined();
     expect(findByTestIdUnique(tree.root, "bot-topology-clear-focus-btn")).toBeDefined();
+    const screenTextAfterLocate = collectTextContent(
+      findByTestIdUnique(tree.root, "bot-graph-screen"),
+    ).join(" ");
+    expect(focusBannerCalls.at(-1)).toEqual({
+      target: "Verify v2.4 Apple Pay checkout cutover & smoke suite",
+    });
+    expect(screenTextAfterLocate).not.toContain("tsk_checkout_cutover");
   });
 
   it("renders valid showcase topology & task flow payloads cleanly", () => {

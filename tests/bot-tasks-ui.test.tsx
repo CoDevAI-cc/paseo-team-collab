@@ -57,6 +57,7 @@ import {
 import {
   capturePlatformAndWindow,
   collectNativeViolations,
+  findAllByTestIdUnique,
   restorePlatformAndWindow,
   SAMPLE_BOT_SUMMARY,
   setPlatformOs,
@@ -212,10 +213,11 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     }
     expect(collectNativeViolations(renderer!.root)).toEqual([]);
 
-    // Collapsed by default: detail view not mounted
+    // Collapsed by default: detail view not mounted and raw task ID hidden
     expect(
       renderer!.root.findAll((n) => n.props?.testID === "bot-task-timeline-detail-tsk_card_1"),
     ).toHaveLength(0);
+    expect(collectText(renderer!.root)).not.toContain("tsk_card_1");
 
     // Click toggle Pressable -> reveals details
     await act(async () => {
@@ -359,6 +361,9 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     });
 
     // Switch filter immediately BEFORE slow call #1 settles
+    expect(
+      panelRenderer!.root.findAll((n) => n.props?.testID === "bot-tasks-filter-blocked_waiting"),
+    ).toHaveLength(0);
     const driftFilterBtn = panelRenderer!.root.find(
       (n) => n.props?.testID === "bot-tasks-filter-drift",
     );
@@ -397,6 +402,23 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       panelRenderer!.root.findAll((n) => n.props?.testID === "bot-task-item-tsk_deps"),
     ).toHaveLength(0);
 
+    // Raw task IDs hidden and search box hidden when <= 5 tasks
+    expect(collectText(panelRenderer!.root)).not.toContain("tsk_drift");
+    expect(
+      panelRenderer!.root.findAll((n) => n.props?.testID === "bot-tasks-search-input"),
+    ).toHaveLength(0);
+
+    // Drift card exposes ONLY Mark Done + View Thread + more menu trigger (no blocked/dispatch outside menu)
+    expect(
+      panelRenderer!.root.findAll((n) => n.props?.testID === "bot-task-drift-blocked-tsk_drift"),
+    ).toHaveLength(0);
+    expect(
+      panelRenderer!.root.findAll((n) => n.props?.testID === "bot-task-dispatch-btn-tsk_drift"),
+    ).toHaveLength(0);
+    expect(findAllByTestIdUnique(panelRenderer!.root, "bot-task-more-btn-tsk_drift")).toHaveLength(
+      1,
+    );
+
     // Test drift quick actions: Mark Done + Open Thread
     const openThreadBtn = panelRenderer!.root.find(
       (n) => n.props?.testID === "bot-task-open-thread-tsk_drift",
@@ -420,7 +442,7 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       }),
     );
 
-    // Switch back to active filter and test Dispatch two-step force confirm on unmet dependencies
+    // Switch back to active filter and verify no raw IDs, <= 5 hides search, and inline more menu is mutually exclusive
     const activeFilterBtn = panelRenderer!.root.find(
       (n) => n.props?.testID === "bot-tasks-filter-active",
     );
@@ -428,6 +450,61 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       activeFilterBtn.props.onPress();
     });
     await flushUi();
+    expect(collectText(panelRenderer!.root)).not.toContain("tsk_drift");
+    expect(collectText(panelRenderer!.root)).not.toContain("tsk_deps");
+    expect(
+      panelRenderer!.root.findAll((n) => n.props?.testID === "bot-tasks-search-input"),
+    ).toHaveLength(0);
+
+    // Open inline more menu on tsk_deps
+    await act(async () => {
+      panelRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-more-btn-tsk_deps")
+        .props.onPress();
+    });
+    expect(findAllByTestIdUnique(panelRenderer!.root, "bot-task-more-menu-tsk_deps")).toHaveLength(
+      1,
+    );
+    expect(findAllByTestIdUnique(panelRenderer!.root, "bot-task-edit-btn-tsk_deps")).toHaveLength(
+      1,
+    );
+    expect(findAllByTestIdUnique(panelRenderer!.root, "bot-task-flow-btn-tsk_deps")).toHaveLength(
+      1,
+    );
+    expect(
+      findAllByTestIdUnique(panelRenderer!.root, "bot-task-menu-done-btn-tsk_deps"),
+    ).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(panelRenderer!.root, "bot-task-menu-blocked-btn-tsk_deps"),
+    ).toHaveLength(1);
+    expect(findAllByTestIdUnique(panelRenderer!.root, "bot-task-cancel-btn-tsk_deps")).toHaveLength(
+      1,
+    );
+
+    // Zero nested <Pressable> even when inline menu is open
+    for (const p of panelRenderer!.root.findAll((n) => n.type === Pressable)) {
+      expect(p.findAll((n) => n !== p && n.type === Pressable)).toHaveLength(0);
+    }
+
+    // Opening more menu on tsk_drift closes tsk_deps menu (single-card mutual exclusion)
+    await act(async () => {
+      panelRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-more-btn-tsk_drift")
+        .props.onPress();
+    });
+    expect(
+      panelRenderer!.root.findAll((n) => n.props?.testID === "bot-task-more-menu-tsk_deps"),
+    ).toHaveLength(0);
+    expect(findAllByTestIdUnique(panelRenderer!.root, "bot-task-more-menu-tsk_drift")).toHaveLength(
+      1,
+    );
+    await act(async () => {
+      panelRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-more-btn-tsk_drift")
+        .props.onPress();
+    });
+
+    // Test Dispatch two-step force confirm on unmet dependencies
     const dispatchBtn = panelRenderer!.root.find(
       (n) => n.props?.testID === "bot-task-dispatch-btn-tsk_deps",
     );
@@ -451,22 +528,7 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     );
     expect(switchedThreads).toContain("thr_exec");
 
-    // Search debounce test
-    vi.useFakeTimers();
-    const searchInput = panelRenderer!.root.find(
-      (n) => n.props?.testID === "bot-tasks-search-input",
-    );
-    await act(async () => {
-      searchInput.props.onChangeText("Smoke");
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(220);
-    });
-    await flushUi();
-    expect(listCalls.some((c) => c.search === "Smoke")).toBe(true);
-    vi.useRealTimers();
-
-    // Read-only view omits ALL mutation controls
+    // Read-only view omits ALL mutation controls (including inside more menu) while keeping View Task Flow
     await act(async () => {
       panelRenderer!.update(
         <BotTasksPanel
@@ -486,17 +548,268 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       panelRenderer!.root.findAll((n) => n.props?.testID === "bot-task-dispatch-btn-tsk_deps"),
     ).toHaveLength(0);
     expect(
+      panelRenderer!.root.findAll((n) => n.props?.testID === "bot-task-drift-done-tsk_drift"),
+    ).toHaveLength(0);
+    await act(async () => {
+      panelRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-more-btn-tsk_deps")
+        .props.onPress();
+    });
+    expect(
       panelRenderer!.root.findAll((n) => n.props?.testID === "bot-task-edit-btn-tsk_deps"),
     ).toHaveLength(0);
     expect(
-      panelRenderer!.root.findAll((n) => n.props?.testID === "bot-task-drift-done-tsk_drift"),
+      panelRenderer!.root.findAll((n) => n.props?.testID === "bot-task-menu-done-btn-tsk_deps"),
     ).toHaveLength(0);
+    expect(
+      panelRenderer!.root.findAll((n) => n.props?.testID === "bot-task-menu-blocked-btn-tsk_deps"),
+    ).toHaveLength(0);
+    expect(
+      panelRenderer!.root.findAll((n) => n.props?.testID === "bot-task-cancel-btn-tsk_deps"),
+    ).toHaveLength(0);
+    expect(findAllByTestIdUnique(panelRenderer!.root, "bot-task-flow-btn-tsk_deps")).toHaveLength(
+      1,
+    );
+    void listCalls;
   });
 
-  it("submits create as pending and passes explicit null when clearing nullable fields in BotTaskEditorModal", async () => {
+  it("shows search box only when > 5 tasks or searching, handles friendly empty onboarding, and selects status-specific primary actions", async () => {
+    setPlatformOs("ios");
+    const listCalls: Array<Record<string, unknown>> = [];
+    const sixTasks: BotTaskRecord[] = Array.from({ length: 6 }, (_, i) =>
+      makeTask({
+        taskId: `tsk_many_${i + 1}`,
+        title: `Release Task ${i + 1}`,
+        status: i === 0 ? "in_progress" : "pending",
+        sourceThreadId: i === 0 ? "thr_1" : null,
+      }),
+    );
+
+    const modeBox = { kind: "six" as "six" | "empty" | "statuses" };
+    const statusTasks: BotTaskRecord[] = [
+      makeTask({
+        taskId: "tsk_ip_thread",
+        title: "In Progress With Thread",
+        status: "in_progress",
+        sourceThreadId: "thr_ip",
+        blockedReason: "Should stay hidden while in_progress",
+      }),
+      makeTask({
+        taskId: "tsk_ip_no_thread",
+        title: "In Progress Without Thread",
+        status: "in_progress",
+        sourceThreadId: null,
+      }),
+      makeTask({
+        taskId: "tsk_blocked_visible",
+        title: "Blocked Task",
+        status: "blocked",
+        sourceThreadId: null,
+        blockedReason: "Waiting for DBA review",
+      }),
+      makeTask({
+        taskId: "tsk_done_closed",
+        title: "Finished Task",
+        status: "done",
+        sourceThreadId: "thr_done",
+      }),
+    ];
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBotTasks: async (input) => {
+          listCalls.push((input ?? {}) as Record<string, unknown>);
+          if (modeBox.kind === "empty") {
+            return {
+              hostId: "m4",
+              tasks: [],
+              counts: {
+                total: 0,
+                active: 0,
+                pending: 0,
+                inProgress: 0,
+                waiting: 0,
+                blocked: 0,
+                done: 0,
+                cancelled: 0,
+                driftAlert: 0,
+              },
+              nextCursor: null,
+            };
+          }
+          if (modeBox.kind === "statuses") {
+            return {
+              hostId: "m4",
+              tasks: statusTasks,
+              counts: {
+                total: 4,
+                active: 3,
+                pending: 0,
+                inProgress: 2,
+                waiting: 0,
+                blocked: 1,
+                done: 1,
+                cancelled: 0,
+                driftAlert: 0,
+              },
+              nextCursor: null,
+            };
+          }
+          const q = typeof input?.search === "string" ? input.search.trim() : "";
+          const filtered = q ? sixTasks.filter((t) => t.title.includes(q)) : sixTasks;
+          return {
+            hostId: "m4",
+            tasks: filtered,
+            counts: {
+              total: 6,
+              active: 6,
+              pending: 5,
+              inProgress: 1,
+              waiting: 0,
+              blocked: 0,
+              done: 0,
+              cancelled: 0,
+              driftAlert: 0,
+            },
+            nextCursor: null,
+          };
+        },
+        updateBotTask: async (input) => ({
+          ok: true,
+          task: makeTask({ taskId: input.taskId, status: input.status ?? "done" }),
+        }),
+        createBotTask: async (input) => ({
+          ok: true,
+          task: makeTask({ taskId: "tsk_created_empty", title: input.title }),
+        }),
+      }),
+    );
+
+    const switchedThreads: string[] = [];
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+          onSwitchToThread={(tid) => switchedThreads.push(tid)}
+        />,
+      );
+    });
+    await flushUi();
+
+    // 1. > 5 tasks shows search input and keeps it visible when search narrows results to 1
+    expect(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-search-input")).toHaveLength(1);
+    vi.useFakeTimers();
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-search-input")
+        .props.onChangeText("Task 2");
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(220);
+    });
+    await flushUi();
+    vi.useRealTimers();
+    expect(listCalls.some((c) => c.search === "Task 2")).toBe(true);
+    expect(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-search-input")).toHaveLength(1);
+    await act(async () => {
+      panelRenderer.unmount();
+    });
+
+    // 2. Empty active state renders onboarding copy + Add a To-Do + Graph button
+    modeBox.kind = "empty";
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+        />,
+      );
+    });
+    await flushUi();
+    const onboarding = panelRenderer.root.find(
+      (n) => n.props?.testID === "bot-tasks-empty-onboarding",
+    );
+    expect(collectText(onboarding)).toContain("bots.tasksEmptyActive");
+    expect(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-empty-new-btn")).toHaveLength(1);
+    expect(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-empty-graph-btn")).toHaveLength(1);
+    await act(async () => {
+      panelRenderer.unmount();
+    });
+
+    // 3. Status-specific primary buttons and conditional blockedReason
+    modeBox.kind = "statuses";
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+          onSwitchToThread={(tid) => switchedThreads.push(tid)}
+        />,
+      );
+    });
+    await flushUi();
+
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-open-thread-tsk_ip_thread"),
+    ).toHaveLength(1);
+    const inProgressCard = findAllByTestIdUnique(
+      panelRenderer.root,
+      "bot-task-item-tsk_ip_thread",
+    )[0]!;
+    expect(collectText(inProgressCard)).not.toContain("bots.tasksBlockedLabel");
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-primary-done-tsk_ip_no_thread"),
+    ).toHaveLength(1);
+    const blockedCard = findAllByTestIdUnique(
+      panelRenderer.root,
+      "bot-task-item-tsk_blocked_visible",
+    )[0]!;
+    expect(collectText(blockedCard)).toContain("bots.tasksBlockedLabel");
+
+    // Done card has no primary button outside more menu; Reopen lives inside more menu
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-open-thread-tsk_done_closed"),
+    ).toHaveLength(0);
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-primary-done-tsk_done_closed"),
+    ).toHaveLength(0);
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-task-more-btn-tsk_done_closed")
+        .props.onPress();
+    });
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-reopen-btn-tsk_done_closed"),
+    ).toHaveLength(1);
+
+    await act(async () => {
+      panelRenderer.unmount();
+    });
+    reg.dispose();
+  });
+
+  it("folds Advanced options by default, preserves untouched fields on edit, sends explicit null on clear, and supports Save & Dispatch create flow", async () => {
     setPlatformOs("ios");
     const createCalls: Array<Record<string, unknown>> = [];
     const updateCalls: Array<Record<string, unknown>> = [];
+    const dispatchCalls: Array<Record<string, unknown>> = [];
+    const onSavedCalls: Array<{
+      task: BotTaskRecord;
+      meta?: { dispatchedThreadId?: string | null };
+    }> = [];
+    const onOpenChangeCalls: boolean[] = [];
+    let failDispatch = false;
 
     const secBot = { ...SAMPLE_BOT_SUMMARY.bot, id: "sec-bot", name: "Security Bot" };
     const reg = registerTeamCollabHost(
@@ -507,30 +820,49 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
         }),
         createBotTask: async (input) => {
           createCalls.push(input as unknown as Record<string, unknown>);
-          return { ok: true, task: makeTask({ taskId: "tsk_new_1", title: input.title }) };
+          return {
+            ok: true,
+            task: makeTask({ taskId: `tsk_new_${createCalls.length}`, title: input.title }),
+          };
         },
         updateBotTask: async (input) => {
           updateCalls.push(input as unknown as Record<string, unknown>);
           return { ok: true, task: makeTask({ taskId: input.taskId }) };
         },
+        dispatchBotTask: async (input) => {
+          dispatchCalls.push(input as unknown as Record<string, unknown>);
+          if (failDispatch) {
+            throw new Error("Bot queue unavailable");
+          }
+          return {
+            ok: true,
+            task: makeTask({ taskId: input.taskId, status: "in_progress" }),
+            threadId: "thr_dispatched_1",
+            agentId: "ag_bot_1",
+          };
+        },
       }),
     );
 
-    // 1. Create mode defaults status = "pending"
+    // 1. Create mode: Advanced options collapsed by default, Save as To-Do submits status = "pending"
     let modalRenderer: TestRenderer.ReactTestRenderer;
     await act(async () => {
       modalRenderer = TestRenderer.create(
         <BotTaskEditorModal
           open
-          onOpenChange={() => {}}
+          onOpenChange={(next) => onOpenChangeCalls.push(next)}
           theme={TEST_THEME}
           hostEntry={reg.entry}
           bot={SAMPLE_BOT_SUMMARY.bot}
           actorMemberId="jerry"
+          onSaved={(task, meta) => onSavedCalls.push({ task, meta })}
         />,
       );
     });
     await flushUi();
+    expect(
+      modalRenderer!.root.findAll((n) => n.props?.testID === "bot-task-editor-advanced-section"),
+    ).toHaveLength(0);
     expect(
       modalRenderer!.root.findAll((n) => n.props?.testID === "bot-task-editor-status-pending"),
     ).toHaveLength(0);
@@ -553,14 +885,124 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
         ownerBotId: "conductor-1",
       }),
     );
+    expect(dispatchCalls).toHaveLength(0);
 
-    // 2. Edit mode: clear blockedReason, openspecRef, parentTaskId and reassign ownerBotId -> explicit null sent
+    // 1b. Create mode: Save & Dispatch happy path
+    await act(async () => {
+      modalRenderer!.update(
+        <BotTaskEditorModal
+          open={false}
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+        />,
+      );
+    });
+    await act(async () => {
+      modalRenderer!.update(
+        <BotTaskEditorModal
+          open
+          onOpenChange={(next) => onOpenChangeCalls.push(next)}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          sourceThreadId="thr_src"
+          onSaved={(task, meta) => onSavedCalls.push({ task, meta })}
+        />,
+      );
+    });
+    await flushUi();
+    await act(async () => {
+      modalRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-editor-title-input")
+        .props.onChangeText("Create And Run");
+    });
+    await act(async () => {
+      await modalRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-editor-submit-dispatch-btn")
+        .props.onPress();
+    });
+    await flushUi();
+    expect(dispatchCalls[0]).toEqual(
+      expect.objectContaining({
+        taskId: "tsk_new_2",
+        threadId: "thr_src",
+        ignoreDependencies: false,
+      }),
+    );
+    expect(onSavedCalls.at(-1)?.meta).toEqual({ dispatchedThreadId: "thr_dispatched_1" });
+
+    // 1c. Create mode: Save & Dispatch partial failure still notifies onSaved and closes modal
+    failDispatch = true;
+    onOpenChangeCalls.length = 0;
+    await act(async () => {
+      modalRenderer!.update(
+        <BotTaskEditorModal
+          open={false}
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+        />,
+      );
+    });
+    await act(async () => {
+      modalRenderer!.update(
+        <BotTaskEditorModal
+          open
+          onOpenChange={(next) => onOpenChangeCalls.push(next)}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          onSaved={(task, meta) => onSavedCalls.push({ task, meta })}
+        />,
+      );
+    });
+    await flushUi();
+    await act(async () => {
+      modalRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-editor-title-input")
+        .props.onChangeText("Create Dispatch Fail");
+    });
+    await act(async () => {
+      await modalRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-editor-submit-dispatch-btn")
+        .props.onPress();
+    });
+    await flushUi();
+    expect(toastMocks.error).toHaveBeenCalled();
+    expect(onSavedCalls.at(-1)?.task.taskId).toBe("tsk_new_3");
+    expect(onOpenChangeCalls).toContain(false);
+
+    // 2. Edit mode: Advanced options collapsed by default, raw taskId hidden; editing only title omits untouched advanced fields
     const editingTask = makeTask({
       taskId: "tsk_edit_1",
+      title: "Original Edit Title",
       status: "blocked",
+      priority: "high",
       parentTaskId: "tsk_parent",
+      dependsOn: ["tsk_dep_a"],
       blockedReason: "Waiting approval",
       openspecRef: "feat-alpha",
+      acceptanceCriteria: ["Passes CI"],
+    });
+    await act(async () => {
+      modalRenderer!.update(
+        <BotTaskEditorModal
+          open={false}
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          editingTask={editingTask}
+        />,
+      );
     });
     await act(async () => {
       modalRenderer!.update(
@@ -576,6 +1018,46 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       );
     });
     await flushUi();
+    expect(
+      modalRenderer!.root.findAll((n) => n.props?.testID === "bot-task-editor-advanced-section"),
+    ).toHaveLength(0);
+    expect(collectText(modalRenderer!.root)).not.toContain("tsk_edit_1");
+
+    await act(async () => {
+      modalRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-editor-title-input")
+        .props.onChangeText("Renamed Only");
+    });
+    await act(async () => {
+      await modalRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-editor-submit-btn")
+        .props.onPress();
+    });
+    await flushUi();
+    expect(updateCalls[0]).toEqual({
+      actorMemberId: "jerry",
+      taskId: "tsk_edit_1",
+      title: "Renamed Only",
+      summary: editingTask.summary,
+    });
+    expect("parentTaskId" in updateCalls[0]!).toBe(false);
+    expect("blockedReason" in updateCalls[0]!).toBe(false);
+    expect("openspecRef" in updateCalls[0]!).toBe(false);
+    expect("dependsOn" in updateCalls[0]!).toBe(false);
+    expect("acceptanceCriteria" in updateCalls[0]!).toBe(false);
+    expect("status" in updateCalls[0]!).toBe(false);
+    expect("priority" in updateCalls[0]!).toBe(false);
+    expect("ownerBotId" in updateCalls[0]!).toBe(false);
+
+    // 3. Expand Advanced -> reveals read-only Task ID; clearing nullable fields sends explicit null
+    await act(async () => {
+      modalRenderer!.root
+        .find((n) => n.props?.testID === "bot-task-editor-advanced-toggle")
+        .props.onPress();
+    });
+    expect(
+      collectText(modalRenderer!.root.find((n) => n.props?.testID === "bot-task-editor-task-id")),
+    ).toContain("tsk_edit_1");
 
     await act(async () => {
       modalRenderer!.root
@@ -601,7 +1083,7 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     });
     await flushUi();
 
-    expect(updateCalls[0]).toEqual(
+    expect(updateCalls[1]).toEqual(
       expect.objectContaining({
         taskId: "tsk_edit_1",
         status: "in_progress",

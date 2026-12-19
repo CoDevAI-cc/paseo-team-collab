@@ -2801,4 +2801,139 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       reg.dispose();
     }
   });
+
+  it("hides raw tsk_ task IDs in BotWorkbenchScreen default Tasks inspector panel", async () => {
+    setPlatformOs("ios");
+    resetSidebarPreferencesForTests();
+    updateSidebarPreferences({ botWorkbenchInspectorOpen: true });
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "m4",
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => ({ found: true, summary: SAMPLE_BOT_SUMMARY }),
+      readBotBrain: async () => ({
+        hostId: "m4",
+        bot: SAMPLE_BOT_SUMMARY.bot,
+        canEdit: true,
+        soulMarkdown: "# Soul",
+        coreMemoryMarkdown: "",
+        coreMemoryBytes: 0,
+        memoryDocs: [],
+        mcpTemplates: [],
+        configuredSecretKeys: [],
+        skills: [],
+        evolutionProposals: [],
+        threads: SAMPLE_BOT_SUMMARY.threads,
+        archivedThreads: [],
+        recentRuns: [],
+      }),
+      listBotTasks: async () => ({
+        hostId: "m4",
+        tasks: [
+          {
+            taskId: "tsk_hidden_wb_1",
+            rootTaskId: "tsk_hidden_wb_1",
+            parentTaskId: null,
+            title: "Ship clean task card",
+            summary: "No machine IDs on screen",
+            status: "pending",
+            priority: "normal",
+            ownerBotId: SAMPLE_BOT_SUMMARY.bot.id,
+            ownerBotName: SAMPLE_BOT_SUMMARY.bot.name,
+            requesterKind: "member",
+            requesterId: "jerry",
+            sourceThreadId: "thr_1",
+            sourceAgentId: "ag_bot_1",
+            sourceScheduleId: null,
+            sourceTriggerRunId: null,
+            openspecRef: null,
+            blockedReason: null,
+            acceptanceCriteria: [],
+            autoCreated: false,
+            autoCreateSource: null,
+            startedAt: null,
+            completedAt: null,
+            createdAt: "2026-12-18T08:00:00.000Z",
+            updatedAt: "2026-12-18T09:00:00.000Z",
+            dependsOn: [],
+            unmetDependencies: [],
+            links: [],
+            deliverables: [],
+            executionSummary: {
+              activeCount: 0,
+              terminalCount: 0,
+              failedCount: 0,
+              lastTerminalAt: null,
+              links: [],
+            },
+            driftState: "none",
+            driftReason: null,
+          },
+        ],
+        counts: {
+          total: 1,
+          active: 1,
+          pending: 1,
+          inProgress: 0,
+          waiting: 0,
+          blocked: 0,
+          done: 0,
+          cancelled: 0,
+          driftAlert: 0,
+        },
+        nextCursor: null,
+      }),
+    });
+
+    const collectText = (node: ReactTestInstance): string =>
+      node.children
+        .map((child) => (typeof child === "string" ? child : collectText(child)))
+        .join(" ");
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: false, width: 1280, height: 800, platform: "ios" } as never}
+            host={{ id: "m4", label: "m4" } as never}
+            params={{ hostId: "m4", botId: "conductor-1", actorMemberId: "jerry" }}
+            navigation={{ openWorkspace: () => {}, openAgent: () => {} } as never}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 25));
+      });
+      const panel = renderer!.root.find((n) => n.props?.testID === "bot-tasks-panel");
+      const text = collectText(panel);
+      expect(text).toContain("Ship clean task card");
+      expect(text).not.toContain("tsk_hidden_wb_1");
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
+      resetSidebarPreferencesForTests();
+      reg.dispose();
+    }
+  });
 });
