@@ -2716,6 +2716,11 @@ export class BotRuntime {
             }
             return revived;
           }
+          const current = this.memoryStore.getThread(existingRow.threadId);
+          if (current && !current.archivedAt) {
+            this.memoryStore.setThreadDelegationSettled(current.threadId, null);
+            return this.memoryStore.getThread(current.threadId) ?? current;
+          }
         }
       }
 

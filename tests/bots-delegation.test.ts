@@ -3662,7 +3662,58 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         .find((t) => !beforeFail2.has(t.threadId));
       expect(archivedAfterFail2?.archivedReason).toBe("auto_stale");
       refSpy.mockRestore();
+
+      // 4b. new_thread failure in ensureTaskForDelegation archives newly created empty thread
+      ensureSpy.mockRejectedValueOnce(new Error("Bind boom on new_thread"));
+      const beforeNewFail = new Set(memoryStore.listThreads(opsBot.id).map((t) => t.threadId));
+      const newFailRes = await botDelegateTool.execute(
+        { botId: opsBot.id, task: "Fail bind new_thread", threadMode: "new_thread", mode: "async" },
+        botCtx,
+      );
+      expect(newFailRes.isError).toBe(true);
+      const afterNewFail = memoryStore.listThreads(opsBot.id).map((t) => t.threadId);
+      expect(afterNewFail.filter((id) => !beforeNewFail.has(id))).toHaveLength(0);
+      const archivedNewFail = memoryStore
+        .listArchivedThreads(opsBot.id)
+        .find((t) => !beforeNewFail.has(t.threadId));
+      expect(archivedNewFail?.archivedReason).toBe("paseo_archived");
+
+      // 4c. Existing taskId (preallocatedTaskId === null) failure must NOT archive the task thread; retry reuses it
+      const existingOpsTask = memoryStore.createTask({
+        title: "Existing ops task rollback guard",
+        ownerBotId: opsBot.id,
+        requesterKind: "bot",
+        requesterId: `bot:${ctoBot.id}`,
+      });
+      const existingTaskThreadId = computeTaskDelegationThreadId(opsBot.id, existingOpsTask.taskId);
+      ensureSpy.mockRejectedValueOnce(new Error("Transient bind error on existing task"));
+      const existFailRes = await botDelegateTool.execute(
+        {
+          botId: opsBot.id,
+          task: "First try fails binding",
+          taskId: existingOpsTask.taskId,
+          mode: "async",
+        },
+        botCtx,
+      );
+      expect(existFailRes.isError).toBe(true);
+      expect(existFailRes.text).toContain("Transient bind error on existing task");
+      expect(memoryStore.getThread(existingTaskThreadId)?.archivedAt).toBeNull();
       ensureSpy.mockRestore();
+
+      const existRetryRes = await botDelegateTool.execute(
+        {
+          botId: opsBot.id,
+          task: "Retry reuses existing task thread",
+          taskId: existingOpsTask.taskId,
+          mode: "async",
+        },
+        botCtx,
+      );
+      expect(existRetryRes.isError).not.toBe(true);
+      expect((existRetryRes.structuredContent as { threadId?: string }).threadId).toBe(
+        existingTaskThreadId,
+      );
 
       // 5. Human agent default reuse_caller, explicit taskId -> per_task, explicit reuse_caller & new_thread
       const humanCaller: MockAgentState = {
@@ -3849,6 +3900,233 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         expect(nt1Sc.threadId).not.toBe(nt2Sc.threadId);
       } finally {
         noTaskCoord.dispose();
+      }
+
+      // 8. Concurrent different-actor/depth delegation to the same (botId, taskId) must NOT pollute pendingOpenContextByThreadId
+      const coreLeaf = (
+        await runtime.createBot(
+          {
+            id: "core-leaf-race",
+            name: "Core Leaf",
+            templateId: "ops",
+            scope: "team",
+            teamSlug: "core",
+            actorMemberId: "jerry",
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+      const designLeaf = (
+        await runtime.createBot(
+          {
+            id: "design-leaf-race",
+            name: "Design Leaf",
+            templateId: "ops",
+            scope: "team",
+            teamSlug: "design",
+            actorMemberId: "alice",
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+      const midRace = (
+        await runtime.createBot(
+          {
+            id: "mid-race",
+            name: "Mid Race",
+            templateId: "conductor",
+            scope: "team",
+            teamSlug: null,
+            actorMemberId: "jerry",
+            maintainerMemberIds: ["alice"],
+            allowedDelegateBotIds: [coreLeaf.id, designLeaf.id],
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+      const aliceCto = (
+        await runtime.createBot(
+          {
+            id: "alice-cto-race",
+            name: "Alice CTO",
+            templateId: "conductor",
+            scope: "personal",
+            actorMemberId: "alice",
+            allowedDelegateBotIds: [midRace.id],
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+
+      const sharedTask = memoryStore.createTask({
+        title: "Shared mid-race task",
+        ownerBotId: midRace.id,
+        requesterKind: "bot",
+        requesterId: `bot:${aliceCto.id}`,
+      });
+
+      const aliceThread = memoryStore.listThreads(aliceCto.id)[0]!;
+      const aliceAgent = harness.agents.get(aliceThread.agentId)!;
+      const nowIso = new Date().toISOString();
+      memoryStore.createDelegation({
+        delegationId: "del_alice_parent_race",
+        callerAgentId: "ag_alice_human_parent",
+        callerWorkspaceId: "ws_alice",
+        callerTitle: "Alice Session",
+        callerBotId: null,
+        depth: 1,
+        delegationChain: [aliceCto.id],
+        botId: aliceCto.id,
+        botName: aliceCto.name,
+        botThreadId: aliceThread.threadId,
+        botAgentId: aliceAgent.id,
+        actorMemberId: "alice",
+        taskSummary: "Parent delegation at depth 1",
+        intent: "task",
+        mode: "async",
+        status: "running",
+        verdict: null,
+        resultSummary: null,
+        callbackDelivered: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        completedAt: null,
+      });
+
+      const jerryRaceCaller: MockAgentState = {
+        id: "ag_jerry_race_caller",
+        cwd: path.join(tmpDir, "repo"),
+        workspaceId: "ws_jerry_race",
+        title: "Jerry Race Caller",
+        status: "idle",
+        labels: {},
+        pendingPermissions: [],
+        capabilities: { tools: true },
+        metadata: {
+          [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER_META,
+          [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: [midRace.id],
+          [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: { [midRace.id]: "collaborator" },
+        },
+      };
+      harness.registerAgent(jerryRaceCaller);
+
+      const openJerryRace = await localCoordinator.handleAgentOpenBefore(
+        {
+          request: {
+            agentId: jerryRaceCaller.id,
+            cwd: jerryRaceCaller.cwd,
+            workspaceId: jerryRaceCaller.workspaceId,
+            title: jerryRaceCaller.title,
+            metadata: jerryRaceCaller.metadata,
+            tools: [],
+            appendSystemPrompt: [],
+            mcpServers: {},
+            env: {},
+          },
+        } as never,
+        { paseo: harness.paseo } as never,
+      );
+      const jerryRaceDelegate = openJerryRace!.tools!.find((t) => t.name === "team_bot_delegate")!;
+
+      const openAliceCto = await localCoordinator.handleManagedBotOpenBefore(
+        {
+          request: {
+            agentId: aliceAgent.id,
+            workspaceId: null,
+            cwd: aliceAgent.cwd,
+            reason: "resume",
+            purpose: "interactive",
+            title: aliceAgent.title,
+            background: false,
+            labels: aliceAgent.labels,
+            metadata: aliceAgent.metadata,
+            tools: [],
+            env: {},
+            mcpServers: {},
+            capabilities: { tools: true },
+          },
+        } as never,
+        undefined,
+        { paseo: harness.paseo } as never,
+      );
+      const aliceCtoDelegate = openAliceCto!.tools!.find((t) => t.name === "team_bot_delegate")!;
+
+      let resolveEnteredCreate!: () => void;
+      const enteredCreate = new Promise<void>((resolve) => {
+        resolveEnteredCreate = resolve;
+      });
+      let releaseCreateGate!: () => void;
+      const createGate = new Promise<void>((resolve) => {
+        releaseCreateGate = resolve;
+      });
+      let syncOpenResultAtCreate: { appendSystemPrompt?: string[] } | undefined;
+      const origCreate = harness.paseo.agents.create.bind(harness.paseo.agents);
+      const createSpy = vi
+        .spyOn(harness.paseo.agents, "create")
+        .mockImplementation(async (input) => {
+          const meta = input.metadata as Record<string, unknown> | undefined;
+          if (meta?.[TEAM_COLLAB_BOT_ID_META_KEY] === midRace.id) {
+            resolveEnteredCreate();
+            await createGate;
+            const ref = await origCreate(input);
+            syncOpenResultAtCreate = (await localCoordinator.handleManagedBotOpenBefore(
+              {
+                request: {
+                  agentId: ref.id,
+                  cwd: input.cwd ?? "",
+                  purpose: "interactive",
+                  tools: [],
+                  metadata: input.metadata ?? {},
+                  capabilities: { tools: true },
+                },
+              } as never,
+              undefined,
+              { paseo: harness.paseo } as never,
+            )) as { appendSystemPrompt?: string[] } | undefined;
+            return ref;
+          }
+          return origCreate(input);
+        });
+
+      try {
+        const reqA = jerryRaceDelegate.execute(
+          {
+            botId: midRace.id,
+            task: "Request A from jerry at depth 1",
+            taskId: sharedTask.taskId,
+            mode: "async",
+          },
+          makeToolContext(jerryRaceCaller, harness.paseo) as never,
+        );
+        await enteredCreate;
+
+        const reqB = aliceCtoDelegate.execute(
+          {
+            botId: midRace.id,
+            task: "Request B from aliceCto at depth 2",
+            taskId: sharedTask.taskId,
+            mode: "async",
+          },
+          makeToolContext(aliceAgent, harness.paseo) as never,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        releaseCreateGate();
+        const [resA, resB] = await Promise.all([reqA, reqB]);
+
+        expect(syncOpenResultAtCreate).toBeDefined();
+        const injectedPrompt = (syncOpenResultAtCreate?.appendSystemPrompt ?? []).join("\n");
+        expect(injectedPrompt).toContain("currentDepth=1/2");
+        expect(injectedPrompt).toContain(`chain=[${midRace.id}]`);
+        expect(injectedPrompt).toContain(coreLeaf.id);
+        expect(injectedPrompt).not.toContain(designLeaf.id);
+        expect(injectedPrompt).not.toContain(aliceCto.id);
+
+        expect(resA.isError).not.toBe(true);
+        expect(resB.isError).toBe(true);
+        expect((resB.structuredContent as { errorCode?: string }).errorCode).toBe("bot_busy");
+      } finally {
+        createSpy.mockRestore();
       }
     } finally {
       localCoordinator.dispose();

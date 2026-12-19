@@ -55,11 +55,7 @@ import { redactSecrets } from "../shared/turn-classifier.js";
 import type { AttributionGuard } from "./attribution-guard.js";
 import type { BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
-import {
-  computeDelegationThreadId,
-  computeTaskDelegationThreadId,
-  type BotRuntime,
-} from "./bot-runtime.js";
+import type { BotRuntime } from "./bot-runtime.js";
 import type { BotScheduler } from "./bot-scheduler.js";
 import type { BotStore } from "./bot-store.js";
 import { generateBotTaskId, type BotTaskService } from "./bot-task-service.js";
@@ -1270,21 +1266,12 @@ export class BotDelegationCoordinator {
           }
         }
 
-        let expectedThreadId: string | null = null;
-        if (resolvedThreadMode === "reuse_caller") {
-          expectedThreadId = computeDelegationThreadId(bot.id, context.agent.id);
-        } else if (resolvedThreadMode === "per_task") {
-          expectedThreadId = computeTaskDelegationThreadId(bot.id, threadTaskKey!);
-        }
         let createdActualThreadId: string | null = null;
         const pendingEntry = {
           actorMemberId,
           depth: nextDepth,
           delegationChain: nextChain,
         };
-        if (expectedThreadId) {
-          this.pendingOpenContextByThreadId.set(expectedThreadId, pendingEntry);
-        }
         let thread!: Awaited<ReturnType<BotRuntime["ensureDelegationThread"]>>;
         let delegationCreated = false;
         let intent!: BotDelegationIntent;
@@ -1365,14 +1352,7 @@ export class BotDelegationCoordinator {
           this.memoryStore.setThreadDelegationSettled(thread.threadId, null);
         } finally {
           if (
-            expectedThreadId &&
-            this.pendingOpenContextByThreadId.get(expectedThreadId) === pendingEntry
-          ) {
-            this.pendingOpenContextByThreadId.delete(expectedThreadId);
-          }
-          if (
             createdActualThreadId &&
-            createdActualThreadId !== expectedThreadId &&
             this.pendingOpenContextByThreadId.get(createdActualThreadId) === pendingEntry
           ) {
             this.pendingOpenContextByThreadId.delete(createdActualThreadId);

@@ -4581,6 +4581,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     let createCalls = 0;
     const deletedAgents = new Set<string>();
     const archivedAgents = new Set<string>();
+    const onRefreshHooks = new Map<string, () => void>();
     let gatePromise: Promise<void> | null = null;
     let releaseGate: (() => void) | null = null;
     const mockPaseo = {
@@ -4598,6 +4599,11 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
           send: async () => {},
           setTitle: async () => {},
           refresh: async () => {
+            const hook = onRefreshHooks.get(agentId);
+            if (hook) {
+              onRefreshHooks.delete(agentId);
+              hook();
+            }
             if (deletedAgents.has(agentId)) {
               return { agent: null };
             }
@@ -4848,5 +4854,72 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(createCalls).toBe(1);
     expect(r1.threadId).toBe(r2.threadId);
     expect(r1.agentId).toBe(r2.agentId);
+
+    // 8. auto_stale with refreshState.archivedAt set must NOT revive archived agent; marks paseo_archived & spawns replacement
+    const tArchived = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_cto",
+      callerTitle: "CTO Bot",
+      taskSummary: "Archived agent check",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_arch112233445566",
+      paseo: mockPaseo,
+    });
+    memoryStore.touchThreadActivity(tArchived.threadId, eightDaysAgo);
+    memoryStore.setThreadDelegationSettled(tArchived.threadId, eightDaysAgo);
+    await runtime.sweepStaleDelegationThreads(mockPaseo, nowMs);
+    expect(memoryStore.getThread(tArchived.threadId)?.archivedReason).toBe("auto_stale");
+    archivedAgents.add(tArchived.agentId);
+
+    const replacedArchived = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_cto",
+      callerTitle: "CTO Bot",
+      taskSummary: "Re-run after host archive",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_arch112233445566",
+      paseo: mockPaseo,
+    });
+    expect(replacedArchived.threadId).not.toBe(tArchived.threadId);
+    expect(replacedArchived.threadId.startsWith("thr_del_tsk_")).toBe(true);
+    expect(memoryStore.getThread(tArchived.threadId)?.archivedReason).toBe("paseo_archived");
+
+    // 9. Concurrent manual restore during auto_stale refresh() returns restored original thread without creating a duplicate
+    const tRestoreRace = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_cto",
+      callerTitle: "CTO Bot",
+      taskSummary: "Manual restore race",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_rest112233445566",
+      paseo: mockPaseo,
+    });
+    memoryStore.touchThreadActivity(tRestoreRace.threadId, eightDaysAgo);
+    memoryStore.setThreadDelegationSettled(tRestoreRace.threadId, eightDaysAgo);
+    await runtime.sweepStaleDelegationThreads(mockPaseo, nowMs);
+    expect(memoryStore.getThread(tRestoreRace.threadId)?.archivedReason).toBe("auto_stale");
+    onRefreshHooks.set(tRestoreRace.agentId, () => {
+      memoryStore.setThreadArchived(tRestoreRace.threadId, false, "user");
+      memoryStore.setThreadDelegationSettled(tRestoreRace.threadId, eightDaysAgo);
+    });
+    createCalls = 0;
+
+    const restoredRaceResult = await runtime.ensureDelegationThread({
+      bot,
+      callerAgentId: "ag_bot_cto",
+      callerTitle: "CTO Bot",
+      taskSummary: "Resume manually restored thread",
+      actorMemberId: "jerry",
+      threadMode: "per_task",
+      taskId: "tsk_rest112233445566",
+      paseo: mockPaseo,
+    });
+    expect(createCalls).toBe(0);
+    expect(restoredRaceResult.threadId).toBe(tRestoreRace.threadId);
+    expect(restoredRaceResult.archivedAt).toBeNull();
+    expect(restoredRaceResult.delegationSettledAt).toBeNull();
   });
 });
