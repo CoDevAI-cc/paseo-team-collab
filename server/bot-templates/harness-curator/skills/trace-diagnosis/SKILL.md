@@ -8,18 +8,24 @@ when_to_use: 周级优化第 1–2 步：需要将近期失败 turn、用户纠�
 
 本技能对应周级循环第 1–2 步：先拉全量可核验证据，再把零散异常聚成可排序的模式清单，禁止凭感觉猜测根因。
 
-## 1. 四路数据采集
+## 1. 五路内置工具采集（主链路）
 
-按顺序调用以下内置工具，先建立当周全貌：
+按顺序调用以下内置只读工具（与 `AGENTS.md` 第 1 步保持一致），先建立当周全貌：
 
 1. `bot_triage_summary(maxItems=100)` — 获取卡住的权限审批、死循环/卡滞告警（`live_issue`）、失败 turn 与阻塞交接。
-2. `bot_recent_work_digest(days=7, maxItems=50, includeBotTurns=true)` — 获取近期 `correctionsAndFailures`（失败、`stopKind !== "completed"`、`nudgeKind` / `nudgeQuote`）与 `permissionPatterns`。
-3. `bot_usage_summary(days=7)` — 获取本周各成员、工作区与模型维度的 turns、失败数、token 与 USD 汇总。
-4. `bot_audit_recent(limit=50)` — 获取策略拦截、权限决策、预算告警与异常交接事件。
+2. `bot_recent_work_digest(days=7, maxItems=200, includeBotTurns=true)` — 获取近期 `correctionsAndFailures`（失败、`stopKind !== "completed"`、`nudgeKind` / `nudgeQuote`）、`recentHighlights`（最多 15 条）、`permissionPatterns`（最多 15 条）、`counts.turnsInWindow` 与 `truncated`。
+3. `bot_usage_summary(days=7, groupBy="bot")` — 获取本周各 Bot 维度的 turns、失败数、token 与 USD 汇总（按需补充 `groupBy="model"` 或 `"member"`）。
+4. `bot_usage_turns(days=7, failedOnly=true, limit=200)` 与 `bot_usage_turns(days=7, minCostUsd=0.05, limit=200)` — 获取按成本降序的原始 turn 明细（直接返回 `toolCallCount`、`cachedInputTokens`、`nudgeKind`、`totalCostUsd` 与未截断 `total`）。
+5. `bot_audit_recent(limit=200)` — 获取当前作用域内的策略拦截、权限决策、预算告警与异常交接事件。
 
-### 只读 SQLite 全量 Trace 补充
+### 按需只读 SQLite 补充排查
 
-`bot_recent_work_digest` 受工具作用域限制，仅返回当前 bot 自身 `bot:<id>` 会话及允许项目内的非 bot turn。要做跨 bot 诊断或精确核算单 turn 成本与工具调用数，必须以只读模式查询以下两座数据库（默认根目录为 `~/.paseo/plugin-data/team-collab`，若环境变量 `PASEO_HOME` 已设置则以其为准）：
+内置工具已覆盖主采集需求（包括 `turn_events` 的 `toolCallCount`、`cachedInputTokens`、`nudgeKind`）。仅在以下场景，才以只读模式查询两座数据库作补充（默认根目录为 `~/.paseo/plugin-data/team-collab`，若环境变量 `PASEO_HOME` 已设置则以其为准）：
+
+- 需要核查委派或触发运行状态（`bots/bots.sqlite` 的 `bot_delegations` / `bot_trigger_runs`，当前无对应内置汇总工具）；
+- 需要在当前工具作用域之外做经授权的跨成员/跨字段精确 SQL 核验（`usage.sqlite` 的 `turn_events` / `audit_events`）。
+
+字段参考：
 
 - **`usage.sqlite`**
   - `turn_events` 核心字段：`turn_id`, `timestamp`, `owner_id`, `workspace_id`, `agent_id`, `provider`, `model`, `outcome`, `stop_kind`, `asks_user`, `nudge_kind`, `nudge_quote`, `tool_call_count`, `input_tokens`, `cached_input_tokens`, `output_tokens`, `cost_usd`, `duration_ms`, `result_summary`。

@@ -177,13 +177,13 @@ sequenceDiagram
 ## 八、Harness Curator 闭环自优化与可观测工具增强
 
 - **定位与目录资产（`server/bot-templates/harness-curator/`）**：提供面向 Team Bots 的周级 Harness 评测与提案种子模板，包含 `SOUL.md`、`AGENTS.md`、4 个渐进式技能包（`trace-diagnosis`、`harness-propose`、`regression-eval`、`pareto-select`）以及与检查器一一对应的 36 题固定回归集（`skills/regression-eval/references/regression-set.md` 与 `checkers.md`）。自身资产改动走 `bot_propose_evolution` 审批，跨 Bot 优化仅交付证据包与可回滚 diff。
-- **工具化采集链路（替代直读 `usage.sqlite`）**：`AGENTS.md` 第 1 步「采集」统一改由只读内置工具拉取全量事实，不再直接查询 `usage.sqlite`：
-  1. `bot_usage_turns(days, limit<=200, minCostUsd?, failedOnly?)`：按时间窗、Bot 归属（`personal` 仅限 `ownerMemberId`）与允许工作区过滤 `turn_events`，按 `cost_usd` 降序返回明细及过滤后总数 `total`（不受 `limit` 截断）；
-  2. `bot_usage_summary(groupBy="member" | "bot" | "model")`：`groupBy="bot"` 按 `workspace_id` 的 `bot:` 前缀聚合为 `byBot`（非 Bot 工作区归入 `"non-bot"`），保持既有作用域与工作区白名单守卫；
-  3. `bot_audit_recent(limit<=500)`：上限从 50 提升至 500（同步放宽 `personal` / 项目白名单作用域拉取上限）；
-  4. `bot_recent_work_digest(maxItems<=500)`：`maxItems` 上限升至 500，`UsageLedger.queryWorkDigest` 解除 `100` 行硬截断并改为按 `maxItems * 2` 扫描，返回的 `correctionsAndFailures` 与 `recentHighlights` 在源行含 `turn_id` 时携带 `turnId`。
+- **工具化采集链路（主链路 + 按需只读 SQLite 补充）**：`AGENTS.md` 第 1 步「采集」与 `trace-diagnosis` 技能统一以内置只读工具为主采集链路；仅在需要读取 `bots/bots.sqlite`（`bot_delegations` / `bot_trigger_runs`）或做跨字段/按 `agent_id` 的精确 SQL 聚合核验时，按需补充 `sqlite3 -readonly`：
+  1. `bot_usage_turns(days, limit<=200, minCostUsd?, failedOnly?)`：按时间窗、Bot 归属（`personal` 仅限 `ownerMemberId`）与允许工作区过滤 `turn_events`（项目白名单不可核验时 fail-closed，可用时涵盖至多 200 个允许工作区与自身 `bot:<id>`），按 `cost_usd` 降序返回明细（含 `toolCallCount`、`cachedInputTokens`、`nudgeKind`）及过滤后总数 `total`（不受 `limit` 截断）；
+  2. `bot_usage_summary(groupBy="member" | "bot" | "model")`：`groupBy="bot"` 按 `workspace_id` 的 `bot:` 前缀聚合为 `byBot`（非 Bot 工作区归入 `"non-bot"`），日期窗口改用本地日历日期与 `UsageLedger.formatLocalDate` 对齐，项目白名单不可核验时 fail-closed，合并至多 200 个允许工作区与自身 `bot:<id>` 并对累加费用做 `1e8` 舍入；
+  3. `bot_audit_recent(limit<=500)`：上限从 50 提升至 500，在 SQL 层直接施加 `personal`（`actor_id` / `target_owner_id`）与项目白名单（`workspace_id` 及自身 `null` 工作区事件）过滤，保证 `events`、`totalCount`、`countsByRisk`、`hasMore` 全部基于真实作用域，`workspaces.list` 不可用时 fail-closed；
+  4. `bot_recent_work_digest(maxItems<=500)`：`maxItems` 上限升至 500，`UsageLedger.queryWorkDigest` 解除 `100` 行硬截断并配合 `countWorkDigest` 返回 `counts.turnsInWindow`、`counts.permissionEventsInWindow` 与 `truncated`；`correctionsAndFailures` 上限为 `maxItems`，`recentHighlights` 与 `permissionPatterns` 各最多返回 15 条，源行含 `turn_id` 时携带 `turnId`。
 - **调度时区与 `nextRunAt` 语义**：
-  - `BotScheduleSchema` 新增可选 IANA 时区字段 `timezone`（工具层使用 `Intl.DateTimeFormat` 校验非法时区并报错，Schema 层不抛异常）；
-  - `shared/bots.ts` 抽出 `matchesSimpleCronParts(expr, parts)`，`matchesSimpleCron(expr, date)` 保持导出并改用本地分量转发调用；`BotScheduler.isScheduleDue` 在存在 `schedule.timezone` 时通过 `Intl.DateTimeFormat("en-US", { timeZone, hourCycle: "h23", ... }).formatToParts` 取分量求值，未配置时沿用宿主本地时区；
-  - `bot_manage_schedule` 的 `list` 与 `upsert` 返回 `effectiveTimezone`（`schedule.timezone ?? 宿主默认时区`）和带偏移的 ISO 8601 `nextRunAt`（`cron` 从下一整分钟起最多步进 10080 分钟匹配，未命中返回 `null`；`interval` 为 `lastTriggerAt + intervalMinutes`，无触发记录返回 `null`）。
+  - `BotScheduleSchema` 新增可选 IANA 时区字段 `timezone`（`bot_manage_schedule` 与 `createBot`/`updateBot` RPC 的 `assertValidSchedules` 均使用 `Intl.DateTimeFormat` 校验非法时区并报错，`bot_manage_schedule` 支持显式传 `null` 清空回宿主机默认时区，UI 覆盖同 `id` 调度时保留已有 `timezone`）；
+  - `shared/bots.ts` 缓存 `Intl.DateTimeFormat` 实例（Map 上限 64）并抽出 `matchesSimpleCronParts(expr, parts)`，`matchesSimpleCron(expr, date)` 保持导出；`BotScheduler.isScheduleDue`、`isWithinQuietHours` 与墙钟分钟去重键 `formatMinuteKey` 均按 `schedule.timezone` 计算（防跨时区静默时段误判与 DST 回拨重叠小时重复触发）；
+  - `bot_manage_schedule` 的 `list` 与 `upsert` 返回 `effectiveTimezone`（`schedule.timezone ?? 宿主默认时区`）和带偏移的 ISO 8601 `nextRunAt`（`cron` 按月/日/时/分字段跳步扫描最多 366 天，确保月级 Cron 与 DST 回拨周准确解析，未命中返回 `null`；`interval` 为 `lastTriggerAt + intervalMinutes`，无触发记录返回 `null`）。
 - **派发前台可见性约束**：`bot_dispatch_agent(action="create")` 调用 `wsRef.agents.create` 时显式传入 `background: false`，防止被调起的回归评测或协作子会话继承 Bot 自身的后台隐藏属性。
