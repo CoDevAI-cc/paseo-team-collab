@@ -356,5 +356,54 @@ describe("buildWorkspaceDetailModel", () => {
     expect(botRow).toBeDefined();
     expect(botRow?.value).toContain("QA Triage");
     expect(botRow?.subvalue).toContain("Release Conductor");
+
+    const deletedModel = buildWorkspaceDetailModel({
+      item: makeItem({
+        botAttribution: {
+          primaryBotId: "old-bot",
+          primaryBot: {
+            botId: "old-bot",
+            name: "Old Bot",
+            shortName: "Old",
+            color: null,
+            isInitial: true,
+            hasActiveAgent: false,
+            hasActiveTask: false,
+            activeAtMs: 0,
+            firstSeenAtMs: 1_000,
+            lastActivityAtMs: 1_000,
+            isDeleted: true,
+          },
+          otherBots: [],
+          allBots: [
+            {
+              botId: "old-bot",
+              name: "Old Bot",
+              shortName: "Old",
+              color: null,
+              isInitial: true,
+              hasActiveAgent: false,
+              hasActiveTask: false,
+              activeAtMs: 0,
+              firstSeenAtMs: 1_000,
+              lastActivityAtMs: 1_000,
+              isDeleted: true,
+            },
+          ],
+          isSystemBotFallback: false,
+        },
+      }),
+      showHostBadge: false,
+      densityMode: "standard",
+      nowMs: 61_000,
+      colors: TEST_COLORS,
+      t: lookupMessage,
+      formatDuration: (ms) => `${Math.floor(ms / 1000)}s`,
+      formatCompactNumber: (n) => String(n),
+      formatUsd: (v) => `$${v.toFixed(2)}`,
+    });
+    expect(deletedModel.rows.find((r) => r.id === "dispatched-bot")?.value).toBe(
+      "Old Bot (deleted) (initial)",
+    );
   });
 });

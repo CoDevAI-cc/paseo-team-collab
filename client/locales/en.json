@@ -595,7 +595,7 @@
     "groupOwner": "Member",
     "groupByBot": "Bot",
     "groupBotManual": "Manual / No Bot",
-    "groupBotDeletedSuffix": "(deleted)",
+    "groupBotDeletedSuffix": "{{name}} (deleted)",
     "groupHost": "Host",
     "groupProject": "Project",
     "groupPr": "PR / MR",

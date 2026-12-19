@@ -76,6 +76,7 @@ export interface SavedViewsQuickBarProps {
   activeSavedViewId: string | null;
   facetFilters: SidebarFacetFilters;
   botCatalog?: readonly SidebarBotCatalogEntry[];
+  items?: readonly SidebarWorkspaceItem[];
   isCompactOrTouch: boolean;
   mono: string;
   theme: PluginTheme;
@@ -89,6 +90,7 @@ export const SavedViewsQuickBar = memo(function SavedViewsQuickBar({
   activeSavedViewId,
   facetFilters,
   botCatalog,
+  items,
   isCompactOrTouch,
   mono,
   theme,
@@ -153,6 +155,21 @@ export const SavedViewsQuickBar = memo(function SavedViewsQuickBar({
     }
 
     const botById = new Map((botCatalog ?? []).map((b) => [b.botId, b]));
+    const participantById = new Map<
+      string,
+      { name: string; shortName: string | null; isDeleted: boolean }
+    >();
+    for (const item of items ?? []) {
+      for (const participant of item.botAttribution?.allBots ?? []) {
+        if (!participantById.has(participant.botId)) {
+          participantById.set(participant.botId, {
+            name: participant.name,
+            shortName: participant.shortName ?? null,
+            isDeleted: Boolean(participant.isDeleted),
+          });
+        }
+      }
+    }
     for (const botId of facetFilters.botIds ?? []) {
       let label: string;
       if (botId === SIDEBAR_BOT_SYSTEM_KEY) {
@@ -161,13 +178,23 @@ export const SavedViewsQuickBar = memo(function SavedViewsQuickBar({
         label = t("filterSheet.botManual");
       } else {
         const matched = botById.get(botId);
-        label = matched?.shortName || matched?.name || botId;
+        const participant = participantById.get(botId);
+        const baseLabel =
+          matched?.shortName ||
+          matched?.name ||
+          participant?.shortName ||
+          participant?.name ||
+          botId;
+        label =
+          !matched && participant?.isDeleted
+            ? t("sidebarView.groupBotDeletedSuffix", { name: baseLabel })
+            : baseLabel;
       }
       chips.push({ key: `bot:${botId}`, dimension: "botIds", rawValue: botId, label });
     }
 
     return chips;
-  }, [botCatalog, facetFilters, t]);
+  }, [botCatalog, facetFilters, items, t]);
 
   if (savedViews.length === 0 && activeFacetChips.length === 0) {
     return null;
@@ -994,7 +1021,7 @@ export const SidebarFilterSheet = memo(function SidebarFilterSheet({
                     key={bot.id}
                     label={
                       bot.isDeleted
-                        ? `${bot.label} ${t("sidebarView.groupBotDeletedSuffix")}`
+                        ? t("sidebarView.groupBotDeletedSuffix", { name: bot.label })
                         : bot.label
                     }
                     count={count}

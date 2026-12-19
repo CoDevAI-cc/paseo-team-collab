@@ -978,11 +978,11 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         case "bot":
           return t("sidebarView.groupBot");
         case "dispatched_bot":
-          if (sec.botId === SIDEBAR_BOT_SYSTEM_KEY) {
+          if (sec.botId === SIDEBAR_BOT_SYSTEM_KEY || sec.id === `bot:${SIDEBAR_BOT_SYSTEM_KEY}`) {
             return t("sidebarView.groupBot");
           }
           return sec.botDeleted
-            ? `${sec.title} ${t("sidebarView.groupBotDeletedSuffix")}`
+            ? t("sidebarView.groupBotDeletedSuffix", { name: sec.title })
             : sec.title;
         case "manual_no_bot":
           return t("sidebarView.groupBotManual");
@@ -3786,6 +3786,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           activeSavedViewId={activeSavedViewId}
           facetFilters={facetFilters}
           botCatalog={mergedBotCatalog}
+          items={items}
           isCompactOrTouch={isCompactOrTouch}
           mono={mono}
           theme={theme}

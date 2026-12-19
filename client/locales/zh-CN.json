@@ -595,7 +595,7 @@
     "groupOwner": "成员",
     "groupByBot": "按分派 Bot",
     "groupBotManual": "人工 / 未经 Bot 分派",
-    "groupBotDeletedSuffix": "（已删除）",
+    "groupBotDeletedSuffix": "{{name}}（已删除）",
     "groupHost": "节点",
     "groupProject": "项目",
     "groupPr": "PR / MR",
