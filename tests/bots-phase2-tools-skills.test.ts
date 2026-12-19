@@ -1102,7 +1102,17 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     const byName = new Map(tools.map((t) => [t.name, t]));
     const ctx = {
       agent: { id: "ag_bot_run" },
-      paseo: {} as PluginHookContext["paseo"],
+      paseo: {
+        workspaces: {
+          list: async () => ({
+            entries: [
+              { id: "prj_allowed", projectDisplayName: "prj_allowed" },
+              { id: "prj_secret_other", projectDisplayName: "prj_secret_other" },
+            ],
+            pageInfo: { hasNextPage: false, endCursor: null },
+          }),
+        },
+      } as unknown as PluginHookContext["paseo"],
       signal: new AbortController().signal,
     } as unknown as Parameters<(typeof tools)[number]["execute"]>[1];
 
@@ -2981,5 +2991,584 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
       turnsRes.structuredContent as { turns: Array<{ turnId: string | null }> }
     ).turns.map((t) => t.turnId);
     expect(turnIds).toEqual(["turn_own_bot", "turn_p2", "turn_p1"]);
+  });
+
+  it("bot_usage_turns aligns local calendar window with bot_usage_summary and exposes fromDate/toDate/truncated", async () => {
+    const teamBot = upsertScopedOpsBot("curator-d1-window", "ag_d1", { scope: "team" });
+    const previousTz = process.env.TZ;
+    vi.useFakeTimers({ now: Date.parse("2026-12-19T17:00:00.000Z"), toFake: ["Date"] });
+    try {
+      // Local now = 2026-12-20 01:00+08:00; 7-day local window is 2026-12-14..2026-12-20.
+      process.env.TZ = "Asia/Shanghai";
+      const jerryOwner = {
+        id: "jerry",
+        name: "Jerry",
+        email: "jerry@acme.example",
+        kind: "member" as const,
+        assignedAt: "2026-12-10T00:00:00.000Z",
+      };
+      const recordTurn = (
+        turnId: string,
+        finishedAt: string,
+        outcome: "completed" | "failed",
+        totalCostUsd: number,
+      ) =>
+        usageLedger.recordTurnEnd({
+          agentId: `ag_${turnId}`,
+          turnId,
+          finishedAt,
+          owner: jerryOwner,
+          workspaceId: "ws_d1",
+          provider: "claude",
+          model: "claude-sonnet-4-5",
+          outcome,
+          stopKind: outcome,
+          currentUsage: { inputTokens: 1000, outputTokens: 200, totalCostUsd },
+        });
+
+      // Local 2026-12-13 23:00 — inside rolling now-7d, outside local calendar 7d window.
+      recordTurn("turn_d1_prev_local_fail", "2026-12-13T15:00:00.000Z", "failed", 0.5);
+      // Local 2026-12-20 00:30 — inside local calendar 7d window.
+      recordTurn("turn_d1_today_fail", "2026-12-19T16:30:00.000Z", "failed", 0.4);
+      // Local 2026-12-14 08:00 — boundary start day of local 7d window.
+      recordTurn("turn_d1_start_ok_1", "2026-12-14T00:00:00.000Z", "completed", 0.3);
+      recordTurn("turn_d1_start_ok_2", "2026-12-14T00:00:00.000Z", "completed", 0.2);
+
+      const tools = createBotBuiltinTools({
+        bot: teamBot,
+        hostId: "m4",
+        botStore,
+        memoryStore,
+        usageLedger,
+      });
+      const byName = new Map(tools.map((t) => [t.name, t]));
+      const ctx = opsToolCtx("ag_d1");
+
+      const summaryRes = await byName.get("bot_usage_summary")!.execute({ days: 7 }, ctx);
+      const summaryText = JSON.parse(summaryRes.text ?? "{}") as {
+        fromDate: string;
+        toDate: string;
+        totals: { turns: number; failedTurns: number };
+      };
+      expect(summaryText.fromDate).toBe("2026-12-14");
+      expect(summaryText.toDate).toBe("2026-12-20");
+      expect(summaryText.totals.turns).toBe(3);
+      expect(summaryText.totals.failedTurns).toBe(1);
+
+      const failedRes = await byName
+        .get("bot_usage_turns")!
+        .execute({ days: 7, failedOnly: true, limit: 50 }, ctx);
+      const expectedFailed = {
+        days: 7,
+        fromDate: "2026-12-14",
+        toDate: "2026-12-20",
+        total: 1,
+        truncated: false,
+      };
+      expect(failedRes.structuredContent).toMatchObject(expectedFailed);
+      expect(JSON.parse(failedRes.text ?? "{}")).toMatchObject(expectedFailed);
+      expect(
+        (failedRes.structuredContent as { turns: Array<{ turnId: string | null }> }).turns.map(
+          (t) => t.turnId,
+        ),
+      ).toEqual(["turn_d1_today_fail"]);
+
+      const truncatedRes = await byName.get("bot_usage_turns")!.execute({ days: 7, limit: 2 }, ctx);
+      const expectedTruncated = {
+        days: 7,
+        fromDate: "2026-12-14",
+        toDate: "2026-12-20",
+        total: 3,
+        truncated: true,
+      };
+      expect(truncatedRes.structuredContent).toMatchObject(expectedTruncated);
+      expect(JSON.parse(truncatedRes.text ?? "{}")).toMatchObject(expectedTruncated);
+      expect((truncatedRes.structuredContent as { turns: unknown[] }).turns).toHaveLength(2);
+
+      // Direct queryUsageTurns remains backward compatible with sinceIso and supports fromDate/toDate.
+      expect(usageLedger.queryUsageTurns({ sinceIso: "2026-12-13T00:00:00.000Z" }).total).toBe(4);
+      expect(
+        usageLedger.queryUsageTurns({ fromDate: "2026-12-14", toDate: "2026-12-20" }).total,
+      ).toBe(3);
+    } finally {
+      if (previousTz === undefined) {
+        delete process.env.TZ;
+      } else {
+        process.env.TZ = previousTz;
+      }
+      vi.useRealTimers();
+    }
+  });
+
+  it("bot_triage_summary exposes totalItems, totalHandoffs, and truncated across item and handoff limits", async () => {
+    const projectBot = upsertScopedOpsBot("triage-d2-bot", "ag_d2", {
+      scope: "team",
+      allowedProjectKeys: ["storefront"],
+    });
+    const makeItem = (id: string, workspaceId: string) => ({
+      agentId: id,
+      workspaceId,
+      stage: "error" as const,
+      title: `Task ${id}`,
+      branch: "main",
+      owner: { id: "jerry", name: "Jerry" },
+    });
+    const makeHandoff = (workspaceId: string) => ({
+      workspaceId,
+      branch: "main",
+      currentOwnerId: "jerry",
+    });
+    let currentSnap = {
+      counts: {
+        permission: 0,
+        question: 0,
+        error: 5,
+        liveIssue: 0,
+        handoff: 0,
+        unread: 0,
+        running: 0,
+        delegatedRunning: 0,
+        totalActionable: 5,
+      },
+      items: [
+        makeItem("ag_sf_1", "ws_sf"),
+        makeItem("ag_sf_2", "ws_sf"),
+        makeItem("ag_sf_3", "ws_sf"),
+        makeItem("ag_sf_4", "ws_sf"),
+        makeItem("ag_forbidden", "ws_forbidden"),
+      ],
+      handoffs: [
+        makeHandoff("ws_sf"),
+        makeHandoff("ws_sf"),
+        makeHandoff("ws_sf"),
+        makeHandoff("ws_forbidden"),
+      ],
+    };
+    const mockTriage = {
+      getSnapshot: async () => currentSnap,
+    } as unknown as TriageMonitor;
+
+    const tools = createBotBuiltinTools({
+      bot: projectBot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      triageMonitor: mockTriage,
+    });
+    const triageTool = tools.find((t) => t.name === "bot_triage_summary")!;
+    const ctx = opsToolCtx("ag_d2", {
+      workspaces: {
+        list: async () => ({
+          entries: [
+            { id: "ws_sf", projectDisplayName: "storefront" },
+            { id: "ws_forbidden", projectDisplayName: "billing" },
+          ],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+      },
+    });
+
+    const bothTrunc = await triageTool.execute({ maxItems: 2 }, ctx);
+    for (const payload of [
+      bothTrunc.structuredContent as Record<string, unknown>,
+      JSON.parse(bothTrunc.text ?? "{}") as Record<string, unknown>,
+    ]) {
+      expect(payload.items).toHaveLength(2);
+      expect(payload.handoffs).toHaveLength(2);
+      expect(payload.totalItems).toBe(4);
+      expect(payload.totalHandoffs).toBe(3);
+      expect(payload.truncated).toBe(true);
+    }
+
+    const itemsOnlyTrunc = await triageTool.execute({ maxItems: 3 }, ctx);
+    expect(itemsOnlyTrunc.structuredContent).toMatchObject({
+      totalItems: 4,
+      totalHandoffs: 3,
+      truncated: true,
+    });
+    expect((itemsOnlyTrunc.structuredContent as { items: unknown[] }).items).toHaveLength(3);
+    expect((itemsOnlyTrunc.structuredContent as { handoffs: unknown[] }).handoffs).toHaveLength(3);
+
+    const notTrunc = await triageTool.execute({ maxItems: 10 }, ctx);
+    expect(notTrunc.structuredContent).toMatchObject({
+      totalItems: 4,
+      totalHandoffs: 3,
+      truncated: false,
+    });
+    expect((notTrunc.structuredContent as { items: unknown[] }).items).toHaveLength(4);
+    expect((notTrunc.structuredContent as { handoffs: unknown[] }).handoffs).toHaveLength(3);
+
+    currentSnap = {
+      ...currentSnap,
+      items: [makeItem("ag_sf_only", "ws_sf")],
+      handoffs: [makeHandoff("ws_sf"), makeHandoff("ws_sf"), makeHandoff("ws_sf")],
+    };
+    const handoffsOnlyTrunc = await triageTool.execute({ maxItems: 2 }, ctx);
+    expect(handoffsOnlyTrunc.structuredContent).toMatchObject({
+      totalItems: 1,
+      totalHandoffs: 3,
+      truncated: true,
+    });
+    expect((handoffsOnlyTrunc.structuredContent as { items: unknown[] }).items).toHaveLength(1);
+    expect((handoffsOnlyTrunc.structuredContent as { handoffs: unknown[] }).handoffs).toHaveLength(
+      2,
+    );
+  });
+
+  it("bot_audit_recent supports optional days local window and riskLevel filter with backward compatibility", async () => {
+    const teamBot = upsertScopedOpsBot("audit-d3-bot", "ag_d3", { scope: "team" });
+    const previousTz = process.env.TZ;
+    vi.useFakeTimers({ now: Date.parse("2026-12-19T17:00:00.000Z"), toFake: ["Date"] });
+    try {
+      // Local now = 2026-12-20 01:00+08:00; 7-day local window is 2026-12-14..2026-12-20.
+      process.env.TZ = "Asia/Shanghai";
+      const recordAudit = (timestamp: string, riskLevel: "info" | "medium" | "high", tag: string) =>
+        usageLedger.recordAuditEvent({
+          timestamp,
+          category: "permission",
+          action: `permission.${tag}`,
+          riskLevel,
+          actorSource: "in_place_ui",
+          actorId: "jerry",
+          summary: `Audit ${tag}`,
+        });
+
+      recordAudit("2026-12-10T04:00:00.000Z", "high", "old_history");
+      recordAudit("2026-12-13T15:00:00.000Z", "high", "prev_local_day");
+      recordAudit("2026-12-14T00:00:00.000Z", "high", "window_start_high");
+      recordAudit("2026-12-18T10:00:00.000Z", "medium", "window_medium");
+      recordAudit("2026-12-19T10:00:00.000Z", "info", "window_info");
+      recordAudit("2026-12-19T16:30:00.000Z", "high", "window_today_high");
+
+      const tools = createBotBuiltinTools({
+        bot: teamBot,
+        hostId: "m4",
+        botStore,
+        memoryStore,
+        usageLedger,
+      });
+      const auditTool = tools.find((t) => t.name === "bot_audit_recent")!;
+      expect(auditTool.input.parse({ limit: 50, days: 7, riskLevel: "high" })).toEqual({
+        limit: 50,
+        days: 7,
+        riskLevel: "high",
+      });
+      const ctx = opsToolCtx("ag_d3");
+
+      const windowed = await auditTool.execute({ limit: 50, days: 7 }, ctx);
+      const expectedWindowed = {
+        fromDate: "2026-12-14",
+        toDate: "2026-12-20",
+        totalCount: 4,
+        countsByRisk: { high: 2, medium: 1, info: 1 },
+      };
+      expect(windowed.structuredContent).toMatchObject(expectedWindowed);
+      expect(JSON.parse(windowed.text ?? "{}")).toMatchObject(expectedWindowed);
+
+      const highOnly = await auditTool.execute({ limit: 50, days: 7, riskLevel: "high" }, ctx);
+      const highSc = highOnly.structuredContent as {
+        fromDate: string;
+        toDate: string;
+        totalCount: number;
+        countsByRisk: { high: number; medium: number; info: number };
+        events: Array<{ riskLevel: string }>;
+      };
+      expect(highSc).toMatchObject({
+        fromDate: "2026-12-14",
+        toDate: "2026-12-20",
+        totalCount: 2,
+        countsByRisk: { high: 2, medium: 1, info: 1 },
+      });
+      expect(highSc.events).toHaveLength(2);
+      expect(highSc.events.every((e) => e.riskLevel === "high")).toBe(true);
+
+      const unbounded = await auditTool.execute({ limit: 50 }, ctx);
+      const unboundedSc = unbounded.structuredContent as Record<string, unknown>;
+      const unboundedText = JSON.parse(unbounded.text ?? "{}") as Record<string, unknown>;
+      expect(unboundedSc.totalCount).toBe(6);
+      expect(unboundedSc.fromDate).toBeUndefined();
+      expect(unboundedSc.toDate).toBeUndefined();
+      expect("fromDate" in unboundedText).toBe(false);
+      expect("toDate" in unboundedText).toBe(false);
+    } finally {
+      if (previousTz === undefined) {
+        delete process.env.TZ;
+      } else {
+        process.env.TZ = previousTz;
+      }
+      vi.useRealTimers();
+    }
+  });
+
+  it("bot_recent_work_digest pushes team/project audit scope to SQL with limit 200, fails closed without workspaces.list, and reports permissionEventsTruncated", async () => {
+    const nowMs = Date.now();
+    // 1. Direct queryAuditEvents allowedMemberIds checks using category="handoff" to isolate from digest counts.
+    usageLedger.recordAuditEvent({
+      timestamp: new Date(nowMs - 1000).toISOString(),
+      category: "handoff",
+      action: "handoff.jerry",
+      riskLevel: "info",
+      actorSource: "plugin_rpc",
+      actorId: "jerry",
+      summary: "Jerry handoff",
+    });
+    usageLedger.recordAuditEvent({
+      timestamp: new Date(nowMs - 2000).toISOString(),
+      category: "handoff",
+      action: "handoff.target_alice",
+      riskLevel: "info",
+      actorSource: "system",
+      actorId: "system",
+      targetOwnerId: "alice",
+      summary: "Target Alice handoff",
+    });
+    usageLedger.recordAuditEvent({
+      timestamp: new Date(nowMs - 3000).toISOString(),
+      category: "handoff",
+      action: "handoff.bob",
+      riskLevel: "info",
+      actorSource: "plugin_rpc",
+      actorId: "bob",
+      summary: "Bob handoff",
+    });
+    usageLedger.recordAuditEvent({
+      timestamp: new Date(nowMs - 4000).toISOString(),
+      category: "handoff",
+      action: "handoff.bot",
+      riskLevel: "info",
+      actorSource: "system",
+      actorId: "bot:team-c",
+      summary: "Bot team-c handoff",
+    });
+
+    const memberScoped = usageLedger.queryAuditEvents({
+      category: "handoff",
+      allowedMemberIds: ["jerry", "alice"],
+      additionalActorIds: ["bot:team-c"],
+      limit: 20,
+    });
+    expect(memberScoped.events.map((e) => e.action)).toEqual([
+      "handoff.jerry",
+      "handoff.target_alice",
+      "handoff.bot",
+    ]);
+
+    const emptyMembersWithAdditional = usageLedger.queryAuditEvents({
+      category: "handoff",
+      allowedMemberIds: [],
+      additionalActorIds: ["bot:team-c"],
+      limit: 20,
+    });
+    expect(emptyMembersWithAdditional.events.map((e) => e.action)).toEqual(["handoff.bot"]);
+
+    const emptyMembersOnly = usageLedger.queryAuditEvents({
+      category: "handoff",
+      allowedMemberIds: [],
+      limit: 20,
+    });
+    expect(emptyMembersOnly.totalCount).toBe(0);
+    expect(emptyMembersOnly.events).toEqual([]);
+
+    // 2. Team bot digest SQL pushdown, limit=200, fail-closed, and permissionEventsTruncated.
+    const teamBot = botStore.upsertBot({
+      id: "team-digest-sql",
+      name: "Team Digest SQL Bot",
+      templateId: "ops",
+      avatar: { kind: "preset", presetId: "ops", color: "indigo" },
+      scope: "team",
+      ownerMemberId: "jerry",
+      teamSlug: "core",
+      maintainerMemberIds: [],
+      primaryAgentId: "ag_tds",
+      memoryPolicy: {
+        mode: "local",
+        externalMcpIds: [],
+        autoExtractMemory: true,
+        coreMemoryMaxBytes: 8192,
+      },
+      mcpBindings: [],
+      enabledHostSkillIds: [],
+      enabledBuiltinToolGroups: ["ops"],
+      webhooks: [],
+      schedules: [],
+      eventSubscriptions: [],
+      guardrails: {
+        ...DEFAULT_BOT_GUARDRAILS,
+        allowedProjectKeys: ["storefront"],
+      },
+      planGateEnabled: true,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    });
+
+    // 80 newer noise events (40 external member bob in ws_sf + 40 jerry in ws_billing) — would starve old limit=25.
+    for (let i = 0; i < 40; i += 1) {
+      usageLedger.recordAuditEvent({
+        timestamp: new Date(nowMs - i * 1000).toISOString(),
+        category: "permission",
+        action: "permission.noise_bob",
+        riskLevel: "high",
+        actorSource: "in_place_ui",
+        actorId: "bob",
+        workspaceId: "ws_sf",
+        summary: `Noise bob ${i}`,
+      });
+      usageLedger.recordAuditEvent({
+        timestamp: new Date(nowMs - i * 1000).toISOString(),
+        category: "permission",
+        action: "permission.noise_billing",
+        riskLevel: "high",
+        actorSource: "in_place_ui",
+        actorId: "jerry",
+        workspaceId: "ws_billing",
+        summary: `Noise billing ${i}`,
+      });
+    }
+    // 18 older in-scope events (12 permission + 6 policy_guard) + 1 own-bot null-workspace event = 19 total.
+    for (let i = 0; i < 12; i += 1) {
+      usageLedger.recordAuditEvent({
+        timestamp: new Date(nowMs - 10_000_000 - i * 1000).toISOString(),
+        category: "permission",
+        action: `permission.core_${i}`,
+        riskLevel: "medium",
+        actorSource: "in_place_ui",
+        actorId: i % 2 === 0 ? "jerry" : "alice",
+        workspaceId: "ws_sf",
+        summary: `Core perm ${i}`,
+      });
+    }
+    for (let i = 0; i < 6; i += 1) {
+      usageLedger.recordAuditEvent({
+        timestamp: new Date(nowMs - 11_000_000 - i * 1000).toISOString(),
+        category: "policy_guard",
+        action: `guard.core_${i}`,
+        riskLevel: "medium",
+        actorSource: "policy_guard",
+        actorId: i % 2 === 0 ? "jerry" : "alice",
+        workspaceId: "ws_sf",
+        summary: `Core guard ${i}`,
+      });
+    }
+    usageLedger.recordAuditEvent({
+      timestamp: new Date(nowMs - 12_000_000).toISOString(),
+      category: "permission",
+      action: "permission.own_bot",
+      riskLevel: "info",
+      actorSource: "system",
+      actorId: "bot:team-digest-sql",
+      workspaceId: null,
+      summary: "Own bot permission",
+    });
+
+    const roster = [
+      { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
+      { id: "bob", name: "Bob", email: "bob@acme.example", teams: ["billing"], enabled: true },
+      { id: "dave", name: "Dave", email: "dave@acme.example", teams: ["small"], enabled: true },
+    ];
+    const teamDigest = createBotBuiltinTools({
+      bot: teamBot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      getRosterMembers: () => roster,
+    }).find((t) => t.name === "bot_recent_work_digest")!;
+
+    const normalCtx = opsToolCtx("ag_tds", {
+      workspaces: {
+        list: async () => ({
+          entries: [
+            { id: "ws_sf", projectDisplayName: "storefront" },
+            { id: "ws_billing", projectDisplayName: "billing" },
+          ],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+      },
+    });
+    const normalRes = await teamDigest.execute(
+      { days: 7, maxItems: 50, includeBotTurns: true },
+      normalCtx,
+    );
+    const expectedNormal = {
+      truncated: false,
+      permissionEventsTruncated: true,
+      counts: {
+        permissionEventsInWindow: 19,
+        permissionEvents: 15,
+      },
+    };
+    expect(normalRes.structuredContent).toMatchObject(expectedNormal);
+    expect(JSON.parse(normalRes.text ?? "{}")).toMatchObject(expectedNormal);
+    expect(
+      (normalRes.structuredContent as { permissionPatterns: unknown[] }).permissionPatterns,
+    ).toHaveLength(15);
+
+    // Missing and throwing workspaces.list must fail closed to own bot actor only.
+    for (const badCtx of [
+      opsToolCtx("ag_tds", {}),
+      opsToolCtx("ag_tds", {
+        workspaces: {
+          list: async () => {
+            throw new Error("daemon offline");
+          },
+        },
+      }),
+    ]) {
+      const closedRes = await teamDigest.execute(
+        { days: 7, maxItems: 50, includeBotTurns: true },
+        badCtx,
+      );
+      const closedSc = closedRes.structuredContent as {
+        permissionEventsTruncated: boolean;
+        counts: { permissionEventsInWindow: number; permissionEvents: number };
+        permissionPatterns: Array<{ summary: string }>;
+      };
+      expect(closedSc.counts.permissionEventsInWindow).toBe(1);
+      expect(closedSc.counts.permissionEvents).toBe(1);
+      expect(closedSc.permissionEventsTruncated).toBe(false);
+      expect(closedSc.permissionPatterns.map((p) => p.summary)).toEqual(["Own bot permission"]);
+    }
+
+    // Small team bot with <= 15 in-scope events reports permissionEventsTruncated=false.
+    const smallBot = botStore.upsertBot({
+      ...teamBot,
+      id: "team-digest-small",
+      name: "Team Digest Small Bot",
+      teamSlug: "small",
+      primaryAgentId: "ag_td_small",
+    });
+    for (let i = 0; i < 2; i += 1) {
+      usageLedger.recordAuditEvent({
+        timestamp: new Date(nowMs - 5_000_000 - i * 1000).toISOString(),
+        category: "permission",
+        action: `permission.dave_${i}`,
+        riskLevel: "info",
+        actorSource: "in_place_ui",
+        actorId: "dave",
+        workspaceId: "ws_sf",
+        summary: `Dave perm ${i}`,
+      });
+    }
+    const smallDigest = createBotBuiltinTools({
+      bot: smallBot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      getRosterMembers: () => roster,
+    }).find((t) => t.name === "bot_recent_work_digest")!;
+    const smallRes = await smallDigest.execute(
+      { days: 7, maxItems: 50, includeBotTurns: true },
+      normalCtx,
+    );
+    expect(smallRes.structuredContent).toMatchObject({
+      permissionEventsTruncated: false,
+      counts: {
+        permissionEventsInWindow: 2,
+        permissionEvents: 2,
+      },
+    });
   });
 });
