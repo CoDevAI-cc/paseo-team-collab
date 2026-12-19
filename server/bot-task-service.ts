@@ -1,9 +1,5 @@
 import crypto from "node:crypto";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
-
-export function generateBotTaskId(): string {
-  return `tsk_${crypto.randomBytes(8).toString("hex")}`;
-}
 import {
   BOT_TASK_DRIFT_IDLE_GRACE_MS,
   BOT_TASK_DRIFT_RUNNING_GRACE_MS,
@@ -50,6 +46,10 @@ import {
 import { parseWorkspaceOwnerMetadata, type TeamMemberProfile } from "../shared/settings.js";
 import { BotMemoryStore, type BotDispatchRecord, type BotTaskDbRow } from "./bot-memory.js";
 import { BotStore } from "./bot-store.js";
+
+export function generateBotTaskId(): string {
+  return `tsk_${crypto.randomBytes(8).toString("hex")}`;
+}
 
 type PaseoApi =
   | PluginHookContext["paseo"]
