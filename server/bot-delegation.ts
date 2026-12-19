@@ -458,6 +458,33 @@ export class BotDelegationCoordinator {
     return lines.join("\n");
   }
 
+  private isArchivedCallerBotThread(
+    callerBotId: string | null | undefined,
+    callerAgentId: string,
+  ): boolean {
+    if (!callerBotId) {
+      return false;
+    }
+    const callerThread = this.memoryStore.getThreadByAgentId(callerAgentId);
+    return !callerThread || Boolean(callerThread.archivedAt);
+  }
+
+  private async deliverCallbackToCaller(
+    record: BotDelegationRecord,
+    text: string,
+    nowIso: string,
+    paseo: PaseoApi | null | undefined,
+    visited?: Set<string>,
+  ): Promise<boolean> {
+    const delivered = this.isArchivedCallerBotThread(record.callerBotId, record.callerAgentId)
+      ? false
+      : await this.sendMessageToCallerAgent(record.callerAgentId, text, paseo);
+    if (!delivered && record.callerBotId) {
+      await this.failDeferredParentOnCallbackFailure(record, nowIso, paseo, visited);
+    }
+    return delivered;
+  }
+
   private async sendMessageToCallerAgent(
     callerAgentId: string,
     text: string,
@@ -652,10 +679,7 @@ export class BotDelegationCoordinator {
     }
     if (this.memoryStore.claimDelegationDelivery(parentDel.delegationId, nowIso)) {
       const msg = this.buildDelegationCallbackMessage(parentDel, "failed", null, failNote);
-      const delivered = await this.sendMessageToCallerAgent(parentDel.callerAgentId, msg, paseo);
-      if (!delivered && parentDel.callerBotId) {
-        await this.failDeferredParentOnCallbackFailure(parentDel, nowIso, paseo, visited);
-      }
+      await this.deliverCallbackToCaller(parentDel, msg, nowIso, paseo, visited);
     }
   }
 
@@ -1948,10 +1972,7 @@ export class BotDelegationCoordinator {
 
     if (this.memoryStore.claimDelegationDelivery(del.delegationId, nowIso)) {
       const msg = this.buildDelegationCallbackMessage(del, nextStatus, verdict, summary);
-      const delivered = await this.sendMessageToCallerAgent(del.callerAgentId, msg, params.paseo);
-      if (!delivered && del.callerBotId) {
-        await this.failDeferredParentOnCallbackFailure(del, nowIso, params.paseo);
-      }
+      await this.deliverCallbackToCaller(del, msg, nowIso, params.paseo);
     }
   }
 
@@ -2053,14 +2074,7 @@ export class BotDelegationCoordinator {
     }
     if (paseo && this.memoryStore.claimDelegationDelivery(record.delegationId, nowIso)) {
       const msg = this.buildDelegationCallbackMessage(record, "canceled", null, cancelSummary);
-      void this.sendMessageToCallerAgent(record.callerAgentId, msg, paseo)
-        .then((delivered) => {
-          if (!delivered && record.callerBotId) {
-            return this.failDeferredParentOnCallbackFailure(record, nowIso, paseo);
-          }
-          return undefined;
-        })
-        .catch(() => {});
+      void this.deliverCallbackToCaller(record, msg, nowIso, paseo).catch(() => {});
     }
   }
 

@@ -102,6 +102,10 @@ export interface BotMemoryAccessContext {
   memberId?: string | null;
 }
 
+export type BotMemoryAccessProvider =
+  | BotMemoryAccessContext
+  | (() => BotMemoryAccessContext | undefined);
+
 function normalizeMemoryAccess(access?: BotMemoryAccessContext): {
   allowPrivate: boolean;
   memberId: string | null;
@@ -260,7 +264,7 @@ function mapEvolutionRow(row: BotEvolutionRow): BotEvolutionProposal {
   };
 }
 
-const BOT_MEMORY_SCHEMA_VERSION = 4;
+const BOT_MEMORY_SCHEMA_VERSION = 5;
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -568,6 +572,33 @@ export class BotMemoryStore {
           );
         }
 
+        this.db.exec(`
+          UPDATE bot_threads
+          SET is_primary = 0
+          WHERE archived_at IS NOT NULL AND is_primary != 0;
+
+          UPDATE bot_threads
+          SET is_primary = 0
+          WHERE is_primary = 1
+            AND archived_at IS NULL
+            AND thread_id NOT IN (
+              SELECT chosen.thread_id
+              FROM (
+                SELECT thread_id,
+                       ROW_NUMBER() OVER (
+                         PARTITION BY bot_id
+                         ORDER BY (kind = 'human') DESC, last_activity_at DESC, created_at DESC, thread_id ASC
+                       ) AS rn
+                FROM bot_threads
+                WHERE is_primary = 1 AND archived_at IS NULL
+              ) chosen
+              WHERE chosen.rn = 1
+            );
+
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_threads_single_primary
+            ON bot_threads(bot_id) WHERE is_primary = 1 AND archived_at IS NULL;
+        `);
+
         this.db.exec(`PRAGMA user_version = ${BOT_MEMORY_SCHEMA_VERSION};`);
         this.db.exec("COMMIT");
       } catch (error) {
@@ -595,51 +626,91 @@ export class BotMemoryStore {
     return this.ftsEnabled;
   }
 
+  private runInImmediateTx<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback error
+      }
+      throw error;
+    }
+  }
+
   upsertThread(thread: BotThreadSummary): void {
     if (this.closed) return;
     const resolvedKind = resolveBotThreadKind(thread);
     const resolvedTitleSource: BotThreadTitleSource = thread.titleSource ?? "user";
-    this.db
-      .prepare(
-        `INSERT INTO bot_threads (
-           thread_id, bot_id, agent_id, title, is_primary, created_by_member_id,
-           created_at, last_activity_at, archived_at, archived_reason,
-           last_turn_stop_kind, last_turn_completed_at, last_turn_asks_user,
-           kind, source_agent_ref, pinned_at, title_source, delegation_settled_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(thread_id) DO UPDATE SET
-           agent_id = excluded.agent_id,
-           title = excluded.title,
-           is_primary = excluded.is_primary,
-           last_activity_at = excluded.last_activity_at,
-           archived_at = COALESCE(excluded.archived_at, bot_threads.archived_at),
-           archived_reason = COALESCE(excluded.archived_reason, bot_threads.archived_reason),
-           kind = excluded.kind,
-           source_agent_ref = COALESCE(excluded.source_agent_ref, bot_threads.source_agent_ref),
-           pinned_at = COALESCE(excluded.pinned_at, bot_threads.pinned_at),
-           title_source = excluded.title_source,
-           delegation_settled_at = COALESCE(excluded.delegation_settled_at, bot_threads.delegation_settled_at)`,
-      )
-      .run(
-        thread.threadId,
-        thread.botId,
-        thread.agentId,
-        thread.title,
-        thread.isPrimary ? 1 : 0,
-        thread.createdByMemberId ?? null,
-        thread.createdAt,
-        thread.lastActivityAt,
-        thread.archivedAt ?? null,
-        thread.archivedReason ?? null,
-        thread.lastTurnStopKind ?? null,
-        thread.lastTurnCompletedAt ?? null,
-        thread.lastTurnAsksUser ? 1 : 0,
-        resolvedKind,
-        thread.sourceAgentRef ?? null,
-        thread.pinnedAt ?? null,
-        resolvedTitleSource,
-        thread.delegationSettledAt ?? null,
-      );
+    const effectiveIsPrimary = !thread.archivedAt && thread.isPrimary;
+    const executeUpsert = () => {
+      const existingRow = this.db
+        .prepare(`SELECT archived_at FROM bot_threads WHERE thread_id = ?`)
+        .get(thread.threadId) as { archived_at: string | null } | undefined;
+      const shouldPromotePrimary = effectiveIsPrimary && !existingRow?.archived_at;
+      if (shouldPromotePrimary) {
+        this.db
+          .prepare(
+            `UPDATE bot_threads
+             SET is_primary = 0
+             WHERE bot_id = ? AND is_primary = 1 AND thread_id != ?`,
+          )
+          .run(thread.botId, thread.threadId);
+      }
+      this.db
+        .prepare(
+          `INSERT INTO bot_threads (
+             thread_id, bot_id, agent_id, title, is_primary, created_by_member_id,
+             created_at, last_activity_at, archived_at, archived_reason,
+             last_turn_stop_kind, last_turn_completed_at, last_turn_asks_user,
+             kind, source_agent_ref, pinned_at, title_source, delegation_settled_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(thread_id) DO UPDATE SET
+             agent_id = excluded.agent_id,
+             title = excluded.title,
+             is_primary = CASE
+               WHEN COALESCE(excluded.archived_at, bot_threads.archived_at) IS NOT NULL THEN 0
+               ELSE excluded.is_primary
+             END,
+             last_activity_at = excluded.last_activity_at,
+             archived_at = COALESCE(excluded.archived_at, bot_threads.archived_at),
+             archived_reason = COALESCE(excluded.archived_reason, bot_threads.archived_reason),
+             kind = excluded.kind,
+             source_agent_ref = COALESCE(excluded.source_agent_ref, bot_threads.source_agent_ref),
+             pinned_at = COALESCE(excluded.pinned_at, bot_threads.pinned_at),
+             title_source = excluded.title_source,
+             delegation_settled_at = COALESCE(excluded.delegation_settled_at, bot_threads.delegation_settled_at)`,
+        )
+        .run(
+          thread.threadId,
+          thread.botId,
+          thread.agentId,
+          thread.title,
+          shouldPromotePrimary ? 1 : 0,
+          thread.createdByMemberId ?? null,
+          thread.createdAt,
+          thread.lastActivityAt,
+          thread.archivedAt ?? null,
+          thread.archivedReason ?? null,
+          thread.lastTurnStopKind ?? null,
+          thread.lastTurnCompletedAt ?? null,
+          thread.lastTurnAsksUser ? 1 : 0,
+          resolvedKind,
+          thread.sourceAgentRef ?? null,
+          thread.pinnedAt ?? null,
+          resolvedTitleSource,
+          thread.delegationSettledAt ?? null,
+        );
+    };
+    if (effectiveIsPrimary) {
+      this.runInImmediateTx(executeUpsert);
+    } else {
+      executeUpsert();
+    }
   }
 
   touchThreadActivity(threadId: string, timestamp: string = new Date().toISOString()): void {
@@ -871,33 +942,262 @@ export class BotMemoryStore {
     return this.getThread(threadId);
   }
 
+  private findFallbackPrimaryRow(
+    botId: string,
+    excludeThreadId?: string | null,
+  ): BotThreadRow | null {
+    if (this.closed) return null;
+    const row = (
+      excludeThreadId
+        ? this.db
+            .prepare(
+              `SELECT ${THREAD_SELECT_COLS}
+               FROM bot_threads
+               WHERE bot_id = ? AND archived_at IS NULL AND kind = 'human' AND thread_id != ?
+               ORDER BY last_activity_at DESC, created_at DESC, thread_id ASC
+               LIMIT 1`,
+            )
+            .get(botId, excludeThreadId)
+        : this.db
+            .prepare(
+              `SELECT ${THREAD_SELECT_COLS}
+               FROM bot_threads
+               WHERE bot_id = ? AND archived_at IS NULL AND kind = 'human'
+               ORDER BY last_activity_at DESC, created_at DESC, thread_id ASC
+               LIMIT 1`,
+            )
+            .get(botId)
+    ) as BotThreadRow | undefined;
+    return row ?? null;
+  }
+
+  findFallbackPrimaryThread(
+    botId: string,
+    excludeThreadId?: string | null,
+  ): BotThreadSummary | null {
+    const row = this.findFallbackPrimaryRow(botId, excludeThreadId);
+    return row ? mapBotThreadRow(row) : null;
+  }
+
+  private promoteFallbackPrimaryInTx(
+    botId: string,
+    excludeThreadId: string,
+  ): BotThreadSummary | null {
+    const existingPrimary = this.db
+      .prepare(
+        `SELECT ${THREAD_SELECT_COLS}
+         FROM bot_threads
+         WHERE bot_id = ? AND is_primary = 1 AND archived_at IS NULL AND thread_id != ?
+         LIMIT 1`,
+      )
+      .get(botId, excludeThreadId) as BotThreadRow | undefined;
+    if (existingPrimary) {
+      return mapBotThreadRow(existingPrimary);
+    }
+    const fallback = this.findFallbackPrimaryRow(botId, excludeThreadId);
+    if (!fallback) {
+      return null;
+    }
+    this.db
+      .prepare(
+        `UPDATE bot_threads
+         SET is_primary = 1
+         WHERE thread_id = ? AND bot_id = ? AND archived_at IS NULL`,
+      )
+      .run(fallback.thread_id, botId);
+    return this.getThread(fallback.thread_id);
+  }
+
+  setPrimaryThread(
+    botId: string,
+    threadId: string,
+    options?: { requireHuman?: boolean },
+  ): { thread: BotThreadSummary; previousPrimaryThreadId: string | null } {
+    if (this.closed) {
+      throw new Error("BotMemoryStore is closed");
+    }
+    const requireHuman = options?.requireHuman !== false;
+    return this.runInImmediateTx(() => {
+      const targetRow = this.db
+        .prepare(`SELECT ${THREAD_SELECT_COLS} FROM bot_threads WHERE thread_id = ?`)
+        .get(threadId) as BotThreadRow | undefined;
+      if (!targetRow || targetRow.bot_id !== botId) {
+        throw new Error(`Thread '${threadId}' not found on bot '${botId}'`);
+      }
+      if (targetRow.archived_at) {
+        throw new Error("Cannot set an archived thread as primary");
+      }
+      const targetSummary = mapBotThreadRow(targetRow);
+      if (requireHuman && resolveBotThreadKind(targetSummary) !== "human") {
+        throw new Error("Only active human threads can be set as primary");
+      }
+      const prevPrimaryRow = this.db
+        .prepare(
+          `SELECT thread_id
+           FROM bot_threads
+           WHERE bot_id = ? AND is_primary = 1 AND archived_at IS NULL
+           LIMIT 1`,
+        )
+        .get(botId) as { thread_id: string } | undefined;
+      const previousPrimaryThreadId = prevPrimaryRow?.thread_id ?? null;
+
+      if (targetRow.is_primary === 1) {
+        return { thread: targetSummary, previousPrimaryThreadId };
+      }
+
+      // Clear old primary first so SQLite's per-row partial unique index check never collides.
+      this.db
+        .prepare(`UPDATE bot_threads SET is_primary = 0 WHERE bot_id = ? AND is_primary = 1`)
+        .run(botId);
+      const promoteRes = this.db
+        .prepare(
+          `UPDATE bot_threads
+           SET is_primary = 1
+           WHERE thread_id = ? AND bot_id = ? AND archived_at IS NULL`,
+        )
+        .run(threadId, botId);
+      if (Number(promoteRes.changes ?? 0) !== 1) {
+        throw new Error("Thread state changed concurrently");
+      }
+
+      const updated = this.getThread(threadId);
+      if (!updated) {
+        throw new Error(`Thread '${threadId}' disappeared after promotion`);
+      }
+      return { thread: updated, previousPrimaryThreadId };
+    });
+  }
+
+  archiveThreadWithPrimaryFallback(params: {
+    botId: string;
+    threadId: string;
+    reason: BotThreadArchivedReason;
+    timestamp?: string;
+    forceFallback?: boolean;
+  }): {
+    thread: BotThreadSummary | null;
+    wasPrimary: boolean;
+    nextPrimary: BotThreadSummary | null;
+  } {
+    if (this.closed) {
+      return { thread: null, wasPrimary: false, nextPrimary: null };
+    }
+    const nowIso = params.timestamp ?? new Date().toISOString();
+    return this.runInImmediateTx(() => {
+      const row = this.db
+        .prepare(`SELECT ${THREAD_SELECT_COLS} FROM bot_threads WHERE thread_id = ? AND bot_id = ?`)
+        .get(params.threadId, params.botId) as BotThreadRow | undefined;
+      if (!row) {
+        return { thread: null, wasPrimary: false, nextPrimary: null };
+      }
+      const wasPrimary = row.is_primary === 1 || params.forceFallback === true;
+      const effectiveArchivedAt =
+        params.reason === "paseo_archived" ? (row.archived_at ?? nowIso) : nowIso;
+
+      this.db
+        .prepare(
+          `UPDATE bot_threads
+           SET archived_at = ?, archived_reason = ?, is_primary = 0
+           WHERE thread_id = ? AND bot_id = ?`,
+        )
+        .run(effectiveArchivedAt, params.reason, params.threadId, params.botId);
+
+      const nextPrimary = wasPrimary
+        ? this.promoteFallbackPrimaryInTx(params.botId, params.threadId)
+        : null;
+
+      return {
+        thread: this.getThread(params.threadId),
+        wasPrimary,
+        nextPrimary,
+      };
+    });
+  }
+
+  deleteThreadWithPrimaryFallback(
+    botId: string,
+    threadId: string,
+  ): {
+    deleted: boolean;
+    wasPrimary: boolean;
+    deletedThread: BotThreadSummary | null;
+    nextPrimary: BotThreadSummary | null;
+  } {
+    if (this.closed) {
+      return { deleted: false, wasPrimary: false, deletedThread: null, nextPrimary: null };
+    }
+    return this.runInImmediateTx(() => {
+      const row = this.db
+        .prepare(`SELECT ${THREAD_SELECT_COLS} FROM bot_threads WHERE thread_id = ? AND bot_id = ?`)
+        .get(threadId, botId) as BotThreadRow | undefined;
+      if (!row) {
+        return { deleted: false, wasPrimary: false, deletedThread: null, nextPrimary: null };
+      }
+      const wasPrimary = row.is_primary === 1;
+      this.db.prepare(`DELETE FROM bot_thread_reads WHERE thread_id = ?`).run(threadId);
+      this.db
+        .prepare(`DELETE FROM bot_threads WHERE thread_id = ? AND bot_id = ?`)
+        .run(threadId, botId);
+
+      const nextPrimary = wasPrimary ? this.promoteFallbackPrimaryInTx(botId, threadId) : null;
+
+      return {
+        deleted: true,
+        wasPrimary,
+        deletedThread: mapBotThreadRow(row),
+        nextPrimary,
+      };
+    });
+  }
+
+  markThreadArchivedByAgentIdWithFallback(
+    agentId: string,
+    archivedAt: string = new Date().toISOString(),
+    forceFallback = false,
+  ): {
+    thread: BotThreadSummary | null;
+    wasPrimary: boolean;
+    nextPrimary: BotThreadSummary | null;
+  } {
+    if (this.closed) {
+      return { thread: null, wasPrimary: false, nextPrimary: null };
+    }
+    const existing = this.getThreadByAgentId(agentId);
+    if (!existing) {
+      return { thread: null, wasPrimary: false, nextPrimary: null };
+    }
+    if (existing.archivedAt && existing.archivedReason === "paseo_archived") {
+      if (!forceFallback) {
+        return { thread: existing, wasPrimary: false, nextPrimary: null };
+      }
+      return this.runInImmediateTx(() => {
+        const current = this.getThread(existing.threadId);
+        if (!current) {
+          return { thread: null, wasPrimary: false, nextPrimary: null };
+        }
+        const nextPrimary = this.promoteFallbackPrimaryInTx(current.botId, current.threadId);
+        return { thread: current, wasPrimary: true, nextPrimary };
+      });
+    }
+    return this.archiveThreadWithPrimaryFallback({
+      botId: existing.botId,
+      threadId: existing.threadId,
+      reason: "paseo_archived",
+      timestamp: existing.archivedAt ?? archivedAt,
+      forceFallback,
+    });
+  }
+
   markThreadArchivedByAgentId(
     agentId: string,
     archivedAt: string = new Date().toISOString(),
   ): BotThreadSummary | null {
-    if (this.closed) return null;
-    const existing = this.getThreadByAgentId(agentId);
-    if (!existing) return null;
-    if (existing.archivedAt && existing.archivedReason === "paseo_archived") {
-      return existing;
-    }
-    return this.setThreadArchived(
-      existing.threadId,
-      true,
-      "paseo_archived",
-      existing.archivedAt ?? archivedAt,
-    );
+    return this.markThreadArchivedByAgentIdWithFallback(agentId, archivedAt, false).thread;
   }
 
   promotePrimaryThread(botId: string, threadId: string): void {
     if (this.closed) return;
-    this.db
-      .prepare(
-        `UPDATE bot_threads
-         SET is_primary = CASE WHEN thread_id = ? THEN 1 ELSE 0 END
-         WHERE bot_id = ?`,
-      )
-      .run(threadId, botId);
+    this.setPrimaryThread(botId, threadId, { requireHuman: false });
   }
 
   listThreads(
@@ -1964,18 +2264,20 @@ export class BotMemoryStore {
   createBotMemoryTools(
     botId: string,
     memoryPolicy: BotMemoryPolicy,
-    access?: BotMemoryAccessContext,
+    access?: BotMemoryAccessProvider,
   ): AgentToolDefinition[] {
     if (memoryPolicy.mode === "mcp") {
       return [];
     }
 
-    const normAccess = normalizeMemoryAccess(access);
+    const resolveCurrentAccess = () =>
+      normalizeMemoryAccess(typeof access === "function" ? access() : access);
     const checkPrivateAccess = (relPath: string): string | null => {
       const classified = classifyMemoryRelPath(relPath);
       if (classified.scope !== "private") {
         return null;
       }
+      const normAccess = resolveCurrentAccess();
       if (!normAccess.allowPrivate || classified.ownerMemberId !== normAccess.memberId) {
         return "Permission denied: private memory under memory/private/<memberId>/ is isolated from shared threads and other members.";
       }
@@ -2097,7 +2399,7 @@ export class BotMemoryStore {
         limit: z.number().int().min(1).max(30).default(10),
       }),
       execute: ({ query, limit }) => {
-        const hits = this.searchMemory(botId, query, limit, normAccess);
+        const hits = this.searchMemory(botId, query, limit, resolveCurrentAccess());
         if (hits.length === 0) {
           return {
             text: `No local memory hits for "${query}".`,

@@ -1550,6 +1550,10 @@ export function makeBotDockKey(hostId: string, botId: string): string {
   return `${hostId}:${botId}`;
 }
 
+export function pickPrimaryBotThreadId(threads: readonly BotThreadSummary[]): string | undefined {
+  return threads.find((thr) => !thr.archivedAt && thr.isPrimary)?.threadId;
+}
+
 export function pickUrgentBotThreadId(threads: readonly BotThreadSummary[]): string | undefined {
   const activeThreads = threads.filter((thr) => !thr.archivedAt);
   const byStatus = (target: BotRuntimeStatus): string | undefined =>
@@ -1562,6 +1566,34 @@ export function pickUrgentBotThreadId(threads: readonly BotThreadSummary[]): str
     byStatus("unread") ??
     activeThreads.find((thr) => thr.unread === true)?.threadId
   );
+}
+
+/**
+ * Resolve the default thread ID when opening a Bot:
+ * explicit requestedThreadId -> active Primary -> valid lastThreadId -> urgent -> first active thread.
+ */
+export function resolveDefaultBotThreadId(params: {
+  threads: readonly BotThreadSummary[];
+  requestedThreadId?: string | null;
+  lastThreadId?: string | null;
+}): string | undefined {
+  const active = params.threads.filter((thr) => !thr.archivedAt);
+  if (active.length === 0) {
+    return undefined;
+  }
+  const requested = params.requestedThreadId?.trim();
+  if (requested && active.some((thr) => thr.threadId === requested)) {
+    return requested;
+  }
+  const primaryId = pickPrimaryBotThreadId(active);
+  if (primaryId) {
+    return primaryId;
+  }
+  const saved = params.lastThreadId?.trim();
+  if (saved && active.some((thr) => thr.threadId === saved)) {
+    return saved;
+  }
+  return pickUrgentBotThreadId(active) ?? active[0]?.threadId;
 }
 
 export function sortBotsForDock<
@@ -2186,11 +2218,11 @@ export function groupAndSortBotThreads(
   human.sort((a, b) => {
     const intDiff = threadInterventionRank(a) - threadInterventionRank(b);
     if (intDiff !== 0) return intDiff;
-    const pinDiff = comparePinnedTimestampsDesc(a, b);
-    if (pinDiff !== 0) return pinDiff;
     if (a.isPrimary !== b.isPrimary) {
       return b.isPrimary ? 1 : -1;
     }
+    const pinDiff = comparePinnedTimestampsDesc(a, b);
+    if (pinDiff !== 0) return pinDiff;
     const activityRank = (thr: BotThreadSummary): number => {
       if (thr.liveStatus === "running") return 0;
       if (thr.liveStatus === "unread" || thr.unread === true) return 1;

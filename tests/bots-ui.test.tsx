@@ -516,7 +516,7 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       await act(async () => avatarRenderer.unmount());
     }
 
-    // 3. BotDock expanded & collapsed status indicators + clicking urgent thread
+    // 3. BotDock expanded & collapsed status indicators + D1 primary default (alert pill/Inbox still jumps directly to urgent)
     const urgentSummary: BotRuntimeSummary = {
       ...SAMPLE_BOT_SUMMARY,
       bot: {
@@ -706,7 +706,7 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       expect.objectContaining({
         hostId: "m4",
         botId: "liaison-1",
-        threadId: "thr_urgent",
+        threadId: "thr_main",
       }),
     );
 
@@ -1820,49 +1820,56 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
     }
   });
 
-  it("prioritizes persisted lastThreadByBot over unread thread when opening a Bot from BotDock", async () => {
+  it("prioritizes Primary under D1, falls back to persisted lastThreadByBot over unread, and falls back to urgent when neither exists", async () => {
     setPlatformOs("ios");
     const openedTargets: Array<{ hostId: string; botId: string; threadId?: string }> = [];
-    const dockSummary: BotRuntimeSummary = {
-      ...SAMPLE_BOT_SUMMARY,
-      threads: [
-        {
-          threadId: "thr_primary",
-          botId: "conductor-1",
-          agentId: "ag_bot_1",
-          title: "Primary",
-          isPrimary: true,
-          createdByMemberId: "jerry",
-          createdAt: "2026-12-17T00:00:00.000Z",
-          lastActivityAt: "2026-12-17T01:00:00.000Z",
-        },
-        {
-          threadId: "thr_saved",
-          botId: "conductor-1",
-          agentId: "ag_bot_2",
-          title: "Saved",
-          isPrimary: false,
-          createdByMemberId: "jerry",
-          createdAt: "2026-12-17T00:10:00.000Z",
-          lastActivityAt: "2026-12-17T02:00:00.000Z",
-        },
-        {
-          threadId: "thr_unread",
-          botId: "conductor-1",
-          agentId: "ag_bot_3",
-          title: "Unread",
-          isPrimary: false,
-          unread: true,
-          liveStatus: "unread",
-          createdByMemberId: "jerry",
-          createdAt: "2026-12-17T00:20:00.000Z",
-          lastActivityAt: "2026-12-17T03:00:00.000Z",
-        },
-      ],
-      activeThreadCount: 3,
-      unreadCount: 1,
-      status: "unread",
-    };
+    const baseThreads: BotRuntimeSummary["threads"] = [
+      {
+        threadId: "thr_primary",
+        botId: "conductor-1",
+        agentId: "ag_bot_1",
+        title: "Primary",
+        isPrimary: true,
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T00:00:00.000Z",
+        lastActivityAt: "2026-12-17T01:00:00.000Z",
+      },
+      {
+        threadId: "thr_saved",
+        botId: "conductor-1",
+        agentId: "ag_bot_2",
+        title: "Saved",
+        isPrimary: false,
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T00:10:00.000Z",
+        lastActivityAt: "2026-12-17T02:00:00.000Z",
+      },
+      {
+        threadId: "thr_unread",
+        botId: "conductor-1",
+        agentId: "ag_bot_3",
+        title: "Unread",
+        isPrimary: false,
+        unread: true,
+        liveStatus: "unread",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T00:20:00.000Z",
+        lastActivityAt: "2026-12-17T03:00:00.000Z",
+      },
+      {
+        threadId: "thr_urgent",
+        botId: "conductor-1",
+        agentId: "ag_bot_4",
+        title: "Urgent",
+        isPrimary: false,
+        unread: true,
+        liveStatus: "needs_input",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T00:25:00.000Z",
+        lastActivityAt: "2026-12-17T02:30:00.000Z",
+      },
+    ];
+    let currentThreads = baseThreads;
 
     const reg = registerTeamCollabHost({
       hostId: "m4",
@@ -1887,12 +1894,147 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       }),
       openUsageScreen: () => {},
       openSettingsScreen: () => {},
-      listBots: async () => ({ hostId: "m4", bots: [dockSummary] }),
+      listBots: async () => ({
+        hostId: "m4",
+        bots: [
+          {
+            ...SAMPLE_BOT_SUMMARY,
+            threads: currentThreads,
+            activeThreadCount: currentThreads.length,
+            unreadCount: 2,
+            needsInputCount: 1,
+            status: "needs_input",
+          },
+        ],
+      }),
     });
 
     updateSidebarPreferences({
       botWorkbenchUi: {
         lastThreadByBot: { "m4:conductor-1": "thr_saved" },
+        draftByThread: {},
+        inspectorTabByBot: {},
+        splitWidth: 1200,
+      },
+    });
+
+    const clickTile = async () => {
+      let renderer: TestRenderer.ReactTestRenderer | null = null;
+      try {
+        await act(async () => {
+          renderer = TestRenderer.create(
+            <BotDock
+              theme={TEST_THEME}
+              actorMemberId="jerry"
+              isCompactOrTouch={false}
+              onOpenBot={(target) => openedTargets.push(target)}
+            />,
+          );
+          await new Promise((r) => setTimeout(r, 25));
+        });
+        const botTile = renderer!.root.find(
+          (n) =>
+            n.props?.accessibilityLabel === "Release Conductor" &&
+            n.parent?.props?.accessibilityLabel !== "Release Conductor",
+        );
+        await act(async () => {
+          botTile.props.onPress();
+        });
+      } finally {
+        if (renderer) {
+          await act(async () => renderer!.unmount());
+        }
+      }
+    };
+
+    try {
+      // 1. Strict D1: Primary wins over saved lastThreadByBot and urgent/unread
+      await clickTile();
+      expect(openedTargets[0]?.threadId).toBe("thr_primary");
+
+      // 2. No active Primary -> falls back to persisted lastThreadByBot over unread/urgent
+      currentThreads = baseThreads.map((t) => ({ ...t, isPrimary: false }));
+      await clickTile();
+      expect(openedTargets[1]?.threadId).toBe("thr_saved");
+
+      // 3. No Primary and no saved thread -> falls back to urgent (needs_input)
+      updateSidebarPreferences({
+        botWorkbenchUi: {
+          lastThreadByBot: {},
+          draftByThread: {},
+          inspectorTabByBot: {},
+          splitWidth: 1200,
+        },
+      });
+      await clickTile();
+      expect(openedTargets[2]?.threadId).toBe("thr_urgent");
+    } finally {
+      resetSidebarPreferencesForTests();
+      reg.dispose();
+    }
+  });
+
+  it("does not elevate persisted lastThreadByBot to explicit threadId on BotDock cold start", async () => {
+    setPlatformOs("ios");
+    const openedTargets: Array<{ hostId: string; botId: string; threadId?: string }> = [];
+
+    // Loaded summaries only contain conductor-1; cold-bot is not in summaries yet
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async () => ({
+        workspaceId: "ws_1",
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "m4",
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({ hostId: "m4", bots: [SAMPLE_BOT_SUMMARY] }),
+      getBotInbox: async () => ({
+        hostId: "m4",
+        needsInput: [
+          {
+            botId: "cold-bot",
+            botName: "Cold Bot",
+            threadId: "thr_explicit_urgent",
+            threadTitle: "Urgent Check",
+            status: "needs_input",
+            pendingPermissions: 0,
+            lastActivityAt: "2026-12-18T10:00:00.000Z",
+          },
+        ],
+        pendingEvolution: [
+          {
+            botId: "cold-bot",
+            botName: "Cold Bot",
+            proposalId: "evo_cold_1",
+            target: "soul",
+            skillId: null,
+            title: "Refine Soul",
+            createdAt: "2026-12-18T10:05:00.000Z",
+          },
+        ],
+        activities: [],
+      }),
+    });
+
+    updateSidebarPreferences({
+      botDockCollapsed: false,
+      botWorkbenchUi: {
+        lastThreadByBot: { "m4:cold-bot": "thr_stale_saved" },
         draftByThread: {},
         inspectorTabByBot: {},
         splitWidth: 1200,
@@ -1913,15 +2055,68 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
         await new Promise((r) => setTimeout(r, 25));
       });
 
-      const botTile = renderer!.root.find(
-        (n) =>
-          n.props?.accessibilityLabel === "Release Conductor" &&
-          n.parent?.props?.accessibilityLabel !== "Release Conductor",
-      );
+      const openInboxFromMenu = async () => {
+        const menuTrigger = renderer!.root.find(
+          (n) =>
+            n.props?.accessibilityLabel === "bots.dockMenuA11y" &&
+            n.parent?.props?.accessibilityLabel !== "bots.dockMenuA11y",
+        );
+        await act(async () => {
+          menuTrigger.props.onPress();
+        });
+        const inboxAction = renderer!.root
+          .findAll((n) => typeof n.props?.onPress === "function")
+          .find((n) => {
+            const visit = (x: ReactTestInstance | string): string =>
+              typeof x === "string" ? x : x.children.map(visit).join("");
+            return visit(n).includes("bots.inboxOpenAllAction");
+          })!;
+        await act(async () => {
+          inboxAction.props.onPress();
+          await new Promise((r) => setTimeout(r, 25));
+        });
+      };
+
+      // 1. Evolution item for unloaded bot opens without threadId -> must NOT pass thr_stale_saved as explicit threadId
+      await openInboxFromMenu();
+      const evoCard = renderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => {
+          const visit = (x: ReactTestInstance | string): string =>
+            typeof x === "string" ? x : x.children.map(visit).join("");
+          return visit(n).includes("Cold Bot") && visit(n).includes("Refine Soul");
+        })!;
       await act(async () => {
-        botTile.props.onPress();
+        evoCard.props.onPress();
       });
-      expect(openedTargets[0]?.threadId).toBe("thr_saved");
+      expect(openedTargets[0]).toEqual(
+        expect.objectContaining({
+          hostId: "m4",
+          botId: "cold-bot",
+          inspectorTab: "setup",
+        }),
+      );
+      expect(openedTargets[0]?.threadId).toBeUndefined();
+
+      // 2. Explicit urgent item preserves explicit threadId even when matchedItem is absent
+      await openInboxFromMenu();
+      const urgentCard = renderer!.root
+        .findAll((n) => typeof n.props?.onPress === "function")
+        .find((n) => {
+          const visit = (x: ReactTestInstance | string): string =>
+            typeof x === "string" ? x : x.children.map(visit).join("");
+          return visit(n).includes("Cold Bot") && visit(n).includes("Urgent Check");
+        })!;
+      await act(async () => {
+        urgentCard.props.onPress();
+      });
+      expect(openedTargets[1]).toEqual(
+        expect.objectContaining({
+          hostId: "m4",
+          botId: "cold-bot",
+          threadId: "thr_explicit_urgent",
+        }),
+      );
     } finally {
       if (renderer) {
         await act(async () => renderer!.unmount());

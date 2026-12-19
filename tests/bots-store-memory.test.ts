@@ -438,11 +438,11 @@ describe("BotStore and BotMemoryStore", () => {
 
       reopened.close();
 
-      // Verify PRAGMA user_version = 4 (Phase 2 delegation schema adds caller_bot_id, depth, delegation_chain)
+      // Verify PRAGMA user_version = 5 (Phase 1 primary thread unique constraint + cleanup)
       const checkVerDb = new DatabaseSync(path.join(m2Store.botsRootDir, "bots.sqlite"));
       expect(
         (checkVerDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(4);
+      ).toBe(5);
       const delegationCols = (
         checkVerDb.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -538,10 +538,275 @@ describe("BotStore and BotMemoryStore", () => {
       const afterDb = new DatabaseSync(path.join(crashStore.botsRootDir, "bots.sqlite"));
       expect(
         (afterDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(4);
+      ).toBe(5);
       afterDb.close();
     } finally {
       fs.rmSync(crashDir, { recursive: true, force: true });
+    }
+  });
+
+  it("migrates v4 dirty primary rows to v5 unique invariant, atomically switches primary, and falls back to latest human on archive/delete", () => {
+    const migDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-v5-mig-"));
+    try {
+      const migStore = new BotStore({ dataDir: migDir });
+      fs.mkdirSync(migStore.botsRootDir, { recursive: true });
+      const rawDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
+      rawDb.exec(`
+        CREATE TABLE bot_threads (
+          thread_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          is_primary INTEGER NOT NULL DEFAULT 0,
+          created_by_member_id TEXT,
+          created_at TEXT NOT NULL,
+          last_activity_at TEXT NOT NULL,
+          archived_at TEXT,
+          archived_reason TEXT,
+          last_turn_stop_kind TEXT,
+          last_turn_completed_at TEXT,
+          last_turn_asks_user INTEGER NOT NULL DEFAULT 0,
+          kind TEXT NOT NULL DEFAULT 'human',
+          source_agent_ref TEXT,
+          pinned_at TEXT,
+          title_source TEXT NOT NULL DEFAULT 'user',
+          delegation_settled_at TEXT
+        );
+        CREATE TABLE bot_delegations (
+          delegation_id TEXT PRIMARY KEY,
+          caller_agent_id TEXT NOT NULL,
+          caller_workspace_id TEXT,
+          caller_title TEXT,
+          bot_id TEXT NOT NULL,
+          bot_name TEXT NOT NULL,
+          bot_thread_id TEXT NOT NULL,
+          bot_agent_id TEXT NOT NULL,
+          actor_member_id TEXT,
+          task_summary TEXT NOT NULL,
+          mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          result_summary TEXT,
+          callback_delivered INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        CREATE TABLE bot_memory_docs (
+          bot_id TEXT NOT NULL,
+          rel_path TEXT NOT NULL,
+          content TEXT NOT NULL,
+          bytes INTEGER NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (bot_id, rel_path)
+        );
+        PRAGMA user_version = 4;
+        INSERT INTO bot_threads (
+          thread_id, bot_id, agent_id, title, is_primary, created_by_member_id,
+          created_at, last_activity_at, archived_at, archived_reason, kind, pinned_at
+        ) VALUES
+          ('thr_old_pri', 'bot-v5', 'ag_1', 'Old Primary', 1, 'jerry', '2026-12-10T00:00:00.000Z', '2026-12-10T01:00:00.000Z', NULL, NULL, 'human', '2026-12-10T01:00:00.000Z'),
+          ('thr_new_pri', 'bot-v5', 'ag_2', 'New Primary', 1, 'jerry', '2026-12-11T00:00:00.000Z', '2026-12-11T05:00:00.000Z', NULL, NULL, 'human', NULL),
+          ('thr_del_pri', 'bot-v5', 'ag_3', 'Delegate Pri', 1, 'jerry', '2026-12-12T00:00:00.000Z', '2026-12-12T05:00:00.000Z', NULL, NULL, 'delegation', NULL),
+          ('thr_arch_pri', 'bot-v5', 'ag_4', 'Archived Pri', 1, 'jerry', '2026-12-09T00:00:00.000Z', '2026-12-09T01:00:00.000Z', '2026-12-09T02:00:00.000Z', 'user', 'human', NULL);
+      `);
+      rawDb.close();
+
+      const mem = new BotMemoryStore(migStore);
+      const activeAfterMig = mem.listThreads("bot-v5");
+      expect(activeAfterMig.filter((t) => t.isPrimary).map((t) => t.threadId)).toEqual([
+        "thr_new_pri",
+      ]);
+      expect(mem.getThread("thr_arch_pri")?.isPrimary).toBe(false);
+      expect(mem.getThread("thr_old_pri")?.isPrimary).toBe(false);
+      expect(mem.getThread("thr_del_pri")?.isPrimary).toBe(false);
+
+      // Partial unique index prevents inserting a second active primary directly
+      const verifyDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
+      expect(
+        (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(5);
+      expect(() =>
+        verifyDb
+          .prepare(
+            `INSERT INTO bot_threads (thread_id, bot_id, agent_id, title, is_primary, created_at, last_activity_at)
+             VALUES ('thr_dup', 'bot-v5', 'ag_dup', 'Dup', 1, '2026-12-13T00:00:00.000Z', '2026-12-13T00:00:00.000Z')`,
+          )
+          .run(),
+      ).toThrow(/UNIQUE/i);
+      verifyDb.close();
+
+      // Atomic setPrimaryThread switches cleanly and rejects invalid targets
+      const switchRes = mem.setPrimaryThread("bot-v5", "thr_old_pri");
+      expect(switchRes.previousPrimaryThreadId).toBe("thr_new_pri");
+      expect(switchRes.thread.isPrimary).toBe(true);
+      expect(mem.getThread("thr_new_pri")?.isPrimary).toBe(false);
+      expect(() => mem.setPrimaryThread("bot-v5", "thr_arch_pri")).toThrow(/archived/i);
+      expect(() => mem.setPrimaryThread("bot-v5", "thr_del_pri")).toThrow(/human/i);
+      expect(() => mem.setPrimaryThread("bot-other", "thr_new_pri")).toThrow(/not found/i);
+      expect(
+        mem
+          .listThreads("bot-v5")
+          .filter((t) => t.isPrimary)
+          .map((t) => t.threadId),
+      ).toEqual(["thr_old_pri"]);
+
+      // Add a newer non-pinned human thread and a newer schedule thread; archive primary falls back by lastActivityAt (human only)
+      mem.upsertThread({
+        threadId: "thr_pinned_older",
+        botId: "bot-v5",
+        agentId: "ag_pin",
+        title: "Pinned Older",
+        isPrimary: false,
+        kind: "human",
+        pinnedAt: "2026-12-15T00:00:00.000Z",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-10T02:00:00.000Z",
+        lastActivityAt: "2026-12-10T03:00:00.000Z",
+      });
+      mem.upsertThread({
+        threadId: "thr_sched_newest",
+        botId: "bot-v5",
+        agentId: "ag_sched",
+        title: "Auto · Patrol",
+        isPrimary: false,
+        kind: "schedule",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-16T00:00:00.000Z",
+        lastActivityAt: "2026-12-16T05:00:00.000Z",
+      });
+
+      const archRes = mem.archiveThreadWithPrimaryFallback({
+        botId: "bot-v5",
+        threadId: "thr_old_pri",
+        reason: "user",
+      });
+      expect(archRes.wasPrimary).toBe(true);
+      expect(archRes.thread?.isPrimary).toBe(false);
+      // Must pick thr_new_pri (2026-12-11) over thr_pinned_older (2026-12-10) and thr_del_pri/thr_sched_newest
+      expect(archRes.nextPrimary?.threadId).toBe("thr_new_pri");
+      expect(mem.getThread("thr_new_pri")?.isPrimary).toBe(true);
+
+      // Delete current primary -> promotes thr_pinned_older (last remaining human)
+      const del1 = mem.deleteThreadWithPrimaryFallback("bot-v5", "thr_new_pri");
+      expect(del1.deleted).toBe(true);
+      expect(del1.wasPrimary).toBe(true);
+      expect(del1.nextPrimary?.threadId).toBe("thr_pinned_older");
+
+      // Delete last human thread -> nextPrimary is null even though delegation/schedule remain
+      const del2 = mem.deleteThreadWithPrimaryFallback("bot-v5", "thr_pinned_older");
+      expect(del2.deleted).toBe(true);
+      expect(del2.wasPrimary).toBe(true);
+      expect(del2.nextPrimary).toBeNull();
+      expect(mem.listThreads("bot-v5").some((t) => t.isPrimary)).toBe(false);
+
+      // Item #8: upsertThread with isPrimary=true targeting an already-archived threadId keeps active Primary intact
+      mem.upsertThread({
+        threadId: "thr_active_keep",
+        botId: "bot-v5",
+        agentId: "ag_active_keep",
+        title: "Active Keep",
+        isPrimary: true,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T00:00:00.000Z",
+        lastActivityAt: "2026-12-17T01:00:00.000Z",
+      });
+      mem.upsertThread({
+        threadId: "thr_archived_target",
+        botId: "bot-v5",
+        agentId: "ag_arch_target",
+        title: "Archived Target",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T00:05:00.000Z",
+        lastActivityAt: "2026-12-17T00:10:00.000Z",
+        archivedAt: "2026-12-17T00:15:00.000Z",
+        archivedReason: "user",
+      });
+      // Caller attempts stale upsert with isPrimary=true and no archivedAt field
+      mem.upsertThread({
+        threadId: "thr_archived_target",
+        botId: "bot-v5",
+        agentId: "ag_arch_target",
+        title: "Archived Target Stale Write",
+        isPrimary: true,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T00:05:00.000Z",
+        lastActivityAt: "2026-12-17T00:20:00.000Z",
+      });
+      expect(mem.getThread("thr_active_keep")?.isPrimary).toBe(true);
+      expect(mem.getThread("thr_archived_target")?.isPrimary).toBe(false);
+      expect(mem.getThread("thr_archived_target")?.archivedAt).toBe("2026-12-17T00:15:00.000Z");
+
+      // Item #3: markThreadArchivedByAgentIdWithFallback with paseo_archived + forceFallback=true repairs drifted primary
+      mem.upsertThread({
+        threadId: "thr_paseo_done",
+        botId: "bot-v5",
+        agentId: "ag_paseo_done",
+        title: "Paseo Archived Before",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T00:02:00.000Z",
+        lastActivityAt: "2026-12-17T00:03:00.000Z",
+        archivedAt: "2026-12-17T00:04:00.000Z",
+        archivedReason: "paseo_archived",
+      });
+      const idempFalse = mem.markThreadArchivedByAgentIdWithFallback(
+        "ag_paseo_done",
+        "2026-12-18T00:00:00.000Z",
+        false,
+      );
+      expect(idempFalse.wasPrimary).toBe(false);
+      expect(idempFalse.nextPrimary).toBeNull();
+
+      const idempForcedWithExisting = mem.markThreadArchivedByAgentIdWithFallback(
+        "ag_paseo_done",
+        "2026-12-18T00:00:00.000Z",
+        true,
+      );
+      expect(idempForcedWithExisting.wasPrimary).toBe(true);
+      expect(idempForcedWithExisting.nextPrimary?.threadId).toBe("thr_active_keep");
+
+      // When no active primary exists at all, forceFallback=true promotes fallback human thread
+      mem.upsertThread({
+        threadId: "thr_orphan_human",
+        botId: "bot-v5b",
+        agentId: "ag_orphan_human",
+        title: "Orphan Human",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T02:00:00.000Z",
+        lastActivityAt: "2026-12-17T03:00:00.000Z",
+      });
+      mem.upsertThread({
+        threadId: "thr_paseo_drifted",
+        botId: "bot-v5b",
+        agentId: "ag_paseo_drifted",
+        title: "Drifted Old Primary",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-17T01:00:00.000Z",
+        lastActivityAt: "2026-12-17T01:30:00.000Z",
+        archivedAt: "2026-12-17T01:45:00.000Z",
+        archivedReason: "paseo_archived",
+      });
+      const idempPromoted = mem.markThreadArchivedByAgentIdWithFallback(
+        "ag_paseo_drifted",
+        "2026-12-18T00:00:00.000Z",
+        true,
+      );
+      expect(idempPromoted.wasPrimary).toBe(true);
+      expect(idempPromoted.nextPrimary?.threadId).toBe("thr_orphan_human");
+      expect(mem.getThread("thr_orphan_human")?.isPrimary).toBe(true);
+
+      mem.close();
+    } finally {
+      fs.rmSync(migDir, { recursive: true, force: true });
     }
   });
 });

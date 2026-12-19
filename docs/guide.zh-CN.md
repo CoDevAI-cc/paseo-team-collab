@@ -129,8 +129,10 @@
   - 支持项目作用域白名单（`allowedProjectKeys`）、写工具策略（`confirm` 需人工确认 / `auto`）、日费用上限与每小时自动唤醒上限，超限自动熔断并在工作台提供一键 **恢复运行**。
 - **Harness Curator 种子模板（`server/bot-templates/harness-curator/`）**：
   - 启用周级 Harness 评测与提案闭环时，在 `BotDock` 新建团队 Bot（开启 `orchestration`、`ops`、`notify` 工具组；跨 Bot 巡检可保持 `allowedProjectKeys: []`），将 `server/bot-templates/harness-curator/` 下的 `SOUL.md`、`AGENTS.md` 与 `skills/`（含 `trace-diagnosis`、`harness-propose`、`regression-eval` 36 题回归集与 checkers、`pareto-select`）复制到 `<PASEO_HOME>/plugin-data/team-collab/bots/<botId>/`，再通过 `bot_manage_schedule` 配置每周定时巡检即可。
-- **工作台状态记忆与原生会话直达**：
-  - 设备偏好 `sidebar-device-prefs` 自动记住每个 Bot 上次活跃话题、未发送草稿（LRU-50）、Inspector Tab 与桌面分栏宽度。
+- **手动切换 Primary 话题、路由边界与工作台记忆**：
+  - 任意活跃 `human` 话题均可在 `ThreadPicker` 行级 `⋯` 菜单或工作台顶栏 `⋯` 菜单中手动**设为 Primary**（个人 Bot 仅创建者、团队 Bot 仅创建者与 `maintainerMemberIds` 可操作）。切换时同 Bot 下原子降级旧 Primary 并保持唯一索引约束；已归档或已删除话题禁止设为 Primary；当当前 Primary 被归档或删除时，自动回退到最近活跃的普通 `human` 话题（若无则为空）。
+  - 打开 Bot 默认按 `显式 threadId → Primary 线程 → lastThreadByBot → 紧急 → 首个活跃` 顺序进入（手动设为 Primary 后同步更新 `lastThreadByBot`）。无指定 `threadId` 的新入站默认路由到 Primary；在途多 Bot 委派与 `bot_dispatch_agent` 派发任务严格按原 `threadId` 回传，不会因 Primary 切换而串台。团队 Bot 私有话题升为 Primary 后，下一次 `bot_memory_*` 工具调用立即按共享话题隔离私有记忆。
+  - 设备偏好 `sidebar-device-prefs` 同时自动记住未发送草稿（LRU-50）、Inspector Tab 与桌面分栏宽度。
   - 当前会话的模型与权限切换直接使用内嵌原生 `<AgentChat>` 控件，Bot 默认配置在顶栏模型徽标或 Inspector 中调整，并可通过 `⋯` 菜单一键跳转原生 Agent 会话（`+ Bot` 挂载仅用于人类 Agent 会话）。
 
 ## 9. 数据归属与存储位置
