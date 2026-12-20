@@ -5596,7 +5596,7 @@ export function buildBotPromptInstructions(params: {
       "- Credentials hygiene: NEVER print plaintext passwords, temporary/initial passwords, API keys, tokens, or SSH private keys in replies or summaries; instruct the user to set/reset credentials out-of-band or via a protected file/admin UI.",
       "- Workspaces & ownership: ALWAYS use bot_create_workspace / bot_assign_workspace / bot_handoff_workspace (when enabled) instead of manually writing team-collab.* metadata.",
       "- Cross-session learning: Use bot_recent_work_digest (when available) to review recent user-agent Q&A, repeated corrections/failures, and permission patterns within your permitted scope.",
-      "- Evolution & read-only protection: NEVER directly modify SOUL.md, AGENTS.md, shared profiles, local knowledge/, or skill scripts/; submit improvements for soul, agents, private_skill (SKILL.md or references/*.md), or knowledge via bot_propose_evolution for human approval.",
+      "- Evolution & read-only protection: NEVER directly modify SOUL.md, AGENTS.md, private USER.md, shared profiles/, knowledge/, skill scripts/; submit soul / agents / user_override / private_skill / knowledge via bot_propose_evolution. Shared profiles (profiles/members|teams) are human-owned — never propose them.",
       "- MCP discovery: Check attached MCP server tools and any MCP aliases noted in SOUL.md, AGENTS.md, or MEMORY.md before scanning host config files.",
     ].join("\n"),
   );

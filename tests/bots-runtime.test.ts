@@ -3913,7 +3913,8 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     ).toBe(firstId);
     expect(memoryStore.listEvolutionProposals(botId, { status: "pending" })).toHaveLength(1);
 
-    // Learning schedule v3 & legacy upgrade helpers
+    // Learning schedule v4 & legacy upgrade helpers
+    expect(BOT_LEARNING_PROMPT_VERSION).toBe(4);
     const defaultSched = buildDefaultLearningSchedule({
       id: botId,
       name: "Context Bot",
@@ -3922,8 +3923,25 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(defaultSched.prompt).toContain(
       `periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION})`,
     );
+    expect(defaultSched.prompt).toContain("Routing order:");
+    expect(defaultSched.prompt).toContain("shared profile");
+    expect(defaultSched.prompt).toContain("target='user_override' (USER.md)");
+    expect(defaultSched.prompt).toContain("MEMORY.md");
+    expect(defaultSched.prompt).toContain("target='soul' (SOUL.md)");
     expect(defaultSched.prompt).toContain("target='agents' (AGENTS.md)");
+    expect(defaultSched.prompt).toContain("target='private_skill'");
+    expect(defaultSched.prompt).toContain("target='knowledge'");
+    expect(defaultSched.prompt).toContain("Positive triggers for target='knowledge'");
+    expect(defaultSched.prompt).toContain("(a) >=2 sessions");
+    expect(defaultSched.prompt).toContain("(b) stable environment facts");
+    expect(defaultSched.prompt).toContain("(c) a section in memory/daily or memory/topics");
     expect(isLegacyDefaultLearningPrompt(defaultSched.prompt)).toBe(false);
+
+    // Guardrail prompt includes exact 7-layer / user_override / shared-profile protection wording
+    const openedPrompt = (opened?.appendSystemPrompt ?? []).join("\n");
+    expect(openedPrompt).toContain(
+      "NEVER directly modify SOUL.md, AGENTS.md, private USER.md, shared profiles/, knowledge/, skill scripts/; submit soul / agents / user_override / private_skill / knowledge via bot_propose_evolution. Shared profiles (profiles/members|teams) are human-owned — never propose them.",
+    );
 
     const v1LegacyPrompt = [
       "Run a focused periodic learning cycle for bot 'Context Bot' (context-bot).",
@@ -3936,9 +3954,22 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions, repeated corrections/failures, and permission patterns.",
       "5. If you discover a repeatable SOP worth turning into a skill OR a rule improvement for AGENTS.md / SOUL.md / knowledge/ (and it does not conflict with memory/anti-preferences.md), submit it with bot_propose_evolution for user approval instead of editing protected files directly.",
     ].join("\n");
+    const v3LegacyPrompt = [
+      "Run a focused periodic learning cycle (v3) for bot 'Context Bot' (context-bot).",
+      "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions, repeated corrections/failures, and permission friction.",
+      "5. If a durable structural improvement emerges (and does not conflict with memory/anti-preferences.md), route it to the single right layer via bot_propose_evolution with the COMPLETE updated Markdown (never edit protected files directly):",
+      "   - target='agents' (AGENTS.md): boot routines, collaboration/delegation protocols.",
+    ].join("\n");
+    const customV3HeaderPrompt = [
+      "Run a focused periodic learning cycle (v3) for bot 'Context Bot' (context-bot).",
+      "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions.",
+      "5. Custom owner directive: report only deployment failures.",
+    ].join("\n");
     const customPrompt = "Custom nightly prompt: summarize only backend errors.";
     expect(isLegacyDefaultLearningPrompt(v1LegacyPrompt)).toBe(true);
     expect(isLegacyDefaultLearningPrompt(v2LegacyPrompt)).toBe(true);
+    expect(isLegacyDefaultLearningPrompt(v3LegacyPrompt)).toBe(true);
+    expect(isLegacyDefaultLearningPrompt(customV3HeaderPrompt)).toBe(false);
     expect(isLegacyDefaultLearningPrompt(customPrompt)).toBe(false);
 
     const legacyBot = botStore.getBot(botId)!;
@@ -3955,7 +3986,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
           quietHoursEnd: "07:00",
           threadMode: "primary",
           enabled: false,
-          prompt: v2LegacyPrompt,
+          prompt: v3LegacyPrompt,
         },
       ],
     });
@@ -3985,6 +4016,18 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         },
       ],
     });
+    const emptySchedBot = (
+      await runtime.createBot(
+        {
+          name: "No Schedule Bot",
+          templateId: "custom",
+          scope: "personal",
+          actorMemberId: "jerry",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+    expect(botStore.getBot(emptySchedBot.id)!.schedules).toEqual([]);
 
     const refreshedCount = runtime.refreshLegacyLearningSchedules();
     expect(refreshedCount).toBe(1);
@@ -3998,7 +4041,29 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(updatedLegacy.enabled).toBe(false);
     expect(updatedLegacy.name).toBe("My Digest");
     expect(botStore.getBot(customBot.id)!.schedules[0]!.prompt).toBe(customPrompt);
+    // refreshLegacyLearningSchedules never injects periodic-learning into bots without it
+    expect(botStore.getBot(emptySchedBot.id)!.schedules).toEqual([]);
     expect(refreshLegacyLearningSchedule(botStore.getBot(botId)!).refreshed).toBe(false);
+
+    // updateBot omitting schedules preserves enabled=false and enabled=true states
+    await runtime.updateBot(
+      {
+        botId,
+        actorMemberId: "jerry",
+        description: "Updated desc without touching schedules",
+      },
+      mockPaseo,
+    );
+    expect(botStore.getBot(botId)!.schedules[0]!.enabled).toBe(false);
+    await runtime.updateBot(
+      {
+        botId: customBot.id,
+        actorMemberId: "jerry",
+        description: "Updated custom bot desc",
+      },
+      mockPaseo,
+    );
+    expect(botStore.getBot(customBot.id)!.schedules[0]!.enabled).toBe(true);
   });
 
   it("enforces manual Primary thread permissions, atomic switch, archive/delete fallback, inbound routing, and dispatch callback isolation", async () => {
