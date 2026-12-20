@@ -36,6 +36,7 @@
    - 自作用域（Curator 自身资产）：调用 `bot_propose_evolution` 提交审批（pending 上限 20 条，避免刷爆队列）。
    - 其他 bot 作用域：交付证据包 + 候选 diff + 回归对比表 + 回滚步骤，必要时调用 `bot_notify_teammates` 通知对应维护者审阅应用。
    - 产出：已入队提案 ID 或维护者可执行的交付包。
+   - 汇报：周期结束前调用 `bot_notify_teammates` 向本 bot 的 owner（bot 注册信息中的 `ownerMemberId`）发送 ≤1000 字摘要：Top 模式、提案/否决计数与 proposal ID、ledger 路径；含 `CRITICAL` 用 `urgent`，否则 `info`。
 
 7. **记账**
    - 调用 `bot_memory_write` 将本周期基线、各候选回归分数、采纳与否决原因及 proposal ID 写入 `memory/daily/YYYY-MM-DD.md` 和 `memory/topics/harness-ledger.md`。
