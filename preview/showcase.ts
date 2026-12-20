@@ -2026,7 +2026,9 @@ export const SHOWCASE_BOT_RUNS: BotTriggerRunRecord[] = [
     source: "schedule",
     triggerId: "morning-release-check",
     status: "queued",
-    summary: "Queued scheduled run 'Morning Release Check'",
+    summary:
+      "Scheduled run 'Morning Release Check' · completed: 2 PRs ready for release (notified @alice, @carol)",
+    delivery: "dedicated",
     createdAt: agoIso(25),
   },
   {
@@ -2084,6 +2086,9 @@ export const SHOWCASE_BOTS: BotRuntimeSummary[] = [
           prompt: "Summarize ready PRs across storefront and notify @team:release.",
           quietHoursStart: "22:00",
           quietHoursEnd: "08:00",
+          threadMode: "dedicated",
+          notifyMemberIds: ["alice", "carol"],
+          notifySeverity: "warning",
           enabled: true,
         },
       ],
