@@ -535,9 +535,30 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const menuOpen = isMenuOpen;
   const latestMenuOpenRef = useRef(menuOpen);
   const prevMenuOpenRef = useRef(menuOpen);
+  const mountedRef = useRef(true);
+  const measureSeqRef = useRef(0);
+  const syncMeasureInFlightRef = useRef(false);
   latestMenuOpenRef.current = menuOpen;
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      syncMeasureInFlightRef.current = false;
+      measureSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!menuOpen) {
+      syncMeasureInFlightRef.current = false;
+      measureSeqRef.current += 1;
+    }
+  }, [menuOpen]);
+
   const closeRowMenu = useCallback(() => {
+    syncMeasureInFlightRef.current = false;
+    measureSeqRef.current += 1;
     onToggleMenu(effectiveMenuKey, false);
   }, [effectiveMenuKey, onToggleMenu]);
 
@@ -687,6 +708,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
 
   const openMenuWithPlacement = useCallback(
     (mode: MenuSubmode, fromMain: boolean) => {
+      const seq = ++measureSeqRef.current;
       if (!isCompactOrTouch) {
         const measurable = rowNodeRef.current as MeasurableView | null;
         const rootMeasurable = rootContainerRef?.current ?? null;
@@ -696,6 +718,16 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
             ? ((globalThis as { window?: { innerHeight?: number } }).window?.innerHeight ?? 800)
             : 800;
         const fallbackMax = Math.max(180, Math.min(360, winHeight - 104));
+
+        // Reset stale placement before initiating a new async measurement
+        setOverlayPlacement(null);
+        setMenuOpenUpward(false);
+        setFloatingMenuMaxHeight(fallbackMax);
+
+        const isMeasurementActive = (): boolean =>
+          seq === measureSeqRef.current &&
+          mountedRef.current &&
+          (latestMenuOpenRef.current || syncMeasureInFlightRef.current);
 
         const applyPlacement = (rowY: number, boundsTop: number, boundsBottom: number) => {
           const placement = computeFloatingMenuPlacement(rowY, boundsTop, boundsBottom);
@@ -712,12 +744,23 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
           });
         };
 
-        if (measurable?.measureInWindow) {
+        const measureRow = measurable?.measureInWindow?.bind(measurable);
+        const measureRoot = rootMeasurable?.measureInWindow?.bind(rootMeasurable);
+        const measureList = listMeasurable?.measureInWindow?.bind(listMeasurable);
+
+        if (measureRow) {
+          syncMeasureInFlightRef.current = true;
           try {
-            measurable.measureInWindow((rx, ry, rw, rh) => {
-              if (rootMeasurable?.measureInWindow) {
+            measureRow((rx, ry, rw, rh) => {
+              if (!isMeasurementActive()) {
+                return;
+              }
+              if (measureRoot) {
                 try {
-                  rootMeasurable.measureInWindow((rootX, rootY, rootW, rootH) => {
+                  measureRoot((rootX, rootY, rootW, rootH) => {
+                    if (!isMeasurementActive()) {
+                      return;
+                    }
                     if (rootH > 0) {
                       const next = computeRowOverlayPlacement({
                         rowRect: { x: rx, y: ry, width: rw, height: rh },
@@ -733,12 +776,18 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                     }
                   });
                 } catch {
+                  if (!isMeasurementActive()) {
+                    return;
+                  }
                   applyPlacement(ry, 16, winHeight - 88);
                   applyFallbackOverlay(fallbackMax);
                 }
-              } else if (listMeasurable?.measureInWindow) {
+              } else if (measureList) {
                 try {
-                  listMeasurable.measureInWindow((_lx, ly, _lw, lh) => {
+                  measureList((_lx, ly, _lw, lh) => {
+                    if (!isMeasurementActive()) {
+                      return;
+                    }
                     if (lh > 0) {
                       applyPlacement(ry, ly, ly + lh);
                     } else {
@@ -747,6 +796,9 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
                     applyFallbackOverlay(fallbackMax);
                   });
                 } catch {
+                  if (!isMeasurementActive()) {
+                    return;
+                  }
                   applyPlacement(ry, 16, winHeight - 88);
                   applyFallbackOverlay(fallbackMax);
                 }
@@ -756,13 +808,15 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
               }
             });
           } catch {
-            setMenuOpenUpward(false);
-            setFloatingMenuMaxHeight(fallbackMax);
-            applyFallbackOverlay(fallbackMax);
+            if (isMeasurementActive()) {
+              setMenuOpenUpward(false);
+              setFloatingMenuMaxHeight(fallbackMax);
+              applyFallbackOverlay(fallbackMax);
+            }
+          } finally {
+            syncMeasureInFlightRef.current = false;
           }
         } else {
-          setMenuOpenUpward(false);
-          setFloatingMenuMaxHeight(fallbackMax);
           applyFallbackOverlay(fallbackMax);
         }
       }
@@ -3049,17 +3103,19 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   }
 
   useEffect(() => {
-    if (!rowMenuPortal) {
+    if (!rowMenuPortal || !menuOpen || isCompactOrTouch) {
       return;
     }
-    if (menuOpen && !isCompactOrTouch && desktopOverlayMenuNode !== null) {
-      rowMenuPortal.publish({ menuKey: effectiveMenuKey, node: desktopOverlayMenuNode });
-      return () => {
-        rowMenuPortal.clear(effectiveMenuKey);
-      };
+    return () => {
+      rowMenuPortal.clear(effectiveMenuKey);
+    };
+  }, [effectiveMenuKey, isCompactOrTouch, menuOpen, rowMenuPortal]);
+
+  useEffect(() => {
+    if (!rowMenuPortal || !menuOpen || isCompactOrTouch || desktopOverlayMenuNode === null) {
+      return;
     }
-    rowMenuPortal.clear(effectiveMenuKey);
-    return undefined;
+    rowMenuPortal.publish({ menuKey: effectiveMenuKey, node: desktopOverlayMenuNode });
   }, [desktopOverlayMenuNode, effectiveMenuKey, isCompactOrTouch, menuOpen, rowMenuPortal]);
 
   let inlineRowMenuNode: React.ReactNode = null;
