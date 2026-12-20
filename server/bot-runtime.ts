@@ -11,7 +11,6 @@ import {
   type BotAttachedMcpSummary,
   type BotMemoryAccessContext,
   type BotTrackedTriggerRunRow,
-  type BotTriggerRunDelivery,
 } from "./bot-memory.js";
 import { probeMcpServer, type ProviderMcpServerConfig } from "./bot-mcp-probe.js";
 import type { BotNotifier } from "./bot-notifier.js";
@@ -56,6 +55,7 @@ import {
   makeBotDockKey,
   parseManagedBotMetadata,
   parsePrimaryBotDockKey,
+  pickPrimaryBotThreadId,
   refreshLegacyLearningSchedule,
   resolveBotAgentModeCandidates,
   resolveBotThreadKind,
@@ -80,6 +80,7 @@ import {
   type BotSchedule,
   type BotThreadSummary,
   type BotThreadTitleSource,
+  type BotTriggerRunDelivery,
   type BotTriggerSource,
   type TeamCollabBotsAvatarUploadInput,
   type TeamCollabBotsBrainReadOutput,
@@ -487,6 +488,62 @@ function isIsoAfter(
 const AUTOMATED_SEND_MARKER_TTL_MS = 30_000;
 const AUTOMATED_SEND_MARKER_PRUNE_MS = 60_000;
 export const DELEGATION_AUTO_STALE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+export const DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON = "宿主不支持创建专属线程";
+
+export function formatScheduleFallbackReason(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const firstLine =
+    raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? "";
+  const withoutStack = firstLine.replace(
+    /\s+at\s+(?:(?:(?:async|new)\s+)?[^\s(]+\s+\([^)]*:\d+:\d+\)|(?:file:\/\/|\/|[A-Za-z]:[\\/])\S*:\d+:\d+)[\s\S]*$/,
+    "",
+  );
+  const cleaned = redactSecrets(withoutStack)
+    .replace(/file:\/\/\/[^\s'"`()[\]{},;<>]+/gi, "<path>")
+    .replace(
+      /(?<=^|[\s'"`([=,:])(?:[A-Za-z]:[\\/]|\\\\[A-Za-z0-9._-]+\\)[^\s'"`()[\]{},;<>:]+/g,
+      "<path>",
+    )
+    .replace(
+      /(?<=^|[\s'"`([=,:])(?:~\/(?:[A-Za-z0-9._~@+-]+\/)*|\/(?:[A-Za-z0-9._~@+-]+\/)+)[A-Za-z0-9._~@+-]*/g,
+      "<path>",
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) {
+    return "Unknown error";
+  }
+  return truncateCodePoints(cleaned, 200).trim();
+}
+
+export function applyScheduleFallbackPrefix(
+  text: string,
+  reason: string,
+  scheduleName?: string,
+): string {
+  const notice = `[FALLBACK · 专属线程创建失败，本次回落主线程: ${reason}]`;
+  if (scheduleName) {
+    const schedPrefix = `[Scheduled: ${scheduleName}]`;
+    if (text.startsWith(`${schedPrefix} `)) {
+      return `${schedPrefix} ${notice} ${text.slice(schedPrefix.length + 1)}`;
+    }
+    if (text === schedPrefix) {
+      return `${schedPrefix} ${notice}`;
+    }
+  }
+  const manualPrefix = "[Manual Run]";
+  if (text.startsWith(`${manualPrefix} `)) {
+    return `${manualPrefix} ${notice} ${text.slice(manualPrefix.length + 1)}`;
+  }
+  if (text === manualPrefix) {
+    return `${manualPrefix} ${notice}`;
+  }
+  return `${notice} ${text}`;
+}
 
 export class BotRuntime {
   private readonly botStore: BotStore;
@@ -1519,7 +1576,9 @@ export class BotRuntime {
       }
 
       let resolvedThreadId: string | null = null;
-      if (kind === "schedule" && run.triggerId) {
+      if (run.delivery === "primary_fallback") {
+        resolvedThreadId = pickPrimaryBotThreadId(activeThreadsByBot.get(run.botId) ?? []) ?? null;
+      } else if (kind === "schedule" && run.triggerId) {
         const botThreads = activeThreadsByBot.get(run.botId) ?? [];
         const sched = bot?.schedules.find((s) => s.id === run.triggerId);
         const usesDedicated = !sched || (sched.threadMode ?? "dedicated") === "dedicated";
@@ -1544,6 +1603,8 @@ export class BotRuntime {
         kind,
         status: run.status,
         summary: run.summary,
+        ...(run.delivery ? { delivery: run.delivery } : {}),
+        ...(run.fallbackReason ? { fallbackReason: run.fallbackReason } : {}),
         at: run.createdAt,
         threadId: resolvedThreadId,
         triggerRunId: run.runId,
@@ -3507,11 +3568,35 @@ export class BotRuntime {
     bot: BotDefinition,
     schedule: BotSchedule,
     paseo: PaseoApi,
-  ): Promise<{ thread: BotThreadSummary; delivery: BotTriggerRunDelivery }> {
+  ): Promise<{
+    thread: BotThreadSummary;
+    delivery: BotTriggerRunDelivery;
+    fallbackReason?: string;
+  }> {
     const useDedicated = (schedule.threadMode ?? "dedicated") === "dedicated";
     if (useDedicated) {
-      const thread = await this.ensureDedicatedScheduleThread(bot, schedule, paseo);
-      return { thread, delivery: "dedicated" };
+      try {
+        const thread = await this.ensureDedicatedScheduleThread(bot, schedule, paseo);
+        if (thread.isPrimary) {
+          const fallbackReason = DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON;
+          console.warn(
+            `[TeamCollab] Dedicated schedule thread returned primary thread for bot '${bot.id}' schedule '${schedule.name}' (${schedule.id}); marking as primary fallback: ${fallbackReason}`,
+          );
+          return { thread, delivery: "primary_fallback", fallbackReason };
+        }
+        return { thread, delivery: "dedicated" };
+      } catch (err) {
+        const fallbackReason = formatScheduleFallbackReason(err);
+        console.warn(
+          `[TeamCollab] Dedicated schedule thread creation failed for bot '${bot.id}' schedule '${schedule.name}' (${schedule.id}); falling back to primary thread: ${fallbackReason}`,
+        );
+        const fallback = await this.ensureThreadAgent({
+          bot,
+          actorMemberId: bot.ownerMemberId,
+          paseo,
+        });
+        return { thread: fallback, delivery: "primary_fallback", fallbackReason };
+      }
     }
     const thread = await this.ensureThreadAgent({
       bot,
@@ -3526,18 +3611,33 @@ export class BotRuntime {
     schedule: BotSchedule | null,
     actorMemberId: string | null | undefined,
     paseo: PaseoApi,
-  ): Promise<{ thread: BotThreadSummary; delivery: BotTriggerRunDelivery }> {
+  ): Promise<{
+    thread: BotThreadSummary;
+    delivery: BotTriggerRunDelivery;
+    fallbackReason?: string;
+  }> {
     if (schedule && (schedule.threadMode ?? "dedicated") === "dedicated") {
       try {
         const thread = await this.ensureDedicatedScheduleThread(bot, schedule, paseo);
+        if (thread.isPrimary) {
+          const fallbackReason = DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON;
+          console.warn(
+            `[TeamCollab] Dedicated schedule thread returned primary thread for bot '${bot.id}' schedule '${schedule.name}' (${schedule.id}); marking as primary fallback: ${fallbackReason}`,
+          );
+          return { thread, delivery: "primary_fallback", fallbackReason };
+        }
         return { thread, delivery: "dedicated" };
-      } catch {
+      } catch (err) {
+        const fallbackReason = formatScheduleFallbackReason(err);
+        console.warn(
+          `[TeamCollab] Dedicated schedule thread creation failed for bot '${bot.id}' schedule '${schedule.name}' (${schedule.id}); falling back to primary thread: ${fallbackReason}`,
+        );
         const fallback = await this.ensureThreadAgent({
           bot,
           actorMemberId,
           paseo,
         });
-        return { thread: fallback, delivery: "primary_fallback" };
+        return { thread: fallback, delivery: "primary_fallback", fallbackReason };
       }
     }
     const thread = await this.ensureThreadAgent({
@@ -3558,7 +3658,13 @@ export class BotRuntime {
       strictThreadId?: boolean;
       alreadyPersisted?: boolean;
     },
-  ): Promise<{ ok: boolean; threadId: string; agentId: string }> {
+  ): Promise<{
+    ok: boolean;
+    threadId: string;
+    agentId: string;
+    delivery?: BotTriggerRunDelivery;
+    fallbackReason?: string;
+  }> {
     const bot = this.botStore.getBot(botId);
     if (!bot) {
       throw new Error(`Bot '${botId}' not found`);
@@ -3571,6 +3677,9 @@ export class BotRuntime {
       options?.schedule !== undefined &&
       (options.schedule.threadMode ?? "dedicated") === "dedicated";
     let thread: BotThreadSummary;
+    let delivery: BotTriggerRunDelivery | undefined;
+    let fallbackReason: string | undefined;
+    let outboundText = text;
     if (options?.strictThreadId && options.threadId) {
       const matched = this.memoryStore
         .listThreads(bot.id)
@@ -3587,16 +3696,46 @@ export class BotRuntime {
         this.memoryStore.listThreads(bot.id).some((thr) => thr.threadId === options.threadId)
           ? options.threadId
           : undefined;
-      thread = useDedicated
-        ? await this.ensureDedicatedScheduleThread(bot, options.schedule!, paseo)
-        : await this.ensureThreadAgent({
+      if (useDedicated) {
+        try {
+          thread = await this.ensureDedicatedScheduleThread(bot, options.schedule!, paseo);
+          if (thread.isPrimary) {
+            fallbackReason = DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON;
+            console.warn(
+              `[TeamCollab] Dedicated schedule thread returned primary thread for bot '${bot.id}' schedule '${options.schedule!.name}' (${options.schedule!.id}); marking as primary fallback: ${fallbackReason}`,
+            );
+            delivery = "primary_fallback";
+            outboundText = applyScheduleFallbackPrefix(
+              text,
+              fallbackReason,
+              options.schedule!.name,
+            );
+          } else {
+            delivery = "dedicated";
+          }
+        } catch (err) {
+          fallbackReason = formatScheduleFallbackReason(err);
+          console.warn(
+            `[TeamCollab] Dedicated schedule thread creation failed for bot '${bot.id}' schedule '${options.schedule!.name}' (${options.schedule!.id}); falling back to primary thread: ${fallbackReason}`,
+          );
+          thread = await this.ensureThreadAgent({
             bot,
-            ...(requestedThreadId ? { requestedThreadId } : {}),
             actorMemberId: bot.ownerMemberId,
             paseo,
           });
+          delivery = "primary_fallback";
+          outboundText = applyScheduleFallbackPrefix(text, fallbackReason, options.schedule!.name);
+        }
+      } else {
+        thread = await this.ensureThreadAgent({
+          bot,
+          ...(requestedThreadId ? { requestedThreadId } : {}),
+          actorMemberId: bot.ownerMemberId,
+          paseo,
+        });
+      }
     }
-    await this.sendMarkedTextWithQueueFallback(thread.agentId, text, paseo);
+    await this.sendMarkedTextWithQueueFallback(thread.agentId, outboundText, paseo);
 
     const now = new Date().toISOString();
     this.memoryStore.clearThreadTurnStop(thread.threadId, now);
@@ -3604,6 +3743,8 @@ export class BotRuntime {
       ok: true,
       threadId: thread.threadId,
       agentId: thread.agentId,
+      ...(delivery ? { delivery } : {}),
+      ...(fallbackReason ? { fallbackReason } : {}),
     };
   }
 

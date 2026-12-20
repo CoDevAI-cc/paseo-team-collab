@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Switch, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
@@ -26,6 +26,7 @@ import { AgentTextAssist } from "./agent-text-assist.js";
 import { BotEvolutionProposalsCard, enableBotPeriodicLearning } from "./bot-evolution-proposals.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
+import { setWebElementTitle } from "./web.js";
 
 export interface BotSkillsTriggersPanelsProps {
   activeTab: "skills" | "triggers";
@@ -2178,16 +2179,37 @@ export function BotSkillsTriggersPanels({
                 { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
               ]}
             >
-              <View style={styles.rowBetween}>
-                <Text
-                  style={{
-                    color: getRunStatusColor(run.status, theme),
-                    fontSize: 11,
-                    fontWeight: "600",
-                  }}
-                >
-                  {run.source} · {run.status}
-                </Text>
+              <View style={[styles.rowBetween, styles.runHeaderRow]}>
+                <View style={styles.runStatusRow}>
+                  <Text
+                    style={{
+                      color: getRunStatusColor(run.status, theme),
+                      fontSize: 11,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {run.source} · {run.status}
+                  </Text>
+                  {run.delivery === "primary_fallback" ? (
+                    <View
+                      ref={
+                        Platform.OS === "web"
+                          ? (node) => setWebElementTitle(node, run.fallbackReason)
+                          : undefined
+                      }
+                      testID={`bot-run-fallback-badge-${run.runId}`}
+                      accessibilityLabel={t("bots.deliveryPrimaryFallback")}
+                      {...(run.fallbackReason ? { accessibilityHint: run.fallbackReason } : {})}
+                      style={[styles.fallbackBadge, { borderColor: theme.colors.statusWarning }]}
+                    >
+                      <Text
+                        style={[styles.fallbackBadgeText, { color: theme.colors.statusWarning }]}
+                      >
+                        {t("bots.deliveryPrimaryFallback")}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
                   {run.createdAt.slice(0, 19).replace("T", " ")}
                 </Text>
@@ -2263,6 +2285,27 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
+  },
+  runHeaderRow: {
+    flexWrap: "wrap",
+    rowGap: 4,
+  },
+  runStatusRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 1,
+  },
+  fallbackBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  fallbackBadgeText: {
+    fontSize: 10,
+    fontWeight: "600",
   },
   rowActions: {
     flexDirection: "row",

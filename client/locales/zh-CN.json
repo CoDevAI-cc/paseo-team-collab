@@ -1944,6 +1944,7 @@
     "addEventAction": "添加订阅",
     "recentRunsTitle": "最近触发与熔断记录",
     "recentRunsNone": "暂无定时、事件或手动触发记录",
+    "deliveryPrimaryFallback": "回落主线程",
     "toastSkillSaved": "已保存私有技能",
     "toastWebhookSaved": "已保存 Webhook 通道",
     "toastWebhookTestOk": "Webhook 测试消息已送达",
