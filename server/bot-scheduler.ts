@@ -18,6 +18,7 @@ import {
   type BotGuardrailStatus,
   type BotRuntimeSummary,
   type BotSchedule,
+  type BotTriggerRunDelivery,
   type BotTriggerRunRecord,
   type SimpleCronDateParts,
   type TeamCollabBotsTriggerRunInput,
@@ -26,7 +27,11 @@ import {
 export { matchesSimpleCron, matchesSimpleCronParts, type SimpleCronDateParts };
 import type { BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
-import type { BotRuntime } from "./bot-runtime.js";
+import {
+  applyScheduleFallbackPrefix,
+  formatScheduleFallbackReason,
+  type BotRuntime,
+} from "./bot-runtime.js";
 import type { BotStore } from "./bot-store.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
@@ -446,6 +451,33 @@ export class BotScheduler {
     return schedule;
   }
 
+  private async notifyScheduleDedicatedFallback(
+    bot: BotDefinition,
+    schedule: BotSchedule,
+    fallbackReason: string,
+    threadId?: string | null,
+  ): Promise<void> {
+    if (!this.botNotifier) {
+      return;
+    }
+    try {
+      await this.botNotifier.notifyTeammates({
+        bot,
+        hostId: this.getHostId(),
+        title: `定时任务「${schedule.name}」回落主线程`,
+        body: `专属线程创建失败（${fallbackReason}），已回落主线程执行。`,
+        severity: "warning",
+        targetMemberIds: [bot.ownerMemberId],
+        ...(threadId ? { threadId } : {}),
+      });
+    } catch (notifyErr) {
+      console.warn(
+        `[TeamCollab] Failed to notify owner for schedule fallback '${schedule.name}' (${schedule.id}):`,
+        notifyErr,
+      );
+    }
+  }
+
   async tick(paseo: PaseoApi | null, nowMs: number = Date.now()): Promise<BotTriggerRunRecord[]> {
     if (this.disposed || !paseo) return [];
     try {
@@ -505,9 +537,14 @@ export class BotScheduler {
         try {
           const activeSchedule = this.resolveUpToDateSchedule(currentBot, schedule);
           const messageText = `[Scheduled: ${activeSchedule.name}] ${activeSchedule.prompt}`;
-          await this.botRuntime.sendAutomatedMessage(bot.id, messageText, paseo, {
-            schedule: activeSchedule,
-          });
+          const sendResult = await this.botRuntime.sendAutomatedMessage(
+            bot.id,
+            messageText,
+            paseo,
+            {
+              schedule: activeSchedule,
+            },
+          );
           const rec: BotTriggerRunRecord = {
             runId: makeRunId(),
             botId: bot.id,
@@ -515,9 +552,19 @@ export class BotScheduler {
             triggerId: schedule.id,
             status: "queued",
             summary: `Queued scheduled run '${schedule.name}'`,
+            ...(sendResult.delivery ? { delivery: sendResult.delivery } : {}),
+            ...(sendResult.fallbackReason ? { fallbackReason: sendResult.fallbackReason } : {}),
             createdAt: nowIso,
           };
           this.memoryStore.recordTriggerRun(rec);
+          if (sendResult.delivery === "primary_fallback" && sendResult.fallbackReason) {
+            await this.notifyScheduleDedicatedFallback(
+              currentBot,
+              activeSchedule,
+              sendResult.fallbackReason,
+              sendResult.threadId,
+            );
+          }
           results.push(rec);
         } catch (err) {
           const rec: BotTriggerRunRecord = {
@@ -730,10 +777,13 @@ export class BotScheduler {
       return { ok: false, run: rec };
     }
 
-    const formatted = schedule
+    const baseText = schedule
       ? `[Scheduled: ${schedule.name}] ${rawPrompt}`
       : `[Manual Run] ${rawPrompt}`;
+    let formatted = baseText;
     let targetThreadId: string | undefined;
+    let delivery: BotTriggerRunDelivery | undefined;
+    let fallbackReason: string | undefined;
     if (schedule && (schedule.threadMode ?? "dedicated") === "dedicated") {
       try {
         const dedicatedThread = await this.botRuntime.ensureDedicatedScheduleThread(
@@ -742,11 +792,17 @@ export class BotScheduler {
           paseo,
         );
         targetThreadId = dedicatedThread.threadId;
-      } catch {
-        // Fall back to active primary thread if dedicated creation fails
+        delivery = "dedicated";
+      } catch (err) {
+        fallbackReason = formatScheduleFallbackReason(err);
+        console.warn(
+          `[TeamCollab] Dedicated schedule thread creation failed for bot '${bot.id}' schedule '${schedule.name}' (${schedule.id}); falling back to primary thread: ${fallbackReason}`,
+        );
+        delivery = "primary_fallback";
+        formatted = applyScheduleFallbackPrefix(baseText, fallbackReason, schedule.name);
       }
     }
-    await this.botRuntime.sendMessage(
+    const sendResult = await this.botRuntime.sendMessage(
       {
         botId: bot.id,
         ...(targetThreadId ? { threadId: targetThreadId } : {}),
@@ -765,9 +821,19 @@ export class BotScheduler {
       summary: schedule
         ? `Manually ran schedule '${schedule.name}'`
         : `Manually ran prompt (${rawPrompt.slice(0, 80)})`,
+      ...(delivery ? { delivery } : {}),
+      ...(fallbackReason ? { fallbackReason } : {}),
       createdAt: nowIso,
     };
     this.memoryStore.recordTriggerRun(rec);
+    if (schedule && delivery === "primary_fallback" && fallbackReason) {
+      await this.notifyScheduleDedicatedFallback(
+        bot,
+        schedule,
+        fallbackReason,
+        sendResult.threadId,
+      );
+    }
     return { ok: true, run: rec };
   }
 
