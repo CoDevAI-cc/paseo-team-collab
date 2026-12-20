@@ -913,6 +913,98 @@ export function BotGraphDetailDrawer({
           </Pressable>
         </View>
 
+        {(task.linkedThreads?.length ?? 0) > 0 ? (
+          <View testID="bot-graph-drawer-linked-threads" style={styles.sectionBlock}>
+            <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+              {t("botGraph.linkedThreadsSection", { count: task.linkedThreads!.length })}
+            </Text>
+            {task.linkedThreads!.map((thr) => {
+              let kindKey:
+                | "bots.threadKindHuman"
+                | "bots.threadKindDelegation"
+                | "bots.threadKindSchedule" = "bots.threadKindHuman";
+              if (thr.kind === "delegation") {
+                kindKey = "bots.threadKindDelegation";
+              } else if (thr.kind === "schedule") {
+                kindKey = "bots.threadKindSchedule";
+              }
+              let lifecycleKey:
+                | "bots.threadLifecycleActive"
+                | "bots.threadLifecycleReady"
+                | "bots.threadLifecycleArchived"
+                | "bots.threadLifecycleUserArchived" = "bots.threadLifecycleActive";
+              let lifecycleColor = theme.colors.accent;
+              if (thr.lifecycleState === "ready_to_archive") {
+                lifecycleKey = "bots.threadLifecycleReady";
+                lifecycleColor = theme.colors.statusWarning;
+              } else if (thr.lifecycleState === "archived") {
+                lifecycleKey =
+                  thr.archivedReason === "user"
+                    ? "bots.threadLifecycleUserArchived"
+                    : "bots.threadLifecycleArchived";
+                lifecycleColor = theme.colors.foregroundMuted;
+              }
+              return (
+                <View
+                  key={thr.threadId}
+                  style={[
+                    styles.itemCard,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <View style={styles.rowBetween}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flex: 1 }}>
+                      <Icon name="MessageSquare" size={11} color={lifecycleColor} />
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontSize: 12,
+                          fontWeight: "500",
+                          color: theme.colors.foreground,
+                          flex: 1,
+                        }}
+                      >
+                        {thr.title}
+                      </Text>
+                    </View>
+                  </View>
+                  <View style={styles.rowBetween}>
+                    <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                      {t(kindKey)} ·{" "}
+                      <Text style={{ fontSize: 11, color: lifecycleColor }}>{t(lifecycleKey)}</Text>
+                    </Text>
+                    <Pressable
+                      testID={`bot-graph-drawer-open-thread-${thr.threadId}`}
+                      accessibilityRole="button"
+                      hitSlop={4}
+                      onPress={() =>
+                        openHostBotWorkbench({
+                          hostId,
+                          botId: thr.botId,
+                          threadId: thr.threadId,
+                          ...(actorMemberId ? { actorMemberId } : {}),
+                        })
+                      }
+                      style={[
+                        styles.smallBtn,
+                        {
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface1,
+                        },
+                      ]}
+                    >
+                      <Icon name="ExternalLink" size={11} color={theme.colors.accent} />
+                      <Text style={{ fontSize: 11, color: theme.colors.accent }}>
+                        {t("botGraph.openThreadAction")}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              );
+            })}
+          </View>
+        ) : null}
+
         {task.mountedAgents.map((ag) => (
           <View key={ag.agentId} style={styles.sectionBlock}>
             <View

@@ -3,9 +3,13 @@ import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Loading, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
+  deriveBotTaskThreadLifecycleState,
+  resolveBotThreadKind,
   type BotDefinition,
   type BotTaskListCounts,
   type BotTaskRecord,
+  type BotTaskThreadBrief,
+  type BotThreadSummary,
 } from "../shared/contracts.js";
 import { BotTaskEditorModal } from "./bot-task-editor-modal.js";
 import { getBotTaskStatusLabelKey, getBotTaskStatusTone } from "./bot-task-timeline-card.js";
@@ -25,11 +29,84 @@ export interface BotTasksPanelProps {
   bot: BotDefinition;
   actorMemberId: string | null;
   canEdit: boolean;
+  threads?: readonly BotThreadSummary[];
+  archivedThreads?: readonly BotThreadSummary[];
   sourceThreadId?: string | null;
   focusedTaskId?: string | null;
   onFocusTaskConsumed?: () => void;
   onSwitchToThread?: (threadId: string) => void;
   onTasksChanged?: () => void;
+}
+
+function resolveTaskLinkedThreads(
+  task: BotTaskRecord,
+  threads: readonly BotThreadSummary[],
+  archivedThreads: readonly BotThreadSummary[],
+): BotTaskThreadBrief[] {
+  if ((task.linkedThreads?.length ?? 0) > 0) {
+    return [...task.linkedThreads!];
+  }
+  if (task.sourceThread) {
+    return [task.sourceThread];
+  }
+  if (task.sourceThreadId) {
+    const matched =
+      threads.find((thr) => thr.threadId === task.sourceThreadId) ??
+      archivedThreads.find((thr) => thr.threadId === task.sourceThreadId);
+    if (matched) {
+      return [
+        {
+          threadId: matched.threadId,
+          botId: matched.botId,
+          title: matched.title,
+          kind: resolveBotThreadKind(matched),
+          isPrimary: matched.isPrimary,
+          pinned: Boolean(matched.pinnedAt),
+          lifecycleState: deriveBotTaskThreadLifecycleState({
+            thread: matched,
+            allTasksTerminal: Boolean(matched.taskSummary?.allTasksTerminal),
+          }),
+          archivedAt: matched.archivedAt ?? null,
+          archivedReason: matched.archivedReason ?? null,
+          autoArchiveAt: matched.taskSummary?.autoArchiveAt ?? null,
+          relation: "source",
+        },
+      ];
+    }
+  }
+  return [];
+}
+
+function getThreadKindLabelKey(kind: BotTaskThreadBrief["kind"]) {
+  if (kind === "delegation") return "bots.threadKindDelegation" as const;
+  if (kind === "schedule") return "bots.threadKindSchedule" as const;
+  return "bots.threadKindHuman" as const;
+}
+
+function getThreadLifecycleMeta(
+  thr: BotTaskThreadBrief,
+  theme: PluginTheme,
+): {
+  labelKey:
+    | "bots.threadLifecycleActive"
+    | "bots.threadLifecycleReady"
+    | "bots.threadLifecycleArchived"
+    | "bots.threadLifecycleUserArchived";
+  color: string;
+} {
+  if (thr.lifecycleState === "ready_to_archive") {
+    return { labelKey: "bots.threadLifecycleReady", color: theme.colors.statusWarning };
+  }
+  if (thr.lifecycleState === "archived") {
+    return {
+      labelKey:
+        thr.archivedReason === "user"
+          ? "bots.threadLifecycleUserArchived"
+          : "bots.threadLifecycleArchived",
+      color: theme.colors.foregroundMuted,
+    };
+  }
+  return { labelKey: "bots.threadLifecycleActive", color: theme.colors.accent };
 }
 
 const EMPTY_COUNTS: BotTaskListCounts = {
@@ -52,6 +129,8 @@ export function BotTasksPanel({
   bot,
   actorMemberId,
   canEdit,
+  threads = [],
+  archivedThreads = [],
   sourceThreadId = null,
   focusedTaskId = null,
   onFocusTaskConsumed,
@@ -521,6 +600,7 @@ export function BotTasksPanel({
         const isConfirmingForce = confirmForceDispatchId === task.taskId;
         const isMenuOpen = openMenuTaskId === task.taskId;
         const statusTone = getBotTaskStatusTone(task.status, theme);
+        const resolvedThreads = resolveTaskLinkedThreads(task, threads, archivedThreads);
         const showBlocker =
           (task.status === "blocked" || task.status === "waiting") && Boolean(task.blockedReason);
         let cardBorderColor = theme.colors.border;
@@ -560,7 +640,7 @@ export function BotTasksPanel({
             );
           }
 
-          if (task.sourceThreadId && onSwitchToThread) {
+          if (task.sourceThreadId && onSwitchToThread && resolvedThreads.length === 0) {
             return (
               <View style={styles.actionRow}>
                 <Pressable
@@ -699,6 +779,28 @@ export function BotTasksPanel({
                   </Pressable>
                 ) : null}
 
+                {canEdit && hostEntry.updateBotTask ? (
+                  <Pressable
+                    testID={`bot-task-bind-thread-btn-${task.taskId}`}
+                    accessibilityRole="button"
+                    disabled={isBusy}
+                    onPress={() => {
+                      setOpenMenuTaskId(null);
+                      setEditingTask(task);
+                      setEditorOpen(true);
+                    }}
+                    style={[
+                      styles.menuActionBtn,
+                      { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                    ]}
+                  >
+                    <Icon name="Link" size={11} color={theme.colors.foreground} />
+                    <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                      {t("bots.tasksBindThreadAction")}
+                    </Text>
+                  </Pressable>
+                ) : null}
+
                 <Pressable
                   testID={`bot-task-flow-btn-${task.taskId}`}
                   accessibilityRole="button"
@@ -814,6 +916,88 @@ export function BotTasksPanel({
                 {t("bots.tasksBlockedLabel", { reason: task.blockedReason! })}
               </Text>
             ) : null}
+
+            {resolvedThreads.length > 0
+              ? (() => {
+                  const primaryThr =
+                    resolvedThreads.find((thr) => thr.relation === "source") ?? resolvedThreads[0]!;
+                  const extraCount = resolvedThreads.length - 1;
+                  const lifecycleMeta = getThreadLifecycleMeta(primaryThr, theme);
+                  const threadRowBody = (
+                    <>
+                      <Icon name="MessageSquare" size={11} color={lifecycleMeta.color} />
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontSize: 11,
+                          fontWeight: "500",
+                          color: theme.colors.foreground,
+                          flexShrink: 1,
+                        }}
+                      >
+                        {primaryThr.title}
+                      </Text>
+                      <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                        {t(getThreadKindLabelKey(primaryThr.kind))}
+                      </Text>
+                      <View
+                        style={[
+                          styles.threadStateChip,
+                          {
+                            backgroundColor: theme.colors.surface1,
+                            borderColor: lifecycleMeta.color,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 10,
+                            fontWeight: "600",
+                            color: lifecycleMeta.color,
+                          }}
+                        >
+                          {t(lifecycleMeta.labelKey)}
+                        </Text>
+                      </View>
+                      {extraCount > 0 ? (
+                        <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                          {`+${extraCount}`}
+                        </Text>
+                      ) : null}
+                    </>
+                  );
+                  return onSwitchToThread ? (
+                    <Pressable
+                      testID={`bot-task-linked-thread-${task.taskId}`}
+                      accessibilityRole="button"
+                      hitSlop={4}
+                      onPress={() => onSwitchToThread(primaryThr.threadId)}
+                      style={[
+                        styles.linkedThreadBar,
+                        {
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: theme.colors.border,
+                        },
+                      ]}
+                    >
+                      {threadRowBody}
+                    </Pressable>
+                  ) : (
+                    <View
+                      testID={`bot-task-linked-thread-${task.taskId}`}
+                      style={[
+                        styles.linkedThreadBar,
+                        {
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: theme.colors.border,
+                        },
+                      ]}
+                    >
+                      {threadRowBody}
+                    </View>
+                  );
+                })()
+              : null}
 
             {isDrift ? (
               <View
@@ -956,6 +1140,8 @@ export function BotTasksPanel({
           bot={bot}
           actorMemberId={actorMemberId}
           editingTask={editingTask}
+          threads={threads}
+          archivedThreads={archivedThreads}
           sourceThreadId={sourceThreadId}
           onSaved={(savedTask, meta) => {
             emitChanged();
@@ -1123,5 +1309,21 @@ const styles = StyleSheet.create({
     borderRadius: 7,
     paddingHorizontal: 8,
     paddingVertical: 5,
+  },
+  linkedThreadBar: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 5,
+    borderWidth: 1,
+    borderRadius: 7,
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+  },
+  threadStateChip: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
   },
 });

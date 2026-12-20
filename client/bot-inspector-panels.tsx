@@ -20,6 +20,7 @@ import {
   type BotMemoryMode,
   type BotProfileScope,
   type BotSkillSummary,
+  type BotThreadSummary,
   type BotTriggerRunRecord,
   type BotWorkbenchInspectorTab,
   type TeamCollabMcpRegistryTestOutput,
@@ -66,6 +67,8 @@ export interface BotInspectorPanelsProps {
   onRolloverThread?: () => Promise<boolean | void> | boolean | void;
   threadBusy?: boolean;
   canEditTasks?: boolean;
+  threads?: readonly BotThreadSummary[];
+  archivedThreads?: readonly BotThreadSummary[];
   sourceThreadId?: string | null;
   focusedTaskId?: string | null;
   onFocusTaskConsumed?: () => void;
@@ -101,6 +104,8 @@ export function BotInspectorPanels({
   onRolloverThread,
   threadBusy = false,
   canEditTasks,
+  threads = [],
+  archivedThreads = [],
   sourceThreadId = null,
   focusedTaskId = null,
   onFocusTaskConsumed,
@@ -1428,6 +1433,8 @@ export function BotInspectorPanels({
           bot={bot}
           actorMemberId={actorMemberId}
           canEdit={canEditTasks ?? canEdit}
+          threads={threads}
+          archivedThreads={archivedThreads}
           sourceThreadId={sourceThreadId}
           focusedTaskId={focusedTaskId}
           onFocusTaskConsumed={onFocusTaskConsumed}

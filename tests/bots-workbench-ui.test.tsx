@@ -38,6 +38,7 @@ import { BotInspectorPanels } from "../client/bot-inspector-panels.js";
 import { BotSkillsTriggersPanels } from "../client/bot-skills-triggers-panels.js";
 import { BotWorkbenchScreen } from "../client/bot-workbench-screen.js";
 import {
+  notifyBotTasksChanged,
   notifyTeamBotsChanged,
   registerTeamCollabHost,
   resetTeamCollabHostRegistry,
@@ -3252,6 +3253,325 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       }
       reg.dispose();
       resetTeamCollabHostRegistry();
+    }
+  });
+
+  it("renders linked tasks strip, subtasks-active pill, ready-to-archive banner actions, tasks_completed badge, auto-reopen switchback, and Guardrails auto-archive chips", async () => {
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+    updateSidebarPreferences({ defaultMemberId: "jerry", botWorkbenchInspectorOpen: true });
+
+    const ts = "2026-12-18T10:00:00.000Z";
+    const bot = {
+      ...SAMPLE_BOT_SUMMARY.bot,
+      id: "bot-lc-1",
+      name: "LifecycleBot",
+      primaryAgentId: "ag_lc_ready",
+      guardrails: {
+        ...SAMPLE_BOT_SUMMARY.bot.guardrails,
+        taskAutoArchiveHours: null,
+      },
+    };
+    const updateThreadCalls: Array<Record<string, unknown>> = [];
+    const updateBotCalls: Array<Record<string, unknown>> = [];
+    let isArchivedReopened = false;
+
+    const makeThreads = () => {
+      const active: Array<Record<string, unknown>> = [
+        {
+          threadId: "thr_lc_ready",
+          botId: bot.id,
+          agentId: "ag_lc_ready",
+          title: "Cutover",
+          isPrimary: false,
+          kind: "human",
+          createdByMemberId: "jerry",
+          createdAt: ts,
+          lastActivityAt: ts,
+          taskSummary: {
+            totalCount: 5,
+            activeCount: 0,
+            terminalCount: 5,
+            allTasksTerminal: true,
+            readyToArchive: true,
+            cooldownBaseAt: ts,
+            cooldownHours: 24,
+            autoArchiveAt: new Date(Date.now() + 2 * 3_600_000 + 15 * 60_000).toISOString(),
+            autoArchivePausedReason: null,
+            directTasks: [1, 2, 3, 4, 5].map((i) => ({
+              taskId: `tsk_lc_${i}`,
+              title: `Task ${i}`,
+              status: "done" as const,
+              ownerBotId: bot.id,
+              isDirect: true,
+            })),
+          },
+        },
+        {
+          threadId: "thr_lc_sub",
+          botId: bot.id,
+          agentId: "ag_lc_sub",
+          title: "Subtask Active",
+          isPrimary: true,
+          kind: "human",
+          createdByMemberId: "jerry",
+          createdAt: ts,
+          lastActivityAt: ts,
+          taskSummary: {
+            totalCount: 2,
+            activeCount: 1,
+            terminalCount: 1,
+            allTasksTerminal: false,
+            readyToArchive: false,
+            cooldownBaseAt: null,
+            cooldownHours: 24,
+            autoArchiveAt: null,
+            autoArchivePausedReason: null,
+            directTasks: [
+              {
+                taskId: "tsk_lc_root_done",
+                title: "Parent Done",
+                status: "done" as const,
+                ownerBotId: bot.id,
+                isDirect: true,
+              },
+            ],
+          },
+        },
+      ];
+      const archived: Array<Record<string, unknown>> = [
+        {
+          threadId: "thr_lc_arch",
+          botId: bot.id,
+          agentId: "ag_lc_arch",
+          title: "Auto Completed",
+          isPrimary: false,
+          kind: "human",
+          createdByMemberId: "jerry",
+          createdAt: ts,
+          lastActivityAt: ts,
+          archivedAt: ts,
+          archivedReason: "tasks_completed",
+        },
+      ];
+      if (isArchivedReopened) {
+        const reopened = archived.shift()!;
+        active.push({ ...reopened, archivedAt: null, archivedReason: null });
+      }
+      return { active, archived };
+    };
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async () => ({ ok: true, workspaceId: "ws", owner: null }) as never,
+      fetchSnapshot: async () => ({}) as never,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => {
+        const { active } = makeThreads();
+        return {
+          found: true,
+          summary: {
+            ...SAMPLE_BOT_SUMMARY,
+            bot,
+            threads: active,
+            canEdit: true,
+          },
+        } as never;
+      },
+      readBotBrain: async () => {
+        const { active, archived } = makeThreads();
+        return {
+          bot,
+          hostId: "m4",
+          avatarDataUri: null,
+          soulMarkdown: "",
+          coreMemoryMarkdown: "",
+          coreMemoryBytes: 0,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          skills: [],
+          evolutionProposals: [],
+          recentRuns: [],
+          threads: active,
+          archivedThreads: archived,
+          canEdit: true,
+        } as never;
+      },
+      updateBotThread: async (input) => {
+        updateThreadCalls.push(input as unknown as Record<string, unknown>);
+        const { active, archived } = makeThreads();
+        return {
+          ok: true,
+          thread: active[0],
+          activeThreads: active,
+          archivedThreads: archived,
+        } as never;
+      },
+      updateBot: async (input) => {
+        updateBotCalls.push(input as unknown as Record<string, unknown>);
+        return { ok: true, bot } as never;
+      },
+      listBotTasks: async () => ({
+        hostId: "m4",
+        tasks: [],
+        counts: {
+          total: 0,
+          active: 0,
+          pending: 0,
+          inProgress: 0,
+          waiting: 0,
+          blocked: 0,
+          done: 0,
+          cancelled: 0,
+          driftAlert: 0,
+        },
+        nextCursor: null,
+      }),
+    });
+
+    let wbRenderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            layout: { compact: false, platform: "web" },
+            params: {
+              hostId: "m4",
+              botId: bot.id,
+              threadId: "thr_lc_ready",
+              actorMemberId: "jerry",
+            },
+          }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      });
+
+      const hasTestId = (id: string) =>
+        wbRenderer!.root.findAll((n) => n.props?.testID === id).length > 0;
+      const pressTestId = async (id: string) => {
+        const node = wbRenderer!.root.findAll(
+          (n) => n.props?.testID === id && typeof n.props?.onPress === "function",
+        )[0]!;
+        await act(async () => {
+          await node.props.onPress();
+        });
+      };
+
+      // Linked tasks strip caps at 4 + overflow chip
+      expect(hasTestId("bot-workbench-linked-tasks-strip")).toBe(true);
+      expect(hasTestId("bot-workbench-linked-task-tsk_lc_1")).toBe(true);
+      expect(hasTestId("bot-workbench-linked-task-tsk_lc_5")).toBe(false);
+      expect(hasTestId("bot-workbench-linked-tasks-overflow")).toBe(true);
+
+      // Ready-to-archive banner with archive now & pin to keep actions
+      expect(hasTestId("bot-workbench-ready-to-archive-banner")).toBe(true);
+      await pressTestId("bot-workbench-archive-now-btn");
+      await pressTestId("bot-workbench-pin-keep-btn");
+      expect(
+        updateThreadCalls.some((c) => c.threadId === "thr_lc_ready" && c.archived === true),
+      ).toBe(true);
+      expect(
+        updateThreadCalls.some((c) => c.threadId === "thr_lc_ready" && c.pinned === true),
+      ).toBe(true);
+
+      // Switch to thread with terminal direct task but active subtask -> shows neutral pill
+      await act(async () => wbRenderer!.unmount());
+      wbRenderer = null;
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            layout: { compact: false, platform: "web" },
+            params: { hostId: "m4", botId: bot.id, threadId: "thr_lc_sub", actorMemberId: "jerry" },
+          }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      });
+      expect(hasTestId("bot-workbench-subtasks-active-pill")).toBe(true);
+
+      // Opening requestedThreadId that is soft-archived enters preview mode with tasks_completed badge
+      await act(async () => wbRenderer!.unmount());
+      wbRenderer = null;
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            layout: { compact: false, platform: "web" },
+            params: {
+              hostId: "m4",
+              botId: bot.id,
+              threadId: "thr_lc_arch",
+              actorMemberId: "jerry",
+            },
+          }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      });
+      const textBefore = JSON.stringify(wbRenderer!.toJSON());
+      expect(textBefore).toContain("bots.threadTasksCompletedBadge");
+      expect(textBefore).toContain("bots.restoreThreadAction");
+
+      // Subsequent refresh where thread moved back into active threads exits archived preview automatically
+      isArchivedReopened = true;
+      await act(async () => {
+        notifyBotTasksChanged();
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      });
+      const textAfter = JSON.stringify(wbRenderer!.toJSON());
+      expect(textAfter).not.toContain("bots.threadTasksCompletedBadge");
+
+      // Guardrails card chip test via BotSkillsTriggersPanels
+      let panelRenderer!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        panelRenderer = TestRenderer.create(
+          React.createElement(BotSkillsTriggersPanels, {
+            activeTab: "triggers",
+            theme: TEST_THEME,
+            hostEntry: reg.entry,
+            bot,
+            actorMemberId: "jerry",
+            canEdit: true,
+            skills: [],
+            configuredSecretKeys: [],
+            recentRuns: [],
+            onRefreshBrain: async () => {},
+          }),
+        );
+      });
+      await act(async () => {
+        const chip = panelRenderer.root.findAll(
+          (n) =>
+            n.props?.testID === "bot-guardrail-auto-archive-72" &&
+            typeof n.props?.onPress === "function",
+        )[0]!;
+        chip.props.onPress();
+      });
+      const textOf = (node: ReactTestInstance): string =>
+        node.children.map((child) => (typeof child === "string" ? child : textOf(child))).join("");
+      await act(async () => {
+        await panelRenderer.root
+          .findAll((n) => n.type === Pressable && n.props?.accessibilityRole === "button")
+          .find((n) => textOf(n).includes("bots.saveGuardrailsAction"))!
+          .props.onPress();
+      });
+      expect(
+        (updateBotCalls[0]?.guardrails as { taskAutoArchiveHours?: number | null })
+          ?.taskAutoArchiveHours,
+      ).toBe(72);
+      await act(async () => panelRenderer.unmount());
+    } finally {
+      if (wbRenderer) {
+        await act(async () => wbRenderer!.unmount());
+      }
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      resetSidebarPreferencesForTests();
     }
   });
 });

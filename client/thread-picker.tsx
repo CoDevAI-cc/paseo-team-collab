@@ -303,6 +303,42 @@ export function ThreadPickerBody({
                   </Text>
                 </View>
               ) : null}
+              {(() => {
+                const ts = thr.taskSummary;
+                if (!ts || ts.totalCount <= 0) return null;
+                let pillTestId: string;
+                let pillColor: string;
+                let pillLabel: string;
+                if (ts.readyToArchive) {
+                  pillTestId = `thread-task-ready-${thr.threadId}`;
+                  pillColor = theme.colors.statusWarning;
+                  pillLabel = t("bots.threadReadyToArchiveBadge");
+                } else if (ts.activeCount > 0) {
+                  pillTestId = `thread-task-active-${thr.threadId}`;
+                  pillColor = theme.colors.accent;
+                  pillLabel = t("bots.threadActiveTasksBadge", { count: ts.activeCount });
+                } else if (ts.allTasksTerminal && (thr.isPrimary || Boolean(thr.pinnedAt))) {
+                  pillTestId = `thread-task-done-${thr.threadId}`;
+                  pillColor = theme.colors.statusSuccess;
+                  pillLabel = t("bots.threadAllTasksDoneBadge", { count: ts.totalCount });
+                } else {
+                  return null;
+                }
+                return (
+                  <View
+                    testID={pillTestId}
+                    style={[
+                      styles.metaTag,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: pillColor,
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.metaTagText, { color: pillColor }]}>{pillLabel}</Text>
+                  </View>
+                );
+              })()}
               {showCreator && thr.createdByMemberId ? (
                 <Text
                   numberOfLines={1}

@@ -28,20 +28,20 @@
 
 ## Batch 2（Commit 2）：工作台 UI、线程选择、任务手动改绑、设置页、图谱视图与双语 i18n
 
-- [ ] **线程列表与工作台交互**
+- [x] **线程列表与工作台交互**
   - `client/thread-picker.tsx`：`rowMetaLine` 新增任务进度标（进行中计数 / 可收尾标记 / 主线程或钉选全部完成计数）。
   - `client/bot-workbench-screen.tsx`：顶栏下方新增关联任务标签条（点击聚焦 `"tasks"`）与可收尾倒计时条（含护栏暂停/关闭提示、「立即归档」「钉选保留」按钮）；归档 Modal 与 Banner 增 `"tasks_completed"` 徽章；修复 `handleSwitchToTaskThread` / `requestedThreadId` 跳转归档线程与自动恢复后无缝切回活跃态。
-- [ ] **任务面板与编辑器手动改绑**
+- [x] **任务面板与编辑器手动改绑**
   - `client/bot-inspector-panels.tsx` & `client/bot-tasks-panel.tsx`：透传 `threads` / `archivedThreads`；任务卡片渲染关联线程标题、类型、生命周期状态（活跃/可收尾/已归档）及跳转；菜单增加「关联/改绑线程」。
   - `client/bot-task-editor-modal.tsx`：创建/编辑支持 `[不关联]` / 同 Bot 活跃线程 / 可恢复软归档线程；切换 `ownerBotId` 时按单调 `threadsSeqRef` 重拉线程；解绑显式传 `null`；选中归档线程且非终态时显示自动恢复提示。
-- [ ] **设置页与 Guardrails 配置**
+- [x] **设置页与 Guardrails 配置**
   - `client/settings-screen.tsx`：宿主机策略区增 `botThreadTaskAutoArchiveHours` 下拉项（关闭 / 1h / 6h / 12h / 24h / 72h / 7d）。
   - `client/bot-skills-triggers-panels.tsx`：Bot Guardrails 卡片增 `taskAutoArchiveHours` 覆盖芯片组（继承全局 / 关闭 / 6h / 24h / 72h / 7d）。
-- [ ] **Task Flow 图谱与双语 i18n**
+- [x] **Task Flow 图谱与双语 i18n**
   - `client/bot-task-flow-view.tsx`：任务卡片 `pillRow` 增精简线程标（不新增独立 Thread 节点）。
   - `client/bot-graph-detail-drawer.tsx`：`task_node` 详情抽屉列关联线程列表并经 `openHostBotWorkbench` 一键跳线程。
   - `client/locales/en.json` & `client/locales/zh-CN.json`：补齐 [design.md](design.md) §6.2 全部双语 Key。
-- [ ] **Batch 2 单测与验收**
+- [x] **Batch 2 单测与验收**
   - 更新/新增测试：`tests/bots-thread-picker-ui.test.tsx`、`tests/bots-workbench-ui.test.tsx`、`tests/bot-tasks-ui.test.tsx`、`tests/bot-graph-ui.test.tsx`、`tests/native-styles.test.tsx`、`tests/sidebar-ui-i18n.test.ts`、`tests/paseo-runtime-invariants.test.ts`、`tests/host-modules.test.ts`。
   - 验收命令：`npm run check:fast` 与上述 UI 及守卫测试全绿。
 

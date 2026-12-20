@@ -972,7 +972,7 @@ export function computeTaskFlowCanvasLayout(
 ): TaskFlowCanvasLayout {
   const mode = options.mode;
   const cardW = 248;
-  const cardH = 124;
+  const cardH = 140;
   const colGap = 64;
   const rowGap = 20;
   const lanePadY = 16;

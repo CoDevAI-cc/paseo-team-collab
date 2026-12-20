@@ -146,6 +146,35 @@ export function BotTaskFlowView({
                 </Text>
               </View>
             ) : null}
+            {(() => {
+              const linkedThreads = task.linkedThreads ?? [];
+              if (linkedThreads.length === 0) return null;
+              const primaryThread =
+                linkedThreads.find((th) => th.relation === "source") ?? linkedThreads[0]!;
+              const extraCount = linkedThreads.length - 1;
+              let threadPillBorder = theme.colors.border;
+              let threadPillColor = theme.colors.foreground;
+              if (primaryThread.lifecycleState === "ready_to_archive") {
+                threadPillBorder = theme.colors.statusWarning;
+                threadPillColor = theme.colors.statusWarning;
+              } else if (primaryThread.lifecycleState === "archived") {
+                threadPillColor = theme.colors.foregroundMuted;
+              }
+              return (
+                <View
+                  testID={`bot-flow-thread-pill-${task.taskId}`}
+                  style={[styles.miniPill, { borderColor: threadPillBorder }]}
+                >
+                  <Icon name="MessageSquare" size={10} color={threadPillColor} />
+                  <Text
+                    numberOfLines={1}
+                    style={{ fontSize: 10, color: threadPillColor, flexShrink: 1 }}
+                  >
+                    {extraCount > 0 ? `${primaryThread.title} +${extraCount}` : primaryThread.title}
+                  </Text>
+                </View>
+              );
+            })()}
           </View>
         </Pressable>
 

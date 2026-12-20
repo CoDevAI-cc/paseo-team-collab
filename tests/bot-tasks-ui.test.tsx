@@ -1834,4 +1834,270 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     xBotReg.dispose();
     reg.dispose();
   });
+
+  it("renders linked thread bar & bind menu action, supports editor thread rebind/unbind with explicit null, excludes paseo_archived, and shows reopen hint", async () => {
+    setPlatformOs("ios");
+    const ts = "2026-12-18T10:00:00.000Z";
+    const secBot = { ...SAMPLE_BOT_SUMMARY.bot, id: "sec-bot-th", name: "Sec Bot" };
+    const updateCalls: Array<Record<string, unknown>> = [];
+    const readBrainCalls: string[] = [];
+    const switchedThreads: string[] = [];
+
+    const activeThr = {
+      threadId: "thr_act_1",
+      botId: SAMPLE_BOT_SUMMARY.bot.id,
+      agentId: "ag_act_1",
+      title: "Feature Chat",
+      isPrimary: false,
+      kind: "human" as const,
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+    };
+    const softArchThr = {
+      threadId: "thr_arch_soft",
+      botId: SAMPLE_BOT_SUMMARY.bot.id,
+      agentId: "ag_arch_soft",
+      title: "Old Done Chat",
+      isPrimary: false,
+      kind: "human" as const,
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "tasks_completed" as const,
+    };
+    const deadThr = {
+      threadId: "thr_arch_dead",
+      botId: SAMPLE_BOT_SUMMARY.bot.id,
+      agentId: "ag_arch_dead",
+      title: "Dead Paseo Chat",
+      isPrimary: false,
+      kind: "human" as const,
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "paseo_archived" as const,
+    };
+
+    const taskWithThread = makeTask({
+      taskId: "tsk_linked_ui",
+      title: "Linked UI Task",
+      status: "in_progress",
+      sourceThreadId: activeThr.threadId,
+      sourceThread: {
+        threadId: activeThr.threadId,
+        botId: activeThr.botId,
+        title: activeThr.title,
+        kind: "human",
+        isPrimary: false,
+        pinned: false,
+        lifecycleState: "ready_to_archive",
+        archivedAt: null,
+        archivedReason: null,
+        autoArchiveAt: null,
+        relation: "source",
+      },
+      linkedThreads: [
+        {
+          threadId: activeThr.threadId,
+          botId: activeThr.botId,
+          title: activeThr.title,
+          kind: "human",
+          isPrimary: false,
+          pinned: false,
+          lifecycleState: "ready_to_archive",
+          archivedAt: null,
+          archivedReason: null,
+          autoArchiveAt: null,
+          relation: "source",
+        },
+        {
+          threadId: softArchThr.threadId,
+          botId: softArchThr.botId,
+          title: softArchThr.title,
+          kind: "human",
+          isPrimary: false,
+          pinned: false,
+          lifecycleState: "archived",
+          archivedAt: ts,
+          archivedReason: "tasks_completed",
+          autoArchiveAt: null,
+          relation: "link",
+        },
+      ],
+    });
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBots: async () => ({
+          hostId: "m4",
+          bots: [SAMPLE_BOT_SUMMARY, { ...SAMPLE_BOT_SUMMARY, bot: secBot }],
+        }),
+        readBotBrain: async ({ botId }) => {
+          readBrainCalls.push(botId);
+          return {
+            bot: secBot,
+            hostId: "m4",
+            avatarDataUri: null,
+            soulMarkdown: "",
+            coreMemoryMarkdown: "",
+            coreMemoryBytes: 0,
+            memoryDocs: [],
+            mcpTemplates: [],
+            configuredSecretKeys: [],
+            skills: [],
+            evolutionProposals: [],
+            recentRuns: [],
+            threads: [
+              {
+                threadId: "thr_sec_1",
+                botId: secBot.id,
+                agentId: "ag_sec_1",
+                title: "Sec Thread",
+                isPrimary: true,
+                kind: "human",
+                createdByMemberId: "jerry",
+                createdAt: ts,
+                lastActivityAt: ts,
+              },
+            ],
+            archivedThreads: [],
+            canEdit: true,
+          } as never;
+        },
+        listBotTasks: async () => ({
+          hostId: "m4",
+          tasks: [taskWithThread],
+          counts: {
+            total: 1,
+            active: 1,
+            pending: 0,
+            inProgress: 1,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            driftAlert: 0,
+          },
+          nextCursor: null,
+        }),
+        updateBotTask: async (input) => {
+          updateCalls.push(input as unknown as Record<string, unknown>);
+          return { ok: true, task: taskWithThread };
+        },
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+          threads={[activeThr]}
+          archivedThreads={[softArchThr, deadThr]}
+          onSwitchToThread={(tid) => switchedThreads.push(tid)}
+        />,
+      );
+    });
+    await flushUi();
+
+    // Structured linked-thread bar displays title, kind, lifecycle, +1, and navigates on click
+    const bar = findAllByTestIdUnique(
+      panelRenderer.root,
+      "bot-task-linked-thread-tsk_linked_ui",
+    )[0]!;
+    expect(collectText(bar)).toContain("Feature Chat");
+    expect(collectText(bar)).toContain("bots.threadKindHuman");
+    expect(collectText(bar)).toContain("bots.threadLifecycleReady");
+    expect(collectText(bar)).toContain("+1");
+    await act(async () => {
+      bar.props.onPress();
+    });
+    expect(switchedThreads).toEqual(["thr_act_1"]);
+
+    // Open menu -> click Bind/change thread -> opens editor with thread choices (paseo_archived excluded)
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-more-btn-tsk_linked_ui")
+        .props.onPress();
+    });
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) =>
+            n.type === Pressable && n.props?.testID === "bot-task-bind-thread-btn-tsk_linked_ui",
+        )
+        .props.onPress();
+    });
+    await flushUi();
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-thread-thr_act_1"),
+    ).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-thread-thr_arch_soft"),
+    ).toHaveLength(1);
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-thread-thr_arch_dead"),
+    ).toHaveLength(0);
+
+    // Selecting soft-archived thread on active task shows reopen hint
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-editor-thread-thr_arch_soft",
+        )
+        .props.onPress();
+    });
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-thread-reopen-hint"),
+    ).toHaveLength(1);
+
+    // Switching ownerBotId clears selection and fetches target Bot threads
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-advanced-toggle")
+        .props.onPress();
+    });
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-owner-sec-bot-th")
+        .props.onPress();
+    });
+    await flushUi();
+    expect(readBrainCalls).toContain("sec-bot-th");
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-task-editor-thread-thr_sec_1"),
+    ).toHaveLength(1);
+
+    // Switching back to original owner and selecting [No linked thread] submits explicit sourceThreadId: null
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) =>
+            n.type === Pressable &&
+            n.props?.testID === `bot-task-editor-owner-${SAMPLE_BOT_SUMMARY.bot.id}`,
+        )
+        .props.onPress();
+    });
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-thread-none")
+        .props.onPress();
+    });
+    await act(async () => {
+      await panelRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-submit-btn")
+        .props.onPress();
+    });
+    expect(updateCalls[0]?.sourceThreadId).toBeNull();
+
+    await act(async () => panelRenderer.unmount());
+    reg.dispose();
+  });
 });

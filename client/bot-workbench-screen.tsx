@@ -27,6 +27,7 @@ import {
   type BotCanonicalInspectorTab,
   type BotRuntimeStatus,
   type BotRuntimeSummary,
+  type BotThreadAutoArchivePauseReason,
   type BotThreadSummary,
   type TeamCollabBotsBrainReadOutput,
 } from "../shared/contracts.js";
@@ -36,6 +37,7 @@ import { detectBotThreadModelDrift, formatBotModelSummary } from "../shared/bot-
 import { BotAvatar } from "./bot-avatars.js";
 import { BotEditorModal } from "./bot-editor-modal.js";
 import { BotInspectorPanels } from "./bot-inspector-panels.js";
+import { getBotTaskStatusTone } from "./bot-task-timeline-card.js";
 import {
   consumePendingFocusBotTask,
   getActiveTeamCollabBot,
@@ -109,6 +111,23 @@ function mergeThreadSummarySnapshot(
         : {}),
     };
   });
+}
+
+function getAutoArchivePauseReasonLabelKey(reason: BotThreadAutoArchivePauseReason) {
+  switch (reason) {
+    case "running":
+      return "bots.threadPauseReasonRunning" as const;
+    case "waiting_on":
+      return "bots.threadPauseReasonWaitingOn" as const;
+    case "pending_permission":
+      return "bots.threadPauseReasonPendingPermission" as const;
+    case "requires_attention":
+      return "bots.threadPauseReasonRequiresAttention" as const;
+    case "active_delegation":
+      return "bots.threadPauseReasonActiveDelegation" as const;
+    case "asks_user":
+      return "bots.threadPauseReasonAsksUser" as const;
+  }
 }
 
 export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: PluginScreenProps) {
@@ -205,6 +224,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   }, [botId, targetHostId]);
   const [archivedModalOpen, setArchivedModalOpen] = useState(false);
   const [viewingArchivedThreadId, setViewingArchivedThreadId] = useState<string | null>(null);
+  const [countdownNowMs, setCountdownNowMs] = useState(() => Date.now());
+  const viewingArchivedThreadIdRef = useRef<string | null>(null);
+  viewingArchivedThreadIdRef.current = viewingArchivedThreadId;
+  const pendingSwitchThreadIdRef = useRef<string | null>(null);
   const [threadBusy, setThreadBusy] = useState(false);
   const [draftMessage, setDraftMessage] = useState("");
   const [sending, setSending] = useState(false);
@@ -392,24 +415,55 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       summaryEpochRef.current += 1;
       setSummary(botRes.summary);
       setBrain(brainRes);
-      setSelectedThreadId((prev) => {
-        if (isSameLoadedTarget && prev && brainRes.threads.some((thr) => thr.threadId === prev)) {
-          return prev;
+      const pendingSwitchId = pendingSwitchThreadIdRef.current;
+      const prevViewingArchivedId = viewingArchivedThreadIdRef.current;
+      if (pendingSwitchId && brainRes.threads.some((thr) => thr.threadId === pendingSwitchId)) {
+        pendingSwitchThreadIdRef.current = null;
+        setViewingArchivedThreadId(null);
+        setSelectedThreadId(pendingSwitchId);
+      } else if (
+        pendingSwitchId &&
+        (brainRes.archivedThreads ?? []).some((thr) => thr.threadId === pendingSwitchId)
+      ) {
+        pendingSwitchThreadIdRef.current = null;
+        setViewingArchivedThreadId(pendingSwitchId);
+      } else if (
+        prevViewingArchivedId &&
+        brainRes.threads.some((thr) => thr.threadId === prevViewingArchivedId)
+      ) {
+        // Thread auto-reopened while previewing it: switch seamlessly back to active view.
+        setViewingArchivedThreadId(null);
+        setSelectedThreadId(prevViewingArchivedId);
+      } else {
+        setSelectedThreadId((prev) => {
+          if (isSameLoadedTarget && prev && brainRes.threads.some((thr) => thr.threadId === prev)) {
+            return prev;
+          }
+          return (
+            resolveDefaultBotThreadId({
+              threads: brainRes.threads,
+              requestedThreadId,
+              lastThreadId: getSidebarPreferences().botWorkbenchUi.lastThreadByBot[workbenchBotKey],
+            }) ?? ""
+          );
+        });
+        if (
+          requestedThreadId &&
+          appliedReqThreadRef.current !== requestedThreadId &&
+          !brainRes.threads.some((thr) => thr.threadId === requestedThreadId) &&
+          (brainRes.archivedThreads ?? []).some((thr) => thr.threadId === requestedThreadId)
+        ) {
+          appliedReqThreadRef.current = requestedThreadId;
+          setViewingArchivedThreadId(requestedThreadId);
+        } else {
+          setViewingArchivedThreadId((prev) => {
+            if (prev && (brainRes.archivedThreads ?? []).some((thr) => thr.threadId === prev)) {
+              return prev;
+            }
+            return null;
+          });
         }
-        return (
-          resolveDefaultBotThreadId({
-            threads: brainRes.threads,
-            requestedThreadId,
-            lastThreadId: getSidebarPreferences().botWorkbenchUi.lastThreadByBot[workbenchBotKey],
-          }) ?? ""
-        );
-      });
-      setViewingArchivedThreadId((prev) => {
-        if (prev && (brainRes.archivedThreads ?? []).some((thr) => thr.threadId === prev)) {
-          return prev;
-        }
-        return null;
-      });
+      }
     } catch (error) {
       if (seq !== loadSeqRef.current) return;
       loadedTargetKeyRef.current = null;
@@ -440,20 +494,6 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const handleFocusTaskConsumed = useCallback(() => {
     setFocusedTaskId(null);
   }, []);
-
-  const handleSwitchToTaskThread = useCallback(
-    (threadId: string) => {
-      const clean = threadId.trim();
-      if (!clean) return;
-      setViewingArchivedThreadId(null);
-      setSelectedThreadId(clean);
-      if (layout.compact) {
-        setMobileTab("chat");
-      }
-      void loadData();
-    },
-    [layout.compact, loadData],
-  );
 
   useEffect(() => {
     if (loadedTargetKeyRef.current !== targetKey) {
@@ -491,6 +531,29 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     });
   }, [brain?.threads, summary?.threads]);
 
+  const archivedThreads = brain?.archivedThreads ?? [];
+
+  const handleSwitchToTaskThread = useCallback(
+    (threadId: string) => {
+      const clean = threadId.trim();
+      if (!clean) return;
+      pendingSwitchThreadIdRef.current = clean;
+      const inActive = threads.some((thr) => thr.threadId === clean);
+      const inArchived = !inActive && archivedThreads.some((thr) => thr.threadId === clean);
+      if (inArchived) {
+        setViewingArchivedThreadId(clean);
+      } else {
+        setViewingArchivedThreadId(null);
+        setSelectedThreadId(clean);
+      }
+      if (layout.compact) {
+        setMobileTab("chat");
+      }
+      void loadData();
+    },
+    [archivedThreads, layout.compact, loadData, threads],
+  );
+
   useEffect(() => {
     if (!requestedThreadId || appliedReqThreadRef.current === requestedThreadId) {
       return;
@@ -500,8 +563,21 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       appliedReqThreadRef.current = requestedThreadId;
       setViewingArchivedThreadId(null);
       setSelectedThreadId(requestedThreadId);
+    } else if (archivedThreads.some((thr) => thr.threadId === requestedThreadId)) {
+      appliedReqThreadRef.current = requestedThreadId;
+      setViewingArchivedThreadId(requestedThreadId);
     }
-  }, [requestedThreadId, threads, summary?.threads]);
+  }, [archivedThreads, requestedThreadId, threads, summary?.threads]);
+
+  useEffect(() => {
+    if (
+      viewingArchivedThreadId &&
+      threads.some((thr) => thr.threadId === viewingArchivedThreadId)
+    ) {
+      setViewingArchivedThreadId(null);
+      setSelectedThreadId(viewingArchivedThreadId);
+    }
+  }, [threads, viewingArchivedThreadId]);
 
   const activeThread = useMemo(() => {
     const candidateThreads = threads.length > 0 ? threads : (summary?.threads ?? []);
@@ -566,12 +642,26 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     };
   }, [botId, targetHostId]);
 
-  const archivedThreads = brain?.archivedThreads ?? [];
   const viewingArchivedThread: BotThreadSummary | null = useMemo(() => {
     if (!viewingArchivedThreadId) return null;
     return archivedThreads.find((thr) => thr.threadId === viewingArchivedThreadId) ?? null;
   }, [archivedThreads, viewingArchivedThreadId]);
   const displayedThread = viewingArchivedThread ?? activeThread;
+
+  const shouldTickAutoArchiveCountdown = Boolean(
+    !viewingArchivedThread &&
+    activeThread?.taskSummary?.readyToArchive &&
+    activeThread.taskSummary.autoArchiveAt &&
+    !activeThread.taskSummary.autoArchivePausedReason,
+  );
+  useEffect(() => {
+    if (!shouldTickAutoArchiveCountdown) return;
+    setCountdownNowMs(Date.now());
+    const timer = setInterval(() => {
+      setCountdownNowMs(Date.now());
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, [shouldTickAutoArchiveCountdown, activeThread?.taskSummary?.autoArchiveAt]);
 
   const activeThreadIsUnread = Boolean(
     activeThread &&
@@ -1231,10 +1321,17 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         >
           <Icon name="Archive" size={12} color={theme.colors.statusWarning} />
           <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 11, flex: 1 }}>
-            {t("bots.threadArchivedBanner", { title: viewingArchivedThread.title })}
-            {viewingArchivedThread.archivedReason === "paseo_archived"
-              ? ` · ${t("bots.threadPaseoArchivedBadge")}`
-              : ""}
+            {(() => {
+              let reasonBadge = "";
+              if (viewingArchivedThread.archivedReason === "paseo_archived") {
+                reasonBadge = ` · ${t("bots.threadPaseoArchivedBadge")}`;
+              } else if (viewingArchivedThread.archivedReason === "tasks_completed") {
+                reasonBadge = ` · ${t("bots.threadTasksCompletedBadge")}`;
+              } else if (viewingArchivedThread.archivedReason === "auto_stale") {
+                reasonBadge = ` · ${t("bots.threadAutoStaleBadge")}`;
+              }
+              return `${t("bots.threadArchivedBanner", { title: viewingArchivedThread.title })}${reasonBadge}`;
+            })()}
           </Text>
           {viewingArchivedThread.archivedReason !== "paseo_archived" ? (
             <Pressable
@@ -1388,6 +1485,196 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           </Text>
         </View>
       ) : null}
+
+      {!viewingArchivedThread &&
+      activeThread?.taskSummary &&
+      activeThread.taskSummary.totalCount > 0 ? (
+        <View
+          testID="bot-workbench-linked-tasks-strip"
+          style={[
+            styles.linkedTasksStrip,
+            { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+          ]}
+        >
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.linkedTasksStripContent}
+          >
+            <Text style={{ fontSize: 10, fontWeight: "600", color: theme.colors.foregroundMuted }}>
+              {t("bots.threadLinkedTasksLabel")}
+            </Text>
+            {activeThread.taskSummary.directTasks.slice(0, 4).map((item) => {
+              const dotColor = getBotTaskStatusTone(item.status, theme);
+              return (
+                <Pressable
+                  key={item.taskId}
+                  testID={`bot-workbench-linked-task-${item.taskId}`}
+                  accessibilityRole="button"
+                  hitSlop={4}
+                  onPress={() => {
+                    setFocusedTaskId(item.taskId);
+                    selectInspectorTab("tasks");
+                    setInspectorOpenPersisted(true);
+                    if (layout.compact) {
+                      setMobileTab("tasks");
+                    }
+                  }}
+                  style={[
+                    styles.linkedTaskChip,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <View style={[styles.linkedTaskDot, { backgroundColor: dotColor }]} />
+                  <Text
+                    numberOfLines={1}
+                    style={{ fontSize: 11, color: theme.colors.foreground, maxWidth: 140 }}
+                  >
+                    {item.title}
+                  </Text>
+                </Pressable>
+              );
+            })}
+            {activeThread.taskSummary.directTasks.length > 4 ? (
+              <Pressable
+                testID="bot-workbench-linked-tasks-overflow"
+                accessibilityRole="button"
+                hitSlop={4}
+                onPress={() => {
+                  selectInspectorTab("tasks");
+                  setInspectorOpenPersisted(true);
+                  if (layout.compact) {
+                    setMobileTab("tasks");
+                  }
+                }}
+                style={[
+                  styles.linkedTaskChip,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                  {`+${activeThread.taskSummary.directTasks.length - 4}`}
+                </Text>
+              </Pressable>
+            ) : null}
+            {activeThread.taskSummary.activeCount > 0 &&
+            activeThread.taskSummary.directTasks.every(
+              (item) => item.status === "done" || item.status === "cancelled",
+            ) ? (
+              <View
+                testID="bot-workbench-subtasks-active-pill"
+                style={[
+                  styles.linkedTaskChip,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                  {t("bots.threadSubtasksActivePill")}
+                </Text>
+              </View>
+            ) : null}
+          </ScrollView>
+        </View>
+      ) : null}
+
+      {!viewingArchivedThread && activeThread?.taskSummary?.readyToArchive
+        ? (() => {
+            const ts = activeThread.taskSummary!;
+            let bannerText = t("bots.threadReadyBannerManual");
+            if (ts.autoArchivePausedReason) {
+              bannerText = t("bots.threadReadyBannerPaused", {
+                reason: t(getAutoArchivePauseReasonLabelKey(ts.autoArchivePausedReason)),
+              });
+            } else if (ts.cooldownHours > 0 && ts.autoArchiveAt) {
+              const targetMs = Date.parse(ts.autoArchiveAt);
+              const diffMins = Number.isFinite(targetMs)
+                ? Math.max(0, Math.floor((targetMs - countdownNowMs) / 60_000))
+                : 0;
+              let remaining = t("bots.threadCountdownSoon");
+              if (diffMins >= 60) {
+                remaining = t("bots.threadCountdownHoursMinutes", {
+                  hours: Math.floor(diffMins / 60),
+                  minutes: diffMins % 60,
+                });
+              } else if (diffMins >= 1) {
+                remaining = t("bots.threadCountdownMinutes", { minutes: diffMins });
+              }
+              bannerText = t("bots.threadReadyBannerCountdown", { remaining });
+            }
+            return (
+              <View
+                testID="bot-workbench-ready-to-archive-banner"
+                style={[
+                  styles.readyBanner,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderBottomColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <View style={styles.readyBannerTextRow}>
+                  <Icon name="Clock" size={12} color={theme.colors.statusWarning} />
+                  <Text
+                    numberOfLines={2}
+                    style={{ color: theme.colors.foreground, fontSize: 11, flex: 1 }}
+                  >
+                    {bannerText}
+                  </Text>
+                </View>
+                <View style={styles.readyBannerActions}>
+                  <Pressable
+                    testID="bot-workbench-archive-now-btn"
+                    accessibilityRole="button"
+                    disabled={threadBusy}
+                    hitSlop={4}
+                    onPress={() => void handleArchiveThread(activeThread)}
+                    style={[
+                      styles.smallPillBtn,
+                      styles.readyActionBtn,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.statusWarning,
+                        opacity: threadBusy ? 0.5 : 1,
+                      },
+                    ]}
+                  >
+                    <Icon name="Archive" size={11} color={theme.colors.statusWarning} />
+                    <Text
+                      style={{
+                        color: theme.colors.statusWarning,
+                        fontSize: 11,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {t("bots.threadArchiveNowAction")}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    testID="bot-workbench-pin-keep-btn"
+                    accessibilityRole="button"
+                    disabled={threadBusy}
+                    hitSlop={4}
+                    onPress={() => void handleTogglePinThread(activeThread)}
+                    style={[
+                      styles.smallPillBtn,
+                      styles.readyActionBtn,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.border,
+                        opacity: threadBusy ? 0.5 : 1,
+                      },
+                    ]}
+                  >
+                    <Icon name="Pin" size={11} color={theme.colors.foreground} />
+                    <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                      {t("bots.threadPinToKeepAction")}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            );
+          })()
+        : null}
 
       <View style={styles.chatBody}>
         {OptionalAgentChat && displayedThread?.agentId ? (
@@ -1919,6 +2206,8 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         onRolloverThread={activeThread ? handleRolloverThread : undefined}
         threadBusy={threadBusy}
         canEditTasks={canEditTasks}
+        threads={threads}
+        archivedThreads={archivedThreads}
         sourceThreadId={activeThread?.threadId ?? null}
         focusedTaskId={focusedTaskId}
         onFocusTaskConsumed={handleFocusTaskConsumed}
@@ -2048,6 +2337,8 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 onRolloverThread={activeThread ? handleRolloverThread : undefined}
                 threadBusy={threadBusy}
                 canEditTasks={canEditTasks}
+                threads={threads}
+                archivedThreads={archivedThreads}
                 sourceThreadId={activeThread?.threadId ?? null}
                 focusedTaskId={focusedTaskId}
                 onFocusTaskConsumed={handleFocusTaskConsumed}
@@ -2501,6 +2792,8 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                   .replace("T", " ");
                 if (isPaseoArchived) {
                   subLabel = t("bots.threadPaseoArchivedBadge");
+                } else if (thr.archivedReason === "tasks_completed") {
+                  subLabel = t("bots.threadTasksCompletedBadge");
                 } else if (thr.archivedReason === "auto_stale") {
                   subLabel = t("bots.threadAutoStaleBadge");
                 }
@@ -2870,6 +3163,58 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 6,
     borderBottomWidth: 1,
+  },
+  linkedTasksStrip: {
+    paddingHorizontal: 14,
+    paddingVertical: 5,
+    borderBottomWidth: 1,
+  },
+  linkedTasksStripContent: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  linkedTaskChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  linkedTaskDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  readyBanner: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderBottomWidth: 1,
+  },
+  readyBannerTextRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flex: 1,
+    minWidth: 180,
+  },
+  readyBannerActions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+  },
+  readyActionBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
   },
   chatBody: {
     flex: 1,
