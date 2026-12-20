@@ -10,12 +10,14 @@ import {
   computeBotDockAlertSummary,
   CrossHostAgentCarryoverTimelineDataSchema,
   HostSoundAlertSettingsSchema,
+  isBotFrontstageVisible,
   isInternalBotAgentRecord,
   isInternalBotWorkspaceRecord,
   parseWorkspaceMigratedToMetadata,
   parseBotSlashArgs,
   parseWorkspaceOwnerMetadata,
   parseWorkspaceSoundOverrideMetadata,
+  partitionBotsByVisibility,
   serializeWorkspaceSoundOverrideMetadata,
   SOUND_PACK_IDS,
   SYSTEM_BOT_MEMBER_ID,
@@ -115,6 +117,7 @@ import {
   teamCollabUsageExportRpc,
   teamCollabUsageQueryRpc,
   teamCollabWorkspaceAssignRpc,
+  type BotRuntimeSummary,
   type ClientNotificationFilter,
   type HostSoundAlertSettings,
   type SoundPackId,
@@ -1189,30 +1192,49 @@ export default function contribute(client: PluginClientContext) {
         async onSelect({ openScreen }) {
           const actorMemberId = getDefaultMemberId();
           const hosts = getTeamCollabHosts().filter((h) => h.hostId && h.listBots);
+          let fallbackFirst: BotRuntimeSummary | null = null;
           for (const h of hosts) {
             try {
               const res = await h.listBots!({ actorMemberId: actorMemberId ?? undefined });
-              const first = res.bots?.[0];
-              if (first) {
+              const bots = res.bots ?? [];
+              const { visible } = partitionBotsByVisibility(bots);
+              const firstVisible = visible[0];
+              if (firstVisible) {
                 openScreen({
                   screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
                   params: {
-                    hostId: first.hostId,
-                    botId: first.bot.id,
+                    hostId: firstVisible.hostId,
+                    botId: firstVisible.bot.id,
                     ...(actorMemberId ? { actorMemberId } : {}),
                   },
                 });
                 return;
               }
+              if (!fallbackFirst && bots[0]) {
+                fallbackFirst = bots[0];
+              }
             } catch {
               // Try next host
             }
+          }
+          if (fallbackFirst) {
+            openScreen({
+              screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+              params: {
+                hostId: fallbackFirst.hostId,
+                botId: fallbackFirst.bot.id,
+                ...(actorMemberId ? { actorMemberId } : {}),
+              },
+            });
+            return;
           }
           try {
             const localRes = await client.rpc(teamCollabBotsListRpc, {
               actorMemberId: actorMemberId ?? undefined,
             });
-            const firstLocal = localRes.bots?.[0];
+            const localBots = localRes.bots ?? [];
+            const { visible: localVisible } = partitionBotsByVisibility(localBots);
+            const firstLocal = localVisible[0] ?? localBots[0];
             if (firstLocal) {
               openScreen({
                 screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
@@ -1705,7 +1727,7 @@ export default function contribute(client: PluginClientContext) {
           for (const h of capable) {
             try {
               const res = await h.listBots!({ actorMemberId: actorMemberId ?? undefined });
-              for (const item of res.bots ?? []) {
+              for (const item of (res.bots ?? []).filter(isBotFrontstageVisible)) {
                 allSummaries.push({
                   hostId: item.hostId,
                   id: item.bot.id,
@@ -1723,7 +1745,7 @@ export default function contribute(client: PluginClientContext) {
               const res = await context.rpc(teamCollabBotsListRpc, {
                 actorMemberId: actorMemberId ?? undefined,
               });
-              for (const item of res.bots ?? []) {
+              for (const item of (res.bots ?? []).filter(isBotFrontstageVisible)) {
                 allSummaries.push({
                   hostId: item.hostId,
                   id: item.bot.id,

@@ -9,6 +9,7 @@ import {
   computeBotDockReorder,
   computeBotDockTogglePin,
   makeBotDockKey,
+  partitionBotsByVisibility,
   pickQuickJumpThreads,
   resolveDefaultBotThreadId,
   resolvePreferredPrimaryBotKey,
@@ -41,6 +42,7 @@ import { publishPrimaryBotPreference } from "./member-prefs-sync.js";
 import {
   readLocalHostIds,
   updateBotDockOrder,
+  updateBotWorkbenchShowHiddenBots,
   updateSidebarPreferences,
   useSidebarPreferenceSelector,
   useWebBotDockDragItem,
@@ -380,6 +382,8 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
   const syncedPrimaryBotKey = useSidebarPreferenceSelector((p) => p.primaryBotKey);
   const syncedPrimaryBotUpdatedAt = useSidebarPreferenceSelector((p) => p.primaryBotUpdatedAt);
   const lastThreadByBot = useSidebarPreferenceSelector((p) => p.botWorkbenchUi.lastThreadByBot);
+  const showHiddenBots = useSidebarPreferenceSelector((p) => p.botWorkbenchUi.showHiddenBots);
+  const [backgroundGroupCollapsed, setBackgroundGroupCollapsed] = useState(false);
 
   const [summaries, setSummaries] = useState<BotRuntimeSummary[]>([]);
   const failedListHostIdsRef = useRef<Set<string>>(new Set());
@@ -492,7 +496,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
     return withEnsure.find((h) => h.hostId && localIds.has(h.hostId)) ?? withEnsure[0]!;
   }, [capableHosts]);
 
-  const filteredBots = useMemo(() => {
+  const scopeFilteredBots = useMemo(() => {
     if (scopeFilter === "all") return sortedBots;
     if (scopeFilter === "team") {
       return sortedBots.filter((item) => item.bot.scope === "team");
@@ -503,6 +507,16 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
         (actorMemberId && item.bot.ownerMemberId === actorMemberId),
     );
   }, [sortedBots, scopeFilter, actorMemberId]);
+
+  const { visible: visibleScopeBots, hidden: hiddenScopeBots } = useMemo(
+    () => partitionBotsByVisibility(scopeFilteredBots),
+    [scopeFilteredBots],
+  );
+
+  const filteredBots = useMemo(
+    () => (showHiddenBots ? [...visibleScopeBots, ...hiddenScopeBots] : visibleScopeBots),
+    [showHiddenBots, visibleScopeBots, hiddenScopeBots],
+  );
 
   const alertSummary = useMemo(() => computeBotDockAlertSummary(summaries), [summaries]);
   const delegatedRunningTotal = useMemo(
@@ -597,8 +611,8 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
     [sortedBots],
   );
   const filteredDockKeys = useMemo(
-    () => filteredBots.map((s) => makeBotDockKey(s.hostId, s.bot.id)),
-    [filteredBots],
+    () => visibleScopeBots.map((s) => makeBotDockKey(s.hostId, s.bot.id)),
+    [visibleScopeBots],
   );
   const reorderableSortedKeys = useMemo(
     () =>
@@ -912,22 +926,22 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
   const tileWidth = isWideDock ? 50 : 46;
   const tileGap = 4;
   const slotCount = Math.max(3, Math.floor((availableWidth + tileGap) / (tileWidth + tileGap)));
-  const hasExpandedOverflow = filteredBots.length > slotCount;
+  const hasExpandedOverflow = visibleScopeBots.length > slotCount;
   const visibleExpandedBots = hasExpandedOverflow
-    ? filteredBots.slice(0, slotCount - 1)
-    : filteredBots;
+    ? visibleScopeBots.slice(0, slotCount - 1)
+    : visibleScopeBots;
   const expandedOverflowCount = hasExpandedOverflow
-    ? filteredBots.length - visibleExpandedBots.length
+    ? visibleScopeBots.length - visibleExpandedBots.length
     : 0;
-  const showInlineNewTile = !hasExpandedOverflow && filteredBots.length < slotCount;
+  const showInlineNewTile = !hasExpandedOverflow && visibleScopeBots.length < slotCount;
 
   const compactCapacity = Math.max(3, Math.floor((effectiveWidth - 110) / 72));
   const compactVisibleBots = isCompactOrTouch
-    ? filteredBots.slice(0, compactCapacity)
-    : filteredBots;
+    ? visibleScopeBots.slice(0, compactCapacity)
+    : visibleScopeBots;
   const compactOverflowCount = isCompactOrTouch
-    ? Math.max(0, filteredBots.length - compactVisibleBots.length)
-    : Math.max(0, filteredBots.length - compactCapacity);
+    ? Math.max(0, visibleScopeBots.length - compactVisibleBots.length)
+    : Math.max(0, visibleScopeBots.length - compactCapacity);
 
   const renderAlertBadges = () => {
     if (alertSummary.totalAttentionCount === 0) {
@@ -1031,6 +1045,128 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
     );
   };
 
+  const renderBackgroundBotsGroup = () => {
+    if (!showHiddenBots || hiddenScopeBots.length === 0) {
+      return null;
+    }
+    return (
+      <View
+        testID="bot-dock-background-group"
+        style={[styles.backgroundGroupWrap, { borderTopColor: theme.colors.border }]}
+      >
+        <Pressable
+          testID="bot-dock-background-group-toggle"
+          accessibilityRole="button"
+          accessibilityState={{ expanded: !backgroundGroupCollapsed }}
+          onPress={() => setBackgroundGroupCollapsed((prev) => !prev)}
+          style={styles.backgroundGroupHeader}
+        >
+          <Icon
+            name={backgroundGroupCollapsed ? "ChevronRight" : "ChevronDown"}
+            size={12}
+            color={theme.colors.foregroundMuted}
+          />
+          <Text style={[styles.backgroundGroupTitle, { color: theme.colors.foregroundMuted }]}>
+            {t("bots.backgroundBotsGroup")} ({hiddenScopeBots.length})
+          </Text>
+        </Pressable>
+        {!backgroundGroupCollapsed ? (
+          <View testID="bot-dock-background-list" style={styles.backgroundList}>
+            {hiddenScopeBots.map((item) => {
+              const dockKey = makeBotDockKey(item.hostId, item.bot.id);
+              const statusMeta = resolveBotDockStatusMeta(item, t, theme);
+              const isActive =
+                activeBot?.hostId === item.hostId && activeBot?.botId === item.bot.id;
+              const displayName = item.bot.shortName || item.bot.name;
+              return (
+                <View
+                  key={dockKey}
+                  testID={`bot-dock-background-item-${item.bot.id}`}
+                  style={[
+                    styles.backgroundRow,
+                    {
+                      backgroundColor: isActive ? theme.colors.surface2 : theme.colors.surface1,
+                      borderColor: isActive ? theme.colors.accent : theme.colors.border,
+                      opacity: isActive ? 0.92 : 0.78,
+                    },
+                  ]}
+                >
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={item.bot.name}
+                    accessibilityHint={statusMeta.label}
+                    accessibilityState={{ selected: isActive }}
+                    onPress={() => openBot(item)}
+                    onLongPress={() => setMenuTarget(item)}
+                    style={({ pressed }) => [
+                      styles.backgroundRowMain,
+                      pressed ? styles.pressedDim : null,
+                    ]}
+                  >
+                    <BotAvatar
+                      avatar={item.bot.avatar}
+                      avatarDataUri={item.avatarDataUri}
+                      size={22}
+                      status={item.status}
+                      hostId={item.hostId}
+                      showHostDot={isMultiHost}
+                      showBadges={false}
+                      theme={theme}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.backgroundRowName, { color: theme.colors.foregroundMuted }]}
+                    >
+                      {displayName}
+                    </Text>
+                    {statusMeta.dotColor ? (
+                      <View
+                        style={[
+                          styles.backgroundStatusDot,
+                          { backgroundColor: statusMeta.dotColor },
+                        ]}
+                      />
+                    ) : null}
+                    <View
+                      testID={`bot-dock-hidden-badge-${item.bot.id}`}
+                      style={[
+                        styles.backgroundBadge,
+                        {
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface0,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.backgroundBadgeText,
+                          { color: theme.colors.foregroundMuted },
+                        ]}
+                      >
+                        {t("bots.hiddenBadge")}
+                      </Text>
+                    </View>
+                  </Pressable>
+                  {!isCompactOrTouch ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={t("bots.tileActionsA11y", { name: item.bot.name })}
+                      onPress={() => setMenuTarget(item)}
+                      hitSlop={4}
+                      style={styles.backgroundRowMoreBtn}
+                    >
+                      <Icon name="MoreHorizontal" size={12} color={theme.colors.foregroundMuted} />
+                    </Pressable>
+                  ) : null}
+                </View>
+              );
+            })}
+          </View>
+        ) : null}
+      </View>
+    );
+  };
+
   const renderModals = () => {
     const menuQuickThreads = menuTarget ? pickQuickJumpThreads(menuTarget.threads, 3) : [];
     const isMenuPrimary = menuTarget
@@ -1114,6 +1250,40 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
                   );
                 })}
               </View>
+
+              <Pressable
+                testID="bot-dock-toggle-hidden-bots"
+                accessibilityRole="button"
+                accessibilityState={{ selected: showHiddenBots }}
+                onPress={() => {
+                  updateBotWorkbenchShowHiddenBots(!showHiddenBots);
+                  setDockMenuOpen(false);
+                }}
+                style={[
+                  styles.menuRow,
+                  {
+                    borderColor: showHiddenBots ? theme.colors.accent : theme.colors.border,
+                    backgroundColor: showHiddenBots ? theme.colors.surface2 : theme.colors.surface1,
+                  },
+                ]}
+              >
+                <Icon
+                  name="Layers"
+                  size={14}
+                  color={showHiddenBots ? theme.colors.accent : theme.colors.foregroundMuted}
+                />
+                <Text style={[styles.menuLabel, { color: theme.colors.foreground, flex: 1 }]}>
+                  {showHiddenBots ? t("bots.hideHiddenBots") : t("bots.showHiddenBots")}
+                </Text>
+                {hiddenScopeBots.length > 0 ? (
+                  <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                    {hiddenScopeBots.length}
+                  </Text>
+                ) : null}
+                {showHiddenBots ? (
+                  <Icon name="Check" size={13} color={theme.colors.accent} />
+                ) : null}
+              </Pressable>
 
               <Text style={[styles.menuSectionLabel, { color: theme.colors.foregroundMuted }]}>
                 {t("bots.dockActionsSection")}
@@ -1733,6 +1903,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
             </Pressable>
           ) : null}
         </View>
+        {isCompactOrTouch && !botDockCollapsed ? renderBackgroundBotsGroup() : null}
         {renderModals()}
       </View>
     );
@@ -1921,6 +2092,8 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
           </Pressable>
         ) : null}
       </View>
+
+      {renderBackgroundBotsGroup()}
 
       {renderModals()}
     </View>
@@ -2289,5 +2462,72 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderRadius: 8,
     borderWidth: 1,
+  },
+  backgroundGroupWrap: {
+    borderTopWidth: 1,
+    paddingTop: 6,
+    gap: 6,
+  },
+  backgroundGroupHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingVertical: 2,
+  },
+  backgroundGroupTitle: {
+    fontSize: 10,
+    fontWeight: "600",
+  },
+  backgroundList: {
+    gap: 4,
+  },
+  backgroundRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderRadius: 8,
+    borderWidth: 1,
+    paddingLeft: 6,
+    paddingRight: 2,
+    paddingVertical: 4,
+    gap: 4,
+  },
+  backgroundRowMain: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  backgroundRowName: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  backgroundStatusDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    flexShrink: 0,
+  },
+  backgroundBadge: {
+    borderWidth: 1,
+    borderRadius: 4,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    flexShrink: 0,
+  },
+  backgroundBadgeText: {
+    fontSize: 10,
+    fontWeight: "600",
+    lineHeight: 13,
+  },
+  backgroundRowMoreBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: 6,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
   },
 });
