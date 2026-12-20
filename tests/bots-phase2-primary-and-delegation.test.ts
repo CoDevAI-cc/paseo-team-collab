@@ -468,6 +468,7 @@ describe("Team Bots Phase 2: Primary Personal Bot & Controlled Bot-to-Bot Delega
         allowedProjectKeys: [],
         pausedByGuardrail: false,
         taskReconcileGraceMinutes: 10,
+        unattendedChildModeGuard: "coerce",
       },
       planGateEnabled: true,
       createdAt: "2026-12-16T00:00:00.000Z",

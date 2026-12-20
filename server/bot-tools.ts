@@ -8,7 +8,11 @@ import {
 import { z } from "zod";
 
 type PaseoApi = PluginHookContext["paseo"];
-import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
+import {
+  extractProviderModeCapabilities,
+  extractProviderSnapshotEntries,
+  type ProviderModeCapabilities,
+} from "../shared/bot-model-picker.js";
 import {
   AuditCategorySchema,
   BotEvolutionTargetSchema,
@@ -16,6 +20,7 @@ import {
   BotScheduleSchema,
   BotTaskIdSchema,
   computeScheduleNextRunAt,
+  evaluateUnattendedChildModeGuard,
   getDefaultAgentsMarkdown,
   isInternalBotAgentRecord,
   isInternalBotWorkspaceRecord,
@@ -26,7 +31,12 @@ import {
   isValidSimpleCronExpr,
   parseWorkspaceOwnerMetadata,
   resolveEffectiveTimeZone,
+  splitBotProviderSpec,
   SYSTEM_BOT_MEMBER_ID,
+  TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
+  TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
+  TEAM_COLLAB_MODE_GUARD_META_KEY,
+  TEAM_COLLAB_TASK_ID_META_KEY,
   type BotDefinition,
   type BotSchedule,
   type ModelUsageDetail,
@@ -51,6 +61,15 @@ import {
 } from "./handoff-executor.js";
 import type { TriageMonitor } from "./triage-monitor.js";
 import { formatLocalDate, type UsageLedger } from "./usage-ledger.js";
+
+function isUnsupportedModeError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    /\bmode(?:id)?\b[^.\n]*(?:unsupported|unknown|invalid|unrecognized|not\s+supported)/i.test(
+      msg,
+    ) || /(?:unsupported|unknown|invalid|unrecognized)\b[^.\n]*\bmode(?:id)?\b/i.test(msg)
+  );
+}
 
 export interface BotBuiltinToolsOptions {
   bot: BotDefinition;
@@ -119,7 +138,7 @@ function recordBotAudit(
   usageLedger: UsageLedger | undefined,
   bot: BotDefinition,
   params: {
-    category: "workspace_lifecycle" | "handoff" | "policy_change";
+    category: "workspace_lifecycle" | "handoff" | "policy_change" | "policy_guard";
     action: string;
     riskLevel: "info" | "medium" | "high";
     summary: string;
@@ -694,6 +713,8 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         prompt: z.string().trim().min(1).max(16384),
         title: z.string().trim().min(1).max(120).optional(),
         provider: z.string().trim().min(1).max(120).optional(),
+        modeId: z.string().trim().min(1).max(64).optional(),
+        allowInteractiveMode: z.boolean().optional(),
         taskId: BotTaskIdSchema.optional(),
         taskTitle: z.string().trim().min(1).max(160).optional(),
         notifyOnComplete: z.boolean().default(true),
@@ -819,15 +840,124 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           liveBot,
           context.paseo,
         );
+        let providerCaps: ProviderModeCapabilities | null = null;
+        if (typeof context.paseo?.providers?.snapshot === "function") {
+          try {
+            const rawSnap = await context.paseo.providers.snapshot();
+            const entries = extractProviderSnapshotEntries(rawSnap as never);
+            const targetProvider = splitBotProviderSpec(providerSpec).provider;
+            const matched = entries.find(
+              (entry) => (entry.provider?.trim() || entry.id?.trim() || "") === targetProvider,
+            );
+            if (matched) {
+              providerCaps = extractProviderModeCapabilities(matched);
+            }
+          } catch {
+            providerCaps = null;
+          }
+        }
+        const guardEval = evaluateUnattendedChildModeGuard({
+          writePolicy: liveBot.guardrails.writePolicy,
+          guardAction: liveBot.guardrails.unattendedChildModeGuard ?? "coerce",
+          requestedModeId: input.modeId ?? null,
+          capabilities: providerCaps,
+          allowInteractiveOverride: input.allowInteractiveMode === true,
+        });
+        if (guardEval.outcome === "block") {
+          recordBotAudit(usageLedger, liveBot, {
+            category: "policy_guard",
+            action: "bot.child_mode_guard.blocked",
+            riskLevel: "medium",
+            workspaceId: input.workspaceId,
+            summary: `Blocked interactive mode '${guardEval.requestedModeId ?? "default"}' for bot '${liveBot.id}' dispatch (${guardEval.reason})`,
+          });
+          return {
+            text: `Blocked interactive mode '${guardEval.requestedModeId ?? "default"}' on unattended child agent (${guardEval.reason}). Supported unattended candidates: ${guardEval.candidates.join(", ") || "none"}. Set allowInteractiveMode=true only when human confirmation is required.`,
+            isError: true,
+          };
+        }
+        let modeGuardMeta: string | null = null;
+        if (guardEval.outcome === "coerce") {
+          modeGuardMeta = JSON.stringify({
+            action: "coerced",
+            from: guardEval.requestedModeId ?? "default",
+            to: guardEval.effectiveModeId,
+            botId: liveBot.id,
+          });
+        } else if (guardEval.outcome === "warn") {
+          modeGuardMeta = JSON.stringify({
+            action: "warned",
+            modeId: guardEval.requestedModeId ?? "default",
+            botId: liveBot.id,
+          });
+        }
+        if (guardEval.outcome === "coerce" || guardEval.outcome === "warn") {
+          recordBotAudit(usageLedger, liveBot, {
+            category: "policy_guard",
+            action:
+              guardEval.outcome === "coerce"
+                ? "bot.child_mode_guard.coerced"
+                : "bot.child_mode_guard.warned",
+            riskLevel: "medium",
+            workspaceId: input.workspaceId,
+            summary:
+              guardEval.outcome === "coerce"
+                ? `Coerced dispatch mode '${guardEval.requestedModeId ?? "default"}' -> '${guardEval.effectiveModeId}' for bot '${liveBot.id}'`
+                : `Warned on interactive dispatch mode '${guardEval.requestedModeId ?? "default"}' for bot '${liveBot.id}' (${guardEval.reason})`,
+          });
+        }
+        const dispatchMetadata: Record<string, string> = {
+          [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: liveBot.id,
+          ...(input.taskId ? { [TEAM_COLLAB_TASK_ID_META_KEY]: input.taskId } : {}),
+          ...(input.allowInteractiveMode
+            ? { [TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY]: "true" }
+            : {}),
+          ...(modeGuardMeta ? { [TEAM_COLLAB_MODE_GUARD_META_KEY]: modeGuardMeta } : {}),
+        };
+        const modeCandidates: Array<string | undefined> =
+          guardEval.outcome === "coerce" && guardEval.effectiveModeId
+            ? [
+                guardEval.effectiveModeId,
+                ...guardEval.candidates.filter((id) => id !== guardEval.effectiveModeId),
+                undefined,
+              ]
+            : [input.modeId?.trim() || undefined];
         botTaskService?.beginPluginDispatchCreate(input.workspaceId);
         let handle: Awaited<ReturnType<typeof resolvedWs.wsRef.agents.create>>;
         try {
-          handle = await resolvedWs.wsRef.agents.create({
-            config: { provider: providerSpec },
-            prompt: `[dispatched by bot:${liveBot.id}] ${input.prompt}`,
-            background: false,
-            ...(input.title ? { title: input.title } : {}),
-          });
+          let created: Awaited<ReturnType<typeof resolvedWs.wsRef.agents.create>> | null = null;
+          let lastModeErr: unknown;
+          for (let i = 0; i < modeCandidates.length; i += 1) {
+            const candidateMode = modeCandidates[i];
+            try {
+              created = await resolvedWs.wsRef.agents.create({
+                config: {
+                  provider: providerSpec,
+                  ...(candidateMode ? { modeId: candidateMode } : {}),
+                },
+                prompt: `[dispatched by bot:${liveBot.id}] ${input.prompt}`,
+                background: false,
+                metadata: dispatchMetadata,
+                ...(input.title ? { title: input.title } : {}),
+              });
+              break;
+            } catch (err) {
+              if (
+                !candidateMode ||
+                !isUnsupportedModeError(err) ||
+                i === modeCandidates.length - 1
+              ) {
+                throw err;
+              }
+              lastModeErr = err;
+            }
+          }
+          if (!created) {
+            throw lastModeErr instanceof Error
+              ? lastModeErr
+              : new Error("Failed to create dispatched agent");
+          }
+          handle = created;
         } finally {
           botTaskService?.endPluginDispatchCreate(input.workspaceId);
         }

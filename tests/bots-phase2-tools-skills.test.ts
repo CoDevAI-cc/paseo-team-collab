@@ -374,6 +374,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
           allowedProjectKeys: ["storefront"],
           pausedByGuardrail: false,
           taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce",
         },
       },
       mockPaseo,
@@ -649,6 +650,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         allowedProjectKeys: ["storefront"],
         pausedByGuardrail: false,
         taskReconcileGraceMinutes: 10,
+        unattendedChildModeGuard: "coerce",
       },
       planGateEnabled: true,
       createdAt: "2026-12-15T00:00:00.000Z",
@@ -3220,5 +3222,150 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     expect(
       wsMetaStore.get("ws_assign_only")?.[TEAM_COLLAB_DISPATCHED_BOT_META_KEY],
     ).toBeUndefined();
+  });
+
+  it("applies unattended modeId guardrail and stamps bot-origin metadata in bot_dispatch_agent(create)", async () => {
+    const createCalls: Array<{
+      config?: { provider?: string; modeId?: string };
+      metadata?: Record<string, unknown>;
+    }> = [];
+    const autoBot = botStore.upsertBot({
+      id: "dispatch-guard-bot",
+      name: "Dispatch Guard",
+      templateId: "ops",
+      scope: "team",
+      ownerMemberId: "jerry",
+      teamSlug: null,
+      maintainerMemberIds: [],
+      primaryAgentId: null,
+      avatar: { kind: "preset", presetId: "ops", color: "sky" },
+      memoryPolicy: {
+        mode: "local",
+        externalMcpIds: [],
+        autoExtractMemory: false,
+        coreMemoryMaxBytes: 8192,
+      },
+      mcpBindings: [],
+      enabledHostSkillIds: [],
+      enabledBuiltinToolGroups: ["orchestration"],
+      webhooks: [],
+      schedules: [],
+      eventSubscriptions: [],
+      guardrails: {
+        dailyBudgetUsd: 5,
+        maxAutoRunsPerHour: 12,
+        eventCooldownSec: 60,
+        writePolicy: "safe-auto",
+        allowedProjectKeys: ["storefront"],
+        pausedByGuardrail: false,
+        taskReconcileGraceMinutes: 10,
+        unattendedChildModeGuard: "coerce",
+      },
+      planGateEnabled: true,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    });
+    const tools = createBotBuiltinTools({
+      bot: autoBot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const dispatchTool = tools.find((t) => t.name === "bot_dispatch_agent")!;
+    const paseoStub = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "antigravity",
+              enabled: true,
+              status: "ready",
+              defaultModeId: "auto",
+              modes: [
+                { id: "plan", isUnattended: false },
+                { id: "auto", isUnattended: false },
+                { id: "full-access", isUnattended: true },
+              ],
+            },
+            {
+              provider: "pi",
+              enabled: true,
+              status: "ready",
+              modes: [],
+            },
+          ],
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({ id: "storefront", metadata: {} }),
+          current: () => ({ id: "storefront", metadata: {} }),
+          agents: {
+            create: async (opts: {
+              config?: { provider?: string; modeId?: string };
+              metadata?: Record<string, unknown>;
+            }) => {
+              createCalls.push(opts);
+              return { id: `ag_disp_${createCalls.length}` };
+            },
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    // 1. Coerces antigravity "auto" -> "full-access" (isUnattended=true) and stamps origin metadata
+    await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "storefront",
+        prompt: "Run checks",
+        provider: "antigravity",
+        modeId: "auto",
+        confirmed: true,
+      },
+      opsToolCtx("ag_disp_caller", paseoStub),
+    );
+    expect(createCalls[0]?.config?.modeId).toBe("full-access");
+    expect(createCalls[0]?.metadata?.["team-collab.dispatched-by-bot"]).toBe("dispatch-guard-bot");
+    expect(String(createCalls[0]?.metadata?.["team-collab.mode-guard"] ?? "")).toContain(
+      '"to":"full-access"',
+    );
+
+    // 2. pi omits modeId completely
+    await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "storefront",
+        prompt: "Pi task",
+        provider: "pi",
+        confirmed: true,
+      },
+      opsToolCtx("ag_disp_caller", paseoStub),
+    );
+    expect("modeId" in (createCalls[1]?.config ?? {})).toBe(false);
+
+    // 3. block mode returns tool error without calling create
+    botStore.upsertBot({
+      ...autoBot,
+      guardrails: { ...autoBot.guardrails, unattendedChildModeGuard: "block" },
+    });
+    const blockedRes = (await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "storefront",
+        prompt: "Blocked task",
+        provider: "antigravity",
+        modeId: "plan",
+        confirmed: true,
+      },
+      opsToolCtx("ag_disp_caller", paseoStub),
+    )) as { isError?: boolean; text: string };
+    expect(blockedRes.isError).toBe(true);
+    expect(blockedRes.text).toContain("Blocked interactive mode 'plan'");
+    expect(createCalls).toHaveLength(2);
   });
 });

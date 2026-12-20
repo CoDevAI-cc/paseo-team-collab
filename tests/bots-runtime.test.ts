@@ -2034,6 +2034,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
           allowedProjectKeys: [],
           pausedByGuardrail: false,
           taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce" as const,
         },
         planGateEnabled: true,
         createdAt: "2026-12-15T01:00:00.000Z",

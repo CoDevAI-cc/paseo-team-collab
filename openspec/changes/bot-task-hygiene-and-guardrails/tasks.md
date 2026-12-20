@@ -22,10 +22,10 @@
 
 ## Batch 3: Unattended Child `modeId` Guardrail (Mechanism 3 + CTO Refinement #3)
 
-- [ ] Add `extractProviderModeCapabilities` (supporting `isUnattended`) in `shared/bot-model-picker.ts`.
-- [ ] Add `unattendedChildModeGuard`, extended `getBotModePermissivenessRank`, `resolveUnattendedChildModeCandidates`, and `evaluateUnattendedChildModeGuard` in `shared/bots.ts`.
-- [ ] Fix `bot_dispatch_agent(action="create")` in `server/bot-tools.ts`, add operating guideline sentence in `server/bot-memory.ts`, and wire `agent.create.before` / `agent.create.after` in `index.server.ts`.
-- [ ] Add tests covering `antigravity` `isUnattended`, fallback providers, `pi` (`modes: []`), `confirm`, `block`, escape hatch, and human foreground pass-through.
+- [x] Add `extractProviderModeCapabilities` (supporting `isUnattended`) in `shared/bot-model-picker.ts`.
+- [x] Add `unattendedChildModeGuard`, extended `getBotModePermissivenessRank`, `resolveUnattendedChildModeCandidates`, and `evaluateUnattendedChildModeGuard` in `shared/bots.ts`.
+- [x] Fix `bot_dispatch_agent(action="create")` in `server/bot-tools.ts`, add operating guideline sentence in `server/bot-memory.ts`, and wire `agent.create.before` / `agent.create.after` in `index.server.ts`.
+- [x] Add tests covering `antigravity` `isUnattended`, fallback providers, `pi` (`modes: []`), `confirm`, `block`, escape hatch, and human foreground pass-through.
 
 ## Batch 4: Terminal Lingering Sub-Agents & Host Real-Payload Contract Tests (Mechanisms 4 + 5)
 

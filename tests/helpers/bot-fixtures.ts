@@ -21,6 +21,7 @@ export function makeBotDefinition(overrides: Partial<BotDefinition> = {}): BotDe
     allowedProjectKeys: [],
     pausedByGuardrail: false,
     taskReconcileGraceMinutes: 10,
+    unattendedChildModeGuard: "coerce",
   };
   const baseMemoryPolicy: BotDefinition["memoryPolicy"] = {
     mode: "local",

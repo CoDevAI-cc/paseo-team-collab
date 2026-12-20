@@ -1,5 +1,6 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
+import type { ProviderModeCapabilities } from "./bot-model-picker.js";
 import { IDENTITY_COLOR_NAMES, type IdentityColorName } from "./identity-palette.js";
 import { TEAM_COLLAB_INTERNAL_META_KEY } from "./naming.js";
 import { redactSecrets } from "./turn-classifier.js";
@@ -7,6 +8,9 @@ import { redactSecrets } from "./turn-classifier.js";
 export const TEAM_COLLAB_BOT_ID_META_KEY = "team-collab.bot-id" as const;
 export const TEAM_COLLAB_BOT_SCOPE_META_KEY = "team-collab.bot-scope" as const;
 export const TEAM_COLLAB_BOT_THREAD_ID_META_KEY = "team-collab.bot-thread-id" as const;
+export const TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY = "team-collab.dispatched-by-bot" as const;
+export const TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY = "team-collab.allow-interactive-mode" as const;
+export const TEAM_COLLAB_MODE_GUARD_META_KEY = "team-collab.mode-guard" as const;
 export const TEAM_COLLAB_ATTACHED_BOTS_META_KEY = "team-collab.attached-bots" as const;
 export const TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY = "team-collab.attached-bot-roles" as const;
 export const TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY = "team-collab.attached-bots-sync" as const;
@@ -372,6 +376,9 @@ export type BotGuardrailStatus = z.infer<typeof BotGuardrailStatusSchema>;
 export const BotWritePolicySchema = z.enum(["confirm", "safe-auto", "auto"]);
 export type BotWritePolicy = z.infer<typeof BotWritePolicySchema>;
 
+export const BotUnattendedModeGuardSchema = z.enum(["coerce", "block", "warn", "off"]);
+export type BotUnattendedModeGuard = z.infer<typeof BotUnattendedModeGuardSchema>;
+
 export const BotGuardrailsSchema = z.object({
   dailyBudgetUsd: z.number().min(0).max(10000).catch(5).default(5),
   maxAutoRunsPerHour: z.number().int().min(1).max(120).catch(12).default(12),
@@ -383,6 +390,7 @@ export const BotGuardrailsSchema = z.object({
     .default(() => []),
   pausedByGuardrail: z.boolean().catch(false).default(false),
   taskReconcileGraceMinutes: z.number().int().min(0).max(1440).catch(10).default(10),
+  unattendedChildModeGuard: BotUnattendedModeGuardSchema.catch("coerce").default("coerce"),
   quietHoursStart: z.string().trim().regex(HHMM_REGEX).optional().catch(undefined),
   quietHoursEnd: z.string().trim().regex(HHMM_REGEX).optional().catch(undefined),
   quietHoursTimezone: z.string().trim().max(64).optional().catch(undefined),
@@ -397,6 +405,7 @@ export const DEFAULT_BOT_GUARDRAILS: BotGuardrails = {
   allowedProjectKeys: [],
   pausedByGuardrail: false,
   taskReconcileGraceMinutes: 10,
+  unattendedChildModeGuard: "coerce",
 };
 
 export const BotDefinitionSchema = z.object({
@@ -3161,12 +3170,13 @@ export function getBotModePermissivenessRank(modeId?: string | null): number | n
   ) {
     return 2;
   }
-  if (norm === "auto") {
+  if (norm === "auto" || norm === "auto-review" || norm === "auto_review") {
     return 3;
   }
   if (
     norm === "full-access" ||
     norm === "full_access" ||
+    norm === "full" ||
     norm === "bypass_permissions" ||
     norm === "bypasspermissions" ||
     norm === "yolo" ||
@@ -3175,6 +3185,175 @@ export function getBotModePermissivenessRank(modeId?: string | null): number | n
     return 4;
   }
   return null;
+}
+
+function isModeInteractive(
+  modeId: string,
+  capabilities?: ProviderModeCapabilities | null,
+): boolean {
+  const norm = modeId.trim();
+  if (!norm) {
+    return false;
+  }
+  const found = capabilities?.modes?.find((m) => m.id === norm);
+  if (typeof found?.isUnattended === "boolean") {
+    return !found.isUnattended;
+  }
+  const rank = getBotModePermissivenessRank(norm);
+  return rank === 0 || rank === 1;
+}
+
+/**
+ * Resolves safe unattended mode candidates for child agents dispatched by managed bots.
+ * Prefers native provider `modes[].isUnattended === true` metadata when exposed;
+ * falls back to known rank >= 2 mode IDs only when `isUnattended` is omitted.
+ */
+export function resolveUnattendedChildModeCandidates(
+  writePolicy: BotWritePolicy,
+  capabilities?: ProviderModeCapabilities | null,
+): readonly string[] {
+  const modes = capabilities?.modes;
+  if (!modes || modes.length === 0) {
+    return [];
+  }
+  const preferenceOrder = [...getBotWritePolicyModeCandidates(writePolicy), "auto-review", "full"];
+  const hasExplicitUnattendedMeta = modes.some((m) => typeof m.isUnattended === "boolean");
+  if (hasExplicitUnattendedMeta) {
+    const unattendedIds = modes.filter((m) => m.isUnattended === true).map((m) => m.id);
+    if (unattendedIds.length === 0) {
+      return [];
+    }
+    const unattendedSet = new Set(unattendedIds);
+    const out: string[] = [];
+    for (const id of preferenceOrder) {
+      if (unattendedSet.has(id) && !out.includes(id)) {
+        out.push(id);
+      }
+    }
+    for (const id of unattendedIds) {
+      if (!out.includes(id)) {
+        out.push(id);
+      }
+    }
+    return out;
+  }
+
+  const availableSet = new Set(modes.map((m) => m.id));
+  const out: string[] = [];
+  for (const id of preferenceOrder) {
+    const rank = getBotModePermissivenessRank(id);
+    if (rank !== null && rank >= 2 && availableSet.has(id) && !out.includes(id)) {
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+export interface UnattendedChildModeGuardResult {
+  readonly outcome: "pass" | "coerce" | "block" | "warn";
+  readonly reason: string;
+  readonly requestedModeId: string | null;
+  readonly effectiveModeId?: string;
+  readonly candidates: readonly string[];
+}
+
+export function evaluateUnattendedChildModeGuard(params: {
+  writePolicy: BotWritePolicy;
+  guardAction: BotUnattendedModeGuard;
+  requestedModeId?: string | null;
+  capabilities?: ProviderModeCapabilities | null;
+  allowInteractiveOverride?: boolean;
+}): UnattendedChildModeGuardResult {
+  const requestedModeId = params.requestedModeId?.trim() || null;
+  if (params.allowInteractiveOverride) {
+    return {
+      outcome: "pass",
+      reason: "allow_interactive_override",
+      requestedModeId,
+      candidates: [],
+    };
+  }
+  if (params.guardAction === "off") {
+    return {
+      outcome: "pass",
+      reason: "guard_off",
+      requestedModeId,
+      candidates: [],
+    };
+  }
+
+  const modes = params.capabilities?.modes;
+  let interactive = false;
+  let reason = "non_interactive_mode";
+  if (requestedModeId) {
+    if (isModeInteractive(requestedModeId, params.capabilities)) {
+      interactive = true;
+      reason = "requested_mode_interactive";
+    }
+  } else if (Array.isArray(modes) && modes.length === 0) {
+    return {
+      outcome: "pass",
+      reason: "provider_has_no_modes",
+      requestedModeId: null,
+      candidates: [],
+    };
+  } else if (params.capabilities?.defaultModeId) {
+    if (isModeInteractive(params.capabilities.defaultModeId, params.capabilities)) {
+      interactive = true;
+      reason = "default_mode_interactive";
+    }
+  }
+
+  if (!interactive) {
+    return {
+      outcome: "pass",
+      reason,
+      requestedModeId,
+      candidates: [],
+    };
+  }
+
+  if (params.writePolicy === "confirm") {
+    return {
+      outcome: "warn",
+      reason: `${reason}:confirm_policy_warn_only`,
+      requestedModeId,
+      candidates: [],
+    };
+  }
+
+  const candidates = resolveUnattendedChildModeCandidates(params.writePolicy, params.capabilities);
+  if (params.guardAction === "block") {
+    return {
+      outcome: "block",
+      reason,
+      requestedModeId,
+      candidates,
+    };
+  }
+  if (params.guardAction === "warn") {
+    return {
+      outcome: "warn",
+      reason,
+      requestedModeId,
+      candidates,
+    };
+  }
+  if (candidates.length > 0) {
+    return {
+      outcome: "coerce",
+      reason,
+      requestedModeId,
+      effectiveModeId: candidates[0],
+      candidates,
+    };
+  }
+  return {
+    outcome: "warn",
+    reason: `${reason}:no_unattended_candidate`,
+    requestedModeId,
+    candidates: [],
+  };
 }
 
 export function shouldSyncBotThreadMode(params: {
