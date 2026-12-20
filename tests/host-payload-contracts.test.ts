@@ -8,7 +8,7 @@ import type {
   PluginHookPayload,
   PluginServerContext,
 } from "@getpaseo/plugin/server";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import contribute from "../index.server.js";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotStore } from "../server/bot-store.js";
@@ -351,6 +351,25 @@ describe("host real-payload lifecycle contracts (@getpaseo/plugin/server)", () =
     } satisfies PluginHookPayload<"agent.create.after">;
     expect("labels" in afterPayload.agent).toBe(false);
     await afterHook(afterPayload, fgCtx);
+
+    const getTask = mock.registeredRpcHandlers.get(teamCollabBotsTaskGetRpc.name)!;
+    const fgDetail = (await getTask(
+      { actorMemberId: "alice", taskId: created.task.taskId },
+      fgCtx,
+    )) as {
+      detail: {
+        task: { status: string; autoCreated: boolean; links: Array<{ targetId: string }> };
+      };
+    };
+    expect(fgDetail.detail.task.autoCreated).toBe(false);
+    expect(fgDetail.detail.task.status).toBe("in_progress");
+    expect(fgDetail.detail.task.links.some((l) => l.targetId === "ag_fg_strict_1")).toBe(true);
+    const botStoreCheck = new BotStore({ dataDir: tmpDir });
+    const memStoreCheck = new BotMemoryStore(botStoreCheck);
+    expect(memStoreCheck.findTaskIdsByLink("agent", "ag_fg_strict_1")).toEqual([
+      created.task.taskId,
+    ]);
+    memStoreCheck.close();
   });
 
   it("3. bridges quoted task-id label key", async () => {
@@ -667,17 +686,53 @@ describe("host real-payload lifecycle contracts (@getpaseo/plugin/server)", () =
       cwd: tmpDir,
       metadata: { [TEAM_COLLAB_TASK_ID_META_KEY]: taskOk.task.taskId },
     });
-    await afterHook({ agent: okAgent } satisfies PluginHookPayload<"agent.create.after">, {
-      paseo: paseoMock,
+    const t0 = Date.parse("2026-12-20T10:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(t0);
+      await afterHook({ agent: okAgent } satisfies PluginHookPayload<"agent.create.after">, {
+        paseo: paseoMock,
+      });
+      await turnAfterHook(
+        {
+          agent: okAgent,
+          turnId: "turn_ok",
+          outcome: { kind: "completed" },
+        } satisfies PluginHookPayload<"agent.turn.after">,
+        { paseo: paseoMock },
+      );
+
+      // Advance past 15s idle grace and assert pending_confirm + persisted lastTerminalAt BEFORE adding running lingering agents
+      vi.setSystemTime(t0 + 20_000);
+      const getTask = mock.registeredRpcHandlers.get(teamCollabBotsTaskGetRpc.name)!;
+      const beforeLingering = (await getTask(
+        { actorMemberId: "alice", taskId: taskOk.task.taskId },
+        { paseo: paseoMock },
+      )) as {
+        detail: {
+          task: {
+            driftState: string;
+            driftReason: string | null;
+            links: Array<{ targetId: string; lastTerminalAt?: string | null }>;
+          };
+        };
+      };
+      expect(beforeLingering.detail.task.driftState).toBe("pending_confirm");
+      expect(beforeLingering.detail.task.driftReason).toBe("execution_finished_unconfirmed");
+      expect(
+        beforeLingering.detail.task.links.find((l) => l.targetId === "ag_ok_worker")
+          ?.lastTerminalAt,
+      ).toBe(new Date(t0).toISOString());
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Give ag_lingering_free genuine bot-child lineage so HIGH #1 ownership check passes
+    liveAgents.set("ag_lingering_free", {
+      ...liveAgents.get("ag_lingering_free")!,
+      parentAgentId: "ag_alpha_pri",
+      metadata: { [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: "bot-alpha" },
     });
-    await turnAfterHook(
-      {
-        agent: okAgent,
-        turnId: "turn_ok",
-        outcome: { kind: "completed" },
-      },
-      { paseo: paseoMock },
-    );
 
     const botStore = new BotStore({ dataDir: tmpDir });
     const memoryStore = new BotMemoryStore(botStore);

@@ -458,6 +458,12 @@ export class BotScheduler {
       // Ignore optional onTick callback errors
     }
     const results: BotTriggerRunRecord[] = [...(await this.flushBufferedEvents(paseo, nowMs))];
+    const wokenBotIds = new Set<string>();
+    for (const run of results) {
+      if (run.status === "queued") {
+        wokenBotIds.add(run.botId);
+      }
+    }
     const bots = this.botStore.listBots();
     const nowDate = new Date(nowMs);
     const nowIso = nowDate.toISOString();
@@ -512,6 +518,7 @@ export class BotScheduler {
           await this.botRuntime.sendAutomatedMessage(bot.id, messageText, paseo, {
             schedule: activeSchedule,
           });
+          wokenBotIds.add(bot.id);
           const rec: BotTriggerRunRecord = {
             runId: makeRunId(),
             botId: bot.id,
@@ -543,7 +550,9 @@ export class BotScheduler {
 
     if (this.botTaskService) {
       try {
-        const reconcileRuns = await this.reconcilePendingConfirmTasks(paseo, nowMs);
+        const reconcileRuns = await this.reconcilePendingConfirmTasks(paseo, nowMs, {
+          skipBotIds: wokenBotIds,
+        });
         results.push(...reconcileRuns);
       } catch (err) {
         console.warn("[TeamCollab] Idle task reconciliation failed:", err);
@@ -556,11 +565,16 @@ export class BotScheduler {
   async reconcilePendingConfirmTasks(
     paseo: PaseoApi | null,
     nowMs: number = Date.now(),
+    options?: { skipBotIds?: ReadonlySet<string> },
   ): Promise<BotTriggerRunRecord[]> {
     if (this.disposed || !paseo || !this.botTaskService) {
       return [];
     }
-    const batches = await this.botTaskService.collectIdleReconcileCandidates({ paseo, nowMs });
+    const batches = await this.botTaskService.collectIdleReconcileCandidates({
+      paseo,
+      nowMs,
+      ...(options?.skipBotIds ? { skipBotIds: options.skipBotIds } : {}),
+    });
     if (batches.length === 0) {
       return [];
     }
@@ -568,6 +582,9 @@ export class BotScheduler {
     const nowIso = new Date(nowMs).toISOString();
     const runs: BotTriggerRunRecord[] = [];
     for (const batch of batches) {
+      if (options?.skipBotIds?.has(batch.bot.id)) {
+        continue;
+      }
       const lockKey = `reconcile:${batch.bot.id}:${batch.targetThreadId}`;
       if (this.inFlightTriggerKeys.has(lockKey)) {
         continue;

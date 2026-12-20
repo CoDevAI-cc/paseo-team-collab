@@ -825,3 +825,69 @@ export async function readProviderCatalogFromApi(
 
   return catalog;
 }
+
+export interface ProviderModeCapabilitiesReader {
+  get(
+    paseo:
+      | { readonly providers?: { readonly snapshot?: () => Promise<unknown> } }
+      | null
+      | undefined,
+    providerSpec: string | null | undefined,
+  ): Promise<ProviderModeCapabilities | null>;
+  clear(): void;
+}
+
+/**
+ * Shared 30s-TTL, 2000ms-timeout reader for provider mode capabilities (decoded via
+ * `extractProviderSnapshotEntries`, never caching failed/timed-out snapshots).
+ */
+export function createProviderModeCapabilitiesReader(options?: {
+  readonly ttlMs?: number;
+  readonly timeoutMs?: number;
+}): ProviderModeCapabilitiesReader {
+  const ttlMs = options?.ttlMs ?? 30_000;
+  const timeoutMs = options?.timeoutMs ?? 2_000;
+  let cache: {
+    paseo: unknown;
+    fetchedAtMs: number;
+    byProvider: Map<string, ProviderModeCapabilities>;
+  } | null = null;
+
+  return {
+    async get(paseo, providerSpec) {
+      const cleanSpec = providerSpec?.trim() || "";
+      const providersObj = paseo?.providers;
+      const snapshotFn = providersObj?.snapshot;
+      if (!cleanSpec || !providersObj || typeof snapshotFn !== "function") {
+        return null;
+      }
+      const targetProvider = splitBotProviderSpec(cleanSpec).provider;
+      if (!targetProvider) {
+        return null;
+      }
+      const nowMs = Date.now();
+      if (cache && cache.paseo === paseo && nowMs - cache.fetchedAtMs < ttlMs) {
+        return cache.byProvider.get(targetProvider) ?? null;
+      }
+      const snapRes = await withTimeoutResult(
+        Promise.resolve().then(() => snapshotFn.call(providersObj)),
+        timeoutMs,
+      );
+      if (snapRes.timedOut || !snapRes.value) {
+        return null;
+      }
+      const entries = extractProviderSnapshotEntries(snapRes.value as RawHostProviderSnapshot);
+      const byProvider = new Map<string, ProviderModeCapabilities>();
+      for (const entry of entries) {
+        const providerId = entry.provider?.trim() || entry.id?.trim() || "";
+        if (!providerId) continue;
+        byProvider.set(providerId, extractProviderModeCapabilities(entry));
+      }
+      cache = { paseo, fetchedAtMs: Date.now(), byProvider };
+      return byProvider.get(targetProvider) ?? null;
+    },
+    clear() {
+      cache = null;
+    },
+  };
+}

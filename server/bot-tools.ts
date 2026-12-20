@@ -9,9 +9,8 @@ import { z } from "zod";
 
 type PaseoApi = PluginHookContext["paseo"];
 import {
-  extractProviderModeCapabilities,
+  createProviderModeCapabilitiesReader,
   extractProviderSnapshotEntries,
-  type ProviderModeCapabilities,
 } from "../shared/bot-model-picker.js";
 import {
   AuditCategorySchema,
@@ -31,7 +30,6 @@ import {
   isValidSimpleCronExpr,
   parseWorkspaceOwnerMetadata,
   resolveEffectiveTimeZone,
-  splitBotProviderSpec,
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
   TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
@@ -291,6 +289,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
     disabledTools,
   } = options;
   const getLiveBot = () => botStore?.getBot(bot.id) ?? bot;
+  const providerModeCapsReader = createProviderModeCapabilitiesReader();
   const enabledGroups = new Set(bot.enabledBuiltinToolGroups);
   const tools: AgentToolDefinition[] = [];
 
@@ -840,22 +839,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           liveBot,
           context.paseo,
         );
-        let providerCaps: ProviderModeCapabilities | null = null;
-        if (typeof context.paseo?.providers?.snapshot === "function") {
-          try {
-            const rawSnap = await context.paseo.providers.snapshot();
-            const entries = extractProviderSnapshotEntries(rawSnap as never);
-            const targetProvider = splitBotProviderSpec(providerSpec).provider;
-            const matched = entries.find(
-              (entry) => (entry.provider?.trim() || entry.id?.trim() || "") === targetProvider,
-            );
-            if (matched) {
-              providerCaps = extractProviderModeCapabilities(matched);
-            }
-          } catch {
-            providerCaps = null;
-          }
-        }
+        const providerCaps = await providerModeCapsReader.get(context.paseo as never, providerSpec);
         const guardEval = evaluateUnattendedChildModeGuard({
           writePolicy: liveBot.guardrails.writePolicy,
           guardAction: liveBot.guardrails.unattendedChildModeGuard ?? "coerce",
@@ -876,44 +860,6 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             isError: true,
           };
         }
-        let modeGuardMeta: string | null = null;
-        if (guardEval.outcome === "coerce") {
-          modeGuardMeta = JSON.stringify({
-            action: "coerced",
-            from: guardEval.requestedModeId ?? "default",
-            to: guardEval.effectiveModeId,
-            botId: liveBot.id,
-          });
-        } else if (guardEval.outcome === "warn") {
-          modeGuardMeta = JSON.stringify({
-            action: "warned",
-            modeId: guardEval.requestedModeId ?? "default",
-            botId: liveBot.id,
-          });
-        }
-        if (guardEval.outcome === "coerce" || guardEval.outcome === "warn") {
-          recordBotAudit(usageLedger, liveBot, {
-            category: "policy_guard",
-            action:
-              guardEval.outcome === "coerce"
-                ? "bot.child_mode_guard.coerced"
-                : "bot.child_mode_guard.warned",
-            riskLevel: "medium",
-            workspaceId: input.workspaceId,
-            summary:
-              guardEval.outcome === "coerce"
-                ? `Coerced dispatch mode '${guardEval.requestedModeId ?? "default"}' -> '${guardEval.effectiveModeId}' for bot '${liveBot.id}'`
-                : `Warned on interactive dispatch mode '${guardEval.requestedModeId ?? "default"}' for bot '${liveBot.id}' (${guardEval.reason})`,
-          });
-        }
-        const dispatchMetadata: Record<string, string> = {
-          [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: liveBot.id,
-          ...(input.taskId ? { [TEAM_COLLAB_TASK_ID_META_KEY]: input.taskId } : {}),
-          ...(input.allowInteractiveMode
-            ? { [TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY]: "true" }
-            : {}),
-          ...(modeGuardMeta ? { [TEAM_COLLAB_MODE_GUARD_META_KEY]: modeGuardMeta } : {}),
-        };
         const modeCandidates: Array<string | undefined> =
           guardEval.outcome === "coerce" && guardEval.effectiveModeId
             ? [
@@ -924,11 +870,46 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             : [input.modeId?.trim() || undefined];
         botTaskService?.beginPluginDispatchCreate(input.workspaceId);
         let handle: Awaited<ReturnType<typeof resolvedWs.wsRef.agents.create>>;
+        let appliedMode: string | undefined;
         try {
           let created: Awaited<ReturnType<typeof resolvedWs.wsRef.agents.create>> | null = null;
           let lastModeErr: unknown;
           for (let i = 0; i < modeCandidates.length; i += 1) {
             const candidateMode = modeCandidates[i];
+            let attemptModeGuardMeta: string | null = null;
+            if (guardEval.outcome === "coerce") {
+              if (candidateMode) {
+                attemptModeGuardMeta = JSON.stringify({
+                  action: "coerced",
+                  from: guardEval.requestedModeId ?? "default",
+                  to: candidateMode,
+                  botId: liveBot.id,
+                });
+              } else {
+                attemptModeGuardMeta = JSON.stringify({
+                  action: "fallback",
+                  from: guardEval.requestedModeId ?? "default",
+                  reason: "all_candidates_unsupported",
+                  botId: liveBot.id,
+                });
+              }
+            } else if (guardEval.outcome === "warn") {
+              attemptModeGuardMeta = JSON.stringify({
+                action: "warned",
+                modeId: guardEval.requestedModeId ?? "default",
+                botId: liveBot.id,
+              });
+            }
+            const attemptMetadata: Record<string, string> = {
+              [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: liveBot.id,
+              ...(input.taskId ? { [TEAM_COLLAB_TASK_ID_META_KEY]: input.taskId } : {}),
+              ...(input.allowInteractiveMode
+                ? { [TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY]: "true" }
+                : {}),
+              ...(attemptModeGuardMeta
+                ? { [TEAM_COLLAB_MODE_GUARD_META_KEY]: attemptModeGuardMeta }
+                : {}),
+            };
             try {
               created = await resolvedWs.wsRef.agents.create({
                 config: {
@@ -937,9 +918,10 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                 },
                 prompt: `[dispatched by bot:${liveBot.id}] ${input.prompt}`,
                 background: false,
-                metadata: dispatchMetadata,
+                metadata: attemptMetadata,
                 ...(input.title ? { title: input.title } : {}),
               });
+              appliedMode = candidateMode;
               break;
             } catch (err) {
               if (
@@ -960,6 +942,27 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           handle = created;
         } finally {
           botTaskService?.endPluginDispatchCreate(input.workspaceId);
+        }
+        if (guardEval.outcome === "coerce") {
+          recordBotAudit(usageLedger, liveBot, {
+            category: "policy_guard",
+            action: appliedMode ? "bot.child_mode_guard.coerced" : "bot.child_mode_guard.warned",
+            riskLevel: "medium",
+            workspaceId: input.workspaceId,
+            agentId: handle.id,
+            summary: appliedMode
+              ? `Coerced dispatch mode '${guardEval.requestedModeId ?? "default"}' -> '${appliedMode}' for bot '${liveBot.id}'`
+              : `Fell back to provider default after unattended candidates were rejected for bot '${liveBot.id}' (requested '${guardEval.requestedModeId ?? "default"}')`,
+          });
+        } else if (guardEval.outcome === "warn") {
+          recordBotAudit(usageLedger, liveBot, {
+            category: "policy_guard",
+            action: "bot.child_mode_guard.warned",
+            riskLevel: "medium",
+            workspaceId: input.workspaceId,
+            agentId: handle.id,
+            summary: `Warned on interactive dispatch mode '${guardEval.requestedModeId ?? "default"}' for bot '${liveBot.id}' (${guardEval.reason})`,
+          });
         }
         recordBotAudit(usageLedger, liveBot, {
           category: "workspace_lifecycle",

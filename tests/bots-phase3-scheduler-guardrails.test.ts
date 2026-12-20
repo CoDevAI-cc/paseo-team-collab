@@ -1690,4 +1690,144 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     restartedScheduler.dispose();
     restartedMemory.close();
   });
+
+  it("skips reconciliation for bots woken in the same tick and force-refreshes liveMap bypassing 2s cache", async () => {
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      getPaseo: () => null,
+    });
+
+    let listCalls = 0;
+    const liveAgents = new Map<string, Record<string, unknown>>();
+    const testPaseo = {
+      providers: mockPaseo.providers,
+      agents: {
+        create: async () => ({ id: "ag_woken_bot" }),
+        list: async () => {
+          listCalls += 1;
+          return {
+            entries: Array.from(liveAgents.values()),
+            pageInfo: { hasNextPage: false, endCursor: null },
+          };
+        },
+        ref: (id: string) => ({
+          current: () => liveAgents.get(id) ?? null,
+          send: async (text: string) => {
+            sentPrompts.push(`${id}:${text}`);
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const tickScheduler = new BotScheduler({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      botTaskService: taskService,
+      usageLedger,
+      botNotifier,
+      getHostId: () => "m4",
+    });
+
+    const created = await runtime.createBot(
+      {
+        id: "same-tick-bot",
+        name: "Same Tick Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "sch-due-now",
+            name: "Due Now",
+            kind: "interval",
+            intervalMinutes: 5,
+            threadMode: "primary",
+            prompt: "Run scheduled check",
+            enabled: true,
+          },
+        ],
+        guardrails: {
+          dailyBudgetUsd: 10,
+          maxAutoRunsPerHour: 20,
+          eventCooldownSec: 0,
+          writePolicy: "safe-auto",
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce",
+        },
+      },
+      testPaseo,
+    );
+    const botId = created.summary.bot.id;
+    const primaryThread = memoryStore.listThreads(botId)[0]!;
+    const tTerm = Date.parse("2026-12-14T10:00:00.000Z");
+    const tTermIso = new Date(tTerm).toISOString();
+    const tNow = tTerm + 15 * 60_000;
+
+    liveAgents.set(primaryThread.agentId, {
+      id: primaryThread.agentId,
+      status: "idle",
+      updatedAt: tTermIso,
+      pendingPermissions: [],
+      waitingOn: 0,
+      localWaitingOn: 0,
+    });
+    liveAgents.set("ag_st_exec", {
+      id: "ag_st_exec",
+      status: "idle",
+      updatedAt: tTermIso,
+      pendingPermissions: [],
+      waitingOn: 0,
+      localWaitingOn: 0,
+    });
+    const task = memoryStore.createTask({
+      title: "Same Tick Reconcile Candidate",
+      status: "in_progress",
+      ownerBotId: botId,
+      requesterKind: "member",
+      requesterId: "jerry",
+      sourceThreadId: primaryThread.threadId,
+    });
+    memoryStore.addTaskLink({
+      taskId: task.taskId,
+      kind: "agent",
+      targetId: "ag_st_exec",
+      relation: "executes",
+    });
+    memoryStore.markTaskLinksTerminalAt("agent", "ag_st_exec", tTermIso);
+
+    // 1. Same tick fires due schedule -> wakes bot -> skips reconciliation for same bot
+    const tickRuns = await tickScheduler.tick(testPaseo, tNow);
+    expect(tickRuns.some((r) => r.triggerId === "sch-due-now" && r.status === "queued")).toBe(true);
+    expect(tickRuns.some((r) => (r.triggerId ?? "").startsWith("task_reconcile:"))).toBe(false);
+    expect(sentPrompts).toHaveLength(1);
+    expect(sentPrompts[0]).toContain("[Scheduled: Due Now]");
+
+    // 2. Warm liveMap cache while idle, then flip bot to running within 2s -> forceRefresh catches it and skips
+    await taskService.listTasksForMember({
+      actorMemberId: "jerry",
+      botId,
+      paseo: testPaseo,
+      nowMs: tNow,
+    });
+    const callsBeforeReconcile = listCalls;
+    liveAgents.set(primaryThread.agentId, {
+      ...liveAgents.get(primaryThread.agentId)!,
+      status: "running",
+    });
+    const skippedRuns = await tickScheduler.reconcilePendingConfirmTasks(testPaseo, tNow + 500);
+    expect(listCalls).toBe(callsBeforeReconcile + 1);
+    expect(skippedRuns).toEqual([]);
+    expect(sentPrompts).toHaveLength(1);
+
+    tickScheduler.dispose();
+  });
 });

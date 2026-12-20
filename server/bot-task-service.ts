@@ -12,6 +12,7 @@ import {
   TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
   TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
   TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
+  TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
   TEAM_COLLAB_TASK_ID_META_KEY,
   canBotDelegateToTarget,
   canMemberEditBot,
@@ -81,8 +82,26 @@ type PaseoApi =
       workspaces?: {
         ref?: (workspaceId: string) =>
           | {
-              refresh?: () => Promise<{ metadata?: unknown } | null>;
-              current?: () => { metadata?: unknown } | null;
+              refresh?: () => Promise<{
+                id?: string;
+                projectId?: string | null;
+                projectName?: string | null;
+                projectDisplayName?: string | null;
+                workspaceDirectory?: string | null;
+                projectRootPath?: string | null;
+                cwd?: string | null;
+                metadata?: unknown;
+              } | null>;
+              current?: () => {
+                id?: string;
+                projectId?: string | null;
+                projectName?: string | null;
+                projectDisplayName?: string | null;
+                workspaceDirectory?: string | null;
+                projectRootPath?: string | null;
+                cwd?: string | null;
+                metadata?: unknown;
+              } | null;
               setMetadata?: (meta: Record<string, unknown>) => Promise<unknown>;
             }
           | null
@@ -96,6 +115,9 @@ export interface LiveAgentMeta {
   status: string | null;
   archivedAt: string | null;
   workspaceId: string | null;
+  cwd: string | null;
+  metadata: Record<string, unknown> | null;
+  labels: Record<string, unknown> | null;
   lastActivityAt: string | null;
   error: boolean;
   requiresAttention: boolean;
@@ -628,12 +650,14 @@ export class BotTaskService {
   private async fetchLiveAgentMetaMap(
     paseo: PaseoApi | null | undefined,
     nowMs = Date.now(),
+    options?: { forceRefresh?: boolean },
   ): Promise<Map<string, LiveAgentMeta> | null> {
     const activePaseo = paseo ?? this.getPaseo?.();
     if (!activePaseo?.agents?.list) {
       return null;
     }
     if (
+      !options?.forceRefresh &&
       this.liveAgentCache &&
       this.liveAgentCache.paseo === activePaseo &&
       nowMs - this.liveAgentCache.fetchedAtMs < LIVE_AGENT_CACHE_TTL_MS
@@ -723,6 +747,12 @@ export class BotTaskService {
             status: typeof ag.status === "string" ? ag.status : null,
             archivedAt,
             workspaceId,
+            cwd: typeof ag.cwd === "string" && ag.cwd.trim() ? ag.cwd.trim() : null,
+            metadata:
+              ag.metadata && typeof ag.metadata === "object" && !Array.isArray(ag.metadata)
+                ? (ag.metadata as Record<string, unknown>)
+                : null,
+            labels,
             lastActivityAt,
             error: Boolean(ag.lastError) || ag.status === "error",
             requiresAttention: ag.requiresAttention === true,
@@ -1321,11 +1351,56 @@ export class BotTaskService {
   }): Promise<BotTaskLingeringAgent[]> {
     const { taskIds, liveMap, archiveLingeringAgents, callerAgentId, callerBot, actorKind } =
       params;
-    if (!liveMap || taskIds.length === 0) {
+    if (taskIds.length === 0) {
       return [];
     }
     const targetTaskIdSet = new Set(taskIds);
     const linksMap = this.memoryStore.listTaskLinksForTasks(taskIds);
+
+    // Fail closed with explicit live_unavailable rows when live agent state cannot be queried.
+    if (!liveMap) {
+      if (!archiveLingeringAgents) {
+        return [];
+      }
+      const fallbackByAgent = new Map<string, BotTaskLingeringAgent>();
+      for (const [taskId, links] of linksMap.entries()) {
+        for (const link of links) {
+          if (link.relation !== "executes" && link.relation !== "delegates") {
+            continue;
+          }
+          let agentId: string | null = null;
+          let workspaceId: string | null = link.workspaceId ?? null;
+          if (link.kind === "agent") {
+            agentId = link.targetId;
+          } else if (link.kind === "dispatch") {
+            const dispatch = this.memoryStore.getBotDispatch(link.targetId);
+            agentId = dispatch?.targetAgentId ?? null;
+            workspaceId = workspaceId ?? dispatch?.workspaceId ?? null;
+          } else if (link.kind === "delegation") {
+            const delegation = this.memoryStore.getDelegation(link.targetId);
+            agentId = delegation?.botAgentId ?? null;
+          } else {
+            continue;
+          }
+          if (!agentId || fallbackByAgent.has(agentId)) {
+            continue;
+          }
+          fallbackByAgent.set(agentId, {
+            agentId,
+            title: link.label ?? null,
+            workspaceId,
+            runtimeStatus: "unknown",
+            linkKind: link.kind,
+            taskId,
+            archived: false,
+            protectedReason: "live_unavailable",
+          });
+        }
+      }
+      return Array.from(fallbackByAgent.values()).sort((a, b) =>
+        a.agentId.localeCompare(b.agentId),
+      );
+    }
     const candidatesByAgent = new Map<
       string,
       {
@@ -1429,6 +1504,108 @@ export class BotTaskService {
       }
     }
 
+    const wsSnapCache = new Map<
+      string,
+      {
+        id?: string;
+        projectId?: string | null;
+        projectName?: string | null;
+        projectDisplayName?: string | null;
+        workspaceDirectory?: string | null;
+        projectRootPath?: string | null;
+        cwd?: string | null;
+        metadata?: unknown;
+      } | null
+    >();
+    const getWorkspaceSnap = async (workspaceId: string | null | undefined) => {
+      const cleanId = workspaceId?.trim() || "";
+      if (!cleanId || !activePaseo?.workspaces?.ref) {
+        return null;
+      }
+      if (wsSnapCache.has(cleanId)) {
+        return wsSnapCache.get(cleanId) ?? null;
+      }
+      try {
+        const wsRef = activePaseo.workspaces.ref(cleanId);
+        const snap = (await wsRef?.refresh?.().catch(() => null)) ?? wsRef?.current?.() ?? null;
+        wsSnapCache.set(cleanId, snap);
+        return snap;
+      } catch {
+        wsSnapCache.set(cleanId, null);
+        return null;
+      }
+    };
+
+    const botByPrimaryAgentId = new Map<string, string>();
+    for (const b of this.botStore.listBots()) {
+      const pId = b.primaryAgentId?.trim();
+      if (pId) {
+        botByPrimaryAgentId.set(pId, b.id);
+      }
+    }
+
+    const isSpawnedByBot = (
+      agentId: string,
+      targetBotId: string,
+      mergedMetadata: Record<string, unknown> | null,
+    ): boolean => {
+      const dispatchedBy = mergedMetadata?.[TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY];
+      if (typeof dispatchedBy === "string" && dispatchedBy.trim() === targetBotId) {
+        return true;
+      }
+      const latestDispatch = this.memoryStore
+        .listLatestDispatchesByTargetAgentIds([agentId])
+        .get(agentId);
+      if (latestDispatch?.sourceBotId === targetBotId) {
+        return true;
+      }
+      let cursorParent = liveMap.get(agentId)?.parentAgentId ?? null;
+      if (!cursorParent) {
+        const refSnap = activePaseo?.agents?.ref?.(agentId) as
+          | { current?: () => { parentAgentId?: unknown } | null }
+          | null
+          | undefined;
+        const rawParent =
+          typeof refSnap?.current === "function" ? refSnap.current()?.parentAgentId : null;
+        cursorParent = typeof rawParent === "string" && rawParent.trim() ? rawParent.trim() : null;
+      }
+      const visited = new Set<string>([agentId]);
+      for (let hop = 0; hop < 4 && cursorParent; hop += 1) {
+        if (visited.has(cursorParent)) break;
+        visited.add(cursorParent);
+        const thr = this.memoryStore.getThreadByAgentId(cursorParent);
+        if (thr?.botId === targetBotId) {
+          return true;
+        }
+        if (botByPrimaryAgentId.get(cursorParent) === targetBotId) {
+          return true;
+        }
+        const hopDispatch = this.memoryStore
+          .listLatestDispatchesByTargetAgentIds([cursorParent])
+          .get(cursorParent);
+        if (hopDispatch?.sourceBotId === targetBotId) {
+          return true;
+        }
+        let nextParent = liveMap.get(cursorParent)?.parentAgentId ?? null;
+        if (!nextParent) {
+          const hopRef = activePaseo?.agents?.ref?.(cursorParent) as
+            | { current?: () => { parentAgentId?: unknown } | null }
+            | null
+            | undefined;
+          const rawNext =
+            typeof hopRef?.current === "function" ? hopRef.current()?.parentAgentId : null;
+          nextParent = typeof rawNext === "string" && rawNext.trim() ? rawNext.trim() : null;
+        }
+        cursorParent = nextParent;
+      }
+      return false;
+    };
+
+    const normalizeOwnerBotId = (rawId: string): string => {
+      const trimmed = rawId.trim();
+      return trimmed.startsWith("bot:") ? trimmed.slice(4) : trimmed;
+    };
+
     const results: BotTaskLingeringAgent[] = [];
     let archivedAny = false;
     for (const cand of sortedCandidates) {
@@ -1437,6 +1614,7 @@ export class BotTaskService {
         | {
             current?: () => {
               cwd?: string | null;
+              parentAgentId?: string | null;
               metadata?: Record<string, unknown> | null;
               labels?: Record<string, unknown> | null;
             } | null;
@@ -1446,32 +1624,93 @@ export class BotTaskService {
         | undefined;
       const snap =
         typeof agentHandle?.current === "function" ? (agentHandle.current() ?? null) : null;
-      const cwdBase = snap?.cwd ? path.basename(snap.cwd) : null;
+      const mergedMetadata: Record<string, unknown> | null =
+        cand.live.metadata || snap?.metadata ? { ...snap?.metadata, ...cand.live.metadata } : null;
+      const mergedLabels: Record<string, unknown> | null =
+        cand.live.labels || snap?.labels ? { ...snap?.labels, ...cand.live.labels } : null;
+      const mergedCwd =
+        cand.live.cwd ??
+        (typeof snap?.cwd === "string" && snap.cwd.trim() ? snap.cwd.trim() : null);
+
       if (
         this.memoryStore.getThreadByAgentId(cand.agentId) ||
         primaryAgentIds.has(cand.agentId) ||
-        isInternalBotAgentRecord(snap) ||
-        isManagedBotMetadata(snap?.metadata)
+        isInternalBotAgentRecord({ metadata: mergedMetadata, labels: mergedLabels }) ||
+        isManagedBotMetadata(mergedMetadata)
       ) {
         protectedReason = "managed_bot_thread";
       } else if (callerAgentId && cand.agentId === callerAgentId) {
         protectedReason = "self_agent";
       } else if (sharedAgentIds.has(cand.agentId)) {
         protectedReason = "shared_with_active_task";
-      } else if (
-        actorKind === "bot" &&
-        callerBot &&
-        (callerBot.guardrails.writePolicy === "confirm" ||
-          (callerBot.guardrails.allowedProjectKeys.length > 0 &&
-            !isProjectAllowedByGuardrails(callerBot.guardrails, [
-              cand.live.workspaceId,
-              snap?.cwd ?? null,
-              cwdBase,
-            ])))
-      ) {
-        protectedReason = "policy_denied";
-      } else if (archiveLingeringAgents && typeof agentHandle?.archive !== "function") {
-        protectedReason = "live_unavailable";
+      } else {
+        const agentOwner = parseWorkspaceOwnerMetadata(mergedMetadata);
+        const wsSnap = await getWorkspaceSnap(cand.live.workspaceId);
+        const wsOwner = parseWorkspaceOwnerMetadata(wsSnap?.metadata);
+        const effectiveOwner = agentOwner ?? wsOwner;
+
+        if (actorKind === "member") {
+          const taskOwnerBotId = this.memoryStore.getTask(cand.taskId)?.ownerBotId ?? null;
+          const spawnedByTaskBot = Boolean(
+            taskOwnerBotId && isSpawnedByBot(cand.agentId, taskOwnerBotId, mergedMetadata),
+          );
+          const isOtherMemberPrivate =
+            agentOwner?.kind === "member" && agentOwner.id.trim() !== params.actorId;
+          const ownedByMember =
+            effectiveOwner?.kind === "member" && effectiveOwner.id.trim() === params.actorId;
+          const ownedByEditableBot = (() => {
+            if (effectiveOwner?.kind !== "bot") return false;
+            const targetBot = this.botStore.getBot(normalizeOwnerBotId(effectiveOwner.id));
+            return Boolean(targetBot && this.canMemberWriteBot(targetBot, params.actorId));
+          })();
+          if (
+            isOtherMemberPrivate ||
+            (!spawnedByTaskBot && !ownedByMember && !ownedByEditableBot)
+          ) {
+            protectedReason = "policy_denied";
+          }
+        } else if (actorKind === "bot" && callerBot) {
+          const spawnedByCallerBot = isSpawnedByBot(cand.agentId, callerBot.id, mergedMetadata);
+          const ownedByCallerBot =
+            effectiveOwner?.kind === "bot" &&
+            normalizeOwnerBotId(effectiveOwner.id) === callerBot.id;
+          const wsLike = wsSnap as {
+            projectId?: string | null;
+            projectName?: string | null;
+            projectDisplayName?: string | null;
+            workspaceDirectory?: string | null;
+            projectRootPath?: string | null;
+            cwd?: string | null;
+          } | null;
+          const wsDir =
+            wsLike?.workspaceDirectory ?? wsLike?.projectRootPath ?? wsLike?.cwd ?? null;
+          const projectCandidates = [
+            cand.live.workspaceId,
+            wsLike?.projectId ?? null,
+            wsLike?.projectName ?? null,
+            wsLike?.projectDisplayName ?? null,
+            wsDir,
+            wsDir ? path.basename(wsDir) : null,
+            mergedCwd,
+            mergedCwd ? path.basename(mergedCwd) : null,
+          ];
+          if (
+            callerBot.guardrails.writePolicy === "confirm" ||
+            (!spawnedByCallerBot && !ownedByCallerBot) ||
+            (callerBot.guardrails.allowedProjectKeys.length > 0 &&
+              !isProjectAllowedByGuardrails(callerBot.guardrails, projectCandidates))
+          ) {
+            protectedReason = "policy_denied";
+          }
+        }
+
+        if (
+          protectedReason === null &&
+          archiveLingeringAgents &&
+          typeof agentHandle?.archive !== "function"
+        ) {
+          protectedReason = "live_unavailable";
+        }
       }
 
       if (!archiveLingeringAgents || protectedReason !== null) {
@@ -3781,16 +4020,20 @@ export class BotTaskService {
   async collectIdleReconcileCandidates(params: {
     paseo: PaseoApi | null | undefined;
     nowMs?: number;
+    skipBotIds?: ReadonlySet<string>;
   }): Promise<IdleReconcileBatch[]> {
     const nowMs = params.nowMs ?? Date.now();
     const nowDate = new Date(nowMs);
-    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo, nowMs);
+    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo, nowMs, { forceRefresh: true });
     if (!liveMap) {
       return [];
     }
 
     const batches: IdleReconcileBatch[] = [];
     for (const bot of this.botStore.listBots()) {
+      if (params.skipBotIds?.has(bot.id)) {
+        continue;
+      }
       const graceMinutes =
         bot.guardrails.taskReconcileGraceMinutes ?? BOT_TASK_RECONCILE_DEFAULT_GRACE_MINUTES;
       if (graceMinutes <= 0) {

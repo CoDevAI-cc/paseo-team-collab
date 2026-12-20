@@ -2286,4 +2286,250 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     });
     reg.dispose();
   });
+
+  it("guards lingering banner against bot switch, late dismiss override, and surfaces archive failure/live_unavailable errors", async () => {
+    setPlatformOs("ios");
+    toastMocks.error.mockClear();
+    const botA = SAMPLE_BOT_SUMMARY.bot;
+    const botB = { ...SAMPLE_BOT_SUMMARY.bot, id: "bot-b", name: "Bot B" };
+    const taskA = makeTask({
+      taskId: "tsk_race_a",
+      ownerBotId: botA.id,
+      title: "Race Task A",
+      status: "in_progress",
+      sourceThreadId: null,
+    });
+
+    let resolvePendingUpdate!: (val: {
+      ok: boolean;
+      task: BotTaskRecord;
+      lingeringAgents?: Array<{
+        agentId: string;
+        title: string | null;
+        workspaceId: string | null;
+        runtimeStatus: "running" | "unknown";
+        linkKind: "agent";
+        taskId: string;
+        archived: boolean;
+        protectedReason: "live_unavailable" | null;
+        error?: string | null;
+      }>;
+    }) => void;
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBotTasks: async (input) => ({
+          hostId: "m4",
+          tasks: input?.botId === botA.id ? [taskA] : [],
+          counts: {
+            total: input?.botId === botA.id ? 1 : 0,
+            active: input?.botId === botA.id ? 1 : 0,
+            pending: 0,
+            inProgress: input?.botId === botA.id ? 1 : 0,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            driftAlert: 0,
+            pendingConfirm: 0,
+            waitingPermission: 0,
+          },
+          nextCursor: null,
+        }),
+        updateBotTask: () =>
+          new Promise((resolve) => {
+            resolvePendingUpdate = resolve;
+          }),
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={botA}
+          actorMemberId="jerry"
+          canEdit
+        />,
+      );
+    });
+    await flushUi();
+
+    // 1. Slow status update during bot switch does NOT leak lingering banner onto Bot B
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-task-primary-done-tsk_race_a")
+        .props.onPress();
+    });
+    await act(async () => {
+      panelRenderer.update(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={botB}
+          actorMemberId="jerry"
+          canEdit
+        />,
+      );
+    });
+    await flushUi();
+    await act(async () => {
+      resolvePendingUpdate({
+        ok: true,
+        task: { ...taskA, status: "done" },
+        lingeringAgents: [
+          {
+            agentId: "ag_late_a",
+            title: "Late Agent A",
+            workspaceId: "ws-1",
+            runtimeStatus: "running",
+            linkKind: "agent",
+            taskId: taskA.taskId,
+            archived: false,
+            protectedReason: null,
+          },
+        ],
+      });
+    });
+    await flushUi();
+    expect(
+      panelRenderer.root.findAll((n) => n.props?.testID === "bot-tasks-lingering-banner"),
+    ).toHaveLength(0);
+
+    // 2. Switch back to Bot A, open banner, start archive, click Dismiss while in-flight -> late response does NOT reopen
+    await act(async () => {
+      panelRenderer.update(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={botA}
+          actorMemberId="jerry"
+          canEdit
+        />,
+      );
+    });
+    await flushUi();
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-task-primary-done-tsk_race_a")
+        .props.onPress();
+    });
+    await act(async () => {
+      resolvePendingUpdate({
+        ok: true,
+        task: { ...taskA, status: "done" },
+        lingeringAgents: [
+          {
+            agentId: "ag_dismiss_race",
+            title: "Dismiss Race Child",
+            workspaceId: "ws-1",
+            runtimeStatus: "running",
+            linkKind: "agent",
+            taskId: taskA.taskId,
+            archived: false,
+            protectedReason: null,
+          },
+        ],
+      });
+    });
+    await flushUi();
+    expect(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-lingering-banner")).toHaveLength(1);
+
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-lingering-archive-btn")
+        .props.onPress();
+    });
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-lingering-dismiss-btn")
+        .props.onPress();
+    });
+    await act(async () => {
+      resolvePendingUpdate({
+        ok: true,
+        task: { ...taskA, status: "done" },
+        lingeringAgents: [
+          {
+            agentId: "ag_dismiss_race",
+            title: "Dismiss Race Child",
+            workspaceId: "ws-1",
+            runtimeStatus: "running",
+            linkKind: "agent",
+            taskId: taskA.taskId,
+            archived: false,
+            protectedReason: null,
+            error: "timeout",
+          },
+        ],
+      });
+    });
+    await flushUi();
+    expect(
+      panelRenderer.root.findAll((n) => n.props?.testID === "bot-tasks-lingering-banner"),
+    ).toHaveLength(0);
+
+    // 3. All-failed / live_unavailable archive keeps banner visible, shows reason/error, and calls toast.error
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-task-primary-done-tsk_race_a")
+        .props.onPress();
+    });
+    await act(async () => {
+      resolvePendingUpdate({
+        ok: true,
+        task: { ...taskA, status: "done" },
+        lingeringAgents: [
+          {
+            agentId: "ag_fail_ui",
+            title: "Fail UI Child",
+            workspaceId: "ws-1",
+            runtimeStatus: "running",
+            linkKind: "agent",
+            taskId: taskA.taskId,
+            archived: false,
+            protectedReason: null,
+          },
+        ],
+      });
+    });
+    await flushUi();
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-lingering-archive-btn")
+        .props.onPress();
+    });
+    await act(async () => {
+      resolvePendingUpdate({
+        ok: true,
+        task: { ...taskA, status: "done" },
+        lingeringAgents: [
+          {
+            agentId: "ag_fail_ui",
+            title: "Fail UI Child",
+            workspaceId: "ws-1",
+            runtimeStatus: "unknown",
+            linkKind: "agent",
+            taskId: taskA.taskId,
+            archived: false,
+            protectedReason: "live_unavailable",
+          },
+        ],
+      });
+    });
+    await flushUi();
+    const bannerAfterFail = findAllByTestIdUnique(panelRenderer.root, "bot-tasks-lingering-banner");
+    expect(bannerAfterFail).toHaveLength(1);
+    expect(collectText(bannerAfterFail[0]!)).toContain("live_unavailable");
+    expect(toastMocks.error).toHaveBeenCalledWith(
+      expect.stringContaining("bots.tasksLingeringArchiveFailedToast"),
+    );
+
+    await act(async () => {
+      panelRenderer.unmount();
+    });
+    reg.dispose();
+  });
 });

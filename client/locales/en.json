@@ -2355,6 +2355,7 @@
     "tasksLingeringBannerTitle": "{{title}} still has {{count}} active sub-agent(s)",
     "tasksLingeringArchiveAction": "Archive eligible ({{count}})",
     "tasksLingeringArchivedToast": "Archived {{count}} lingering sub-agent(s)",
+    "tasksLingeringArchiveFailedToast": "Failed to archive {{count}} sub-agent(s): {{reason}}",
     "tasksLingeringDismissAction": "Dismiss",
     "tasksToastDispatched": "Dispatched task to bot",
     "taskCardLocateAction": "View in Tasks",

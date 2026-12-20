@@ -2355,6 +2355,7 @@
     "tasksLingeringBannerTitle": "{{title}} 仍有 {{count}} 个活跃子 Agent",
     "tasksLingeringArchiveAction": "归档可清理项（{{count}}）",
     "tasksLingeringArchivedToast": "已归档 {{count}} 个残留子 Agent",
+    "tasksLingeringArchiveFailedToast": "未能归档 {{count}} 个残留子 Agent：{{reason}}",
     "tasksLingeringDismissAction": "忽略",
     "tasksToastDispatched": "已派发任务给 Bot 执行",
     "taskCardLocateAction": "在任务列表查看",

@@ -24,7 +24,9 @@ import {
   BotTaskRecordSchema,
   DEFAULT_BOT_GUARDRAILS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
+  TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
   TEAM_COLLAB_TASK_ID_META_KEY,
   isBotTaskLinkFailureRuntimeStatus,
@@ -3291,6 +3293,8 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
           title: "Perm Waiter",
           status: "running",
           workspaceId: "ws-1",
+          parentAgentId: botThread.agentId,
+          metadata: { [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: teamBot.id },
           pendingPermissions: [{ id: "p1", kind: "tool", name: "bash" }],
         },
       ],
@@ -3301,6 +3305,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
           title: "Self Agent",
           status: "running",
           workspaceId: "ws-1",
+          parentAgentId: botThread.agentId,
           pendingPermissions: [],
         },
       ],
@@ -3311,6 +3316,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
           title: "Shared Agent",
           status: "running",
           workspaceId: "ws-1",
+          parentAgentId: botThread.agentId,
           pendingPermissions: [],
         },
       ],
@@ -3331,6 +3337,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
           title: "Confirm Child",
           status: "running",
           workspaceId: "ws-1",
+          metadata: { [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: confirmBot.id },
           pendingPermissions: [],
         },
       ],
@@ -3452,5 +3459,178 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
     expect(
       noRefRes.lingeringAgents?.find((a) => a.agentId === "ag_perm_wait")?.protectedReason,
     ).toBe("live_unavailable");
+  });
+
+  it("enforces lingering archive ownership, projectDisplayName allowlist, agents.list metadata fallback, and liveMap===null contract", async () => {
+    const botWithAllowlist = botStore.upsertBot({
+      ...teamBot,
+      id: "allowlist-linger-bot",
+      maintainerMemberIds: ["alice", "bob"],
+      guardrails: {
+        ...teamBot.guardrails,
+        writePolicy: "safe-auto",
+        allowedProjectKeys: ["paseo-team-collab"],
+      },
+    });
+    const task = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: botWithAllowlist.id,
+      title: "Ownership Guard Task",
+      status: "in_progress",
+    });
+
+    const archivedIds: string[] = [];
+    const liveAgents = new Map<string, Record<string, unknown>>([
+      // Member A's human session (not spawned by bot)
+      [
+        "ag_alice_private",
+        {
+          id: "ag_alice_private",
+          title: "Alice Private",
+          status: "running",
+          workspaceId: "ws-alice",
+          cwd: "/repos/alice-app",
+          metadata: {
+            [TEAM_COLLAB_OWNER_META_KEY]: { kind: "member", id: "alice", name: "Alice" },
+          },
+          pendingPermissions: [],
+        },
+      ],
+      // Bot-dispatched worktree child whose cwd slug differs from projectDisplayName
+      [
+        "ag_worktree_child",
+        {
+          id: "ag_worktree_child",
+          title: "Worktree Child",
+          status: "running",
+          workspaceId: "ws-wt-1",
+          cwd: "/worktrees/feat-hygiene",
+          metadata: { [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: botWithAllowlist.id },
+          pendingPermissions: [],
+        },
+      ],
+      // Uncached managed bot thread (ref.current() === null, only agents.list() carries metadata)
+      [
+        "ag_uncached_bot",
+        {
+          id: "ag_uncached_bot",
+          title: "Uncached Bot",
+          status: "running",
+          workspaceId: "bot:other",
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "other-bot" },
+          pendingPermissions: [],
+        },
+      ],
+    ]);
+
+    for (const agentId of ["ag_alice_private", "ag_worktree_child", "ag_uncached_bot"]) {
+      memoryStore.addTaskLink({
+        taskId: task.task.taskId,
+        kind: "agent",
+        targetId: agentId,
+        relation: "executes",
+      });
+    }
+
+    const mockPaseo = {
+      agents: {
+        list: async () => ({
+          entries: Array.from(liveAgents.values()),
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: (id: string) => ({
+          // Simulate uncached handle returning null so detection must rely on agents.list() metadata
+          current: () => null,
+          archive: async () => {
+            archivedIds.push(id);
+            return { archivedAt: new Date().toISOString() };
+          },
+        }),
+      },
+      workspaces: {
+        ref: (wsId: string) => ({
+          refresh: async () => {
+            if (wsId === "ws-wt-1") {
+              return {
+                id: "ws-wt-1",
+                projectId: "proj-ptc",
+                projectDisplayName: "paseo-team-collab",
+                workspaceDirectory: "/worktrees/feat-hygiene",
+                metadata: {},
+              };
+            }
+            return {
+              id: wsId,
+              metadata: {
+                [TEAM_COLLAB_OWNER_META_KEY]: { kind: "member", id: "alice", name: "Alice" },
+              },
+            };
+          },
+          current: () => null,
+        }),
+      },
+    };
+
+    // 1. Member B cannot archive Member A's private session; uncached bot metadata is protected
+    const bobRes = await taskService.updateTaskForMember({
+      actorMemberId: "bob",
+      taskId: task.task.taskId,
+      status: "done",
+      archiveLingeringAgents: true,
+      paseo: mockPaseo as never,
+    });
+    expect(
+      bobRes.lingeringAgents?.find((a) => a.agentId === "ag_alice_private")?.protectedReason,
+    ).toBe("policy_denied");
+    expect(
+      bobRes.lingeringAgents?.find((a) => a.agentId === "ag_uncached_bot")?.protectedReason,
+    ).toBe("managed_bot_thread");
+    expect(bobRes.lingeringAgents?.find((a) => a.agentId === "ag_worktree_child")?.archived).toBe(
+      true,
+    );
+    expect(archivedIds).toEqual(["ag_worktree_child"]);
+
+    // 2. Bot cannot archive Member A's non-dispatched session, and projectDisplayName allows worktree child
+    archivedIds.length = 0;
+    const botRes = await taskService.updateTaskForBotTool({
+      callerBot: botWithAllowlist,
+      taskId: task.task.taskId,
+      archiveLingeringAgents: true,
+      paseo: mockPaseo as never,
+    });
+    expect(
+      botRes.lingeringAgents?.find((a) => a.agentId === "ag_alice_private")?.protectedReason,
+    ).toBe("policy_denied");
+    expect(botRes.lingeringAgents?.find((a) => a.agentId === "ag_worktree_child")?.archived).toBe(
+      true,
+    );
+    expect(archivedIds).toEqual(["ag_worktree_child"]);
+
+    // 3. When agents.list throws (liveMap === null) and archiveLingeringAgents=true, return live_unavailable rows
+    archivedIds.length = 0;
+    const downRes = await taskService.updateTaskForMember({
+      actorMemberId: "alice",
+      taskId: task.task.taskId,
+      archiveLingeringAgents: true,
+      paseo: {
+        agents: {
+          list: async () => {
+            throw new Error("daemon offline");
+          },
+          ref: () => ({
+            archive: async () => {
+              archivedIds.push("should-not-happen");
+            },
+          }),
+        },
+      } as never,
+    });
+    expect(archivedIds).toEqual([]);
+    expect(downRes.lingeringAgents).toHaveLength(3);
+    for (const item of downRes.lingeringAgents ?? []) {
+      expect(item.runtimeStatus).toBe("unknown");
+      expect(item.archived).toBe(false);
+      expect(item.protectedReason).toBe("live_unavailable");
+    }
   });
 });

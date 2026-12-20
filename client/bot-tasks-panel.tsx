@@ -89,6 +89,7 @@ export function BotTasksPanel({
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
+  const lingeringSeqRef = useRef(0);
   const selfNotifyRef = useRef(false);
   const prevBotIdRef = useRef(bot.id);
 
@@ -102,6 +103,7 @@ export function BotTasksPanel({
   useEffect(() => {
     if (prevBotIdRef.current !== bot.id) {
       prevBotIdRef.current = bot.id;
+      lingeringSeqRef.current += 1;
       setFilter("active");
       setSearchDraft("");
       setSearchQuery("");
@@ -110,6 +112,7 @@ export function BotTasksPanel({
       setOpenMenuTaskId(null);
       setLingeringNotice(null);
       setArchivingLingering(false);
+      setMutatingTaskId(null);
     }
   }, [bot.id]);
 
@@ -210,6 +213,12 @@ export function BotTasksPanel({
     nextStatus: "done" | "blocked" | "cancelled" | "pending",
   ) => {
     if (!canEdit || !actorMemberId || !hostEntry.updateBotTask || mutatingTaskId) return;
+    const seq = ++lingeringSeqRef.current;
+    const capturedBotId = bot.id;
+    const isCurrent = () =>
+      mountedRef.current &&
+      seq === lingeringSeqRef.current &&
+      prevBotIdRef.current === capturedBotId;
     setMutatingTaskId(task.taskId);
     try {
       const res = await hostEntry.updateBotTask({
@@ -217,14 +226,15 @@ export function BotTasksPanel({
         taskId: task.taskId,
         status: nextStatus,
       });
+      if (!isCurrent()) {
+        return;
+      }
       if (res.lingeringAgents && res.lingeringAgents.length > 0) {
-        if (mountedRef.current) {
-          setLingeringNotice({
-            taskId: res.task.taskId,
-            taskTitle: res.task.title,
-            agents: res.lingeringAgents,
-          });
-        }
+        setLingeringNotice({
+          taskId: res.task.taskId,
+          taskTitle: res.task.title,
+          agents: res.lingeringAgents,
+        });
         toast.show(t("bots.tasksToastSavedWithLingering", { count: res.lingeringAgents.length }), {
           variant: "warning",
         });
@@ -234,11 +244,13 @@ export function BotTasksPanel({
       emitChanged();
       await loadTasks({ silent: true });
     } catch (error) {
-      toast.error(
-        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
-      );
+      if (isCurrent()) {
+        toast.error(
+          t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+        );
+      }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && prevBotIdRef.current === capturedBotId) {
         setMutatingTaskId(null);
       }
     }
@@ -529,21 +541,32 @@ export function BotTasksPanel({
               accessibilityRole="button"
               accessibilityLabel={t("bots.tasksLingeringDismissAction")}
               hitSlop={4}
-              onPress={() => setLingeringNotice(null)}
+              onPress={() => {
+                lingeringSeqRef.current += 1;
+                setLingeringNotice(null);
+                setArchivingLingering(false);
+              }}
             >
               <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
             </Pressable>
           </View>
           <View style={{ gap: 2 }}>
-            {lingeringNotice.agents.slice(0, 5).map((agent) => (
-              <Text
-                key={agent.agentId}
-                numberOfLines={1}
-                style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
-              >
-                {`• ${agent.title || agent.agentId} (${agent.runtimeStatus}${agent.protectedReason ? `, ${agent.protectedReason}` : ""})`}
-              </Text>
-            ))}
+            {lingeringNotice.agents.slice(0, 5).map((agent) => {
+              const details = [
+                agent.runtimeStatus,
+                ...(agent.protectedReason ? [agent.protectedReason] : []),
+                ...(agent.error ? [agent.error] : []),
+              ].join(", ");
+              return (
+                <Text
+                  key={agent.agentId}
+                  numberOfLines={1}
+                  style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+                >
+                  {`• ${agent.title || agent.agentId} (${details})`}
+                </Text>
+              );
+            })}
           </View>
           {(() => {
             const eligibleCount = lingeringNotice.agents.filter(
@@ -560,7 +583,14 @@ export function BotTasksPanel({
                   disabled={archivingLingering || Boolean(mutatingTaskId)}
                   onPress={() => {
                     if (!hostEntry.updateBotTask || !actorMemberId || archivingLingering) return;
+                    const seq = ++lingeringSeqRef.current;
+                    const capturedBotId = bot.id;
                     const targetTaskId = lingeringNotice.taskId;
+                    const targetTaskTitle = lingeringNotice.taskTitle;
+                    const isCurrent = () =>
+                      mountedRef.current &&
+                      seq === lingeringSeqRef.current &&
+                      prevBotIdRef.current === capturedBotId;
                     setArchivingLingering(true);
                     void hostEntry
                       .updateBotTask({
@@ -569,21 +599,33 @@ export function BotTasksPanel({
                         archiveLingeringAgents: true,
                       })
                       .then((res) => {
-                        if (!mountedRef.current) return;
-                        const remaining = (res.lingeringAgents ?? []).filter((a) => !a.archived);
-                        const archivedCount = (res.lingeringAgents ?? []).filter(
-                          (a) => a.archived,
-                        ).length;
+                        if (!isCurrent()) return;
+                        const returned = res.lingeringAgents ?? [];
+                        const remaining = returned.filter((a) => !a.archived);
+                        const archivedCount = returned.filter((a) => a.archived).length;
+                        const failedOrUnavailable = remaining.filter(
+                          (a) => Boolean(a.error) || a.protectedReason === "live_unavailable",
+                        );
                         if (archivedCount > 0) {
                           toast.show(
                             t("bots.tasksLingeringArchivedToast", { count: archivedCount }),
                             { variant: "success" },
                           );
+                        } else if (failedOrUnavailable.length > 0) {
+                          toast.error(
+                            t("bots.tasksLingeringArchiveFailedToast", {
+                              count: failedOrUnavailable.length,
+                              reason:
+                                failedOrUnavailable[0]!.error ||
+                                failedOrUnavailable[0]!.protectedReason ||
+                                "live_unavailable",
+                            }),
+                          );
                         }
                         if (remaining.length > 0) {
                           setLingeringNotice({
                             taskId: targetTaskId,
-                            taskTitle: lingeringNotice.taskTitle,
+                            taskTitle: targetTaskTitle,
                             agents: remaining,
                           });
                         } else {
@@ -593,7 +635,7 @@ export function BotTasksPanel({
                         void loadTasks({ silent: true });
                       })
                       .catch((error) => {
-                        if (!mountedRef.current) return;
+                        if (!isCurrent()) return;
                         toast.error(
                           t("bots.toastError", {
                             error: error instanceof Error ? error.message : String(error),
@@ -601,7 +643,7 @@ export function BotTasksPanel({
                         );
                       })
                       .finally(() => {
-                        if (mountedRef.current) {
+                        if (isCurrent()) {
                           setArchivingLingering(false);
                         }
                       });
@@ -1278,7 +1320,13 @@ export function BotTasksPanel({
           editingTask={editingTask}
           sourceThreadId={sourceThreadId}
           onSaved={(savedTask, meta) => {
-            if (meta?.lingeringAgents && meta.lingeringAgents.length > 0) {
+            if (
+              savedTask.ownerBotId === bot.id &&
+              prevBotIdRef.current === bot.id &&
+              meta?.lingeringAgents &&
+              meta.lingeringAgents.length > 0
+            ) {
+              lingeringSeqRef.current += 1;
               setLingeringNotice({
                 taskId: savedTask.taskId,
                 taskTitle: savedTask.title,

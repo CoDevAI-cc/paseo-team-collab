@@ -36,11 +36,7 @@ import { SecretStore } from "./server/secret-store.js";
 import { SoundAlertHub } from "./server/sound-alert-hub.js";
 import { TriageMonitor } from "./server/triage-monitor.js";
 import { UsageLedger } from "./server/usage-ledger.js";
-import {
-  extractProviderModeCapabilities,
-  extractProviderSnapshotEntries,
-  type ProviderModeCapabilities,
-} from "./shared/bot-model-picker.js";
+import { createProviderModeCapabilitiesReader } from "./shared/bot-model-picker.js";
 import {
   appearanceSettings,
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
@@ -61,7 +57,6 @@ import {
   parseWorkspacePendingTeamMetadata,
   parseWorkspaceSoundOverrideMetadata,
   resolveEffectiveAgentTitle,
-  splitBotProviderSpec,
   TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
   TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
   TEAM_COLLAB_MODE_GUARD_META_KEY,
@@ -2546,14 +2541,8 @@ export default function contribute(
     },
   );
   const MANAGED_BOT_CHILD_CACHE_MAX = 500;
-  const PROVIDER_MODE_CAPS_TTL_MS = 30_000;
-  const PROVIDER_MODE_CAPS_TIMEOUT_MS = 2_000;
   const managedBotChildAgentToBotId = new Map<string, string>();
-  let providerModeCapsCache: {
-    paseo: PluginHookContext["paseo"];
-    fetchedAtMs: number;
-    byProvider: Map<string, ProviderModeCapabilities>;
-  } | null = null;
+  const providerModeCapsReader = createProviderModeCapabilitiesReader();
 
   const rememberManagedBotChild = (agentId: string | null | undefined, botId: string) => {
     const cleanAgent = agentId?.trim();
@@ -2680,56 +2669,6 @@ export default function contribute(
     return null;
   };
 
-  const getProviderModeCapabilities = async (
-    paseo: PluginHookContext["paseo"] | null | undefined,
-    providerSpec: string | null | undefined,
-  ): Promise<ProviderModeCapabilities | null> => {
-    const cleanSpec = providerSpec?.trim() || "";
-    if (!cleanSpec || !paseo?.providers?.snapshot) {
-      return null;
-    }
-    const targetProvider = splitBotProviderSpec(cleanSpec).provider;
-    if (!targetProvider) {
-      return null;
-    }
-    const nowMs = Date.now();
-    if (
-      providerModeCapsCache &&
-      providerModeCapsCache.paseo === paseo &&
-      nowMs - providerModeCapsCache.fetchedAtMs < PROVIDER_MODE_CAPS_TTL_MS
-    ) {
-      return providerModeCapsCache.byProvider.get(targetProvider) ?? null;
-    }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const rawSnap = await Promise.race([
-        Promise.resolve(paseo.providers.snapshot()),
-        new Promise<null>((resolve) => {
-          timer = setTimeout(() => resolve(null), PROVIDER_MODE_CAPS_TIMEOUT_MS);
-          timer.unref?.();
-        }),
-      ]);
-      if (!rawSnap) {
-        return null;
-      }
-      const entries = extractProviderSnapshotEntries(rawSnap as never);
-      const byProvider = new Map<string, ProviderModeCapabilities>();
-      for (const entry of entries) {
-        const providerId = entry.provider?.trim() || entry.id?.trim() || "";
-        if (!providerId) continue;
-        byProvider.set(providerId, extractProviderModeCapabilities(entry));
-      }
-      providerModeCapsCache = { paseo, fetchedAtMs: nowMs, byProvider };
-      return byProvider.get(targetProvider) ?? null;
-    } catch {
-      return null;
-    } finally {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-      }
-    }
-  };
-
   const removeAgentCreateBefore = server.addHook("agent.create.before", async (payload, ctx) => {
     capturePaseo(ctx?.paseo);
     const reqRec = payload.request as Record<string, unknown>;
@@ -2766,8 +2705,9 @@ export default function contribute(
     );
     if (spawningBot) {
       const configRec = (payload.request.config ?? {}) as unknown as Record<string, unknown>;
-      const providerSpec =
-        typeof configRec.provider === "string" ? configRec.provider : (spawningBot.provider ?? "");
+      const rawConfigProvider =
+        typeof configRec.provider === "string" ? configRec.provider.trim() : "";
+      const providerSpec = rawConfigProvider || spawningBot.provider?.trim() || "";
       const requestedModeId = typeof configRec.modeId === "string" ? configRec.modeId : null;
       const alreadyGuarded = Boolean(
         payload.request.metadata &&
@@ -2775,7 +2715,7 @@ export default function contribute(
         (payload.request.metadata as Record<string, unknown>)[TEAM_COLLAB_MODE_GUARD_META_KEY],
       );
       if (!alreadyGuarded) {
-        const capabilities = await getProviderModeCapabilities(ctx?.paseo, providerSpec);
+        const capabilities = await providerModeCapsReader.get(ctx?.paseo, providerSpec);
         const guardEval = evaluateUnattendedChildModeGuard({
           writePolicy: spawningBot.guardrails.writePolicy,
           guardAction: spawningBot.guardrails.unattendedChildModeGuard ?? "coerce",
@@ -3017,6 +2957,7 @@ export default function contribute(
       const postRank = getBotModePermissivenessRank(postModeId);
       const hasGuardMeta = Boolean(payload.agent.metadata?.[TEAM_COLLAB_MODE_GUARD_META_KEY]);
       if (
+        (postSpawningBot.guardrails.unattendedChildModeGuard ?? "coerce") !== "off" &&
         postSpawningBot.guardrails.writePolicy !== "confirm" &&
         (postRank === 0 || postRank === 1) &&
         !hasGuardMeta &&
@@ -3953,7 +3894,7 @@ export default function contribute(
     pendingPermissionMetaByRequestId.clear();
     workspaceSoundMetaCache.clear();
     managedBotChildAgentToBotId.clear();
-    providerModeCapsCache = null;
+    providerModeCapsReader.clear();
     triageMonitor.dispose();
     cacheWarmth.clearCache();
     botDelegation.dispose();
