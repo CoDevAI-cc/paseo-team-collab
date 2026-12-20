@@ -152,6 +152,11 @@ function isTriggerKindSchedule(source: string): boolean {
   return source === "schedule";
 }
 
+function isDispatchCallbackTriggerRun(run: { source: string; triggerId?: string | null }): boolean {
+  const trigId = (run.triggerId ?? "").trim();
+  return trigId.startsWith("dispatch:") || run.source.trim().startsWith("dispatch:");
+}
+
 function extractBotIdFromRequester(requesterId: string | null | undefined): string | null {
   const trimmed = requesterId?.trim() ?? "";
   if (!trimmed) return null;
@@ -842,6 +847,7 @@ export class BotGraphService {
 
     for (const run of recentTriggerRuns) {
       if (!visibleBotIdSet.has(run.botId)) continue;
+      if (isDispatchCallbackTriggerRun(run)) continue;
       const trigKind: "schedule" | "event" = isTriggerKindSchedule(run.source)
         ? "schedule"
         : "event";

@@ -1021,4 +1021,130 @@ describe("Team Bots Phase 3: BotGraphService", () => {
       "thr_flow_arch",
     ]);
   });
+
+  it("excludes dispatch:* one-off runs from trigger nodes while preserving real triggers and dispatch agent grouping", async () => {
+    const cond = makeBotDefinition({
+      ...makeTeamBot("bot-denoise", "Denoise Bot", "alice"),
+      schedules: [
+        {
+          id: "sch_morning",
+          name: "Morning Check",
+          kind: "interval",
+          intervalMinutes: 60,
+          prompt: "Check status",
+          enabled: true,
+        },
+      ],
+      eventSubscriptions: [
+        {
+          id: "sub_handoff",
+          eventKind: "handoff.returned",
+          promptTemplate: "Review handoff",
+          enabled: true,
+        },
+      ],
+    });
+    botStore.upsertBot(cond);
+
+    const nowIso = "2026-12-18T12:00:00.000Z";
+    const nowMs = Date.parse(nowIso);
+
+    memoryStore.recordTriggerRun({
+      runId: "run_dsp_1",
+      botId: cond.id,
+      source: "event",
+      triggerId: "dispatch:dsp_001",
+      status: "queued",
+      summary: "Dispatch callback 1",
+      createdAt: "2026-12-18T11:50:00.000Z",
+    });
+    memoryStore.recordTriggerRun({
+      runId: "run_dsp_2",
+      botId: cond.id,
+      source: "event",
+      triggerId: "dispatch:dsp_002",
+      status: "failed",
+      summary: "Dispatch callback 2",
+      createdAt: "2026-12-18T11:51:00.000Z",
+    });
+    memoryStore.recordTriggerRun({
+      runId: "run_sch_1",
+      botId: cond.id,
+      source: "schedule",
+      triggerId: "sch_morning",
+      status: "queued",
+      summary: "Scheduled morning run",
+      createdAt: "2026-12-18T11:40:00.000Z",
+    });
+    memoryStore.recordTriggerRun({
+      runId: "run_evt_1",
+      botId: cond.id,
+      source: "event",
+      triggerId: "sub_handoff",
+      status: "queued",
+      summary: "Handoff event run",
+      createdAt: "2026-12-18T11:45:00.000Z",
+    });
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp_001",
+      sourceBotId: cond.id,
+      sourceThreadId: "thr_denoise_main",
+      targetAgentId: "ag_dsp_worker",
+      workspaceId: "ws-dsp",
+      action: "create",
+      promptPreview: "Run verification",
+      createdAt: "2026-12-18T11:30:00.000Z",
+    });
+
+    const graphService = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [{ id: "ws-dsp", name: "dsp-repo", branch: "main" }],
+    });
+
+    const topo = await graphService.getTopology({
+      actorMemberId: "alice",
+      nowMs,
+      paseo: {
+        agents: {
+          list: async () => ({
+            entries: [
+              {
+                id: "ag_dsp_worker",
+                title: "Dispatch Worker",
+                status: "running",
+                workspaceId: "ws-dsp",
+              },
+            ],
+          }),
+        },
+      },
+    });
+
+    expect(
+      topo.triggers.some(
+        (tr) =>
+          tr.nodeKey.includes("dispatch:") ||
+          tr.nodeKey.includes("dsp_") ||
+          tr.label.includes("dispatch:") ||
+          tr.label.includes("dsp_"),
+      ),
+    ).toBe(false);
+    expect(
+      topo.edges.some((e) => e.kind === "trigger_bot" && e.fromNodeKey.includes("dispatch:")),
+    ).toBe(false);
+
+    const schTrig = topo.triggers.find(
+      (tr) => tr.nodeKey === `trig:schedule:${cond.id}:sch_morning`,
+    );
+    expect(schTrig?.recentRunCount).toBe(1);
+    const evtTrig = topo.triggers.find((tr) => tr.nodeKey === `trig:event:${cond.id}:sub_handoff`);
+    expect(evtTrig?.recentRunCount).toBe(1);
+
+    const wsGroup = topo.workspaceGroups.find((wg) => wg.workspaceId === "ws-dsp");
+    expect(wsGroup?.activeAgents.some((ag) => ag.agentId === "ag_dsp_worker")).toBe(true);
+  });
 });
