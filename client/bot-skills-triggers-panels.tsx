@@ -190,6 +190,11 @@ export function BotSkillsTriggersPanels({
     setAllowedProjectsInput(bot.guardrails.allowedProjectKeys.join(", "));
   }, [bot]);
 
+  useEffect(() => {
+    setNewSchedNotifyMemberIds([]);
+    setNewSchedNotifySeverity("info");
+  }, [bot.id]);
+
   const memberNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const member of hostEntry.latestSnapshot?.members ?? []) {
