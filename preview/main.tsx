@@ -15,6 +15,7 @@ import { setActiveTeamCollabBot } from "../client/host-registry";
 import { TeamCollabSettingsScreen } from "../client/settings-screen";
 import { TeamCollabSidebar } from "../client/sidebar-view";
 import { TeamUsageScreen } from "../client/usage-screen";
+import { updateSidebarPreferences } from "../client/web";
 import {
   getPreviewTheme,
   initShowcaseHostRegistry,
@@ -55,6 +56,10 @@ const activeBotParam = search.get("activeBot")?.trim() || null;
 const inspectorTabParam = search.get("inspectorTab")?.trim() || null;
 const graphTabParam = search.get("tab")?.trim() === "task_flow" ? "task_flow" : "topology";
 const graphRootTaskParam = search.get("rootTaskId")?.trim() || null;
+const groupByParam = search.get("groupBy")?.trim() || null;
+if (view === "sidebar") {
+  updateSidebarPreferences({ groupBy: groupByParam === "bot" ? "bot" : "owner" });
+}
 if (activeBotParam) {
   const matchedBot = SHOWCASE_BOTS.find((item) => item.bot.id === activeBotParam);
   if (matchedBot) {

@@ -1,5 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { BotIdentityColorSchema, BotScopeSchema } from "./bots.js";
 import { escapeCsvCell } from "./csv.js";
 import { MemberSyncedPreferencesSchema, type MemberSyncedPreferences } from "./member-prefs.js";
 import {
@@ -111,6 +112,7 @@ import {
   parseStructuredSemanticSlots,
   parseTeamWorkspaceLabel,
   parseWorkspaceColorMetadata,
+  parseWorkspaceDispatchedBotMetadata,
   parseWorkspaceIconMetadata,
   parseWorkspaceLineageId,
   parseWorkspaceMigratedToMetadata,
@@ -158,6 +160,7 @@ import {
   SYSTEM_BOT_DEFAULT_NAME,
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_COLOR_META_KEY,
+  TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
   TEAM_COLLAB_ICON_META_KEY,
   TEAM_COLLAB_INTERNAL_META_KEY,
   TEAM_COLLAB_INTERNAL_NAMING_VALUE,
@@ -181,6 +184,8 @@ import {
   WORKSPACE_ICON_NAMES,
   WORKSPACE_TITLE_HARD_CHARS,
   WORKSPACE_TITLE_SOFT_WIDTH,
+  WorkspaceDispatchedBotMetadataSchema,
+  WorkspaceDispatchedBotSourceSchema,
   WorkspaceOwnerKindSchema,
   WorkspaceOwnerMetadataSchema,
   type Appearance,
@@ -242,6 +247,8 @@ import {
   type TeamMemberProfile,
   type TeamMemberProfileInput,
   type TeamSlug,
+  type WorkspaceDispatchedBotMetadata,
+  type WorkspaceDispatchedBotSource,
   type WorkspaceIconName,
   type WorkspaceOwnerKind,
   type WorkspaceOwnerMetadata,
@@ -404,6 +411,7 @@ export {
   parseStructuredSemanticSlots,
   parseTeamWorkspaceLabel,
   parseWorkspaceColorMetadata,
+  parseWorkspaceDispatchedBotMetadata,
   parseWorkspaceIconMetadata,
   parseWorkspaceLineageId,
   parseWorkspaceMigratedToMetadata,
@@ -473,6 +481,7 @@ export {
   SYSTEM_BOT_DEFAULT_NAME,
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_COLOR_META_KEY,
+  TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
   TEAM_COLLAB_ICON_META_KEY,
   TEAM_COLLAB_INTERNAL_META_KEY,
   TEAM_COLLAB_INTERNAL_NAMING_VALUE,
@@ -496,6 +505,8 @@ export {
   WORKSPACE_ICON_NAMES,
   WORKSPACE_TITLE_HARD_CHARS,
   WORKSPACE_TITLE_SOFT_WIDTH,
+  WorkspaceDispatchedBotMetadataSchema,
+  WorkspaceDispatchedBotSourceSchema,
   WorkspaceLabelColorEntrySchema,
   WorkspaceOwnerKindSchema,
   WorkspaceOwnerMetadataSchema,
@@ -584,6 +595,8 @@ export {
   type TeamMemberProfile,
   type TeamMemberProfileInput,
   type TeamSlug,
+  type WorkspaceDispatchedBotMetadata,
+  type WorkspaceDispatchedBotSource,
   type WorkspaceIconName,
   type WorkspaceLabelColorEntry,
   type WorkspaceOwnerKind,
@@ -1539,8 +1552,42 @@ export const SidebarFacetFiltersSchema = z.object({
   projectKeys: z.array(z.string()).default([]),
   labels: z.array(z.string()).default([]),
   prStates: z.array(SidebarPrStateFacetSchema).default([]),
+  botIds: z.array(z.string()).default([]),
 });
 export type SidebarFacetFilters = z.infer<typeof SidebarFacetFiltersSchema>;
+
+export const SidebarBotCatalogEntrySchema = z.object({
+  botId: z.string().trim().min(1).max(64),
+  name: z.string().trim().min(1).max(80),
+  shortName: z.string().trim().min(1).max(24).optional(),
+  color: BotIdentityColorSchema.optional(),
+  scope: BotScopeSchema,
+  ownerMemberId: z.string().trim().min(1).max(64),
+  teamSlug: z.string().trim().min(1).max(32).nullable().optional(),
+  maintainerMemberIds: z.array(z.string().trim().min(1).max(64)).optional(),
+});
+export type SidebarBotCatalogEntry = z.infer<typeof SidebarBotCatalogEntrySchema>;
+
+export const WorkspaceBotParticipantBriefSchema = z.object({
+  botId: z.string().trim().min(1).max(64),
+  botName: z.string().trim().min(1).max(80).optional(),
+  botShortName: z.string().trim().min(1).max(24).optional(),
+  color: BotIdentityColorSchema.optional(),
+  hasActiveAgent: z.boolean().default(false),
+  activeAgentLastActivityAt: z.string().nullable().default(null),
+  hasActiveTask: z.boolean().default(false),
+  activeTaskUpdatedAt: z.string().nullable().default(null),
+  firstSeenAt: z.string().min(1),
+  lastActivityAt: z.string().min(1),
+  isDeleted: z.boolean().default(false),
+});
+export type WorkspaceBotParticipantBrief = z.infer<typeof WorkspaceBotParticipantBriefSchema>;
+
+export const WorkspaceBotSummaryBriefSchema = z.object({
+  workspaceId: z.string().min(1),
+  participants: z.array(WorkspaceBotParticipantBriefSchema).max(32).default([]),
+});
+export type WorkspaceBotSummaryBrief = z.infer<typeof WorkspaceBotSummaryBriefSchema>;
 
 export const SavedSidebarViewSchema = z.object({
   id: z.string().trim().min(1).max(120),
@@ -1553,6 +1600,7 @@ export const SavedSidebarViewSchema = z.object({
     projectKeys: [],
     labels: [],
     prStates: [],
+    botIds: [],
   }),
   groupBy: SidebarGroupBySchema.optional(),
   updatedAt: z.string().min(1),
@@ -1565,6 +1613,7 @@ export const teamCollabSidebarSnapshotRpc = defineRpc({
   input: z
     .object({
       workspaceIds: z.array(z.string()).max(500).optional(),
+      actorMemberId: z.string().trim().min(1).max(64).nullable().optional(),
     })
     .optional()
     .default({}),
@@ -1578,6 +1627,8 @@ export const teamCollabSidebarSnapshotRpc = defineRpc({
     workspaceGuards: z.array(WorkspaceGuardStateSchema),
     budgetStatuses: z.array(BudgetStatusEntrySchema).optional(),
     handoffs: z.array(WorkspaceHandoffBriefSchema).optional(),
+    workspaceBots: z.array(WorkspaceBotSummaryBriefSchema).optional(),
+    botCatalog: z.array(SidebarBotCatalogEntrySchema).optional(),
     labelColors: z.array(WorkspaceLabelColorEntrySchema).default([]),
     savedViews: z.array(SavedSidebarViewSchema).default([]),
     memberPrefs: z.array(MemberSyncedPreferencesSchema).default([]),
@@ -1632,6 +1683,8 @@ export const teamCollabTriageSnapshotRpc = defineRpc({
     workspaceInteractions: z.array(WorkspaceInteractionBriefSchema).optional(),
     cacheWarmth: z.array(CacheWarmthEntrySchema).default([]),
     budgetStatuses: z.array(BudgetStatusEntrySchema).default([]),
+    workspaceBots: z.array(WorkspaceBotSummaryBriefSchema).optional(),
+    botCatalog: z.array(SidebarBotCatalogEntrySchema).optional(),
     counts: TriageCountsSchema.default({
       permission: 0,
       question: 0,
@@ -2264,6 +2317,7 @@ export const CrossHostCollaborationPayloadSchema = z.object({
   note: z.string().nullable().optional(),
   icon: z.string().nullable().optional(),
   color: z.string().nullable().optional(),
+  dispatchedBot: WorkspaceDispatchedBotMetadataSchema.nullable().optional(),
   handoffNote: z.string().max(2000).nullable().optional(),
   checklist: z.array(HandoffChecklistItemSchema).default([]),
   actorMemberId: z.string().nullable().optional(),

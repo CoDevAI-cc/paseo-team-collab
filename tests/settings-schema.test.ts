@@ -116,6 +116,12 @@ describe("persisted settings schemas & evolution guards", () => {
     expect(parsedLabelGroup.groupBy).toBe("label");
     expect(parsedLabelGroup.sectionAgeLimitDays).toBe(30);
 
+    const parsedBotGroup = SidebarDevicePreferencesSchema.parse({
+      groupBy: "bot",
+    });
+    expect(parsedBotGroup.groupBy).toBe("bot");
+    expect(sidebarDevicePreferencesSettings.version).toBe(1);
+
     const parsedInvalidAge = SidebarDevicePreferencesSchema.parse({
       sectionAgeLimitDays: 999,
     });

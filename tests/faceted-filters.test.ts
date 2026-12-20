@@ -99,6 +99,7 @@ function makeItem(
     openAnnotationCount: overrides.openAnnotationCount,
     openActionRequiredCount: overrides.openActionRequiredCount,
     pendingTeam: overrides.pendingTeam,
+    botAttribution: overrides.botAttribution,
   };
 }
 
@@ -108,6 +109,7 @@ const EMPTY_FILTERS: SidebarFacetFilters = {
   projectKeys: [],
   labels: [],
   prStates: [],
+  botIds: [],
 };
 
 describe("shared/faceted-filters, settings/contracts extensions & SavedViewsStore integration", () => {
@@ -301,6 +303,7 @@ describe("shared/faceted-filters, settings/contracts extensions & SavedViewsStor
       projectKeys: [],
       labels: [],
       prStates: ["open"],
+      botIds: [],
     };
     expect(
       items.filter((i) => matchesFacetFilters(i, activeFilters)).map((i) => i.workspaceId),
@@ -644,6 +647,36 @@ describe("shared/faceted-filters, settings/contracts extensions & SavedViewsStor
     expect(getVisibleSavedViews(bounded).length).toBe(41);
     expect(bounded.some((v) => v.id === "tomb_0")).toBe(false);
 
+    // Legacy saved-views.json missing facets.botIds upgrades cleanly to [] and survives cached reads
+    const legacyStore = new SavedViewsStore({ dataDir: path.join(tempRoot, "legacy-views") });
+    fs.mkdirSync(legacyStore.dataDir, { recursive: true });
+    fs.writeFileSync(
+      legacyStore.filePath,
+      JSON.stringify({
+        version: 1,
+        views: [
+          {
+            id: "legacy_no_bot_ids",
+            name: "Legacy View",
+            query: "",
+            facets: {
+              statuses: ["running"],
+              hostIds: ["m4"],
+              projectKeys: [],
+              labels: [],
+              prStates: [],
+            },
+            updatedAt: "2026-11-28T08:00:00.000Z",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const firstRead = legacyStore.list();
+    const cachedRead = legacyStore.list();
+    expect(firstRead[0]?.facets.botIds).toEqual([]);
+    expect(cachedRead[0]?.facets.botIds).toEqual([]);
+
     // Server integration: index.server.ts attaches fresh labelColors + savedViews even on 5s snapshot cache hit,
     // exposes activeTurnStartedAt in triage snapshot, and does NOT register device settings on server!
     const registeredSettingsIds: string[] = [];
@@ -852,5 +885,101 @@ describe("shared/faceted-filters, settings/contracts extensions & SavedViewsStor
     expect(custom.owner).toBe("hidden");
     expect(custom.diffStat).toBe("line2");
     expect(custom.note).toBe("line3");
+  });
+
+  it("supports 6th botIds facet dimension including multi-bot participants, system-bot, and manual fallback", () => {
+    const botA = {
+      botId: "bot-a",
+      name: "Alpha",
+      isInitial: true,
+      hasActiveAgent: false,
+      hasActiveTask: false,
+      activeAtMs: 0,
+      firstSeenAtMs: 100,
+      lastActivityAtMs: 100,
+    };
+    const botB = {
+      botId: "bot-b",
+      name: "Beta",
+      isInitial: false,
+      hasActiveAgent: true,
+      hasActiveTask: false,
+      activeAtMs: 200,
+      firstSeenAtMs: 150,
+      lastActivityAtMs: 200,
+    };
+    const wsMulti = makeItem({
+      workspaceId: "ws_multi",
+      hostId: "m4",
+      botAttribution: {
+        primaryBotId: "bot-b",
+        primaryBot: botB,
+        otherBots: [botA],
+        allBots: [botB, botA],
+        isSystemBotFallback: false,
+      },
+    });
+    const wsSys = makeItem({
+      workspaceId: "ws_sys",
+      hostId: "m4",
+      owner: {
+        id: "system-bot",
+        name: "System Bot",
+        email: "bot@acme.dev",
+        kind: "bot",
+        assignedAt: "2026-12-01T00:00:00.000Z",
+      },
+      botAttribution: {
+        primaryBotId: null,
+        primaryBot: null,
+        otherBots: [],
+        allBots: [],
+        isSystemBotFallback: true,
+      },
+    });
+    const wsManual = makeItem({
+      workspaceId: "ws_manual",
+      hostId: "m4",
+      botAttribution: null,
+    });
+    const all = [wsMulti, wsSys, wsManual];
+
+    expect(
+      all
+        .filter((i) => matchesFacetFilters(i, { ...EMPTY_FILTERS, botIds: ["bot-a"] }))
+        .map((i) => i.workspaceId),
+    ).toEqual(["ws_multi"]);
+    expect(
+      all
+        .filter((i) => matchesFacetFilters(i, { ...EMPTY_FILTERS, botIds: ["__system_bot__"] }))
+        .map((i) => i.workspaceId),
+    ).toEqual(["ws_sys"]);
+    expect(
+      all
+        .filter((i) => matchesFacetFilters(i, { ...EMPTY_FILTERS, botIds: ["__manual__"] }))
+        .map((i) => i.workspaceId),
+    ).toEqual(["ws_manual"]);
+
+    const counts = computeFacetCounts(all, { ...EMPTY_FILTERS, botIds: ["bot-a"] });
+    expect(counts.botIds).toEqual({
+      "bot-a": 1,
+      "bot-b": 1,
+      __system_bot__: 1,
+      __manual__: 1,
+    });
+
+    const parsedLegacy = SavedSidebarViewSchema.parse({
+      id: "v_old",
+      name: "Old",
+      facets: {
+        statuses: [],
+        hostIds: [],
+        projectKeys: [],
+        labels: [],
+        prStates: [],
+      },
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+    expect(parsedLegacy.facets.botIds).toEqual([]);
   });
 });

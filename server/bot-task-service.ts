@@ -7,6 +7,7 @@ import {
   BotTaskIdSchema,
   TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
   TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
+  TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
   TEAM_COLLAB_TASK_ID_META_KEY,
   canBotDelegateToTarget,
   canMemberEditBot,
@@ -17,6 +18,7 @@ import {
   isBotTaskLinkFailureRuntimeStatus,
   isBotTaskLinkTerminalRuntimeStatus,
   isBotTaskTerminalStatus,
+  parseWorkspaceDispatchedBotMetadata,
   type BotDefinition,
   type BotDelegationRecord,
   type BotTaskChangeEvent,
@@ -38,6 +40,11 @@ import {
   type BotTaskTimelineCardAction,
   type BotTaskTimelineCardData,
   type BotTaskUnmetDependency,
+  type SidebarBotCatalogEntry,
+  type WorkspaceBotParticipantBrief,
+  type WorkspaceBotSummaryBrief,
+  type WorkspaceDispatchedBotMetadata,
+  type WorkspaceDispatchedBotSource,
 } from "../shared/contracts.js";
 import {
   buildTriagePermissionSummary,
@@ -64,6 +71,7 @@ type PaseoApi =
           | {
               refresh?: () => Promise<{ metadata?: unknown } | null>;
               current?: () => { metadata?: unknown } | null;
+              setMetadata?: (meta: Record<string, unknown>) => Promise<unknown>;
             }
           | null
           | undefined;
@@ -165,6 +173,7 @@ export class BotTaskService {
   private readonly terminalAtByTargetId = new Map<string, string>();
   private readonly pendingPluginDispatchWorkspaces = new Map<string, number>();
   private readonly subscribers = new Set<SubscriberEntry>();
+  private onTaskChange: ((event: BotTaskChangeEvent) => void) | null = null;
   private revision = 0;
 
   constructor(deps: {
@@ -183,6 +192,10 @@ export class BotTaskService {
 
   setDispatchSender(sender: TaskDispatchSender): void {
     this.dispatchSender = sender;
+  }
+
+  setOnTaskChange(cb: ((event: BotTaskChangeEvent) => void) | null): void {
+    this.onTaskChange = cb;
   }
 
   beginPluginDispatchCreate(workspaceId: string): void {
@@ -411,6 +424,11 @@ export class BotTaskService {
       } catch {
         this.subscribers.delete(sub);
       }
+    }
+    try {
+      this.onTaskChange?.(event);
+    } catch {
+      // Non-fatal listener failure
     }
   }
 
@@ -2840,6 +2858,14 @@ export class BotTaskService {
         actorKind: "hook",
         actorId: agent.id,
       });
+      if (ownerBot) {
+        await this.ensureWorkspaceDispatchedBotMetadata({
+          workspaceId: agent.workspaceId,
+          bot: ownerBot,
+          source: "native_agent",
+          paseo: activePaseo,
+        });
+      }
     }
 
     if (activePaseo?.agents?.ref) {
@@ -2883,6 +2909,388 @@ export class BotTaskService {
       updatedAt: task!.updatedAt,
     });
     return { captured: true, taskId: task!.taskId, autoCreated };
+  }
+
+  async ensureWorkspaceDispatchedBotMetadata(params: {
+    workspaceId: string;
+    bot: Pick<BotDefinition, "id" | "name" | "shortName" | "scope" | "ownerMemberId" | "teamSlug">;
+    source: WorkspaceDispatchedBotSource;
+    hostId?: string | null;
+    paseo?: PaseoApi | null;
+    nowIso?: string;
+  }): Promise<{ written: boolean; metadata: WorkspaceDispatchedBotMetadata | null }> {
+    const cleanWsId = params.workspaceId.trim();
+    if (!cleanWsId) {
+      return { written: false, metadata: null };
+    }
+    const activePaseo = params.paseo ?? this.getPaseo?.();
+    const wsRef = activePaseo?.workspaces?.ref?.(cleanWsId) as
+      | {
+          refresh?: () => Promise<{ metadata?: unknown } | null>;
+          current?: () => { metadata?: unknown } | null;
+          setMetadata?: (meta: Record<string, unknown>) => Promise<unknown>;
+        }
+      | null
+      | undefined;
+    if (!wsRef) {
+      return { written: false, metadata: null };
+    }
+
+    try {
+      const snap = (await wsRef.refresh?.().catch(() => null)) ?? wsRef.current?.() ?? null;
+      const existing = parseWorkspaceDispatchedBotMetadata(snap?.metadata);
+      if (existing) {
+        return { written: false, metadata: existing };
+      }
+      if (typeof wsRef.setMetadata !== "function") {
+        return { written: false, metadata: null };
+      }
+      const payload: WorkspaceDispatchedBotMetadata = {
+        botId: params.bot.id,
+        botName: params.bot.name,
+        ...(params.bot.shortName ? { botShortName: params.bot.shortName } : {}),
+        botScope: params.bot.scope,
+        ownerMemberId: params.bot.ownerMemberId,
+        teamSlug: params.bot.teamSlug ?? null,
+        originHostId: params.hostId ?? this.getHostId(),
+        dispatchedAt: params.nowIso ?? new Date().toISOString(),
+        source: params.source,
+      };
+      await wsRef.setMetadata({
+        [TEAM_COLLAB_DISPATCHED_BOT_META_KEY]: payload,
+      });
+      return { written: true, metadata: payload };
+    } catch (err) {
+      console.warn(
+        `[team-collab] failed to persist dispatched-bot metadata for workspace ${cleanWsId}:`,
+        err instanceof Error ? err.message : String(err),
+      );
+      return { written: false, metadata: null };
+    }
+  }
+
+  async buildWorkspaceBotBriefs(params: {
+    workspaceIds?: readonly string[];
+    workspacesById?: ReadonlyMap<string, { metadata?: unknown }>;
+    actorMemberId?: string | null;
+    paseo?: PaseoApi | null;
+    nowMs?: number;
+  }): Promise<{
+    workspaceBots: WorkspaceBotSummaryBrief[];
+    botCatalog: SidebarBotCatalogEntry[];
+  }> {
+    const actorMemberId = params.actorMemberId ?? null;
+    const actorTeams = this.resolveMemberTeams(actorMemberId);
+
+    const allBots = this.botStore.listBots();
+    const liveBotsById = new Map<string, BotDefinition>();
+    const botCatalog: SidebarBotCatalogEntry[] = [];
+    for (const bot of allBots) {
+      liveBotsById.set(bot.id, bot);
+      if (canMemberViewBot(bot, actorMemberId, actorTeams)) {
+        botCatalog.push({
+          botId: bot.id,
+          name: bot.name,
+          ...(bot.shortName ? { shortName: bot.shortName } : {}),
+          color: bot.avatar.color,
+          scope: bot.scope,
+          ownerMemberId: bot.ownerMemberId,
+          teamSlug: bot.teamSlug ?? null,
+          maintainerMemberIds: bot.maintainerMemberIds,
+        });
+      }
+    }
+
+    const wsIdSet =
+      params.workspaceIds !== undefined
+        ? new Set(params.workspaceIds.map((id) => id.trim()).filter(Boolean))
+        : null;
+    if (wsIdSet && wsIdSet.size === 0) {
+      return { workspaceBots: [], botCatalog };
+    }
+
+    const activity = this.memoryStore.queryWorkspaceBotActivity({
+      workspaceIds: params.workspaceIds,
+    });
+    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo, params.nowMs ?? Date.now());
+
+    type BotAgg = {
+      botId: string;
+      firstSeenAt: string;
+      lastActivityAt: string;
+      hasActiveAgent: boolean;
+      activeAgentLastActivityAt: string | null;
+      hasActiveTask: boolean;
+      activeTaskUpdatedAt: string | null;
+      metadataOnly: boolean;
+    };
+
+    const byWorkspace = new Map<string, Map<string, BotAgg>>();
+    const missingBotIds = new Set<string>();
+
+    const pickEarlier = (current: string, candidate: string | null | undefined): string => {
+      if (!candidate) return current;
+      if (!current) return candidate;
+      const curMs = Date.parse(current);
+      const candMs = Date.parse(candidate);
+      if (Number.isFinite(curMs) && Number.isFinite(candMs)) {
+        return candMs < curMs ? candidate : current;
+      }
+      return candidate < current ? candidate : current;
+    };
+    const pickLater = (
+      current: string | null,
+      candidate: string | null | undefined,
+    ): string | null => {
+      if (!candidate) return current;
+      if (!current) return candidate;
+      const curMs = Date.parse(current);
+      const candMs = Date.parse(candidate);
+      if (Number.isFinite(curMs) && Number.isFinite(candMs)) {
+        return candMs > curMs ? candidate : current;
+      }
+      return candidate > current ? candidate : current;
+    };
+
+    const getOrCreateAgg = (
+      wsId: string,
+      botId: string,
+      seedIso: string,
+      metadataOnly = false,
+    ): BotAgg => {
+      let botMap = byWorkspace.get(wsId);
+      if (!botMap) {
+        botMap = new Map<string, BotAgg>();
+        byWorkspace.set(wsId, botMap);
+      }
+      let agg = botMap.get(botId);
+      if (!agg) {
+        agg = {
+          botId,
+          firstSeenAt: seedIso,
+          lastActivityAt: seedIso,
+          hasActiveAgent: false,
+          activeAgentLastActivityAt: null,
+          hasActiveTask: false,
+          activeTaskUpdatedAt: null,
+          metadataOnly,
+        };
+        botMap.set(botId, agg);
+      } else if (!metadataOnly) {
+        agg.metadataOnly = false;
+      }
+      if (!liveBotsById.has(botId)) {
+        missingBotIds.add(botId);
+      }
+      return agg;
+    };
+
+    for (const row of activity.taskLinks) {
+      const wsId =
+        row.resolvedWorkspaceId ||
+        (row.kind === "agent" ? (liveMap?.get(row.targetId)?.workspaceId ?? null) : null);
+      if (!wsId) continue;
+      if (wsIdSet && !wsIdSet.has(wsId)) continue;
+      const botId = row.ownerBotId.trim();
+      if (!botId) continue;
+
+      const seedIso = row.linkCreatedAt || row.taskCreatedAt || row.taskUpdatedAt;
+      if (!seedIso) continue;
+      const agg = getOrCreateAgg(wsId, botId, seedIso);
+      agg.firstSeenAt = pickEarlier(agg.firstSeenAt, row.linkCreatedAt);
+      agg.firstSeenAt = pickEarlier(agg.firstSeenAt, row.taskCreatedAt);
+      agg.lastActivityAt = pickLater(agg.lastActivityAt, row.linkCreatedAt) ?? agg.lastActivityAt;
+      agg.lastActivityAt = pickLater(agg.lastActivityAt, row.taskUpdatedAt) ?? agg.lastActivityAt;
+
+      if (isBotTaskActiveStatus(row.taskStatus)) {
+        agg.hasActiveTask = true;
+        agg.activeTaskUpdatedAt = pickLater(agg.activeTaskUpdatedAt, row.taskUpdatedAt);
+      }
+
+      if (row.kind === "agent" && liveMap !== null) {
+        const live = liveMap.get(row.targetId);
+        if (live) {
+          agg.lastActivityAt =
+            pickLater(agg.lastActivityAt, live.lastActivityAt) ?? agg.lastActivityAt;
+          if (
+            !live.archivedAt &&
+            isBotTaskLinkActiveRuntimeStatus(this.mapLiveAgentToRuntimeStatus(live))
+          ) {
+            agg.hasActiveAgent = true;
+            agg.activeAgentLastActivityAt = pickLater(
+              agg.activeAgentLastActivityAt,
+              live.lastActivityAt ?? row.linkCreatedAt,
+            );
+          }
+        }
+      }
+    }
+
+    for (const d of activity.dispatches) {
+      const wsId = d.workspaceId;
+      if (!wsId) continue;
+      if (wsIdSet && !wsIdSet.has(wsId)) continue;
+      const botId = d.sourceBotId.trim();
+      if (!botId) continue;
+
+      const seedIso = d.createdAt || d.updatedAt;
+      if (!seedIso) continue;
+      const agg = getOrCreateAgg(wsId, botId, seedIso);
+      agg.firstSeenAt = pickEarlier(agg.firstSeenAt, d.createdAt);
+      agg.lastActivityAt = pickLater(agg.lastActivityAt, d.createdAt) ?? agg.lastActivityAt;
+      agg.lastActivityAt = pickLater(agg.lastActivityAt, d.updatedAt) ?? agg.lastActivityAt;
+      agg.lastActivityAt = pickLater(agg.lastActivityAt, d.completedAt) ?? agg.lastActivityAt;
+
+      if (liveMap !== null) {
+        const live = liveMap.get(d.targetAgentId);
+        if (live) {
+          agg.lastActivityAt =
+            pickLater(agg.lastActivityAt, live.lastActivityAt) ?? agg.lastActivityAt;
+          if (
+            !live.archivedAt &&
+            isBotTaskLinkActiveRuntimeStatus(this.mapLiveAgentToRuntimeStatus(live))
+          ) {
+            agg.hasActiveAgent = true;
+            agg.activeAgentLastActivityAt = pickLater(
+              agg.activeAgentLastActivityAt,
+              live.lastActivityAt ?? d.updatedAt,
+            );
+          }
+        }
+      } else if (d.status === "running") {
+        agg.hasActiveAgent = true;
+        agg.activeAgentLastActivityAt = pickLater(agg.activeAgentLastActivityAt, d.updatedAt);
+      }
+    }
+
+    // HIGH-1: Seed deleted bots referenced only via bot_create_workspace metadata so authorized
+    // tombstones can be emitted cleanly while unauthorized/unproven ones stay fail-closed.
+    for (const [wsId, wsEntry] of params.workspacesById?.entries() ?? []) {
+      if (wsIdSet && !wsIdSet.has(wsId)) continue;
+      const wsMetaBot = parseWorkspaceDispatchedBotMetadata(wsEntry.metadata);
+      if (!wsMetaBot) continue;
+      if (liveBotsById.has(wsMetaBot.botId)) continue;
+      if (byWorkspace.get(wsId)?.has(wsMetaBot.botId)) continue;
+      getOrCreateAgg(wsId, wsMetaBot.botId, wsMetaBot.dispatchedAt, true);
+    }
+
+    const tombstones =
+      missingBotIds.size > 0
+        ? this.memoryStore.listBotTombstones(Array.from(missingBotIds))
+        : new Map();
+
+    const workspaceBots: WorkspaceBotSummaryBrief[] = [];
+    for (const [wsId, botMap] of byWorkspace.entries()) {
+      const wsMetaBot = parseWorkspaceDispatchedBotMetadata(
+        params.workspacesById?.get(wsId)?.metadata,
+      );
+      const participants: WorkspaceBotParticipantBrief[] = [];
+
+      for (const agg of botMap.values()) {
+        const liveBot = liveBotsById.get(agg.botId) ?? null;
+        if (liveBot) {
+          if (!canMemberViewBot(liveBot, actorMemberId, actorTeams)) {
+            continue;
+          }
+          participants.push({
+            botId: agg.botId,
+            botName: liveBot.name,
+            ...(liveBot.shortName ? { botShortName: liveBot.shortName } : {}),
+            color: liveBot.avatar.color,
+            hasActiveAgent: agg.hasActiveAgent,
+            activeAgentLastActivityAt: agg.activeAgentLastActivityAt,
+            hasActiveTask: agg.hasActiveTask,
+            activeTaskUpdatedAt: agg.activeTaskUpdatedAt,
+            firstSeenAt: agg.firstSeenAt,
+            lastActivityAt: agg.lastActivityAt,
+            isDeleted: false,
+          });
+          continue;
+        }
+
+        // Strict H1 fail-closed authorization for deleted bots (never call permissive assertMemberCanViewBot(null)).
+        const tombstone = tombstones.get(agg.botId) ?? null;
+        if (tombstone) {
+          const allowed = canMemberViewBot(
+            {
+              scope: tombstone.scope,
+              ownerMemberId: tombstone.ownerMemberId,
+              teamSlug: tombstone.teamSlug,
+              maintainerMemberIds: tombstone.maintainerMemberIds,
+            },
+            actorMemberId,
+            actorTeams,
+          );
+          if (!allowed) {
+            continue;
+          }
+          participants.push({
+            botId: agg.botId,
+            botName: tombstone.name,
+            ...(tombstone.shortName ? { botShortName: tombstone.shortName } : {}),
+            hasActiveAgent: agg.hasActiveAgent,
+            activeAgentLastActivityAt: agg.activeAgentLastActivityAt,
+            hasActiveTask: agg.hasActiveTask,
+            activeTaskUpdatedAt: agg.activeTaskUpdatedAt,
+            firstSeenAt: agg.firstSeenAt,
+            lastActivityAt: agg.lastActivityAt,
+            isDeleted: true,
+          });
+          continue;
+        }
+
+        if (!agg.metadataOnly && wsMetaBot && wsMetaBot.botId === agg.botId && wsMetaBot.botScope) {
+          const allowed = canMemberViewBot(
+            {
+              scope: wsMetaBot.botScope,
+              ownerMemberId: wsMetaBot.ownerMemberId ?? "",
+              teamSlug: wsMetaBot.teamSlug ?? null,
+              maintainerMemberIds: [],
+            },
+            actorMemberId,
+            actorTeams,
+          );
+          if (!allowed) {
+            continue;
+          }
+          participants.push({
+            botId: agg.botId,
+            ...(wsMetaBot.botName ? { botName: wsMetaBot.botName } : {}),
+            ...(wsMetaBot.botShortName ? { botShortName: wsMetaBot.botShortName } : {}),
+            hasActiveAgent: agg.hasActiveAgent,
+            activeAgentLastActivityAt: agg.activeAgentLastActivityAt,
+            hasActiveTask: agg.hasActiveTask,
+            activeTaskUpdatedAt: agg.activeTaskUpdatedAt,
+            firstSeenAt: agg.firstSeenAt,
+            lastActivityAt: agg.lastActivityAt,
+            isDeleted: true,
+          });
+        }
+        // Strictly fail-closed (HIGH-3): never infer visibility from requesterKind === "member"
+        // or from metadataOnly deleted bots lacking a tombstone record.
+      }
+
+      if (participants.length === 0) continue;
+      participants.sort((a, b) => {
+        if (a.hasActiveAgent !== b.hasActiveAgent) return a.hasActiveAgent ? -1 : 1;
+        if (a.hasActiveTask !== b.hasActiveTask) return a.hasActiveTask ? -1 : 1;
+        const aMs = Date.parse(a.lastActivityAt);
+        const bMs = Date.parse(b.lastActivityAt);
+        if (Number.isFinite(aMs) && Number.isFinite(bMs) && bMs !== aMs) {
+          return bMs - aMs;
+        }
+        if (b.lastActivityAt !== a.lastActivityAt) {
+          return b.lastActivityAt.localeCompare(a.lastActivityAt);
+        }
+        return a.botId.localeCompare(b.botId);
+      });
+      workspaceBots.push({
+        workspaceId: wsId,
+        participants: participants.slice(0, 32),
+      });
+    }
+
+    return { workspaceBots, botCatalog };
   }
 
   hasLinkedTaskForAgent(agentId: string): boolean {

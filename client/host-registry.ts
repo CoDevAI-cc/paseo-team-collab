@@ -198,7 +198,10 @@ export interface TeamCollabHostEntry {
     workspaceId: string,
     memberId: string | null,
   ): Promise<TeamCollabWorkspaceAssignOutput>;
-  fetchSnapshot(workspaceIds?: string[]): Promise<TeamCollabSidebarSnapshotOutput>;
+  fetchSnapshot(
+    workspaceIds?: string[],
+    options?: { actorMemberId?: string | null },
+  ): Promise<TeamCollabSidebarSnapshotOutput>;
   saveSavedViews?(views: readonly SavedSidebarView[]): Promise<{ savedViews: SavedSidebarView[] }>;
   saveMemberPrefs?(prefs: MemberSyncedPreferences): Promise<{ prefs: MemberSyncedPreferences }>;
   fetchTriageSnapshot?(
@@ -402,6 +405,7 @@ export interface TeamCollabHostEntry {
   getAgentBots?(input: TeamCollabAgentBotsGetInput): Promise<TeamCollabAgentBotsGetOutput>;
   setAgentBots?(input: TeamCollabAgentBotsSetInput): Promise<TeamCollabAgentBotsSetOutput>;
   latestSnapshot: TeamCollabSidebarSnapshotOutput | null;
+  latestSnapshotActorKey?: string | null;
 }
 
 export interface RegisterTeamCollabHostInput {
@@ -410,7 +414,10 @@ export interface RegisterTeamCollabHostInput {
     workspaceId: string,
     memberId: string | null,
   ): Promise<TeamCollabWorkspaceAssignOutput>;
-  fetchSnapshot(workspaceIds?: string[]): Promise<TeamCollabSidebarSnapshotOutput>;
+  fetchSnapshot(
+    workspaceIds?: string[],
+    options?: { actorMemberId?: string | null },
+  ): Promise<TeamCollabSidebarSnapshotOutput>;
   saveSavedViews?(views: readonly SavedSidebarView[]): Promise<{ savedViews: SavedSidebarView[] }>;
   saveMemberPrefs?(prefs: MemberSyncedPreferences): Promise<{ prefs: MemberSyncedPreferences }>;
   fetchTriageSnapshot?(
@@ -614,13 +621,17 @@ export interface RegisterTeamCollabHostInput {
   getAgentBots?(input: TeamCollabAgentBotsGetInput): Promise<TeamCollabAgentBotsGetOutput>;
   setAgentBots?(input: TeamCollabAgentBotsSetInput): Promise<TeamCollabAgentBotsSetOutput>;
   latestSnapshot?: TeamCollabSidebarSnapshotOutput | null;
+  latestSnapshotActorKey?: string | null;
 }
 
 export interface TeamCollabHostRegistration {
   readonly instanceId: string;
   readonly entry: TeamCollabHostEntry;
   setHostId(hostId: string | null): void;
-  setLatestSnapshot(snapshot: TeamCollabSidebarSnapshotOutput | null): void;
+  setLatestSnapshot(
+    snapshot: TeamCollabSidebarSnapshotOutput | null,
+    options?: { actorMemberId?: string | null },
+  ): void;
   dispose(): void;
 }
 
@@ -701,6 +712,7 @@ interface GlobalRegistryV1State {
   botTaskChangeListeners?: Set<() => void>;
   focusBotTaskListeners?: Set<(req: FocusBotTaskRequest) => void>;
   pendingFocusBotTask?: FocusBotTaskRequest | null;
+  preferredSnapshotActorMemberId?: string | null;
 }
 
 interface GlobalRegistryContainer {
@@ -752,6 +764,7 @@ function getRegistryState(): GlobalRegistryV1State {
       activeBot: null,
       activeBotListeners: new Set(),
       botChangeListeners: new Set(),
+      preferredSnapshotActorMemberId: null,
     };
   } else {
     if (!(container.v1.crossHostCapabilities instanceof Map)) {
@@ -949,7 +962,19 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.getAgentBots ? { getAgentBots: entry.getAgentBots } : {}),
     ...(entry.setAgentBots ? { setAgentBots: entry.setAgentBots } : {}),
     latestSnapshot: entry.latestSnapshot,
+    ...(entry.latestSnapshotActorKey !== undefined
+      ? { latestSnapshotActorKey: entry.latestSnapshotActorKey }
+      : {}),
   });
+}
+
+export function setPreferredSnapshotActorMemberId(actorMemberId: string | null): void {
+  const state = getRegistryState();
+  state.preferredSnapshotActorMemberId = actorMemberId;
+}
+
+export function getPreferredSnapshotActorMemberId(): string | null {
+  return getRegistryState().preferredSnapshotActorMemberId ?? null;
 }
 
 function rebuildAndEmitHostSnapshot(state: GlobalRegistryV1State): void {
@@ -959,7 +984,8 @@ function rebuildAndEmitHostSnapshot(state: GlobalRegistryV1State): void {
     if (
       prevFrozen &&
       prevFrozen.hostId === record.entry.hostId &&
-      prevFrozen.latestSnapshot === record.entry.latestSnapshot
+      prevFrozen.latestSnapshot === record.entry.latestSnapshot &&
+      prevFrozen.latestSnapshotActorKey === record.entry.latestSnapshotActorKey
     ) {
       nextList.push(prevFrozen);
     } else {
@@ -997,12 +1023,14 @@ function mergePartialSnapshot(
   );
   const guardMap = new Map(previous.workspaceGuards.map((g) => [g.workspaceId, g]));
   const handoffMap = new Map((previous.handoffs ?? []).map((h) => [h.workspaceId, h]));
+  const botMap = new Map((previous.workspaceBots ?? []).map((b) => [b.workspaceId, b]));
 
   for (const id of updatedIds) {
     usageMap.delete(id);
     interactionMap.delete(id);
     guardMap.delete(id);
     handoffMap.delete(id);
+    botMap.delete(id);
   }
   for (const u of incoming.workspaceUsage) {
     usageMap.set(u.workspaceId, u);
@@ -1016,6 +1044,9 @@ function mergePartialSnapshot(
   for (const h of incoming.handoffs ?? []) {
     handoffMap.set(h.workspaceId, h);
   }
+  for (const b of incoming.workspaceBots ?? []) {
+    botMap.set(b.workspaceId, b);
+  }
 
   const mergedBudgetStatuses = incoming.budgetStatuses ?? previous.budgetStatuses;
   const mergedHandoffs =
@@ -1026,6 +1057,11 @@ function mergePartialSnapshot(
     incoming.workspaceInteractions !== undefined || previous.workspaceInteractions !== undefined
       ? Array.from(interactionMap.values())
       : undefined;
+  const mergedWorkspaceBots =
+    incoming.workspaceBots !== undefined || previous.workspaceBots !== undefined
+      ? Array.from(botMap.values())
+      : undefined;
+  const mergedBotCatalog = incoming.botCatalog ?? previous.botCatalog;
   const mergedLabelColors = incoming.labelColors ?? previous.labelColors;
   const mergedSavedViews = incoming.savedViews ?? previous.savedViews;
   const mergedMemberPrefs = incoming.memberPrefs ?? previous.memberPrefs;
@@ -1040,6 +1076,8 @@ function mergePartialSnapshot(
     workspaceGuards: Array.from(guardMap.values()),
     ...(mergedBudgetStatuses !== undefined ? { budgetStatuses: mergedBudgetStatuses } : {}),
     ...(mergedHandoffs !== undefined ? { handoffs: mergedHandoffs } : {}),
+    ...(mergedWorkspaceBots !== undefined ? { workspaceBots: mergedWorkspaceBots } : {}),
+    ...(mergedBotCatalog !== undefined ? { botCatalog: mergedBotCatalog } : {}),
     ...(mergedLabelColors !== undefined ? { labelColors: mergedLabelColors } : {}),
     ...(mergedSavedViews !== undefined ? { savedViews: mergedSavedViews } : {}),
     ...(mergedMemberPrefs !== undefined ? { memberPrefs: mergedMemberPrefs } : {}),
@@ -1053,18 +1091,34 @@ export function registerTeamCollabHost(
   const order = ++state.nextSeq;
   const instanceId = `host_inst_${order}`;
   let disposed = false;
-  let inFlightFullSnapshot: Promise<TeamCollabSidebarSnapshotOutput> | null = null;
+  let snapshotRequestSeq = 0;
+  let lastAppliedSeq = 0;
+  const inFlightFullSnapshots = new Map<string, Promise<TeamCollabSidebarSnapshotOutput>>();
   const inFlightPartialSnapshots = new Map<string, Promise<TeamCollabSidebarSnapshotOutput>>();
 
   const runFetchSnapshot = async (
-    workspaceIds?: string[],
+    workspaceIds: string[] | undefined,
+    actorMemberId: string | null,
+    actorKey: string,
+    passOptions: boolean,
   ): Promise<TeamCollabSidebarSnapshotOutput> => {
-    const snap = await input.fetchSnapshot(workspaceIds);
+    const reqSeq = ++snapshotRequestSeq;
+    const snap = passOptions
+      ? await input.fetchSnapshot(workspaceIds, { actorMemberId })
+      : await input.fetchSnapshot(workspaceIds);
     if (!disposed) {
+      if (reqSeq < lastAppliedSeq) {
+        return snap;
+      }
+      lastAppliedSeq = reqSeq;
       let changed = false;
       if (entry.hostId === null && snap.hostId) {
         entry.hostId = snap.hostId;
         clearHostCrossHostCapability(state, snap.hostId);
+        changed = true;
+      }
+      if (entry.latestSnapshotActorKey !== actorKey) {
+        entry.latestSnapshotActorKey = actorKey;
         changed = true;
       }
       const nextSnapshot = mergePartialSnapshot(entry.latestSnapshot, snap, workspaceIds);
@@ -1079,33 +1133,51 @@ export function registerTeamCollabHost(
     return snap;
   };
 
+  let initialActorKey: string | null = null;
+  if (input.latestSnapshotActorKey !== undefined) {
+    initialActorKey = input.latestSnapshotActorKey;
+  } else if (input.latestSnapshot) {
+    initialActorKey = "";
+  }
   const entry: TeamCollabHostEntry = {
     hostId: input.hostId,
     latestSnapshot: input.latestSnapshot ?? null,
+    latestSnapshotActorKey: initialActorKey,
     assignWorkspace: (workspaceId, memberId) => input.assignWorkspace(workspaceId, memberId),
-    fetchSnapshot: (workspaceIds) => {
+    fetchSnapshot: (workspaceIds, options) => {
+      const preferredActor = state.preferredSnapshotActorMemberId ?? null;
+      const effectiveActor =
+        options?.actorMemberId !== undefined ? options.actorMemberId : preferredActor;
+      const actorKey = (effectiveActor ?? "").trim().toLowerCase();
+      const passOptions = options !== undefined || preferredActor !== null;
+
       if (workspaceIds === undefined) {
-        if (inFlightFullSnapshot) {
-          return inFlightFullSnapshot;
+        const existingFull = inFlightFullSnapshots.get(actorKey);
+        if (existingFull) {
+          return existingFull;
         }
-        const promise = runFetchSnapshot(undefined).finally(() => {
-          if (inFlightFullSnapshot === promise) {
-            inFlightFullSnapshot = null;
-          }
-        });
-        inFlightFullSnapshot = promise;
+        const promise = runFetchSnapshot(undefined, effectiveActor, actorKey, passOptions).finally(
+          () => {
+            if (inFlightFullSnapshots.get(actorKey) === promise) {
+              inFlightFullSnapshots.delete(actorKey);
+            }
+          },
+        );
+        inFlightFullSnapshots.set(actorKey, promise);
         return promise;
       }
-      const key = [...workspaceIds].sort().join("\u0000");
+      const key = `${actorKey}\u0001${[...workspaceIds].sort().join("\u0000")}`;
       const existing = inFlightPartialSnapshots.get(key);
       if (existing) {
         return existing;
       }
-      const promise = runFetchSnapshot(workspaceIds).finally(() => {
-        if (inFlightPartialSnapshots.get(key) === promise) {
-          inFlightPartialSnapshots.delete(key);
-        }
-      });
+      const promise = runFetchSnapshot(workspaceIds, effectiveActor, actorKey, passOptions).finally(
+        () => {
+          if (inFlightPartialSnapshots.get(key) === promise) {
+            inFlightPartialSnapshots.delete(key);
+          }
+        },
+      );
       inFlightPartialSnapshots.set(key, promise);
       return promise;
     },
@@ -1380,7 +1452,10 @@ export function registerTeamCollabHost(
       clearHostCrossHostCapability(state, nextHostId);
       rebuildAndEmitHostSnapshot(state);
     },
-    setLatestSnapshot(snapshot: TeamCollabSidebarSnapshotOutput | null) {
+    setLatestSnapshot(
+      snapshot: TeamCollabSidebarSnapshotOutput | null,
+      options?: { actorMemberId?: string | null },
+    ) {
       if (disposed) {
         return;
       }
@@ -1389,6 +1464,18 @@ export function registerTeamCollabHost(
         entry.hostId = snapshot.hostId;
         clearHostCrossHostCapability(state, snapshot.hostId);
         changed = true;
+      }
+      if (snapshot === null) {
+        if (entry.latestSnapshotActorKey !== null) {
+          entry.latestSnapshotActorKey = null;
+          changed = true;
+        }
+      } else if (options?.actorMemberId !== undefined) {
+        const nextActorKey = (options.actorMemberId ?? "").trim().toLowerCase();
+        if (entry.latestSnapshotActorKey !== nextActorKey) {
+          entry.latestSnapshotActorKey = nextActorKey;
+          changed = true;
+        }
       }
       if (!snapshotsEqual(entry.latestSnapshot, snapshot)) {
         entry.latestSnapshot = snapshot;
@@ -1403,7 +1490,7 @@ export function registerTeamCollabHost(
         return;
       }
       disposed = true;
-      inFlightFullSnapshot = null;
+      inFlightFullSnapshots.clear();
       inFlightPartialSnapshots.clear();
       const prevHostId = entry.hostId;
       if (state.instances.delete(instanceId)) {
@@ -1447,12 +1534,15 @@ export function getTeamCollabHostEntry(hostId: string): TeamCollabHostEntry | nu
 export async function refreshHostSnapshot(
   hostId: string,
   workspaceIds?: string[],
+  options?: { actorMemberId?: string | null },
 ): Promise<TeamCollabSidebarSnapshotOutput | null> {
   const entry = getTeamCollabHostEntry(hostId);
   if (!entry) {
     return null;
   }
-  return entry.fetchSnapshot(workspaceIds);
+  return options !== undefined
+    ? entry.fetchSnapshot(workspaceIds, options)
+    : entry.fetchSnapshot(workspaceIds);
 }
 
 const CROSS_HOST_PRIMARY_DEMOTE_TIMEOUT_MS = 5_000;
@@ -1997,6 +2087,7 @@ export function consumePendingFocusBotTask(hostId: string, botId: string): strin
   if (!pending) return null;
   if (pending.hostId === hostId && pending.botId === botId) {
     state.pendingFocusBotTask = null;
+    state.preferredSnapshotActorMemberId = null;
     return pending.taskId;
   }
   return null;
@@ -2448,6 +2539,7 @@ export function resetTeamCollabHostRegistry(): void {
     state.botTaskChangeListeners?.clear();
     state.focusBotTaskListeners?.clear();
     state.pendingFocusBotTask = null;
+    state.preferredSnapshotActorMemberId = null;
     if (state.crossHostCapabilities.size > 0) {
       state.crossHostCapabilities.clear();
       emitCrossHostCapabilityChange(state);

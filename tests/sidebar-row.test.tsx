@@ -7,6 +7,7 @@ import enMessages from "../client/locales/en.json";
 import { WorkspaceHandoffBriefSchema } from "../shared/contracts.js";
 import {
   makeWorkspaceKey,
+  type SidebarGroupBy,
   type SidebarSortBy,
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
@@ -139,12 +140,18 @@ function renderRow(
   item: SidebarWorkspaceItem,
   active = false,
   sortBy?: SidebarSortBy,
+  extra?: {
+    groupBy?: SidebarGroupBy;
+    densityMode?: "compact" | "standard" | "custom";
+  },
 ): TestRenderer.ReactTestRenderer {
   let renderer!: TestRenderer.ReactTestRenderer;
   act(() => {
     renderer = TestRenderer.create(
       React.createElement(SidebarWorkspaceRow, {
         item,
+        groupBy: extra?.groupBy,
+        densityMode: extra?.densityMode,
         sortBy,
         active,
         isMenuOpen: false,
@@ -589,5 +596,112 @@ describe("SidebarWorkspaceRow status rail and leading indicator priorities", () 
     mounted.push(nameTree);
     expect(collectTextContent(nameTree.root)).toContain("2m");
     expect(collectTextContent(nameTree.root)).not.toContain("3h");
+  });
+
+  it("renders D3 dispatched-bot badges based on groupBy and densityMode", () => {
+    const singleBotItem = makeRowItem({
+      botAttribution: {
+        primaryBotId: "release-conductor",
+        primaryBot: {
+          botId: "release-conductor",
+          name: "Release Conductor",
+          shortName: "Conductor",
+          color: "indigo",
+          isInitial: true,
+          hasActiveAgent: true,
+          hasActiveTask: true,
+          activeAtMs: 1_700_000_005_000,
+          firstSeenAtMs: 1_700_000_000_000,
+          lastActivityAtMs: 1_700_000_005_000,
+          isDeleted: false,
+        },
+        otherBots: [],
+        allBots: [
+          {
+            botId: "release-conductor",
+            name: "Release Conductor",
+            shortName: "Conductor",
+            color: "indigo",
+            isInitial: true,
+            hasActiveAgent: true,
+            hasActiveTask: true,
+            activeAtMs: 1_700_000_005_000,
+            firstSeenAtMs: 1_700_000_000_000,
+            lastActivityAtMs: 1_700_000_005_000,
+            isDeleted: false,
+          },
+        ],
+        isSystemBotFallback: false,
+      },
+    });
+    const multiBotItem = makeRowItem({
+      workspaceId: "ws_multi",
+      botAttribution: {
+        ...singleBotItem.botAttribution!,
+        otherBots: [
+          {
+            botId: "qa-triage",
+            name: "QA Triage",
+            shortName: "QA",
+            color: "emerald",
+            isInitial: false,
+            hasActiveAgent: false,
+            hasActiveTask: false,
+            activeAtMs: 0,
+            firstSeenAtMs: 1_700_000_001_000,
+            lastActivityAtMs: 1_700_000_002_000,
+            isDeleted: false,
+          },
+        ],
+        allBots: [
+          singleBotItem.botAttribution!.primaryBot!,
+          {
+            botId: "qa-triage",
+            name: "QA Triage",
+            shortName: "QA",
+            color: "emerald",
+            isInitial: false,
+            hasActiveAgent: false,
+            hasActiveTask: false,
+            activeAtMs: 0,
+            firstSeenAtMs: 1_700_000_001_000,
+            lastActivityAtMs: 1_700_000_002_000,
+            isDeleted: false,
+          },
+        ],
+      },
+    });
+
+    // groupBy="bot": hide primary name; omit badge when single bot; show +1 when multi-bot
+    const botGroupSingle = renderRow(singleBotItem, false, "recent", {
+      groupBy: "bot",
+      densityMode: "standard",
+    });
+    mounted.push(botGroupSingle);
+    expect(collectTextContent(botGroupSingle.root)).not.toContain("Conductor");
+    expect(collectTextContent(botGroupSingle.root)).not.toContain("+1");
+
+    const botGroupMulti = renderRow(multiBotItem, false, "recent", {
+      groupBy: "bot",
+      densityMode: "standard",
+    });
+    mounted.push(botGroupMulti);
+    expect(collectTextContent(botGroupMulti.root)).not.toContain("Conductor");
+    expect(collectTextContent(botGroupMulti.root)).toContain("+1");
+
+    // groupBy="owner": show shortName (+N if multi-bot) in standard, hide in compact
+    const ownerGroupStandard = renderRow(multiBotItem, false, "recent", {
+      groupBy: "owner",
+      densityMode: "standard",
+    });
+    mounted.push(ownerGroupStandard);
+    expect(collectTextContent(ownerGroupStandard.root)).toContain("Conductor +1");
+
+    const ownerGroupCompact = renderRow(multiBotItem, false, "recent", {
+      groupBy: "owner",
+      densityMode: "compact",
+    });
+    mounted.push(ownerGroupCompact);
+    expect(collectTextContent(ownerGroupCompact.root)).not.toContain("Conductor");
   });
 });

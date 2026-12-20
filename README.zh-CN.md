@@ -63,7 +63,7 @@
 4. **未认领工作区提交防护**：开启 `blockUnclaimedGitCommitPush` 后，未认领工作区及默认禁止直接提交的共享主检出目录会在交互式会话追加系统提示约束，并在 `agent.permission.before` 拦截 `git commit`、`git push`、`gh pr create`、`gt pr create` / `gt pr new` 与 `tea pr create`。
 5. **SQLite 跨节点用量台账与脱敏摘要**：基于 Node.js 内置 `node:sqlite` 记录单轮用量、日汇总、停因分类与脱敏产出摘要，自动区分累计型与单轮重置型 Provider，支持多节点联邦聚合、日预算阈值告警与 CSV/JSON 导出。
 6. **实时分诊与原地处置**：按 `(readerKey, agentId)` 隔离已读、异常指纹确认与 1 小时 Snooze 水位；抽样检测运行中会话的循环重复调用（`looping`）与卡死（`stuck`）；支持权限请求原地批准/拒绝（持久授权与跨成员操作强制二次确认）及 Prompt Cache 倒计时。
-7. **团队侧边栏视图与安全批量归档**：通过 `addSidebarView` 将顶部 `BotDock` 与多节点工作区聚合侧边栏合二为一，支持按成员/节点/项目/PR/状态分组、五维分面过滤、命名保存视图（Saved Views）、链接定位页与分级校验的批量归档。
+7. **团队侧边栏视图与安全批量归档**：通过 `addSidebarView` 将顶部 `BotDock` 与多节点工作区聚合侧边栏合二为一，支持按成员/分派 Bot/节点/项目/PR/状态/标签分组（多 Bot 参与单行渲染并附 `+N` 角标，不改变 `team-collab.owner` 的 Git 署名语义）、六维分面过滤与统一 **Bot 分派** 快捷筛选、命名保存视图（Saved Views）、链接定位页与分级校验的批量归档。
 8. **多团队原地交接、锚定批注与流转看板**：支持向指定成员或 `@team:<slug>` 团队待领池交接，记录多跳 `handoff_events` 与文件/段落锚定批注并单向镜像至 `.paseo/HANDOFF.md`；流转看板按交接阶段或职能团队投影全部在线节点工作区。
 9. **跨主机 Git 工作区 Handoff 与防脑裂锁**：通过异步 Job 与分片传输（优先 `PCH1` 顶层 `Uint8Array` 二进制帧，支持 Base64 降级）将 Git 工作区、交接历史、批注与 Agent 接续上下文迁移至目标主机，并按 Remote URL + Root Commit SHA 双指纹防错库写入；落地后源工作区进入 `team-collab.migrated-to` 只读锁定态，支持自动归档或人工强制解锁。
 

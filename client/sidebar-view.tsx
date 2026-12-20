@@ -29,6 +29,7 @@ import {
   SYSTEM_BOT_MEMBER_ID,
   type SavedSidebarView,
   type SidebarCustomFields,
+  type SidebarBotCatalogEntry,
   type SidebarDensityMode,
   type SidebarFacetFilters,
   type SidebarFieldPlacement,
@@ -84,6 +85,7 @@ import {
   resolveWorkspaceAncestorCollapseIds,
   resolveWorkspaceInteractionAtMs,
   setSectionIdsCollapsed,
+  SIDEBAR_BOT_SYSTEM_KEY,
   UNCATEGORIZED_PROJECT_KEY,
   type SidebarGroupBy,
   type SidebarGroupSection,
@@ -333,6 +335,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       effectiveDensityMode,
       prefs.customFields,
       prefs.fieldPlacements,
+      prefs.groupBy,
       prefs.indentation,
       prefs.labelLimit,
       prefs.rowHeight,
@@ -352,6 +355,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     memberTodayByHost,
     memberBudgetByHost,
     labelColorsByHost,
+    botCatalogByHost,
     savedViews,
     mergedPrPrompts,
     allEnabledMembers,
@@ -359,6 +363,20 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     connectedHostCount,
     localHostIds,
   } = useAggregatedSidebarWorkspaces(30_000, actingMemberId);
+
+  const mergedBotCatalog = useMemo(() => {
+    const byId = new Map<string, SidebarBotCatalogEntry>();
+    for (const hostCatalog of botCatalogByHost.values()) {
+      for (const entry of hostCatalog) {
+        if (!byId.has(entry.botId)) {
+          byId.set(entry.botId, entry);
+        }
+      }
+    }
+    return Array.from(byId.values()).sort(
+      (a, b) => a.name.localeCompare(b.name) || a.botId.localeCompare(b.botId),
+    );
+  }, [botCatalogByHost]);
 
   const {
     groups: groupsDoc,
@@ -959,6 +977,15 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           return t("sidebarView.groupUnclaimed");
         case "bot":
           return t("sidebarView.groupBot");
+        case "dispatched_bot":
+          if (sec.botId === SIDEBAR_BOT_SYSTEM_KEY || sec.id === `bot:${SIDEBAR_BOT_SYSTEM_KEY}`) {
+            return t("sidebarView.groupBot");
+          }
+          return sec.botDeleted
+            ? t("sidebarView.groupBotDeletedSuffix", { name: sec.title })
+            : sec.title;
+        case "manual_no_bot":
+          return t("sidebarView.groupBotManual");
         case "external_host":
           return t("sidebarView.groupExternalHost");
         case "host":
@@ -1459,6 +1486,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const groupByOptions: readonly { value: SidebarGroupBy; label: string }[] = useMemo(
     () => [
       { value: "owner", label: t("sidebarView.groupOwner") },
+      { value: "bot", label: t("sidebarView.groupByBot") },
       { value: "host", label: t("sidebarView.groupHost") },
       { value: "project", label: t("sidebarView.groupProject") },
       { value: "pr", label: t("sidebarView.groupPr") },
@@ -1674,7 +1702,6 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         icon: "Bot",
         label: t("sidebarView.filterBot"),
         count: filterCounts.bot,
-        mono: true,
       },
     ],
     [filterCounts, t],
@@ -1765,6 +1792,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         projectKeys: [...view.facets.projectKeys],
         labels: [...view.facets.labels],
         prStates: [...view.facets.prStates],
+        botIds: [...(view.facets.botIds ?? [])],
       });
       if (view.groupBy) {
         updatePrefs({ groupBy: view.groupBy });
@@ -2072,6 +2100,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
               <SidebarWorkspaceRow
                 key={wsItem.key}
                 item={wsItem}
+                groupBy={prefs.groupBy}
                 sortBy={prefs.sortBy}
                 sectionId={sectionId}
                 active={wsItem.key === activeWorkspaceKey}
@@ -2155,6 +2184,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       membersByHost,
       prefs.customFields,
       prefs.fieldPlacements,
+      prefs.groupBy,
       prefs.indentation,
       prefs.labelLimit,
       prefs.manualOrder,
@@ -3755,6 +3785,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           savedViews={savedViews}
           activeSavedViewId={activeSavedViewId}
           facetFilters={facetFilters}
+          botCatalog={mergedBotCatalog}
+          items={items}
           isCompactOrTouch={isCompactOrTouch}
           mono={mono}
           theme={theme}
@@ -4257,6 +4289,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           savedViews={savedViews}
           activeSavedViewId={activeSavedViewId}
           labelColorsByHost={labelColorsByHost}
+          botCatalog={mergedBotCatalog}
           compactLayout={layout.compact}
           isCompactOrTouch={isCompactOrTouch}
           maxScrollHeight={overlayBounds.filterSheetMaxScrollHeight}
@@ -4854,6 +4887,20 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
   } else if (section.kind === "bot") {
     leadingIcon = "Bot";
     leadingColor = theme.colors.accent;
+  } else if (section.kind === "dispatched_bot") {
+    leadingIcon = "Bot";
+    if (section.botDeleted) {
+      leadingColor = theme.colors.foregroundMuted;
+    } else if (section.botId === SIDEBAR_BOT_SYSTEM_KEY) {
+      leadingColor = theme.colors.accent;
+    } else if (section.botColor) {
+      leadingColor = resolveIdentityForeground(section.botColor, isDark);
+    } else {
+      leadingColor = theme.colors.accent;
+    }
+  } else if (section.kind === "manual_no_bot") {
+    leadingIcon = "User";
+    leadingColor = theme.colors.foregroundMuted;
   } else if (section.kind === "external_host") {
     leadingIcon = "Server";
   } else if (section.kind === "host") {

@@ -22,6 +22,7 @@ import {
   isManagedBotMetadata,
   parseEntityNamingMetadata,
   parseWorkspaceColorMetadata,
+  parseWorkspaceDispatchedBotMetadata,
   parseWorkspaceIconMetadata,
   parseWorkspaceLineageId,
   parseWorkspaceMigratedToMetadata,
@@ -47,12 +48,14 @@ import {
   type MigratedToMetadata,
   type PendingTeamMetadata,
   type SavedSidebarView,
+  type SidebarBotCatalogEntry,
   type TeamCollabPolicies,
   type TeamCollabTriageSnapshotOutput,
   type TeamCollabWorkspaceAssignOutput,
   type TeamMemberProfile,
   type TodoProgress,
   type TurnStopKind,
+  type WorkspaceBotSummaryBrief,
   type WorkspaceGuardState,
   type WorkspaceHandoffBrief,
   type WorkspaceInteractionBrief,
@@ -78,6 +81,7 @@ import { normalizeWorkspaceLabelKey } from "../shared/identity-palette.js";
 import {
   deepJsonEqual,
   makeWorkspaceKey,
+  resolveWorkspaceBotAttribution,
   resolveWorkspaceTopUrgencyBadge,
   stringArraysEqual,
   type SidebarAgentStatus,
@@ -92,6 +96,8 @@ import {
   getTeamCollabHostEntry,
   getTeamCollabHosts,
   refreshHostSnapshot,
+  setPreferredSnapshotActorMemberId,
+  subscribeTeamBotsChanged,
   useTeamCollabHosts,
   type TeamCollabHostEntry,
 } from "./host-registry.js";
@@ -1701,6 +1707,7 @@ export function resetRemoteWorkspacesForTests(): void {
   hydratedSavedViewsFromStorage = false;
   authoritativePrBaselineByKey = new Map();
   activeMergedPrPromptsByKey.clear();
+  lastRequestedSnapshotActorKey = new WeakMap();
   dismissedMergedPrKeys.clear();
   mergedPrPromptsSnapshot = EMPTY_MERGED_PR_PROMPTS;
   lastHandledRosterRefreshVersion = getRosterRefreshVersion();
@@ -2228,6 +2235,11 @@ export interface BuildSidebarWorkspaceItemParams {
   wsHandoff: WorkspaceHandoffBrief | null;
   wsBudget: BudgetStatusEntry | null;
   wsInteraction?: WorkspaceInteractionBrief | null;
+  serverBotBrief?: WorkspaceBotSummaryBrief | null;
+  botCatalogById?: ReadonlyMap<string, SidebarBotCatalogEntry> | null;
+  botCatalogKnown?: boolean;
+  actingMemberId?: string | null;
+  actingMemberTeams?: readonly string[];
   pinned: boolean;
 }
 
@@ -2250,6 +2262,11 @@ export function buildSidebarWorkspaceItem(
     wsHandoff,
     wsBudget,
     wsInteraction,
+    serverBotBrief,
+    botCatalogById,
+    botCatalogKnown,
+    actingMemberId,
+    actingMemberTeams,
     pinned,
   } = params;
 
@@ -2472,6 +2489,17 @@ export function buildSidebarWorkspaceItem(
     migratedTo = wsHandoff?.migratedTo ?? null;
   }
 
+  const metadataDispatchedBot = parseWorkspaceDispatchedBotMetadata(liveRemote?.metadata);
+  const botAttribution = resolveWorkspaceBotAttribution({
+    owner,
+    metadataBot: metadataDispatchedBot,
+    serverBrief: serverBotBrief ?? null,
+    botCatalogById: botCatalogById ?? null,
+    catalogKnown: botCatalogKnown ?? false,
+    actingMemberId: actingMemberId ?? null,
+    actingMemberTeams: actingMemberTeams ?? [],
+  });
+
   return {
     key,
     hostId,
@@ -2525,10 +2553,12 @@ export function buildSidebarWorkspaceItem(
     lineageId,
     migratedTo,
     naming,
+    botAttribution,
   };
 }
 
 const initialSnapshotFetchAttempted = new WeakSet<TeamCollabHostEntry["fetchSnapshot"]>();
+let lastRequestedSnapshotActorKey = new WeakMap<TeamCollabHostEntry["fetchSnapshot"], string>();
 let lastHandledRosterRefreshVersion = 0;
 
 interface SnapshotPollConsumer {
@@ -2595,19 +2625,51 @@ interface SharedTriageFeed {
 
 const sharedTriageFeeds = new Map<string, SharedTriageFeed>();
 
+function mapValuesEqual<K, V>(
+  a: ReadonlyMap<K, V> | undefined,
+  b: ReadonlyMap<K, V> | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.size !== b.size) return false;
+  for (const [k, v] of a.entries()) {
+    if (!b.has(k) || !deepJsonEqual(v, b.get(k))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function nestedBotMapEqual(
+  a: ReadonlyMap<string, ReadonlyMap<string, WorkspaceBotSummaryBrief>> | undefined,
+  b: ReadonlyMap<string, ReadonlyMap<string, WorkspaceBotSummaryBrief>> | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.size !== b.size) return false;
+  for (const [hostId, inner] of a.entries()) {
+    if (!mapValuesEqual(inner, b.get(hostId))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function triageResultsEqual(
   prev: FederatedTriageResult | null,
   next: FederatedTriageResult,
 ): boolean {
   if (!prev) return false;
   return (
+    (prev.actorKey ?? "") === (next.actorKey ?? "") &&
+    (prev.readerMemberId ?? null) === (next.readerMemberId ?? null) &&
     deepJsonEqual(prev.hostStatuses, next.hostStatuses) &&
     deepJsonEqual(prev.counts, next.counts) &&
     deepJsonEqual(prev.items, next.items) &&
     deepJsonEqual(prev.handoffs, next.handoffs) &&
     deepJsonEqual(prev.cacheWarmth, next.cacheWarmth) &&
     deepJsonEqual(prev.budgetStatuses, next.budgetStatuses) &&
-    deepJsonEqual(prev.degradedHosts, next.degradedHosts)
+    deepJsonEqual(prev.degradedHosts, next.degradedHosts) &&
+    nestedBotMapEqual(prev.workspaceBotsByHost, next.workspaceBotsByHost) &&
+    mapValuesEqual(prev.botCatalogByHost, next.botCatalogByHost)
   );
 }
 
@@ -2762,9 +2824,14 @@ export function sidebarWorkspaceItemsEqual(
   return deepJsonEqual(a, b);
 }
 
-export function usePeriodicHostSnapshotRefresh(intervalMs = 30_000): void {
+export function usePeriodicHostSnapshotRefresh(
+  intervalMs = 30_000,
+  actingMemberId: string | null = null,
+): void {
   const teamHosts = useTeamCollabHosts();
   const rosterRefreshVersion = useRosterRefreshVersion();
+  const prevActingMemberKeyRef = useRef<string | null>(null);
+  const actingMemberKey = (actingMemberId ?? "").trim().toLowerCase();
 
   const hostIdsKey = useMemo(
     () =>
@@ -2778,16 +2845,50 @@ export function usePeriodicHostSnapshotRefresh(intervalMs = 30_000): void {
   const hostCount = teamHosts.length;
 
   useEffect(() => {
+    setPreferredSnapshotActorMemberId(actingMemberId);
+  }, [actingMemberId]);
+
+  useEffect(() => {
+    setPreferredSnapshotActorMemberId(actingMemberId);
     for (const entry of getTeamCollabHosts()) {
-      if (
-        entry.latestSnapshot === null &&
-        !initialSnapshotFetchAttempted.has(entry.fetchSnapshot)
-      ) {
+      const needsInitial =
+        entry.latestSnapshot === null && !initialSnapshotFetchAttempted.has(entry.fetchSnapshot);
+      const actorMismatch =
+        entry.latestSnapshotActorKey !== undefined &&
+        entry.latestSnapshotActorKey !== actingMemberKey &&
+        lastRequestedSnapshotActorKey.get(entry.fetchSnapshot) !== actingMemberKey;
+      if (needsInitial || actorMismatch) {
         initialSnapshotFetchAttempted.add(entry.fetchSnapshot);
-        void entry.fetchSnapshot().catch(() => {});
+        lastRequestedSnapshotActorKey.set(entry.fetchSnapshot, actingMemberKey);
+        void entry.fetchSnapshot(undefined, { actorMemberId: actingMemberId }).catch(() => {});
       }
     }
-  }, [hostCount, hostIdsKey]);
+  }, [actingMemberId, actingMemberKey, hostCount, hostIdsKey]);
+
+  // H3: Refresh all hosts immediately whenever actingMemberId changes instead of waiting for 30s poll.
+  useEffect(() => {
+    if (prevActingMemberKeyRef.current === null) {
+      prevActingMemberKeyRef.current = actingMemberKey;
+      return;
+    }
+    if (prevActingMemberKeyRef.current === actingMemberKey) {
+      return;
+    }
+    prevActingMemberKeyRef.current = actingMemberKey;
+    setPreferredSnapshotActorMemberId(actingMemberId);
+    for (const entry of getTeamCollabHosts()) {
+      lastRequestedSnapshotActorKey.set(entry.fetchSnapshot, actingMemberKey);
+      void entry.fetchSnapshot(undefined, { actorMemberId: actingMemberId }).catch(() => {});
+    }
+  }, [actingMemberId, actingMemberKey]);
+
+  useEffect(() => {
+    return subscribeTeamBotsChanged(() => {
+      for (const entry of getTeamCollabHosts()) {
+        void entry.fetchSnapshot(undefined, { actorMemberId: actingMemberId }).catch(() => {});
+      }
+    });
+  }, [actingMemberId]);
 
   useEffect(() => {
     if (rosterRefreshVersion === 0 || rosterRefreshVersion <= lastHandledRosterRefreshVersion) {
@@ -2795,9 +2896,9 @@ export function usePeriodicHostSnapshotRefresh(intervalMs = 30_000): void {
     }
     lastHandledRosterRefreshVersion = rosterRefreshVersion;
     for (const entry of getTeamCollabHosts()) {
-      void entry.fetchSnapshot().catch(() => {});
+      void entry.fetchSnapshot(undefined, { actorMemberId: actingMemberId }).catch(() => {});
     }
-  }, [rosterRefreshVersion]);
+  }, [actingMemberId, rosterRefreshVersion]);
 
   useEffect(() => {
     const token = Symbol("snapshot-poll");
@@ -2820,6 +2921,7 @@ export interface AggregatedSidebarData {
   readonly memberTodayByHost: ReadonlyMap<string, ReadonlyMap<string, MemberTodayBrief>>;
   readonly memberBudgetByHost: ReadonlyMap<string, ReadonlyMap<string, BudgetStatusEntry>>;
   readonly labelColorsByHost: ReadonlyMap<string, ReadonlyMap<string, IdentityColor>>;
+  readonly botCatalogByHost: ReadonlyMap<string, readonly SidebarBotCatalogEntry[]>;
   readonly savedViews: readonly SavedSidebarView[];
   readonly mergedPrPrompts: readonly MergedPullRequestPromptCandidate[];
   readonly allEnabledMembers: readonly TeamMemberProfile[];
@@ -2919,11 +3021,79 @@ const projectAgentGroup = (ag: PluginAgentSnapshot) => {
   };
 };
 
+export function extractActorScopedHostBotMaps(params: {
+  teamHosts: readonly TeamCollabHostEntry[];
+  federatedTriage: FederatedTriageResult | null;
+  actingMemberId: string | null;
+}): {
+  workspaceBotsByHostAndWs: Map<string, Map<string, WorkspaceBotSummaryBrief>>;
+  botCatalogByHost: Map<string, readonly SidebarBotCatalogEntry[]>;
+  botCatalogByHostAndId: Map<string, Map<string, SidebarBotCatalogEntry>>;
+  botCatalogKnownByHost: Map<string, boolean>;
+} {
+  const actingMemberKey = (params.actingMemberId ?? "").trim().toLowerCase();
+  const normalizedActingMemberId = actingMemberKey || null;
+  const wsBotsMap = new Map<string, Map<string, WorkspaceBotSummaryBrief>>();
+  const catalogMap = new Map<string, readonly SidebarBotCatalogEntry[]>();
+  const catalogByIdMap = new Map<string, Map<string, SidebarBotCatalogEntry>>();
+  const catalogKnownMap = new Map<string, boolean>();
+
+  for (const entry of params.teamHosts) {
+    if (!entry.hostId || !entry.latestSnapshot) continue;
+    const snap = entry.latestSnapshot;
+    // HIGH-2: Strictly require latestSnapshotActorKey match; never reuse another actor's bots/catalog.
+    const snapshotActorMatches = entry.latestSnapshotActorKey === actingMemberKey;
+    if (snapshotActorMatches) {
+      if (snap.workspaceBots !== undefined) {
+        wsBotsMap.set(
+          entry.hostId,
+          new Map(snap.workspaceBots.map((item) => [item.workspaceId, item])),
+        );
+      }
+      if (snap.botCatalog !== undefined) {
+        catalogMap.set(entry.hostId, snap.botCatalog);
+        catalogByIdMap.set(
+          entry.hostId,
+          new Map(snap.botCatalog.map((item) => [item.botId, item])),
+        );
+        catalogKnownMap.set(entry.hostId, true);
+      }
+    } else if (snap.botCatalog !== undefined) {
+      // Host supports authoritative botCatalog, but cached snapshot is for a different actor:
+      // keep catalogKnown=true with empty maps so stale write-once metadata cannot flash.
+      catalogKnownMap.set(entry.hostId, true);
+    }
+  }
+
+  // HIGH-2: Only overlay federatedTriage bot data when readerMemberId strictly matches current actor.
+  if (
+    params.federatedTriage !== null &&
+    params.federatedTriage.readerMemberId === normalizedActingMemberId
+  ) {
+    for (const [hostId, hostBots] of params.federatedTriage.workspaceBotsByHost?.entries() ?? []) {
+      wsBotsMap.set(hostId, new Map(hostBots));
+    }
+    for (const [hostId, hostCatalog] of params.federatedTriage.botCatalogByHost?.entries() ?? []) {
+      catalogMap.set(hostId, hostCatalog);
+      catalogByIdMap.set(hostId, new Map(hostCatalog.map((item) => [item.botId, item])));
+      catalogKnownMap.set(hostId, true);
+    }
+  }
+
+  return {
+    workspaceBotsByHostAndWs: wsBotsMap,
+    botCatalogByHost: catalogMap,
+    botCatalogByHostAndId: catalogByIdMap,
+    botCatalogKnownByHost: catalogKnownMap,
+  };
+}
+
 export function useAggregatedSidebarWorkspaces(
   refreshIntervalMs = 30_000,
   actingMemberId: string | null = null,
 ): AggregatedSidebarData {
-  usePeriodicHostSnapshotRefresh(refreshIntervalMs);
+  usePeriodicHostSnapshotRefresh(refreshIntervalMs, actingMemberId);
+  const actingMemberKey = (actingMemberId ?? "").trim().toLowerCase();
 
   const hosts = useHosts();
   const teamHosts = useTeamCollabHosts();
@@ -3022,18 +3192,21 @@ export function useAggregatedSidebarWorkspaces(
     }
 
     syncSharedTriageFeedTimer(feed);
-    const triggerSignature = `${rosterRefreshVersion}:${triageHostKey}`;
+    const triggerSignature = `${rosterRefreshVersion}:${triageHostKey}:${actingMemberKey}`;
     if (
       feed.lastTriggerSignature !== triggerSignature ||
       (feed.latestResult === null && !feed.inFlight)
     ) {
-      if (feed.lastTriggerSignature !== triggerSignature) {
+      const signatureChanged = feed.lastTriggerSignature !== triggerSignature;
+      const prevActorPart = feed.lastTriggerSignature.split(":")[2] ?? "";
+      const actorChanged = signatureChanged && prevActorPart !== actingMemberKey;
+      if (signatureChanged) {
         feed.fetchEpoch += 1;
       }
       feed.lastTriggerSignature = triggerSignature;
-      void runSharedTriageFetch(feed, feed.snapshotsByHost.size > 0);
+      void runSharedTriageFetch(feed, !actorChanged && feed.snapshotsByHost.size > 0);
     }
-  }, [actingMemberId, refreshIntervalMs, rosterRefreshVersion, triageHostKey]);
+  }, [actingMemberId, actingMemberKey, refreshIntervalMs, rosterRefreshVersion, triageHostKey]);
 
   const onlineHostIds = useMemo(
     () => hosts.filter((h) => h.status === "online").map((h) => h.serverId),
@@ -3223,6 +3396,10 @@ export function useAggregatedSidebarWorkspaces(
     guardByHostAndWs,
     handoffByHostAndWs,
     wsBudgetByHostAndWs,
+    workspaceBotsByHostAndWs,
+    botCatalogByHost,
+    botCatalogByHostAndId,
+    botCatalogKnownByHost,
     policiesByHost,
     allEnabledMembers,
     primaryHostEntry,
@@ -3357,6 +3534,11 @@ export function useAggregatedSidebarWorkspaces(
       }
     }
 
+    const scopedBots = extractActorScopedHostBotMaps({
+      teamHosts,
+      federatedTriage,
+      actingMemberId,
+    });
     const localCachedViews = readSavedViewsCachePure();
     const nextMergedSavedViews = pruneSavedViewsToLimit(
       mergeSavedViewsAcrossHosts([localCachedViews, ...hostSavedViewLists]),
@@ -3382,19 +3564,15 @@ export function useAggregatedSidebarWorkspaces(
       guardByHostAndWs: guardMap,
       handoffByHostAndWs: handoffMap,
       wsBudgetByHostAndWs: wsBudgetMap,
+      workspaceBotsByHostAndWs: scopedBots.workspaceBotsByHostAndWs,
+      botCatalogByHost: scopedBots.botCatalogByHost,
+      botCatalogByHostAndId: scopedBots.botCatalogByHostAndId,
+      botCatalogKnownByHost: scopedBots.botCatalogKnownByHost,
       policiesByHost: policyMap,
       allEnabledMembers: sortedEnabledMembers,
       primaryHostEntry: primary,
     };
-  }, [
-    federatedTriage?.budgetStatuses,
-    federatedTriage?.handoffs,
-    federatedTriage?.workspaceInteractions,
-    localHostIds,
-    onlineHostSet,
-    optimisticVer,
-    teamHosts,
-  ]);
+  }, [actingMemberId, federatedTriage, localHostIds, onlineHostSet, optimisticVer, teamHosts]);
 
   useEffect(() => {
     const currentCached = ensureSavedViewsCacheHydrated();
@@ -3483,6 +3661,12 @@ export function useAggregatedSidebarWorkspaces(
         liveRemote?.projectId ?? projected?.projectId ?? "",
       );
 
+      const hostMembers = membersByHost.get(hostId) ?? allEnabledMembers;
+      const actingMemberTeams = actingMemberKey
+        ? (hostMembers.find((m) => m.id.trim().toLowerCase() === actingMemberKey)?.teams ??
+          allEnabledMembers.find((m) => m.id.trim().toLowerCase() === actingMemberKey)?.teams ??
+          [])
+        : [];
       const candidate = buildSidebarWorkspaceItem({
         hostId,
         workspaceId,
@@ -3499,6 +3683,11 @@ export function useAggregatedSidebarWorkspaces(
         wsHandoff: handoffByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
         wsBudget: wsBudgetByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
         wsInteraction: interactionByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
+        serverBotBrief: workspaceBotsByHostAndWs.get(hostId)?.get(workspaceId) ?? null,
+        botCatalogById: botCatalogByHostAndId.get(hostId) ?? null,
+        botCatalogKnown: botCatalogKnownByHost.get(hostId) ?? false,
+        actingMemberId,
+        actingMemberTeams,
         pinned: pinnedSet.has(key),
       });
       const prev = prevByKey.get(key);
@@ -3520,12 +3709,18 @@ export function useAggregatedSidebarWorkspaces(
       workspaceRefsByKey: refsMap,
     };
   }, [
+    actingMemberId,
+    actingMemberKey,
     agentsByWorkspaceKey,
+    allEnabledMembers,
+    botCatalogByHostAndId,
+    botCatalogKnownByHost,
     catalogVersion,
     guardByHostAndWs,
     handoffByHostAndWs,
     hostLabelMap,
     interactionByHostAndWs,
+    membersByHost,
     optimisticVer,
     pinnedSet,
     policiesByHost,
@@ -3534,6 +3729,7 @@ export function useAggregatedSidebarWorkspaces(
     teamHostById,
     triageByWorkspaceKey,
     usageByHostAndWs,
+    workspaceBotsByHostAndWs,
     workspaceGroups,
     wsBudgetByHostAndWs,
   ]);
@@ -3621,6 +3817,7 @@ export function useAggregatedSidebarWorkspaces(
     memberTodayByHost,
     memberBudgetByHost,
     labelColorsByHost,
+    botCatalogByHost,
     savedViews,
     mergedPrPrompts: visibleMergedPrPrompts,
     allEnabledMembers,

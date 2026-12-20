@@ -20,6 +20,7 @@ import {
   parseWorkspacePendingTeamMetadata,
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_COLOR_META_KEY,
+  TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
   TEAM_COLLAB_ICON_META_KEY,
   TEAM_COLLAB_LINEAGE_ID_META_KEY,
   TEAM_COLLAB_MIGRATED_TO_META_KEY,
@@ -35,6 +36,7 @@ import {
   type TeamCollabPolicies,
   type TeamMemberProfile,
   type WorkspaceBlockReason,
+  type WorkspaceDispatchedBotMetadata,
   type WorkspaceGuardState,
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
@@ -2736,6 +2738,7 @@ export class AttributionGuard {
       note?: string | null;
       icon?: string | null;
       color?: string | null;
+      dispatchedBot?: WorkspaceDispatchedBotMetadata | null;
     },
     paseo: PaseoApiType,
   ): Promise<void> {
@@ -2754,6 +2757,9 @@ export class AttributionGuard {
     if (input.note !== undefined) patch[TEAM_COLLAB_NOTE_META_KEY] = input.note;
     if (input.icon !== undefined) patch[TEAM_COLLAB_ICON_META_KEY] = input.icon;
     if (input.color !== undefined) patch[TEAM_COLLAB_COLOR_META_KEY] = input.color;
+    if (input.dispatchedBot !== undefined) {
+      patch[TEAM_COLLAB_DISPATCHED_BOT_META_KEY] = input.dispatchedBot;
+    }
 
     await handle.setMetadata(
       patch as Parameters<ReturnType<PaseoApiType["workspaces"]["ref"]>["setMetadata"]>[0],

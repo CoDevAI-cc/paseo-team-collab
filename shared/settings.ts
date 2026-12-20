@@ -496,6 +496,7 @@ export const TEAM_COLLAB_ICON_META_KEY = "team-collab.icon" as const;
 export const TEAM_COLLAB_COLOR_META_KEY = "team-collab.color" as const;
 export const TEAM_COLLAB_LINEAGE_ID_META_KEY = "team-collab.lineage-id" as const;
 export const TEAM_COLLAB_MIGRATED_TO_META_KEY = "team-collab.migrated-to" as const;
+export const TEAM_COLLAB_DISPATCHED_BOT_META_KEY = "team-collab.dispatched-bot" as const;
 export const MAX_WORKSPACE_NOTE_CODE_POINTS = 280 as const;
 export const TEAM_WORKSPACE_LABEL_PREFIX = "@team:" as const;
 
@@ -591,6 +592,27 @@ export const MigratedToMetadataSchema = z.object({
   migratedAt: z.string().trim().min(1),
 });
 export type MigratedToMetadata = z.infer<typeof MigratedToMetadataSchema>;
+
+export const WorkspaceDispatchedBotSourceSchema = z.enum([
+  "create_workspace",
+  "dispatch",
+  "handoff",
+  "native_agent",
+]);
+export type WorkspaceDispatchedBotSource = z.infer<typeof WorkspaceDispatchedBotSourceSchema>;
+
+export const WorkspaceDispatchedBotMetadataSchema = z.object({
+  botId: BotIdSchema,
+  botName: z.string().trim().min(1).max(80).optional(),
+  botShortName: z.string().trim().min(1).max(24).optional(),
+  botScope: BotScopeSchema.optional(),
+  ownerMemberId: z.string().trim().min(1).max(64).optional(),
+  teamSlug: z.string().trim().min(1).max(32).nullable().optional(),
+  originHostId: z.string().trim().min(1).max(128).optional(),
+  dispatchedAt: z.string().min(1),
+  source: WorkspaceDispatchedBotSourceSchema.catch("dispatch").default("dispatch"),
+});
+export type WorkspaceDispatchedBotMetadata = z.infer<typeof WorkspaceDispatchedBotMetadataSchema>;
 
 export const TeamMemberProfileSchema = z.object({
   id: TeamMemberIdSchema,
@@ -880,8 +902,27 @@ export function parseWorkspaceMigratedToMetadata(raw: unknown): MigratedToMetada
   return parsed.success ? parsed.data : null;
 }
 
+/** Extracts and validates `team-collab.dispatched-bot` from a workspace metadata map or object. */
+export function parseWorkspaceDispatchedBotMetadata(
+  raw: unknown,
+): WorkspaceDispatchedBotMetadata | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const candidate =
+    TEAM_COLLAB_DISPATCHED_BOT_META_KEY in raw
+      ? (raw as Record<string, unknown>)[TEAM_COLLAB_DISPATCHED_BOT_META_KEY]
+      : raw;
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    return null;
+  }
+  const parsed = WorkspaceDispatchedBotMetadataSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : null;
+}
+
 export const SidebarGroupBySchema = z.enum([
   "owner",
+  "bot",
   "host",
   "project",
   "pr",
