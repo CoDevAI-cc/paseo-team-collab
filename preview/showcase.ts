@@ -27,6 +27,7 @@ import {
   type SidebarBotCatalogEntry,
   TeamCollabAuditQueryOutput,
   TeamCollabBotsBrainReadOutput,
+  TeamCollabBotsEvolutionListPendingOutput,
   TeamCollabHandoffCrossHostProbeOutput,
   TeamCollabHandoffDetailOutput,
   TeamCollabSidebarSnapshotOutput,
@@ -4113,3 +4114,111 @@ export const SHOWCASE_ONE_LINE_BOT_CREATE = {
     "- Confirm targeted Vitest suites, `typecheck`, and `lint` pass before approving.",
   ].join("\n"),
 } as const;
+
+export function buildShowcasePendingEvolutions(
+  hostId: string,
+): TeamCollabBotsEvolutionListPendingOutput {
+  if (hostId === "mac-studio-01") {
+    return {
+      hostId,
+      items: [
+        {
+          proposalId: "prop-acme-know-1",
+          botId: "release-conductor",
+          botName: "Release Conductor",
+          target: "knowledge",
+          skillId: null,
+          targetPath: "knowledge/staging-ports.md",
+          relPath: "knowledge/staging-ports.md",
+          title: "Document Acme staging service ports",
+          rationale: "Referenced in 3 release checks this week.",
+          createdAt: "2026-12-21T06:30:00.000Z",
+          riskTier: "low",
+          currentMarkdown: "",
+          proposedMarkdown: [
+            "---",
+            "title: Acme Staging Ports",
+            "when_to_use: Checking staging service endpoints before release cutover",
+            "---",
+            "- storefront: 5173",
+            "- billing-api: 4020",
+          ].join("\n"),
+          canEdit: true,
+        },
+        {
+          proposalId: "prop-acme-know-2",
+          botId: "release-conductor",
+          botName: "Release Conductor",
+          target: "knowledge",
+          skillId: null,
+          targetPath: "knowledge/canary-rollback.md",
+          relPath: "knowledge/canary-rollback.md",
+          title: "Add Acme canary rollback command",
+          rationale: "Promoted from repeated deploy digest lookups.",
+          createdAt: "2026-12-21T06:10:00.000Z",
+          riskTier: "low",
+          currentMarkdown: "# Canary Rollback\n\n- Pause traffic shift in staging.",
+          proposedMarkdown:
+            "# Canary Rollback\n\n- Pause traffic shift in staging.\n- Run `acme-deploy rollback --env=canary --last-good`.",
+          canEdit: true,
+        },
+        {
+          proposalId: "prop-acme-agents-1",
+          botId: "release-conductor",
+          botName: "Release Conductor",
+          target: "agents",
+          skillId: null,
+          targetPath: null,
+          relPath: "AGENTS.md",
+          title: "Require migration check before cutover",
+          rationale: "Two recent staging rollouts missed backward-compatibility verification.",
+          createdAt: "2026-12-21T05:50:00.000Z",
+          riskTier: "high",
+          currentMarkdown: [
+            "# AGENTS.md",
+            "",
+            "- Run storefront smoke test.",
+            "- Notify #acme-releases.",
+          ].join("\n"),
+          proposedMarkdown: [
+            "# AGENTS.md",
+            "",
+            "- Run storefront smoke test.",
+            "- Verify billing-api DB migrations are backward-compatible.",
+            "- Notify #acme-releases.",
+          ].join("\n"),
+          canEdit: true,
+        },
+      ],
+    };
+  }
+  if (hostId === "linux-runner-eu") {
+    return {
+      hostId,
+      items: [
+        {
+          proposalId: "prop-acme-user-1",
+          botId: "qa-triage",
+          botName: "QA Triage",
+          target: "user_override",
+          skillId: null,
+          targetPath: null,
+          relPath: "USER.md",
+          title: "Lead QA digests with compact failure table",
+          rationale: "Bot-private format override for QA Triage only (not shared member profile).",
+          createdAt: "2026-12-21T06:20:00.000Z",
+          riskTier: "high",
+          currentMarkdown: ["# USER.md", "", "- Group flaky tests by package."].join("\n"),
+          proposedMarkdown: [
+            "# USER.md",
+            "",
+            "- Group flaky tests by package.",
+            "- Lead with a 3-column table: suite, owner, retry status.",
+          ].join("\n"),
+          canEdit: true,
+        },
+      ],
+    };
+  }
+  return { hostId, items: [] };
+}

@@ -50,6 +50,7 @@ import {
 import {
   buildShowcaseAuditOutput,
   buildShowcaseBotBrain,
+  buildShowcasePendingEvolutions,
   buildShowcaseBotTaskFlow,
   buildShowcaseBotTopology,
   buildShowcaseCrossHostProbe,
@@ -450,6 +451,9 @@ export function initShowcaseHostRegistry(): void {
       ]),
     );
     const hostBotIds = new Set(previewBots.map((b) => b.bot.id));
+    let previewPendingEvolutions = buildShowcasePendingEvolutions(hostId).items.map((item) => ({
+      ...item,
+    }));
     let previewTasks: BotTaskRecord[] = SHOWCASE_BOT_TASKS.filter((t) =>
       hostBotIds.has(t.ownerBotId),
     ).map((t) => ({ ...t }));
@@ -1943,16 +1947,75 @@ export function initShowcaseHostRegistry(): void {
           focusBotId: params.focusBotId,
         });
       },
-      listPendingBotEvolutions: async () => ({
+      listPendingBotEvolutions: async (input) => ({
         hostId,
-        items: [],
+        items: input?.target
+          ? previewPendingEvolutions.filter((item) => item.target === input.target)
+          : previewPendingEvolutions.map((item) => ({ ...item })),
       }),
-      batchAcceptBotEvolutions: async (input) => ({
-        ok: true,
-        accepted: [],
-        proposals: [],
-        ...(input ? {} : {}),
-      }),
+      batchAcceptBotEvolutions: async (input) => {
+        const targets = input.proposalIds
+          .map((id) => previewPendingEvolutions.find((item) => item.proposalId === id))
+          .filter((item): item is NonNullable<typeof item> => Boolean(item));
+        const invalid = targets.find((item) => item.target !== "knowledge");
+        if (invalid) {
+          throw new Error(
+            `Batch accept only supports 'knowledge' proposals; rejected '${invalid.proposalId}' with target '${invalid.target}'.`,
+          );
+        }
+        const nowIso = new Date().toISOString();
+        const acceptedSet = new Set(targets.map((item) => item.proposalId));
+        previewPendingEvolutions = previewPendingEvolutions.filter(
+          (item) => !acceptedSet.has(item.proposalId),
+        );
+        return {
+          ok: true,
+          accepted: targets.map((item) => ({
+            proposalId: item.proposalId,
+            botId: item.botId,
+            target: item.target,
+            skillId: item.skillId,
+            targetPath: item.targetPath,
+            title: item.title,
+            rationale: item.rationale,
+            proposedMarkdown: item.proposedMarkdown,
+            status: "accepted" as const,
+            decisionNote: input.decisionNote ?? null,
+            decidedByMemberId: input.actorMemberId,
+            createdAt: item.createdAt,
+            decidedAt: nowIso,
+          })),
+          proposals: [],
+        };
+      },
+      resolveBotEvolution: async (input) => {
+        const matched = previewPendingEvolutions.find(
+          (item) => item.proposalId === input.proposalId,
+        );
+        previewPendingEvolutions = previewPendingEvolutions.filter(
+          (item) => item.proposalId !== input.proposalId,
+        );
+        const nowIso = new Date().toISOString();
+        return {
+          ok: true,
+          proposal: {
+            proposalId: input.proposalId,
+            botId: input.botId,
+            target: matched?.target ?? "soul",
+            skillId: matched?.skillId ?? null,
+            targetPath: matched?.targetPath ?? null,
+            title: matched?.title ?? "Preview evolution proposal",
+            rationale: matched?.rationale ?? "",
+            proposedMarkdown: matched?.proposedMarkdown ?? "",
+            status: input.decision === "accept" ? "accepted" : "rejected",
+            decisionNote: input.decisionNote ?? null,
+            decidedByMemberId: input.actorMemberId,
+            createdAt: matched?.createdAt ?? nowIso,
+            decidedAt: nowIso,
+          },
+          proposals: [],
+        };
+      },
       openBotLearning: () => {},
       openBotWorkbench: (params) => {
         const targetHost = params.hostId || hostId;

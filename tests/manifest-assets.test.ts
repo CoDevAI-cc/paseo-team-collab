@@ -10,6 +10,7 @@ import {
   SavedSidebarViewSchema,
   teamCollabAuditQueryRpc,
   teamCollabBotsBrainReadRpc,
+  teamCollabBotsEvolutionListPendingRpc,
   teamCollabBotsTaskFlowRpc,
   teamCollabBotsTopologyRpc,
   teamCollabHandoffCrossHostProbeRpc,
@@ -24,6 +25,7 @@ import {
   buildShowcaseBotTaskFlow,
   buildShowcaseBotTopology,
   buildShowcaseCrossHostProbe,
+  buildShowcasePendingEvolutions,
   buildShowcaseSidebarSnapshot,
   buildShowcaseTriageSnapshot,
   buildShowcaseUsageOutput,
@@ -196,6 +198,11 @@ describe("manifest, assets, version, and overview compliance", () => {
       expect(() =>
         teamCollabBotsTaskFlowRpc.output.parse(
           buildShowcaseBotTaskFlow(host.serverId, "tsk_checkout_cutover"),
+        ),
+      ).not.toThrow();
+      expect(() =>
+        teamCollabBotsEvolutionListPendingRpc.output.parse(
+          buildShowcasePendingEvolutions(host.serverId),
         ),
       ).not.toThrow();
     }
