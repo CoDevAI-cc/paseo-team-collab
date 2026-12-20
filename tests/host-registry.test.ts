@@ -80,6 +80,7 @@ import {
   SIDEBAR_PREFS_STORAGE_KEY,
   toggleCollapsedGroup,
   togglePinnedWorkspace,
+  updateBotWorkbenchShowHiddenBots,
   updateSidebarPreferences,
   useDefaultMemberId,
   useSidebarPreferenceSelector,
@@ -1255,6 +1256,62 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
     updateSidebarPreferences({ defaultMemberId: null });
     expect(getDefaultMemberId()).toBeNull();
     expect(store.has(DEFAULT_MEMBER_STORAGE_KEY)).toBe(false);
+  });
+
+  it("preserves persisted botWorkbenchUi fields when reconciling a pre-hydration showHiddenBots patch", async () => {
+    vi.useRealTimers();
+    delete (globalThis as { localStorage?: unknown }).localStorage;
+    resetSidebarPreferencesForTests();
+
+    // Queue sparse showHiddenBots patch pre-hydration, then merge an unrelated patch
+    // so mergePendingLocalPatch executes with existing !== null.
+    updateBotWorkbenchShowHiddenBots(true);
+    updateSidebarPreferences({ stickyHeaders: false });
+
+    let casRevision = "rev_disk_1";
+    let casValues: SidebarDevicePreferences = {
+      ...getSidebarPreferences(),
+      stickyHeaders: true,
+      botWorkbenchUi: {
+        lastThreadByBot: { "srv-a:bot-1": "thr-42" },
+        draftByThread: { "srv-a:bot-1:thr-42": "unsent draft" },
+        inspectorTabByBot: { "srv-a:bot-1": "runtime" },
+        splitWidth: 920,
+        showHiddenBots: false,
+      },
+    };
+
+    const bridge = {
+      getSnapshot: () => ({
+        status: "ready" as const,
+        revision: casRevision,
+        values: casValues,
+      }),
+      save: async (values: SidebarDevicePreferences, expectedRevision: string) => {
+        if (expectedRevision !== casRevision) {
+          return false;
+        }
+        casValues = values;
+        casRevision = "rev_disk_2";
+        return true;
+      },
+      reload: async () => {},
+    };
+
+    bindSidebarDeviceSettingsBridge(bridge);
+    await flushSidebarPreferencesWritesForTests();
+
+    const expectedWorkbenchUi = {
+      lastThreadByBot: { "srv-a:bot-1": "thr-42" },
+      draftByThread: { "srv-a:bot-1:thr-42": "unsent draft" },
+      inspectorTabByBot: { "srv-a:bot-1": "runtime" },
+      splitWidth: 920,
+      showHiddenBots: true,
+    };
+    expect(getSidebarPreferences().stickyHeaders).toBe(false);
+    expect(casValues.stickyHeaders).toBe(false);
+    expect(getSidebarPreferences().botWorkbenchUi).toEqual(expectedWorkbenchUi);
+    expect(casValues.botWorkbenchUi).toEqual(expectedWorkbenchUi);
   });
 
   it("cleans up unmounted useSidebarPreferences bridges so remaining mounted component continues CAS saving with its live revision", async () => {

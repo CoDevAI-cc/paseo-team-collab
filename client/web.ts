@@ -1080,7 +1080,27 @@ function diffSidebarPreferences(
     diff.botWorkbenchInspectorOpen = next.botWorkbenchInspectorOpen;
   }
   if (!deepJsonEqual(prev.botWorkbenchUi, next.botWorkbenchUi)) {
-    diff.botWorkbenchUi = cloneBotWorkbenchUi(next.botWorkbenchUi);
+    const bwDiff: Partial<BotWorkbenchUiPreferences> = {};
+    if (!deepJsonEqual(prev.botWorkbenchUi.lastThreadByBot, next.botWorkbenchUi.lastThreadByBot)) {
+      bwDiff.lastThreadByBot = { ...next.botWorkbenchUi.lastThreadByBot };
+    }
+    if (!deepJsonEqual(prev.botWorkbenchUi.draftByThread, next.botWorkbenchUi.draftByThread)) {
+      bwDiff.draftByThread = { ...next.botWorkbenchUi.draftByThread };
+    }
+    if (
+      !deepJsonEqual(prev.botWorkbenchUi.inspectorTabByBot, next.botWorkbenchUi.inspectorTabByBot)
+    ) {
+      bwDiff.inspectorTabByBot = { ...next.botWorkbenchUi.inspectorTabByBot };
+    }
+    if (prev.botWorkbenchUi.splitWidth !== next.botWorkbenchUi.splitWidth) {
+      bwDiff.splitWidth = next.botWorkbenchUi.splitWidth;
+    }
+    if (prev.botWorkbenchUi.showHiddenBots !== next.botWorkbenchUi.showHiddenBots) {
+      bwDiff.showHiddenBots = next.botWorkbenchUi.showHiddenBots;
+    }
+    if (Object.keys(bwDiff).length > 0) {
+      diff.botWorkbenchUi = bwDiff;
+    }
   }
   if (!stringArraysEqual(prev.pinnedBotKeys, next.pinnedBotKeys)) {
     diff.pinnedBotKeys = [...next.pinnedBotKeys];
@@ -1174,6 +1194,28 @@ function diffSidebarPreferences(
   return diff;
 }
 
+function clonePartialBotWorkbenchUi(
+  ui: Partial<BotWorkbenchUiPreferences>,
+): Partial<BotWorkbenchUiPreferences> {
+  const cloned: Partial<BotWorkbenchUiPreferences> = {};
+  if (ui.lastThreadByBot !== undefined) {
+    cloned.lastThreadByBot = { ...ui.lastThreadByBot };
+  }
+  if (ui.draftByThread !== undefined) {
+    cloned.draftByThread = { ...ui.draftByThread };
+  }
+  if (ui.inspectorTabByBot !== undefined) {
+    cloned.inspectorTabByBot = { ...ui.inspectorTabByBot };
+  }
+  if (ui.splitWidth !== undefined) {
+    cloned.splitWidth = ui.splitWidth;
+  }
+  if (ui.showHiddenBots !== undefined) {
+    cloned.showHiddenBots = Boolean(ui.showHiddenBots);
+  }
+  return cloned;
+}
+
 function mergePendingLocalPatch(
   existing: SidebarPreferencesPatch | null,
   incoming: SidebarPreferencesPatch,
@@ -1204,6 +1246,9 @@ function mergePendingLocalPatch(
             },
           }
         : {}),
+      ...(incoming.botWorkbenchUi
+        ? { botWorkbenchUi: clonePartialBotWorkbenchUi(incoming.botWorkbenchUi) }
+        : {}),
     };
   }
   const mergedCustomFields =
@@ -1232,24 +1277,13 @@ function mergePendingLocalPatch(
   const nextWorkspaceOrder = incoming.workspaceOrder ?? existing.workspaceOrder;
   const nextSectionOrder = incoming.sectionOrder ?? existing.sectionOrder;
   const nextOfflineStash = incoming.offlineMemberPrefsStash ?? existing.offlineMemberPrefsStash;
-  const mergedBotWorkbenchUi: BotWorkbenchUiPreferences | undefined = incoming.botWorkbenchUi
-    ? normalizeBotWorkbenchUi({
-        lastThreadByBot:
-          incoming.botWorkbenchUi.lastThreadByBot ?? existing.botWorkbenchUi?.lastThreadByBot ?? {},
-        draftByThread:
-          incoming.botWorkbenchUi.draftByThread ?? existing.botWorkbenchUi?.draftByThread ?? {},
-        inspectorTabByBot:
-          incoming.botWorkbenchUi.inspectorTabByBot ??
-          existing.botWorkbenchUi?.inspectorTabByBot ??
-          {},
-        splitWidth:
-          incoming.botWorkbenchUi.splitWidth ?? existing.botWorkbenchUi?.splitWidth ?? 1200,
-        showHiddenBots:
-          incoming.botWorkbenchUi.showHiddenBots ??
-          existing.botWorkbenchUi?.showHiddenBots ??
-          false,
-      })
-    : undefined;
+  const mergedBotWorkbenchUi: Partial<BotWorkbenchUiPreferences> | undefined =
+    existing.botWorkbenchUi || incoming.botWorkbenchUi
+      ? {
+          ...(existing.botWorkbenchUi ? clonePartialBotWorkbenchUi(existing.botWorkbenchUi) : {}),
+          ...(incoming.botWorkbenchUi ? clonePartialBotWorkbenchUi(incoming.botWorkbenchUi) : {}),
+        }
+      : undefined;
   return {
     ...existing,
     ...incoming,
@@ -1261,7 +1295,7 @@ function mergePendingLocalPatch(
       ? { offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(nextOfflineStash) }
       : {}),
     ...(mergedSoundPrefs ? { soundPrefs: mergedSoundPrefs } : {}),
-    ...(mergedBotWorkbenchUi ? { botWorkbenchUi: cloneBotWorkbenchUi(mergedBotWorkbenchUi) } : {}),
+    ...(mergedBotWorkbenchUi ? { botWorkbenchUi: mergedBotWorkbenchUi } : {}),
   };
 }
 
