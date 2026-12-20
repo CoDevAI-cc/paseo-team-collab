@@ -1,6 +1,6 @@
 # Tasks: 任务与人类对话线程生命周期联动
 
-> 本变更分 **3 个原子提交批次** 推进。当前处于 OpenSpec 评审阶段，所有任务初始均为未勾选状态，待 CTO 给出 `GO` 后按批次实施。
+> 本变更分 **3 个原子提交批次** 推进，已完成全部批次实现、预览/文档同步及门禁校验。
 
 ## Batch 1（Commit 1）：Shared 契约、Settings、SQLite 迁移与 Server 生命周期引擎
 
@@ -47,12 +47,12 @@
 
 ## Batch 3（Commit 3）：Preview 脱敏演示、文档同步、截图评估与 PR 前置全量门禁
 
-- [ ] **Preview 脱敏场景与截图评估**
+- [x] **Preview 脱敏场景与截图评估**
   - `preview/showcase.ts` & `preview/host.tsx`：使用虚构 Acme Corp 数据补充可收尾线程、`"tasks_completed"` 归档线程、任务 `sourceThread` / `linkedThreads`、图谱 `linkedThreads` 及 `updateBotTask(sourceThreadId)` 交互 mock。
   - 评估 UI 变更是否影响现有 `assets/screenshots/`；若显著变化，按 `RELEASING.md` §3 通过 `scripts/capture-screenshots.mjs` 基于虚构数据重截。
-- [ ] **文档同步**
+- [x] **文档同步**
   - 更新 `docs/team-bots-2026-architecture.md`、`docs/guide.md`、`docs/guide.zh-CN.md`、`README.md`、`README.zh-CN.md`、`OVERVIEW.md`、`OVERVIEW.zh-CN.md`（严禁在 `OVERVIEW*.md` 添加安装命令或徽章，严禁改动 `package.json` 版本号与 README 版本徽章）。
-- [ ] **PR 前置全量门禁与 OpenSpec 归档**
+- [x] **PR 前置全量门禁与 OpenSpec 归档**
   - 执行 `npm run check:agent`（CI 等价全量检查）。
   - 执行 `npm run preview:verify`（280px Dark/Light 侧栏 + Workbench + 图谱真浏览器 0 控制台报错、无重叠裁剪）。
   - 执行 `tests/manifest-assets.test.ts` 与 `openspec validate add-task-thread-lifecycle-link --type change --strict`。

@@ -221,3 +221,26 @@ sequenceDiagram
   - **右侧详情抽屉（`BotGraphDetailDrawer`）**：复用 `InPlacePermissionPanel` 在抽屉内原地审批或拒绝关联 Agent 权限请求，查看 30 天历史协作清单、产出物与关联根任务，并一键跳转线程、工作区或原生 Agent。
   - **任务推进图（`BotTaskFlowView`）**：按 `rootTaskId` 基于 Kahn 算法进行 DAG 分层，支持「Bot 泳道 / DAG 任务树」切换，区分父子拆解、前置依赖（虚线未满足 / 绿色已满足）与跨 Bot 转交，显示任务耗时、阻塞原因与交付物，并与拓扑图高亮子图双向联动。
   - **隐私裁剪**：`BotGraphService` 在请求级按调用成员执行 `canMemberViewBot` 过滤，绝不向无权成员暴露他人私有 Bot 节点、跨 Bot 边或子任务。
+
+---
+
+## 十、任务与人类对话线程双向生命周期联动
+
+- **SQLite v8 迁移与升级说明（`server/bot-memory.ts`）**：
+  - `BOT_MEMORY_SCHEMA_VERSION` 升至 `8`，幂等创建部分索引 `idx_bot_threads_human_auto_archive ON bot_threads(bot_id, last_activity_at ASC) WHERE archived_at IS NULL AND is_primary = 0 AND pinned_at IS NULL AND kind = 'human'`；`BotThreadArchivedReasonSchema` 新增 `"tasks_completed"`，不新增 `bot_threads` 冗余时间戳列。
+  - **升级提示**：老库中若存在“非主线程、未钉选、关联任务已全部终态且静默超过 24h”的历史 `human` 线程，升级后的首次定时 Sweep 会将其软归档为 `"tasks_completed"`（保留底层 Paseo Agent，可随时手动恢复或续发消息恢复）；若需保留存量，可在设置中将 `botThreadTaskAutoArchiveHours` 调大或设为 `0`。
+- **2-SQL 递归闭包与跨 Bot 双轨脱敏（`server/bot-memory.ts`、`server/bot-task-service.ts`）**：
+  - `queryThreadTaskClosures` 按 400 ID 分块，每批最多 2 条索引 SQL：先汇总 `bot_tasks.source_thread_id` 与 `bot_task_links(kind='thread')` 直接关联任务，再用 `WITH RECURSIVE` 沿 `parent_task_id` 展开后代（`UNION` 防环，深度上限 `6`）并在内存做单遍 BFS（`visited` 防环、`maxVisited = 2000`）。
+  - 零任务线程永不参与自动归档；`totalCount > 0 && activeCount === 0` 时进入 `allTasksTerminal`，仅未归档、非 Primary、未钉选的 `human` 线程进入 `readyToArchive`。
+  - **双轨处理**：服务端完成判定与冷却期计算基于闭包内全部真实任务状态，防止不可见子任务仍在跑时误关线程；向客户端返回的 `directTasks` 与 `linkedThreads` 严格按 `canMemberViewBot`（含 `bot_tombstones`）fail-closed 过滤，存在不可见活跃后代时仅显示中性「子任务进行中」提示。
+- **两级冷却配置、15 分钟 Sweep 与 6 类安全护栏（`shared/settings.ts`、`shared/bots.ts`、`server/bot-runtime.ts`、`index.server.ts`）**：
+  - 宿主机级 `botThreadTaskAutoArchiveHours`（默认 `24`，`0` 关闭，上限 `720`）与 Bot 级 `guardrails.taskAutoArchiveHours`（`null` 继承全局，`0` 单独关闭，`1..720` 覆盖）均保持 `version: 1` 向后兼容；冷却起算点为 `max(闭包任务最后终态/更新时间, 线程 lastActivityAt)`。
+  - 在既有 `BotScheduler.onTick` 中挂载 `sweepTaskCompletedHumanThreads`（15 分钟节流 + `taskCompletedSweepInFlight` 重入锁）；`agents.list` 不可用或抛错时本轮 fail-closed 放弃归档。
+  - `getThreadAutoArchiveBlockReason`（`isThreadSafeToAutoArchive` 与 UI 展示复用同一判断源）检查 6 类护栏：`running`、`waiting_on`、`pending_permission`、`requires_attention`、`active_delegation`（入向/出向委派及运行中派发）、`asks_user`。
+  - `archiveTaskCompletedThreadsBatch` 在 `BEGIN IMMEDIATE` 事务内重查任务闭包并重验 `cooldownBaseAt` 与截止时间（防 `agents.list` 等待窗口内的 TOCTOU 竞态），再按 CAS 条件更新软归档字段，绝不触碰 `is_primary = 1` 且绝不调用底层 Agent 的硬 `archive()`。
+- **反向自动恢复、手动改绑与图谱透传（`server/bot-task-service.ts`、`server/bot-graph-service.ts`）**：
+  - 按 `触发事件 × archivedReason` 矩阵执行恢复：用户续发消息与显式绑定/创建/派发活跃任务可恢复 `"tasks_completed"` 与 `"user"`；任务终态重开或新增/改挂活跃后代仅自动恢复 `"tasks_completed"`，不擅自弹回 `"user"` 手动归档线程；后台自动化回调不恢复；`"paseo_archived"` 禁止恢复。
+  - `reopenThreadIfSoftArchived` 仅在明确确认底层 Agent 已硬归档/删除时标记 `"paseo_archived"`，遇到 `paseo` 不可用或探测瞬时异常绝不篡改原归档原因；E3/E4 沿 `parentTaskId` 向上恢复祖先线程作为系统级一致性操作执行，不受子任务触发者对祖先 Bot 的权限拦截，但 `emitTaskChange` 与所有查询仍按成员可见性隔离。
+  - `reopenSoftArchivedThread` 在 `BEGIN IMMEDIATE` 事务内先清空归档字段再按需提升 Primary，保护 `idx_bot_threads_single_primary` 唯一索引。
+  - `updateTask` / `bot_task_update` 新增 `sourceThreadId`（支持 `null` 显式解绑），同事务清理旧 `origin` thread 链接；`linkTask(kind="thread")` 对称校验目标线程所在 Bot 访问/写权限并拒绝活跃任务绑定 `"paseo_archived"` 线程。
+  - `BotGraphTaskFlowNode` 新增 `sourceThreadId` 与 fail-closed 过滤后的 `linkedThreads`，在任务推进图卡片内展示精简线程标并在详情抽屉支持一键跳回对应线程（不新增独立 Thread 节点）。
