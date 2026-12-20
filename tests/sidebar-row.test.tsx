@@ -739,4 +739,154 @@ describe("SidebarWorkspaceRow status rail and leading indicator priorities", () 
     portal.clear("sec:1");
     expect(portal.getSnapshot()).toBeNull();
   });
+
+  it("ignores stale delayed measureInWindow callbacks after menu close or row unmount, and avoids clear+publish double-emit", () => {
+    const item = makeRowItem({ title: "Row Alpha" });
+    const portal = createRowMenuPortalStore();
+    const events: string[] = [];
+    const trackedPortal = {
+      subscribe: portal.subscribe.bind(portal),
+      getSnapshot: portal.getSnapshot.bind(portal),
+      publish(entry: { menuKey: string; node: React.ReactNode }) {
+        events.push(`publish:${entry.menuKey}`);
+        portal.publish(entry);
+      },
+      clear(menuKey: string) {
+        events.push(`clear:${menuKey}`);
+        portal.clear(menuKey);
+      },
+    };
+
+    let rowNode: {
+      measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void;
+    } | null = null;
+    let pendingRowCb: ((x: number, y: number, w: number, h: number) => void) | null = null;
+    const rootContainerRef = {
+      current: {
+        measureInWindow: (cb: (x: number, y: number, w: number, h: number) => void) => {
+          cb(0, 0, 280, 500);
+        },
+      },
+    };
+    const onToggleMenu = vi.fn();
+
+    const activeRowRef = (node: unknown) => {
+      if (node) {
+        rowNode = node as typeof rowNode;
+      }
+    };
+
+    const makeProps = (isMenuOpen: boolean, rowItem = item) => ({
+      item: rowItem,
+      active: false,
+      isMenuOpen,
+      actingMemberId: "jerry",
+      hostMembers: [],
+      showHostBadge: false,
+      titleLines: 1 as const,
+      dragEnabled: false,
+      theme: MOCK_THEME,
+      layout: DESKTOP_LAYOUT,
+      activeRowRef,
+      rootContainerRef,
+      topChromeHeight: 72,
+      rowMenuPortal: trackedPortal,
+      menuKey: "sec:row",
+      onToggleMenu,
+      onOpenWorkspace: () => {},
+      onOpenSettings: () => {},
+    });
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(SidebarWorkspaceRow, makeProps(false)), {
+        createNodeMock: () => ({
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        }),
+      });
+    });
+    mounted.push(renderer);
+
+    // 1. Hover row so kebab button appears, inject delayed measureInWindow, press kebab, then close before callback fires
+    const rowEnvelope = renderer.root.find(
+      (n) => typeof (n.props as { onPointerEnter?: unknown }).onPointerEnter === "function",
+    );
+    act(() => {
+      (rowEnvelope.props as { onPointerEnter: () => void }).onPointerEnter();
+    });
+    rowNode!.measureInWindow = (cb) => {
+      pendingRowCb = cb;
+    };
+    const kebabBtn = renderer.root.find(
+      (n) =>
+        (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+        enMessages.sidebarRow.moreActions,
+    );
+    act(() => {
+      (kebabBtn.props as { onPress: () => void }).onPress();
+    });
+    expect(pendingRowCb).not.toBeNull();
+    // Simulate parent opening then immediately closing (e.g. scroll/backdrop dismiss) before async measure returns
+    act(() => {
+      renderer.update(React.createElement(SidebarWorkspaceRow, makeProps(true)));
+    });
+    act(() => {
+      renderer.update(React.createElement(SidebarWorkspaceRow, makeProps(false)));
+    });
+    events.length = 0;
+
+    // Late callback arrives with bottom-edge coords that would flip upward: must be ignored
+    act(() => {
+      pendingRowCb!(8, 420, 264, 48);
+    });
+    expect(portal.getSnapshot()).toBeNull();
+    expect(events).toEqual([]);
+
+    // 2. Portal effect split: opening & updating item while open must NOT emit clear before publish
+    act(() => {
+      renderer.update(React.createElement(SidebarWorkspaceRow, makeProps(true)));
+    });
+    expect(events.some((e) => e === "publish:sec:row")).toBe(true);
+    expect(events.some((e) => e.startsWith("clear:"))).toBe(false);
+    events.length = 0;
+    act(() => {
+      renderer.update(
+        React.createElement(
+          SidebarWorkspaceRow,
+          makeProps(true, makeRowItem({ title: "Row Beta" })),
+        ),
+      );
+    });
+    expect(events.length).toBeGreaterThanOrEqual(1);
+    expect(events.every((e) => e === "publish:sec:row")).toBe(true);
+    expect(events.some((e) => e.startsWith("clear:"))).toBe(false);
+
+    // 3. Delayed callback arriving after unmount must be ignored cleanly
+    pendingRowCb = null;
+    rowNode!.measureInWindow = (cb) => {
+      pendingRowCb = cb;
+    };
+    act(() => {
+      renderer.update(React.createElement(SidebarWorkspaceRow, makeProps(false)));
+    });
+    const kebabClosed = renderer.root.findAll(
+      (n) =>
+        typeof n.type !== "string" &&
+        (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+          enMessages.sidebarRow.moreActions,
+    )[0]!;
+    act(() => {
+      (kebabClosed.props as { onPress: () => void }).onPress();
+    });
+    expect(pendingRowCb).not.toBeNull();
+    act(() => {
+      renderer.unmount();
+    });
+    events.length = 0;
+    act(() => {
+      pendingRowCb!(8, 420, 264, 48);
+    });
+    expect(events).toEqual([]);
+  });
 });

@@ -2353,4 +2353,182 @@ describe("sidebar contracts & pure domain model", () => {
       "ws_b",
     ]);
   });
+
+  it("keeps pinned items ahead of unpinned under sortDirection='desc' and reverses across all groupBy modes and manualOrder fallback", () => {
+    const alice = makeMemberOwner("alice", "Alice");
+    const pinnedA = makeItem({
+      workspaceId: "p_a",
+      title: "Pinned Alpha",
+      pinned: true,
+      owner: alice,
+      createdAtMs: 1_000,
+      lastActivityAtMs: 1_000,
+      lastInteractionAtMs: 1_000,
+    });
+    const pinnedZ = makeItem({
+      workspaceId: "p_z",
+      title: "Pinned Zeta",
+      pinned: true,
+      owner: alice,
+      createdAtMs: 2_000,
+      lastActivityAtMs: 2_000,
+      lastInteractionAtMs: 2_000,
+    });
+    const unpinnedB = makeItem({
+      workspaceId: "u_b",
+      title: "Unpinned Beta",
+      pinned: false,
+      owner: alice,
+      createdAtMs: 3_000,
+      lastActivityAtMs: 3_000,
+      lastInteractionAtMs: 3_000,
+    });
+    const unpinnedY = makeItem({
+      workspaceId: "u_y",
+      title: "Unpinned Yonder",
+      pinned: false,
+      owner: alice,
+      createdAtMs: 4_000,
+      lastActivityAtMs: 4_000,
+      lastInteractionAtMs: 4_000,
+    });
+
+    const mixedDesc = sortSidebarItems([unpinnedB, pinnedA, unpinnedY, pinnedZ], "name", "desc");
+    expect(mixedDesc.map((i) => i.workspaceId)).toEqual(["p_z", "p_a", "u_y", "u_b"]);
+
+    // groupBy: "none" (flat)
+    const flatAsc = groupSidebarItems({
+      items: [unpinnedB, unpinnedY],
+      groupBy: "none",
+      sortBy: "name",
+      sortDirection: "asc",
+      actingMemberId: "alice",
+    });
+    const flatDesc = groupSidebarItems({
+      items: [unpinnedB, unpinnedY],
+      groupBy: "none",
+      sortBy: "name",
+      sortDirection: "desc",
+      actingMemberId: "alice",
+    });
+    expect(flatAsc[0]?.items.map((i) => i.workspaceId)).toEqual(["u_b", "u_y"]);
+    expect(flatDesc[0]?.items.map((i) => i.workspaceId)).toEqual(["u_y", "u_b"]);
+
+    // groupBy: "bot" (dispatched bot, system bot, and manual)
+    const bot1 = makeItem({
+      workspaceId: "b_1",
+      title: "Alpha",
+      hostId: "h1",
+      labels: ["Bug"],
+      agentStatus: "idle",
+      owner: alice,
+      botAttribution: {
+        primaryBotId: "bot-a",
+        primaryBot: {
+          botId: "bot-a",
+          name: "Bot A",
+          isInitial: true,
+          hasActiveAgent: false,
+          hasActiveTask: false,
+          activeAtMs: 0,
+          firstSeenAtMs: 1_000,
+          lastActivityAtMs: 1_000,
+        },
+        otherBots: [],
+        allBots: [],
+        isSystemBotFallback: false,
+      },
+    });
+    const bot2 = makeItem({
+      ...bot1,
+      workspaceId: "b_2",
+      title: "Beta",
+    });
+    const sys1 = makeItem({
+      workspaceId: "s_1",
+      title: "Sys A",
+      owner: createSystemBotOwnerMetadata(),
+      botAttribution: {
+        primaryBotId: null,
+        primaryBot: null,
+        otherBots: [],
+        allBots: [],
+        isSystemBotFallback: true,
+      },
+    });
+    const sys2 = makeItem({
+      ...sys1,
+      workspaceId: "s_2",
+      title: "Sys B",
+    });
+    const man1 = makeItem({
+      workspaceId: "m_1",
+      title: "Man A",
+      owner: alice,
+      botAttribution: null,
+    });
+    const man2 = makeItem({
+      workspaceId: "m_2",
+      title: "Man B",
+      owner: alice,
+      botAttribution: null,
+    });
+
+    const botDesc = groupSidebarItems({
+      items: [bot1, bot2, sys1, sys2, man1, man2],
+      groupBy: "bot",
+      sortBy: "name",
+      sortDirection: "desc",
+      actingMemberId: "alice",
+    });
+    expect(botDesc.find((s) => s.id === "bot:bot-a")?.items.map((i) => i.workspaceId)).toEqual([
+      "b_2",
+      "b_1",
+    ]);
+    expect(
+      botDesc
+        .find((s) => s.id === `bot:${SIDEBAR_BOT_SYSTEM_KEY}`)
+        ?.items.map((i) => i.workspaceId),
+    ).toEqual(["s_2", "s_1"]);
+    expect(
+      botDesc
+        .find((s) => s.id === `bot:${SIDEBAR_BOT_MANUAL_KEY}`)
+        ?.items.map((i) => i.workspaceId),
+    ).toEqual(["m_2", "m_1"]);
+
+    // groupBy: "host", "pr", "status", "label"
+    for (const groupBy of ["host", "pr", "status", "label"] as const) {
+      const secAsc = groupSidebarItems({
+        items: [bot1, bot2],
+        groupBy,
+        sortBy: "name",
+        sortDirection: "asc",
+        actingMemberId: "alice",
+      });
+      const secDesc = groupSidebarItems({
+        items: [bot1, bot2],
+        groupBy,
+        sortBy: "name",
+        sortDirection: "desc",
+        actingMemberId: "alice",
+      });
+      expect(secAsc[0]?.items.map((i) => i.workspaceId)).toEqual(["b_1", "b_2"]);
+      expect(secDesc[0]?.items.map((i) => i.workspaceId)).toEqual(["b_2", "b_1"]);
+    }
+
+    // manualOrder: stored key stays ranked first, remaining items follow sortDirection="desc"
+    const ws1 = makeItem({ workspaceId: "ws_1", title: "Alpha", owner: alice });
+    const ws2 = makeItem({ workspaceId: "ws_2", title: "Beta", owner: alice });
+    const ws3 = makeItem({ workspaceId: "ws_3", title: "Gamma", owner: alice });
+    const manualDesc = groupSidebarItems({
+      items: [ws1, ws2, ws3],
+      groupBy: "none",
+      sortBy: "name",
+      sortDirection: "desc",
+      actingMemberId: "alice",
+      manualOrder: true,
+      workspaceOrder: { flat: [ws2.key] },
+    });
+    expect(manualDesc[0]?.items.map((i) => i.workspaceId)).toEqual(["ws_2", "ws_3", "ws_1"]);
+  });
 });
