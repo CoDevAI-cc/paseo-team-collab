@@ -843,6 +843,12 @@ export function initShowcaseHostRegistry(): void {
           kind: (idx % 2 === 0 ? "delegation" : "schedule") as "delegation" | "schedule",
           status: "completed",
           summary: `${summary.bot.name} checked active Acme Corp workspaces`,
+          ...(idx % 2 === 1
+            ? {
+                delivery: "primary_fallback" as const,
+                fallbackReason: "Provider quota exceeded",
+              }
+            : {}),
           at: new Date(Date.now() - (idx + 1) * 18 * 60_000).toISOString(),
           threadId: summary.threads[0]?.threadId ?? null,
           triggerRunId: null,

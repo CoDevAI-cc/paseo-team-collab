@@ -20,6 +20,48 @@ const outDir = verifyMode
 const port = verifyMode ? 5191 : 5189;
 const baseUrl = `http://127.0.0.1:${port}`;
 
+const onlyArg = process.argv.find((arg) => arg.startsWith("--only="));
+const onlyFile = onlyArg ? onlyArg.slice("--only=".length).trim() : null;
+
+async function prepareScheduleTriggersShot() {
+  const clickChip = (selector) => {
+    const el = document.querySelector(selector);
+    if (el && typeof el.click === "function") {
+      el.click();
+    }
+  };
+  clickChip('[role="button"][aria-label^="Alice Chen"]');
+  clickChip('[role="button"][aria-label^="Carol Wu"]');
+  const buttons = Array.from(document.querySelectorAll('[role="button"], button'));
+  const warningBtn = buttons.find((el) => {
+    const text = (el.textContent || "").trim();
+    return text === "Warning" || text === "警告";
+  });
+  if (warningBtn && typeof warningBtn.click === "function") {
+    warningBtn.click();
+  }
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const allEls = Array.from(document.querySelectorAll("div, span"));
+  const recentHeading = allEls.find((el) => {
+    const text = (el.textContent || "").trim();
+    return (
+      (text === "Recent Trigger Runs" || text === "最近触发与熔断记录") && el.children.length === 0
+    );
+  });
+  if (recentHeading && recentHeading.nextElementSibling) {
+    const lastCard =
+      recentHeading.nextElementSibling.lastElementChild || recentHeading.nextElementSibling;
+    lastCard.scrollIntoView({ block: "end", behavior: "instant" });
+    let node = lastCard.parentElement;
+    while (node && node !== document.body) {
+      if (node.scrollHeight > node.clientHeight + 2) {
+        node.scrollTop = node.scrollHeight;
+      }
+      node = node.parentElement;
+    }
+  }
+}
+
 const SHOTS = [
   { query: "view=sidebar", file: "sidebar.png", width: 390, height: 860 },
   {
@@ -27,6 +69,13 @@ const SHOTS = [
     file: "bots-workbench.png",
     width: 1280,
     height: 820,
+  },
+  {
+    query: "view=bots&inspectorTab=runtime",
+    file: "bots-schedule-triggers.png",
+    width: 1280,
+    height: 1620,
+    beforeCapture: prepareScheduleTriggersShot,
   },
   {
     query: "view=bot-graph&tab=topology",
@@ -74,6 +123,12 @@ const VERIFY_SHOTS = [
   },
   { query: "view=bots", file: "bots-dark.png", width: 1280, height: 820 },
   { query: "view=bots&inspectorTab=tasks", file: "bots-tasks-dark.png", width: 1280, height: 820 },
+  {
+    query: "view=bots&inspectorTab=runtime",
+    file: "bots-runtime-dark.png",
+    width: 1280,
+    height: 1180,
+  },
   {
     query: "view=bot-graph&tab=topology",
     file: "bot-graph-topology-dark.png",
@@ -193,6 +248,10 @@ async function captureWithPlaywrightPkg(playwrightPkg, shots) {
 
       await page.goto(`${baseUrl}/?${shot.query}`, { waitUntil: "networkidle" });
       await page.waitForTimeout(300);
+      if (typeof shot.beforeCapture === "function") {
+        await page.evaluate(shot.beforeCapture);
+        await page.waitForTimeout(250);
+      }
 
       const errOverlay = await page.evaluate(() => {
         const errEl = document.getElementById("err");
@@ -237,6 +296,15 @@ async function captureWithPlaywrightCli(cliBin, shots) {
       );
       await runPlaywrightCli(cliBin, session, ["reload"], outDir);
       await new Promise((r) => setTimeout(r, 350));
+      if (typeof shot.beforeCapture === "function") {
+        await runPlaywrightCli(
+          cliBin,
+          session,
+          ["eval", `async () => { await (${shot.beforeCapture.toString()})(); return 'ok'; }`],
+          outDir,
+        );
+        await new Promise((r) => setTimeout(r, 250));
+      }
 
       const evalRaw = await runPlaywrightCli(
         cliBin,
@@ -291,7 +359,11 @@ async function main() {
     throw new Error(`Vite CLI entry not found at ${viteEntry}. Run npm ci first.`);
   }
 
-  const shots = verifyMode ? VERIFY_SHOTS : SHOTS;
+  const allShots = verifyMode ? VERIFY_SHOTS : SHOTS;
+  const shots = onlyFile ? allShots.filter((s) => s.file === onlyFile) : allShots;
+  if (shots.length === 0) {
+    throw new Error(`No shot matched --only=${onlyFile}`);
+  }
   const playwrightPkg = await tryLoadPlaywright();
   const playwrightCliBin = !playwrightPkg ? await resolvePlaywrightCliBin() : null;
   if (!playwrightPkg && !playwrightCliBin) {

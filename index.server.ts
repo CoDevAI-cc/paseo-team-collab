@@ -2703,6 +2703,15 @@ export default function contribute(
         (isManagedBotMetadata(payload.agent.metadata) || isManagedBotDirectory(payload.agent.cwd))
       ) {
         botDelegation.handleBotPermissionRequested(payload.agent.id);
+        const permSummary = payload.request
+          ? buildTriagePermissionSummary(payload.request as PermissionRequestLike)
+          : null;
+        const permDetail = permSummary
+          ? `Permission '${permSummary.name}' requested (${permSummary.command ?? permSummary.filePath ?? permSummary.title ?? permSummary.name})`
+          : null;
+        void botRuntime
+          .handleScheduledRunPermissionRequested(payload.agent.id, permDetail)
+          .catch(() => {});
         return;
       }
       if (
@@ -3340,6 +3349,21 @@ export default function contribute(
           errorMessage: outcomeErrorMessage,
           paseo: context.paseo,
         });
+        try {
+          await botRuntime.handleScheduledRunTurnAfter({
+            botId: managedBot.id,
+            botAgentId: agent.id,
+            threadId: activeThreadId,
+            outcomeKind,
+            stopKind: classification.stopKind,
+            asksUser: classification.asksUser,
+            promptText: artifacts.promptExtractText ?? artifacts.promptPreview,
+            resultSummary: artifacts.assistantText || artifacts.resultSummary,
+            errorMessage: outcomeErrorMessage,
+          });
+        } catch (error) {
+          console.error("[TeamCollab] Failed to settle scheduled run after turn:", error);
+        }
       }
       void botScheduler.evaluatePostTurnBudget(managedBot.id).catch(() => {});
     }
@@ -3530,6 +3554,7 @@ export default function contribute(
     namingManager.forgetAgent(agent.id);
     usageLedger.forgetAgent(agent.id);
     botDelegation.handleAgentClosedOrArchived(agent.id, ctx?.paseo ?? latestPaseo);
+    void botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id).catch(() => {});
     void botRuntime
       .handleDispatchedAgentClosedOrArchived(agent.id, ctx?.paseo ?? latestPaseo)
       .catch(() => {});
@@ -3549,6 +3574,7 @@ export default function contribute(
       usageLedger.forgetAgent(agent.id);
       botRuntime.handleManagedAgentArchived(agent.id, archivedAt);
       botDelegation.handleAgentClosedOrArchived(agent.id, ctx?.paseo ?? latestPaseo);
+      void botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id).catch(() => {});
       void botRuntime
         .handleDispatchedAgentClosedOrArchived(agent.id, ctx?.paseo ?? latestPaseo)
         .catch(() => {});

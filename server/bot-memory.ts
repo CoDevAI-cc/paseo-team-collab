@@ -3,6 +3,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import { truncateCodePoints } from "../shared/turn-classifier.js";
 import {
   BOT_TASK_MAX_TREE_DEPTH,
   classifyMemoryRelPath,
@@ -44,6 +45,7 @@ import {
   type BotThreadKind,
   type BotThreadSummary,
   type BotThreadTitleSource,
+  type BotTriggerRunDelivery,
   type BotTriggerRunRecord,
   type BotTriggerRunStatus,
   type BotTriggerSource,
@@ -83,6 +85,44 @@ const DELEGATION_SELECT_COLS = `delegation_id, caller_agent_id, caller_workspace
 import { BotStore, normalizeArchiveMemoryRelPath } from "./bot-store.js";
 
 export type BotDispatchStatus = "running" | "completed" | "failed" | "aborted" | "closed";
+
+export type BotScheduleRunSettlementStatus =
+  | "queued"
+  | "completed"
+  | "failed"
+  | "needs_input"
+  | "waiting_permission"
+  | "canceled";
+
+export type { BotTriggerRunDelivery };
+
+export interface BotTriggerRunSettlementMeta {
+  threadId?: string | null;
+  threadTitle?: string | null;
+  agentId?: string | null;
+  delivery?: BotTriggerRunDelivery | null;
+  fallbackReason?: string | null;
+  settlementStatus?: BotScheduleRunSettlementStatus | null;
+  settledAt?: string | null;
+}
+
+export interface BotTrackedTriggerRunRow {
+  runId: string;
+  botId: string;
+  source: BotTriggerSource;
+  triggerId: string | null;
+  status: BotTriggerRunStatus;
+  summary: string;
+  threadId: string | null;
+  threadTitle: string | null;
+  agentId: string | null;
+  delivery: BotTriggerRunDelivery | null;
+  fallbackReason: string | null;
+  settlementStatus: BotScheduleRunSettlementStatus | null;
+  settledAt: string | null;
+  notifiedAt: string | null;
+  createdAt: string;
+}
 
 export interface BotDispatchRecord {
   dispatchId: string;
@@ -403,7 +443,14 @@ function mapEvolutionRow(row: BotEvolutionRow): BotEvolutionProposal {
   };
 }
 
-const BOT_MEMORY_SCHEMA_VERSION = 6;
+function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefined {
+  if (raw === "dedicated" || raw === "primary" || raw === "primary_fallback") {
+    return raw;
+  }
+  return undefined;
+}
+
+const BOT_MEMORY_SCHEMA_VERSION = 7;
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -500,6 +547,9 @@ export class BotMemoryStore {
         trigger_id TEXT,
         status TEXT NOT NULL,
         summary TEXT NOT NULL,
+        delivery TEXT,
+        fallback_reason TEXT,
+        task_id TEXT,
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_bot_trigger_runs_bot_created
@@ -732,6 +782,32 @@ export class BotMemoryStore {
         ON bot_trigger_runs(task_id) WHERE task_id IS NOT NULL;
     `);
 
+    let addedScheduleSettlementCols = false;
+    const scheduleSettlementCols: ReadonlyArray<readonly [string, string]> = [
+      ["delivery", "TEXT"],
+      ["fallback_reason", "TEXT"],
+      ["thread_id", "TEXT"],
+      ["thread_title", "TEXT"],
+      ["agent_id", "TEXT"],
+      ["settlement_status", "TEXT"],
+      ["settled_at", "TEXT"],
+      ["notified_at", "TEXT"],
+    ];
+    for (const [colName, colType] of scheduleSettlementCols) {
+      if (!existingTriggerRunCols.has(colName)) {
+        this.db.exec(`ALTER TABLE bot_trigger_runs ADD COLUMN ${colName} ${colType}`);
+        addedScheduleSettlementCols = true;
+      }
+    }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_bot_trigger_runs_active_agent
+        ON bot_trigger_runs(agent_id)
+        WHERE settlement_status IS NOT NULL AND settled_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_trigger_runs_active_thread
+        ON bot_trigger_runs(thread_id)
+        WHERE settlement_status IS NOT NULL AND settled_at IS NULL;
+    `);
+
     const existingCols = new Set(
       (this.db.prepare(`PRAGMA table_info(bot_threads)`).all() as Array<{ name: string }>).map(
         (c) => c.name,
@@ -819,6 +895,7 @@ export class BotMemoryStore {
       addedKindCol ||
       addedMemDocScope ||
       addedTaskCols ||
+      addedScheduleSettlementCols ||
       currentUserVersion < BOT_MEMORY_SCHEMA_VERSION
     ) {
       this.db.exec("BEGIN IMMEDIATE");
@@ -2095,13 +2172,15 @@ export class BotMemoryStore {
     return { appended: true, relPath: saved.relPath };
   }
 
-  recordTriggerRun(record: BotTriggerRunRecord): void {
+  recordTriggerRun(record: BotTriggerRunRecord, meta?: BotTriggerRunSettlementMeta): void {
     if (this.closed) return;
+    const fallbackReason = record.fallbackReason ?? meta?.fallbackReason ?? null;
     this.db
       .prepare(
         `INSERT INTO bot_trigger_runs (
-           run_id, bot_id, source, trigger_id, status, summary, task_id, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+           run_id, bot_id, source, trigger_id, status, summary, delivery, fallback_reason,
+           task_id, created_at, thread_id, thread_title, agent_id, settlement_status, settled_at, notified_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       )
       .run(
         record.runId,
@@ -2109,9 +2188,16 @@ export class BotMemoryStore {
         record.source,
         record.triggerId ?? null,
         record.status,
-        record.summary.slice(0, 400),
+        truncateCodePoints(record.summary, 400),
+        record.delivery ?? meta?.delivery ?? null,
+        fallbackReason ? truncateCodePoints(fallbackReason, 400) : null,
         record.taskId ?? null,
         record.createdAt,
+        meta?.threadId ?? null,
+        meta?.threadTitle ?? null,
+        meta?.agentId ?? null,
+        meta?.settlementStatus ?? null,
+        meta?.settledAt ?? null,
       );
 
     this.db
@@ -2120,7 +2206,7 @@ export class BotMemoryStore {
          WHERE bot_id = ? AND run_id NOT IN (
            SELECT run_id FROM bot_trigger_runs
            WHERE bot_id = ?
-           ORDER BY created_at DESC
+           ORDER BY created_at DESC, rowid DESC
            LIMIT 200
          )`,
       )
@@ -2134,12 +2220,323 @@ export class BotMemoryStore {
       .run(taskId?.trim() || null, runId.trim());
   }
 
+  private mapTrackedTriggerRunRow(row: Record<string, unknown>): BotTrackedTriggerRunRow {
+    const rawSettlement = typeof row.settlement_status === "string" ? row.settlement_status : null;
+    let settlementStatus: BotScheduleRunSettlementStatus | null = null;
+    if (
+      rawSettlement === "queued" ||
+      rawSettlement === "completed" ||
+      rawSettlement === "failed" ||
+      rawSettlement === "needs_input" ||
+      rawSettlement === "waiting_permission" ||
+      rawSettlement === "canceled"
+    ) {
+      settlementStatus = rawSettlement;
+    }
+    const delivery = parseTriggerRunDelivery(row.delivery) ?? null;
+    return {
+      runId: String(row.run_id ?? ""),
+      botId: String(row.bot_id ?? ""),
+      source: String(row.source ?? "schedule") as BotTriggerSource,
+      triggerId: typeof row.trigger_id === "string" ? row.trigger_id : null,
+      status: String(row.status ?? "queued") as BotTriggerRunStatus,
+      summary: String(row.summary ?? ""),
+      threadId: typeof row.thread_id === "string" ? row.thread_id : null,
+      threadTitle: typeof row.thread_title === "string" ? row.thread_title : null,
+      agentId: typeof row.agent_id === "string" ? row.agent_id : null,
+      delivery,
+      fallbackReason: typeof row.fallback_reason === "string" ? row.fallback_reason : null,
+      settlementStatus,
+      settledAt: typeof row.settled_at === "string" ? row.settled_at : null,
+      notifiedAt: typeof row.notified_at === "string" ? row.notified_at : null,
+      createdAt: String(row.created_at ?? ""),
+    };
+  }
+
+  getTriggerRunTracking(runId: string): BotTrackedTriggerRunRow | null {
+    if (this.closed || !runId.trim()) return null;
+    const row = this.db
+      .prepare(
+        `SELECT run_id, bot_id, source, trigger_id, status, summary,
+                thread_id, thread_title, agent_id, delivery, fallback_reason, settlement_status, settled_at, notified_at, created_at
+         FROM bot_trigger_runs
+         WHERE run_id = ?`,
+      )
+      .get(runId.trim()) as Record<string, unknown> | undefined;
+    return row ? this.mapTrackedTriggerRunRow(row) : null;
+  }
+
+  listActiveScheduleRunsByAgentId(
+    agentId: string,
+    sinceIso: string,
+    source?: "schedule" | "manual",
+  ): BotTrackedTriggerRunRow[] {
+    if (this.closed || !agentId.trim()) return [];
+    const rows = source
+      ? (this.db
+          .prepare(
+            `SELECT run_id, bot_id, source, trigger_id, status, summary,
+                    thread_id, thread_title, agent_id, delivery, fallback_reason, settlement_status, settled_at, notified_at, created_at
+             FROM bot_trigger_runs
+             WHERE agent_id = ?
+               AND settlement_status IS NOT NULL
+               AND settled_at IS NULL
+               AND source = ?
+               AND created_at > ?
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(agentId.trim(), source, sinceIso) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `SELECT run_id, bot_id, source, trigger_id, status, summary,
+                    thread_id, thread_title, agent_id, delivery, fallback_reason, settlement_status, settled_at, notified_at, created_at
+             FROM bot_trigger_runs
+             WHERE agent_id = ?
+               AND settlement_status IS NOT NULL
+               AND settled_at IS NULL
+               AND source IN ('schedule', 'manual')
+               AND created_at > ?
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(agentId.trim(), sinceIso) as Array<Record<string, unknown>>);
+    return rows.map((row) => this.mapTrackedTriggerRunRow(row));
+  }
+
+  listActiveScheduleRunsByThreadId(
+    threadId: string,
+    sinceIso: string,
+    source?: "schedule" | "manual",
+  ): BotTrackedTriggerRunRow[] {
+    if (this.closed || !threadId.trim()) return [];
+    const rows = source
+      ? (this.db
+          .prepare(
+            `SELECT run_id, bot_id, source, trigger_id, status, summary,
+                    thread_id, thread_title, agent_id, delivery, fallback_reason, settlement_status, settled_at, notified_at, created_at
+             FROM bot_trigger_runs
+             WHERE thread_id = ?
+               AND settlement_status IS NOT NULL
+               AND settled_at IS NULL
+               AND source = ?
+               AND created_at > ?
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(threadId.trim(), source, sinceIso) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `SELECT run_id, bot_id, source, trigger_id, status, summary,
+                    thread_id, thread_title, agent_id, delivery, fallback_reason, settlement_status, settled_at, notified_at, created_at
+             FROM bot_trigger_runs
+             WHERE thread_id = ?
+               AND settlement_status IS NOT NULL
+               AND settled_at IS NULL
+               AND source IN ('schedule', 'manual')
+               AND created_at > ?
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(threadId.trim(), sinceIso) as Array<Record<string, unknown>>);
+    return rows.map((row) => this.mapTrackedTriggerRunRow(row));
+  }
+
+  listActiveRunTargetsSince(
+    sinceIso: string,
+  ): Array<{ threadId: string | null; agentId: string | null }> {
+    if (this.closed) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT thread_id, agent_id
+         FROM bot_trigger_runs
+         WHERE settlement_status IS NOT NULL
+           AND settled_at IS NULL
+           AND source IN ('schedule', 'manual')
+           AND created_at > ?`,
+      )
+      .all(sinceIso) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      threadId: typeof row.thread_id === "string" ? row.thread_id : null,
+      agentId: typeof row.agent_id === "string" ? row.agent_id : null,
+    }));
+  }
+
+  hasActiveScheduleRunForThread(threadId: string, sinceIso: string): boolean {
+    if (this.closed || !threadId.trim()) return false;
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS found
+         FROM bot_trigger_runs
+         WHERE thread_id = ?
+           AND settlement_status IS NOT NULL
+           AND settled_at IS NULL
+           AND source IN ('schedule', 'manual')
+           AND created_at > ?
+         LIMIT 1`,
+      )
+      .get(threadId.trim(), sinceIso) as { found?: number } | undefined;
+    return Boolean(row?.found);
+  }
+
+  hasActiveScheduleRunForAgent(agentId: string, sinceIso: string): boolean {
+    if (this.closed || !agentId.trim()) return false;
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS found
+         FROM bot_trigger_runs
+         WHERE agent_id = ?
+           AND settlement_status IS NOT NULL
+           AND settled_at IS NULL
+           AND source IN ('schedule', 'manual')
+           AND created_at > ?
+         LIMIT 1`,
+      )
+      .get(agentId.trim(), sinceIso) as { found?: number } | undefined;
+    return Boolean(row?.found);
+  }
+
+  patchTriggerRunDispatch(
+    runId: string,
+    patch: {
+      threadId?: string | null;
+      threadTitle?: string | null;
+      agentId?: string | null;
+      delivery?: BotTriggerRunDelivery | null;
+      fallbackReason?: string | null;
+    },
+  ): void {
+    if (this.closed || !runId.trim()) return;
+    const sets: string[] = [];
+    const args: Array<string | null> = [];
+    if (patch.threadId !== undefined) {
+      sets.push("thread_id = ?");
+      args.push(patch.threadId);
+    }
+    if (patch.threadTitle !== undefined) {
+      sets.push("thread_title = ?");
+      args.push(patch.threadTitle);
+    }
+    if (patch.agentId !== undefined) {
+      sets.push("agent_id = ?");
+      args.push(patch.agentId);
+    }
+    if (patch.delivery !== undefined) {
+      sets.push("delivery = ?");
+      args.push(patch.delivery);
+    }
+    if (patch.fallbackReason !== undefined) {
+      sets.push("fallback_reason = ?");
+      args.push(patch.fallbackReason ? truncateCodePoints(patch.fallbackReason, 400) : null);
+    }
+    if (sets.length === 0) return;
+    args.push(runId.trim());
+    this.db.prepare(`UPDATE bot_trigger_runs SET ${sets.join(", ")} WHERE run_id = ?`).run(...args);
+  }
+
+  markTriggerRunDispatchFailed(
+    runId: string,
+    patch: {
+      summary: string;
+      settledAt: string;
+      threadId?: string | null;
+      threadTitle?: string | null;
+      agentId?: string | null;
+      delivery?: BotTriggerRunDelivery | null;
+      fallbackReason?: string | null;
+    },
+  ): boolean {
+    if (this.closed || !runId.trim()) return false;
+    const res = this.db
+      .prepare(
+        `UPDATE bot_trigger_runs
+         SET status = 'failed',
+             settlement_status = CASE WHEN settled_at IS NULL THEN 'failed' ELSE settlement_status END,
+             summary = CASE WHEN settled_at IS NULL THEN ? ELSE summary END,
+             settled_at = COALESCE(settled_at, ?),
+             thread_id = COALESCE(?, thread_id),
+             thread_title = COALESCE(?, thread_title),
+             agent_id = COALESCE(?, agent_id),
+             delivery = COALESCE(?, delivery),
+             fallback_reason = COALESCE(?, fallback_reason)
+         WHERE run_id = ?`,
+      )
+      .run(
+        truncateCodePoints(patch.summary, 400),
+        patch.settledAt,
+        patch.threadId ?? null,
+        patch.threadTitle ?? null,
+        patch.agentId ?? null,
+        patch.delivery ?? null,
+        patch.fallbackReason ? truncateCodePoints(patch.fallbackReason, 400) : null,
+        runId.trim(),
+      );
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  updateTriggerRunSettlement(
+    runId: string,
+    patch: {
+      settlementStatus: BotScheduleRunSettlementStatus;
+      summary?: string;
+      threadId?: string | null;
+      threadTitle?: string | null;
+      agentId?: string | null;
+      delivery?: BotTriggerRunDelivery | null;
+      settledAt?: string | null;
+    },
+  ): boolean {
+    if (this.closed || !runId.trim()) return false;
+    const sets: string[] = ["settlement_status = ?"];
+    const args: Array<string | null> = [patch.settlementStatus];
+    if (patch.summary !== undefined) {
+      sets.push("summary = ?");
+      args.push(truncateCodePoints(patch.summary, 400));
+    }
+    if (patch.threadId !== undefined) {
+      sets.push("thread_id = ?");
+      args.push(patch.threadId);
+    }
+    if (patch.threadTitle !== undefined) {
+      sets.push("thread_title = ?");
+      args.push(patch.threadTitle);
+    }
+    if (patch.agentId !== undefined) {
+      sets.push("agent_id = ?");
+      args.push(patch.agentId);
+    }
+    if (patch.delivery !== undefined) {
+      sets.push("delivery = ?");
+      args.push(patch.delivery);
+    }
+    if (patch.settledAt !== undefined) {
+      sets.push("settled_at = ?");
+      args.push(patch.settledAt);
+    }
+    args.push(runId.trim());
+    const res = this.db
+      .prepare(
+        `UPDATE bot_trigger_runs SET ${sets.join(", ")} WHERE run_id = ? AND settled_at IS NULL`,
+      )
+      .run(...args);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  claimTriggerRunNotification(runId: string, nowIso?: string): boolean {
+    if (this.closed || !runId.trim()) return false;
+    const claimedAt = nowIso?.trim() || new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE bot_trigger_runs
+         SET notified_at = ?
+         WHERE run_id = ? AND notified_at IS NULL`,
+      )
+      .run(claimedAt, runId.trim());
+    return Number(res.changes ?? 0) > 0;
+  }
+
   listTriggerRuns(botId: string, limit = 25): BotTriggerRunRecord[] {
     if (this.closed) return [];
     const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
     const rows = this.db
       .prepare(
-        `SELECT run_id, bot_id, source, trigger_id, status, summary, task_id, created_at
+        `SELECT run_id, bot_id, source, trigger_id, status, summary, delivery, fallback_reason, task_id, created_at
          FROM bot_trigger_runs
          WHERE bot_id = ?
          ORDER BY created_at DESC, rowid DESC
@@ -2152,20 +2549,27 @@ export class BotMemoryStore {
       trigger_id: string | null;
       status: string;
       summary: string;
+      delivery: string | null;
+      fallback_reason: string | null;
       task_id: string | null;
       created_at: string;
     }>;
 
-    return rows.map((row) => ({
-      runId: row.run_id,
-      botId: row.bot_id,
-      source: row.source as BotTriggerSource,
-      triggerId: row.trigger_id,
-      status: row.status as BotTriggerRunStatus,
-      summary: row.summary,
-      ...(row.task_id ? { taskId: row.task_id } : {}),
-      createdAt: row.created_at,
-    }));
+    return rows.map((row) => {
+      const delivery = parseTriggerRunDelivery(row.delivery);
+      return {
+        runId: row.run_id,
+        botId: row.bot_id,
+        source: row.source as BotTriggerSource,
+        triggerId: row.trigger_id,
+        status: row.status as BotTriggerRunStatus,
+        summary: row.summary,
+        ...(delivery ? { delivery } : {}),
+        ...(row.fallback_reason ? { fallbackReason: row.fallback_reason } : {}),
+        ...(row.task_id ? { taskId: row.task_id } : {}),
+        createdAt: row.created_at,
+      };
+    });
   }
 
   countAutoRunsSince(botId: string, sinceIso: string): number {
@@ -2543,7 +2947,7 @@ export class BotMemoryStore {
     const placeholders = botIds.map(() => "?").join(", ");
     const rows = this.db
       .prepare(
-        `SELECT run_id, bot_id, source, trigger_id, status, summary, task_id, created_at
+        `SELECT run_id, bot_id, source, trigger_id, status, summary, delivery, fallback_reason, task_id, created_at
          FROM bot_trigger_runs
          WHERE bot_id IN (${placeholders})
            AND source != 'delegation'
@@ -2558,20 +2962,27 @@ export class BotMemoryStore {
       trigger_id: string | null;
       status: string;
       summary: string;
+      delivery: string | null;
+      fallback_reason: string | null;
       task_id: string | null;
       created_at: string;
     }>;
 
-    return rows.map((row) => ({
-      runId: row.run_id,
-      botId: row.bot_id,
-      source: row.source as BotTriggerSource,
-      triggerId: row.trigger_id,
-      status: row.status as BotTriggerRunStatus,
-      summary: row.summary,
-      ...(row.task_id ? { taskId: row.task_id } : {}),
-      createdAt: row.created_at,
-    }));
+    return rows.map((row) => {
+      const delivery = parseTriggerRunDelivery(row.delivery);
+      return {
+        runId: row.run_id,
+        botId: row.bot_id,
+        source: row.source as BotTriggerSource,
+        triggerId: row.trigger_id,
+        status: row.status as BotTriggerRunStatus,
+        summary: row.summary,
+        ...(delivery ? { delivery } : {}),
+        ...(row.fallback_reason ? { fallbackReason: row.fallback_reason } : {}),
+        ...(row.task_id ? { taskId: row.task_id } : {}),
+        createdAt: row.created_at,
+      };
+    });
   }
 
   indexMemoryDoc(botId: string, relPath: string, content: string, updatedAt: string): void {
