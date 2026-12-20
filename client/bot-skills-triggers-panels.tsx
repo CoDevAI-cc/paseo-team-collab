@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from "react";
-import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
+import React, { useEffect, useMemo, useState } from "react";
+import { Platform, Pressable, StyleSheet, Switch, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
@@ -13,6 +13,7 @@ import {
   type BotGuardrailStatus,
   type BotSchedule,
   type BotScheduleKind,
+  type BotScheduleNotifySeverity,
   type BotScheduleThreadMode,
   type BotSkillSummary,
   type BotTriggerRunRecord,
@@ -25,6 +26,7 @@ import { AgentTextAssist } from "./agent-text-assist.js";
 import { BotEvolutionProposalsCard, enableBotPeriodicLearning } from "./bot-evolution-proposals.js";
 import type { TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
+import { setWebElementTitle } from "./web.js";
 
 export interface BotSkillsTriggersPanelsProps {
   activeTab: "skills" | "triggers";
@@ -42,6 +44,11 @@ export interface BotSkillsTriggersPanelsProps {
 }
 
 const TOOL_GROUPS: readonly BotBuiltinToolGroup[] = ["orchestration", "ops", "notify"];
+const SCHEDULE_NOTIFY_SEVERITIES: readonly BotScheduleNotifySeverity[] = [
+  "info",
+  "warning",
+  "urgent",
+];
 const WEBHOOK_PROVIDERS: readonly BotWebhookProvider[] = [
   "feishu",
   "dingtalk",
@@ -78,6 +85,21 @@ function getWritePolicyLabelKey(policy: BotWritePolicy) {
   if (policy === "confirm") return "bots.writePolicyConfirm" as const;
   if (policy === "safe-auto") return "bots.writePolicySafeAuto" as const;
   return "bots.writePolicyAuto" as const;
+}
+
+function getScheduleNotifySeverityLabelKey(severity: BotScheduleNotifySeverity) {
+  if (severity === "urgent") return "bots.scheduleNotifySeverityUrgent" as const;
+  if (severity === "warning") return "bots.scheduleNotifySeverityWarning" as const;
+  return "bots.scheduleNotifySeverityInfo" as const;
+}
+
+function getScheduleNotifySeverityColor(
+  severity: BotScheduleNotifySeverity,
+  theme: PluginTheme,
+): string {
+  if (severity === "urgent") return theme.colors.statusDanger;
+  if (severity === "warning") return theme.colors.statusWarning;
+  return theme.colors.accent;
 }
 
 function getRunStatusColor(status: BotTriggerRunStatus, theme: PluginTheme): string {
@@ -145,6 +167,9 @@ export function BotSkillsTriggersPanels({
   const [newSchedQuietStart, setNewSchedQuietStart] = useState("");
   const [newSchedQuietEnd, setNewSchedQuietEnd] = useState("");
   const [newSchedThreadMode, setNewSchedThreadMode] = useState<BotScheduleThreadMode>("dedicated");
+  const [newSchedNotifyMemberIds, setNewSchedNotifyMemberIds] = useState<string[]>([]);
+  const [newSchedNotifySeverity, setNewSchedNotifySeverity] =
+    useState<BotScheduleNotifySeverity>("info");
   const [newSchedPrompt, setNewSchedPrompt] = useState("");
   const [schedResetNonce, setSchedResetNonce] = useState(0);
   const [evtResetNonce, setEvtResetNonce] = useState(0);
@@ -165,6 +190,48 @@ export function BotSkillsTriggersPanels({
     setPlanGateEnabled(bot.planGateEnabled !== false);
     setAllowedProjectsInput(bot.guardrails.allowedProjectKeys.join(", "));
   }, [bot]);
+
+  useEffect(() => {
+    setNewSchedNotifyMemberIds([]);
+    setNewSchedNotifySeverity("info");
+  }, [bot.id]);
+
+  const memberNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const member of hostEntry.latestSnapshot?.members ?? []) {
+      map.set(member.id, member.name?.trim() || member.id);
+    }
+    return map;
+  }, [hostEntry.latestSnapshot?.members]);
+
+  const scheduleNotifyMemberChoices = useMemo(() => {
+    const byId = new Map<string, string>();
+    for (const member of hostEntry.latestSnapshot?.members ?? []) {
+      if (member.enabled === false && !newSchedNotifyMemberIds.includes(member.id)) {
+        continue;
+      }
+      const displayName = member.name?.trim() || member.id;
+      byId.set(member.id, `${displayName} (@${member.id})`);
+    }
+    for (const selectedId of newSchedNotifyMemberIds) {
+      if (!byId.has(selectedId)) {
+        byId.set(selectedId, `@${selectedId}`);
+      }
+    }
+    return Array.from(byId.entries()).map(([id, label]) => ({ id, label }));
+  }, [hostEntry.latestSnapshot?.members, newSchedNotifyMemberIds]);
+
+  const handleToggleScheduleNotifyMember = (memberId: string) => {
+    setNewSchedNotifyMemberIds((prev) => {
+      if (prev.includes(memberId)) {
+        return prev.filter((id) => id !== memberId);
+      }
+      if (prev.length >= 20) {
+        return prev;
+      }
+      return [...prev, memberId];
+    });
+  };
 
   const handleToggleToolGroup = async (group: BotBuiltinToolGroup) => {
     if (!canEdit || !actorMemberId || !hostEntry.updateBot) return;
@@ -407,6 +474,9 @@ export function BotSkillsTriggersPanels({
     if (!id || !name || !prompt) return;
 
     const existingSchedule = bot.schedules.find((s) => s.id === id);
+    const normalizedNotifyMemberIds = Array.from(
+      new Set(newSchedNotifyMemberIds.map((m) => m.trim()).filter((m) => m.length > 0)),
+    ).slice(0, 20);
     const entry: BotSchedule = {
       id,
       name,
@@ -418,6 +488,12 @@ export function BotSkillsTriggersPanels({
       ...(newSchedQuietStart.trim() ? { quietHoursStart: newSchedQuietStart.trim() } : {}),
       ...(newSchedQuietEnd.trim() ? { quietHoursEnd: newSchedQuietEnd.trim() } : {}),
       threadMode: newSchedThreadMode,
+      ...(normalizedNotifyMemberIds.length > 0
+        ? {
+            notifyMemberIds: normalizedNotifyMemberIds,
+            notifySeverity: newSchedNotifySeverity,
+          }
+        : {}),
       enabled: true,
     };
 
@@ -431,6 +507,8 @@ export function BotSkillsTriggersPanels({
       setNewSchedId("");
       setNewSchedName("");
       setNewSchedPrompt("");
+      setNewSchedNotifyMemberIds([]);
+      setNewSchedNotifySeverity("info");
       setSchedResetNonce((n) => n + 1);
       toast.show(t("bots.toastTriggerSaved"), { variant: "success" });
       await onRefreshBrain();
@@ -1595,6 +1673,21 @@ export function BotSkillsTriggersPanels({
                     : ""}
                   {` · ${(sched.threadMode ?? "dedicated") === "dedicated" ? t("bots.scheduleThreadDedicated") : t("bots.scheduleThreadPrimary")}`}
                 </Text>
+                {(sched.notifyMemberIds?.length ?? 0) > 0 ? (
+                  <Text
+                    numberOfLines={1}
+                    style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                  >
+                    {t("bots.scheduleNotifySummary", {
+                      targets: sched
+                        .notifyMemberIds!.map((id) => memberNameById.get(id) ?? id)
+                        .join(", "),
+                      severity: t(
+                        getScheduleNotifySeverityLabelKey(sched.notifySeverity ?? "info"),
+                      ),
+                    })}
+                  </Text>
+                ) : null}
               </View>
               {canEdit ? (
                 <View style={styles.rowActions}>
@@ -1780,6 +1873,92 @@ export function BotSkillsTriggersPanels({
                 },
               ]}
             />
+          </View>
+          <View style={styles.notifySection}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+              {t("bots.scheduleNotifyMembersLabel")}
+            </Text>
+            {scheduleNotifyMemberChoices.length === 0 ? (
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {t("bots.scheduleNotifyMembersEmpty")}
+              </Text>
+            ) : (
+              <View style={styles.chipRow}>
+                {scheduleNotifyMemberChoices.map((choice) => {
+                  const selected = newSchedNotifyMemberIds.includes(choice.id);
+                  return (
+                    <Pressable
+                      key={choice.id}
+                      accessibilityRole="button"
+                      accessibilityLabel={choice.label}
+                      accessibilityState={{ selected }}
+                      onPress={() => handleToggleScheduleNotifyMember(choice.id)}
+                      style={[
+                        styles.memberChipBtn,
+                        {
+                          backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0,
+                          borderColor: selected ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Icon
+                        name={selected ? "Check" : "UserCheck"}
+                        size={12}
+                        color={selected ? theme.colors.accent : theme.colors.foregroundMuted}
+                      />
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: selected ? theme.colors.foreground : theme.colors.foregroundMuted,
+                          fontSize: 11,
+                          fontWeight: selected ? "600" : "400",
+                        }}
+                      >
+                        {choice.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            )}
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+              {t("bots.scheduleNotifySeverityLabel")}
+            </Text>
+            <View style={styles.chipRow}>
+              {SCHEDULE_NOTIFY_SEVERITIES.map((sev) => {
+                const active = newSchedNotifySeverity === sev;
+                const sevColor = getScheduleNotifySeverityColor(sev, theme);
+                let textColor = theme.colors.foregroundMuted;
+                if (active) {
+                  textColor = sev === "info" ? theme.colors.foreground : sevColor;
+                }
+                return (
+                  <Pressable
+                    key={sev}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    onPress={() => setNewSchedNotifySeverity(sev)}
+                    style={[
+                      styles.chipBtn,
+                      {
+                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
+                        borderColor: active ? sevColor : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: textColor,
+                        fontSize: 11,
+                        fontWeight: active ? "600" : "400",
+                      }}
+                    >
+                      {t(getScheduleNotifySeverityLabelKey(sev))}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
           </View>
           <AgentTextAssist
             theme={theme}
@@ -2000,16 +2179,37 @@ export function BotSkillsTriggersPanels({
                 { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
               ]}
             >
-              <View style={styles.rowBetween}>
-                <Text
-                  style={{
-                    color: getRunStatusColor(run.status, theme),
-                    fontSize: 11,
-                    fontWeight: "600",
-                  }}
-                >
-                  {run.source} · {run.status}
-                </Text>
+              <View style={[styles.rowBetween, styles.runHeaderRow]}>
+                <View style={styles.runStatusRow}>
+                  <Text
+                    style={{
+                      color: getRunStatusColor(run.status, theme),
+                      fontSize: 11,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {run.source} · {run.status}
+                  </Text>
+                  {run.delivery === "primary_fallback" ? (
+                    <View
+                      ref={
+                        Platform.OS === "web"
+                          ? (node) => setWebElementTitle(node, run.fallbackReason)
+                          : undefined
+                      }
+                      testID={`bot-run-fallback-badge-${run.runId}`}
+                      accessibilityLabel={t("bots.deliveryPrimaryFallback")}
+                      {...(run.fallbackReason ? { accessibilityHint: run.fallbackReason } : {})}
+                      style={[styles.fallbackBadge, { borderColor: theme.colors.statusWarning }]}
+                    >
+                      <Text
+                        style={[styles.fallbackBadgeText, { color: theme.colors.statusWarning }]}
+                      >
+                        {t("bots.deliveryPrimaryFallback")}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
                   {run.createdAt.slice(0, 19).replace("T", " ")}
                 </Text>
@@ -2046,6 +2246,18 @@ const styles = StyleSheet.create({
     borderRadius: 7,
     borderWidth: 1,
   },
+  memberChipBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 7,
+    borderWidth: 1,
+  },
+  notifySection: {
+    gap: 6,
+  },
   list: {
     gap: 8,
   },
@@ -2073,6 +2285,27 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
+  },
+  runHeaderRow: {
+    flexWrap: "wrap",
+    rowGap: 4,
+  },
+  runStatusRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 1,
+  },
+  fallbackBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  fallbackBadgeText: {
+    fontSize: 10,
+    fontWeight: "600",
   },
   rowActions: {
     flexDirection: "row",

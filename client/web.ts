@@ -4923,3 +4923,21 @@ export function GraphEdgeSvgOverlay({
     }),
   );
 }
+
+export function setWebElementTitle(node: unknown, title?: string): void {
+  if (Platform.OS !== "web" || !node || typeof node !== "object") {
+    return;
+  }
+  const el = node as {
+    setAttribute?: (name: string, value: string) => void;
+    removeAttribute?: (name: string) => void;
+  };
+  if (typeof el.setAttribute !== "function") {
+    return;
+  }
+  if (title) {
+    el.setAttribute("title", title);
+  } else if (typeof el.removeAttribute === "function") {
+    el.removeAttribute("title");
+  }
+}

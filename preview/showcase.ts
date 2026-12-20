@@ -2010,12 +2010,25 @@ export const SHOWCASE_BOT_KNOWLEDGE_DOCS = [
 
 export const SHOWCASE_BOT_RUNS: BotTriggerRunRecord[] = [
   {
-    runId: "run_showcase_1",
+    runId: "run_showcase_fallback",
     botId: "release-conductor",
     source: "schedule",
     triggerId: "morning-release-check",
     status: "queued",
     summary: "Queued scheduled run 'Morning Release Check'",
+    delivery: "primary_fallback",
+    fallbackReason: "Provider quota exceeded",
+    createdAt: agoIso(12),
+  },
+  {
+    runId: "run_showcase_1",
+    botId: "release-conductor",
+    source: "schedule",
+    triggerId: "morning-release-check",
+    status: "queued",
+    summary:
+      "Scheduled run 'Morning Release Check' · completed: 2 PRs ready for release (notified @alice, @carol)",
+    delivery: "dedicated",
     createdAt: agoIso(25),
   },
   {
@@ -2073,6 +2086,9 @@ export const SHOWCASE_BOTS: BotRuntimeSummary[] = [
           prompt: "Summarize ready PRs across storefront and notify @team:release.",
           quietHoursStart: "22:00",
           quietHoursEnd: "08:00",
+          threadMode: "dedicated",
+          notifyMemberIds: ["alice", "carol"],
+          notifySeverity: "warning",
           enabled: true,
         },
       ],

@@ -116,7 +116,7 @@ Tasks SHALL reference `sourceThreadId` (Threads remain conversation containers),
 
 ### Requirement: Idle Auto-Reconciliation Nudge With Restart-Safe Deduplication
 
-When an `in_progress` task remains `pending_confirm` past `taskReconcileGraceMinutes` (default `10`, `0` disables) within a `24h` lookback window using only trusted terminal timestamps (never `link.createdAt`), and the owner bot is idle, outside quiet hours, unpaused, and not awaiting user reply, `BotScheduler` SHALL send one batched reminder per `(botId, targetThreadId)` using atomic SQLite fingerprint claiming (`bots.sqlite` `v7`).
+When an `in_progress` task remains `pending_confirm` past `taskReconcileGraceMinutes` (default `10`, `0` disables) within a `24h` lookback window using only trusted terminal timestamps (never `link.createdAt`), and the owner bot is idle, outside quiet hours, unpaused, and not awaiting user reply, `BotScheduler` SHALL send one batched reminder per `(botId, targetThreadId)` using atomic SQLite fingerprint claiming (`bots.sqlite` `v8`).
 
 #### Scenario: Same terminal batch nudges once across ticks and daemon restarts
 

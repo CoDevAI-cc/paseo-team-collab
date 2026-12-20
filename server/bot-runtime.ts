@@ -10,6 +10,7 @@ import {
   BotMemoryStore,
   type BotAttachedMcpSummary,
   type BotMemoryAccessContext,
+  type BotTrackedTriggerRunRow,
 } from "./bot-memory.js";
 import { probeMcpServer, type ProviderMcpServerConfig } from "./bot-mcp-probe.js";
 import type { BotNotifier } from "./bot-notifier.js";
@@ -17,7 +18,11 @@ import type { BotScheduler } from "./bot-scheduler.js";
 import { resolveBotSkills } from "./bot-skills.js";
 import { createBotTaskTools } from "./bot-task-tools.js";
 import type { BotTaskService } from "./bot-task-service.js";
-import { createBotBuiltinTools } from "./bot-tools.js";
+import {
+  assertValidScheduleNotifyMemberIds,
+  createBotBuiltinTools,
+  sameNotifyMemberIds,
+} from "./bot-tools.js";
 import type {
   AddWorkspaceHandoffAnnotationInput,
   AddWorkspaceHandoffAnnotationOutput,
@@ -29,6 +34,7 @@ import type { UsageLedger } from "./usage-ledger.js";
 
 type PaseoApi = PluginHookContext["paseo"];
 import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
+import { redactSecrets, truncateCodePoints } from "../shared/turn-classifier.js";
 import {
   BOT_ID_PATTERN,
   canMemberEditBot,
@@ -49,6 +55,7 @@ import {
   makeBotDockKey,
   parseManagedBotMetadata,
   parsePrimaryBotDockKey,
+  pickPrimaryBotThreadId,
   refreshLegacyLearningSchedule,
   resolveBotAgentModeCandidates,
   resolveBotThreadKind,
@@ -73,6 +80,8 @@ import {
   type BotSchedule,
   type BotThreadSummary,
   type BotThreadTitleSource,
+  type BotTriggerRunDelivery,
+  type BotTriggerSource,
   type TeamCollabBotsAvatarUploadInput,
   type TeamCollabBotsBrainReadOutput,
   type TeamCollabBotsBrainSaveInput,
@@ -127,6 +136,152 @@ export interface PrimaryPersonalBotChangeEvent {
   primaryBotKey: string | null;
   updatedAt: string;
   clearedBotKey: string | null;
+}
+
+export type ScheduledRunSettlementStatus =
+  | "completed"
+  | "failed"
+  | "needs_input"
+  | "waiting_permission"
+  | "canceled";
+
+const SCHEDULE_RUN_ACTIVE_WINDOW_MS = 24 * 60 * 60_000;
+
+export interface ParsedTriggerPromptTag {
+  kind: "scheduled" | "manual";
+  name: string | null;
+}
+
+export function parseLeadingTriggerPromptTag(trimmedPrompt: string): ParsedTriggerPromptTag | null {
+  if (!trimmedPrompt) {
+    return null;
+  }
+  // Keep index-0 strict so Branch A `[Scheduled: <name>] [FALLBACK · ...]` keeps matching
+  // while `[from @user] [Scheduled: ...]` or arbitrary leading prefixes are rejected.
+  const scheduledMatch = /^\[Scheduled:\s*([^\]]+)\]/.exec(trimmedPrompt);
+  if (scheduledMatch?.[1]) {
+    const name = scheduledMatch[1].trim();
+    if (name) {
+      return { kind: "scheduled", name };
+    }
+  }
+  // Manual runs sent on team-scoped bots are prefixed by formatBotTeamAttributedMessage.
+  const manualBody = trimmedPrompt.replace(/^\[from @[^\]]+\]\s+/, "");
+  const namedManualMatch = /^\[Manual Run ·\s*([^\]]+)\]/.exec(manualBody);
+  if (namedManualMatch?.[1]) {
+    const name = namedManualMatch[1].trim();
+    if (name) {
+      return { kind: "manual", name };
+    }
+  }
+  if (/^\[Manual Run\](?:\s|$)/.test(manualBody)) {
+    return { kind: "manual", name: null };
+  }
+  return null;
+}
+
+export function formatSettledTriggerRunSummary(
+  scheduleName: string,
+  status: ScheduledRunSettlementStatus,
+  detail?: string | null,
+  source: BotTriggerSource = "schedule",
+): string {
+  const cleaned = detail ? redactSecrets(detail).replace(/\s+/g, " ").trim() : "";
+  const label = source === "manual" ? "Manual run" : "Scheduled run";
+  const prefix = `${label} '${scheduleName}' · ${status}`;
+  return cleaned
+    ? truncateCodePoints(`${prefix}: ${cleaned}`, 400)
+    : truncateCodePoints(prefix, 400);
+}
+
+function formatScheduledRunStatusLabel(status: ScheduledRunSettlementStatus): string {
+  switch (status) {
+    case "completed":
+      return "成功";
+    case "failed":
+      return "失败";
+    case "needs_input":
+      return "需介入";
+    case "waiting_permission":
+      return "等待权限";
+    case "canceled":
+      return "已取消";
+  }
+}
+
+function truncateWithEllipsis(text: string, maxCodePoints: number, maxUtf16Units: number): string {
+  if (maxCodePoints <= 0 || maxUtf16Units <= 0) {
+    return "";
+  }
+  const chars = Array.from(text);
+  if (chars.length <= maxCodePoints && text.length <= maxUtf16Units) {
+    return text;
+  }
+  const ellipsis = "...";
+  if (maxCodePoints <= ellipsis.length || maxUtf16Units <= ellipsis.length) {
+    const out: string[] = [];
+    let units = 0;
+    for (const ch of chars) {
+      if (out.length >= maxCodePoints || units + ch.length > maxUtf16Units) break;
+      out.push(ch);
+      units += ch.length;
+    }
+    return out.join("");
+  }
+  const out: string[] = [];
+  let units = 0;
+  const limitCp = maxCodePoints - ellipsis.length;
+  const limitUnits = maxUtf16Units - ellipsis.length;
+  for (const ch of chars) {
+    if (out.length >= limitCp || units + ch.length > limitUnits) break;
+    out.push(ch);
+    units += ch.length;
+  }
+  return `${out.join("")}${ellipsis}`;
+}
+
+function buildScheduledRunNotificationBody(params: {
+  rawSummary?: string | null;
+  fallbackLabel: string;
+  threadTitle?: string | null;
+  threadId?: string | null;
+  targetMemberIds: readonly string[];
+}): string {
+  const targetPrefixLen =
+    params.targetMemberIds.length > 0
+      ? params.targetMemberIds.map((id) => `@${id}`).join(" ").length + 3
+      : 0;
+  const bodyBudget = Math.max(0, 400 - targetPrefixLen);
+
+  const threadTitle = params.threadTitle?.trim() || "";
+  const threadId = params.threadId?.trim() || "";
+  let threadRef = "";
+  if (threadTitle && threadId) {
+    threadRef = `Thread: ${threadTitle} (${threadId})`;
+  } else if (threadTitle) {
+    threadRef = `Thread: ${threadTitle}`;
+  } else if (threadId) {
+    threadRef = `Thread: ${threadId}`;
+  }
+  if (threadRef.length > bodyBudget) {
+    threadRef = truncateWithEllipsis(threadRef, bodyBudget, bodyBudget);
+  }
+
+  const tailCost = threadRef ? threadRef.length + 1 : 0;
+  const summaryUtf16Budget = Math.max(0, bodyBudget - tailCost);
+  const summaryCodePointBudget = Math.min(300, summaryUtf16Budget);
+  const cleaned = params.rawSummary
+    ? redactSecrets(params.rawSummary).replace(/\s+/g, " ").trim()
+    : "";
+  const summary = truncateWithEllipsis(
+    cleaned || params.fallbackLabel,
+    summaryCodePointBudget,
+    summaryUtf16Budget,
+  );
+  if (!threadRef) {
+    return summary;
+  }
+  return summary ? `${summary}\n${threadRef}` : threadRef;
 }
 
 export interface BotRuntimeOptions {
@@ -334,6 +489,68 @@ const AUTOMATED_SEND_MARKER_TTL_MS = 30_000;
 const AUTOMATED_SEND_MARKER_PRUNE_MS = 60_000;
 export const DELEGATION_AUTO_STALE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
+export const DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON = "宿主不支持创建专属线程";
+
+export function formatScheduleFallbackReason(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const firstLine =
+    raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? "";
+  const withoutStack = firstLine.replace(
+    /\s+at\s+(?:(?:(?:async|new)\s+)?[^\s(]+\s+\([^)]*:\d+:\d+\)|(?:file:\/\/|\/|[A-Za-z]:[\\/])\S*:\d+:\d+)[\s\S]*$/,
+    "",
+  );
+  const cleaned = redactSecrets(withoutStack)
+    .replace(/file:\/\/\/[^\s'"`()[\]{},;<>]+/gi, "<path>")
+    .replace(
+      /(?<=^|[\s'"`([=,:])(?:[A-Za-z]:[\\/]|\\\\[A-Za-z0-9._-]+\\)[^\s'"`()[\]{},;<>:]+/g,
+      "<path>",
+    )
+    .replace(
+      /(?<=^|[\s'"`([=,:])(?:~\/(?:[A-Za-z0-9._~@+-]+\/)*|\/(?:[A-Za-z0-9._~@+-]+\/)+)[A-Za-z0-9._~@+-]*/g,
+      "<path>",
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) {
+    return "Unknown error";
+  }
+  return truncateCodePoints(cleaned, 200).trim();
+}
+
+export function applyScheduleFallbackPrefix(
+  text: string,
+  reason: string,
+  scheduleName?: string,
+): string {
+  const notice = `[FALLBACK · 专属线程创建失败，本次回落主线程: ${reason}]`;
+  if (scheduleName) {
+    for (const prefix of [`[Scheduled: ${scheduleName}]`, `[Manual Run · ${scheduleName}]`]) {
+      if (text.startsWith(`${prefix} `)) {
+        return `${prefix} ${notice} ${text.slice(prefix.length + 1)}`;
+      }
+      if (text === prefix) {
+        return `${prefix} ${notice}`;
+      }
+    }
+  }
+  const namedManualMatch = /^(\[Manual Run ·\s*[^\]]+\])(?:\s+(.*))?$/s.exec(text);
+  if (namedManualMatch?.[1]) {
+    const rest = namedManualMatch[2];
+    return rest ? `${namedManualMatch[1]} ${notice} ${rest}` : `${namedManualMatch[1]} ${notice}`;
+  }
+  const manualPrefix = "[Manual Run]";
+  if (text.startsWith(`${manualPrefix} `)) {
+    return `${manualPrefix} ${notice} ${text.slice(manualPrefix.length + 1)}`;
+  }
+  if (text === manualPrefix) {
+    return `${manualPrefix} ${notice}`;
+  }
+  return `${notice} ${text}`;
+}
+
 export class BotRuntime {
   private readonly botStore: BotStore;
   private readonly memoryStore: BotMemoryStore;
@@ -363,6 +580,9 @@ export class BotRuntime {
   ) => Promise<AddWorkspaceHandoffAnnotationOutput>;
   private readonly recentAutomatedSendAtByAgent = new Map<string, number>();
   private readonly inFlightDelegationThreadById = new Map<string, Promise<BotThreadSummary>>();
+  private readonly activeRunThreadIds = new Set<string>();
+  private readonly activeRunAgentIds = new Set<string>();
+  private activeRunTargetsHydrated = false;
   private beforeDeleteBotHook:
     | ((botId: string, paseo: PaseoApi | null | undefined) => void)
     | null = null;
@@ -430,8 +650,27 @@ export class BotRuntime {
   }
 
   private assertValidSchedules(
-    schedules?: ReadonlyArray<{ id: string; kind: string; cronExpr?: string; timezone?: string }>,
+    schedules?: ReadonlyArray<{
+      id: string;
+      kind: string;
+      cronExpr?: string;
+      timezone?: string;
+      notifyMemberIds?: readonly string[];
+    }>,
+    options?: {
+      existingSchedules?: ReadonlyArray<{ id: string; notifyMemberIds?: readonly string[] }>;
+      scope?: "personal" | "team";
+      existingScope?: "personal" | "team";
+      ownerMemberId?: string | null;
+    },
   ): void {
+    const roster = this.getRosterMembers();
+    const existingById = new Map((options?.existingSchedules ?? []).map((s) => [s.id, s]));
+    const transitioningToPersonal =
+      options?.scope === "personal" && options?.existingScope !== "personal";
+    const botContext = options?.scope
+      ? { scope: options.scope, ownerMemberId: options.ownerMemberId }
+      : undefined;
     for (const sched of schedules ?? []) {
       if (sched.kind === "cron") {
         const expr = sched.cronExpr?.trim() ?? "";
@@ -447,6 +686,15 @@ export class BotRuntime {
           );
         }
       }
+      const existingSched = existingById.get(sched.id);
+      if (
+        existingSched &&
+        !transitioningToPersonal &&
+        sameNotifyMemberIds(existingSched.notifyMemberIds, sched.notifyMemberIds)
+      ) {
+        continue;
+      }
+      assertValidScheduleNotifyMemberIds(sched.notifyMemberIds, roster, sched.id, botContext);
     }
   }
 
@@ -1345,7 +1593,9 @@ export class BotRuntime {
       }
 
       let resolvedThreadId: string | null = null;
-      if (kind === "schedule" && run.triggerId) {
+      if (run.delivery === "primary_fallback") {
+        resolvedThreadId = pickPrimaryBotThreadId(activeThreadsByBot.get(run.botId) ?? []) ?? null;
+      } else if (kind === "schedule" && run.triggerId) {
         const botThreads = activeThreadsByBot.get(run.botId) ?? [];
         const sched = bot?.schedules.find((s) => s.id === run.triggerId);
         const usesDedicated = !sched || (sched.threadMode ?? "dedicated") === "dedicated";
@@ -1370,6 +1620,8 @@ export class BotRuntime {
         kind,
         status: run.status,
         summary: run.summary,
+        ...(run.delivery ? { delivery: run.delivery } : {}),
+        ...(run.fallbackReason ? { fallbackReason: run.fallbackReason } : {}),
         at: run.createdAt,
         threadId: resolvedThreadId,
         triggerRunId: run.runId,
@@ -1419,7 +1671,10 @@ export class BotRuntime {
       throw new Error(`Bot '${botId}' already exists`);
     }
 
-    this.assertValidSchedules(input.schedules);
+    this.assertValidSchedules(input.schedules, {
+      scope: input.scope,
+      ownerMemberId: actorMemberId,
+    });
 
     const template = getBotStarterTemplate(input.templateId);
     const now = new Date().toISOString();
@@ -1556,7 +1811,16 @@ export class BotRuntime {
       throw new Error(`Bot '${input.botId}' not found`);
     }
     this.assertCanEdit(existing, input.actorMemberId);
-    this.assertValidSchedules(input.schedules);
+    const nextScope = input.scope ?? existing.scope;
+    const schedulesToValidate =
+      input.schedules ??
+      (nextScope === "personal" && existing.scope !== "personal" ? existing.schedules : undefined);
+    this.assertValidSchedules(schedulesToValidate, {
+      existingSchedules: existing.schedules,
+      scope: nextScope,
+      existingScope: existing.scope,
+      ownerMemberId: existing.ownerMemberId,
+    });
 
     this.saveBotSecretsMap(input.inlineSecretValues, `bot:${existing.id}:`);
 
@@ -1564,7 +1828,6 @@ export class BotRuntime {
       this.botStore.saveAvatarDataUri(existing.id, null);
     }
 
-    const nextScope = input.scope ?? existing.scope;
     const candidateTeamSlug = input.teamSlug !== undefined ? input.teamSlug : existing.teamSlug;
     const nextTeamSlug = nextScope === "team" ? candidateTeamSlug : null;
     let nextIsPrimaryPersonalBot = false;
@@ -3318,12 +3581,107 @@ export class BotRuntime {
     }
   }
 
+  async resolveScheduleTargetThread(
+    bot: BotDefinition,
+    schedule: BotSchedule,
+    paseo: PaseoApi,
+  ): Promise<{
+    thread: BotThreadSummary;
+    delivery: BotTriggerRunDelivery;
+    fallbackReason?: string;
+  }> {
+    const useDedicated = (schedule.threadMode ?? "dedicated") === "dedicated";
+    if (useDedicated) {
+      try {
+        const thread = await this.ensureDedicatedScheduleThread(bot, schedule, paseo);
+        if (thread.isPrimary) {
+          const fallbackReason = DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON;
+          console.warn(
+            `[TeamCollab] Dedicated schedule thread returned primary thread for bot '${bot.id}' schedule '${schedule.name}' (${schedule.id}); marking as primary fallback: ${fallbackReason}`,
+          );
+          return { thread, delivery: "primary_fallback", fallbackReason };
+        }
+        return { thread, delivery: "dedicated" };
+      } catch (err) {
+        const fallbackReason = formatScheduleFallbackReason(err);
+        console.warn(
+          `[TeamCollab] Dedicated schedule thread creation failed for bot '${bot.id}' schedule '${schedule.name}' (${schedule.id}); falling back to primary thread: ${fallbackReason}`,
+        );
+        const fallback = await this.ensureThreadAgent({
+          bot,
+          actorMemberId: bot.ownerMemberId,
+          paseo,
+        });
+        return { thread: fallback, delivery: "primary_fallback", fallbackReason };
+      }
+    }
+    const thread = await this.ensureThreadAgent({
+      bot,
+      actorMemberId: bot.ownerMemberId,
+      paseo,
+    });
+    return { thread, delivery: "primary" };
+  }
+
+  async resolveManualRunTargetThread(
+    bot: BotDefinition,
+    schedule: BotSchedule | null,
+    actorMemberId: string | null | undefined,
+    paseo: PaseoApi,
+  ): Promise<{
+    thread: BotThreadSummary;
+    delivery: BotTriggerRunDelivery;
+    fallbackReason?: string;
+  }> {
+    if (schedule && (schedule.threadMode ?? "dedicated") === "dedicated") {
+      try {
+        const thread = await this.ensureDedicatedScheduleThread(bot, schedule, paseo);
+        if (thread.isPrimary) {
+          const fallbackReason = DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON;
+          console.warn(
+            `[TeamCollab] Dedicated schedule thread returned primary thread for bot '${bot.id}' schedule '${schedule.name}' (${schedule.id}); marking as primary fallback: ${fallbackReason}`,
+          );
+          return { thread, delivery: "primary_fallback", fallbackReason };
+        }
+        return { thread, delivery: "dedicated" };
+      } catch (err) {
+        const fallbackReason = formatScheduleFallbackReason(err);
+        console.warn(
+          `[TeamCollab] Dedicated schedule thread creation failed for bot '${bot.id}' schedule '${schedule.name}' (${schedule.id}); falling back to primary thread: ${fallbackReason}`,
+        );
+        const fallback = await this.ensureThreadAgent({
+          bot,
+          actorMemberId,
+          paseo,
+        });
+        return { thread: fallback, delivery: "primary_fallback", fallbackReason };
+      }
+    }
+    const thread = await this.ensureThreadAgent({
+      bot,
+      actorMemberId,
+      paseo,
+    });
+    return { thread, delivery: "primary" };
+  }
+
   async sendAutomatedMessage(
     botId: string,
     text: string,
     paseo: PaseoApi | null | undefined,
-    options?: { schedule?: BotSchedule; threadId?: string | null; strictThreadId?: boolean },
-  ): Promise<{ ok: boolean; threadId: string; agentId: string }> {
+    options?: {
+      schedule?: BotSchedule;
+      threadId?: string | null;
+      strictThreadId?: boolean;
+      alreadyPersisted?: boolean;
+    },
+  ): Promise<{
+    ok: boolean;
+    threadId: string;
+    agentId: string;
+    delivery?: BotTriggerRunDelivery;
+    fallbackReason?: string;
+  }> {
     const bot = this.botStore.getBot(botId);
     if (!bot) {
       throw new Error(`Bot '${botId}' not found`);
@@ -3336,6 +3694,9 @@ export class BotRuntime {
       options?.schedule !== undefined &&
       (options.schedule.threadMode ?? "dedicated") === "dedicated";
     let thread: BotThreadSummary;
+    let delivery: BotTriggerRunDelivery | undefined;
+    let fallbackReason: string | undefined;
+    let outboundText = text;
     if (options?.strictThreadId && options.threadId) {
       const matched = this.memoryStore
         .listThreads(bot.id)
@@ -3352,16 +3713,46 @@ export class BotRuntime {
         this.memoryStore.listThreads(bot.id).some((thr) => thr.threadId === options.threadId)
           ? options.threadId
           : undefined;
-      thread = useDedicated
-        ? await this.ensureDedicatedScheduleThread(bot, options.schedule!, paseo)
-        : await this.ensureThreadAgent({
+      if (useDedicated) {
+        try {
+          thread = await this.ensureDedicatedScheduleThread(bot, options.schedule!, paseo);
+          if (thread.isPrimary) {
+            fallbackReason = DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON;
+            console.warn(
+              `[TeamCollab] Dedicated schedule thread returned primary thread for bot '${bot.id}' schedule '${options.schedule!.name}' (${options.schedule!.id}); marking as primary fallback: ${fallbackReason}`,
+            );
+            delivery = "primary_fallback";
+            outboundText = applyScheduleFallbackPrefix(
+              text,
+              fallbackReason,
+              options.schedule!.name,
+            );
+          } else {
+            delivery = "dedicated";
+          }
+        } catch (err) {
+          fallbackReason = formatScheduleFallbackReason(err);
+          console.warn(
+            `[TeamCollab] Dedicated schedule thread creation failed for bot '${bot.id}' schedule '${options.schedule!.name}' (${options.schedule!.id}); falling back to primary thread: ${fallbackReason}`,
+          );
+          thread = await this.ensureThreadAgent({
             bot,
-            ...(requestedThreadId ? { requestedThreadId } : {}),
             actorMemberId: bot.ownerMemberId,
             paseo,
           });
+          delivery = "primary_fallback";
+          outboundText = applyScheduleFallbackPrefix(text, fallbackReason, options.schedule!.name);
+        }
+      } else {
+        thread = await this.ensureThreadAgent({
+          bot,
+          ...(requestedThreadId ? { requestedThreadId } : {}),
+          actorMemberId: bot.ownerMemberId,
+          paseo,
+        });
+      }
     }
-    await this.sendMarkedTextWithQueueFallback(thread.agentId, text, paseo);
+    await this.sendMarkedTextWithQueueFallback(thread.agentId, outboundText, paseo);
 
     const now = new Date().toISOString();
     this.memoryStore.clearThreadTurnStop(thread.threadId, now);
@@ -3369,6 +3760,8 @@ export class BotRuntime {
       ok: true,
       threadId: thread.threadId,
       agentId: thread.agentId,
+      ...(delivery ? { delivery } : {}),
+      ...(fallbackReason ? { fallbackReason } : {}),
     };
   }
 
@@ -3555,6 +3948,479 @@ export class BotRuntime {
           createdAt: nowIso,
         });
       }
+    }
+  }
+
+  private ensureActiveRunTargetsHydrated(nowMs: number): void {
+    if (this.activeRunTargetsHydrated) {
+      return;
+    }
+    const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
+    const targets = this.memoryStore.listActiveRunTargetsSince(sinceIso);
+    for (const target of targets) {
+      const threadId = target.threadId?.trim();
+      if (threadId) {
+        this.activeRunThreadIds.add(threadId);
+      }
+      const agentId = target.agentId?.trim();
+      if (agentId) {
+        this.activeRunAgentIds.add(agentId);
+      }
+    }
+    this.activeRunTargetsHydrated = true;
+  }
+
+  registerActiveRunTarget(threadId?: string | null, agentId?: string | null): void {
+    const trimmedThread = threadId?.trim();
+    if (trimmedThread) {
+      this.activeRunThreadIds.add(trimmedThread);
+    }
+    const trimmedAgent = agentId?.trim();
+    if (trimmedAgent) {
+      this.activeRunAgentIds.add(trimmedAgent);
+    }
+  }
+
+  refreshActiveRunTarget(
+    threadId?: string | null,
+    agentId?: string | null,
+    nowMs: number = Date.now(),
+  ): void {
+    const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
+    const trimmedThread = threadId?.trim();
+    if (trimmedThread) {
+      if (this.memoryStore.hasActiveScheduleRunForThread(trimmedThread, sinceIso)) {
+        this.activeRunThreadIds.add(trimmedThread);
+      } else {
+        this.activeRunThreadIds.delete(trimmedThread);
+      }
+    }
+    const trimmedAgent = agentId?.trim();
+    if (trimmedAgent) {
+      if (this.memoryStore.hasActiveScheduleRunForAgent(trimmedAgent, sinceIso)) {
+        this.activeRunAgentIds.add(trimmedAgent);
+      } else {
+        this.activeRunAgentIds.delete(trimmedAgent);
+      }
+    }
+  }
+
+  private hasActiveRunTarget(
+    threadId: string | null,
+    agentId: string | null,
+    nowMs: number,
+  ): boolean {
+    this.ensureActiveRunTargetsHydrated(nowMs);
+    return Boolean(
+      (threadId && this.activeRunThreadIds.has(threadId)) ||
+      (agentId && this.activeRunAgentIds.has(agentId)),
+    );
+  }
+
+  async settleScheduledRun(params: {
+    runId: string;
+    botId: string;
+    scheduleId: string;
+    scheduleName?: string | null;
+    source: BotTriggerSource;
+    status: ScheduledRunSettlementStatus;
+    resultSummary?: string | null;
+    errorMessage?: string | null;
+    threadId?: string | null;
+    threadTitle?: string | null;
+    agentId?: string | null;
+    alreadyPersisted?: boolean;
+    nowMs?: number;
+  }): Promise<{ notified: boolean }> {
+    if ((params.source !== "schedule" && params.source !== "manual") || !params.runId.trim()) {
+      return { notified: false };
+    }
+    const nowMs = params.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const isTerminal = params.status !== "waiting_permission";
+    const existingRun = this.memoryStore.getTriggerRunTracking(params.runId);
+    const bot = this.botStore.getBot(params.botId);
+    const schedule = bot?.schedules.find((s) => s.id === params.scheduleId);
+    const scheduleName = schedule?.name?.trim() || params.scheduleName?.trim() || params.scheduleId;
+    let resolvedThreadId = params.threadId?.trim() || existingRun?.threadId || null;
+    if (!resolvedThreadId && (schedule?.threadMode ?? "dedicated") === "dedicated") {
+      const deterministicId = computeDedicatedScheduleThreadId(params.botId, params.scheduleId);
+      resolvedThreadId = this.memoryStore.getThread(deterministicId)?.threadId ?? null;
+    }
+    const thread = resolvedThreadId ? this.memoryStore.getThread(resolvedThreadId) : null;
+    const resolvedThreadTitle =
+      params.threadTitle?.trim() || thread?.title?.trim() || existingRun?.threadTitle || null;
+    const resolvedAgentId =
+      params.agentId?.trim() || existingRun?.agentId || thread?.agentId || null;
+    const rawSummary =
+      params.status === "failed"
+        ? params.errorMessage?.trim() || params.resultSummary?.trim() || null
+        : params.resultSummary?.trim() || params.errorMessage?.trim() || null;
+    const settledSummary = formatSettledTriggerRunSummary(
+      scheduleName,
+      params.status,
+      rawSummary,
+      params.source,
+    );
+
+    if (!params.alreadyPersisted) {
+      if (!existingRun) {
+        this.memoryStore.recordTriggerRun(
+          {
+            runId: params.runId,
+            botId: params.botId,
+            source: params.source,
+            triggerId: params.scheduleId,
+            status: params.status === "failed" ? "failed" : "queued",
+            summary: settledSummary,
+            createdAt: nowIso,
+          },
+          {
+            threadId: resolvedThreadId,
+            threadTitle: resolvedThreadTitle,
+            agentId: resolvedAgentId,
+            settlementStatus: params.status,
+            settledAt: isTerminal ? nowIso : null,
+          },
+        );
+      } else {
+        const updated = this.memoryStore.updateTriggerRunSettlement(params.runId, {
+          settlementStatus: params.status,
+          summary: settledSummary,
+          threadId: resolvedThreadId,
+          threadTitle: resolvedThreadTitle,
+          agentId: resolvedAgentId,
+          ...(isTerminal ? { settledAt: nowIso } : {}),
+        });
+        if (!updated) {
+          if (isTerminal) {
+            this.refreshActiveRunTarget(resolvedThreadId, resolvedAgentId, nowMs);
+          }
+          return { notified: false };
+        }
+      }
+    }
+
+    if (!isTerminal) {
+      this.registerActiveRunTarget(resolvedThreadId, resolvedAgentId);
+    } else {
+      this.refreshActiveRunTarget(resolvedThreadId, resolvedAgentId, nowMs);
+      if (
+        (existingRun?.threadId && existingRun.threadId !== resolvedThreadId) ||
+        (existingRun?.agentId && existingRun.agentId !== resolvedAgentId)
+      ) {
+        this.refreshActiveRunTarget(
+          existingRun?.threadId !== resolvedThreadId ? existingRun?.threadId : null,
+          existingRun?.agentId !== resolvedAgentId ? existingRun?.agentId : null,
+          nowMs,
+        );
+      }
+    }
+
+    if (!isTerminal || params.source !== "schedule") {
+      return { notified: false };
+    }
+
+    if (!bot || !schedule || !this.botNotifier) {
+      return { notified: false };
+    }
+    const enabledRosterIds = new Set(
+      this.getRosterMembers()
+        .filter((m) => m.enabled !== false)
+        .map((m) => m.id.trim())
+        .filter((id) => id.length > 0),
+    );
+    const targetMemberIds = Array.from(
+      new Set(
+        (schedule.notifyMemberIds ?? [])
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0 && enabledRosterIds.has(id)),
+      ),
+    ).slice(0, 20);
+    if (targetMemberIds.length === 0) {
+      return { notified: false };
+    }
+    if (!this.memoryStore.claimTriggerRunNotification(params.runId, nowIso)) {
+      return { notified: false };
+    }
+
+    const statusLabel = formatScheduledRunStatusLabel(params.status);
+    const title = truncateCodePoints(`「${scheduleName}」 · ${statusLabel}`, 120);
+    const body = buildScheduledRunNotificationBody({
+      rawSummary,
+      fallbackLabel: statusLabel,
+      threadTitle: resolvedThreadTitle,
+      threadId: resolvedThreadId,
+      targetMemberIds,
+    });
+    const severity = schedule.notifySeverity ?? "info";
+
+    let inAppSent = false;
+    let webhookCount = 0;
+    try {
+      const res = await this.botNotifier.notifyTeammates({
+        bot,
+        hostId: this.getHostId(),
+        title,
+        body,
+        severity,
+        targetMemberIds,
+        threadId: resolvedThreadId,
+      });
+      inAppSent = res.inAppSent;
+      webhookCount = res.webhookResults.length;
+      if (!inAppSent) {
+        console.warn(
+          `[TeamCollab] Scheduled run '${params.runId}' notification was not delivered in-app.`,
+        );
+      }
+    } catch (error) {
+      console.error(
+        `[TeamCollab] Failed to deliver scheduled run '${params.runId}' notification:`,
+        error,
+      );
+    }
+    try {
+      this.usageLedger?.recordAuditEvent({
+        timestamp: nowIso,
+        category: "handoff",
+        action: "bot.schedule.notify",
+        riskLevel: severity === "urgent" ? "medium" : "info",
+        actorSource: "system",
+        actorId: `bot:${bot.id}`,
+        actorName: bot.name,
+        summary: inAppSent
+          ? `Scheduled run '${params.runId}' (${scheduleName}) notified teammates: ${statusLabel}`
+          : `Scheduled run '${params.runId}' (${scheduleName}) skipped/failed to notify teammates: ${statusLabel}`,
+        detail: JSON.stringify({
+          runId: params.runId,
+          scheduleId: params.scheduleId,
+          status: params.status,
+          severity,
+          targetMemberIds,
+          inAppSent,
+          webhookCount,
+        }),
+      });
+    } catch {
+      // Ignore audit persistence failure
+    }
+    return { notified: inAppSent };
+  }
+
+  async handleScheduledRunTurnAfter(params: {
+    botId?: string | null;
+    botAgentId: string;
+    threadId?: string | null;
+    outcomeKind: string;
+    stopKind: string;
+    asksUser: boolean;
+    promptText?: string | null;
+    resultSummary?: string | null;
+    errorMessage?: string | null;
+    nowMs?: number;
+  }): Promise<{ settledRunId: string | null; notified: boolean }> {
+    const trimmedPrompt = typeof params.promptText === "string" ? params.promptText.trim() : "";
+    const trimmedThreadId = params.threadId?.trim() || "";
+    const trimmedAgentId = params.botAgentId.trim();
+    const nowMs = params.nowMs ?? Date.now();
+    const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
+    let matched: BotTrackedTriggerRunRow | null = null;
+    let matchedScheduleName: string | null = null;
+
+    if (!trimmedPrompt) {
+      if (!trimmedThreadId) {
+        return { settledRunId: null, notified: false };
+      }
+      this.ensureActiveRunTargetsHydrated(nowMs);
+      if (!this.activeRunThreadIds.has(trimmedThreadId)) {
+        return { settledRunId: null, notified: false };
+      }
+      const threadCandidates = this.memoryStore.listActiveScheduleRunsByThreadId(
+        trimmedThreadId,
+        sinceIso,
+      );
+      if (threadCandidates.length === 0) {
+        this.refreshActiveRunTarget(trimmedThreadId, null, nowMs);
+        return { settledRunId: null, notified: false };
+      }
+      const dedicatedCandidate =
+        threadCandidates.find(
+          (row) => row.threadId === trimmedThreadId && row.delivery === "dedicated",
+        ) ?? null;
+      if (!dedicatedCandidate || !dedicatedCandidate.triggerId) {
+        console.warn(
+          `[TeamCollab] Turn on thread '${trimmedThreadId}' missing promptText; refusing to claim non-dedicated active run(s).`,
+        );
+        return { settledRunId: null, notified: false };
+      }
+      matched = dedicatedCandidate;
+      matchedScheduleName =
+        this.botStore
+          .getBot(dedicatedCandidate.botId)
+          ?.schedules.find((s) => s.id === dedicatedCandidate.triggerId)
+          ?.name?.trim() || null;
+    } else {
+      const tag = parseLeadingTriggerPromptTag(trimmedPrompt);
+      if (!tag) {
+        return { settledRunId: null, notified: false };
+      }
+      if (!this.hasActiveRunTarget(trimmedThreadId || null, trimmedAgentId || null, nowMs)) {
+        return { settledRunId: null, notified: false };
+      }
+      const expectedSource: "schedule" | "manual" =
+        tag.kind === "scheduled" ? "schedule" : "manual";
+      const candidates: BotTrackedTriggerRunRow[] = [];
+      const seenRunIds = new Set<string>();
+      const addCandidates = (rows: readonly BotTrackedTriggerRunRow[]) => {
+        for (const row of rows) {
+          if (!seenRunIds.has(row.runId)) {
+            seenRunIds.add(row.runId);
+            candidates.push(row);
+          }
+        }
+      };
+      if (trimmedThreadId) {
+        addCandidates(
+          this.memoryStore.listActiveScheduleRunsByThreadId(
+            trimmedThreadId,
+            sinceIso,
+            expectedSource,
+          ),
+        );
+      }
+      addCandidates(
+        this.memoryStore.listActiveScheduleRunsByAgentId(
+          params.botAgentId,
+          sinceIso,
+          expectedSource,
+        ),
+      );
+      if (candidates.length === 0) {
+        this.refreshActiveRunTarget(trimmedThreadId || null, trimmedAgentId || null, nowMs);
+        return { settledRunId: null, notified: false };
+      }
+
+      for (const candidate of candidates) {
+        if (candidate.source !== expectedSource || !candidate.triggerId) {
+          continue;
+        }
+        if (tag.kind === "manual" && tag.name === null) {
+          if (candidate.triggerId === "manual") {
+            matched = candidate;
+            matchedScheduleName = "manual";
+            break;
+          }
+          continue;
+        }
+        const schedule = this.botStore
+          .getBot(candidate.botId)
+          ?.schedules.find((s) => s.id === candidate.triggerId);
+        const name = schedule?.name?.trim() ?? "";
+        if (name && name === tag.name) {
+          matched = candidate;
+          matchedScheduleName = name;
+          break;
+        }
+      }
+    }
+    if (!matched || !matched.triggerId) {
+      return { settledRunId: null, notified: false };
+    }
+    let status: ScheduledRunSettlementStatus = "failed";
+    if (params.asksUser || params.stopKind === "asks_user") {
+      status = "needs_input";
+    } else if (params.outcomeKind === "completed") {
+      status = "completed";
+    } else if (params.outcomeKind === "canceled") {
+      status = "canceled";
+    }
+    const res = await this.settleScheduledRun({
+      runId: matched.runId,
+      botId: matched.botId,
+      scheduleId: matched.triggerId,
+      scheduleName: matchedScheduleName,
+      source: matched.source,
+      status,
+      resultSummary: params.resultSummary,
+      errorMessage: params.errorMessage,
+      threadId: trimmedThreadId || matched.threadId,
+      threadTitle: matched.threadTitle,
+      agentId: params.botAgentId,
+      nowMs,
+    });
+    return { settledRunId: matched.runId, notified: res.notified };
+  }
+
+  async handleScheduledRunPermissionRequested(
+    botAgentId: string,
+    summary?: string | null,
+    nowMs: number = Date.now(),
+  ): Promise<{ settledRunId: string | null; notified: boolean }> {
+    const trimmedAgentId = botAgentId.trim();
+    if (!trimmedAgentId) {
+      return { settledRunId: null, notified: false };
+    }
+    this.ensureActiveRunTargetsHydrated(nowMs);
+    if (!this.activeRunAgentIds.has(trimmedAgentId)) {
+      return { settledRunId: null, notified: false };
+    }
+    const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
+    const active =
+      this.memoryStore.listActiveScheduleRunsByAgentId(trimmedAgentId, sinceIso)[0] ?? null;
+    if (!active || !active.triggerId) {
+      this.refreshActiveRunTarget(null, trimmedAgentId, nowMs);
+      return { settledRunId: null, notified: false };
+    }
+    const res = await this.settleScheduledRun({
+      runId: active.runId,
+      botId: active.botId,
+      scheduleId: active.triggerId,
+      source: active.source,
+      status: "waiting_permission",
+      resultSummary: summary ?? "Scheduled run is waiting for permission approval.",
+      threadId: active.threadId,
+      threadTitle: active.threadTitle,
+      agentId: trimmedAgentId,
+      nowMs,
+    });
+    return { settledRunId: active.runId, notified: res.notified };
+  }
+
+  async handleScheduledRunAgentClosedOrArchived(
+    botAgentId: string,
+    nowMs: number = Date.now(),
+  ): Promise<void> {
+    const trimmedAgentId = botAgentId.trim();
+    if (!trimmedAgentId) {
+      return;
+    }
+    this.ensureActiveRunTargetsHydrated(nowMs);
+    if (!this.activeRunAgentIds.has(trimmedAgentId)) {
+      return;
+    }
+    const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
+    const activeRuns = this.memoryStore.listActiveScheduleRunsByAgentId(trimmedAgentId, sinceIso);
+    if (activeRuns.length === 0) {
+      this.refreshActiveRunTarget(null, trimmedAgentId, nowMs);
+      return;
+    }
+    for (const run of activeRuns) {
+      if (!run.triggerId) {
+        continue;
+      }
+      await this.settleScheduledRun({
+        runId: run.runId,
+        botId: run.botId,
+        scheduleId: run.triggerId,
+        source: run.source,
+        status: "failed",
+        errorMessage: "Bot agent closed or archived before scheduled run completed.",
+        threadId: run.threadId,
+        threadTitle: run.threadTitle,
+        agentId: trimmedAgentId,
+        nowMs,
+      });
     }
   }
 
