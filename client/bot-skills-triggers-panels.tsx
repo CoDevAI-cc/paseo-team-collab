@@ -2022,9 +2022,6 @@ export function BotSkillsTriggersPanels({
                       testID={`bot-run-fallback-badge-${run.runId}`}
                       accessibilityLabel={t("bots.deliveryPrimaryFallback")}
                       {...(run.fallbackReason ? { accessibilityHint: run.fallbackReason } : {})}
-                      {...(Platform.OS === "web" && run.fallbackReason
-                        ? ({ title: run.fallbackReason } as Record<string, unknown>)
-                        : {})}
                       style={[styles.fallbackBadge, { borderColor: theme.colors.statusWarning }]}
                     >
                       <Text

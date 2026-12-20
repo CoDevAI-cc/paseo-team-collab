@@ -898,9 +898,6 @@ export function BotInboxSheet({
                               {...(act.fallbackReason
                                 ? { accessibilityHint: act.fallbackReason }
                                 : {})}
-                              {...(Platform.OS === "web" && act.fallbackReason
-                                ? ({ title: act.fallbackReason } as Record<string, unknown>)
-                                : {})}
                               style={[
                                 styles.statusBadge,
                                 { borderColor: theme.colors.statusWarning },

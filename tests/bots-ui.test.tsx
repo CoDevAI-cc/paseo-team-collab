@@ -2364,12 +2364,8 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
           expect(runFallbackBadges[0]!.props.accessibilityHint).toBe(fallbackReason);
 
           if (os === "web") {
-            expect(inboxFallbackBadges[0]!.props.title).toBe(fallbackReason);
-            expect(runFallbackBadges[0]!.props.title).toBe(fallbackReason);
             expect(setAttrSpy).toHaveBeenCalledWith("title", fallbackReason);
           } else {
-            expect(inboxFallbackBadges[0]!.props.title).toBeUndefined();
-            expect(runFallbackBadges[0]!.props.title).toBeUndefined();
             expect(setAttrSpy).not.toHaveBeenCalled();
             expect(collectNativeViolations(inboxRenderer!.root)).toEqual([]);
             expect(collectNativeViolations(triggersRenderer!.root)).toEqual([]);

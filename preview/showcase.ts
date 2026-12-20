@@ -2010,6 +2010,17 @@ export const SHOWCASE_BOT_KNOWLEDGE_DOCS = [
 
 export const SHOWCASE_BOT_RUNS: BotTriggerRunRecord[] = [
   {
+    runId: "run_showcase_fallback",
+    botId: "release-conductor",
+    source: "schedule",
+    triggerId: "morning-release-check",
+    status: "queued",
+    summary: "Queued scheduled run 'Morning Release Check'",
+    delivery: "primary_fallback",
+    fallbackReason: "Provider quota exceeded",
+    createdAt: agoIso(12),
+  },
+  {
     runId: "run_showcase_1",
     botId: "release-conductor",
     source: "schedule",
