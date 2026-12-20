@@ -39,3 +39,9 @@
 - [x] Update `preview/showcase.ts`, `docs/host-runtime-deltas.md`, `docs/team-bots-2026-architecture.md`, `docs/guide*.md`, `README*.md`, and `OVERVIEW*.md`.
 - [x] Run `npm run preview:verify` and refresh sanitized screenshots via `npm run screenshots` if needed.
 - [x] Run `openspec validate bot-task-hygiene-and-guardrails --strict`, `npm run check:agent`, and `npm run preview:verify`.
+
+## Review & Archive
+
+- [x] Resolve Round 1 Tier 2 review findings (3 HIGH, 2 MEDIUM, 2 LOW) with regression tests (commit `1a1768e`).
+- [x] Pass Round 2 independent dual-axis review (`b3484b2b`): **APPROVE** (0 CRITICAL/HIGH/MEDIUM/LOW).
+- [x] Archive OpenSpec change into living specs (`openspec archive bot-task-hygiene-and-guardrails -y`).
