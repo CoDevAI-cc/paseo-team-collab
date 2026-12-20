@@ -141,13 +141,48 @@ export type ScheduledRunSettlementStatus =
 
 const SCHEDULE_RUN_ACTIVE_WINDOW_MS = 24 * 60 * 60_000;
 
+export interface ParsedTriggerPromptTag {
+  kind: "scheduled" | "manual";
+  name: string | null;
+}
+
+export function parseLeadingTriggerPromptTag(trimmedPrompt: string): ParsedTriggerPromptTag | null {
+  if (!trimmedPrompt) {
+    return null;
+  }
+  // Keep index-0 strict so Branch A `[Scheduled: <name>] [FALLBACK · ...]` keeps matching
+  // while `[from @user] [Scheduled: ...]` or arbitrary leading prefixes are rejected.
+  const scheduledMatch = /^\[Scheduled:\s*([^\]]+)\]/.exec(trimmedPrompt);
+  if (scheduledMatch?.[1]) {
+    const name = scheduledMatch[1].trim();
+    if (name) {
+      return { kind: "scheduled", name };
+    }
+  }
+  // Manual runs sent on team-scoped bots are prefixed by formatBotTeamAttributedMessage.
+  const manualBody = trimmedPrompt.replace(/^\[from @[^\]]+\]\s+/, "");
+  const namedManualMatch = /^\[Manual Run ·\s*([^\]]+)\]/.exec(manualBody);
+  if (namedManualMatch?.[1]) {
+    const name = namedManualMatch[1].trim();
+    if (name) {
+      return { kind: "manual", name };
+    }
+  }
+  if (/^\[Manual Run\](?:\s|$)/.test(manualBody)) {
+    return { kind: "manual", name: null };
+  }
+  return null;
+}
+
 export function formatSettledTriggerRunSummary(
   scheduleName: string,
   status: ScheduledRunSettlementStatus,
   detail?: string | null,
+  source: BotTriggerSource = "schedule",
 ): string {
   const cleaned = detail ? redactSecrets(detail).replace(/\s+/g, " ").trim() : "";
-  const prefix = `Scheduled run '${scheduleName}' · ${status}`;
+  const label = source === "manual" ? "Manual run" : "Scheduled run";
+  const prefix = `${label} '${scheduleName}' · ${status}`;
   return cleaned
     ? truncateCodePoints(`${prefix}: ${cleaned}`, 400)
     : truncateCodePoints(prefix, 400);
@@ -3684,7 +3719,7 @@ export class BotRuntime {
     alreadyPersisted?: boolean;
     nowMs?: number;
   }): Promise<{ notified: boolean }> {
-    if (params.source !== "schedule" || !params.runId.trim()) {
+    if ((params.source !== "schedule" && params.source !== "manual") || !params.runId.trim()) {
       return { notified: false };
     }
     const nowMs = params.nowMs ?? Date.now();
@@ -3708,7 +3743,12 @@ export class BotRuntime {
       params.status === "failed"
         ? params.errorMessage?.trim() || params.resultSummary?.trim() || null
         : params.resultSummary?.trim() || params.errorMessage?.trim() || null;
-    const settledSummary = formatSettledTriggerRunSummary(scheduleName, params.status, rawSummary);
+    const settledSummary = formatSettledTriggerRunSummary(
+      scheduleName,
+      params.status,
+      rawSummary,
+      params.source,
+    );
 
     if (!params.alreadyPersisted) {
       if (!existingRun) {
@@ -3745,7 +3785,7 @@ export class BotRuntime {
       }
     }
 
-    if (!isTerminal) {
+    if (!isTerminal || params.source !== "schedule") {
       return { notified: false };
     }
 
@@ -3847,9 +3887,11 @@ export class BotRuntime {
     nowMs?: number;
   }): Promise<{ settledRunId: string | null; notified: boolean }> {
     const trimmedPrompt = typeof params.promptText === "string" ? params.promptText.trim() : "";
-    if (!trimmedPrompt) {
+    const tag = parseLeadingTriggerPromptTag(trimmedPrompt);
+    if (!tag) {
       return { settledRunId: null, notified: false };
     }
+    const expectedSource: "schedule" | "manual" = tag.kind === "scheduled" ? "schedule" : "manual";
     const nowMs = params.nowMs ?? Date.now();
     const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
     const candidates: BotTrackedTriggerRunRow[] = [];
@@ -3864,21 +3906,37 @@ export class BotRuntime {
     };
     const trimmedThreadId = params.threadId?.trim() || "";
     if (trimmedThreadId) {
-      addCandidates(this.memoryStore.listActiveScheduleRunsByThreadId(trimmedThreadId, sinceIso));
+      addCandidates(
+        this.memoryStore.listActiveScheduleRunsByThreadId(
+          trimmedThreadId,
+          sinceIso,
+          expectedSource,
+        ),
+      );
     }
-    addCandidates(this.memoryStore.listActiveScheduleRunsByAgentId(params.botAgentId, sinceIso));
+    addCandidates(
+      this.memoryStore.listActiveScheduleRunsByAgentId(params.botAgentId, sinceIso, expectedSource),
+    );
 
     let matched: BotTrackedTriggerRunRow | null = null;
     let matchedScheduleName: string | null = null;
     for (const candidate of candidates) {
-      if (!candidate.triggerId) {
+      if (candidate.source !== expectedSource || !candidate.triggerId) {
+        continue;
+      }
+      if (tag.kind === "manual" && tag.name === null) {
+        if (candidate.triggerId === "manual") {
+          matched = candidate;
+          matchedScheduleName = "manual";
+          break;
+        }
         continue;
       }
       const schedule = this.botStore
         .getBot(candidate.botId)
         ?.schedules.find((s) => s.id === candidate.triggerId);
       const name = schedule?.name?.trim() ?? "";
-      if (name && trimmedPrompt.startsWith(`[Scheduled: ${name}]`)) {
+      if (name && name === tag.name) {
         matched = candidate;
         matchedScheduleName = name;
         break;

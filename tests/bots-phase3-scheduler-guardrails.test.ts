@@ -1802,6 +1802,179 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(memoryStore.getTriggerRunTracking(betaRun.runId)?.settlementStatus).toBe("completed");
   });
 
+  it("separates manual run tags from scheduled runs, restores needs_input, and guards Branch A fallback prefix", async () => {
+    let createdAgentSeq = 0;
+    const sentByAgent = new Map<string, string[]>();
+    const tagPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => ({ id: `ag_tag_${++createdAgentSeq}` }),
+        list: async () => ({ entries: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            const list = sentByAgent.get(agentId) ?? [];
+            list.push(text);
+            sentByAgent.set(agentId, list);
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const notifySpy = vi.spyOn(botNotifier, "notifyTeammates");
+    const created = await runtime.createBot(
+      {
+        id: "tag-guard-bot",
+        name: "Tag Guard Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "daily-report",
+            name: "Daily Report",
+            kind: "interval",
+            intervalMinutes: 60,
+            prompt: "Summarize service status",
+            threadMode: "dedicated",
+            notifyMemberIds: ["jerry"],
+            notifySeverity: "warning",
+            enabled: true,
+          },
+        ],
+      },
+      tagPaseo,
+    );
+    const botId = created.summary.bot.id;
+    const t0 = new Date(2026, 11, 20, 10, 0, 0, 0).getTime();
+
+    // Restored: needs_input settlement notifies once with "需介入"
+    const [needsInputRun] = await scheduler.tick(tagPaseo, t0);
+    const trackedNeedsInput = memoryStore.getTriggerRunTracking(needsInputRun!.runId)!;
+    const needsInputRes = await runtime.handleScheduledRunTurnAfter({
+      botId,
+      botAgentId: trackedNeedsInput.agentId!,
+      threadId: trackedNeedsInput.threadId,
+      outcomeKind: "completed",
+      stopKind: "asks_user",
+      asksUser: true,
+      promptText: "[Scheduled: Daily Report] Summarize service status",
+      resultSummary: "Need approval for rollback",
+      nowMs: t0 + 1000,
+    });
+    expect(needsInputRes).toEqual({ settledRunId: needsInputRun!.runId, notified: true });
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    expect(notifySpy.mock.calls[0]![0].title).toBe("「Daily Report」 · 需介入");
+    expect(notifySpy.mock.calls[0]![0].body).toContain("Need approval for rollback");
+
+    // Concurrent manual run on the same thread while a scheduled run is unsettled
+    const t1 = t0 + 61 * 60_000;
+    const [schedRun] = await scheduler.tick(tagPaseo, t1);
+    const trackedSched = memoryStore.getTriggerRunTracking(schedRun!.runId)!;
+    const manualOut = await scheduler.triggerManualRun(
+      { botId, actorMemberId: "jerry", scheduleId: "daily-report" },
+      tagPaseo,
+      t1 + 500,
+    );
+    expect(manualOut.ok).toBe(true);
+    expect(manualOut.run.source).toBe("manual");
+    const trackedManual = memoryStore.getTriggerRunTracking(manualOut.run.runId)!;
+    expect(trackedManual.threadId).toBe(trackedSched.threadId);
+    expect(sentByAgent.get(trackedSched.agentId!)!.at(-1)).toBe(
+      "[from @jerry] [Manual Run · Daily Report] Summarize service status",
+    );
+
+    // Manual turn settles only the manual row with zero notifications; scheduled run stays queued
+    const manualSettle = await runtime.handleScheduledRunTurnAfter({
+      botId,
+      botAgentId: trackedManual.agentId!,
+      threadId: trackedManual.threadId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      promptText: "[from @jerry] [Manual Run · Daily Report] Summarize service status",
+      resultSummary: "Manual result",
+      nowMs: t1 + 1500,
+    });
+    expect(manualSettle).toEqual({ settledRunId: manualOut.run.runId, notified: false });
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    expect(memoryStore.getTriggerRunTracking(manualOut.run.runId)?.settlementStatus).toBe(
+      "completed",
+    );
+    expect(memoryStore.getTriggerRunTracking(manualOut.run.runId)?.settledAt).toBeTruthy();
+    expect(memoryStore.getTriggerRunTracking(manualOut.run.runId)?.notifiedAt).toBeNull();
+    expect(
+      memoryStore.listTriggerRuns(botId, 10).find((r) => r.runId === manualOut.run.runId)?.summary,
+    ).toContain("Manual run 'Daily Report' · completed: Manual result");
+    expect(memoryStore.getTriggerRunTracking(schedRun!.runId)?.settledAt).toBeNull();
+
+    // Branch A compatibility: non-leading [Scheduled:] stays rejected, leading [Scheduled:] [FALLBACK · ...] matches
+    expect(
+      await runtime.handleScheduledRunTurnAfter({
+        botId,
+        botAgentId: trackedSched.agentId!,
+        threadId: trackedSched.threadId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        promptText:
+          "[FALLBACK · 专属线程创建失败，本次回落主线程: timeout] [Scheduled: Daily Report] Summarize service status",
+        resultSummary: "Should not match",
+        nowMs: t1 + 2000,
+      }),
+    ).toEqual({ settledRunId: null, notified: false });
+    expect(
+      await runtime.handleScheduledRunTurnAfter({
+        botId,
+        botAgentId: trackedSched.agentId!,
+        threadId: trackedSched.threadId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        promptText: "[from @jerry] [Scheduled: Daily Report] Summarize service status",
+        resultSummary: "Should not match",
+        nowMs: t1 + 2100,
+      }),
+    ).toEqual({ settledRunId: null, notified: false });
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+
+    const fallbackSettle = await runtime.handleScheduledRunTurnAfter({
+      botId,
+      botAgentId: trackedSched.agentId!,
+      threadId: trackedSched.threadId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      promptText:
+        "[Scheduled: Daily Report] [FALLBACK · 专属线程创建失败，本次回落主线程: timeout] Summarize service status",
+      resultSummary: "Fallback scheduled ok",
+      nowMs: t1 + 3000,
+    });
+    expect(fallbackSettle).toEqual({ settledRunId: schedRun!.runId, notified: true });
+    expect(notifySpy).toHaveBeenCalledTimes(2);
+    expect(notifySpy.mock.calls[1]![0].body).toContain("Fallback scheduled ok");
+
+    // Direct source: "manual" settleScheduledRun never notifies
+    const manualDirect = await runtime.settleScheduledRun({
+      runId: "run_manual_direct",
+      botId,
+      scheduleId: "daily-report",
+      source: "manual",
+      status: "completed",
+      resultSummary: "Direct manual",
+      nowMs: t1 + 4000,
+    });
+    expect(manualDirect).toEqual({ notified: false });
+    expect(notifySpy).toHaveBeenCalledTimes(2);
+    expect(memoryStore.getTriggerRunTracking("run_manual_direct")?.notifiedAt).toBeNull();
+  });
+
   it("isolates handleScheduledRunTurnAfter exceptions inside agent.turn.after hook", async () => {
     const hookDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-hook-iso-"));
     const hookHandlers = new Map<

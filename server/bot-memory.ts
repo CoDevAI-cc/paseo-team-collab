@@ -2241,39 +2241,75 @@ export class BotMemoryStore {
     return row ? this.mapTrackedTriggerRunRow(row) : null;
   }
 
-  listActiveScheduleRunsByAgentId(agentId: string, sinceIso: string): BotTrackedTriggerRunRow[] {
+  listActiveScheduleRunsByAgentId(
+    agentId: string,
+    sinceIso: string,
+    source?: "schedule" | "manual",
+  ): BotTrackedTriggerRunRow[] {
     if (this.closed || !agentId.trim()) return [];
-    const rows = this.db
-      .prepare(
-        `SELECT run_id, bot_id, source, trigger_id, status, summary,
-                thread_id, thread_title, agent_id, settlement_status, settled_at, notified_at, created_at
-         FROM bot_trigger_runs
-         WHERE agent_id = ?
-           AND settlement_status IS NOT NULL
-           AND settled_at IS NULL
-           AND source = 'schedule'
-           AND created_at > ?
-         ORDER BY created_at ASC, rowid ASC`,
-      )
-      .all(agentId.trim(), sinceIso) as Array<Record<string, unknown>>;
+    const rows = source
+      ? (this.db
+          .prepare(
+            `SELECT run_id, bot_id, source, trigger_id, status, summary,
+                    thread_id, thread_title, agent_id, settlement_status, settled_at, notified_at, created_at
+             FROM bot_trigger_runs
+             WHERE agent_id = ?
+               AND settlement_status IS NOT NULL
+               AND settled_at IS NULL
+               AND source = ?
+               AND created_at > ?
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(agentId.trim(), source, sinceIso) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `SELECT run_id, bot_id, source, trigger_id, status, summary,
+                    thread_id, thread_title, agent_id, settlement_status, settled_at, notified_at, created_at
+             FROM bot_trigger_runs
+             WHERE agent_id = ?
+               AND settlement_status IS NOT NULL
+               AND settled_at IS NULL
+               AND source IN ('schedule', 'manual')
+               AND created_at > ?
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(agentId.trim(), sinceIso) as Array<Record<string, unknown>>);
     return rows.map((row) => this.mapTrackedTriggerRunRow(row));
   }
 
-  listActiveScheduleRunsByThreadId(threadId: string, sinceIso: string): BotTrackedTriggerRunRow[] {
+  listActiveScheduleRunsByThreadId(
+    threadId: string,
+    sinceIso: string,
+    source?: "schedule" | "manual",
+  ): BotTrackedTriggerRunRow[] {
     if (this.closed || !threadId.trim()) return [];
-    const rows = this.db
-      .prepare(
-        `SELECT run_id, bot_id, source, trigger_id, status, summary,
-                thread_id, thread_title, agent_id, settlement_status, settled_at, notified_at, created_at
-         FROM bot_trigger_runs
-         WHERE thread_id = ?
-           AND settlement_status IS NOT NULL
-           AND settled_at IS NULL
-           AND source = 'schedule'
-           AND created_at > ?
-         ORDER BY created_at ASC, rowid ASC`,
-      )
-      .all(threadId.trim(), sinceIso) as Array<Record<string, unknown>>;
+    const rows = source
+      ? (this.db
+          .prepare(
+            `SELECT run_id, bot_id, source, trigger_id, status, summary,
+                    thread_id, thread_title, agent_id, settlement_status, settled_at, notified_at, created_at
+             FROM bot_trigger_runs
+             WHERE thread_id = ?
+               AND settlement_status IS NOT NULL
+               AND settled_at IS NULL
+               AND source = ?
+               AND created_at > ?
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(threadId.trim(), source, sinceIso) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `SELECT run_id, bot_id, source, trigger_id, status, summary,
+                    thread_id, thread_title, agent_id, settlement_status, settled_at, notified_at, created_at
+             FROM bot_trigger_runs
+             WHERE thread_id = ?
+               AND settlement_status IS NOT NULL
+               AND settled_at IS NULL
+               AND source IN ('schedule', 'manual')
+               AND created_at > ?
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(threadId.trim(), sinceIso) as Array<Record<string, unknown>>);
     return rows.map((row) => this.mapTrackedTriggerRunRow(row));
   }
 

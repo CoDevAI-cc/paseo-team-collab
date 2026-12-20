@@ -769,7 +769,7 @@ export class BotScheduler {
     }
 
     const formatted = schedule
-      ? `[Scheduled: ${schedule.name}] ${rawPrompt}`
+      ? `[Manual Run · ${schedule.name}] ${rawPrompt}`
       : `[Manual Run] ${rawPrompt}`;
     let targetThreadId: string | undefined;
     if (schedule && (schedule.threadMode ?? "dedicated") === "dedicated") {
@@ -784,7 +784,7 @@ export class BotScheduler {
         // Fall back to active primary thread if dedicated creation fails
       }
     }
-    await this.botRuntime.sendMessage(
+    const sent = await this.botRuntime.sendMessage(
       {
         botId: bot.id,
         ...(targetThreadId ? { threadId: targetThreadId } : {}),
@@ -793,6 +793,7 @@ export class BotScheduler {
       },
       paseo,
     );
+    const threadTitle = this.memoryStore.getThread(sent.threadId)?.title ?? null;
 
     const rec: BotTriggerRunRecord = {
       runId: makeRunId(),
@@ -805,7 +806,13 @@ export class BotScheduler {
         : `Manually ran prompt (${rawPrompt.slice(0, 80)})`,
       createdAt: nowIso,
     };
-    this.memoryStore.recordTriggerRun(rec);
+    this.memoryStore.recordTriggerRun(rec, {
+      threadId: sent.threadId,
+      threadTitle,
+      agentId: sent.agentId,
+      settlementStatus: "queued",
+      settledAt: null,
+    });
     return { ok: true, run: rec };
   }
 
