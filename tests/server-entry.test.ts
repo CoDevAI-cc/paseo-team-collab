@@ -530,4 +530,101 @@ describe("index.server.ts entry point", () => {
     );
     ac.abort();
   });
+
+  it("reopens soft-archived bot threads on non-automated agent.turn.before while leaving paseo_archived closed", async () => {
+    const seedStore = new BotStore({ dataDir: tmpDir });
+    seedStore.upsertBot(
+      makeBotDefinition({
+        id: "turn-reopen-bot",
+        name: "Turn Reopen Bot",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+        primaryAgentId: "ag_turn_pri",
+      }),
+    );
+    const seedMemory = new BotMemoryStore(seedStore);
+    const ts = "2026-12-18T00:00:00.000Z";
+    seedMemory.upsertThread({
+      threadId: "thr_turn_pri",
+      botId: "turn-reopen-bot",
+      agentId: "ag_turn_pri",
+      title: "Primary",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+    });
+    seedMemory.upsertThread({
+      threadId: "thr_turn_completed",
+      botId: "turn-reopen-bot",
+      agentId: "ag_turn_completed",
+      title: "Completed Thread",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "tasks_completed",
+    });
+    seedMemory.upsertThread({
+      threadId: "thr_turn_dead",
+      botId: "turn-reopen-bot",
+      agentId: "ag_turn_dead",
+      title: "Dead Thread",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "paseo_archived",
+    });
+    seedMemory.close();
+
+    const mock = createMockServer();
+    teardown = contribute(mock.server, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+
+    const turnBeforeHook = mock.registeredHooks.get("agent.turn.before")?.[0];
+    expect(turnBeforeHook).toBeTypeOf("function");
+
+    await turnBeforeHook!(
+      {
+        agent: {
+          id: "ag_turn_completed",
+          title: "Completed Thread",
+          workspaceId: null,
+          parentAgentId: null,
+          provider: "codex/gpt-5",
+          cwd: tmpDir,
+          background: false,
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "turn-reopen-bot" },
+        },
+        turnId: "turn_reopen_1",
+      },
+      { paseo: {} },
+    );
+    await turnBeforeHook!(
+      {
+        agent: {
+          id: "ag_turn_dead",
+          title: "Dead Thread",
+          workspaceId: null,
+          parentAgentId: null,
+          provider: "codex/gpt-5",
+          cwd: tmpDir,
+          background: false,
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "turn-reopen-bot" },
+        },
+        turnId: "turn_dead_1",
+      },
+      { paseo: {} },
+    );
+
+    const verifyStore = new BotStore({ dataDir: tmpDir });
+    const verifyMemory = new BotMemoryStore(verifyStore);
+    expect(verifyMemory.getThread("thr_turn_completed")?.archivedAt).toBeNull();
+    expect(verifyMemory.getThread("thr_turn_dead")?.archivedReason).toBe("paseo_archived");
+    verifyMemory.close();
+  });
 });

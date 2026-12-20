@@ -4,25 +4,25 @@
 
 ## Batch 1（Commit 1）：Shared 契约、Settings、SQLite 迁移与 Server 生命周期引擎
 
-- [ ] **契约与设置（`shared/`）**
+- [x] **契约与设置（`shared/`）**
   - `shared/bots.ts`：`BotThreadArchivedReasonSchema` 增 `"tasks_completed"`；`BotGuardrailsSchema` 增 `taskAutoArchiveHours`（nullable optional `0..720`）；`BotThreadSummarySchema` 增可选 `taskSummary`；新增 `resolveEffectiveTaskAutoArchiveHours` 与冷却/倒计时纯函数。
   - `shared/bot-tasks.ts`：新增 `BotThreadTaskBriefSchema`、`BotThreadAutoArchivePauseReasonSchema`、`BotThreadTaskSummarySchema`、`BotTaskThreadLifecycleStateSchema`、`BotTaskThreadBriefSchema`；`BotTaskRecordSchema` 增可选 `sourceThread` / `linkedThreads`。
   - `shared/bot-graph-model.ts`：`BotGraphTaskFlowNodeSchema` 增 `sourceThreadId` 与 `linkedThreads`（默认 `[]`）；按需调整 `computeTaskFlowCanvasLayout` 卡片高度预留。
   - `shared/settings.ts`：`TeamCollabSettingsSchema`、`DEFAULT_TEAM_COLLAB_SETTINGS` 与 `TeamCollabPoliciesSchema` 增 `botThreadTaskAutoArchiveHours`（默认 `24`，保持 `version: 1`）。
   - `shared/bot-contracts.ts` & `shared/contracts.ts`：`teamCollabBotsTaskUpdateRpc.input` 增 `sourceThreadId`（支持 `null` 显式解绑）；重导出新增类型。
-- [ ] **SQLite 存储与迁移（`server/bot-memory.ts`）**
+- [x] **SQLite 存储与迁移（`server/bot-memory.ts`）**
   - `BOT_MEMORY_SCHEMA_VERSION` 递增为 `8`，幂等创建 `idx_bot_threads_human_auto_archive` 部分索引；`mapBotThreadRow` 识别 `"tasks_completed"`。
   - 新增 `queryThreadTaskClosures`（400-ID 分块，2-SQL 递归防环 depth `<= 6` + 内存 BFS 去 N+1）。
   - 新增 `findHumanAutoArchiveCandidateThreads`、`archiveTaskCompletedThreadsBatch`（`BEGIN IMMEDIATE` 事务内重查闭包 + CAS）、`reopenSoftArchivedThread`（保护 `idx_bot_threads_single_primary`）。
   - 新增 `listActiveDelegationsByCallerAgentId`、`hasRunningDispatchForThread`。
   - 扩展 `updateTask` 原子处理 `sourceThreadId` 绑定/改绑/解绑及旧 `bot_task_links(kind='thread')` 清理。
-- [ ] **运行时、任务服务、工具与图谱服务（`server/` + `index.server.ts`）**
+- [x] **运行时、任务服务、工具与图谱服务（`server/` + `index.server.ts`）**
   - `server/bot-runtime.ts`：抽出统一 `getThreadAutoArchiveBlockReason` 并扩展 `isThreadSafeToAutoArchive`（6 类护栏 + 双向委派/派发校验）；新增 `sweepTaskCompletedHumanThreads`（`throwOnError` fail-closed）与 `reopenThreadIfSoftArchived`；修复 `ensureThreadAgent` 软归档存活复核与恢复；`evaluateThreadsAndRuntimeStatus` 与 `readBrain` 注入 `taskSummary`；支持读取 `botThreadTaskAutoArchiveHours`。
   - `server/bot-task-service.ts`：新增 `setThreadReopener`；实现 `buildThreadTaskSummaryMap` 与 `buildTaskThreadBriefsMap`（双轨：判定看全量，展示 fail-closed）；在创建/更新/链接/派发/委派/Hook 入口按 5×3 策略矩阵前置鉴权并触发恢复；处理 `sourceThreadId` 改绑/解绑及跨 Bot 换主清理。
   - `server/bot-task-tools.ts`：`bot_task_update` 增 `sourceThreadId` 透传。
   - `server/bot-graph-service.ts`：`getTaskFlow` 注入 fail-closed 过滤后的 `sourceThreadId` 与 `linkedThreads`。
   - `index.server.ts`：`getPolicies()` 透传 `botThreadTaskAutoArchiveHours`；注入 `setThreadReopener`；`BotScheduler.onTick` 接入 15 分钟节流 + 重入锁的 `sweepTaskCompletedHumanThreads`；`agent.turn.before` 对非自动化且非子代理的人类续发触发恢复。
-- [ ] **Batch 1 单测与验收**
+- [x] **Batch 1 单测与验收**
   - 更新/新增测试：`tests/settings-schema.test.ts`、`tests/bots-store-memory.test.ts`、`tests/bot-tasks-service.test.ts`、`tests/bot-graph-service.test.ts`、`tests/server-entry.test.ts`、`tests/bots-phase3-scheduler-guardrails.test.ts`（覆盖 `v7 -> v8` 幂等迁移、2-SQL 递归防环/超 6 层、跨 Bot 不可见后代防误关+脱敏、6 类护栏暂停、Sweep 异常 fail-closed 与 CAS、唯一主线程索引、5×3 恢复矩阵、改绑清理旧 `origin` 链接、`ensureThreadAgent` 与 `agent.turn.before` 恢复）。
   - 验收命令：`npm run check:fast` 与上述定向 Vitest 全绿。
 

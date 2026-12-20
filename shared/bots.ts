@@ -386,6 +386,9 @@ export type BotGuardrailStatus = z.infer<typeof BotGuardrailStatusSchema>;
 export const BotWritePolicySchema = z.enum(["confirm", "safe-auto", "auto"]);
 export type BotWritePolicy = z.infer<typeof BotWritePolicySchema>;
 
+export const DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS = 24 as const;
+export const MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS = 720 as const;
+
 export const BotGuardrailsSchema = z.object({
   dailyBudgetUsd: z.number().min(0).max(10000).catch(5).default(5),
   maxAutoRunsPerHour: z.number().int().min(1).max(120).catch(12).default(12),
@@ -396,6 +399,14 @@ export const BotGuardrailsSchema = z.object({
     .catch(() => [])
     .default(() => []),
   pausedByGuardrail: z.boolean().catch(false).default(false),
+  taskAutoArchiveHours: z
+    .number()
+    .int()
+    .min(0)
+    .max(MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS)
+    .nullable()
+    .catch(null)
+    .optional(),
 });
 export type BotGuardrails = z.infer<typeof BotGuardrailsSchema>;
 
@@ -492,8 +503,147 @@ export type BotThreadKind = z.infer<typeof BotThreadKindSchema>;
 export const BotThreadTitleSourceSchema = z.enum(["user", "auto", "default"]);
 export type BotThreadTitleSource = z.infer<typeof BotThreadTitleSourceSchema>;
 
-export const BotThreadArchivedReasonSchema = z.enum(["user", "paseo_archived", "auto_stale"]);
+export const BotThreadArchivedReasonSchema = z.enum([
+  "user",
+  "paseo_archived",
+  "auto_stale",
+  "tasks_completed",
+]);
 export type BotThreadArchivedReason = z.infer<typeof BotThreadArchivedReasonSchema>;
+
+export const BotThreadAutoArchivePauseReasonSchema = z.enum([
+  "running",
+  "waiting_on",
+  "pending_permission",
+  "requires_attention",
+  "active_delegation",
+  "asks_user",
+]);
+export type BotThreadAutoArchivePauseReason = z.infer<typeof BotThreadAutoArchivePauseReasonSchema>;
+
+export const BotThreadTaskBriefSchema = z.object({
+  taskId: z.string().trim().min(1).max(64),
+  title: z.string().min(1),
+  status: z.enum(["pending", "in_progress", "waiting", "blocked", "done", "cancelled"]),
+  ownerBotId: z.string().min(1),
+  isDirect: z.boolean().default(true),
+});
+export type BotThreadTaskBrief = z.infer<typeof BotThreadTaskBriefSchema>;
+
+export const BotThreadTaskSummarySchema = z.object({
+  totalCount: z.number().int().nonnegative().default(0),
+  activeCount: z.number().int().nonnegative().default(0),
+  terminalCount: z.number().int().nonnegative().default(0),
+  allTasksTerminal: z.boolean().default(false),
+  readyToArchive: z.boolean().default(false),
+  cooldownBaseAt: z.string().nullable().default(null),
+  cooldownHours: z.number().int().nonnegative().default(DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS),
+  autoArchiveAt: z.string().nullable().default(null),
+  autoArchivePausedReason: BotThreadAutoArchivePauseReasonSchema.nullable().default(null),
+  directTasks: z.array(BotThreadTaskBriefSchema).max(8).default([]),
+});
+export type BotThreadTaskSummary = z.infer<typeof BotThreadTaskSummarySchema>;
+
+export const BotTaskThreadLifecycleStateSchema = z.enum(["active", "ready_to_archive", "archived"]);
+export type BotTaskThreadLifecycleState = z.infer<typeof BotTaskThreadLifecycleStateSchema>;
+
+export const BotTaskThreadBriefSchema = z.object({
+  threadId: z.string().min(1),
+  botId: z.string().min(1),
+  title: z.string().min(1),
+  kind: BotThreadKindSchema.catch("human").default("human"),
+  isPrimary: z.boolean().default(false),
+  pinned: z.boolean().default(false),
+  lifecycleState: BotTaskThreadLifecycleStateSchema.catch("active").default("active"),
+  archivedAt: z.string().nullable().default(null),
+  archivedReason: BotThreadArchivedReasonSchema.nullable().optional().catch("user"),
+  autoArchiveAt: z.string().nullable().default(null),
+  relation: z.enum(["source", "link"]).default("source"),
+});
+export type BotTaskThreadBrief = z.infer<typeof BotTaskThreadBriefSchema>;
+
+export function resolveEffectiveTaskAutoArchiveHours(
+  guardrails: Pick<BotGuardrails, "taskAutoArchiveHours"> | null | undefined,
+  hostDefaultHours: number = DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
+): number {
+  const clampHours = (val: number): number =>
+    Math.max(0, Math.min(MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS, Math.trunc(val)));
+  const botOverride = guardrails?.taskAutoArchiveHours;
+  if (typeof botOverride === "number" && Number.isFinite(botOverride)) {
+    return clampHours(botOverride);
+  }
+  if (typeof hostDefaultHours === "number" && Number.isFinite(hostDefaultHours)) {
+    return clampHours(hostDefaultHours);
+  }
+  return DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS;
+}
+
+export function pickLaterIsoTimestamp(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): string | null {
+  const cleanA = typeof a === "string" && a.trim().length > 0 ? a.trim() : null;
+  const cleanB = typeof b === "string" && b.trim().length > 0 ? b.trim() : null;
+  if (!cleanA) return cleanB;
+  if (!cleanB) return cleanA;
+  const msA = Date.parse(cleanA);
+  const msB = Date.parse(cleanB);
+  if (Number.isFinite(msA) && Number.isFinite(msB)) {
+    return msB > msA ? cleanB : cleanA;
+  }
+  return cleanB > cleanA ? cleanB : cleanA;
+}
+
+export function computeThreadAutoArchiveAt(
+  cooldownBaseAt: string | null | undefined,
+  cooldownHours: number,
+): string | null {
+  if (!cooldownBaseAt || !Number.isFinite(cooldownHours) || cooldownHours <= 0) {
+    return null;
+  }
+  const baseMs = Date.parse(cooldownBaseAt);
+  if (!Number.isFinite(baseMs)) {
+    return null;
+  }
+  return new Date(baseMs + Math.trunc(cooldownHours) * 3_600_000).toISOString();
+}
+
+export function isThreadTaskCooldownElapsed(
+  cooldownBaseAt: string | null | undefined,
+  cooldownHours: number,
+  nowMs: number,
+): boolean {
+  if (!cooldownBaseAt || !Number.isFinite(cooldownHours) || cooldownHours <= 0) {
+    return false;
+  }
+  const baseMs = Date.parse(cooldownBaseAt);
+  if (!Number.isFinite(baseMs) || !Number.isFinite(nowMs)) {
+    return false;
+  }
+  return nowMs >= baseMs + Math.trunc(cooldownHours) * 3_600_000;
+}
+
+export function deriveBotTaskThreadLifecycleState(params: {
+  thread: Pick<
+    BotThreadSummary,
+    "archivedAt" | "isPrimary" | "pinnedAt" | "kind" | "threadId" | "title"
+  >;
+  allTasksTerminal: boolean;
+}): BotTaskThreadLifecycleState {
+  const { thread, allTasksTerminal } = params;
+  if (thread.archivedAt) {
+    return "archived";
+  }
+  if (
+    resolveBotThreadKind(thread) === "human" &&
+    !thread.isPrimary &&
+    !thread.pinnedAt &&
+    allTasksTerminal
+  ) {
+    return "ready_to_archive";
+  }
+  return "active";
+}
 
 export const BotThreadSummarySchema = z.object({
   threadId: z.string().min(1),
@@ -523,6 +673,7 @@ export const BotThreadSummarySchema = z.object({
   liveThinkingOptionId: z.string().nullable().optional(),
   liveModeId: z.string().nullable().optional(),
   liveAvailableModeIds: z.array(z.string()).nullable().optional(),
+  taskSummary: BotThreadTaskSummarySchema.nullable().optional(),
 });
 export type BotThreadSummary = z.infer<typeof BotThreadSummarySchema>;
 
@@ -2236,7 +2387,10 @@ export function groupAndSortBotThreads(
         const titleMatch = thr.title.toLowerCase().includes(needle);
         const creatorMatch = (thr.createdByMemberId ?? "").toLowerCase().includes(needle);
         const refMatch = (thr.sourceAgentRef ?? "").toLowerCase().includes(needle);
-        return titleMatch || creatorMatch || refMatch;
+        const taskMatch = (thr.taskSummary?.directTasks ?? []).some((t) =>
+          t.title.toLowerCase().includes(needle),
+        );
+        return titleMatch || creatorMatch || refMatch || taskMatch;
       })
     : active;
 

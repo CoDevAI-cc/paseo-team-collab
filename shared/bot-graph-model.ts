@@ -4,6 +4,7 @@ import {
   BotIdSchema,
   BotRuntimeStatusSchema,
   BotScopeSchema,
+  BotTaskThreadBriefSchema,
   DEFAULT_BOT_AVATAR,
 } from "./bots.js";
 import {
@@ -206,6 +207,8 @@ export const BotGraphTaskFlowNodeSchema = z.object({
   laneIndex: z.number().int().nonnegative().default(0),
   treeRowIndex: z.number().int().nonnegative().default(0),
   mountedAgents: z.array(BotGraphTopologyAgentSummarySchema).default([]),
+  sourceThreadId: z.string().trim().max(128).nullable().optional(),
+  linkedThreads: z.array(BotTaskThreadBriefSchema).optional(),
 });
 export type BotGraphTaskFlowNode = z.infer<typeof BotGraphTaskFlowNodeSchema>;
 

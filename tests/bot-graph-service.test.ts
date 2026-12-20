@@ -800,4 +800,137 @@ describe("Team Bots Phase 3: BotGraphService", () => {
     expect(childFlowNode.mountedAgents.some((a) => a.agentId === "ag_priv_grandchild")).toBe(false);
     expect(childFlowNode.mountedAgents.some((a) => a.agentId === "ag_arch_team")).toBe(true);
   });
+
+  it("populates sourceThreadId and visibility-filtered linkedThreads on getTaskFlow without adding Thread nodes", async () => {
+    const teamBot = makeTeamBot("bot-flow-team", "Flow Team", "alice");
+    const bobPriv = makeBotDefinition({
+      id: "bot-flow-bob-priv",
+      name: "Bob Private Flow",
+      scope: "personal",
+      ownerMemberId: "bob",
+      teamSlug: null,
+      primaryAgentId: "ag_bob_flow_priv",
+    });
+    botStore.upsertBot(teamBot);
+    botStore.upsertBot(bobPriv);
+
+    const ts = "2026-12-18T10:00:00.000Z";
+    memoryStore.upsertThread({
+      threadId: "thr_flow_ready",
+      botId: teamBot.id,
+      agentId: "ag_flow_ready",
+      title: "Release Cutover",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_flow_arch",
+      botId: teamBot.id,
+      agentId: "ag_flow_arch",
+      title: "Old Handoff",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "tasks_completed",
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_flow_priv",
+      botId: bobPriv.id,
+      agentId: "ag_flow_priv",
+      title: "Bob Secret Thread",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "bob",
+      createdAt: ts,
+      lastActivityAt: ts,
+    });
+
+    const root = memoryStore.createTask({
+      title: "Done flow root",
+      status: "done",
+      ownerBotId: teamBot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      sourceThreadId: "thr_flow_ready",
+      initialLinks: [
+        {
+          kind: "thread",
+          targetId: "thr_flow_ready",
+          hostId: "mac-studio-01",
+          targetBotId: teamBot.id,
+          relation: "origin",
+          label: "Release Cutover",
+        },
+        {
+          kind: "thread",
+          targetId: "thr_flow_arch",
+          hostId: "mac-studio-01",
+          targetBotId: teamBot.id,
+          relation: "observes",
+          label: "Old Handoff",
+        },
+        {
+          kind: "thread",
+          targetId: "thr_flow_priv",
+          hostId: "mac-studio-01",
+          targetBotId: bobPriv.id,
+          relation: "observes",
+          label: "Bob Secret Thread",
+        },
+      ],
+      eventActorKind: "member",
+      eventActorId: "alice",
+    });
+
+    const privTask = memoryStore.createTask({
+      title: "Private root with secret source",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      sourceThreadId: "thr_flow_priv",
+      eventActorKind: "member",
+      eventActorId: "alice",
+    });
+
+    const graphService = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [],
+    });
+
+    const flow = await graphService.getTaskFlow({
+      actorMemberId: "alice",
+      rootTaskId: root.taskId,
+    });
+    expect(flow.tasks).toHaveLength(1);
+    const node = flow.tasks[0]!;
+    expect(node.sourceThreadId).toBe("thr_flow_ready");
+    expect(node.linkedThreads?.map((t) => ({ id: t.threadId, state: t.lifecycleState }))).toEqual([
+      { id: "thr_flow_ready", state: "ready_to_archive" },
+      { id: "thr_flow_arch", state: "archived" },
+    ]);
+    // No standalone thread nodes or thread edges added
+    expect(flow.edges).toEqual([]);
+
+    // Invisible sourceThreadId is redacted to null (fail-closed)
+    const privFlow = await graphService.getTaskFlow({
+      actorMemberId: "alice",
+      rootTaskId: privTask.taskId,
+    });
+    expect(privFlow.tasks[0]?.sourceThreadId).toBeNull();
+    expect(privFlow.tasks[0]?.linkedThreads).toEqual([]);
+  });
 });

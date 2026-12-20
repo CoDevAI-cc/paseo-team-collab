@@ -161,7 +161,7 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
     name: "bot_task_update",
     title: "Update Bot Task",
     description:
-      "Update a task's status, details, dependencies, parent, owner, or deliverables. Pass explicit null to clear nullable fields like blockedReason, openspecRef, or parentTaskId.",
+      "Update a task's status, details, dependencies, parent, owner, bound thread, or deliverables. Pass explicit null to clear nullable fields like blockedReason, openspecRef, parentTaskId, or sourceThreadId.",
     input: z.object({
       taskId: BotTaskIdSchema,
       title: z.string().trim().min(1).max(160).optional(),
@@ -170,6 +170,7 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
       priority: BotTaskPrioritySchema.optional(),
       ownerBotId: BotIdSchema.optional(),
       parentTaskId: BotTaskIdSchema.nullable().optional(),
+      sourceThreadId: z.string().trim().min(1).max(128).nullable().optional(),
       dependsOn: z.array(BotTaskIdSchema).max(20).optional(),
       blockedReason: z.string().trim().max(500).nullable().optional(),
       openspecRef: z.string().trim().max(240).nullable().optional(),
@@ -187,6 +188,7 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
           priority: input.priority,
           ownerBotId: input.ownerBotId,
           parentTaskId: input.parentTaskId,
+          sourceThreadId: input.sourceThreadId,
           dependsOn: input.dependsOn,
           blockedReason: input.blockedReason,
           openspecRef: input.openspecRef,

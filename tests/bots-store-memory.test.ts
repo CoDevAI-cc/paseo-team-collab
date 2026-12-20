@@ -438,11 +438,11 @@ describe("BotStore and BotMemoryStore", () => {
 
       reopened.close();
 
-      // Verify PRAGMA user_version = 7 (Phase 1 primary thread unique constraint + Phase 2 task schema + schedule settlement columns)
+      // Verify PRAGMA user_version = 8 (Phase 1 primary thread + Phase 2 task schema + schedule settlement + human auto-archive index)
       const checkVerDb = new DatabaseSync(path.join(m2Store.botsRootDir, "bots.sqlite"));
       expect(
         (checkVerDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(7);
+      ).toBe(8);
       const triggerRunCols = (
         checkVerDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -558,7 +558,7 @@ describe("BotStore and BotMemoryStore", () => {
       const afterDb = new DatabaseSync(path.join(crashStore.botsRootDir, "bots.sqlite"));
       expect(
         (afterDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(7);
+      ).toBe(8);
       afterDb.close();
     } finally {
       fs.rmSync(crashDir, { recursive: true, force: true });
@@ -644,7 +644,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(7);
+      ).toBe(8);
       expect(() =>
         verifyDb
           .prepare(
@@ -869,10 +869,10 @@ describe("BotStore and BotMemoryStore", () => {
         expect.arrayContaining(["delivery", "fallback_reason"]),
       );
 
-      const verDb = new DatabaseSync(dbPath);
+      const verDb = new DatabaseSync(path.join(dbPath));
       expect(
         (verDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(7);
+      ).toBe(8);
       verDb.close();
 
       mem.recordTriggerRun({
@@ -953,5 +953,304 @@ describe("BotStore and BotMemoryStore", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("upgrades v7 -> v8 idempotently, accepts tasks_completed reason, and enforces idx_bot_threads_human_auto_archive", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-v7-v8-"));
+    try {
+      const s = new BotStore({ dataDir: dir });
+      fs.mkdirSync(s.botsRootDir, { recursive: true });
+      const dbPath = path.join(s.botsRootDir, "bots.sqlite");
+      const raw = new DatabaseSync(dbPath);
+      raw.exec(`
+        CREATE TABLE bot_threads (
+          thread_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL UNIQUE,
+          title TEXT NOT NULL,
+          is_primary INTEGER NOT NULL DEFAULT 0,
+          created_by_member_id TEXT,
+          created_at TEXT NOT NULL,
+          last_activity_at TEXT NOT NULL,
+          archived_at TEXT,
+          archived_reason TEXT,
+          last_turn_stop_kind TEXT,
+          last_turn_completed_at TEXT,
+          last_turn_asks_user INTEGER NOT NULL DEFAULT 0,
+          kind TEXT NOT NULL DEFAULT 'human',
+          source_agent_ref TEXT,
+          pinned_at TEXT,
+          title_source TEXT NOT NULL DEFAULT 'user',
+          delegation_settled_at TEXT
+        );
+        INSERT INTO bot_threads (
+          thread_id, bot_id, agent_id, title, is_primary, created_by_member_id,
+          created_at, last_activity_at, kind
+        ) VALUES (
+          'thr_v7_keep', 'bot-a', 'ag_v7_keep', 'Keep V7', 0, 'jerry',
+          '2026-12-10T00:00:00.000Z', '2026-12-10T01:00:00.000Z', 'human'
+        );
+        PRAGMA user_version = 7;
+      `);
+      raw.close();
+
+      const mem1 = new BotMemoryStore(s);
+      expect(mem1.getThread("thr_v7_keep")?.title).toBe("Keep V7");
+      mem1.close();
+
+      // Re-open to verify idempotency
+      const mem2 = new BotMemoryStore(s);
+      const thr = mem2.getThread("thr_v7_keep")!;
+      expect(
+        BotThreadSummarySchema.parse({ ...thr, archivedReason: "tasks_completed" }).archivedReason,
+      ).toBe("tasks_completed");
+      mem2.close();
+
+      const checkDb = new DatabaseSync(dbPath);
+      expect(
+        (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(8);
+      const indexes = (
+        checkDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'bot_threads'`,
+          )
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      expect(indexes).toContain("idx_bot_threads_human_auto_archive");
+      checkDb.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("computes cycle-safe task closures, re-verifies cooldown inside archive TX (TOCTOU), and respects single-primary on reopen", () => {
+    const oldTs = "2026-12-18T00:00:00.000Z";
+    const recentTs = "2026-12-19T23:00:00.000Z";
+    const nowMs = Date.parse("2026-12-20T00:00:00.000Z");
+
+    memoryStore.upsertThread({
+      threadId: "thr_pri",
+      botId: "bot-a",
+      agentId: "ag_pri",
+      title: "Primary",
+      isPrimary: true,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "jerry",
+      createdAt: oldTs,
+      lastActivityAt: oldTs,
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_zero",
+      botId: "bot-a",
+      agentId: "ag_zero",
+      title: "Zero Tasks",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "jerry",
+      createdAt: oldTs,
+      lastActivityAt: oldTs,
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_closed",
+      botId: "bot-a",
+      agentId: "ag_closed",
+      title: "Closed Tasks",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "jerry",
+      createdAt: oldTs,
+      lastActivityAt: oldTs,
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_toctou",
+      botId: "bot-a",
+      agentId: "ag_toctou",
+      title: "TOCTOU",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "jerry",
+      createdAt: oldTs,
+      lastActivityAt: oldTs,
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_cycle",
+      botId: "bot-a",
+      agentId: "ag_cycle",
+      title: "Cycle",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "jerry",
+      createdAt: oldTs,
+      lastActivityAt: oldTs,
+    });
+
+    const dbPath = path.join(store.botsRootDir, "bots.sqlite");
+    const rootTask = memoryStore.createTask({
+      title: "Root done",
+      status: "done",
+      ownerBotId: "bot-a",
+      requesterKind: "member",
+      requesterId: "jerry",
+      sourceThreadId: "thr_closed",
+      initialLinks: [
+        {
+          kind: "thread",
+          targetId: "thr_closed",
+          hostId: "m4",
+          targetBotId: "bot-a",
+          relation: "origin",
+          label: "Closed Tasks",
+        },
+      ],
+      eventActorKind: "member",
+      eventActorId: "jerry",
+    });
+    // Cross-bot grandchild via bot-b
+    const childTask = memoryStore.createTask({
+      parentTaskId: rootTask.taskId,
+      title: "Child done",
+      status: "done",
+      ownerBotId: "bot-b",
+      requesterKind: "bot",
+      requesterId: "bot:bot-a",
+      eventActorKind: "bot",
+      eventActorId: "bot-a",
+    });
+
+    // TOCTOU thread with one completed task
+    const toctouTask = memoryStore.createTask({
+      title: "TOCTOU task",
+      status: "done",
+      ownerBotId: "bot-a",
+      requesterKind: "member",
+      requesterId: "jerry",
+      sourceThreadId: "thr_toctou",
+      eventActorKind: "member",
+      eventActorId: "jerry",
+    });
+
+    // Deep chain > depth 6 + cycle safety (rows 6-7 inserted detached then linked via SQL to simulate legacy depth>6 data)
+    let prevId: string | null = null;
+    const chainIds: string[] = [];
+    for (let i = 0; i < 8; i += 1) {
+      const t = memoryStore.createTask({
+        parentTaskId: i < 6 ? prevId : null,
+        title: `Chain ${i}`,
+        status: i === 7 ? "in_progress" : "done",
+        ownerBotId: "bot-a",
+        requesterKind: "member",
+        requesterId: "jerry",
+        ...(i === 0 ? { sourceThreadId: "thr_cycle" } : {}),
+        eventActorKind: "member",
+        eventActorId: "jerry",
+      });
+      chainIds.push(t.taskId);
+      prevId = t.taskId;
+    }
+
+    // Backdate timestamps directly in SQLite; push TOCTOU task's updated_at/completed_at to 1h ago
+    // while keeping thr_toctou.last_activity_at at 48h ago to test Revision 1 TX cooldown re-check.
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.prepare(`UPDATE bot_tasks SET updated_at = ?, completed_at = ?`).run(oldTs, oldTs);
+    rawDb
+      .prepare(`UPDATE bot_tasks SET updated_at = ?, completed_at = ? WHERE task_id = ?`)
+      .run(recentTs, recentTs, toctouTask.taskId);
+    // Attach rows 6 and 7 under rows 5 and 6 directly in SQL to verify BFS stops at BOT_TASK_MAX_TREE_DEPTH=6
+    rawDb
+      .prepare(`UPDATE bot_tasks SET parent_task_id = ? WHERE task_id = ?`)
+      .run(chainIds[5]!, chainIds[6]!);
+    rawDb
+      .prepare(`UPDATE bot_tasks SET parent_task_id = ? WHERE task_id = ?`)
+      .run(chainIds[6]!, chainIds[7]!);
+    // Inject a cycle on rootTask <-> childTask to verify BFS terminates cleanly
+    rawDb
+      .prepare(`UPDATE bot_tasks SET parent_task_id = ? WHERE task_id = ?`)
+      .run(childTask.taskId, rootTask.taskId);
+    rawDb.close();
+
+    const closures = memoryStore.queryThreadTaskClosures([
+      "thr_zero",
+      "thr_closed",
+      "thr_toctou",
+      "thr_cycle",
+    ]);
+    expect(closures.has("thr_zero")).toBe(false);
+    // Direct task deduped across source_thread_id + kind='thread' link, includes childTask across cycle
+    expect(closures.get("thr_closed")).toMatchObject({
+      threadId: "thr_closed",
+      totalCount: 2,
+      activeCount: 0,
+      terminalCount: 2,
+      allTasksTerminal: true,
+      lastTaskActivityAt: oldTs,
+    });
+    expect(closures.get("thr_closed")?.directTasks).toHaveLength(1);
+    // Depth > 6 node (index 7) is beyond BOT_TASK_MAX_TREE_DEPTH=6
+    expect(closures.get("thr_cycle")?.totalCount).toBe(7);
+    expect(closures.get("thr_cycle")?.allTasksTerminal).toBe(true);
+
+    const archiveRes = memoryStore.archiveTaskCompletedThreadsBatch({
+      botId: "bot-a",
+      candidates: [
+        { threadId: "thr_closed", expectedLastActivityAt: oldTs, cooldownHours: 24 },
+        { threadId: "thr_toctou", expectedLastActivityAt: oldTs, cooldownHours: 24 },
+        { threadId: "thr_pri", expectedLastActivityAt: oldTs, cooldownHours: 24 },
+      ],
+      nowMs,
+      timestamp: "2026-12-20T00:00:00.000Z",
+    });
+    expect(archiveRes.archivedThreadIds).toEqual(["thr_closed"]);
+    expect(archiveRes.skippedThreadIds).toEqual(["thr_toctou", "thr_pri"]);
+    expect(memoryStore.getThread("thr_closed")?.archivedReason).toBe("tasks_completed");
+    expect(memoryStore.getThread("thr_toctou")?.archivedAt).toBeNull();
+
+    // CAS mismatch on last_activity_at skips
+    const casRes = memoryStore.archiveTaskCompletedThreadsBatch({
+      botId: "bot-a",
+      candidates: [{ threadId: "thr_cycle", expectedLastActivityAt: recentTs, cooldownHours: 24 }],
+      nowMs,
+    });
+    expect(casRes.archivedThreadIds).toEqual([]);
+    expect(casRes.skippedThreadIds).toEqual(["thr_cycle"]);
+
+    // Reopen while active primary exists -> stays isPrimary = false
+    const reopenWithPri = memoryStore.reopenSoftArchivedThread("thr_closed", {
+      allowedReasons: ["tasks_completed"],
+      timestamp: "2026-12-20T01:00:00.000Z",
+    });
+    expect(reopenWithPri.reopened).toBe(true);
+    expect(reopenWithPri.promotedToPrimary).toBe(false);
+    expect(reopenWithPri.thread?.isPrimary).toBe(false);
+    expect(reopenWithPri.thread?.archivedAt).toBeNull();
+
+    // Reopen when no active primary exists -> atomically promotes human thread to primary
+    memoryStore.setThreadArchived("thr_pri", true, "user", "2026-12-20T01:10:00.000Z");
+    memoryStore.setThreadArchived(
+      "thr_closed",
+      true,
+      "tasks_completed",
+      "2026-12-20T01:11:00.000Z",
+    );
+    const reopenNoPri = memoryStore.reopenSoftArchivedThread("thr_closed", {
+      allowedReasons: ["tasks_completed"],
+      timestamp: "2026-12-20T01:20:00.000Z",
+    });
+    expect(reopenNoPri.reopened).toBe(true);
+    expect(reopenNoPri.promotedToPrimary).toBe(true);
+    expect(reopenNoPri.thread?.isPrimary).toBe(true);
+
+    // paseo_archived is never reopened even if mistakenly passed in allowedReasons
+    memoryStore.setThreadArchived("thr_cycle", true, "paseo_archived", "2026-12-20T01:30:00.000Z");
+    const blockedPaseo = memoryStore.reopenSoftArchivedThread("thr_cycle", {
+      allowedReasons: ["paseo_archived", "tasks_completed"],
+    });
+    expect(blockedPaseo.reopened).toBe(false);
+    expect(memoryStore.getThread("thr_cycle")?.archivedReason).toBe("paseo_archived");
   });
 });

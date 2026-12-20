@@ -316,6 +316,7 @@ export default function contribute(
     auditRetentionDays: cachedSettings.auditRetentionDays,
     dailyMemberBudgetUsd: cachedSettings.dailyMemberBudgetUsd,
     dailyWorkspaceBudgetUsd: cachedSettings.dailyWorkspaceBudgetUsd,
+    botThreadTaskAutoArchiveHours: cachedSettings.botThreadTaskAutoArchiveHours,
   });
 
   const secretStore = new SecretStore({
@@ -344,6 +345,7 @@ export default function contribute(
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     getPaseo: () => latestPaseo,
+    getHostTaskAutoArchiveHours: () => cachedSettings.botThreadTaskAutoArchiveHours,
   });
   const capturePaseo = (paseo: PluginHookContext["paseo"] | null | undefined) => {
     if (!paseo) return;
@@ -936,7 +938,10 @@ export default function contribute(
     }
   };
   const STALE_DELEGATION_SWEEP_INTERVAL_MS = 30 * 60_000;
+  const TASK_COMPLETED_SWEEP_INTERVAL_MS = 15 * 60_000;
   let lastStaleSweepMs = 0;
+  let lastTaskCompletedSweepMs = 0;
+  let taskCompletedSweepInFlight = false;
   botScheduler = new BotScheduler({
     botStore,
     memoryStore: botMemoryStore,
@@ -957,6 +962,21 @@ export default function contribute(
           console.warn("[TeamCollab] Stale delegation sweep failed:", err);
         }
       }
+      if (
+        !taskCompletedSweepInFlight &&
+        (lastTaskCompletedSweepMs === 0 ||
+          nowMs - lastTaskCompletedSweepMs >= TASK_COMPLETED_SWEEP_INTERVAL_MS)
+      ) {
+        taskCompletedSweepInFlight = true;
+        lastTaskCompletedSweepMs = nowMs;
+        try {
+          await botRuntime.sweepTaskCompletedHumanThreads(paseo, nowMs);
+        } catch (err) {
+          console.warn("[TeamCollab] Task-completed human thread sweep failed:", err);
+        } finally {
+          taskCompletedSweepInFlight = false;
+        }
+      }
     },
   });
   botScheduler.start(() => latestPaseo);
@@ -975,16 +995,26 @@ export default function contribute(
   botRuntime.setBeforeDeleteBotHook((botId, paseo) => {
     botDelegation.cancelDelegationsForBot(botId, paseo);
   });
-  botTaskService.setDispatchSender(({ botId, threadId, actorMemberId, message, paseo }) =>
-    botRuntime.sendMessage(
-      {
-        botId,
-        ...(threadId ? { threadId } : {}),
-        actorMemberId,
-        text: message,
-      },
-      (paseo ?? latestPaseo) as PluginHookContext["paseo"],
-    ),
+  botTaskService.setDispatchSender(
+    ({ botId, threadId, actorMemberId, message, paseo, allowArchivedFallback }) =>
+      botRuntime.sendMessage(
+        {
+          botId,
+          ...(threadId ? { threadId } : {}),
+          actorMemberId,
+          text: message,
+          ...(allowArchivedFallback !== undefined ? { allowArchivedFallback } : {}),
+        },
+        (paseo ?? latestPaseo) as PluginHookContext["paseo"],
+      ),
+  );
+  botTaskService.setThreadReopener(({ threadIds, allowedReasons, mode, paseo }) =>
+    botRuntime.reopenThreadIfSoftArchived({
+      threadIds,
+      allowedReasons,
+      mode,
+      paseo: (paseo ?? latestPaseo) as PluginHookContext["paseo"],
+    }),
   );
   const crossHostHandoff = new CrossHostHandoffCoordinator({
     secretStore,
@@ -3022,6 +3052,14 @@ export default function contribute(
       const isAutomatedSend = botRuntime.consumeRecentAutomatedSend(agent.id);
       if (managedBot && activeThreadId && !isChildSubagent) {
         try {
+          const targetThread = threadByAgent ?? botMemoryStore.getThread(activeThreadId);
+          if (
+            !isAutomatedSend &&
+            targetThread?.archivedAt &&
+            targetThread.archivedReason !== "paseo_archived"
+          ) {
+            botRuntime.reopenSoftArchivedThreadOnLiveTurn(managedBot.id, activeThreadId);
+          }
           botMemoryStore.clearThreadTurnStop(activeThreadId);
           if (!isAutomatedSend && managedBot.scope === "personal") {
             botMemoryStore.markThreadRead(managedBot.id, managedBot.ownerMemberId, activeThreadId);

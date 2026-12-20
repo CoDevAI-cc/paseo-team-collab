@@ -5,6 +5,7 @@ import {
   BOT_TASK_DRIFT_RUNNING_GRACE_MS,
   BOT_TASK_MAX_TREE_DEPTH,
   BotTaskIdSchema,
+  DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
   TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
   TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
@@ -12,6 +13,8 @@ import {
   canBotDelegateToTarget,
   canMemberEditBot,
   canMemberViewBot,
+  computeThreadAutoArchiveAt,
+  deriveBotTaskThreadLifecycleState,
   formatActiveBotTasksPromptBlock,
   isBotTaskActiveStatus,
   isBotTaskLinkActiveRuntimeStatus,
@@ -19,6 +22,9 @@ import {
   isBotTaskLinkTerminalRuntimeStatus,
   isBotTaskTerminalStatus,
   parseWorkspaceDispatchedBotMetadata,
+  pickLaterIsoTimestamp,
+  resolveBotThreadKind,
+  resolveEffectiveTaskAutoArchiveHours,
   type BotDefinition,
   type BotDelegationRecord,
   type BotTaskChangeEvent,
@@ -37,9 +43,12 @@ import {
   type BotTaskPriority,
   type BotTaskRecord,
   type BotTaskStatus,
+  type BotTaskThreadBrief,
   type BotTaskTimelineCardAction,
   type BotTaskTimelineCardData,
   type BotTaskUnmetDependency,
+  type BotThreadArchivedReason,
+  type BotThreadSummary,
   type SidebarBotCatalogEntry,
   type WorkspaceBotParticipantBrief,
   type WorkspaceBotSummaryBrief,
@@ -108,7 +117,19 @@ export type TaskDispatchSender = (params: {
   message: string;
   paseo?: unknown;
   forceNewThread?: boolean;
+  allowArchivedFallback?: boolean;
 }) => Promise<{ ok: boolean; threadId: string; agentId: string }>;
+
+export type TaskThreadReopener = (params: {
+  threadIds: readonly string[];
+  allowedReasons: readonly BotThreadArchivedReason[];
+  mode: "explicit" | "system";
+  paseo?: PaseoApi | null;
+}) => Promise<{
+  reopenedThreadIds: string[];
+  reopenedBotIds: string[];
+  paseoArchivedThreadIds: string[];
+}>;
 
 const LIVE_AGENT_CACHE_TTL_MS = 2000;
 
@@ -163,7 +184,9 @@ export class BotTaskService {
   private readonly getHostId: () => string;
   private readonly getRosterMembers: () => ReadonlyArray<Pick<TeamMemberProfile, "id" | "teams">>;
   private readonly getPaseo?: () => PaseoApi | null | undefined;
+  private readonly getHostTaskAutoArchiveHours?: () => number;
   private dispatchSender: TaskDispatchSender | null = null;
+  private threadReopener: TaskThreadReopener | null = null;
 
   private liveAgentCache: {
     paseo: PaseoApi;
@@ -182,16 +205,309 @@ export class BotTaskService {
     getHostId: () => string;
     getRosterMembers: () => ReadonlyArray<Pick<TeamMemberProfile, "id" | "teams">>;
     getPaseo?: () => PaseoApi | null | undefined;
+    getHostTaskAutoArchiveHours?: () => number;
   }) {
     this.botStore = deps.botStore;
     this.memoryStore = deps.memoryStore;
     this.getHostId = deps.getHostId;
     this.getRosterMembers = deps.getRosterMembers;
     this.getPaseo = deps.getPaseo;
+    this.getHostTaskAutoArchiveHours = deps.getHostTaskAutoArchiveHours;
   }
 
   setDispatchSender(sender: TaskDispatchSender): void {
     this.dispatchSender = sender;
+  }
+
+  setThreadReopener(reopener: TaskThreadReopener | null): void {
+    this.threadReopener = reopener;
+  }
+
+  private getEffectiveHostTaskAutoArchiveHours(): number {
+    const raw = this.getHostTaskAutoArchiveHours?.();
+    return typeof raw === "number" && Number.isFinite(raw)
+      ? Math.max(0, Math.min(720, Math.trunc(raw)))
+      : DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS;
+  }
+
+  private resolveThreadBriefsForTasks(params: {
+    rows: readonly BotTaskDbRow[];
+    linksMap: ReadonlyMap<string, readonly BotTaskLink[]>;
+    canViewThreadBot: (botId: string) => boolean;
+  }): Map<
+    string,
+    { sourceThread: BotTaskThreadBrief | null; linkedThreads: BotTaskThreadBrief[] }
+  > {
+    const out = new Map<
+      string,
+      { sourceThread: BotTaskThreadBrief | null; linkedThreads: BotTaskThreadBrief[] }
+    >();
+    const allThreadIds = new Set<string>();
+    for (const row of params.rows) {
+      if (row.sourceThreadId) {
+        allThreadIds.add(row.sourceThreadId);
+      }
+      const links = params.linksMap.get(row.taskId) ?? [];
+      for (const link of links) {
+        if (link.kind === "thread" && link.targetId.trim()) {
+          allThreadIds.add(link.targetId.trim());
+        }
+      }
+    }
+    if (allThreadIds.size === 0) {
+      return out;
+    }
+
+    const threadIdList = Array.from(allThreadIds);
+    const threadsById = this.memoryStore.getThreadsByIds(threadIdList);
+    const closures = this.memoryStore.queryThreadTaskClosures(threadIdList);
+    const botById = new Map(this.botStore.listBots().map((b) => [b.id, b]));
+    const hostDefaultHours = this.getEffectiveHostTaskAutoArchiveHours();
+
+    const buildBrief = (
+      thread: BotThreadSummary,
+      relation: "source" | "link",
+    ): BotTaskThreadBrief => {
+      const closure = closures.get(thread.threadId);
+      const allTasksTerminal = Boolean(closure?.allTasksTerminal);
+      const lifecycleState = deriveBotTaskThreadLifecycleState({
+        thread,
+        allTasksTerminal,
+      });
+      const bot = botById.get(thread.botId);
+      const cooldownHours = resolveEffectiveTaskAutoArchiveHours(bot?.guardrails, hostDefaultHours);
+      const cooldownBaseAt = allTasksTerminal
+        ? pickLaterIsoTimestamp(closure?.lastTaskActivityAt, thread.lastActivityAt)
+        : null;
+      const autoArchiveAt =
+        lifecycleState === "ready_to_archive"
+          ? computeThreadAutoArchiveAt(cooldownBaseAt, cooldownHours)
+          : null;
+      return {
+        threadId: thread.threadId,
+        botId: thread.botId,
+        title: thread.title,
+        kind: resolveBotThreadKind(thread),
+        isPrimary: thread.isPrimary,
+        pinned: Boolean(thread.pinnedAt),
+        lifecycleState,
+        archivedAt: thread.archivedAt ?? null,
+        archivedReason: thread.archivedReason ?? null,
+        autoArchiveAt,
+        relation,
+      };
+    };
+
+    for (const row of params.rows) {
+      let sourceThread: BotTaskThreadBrief | null = null;
+      const byThreadId = new Map<string, BotTaskThreadBrief>();
+
+      if (row.sourceThreadId) {
+        const src = threadsById.get(row.sourceThreadId);
+        if (src && params.canViewThreadBot(src.botId)) {
+          const brief = buildBrief(src, "source");
+          sourceThread = brief;
+          byThreadId.set(brief.threadId, brief);
+        }
+      }
+      const links = params.linksMap.get(row.taskId) ?? [];
+      for (const link of links) {
+        if (link.kind !== "thread") continue;
+        const tid = link.targetId.trim();
+        if (!tid || byThreadId.has(tid)) continue;
+        const thr = threadsById.get(tid);
+        if (!thr || !params.canViewThreadBot(thr.botId)) continue;
+        byThreadId.set(tid, buildBrief(thr, "link"));
+      }
+      out.set(row.taskId, {
+        sourceThread,
+        linkedThreads: Array.from(byThreadId.values()),
+      });
+    }
+    return out;
+  }
+
+  private makeMemberThreadBotViewer(actorMemberId?: string | null): (botId: string) => boolean {
+    const botById = new Map(this.botStore.listBots().map((b) => [b.id, b]));
+    const tombstones = this.memoryStore.listBotTombstones();
+    const actor = actorMemberId ?? null;
+    const actorTeams = this.resolveMemberTeams(actor);
+    return (botId: string) => {
+      const bot = botById.get(botId);
+      if (bot) {
+        return canMemberViewBot(bot, actor, actorTeams);
+      }
+      const tombstone = tombstones.get(botId);
+      if (!tombstone) {
+        return false;
+      }
+      return canMemberViewBot(
+        {
+          scope: tombstone.scope,
+          ownerMemberId: tombstone.ownerMemberId,
+          teamSlug: tombstone.teamSlug,
+          maintainerMemberIds: tombstone.maintainerMemberIds,
+        },
+        actor,
+        actorTeams,
+      );
+    };
+  }
+
+  private makeBotThreadBotViewer(callerBot: BotDefinition): (botId: string) => boolean {
+    const botById = new Map(this.botStore.listBots().map((b) => [b.id, b]));
+    return (botId: string) => {
+      const target = botById.get(botId);
+      if (!target) {
+        return false;
+      }
+      return this.canBotAccessTargetBot(callerBot, target);
+    };
+  }
+
+  buildVisibleTaskThreadBriefsForGraph(params: {
+    rows: readonly BotTaskDbRow[];
+    linksMap: ReadonlyMap<string, readonly BotTaskLink[]>;
+    actorMemberId?: string | null;
+  }): Map<
+    string,
+    { sourceThread: BotTaskThreadBrief | null; linkedThreads: BotTaskThreadBrief[] }
+  > {
+    return this.resolveThreadBriefsForTasks({
+      rows: params.rows,
+      linksMap: params.linksMap,
+      canViewThreadBot: this.makeMemberThreadBotViewer(params.actorMemberId),
+    });
+  }
+
+  private async validateAndPrepareSourceThreadBinding(params: {
+    threadId: string;
+    expectedBotId: string;
+    isTaskActive: boolean;
+    paseo?: PaseoApi | null;
+  }): Promise<{ thread: BotThreadSummary; reopenedBotIds: string[] }> {
+    const cleanId = params.threadId.trim();
+    const thread = this.memoryStore.getThread(cleanId);
+    if (!thread) {
+      throw new Error(`Thread '${cleanId}' not found.`);
+    }
+    if (thread.botId !== params.expectedBotId) {
+      throw new Error(
+        `Thread '${cleanId}' belongs to bot '${thread.botId}', not '${params.expectedBotId}'.`,
+      );
+    }
+    if (thread.archivedReason === "paseo_archived") {
+      throw new Error(
+        `Cannot bind task to thread '${cleanId}' because its underlying Paseo agent was archived; open a new thread instead.`,
+      );
+    }
+    let reopenedBotIds: string[] = [];
+    if (params.isTaskActive && thread.archivedAt && this.threadReopener) {
+      const res = await this.threadReopener({
+        threadIds: [thread.threadId],
+        allowedReasons: ["tasks_completed", "user", "auto_stale"],
+        mode: "explicit",
+        paseo: params.paseo,
+      });
+      reopenedBotIds = res.reopenedBotIds;
+    }
+    return { thread: this.memoryStore.getThread(thread.threadId) ?? thread, reopenedBotIds };
+  }
+
+  private async validateAndPrepareThreadLink(params: {
+    threadId: string;
+    isTaskActive: boolean;
+    actorMemberId?: string | null;
+    callerBot?: BotDefinition | null;
+    paseo?: PaseoApi | null;
+  }): Promise<{ thread: BotThreadSummary; reopenedBotIds: string[] }> {
+    const cleanId = params.threadId.trim();
+    const thread = this.memoryStore.getThread(cleanId);
+    if (!thread) {
+      throw new Error(`Thread '${cleanId}' not found.`);
+    }
+    const threadBot = this.botStore.getBot(thread.botId);
+    if (!threadBot) {
+      throw new Error(
+        `Permission denied: owning bot '${thread.botId}' for thread '${cleanId}' not found.`,
+      );
+    }
+    if (params.callerBot) {
+      if (!this.canBotAccessTargetBot(params.callerBot, threadBot)) {
+        throw new Error(
+          `Permission denied: bot '${params.callerBot.id}' cannot link thread '${cleanId}' owned by '${thread.botId}'.`,
+        );
+      }
+    } else {
+      const actor = params.actorMemberId?.trim() ?? "";
+      const actorTeams = this.resolveMemberTeams(actor);
+      if (
+        !actor ||
+        !canMemberViewBot(threadBot, actor, actorTeams) ||
+        !this.canMemberWriteBot(threadBot, actor)
+      ) {
+        throw new Error(
+          `Permission denied: cannot link thread '${cleanId}' owned by bot '${thread.botId}'.`,
+        );
+      }
+    }
+    if (params.isTaskActive && thread.archivedReason === "paseo_archived") {
+      throw new Error(
+        `Cannot link active task to thread '${cleanId}' because its underlying Paseo agent was archived; open a new thread instead.`,
+      );
+    }
+    let reopenedBotIds: string[] = [];
+    if (params.isTaskActive && thread.archivedAt && this.threadReopener) {
+      const res = await this.threadReopener({
+        threadIds: [thread.threadId],
+        allowedReasons: ["tasks_completed", "user", "auto_stale"],
+        mode: "explicit",
+        paseo: params.paseo,
+      });
+      reopenedBotIds = res.reopenedBotIds;
+    }
+    return { thread: this.memoryStore.getThread(thread.threadId) ?? thread, reopenedBotIds };
+  }
+
+  private async reopenTasksCompletedThreadsForTaskTree(
+    taskIds: readonly string[],
+    paseo?: PaseoApi | null,
+  ): Promise<string[]> {
+    if (!this.threadReopener || taskIds.length === 0) {
+      return [];
+    }
+    const allIds = new Set<string>();
+    for (const rawId of taskIds) {
+      const id = rawId.trim();
+      if (!id) continue;
+      allIds.add(id);
+      for (const ancId of this.memoryStore.listAncestorTaskIds(id, BOT_TASK_MAX_TREE_DEPTH)) {
+        allIds.add(ancId);
+      }
+    }
+    if (allIds.size === 0) {
+      return [];
+    }
+    const linkedThreadIds = this.memoryStore.findThreadIdsLinkedToTasks(Array.from(allIds));
+    if (linkedThreadIds.length === 0) {
+      return [];
+    }
+    const threadsById = this.memoryStore.getThreadsByIds(linkedThreadIds);
+    const eligibleThreadIds = linkedThreadIds.filter((tid) => {
+      const thr = threadsById.get(tid);
+      return Boolean(thr?.archivedAt && thr.archivedReason === "tasks_completed");
+    });
+    if (eligibleThreadIds.length === 0) {
+      return [];
+    }
+    // System-level consistency reopen: never block ancestor reopen on child actor permissions.
+    const res = await this.threadReopener({
+      threadIds: eligibleThreadIds,
+      allowedReasons: ["tasks_completed"],
+      mode: "system",
+      paseo,
+    });
+    return res.reopenedBotIds;
   }
 
   setOnTaskChange(cb: ((event: BotTaskChangeEvent) => void) | null): void {
@@ -767,6 +1083,7 @@ export class BotTaskService {
     liveMap: Map<string, LiveAgentMeta> | null;
     nowMs: number;
     canViewTask?: (row: BotTaskDbRow) => boolean;
+    canViewThreadBot?: (botId: string) => boolean;
   }): BotTaskRecord[] {
     const { rows, liveMap, nowMs } = params;
     if (rows.length === 0) return [];
@@ -821,6 +1138,13 @@ export class BotTaskService {
     for (const b of this.botStore.listBots()) {
       botNameById.set(b.id, b.name);
     }
+    const threadBriefsByTaskId = params.canViewThreadBot
+      ? this.resolveThreadBriefsForTasks({
+          rows,
+          linksMap,
+          canViewThreadBot: params.canViewThreadBot,
+        })
+      : null;
 
     return rows.map((row) => {
       const dependsOn = depsMap.get(row.taskId) ?? [];
@@ -1065,6 +1389,7 @@ export class BotTaskService {
         }
       }
 
+      const threadBriefInfo = threadBriefsByTaskId?.get(row.taskId);
       return {
         ...row,
         ownerBotName: botNameById.get(row.ownerBotId) ?? row.ownerBotId,
@@ -1081,6 +1406,12 @@ export class BotTaskService {
         },
         driftState,
         driftReason,
+        ...(threadBriefInfo
+          ? {
+              sourceThread: threadBriefInfo.sourceThread,
+              linkedThreads: threadBriefInfo.linkedThreads,
+            }
+          : {}),
       };
     });
   }
@@ -1355,6 +1686,7 @@ export class BotTaskService {
       liveMap,
       nowMs,
       canViewTask: canViewMemberTask,
+      canViewThreadBot: (botId) => this.makeMemberThreadBotViewer(params.actorMemberId)(botId),
     });
 
     return {
@@ -1384,11 +1716,13 @@ export class BotTaskService {
     const liveMap = await this.fetchLiveAgentMetaMap(params.paseo, nowMs);
     const canViewMemberTask = (row: BotTaskDbRow) =>
       this.isTaskVisibleToMember(row, params.actorMemberId);
+    const canViewThreadBot = this.makeMemberThreadBotViewer(params.actorMemberId);
     const [task] = this.hydrateTaskRecords({
       rows: [raw],
       liveMap,
       nowMs,
       canViewTask: canViewMemberTask,
+      canViewThreadBot,
     });
     if (!task) {
       return { found: false, detail: null, canEdit: false };
@@ -1475,17 +1809,31 @@ export class BotTaskService {
       throw new Error(`Permission denied: cannot create tasks for bot '${params.ownerBotId}'.`);
     }
     this.assertMemberCanReferenceTasks(actor, params.parentTaskId, params.dependsOn);
+    const nextStatus: BotTaskStatus = params.status ?? "pending";
+    const isTaskActive = isBotTaskActiveStatus(nextStatus);
+    let boundThread: BotThreadSummary | null = null;
+    const reopenedBotIds: string[] = [];
+    if (params.sourceThreadId?.trim()) {
+      const bindRes = await this.validateAndPrepareSourceThreadBinding({
+        threadId: params.sourceThreadId,
+        expectedBotId: ownerBot.id,
+        isTaskActive,
+        paseo: params.paseo,
+      });
+      boundThread = bindRes.thread;
+      reopenedBotIds.push(...bindRes.reopenedBotIds);
+    }
 
     const created = this.memoryStore.createTask({
       parentTaskId: params.parentTaskId ?? null,
       title: params.title,
       summary: params.summary ?? "",
-      status: params.status ?? "pending",
+      status: nextStatus,
       priority: params.priority ?? "normal",
       ownerBotId: ownerBot.id,
       requesterKind: "member",
       requesterId: actor,
-      sourceThreadId: params.sourceThreadId ?? null,
+      sourceThreadId: boundThread?.threadId ?? null,
       sourceAgentId: params.sourceAgentId ?? null,
       openspecRef: params.openspecRef ?? null,
       blockedReason: params.blockedReason ?? null,
@@ -1493,9 +1841,27 @@ export class BotTaskService {
       autoCreated: false,
       autoCreateSource: null,
       dependsOn: params.dependsOn,
+      initialLinks: boundThread
+        ? [
+            {
+              kind: "thread",
+              targetId: boundThread.threadId,
+              hostId: this.getHostId(),
+              targetBotId: ownerBot.id,
+              relation: "origin",
+              label: boundThread.title,
+            },
+          ]
+        : undefined,
       eventActorKind: "member",
       eventActorId: actor,
     });
+
+    if (isTaskActive && params.parentTaskId?.trim()) {
+      reopenedBotIds.push(
+        ...(await this.reopenTasksCompletedThreadsForTaskTree([created.taskId], params.paseo)),
+      );
+    }
 
     const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
     const [task] = this.hydrateTaskRecords({
@@ -1503,6 +1869,7 @@ export class BotTaskService {
       liveMap,
       nowMs: Date.now(),
       canViewTask: (row) => this.isTaskVisibleToMember(row, actor),
+      canViewThreadBot: this.makeMemberThreadBotViewer(actor),
     });
     if (task!.sourceThreadId) {
       await this.appendTimelineCardSafe({
@@ -1513,7 +1880,7 @@ export class BotTaskService {
       });
     }
     this.emitTaskChange({
-      botIds: [ownerBot.id],
+      botIds: [ownerBot.id, ...reopenedBotIds],
       taskId: task!.taskId,
       eventKind: task!.autoCreated ? "auto_created" : "created",
       updatedAt: task!.updatedAt,
@@ -1531,6 +1898,7 @@ export class BotTaskService {
     priority?: BotTaskPriority;
     ownerBotId?: string;
     parentTaskId?: string | null;
+    sourceThreadId?: string | null;
     dependsOn?: readonly string[];
     blockedReason?: string | null;
     openspecRef?: string | null;
@@ -1567,6 +1935,32 @@ export class BotTaskService {
         : undefined;
     this.assertMemberCanReferenceTasks(actor, parentToValidate, params.dependsOn);
 
+    const effectiveOwnerBotId = nextOwnerBot?.id ?? existing.ownerBotId;
+    const effectiveStatus = params.status ?? existing.status;
+    const isTaskActive = isBotTaskActiveStatus(effectiveStatus);
+    const reopenedBotIds: string[] = [];
+    let resolvedSourceThreadId: string | null | undefined;
+    let resolvedSourceThreadLabel: string | null = null;
+    if (params.sourceThreadId !== undefined && params.sourceThreadId !== null) {
+      const trimmedSourceThreadId = params.sourceThreadId.trim();
+      const sourceThreadUnchanged =
+        trimmedSourceThreadId === (existing.sourceThreadId ?? "") &&
+        effectiveOwnerBotId === existing.ownerBotId;
+      if (!sourceThreadUnchanged) {
+        const bindRes = await this.validateAndPrepareSourceThreadBinding({
+          threadId: trimmedSourceThreadId,
+          expectedBotId: effectiveOwnerBotId,
+          isTaskActive,
+          paseo: params.paseo,
+        });
+        resolvedSourceThreadId = bindRes.thread.threadId;
+        resolvedSourceThreadLabel = bindRes.thread.title;
+        reopenedBotIds.push(...bindRes.reopenedBotIds);
+      }
+    } else if (params.sourceThreadId === null) {
+      resolvedSourceThreadId = null;
+    }
+
     const updated = this.memoryStore.updateTask(params.taskId, {
       title: params.title,
       summary: params.summary,
@@ -1574,6 +1968,13 @@ export class BotTaskService {
       priority: params.priority,
       ownerBotId: params.ownerBotId,
       parentTaskId: params.parentTaskId,
+      ...(resolvedSourceThreadId !== undefined
+        ? {
+            sourceThreadId: resolvedSourceThreadId,
+            sourceThreadHostId: this.getHostId(),
+            sourceThreadLabel: resolvedSourceThreadLabel,
+          }
+        : {}),
       dependsOn: params.dependsOn,
       blockedReason: params.blockedReason,
       openspecRef: params.openspecRef,
@@ -1584,6 +1985,19 @@ export class BotTaskService {
       eventActorId: actor,
     });
 
+    const reopenedFromTerminal =
+      isBotTaskTerminalStatus(updated.previousStatus) && isBotTaskActiveStatus(updated.task.status);
+    const reparentedWhileActive =
+      params.parentTaskId !== undefined &&
+      params.parentTaskId !== existing.parentTaskId &&
+      Boolean(updated.task.parentTaskId) &&
+      isBotTaskActiveStatus(updated.task.status);
+    if (reopenedFromTerminal || reparentedWhileActive) {
+      reopenedBotIds.push(
+        ...(await this.reopenTasksCompletedThreadsForTaskTree([updated.task.taskId], params.paseo)),
+      );
+    }
+
     const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
     const nowMs = Date.now();
     const [task] = this.hydrateTaskRecords({
@@ -1591,6 +2005,7 @@ export class BotTaskService {
       liveMap,
       nowMs,
       canViewTask: (row) => this.isTaskVisibleToMember(row, actor),
+      canViewThreadBot: this.makeMemberThreadBotViewer(actor),
     });
     if (
       (updated.statusChanged || updated.reassigned || (params.deliverablesAdd?.length ?? 0) > 0) &&
@@ -1617,7 +2032,7 @@ export class BotTaskService {
       eventKind = "status_changed";
     }
     this.emitTaskChange({
-      botIds: [updated.previousOwnerBotId, updated.task.ownerBotId],
+      botIds: [updated.previousOwnerBotId, updated.task.ownerBotId, ...reopenedBotIds],
       taskId: task!.taskId,
       eventKind,
       updatedAt: task!.updatedAt,
@@ -1665,15 +2080,30 @@ export class BotTaskService {
       );
     }
 
+    const reopenedBotIds: string[] = [];
+    let resolvedLabel = params.label ?? null;
+    let resolvedTargetBotId = params.targetBotId ?? null;
+    if (params.kind === "thread") {
+      const bindRes = await this.validateAndPrepareThreadLink({
+        threadId: params.targetId,
+        isTaskActive: isBotTaskActiveStatus(existing.status),
+        actorMemberId: actor,
+        paseo: params.paseo,
+      });
+      resolvedLabel = resolvedLabel ?? bindRes.thread.title;
+      resolvedTargetBotId = resolvedTargetBotId ?? bindRes.thread.botId;
+      reopenedBotIds.push(...bindRes.reopenedBotIds);
+    }
+
     const res = this.memoryStore.addTaskLink({
       taskId: params.taskId,
       kind: params.kind,
       targetId: params.targetId,
       hostId: params.hostId ?? this.getHostId(),
       workspaceId: params.workspaceId ?? null,
-      targetBotId: params.targetBotId ?? null,
+      targetBotId: resolvedTargetBotId,
       relation: params.relation ?? "executes",
-      label: params.label ?? null,
+      label: resolvedLabel,
       deliverable: params.deliverable
         ? { ...params.deliverable, createdBy: `member:${actor}` }
         : null,
@@ -1688,10 +2118,11 @@ export class BotTaskService {
       liveMap,
       nowMs: Date.now(),
       canViewTask: (row) => this.isTaskVisibleToMember(row, actor),
+      canViewThreadBot: this.makeMemberThreadBotViewer(actor),
     });
-    if (!res.deduplicated || res.deliverableAdded) {
+    if (!res.deduplicated || res.deliverableAdded || reopenedBotIds.length > 0) {
       this.emitTaskChange({
-        botIds: [task!.ownerBotId],
+        botIds: [task!.ownerBotId, ...reopenedBotIds],
         taskId: task!.taskId,
         eventKind: res.deliverableAdded ? "deliverable_added" : "linked",
         updatedAt: task!.updatedAt,
@@ -1756,21 +2187,52 @@ export class BotTaskService {
       `Keep this task updated with bot_task_update(taskId="${existing.taskId}", ...) as you execute and complete it.`,
     ];
 
+    const hasExplicitThread = Boolean(params.threadId?.trim());
     const targetThreadId = params.threadId?.trim() || existing.sourceThreadId || null;
+    if (hasExplicitThread && targetThreadId) {
+      const explicitThread = this.memoryStore.getThread(targetThreadId);
+      if (!explicitThread) {
+        throw new Error(`Thread '${targetThreadId}' not found.`);
+      }
+      if (explicitThread.botId !== ownerBot.id) {
+        throw new Error(
+          `Thread '${targetThreadId}' belongs to bot '${explicitThread.botId}', not '${ownerBot.id}'.`,
+        );
+      }
+      if (explicitThread.archivedReason === "paseo_archived") {
+        throw new Error(
+          `Cannot dispatch task to thread '${targetThreadId}' because its underlying Paseo agent was archived; open a new thread instead.`,
+        );
+      }
+    }
+
     const sendRes = await this.dispatchSender({
       botId: ownerBot.id,
       threadId: targetThreadId,
       actorMemberId: actor,
       message: lines.join("\n"),
       paseo: params.paseo,
+      allowArchivedFallback: !hasExplicitThread,
     });
     if (!sendRes?.ok || !sendRes.threadId) {
       throw new Error(`Failed to dispatch task '${existing.taskId}' to bot '${ownerBot.id}'.`);
     }
 
+    const shouldSyncSourceThread =
+      Boolean(sendRes.threadId) &&
+      (!existing.sourceThreadId ||
+        (!hasExplicitThread && existing.sourceThreadId !== sendRes.threadId));
+    const sentThread = this.memoryStore.getThread(sendRes.threadId);
     const updated = this.memoryStore.updateTask(existing.taskId, {
       status: "in_progress",
       blockedReason: null,
+      ...(shouldSyncSourceThread
+        ? {
+            sourceThreadId: sendRes.threadId,
+            sourceThreadHostId: this.getHostId(),
+            sourceThreadLabel: sentThread?.title ?? ownerBot.name,
+          }
+        : {}),
       eventKind: "dispatched_to_bot",
       eventActorKind: "member",
       eventActorId: actor,
@@ -1784,10 +2246,15 @@ export class BotTaskService {
       hostId: this.getHostId(),
       targetBotId: ownerBot.id,
       relation: "origin",
-      label: ownerBot.name,
+      label: sentThread?.title ?? ownerBot.name,
       actorKind: "member",
       actorId: actor,
     });
+
+    const reopenedBotIds = await this.reopenTasksCompletedThreadsForTaskTree(
+      [existing.taskId],
+      params.paseo,
+    );
 
     const finalRaw = this.memoryStore.getTask(existing.taskId) ?? updated.task;
     const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
@@ -1796,6 +2263,7 @@ export class BotTaskService {
       liveMap,
       nowMs: Date.now(),
       canViewTask: (row) => this.isTaskVisibleToMember(row, actor),
+      canViewThreadBot: this.makeMemberThreadBotViewer(actor),
     });
     await this.appendTimelineCardSafe({
       threadId: sendRes.threadId,
@@ -1805,7 +2273,7 @@ export class BotTaskService {
       paseo: params.paseo,
     });
     this.emitTaskChange({
-      botIds: [ownerBot.id],
+      botIds: [ownerBot.id, ...reopenedBotIds],
       taskId: task!.taskId,
       eventKind: "dispatched_to_bot",
       updatedAt: task!.updatedAt,
@@ -1845,6 +2313,7 @@ export class BotTaskService {
         liveMap,
         nowMs: Date.now(),
         canViewTask: (row) => this.canBotViewTask(params.bot, row),
+        canViewThreadBot: this.makeBotThreadBotViewer(params.bot),
       });
     }
 
@@ -1923,6 +2392,7 @@ export class BotTaskService {
       liveMap,
       nowMs: Date.now(),
       canViewTask: (row) => this.canBotViewTask(params.bot, row),
+      canViewThreadBot: this.makeBotThreadBotViewer(params.bot),
     });
   }
 
@@ -1947,6 +2417,7 @@ export class BotTaskService {
       liveMap,
       nowMs: Date.now(),
       canViewTask: canViewBotTask,
+      canViewThreadBot: this.makeBotThreadBotViewer(params.bot),
     });
     const events = this.memoryStore.listTaskEvents(raw.taskId, 20);
     const parentRaw = raw.parentTaskId ? this.memoryStore.getTask(raw.parentTaskId) : null;
@@ -2011,37 +2482,57 @@ export class BotTaskService {
     this.assertBotCanReferenceTasks(params.callerBot, params.parentTaskId, params.dependsOn);
 
     const isCrossBot = targetBot.id !== params.callerBot.id;
+    const nextStatus: BotTaskStatus = params.status ?? "pending";
+    const isTaskActive = isBotTaskActiveStatus(nextStatus);
+    const reopenedBotIds: string[] = [];
+    let resolvedSourceThread: BotThreadSummary | null = null;
+    if (!isCrossBot && params.sourceThreadId?.trim()) {
+      const bindRes = await this.validateAndPrepareSourceThreadBinding({
+        threadId: params.sourceThreadId,
+        expectedBotId: targetBot.id,
+        isTaskActive,
+        paseo: params.paseo,
+      });
+      resolvedSourceThread = bindRes.thread;
+      reopenedBotIds.push(...bindRes.reopenedBotIds);
+    }
+
     const created = this.memoryStore.createTask({
       parentTaskId: params.parentTaskId ?? null,
       title: params.title,
       summary: params.summary ?? "",
-      status: params.status ?? "pending",
+      status: nextStatus,
       priority: params.priority ?? "normal",
       ownerBotId: targetBot.id,
       requesterKind: "bot",
       requesterId: `bot:${params.callerBot.id}`,
-      sourceThreadId: isCrossBot ? null : (params.sourceThreadId ?? null),
+      sourceThreadId: resolvedSourceThread?.threadId ?? null,
       sourceAgentId: params.sourceAgentId ?? null,
       openspecRef: params.openspecRef ?? null,
       blockedReason: params.blockedReason ?? null,
       acceptanceCriteria: params.acceptanceCriteria,
       dependsOn: params.dependsOn,
-      initialLinks:
-        params.sourceThreadId && !isCrossBot
-          ? [
-              {
-                kind: "thread",
-                targetId: params.sourceThreadId,
-                hostId: this.getHostId(),
-                targetBotId: params.callerBot.id,
-                relation: "origin",
-                label: params.callerBot.name,
-              },
-            ]
-          : undefined,
+      initialLinks: resolvedSourceThread
+        ? [
+            {
+              kind: "thread",
+              targetId: resolvedSourceThread.threadId,
+              hostId: this.getHostId(),
+              targetBotId: params.callerBot.id,
+              relation: "origin",
+              label: resolvedSourceThread.title,
+            },
+          ]
+        : undefined,
       eventActorKind: "bot",
       eventActorId: params.callerBot.id,
     });
+
+    if (isTaskActive && params.parentTaskId?.trim()) {
+      reopenedBotIds.push(
+        ...(await this.reopenTasksCompletedThreadsForTaskTree([created.taskId], params.paseo)),
+      );
+    }
 
     const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
     const [task] = this.hydrateTaskRecords({
@@ -2049,6 +2540,7 @@ export class BotTaskService {
       liveMap,
       nowMs: Date.now(),
       canViewTask: (row) => this.canBotViewTask(params.callerBot, row),
+      canViewThreadBot: this.makeBotThreadBotViewer(params.callerBot),
     });
     const cardThreadId = params.sourceThreadId ?? task!.sourceThreadId;
     if (cardThreadId) {
@@ -2060,7 +2552,7 @@ export class BotTaskService {
       });
     }
     this.emitTaskChange({
-      botIds: [params.callerBot.id, targetBot.id],
+      botIds: [params.callerBot.id, targetBot.id, ...reopenedBotIds],
       taskId: task!.taskId,
       eventKind: "created",
       updatedAt: task!.updatedAt,
@@ -2077,6 +2569,7 @@ export class BotTaskService {
     priority?: BotTaskPriority;
     ownerBotId?: string;
     parentTaskId?: string | null;
+    sourceThreadId?: string | null;
     dependsOn?: readonly string[];
     blockedReason?: string | null;
     openspecRef?: string | null;
@@ -2107,6 +2600,32 @@ export class BotTaskService {
         : undefined;
     this.assertBotCanReferenceTasks(params.callerBot, parentToValidate, params.dependsOn);
 
+    const effectiveOwnerBotId = params.ownerBotId?.trim() || existing.ownerBotId;
+    const effectiveStatus = params.status ?? existing.status;
+    const isTaskActive = isBotTaskActiveStatus(effectiveStatus);
+    const reopenedBotIds: string[] = [];
+    let resolvedSourceThreadId: string | null | undefined;
+    let resolvedSourceThreadLabel: string | null = null;
+    if (params.sourceThreadId !== undefined && params.sourceThreadId !== null) {
+      const trimmedSourceThreadId = params.sourceThreadId.trim();
+      const sourceThreadUnchanged =
+        trimmedSourceThreadId === (existing.sourceThreadId ?? "") &&
+        effectiveOwnerBotId === existing.ownerBotId;
+      if (!sourceThreadUnchanged) {
+        const bindRes = await this.validateAndPrepareSourceThreadBinding({
+          threadId: trimmedSourceThreadId,
+          expectedBotId: effectiveOwnerBotId,
+          isTaskActive,
+          paseo: params.paseo,
+        });
+        resolvedSourceThreadId = bindRes.thread.threadId;
+        resolvedSourceThreadLabel = bindRes.thread.title;
+        reopenedBotIds.push(...bindRes.reopenedBotIds);
+      }
+    } else if (params.sourceThreadId === null) {
+      resolvedSourceThreadId = null;
+    }
+
     const updated = this.memoryStore.updateTask(params.taskId, {
       title: params.title,
       summary: params.summary,
@@ -2114,6 +2633,13 @@ export class BotTaskService {
       priority: params.priority,
       ownerBotId: params.ownerBotId,
       parentTaskId: params.parentTaskId,
+      ...(resolvedSourceThreadId !== undefined
+        ? {
+            sourceThreadId: resolvedSourceThreadId,
+            sourceThreadHostId: this.getHostId(),
+            sourceThreadLabel: resolvedSourceThreadLabel,
+          }
+        : {}),
       dependsOn: params.dependsOn,
       blockedReason: params.blockedReason,
       openspecRef: params.openspecRef,
@@ -2126,6 +2652,19 @@ export class BotTaskService {
       eventActorId: params.callerBot.id,
     });
 
+    const reopenedFromTerminal =
+      isBotTaskTerminalStatus(updated.previousStatus) && isBotTaskActiveStatus(updated.task.status);
+    const reparentedWhileActive =
+      params.parentTaskId !== undefined &&
+      params.parentTaskId !== existing.parentTaskId &&
+      Boolean(updated.task.parentTaskId) &&
+      isBotTaskActiveStatus(updated.task.status);
+    if (reopenedFromTerminal || reparentedWhileActive) {
+      reopenedBotIds.push(
+        ...(await this.reopenTasksCompletedThreadsForTaskTree([updated.task.taskId], params.paseo)),
+      );
+    }
+
     const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
     const nowMs = Date.now();
     const [task] = this.hydrateTaskRecords({
@@ -2133,6 +2672,7 @@ export class BotTaskService {
       liveMap,
       nowMs,
       canViewTask: (row) => this.canBotViewTask(params.callerBot, row),
+      canViewThreadBot: this.makeBotThreadBotViewer(params.callerBot),
     });
     if (
       (updated.statusChanged || updated.reassigned || (params.deliverablesAdd?.length ?? 0) > 0) &&
@@ -2159,7 +2699,12 @@ export class BotTaskService {
       eventKind = "status_changed";
     }
     this.emitTaskChange({
-      botIds: [params.callerBot.id, updated.previousOwnerBotId, updated.task.ownerBotId],
+      botIds: [
+        params.callerBot.id,
+        updated.previousOwnerBotId,
+        updated.task.ownerBotId,
+        ...reopenedBotIds,
+      ],
       taskId: task!.taskId,
       eventKind,
       updatedAt: task!.updatedAt,
@@ -2197,15 +2742,30 @@ export class BotTaskService {
     }
     this.assertBotCanMutateTask(params.callerBot, existing);
 
+    const reopenedBotIds: string[] = [];
+    let resolvedLabel = params.label ?? null;
+    let resolvedTargetBotId = params.targetBotId ?? null;
+    if (params.kind === "thread") {
+      const bindRes = await this.validateAndPrepareThreadLink({
+        threadId: params.targetId,
+        isTaskActive: isBotTaskActiveStatus(existing.status),
+        callerBot: params.callerBot,
+        paseo: params.paseo,
+      });
+      resolvedLabel = resolvedLabel ?? bindRes.thread.title;
+      resolvedTargetBotId = resolvedTargetBotId ?? bindRes.thread.botId;
+      reopenedBotIds.push(...bindRes.reopenedBotIds);
+    }
+
     const res = this.memoryStore.addTaskLink({
       taskId: params.taskId,
       kind: params.kind,
       targetId: params.targetId,
       hostId: this.getHostId(),
       workspaceId: params.workspaceId ?? null,
-      targetBotId: params.targetBotId ?? null,
+      targetBotId: resolvedTargetBotId,
       relation: params.relation ?? "executes",
-      label: params.label ?? null,
+      label: resolvedLabel,
       deliverable: params.deliverable
         ? { ...params.deliverable, createdBy: `bot:${params.callerBot.id}` }
         : null,
@@ -2220,10 +2780,11 @@ export class BotTaskService {
       liveMap,
       nowMs: Date.now(),
       canViewTask: (row) => this.canBotViewTask(params.callerBot, row),
+      canViewThreadBot: this.makeBotThreadBotViewer(params.callerBot),
     });
-    if (!res.deduplicated || res.deliverableAdded) {
+    if (!res.deduplicated || res.deliverableAdded || reopenedBotIds.length > 0) {
       this.emitTaskChange({
-        botIds: [params.callerBot.id, task!.ownerBotId],
+        botIds: [params.callerBot.id, task!.ownerBotId, ...reopenedBotIds],
         taskId: task!.taskId,
         eventKind: res.deliverableAdded ? "deliverable_added" : "linked",
         updatedAt: task!.updatedAt,
@@ -2352,6 +2913,10 @@ export class BotTaskService {
       });
     }
 
+    const reopenedBotIds = isBotTaskActiveStatus(taskRow.status)
+      ? await this.reopenTasksCompletedThreadsForTaskTree([taskRow.taskId], params.paseo)
+      : [];
+
     const refreshed = this.memoryStore.getTask(taskRow.taskId)!;
     const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
     const [task] = this.hydrateTaskRecords({
@@ -2369,7 +2934,7 @@ export class BotTaskService {
       });
     }
     this.emitTaskChange({
-      botIds: [params.bot.id, refreshed.ownerBotId],
+      botIds: [params.bot.id, refreshed.ownerBotId, ...reopenedBotIds],
       taskId: task!.taskId,
       eventKind: autoCreated ? "auto_created" : "linked",
       updatedAt: task!.updatedAt,
@@ -2478,6 +3043,10 @@ export class BotTaskService {
       actorId: params.targetBot.id,
     });
 
+    const reopenedBotIds = isBotTaskActiveStatus(taskRow.status)
+      ? await this.reopenTasksCompletedThreadsForTaskTree([taskRow.taskId], params.paseo)
+      : [];
+
     const refreshed = this.memoryStore.getTask(taskRow.taskId)!;
     const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
     let delegationCanViewTask: (row: BotTaskDbRow) => boolean;
@@ -2503,7 +3072,11 @@ export class BotTaskService {
       paseo: params.paseo,
     });
     this.emitTaskChange({
-      botIds: [params.targetBot.id, ...(params.callerBot ? [params.callerBot.id] : [])],
+      botIds: [
+        params.targetBot.id,
+        ...(params.callerBot ? [params.callerBot.id] : []),
+        ...reopenedBotIds,
+      ],
       taskId: task!.taskId,
       eventKind: autoCreated ? "auto_created" : "linked",
       updatedAt: task!.updatedAt,
@@ -2585,6 +3158,10 @@ export class BotTaskService {
       });
     }
 
+    const reopenedBotIds = isBotTaskActiveStatus(taskRow.status)
+      ? await this.reopenTasksCompletedThreadsForTaskTree([taskRow.taskId], params.paseo)
+      : [];
+
     const refreshed = this.memoryStore.getTask(taskRow.taskId)!;
     const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
     const [task] = this.hydrateTaskRecords({
@@ -2602,7 +3179,7 @@ export class BotTaskService {
       });
     }
     this.emitTaskChange({
-      botIds: [params.bot.id],
+      botIds: [params.bot.id, ...reopenedBotIds],
       taskId: task!.taskId,
       eventKind: autoCreated ? "auto_created" : "linked",
       updatedAt: task!.updatedAt,
@@ -2883,6 +3460,10 @@ export class BotTaskService {
       }
     }
 
+    const reopenedBotIds = isBotTaskActiveStatus(taskRow.status)
+      ? await this.reopenTasksCompletedThreadsForTaskTree([taskRow.taskId], activePaseo)
+      : [];
+
     const refreshed = this.memoryStore.getTask(taskRow.taskId)!;
     const liveMap = await this.fetchLiveAgentMetaMap(activePaseo);
     const [task] = this.hydrateTaskRecords({
@@ -2903,7 +3484,7 @@ export class BotTaskService {
       });
     }
     this.emitTaskChange({
-      botIds: [taskRow.ownerBotId],
+      botIds: [taskRow.ownerBotId, ...reopenedBotIds],
       taskId: task!.taskId,
       eventKind: autoCreated ? "auto_created" : "linked",
       updatedAt: task!.updatedAt,

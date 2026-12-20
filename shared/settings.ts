@@ -196,6 +196,7 @@ import {
   DEFAULT_BOT_AVATAR,
   DEFAULT_BOT_GUARDRAILS,
   DEFAULT_BOT_MEMORY_POLICY,
+  DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   DEFAULT_TEAM_BOTS_SETTINGS,
   DEFAULT_TEAM_MCP_REGISTRY_SETTINGS,
   extractDurablePreferenceCandidate,
@@ -210,6 +211,7 @@ import {
   isManagedBotMetadata,
   isValidSimpleCronExpr,
   makeBotDockKey,
+  MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   parseManagedBotMetadata,
   refreshLegacyLearningSchedule,
   sortBotsForDock,
@@ -289,6 +291,7 @@ export {
   DEFAULT_BOT_AVATAR,
   DEFAULT_BOT_GUARDRAILS,
   DEFAULT_BOT_MEMORY_POLICY,
+  DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   DEFAULT_TEAM_BOTS_SETTINGS,
   DEFAULT_TEAM_MCP_REGISTRY_SETTINGS,
   extractDurablePreferenceCandidate,
@@ -303,6 +306,7 @@ export {
   isManagedBotMetadata,
   isValidSimpleCronExpr,
   makeBotDockKey,
+  MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   parseManagedBotMetadata,
   refreshLegacyLearningSchedule,
   sortBotsForDock,
@@ -642,6 +646,12 @@ export const TeamCollabPoliciesSchema = z.object({
   auditRetentionDays: z.number().int().min(7).max(3650).optional(),
   dailyMemberBudgetUsd: z.number().min(0).max(100000).optional(),
   dailyWorkspaceBudgetUsd: z.number().min(0).max(100000).optional(),
+  botThreadTaskAutoArchiveHours: z
+    .number()
+    .int()
+    .min(0)
+    .max(MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS)
+    .optional(),
 });
 export type TeamCollabPolicies = z.infer<typeof TeamCollabPoliciesSchema>;
 
@@ -690,6 +700,13 @@ export const TeamCollabSettingsSchema = z.object({
     .array(ModelPriceOverrideSchema)
     .catch(() => [] as ModelPriceOverride[])
     .default(() => []),
+  botThreadTaskAutoArchiveHours: z
+    .number()
+    .int()
+    .min(0)
+    .max(MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS)
+    .catch(DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS)
+    .default(DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS),
 });
 export type TeamCollabSettings = z.infer<typeof TeamCollabSettingsSchema>;
 
@@ -707,6 +724,7 @@ export const DEFAULT_TEAM_COLLAB_SETTINGS: TeamCollabSettings = {
   modelsDevEnabled: true,
   modelsDevEndpointUrl: DEFAULT_MODELS_DEV_ENDPOINT_URL,
   modelsDevPriceOverrides: [],
+  botThreadTaskAutoArchiveHours: DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
 };
 
 export const teamCollabSettings = defineSettings({
