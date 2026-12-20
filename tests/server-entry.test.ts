@@ -16,6 +16,7 @@ import {
   sidebarDevicePreferencesSettings,
   TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
   TEAM_COLLAB_BOT_ID_META_KEY,
+  TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
   TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
   TEAM_COLLAB_INTERNAL_META_KEY,
   TEAM_COLLAB_INTERNAL_NAMING_VALUE,
@@ -1013,5 +1014,254 @@ describe("index.server.ts entry point", () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it("recovers target turnId via expanded tail window on same-second preemption without silent misclassification", async () => {
+    const seedStore = new BotStore({ dataDir: tmpDir });
+    seedStore.upsertBot(
+      makeBotDefinition({
+        id: "preempt-bot",
+        name: "Preempt Bot",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+        primaryAgentId: "ag_preempt_pri",
+      }),
+    );
+    const seedMemory = new BotMemoryStore(seedStore);
+    seedMemory.upsertThread({
+      threadId: "thr_del_preempt",
+      botId: "preempt-bot",
+      agentId: "ag_del_preempt",
+      title: "Delegate · Preempt",
+      kind: "delegation",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-20T00:00:00.000Z",
+      lastActivityAt: "2026-12-20T00:00:00.000Z",
+    });
+    seedMemory.createDelegation({
+      delegationId: "del_preempt_1",
+      callerAgentId: "ag_caller_preempt",
+      callerWorkspaceId: "ws-preempt",
+      callerTitle: "Caller",
+      botId: "preempt-bot",
+      botName: "Preempt Bot",
+      botThreadId: "thr_del_preempt",
+      botAgentId: "ag_del_preempt",
+      actorMemberId: "alice",
+      taskSummary: "Review PR",
+      intent: "review_changes",
+      mode: "async",
+      status: "running",
+      verdict: null,
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: "2026-12-20T00:00:00.000Z",
+      updatedAt: "2026-12-20T00:00:00.000Z",
+      completedAt: null,
+    });
+    seedMemory.close();
+
+    const mock = createMockServer();
+    teardown = contribute(mock.server, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+
+    const turnAfterHook = mock.registeredHooks.get("agent.turn.after")?.[0];
+    expect(turnAfterHook).toBeTypeOf("function");
+
+    const refetchCalls: Array<{ direction: string; limit: number; wholeTurns: boolean }> = [];
+    const sentToCaller: string[] = [];
+    let scenario: "direct" | "preempted" | "missing" = "direct";
+
+    const makeCtx = () => ({
+      paseo: {
+        agents: {
+          ref: (id: string) => ({
+            id,
+            current: () => ({
+              id,
+              cwd: path.join(tmpDir, "bots", "preempt-bot"),
+              provider: "codex",
+              metadata: {
+                [TEAM_COLLAB_BOT_ID_META_KEY]: "preempt-bot",
+                [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_del_preempt",
+              },
+            }),
+            refresh: async () => ({
+              agent: {
+                id,
+                cwd: path.join(tmpDir, "bots", "preempt-bot"),
+                provider: "codex",
+                metadata: {
+                  [TEAM_COLLAB_BOT_ID_META_KEY]: "preempt-bot",
+                  [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_del_preempt",
+                },
+              },
+            }),
+            send: async (text: string) => {
+              if (id === "ag_caller_preempt") {
+                sentToCaller.push(text);
+              }
+            },
+            timeline: {
+              refetch: async (opts: { direction: string; limit: number; wholeTurns: boolean }) => {
+                refetchCalls.push(opts);
+                if (scenario === "direct") {
+                  return {
+                    entries: [
+                      { turnId: "t_direct", item: { type: "user_message", text: "Ping" } },
+                      {
+                        turnId: "t_direct",
+                        item: { type: "assistant_message", text: "Direct reply" },
+                      },
+                    ],
+                  };
+                }
+                if (scenario === "preempted") {
+                  if (opts.limit === 1) {
+                    return {
+                      entries: [
+                        {
+                          turnId: "t_next_empty",
+                          item: { type: "user_message", text: "[Dispatched Agent Result]" },
+                        },
+                      ],
+                    };
+                  }
+                  return {
+                    entries: [
+                      { turnId: "t_prev", item: { type: "user_message", text: "Review task" } },
+                      {
+                        turnId: "t_prev",
+                        item: {
+                          type: "assistant_message",
+                          text: "Full review completed.\nVERDICT: APPROVE",
+                        },
+                      },
+                      {
+                        turnId: "t_next_empty",
+                        item: { type: "user_message", text: "[Dispatched Agent Result]" },
+                      },
+                    ],
+                  };
+                }
+                return {
+                  entries: [
+                    {
+                      turnId: "t_other_1",
+                      item: { type: "user_message", text: "Unrelated turn 1" },
+                    },
+                    ...(opts.limit >= 20
+                      ? [
+                          {
+                            turnId: "t_other_2",
+                            item: { type: "user_message", text: "Unrelated turn 2" },
+                          },
+                        ]
+                      : []),
+                    ...(opts.limit >= 50
+                      ? [
+                          {
+                            turnId: "t_other_3",
+                            item: { type: "user_message", text: "Unrelated turn 3" },
+                          },
+                        ]
+                      : []),
+                  ],
+                };
+              },
+            },
+          }),
+        },
+      },
+      signal: new AbortController().signal,
+    });
+
+    const botAgentPayload = {
+      id: "ag_del_preempt",
+      cwd: path.join(tmpDir, "bots", "preempt-bot"),
+      provider: "codex",
+      metadata: {
+        [TEAM_COLLAB_BOT_ID_META_KEY]: "preempt-bot",
+        [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_del_preempt",
+      },
+    };
+
+    // 1. Normal hit: single limit=1 refetch
+    scenario = "direct";
+    refetchCalls.length = 0;
+    await turnAfterHook!(
+      { agent: botAgentPayload, turnId: "t_direct", outcome: { kind: "completed" } },
+      makeCtx(),
+    );
+    expect(refetchCalls).toEqual([{ direction: "tail", limit: 1, wholeTurns: true }]);
+    expect(sentToCaller).toHaveLength(1);
+    expect(sentToCaller[0]).toContain("Direct reply");
+
+    // Seed second delegation for preemption test
+    const mem2 = new BotMemoryStore(new BotStore({ dataDir: tmpDir }));
+    mem2.createDelegation({
+      delegationId: "del_preempt_2",
+      callerAgentId: "ag_caller_preempt",
+      callerWorkspaceId: "ws-preempt",
+      callerTitle: "Caller",
+      botId: "preempt-bot",
+      botName: "Preempt Bot",
+      botThreadId: "thr_del_preempt",
+      botAgentId: "ag_del_preempt",
+      actorMemberId: "alice",
+      taskSummary: "Review PR #2",
+      intent: "review_changes",
+      mode: "async",
+      status: "running",
+      verdict: null,
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: "2026-12-20T00:01:00.000Z",
+      updatedAt: "2026-12-20T00:01:00.000Z",
+      completedAt: null,
+    });
+    mem2.close();
+
+    // 2. Same-second preemption: limit=1 sees empty t_next_empty, expands to limit=20 and recovers t_prev
+    scenario = "preempted";
+    refetchCalls.length = 0;
+    sentToCaller.length = 0;
+    await turnAfterHook!(
+      { agent: botAgentPayload, turnId: "t_prev", outcome: { kind: "completed" } },
+      makeCtx(),
+    );
+    expect(refetchCalls.map((c) => c.limit)).toEqual([1, 20]);
+    expect(sentToCaller).toHaveLength(1);
+    expect(sentToCaller[0]).toContain("Full review completed.");
+    expect(sentToCaller[0]).not.toContain("(no output recorded)");
+
+    const verifyAfterPreempt = new BotMemoryStore(new BotStore({ dataDir: tmpDir }));
+    expect(verifyAfterPreempt.getThread("thr_del_preempt")?.lastTurnStopKind).toBe("completed");
+    expect(verifyAfterPreempt.getDelegation("del_preempt_2")?.verdict).toBe("approve");
+    verifyAfterPreempt.close();
+
+    // 3. Still missing after limit=50: logs console.warn, does not misclassify as silent or leak t_other_*
+    scenario = "missing";
+    refetchCalls.length = 0;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await turnAfterHook!(
+        { agent: botAgentPayload, turnId: "t_vanished", outcome: { kind: "completed" } },
+        makeCtx(),
+      );
+      expect(refetchCalls.map((c) => c.limit)).toEqual([1, 20, 50]);
+      expect(warnSpy.mock.calls.some((args) => String(args[0] ?? "").includes("t_vanished"))).toBe(
+        true,
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+
+    const verifyAfterMissing = new BotMemoryStore(new BotStore({ dataDir: tmpDir }));
+    expect(verifyAfterMissing.getThread("thr_del_preempt")?.lastTurnStopKind).toBe("completed");
+    expect(verifyAfterMissing.getThread("thr_del_preempt")?.lastTurnStopKind).not.toBe("silent");
+    verifyAfterMissing.close();
   });
 });

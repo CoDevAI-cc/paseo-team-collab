@@ -169,7 +169,62 @@ import {
   isPersistentPermissionAction,
   type PermissionRequestLike,
 } from "./shared/permission-view.js";
-import { classifyTurnStop, extractTurnArtifacts } from "./shared/turn-classifier.js";
+import {
+  classifyTurnStop,
+  extractTurnArtifacts,
+  hasTurnIdInTimeline,
+  readTimelineEntries,
+} from "./shared/turn-classifier.js";
+
+const TIMELINE_TURN_FALLBACK_LIMITS = [20, 50] as const;
+
+async function fetchTimelineForTurn(
+  handle: {
+    timeline?: {
+      refetch?: (opts: {
+        direction: "tail";
+        limit: number;
+        wholeTurns: boolean;
+      }) => Promise<unknown>;
+    };
+  },
+  turnId: string | null | undefined,
+  fallbackLimits: readonly number[] = TIMELINE_TURN_FALLBACK_LIMITS,
+): Promise<unknown> {
+  if (typeof handle.timeline?.refetch !== "function") {
+    return null;
+  }
+  const cleanTurnId = typeof turnId === "string" ? turnId.trim() : "";
+  let page = await handle.timeline
+    .refetch({ direction: "tail", limit: 1, wholeTurns: true })
+    .catch(() => null);
+  if (!cleanTurnId || hasTurnIdInTimeline(page, cleanTurnId)) {
+    return page;
+  }
+  let prevCount = readTimelineEntries(page).length;
+  const hasMore = Boolean((page as { pageInfo?: { hasMore?: boolean } } | null)?.pageInfo?.hasMore);
+  if (prevCount === 0 && !hasMore) {
+    return page;
+  }
+  for (const limit of fallbackLimits) {
+    const nextPage = await handle.timeline
+      .refetch({ direction: "tail", limit, wholeTurns: true })
+      .catch(() => null);
+    if (!nextPage) {
+      break;
+    }
+    page = nextPage;
+    if (hasTurnIdInTimeline(page, cleanTurnId)) {
+      return page;
+    }
+    const nextCount = readTimelineEntries(page).length;
+    if (nextCount <= prevCount) {
+      break;
+    }
+    prevCount = nextCount;
+  }
+  return page;
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -3426,9 +3481,7 @@ export default function contribute(
       void (async () => {
         try {
           const handle = context.paseo.agents.ref(agent.id);
-          const tl = await handle.timeline
-            ?.refetch?.({ direction: "tail", limit: 1, wholeTurns: true })
-            .catch(() => null);
+          const tl = await fetchTimelineForTurn(handle, turnId);
           const turnArtifacts = extractTurnArtifacts(tl, turnId, agent.cwd);
           if (turnArtifacts.promptPreview) {
             namingManager.handleAgentTurnPrompt({
@@ -3500,11 +3553,7 @@ export default function contribute(
         const handle = context.paseo.agents.ref(agent.id);
         const [refreshed, fetchedTimeline] = await Promise.all([
           handle.refresh().catch(() => null),
-          handle.timeline?.refetch
-            ? handle.timeline
-                .refetch({ direction: "tail", limit: 1, wholeTurns: true })
-                .catch(() => null)
-            : Promise.resolve(null),
+          fetchTimelineForTurn(handle, turnId),
         ]);
         const snap = refreshed?.agent ?? handle.current?.() ?? null;
         currentUsage = snap?.lastUsage ?? undefined;
@@ -3588,6 +3637,12 @@ export default function contribute(
     }
 
     const artifacts = extractTurnArtifacts(timelinePage, turnId, effectiveCwd);
+    const timelineMissing = Boolean(turnId?.trim() && !artifacts.turnMatched);
+    if (timelineMissing) {
+      console.warn(
+        `[TeamCollab] Timeline turn '${turnId}' not found for agent '${agent.id}' after tail window expansion; skipping silent fallback.`,
+      );
+    }
     const outcomeKind = outcome?.kind ?? "completed";
     const outcomeErrorMessage =
       outcome && outcome.kind === "failed"
@@ -3599,6 +3654,7 @@ export default function contribute(
       assistantText: artifacts.assistantText,
       toolCallCount: artifacts.toolCallCount,
       hasAssistantMessage: artifacts.hasAssistantMessage,
+      timelineMissing,
       userInterrupted,
     });
 

@@ -377,6 +377,46 @@ describe("shared/turn-classifier", () => {
         "https://git.team.local/org/real/pulls/88",
       );
     });
+
+    it("returns turnMatched=false without falling back to last user_message when explicit turnId is missing", () => {
+      const timeline = {
+        entries: [
+          {
+            turnId: "t_next",
+            item: { type: "user_message", text: "Queued callback waking agent" },
+          },
+        ],
+      };
+
+      const missed = extractTurnArtifacts(timeline, "t_prev", "/ws");
+      expect(missed.turnMatched).toBe(false);
+      expect(missed.promptPreview).toBeNull();
+      expect(missed.assistantText).toBeNull();
+      expect(missed.resultSummary).toBeNull();
+      expect(missed.hasAssistantMessage).toBe(false);
+      expect(missed.toolCallCount).toBe(0);
+
+      const fallbackWhenNull = extractTurnArtifacts(timeline, null, "/ws");
+      expect(fallbackWhenNull.turnMatched).toBe(true);
+      expect(fallbackWhenNull.promptPreview).toBe("Queued callback waking agent");
+
+      expect(
+        classifyTurnStop({
+          outcomeKind: "completed",
+          hasAssistantMessage: false,
+          toolCallCount: 0,
+          timelineMissing: true,
+        }).stopKind,
+      ).toBe("completed");
+      expect(
+        classifyTurnStop({
+          outcomeKind: "completed",
+          hasAssistantMessage: false,
+          toolCallCount: 0,
+          timelineMissing: false,
+        }).stopKind,
+      ).toBe("silent");
+    });
   });
 
   describe("buildStopIssueKey, escapeCsvCell & compareIsoTimestamps", () => {

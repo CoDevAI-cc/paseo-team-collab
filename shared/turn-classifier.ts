@@ -379,6 +379,7 @@ export interface ClassifyTurnStopInput {
   assistantText?: string | null;
   toolCallCount?: number;
   hasAssistantMessage?: boolean;
+  timelineMissing?: boolean;
   userInterrupted?: boolean;
   referenceNow?: Date | number;
 }
@@ -430,6 +431,15 @@ export function classifyTurnStop(input: ClassifyTurnStopInput): TurnStopClassifi
 
   // Completed outcome
   if (!hasAssistant) {
+    if (input.timelineMissing === true) {
+      return {
+        stopKind: "completed",
+        asksUser: false,
+        nudgeKind: null,
+        nudgeQuote: null,
+        quotaResetAt: null,
+      };
+    }
     return {
       stopKind: toolCallCount > 0 ? "unfinished" : "silent",
       asksUser: false,
@@ -554,6 +564,20 @@ export function extractMessageText(item: Record<string, unknown>): string | null
   return null;
 }
 
+export function hasTurnIdInTimeline(
+  rawTimeline: unknown,
+  turnId: string | null | undefined,
+): boolean {
+  const cleanTurnId = typeof turnId === "string" ? turnId.trim() : "";
+  if (!cleanTurnId) {
+    return false;
+  }
+  const allEntries = readTimelineEntries(rawTimeline);
+  return allEntries.some(
+    (entry) => typeof entry.turnId === "string" && entry.turnId === cleanTurnId,
+  );
+}
+
 export interface ExtractedTurnArtifacts {
   promptPreview: string | null;
   promptExtractText: string | null;
@@ -562,6 +586,7 @@ export interface ExtractedTurnArtifacts {
   changedFiles: ChangedFilesSummary | null;
   toolCallCount: number;
   hasAssistantMessage: boolean;
+  turnMatched: boolean;
   prUrl: string | null;
   errorMessage: string | null;
 }
@@ -572,16 +597,15 @@ export function extractTurnArtifacts(
   workspaceCwd?: string | null,
 ): ExtractedTurnArtifacts {
   const allEntries = readTimelineEntries(rawTimeline);
+  const cleanTurnId = typeof turnId === "string" ? turnId.trim() : "";
 
   let selectedEntries: Record<string, unknown>[] = [];
-  if (turnId) {
+  if (cleanTurnId) {
     selectedEntries = allEntries.filter(
-      (entry) => typeof entry.turnId === "string" && entry.turnId === turnId,
+      (entry) => typeof entry.turnId === "string" && entry.turnId === cleanTurnId,
     );
-  }
-
-  // Fallback: take entries from the last user_message onward
-  if (selectedEntries.length === 0 && allEntries.length > 0) {
+  } else if (allEntries.length > 0) {
+    // Fallback only when turnId is absent: take entries from the last user_message onward
     let lastUserIdx = -1;
     for (let i = allEntries.length - 1; i >= 0; i -= 1) {
       const item = unwrapTimelineItem(allEntries[i]);
@@ -592,6 +616,7 @@ export function extractTurnArtifacts(
     }
     selectedEntries = lastUserIdx >= 0 ? allEntries.slice(lastUserIdx) : allEntries;
   }
+  const turnMatched = selectedEntries.length > 0;
 
   let latestUserText: string | null = null;
   const assistantTexts: string[] = [];
@@ -687,6 +712,7 @@ export function extractTurnArtifacts(
     changedFiles,
     toolCallCount,
     hasAssistantMessage: assistantTexts.length > 0,
+    turnMatched,
     prUrl: extractFirstPrUrl(shellPrCandidateTexts) ?? extractFirstPrUrl(assistantPrCandidateTexts),
     errorMessage,
   };
