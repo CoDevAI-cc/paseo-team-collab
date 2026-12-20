@@ -223,6 +223,8 @@
     "sidebarTitleLines3": "3 lines",
     "sidebarStickyHeadersLabel": "Sticky group headers",
     "sidebarStickyHeadersHint": "Pin the active group heading to the top while scrolling",
+    "sidebarTasksHeaderButtonLabel": "Show Bot Tasks button in header",
+    "sidebarTasksHeaderButtonHint": "Adds an icon-only Bot Tasks shortcut to the workspace header; its badge counts only interventions and drift-alert tasks",
     "sidebarManualOrderLabel": "Manual workspace order",
     "sidebarManualOrderHint": "Reorder workspaces via drag handle or move controls while keeping section grouping",
     "sidebarTextSizeLabel": "Row text size",

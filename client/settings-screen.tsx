@@ -2270,6 +2270,12 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
             value={sidebarPrefs.stickyHeaders}
             onValueChange={(val) => updateSidebarPrefs({ stickyHeaders: val })}
           />
+          <SettingsSwitch
+            label={t("settings.sidebarTasksHeaderButtonLabel")}
+            hint={t("settings.sidebarTasksHeaderButtonHint")}
+            value={sidebarPrefs.showTasksHeaderButton}
+            onValueChange={(val) => updateSidebarPrefs({ showTasksHeaderButton: val })}
+          />
           {layout.platform === "web" ? (
             <SettingsSwitch
               label={t("settings.sidebarBracketShortcutsLabel")}
