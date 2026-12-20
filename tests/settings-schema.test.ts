@@ -109,6 +109,7 @@ describe("persisted settings schemas & evolution guards", () => {
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
       botGraphShowHistory30d: true,
+      showTasksHeaderButton: false,
       languageOverride: "auto",
     });
 
@@ -331,6 +332,7 @@ describe("persisted settings schemas & evolution guards", () => {
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
       botGraphShowHistory30d: true,
+      showTasksHeaderButton: false,
       languageOverride: "auto",
     });
 
@@ -342,6 +344,14 @@ describe("persisted settings schemas & evolution guards", () => {
       botGraphShowHistory30d: false,
     });
     expect(parsedDisabledGraph.botGraphShowHistory30d).toBe(false);
+
+    expect(SidebarDevicePreferencesSchema.parse({}).showTasksHeaderButton).toBe(false);
+    expect(
+      SidebarDevicePreferencesSchema.parse({ showTasksHeaderButton: "yes" }).showTasksHeaderButton,
+    ).toBe(false);
+    expect(
+      SidebarDevicePreferencesSchema.parse({ showTasksHeaderButton: true }).showTasksHeaderButton,
+    ).toBe(true);
 
     // Completely non-object customFields falls back cleanly to defaults
     const parsedNonObjectCustomFields = SidebarDevicePreferencesSchema.parse({
@@ -393,6 +403,7 @@ describe("persisted settings schemas & evolution guards", () => {
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
+      showTasksHeaderButton: false,
       languageOverride: "auto",
     });
     expect(partialDevice.defaultMemberId).toBeUndefined();
