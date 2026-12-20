@@ -38,6 +38,7 @@ import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
 import { redactSecrets, truncateCodePoints } from "../shared/turn-classifier.js";
 import {
   BOT_ID_PATTERN,
+  buildDefaultLearningSchedule,
   canMemberEditBot,
   canMemberViewBot,
   classifyMemoryRelPath,
@@ -1947,6 +1948,7 @@ export class BotRuntime {
   async createBot(
     input: TeamCollabBotsCreateInput,
     paseo: PaseoApi | null | undefined,
+    locale?: string,
   ): Promise<{ ok: boolean; summary: BotRuntimeSummary }> {
     const actorMemberId = input.actorMemberId.trim();
     const requestedId = input.id?.trim();
@@ -1955,7 +1957,10 @@ export class BotRuntime {
       throw new Error(`Bot '${botId}' already exists`);
     }
 
-    this.assertValidSchedules(input.schedules, {
+    const resolvedSchedules = input.enablePeriodicLearning
+      ? [buildDefaultLearningSchedule({ id: botId, name: input.name, scope: input.scope }, locale)]
+      : (input.schedules ?? []);
+    this.assertValidSchedules(resolvedSchedules, {
       scope: input.scope,
       ownerMemberId: actorMemberId,
     });
@@ -1996,7 +2001,7 @@ export class BotRuntime {
         input.enabledBuiltinToolGroups ??
         (template ? [...template.recommendedToolGroups] : ["orchestration"]),
       webhooks: input.webhooks ?? [],
-      schedules: input.schedules ?? [],
+      schedules: resolvedSchedules,
       eventSubscriptions: input.eventSubscriptions ?? [],
       guardrails: input.guardrails ?? { ...DEFAULT_BOT_GUARDRAILS, writePolicy: "safe-auto" },
       ...(input.autoAttachToAgents ? { autoAttachToAgents: input.autoAttachToAgents } : {}),

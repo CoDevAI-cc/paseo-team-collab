@@ -1847,6 +1847,7 @@
     "providerLabel": "模型配置",
     "providerPlaceholder": "选填，例如 antigravity/gemini-4-hydrogen",
     "memorySection": "记忆策略与 MCP",
+    "enablePeriodicLearningCheckbox": "启用定时复盘学习（工作日 23:00，产出待审提案）",
     "memoryModeLocal": "仅本地文件",
     "memoryModeMcp": "仅外部 MCP",
     "memoryModeHybrid": "混合模式",

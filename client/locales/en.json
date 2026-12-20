@@ -1847,6 +1847,7 @@
     "providerLabel": "Provider / model",
     "providerPlaceholder": "Optional, e.g. antigravity/gemini-4-hydrogen",
     "memorySection": "Memory & MCP",
+    "enablePeriodicLearningCheckbox": "Enable periodic learning (weekdays 23:00, drafts proposals for review)",
     "memoryModeLocal": "Local files",
     "memoryModeMcp": "External MCP",
     "memoryModeHybrid": "Hybrid",

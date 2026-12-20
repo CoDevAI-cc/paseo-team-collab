@@ -53,6 +53,8 @@ import {
   sortBotsByUrgency,
   sortBotsForDock,
   splitBotProviderSpec,
+  TeamCollabBotsCreateInputSchema,
+  teamCollabBotsUpdateRpc,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_SCOPE_META_KEY,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
@@ -4016,6 +4018,48 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         },
       ],
     });
+    const parsed = TeamCollabBotsCreateInputSchema.safeParse({
+      name: "Opt-In Learner",
+      templateId: "custom",
+      scope: "personal",
+      actorMemberId: "jerry",
+      enablePeriodicLearning: true,
+    });
+    expect(parsed.success).toBe(true);
+    expect("enablePeriodicLearning" in teamCollabBotsUpdateRpc.input.shape).toBe(false);
+
+    const optInCreated = await runtime.createBot(
+      {
+        name: "Opt-In Learner",
+        templateId: "custom",
+        scope: "personal",
+        actorMemberId: "jerry",
+        enablePeriodicLearning: true,
+      },
+      mockPaseo,
+    );
+    expect(optInCreated.summary.bot.schedules).toHaveLength(1);
+    const createdLearning = optInCreated.summary.bot.schedules[0]!;
+    expect(createdLearning.id).toBe(BOT_PERIODIC_LEARNING_SCHEDULE_ID);
+    expect(createdLearning.kind).toBe("cron");
+    expect(createdLearning.cronExpr).toBe("0 23 * * 1-5");
+    expect(createdLearning.threadMode).toBe("dedicated");
+    expect(createdLearning.enabled).toBe(true);
+    expect(createdLearning.prompt).toContain("cycle (v4)");
+    expect(createdLearning.prompt).toContain(optInCreated.summary.bot.id);
+
+    const optOutCreated = await runtime.createBot(
+      {
+        name: "Opt-Out Learner",
+        templateId: "custom",
+        scope: "personal",
+        actorMemberId: "jerry",
+        enablePeriodicLearning: false,
+      },
+      mockPaseo,
+    );
+    expect(optOutCreated.summary.bot.schedules).toEqual([]);
+
     const emptySchedBot = (
       await runtime.createBot(
         {
