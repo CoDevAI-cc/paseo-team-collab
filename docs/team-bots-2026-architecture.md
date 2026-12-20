@@ -182,7 +182,7 @@ sequenceDiagram
 
 ## 八、Harness Curator 闭环自优化与可观测工具增强
 
-- **定位与目录资产（`server/bot-templates/harness-curator/`）**：提供面向 Team Bots 的周级 Harness 评测与提案种子模板，包含 `SOUL.md`、`AGENTS.md`、4 个渐进式技能包（`trace-diagnosis`、`harness-propose`、`regression-eval`、`pareto-select`）以及与检查器一一对应的 36 题固定回归集（`skills/regression-eval/references/regression-set.md` 与 `checkers.md`）。自身资产改动走 `bot_propose_evolution` 审批，跨 Bot 优化仅交付证据包与可回滚 diff。
+- **定位与目录资产（`server/bot-templates/harness-curator/`）**：提供面向 Team Bots 的周级 Harness 评测与提案种子模板，包含 `SOUL.md`、`AGENTS.md`、4 个渐进式技能包（`trace-diagnosis`、`harness-propose`、`regression-eval`、`pareto-select`）以及与检查器一一对应的 36 题固定回归集（`skills/regression-eval/references/regression-set.md` 与 `checkers.md`）。自身资产改动走 `bot_propose_evolution` 审批，跨 Bot 优化仅交付证据包与可回滚 diff。周级运行以 `memory/topics/harness-ledger.md` 为汇总账本，并在周期末向 owner 推送摘要通知。
 - **工具化采集链路（主链路 + 按需只读 SQLite 补充）**：`AGENTS.md` 第 1 步「采集」与 `trace-diagnosis` 技能统一以内置只读工具为主采集链路；仅在需要读取 `bots/bots.sqlite`（`bot_delegations` / `bot_trigger_runs`）或做跨字段/按 `agent_id` 的精确 SQL 聚合核验时，按需补充 `sqlite3 -readonly`：
   1. `bot_usage_turns(days, limit<=200, minCostUsd?, failedOnly?)`：按时间窗、Bot 归属（`personal` 仅限 `ownerMemberId`）与允许工作区过滤 `turn_events`（项目白名单不可核验时 fail-closed，可用时涵盖至多 200 个允许工作区与自身 `bot:<id>`），按 `cost_usd` 降序返回明细（含 `toolCallCount`、`cachedInputTokens`、`nudgeKind`）及过滤后总数 `total`（不受 `limit` 截断）；
   2. `bot_usage_summary(groupBy="member" | "bot" | "model")`：`groupBy="bot"` 按 `workspace_id` 的 `bot:` 前缀聚合为 `byBot`（非 Bot 工作区归入 `"non-bot"`），日期窗口改用本地日历日期与 `UsageLedger.formatLocalDate` 对齐，项目白名单不可核验时 fail-closed，合并至多 200 个允许工作区与自身 `bot:<id>` 并对累加费用做 `1e8` 舍入；
