@@ -62,6 +62,41 @@ async function prepareScheduleTriggersShot() {
   }
 }
 
+async function prepareOneLineBotCreateShot() {
+  const input = document.querySelector('[data-testid="bot-editor-one-line-input"]');
+  if (input) {
+    const prompt =
+      "Review Acme TypeScript PRs for async race conditions, auth guards, and concise rollback notes.";
+    const inputSetter = Object.getOwnPropertyDescriptor(
+      window.HTMLInputElement.prototype,
+      "value",
+    )?.set;
+    const textareaSetter = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype,
+      "value",
+    )?.set;
+    if (input instanceof window.HTMLTextAreaElement && textareaSetter) {
+      textareaSetter.call(input, prompt);
+    } else if (inputSetter) {
+      inputSetter.call(input, prompt);
+    } else {
+      input.value = prompt;
+    }
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const btn = document.querySelector('[data-testid="bot-editor-one-line-generate"]');
+  if (btn && typeof btn.click === "function") {
+    btn.click();
+  }
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  if (input) {
+    const card = input.closest("div")?.parentElement ?? input;
+    card.scrollIntoView({ block: "start", behavior: "instant" });
+  }
+}
+
 const SHOTS = [
   { query: "view=sidebar", file: "sidebar.png", width: 390, height: 860 },
   {
@@ -69,6 +104,13 @@ const SHOTS = [
     file: "bots-workbench.png",
     width: 1280,
     height: 820,
+  },
+  {
+    query: "view=bot-editor",
+    file: "bot-create-one-line.png",
+    width: 720,
+    height: 860,
+    beforeCapture: prepareOneLineBotCreateShot,
   },
   {
     query: "view=bots&inspectorTab=runtime",
@@ -134,6 +176,13 @@ const VERIFY_SHOTS = [
     height: 560,
   },
   { query: "view=bots", file: "bots-dark.png", width: 1280, height: 820 },
+  {
+    query: "view=bot-editor",
+    file: "bot-create-one-line-dark.png",
+    width: 720,
+    height: 860,
+    beforeCapture: prepareOneLineBotCreateShot,
+  },
   {
     query: "view=bots&botId=nightly-curator",
     file: "bots-hidden-dark.png",

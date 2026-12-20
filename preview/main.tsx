@@ -8,6 +8,7 @@ import type {
   PluginSidebarViewProps,
 } from "@getpaseo/plugin/client";
 import logoSvgUrl from "../assets/logo.svg";
+import { BotEditorModal } from "../client/bot-editor-modal";
 import { BotGraphScreen } from "../client/bot-graph-screen";
 import { BotWorkbenchScreen } from "../client/bot-workbench-screen";
 import { HandoffPanel } from "../client/handoff-panel";
@@ -36,6 +37,7 @@ const win = Reflect.get(globalThis, "window") as { location: { search: string } 
 const ALLOWED_VIEWS = new Set([
   "sidebar",
   "bots",
+  "bot-editor",
   "bot-graph",
   "handoff",
   "board",
@@ -131,6 +133,21 @@ function SingleView({
     focusBotId?: string;
   };
 }) {
+  if (activeView === "bot-editor") {
+    return (
+      <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
+        <BotEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={activeTheme}
+          actorMemberId="alice"
+          defaultHostId="mac-studio-01"
+          initialTemplateId="custom"
+        />
+      </View>
+    );
+  }
+
   if (activeView === "bot-graph") {
     const resolvedGraph = graphParams ?? {
       hostId: "mac-studio-01",
@@ -279,6 +296,7 @@ const DEMO_TABS = [
   { id: "board", label: "Flow Board" },
   { id: "sidebar", label: "Team Sidebar" },
   { id: "bots", label: "Team Bots" },
+  { id: "bot-editor", label: "Create Bot" },
   { id: "bot-graph", label: "Bot Graph" },
   { id: "handoff", label: "Handoff Panel" },
   { id: "triage", label: "Live Triage" },
