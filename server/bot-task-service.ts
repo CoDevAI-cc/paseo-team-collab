@@ -1153,7 +1153,6 @@ export class BotTaskService {
     const { parent, targetStatus, liveMap, nowMs, actorId } = params;
     const visited = new Set<string>([parent.taskId]);
     const queue: Array<{ taskId: string; depth: number }> = [{ taskId: parent.taskId, depth: 0 }];
-    const candidates: BotTaskDbRow[] = [];
 
     for (let i = 0; i < queue.length; i += 1) {
       const current = queue[i]!;
@@ -1161,45 +1160,61 @@ export class BotTaskService {
         continue;
       }
       const children = this.memoryStore.listChildTasks(current.taskId);
+      const nextQueueIds: string[] = [];
+      const activeAutoCandidates: BotTaskDbRow[] = [];
+
       for (const child of children) {
         if (visited.has(child.taskId)) continue;
         visited.add(child.taskId);
-        queue.push({ taskId: child.taskId, depth: current.depth + 1 });
-        if (
-          child.ownerBotId === parent.ownerBotId &&
-          child.autoCreated === true &&
-          isBotTaskActiveStatus(child.status)
-        ) {
-          candidates.push(child);
+        if (child.ownerBotId !== parent.ownerBotId) {
+          continue;
+        }
+        if (isBotTaskTerminalStatus(child.status)) {
+          nextQueueIds.push(child.taskId);
+          continue;
+        }
+        if (!child.autoCreated) {
+          continue;
+        }
+        if (isBotTaskActiveStatus(child.status)) {
+          activeAutoCandidates.push(child);
         }
       }
-    }
 
-    if (candidates.length === 0) {
-      return;
-    }
-
-    const hydratedCandidates = this.hydrateTaskRecords({
-      rows: candidates,
-      liveMap,
-      nowMs,
-    });
-    for (const candidate of hydratedCandidates) {
-      if (candidate.executionSummary.activeCount !== 0) {
-        continue;
+      if (activeAutoCandidates.length > 0) {
+        const hydratedCandidates = this.hydrateTaskRecords({
+          rows: activeAutoCandidates,
+          liveMap,
+          nowMs,
+        });
+        for (const candidate of hydratedCandidates) {
+          const execLinks = candidate.executionSummary.links;
+          if (
+            execLinks.length > 0 &&
+            (liveMap === null ||
+              execLinks.some((l) => !isBotTaskLinkTerminalRuntimeStatus(l.runtimeStatus)))
+          ) {
+            continue;
+          }
+          const cascaded = this.memoryStore.updateTask(candidate.taskId, {
+            status: targetStatus,
+            eventActorKind: "system",
+            eventActorId: actorId,
+            eventSummary: `Cascaded ${targetStatus} from parent task ${parent.taskId}`,
+          });
+          this.emitTaskChange({
+            botIds: [cascaded.task.ownerBotId],
+            taskId: cascaded.task.taskId,
+            eventKind: "status_changed",
+            updatedAt: cascaded.task.updatedAt,
+          });
+          nextQueueIds.push(candidate.taskId);
+        }
       }
-      const cascaded = this.memoryStore.updateTask(candidate.taskId, {
-        status: targetStatus,
-        eventActorKind: "system",
-        eventActorId: actorId,
-        eventSummary: `Cascaded ${targetStatus} from parent task ${parent.taskId}`,
-      });
-      this.emitTaskChange({
-        botIds: [cascaded.task.ownerBotId],
-        taskId: cascaded.task.taskId,
-        eventKind: "status_changed",
-        updatedAt: cascaded.task.updatedAt,
-      });
+
+      for (const nextId of nextQueueIds) {
+        queue.push({ taskId: nextId, depth: current.depth + 1 });
+      }
     }
   }
 
@@ -2594,8 +2609,14 @@ export class BotTaskService {
 
     const activePaseo = paseo ?? this.getPaseo?.();
     let explicitTaskId = pickTaskIdFromMetaAndLabels(agent.metadata, agent.labels);
+    const payloadParentAgentId =
+      agent.parentAgentId?.trim() ||
+      (typeof agent.labels?.["paseo.parent-agent-id"] === "string"
+        ? agent.labels["paseo.parent-agent-id"].trim()
+        : "") ||
+      "";
     let fallbackLabels: Record<string, unknown> | null = null;
-    if (!explicitTaskId && activePaseo?.agents?.ref) {
+    if ((!explicitTaskId || !payloadParentAgentId) && activePaseo?.agents?.ref) {
       try {
         const handle = activePaseo.agents.ref(agent.id) as {
           current?: () => { labels?: unknown } | null | undefined;
@@ -2607,7 +2628,9 @@ export class BotTaskService {
           !Array.isArray(rawFallbackLabels)
         ) {
           fallbackLabels = rawFallbackLabels as Record<string, unknown>;
-          explicitTaskId = pickTaskIdFromMetaAndLabels(null, fallbackLabels);
+          if (!explicitTaskId) {
+            explicitTaskId = pickTaskIdFromMetaAndLabels(null, fallbackLabels);
+          }
         }
       } catch {
         // Non-blocking fallback: ignore ref/current errors
@@ -2615,10 +2638,7 @@ export class BotTaskService {
     }
 
     const parentAgentId =
-      agent.parentAgentId?.trim() ||
-      (typeof agent.labels?.["paseo.parent-agent-id"] === "string"
-        ? agent.labels["paseo.parent-agent-id"].trim()
-        : "") ||
+      payloadParentAgentId ||
       (typeof fallbackLabels?.["paseo.parent-agent-id"] === "string"
         ? fallbackLabels["paseo.parent-agent-id"].trim()
         : "") ||
@@ -2707,7 +2727,7 @@ export class BotTaskService {
       }
     }
 
-    if (!taskRow && ownerBot) {
+    if (!taskRow && !explicitTaskId && ownerBot) {
       const cleanWorkspaceId = agent.workspaceId?.trim() || "";
       if (cleanWorkspaceId && !cleanWorkspaceId.startsWith("bot:")) {
         const wsTaskIds = this.memoryStore.findTaskIdsByLink("workspace", cleanWorkspaceId);
@@ -2765,6 +2785,22 @@ export class BotTaskService {
     }
 
     if (!taskRow) {
+      if (
+        explicitTaskId &&
+        agent.metadata?.[TEAM_COLLAB_TASK_ID_META_KEY] != null &&
+        activePaseo?.agents?.ref
+      ) {
+        try {
+          const handle = activePaseo.agents.ref(agent.id) as {
+            setMetadata?: (meta: Record<string, unknown>) => Promise<unknown>;
+          } | null;
+          if (typeof handle?.setMetadata === "function") {
+            await handle.setMetadata({ [TEAM_COLLAB_TASK_ID_META_KEY]: null }).catch(() => {});
+          }
+        } catch {
+          // Best-effort cleanup: ignore setMetadata errors
+        }
+      }
       return { captured: false, taskId: null, autoCreated: false };
     }
 

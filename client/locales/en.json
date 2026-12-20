@@ -2266,7 +2266,7 @@
     "tasksCountActive": "{{count}} active",
     "tasksCountDrift": "{{count}} needs review",
     "tasksDriftTitle": "Linked execution finished while task is still in progress",
-    "tasksDriftFailedTitle": "Linked execution failed or closed while task is still in progress",
+    "tasksDriftFailedTitle": "Linked execution failed or aborted while task is still in progress",
     "tasksSettlingHint": "Waiting briefly for bot callback verification...",
     "tasksMarkDoneAction": "Mark Done",
     "tasksMarkBlockedAction": "Mark Blocked",

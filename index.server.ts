@@ -2499,9 +2499,6 @@ export default function contribute(
         : undefined;
     const needsTaskIdBridge = Boolean(bridgedTaskId && rawMetaTaskId !== bridgedTaskId);
     if (reqRec.background === true) {
-      if (typeof reqRec.agentId === "string" && reqRec.agentId.trim()) {
-        namingManager.registerInternalAgent(reqRec.agentId);
-      }
       if (needsTaskIdBridge && bridgedTaskId) {
         return {
           config: payload.request.config,

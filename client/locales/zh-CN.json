@@ -2266,7 +2266,7 @@
     "tasksCountActive": "{{count}} 项活跃",
     "tasksCountDrift": "{{count}} 项待验收",
     "tasksDriftTitle": "关联执行已结束，业务状态仍为进行中",
-    "tasksDriftFailedTitle": "关联执行已失败或关闭，业务状态仍为进行中",
+    "tasksDriftFailedTitle": "关联执行已失败或中止，业务状态仍为进行中",
     "tasksSettlingHint": "等待 Bot 回调确认状态...",
     "tasksMarkDoneAction": "标记完成",
     "tasksMarkBlockedAction": "标记阻塞",

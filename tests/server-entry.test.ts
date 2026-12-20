@@ -6,6 +6,8 @@ import type { PluginCleanup, PluginRpcContract, SettingsDefinition } from "@getp
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import contribute from "../index.server.js";
+import { BotMemoryStore } from "../server/bot-memory.js";
+import { BotStore } from "../server/bot-store.js";
 import * as Contracts from "../shared/contracts.js";
 import {
   appearanceSettings,
@@ -18,9 +20,13 @@ import {
   TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
   TEAM_COLLAB_OWNER_META_KEY,
   TEAM_COLLAB_TASK_ID_META_KEY,
+  teamCollabBotsTaskGetRpc,
+  teamCollabBotsTasksEventsSubscription,
+  teamCollabBotsTasksListRpc,
   teamCollabSettings,
 } from "../shared/contracts.js";
 import * as Settings from "../shared/settings.js";
+import { makeBotDefinition } from "./helpers/bot-fixtures.js";
 
 const RPC_NAME_PATTERN = /^[a-z][a-z0-9._-]*$/;
 
@@ -56,6 +62,10 @@ function createMockServer() {
   const registeredSettings: SettingsDefinition[] = [];
   const registeredRpcs = new Map<string, PluginRpcContract>();
   const registeredRpcHandlers = new Map<string, (input: unknown, ctx: unknown) => unknown>();
+  const registeredSubscriptionHandlers = new Map<
+    string,
+    (input: unknown, ctx: { push: (event: unknown) => void; signal: AbortSignal }) => unknown
+  >();
   const registeredHooks = new Map<string, Array<(payload: unknown, ctx: unknown) => unknown>>();
   const pendingReads: Promise<unknown>[] = [];
 
@@ -81,6 +91,14 @@ function createMockServer() {
         registeredRpcHandlers.set(
           contract.name,
           handler as (input: unknown, ctx: unknown) => unknown,
+        );
+      } else {
+        registeredSubscriptionHandlers.set(
+          contract.name,
+          handler as (
+            input: unknown,
+            ctx: { push: (event: unknown) => void; signal: AbortSignal },
+          ) => unknown,
         );
       }
     },
@@ -114,6 +132,7 @@ function createMockServer() {
     registeredSettings,
     registeredRpcs,
     registeredRpcHandlers,
+    registeredSubscriptionHandlers,
     registeredHooks,
     flushInitialReads: async () => {
       await Promise.allSettled(pendingReads);
@@ -363,5 +382,152 @@ describe("index.server.ts entry point", () => {
       [TEAM_COLLAB_OWNER_META_KEY]: inheritedOwner,
       [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_fg_2",
     });
+  });
+
+  it("keeps background child agents with agentId tracked through agent.create.before -> agent.create.after -> agent.turn.after", async () => {
+    const seedStore = new BotStore({ dataDir: tmpDir });
+    seedStore.upsertBot(
+      makeBotDefinition({
+        id: "conductor-bg-e2e",
+        name: "BG E2E Bot",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+        primaryAgentId: "ag_parent_bg_e2e",
+      }),
+    );
+    const seedMemory = new BotMemoryStore(seedStore);
+    seedMemory.upsertThread({
+      threadId: "thr_bg_e2e",
+      botId: "conductor-bg-e2e",
+      agentId: "ag_parent_bg_e2e",
+      title: "Main",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-18T00:00:00.000Z",
+      lastActivityAt: "2026-12-18T00:00:00.000Z",
+    });
+    const seededTask = seedMemory.createTask({
+      title: "Seeded BG E2E task",
+      status: "pending",
+      ownerBotId: "conductor-bg-e2e",
+      requesterKind: "member",
+      requesterId: "alice",
+      autoCreated: false,
+    });
+    seedMemory.close();
+
+    const mock = createMockServer();
+    teardown = contribute(mock.server, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+
+    const subHandler = mock.registeredSubscriptionHandlers.get(
+      teamCollabBotsTasksEventsSubscription.name,
+    );
+    expect(subHandler).toBeTypeOf("function");
+    const pushedEvents: Array<{ taskId?: string | null; eventKind?: string }> = [];
+    const ac = new AbortController();
+    subHandler!(
+      { botId: "conductor-bg-e2e" },
+      {
+        push: (ev) => {
+          pushedEvents.push(ev as { taskId?: string | null; eventKind?: string });
+        },
+        signal: ac.signal,
+      },
+    );
+
+    const beforeHook = mock.registeredHooks.get("agent.create.before")?.[0];
+    const afterHook = mock.registeredHooks.get("agent.create.after")?.[0];
+    const turnAfterHook = mock.registeredHooks.get("agent.turn.after")?.[0];
+    expect(beforeHook).toBeTypeOf("function");
+    expect(afterHook).toBeTypeOf("function");
+    expect(turnAfterHook).toBeTypeOf("function");
+    const getTaskHandler = mock.registeredRpcHandlers.get(teamCollabBotsTaskGetRpc.name)!;
+    const listTasksHandler = mock.registeredRpcHandlers.get(teamCollabBotsTasksListRpc.name)!;
+
+    const baseConfig = { provider: "codex/gpt-5", cwd: tmpDir };
+    const ctxEmpty = { paseo: {} };
+
+    // Step 1: agent.create.before with agentId + background: true bridges task-id without marking agent internal
+    const beforeRes = (await beforeHook!(
+      {
+        request: {
+          agentId: "ag_bg_e2e_child",
+          config: baseConfig,
+          workspaceId: "ws-e2e",
+          background: true,
+          metadata: {},
+          labels: { [TEAM_COLLAB_TASK_ID_META_KEY]: seededTask.taskId },
+        },
+      },
+      ctxEmpty,
+    )) as { metadata?: Record<string, unknown> } | undefined;
+    expect(beforeRes?.metadata?.[TEAM_COLLAB_TASK_ID_META_KEY]).toBe(seededTask.taskId);
+
+    // Step 2: agent.create.after binds existing task without creating a duplicate
+    await afterHook!(
+      {
+        agent: {
+          id: "ag_bg_e2e_child",
+          title: "BG Worker",
+          workspaceId: "ws-e2e",
+          parentAgentId: "ag_parent_bg_e2e",
+          provider: "codex/gpt-5",
+          cwd: tmpDir,
+          background: true,
+          metadata: beforeRes?.metadata ?? {},
+        },
+      },
+      ctxEmpty,
+    );
+
+    const detail = (await getTaskHandler(
+      { actorMemberId: "alice", taskId: seededTask.taskId },
+      ctxEmpty,
+    )) as {
+      found: boolean;
+      detail: {
+        task: {
+          status: string;
+          links: Array<{ kind: string; targetId: string }>;
+        };
+      } | null;
+    };
+    expect(detail.found).toBe(true);
+    expect(detail.detail?.task.status).toBe("in_progress");
+    expect(
+      detail.detail?.task.links.some((l) => l.kind === "agent" && l.targetId === "ag_bg_e2e_child"),
+    ).toBe(true);
+
+    const listed = (await listTasksHandler(
+      { actorMemberId: "alice", botId: "conductor-bg-e2e" },
+      ctxEmpty,
+    )) as { tasks: Array<{ taskId: string }> };
+    expect(listed.tasks).toHaveLength(1);
+
+    // Step 3: agent.turn.after is NOT short-circuited by namingManager.isInternalAgent
+    pushedEvents.length = 0;
+    await turnAfterHook!(
+      {
+        agent: {
+          id: "ag_bg_e2e_child",
+          title: "BG Worker",
+          workspaceId: "ws-e2e",
+          parentAgentId: "ag_parent_bg_e2e",
+          provider: "codex/gpt-5",
+          cwd: tmpDir,
+          background: true,
+          metadata: beforeRes?.metadata ?? {},
+        },
+        turnId: "turn_bg_1",
+        outcome: { kind: "completed" },
+      },
+      ctxEmpty,
+    );
+    expect(pushedEvents).toContainEqual(
+      expect.objectContaining({ taskId: seededTask.taskId, eventKind: "updated" }),
+    );
+    ac.abort();
   });
 });
