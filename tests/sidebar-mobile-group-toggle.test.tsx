@@ -451,4 +451,16 @@ describe("iOS sidebar group toggle regression", () => {
     expect(block).toContain("members.forEach(");
     expect(block).not.toMatch(/for\s*\(\s*const\s+member\s+of\s+members\s*\)/);
   });
+
+  it("uses per-iteration function scope (forEach) for async notification filter probe in remote-workspaces.ts", () => {
+    const sourceText = readFileSync(path.join(repoRoot, "client/remote-workspaces.ts"), "utf8");
+    const start = sourceText.indexOf("const candidateHostIds = new Set<string>();");
+    expect(start).toBeGreaterThan(-1);
+    const end = sourceText.indexOf("return () => {", start);
+    expect(end).toBeGreaterThan(start);
+    const block = sourceText.slice(start, end);
+
+    expect(block).toContain("candidateHostIds.forEach(");
+    expect(block).not.toMatch(/for\s*\(\s*const\s+hostId\s+of\s+candidateHostIds\s*\)/);
+  });
 });
