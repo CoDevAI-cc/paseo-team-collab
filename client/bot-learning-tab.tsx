@@ -65,6 +65,7 @@ export function BotLearningTab({ theme, params }: PluginScreenProps) {
     parseInitialTargetFilter(params.target),
   );
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const inFlightOpRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -145,10 +146,11 @@ export function BotLearningTab({ theme, params }: PluginScreenProps) {
         toast.error(t("bots.needActorNotice"));
         return;
       }
-      if (!item.canEdit || busyKey !== null) return;
+      if (!item.canEdit || inFlightOpRef.current !== null) return;
       const hostEntry = getTeamCollabHostEntry(item.hostId);
       if (!hostEntry?.resolveBotEvolution) return;
       const opKey = `single:${item.hostId}:${item.proposalId}`;
+      inFlightOpRef.current = opKey;
       setBusyKey(opKey);
       try {
         await hostEntry.resolveBotEvolution({
@@ -166,12 +168,15 @@ export function BotLearningTab({ theme, params }: PluginScreenProps) {
           );
         }
       } finally {
+        if (inFlightOpRef.current === opKey) {
+          inFlightOpRef.current = null;
+        }
         if (mountedRef.current) {
           setBusyKey((curr) => (curr === opKey ? null : curr));
         }
       }
     },
-    [busyKey, effectiveActorMemberId, reload, t, toast],
+    [effectiveActorMemberId, reload, t, toast],
   );
 
   const handleBatchAcceptKnowledge = useCallback(
@@ -180,11 +185,12 @@ export function BotLearningTab({ theme, params }: PluginScreenProps) {
         toast.error(t("bots.needActorNotice"));
         return;
       }
-      if (group.knowledgeItems.length === 0 || busyKey !== null) return;
+      if (group.knowledgeItems.length === 0 || inFlightOpRef.current !== null) return;
       if (!group.knowledgeItems.every((entry) => entry.canEdit)) return;
       const hostEntry = getTeamCollabHostEntry(group.hostId);
       if (!hostEntry?.batchAcceptBotEvolutions) return;
       const opKey = `batch:${group.groupKey}`;
+      inFlightOpRef.current = opKey;
       setBusyKey(opKey);
       try {
         const res = await hostEntry.batchAcceptBotEvolutions({
@@ -206,12 +212,15 @@ export function BotLearningTab({ theme, params }: PluginScreenProps) {
           );
         }
       } finally {
+        if (inFlightOpRef.current === opKey) {
+          inFlightOpRef.current = null;
+        }
         if (mountedRef.current) {
           setBusyKey((curr) => (curr === opKey ? null : curr));
         }
       }
     },
-    [busyKey, effectiveActorMemberId, reload, t, toast],
+    [effectiveActorMemberId, reload, t, toast],
   );
 
   const getFilterLabel = (filter: LearningTargetFilter): string => {

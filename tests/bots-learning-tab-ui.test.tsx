@@ -425,4 +425,119 @@ describe("BotLearningTab & BotInboxSheet learning navigation", () => {
       reg.dispose();
     }
   });
+
+  it("deduplicates same-tick double trigger on batch knowledge accept via ref lock", async () => {
+    setPlatformOs("ios");
+    setDefaultMemberId("jerry");
+
+    let resolveBatch!: () => void;
+    const batchCalls: string[][] = [];
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listPendingBotEvolutions: async () => ({
+        hostId: "m4",
+        items: [
+          {
+            proposalId: "p_lock_1",
+            botId: "alpha",
+            botName: "Alpha Bot",
+            target: "knowledge",
+            skillId: null,
+            targetPath: "knowledge/a.md",
+            relPath: "knowledge/a.md",
+            title: "Fact A",
+            rationale: "R1",
+            createdAt: "2026-12-21T01:00:00.000Z",
+            riskTier: "low",
+            currentMarkdown: "",
+            proposedMarkdown: "a",
+            canEdit: true,
+          },
+          {
+            proposalId: "p_lock_2",
+            botId: "alpha",
+            botName: "Alpha Bot",
+            target: "knowledge",
+            skillId: null,
+            targetPath: "knowledge/b.md",
+            relPath: "knowledge/b.md",
+            title: "Fact B",
+            rationale: "R2",
+            createdAt: "2026-12-21T02:00:00.000Z",
+            riskTier: "low",
+            currentMarkdown: "",
+            proposedMarkdown: "b",
+            canEdit: true,
+          },
+        ],
+      }),
+      batchAcceptBotEvolutions: async (input) => {
+        batchCalls.push([...input.proposalIds]);
+        if (batchCalls.length === 1) {
+          await new Promise<void>((resolve) => {
+            resolveBatch = resolve;
+          });
+        }
+        return {
+          ok: true,
+          accepted: [],
+          proposals: [],
+        };
+      },
+    });
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotLearningTab
+            theme={TEST_THEME}
+            host={{ id: "m4", label: "m4" }}
+            layout={{ compact: false, platform: "ios" }}
+            params={{}}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      const batchBtn = findDirectByTestId(renderer!.root, "bot-learning-batch-accept-alpha")[0]!;
+      let firstRun!: Promise<void>;
+      let secondRun!: Promise<void>;
+      await act(async () => {
+        firstRun = batchBtn.props.onPress();
+        secondRun = batchBtn.props.onPress();
+      });
+      expect(batchCalls).toHaveLength(1);
+      expect(batchCalls[0]).toEqual(["p_lock_2", "p_lock_1"]);
+
+      await act(async () => {
+        resolveBatch();
+        await Promise.all([firstRun, secondRun]);
+      });
+
+      const batchBtnAfter = findDirectByTestId(
+        renderer!.root,
+        "bot-learning-batch-accept-alpha",
+      )[0]!;
+      await act(async () => {
+        await batchBtnAfter.props.onPress();
+      });
+      expect(batchCalls).toHaveLength(2);
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
+      reg.dispose();
+    }
+  });
 });
