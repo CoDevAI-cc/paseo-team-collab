@@ -32,12 +32,63 @@ export type BotGraphViewMode = z.infer<typeof BotGraphViewModeSchema>;
 export const BotGraphTaskFlowLayoutModeSchema = z.enum(["swimlane", "tree"]);
 export type BotGraphTaskFlowLayoutMode = z.infer<typeof BotGraphTaskFlowLayoutModeSchema>;
 
+export const BotGraphMemberLifecycleSummarySchema = z.object({
+  totalBots: z.number().int().nonnegative().default(0),
+  runningBots: z.number().int().nonnegative().default(0),
+  needsReplyBots: z.number().int().nonnegative().default(0),
+  waitingPermissionBots: z.number().int().nonnegative().default(0),
+  errorBots: z.number().int().nonnegative().default(0),
+  pausedBots: z.number().int().nonnegative().default(0),
+  idleBots: z.number().int().nonnegative().default(0),
+});
+export type BotGraphMemberLifecycleSummary = z.infer<typeof BotGraphMemberLifecycleSummarySchema>;
+
+export function createEmptyMemberLifecycleSummary(): BotGraphMemberLifecycleSummary {
+  return {
+    totalBots: 0,
+    runningBots: 0,
+    needsReplyBots: 0,
+    waitingPermissionBots: 0,
+    errorBots: 0,
+    pausedBots: 0,
+    idleBots: 0,
+  };
+}
+
+export function summarizeMemberBotLifecycle(
+  bots: ReadonlyArray<Pick<BotGraphTopologyBotNode, "status">>,
+): BotGraphMemberLifecycleSummary {
+  let runningBots = 0;
+  let needsReplyBots = 0;
+  let waitingPermissionBots = 0;
+  let errorBots = 0;
+  let pausedBots = 0;
+  let idleBots = 0;
+  for (const bot of bots) {
+    if (bot.status === "running") runningBots += 1;
+    else if (bot.status === "needs_input") needsReplyBots += 1;
+    else if (bot.status === "waiting_permission") waitingPermissionBots += 1;
+    else if (bot.status === "error") errorBots += 1;
+    else if (bot.status === "paused") pausedBots += 1;
+    else idleBots += 1;
+  }
+  return {
+    totalBots: bots.length,
+    runningBots,
+    needsReplyBots,
+    waitingPermissionBots,
+    errorBots,
+    pausedBots,
+    idleBots,
+  };
+}
+
 export const BotGraphTopologyMemberNodeSchema = z.object({
   nodeKey: z.string().min(1),
   memberId: z.string().min(1),
   name: z.string().min(1),
   activeBotCount: z.number().int().nonnegative().default(0),
-  activeTaskCount: z.number().int().nonnegative().default(0),
+  lifecycleSummary: BotGraphMemberLifecycleSummarySchema.default(createEmptyMemberLifecycleSummary),
 });
 export type BotGraphTopologyMemberNode = z.infer<typeof BotGraphTopologyMemberNodeSchema>;
 
@@ -622,7 +673,7 @@ export function computeTopologyCanvasLayout(
       x: tier0X,
       y: y0,
       width: tier0W,
-      height: 58,
+      height: 62,
     };
     memberRects.push(rect);
     rectByKey.set(rect.nodeKey, rect);

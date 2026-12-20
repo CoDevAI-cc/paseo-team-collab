@@ -21,8 +21,96 @@ import {
   getAgentRuntimeStatusLabelKey,
   getBotRuntimeStatusLabelKey,
 } from "./bot-task-timeline-card.js";
-import { translateCount, useTeamCollabTranslation } from "./messages.js";
+import {
+  translateCount,
+  useTeamCollabTranslation,
+  type TeamCollabTranslateFn,
+} from "./messages.js";
 import { GraphEdgeSvgOverlay, type GraphSvgPathSpec } from "./web.js";
+
+export type MemberLifecycleTone = "default" | "accent" | "warning" | "danger" | "muted";
+
+export interface MemberLifecycleSegment {
+  readonly key: string;
+  readonly label: string;
+  readonly tone: MemberLifecycleTone;
+}
+
+export function buildMemberLifecycleSegments(
+  member: BotGraphTopologyMemberNode,
+  t: TeamCollabTranslateFn,
+): MemberLifecycleSegment[] {
+  const ls = member.lifecycleSummary;
+  const totalBots = Math.max(ls?.totalBots ?? 0, member.activeBotCount);
+  const segments: MemberLifecycleSegment[] = [
+    {
+      key: "total",
+      label: translateCount(
+        t,
+        totalBots,
+        "botGraph.memberBotsCountOne",
+        "botGraph.memberBotsCount",
+      ),
+      tone: "default",
+    },
+  ];
+  const runningBots = ls?.runningBots ?? 0;
+  const waitingPermissionBots = ls?.waitingPermissionBots ?? 0;
+  const needsReplyBots = ls?.needsReplyBots ?? 0;
+  const errorBots = ls?.errorBots ?? 0;
+  const pausedBots = ls?.pausedBots ?? 0;
+
+  if (runningBots > 0) {
+    segments.push({
+      key: "running",
+      label: t("botGraph.memberRunningCount", { count: runningBots }),
+      tone: "accent",
+    });
+  }
+  if (waitingPermissionBots > 0) {
+    segments.push({
+      key: "waiting_permission",
+      label: t("botGraph.memberAwaitingApprovalCount", { count: waitingPermissionBots }),
+      tone: "danger",
+    });
+  }
+  if (needsReplyBots > 0) {
+    segments.push({
+      key: "needs_input",
+      label: t("botGraph.memberNeedsReplyCount", { count: needsReplyBots }),
+      tone: "warning",
+    });
+  }
+  if (errorBots > 0) {
+    segments.push({
+      key: "error",
+      label: t("botGraph.memberErrorCount", { count: errorBots }),
+      tone: "danger",
+    });
+  }
+  if (pausedBots > 0) {
+    segments.push({
+      key: "paused",
+      label: t("botGraph.memberPausedCount", { count: pausedBots }),
+      tone: "muted",
+    });
+  }
+  if (
+    totalBots > 0 &&
+    runningBots === 0 &&
+    waitingPermissionBots === 0 &&
+    needsReplyBots === 0 &&
+    errorBots === 0 &&
+    pausedBots === 0
+  ) {
+    segments.push({
+      key: "idle",
+      label: t("botGraph.runtimeStatusIdle"),
+      tone: "muted",
+    });
+  }
+  return segments;
+}
 
 export interface BotTopologyViewProps {
   topology: BotGraphTopologyPayload;
@@ -310,19 +398,9 @@ export function BotTopologyView({
                     {m.name}
                   </Text>
                   <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                    {translateCount(
-                      t,
-                      m.activeBotCount,
-                      "botGraph.memberBotsCountOne",
-                      "botGraph.memberBotsCount",
-                    )}{" "}
-                    ·{" "}
-                    {translateCount(
-                      t,
-                      m.activeTaskCount,
-                      "botGraph.activeTasksCountOne",
-                      "botGraph.activeTasksCount",
-                    )}
+                    {buildMemberLifecycleSegments(m, t)
+                      .map((s) => s.label)
+                      .join(" · ")}
                   </Text>
                 </View>
               </Pressable>
@@ -658,22 +736,12 @@ export function BotTopologyView({
                     </Text>
                   </View>
                   <Text
-                    numberOfLines={1}
+                    numberOfLines={2}
                     style={{ fontSize: 11, color: theme.colors.foregroundMuted }}
                   >
-                    {translateCount(
-                      t,
-                      m.activeBotCount,
-                      "botGraph.memberBotsCountOne",
-                      "botGraph.memberBotsCount",
-                    )}{" "}
-                    ·{" "}
-                    {translateCount(
-                      t,
-                      m.activeTaskCount,
-                      "botGraph.activeTasksCountOne",
-                      "botGraph.activeTasksCount",
-                    )}
+                    {buildMemberLifecycleSegments(m, t)
+                      .map((s) => s.label)
+                      .join(" · ")}
                   </Text>
                 </Pressable>
               );

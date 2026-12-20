@@ -23,6 +23,7 @@ import {
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
 import { BotAvatar } from "./bot-avatars.js";
+import { buildMemberLifecycleSegments } from "./bot-topology-view.js";
 import {
   getAgentRuntimeStatusLabelKey,
   getAnyBotOrTaskStatusLabelKey,
@@ -166,39 +167,34 @@ export function BotGraphDetailDrawer({
   const renderBody = () => {
     if (selection.kind === "member") {
       const m = selection.member;
+      const lifecycleSegments = buildMemberLifecycleSegments(m, t);
       return (
         <View style={styles.bodyStack}>
           <View style={styles.metaChips}>
-            <View
-              style={[
-                styles.pill,
-                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
-              ]}
-            >
-              <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
-                {translateCount(
-                  t,
-                  m.activeBotCount,
-                  "botGraph.memberBotsCountOne",
-                  "botGraph.memberBotsCount",
-                )}
-              </Text>
-            </View>
-            <View
-              style={[
-                styles.pill,
-                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
-              ]}
-            >
-              <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
-                {translateCount(
-                  t,
-                  m.activeTaskCount,
-                  "botGraph.activeTasksCountOne",
-                  "botGraph.activeTasksCount",
-                )}
-              </Text>
-            </View>
+            {lifecycleSegments.map((seg) => {
+              let borderColor = theme.colors.border;
+              let textColor = theme.colors.foreground;
+              if (seg.tone === "accent") {
+                borderColor = theme.colors.accent;
+                textColor = theme.colors.accent;
+              } else if (seg.tone === "warning") {
+                borderColor = theme.colors.statusWarning;
+                textColor = theme.colors.statusWarning;
+              } else if (seg.tone === "danger") {
+                borderColor = theme.colors.statusDanger;
+                textColor = theme.colors.statusDanger;
+              } else if (seg.tone === "muted") {
+                textColor = theme.colors.foregroundMuted;
+              }
+              return (
+                <View
+                  key={seg.key}
+                  style={[styles.pill, { borderColor, backgroundColor: theme.colors.surface0 }]}
+                >
+                  <Text style={{ fontSize: 11, color: textColor }}>{seg.label}</Text>
+                </View>
+              );
+            })}
           </View>
           <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>@{m.memberId}</Text>
         </View>

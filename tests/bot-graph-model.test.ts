@@ -9,6 +9,7 @@ import {
   foldArchivedAgentsByWorkspace,
   formatTaskDurationCompact,
   mergeDynamicBotToBotEdges,
+  summarizeMemberBotLifecycle,
   type BotGraphTaskFlowEdge,
   type BotGraphTaskFlowLane,
   type BotGraphTaskFlowNode,
@@ -206,7 +207,15 @@ describe("shared/bot-graph-model", () => {
           memberId: "alice",
           name: "Alice",
           activeBotCount: 2,
-          activeTaskCount: 1,
+          lifecycleSummary: {
+            totalBots: 2,
+            runningBots: 1,
+            needsReplyBots: 0,
+            waitingPermissionBots: 0,
+            errorBots: 0,
+            pausedBots: 0,
+            idleBots: 1,
+          },
         },
       ],
       triggers: [
@@ -622,5 +631,26 @@ describe("shared/bot-graph-model", () => {
     expect(res.active).toBe(true);
     expect(res.highlightedNodeKeys.has("bot:solo-bot")).toBe(true);
     expect(res.highlightedNodeKeys.has("agent:ag-worker-solo")).toBe(true);
+  });
+
+  it("summarizes member bot lifecycle counts across all runtime statuses", () => {
+    const summary = summarizeMemberBotLifecycle([
+      { status: "running" },
+      { status: "needs_input" },
+      { status: "waiting_permission" },
+      { status: "error" },
+      { status: "paused" },
+      { status: "idle" },
+      { status: "unread" },
+    ]);
+    expect(summary).toEqual({
+      totalBots: 7,
+      runningBots: 1,
+      needsReplyBots: 1,
+      waitingPermissionBots: 1,
+      errorBots: 1,
+      pausedBots: 1,
+      idleBots: 2,
+    });
   });
 });

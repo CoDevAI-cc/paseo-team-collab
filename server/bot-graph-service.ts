@@ -10,6 +10,7 @@ import {
   isBotTaskLinkFailureRuntimeStatus,
   isBotTaskLinkTerminalRuntimeStatus,
   mergeDynamicBotToBotEdges,
+  summarizeMemberBotLifecycle,
   type BotDefinition,
   type BotGraphEdgeItemSummary,
   type BotGraphPendingPermissionEntry,
@@ -735,14 +736,13 @@ export class BotGraphService {
     };
 
     // Tier 0 Members & Triggers
-    const memberAccum = new Map<
-      string,
-      { memberId: string; activeBotIds: Set<string>; activeTaskIds: Set<string> }
-    >();
+    const botNodeById = new Map(botNodes.map((b) => [b.botId, b]));
+    const ownedBotNodesByMember = new Map<string, BotGraphTopologyBotNode[]>();
+    const memberAccum = new Map<string, { memberId: string; activeBotIds: Set<string> }>();
     const ensureMember = (memberId: string) => {
       let entry = memberAccum.get(memberId);
       if (!entry) {
-        entry = { memberId, activeBotIds: new Set(), activeTaskIds: new Set() };
+        entry = { memberId, activeBotIds: new Set() };
         memberAccum.set(memberId, entry);
       }
       return entry;
@@ -752,6 +752,12 @@ export class BotGraphService {
       const mem = ensureMember(bot.ownerMemberId);
       if (!bot.guardrails.pausedByGuardrail) {
         mem.activeBotIds.add(bot.id);
+      }
+      const botNode = botNodeById.get(bot.id);
+      if (botNode) {
+        const ownedList = ownedBotNodesByMember.get(bot.ownerMemberId) ?? [];
+        ownedList.push(botNode);
+        ownedBotNodesByMember.set(bot.ownerMemberId, ownedList);
       }
       addSimpleEdge({
         kind: "member_bot",
@@ -765,10 +771,7 @@ export class BotGraphService {
       if (task.requesterKind !== "member" || !task.requesterId) continue;
       const memberId = task.requesterId.trim();
       if (!memberId) continue;
-      const mem = ensureMember(memberId);
-      if (isBotTaskActiveStatus(task.status)) {
-        mem.activeTaskIds.add(task.taskId);
-      }
+      ensureMember(memberId);
       if (isBotTaskActiveStatus(task.status) || task.updatedAt >= since30dIso) {
         const safeRoot = toSafeRootId(task.rootTaskId);
         addSimpleEdge({
@@ -795,7 +798,7 @@ export class BotGraphService {
         memberId: m.memberId,
         name: rosterNameById.get(m.memberId) ?? m.memberId,
         activeBotCount: m.activeBotIds.size,
-        activeTaskCount: m.activeTaskIds.size,
+        lifecycleSummary: summarizeMemberBotLifecycle(ownedBotNodesByMember.get(m.memberId) ?? []),
       }))
       .sort((a, b) => a.name.localeCompare(b.name));
 

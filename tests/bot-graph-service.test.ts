@@ -1147,4 +1147,103 @@ describe("Team Bots Phase 3: BotGraphService", () => {
     const wsGroup = topo.workspaceGroups.find((wg) => wg.workspaceId === "ws-dsp");
     expect(wsGroup?.activeAgents.some((ag) => ag.agentId === "ag_dsp_worker")).toBe(true);
   });
+
+  it("derives member lifecycleSummary strictly from owned Tier-1 bots without activeTaskCount", async () => {
+    const botRunning = makeTeamBot("bot-mem-run", "Runner", "alice");
+    const botNeedsInput = makeTeamBot("bot-mem-input", "Asker", "alice");
+    const botPaused = makeBotDefinition({
+      ...makeTeamBot("bot-mem-paused", "Paused", "bob"),
+      guardrails: {
+        ...DEFAULT_BOT_GUARDRAILS,
+        pausedByGuardrail: true,
+      },
+    });
+    botStore.upsertBot(botRunning);
+    botStore.upsertBot(botNeedsInput);
+    botStore.upsertBot(botPaused);
+
+    const ts = "2026-12-18T11:00:00.000Z";
+    memoryStore.upsertThread({
+      threadId: "thr_mem_run",
+      botId: botRunning.id,
+      agentId: "ag_mem_run",
+      title: "Run Thread",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_mem_input",
+      botId: botNeedsInput.id,
+      agentId: "ag_mem_input",
+      title: "Input Thread",
+      isPrimary: true,
+      lastTurnAsksUser: true,
+      lastTurnStopKind: "asks_user",
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+    });
+
+    memoryStore.createTask({
+      taskId: "tsk_mem_1",
+      title: "Alice active task",
+      ownerBotId: botRunning.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      status: "in_progress",
+      nowIso: ts,
+    });
+
+    const graphService = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [],
+    });
+
+    const topo = await graphService.getTopology({
+      actorMemberId: "alice",
+      nowMs: Date.parse("2026-12-18T12:00:00.000Z"),
+      paseo: {
+        agents: {
+          list: async () => ({
+            entries: [
+              { id: "ag_mem_run", title: "Runner Agent", status: "running" },
+              { id: "ag_mem_input", title: "Asker Agent", status: "idle" },
+            ],
+          }),
+        },
+      },
+    });
+
+    const aliceNode = topo.members.find((m) => m.memberId === "alice")!;
+    expect("activeTaskCount" in aliceNode).toBe(false);
+    expect(aliceNode.activeBotCount).toBe(2);
+    expect(aliceNode.lifecycleSummary).toEqual({
+      totalBots: 2,
+      runningBots: 1,
+      needsReplyBots: 1,
+      waitingPermissionBots: 0,
+      errorBots: 0,
+      pausedBots: 0,
+      idleBots: 0,
+    });
+
+    const bobNode = topo.members.find((m) => m.memberId === "bob")!;
+    expect("activeTaskCount" in bobNode).toBe(false);
+    expect(bobNode.activeBotCount).toBe(0);
+    expect(bobNode.lifecycleSummary).toEqual({
+      totalBots: 1,
+      runningBots: 0,
+      needsReplyBots: 0,
+      waitingPermissionBots: 0,
+      errorBots: 0,
+      pausedBots: 1,
+      idleBots: 0,
+    });
+  });
 });

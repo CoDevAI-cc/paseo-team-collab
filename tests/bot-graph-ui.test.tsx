@@ -799,4 +799,74 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     await act(async () => drawerTree.unmount());
     reg.dispose();
   });
+
+  it("renders unified member lifecycle summary without activeTaskCount on topology cards and member detail drawer", async () => {
+    setPlatformOs("web");
+    const topo = buildShowcaseBotTopology("mac-studio-01");
+    const layout = { compact: false, platform: "web" as const, width: 1280, height: 820 } as never;
+
+    let topoTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      topoTree = TestRenderer.create(
+        <BotTopologyView
+          topology={topo}
+          showHistory30d
+          focusRootTaskId={null}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    const aliceCard = findByTestIdUnique(topoTree.root, "graph-node-member:alice");
+    const aliceText = collectTextContent(aliceCard).join(" ");
+    expect(aliceText).toContain("botGraph.memberBotsCount");
+    expect(aliceText).toContain("botGraph.memberRunningCount");
+    expect(aliceText).toContain("botGraph.memberNeedsReplyCount");
+    expect(aliceText).not.toContain("botGraph.activeTasksCount");
+    expect(aliceText).not.toContain("botGraph.activeTasksCountOne");
+
+    const bobCard = findByTestIdUnique(topoTree.root, "graph-node-member:bob");
+    const bobText = collectTextContent(bobCard).join(" ");
+    expect(bobText).toContain("botGraph.memberBotsCountOne");
+    expect(bobText).toContain("botGraph.memberAwaitingApprovalCount");
+    expect(bobText).not.toContain("botGraph.activeTasksCount");
+
+    await act(async () => topoTree.unmount());
+
+    const aliceMember = topo.members.find((m) => m.memberId === "alice")!;
+    let drawerTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      drawerTree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "member", member: aliceMember }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={topo}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    const drawerText = collectTextContent(drawerTree.root).join(" ");
+    expect(drawerText).toContain("botGraph.memberBotsCount");
+    expect(drawerText).toContain("botGraph.memberRunningCount");
+    expect(drawerText).toContain("botGraph.memberNeedsReplyCount");
+    expect(drawerText).not.toContain("botGraph.activeTasksCount");
+    expect(drawerText).not.toContain("botGraph.activeTasksCountOne");
+    await act(async () => drawerTree.unmount());
+  });
 });
