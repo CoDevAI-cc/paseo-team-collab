@@ -15,7 +15,7 @@ import { setActiveTeamCollabBot } from "../client/host-registry";
 import { TeamCollabSettingsScreen } from "../client/settings-screen";
 import { TeamCollabSidebar } from "../client/sidebar-view";
 import { TeamUsageScreen } from "../client/usage-screen";
-import { updateSidebarPreferences } from "../client/web";
+import { updateBotWorkbenchShowHiddenBots, updateSidebarPreferences } from "../client/web";
 import {
   getPreviewTheme,
   initShowcaseHostRegistry,
@@ -53,12 +53,15 @@ const rawWidth = Number(search.get("width"));
 const sidebarWidth =
   Number.isFinite(rawWidth) && rawWidth >= 240 && rawWidth <= 520 ? Math.round(rawWidth) : 390;
 const activeBotParam = search.get("activeBot")?.trim() || null;
+const botIdParam = search.get("botId")?.trim() || null;
+const showHiddenBotsParam = search.get("showHiddenBots") === "1";
 const inspectorTabParam = search.get("inspectorTab")?.trim() || null;
 const graphTabParam = search.get("tab")?.trim() === "task_flow" ? "task_flow" : "topology";
 const graphRootTaskParam = search.get("rootTaskId")?.trim() || null;
 const groupByParam = search.get("groupBy")?.trim() || null;
 if (view === "sidebar") {
   updateSidebarPreferences({ groupBy: groupByParam === "bot" ? "bot" : "owner" });
+  updateBotWorkbenchShowHiddenBots(showHiddenBotsParam);
 }
 if (activeBotParam) {
   const matchedBot = SHOWCASE_BOTS.find((item) => item.bot.id === activeBotParam);
@@ -148,8 +151,13 @@ function SingleView({
   }
 
   if (activeView === "bots") {
+    const matchedParamBot = botIdParam
+      ? SHOWCASE_BOTS.find((item) => item.bot.id === botIdParam)
+      : null;
     const resolvedTarget = {
-      ...(botParams ?? { hostId: "mac-studio-01", botId: "release-conductor" }),
+      ...(matchedParamBot
+        ? { hostId: matchedParamBot.hostId, botId: matchedParamBot.bot.id }
+        : (botParams ?? { hostId: "mac-studio-01", botId: "release-conductor" })),
       ...(inspectorTabParam && !botParams?.inspectorTab ? { inspectorTab: inspectorTabParam } : {}),
     };
     return (

@@ -121,7 +121,25 @@ const VERIFY_SHOTS = [
     width: 340,
     height: 620,
   },
+  {
+    query: "view=sidebar&width=280&showHiddenBots=1",
+    file: "sidebar-280-hidden-dark.png",
+    width: 340,
+    height: 560,
+  },
+  {
+    query: "view=sidebar&width=280&theme=light&showHiddenBots=1",
+    file: "sidebar-280-hidden-light.png",
+    width: 340,
+    height: 560,
+  },
   { query: "view=bots", file: "bots-dark.png", width: 1280, height: 820 },
+  {
+    query: "view=bots&botId=nightly-curator",
+    file: "bots-hidden-dark.png",
+    width: 1280,
+    height: 820,
+  },
   { query: "view=bots&inspectorTab=tasks", file: "bots-tasks-dark.png", width: 1280, height: 820 },
   {
     query: "view=bots&inspectorTab=runtime",

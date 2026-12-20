@@ -2085,9 +2085,15 @@ export function useProject<T>(
 function createInitialDevicePrefsValues(): Record<string, unknown> {
   const search = new URLSearchParams(getBrowserWindow()?.location?.search ?? "");
   const groupByParam = search.get("groupBy")?.trim();
+  const showHiddenBotsParam = search.get("showHiddenBots") === "1";
   return {
-    ...(groupByParam === "bot"
-      ? { "sidebar-device-prefs": { groupBy: "bot", defaultMemberId: "alice" } }
+    ...(groupByParam === "bot" || showHiddenBotsParam
+      ? {
+          "sidebar-device-prefs": {
+            ...(groupByParam === "bot" ? { groupBy: "bot", defaultMemberId: "alice" } : {}),
+            ...(showHiddenBotsParam ? { botWorkbenchUi: { showHiddenBots: true } } : {}),
+          },
+        }
       : {}),
     "team-collab": {
       soundAlerts: {
