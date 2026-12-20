@@ -1,8 +1,10 @@
 import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import {
+  BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT,
   BOT_GRAPH_HISTORY_WINDOW_DAYS,
   computeTaskFlowDagLayers,
+  deriveBotTaskThreadLifecycleState,
   filterTopologyEdgesByHistoryToggle,
   foldArchivedAgentsByWorkspace,
   isBotTaskActiveStatus,
@@ -10,7 +12,12 @@ import {
   isBotTaskLinkFailureRuntimeStatus,
   isBotTaskLinkTerminalRuntimeStatus,
   mergeDynamicBotToBotEdges,
+  pickLaterIsoTimestamp,
+  resolveBotThreadKind,
+  sortBotGraphThreadSummaries,
+  summarizeMemberBotLifecycle,
   type BotDefinition,
+  type BotGraphBotThreadSummary,
   type BotGraphEdgeItemSummary,
   type BotGraphPendingPermissionEntry,
   type BotGraphRootTaskChoice,
@@ -150,6 +157,11 @@ function isDelegationActiveStatus(status: string): boolean {
 
 function isTriggerKindSchedule(source: string): boolean {
   return source === "schedule";
+}
+
+function isDispatchCallbackTriggerRun(run: { source: string; triggerId?: string | null }): boolean {
+  const trigId = (run.triggerId ?? "").trim();
+  return trigId.startsWith("dispatch:") || run.source.trim().startsWith("dispatch:");
 }
 
 function extractBotIdFromRequester(requesterId: string | null | undefined): string | null {
@@ -651,6 +663,19 @@ export class BotGraphService {
       });
 
     // Build Tier 1 Bot Nodes
+    const allActiveVisibleThreadIds: string[] = [];
+    for (const bot of visibleBots) {
+      for (const thr of threadsByVisibleBot.get(bot.id) ?? []) {
+        if (!thr.archivedAt) {
+          allActiveVisibleThreadIds.push(thr.threadId);
+        }
+      }
+    }
+    const threadClosures =
+      allActiveVisibleThreadIds.length > 0
+        ? this.memoryStore.queryThreadTaskClosures(allActiveVisibleThreadIds)
+        : new Map<string, { totalCount: number; allTasksTerminal: boolean }>();
+
     const botNodes: BotGraphTopologyBotNode[] = [];
     for (const bot of visibleBots) {
       const threads = threadsByVisibleBot.get(bot.id) ?? [];
@@ -664,6 +689,79 @@ export class BotGraphService {
       ).length;
       const avatarDataUri =
         bot.avatar.kind === "image" ? this.botStore.readAvatarDataUri(bot.id) : null;
+
+      const activeThreads = threads.filter((thr) => !thr.archivedAt);
+      const rawThreadSummaries: BotGraphBotThreadSummary[] = activeThreads.map((thr) => {
+        const kind = resolveBotThreadKind(thr);
+        const closure = threadClosures.get(thr.threadId);
+        const lifecycleState = deriveBotTaskThreadLifecycleState({
+          thread: { ...thr, kind },
+          allTasksTerminal: Boolean(closure && closure.totalCount > 0 && closure.allTasksTerminal),
+        });
+        const live = liveMap?.get(thr.agentId);
+        const hasWaitingPerm =
+          (live?.pendingPermissionSummaries?.length ?? 0) > 0 ||
+          Boolean(live?.requiresAttention && live.attentionReason === "permission");
+        const hasRunning = Boolean(
+          live && (live.status === "running" || live.waitingOn > 0 || live.localWaitingOn > 0),
+        );
+        const hasNeedsInput = Boolean(
+          thr.lastTurnAsksUser ||
+          thr.lastTurnStopKind === "asks_user" ||
+          (live?.requiresAttention &&
+            (live.attentionReason === "question" ||
+              live.attentionReason === "asks_user" ||
+              live.attentionReason === "input")),
+        );
+        const hasError = Boolean(
+          live?.error ||
+          live?.status === "error" ||
+          thr.lastTurnStopKind === "failed" ||
+          thr.lastTurnStopKind === "quota",
+        );
+
+        let runtimeStatus: BotRuntimeStatus = "idle";
+        if (hasWaitingPerm) {
+          runtimeStatus = "waiting_permission";
+        } else if (hasRunning) {
+          runtimeStatus = "running";
+        } else if (hasNeedsInput) {
+          runtimeStatus = "needs_input";
+        } else if (hasError) {
+          runtimeStatus = "error";
+        }
+
+        const needsReply = runtimeStatus === "needs_input";
+        let waitingSince: string | null = null;
+        if (runtimeStatus === "waiting_permission") {
+          waitingSince =
+            live?.lastActivityAt ?? thr.lastActivityAt ?? thr.lastTurnCompletedAt ?? null;
+        } else if (runtimeStatus === "needs_input") {
+          waitingSince = thr.lastTurnCompletedAt ?? live?.lastActivityAt ?? thr.lastActivityAt;
+        }
+        const parsedWaitingMs = waitingSince ? Date.parse(waitingSince) : Number.NaN;
+        const waitingDurationMs = Number.isFinite(parsedWaitingMs)
+          ? Math.max(0, nowMs - parsedWaitingMs)
+          : null;
+        const lastActivityAt =
+          pickLaterIsoTimestamp(thr.lastActivityAt, live?.lastActivityAt) ?? thr.lastActivityAt;
+
+        return {
+          threadId: thr.threadId,
+          botId: thr.botId,
+          agentId: thr.agentId,
+          title: thr.title.trim() || thr.threadId,
+          kind,
+          lifecycleState,
+          runtimeStatus,
+          isPrimary: thr.isPrimary,
+          needsReply,
+          waitingSince,
+          waitingDurationMs,
+          lastActivityAt,
+        };
+      });
+      const sortedThreads = sortBotGraphThreadSummaries(rawThreadSummaries);
 
       botNodes.push({
         nodeKey: `bot:${bot.id}`,
@@ -680,6 +778,13 @@ export class BotGraphService {
         driftAlertTaskCount,
         pendingConfirmTaskCount,
         waitingPermissionCount: evalState.waitingPermissionCount,
+        activeThreadCount: sortedThreads.length,
+        needsReplyThreadCount: sortedThreads.filter((item) => item.needsReply).length,
+        threadSummaries: sortedThreads.slice(0, BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT),
+        extraThreads: sortedThreads.slice(
+          BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT,
+          BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT + 45,
+        ),
         primaryThreadId: evalState.primaryThreadId,
         primaryAgentId: evalState.primaryAgentId,
         pendingPermissions: evalState.pendingPermissions,
@@ -731,14 +836,13 @@ export class BotGraphService {
     };
 
     // Tier 0 Members & Triggers
-    const memberAccum = new Map<
-      string,
-      { memberId: string; activeBotIds: Set<string>; activeTaskIds: Set<string> }
-    >();
+    const botNodeById = new Map(botNodes.map((b) => [b.botId, b]));
+    const ownedBotNodesByMember = new Map<string, BotGraphTopologyBotNode[]>();
+    const memberAccum = new Map<string, { memberId: string; activeBotIds: Set<string> }>();
     const ensureMember = (memberId: string) => {
       let entry = memberAccum.get(memberId);
       if (!entry) {
-        entry = { memberId, activeBotIds: new Set(), activeTaskIds: new Set() };
+        entry = { memberId, activeBotIds: new Set() };
         memberAccum.set(memberId, entry);
       }
       return entry;
@@ -748,6 +852,12 @@ export class BotGraphService {
       const mem = ensureMember(bot.ownerMemberId);
       if (!bot.guardrails.pausedByGuardrail) {
         mem.activeBotIds.add(bot.id);
+      }
+      const botNode = botNodeById.get(bot.id);
+      if (botNode) {
+        const ownedList = ownedBotNodesByMember.get(bot.ownerMemberId) ?? [];
+        ownedList.push(botNode);
+        ownedBotNodesByMember.set(bot.ownerMemberId, ownedList);
       }
       addSimpleEdge({
         kind: "member_bot",
@@ -761,10 +871,7 @@ export class BotGraphService {
       if (task.requesterKind !== "member" || !task.requesterId) continue;
       const memberId = task.requesterId.trim();
       if (!memberId) continue;
-      const mem = ensureMember(memberId);
-      if (isBotTaskActiveStatus(task.status)) {
-        mem.activeTaskIds.add(task.taskId);
-      }
+      ensureMember(memberId);
       if (isBotTaskActiveStatus(task.status) || task.updatedAt >= since30dIso) {
         const safeRoot = toSafeRootId(task.rootTaskId);
         addSimpleEdge({
@@ -791,7 +898,7 @@ export class BotGraphService {
         memberId: m.memberId,
         name: rosterNameById.get(m.memberId) ?? m.memberId,
         activeBotCount: m.activeBotIds.size,
-        activeTaskCount: m.activeTaskIds.size,
+        lifecycleSummary: summarizeMemberBotLifecycle(ownedBotNodesByMember.get(m.memberId) ?? []),
       }))
       .sort((a, b) => a.name.localeCompare(b.name));
 
@@ -843,6 +950,7 @@ export class BotGraphService {
 
     for (const run of recentTriggerRuns) {
       if (!visibleBotIdSet.has(run.botId)) continue;
+      if (isDispatchCallbackTriggerRun(run)) continue;
       const trigKind: "schedule" | "event" = isTriggerKindSchedule(run.source)
         ? "schedule"
         : "event";

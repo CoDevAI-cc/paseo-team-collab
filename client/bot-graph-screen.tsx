@@ -13,6 +13,7 @@ import { BotTaskFlowView } from "./bot-task-flow-view.js";
 import { BotTopologyView } from "./bot-topology-view.js";
 import {
   getTeamCollabHostEntry,
+  openHostBotWorkbench,
   subscribeBotTasksChanged,
   useTeamCollabHosts,
 } from "./host-registry.js";
@@ -498,6 +499,14 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
               }
               theme={theme}
               onSelect={(nextSel) => setSelection(nextSel)}
+              onOpenThread={(botId, threadId) =>
+                openHostBotWorkbench({
+                  hostId: resolvedHostId,
+                  botId,
+                  threadId,
+                  ...(effectiveActorMemberId ? { actorMemberId: effectiveActorMemberId } : {}),
+                })
+              }
               onClearFocus={() => {
                 setFocusRootTaskId(null);
                 setFocusNodeKey(null);

@@ -3526,6 +3526,8 @@ export class BotMemoryStore {
          FROM bot_trigger_runs
          WHERE bot_id IN (${placeholders})
            AND source != 'delegation'
+           AND (trigger_id IS NULL OR trigger_id NOT LIKE 'dispatch:%')
+           AND source NOT LIKE 'dispatch:%'
            AND created_at >= ?
          ORDER BY created_at DESC
          LIMIT ?`,

@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import {
+  BotGraphTopologyPayloadSchema,
   computeTaskFlowCanvasLayout,
   computeTaskFlowDagLayers,
   computeTopologyCanvasLayout,
@@ -9,6 +10,9 @@ import {
   foldArchivedAgentsByWorkspace,
   formatTaskDurationCompact,
   mergeDynamicBotToBotEdges,
+  sortBotGraphThreadSummaries,
+  summarizeMemberBotLifecycle,
+  type BotGraphBotThreadSummary,
   type BotGraphTaskFlowEdge,
   type BotGraphTaskFlowLane,
   type BotGraphTaskFlowNode,
@@ -206,7 +210,15 @@ describe("shared/bot-graph-model", () => {
           memberId: "alice",
           name: "Alice",
           activeBotCount: 2,
-          activeTaskCount: 1,
+          lifecycleSummary: {
+            totalBots: 2,
+            runningBots: 1,
+            needsReplyBots: 0,
+            waitingPermissionBots: 0,
+            errorBots: 0,
+            pausedBots: 0,
+            idleBots: 1,
+          },
         },
       ],
       triggers: [
@@ -233,6 +245,10 @@ describe("shared/bot-graph-model", () => {
           activeTaskCount: 2,
           driftAlertTaskCount: 0,
           waitingPermissionCount: 0,
+          activeThreadCount: 0,
+          needsReplyThreadCount: 0,
+          threadSummaries: [],
+          extraThreads: [],
           primaryThreadId: "thr-1",
           primaryAgentId: "ag-bot-1",
           pendingPermissions: [],
@@ -253,6 +269,10 @@ describe("shared/bot-graph-model", () => {
           activeTaskCount: 1,
           driftAlertTaskCount: 0,
           waitingPermissionCount: 0,
+          activeThreadCount: 0,
+          needsReplyThreadCount: 0,
+          threadSummaries: [],
+          extraThreads: [],
           primaryThreadId: "thr-2",
           primaryAgentId: "ag-bot-2",
           pendingPermissions: [],
@@ -575,6 +595,10 @@ describe("shared/bot-graph-model", () => {
           activeTaskCount: 1,
           driftAlertTaskCount: 0,
           waitingPermissionCount: 0,
+          activeThreadCount: 0,
+          needsReplyThreadCount: 0,
+          threadSummaries: [],
+          extraThreads: [],
           primaryThreadId: "thr-solo",
           primaryAgentId: "ag-solo",
           pendingPermissions: [],
@@ -625,5 +649,224 @@ describe("shared/bot-graph-model", () => {
     expect(res.active).toBe(true);
     expect(res.highlightedNodeKeys.has("bot:solo-bot")).toBe(true);
     expect(res.highlightedNodeKeys.has("agent:ag-worker-solo")).toBe(true);
+  });
+
+  it("summarizes member bot lifecycle counts across all runtime statuses", () => {
+    const summary = summarizeMemberBotLifecycle([
+      { status: "running" },
+      { status: "needs_input" },
+      { status: "waiting_permission" },
+      { status: "error" },
+      { status: "paused" },
+      { status: "idle" },
+      { status: "unread" },
+    ]);
+    expect(summary).toEqual({
+      totalBots: 7,
+      runningBots: 1,
+      needsReplyBots: 1,
+      waitingPermissionBots: 1,
+      errorBots: 1,
+      pausedBots: 1,
+      idleBots: 2,
+    });
+  });
+
+  it("sorts bot thread summaries by urgency and waitingSince asc, and expands layout height without overlap", () => {
+    const mkThread = (
+      overrides: Partial<BotGraphBotThreadSummary> & { threadId: string },
+    ): BotGraphBotThreadSummary => ({
+      botId: "bot-1",
+      agentId: `ag-${overrides.threadId}`,
+      title: overrides.threadId,
+      kind: "human",
+      lifecycleState: "active",
+      runtimeStatus: "idle",
+      isPrimary: false,
+      needsReply: false,
+      waitingSince: null,
+      waitingDurationMs: null,
+      lastActivityAt: "2026-12-18T11:00:00.000Z",
+      ...overrides,
+    });
+
+    const sorted = sortBotGraphThreadSummaries([
+      mkThread({
+        threadId: "thr-ready",
+        lifecycleState: "ready_to_archive",
+        lastActivityAt: "2026-12-18T11:50:00.000Z",
+      }),
+      mkThread({
+        threadId: "thr-active-old",
+        lastActivityAt: "2026-12-18T10:00:00.000Z",
+      }),
+      mkThread({
+        threadId: "thr-active-new",
+        lastActivityAt: "2026-12-18T11:30:00.000Z",
+      }),
+      mkThread({
+        threadId: "thr-run",
+        runtimeStatus: "running",
+        lastActivityAt: "2026-12-18T11:20:00.000Z",
+      }),
+      mkThread({
+        threadId: "thr-error",
+        runtimeStatus: "error",
+        lastActivityAt: "2026-12-18T10:15:00.000Z",
+      }),
+      mkThread({
+        threadId: "thr-reply-newer",
+        runtimeStatus: "needs_input",
+        needsReply: true,
+        waitingSince: "2026-12-18T11:45:00.000Z",
+      }),
+      mkThread({
+        threadId: "thr-reply-oldest",
+        runtimeStatus: "needs_input",
+        needsReply: true,
+        waitingSince: "2026-12-18T11:10:00.000Z",
+      }),
+      mkThread({
+        threadId: "thr-perm",
+        runtimeStatus: "waiting_permission",
+        waitingSince: "2026-12-18T11:40:00.000Z",
+      }),
+    ]);
+
+    expect(sorted.map((t) => t.threadId)).toEqual([
+      "thr-perm",
+      "thr-reply-oldest",
+      "thr-reply-newer",
+      "thr-error",
+      "thr-run",
+      "thr-active-new",
+      "thr-active-old",
+      "thr-ready",
+    ]);
+
+    const payload: BotGraphTopologyPayload = {
+      hostId: "mac-studio-01",
+      generatedAt: "2026-12-18T12:00:00.000Z",
+      members: [],
+      triggers: [],
+      bots: [
+        {
+          nodeKey: "bot:bot-1",
+          botId: "bot-1",
+          name: "Bot 1",
+          shortName: null,
+          scope: "team",
+          hidden: false,
+          teamSlug: null,
+          avatar: { kind: "preset", presetId: "ops", color: "teal" },
+          avatarDataUri: null,
+          status: "needs_input",
+          activeTaskCount: 0,
+          driftAlertTaskCount: 0,
+          waitingPermissionCount: 0,
+          activeThreadCount: 7,
+          needsReplyThreadCount: 2,
+          threadSummaries: sorted.slice(0, 5),
+          extraThreads: sorted.slice(5),
+          primaryThreadId: "thr-active-new",
+          primaryAgentId: "ag-bot-1",
+          pendingPermissions: [],
+          pendingPermissionEntries: [],
+          relatedTaskIds: [],
+        },
+        {
+          nodeKey: "bot:bot-2",
+          botId: "bot-2",
+          name: "Bot 2",
+          shortName: null,
+          scope: "team",
+          hidden: false,
+          teamSlug: null,
+          avatar: { kind: "preset", presetId: "conductor", color: "blue" },
+          avatarDataUri: null,
+          status: "idle",
+          activeTaskCount: 0,
+          driftAlertTaskCount: 0,
+          waitingPermissionCount: 0,
+          activeThreadCount: 0,
+          needsReplyThreadCount: 0,
+          threadSummaries: [],
+          extraThreads: [],
+          primaryThreadId: null,
+          primaryAgentId: null,
+          pendingPermissions: [],
+          pendingPermissionEntries: [],
+          relatedTaskIds: [],
+        },
+      ],
+      workspaceGroups: [],
+      edges: [],
+      rootTaskChoices: [],
+    };
+
+    const collapsed = computeTopologyCanvasLayout(payload, { width: 1000, showHistory30d: true });
+    const expanded = computeTopologyCanvasLayout(payload, {
+      width: 1000,
+      showHistory30d: true,
+      expandedBotKeys: new Set(["bot:bot-1"]),
+    });
+    expect(expanded.botRects[0]!.height).toBeGreaterThan(collapsed.botRects[0]!.height);
+    expect(expanded.botRects[0]!.y + expanded.botRects[0]!.height).toBeLessThanOrEqual(
+      expanded.botRects[1]!.y,
+    );
+  });
+
+  it("parses legacy topology payloads with missing or null lifecycleSummary and thread fields safely", () => {
+    const emptyLifecycle = {
+      totalBots: 0,
+      runningBots: 0,
+      needsReplyBots: 0,
+      waitingPermissionBots: 0,
+      errorBots: 0,
+      pausedBots: 0,
+      idleBots: 0,
+    };
+
+    const parsedMissing = BotGraphTopologyPayloadSchema.parse({
+      hostId: "legacy-host",
+      generatedAt: "2026-12-18T12:00:00.000Z",
+      members: [{ nodeKey: "member:alice", memberId: "alice", name: "Alice", activeBotCount: 2 }],
+      bots: [{ nodeKey: "bot:b1", botId: "b1", name: "Legacy Bot" }],
+    });
+    expect(parsedMissing.members[0]?.lifecycleSummary).toEqual(emptyLifecycle);
+    expect(parsedMissing.bots[0]?.activeThreadCount).toBe(0);
+    expect(parsedMissing.bots[0]?.needsReplyThreadCount).toBe(0);
+    expect(parsedMissing.bots[0]?.threadSummaries).toEqual([]);
+    expect(parsedMissing.bots[0]?.extraThreads).toEqual([]);
+
+    const parsedNull = BotGraphTopologyPayloadSchema.parse({
+      hostId: "legacy-host",
+      generatedAt: "2026-12-18T12:00:00.000Z",
+      members: [
+        {
+          nodeKey: "member:bob",
+          memberId: "bob",
+          name: "Bob",
+          activeBotCount: 1,
+          lifecycleSummary: null,
+        },
+      ],
+      bots: [
+        {
+          nodeKey: "bot:b2",
+          botId: "b2",
+          name: "Null Fields Bot",
+          activeThreadCount: null,
+          needsReplyThreadCount: null,
+          threadSummaries: null,
+          extraThreads: null,
+        },
+      ],
+    });
+    expect(parsedNull.members[0]?.lifecycleSummary).toEqual(emptyLifecycle);
+    expect(parsedNull.bots[0]?.activeThreadCount).toBe(0);
+    expect(parsedNull.bots[0]?.needsReplyThreadCount).toBe(0);
+    expect(parsedNull.bots[0]?.threadSummaries).toEqual([]);
+    expect(parsedNull.bots[0]?.extraThreads).toEqual([]);
   });
 });
