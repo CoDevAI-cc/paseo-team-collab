@@ -348,13 +348,7 @@ export function isBotTaskLinkTerminalRuntimeStatus(status: BotTaskLinkRuntimeSta
 }
 
 export function isBotTaskLinkFailureRuntimeStatus(status: BotTaskLinkRuntimeStatus): boolean {
-  return (
-    status === "failed" ||
-    status === "aborted" ||
-    status === "canceled" ||
-    status === "closed" ||
-    status === "archived"
-  );
+  return status === "failed" || status === "aborted" || status === "canceled";
 }
 
 /**

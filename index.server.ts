@@ -11,7 +11,7 @@ import { BotNotifier } from "./server/bot-notifier.js";
 import { BotRuntime } from "./server/bot-runtime.js";
 import { BotScheduler } from "./server/bot-scheduler.js";
 import { BotStore } from "./server/bot-store.js";
-import { BotTaskService } from "./server/bot-task-service.js";
+import { BotTaskService, pickTaskIdFromMetaAndLabels } from "./server/bot-task-service.js";
 import { BotTextOptimizer } from "./server/bot-text-optimizer.js";
 import { CacheWarmthInspector } from "./server/cache-warmth.js";
 import { collectBranchChangedFiles } from "./server/cross-host-git.js";
@@ -150,6 +150,7 @@ import {
   teamCollabUsageExportRpc,
   teamCollabUsageQueryRpc,
   teamCollabWorkspaceAssignRpc,
+  TEAM_COLLAB_TASK_ID_META_KEY,
   type TeamCollabPolicies,
   type TeamCollabSettings,
   type TeamCollabSidebarSnapshotOutput,
@@ -381,9 +382,13 @@ export default function contribute(
   );
   const gitConfigurator = new GitConfigurator({
     secretStore,
+    hostGtConfigDirs: options?.hostDiscovery?.hostGtConfigDirs
+      ? [...options.hostDiscovery.hostGtConfigDirs]
+      : undefined,
     hostTeaConfigPaths: options?.hostDiscovery?.hostTeaConfigPaths
       ? [...options.hostDiscovery.hostTeaConfigPaths]
       : undefined,
+    realGtBin: options?.hostDiscovery?.realGtBin,
   });
   const modelsDevPricing = new ModelsDevPricingService({
     dataDir: secretStore.dataDir,
@@ -994,12 +999,12 @@ export default function contribute(
     },
   });
 
-  // Background auto-seed on startup so host tea / Git accounts are pre-populated before first UI open
+  // Background auto-seed on startup so host gt / tea / Git accounts are pre-populated before first UI open
   const initialSeedReady = initialSettingsReady
     .then(() => secretStore.seedHostAccountsIfNeeded(cachedSettings.members))
     .catch(() => {});
 
-  // 1. Roster & Policy Status RPC (auto-seeds host tea logins when roster is empty and not removed)
+  // 1. Roster & Policy Status RPC (auto-seeds host gt / tea logins when roster is empty and not removed)
   server.handle(teamCollabRosterStatusRpc, async () => {
     await initialSettingsReady;
     const { discoveredAccounts } = await secretStore.seedHostAccountsIfNeeded(
@@ -1029,7 +1034,7 @@ export default function contribute(
     };
   });
 
-  // 1b. Sync Host Accounts RPC (imports selected or all unimported host tea / git-global accounts)
+  // 1b. Sync Host Accounts RPC (imports selected or all unimported host gt / tea / git-global accounts)
   server.handle(teamCollabSyncHostAccountsRpc, async (input, { paseo }) => {
     await initialSettingsReady;
     const synced = await secretStore.syncHostAccounts(input, cachedSettings.members);
@@ -1062,7 +1067,7 @@ export default function contribute(
 
   // 2. Member Upsert RPC (atomic profile + masked credentials + full workspace discovery & refresh)
   server.handle(teamCollabMemberUpsertRpc, async (input, { paseo }) => {
-    const updated = secretStore.upsertMember(input.member, input.credentials);
+    const updated = await secretStore.upsertMemberAsync(input.member, input.credentials);
     await attributionGuard.refreshMemberWorktrees(updated.id, paseo);
     const credFields: string[] = [];
     if (input.credentials) {
@@ -2471,7 +2476,6 @@ export default function contribute(
     capturePaseo(ctx?.paseo);
     const reqRec = payload.request as Record<string, unknown>;
     if (
-      reqRec.background === true ||
       reqRec.internal === true ||
       isInternalOptimizerAgentRecord({
         labels: reqRec.labels,
@@ -2489,6 +2493,25 @@ export default function contribute(
     ) {
       if (typeof reqRec.agentId === "string" && reqRec.agentId.trim()) {
         namingManager.registerInternalAgent(reqRec.agentId);
+      }
+      return;
+    }
+    const bridgedTaskId = pickTaskIdFromMetaAndLabels(payload.request.metadata, reqRec.labels);
+    const rawMetaTaskId =
+      payload.request.metadata && typeof payload.request.metadata === "object"
+        ? (payload.request.metadata as Record<string, unknown>)[TEAM_COLLAB_TASK_ID_META_KEY]
+        : undefined;
+    const needsTaskIdBridge = Boolean(bridgedTaskId && rawMetaTaskId !== bridgedTaskId);
+    if (reqRec.background === true) {
+      if (needsTaskIdBridge && bridgedTaskId) {
+        return {
+          config: payload.request.config,
+          ...(payload.request.env ? { env: payload.request.env } : {}),
+          metadata: {
+            ...payload.request.metadata,
+            [TEAM_COLLAB_TASK_ID_META_KEY]: bridgedTaskId,
+          },
+        };
       }
       return;
     }
@@ -2511,7 +2534,28 @@ export default function contribute(
       { request: afterNamingRequest },
       ctx,
     );
-    return delegationResult ?? namingResult ?? guardResult;
+    const baseResult = delegationResult ?? namingResult ?? guardResult;
+    if (needsTaskIdBridge && bridgedTaskId) {
+      if (baseResult) {
+        return {
+          ...baseResult,
+          metadata: {
+            ...payload.request.metadata,
+            ...baseResult.metadata,
+            [TEAM_COLLAB_TASK_ID_META_KEY]: bridgedTaskId,
+          },
+        };
+      }
+      return {
+        config: payload.request.config,
+        ...(payload.request.env ? { env: payload.request.env } : {}),
+        metadata: {
+          ...payload.request.metadata,
+          [TEAM_COLLAB_TASK_ID_META_KEY]: bridgedTaskId,
+        },
+      };
+    }
+    return baseResult;
   });
   const removeAgentCreateAfter = server.addHook("agent.create.after", async (payload, ctx) => {
     capturePaseo(ctx?.paseo);

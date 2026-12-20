@@ -6,15 +6,27 @@ import type { PluginCleanup, PluginRpcContract, SettingsDefinition } from "@getp
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import contribute from "../index.server.js";
+import { BotMemoryStore } from "../server/bot-memory.js";
+import { BotStore } from "../server/bot-store.js";
 import * as Contracts from "../shared/contracts.js";
 import {
   appearanceSettings,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   groupsSettings,
   sidebarDevicePreferencesSettings,
+  TEAM_COLLAB_BOT_ID_META_KEY,
+  TEAM_COLLAB_INTERNAL_META_KEY,
+  TEAM_COLLAB_INTERNAL_NAMING_VALUE,
+  TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
+  TEAM_COLLAB_OWNER_META_KEY,
+  TEAM_COLLAB_TASK_ID_META_KEY,
+  teamCollabBotsTaskGetRpc,
+  teamCollabBotsTasksEventsSubscription,
+  teamCollabBotsTasksListRpc,
   teamCollabSettings,
 } from "../shared/contracts.js";
 import * as Settings from "../shared/settings.js";
+import { makeBotDefinition } from "./helpers/bot-fixtures.js";
 
 const RPC_NAME_PATTERN = /^[a-z][a-z0-9._-]*$/;
 
@@ -49,6 +61,12 @@ function isRpcContract(value: unknown): value is PluginRpcContract {
 function createMockServer() {
   const registeredSettings: SettingsDefinition[] = [];
   const registeredRpcs = new Map<string, PluginRpcContract>();
+  const registeredRpcHandlers = new Map<string, (input: unknown, ctx: unknown) => unknown>();
+  const registeredSubscriptionHandlers = new Map<
+    string,
+    (input: unknown, ctx: { push: (event: unknown) => void; signal: AbortSignal }) => unknown
+  >();
+  const registeredHooks = new Map<string, Array<(payload: unknown, ctx: unknown) => unknown>>();
   const pendingReads: Promise<unknown>[] = [];
 
   const server: PluginServerContext = {
@@ -67,12 +85,27 @@ function createMockServer() {
         subscribe: () => () => {},
       };
     },
-    handle(contract, _handler) {
+    handle(contract, handler) {
       if ("output" in contract) {
         registeredRpcs.set(contract.name, contract);
+        registeredRpcHandlers.set(
+          contract.name,
+          handler as (input: unknown, ctx: unknown) => unknown,
+        );
+      } else {
+        registeredSubscriptionHandlers.set(
+          contract.name,
+          handler as (
+            input: unknown,
+            ctx: { push: (event: unknown) => void; signal: AbortSignal },
+          ) => unknown,
+        );
       }
     },
-    addHook() {
+    addHook(name, handler) {
+      const list = registeredHooks.get(name) ?? [];
+      list.push(handler as (payload: unknown, ctx: unknown) => unknown);
+      registeredHooks.set(name, list);
       return () => {};
     },
     on() {
@@ -98,6 +131,9 @@ function createMockServer() {
     server,
     registeredSettings,
     registeredRpcs,
+    registeredRpcHandlers,
+    registeredSubscriptionHandlers,
+    registeredHooks,
     flushInitialReads: async () => {
       await Promise.allSettled(pendingReads);
       await new Promise((resolve) => setTimeout(resolve, 25));
@@ -174,5 +210,324 @@ describe("index.server.ts entry point", () => {
     expect(typeof teardown).toBe("function");
     await teardown?.();
     teardown = undefined;
+  });
+
+  it("bridges validated team-collab.task-id labels to metadata in agent.create.before without weakening internal skips or dropping upstream fields", async () => {
+    const mock = createMockServer();
+    teardown = contribute(mock.server, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+
+    const beforeHook = mock.registeredHooks.get("agent.create.before")?.[0];
+    expect(beforeHook).toBeTypeOf("function");
+
+    const baseConfig = { provider: "codex/gpt-5", cwd: tmpDir };
+    const ctxEmpty = { paseo: {} };
+
+    // 1. Background agent bridges exact label key while preserving existing metadata and config
+    const bgRes = (await beforeHook!(
+      {
+        request: {
+          config: baseConfig,
+          workspaceId: "ws-bg-1",
+          background: true,
+          metadata: { existing: "yes" },
+          labels: { [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_bg_1" },
+        },
+      },
+      ctxEmpty,
+    )) as { config?: unknown; metadata?: Record<string, unknown> } | undefined;
+    expect(bgRes?.config).toEqual(baseConfig);
+    expect(bgRes?.metadata).toEqual({
+      existing: "yes",
+      [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_bg_1",
+    });
+
+    // 2. Background agent bridges quoted label key
+    const bgQuoted = (await beforeHook!(
+      {
+        request: {
+          config: baseConfig,
+          workspaceId: "ws-bg-2",
+          background: true,
+          metadata: {},
+          labels: { '"team-collab.task-id"': "tsk_bg_quoted" },
+        },
+      },
+      ctxEmpty,
+    )) as { metadata?: Record<string, unknown> } | undefined;
+    expect(bgQuoted?.metadata?.[TEAM_COLLAB_TASK_ID_META_KEY]).toBe("tsk_bg_quoted");
+
+    // 3. Background agent with matching metadata already set -> no-op
+    const bgAlready = await beforeHook!(
+      {
+        request: {
+          config: baseConfig,
+          workspaceId: "ws-bg-3",
+          background: true,
+          metadata: { [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_already" },
+          labels: { [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_already" },
+        },
+      },
+      ctxEmpty,
+    );
+    expect(bgAlready).toBeUndefined();
+
+    // 4. Background agent with invalid non-ID label -> no-op
+    const bgInvalid = await beforeHook!(
+      {
+        request: {
+          config: baseConfig,
+          workspaceId: "ws-bg-4",
+          background: true,
+          metadata: {},
+          labels: { [TEAM_COLLAB_TASK_ID_META_KEY]: "bad id!" },
+        },
+      },
+      ctxEmpty,
+    );
+    expect(bgInvalid).toBeUndefined();
+
+    // 5. Internal / optimizer / managed bot / naming-internal skip bridging even when label is present
+    const skippedCases = [
+      { internal: true, metadata: {}, labels: { [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_skip_1" } },
+      {
+        metadata: {},
+        labels: {
+          [TEAM_COLLAB_INTERNAL_META_KEY]: TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
+          [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_skip_2",
+        },
+      },
+      {
+        metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "conductor-1" },
+        labels: { [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_skip_3" },
+      },
+      {
+        metadata: {},
+        labels: {
+          [TEAM_COLLAB_INTERNAL_META_KEY]: TEAM_COLLAB_INTERNAL_NAMING_VALUE,
+          [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_skip_4",
+        },
+      },
+    ];
+    for (const reqCase of skippedCases) {
+      const skipped = await beforeHook!(
+        {
+          request: {
+            config: baseConfig,
+            workspaceId: "ws-skip",
+            ...reqCase,
+          },
+        },
+        ctxEmpty,
+      );
+      expect(skipped).toBeUndefined();
+    }
+
+    // 6. Foreground agent with no upstream modification still bridges task-id metadata
+    const fgNoUpstream = (await beforeHook!(
+      {
+        request: {
+          config: baseConfig,
+          workspaceId: "ws-fg-1",
+          background: false,
+          metadata: { note: "keep" },
+          labels: { [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_fg_1" },
+        },
+      },
+      ctxEmpty,
+    )) as { config?: unknown; metadata?: Record<string, unknown> } | undefined;
+    expect(fgNoUpstream?.config).toEqual(baseConfig);
+    expect(fgNoUpstream?.metadata).toEqual({
+      note: "keep",
+      [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_fg_1",
+    });
+
+    // 7. Foreground agent merges bridged task-id with upstream attributionGuard owner metadata
+    const inheritedOwner = {
+      id: "alice",
+      name: "Alice",
+      email: "alice@acme.example",
+      kind: "member",
+      assignedAt: "2026-12-18T00:00:00.000Z",
+    };
+    const fgMerged = (await beforeHook!(
+      {
+        request: {
+          config: baseConfig,
+          workspaceId: "ws-fg-owner",
+          metadata: { keep: "true" },
+          labels: { [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_fg_2" },
+        },
+      },
+      {
+        paseo: {
+          workspaces: {
+            ref: () => ({
+              refresh: async () => ({
+                id: "ws-fg-owner",
+                metadata: { [TEAM_COLLAB_OWNER_META_KEY]: inheritedOwner },
+              }),
+              current: () => ({
+                id: "ws-fg-owner",
+                metadata: { [TEAM_COLLAB_OWNER_META_KEY]: inheritedOwner },
+              }),
+            }),
+          },
+        },
+      },
+    )) as { config?: unknown; metadata?: Record<string, unknown> } | undefined;
+    expect(fgMerged?.config).toEqual(baseConfig);
+    expect(fgMerged?.metadata).toMatchObject({
+      keep: "true",
+      [TEAM_COLLAB_OWNER_META_KEY]: inheritedOwner,
+      [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_fg_2",
+    });
+  });
+
+  it("keeps background child agents with agentId tracked through agent.create.before -> agent.create.after -> agent.turn.after", async () => {
+    const seedStore = new BotStore({ dataDir: tmpDir });
+    seedStore.upsertBot(
+      makeBotDefinition({
+        id: "conductor-bg-e2e",
+        name: "BG E2E Bot",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+        primaryAgentId: "ag_parent_bg_e2e",
+      }),
+    );
+    const seedMemory = new BotMemoryStore(seedStore);
+    seedMemory.upsertThread({
+      threadId: "thr_bg_e2e",
+      botId: "conductor-bg-e2e",
+      agentId: "ag_parent_bg_e2e",
+      title: "Main",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-18T00:00:00.000Z",
+      lastActivityAt: "2026-12-18T00:00:00.000Z",
+    });
+    const seededTask = seedMemory.createTask({
+      title: "Seeded BG E2E task",
+      status: "pending",
+      ownerBotId: "conductor-bg-e2e",
+      requesterKind: "member",
+      requesterId: "alice",
+      autoCreated: false,
+    });
+    seedMemory.close();
+
+    const mock = createMockServer();
+    teardown = contribute(mock.server, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+
+    const subHandler = mock.registeredSubscriptionHandlers.get(
+      teamCollabBotsTasksEventsSubscription.name,
+    );
+    expect(subHandler).toBeTypeOf("function");
+    const pushedEvents: Array<{ taskId?: string | null; eventKind?: string }> = [];
+    const ac = new AbortController();
+    subHandler!(
+      { botId: "conductor-bg-e2e" },
+      {
+        push: (ev) => {
+          pushedEvents.push(ev as { taskId?: string | null; eventKind?: string });
+        },
+        signal: ac.signal,
+      },
+    );
+
+    const beforeHook = mock.registeredHooks.get("agent.create.before")?.[0];
+    const afterHook = mock.registeredHooks.get("agent.create.after")?.[0];
+    const turnAfterHook = mock.registeredHooks.get("agent.turn.after")?.[0];
+    expect(beforeHook).toBeTypeOf("function");
+    expect(afterHook).toBeTypeOf("function");
+    expect(turnAfterHook).toBeTypeOf("function");
+    const getTaskHandler = mock.registeredRpcHandlers.get(teamCollabBotsTaskGetRpc.name)!;
+    const listTasksHandler = mock.registeredRpcHandlers.get(teamCollabBotsTasksListRpc.name)!;
+
+    const baseConfig = { provider: "codex/gpt-5", cwd: tmpDir };
+    const ctxEmpty = { paseo: {} };
+
+    // Step 1: agent.create.before with agentId + background: true bridges task-id without marking agent internal
+    const beforeRes = (await beforeHook!(
+      {
+        request: {
+          agentId: "ag_bg_e2e_child",
+          config: baseConfig,
+          workspaceId: "ws-e2e",
+          background: true,
+          metadata: {},
+          labels: { [TEAM_COLLAB_TASK_ID_META_KEY]: seededTask.taskId },
+        },
+      },
+      ctxEmpty,
+    )) as { metadata?: Record<string, unknown> } | undefined;
+    expect(beforeRes?.metadata?.[TEAM_COLLAB_TASK_ID_META_KEY]).toBe(seededTask.taskId);
+
+    // Step 2: agent.create.after binds existing task without creating a duplicate
+    await afterHook!(
+      {
+        agent: {
+          id: "ag_bg_e2e_child",
+          title: "BG Worker",
+          workspaceId: "ws-e2e",
+          parentAgentId: "ag_parent_bg_e2e",
+          provider: "codex/gpt-5",
+          cwd: tmpDir,
+          background: true,
+          metadata: beforeRes?.metadata ?? {},
+        },
+      },
+      ctxEmpty,
+    );
+
+    const detail = (await getTaskHandler(
+      { actorMemberId: "alice", taskId: seededTask.taskId },
+      ctxEmpty,
+    )) as {
+      found: boolean;
+      detail: {
+        task: {
+          status: string;
+          links: Array<{ kind: string; targetId: string }>;
+        };
+      } | null;
+    };
+    expect(detail.found).toBe(true);
+    expect(detail.detail?.task.status).toBe("in_progress");
+    expect(
+      detail.detail?.task.links.some((l) => l.kind === "agent" && l.targetId === "ag_bg_e2e_child"),
+    ).toBe(true);
+
+    const listed = (await listTasksHandler(
+      { actorMemberId: "alice", botId: "conductor-bg-e2e" },
+      ctxEmpty,
+    )) as { tasks: Array<{ taskId: string }> };
+    expect(listed.tasks).toHaveLength(1);
+
+    // Step 3: agent.turn.after is NOT short-circuited by namingManager.isInternalAgent
+    pushedEvents.length = 0;
+    await turnAfterHook!(
+      {
+        agent: {
+          id: "ag_bg_e2e_child",
+          title: "BG Worker",
+          workspaceId: "ws-e2e",
+          parentAgentId: "ag_parent_bg_e2e",
+          provider: "codex/gpt-5",
+          cwd: tmpDir,
+          background: true,
+          metadata: beforeRes?.metadata ?? {},
+        },
+        turnId: "turn_bg_1",
+        outcome: { kind: "completed" },
+      },
+      ctxEmpty,
+    );
+    expect(pushedEvents).toContainEqual(
+      expect.objectContaining({ taskId: seededTask.taskId, eventKind: "updated" }),
+    );
+    ac.abort();
   });
 });

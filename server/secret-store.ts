@@ -24,10 +24,12 @@ import {
   discoverHostAccountsWithSecrets,
   findBoundMemberId,
   findHostTeaLoginByName,
+  findHostTeaLoginByNameAsync,
   parseGiteaEndpoint,
   type DiscoveredHostAccountInternal,
   type HostDiscoveryOptions,
   type MemberPlatformBindingHint,
+  type ParsedTeaLogin,
 } from "./host-discovery.js";
 
 export interface PlatformCredentialRecord {
@@ -282,6 +284,7 @@ export function formatSshKeyPathPreview(rawPath: string | undefined): string | n
 
 export interface SecretStoreOptions {
   dataDir?: string;
+  hostGtConfigDirs?: readonly string[];
   hostTeaConfigPaths?: readonly string[];
   hostDiscovery?: HostDiscoveryOptions;
 }
@@ -290,6 +293,7 @@ export class SecretStore {
   readonly dataDir: string;
   readonly secretsPath: string;
   readonly rosterPath: string;
+  private readonly hostGtConfigDirs?: readonly string[];
   private readonly hostTeaConfigPaths?: readonly string[];
   private readonly hostDiscoveryOptions?: HostDiscoveryOptions;
   private seedInFlight: Promise<{
@@ -311,6 +315,7 @@ export class SecretStore {
     this.dataDir = resolveTeamCollabDataDir(options?.dataDir);
     this.secretsPath = path.join(this.dataDir, "secrets.json");
     this.rosterPath = path.join(this.dataDir, "roster.json");
+    this.hostGtConfigDirs = options?.hostGtConfigDirs ?? options?.hostDiscovery?.hostGtConfigDirs;
     this.hostTeaConfigPaths =
       options?.hostTeaConfigPaths ?? options?.hostDiscovery?.hostTeaConfigPaths;
     this.hostDiscoveryOptions = options?.hostDiscovery;
@@ -355,8 +360,10 @@ export class SecretStore {
       overrideOptions?.existingRosterMembers ?? this.getEffectiveRoster(settingsMembers);
     return {
       ...this.hostDiscoveryOptions,
+      ...(this.hostGtConfigDirs ? { hostGtConfigDirs: this.hostGtConfigDirs } : {}),
       ...(this.hostTeaConfigPaths ? { hostTeaConfigPaths: this.hostTeaConfigPaths } : {}),
       ...overrideOptions,
+      excludeDataDir: overrideOptions?.excludeDataDir ?? this.dataDir,
       existingRosterMembers: roster,
       existingMemberGiteaUrls:
         overrideOptions?.existingMemberGiteaUrls ?? this.getMemberGiteaUrlsMap(),
@@ -475,9 +482,107 @@ export class SecretStore {
     writeFileAtomicSecure(this.rosterPath, `${JSON.stringify(payload, null, 2)}\n`, 0o600);
   }
 
+  private getLookupOptions(fallbackHint?: { serverUrl?: string | null; username?: string | null }) {
+    return {
+      homeDir: this.hostDiscoveryOptions?.homeDir,
+      hostGtConfigDirs: this.hostGtConfigDirs,
+      hostGlabConfigPaths: this.hostDiscoveryOptions?.hostGlabConfigPaths,
+      hostGhConfigPaths: this.hostDiscoveryOptions?.hostGhConfigPaths,
+      excludeDataDir: this.hostDiscoveryOptions?.excludeDataDir ?? this.dataDir,
+      realGtBin: this.hostDiscoveryOptions?.realGtBin,
+      readGtTokenAsync: this.hostDiscoveryOptions?.readGtTokenAsync,
+      timeoutMs: this.hostDiscoveryOptions?.timeoutMs,
+      ...(fallbackHint ? { fallbackHint } : {}),
+    };
+  }
+
+  async upsertMemberAsync(
+    memberInput: TeamMemberProfileInput,
+    credentials?: MemberCredentialsInput,
+  ): Promise<RosterMemberStatus> {
+    const member = TeamMemberProfileSchema.parse(memberInput);
+    const validatedCredentials =
+      credentials !== undefined ? MemberCredentialsInputSchema.parse(credentials) : undefined;
+
+    const prevSecret = this.readSecretsFile().secrets[member.id];
+    const roster = this.readRosterFile();
+    const existingMember = roster.members.find((m) => m.id === member.id);
+    const prevEntries = resolveEffectivePlatformCredentials(prevSecret, existingMember);
+    const prevById = new Map(prevEntries.map((entry) => [entry.id, entry]));
+
+    const preResolved = new Map<string, ParsedTeaLogin | null>();
+    const lookups: Array<Promise<void>> = [];
+
+    if (validatedCredentials?.platformCredentials !== undefined) {
+      validatedCredentials.platformCredentials.forEach((rawEntry, idx) => {
+        if (!rawEntry.useDiscoveredLogin) {
+          return;
+        }
+        const prevMatch =
+          (rawEntry.id ? prevById.get(rawEntry.id) : undefined) ??
+          prevEntries.find((e) => e.provider === rawEntry.provider);
+        const fallbackHint = {
+          serverUrl: rawEntry.serverUrl ?? prevMatch?.serverUrl ?? prevSecret?.giteaUrl ?? null,
+          username:
+            rawEntry.username ??
+            prevMatch?.username ??
+            member.giteaUsername ??
+            member.gitUsername ??
+            null,
+        };
+        lookups.push(
+          findHostTeaLoginByNameAsync(
+            rawEntry.useDiscoveredLogin,
+            this.hostTeaConfigPaths,
+            this.getLookupOptions(fallbackHint),
+          ).then((matched) => {
+            preResolved.set(`platform:${idx}:${rawEntry.useDiscoveredLogin}`, matched);
+          }),
+        );
+      });
+    } else if (validatedCredentials?.useDiscoveredTeaLogin) {
+      const fallbackHint = {
+        serverUrl:
+          validatedCredentials.giteaUrl ??
+          validatedCredentials.httpServerUrl ??
+          prevSecret?.giteaUrl ??
+          null,
+        username:
+          member.giteaUsername ??
+          member.gitUsername ??
+          existingMember?.giteaUsername ??
+          existingMember?.gitUsername ??
+          null,
+      };
+      lookups.push(
+        findHostTeaLoginByNameAsync(
+          validatedCredentials.useDiscoveredTeaLogin,
+          this.hostTeaConfigPaths,
+          this.getLookupOptions(fallbackHint),
+        ).then((matched) => {
+          preResolved.set(`legacy:${validatedCredentials.useDiscoveredTeaLogin}`, matched);
+        }),
+      );
+    }
+
+    if (lookups.length > 0) {
+      await Promise.all(lookups);
+    }
+
+    return this.upsertMemberInternal(memberInput, credentials, preResolved);
+  }
+
   upsertMember(
     memberInput: TeamMemberProfileInput,
     credentials?: MemberCredentialsInput,
+  ): RosterMemberStatus {
+    return this.upsertMemberInternal(memberInput, credentials);
+  }
+
+  private upsertMemberInternal(
+    memberInput: TeamMemberProfileInput,
+    credentials?: MemberCredentialsInput,
+    preResolvedDiscovered?: ReadonlyMap<string, ParsedTeaLogin | null>,
   ): RosterMemberStatus {
     let member = TeamMemberProfileSchema.parse(memberInput);
     const validatedCredentials =
@@ -497,12 +602,19 @@ export class SecretStore {
       const usedIds = new Set<string>();
       const resolvedEntries: PlatformCredentialRecord[] = [];
 
-      for (const rawEntry of validatedCredentials.platformCredentials) {
+      for (let i = 0; i < validatedCredentials.platformCredentials.length; i += 1) {
+        const rawEntry = validatedCredentials.platformCredentials[i];
+        const preResolvedKey = rawEntry.useDiscoveredLogin
+          ? `platform:${i}:${rawEntry.useDiscoveredLogin}`
+          : undefined;
         const resolved = this.resolvePlatformCredentialEntry(
           rawEntry,
           prevById,
           prevEntries,
           usedIds,
+          preResolvedKey && preResolvedDiscovered?.has(preResolvedKey)
+            ? preResolvedDiscovered.get(preResolvedKey)
+            : undefined,
         );
         if (resolved) {
           resolvedEntries.push(resolved);
@@ -592,18 +704,29 @@ export class SecretStore {
     let discoveredProvider: GitProviderKind | undefined;
 
     if (validatedCredentials?.useDiscoveredTeaLogin) {
-      const matchedTeaLogin = findHostTeaLoginByName(
-        validatedCredentials.useDiscoveredTeaLogin,
-        this.hostTeaConfigPaths,
-        {
-          homeDir: this.hostDiscoveryOptions?.homeDir,
-          hostGlabConfigPaths: this.hostDiscoveryOptions?.hostGlabConfigPaths,
-          hostGhConfigPaths: this.hostDiscoveryOptions?.hostGhConfigPaths,
-        },
-      );
+      const preResolvedKey = `legacy:${validatedCredentials.useDiscoveredTeaLogin}`;
+      const matchedTeaLogin = preResolvedDiscovered?.has(preResolvedKey)
+        ? (preResolvedDiscovered.get(preResolvedKey) ?? null)
+        : findHostTeaLoginByName(
+            validatedCredentials.useDiscoveredTeaLogin,
+            this.hostTeaConfigPaths,
+            this.getLookupOptions({
+              serverUrl:
+                validatedCredentials.giteaUrl ??
+                validatedCredentials.httpServerUrl ??
+                prevSecret?.giteaUrl ??
+                null,
+              username:
+                member.giteaUsername ??
+                member.gitUsername ??
+                existingMember?.giteaUsername ??
+                existingMember?.gitUsername ??
+                null,
+            }),
+          );
       if (!matchedTeaLogin) {
         throw new Error(
-          `Host tea login "${validatedCredentials.useDiscoveredTeaLogin}" not found in tea/config.yml`,
+          `Host Gitea CLI login "${validatedCredentials.useDiscoveredTeaLogin}" not found in local gt/tea config`,
         );
       }
       discoveredProvider = matchedTeaLogin.gitProvider ?? "gitea";
@@ -791,6 +914,7 @@ export class SecretStore {
     prevById: ReadonlyMap<string, PlatformCredentialRecord>,
     prevEntries: readonly PlatformCredentialRecord[],
     usedIds: Set<string>,
+    preResolvedLogin?: ParsedTeaLogin | null,
   ): PlatformCredentialRecord | null {
     let provider: GitProviderKind = rawEntry.provider;
     let discoveredToken: string | undefined;
@@ -799,14 +923,20 @@ export class SecretStore {
     let discoveredUsername: string | undefined;
 
     if (rawEntry.useDiscoveredLogin) {
-      const matched = findHostTeaLoginByName(rawEntry.useDiscoveredLogin, this.hostTeaConfigPaths, {
-        homeDir: this.hostDiscoveryOptions?.homeDir,
-        hostGlabConfigPaths: this.hostDiscoveryOptions?.hostGlabConfigPaths,
-        hostGhConfigPaths: this.hostDiscoveryOptions?.hostGhConfigPaths,
-      });
+      const matched =
+        preResolvedLogin !== undefined
+          ? preResolvedLogin
+          : findHostTeaLoginByName(
+              rawEntry.useDiscoveredLogin,
+              this.hostTeaConfigPaths,
+              this.getLookupOptions({
+                serverUrl: rawEntry.serverUrl ?? prevEntries[0]?.serverUrl ?? null,
+                username: rawEntry.username ?? prevEntries[0]?.username ?? null,
+              }),
+            );
       if (!matched) {
         throw new Error(
-          `Host CLI login "${rawEntry.useDiscoveredLogin}" not found in local CLI config`,
+          `Host Gitea CLI login "${rawEntry.useDiscoveredLogin}" not found in local gt/tea config`,
         );
       }
       provider = matched.gitProvider ?? provider;
@@ -998,6 +1128,7 @@ export class SecretStore {
     cliCandidates: readonly DiscoveredHostAccountInternal[],
   ): DiscoveredHostAccountInternal {
     return (
+      cliCandidates.find((i) => i.publicAccount.source === "gt" && i.publicAccount.isDefault) ??
       cliCandidates.find((i) => i.publicAccount.source === "tea" && i.publicAccount.isDefault) ??
       cliCandidates.find((i) => i.publicAccount.isDefault) ??
       cliCandidates[0]
@@ -1012,7 +1143,7 @@ export class SecretStore {
     const cliCandidates = discovered.filter((item) => {
       const src = item.publicAccount.source;
       return (
-        (src === "tea" || src === "glab" || src === "gh") &&
+        (src === "gt" || src === "tea" || src === "glab" || src === "gh") &&
         !latestRemovedSet.has(item.publicAccount.suggestedId)
       );
     });
@@ -1179,6 +1310,10 @@ export class SecretStore {
       requestedSet.has(`${lowerSource}:${lowerLogin}`) ||
       requestedSet.has(`${lowerSource}:${lowerSuggestedId}`) ||
       (lowerUser ? requestedSet.has(`${lowerSource}:${lowerUser}`) : false) ||
+      (acc.source === "gt" &&
+        (requestedSet.has(`tea:${lowerLogin}`) ||
+          requestedSet.has(`tea:${lowerSuggestedId}`) ||
+          (lowerUser ? requestedSet.has(`tea:${lowerUser}`) : false))) ||
       (acc.source === "git-global" && requestedSet.has("git-global")),
     );
   }
@@ -1341,11 +1476,13 @@ export class SecretStore {
         }
       }
     } else {
+      const matchedItems = new Set<DiscoveredHostAccountInternal>();
       for (const item of discovered) {
         const acc = item.publicAccount;
         if (hasExplicitFilter && !this.matchesExplicitSyncFilter(acc, requestedSet)) {
           continue;
         }
+        matchedItems.add(item);
         const targetMember = explicitTargetMember
           ? (latestRoster.find((m) => m.id === explicitTargetMember.id) ?? explicitTargetMember)
           : this.findMatchingRosterMember(
@@ -1373,6 +1510,95 @@ export class SecretStore {
         latestRoster = this.getEffectiveRoster(settingsMembers);
         latestGiteaUrls = this.getMemberGiteaUrlsMap();
         latestPlatformBindings = this.getMemberPlatformBindingsMap(latestRoster);
+      }
+
+      // Un-deduplicated fallback for any legacy tea:<alias> filter hidden behind a matching gt entry
+      if (hasExplicitFilter) {
+        const effectiveDiscovery = this.getEffectiveDiscoveryOptions(
+          settingsMembers,
+          overrideOptions,
+        );
+        for (const requestedName of input.loginNames ?? []) {
+          const trimmedReq = requestedName.trim();
+          if (!/^tea:/i.test(trimmedReq)) {
+            continue;
+          }
+          const singleSet = new Set([trimmedReq.toLowerCase()]);
+          if (
+            discovered.some((item) => this.matchesExplicitSyncFilter(item.publicAccount, singleSet))
+          ) {
+            continue;
+          }
+          const resolved = await findHostTeaLoginByNameAsync(
+            trimmedReq,
+            effectiveDiscovery.hostTeaConfigPaths,
+            {
+              homeDir: effectiveDiscovery.homeDir,
+              hostGtConfigDirs: effectiveDiscovery.hostGtConfigDirs,
+              hostGlabConfigPaths: effectiveDiscovery.hostGlabConfigPaths,
+              hostGhConfigPaths: effectiveDiscovery.hostGhConfigPaths,
+              excludeDataDir: effectiveDiscovery.excludeDataDir,
+              realGtBin: effectiveDiscovery.realGtBin,
+              readGtTokenAsync: effectiveDiscovery.readGtTokenAsync,
+              timeoutMs: effectiveDiscovery.timeoutMs,
+              fallbackHint: explicitTargetMember
+                ? {
+                    serverUrl: latestGiteaUrls[explicitTargetMember.id] ?? null,
+                    username:
+                      explicitTargetMember.giteaUsername ??
+                      explicitTargetMember.gitUsername ??
+                      null,
+                  }
+                : undefined,
+            },
+          );
+          if (!resolved) {
+            continue;
+          }
+          const resolvedUrl = parseGiteaEndpoint(resolved.giteaUrl)?.baseUrl ?? null;
+          const resolvedUser = resolved.giteaUsername?.trim().toLowerCase() ?? null;
+          const fallbackItem = discovered.find((item) => {
+            const acc = item.publicAccount;
+            if (acc.source !== "gt" && acc.source !== "tea") {
+              return false;
+            }
+            const accUrl = parseGiteaEndpoint(acc.giteaUrl)?.baseUrl ?? null;
+            const accUser = acc.giteaUsername?.trim().toLowerCase() ?? null;
+            return Boolean(
+              resolvedUrl && resolvedUser && accUrl === resolvedUrl && accUser === resolvedUser,
+            );
+          });
+          if (!fallbackItem || matchedItems.has(fallbackItem)) {
+            continue;
+          }
+          matchedItems.add(fallbackItem);
+          const targetMember = explicitTargetMember
+            ? (latestRoster.find((m) => m.id === explicitTargetMember.id) ?? explicitTargetMember)
+            : this.findMatchingRosterMember(
+                fallbackItem.publicAccount,
+                latestRoster,
+                latestGiteaUrls,
+                latestPlatformBindings,
+              );
+          if (targetMember) {
+            const updated = this.upsertDiscoveredCredentialOnMember(
+              targetMember,
+              fallbackItem,
+              input.overwriteExistingCredentials,
+            );
+            if (updated && !importedIds.includes(targetMember.id)) {
+              importedIds.push(targetMember.id);
+            }
+          } else {
+            const createdId = this.importDiscoveredAsNewMember(fallbackItem);
+            if (!importedIds.includes(createdId)) {
+              importedIds.push(createdId);
+            }
+          }
+          latestRoster = this.getEffectiveRoster(settingsMembers);
+          latestGiteaUrls = this.getMemberGiteaUrlsMap();
+          latestPlatformBindings = this.getMemberPlatformBindingsMap(latestRoster);
+        }
       }
     }
 
