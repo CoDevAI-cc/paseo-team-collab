@@ -67,16 +67,21 @@ import {
   resolveBotAgentModeCandidates,
   resolveBotThreadKind,
   resolveEffectiveTaskAutoArchiveHours,
+  resolveEvolutionProposalRelPath,
+  resolveEvolutionRiskTier,
   resolveMcpSecretHeader,
   sanitizeAllowedDelegateBotIds,
   sanitizeMcpEndpointHint,
   shouldSyncBotThreadMode,
+  sortPendingEvolutionItems,
   splitBotProviderSpec,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_SCOPE_META_KEY,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
   type BotAvatar,
   type BotDefinition,
+  type BotEvolutionPendingItem,
+  type BotEvolutionProposal,
   type BotInboxActivityItem,
   type BotInboxActivityKind,
   type BotInboxNeedsInputItem,
@@ -101,6 +106,10 @@ import {
   type TeamCollabBotsDeleteInput,
   type TeamCollabBotsEnsurePrimaryInput,
   type TeamCollabBotsEnsurePrimaryOutput,
+  type TeamCollabBotsEvolutionBatchAcceptInput,
+  type TeamCollabBotsEvolutionBatchAcceptOutput,
+  type TeamCollabBotsEvolutionListPendingInput,
+  type TeamCollabBotsEvolutionListPendingOutput,
   type TeamCollabBotsEvolutionResolveInput,
   type TeamCollabBotsEvolutionResolveOutput,
   type TeamCollabBotsInboxInput,
@@ -2775,6 +2784,167 @@ export class BotRuntime {
     return {
       ok: true,
       summary: await this.buildSummary(bot, input.actorMemberId, paseo),
+    };
+  }
+
+  private readCurrentEvolutionMarkdown(
+    botId: string,
+    proposal: Pick<BotEvolutionProposal, "target" | "skillId" | "targetPath">,
+  ): string {
+    switch (proposal.target) {
+      case "soul":
+        return this.botStore.readSoul(botId);
+      case "agents": {
+        const agentsFile = this.botStore.readAgents(botId);
+        return agentsFile.exists ? agentsFile.content : "";
+      }
+      case "user_override":
+        return this.botStore.readUserOverride(botId);
+      case "knowledge": {
+        const targetPath = proposal.targetPath?.trim();
+        if (!targetPath) return "";
+        try {
+          return this.botStore.readKnowledgeDoc("bot", targetPath, botId)?.content ?? "";
+        } catch {
+          return "";
+        }
+      }
+      case "private_skill": {
+        if (!proposal.skillId) return "";
+        try {
+          if (proposal.targetPath && proposal.targetPath !== "SKILL.md") {
+            return (
+              this.botStore.readPrivateSkillReference(
+                botId,
+                proposal.skillId,
+                proposal.targetPath,
+              ) ?? ""
+            );
+          }
+          return this.botStore.readPrivateSkill(botId, proposal.skillId) ?? "";
+        } catch {
+          return "";
+        }
+      }
+      default: {
+        const _exhaustive: never = proposal.target;
+        void _exhaustive;
+        return "";
+      }
+    }
+  }
+
+  listPendingEvolutionProposals(
+    input?: Partial<TeamCollabBotsEvolutionListPendingInput>,
+  ): TeamCollabBotsEvolutionListPendingOutput {
+    const hostId = this.getHostId();
+    const actorMemberId = input?.actorMemberId ?? null;
+    const memberTeams = this.getMemberTeams(actorMemberId);
+    const visible = this.botStore
+      .listBots()
+      .filter((bot) => canMemberViewBot(bot, actorMemberId, memberTeams));
+    if (visible.length === 0) {
+      return { hostId, items: [] };
+    }
+    const botById = new Map(visible.map((bot) => [bot.id, bot]));
+    const rows = this.memoryStore.listPendingEvolutionProposalsForBots(
+      visible.map((bot) => bot.id),
+      {
+        ...(input?.target ? { target: input.target } : {}),
+        limit: 500,
+      },
+    );
+    const items: BotEvolutionPendingItem[] = rows.map((proposal) => {
+      const bot = botById.get(proposal.botId)!;
+      return {
+        proposalId: proposal.proposalId,
+        botId: proposal.botId,
+        botName: bot.name,
+        target: proposal.target,
+        skillId: proposal.skillId ?? null,
+        targetPath: proposal.targetPath ?? null,
+        relPath: resolveEvolutionProposalRelPath(proposal),
+        title: proposal.title,
+        rationale: proposal.rationale,
+        createdAt: proposal.createdAt,
+        riskTier: resolveEvolutionRiskTier(proposal.target),
+        currentMarkdown: this.readCurrentEvolutionMarkdown(proposal.botId, proposal),
+        proposedMarkdown: proposal.proposedMarkdown,
+        canEdit: canMemberEditBot(bot, actorMemberId),
+      };
+    });
+    return {
+      hostId,
+      items: sortPendingEvolutionItems(items),
+    };
+  }
+
+  batchAcceptEvolutionProposals(
+    input: TeamCollabBotsEvolutionBatchAcceptInput,
+  ): TeamCollabBotsEvolutionBatchAcceptOutput {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    this.assertCanEdit(bot, input.actorMemberId);
+
+    const uniqueIds = Array.from(new Set(input.proposalIds));
+    const validated: Array<{ existing: BotEvolutionProposal; targetPath: string }> = [];
+    for (const proposalId of uniqueIds) {
+      const existing = this.memoryStore.getEvolutionProposal(proposalId);
+      if (!existing || existing.botId !== bot.id) {
+        throw new Error(`Evolution proposal '${proposalId}' not found on bot '${bot.id}'`);
+      }
+      if (existing.status !== "pending") {
+        throw new Error(`Evolution proposal '${proposalId}' is already ${existing.status}`);
+      }
+      if (existing.target !== "knowledge") {
+        throw new Error(
+          `Batch accept only supports 'knowledge' proposals; rejected '${existing.proposalId}' with target '${existing.target}'.`,
+        );
+      }
+      const targetPath = normalizeKnowledgeRelPath(
+        existing.targetPath || "knowledge/evolved-note.md",
+      );
+      validated.push({ existing, targetPath });
+    }
+
+    const nowIso = new Date().toISOString();
+    const accepted: BotEvolutionProposal[] = [];
+    for (const { existing, targetPath } of validated) {
+      this.botStore.writeKnowledgeDoc("bot", targetPath, existing.proposedMarkdown, bot.id);
+      const resolved = this.memoryStore.resolveEvolutionProposal({
+        proposalId: existing.proposalId,
+        status: "accepted",
+        decidedByMemberId: input.actorMemberId,
+        decisionNote: input.decisionNote ?? null,
+        decidedAt: nowIso,
+      })!;
+      accepted.push(resolved);
+      try {
+        this.usageLedger?.recordAuditEvent({
+          timestamp: nowIso,
+          category: "policy_change",
+          action: "bot.evolution.accept",
+          riskLevel: "info",
+          actorSource: "plugin_rpc",
+          actorId: input.actorMemberId,
+          summary: `Accepted ${existing.target} evolution proposal '${existing.title}' for bot '${bot.id}'`,
+          detail: JSON.stringify({
+            proposalId: existing.proposalId,
+            targetPath,
+            batch: true,
+          }),
+        });
+      } catch {
+        // Ignore audit persistence failure
+      }
+    }
+
+    return {
+      ok: true,
+      accepted,
+      proposals: this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
     };
   }
 

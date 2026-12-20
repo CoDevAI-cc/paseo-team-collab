@@ -1943,6 +1943,17 @@ export function initShowcaseHostRegistry(): void {
           focusBotId: params.focusBotId,
         });
       },
+      listPendingBotEvolutions: async () => ({
+        hostId,
+        items: [],
+      }),
+      batchAcceptBotEvolutions: async (input) => ({
+        ok: true,
+        accepted: [],
+        proposals: [],
+        ...(input ? {} : {}),
+      }),
+      openBotLearning: () => {},
       openBotWorkbench: (params) => {
         const targetHost = params.hostId || hostId;
         if (params.focusTaskId) {
