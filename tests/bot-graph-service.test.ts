@@ -1415,4 +1415,179 @@ describe("Team Bots Phase 3: BotGraphService", () => {
     expect(botNode.threadSummaries[1]?.waitingDurationMs).toBe(50 * 60_000);
     expect(botNode.threadSummaries[2]?.waitingDurationMs).toBe(15 * 60_000);
   });
+
+  it("uses live.lastActivityAt for waiting_permission waitingSince instead of stale lastTurnCompletedAt", async () => {
+    const bot = makeTeamBot("bot-perm-wait", "Perm Wait Bot", "alice");
+    botStore.upsertBot(bot);
+
+    const nowIso = "2026-12-18T12:00:00.000Z";
+    const nowMs = Date.parse(nowIso);
+    const fiveMinAgo = "2026-12-18T11:55:00.000Z";
+    const twentyMinAgo = "2026-12-18T11:40:00.000Z";
+    const sixHoursAgo = "2026-12-18T06:00:00.000Z";
+
+    memoryStore.upsertThread({
+      threadId: "thr_perm_stale_turn",
+      botId: bot.id,
+      agentId: "ag_perm_stale_turn",
+      title: "Permission With Old Last Turn",
+      isPrimary: false,
+      kind: "human",
+      lastTurnCompletedAt: sixHoursAgo,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-18T05:00:00.000Z",
+      lastActivityAt: "2026-12-18T11:54:00.000Z",
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_perm_longer_wait",
+      botId: bot.id,
+      agentId: "ag_perm_longer_wait",
+      title: "Permission Waiting Longer",
+      isPrimary: false,
+      kind: "human",
+      lastTurnCompletedAt: null,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-18T10:00:00.000Z",
+      lastActivityAt: "2026-12-18T11:39:00.000Z",
+    });
+
+    const graphService = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [],
+    });
+
+    const topo = await graphService.getTopology({
+      actorMemberId: "alice",
+      nowMs,
+      paseo: {
+        agents: {
+          list: async () => ({
+            entries: [
+              {
+                id: "ag_perm_stale_turn",
+                title: "Stale Turn Perm Agent",
+                status: "idle",
+                lastActivityAt: fiveMinAgo,
+                pendingPermissions: [{ id: "p_a", kind: "tool", name: "Bash", title: "A" }],
+              },
+              {
+                id: "ag_perm_longer_wait",
+                title: "Longer Wait Perm Agent",
+                status: "idle",
+                lastActivityAt: twentyMinAgo,
+                pendingPermissions: [{ id: "p_b", kind: "tool", name: "Bash", title: "B" }],
+              },
+            ],
+          }),
+        },
+      },
+    });
+
+    const botNode = topo.bots.find((b) => b.botId === bot.id)!;
+    expect(botNode.threadSummaries.map((t) => t.threadId)).toEqual([
+      "thr_perm_longer_wait",
+      "thr_perm_stale_turn",
+    ]);
+    expect(botNode.threadSummaries[0]?.waitingSince).toBe(twentyMinAgo);
+    expect(botNode.threadSummaries[0]?.waitingDurationMs).toBe(20 * 60_000);
+    expect(botNode.threadSummaries[1]?.waitingSince).toBe(fiveMinAgo);
+    expect(botNode.threadSummaries[1]?.waitingDurationMs).toBe(5 * 60_000);
+  });
+
+  it("excludes dispatch:* runs inside SQL LIMIT 100 so real triggers are never crowded out", async () => {
+    const bot = makeBotDefinition({
+      ...makeTeamBot("bot-sql-limit", "SQL Limit Bot", "alice"),
+      schedules: [
+        {
+          id: "sch_real",
+          name: "Real Schedule",
+          kind: "interval",
+          intervalMinutes: 60,
+          prompt: "Run check",
+          enabled: true,
+        },
+      ],
+      eventSubscriptions: [
+        {
+          id: "sub_real",
+          eventKind: "handoff.returned",
+          promptTemplate: "Review",
+          enabled: true,
+        },
+      ],
+    });
+    botStore.upsertBot(bot);
+
+    const baseMs = Date.parse("2026-12-18T10:00:00.000Z");
+    const sinceIso = "2026-12-10T00:00:00.000Z";
+
+    // Older real schedule + event runs
+    memoryStore.recordTriggerRun({
+      runId: "run_real_sch",
+      botId: bot.id,
+      source: "schedule",
+      triggerId: "sch_real",
+      status: "queued",
+      summary: "Real schedule run",
+      createdAt: new Date(baseMs).toISOString(),
+    });
+    memoryStore.recordTriggerRun({
+      runId: "run_real_evt",
+      botId: bot.id,
+      source: "event",
+      triggerId: "sub_real",
+      status: "queued",
+      summary: "Real event run",
+      createdAt: new Date(baseMs + 1000).toISOString(),
+    });
+
+    // 110 newer dispatch:* runs (total 112 < 200 retention cap, > 100 LIMIT window)
+    for (let i = 0; i < 110; i += 1) {
+      memoryStore.recordTriggerRun({
+        runId: `run_dsp_crowd_${i}`,
+        botId: bot.id,
+        source: "event",
+        triggerId: `dispatch:dsp_crowd_${i}`,
+        status: "queued",
+        summary: `Dispatch callback ${i}`,
+        createdAt: new Date(baseMs + 2000 + i * 1000).toISOString(),
+      });
+    }
+
+    const recent = memoryStore.listRecentTriggerRunsForBots([bot.id], sinceIso, 100);
+    expect(recent.some((r) => (r.triggerId ?? "").startsWith("dispatch:"))).toBe(false);
+    expect(recent.map((r) => r.runId).sort()).toEqual(["run_real_evt", "run_real_sch"]);
+
+    const graphService = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [],
+    });
+    const topo = await graphService.getTopology({
+      actorMemberId: "alice",
+      nowMs: baseMs + 200_000,
+    });
+
+    expect(topo.triggers.some((tr) => tr.nodeKey.includes("dispatch:"))).toBe(false);
+    const schNode = topo.triggers.find((tr) => tr.nodeKey === `trig:schedule:${bot.id}:sch_real`);
+    const evtNode = topo.triggers.find((tr) => tr.nodeKey === `trig:event:${bot.id}:sub_real`);
+    expect(schNode?.recentRunCount).toBe(1);
+    expect(evtNode?.recentRunCount).toBe(1);
+
+    const schEdge = topo.edges.find(
+      (e) => e.kind === "trigger_bot" && e.fromNodeKey === `trig:schedule:${bot.id}:sch_real`,
+    );
+    const evtEdge = topo.edges.find(
+      (e) => e.kind === "trigger_bot" && e.fromNodeKey === `trig:event:${bot.id}:sub_real`,
+    );
+    expect(schEdge?.items.map((item) => item.id)).toContain("run_real_sch");
+    expect(evtEdge?.items.map((item) => item.id)).toContain("run_real_evt");
+  });
 });

@@ -2473,7 +2473,6 @@
     "memberAwaitingApprovalCount": "{{count}} 等待审批",
     "memberErrorCount": "{{count}} 异常",
     "memberPausedCount": "{{count}} 已暂停",
-    "memberIdleCount": "{{count}} 空闲",
     "botThreadsCountOne": "{{count}} 条线程",
     "botThreadsCount": "{{count}} 条线程",
     "botThreadsNeedsReplyOne": "{{count}} 待回复",

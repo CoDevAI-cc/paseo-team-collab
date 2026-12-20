@@ -732,10 +732,13 @@ export class BotGraphService {
         }
 
         const needsReply = runtimeStatus === "needs_input";
-        const isWaiting = runtimeStatus === "waiting_permission" || runtimeStatus === "needs_input";
-        const waitingSince = isWaiting
-          ? (thr.lastTurnCompletedAt ?? live?.lastActivityAt ?? thr.lastActivityAt)
-          : null;
+        let waitingSince: string | null = null;
+        if (runtimeStatus === "waiting_permission") {
+          waitingSince =
+            live?.lastActivityAt ?? thr.lastActivityAt ?? thr.lastTurnCompletedAt ?? null;
+        } else if (runtimeStatus === "needs_input") {
+          waitingSince = thr.lastTurnCompletedAt ?? live?.lastActivityAt ?? thr.lastActivityAt;
+        }
         const parsedWaitingMs = waitingSince ? Date.parse(waitingSince) : Number.NaN;
         const waitingDurationMs = Number.isFinite(parsedWaitingMs)
           ? Math.max(0, nowMs - parsedWaitingMs)

@@ -2473,7 +2473,6 @@
     "memberAwaitingApprovalCount": "{{count}} awaiting approval",
     "memberErrorCount": "{{count}} error",
     "memberPausedCount": "{{count}} paused",
-    "memberIdleCount": "{{count}} idle",
     "botThreadsCountOne": "{{count}} thread",
     "botThreadsCount": "{{count}} threads",
     "botThreadsNeedsReplyOne": "{{count}} needs reply",
