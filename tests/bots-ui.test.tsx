@@ -2698,7 +2698,8 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
 
       // (b1) With botOrder [bg, a, b], Move Left on Alpha does NOT swap with adjacent hidden BG
       const moveLeftAlpha = dockRenderer!.root.findAll(
-        (n) => typeof n.props?.onPress === "function" && n.props?.testID === "bot-menu-move-left-bot-a",
+        (n) =>
+          typeof n.props?.onPress === "function" && n.props?.testID === "bot-menu-move-left-bot-a",
       )[0]!;
       await act(async () => {
         moveLeftAlpha.props.onPress();
@@ -2714,7 +2715,8 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
         findMenuButtons(dockRenderer!.root)[1]!.props.onPress();
       });
       const moveLeftBeta1 = dockRenderer!.root.findAll(
-        (n) => typeof n.props?.onPress === "function" && n.props?.testID === "bot-menu-move-left-bot-b",
+        (n) =>
+          typeof n.props?.onPress === "function" && n.props?.testID === "bot-menu-move-left-bot-b",
       )[0]!;
       await act(async () => {
         moveLeftBeta1.props.onPress();
@@ -2735,7 +2737,8 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
         findMenuButtons(dockRenderer!.root)[1]!.props.onPress();
       });
       const moveLeftBeta2 = dockRenderer!.root.findAll(
-        (n) => typeof n.props?.onPress === "function" && n.props?.testID === "bot-menu-move-left-bot-b",
+        (n) =>
+          typeof n.props?.onPress === "function" && n.props?.testID === "bot-menu-move-left-bot-b",
       )[0]!;
       await act(async () => {
         moveLeftBeta2.props.onPress();

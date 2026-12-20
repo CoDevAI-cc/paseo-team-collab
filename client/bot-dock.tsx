@@ -674,7 +674,13 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
       updateBotDockOrder(next.pinnedBotKeys, next.botOrder);
       setMenuTarget(null);
     },
-    [botOrder, pinnedBotKeys, reorderableFilteredKeys, reorderableSortedKeys, selectedPrimaryDockKey],
+    [
+      botOrder,
+      pinnedBotKeys,
+      reorderableFilteredKeys,
+      reorderableSortedKeys,
+      selectedPrimaryDockKey,
+    ],
   );
 
   const handleDropBot = useCallback(
