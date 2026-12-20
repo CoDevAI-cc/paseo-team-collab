@@ -45,6 +45,7 @@ import {
   moveKey,
   type SidebarGroupBy,
   type SidebarSortBy,
+  type SidebarSortDirection,
 } from "../shared/sidebar-model.js";
 
 export const DEFAULT_MEMBER_STORAGE_KEY = "team-collab.default-member-id" as const;
@@ -57,6 +58,7 @@ export interface SidebarPreferences {
   defaultMemberId: string | null;
   groupBy: SidebarGroupBy;
   sortBy: SidebarSortBy;
+  sortDirection: SidebarSortDirection;
   pinnedKeys: string[];
   pinnedOrder: string[];
   manualOrder: boolean;
@@ -454,6 +456,7 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     defaultMemberId: prefs.defaultMemberId,
     groupBy: prefs.groupBy,
     sortBy: prefs.sortBy,
+    sortDirection: prefs.sortDirection,
     pinnedKeys: [...prefs.pinnedKeys],
     pinnedOrder: [...prefs.pinnedOrder],
     manualOrder: prefs.manualOrder,
@@ -599,6 +602,10 @@ function isSidebarGroupBy(val: unknown): val is SidebarGroupBy {
 
 function isSidebarSortBy(val: unknown): val is SidebarSortBy {
   return val === "recent" || val === "name" || val === "newest";
+}
+
+function isSidebarSortDirection(val: unknown): val is SidebarSortDirection {
+  return val === "asc" || val === "desc";
 }
 
 function isTitleLines(val: unknown): val is 1 | 2 | 3 {
@@ -760,6 +767,9 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
     defaultMemberId: normalizeMemberId(obj.defaultMemberId),
     groupBy: isSidebarGroupBy(obj.groupBy) ? obj.groupBy : DEFAULT_SIDEBAR_PREFERENCES.groupBy,
     sortBy: isSidebarSortBy(obj.sortBy) ? obj.sortBy : DEFAULT_SIDEBAR_PREFERENCES.sortBy,
+    sortDirection: isSidebarSortDirection(obj.sortDirection)
+      ? obj.sortDirection
+      : DEFAULT_SIDEBAR_PREFERENCES.sortDirection,
     pinnedKeys: sanitizeStringArray(obj.pinnedKeys),
     pinnedOrder: sanitizeStringArray(obj.pinnedOrder),
     manualOrder:
@@ -907,6 +917,7 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     a.defaultMemberId === b.defaultMemberId &&
     a.groupBy === b.groupBy &&
     a.sortBy === b.sortBy &&
+    a.sortDirection === b.sortDirection &&
     a.manualOrder === b.manualOrder &&
     a.titleLines === b.titleLines &&
     a.stickyHeaders === b.stickyHeaders &&
@@ -1001,6 +1012,7 @@ function diffSidebarPreferences(
   if (prev.defaultMemberId !== next.defaultMemberId) diff.defaultMemberId = next.defaultMemberId;
   if (prev.groupBy !== next.groupBy) diff.groupBy = next.groupBy;
   if (prev.sortBy !== next.sortBy) diff.sortBy = next.sortBy;
+  if (prev.sortDirection !== next.sortDirection) diff.sortDirection = next.sortDirection;
   if (prev.manualOrder !== next.manualOrder) diff.manualOrder = next.manualOrder;
   if (prev.titleLines !== next.titleLines) diff.titleLines = next.titleLines;
   if (prev.stickyHeaders !== next.stickyHeaders) diff.stickyHeaders = next.stickyHeaders;

@@ -63,6 +63,7 @@ describe("persisted settings schemas & evolution guards", () => {
       defaultMemberId: "alice",
       groupBy: "owner",
       sortBy: "recent",
+      sortDirection: "asc",
       titleLines: 1,
       densityMode: "standard",
       labelLimit: "2",
@@ -279,6 +280,7 @@ describe("persisted settings schemas & evolution guards", () => {
       defaultMemberId: null,
       groupBy: "project",
       sortBy: "recent",
+      sortDirection: "asc",
       titleLines: 1,
       pinnedKeys: [],
       pinnedOrder: [],
@@ -721,5 +723,21 @@ describe("persisted settings schemas & evolution guards", () => {
     expect(parsedBots.bots[0]?.planGateEnabled).toBe(true);
     expect(BotEventKindSchema.safeParse("handoff.claim").success).toBe(true);
     expect(BotEventKindSchema.safeParse("permission.waiting").success).toBe(true);
+    expect(
+      SidebarDevicePreferencesSchema.parse({
+        groupBy: "status",
+        sortBy: "name",
+      }).sortDirection,
+    ).toBe("asc");
+    expect(
+      SidebarDevicePreferencesSchema.parse({
+        sortDirection: "desc",
+      }).sortDirection,
+    ).toBe("desc");
+    expect(
+      SidebarDevicePreferencesSchema.parse({
+        sortDirection: "random",
+      }).sortDirection,
+    ).toBe("asc");
   });
 });

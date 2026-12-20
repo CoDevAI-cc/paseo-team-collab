@@ -75,6 +75,7 @@ export interface SidebarWorkspaceBotAttribution {
   isSystemBotFallback: boolean;
 }
 export type SidebarSortBy = "recent" | "name" | "newest";
+export type SidebarSortDirection = "asc" | "desc";
 export type SidebarQuickFilter = "all" | "mine" | "unclaimed" | "attention" | "bot";
 export type SidebarAgentStatus = "running" | "needs_input" | "error" | "idle";
 export type SidebarStatusBucket = "needs_input" | "error" | "unread" | "running" | "idle";
@@ -239,6 +240,7 @@ export interface GroupSidebarItemsParams {
   items: readonly SidebarWorkspaceItem[];
   groupBy: SidebarGroupBy;
   sortBy: SidebarSortBy;
+  sortDirection?: SidebarSortDirection;
   actingMemberId: string | null;
   actingMemberTeams?: readonly string[] | null;
   includeEmptyMineGroup?: boolean;
@@ -1195,30 +1197,38 @@ export function resolveWorkspaceInteractionAtMs(
 export function sortSidebarItems(
   items: readonly SidebarWorkspaceItem[],
   sortBy: SidebarSortBy,
+  sortDirection: SidebarSortDirection = "asc",
 ): SidebarWorkspaceItem[] {
   return [...items].sort((a, b) => {
     if (a.pinned !== b.pinned) {
       return a.pinned ? -1 : 1;
     }
 
+    let cmp = 0;
     if (sortBy === "recent") {
       const aInteraction = resolveWorkspaceInteractionAtMs(a);
       const bInteraction = resolveWorkspaceInteractionAtMs(b);
       if (bInteraction !== aInteraction) {
-        return bInteraction - aInteraction;
+        cmp = bInteraction - aInteraction;
       }
     } else if (sortBy === "name") {
       const titleCmp = a.title.localeCompare(b.title);
       if (titleCmp !== 0) {
-        return titleCmp;
+        cmp = titleCmp;
       }
     } else if (sortBy === "newest") {
       if (b.createdAtMs !== a.createdAtMs) {
-        return b.createdAtMs - a.createdAtMs;
+        cmp = b.createdAtMs - a.createdAtMs;
       }
     }
 
-    return compareWorkspaceKeys(a.key, b.key);
+    if (cmp === 0) {
+      cmp = compareWorkspaceKeys(a.key, b.key);
+    }
+    if (cmp === 0) {
+      return 0;
+    }
+    return sortDirection === "desc" ? -cmp : cmp;
   });
 }
 
@@ -1535,6 +1545,7 @@ export function buildPinnedSection(
   allItems: readonly SidebarWorkspaceItem[],
   sortBy: SidebarSortBy,
   pinnedOrder?: readonly string[],
+  sortDirection: SidebarSortDirection = "asc",
 ): {
   pinnedSection: SidebarGroupSection | null;
   unpinnedItems: SidebarWorkspaceItem[];
@@ -1551,7 +1562,7 @@ export function buildPinnedSection(
 
   let pinnedSection: SidebarGroupSection | null = null;
   if (pinnedItems.length > 0) {
-    const sortedPinned = sortSidebarItems(pinnedItems, sortBy);
+    const sortedPinned = sortSidebarItems(pinnedItems, sortBy, sortDirection);
     const orderedPinned = applyStoredOrder(sortedPinned, pinnedOrder ?? [], (i) => i.key);
     const triageStats = sumSectionTriageCounts(orderedPinned);
     pinnedSection = {
@@ -1573,6 +1584,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     items: allItems,
     groupBy,
     sortBy,
+    sortDirection = "asc",
     actingMemberId,
     actingMemberTeams,
     includeEmptyMineGroup = false,
@@ -1585,7 +1597,12 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     memberBudgetByHost,
   } = params;
 
-  const { pinnedSection, unpinnedItems: items } = buildPinnedSection(allItems, sortBy, pinnedOrder);
+  const { pinnedSection, unpinnedItems: items } = buildPinnedSection(
+    allItems,
+    sortBy,
+    pinnedOrder,
+    sortDirection,
+  );
 
   const finalizeSections = (grouped: SidebarGroupSection[]): SidebarGroupSection[] => {
     const storedSectionOrder = groupBy !== "none" ? sectionOrder?.[groupBy] : undefined;
@@ -1612,7 +1629,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     if (items.length === 0) {
       return finalizeSections([]);
     }
-    const sorted = sortSidebarItems(items, sortBy);
+    const sorted = sortSidebarItems(items, sortBy, sortDirection);
     const triageStats = sumSectionTriageCounts(sorted);
     return finalizeSections([
       {
@@ -1685,7 +1702,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     });
 
     const sections: SidebarGroupSection[] = sortedBots.map(([botId, bucket]) => {
-      const sortedItems = sortSidebarItems(bucket.items, sortBy);
+      const sortedItems = sortSidebarItems(bucket.items, sortBy, sortDirection);
       const triageStats = sumSectionTriageCounts(sortedItems);
       return {
         id: `bot:${botId}`,
@@ -1704,7 +1721,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     });
 
     if (systemBotItems.length > 0) {
-      const sortedSys = sortSidebarItems(systemBotItems, sortBy);
+      const sortedSys = sortSidebarItems(systemBotItems, sortBy, sortDirection);
       const triageStats = sumSectionTriageCounts(sortedSys);
       sections.push({
         id: `bot:${SIDEBAR_BOT_SYSTEM_KEY}`,
@@ -1722,7 +1739,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     }
 
     if (manualItems.length > 0) {
-      const sortedManual = sortSidebarItems(manualItems, sortBy);
+      const sortedManual = sortSidebarItems(manualItems, sortBy, sortDirection);
       const triageStats = sumSectionTriageCounts(sortedManual);
       sections.push({
         id: `bot:${SIDEBAR_BOT_MANUAL_KEY}`,
@@ -1762,7 +1779,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
 
     return finalizeSections(
       sortedHostEntries.map(([hostId, bucket]) => {
-        const sortedItems = sortSidebarItems(bucket.items, sortBy);
+        const sortedItems = sortSidebarItems(bucket.items, sortBy, sortDirection);
         const triageStats = sumSectionTriageCounts(sortedItems);
         return {
           id: `host:${hostId}`,
@@ -1796,7 +1813,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     for (const { bucket, title } of PR_GROUP_ORDER) {
       const raw = buckets.get(bucket);
       if (!raw || raw.length === 0) continue;
-      const sortedItems = sortSidebarItems(raw, sortBy);
+      const sortedItems = sortSidebarItems(raw, sortBy, sortDirection);
       const triageStats = sumSectionTriageCounts(sortedItems);
       sections.push({
         id: `pr:${bucket}`,
@@ -1837,7 +1854,11 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
 
     return finalizeSections(
       sortedProjectNames.map((projectTitle) => {
-        const sortedItems = sortSidebarItems(buckets.get(projectTitle) ?? [], sortBy);
+        const sortedItems = sortSidebarItems(
+          buckets.get(projectTitle) ?? [],
+          sortBy,
+          sortDirection,
+        );
         const triageStats = sumSectionTriageCounts(sortedItems);
         return {
           id: `project:${projectTitle}`,
@@ -1870,7 +1891,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     for (const { status, title } of STATUS_GROUP_ORDER) {
       const raw = buckets.get(status);
       if (!raw || raw.length === 0) continue;
-      const sortedItems = sortSidebarItems(raw, sortBy);
+      const sortedItems = sortSidebarItems(raw, sortBy, sortDirection);
       const triageStats = sumSectionTriageCounts(sortedItems);
       sections.push({
         id: `status:${status}`,
@@ -1918,7 +1939,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     );
 
     const sections: SidebarGroupSection[] = sortedLabels.map(([normalized, bucket]) => {
-      const sortedItems = sortSidebarItems(bucket.items, sortBy);
+      const sortedItems = sortSidebarItems(bucket.items, sortBy, sortDirection);
       const triageStats = sumSectionTriageCounts(sortedItems);
       return {
         id: `label:${normalized}`,
@@ -1935,7 +1956,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
     });
 
     if (unlabelledItems.length > 0) {
-      const sortedUnlabelled = sortSidebarItems(unlabelledItems, sortBy);
+      const sortedUnlabelled = sortSidebarItems(unlabelledItems, sortBy, sortDirection);
       const triageStats = sumSectionTriageCounts(sortedUnlabelled);
       sections.push({
         id: "label:__unlabelled__",
@@ -2012,7 +2033,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
   // 1. mine
   if (mineItems.length > 0 || (includeEmptyMineGroup && normalizedActingId !== null)) {
     const ownerId = normalizedActingId!;
-    const sortedMine = sortSidebarItems(mineItems, sortBy);
+    const sortedMine = sortSidebarItems(mineItems, sortBy, sortDirection);
     const profile = resolveMemberProfileAcrossHosts(
       ownerId,
       membersByHost,
@@ -2049,7 +2070,11 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
       return a.localeCompare(b);
     });
     for (const teamId of sortedTeamIds) {
-      const sortedTeamItems = sortSidebarItems(teamBuckets.get(teamId) ?? [], sortBy);
+      const sortedTeamItems = sortSidebarItems(
+        teamBuckets.get(teamId) ?? [],
+        sortBy,
+        sortDirection,
+      );
       const triageStats = sumSectionTriageCounts(sortedTeamItems);
       sections.push({
         id: `owner:team:${teamId}`,
@@ -2070,7 +2095,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
 
   // 3. unclaimed
   if (unclaimedItems.length > 0) {
-    const sortedUnclaimed = sortSidebarItems(unclaimedItems, sortBy);
+    const sortedUnclaimed = sortSidebarItems(unclaimedItems, sortBy, sortDirection);
     const triageStats = sumSectionTriageCounts(sortedUnclaimed);
     sections.push({
       id: "owner:unclaimed",
@@ -2088,7 +2113,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
   // 3. other human members (stable order by display name, then ownerId)
   const memberSections: SidebarGroupSection[] = [];
   for (const [ownerId, memberItems] of memberBuckets.entries()) {
-    const sortedMemberItems = sortSidebarItems(memberItems, sortBy);
+    const sortedMemberItems = sortSidebarItems(memberItems, sortBy, sortDirection);
     const profile = resolveMemberProfileAcrossHosts(
       ownerId,
       membersByHost,
@@ -2121,7 +2146,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
 
   // 4. bot
   if (botItems.length > 0) {
-    const sortedBot = sortSidebarItems(botItems, sortBy);
+    const sortedBot = sortSidebarItems(botItems, sortBy, sortDirection);
     const botOwnerIds = Array.from(
       new Set([
         SYSTEM_BOT_MEMBER_ID,
@@ -2154,7 +2179,7 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
 
   // 5. external_host
   if (externalHostItems.length > 0) {
-    const sortedExt = sortSidebarItems(externalHostItems, sortBy);
+    const sortedExt = sortSidebarItems(externalHostItems, sortBy, sortDirection);
     sections.push({
       id: "owner:external_host",
       kind: "external_host",
@@ -2366,6 +2391,7 @@ export function buildProjectGroupTree(params: {
   items: readonly SidebarWorkspaceItem[];
   groupsDoc: GroupsSlice;
   sortBy: SidebarSortBy;
+  sortDirection?: SidebarSortDirection;
   hideEmptyGroups?: boolean;
   manualOrder?: boolean;
   workspaceOrder?: Readonly<Record<string, readonly string[]>>;
@@ -2374,6 +2400,7 @@ export function buildProjectGroupTree(params: {
     items,
     groupsDoc,
     sortBy,
+    sortDirection = "asc",
     hideEmptyGroups = false,
     manualOrder = false,
     workspaceOrder,
@@ -2409,7 +2436,7 @@ export function buildProjectGroupTree(params: {
 
   const allBuckets: SidebarProjectBucket[] = [];
   for (const [projectKey, raw] of bucketMap.entries()) {
-    const sortedItems = sortSidebarItems(raw.items, sortBy);
+    const sortedItems = sortSidebarItems(raw.items, sortBy, sortDirection);
     const orderedItems = manualOrder
       ? applyStoredOrder(
           sortedItems,

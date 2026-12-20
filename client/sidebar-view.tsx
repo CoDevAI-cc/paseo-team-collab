@@ -1,4 +1,12 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   Platform,
   Pressable,
@@ -92,6 +100,7 @@ import {
   type SidebarProjectBucket,
   type SidebarQuickFilter,
   type SidebarSortBy,
+  type SidebarSortDirection,
   type SidebarWorkspaceItem,
 } from "../shared/sidebar-model.js";
 import { useAppearance } from "./appearance.js";
@@ -129,9 +138,12 @@ import {
 import { useWorkspaceHistory } from "./sidebar-history.js";
 import { JumpPill, JumpPills, useJumpToRow, type ScrollableNode } from "./sidebar-jump.js";
 import {
+  createRowMenuPortalStore,
   refreshSharedClockNowMs,
   SidebarWorkspaceRow,
   useSharedClockNowMs,
+  type MeasurableView,
+  type RowMenuPortalStore,
 } from "./sidebar-row.js";
 import {
   estimateSidebarRowHeight,
@@ -237,6 +249,33 @@ export function computeSidebarOverlayBounds(input: {
     filterSheetMaxScrollHeight,
   };
 }
+
+export function computeToolbarDropdownTop(input: {
+  triggerRect: { y: number; height: number } | null;
+  rootRect: { y: number; height: number } | null;
+  topChromeHeight: number;
+  rootHeight: number;
+}): number {
+  const { triggerRect, rootRect, topChromeHeight, rootHeight } = input;
+  let rawTop = (topChromeHeight > 0 ? topChromeHeight : 0) + 4;
+  if (triggerRect && rootRect && rootRect.height > 0 && triggerRect.height > 0) {
+    rawTop = Math.max(8, Math.round(triggerRect.y - rootRect.y + triggerRect.height + 4));
+  }
+  const effectiveRootHeight = rootRect && rootRect.height > 0 ? rootRect.height : rootHeight;
+  if (effectiveRootHeight > 0) {
+    return Math.min(rawTop, Math.max(8, effectiveRootHeight - 64));
+  }
+  return rawTop;
+}
+
+const RowMenuOverlayHost = memo(function RowMenuOverlayHost({
+  portal,
+}: {
+  portal: RowMenuPortalStore;
+}) {
+  const entry = useSyncExternalStore(portal.subscribe, portal.getSnapshot, portal.getSnapshot);
+  return entry ? <>{entry.node}</> : null;
+});
 
 const sidebarItemKey = (item: SidebarWorkspaceItem): string => item.key;
 
@@ -477,6 +516,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const prevActingMemberIdRef = useRef<string | null>(actingMemberId);
   const searchComposingRef = useRef(false);
 
+  const rootNodeRef = useRef<MeasurableView | null>(null);
   const perspectiveTriggerNodeRef = useRef<unknown>(null);
   const filterTriggerNodeRef = useRef<unknown>(null);
   const viewOptionsTriggerNodeRef = useRef<unknown>(null);
@@ -484,6 +524,17 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const toolbarDropdownNodeRef = useRef<unknown>(null);
   const filterSheetNodeRef = useRef<unknown>(null);
   const openMenuRowNodeRef = useRef<unknown>(null);
+  const floatingRowMenuNodeRef = useRef<unknown>(null);
+  const [toolbarDropdownTop, setToolbarDropdownTop] = useState<number | null>(null);
+  const rowMenuPortal = useMemo(() => createRowMenuPortalStore(), []);
+
+  const setRootNode = useCallback((node: unknown) => {
+    rootNodeRef.current = (node as MeasurableView | null) ?? null;
+  }, []);
+
+  const setFloatingRowMenuNode = useCallback((node: unknown) => {
+    floatingRowMenuNodeRef.current = node;
+  }, []);
 
   const setPerspectiveTriggerNode = useCallback((node: unknown) => {
     perspectiveTriggerNodeRef.current = node;
@@ -542,6 +593,67 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   latestMenuStateRef.current = { openDropdown, activeRowMenuKey };
 
   useEffect(() => {
+    if (
+      openDropdown !== "perspective" &&
+      openDropdown !== "viewOptions" &&
+      openDropdown !== "sound"
+    ) {
+      setToolbarDropdownTop(null);
+      return;
+    }
+    const targetDropdown = openDropdown;
+    setToolbarDropdownTop(null);
+    let triggerNode: unknown = null;
+    if (targetDropdown === "perspective") {
+      triggerNode = perspectiveTriggerNodeRef.current;
+    } else if (targetDropdown === "viewOptions") {
+      triggerNode = viewOptionsTriggerNodeRef.current;
+    } else {
+      triggerNode = soundTriggerNodeRef.current;
+    }
+    const triggerMeasurable = triggerNode as MeasurableView | null;
+    const rootMeasurable = rootNodeRef.current;
+    const measureTrigger = triggerMeasurable?.measureInWindow?.bind(triggerMeasurable);
+    const measureRoot = rootMeasurable?.measureInWindow?.bind(rootMeasurable);
+    if (!measureTrigger || !measureRoot) {
+      setToolbarDropdownTop(null);
+      return;
+    }
+    let cancelled = false;
+    try {
+      measureTrigger((_tx, ty, _tw, th) => {
+        if (cancelled || latestMenuStateRef.current.openDropdown !== targetDropdown) return;
+        try {
+          measureRoot((_rx, ry, _rw, rh) => {
+            if (cancelled || latestMenuStateRef.current.openDropdown !== targetDropdown) return;
+            if (rh > 0 && th > 0) {
+              setToolbarDropdownTop(
+                computeToolbarDropdownTop({
+                  triggerRect: { y: ty, height: th },
+                  rootRect: { y: ry, height: rh },
+                  topChromeHeight,
+                  rootHeight: rootSize.height,
+                }),
+              );
+            } else {
+              setToolbarDropdownTop(null);
+            }
+          });
+        } catch {
+          if (!cancelled && latestMenuStateRef.current.openDropdown === targetDropdown) {
+            setToolbarDropdownTop(null);
+          }
+        }
+      });
+    } catch {
+      setToolbarDropdownTop(null);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [openDropdown, rootSize.height, topChromeHeight]);
+
+  useEffect(() => {
     if (!hasDismissibleFloatingMenu) {
       return;
     }
@@ -558,7 +670,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           ];
         }
         if (latestMenuStateRef.current.activeRowMenuKey !== null) {
-          return [openMenuRowNodeRef.current];
+          return [floatingRowMenuNodeRef.current, openMenuRowNodeRef.current];
         }
         return [];
       },
@@ -770,9 +882,9 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const pinnedSplit = useMemo(
     () =>
       prefs.groupBy === "project"
-        ? buildPinnedSection(filteredItems, prefs.sortBy, prefs.pinnedOrder)
+        ? buildPinnedSection(filteredItems, prefs.sortBy, prefs.pinnedOrder, prefs.sortDirection)
         : null,
-    [filteredItems, prefs.groupBy, prefs.pinnedOrder, prefs.sortBy],
+    [filteredItems, prefs.groupBy, prefs.pinnedOrder, prefs.sortBy, prefs.sortDirection],
   );
 
   const projectTree = useMemo(
@@ -782,6 +894,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             items: pinnedSplit.unpinnedItems,
             groupsDoc,
             sortBy: prefs.sortBy,
+            sortDirection: prefs.sortDirection,
             hideEmptyGroups: isSearchOrFilterActive,
             manualOrder: prefs.manualOrder,
             workspaceOrder: prefs.workspaceOrder,
@@ -794,6 +907,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       prefs.groupBy,
       prefs.manualOrder,
       prefs.sortBy,
+      prefs.sortDirection,
       prefs.workspaceOrder,
     ],
   );
@@ -826,6 +940,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       items: filteredItems,
       groupBy: prefs.groupBy,
       sortBy: prefs.sortBy,
+      sortDirection: prefs.sortDirection,
       actingMemberId,
       actingMemberTeams,
       includeEmptyMineGroup: Boolean(actingMemberId) && isOwnerDragMode && activeDrag !== null,
@@ -852,6 +967,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     prefs.pinnedOrder,
     prefs.sectionOrder,
     prefs.sortBy,
+    prefs.sortDirection,
     prefs.workspaceOrder,
     projectTree,
   ]);
@@ -1506,6 +1622,20 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     [t],
   );
 
+  const sortDirectionOptions: readonly { value: SidebarSortDirection; label: string }[] = useMemo(
+    () =>
+      prefs.sortBy === "name"
+        ? [
+            { value: "asc", label: t("sidebarView.sortDirectionAZ") },
+            { value: "desc", label: t("sidebarView.sortDirectionZA") },
+          ]
+        : [
+            { value: "asc", label: t("sidebarView.sortDirectionNewestFirst") },
+            { value: "desc", label: t("sidebarView.sortDirectionOldestFirst") },
+          ],
+    [prefs.sortBy, t],
+  );
+
   const densityOptions: readonly { value: SidebarDensityMode; label: string }[] = useMemo(
     () => [
       { value: "compact", label: t("sidebarView.densityCompact") },
@@ -1724,6 +1854,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   const hasCustomViewOptions =
     prefs.groupBy !== "owner" ||
     prefs.sortBy !== "recent" ||
+    prefs.sortDirection !== "asc" ||
     prefs.manualOrder ||
     Object.keys(prefs.sectionOrder).length > 0 ||
     effectiveDensityMode !== defaultDensityForDevice ||
@@ -2144,6 +2275,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                 )}
                 menuRowRef={isRowMenuOpen ? setOpenMenuRowNode : undefined}
                 scrollContainerRef={scrollListRef}
+                rootContainerRef={rootNodeRef}
+                topChromeHeight={topChromeHeight}
+                rowMenuPortal={rowMenuPortal}
+                floatingMenuRef={setFloatingRowMenuNode}
                 menuKey={rowMenuKey}
                 onToggleMenu={handleToggleRowMenu}
                 onOpenWorkspace={handleOpenWorkspaceItem}
@@ -2192,11 +2327,14 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       prefs.sortBy,
       prefs.textSize,
       prefs.titleLines,
+      rowMenuPortal,
       setActiveRowNode,
+      setFloatingRowMenuNode,
       setLatestRowNode,
       setOpenMenuRowNode,
       t,
       theme,
+      topChromeHeight,
       touchReorderTarget,
       viewportStore,
       virtualizationEnabled,
@@ -2764,12 +2902,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
       if (pinnedSection) {
         const isPinnedCollapsed = !isSearchOrFilterActive && collapsedSet.has(pinnedSection.id);
-        const hasOpenPinnedMenu =
-          activeRowMenuKey !== null && activeRowMenuKey.startsWith(`${pinnedSection.id}\u0000`);
         entries.push({
           key: `hdr:${pinnedSection.id}`,
           sticky: true,
-          zIndex: 30,
+          zIndex: Platform.OS === "web" ? 30 : 0,
           node: (
             <SectionHeaderBar
               section={pinnedSection}
@@ -2805,7 +2941,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           entries.push({
             key: `body:${pinnedSection.id}`,
             sticky: false,
-            zIndex: hasOpenPinnedMenu ? 200 : 28,
+            zIndex: Platform.OS === "web" ? 28 : 0,
             node: (
               <View
                 onLayout={(event) => {
@@ -2840,7 +2976,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         entries.push({
           key: `personal-copy-banner:${scopeMemberId}`,
           sticky: false,
-          zIndex: 26,
+          zIndex: Platform.OS === "web" ? 26 : 0,
           node: (
             <View
               style={[
@@ -2889,27 +3025,16 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         cursorY += 68;
       }
 
-      const activeMenuPrefix = activeRowMenuKey
-        ? `${activeRowMenuKey.split("\u0000")[0] ?? ""}\u0000`
-        : null;
-      const bodyHasOpenMenu = (buckets: readonly SidebarProjectBucket[]) =>
-        activeMenuPrefix !== null &&
-        buckets.some((b) => activeMenuPrefix === `${projectCollapseId(b.projectKey)}\u0000`);
-
       for (let idx = 0; idx < topGroups.length; idx += 1) {
         const topNode = topGroups[idx]!;
         const topCollapseId = groupCollapseId(topNode.group.id);
         const isTopCollapsed = !isSearchOrFilterActive && collapsedSet.has(topCollapseId);
         const topDirectKeys = topNode.directProjects.map((p) => p.projectKey);
-        const topBuckets = [
-          ...topNode.directProjects,
-          ...topNode.subgroups.flatMap((s) => s.projects),
-        ];
 
         entries.push({
           key: `hdr:${topCollapseId}`,
           sticky: true,
-          zIndex: 30,
+          zIndex: Platform.OS === "web" ? 30 : 0,
           node: (
             <GroupDropSlot
               groupId={topNode.group.id}
@@ -2950,7 +3075,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           entries.push({
             key: topBodyEntryId,
             sticky: false,
-            zIndex: bodyHasOpenMenu(topBuckets) ? 200 : Math.min(25, topGroups.length - idx + 5),
+            zIndex: Platform.OS === "web" ? Math.min(25, topGroups.length - idx + 5) : 0,
             node: (
               <View style={styles.sectionRowsStack}>
                 <GroupDropSlot
@@ -3113,7 +3238,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         entries.push({
           key: `hdr:${projCollapseId}`,
           sticky: true,
-          zIndex: 30,
+          zIndex: Platform.OS === "web" ? 30 : 0,
           node: (
             <ProjectDropSlot
               targetProject={proj}
@@ -3193,9 +3318,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
           entries.push({
             key: projBodyEntryId,
             sticky: false,
-            zIndex: bodyHasOpenMenu([proj])
-              ? 200
-              : Math.min(25, ungroupedProjects.length - idx + 1),
+            zIndex: Platform.OS === "web" ? Math.min(25, ungroupedProjects.length - idx + 1) : 0,
             node: (
               <ProjectDropSlot
                 targetProject={proj}
@@ -3301,8 +3424,6 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       const sec = sections[idx]!;
       const showHeader = prefs.groupBy !== "none" || hasPinnedSection;
       const isCollapsed = showHeader && !isSearchOrFilterActive && collapsedSet.has(sec.id);
-      const hasOpenRowMenu =
-        activeRowMenuKey !== null && activeRowMenuKey.startsWith(`${sec.id}\u0000`);
       const dropEnabled =
         isOwnerDragMode &&
         (sec.kind === "mine" ||
@@ -3333,7 +3454,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         entries.push({
           key: `hdr:${sec.id}`,
           sticky: true,
-          zIndex: 30,
+          zIndex: Platform.OS === "web" ? 30 : 0,
           node: (
             <OwnerDropTargetSlot
               section={sec}
@@ -3409,7 +3530,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         entries.push({
           key: secBodyEntryId,
           sticky: false,
-          zIndex: hasOpenRowMenu ? 200 : Math.min(25, sections.length - idx + 1),
+          zIndex: Platform.OS === "web" ? Math.min(25, sections.length - idx + 1) : 0,
           node: (
             <OwnerDropTargetSlot
               section={sec}
@@ -3460,7 +3581,6 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     return entries;
   }, [
     activeProjectDrag,
-    activeRowMenuKey,
     alwaysVisibleSectionKeys,
     cappedSectionsById,
     closeAllMenus,
@@ -3569,27 +3689,437 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     };
   }, [groupsDoc, menuGroup, menuGroupParent, projectTree]);
 
+  const resolvedDropdownTop =
+    toolbarDropdownTop !== null
+      ? toolbarDropdownTop
+      : computeToolbarDropdownTop({
+          triggerRect: null,
+          rootRect: null,
+          topChromeHeight,
+          rootHeight: rootSize.height,
+        });
+
+  let toolbarDropdownOverlayNode: React.ReactNode = null;
+  if (
+    openDropdown === "perspective" ||
+    openDropdown === "viewOptions" ||
+    openDropdown === "sound"
+  ) {
+    toolbarDropdownOverlayNode = (
+      <View
+        ref={(node) => {
+          toolbarDropdownNodeRef.current = node;
+        }}
+        accessibilityRole="menu"
+        style={[
+          styles.toolbarDropdownMenu,
+          openDropdown === "viewOptions" || openDropdown === "sound"
+            ? styles.toolbarDropdownRight
+            : styles.toolbarDropdownLeft,
+          {
+            top: resolvedDropdownTop,
+            minWidth: Math.min(DEFAULT_DROPDOWN_MIN_WIDTH, overlayBounds.dropdownMaxWidth),
+            maxWidth: overlayBounds.dropdownMaxWidth,
+            backgroundColor: theme.colors.surface1,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        <ScrollView
+          keyboardShouldPersistTaps="handled"
+          style={{ maxHeight: overlayBounds.dropdownMaxHeight }}
+          contentContainerStyle={styles.toolbarDropdownScrollContent}
+        >
+          {openDropdown === "perspective" ? (
+            <>
+              <DropdownChoiceItem
+                icon={actingMemberId === null ? "Check" : "Users"}
+                label={t("sidebarView.perspectiveAll")}
+                selected={actingMemberId === null}
+                isCompactOrTouch={isCompactOrTouch}
+                theme={theme}
+                onPress={() => handleSelectPerspective(null)}
+              />
+              {allEnabledMembers.map((member: TeamMemberProfile) => {
+                const selected = actingMemberId === member.id;
+                return (
+                  <DropdownChoiceItem
+                    key={member.id}
+                    icon={selected ? "Check" : "User"}
+                    label={`${member.name} · @${member.id}`}
+                    selected={selected}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() => handleSelectPerspective(member.id)}
+                  />
+                );
+              })}
+              {primaryHostEntry ? (
+                <>
+                  <View
+                    style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
+                  />
+                  <DropdownChoiceItem
+                    icon="KeyRound"
+                    label={t("sidebarView.perspectiveConfigureMembers")}
+                    selected={false}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={handleOpenSettings}
+                  />
+                </>
+              ) : null}
+            </>
+          ) : null}
+
+          {openDropdown === "viewOptions" ? (
+            <>
+              <Text
+                numberOfLines={1}
+                style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+              >
+                {t("sidebarView.groupLabel")}
+              </Text>
+              {groupByOptions.map((opt) => (
+                <DropdownChoiceItem
+                  key={opt.value}
+                  icon={prefs.groupBy === opt.value ? "Check" : undefined}
+                  label={opt.label}
+                  selected={prefs.groupBy === opt.value}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => {
+                    updatePrefs({ groupBy: opt.value });
+                    closeAllMenus();
+                  }}
+                />
+              ))}
+
+              <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+              <Text
+                numberOfLines={1}
+                style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+              >
+                {t("sidebarView.sortLabel")}
+              </Text>
+              {sortByOptions.map((opt) => (
+                <DropdownChoiceItem
+                  key={opt.value}
+                  icon={prefs.sortBy === opt.value ? "Check" : undefined}
+                  label={opt.label}
+                  selected={prefs.sortBy === opt.value}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => {
+                    updatePrefs({ sortBy: opt.value });
+                    closeAllMenus();
+                  }}
+                />
+              ))}
+              <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+              {sortDirectionOptions.map((opt) => (
+                <DropdownChoiceItem
+                  key={opt.value}
+                  icon={prefs.sortDirection === opt.value ? "Check" : undefined}
+                  label={opt.label}
+                  selected={prefs.sortDirection === opt.value}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => {
+                    updatePrefs({ sortDirection: opt.value });
+                    closeAllMenus();
+                  }}
+                />
+              ))}
+              <DropdownChoiceItem
+                icon={prefs.manualOrder ? "Check" : "GripVertical"}
+                label={t("sidebarView.manualOrderToggle")}
+                selected={prefs.manualOrder}
+                isCompactOrTouch={isCompactOrTouch}
+                theme={theme}
+                onPress={() => updatePrefs((prev) => ({ manualOrder: !prev.manualOrder }))}
+              />
+              {prefs.manualOrder && Object.keys(prefs.workspaceOrder).length > 0 ? (
+                <DropdownChoiceItem
+                  icon="RotateCcw"
+                  label={t("sidebarView.resetManualOrder")}
+                  selected={false}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => updatePrefs({ workspaceOrder: {} })}
+                />
+              ) : null}
+              {hasCustomSectionOrder ? (
+                <DropdownChoiceItem
+                  icon="RotateCcw"
+                  label={t("sidebarView.resetSectionOrder")}
+                  selected={false}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => {
+                    resetSidebarSectionOrder(prefs.groupBy);
+                    closeAllMenus();
+                  }}
+                />
+              ) : null}
+
+              <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+              <Text
+                numberOfLines={1}
+                style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+              >
+                {t("sidebarView.densityLabel")}
+              </Text>
+              {densityOptions.map((opt) => (
+                <DropdownChoiceItem
+                  key={opt.value}
+                  icon={effectiveDensityMode === opt.value ? "Check" : undefined}
+                  label={opt.label}
+                  selected={effectiveDensityMode === opt.value}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => updatePrefs({ densityMode: opt.value, densityModeUserSet: true })}
+                />
+              ))}
+
+              <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+              <Text
+                numberOfLines={1}
+                style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+              >
+                {t("sidebarView.densityMetricsHeading")}
+              </Text>
+              <CompactSegmentedRow
+                label={t("sidebarView.textSizeLabel")}
+                options={textSizeOptions}
+                value={prefs.textSize}
+                isCompactOrTouch={isCompactOrTouch}
+                theme={theme}
+                onChange={(val) => updatePrefs({ textSize: val })}
+              />
+              <CompactSegmentedRow
+                label={t("sidebarView.rowHeightLabel")}
+                options={rowHeightOptions}
+                value={prefs.rowHeight}
+                isCompactOrTouch={isCompactOrTouch}
+                theme={theme}
+                onChange={(val) => updatePrefs({ rowHeight: val })}
+              />
+              <CompactSegmentedRow
+                label={t("sidebarView.indentationLabel")}
+                options={indentationOptions}
+                value={prefs.indentation}
+                isCompactOrTouch={isCompactOrTouch}
+                theme={theme}
+                onChange={(val) => updatePrefs({ indentation: val })}
+              />
+
+              {effectiveDensityMode !== "compact" ? (
+                <>
+                  <View
+                    style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+                  >
+                    {t("sidebarView.labelLimitHeading")}
+                  </Text>
+                  {labelLimitOptions.map((opt) => (
+                    <DropdownChoiceItem
+                      key={opt.value}
+                      icon={prefs.labelLimit === opt.value ? "Check" : undefined}
+                      label={opt.label}
+                      selected={prefs.labelLimit === opt.value}
+                      isCompactOrTouch={isCompactOrTouch}
+                      theme={theme}
+                      onPress={() => updatePrefs({ labelLimit: opt.value })}
+                    />
+                  ))}
+                </>
+              ) : null}
+
+              <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+              <Text
+                numberOfLines={1}
+                style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+              >
+                {t("sidebarView.fieldPlacementHeading")}
+              </Text>
+              {fieldPlacementOptions.map((field) => (
+                <FieldPlacementPickerRow
+                  key={field.key}
+                  label={field.label}
+                  value={effectivePlacements[field.key]}
+                  choices={placementChoices}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onChange={(nextVal) => handleSetFieldPlacement(field.key, nextVal)}
+                />
+              ))}
+              {effectiveDensityMode === "custom" ? (
+                <>
+                  <View
+                    style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+                  >
+                    {t("sidebarView.customFieldsHeading")}
+                  </Text>
+                  {customFieldToggleOptions.map((field) => {
+                    const enabled = prefs.customFields[field.key];
+                    return (
+                      <DropdownChoiceItem
+                        key={field.key}
+                        icon={enabled ? "Check" : undefined}
+                        label={field.label}
+                        selected={enabled}
+                        isCompactOrTouch={isCompactOrTouch}
+                        theme={theme}
+                        onPress={() =>
+                          updatePrefs((prev) => ({
+                            customFields: {
+                              ...prev.customFields,
+                              [field.key]: !prev.customFields[field.key],
+                            },
+                          }))
+                        }
+                      />
+                    );
+                  })}
+                  <DropdownChoiceItem
+                    icon="RotateCcw"
+                    label={t("sidebarView.resetFieldPlacement")}
+                    selected={false}
+                    isCompactOrTouch={isCompactOrTouch}
+                    theme={theme}
+                    onPress={() =>
+                      updatePrefs((prev) => {
+                        const nextCustomFields = { ...prev.customFields };
+                        for (const customKey of Object.values(FIELD_PLACEMENT_TO_CUSTOM_FIELD)) {
+                          if (customKey) {
+                            nextCustomFields[customKey] = DEFAULT_SIDEBAR_CUSTOM_FIELDS[customKey];
+                          }
+                        }
+                        return {
+                          fieldPlacements: { ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS },
+                          customFields: nextCustomFields,
+                        };
+                      })
+                    }
+                  />
+                </>
+              ) : null}
+
+              <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+              {Platform.OS === "web" ? (
+                <DropdownChoiceItem
+                  icon={prefs.stickyHeaders ? "Check" : undefined}
+                  label={t("sidebarView.stickyHeadersToggle")}
+                  selected={prefs.stickyHeaders}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => updatePrefs((prev) => ({ stickyHeaders: !prev.stickyHeaders }))}
+                />
+              ) : null}
+              <DropdownChoiceItem
+                icon={prefs.collapsedByDefault ? "Check" : undefined}
+                label={t("sidebarView.collapsedByDefaultToggle")}
+                selected={prefs.collapsedByDefault}
+                isCompactOrTouch={isCompactOrTouch}
+                theme={theme}
+                onPress={() =>
+                  updatePrefs((prev) => ({
+                    collapsedByDefault: !prev.collapsedByDefault,
+                    collapsedGroups: [],
+                  }))
+                }
+              />
+
+              <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+              <Text
+                numberOfLines={1}
+                style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+              >
+                {t("sidebarView.openTopWorkspaceHeading")}
+              </Text>
+              {openTopWorkspaceOptions.map((opt) => (
+                <DropdownChoiceItem
+                  key={opt.value}
+                  icon={prefs.openTopWorkspaceOn === opt.value ? "Check" : undefined}
+                  label={opt.label}
+                  selected={prefs.openTopWorkspaceOn === opt.value}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => updatePrefs({ openTopWorkspaceOn: opt.value })}
+                />
+              ))}
+
+              <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+              <Text
+                numberOfLines={1}
+                style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+              >
+                {t("sidebarView.sectionRowsHeading")}
+              </Text>
+              {sectionRowLimitOptions.map((opt) => (
+                <DropdownChoiceItem
+                  key={opt.value}
+                  icon={prefs.sectionRowLimit === opt.value ? "Check" : undefined}
+                  label={opt.label}
+                  selected={prefs.sectionRowLimit === opt.value}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => {
+                    setExpandedGroups(new Set());
+                    updatePrefs({ sectionRowLimit: opt.value });
+                  }}
+                />
+              ))}
+
+              <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
+              <Text
+                numberOfLines={1}
+                style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
+              >
+                {t("sidebarView.sectionAgeHeading")}
+              </Text>
+              {sectionAgeLimitOptions.map((opt) => (
+                <DropdownChoiceItem
+                  key={opt.value}
+                  icon={prefs.sectionAgeLimitDays === opt.value ? "Check" : undefined}
+                  label={opt.label}
+                  selected={prefs.sectionAgeLimitDays === opt.value}
+                  isCompactOrTouch={isCompactOrTouch}
+                  theme={theme}
+                  onPress={() => {
+                    setExpandedGroups(new Set());
+                    updatePrefs({ sectionAgeLimitDays: opt.value });
+                  }}
+                />
+              ))}
+            </>
+          ) : null}
+
+          {openDropdown === "sound" ? (
+            <SidebarSoundDropdownContent
+              hasPrimaryHost={Boolean(primaryHostEntry)}
+              isCompactOrTouch={isCompactOrTouch}
+              mono={mono}
+              theme={theme}
+              onCloseMenus={closeAllMenus}
+              onOpenSettings={handleOpenSettings}
+            />
+          ) : null}
+        </ScrollView>
+      </View>
+    );
+  }
+
   return (
-    <View onLayout={handleRootLayout} style={styles.root}>
-      {Platform.OS !== "web" && openDropdown !== null ? (
-        <Pressable
-          accessible={false}
-          onPress={closeAllMenus}
-          style={styles.nativeToolbarDismissBackdrop}
-        />
-      ) : null}
-
-      {Platform.OS !== "web" &&
-      !isCompactOrTouch &&
-      activeRowMenuKey !== null &&
-      openDropdown === null ? (
-        <Pressable
-          accessible={false}
-          onPress={closeAllMenus}
-          style={styles.nativeRowMenuDismissBackdrop}
-        />
-      ) : null}
-
+    <View ref={setRootNode} onLayout={handleRootLayout} style={styles.root}>
       {/* Compact Top Toolbar Chrome */}
       <View
         onLayout={handleTopChromeLayout}
@@ -3846,464 +4376,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             ) : null}
           </View>
         ) : null}
-
-        {/* Floating Dropdown Popovers for Perspective / View Options / Sound */}
-        {openDropdown === "perspective" ||
-        openDropdown === "viewOptions" ||
-        openDropdown === "sound" ? (
-          <View
-            ref={(node) => {
-              toolbarDropdownNodeRef.current = node;
-            }}
-            accessibilityRole="menu"
-            style={[
-              styles.toolbarDropdownMenu,
-              openDropdown === "viewOptions" || openDropdown === "sound"
-                ? styles.toolbarDropdownRight
-                : styles.toolbarDropdownLeft,
-              {
-                minWidth: Math.min(DEFAULT_DROPDOWN_MIN_WIDTH, overlayBounds.dropdownMaxWidth),
-                maxWidth: overlayBounds.dropdownMaxWidth,
-                backgroundColor: theme.colors.surface1,
-                borderColor: theme.colors.border,
-              },
-            ]}
-          >
-            <ScrollView
-              keyboardShouldPersistTaps="handled"
-              style={{ maxHeight: overlayBounds.dropdownMaxHeight }}
-              contentContainerStyle={styles.toolbarDropdownScrollContent}
-            >
-              {openDropdown === "perspective" ? (
-                <>
-                  <DropdownChoiceItem
-                    icon={actingMemberId === null ? "Check" : "Users"}
-                    label={t("sidebarView.perspectiveAll")}
-                    selected={actingMemberId === null}
-                    isCompactOrTouch={isCompactOrTouch}
-                    theme={theme}
-                    onPress={() => handleSelectPerspective(null)}
-                  />
-                  {allEnabledMembers.map((member: TeamMemberProfile) => {
-                    const selected = actingMemberId === member.id;
-                    return (
-                      <DropdownChoiceItem
-                        key={member.id}
-                        icon={selected ? "Check" : "User"}
-                        label={`${member.name} · @${member.id}`}
-                        selected={selected}
-                        isCompactOrTouch={isCompactOrTouch}
-                        theme={theme}
-                        onPress={() => handleSelectPerspective(member.id)}
-                      />
-                    );
-                  })}
-                  {primaryHostEntry ? (
-                    <>
-                      <View
-                        style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
-                      />
-                      <DropdownChoiceItem
-                        icon="KeyRound"
-                        label={t("sidebarView.perspectiveConfigureMembers")}
-                        selected={false}
-                        isCompactOrTouch={isCompactOrTouch}
-                        theme={theme}
-                        onPress={handleOpenSettings}
-                      />
-                    </>
-                  ) : null}
-                </>
-              ) : null}
-
-              {openDropdown === "viewOptions" ? (
-                <>
-                  <Text
-                    numberOfLines={1}
-                    style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
-                  >
-                    {t("sidebarView.groupLabel")}
-                  </Text>
-                  {groupByOptions.map((opt) => (
-                    <DropdownChoiceItem
-                      key={opt.value}
-                      icon={prefs.groupBy === opt.value ? "Check" : undefined}
-                      label={opt.label}
-                      selected={prefs.groupBy === opt.value}
-                      isCompactOrTouch={isCompactOrTouch}
-                      theme={theme}
-                      onPress={() => {
-                        updatePrefs({ groupBy: opt.value });
-                        closeAllMenus();
-                      }}
-                    />
-                  ))}
-
-                  <View
-                    style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
-                  >
-                    {t("sidebarView.sortLabel")}
-                  </Text>
-                  {sortByOptions.map((opt) => (
-                    <DropdownChoiceItem
-                      key={opt.value}
-                      icon={prefs.sortBy === opt.value ? "Check" : undefined}
-                      label={opt.label}
-                      selected={prefs.sortBy === opt.value}
-                      isCompactOrTouch={isCompactOrTouch}
-                      theme={theme}
-                      onPress={() => {
-                        updatePrefs({ sortBy: opt.value });
-                        closeAllMenus();
-                      }}
-                    />
-                  ))}
-                  <DropdownChoiceItem
-                    icon={prefs.manualOrder ? "Check" : "GripVertical"}
-                    label={t("sidebarView.manualOrderToggle")}
-                    selected={prefs.manualOrder}
-                    isCompactOrTouch={isCompactOrTouch}
-                    theme={theme}
-                    onPress={() => updatePrefs((prev) => ({ manualOrder: !prev.manualOrder }))}
-                  />
-                  {prefs.manualOrder && Object.keys(prefs.workspaceOrder).length > 0 ? (
-                    <DropdownChoiceItem
-                      icon="RotateCcw"
-                      label={t("sidebarView.resetManualOrder")}
-                      selected={false}
-                      isCompactOrTouch={isCompactOrTouch}
-                      theme={theme}
-                      onPress={() => updatePrefs({ workspaceOrder: {} })}
-                    />
-                  ) : null}
-                  {hasCustomSectionOrder ? (
-                    <DropdownChoiceItem
-                      icon="RotateCcw"
-                      label={t("sidebarView.resetSectionOrder")}
-                      selected={false}
-                      isCompactOrTouch={isCompactOrTouch}
-                      theme={theme}
-                      onPress={() => {
-                        resetSidebarSectionOrder(prefs.groupBy);
-                        closeAllMenus();
-                      }}
-                    />
-                  ) : null}
-
-                  <View
-                    style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
-                  >
-                    {t("sidebarView.densityLabel")}
-                  </Text>
-                  {densityOptions.map((opt) => (
-                    <DropdownChoiceItem
-                      key={opt.value}
-                      icon={effectiveDensityMode === opt.value ? "Check" : undefined}
-                      label={opt.label}
-                      selected={effectiveDensityMode === opt.value}
-                      isCompactOrTouch={isCompactOrTouch}
-                      theme={theme}
-                      onPress={() =>
-                        updatePrefs({ densityMode: opt.value, densityModeUserSet: true })
-                      }
-                    />
-                  ))}
-
-                  <View
-                    style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
-                  >
-                    {t("sidebarView.densityMetricsHeading")}
-                  </Text>
-                  <CompactSegmentedRow
-                    label={t("sidebarView.textSizeLabel")}
-                    options={textSizeOptions}
-                    value={prefs.textSize}
-                    isCompactOrTouch={isCompactOrTouch}
-                    theme={theme}
-                    onChange={(val) => updatePrefs({ textSize: val })}
-                  />
-                  <CompactSegmentedRow
-                    label={t("sidebarView.rowHeightLabel")}
-                    options={rowHeightOptions}
-                    value={prefs.rowHeight}
-                    isCompactOrTouch={isCompactOrTouch}
-                    theme={theme}
-                    onChange={(val) => updatePrefs({ rowHeight: val })}
-                  />
-                  <CompactSegmentedRow
-                    label={t("sidebarView.indentationLabel")}
-                    options={indentationOptions}
-                    value={prefs.indentation}
-                    isCompactOrTouch={isCompactOrTouch}
-                    theme={theme}
-                    onChange={(val) => updatePrefs({ indentation: val })}
-                  />
-
-                  {effectiveDensityMode !== "compact" ? (
-                    <>
-                      <View
-                        style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
-                      />
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          styles.dropdownSectionLabel,
-                          { color: theme.colors.foregroundMuted },
-                        ]}
-                      >
-                        {t("sidebarView.labelLimitHeading")}
-                      </Text>
-                      {labelLimitOptions.map((opt) => (
-                        <DropdownChoiceItem
-                          key={opt.value}
-                          icon={prefs.labelLimit === opt.value ? "Check" : undefined}
-                          label={opt.label}
-                          selected={prefs.labelLimit === opt.value}
-                          isCompactOrTouch={isCompactOrTouch}
-                          theme={theme}
-                          onPress={() => updatePrefs({ labelLimit: opt.value })}
-                        />
-                      ))}
-                    </>
-                  ) : null}
-
-                  <View
-                    style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
-                  >
-                    {t("sidebarView.fieldPlacementHeading")}
-                  </Text>
-                  {fieldPlacementOptions.map((field) => (
-                    <FieldPlacementPickerRow
-                      key={field.key}
-                      label={field.label}
-                      value={effectivePlacements[field.key]}
-                      choices={placementChoices}
-                      isCompactOrTouch={isCompactOrTouch}
-                      theme={theme}
-                      onChange={(nextVal) => handleSetFieldPlacement(field.key, nextVal)}
-                    />
-                  ))}
-                  {effectiveDensityMode === "custom" ? (
-                    <>
-                      <View
-                        style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
-                      />
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          styles.dropdownSectionLabel,
-                          { color: theme.colors.foregroundMuted },
-                        ]}
-                      >
-                        {t("sidebarView.customFieldsHeading")}
-                      </Text>
-                      {customFieldToggleOptions.map((field) => {
-                        const enabled = prefs.customFields[field.key];
-                        return (
-                          <DropdownChoiceItem
-                            key={field.key}
-                            icon={enabled ? "Check" : undefined}
-                            label={field.label}
-                            selected={enabled}
-                            isCompactOrTouch={isCompactOrTouch}
-                            theme={theme}
-                            onPress={() =>
-                              updatePrefs((prev) => ({
-                                customFields: {
-                                  ...prev.customFields,
-                                  [field.key]: !prev.customFields[field.key],
-                                },
-                              }))
-                            }
-                          />
-                        );
-                      })}
-                      <DropdownChoiceItem
-                        icon="RotateCcw"
-                        label={t("sidebarView.resetFieldPlacement")}
-                        selected={false}
-                        isCompactOrTouch={isCompactOrTouch}
-                        theme={theme}
-                        onPress={() =>
-                          updatePrefs((prev) => {
-                            const nextCustomFields = { ...prev.customFields };
-                            for (const customKey of Object.values(
-                              FIELD_PLACEMENT_TO_CUSTOM_FIELD,
-                            )) {
-                              if (customKey) {
-                                nextCustomFields[customKey] =
-                                  DEFAULT_SIDEBAR_CUSTOM_FIELDS[customKey];
-                              }
-                            }
-                            return {
-                              fieldPlacements: { ...DEFAULT_SIDEBAR_FIELD_PLACEMENTS },
-                              customFields: nextCustomFields,
-                            };
-                          })
-                        }
-                      />
-                    </>
-                  ) : null}
-
-                  <View
-                    style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
-                  />
-                  {Platform.OS === "web" ? (
-                    <DropdownChoiceItem
-                      icon={prefs.stickyHeaders ? "Check" : undefined}
-                      label={t("sidebarView.stickyHeadersToggle")}
-                      selected={prefs.stickyHeaders}
-                      isCompactOrTouch={isCompactOrTouch}
-                      theme={theme}
-                      onPress={() =>
-                        updatePrefs((prev) => ({ stickyHeaders: !prev.stickyHeaders }))
-                      }
-                    />
-                  ) : null}
-                  <DropdownChoiceItem
-                    icon={prefs.collapsedByDefault ? "Check" : undefined}
-                    label={t("sidebarView.collapsedByDefaultToggle")}
-                    selected={prefs.collapsedByDefault}
-                    isCompactOrTouch={isCompactOrTouch}
-                    theme={theme}
-                    onPress={() =>
-                      updatePrefs((prev) => ({
-                        collapsedByDefault: !prev.collapsedByDefault,
-                        collapsedGroups: [],
-                      }))
-                    }
-                  />
-
-                  <View
-                    style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
-                  >
-                    {t("sidebarView.openTopWorkspaceHeading")}
-                  </Text>
-                  {openTopWorkspaceOptions.map((opt) => (
-                    <DropdownChoiceItem
-                      key={opt.value}
-                      icon={prefs.openTopWorkspaceOn === opt.value ? "Check" : undefined}
-                      label={opt.label}
-                      selected={prefs.openTopWorkspaceOn === opt.value}
-                      isCompactOrTouch={isCompactOrTouch}
-                      theme={theme}
-                      onPress={() => updatePrefs({ openTopWorkspaceOn: opt.value })}
-                    />
-                  ))}
-
-                  <View
-                    style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
-                  >
-                    {t("sidebarView.sectionRowsHeading")}
-                  </Text>
-                  {sectionRowLimitOptions.map((opt) => (
-                    <DropdownChoiceItem
-                      key={opt.value}
-                      icon={prefs.sectionRowLimit === opt.value ? "Check" : undefined}
-                      label={opt.label}
-                      selected={prefs.sectionRowLimit === opt.value}
-                      isCompactOrTouch={isCompactOrTouch}
-                      theme={theme}
-                      onPress={() => {
-                        setExpandedGroups(new Set());
-                        updatePrefs({ sectionRowLimit: opt.value });
-                      }}
-                    />
-                  ))}
-
-                  <View
-                    style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={[styles.dropdownSectionLabel, { color: theme.colors.foregroundMuted }]}
-                  >
-                    {t("sidebarView.sectionAgeHeading")}
-                  </Text>
-                  {sectionAgeLimitOptions.map((opt) => (
-                    <DropdownChoiceItem
-                      key={opt.value}
-                      icon={prefs.sectionAgeLimitDays === opt.value ? "Check" : undefined}
-                      label={opt.label}
-                      selected={prefs.sectionAgeLimitDays === opt.value}
-                      isCompactOrTouch={isCompactOrTouch}
-                      theme={theme}
-                      onPress={() => {
-                        setExpandedGroups(new Set());
-                        updatePrefs({ sectionAgeLimitDays: opt.value });
-                      }}
-                    />
-                  ))}
-                </>
-              ) : null}
-
-              {openDropdown === "sound" ? (
-                <SidebarSoundDropdownContent
-                  hasPrimaryHost={Boolean(primaryHostEntry)}
-                  isCompactOrTouch={isCompactOrTouch}
-                  mono={mono}
-                  theme={theme}
-                  onCloseMenus={closeAllMenus}
-                  onOpenSettings={handleOpenSettings}
-                />
-              ) : null}
-            </ScrollView>
-          </View>
-        ) : null}
       </View>
-
-      {/* Multi-Dimensional Filter & Saved Views Sheet (strictly OUTSIDE ScrollView) */}
-      {openDropdown === "filter" ? (
-        <SidebarFilterSheet
-          items={items}
-          searchQuery={searchQuery}
-          actingMemberId={actingMemberId}
-          quickFilter={quickFilter}
-          quickFilterCounts={filterCounts}
-          facetFilters={facetFilters}
-          groupBy={prefs.groupBy}
-          savedViews={savedViews}
-          activeSavedViewId={activeSavedViewId}
-          labelColorsByHost={labelColorsByHost}
-          botCatalog={mergedBotCatalog}
-          compactLayout={layout.compact}
-          isCompactOrTouch={isCompactOrTouch}
-          maxScrollHeight={overlayBounds.filterSheetMaxScrollHeight}
-          mono={mono}
-          theme={theme}
-          sheetRef={setFilterSheetNode}
-          onSelectQuickFilter={handleSelectQuickFilter}
-          onChangeFacetFilters={setFacetFilters}
-          onApplySavedView={handleApplySavedView}
-          onSelectSavedViewId={setActiveSavedViewId}
-          onClearAll={handleClearAllFilters}
-          onClose={closeAllMenus}
-        />
-      ) : null}
 
       {/* Authoritative Merged PR Shipped Banner (strictly OUTSIDE ScrollView) */}
       {topMergedPrompt && !batchMode ? (
@@ -4464,7 +4537,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       </ScrollView>
 
       {/* Floating jump pills: back to the active or latest workspace when it is out of view */}
-      {!activeRowMenuKey && (showActivePill || showLatestPill) ? (
+      {!hasDismissibleFloatingMenu && (showActivePill || showLatestPill) ? (
         <JumpPills>
           {showActivePill ? (
             <JumpPill
@@ -4489,6 +4562,62 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             />
           ) : null}
         </JumpPills>
+      ) : null}
+
+      {/* Shared Native Overlay Dismiss Backdrop (web uses subscribeWebOverlayDismiss) */}
+      {Platform.OS !== "web" && hasDismissibleFloatingMenu ? (
+        <Pressable
+          testID="sidebar-overlay-backdrop"
+          accessible={false}
+          onPress={closeAllMenus}
+          style={styles.overlayDismissBackdrop}
+        />
+      ) : null}
+
+      {/* Root Structural Overlay Layer (last non-Modal child for native & web hit-testing) */}
+      {hasDismissibleFloatingMenu ? (
+        <View
+          testID="sidebar-overlay-layer"
+          pointerEvents="box-none"
+          style={[styles.overlayLayer, Platform.OS === "web" ? styles.overlayLayerWeb : undefined]}
+        >
+          {toolbarDropdownOverlayNode}
+          {openDropdown === "filter" ? (
+            <View
+              pointerEvents="box-none"
+              style={[styles.overlayFilterSlot, { top: topChromeHeight }]}
+            >
+              <SidebarFilterSheet
+                items={items}
+                searchQuery={searchQuery}
+                actingMemberId={actingMemberId}
+                quickFilter={quickFilter}
+                quickFilterCounts={filterCounts}
+                facetFilters={facetFilters}
+                groupBy={prefs.groupBy}
+                savedViews={savedViews}
+                activeSavedViewId={activeSavedViewId}
+                labelColorsByHost={labelColorsByHost}
+                botCatalog={mergedBotCatalog}
+                compactLayout={layout.compact}
+                isCompactOrTouch={isCompactOrTouch}
+                maxScrollHeight={overlayBounds.filterSheetMaxScrollHeight}
+                mono={mono}
+                theme={theme}
+                sheetRef={setFilterSheetNode}
+                onSelectQuickFilter={handleSelectQuickFilter}
+                onChangeFacetFilters={setFacetFilters}
+                onApplySavedView={handleApplySavedView}
+                onSelectSavedViewId={setActiveSavedViewId}
+                onClearAll={handleClearAllFilters}
+                onClose={closeAllMenus}
+              />
+            </View>
+          ) : null}
+          {!isCompactOrTouch && activeRowMenuKey !== null ? (
+            <RowMenuOverlayHost portal={rowMenuPortal} />
+          ) : null}
+        </View>
       ) : null}
 
       <GroupEditorModal
@@ -4996,6 +5125,8 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
     </>
   );
 
+  const headerHitSlop = isCompactOrTouch ? { top: 2, bottom: 2, left: 4, right: 4 } : 4;
+
   return (
     <View style={styles.sectionHeaderOuter}>
       {onOpenTopWorkspace ? (
@@ -5006,7 +5137,7 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
             accessibilityState={{ expanded }}
             accessibilityLabel={t("sidebarView.headerToggleCollapse", { name: displayTitle })}
             disabled={!canCollapse}
-            hitSlop={4}
+            hitSlop={headerHitSlop}
             onHoverIn={() => setChevronHovered(true)}
             onHoverOut={() => setChevronHovered(false)}
             onPress={onToggle}
@@ -5090,7 +5221,7 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
           accessibilityLabel={t("sidebarView.headerOpenMemberUsage", {
             name: displayTitle,
           })}
-          hitSlop={4}
+          hitSlop={headerHitSlop}
           onHoverIn={() => setCostHovered(true)}
           onHoverOut={() => setCostHovered(false)}
           onPress={onOpenUsage}
@@ -5123,7 +5254,7 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("sidebarView.headerNewWorkspace", { project: displayTitle })}
-          hitSlop={4}
+          hitSlop={headerHitSlop}
           onHoverIn={() => setNewWsHovered(true)}
           onHoverOut={() => setNewWsHovered(false)}
           onPress={onNewWorkspace}
@@ -6235,11 +6366,17 @@ const SectionDragSlot = memo(function SectionDragSlot({
   return (
     <View ref={mergedRef} style={styles.sectionDropSlot}>
       {dropIndicatorPosition === "before" ? (
-        <View style={[styles.sectionDropLineTop, { backgroundColor: theme.colors.accent }]} />
+        <View
+          pointerEvents="none"
+          style={[styles.sectionDropLineTop, { backgroundColor: theme.colors.accent }]}
+        />
       ) : null}
       {children}
       {dropIndicatorPosition === "after" ? (
-        <View style={[styles.sectionDropLineBottom, { backgroundColor: theme.colors.accent }]} />
+        <View
+          pointerEvents="none"
+          style={[styles.sectionDropLineBottom, { backgroundColor: theme.colors.accent }]}
+        />
       ) : null}
     </View>
   );
@@ -6378,12 +6515,13 @@ const HeaderActionIconButton = memo(function HeaderActionIconButton({
 }) {
   const [hovered, setHovered] = useState(false);
   const size = isCompactOrTouch ? 28 : 22;
+  const hitSlop = isCompactOrTouch ? { top: 2, bottom: 2, left: 4, right: 4 } : 4;
 
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
-      hitSlop={4}
+      hitSlop={hitSlop}
       onHoverIn={() => setHovered(true)}
       onHoverOut={() => setHovered(false)}
       onPress={onPress}
@@ -6724,21 +6862,28 @@ const styles = StyleSheet.create({
     overflow: "hidden",
     zIndex: 0,
   },
-  nativeToolbarDismissBackdrop: {
+  overlayDismissBackdrop: {
     position: "absolute",
     top: 0,
     right: 0,
     bottom: 0,
     left: 0,
-    zIndex: 44,
   },
-  nativeRowMenuDismissBackdrop: {
+  overlayLayer: {
     position: "absolute",
     top: 0,
     right: 0,
     bottom: 0,
     left: 0,
-    zIndex: 5,
+  },
+  overlayLayerWeb: {
+    zIndex: 50,
+  },
+  overlayFilterSlot: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 0,
   },
   topChrome: {
     paddingHorizontal: 8,
@@ -6746,7 +6891,6 @@ const styles = StyleSheet.create({
     paddingBottom: 6,
     gap: 4,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    zIndex: 50,
     position: "relative",
   },
   identityNavRow: {
@@ -6896,14 +7040,11 @@ const styles = StyleSheet.create({
   },
   toolbarDropdownMenu: {
     position: "absolute",
-    top: "100%",
-    marginTop: 4,
     minWidth: DEFAULT_DROPDOWN_MIN_WIDTH,
     maxWidth: DEFAULT_DROPDOWN_MAX_WIDTH,
     padding: 4,
     borderRadius: 8,
     borderWidth: 1,
-    zIndex: 80,
     elevation: 8,
   },
   toolbarDropdownScrollContent: {
@@ -7015,7 +7156,6 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     borderWidth: 1,
     gap: 6,
-    zIndex: 41,
   },
   shippedBannerTop: {
     flexDirection: "row",
@@ -7086,7 +7226,6 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     borderWidth: 1,
     gap: 8,
-    zIndex: 40,
   },
   dropConfirmTop: {
     flexDirection: "row",
@@ -7107,7 +7246,6 @@ const styles = StyleSheet.create({
   listScroll: {
     flex: 1,
     minHeight: 0,
-    zIndex: 10,
   },
   listScrollContent: {
     position: "relative",
@@ -7117,6 +7255,7 @@ const styles = StyleSheet.create({
   },
   stickyHeaderSlot: {
     borderBottomWidth: StyleSheet.hairlineWidth,
+    overflow: "hidden",
   },
   sectionBodySlot: {
     marginBottom: 8,
@@ -7135,6 +7274,7 @@ const styles = StyleSheet.create({
     gap: 6,
     paddingHorizontal: 6,
     paddingVertical: 4,
+    overflow: "hidden",
   },
   sectionChevronBtn: {
     borderRadius: 4,
