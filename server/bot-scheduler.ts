@@ -28,6 +28,7 @@ import type { BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
 import type { BotRuntime } from "./bot-runtime.js";
 import type { BotStore } from "./bot-store.js";
+import type { BotTaskService } from "./bot-task-service.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
 type PaseoApi = PluginHookContext["paseo"];
@@ -54,6 +55,7 @@ export interface BotSchedulerOptions {
   botStore: BotStore;
   memoryStore: BotMemoryStore;
   botRuntime: BotRuntime;
+  botTaskService?: BotTaskService;
   usageLedger?: UsageLedger;
   botNotifier?: BotNotifier;
   getHostId: () => string;
@@ -132,6 +134,7 @@ export class BotScheduler {
   private readonly botStore: BotStore;
   private readonly memoryStore: BotMemoryStore;
   private readonly botRuntime: BotRuntime;
+  private readonly botTaskService?: BotTaskService;
   private readonly usageLedger?: UsageLedger;
   private readonly botNotifier?: BotNotifier;
   private readonly getHostId: () => string;
@@ -147,6 +150,7 @@ export class BotScheduler {
     this.botStore = options.botStore;
     this.memoryStore = options.memoryStore;
     this.botRuntime = options.botRuntime;
+    this.botTaskService = options.botTaskService;
     this.usageLedger = options.usageLedger;
     this.botNotifier = options.botNotifier;
     this.getHostId = options.getHostId;
@@ -537,7 +541,132 @@ export class BotScheduler {
       }
     }
 
+    if (this.botTaskService) {
+      try {
+        const reconcileRuns = await this.reconcilePendingConfirmTasks(paseo, nowMs);
+        results.push(...reconcileRuns);
+      } catch (err) {
+        console.warn("[TeamCollab] Idle task reconciliation failed:", err);
+      }
+    }
+
     return results;
+  }
+
+  async reconcilePendingConfirmTasks(
+    paseo: PaseoApi | null,
+    nowMs: number = Date.now(),
+  ): Promise<BotTriggerRunRecord[]> {
+    if (this.disposed || !paseo || !this.botTaskService) {
+      return [];
+    }
+    const batches = await this.botTaskService.collectIdleReconcileCandidates({ paseo, nowMs });
+    if (batches.length === 0) {
+      return [];
+    }
+
+    const nowIso = new Date(nowMs).toISOString();
+    const runs: BotTriggerRunRecord[] = [];
+    for (const batch of batches) {
+      const lockKey = `reconcile:${batch.bot.id}:${batch.targetThreadId}`;
+      if (this.inFlightTriggerKeys.has(lockKey)) {
+        continue;
+      }
+      const latestBot = this.botStore.getBot(batch.bot.id);
+      if (!latestBot || latestBot.guardrails.pausedByGuardrail) {
+        continue;
+      }
+      const primaryTask = batch.tasks[0];
+      if (!primaryTask) {
+        continue;
+      }
+      const triggerId = `task_reconcile:${primaryTask.taskId}`;
+      const blocked = this.checkAutoRunGuardrails(latestBot, "event", triggerId, nowMs);
+      if (blocked) {
+        runs.push(blocked);
+        continue;
+      }
+
+      this.inFlightTriggerKeys.add(lockKey);
+      try {
+        const claimed = batch.tasks.filter((task) =>
+          this.memoryStore.claimTaskReconcileNudge(task.taskId, task.terminalFingerprint, nowIso),
+        );
+        if (claimed.length === 0) {
+          continue;
+        }
+
+        const lines = [
+          "[Task Reconciliation Reminder]",
+          "The linked execution(s) below finished cleanly and this thread is idle, while the task status is still in_progress:",
+          ...claimed.map((task) => {
+            const linksText =
+              task.linkSummaries.length > 0 ? ` | links: ${task.linkSummaries.join(", ")}` : "";
+            return `- ${task.taskId}: ${task.title} (lastTerminalAt=${task.lastTerminalAt}${linksText})`;
+          }),
+          'Please verify deliverables and close or update each task with bot_task_update(taskId="...", status="done" | "blocked" | "waiting" | "cancelled"), or dispatch follow-up work if needed.',
+        ];
+
+        try {
+          await this.botRuntime.sendAutomatedMessage(batch.bot.id, lines.join("\n"), paseo, {
+            threadId: batch.targetThreadId,
+            strictThreadId: true,
+          });
+          for (const task of claimed) {
+            this.memoryStore.appendTaskEvent({
+              taskId: task.taskId,
+              eventKind: "updated",
+              actorKind: "system",
+              actorId: "bot-scheduler",
+              summary: "Sent idle reconciliation reminder",
+              detailJson: JSON.stringify({
+                fingerprint: task.terminalFingerprint,
+                targetThreadId: batch.targetThreadId,
+                lastTerminalAt: task.lastTerminalAt,
+              }),
+              createdAt: nowIso,
+            });
+          }
+          const rec: BotTriggerRunRecord = {
+            runId: makeRunId(),
+            botId: batch.bot.id,
+            source: "event",
+            triggerId,
+            status: "queued",
+            summary: `Sent idle reconciliation reminder for ${claimed.length} task(s)`.slice(
+              0,
+              240,
+            ),
+            taskId: claimed[0]!.taskId,
+            createdAt: nowIso,
+          };
+          this.memoryStore.recordTriggerRun(rec);
+          runs.push(rec);
+        } catch (err) {
+          // Fail-closed: keep fingerprint claimed so transient failures do not cause a retry storm.
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(
+            `[TeamCollab] Task reconciliation send failed (${batch.bot.id}/${batch.targetThreadId}): ${msg}`,
+          );
+          const rec: BotTriggerRunRecord = {
+            runId: makeRunId(),
+            botId: batch.bot.id,
+            source: "event",
+            triggerId,
+            status: "failed",
+            summary: msg.slice(0, 240),
+            taskId: claimed[0]!.taskId,
+            createdAt: nowIso,
+          };
+          this.memoryStore.recordTriggerRun(rec);
+          runs.push(rec);
+        }
+      } finally {
+        this.inFlightTriggerKeys.delete(lockKey);
+      }
+    }
+
+    return runs;
   }
 
   private matchesEventSubscription(

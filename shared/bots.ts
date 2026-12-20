@@ -382,6 +382,10 @@ export const BotGuardrailsSchema = z.object({
     .catch(() => [])
     .default(() => []),
   pausedByGuardrail: z.boolean().catch(false).default(false),
+  taskReconcileGraceMinutes: z.number().int().min(0).max(1440).catch(10).default(10),
+  quietHoursStart: z.string().trim().regex(HHMM_REGEX).optional().catch(undefined),
+  quietHoursEnd: z.string().trim().regex(HHMM_REGEX).optional().catch(undefined),
+  quietHoursTimezone: z.string().trim().max(64).optional().catch(undefined),
 });
 export type BotGuardrails = z.infer<typeof BotGuardrailsSchema>;
 
@@ -392,6 +396,7 @@ export const DEFAULT_BOT_GUARDRAILS: BotGuardrails = {
   writePolicy: "confirm",
   allowedProjectKeys: [],
   pausedByGuardrail: false,
+  taskReconcileGraceMinutes: 10,
 };
 
 export const BotDefinitionSchema = z.object({
@@ -2893,6 +2898,26 @@ export function isWithinQuietHours(
     return current >= start && current < end;
   }
   return current >= start || current < end;
+}
+
+export function isBotWithinQuietHours(
+  bot: Pick<BotDefinition, "guardrails" | "schedules">,
+  nowDate: Date,
+): boolean {
+  const gStart = bot.guardrails.quietHoursStart;
+  const gEnd = bot.guardrails.quietHoursEnd;
+  if (gStart && gEnd) {
+    return isWithinQuietHours(nowDate, gStart, gEnd, bot.guardrails.quietHoursTimezone);
+  }
+  for (const sched of bot.schedules) {
+    if (!sched.enabled || !sched.quietHoursStart || !sched.quietHoursEnd) {
+      continue;
+    }
+    if (isWithinQuietHours(nowDate, sched.quietHoursStart, sched.quietHoursEnd, sched.timezone)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function isProjectAllowedByGuardrails(

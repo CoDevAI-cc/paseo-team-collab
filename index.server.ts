@@ -941,6 +941,7 @@ export default function contribute(
     botStore,
     memoryStore: botMemoryStore,
     botRuntime,
+    botTaskService,
     usageLedger,
     botNotifier,
     getHostId: () => cachedHostId ?? "local",

@@ -162,6 +162,8 @@ export interface BotTaskDbRow {
   completedAt: string | null;
   createdAt: string;
   updatedAt: string;
+  lastReconcileFingerprint?: string | null;
+  lastReconcileNudgedAt?: string | null;
 }
 
 export interface BotTaskCreateDbInput {
@@ -403,7 +405,7 @@ function mapEvolutionRow(row: BotEvolutionRow): BotEvolutionProposal {
   };
 }
 
-const BOT_MEMORY_SCHEMA_VERSION = 6;
+const BOT_MEMORY_SCHEMA_VERSION = 7;
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -577,7 +579,9 @@ export class BotMemoryStore {
         started_at TEXT,
         completed_at TEXT,
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        last_reconcile_fingerprint TEXT,
+        last_reconcile_nudged_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_bot_tasks_owner_status
         ON bot_tasks(owner_bot_id, status, updated_at DESC);
@@ -610,6 +614,7 @@ export class BotMemoryStore {
         relation TEXT NOT NULL DEFAULT 'executes',
         label TEXT,
         created_at TEXT NOT NULL,
+        last_terminal_at TEXT,
         UNIQUE(task_id, kind, target_id)
       );
       CREATE INDEX IF NOT EXISTS idx_bot_task_links_task
@@ -810,6 +815,30 @@ export class BotMemoryStore {
         ON bot_memory_docs(bot_id, scope, owner_member_id, updated_at DESC);
     `);
 
+    const existingTaskCols = new Set(
+      (this.db.prepare(`PRAGMA table_info(bot_tasks)`).all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    let addedReconcileCols = false;
+    if (!existingTaskCols.has("last_reconcile_fingerprint")) {
+      this.db.exec(`ALTER TABLE bot_tasks ADD COLUMN last_reconcile_fingerprint TEXT`);
+      addedReconcileCols = true;
+    }
+    if (!existingTaskCols.has("last_reconcile_nudged_at")) {
+      this.db.exec(`ALTER TABLE bot_tasks ADD COLUMN last_reconcile_nudged_at TEXT`);
+      addedReconcileCols = true;
+    }
+    const existingTaskLinkCols = new Set(
+      (this.db.prepare(`PRAGMA table_info(bot_task_links)`).all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (!existingTaskLinkCols.has("last_terminal_at")) {
+      this.db.exec(`ALTER TABLE bot_task_links ADD COLUMN last_terminal_at TEXT`);
+      addedReconcileCols = true;
+    }
+
     const userVersionRow = this.db.prepare(`PRAGMA user_version`).get() as
       | { user_version?: number }
       | undefined;
@@ -819,6 +848,7 @@ export class BotMemoryStore {
       addedKindCol ||
       addedMemDocScope ||
       addedTaskCols ||
+      addedReconcileCols ||
       currentUserVersion < BOT_MEMORY_SCHEMA_VERSION
     ) {
       this.db.exec("BEGIN IMMEDIATE");
@@ -2976,6 +3006,10 @@ export class BotMemoryStore {
       completedAt: typeof row.completed_at === "string" ? row.completed_at : null,
       createdAt: String(row.created_at ?? ""),
       updatedAt: String(row.updated_at ?? ""),
+      lastReconcileFingerprint:
+        typeof row.last_reconcile_fingerprint === "string" ? row.last_reconcile_fingerprint : null,
+      lastReconcileNudgedAt:
+        typeof row.last_reconcile_nudged_at === "string" ? row.last_reconcile_nudged_at : null,
     };
   }
 
@@ -3168,6 +3202,7 @@ export class BotMemoryStore {
       relation,
       label: typeof row.label === "string" ? row.label : null,
       createdAt: String(row.created_at ?? ""),
+      ...(typeof row.last_terminal_at === "string" ? { lastTerminalAt: row.last_terminal_at } : {}),
     };
   }
 
@@ -3994,6 +4029,49 @@ export class BotMemoryStore {
       )
       .all(kind, targetId.trim()) as Array<{ task_id: string }>;
     return rows.map((r) => r.task_id);
+  }
+
+  markTaskLinksTerminalAt(kind: BotTaskLinkKind, targetId: string, terminalAtIso: string): number {
+    if (this.closed || !targetId.trim() || !terminalAtIso.trim()) return 0;
+    const res = this.db
+      .prepare(`UPDATE bot_task_links SET last_terminal_at = ? WHERE kind = ? AND target_id = ?`)
+      .run(terminalAtIso.trim(), kind, targetId.trim());
+    return Number(res.changes ?? 0);
+  }
+
+  claimTaskReconcileNudge(taskId: string, fingerprint: string, nowIso: string): boolean {
+    if (this.closed || !taskId.trim() || !fingerprint.trim()) return false;
+    const res = this.db
+      .prepare(
+        `UPDATE bot_tasks
+         SET last_reconcile_fingerprint = ?,
+             last_reconcile_nudged_at = ?
+         WHERE task_id = ?
+           AND status = 'in_progress'
+           AND (last_reconcile_fingerprint IS NULL OR last_reconcile_fingerprint != ?)`,
+      )
+      .run(fingerprint.trim(), nowIso.trim(), taskId.trim(), fingerprint.trim());
+    return Number(res.changes ?? 0) === 1;
+  }
+
+  appendTaskEvent(input: {
+    taskId: string;
+    eventKind: BotTaskEventKind;
+    actorKind: BotTaskActorKind;
+    actorId?: string | null;
+    fromStatus?: BotTaskStatus | null;
+    toStatus?: BotTaskStatus | null;
+    fromBotId?: string | null;
+    toBotId?: string | null;
+    summary: string;
+    detailJson?: string | null;
+    createdAt?: string;
+  }): BotTaskEvent | null {
+    if (this.closed || !input.taskId.trim()) return null;
+    return this.insertTaskEventInner({
+      ...input,
+      createdAt: input.createdAt?.trim() || new Date().toISOString(),
+    });
   }
 
   listTaskDeliverables(taskId: string): BotTaskDeliverable[] {

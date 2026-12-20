@@ -438,11 +438,11 @@ describe("BotStore and BotMemoryStore", () => {
 
       reopened.close();
 
-      // Verify PRAGMA user_version = 6 (Phase 1 primary thread unique constraint + Phase 2 task schema)
+      // Verify PRAGMA user_version = 7 (Phase 1 primary thread unique constraint + Phase 2 task schema + reconcile cols)
       const checkVerDb = new DatabaseSync(path.join(m2Store.botsRootDir, "bots.sqlite"));
       expect(
         (checkVerDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(6);
+      ).toBe(7);
       const delegationCols = (
         checkVerDb.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -538,7 +538,7 @@ describe("BotStore and BotMemoryStore", () => {
       const afterDb = new DatabaseSync(path.join(crashStore.botsRootDir, "bots.sqlite"));
       expect(
         (afterDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(6);
+      ).toBe(7);
       afterDb.close();
     } finally {
       fs.rmSync(crashDir, { recursive: true, force: true });
@@ -624,7 +624,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(6);
+      ).toBe(7);
       expect(() =>
         verifyDb
           .prepare(
@@ -805,6 +805,113 @@ describe("BotStore and BotMemoryStore", () => {
       expect(mem.getThread("thr_orphan_human")?.isPrimary).toBe(true);
 
       mem.close();
+    } finally {
+      fs.rmSync(migDir, { recursive: true, force: true });
+    }
+  });
+
+  it("migrates v6 task schema to v7 idempotently with reconcile and last_terminal_at columns", () => {
+    const migDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-v7-mig-"));
+    try {
+      const migStore = new BotStore({ dataDir: migDir });
+      fs.mkdirSync(migStore.botsRootDir, { recursive: true });
+      const rawDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
+      rawDb.exec(`
+        CREATE TABLE bot_tasks (
+          task_id TEXT PRIMARY KEY,
+          root_task_id TEXT NOT NULL,
+          parent_task_id TEXT,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'pending',
+          priority TEXT NOT NULL DEFAULT 'normal',
+          owner_bot_id TEXT NOT NULL,
+          requester_kind TEXT NOT NULL DEFAULT 'member',
+          requester_id TEXT,
+          source_thread_id TEXT,
+          source_agent_id TEXT,
+          blocked_reason TEXT,
+          openspec_ref TEXT,
+          acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+          auto_created INTEGER NOT NULL DEFAULT 0,
+          auto_create_source TEXT,
+          started_at TEXT,
+          completed_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE bot_task_links (
+          link_id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          target_id TEXT NOT NULL,
+          host_id TEXT,
+          workspace_id TEXT,
+          target_bot_id TEXT,
+          relation TEXT NOT NULL DEFAULT 'executes',
+          label TEXT,
+          created_at TEXT NOT NULL,
+          UNIQUE(task_id, kind, target_id)
+        );
+        INSERT INTO bot_tasks (
+          task_id, root_task_id, title, owner_bot_id, status, created_at, updated_at
+        ) VALUES (
+          'tsk_legacy_v6', 'tsk_legacy_v6', 'Legacy V6 Task', 'bot-v6', 'in_progress',
+          '2026-12-10T00:00:00.000Z', '2026-12-10T00:00:00.000Z'
+        );
+        INSERT INTO bot_task_links (
+          link_id, task_id, kind, target_id, relation, created_at
+        ) VALUES (
+          'lnk_legacy_v6', 'tsk_legacy_v6', 'agent', 'ag_legacy_v6', 'executes',
+          '2026-12-10T00:00:00.000Z'
+        );
+        PRAGMA user_version = 6;
+      `);
+      rawDb.close();
+
+      // First migration pass
+      const mem1 = new BotMemoryStore(migStore);
+      const task1 = mem1.getTask("tsk_legacy_v6");
+      expect(task1?.title).toBe("Legacy V6 Task");
+      expect(task1?.lastReconcileFingerprint).toBeNull();
+      expect(task1?.lastReconcileNudgedAt).toBeNull();
+      const links1 = mem1.listTaskLinks("tsk_legacy_v6");
+      expect(links1).toHaveLength(1);
+      expect(links1[0]?.lastTerminalAt).toBeUndefined();
+      expect(
+        mem1.claimTaskReconcileNudge("tsk_legacy_v6", "fp_abc", "2026-12-11T00:00:00.000Z"),
+      ).toBe(true);
+      expect(
+        mem1.claimTaskReconcileNudge("tsk_legacy_v6", "fp_abc", "2026-12-11T00:01:00.000Z"),
+      ).toBe(false);
+      expect(
+        mem1.markTaskLinksTerminalAt("agent", "ag_legacy_v6", "2026-12-10T05:00:00.000Z"),
+      ).toBe(1);
+      mem1.close();
+
+      // Second open is idempotent and preserves existing rows + claimed fingerprint
+      const mem2 = new BotMemoryStore(migStore);
+      expect(mem2.getTask("tsk_legacy_v6")?.lastReconcileFingerprint).toBe("fp_abc");
+      expect(mem2.listTaskLinks("tsk_legacy_v6")[0]?.lastTerminalAt).toBe(
+        "2026-12-10T05:00:00.000Z",
+      );
+      mem2.close();
+
+      const verifyDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
+      expect(
+        (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(7);
+      const taskCols = (
+        verifyDb.prepare(`PRAGMA table_info(bot_tasks)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      const linkCols = (
+        verifyDb.prepare(`PRAGMA table_info(bot_task_links)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(taskCols).toEqual(
+        expect.arrayContaining(["last_reconcile_fingerprint", "last_reconcile_nudged_at"]),
+      );
+      expect(linkCols).toContain("last_terminal_at");
+      verifyDb.close();
     } finally {
       fs.rmSync(migDir, { recursive: true, force: true });
     }

@@ -4,6 +4,9 @@ import {
   BOT_TASK_DRIFT_IDLE_GRACE_MS,
   BOT_TASK_DRIFT_RUNNING_GRACE_MS,
   BOT_TASK_MAX_TREE_DEPTH,
+  BOT_TASK_RECONCILE_DEFAULT_GRACE_MINUTES,
+  BOT_TASK_RECONCILE_MAX_LOOKBACK_MS,
+  BOT_TASK_RECONCILE_MAX_TASKS_PER_MESSAGE,
   BotTaskIdSchema,
   TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
   TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
@@ -20,6 +23,7 @@ import {
   isBotTaskLinkFailureRuntimeStatus,
   isBotTaskLinkTerminalRuntimeStatus,
   isBotTaskTerminalStatus,
+  isBotWithinQuietHours,
   parseWorkspaceDispatchedBotMetadata,
   type BotDefinition,
   type BotDelegationRecord,
@@ -94,8 +98,23 @@ export interface LiveAgentMeta {
   pendingPermissionSummaries: TriagePermissionSummary[];
   waitingOn: number;
   localWaitingOn: number;
+  backgroundWorkCount?: number;
   parentAgentId: string | null;
   metadataTaskId: string | null;
+}
+
+export interface IdleReconcileTaskItem {
+  readonly taskId: string;
+  readonly title: string;
+  readonly lastTerminalAt: string;
+  readonly terminalFingerprint: string;
+  readonly linkSummaries: readonly string[];
+}
+
+export interface IdleReconcileBatch {
+  readonly bot: BotDefinition;
+  readonly targetThreadId: string;
+  readonly tasks: readonly IdleReconcileTaskItem[];
 }
 
 type SubscriberEntry = {
@@ -317,6 +336,8 @@ export class BotTaskService {
     ) {
       this.terminalAtByTargetId.set(delegation.delegationId, nowIso);
       this.terminalAtByTargetId.set(delegation.botAgentId, nowIso);
+      this.memoryStore.markTaskLinksTerminalAt("delegation", delegation.delegationId, nowIso);
+      this.memoryStore.markTaskLinksTerminalAt("agent", delegation.botAgentId, nowIso);
     }
     const taskId =
       delegation.taskId?.trim() ||
@@ -711,6 +732,12 @@ export class BotTaskService {
             localWaitingOn: Number.isFinite(Number(ag.localWaitingOn))
               ? Math.max(0, Number(ag.localWaitingOn))
               : 0,
+            backgroundWorkCount:
+              ag.backgroundWork &&
+              typeof ag.backgroundWork === "object" &&
+              Number.isFinite(Number((ag.backgroundWork as { count?: unknown }).count))
+                ? Math.max(0, Number((ag.backgroundWork as { count?: unknown }).count))
+                : 0,
             parentAgentId,
             metadataTaskId: pickTaskIdFromMetaAndLabels(ag.metadata, labels),
           });
@@ -899,6 +926,7 @@ export class BotTaskService {
 
           terminalAtIso =
             cachedTermAt ??
+            link.lastTerminalAt ??
             dispatch?.completedAt ??
             (dispatch && dispatch.status !== "running" ? dispatch.updatedAt : null) ??
             delegation?.completedAt ??
@@ -922,13 +950,17 @@ export class BotTaskService {
                 if (isBotTaskLinkTerminalRuntimeStatus(runtimeStatus)) {
                   terminalAtIso =
                     this.terminalAtByTargetId.get(dispatch.targetAgentId) ??
+                    link.lastTerminalAt ??
                     live.lastActivityAt ??
                     null;
                 }
               } else {
                 runtimeStatus = liveMap ? "closed" : "running";
                 if (liveMap) {
-                  terminalAtIso = this.terminalAtByTargetId.get(dispatch.targetAgentId) ?? null;
+                  terminalAtIso =
+                    this.terminalAtByTargetId.get(dispatch.targetAgentId) ??
+                    link.lastTerminalAt ??
+                    null;
                 }
               }
             } else {
@@ -955,6 +987,7 @@ export class BotTaskService {
                   terminalAtIso =
                     this.terminalAtByTargetId.get(del.botAgentId) ??
                     this.terminalAtByTargetId.get(del.delegationId) ??
+                    link.lastTerminalAt ??
                     live.lastActivityAt ??
                     null;
                 }
@@ -964,6 +997,7 @@ export class BotTaskService {
                   terminalAtIso =
                     this.terminalAtByTargetId.get(del.botAgentId) ??
                     this.terminalAtByTargetId.get(del.delegationId) ??
+                    link.lastTerminalAt ??
                     null;
                 }
               }
@@ -3378,6 +3412,7 @@ export class BotTaskService {
 
     const nowIso = params.nowIso ?? new Date().toISOString();
     this.terminalAtByTargetId.set(params.agentId, nowIso);
+    this.memoryStore.markTaskLinksTerminalAt("agent", params.agentId, nowIso);
     const affectedBots: string[] = [];
 
     for (const taskId of taskIds) {
@@ -3419,6 +3454,7 @@ export class BotTaskService {
     const taskIds = this.memoryStore.findTaskIdsByLink("agent", agentId);
     if (taskIds.length === 0) return;
     this.terminalAtByTargetId.set(agentId, nowIso);
+    this.memoryStore.markTaskLinksTerminalAt("agent", agentId, nowIso);
     const affectedBots: string[] = [];
     for (const taskId of taskIds) {
       const task = this.memoryStore.getTask(taskId);
@@ -3434,6 +3470,193 @@ export class BotTaskService {
         updatedAt: nowIso,
       });
     }
+  }
+
+  // ==================== Idle Auto-Reconciliation ====================
+
+  /**
+   * Finds `in_progress` tasks stuck in `pending_confirm` beyond the bot's configured grace period
+   * (default 10m, capped to 24h lookback) using exclusively trusted terminal timestamps (never
+   * `link.createdAt`). Returns at most one batched target thread per idle, unpaused, non-quiet bot.
+   */
+  async collectIdleReconcileCandidates(params: {
+    paseo: PaseoApi | null | undefined;
+    nowMs?: number;
+  }): Promise<IdleReconcileBatch[]> {
+    const nowMs = params.nowMs ?? Date.now();
+    const nowDate = new Date(nowMs);
+    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo, nowMs);
+    if (!liveMap) {
+      return [];
+    }
+
+    const batches: IdleReconcileBatch[] = [];
+    for (const bot of this.botStore.listBots()) {
+      const graceMinutes =
+        bot.guardrails.taskReconcileGraceMinutes ?? BOT_TASK_RECONCILE_DEFAULT_GRACE_MINUTES;
+      if (graceMinutes <= 0) {
+        continue;
+      }
+      if (bot.guardrails.pausedByGuardrail) {
+        continue;
+      }
+      if (isBotWithinQuietHours(bot, nowDate)) {
+        continue;
+      }
+
+      const activeThreads = this.memoryStore.listThreads(bot.id).filter((t) => !t.archivedAt);
+      if (activeThreads.length === 0) {
+        continue;
+      }
+      const botIsBusy = activeThreads.some((thr) => {
+        const live = liveMap.get(thr.agentId);
+        if (!live) return false;
+        return (
+          live.status === "running" ||
+          live.status === "initializing" ||
+          live.pendingPermissions > 0 ||
+          live.waitingOn > 0 ||
+          live.localWaitingOn > 0 ||
+          (live.backgroundWorkCount ?? 0) > 0 ||
+          (live.requiresAttention && live.attentionReason === "permission")
+        );
+      });
+      if (botIsBusy) {
+        continue;
+      }
+
+      const inProgressRows = this.listAllInProgressTasksForBots([bot.id]);
+      if (inProgressRows.length === 0) {
+        continue;
+      }
+      const rawById = new Map(inProgressRows.map((r) => [r.taskId, r]));
+      const hydrated = this.hydrateTaskRecords({
+        rows: inProgressRows,
+        liveMap,
+        nowMs,
+      });
+
+      const primaryThread = activeThreads.find((t) => t.isPrimary && !t.archivedAt) ?? null;
+      const tasksByThread = new Map<string, IdleReconcileTaskItem[]>();
+      const graceMs = graceMinutes * 60_000;
+
+      for (const task of hydrated) {
+        if (
+          task.status !== "in_progress" ||
+          task.driftState !== "pending_confirm" ||
+          task.driftReason !== "execution_finished_unconfirmed" ||
+          task.executionSummary.activeCount > 0 ||
+          task.executionSummary.terminalCount === 0 ||
+          task.executionSummary.failedCount > 0
+        ) {
+          continue;
+        }
+
+        // Resolve target thread: never wake archived sourceThreadId or cross-route to Primary.
+        const targetThread = task.sourceThreadId
+          ? (this.memoryStore.getThread(task.sourceThreadId) ?? null)
+          : primaryThread;
+        if (!targetThread || targetThread.archivedAt || targetThread.botId !== bot.id) {
+          continue;
+        }
+        if (targetThread.lastTurnAsksUser || targetThread.lastTurnStopKind === "asks_user") {
+          continue;
+        }
+        const targetLive = liveMap.get(targetThread.agentId);
+        if (
+          !targetLive ||
+          targetLive.archivedAt ||
+          targetLive.status !== "idle" ||
+          targetLive.error ||
+          targetLive.pendingPermissions > 0 ||
+          targetLive.waitingOn > 0 ||
+          targetLive.localWaitingOn > 0 ||
+          (targetLive.backgroundWorkCount ?? 0) > 0 ||
+          (targetLive.requiresAttention &&
+            (targetLive.attentionReason === "question" ||
+              targetLive.attentionReason === "asks_user" ||
+              targetLive.attentionReason === "input"))
+        ) {
+          continue;
+        }
+
+        // Strictly trust real terminal timestamps ONLY — NEVER fall back to `link.createdAt`.
+        const execLinks = task.links.filter(
+          (l) =>
+            (l.relation === "executes" || l.relation === "delegates") &&
+            (l.kind === "agent" || l.kind === "dispatch" || l.kind === "delegation"),
+        );
+        if (execLinks.length === 0) {
+          continue;
+        }
+        let missingTrustedTimestamp = false;
+        let maxTrustedMs = 0;
+        const fingerprintParts: Array<{ sortKey: string; part: string; summary: string }> = [];
+
+        for (const link of execLinks) {
+          const rt = link.runtimeStatus ?? "unknown";
+          if (!isBotTaskLinkTerminalRuntimeStatus(rt)) {
+            missingTrustedTimestamp = true;
+            break;
+          }
+          const trustedIso = link.lastActivityAt?.trim() || null;
+          const trustedMs = trustedIso ? Date.parse(trustedIso) : Number.NaN;
+          if (!trustedIso || !Number.isFinite(trustedMs)) {
+            missingTrustedTimestamp = true;
+            break;
+          }
+          if (trustedMs > maxTrustedMs) {
+            maxTrustedMs = trustedMs;
+          }
+          const sortKey = `${link.kind}:${link.targetId}`;
+          fingerprintParts.push({
+            sortKey,
+            part: `${sortKey}:${rt}:${trustedIso}`,
+            summary: `${link.label || link.targetId} (${rt})`,
+          });
+        }
+        if (missingTrustedTimestamp || maxTrustedMs <= 0) {
+          continue;
+        }
+
+        const elapsedMs = nowMs - maxTrustedMs;
+        if (elapsedMs < graceMs || elapsedMs > BOT_TASK_RECONCILE_MAX_LOOKBACK_MS) {
+          continue;
+        }
+
+        fingerprintParts.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+        const terminalFingerprint = crypto
+          .createHash("sha256")
+          .update(fingerprintParts.map((p) => p.part).join("|"))
+          .digest("hex")
+          .slice(0, 16);
+
+        const rawRow = rawById.get(task.taskId);
+        if (rawRow?.lastReconcileFingerprint === terminalFingerprint) {
+          continue;
+        }
+
+        const list = tasksByThread.get(targetThread.threadId) ?? [];
+        if (list.length < BOT_TASK_RECONCILE_MAX_TASKS_PER_MESSAGE) {
+          list.push({
+            taskId: task.taskId,
+            title: task.title,
+            lastTerminalAt: new Date(maxTrustedMs).toISOString(),
+            terminalFingerprint,
+            linkSummaries: fingerprintParts.map((p) => p.summary).slice(0, 4),
+          });
+          tasksByThread.set(targetThread.threadId, list);
+        }
+      }
+
+      const firstEntry = tasksByThread.entries().next().value;
+      if (firstEntry) {
+        const [targetThreadId, tasks] = firstEntry;
+        batches.push({ bot, targetThreadId, tasks });
+      }
+    }
+
+    return batches;
   }
 
   // ==================== Prompt Injection & Summary Counts ====================

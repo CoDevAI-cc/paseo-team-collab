@@ -9,6 +9,7 @@ import { BotNotifier } from "../server/bot-notifier.js";
 import { BotRuntime } from "../server/bot-runtime.js";
 import { BotScheduler, matchesSimpleCronParts } from "../server/bot-scheduler.js";
 import { BotStore } from "../server/bot-store.js";
+import { BotTaskService } from "../server/bot-task-service.js";
 import { createBotBuiltinTools } from "../server/bot-tools.js";
 import { SecretStore } from "../server/secret-store.js";
 import { UsageLedger } from "../server/usage-ledger.js";
@@ -204,6 +205,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
           writePolicy: "confirm",
           allowedProjectKeys: ["storefront"],
           pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
         },
       },
       mockPaseo,
@@ -332,6 +334,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
           writePolicy: "auto",
           allowedProjectKeys: [],
           pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
         },
       },
       mockPaseo,
@@ -544,6 +547,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
           writePolicy: "confirm",
           allowedProjectKeys: [],
           pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
         },
       },
       mockPaseo,
@@ -634,6 +638,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
           writePolicy: "confirm",
           allowedProjectKeys: ["payment-service"],
           pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
         },
       },
       mockPaseo,
@@ -661,6 +666,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
           writePolicy: "confirm",
           allowedProjectKeys: ["payment-service"],
           pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
         },
       },
       mockPaseo,
@@ -727,6 +733,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
             writePolicy: "confirm",
             allowedProjectKeys: [],
             pausedByGuardrail: false,
+            taskReconcileGraceMinutes: 10,
           },
         },
         mockPaseo,
@@ -1256,5 +1263,424 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     );
     expect(botStore.getBot(botCId)?.schedules[0]?.prompt).toBe(customPrompt);
     expect(sentPrompts[sentPrompts.length - 1]).toContain(customPrompt);
+  });
+
+  it("reconciles pending_confirm tasks once after 10m grace with restart-safe dedup and strict guards", async () => {
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      getPaseo: () => null,
+    });
+
+    const liveAgents = new Map<string, Record<string, unknown>>();
+    const reconcilePaseo = {
+      providers: mockPaseo.providers,
+      agents: {
+        create: async () => ({ id: "ag_bot_reconcile" }),
+        list: async () => ({
+          entries: Array.from(liveAgents.values()),
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: (id: string) => ({
+          current: () => liveAgents.get(id) ?? null,
+          send: async (text: string) => {
+            sentPrompts.push(`${id}:${text}`);
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const reconcileScheduler = new BotScheduler({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      botTaskService: taskService,
+      usageLedger,
+      botNotifier,
+      getHostId: () => "m4",
+    });
+
+    const createdBot = await runtime.createBot(
+      {
+        id: "rec-bot",
+        name: "Reconcile Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        guardrails: {
+          dailyBudgetUsd: 10,
+          maxAutoRunsPerHour: 20,
+          eventCooldownSec: 0,
+          writePolicy: "safe-auto",
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+        },
+      },
+      reconcilePaseo,
+    );
+    const botId = createdBot.summary.bot.id;
+    const primaryThread = memoryStore.listThreads(botId)[0]!;
+    const secondaryThread = {
+      threadId: "thr_rec_secondary",
+      agentId: "ag_rec_secondary",
+    };
+    memoryStore.upsertThread({
+      threadId: secondaryThread.threadId,
+      botId,
+      agentId: secondaryThread.agentId,
+      title: "Secondary",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: "2026-12-14T09:00:00.000Z",
+      lastActivityAt: "2026-12-14T09:00:00.000Z",
+    });
+
+    const tBase = Date.parse("2026-12-14T10:00:00.000Z");
+    const tTerminalIso = new Date(tBase).toISOString();
+    const tAfter11m = tBase + 11 * 60_000;
+    const tBefore10m = tBase + 9 * 60_000;
+
+    liveAgents.set(primaryThread.agentId, {
+      id: primaryThread.agentId,
+      status: "idle",
+      updatedAt: tTerminalIso,
+      pendingPermissions: [],
+      waitingOn: 0,
+      localWaitingOn: 0,
+      backgroundWork: { count: 0 },
+    });
+    liveAgents.set(secondaryThread.agentId, {
+      id: secondaryThread.agentId,
+      status: "idle",
+      updatedAt: tTerminalIso,
+      pendingPermissions: [],
+      waitingOn: 0,
+      localWaitingOn: 0,
+      backgroundWork: { count: 0 },
+    });
+
+    // Helper: create in_progress task linked to a completed execution agent
+    const mkTask = (opts: {
+      title: string;
+      agentId: string;
+      sourceThreadId: string | null;
+      lastTerminalAt?: string | null;
+      liveUpdatedAt?: string | null;
+    }) => {
+      const task = memoryStore.createTask({
+        title: opts.title,
+        status: "in_progress",
+        ownerBotId: botId,
+        requesterKind: "member",
+        requesterId: "jerry",
+        sourceThreadId: opts.sourceThreadId,
+      });
+      memoryStore.addTaskLink({
+        taskId: task.taskId,
+        kind: "agent",
+        targetId: opts.agentId,
+        relation: "executes",
+        label: opts.title,
+      });
+      if (opts.lastTerminalAt) {
+        memoryStore.markTaskLinksTerminalAt("agent", opts.agentId, opts.lastTerminalAt);
+      }
+      liveAgents.set(opts.agentId, {
+        id: opts.agentId,
+        status: "idle",
+        ...(opts.liveUpdatedAt ? { updatedAt: opts.liveUpdatedAt } : {}),
+        pendingPermissions: [],
+        waitingOn: 0,
+        localWaitingOn: 0,
+      });
+      memoryStore.createBotDispatch({
+        sourceBotId: botId,
+        sourceThreadId: opts.sourceThreadId,
+        targetAgentId: opts.agentId,
+        workspaceId: "ws_rec",
+        action: "create",
+        notifyOnComplete: false,
+        promptPreview: "work",
+        taskId: task.taskId,
+      });
+      const latestDispatch = memoryStore
+        .listLatestDispatchesByTargetAgentIds([opts.agentId])
+        .get(opts.agentId)!;
+      if (opts.lastTerminalAt) {
+        memoryStore.updateBotDispatchStatus(latestDispatch.dispatchId, {
+          status: "completed",
+          completedAt: opts.lastTerminalAt,
+        });
+      }
+      return task;
+    };
+
+    // 1. Historical link with ONLY link.createdAt (no lastTerminalAt, no dispatch completedAt, no live.updatedAt) is NEVER nudged
+    const legacyTask = memoryStore.createTask({
+      title: "Legacy Backlog Task",
+      status: "in_progress",
+      ownerBotId: botId,
+      requesterKind: "member",
+      requesterId: "jerry",
+      sourceThreadId: primaryThread.threadId,
+    });
+    memoryStore.addTaskLink({
+      taskId: legacyTask.taskId,
+      kind: "agent",
+      targetId: "ag_legacy_only_created_at",
+      relation: "executes",
+      label: "Legacy Agent",
+    });
+
+    // 2. Trusted terminal timestamp > 24h old is NOT nudged
+    const staleTask = mkTask({
+      title: "Stale 25h Task",
+      agentId: "ag_stale_25h",
+      sourceThreadId: primaryThread.threadId,
+      lastTerminalAt: new Date(tBase - 25 * 60 * 60_000).toISOString(),
+    });
+    void staleTask;
+
+    // 3. Two eligible tasks on secondaryThread batch into 1 message (up to 5)
+    const eligible1 = mkTask({
+      title: "Eligible Task 1",
+      agentId: "ag_el_1",
+      sourceThreadId: secondaryThread.threadId,
+      lastTerminalAt: tTerminalIso,
+    });
+    const eligible2 = mkTask({
+      title: "Eligible Task 2",
+      agentId: "ag_el_2",
+      sourceThreadId: secondaryThread.threadId,
+      lastTerminalAt: tTerminalIso,
+    });
+
+    // 4. Task targeting an archived sourceThreadId silently skips without falling back to Primary
+    memoryStore.upsertThread({
+      threadId: "thr_rec_archived",
+      botId,
+      agentId: "ag_rec_archived",
+      title: "Archived Thread",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: "2026-12-14T08:00:00.000Z",
+      lastActivityAt: "2026-12-14T08:00:00.000Z",
+      archivedAt: "2026-12-14T09:30:00.000Z",
+      archivedReason: "user",
+    });
+    mkTask({
+      title: "Archived Source Task",
+      agentId: "ag_arch_src",
+      sourceThreadId: "thr_rec_archived",
+      lastTerminalAt: tTerminalIso,
+    });
+
+    // 5. Cross-bot sourceThreadId silently skips
+    const otherBotCreated = await runtime.createBot(
+      {
+        id: "other-rec-bot",
+        name: "Other Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      reconcilePaseo,
+    );
+    const otherThread = memoryStore.listThreads(otherBotCreated.summary.bot.id)[0]!;
+    liveAgents.set(otherThread.agentId, {
+      id: otherThread.agentId,
+      status: "idle",
+      updatedAt: tTerminalIso,
+      pendingPermissions: [],
+      waitingOn: 0,
+      localWaitingOn: 0,
+    });
+    mkTask({
+      title: "Cross Bot Source Task",
+      agentId: "ag_cross_src",
+      sourceThreadId: otherThread.threadId,
+      lastTerminalAt: tTerminalIso,
+    });
+
+    // Before 10m grace -> no nudge
+    expect(await reconcileScheduler.tick(reconcilePaseo, tBefore10m)).toEqual([]);
+    expect(sentPrompts).toEqual([]);
+
+    // liveMap === null (list fails) -> silent skip
+    const failingListPaseo = {
+      ...reconcilePaseo,
+      agents: {
+        ...reconcilePaseo.agents,
+        list: async () => {
+          throw new Error("host unreachable");
+        },
+      },
+    } as unknown as PluginHookContext["paseo"];
+    expect(await reconcileScheduler.tick(failingListPaseo, tAfter11m)).toEqual([]);
+    expect(sentPrompts).toEqual([]);
+
+    // Quiet hours -> silent skip
+    const origBot = botStore.getBot(botId)!;
+    botStore.upsertBot({
+      ...origBot,
+      guardrails: {
+        ...origBot.guardrails,
+        quietHoursStart: "09:00",
+        quietHoursEnd: "11:00",
+        quietHoursTimezone: "UTC",
+      },
+    });
+    taskService.invalidateLiveAgentCache();
+    expect(await reconcileScheduler.tick(reconcilePaseo, tAfter11m)).toEqual([]);
+    expect(sentPrompts).toEqual([]);
+    botStore.upsertBot(origBot);
+
+    // pausedByGuardrail -> silent skip
+    botStore.upsertBot({
+      ...origBot,
+      guardrails: { ...origBot.guardrails, pausedByGuardrail: true },
+    });
+    expect(await reconcileScheduler.tick(reconcilePaseo, tAfter11m)).toEqual([]);
+    expect(sentPrompts).toEqual([]);
+    botStore.upsertBot(origBot);
+
+    // Bot busy via backgroundWorkCount > 0 -> silent skip
+    liveAgents.set(primaryThread.agentId, {
+      ...liveAgents.get(primaryThread.agentId)!,
+      backgroundWork: { count: 1 },
+    });
+    taskService.invalidateLiveAgentCache();
+    expect(await reconcileScheduler.tick(reconcilePaseo, tAfter11m)).toEqual([]);
+    expect(sentPrompts).toEqual([]);
+    liveAgents.set(primaryThread.agentId, {
+      ...liveAgents.get(primaryThread.agentId)!,
+      backgroundWork: { count: 0 },
+    });
+
+    // asks_user on target thread -> silent skip
+    memoryStore.recordThreadTurnCompletion(secondaryThread.threadId, {
+      stopKind: "asks_user",
+      asksUser: true,
+      completedAt: tTerminalIso,
+    });
+    taskService.invalidateLiveAgentCache();
+    expect(await reconcileScheduler.tick(reconcilePaseo, tAfter11m)).toEqual([]);
+    expect(sentPrompts).toEqual([]);
+    memoryStore.clearThreadTurnStop(secondaryThread.threadId, tTerminalIso);
+
+    // Eligible tick: batches BOTH eligible tasks into ONE reminder on secondaryThread
+    taskService.invalidateLiveAgentCache();
+    const firstRuns = await reconcileScheduler.tick(reconcilePaseo, tAfter11m);
+    expect(firstRuns).toHaveLength(1);
+    expect(firstRuns[0]?.status).toBe("queued");
+    expect(sentPrompts).toHaveLength(1);
+    expect(sentPrompts[0]).toContain(`${secondaryThread.agentId}:[Task Reconciliation Reminder]`);
+    expect(sentPrompts[0]).toContain(eligible1.taskId);
+    expect(sentPrompts[0]).toContain(eligible2.taskId);
+    expect(sentPrompts[0]).not.toContain(legacyTask.taskId);
+    expect(sentPrompts[0]).not.toContain("Stale 25h Task");
+    expect(sentPrompts[0]).not.toContain("Archived Source Task");
+    expect(sentPrompts[0]).not.toContain("Cross Bot Source Task");
+
+    // Subsequent tick does NOT re-nudge
+    expect(await reconcileScheduler.tick(reconcilePaseo, tAfter11m + 60_000)).toEqual([]);
+    expect(sentPrompts).toHaveLength(1);
+
+    // Simulated daemon restart on same SQLite path does NOT re-nudge
+    reconcileScheduler.dispose();
+    const restartedMemory = new BotMemoryStore(botStore);
+    const restartedTaskService = new BotTaskService({
+      botStore,
+      memoryStore: restartedMemory,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      getPaseo: () => null,
+    });
+    let restartedScheduler: BotScheduler;
+    const restartedRuntime = new BotRuntime({
+      botStore,
+      memoryStore: restartedMemory,
+      secretStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      usageLedger,
+      botNotifier,
+      getScheduler: () => restartedScheduler,
+    });
+    restartedScheduler = new BotScheduler({
+      botStore,
+      memoryStore: restartedMemory,
+      botRuntime: restartedRuntime,
+      botTaskService: restartedTaskService,
+      usageLedger,
+      botNotifier,
+      getHostId: () => "m4",
+    });
+    expect(await restartedScheduler.tick(reconcilePaseo, tAfter11m + 120_000)).toEqual([]);
+    expect(sentPrompts).toHaveLength(1);
+
+    // Updating terminal timestamp changes fingerprint and permits exactly 1 new nudge
+    const tNewTermIso = new Date(tAfter11m + 180_000).toISOString();
+    restartedMemory.markTaskLinksTerminalAt("agent", "ag_el_1", tNewTermIso);
+    restartedTaskService.invalidateLiveAgentCache();
+    const secondRuns = await restartedScheduler.tick(reconcilePaseo, tAfter11m + 14 * 60_000);
+    expect(secondRuns).toHaveLength(1);
+    expect(sentPrompts).toHaveLength(2);
+    expect(sentPrompts[1]).toContain(eligible1.taskId);
+    expect(sentPrompts[1]).not.toContain(eligible2.taskId);
+
+    // Over 24h lookback -> no nudge for a brand new expired task
+    const over24hTask = mkTask({
+      title: "Over 24h Task",
+      agentId: "ag_over_24h",
+      sourceThreadId: secondaryThread.threadId,
+      lastTerminalAt: new Date(tBase - 25 * 60 * 60_000).toISOString(),
+    });
+    void over24hTask;
+    restartedTaskService.invalidateLiveAgentCache();
+    expect(await restartedScheduler.tick(reconcilePaseo, tAfter11m + 15 * 60_000)).toEqual([]);
+    expect(sentPrompts).toHaveLength(2);
+
+    // sendAutomatedMessage failure is fail-closed: claims fingerprint, records 1 failed run, no retry storm
+    const failTask = mkTask({
+      title: "Fail Send Task",
+      agentId: "ag_fail_send",
+      sourceThreadId: primaryThread.threadId,
+      lastTerminalAt: tTerminalIso,
+    });
+    const sendFailPaseo = {
+      ...reconcilePaseo,
+      agents: {
+        ...reconcilePaseo.agents,
+        ref: (id: string) => ({
+          current: () => liveAgents.get(id) ?? null,
+          send: async () => {
+            throw new Error("socket closed");
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    restartedTaskService.invalidateLiveAgentCache();
+    const failRuns = await restartedScheduler.tick(sendFailPaseo, tAfter11m);
+    expect(failRuns).toHaveLength(1);
+    expect(failRuns[0]?.status).toBe("failed");
+    expect(failRuns[0]?.taskId).toBe(failTask.taskId);
+    expect(await restartedScheduler.tick(sendFailPaseo, tAfter11m + 60_000)).toEqual([]);
+
+    restartedScheduler.dispose();
+    restartedMemory.close();
   });
 });

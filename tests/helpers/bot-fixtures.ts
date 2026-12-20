@@ -20,6 +20,7 @@ export function makeBotDefinition(overrides: Partial<BotDefinition> = {}): BotDe
     writePolicy: "safe-auto",
     allowedProjectKeys: [],
     pausedByGuardrail: false,
+    taskReconcileGraceMinutes: 10,
   };
   const baseMemoryPolicy: BotDefinition["memoryPolicy"] = {
     mode: "local",

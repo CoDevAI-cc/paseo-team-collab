@@ -13,6 +13,9 @@ export const BOT_TASK_PROMPT_MAX_BYTES = 2048 as const;
 export const BOT_TASK_PROMPT_LINE_MAX_BYTES = 160 as const;
 export const BOT_TASK_DRIFT_IDLE_GRACE_MS = 15_000 as const;
 export const BOT_TASK_DRIFT_RUNNING_GRACE_MS = 60_000 as const;
+export const BOT_TASK_RECONCILE_DEFAULT_GRACE_MINUTES = 10 as const;
+export const BOT_TASK_RECONCILE_MAX_LOOKBACK_MS = 24 * 60 * 60 * 1000;
+export const BOT_TASK_RECONCILE_MAX_TASKS_PER_MESSAGE = 5 as const;
 
 export const BotTaskIdSchema = z
   .string()
@@ -122,6 +125,7 @@ export const BotTaskLinkSchema = z.object({
   createdAt: z.string().min(1),
   runtimeStatus: BotTaskLinkRuntimeStatusSchema.optional(),
   lastActivityAt: z.string().nullable().optional(),
+  lastTerminalAt: z.string().nullable().optional(),
   pendingPermissions: z.number().int().nonnegative().optional(),
 });
 export type BotTaskLink = z.infer<typeof BotTaskLinkSchema>;
