@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotStore } from "../server/bot-store.js";
-import { BotTaskService } from "../server/bot-task-service.js";
+import { BotTaskService, pickTaskIdFromMetaAndLabels } from "../server/bot-task-service.js";
 import { createBotTaskTools } from "../server/bot-task-tools.js";
 import { createBotBuiltinTools } from "../server/bot-tools.js";
 import { GitConfigurator } from "../server/git-configurator.js";
@@ -26,6 +26,8 @@ import {
   DEFAULT_TEAM_COLLAB_SETTINGS,
   TEAM_COLLAB_OWNER_META_KEY,
   TEAM_COLLAB_TASK_ID_META_KEY,
+  isBotTaskLinkFailureRuntimeStatus,
+  isBotTaskLinkTerminalRuntimeStatus,
   teamCollabBotsTaskCreateRpc,
   type BotDefinition,
   type BotTaskRecord,
@@ -1456,5 +1458,1139 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       limit: 205,
     });
     expect(cancelledRows.totalCount).toBe(205);
+  });
+
+  it("hardens pickTaskIdFromMetaAndLabels with metadata priority, quoted label keys, and BotTaskIdSchema validation", () => {
+    expect(typeof pickTaskIdFromMetaAndLabels).toBe("function");
+    expect(
+      pickTaskIdFromMetaAndLabels(
+        { [TEAM_COLLAB_TASK_ID_META_KEY]: "  tsk_meta_1  " },
+        { [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_label_1" },
+      ),
+    ).toBe("tsk_meta_1");
+
+    expect(
+      pickTaskIdFromMetaAndLabels({}, { [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_label_exact" }),
+    ).toBe("tsk_label_exact");
+
+    expect(
+      pickTaskIdFromMetaAndLabels(
+        { [TEAM_COLLAB_TASK_ID_META_KEY]: "bad id with spaces!" },
+        { [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_label_fallback" },
+      ),
+    ).toBe("tsk_label_fallback");
+
+    expect(
+      pickTaskIdFromMetaAndLabels(null, { '"team-collab.task-id"': "tsk_quoted_double" }),
+    ).toBe("tsk_quoted_double");
+    expect(
+      pickTaskIdFromMetaAndLabels(null, { "'team-collab.task-id'": "tsk_quoted_single" }),
+    ).toBe("tsk_quoted_single");
+
+    // Reject invalid values (spaces, path traversal, empty, >64 chars, non-string)
+    expect(
+      pickTaskIdFromMetaAndLabels(
+        { [TEAM_COLLAB_TASK_ID_META_KEY]: "../etc/passwd" },
+        { [TEAM_COLLAB_TASK_ID_META_KEY]: "has space" },
+      ),
+    ).toBeNull();
+    expect(pickTaskIdFromMetaAndLabels(null, { [TEAM_COLLAB_TASK_ID_META_KEY]: "   " })).toBeNull();
+    expect(
+      pickTaskIdFromMetaAndLabels(null, { [TEAM_COLLAB_TASK_ID_META_KEY]: "t".repeat(65) }),
+    ).toBeNull();
+    expect(
+      pickTaskIdFromMetaAndLabels(
+        { [TEAM_COLLAB_TASK_ID_META_KEY]: 12345 },
+        { [TEAM_COLLAB_TASK_ID_META_KEY]: ["tsk_arr"] },
+      ),
+    ).toBeNull();
+  });
+
+  it("falls back to agents.ref(id).current().labels in handleNativeCreateAgentAfter without weakening ACL", async () => {
+    const botThread = {
+      threadId: "thr_ref_fb",
+      botId: teamBot.id,
+      agentId: "ag_conductor",
+      title: "Main",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-18T00:00:00.000Z",
+      lastActivityAt: "2026-12-18T00:00:00.000Z",
+    };
+    memoryStore.upsertThread(botThread);
+
+    const teamTask = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: teamBot.id,
+      title: "Team task bound via ref labels fallback",
+      status: "pending",
+    });
+    const bobPrivate = makeBot({
+      id: "bob-ref-priv",
+      name: "Bob Private Ref",
+      scope: "personal",
+      ownerMemberId: "bob",
+      teamSlug: null,
+    });
+    botStore.upsertBot(bobPrivate);
+    const bobSecretTask = await taskService.createTaskForMember({
+      actorMemberId: "bob",
+      ownerBotId: bobPrivate.id,
+      title: "Bob private secret",
+      status: "pending",
+    });
+
+    const labelsByAgent = new Map<string, Record<string, unknown>>([
+      ["ag_ref_ok", { '"team-collab.task-id"': teamTask.task.taskId }],
+      ["ag_ref_unmanaged_denied", { [TEAM_COLLAB_TASK_ID_META_KEY]: bobSecretTask.task.taskId }],
+      ["ag_ref_bot_denied", { [TEAM_COLLAB_TASK_ID_META_KEY]: bobSecretTask.task.taskId }],
+    ]);
+    const refPaseo = {
+      agents: {
+        ref: (agentId: string) => ({
+          current: () => {
+            if (agentId === "ag_ref_throws") {
+              throw new Error("handle unavailable");
+            }
+            return { labels: labelsByAgent.get(agentId) };
+          },
+          setMetadata: async () => {},
+        }),
+      },
+    };
+
+    // Authorized child agent reads quoted label from ref().current().labels and binds without auto-creating
+    const okRes = await taskService.handleNativeCreateAgentAfter(
+      {
+        id: "ag_ref_ok",
+        title: "Authorized subagent",
+        workspaceId: "ws-ref-ok",
+        parentAgentId: "ag_conductor",
+        background: true,
+      },
+      refPaseo as never,
+    );
+    expect(okRes.captured).toBe(true);
+    expect(okRes.autoCreated).toBe(false);
+    expect(okRes.taskId).toBe(teamTask.task.taskId);
+    expect(memoryStore.getTask(teamTask.task.taskId)?.status).toBe("in_progress");
+
+    // ACL unchanged when ownerBot === null
+    const deniedUnmanaged = await taskService.handleNativeCreateAgentAfter(
+      {
+        id: "ag_ref_unmanaged_denied",
+        title: "Unmanaged forged label",
+        workspaceId: "ws-unverified",
+      },
+      refPaseo as never,
+    );
+    expect(deniedUnmanaged).toEqual({ captured: false, taskId: null, autoCreated: false });
+    expect(memoryStore.findTaskIdsByLink("agent", "ag_ref_unmanaged_denied")).toEqual([]);
+
+    // ACL unchanged when ownerBot exists but cannot mutate bobSecretTask
+    const deniedCrossBot = await taskService.handleNativeCreateAgentAfter(
+      {
+        id: "ag_ref_bot_denied",
+        title: "Cross-bot hijack",
+        workspaceId: "ws-cross-bot-denied",
+        parentAgentId: "ag_conductor",
+      },
+      refPaseo as never,
+    );
+    expect(deniedCrossBot.taskId).not.toBe(bobSecretTask.task.taskId);
+    expect(memoryStore.findTaskIdsByLink("agent", "ag_ref_bot_denied")).not.toContain(
+      bobSecretTask.task.taskId,
+    );
+
+    // ref().current() throwing degrades gracefully
+    const throwsRes = await taskService.handleNativeCreateAgentAfter(
+      {
+        id: "ag_ref_throws",
+        title: "Throwing ref child",
+        workspaceId: "ws-ref-throws",
+        parentAgentId: "ag_conductor",
+      },
+      refPaseo as never,
+    );
+    expect(throwsRes.captured).toBe(true);
+    expect(throwsRes.autoCreated).toBe(true);
+  });
+
+  it("reuses active same-bot task in ensureTaskForDispatch (manual first, then updatedAt DESC)", async () => {
+    const olderManual = memoryStore.createTask({
+      title: "Manual tracked task",
+      status: "waiting",
+      ownerBotId: teamBot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      autoCreated: false,
+      nowIso: "2026-12-18T08:00:00.000Z",
+    });
+    const newerAuto = memoryStore.createTask({
+      title: "Newer auto task",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      requesterKind: "bot",
+      requesterId: `bot:${teamBot.id}`,
+      autoCreated: true,
+      autoCreateSource: "dispatch",
+      nowIso: "2026-12-18T10:00:00.000Z",
+    });
+    const otherBotActive = memoryStore.createTask({
+      title: "SecBot active task",
+      status: "in_progress",
+      ownerBotId: secBot.id,
+      requesterKind: "bot",
+      requesterId: `bot:${secBot.id}`,
+      autoCreated: false,
+      nowIso: "2026-12-18T11:00:00.000Z",
+    });
+    for (const t of [olderManual, newerAuto, otherBotActive]) {
+      memoryStore.addTaskLink({
+        taskId: t.taskId,
+        kind: "agent",
+        targetId: "ag_reuse_pref",
+        relation: "executes",
+      });
+    }
+
+    const disp1 = memoryStore.createBotDispatch({
+      sourceBotId: teamBot.id,
+      sourceThreadId: null,
+      targetAgentId: "ag_reuse_pref",
+      workspaceId: "ws-d1",
+      action: "send",
+      promptPreview: "Follow up on manual task",
+    });
+    const res1 = await taskService.ensureTaskForDispatch({
+      bot: teamBot,
+      sourceThreadId: null,
+      targetAgentId: "ag_reuse_pref",
+      workspaceId: "ws-d1",
+      dispatchId: disp1.dispatchId,
+      promptPreview: "Follow up on manual task",
+    });
+    expect(res1.autoCreated).toBe(false);
+    expect(res1.taskId).toBe(olderManual.taskId);
+    expect(memoryStore.getTask(olderManual.taskId)?.status).toBe("in_progress");
+    expect(memoryStore.getBotDispatch(disp1.dispatchId)?.taskId).toBe(olderManual.taskId);
+    expect(
+      res1.task.links.some((l) => l.kind === "dispatch" && l.targetId === disp1.dispatchId),
+    ).toBe(true);
+
+    // When only auto-created active tasks match, pick latest updatedAt DESC
+    const autoOld = memoryStore.createTask({
+      title: "Auto old",
+      status: "pending",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "dispatch",
+      nowIso: "2026-12-18T08:00:00.000Z",
+    });
+    const autoNew = memoryStore.createTask({
+      title: "Auto new",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "dispatch",
+      nowIso: "2026-12-18T09:30:00.000Z",
+    });
+    memoryStore.addTaskLink({
+      taskId: autoOld.taskId,
+      kind: "agent",
+      targetId: "ag_reuse_auto",
+      relation: "executes",
+    });
+    memoryStore.addTaskLink({
+      taskId: autoNew.taskId,
+      kind: "agent",
+      targetId: "ag_reuse_auto",
+      relation: "executes",
+    });
+    const disp2 = memoryStore.createBotDispatch({
+      sourceBotId: teamBot.id,
+      sourceThreadId: null,
+      targetAgentId: "ag_reuse_auto",
+      workspaceId: "ws-d2",
+      action: "send",
+      promptPreview: "Second dispatch",
+    });
+    const res2 = await taskService.ensureTaskForDispatch({
+      bot: teamBot,
+      sourceThreadId: null,
+      targetAgentId: "ag_reuse_auto",
+      workspaceId: "ws-d2",
+      dispatchId: disp2.dispatchId,
+      promptPreview: "Second dispatch",
+    });
+    expect(res2.autoCreated).toBe(false);
+    expect(res2.taskId).toBe(autoNew.taskId);
+
+    // Terminal or other-bot tasks are NOT reused -> auto-create new dispatch task
+    const doneTask = memoryStore.createTask({
+      title: "Finished task",
+      status: "done",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    const secTask = memoryStore.createTask({
+      title: "Other bot task",
+      status: "in_progress",
+      ownerBotId: secBot.id,
+      autoCreated: false,
+    });
+    memoryStore.addTaskLink({
+      taskId: doneTask.taskId,
+      kind: "agent",
+      targetId: "ag_no_reuse",
+      relation: "executes",
+    });
+    memoryStore.addTaskLink({
+      taskId: secTask.taskId,
+      kind: "agent",
+      targetId: "ag_no_reuse",
+      relation: "executes",
+    });
+    const disp3 = memoryStore.createBotDispatch({
+      sourceBotId: teamBot.id,
+      sourceThreadId: null,
+      targetAgentId: "ag_no_reuse",
+      workspaceId: "ws-d3",
+      action: "send",
+      promptPreview: "Brand new dispatch",
+    });
+    const res3 = await taskService.ensureTaskForDispatch({
+      bot: teamBot,
+      sourceThreadId: null,
+      targetAgentId: "ag_no_reuse",
+      workspaceId: "ws-d3",
+      dispatchId: disp3.dispatchId,
+      promptPreview: "Brand new dispatch",
+    });
+    expect(res3.autoCreated).toBe(true);
+    expect(res3.task.autoCreateSource).toBe("dispatch");
+    expect(res3.taskId).not.toBe(doneTask.taskId);
+    expect(res3.taskId).not.toBe(secTask.taskId);
+  });
+
+  it("reuses unambiguous active workspace task in handleNativeCreateAgentAfter and skips bot: workspaces", async () => {
+    memoryStore.upsertThread({
+      threadId: "thr_ws_reuse",
+      botId: teamBot.id,
+      agentId: "ag_conductor",
+      title: "Main",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-18T00:00:00.000Z",
+      lastActivityAt: "2026-12-18T00:00:00.000Z",
+    });
+
+    // 1. 1 manual + 1 auto active task on ws-reuse-1 -> binds to the 1 manual task (pending -> in_progress)
+    const ws1Manual = memoryStore.createTask({
+      title: "WS1 manual",
+      status: "pending",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    const ws1Auto = memoryStore.createTask({
+      title: "WS1 auto",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "native_create_agent_hook",
+    });
+    for (const t of [ws1Manual, ws1Auto]) {
+      memoryStore.addTaskLink({
+        taskId: t.taskId,
+        kind: "workspace",
+        targetId: "ws-reuse-1",
+        relation: "observes",
+      });
+    }
+    const r1 = await taskService.handleNativeCreateAgentAfter({
+      id: "ag_ws1_child",
+      workspaceId: "ws-reuse-1",
+      parentAgentId: "ag_conductor",
+      background: false,
+    });
+    expect(r1).toEqual({ captured: true, taskId: ws1Manual.taskId, autoCreated: false });
+    expect(memoryStore.getTask(ws1Manual.taskId)?.status).toBe("in_progress");
+
+    // 2. 0 manual + 1 auto active task on ws-reuse-2 -> binds to that 1 auto task
+    const ws2Auto = memoryStore.createTask({
+      title: "WS2 sole auto",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "dispatch",
+    });
+    memoryStore.addTaskLink({
+      taskId: ws2Auto.taskId,
+      kind: "workspace",
+      targetId: "ws-reuse-2",
+      relation: "observes",
+    });
+    const r2 = await taskService.handleNativeCreateAgentAfter({
+      id: "ag_ws2_child",
+      workspaceId: "ws-reuse-2",
+      parentAgentId: "ag_conductor",
+      background: true,
+    });
+    expect(r2).toEqual({ captured: true, taskId: ws2Auto.taskId, autoCreated: false });
+
+    // 3. 2 manual active tasks on ws-ambig-manual -> ambiguous -> auto-creates
+    for (const title of ["M1", "M2"]) {
+      const m = memoryStore.createTask({
+        title,
+        status: "in_progress",
+        ownerBotId: teamBot.id,
+        autoCreated: false,
+      });
+      memoryStore.addTaskLink({
+        taskId: m.taskId,
+        kind: "workspace",
+        targetId: "ws-ambig-manual",
+        relation: "observes",
+      });
+    }
+    const r3 = await taskService.handleNativeCreateAgentAfter({
+      id: "ag_ws_ambig_m",
+      workspaceId: "ws-ambig-manual",
+      parentAgentId: "ag_conductor",
+      background: true,
+    });
+    expect(r3.captured).toBe(true);
+    expect(r3.autoCreated).toBe(true);
+
+    // 4. 0 manual + 2 auto active tasks on ws-ambig-auto -> ambiguous -> auto-creates
+    for (const title of ["A1", "A2"]) {
+      const a = memoryStore.createTask({
+        title,
+        status: "in_progress",
+        ownerBotId: teamBot.id,
+        autoCreated: true,
+        autoCreateSource: "dispatch",
+      });
+      memoryStore.addTaskLink({
+        taskId: a.taskId,
+        kind: "workspace",
+        targetId: "ws-ambig-auto",
+        relation: "observes",
+      });
+    }
+    const r4 = await taskService.handleNativeCreateAgentAfter({
+      id: "ag_ws_ambig_a",
+      workspaceId: "ws-ambig-auto",
+      parentAgentId: "ag_conductor",
+      background: true,
+    });
+    expect(r4.captured).toBe(true);
+    expect(r4.autoCreated).toBe(true);
+
+    // 5. bot: workspace never reuses workspace task
+    const botWsTask = memoryStore.createTask({
+      title: "Bot workspace task",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    memoryStore.addTaskLink({
+      taskId: botWsTask.taskId,
+      kind: "workspace",
+      targetId: `bot:${teamBot.id}`,
+      relation: "observes",
+    });
+    const r5 = await taskService.handleNativeCreateAgentAfter({
+      id: "ag_ws_bot_prefix",
+      workspaceId: `bot:${teamBot.id}`,
+      parentAgentId: "ag_conductor",
+      background: true,
+    });
+    expect(r5.autoCreated).toBe(true);
+    expect(r5.taskId).not.toBe(botWsTask.taskId);
+
+    // 6. Only terminal or other-bot tasks -> auto-creates
+    const wsDone = memoryStore.createTask({
+      title: "Done ws task",
+      status: "done",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    const wsOther = memoryStore.createTask({
+      title: "Other bot ws task",
+      status: "in_progress",
+      ownerBotId: secBot.id,
+      autoCreated: false,
+    });
+    for (const t of [wsDone, wsOther]) {
+      memoryStore.addTaskLink({
+        taskId: t.taskId,
+        kind: "workspace",
+        targetId: "ws-only-done-or-other",
+        relation: "observes",
+      });
+    }
+    const r6 = await taskService.handleNativeCreateAgentAfter({
+      id: "ag_ws_none_usable",
+      workspaceId: "ws-only-done-or-other",
+      parentAgentId: "ag_conductor",
+      background: true,
+    });
+    expect(r6.autoCreated).toBe(true);
+    expect(r6.taskId).not.toBe(wsDone.taskId);
+    expect(r6.taskId).not.toBe(wsOther.taskId);
+  });
+
+  it("treats closed and archived child agents as terminal non-failure statuses for drift evaluation", async () => {
+    expect(isBotTaskLinkFailureRuntimeStatus("failed")).toBe(true);
+    expect(isBotTaskLinkFailureRuntimeStatus("aborted")).toBe(true);
+    expect(isBotTaskLinkFailureRuntimeStatus("canceled")).toBe(true);
+    expect(isBotTaskLinkFailureRuntimeStatus("closed")).toBe(false);
+    expect(isBotTaskLinkFailureRuntimeStatus("archived")).toBe(false);
+    expect(isBotTaskLinkFailureRuntimeStatus("idle")).toBe(false);
+    expect(isBotTaskLinkFailureRuntimeStatus("completed")).toBe(false);
+    expect(isBotTaskLinkTerminalRuntimeStatus("closed")).toBe(true);
+    expect(isBotTaskLinkTerminalRuntimeStatus("archived")).toBe(true);
+
+    const t0 = Date.parse("2026-12-18T12:00:00.000Z");
+    const closedTask = memoryStore.createTask({
+      title: "Closed child check",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      nowIso: new Date(t0).toISOString(),
+    });
+    memoryStore.addTaskLink({
+      taskId: closedTask.taskId,
+      kind: "agent",
+      targetId: "ag_closed_ok",
+      relation: "executes",
+      nowIso: new Date(t0).toISOString(),
+    });
+    const archivedTask = memoryStore.createTask({
+      title: "Archived child check",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      nowIso: new Date(t0).toISOString(),
+    });
+    memoryStore.addTaskLink({
+      taskId: archivedTask.taskId,
+      kind: "agent",
+      targetId: "ag_archived_ok",
+      relation: "executes",
+      nowIso: new Date(t0).toISOString(),
+    });
+
+    const mockPaseo = {
+      agents: {
+        list: async () => ({
+          entries: [
+            { id: "ag_closed_ok", status: "closed", updatedAt: new Date(t0).toISOString() },
+            {
+              id: "ag_archived_ok",
+              status: "idle",
+              archivedAt: new Date(t0).toISOString(),
+              updatedAt: new Date(t0).toISOString(),
+            },
+          ],
+        }),
+      },
+    };
+
+    const settling = await taskService.listTasksForMember({
+      actorMemberId: "alice",
+      botId: teamBot.id,
+      paseo: mockPaseo as never,
+      nowMs: t0 + 5_000,
+    });
+    for (const id of [closedTask.taskId, archivedTask.taskId]) {
+      const row = settling.tasks.find((t) => t.taskId === id)!;
+      expect(row.executionSummary.terminalCount).toBe(1);
+      expect(row.executionSummary.failedCount).toBe(0);
+      expect(row.driftState).toBe("settling");
+    }
+
+    const afterGrace = await taskService.listTasksForMember({
+      actorMemberId: "alice",
+      botId: teamBot.id,
+      paseo: mockPaseo as never,
+      nowMs: t0 + 16_000,
+    });
+    for (const id of [closedTask.taskId, archivedTask.taskId]) {
+      const row = afterGrace.tasks.find((t) => t.taskId === id)!;
+      expect(row.driftState).toBe("needs_review");
+      expect(row.driftReason).toBe("execution_finished_unconfirmed");
+    }
+  });
+
+  it("cascades parent terminal transitions only to idle same-bot autoCreated descendants", async () => {
+    const events: Array<{ taskId: string | null; eventKind: string }> = [];
+    const ac = new AbortController();
+    taskService.addSubscriber((ev) => {
+      events.push({ taskId: ev.taskId, eventKind: ev.eventKind });
+    }, ac.signal);
+
+    // Tree 1 (updateTaskForMember -> done)
+    const parent1 = memoryStore.createTask({
+      title: "Parent 1",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    const autoIdleChild1 = memoryStore.createTask({
+      title: "Auto idle child",
+      parentTaskId: parent1.taskId,
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "native_create_agent_hook",
+    });
+    const autoIdleGrandchild1 = memoryStore.createTask({
+      title: "Auto idle grandchild",
+      parentTaskId: autoIdleChild1.taskId,
+      status: "pending",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "native_create_agent_hook",
+    });
+    const manualChild1 = memoryStore.createTask({
+      title: "Manual child",
+      parentTaskId: parent1.taskId,
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    const otherBotChild1 = memoryStore.createTask({
+      title: "Other bot auto child",
+      parentTaskId: parent1.taskId,
+      status: "in_progress",
+      ownerBotId: secBot.id,
+      autoCreated: true,
+      autoCreateSource: "delegation",
+    });
+    const autoRunningChild1 = memoryStore.createTask({
+      title: "Auto running child",
+      parentTaskId: parent1.taskId,
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "dispatch",
+    });
+    memoryStore.addTaskLink({
+      taskId: autoRunningChild1.taskId,
+      kind: "agent",
+      targetId: "ag_still_running",
+      relation: "executes",
+    });
+    const alreadyCancelledChild1 = memoryStore.createTask({
+      title: "Already cancelled child",
+      parentTaskId: parent1.taskId,
+      status: "cancelled",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "dispatch",
+    });
+
+    const mockPaseo = {
+      agents: {
+        list: async () => ({
+          entries: [{ id: "ag_still_running", status: "running" }],
+        }),
+      },
+    };
+
+    // pending -> in_progress must NOT cascade
+    await taskService.updateTaskForMember({
+      actorMemberId: "alice",
+      taskId: parent1.taskId,
+      status: "waiting",
+      paseo: mockPaseo as never,
+    });
+    expect(memoryStore.getTask(autoIdleChild1.taskId)?.status).toBe("in_progress");
+
+    events.length = 0;
+    await taskService.updateTaskForMember({
+      actorMemberId: "alice",
+      taskId: parent1.taskId,
+      status: "done",
+      paseo: mockPaseo as never,
+    });
+    expect(memoryStore.getTask(autoIdleChild1.taskId)?.status).toBe("done");
+    expect(memoryStore.getTask(autoIdleGrandchild1.taskId)?.status).toBe("done");
+    expect(memoryStore.getTask(manualChild1.taskId)?.status).toBe("in_progress");
+    expect(memoryStore.getTask(otherBotChild1.taskId)?.status).toBe("in_progress");
+    expect(memoryStore.getTask(autoRunningChild1.taskId)?.status).toBe("in_progress");
+    expect(memoryStore.getTask(alreadyCancelledChild1.taskId)?.status).toBe("cancelled");
+
+    expect(
+      memoryStore
+        .listTaskEvents(autoIdleChild1.taskId, 10)
+        .some((e) => e.summary === `Cascaded done from parent task ${parent1.taskId}`),
+    ).toBe(true);
+    expect(
+      memoryStore
+        .listTaskEvents(autoIdleGrandchild1.taskId, 10)
+        .some((e) => e.summary === `Cascaded done from parent task ${parent1.taskId}`),
+    ).toBe(true);
+    expect(
+      events.some((e) => e.taskId === autoIdleChild1.taskId && e.eventKind === "status_changed"),
+    ).toBe(true);
+    expect(
+      events.some(
+        (e) => e.taskId === autoIdleGrandchild1.taskId && e.eventKind === "status_changed",
+      ),
+    ).toBe(true);
+
+    // terminal -> terminal (done -> cancelled) must NOT re-cascade
+    await taskService.updateTaskForMember({
+      actorMemberId: "alice",
+      taskId: parent1.taskId,
+      status: "cancelled",
+      paseo: mockPaseo as never,
+    });
+    expect(memoryStore.getTask(autoIdleChild1.taskId)?.status).toBe("done");
+
+    // Tree 2 (updateTaskForBotTool -> cancelled)
+    const parent2 = memoryStore.createTask({
+      title: "Parent 2",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    const autoChild2 = memoryStore.createTask({
+      title: "Auto child 2",
+      parentTaskId: parent2.taskId,
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "native_create_agent_hook",
+    });
+    await taskService.updateTaskForBotTool({
+      callerBot: teamBot,
+      taskId: parent2.taskId,
+      status: "cancelled",
+      paseo: mockPaseo as never,
+    });
+    expect(memoryStore.getTask(autoChild2.taskId)?.status).toBe("cancelled");
+    expect(
+      memoryStore
+        .listTaskEvents(autoChild2.taskId, 10)
+        .some((e) => e.summary === `Cascaded cancelled from parent task ${parent2.taskId}`),
+    ).toBe(true);
+
+    ac.abort();
+  });
+
+  it("fails closed when liveMap is null or execution links are unknown during terminal cascade", async () => {
+    const parentFailList = memoryStore.createTask({
+      title: "Parent with failing agents.list",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    const autoWithAgent = memoryStore.createTask({
+      title: "Auto child with agent link",
+      parentTaskId: parentFailList.taskId,
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "dispatch",
+    });
+    memoryStore.addTaskLink({
+      taskId: autoWithAgent.taskId,
+      kind: "agent",
+      targetId: "ag_uncertain",
+      relation: "executes",
+    });
+    const autoNoLinks = memoryStore.createTask({
+      title: "Auto child without exec links",
+      parentTaskId: parentFailList.taskId,
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "native_create_agent_hook",
+    });
+
+    const failingPaseo = {
+      agents: {
+        list: async () => {
+          throw new Error("daemon unavailable");
+        },
+      },
+    };
+    await taskService.updateTaskForMember({
+      actorMemberId: "alice",
+      taskId: parentFailList.taskId,
+      status: "done",
+      paseo: failingPaseo as never,
+    });
+    expect(memoryStore.getTask(autoWithAgent.taskId)?.status).toBe("in_progress");
+    expect(memoryStore.getTask(autoNoLinks.taskId)?.status).toBe("done");
+
+    // updateTaskForBotTool with paseo undefined (liveMap === null) also fails closed
+    const parentNoPaseo = memoryStore.createTask({
+      title: "Parent without paseo",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    const autoAgentNoPaseo = memoryStore.createTask({
+      title: "Auto child no paseo",
+      parentTaskId: parentNoPaseo.taskId,
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "dispatch",
+    });
+    memoryStore.addTaskLink({
+      taskId: autoAgentNoPaseo.taskId,
+      kind: "agent",
+      targetId: "ag_uncertain_2",
+      relation: "executes",
+    });
+    await taskService.updateTaskForBotTool({
+      callerBot: teamBot,
+      taskId: parentNoPaseo.taskId,
+      status: "cancelled",
+      paseo: undefined,
+    });
+    expect(memoryStore.getTask(autoAgentNoPaseo.taskId)?.status).toBe("in_progress");
+
+    // liveMap !== null with dispatch link missing its DB row -> hydrates as "unknown" -> fail-closed
+    const parentUnknown = memoryStore.createTask({
+      title: "Parent with unknown dispatch link",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    const autoUnknown = memoryStore.createTask({
+      title: "Auto child with unknown dispatch",
+      parentTaskId: parentUnknown.taskId,
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "dispatch",
+    });
+    memoryStore.addTaskLink({
+      taskId: autoUnknown.taskId,
+      kind: "dispatch",
+      targetId: "dsp_missing_row",
+      relation: "executes",
+    });
+    await taskService.updateTaskForMember({
+      actorMemberId: "alice",
+      taskId: parentUnknown.taskId,
+      status: "done",
+      paseo: { agents: { list: async () => ({ entries: [] }) } } as never,
+    });
+    expect(memoryStore.getTask(autoUnknown.taskId)?.status).toBe("in_progress");
+  });
+
+  it("prunes cascade traversal at active manual, cross-bot, and non-cascaded active auto subtrees", async () => {
+    // Tree A: manual parent A -> active manual child B -> auto grandchild C
+    const parentA = memoryStore.createTask({
+      title: "Parent A",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    const activeManualChildB = memoryStore.createTask({
+      title: "Active manual child B",
+      parentTaskId: parentA.taskId,
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    const autoGrandchildC = memoryStore.createTask({
+      title: "Auto grandchild C",
+      parentTaskId: activeManualChildB.taskId,
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "native_create_agent_hook",
+    });
+
+    // Tree B: Bot1 parent B -> Bot2 child (active & done) -> Bot1 auto grandchild
+    const parentB = memoryStore.createTask({
+      title: "Parent B",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    const crossBotChildActive = memoryStore.createTask({
+      title: "Cross-bot active child",
+      parentTaskId: parentB.taskId,
+      status: "in_progress",
+      ownerBotId: secBot.id,
+      autoCreated: true,
+      autoCreateSource: "delegation",
+    });
+    const autoGrandchildB1 = memoryStore.createTask({
+      title: "Bot1 grandchild under active cross-bot",
+      parentTaskId: crossBotChildActive.taskId,
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "native_create_agent_hook",
+    });
+    const crossBotChildDone = memoryStore.createTask({
+      title: "Cross-bot done child",
+      parentTaskId: parentB.taskId,
+      status: "done",
+      ownerBotId: secBot.id,
+      autoCreated: true,
+      autoCreateSource: "delegation",
+    });
+    const autoGrandchildB2 = memoryStore.createTask({
+      title: "Bot1 grandchild under done cross-bot",
+      parentTaskId: crossBotChildDone.taskId,
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "native_create_agent_hook",
+    });
+
+    // Tree C: parent C -> running auto child -> idle auto grandchild
+    const parentC = memoryStore.createTask({
+      title: "Parent C",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    const runningAutoChild = memoryStore.createTask({
+      title: "Running auto child",
+      parentTaskId: parentC.taskId,
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "dispatch",
+    });
+    memoryStore.addTaskLink({
+      taskId: runningAutoChild.taskId,
+      kind: "agent",
+      targetId: "ag_running_mid",
+      relation: "executes",
+    });
+    const idleAutoGrandchild = memoryStore.createTask({
+      title: "Idle auto grandchild",
+      parentTaskId: runningAutoChild.taskId,
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "native_create_agent_hook",
+    });
+
+    // Tree D (positive control): parent D -> same-bot already-done child -> idle auto grandchild D
+    const parentD = memoryStore.createTask({
+      title: "Parent D",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    const doneSameBotChild = memoryStore.createTask({
+      title: "Done same-bot child",
+      parentTaskId: parentD.taskId,
+      status: "done",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    const idleAutoGrandchildD = memoryStore.createTask({
+      title: "Idle auto grandchild D",
+      parentTaskId: doneSameBotChild.taskId,
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: true,
+      autoCreateSource: "native_create_agent_hook",
+    });
+
+    const livePaseo = {
+      agents: {
+        list: async () => ({
+          entries: [{ id: "ag_running_mid", status: "running" }],
+        }),
+      },
+    };
+    for (const parent of [parentA, parentB, parentC, parentD]) {
+      await taskService.updateTaskForMember({
+        actorMemberId: "alice",
+        taskId: parent.taskId,
+        status: "done",
+        paseo: livePaseo as never,
+      });
+    }
+
+    expect(memoryStore.getTask(autoGrandchildC.taskId)?.status).toBe("in_progress");
+    expect(memoryStore.getTask(autoGrandchildB1.taskId)?.status).toBe("in_progress");
+    expect(memoryStore.getTask(autoGrandchildB2.taskId)?.status).toBe("in_progress");
+    expect(memoryStore.getTask(idleAutoGrandchild.taskId)?.status).toBe("in_progress");
+    expect(memoryStore.getTask(idleAutoGrandchildD.taskId)?.status).toBe("done");
+  });
+
+  it("does not fall back to workspace heuristic when explicitTaskId is unauthorized or nonexistent", async () => {
+    memoryStore.upsertThread({
+      threadId: "thr_no_ws_fb",
+      botId: teamBot.id,
+      agentId: "ag_conductor",
+      title: "Main",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-18T00:00:00.000Z",
+      lastActivityAt: "2026-12-18T00:00:00.000Z",
+    });
+    const wsManualTask = memoryStore.createTask({
+      title: "Unique workspace manual task",
+      status: "pending",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+    });
+    memoryStore.addTaskLink({
+      taskId: wsManualTask.taskId,
+      kind: "workspace",
+      targetId: "ws-explicit-no-fallback",
+      relation: "observes",
+    });
+
+    const bobPrivate = makeBot({
+      id: "bob-no-fb",
+      name: "Bob No Fallback",
+      scope: "personal",
+      ownerMemberId: "bob",
+      teamSlug: null,
+    });
+    botStore.upsertBot(bobPrivate);
+    const bobSecretTask = await taskService.createTaskForMember({
+      actorMemberId: "bob",
+      ownerBotId: bobPrivate.id,
+      title: "Bob private no fallback",
+      status: "pending",
+    });
+
+    const unauthRes = await taskService.handleNativeCreateAgentAfter({
+      id: "ag_explicit_unauth",
+      title: "Unauthorized explicit task child",
+      workspaceId: "ws-explicit-no-fallback",
+      parentAgentId: "ag_conductor",
+      metadata: { [TEAM_COLLAB_TASK_ID_META_KEY]: bobSecretTask.task.taskId },
+    });
+    expect(unauthRes.captured).toBe(true);
+    expect(unauthRes.autoCreated).toBe(true);
+    expect(unauthRes.taskId).not.toBe(wsManualTask.taskId);
+    expect(unauthRes.taskId).not.toBe(bobSecretTask.task.taskId);
+    expect(memoryStore.getTask(wsManualTask.taskId)?.status).toBe("pending");
+    expect(memoryStore.findTaskIdsByLink("agent", "ag_explicit_unauth")).not.toContain(
+      wsManualTask.taskId,
+    );
+    expect(memoryStore.findTaskIdsByLink("agent", "ag_explicit_unauth")).not.toContain(
+      bobSecretTask.task.taskId,
+    );
+
+    const missingRes = await taskService.handleNativeCreateAgentAfter({
+      id: "ag_explicit_missing",
+      title: "Missing explicit task child",
+      workspaceId: "ws-explicit-no-fallback",
+      parentAgentId: "ag_conductor",
+      metadata: { [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_nonexistent_999" },
+    });
+    expect(missingRes.captured).toBe(true);
+    expect(missingRes.autoCreated).toBe(true);
+    expect(missingRes.taskId).not.toBe(wsManualTask.taskId);
+    expect(memoryStore.getTask(wsManualTask.taskId)?.status).toBe("pending");
+    expect(memoryStore.findTaskIdsByLink("agent", "ag_explicit_missing")).not.toContain(
+      wsManualTask.taskId,
+    );
+  });
+
+  it("reads parentAgentId fallback labels even when task-id is already bridged and clears rejected explicit metadata", async () => {
+    memoryStore.upsertThread({
+      threadId: "thr_bridged_parent",
+      botId: teamBot.id,
+      agentId: "ag_conductor",
+      title: "Main",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-18T00:00:00.000Z",
+      lastActivityAt: "2026-12-18T00:00:00.000Z",
+    });
+    const teamTask = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: teamBot.id,
+      title: "Task bound with bridged meta and ref parent fallback",
+      status: "pending",
+    });
+    const bobPrivate = makeBot({
+      id: "bob-meta-clean",
+      name: "Bob Meta Clean",
+      scope: "personal",
+      ownerMemberId: "bob",
+      teamSlug: null,
+    });
+    botStore.upsertBot(bobPrivate);
+    const bobSecretTask = await taskService.createTaskForMember({
+      actorMemberId: "bob",
+      ownerBotId: bobPrivate.id,
+      title: "Bob secret cleanup",
+      status: "pending",
+    });
+
+    const setMetadataCalls: Array<{ agentId: string; meta: Record<string, unknown> }> = [];
+    const mockPaseo = {
+      agents: {
+        ref: (agentId: string) => ({
+          current: () =>
+            agentId === "ag_bridged_parent_fb"
+              ? { labels: { "paseo.parent-agent-id": "ag_conductor" } }
+              : { labels: {} },
+          setMetadata: async (meta: Record<string, unknown>) => {
+            setMetadataCalls.push({ agentId, meta });
+          },
+        }),
+      },
+    };
+
+    // 5a: metadata already has bridged task-id, payload lacks parentAgentId/labels -> ref fallback resolves ownerBot
+    const bridgedRes = await taskService.handleNativeCreateAgentAfter(
+      {
+        id: "ag_bridged_parent_fb",
+        title: "Bridged child",
+        workspaceId: "ws-no-owner",
+        metadata: { [TEAM_COLLAB_TASK_ID_META_KEY]: teamTask.task.taskId },
+      },
+      mockPaseo as never,
+    );
+    expect(bridgedRes).toEqual({
+      captured: true,
+      taskId: teamTask.task.taskId,
+      autoCreated: false,
+    });
+    expect(memoryStore.getTask(teamTask.task.taskId)?.status).toBe("in_progress");
+
+    // 5b: rejected explicitTaskId in metadata clears residual metadata with explicit null
+    const rejectedMetaRes = await taskService.handleNativeCreateAgentAfter(
+      {
+        id: "ag_forged_meta_cleanup",
+        title: "Forged meta child",
+        workspaceId: "ws-unverified",
+        metadata: { [TEAM_COLLAB_TASK_ID_META_KEY]: bobSecretTask.task.taskId },
+      },
+      mockPaseo as never,
+    );
+    expect(rejectedMetaRes).toEqual({ captured: false, taskId: null, autoCreated: false });
+    expect(setMetadataCalls).toContainEqual({
+      agentId: "ag_forged_meta_cleanup",
+      meta: { [TEAM_COLLAB_TASK_ID_META_KEY]: null },
+    });
+
+    // Unauthorized explicitTaskId coming only from labels (not agent.metadata) must NOT invoke setMetadata
+    setMetadataCalls.length = 0;
+    const rejectedLabelOnlyRes = await taskService.handleNativeCreateAgentAfter(
+      {
+        id: "ag_forged_label_only",
+        title: "Forged label-only child",
+        workspaceId: "ws-unverified",
+        labels: { [TEAM_COLLAB_TASK_ID_META_KEY]: bobSecretTask.task.taskId },
+      },
+      mockPaseo as never,
+    );
+    expect(rejectedLabelOnlyRes).toEqual({ captured: false, taskId: null, autoCreated: false });
+    expect(setMetadataCalls).toEqual([]);
   });
 });

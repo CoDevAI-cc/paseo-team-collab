@@ -3,6 +3,7 @@ import {
   BOT_TASK_DRIFT_IDLE_GRACE_MS,
   BOT_TASK_DRIFT_RUNNING_GRACE_MS,
   BOT_TASK_MAX_TREE_DEPTH,
+  BotTaskIdSchema,
   TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
   TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
   TEAM_COLLAB_TASK_ID_META_KEY,
@@ -98,17 +99,40 @@ export type TaskDispatchSender = (params: {
 
 const LIVE_AGENT_CACHE_TTL_MS = 2000;
 
-function pickTaskIdFromMetaAndLabels(metadata: unknown, labels: unknown): string | null {
-  if (metadata && typeof metadata === "object") {
-    const val = (metadata as Record<string, unknown>)[TEAM_COLLAB_TASK_ID_META_KEY];
-    if (typeof val === "string" && val.trim()) {
-      return val.trim();
+function parseValidBotTaskId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = BotTaskIdSchema.safeParse(trimmed);
+  return parsed.success ? parsed.data : null;
+}
+
+export function pickTaskIdFromMetaAndLabels(metadata: unknown, labels: unknown): string | null {
+  if (metadata && typeof metadata === "object" && !Array.isArray(metadata)) {
+    const parsedMeta = parseValidBotTaskId(
+      (metadata as Record<string, unknown>)[TEAM_COLLAB_TASK_ID_META_KEY],
+    );
+    if (parsedMeta) {
+      return parsedMeta;
     }
   }
-  if (labels && typeof labels === "object") {
-    const val = (labels as Record<string, unknown>)[TEAM_COLLAB_TASK_ID_META_KEY];
-    if (typeof val === "string" && val.trim()) {
-      return val.trim();
+  if (labels && typeof labels === "object" && !Array.isArray(labels)) {
+    const labelRec = labels as Record<string, unknown>;
+    const parsedExact = parseValidBotTaskId(labelRec[TEAM_COLLAB_TASK_ID_META_KEY]);
+    if (parsedExact) {
+      return parsedExact;
+    }
+    for (const [rawKey, rawVal] of Object.entries(labelRec)) {
+      const normalizedKey = rawKey
+        .trim()
+        .replace(/^["']+|["']+$/g, "")
+        .trim();
+      if (normalizedKey === TEAM_COLLAB_TASK_ID_META_KEY) {
+        const parsedQuoted = parseValidBotTaskId(rawVal);
+        if (parsedQuoted) {
+          return parsedQuoted;
+        }
+      }
     }
   }
   return null;
@@ -1119,6 +1143,81 @@ export class BotTaskService {
     return all;
   }
 
+  private cascadeTerminalToAutoCreatedDescendants(params: {
+    parent: BotTaskDbRow;
+    targetStatus: "done" | "cancelled";
+    liveMap: Map<string, LiveAgentMeta> | null;
+    nowMs: number;
+    actorId: string | null;
+  }): void {
+    const { parent, targetStatus, liveMap, nowMs, actorId } = params;
+    const visited = new Set<string>([parent.taskId]);
+    const queue: Array<{ taskId: string; depth: number }> = [{ taskId: parent.taskId, depth: 0 }];
+
+    for (let i = 0; i < queue.length; i += 1) {
+      const current = queue[i]!;
+      if (current.depth >= BOT_TASK_MAX_TREE_DEPTH) {
+        continue;
+      }
+      const children = this.memoryStore.listChildTasks(current.taskId);
+      const nextQueueIds: string[] = [];
+      const activeAutoCandidates: BotTaskDbRow[] = [];
+
+      for (const child of children) {
+        if (visited.has(child.taskId)) continue;
+        visited.add(child.taskId);
+        if (child.ownerBotId !== parent.ownerBotId) {
+          continue;
+        }
+        if (isBotTaskTerminalStatus(child.status)) {
+          nextQueueIds.push(child.taskId);
+          continue;
+        }
+        if (!child.autoCreated) {
+          continue;
+        }
+        if (isBotTaskActiveStatus(child.status)) {
+          activeAutoCandidates.push(child);
+        }
+      }
+
+      if (activeAutoCandidates.length > 0) {
+        const hydratedCandidates = this.hydrateTaskRecords({
+          rows: activeAutoCandidates,
+          liveMap,
+          nowMs,
+        });
+        for (const candidate of hydratedCandidates) {
+          const execLinks = candidate.executionSummary.links;
+          if (
+            execLinks.length > 0 &&
+            (liveMap === null ||
+              execLinks.some((l) => !isBotTaskLinkTerminalRuntimeStatus(l.runtimeStatus)))
+          ) {
+            continue;
+          }
+          const cascaded = this.memoryStore.updateTask(candidate.taskId, {
+            status: targetStatus,
+            eventActorKind: "system",
+            eventActorId: actorId,
+            eventSummary: `Cascaded ${targetStatus} from parent task ${parent.taskId}`,
+          });
+          this.emitTaskChange({
+            botIds: [cascaded.task.ownerBotId],
+            taskId: cascaded.task.taskId,
+            eventKind: "status_changed",
+            updatedAt: cascaded.task.updatedAt,
+          });
+          nextQueueIds.push(candidate.taskId);
+        }
+      }
+
+      for (const nextId of nextQueueIds) {
+        queue.push({ taskId: nextId, depth: current.depth + 1 });
+      }
+    }
+  }
+
   // ======================== Member RPC Operations ========================
 
   async listTasksForMember(params: {
@@ -1458,10 +1557,11 @@ export class BotTaskService {
     });
 
     const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
+    const nowMs = Date.now();
     const [task] = this.hydrateTaskRecords({
       rows: [updated.task],
       liveMap,
-      nowMs: Date.now(),
+      nowMs,
       canViewTask: (row) => this.isTaskVisibleToMember(row, actor),
     });
     if (
@@ -1494,6 +1594,18 @@ export class BotTaskService {
       eventKind,
       updatedAt: task!.updatedAt,
     });
+    if (
+      !isBotTaskTerminalStatus(updated.previousStatus) &&
+      (updated.task.status === "done" || updated.task.status === "cancelled")
+    ) {
+      this.cascadeTerminalToAutoCreatedDescendants({
+        parent: updated.task,
+        targetStatus: updated.task.status,
+        liveMap,
+        nowMs,
+        actorId: actor,
+      });
+    }
     return { ok: true, task: task! };
   }
 
@@ -1987,10 +2099,11 @@ export class BotTaskService {
     });
 
     const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
+    const nowMs = Date.now();
     const [task] = this.hydrateTaskRecords({
       rows: [updated.task],
       liveMap,
-      nowMs: Date.now(),
+      nowMs,
       canViewTask: (row) => this.canBotViewTask(params.callerBot, row),
     });
     if (
@@ -2023,6 +2136,18 @@ export class BotTaskService {
       eventKind,
       updatedAt: task!.updatedAt,
     });
+    if (
+      !isBotTaskTerminalStatus(updated.previousStatus) &&
+      (updated.task.status === "done" || updated.task.status === "cancelled")
+    ) {
+      this.cascadeTerminalToAutoCreatedDescendants({
+        parent: updated.task,
+        targetStatus: updated.task.status,
+        liveMap,
+        nowMs,
+        actorId: params.callerBot.id,
+      });
+    }
     return task!;
   }
 
@@ -2113,26 +2238,52 @@ export class BotTaskService {
         taskRow = found;
       }
     } else {
-      const rawTitle =
-        params.requestedTitle?.trim() ||
-        params.promptPreview.replace(/\s+/g, " ").trim().slice(0, 80) ||
-        `Dispatch ${params.targetAgentId.slice(0, 12)}`;
-      taskRow = this.memoryStore.createTask({
-        title: rawTitle,
-        summary: params.promptPreview.slice(0, 1000),
-        status: "in_progress",
-        priority: "normal",
-        ownerBotId: params.bot.id,
-        requesterKind: "bot",
-        requesterId: `bot:${params.bot.id}`,
-        sourceThreadId: params.sourceThreadId,
-        autoCreated: true,
-        autoCreateSource: "dispatch",
-        eventActorKind: "system",
-        eventActorId: params.bot.id,
-        eventSummary: `Auto-created from bot_dispatch_agent (${params.dispatchId})`,
-      });
-      autoCreated = true;
+      const existingLinkedIds = this.memoryStore.findTaskIdsByLink("agent", params.targetAgentId);
+      const reusableCandidates = this.memoryStore
+        .getTasksByIds(existingLinkedIds)
+        .filter((t) => t.ownerBotId === params.bot.id && isBotTaskActiveStatus(t.status))
+        .sort((a, b) => {
+          if (a.autoCreated !== b.autoCreated) {
+            return a.autoCreated ? 1 : -1;
+          }
+          const updatedCmp = b.updatedAt.localeCompare(a.updatedAt);
+          if (updatedCmp !== 0) return updatedCmp;
+          return b.createdAt.localeCompare(a.createdAt);
+        });
+      const reused = reusableCandidates[0] ?? null;
+      if (reused) {
+        if (reused.status === "pending" || reused.status === "waiting") {
+          taskRow = this.memoryStore.updateTask(reused.taskId, {
+            status: "in_progress",
+            eventActorKind: "bot",
+            eventActorId: params.bot.id,
+            eventSummary: `Started task via dispatch ${params.dispatchId}`,
+          }).task;
+        } else {
+          taskRow = reused;
+        }
+      } else {
+        const rawTitle =
+          params.requestedTitle?.trim() ||
+          params.promptPreview.replace(/\s+/g, " ").trim().slice(0, 80) ||
+          `Dispatch ${params.targetAgentId.slice(0, 12)}`;
+        taskRow = this.memoryStore.createTask({
+          title: rawTitle,
+          summary: params.promptPreview.slice(0, 1000),
+          status: "in_progress",
+          priority: "normal",
+          ownerBotId: params.bot.id,
+          requesterKind: "bot",
+          requesterId: `bot:${params.bot.id}`,
+          sourceThreadId: params.sourceThreadId,
+          autoCreated: true,
+          autoCreateSource: "dispatch",
+          eventActorKind: "system",
+          eventActorId: params.bot.id,
+          eventSummary: `Auto-created from bot_dispatch_agent (${params.dispatchId})`,
+        });
+        autoCreated = true;
+      }
     }
 
     this.memoryStore.setBotDispatchTaskId(params.dispatchId, taskRow.taskId);
@@ -2456,10 +2607,40 @@ export class BotTaskService {
       };
     }
 
-    const parentAgentId =
+    const activePaseo = paseo ?? this.getPaseo?.();
+    let explicitTaskId = pickTaskIdFromMetaAndLabels(agent.metadata, agent.labels);
+    const payloadParentAgentId =
       agent.parentAgentId?.trim() ||
       (typeof agent.labels?.["paseo.parent-agent-id"] === "string"
         ? agent.labels["paseo.parent-agent-id"].trim()
+        : "") ||
+      "";
+    let fallbackLabels: Record<string, unknown> | null = null;
+    if ((!explicitTaskId || !payloadParentAgentId) && activePaseo?.agents?.ref) {
+      try {
+        const handle = activePaseo.agents.ref(agent.id) as {
+          current?: () => { labels?: unknown } | null | undefined;
+        } | null;
+        const rawFallbackLabels = handle?.current?.()?.labels ?? null;
+        if (
+          rawFallbackLabels &&
+          typeof rawFallbackLabels === "object" &&
+          !Array.isArray(rawFallbackLabels)
+        ) {
+          fallbackLabels = rawFallbackLabels as Record<string, unknown>;
+          if (!explicitTaskId) {
+            explicitTaskId = pickTaskIdFromMetaAndLabels(null, fallbackLabels);
+          }
+        }
+      } catch {
+        // Non-blocking fallback: ignore ref/current errors
+      }
+    }
+
+    const parentAgentId =
+      payloadParentAgentId ||
+      (typeof fallbackLabels?.["paseo.parent-agent-id"] === "string"
+        ? fallbackLabels["paseo.parent-agent-id"].trim()
         : "") ||
       null;
     const parentThread = parentAgentId ? this.memoryStore.getThreadByAgentId(parentAgentId) : null;
@@ -2471,7 +2652,6 @@ export class BotTaskService {
       : null;
 
     const ownerBotId = parentThread?.botId ?? parentLinkedTask?.ownerBotId ?? null;
-    const explicitTaskId = pickTaskIdFromMetaAndLabels(agent.metadata, agent.labels);
 
     const wsKey = agent.workspaceId?.trim() || "";
     if (
@@ -2487,7 +2667,6 @@ export class BotTaskService {
       return { captured: false, taskId: null, autoCreated: false };
     }
 
-    const activePaseo = paseo ?? this.getPaseo?.();
     const ownerBot = ownerBotId ? this.botStore.getBot(ownerBotId) : null;
     let taskRow: BotTaskDbRow | null = null;
     let autoCreated = false;
@@ -2548,6 +2727,34 @@ export class BotTaskService {
       }
     }
 
+    if (!taskRow && !explicitTaskId && ownerBot) {
+      const cleanWorkspaceId = agent.workspaceId?.trim() || "";
+      if (cleanWorkspaceId && !cleanWorkspaceId.startsWith("bot:")) {
+        const wsTaskIds = this.memoryStore.findTaskIdsByLink("workspace", cleanWorkspaceId);
+        const activeWsTasks = this.memoryStore
+          .getTasksByIds(wsTaskIds)
+          .filter((t) => t.ownerBotId === ownerBot.id && isBotTaskActiveStatus(t.status));
+        const manualActive = activeWsTasks.filter((t) => !t.autoCreated);
+        let matchedWsTask: BotTaskDbRow | null = null;
+        if (manualActive.length === 1) {
+          matchedWsTask = manualActive[0]!;
+        } else if (manualActive.length === 0 && activeWsTasks.length === 1) {
+          matchedWsTask = activeWsTasks[0]!;
+        }
+        if (matchedWsTask) {
+          taskRow =
+            matchedWsTask.status === "pending"
+              ? this.memoryStore.updateTask(matchedWsTask.taskId, {
+                  status: "in_progress",
+                  eventActorKind: "hook",
+                  eventActorId: agent.id,
+                  eventSummary: `Bound native create_agent child ${agent.id}`,
+                }).task
+              : matchedWsTask;
+        }
+      }
+    }
+
     if (!taskRow && ownerBot) {
       let autoParentTaskId = parentLinkedTask?.taskId ?? null;
       if (
@@ -2578,6 +2785,22 @@ export class BotTaskService {
     }
 
     if (!taskRow) {
+      if (
+        explicitTaskId &&
+        agent.metadata?.[TEAM_COLLAB_TASK_ID_META_KEY] != null &&
+        activePaseo?.agents?.ref
+      ) {
+        try {
+          const handle = activePaseo.agents.ref(agent.id) as {
+            setMetadata?: (meta: Record<string, unknown>) => Promise<unknown>;
+          } | null;
+          if (typeof handle?.setMetadata === "function") {
+            await handle.setMetadata({ [TEAM_COLLAB_TASK_ID_META_KEY]: null }).catch(() => {});
+          }
+        } catch {
+          // Best-effort cleanup: ignore setMetadata errors
+        }
+      }
       return { captured: false, taskId: null, autoCreated: false };
     }
 
