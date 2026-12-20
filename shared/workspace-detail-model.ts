@@ -613,7 +613,8 @@ export function buildWorkspaceDetailModel(
     const detailIssues = inlineShowsIssues
       ? item.linkedIssues.slice(MAX_INLINE_ISSUE_CHIPS)
       : item.linkedIssues;
-    for (const issue of detailIssues) {
+    // Hermes disables ES6BlockScoping by default; use .forEach so deferred onPress callbacks get per-iteration closure slots.
+    detailIssues.forEach((issue) => {
       if (issue.url && onOpenUrl) {
         const issueUrl = issue.url;
         linkItems.push({
@@ -625,7 +626,7 @@ export function buildWorkspaceDetailModel(
       } else {
         plainIssueLabels.push(issue.label);
       }
-    }
+    });
   }
 
   if (linkItems.length > 0 || plainIssueLabels.length > 0) {
@@ -641,7 +642,8 @@ export function buildWorkspaceDetailModel(
   if (item.servicePorts && item.servicePorts.length > 0) {
     const portLinks: WorkspaceDetailInlineLink[] = [];
     const plainPortTexts: string[] = [];
-    for (const svc of item.servicePorts) {
+    // Hermes disables ES6BlockScoping by default; use .forEach so deferred onPress callbacks get per-iteration closure slots.
+    item.servicePorts.forEach((svc) => {
       let stText = t("sidebarRow.detailPortRunning");
       let portColor = colors.foreground;
       if (svc.status === "healthy") {
@@ -664,7 +666,7 @@ export function buildWorkspaceDetailModel(
       } else {
         plainPortTexts.push(label);
       }
-    }
+    });
 
     rows.push({
       id: "ports",

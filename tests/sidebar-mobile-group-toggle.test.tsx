@@ -463,4 +463,21 @@ describe("iOS sidebar group toggle regression", () => {
     expect(block).toContain("candidateHostIds.forEach(");
     expect(block).not.toMatch(/for\s*\(\s*const\s+hostId\s+of\s+candidateHostIds\s*\)/);
   });
+
+  it("uses per-iteration function scopes (forEach) for detail issue and port onPress callbacks in workspace-detail-model.ts", () => {
+    const sourceText = readFileSync(
+      path.join(repoRoot, "shared/workspace-detail-model.ts"),
+      "utf8",
+    );
+    const start = sourceText.indexOf("// 3e. Links (PR delta + hidden/overflow issues)");
+    expect(start).toBeGreaterThan(-1);
+    const end = sourceText.indexOf("// 3g. Workspace note (full text when present)", start);
+    expect(end).toBeGreaterThan(start);
+    const block = sourceText.slice(start, end);
+
+    expect(block).toContain("detailIssues.forEach(");
+    expect(block).not.toMatch(/for\s*\(\s*const\s+issue\s+of\s+detailIssues\s*\)/);
+    expect(block).toContain("item.servicePorts.forEach(");
+    expect(block).not.toMatch(/for\s*\(\s*const\s+svc\s+of\s+item\.servicePorts\s*\)/);
+  });
 });
