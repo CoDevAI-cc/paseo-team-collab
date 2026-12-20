@@ -291,7 +291,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       name: "bot_manage_schedule",
       title: "Manage Bot Recurring Schedules",
       description:
-        "List, create/update, pause, resume, or delete this bot's Team Collab schedules. Prefer this over Paseo create_heartbeat/create_schedule so runs respect bot budget, quiet hours, and rate limits.",
+        "List, create/update, pause, resume, or delete this bot's Team Collab schedules. Prefer this over Paseo create_heartbeat/create_schedule so runs respect bot budget, quiet hours, and rate limits. Optional notifyMemberIds and notifySeverity automatically notify teammates when a scheduled run finishes.",
       input: z.object({
         action: z.enum(["list", "upsert", "delete", "pause", "resume"]),
         scheduleId: z.string().trim().min(1).max(64).optional(),
@@ -304,6 +304,8 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         quietHoursStart: z.string().trim().min(1).max(10).optional(),
         quietHoursEnd: z.string().trim().min(1).max(10).optional(),
         threadMode: z.enum(["primary", "dedicated"]).optional(),
+        notifyMemberIds: z.array(z.string().trim().min(1).max(64)).max(20).nullable().optional(),
+        notifySeverity: z.enum(["info", "warning", "urgent"]).optional(),
         enabled: z.boolean().optional(),
         confirmed: z.boolean().default(false),
       }),
@@ -384,6 +386,16 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               isError: true,
             };
           }
+          let resolvedNotifyMemberIds = existing?.notifyMemberIds;
+          if (input.notifyMemberIds === null) {
+            resolvedNotifyMemberIds = undefined;
+          } else if (input.notifyMemberIds !== undefined) {
+            const normalized = Array.from(
+              new Set(input.notifyMemberIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+            ).slice(0, 20);
+            resolvedNotifyMemberIds = normalized.length > 0 ? normalized : undefined;
+          }
+          const resolvedNotifySeverity = input.notifySeverity ?? existing?.notifySeverity;
           const candidate: Record<string, unknown> = {
             id: resolvedId,
             name: input.label?.trim() || existing?.name || "Scheduled Check",
@@ -399,6 +411,10 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               ? { quietHoursEnd: input.quietHoursEnd?.trim() || existing?.quietHoursEnd }
               : {}),
             threadMode: input.threadMode ?? existing?.threadMode ?? "dedicated",
+            ...(resolvedNotifyMemberIds && resolvedNotifyMemberIds.length > 0
+              ? { notifyMemberIds: resolvedNotifyMemberIds }
+              : {}),
+            ...(resolvedNotifySeverity ? { notifySeverity: resolvedNotifySeverity } : {}),
             enabled: input.enabled ?? existing?.enabled ?? true,
           };
           const parsed = BotScheduleSchema.safeParse(candidate);

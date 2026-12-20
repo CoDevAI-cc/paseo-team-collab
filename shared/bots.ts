@@ -222,6 +222,9 @@ const HHMM_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
 export const BotScheduleThreadModeSchema = z.enum(["primary", "dedicated"]);
 export type BotScheduleThreadMode = z.infer<typeof BotScheduleThreadModeSchema>;
 
+export const BotScheduleNotifySeveritySchema = z.enum(["info", "warning", "urgent"]);
+export type BotScheduleNotifySeverity = z.infer<typeof BotScheduleNotifySeveritySchema>;
+
 export const BotScheduleSchema = z.object({
   id: BotIdSchema,
   name: z.string().trim().min(1).max(80),
@@ -233,6 +236,12 @@ export const BotScheduleSchema = z.object({
   quietHoursStart: z.string().trim().regex(HHMM_REGEX).optional(),
   quietHoursEnd: z.string().trim().regex(HHMM_REGEX).optional(),
   threadMode: BotScheduleThreadModeSchema.catch("dedicated").optional(),
+  notifyMemberIds: z
+    .array(z.string().trim().min(1).max(64))
+    .max(20)
+    .catch(() => [])
+    .optional(),
+  notifySeverity: BotScheduleNotifySeveritySchema.catch("info").optional(),
   enabled: z.boolean().catch(true).default(true),
 });
 export type BotSchedule = z.infer<typeof BotScheduleSchema>;
@@ -2926,6 +2935,8 @@ export function buildDefaultLearningSchedule(
     intervalMinutes: 1440,
     cronExpr: "0 23 * * 1-5",
     threadMode: "dedicated",
+    notifyMemberIds: [],
+    notifySeverity: "info",
     enabled: true,
     prompt: [
       `Run a focused periodic learning cycle (v${BOT_LEARNING_PROMPT_VERSION}) for bot '${bot.name}' (${bot.id}).`,
