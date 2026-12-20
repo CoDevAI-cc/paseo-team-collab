@@ -1026,6 +1026,7 @@ export class BotRuntime {
     allowedReasons: readonly BotThreadArchivedReason[];
     mode: "explicit" | "system";
     probeOnly?: boolean;
+    skipProbe?: boolean;
     paseo?: PaseoApi | null;
     nowIso?: string;
   }): Promise<{
@@ -1070,29 +1071,34 @@ export class BotRuntime {
         continue;
       }
 
-      const refreshState = await this.inspectManagedAgentRefreshState(thread.agentId, params.paseo);
-      if (refreshState.probeStatus === "confirmed_dead") {
-        this.handleManagedAgentArchived(thread.agentId, refreshState.archivedAt ?? nowIso);
-        paseoArchivedThreadIds.push(thread.threadId);
-        if (params.mode === "explicit") {
-          throw new Error(
-            `Cannot reopen thread '${thread.threadId}' because its underlying Paseo agent was archived; open a new thread instead.`,
-          );
-        }
-        continue;
-      }
-      if (refreshState.probeStatus !== "confirmed_alive") {
-        // Never flip archived_reason to paseo_archived on unavailable/transient probe errors.
-        const detail = refreshState.errorMessage ?? refreshState.probeStatus;
-        if (params.mode === "explicit") {
-          throw new Error(
-            `Unable to verify Paseo agent status for thread '${thread.threadId}' right now (${detail}); please retry.`,
-          );
-        }
-        console.warn(
-          `[TeamCollab] Skipping automatic reopen of thread '${thread.threadId}' because agent probe returned '${refreshState.probeStatus}': ${detail}`,
+      if (params.skipProbe !== true) {
+        const refreshState = await this.inspectManagedAgentRefreshState(
+          thread.agentId,
+          params.paseo,
         );
-        continue;
+        if (refreshState.probeStatus === "confirmed_dead") {
+          this.handleManagedAgentArchived(thread.agentId, refreshState.archivedAt ?? nowIso);
+          paseoArchivedThreadIds.push(thread.threadId);
+          if (params.mode === "explicit") {
+            throw new Error(
+              `Cannot reopen thread '${thread.threadId}' because its underlying Paseo agent was archived; open a new thread instead.`,
+            );
+          }
+          continue;
+        }
+        if (refreshState.probeStatus !== "confirmed_alive") {
+          // Never flip archived_reason to paseo_archived on unavailable/transient probe errors.
+          const detail = refreshState.errorMessage ?? refreshState.probeStatus;
+          if (params.mode === "explicit") {
+            throw new Error(
+              `Unable to verify Paseo agent status for thread '${thread.threadId}' right now (${detail}); please retry.`,
+            );
+          }
+          console.warn(
+            `[TeamCollab] Skipping automatic reopen of thread '${thread.threadId}' because agent probe returned '${refreshState.probeStatus}': ${detail}`,
+          );
+          continue;
+        }
       }
 
       if (params.probeOnly === true) {

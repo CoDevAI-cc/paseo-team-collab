@@ -952,5 +952,73 @@ describe("Team Bots Phase 3: BotGraphService", () => {
     expect(afterDeleteJson).not.toContain("thr_flow_priv");
     expect(afterDeleteJson).not.toContain("Bob Secret Thread");
     expect(flowAfterDelete.tasks[0]?.links.some((l) => l.targetId === "thr_flow_priv")).toBe(false);
+
+    // R2-L2: thread link pointing to a visible team thread but carrying an invisible private bot workspaceId is filtered out of BOTH links and linkedThreads
+    const bobPrivWsBot = makeBotDefinition({
+      id: "bot-bob-priv-ws",
+      name: "Bob WS Bot",
+      scope: "personal",
+      ownerMemberId: "bob",
+      teamSlug: null,
+      primaryAgentId: "ag_bob_priv_ws",
+    });
+    botStore.upsertBot(bobPrivWsBot);
+    memoryStore.upsertThread({
+      threadId: "thr_flow_ws_hidden",
+      botId: teamBot.id,
+      agentId: "ag_flow_ws_hidden",
+      title: "Team Thread On Private WS",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+    });
+    memoryStore.addTaskLink({
+      taskId: root.taskId,
+      kind: "thread",
+      targetId: "thr_flow_ws_hidden",
+      hostId: "mac-studio-01",
+      workspaceId: "ws_bob_priv",
+      targetBotId: teamBot.id,
+      relation: "observes",
+      label: "Team Thread On Private WS",
+      actorKind: "member",
+      actorId: "alice",
+    });
+    const graphWithWs = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [
+        {
+          id: "ws_bob_priv",
+          name: "bob-private-ws",
+          metadata: {
+            "team-collab.owner": {
+              id: bobPrivWsBot.id,
+              name: bobPrivWsBot.name,
+              email: "bot@acme.example",
+              kind: "bot",
+              assignedAt: ts,
+            },
+          },
+        },
+      ],
+    });
+    const wsFilteredFlow = await graphWithWs.getTaskFlow({
+      actorMemberId: "alice",
+      rootTaskId: root.taskId,
+    });
+    const wsNode = wsFilteredFlow.tasks[0]!;
+    expect(wsNode.sourceThreadId).toBe("thr_flow_ready");
+    expect(wsNode.links.some((l) => l.targetId === "thr_flow_ws_hidden")).toBe(false);
+    expect(wsNode.linkedThreads?.some((t) => t.threadId === "thr_flow_ws_hidden")).toBe(false);
+    expect(wsNode.linkedThreads?.map((t) => t.threadId)).toEqual([
+      "thr_flow_ready",
+      "thr_flow_arch",
+    ]);
   });
 });

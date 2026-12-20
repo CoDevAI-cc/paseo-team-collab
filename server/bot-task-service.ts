@@ -127,6 +127,7 @@ export type TaskThreadReopener = (params: {
   allowedReasons: readonly BotThreadArchivedReason[];
   mode: "explicit" | "system";
   probeOnly?: boolean;
+  skipProbe?: boolean;
   paseo?: PaseoApi | null;
 }) => Promise<{
   reopenedThreadIds: string[];
@@ -239,13 +240,22 @@ export class BotTaskService {
     canViewThreadBot: (botId: string) => boolean,
   ): BotTaskEvent[] {
     if (events.length === 0) return [];
-    const threadRefPattern = /\b(thread:|thread -> )([^\s,;]+)/g;
+    const linkedThreadPattern = /^(Linked thread:)([^\s,;]+)/;
+    const updatedThreadPattern = /\b(thread -> )([^\s,;]+)/g;
     const referencedIds = new Set<string>();
     for (const ev of events) {
-      for (const match of ev.summary.matchAll(threadRefPattern)) {
-        const tid = match[2];
+      if (ev.eventKind === "linked") {
+        const match = linkedThreadPattern.exec(ev.summary);
+        const tid = match?.[2];
         if (tid && tid !== "none") {
           referencedIds.add(tid);
+        }
+      } else if (ev.summary.startsWith("Updated task: ")) {
+        for (const match of ev.summary.matchAll(updatedThreadPattern)) {
+          const tid = match[2];
+          if (tid && tid !== "none") {
+            referencedIds.add(tid);
+          }
         }
       }
     }
@@ -268,11 +278,18 @@ export class BotTaskService {
       return Boolean(linkedBotId) && canViewThreadBot(linkedBotId!);
     };
     return events.map((ev) => {
-      const nextSummary = ev.summary.replace(
-        threadRefPattern,
-        (full, prefix: string, tid: string) =>
+      let nextSummary = ev.summary;
+      if (ev.eventKind === "linked") {
+        nextSummary = ev.summary.replace(linkedThreadPattern, (full, prefix: string, tid: string) =>
           tid === "none" || isThreadIdVisible(tid) ? full : `${prefix}[hidden]`,
-      );
+        );
+      } else if (ev.summary.startsWith("Updated task: ")) {
+        nextSummary = ev.summary.replace(
+          updatedThreadPattern,
+          (full, prefix: string, tid: string) =>
+            tid === "none" || isThreadIdVisible(tid) ? full : `${prefix}[hidden]`,
+        );
+      }
       return nextSummary === ev.summary ? ev : { ...ev, summary: nextSummary };
     });
   }
@@ -419,21 +436,6 @@ export class BotTaskService {
     return this.makeMemberThreadBotViewer(actorMemberId);
   }
 
-  buildVisibleTaskThreadBriefsForGraph(params: {
-    rows: readonly BotTaskDbRow[];
-    linksMap: ReadonlyMap<string, readonly BotTaskLink[]>;
-    actorMemberId?: string | null;
-  }): Map<
-    string,
-    { sourceThread: BotTaskThreadBrief | null; linkedThreads: BotTaskThreadBrief[] }
-  > {
-    return this.resolveThreadBriefsForTasks({
-      rows: params.rows,
-      linksMap: params.linksMap,
-      canViewThreadBot: this.makeMemberThreadBotViewer(params.actorMemberId),
-    });
-  }
-
   private async validateSourceThreadBindingBeforeWrite(params: {
     threadId: string;
     expectedBotId: string;
@@ -538,6 +540,7 @@ export class BotTaskService {
       expectedBotId: params.expectedBotId,
       allowedReasons: ["tasks_completed", "user", "auto_stale"],
       mode: "explicit",
+      skipProbe: true,
       paseo: params.paseo,
     });
     return res.reopenedBotIds;

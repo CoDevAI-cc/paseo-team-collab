@@ -4991,6 +4991,44 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(probeRes.reopenedThreadIds).toEqual([]);
     expect(memoryStore.getThread("thr_l1_soft")?.archivedAt).toBeTruthy();
 
+    // R2-M1: skipProbe: true reopens soft-archived thread without calling refresh(), while still refusing paseo_archived
+    let skipRefreshCalls = 0;
+    const throwingRefreshPaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => {
+            skipRefreshCalls += 1;
+            throw new Error("should not be called when skipProbe is true");
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const skipRes = await runtime.reopenThreadIfSoftArchived({
+      threadIds: ["thr_l1_soft"],
+      expectedBotId: teamBot.id,
+      allowedReasons: ["tasks_completed", "user", "auto_stale"],
+      mode: "explicit",
+      skipProbe: true,
+      paseo: throwingRefreshPaseo,
+    });
+    expect(skipRefreshCalls).toBe(0);
+    expect(skipRes.reopenedThreadIds).toEqual(["thr_l1_soft"]);
+    expect(memoryStore.getThread("thr_l1_soft")?.archivedAt).toBeNull();
+
+    memoryStore.setThreadArchived("thr_l1_soft", true, "paseo_archived", ts);
+    await expect(
+      runtime.reopenThreadIfSoftArchived({
+        threadIds: ["thr_l1_soft"],
+        expectedBotId: teamBot.id,
+        allowedReasons: ["tasks_completed", "user", "auto_stale"],
+        mode: "explicit",
+        skipProbe: true,
+        paseo: throwingRefreshPaseo,
+      }),
+    ).rejects.toThrow(/paseo agent was archived/i);
+    expect(skipRefreshCalls).toBe(0);
+    memoryStore.setThreadArchived("thr_l1_soft", true, "tasks_completed", ts);
+
     // L1: transient error leaves archivedReason intact & throws retryably
     const transientPaseo = {
       agents: {

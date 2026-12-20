@@ -3184,28 +3184,32 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       allowedReasons: readonly string[];
       mode: "explicit" | "system";
       probeOnly: boolean;
+      skipProbe: boolean;
     }> = [];
-    taskService.setThreadReopener(async ({ threadIds, allowedReasons, mode, probeOnly }) => {
-      reopenCalls.push({
-        threadIds: [...threadIds],
-        allowedReasons: [...allowedReasons],
-        mode,
-        probeOnly: Boolean(probeOnly),
-      });
-      if (probeOnly) {
-        return { reopenedThreadIds: [], reopenedBotIds: [], paseoArchivedThreadIds: [] };
-      }
-      const reopenedThreadIds: string[] = [];
-      const reopenedBotIds: string[] = [];
-      for (const tid of threadIds) {
-        const res = memoryStore.reopenSoftArchivedThread(tid, { allowedReasons });
-        if (res.reopened && res.thread) {
-          reopenedThreadIds.push(tid);
-          reopenedBotIds.push(res.thread.botId);
+    taskService.setThreadReopener(
+      async ({ threadIds, allowedReasons, mode, probeOnly, skipProbe }) => {
+        reopenCalls.push({
+          threadIds: [...threadIds],
+          allowedReasons: [...allowedReasons],
+          mode,
+          probeOnly: Boolean(probeOnly),
+          skipProbe: Boolean(skipProbe),
+        });
+        if (probeOnly) {
+          return { reopenedThreadIds: [], reopenedBotIds: [], paseoArchivedThreadIds: [] };
         }
-      }
-      return { reopenedThreadIds, reopenedBotIds, paseoArchivedThreadIds: [] };
-    });
+        const reopenedThreadIds: string[] = [];
+        const reopenedBotIds: string[] = [];
+        for (const tid of threadIds) {
+          const res = memoryStore.reopenSoftArchivedThread(tid, { allowedReasons });
+          if (res.reopened && res.thread) {
+            reopenedThreadIds.push(tid);
+            reopenedBotIds.push(res.thread.botId);
+          }
+        }
+        return { reopenedThreadIds, reopenedBotIds, paseoArchivedThreadIds: [] };
+      },
+    );
 
     // Create bound to thr_old
     const created = await taskService.createTaskForMember({
@@ -3257,7 +3261,10 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       sourceThreadId: "thr_user_arch",
     });
     expect(boundArch.task.sourceThreadId).toBe("thr_user_arch");
-    expect(reopenCalls.map((c) => c.probeOnly)).toEqual([true, false]);
+    expect(reopenCalls.map((c) => ({ probeOnly: c.probeOnly, skipProbe: c.skipProbe }))).toEqual([
+      { probeOnly: true, skipProbe: false },
+      { probeOnly: false, skipProbe: true },
+    ]);
     expect(reopenCalls[0]?.mode).toBe("explicit");
     expect(reopenCalls[1]?.mode).toBe("explicit");
     expect(memoryStore.getThread("thr_user_arch")?.archivedAt).toBeNull();
@@ -3821,5 +3828,116 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       parentTaskId: ancTask.taskId,
     });
     expect(memoryStore.getThread("thr_l2_anc")?.archivedAt).toBeNull();
+  });
+
+  it("R2-M1 & R2-L1: skips duplicate post-write refresh() probe and narrows event redaction to structured thread summaries", async () => {
+    const ts = "2026-12-18T00:00:00.000Z";
+    const bobPriv = makeBot({
+      id: "bob-priv-r2",
+      name: "Bob Private R2",
+      scope: "personal",
+      ownerMemberId: "bob",
+      teamSlug: null,
+      primaryAgentId: "ag_bob_r2",
+    });
+    botStore.upsertBot(bobPriv);
+    memoryStore.upsertThread({
+      threadId: "thr_bob_priv_r2",
+      botId: bobPriv.id,
+      agentId: "ag_bob_priv_r2",
+      title: "Bob Secret R2 Thread",
+      isPrimary: true,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "bob",
+      createdAt: ts,
+      lastActivityAt: ts,
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_r2_soft",
+      botId: teamBot.id,
+      agentId: "ag_r2_soft",
+      title: "R2 Soft Archived",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "tasks_completed",
+    });
+
+    // R2-M1: refresh() succeeds on call #1 (pre-write probe) and throws transient error if called a 2nd time
+    let refreshCalls = 0;
+    const emitted: string[] = [];
+    taskService.setOnTaskChange((ev) => {
+      emitted.push(ev.eventKind);
+    });
+    taskService.setThreadReopener(async ({ threadIds, allowedReasons, probeOnly, skipProbe }) => {
+      if (!skipProbe) {
+        refreshCalls += 1;
+        if (refreshCalls > 1) {
+          throw new Error("Transient disconnect on duplicate refresh");
+        }
+      }
+      if (probeOnly) {
+        return { reopenedThreadIds: [], reopenedBotIds: [], paseoArchivedThreadIds: [] };
+      }
+      const reopenedThreadIds: string[] = [];
+      const reopenedBotIds: string[] = [];
+      for (const tid of threadIds) {
+        const res = memoryStore.reopenSoftArchivedThread(tid, { allowedReasons });
+        if (res.reopened && res.thread) {
+          reopenedThreadIds.push(tid);
+          reopenedBotIds.push(res.thread.botId);
+        }
+      }
+      return { reopenedThreadIds, reopenedBotIds, paseoArchivedThreadIds: [] };
+    });
+
+    const literalTask = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: teamBot.id,
+      title: "Investigate thread:deadlock and thread -> worker",
+      sourceThreadId: "thr_r2_soft",
+      status: "pending",
+    });
+    expect(refreshCalls).toBe(1);
+    expect(memoryStore.getThread("thr_r2_soft")?.archivedAt).toBeNull();
+    expect(emitted).toContain("created");
+
+    // R2-L1: attach invisible private thread link + structured thread update event
+    memoryStore.addTaskLink({
+      taskId: literalTask.task.taskId,
+      kind: "thread",
+      targetId: "thr_bob_priv_r2",
+      hostId: "mac-studio-01",
+      targetBotId: bobPriv.id,
+      relation: "observes",
+      label: "Bob Secret R2 Thread",
+      actorKind: "member",
+      actorId: "bob",
+    });
+    memoryStore.updateTask(literalTask.task.taskId, {
+      sourceThreadId: "thr_bob_priv_r2",
+      eventActorKind: "member",
+      eventActorId: "bob",
+    });
+
+    const aliceDetail = await taskService.getTaskForMember({
+      actorMemberId: "alice",
+      taskId: literalTask.task.taskId,
+    });
+    const events = aliceDetail.detail?.events ?? [];
+    expect(events.find((e) => e.eventKind === "created")?.summary).toContain(
+      "Investigate thread:deadlock and thread -> worker",
+    );
+    expect(events.find((e) => e.eventKind === "linked")?.summary).toBe("Linked thread:[hidden]");
+    expect(
+      events.find((e) => e.eventKind === "updated" && e.summary.startsWith("Updated task: "))
+        ?.summary,
+    ).toBe("Updated task: thread -> [hidden]");
+    expect(JSON.stringify(aliceDetail)).not.toContain("thr_bob_priv_r2");
   });
 });

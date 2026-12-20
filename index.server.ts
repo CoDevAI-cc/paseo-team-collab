@@ -1010,13 +1010,14 @@ export default function contribute(
       ),
   );
   botTaskService.setThreadReopener(
-    ({ threadIds, expectedBotId, allowedReasons, mode, probeOnly, paseo }) =>
+    ({ threadIds, expectedBotId, allowedReasons, mode, probeOnly, skipProbe, paseo }) =>
       botRuntime.reopenThreadIfSoftArchived({
         threadIds,
         expectedBotId,
         allowedReasons,
         mode,
         probeOnly,
+        skipProbe,
         paseo: (paseo ?? latestPaseo) as PluginHookContext["paseo"],
       }),
   );
