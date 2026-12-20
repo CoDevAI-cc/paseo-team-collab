@@ -84,6 +84,30 @@ import { BotStore, normalizeArchiveMemoryRelPath } from "./bot-store.js";
 
 export type BotDispatchStatus = "running" | "completed" | "failed" | "aborted" | "closed";
 
+export type BotScheduleRunExecutionStatus =
+  | "queued"
+  | "completed"
+  | "failed"
+  | "needs_input"
+  | "waiting_permission"
+  | "canceled";
+
+export interface BotScheduleRunExecutionRecord {
+  runId: string;
+  botId: string;
+  scheduleId: string;
+  scheduleName: string;
+  source: BotTriggerSource;
+  threadId: string | null;
+  threadTitle: string | null;
+  agentId: string | null;
+  status: BotScheduleRunExecutionStatus;
+  notifiedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  settledAt: string | null;
+}
+
 export interface BotDispatchRecord {
   dispatchId: string;
   sourceBotId: string;
@@ -504,6 +528,27 @@ export class BotMemoryStore {
       );
       CREATE INDEX IF NOT EXISTS idx_bot_trigger_runs_bot_created
         ON bot_trigger_runs(bot_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS bot_schedule_runs (
+        run_id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL,
+        schedule_id TEXT NOT NULL,
+        schedule_name TEXT NOT NULL,
+        source TEXT NOT NULL,
+        thread_id TEXT,
+        thread_title TEXT,
+        agent_id TEXT,
+        status TEXT NOT NULL,
+        notified_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        settled_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_schedule_runs_agent_active
+        ON bot_schedule_runs(agent_id, settled_at, created_at ASC)
+        WHERE agent_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_schedule_runs_bot_created
+        ON bot_schedule_runs(bot_id, created_at DESC);
 
       CREATE TABLE IF NOT EXISTS bot_delegations (
         delegation_id TEXT PRIMARY KEY,
@@ -1745,6 +1790,7 @@ export class BotMemoryStore {
       this.db.prepare(`DELETE FROM bot_threads WHERE bot_id = ?`).run(botId);
       this.db.prepare(`DELETE FROM bot_memory_docs WHERE bot_id = ?`).run(botId);
       this.db.prepare(`DELETE FROM bot_trigger_runs WHERE bot_id = ?`).run(botId);
+      this.db.prepare(`DELETE FROM bot_schedule_runs WHERE bot_id = ?`).run(botId);
       this.db.prepare(`DELETE FROM bot_evolution_proposals WHERE bot_id = ?`).run(botId);
       this.db.prepare(`DELETE FROM bot_delegations WHERE bot_id = ?`).run(botId);
       this.db.prepare(`DELETE FROM bot_dispatches WHERE source_bot_id = ?`).run(botId);
@@ -2132,6 +2178,204 @@ export class BotMemoryStore {
     this.db
       .prepare(`UPDATE bot_trigger_runs SET task_id = ? WHERE run_id = ?`)
       .run(taskId?.trim() || null, runId.trim());
+  }
+
+  private mapScheduleRunRow(row: Record<string, unknown>): BotScheduleRunExecutionRecord {
+    const statusRaw = String(row.status ?? "queued");
+    const status: BotScheduleRunExecutionStatus =
+      statusRaw === "completed" ||
+      statusRaw === "failed" ||
+      statusRaw === "needs_input" ||
+      statusRaw === "waiting_permission" ||
+      statusRaw === "canceled"
+        ? statusRaw
+        : "queued";
+    return {
+      runId: String(row.run_id ?? ""),
+      botId: String(row.bot_id ?? ""),
+      scheduleId: String(row.schedule_id ?? ""),
+      scheduleName: String(row.schedule_name ?? ""),
+      source: String(row.source ?? "schedule") as BotTriggerSource,
+      threadId: typeof row.thread_id === "string" ? row.thread_id : null,
+      threadTitle: typeof row.thread_title === "string" ? row.thread_title : null,
+      agentId: typeof row.agent_id === "string" ? row.agent_id : null,
+      status,
+      notifiedAt: typeof row.notified_at === "string" ? row.notified_at : null,
+      createdAt: String(row.created_at ?? ""),
+      updatedAt: String(row.updated_at ?? ""),
+      settledAt: typeof row.settled_at === "string" ? row.settled_at : null,
+    };
+  }
+
+  recordScheduleRunExecution(record: {
+    runId: string;
+    botId: string;
+    scheduleId: string;
+    scheduleName: string;
+    source: BotTriggerSource;
+    threadId?: string | null;
+    threadTitle?: string | null;
+    agentId?: string | null;
+    status: BotScheduleRunExecutionStatus;
+    createdAt: string;
+    updatedAt?: string;
+    settledAt?: string | null;
+  }): void {
+    if (this.closed || !record.runId.trim()) return;
+    const updatedAt = record.updatedAt?.trim() || record.createdAt;
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO bot_schedule_runs (
+           run_id, bot_id, schedule_id, schedule_name, source,
+           thread_id, thread_title, agent_id, status, notified_at,
+           created_at, updated_at, settled_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+      )
+      .run(
+        record.runId.trim(),
+        record.botId,
+        record.scheduleId,
+        record.scheduleName,
+        record.source,
+        record.threadId ?? null,
+        record.threadTitle ?? null,
+        record.agentId ?? null,
+        record.status,
+        record.createdAt,
+        updatedAt,
+        record.settledAt ?? null,
+      );
+
+    this.db
+      .prepare(
+        `DELETE FROM bot_schedule_runs
+         WHERE bot_id = ?
+           AND settled_at IS NOT NULL
+           AND run_id NOT IN (
+             SELECT run_id FROM bot_schedule_runs
+             WHERE bot_id = ? AND settled_at IS NOT NULL
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 200
+           )`,
+      )
+      .run(record.botId, record.botId);
+  }
+
+  getScheduleRunExecution(runId: string): BotScheduleRunExecutionRecord | null {
+    if (this.closed || !runId.trim()) return null;
+    const row = this.db
+      .prepare(
+        `SELECT run_id, bot_id, schedule_id, schedule_name, source,
+                thread_id, thread_title, agent_id, status, notified_at,
+                created_at, updated_at, settled_at
+         FROM bot_schedule_runs
+         WHERE run_id = ?`,
+      )
+      .get(runId.trim()) as Record<string, unknown> | undefined;
+    return row ? this.mapScheduleRunRow(row) : null;
+  }
+
+  getOldestActiveScheduleRunByAgentId(agentId: string): BotScheduleRunExecutionRecord | null {
+    if (this.closed || !agentId.trim()) return null;
+    const row = this.db
+      .prepare(
+        `SELECT run_id, bot_id, schedule_id, schedule_name, source,
+                thread_id, thread_title, agent_id, status, notified_at,
+                created_at, updated_at, settled_at
+         FROM bot_schedule_runs
+         WHERE agent_id = ?
+           AND source = 'schedule'
+           AND settled_at IS NULL
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT 1`,
+      )
+      .get(agentId.trim()) as Record<string, unknown> | undefined;
+    return row ? this.mapScheduleRunRow(row) : null;
+  }
+
+  getOldestActiveScheduleRunByThreadId(threadId: string): BotScheduleRunExecutionRecord | null {
+    if (this.closed || !threadId.trim()) return null;
+    const row = this.db
+      .prepare(
+        `SELECT run_id, bot_id, schedule_id, schedule_name, source,
+                thread_id, thread_title, agent_id, status, notified_at,
+                created_at, updated_at, settled_at
+         FROM bot_schedule_runs
+         WHERE thread_id = ?
+           AND source = 'schedule'
+           AND settled_at IS NULL
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT 1`,
+      )
+      .get(threadId.trim()) as Record<string, unknown> | undefined;
+    return row ? this.mapScheduleRunRow(row) : null;
+  }
+
+  listActiveScheduleRunsByAgentId(agentId: string): BotScheduleRunExecutionRecord[] {
+    if (this.closed || !agentId.trim()) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT run_id, bot_id, schedule_id, schedule_name, source,
+                thread_id, thread_title, agent_id, status, notified_at,
+                created_at, updated_at, settled_at
+         FROM bot_schedule_runs
+         WHERE agent_id = ?
+           AND source = 'schedule'
+           AND settled_at IS NULL
+         ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(agentId.trim()) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapScheduleRunRow(row));
+  }
+
+  updateScheduleRunStatus(
+    runId: string,
+    patch: {
+      status: BotScheduleRunExecutionStatus;
+      threadId?: string | null;
+      threadTitle?: string | null;
+      agentId?: string | null;
+      settledAt?: string | null;
+      updatedAt?: string;
+    },
+  ): void {
+    if (this.closed || !runId.trim()) return;
+    const updatedAt = patch.updatedAt?.trim() || new Date().toISOString();
+    const sets: string[] = ["status = ?", "updated_at = ?"];
+    const args: Array<string | null> = [patch.status, updatedAt];
+    if (patch.threadId !== undefined) {
+      sets.push("thread_id = ?");
+      args.push(patch.threadId);
+    }
+    if (patch.threadTitle !== undefined) {
+      sets.push("thread_title = ?");
+      args.push(patch.threadTitle);
+    }
+    if (patch.agentId !== undefined) {
+      sets.push("agent_id = ?");
+      args.push(patch.agentId);
+    }
+    if (patch.settledAt !== undefined) {
+      sets.push("settled_at = ?");
+      args.push(patch.settledAt);
+    }
+    args.push(runId.trim());
+    this.db
+      .prepare(`UPDATE bot_schedule_runs SET ${sets.join(", ")} WHERE run_id = ?`)
+      .run(...args);
+  }
+
+  claimScheduleRunNotification(runId: string, nowIso?: string): boolean {
+    if (this.closed || !runId.trim()) return false;
+    const claimedAt = nowIso?.trim() || new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE bot_schedule_runs
+         SET notified_at = ?, updated_at = ?
+         WHERE run_id = ? AND notified_at IS NULL`,
+      )
+      .run(claimedAt, claimedAt, runId.trim());
+    return Number(res.changes ?? 0) > 0;
   }
 
   listTriggerRuns(botId: string, limit = 25): BotTriggerRunRecord[] {

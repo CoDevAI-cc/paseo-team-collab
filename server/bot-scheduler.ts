@@ -502,14 +502,29 @@ export class BotScheduler {
         }
 
         this.inFlightTriggerKeys.add(lockKey);
+        const runId = makeRunId();
+        let activeSchedule = schedule;
         try {
-          const activeSchedule = this.resolveUpToDateSchedule(currentBot, schedule);
+          activeSchedule = this.resolveUpToDateSchedule(currentBot, schedule);
           const messageText = `[Scheduled: ${activeSchedule.name}] ${activeSchedule.prompt}`;
-          await this.botRuntime.sendAutomatedMessage(bot.id, messageText, paseo, {
+          const sent = await this.botRuntime.sendAutomatedMessage(bot.id, messageText, paseo, {
             schedule: activeSchedule,
           });
+          const threadTitle = this.memoryStore.getThread(sent.threadId)?.title ?? null;
+          this.memoryStore.recordScheduleRunExecution({
+            runId,
+            botId: bot.id,
+            scheduleId: activeSchedule.id,
+            scheduleName: activeSchedule.name,
+            source: "schedule",
+            threadId: sent.threadId,
+            threadTitle,
+            agentId: sent.agentId,
+            status: "queued",
+            createdAt: nowIso,
+          });
           const rec: BotTriggerRunRecord = {
-            runId: makeRunId(),
+            runId,
             botId: bot.id,
             source: "schedule",
             triggerId: schedule.id,
@@ -520,16 +535,29 @@ export class BotScheduler {
           this.memoryStore.recordTriggerRun(rec);
           results.push(rec);
         } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
           const rec: BotTriggerRunRecord = {
-            runId: makeRunId(),
+            runId,
             botId: bot.id,
             source: "schedule",
             triggerId: schedule.id,
             status: "failed",
-            summary: err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240),
+            summary: errMsg.slice(0, 240),
             createdAt: nowIso,
           };
           this.memoryStore.recordTriggerRun(rec);
+          await this.botRuntime
+            .settleScheduledRun({
+              runId,
+              botId: bot.id,
+              scheduleId: activeSchedule.id,
+              scheduleName: activeSchedule.name,
+              source: "schedule",
+              status: "failed",
+              errorMessage: errMsg,
+              nowMs,
+            })
+            .catch(() => {});
           results.push(rec);
         } finally {
           this.inFlightTriggerKeys.delete(lockKey);
