@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
   BotEventKindSchema,
+  BotGraphTopologyBotNodeSchema,
   BotGuardrailsSchema,
   DEFAULT_BOT_GUARDRAILS,
   computeThreadAutoArchiveAt,
@@ -178,6 +179,7 @@ describe("persisted settings schemas & evolution guards", () => {
       draftByThread: { "m4:bot-1:thr_1": "hello" },
       inspectorTabByBot: {},
       splitWidth: 1200,
+      showHiddenBots: false,
     });
 
     const parsedValidWorkbenchUi = SidebarDevicePreferencesSchema.parse({
@@ -193,6 +195,7 @@ describe("persisted settings schemas & evolution guards", () => {
       draftByThread: { "m4:bot-1:thr_1": "hello" },
       inspectorTabByBot: { "m4:bot-1": "tasks", "m4:bot-2": "memory" },
       splitWidth: 960,
+      showHiddenBots: false,
     });
   });
 
@@ -917,5 +920,51 @@ describe("persisted settings schemas & evolution guards", () => {
         allTasksTerminal: true,
       }),
     ).toBe("archived");
+  });
+
+  it("defaults legacy bot, device UI, and topology node payloads without hidden/showHiddenBots to false at v1", () => {
+    expect(teamBotsSettings.version).toBe(1);
+    const parsedLegacyBots = teamBotsSettings.schema.parse({
+      bots: [
+        {
+          id: "legacy-bg-bot",
+          name: "Legacy Bot",
+          ownerMemberId: "jerry",
+          scope: "team",
+          createdAt: "2026-12-15T00:00:00.000Z",
+          updatedAt: "2026-12-15T00:00:00.000Z",
+        },
+      ],
+    });
+    expect(parsedLegacyBots.bots[0]?.hidden).toBe(false);
+
+    expect(sidebarDevicePreferencesSettings.version).toBe(1);
+    const parsedLegacyDevice = SidebarDevicePreferencesSchema.parse({
+      botWorkbenchUi: {
+        lastThreadByBot: {},
+        draftByThread: {},
+        inspectorTabByBot: {},
+        splitWidth: 980,
+      },
+    });
+    expect(parsedLegacyDevice.botWorkbenchUi.showHiddenBots).toBe(false);
+    expect(parsedLegacyDevice.botWorkbenchUi.splitWidth).toBe(980);
+
+    const parsedShowHidden = SidebarDevicePreferencesSchema.parse({
+      botWorkbenchUi: { showHiddenBots: true },
+    });
+    expect(parsedShowHidden.botWorkbenchUi.showHiddenBots).toBe(true);
+
+    const parsedInvalidShowHidden = SidebarDevicePreferencesSchema.parse({
+      botWorkbenchUi: { showHiddenBots: "yes" },
+    });
+    expect(parsedInvalidShowHidden.botWorkbenchUi.showHiddenBots).toBe(false);
+
+    const parsedLegacyNode = BotGraphTopologyBotNodeSchema.parse({
+      nodeKey: "bot:legacy-bg-bot",
+      botId: "legacy-bg-bot",
+      name: "Legacy Bot",
+    });
+    expect(parsedLegacyNode.hidden).toBe(false);
   });
 });

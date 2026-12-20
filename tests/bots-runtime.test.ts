@@ -11,6 +11,7 @@ import {
   computeTaskDelegationThreadId,
 } from "../server/bot-runtime.js";
 import { BotStore } from "../server/bot-store.js";
+import { BotTaskService } from "../server/bot-task-service.js";
 import { BotTextOptimizer } from "../server/bot-text-optimizer.js";
 import { SecretStore } from "../server/secret-store.js";
 import {
@@ -29,6 +30,7 @@ import {
   formatDelegationThreadTitle,
   getDefaultAgentsMarkdown,
   groupAndSortBotThreads,
+  isBotFrontstageVisible,
   isBotThreadEligibleForSettledArchive,
   isBotThreadPlaceholderTitle,
   isInternalBotAgentRecord,
@@ -38,6 +40,7 @@ import {
   isManagedBotDirectory,
   isValidSimpleCronExpr,
   makeBotDockKey,
+  partitionBotsByVisibility,
   pickPrimaryBotThreadId,
   pickQuickJumpThreads,
   pickUrgentBotThreadId,
@@ -2037,6 +2040,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
           unattendedChildModeGuard: "coerce" as const,
         },
         planGateEnabled: true,
+        hidden: false,
         createdAt: "2026-12-15T01:00:00.000Z",
         updatedAt: "2026-12-15T01:00:00.000Z",
       },
@@ -5135,5 +5139,172 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(bobThr.taskSummary?.directTasks.map((d) => d.taskId)).toEqual(
       expect.arrayContaining([teamDone.taskId, secretDirect.taskId]),
     );
+  });
+
+  it("persists hidden, coerces primary personal bots to visible, and preserves hidden bots in listBots, task counts, and getBotInbox", async () => {
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+        { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const rtWithTasks = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      botTaskService: taskService,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+        { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+
+    let seq = 0;
+    const mockPaseo = {
+      providers: { snapshot: async () => ({ entries: [] }) },
+      agents: {
+        create: async () => ({ id: `ag_hid_${++seq}` }),
+        list: async () => ({
+          entries: [
+            {
+              id: "ag_hid_1",
+              status: "idle",
+              pendingPermissions: [{ id: "perm_1", kind: "tool", name: "Bash" }],
+              archivedAt: null,
+            },
+          ],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: () => ({
+          send: async () => {},
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const createdHidden = await rtWithTasks.createBot(
+      {
+        id: "harness-bg",
+        name: "Harness Curator BG",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        hidden: true,
+      },
+      mockPaseo,
+    );
+    expect(createdHidden.summary.bot.hidden).toBe(true);
+    expect(isBotFrontstageVisible(createdHidden.summary)).toBe(false);
+
+    // Update omitting hidden preserves true
+    const renamed = await rtWithTasks.updateBot(
+      { botId: "harness-bg", actorMemberId: "jerry", name: "Harness Curator BG v2" },
+      mockPaseo,
+    );
+    expect(renamed.summary.bot.hidden).toBe(true);
+
+    // Explicit update hidden=false then true
+    const unhidden = await rtWithTasks.updateBot(
+      { botId: "harness-bg", actorMemberId: "jerry", hidden: false },
+      mockPaseo,
+    );
+    expect(unhidden.summary.bot.hidden).toBe(false);
+    expect(isBotFrontstageVisible(unhidden.summary)).toBe(true);
+
+    const rehidden = await rtWithTasks.updateBot(
+      { botId: "harness-bg", actorMemberId: "jerry", hidden: true },
+      mockPaseo,
+    );
+    expect(rehidden.summary.bot.hidden).toBe(true);
+
+    // Primary personal bot cannot be hidden on create, update, or claim
+    const primaryAttempt = await rtWithTasks.createBot(
+      {
+        id: "jerry-chief-bg",
+        name: "Chief",
+        templateId: "conductor",
+        scope: "personal",
+        actorMemberId: "jerry",
+        isPrimaryPersonalBot: true,
+        hidden: true,
+      },
+      mockPaseo,
+    );
+    expect(primaryAttempt.summary.bot.isPrimaryPersonalBot).toBe(true);
+    expect(primaryAttempt.summary.bot.hidden).toBe(false);
+
+    const primaryUpdated = await rtWithTasks.updateBot(
+      { botId: "jerry-chief-bg", actorMemberId: "jerry", hidden: true },
+      mockPaseo,
+    );
+    expect(primaryUpdated.summary.bot.hidden).toBe(false);
+
+    const hiddenPersonal = await rtWithTasks.createBot(
+      {
+        id: "jerry-secret-bg",
+        name: "Secret BG",
+        templateId: "ops",
+        scope: "personal",
+        actorMemberId: "jerry",
+        hidden: true,
+      },
+      mockPaseo,
+    );
+    expect(hiddenPersonal.summary.bot.hidden).toBe(true);
+
+    const claimed = await rtWithTasks.ensurePrimaryBot(
+      { actorMemberId: "jerry", claimBotId: "jerry-secret-bg", createIfMissing: false },
+      mockPaseo,
+    );
+    expect(claimed.summary?.bot.isPrimaryPersonalBot).toBe(true);
+    expect(claimed.summary?.bot.hidden).toBe(false);
+
+    // Seed active task + pending evolution proposal on hidden bot
+    memoryStore.createTask({
+      title: "Curator nightly audit",
+      status: "in_progress",
+      ownerBotId: "harness-bg",
+      requesterKind: "member",
+      requesterId: "jerry",
+      eventActorKind: "member",
+      eventActorId: "jerry",
+    });
+    memoryStore.createEvolutionProposal({
+      proposalId: "evo_bg_1",
+      botId: "harness-bg",
+      target: "soul",
+      skillId: null,
+      title: "Tighten audit checklist",
+      rationale: "Reduce duplicate findings",
+      proposedMarkdown: "# Soul\nTightened checklist.",
+      createdAt: new Date().toISOString(),
+    });
+
+    // listBots retains hidden bot and populates task counts
+    const listed = await rtWithTasks.listBots("alice", mockPaseo);
+    const hiddenInList = listed.bots.find((b) => b.bot.id === "harness-bg");
+    expect(hiddenInList).toBeDefined();
+    expect(hiddenInList?.bot.hidden).toBe(true);
+    expect(hiddenInList?.activeTaskCount).toBe(1);
+
+    const partitioned = partitionBotsByVisibility(listed.bots);
+    expect(partitioned.hidden.map((b) => b.bot.id)).toContain("harness-bg");
+    expect(partitioned.visible.map((b) => b.bot.id)).not.toContain("harness-bg");
+
+    // Task summary counts map includes hidden bot
+    const countsMap = await taskService.getBotTaskSummaryCountsMap(["harness-bg"], mockPaseo);
+    expect(countsMap.get("harness-bg")?.activeTaskCount).toBe(1);
+
+    // getBotInbox includes hidden bot's pendingEvolution and waiting_permission/needsInput
+    const inbox = await rtWithTasks.getBotInbox(
+      { actorMemberId: "alice", sinceHours: 24 },
+      mockPaseo,
+    );
+    expect(inbox.pendingEvolution.some((p) => p.botId === "harness-bg")).toBe(true);
+    expect(inbox.needsInput.some((n) => n.botId === "harness-bg")).toBe(true);
   });
 });

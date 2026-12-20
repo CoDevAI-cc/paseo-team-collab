@@ -3177,6 +3177,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
         unattendedChildModeGuard: "coerce",
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-20T00:00:00.000Z",
       updatedAt: "2026-12-20T00:00:00.000Z",
     });
@@ -4288,5 +4289,35 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(memoryStore.getThread("thr_h3_due_tail")?.archivedReason).toBe("tasks_completed");
     expect(memoryStore.getThread("thr_h3_zero_000")?.archivedAt).toBeNull();
     expect(memoryStore.getThread("thr_h3_paused_000")?.archivedAt).toBeNull();
+  });
+
+  it("enqueues and runs schedules normally for hidden background bots", async () => {
+    await runtime.createBot(
+      {
+        id: "harness-curator-bg",
+        name: "Harness Curator",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        hidden: true,
+        schedules: [
+          {
+            id: "nightly-audit",
+            name: "Nightly Audit",
+            kind: "cron",
+            intervalMinutes: 60,
+            cronExpr: "0 9 * * 1-5",
+            prompt: "Run nightly harness audit",
+            enabled: true,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+
+    const t0900 = new Date(2026, 11, 14, 9, 0, 10, 0).getTime();
+    const runs = await scheduler.tick(mockPaseo, t0900);
+    expect(runs.some((r) => r.botId === "harness-curator-bg" && r.status === "queued")).toBe(true);
+    expect(sentPrompts.some((p) => p.includes("Run nightly harness audit"))).toBe(true);
   });
 });

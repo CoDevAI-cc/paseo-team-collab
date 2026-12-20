@@ -471,6 +471,7 @@ describe("Team Bots Phase 2: Primary Personal Bot & Controlled Bot-to-Bot Delega
         unattendedChildModeGuard: "coerce",
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-16T00:00:00.000Z",
       updatedAt: "2026-12-16T00:00:00.000Z",
       ...overrides,

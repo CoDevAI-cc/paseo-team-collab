@@ -150,6 +150,7 @@ export function BotEditorModal({
   const [defaultAttachmentRole, setDefaultAttachmentRole] =
     useState<BotAttachmentRole>("collaborator");
   const [planGateEnabled, setPlanGateEnabled] = useState(true);
+  const [hidden, setHidden] = useState(false);
   const [isPrimaryPersonalBot, setIsPrimaryPersonalBot] = useState(false);
   const [allowedDelegateBotIds, setAllowedDelegateBotIds] = useState<string[]>([]);
   const [sameHostBots, setSameHostBots] = useState<BotRuntimeSummary[]>([]);
@@ -268,6 +269,9 @@ export function BotEditorModal({
       setDefaultAttachmentRole(bot.defaultAttachmentRole ?? "collaborator");
       setPlanGateEnabled(bot.planGateEnabled !== false);
       setIsPrimaryPersonalBot(bot.scope === "personal" ? Boolean(bot.isPrimaryPersonalBot) : false);
+      setHidden(
+        Boolean(bot.hidden) && !(bot.scope === "personal" && Boolean(bot.isPrimaryPersonalBot)),
+      );
       setAllowedDelegateBotIds(sanitizeAllowedDelegateBotIds(bot.allowedDelegateBotIds, bot.id));
       setSelectedToolGroups([...bot.enabledBuiltinToolGroups]);
       setSelectedEventPresetIds([]);
@@ -309,6 +313,7 @@ export function BotEditorModal({
     setAutoAttachToAgents("off");
     setDefaultAttachmentRole(preset.defaultAttachmentRole);
     setPlanGateEnabled(preset.planGateEnabled);
+    setHidden(preset.hidden);
     setIsPrimaryPersonalBot(false);
     setAllowedDelegateBotIds([]);
     setSelectedToolGroups([...preset.recommendedToolGroups]);
@@ -795,6 +800,7 @@ export function BotEditorModal({
     }
     setDefaultAttachmentRole(preset.defaultAttachmentRole);
     setPlanGateEnabled(preset.planGateEnabled);
+    setHidden(preset.hidden);
     setSelectedToolGroups([...preset.recommendedToolGroups]);
     setSelectedEventPresetIds([]);
     setSoulMarkdown(isZh ? preset.defaultSoulMarkdownZh : preset.defaultSoulMarkdown);
@@ -935,6 +941,9 @@ export function BotEditorModal({
         isEditing,
       });
 
+      const effectiveIsPrimaryPersonalBot = scope === "personal" && isPrimaryPersonalBot;
+      const effectiveHidden = effectiveIsPrimaryPersonalBot ? false : hidden;
+
       if (editingSummary && targetHostEntry.updateBot) {
         const origSplit = splitBotProviderSpec(
           editingSummary.bot.provider,
@@ -968,7 +977,8 @@ export function BotEditorModal({
           autoAttachToAgents,
           defaultAttachmentRole,
           planGateEnabled,
-          isPrimaryPersonalBot: scope === "personal" ? isPrimaryPersonalBot : false,
+          hidden: effectiveHidden,
+          isPrimaryPersonalBot: effectiveIsPrimaryPersonalBot,
           allowedDelegateBotIds: sanitizeAllowedDelegateBotIds(
             scope === "team"
               ? allowedDelegateBotIds.filter(
@@ -1038,7 +1048,8 @@ export function BotEditorModal({
           autoAttachToAgents,
           defaultAttachmentRole,
           planGateEnabled,
-          isPrimaryPersonalBot: scope === "personal" ? isPrimaryPersonalBot : false,
+          hidden: effectiveHidden,
+          isPrimaryPersonalBot: effectiveIsPrimaryPersonalBot,
           allowedDelegateBotIds: sanitizeAllowedDelegateBotIds(
             scope === "team"
               ? allowedDelegateBotIds.filter(
@@ -1644,6 +1655,65 @@ export function BotEditorModal({
             {t("bots.planGateHint")}
           </Text>
 
+          {(() => {
+            const effectiveIsPrimaryPersonalBot = scope === "personal" && isPrimaryPersonalBot;
+            const effectiveHidden = effectiveIsPrimaryPersonalBot ? false : hidden;
+            return (
+              <View style={styles.pickerSubBlock}>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                  {t("bots.hiddenLabel")}
+                </Text>
+                <View style={styles.chipRow}>
+                  {([false, true] as const).map((nextHidden) => {
+                    const active = effectiveHidden === nextHidden;
+                    const optionLabel = nextHidden
+                      ? t("bots.hiddenOptionBackground")
+                      : t("bots.hiddenOptionVisible");
+                    return (
+                      <Pressable
+                        key={nextHidden ? "hidden-mode-on" : "hidden-mode-off"}
+                        testID={nextHidden ? "bot-editor-hidden-on" : "bot-editor-hidden-off"}
+                        accessibilityRole="button"
+                        accessibilityState={{
+                          selected: active,
+                          disabled: effectiveIsPrimaryPersonalBot,
+                        }}
+                        disabled={effectiveIsPrimaryPersonalBot}
+                        onPress={() => {
+                          if (!effectiveIsPrimaryPersonalBot) {
+                            setHidden(nextHidden);
+                          }
+                        }}
+                        style={[
+                          styles.chipBtn,
+                          {
+                            backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                            borderColor: active ? theme.colors.accent : theme.colors.border,
+                            opacity: effectiveIsPrimaryPersonalBot ? 0.5 : 1,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                            fontSize: 11,
+                          }}
+                        >
+                          {optionLabel}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+                  {effectiveIsPrimaryPersonalBot
+                    ? t("bots.primaryCannotHideHint")
+                    : t("bots.hiddenHint")}
+                </Text>
+              </View>
+            );
+          })()}
+
           {scope === "personal" ? (
             <View style={styles.pickerSubBlock}>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
@@ -1657,7 +1727,12 @@ export function BotEditorModal({
                       key={nextPrimary ? "primary-personal-on" : "primary-personal-off"}
                       testID={nextPrimary ? "bot-editor-primary-on" : "bot-editor-primary-off"}
                       accessibilityRole="button"
-                      onPress={() => setIsPrimaryPersonalBot(nextPrimary)}
+                      onPress={() => {
+                        setIsPrimaryPersonalBot(nextPrimary);
+                        if (nextPrimary) {
+                          setHidden(false);
+                        }
+                      }}
                       style={[
                         styles.chipBtn,
                         {

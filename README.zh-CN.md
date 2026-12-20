@@ -132,7 +132,7 @@ paseo plugin ls
 - **插件设置页**：`Settings → Plugins → Team Collab & Bots`（插件 ID：`team-collab`），配置当前终端设备偏好（`sidebar-device-prefs`，含默认成员身份、**插件界面语言** 覆盖 `languageOverride`：`auto` | `zh-CN` | `en`，以及默认关闭的 **在顶栏显示 Bot Tasks 快捷入口** 开关 `showTasksHeaderButton`，其纯图标徽标仅统计需介入项与漂移告警任务），并维护成员名录、职能团队标识（如 `fe`、`be`、`qa`）、Git/SSH 凭据、保留天数、日预算阈值、任务完结线程自动归档冷却时长（`botThreadTaskAutoArchiveHours`，默认 `24`，设为 `0` 关闭）与防护策略开关（`enforceWorktreeOnCreate`、`blockUnclaimedGitCommitPush`、`allowSharedLocalCheckoutCommit`）。
 - **侧边栏视图与 BotDock**：在 `Settings → Sidebar → Sidebar view` 中启用 **Team Collab & Bots** 侧边栏视图（`team-collab-workspaces`），即可在顶部使用 `BotDock` 并管理多节点工作区。
 - **工作区斜杠命令**：
-  - `/bot [list | <名称或 ID> [消息]]`：在任意工作区列出、打开或直接唤醒自主 Team Bots。
+  - `/bot [list | <名称或 ID> [消息]]`：在任意工作区列出、打开或直接唤醒前台 Team Bots（设为 **后台运行（隐藏）** 的 Bot 不出现在 `BotDock`、输入框 `+ Bot` 与 `/bot` 中，但调度、事件订阅、委派、收件箱告警、进化提案与任务统计照常运行；可在 `BotDock` 菜单开启 **显示隐藏 Bot**，或在工作台顶部横幅点击 **在前台显示** 恢复）。
   - `/iam [@member | clear]`：将当前工作区认领给指定成员，或使用 `clear` / `none` 清除归属。
   - `/handoff [@member | @team:<slug>] [note]`：原地将当前工作区交接给成员或团队待领池；不带参数时直接打开交接面板。
 - **工作区与文件面板**：工作区内提供交接面板（`team-collab-handoff`），打开 `HANDOFF.md` 时自动关联文件视图（`team-collab-handoff-file`）。

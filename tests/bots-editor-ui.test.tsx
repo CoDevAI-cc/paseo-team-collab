@@ -44,6 +44,7 @@ import {
 import {
   capturePlatformAndWindow,
   collectNativeViolations,
+  collectTextContent,
   restorePlatformAndWindow,
   SAMPLE_BOT_SUMMARY,
   setPlatformOs,
@@ -1652,6 +1653,160 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
       if (renderer) {
         await act(async () => renderer!.unmount());
       }
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      Platform.OS = ORIGINAL_PLATFORM_OS;
+    }
+  });
+
+  it("submits hidden=true from BotEditorModal and disables hidden toggle for primary personal bots", async () => {
+    setPlatformOs("web");
+    resetSidebarPreferencesForTests();
+    const createCalls: Array<Record<string, unknown>> = [];
+    const updateCalls: Array<Record<string, unknown>> = [];
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listProviders: async () => [],
+      listMcpRegistry: async () => ({ templates: [], configuredSecretKeys: [] }),
+      listBots: async () => ({ hostId: "m4", bots: [] }),
+      createBot: async (input) => {
+        createCalls.push(input as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          summary: {
+            ...SAMPLE_BOT_SUMMARY,
+            bot: {
+              ...SAMPLE_BOT_SUMMARY.bot,
+              id: "created-bg",
+              name: input.name,
+              hidden: Boolean(input.hidden),
+            },
+          },
+        };
+      },
+      updateBot: async (input) => {
+        updateCalls.push(input as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          summary: {
+            ...SAMPLE_BOT_SUMMARY,
+            bot: {
+              ...SAMPLE_BOT_SUMMARY.bot,
+              hidden: Boolean(input.hidden),
+            },
+          },
+        };
+      },
+    });
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      // 1. Create flow: turn on hidden mode and submit
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            initialTemplateId="ops"
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      const hiddenOnBtn = renderer!.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-editor-hidden-on",
+      )[0]!;
+      await act(async () => {
+        hiddenOnBtn.props.onPress();
+      });
+
+      const createBtn = renderer!.root.findAll(
+        (n) =>
+          n.type === Pressable && collectTextContent(n).join(" ").includes("bots.createAction"),
+      )[0]!;
+      await act(async () => {
+        await createBtn.props.onPress();
+      });
+      expect(createCalls).toHaveLength(1);
+      expect(createCalls[0]?.hidden).toBe(true);
+
+      // 2. Enabling primary personal bot disables hidden chips and resets hidden to false
+      const primaryOnBtn = renderer!.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-editor-primary-on",
+      )[0]!;
+      await act(async () => {
+        primaryOnBtn.props.onPress();
+      });
+      const disabledHiddenOn = renderer!.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-editor-hidden-on",
+      )[0]!;
+      expect(disabledHiddenOn.props.disabled).toBe(true);
+      expect(JSON.stringify(renderer!.toJSON())).toContain("bots.primaryCannotHideHint");
+
+      await act(async () => {
+        await createBtn.props.onPress();
+      });
+      expect(createCalls).toHaveLength(2);
+      expect(createCalls[1]?.isPrimaryPersonalBot).toBe(true);
+      expect(createCalls[1]?.hidden).toBe(false);
+
+      // 3. Edit mode on existing primary bot keeps toggle disabled and submits hidden=false
+      await act(async () => renderer!.unmount());
+      renderer = null;
+      const primarySummary: BotRuntimeSummary = {
+        ...SAMPLE_BOT_SUMMARY,
+        bot: {
+          ...SAMPLE_BOT_SUMMARY.bot,
+          id: "primary-bot",
+          scope: "personal",
+          isPrimaryPersonalBot: true,
+          hidden: false,
+        },
+      };
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            editingSummary={primarySummary}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 25));
+      });
+      const editHiddenOn = renderer!.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-editor-hidden-on",
+      )[0]!;
+      expect(editHiddenOn.props.disabled).toBe(true);
+      expect(JSON.stringify(renderer!.toJSON())).toContain("bots.primaryCannotHideHint");
+
+      const saveBtn = renderer!.root.findAll(
+        (n) => n.type === Pressable && collectTextContent(n).join(" ").includes("bots.saveAction"),
+      )[0]!;
+      await act(async () => {
+        await saveBtn.props.onPress();
+      });
+      expect(updateCalls).toHaveLength(1);
+      expect(updateCalls[0]?.hidden).toBe(false);
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
       reg.dispose();
       resetTeamCollabHostRegistry();
       Platform.OS = ORIGINAL_PLATFORM_OS;

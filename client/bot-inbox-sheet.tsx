@@ -4,6 +4,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Loading, Modal } from "@getpaseo/plugin/client/ui";
 import {
   computeBotDockAlertSummary,
+  isBotFrontstageVisible,
   makeBotDockKey,
   pickQuickJumpThreads,
   resolveEvolutionInspectorTab,
@@ -684,6 +685,27 @@ export function BotInboxSheet({
                             >
                               {item.bot.name}
                             </Text>
+                            {!isBotFrontstageVisible(item) ? (
+                              <View
+                                testID={`bot-inbox-hidden-badge-${item.bot.id}`}
+                                style={[
+                                  styles.currentTag,
+                                  {
+                                    borderColor: theme.colors.border,
+                                    backgroundColor: theme.colors.surface0,
+                                  },
+                                ]}
+                              >
+                                <Text
+                                  style={[
+                                    styles.currentTagText,
+                                    { color: theme.colors.foregroundMuted },
+                                  ]}
+                                >
+                                  {t("bots.hiddenBadge")}
+                                </Text>
+                              </View>
+                            ) : null}
                             {isActive ? (
                               <View
                                 style={[

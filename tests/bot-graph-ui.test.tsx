@@ -799,4 +799,69 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     await act(async () => drawerTree.unmount());
     reg.dispose();
   });
+
+  it("retains hidden bots in BotTopologyView (wide and compact) and BotGraphDetailDrawer with Background badge", async () => {
+    const baseTopo = buildShowcaseBotTopology("mac-studio-01");
+    const hiddenNode = {
+      ...baseTopo.bots[0]!,
+      nodeKey: "bot:bg-curator-ui",
+      botId: "bg-curator-ui",
+      name: "Nightly Curator",
+      hidden: true,
+    };
+    const topoWithHidden = {
+      ...baseTopo,
+      bots: [...baseTopo.bots, hiddenNode],
+    };
+
+    for (const width of [1200, 360]) {
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotTopologyView
+            topology={topoWithHidden}
+            showHistory30d={false}
+            focusRootTaskId={null}
+            focusNodeKey={null}
+            selectedKey={null}
+            containerWidth={width}
+            theme={TEST_THEME}
+            onSelect={() => {}}
+            onClearFocus={() => {}}
+          />,
+        );
+        await flush();
+      });
+      const badge = findByTestIdUnique(tree.root, "graph-bot-hidden-badge-bg-curator-ui");
+      expect(collectTextContent(badge).join(" ")).toContain("bots.hiddenBadge");
+      await act(async () => tree.unmount());
+    }
+
+    let drawerTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      drawerTree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot", bot: hiddenNode }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={topoWithHidden}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={{ compact: false, width: 1280, height: 820, platform: "web" } as never}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    const drawerBadge = findByTestIdUnique(
+      drawerTree.root,
+      "bot-graph-drawer-hidden-bg-curator-ui",
+    );
+    expect(collectTextContent(drawerBadge).join(" ")).toContain("bots.hiddenBadge");
+    await act(async () => drawerTree.unmount());
+  });
 });

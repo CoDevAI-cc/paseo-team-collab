@@ -3850,4 +3850,280 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       resetSidebarPreferencesForTests();
     }
   });
+
+  it("shows hidden bot banner in BotWorkbenchScreen, unhides via updateBot(hidden=false), and hides action for read-only viewers", async () => {
+    resetSidebarPreferencesForTests();
+    let currentBotHidden = true;
+    const updateCalls: Array<Record<string, unknown>> = [];
+    const makeSummary = (hidden: boolean, canEdit: boolean): BotRuntimeSummary => ({
+      ...SAMPLE_BOT_SUMMARY,
+      canEdit,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id: "bg-wb-bot",
+        name: "BG Workbench Bot",
+        scope: "team",
+        hidden,
+      },
+    });
+    let canEditMode = true;
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => ({ found: true, summary: makeSummary(currentBotHidden, canEditMode) }),
+      readBotBrain: async () => ({
+        bot: makeSummary(currentBotHidden, canEditMode).bot,
+        hostId: "m4",
+        canEdit: canEditMode,
+        soulMarkdown: "# Soul",
+        coreMemoryMarkdown: "",
+        coreMemoryBytes: 0,
+        memoryDocs: [],
+        mcpTemplates: [],
+        configuredSecretKeys: [],
+        threads: SAMPLE_BOT_SUMMARY.threads,
+        archivedThreads: [],
+        evolutionProposals: [],
+        skills: [],
+        recentRuns: [],
+      }),
+      updateBot: async (input) => {
+        updateCalls.push(input as unknown as Record<string, unknown>);
+        if (input.hidden !== undefined) {
+          currentBotHidden = Boolean(input.hidden);
+        }
+        return { ok: true, summary: makeSummary(currentBotHidden, canEditMode) };
+      },
+    });
+
+    let wbRenderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: false, width: 1280, height: 800, platform: "web" } as never}
+            host={{ id: "m4", label: "m4" } as never}
+            params={{ hostId: "m4", botId: "bg-wb-bot", actorMemberId: "jerry" }}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 40));
+      });
+
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-hidden-banner").length,
+      ).toBeGreaterThan(0);
+      const unhideBtn = wbRenderer!.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-unhide-btn",
+      )[0]!;
+      await act(async () => {
+        await unhideBtn.props.onPress();
+      });
+
+      expect(updateCalls).toEqual([{ botId: "bg-wb-bot", actorMemberId: "jerry", hidden: false }]);
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-hidden-banner"),
+      ).toHaveLength(0);
+
+      // Read-only viewer sees banner WITHOUT unhide button
+      await act(async () => wbRenderer!.unmount());
+      wbRenderer = null;
+      currentBotHidden = true;
+      canEditMode = false;
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: false, width: 1280, height: 800, platform: "web" } as never}
+            host={{ id: "m4", label: "m4" } as never}
+            params={{ hostId: "m4", botId: "bg-wb-bot", actorMemberId: "alice" }}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-hidden-banner").length,
+      ).toBeGreaterThan(0);
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-unhide-btn"),
+      ).toHaveLength(0);
+    } finally {
+      if (wbRenderer) await act(async () => wbRenderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      resetSidebarPreferencesForTests();
+    }
+  });
+
+  it("resets unhiding state when switching bots and ignores stale unhide completion", async () => {
+    setPlatformOs("web");
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+
+    const hiddenState: Record<string, boolean> = {
+      "bg-bot-a": true,
+      "bg-bot-b": true,
+    };
+    const makeSummary = (id: string, hidden: boolean): BotRuntimeSummary => ({
+      ...SAMPLE_BOT_SUMMARY,
+      hostId: "m4",
+      canEdit: true,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id,
+        name: id === "bg-bot-a" ? "BG Bot A" : "BG Bot B",
+        shortName: id === "bg-bot-a" ? "BGA" : "BGB",
+        scope: "team",
+        hidden,
+      },
+    });
+
+    type DeferredUpdate = {
+      promise: Promise<{ ok: boolean; summary: BotRuntimeSummary }>;
+      resolve: (val: { ok: boolean; summary: BotRuntimeSummary }) => void;
+    };
+    const createDeferred = (): DeferredUpdate => {
+      let resolve!: (val: { ok: boolean; summary: BotRuntimeSummary }) => void;
+      const promise = new Promise<{ ok: boolean; summary: BotRuntimeSummary }>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+    const deferredByBot: Record<string, DeferredUpdate> = {
+      "bg-bot-a": createDeferred(),
+      "bg-bot-b": createDeferred(),
+    };
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async (input) => ({
+        found: true,
+        summary: makeSummary(input.botId, Boolean(hiddenState[input.botId])),
+      }),
+      readBotBrain: async (input) => ({
+        hostId: "m4",
+        bot: makeSummary(input.botId, Boolean(hiddenState[input.botId])).bot,
+        canEdit: true,
+        soulMarkdown: "",
+        agentsMarkdown: "",
+        coreMemoryMarkdown: "",
+        coreMemoryBytes: 0,
+        memoryDocs: [],
+        mcpTemplates: [],
+        configuredSecretKeys: [],
+        threads: SAMPLE_BOT_SUMMARY.threads,
+        archivedThreads: [],
+        evolutionProposals: [],
+        skills: [],
+        recentRuns: [],
+      }),
+      updateBot: async (input) => deferredByBot[input.botId]!.promise,
+    });
+
+    const getUnhideBtn = (root: TestRenderer.ReactTestInstance) =>
+      root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-unhide-btn",
+      )[0];
+
+    let wbRenderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: false, width: 1280, height: 800, platform: "web" } as never}
+            host={{ id: "m4", label: "m4" } as never}
+            params={{ hostId: "m4", botId: "bg-bot-a", actorMemberId: "jerry" }}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 40));
+      });
+
+      // Start unhiding Bot A and keep request pending
+      const unhideBtnA = getUnhideBtn(wbRenderer!.root)!;
+      expect(Boolean(unhideBtnA.props.disabled)).toBe(false);
+      await act(async () => {
+        void unhideBtnA.props.onPress();
+      });
+      expect(getUnhideBtn(wbRenderer!.root)!.props.disabled).toBe(true);
+
+      // Switch to Bot B while Bot A's unhide request is still in flight
+      await act(async () => {
+        wbRenderer!.update(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: false, width: 1280, height: 800, platform: "web" } as never}
+            host={{ id: "m4", label: "m4" } as never}
+            params={{ hostId: "m4", botId: "bg-bot-b", actorMemberId: "jerry" }}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 40));
+      });
+
+      // Bot B's unhide button must be immediately enabled
+      const unhideBtnB = getUnhideBtn(wbRenderer!.root)!;
+      expect(Boolean(unhideBtnB.props.disabled)).toBe(false);
+
+      // Trigger Bot B's unhide request (pending -> disabled), then settle stale Bot A request
+      await act(async () => {
+        void unhideBtnB.props.onPress();
+      });
+      expect(getUnhideBtn(wbRenderer!.root)!.props.disabled).toBe(true);
+
+      hiddenState["bg-bot-a"] = false;
+      await act(async () => {
+        deferredByBot["bg-bot-a"]!.resolve({
+          ok: true,
+          summary: makeSummary("bg-bot-a", false),
+        });
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      // Stale Bot A resolution must NOT affect Bot B's loading state or hidden banner
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-hidden-banner").length,
+      ).toBeGreaterThan(0);
+      expect(getUnhideBtn(wbRenderer!.root)!.props.disabled).toBe(true);
+
+      // Resolving Bot B clears its hidden banner cleanly
+      hiddenState["bg-bot-b"] = false;
+      await act(async () => {
+        deferredByBot["bg-bot-b"]!.resolve({
+          ok: true,
+          summary: makeSummary("bg-bot-b", false),
+        });
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-hidden-banner"),
+      ).toHaveLength(0);
+    } finally {
+      if (wbRenderer) await act(async () => wbRenderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      resetSidebarPreferencesForTests();
+    }
+  });
 });
