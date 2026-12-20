@@ -22,6 +22,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import {
+  DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
   DEFAULT_HOST_NAMING_SETTINGS,
   DEFAULT_HOST_SOUND_ALERT_SETTINGS,
@@ -560,6 +561,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     auditRetentionDays: DEFAULT_TEAM_COLLAB_SETTINGS.auditRetentionDays,
     dailyMemberBudgetUsd: DEFAULT_TEAM_COLLAB_SETTINGS.dailyMemberBudgetUsd,
     dailyWorkspaceBudgetUsd: DEFAULT_TEAM_COLLAB_SETTINGS.dailyWorkspaceBudgetUsd,
+    botThreadTaskAutoArchiveHours: DEFAULT_TEAM_COLLAB_SETTINGS.botThreadTaskAutoArchiveHours,
   });
   const [memberBudgetDraft, setMemberBudgetDraft] = useState<string>("");
   const [workspaceBudgetDraft, setWorkspaceBudgetDraft] = useState<string>("");
@@ -927,6 +929,9 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
           settings.values.auditRetentionDays ?? DEFAULT_TEAM_COLLAB_SETTINGS.auditRetentionDays,
         dailyMemberBudgetUsd: settings.values.dailyMemberBudgetUsd ?? 0,
         dailyWorkspaceBudgetUsd: settings.values.dailyWorkspaceBudgetUsd ?? 0,
+        botThreadTaskAutoArchiveHours:
+          settings.values.botThreadTaskAutoArchiveHours ??
+          DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
       };
     }
     return rpcPolicies;
@@ -1159,6 +1164,33 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         value: String(days),
       }));
   }, [auditRetentionDays, effectivePolicies.retentionDays, t]);
+
+  const effectiveTaskAutoArchiveHours =
+    effectivePolicies.botThreadTaskAutoArchiveHours ?? DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS;
+  const taskAutoArchiveOptions = useMemo(() => {
+    const presetHours = [0, 1, 6, 12, 24, 72, 168];
+    const hoursSet = new Set(presetHours);
+    if (Number.isFinite(effectiveTaskAutoArchiveHours) && effectiveTaskAutoArchiveHours >= 0) {
+      hoursSet.add(Math.trunc(effectiveTaskAutoArchiveHours));
+    }
+    return Array.from(hoursSet)
+      .sort((a, b) => a - b)
+      .map((hours) => {
+        if (hours === 0) {
+          return { label: t("settings.policyBotThreadTaskAutoArchiveOff"), value: "0" };
+        }
+        if (hours % 24 === 0 && hours >= 168) {
+          return {
+            label: t("settings.policyBotThreadTaskAutoArchiveDays", { days: hours / 24 }),
+            value: String(hours),
+          };
+        }
+        return {
+          label: t("settings.policyBotThreadTaskAutoArchiveHours", { hours }),
+          value: String(hours),
+        };
+      });
+  }, [effectiveTaskAutoArchiveHours, t]);
 
   const titleLineOptions: readonly SegmentedOption<"1" | "2" | "3">[] = useMemo(
     () => [
@@ -2708,6 +2740,19 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                 void updatePolicy({
                   auditRetentionDays: Math.max(parsed, effectivePolicies.retentionDays),
                 });
+              }
+            }}
+          />
+          <SettingsSelect
+            label={t("settings.policyBotThreadTaskAutoArchive")}
+            hint={t("settings.policyBotThreadTaskAutoArchiveHint")}
+            value={String(effectiveTaskAutoArchiveHours)}
+            options={taskAutoArchiveOptions}
+            disabled={!policiesEditable}
+            onValueChange={(val) => {
+              const parsed = Number.parseInt(val, 10);
+              if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 720) {
+                void updatePolicy({ botThreadTaskAutoArchiveHours: parsed });
               }
             }}
           />

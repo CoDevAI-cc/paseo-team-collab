@@ -1691,11 +1691,15 @@ export class BotGraphService {
       workspacesById,
     });
 
+    const canViewThreadBot = this.taskService.createMemberThreadBotViewerForGraph(
+      params.actorMemberId,
+    );
     const hydrated = this.taskService.hydrateTasksForGraph({
       rows: visibleRows,
       liveMap,
       nowMs,
       canViewTask: canViewFlowTask,
+      canViewThreadBot,
     });
     const hydratedById = new Map(hydrated.map((t) => [t.taskId, t]));
 
@@ -1821,7 +1825,7 @@ export class BotGraphService {
       targetBotId?: string | null;
       workspaceId?: string | null;
     }): boolean => {
-      if (link.targetBotId && invisibleBotIdSet.has(link.targetBotId)) {
+      if (link.targetBotId && !canViewThreadBot(link.targetBotId)) {
         return false;
       }
       if (link.kind === "agent" && invisibleAgentIds.has(link.targetId)) {
@@ -1844,7 +1848,10 @@ export class BotGraphService {
         }
       } else if (link.kind === "thread") {
         const thr = this.memoryStore.getThread(link.targetId);
-        if (thr && invisibleBotIdSet.has(thr.botId)) {
+        const threadVisible = thr
+          ? canViewThreadBot(thr.botId)
+          : Boolean(link.targetBotId) && canViewThreadBot(link.targetBotId!);
+        if (!threadVisible) {
           return false;
         }
       }
@@ -1852,7 +1859,7 @@ export class BotGraphService {
       if (wsId) {
         const ws = workspacesById.get(wsId);
         const wsBotId = extractWorkspaceBotOwnerId(ws?.ownerKind, ws?.ownerId);
-        if (wsBotId && invisibleBotIdSet.has(wsBotId)) {
+        if (wsBotId && !canViewThreadBot(wsBotId)) {
           return false;
         }
       }
@@ -1932,6 +1939,12 @@ export class BotGraphService {
       const visibleUnmet = task.unmetDependencies.filter((u) => visibleTaskIdSet.has(u.taskId));
       const safeParentId =
         task.parentTaskId && visibleTaskIdSet.has(task.parentTaskId) ? task.parentTaskId : null;
+      const safeThreadLinkIds = new Set(
+        safeLinks.filter((l) => l.kind === "thread").map((l) => l.targetId.trim()),
+      );
+      const safeLinkedThreads = (task.linkedThreads ?? []).filter(
+        (brief) => brief.relation === "source" || safeThreadLinkIds.has(brief.threadId),
+      );
 
       return {
         taskId: task.taskId,
@@ -1959,6 +1972,8 @@ export class BotGraphService {
         laneIndex: laneIndexByBotId.get(task.ownerBotId) ?? 0,
         treeRowIndex: dagLayers.treeRowByTaskId.get(task.taskId) ?? 0,
         mountedAgents: Array.from(mountedById.values()),
+        sourceThreadId: task.sourceThread?.threadId ?? null,
+        linkedThreads: safeLinkedThreads,
       };
     });
 

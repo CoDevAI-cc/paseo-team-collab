@@ -4,6 +4,8 @@ import {
   BotEventKindSchema,
   BotGuardrailsSchema,
   DEFAULT_BOT_GUARDRAILS,
+  computeThreadAutoArchiveAt,
+  DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   DEFAULT_BOT_WORKBENCH_UI_PREFERENCES,
   isBotWithinQuietHours,
   DEFAULT_DEVICE_SOUND_PREFERENCES,
@@ -15,6 +17,10 @@ import {
   DEFAULT_TEAM_BOTS_SETTINGS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   DEFAULT_TEAM_MCP_REGISTRY_SETTINGS,
+  deriveBotTaskThreadLifecycleState,
+  isThreadTaskCooldownElapsed,
+  MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
+  resolveEffectiveTaskAutoArchiveHours,
   SidebarCustomFieldsSchema,
   SidebarDevicePreferencesSchema,
   SidebarFieldPlacementsSchema,
@@ -224,6 +230,7 @@ describe("persisted settings schemas & evolution guards", () => {
       auditRetentionDays: 180,
       dailyMemberBudgetUsd: 0,
       dailyWorkspaceBudgetUsd: 42.5,
+      botThreadTaskAutoArchiveHours: 24,
       soundAlerts: DEFAULT_HOST_SOUND_ALERT_SETTINGS,
       naming: DEFAULT_HOST_NAMING_SETTINGS,
       modelsDevEnabled: true,
@@ -813,5 +820,91 @@ describe("persisted settings schemas & evolution guards", () => {
         utcLate,
       ),
     ).toBe(true);
+  });
+
+  it("supports botThreadTaskAutoArchiveHours at v1 and Bot-level taskAutoArchiveHours override helpers", () => {
+    expect(teamCollabSettings.version).toBe(1);
+    expect(DEFAULT_TEAM_COLLAB_SETTINGS.botThreadTaskAutoArchiveHours).toBe(24);
+    expect(DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS).toBe(24);
+    expect(MAX_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS).toBe(720);
+
+    expect(TeamCollabSettingsSchema.parse({}).botThreadTaskAutoArchiveHours).toBe(24);
+    expect(
+      TeamCollabSettingsSchema.parse({ botThreadTaskAutoArchiveHours: 0 })
+        .botThreadTaskAutoArchiveHours,
+    ).toBe(0);
+    expect(
+      TeamCollabSettingsSchema.parse({ botThreadTaskAutoArchiveHours: 720 })
+        .botThreadTaskAutoArchiveHours,
+    ).toBe(720);
+    expect(
+      TeamCollabSettingsSchema.parse({ botThreadTaskAutoArchiveHours: -5 })
+        .botThreadTaskAutoArchiveHours,
+    ).toBe(24);
+    expect(
+      TeamCollabSettingsSchema.parse({ botThreadTaskAutoArchiveHours: 999 })
+        .botThreadTaskAutoArchiveHours,
+    ).toBe(24);
+
+    expect(BotGuardrailsSchema.parse({}).taskAutoArchiveHours).toBeUndefined();
+    expect(
+      BotGuardrailsSchema.parse({ taskAutoArchiveHours: null }).taskAutoArchiveHours,
+    ).toBeNull();
+    expect(BotGuardrailsSchema.parse({ taskAutoArchiveHours: 0 }).taskAutoArchiveHours).toBe(0);
+    expect(BotGuardrailsSchema.parse({ taskAutoArchiveHours: 48 }).taskAutoArchiveHours).toBe(48);
+
+    expect(resolveEffectiveTaskAutoArchiveHours({ taskAutoArchiveHours: undefined }, 12)).toBe(12);
+    expect(resolveEffectiveTaskAutoArchiveHours({ taskAutoArchiveHours: null }, 12)).toBe(12);
+    expect(resolveEffectiveTaskAutoArchiveHours({ taskAutoArchiveHours: 0 }, 12)).toBe(0);
+    expect(resolveEffectiveTaskAutoArchiveHours({ taskAutoArchiveHours: 48 }, 0)).toBe(48);
+
+    const baseIso = "2026-12-18T10:00:00.000Z";
+    expect(computeThreadAutoArchiveAt(baseIso, 0)).toBeNull();
+    expect(computeThreadAutoArchiveAt(baseIso, 24)).toBe("2026-12-19T10:00:00.000Z");
+    expect(isThreadTaskCooldownElapsed(baseIso, 24, Date.parse("2026-12-19T09:59:59.000Z"))).toBe(
+      false,
+    );
+    expect(isThreadTaskCooldownElapsed(baseIso, 24, Date.parse("2026-12-19T10:00:00.000Z"))).toBe(
+      true,
+    );
+    expect(isThreadTaskCooldownElapsed(baseIso, 0, Date.parse("2026-12-25T10:00:00.000Z"))).toBe(
+      false,
+    );
+
+    const baseThread = {
+      threadId: "thr_1",
+      title: "Feature A",
+      kind: "human" as const,
+      isPrimary: false,
+      pinnedAt: null,
+      archivedAt: null,
+    };
+    expect(deriveBotTaskThreadLifecycleState({ thread: baseThread, allTasksTerminal: true })).toBe(
+      "ready_to_archive",
+    );
+    expect(
+      deriveBotTaskThreadLifecycleState({
+        thread: { ...baseThread, isPrimary: true },
+        allTasksTerminal: true,
+      }),
+    ).toBe("active");
+    expect(
+      deriveBotTaskThreadLifecycleState({
+        thread: { ...baseThread, pinnedAt: baseIso },
+        allTasksTerminal: true,
+      }),
+    ).toBe("active");
+    expect(
+      deriveBotTaskThreadLifecycleState({
+        thread: { ...baseThread, kind: "delegation" },
+        allTasksTerminal: true,
+      }),
+    ).toBe("active");
+    expect(
+      deriveBotTaskThreadLifecycleState({
+        thread: { ...baseThread, archivedAt: baseIso },
+        allTasksTerminal: true,
+      }),
+    ).toBe("archived");
   });
 });

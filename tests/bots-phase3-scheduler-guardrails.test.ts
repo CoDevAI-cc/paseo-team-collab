@@ -3799,4 +3799,494 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       warnSpy.mockRestore();
     }
   });
+
+  it("sweeps task-completed human threads with cooldown, pause guardrails, fail-closed agents.list, audit, and Revision 2b probe safety", async () => {
+    const oldIso = "2026-12-18T00:00:00.000Z";
+    const recentIso = "2026-12-19T22:00:00.000Z";
+    const nowMs = Date.parse("2026-12-20T00:00:00.000Z");
+
+    const hostPolicies = {
+      enforceWorktreeOnCreate: true,
+      botThreadTaskAutoArchiveHours: 24,
+    };
+    const sweepRuntime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      usageLedger,
+      botNotifier,
+      getPolicies: () => hostPolicies,
+      getScheduler: () => scheduler,
+    });
+
+    await sweepRuntime.createBot(
+      {
+        id: "sweep-bot",
+        name: "Sweep Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      mockPaseo,
+    );
+    await sweepRuntime.createBot(
+      {
+        id: "disabled-bot",
+        name: "Disabled Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        guardrails: {
+          ...botStore.getBot("sweep-bot")!.guardrails,
+          taskAutoArchiveHours: 0,
+        },
+      },
+      mockPaseo,
+    );
+
+    const addThr = (
+      threadId: string,
+      botId: string,
+      opts: Partial<{
+        isPrimary: boolean;
+        pinnedAt: string | null;
+        lastActivityAt: string;
+        lastTurnAsksUser: boolean;
+        archivedAt: string | null;
+        archivedReason: "tasks_completed" | "user" | "paseo_archived" | null;
+      }> = {},
+    ) => {
+      memoryStore.upsertThread({
+        threadId,
+        botId,
+        agentId: `ag_${threadId}`,
+        title: threadId,
+        isPrimary: opts.isPrimary ?? false,
+        kind: "human",
+        titleSource: "user",
+        createdByMemberId: "jerry",
+        createdAt: oldIso,
+        lastActivityAt: opts.lastActivityAt ?? oldIso,
+        pinnedAt: opts.pinnedAt ?? null,
+        lastTurnAsksUser: opts.lastTurnAsksUser ?? false,
+        archivedAt: opts.archivedAt ?? null,
+        archivedReason: opts.archivedReason ?? null,
+      });
+    };
+
+    const addDoneTask = (threadId: string, botId: string, ts: string) => {
+      const task = memoryStore.createTask({
+        title: `Task for ${threadId}`,
+        status: "done",
+        ownerBotId: botId,
+        requesterKind: "member",
+        requesterId: "jerry",
+        sourceThreadId: threadId,
+        eventActorKind: "member",
+        eventActorId: "jerry",
+      });
+      const db = new DatabaseSync(path.join(botStore.botsRootDir, "bots.sqlite"));
+      db.prepare(`UPDATE bot_tasks SET updated_at = ?, completed_at = ? WHERE task_id = ?`).run(
+        ts,
+        ts,
+        task.taskId,
+      );
+      db.close();
+      return task;
+    };
+
+    addThr("thr_ready_due", "sweep-bot");
+    addDoneTask("thr_ready_due", "sweep-bot", oldIso);
+
+    addThr("thr_zero", "sweep-bot");
+    addThr("thr_pri", "sweep-bot", { isPrimary: true });
+    addDoneTask("thr_pri", "sweep-bot", oldIso);
+    addThr("thr_pinned", "sweep-bot", { pinnedAt: oldIso });
+    addDoneTask("thr_pinned", "sweep-bot", oldIso);
+    addThr("thr_cooldown_task", "sweep-bot");
+    addDoneTask("thr_cooldown_task", "sweep-bot", recentIso);
+    addThr("thr_cooldown_thr", "sweep-bot", { lastActivityAt: recentIso });
+    addDoneTask("thr_cooldown_thr", "sweep-bot", oldIso);
+    addThr("thr_running", "sweep-bot");
+    addDoneTask("thr_running", "sweep-bot", oldIso);
+    addThr("thr_waiting", "sweep-bot");
+    addDoneTask("thr_waiting", "sweep-bot", oldIso);
+    addThr("thr_perm", "sweep-bot");
+    addDoneTask("thr_perm", "sweep-bot", oldIso);
+    addThr("thr_attn", "sweep-bot");
+    addDoneTask("thr_attn", "sweep-bot", oldIso);
+    addThr("thr_asks", "sweep-bot", { lastTurnAsksUser: true });
+    addDoneTask("thr_asks", "sweep-bot", oldIso);
+    addThr("thr_out_del", "sweep-bot");
+    addDoneTask("thr_out_del", "sweep-bot", oldIso);
+    addThr("thr_dispatch", "sweep-bot");
+    addDoneTask("thr_dispatch", "sweep-bot", oldIso);
+    addThr("thr_bot_off", "disabled-bot");
+    addDoneTask("thr_bot_off", "disabled-bot", oldIso);
+
+    memoryStore.createDelegation({
+      delegationId: "del_out_active",
+      callerAgentId: "ag_thr_out_del",
+      callerWorkspaceId: null,
+      callerTitle: "Caller",
+      botId: "disabled-bot",
+      botName: "Disabled Bot",
+      botThreadId: "thr_bot_off",
+      botAgentId: "ag_other_del",
+      actorMemberId: "jerry",
+      taskSummary: "Active outbound delegation",
+      mode: "async",
+      status: "running",
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: oldIso,
+      updatedAt: oldIso,
+      completedAt: null,
+    });
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp_running_1",
+      sourceBotId: "sweep-bot",
+      sourceThreadId: "thr_dispatch",
+      targetAgentId: "ag_worker_dsp",
+      workspaceId: "ws-1",
+      action: "create",
+      notifyOnComplete: true,
+      createdAt: oldIso,
+    });
+
+    const archiveAgentCalls: string[] = [];
+    const liveEntries = [
+      { id: "ag_thr_ready_due", status: "idle", archivedAt: null },
+      { id: "ag_thr_running", status: "running", archivedAt: null },
+      { id: "ag_thr_waiting", status: "idle", waitingOn: 1, archivedAt: null },
+      {
+        id: "ag_thr_perm",
+        status: "idle",
+        pendingPermissions: [{ id: "p1" }],
+        archivedAt: null,
+      },
+      { id: "ag_thr_attn", status: "idle", requiresAttention: true, archivedAt: null },
+    ];
+
+    const sweepPaseo = {
+      agents: {
+        list: async () => ({
+          entries: liveEntries,
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: (agentId: string) => ({
+          send: async () => {},
+          archive: async () => {
+            archiveAgentCalls.push(agentId);
+            return { archivedAt: new Date(nowMs).toISOString() };
+          },
+          refresh: async () => ({ agent: { id: agentId, status: "idle", archivedAt: null } }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    // Fail-closed: agents.list failure skips sweep without archiving anything
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const brokenPaseo = {
+        agents: {
+          list: async () => {
+            throw new Error("daemon unavailable");
+          },
+        },
+      } as unknown as PluginHookContext["paseo"];
+      expect(await sweepRuntime.sweepTaskCompletedHumanThreads(brokenPaseo, nowMs)).toEqual({
+        archivedThreadIds: [],
+      });
+      expect(memoryStore.getThread("thr_ready_due")?.archivedAt).toBeNull();
+
+      // Normal sweep archives ONLY thr_ready_due without ever calling hard agent archive()
+      const res = await sweepRuntime.sweepTaskCompletedHumanThreads(sweepPaseo, nowMs);
+      expect(res.archivedThreadIds).toEqual(["thr_ready_due"]);
+      expect(archiveAgentCalls).toEqual([]);
+      expect(memoryStore.getThread("thr_ready_due")?.archivedReason).toBe("tasks_completed");
+      for (const keepActive of [
+        "thr_zero",
+        "thr_pri",
+        "thr_pinned",
+        "thr_cooldown_task",
+        "thr_cooldown_thr",
+        "thr_running",
+        "thr_waiting",
+        "thr_perm",
+        "thr_attn",
+        "thr_asks",
+        "thr_out_del",
+        "thr_dispatch",
+        "thr_bot_off",
+      ]) {
+        expect(
+          memoryStore.getThread(keepActive)?.archivedAt,
+          `${keepActive} must stay active`,
+        ).toBeNull();
+      }
+
+      // Audit event written with cooldownBaseAt
+      const audits = usageLedger.queryAuditEvents({
+        category: "workspace_lifecycle",
+        limit: 20,
+      }).events;
+      const autoAudit = audits.find((a) => a.action === "bot.thread.auto_archived_tasks_completed");
+      expect(autoAudit).toBeDefined();
+      expect(JSON.parse(autoAudit!.detail!)).toMatchObject({
+        botId: "sweep-bot",
+        cooldownHours: 24,
+        archivedThreadIds: ["thr_ready_due"],
+        cooldownBaseAtByThreadId: { thr_ready_due: oldIso },
+      });
+
+      // evaluateThreadsAndRuntimeStatus surfaces taskSummary pause reasons & readyToArchive
+      const summary = (await sweepRuntime.listBots("jerry", sweepPaseo)).bots.find(
+        (b) => b.bot.id === "sweep-bot",
+      )!;
+      const byId = new Map(summary.threads.map((t) => [t.threadId, t]));
+      expect(byId.get("thr_zero")?.taskSummary).toBeUndefined();
+      expect(byId.get("thr_asks")?.taskSummary?.readyToArchive).toBe(true);
+      expect(byId.get("thr_asks")?.taskSummary?.autoArchivePausedReason).toBe("asks_user");
+      expect(byId.get("thr_running")?.taskSummary?.autoArchivePausedReason).toBe("running");
+      expect(byId.get("thr_waiting")?.taskSummary?.autoArchivePausedReason).toBe("waiting_on");
+      expect(byId.get("thr_perm")?.taskSummary?.autoArchivePausedReason).toBe("pending_permission");
+      expect(byId.get("thr_attn")?.taskSummary?.autoArchivePausedReason).toBe("requires_attention");
+      expect(byId.get("thr_out_del")?.taskSummary?.autoArchivePausedReason).toBe(
+        "active_delegation",
+      );
+      expect(byId.get("thr_dispatch")?.taskSummary?.autoArchivePausedReason).toBe(
+        "active_delegation",
+      );
+
+      // Revision 2b: transient_error and unavailable NEVER flip archived_reason to paseo_archived
+      const transientPaseo = {
+        agents: {
+          ref: () => ({
+            send: async () => {},
+            refresh: async () => {
+              throw new Error("socket hang up");
+            },
+          }),
+        },
+      } as unknown as PluginHookContext["paseo"];
+      await expect(
+        sweepRuntime.sendMessage(
+          {
+            botId: "sweep-bot",
+            threadId: "thr_ready_due",
+            actorMemberId: "jerry",
+            text: "Hello again",
+          },
+          transientPaseo,
+        ),
+      ).rejects.toThrow(/unable to verify paseo agent status/i);
+      expect(memoryStore.getThread("thr_ready_due")?.archivedReason).toBe("tasks_completed");
+
+      const sysTransient = await sweepRuntime.reopenThreadIfSoftArchived({
+        threadIds: ["thr_ready_due"],
+        allowedReasons: ["tasks_completed"],
+        mode: "system",
+        paseo: { agents: { ref: () => ({}) } } as unknown as PluginHookContext["paseo"],
+      });
+      expect(sysTransient).toEqual({
+        reopenedThreadIds: [],
+        reopenedBotIds: [],
+        paseoArchivedThreadIds: [],
+      });
+      expect(memoryStore.getThread("thr_ready_due")?.archivedReason).toBe("tasks_completed");
+
+      // confirmed_alive reopens via sendMessage
+      const aliveRes = await sweepRuntime.sendMessage(
+        {
+          botId: "sweep-bot",
+          threadId: "thr_ready_due",
+          actorMemberId: "jerry",
+          text: "Back in business",
+        },
+        sweepPaseo,
+      );
+      expect(aliveRes.threadId).toBe("thr_ready_due");
+      expect(memoryStore.getThread("thr_ready_due")?.archivedAt).toBeNull();
+
+      // confirmed_dead flips archived_reason to paseo_archived and rejects reopen
+      memoryStore.setThreadArchived("thr_ready_due", true, "tasks_completed", oldIso);
+      const deadPaseo = {
+        agents: {
+          ref: () => ({
+            send: async () => {},
+            refresh: async () => ({
+              agent: { id: "ag_thr_ready_due", archivedAt: "2026-12-20T01:00:00.000Z" },
+            }),
+          }),
+        },
+      } as unknown as PluginHookContext["paseo"];
+      await expect(
+        sweepRuntime.sendMessage(
+          {
+            botId: "sweep-bot",
+            threadId: "thr_ready_due",
+            actorMemberId: "jerry",
+            text: "Should fail",
+          },
+          deadPaseo,
+        ),
+      ).rejects.toThrow(/paseo agent was archived/i);
+      expect(memoryStore.getThread("thr_ready_due")?.archivedReason).toBe("paseo_archived");
+
+      // Implicit dispatch fallback on user-archived thread does NOT reopen user-archived thread
+      addThr("thr_user_impl", "sweep-bot", {
+        archivedAt: oldIso,
+        archivedReason: "user",
+      });
+      const implRes = await sweepRuntime.sendMessage(
+        {
+          botId: "sweep-bot",
+          threadId: "thr_user_impl",
+          actorMemberId: "jerry",
+          text: "Implicit dispatch",
+          allowArchivedFallback: true,
+        },
+        sweepPaseo,
+      );
+      expect(implRes.threadId).not.toBe("thr_user_impl");
+      expect(memoryStore.getThread("thr_user_impl")?.archivedReason).toBe("user");
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("H3: paginates past >200 older zero-task and paused threads so later due threads still soft-archive", async () => {
+    const nowMs = Date.parse("2026-12-20T00:00:00.000Z");
+    const baseMs = Date.parse("2026-12-10T00:00:00.000Z");
+    const sweepRuntime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      usageLedger,
+      botNotifier,
+      getPolicies: () => ({
+        enforceWorktreeOnCreate: true,
+        botThreadTaskAutoArchiveHours: 24,
+      }),
+      getScheduler: () => scheduler,
+    });
+    await sweepRuntime.createBot(
+      {
+        id: "h3-bot",
+        name: "H3 Sweep Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      mockPaseo,
+    );
+
+    const makeIso = (offsetMinutes: number) =>
+      new Date(baseMs + offsetMinutes * 60_000).toISOString();
+
+    // 220 older zero-task human threads (filtered out by SQL EXISTS)
+    for (let i = 0; i < 220; i += 1) {
+      const ts = makeIso(i);
+      memoryStore.upsertThread({
+        threadId: `thr_h3_zero_${String(i).padStart(3, "0")}`,
+        botId: "h3-bot",
+        agentId: `ag_h3_zero_${i}`,
+        title: `Zero ${i}`,
+        isPrimary: false,
+        kind: "human",
+        titleSource: "user",
+        createdByMemberId: "jerry",
+        createdAt: ts,
+        lastActivityAt: ts,
+      });
+    }
+
+    // 210 older paused human threads (have completed task, but asks_user guardrail pauses them)
+    for (let i = 0; i < 210; i += 1) {
+      const ts = makeIso(1000 + i);
+      const tid = `thr_h3_paused_${String(i).padStart(3, "0")}`;
+      memoryStore.upsertThread({
+        threadId: tid,
+        botId: "h3-bot",
+        agentId: `ag_h3_paused_${i}`,
+        title: `Paused ${i}`,
+        isPrimary: false,
+        kind: "human",
+        titleSource: "user",
+        createdByMemberId: "jerry",
+        createdAt: ts,
+        lastActivityAt: ts,
+        lastTurnAsksUser: true,
+      });
+      const t = memoryStore.createTask({
+        title: `Paused task ${i}`,
+        status: "done",
+        ownerBotId: "h3-bot",
+        requesterKind: "member",
+        requesterId: "jerry",
+        sourceThreadId: tid,
+        eventActorKind: "member",
+        eventActorId: "jerry",
+      });
+      const rawDb = new DatabaseSync(path.join(botStore.botsRootDir, "bots.sqlite"));
+      rawDb
+        .prepare(`UPDATE bot_tasks SET updated_at = ?, completed_at = ? WHERE task_id = ?`)
+        .run(ts, ts, t.taskId);
+      rawDb.close();
+    }
+
+    // One newer due thread sitting behind >200 zero-task AND >200 paused threads
+    const dueTs = makeIso(2000);
+    memoryStore.upsertThread({
+      threadId: "thr_h3_due_tail",
+      botId: "h3-bot",
+      agentId: "ag_h3_due_tail",
+      title: "Due Tail Thread",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "jerry",
+      createdAt: dueTs,
+      lastActivityAt: dueTs,
+    });
+    const dueTask = memoryStore.createTask({
+      title: "Due task",
+      status: "done",
+      ownerBotId: "h3-bot",
+      requesterKind: "member",
+      requesterId: "jerry",
+      sourceThreadId: "thr_h3_due_tail",
+      eventActorKind: "member",
+      eventActorId: "jerry",
+    });
+    const rawDueDb = new DatabaseSync(path.join(botStore.botsRootDir, "bots.sqlite"));
+    rawDueDb
+      .prepare(`UPDATE bot_tasks SET updated_at = ?, completed_at = ? WHERE task_id = ?`)
+      .run(dueTs, dueTs, dueTask.taskId);
+    rawDueDb.close();
+
+    const h3Paseo = {
+      agents: {
+        list: async () => ({
+          entries: [{ id: "ag_h3_due_tail", status: "idle", archivedAt: null }],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const res = await sweepRuntime.sweepTaskCompletedHumanThreads(h3Paseo, nowMs);
+    expect(res.archivedThreadIds).toEqual(["thr_h3_due_tail"]);
+    expect(memoryStore.getThread("thr_h3_due_tail")?.archivedReason).toBe("tasks_completed");
+    expect(memoryStore.getThread("thr_h3_zero_000")?.archivedAt).toBeNull();
+    expect(memoryStore.getThread("thr_h3_paused_000")?.archivedAt).toBeNull();
+  });
 });

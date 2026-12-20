@@ -965,6 +965,7 @@ export const teamCollabBotsTaskUpdateRpc = defineRpc({
     dependsOn: z.array(BotTaskIdSchema).max(20).optional(),
     blockedReason: z.string().trim().max(500).nullable().optional(),
     openspecRef: z.string().trim().max(240).nullable().optional(),
+    sourceThreadId: z.string().trim().min(1).max(128).nullable().optional(),
     acceptanceCriteria: z.array(z.string().trim().min(1).max(300)).max(20).optional(),
     deliverablesAdd: z.array(BotTaskDeliverableInputSchema).max(10).optional(),
     deliverablesRemoveIds: z.array(z.string().trim().min(1).max(64)).max(20).optional(),

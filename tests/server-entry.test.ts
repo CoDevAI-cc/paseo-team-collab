@@ -70,6 +70,10 @@ function createMockServer() {
     (input: unknown, ctx: { push: (event: unknown) => void; signal: AbortSignal }) => unknown
   >();
   const registeredHooks = new Map<string, Array<(payload: unknown, ctx: unknown) => unknown>>();
+  const settingsSubscribers = new Map<
+    string,
+    Array<(state: { status: "ready"; revision: string; values: Record<string, unknown> }) => void>
+  >();
   const pendingReads: Promise<unknown>[] = [];
 
   const server: PluginServerContext = {
@@ -85,7 +89,18 @@ function createMockServer() {
           pendingReads.push(p);
           return p;
         },
-        subscribe: () => () => {},
+        subscribe: (cb) => {
+          const list = settingsSubscribers.get(definition.id) ?? [];
+          list.push(
+            cb as (state: {
+              status: "ready";
+              revision: string;
+              values: Record<string, unknown>;
+            }) => void,
+          );
+          settingsSubscribers.set(definition.id, list);
+          return () => {};
+        },
       };
     },
     handle(contract, handler) {
@@ -137,6 +152,7 @@ function createMockServer() {
     registeredRpcHandlers,
     registeredSubscriptionHandlers,
     registeredHooks,
+    settingsSubscribers,
     flushInitialReads: async () => {
       await Promise.allSettled(pendingReads);
       await new Promise((resolve) => setTimeout(resolve, 25));
@@ -532,6 +548,134 @@ describe("index.server.ts entry point", () => {
       expect.objectContaining({ taskId: seededTask.taskId, eventKind: "updated" }),
     );
     ac.abort();
+  });
+
+  it("reopens soft-archived bot threads on non-automated agent.turn.before while leaving paseo_archived closed", async () => {
+    const seedStore = new BotStore({ dataDir: tmpDir });
+    seedStore.upsertBot(
+      makeBotDefinition({
+        id: "turn-reopen-bot",
+        name: "Turn Reopen Bot",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+        primaryAgentId: "ag_turn_pri",
+      }),
+    );
+    const seedMemory = new BotMemoryStore(seedStore);
+    const ts = "2026-12-18T00:00:00.000Z";
+    seedMemory.upsertThread({
+      threadId: "thr_turn_pri",
+      botId: "turn-reopen-bot",
+      agentId: "ag_turn_pri",
+      title: "Primary",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+    });
+    seedMemory.upsertThread({
+      threadId: "thr_turn_completed",
+      botId: "turn-reopen-bot",
+      agentId: "ag_turn_completed",
+      title: "Completed Thread",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "tasks_completed",
+    });
+    seedMemory.upsertThread({
+      threadId: "thr_turn_dead",
+      botId: "turn-reopen-bot",
+      agentId: "ag_turn_dead",
+      title: "Dead Thread",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "paseo_archived",
+    });
+    seedMemory.close();
+
+    const mock = createMockServer();
+    teardown = contribute(mock.server, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+
+    const turnBeforeHook = mock.registeredHooks.get("agent.turn.before")?.[0];
+    expect(turnBeforeHook).toBeTypeOf("function");
+
+    await turnBeforeHook!(
+      {
+        agent: {
+          id: "ag_turn_completed",
+          title: "Completed Thread",
+          workspaceId: null,
+          parentAgentId: null,
+          provider: "codex/gpt-5",
+          cwd: tmpDir,
+          background: false,
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "turn-reopen-bot" },
+        },
+        turnId: "turn_reopen_1",
+      },
+      { paseo: {} },
+    );
+    await turnBeforeHook!(
+      {
+        agent: {
+          id: "ag_turn_dead",
+          title: "Dead Thread",
+          workspaceId: null,
+          parentAgentId: null,
+          provider: "codex/gpt-5",
+          cwd: tmpDir,
+          background: false,
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "turn-reopen-bot" },
+        },
+        turnId: "turn_dead_1",
+      },
+      { paseo: {} },
+    );
+
+    const verifyStore = new BotStore({ dataDir: tmpDir });
+    const verifyMemory = new BotMemoryStore(verifyStore);
+    expect(verifyMemory.getThread("thr_turn_completed")?.archivedAt).toBeNull();
+    expect(verifyMemory.getThread("thr_turn_dead")?.archivedReason).toBe("paseo_archived");
+    verifyMemory.close();
+  });
+
+  it("L3: records policy.update audit diff when botThreadTaskAutoArchiveHours changes", async () => {
+    const mock = createMockServer();
+    teardown = contribute(mock.server, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+
+    const subs = mock.settingsSubscribers.get(teamCollabSettings.id) ?? [];
+    expect(subs.length).toBeGreaterThan(0);
+
+    // Emit updated settings with botThreadTaskAutoArchiveHours: 24 -> 72
+    const nextValues = teamCollabSettings.schema.parse({
+      ...DEFAULT_TEAM_COLLAB_SETTINGS,
+      botThreadTaskAutoArchiveHours: 72,
+    }) as Record<string, unknown>;
+    for (const cb of subs) {
+      cb({ status: "ready", revision: "rev_2", values: nextValues });
+    }
+
+    const auditHandler = mock.registeredRpcHandlers.get(Contracts.teamCollabAuditQueryRpc.name);
+    expect(auditHandler).toBeTypeOf("function");
+    const auditRes = (await auditHandler!({ category: "policy_change", limit: 20 }, {})) as {
+      events: Array<{ action: string; summary: string; detail: string | null }>;
+    };
+    const hit = auditRes.events.find(
+      (ev) => ev.action === "policy.update" && ev.summary.includes("botThreadTaskAutoArchiveHours"),
+    );
+    expect(hit).toBeTruthy();
+    expect(JSON.parse(hit!.detail ?? "{}")).toMatchObject({
+      botThreadTaskAutoArchiveHours: { from: 24, to: 72 },
+    });
   });
 
   it("enforces unattended child modeId guardrail with native isUnattended priority and zero human false positives", async () => {

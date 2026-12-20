@@ -4,6 +4,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+  DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   getRecommendedHostSkillIdsForTemplate,
   type BotBuiltinToolGroup,
   type BotDefinition,
@@ -157,6 +158,9 @@ export function BotSkillsTriggersPanels({
   const [allowedProjectsInput, setAllowedProjectsInput] = useState(
     bot.guardrails.allowedProjectKeys.join(", "),
   );
+  const [taskAutoArchiveHours, setTaskAutoArchiveHours] = useState<number | null>(
+    bot.guardrails.taskAutoArchiveHours ?? null,
+  );
 
   // Schedule draft
   const [newSchedId, setNewSchedId] = useState("");
@@ -189,6 +193,7 @@ export function BotSkillsTriggersPanels({
     setWritePolicy(bot.guardrails.writePolicy);
     setPlanGateEnabled(bot.planGateEnabled !== false);
     setAllowedProjectsInput(bot.guardrails.allowedProjectKeys.join(", "));
+    setTaskAutoArchiveHours(bot.guardrails.taskAutoArchiveHours ?? null);
   }, [bot]);
 
   useEffect(() => {
@@ -437,6 +442,7 @@ export function BotSkillsTriggersPanels({
           eventCooldownSec,
           writePolicy,
           allowedProjectKeys,
+          taskAutoArchiveHours,
         },
       });
       toast.show(t("bots.toastGuardrailsSaved"), { variant: "success" });
@@ -1612,6 +1618,64 @@ export function BotSkillsTriggersPanels({
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
           {t("bots.planGateHint")}
         </Text>
+
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+          {t("bots.guardrailTaskAutoArchiveLabel")}
+        </Text>
+        <View style={styles.chipRow}>
+          {(() => {
+            const hostDefault =
+              hostEntry.latestSnapshot?.policies?.botThreadTaskAutoArchiveHours ??
+              DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS;
+            const choices: Array<number | null> = [null, 0, 6, 24, 72, 168];
+            if (taskAutoArchiveHours !== null && !choices.includes(taskAutoArchiveHours)) {
+              choices.push(taskAutoArchiveHours);
+            }
+            return choices.map((opt) => {
+              const active = taskAutoArchiveHours === opt;
+              let label: string;
+              if (opt === null) {
+                label =
+                  hostDefault > 0
+                    ? t("bots.guardrailTaskAutoArchiveInherit", { hours: hostDefault })
+                    : t("bots.guardrailTaskAutoArchiveInheritOff");
+              } else if (opt === 0) {
+                label = t("bots.guardrailTaskAutoArchiveOff");
+              } else if (opt % 24 === 0 && opt >= 168) {
+                label = t("bots.guardrailTaskAutoArchiveDays", { days: opt / 24 });
+              } else {
+                label = t("bots.guardrailTaskAutoArchiveHours", { hours: opt });
+              }
+              return (
+                <Pressable
+                  key={opt === null ? "auto-arch-inherit" : `auto-arch-${opt}`}
+                  testID={`bot-guardrail-auto-archive-${opt === null ? "inherit" : String(opt)}`}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  disabled={!canEdit}
+                  onPress={() => setTaskAutoArchiveHours(opt)}
+                  style={[
+                    styles.chipBtn,
+                    {
+                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
+                      borderColor: active ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      fontSize: 11,
+                      fontWeight: active ? "600" : "400",
+                    }}
+                  >
+                    {label}
+                  </Text>
+                </Pressable>
+              );
+            });
+          })()}
+        </View>
 
         {canEdit ? (
           <Pressable

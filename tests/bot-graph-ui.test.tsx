@@ -38,6 +38,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 
 import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
+import { BotTaskFlowView } from "../client/bot-task-flow-view.js";
 import { BotTopologyView } from "../client/bot-topology-view.js";
 import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
 import * as messagesModule from "../client/messages.js";
@@ -670,5 +671,132 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     await act(async () => {
       drawerTree.unmount();
     });
+  });
+
+  it("renders compact linked-thread pills on Task Flow cards and clickable thread rows in Detail Drawer", async () => {
+    setPlatformOs("web");
+    const openWorkbenchMock = vi.fn();
+    const reg = registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: async () => ({ ok: true, workspaceId: "ws", owner: null }) as never,
+      fetchSnapshot: async () => ({}) as never,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      openBotWorkbench: openWorkbenchMock,
+    });
+    const layout = { compact: false, platform: "web" as const };
+    const topo = buildShowcaseBotTopology("mac-studio-01");
+    const baseFlow = buildShowcaseBotTaskFlow("mac-studio-01");
+    const firstTask = baseFlow.tasks[0]!;
+    const linkedThreads = [
+      {
+        threadId: "thr_flow_ui_1",
+        botId: firstTask.ownerBotId,
+        title: "v2.5 Cutover",
+        kind: "human" as const,
+        isPrimary: false,
+        pinned: false,
+        lifecycleState: "ready_to_archive" as const,
+        archivedAt: null,
+        archivedReason: null,
+        autoArchiveAt: "2026-12-19T12:00:00.000Z",
+        relation: "source" as const,
+      },
+      {
+        threadId: "thr_flow_ui_2",
+        botId: firstTask.ownerBotId,
+        title: "Old Thread",
+        kind: "human" as const,
+        isPrimary: false,
+        pinned: false,
+        lifecycleState: "archived" as const,
+        archivedAt: "2026-12-18T12:00:00.000Z",
+        archivedReason: "tasks_completed" as const,
+        autoArchiveAt: null,
+        relation: "link" as const,
+      },
+    ];
+    const enrichedTask = {
+      ...firstTask,
+      sourceThreadId: "thr_flow_ui_1",
+      linkedThreads,
+    };
+    const enrichedFlow = {
+      ...baseFlow,
+      tasks: [enrichedTask, ...baseFlow.tasks.slice(1)],
+    };
+
+    let flowTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      flowTree = TestRenderer.create(
+        <BotTaskFlowView
+          rootTaskChoices={topo.rootTaskChoices}
+          selectedRootTaskId={enrichedFlow.rootTaskId}
+          flow={enrichedFlow}
+          loading={false}
+          layoutMode="swimlane"
+          selectedTaskId={enrichedTask.taskId}
+          containerWidth={1280}
+          compactLayout={false}
+          theme={TEST_THEME}
+          onSelectRootTask={() => {}}
+          onChangeLayoutMode={() => {}}
+          onSelectTask={() => {}}
+          onLocateInTopology={() => {}}
+          onSelectAgent={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    const pill = findByTestIdUnique(flowTree.root, `bot-flow-thread-pill-${enrichedTask.taskId}`);
+    expect(collectTextContent(pill).join(" ")).toContain("v2.5 Cutover +1");
+    await act(async () => flowTree.unmount());
+
+    let drawerTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      drawerTree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "task_node", task: enrichedTask }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={topo}
+          flow={enrichedFlow}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    const section = findByTestIdUnique(drawerTree.root, "bot-graph-drawer-linked-threads");
+    const sectionText = collectTextContent(section).join(" ");
+    expect(sectionText).toContain("v2.5 Cutover");
+    expect(sectionText).toContain("bots.threadKindHuman");
+    expect(sectionText).toContain("bots.threadLifecycleReady");
+    expect(sectionText).toContain("Old Thread");
+    expect(sectionText).toContain("bots.threadLifecycleArchived");
+
+    const openBtn = findByTestIdUnique(
+      drawerTree.root,
+      "bot-graph-drawer-open-thread-thr_flow_ui_1",
+    );
+    await act(async () => {
+      (openBtn.props as { onPress: () => void }).onPress();
+    });
+    expect(openWorkbenchMock).toHaveBeenCalledWith({
+      hostId: "mac-studio-01",
+      botId: enrichedTask.ownerBotId,
+      threadId: "thr_flow_ui_1",
+      actorMemberId: "alice",
+    });
+
+    await act(async () => drawerTree.unmount());
+    reg.dispose();
   });
 });

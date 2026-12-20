@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { BotIdSchema } from "./bots.js";
+import { BotIdSchema, BotTaskThreadBriefSchema } from "./bots.js";
 
 export const TEAM_COLLAB_TASK_ID_META_KEY = "team-collab.task-id" as const;
 export const TEAM_COLLAB_BOT_TASK_TIMELINE_KIND = "team-collab-bot-task-card" as const;
@@ -246,6 +246,8 @@ export const BotTaskRecordSchema = z.object({
   }),
   driftState: BotTaskDriftStateSchema.catch("none").default("none"),
   driftReason: BotTaskDriftReasonSchema.nullable().default(null),
+  sourceThread: BotTaskThreadBriefSchema.nullable().optional(),
+  linkedThreads: z.array(BotTaskThreadBriefSchema).optional(),
 });
 export type BotTaskRecord = z.infer<typeof BotTaskRecordSchema>;
 

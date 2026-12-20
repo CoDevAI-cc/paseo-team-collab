@@ -9,7 +9,10 @@ import {
   classifyMemoryRelPath,
   collectTaskSubtreeIds,
   detectTaskDependencyCycle,
+  isBotTaskActiveStatus,
   isBotTaskTerminalStatus,
+  isThreadTaskCooldownElapsed,
+  pickLaterIsoTimestamp,
   resolveBotThreadKind,
   validateTaskParentReparenting,
   type BotDefinition,
@@ -241,6 +244,16 @@ export interface BotTaskCreateDbInput {
   nowIso?: string;
 }
 
+export interface ThreadTaskClosureRecord {
+  threadId: string;
+  totalCount: number;
+  activeCount: number;
+  terminalCount: number;
+  allTasksTerminal: boolean;
+  lastTaskActivityAt: string | null;
+  directTasks: BotTaskDbRow[];
+}
+
 export interface BotTaskUpdateDbPatch {
   title?: string;
   summary?: string;
@@ -248,6 +261,9 @@ export interface BotTaskUpdateDbPatch {
   priority?: BotTaskPriority;
   ownerBotId?: string;
   parentTaskId?: string | null;
+  sourceThreadId?: string | null;
+  sourceThreadHostId?: string | null;
+  sourceThreadLabel?: string | null;
   dependsOn?: readonly string[];
   blockedReason?: string | null;
   openspecRef?: string | null;
@@ -384,7 +400,8 @@ function mapBotThreadRow(row: BotThreadRow): BotThreadSummary {
   if (
     row.archived_reason === "user" ||
     row.archived_reason === "paseo_archived" ||
-    row.archived_reason === "auto_stale"
+    row.archived_reason === "auto_stale" ||
+    row.archived_reason === "tasks_completed"
   ) {
     archivedReason = row.archived_reason;
   }
@@ -452,7 +469,7 @@ function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefine
   return undefined;
 }
 
-const BOT_MEMORY_SCHEMA_VERSION = 8;
+const BOT_MEMORY_SCHEMA_VERSION = 9;
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -859,6 +876,9 @@ export class BotMemoryStore {
         ON bot_threads(bot_id, kind, archived_at, last_activity_at DESC);
       CREATE INDEX IF NOT EXISTS idx_bot_threads_sweep
         ON bot_threads(archived_at, kind, delegation_settled_at);
+      CREATE INDEX IF NOT EXISTS idx_bot_threads_human_auto_archive
+        ON bot_threads(bot_id, last_activity_at ASC)
+        WHERE archived_at IS NULL AND is_primary = 0 AND pinned_at IS NULL AND kind = 'human';
     `);
 
     const existingEvoCols = new Set(
@@ -1261,6 +1281,29 @@ export class BotMemoryStore {
       )
       .get(agentId) as BotThreadRow | undefined;
     return row ? mapBotThreadRow(row) : null;
+  }
+
+  getThreadsByIds(threadIds: readonly string[]): Map<string, BotThreadSummary> {
+    const out = new Map<string, BotThreadSummary>();
+    if (this.closed || threadIds.length === 0) return out;
+    const unique = Array.from(new Set(threadIds.map((id) => id.trim()).filter(Boolean)));
+    const BATCH_SIZE = 400;
+    for (let i = 0; i < unique.length; i += BATCH_SIZE) {
+      const chunk = unique.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT ${THREAD_SELECT_COLS}
+           FROM bot_threads
+           WHERE thread_id IN (${placeholders})`,
+        )
+        .all(...chunk) as unknown as BotThreadRow[];
+      for (const row of rows) {
+        const mapped = mapBotThreadRow(row);
+        out.set(mapped.threadId, mapped);
+      }
+    }
+    return out;
   }
 
   renameThread(
@@ -1684,7 +1727,7 @@ export class BotMemoryStore {
   archiveThreadsBatch(params: {
     botId: string;
     threadIds: readonly string[];
-    reason: "user" | "auto_stale";
+    reason: "user" | "auto_stale" | "tasks_completed";
     timestamp?: string;
   }): { archivedThreadIds: string[]; failed: Array<{ threadId: string; error: string }> } {
     if (this.closed) {
@@ -1773,6 +1816,508 @@ export class BotMemoryStore {
       )
       .all(botId) as unknown as BotThreadRow[];
     return rows.map(mapBotThreadRow);
+  }
+
+  hasRunningDispatchForThread(threadId: string): boolean {
+    if (this.closed || !threadId.trim()) return false;
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS hit
+         FROM bot_dispatches
+         WHERE source_thread_id = ? AND status = 'running'
+         LIMIT 1`,
+      )
+      .get(threadId.trim()) as { hit?: number } | undefined;
+    return Boolean(row?.hit);
+  }
+
+  findHumanAutoArchiveCandidateThreads(
+    botIds: readonly string[],
+    options:
+      | number
+      | {
+          limit?: number;
+          cursor?: { lastActivityAt: string; threadId: string } | null;
+        } = 200,
+  ): BotThreadSummary[] {
+    if (this.closed || botIds.length === 0) return [];
+    const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return [];
+    const rawLimit = typeof options === "number" ? options : (options.limit ?? 200);
+    const bounded = Math.max(1, Math.min(200, Math.floor(rawLimit)));
+    const cursor =
+      typeof options === "object" &&
+      options !== null &&
+      options.cursor &&
+      options.cursor.lastActivityAt &&
+      options.cursor.threadId
+        ? options.cursor
+        : null;
+    const BATCH_SIZE = 400;
+    const collected: BotThreadSummary[] = [];
+    for (let i = 0; i < unique.length; i += BATCH_SIZE) {
+      const chunk = unique.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const cursorSql = cursor
+        ? `AND (last_activity_at > ? OR (last_activity_at = ? AND thread_id > ?))`
+        : "";
+      const params: Array<string | number> = [...chunk];
+      if (cursor) {
+        params.push(cursor.lastActivityAt, cursor.lastActivityAt, cursor.threadId);
+      }
+      params.push(bounded);
+      const rows = this.db
+        .prepare(
+          `SELECT ${THREAD_SELECT_COLS}
+           FROM bot_threads
+           WHERE bot_id IN (${placeholders})
+             AND archived_at IS NULL
+             AND is_primary = 0
+             AND pinned_at IS NULL
+             AND kind = 'human'
+             AND (
+               EXISTS (SELECT 1 FROM bot_tasks t WHERE t.source_thread_id = bot_threads.thread_id)
+               OR EXISTS (SELECT 1 FROM bot_task_links l WHERE l.kind = 'thread' AND l.target_id = bot_threads.thread_id)
+             )
+             ${cursorSql}
+           ORDER BY last_activity_at ASC, thread_id ASC
+           LIMIT ?`,
+        )
+        .all(...params) as unknown as BotThreadRow[];
+      for (const row of rows) {
+        collected.push(mapBotThreadRow(row));
+      }
+    }
+    collected.sort((a, b) => {
+      if (a.lastActivityAt !== b.lastActivityAt) {
+        return a.lastActivityAt < b.lastActivityAt ? -1 : 1;
+      }
+      if (a.threadId === b.threadId) return 0;
+      return a.threadId < b.threadId ? -1 : 1;
+    });
+    return collected.slice(0, bounded);
+  }
+
+  private queryThreadTaskClosuresInner(
+    threadIds: readonly string[],
+  ): Map<string, ThreadTaskClosureRecord> {
+    const out = new Map<string, ThreadTaskClosureRecord>();
+    if (this.closed || threadIds.length === 0) return out;
+    const uniqueThreads = Array.from(new Set(threadIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueThreads.length === 0) return out;
+
+    const directTaskIdsByThread = new Map<string, Set<string>>();
+    const allSeedTaskIds = new Set<string>();
+    const BATCH_SIZE = 400;
+
+    // SQL 1: Directly linked tasks via source_thread_id or bot_task_links(kind = 'thread').
+    for (let i = 0; i < uniqueThreads.length; i += BATCH_SIZE) {
+      const chunk = uniqueThreads.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const directRows = this.db
+        .prepare(
+          `SELECT DISTINCT source_thread_id AS thread_id, task_id
+           FROM bot_tasks
+           WHERE source_thread_id IN (${placeholders})
+           UNION
+           SELECT DISTINCT l.target_id AS thread_id, l.task_id
+           FROM bot_task_links l
+           WHERE l.kind = 'thread' AND l.target_id IN (${placeholders})`,
+        )
+        .all(...chunk, ...chunk) as Array<{ thread_id: string; task_id: string }>;
+      for (const row of directRows) {
+        const tid = typeof row.thread_id === "string" ? row.thread_id.trim() : "";
+        const taskId = typeof row.task_id === "string" ? row.task_id.trim() : "";
+        if (!tid || !taskId) continue;
+        let set = directTaskIdsByThread.get(tid);
+        if (!set) {
+          set = new Set<string>();
+          directTaskIdsByThread.set(tid, set);
+        }
+        set.add(taskId);
+        allSeedTaskIds.add(taskId);
+      }
+    }
+
+    if (allSeedTaskIds.size === 0) {
+      return out;
+    }
+
+    // SQL 2: Recursive descendant expansion with UNION dedup (cycle-safe) and max depth = BOT_TASK_MAX_TREE_DEPTH.
+    const taskById = new Map<string, BotTaskDbRow>();
+    const seedIds = Array.from(allSeedTaskIds);
+    for (let i = 0; i < seedIds.length; i += BATCH_SIZE) {
+      const chunk = seedIds.slice(i, i + BATCH_SIZE);
+      const valuesSql = chunk.map(() => "(?)").join(", ");
+      const rows = this.db
+        .prepare(
+          `WITH RECURSIVE
+             seed(task_id) AS (VALUES ${valuesSql}),
+             tree(task_id, depth) AS (
+               SELECT task_id, 0 FROM seed
+               UNION
+               SELECT c.task_id, tree.depth + 1
+               FROM bot_tasks c
+               INNER JOIN tree ON c.parent_task_id = tree.task_id
+               WHERE tree.depth < ?
+             )
+           SELECT DISTINCT t.*
+           FROM tree
+           INNER JOIN bot_tasks t ON t.task_id = tree.task_id`,
+        )
+        .all(...chunk, BOT_TASK_MAX_TREE_DEPTH) as Record<string, unknown>[];
+      for (const rawRow of rows) {
+        const mapped = this.mapBotTaskRow(rawRow);
+        taskById.set(mapped.taskId, mapped);
+      }
+    }
+
+    const childrenByParentId = new Map<string, string[]>();
+    for (const task of taskById.values()) {
+      if (!task.parentTaskId) continue;
+      let list = childrenByParentId.get(task.parentTaskId);
+      if (!list) {
+        list = [];
+        childrenByParentId.set(task.parentTaskId, list);
+      }
+      list.push(task.taskId);
+    }
+
+    const MAX_VISITED = 2000;
+    for (const threadId of uniqueThreads) {
+      const directSet = directTaskIdsByThread.get(threadId);
+      if (!directSet || directSet.size === 0) continue;
+
+      const directTasks: BotTaskDbRow[] = [];
+      const visited = new Set<string>();
+      const queue: Array<{ taskId: string; depth: number }> = [];
+      for (const seedId of directSet) {
+        const directRow = taskById.get(seedId);
+        if (!directRow) continue;
+        directTasks.push(directRow);
+        if (!visited.has(seedId) && visited.size < MAX_VISITED) {
+          visited.add(seedId);
+          queue.push({ taskId: seedId, depth: 0 });
+        }
+      }
+      if (directTasks.length === 0) continue;
+
+      let activeCount = 0;
+      let terminalCount = 0;
+      let lastTaskActivityAt: string | null = null;
+      for (let idx = 0; idx < queue.length; idx += 1) {
+        const item = queue[idx]!;
+        const task = taskById.get(item.taskId);
+        if (!task) continue;
+        if (isBotTaskActiveStatus(task.status)) {
+          activeCount += 1;
+        } else if (isBotTaskTerminalStatus(task.status)) {
+          terminalCount += 1;
+        }
+        const taskTs = pickLaterIsoTimestamp(task.completedAt, task.updatedAt);
+        lastTaskActivityAt = pickLaterIsoTimestamp(lastTaskActivityAt, taskTs);
+
+        if (item.depth >= BOT_TASK_MAX_TREE_DEPTH) continue;
+        const children = childrenByParentId.get(item.taskId);
+        if (!children) continue;
+        for (const childId of children) {
+          if (visited.has(childId) || visited.size >= MAX_VISITED) continue;
+          visited.add(childId);
+          queue.push({ taskId: childId, depth: item.depth + 1 });
+        }
+      }
+
+      directTasks.sort((a, b) => {
+        const aActive = isBotTaskActiveStatus(a.status) ? 0 : 1;
+        const bActive = isBotTaskActiveStatus(b.status) ? 0 : 1;
+        if (aActive !== bActive) return aActive - bActive;
+        const updCmp = b.updatedAt.localeCompare(a.updatedAt);
+        if (updCmp !== 0) return updCmp;
+        return a.taskId.localeCompare(b.taskId);
+      });
+
+      const totalCount = activeCount + terminalCount;
+      out.set(threadId, {
+        threadId,
+        totalCount,
+        activeCount,
+        terminalCount,
+        allTasksTerminal: totalCount > 0 && activeCount === 0,
+        lastTaskActivityAt,
+        directTasks,
+      });
+    }
+
+    return out;
+  }
+
+  queryThreadTaskClosures(threadIds: readonly string[]): Map<string, ThreadTaskClosureRecord> {
+    return this.queryThreadTaskClosuresInner(threadIds);
+  }
+
+  listAncestorTaskIds(taskId: string, maxDepth = BOT_TASK_MAX_TREE_DEPTH): string[] {
+    if (this.closed || !taskId.trim()) return [];
+    const ancestors: string[] = [];
+    const visited = new Set<string>([taskId.trim()]);
+    let currentId = this.getParentIdInner(taskId.trim());
+    let depth = 0;
+    while (currentId && depth < maxDepth) {
+      if (visited.has(currentId)) break;
+      visited.add(currentId);
+      ancestors.push(currentId);
+      depth += 1;
+      currentId = this.getParentIdInner(currentId);
+    }
+    return ancestors;
+  }
+
+  hasActiveTaskInSubtree(taskId: string, maxDepth = BOT_TASK_MAX_TREE_DEPTH): boolean {
+    if (this.closed) return false;
+    const cleanId = taskId.trim();
+    if (!cleanId) return false;
+    const boundedDepth = Math.max(0, Math.floor(maxDepth));
+    const row = this.db
+      .prepare(
+        `WITH RECURSIVE tree(task_id, depth) AS (
+           SELECT task_id, 0
+           FROM bot_tasks
+           WHERE task_id = ?
+           UNION
+           SELECT c.task_id, tree.depth + 1
+           FROM bot_tasks c
+           INNER JOIN tree ON c.parent_task_id = tree.task_id
+           WHERE tree.depth < ?
+         )
+         SELECT 1 AS hit
+         FROM tree
+         INNER JOIN bot_tasks t ON t.task_id = tree.task_id
+         WHERE t.status IN ('pending', 'in_progress', 'waiting', 'blocked')
+         LIMIT 1`,
+      )
+      .get(cleanId, boundedDepth) as { hit?: number } | undefined;
+    return Boolean(row?.hit);
+  }
+
+  findThreadIdsLinkedToTasks(taskIds: readonly string[]): string[] {
+    if (this.closed || taskIds.length === 0) return [];
+    const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return [];
+    const out = new Set<string>();
+    const BATCH_SIZE = 400;
+    for (let i = 0; i < unique.length; i += BATCH_SIZE) {
+      const chunk = unique.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT DISTINCT source_thread_id AS thread_id
+           FROM bot_tasks
+           WHERE task_id IN (${placeholders}) AND source_thread_id IS NOT NULL
+           UNION
+           SELECT DISTINCT target_id AS thread_id
+           FROM bot_task_links
+           WHERE kind = 'thread' AND task_id IN (${placeholders})`,
+        )
+        .all(...chunk, ...chunk) as Array<{ thread_id: string }>;
+      for (const row of rows) {
+        if (typeof row.thread_id === "string" && row.thread_id.trim()) {
+          out.add(row.thread_id.trim());
+        }
+      }
+    }
+    return Array.from(out);
+  }
+
+  archiveTaskCompletedThreadsBatch(params: {
+    botId: string;
+    candidates: ReadonlyArray<{
+      threadId: string;
+      expectedLastActivityAt: string;
+      cooldownHours: number;
+    }>;
+    nowMs: number;
+    timestamp?: string;
+  }): { archivedThreadIds: string[]; skippedThreadIds: string[] } {
+    if (this.closed || params.candidates.length === 0) {
+      return {
+        archivedThreadIds: [],
+        skippedThreadIds: params.candidates.map((c) => c.threadId),
+      };
+    }
+    const timestamp = params.timestamp ?? new Date(params.nowMs).toISOString();
+    const seen = new Set<string>();
+    const uniqueCandidates: Array<{
+      threadId: string;
+      expectedLastActivityAt: string;
+      cooldownHours: number;
+    }> = [];
+    for (const c of params.candidates) {
+      const id = c.threadId.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      uniqueCandidates.push({
+        threadId: id,
+        expectedLastActivityAt: c.expectedLastActivityAt,
+        cooldownHours: c.cooldownHours,
+      });
+    }
+    if (uniqueCandidates.length === 0) {
+      return { archivedThreadIds: [], skippedThreadIds: [] };
+    }
+
+    const archivedThreadIds: string[] = [];
+    const skippedThreadIds: string[] = [];
+
+    const lookupStmt = this.db.prepare(
+      `SELECT thread_id, bot_id, is_primary, pinned_at, archived_at, kind, last_activity_at
+       FROM bot_threads
+       WHERE thread_id = ?`,
+    );
+    const updateStmt = this.db.prepare(
+      `UPDATE bot_threads
+       SET archived_at = ?, archived_reason = 'tasks_completed', is_primary = 0
+       WHERE thread_id = ?
+         AND bot_id = ?
+         AND archived_at IS NULL
+         AND is_primary = 0
+         AND pinned_at IS NULL
+         AND kind = 'human'
+         AND last_activity_at = ?`,
+    );
+
+    this.withImmediateTx(() => {
+      // Re-query closures inside BEGIN IMMEDIATE to prevent TOCTOU races with concurrent task mutations.
+      const closures = this.queryThreadTaskClosuresInner(uniqueCandidates.map((c) => c.threadId));
+      for (const candidate of uniqueCandidates) {
+        if (!Number.isFinite(candidate.cooldownHours) || candidate.cooldownHours <= 0) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        const row = lookupStmt.get(candidate.threadId) as
+          | {
+              thread_id: string;
+              bot_id: string;
+              is_primary: number;
+              pinned_at: string | null;
+              archived_at: string | null;
+              kind: string | null;
+              last_activity_at: string;
+            }
+          | undefined;
+        if (
+          !row ||
+          row.bot_id !== params.botId ||
+          row.archived_at !== null ||
+          row.is_primary !== 0 ||
+          row.pinned_at !== null ||
+          (row.kind ?? "human") !== "human" ||
+          row.last_activity_at !== candidate.expectedLastActivityAt
+        ) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        const closure = closures.get(candidate.threadId);
+        if (!closure || closure.totalCount === 0 || closure.activeCount > 0) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        // Recompute cooldownBaseAt and verify cooldown deadline inside the same transaction.
+        const cooldownBaseAt = pickLaterIsoTimestamp(
+          closure.lastTaskActivityAt,
+          row.last_activity_at,
+        );
+        if (!isThreadTaskCooldownElapsed(cooldownBaseAt, candidate.cooldownHours, params.nowMs)) {
+          skippedThreadIds.push(candidate.threadId);
+          continue;
+        }
+        const res = updateStmt.run(
+          timestamp,
+          candidate.threadId,
+          params.botId,
+          candidate.expectedLastActivityAt,
+        );
+        if (Number(res.changes ?? 0) > 0) {
+          archivedThreadIds.push(candidate.threadId);
+        } else {
+          skippedThreadIds.push(candidate.threadId);
+        }
+      }
+    });
+
+    return { archivedThreadIds, skippedThreadIds };
+  }
+
+  reopenSoftArchivedThread(
+    threadId: string,
+    options: {
+      allowedReasons: readonly BotThreadArchivedReason[];
+      timestamp?: string;
+    },
+  ): { reopened: boolean; promotedToPrimary: boolean; thread: BotThreadSummary | null } {
+    if (this.closed || !threadId.trim()) {
+      return { reopened: false, promotedToPrimary: false, thread: null };
+    }
+    const cleanId = threadId.trim();
+    const safeReasons = Array.from(
+      new Set(options.allowedReasons.filter((reason) => reason !== "paseo_archived")),
+    );
+    if (safeReasons.length === 0) {
+      return { reopened: false, promotedToPrimary: false, thread: this.getThread(cleanId) };
+    }
+    const timestamp = options.timestamp ?? new Date().toISOString();
+    const placeholders = safeReasons.map(() => "?").join(", ");
+
+    return this.withImmediateTx(() => {
+      const updateRes = this.db
+        .prepare(
+          `UPDATE bot_threads
+           SET archived_at = NULL,
+               archived_reason = NULL,
+               delegation_settled_at = NULL,
+               last_activity_at = ?
+           WHERE thread_id = ?
+             AND archived_at IS NOT NULL
+             AND archived_reason IN (${placeholders})`,
+        )
+        .run(timestamp, cleanId, ...safeReasons);
+
+      if (Number(updateRes.changes ?? 0) === 0) {
+        return { reopened: false, promotedToPrimary: false, thread: this.getThread(cleanId) };
+      }
+
+      const restoredRow = this.db
+        .prepare(`SELECT ${THREAD_SELECT_COLS} FROM bot_threads WHERE thread_id = ?`)
+        .get(cleanId) as BotThreadRow | undefined;
+      if (!restoredRow) {
+        return { reopened: false, promotedToPrimary: false, thread: null };
+      }
+      const restored = mapBotThreadRow(restoredRow);
+      let promotedToPrimary = false;
+      if (resolveBotThreadKind(restored) === "human") {
+        const existingPrimary = this.db
+          .prepare(
+            `SELECT thread_id
+             FROM bot_threads
+             WHERE bot_id = ? AND is_primary = 1 AND archived_at IS NULL
+             LIMIT 1`,
+          )
+          .get(restored.botId) as { thread_id: string } | undefined;
+        if (!existingPrimary) {
+          this.db
+            .prepare(
+              `UPDATE bot_threads
+               SET is_primary = 1
+               WHERE thread_id = ? AND bot_id = ? AND archived_at IS NULL`,
+            )
+            .run(restored.threadId, restored.botId);
+          promotedToPrimary = true;
+        }
+      }
+      return {
+        reopened: true,
+        promotedToPrimary,
+        thread: this.getThread(cleanId),
+      };
+    });
   }
 
   deleteBotData(
@@ -4060,6 +4605,8 @@ export class BotMemoryStore {
     task: BotTaskDbRow;
     previousStatus: BotTaskStatus;
     previousOwnerBotId: string;
+    previousSourceThreadId: string | null;
+    sourceThreadChanged: boolean;
     reassigned: boolean;
     statusChanged: boolean;
     reparentedSubtreeCount: number;
@@ -4171,6 +4718,20 @@ export class BotMemoryStore {
           existing.status === nextStatus && existing.completedAt ? existing.completedAt : nowIso;
       }
 
+      let nextSourceThreadId = existing.sourceThreadId;
+      if (patch.sourceThreadId !== undefined) {
+        nextSourceThreadId =
+          patch.sourceThreadId === null ? null : patch.sourceThreadId.trim() || null;
+      } else if (reassigned && existing.sourceThreadId) {
+        const oldThreadRow = this.db
+          .prepare(`SELECT bot_id FROM bot_threads WHERE thread_id = ?`)
+          .get(existing.sourceThreadId) as { bot_id: string } | undefined;
+        if (!oldThreadRow || oldThreadRow.bot_id !== nextOwnerBotId) {
+          nextSourceThreadId = null;
+        }
+      }
+      const sourceThreadChanged = nextSourceThreadId !== existing.sourceThreadId;
+
       this.db
         .prepare(
           `UPDATE bot_tasks
@@ -4181,6 +4742,7 @@ export class BotMemoryStore {
                status = ?,
                priority = ?,
                owner_bot_id = ?,
+               source_thread_id = ?,
                openspec_ref = ?,
                blocked_reason = ?,
                acceptance_criteria_json = ?,
@@ -4197,6 +4759,7 @@ export class BotMemoryStore {
           nextStatus,
           nextPriority,
           nextOwnerBotId,
+          nextSourceThreadId,
           nextOpenspecRef,
           nextBlockedReason,
           JSON.stringify(nextCriteria),
@@ -4205,6 +4768,28 @@ export class BotMemoryStore {
           nowIso,
           taskId,
         );
+
+      if (sourceThreadChanged) {
+        if (existing.sourceThreadId) {
+          this.db
+            .prepare(
+              `DELETE FROM bot_task_links WHERE task_id = ? AND kind = 'thread' AND target_id = ?`,
+            )
+            .run(taskId, existing.sourceThreadId);
+        }
+        if (nextSourceThreadId) {
+          this.addTaskLinkInner({
+            taskId,
+            kind: "thread",
+            targetId: nextSourceThreadId,
+            hostId: patch.sourceThreadHostId ?? null,
+            targetBotId: nextOwnerBotId,
+            relation: "origin",
+            label: patch.sourceThreadLabel ?? null,
+            createdAt: nowIso,
+          });
+        }
+      }
 
       let addedDeliverables = 0;
       if (patch.deliverablesAdd && patch.deliverablesAdd.length > 0) {
@@ -4241,6 +4826,9 @@ export class BotMemoryStore {
       if (reassigned) {
         summaryParts.push(`owner ${existing.ownerBotId} -> ${nextOwnerBotId}`);
       }
+      if (sourceThreadChanged) {
+        summaryParts.push(`thread -> ${nextSourceThreadId ?? "none"}`);
+      }
       if (reparentedSubtreeCount > 0 || nextParentTaskId !== existing.parentTaskId) {
         summaryParts.push(`parent -> ${nextParentTaskId ?? "root"}`);
       }
@@ -4270,6 +4858,8 @@ export class BotMemoryStore {
         task: this.getTaskInner(taskId)!,
         previousStatus: existing.status,
         previousOwnerBotId: existing.ownerBotId,
+        previousSourceThreadId: existing.sourceThreadId,
+        sourceThreadChanged,
         reassigned,
         statusChanged,
         reparentedSubtreeCount,
