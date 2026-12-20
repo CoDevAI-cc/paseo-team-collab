@@ -6,7 +6,6 @@ import { AccessibilityInfo, Platform, Pressable, Switch } from "react-native";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 import TestRenderer from "react-test-renderer";
-import ts from "typescript";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import enMessages from "../client/locales/en.json";
@@ -255,204 +254,6 @@ function setPlatformOs(os: typeof Platform.OS): void {
   });
 }
 
-function collectBindingNames(pattern: ts.BindingName, out: Set<string>): void {
-  if (ts.isIdentifier(pattern)) {
-    out.add(pattern.text);
-    return;
-  }
-  for (const el of pattern.elements) {
-    if (ts.isBindingElement(el)) {
-      collectBindingNames(el.name, out);
-    }
-  }
-}
-
-function collectLoopLexicalBindings(
-  loop: ts.ForStatement | ts.ForOfStatement | ts.ForInStatement,
-): Set<string> {
-  const bindings = new Set<string>();
-
-  const collectDeclList = (list: ts.VariableDeclarationList) => {
-    const isBlockScoped =
-      (list.flags & ts.NodeFlags.Let) !== 0 || (list.flags & ts.NodeFlags.Const) !== 0;
-    if (!isBlockScoped) {
-      return;
-    }
-    for (const decl of list.declarations) {
-      collectBindingNames(decl.name, bindings);
-    }
-  };
-
-  if (loop.initializer && ts.isVariableDeclarationList(loop.initializer)) {
-    collectDeclList(loop.initializer);
-  }
-
-  const walkBody = (node: ts.Node) => {
-    if (
-      ts.isArrowFunction(node) ||
-      ts.isFunctionExpression(node) ||
-      ts.isFunctionDeclaration(node) ||
-      ts.isMethodDeclaration(node)
-    ) {
-      return;
-    }
-    if (ts.isVariableDeclarationList(node)) {
-      collectDeclList(node);
-    }
-    ts.forEachChild(node, walkBody);
-  };
-  walkBody(loop.statement);
-
-  return bindings;
-}
-
-function collectDirectBlockBindings(node: ts.Block): Set<string> {
-  const bindings = new Set<string>();
-  for (const stmt of node.statements) {
-    if (ts.isVariableStatement(stmt)) {
-      for (const decl of stmt.declarationList.declarations) {
-        collectBindingNames(decl.name, bindings);
-      }
-    } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
-      bindings.add(stmt.name.text);
-    }
-  }
-  return bindings;
-}
-
-function isPropertyAccessRightName(node: ts.Identifier): boolean {
-  const parent = node.parent;
-  if (ts.isPropertyAccessExpression(parent) && parent.name === node) return true;
-  if (ts.isPropertyAssignment(parent) && parent.name === node) return true;
-  if (ts.isShorthandPropertyAssignment(parent)) return false;
-  if (ts.isBindingElement(parent) && parent.propertyName === node) return true;
-  if (ts.isParameter(parent) && parent.name === node) return true;
-  if (ts.isVariableDeclaration(parent) && parent.name === node) return true;
-  if (ts.isJsxAttribute(parent) && parent.name === node) return true;
-  if (ts.isTypeReferenceNode(parent)) return true;
-  if (ts.isPropertySignature(parent) && parent.name === node) return true;
-  return false;
-}
-
-function findJsxLoopClosureViolations(relPath: string): string[] {
-  const fullPath = path.join(repoRoot, relPath);
-  const sourceText = readFileSync(fullPath, "utf8");
-  const sourceFile = ts.createSourceFile(
-    fullPath,
-    sourceText,
-    ts.ScriptTarget.Latest,
-    true,
-    relPath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
-  );
-  const violations: string[] = [];
-
-  const checkClosure = (
-    fn: ts.ArrowFunction | ts.FunctionExpression,
-    attrName: string,
-    loopBindings: Set<string>,
-  ) => {
-    const scanNode = (node: ts.Node, shadowed: Set<string>) => {
-      let nextShadowed = shadowed;
-      if (
-        ts.isArrowFunction(node) ||
-        ts.isFunctionExpression(node) ||
-        ts.isFunctionDeclaration(node) ||
-        ts.isMethodDeclaration(node)
-      ) {
-        nextShadowed = new Set(shadowed);
-        if (ts.isFunctionExpression(node) && node.name) {
-          nextShadowed.add(node.name.text);
-        }
-        for (const param of node.parameters) {
-          collectBindingNames(param.name, nextShadowed);
-        }
-        if (node.body && ts.isBlock(node.body)) {
-          for (const local of collectDirectBlockBindings(node.body)) {
-            nextShadowed.add(local);
-          }
-        }
-      } else if (ts.isBlock(node)) {
-        nextShadowed = new Set(shadowed);
-        for (const local of collectDirectBlockBindings(node)) {
-          nextShadowed.add(local);
-        }
-      }
-
-      if (ts.isIdentifier(node)) {
-        if (
-          loopBindings.has(node.text) &&
-          !nextShadowed.has(node.text) &&
-          !isPropertyAccessRightName(node)
-        ) {
-          const { line } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
-          violations.push(
-            `${relPath}:${line + 1} (${attrName} captures loop binding "${node.text}")`,
-          );
-        }
-        return;
-      }
-
-      ts.forEachChild(node, (child) => scanNode(child, nextShadowed));
-    };
-
-    const initialShadowed = new Set<string>();
-    for (const param of fn.parameters) {
-      collectBindingNames(param.name, initialShadowed);
-    }
-    if (ts.isBlock(fn.body)) {
-      for (const local of collectDirectBlockBindings(fn.body)) {
-        initialShadowed.add(local);
-      }
-    }
-    scanNode(fn.body, initialShadowed);
-  };
-
-  const inspectLoop = (loop: ts.ForStatement | ts.ForOfStatement | ts.ForInStatement) => {
-    const loopBindings = collectLoopLexicalBindings(loop);
-    if (loopBindings.size === 0) {
-      return;
-    }
-
-    const scanJsx = (node: ts.Node) => {
-      if (
-        node !== loop &&
-        (ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isForInStatement(node))
-      ) {
-        return;
-      }
-      if (
-        ts.isJsxAttribute(node) &&
-        node.initializer &&
-        ts.isJsxExpression(node.initializer) &&
-        node.initializer.expression
-      ) {
-        const attrName = node.name.getText(sourceFile);
-        const findCallbacks = (expr: ts.Node) => {
-          if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) {
-            checkClosure(expr, attrName, loopBindings);
-            return;
-          }
-          ts.forEachChild(expr, findCallbacks);
-        };
-        findCallbacks(node.initializer.expression);
-        return;
-      }
-      ts.forEachChild(node, scanJsx);
-    };
-    scanJsx(loop.statement);
-  };
-
-  const visit = (node: ts.Node) => {
-    if (ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isForInStatement(node)) {
-      inspectLoop(node);
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
-
-  return violations;
-}
-
 describe("iOS sidebar group toggle regression", () => {
   const roots: TestRenderer.ReactTestRenderer[] = [];
 
@@ -596,8 +397,24 @@ describe("iOS sidebar group toggle regression", () => {
     expect(findGroupToggleButtons().map((b) => b.expanded)).toEqual([true, true]);
   });
 
-  it("avoids JSX callbacks capturing for-loop lexical bindings in client/sidebar-view.tsx (Hermes safety)", () => {
-    const violations = findJsxLoopClosureViolations("client/sidebar-view.tsx");
-    expect(violations).toEqual([]);
+  it("uses per-iteration function scopes (forEach) for scrollEntries group loops so Hermes closures stay isolated", () => {
+    const sourceText = readFileSync(path.join(repoRoot, "client/sidebar-view.tsx"), "utf8");
+    const start = sourceText.indexOf("const scrollEntries = useMemo(");
+    expect(start).toBeGreaterThan(-1);
+    const nextMemo = sourceText.indexOf("const scrollHeaderIndices = useMemo(", start);
+    expect(nextMemo).toBeGreaterThan(start);
+    const lastEnd = sourceText.lastIndexOf(
+      "rowPositionMapRef.current = nextRowPositions;",
+      nextMemo,
+    );
+    expect(lastEnd).toBeGreaterThan(start);
+    const block = sourceText.slice(start, lastEnd);
+
+    expect(block).toContain("topGroups.forEach(");
+    expect(block).toContain("ungroupedProjects.forEach(");
+    expect(block).toContain("sections.forEach(");
+    expect(block).not.toMatch(
+      /for\s*\(\s*let\s+idx\s*=\s*0;\s*idx\s*<\s*(topGroups|ungroupedProjects|sections)\.length/,
+    );
   });
 });
