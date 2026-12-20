@@ -3584,4 +3584,134 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       warnSpy.mockRestore();
     }
   });
+
+  it("H3: paginates past >200 older zero-task and paused threads so later due threads still soft-archive", async () => {
+    const nowMs = Date.parse("2026-12-20T00:00:00.000Z");
+    const baseMs = Date.parse("2026-12-10T00:00:00.000Z");
+    const sweepRuntime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      usageLedger,
+      botNotifier,
+      getPolicies: () => ({
+        enforceWorktreeOnCreate: true,
+        botThreadTaskAutoArchiveHours: 24,
+      }),
+      getScheduler: () => scheduler,
+    });
+    await sweepRuntime.createBot(
+      {
+        id: "h3-bot",
+        name: "H3 Sweep Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      mockPaseo,
+    );
+
+    const makeIso = (offsetMinutes: number) =>
+      new Date(baseMs + offsetMinutes * 60_000).toISOString();
+
+    // 220 older zero-task human threads (filtered out by SQL EXISTS)
+    for (let i = 0; i < 220; i += 1) {
+      const ts = makeIso(i);
+      memoryStore.upsertThread({
+        threadId: `thr_h3_zero_${String(i).padStart(3, "0")}`,
+        botId: "h3-bot",
+        agentId: `ag_h3_zero_${i}`,
+        title: `Zero ${i}`,
+        isPrimary: false,
+        kind: "human",
+        titleSource: "user",
+        createdByMemberId: "jerry",
+        createdAt: ts,
+        lastActivityAt: ts,
+      });
+    }
+
+    // 210 older paused human threads (have completed task, but asks_user guardrail pauses them)
+    for (let i = 0; i < 210; i += 1) {
+      const ts = makeIso(1000 + i);
+      const tid = `thr_h3_paused_${String(i).padStart(3, "0")}`;
+      memoryStore.upsertThread({
+        threadId: tid,
+        botId: "h3-bot",
+        agentId: `ag_h3_paused_${i}`,
+        title: `Paused ${i}`,
+        isPrimary: false,
+        kind: "human",
+        titleSource: "user",
+        createdByMemberId: "jerry",
+        createdAt: ts,
+        lastActivityAt: ts,
+        lastTurnAsksUser: true,
+      });
+      const t = memoryStore.createTask({
+        title: `Paused task ${i}`,
+        status: "done",
+        ownerBotId: "h3-bot",
+        requesterKind: "member",
+        requesterId: "jerry",
+        sourceThreadId: tid,
+        eventActorKind: "member",
+        eventActorId: "jerry",
+      });
+      const rawDb = new DatabaseSync(path.join(botStore.botsRootDir, "bots.sqlite"));
+      rawDb
+        .prepare(`UPDATE bot_tasks SET updated_at = ?, completed_at = ? WHERE task_id = ?`)
+        .run(ts, ts, t.taskId);
+      rawDb.close();
+    }
+
+    // One newer due thread sitting behind >200 zero-task AND >200 paused threads
+    const dueTs = makeIso(2000);
+    memoryStore.upsertThread({
+      threadId: "thr_h3_due_tail",
+      botId: "h3-bot",
+      agentId: "ag_h3_due_tail",
+      title: "Due Tail Thread",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "jerry",
+      createdAt: dueTs,
+      lastActivityAt: dueTs,
+    });
+    const dueTask = memoryStore.createTask({
+      title: "Due task",
+      status: "done",
+      ownerBotId: "h3-bot",
+      requesterKind: "member",
+      requesterId: "jerry",
+      sourceThreadId: "thr_h3_due_tail",
+      eventActorKind: "member",
+      eventActorId: "jerry",
+    });
+    const rawDueDb = new DatabaseSync(path.join(botStore.botsRootDir, "bots.sqlite"));
+    rawDueDb
+      .prepare(`UPDATE bot_tasks SET updated_at = ?, completed_at = ? WHERE task_id = ?`)
+      .run(dueTs, dueTs, dueTask.taskId);
+    rawDueDb.close();
+
+    const h3Paseo = {
+      agents: {
+        list: async () => ({
+          entries: [{ id: "ag_h3_due_tail", status: "idle", archivedAt: null }],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const res = await sweepRuntime.sweepTaskCompletedHumanThreads(h3Paseo, nowMs);
+    expect(res.archivedThreadIds).toEqual(["thr_h3_due_tail"]);
+    expect(memoryStore.getThread("thr_h3_due_tail")?.archivedReason).toBe("tasks_completed");
+    expect(memoryStore.getThread("thr_h3_zero_000")?.archivedAt).toBeNull();
+    expect(memoryStore.getThread("thr_h3_paused_000")?.archivedAt).toBeNull();
+  });
 });

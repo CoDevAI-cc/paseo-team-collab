@@ -4,6 +4,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   isBotTaskActiveStatus,
+  isBotTaskTerminalStatus,
   resolveBotThreadKind,
   type BotDefinition,
   type BotTaskDeliverable,
@@ -282,6 +283,7 @@ export function BotTaskEditorModal({
       setThreadChoices(mergeSelectable([], []));
       return;
     }
+    setThreadChoices(mergeSelectable([], []));
     void (async () => {
       try {
         const res = await hostEntry.readBotBrain?.({
@@ -702,8 +704,27 @@ export function BotTaskEditorModal({
               const chosen = selectedThreadId
                 ? threadChoices.find((thr) => thr.threadId === selectedThreadId)
                 : null;
+              if (!chosen?.archivedAt || chosen.archivedReason === "paseo_archived") {
+                return null;
+              }
               const effectiveStatus = isEditing ? status : "pending";
-              if (chosen?.archivedAt && isBotTaskActiveStatus(effectiveStatus)) {
+              if (!isBotTaskActiveStatus(effectiveStatus)) {
+                return null;
+              }
+              const initSourceThreadId =
+                initialDraftRef.current?.sourceThreadId ?? editingTask?.sourceThreadId ?? null;
+              const initOwnerBotId =
+                initialDraftRef.current?.ownerBotId ?? editingTask?.ownerBotId ?? bot.id;
+              const initStatus =
+                initialDraftRef.current?.status ?? editingTask?.status ?? "pending";
+              const threadBindingChanged =
+                selectedThreadId !== initSourceThreadId || ownerBotId !== initOwnerBotId;
+              const shouldShowHint =
+                !isEditing ||
+                threadBindingChanged ||
+                (chosen.archivedReason === "tasks_completed" &&
+                  isBotTaskTerminalStatus(initStatus));
+              if (shouldShowHint) {
                 return (
                   <Text
                     testID="bot-task-editor-thread-reopen-hint"

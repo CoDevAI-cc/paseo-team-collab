@@ -16,6 +16,7 @@ import { getBotTaskStatusLabelKey, getBotTaskStatusTone } from "./bot-task-timel
 import {
   notifyBotTasksChanged,
   openHostBotGraph,
+  openHostBotWorkbench,
   subscribeBotTasksChanged,
   type TeamCollabHostEntry,
 } from "./host-registry.js";
@@ -343,6 +344,22 @@ export function BotTasksPanel({
     }
   }, [actorMemberId, bot.id, hostEntry]);
 
+  const openTaskThread = useCallback(
+    (threadId: string, threadBotId?: string | null) => {
+      if (threadBotId && threadBotId !== bot.id && hostEntry.hostId) {
+        openHostBotWorkbench({
+          hostId: hostEntry.hostId,
+          botId: threadBotId,
+          threadId,
+          actorMemberId: actorMemberId ?? undefined,
+        });
+        return;
+      }
+      onSwitchToThread?.(threadId);
+    },
+    [actorMemberId, bot.id, hostEntry.hostId, onSwitchToThread],
+  );
+
   const handleOpenTaskFlow = useCallback(
     (task: BotTaskRecord) => {
       if (hostEntry.openBotGraph) {
@@ -640,13 +657,20 @@ export function BotTasksPanel({
             );
           }
 
-          if (task.sourceThreadId && onSwitchToThread && resolvedThreads.length === 0) {
+          if (
+            task.sourceThreadId &&
+            (onSwitchToThread ||
+              (task.sourceThread?.botId &&
+                task.sourceThread.botId !== bot.id &&
+                Boolean(hostEntry.hostId))) &&
+            resolvedThreads.length === 0
+          ) {
             return (
               <View style={styles.actionRow}>
                 <Pressable
                   testID={`bot-task-open-thread-${task.taskId}`}
                   accessibilityRole="button"
-                  onPress={() => onSwitchToThread(task.sourceThreadId!)}
+                  onPress={() => openTaskThread(task.sourceThreadId!, task.sourceThread?.botId)}
                   style={[
                     styles.actionBtn,
                     {
@@ -966,12 +990,13 @@ export function BotTasksPanel({
                       ) : null}
                     </>
                   );
-                  return onSwitchToThread ? (
+                  const isCrossBotThread = Boolean(primaryThr.botId !== bot.id && hostEntry.hostId);
+                  return isCrossBotThread || onSwitchToThread ? (
                     <Pressable
                       testID={`bot-task-linked-thread-${task.taskId}`}
                       accessibilityRole="button"
                       hitSlop={4}
-                      onPress={() => onSwitchToThread(primaryThr.threadId)}
+                      onPress={() => openTaskThread(primaryThr.threadId, primaryThr.botId)}
                       style={[
                         styles.linkedThreadBar,
                         {
@@ -1047,11 +1072,15 @@ export function BotTasksPanel({
                       </Text>
                     </Pressable>
                   ) : null}
-                  {task.sourceThreadId && onSwitchToThread ? (
+                  {task.sourceThreadId &&
+                  (onSwitchToThread ||
+                    (task.sourceThread?.botId &&
+                      task.sourceThread.botId !== bot.id &&
+                      Boolean(hostEntry.hostId))) ? (
                     <Pressable
                       testID={`bot-task-open-thread-${task.taskId}`}
                       accessibilityRole="button"
-                      onPress={() => onSwitchToThread(task.sourceThreadId!)}
+                      onPress={() => openTaskThread(task.sourceThreadId!, task.sourceThread?.botId)}
                       style={[
                         styles.actionBtn,
                         {

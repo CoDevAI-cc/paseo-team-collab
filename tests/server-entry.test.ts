@@ -67,6 +67,10 @@ function createMockServer() {
     (input: unknown, ctx: { push: (event: unknown) => void; signal: AbortSignal }) => unknown
   >();
   const registeredHooks = new Map<string, Array<(payload: unknown, ctx: unknown) => unknown>>();
+  const settingsSubscribers = new Map<
+    string,
+    Array<(state: { status: "ready"; revision: string; values: Record<string, unknown> }) => void>
+  >();
   const pendingReads: Promise<unknown>[] = [];
 
   const server: PluginServerContext = {
@@ -82,7 +86,18 @@ function createMockServer() {
           pendingReads.push(p);
           return p;
         },
-        subscribe: () => () => {},
+        subscribe: (cb) => {
+          const list = settingsSubscribers.get(definition.id) ?? [];
+          list.push(
+            cb as (state: {
+              status: "ready";
+              revision: string;
+              values: Record<string, unknown>;
+            }) => void,
+          );
+          settingsSubscribers.set(definition.id, list);
+          return () => {};
+        },
       };
     },
     handle(contract, handler) {
@@ -134,6 +149,7 @@ function createMockServer() {
     registeredRpcHandlers,
     registeredSubscriptionHandlers,
     registeredHooks,
+    settingsSubscribers,
     flushInitialReads: async () => {
       await Promise.allSettled(pendingReads);
       await new Promise((resolve) => setTimeout(resolve, 25));
@@ -626,5 +642,36 @@ describe("index.server.ts entry point", () => {
     expect(verifyMemory.getThread("thr_turn_completed")?.archivedAt).toBeNull();
     expect(verifyMemory.getThread("thr_turn_dead")?.archivedReason).toBe("paseo_archived");
     verifyMemory.close();
+  });
+
+  it("L3: records policy.update audit diff when botThreadTaskAutoArchiveHours changes", async () => {
+    const mock = createMockServer();
+    teardown = contribute(mock.server, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+
+    const subs = mock.settingsSubscribers.get(teamCollabSettings.id) ?? [];
+    expect(subs.length).toBeGreaterThan(0);
+
+    // Emit updated settings with botThreadTaskAutoArchiveHours: 24 -> 72
+    const nextValues = teamCollabSettings.schema.parse({
+      ...DEFAULT_TEAM_COLLAB_SETTINGS,
+      botThreadTaskAutoArchiveHours: 72,
+    }) as Record<string, unknown>;
+    for (const cb of subs) {
+      cb({ status: "ready", revision: "rev_2", values: nextValues });
+    }
+
+    const auditHandler = mock.registeredRpcHandlers.get(Contracts.teamCollabAuditQueryRpc.name);
+    expect(auditHandler).toBeTypeOf("function");
+    const auditRes = (await auditHandler!({ category: "policy_change", limit: 20 }, {})) as {
+      events: Array<{ action: string; summary: string; detail: string | null }>;
+    };
+    const hit = auditRes.events.find(
+      (ev) => ev.action === "policy.update" && ev.summary.includes("botThreadTaskAutoArchiveHours"),
+    );
+    expect(hit).toBeTruthy();
+    expect(JSON.parse(hit!.detail ?? "{}")).toMatchObject({
+      botThreadTaskAutoArchiveHours: { from: 24, to: 72 },
+    });
   });
 });

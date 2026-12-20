@@ -2100,4 +2100,356 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     await act(async () => panelRenderer.unmount());
     reg.dispose();
   });
+
+  it("M2 & M3: clears stale thread choices on owner switch, tightens edit reopen hints, and routes cross-bot thread clicks via openHostBotWorkbench", async () => {
+    const ts = "2026-12-20T00:00:00.000Z";
+    const openWorkbenchCalls: Array<Record<string, unknown>> = [];
+    let resolveDelayedBrain: ((val: unknown) => void) | null = null;
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        hostId: "m4",
+        listBots: async () => ({
+          hostId: "m4",
+          bots: [
+            SAMPLE_BOT_SUMMARY,
+            {
+              ...SAMPLE_BOT_SUMMARY,
+              bot: { ...SAMPLE_BOT_SUMMARY.bot, id: "other-bot-m2", name: "Other Bot" },
+              threads: [],
+            },
+          ],
+        }),
+        readBotBrain: async (input) => {
+          if (input.botId === "other-bot-m2") {
+            return (await new Promise<unknown>((resolve) => {
+              resolveDelayedBrain = resolve;
+            })) as never;
+          }
+          return {
+            bot: SAMPLE_BOT_SUMMARY.bot,
+            hostId: "m4",
+            canEdit: true,
+            soulMarkdown: "",
+            agentsMarkdown: "",
+            userMarkdown: "",
+            coreMemoryMarkdown: "",
+            coreMemoryBytes: 0,
+            memoryDocs: [],
+            knowledgeDocs: [],
+            mcpTemplates: [],
+            configuredSecretKeys: [],
+            threads: [],
+            archivedThreads: [],
+            evolutionProposals: [],
+            skills: [],
+            recentRuns: [],
+          } as never;
+        },
+        openBotWorkbench: (params) => {
+          openWorkbenchCalls.push(params as unknown as Record<string, unknown>);
+        },
+      }),
+    );
+
+    const activeThr = {
+      threadId: "thr_m2_active",
+      botId: SAMPLE_BOT_SUMMARY.bot.id,
+      agentId: "ag_m2_active",
+      title: "Current Bot Active",
+      isPrimary: true,
+      kind: "human" as const,
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+    };
+    const userArchThr = {
+      threadId: "thr_m2_user_arch",
+      botId: SAMPLE_BOT_SUMMARY.bot.id,
+      agentId: "ag_m2_ua",
+      title: "User Archived Thr",
+      isPrimary: false,
+      kind: "human" as const,
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "user" as const,
+    };
+    const completedArchThr = {
+      threadId: "thr_m2_done_arch",
+      botId: SAMPLE_BOT_SUMMARY.bot.id,
+      agentId: "ag_m2_da",
+      title: "Completed Archived Thr",
+      isPrimary: false,
+      kind: "human" as const,
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "tasks_completed" as const,
+    };
+
+    // M2 case 1: switching ownerBotId clears stale thread choices BEFORE async readBotBrain resolves
+    let modalRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      modalRenderer = TestRenderer.create(
+        <BotTaskEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          threads={[activeThr]}
+          archivedThreads={[userArchThr, completedArchThr]}
+        />,
+      );
+    });
+    await flushUi();
+    expect(
+      findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-thr_m2_active"),
+    ).toHaveLength(1);
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-advanced-toggle")
+        .props.onPress();
+    });
+    await act(async () => {
+      modalRenderer.root
+        .find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-editor-owner-other-bot-m2",
+        )
+        .props.onPress();
+    });
+    // Before delayed promise resolves, old Bot's thread choice MUST already be cleared
+    expect(
+      findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-thr_m2_active"),
+    ).toHaveLength(0);
+    await act(async () => {
+      resolveDelayedBrain?.({
+        bot: { ...SAMPLE_BOT_SUMMARY.bot, id: "other-bot-m2", name: "Other Bot" },
+        hostId: "m4",
+        canEdit: true,
+        threads: [
+          {
+            threadId: "thr_other_resolved",
+            botId: "other-bot-m2",
+            agentId: "ag_other_res",
+            title: "Other Thread",
+            isPrimary: true,
+            kind: "human",
+            createdByMemberId: "jerry",
+            createdAt: ts,
+            lastActivityAt: ts,
+          },
+        ],
+        archivedThreads: [],
+      });
+      await flushUi();
+    });
+    expect(
+      findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-thr_other_resolved"),
+    ).toHaveLength(1);
+    await act(async () => modalRenderer.unmount());
+
+    // M2 case 2: editing task already bound to user-archived thread hides reopen hint
+    const taskOnUserArch = makeTask({
+      taskId: "tsk_m2_ua",
+      status: "in_progress",
+      sourceThreadId: userArchThr.threadId,
+    });
+    await act(async () => {
+      modalRenderer = TestRenderer.create(
+        <BotTaskEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          editingTask={taskOnUserArch}
+          threads={[activeThr]}
+          archivedThreads={[userArchThr, completedArchThr]}
+        />,
+      );
+    });
+    await flushUi();
+    expect(
+      findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-reopen-hint"),
+    ).toHaveLength(0);
+    await act(async () => modalRenderer.unmount());
+
+    // M2 case 3: reopening terminal task on user-archived thread (no rebind) hides hint; rebinding to completed shows hint
+    const doneOnUserArch = makeTask({
+      taskId: "tsk_m2_done_ua",
+      status: "done",
+      sourceThreadId: userArchThr.threadId,
+    });
+    await act(async () => {
+      modalRenderer = TestRenderer.create(
+        <BotTaskEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          editingTask={doneOnUserArch}
+          threads={[activeThr]}
+          archivedThreads={[userArchThr, completedArchThr]}
+        />,
+      );
+    });
+    await flushUi();
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-advanced-toggle")
+        .props.onPress();
+    });
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-status-pending")
+        .props.onPress();
+    });
+    expect(
+      findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-reopen-hint"),
+    ).toHaveLength(0);
+    await act(async () => {
+      modalRenderer.root
+        .find(
+          (n) =>
+            n.type === Pressable && n.props?.testID === "bot-task-editor-thread-thr_m2_done_arch",
+        )
+        .props.onPress();
+    });
+    expect(
+      findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-reopen-hint"),
+    ).toHaveLength(1);
+    await act(async () => modalRenderer.unmount());
+
+    // M2 case 4: reopening terminal task already bound to tasks_completed-archived thread (no rebind) shows hint
+    const doneOnCompleted = makeTask({
+      taskId: "tsk_m2_done_tc",
+      status: "done",
+      sourceThreadId: completedArchThr.threadId,
+    });
+    await act(async () => {
+      modalRenderer = TestRenderer.create(
+        <BotTaskEditorModal
+          open
+          onOpenChange={() => {}}
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          editingTask={doneOnCompleted}
+          threads={[activeThr]}
+          archivedThreads={[userArchThr, completedArchThr]}
+        />,
+      );
+    });
+    await flushUi();
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-advanced-toggle")
+        .props.onPress();
+    });
+    await act(async () => {
+      modalRenderer.root
+        .find((n) => n.type === Pressable && n.props?.testID === "bot-task-editor-status-pending")
+        .props.onPress();
+    });
+    expect(
+      findAllByTestIdUnique(modalRenderer.root, "bot-task-editor-thread-reopen-hint"),
+    ).toHaveLength(1);
+    await act(async () => modalRenderer.unmount());
+
+    // M3: cross-bot linked thread click inside BotTasksPanel routes via openHostBotWorkbench instead of onSwitchToThread
+    const switchedSameBot: string[] = [];
+    const crossBotTask = makeTask({
+      taskId: "tsk_m3_cross",
+      sourceThreadId: "thr_other_bot_1",
+      sourceThread: {
+        threadId: "thr_other_bot_1",
+        botId: "other-bot-m2",
+        title: "Cross Bot Thread",
+        kind: "human",
+        isPrimary: true,
+        pinned: false,
+        lifecycleState: "active",
+        archivedAt: null,
+        archivedReason: null,
+        autoArchiveAt: null,
+        relation: "source",
+      },
+      linkedThreads: [
+        {
+          threadId: "thr_other_bot_1",
+          botId: "other-bot-m2",
+          title: "Cross Bot Thread",
+          kind: "human",
+          isPrimary: true,
+          pinned: false,
+          lifecycleState: "active",
+          archivedAt: null,
+          archivedReason: null,
+          autoArchiveAt: null,
+          relation: "source",
+        },
+      ],
+    });
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={{
+            ...reg.entry,
+            listBotTasks: async () => ({
+              hostId: "m4",
+              tasks: [crossBotTask],
+              counts: {
+                total: 1,
+                active: 1,
+                pending: 1,
+                inProgress: 0,
+                waiting: 0,
+                blocked: 0,
+                done: 0,
+                cancelled: 0,
+                driftAlert: 0,
+              },
+              nextCursor: null,
+            }),
+          }}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit={false}
+          threads={[activeThr]}
+          archivedThreads={[]}
+          onSwitchToThread={(tid) => switchedSameBot.push(tid)}
+        />,
+      );
+    });
+    await flushUi();
+    await act(async () => {
+      panelRenderer.root
+        .find(
+          (n) => n.type === Pressable && n.props?.testID === "bot-task-linked-thread-tsk_m3_cross",
+        )
+        .props.onPress();
+    });
+    expect(switchedSameBot).toEqual([]);
+    expect(openWorkbenchCalls).toEqual([
+      {
+        hostId: "m4",
+        botId: "other-bot-m2",
+        threadId: "thr_other_bot_1",
+        actorMemberId: "jerry",
+      },
+    ]);
+    await act(async () => panelRenderer.unmount());
+    reg.dispose();
+  });
 });

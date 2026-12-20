@@ -3183,9 +3183,18 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       threadIds: readonly string[];
       allowedReasons: readonly string[];
       mode: "explicit" | "system";
+      probeOnly: boolean;
     }> = [];
-    taskService.setThreadReopener(async ({ threadIds, allowedReasons, mode }) => {
-      reopenCalls.push({ threadIds: [...threadIds], allowedReasons: [...allowedReasons], mode });
+    taskService.setThreadReopener(async ({ threadIds, allowedReasons, mode, probeOnly }) => {
+      reopenCalls.push({
+        threadIds: [...threadIds],
+        allowedReasons: [...allowedReasons],
+        mode,
+        probeOnly: Boolean(probeOnly),
+      });
+      if (probeOnly) {
+        return { reopenedThreadIds: [], reopenedBotIds: [], paseoArchivedThreadIds: [] };
+      }
       const reopenedThreadIds: string[] = [];
       const reopenedBotIds: string[] = [];
       for (const tid of threadIds) {
@@ -3248,8 +3257,9 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       sourceThreadId: "thr_user_arch",
     });
     expect(boundArch.task.sourceThreadId).toBe("thr_user_arch");
-    expect(reopenCalls).toHaveLength(1);
+    expect(reopenCalls.map((c) => c.probeOnly)).toEqual([true, false]);
     expect(reopenCalls[0]?.mode).toBe("explicit");
+    expect(reopenCalls[1]?.mode).toBe("explicit");
     expect(memoryStore.getThread("thr_user_arch")?.archivedAt).toBeNull();
 
     // Archive again as user; editing unrelated field while passing unchanged sourceThreadId must NOT reopen
@@ -3356,11 +3366,100 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       actorKind: "member",
       actorId: "bob",
     });
-    const aliceView = await taskService.getTaskForMember({
+    // H1: spoofed targetBotId on linkTaskForMember / linkTaskForBotTool is overridden to the thread's real owning bot
+    const bobOwnedTask = await taskService.createTaskForMember({
+      actorMemberId: "bob",
+      ownerBotId: bobPrivBot.id,
+      title: "Task with bob private thread link",
+      status: "done",
+    });
+    await taskService.linkTaskForMember({
+      actorMemberId: "bob",
+      taskId: bobOwnedTask.task.taskId,
+      kind: "thread",
+      targetId: "thr_bob_priv",
+      targetBotId: teamBot.id, // spoofed!
+      relation: "observes",
+    });
+    const savedLinkMember = memoryStore
+      .listTaskLinksForTasks([bobOwnedTask.task.taskId])
+      .get(bobOwnedTask.task.taskId)
+      ?.find((l) => l.targetId === "thr_bob_priv");
+    expect(savedLinkMember?.targetBotId).toBe(bobPrivBot.id);
+
+    const bobToolTask = memoryStore.createTask({
+      title: "Task for bot tool spoof test",
+      status: "done",
+      ownerBotId: bobPrivBot.id,
+      requesterKind: "bot",
+      requesterId: `bot:${bobPrivBot.id}`,
+      eventActorKind: "bot",
+      eventActorId: bobPrivBot.id,
+    });
+    await taskService.linkTaskForBotTool({
+      callerBot: bobPrivBot,
+      taskId: bobToolTask.taskId,
+      kind: "thread",
+      targetId: "thr_bob_priv",
+      targetBotId: teamBot.id, // spoofed!
+      relation: "observes",
+    });
+    const savedLinkTool = memoryStore
+      .listTaskLinksForTasks([bobToolTask.taskId])
+      .get(bobToolTask.taskId)
+      ?.find((l) => l.targetId === "thr_bob_priv");
+    expect(savedLinkTool?.targetBotId).toBe(bobPrivBot.id);
+
+    // H1: alice's list/get JSON contains NO private thread id or title (even when sourceThreadId or links point at bobPrivBot)
+    memoryStore.updateTask(doneTask.task.taskId, {
+      sourceThreadId: "thr_bob_priv",
+      eventActorKind: "member",
+      eventActorId: "bob",
+    });
+    const aliceList = await taskService.listTasksForMember({
+      actorMemberId: "alice",
+      botId: teamBot.id,
+      includeClosed: true,
+    });
+    const aliceListJson = JSON.stringify(aliceList);
+    expect(aliceListJson).not.toContain("thr_bob_priv");
+    expect(aliceListJson).not.toContain("Bob Secret Thread");
+    expect(
+      aliceList.tasks.find((t) => t.taskId === doneTask.task.taskId)?.sourceThreadId,
+    ).toBeNull();
+
+    const aliceGet = await taskService.getTaskForMember({
       actorMemberId: "alice",
       taskId: doneTask.task.taskId,
     });
-    expect(aliceView.detail?.task.linkedThreads?.map((t) => t.threadId)).toEqual(["thr_user_arch"]);
+    const aliceGetJson = JSON.stringify(aliceGet);
+    expect(aliceGetJson).not.toContain("thr_bob_priv");
+    expect(aliceGetJson).not.toContain("Bob Secret Thread");
+    expect(aliceGet.detail?.task.sourceThreadId).toBeNull();
+    expect(aliceGet.detail?.task.links.some((l) => l.targetId === "thr_bob_priv")).toBe(false);
+
+    // H1 after private bot deletion: tombstone still blocks alice from seeing deleted private bot's thread link
+    memoryStore.deleteBotData(bobPrivBot.id, bobPrivBot);
+    botStore.removeBotRecord(bobPrivBot.id);
+    const aliceGetAfterDelete = await taskService.getTaskForMember({
+      actorMemberId: "alice",
+      taskId: doneTask.task.taskId,
+    });
+    const aliceAfterDeleteJson = JSON.stringify(aliceGetAfterDelete);
+    expect(aliceAfterDeleteJson).not.toContain("thr_bob_priv");
+    expect(aliceAfterDeleteJson).not.toContain("Bob Secret Thread");
+    expect(aliceGetAfterDelete.detail?.task.sourceThreadId).toBeNull();
+    const aliceListAfterDelete = await taskService.listTasksForMember({
+      actorMemberId: "alice",
+      botId: teamBot.id,
+      includeClosed: true,
+    });
+    const aliceListAfterDeleteJson = JSON.stringify(aliceListAfterDelete);
+    expect(aliceListAfterDeleteJson).not.toContain("thr_bob_priv");
+    expect(aliceListAfterDeleteJson).not.toContain("Bob Secret Thread");
+    expect(
+      aliceListAfterDelete.tasks.find((t) => t.taskId === doneTask.task.taskId)?.sourceThreadId,
+    ).toBeNull();
   });
 
   it("executes E2/E3/E4 reopen matrix with Revision 2a cross-bot ancestor reopen and implicit dispatch fallback", async () => {
@@ -3420,7 +3519,10 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
     taskService.setOnTaskChange((ev) => {
       events.push({ botIds: [...ev.botIds], taskId: ev.taskId, eventKind: ev.eventKind });
     });
-    taskService.setThreadReopener(async ({ threadIds, allowedReasons }) => {
+    taskService.setThreadReopener(async ({ threadIds, allowedReasons, probeOnly }) => {
+      if (probeOnly) {
+        return { reopenedThreadIds: [], reopenedBotIds: [], paseoArchivedThreadIds: [] };
+      }
       const reopenedThreadIds: string[] = [];
       const reopenedBotIds: string[] = [];
       for (const tid of threadIds) {
@@ -3517,5 +3619,207 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       allowArchivedFallback: true,
     });
     expect(dispatched.task.sourceThreadId).toBe("thr_team_active");
+  });
+
+  it("H2: probes archived thread read-only before write so failing create/update leaves thread archived and primary intact", async () => {
+    const ts = "2026-12-18T00:00:00.000Z";
+    const h2Bot = makeBot({
+      id: "h2-atomic-bot",
+      name: "H2 Atomic Bot",
+      scope: "team",
+      ownerMemberId: "alice",
+      teamSlug: null,
+      primaryAgentId: null,
+    });
+    botStore.upsertBot(h2Bot);
+    memoryStore.upsertThread({
+      threadId: "thr_h2_soft",
+      botId: h2Bot.id,
+      agentId: "ag_h2_soft",
+      title: "H2 Soft Archived",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "tasks_completed",
+    });
+
+    const deadAgents = new Set<string>();
+    const probeEvents: string[] = [];
+    taskService.setThreadReopener(
+      async ({ threadIds, expectedBotId, allowedReasons, probeOnly }) => {
+        probeEvents.push(probeOnly ? "probe" : "reopen");
+        for (const tid of threadIds) {
+          const thr = memoryStore.getThread(tid);
+          if (!thr || (expectedBotId && thr.botId !== expectedBotId)) continue;
+          if (deadAgents.has(thr.agentId)) {
+            memoryStore.setThreadArchived(tid, true, "paseo_archived", ts);
+            throw new Error(
+              `Cannot reopen thread '${tid}' because its underlying Paseo agent was archived; open a new thread instead.`,
+            );
+          }
+          if (probeOnly) {
+            continue;
+          }
+          const res = memoryStore.reopenSoftArchivedThread(tid, { allowedReasons });
+          if (res.reopened && res.promotedToPrimary && res.thread) {
+            botStore.upsertBot({ ...h2Bot, primaryAgentId: res.thread.agentId });
+          }
+        }
+        return { reopenedThreadIds: [], reopenedBotIds: [], paseoArchivedThreadIds: [] };
+      },
+    );
+
+    // Build max-depth chain (depth 1..6; next child hits depth 7 and fails)
+    let parentId: string | null = null;
+    for (let d = 0; d < BOT_TASK_MAX_TREE_DEPTH; d += 1) {
+      const node = memoryStore.createTask({
+        parentTaskId: parentId,
+        title: `Depth ${d}`,
+        status: "done",
+        ownerBotId: h2Bot.id,
+        requesterKind: "member",
+        requesterId: "alice",
+        eventActorKind: "member",
+        eventActorId: "alice",
+      });
+      parentId = node.taskId;
+    }
+
+    // 1. createTask failing max depth must NOT reopen thr_h2_soft or set primaryAgentId
+    await expect(
+      taskService.createTaskForMember({
+        actorMemberId: "alice",
+        ownerBotId: h2Bot.id,
+        title: "Too deep",
+        parentTaskId: parentId,
+        sourceThreadId: "thr_h2_soft",
+        status: "pending",
+      }),
+    ).rejects.toThrow(/depth/i);
+    expect(probeEvents).toEqual(["probe"]);
+    expect(memoryStore.getThread("thr_h2_soft")?.archivedAt).toBeTruthy();
+    expect(memoryStore.getThread("thr_h2_soft")?.archivedReason).toBe("tasks_completed");
+    expect(botStore.getBot(h2Bot.id)?.primaryAgentId).toBeNull();
+
+    // 2. updateTask failing dependency cycle must NOT reopen thr_h2_soft or set primaryAgentId
+    const taskA = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: h2Bot.id,
+      title: "Task A",
+      status: "in_progress",
+    });
+    const taskB = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: h2Bot.id,
+      title: "Task B",
+      status: "in_progress",
+      dependsOn: [taskA.task.taskId],
+    });
+    probeEvents.length = 0;
+    await expect(
+      taskService.updateTaskForMember({
+        actorMemberId: "alice",
+        taskId: taskA.task.taskId,
+        dependsOn: [taskB.task.taskId],
+        sourceThreadId: "thr_h2_soft",
+      }),
+    ).rejects.toThrow(/cycle/i);
+    expect(probeEvents).toEqual(["probe"]);
+    expect(memoryStore.getThread("thr_h2_soft")?.archivedAt).toBeTruthy();
+    expect(memoryStore.getThread("thr_h2_soft")?.archivedReason).toBe("tasks_completed");
+    expect(botStore.getBot(h2Bot.id)?.primaryAgentId).toBeNull();
+
+    // 3. Dead agent during pre-write probe fails before writing task & marks paseo_archived
+    deadAgents.add("ag_h2_soft");
+    await expect(
+      taskService.createTaskForMember({
+        actorMemberId: "alice",
+        ownerBotId: h2Bot.id,
+        title: "Should not persist",
+        sourceThreadId: "thr_h2_soft",
+        status: "pending",
+      }),
+    ).rejects.toThrow(/paseo agent was archived/i);
+    expect(memoryStore.getThread("thr_h2_soft")?.archivedReason).toBe("paseo_archived");
+    expect(
+      memoryStore
+        .listTasks({ ownerBotIds: [h2Bot.id], includeClosed: true, limit: 50 })
+        .rows.some((r) => r.title === "Should not persist"),
+    ).toBe(false);
+  });
+
+  it("L2: reparenting a done task with an active descendant reopens tasks_completed ancestor thread", async () => {
+    const ts = "2026-12-18T00:00:00.000Z";
+    memoryStore.upsertThread({
+      threadId: "thr_l2_anc",
+      botId: teamBot.id,
+      agentId: "ag_l2_anc",
+      title: "L2 Ancestor Completed",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "tasks_completed",
+    });
+    taskService.setThreadReopener(async ({ threadIds, allowedReasons, probeOnly }) => {
+      if (probeOnly) {
+        return { reopenedThreadIds: [], reopenedBotIds: [], paseoArchivedThreadIds: [] };
+      }
+      const reopenedThreadIds: string[] = [];
+      const reopenedBotIds: string[] = [];
+      for (const tid of threadIds) {
+        const res = memoryStore.reopenSoftArchivedThread(tid, { allowedReasons });
+        if (res.reopened && res.thread) {
+          reopenedThreadIds.push(tid);
+          reopenedBotIds.push(res.thread.botId);
+        }
+      }
+      return { reopenedThreadIds, reopenedBotIds, paseoArchivedThreadIds: [] };
+    });
+
+    const ancTask = memoryStore.createTask({
+      title: "Completed ancestor",
+      status: "done",
+      ownerBotId: teamBot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      sourceThreadId: "thr_l2_anc",
+      eventActorKind: "member",
+      eventActorId: "alice",
+    });
+    const doneSubRoot = memoryStore.createTask({
+      title: "Done sub-root",
+      status: "done",
+      ownerBotId: teamBot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      eventActorKind: "member",
+      eventActorId: "alice",
+    });
+    memoryStore.createTask({
+      title: "Active grandchild",
+      status: "pending",
+      parentTaskId: doneSubRoot.taskId,
+      ownerBotId: teamBot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      eventActorKind: "member",
+      eventActorId: "alice",
+    });
+
+    expect(memoryStore.getThread("thr_l2_anc")?.archivedReason).toBe("tasks_completed");
+    await taskService.updateTaskForMember({
+      actorMemberId: "alice",
+      taskId: doneSubRoot.taskId,
+      parentTaskId: ancTask.taskId,
+    });
+    expect(memoryStore.getThread("thr_l2_anc")?.archivedAt).toBeNull();
   });
 });

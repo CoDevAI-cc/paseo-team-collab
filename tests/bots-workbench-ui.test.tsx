@@ -3574,4 +3574,274 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       resetSidebarPreferencesForTests();
     }
   });
+
+  it("M3: polling summary clears stale taskSummary and missing pending switch threadId does not hijack later refreshes", async () => {
+    const ts = "2026-12-20T00:00:00.000Z";
+    const bot = SAMPLE_BOT_SUMMARY.bot;
+    let pollClearedSummary = false;
+    let addSecondThread = false;
+    let wbRenderer!: TestRenderer.ReactTestRenderer;
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => ({
+        found: true,
+        summary: {
+          ...SAMPLE_BOT_SUMMARY,
+          threads: [
+            {
+              threadId: "thr_m3_main",
+              botId: bot.id,
+              agentId: "ag_m3_main",
+              title: "M3 Main",
+              isPrimary: true,
+              kind: "human",
+              createdByMemberId: "jerry",
+              createdAt: ts,
+              lastActivityAt: ts,
+              ...(pollClearedSummary
+                ? {}
+                : {
+                    taskSummary: {
+                      totalCount: 1,
+                      activeCount: 0,
+                      terminalCount: 1,
+                      allTasksTerminal: true,
+                      readyToArchive: false,
+                      cooldownBaseAt: ts,
+                      cooldownHours: 24,
+                      autoArchiveAt: null,
+                      autoArchivePausedReason: null,
+                      directTasks: [
+                        {
+                          taskId: "tsk_m3_stale",
+                          title: "Stale Linked Task",
+                          status: "done" as const,
+                          ownerBotId: bot.id,
+                          isDirect: true,
+                        },
+                      ],
+                    },
+                  }),
+            },
+          ],
+        },
+      }),
+      readBotBrain: async () => ({
+        bot,
+        hostId: "m4",
+        canEdit: true,
+        soulMarkdown: "",
+        agentsMarkdown: "",
+        userMarkdown: "",
+        coreMemoryMarkdown: "",
+        coreMemoryBytes: 0,
+        memoryDocs: [],
+        knowledgeDocs: [],
+        mcpTemplates: [],
+        configuredSecretKeys: [],
+        threads: [
+          {
+            threadId: "thr_m3_main",
+            botId: bot.id,
+            agentId: "ag_m3_main",
+            title: "M3 Main",
+            isPrimary: true,
+            kind: "human",
+            createdByMemberId: "jerry",
+            createdAt: ts,
+            lastActivityAt: ts,
+            taskSummary: {
+              totalCount: 1,
+              activeCount: 0,
+              terminalCount: 1,
+              allTasksTerminal: true,
+              readyToArchive: false,
+              cooldownBaseAt: ts,
+              cooldownHours: 24,
+              autoArchiveAt: null,
+              autoArchivePausedReason: null,
+              directTasks: [
+                {
+                  taskId: "tsk_m3_stale",
+                  title: "Stale Linked Task",
+                  status: "done" as const,
+                  ownerBotId: bot.id,
+                  isDirect: true,
+                },
+              ],
+            },
+          },
+          ...(addSecondThread
+            ? [
+                {
+                  threadId: "thr_m3_missing",
+                  botId: bot.id,
+                  agentId: "ag_m3_missing",
+                  title: "Recreated Thread",
+                  isPrimary: false,
+                  kind: "human" as const,
+                  createdByMemberId: "jerry",
+                  createdAt: ts,
+                  lastActivityAt: ts,
+                },
+              ]
+            : []),
+        ],
+        archivedThreads: [],
+        evolutionProposals: [],
+        skills: [],
+        recentRuns: [],
+      }),
+      listBotTasks: async () => ({
+        hostId: "m4",
+        tasks: [
+          {
+            taskId: "tsk_m3_jump",
+            rootTaskId: "tsk_m3_jump",
+            parentTaskId: null,
+            title: "Jump To Missing",
+            summary: "",
+            status: "in_progress",
+            priority: "normal",
+            ownerBotId: bot.id,
+            ownerBotName: bot.name,
+            requesterKind: "member",
+            requesterId: "jerry",
+            sourceThreadId: "thr_m3_missing",
+            sourceThread: {
+              threadId: "thr_m3_missing",
+              botId: bot.id,
+              title: "Missing Thread",
+              kind: "human",
+              isPrimary: false,
+              pinned: false,
+              lifecycleState: "active",
+              archivedAt: null,
+              archivedReason: null,
+              autoArchiveAt: null,
+              relation: "source",
+            },
+            linkedThreads: [
+              {
+                threadId: "thr_m3_missing",
+                botId: bot.id,
+                title: "Missing Thread",
+                kind: "human",
+                isPrimary: false,
+                pinned: false,
+                lifecycleState: "active",
+                archivedAt: null,
+                archivedReason: null,
+                autoArchiveAt: null,
+                relation: "source",
+              },
+            ],
+            sourceAgentId: null,
+            sourceScheduleId: null,
+            sourceTriggerRunId: null,
+            openspecRef: null,
+            blockedReason: null,
+            acceptanceCriteria: [],
+            autoCreated: false,
+            autoCreateSource: null,
+            startedAt: null,
+            completedAt: null,
+            createdAt: ts,
+            updatedAt: ts,
+            dependsOn: [],
+            unmetDependencies: [],
+            links: [],
+            deliverables: [],
+            executionSummary: {
+              activeCount: 0,
+              terminalCount: 0,
+              failedCount: 0,
+              lastTerminalAt: null,
+              links: [],
+            },
+            driftState: "none",
+            driftReason: null,
+          },
+        ],
+        counts: {
+          total: 1,
+          active: 1,
+          pending: 1,
+          inProgress: 0,
+          waiting: 0,
+          blocked: 0,
+          done: 0,
+          cancelled: 0,
+          driftAlert: 0,
+        },
+        nextCursor: null,
+      }),
+    });
+
+    try {
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            layout: { compact: false, platform: "web" },
+            params: { hostId: "m4", botId: bot.id, actorMemberId: "jerry", inspectorTab: "tasks" },
+          }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      });
+      expect(JSON.stringify(wbRenderer.toJSON())).toContain("Stale Linked Task");
+
+      // Polling getBot returns summary.threads without taskSummary -> clears stale Linked tasks strip
+      pollClearedSummary = true;
+      await act(async () => {
+        notifyTeamBotsChanged();
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      });
+      expect(JSON.stringify(wbRenderer.toJSON())).not.toContain("Stale Linked Task");
+
+      // Clicking missing thread fails cleanly and clears pendingSwitchThreadIdRef so later refresh does NOT hijack selection
+      const openMissingBtn = wbRenderer.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-task-linked-thread-tsk_m3_jump",
+      )[0]!;
+      await act(async () => {
+        openMissingBtn.props.onPress();
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      });
+      addSecondThread = true;
+      await act(async () => {
+        notifyBotTasksChanged();
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      });
+      // Active thread header must remain M3 Main (not hijacked to Recreated Thread)
+      const triggerBtn = wbRenderer.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-thread-picker-trigger",
+      )[0];
+      if (triggerBtn) {
+        expect(JSON.stringify(triggerBtn.children)).toContain("M3 Main");
+        expect(JSON.stringify(triggerBtn.children)).not.toContain("Recreated Thread");
+      } else {
+        expect(JSON.stringify(wbRenderer.toJSON())).not.toContain("Recreated Thread");
+      }
+    } finally {
+      if (wbRenderer) {
+        await act(async () => wbRenderer.unmount());
+      }
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      resetSidebarPreferencesForTests();
+    }
+  });
 });

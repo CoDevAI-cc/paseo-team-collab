@@ -265,6 +265,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       return;
     }
     prevTargetKeyRef.current = targetKey;
+    pendingSwitchThreadIdRef.current = null;
     threadMutationSeqRef.current += 1;
     summaryEpochRef.current += 1;
     setThreadBusy(false);
@@ -385,6 +386,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     ) {
       if (seq !== loadSeqRef.current) return;
       loadedTargetKeyRef.current = null;
+      pendingSwitchThreadIdRef.current = null;
       setSummary(null);
       setBrain(null);
       setLoadError("not_found");
@@ -400,6 +402,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       if (seq !== loadSeqRef.current) return;
       if (!botRes.found || !botRes.summary) {
         loadedTargetKeyRef.current = null;
+        pendingSwitchThreadIdRef.current = null;
         setSummary(null);
         setBrain(null);
         setLoadError("not_found");
@@ -416,16 +419,15 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       setSummary(botRes.summary);
       setBrain(brainRes);
       const pendingSwitchId = pendingSwitchThreadIdRef.current;
+      pendingSwitchThreadIdRef.current = null;
       const prevViewingArchivedId = viewingArchivedThreadIdRef.current;
       if (pendingSwitchId && brainRes.threads.some((thr) => thr.threadId === pendingSwitchId)) {
-        pendingSwitchThreadIdRef.current = null;
         setViewingArchivedThreadId(null);
         setSelectedThreadId(pendingSwitchId);
       } else if (
         pendingSwitchId &&
         (brainRes.archivedThreads ?? []).some((thr) => thr.threadId === pendingSwitchId)
       ) {
-        pendingSwitchThreadIdRef.current = null;
         setViewingArchivedThreadId(pendingSwitchId);
       } else if (
         prevViewingArchivedId &&
@@ -467,6 +469,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     } catch (error) {
       if (seq !== loadSeqRef.current) return;
       loadedTargetKeyRef.current = null;
+      pendingSwitchThreadIdRef.current = null;
       const msg = error instanceof Error ? error.message : String(error);
       setSummary(null);
       setBrain(null);
@@ -527,11 +530,11 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     const liveById = new Map((summary?.threads ?? []).map((thr) => [thr.threadId, thr]));
     return baseThreads.map((thr) => {
       const live = liveById.get(thr.threadId);
-      return live ? { ...thr, ...live } : thr;
+      return live ? { ...thr, ...live, taskSummary: live.taskSummary } : thr;
     });
   }, [brain?.threads, summary?.threads]);
 
-  const archivedThreads = brain?.archivedThreads ?? [];
+  const archivedThreads = useMemo(() => brain?.archivedThreads ?? [], [brain?.archivedThreads]);
 
   const handleSwitchToTaskThread = useCallback(
     (threadId: string) => {

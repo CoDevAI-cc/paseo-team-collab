@@ -1252,5 +1252,32 @@ describe("BotStore and BotMemoryStore", () => {
     });
     expect(blockedPaseo.reopened).toBe(false);
     expect(memoryStore.getThread("thr_cycle")?.archivedReason).toBe("paseo_archived");
+
+    // H3 & L2 store helpers: task-existence filter + keyset cursor + subtree active check
+    expect(memoryStore.findHumanAutoArchiveCandidateThreads(["bot-a"], 200)).toEqual(
+      expect.not.arrayContaining([expect.objectContaining({ threadId: "thr_zero" })]),
+    );
+    const subRoot = memoryStore.createTask({
+      title: "Subtree check root",
+      status: "done",
+      ownerBotId: "bot-a",
+      requesterKind: "member",
+      requesterId: "jerry",
+      eventActorKind: "member",
+      eventActorId: "jerry",
+    });
+    expect(memoryStore.hasActiveTaskInSubtree(subRoot.taskId)).toBe(false);
+    const activeChild = memoryStore.createTask({
+      parentTaskId: subRoot.taskId,
+      title: "Active sub-descendant",
+      status: "waiting",
+      ownerBotId: "bot-a",
+      requesterKind: "member",
+      requesterId: "jerry",
+      eventActorKind: "member",
+      eventActorId: "jerry",
+    });
+    expect(memoryStore.hasActiveTaskInSubtree(subRoot.taskId)).toBe(true);
+    expect(memoryStore.hasActiveTaskInSubtree(activeChild.taskId)).toBe(true);
   });
 });

@@ -925,6 +925,11 @@ describe("Team Bots Phase 3: BotGraphService", () => {
     // No standalone thread nodes or thread edges added
     expect(flow.edges).toEqual([]);
 
+    // H1: serialized flow payloads must contain zero private thread IDs or titles (including node.links)
+    const flowJson = JSON.stringify(flow);
+    expect(flowJson).not.toContain("thr_flow_priv");
+    expect(flowJson).not.toContain("Bob Secret Thread");
+
     // Invisible sourceThreadId is redacted to null (fail-closed)
     const privFlow = await graphService.getTaskFlow({
       actorMemberId: "alice",
@@ -932,5 +937,20 @@ describe("Team Bots Phase 3: BotGraphService", () => {
     });
     expect(privFlow.tasks[0]?.sourceThreadId).toBeNull();
     expect(privFlow.tasks[0]?.linkedThreads).toEqual([]);
+    const privFlowJson = JSON.stringify(privFlow);
+    expect(privFlowJson).not.toContain("thr_flow_priv");
+    expect(privFlowJson).not.toContain("Bob Secret Thread");
+
+    // H1 after deleting private Bot: private tombstone still hides its thread link in node.links
+    memoryStore.deleteBotData(bobPriv.id, bobPriv);
+    botStore.removeBotRecord(bobPriv.id);
+    const flowAfterDelete = await graphService.getTaskFlow({
+      actorMemberId: "alice",
+      rootTaskId: root.taskId,
+    });
+    const afterDeleteJson = JSON.stringify(flowAfterDelete);
+    expect(afterDeleteJson).not.toContain("thr_flow_priv");
+    expect(afterDeleteJson).not.toContain("Bob Secret Thread");
+    expect(flowAfterDelete.tasks[0]?.links.some((l) => l.targetId === "thr_flow_priv")).toBe(false);
   });
 });

@@ -1684,11 +1684,15 @@ export class BotGraphService {
       workspacesById,
     });
 
+    const canViewThreadBot = this.taskService.createMemberThreadBotViewerForGraph(
+      params.actorMemberId,
+    );
     const hydrated = this.taskService.hydrateTasksForGraph({
       rows: visibleRows,
       liveMap,
       nowMs,
       canViewTask: canViewFlowTask,
+      canViewThreadBot,
     });
     const hydratedById = new Map(hydrated.map((t) => [t.taskId, t]));
     const flowLinksMap = this.memoryStore.listTaskLinksForTasks(visibleRows.map((r) => r.taskId));
@@ -1820,7 +1824,7 @@ export class BotGraphService {
       targetBotId?: string | null;
       workspaceId?: string | null;
     }): boolean => {
-      if (link.targetBotId && invisibleBotIdSet.has(link.targetBotId)) {
+      if (link.targetBotId && !canViewThreadBot(link.targetBotId)) {
         return false;
       }
       if (link.kind === "agent" && invisibleAgentIds.has(link.targetId)) {
@@ -1843,9 +1847,10 @@ export class BotGraphService {
         }
       } else if (link.kind === "thread") {
         const thr = this.memoryStore.getThread(link.targetId);
-        if (thr && invisibleBotIdSet.has(thr.botId)) {
-          return false;
+        if (thr) {
+          return canViewThreadBot(thr.botId);
         }
+        return Boolean(link.targetBotId) && canViewThreadBot(link.targetBotId!);
       }
       const wsId = link.workspaceId ?? (link.kind === "workspace" ? link.targetId : null);
       if (wsId) {

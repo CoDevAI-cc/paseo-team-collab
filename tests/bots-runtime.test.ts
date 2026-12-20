@@ -4922,4 +4922,178 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(restoredRaceResult.archivedAt).toBeNull();
     expect(restoredRaceResult.delegationSettledAt).toBeNull();
   });
+
+  it("L1 & L4: manual restore reuses reopenThreadIfSoftArchived probe safety and readBrain/listBots enforce dual-track privacy redaction", async () => {
+    const ts = "2026-12-18T10:00:00.000Z";
+    let agentSeq = 0;
+    const mockPaseo = {
+      agents: {
+        create: async () => ({ id: `ag_l4_${++agentSeq}` }),
+        list: async () => ({ entries: [] }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const teamBot = (
+      await runtime.createBot(
+        {
+          id: "l4-team-bot",
+          name: "L4 Team Bot",
+          templateId: "ops",
+          scope: "team",
+          actorMemberId: "alice",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+    const bobPrivBot = (
+      await runtime.createBot(
+        {
+          id: "l4-bob-priv",
+          name: "Bob Secret Bot",
+          templateId: "ops",
+          scope: "personal",
+          actorMemberId: "bob",
+        },
+        mockPaseo,
+      )
+    ).summary.bot;
+
+    memoryStore.upsertThread({
+      threadId: "thr_l1_soft",
+      botId: teamBot.id,
+      agentId: "ag_l1_soft",
+      title: "Soft Archived L1",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+      archivedAt: ts,
+      archivedReason: "tasks_completed",
+    });
+
+    // H2: real BotRuntime probeOnly check probes read-only without reopening or promoting
+    const alivePaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({ agent: { id: "ag_l1_soft", archivedAt: null } }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const probeRes = await runtime.reopenThreadIfSoftArchived({
+      threadIds: ["thr_l1_soft"],
+      expectedBotId: teamBot.id,
+      allowedReasons: ["tasks_completed", "user", "auto_stale"],
+      mode: "explicit",
+      probeOnly: true,
+      paseo: alivePaseo,
+    });
+    expect(probeRes.reopenedThreadIds).toEqual([]);
+    expect(memoryStore.getThread("thr_l1_soft")?.archivedAt).toBeTruthy();
+
+    // L1: transient error leaves archivedReason intact & throws retryably
+    const transientPaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => {
+            throw new Error("socket hang up");
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    await expect(
+      runtime.updateThread(
+        { botId: teamBot.id, threadId: "thr_l1_soft", archived: false, actorMemberId: "alice" },
+        transientPaseo,
+      ),
+    ).rejects.toThrow(/retry/i);
+    expect(memoryStore.getThread("thr_l1_soft")?.archivedReason).toBe("tasks_completed");
+
+    // L1: confirmed deleted agent marks paseo_archived & refuses restore
+    const deadPaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => null,
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    await expect(
+      runtime.updateThread(
+        { botId: teamBot.id, threadId: "thr_l1_soft", archived: false, actorMemberId: "alice" },
+        deadPaseo,
+      ),
+    ).rejects.toThrow(/archived/i);
+    expect(memoryStore.getThread("thr_l1_soft")?.archivedReason).toBe("paseo_archived");
+
+    // L4: team bot thread has 1 done visible team task + 1 active invisible private child + 1 direct invisible private task
+    memoryStore.upsertThread({
+      threadId: "thr_l4_dual",
+      botId: teamBot.id,
+      agentId: "ag_l4_dual",
+      title: "Dual Track Thread",
+      isPrimary: false,
+      kind: "human",
+      titleSource: "user",
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+    });
+    const teamDone = memoryStore.createTask({
+      title: "Visible Team Done Task",
+      status: "done",
+      ownerBotId: teamBot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      sourceThreadId: "thr_l4_dual",
+      eventActorKind: "member",
+      eventActorId: "alice",
+    });
+    const secretChild = memoryStore.createTask({
+      parentTaskId: teamDone.taskId,
+      title: "Top Secret Private Subtask",
+      status: "in_progress",
+      ownerBotId: bobPrivBot.id,
+      requesterKind: "member",
+      requesterId: "bob",
+      eventActorKind: "member",
+      eventActorId: "bob",
+    });
+    const secretDirect = memoryStore.createTask({
+      title: "Top Secret Direct Private Task",
+      status: "done",
+      ownerBotId: bobPrivBot.id,
+      requesterKind: "member",
+      requesterId: "bob",
+      sourceThreadId: "thr_l4_dual",
+      eventActorKind: "member",
+      eventActorId: "bob",
+    });
+
+    const aliceBrain = runtime.readBrain({ botId: teamBot.id, actorMemberId: "alice" });
+    const aliceList = await runtime.listBots("alice", mockPaseo);
+    const aliceBrainThr = aliceBrain.threads.find((t) => t.threadId === "thr_l4_dual")!;
+    const aliceListThr = aliceList.bots
+      .find((b) => b.bot.id === teamBot.id)!
+      .threads.find((t) => t.threadId === "thr_l4_dual")!;
+
+    for (const thr of [aliceBrainThr, aliceListThr]) {
+      expect(thr.taskSummary?.activeCount).toBeGreaterThan(0);
+      expect(thr.taskSummary?.allTasksTerminal).toBe(false);
+      expect(thr.taskSummary?.readyToArchive).toBe(false);
+      expect(thr.taskSummary?.directTasks.map((d) => d.taskId)).toEqual([teamDone.taskId]);
+    }
+    const aliceJson = JSON.stringify({ aliceBrain, aliceList });
+    expect(aliceJson).not.toContain(secretChild.taskId);
+    expect(aliceJson).not.toContain("Top Secret Private Subtask");
+    expect(aliceJson).not.toContain(secretDirect.taskId);
+    expect(aliceJson).not.toContain("Top Secret Direct Private Task");
+    expect(aliceJson).not.toContain("Bob Secret Bot");
+
+    // Owner Bob sees his own private direct task
+    const bobBrain = runtime.readBrain({ botId: teamBot.id, actorMemberId: "bob" });
+    const bobThr = bobBrain.threads.find((t) => t.threadId === "thr_l4_dual")!;
+    expect(bobThr.taskSummary?.directTasks.map((d) => d.taskId)).toEqual(
+      expect.arrayContaining([teamDone.taskId, secretDirect.taskId]),
+    );
+  });
 });

@@ -416,6 +416,7 @@ export default function contribute(
       "auditRetentionDays",
       "dailyMemberBudgetUsd",
       "dailyWorkspaceBudgetUsd",
+      "botThreadTaskAutoArchiveHours",
     ] as const;
 
     const changes: Record<string, { from: unknown; to: unknown }> = {};
@@ -1008,13 +1009,16 @@ export default function contribute(
         (paseo ?? latestPaseo) as PluginHookContext["paseo"],
       ),
   );
-  botTaskService.setThreadReopener(({ threadIds, allowedReasons, mode, paseo }) =>
-    botRuntime.reopenThreadIfSoftArchived({
-      threadIds,
-      allowedReasons,
-      mode,
-      paseo: (paseo ?? latestPaseo) as PluginHookContext["paseo"],
-    }),
+  botTaskService.setThreadReopener(
+    ({ threadIds, expectedBotId, allowedReasons, mode, probeOnly, paseo }) =>
+      botRuntime.reopenThreadIfSoftArchived({
+        threadIds,
+        expectedBotId,
+        allowedReasons,
+        mode,
+        probeOnly,
+        paseo: (paseo ?? latestPaseo) as PluginHookContext["paseo"],
+      }),
   );
   const crossHostHandoff = new CrossHostHandoffCoordinator({
     secretStore,

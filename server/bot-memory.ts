@@ -1801,16 +1801,41 @@ export class BotMemoryStore {
     return Boolean(row?.hit);
   }
 
-  findHumanAutoArchiveCandidateThreads(botIds: readonly string[], limit = 200): BotThreadSummary[] {
+  findHumanAutoArchiveCandidateThreads(
+    botIds: readonly string[],
+    options:
+      | number
+      | {
+          limit?: number;
+          cursor?: { lastActivityAt: string; threadId: string } | null;
+        } = 200,
+  ): BotThreadSummary[] {
     if (this.closed || botIds.length === 0) return [];
     const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
     if (unique.length === 0) return [];
-    const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rawLimit = typeof options === "number" ? options : (options.limit ?? 200);
+    const bounded = Math.max(1, Math.min(200, Math.floor(rawLimit)));
+    const cursor =
+      typeof options === "object" &&
+      options !== null &&
+      options.cursor &&
+      options.cursor.lastActivityAt &&
+      options.cursor.threadId
+        ? options.cursor
+        : null;
     const BATCH_SIZE = 400;
     const collected: BotThreadSummary[] = [];
     for (let i = 0; i < unique.length; i += BATCH_SIZE) {
       const chunk = unique.slice(i, i + BATCH_SIZE);
       const placeholders = chunk.map(() => "?").join(", ");
+      const cursorSql = cursor
+        ? `AND (last_activity_at > ? OR (last_activity_at = ? AND thread_id > ?))`
+        : "";
+      const params: Array<string | number> = [...chunk];
+      if (cursor) {
+        params.push(cursor.lastActivityAt, cursor.lastActivityAt, cursor.threadId);
+      }
+      params.push(bounded);
       const rows = this.db
         .prepare(
           `SELECT ${THREAD_SELECT_COLS}
@@ -1820,15 +1845,26 @@ export class BotMemoryStore {
              AND is_primary = 0
              AND pinned_at IS NULL
              AND kind = 'human'
-           ORDER BY last_activity_at ASC
+             AND (
+               EXISTS (SELECT 1 FROM bot_tasks t WHERE t.source_thread_id = bot_threads.thread_id)
+               OR EXISTS (SELECT 1 FROM bot_task_links l WHERE l.kind = 'thread' AND l.target_id = bot_threads.thread_id)
+             )
+             ${cursorSql}
+           ORDER BY last_activity_at ASC, thread_id ASC
            LIMIT ?`,
         )
-        .all(...chunk, bounded) as unknown as BotThreadRow[];
+        .all(...params) as unknown as BotThreadRow[];
       for (const row of rows) {
         collected.push(mapBotThreadRow(row));
       }
     }
-    collected.sort((a, b) => a.lastActivityAt.localeCompare(b.lastActivityAt));
+    collected.sort((a, b) => {
+      if (a.lastActivityAt !== b.lastActivityAt) {
+        return a.lastActivityAt < b.lastActivityAt ? -1 : 1;
+      }
+      if (a.threadId === b.threadId) return 0;
+      return a.threadId < b.threadId ? -1 : 1;
+    });
     return collected.slice(0, bounded);
   }
 
@@ -2003,6 +2039,33 @@ export class BotMemoryStore {
       currentId = this.getParentIdInner(currentId);
     }
     return ancestors;
+  }
+
+  hasActiveTaskInSubtree(taskId: string, maxDepth = BOT_TASK_MAX_TREE_DEPTH): boolean {
+    if (this.closed) return false;
+    const cleanId = taskId.trim();
+    if (!cleanId) return false;
+    const boundedDepth = Math.max(0, Math.floor(maxDepth));
+    const row = this.db
+      .prepare(
+        `WITH RECURSIVE tree(task_id, depth) AS (
+           SELECT task_id, 0
+           FROM bot_tasks
+           WHERE task_id = ?
+           UNION
+           SELECT c.task_id, tree.depth + 1
+           FROM bot_tasks c
+           INNER JOIN tree ON c.parent_task_id = tree.task_id
+           WHERE tree.depth < ?
+         )
+         SELECT 1 AS hit
+         FROM tree
+         INNER JOIN bot_tasks t ON t.task_id = tree.task_id
+         WHERE t.status IN ('pending', 'in_progress', 'waiting', 'blocked')
+         LIMIT 1`,
+      )
+      .get(cleanId, boundedDepth) as { hit?: number } | undefined;
+    return Boolean(row?.hit);
   }
 
   findThreadIdsLinkedToTasks(taskIds: readonly string[]): string[] {

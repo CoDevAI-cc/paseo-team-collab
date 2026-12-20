@@ -1025,6 +1025,7 @@ export class BotRuntime {
     expectedBotId?: string;
     allowedReasons: readonly BotThreadArchivedReason[];
     mode: "explicit" | "system";
+    probeOnly?: boolean;
     paseo?: PaseoApi | null;
     nowIso?: string;
   }): Promise<{
@@ -1091,6 +1092,10 @@ export class BotRuntime {
         console.warn(
           `[TeamCollab] Skipping automatic reopen of thread '${thread.threadId}' because agent probe returned '${refreshState.probeStatus}': ${detail}`,
         );
+        continue;
+      }
+
+      if (params.probeOnly === true) {
         continue;
       }
 
@@ -3487,21 +3492,14 @@ export class BotRuntime {
         );
       }
     } else if (input.archived === false && thread.archivedAt) {
-      if (thread.archivedReason === "paseo_archived") {
-        throw new Error(
-          "Cannot restore a thread whose underlying Paseo agent was archived; open a new thread instead.",
-        );
-      }
-      thread = this.memoryStore.setThreadArchived(thread.threadId, false, "user") ?? thread;
-      const hasActivePrimary = this.memoryStore.listThreads(bot.id).some((t) => t.isPrimary);
-      if (!hasActivePrimary && resolveBotThreadKind(thread) === "human") {
-        thread = this.memoryStore.setPrimaryThread(bot.id, thread.threadId, {
-          requireHuman: true,
-        }).thread;
-        this.syncBotPrimaryAgentId(bot.id, thread.agentId);
-      } else if (!hasActivePrimary) {
-        this.syncBotPrimaryAgentId(bot.id, null);
-      }
+      await this.reopenThreadIfSoftArchived({
+        threadIds: [thread.threadId],
+        expectedBotId: bot.id,
+        allowedReasons: ["tasks_completed", "user", "auto_stale"],
+        mode: "explicit",
+        paseo,
+      });
+      thread = this.memoryStore.getThread(thread.threadId) ?? thread;
     }
 
     let syncedModeId: string | null = null;
@@ -3749,79 +3747,106 @@ export class BotRuntime {
       return { archivedThreadIds: [] };
     }
 
-    const candidates = this.memoryStore.findHumanAutoArchiveCandidateThreads(
-      Array.from(cooldownByBotId.keys()),
-      200,
-    );
-    if (candidates.length === 0) {
-      return { archivedThreadIds: [] };
-    }
-
-    const closures = this.memoryStore.queryThreadTaskClosures(candidates.map((c) => c.threadId));
+    const enabledBotIds = Array.from(cooldownByBotId.keys());
+    const PAGE_SIZE = 200;
+    const MAX_SCAN_THREADS = 1000;
+    const MAX_DUE_ARCHIVES = 200;
     const cooldownBaseByThreadId = new Map<string, string>();
-    const dueCandidates = candidates.filter((candidate) => {
-      const closure = closures.get(candidate.threadId);
-      const cooldownHours = cooldownByBotId.get(candidate.botId) ?? 0;
-      if (!closure || !closure.allTasksTerminal || cooldownHours <= 0) {
-        return false;
-      }
-      const cooldownBaseAt = pickLaterIsoTimestamp(
-        closure.lastTaskActivityAt,
-        candidate.lastActivityAt,
-      );
-      if (cooldownBaseAt) {
-        cooldownBaseByThreadId.set(candidate.threadId, cooldownBaseAt);
-      }
-      return isThreadTaskCooldownElapsed(cooldownBaseAt, cooldownHours, nowMs);
-    });
-    if (dueCandidates.length === 0) {
-      return { archivedThreadIds: [] };
-    }
-
-    let liveStates: Map<string, LiveAgentState>;
-    try {
-      liveStates = await this.fetchLiveAgentStatusMap(paseo, { throwOnError: true });
-    } catch (err) {
-      console.warn(
-        "[TeamCollab] Skipping task-completed human thread sweep because agents.list failed:",
-        err,
-      );
-      return { archivedThreadIds: [] };
-    }
-
     const byBot = new Map<
       string,
       Array<{ threadId: string; expectedLastActivityAt: string; cooldownHours: number }>
     >();
-    for (const candidate of dueCandidates) {
-      const st = liveStates.get(candidate.agentId);
-      if (st?.archivedAt) {
-        this.handleManagedAgentArchived(candidate.agentId, st.archivedAt);
-        continue;
+    let liveStates: Map<string, LiveAgentState> | null = null;
+    let cursor: { lastActivityAt: string; threadId: string } | null = null;
+    let scannedCount = 0;
+    let selectedCount = 0;
+
+    while (scannedCount < MAX_SCAN_THREADS && selectedCount < MAX_DUE_ARCHIVES) {
+      const pageLimit = Math.min(PAGE_SIZE, MAX_SCAN_THREADS - scannedCount);
+      const page = this.memoryStore.findHumanAutoArchiveCandidateThreads(enabledBotIds, {
+        limit: pageLimit,
+        cursor,
+      });
+      if (page.length === 0) {
+        break;
       }
-      if (
-        this.getThreadAutoArchiveBlockReason(candidate, liveStates, {
-          respectPin: true,
-          respectAsksUser: true,
-        }) !== null
-      ) {
-        continue;
+      scannedCount += page.length;
+      const last = page[page.length - 1]!;
+      cursor = { lastActivityAt: last.lastActivityAt, threadId: last.threadId };
+
+      const closures = this.memoryStore.queryThreadTaskClosures(page.map((c) => c.threadId));
+      const dueCandidates = page.filter((candidate) => {
+        const closure = closures.get(candidate.threadId);
+        const cooldownHours = cooldownByBotId.get(candidate.botId) ?? 0;
+        if (!closure || !closure.allTasksTerminal || cooldownHours <= 0) {
+          return false;
+        }
+        const cooldownBaseAt = pickLaterIsoTimestamp(
+          closure.lastTaskActivityAt,
+          candidate.lastActivityAt,
+        );
+        if (cooldownBaseAt) {
+          cooldownBaseByThreadId.set(candidate.threadId, cooldownBaseAt);
+        }
+        return isThreadTaskCooldownElapsed(cooldownBaseAt, cooldownHours, nowMs);
+      });
+
+      if (dueCandidates.length > 0) {
+        if (liveStates === null) {
+          try {
+            liveStates = await this.fetchLiveAgentStatusMap(paseo, { throwOnError: true });
+          } catch (err) {
+            console.warn(
+              "[TeamCollab] Skipping task-completed human thread sweep because agents.list failed:",
+              err,
+            );
+            return { archivedThreadIds: [] };
+          }
+        }
+
+        for (const candidate of dueCandidates) {
+          if (selectedCount >= MAX_DUE_ARCHIVES) {
+            break;
+          }
+          const st = liveStates.get(candidate.agentId);
+          if (st?.archivedAt) {
+            this.handleManagedAgentArchived(candidate.agentId, st.archivedAt);
+            continue;
+          }
+          if (
+            this.getThreadAutoArchiveBlockReason(candidate, liveStates, {
+              respectPin: true,
+              respectAsksUser: true,
+            }) !== null
+          ) {
+            continue;
+          }
+          const cooldownHours = cooldownByBotId.get(candidate.botId);
+          if (!cooldownHours || cooldownHours <= 0) {
+            continue;
+          }
+          const entry = {
+            threadId: candidate.threadId,
+            expectedLastActivityAt: candidate.lastActivityAt,
+            cooldownHours,
+          };
+          const bucket = byBot.get(candidate.botId);
+          if (bucket) {
+            bucket.push(entry);
+          } else {
+            byBot.set(candidate.botId, [entry]);
+          }
+          selectedCount += 1;
+        }
       }
-      const cooldownHours = cooldownByBotId.get(candidate.botId);
-      if (!cooldownHours || cooldownHours <= 0) {
-        continue;
+
+      if (page.length < pageLimit) {
+        break;
       }
-      const entry = {
-        threadId: candidate.threadId,
-        expectedLastActivityAt: candidate.lastActivityAt,
-        cooldownHours,
-      };
-      const bucket = byBot.get(candidate.botId);
-      if (bucket) {
-        bucket.push(entry);
-      } else {
-        byBot.set(candidate.botId, [entry]);
-      }
+    }
+
+    if (selectedCount === 0) {
+      return { archivedThreadIds: [] };
     }
 
     const archivedAtIso = new Date(nowMs).toISOString();
