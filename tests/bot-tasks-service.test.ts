@@ -297,6 +297,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
           "thread_id",
           "thread_title",
           "agent_id",
+          "delivery",
           "settlement_status",
           "settled_at",
           "notified_at",

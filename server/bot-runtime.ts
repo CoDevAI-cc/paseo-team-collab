@@ -11,6 +11,7 @@ import {
   type BotAttachedMcpSummary,
   type BotMemoryAccessContext,
   type BotTrackedTriggerRunRow,
+  type BotTriggerRunDelivery,
 } from "./bot-memory.js";
 import { probeMcpServer, type ProviderMcpServerConfig } from "./bot-mcp-probe.js";
 import type { BotNotifier } from "./bot-notifier.js";
@@ -3464,11 +3465,61 @@ export class BotRuntime {
     }
   }
 
+  async resolveScheduleTargetThread(
+    bot: BotDefinition,
+    schedule: BotSchedule,
+    paseo: PaseoApi,
+  ): Promise<{ thread: BotThreadSummary; delivery: BotTriggerRunDelivery }> {
+    const useDedicated = (schedule.threadMode ?? "dedicated") === "dedicated";
+    if (useDedicated) {
+      const thread = await this.ensureDedicatedScheduleThread(bot, schedule, paseo);
+      return { thread, delivery: "dedicated" };
+    }
+    const thread = await this.ensureThreadAgent({
+      bot,
+      actorMemberId: bot.ownerMemberId,
+      paseo,
+    });
+    return { thread, delivery: "primary" };
+  }
+
+  async resolveManualRunTargetThread(
+    bot: BotDefinition,
+    schedule: BotSchedule | null,
+    actorMemberId: string | null | undefined,
+    paseo: PaseoApi,
+  ): Promise<{ thread: BotThreadSummary; delivery: BotTriggerRunDelivery }> {
+    if (schedule && (schedule.threadMode ?? "dedicated") === "dedicated") {
+      try {
+        const thread = await this.ensureDedicatedScheduleThread(bot, schedule, paseo);
+        return { thread, delivery: "dedicated" };
+      } catch {
+        const fallback = await this.ensureThreadAgent({
+          bot,
+          actorMemberId,
+          paseo,
+        });
+        return { thread: fallback, delivery: "primary_fallback" };
+      }
+    }
+    const thread = await this.ensureThreadAgent({
+      bot,
+      actorMemberId,
+      paseo,
+    });
+    return { thread, delivery: "primary" };
+  }
+
   async sendAutomatedMessage(
     botId: string,
     text: string,
     paseo: PaseoApi | null | undefined,
-    options?: { schedule?: BotSchedule; threadId?: string | null; strictThreadId?: boolean },
+    options?: {
+      schedule?: BotSchedule;
+      threadId?: string | null;
+      strictThreadId?: boolean;
+      alreadyPersisted?: boolean;
+    },
   ): Promise<{ ok: boolean; threadId: string; agentId: string }> {
     const bot = this.botStore.getBot(botId);
     if (!bot) {
@@ -3887,59 +3938,93 @@ export class BotRuntime {
     nowMs?: number;
   }): Promise<{ settledRunId: string | null; notified: boolean }> {
     const trimmedPrompt = typeof params.promptText === "string" ? params.promptText.trim() : "";
-    const tag = parseLeadingTriggerPromptTag(trimmedPrompt);
-    if (!tag) {
-      return { settledRunId: null, notified: false };
-    }
-    const expectedSource: "schedule" | "manual" = tag.kind === "scheduled" ? "schedule" : "manual";
+    const trimmedThreadId = params.threadId?.trim() || "";
     const nowMs = params.nowMs ?? Date.now();
     const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
-    const candidates: BotTrackedTriggerRunRow[] = [];
-    const seenRunIds = new Set<string>();
-    const addCandidates = (rows: readonly BotTrackedTriggerRunRow[]) => {
-      for (const row of rows) {
-        if (!seenRunIds.has(row.runId)) {
-          seenRunIds.add(row.runId);
-          candidates.push(row);
-        }
+    let matched: BotTrackedTriggerRunRow | null = null;
+    let matchedScheduleName: string | null = null;
+
+    if (!trimmedPrompt) {
+      if (!trimmedThreadId) {
+        return { settledRunId: null, notified: false };
       }
-    };
-    const trimmedThreadId = params.threadId?.trim() || "";
-    if (trimmedThreadId) {
+      const threadCandidates = this.memoryStore.listActiveScheduleRunsByThreadId(
+        trimmedThreadId,
+        sinceIso,
+      );
+      const dedicatedCandidate =
+        threadCandidates.find(
+          (row) => row.threadId === trimmedThreadId && row.delivery === "dedicated",
+        ) ?? null;
+      if (!dedicatedCandidate || !dedicatedCandidate.triggerId) {
+        if (threadCandidates.length > 0) {
+          console.warn(
+            `[TeamCollab] Turn on thread '${trimmedThreadId}' missing promptText; refusing to claim non-dedicated active run(s).`,
+          );
+        }
+        return { settledRunId: null, notified: false };
+      }
+      matched = dedicatedCandidate;
+      matchedScheduleName =
+        this.botStore
+          .getBot(dedicatedCandidate.botId)
+          ?.schedules.find((s) => s.id === dedicatedCandidate.triggerId)
+          ?.name?.trim() || null;
+    } else {
+      const tag = parseLeadingTriggerPromptTag(trimmedPrompt);
+      if (!tag) {
+        return { settledRunId: null, notified: false };
+      }
+      const expectedSource: "schedule" | "manual" =
+        tag.kind === "scheduled" ? "schedule" : "manual";
+      const candidates: BotTrackedTriggerRunRow[] = [];
+      const seenRunIds = new Set<string>();
+      const addCandidates = (rows: readonly BotTrackedTriggerRunRow[]) => {
+        for (const row of rows) {
+          if (!seenRunIds.has(row.runId)) {
+            seenRunIds.add(row.runId);
+            candidates.push(row);
+          }
+        }
+      };
+      if (trimmedThreadId) {
+        addCandidates(
+          this.memoryStore.listActiveScheduleRunsByThreadId(
+            trimmedThreadId,
+            sinceIso,
+            expectedSource,
+          ),
+        );
+      }
       addCandidates(
-        this.memoryStore.listActiveScheduleRunsByThreadId(
-          trimmedThreadId,
+        this.memoryStore.listActiveScheduleRunsByAgentId(
+          params.botAgentId,
           sinceIso,
           expectedSource,
         ),
       );
-    }
-    addCandidates(
-      this.memoryStore.listActiveScheduleRunsByAgentId(params.botAgentId, sinceIso, expectedSource),
-    );
 
-    let matched: BotTrackedTriggerRunRow | null = null;
-    let matchedScheduleName: string | null = null;
-    for (const candidate of candidates) {
-      if (candidate.source !== expectedSource || !candidate.triggerId) {
-        continue;
-      }
-      if (tag.kind === "manual" && tag.name === null) {
-        if (candidate.triggerId === "manual") {
+      for (const candidate of candidates) {
+        if (candidate.source !== expectedSource || !candidate.triggerId) {
+          continue;
+        }
+        if (tag.kind === "manual" && tag.name === null) {
+          if (candidate.triggerId === "manual") {
+            matched = candidate;
+            matchedScheduleName = "manual";
+            break;
+          }
+          continue;
+        }
+        const schedule = this.botStore
+          .getBot(candidate.botId)
+          ?.schedules.find((s) => s.id === candidate.triggerId);
+        const name = schedule?.name?.trim() ?? "";
+        if (name && name === tag.name) {
           matched = candidate;
-          matchedScheduleName = "manual";
+          matchedScheduleName = name;
           break;
         }
-        continue;
-      }
-      const schedule = this.botStore
-        .getBot(candidate.botId)
-        ?.schedules.find((s) => s.id === candidate.triggerId);
-      const name = schedule?.name?.trim() ?? "";
-      if (name && name === tag.name) {
-        matched = candidate;
-        matchedScheduleName = name;
-        break;
       }
     }
     if (!matched || !matched.triggerId) {

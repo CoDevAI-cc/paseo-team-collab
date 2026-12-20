@@ -451,6 +451,7 @@ describe("BotStore and BotMemoryStore", () => {
           "thread_id",
           "thread_title",
           "agent_id",
+          "delivery",
           "settlement_status",
           "settled_at",
           "notified_at",

@@ -93,10 +93,13 @@ export type BotScheduleRunSettlementStatus =
   | "waiting_permission"
   | "canceled";
 
+export type BotTriggerRunDelivery = "dedicated" | "primary" | "primary_fallback";
+
 export interface BotTriggerRunSettlementMeta {
   threadId?: string | null;
   threadTitle?: string | null;
   agentId?: string | null;
+  delivery?: BotTriggerRunDelivery | null;
   settlementStatus?: BotScheduleRunSettlementStatus | null;
   settledAt?: string | null;
 }
@@ -111,6 +114,7 @@ export interface BotTrackedTriggerRunRow {
   threadId: string | null;
   threadTitle: string | null;
   agentId: string | null;
+  delivery: BotTriggerRunDelivery | null;
   settlementStatus: BotScheduleRunSettlementStatus | null;
   settledAt: string | null;
   notifiedAt: string | null;
@@ -770,6 +774,7 @@ export class BotMemoryStore {
       ["thread_id", "TEXT"],
       ["thread_title", "TEXT"],
       ["agent_id", "TEXT"],
+      ["delivery", "TEXT"],
       ["settlement_status", "TEXT"],
       ["settled_at", "TEXT"],
       ["notified_at", "TEXT"],
@@ -2159,8 +2164,8 @@ export class BotMemoryStore {
       .prepare(
         `INSERT INTO bot_trigger_runs (
            run_id, bot_id, source, trigger_id, status, summary, task_id, created_at,
-           thread_id, thread_title, agent_id, settlement_status, settled_at, notified_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+           thread_id, thread_title, agent_id, delivery, settlement_status, settled_at, notified_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       )
       .run(
         record.runId,
@@ -2174,6 +2179,7 @@ export class BotMemoryStore {
         meta?.threadId ?? null,
         meta?.threadTitle ?? null,
         meta?.agentId ?? null,
+        meta?.delivery ?? null,
         meta?.settlementStatus ?? null,
         meta?.settledAt ?? null,
       );
@@ -2211,6 +2217,15 @@ export class BotMemoryStore {
     ) {
       settlementStatus = rawSettlement;
     }
+    const rawDelivery = typeof row.delivery === "string" ? row.delivery : null;
+    let delivery: BotTriggerRunDelivery | null = null;
+    if (
+      rawDelivery === "dedicated" ||
+      rawDelivery === "primary" ||
+      rawDelivery === "primary_fallback"
+    ) {
+      delivery = rawDelivery;
+    }
     return {
       runId: String(row.run_id ?? ""),
       botId: String(row.bot_id ?? ""),
@@ -2221,6 +2236,7 @@ export class BotMemoryStore {
       threadId: typeof row.thread_id === "string" ? row.thread_id : null,
       threadTitle: typeof row.thread_title === "string" ? row.thread_title : null,
       agentId: typeof row.agent_id === "string" ? row.agent_id : null,
+      delivery,
       settlementStatus,
       settledAt: typeof row.settled_at === "string" ? row.settled_at : null,
       notifiedAt: typeof row.notified_at === "string" ? row.notified_at : null,
@@ -2233,7 +2249,7 @@ export class BotMemoryStore {
     const row = this.db
       .prepare(
         `SELECT run_id, bot_id, source, trigger_id, status, summary,
-                thread_id, thread_title, agent_id, settlement_status, settled_at, notified_at, created_at
+                thread_id, thread_title, agent_id, delivery, settlement_status, settled_at, notified_at, created_at
          FROM bot_trigger_runs
          WHERE run_id = ?`,
       )
@@ -2251,7 +2267,7 @@ export class BotMemoryStore {
       ? (this.db
           .prepare(
             `SELECT run_id, bot_id, source, trigger_id, status, summary,
-                    thread_id, thread_title, agent_id, settlement_status, settled_at, notified_at, created_at
+                    thread_id, thread_title, agent_id, delivery, settlement_status, settled_at, notified_at, created_at
              FROM bot_trigger_runs
              WHERE agent_id = ?
                AND settlement_status IS NOT NULL
@@ -2264,7 +2280,7 @@ export class BotMemoryStore {
       : (this.db
           .prepare(
             `SELECT run_id, bot_id, source, trigger_id, status, summary,
-                    thread_id, thread_title, agent_id, settlement_status, settled_at, notified_at, created_at
+                    thread_id, thread_title, agent_id, delivery, settlement_status, settled_at, notified_at, created_at
              FROM bot_trigger_runs
              WHERE agent_id = ?
                AND settlement_status IS NOT NULL
@@ -2287,7 +2303,7 @@ export class BotMemoryStore {
       ? (this.db
           .prepare(
             `SELECT run_id, bot_id, source, trigger_id, status, summary,
-                    thread_id, thread_title, agent_id, settlement_status, settled_at, notified_at, created_at
+                    thread_id, thread_title, agent_id, delivery, settlement_status, settled_at, notified_at, created_at
              FROM bot_trigger_runs
              WHERE thread_id = ?
                AND settlement_status IS NOT NULL
@@ -2300,7 +2316,7 @@ export class BotMemoryStore {
       : (this.db
           .prepare(
             `SELECT run_id, bot_id, source, trigger_id, status, summary,
-                    thread_id, thread_title, agent_id, settlement_status, settled_at, notified_at, created_at
+                    thread_id, thread_title, agent_id, delivery, settlement_status, settled_at, notified_at, created_at
              FROM bot_trigger_runs
              WHERE thread_id = ?
                AND settlement_status IS NOT NULL
@@ -2313,6 +2329,76 @@ export class BotMemoryStore {
     return rows.map((row) => this.mapTrackedTriggerRunRow(row));
   }
 
+  patchTriggerRunDispatch(
+    runId: string,
+    patch: {
+      threadId?: string | null;
+      threadTitle?: string | null;
+      agentId?: string | null;
+      delivery?: BotTriggerRunDelivery | null;
+    },
+  ): void {
+    if (this.closed || !runId.trim()) return;
+    const sets: string[] = [];
+    const args: Array<string | null> = [];
+    if (patch.threadId !== undefined) {
+      sets.push("thread_id = ?");
+      args.push(patch.threadId);
+    }
+    if (patch.threadTitle !== undefined) {
+      sets.push("thread_title = ?");
+      args.push(patch.threadTitle);
+    }
+    if (patch.agentId !== undefined) {
+      sets.push("agent_id = ?");
+      args.push(patch.agentId);
+    }
+    if (patch.delivery !== undefined) {
+      sets.push("delivery = ?");
+      args.push(patch.delivery);
+    }
+    if (sets.length === 0) return;
+    args.push(runId.trim());
+    this.db.prepare(`UPDATE bot_trigger_runs SET ${sets.join(", ")} WHERE run_id = ?`).run(...args);
+  }
+
+  markTriggerRunDispatchFailed(
+    runId: string,
+    patch: {
+      summary: string;
+      settledAt: string;
+      threadId?: string | null;
+      threadTitle?: string | null;
+      agentId?: string | null;
+      delivery?: BotTriggerRunDelivery | null;
+    },
+  ): boolean {
+    if (this.closed || !runId.trim()) return false;
+    const res = this.db
+      .prepare(
+        `UPDATE bot_trigger_runs
+         SET status = 'failed',
+             settlement_status = CASE WHEN settled_at IS NULL THEN 'failed' ELSE settlement_status END,
+             summary = CASE WHEN settled_at IS NULL THEN ? ELSE summary END,
+             settled_at = COALESCE(settled_at, ?),
+             thread_id = COALESCE(?, thread_id),
+             thread_title = COALESCE(?, thread_title),
+             agent_id = COALESCE(?, agent_id),
+             delivery = COALESCE(?, delivery)
+         WHERE run_id = ?`,
+      )
+      .run(
+        truncateCodePoints(patch.summary, 400),
+        patch.settledAt,
+        patch.threadId ?? null,
+        patch.threadTitle ?? null,
+        patch.agentId ?? null,
+        patch.delivery ?? null,
+        runId.trim(),
+      );
+    return Number(res.changes ?? 0) > 0;
+  }
+
   updateTriggerRunSettlement(
     runId: string,
     patch: {
@@ -2321,6 +2407,7 @@ export class BotMemoryStore {
       threadId?: string | null;
       threadTitle?: string | null;
       agentId?: string | null;
+      delivery?: BotTriggerRunDelivery | null;
       settledAt?: string | null;
     },
   ): boolean {
@@ -2342,6 +2429,10 @@ export class BotMemoryStore {
     if (patch.agentId !== undefined) {
       sets.push("agent_id = ?");
       args.push(patch.agentId);
+    }
+    if (patch.delivery !== undefined) {
+      sets.push("delivery = ?");
+      args.push(patch.delivery);
     }
     if (patch.settledAt !== undefined) {
       sets.push("settled_at = ?");

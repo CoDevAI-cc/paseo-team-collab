@@ -1465,7 +1465,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(trackedDaily.settlementStatus).toBe("queued");
     expect(trackedDaily.threadId).toBeTruthy();
 
-    // 2. Prompt correlation rejects human, [Manual Run], and empty promptText
+    // 2. Prompt correlation rejects human and [Manual Run] on scheduled runs
     expect(
       await testRuntime.handleScheduledRunTurnAfter({
         botId,
@@ -1490,19 +1490,6 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
         promptText: "[Manual Run] Summarize service status",
         resultSummary: "Should not match",
         nowMs: t0 + 2000,
-      }),
-    ).toEqual({ settledRunId: null, notified: false });
-    expect(
-      await testRuntime.handleScheduledRunTurnAfter({
-        botId,
-        botAgentId: trackedDaily.agentId!,
-        threadId: trackedDaily.threadId,
-        outcomeKind: "completed",
-        stopKind: "completed",
-        asksUser: false,
-        promptText: "   ",
-        resultSummary: "Should not match",
-        nowMs: t0 + 3000,
       }),
     ).toEqual({ settledRunId: null, notified: false });
     expect(notifySpy).toHaveBeenCalledTimes(0);
@@ -1973,6 +1960,210 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(manualDirect).toEqual({ notified: false });
     expect(notifySpy).toHaveBeenCalledTimes(2);
     expect(memoryStore.getTriggerRunTracking("run_manual_direct")?.notifiedAt).toBeNull();
+  });
+
+  it("pre-persists trigger runs before dispatch and restricts empty-prompt fallback to dedicated delivery", async () => {
+    let createdAgentSeq = 0;
+    const notifySpy = vi.spyOn(botNotifier, "notifyTeammates");
+    const t0 = new Date(2026, 11, 20, 11, 0, 0, 0).getTime();
+    let onSendHook: ((agentId: string, text: string) => Promise<void>) | null = null;
+    const racePaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => ({ id: `ag_race_${++createdAgentSeq}` }),
+        list: async () => ({ entries: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            if (onSendHook) {
+              await onSendHook(agentId, text);
+            }
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const created = await runtime.createBot(
+      {
+        id: "race-bot",
+        name: "Race Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "fast-job",
+            name: "Fast Job",
+            kind: "interval",
+            intervalMinutes: 60,
+            prompt: "Run fast check",
+            threadMode: "dedicated",
+            notifyMemberIds: ["jerry"],
+            enabled: true,
+          },
+          {
+            id: "primary-job",
+            name: "Primary Job",
+            kind: "interval",
+            intervalMinutes: 10080,
+            prompt: "Run primary check",
+            threadMode: "primary",
+            notifyMemberIds: ["jerry"],
+            enabled: true,
+          },
+        ],
+      },
+      racePaseo,
+    );
+    const botId = created.summary.bot.id;
+
+    // 1. tick() pre-persist race: turn completes synchronously before send() returns
+    let tickHookResult: { settledRunId: string | null; notified: boolean } | null = null;
+    onSendHook = async (agentId, text) => {
+      const thread = memoryStore.listThreads(botId).find((t) => t.agentId === agentId);
+      if (text.startsWith("[Scheduled: Fast Job]")) {
+        tickHookResult = await runtime.handleScheduledRunTurnAfter({
+          botId,
+          botAgentId: agentId,
+          threadId: thread?.threadId,
+          outcomeKind: "completed",
+          stopKind: "completed",
+          asksUser: false,
+          promptText: text,
+          resultSummary: "Fast inline finish",
+          nowMs: t0 + 100,
+        });
+      }
+    };
+    const runs1 = await scheduler.tick(racePaseo, t0);
+    onSendHook = null;
+    const fastRun = runs1.find((r) => r.triggerId === "fast-job")!;
+    expect(tickHookResult).toEqual({ settledRunId: fastRun.runId, notified: true });
+    const trackedFast = memoryStore.getTriggerRunTracking(fastRun.runId)!;
+    expect(trackedFast.delivery).toBe("dedicated");
+    expect(trackedFast.settlementStatus).toBe("completed");
+    expect(trackedFast.settledAt).toBeTruthy();
+    expect(
+      memoryStore.listTriggerRuns(botId, 20).filter((r) => r.runId === fastRun.runId),
+    ).toHaveLength(1);
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+
+    // 2. triggerManualRun() pre-persist race: turn completes before sendMessage() returns
+    let manualHookResult: { settledRunId: string | null; notified: boolean } | null = null;
+    onSendHook = async (agentId, text) => {
+      const thread = memoryStore.listThreads(botId).find((t) => t.agentId === agentId);
+      manualHookResult = await runtime.handleScheduledRunTurnAfter({
+        botId,
+        botAgentId: agentId,
+        threadId: thread?.threadId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        promptText: text,
+        resultSummary: "Manual inline finish",
+        nowMs: t0 + 200,
+      });
+    };
+    const manualRes = await scheduler.triggerManualRun(
+      { botId, actorMemberId: "jerry", scheduleId: "fast-job" },
+      racePaseo,
+      t0 + 150,
+    );
+    onSendHook = null;
+    expect(manualHookResult).toEqual({ settledRunId: manualRes.run.runId, notified: false });
+    const trackedManualRace = memoryStore.getTriggerRunTracking(manualRes.run.runId)!;
+    expect(trackedManualRace.delivery).toBe("dedicated");
+    expect(trackedManualRace.settlementStatus).toBe("completed");
+    expect(trackedManualRace.settledAt).toBeTruthy();
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+
+    // 3. Empty promptText settles dedicated delivery (including failure notification)
+    const primaryRun = runs1.find((r) => r.triggerId === "primary-job")!;
+    const trackedPrimary = memoryStore.getTriggerRunTracking(primaryRun.runId)!;
+    expect(trackedPrimary.delivery).toBe("primary");
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // Primary delivery with empty promptText -> refused + warn
+      const primaryEmpty = await runtime.handleScheduledRunTurnAfter({
+        botId,
+        botAgentId: trackedPrimary.agentId!,
+        threadId: trackedPrimary.threadId,
+        outcomeKind: "failed",
+        stopKind: "failed",
+        asksUser: false,
+        promptText: "   ",
+        errorMessage: "Primary failed silently",
+        nowMs: t0 + 500,
+      });
+      expect(primaryEmpty).toEqual({ settledRunId: null, notified: false });
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(memoryStore.getTriggerRunTracking(primaryRun.runId)?.settledAt).toBeNull();
+
+      // primary_fallback delivery with empty promptText -> refused + warn
+      const fallbackRunId = "run_primary_fallback_empty";
+      memoryStore.recordTriggerRun(
+        {
+          runId: fallbackRunId,
+          botId,
+          source: "schedule",
+          triggerId: "fast-job",
+          status: "queued",
+          summary: "Queued fallback run",
+          createdAt: new Date(t0 + 600).toISOString(),
+        },
+        {
+          threadId: "thr_fallback_test",
+          threadTitle: "Primary",
+          agentId: "ag_fallback_test",
+          delivery: "primary_fallback",
+          settlementStatus: "queued",
+          settledAt: null,
+        },
+      );
+      const fallbackEmpty = await runtime.handleScheduledRunTurnAfter({
+        botId,
+        botAgentId: "ag_fallback_test",
+        threadId: "thr_fallback_test",
+        outcomeKind: "failed",
+        stopKind: "failed",
+        asksUser: false,
+        promptText: "",
+        errorMessage: "Fallback failed",
+        nowMs: t0 + 700,
+      });
+      expect(fallbackEmpty).toEqual({ settledRunId: null, notified: false });
+      expect(warnSpy).toHaveBeenCalledTimes(2);
+      expect(memoryStore.getTriggerRunTracking(fallbackRunId)?.settledAt).toBeNull();
+    } finally {
+      warnSpy.mockRestore();
+    }
+
+    // Dedicated delivery with empty promptText -> claimed and sends failure notification
+    const t2 = t0 + 61 * 60_000;
+    const runs2 = await scheduler.tick(racePaseo, t2);
+    const dedRun = runs2.find((r) => r.triggerId === "fast-job")!;
+    const trackedDed = memoryStore.getTriggerRunTracking(dedRun.runId)!;
+    const dedEmpty = await runtime.handleScheduledRunTurnAfter({
+      botId,
+      botAgentId: trackedDed.agentId!,
+      threadId: trackedDed.threadId,
+      outcomeKind: "failed",
+      stopKind: "failed",
+      asksUser: false,
+      promptText: "",
+      errorMessage: "dedicated boom",
+      nowMs: t2 + 1000,
+    });
+    expect(dedEmpty).toEqual({ settledRunId: dedRun.runId, notified: true });
+    expect(notifySpy).toHaveBeenCalledTimes(2);
+    expect(notifySpy.mock.calls[1]![0].body).toContain("dedicated boom");
   });
 
   it("isolates handleScheduledRunTurnAfter exceptions inside agent.turn.after hook", async () => {
