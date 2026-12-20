@@ -13,6 +13,7 @@ import {
   BotRuntime,
   DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON,
   formatScheduleFallbackReason,
+  parseLeadingTriggerPromptTag,
 } from "../server/bot-runtime.js";
 import { BotScheduler, matchesSimpleCronParts } from "../server/bot-scheduler.js";
 import { BotStore } from "../server/bot-store.js";
@@ -2730,14 +2731,9 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       expect(manualRes.run.status).toBe("queued");
       expect(manualRes.run.delivery).toBe("primary_fallback");
       expect(manualRes.run.fallbackReason).toBe("Provider quota exceeded");
-      expect(sentByAgent.get(primaryAgentId)?.[0]).toEqual(
-        expect.stringContaining("[Manual Run · Morning Patrol]"),
-      );
-      expect(sentByAgent.get(primaryAgentId)?.[0]).toEqual(
-        expect.stringContaining(
-          "[FALLBACK · 专属线程创建失败，本次回落主线程: Provider quota exceeded]",
-        ),
-      );
+      expect(sentByAgent.get(primaryAgentId)).toEqual([
+        "[Manual Run · Morning Patrol] [FALLBACK · 专属线程创建失败，本次回落主线程: Provider quota exceeded] Run daily check",
+      ]);
       expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Morning Patrol"));
       expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Provider quota exceeded"));
       expect(notifySpy).toHaveBeenCalledTimes(1);
@@ -3028,13 +3024,8 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(manualSilent.run.delivery).toBe("primary_fallback");
     expect(DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON).toBe("宿主不支持创建专属线程");
     expect(manualSilent.run.fallbackReason).toBe(DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON);
-    expect(sentByAgent.get(primaryAgentId)?.[0]).toEqual(
-      expect.stringContaining("[Manual Run · Silent Patrol]"),
-    );
-    expect(sentByAgent.get(primaryAgentId)?.[0]).toEqual(
-      expect.stringContaining(
-        `[FALLBACK · 专属线程创建失败，本次回落主线程: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}]`,
-      ),
+    expect(sentByAgent.get(primaryAgentId)?.[0]).toBe(
+      `[Manual Run · Silent Patrol] [FALLBACK · 专属线程创建失败，本次回落主线程: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}] Run patrol`,
     );
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Silent Patrol"));
     expect(notifySpy).toHaveBeenCalledTimes(1);
@@ -3091,5 +3082,146 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       expect.stringContaining("Failed to notify owner for schedule fallback"),
       expect.any(Error),
     );
+  });
+
+  it("keeps [Manual Run · <name>] at index 0 before FALLBACK notice and settles manual fallback without stealing scheduled runs", async () => {
+    expect(
+      applyScheduleFallbackPrefix("[Manual Run · Daily Check] Body", "timeout", "Daily Check"),
+    ).toBe(
+      "[Manual Run · Daily Check] [FALLBACK · 专属线程创建失败，本次回落主线程: timeout] Body",
+    );
+    expect(applyScheduleFallbackPrefix("[Manual Run · Daily Check] Body", "timeout")).toBe(
+      "[Manual Run · Daily Check] [FALLBACK · 专属线程创建失败，本次回落主线程: timeout] Body",
+    );
+    expect(
+      applyScheduleFallbackPrefix("[Manual Run · Daily Check]", "timeout", "Daily Check"),
+    ).toBe("[Manual Run · Daily Check] [FALLBACK · 专属线程创建失败，本次回落主线程: timeout]");
+
+    const sentByAgent = new Map<string, string[]>();
+    let seq = 0;
+    const hostPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => ({ id: `ag_mfb_${++seq}` }),
+        list: async () => ({ entries: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            const list = sentByAgent.get(agentId) ?? [];
+            list.push(text);
+            sentByAgent.set(agentId, list);
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const created = await runtime.createBot(
+      {
+        id: "manual-fb-settle-bot",
+        name: "Manual FB Settle Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "check-x",
+            name: "Check X",
+            kind: "interval",
+            intervalMinutes: 60,
+            prompt: "Run X",
+            threadMode: "dedicated",
+            notifyMemberIds: ["jerry"],
+            enabled: true,
+          },
+        ],
+      },
+      hostPaseo,
+    );
+    const botId = created.summary.bot.id;
+    const primaryThreadId = created.summary.threads[0]!.threadId;
+    const primaryAgentId = created.summary.bot.primaryAgentId!;
+
+    const notifySpy = vi.spyOn(botNotifier, "notifyTeammates");
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const t0 = new Date(2026, 11, 20, 14, 0, 0, 0).getTime();
+      // Active concurrent scheduled run on primary thread (e.g. from an earlier fallback)
+      const dedicatedSpy = vi
+        .spyOn(runtime, "ensureDedicatedScheduleThread")
+        .mockRejectedValueOnce(new Error("dedicated down 1"));
+      const [schedFallback] = await scheduler.tick(hostPaseo, t0);
+      expect(schedFallback!.delivery).toBe("primary_fallback");
+      expect(notifySpy).toHaveBeenCalledTimes(1);
+
+      // triggerManualRun falls back to the same primary thread
+      dedicatedSpy.mockRejectedValueOnce(new Error("dedicated down 2"));
+      const manualOut = await scheduler.triggerManualRun(
+        { botId, actorMemberId: "jerry", scheduleId: "check-x" },
+        hostPaseo,
+        t0 + 500,
+      );
+      expect(manualOut.ok).toBe(true);
+      expect(manualOut.run.source).toBe("manual");
+      expect(manualOut.run.delivery).toBe("primary_fallback");
+      expect(manualOut.run.fallbackReason).toBe("dedicated down 2");
+
+      const emittedManualPrompt = sentByAgent.get(primaryAgentId)?.at(-1) ?? "";
+      expect(emittedManualPrompt).toBe(
+        "[from @jerry] [Manual Run · Check X] [FALLBACK · 专属线程创建失败，本次回落主线程: dedicated down 2] Run X",
+      );
+      expect(parseLeadingTriggerPromptTag(emittedManualPrompt)).toEqual({
+        kind: "manual",
+        name: "Check X",
+      });
+
+      const callsAfterFallbackWarn = notifySpy.mock.calls.length;
+      const settleManual = await runtime.handleScheduledRunTurnAfter({
+        botId,
+        botAgentId: primaryAgentId,
+        threadId: primaryThreadId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        promptText: emittedManualPrompt,
+        resultSummary: "Manual fallback completed",
+        nowMs: t0 + 1500,
+      });
+      expect(settleManual).toEqual({ settledRunId: manualOut.run.runId, notified: false });
+      expect(notifySpy).toHaveBeenCalledTimes(callsAfterFallbackWarn);
+      const trackedManual = memoryStore.getTriggerRunTracking(manualOut.run.runId)!;
+      expect(trackedManual.source).toBe("manual");
+      expect(trackedManual.delivery).toBe("primary_fallback");
+      expect(trackedManual.fallbackReason).toBe("dedicated down 2");
+      expect(trackedManual.settlementStatus).toBe("completed");
+      expect(trackedManual.settledAt).toBeTruthy();
+      expect(trackedManual.notifiedAt).toBeNull();
+
+      // Concurrent scheduled fallback run must remain unsettled
+      expect(memoryStore.getTriggerRunTracking(schedFallback!.runId)?.settledAt).toBeNull();
+
+      // Subsequent scheduled fallback turn settles the scheduled run and notifies once
+      const emittedSchedPrompt = sentByAgent.get(primaryAgentId)![0]!;
+      const settleSched = await runtime.handleScheduledRunTurnAfter({
+        botId,
+        botAgentId: primaryAgentId,
+        threadId: primaryThreadId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        promptText: emittedSchedPrompt,
+        resultSummary: "Scheduled fallback completed",
+        nowMs: t0 + 2500,
+      });
+      expect(settleSched).toEqual({ settledRunId: schedFallback!.runId, notified: true });
+      expect(notifySpy).toHaveBeenCalledTimes(callsAfterFallbackWarn + 1);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

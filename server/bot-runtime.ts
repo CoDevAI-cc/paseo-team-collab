@@ -527,13 +527,19 @@ export function applyScheduleFallbackPrefix(
 ): string {
   const notice = `[FALLBACK · 专属线程创建失败，本次回落主线程: ${reason}]`;
   if (scheduleName) {
-    const schedPrefix = `[Scheduled: ${scheduleName}]`;
-    if (text.startsWith(`${schedPrefix} `)) {
-      return `${schedPrefix} ${notice} ${text.slice(schedPrefix.length + 1)}`;
+    for (const prefix of [`[Scheduled: ${scheduleName}]`, `[Manual Run · ${scheduleName}]`]) {
+      if (text.startsWith(`${prefix} `)) {
+        return `${prefix} ${notice} ${text.slice(prefix.length + 1)}`;
+      }
+      if (text === prefix) {
+        return `${prefix} ${notice}`;
+      }
     }
-    if (text === schedPrefix) {
-      return `${schedPrefix} ${notice}`;
-    }
+  }
+  const namedManualMatch = /^(\[Manual Run ·\s*[^\]]+\])(?:\s+(.*))?$/s.exec(text);
+  if (namedManualMatch?.[1]) {
+    const rest = namedManualMatch[2];
+    return rest ? `${namedManualMatch[1]} ${notice} ${rest}` : `${namedManualMatch[1]} ${notice}`;
   }
   const manualPrefix = "[Manual Run]";
   if (text.startsWith(`${manualPrefix} `)) {
