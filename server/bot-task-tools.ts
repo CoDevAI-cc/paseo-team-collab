@@ -8,6 +8,7 @@ import {
   BotTaskLinkRelationSchema,
   BotTaskPrioritySchema,
   BotTaskStatusSchema,
+  countBotTaskPendingPermissions,
   type BotDefinition,
   type BotTaskStatus,
 } from "../shared/contracts.js";
@@ -67,14 +68,21 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
         }
         const summary = tasks
           .map((t) => {
-            const driftTag = t.driftState === "needs_review" ? " [NEEDS_REVIEW]" : "";
+            let driftTag = "";
+            if (t.driftState === "needs_review") {
+              driftTag = " [NEEDS_REVIEW]";
+            } else if (t.driftState === "pending_confirm") {
+              driftTag = " [PENDING_CONFIRM]";
+            }
             let execTag = "";
             if (t.executionSummary.activeCount > 0) {
               execTag = ` active=${t.executionSummary.activeCount}`;
             } else if (t.executionSummary.terminalCount > 0) {
               execTag = ` terminal=${t.executionSummary.terminalCount}`;
             }
-            return `- ${t.taskId} [${t.status}${driftTag}, ${t.priority}] ${t.title} (owner=${t.ownerBotId}${execTag})`;
+            const permCount = countBotTaskPendingPermissions(t);
+            const permTag = permCount > 0 ? ` pending_permissions=${permCount}` : "";
+            return `- ${t.taskId} [${t.status}${driftTag}, ${t.priority}] ${t.title} (owner=${t.ownerBotId}${execTag}${permTag})`;
           })
           .join("\n");
         return {

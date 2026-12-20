@@ -456,6 +456,8 @@ export function initShowcaseHostRegistry(): void {
       let done = 0;
       let cancelled = 0;
       let driftAlert = 0;
+      let pendingConfirm = 0;
+      let waitingPermission = 0;
       for (const task of scoped) {
         if (task.status === "pending") {
           pending += 1;
@@ -475,6 +477,14 @@ export function initShowcaseHostRegistry(): void {
           cancelled += 1;
         }
         if (task.driftState === "needs_review") driftAlert += 1;
+        else if (task.driftState === "pending_confirm") pendingConfirm += 1;
+        if (
+          task.status !== "done" &&
+          task.status !== "cancelled" &&
+          task.executionSummary.links.some((l) => l.pendingPermissions > 0)
+        ) {
+          waitingPermission += 1;
+        }
       }
       return {
         total: scoped.length,
@@ -486,6 +496,8 @@ export function initShowcaseHostRegistry(): void {
         done,
         cancelled,
         driftAlert,
+        pendingConfirm,
+        waitingPermission,
       };
     };
     const upsertPreviewBot = (summary: BotRuntimeSummary): BotRuntimeSummary => {
@@ -1369,8 +1381,23 @@ export function initShowcaseHostRegistry(): void {
       listBotTasks: async (input) => {
         const botId = input?.botId;
         let items = botId ? previewTasks.filter((t) => t.ownerBotId === botId) : [...previewTasks];
-        if (input?.onlyDriftAlert) {
-          items = items.filter((t) => t.driftState === "needs_review");
+        if (
+          input?.onlyDriftAlert ||
+          (input?.driftStates?.length ?? 0) > 0 ||
+          input?.includeWaitingPermission
+        ) {
+          const allowed = new Set<string>(
+            input?.onlyDriftAlert ? ["needs_review"] : (input?.driftStates ?? []),
+          );
+          items = items.filter((t) => {
+            const matchDrift = allowed.has(t.driftState);
+            const matchPerm =
+              input?.includeWaitingPermission === true &&
+              t.status !== "done" &&
+              t.status !== "cancelled" &&
+              t.executionSummary.links.some((l) => l.pendingPermissions > 0);
+            return matchDrift || matchPerm;
+          });
         } else if (input?.statuses && input.statuses.length > 0) {
           const allowed = new Set(input.statuses);
           items = items.filter((t) => allowed.has(t.status));

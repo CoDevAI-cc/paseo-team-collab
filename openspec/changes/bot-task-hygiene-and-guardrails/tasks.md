@@ -5,10 +5,10 @@
 - [x] Pass `openspec validate bot-task-hygiene-and-guardrails --strict`.
 
 ## Batch 1: Tiered Drift Alerts (Mechanism 1 + CTO Refinement #1)
-- [ ] Extend `shared/bot-tasks.ts`, `shared/bots.ts`, `shared/bot-contracts.ts`, `shared/bot-graph-model.ts`.
-- [ ] Update `server/bot-memory.ts`, `server/bot-task-service.ts`, `server/bot-runtime.ts`, `server/bot-task-tools.ts`, `server/bot-graph-service.ts`.
-- [ ] Update `client/locales/{en,zh-CN}.json`, `client/bot-tasks-panel.tsx`, `client/bot-workbench-screen.tsx`, `client/bot-task-flow-view.tsx`, `client/bot-graph-detail-drawer.tsx`, and `preview/host.tsx`.
-- [ ] Update and add unit/UI tests across task, graph, dock, workbench, and runtime suites.
+- [x] Extend `shared/bot-tasks.ts`, `shared/bots.ts`, `shared/bot-contracts.ts`, `shared/bot-graph-model.ts`.
+- [x] Update `server/bot-memory.ts`, `server/bot-task-service.ts`, `server/bot-runtime.ts`, `server/bot-task-tools.ts`, `server/bot-graph-service.ts`.
+- [x] Update `client/locales/{en,zh-CN}.json`, `client/bot-tasks-panel.tsx`, `client/bot-workbench-screen.tsx`, `client/bot-task-flow-view.tsx`, `client/bot-graph-detail-drawer.tsx`, and `preview/host.tsx`.
+- [x] Update and add unit/UI tests across task, graph, dock, workbench, and runtime suites.
 
 ## Batch 2: 10m Idle Auto-Reconciliation Nudge (Mechanism 2 + CTO Refinement #2)
 - [ ] Add guardrail fields and `isBotWithinQuietHours` helper in `shared/bots.ts` and constants in `shared/bot-tasks.ts`.

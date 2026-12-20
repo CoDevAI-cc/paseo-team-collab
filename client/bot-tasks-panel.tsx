@@ -3,6 +3,7 @@ import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Loading, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
+  countBotTaskPendingPermissions,
   type BotDefinition,
   type BotTaskListCounts,
   type BotTaskRecord,
@@ -42,6 +43,8 @@ const EMPTY_COUNTS: BotTaskListCounts = {
   done: 0,
   cancelled: 0,
   driftAlert: 0,
+  pendingConfirm: 0,
+  waitingPermission: 0,
 };
 
 const POLL_INTERVAL_MS = 10_000;
@@ -132,7 +135,11 @@ export function BotTasksPanel({
       try {
         let filterParams: Partial<Parameters<NonNullable<TeamCollabHostEntry["listBotTasks"]>>[0]>;
         if (filter === "drift") {
-          filterParams = { onlyDriftAlert: true, includeClosed: false };
+          filterParams = {
+            driftStates: ["needs_review", "pending_confirm"],
+            includeWaitingPermission: true,
+            includeClosed: false,
+          };
         } else if (filter === "closed") {
           filterParams = { statuses: ["done", "cancelled"], includeClosed: true };
         } else {
@@ -286,6 +293,9 @@ export function BotTasksPanel({
     [actorMemberId, hostEntry],
   );
 
+  const urgentReviewCount = counts.driftAlert + (counts.waitingPermission ?? 0);
+  const totalReviewCount = urgentReviewCount + (counts.pendingConfirm ?? 0);
+
   const filterChips = useMemo(
     () => [
       {
@@ -298,13 +308,13 @@ export function BotTasksPanel({
       {
         id: "drift" as const,
         label:
-          counts.driftAlert > 0
-            ? `${t("bots.tasksFilterDrift")} (${counts.driftAlert})`
+          totalReviewCount > 0
+            ? `${t("bots.tasksFilterDrift")} (${totalReviewCount})`
             : t("bots.tasksFilterDrift"),
       },
       { id: "closed" as const, label: t("bots.tasksFilterClosed") },
     ],
-    [counts.active, counts.driftAlert, t],
+    [counts.active, totalReviewCount, t],
   );
 
   const showSearchBox = tasks.length > 5 || searchDraft.length > 0 || searchQuery.length > 0;
@@ -315,8 +325,8 @@ export function BotTasksPanel({
         <View style={styles.filterGroup}>
           {filterChips.map((chip) => {
             const active = filter === chip.id;
-            const isDriftWarn = chip.id === "drift" && counts.driftAlert > 0;
-            const isQuietDrift = chip.id === "drift" && counts.driftAlert === 0 && !active;
+            const isDriftWarn = chip.id === "drift" && urgentReviewCount > 0;
+            const isQuietDrift = chip.id === "drift" && totalReviewCount === 0 && !active;
             let chipBorderColor = theme.colors.border;
             if (isDriftWarn) {
               chipBorderColor = theme.colors.statusDanger;
@@ -515,7 +525,10 @@ export function BotTasksPanel({
 
       {tasks.map((task) => {
         const isClosed = task.status === "done" || task.status === "cancelled";
-        const isDrift = !isClosed && task.driftState === "needs_review";
+        const isDriftAlert = !isClosed && task.driftState === "needs_review";
+        const isPendingConfirm = !isClosed && task.driftState === "pending_confirm";
+        const totalPendingPerms = !isClosed ? countBotTaskPendingPermissions(task) : 0;
+        const hasPendingPermission = totalPendingPerms > 0;
         const isFocused = highlightedTaskId === task.taskId;
         const isBusy = mutatingTaskId === task.taskId;
         const isConfirmingForce = confirmForceDispatchId === task.taskId;
@@ -524,14 +537,14 @@ export function BotTasksPanel({
         const showBlocker =
           (task.status === "blocked" || task.status === "waiting") && Boolean(task.blockedReason);
         let cardBorderColor = theme.colors.border;
-        if (isDrift) {
+        if (isDriftAlert || hasPendingPermission) {
           cardBorderColor = theme.colors.statusDanger;
         } else if (isFocused) {
           cardBorderColor = theme.colors.accent;
         }
 
         const renderPrimaryAction = () => {
-          if (isDrift || isClosed) return null;
+          if (isDriftAlert || isPendingConfirm || hasPendingPermission || isClosed) return null;
 
           if (task.status === "pending") {
             if (!canEdit || !hostEntry.dispatchBotTask) return null;
@@ -815,7 +828,77 @@ export function BotTasksPanel({
               </Text>
             ) : null}
 
-            {isDrift ? (
+            {hasPendingPermission ? (
+              <View
+                testID={`bot-task-permission-alert-${task.taskId}`}
+                style={[
+                  styles.driftBox,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.statusDanger,
+                  },
+                ]}
+              >
+                <View style={styles.driftTitleRow}>
+                  <Icon name="AlertTriangle" size={13} color={theme.colors.statusDanger} />
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: "600",
+                      color: theme.colors.statusDanger,
+                      flex: 1,
+                    }}
+                  >
+                    {translateCount(
+                      t,
+                      totalPendingPerms,
+                      "bots.tasksPendingPermissionTitleOne",
+                      "bots.tasksPendingPermissionTitle",
+                    )}
+                  </Text>
+                </View>
+                <View style={styles.actionRow}>
+                  {task.sourceThreadId && onSwitchToThread ? (
+                    <Pressable
+                      testID={`bot-task-open-thread-${task.taskId}`}
+                      accessibilityRole="button"
+                      onPress={() => onSwitchToThread(task.sourceThreadId!)}
+                      style={[
+                        styles.actionBtn,
+                        {
+                          backgroundColor: theme.colors.statusDanger,
+                          borderColor: theme.colors.statusDanger,
+                        },
+                      ]}
+                    >
+                      <Icon name="ExternalLink" size={11} color="#ffffff" />
+                      <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+                        {t("bots.tasksOpenThreadAction")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  <Pressable
+                    testID={`bot-task-perm-flow-${task.taskId}`}
+                    accessibilityRole="button"
+                    onPress={() => handleOpenTaskFlow(task)}
+                    style={[
+                      styles.actionBtn,
+                      {
+                        backgroundColor: theme.colors.surface1,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Icon name="GitBranch" size={11} color={theme.colors.foreground} />
+                    <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                      {t("bots.tasksOpenFlowAction")}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : null}
+
+            {isDriftAlert ? (
               <View
                 testID={`bot-task-drift-alert-${task.taskId}`}
                 style={[
@@ -878,6 +961,77 @@ export function BotTasksPanel({
                     >
                       <Icon name="ExternalLink" size={11} color={theme.colors.foreground} />
                       <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                        {t("bots.tasksOpenThreadAction")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </View>
+            ) : null}
+
+            {isPendingConfirm && !hasPendingPermission ? (
+              <View
+                testID={`bot-task-pending-confirm-${task.taskId}`}
+                style={[
+                  styles.driftBox,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <View style={styles.driftTitleRow}>
+                  <Icon name="Clock" size={13} color={theme.colors.foregroundMuted} />
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: "500",
+                      color: theme.colors.foregroundMuted,
+                      flex: 1,
+                    }}
+                  >
+                    {t("bots.tasksPendingConfirmTitle")}
+                  </Text>
+                </View>
+                <View style={styles.actionRow}>
+                  {canEdit && hostEntry.updateBotTask ? (
+                    <Pressable
+                      testID={`bot-task-confirm-done-${task.taskId}`}
+                      accessibilityRole="button"
+                      disabled={isBusy}
+                      onPress={() => void runTaskStatusUpdate(task, "done")}
+                      style={[
+                        styles.actionBtn,
+                        {
+                          backgroundColor: theme.colors.surface1,
+                          borderColor: theme.colors.border,
+                          opacity: isBusy ? 0.5 : 1,
+                        },
+                      ]}
+                    >
+                      <Icon name="Check" size={11} color={theme.colors.statusSuccess} />
+                      <Text
+                        style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}
+                      >
+                        {t("bots.tasksMarkDoneAction")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  {task.sourceThreadId && onSwitchToThread ? (
+                    <Pressable
+                      testID={`bot-task-open-thread-${task.taskId}`}
+                      accessibilityRole="button"
+                      onPress={() => onSwitchToThread(task.sourceThreadId!)}
+                      style={[
+                        styles.actionBtn,
+                        {
+                          backgroundColor: theme.colors.surface1,
+                          borderColor: theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Icon name="ExternalLink" size={11} color={theme.colors.foregroundMuted} />
+                      <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
                         {t("bots.tasksOpenThreadAction")}
                       </Text>
                     </Pressable>

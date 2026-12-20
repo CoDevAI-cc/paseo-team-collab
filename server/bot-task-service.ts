@@ -12,7 +12,9 @@ import {
   canBotDelegateToTarget,
   canMemberEditBot,
   canMemberViewBot,
+  countBotTaskPendingPermissions,
   formatActiveBotTasksPromptBlock,
+  hasBotTaskPendingPermission,
   isBotTaskActiveStatus,
   isBotTaskLinkActiveRuntimeStatus,
   isBotTaskLinkFailureRuntimeStatus,
@@ -1057,10 +1059,12 @@ export class BotTaskService {
             : BOT_TASK_DRIFT_IDLE_GRACE_MS;
           if (elapsedMs <= graceMs) {
             driftState = "settling";
-          } else {
+          } else if (failedCount > 0) {
             driftState = "needs_review";
-            driftReason =
-              failedCount > 0 ? "execution_failed_or_closed" : "execution_finished_unconfirmed";
+            driftReason = "execution_failed_or_closed";
+          } else {
+            driftState = "pending_confirm";
+            driftReason = "execution_finished_unconfirmed";
           }
         }
       }
@@ -1149,6 +1153,21 @@ export class BotTaskService {
         `[TeamCollab] Failed to append bot task timeline card (${params.task.taskId}): ${msg}`,
       );
     }
+  }
+
+  private listAllActiveTasksWithExecLinksForBots(ownerBotIds: readonly string[]): BotTaskDbRow[] {
+    if (ownerBotIds.length === 0) return [];
+    const all: BotTaskDbRow[] = [];
+    let offset = 0;
+    for (let page = 0; page < 50; page += 1) {
+      const batch = this.memoryStore.listActiveTasksWithExecLinksForBots(ownerBotIds, 200, offset);
+      all.push(...batch.rows);
+      if (!batch.hasMore || batch.rows.length === 0) {
+        break;
+      }
+      offset += batch.rows.length;
+    }
+    return all;
   }
 
   private listAllInProgressTasksForBots(ownerBotIds: readonly string[]): BotTaskDbRow[] {
@@ -1253,6 +1272,8 @@ export class BotTaskService {
     botId?: string;
     statuses?: readonly BotTaskStatus[];
     onlyDriftAlert?: boolean;
+    driftStates?: readonly ("pending_confirm" | "needs_review")[];
+    includeWaitingPermission?: boolean;
     rootTaskId?: string;
     sourceThreadId?: string;
     search?: string;
@@ -1296,38 +1317,83 @@ export class BotTaskService {
     const canViewMemberTask = (row: BotTaskDbRow) =>
       this.isTaskVisibleToMember(row, params.actorMemberId);
     const baseCounts = this.memoryStore.getTaskCountsForBots(visibleBotIds);
-    // Compute exact driftAlert count over active in_progress tasks for these visible bots.
-    const inProgressRows =
-      baseCounts.inProgress > 0 ? this.listAllInProgressTasksForBots(visibleBotIds) : [];
-    const hydratedInProgress = this.hydrateTaskRecords({
-      rows: inProgressRows,
+    // Compute exact driftAlert, pendingConfirm, and waitingPermission counts over active tasks with execution links.
+    const activeLinkedRows =
+      baseCounts.active > 0 ? this.listAllActiveTasksWithExecLinksForBots(visibleBotIds) : [];
+    const hydratedActiveLinked = this.hydrateTaskRecords({
+      rows: activeLinkedRows,
       liveMap,
       nowMs,
       canViewTask: canViewMemberTask,
     });
-    const driftTaskIds = new Set(
-      hydratedInProgress.filter((t) => t.driftState === "needs_review").map((t) => t.taskId),
-    );
+    const driftTaskIds = new Set<string>();
+    const pendingConfirmTaskIds = new Set<string>();
+    const waitingPermissionTaskIds = new Set<string>();
+    for (const t of hydratedActiveLinked) {
+      if (t.driftState === "needs_review") {
+        driftTaskIds.add(t.taskId);
+      } else if (t.driftState === "pending_confirm") {
+        pendingConfirmTaskIds.add(t.taskId);
+      }
+      if (hasBotTaskPendingPermission(t)) {
+        waitingPermissionTaskIds.add(t.taskId);
+      }
+    }
     const counts: BotTaskListCounts = {
       ...baseCounts,
       driftAlert: driftTaskIds.size,
+      pendingConfirm: pendingConfirmTaskIds.size,
+      waitingPermission: waitingPermissionTaskIds.size,
     };
 
-    if (params.onlyDriftAlert) {
-      const filtered = hydratedInProgress.filter((t) => {
-        if (t.driftState !== "needs_review") return false;
-        if (params.rootTaskId && t.rootTaskId !== params.rootTaskId) return false;
-        if (params.sourceThreadId && t.sourceThreadId !== params.sourceThreadId) return false;
-        if (params.search?.trim()) {
-          const needle = params.search.trim().toLowerCase();
-          return (
-            t.title.toLowerCase().includes(needle) ||
-            t.summary.toLowerCase().includes(needle) ||
-            t.taskId.toLowerCase().includes(needle)
-          );
-        }
-        return true;
-      });
+    const hasDriftStatesFilter = (params.driftStates?.length ?? 0) > 0;
+    const includeWaitingPermission = params.includeWaitingPermission === true;
+    if (params.onlyDriftAlert || hasDriftStatesFilter || includeWaitingPermission) {
+      const allowedDriftStates = new Set<BotTaskDriftState>(
+        params.onlyDriftAlert ? ["needs_review"] : (params.driftStates ?? []),
+      );
+      const prioRank: Readonly<Record<BotTaskPriority, number>> = {
+        urgent: 0,
+        high: 1,
+        normal: 2,
+        low: 3,
+      };
+      const tierRank = (t: BotTaskRecord): number => {
+        if (hasBotTaskPendingPermission(t)) return 0;
+        if (t.driftState === "needs_review") return 1;
+        if (t.driftState === "pending_confirm") return 2;
+        return 3;
+      };
+      const filtered = hydratedActiveLinked
+        .filter((t) => {
+          const matchesDrift = allowedDriftStates.has(t.driftState);
+          const matchesPerm = includeWaitingPermission && hasBotTaskPendingPermission(t);
+          if (!matchesDrift && !matchesPerm) return false;
+          if (params.rootTaskId && t.rootTaskId !== params.rootTaskId) return false;
+          if (params.sourceThreadId && t.sourceThreadId !== params.sourceThreadId) return false;
+          if (params.search?.trim()) {
+            const needle = params.search.trim().toLowerCase();
+            return (
+              t.title.toLowerCase().includes(needle) ||
+              t.summary.toLowerCase().includes(needle) ||
+              t.taskId.toLowerCase().includes(needle)
+            );
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const tierDiff = tierRank(a) - tierRank(b);
+          if (tierDiff !== 0) return tierDiff;
+          if (tierRank(a) === 0) {
+            const permDiff = countBotTaskPendingPermissions(b) - countBotTaskPendingPermissions(a);
+            if (permDiff !== 0) return permDiff;
+          }
+          const prioDiff = prioRank[a.priority] - prioRank[b.priority];
+          if (prioDiff !== 0) return prioDiff;
+          const updDiff = b.updatedAt.localeCompare(a.updatedAt);
+          if (updDiff !== 0) return updDiff;
+          return a.taskId.localeCompare(b.taskId);
+        });
       const slice = filtered.slice(offset, offset + limit);
       const nextCursor =
         offset + slice.length < filtered.length ? String(offset + slice.length) : null;
@@ -3402,8 +3468,26 @@ export class BotTaskService {
     botIds: readonly string[],
     paseo?: PaseoApi | null,
     nowMs = Date.now(),
-  ): Promise<Map<string, { activeTaskCount: number; driftAlertTaskCount: number }>> {
-    const out = new Map<string, { activeTaskCount: number; driftAlertTaskCount: number }>();
+  ): Promise<
+    Map<
+      string,
+      {
+        activeTaskCount: number;
+        driftAlertTaskCount: number;
+        pendingConfirmTaskCount: number;
+        waitingPermissionTaskCount: number;
+      }
+    >
+  > {
+    const out = new Map<
+      string,
+      {
+        activeTaskCount: number;
+        driftAlertTaskCount: number;
+        pendingConfirmTaskCount: number;
+        waitingPermissionTaskCount: number;
+      }
+    >();
     if (botIds.length === 0) return out;
     const uniqueBotIds = Array.from(new Set(botIds.filter(Boolean)));
     const activeCountByBot = this.memoryStore.countActiveTasksByBotIds(uniqueBotIds);
@@ -3411,23 +3495,30 @@ export class BotTaskService {
       out.set(botId, {
         activeTaskCount: activeCountByBot.get(botId) ?? 0,
         driftAlertTaskCount: 0,
+        pendingConfirmTaskCount: 0,
+        waitingPermissionTaskCount: 0,
       });
     }
-    const inProgressRows = this.listAllInProgressTasksForBots(uniqueBotIds);
-    if (inProgressRows.length === 0) {
+    const activeLinkedRows = this.listAllActiveTasksWithExecLinksForBots(uniqueBotIds);
+    if (activeLinkedRows.length === 0) {
       return out;
     }
     const liveMap = await this.fetchLiveAgentMetaMap(paseo, nowMs);
-    const hydratedInProgress = this.hydrateTaskRecords({
-      rows: inProgressRows,
+    const hydratedActiveLinked = this.hydrateTaskRecords({
+      rows: activeLinkedRows,
       liveMap,
       nowMs,
     });
-    for (const task of hydratedInProgress) {
-      if (task.driftState !== "needs_review") continue;
+    for (const task of hydratedActiveLinked) {
       const counts = out.get(task.ownerBotId);
-      if (counts) {
+      if (!counts) continue;
+      if (task.driftState === "needs_review") {
         counts.driftAlertTaskCount += 1;
+      } else if (task.driftState === "pending_confirm") {
+        counts.pendingConfirmTaskCount += 1;
+      }
+      if (hasBotTaskPendingPermission(task)) {
+        counts.waitingPermissionTaskCount += 1;
       }
     }
     return out;

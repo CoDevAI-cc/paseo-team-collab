@@ -659,6 +659,9 @@ export class BotGraphService {
         (t) => t.ownerBotId === bot.id && isBotTaskActiveStatus(t.status),
       );
       const driftAlertTaskCount = activeTasks.filter((t) => t.driftState === "needs_review").length;
+      const pendingConfirmTaskCount = activeTasks.filter(
+        (t) => t.driftState === "pending_confirm",
+      ).length;
       const avatarDataUri =
         bot.avatar.kind === "image" ? this.botStore.readAvatarDataUri(bot.id) : null;
 
@@ -674,6 +677,7 @@ export class BotGraphService {
         status: evalState.status,
         activeTaskCount: activeTasks.length,
         driftAlertTaskCount,
+        pendingConfirmTaskCount,
         waitingPermissionCount: evalState.waitingPermissionCount,
         primaryThreadId: evalState.primaryThreadId,
         primaryAgentId: evalState.primaryAgentId,
@@ -1552,11 +1556,13 @@ export class BotGraphService {
       let activeTasks = 0;
       let blockedTasks = 0;
       let driftAlertTasks = 0;
+      let pendingConfirmTasks = 0;
       let latestUpdatedAt = root.updatedAt;
       for (const gt of groupTasks) {
         if (isBotTaskActiveStatus(gt.status)) activeTasks += 1;
         if (gt.status === "blocked") blockedTasks += 1;
         if (gt.driftState === "needs_review") driftAlertTasks += 1;
+        else if (gt.driftState === "pending_confirm") pendingConfirmTasks += 1;
         if (gt.updatedAt > latestUpdatedAt) latestUpdatedAt = gt.updatedAt;
       }
       rootTaskChoices.push({
@@ -1571,6 +1577,7 @@ export class BotGraphService {
         activeTasks,
         blockedTasks,
         driftAlertTasks,
+        pendingConfirmTasks,
         updatedAt: latestUpdatedAt,
       });
     }

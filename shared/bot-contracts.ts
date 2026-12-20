@@ -886,6 +886,11 @@ export const teamCollabBotsTasksListRpc = defineRpc({
       botId: BotIdSchema.optional(),
       statuses: z.array(BotTaskStatusSchema).max(6).optional(),
       onlyDriftAlert: z.boolean().optional(),
+      driftStates: z
+        .array(z.enum(["pending_confirm", "needs_review"]))
+        .max(2)
+        .optional(),
+      includeWaitingPermission: z.boolean().optional(),
       rootTaskId: BotTaskIdSchema.optional(),
       sourceThreadId: z.string().trim().min(1).max(128).optional(),
       search: z.string().trim().max(200).optional(),

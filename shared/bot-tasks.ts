@@ -157,7 +157,12 @@ export const BotTaskEventSchema = z.object({
 });
 export type BotTaskEvent = z.infer<typeof BotTaskEventSchema>;
 
-export const BotTaskDriftStateSchema = z.enum(["none", "settling", "needs_review"]);
+export const BotTaskDriftStateSchema = z.enum([
+  "none",
+  "settling",
+  "pending_confirm",
+  "needs_review",
+]);
 export type BotTaskDriftState = z.infer<typeof BotTaskDriftStateSchema>;
 
 export const BotTaskDriftReasonSchema = z.enum([
@@ -245,7 +250,7 @@ export const BotTaskSiblingSummarySchema = z.object({
   title: z.string(),
   status: BotTaskStatusSchema,
   ownerBotId: z.string(),
-  driftState: BotTaskDriftStateSchema.optional(),
+  driftState: BotTaskDriftStateSchema.catch("none").optional(),
 });
 export type BotTaskSiblingSummary = z.infer<typeof BotTaskSiblingSummarySchema>;
 
@@ -267,6 +272,8 @@ export const BotTaskListCountsSchema = z.object({
   done: z.number().int().nonnegative().default(0),
   cancelled: z.number().int().nonnegative().default(0),
   driftAlert: z.number().int().nonnegative().default(0),
+  pendingConfirm: z.number().int().nonnegative().catch(0).default(0),
+  waitingPermission: z.number().int().nonnegative().catch(0).default(0),
 });
 export type BotTaskListCounts = z.infer<typeof BotTaskListCountsSchema>;
 
@@ -349,6 +356,25 @@ export function isBotTaskLinkTerminalRuntimeStatus(status: BotTaskLinkRuntimeSta
 
 export function isBotTaskLinkFailureRuntimeStatus(status: BotTaskLinkRuntimeStatus): boolean {
   return status === "failed" || status === "aborted" || status === "canceled";
+}
+
+export function countBotTaskPendingPermissions(
+  task: Pick<BotTaskRecord, "status" | "executionSummary">,
+): number {
+  if (!isBotTaskActiveStatus(task.status)) {
+    return 0;
+  }
+  let total = 0;
+  for (const link of task.executionSummary.links) {
+    total += Math.max(0, link.pendingPermissions ?? 0);
+  }
+  return total;
+}
+
+export function hasBotTaskPendingPermission(
+  task: Pick<BotTaskRecord, "status" | "executionSummary">,
+): boolean {
+  return countBotTaskPendingPermissions(task) > 0;
 }
 
 /**
@@ -590,14 +616,16 @@ const PRIORITY_WEIGHT: Record<BotTaskPriority, number> = {
 function resolvePromptSortBucket(task: BotTaskRecord, currentThreadId: string | null): number {
   if (currentThreadId && task.sourceThreadId === currentThreadId) {
     if (task.status === "in_progress" && task.driftState === "needs_review") return 0;
-    if (task.status === "in_progress") return 1;
-    if (task.status === "blocked" || task.status === "waiting") return 2;
-    return 3;
+    if (task.status === "in_progress" && task.driftState === "pending_confirm") return 1;
+    if (task.status === "in_progress") return 2;
+    if (task.status === "blocked" || task.status === "waiting") return 3;
+    return 4;
   }
-  if (task.status === "in_progress" && task.driftState === "needs_review") return 4;
-  if (task.status === "in_progress") return 5;
-  if (task.status === "blocked" || task.status === "waiting") return 6;
-  return 7;
+  if (task.status === "in_progress" && task.driftState === "needs_review") return 5;
+  if (task.status === "in_progress" && task.driftState === "pending_confirm") return 6;
+  if (task.status === "in_progress") return 7;
+  if (task.status === "blocked" || task.status === "waiting") return 8;
+  return 9;
 }
 
 export function sortActiveTasksForPrompt(
@@ -637,6 +665,12 @@ function formatSinglePromptTaskLine(
   }
   if (task.driftState === "needs_review") {
     flags.push("NEEDS_REVIEW");
+  } else if (task.driftState === "pending_confirm") {
+    flags.push("PENDING_CONFIRM");
+  }
+  const pendingPerms = countBotTaskPendingPermissions(task);
+  if (pendingPerms > 0) {
+    flags.push(`pending_permissions=${pendingPerms}`);
   }
   if (task.priority === "urgent" || task.priority === "high") {
     flags.push(task.priority);

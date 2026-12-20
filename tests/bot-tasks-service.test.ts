@@ -937,9 +937,10 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       paseo: mockPaseo as never,
       nowMs: t0 + 16_000,
     });
-    expect(driftIdle.tasks[0]?.driftState).toBe("needs_review");
+    expect(driftIdle.tasks[0]?.driftState).toBe("pending_confirm");
     expect(driftIdle.tasks[0]?.driftReason).toBe("execution_finished_unconfirmed");
-    expect(driftIdle.counts.driftAlert).toBe(1);
+    expect(driftIdle.counts.driftAlert).toBe(0);
+    expect(driftIdle.counts.pendingConfirm).toBe(1);
 
     // When bot thread is actively running -> grace window expands to 60s
     botStatus = "running";
@@ -957,7 +958,8 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       paseo: mockPaseo as never,
       nowMs: t0 + 61_000,
     });
-    expect(driftRunning.tasks[0]?.driftState).toBe("needs_review");
+    expect(driftRunning.tasks[0]?.driftState).toBe("pending_confirm");
+    expect(driftRunning.tasks[0]?.driftReason).toBe("execution_finished_unconfirmed");
 
     // Failure while bot thread idle -> immediate needs_review even at +1s
     botStatus = "idle";
@@ -1432,7 +1434,8 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       Date.parse("2026-12-18T12:00:00.000Z"),
     );
     expect(countsMap.get(batchBot.id)?.activeTaskCount).toBe(205);
-    expect(countsMap.get(batchBot.id)?.driftAlertTaskCount).toBe(expectedDriftCount);
+    expect(countsMap.get(batchBot.id)?.driftAlertTaskCount).toBe(0);
+    expect(countsMap.get(batchBot.id)?.pendingConfirmTaskCount).toBe(expectedDriftCount);
 
     const driftOnlyList = await taskService.listTasksForMember({
       actorMemberId: "alice",
@@ -1442,8 +1445,20 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       paseo: { agents: { list: async () => ({ entries: [] }) } } as never,
       nowMs: Date.parse("2026-12-18T12:00:00.000Z"),
     });
-    expect(driftOnlyList.counts.driftAlert).toBe(expectedDriftCount);
-    expect(driftOnlyList.tasks).toHaveLength(expectedDriftCount);
+    expect(driftOnlyList.counts.driftAlert).toBe(0);
+    expect(driftOnlyList.counts.pendingConfirm).toBe(expectedDriftCount);
+    expect(driftOnlyList.tasks).toHaveLength(0);
+
+    const reviewList = await taskService.listTasksForMember({
+      actorMemberId: "alice",
+      botId: batchBot.id,
+      driftStates: ["needs_review", "pending_confirm"],
+      includeWaitingPermission: true,
+      limit: 50,
+      paseo: { agents: { list: async () => ({ entries: [] }) } } as never,
+      nowMs: Date.parse("2026-12-18T12:00:00.000Z"),
+    });
+    expect(reviewList.tasks).toHaveLength(expectedDriftCount);
 
     // LOW #12: deleteBotData atomically soft-cancels open tasks and clears bot tables
     memoryStore.deleteBotData(batchBot.id);
@@ -2502,7 +2517,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
     });
     for (const id of [closedTask.taskId, archivedTask.taskId]) {
       const row = afterGrace.tasks.find((t) => t.taskId === id)!;
-      expect(row.driftState).toBe("needs_review");
+      expect(row.driftState).toBe("pending_confirm");
       expect(row.driftReason).toBe("execution_finished_unconfirmed");
     }
   });
@@ -3077,5 +3092,156 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
     );
     expect(rejectedLabelOnlyRes).toEqual({ captured: false, taskId: null, autoCreated: false });
     expect(setMetadataCalls).toEqual([]);
+  });
+
+  it("tiers pending_confirm, needs_review, and waitingPermission across counts, filters, prompt injection, and bot_task_list", async () => {
+    const t0 = Date.parse("2026-12-20T10:00:00.000Z");
+    const botThread = {
+      threadId: "thr_tier_1",
+      botId: teamBot.id,
+      agentId: "ag_conductor",
+      title: "Main",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: new Date(t0 - 120_000).toISOString(),
+      lastActivityAt: new Date(t0 - 60_000).toISOString(),
+    };
+    memoryStore.upsertThread(botThread);
+
+    const permTask = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: teamBot.id,
+      title: "Waiting permission task",
+      status: "in_progress",
+      sourceThreadId: botThread.threadId,
+    });
+    await taskService.linkTaskForMember({
+      actorMemberId: "alice",
+      taskId: permTask.task.taskId,
+      kind: "agent",
+      targetId: "ag_perm_wait",
+      relation: "executes",
+    });
+
+    const failedTask = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: teamBot.id,
+      title: "Failed execution task",
+      status: "in_progress",
+      sourceThreadId: botThread.threadId,
+    });
+    await taskService.linkTaskForMember({
+      actorMemberId: "alice",
+      taskId: failedTask.task.taskId,
+      kind: "agent",
+      targetId: "ag_failed_exec",
+      relation: "executes",
+    });
+
+    const confirmTask = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: teamBot.id,
+      title: "Clean finished task",
+      status: "in_progress",
+      sourceThreadId: botThread.threadId,
+    });
+    await taskService.linkTaskForMember({
+      actorMemberId: "alice",
+      taskId: confirmTask.task.taskId,
+      kind: "agent",
+      targetId: "ag_clean_exec",
+      relation: "executes",
+    });
+
+    const mockPaseo = {
+      agents: {
+        list: async () => ({
+          entries: [
+            { id: "ag_conductor", status: "idle" },
+            {
+              id: "ag_perm_wait",
+              status: "running",
+              pendingPermissions: [{ id: "p1", kind: "tool", name: "Bash" }],
+            },
+            {
+              id: "ag_failed_exec",
+              status: "error",
+              lastError: "boom",
+              updatedAt: new Date(t0 - 10_000).toISOString(),
+            },
+            {
+              id: "ag_clean_exec",
+              status: "idle",
+              updatedAt: new Date(t0 - 30_000).toISOString(),
+            },
+          ],
+          pageInfo: { hasMore: false },
+        }),
+      },
+    };
+
+    const onlyDrift = await taskService.listTasksForMember({
+      actorMemberId: "alice",
+      botId: teamBot.id,
+      onlyDriftAlert: true,
+      paseo: mockPaseo as never,
+      nowMs: t0,
+    });
+    expect(onlyDrift.counts.driftAlert).toBe(1);
+    expect(onlyDrift.counts.pendingConfirm).toBe(1);
+    expect(onlyDrift.counts.waitingPermission).toBe(1);
+    expect(onlyDrift.tasks.map((t) => t.taskId)).toEqual([failedTask.task.taskId]);
+
+    const reviewCombined = await taskService.listTasksForMember({
+      actorMemberId: "alice",
+      botId: teamBot.id,
+      driftStates: ["needs_review", "pending_confirm"],
+      includeWaitingPermission: true,
+      paseo: mockPaseo as never,
+      nowMs: t0,
+    });
+    expect(reviewCombined.tasks.map((t) => t.taskId)).toEqual([
+      permTask.task.taskId,
+      failedTask.task.taskId,
+      confirmTask.task.taskId,
+    ]);
+
+    const summaryCounts = await taskService.getBotTaskSummaryCountsMap(
+      [teamBot.id],
+      mockPaseo as never,
+      t0,
+    );
+    expect(summaryCounts.get(teamBot.id)).toEqual({
+      activeTaskCount: 3,
+      driftAlertTaskCount: 1,
+      pendingConfirmTaskCount: 1,
+      waitingPermissionTaskCount: 1,
+    });
+
+    const promptBlock = await taskService.buildActiveTasksPromptBlock(
+      teamBot.id,
+      botThread.threadId,
+      mockPaseo as never,
+    );
+    expect(promptBlock).toContain("[current_thread, NEEDS_REVIEW]");
+    expect(promptBlock).toContain("[current_thread, PENDING_CONFIRM]");
+    expect(promptBlock).toContain("pending_permissions=1");
+    expect(promptBlock!.indexOf(failedTask.task.taskId)).toBeLessThan(
+      promptBlock!.indexOf(confirmTask.task.taskId),
+    );
+
+    const tools = createBotTaskTools({
+      bot: teamBot,
+      botStore,
+      botTaskService: taskService,
+      sourceThreadId: botThread.threadId,
+    });
+    const listTool = tools.find((tool) => tool.name === "bot_task_list")!;
+    const toolRes = await listTool.execute({ scope: "mine", includeClosed: false, limit: 20 }, {
+      paseo: mockPaseo,
+    } as never);
+    expect(toolRes.text).toContain("[in_progress [NEEDS_REVIEW]");
+    expect(toolRes.text).toContain("[in_progress [PENDING_CONFIRM]");
+    expect(toolRes.text).toContain("pending_permissions=1");
   });
 });

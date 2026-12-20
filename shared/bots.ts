@@ -613,6 +613,8 @@ export const BotRuntimeSummarySchema = z.object({
   unreadThreadCount: z.number().int().nonnegative().optional(),
   activeTaskCount: z.number().int().nonnegative().catch(0).optional(),
   driftAlertTaskCount: z.number().int().nonnegative().catch(0).optional(),
+  pendingConfirmTaskCount: z.number().int().nonnegative().catch(0).optional(),
+  waitingPermissionTaskCount: z.number().int().nonnegative().catch(0).optional(),
   threads: z.array(BotThreadSummarySchema).default([]),
   canEdit: z.boolean().default(false),
 });

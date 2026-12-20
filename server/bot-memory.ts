@@ -3514,6 +3514,8 @@ export class BotMemoryStore {
       done: 0,
       cancelled: 0,
       driftAlert: 0,
+      pendingConfirm: 0,
+      waitingPermission: 0,
     };
     if (this.closed || ownerBotIds.length === 0) return counts;
     const placeholders = ownerBotIds.map(() => "?").join(", ");
@@ -3547,6 +3549,41 @@ export class BotMemoryStore {
       }
     }
     return counts;
+  }
+
+  listActiveTasksWithExecLinksForBots(
+    ownerBotIds: readonly string[],
+    limit = 200,
+    offset = 0,
+  ): { rows: BotTaskDbRow[]; hasMore: boolean } {
+    if (this.closed || ownerBotIds.length === 0) {
+      return { rows: [], hasMore: false };
+    }
+    const placeholders = ownerBotIds.map(() => "?").join(", ");
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const safeOffset = Math.max(0, Math.floor(offset));
+    const rows = this.db
+      .prepare(
+        `SELECT t.*
+         FROM bot_tasks t
+         WHERE t.owner_bot_id IN (${placeholders})
+           AND t.status IN ('pending', 'in_progress', 'waiting', 'blocked')
+           AND EXISTS (
+             SELECT 1
+             FROM bot_task_links l
+             WHERE l.task_id = t.task_id
+               AND l.relation IN ('executes', 'delegates')
+               AND l.kind IN ('agent', 'dispatch', 'delegation')
+           )
+         ORDER BY t.updated_at DESC, t.task_id ASC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...ownerBotIds, safeLimit + 1, safeOffset) as Record<string, unknown>[];
+    const hasMore = rows.length > safeLimit;
+    return {
+      rows: rows.slice(0, safeLimit).map((r) => this.mapBotTaskRow(r)),
+      hasMore,
+    };
   }
 
   countActiveTasksByBotIds(ownerBotIds: readonly string[]): Map<string, number> {

@@ -83,6 +83,7 @@ export const BotGraphTopologyBotNodeSchema = z.object({
   status: BotRuntimeStatusSchema.catch("idle").default("idle"),
   activeTaskCount: z.number().int().nonnegative().default(0),
   driftAlertTaskCount: z.number().int().nonnegative().default(0),
+  pendingConfirmTaskCount: z.number().int().nonnegative().catch(0).optional(),
   waitingPermissionCount: z.number().int().nonnegative().default(0),
   primaryThreadId: z.string().nullable().default(null),
   primaryAgentId: z.string().nullable().default(null),
@@ -148,6 +149,7 @@ export const BotGraphRootTaskChoiceSchema = z.object({
   activeTasks: z.number().int().nonnegative().default(0),
   blockedTasks: z.number().int().nonnegative().default(0),
   driftAlertTasks: z.number().int().nonnegative().default(0),
+  pendingConfirmTasks: z.number().int().nonnegative().catch(0).optional(),
   updatedAt: z.string(),
 });
 export type BotGraphRootTaskChoice = z.infer<typeof BotGraphRootTaskChoiceSchema>;

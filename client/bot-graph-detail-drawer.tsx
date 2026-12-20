@@ -328,6 +328,27 @@ export function BotGraphDetailDrawer({
                 </Text>
               </View>
             ) : null}
+            {(b.pendingConfirmTaskCount ?? 0) > 0 ? (
+              <View
+                testID={`bot-graph-drawer-pending-confirm-${b.botId}`}
+                style={[
+                  styles.pill,
+                  {
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+              >
+                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                  {translateCount(
+                    t,
+                    b.pendingConfirmTaskCount ?? 0,
+                    "botGraph.pendingConfirmCountOne",
+                    "botGraph.pendingConfirmCount",
+                  )}
+                </Text>
+              </View>
+            ) : null}
           </View>
 
           <View style={styles.actionRow}>
@@ -852,7 +873,24 @@ export function BotGraphDetailDrawer({
             <Text
               style={{ fontSize: 11, fontWeight: "600", color: theme.colors.statusDanger, flex: 1 }}
             >
-              {t("bots.tasksDriftTitle")}
+              {task.driftReason === "execution_failed_or_closed"
+                ? t("bots.tasksDriftFailedTitle")
+                : t("bots.tasksDriftTitle")}
+            </Text>
+          </View>
+        ) : null}
+
+        {task.driftState === "pending_confirm" ? (
+          <View
+            testID={`bot-graph-drawer-pending-confirm-${task.taskId}`}
+            style={[
+              styles.alertBox,
+              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+            ]}
+          >
+            <Icon name="Clock" size={12} color={theme.colors.foregroundMuted} />
+            <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted, flex: 1 }}>
+              {t("bots.tasksPendingConfirmTitle")}
             </Text>
           </View>
         ) : null}
