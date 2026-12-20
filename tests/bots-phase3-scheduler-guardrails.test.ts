@@ -1514,8 +1514,17 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     const homePathOut = formatScheduleFallbackReason(
       new Error("SQLite locked ~/.paseo/bots/bots.sqlite"),
     );
-    expect(homePathOut).toContain("<path>");
-    expect(homePathOut).not.toContain("~/.paseo");
+    expect(homePathOut).toBe("SQLite locked <path>");
+
+    const uncPathOut = formatScheduleFallbackReason(
+      new Error("Cannot access \\\\fileserver.corp\\share\\secrets\\bot.db"),
+    );
+    expect(uncPathOut).toBe("Cannot access <path>");
+
+    const credsOut = formatScheduleFallbackReason(
+      new Error("Auth failed Bearer secretToken123456 with sk-proj-abcdef1234567890"),
+    );
+    expect(credsOut).toBe("Auth failed Bearer [REDACTED] with [REDACTED_KEY]");
 
     const urlOut = formatScheduleFallbackReason(
       new Error("Upstream https://user:pass@api.example.com/v1/agents 503"),
@@ -1538,6 +1547,16 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     );
     expect(inlineStack).toBe("Spawn failed");
     expect(inlineStack).not.toContain("/Users/alice");
+
+    const inlineAsyncStack = formatScheduleFallbackReason(
+      new Error("Spawn failed at async tick (/Users/alice/scheduler.ts:500:5)"),
+    );
+    expect(inlineAsyncStack).toBe("Spawn failed");
+
+    const inlineNewStack = formatScheduleFallbackReason(
+      new Error("Spawn failed at new BotRuntime (/Users/alice/runtime.ts:42:9)"),
+    );
+    expect(inlineNewStack).toBe("Spawn failed");
 
     const emojiOut = formatScheduleFallbackReason(new Error("🚀".repeat(250)));
     expect(Array.from(emojiOut).length).toBeLessThanOrEqual(200);
@@ -1624,6 +1643,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(manualSilent.ok).toBe(true);
     expect(manualSilent.run.status).toBe("queued");
     expect(manualSilent.run.delivery).toBe("primary_fallback");
+    expect(DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON).toBe("宿主不支持创建专属线程");
     expect(manualSilent.run.fallbackReason).toBe(DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON);
     expect(sentByAgent.get(primaryAgentId)).toEqual([
       `[Scheduled: Silent Patrol] [FALLBACK · 专属线程创建失败，本次回落主线程: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}] Run patrol`,
@@ -1634,7 +1654,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       expect.objectContaining({
         severity: "warning",
         targetMemberIds: ["jerry"],
-        body: expect.stringContaining(DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON),
+        body: "专属线程创建失败（宿主不支持创建专属线程），已回落主线程执行。",
       }),
     );
 

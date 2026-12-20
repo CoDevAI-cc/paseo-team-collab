@@ -337,8 +337,7 @@ const AUTOMATED_SEND_MARKER_TTL_MS = 30_000;
 const AUTOMATED_SEND_MARKER_PRUNE_MS = 60_000;
 export const DELEGATION_AUTO_STALE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-export const DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON =
-  "宿主不支持创建专属线程，已回落主线程";
+export const DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON = "宿主不支持创建专属线程";
 
 export function formatScheduleFallbackReason(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? "");
@@ -348,7 +347,7 @@ export function formatScheduleFallbackReason(err: unknown): string {
       .map((line) => line.trim())
       .find((line) => line.length > 0) ?? "";
   const withoutStack = firstLine.replace(
-    /\s+at\s+(?:[^\s(]+\s+\([^)]*:\d+:\d+\)|(?:file:\/\/|\/|[A-Za-z]:[\\/])\S*:\d+:\d+)[\s\S]*$/,
+    /\s+at\s+(?:(?:(?:async|new)\s+)?[^\s(]+\s+\([^)]*:\d+:\d+\)|(?:file:\/\/|\/|[A-Za-z]:[\\/])\S*:\d+:\d+)[\s\S]*$/,
     "",
   );
   const cleaned = redactSecrets(withoutStack)
@@ -357,7 +356,10 @@ export function formatScheduleFallbackReason(err: unknown): string {
       /(?<=^|[\s'"`([=,:])(?:[A-Za-z]:[\\/]|\\\\[A-Za-z0-9._-]+\\)[^\s'"`()[\]{},;<>:]+/g,
       "<path>",
     )
-    .replace(/(?<=^|[\s'"`([=,:])(?:~\/|\/(?:[A-Za-z0-9._~@+-]+\/)+)[A-Za-z0-9._~@+-]*/g, "<path>")
+    .replace(
+      /(?<=^|[\s'"`([=,:])(?:~\/(?:[A-Za-z0-9._~@+-]+\/)*|\/(?:[A-Za-z0-9._~@+-]+\/)+)[A-Za-z0-9._~@+-]*/g,
+      "<path>",
+    )
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) {
