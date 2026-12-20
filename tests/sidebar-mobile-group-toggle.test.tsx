@@ -397,6 +397,18 @@ describe("iOS sidebar group toggle regression", () => {
     expect(findGroupToggleButtons().map((b) => b.expanded)).toEqual([true, true]);
   });
 
+  function expectNoForLoopOver(block: string, collectionExpr: string): void {
+    const escaped = collectionExpr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    expect(block).not.toMatch(
+      new RegExp(`for\\s*\\(\\s*(?:const|let|var)\\s+[^;)]+?\\s+of\\s+${escaped}\\b`),
+    );
+    expect(block).not.toMatch(
+      new RegExp(
+        `for\\s*\\(\\s*(?:let|var)\\s+[A-Za-z_$][\\w$]*\\s*=\\s*[^;]+;[^;]*${escaped}\\.(?:length|size)\\b`,
+      ),
+    );
+  }
+
   it("uses per-iteration function scopes (forEach) for scrollEntries group loops so Hermes closures stay isolated", () => {
     const sourceText = readFileSync(path.join(repoRoot, "client/sidebar-view.tsx"), "utf8");
     const start = sourceText.indexOf("const scrollEntries = useMemo(");
@@ -413,9 +425,9 @@ describe("iOS sidebar group toggle regression", () => {
     expect(block).toContain("topGroups.forEach(");
     expect(block).toContain("ungroupedProjects.forEach(");
     expect(block).toContain("sections.forEach(");
-    expect(block).not.toMatch(
-      /for\s*\(\s*let\s+idx\s*=\s*0;\s*idx\s*<\s*(topGroups|ungroupedProjects|sections)\.length/,
-    );
+    expectNoForLoopOver(block, "topGroups");
+    expectNoForLoopOver(block, "ungroupedProjects");
+    expectNoForLoopOver(block, "sections");
   });
 
   it("uses per-iteration function scopes (forEach) for linkedIssues and ports chips in sidebar-row.tsx", () => {
@@ -435,9 +447,9 @@ describe("iOS sidebar group toggle regression", () => {
     const block = sourceText.slice(start, end);
 
     expect(block).toContain("visibleIssues.forEach(");
-    expect(block).not.toMatch(/for\s*\(\s*const\s+issue\s+of\s+visibleIssues\s*\)/);
+    expectNoForLoopOver(block, "visibleIssues");
     expect(block).toContain("visiblePorts.forEach(");
-    expect(block).not.toMatch(/for\s*\(\s*const\s+svc\s+of\s+visiblePorts\s*\)/);
+    expectNoForLoopOver(block, "visiblePorts");
   });
 
   it("uses per-iteration function scope (forEach) for member roster rows in settings-screen.tsx", () => {
@@ -449,7 +461,7 @@ describe("iOS sidebar group toggle regression", () => {
     const block = sourceText.slice(start, end);
 
     expect(block).toContain("members.forEach(");
-    expect(block).not.toMatch(/for\s*\(\s*const\s+member\s+of\s+members\s*\)/);
+    expectNoForLoopOver(block, "members");
   });
 
   it("uses per-iteration function scope (forEach) for async notification filter probe in remote-workspaces.ts", () => {
@@ -461,7 +473,7 @@ describe("iOS sidebar group toggle regression", () => {
     const block = sourceText.slice(start, end);
 
     expect(block).toContain("candidateHostIds.forEach(");
-    expect(block).not.toMatch(/for\s*\(\s*const\s+hostId\s+of\s+candidateHostIds\s*\)/);
+    expectNoForLoopOver(block, "candidateHostIds");
   });
 
   it("uses per-iteration function scopes (forEach) for detail issue and port onPress callbacks in workspace-detail-model.ts", () => {
@@ -476,8 +488,8 @@ describe("iOS sidebar group toggle regression", () => {
     const block = sourceText.slice(start, end);
 
     expect(block).toContain("detailIssues.forEach(");
-    expect(block).not.toMatch(/for\s*\(\s*const\s+issue\s+of\s+detailIssues\s*\)/);
+    expectNoForLoopOver(block, "detailIssues");
     expect(block).toContain("item.servicePorts.forEach(");
-    expect(block).not.toMatch(/for\s*\(\s*const\s+svc\s+of\s+item\.servicePorts\s*\)/);
+    expectNoForLoopOver(block, "item.servicePorts");
   });
 });
