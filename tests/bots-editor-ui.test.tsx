@@ -37,6 +37,7 @@ import { resetSidebarPreferencesForTests } from "../client/web.js";
 import enMessages from "../client/locales/en.json";
 import zhCNMessages from "../client/locales/zh-CN.json";
 import {
+  getBotCreateStarterPreset,
   SYSTEM_BOT_DEFAULT_NAME,
   SYSTEM_BOT_MEMBER_ID,
   type BotRuntimeSummary,
@@ -2055,6 +2056,153 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
         await new Promise((r) => setTimeout(r, 20));
       });
       expect(getByTestId(renderer!.root, "bot-editor-one-line-input")).toHaveLength(0);
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      Platform.OS = ORIGINAL_PLATFORM_OS;
+    }
+  });
+
+  it("ignores stale one-line generation results after switching starter preset and resets spinner state", async () => {
+    setPlatformOs("ios");
+    toastMocks.error.mockClear();
+    const deferredResolvers: Array<{
+      fieldKind: string;
+      resolve: (val: {
+        ok: boolean;
+        optimizedText: string;
+        summary: string;
+        providerUsed: string;
+        error: string | null;
+      }) => void;
+    }> = [];
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listProviders: async () => [],
+      createBot: async () => ({ ok: true, summary: SAMPLE_BOT_SUMMARY }),
+      optimizeText: async (input) =>
+        await new Promise((resolve) => {
+          deferredResolvers.push({ fieldKind: input.fieldKind, resolve });
+        }),
+    });
+
+    const getByTestId = (root: ReactTestInstance, testID: string) =>
+      root.findAll((n) => n.props?.testID === testID && n.parent?.props?.testID !== testID);
+    const getInputByPlaceholder = (root: ReactTestInstance, placeholder: string) =>
+      root.findAll(
+        (n) => String(n.type) === "MockTextInput" && n.props?.placeholder === placeholder,
+      )[0];
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            initialTemplateId="conductor"
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      // Enter one-line prompt and start generation (leave both optimizeText promises pending)
+      await act(async () => {
+        getByTestId(renderer!.root, "bot-editor-one-line-input")[0]!.props.onChangeText(
+          "Conductor assistant for release triage",
+        );
+      });
+      let pendingGen!: Promise<void>;
+      await act(async () => {
+        pendingGen = getByTestId(
+          renderer!.root,
+          "bot-editor-one-line-generate",
+        )[0]!.props.onPress();
+      });
+
+      expect(deferredResolvers).toHaveLength(2);
+      const busyBtn = getByTestId(renderer!.root, "bot-editor-one-line-generate")[0]!;
+      expect(busyBtn.props.disabled).toBe(true);
+      expect(collectTextContent(busyBtn).join(" ")).toContain("bots.oneLineCreateRunning");
+
+      // Switch starter preset while generation is still in flight
+      const opsPresetBtn = getByTestId(renderer!.root, "bot-editor-starter-ops")[0]!;
+      await act(async () => {
+        opsPresetBtn.props.onPress();
+      });
+
+      const resetBtn = getByTestId(renderer!.root, "bot-editor-one-line-generate")[0]!;
+      expect(resetBtn.props.disabled).toBe(false);
+      expect(collectTextContent(resetBtn).join(" ")).toContain("bots.oneLineCreateAction");
+      expect(collectTextContent(resetBtn).join(" ")).not.toContain("bots.oneLineCreateRunning");
+
+      // Resolve both stale requests (one ok, one error) after preset switch
+      await act(async () => {
+        for (const entry of deferredResolvers) {
+          if (entry.fieldKind === "bot_soul") {
+            entry.resolve({
+              ok: true,
+              optimizedText: "# Stale Soul\nShould never overwrite ops preset.",
+              summary: "Stale soul",
+              providerUsed: "claude",
+              error: null,
+            });
+          } else {
+            entry.resolve({
+              ok: false,
+              optimizedText: "",
+              summary: "",
+              providerUsed: "claude",
+              error: "late timeout",
+            });
+          }
+        }
+        await pendingGen;
+      });
+
+      const opsPreset = getBotCreateStarterPreset("ops")!;
+      expect(getInputByPlaceholder(renderer!.root, "bots.soulLabel")?.props.value).toBe(
+        opsPreset.defaultSoulMarkdown,
+      );
+
+      // Expand AGENTS.md editor to confirm default ops preset content was preserved
+      const toggleAgentsBtn = renderer!.root.findAll(
+        (n) =>
+          n.type === Pressable &&
+          collectTextContent(n).join(" ").includes("bots.editorAgentsSectionToggle"),
+      )[0]!;
+      await act(async () => {
+        toggleAgentsBtn.props.onPress();
+      });
+      expect(getInputByPlaceholder(renderer!.root, "bots.agentsLabel")?.props.value).toBe(
+        opsPreset.defaultAgentsMarkdown,
+      );
+
+      expect(getByTestId(renderer!.root, "bot-editor-soul-ai-draft-badge")).toHaveLength(0);
+      expect(getByTestId(renderer!.root, "bot-editor-agents-ai-draft-badge")).toHaveLength(0);
+      expect(toastMocks.error).not.toHaveBeenCalled();
+
+      const finalBtn = getByTestId(renderer!.root, "bot-editor-one-line-generate")[0]!;
+      expect(finalBtn.props.disabled).toBe(false);
+      expect(collectTextContent(finalBtn).join(" ")).toContain("bots.oneLineCreateAction");
+      expect(collectTextContent(finalBtn).join(" ")).not.toContain("bots.oneLineCreateRunning");
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
     } finally {
       if (renderer) await act(async () => renderer!.unmount());
       reg.dispose();

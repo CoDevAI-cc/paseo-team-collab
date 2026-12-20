@@ -126,7 +126,7 @@
   - 支持 `local` / `mcp`（外部 Memory MCP）/ `hybrid` 三种记忆模式；宿主机共享 MCP 模板的敏感密钥隔离存入 `secrets.json`（`botSecrets`），绝不明文下发给客户端。
 
 - **一句话建 Bot（MVP）**：
-  - 在新建 Bot 弹窗（创建模式）中，`SOUL.md` 上方提供「一句话描述这个 Bot」输入框与「生成 SOUL 与 AGENTS」按钮。点击后并发生成 `SOUL.md` 与 `AGENTS.md` 草稿，自动展开作业规程区并标注「AI 草稿」徽标；任一草稿生成失败时保留对应原内容并提示错误。该入口仅生成草稿，不自动创建，也不修改 provider/model、MCP 或 `USER.md`，原有逐项 `Agent 优化` 按钮保留不变。
+  - 在新建 Bot 弹窗（仅创建模式）中，`SOUL.md` 上方提供「一句话描述这个 Bot」输入框与「生成 SOUL 与 AGENTS」按钮。点击后并发生成 `SOUL.md` 与 `AGENTS.md` 草稿，自动展开作业规程区并标注「AI 草稿」徽标；任一草稿生成失败时保留对应原内容并提示错误。该入口仅生成草稿，不自动创建，也不修改 provider/model、MCP 或 `USER.md`，原有逐项 `Agent 优化` 按钮保留不变。
 - **跨层 AI 文本优化与定期进化（v4）**：
   - **跨层感知 AI 文本优化（`AgentTextAssist`）**：优化 `SOUL.md`、`AGENTS.md`、共享/局部画像（通过 `profileTarget` 区分共享画像与 `USER.md` 局部覆写 `bot_user_override`）、`knowledge/*.md`、`MEMORY.md`、`memory/*.md`、`SKILL.md` 及定时/事件提示词时，服务端自动注入关联认知层并按层防重复，保持各层职责正交。Bot 编辑器同步内置可折叠的「作业规程 (`AGENTS.md`)」及 AI 优化入口。
   - **定期复盘（v4）与 5 目标进化提案**：内置 `periodic-learning` 日程（v4）先按七步路由顺序分流（共享画像人写禁提案 -> `user_override` -> `MEMORY.md` / `memory/` -> `soul` -> `agents` -> `private_skill` -> `knowledge`），并对 `knowledge` 启用 3 条正向触发规则（同周期 >=2 次重复查证稳定事实、`bot_recent_work_digest` 稳定环境事实、`memory/daily|topics` 中被 >=2 次引用且 30 天未变的段落升级并在原处留指针）。受保护层通过 `bot_propose_evolution` 提交完整替换 Markdown 待人工确认（`user_override` 提案在工作台「设定 -> 画像」子 tab 审批）；服务端拦截空改动与重复待审提案，并硬拒 `scripts/` 与共享 `profiles/`。未修改的 v1/v2/v3 旧版默认学习模板会在守护进程启动与调度触发时自动升级（保留 `enabled` 与自定义提示词），也可在「记忆」面板点击「升级进化模板」一键升级；长提案支持「展开全文 / 收起」。
