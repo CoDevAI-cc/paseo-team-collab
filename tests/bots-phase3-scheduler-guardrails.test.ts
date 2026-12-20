@@ -110,6 +110,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     scheduler.dispose();
     usageLedger.close();
     memoryStore.close();
@@ -1566,6 +1567,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       resultSummary: "Alice disabled",
     });
     expect(settleAliceDisabled).toEqual({ notified: false });
+    expect(memoryStore.getTriggerRunTracking(aliceOnlyRun.runId)?.settledAt).toBeTruthy();
     expect(notifySpy).toHaveBeenCalledTimes(1);
     aliceEnabled = true;
 
@@ -1711,27 +1713,34 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(notifySpy).toHaveBeenCalledTimes(5);
 
     // M7.2: when notifyTeammates returns inAppSent: false, settleScheduledRun returns notified: false while keeping claim
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    notifySpy.mockResolvedValueOnce({ inAppSent: false, webhookResults: [] });
     const tFailSend = tOld + 25 * 60 * 60_000;
-    const runs7 = await testScheduler.tick(schedPaseo, tFailSend);
-    const unsentRun = runs7.find((r) => r.triggerId === "daily-report")!;
-    const trackedUnsent = memoryStore.getTriggerRunTracking(unsentRun.runId)!;
-    const unsentRes = await testRuntime.handleScheduledRunTurnAfter({
-      botId,
-      botAgentId: trackedUnsent.agentId!,
-      threadId: trackedUnsent.threadId,
-      outcomeKind: "completed",
-      stopKind: "completed",
-      asksUser: false,
-      promptText: "[Scheduled: Daily Report] Summarize service status",
-      resultSummary: "Done",
-      nowMs: tFailSend + 1000,
-    });
-    expect(unsentRes).toEqual({ settledRunId: unsentRun.runId, notified: false });
-    expect(memoryStore.getTriggerRunTracking(unsentRun.runId)?.notifiedAt).toBeTruthy();
-    expect(warnSpy).toHaveBeenCalled();
-    warnSpy.mockRestore();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      notifySpy.mockResolvedValueOnce({ inAppSent: false, webhookResults: [] });
+      const runs7 = await testScheduler.tick(schedPaseo, tFailSend);
+      const unsentRun = runs7.find((r) => r.triggerId === "daily-report")!;
+      const trackedUnsent = memoryStore.getTriggerRunTracking(unsentRun.runId)!;
+      const unsentRes = await testRuntime.handleScheduledRunTurnAfter({
+        botId,
+        botAgentId: trackedUnsent.agentId!,
+        threadId: trackedUnsent.threadId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        promptText: "[Scheduled: Daily Report] Summarize service status",
+        resultSummary: "Done",
+        nowMs: tFailSend + 1000,
+      });
+      expect(unsentRes).toEqual({ settledRunId: unsentRun.runId, notified: false });
+      expect(memoryStore.getTriggerRunTracking(unsentRun.runId)?.notifiedAt).toBeTruthy();
+      expect(warnSpy).toHaveBeenCalled();
+      const unsentAudit = usageLedger
+        .queryAuditEvents({ category: "handoff", limit: 20 })
+        .events.find((e) => e.summary.includes(unsentRun.runId));
+      expect(unsentAudit?.summary).toContain("skipped/failed to notify teammates");
+    } finally {
+      warnSpy.mockRestore();
+    }
 
     // H3: multiple schedules queued on the same primary thread match by prompt prefix, not FIFO
     const primaryBot = await testRuntime.createBot(
@@ -2472,6 +2481,46 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     byAgentSpy.mockClear();
     await restartedRuntime.handleScheduledRunAgentClosedOrArchived("ag_pre_restart", t0 + 3000);
     expect(byAgentSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it("redacts API keys and bearer tokens from scheduled run failure notifications", async () => {
+    await runtime.createBot(
+      {
+        id: "redact-bot",
+        name: "Redact Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "redact-job",
+            name: "Redact Job",
+            kind: "interval",
+            intervalMinutes: 60,
+            prompt: "Check secrets",
+            notifyMemberIds: ["jerry"],
+            enabled: true,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+    const res = await runtime.settleScheduledRun({
+      runId: "run_redact_secrets",
+      botId: "redact-bot",
+      scheduleId: "redact-job",
+      source: "schedule",
+      status: "failed",
+      errorMessage:
+        "Failed auth sk-live-secret1234567890 with Bearer eyJhbGciOiJIUzI1NiJ9.supersecret.sig",
+      nowMs: new Date(2026, 11, 20, 13, 0, 0, 0).getTime(),
+    });
+    expect(res).toEqual({ notified: true });
+    const body = notifications.at(-1)?.body ?? "";
+    expect(body).not.toContain("sk-live-secret1234567890");
+    expect(body).not.toContain("eyJhbGciOiJIUzI1NiJ9.supersecret.sig");
+    expect(body).toContain("[REDACTED_KEY]");
+    expect(body).toContain("Bearer [REDACTED]");
   });
 
   it("isolates handleScheduledRunTurnAfter exceptions inside agent.turn.after hook", async () => {

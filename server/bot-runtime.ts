@@ -4031,7 +4031,9 @@ export class BotRuntime {
         actorSource: "system",
         actorId: `bot:${bot.id}`,
         actorName: bot.name,
-        summary: `Scheduled run '${params.runId}' (${scheduleName}) notified teammates: ${statusLabel}`,
+        summary: inAppSent
+          ? `Scheduled run '${params.runId}' (${scheduleName}) notified teammates: ${statusLabel}`
+          : `Scheduled run '${params.runId}' (${scheduleName}) skipped/failed to notify teammates: ${statusLabel}`,
         detail: JSON.stringify({
           runId: params.runId,
           scheduleId: params.scheduleId,
