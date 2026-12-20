@@ -263,3 +263,30 @@ sequenceDiagram
   - `BotDock` 默认隐藏后台 Bot，但 `alertSummary`、`delegatedRunningTotal` 与 `resolvePrimaryPersonalBotSelection` 仍基于全量 `summaries`。菜单提供持久化开关「显示隐藏 Bot / 隐藏后台 Bot」，开启后归入列表尾部可折叠「后台 Bot」分组（muted 样式 + 「后台」badge，可正常打开 Workbench）。
   - `AgentBotComposerItem` 与 `/bot` slash 过滤后台 Bot；`team-collab-open-bots` 优先打开首个非隐藏 Bot，全部隐藏时回退首个 Bot；`AgentBotsPanel` 不过滤（避免中途隐藏导致已挂载上下文丢失）。
   - `BotEditorModal` 提供「后台运行（隐藏）」开关（主 Bot 禁用并提示不可隐藏）；`BotWorkbenchScreen` 顶部展示「后台 Bot」横幅及「在前台显示」按钮（仅 `canEdit` 可见）；`BotTopologyView`、`BotGraphDetailDrawer` 与 `BotInboxSheet` 保留后台 Bot 并显示「后台」badge。
+
+---
+
+## 十二、Hub 宿主身份与控制面边界（Phase 0 对齐，2026-12-21）
+
+### 12.1 三项拍板决策
+
+1. **控制面归属**：Hub 作为 Bot 模板层（`SOUL` / `AGENTS` / skill 挂载 / `knowledge loadout` / memory 策略）注册中心；Team Collab 做本地实例 + 三方合并；运行时 / 护栏 / 隐私记忆留在本地。
+2. **回流与画像边界**：仅回流 `private_skill` + 脱敏 `knowledge` + 打包的 Bot 模板（人工审批走 PR）；`MEMORY.md` / `USER.md` / `profiles` / 运行配置不自动回流；`profiles/members/<id>.md` 归属本地，Hub 仅可选下发团队级（`profiles/teams/<slug>.md`）。
+3. **宿主身份**：方案 B（`cdah_env_*` Env Credential），不装 `codevai-hub` 插件、不复用 bridge `gatewayApiKey`；叠加身份拆分 ②：`cdah_env_*` 作纯机器凭据（只校验 hash + 未归档），调用显式带 `memberId`，团队 Bot 取 `triggeredBy`、回落 `ownerMemberId`；Hub 侧按 env owner 或 `shared_group_id` 组成员校验 `memberId`，不匹配即拒绝（H1 场景另走审批）；H1 / H3b 统一挂 `/api/agent-hub/env-daemon/team-bots/` 前缀，不改 `app.ts` 全局 JWT 白名单。
+
+### 12.2 Phase 1 范围与 Hub 依赖矩阵
+
+| 能力项 | Hub 依赖 | 当前状态 |
+| :-- | :-- | :-- |
+| 惰性读取 `~/.cdah/env-credential.json` / `CDAH_ENV_CREDENTIAL` | 无 Hub 依赖 | 可开工（缺省即 Standalone） |
+| `BotHubBindingSchema` | 无 Hub 依赖 | 可开工（仅存无密钥元数据与已应用基线 digest 快照） |
+| `sync_baseline` 摘要 diff | H3a `GET /api/agent-hub/env-daemon/team-bots/baseline` | Hub 分支已实现，未合入 / 未部署 |
+| `sync_baseline` 蓝图正文三方合并 | H3a-detail `GET /api/agent-hub/env-daemon/team-bots/blueprints/:blueprintId` | Hub 未实现，阻塞 |
+| `promote_skill` | H3b `POST /api/agent-hub/env-daemon/team-bots/skills/promote` | Hub 未实现，阻塞 |
+
+### 12.3 Backlog（不阻塞 Phase 1/2）
+
+- `cdah_env_*` rotate / 过期能力（现状：无独立 rotate、无过期字段，archive 即吊销）。
+- Hub `baseline` 去 `403 ENV_OWNER_REQUIRED` 的 owner 强依赖（改机器视图：全局资产 + `shared_group_id` 组共享）。
+- H3a-detail、H3b 的 Hub 侧实现。
+- Hub 侧规格见 `codevai-hub` 仓库 `openspec/changes/team-bots-ephemeral-lease/`。
