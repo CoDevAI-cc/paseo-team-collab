@@ -1006,12 +1006,16 @@ function mergeSidebarPreferencesPatch(
           : base.soundPrefs.customScope,
       }
     : base.soundPrefs;
+  const mergedBotWorkbenchUi = patch.botWorkbenchUi
+    ? { ...base.botWorkbenchUi, ...patch.botWorkbenchUi }
+    : base.botWorkbenchUi;
   return normalizeSidebarPreferences({
     ...base,
     ...patch,
     customFields: mergedCustomFields,
     fieldPlacements: mergedFieldPlacements,
     soundPrefs: mergedSoundPrefs,
+    botWorkbenchUi: mergedBotWorkbenchUi,
   });
 }
 
