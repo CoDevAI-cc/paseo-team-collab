@@ -170,8 +170,13 @@ export function BotTaskFlowView({
                     numberOfLines={1}
                     style={{ fontSize: 10, color: threadPillColor, flexShrink: 1 }}
                   >
-                    {extraCount > 0 ? `${primaryThread.title} +${extraCount}` : primaryThread.title}
+                    {primaryThread.title}
                   </Text>
+                  {extraCount > 0 ? (
+                    <Text style={{ fontSize: 10, color: threadPillColor, flexShrink: 0 }}>
+                      {`+${extraCount}`}
+                    </Text>
+                  ) : null}
                 </View>
               );
             })()}
