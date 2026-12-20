@@ -44,6 +44,7 @@ import {
   type BotThreadKind,
   type BotThreadSummary,
   type BotThreadTitleSource,
+  type BotTriggerRunDelivery,
   type BotTriggerRunRecord,
   type BotTriggerRunStatus,
   type BotTriggerSource,
@@ -403,6 +404,13 @@ function mapEvolutionRow(row: BotEvolutionRow): BotEvolutionProposal {
   };
 }
 
+function parseTriggerRunDelivery(raw: string | null): BotTriggerRunDelivery | undefined {
+  if (raw === "dedicated" || raw === "primary_fallback") {
+    return raw;
+  }
+  return undefined;
+}
+
 const BOT_MEMORY_SCHEMA_VERSION = 6;
 
 export class BotMemoryStore {
@@ -726,6 +734,12 @@ export class BotMemoryStore {
     if (!existingTriggerRunCols.has("task_id")) {
       this.db.exec(`ALTER TABLE bot_trigger_runs ADD COLUMN task_id TEXT`);
       addedTaskCols = true;
+    }
+    if (!existingTriggerRunCols.has("delivery")) {
+      this.db.exec(`ALTER TABLE bot_trigger_runs ADD COLUMN delivery TEXT`);
+    }
+    if (!existingTriggerRunCols.has("fallback_reason")) {
+      this.db.exec(`ALTER TABLE bot_trigger_runs ADD COLUMN fallback_reason TEXT`);
     }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_bot_trigger_runs_task_id
@@ -2100,8 +2114,8 @@ export class BotMemoryStore {
     this.db
       .prepare(
         `INSERT INTO bot_trigger_runs (
-           run_id, bot_id, source, trigger_id, status, summary, task_id, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+           run_id, bot_id, source, trigger_id, status, summary, delivery, fallback_reason, task_id, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.runId,
@@ -2110,6 +2124,8 @@ export class BotMemoryStore {
         record.triggerId ?? null,
         record.status,
         record.summary.slice(0, 400),
+        record.delivery ?? null,
+        record.fallbackReason ? record.fallbackReason.slice(0, 400) : null,
         record.taskId ?? null,
         record.createdAt,
       );
@@ -2139,7 +2155,7 @@ export class BotMemoryStore {
     const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
     const rows = this.db
       .prepare(
-        `SELECT run_id, bot_id, source, trigger_id, status, summary, task_id, created_at
+        `SELECT run_id, bot_id, source, trigger_id, status, summary, delivery, fallback_reason, task_id, created_at
          FROM bot_trigger_runs
          WHERE bot_id = ?
          ORDER BY created_at DESC, rowid DESC
@@ -2152,20 +2168,27 @@ export class BotMemoryStore {
       trigger_id: string | null;
       status: string;
       summary: string;
+      delivery: string | null;
+      fallback_reason: string | null;
       task_id: string | null;
       created_at: string;
     }>;
 
-    return rows.map((row) => ({
-      runId: row.run_id,
-      botId: row.bot_id,
-      source: row.source as BotTriggerSource,
-      triggerId: row.trigger_id,
-      status: row.status as BotTriggerRunStatus,
-      summary: row.summary,
-      ...(row.task_id ? { taskId: row.task_id } : {}),
-      createdAt: row.created_at,
-    }));
+    return rows.map((row) => {
+      const delivery = parseTriggerRunDelivery(row.delivery);
+      return {
+        runId: row.run_id,
+        botId: row.bot_id,
+        source: row.source as BotTriggerSource,
+        triggerId: row.trigger_id,
+        status: row.status as BotTriggerRunStatus,
+        summary: row.summary,
+        ...(delivery ? { delivery } : {}),
+        ...(row.fallback_reason ? { fallbackReason: row.fallback_reason } : {}),
+        ...(row.task_id ? { taskId: row.task_id } : {}),
+        createdAt: row.created_at,
+      };
+    });
   }
 
   countAutoRunsSince(botId: string, sinceIso: string): number {
@@ -2543,7 +2566,7 @@ export class BotMemoryStore {
     const placeholders = botIds.map(() => "?").join(", ");
     const rows = this.db
       .prepare(
-        `SELECT run_id, bot_id, source, trigger_id, status, summary, task_id, created_at
+        `SELECT run_id, bot_id, source, trigger_id, status, summary, delivery, fallback_reason, task_id, created_at
          FROM bot_trigger_runs
          WHERE bot_id IN (${placeholders})
            AND source != 'delegation'
@@ -2558,20 +2581,27 @@ export class BotMemoryStore {
       trigger_id: string | null;
       status: string;
       summary: string;
+      delivery: string | null;
+      fallback_reason: string | null;
       task_id: string | null;
       created_at: string;
     }>;
 
-    return rows.map((row) => ({
-      runId: row.run_id,
-      botId: row.bot_id,
-      source: row.source as BotTriggerSource,
-      triggerId: row.trigger_id,
-      status: row.status as BotTriggerRunStatus,
-      summary: row.summary,
-      ...(row.task_id ? { taskId: row.task_id } : {}),
-      createdAt: row.created_at,
-    }));
+    return rows.map((row) => {
+      const delivery = parseTriggerRunDelivery(row.delivery);
+      return {
+        runId: row.run_id,
+        botId: row.bot_id,
+        source: row.source as BotTriggerSource,
+        triggerId: row.trigger_id,
+        status: row.status as BotTriggerRunStatus,
+        summary: row.summary,
+        ...(delivery ? { delivery } : {}),
+        ...(row.fallback_reason ? { fallbackReason: row.fallback_reason } : {}),
+        ...(row.task_id ? { taskId: row.task_id } : {}),
+        createdAt: row.created_at,
+      };
+    });
   }
 
   indexMemoryDoc(botId: string, relPath: string, content: string, updatedAt: string): void {

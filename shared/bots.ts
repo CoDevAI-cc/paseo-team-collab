@@ -347,6 +347,9 @@ export const BotTriggerRunStatusSchema = z.enum([
 ]);
 export type BotTriggerRunStatus = z.infer<typeof BotTriggerRunStatusSchema>;
 
+export const BotTriggerRunDeliverySchema = z.enum(["dedicated", "primary_fallback"]);
+export type BotTriggerRunDelivery = z.infer<typeof BotTriggerRunDeliverySchema>;
+
 export const BotTriggerRunRecordSchema = z.object({
   runId: z.string().min(1),
   botId: z.string().min(1),
@@ -354,6 +357,8 @@ export const BotTriggerRunRecordSchema = z.object({
   triggerId: z.string().nullable().default(null),
   status: BotTriggerRunStatusSchema,
   summary: z.string().max(400),
+  delivery: BotTriggerRunDeliverySchema.optional(),
+  fallbackReason: z.string().max(400).optional(),
   taskId: z.string().nullable().catch(null).optional(),
   createdAt: z.string().min(1),
 });
@@ -594,6 +599,8 @@ export const BotInboxActivityItemSchema = z.object({
   kind: BotInboxActivityKindSchema,
   status: z.string(),
   summary: z.string(),
+  delivery: BotTriggerRunDeliverySchema.optional(),
+  fallbackReason: z.string().max(400).optional(),
   at: z.string(),
   threadId: z.string().nullable().default(null),
   triggerRunId: z.string().nullable().default(null),

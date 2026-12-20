@@ -809,4 +809,102 @@ describe("BotStore and BotMemoryStore", () => {
       fs.rmSync(migDir, { recursive: true, force: true });
     }
   });
+
+  it("persists trigger run delivery and fallbackReason and migrates legacy bot_trigger_runs without bumping user_version", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-trigger-delivery-"));
+    try {
+      const store = new BotStore({ dataDir: dir });
+      fs.mkdirSync(store.botsRootDir, { recursive: true });
+      const dbPath = path.join(store.botsRootDir, "bots.sqlite");
+      const rawDb = new DatabaseSync(dbPath);
+      rawDb.exec(`
+        CREATE TABLE bot_trigger_runs (
+          run_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          source TEXT NOT NULL,
+          trigger_id TEXT,
+          status TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          task_id TEXT,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO bot_trigger_runs (
+          run_id, bot_id, source, trigger_id, status, summary, task_id, created_at
+        ) VALUES (
+          'run_legacy_1', 'bot-deliv', 'schedule', 'daily', 'queued',
+          'Legacy run', NULL, '2026-12-19T08:00:00.000Z'
+        );
+        PRAGMA user_version = 6;
+      `);
+      rawDb.close();
+
+      const mem = new BotMemoryStore(store);
+
+      const colsDb = new DatabaseSync(dbPath);
+      const cols = colsDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{
+        name: string;
+      }>;
+      colsDb.close();
+      expect(cols.map((c) => c.name)).toEqual(
+        expect.arrayContaining(["delivery", "fallback_reason"]),
+      );
+
+      const verDb = new DatabaseSync(dbPath);
+      expect(
+        (verDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(6);
+      verDb.close();
+
+      mem.recordTriggerRun({
+        runId: "run_dedicated_1",
+        botId: "bot-deliv",
+        source: "schedule",
+        triggerId: "daily",
+        status: "queued",
+        summary: "Dedicated run",
+        delivery: "dedicated",
+        createdAt: "2026-12-19T09:00:00.000Z",
+      });
+      mem.recordTriggerRun({
+        runId: "run_fallback_1",
+        botId: "bot-deliv",
+        source: "schedule",
+        triggerId: "daily",
+        status: "queued",
+        summary: "Fallback run",
+        delivery: "primary_fallback",
+        fallbackReason: "Spawn timed out",
+        createdAt: "2026-12-19T10:00:00.000Z",
+      });
+
+      const listed = mem.listTriggerRuns("bot-deliv", 10);
+      const byId = new Map(listed.map((r) => [r.runId, r]));
+
+      expect(byId.get("run_legacy_1")?.delivery).toBeUndefined();
+      expect(byId.get("run_legacy_1")?.fallbackReason).toBeUndefined();
+      expect("delivery" in byId.get("run_legacy_1")!).toBe(false);
+      expect("fallbackReason" in byId.get("run_legacy_1")!).toBe(false);
+
+      expect(byId.get("run_dedicated_1")?.delivery).toBe("dedicated");
+      expect(byId.get("run_dedicated_1")?.fallbackReason).toBeUndefined();
+
+      expect(byId.get("run_fallback_1")?.delivery).toBe("primary_fallback");
+      expect(byId.get("run_fallback_1")?.fallbackReason).toBe("Spawn timed out");
+
+      const recent = mem.listRecentTriggerRunsForBots(
+        ["bot-deliv"],
+        "2026-12-19T00:00:00.000Z",
+        10,
+      );
+      const recentById = new Map(recent.map((r) => [r.runId, r]));
+      expect(recentById.get("run_legacy_1")?.delivery).toBeUndefined();
+      expect(recentById.get("run_dedicated_1")?.delivery).toBe("dedicated");
+      expect(recentById.get("run_fallback_1")?.delivery).toBe("primary_fallback");
+      expect(recentById.get("run_fallback_1")?.fallbackReason).toBe("Spawn timed out");
+
+      mem.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
