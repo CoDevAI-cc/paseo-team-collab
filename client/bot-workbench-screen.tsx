@@ -19,6 +19,7 @@ import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { Icon, Loading, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   BOT_CANONICAL_INSPECTOR_TABS,
+  isBotFrontstageVisible,
   makeBotDockKey,
   normalizeBotInspectorTab,
   pickPrimaryBotThreadId,
@@ -231,6 +232,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const [threadBusy, setThreadBusy] = useState(false);
   const [draftMessage, setDraftMessage] = useState("");
   const [sending, setSending] = useState(false);
+  const [unhiding, setUnhiding] = useState(false);
   const [refreshSeq, setRefreshSeq] = useState(0);
   const [hostProviders, setHostProviders] = useState<HostProviderOption[]>([]);
 
@@ -1315,8 +1317,84 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     setMobileTab("runtime");
   };
 
+  const handleUnhideBot = async () => {
+    if (unhiding || !hostEntry?.updateBot || !summary || !brain?.canEdit) {
+      return;
+    }
+    if (!effectiveActorMemberId) {
+      toast.error(t("bots.needActorNotice"));
+      return;
+    }
+    const capturedTargetKey = targetKey;
+    setUnhiding(true);
+    try {
+      const res = await hostEntry.updateBot({
+        botId: summary.bot.id,
+        actorMemberId: effectiveActorMemberId,
+        hidden: false,
+      });
+      if (!mountedRef.current || activeTargetKeyRef.current !== capturedTargetKey) {
+        return;
+      }
+      summaryEpochRef.current += 1;
+      loadSeqRef.current += 1;
+      setSummary(res.summary);
+      setBrain((prev) => (prev ? { ...prev, bot: res.summary.bot } : prev));
+      emitTeamBotsChanged();
+      toast.show(t("bots.toastUpdated", { name: res.summary.bot.name }), { variant: "success" });
+    } catch (error) {
+      if (mountedRef.current && activeTargetKeyRef.current === capturedTargetKey) {
+        toast.error(
+          t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+        );
+      }
+    } finally {
+      if (mountedRef.current) {
+        setUnhiding(false);
+      }
+    }
+  };
+
   const renderChatPane = () => (
     <View style={styles.chatPane}>
+      {!isBotFrontstageVisible({ bot }) ? (
+        <View
+          testID="bot-workbench-hidden-banner"
+          style={[
+            styles.archivedBanner,
+            { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+          ]}
+        >
+          <Icon name="Layers" size={12} color={theme.colors.foregroundMuted} />
+          <Text
+            numberOfLines={2}
+            style={{ color: theme.colors.foregroundMuted, fontSize: 11, flex: 1 }}
+          >
+            {t("bots.workbenchHiddenBanner")}
+          </Text>
+          {brain.canEdit && hostEntry?.updateBot ? (
+            <Pressable
+              testID="bot-workbench-unhide-btn"
+              accessibilityRole="button"
+              disabled={unhiding}
+              onPress={() => void handleUnhideBot()}
+              style={[
+                styles.smallPillBtn,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                  opacity: unhiding ? 0.5 : 1,
+                },
+              ]}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                {t("bots.workbenchUnhideAction")}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
       {viewingArchivedThread ? (
         <View
           style={[
