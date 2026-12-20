@@ -127,8 +127,12 @@
   - 通过 `bot_manage_schedule` 配置固定间隔/Cron 定时巡检（含静默时段 `HH:MM` 与可选 IANA `timezone`，如 `"Asia/Shanghai"`；`bot_manage_schedule` 与 `createBot`/`updateBot` RPC 均用 `Intl.DateTimeFormat` 校验合法性，传 `null` 可清空回宿主机默认时区）。静默时段判定与同分钟 Cron 去重均按 `schedule.timezone` 墙钟计算（避免 DST 回拨重叠小时重复触发）；`list` 与 `upsert` 均返回 `effectiveTimezone` 与带偏移的 ISO 8601 `nextRunAt`（`cron` 复用缓存格式化器并按字段跳步扫描最多 366 天，支持月级 Cron 与 DST 切换周；`interval` 为 `lastTriggerAt + intervalMinutes`，未触发过为 `null`）。
   - **定时运行结算通知**：在 Triggers 定时任务面板（切换 Bot 时自动重置编辑草稿）或通过 `bot_manage_schedule` 选择通知成员（`notifyMemberIds`，最多 20 名已启用成员；个人 Bot 仅限通知所有者）与级别（`info` / `warning` / `urgent`）。仅定时触发（`source: "schedule"`）在进入终态（`completed` / `failed` / `needs_input` / `canceled`）后，复用 `BotNotifier.notifyTeammates()` 站内原生通知与声音告警通道发送通知（不触发外发 Webhook），按 `runId` 去重并保留线程引用；手动运行与 `waiting_permission` 状态不发通知。
   - **专属线程回落提示**：当 `threadMode: "dedicated"` 的定时任务创建专属线程失败（或宿主仅返回主线程）时，会回落到主线程执行，并在 `[Scheduled: <name>]` 或 `[Manual Run · <name>]` 标签后追加 `[FALLBACK · ...]` 说明以保证结算识别准确；派发成功后向 Bot 所有者发送一条 `warning` 告警（告警失败不影响主流程）。Recent Runs 与 `InboxSheet` 会显示 **回落主线程** 徽标（`bots.deliveryPrimaryFallback`），Web 悬停 `title` tooltip 或 iOS/Android `accessibilityHint` 可查看脱敏后的原因。
+
+    ![定时任务通知成员、通知级别配置与专属线程回落主线程徽标示意](../assets/screenshots/bots-schedule-triggers.png)
+
   - 支持插件事件订阅（`handoff.*`、`triage.live_issue`、`turn.failed`、`turn.pr_created`、`budget.alert`，含冷却与防重入/防递归隔离）。
   - 支持项目作用域白名单（`allowedProjectKeys`）、写工具策略（`confirm` 需人工确认 / `auto`）、日费用上限与每小时自动唤醒上限，超限自动熔断并在工作台提供一键 **恢复运行**。
+
 - **Harness Curator 种子模板（`server/bot-templates/harness-curator/`）**：
   - 启用周级 Harness 评测与提案闭环时，在 `BotDock` 新建团队 Bot（开启 `orchestration`、`ops`、`notify` 工具组；跨 Bot 巡检可保持 `allowedProjectKeys: []`），将 `server/bot-templates/harness-curator/` 下的 `SOUL.md`、`AGENTS.md` 与 `skills/`（含 `trace-diagnosis`、`harness-propose`、`regression-eval` 36 题回归集与 checkers、`pareto-select`）复制到 `<PASEO_HOME>/plugin-data/team-collab/bots/<botId>/`，再通过 `bot_manage_schedule` 配置每周定时巡检即可。
 - **手动切换 Primary、结构化任务清单（`Tasks` Tab）与协同拓扑图（`team-collab-bot-graph`）**：
