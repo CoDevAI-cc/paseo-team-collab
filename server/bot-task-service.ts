@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import {
   BOT_TASK_DRIFT_IDLE_GRACE_MS,
@@ -46,6 +47,10 @@ import {
 import { parseWorkspaceOwnerMetadata, type TeamMemberProfile } from "../shared/settings.js";
 import { BotMemoryStore, type BotDispatchRecord, type BotTaskDbRow } from "./bot-memory.js";
 import { BotStore } from "./bot-store.js";
+
+export function generateBotTaskId(): string {
+  return `tsk_${crypto.randomBytes(8).toString("hex")}`;
+}
 
 type PaseoApi =
   | PluginHookContext["paseo"]
@@ -214,17 +219,20 @@ export class BotTaskService {
     targetBotId?: string | null;
     requestedTaskId?: string | null;
     requestedParentTaskId?: string | null;
-  }): void {
+  }): { spawnsChild: boolean; existingTaskId: string | null } {
     const cleanTaskId = params.requestedTaskId?.trim() || null;
     const cleanParentId = params.requestedParentTaskId?.trim() || null;
     const cleanTargetBotId = params.targetBotId?.trim() || null;
+    let spawnsChild = false;
+    let existingTaskId: string | null = null;
 
     if (cleanTaskId) {
       const found = this.memoryStore.getTask(cleanTaskId);
       if (!found) {
         throw new Error(`Task '${params.requestedTaskId}' not found.`);
       }
-      const spawnsChild = Boolean(
+      existingTaskId = found.taskId;
+      spawnsChild = Boolean(
         cleanTargetBotId && found.ownerBotId !== cleanTargetBotId && !cleanParentId,
       );
       if (spawnsChild) {
@@ -271,6 +279,8 @@ export class BotTaskService {
         throw new Error(`Task tree depth exceeds maximum of ${BOT_TASK_MAX_TREE_DEPTH}`);
       }
     }
+
+    return { spawnsChild, existingTaskId };
   }
 
   notifyDelegationUpdated(
@@ -2360,9 +2370,11 @@ export class BotTaskService {
     taskSummary: string;
     requestedTaskId?: string | null;
     requestedParentTaskId?: string | null;
+    preallocatedTaskId?: string | null;
     paseo?: PaseoApi | null;
   }): Promise<{ taskId: string; autoCreated: boolean; task: BotTaskRecord }> {
     const cleanTaskId = params.requestedTaskId?.trim() || null;
+    const cleanPreallocatedTaskId = params.preallocatedTaskId?.trim() || null;
     let cleanParentId = params.requestedParentTaskId?.trim() || null;
     this.validateDelegationTaskRefs({
       callerBot: params.callerBot,
@@ -2402,6 +2414,7 @@ export class BotTaskService {
         params.taskSummary.replace(/\s+/g, " ").trim().slice(0, 100) ||
         `Delegate to ${params.targetBot.name}`;
       taskRow = this.memoryStore.createTask({
+        ...(cleanPreallocatedTaskId ? { taskId: cleanPreallocatedTaskId } : {}),
         parentTaskId: cleanParentId,
         title: cleanTitle,
         summary: params.taskSummary.slice(0, 2000),

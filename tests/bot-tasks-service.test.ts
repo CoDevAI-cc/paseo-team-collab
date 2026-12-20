@@ -1460,6 +1460,68 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
     expect(cancelledRows.totalCount).toBe(205);
   });
 
+  it("returns spawnsChild/existingTaskId from validateDelegationTaskRefs and honors preallocatedTaskId in ensureTaskForDelegation", async () => {
+    const fakePaseo = { agents: { list: async () => ({ entries: [] }) } };
+    const parent = memoryStore.createTask({
+      title: "Parent task owned by teamBot",
+      ownerBotId: teamBot.id,
+      requesterKind: "bot",
+      requesterId: `bot:${teamBot.id}`,
+    });
+
+    const sameOwnerRef = taskService.validateDelegationTaskRefs({
+      callerBot: teamBot,
+      actorMemberId: "alice",
+      targetBotId: teamBot.id,
+      requestedTaskId: parent.taskId,
+    });
+    expect(sameOwnerRef).toEqual({ spawnsChild: false, existingTaskId: parent.taskId });
+
+    const crossBotRef = taskService.validateDelegationTaskRefs({
+      callerBot: teamBot,
+      actorMemberId: "alice",
+      targetBotId: secBot.id,
+      requestedTaskId: parent.taskId,
+    });
+    expect(crossBotRef).toEqual({ spawnsChild: true, existingTaskId: parent.taskId });
+
+    const freshPreallocated = "tsk_1122334455667788";
+    const freshOut = await taskService.ensureTaskForDelegation({
+      callerBot: teamBot,
+      callerAgentId: "ag_conductor",
+      targetBot: secBot,
+      targetThreadId: "thr_del_tsk_fresh",
+      targetAgentId: "ag_sec_fresh",
+      delegationId: "del_pre_1",
+      actorMemberId: "alice",
+      taskSummary: "Fresh preallocated task",
+      preallocatedTaskId: freshPreallocated,
+      paseo: fakePaseo as never,
+    });
+    expect(freshOut.taskId).toBe(freshPreallocated);
+    expect(freshOut.autoCreated).toBe(true);
+    expect(memoryStore.getTask(freshPreallocated)?.ownerBotId).toBe(secBot.id);
+
+    const childPreallocated = "tsk_8877665544332211";
+    const childOut = await taskService.ensureTaskForDelegation({
+      callerBot: teamBot,
+      callerAgentId: "ag_conductor",
+      targetBot: secBot,
+      targetThreadId: "thr_del_tsk_child",
+      targetAgentId: "ag_sec_child",
+      delegationId: "del_pre_2",
+      actorMemberId: "alice",
+      taskSummary: "Child preallocated task",
+      requestedTaskId: parent.taskId,
+      preallocatedTaskId: childPreallocated,
+      paseo: fakePaseo as never,
+    });
+    expect(childOut.taskId).toBe(childPreallocated);
+    expect(childOut.autoCreated).toBe(true);
+    expect(childOut.task.parentTaskId).toBe(parent.taskId);
+    expect(childOut.task.ownerBotId).toBe(secBot.id);
+  });
+
   it("hardens pickTaskIdFromMetaAndLabels with metadata priority, quoted label keys, and BotTaskIdSchema validation", () => {
     expect(typeof pickTaskIdFromMetaAndLabels).toBe("function");
     expect(
