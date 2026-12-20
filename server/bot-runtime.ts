@@ -352,12 +352,12 @@ export function formatScheduleFallbackReason(err: unknown): string {
     "",
   );
   const cleaned = redactSecrets(withoutStack)
-    .replace(/file:\/\/\/[^\s'"`()\[\]{},;<>]+/gi, "<path>")
+    .replace(/file:\/\/\/[^\s'"`()[\]{},;<>]+/gi, "<path>")
     .replace(
-      /(?<=^|[\s'"`(\[=,:])(?:[A-Za-z]:[\\/]|\\\\[A-Za-z0-9._-]+\\)[^\s'"`()\[\]{},;<>:]+/g,
+      /(?<=^|[\s'"`([=,:])(?:[A-Za-z]:[\\/]|\\\\[A-Za-z0-9._-]+\\)[^\s'"`()[\]{},;<>:]+/g,
       "<path>",
     )
-    .replace(/(?<=^|[\s'"`(\[=,:])(?:~\/|\/(?:[A-Za-z0-9._~@+-]+\/)+)[A-Za-z0-9._~@+-]*/g, "<path>")
+    .replace(/(?<=^|[\s'"`([=,:])(?:~\/|\/(?:[A-Za-z0-9._~@+-]+\/)+)[A-Za-z0-9._~@+-]*/g, "<path>")
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) {
