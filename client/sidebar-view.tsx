@@ -601,10 +601,12 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       setToolbarDropdownTop(null);
       return;
     }
+    const targetDropdown = openDropdown;
+    setToolbarDropdownTop(null);
     let triggerNode: unknown = null;
-    if (openDropdown === "perspective") {
+    if (targetDropdown === "perspective") {
       triggerNode = perspectiveTriggerNodeRef.current;
-    } else if (openDropdown === "viewOptions") {
+    } else if (targetDropdown === "viewOptions") {
       triggerNode = viewOptionsTriggerNodeRef.current;
     } else {
       triggerNode = soundTriggerNodeRef.current;
@@ -620,10 +622,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     let cancelled = false;
     try {
       measureTrigger((_tx, ty, _tw, th) => {
-        if (cancelled) return;
+        if (cancelled || latestMenuStateRef.current.openDropdown !== targetDropdown) return;
         try {
           measureRoot((_rx, ry, _rw, rh) => {
-            if (cancelled) return;
+            if (cancelled || latestMenuStateRef.current.openDropdown !== targetDropdown) return;
             if (rh > 0 && th > 0) {
               setToolbarDropdownTop(
                 computeToolbarDropdownTop({
@@ -638,7 +640,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             }
           });
         } catch {
-          if (!cancelled) {
+          if (!cancelled && latestMenuStateRef.current.openDropdown === targetDropdown) {
             setToolbarDropdownTop(null);
           }
         }
@@ -4528,7 +4530,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       </ScrollView>
 
       {/* Floating jump pills: back to the active or latest workspace when it is out of view */}
-      {!activeRowMenuKey && (showActivePill || showLatestPill) ? (
+      {!hasDismissibleFloatingMenu && (showActivePill || showLatestPill) ? (
         <JumpPills>
           {showActivePill ? (
             <JumpPill
@@ -4555,8 +4557,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         </JumpPills>
       ) : null}
 
-      {/* Shared Overlay Dismiss Backdrop (structurally above content, below overlay layer) */}
-      {hasDismissibleFloatingMenu ? (
+      {/* Shared Native Overlay Dismiss Backdrop (web uses subscribeWebOverlayDismiss) */}
+      {Platform.OS !== "web" && hasDismissibleFloatingMenu ? (
         <Pressable
           testID="sidebar-overlay-backdrop"
           accessible={false}
@@ -4567,7 +4569,11 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
 
       {/* Root Structural Overlay Layer (last non-Modal child for native & web hit-testing) */}
       {hasDismissibleFloatingMenu ? (
-        <View testID="sidebar-overlay-layer" pointerEvents="box-none" style={styles.overlayLayer}>
+        <View
+          testID="sidebar-overlay-layer"
+          pointerEvents="box-none"
+          style={[styles.overlayLayer, Platform.OS === "web" ? styles.overlayLayerWeb : undefined]}
+        >
           {toolbarDropdownOverlayNode}
           {openDropdown === "filter" ? (
             <View
@@ -6862,6 +6868,9 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     left: 0,
+  },
+  overlayLayerWeb: {
+    zIndex: 50,
   },
   overlayFilterSlot: {
     position: "absolute",
