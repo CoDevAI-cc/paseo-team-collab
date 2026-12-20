@@ -10,6 +10,7 @@ import {
   type BotTaskDeliverable,
   type BotTaskDeliverableInput,
   type BotTaskDeliverableKind,
+  type BotTaskLingeringAgent,
   type BotTaskPriority,
   type BotTaskRecord,
   type BotTaskStatus,
@@ -34,7 +35,10 @@ export interface BotTaskEditorModalProps {
   threads?: readonly BotThreadSummary[];
   archivedThreads?: readonly BotThreadSummary[];
   sourceThreadId?: string | null;
-  onSaved?(task: BotTaskRecord, meta?: { dispatchedThreadId?: string | null }): void;
+  onSaved?(
+    task: BotTaskRecord,
+    meta?: { dispatchedThreadId?: string | null; lingeringAgents?: BotTaskLingeringAgent[] },
+  ): void;
 }
 
 interface InitialAdvancedDraft {
@@ -439,12 +443,19 @@ export function BotTaskEditorModal({
         const res = await hostEntry.updateBotTask(patch);
         if (isStale()) {
           if (mountedRef.current) {
-            onSaved?.(res.task);
+            onSaved?.(res.task, { lingeringAgents: res.lingeringAgents });
           }
           return;
         }
-        toast.show(t("bots.tasksToastSaved"), { variant: "success" });
-        onSaved?.(res.task);
+        if (res.lingeringAgents && res.lingeringAgents.length > 0) {
+          toast.show(
+            t("bots.tasksToastSavedWithLingering", { count: res.lingeringAgents.length }),
+            { variant: "warning" },
+          );
+        } else {
+          toast.show(t("bots.tasksToastSaved"), { variant: "success" });
+        }
+        onSaved?.(res.task, { lingeringAgents: res.lingeringAgents });
         onOpenChange(false);
         return;
       }

@@ -3,9 +3,11 @@ import { z } from "zod";
 import {
   BotEventKindSchema,
   BotGuardrailsSchema,
+  DEFAULT_BOT_GUARDRAILS,
   computeThreadAutoArchiveAt,
   DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   DEFAULT_BOT_WORKBENCH_UI_PREFERENCES,
+  isBotWithinQuietHours,
   DEFAULT_DEVICE_SOUND_PREFERENCES,
   DEFAULT_HOST_NAMING_SETTINGS,
   DEFAULT_HOST_SOUND_ALERT_SETTINGS,
@@ -70,6 +72,7 @@ describe("persisted settings schemas & evolution guards", () => {
       defaultMemberId: "alice",
       groupBy: "owner",
       sortBy: "recent",
+      sortDirection: "asc",
       titleLines: 1,
       densityMode: "standard",
       labelLimit: "2",
@@ -287,6 +290,7 @@ describe("persisted settings schemas & evolution guards", () => {
       defaultMemberId: null,
       groupBy: "project",
       sortBy: "recent",
+      sortDirection: "asc",
       titleLines: 1,
       pinnedKeys: [],
       pinnedOrder: [],
@@ -729,6 +733,93 @@ describe("persisted settings schemas & evolution guards", () => {
     expect(parsedBots.bots[0]?.planGateEnabled).toBe(true);
     expect(BotEventKindSchema.safeParse("handoff.claim").success).toBe(true);
     expect(BotEventKindSchema.safeParse("permission.waiting").success).toBe(true);
+    expect(
+      SidebarDevicePreferencesSchema.parse({
+        groupBy: "status",
+        sortBy: "name",
+      }).sortDirection,
+    ).toBe("asc");
+    expect(
+      SidebarDevicePreferencesSchema.parse({
+        sortDirection: "desc",
+      }).sortDirection,
+    ).toBe("desc");
+    expect(
+      SidebarDevicePreferencesSchema.parse({
+        sortDirection: "random",
+      }).sortDirection,
+    ).toBe("asc");
+  });
+
+  it("parses BotGuardrailsSchema reconcile and quietHours fields with safe fallbacks", () => {
+    expect(BotGuardrailsSchema.parse({})).toEqual(DEFAULT_BOT_GUARDRAILS);
+    expect(DEFAULT_BOT_GUARDRAILS.taskReconcileGraceMinutes).toBe(10);
+
+    const disabled = BotGuardrailsSchema.parse({ taskReconcileGraceMinutes: 0 });
+    expect(disabled.taskReconcileGraceMinutes).toBe(0);
+
+    const bad = BotGuardrailsSchema.parse({
+      taskReconcileGraceMinutes: -5,
+      quietHoursStart: "25:99",
+      quietHoursEnd: "08:00",
+    });
+    expect(bad.taskReconcileGraceMinutes).toBe(10);
+    expect(bad.quietHoursStart).toBeUndefined();
+    expect(bad.quietHoursEnd).toBe("08:00");
+
+    const utcLate = new Date("2026-12-14T23:15:00.000Z");
+    const utcNoon = new Date("2026-12-14T12:15:00.000Z");
+    expect(
+      isBotWithinQuietHours(
+        {
+          guardrails: {
+            ...DEFAULT_BOT_GUARDRAILS,
+            quietHoursStart: "22:00",
+            quietHoursEnd: "08:00",
+            quietHoursTimezone: "UTC",
+          },
+          schedules: [],
+        },
+        utcLate,
+      ),
+    ).toBe(true);
+    expect(
+      isBotWithinQuietHours(
+        {
+          guardrails: {
+            ...DEFAULT_BOT_GUARDRAILS,
+            quietHoursStart: "22:00",
+            quietHoursEnd: "08:00",
+            quietHoursTimezone: "UTC",
+          },
+          schedules: [],
+        },
+        utcNoon,
+      ),
+    ).toBe(false);
+    // Falls back to enabled schedule quietHours when bot-level quietHours are unset
+    expect(
+      isBotWithinQuietHours(
+        {
+          guardrails: DEFAULT_BOT_GUARDRAILS,
+          schedules: [
+            {
+              id: "sch-q",
+              name: "Quiet Sched",
+              kind: "interval",
+              intervalMinutes: 60,
+              prompt: "Sweep",
+              threadMode: "dedicated",
+              enabled: true,
+              quietHoursStart: "22:00",
+              quietHoursEnd: "08:00",
+              timezone: "UTC",
+            },
+          ],
+        },
+        utcLate,
+      ),
+    ).toBe(true);
   });
 
   it("supports botThreadTaskAutoArchiveHours at v1 and Bot-level taskAutoArchiveHours override helpers", () => {

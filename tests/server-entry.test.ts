@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { PluginCleanup, PluginRpcContract, SettingsDefinition } from "@getpaseo/plugin";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import contribute from "../index.server.js";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotStore } from "../server/bot-store.js";
@@ -14,10 +14,13 @@ import {
   DEFAULT_TEAM_COLLAB_SETTINGS,
   groupsSettings,
   sidebarDevicePreferencesSettings,
+  TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
   TEAM_COLLAB_BOT_ID_META_KEY,
+  TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
   TEAM_COLLAB_INTERNAL_META_KEY,
   TEAM_COLLAB_INTERNAL_NAMING_VALUE,
   TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
+  TEAM_COLLAB_MODE_GUARD_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
   TEAM_COLLAB_TASK_ID_META_KEY,
   teamCollabBotsTaskGetRpc,
@@ -673,5 +676,342 @@ describe("index.server.ts entry point", () => {
     expect(JSON.parse(hit!.detail ?? "{}")).toMatchObject({
       botThreadTaskAutoArchiveHours: { from: 24, to: 72 },
     });
+  });
+
+  it("enforces unattended child modeId guardrail with native isUnattended priority and zero human false positives", async () => {
+    const mock = createMockServer();
+    teardown = contribute(mock.server, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+
+    const botStore = new BotStore({ dataDir: tmpDir });
+    const memoryStore = new BotMemoryStore(botStore);
+    botStore.upsertBot(
+      makeBotDefinition({
+        id: "auto-guard-bot",
+        ownerMemberId: "alice",
+        primaryAgentId: "ag_auto_guard_pri",
+        provider: "antigravity",
+        guardrails: {
+          dailyBudgetUsd: 5,
+          maxAutoRunsPerHour: 12,
+          eventCooldownSec: 60,
+          writePolicy: "safe-auto",
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce",
+        },
+      }),
+    );
+    botStore.upsertBot(
+      makeBotDefinition({
+        id: "confirm-guard-bot",
+        ownerMemberId: "alice",
+        primaryAgentId: "ag_confirm_guard_pri",
+        provider: "glm-acp-agent",
+        guardrails: {
+          dailyBudgetUsd: 5,
+          maxAutoRunsPerHour: 12,
+          eventCooldownSec: 60,
+          writePolicy: "confirm",
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce",
+        },
+      }),
+    );
+    botStore.upsertBot(
+      makeBotDefinition({
+        id: "block-guard-bot",
+        ownerMemberId: "alice",
+        primaryAgentId: "ag_block_guard_pri",
+        provider: "antigravity",
+        guardrails: {
+          dailyBudgetUsd: 5,
+          maxAutoRunsPerHour: 12,
+          eventCooldownSec: 60,
+          writePolicy: "auto",
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "block",
+        },
+      }),
+    );
+    memoryStore.upsertThread({
+      threadId: "thr_auto_guard",
+      botId: "auto-guard-bot",
+      agentId: "ag_auto_guard_pri",
+      title: "Auto Primary",
+      isPrimary: true,
+      kind: "human",
+      createdByMemberId: "alice",
+      createdAt: "2026-12-15T10:00:00.000Z",
+      lastActivityAt: "2026-12-15T10:00:00.000Z",
+    });
+    memoryStore.close();
+
+    const beforeHook = mock.registeredHooks.get("agent.create.before")?.[0];
+    expect(beforeHook).toBeTypeOf("function");
+
+    const ctxWithProviders = {
+      paseo: {
+        providers: {
+          snapshot: async () => ({
+            entries: [
+              {
+                provider: "antigravity",
+                enabled: true,
+                status: "ready",
+                defaultModeId: "auto",
+                modes: [
+                  { id: "plan", isUnattended: false },
+                  { id: "auto", isUnattended: false },
+                  { id: "full-access", isUnattended: true },
+                ],
+              },
+              {
+                provider: "glm-acp-agent",
+                enabled: true,
+                status: "ready",
+                defaultModeId: "default",
+                modes: [{ id: "default" }, { id: "accept_edits" }],
+              },
+              {
+                provider: "codex",
+                enabled: true,
+                status: "ready",
+                defaultModeId: "default",
+                modes: [{ id: "default" }, { id: "auto-review" }],
+              },
+              {
+                provider: "opencode",
+                enabled: true,
+                status: "ready",
+                defaultModeId: "plan",
+                modes: [{ id: "plan" }, { id: "full" }],
+              },
+              {
+                provider: "pi",
+                enabled: true,
+                status: "ready",
+                modes: [],
+              },
+            ],
+          }),
+        },
+        workspaces: {
+          ref: () => ({
+            refresh: async () => ({
+              id: "ws-human",
+              metadata: { [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: "auto-guard-bot" },
+            }),
+            current: () => ({
+              id: "ws-human",
+              metadata: { [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: "auto-guard-bot" },
+            }),
+          }),
+        },
+      },
+    };
+
+    // 1. antigravity: prefers native isUnattended=true ("full-access") over "auto" (isUnattended=false) even on missing modeId
+    const agCoerced = (await beforeHook!(
+      {
+        request: {
+          config: { provider: "antigravity/gemini-4-hydrogen", cwd: tmpDir },
+          background: true,
+          parentAgentId: "ag_auto_guard_pri",
+          metadata: {},
+          labels: { [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_mode_1" },
+        },
+      },
+      ctxWithProviders,
+    )) as { config?: { modeId?: string }; metadata?: Record<string, unknown> } | undefined;
+    expect(agCoerced?.config?.modeId).toBe("full-access");
+    expect(agCoerced?.metadata?.[TEAM_COLLAB_TASK_ID_META_KEY]).toBe("tsk_mode_1");
+    expect(String(agCoerced?.metadata?.[TEAM_COLLAB_MODE_GUARD_META_KEY] ?? "")).toContain(
+      '"to":"full-access"',
+    );
+
+    // 2. Fallback providers without isUnattended: glm-acp-agent, codex, opencode coerce cleanly
+    const glmRes = (await beforeHook!(
+      {
+        request: {
+          config: { provider: "glm-acp-agent", cwd: tmpDir },
+          background: true,
+          parentAgentId: "ag_auto_guard_pri",
+          metadata: {},
+        },
+      },
+      ctxWithProviders,
+    )) as { config?: { modeId?: string } } | undefined;
+    expect(glmRes?.config?.modeId).toBe("accept_edits");
+
+    const codexRes = (await beforeHook!(
+      {
+        request: {
+          config: { provider: "codex", modeId: "default", cwd: tmpDir },
+          background: true,
+          parentAgentId: "ag_auto_guard_pri",
+          metadata: {},
+        },
+      },
+      ctxWithProviders,
+    )) as { config?: { modeId?: string } } | undefined;
+    expect(codexRes?.config?.modeId).toBe("auto-review");
+
+    const ocRes = (await beforeHook!(
+      {
+        request: {
+          config: { provider: "opencode", modeId: "plan", cwd: tmpDir },
+          background: true,
+          parentAgentId: "ag_auto_guard_pri",
+          metadata: {},
+        },
+      },
+      ctxWithProviders,
+    )) as { config?: { modeId?: string } } | undefined;
+    expect(ocRes?.config?.modeId).toBe("full");
+
+    // 3. pi (modes: []) NEVER injects modeId
+    const piRes = await beforeHook!(
+      {
+        request: {
+          config: { provider: "pi", cwd: tmpDir },
+          background: true,
+          parentAgentId: "ag_auto_guard_pri",
+          metadata: {},
+        },
+      },
+      ctxWithProviders,
+    );
+    expect(piRes).toBeUndefined();
+
+    // 4. confirm bot warns only and NEVER elevates modeId
+    const confirmRes = (await beforeHook!(
+      {
+        request: {
+          config: { provider: "glm-acp-agent", modeId: "default", cwd: tmpDir },
+          background: true,
+          parentAgentId: "ag_confirm_guard_pri",
+          metadata: {},
+        },
+      },
+      ctxWithProviders,
+    )) as { config?: { modeId?: string }; metadata?: Record<string, unknown> } | undefined;
+    expect(confirmRes?.config?.modeId).toBe("default");
+    expect(String(confirmRes?.metadata?.[TEAM_COLLAB_MODE_GUARD_META_KEY] ?? "")).toContain(
+      '"action":"warned"',
+    );
+
+    // 5. block mode rejects interactive child creation with explicit error
+    await expect(
+      beforeHook!(
+        {
+          request: {
+            config: { provider: "antigravity", modeId: "plan", cwd: tmpDir },
+            background: true,
+            parentAgentId: "ag_block_guard_pri",
+            metadata: {},
+          },
+        },
+        ctxWithProviders,
+      ),
+    ).rejects.toThrow(/Blocked interactive mode 'plan'/i);
+
+    // 6. Escape hatch passes plan through untouched
+    const overrideRes = await beforeHook!(
+      {
+        request: {
+          config: { provider: "antigravity", modeId: "plan", cwd: tmpDir },
+          background: true,
+          parentAgentId: "ag_block_guard_pri",
+          metadata: {},
+          labels: { [TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY]: "true" },
+        },
+      },
+      ctxWithProviders,
+    );
+    expect(overrideRes).toBeUndefined();
+
+    // 7. Human foreground creation passes through untouched even inside workspace carrying bot metadata
+    const humanRes = (await beforeHook!(
+      {
+        request: {
+          config: { provider: "antigravity", modeId: "plan", cwd: tmpDir },
+          workspaceId: "ws-human",
+          background: false,
+          metadata: {},
+        },
+      },
+      ctxWithProviders,
+    )) as { config?: { modeId?: string }; metadata?: Record<string, unknown> } | undefined;
+    expect(humanRes?.config?.modeId).not.toBe("full-access");
+    expect(humanRes?.metadata?.[TEAM_COLLAB_MODE_GUARD_META_KEY]).toBeUndefined();
+
+    // 8. LOW #6: whitespace config.provider falls back to spawningBot.provider
+    const wsProviderRes = (await beforeHook!(
+      {
+        request: {
+          config: { provider: "   ", cwd: tmpDir },
+          background: true,
+          parentAgentId: "ag_auto_guard_pri",
+          metadata: {},
+        },
+      },
+      ctxWithProviders,
+    )) as { config?: { modeId?: string } } | undefined;
+    expect(wsProviderRes?.config?.modeId).toBe("full-access");
+
+    // 9. LOW #6: agent.create.after suppresses warning when unattendedChildModeGuard === "off"
+    const botStoreOff = new BotStore({ dataDir: tmpDir });
+    botStoreOff.upsertBot(
+      makeBotDefinition({
+        id: "off-guard-bot",
+        ownerMemberId: "alice",
+        primaryAgentId: "ag_off_guard_pri",
+        provider: "antigravity",
+        guardrails: {
+          dailyBudgetUsd: 5,
+          maxAutoRunsPerHour: 12,
+          eventCooldownSec: 60,
+          writePolicy: "safe-auto",
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "off",
+        },
+      }),
+    );
+    const afterHook = mock.registeredHooks.get("agent.create.after")?.[0];
+    expect(afterHook).toBeTypeOf("function");
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await afterHook!(
+        {
+          agent: {
+            id: "ag_off_child",
+            workspaceId: "ws-off",
+            parentAgentId: "ag_off_guard_pri",
+            provider: "antigravity",
+            cwd: tmpDir,
+            title: "Off Child",
+            background: true,
+            metadata: {},
+            currentModeId: "plan",
+          },
+        },
+        ctxWithProviders,
+      );
+      expect(
+        warnSpy.mock.calls.some((args) =>
+          String(args[0] ?? "").includes("Unattended child agent 'ag_off_child'"),
+        ),
+      ).toBe(false);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

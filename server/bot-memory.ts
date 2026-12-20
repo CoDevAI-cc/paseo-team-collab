@@ -205,6 +205,8 @@ export interface BotTaskDbRow {
   completedAt: string | null;
   createdAt: string;
   updatedAt: string;
+  lastReconcileFingerprint?: string | null;
+  lastReconcileNudgedAt?: string | null;
 }
 
 export interface BotTaskCreateDbInput {
@@ -467,7 +469,7 @@ function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefine
   return undefined;
 }
 
-const BOT_MEMORY_SCHEMA_VERSION = 8;
+const BOT_MEMORY_SCHEMA_VERSION = 9;
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -644,7 +646,9 @@ export class BotMemoryStore {
         started_at TEXT,
         completed_at TEXT,
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        last_reconcile_fingerprint TEXT,
+        last_reconcile_nudged_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_bot_tasks_owner_status
         ON bot_tasks(owner_bot_id, status, updated_at DESC);
@@ -677,6 +681,7 @@ export class BotMemoryStore {
         relation TEXT NOT NULL DEFAULT 'executes',
         label TEXT,
         created_at TEXT NOT NULL,
+        last_terminal_at TEXT,
         UNIQUE(task_id, kind, target_id)
       );
       CREATE INDEX IF NOT EXISTS idx_bot_task_links_task
@@ -906,6 +911,30 @@ export class BotMemoryStore {
         ON bot_memory_docs(bot_id, scope, owner_member_id, updated_at DESC);
     `);
 
+    const existingTaskCols = new Set(
+      (this.db.prepare(`PRAGMA table_info(bot_tasks)`).all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    let addedReconcileCols = false;
+    if (!existingTaskCols.has("last_reconcile_fingerprint")) {
+      this.db.exec(`ALTER TABLE bot_tasks ADD COLUMN last_reconcile_fingerprint TEXT`);
+      addedReconcileCols = true;
+    }
+    if (!existingTaskCols.has("last_reconcile_nudged_at")) {
+      this.db.exec(`ALTER TABLE bot_tasks ADD COLUMN last_reconcile_nudged_at TEXT`);
+      addedReconcileCols = true;
+    }
+    const existingTaskLinkCols = new Set(
+      (this.db.prepare(`PRAGMA table_info(bot_task_links)`).all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (!existingTaskLinkCols.has("last_terminal_at")) {
+      this.db.exec(`ALTER TABLE bot_task_links ADD COLUMN last_terminal_at TEXT`);
+      addedReconcileCols = true;
+    }
+
     const userVersionRow = this.db.prepare(`PRAGMA user_version`).get() as
       | { user_version?: number }
       | undefined;
@@ -915,6 +944,7 @@ export class BotMemoryStore {
       addedKindCol ||
       addedMemDocScope ||
       addedTaskCols ||
+      addedReconcileCols ||
       addedScheduleSettlementCols ||
       currentUserVersion < BOT_MEMORY_SCHEMA_VERSION
     ) {
@@ -3932,6 +3962,10 @@ export class BotMemoryStore {
       completedAt: typeof row.completed_at === "string" ? row.completed_at : null,
       createdAt: String(row.created_at ?? ""),
       updatedAt: String(row.updated_at ?? ""),
+      lastReconcileFingerprint:
+        typeof row.last_reconcile_fingerprint === "string" ? row.last_reconcile_fingerprint : null,
+      lastReconcileNudgedAt:
+        typeof row.last_reconcile_nudged_at === "string" ? row.last_reconcile_nudged_at : null,
     };
   }
 
@@ -4124,6 +4158,7 @@ export class BotMemoryStore {
       relation,
       label: typeof row.label === "string" ? row.label : null,
       createdAt: String(row.created_at ?? ""),
+      ...(typeof row.last_terminal_at === "string" ? { lastTerminalAt: row.last_terminal_at } : {}),
     };
   }
 
@@ -4470,6 +4505,8 @@ export class BotMemoryStore {
       done: 0,
       cancelled: 0,
       driftAlert: 0,
+      pendingConfirm: 0,
+      waitingPermission: 0,
     };
     if (this.closed || ownerBotIds.length === 0) return counts;
     const placeholders = ownerBotIds.map(() => "?").join(", ");
@@ -4503,6 +4540,41 @@ export class BotMemoryStore {
       }
     }
     return counts;
+  }
+
+  listActiveTasksWithExecLinksForBots(
+    ownerBotIds: readonly string[],
+    limit = 200,
+    offset = 0,
+  ): { rows: BotTaskDbRow[]; hasMore: boolean } {
+    if (this.closed || ownerBotIds.length === 0) {
+      return { rows: [], hasMore: false };
+    }
+    const placeholders = ownerBotIds.map(() => "?").join(", ");
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const safeOffset = Math.max(0, Math.floor(offset));
+    const rows = this.db
+      .prepare(
+        `SELECT t.*
+         FROM bot_tasks t
+         WHERE t.owner_bot_id IN (${placeholders})
+           AND t.status IN ('pending', 'in_progress', 'waiting', 'blocked')
+           AND EXISTS (
+             SELECT 1
+             FROM bot_task_links l
+             WHERE l.task_id = t.task_id
+               AND l.relation IN ('executes', 'delegates')
+               AND l.kind IN ('agent', 'dispatch', 'delegation')
+           )
+         ORDER BY t.updated_at DESC, t.task_id ASC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...ownerBotIds, safeLimit + 1, safeOffset) as Record<string, unknown>[];
+    const hasMore = rows.length > safeLimit;
+    return {
+      rows: rows.slice(0, safeLimit).map((r) => this.mapBotTaskRow(r)),
+      hasMore,
+    };
   }
 
   countActiveTasksByBotIds(ownerBotIds: readonly string[]): Map<string, number> {
@@ -4958,6 +5030,49 @@ export class BotMemoryStore {
       )
       .all(kind, targetId.trim()) as Array<{ task_id: string }>;
     return rows.map((r) => r.task_id);
+  }
+
+  markTaskLinksTerminalAt(kind: BotTaskLinkKind, targetId: string, terminalAtIso: string): number {
+    if (this.closed || !targetId.trim() || !terminalAtIso.trim()) return 0;
+    const res = this.db
+      .prepare(`UPDATE bot_task_links SET last_terminal_at = ? WHERE kind = ? AND target_id = ?`)
+      .run(terminalAtIso.trim(), kind, targetId.trim());
+    return Number(res.changes ?? 0);
+  }
+
+  claimTaskReconcileNudge(taskId: string, fingerprint: string, nowIso: string): boolean {
+    if (this.closed || !taskId.trim() || !fingerprint.trim()) return false;
+    const res = this.db
+      .prepare(
+        `UPDATE bot_tasks
+         SET last_reconcile_fingerprint = ?,
+             last_reconcile_nudged_at = ?
+         WHERE task_id = ?
+           AND status = 'in_progress'
+           AND (last_reconcile_fingerprint IS NULL OR last_reconcile_fingerprint != ?)`,
+      )
+      .run(fingerprint.trim(), nowIso.trim(), taskId.trim(), fingerprint.trim());
+    return Number(res.changes ?? 0) === 1;
+  }
+
+  appendTaskEvent(input: {
+    taskId: string;
+    eventKind: BotTaskEventKind;
+    actorKind: BotTaskActorKind;
+    actorId?: string | null;
+    fromStatus?: BotTaskStatus | null;
+    toStatus?: BotTaskStatus | null;
+    fromBotId?: string | null;
+    toBotId?: string | null;
+    summary: string;
+    detailJson?: string | null;
+    createdAt?: string;
+  }): BotTaskEvent | null {
+    if (this.closed || !input.taskId.trim()) return null;
+    return this.insertTaskEventInner({
+      ...input,
+      createdAt: input.createdAt?.trim() || new Date().toISOString(),
+    });
   }
 
   listTaskDeliverables(taskId: string): BotTaskDeliverable[] {
@@ -5468,7 +5583,7 @@ export function buildBotPromptInstructions(params: {
     [
       "[Bot Tooling Conventions]",
       "- Structured tasks (bot_task_*): NEVER create tasks for single-turn Q&A, status checks, or simple confirmations. DO create/update tasks with bot_task_create and bot_task_update for multi-step work, deliverables (PR/commit/files/OpenSpec), workspace dispatches, and cross-bot delegations.",
-      '- Dispatching agents: For routine restricted-workspace dispatches, prefer bot_dispatch_agent (auto-creates/links taskId cleanly within allowedProjectKeys). When operating guidelines require Paseo native create_agent (e.g. explicit foreground background=false or custom provider/mode), call bot_task_create first and pass labels["team-collab.task-id"] = "<taskId>" (if omitted, the runtime hook auto-backfills a task).',
+      '- Dispatching agents: For routine restricted-workspace dispatches, prefer bot_dispatch_agent (auto-creates/links taskId cleanly within allowedProjectKeys). When operating guidelines require Paseo native create_agent (e.g. explicit foreground background=false or custom provider/mode), call bot_task_create first and pass labels["team-collab.task-id"] = "<taskId>" (if omitted, the runtime hook auto-backfills a task). Do not pass interactive modes (plan/default) on unattended child agents unless human confirmation is explicitly required (set labels["team-collab.allow-interactive-mode"] = "true").',
       "- Recurring schedules/cron/reminders: ALWAYS use bot_manage_schedule (when available) instead of Paseo create_heartbeat/create_schedule so schedules run in isolated threads, stay visible in Bot Workbench, and obey budget, quiet-hours, and rate-limit guardrails.",
       "- Credentials hygiene: NEVER print plaintext passwords, temporary/initial passwords, API keys, tokens, or SSH private keys in replies or summaries; instruct the user to set/reset credentials out-of-band or via a protected file/admin UI.",
       "- Workspaces & ownership: ALWAYS use bot_create_workspace / bot_assign_workspace / bot_handoff_workspace (when enabled) instead of manually writing team-collab.* metadata.",

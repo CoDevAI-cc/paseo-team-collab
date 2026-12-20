@@ -617,6 +617,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       defaultMemberId: null,
       groupBy: "owner",
       sortBy: "recent",
+      sortDirection: "asc",
       pinnedKeys: [],
       pinnedOrder: [],
       manualOrder: false,
@@ -1117,6 +1118,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
     let casValues: SidebarDevicePreferences = {
       groupBy: "pr",
       sortBy: "recent",
+      sortDirection: "asc",
       pinnedKeys: [],
       pinnedOrder: [],
       manualOrder: false,

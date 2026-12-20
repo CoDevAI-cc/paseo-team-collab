@@ -36,11 +36,14 @@ import { SecretStore } from "./server/secret-store.js";
 import { SoundAlertHub } from "./server/sound-alert-hub.js";
 import { TriageMonitor } from "./server/triage-monitor.js";
 import { UsageLedger } from "./server/usage-ledger.js";
+import { createProviderModeCapabilitiesReader } from "./shared/bot-model-picker.js";
 import {
   appearanceSettings,
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  evaluateUnattendedChildModeGuard,
   extractDurablePreferenceCandidate,
+  getBotModePermissivenessRank,
   groupsSettings,
   isInternalBotWorkspaceRecord,
   isInternalOptimizerAgentRecord,
@@ -54,6 +57,9 @@ import {
   parseWorkspacePendingTeamMetadata,
   parseWorkspaceSoundOverrideMetadata,
   resolveEffectiveAgentTitle,
+  TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
+  TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
+  TEAM_COLLAB_MODE_GUARD_META_KEY,
   teamBotsSettings,
   teamCollabAuditExportRpc,
   teamCollabAuditQueryRpc,
@@ -947,6 +953,7 @@ export default function contribute(
     botStore,
     memoryStore: botMemoryStore,
     botRuntime,
+    botTaskService,
     usageLedger,
     botNotifier,
     getHostId: () => cachedHostId ?? "local",
@@ -2568,6 +2575,135 @@ export default function contribute(
       invalidateSnapshotCache();
     },
   );
+  const MANAGED_BOT_CHILD_CACHE_MAX = 500;
+  const managedBotChildAgentToBotId = new Map<string, string>();
+  const providerModeCapsReader = createProviderModeCapabilitiesReader();
+
+  const rememberManagedBotChild = (agentId: string | null | undefined, botId: string) => {
+    const cleanAgent = agentId?.trim();
+    const cleanBot = botId.trim();
+    if (!cleanAgent || !cleanBot) return;
+    if (managedBotChildAgentToBotId.has(cleanAgent)) {
+      managedBotChildAgentToBotId.delete(cleanAgent);
+    } else if (managedBotChildAgentToBotId.size >= MANAGED_BOT_CHILD_CACHE_MAX) {
+      const oldest = managedBotChildAgentToBotId.keys().next().value;
+      if (oldest) {
+        managedBotChildAgentToBotId.delete(oldest);
+      }
+    }
+    managedBotChildAgentToBotId.set(cleanAgent, cleanBot);
+  };
+
+  const isAllowInteractiveOverride = (
+    labels: unknown,
+    metadata: Record<string, unknown> | null | undefined,
+  ): boolean => {
+    const isTruthy = (val: unknown): boolean =>
+      val === true || val === "true" || val === "1" || val === 1;
+    if (metadata && isTruthy(metadata[TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY])) {
+      return true;
+    }
+    if (labels && typeof labels === "object") {
+      const rec = labels as Record<string, unknown>;
+      if (
+        isTruthy(rec[TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY]) ||
+        isTruthy(rec[`"${TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY}"`])
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const resolveSpawningManagedBot = (
+    reqRec: Record<string, unknown>,
+    metadata: Record<string, unknown> | null | undefined,
+    paseo: PluginHookContext["paseo"] | null | undefined,
+  ) => {
+    const labels =
+      reqRec.labels && typeof reqRec.labels === "object"
+        ? (reqRec.labels as Record<string, unknown>)
+        : null;
+    const directCandidates: string[] = [];
+    for (const rawId of [
+      reqRec.parentAgentId,
+      reqRec.callerAgentId,
+      labels?.["paseo.parent-agent-id"],
+      labels?.['"paseo.parent-agent-id"'],
+    ]) {
+      if (typeof rawId === "string" && rawId.trim() && !directCandidates.includes(rawId.trim())) {
+        directCandidates.push(rawId.trim());
+      }
+    }
+
+    const resolveDirectBotId = (agentId: string): string | null => {
+      const thr = botMemoryStore.getThreadByAgentId(agentId);
+      if (thr?.botId) {
+        return thr.botId;
+      }
+      const primaryMatch = botStore.listBots().find((b) => b.primaryAgentId === agentId);
+      return primaryMatch?.id ?? null;
+    };
+
+    // Signal A: direct parent is a managed bot thread / primary agent
+    for (const cand of directCandidates) {
+      const botId = resolveDirectBotId(cand);
+      if (botId) {
+        const bot = botStore.getBot(botId);
+        if (bot) return bot;
+      }
+    }
+
+    // Signal B: multi-hop <= 4 via bot_dispatches, managedBotChildAgentToBotId, or live parent chain
+    const queue: Array<{ agentId: string; depth: number }> = directCandidates.map((agentId) => ({
+      agentId,
+      depth: 0,
+    }));
+    const visited = new Set<string>(directCandidates);
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (current.depth >= 4) continue;
+      const directBotId = resolveDirectBotId(current.agentId);
+      if (directBotId) {
+        const bot = botStore.getBot(directBotId);
+        if (bot) return bot;
+      }
+      const cachedBotId = managedBotChildAgentToBotId.get(current.agentId);
+      if (cachedBotId) {
+        const bot = botStore.getBot(cachedBotId);
+        if (bot) return bot;
+      }
+      const dispatch = botMemoryStore
+        .listLatestDispatchesByTargetAgentIds([current.agentId])
+        .get(current.agentId);
+      if (dispatch?.sourceBotId) {
+        const bot = botStore.getBot(dispatch.sourceBotId);
+        if (bot) return bot;
+      }
+      try {
+        const snapCurrent = paseo?.agents?.ref?.(current.agentId)?.current?.() as
+          | { parentAgentId?: unknown }
+          | null
+          | undefined;
+        const snapParent = snapCurrent?.parentAgentId;
+        const nextParent = typeof snapParent === "string" ? snapParent.trim() : "";
+        if (nextParent && !visited.has(nextParent)) {
+          visited.add(nextParent);
+          queue.push({ agentId: nextParent, depth: current.depth + 1 });
+        }
+      } catch {
+        // Ignore unavailable agent handle
+      }
+    }
+
+    // Signal C: explicit bot-origin dispatch metadata (never workspace ownership/history metadata)
+    const metaBotId = metadata?.[TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY];
+    if (typeof metaBotId === "string" && metaBotId.trim()) {
+      return botStore.getBot(metaBotId.trim()) ?? null;
+    }
+    return null;
+  };
+
   const removeAgentCreateBefore = server.addHook("agent.create.before", async (payload, ctx) => {
     capturePaseo(ctx?.paseo);
     const reqRec = payload.request as Record<string, unknown>;
@@ -2592,32 +2728,162 @@ export default function contribute(
       }
       return;
     }
+
+    // Unattended child modeId guardrail runs BEFORE background early return.
+    let effectiveConfig = payload.request.config;
+    let configCoerced = false;
+    let guardMetaPatch: Record<string, string> | null = null;
+    const spawningBot = resolveSpawningManagedBot(
+      reqRec,
+      payload.request.metadata as Record<string, unknown> | null | undefined,
+      ctx?.paseo,
+    );
+    if (spawningBot) {
+      const configRec = (payload.request.config ?? {}) as unknown as Record<string, unknown>;
+      const rawConfigProvider =
+        typeof configRec.provider === "string" ? configRec.provider.trim() : "";
+      const providerSpec = rawConfigProvider || spawningBot.provider?.trim() || "";
+      const requestedModeId = typeof configRec.modeId === "string" ? configRec.modeId : null;
+      const alreadyGuarded = Boolean(
+        payload.request.metadata &&
+        typeof payload.request.metadata === "object" &&
+        (payload.request.metadata as Record<string, unknown>)[TEAM_COLLAB_MODE_GUARD_META_KEY],
+      );
+      if (!alreadyGuarded) {
+        const capabilities = await providerModeCapsReader.get(ctx?.paseo, providerSpec);
+        const guardEval = evaluateUnattendedChildModeGuard({
+          writePolicy: spawningBot.guardrails.writePolicy,
+          guardAction: spawningBot.guardrails.unattendedChildModeGuard ?? "coerce",
+          requestedModeId,
+          capabilities,
+          allowInteractiveOverride: isAllowInteractiveOverride(
+            reqRec.labels,
+            payload.request.metadata as Record<string, unknown> | null | undefined,
+          ),
+        });
+        if (guardEval.outcome === "block") {
+          try {
+            usageLedger.recordAuditEvent({
+              category: "policy_guard",
+              action: "bot.child_mode_guard.blocked",
+              riskLevel: "medium",
+              actorSource: "policy_guard",
+              actorId: `bot:${spawningBot.id}`,
+              workspaceId: payload.request.workspaceId ?? null,
+              summary: `Blocked interactive mode '${guardEval.requestedModeId ?? "default"}' for bot '${spawningBot.id}' child (${guardEval.reason})`,
+            });
+          } catch {
+            // Ignore audit persistence failure
+          }
+          throw new Error(
+            `Blocked interactive mode '${guardEval.requestedModeId ?? "default"}' for unattended child spawned by bot '${spawningBot.id}' (${guardEval.reason}). Supported unattended candidates: ${guardEval.candidates.join(", ") || "none"}. Set labels["${TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY}"]="true" only when human confirmation is required.`,
+          );
+        }
+        if (guardEval.outcome === "coerce" && guardEval.effectiveModeId) {
+          effectiveConfig = {
+            ...payload.request.config,
+            modeId: guardEval.effectiveModeId,
+          };
+          configCoerced = true;
+          guardMetaPatch = {
+            [TEAM_COLLAB_MODE_GUARD_META_KEY]: JSON.stringify({
+              action: "coerced",
+              from: guardEval.requestedModeId ?? "default",
+              to: guardEval.effectiveModeId,
+              botId: spawningBot.id,
+            }),
+          };
+          try {
+            usageLedger.recordAuditEvent({
+              category: "policy_guard",
+              action: "bot.child_mode_guard.coerced",
+              riskLevel: "medium",
+              actorSource: "policy_guard",
+              actorId: `bot:${spawningBot.id}`,
+              workspaceId: payload.request.workspaceId ?? null,
+              summary: `Coerced child mode '${guardEval.requestedModeId ?? "default"}' -> '${guardEval.effectiveModeId}' for bot '${spawningBot.id}'`,
+            });
+          } catch {
+            // Ignore audit persistence failure
+          }
+        } else if (guardEval.outcome === "warn") {
+          console.warn(
+            `[TeamCollab] Unattended child mode warning for bot '${spawningBot.id}': mode='${guardEval.requestedModeId ?? "default"}' (${guardEval.reason})`,
+          );
+          guardMetaPatch = {
+            [TEAM_COLLAB_MODE_GUARD_META_KEY]: JSON.stringify({
+              action: "warned",
+              modeId: guardEval.requestedModeId ?? "default",
+              botId: spawningBot.id,
+            }),
+          };
+          try {
+            usageLedger.recordAuditEvent({
+              category: "policy_guard",
+              action: "bot.child_mode_guard.warned",
+              riskLevel: "medium",
+              actorSource: "policy_guard",
+              actorId: `bot:${spawningBot.id}`,
+              workspaceId: payload.request.workspaceId ?? null,
+              summary: `Warned on interactive child mode '${guardEval.requestedModeId ?? "default"}' for bot '${spawningBot.id}' (${guardEval.reason})`,
+            });
+          } catch {
+            // Ignore audit persistence failure
+          }
+        }
+      }
+    }
+
     const bridgedTaskId = pickTaskIdFromMetaAndLabels(payload.request.metadata, reqRec.labels);
     const rawMetaTaskId =
       payload.request.metadata && typeof payload.request.metadata === "object"
         ? (payload.request.metadata as Record<string, unknown>)[TEAM_COLLAB_TASK_ID_META_KEY]
         : undefined;
     const needsTaskIdBridge = Boolean(bridgedTaskId && rawMetaTaskId !== bridgedTaskId);
+    const mergedExtraMeta: Record<string, string> | null =
+      needsTaskIdBridge || guardMetaPatch
+        ? {
+            ...guardMetaPatch,
+            ...(needsTaskIdBridge && bridgedTaskId
+              ? { [TEAM_COLLAB_TASK_ID_META_KEY]: bridgedTaskId }
+              : {}),
+          }
+        : null;
+
     if (reqRec.background === true) {
-      if (needsTaskIdBridge && bridgedTaskId) {
+      if (configCoerced || mergedExtraMeta) {
         return {
-          config: payload.request.config,
+          config: effectiveConfig,
           ...(payload.request.env ? { env: payload.request.env } : {}),
-          metadata: {
-            ...payload.request.metadata,
-            [TEAM_COLLAB_TASK_ID_META_KEY]: bridgedTaskId,
-          },
+          ...(mergedExtraMeta
+            ? {
+                metadata: {
+                  ...payload.request.metadata,
+                  ...mergedExtraMeta,
+                },
+              }
+            : {}),
         };
       }
       return;
     }
-    const guardResult = await attributionGuard.handleAgentCreateBefore(payload, ctx);
+
+    const payloadForGuards = configCoerced
+      ? {
+          ...payload,
+          request: {
+            ...payload.request,
+            config: effectiveConfig,
+          },
+        }
+      : payload;
+    const guardResult = await attributionGuard.handleAgentCreateBefore(payloadForGuards, ctx);
     const effectiveRequest = guardResult
       ? {
           ...guardResult,
           workspaceId: guardResult.workspaceId ?? payload.request.workspaceId,
         }
-      : payload.request;
+      : payloadForGuards.request;
     const namingResult = namingManager.handleAgentCreateBefore({ request: effectiveRequest }, ctx);
     const afterNamingRequest = namingResult
       ? {
@@ -2631,27 +2897,39 @@ export default function contribute(
       ctx,
     );
     const baseResult = delegationResult ?? namingResult ?? guardResult;
-    if (needsTaskIdBridge && bridgedTaskId) {
-      if (baseResult) {
+    if (baseResult) {
+      if (configCoerced || mergedExtraMeta) {
         return {
           ...baseResult,
-          metadata: {
-            ...payload.request.metadata,
-            ...baseResult.metadata,
-            [TEAM_COLLAB_TASK_ID_META_KEY]: bridgedTaskId,
-          },
+          ...(configCoerced ? { config: baseResult.config ?? effectiveConfig } : {}),
+          ...(mergedExtraMeta
+            ? {
+                metadata: {
+                  ...payload.request.metadata,
+                  ...baseResult.metadata,
+                  ...mergedExtraMeta,
+                },
+              }
+            : {}),
         };
       }
+      return baseResult;
+    }
+    if (configCoerced || mergedExtraMeta) {
       return {
-        config: payload.request.config,
+        config: effectiveConfig,
         ...(payload.request.env ? { env: payload.request.env } : {}),
-        metadata: {
-          ...payload.request.metadata,
-          [TEAM_COLLAB_TASK_ID_META_KEY]: bridgedTaskId,
-        },
+        ...(mergedExtraMeta
+          ? {
+              metadata: {
+                ...payload.request.metadata,
+                ...mergedExtraMeta,
+              },
+            }
+          : {}),
       };
     }
-    return baseResult;
+    return undefined;
   });
   const removeAgentCreateAfter = server.addHook("agent.create.after", async (payload, ctx) => {
     capturePaseo(ctx?.paseo);
@@ -2670,7 +2948,7 @@ export default function contribute(
       return;
     }
     try {
-      await botTaskService.handleNativeCreateAgentAfter(
+      const captureRes = await botTaskService.handleNativeCreateAgentAfter(
         payload.agent as unknown as {
           id: string;
           title?: string | null;
@@ -2682,11 +2960,48 @@ export default function contribute(
         },
         ctx?.paseo,
       );
+      if (captureRes.captured && captureRes.taskId) {
+        const capturedTask = botMemoryStore.getTask(captureRes.taskId);
+        if (capturedTask?.ownerBotId) {
+          rememberManagedBotChild(payload.agent.id, capturedTask.ownerBotId);
+        }
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(
         `[TeamCollab] agent.create.after task capture failed (${payload.agent.id}): ${msg}`,
       );
+    }
+    const postSpawningBot = resolveSpawningManagedBot(
+      payload.agent as unknown as Record<string, unknown>,
+      payload.agent.metadata as Record<string, unknown> | null | undefined,
+      ctx?.paseo,
+    );
+    if (postSpawningBot) {
+      rememberManagedBotChild(payload.agent.id, postSpawningBot.id);
+      const agentRec = payload.agent as unknown as {
+        currentModeId?: unknown;
+        runtimeInfo?: { modeId?: unknown };
+      };
+      let postModeId: string | null = null;
+      if (typeof agentRec.currentModeId === "string") {
+        postModeId = agentRec.currentModeId;
+      } else if (typeof agentRec.runtimeInfo?.modeId === "string") {
+        postModeId = agentRec.runtimeInfo.modeId;
+      }
+      const postRank = getBotModePermissivenessRank(postModeId);
+      const hasGuardMeta = Boolean(payload.agent.metadata?.[TEAM_COLLAB_MODE_GUARD_META_KEY]);
+      if (
+        (postSpawningBot.guardrails.unattendedChildModeGuard ?? "coerce") !== "off" &&
+        postSpawningBot.guardrails.writePolicy !== "confirm" &&
+        (postRank === 0 || postRank === 1) &&
+        !hasGuardMeta &&
+        !isAllowInteractiveOverride(rawLabels, payload.agent.metadata)
+      ) {
+        console.warn(
+          `[TeamCollab] Unattended child agent '${payload.agent.id}' spawned by bot '${postSpawningBot.id}' started in interactive mode '${postModeId}' (agent.create.before may have been bypassed).`,
+        );
+      }
     }
     if (payload.agent.background || isManagedBotMetadata(payload.agent.metadata)) {
       return;
@@ -3647,6 +3962,8 @@ export default function contribute(
     blockedPermissionRequestIds.clear();
     pendingPermissionMetaByRequestId.clear();
     workspaceSoundMetaCache.clear();
+    managedBotChildAgentToBotId.clear();
+    providerModeCapsReader.clear();
     triageMonitor.dispose();
     cacheWarmth.clearCache();
     botDelegation.dispose();

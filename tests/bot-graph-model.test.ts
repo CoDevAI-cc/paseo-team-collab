@@ -443,7 +443,7 @@ describe("shared/bot-graph-model", () => {
         priority: "urgent",
         ownerBotId: "bot-cond",
         ownerBotName: "Conductor",
-        driftState: "needs_review",
+        driftState: "pending_confirm",
         driftReason: "execution_finished_unconfirmed",
         blockedReason: "Waiting on API merge",
         unmetDependencies: [],

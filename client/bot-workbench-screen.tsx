@@ -1226,6 +1226,8 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
   const canEditTasks = Boolean(effectiveActorMemberId && (brain.canEdit || bot.scope === "team"));
   const activeTaskCount = summary.activeTaskCount ?? 0;
   const driftAlertTaskCount = summary.driftAlertTaskCount ?? 0;
+  const waitingPermissionTaskCount = summary.waitingPermissionTaskCount ?? 0;
+  const urgentTaskAlertCount = driftAlertTaskCount + waitingPermissionTaskCount;
   const evolutionProposals = brain.evolutionProposals ?? [];
   const pendingSetupCount = evolutionProposals.filter(
     (p) => p.status === "pending" && (p.target === "soul" || p.target === "agents"),
@@ -1944,7 +1946,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       : t("bots.inspectorToggle");
 
   let inspectorBorderColor = theme.colors.border;
-  if (driftAlertTaskCount > 0) {
+  if (urgentTaskAlertCount > 0) {
     inspectorBorderColor = theme.colors.statusDanger;
   } else if (inspectorOpen) {
     inspectorBorderColor = theme.colors.accent;
@@ -1964,7 +1966,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       ]}
     >
       <View style={styles.inspectorToggleInner}>
-        {driftAlertTaskCount > 0 ? (
+        {urgentTaskAlertCount > 0 ? (
           <View
             testID="bot-workbench-inspector-drift-dot"
             style={[styles.threadStatusDot, { backgroundColor: theme.colors.statusDanger }]}
@@ -2103,7 +2105,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           {BOT_CANONICAL_INSPECTOR_TABS.map((tabId) => {
             const active = inspectorTab === tabId;
             let label = t("bots.tabRuntime");
-            const isTasksDrift = tabId === "tasks" && driftAlertTaskCount > 0;
+            const isTasksDrift = tabId === "tasks" && urgentTaskAlertCount > 0;
             if (tabId === "tasks") {
               label =
                 activeTaskCount > 0
@@ -2240,7 +2242,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
             {(["chat", ...BOT_CANONICAL_INSPECTOR_TABS] as const).map((tabId) => {
               const active = mobileTab === tabId;
               let label = t("bots.tabRuntime");
-              const isTasksDrift = tabId === "tasks" && driftAlertTaskCount > 0;
+              const isTasksDrift = tabId === "tasks" && urgentTaskAlertCount > 0;
               if (tabId === "chat") {
                 label = t("bots.tabChat");
               } else if (tabId === "tasks") {

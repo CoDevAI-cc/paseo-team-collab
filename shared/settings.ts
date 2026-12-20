@@ -949,6 +949,7 @@ export const SidebarGroupBySchema = z.enum([
   "none",
 ]);
 export const SidebarSortBySchema = z.enum(["recent", "name", "newest"]);
+export const SidebarSortDirectionSchema = z.enum(["asc", "desc"]);
 export const SidebarTitleLinesSchema = z.union([z.literal(1), z.literal(2), z.literal(3)]);
 export const SidebarDensityModeSchema = z.enum(["compact", "standard", "custom"]);
 export type SidebarDensityMode = z.infer<typeof SidebarDensityModeSchema>;
@@ -1116,6 +1117,7 @@ export const SidebarDevicePreferencesSchema = z.object({
   defaultMemberId: z.string().nullable().catch(null).optional(),
   groupBy: SidebarGroupBySchema.catch("owner").default("owner"),
   sortBy: SidebarSortBySchema.catch("recent").default("recent"),
+  sortDirection: SidebarSortDirectionSchema.catch("asc").default("asc"),
   titleLines: SidebarTitleLinesSchema.catch(1).default(1),
   pinnedKeys: z
     .array(z.string())
@@ -1188,6 +1190,7 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     defaultMemberId: null,
     groupBy: "owner",
     sortBy: "recent",
+    sortDirection: "asc",
     titleLines: 1,
     pinnedKeys: [],
     pinnedOrder: [],

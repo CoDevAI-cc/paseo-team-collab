@@ -7,6 +7,7 @@ import {
   StyleSheet,
   Switch,
   Text,
+  View,
 } from "react-native";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -287,7 +288,11 @@ import { useGroups } from "../client/groups.js";
 import { MoveGroupModal, MoveProjectModal } from "../client/move-project.js";
 import { ProjectMenuModal } from "../client/project-menu.js";
 import { TeamCollabSettingsScreen } from "../client/settings-screen.js";
-import { computeSidebarOverlayBounds, TeamCollabSidebar } from "../client/sidebar-view.js";
+import {
+  computeSidebarOverlayBounds,
+  computeToolbarDropdownTop,
+  TeamCollabSidebar,
+} from "../client/sidebar-view.js";
 import { TriageView } from "../client/triage-view.js";
 import { StatusSpinner } from "../client/ui-primitives.js";
 import { TeamUsageScreen } from "../client/usage-screen.js";
@@ -1671,11 +1676,20 @@ describe("native-safe styles across all client UI surfaces", () => {
       resetSidebarPreferencesForTests();
 
       const layout = makeLayout(platform, platform !== "web");
+      const activeApplePay = {
+        workspace: {
+          kind: "workspace" as const,
+          hostId: "mac-studio-01",
+          id: "ws-apple-pay",
+          key: JSON.stringify(["mac-studio-01", "ws-apple-pay"]),
+        },
+        agent: null,
+      };
       const sidebarTree = await renderAndFlush(
         <TeamCollabSidebar
           theme={previewHost.theme}
           layout={layout}
-          active={{ workspace: null, agent: null }}
+          active={activeApplePay}
           navigation={{
             openWorkspace: () => {},
             openAgent: () => {},
@@ -1730,11 +1744,111 @@ describe("native-safe styles across all client UI surfaces", () => {
         });
       };
 
-      // Open perspective dropdown: verify menu maxWidth/minWidth and bounded ScrollView maxHeight
+      // Collapse active section so JumpPills ("Active") renders visibly in closed state
+      await act(async () => {
+        updateSidebarPreferences({ collapsedByDefault: true });
+      });
+      const activePillBefore = sidebarTree.root.findAll(
+        (n) =>
+          n.type === Pressable &&
+          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+            enMessages.sidebarView.locateActive,
+      );
+      expect(activePillBefore.length).toBe(1);
+      const rootNodeIdle = sidebarTree.root.find(
+        (n) => typeof (n.props as { onLayout?: unknown }).onLayout === "function",
+      );
+      const idleRootChildren = (rootNodeIdle.children[0] as ReactTestInstance).children.filter(
+        (child): child is ReactTestInstance => typeof child !== "string",
+      );
+      const idleScrollIdx = idleRootChildren.findIndex(
+        (c) =>
+          (c.props as { keyboardShouldPersistTaps?: unknown }).keyboardShouldPersistTaps ===
+          "handled",
+      );
+      const idleJumpIdx = idleRootChildren.findIndex(
+        (c) => c === activePillBefore[0] || c.findAll((n) => n === activePillBefore[0]).length > 0,
+      );
+      expect(idleScrollIdx).toBeGreaterThan(-1);
+      expect(idleJumpIdx).toBe(idleScrollIdx + 1);
+
+      // Open perspective dropdown: verify menu maxWidth/minWidth, bounded ScrollView maxHeight,
+      // JumpPills is hidden, and structural overlay layering matches platform rules
       await pressButtonByLabel((label) =>
         label.startsWith(enMessages.sidebarView.perspectivePickerLabel),
       );
       assertNativeSafeTree(sidebarTree.root, `TeamCollabSidebar[perspective](${platform})`);
+      expect(
+        sidebarTree.root.findAll(
+          (n) =>
+            n.type === Pressable &&
+            (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+              enMessages.sidebarView.locateActive,
+        ),
+      ).toHaveLength(0);
+      const overlayNode = sidebarTree.root.find(
+        (n) =>
+          n.type === View && (n.props as { testID?: string }).testID === "sidebar-overlay-layer",
+      );
+      expect((overlayNode.props as { pointerEvents?: string }).pointerEvents).toBe("box-none");
+      const overlayLayerFlatStyle = StyleSheet.flatten(
+        (overlayNode.props as { style?: unknown }).style as never,
+      ) as Record<string, unknown>;
+      const perspectiveRootChildren = overlayNode.parent!.children.filter(
+        (child): child is ReactTestInstance => typeof child !== "string",
+      );
+      const scrollIdx = perspectiveRootChildren.findIndex(
+        (c) =>
+          (c.props as { keyboardShouldPersistTaps?: unknown }).keyboardShouldPersistTaps ===
+          "handled",
+      );
+      const overlayIdx = perspectiveRootChildren.indexOf(overlayNode);
+      const backdropNodes = sidebarTree.root.findAll(
+        (n) =>
+          n.type === Pressable &&
+          (n.props as { testID?: string }).testID === "sidebar-overlay-backdrop",
+      );
+      if (platform === "web") {
+        expect(backdropNodes).toHaveLength(0);
+        expect(overlayLayerFlatStyle.zIndex).toBe(50);
+        expect(overlayIdx).toBe(scrollIdx + 1);
+      } else {
+        expect(backdropNodes).toHaveLength(1);
+        expect(backdropNodes[0]!.parent).toBe(overlayNode.parent);
+        const backdropIdx = perspectiveRootChildren.indexOf(backdropNodes[0]!);
+        expect(backdropIdx).toBe(scrollIdx + 1);
+        expect(overlayIdx).toBe(backdropIdx + 1);
+        expect(overlayLayerFlatStyle.zIndex).toBeUndefined();
+      }
+      const resolveCompName = (node: ReactTestInstance): string => {
+        if (typeof node.type === "function") {
+          return (
+            (node.type as { displayName?: string; name?: string }).displayName ??
+            node.type.name ??
+            ""
+          );
+        }
+        if (node.type && typeof node.type === "object") {
+          const inner = node.type as {
+            displayName?: string;
+            type?: { displayName?: string; name?: string };
+          };
+          return inner.displayName ?? inner.type?.displayName ?? inner.type?.name ?? "";
+        }
+        return String(node.type);
+      };
+      const trailingSiblings = perspectiveRootChildren.slice(overlayIdx + 1);
+      expect(trailingSiblings.length).toBeGreaterThan(0);
+      for (const sibling of trailingSiblings) {
+        expect(resolveCompName(sibling)).toContain("Modal");
+      }
+      for (const node of sidebarTree.root.findAll((n) => typeof n.type !== "string")) {
+        const flat = StyleSheet.flatten((node.props as { style?: unknown }).style as never) as
+          | Record<string, unknown>
+          | undefined;
+        expect(flat?.zIndex).not.toBe(200);
+      }
+
       const perspectiveMenu = sidebarTree.root.find(
         (n) => (n.props as { accessibilityRole?: string }).accessibilityRole === "menu",
       );
@@ -1749,9 +1863,17 @@ describe("native-safe styles across all client UI surfaces", () => {
       ) as Record<string, unknown>;
       expect(perspectiveScrollStyle.maxHeight).toBe(236);
 
-      // Open viewOptions dropdown: single ScrollView bounded by available height
+      // Open viewOptions dropdown: single ScrollView bounded by available height, JumpPills hidden, and semantic sortDirection labels work
       await pressButtonByLabel((label) => label.startsWith("View options · "));
       assertNativeSafeTree(sidebarTree.root, `TeamCollabSidebar[viewOptions](${platform})`);
+      expect(
+        sidebarTree.root.findAll(
+          (n) =>
+            n.type === Pressable &&
+            (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+              enMessages.sidebarView.locateActive,
+        ),
+      ).toHaveLength(0);
       const viewOptionsMenu = sidebarTree.root.find(
         (n) => (n.props as { accessibilityRole?: string }).accessibilityRole === "menu",
       );
@@ -1761,6 +1883,50 @@ describe("native-safe styles across all client UI surfaces", () => {
         (viewOptionsScrolls[0]!.props as { style?: unknown }).style as never,
       ) as Record<string, unknown>;
       expect(viewOptionsScrollStyle.maxHeight).toBe(236);
+      const oldestFirstChoice = viewOptionsMenu.find(
+        (n) =>
+          (n.props as { accessibilityRole?: string }).accessibilityRole === "menuitem" &&
+          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+            enMessages.sidebarView.sortDirectionOldestFirst,
+      );
+      await act(async () => {
+        (oldestFirstChoice.props as { onPress: () => void }).onPress();
+      });
+      expect(getSidebarPreferences().sortDirection).toBe("desc");
+
+      // Switching sortBy to "name" renders A → Z / Z → A direction labels
+      await act(async () => {
+        updateSidebarPreferences({ sortBy: "name" });
+      });
+      await pressButtonByLabel((label) => label.startsWith("View options · "));
+      const nameSortMenu = sidebarTree.root.find(
+        (n) => (n.props as { accessibilityRole?: string }).accessibilityRole === "menu",
+      );
+      const azChoice = nameSortMenu.find(
+        (n) =>
+          (n.props as { accessibilityRole?: string }).accessibilityRole === "menuitem" &&
+          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+            enMessages.sidebarView.sortDirectionAZ,
+      );
+      expect(azChoice).toBeDefined();
+
+      if (platform !== "web") {
+        // Re-open perspective dropdown and verify pressing native backdrop dismisses it
+        await pressButtonByLabel((label) =>
+          label.startsWith(enMessages.sidebarView.perspectivePickerLabel),
+        );
+        const dismissBackdrop = sidebarTree.root.find(
+          (n) => (n.props as { testID?: string }).testID === "sidebar-overlay-backdrop",
+        );
+        await act(async () => {
+          (dismissBackdrop.props as { onPress: () => void }).onPress();
+        });
+        expect(
+          sidebarTree.root.findAll(
+            (n) => (n.props as { testID?: string }).testID === "sidebar-overlay-layer",
+          ),
+        ).toHaveLength(0);
+      }
 
       // Open filter sheet: verify scroll maxHeight and flexShrink: 1 container
       await pressButtonByLabel((label) => label.startsWith(enMessages.sidebarView.moreFilters));
@@ -1785,6 +1951,166 @@ describe("native-safe styles across all client UI surfaces", () => {
       ) as Record<string, unknown>;
       expect(sheetContainerStyle.flexShrink).toBe(1);
       expect(sheetContainerStyle.minHeight).toBe(0);
+    },
+  );
+
+  it("computes toolbar dropdown root-relative top with bottom clamping and null fallback", () => {
+    expect(
+      computeToolbarDropdownTop({
+        triggerRect: { y: 120, height: 26 },
+        rootRect: { y: 80, height: 500 },
+        topChromeHeight: 74,
+        rootHeight: 500,
+      }),
+    ).toBe(70);
+    // Clamped to effectiveRootHeight - 64 when trigger sits near bottom
+    expect(
+      computeToolbarDropdownTop({
+        triggerRect: { y: 450, height: 26 },
+        rootRect: { y: 0, height: 500 },
+        topChromeHeight: 74,
+        rootHeight: 500,
+      }),
+    ).toBe(436);
+    expect(
+      computeToolbarDropdownTop({
+        triggerRect: null,
+        rootRect: null,
+        topChromeHeight: 74,
+        rootHeight: 500,
+      }),
+    ).toBe(78);
+    expect(
+      computeToolbarDropdownTop({
+        triggerRect: null,
+        rootRect: null,
+        topChromeHeight: 0,
+        rootHeight: 0,
+      }),
+    ).toBe(4);
+  });
+
+  it.each(["web", "ios"] as const)(
+    "renders desktop row menu (including pinned rows) inside root overlay layer on %s and clears on row unmount",
+    async (platform) => {
+      setPlatformOs(platform);
+      vi.spyOn(AccessibilityInfo, "isReduceMotionEnabled").mockResolvedValue(false);
+      vi.spyOn(AccessibilityInfo, "addEventListener").mockReturnValue({
+        remove: vi.fn(),
+      } as unknown as ReturnType<typeof AccessibilityInfo.addEventListener>);
+      resetTeamCollabHostRegistry();
+      previewHost.initShowcaseHostRegistry();
+      resetSidebarPreferencesForTests();
+
+      const pinnedWsKey = JSON.stringify(["mac-studio-01", "ws-apple-pay"]);
+      updateSidebarPreferences({ pinnedKeys: [pinnedWsKey] });
+
+      const sidebarTree = await renderAndFlush(
+        <TeamCollabSidebar
+          theme={previewHost.theme}
+          layout={makeLayout("web", false)}
+          active={{ workspace: null, agent: null }}
+          navigation={{
+            openWorkspace: () => {},
+            openAgent: () => {},
+            openTerminal: () => {},
+            openProject: () => {},
+          }}
+          dismiss={() => {}}
+        />,
+      );
+
+      // First row is in the pinned section
+      const hoverableRow = sidebarTree.root.findAll(
+        (n) => typeof (n.props as { onPointerEnter?: unknown }).onPointerEnter === "function",
+      )[0]!;
+      await act(async () => {
+        (hoverableRow.props as { onPointerEnter: () => void }).onPointerEnter();
+      });
+
+      const kebabBtn = sidebarTree.root.findAll(
+        (n) =>
+          n.type === Pressable &&
+          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+            enMessages.sidebarRow.moreActions,
+      )[0]!;
+      await act(async () => {
+        (kebabBtn.props as { onPress: () => void }).onPress();
+      });
+
+      const overlayLayer = sidebarTree.root.find(
+        (n) =>
+          n.type === View && (n.props as { testID?: string }).testID === "sidebar-overlay-layer",
+      );
+      const menuInOverlay = overlayLayer.find(
+        (n) =>
+          n.type === View &&
+          (n.props as { accessibilityRole?: string }).accessibilityRole === "menu",
+      );
+      expect(menuInOverlay).toBeDefined();
+      const backdropNodes = sidebarTree.root.findAll(
+        (n) =>
+          n.type === Pressable &&
+          (n.props as { testID?: string }).testID === "sidebar-overlay-backdrop",
+      );
+      expect(backdropNodes).toHaveLength(platform === "web" ? 0 : 1);
+
+      for (const node of sidebarTree.root.findAll((n) => typeof n.type !== "string")) {
+        const flat = StyleSheet.flatten((node.props as { style?: unknown }).style as never) as
+          | Record<string, unknown>
+          | undefined;
+        expect(flat?.zIndex).not.toBe(200);
+        expect(flat?.zIndex).not.toBe(1000);
+      }
+
+      // Filtering out the open row unmounts it, resetting activeRowMenuKey and clearing overlay layer
+      const searchToggle = sidebarTree.root.find(
+        (n) =>
+          n.type === Pressable &&
+          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+            enMessages.sidebarView.searchToggle,
+      );
+      await act(async () => {
+        (searchToggle.props as { onPress: () => void }).onPress();
+      });
+      // Opening search closes menus first; re-open on a visible row then collapse its section to unmount row while open
+      await act(async () => {
+        updateSidebarPreferences({ pinnedKeys: [] });
+      });
+      const hoverRow2 = sidebarTree.root.findAll(
+        (n) => typeof (n.props as { onPointerEnter?: unknown }).onPointerEnter === "function",
+      )[0]!;
+      await act(async () => {
+        (hoverRow2.props as { onPointerEnter: () => void }).onPointerEnter();
+      });
+      const kebab2 = sidebarTree.root.findAll(
+        (n) =>
+          n.type === Pressable &&
+          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+            enMessages.sidebarRow.moreActions,
+      )[0]!;
+      await act(async () => {
+        (kebab2.props as { onPress: () => void }).onPress();
+      });
+      expect(
+        sidebarTree.root.findAll(
+          (n) =>
+            n.type === View && (n.props as { testID?: string }).testID === "sidebar-overlay-layer",
+        ),
+      ).toHaveLength(1);
+
+      // Collapse all sections via toolbar button while row menu is open -> unmounts open row -> clears activeRowMenuKey & overlay
+      await act(async () => {
+        updateSidebarPreferences({ collapsedByDefault: true });
+      });
+      expect(
+        sidebarTree.root.findAll(
+          (n) =>
+            n.type === View && (n.props as { testID?: string }).testID === "sidebar-overlay-layer",
+        ),
+      ).toHaveLength(0);
+
+      resetSidebarPreferencesForTests();
     },
   );
 });

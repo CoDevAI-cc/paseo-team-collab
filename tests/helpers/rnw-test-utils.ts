@@ -233,6 +233,8 @@ export const SAMPLE_BOT_SUMMARY: BotRuntimeSummary = {
       writePolicy: "confirm",
       allowedProjectKeys: [],
       pausedByGuardrail: false,
+      taskReconcileGraceMinutes: 10,
+      unattendedChildModeGuard: "coerce",
     },
     planGateEnabled: true,
     createdAt: "2026-12-15T00:00:00.000Z",
