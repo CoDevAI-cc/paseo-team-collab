@@ -356,7 +356,7 @@ export const BotTriggerRunStatusSchema = z.enum([
 ]);
 export type BotTriggerRunStatus = z.infer<typeof BotTriggerRunStatusSchema>;
 
-export const BotTriggerRunDeliverySchema = z.enum(["dedicated", "primary_fallback"]);
+export const BotTriggerRunDeliverySchema = z.enum(["dedicated", "primary", "primary_fallback"]);
 export type BotTriggerRunDelivery = z.infer<typeof BotTriggerRunDeliverySchema>;
 
 export const BotTriggerRunRecordSchema = z.object({
