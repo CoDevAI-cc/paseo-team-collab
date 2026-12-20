@@ -692,6 +692,12 @@ export interface FocusBotTaskRequest {
   readonly seq: number;
 }
 
+export interface OpenBotInboxRequest {
+  readonly focusInterventionKey?: string | null;
+}
+
+const EMPTY_BOT_SUMMARIES: readonly BotRuntimeSummary[] = Object.freeze([]);
+
 interface GlobalRegistryV1State {
   version: 1;
   nextSeq: number;
@@ -712,6 +718,12 @@ interface GlobalRegistryV1State {
   botTaskChangeListeners?: Set<() => void>;
   focusBotTaskListeners?: Set<(req: FocusBotTaskRequest) => void>;
   pendingFocusBotTask?: FocusBotTaskRequest | null;
+  openBotInboxListeners?: Set<(req: OpenBotInboxRequest) => void>;
+  sharedBotSummaries?: readonly BotRuntimeSummary[];
+  sharedBotSummariesUpdatedAtMs?: number;
+  sharedBotSummariesListeners?: Set<() => void>;
+  sharedBotSummariesRefreshSeq?: number;
+  sharedBotSummariesInFlight?: Promise<readonly BotRuntimeSummary[]> | null;
   preferredSnapshotActorMemberId?: string | null;
 }
 
@@ -796,6 +808,21 @@ function getRegistryState(): GlobalRegistryV1State {
     }
     if (!(container.v1.focusBotTaskListeners instanceof Set)) {
       container.v1.focusBotTaskListeners = new Set();
+    }
+    if (!(container.v1.openBotInboxListeners instanceof Set)) {
+      container.v1.openBotInboxListeners = new Set();
+    }
+    if (!Array.isArray(container.v1.sharedBotSummaries)) {
+      container.v1.sharedBotSummaries = EMPTY_BOT_SUMMARIES;
+    }
+    if (typeof container.v1.sharedBotSummariesUpdatedAtMs !== "number") {
+      container.v1.sharedBotSummariesUpdatedAtMs = 0;
+    }
+    if (!(container.v1.sharedBotSummariesListeners instanceof Set)) {
+      container.v1.sharedBotSummariesListeners = new Set();
+    }
+    if (typeof container.v1.sharedBotSummariesRefreshSeq !== "number") {
+      container.v1.sharedBotSummariesRefreshSeq = 0;
     }
   }
   return container.v1;
@@ -2104,6 +2131,150 @@ export function subscribeFocusBotTask(listener: (req: FocusBotTaskRequest) => vo
   };
 }
 
+export function requestOpenBotInbox(req: OpenBotInboxRequest = {}): boolean {
+  const listeners = getRegistryState().openBotInboxListeners;
+  if (!listeners || listeners.size === 0) {
+    return false;
+  }
+  const normalized: OpenBotInboxRequest = Object.freeze({
+    focusInterventionKey:
+      typeof req.focusInterventionKey === "string" && req.focusInterventionKey.trim()
+        ? req.focusInterventionKey.trim()
+        : null,
+  });
+  let handled = false;
+  for (const listener of Array.from(listeners)) {
+    try {
+      listener(normalized);
+      handled = true;
+    } catch {
+      // Ignore inbox listener errors
+    }
+  }
+  return handled;
+}
+
+export function subscribeOpenBotInbox(listener: (req: OpenBotInboxRequest) => void): () => void {
+  const state = getRegistryState();
+  if (!(state.openBotInboxListeners instanceof Set)) {
+    state.openBotInboxListeners = new Set();
+  }
+  state.openBotInboxListeners.add(listener);
+  return () => {
+    state.openBotInboxListeners?.delete(listener);
+  };
+}
+
+export function getSharedBotSummaries(): readonly BotRuntimeSummary[] {
+  return getRegistryState().sharedBotSummaries ?? EMPTY_BOT_SUMMARIES;
+}
+
+export function getSharedBotSummariesUpdatedAtMs(): number {
+  return getRegistryState().sharedBotSummariesUpdatedAtMs ?? 0;
+}
+
+export function subscribeSharedBotSummaries(listener: () => void): () => void {
+  const state = getRegistryState();
+  if (!(state.sharedBotSummariesListeners instanceof Set)) {
+    state.sharedBotSummariesListeners = new Set();
+  }
+  state.sharedBotSummariesListeners.add(listener);
+  return () => {
+    state.sharedBotSummariesListeners?.delete(listener);
+  };
+}
+
+export function useSharedBotSummaries(): readonly BotRuntimeSummary[] {
+  return useSyncExternalStore(
+    subscribeSharedBotSummaries,
+    getSharedBotSummaries,
+    getSharedBotSummaries,
+  );
+}
+
+export function publishSharedBotSummaries(summaries: readonly BotRuntimeSummary[]): void {
+  const state = getRegistryState();
+  state.sharedBotSummariesUpdatedAtMs = Date.now();
+  const prev = state.sharedBotSummaries ?? EMPTY_BOT_SUMMARIES;
+  if (deepJsonEqual(prev, summaries)) {
+    return;
+  }
+  const next = summaries.length === 0 ? EMPTY_BOT_SUMMARIES : Object.freeze([...summaries]);
+  state.sharedBotSummaries = next;
+  const listeners = state.sharedBotSummariesListeners;
+  if (listeners && listeners.size > 0) {
+    for (const listener of Array.from(listeners)) {
+      try {
+        listener();
+      } catch {
+        // Ignore shared bot summary listener errors
+      }
+    }
+  }
+}
+
+export function refreshSharedBotSummaries(options?: {
+  actorMemberId?: string | null;
+  force?: boolean;
+  staleAfterMs?: number;
+}): Promise<readonly BotRuntimeSummary[]> {
+  const state = getRegistryState();
+  const staleAfterMs = options?.staleAfterMs ?? 4_500;
+  const current = state.sharedBotSummaries ?? EMPTY_BOT_SUMMARIES;
+  if (
+    !options?.force &&
+    state.sharedBotSummariesInFlight &&
+    state.sharedBotSummariesInFlight !== null
+  ) {
+    return state.sharedBotSummariesInFlight;
+  }
+  if (
+    !options?.force &&
+    (state.sharedBotSummariesUpdatedAtMs ?? 0) > 0 &&
+    Date.now() - (state.sharedBotSummariesUpdatedAtMs ?? 0) < staleAfterMs
+  ) {
+    return Promise.resolve(current);
+  }
+
+  const capableHosts = getTeamCollabHosts().filter(
+    (h) => h.hostId && typeof h.listBots === "function",
+  );
+  if (capableHosts.length === 0) {
+    publishSharedBotSummaries(EMPTY_BOT_SUMMARIES);
+    return Promise.resolve(EMPTY_BOT_SUMMARIES);
+  }
+
+  const seq = (state.sharedBotSummariesRefreshSeq ?? 0) + 1;
+  state.sharedBotSummariesRefreshSeq = seq;
+  const actorMemberId = options?.actorMemberId ?? undefined;
+
+  const task = Promise.all(
+    capableHosts.map(async (host) => {
+      try {
+        const res = await host.listBots!({ actorMemberId });
+        return res.bots ?? [];
+      } catch {
+        return [] as BotRuntimeSummary[];
+      }
+    }),
+  )
+    .then((chunks) => {
+      const merged = chunks.flat();
+      if (state.sharedBotSummariesRefreshSeq === seq) {
+        publishSharedBotSummaries(merged);
+      }
+      return getSharedBotSummaries();
+    })
+    .finally(() => {
+      if (state.sharedBotSummariesRefreshSeq === seq) {
+        state.sharedBotSummariesInFlight = null;
+      }
+    });
+
+  state.sharedBotSummariesInFlight = task;
+  return task;
+}
+
 export function openHostBotWorkbench(params: {
   hostId: string;
   botId: string;
@@ -2539,6 +2710,12 @@ export function resetTeamCollabHostRegistry(): void {
     state.botTaskChangeListeners?.clear();
     state.focusBotTaskListeners?.clear();
     state.pendingFocusBotTask = null;
+    state.openBotInboxListeners?.clear();
+    state.sharedBotSummaries = EMPTY_BOT_SUMMARIES;
+    state.sharedBotSummariesUpdatedAtMs = 0;
+    state.sharedBotSummariesRefreshSeq = (state.sharedBotSummariesRefreshSeq ?? 0) + 1;
+    state.sharedBotSummariesInFlight = null;
+    state.sharedBotSummariesListeners?.clear();
     state.preferredSnapshotActorMemberId = null;
     if (state.crossHostCapabilities.size > 0) {
       state.crossHostCapabilities.clear();

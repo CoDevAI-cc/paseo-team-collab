@@ -316,7 +316,18 @@
     "pendingTeamTitle": "待认领团队池：@team:{{team}} — 点击认领或查看交接单",
     "pendingTeamLabel": "@team:{{team}}",
     "migratedOutTitle": "工作区已迁出至 {{host}} — 当前源工作区仅可查看",
-    "migratedOutLabel": "已迁至 {{host}}"
+    "migratedOutLabel": "已迁至 {{host}}",
+    "tasksButtonTitle": "Bot 任务",
+    "tasksButtonTitleWithCountOne": "Bot 任务（{{count}} 项待处理）",
+    "tasksButtonTitleWithCount": "Bot 任务（{{count}} 项待处理）",
+    "tasksBadgeA11yOne": "{{count}} 项待处理",
+    "tasksBadgeA11y": "{{count}} 项待处理",
+    "tasksPopoverTitle": "Bot 任务",
+    "tasksPopoverInterventionsGroup": "需人工介入 ({{count}})",
+    "tasksPopoverDriftGroup": "漂移告警 ({{count}})",
+    "tasksPopoverEmpty": "当前没有需介入项或漂移告警任务。",
+    "tasksPopoverOpenAll": "打开全部",
+    "tasksPopoverMore": "+{{count}} 更多"
   },
   "composer": {
     "claimTitle": "认领当前工作区 Git 提交身份",

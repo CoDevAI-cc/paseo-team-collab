@@ -51,6 +51,7 @@ export interface BotInboxSheetProps {
   onMoveBot(item: BotRuntimeSummary, delta: -1 | 1): void;
   onOpenMenu(item: BotRuntimeSummary): void;
   onCreateBot(): void;
+  focusInterventionKey?: string | null;
 }
 
 interface HostInboxEvolutionItem extends BotInboxEvolutionItem {
@@ -117,6 +118,7 @@ export function BotInboxSheet({
   onMoveBot,
   onOpenMenu,
   onCreateBot,
+  focusInterventionKey,
 }: BotInboxSheetProps) {
   const { t } = useTeamCollabTranslation();
   const hosts = useTeamCollabHosts();
@@ -460,10 +462,16 @@ export function BotInboxSheet({
                     badgeColor = theme.colors.statusDanger;
                     statusLabel = t("bots.statusError");
                   }
+                  const itemKey = `${item.hostId}:${item.botId}:${item.threadId}`;
+                  const isFocused = Boolean(
+                    focusInterventionKey && itemKey === focusInterventionKey,
+                  );
                   return (
                     <Pressable
-                      key={`ni:${item.hostId}:${item.botId}:${item.threadId}`}
+                      key={`ni:${itemKey}`}
+                      testID={`bot-inbox-needs-input-${item.botId}-${item.threadId}`}
                       accessibilityRole="button"
+                      accessibilityState={isFocused ? { selected: true } : undefined}
                       onPress={() =>
                         navigateAndClose({
                           hostId: item.hostId,
@@ -474,8 +482,10 @@ export function BotInboxSheet({
                       style={[
                         styles.inboxCard,
                         {
-                          backgroundColor: theme.colors.surface1,
-                          borderColor: badgeColor,
+                          backgroundColor: isFocused
+                            ? theme.colors.surface2
+                            : theme.colors.surface1,
+                          borderColor: isFocused ? theme.colors.accent : badgeColor,
                         },
                       ]}
                     >

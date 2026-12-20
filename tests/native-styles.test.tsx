@@ -293,6 +293,7 @@ import {
   computeToolbarDropdownTop,
   TeamCollabSidebar,
 } from "../client/sidebar-view.js";
+import { TasksHeaderBadgeIconView, TasksHeaderPopover } from "../client/tasks-header-popover.js";
 import { TriageView } from "../client/triage-view.js";
 import { StatusSpinner } from "../client/ui-primitives.js";
 import { TeamUsageScreen } from "../client/usage-screen.js";
@@ -2111,6 +2112,68 @@ describe("native-safe styles across all client UI surfaces", () => {
       ).toHaveLength(0);
 
       resetSidebarPreferencesForTests();
+    },
+  );
+
+  it.each(["ios", "android"] as const)(
+    "renders TasksHeaderBadgeIconView and TasksHeaderPopover on %s without native-unsafe style properties",
+    async (platform) => {
+      setPlatformOs(platform);
+      resetTeamCollabHostRegistry();
+      previewHost.initShowcaseHostRegistry();
+      const layout = makeLayout(platform);
+      const host = { id: "mac-studio-01", label: "mac-studio-01" } as PluginHostProps["host"];
+
+      const tasksIconZeroTree = await renderAndFlush(
+        <TasksHeaderBadgeIconView
+          size={16}
+          color={previewHost.theme.colors.foreground}
+          theme={previewHost.theme}
+          badgeCount={0}
+        />,
+      );
+      assertNativeSafeTree(tasksIconZeroTree.root, `TasksHeaderBadgeIconView[0](${platform})`);
+
+      const tasksIconBadgeTree = await renderAndFlush(
+        <TasksHeaderBadgeIconView
+          size={16}
+          color={previewHost.theme.colors.foreground}
+          theme={previewHost.theme}
+          badgeCount={5}
+        />,
+      );
+      assertNativeSafeTree(tasksIconBadgeTree.root, `TasksHeaderBadgeIconView[5](${platform})`);
+
+      const tasksPopoverTree = await renderAndFlush(
+        <TasksHeaderPopover
+          context="workspace"
+          workspaceId="ws-apple-pay"
+          host={host}
+          layout={layout}
+          theme={previewHost.theme}
+          close={() => {}}
+          initialInterventions={[
+            {
+              hostId: "mac-studio-01",
+              botId: "bot-cto",
+              botName: "CTO",
+              threadId: "thr_1",
+              threadTitle: "Approve deploy",
+              status: "waiting_permission",
+              pendingPermissions: 1,
+              lastActivityAt: "2026-12-20T10:00:00.000Z",
+            },
+          ]}
+          initialDriftTasks={[
+            {
+              hostId: "mac-studio-01",
+              task: SHOWCASE_BOT_TASKS[0]!,
+            },
+          ]}
+          skipAutoLoad
+        />,
+      );
+      assertNativeSafeTree(tasksPopoverTree.root, `TasksHeaderPopover(${platform})`);
     },
   );
 });

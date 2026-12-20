@@ -30,6 +30,8 @@ import {
   notifyTeamBotsChanged,
   openHostBotGraph,
   openHostBotWorkbench,
+  publishSharedBotSummaries,
+  subscribeOpenBotInbox,
   subscribeTeamBotsChanged,
   useActiveTeamCollabBot,
   useTeamCollabHosts,
@@ -387,6 +389,9 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
   const [dockWidth, setDockWidth] = useState(0);
 
   const [inboxOpen, setInboxOpen] = useState(false);
+  const [focusedInboxInterventionKey, setFocusedInboxInterventionKey] = useState<string | null>(
+    null,
+  );
   const [dockMenuOpen, setDockMenuOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editorTemplateId, setEditorTemplateId] = useState<BotCreateStarterPresetId>("custom");
@@ -395,6 +400,15 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
   const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<BotRuntimeSummary | null>(null);
 
   useEffect(() => subscribeTeamBotsChanged(() => setRefreshTick((n) => n + 1)), []);
+
+  useEffect(
+    () =>
+      subscribeOpenBotInbox((req) => {
+        setFocusedInboxInterventionKey(req.focusInterventionKey ?? null);
+        setInboxOpen(true);
+      }),
+    [],
+  );
 
   const capableHosts = useMemo(
     () => hosts.filter((h) => h.hostId && typeof h.listBots === "function"),
@@ -407,6 +421,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
   useEffect(() => {
     if (!capableHostIdsKey) {
       setSummaries([]);
+      publishSharedBotSummaries([]);
       return;
     }
     let cancelled = false;
@@ -428,6 +443,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
       if (cancelled) return;
       failedListHostIdsRef.current = nextFailedHosts;
       const next = results.flat();
+      publishSharedBotSummaries(next);
       setSummaries((prev) => (deepJsonEqual(prev, next) ? prev : next));
     };
 
@@ -1024,7 +1040,13 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
       <>
         <BotInboxSheet
           open={inboxOpen}
-          onOpenChange={setInboxOpen}
+          onOpenChange={(nextOpen) => {
+            setInboxOpen(nextOpen);
+            if (!nextOpen) {
+              setFocusedInboxInterventionKey(null);
+            }
+          }}
+          focusInterventionKey={focusedInboxInterventionKey}
           theme={theme}
           actorMemberId={actorMemberId}
           summaries={sortedBots}
