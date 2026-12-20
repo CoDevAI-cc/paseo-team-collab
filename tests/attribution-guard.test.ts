@@ -286,6 +286,18 @@ describe("AttributionGuard & command classifier", () => {
     );
     expect(isProtectedGitWriteCommand("npm test && git push --force-with-lease")).toBe(true);
     expect(isProtectedGitWriteCommand("gh pr create --fill")).toBe(true);
+    expect(isProtectedGitWriteCommand("gt pr create --fill")).toBe(true);
+    expect(isProtectedGitWriteCommand("gt pr new --title 'Fix bug'")).toBe(true);
+    expect(isProtectedGitWriteCommand("gt -R org/repo pr new")).toBe(true);
+    expect(isProtectedGitWriteCommand("gt --repo org/repo pr create")).toBe(true);
+    expect(
+      isProtectedGitWriteCommand("gt --host https://git.example.com --user alice pr create --fill"),
+    ).toBe(true);
+    expect(isProtectedGitWriteCommand("gt -q '.number' pr create")).toBe(true);
+    expect(isProtectedGitWriteCommand("gt -y --no-input --debug --interactive pr create")).toBe(
+      true,
+    );
+    expect(isProtectedGitWriteCommand("gt -- pr new")).toBe(true);
     expect(isProtectedGitWriteCommand("tea pulls create --title 'Fix bug'")).toBe(true);
     expect(isProtectedGitWriteCommand("bash -lc \"git add . && git commit -m 'msg'\"")).toBe(true);
 
@@ -295,6 +307,12 @@ describe("AttributionGuard & command classifier", () => {
     expect(isProtectedGitWriteCommand('git log --grep="git commit"')).toBe(false);
     expect(isProtectedGitWriteCommand('echo "do not run git push"')).toBe(false);
     expect(isProtectedGitWriteCommand("tea pr list")).toBe(false);
+    expect(isProtectedGitWriteCommand("gt pr list")).toBe(false);
+    expect(isProtectedGitWriteCommand("gt pr view 12")).toBe(false);
+    expect(isProtectedGitWriteCommand("gt pr checks 12")).toBe(false);
+    expect(isProtectedGitWriteCommand("gt issue list")).toBe(false);
+    expect(isProtectedGitWriteCommand("gt api repos/org/repo")).toBe(false);
+    expect(isProtectedGitWriteCommand("gt -R org/repo pr list")).toBe(false);
     expect(isProtectedGitWriteCommand("gh pr view 12")).toBe(false);
 
     // Prefix wrappers with value arguments & eval/shell recursion ([MEDIUM-05])
@@ -310,10 +328,22 @@ describe("AttributionGuard & command classifier", () => {
     ).toBe(true);
     expect(isProtectedGitWriteCommand('eval "git add . && git push"')).toBe(true);
     expect(isProtectedGitWriteCommand('zsh -c "tea pr create --title test"')).toBe(true);
+    expect(isProtectedGitWriteCommand('zsh -c "gt pr create --title test"')).toBe(true);
 
     expect(isProtectedGitWriteCommand("command -v git")).toBe(false);
     expect(isProtectedGitWriteCommand("timeout 10s git status")).toBe(false);
     expect(isProtectedGitWriteCommand("env -u FOO git diff")).toBe(false);
+  });
+
+  it("blocks gt combined short flags (pflag) with value-taking flag at tail or inline", () => {
+    expect(isProtectedGitWriteCommand("gt -yR org/repo pr create")).toBe(true);
+    expect(isProtectedGitWriteCommand("gt -yR org/repo pr new")).toBe(true);
+    expect(isProtectedGitWriteCommand("gt -yq '.number' pr create")).toBe(true);
+    expect(isProtectedGitWriteCommand("gt -yRorg/repo pr create")).toBe(true);
+    expect(isProtectedGitWriteCommand("gt -Rfooq pr create")).toBe(true);
+    expect(isProtectedGitWriteCommand("gt -yRfooq pr create")).toBe(true);
+    expect(isProtectedGitWriteCommand("gt -yR org/repo pr list")).toBe(false);
+    expect(isProtectedGitWriteCommand("gt -yq '.number' pr list")).toBe(false);
   });
 
   it("converts main git checkout directory workspace creation into worktree, while skipping empty or non-git directories", async () => {
@@ -537,6 +567,8 @@ describe("AttributionGuard & command classifier", () => {
       GIT_COMMITTER_EMAIL: "alice@corp.local",
       GH_TOKEN: "ghp_alice_secret_5678",
       GITEA_TOKEN: "gta_alice_secret_1234",
+      GITEA_INSTANCE_URL: "https://gitea.corp.local",
+      GITEA_CLI_CONFIG_DIR: path.join(dataDir, "xdg", "alice", "gitea-cli"),
       TEAM_COLLAB_OWNER_ID: "alice",
     });
     expect(openedClaimed?.env.PATH.startsWith(path.join(dataDir, "shims", "alice"))).toBe(true);
@@ -572,6 +604,7 @@ describe("AttributionGuard & command classifier", () => {
     );
     expect(openedUnclaimed?.appendSystemPrompt?.join("\n")).toContain("/iam");
     expect(openedUnclaimed?.appendSystemPrompt?.join("\n")).toContain("git commit");
+    expect(openedUnclaimed?.appendSystemPrompt?.join("\n")).toContain("gt pr create");
 
     const unclaimedAgentHook: PluginHookAgent = {
       id: "ag_unclaimed",
@@ -847,6 +880,10 @@ describe("AttributionGuard & command classifier", () => {
             GIT_SSH_COMMAND: "ssh -i '/tmp/alice' -o IdentitiesOnly=yes",
             GH_TOKEN: "ghp_alice_secret_5678",
             GITEA_TOKEN: "gta_alice_secret_1234",
+            GITEA_INSTANCE_URL: "https://gitea.corp.local",
+            GITEA_CLI_HOST: "https://gitea.corp.local",
+            GITEA_CLI_USER: "alice-gitea",
+            GITEA_CLI_CONFIG_DIR: path.join(dataDir, "xdg", "alice", "gitea-cli"),
             TEAM_COLLAB_OWNER_ID: "alice",
           },
           mcpServers: {},
@@ -860,6 +897,10 @@ describe("AttributionGuard & command classifier", () => {
     expect(reopenedForBob?.env.GIT_AUTHOR_EMAIL).toBe("bob@corp.local");
     expect(reopenedForBob?.env.GH_TOKEN).toBeUndefined();
     expect(reopenedForBob?.env.GITEA_TOKEN).toBeUndefined();
+    expect(reopenedForBob?.env.GITEA_INSTANCE_URL).toBeUndefined();
+    expect(reopenedForBob?.env.GITEA_CLI_HOST).toBeUndefined();
+    expect(reopenedForBob?.env.GITEA_CLI_USER).toBeUndefined();
+    expect(reopenedForBob?.env.GITEA_CLI_CONFIG_DIR).toBeUndefined();
     expect(reopenedForBob?.env.GIT_SSH_COMMAND).toBeUndefined();
     expect(reopenedForBob?.env.PATH).toBe("/usr/bin");
 

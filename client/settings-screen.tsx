@@ -227,6 +227,8 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   const getDiscoveredSourceLabel = useCallback(
     (source: DiscoveredHostAccount["source"]): string => {
       switch (source) {
+        case "gt":
+          return t("settings.discoveredSourceGt");
         case "tea":
           return t("settings.discoveredSourceTea");
         case "gh":

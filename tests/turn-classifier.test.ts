@@ -317,6 +317,66 @@ describe("shared/turn-classifier", () => {
       expect(artifacts.changedFiles?.files).toEqual(["a.ts"]);
       expect(artifacts.toolCallCount).toBe(1);
     });
+
+    it("ignores uppercase OWNER/REPO placeholder PR URLs and prefers shell tool output over assistant prose", () => {
+      const placeholderOnly = {
+        entries: [
+          {
+            turnId: "t_doc",
+            item: {
+              type: "assistant_message",
+              text: "Example from help: https://gitea.com/OWNER/REPO/pulls/13",
+            },
+          },
+        ],
+      };
+      expect(extractTurnArtifacts(placeholderOnly, "t_doc").prUrl).toBeNull();
+
+      const placeholderThenReal = {
+        entries: [
+          {
+            turnId: "t_mixed",
+            item: {
+              type: "assistant_message",
+              text: "Docs show https://gitea.com/OWNER/REPO/pulls/13; real PR is https://git.team.local/org/repo/pulls/77.",
+            },
+          },
+        ],
+      };
+      expect(extractTurnArtifacts(placeholderThenReal, "t_mixed").prUrl).toBe(
+        "https://git.team.local/org/repo/pulls/77",
+      );
+
+      const shellPreferred = {
+        entries: [
+          {
+            turnId: "t_shell",
+            item: {
+              type: "tool_call",
+              callId: "c_pr",
+              name: "bash",
+              status: "completed",
+              error: null,
+              detail: {
+                type: "shell",
+                command: "gt pr create --fill",
+                output: "Created https://git.team.local/org/real/pulls/88\n",
+              },
+            },
+          },
+          {
+            turnId: "t_shell",
+            item: {
+              type: "assistant_message",
+              text: "Related example: https://git.team.local/org/other/pulls/12",
+            },
+          },
+        ],
+      };
+      expect(extractTurnArtifacts(shellPreferred, "t_shell").prUrl).toBe(
+        "https://git.team.local/org/real/pulls/88",
+      );
+    });
   });
 
   describe("buildStopIssueKey, escapeCsvCell & compareIsoTimestamps", () => {

@@ -20,20 +20,20 @@ Open **Settings → Plugins → Team Collab & Bots** (or run Command Center → 
 - **Member ID**: Lowercase identifier matching `/^[a-z0-9][a-z0-9._-]{0,63}$/` (used for `@member` claims, worktree isolation, and SQLite ledger attribution).
 - **Name & Email**: Written to worktree-local Git `user.name` and `user.email` when a workspace is claimed by that member.
 - **Functional Teams**: Comma-separated team slugs (e.g., `fe`, `be`, `qa`, `ops`) used for `@team:<slug>` handoff pools and the Flow Board team view.
-- **Git Credentials (`secrets.json`, mode `0600`)**: Optional SSH key path (`core.sshCommand`) and write-only GitHub, Gitea, or GitLab tokens (`GH_TOKEN`, `GITEA_TOKEN`, `GITLAB_TOKEN`, plus per-member `tea` CLI wrapper `PATH` injected during `agent.open.before`). Existing tokens are never returned in plaintext over RPC; only masked previews are shown.
-- **Import Host Accounts**: One click probes `~/.ssh/*`, existing `gh`/`tea` configs, and `~/.gitconfig` on the daemon host to help populate member records.
+- **Git Credentials (`secrets.json`, mode `0600`)**: Optional SSH key path (`core.sshCommand`) and write-only GitHub, Gitea, or GitLab tokens (`GH_TOKEN`, `GITEA_TOKEN`, `GITEA_INSTANCE_URL`, `GITEA_CLI_CONFIG_DIR`, `GITLAB_TOKEN`, plus per-member `gt`/`tea` CLI wrapper `PATH` injected during `agent.open.before`). Existing tokens are never returned in plaintext over RPC; only masked previews are shown.
+- **Import Host Accounts**: One click probes `~/.ssh/*`, existing `gt` (`gitea-cli/{config.yml,hosts.yml}` with `file` store or async `gt auth token` keyring lookup), legacy `tea`, `gh`, and `~/.gitconfig` on the daemon host to help populate member records.
 
 ### Enforcement & Ledger Policies
 
-| Setting                          | Default | Behavior                                                                                                                        |
-| :------------------------------- | :------ | :------------------------------------------------------------------------------------------------------------------------------ |
-| `enforceWorktreeOnCreate`        | `true`  | Converts new workspaces targeting a non-empty local Git main checkout into an isolated `worktree` branch workspace.             |
-| `blockUnclaimedGitCommitPush`    | `true`  | Appends guard instructions to sessions and denies `git commit`, `git push`, `gh pr create`, and `tea pr create` when unclaimed. |
-| `allowSharedLocalCheckoutCommit` | `false` | Keeps direct commits/pushes in non-worktree main checkouts blocked unless explicitly allowed.                                   |
-| `retentionDays`                  | `90`    | Retention window (7–3650 days) for per-turn usage ledger rows.                                                                  |
-| `auditRetentionDays`             | `180`   | Retention window (7–3650 days) for security and permission audit events.                                                        |
-| `dailyMemberBudgetUsd`           | `0`     | Daily per-member spend alert threshold in USD (`0` disables alerts).                                                            |
-| `dailyWorkspaceBudgetUsd`        | `0`     | Daily per-workspace spend alert threshold in USD (`0` disables alerts).                                                         |
+| Setting                          | Default | Behavior                                                                                                                                                      |
+| :------------------------------- | :------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `enforceWorktreeOnCreate`        | `true`  | Converts new workspaces targeting a non-empty local Git main checkout into an isolated `worktree` branch workspace.                                           |
+| `blockUnclaimedGitCommitPush`    | `true`  | Appends guard instructions to sessions and denies `git commit`, `git push`, `gh pr create`, `gt pr create` / `gt pr new`, and `tea pr create` when unclaimed. |
+| `allowSharedLocalCheckoutCommit` | `false` | Keeps direct commits/pushes in non-worktree main checkouts blocked unless explicitly allowed.                                                                 |
+| `retentionDays`                  | `90`    | Retention window (7–3650 days) for per-turn usage ledger rows.                                                                                                |
+| `auditRetentionDays`             | `180`   | Retention window (7–3650 days) for security and permission audit events.                                                                                      |
+| `dailyMemberBudgetUsd`           | `0`     | Daily per-member spend alert threshold in USD (`0` disables alerts).                                                                                          |
+| `dailyWorkspaceBudgetUsd`        | `0`     | Daily per-workspace spend alert threshold in USD (`0` disables alerts).                                                                                       |
 
 ## 2. Claiming Workspaces and Worktree Isolation
 
