@@ -613,6 +613,8 @@
     "sortRecent": "Latest interaction",
     "sortName": "Name",
     "sortNewest": "Newest",
+    "sortDirectionAsc": "Ascending",
+    "sortDirectionDesc": "Descending",
     "manualOrderToggle": "Manual order",
     "resetManualOrder": "Reset manual order",
     "resetSectionOrder": "Reset section order",
