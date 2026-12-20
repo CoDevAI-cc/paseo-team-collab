@@ -3177,6 +3177,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
         unattendedChildModeGuard: "coerce",
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-20T00:00:00.000Z",
       updatedAt: "2026-12-20T00:00:00.000Z",
     });

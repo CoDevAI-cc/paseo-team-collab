@@ -671,6 +671,7 @@ export class BotGraphService {
         name: bot.name,
         shortName: bot.shortName ?? null,
         scope: bot.scope,
+        hidden: Boolean(bot.hidden),
         teamSlug: bot.teamSlug ?? null,
         avatar: bot.avatar,
         avatarDataUri,

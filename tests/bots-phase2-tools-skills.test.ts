@@ -653,6 +653,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         unattendedChildModeGuard: "coerce",
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-15T00:00:00.000Z",
       updatedAt: "2026-12-15T00:00:00.000Z",
     });
@@ -1223,6 +1224,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         allowedProjectKeys: ["prj_allowed"],
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-15T00:00:00.000Z",
       updatedAt: "2026-12-15T00:00:00.000Z",
     });
@@ -1430,6 +1432,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         allowedProjectKeys: ["prj_allowed"],
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-15T00:00:00.000Z",
       updatedAt: "2026-12-15T00:00:00.000Z",
     });
@@ -2372,6 +2375,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         allowedProjectKeys: [],
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-15T00:00:00.000Z",
       updatedAt: "2026-12-15T00:00:00.000Z",
     });
@@ -2403,6 +2407,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         allowedProjectKeys: [],
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-15T00:00:00.000Z",
       updatedAt: "2026-12-15T00:00:00.000Z",
     });
@@ -2710,6 +2715,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         allowedProjectKeys: options.allowedProjectKeys ?? [],
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-15T00:00:00.000Z",
       updatedAt: "2026-12-15T00:00:00.000Z",
     });
@@ -3490,6 +3496,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         unattendedChildModeGuard: "coerce",
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-15T00:00:00.000Z",
       updatedAt: "2026-12-15T00:00:00.000Z",
     });
@@ -3631,6 +3638,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         unattendedChildModeGuard: "coerce",
       },
       planGateEnabled: true,
+      hidden: false,
       createdAt: "2026-12-15T00:00:00.000Z",
       updatedAt: "2026-12-15T00:00:00.000Z",
     });

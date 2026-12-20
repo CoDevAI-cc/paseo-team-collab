@@ -356,10 +356,14 @@ export class BotStore {
 
   upsertBot(bot: BotDefinition): BotDefinition {
     const parsed = BotDefinitionSchema.parse(bot);
-    const valid =
+    const normalized =
       parsed.scope === "team" && parsed.isPrimaryPersonalBot
         ? BotDefinitionSchema.parse({ ...parsed, isPrimaryPersonalBot: false })
         : parsed;
+    const valid =
+      normalized.isPrimaryPersonalBot && normalized.hidden
+        ? BotDefinitionSchema.parse({ ...normalized, hidden: false })
+        : normalized;
     const current = this.readRegistry();
     const idx = current.bots.findIndex((b) => b.id === valid.id);
     const nextBots = [...current.bots];
@@ -377,10 +381,14 @@ export class BotStore {
     demotedBotIds: string[];
   } {
     const parsed = BotDefinitionSchema.parse(bot);
-    const valid =
+    const normalized =
       parsed.scope === "team" && parsed.isPrimaryPersonalBot
         ? BotDefinitionSchema.parse({ ...parsed, isPrimaryPersonalBot: false })
         : parsed;
+    const valid =
+      normalized.isPrimaryPersonalBot && normalized.hidden
+        ? BotDefinitionSchema.parse({ ...normalized, hidden: false })
+        : normalized;
     const current = this.readRegistry();
     const ownerKey = valid.ownerMemberId.trim().toLowerCase();
     const demotedBotIds: string[] = [];

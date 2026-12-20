@@ -76,6 +76,7 @@ export const BotGraphTopologyBotNodeSchema = z.object({
   name: z.string().min(1),
   shortName: z.string().nullable().default(null),
   scope: BotScopeSchema.catch("personal").default("personal"),
+  hidden: z.boolean().catch(false).default(false),
   teamSlug: z.string().nullable().default(null),
   avatar: BotAvatarSchema.catch(() => ({ ...DEFAULT_BOT_AVATAR })).default(() => ({
     ...DEFAULT_BOT_AVATAR,

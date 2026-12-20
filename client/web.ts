@@ -506,6 +506,7 @@ function cloneBotWorkbenchUi(ui: BotWorkbenchUiPreferences): BotWorkbenchUiPrefe
     draftByThread: { ...ui.draftByThread },
     inspectorTabByBot: { ...ui.inspectorTabByBot },
     splitWidth: ui.splitWidth,
+    showHiddenBots: Boolean(ui.showHiddenBots),
   };
 }
 
@@ -587,6 +588,8 @@ function normalizeBotWorkbenchUi(raw: unknown): BotWorkbenchUiPreferences {
     draftByThread,
     inspectorTabByBot,
     splitWidth: normalizeBotWorkbenchSplitWidth(obj.splitWidth),
+    showHiddenBots:
+      typeof obj.showHiddenBots === "boolean" ? obj.showHiddenBots : defaults.showHiddenBots,
   };
 }
 
@@ -1237,6 +1240,10 @@ function mergePendingLocalPatch(
           {},
         splitWidth:
           incoming.botWorkbenchUi.splitWidth ?? existing.botWorkbenchUi?.splitWidth ?? 1200,
+        showHiddenBots:
+          incoming.botWorkbenchUi.showHiddenBots ??
+          existing.botWorkbenchUi?.showHiddenBots ??
+          false,
       })
     : undefined;
   return {
@@ -4826,6 +4833,24 @@ export function updateBotWorkbenchSplitWidth(width: number): void {
         botWorkbenchUi: {
           ...prev.botWorkbenchUi,
           splitWidth: normalized,
+        },
+      };
+    },
+    { skipAutoStamp: true, skipMemberSyncNotify: true },
+  );
+}
+
+export function updateBotWorkbenchShowHiddenBots(showHiddenBots: boolean): void {
+  const normalized = Boolean(showHiddenBots);
+  updateSidebarPreferences(
+    (prev) => {
+      if (prev.botWorkbenchUi.showHiddenBots === normalized) {
+        return prev;
+      }
+      return {
+        botWorkbenchUi: {
+          ...prev.botWorkbenchUi,
+          showHiddenBots: normalized,
         },
       };
     },

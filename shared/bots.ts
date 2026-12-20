@@ -489,6 +489,7 @@ export const BotDefinitionSchema = z.object({
   autoAttachToAgents: BotAutoAttachModeSchema.catch("off").optional(),
   defaultAttachmentRole: BotAttachmentRoleSchema.catch("collaborator").optional(),
   planGateEnabled: z.boolean().catch(true).default(true),
+  hidden: z.boolean().catch(false).default(false),
   isPrimaryPersonalBot: z.boolean().catch(false).optional(),
   allowedDelegateBotIds: z
     .array(BotIdSchema)
@@ -1274,6 +1275,7 @@ export interface BotCreateStarterPreset {
   readonly defaultNameEn: string;
   readonly defaultAttachmentRole: BotAttachmentRole;
   readonly planGateEnabled: boolean;
+  readonly hidden: boolean;
   readonly recommendedToolGroups: readonly BotBuiltinToolGroup[];
   readonly recommendedEventSubscriptions: readonly BotEventSubscriptionPreset[];
   readonly defaultSoulMarkdown: string;
@@ -1346,6 +1348,7 @@ function buildCreateStarterPresets(): readonly BotCreateStarterPreset[] {
       defaultNameEn: "",
       defaultAttachmentRole: "collaborator",
       planGateEnabled: true,
+      hidden: false,
       recommendedToolGroups: [],
       recommendedEventSubscriptions: [],
       defaultSoulMarkdown: "",
@@ -1361,6 +1364,7 @@ function buildCreateStarterPresets(): readonly BotCreateStarterPreset[] {
       defaultNameEn: "Reviewer",
       defaultAttachmentRole: "approver",
       planGateEnabled: true,
+      hidden: false,
       recommendedToolGroups: ["ops", "notify"],
       recommendedEventSubscriptions: [
         {
@@ -1384,6 +1388,7 @@ function buildCreateStarterPresets(): readonly BotCreateStarterPreset[] {
       defaultNameEn: opsTpl.defaultNameEn,
       defaultAttachmentRole: "collaborator",
       planGateEnabled: true,
+      hidden: false,
       recommendedToolGroups: opsTpl.recommendedToolGroups,
       recommendedEventSubscriptions: opsTpl.recommendedEventSubscriptions,
       defaultSoulMarkdown: opsTpl.defaultSoulMarkdown,
@@ -1399,6 +1404,7 @@ function buildCreateStarterPresets(): readonly BotCreateStarterPreset[] {
       defaultNameEn: "Coordinator",
       defaultAttachmentRole: "collaborator",
       planGateEnabled: true,
+      hidden: false,
       recommendedToolGroups: conductorTpl.recommendedToolGroups,
       recommendedEventSubscriptions: conductorTpl.recommendedEventSubscriptions,
       defaultSoulMarkdown: conductorTpl.defaultSoulMarkdown,
@@ -1450,6 +1456,25 @@ export function isBotCreateStarterDefaultName(name: string): boolean {
 
 export function resolveBotPlanGateEnabled(bot: Pick<BotDefinition, "planGateEnabled">): boolean {
   return bot.planGateEnabled !== false;
+}
+
+export function isBotFrontstageVisible(summary: { bot: Pick<BotDefinition, "hidden"> }): boolean {
+  return summary.bot.hidden !== true;
+}
+
+export function partitionBotsByVisibility<T extends { bot: Pick<BotDefinition, "hidden"> }>(
+  summaries: readonly T[],
+): { visible: T[]; hidden: T[] } {
+  const visible: T[] = [];
+  const hidden: T[] = [];
+  for (const item of summaries) {
+    if (isBotFrontstageVisible(item)) {
+      visible.push(item);
+    } else {
+      hidden.push(item);
+    }
+  }
+  return { visible, hidden };
 }
 
 export interface ManagedBotMetadata {

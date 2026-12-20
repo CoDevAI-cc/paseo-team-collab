@@ -50,6 +50,7 @@ export function makeBotDefinition(overrides: Partial<BotDefinition> = {}): BotDe
     schedules: [],
     eventSubscriptions: [],
     planGateEnabled: true,
+    hidden: false,
     createdAt: DEFAULT_TIMESTAMP,
     updatedAt: DEFAULT_TIMESTAMP,
     ...overrides,
