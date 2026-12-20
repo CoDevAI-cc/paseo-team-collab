@@ -49,6 +49,7 @@ import {
   makeBotDockKey,
   parseManagedBotMetadata,
   parsePrimaryBotDockKey,
+  pickPrimaryBotThreadId,
   refreshLegacyLearningSchedule,
   resolveBotAgentModeCandidates,
   resolveBotThreadKind,
@@ -115,7 +116,7 @@ import {
   type TeamCollabMcpRegistryUpsertInput,
   type TeamMemberProfile,
 } from "../shared/contracts.js";
-import { redactSecrets } from "../shared/turn-classifier.js";
+import { redactSecrets, truncateCodePoints } from "../shared/turn-classifier.js";
 import {
   normalizeArchiveMemoryRelPath,
   normalizeKnowledgeRelPath,
@@ -338,11 +339,28 @@ export const DELEGATION_AUTO_STALE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export function formatScheduleFallbackReason(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? "");
-  const cleaned = redactSecrets(raw).replace(/\s+/g, " ").trim();
+  const firstLine =
+    raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? "";
+  const withoutStack = firstLine.replace(
+    /\s+at\s+(?:[^\s(]+\s+\([^)]*:\d+:\d+\)|(?:file:\/\/|\/|[A-Za-z]:[\\/])\S*:\d+:\d+)[\s\S]*$/,
+    "",
+  );
+  const cleaned = redactSecrets(withoutStack)
+    .replace(/file:\/\/\/[^\s'"`()\[\]{},;<>]+/gi, "<path>")
+    .replace(
+      /(?<=^|[\s'"`(\[=,:])(?:[A-Za-z]:[\\/]|\\\\[A-Za-z0-9._-]+\\)[^\s'"`()\[\]{},;<>:]+/g,
+      "<path>",
+    )
+    .replace(/(?<=^|[\s'"`(\[=,:])(?:~\/|\/(?:[A-Za-z0-9._~@+-]+\/)+)[A-Za-z0-9._~@+-]*/g, "<path>")
+    .replace(/\s+/g, " ")
+    .trim();
   if (!cleaned) {
     return "Unknown error";
   }
-  return cleaned.length > 200 ? `${cleaned.slice(0, 197)}...` : cleaned;
+  return truncateCodePoints(cleaned, 200).trim();
 }
 
 export function applyScheduleFallbackPrefix(
@@ -1370,7 +1388,9 @@ export class BotRuntime {
       }
 
       let resolvedThreadId: string | null = null;
-      if (kind === "schedule" && run.triggerId && run.delivery !== "primary_fallback") {
+      if (run.delivery === "primary_fallback") {
+        resolvedThreadId = pickPrimaryBotThreadId(activeThreadsByBot.get(run.botId) ?? []) ?? null;
+      } else if (kind === "schedule" && run.triggerId) {
         const botThreads = activeThreadsByBot.get(run.botId) ?? [];
         const sched = bot?.schedules.find((s) => s.id === run.triggerId);
         const usesDedicated = !sched || (sched.threadMode ?? "dedicated") === "dedicated";
@@ -3399,7 +3419,6 @@ export class BotRuntime {
           );
           thread = await this.ensureThreadAgent({
             bot,
-            ...(requestedThreadId ? { requestedThreadId } : {}),
             actorMemberId: bot.ownerMemberId,
             paseo,
           });

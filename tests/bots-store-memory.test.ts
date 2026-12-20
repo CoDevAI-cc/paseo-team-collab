@@ -907,4 +907,31 @@ describe("BotStore and BotMemoryStore", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("creates bot_trigger_runs with delivery, fallback_reason, and task_id columns on fresh DBs", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-trigger-fresh-"));
+    try {
+      const store = new BotStore({ dataDir: dir });
+      const mem = new BotMemoryStore(store);
+      const dbPath = path.join(store.botsRootDir, "bots.sqlite");
+      const checkDb = new DatabaseSync(dbPath);
+      const cols = checkDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{
+        name: string;
+      }>;
+      const ddl = checkDb
+        .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bot_trigger_runs'`)
+        .get() as { sql?: string } | undefined;
+      checkDb.close();
+
+      expect(cols.map((c) => c.name)).toEqual(
+        expect.arrayContaining(["task_id", "delivery", "fallback_reason"]),
+      );
+      expect(ddl?.sql).toContain("delivery");
+      expect(ddl?.sql).toContain("fallback_reason");
+      expect(ddl?.sql).toContain("task_id");
+      mem.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -508,6 +508,9 @@ export class BotMemoryStore {
         trigger_id TEXT,
         status TEXT NOT NULL,
         summary TEXT NOT NULL,
+        delivery TEXT,
+        fallback_reason TEXT,
+        task_id TEXT,
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_bot_trigger_runs_bot_created
