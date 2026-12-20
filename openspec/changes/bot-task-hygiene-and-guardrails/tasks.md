@@ -29,10 +29,10 @@
 
 ## Batch 4: Terminal Lingering Sub-Agents & Host Real-Payload Contract Tests (Mechanisms 4 + 5)
 
-- [ ] Add `BotTaskLingeringAgentSchema`, `archiveLingeringAgents` input, and `lingeringAgents` output in `shared/bot-tasks.ts` and `shared/bot-contracts.ts`.
-- [ ] Implement `inspectAndHandleLingeringAgentsOnTerminal` with 4 protection boundaries in `server/bot-task-service.ts` and expose in `server/bot-task-tools.ts`.
-- [ ] Add dismissible lingering banner and opt-in archive action in `client/bot-tasks-panel.tsx` and locales.
-- [ ] Add `tests/host-payload-contracts.test.ts` validating strict `PluginHookAgent` and `PluginHookPayload` contracts.
+- [x] Add `BotTaskLingeringAgentSchema`, `archiveLingeringAgents` input, and `lingeringAgents` output in `shared/bot-tasks.ts` and `shared/bot-contracts.ts`.
+- [x] Implement `inspectAndHandleLingeringAgentsOnTerminal` with 4 protection boundaries in `server/bot-task-service.ts` and expose in `server/bot-task-tools.ts`.
+- [x] Add dismissible lingering banner and opt-in archive action in `client/bot-tasks-panel.tsx` and locales.
+- [x] Add `tests/host-payload-contracts.test.ts` validating strict `PluginHookAgent` and `PluginHookPayload` contracts.
 
 ## Batch 5: Docs, Preview Showcase, Screenshots & Final Verification
 

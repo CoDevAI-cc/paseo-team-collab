@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import {
   BOT_TASK_DRIFT_IDLE_GRACE_MS,
@@ -24,6 +25,9 @@ import {
   isBotTaskLinkTerminalRuntimeStatus,
   isBotTaskTerminalStatus,
   isBotWithinQuietHours,
+  isInternalBotAgentRecord,
+  isManagedBotMetadata,
+  isProjectAllowedByGuardrails,
   parseWorkspaceDispatchedBotMetadata,
   type BotDefinition,
   type BotDelegationRecord,
@@ -39,6 +43,8 @@ import {
   type BotTaskLinkKind,
   type BotTaskLinkRelation,
   type BotTaskLinkRuntimeStatus,
+  type BotTaskLingeringAgent,
+  type BotTaskLingeringProtectedReason,
   type BotTaskListCounts,
   type BotTaskPriority,
   type BotTaskRecord,
@@ -1230,9 +1236,10 @@ export class BotTaskService {
     liveMap: Map<string, LiveAgentMeta> | null;
     nowMs: number;
     actorId: string | null;
-  }): void {
+  }): string[] {
     const { parent, targetStatus, liveMap, nowMs, actorId } = params;
     const visited = new Set<string>([parent.taskId]);
+    const cascadedIds: string[] = [];
     const queue: Array<{ taskId: string; depth: number }> = [{ taskId: parent.taskId, depth: 0 }];
 
     for (let i = 0; i < queue.length; i += 1) {
@@ -1290,6 +1297,7 @@ export class BotTaskService {
             updatedAt: cascaded.task.updatedAt,
           });
           nextQueueIds.push(candidate.taskId);
+          cascadedIds.push(candidate.taskId);
         }
       }
 
@@ -1297,6 +1305,253 @@ export class BotTaskService {
         queue.push({ taskId: nextId, depth: current.depth + 1 });
       }
     }
+    return cascadedIds;
+  }
+
+  private async inspectAndHandleLingeringAgentsOnTerminal(params: {
+    taskIds: readonly string[];
+    actorKind: "member" | "bot";
+    actorId: string;
+    callerBot?: BotDefinition | null;
+    callerAgentId?: string | null;
+    archiveLingeringAgents: boolean;
+    liveMap: Map<string, LiveAgentMeta> | null;
+    paseo?: PaseoApi | null;
+    nowIso: string;
+  }): Promise<BotTaskLingeringAgent[]> {
+    const { taskIds, liveMap, archiveLingeringAgents, callerAgentId, callerBot, actorKind } =
+      params;
+    if (!liveMap || taskIds.length === 0) {
+      return [];
+    }
+    const targetTaskIdSet = new Set(taskIds);
+    const linksMap = this.memoryStore.listTaskLinksForTasks(taskIds);
+    const candidatesByAgent = new Map<
+      string,
+      {
+        agentId: string;
+        taskId: string;
+        linkKind: "agent" | "dispatch" | "delegation";
+        live: LiveAgentMeta;
+        runtimeStatus: BotTaskLinkRuntimeStatus;
+      }
+    >();
+
+    for (const [taskId, links] of linksMap.entries()) {
+      for (const link of links) {
+        if (link.relation !== "executes" && link.relation !== "delegates") {
+          continue;
+        }
+        let agentId: string | null = null;
+        if (link.kind === "agent") {
+          agentId = link.targetId;
+        } else if (link.kind === "dispatch") {
+          const dispatch = this.memoryStore.getBotDispatch(link.targetId);
+          agentId = dispatch?.targetAgentId ?? null;
+        } else if (link.kind === "delegation") {
+          const delegation = this.memoryStore.getDelegation(link.targetId);
+          agentId = delegation?.botAgentId ?? null;
+        } else {
+          // Strictly exclude thread / origin / workspace / handoff links
+          continue;
+        }
+        if (!agentId || candidatesByAgent.has(agentId)) {
+          continue;
+        }
+        const live = liveMap.get(agentId);
+        if (!live || live.archivedAt) {
+          continue;
+        }
+        const rt = this.mapLiveAgentToRuntimeStatus(live);
+        if (
+          rt !== "initializing" &&
+          rt !== "running" &&
+          rt !== "waiting_permission" &&
+          rt !== "needs_input"
+        ) {
+          continue;
+        }
+        candidatesByAgent.set(agentId, {
+          agentId,
+          taskId,
+          linkKind: link.kind,
+          live,
+          runtimeStatus: rt,
+        });
+      }
+    }
+
+    if (candidatesByAgent.size === 0) {
+      return [];
+    }
+
+    const sortedCandidates = Array.from(candidatesByAgent.values()).sort((a, b) => {
+      const aPerm = a.runtimeStatus === "waiting_permission" ? 0 : 1;
+      const bPerm = b.runtimeStatus === "waiting_permission" ? 0 : 1;
+      if (aPerm !== bPerm) return aPerm - bPerm;
+      return a.agentId.localeCompare(b.agentId);
+    });
+
+    const primaryAgentIds = new Set(
+      this.botStore
+        .listBots()
+        .map((b) => b.primaryAgentId?.trim() || "")
+        .filter(Boolean),
+    );
+    const activePaseo = params.paseo ?? this.getPaseo?.() ?? null;
+
+    // Collect other active tasks sharing any candidate agent (via agent, dispatch, or delegation links).
+    const sharedAgentIds = new Set<string>();
+    const activeOtherRows = this.listAllActiveTasksWithExecLinksForBots(
+      this.botStore.listBots().map((b) => b.id),
+    ).filter((r) => !targetTaskIdSet.has(r.taskId));
+    if (activeOtherRows.length > 0) {
+      const otherLinksMap = this.memoryStore.listTaskLinksForTasks(
+        activeOtherRows.map((r) => r.taskId),
+      );
+      for (const otherLinks of otherLinksMap.values()) {
+        for (const l of otherLinks) {
+          if (l.relation !== "executes" && l.relation !== "delegates") continue;
+          if (l.kind === "agent" && candidatesByAgent.has(l.targetId)) {
+            sharedAgentIds.add(l.targetId);
+          } else if (l.kind === "dispatch") {
+            const d = this.memoryStore.getBotDispatch(l.targetId);
+            if (d && candidatesByAgent.has(d.targetAgentId)) {
+              sharedAgentIds.add(d.targetAgentId);
+            }
+          } else if (l.kind === "delegation") {
+            const del = this.memoryStore.getDelegation(l.targetId);
+            if (del && candidatesByAgent.has(del.botAgentId)) {
+              sharedAgentIds.add(del.botAgentId);
+            }
+          }
+        }
+      }
+    }
+
+    const results: BotTaskLingeringAgent[] = [];
+    let archivedAny = false;
+    for (const cand of sortedCandidates) {
+      let protectedReason: BotTaskLingeringProtectedReason | null = null;
+      const agentHandle = activePaseo?.agents?.ref?.(cand.agentId) as
+        | {
+            current?: () => {
+              cwd?: string | null;
+              metadata?: Record<string, unknown> | null;
+              labels?: Record<string, unknown> | null;
+            } | null;
+            archive?: () => Promise<unknown>;
+          }
+        | null
+        | undefined;
+      const snap =
+        typeof agentHandle?.current === "function" ? (agentHandle.current() ?? null) : null;
+      const cwdBase = snap?.cwd ? path.basename(snap.cwd) : null;
+      if (
+        this.memoryStore.getThreadByAgentId(cand.agentId) ||
+        primaryAgentIds.has(cand.agentId) ||
+        isInternalBotAgentRecord(snap) ||
+        isManagedBotMetadata(snap?.metadata)
+      ) {
+        protectedReason = "managed_bot_thread";
+      } else if (callerAgentId && cand.agentId === callerAgentId) {
+        protectedReason = "self_agent";
+      } else if (sharedAgentIds.has(cand.agentId)) {
+        protectedReason = "shared_with_active_task";
+      } else if (
+        actorKind === "bot" &&
+        callerBot &&
+        (callerBot.guardrails.writePolicy === "confirm" ||
+          (callerBot.guardrails.allowedProjectKeys.length > 0 &&
+            !isProjectAllowedByGuardrails(callerBot.guardrails, [
+              cand.live.workspaceId,
+              snap?.cwd ?? null,
+              cwdBase,
+            ])))
+      ) {
+        protectedReason = "policy_denied";
+      } else if (archiveLingeringAgents && typeof agentHandle?.archive !== "function") {
+        protectedReason = "live_unavailable";
+      }
+
+      if (!archiveLingeringAgents || protectedReason !== null) {
+        results.push({
+          agentId: cand.agentId,
+          title: cand.live.title,
+          workspaceId: cand.live.workspaceId,
+          runtimeStatus: cand.runtimeStatus,
+          linkKind: cand.linkKind,
+          taskId: cand.taskId,
+          archived: false,
+          protectedReason,
+        });
+        continue;
+      }
+
+      try {
+        await agentHandle!.archive!();
+        archivedAny = true;
+        this.memoryStore.appendTaskEvent({
+          taskId: cand.taskId,
+          eventKind: "updated",
+          actorKind: "system",
+          actorId: params.actorId,
+          summary: `Archived lingering sub-agent ${cand.agentId}`,
+          detailJson: JSON.stringify({
+            agentId: cand.agentId,
+            previousStatus: cand.runtimeStatus,
+            linkKind: cand.linkKind,
+          }),
+          createdAt: params.nowIso,
+        });
+        results.push({
+          agentId: cand.agentId,
+          title: cand.live.title,
+          workspaceId: cand.live.workspaceId,
+          runtimeStatus: cand.runtimeStatus,
+          linkKind: cand.linkKind,
+          taskId: cand.taskId,
+          archived: true,
+          protectedReason: null,
+        });
+      } catch (err) {
+        results.push({
+          agentId: cand.agentId,
+          title: cand.live.title,
+          workspaceId: cand.live.workspaceId,
+          runtimeStatus: cand.runtimeStatus,
+          linkKind: cand.linkKind,
+          taskId: cand.taskId,
+          archived: false,
+          protectedReason: null,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    if (!archiveLingeringAgents && results.length > 0) {
+      console.warn(
+        `[TeamCollab] Task(s) ${taskIds.join(",")} entered terminal state with ${results.length} active lingering sub-agent(s): ${results.map((r) => `${r.agentId}(${r.runtimeStatus})`).join(", ")}`,
+      );
+    }
+    if (archivedAny) {
+      this.invalidateLiveAgentCache();
+      const affectedBots = new Set<string>();
+      for (const id of taskIds) {
+        const row = this.memoryStore.getTask(id);
+        if (row) affectedBots.add(row.ownerBotId);
+      }
+      if (affectedBots.size > 0) {
+        this.emitTaskChange({
+          botIds: Array.from(affectedBots),
+          taskId: taskIds[0] ?? null,
+          eventKind: "updated",
+          updatedAt: params.nowIso,
+        });
+      }
+    }
+
+    return results;
   }
 
   // ======================== Member RPC Operations ========================
@@ -1637,8 +1892,9 @@ export class BotTaskService {
     acceptanceCriteria?: readonly string[];
     deliverablesAdd?: readonly BotTaskDeliverableInput[];
     deliverablesRemoveIds?: readonly string[];
+    archiveLingeringAgents?: boolean;
     paseo?: PaseoApi | null;
-  }): Promise<{ ok: boolean; task: BotTaskRecord }> {
+  }): Promise<{ ok: boolean; task: BotTaskRecord; lingeringAgents?: BotTaskLingeringAgent[] }> {
     const actor = params.actorMemberId.trim();
     if (!actor) {
       throw new Error("Permission denied: actorMemberId is required to update a task.");
@@ -1722,19 +1978,39 @@ export class BotTaskService {
       eventKind,
       updatedAt: task!.updatedAt,
     });
-    if (
+    const enteredTerminal =
       !isBotTaskTerminalStatus(updated.previousStatus) &&
-      (updated.task.status === "done" || updated.task.status === "cancelled")
-    ) {
-      this.cascadeTerminalToAutoCreatedDescendants({
+      (updated.task.status === "done" || updated.task.status === "cancelled");
+    let cascadedIds: string[] = [];
+    if (enteredTerminal) {
+      cascadedIds = this.cascadeTerminalToAutoCreatedDescendants({
         parent: updated.task,
-        targetStatus: updated.task.status,
+        targetStatus: updated.task.status as "done" | "cancelled",
         liveMap,
         nowMs,
         actorId: actor,
       });
     }
-    return { ok: true, task: task! };
+    let lingeringAgents: BotTaskLingeringAgent[] = [];
+    if (
+      enteredTerminal ||
+      (isBotTaskTerminalStatus(updated.task.status) && params.archiveLingeringAgents === true)
+    ) {
+      lingeringAgents = await this.inspectAndHandleLingeringAgentsOnTerminal({
+        taskIds: [updated.task.taskId, ...cascadedIds],
+        actorKind: "member",
+        actorId: actor,
+        archiveLingeringAgents: params.archiveLingeringAgents === true,
+        liveMap,
+        paseo: params.paseo,
+        nowIso: new Date(nowMs).toISOString(),
+      });
+    }
+    return {
+      ok: true,
+      task: task!,
+      ...(lingeringAgents.length > 0 ? { lingeringAgents } : {}),
+    };
   }
 
   async linkTaskForMember(params: {
@@ -2182,8 +2458,10 @@ export class BotTaskService {
     openspecRef?: string | null;
     acceptanceCriteria?: readonly string[];
     deliverablesAdd?: readonly BotTaskDeliverableInput[];
+    archiveLingeringAgents?: boolean;
+    callerAgentId?: string | null;
     paseo?: PaseoApi | null;
-  }): Promise<BotTaskRecord> {
+  }): Promise<{ task: BotTaskRecord; lingeringAgents?: BotTaskLingeringAgent[] }> {
     const existing = this.memoryStore.getTask(params.taskId);
     if (!existing) {
       throw new Error(`Task '${params.taskId}' not found.`);
@@ -2264,19 +2542,40 @@ export class BotTaskService {
       eventKind,
       updatedAt: task!.updatedAt,
     });
-    if (
+    const enteredTerminal =
       !isBotTaskTerminalStatus(updated.previousStatus) &&
-      (updated.task.status === "done" || updated.task.status === "cancelled")
-    ) {
-      this.cascadeTerminalToAutoCreatedDescendants({
+      (updated.task.status === "done" || updated.task.status === "cancelled");
+    let cascadedIds: string[] = [];
+    if (enteredTerminal) {
+      cascadedIds = this.cascadeTerminalToAutoCreatedDescendants({
         parent: updated.task,
-        targetStatus: updated.task.status,
+        targetStatus: updated.task.status as "done" | "cancelled",
         liveMap,
         nowMs,
         actorId: params.callerBot.id,
       });
     }
-    return task!;
+    let lingeringAgents: BotTaskLingeringAgent[] = [];
+    if (
+      enteredTerminal ||
+      (isBotTaskTerminalStatus(updated.task.status) && params.archiveLingeringAgents === true)
+    ) {
+      lingeringAgents = await this.inspectAndHandleLingeringAgentsOnTerminal({
+        taskIds: [updated.task.taskId, ...cascadedIds],
+        actorKind: "bot",
+        actorId: `bot:${params.callerBot.id}`,
+        callerBot: params.callerBot,
+        callerAgentId: params.callerAgentId ?? null,
+        archiveLingeringAgents: params.archiveLingeringAgents === true,
+        liveMap,
+        paseo: params.paseo,
+        nowIso: new Date(nowMs).toISOString(),
+      });
+    }
+    return {
+      task: task!,
+      ...(lingeringAgents.length > 0 ? { lingeringAgents } : {}),
+    };
   }
 
   async linkTaskForBotTool(params: {

@@ -7,6 +7,7 @@ import {
   BotTaskIdSchema,
   BotTaskLinkKindSchema,
   BotTaskLinkRelationSchema,
+  BotTaskLingeringAgentSchema,
   BotTaskListCountsSchema,
   BotTaskPrioritySchema,
   BotTaskRecordSchema,
@@ -967,10 +968,12 @@ export const teamCollabBotsTaskUpdateRpc = defineRpc({
     acceptanceCriteria: z.array(z.string().trim().min(1).max(300)).max(20).optional(),
     deliverablesAdd: z.array(BotTaskDeliverableInputSchema).max(10).optional(),
     deliverablesRemoveIds: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
+    archiveLingeringAgents: z.boolean().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
     task: BotTaskRecordSchema,
+    lingeringAgents: z.array(BotTaskLingeringAgentSchema).optional(),
   }),
 });
 export type TeamCollabBotsTaskUpdateInput = z.infer<typeof teamCollabBotsTaskUpdateRpc.input>;

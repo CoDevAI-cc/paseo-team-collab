@@ -5,6 +5,7 @@ import { Icon, Loading, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   countBotTaskPendingPermissions,
   type BotDefinition,
+  type BotTaskLingeringAgent,
   type BotTaskListCounts,
   type BotTaskRecord,
 } from "../shared/contracts.js";
@@ -79,6 +80,12 @@ export function BotTasksPanel({
   const [editingTask, setEditingTask] = useState<BotTaskRecord | null>(null);
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
   const [openMenuTaskId, setOpenMenuTaskId] = useState<string | null>(null);
+  const [lingeringNotice, setLingeringNotice] = useState<{
+    taskId: string;
+    taskTitle: string;
+    agents: BotTaskLingeringAgent[];
+  } | null>(null);
+  const [archivingLingering, setArchivingLingering] = useState(false);
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
@@ -101,6 +108,8 @@ export function BotTasksPanel({
       setConfirmForceDispatchId(null);
       setHighlightedTaskId(null);
       setOpenMenuTaskId(null);
+      setLingeringNotice(null);
+      setArchivingLingering(false);
     }
   }, [bot.id]);
 
@@ -203,12 +212,25 @@ export function BotTasksPanel({
     if (!canEdit || !actorMemberId || !hostEntry.updateBotTask || mutatingTaskId) return;
     setMutatingTaskId(task.taskId);
     try {
-      await hostEntry.updateBotTask({
+      const res = await hostEntry.updateBotTask({
         actorMemberId,
         taskId: task.taskId,
         status: nextStatus,
       });
-      toast.show(t("bots.tasksToastSaved"), { variant: "success" });
+      if (res.lingeringAgents && res.lingeringAgents.length > 0) {
+        if (mountedRef.current) {
+          setLingeringNotice({
+            taskId: res.task.taskId,
+            taskTitle: res.task.title,
+            agents: res.lingeringAgents,
+          });
+        }
+        toast.show(t("bots.tasksToastSavedWithLingering", { count: res.lingeringAgents.length }), {
+          variant: "warning",
+        });
+      } else {
+        toast.show(t("bots.tasksToastSaved"), { variant: "success" });
+      }
       emitChanged();
       await loadTasks({ silent: true });
     } catch (error) {
@@ -456,6 +478,150 @@ export function BotTasksPanel({
               <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
             </Pressable>
           ) : null}
+        </View>
+      ) : null}
+
+      {lingeringNotice && lingeringNotice.agents.length > 0 ? (
+        <View
+          testID="bot-tasks-lingering-banner"
+          style={[
+            styles.driftBox,
+            {
+              backgroundColor: lingeringNotice.agents.some(
+                (a) => a.runtimeStatus === "waiting_permission",
+              )
+                ? `${theme.colors.statusDanger}14`
+                : `${theme.colors.statusWarning}14`,
+              borderColor: lingeringNotice.agents.some(
+                (a) => a.runtimeStatus === "waiting_permission",
+              )
+                ? theme.colors.statusDanger
+                : theme.colors.statusWarning,
+            },
+          ]}
+        >
+          <View style={styles.driftTitleRow}>
+            <Icon
+              name="AlertTriangle"
+              size={13}
+              color={
+                lingeringNotice.agents.some((a) => a.runtimeStatus === "waiting_permission")
+                  ? theme.colors.statusDanger
+                  : theme.colors.statusWarning
+              }
+            />
+            <Text
+              numberOfLines={2}
+              style={{
+                flex: 1,
+                fontSize: 11,
+                fontWeight: "600",
+                color: theme.colors.foreground,
+              }}
+            >
+              {t("bots.tasksLingeringBannerTitle", {
+                title: lingeringNotice.taskTitle,
+                count: lingeringNotice.agents.length,
+              })}
+            </Text>
+            <Pressable
+              testID="bot-tasks-lingering-dismiss-btn"
+              accessibilityRole="button"
+              accessibilityLabel={t("bots.tasksLingeringDismissAction")}
+              hitSlop={4}
+              onPress={() => setLingeringNotice(null)}
+            >
+              <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          </View>
+          <View style={{ gap: 2 }}>
+            {lingeringNotice.agents.slice(0, 5).map((agent) => (
+              <Text
+                key={agent.agentId}
+                numberOfLines={1}
+                style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+              >
+                {`• ${agent.title || agent.agentId} (${agent.runtimeStatus}${agent.protectedReason ? `, ${agent.protectedReason}` : ""})`}
+              </Text>
+            ))}
+          </View>
+          {(() => {
+            const eligibleCount = lingeringNotice.agents.filter(
+              (a) => a.protectedReason === null && !a.archived,
+            ).length;
+            if (!canEdit || !actorMemberId || !hostEntry.updateBotTask || eligibleCount === 0) {
+              return null;
+            }
+            return (
+              <View style={styles.actionRow}>
+                <Pressable
+                  testID="bot-tasks-lingering-archive-btn"
+                  accessibilityRole="button"
+                  disabled={archivingLingering || Boolean(mutatingTaskId)}
+                  onPress={() => {
+                    if (!hostEntry.updateBotTask || !actorMemberId || archivingLingering) return;
+                    const targetTaskId = lingeringNotice.taskId;
+                    setArchivingLingering(true);
+                    void hostEntry
+                      .updateBotTask({
+                        actorMemberId,
+                        taskId: targetTaskId,
+                        archiveLingeringAgents: true,
+                      })
+                      .then((res) => {
+                        if (!mountedRef.current) return;
+                        const remaining = (res.lingeringAgents ?? []).filter((a) => !a.archived);
+                        const archivedCount = (res.lingeringAgents ?? []).filter(
+                          (a) => a.archived,
+                        ).length;
+                        if (archivedCount > 0) {
+                          toast.show(
+                            t("bots.tasksLingeringArchivedToast", { count: archivedCount }),
+                            { variant: "success" },
+                          );
+                        }
+                        if (remaining.length > 0) {
+                          setLingeringNotice({
+                            taskId: targetTaskId,
+                            taskTitle: lingeringNotice.taskTitle,
+                            agents: remaining,
+                          });
+                        } else {
+                          setLingeringNotice(null);
+                        }
+                        emitChanged();
+                        void loadTasks({ silent: true });
+                      })
+                      .catch((error) => {
+                        if (!mountedRef.current) return;
+                        toast.error(
+                          t("bots.toastError", {
+                            error: error instanceof Error ? error.message : String(error),
+                          }),
+                        );
+                      })
+                      .finally(() => {
+                        if (mountedRef.current) {
+                          setArchivingLingering(false);
+                        }
+                      });
+                  }}
+                  style={[
+                    styles.actionBtn,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon name="Archive" size={11} color={theme.colors.foreground} />
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
+                    {t("bots.tasksLingeringArchiveAction", { count: eligibleCount })}
+                  </Text>
+                </Pressable>
+              </View>
+            );
+          })()}
         </View>
       ) : null}
 
@@ -1112,6 +1278,13 @@ export function BotTasksPanel({
           editingTask={editingTask}
           sourceThreadId={sourceThreadId}
           onSaved={(savedTask, meta) => {
+            if (meta?.lingeringAgents && meta.lingeringAgents.length > 0) {
+              setLingeringNotice({
+                taskId: savedTask.taskId,
+                taskTitle: savedTask.title,
+                agents: meta.lingeringAgents,
+              });
+            }
             emitChanged();
             void loadTasks({ silent: true });
             if (meta?.dispatchedThreadId && onSwitchToThread && savedTask.ownerBotId === bot.id) {

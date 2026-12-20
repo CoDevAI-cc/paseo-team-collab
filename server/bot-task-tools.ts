@@ -183,10 +183,12 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
       openspecRef: z.string().trim().max(240).nullable().optional(),
       acceptanceCriteria: z.array(z.string().trim().min(1).max(300)).max(20).optional(),
       deliverablesAdd: z.array(BotTaskDeliverableInputSchema).max(10).optional(),
+      archiveLingeringAgents: z.boolean().optional().default(false),
     }),
     execute: async (input, context) => {
       try {
-        const task = await botTaskService.updateTaskForBotTool({
+        const callerAgentId = (context as { agentId?: string | null }).agentId ?? null;
+        const res = await botTaskService.updateTaskForBotTool({
           callerBot: getLiveBot(),
           taskId: input.taskId,
           title: input.title,
@@ -200,11 +202,36 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
           openspecRef: input.openspecRef,
           acceptanceCriteria: input.acceptanceCriteria,
           deliverablesAdd: input.deliverablesAdd,
+          archiveLingeringAgents: input.archiveLingeringAgents,
+          callerAgentId,
           paseo: context.paseo as never,
         });
+        const { task, lingeringAgents } = res;
+        let text = `Updated task ${task.taskId}: status=${task.status}, owner=${task.ownerBotId}.`;
+        if (lingeringAgents && lingeringAgents.length > 0) {
+          const archivedCount = lingeringAgents.filter((a) => a.archived).length;
+          const details = lingeringAgents
+            .map((a) => {
+              let suffix = "active";
+              if (a.archived) {
+                suffix = "archived";
+              } else if (a.protectedReason) {
+                suffix = `protected:${a.protectedReason}`;
+              } else if (a.error) {
+                suffix = `error:${a.error}`;
+              }
+              return `${a.agentId}(${a.runtimeStatus},${suffix})`;
+            })
+            .join(", ");
+          text += ` Lingering sub-agents (${lingeringAgents.length}, archived=${archivedCount}): ${details}.`;
+        }
         return {
-          text: `Updated task ${task.taskId}: status=${task.status}, owner=${task.ownerBotId}.`,
-          structuredContent: { taskId: task.taskId, task },
+          text,
+          structuredContent: {
+            taskId: task.taskId,
+            task,
+            ...(lingeringAgents && lingeringAgents.length > 0 ? { lingeringAgents } : {}),
+          },
         };
       } catch (err) {
         return toErrResult(err);

@@ -2143,4 +2143,147 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
     });
     wbPermReg.dispose();
   });
+
+  it("renders dismissible lingering banner on terminal task close and triggers opt-in archive", async () => {
+    setPlatformOs("ios");
+    const updateCalls: Array<Record<string, unknown>> = [];
+    const activeTask = makeTask({
+      taskId: "tsk_linger_ui",
+      title: "Close With Active Child",
+      status: "in_progress",
+      sourceThreadId: null,
+    });
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBotTasks: async () => ({
+          hostId: "m4",
+          tasks: [activeTask],
+          counts: {
+            total: 1,
+            active: 1,
+            pending: 0,
+            inProgress: 1,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            driftAlert: 0,
+            pendingConfirm: 0,
+            waitingPermission: 0,
+          },
+          nextCursor: null,
+        }),
+        updateBotTask: async (input) => {
+          updateCalls.push(input as unknown as Record<string, unknown>);
+          if (input.archiveLingeringAgents) {
+            return {
+              ok: true,
+              task: { ...activeTask, status: "done" },
+              lingeringAgents: [
+                {
+                  agentId: "ag_wait_1",
+                  title: "Permission Child",
+                  workspaceId: "ws-1",
+                  runtimeStatus: "waiting_permission",
+                  linkKind: "agent",
+                  taskId: activeTask.taskId,
+                  archived: true,
+                  protectedReason: null,
+                },
+                {
+                  agentId: "ag_shared_1",
+                  title: "Shared Child",
+                  workspaceId: "ws-1",
+                  runtimeStatus: "running",
+                  linkKind: "agent",
+                  taskId: activeTask.taskId,
+                  archived: false,
+                  protectedReason: "shared_with_active_task",
+                },
+              ],
+            };
+          }
+          return {
+            ok: true,
+            task: { ...activeTask, status: "done" },
+            lingeringAgents: [
+              {
+                agentId: "ag_wait_1",
+                title: "Permission Child",
+                workspaceId: "ws-1",
+                runtimeStatus: "waiting_permission",
+                linkKind: "agent",
+                taskId: activeTask.taskId,
+                archived: false,
+                protectedReason: null,
+              },
+              {
+                agentId: "ag_shared_1",
+                title: "Shared Child",
+                workspaceId: "ws-1",
+                runtimeStatus: "running",
+                linkKind: "agent",
+                taskId: activeTask.taskId,
+                archived: false,
+                protectedReason: "shared_with_active_task",
+              },
+            ],
+          };
+        },
+      }),
+    );
+
+    let panelRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      panelRenderer = TestRenderer.create(
+        <BotTasksPanel
+          theme={TEST_THEME}
+          hostEntry={reg.entry}
+          bot={SAMPLE_BOT_SUMMARY.bot}
+          actorMemberId="jerry"
+          canEdit
+        />,
+      );
+    });
+    await flushUi();
+
+    await act(async () => {
+      await panelRenderer.root
+        .find((n) => n.props?.testID === "bot-task-primary-done-tsk_linger_ui")
+        .props.onPress();
+    });
+    await flushUi();
+
+    const banner = findAllByTestIdUnique(panelRenderer.root, "bot-tasks-lingering-banner");
+    expect(banner).toHaveLength(1);
+    const archiveBtn = findAllByTestIdUnique(panelRenderer.root, "bot-tasks-lingering-archive-btn");
+    expect(archiveBtn).toHaveLength(1);
+
+    await act(async () => {
+      archiveBtn[0]!.props.onPress();
+    });
+    await flushUi();
+    expect(updateCalls.at(-1)).toMatchObject({
+      taskId: "tsk_linger_ui",
+      archiveLingeringAgents: true,
+    });
+    // Only protected agent remains; archive button disappears, dismiss works
+    expect(
+      findAllByTestIdUnique(panelRenderer.root, "bot-tasks-lingering-archive-btn"),
+    ).toHaveLength(0);
+    await act(async () => {
+      panelRenderer.root
+        .find((n) => n.props?.testID === "bot-tasks-lingering-dismiss-btn")
+        .props.onPress();
+    });
+    expect(
+      panelRenderer.root.findAll((n) => n.props?.testID === "bot-tasks-lingering-banner"),
+    ).toHaveLength(0);
+
+    await act(async () => {
+      panelRenderer.unmount();
+    });
+    reg.dispose();
+  });
 });

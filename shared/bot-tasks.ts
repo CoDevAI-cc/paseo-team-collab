@@ -281,6 +281,28 @@ export const BotTaskListCountsSchema = z.object({
 });
 export type BotTaskListCounts = z.infer<typeof BotTaskListCountsSchema>;
 
+export const BotTaskLingeringProtectedReasonSchema = z.enum([
+  "managed_bot_thread",
+  "shared_with_active_task",
+  "self_agent",
+  "policy_denied",
+  "live_unavailable",
+]);
+export type BotTaskLingeringProtectedReason = z.infer<typeof BotTaskLingeringProtectedReasonSchema>;
+
+export const BotTaskLingeringAgentSchema = z.object({
+  agentId: z.string().min(1),
+  title: z.string().nullable(),
+  workspaceId: z.string().nullable(),
+  runtimeStatus: BotTaskLinkRuntimeStatusSchema,
+  linkKind: z.enum(["agent", "dispatch", "delegation"]),
+  taskId: BotTaskIdSchema,
+  archived: z.boolean(),
+  protectedReason: BotTaskLingeringProtectedReasonSchema.nullable(),
+  error: z.string().nullable().optional(),
+});
+export type BotTaskLingeringAgent = z.infer<typeof BotTaskLingeringAgentSchema>;
+
 export const BotTaskTimelineCardActionSchema = z.enum([
   "created",
   "auto_created",
