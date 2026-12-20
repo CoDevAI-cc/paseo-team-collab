@@ -884,6 +884,7 @@ export class BotDelegationCoordinator {
             name: b.name,
             role: resolveBotDefaultAttachmentRole(b),
             scope: b.scope,
+            hidden: Boolean(b.hidden),
             status: summaryMap.get(b.id)?.status ?? "idle",
             unreadCount: summaryMap.get(b.id)?.unreadCount ?? 0,
             description: b.description ?? null,
@@ -894,7 +895,8 @@ export class BotDelegationCoordinator {
               const mcpInfo =
                 item.mcpServers.length > 0 ? ` · MCPs: ${item.mcpServers.join(", ")}` : "";
               const desc = item.description ? ` — ${item.description}` : "";
-              return `- ${item.id} (${item.name}, role=${item.role}, status=${item.status}${mcpInfo})${desc}`;
+              const hiddenInfo = item.hidden ? ", hidden=true" : "";
+              return `- ${item.id} (${item.name}, role=${item.role}, status=${item.status}${hiddenInfo}${mcpInfo})${desc}`;
             })
             .join("\n");
           return {
@@ -937,6 +939,7 @@ export class BotDelegationCoordinator {
             name: bot.name,
             shortName: bot.shortName ?? null,
             scope: bot.scope,
+            hidden: Boolean(bot.hidden),
             defaultRole: resolveBotDefaultAttachmentRole(bot),
             description: bot.description ?? null,
           }));
@@ -944,7 +947,8 @@ export class BotDelegationCoordinator {
           .map((item) => {
             const alias = item.shortName ? ` / @${item.shortName}` : "";
             const desc = item.description ? ` — ${item.description}` : "";
-            return `- ${item.id} (${item.name}${alias}, scope=${item.scope}, defaultRole=${item.defaultRole})${desc}`;
+            const hiddenInfo = item.hidden ? ", hidden=true" : "";
+            return `- ${item.id} (${item.name}${alias}, scope=${item.scope}, defaultRole=${item.defaultRole}${hiddenInfo})${desc}`;
           })
           .join("\n");
 
@@ -965,6 +969,7 @@ export class BotDelegationCoordinator {
           name: sum.bot.name,
           role: roles[sum.bot.id] ?? "collaborator",
           scope: sum.bot.scope,
+          hidden: Boolean(sum.bot.hidden),
           status: sum.status,
           unreadCount: sum.unreadCount,
           description: sum.bot.description ?? null,
@@ -975,7 +980,8 @@ export class BotDelegationCoordinator {
             const mcpInfo =
               item.mcpServers.length > 0 ? ` · MCPs: ${item.mcpServers.join(", ")}` : "";
             const desc = item.description ? ` — ${item.description}` : "";
-            return `- ${item.id} (${item.name}, role=${item.role}, status=${item.status}${mcpInfo})${desc}`;
+            const hiddenInfo = item.hidden ? ", hidden=true" : "";
+            return `- ${item.id} (${item.name}, role=${item.role}, status=${item.status}${hiddenInfo}${mcpInfo})${desc}`;
           })
           .join("\n");
         const text =

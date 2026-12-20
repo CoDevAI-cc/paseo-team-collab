@@ -1097,6 +1097,7 @@ export const BotWorkbenchUiPreferencesSchema = z.object({
     .catch(() => ({}))
     .default(() => ({})),
   splitWidth: z.number().finite().int().min(240).max(4096).catch(1200).default(1200),
+  showHiddenBots: z.boolean().catch(false).default(false),
 });
 export type BotWorkbenchUiPreferences = z.infer<typeof BotWorkbenchUiPreferencesSchema>;
 
@@ -1106,6 +1107,7 @@ export function cloneDefaultBotWorkbenchUiPreferences(): BotWorkbenchUiPreferenc
     draftByThread: {},
     inspectorTabByBot: {},
     splitWidth: 1200,
+    showHiddenBots: false,
   };
 }
 

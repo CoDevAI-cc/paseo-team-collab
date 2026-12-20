@@ -309,6 +309,22 @@ export function BotGraphDetailDrawer({
                 )}
               </Text>
             </View>
+            {b.hidden ? (
+              <View
+                testID={`bot-graph-drawer-hidden-${b.botId}`}
+                style={[
+                  styles.pill,
+                  {
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+              >
+                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                  {t("bots.hiddenBadge")}
+                </Text>
+              </View>
+            ) : null}
             {b.driftAlertTaskCount > 0 ? (
               <View
                 style={[

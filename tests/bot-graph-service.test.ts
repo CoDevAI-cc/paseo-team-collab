@@ -1631,4 +1631,28 @@ describe("Team Bots Phase 3: BotGraphService", () => {
     expect(botNode.threadSummaries[0]?.threadId).toBe("thr_many_54");
     expect(botNode.threadSummaries[0]?.title).toBe("thr_many_54");
   });
+
+  it("retains hidden bots in getTopology and marks node.hidden = true", async () => {
+    const visibleBot = makeTeamBot("bot-topo-vis", "Visible Bot", "alice");
+    const hiddenBot = makeBotDefinition({
+      id: "bot-topo-hid",
+      name: "Hidden Curator",
+      scope: "team",
+      ownerMemberId: "alice",
+      hidden: true,
+    });
+    botStore.upsertBot(visibleBot);
+    botStore.upsertBot(hiddenBot);
+
+    const graphSvc = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+    });
+    const topo = await graphSvc.getTopology({ actorMemberId: "alice" });
+    expect(topo.bots.find((b) => b.botId === "bot-topo-vis")?.hidden).toBe(false);
+    expect(topo.bots.find((b) => b.botId === "bot-topo-hid")?.hidden).toBe(true);
+  });
 });

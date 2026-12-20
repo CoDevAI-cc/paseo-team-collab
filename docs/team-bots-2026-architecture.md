@@ -246,3 +246,20 @@ sequenceDiagram
   - `reopenSoftArchivedThread` 在 `BEGIN IMMEDIATE` 事务内先清空归档字段再按需提升 Primary，保护 `idx_bot_threads_single_primary` 唯一索引。
   - `updateTask` / `bot_task_update` 新增 `sourceThreadId`（支持 `null` 显式解绑），同事务清理旧 `origin` thread 链接；`linkTask(kind="thread")` 对称校验目标线程所在 Bot 访问/写权限并拒绝活跃任务绑定 `"paseo_archived"` 线程。
   - `BotGraphTaskFlowNode` 新增 `sourceThreadId` 与 fail-closed 过滤后的 `linkedThreads`，在任务推进图卡片内展示精简线程标并在详情抽屉支持一键跳回对应线程（不新增独立 Thread 节点）。
+
+---
+
+## 十一、后台运行 Bot（隐藏前台入口）
+
+- **架构边界**：`hidden` 是**前台呈现标识**，不是权限或启用开关。服务端 `listBots`、`getBotInbox`、`getBotTaskSummaryCountsMap`、`BotScheduler`、事件订阅、委派执行、进化提案与任务汇总一律不过滤 `hidden`，仅由客户端前台入口过滤；禁止用 `canMemberViewBot` 实现隐藏。
+- **契约与持久化（`shared/bots.ts`、`shared/bot-contracts.ts`、`shared/bot-graph-model.ts`、`shared/settings.ts`、`server/bot-runtime.ts`、`server/bot-store.ts`）**：
+  - `BotDefinitionSchema.hidden`：`z.boolean().catch(false).default(false)`；`teamCollabBotsCreateRpc` / `teamCollabBotsUpdateRpc` 增加可选 `hidden`；旧 `bots-registry.json` 缺字段默认解析为 `false`，保持 settings `version: 1`。
+  - `createBot` 默认 `hidden: false`；`updateBot` 省略 `hidden` 保留原值；`isPrimaryPersonalBot === true` 时在 `createBot`、`updateBot`、`ensurePrimaryBot` 及 `BotStore` 持久化层统一强制 `hidden: false`。
+  - `BotGraphTopologyBotNodeSchema.hidden` 默认 `false`；`BotWorkbenchUiPreferencesSchema.showHiddenBots` 默认 `false`（设备级持久化）。
+- **单一真源与后台透出（`shared/bots.ts`、`server/bot-delegation.ts`、`server/bot-graph-service.ts`）**：
+  - `isBotFrontstageVisible(summary)` 与 `partitionBotsByVisibility(summaries)` 统一定义在 `shared/bots.ts` 并由客户端前台入口复用。
+  - `team_bot_list`（位于 `server/bot-delegation.ts`）不过滤 `hidden`，在 `structuredContent` 中透出 `hidden` 字段，并在文本行中对后台 Bot 附带 `hidden=true`，保证主 Agent 仍可发现与委派给后台 Bot。
+- **前台入口与管理恢复路径（`client/`、`index.client.tsx`）**：
+  - `BotDock` 默认隐藏后台 Bot，但 `alertSummary`、`delegatedRunningTotal` 与 `resolvePrimaryPersonalBotSelection` 仍基于全量 `summaries`。菜单提供持久化开关「显示隐藏 Bot / 隐藏后台 Bot」，开启后归入列表尾部可折叠「后台 Bot」分组（muted 样式 + 「后台」badge，可正常打开 Workbench）。
+  - `AgentBotComposerItem` 与 `/bot` slash 过滤后台 Bot；`team-collab-open-bots` 优先打开首个非隐藏 Bot，全部隐藏时回退首个 Bot；`AgentBotsPanel` 不过滤（避免中途隐藏导致已挂载上下文丢失）。
+  - `BotEditorModal` 提供「后台运行（隐藏）」开关（主 Bot 禁用并提示不可隐藏）；`BotWorkbenchScreen` 顶部展示「后台 Bot」横幅及「在前台显示」按钮（仅 `canEdit` 可见）；`BotTopologyView`、`BotGraphDetailDrawer` 与 `BotInboxSheet` 保留后台 Bot 并显示「后台」badge。

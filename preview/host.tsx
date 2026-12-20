@@ -1140,6 +1140,10 @@ export function initShowcaseHostRegistry(): void {
             scope,
             ownerMemberId: input.actorMemberId,
             teamSlug: scope === "team" ? (input.teamSlug ?? null) : null,
+            hidden:
+              scope === "personal" && Boolean(input.isPrimaryPersonalBot)
+                ? false
+                : Boolean(input.hidden ?? false),
             isPrimaryPersonalBot:
               scope === "personal" ? Boolean(input.isPrimaryPersonalBot) : false,
             allowedDelegateBotIds: sanitizeAllowedDelegateBotIds(
@@ -1162,6 +1166,11 @@ export function initShowcaseHostRegistry(): void {
               ? Boolean(input.isPrimaryPersonalBot)
               : Boolean(base.bot.isPrimaryPersonalBot);
         }
+        let nextHidden = false;
+        if (!nextPrimary) {
+          nextHidden =
+            input.hidden !== undefined ? Boolean(input.hidden) : Boolean(base.bot.hidden);
+        }
         const nextAllowed =
           input.allowedDelegateBotIds !== undefined
             ? sanitizeAllowedDelegateBotIds(input.allowedDelegateBotIds, base.bot.id)
@@ -1182,6 +1191,7 @@ export function initShowcaseHostRegistry(): void {
             scope: nextScope,
             teamSlug: nextTeamSlug,
             guardrails: nextGuardrails,
+            hidden: nextHidden,
             isPrimaryPersonalBot: nextPrimary,
             allowedDelegateBotIds: nextAllowed,
             updatedAt: new Date().toISOString(),
@@ -1214,6 +1224,7 @@ export function initShowcaseHostRegistry(): void {
             bot: {
               ...target.bot,
               isPrimaryPersonalBot: true,
+              hidden: false,
               updatedAt: new Date().toISOString(),
             },
           });
@@ -1251,6 +1262,7 @@ export function initShowcaseHostRegistry(): void {
             ownerMemberId: input.actorMemberId,
             teamSlug: null,
             isPrimaryPersonalBot: true,
+            hidden: false,
             allowedDelegateBotIds: [],
             createdAt: now,
             updatedAt: now,
@@ -2073,9 +2085,15 @@ export function useProject<T>(
 function createInitialDevicePrefsValues(): Record<string, unknown> {
   const search = new URLSearchParams(getBrowserWindow()?.location?.search ?? "");
   const groupByParam = search.get("groupBy")?.trim();
+  const showHiddenBotsParam = search.get("showHiddenBots") === "1";
   return {
-    ...(groupByParam === "bot"
-      ? { "sidebar-device-prefs": { groupBy: "bot", defaultMemberId: "alice" } }
+    ...(groupByParam === "bot" || showHiddenBotsParam
+      ? {
+          "sidebar-device-prefs": {
+            ...(groupByParam === "bot" ? { groupBy: "bot", defaultMemberId: "alice" } : {}),
+            ...(showHiddenBotsParam ? { botWorkbenchUi: { showHiddenBots: true } } : {}),
+          },
+        }
       : {}),
     "team-collab": {
       soundAlerts: {

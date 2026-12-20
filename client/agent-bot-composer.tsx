@@ -3,6 +3,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import { useComposer, type PluginComposerItemProps } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import {
+  isBotFrontstageVisible,
   isManagedBotMetadata,
   normalizeAttachedBotRoles,
   parseAttachedBotIdsMetadata,
@@ -73,21 +74,35 @@ export function AgentBotComposerItem({ theme, host }: PluginComposerItemProps) {
   }, [hosts, targetHostId]);
   const hostEntryRef = useRef(hostEntry);
   hostEntryRef.current = hostEntry;
+  const loadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadAvailableBots = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     const listBots = hostEntryRef.current?.listBots;
     if (!hostEntryRef.current || typeof listBots !== "function") {
       setAvailableBots([]);
+      setLoadingBots(false);
       return;
     }
     setLoadingBots(true);
     try {
       const res = await listBots({ actorMemberId: actorMemberId ?? undefined });
-      setAvailableBots(res.bots ?? []);
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+      setAvailableBots((res.bots ?? []).filter(isBotFrontstageVisible));
     } catch {
       // Ignore transient host list failure
     } finally {
-      setLoadingBots(false);
+      if (mountedRef.current && seq === loadSeqRef.current) {
+        setLoadingBots(false);
+      }
     }
   }, [hostEntry, actorMemberId]);
 

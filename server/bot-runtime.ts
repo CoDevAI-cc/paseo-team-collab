@@ -1968,6 +1968,9 @@ export class BotRuntime {
 
     this.saveBotSecretsMap(input.inlineSecretValues, `bot:${botId}:`);
 
+    const nextIsPrimaryPersonalBot =
+      input.scope === "personal" ? Boolean(input.isPrimaryPersonalBot) : false;
+
     const bot: BotDefinition = {
       id: botId,
       name: input.name,
@@ -2001,8 +2004,8 @@ export class BotRuntime {
         ? { defaultAttachmentRole: input.defaultAttachmentRole }
         : {}),
       planGateEnabled: input.planGateEnabled ?? true,
-      isPrimaryPersonalBot:
-        input.scope === "personal" ? Boolean(input.isPrimaryPersonalBot) : false,
+      hidden: nextIsPrimaryPersonalBot ? false : Boolean(input.hidden ?? false),
+      isPrimaryPersonalBot: nextIsPrimaryPersonalBot,
       allowedDelegateBotIds: sanitizeAllowedDelegateBotIds(input.allowedDelegateBotIds, botId),
       createdAt: now,
       updatedAt: now,
@@ -2121,6 +2124,10 @@ export class BotRuntime {
           ? Boolean(input.isPrimaryPersonalBot)
           : Boolean(existing.isPrimaryPersonalBot);
     }
+    let nextHidden = false;
+    if (!nextIsPrimaryPersonalBot) {
+      nextHidden = input.hidden !== undefined ? Boolean(input.hidden) : Boolean(existing.hidden);
+    }
     const nextAllowedDelegateBotIds =
       input.allowedDelegateBotIds !== undefined
         ? sanitizeAllowedDelegateBotIds(input.allowedDelegateBotIds, existing.id)
@@ -2199,6 +2206,7 @@ export class BotRuntime {
         ? { defaultAttachmentRole: input.defaultAttachmentRole ?? existing.defaultAttachmentRole }
         : {}),
       planGateEnabled: input.planGateEnabled ?? existing.planGateEnabled ?? true,
+      hidden: nextHidden,
       isPrimaryPersonalBot: nextIsPrimaryPersonalBot,
       allowedDelegateBotIds: nextAllowedDelegateBotIds,
       updatedAt: new Date().toISOString(),
@@ -2316,6 +2324,7 @@ export class BotRuntime {
       const promoted: BotDefinition = {
         ...target,
         isPrimaryPersonalBot: true,
+        hidden: false,
         updatedAt: new Date().toISOString(),
       };
       const { bot: saved } = this.botStore.upsertBotWithPrimaryExclusivity(promoted);

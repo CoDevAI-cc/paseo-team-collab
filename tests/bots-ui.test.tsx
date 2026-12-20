@@ -2383,4 +2383,374 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       reg.dispose();
     }
   });
+
+  it("hides background bots in BotDock by default while keeping alert counts, persists showHiddenBots toggle, filters Composer, and keeps AgentBotsPanel unfiltered", async () => {
+    setPlatformOs("web");
+    resetSidebarPreferencesForTests();
+    const { AgentBotComposerItem } = await import("../client/agent-bot-composer.js");
+    const { AgentBotsPanel } = await import("../client/agent-bots-panel.js");
+
+    const visibleBot: BotRuntimeSummary = {
+      ...SAMPLE_BOT_SUMMARY,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id: "vis-conductor",
+        name: "Visible Conductor",
+        shortName: "Vis",
+        scope: "team",
+        hidden: false,
+      },
+      status: "idle",
+      unreadCount: 0,
+      needsInputCount: 0,
+      unreadThreadCount: 0,
+      pendingEvolutionCount: 0,
+      driftAlertTaskCount: 0,
+      threads: [],
+    };
+    const hiddenBot: BotRuntimeSummary = {
+      ...SAMPLE_BOT_SUMMARY,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id: "bg-curator",
+        name: "Nightly Curator",
+        shortName: "Curator",
+        scope: "team",
+        hidden: true,
+      },
+      status: "waiting_permission",
+      unreadCount: 2,
+      needsInputCount: 1,
+      unreadThreadCount: 2,
+      pendingEvolutionCount: 1,
+      driftAlertTaskCount: 1,
+      threads: [],
+    };
+
+    const openedTargets: Array<{ hostId: string; botId: string }> = [];
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({ hostId: "m4", bots: [visibleBot, hiddenBot] }),
+      getAgentBots: async (input) => ({
+        hostId: "m4",
+        agentId: input.agentId,
+        attachedBotIds: ["bg-curator"],
+        attachedBotRoles: { "bg-curator": "collaborator" },
+        attachedBots: [hiddenBot],
+        availableBots: [visibleBot, hiddenBot],
+        delegations: [],
+        ownerClaimed: true,
+        pendingReload: false,
+      }),
+      setAgentBots: async (input) => ({
+        ok: true,
+        hostId: "m4",
+        agentId: input.agentId ?? "ag_human_1",
+        attachedBotIds: input.botIds,
+        attachedBotRoles: input.botRoles ?? {},
+        attachedBots: [hiddenBot],
+        reloadStatus: "reloaded",
+      }),
+    });
+
+    let dockRenderer: TestRenderer.ReactTestRenderer | null = null;
+    let composerRenderer: TestRenderer.ReactTestRenderer | null = null;
+    let panelRenderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        dockRenderer = TestRenderer.create(
+          <BotDock
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            isCompactOrTouch={false}
+            onOpenBot={(target) => openedTargets.push(target)}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 30));
+      });
+
+      // Default: hidden bot is excluded from frontstage tiles, while alerts stay counted
+      const initialText = collectTextContent(dockRenderer!.root).join(" ").replace(/\s+/g, " ");
+      expect(initialText).toContain("Vis");
+      expect(initialText).not.toContain("Curator");
+      expect(initialText).toContain("! 1");
+      expect(initialText).toContain("✦ 1");
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-dock-drift-alert-badge").length,
+      ).toBeGreaterThan(0);
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-dock-background-group"),
+      ).toHaveLength(0);
+
+      // Open dock menu and enable "Show hidden bots"
+      const menuBtn = dockRenderer!.root.findAll(
+        (n) => n.props?.accessibilityLabel === "bots.dockMenuA11y",
+      )[0]!;
+      await act(async () => {
+        menuBtn.props.onPress();
+      });
+      const toggleBtn = dockRenderer!.root.findAll(
+        (n) => n.props?.testID === "bot-dock-toggle-hidden-bots",
+      )[0]!;
+      await act(async () => {
+        toggleBtn.props.onPress();
+      });
+
+      expect(getSidebarPreferences().botWorkbenchUi.showHiddenBots).toBe(true);
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-dock-background-group").length,
+      ).toBeGreaterThan(0);
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-dock-hidden-badge-bg-curator")
+          .length,
+      ).toBeGreaterThan(0);
+
+      // Collapse and re-expand background group
+      const groupToggle = dockRenderer!.root.findAll(
+        (n) => n.props?.testID === "bot-dock-background-group-toggle",
+      )[0]!;
+      await act(async () => {
+        groupToggle.props.onPress();
+      });
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-dock-background-list"),
+      ).toHaveLength(0);
+      await act(async () => {
+        groupToggle.props.onPress();
+      });
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-dock-background-list").length,
+      ).toBeGreaterThan(0);
+
+      // Click hidden bot row opens Workbench
+      const bgRowBtn = dockRenderer!.root.findAll(
+        (n) => n.props?.accessibilityLabel === "Nightly Curator",
+      )[0]!;
+      await act(async () => {
+        bgRowBtn.props.onPress();
+      });
+      expect(openedTargets[0]).toEqual(
+        expect.objectContaining({ hostId: "m4", botId: "bg-curator" }),
+      );
+
+      // Remount verifies persisted preference stays true
+      await act(async () => dockRenderer!.unmount());
+      dockRenderer = null;
+      await act(async () => {
+        dockRenderer = TestRenderer.create(
+          <BotDock theme={TEST_THEME} actorMemberId="jerry" isCompactOrTouch={false} />,
+        );
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-dock-background-group").length,
+      ).toBeGreaterThan(0);
+
+      // Composer filters out hidden bots
+      composerMockBox.current = {
+        ...composerMockBox.current,
+        agent: { id: "ag_human_1", metadata: {} },
+      };
+      await act(async () => {
+        composerRenderer = TestRenderer.create(
+          <AgentBotComposerItem
+            theme={TEST_THEME}
+            host={{ id: "m4", label: "m4" } as never}
+            layout={{ compact: false, width: 800, height: 600, platform: "web" } as never}
+          />,
+        );
+      });
+      const triggerBtn = composerRenderer!.root.findAll(
+        (n) => n.props?.accessibilityLabel === "bots.composerBtnA11y",
+      )[0]!;
+      await act(async () => {
+        triggerBtn.props.onPress();
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      const composerText = collectTextContent(composerRenderer!.root).join(" ");
+      expect(composerText).toContain("Visible Conductor");
+      expect(composerText).not.toContain("Nightly Curator");
+
+      // AgentBotsPanel does NOT filter hidden bots
+      await act(async () => {
+        panelRenderer = TestRenderer.create(
+          React.createElement(AgentBotsPanel, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            params: { agentId: "ag_human_1" },
+          } as never),
+        );
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      const panelText = collectTextContent(panelRenderer!.root).join(" ");
+      expect(panelText).toContain("Nightly Curator");
+      expect(panelText).toContain("Visible Conductor");
+    } finally {
+      if (dockRenderer) await act(async () => dockRenderer!.unmount());
+      if (composerRenderer) await act(async () => composerRenderer!.unmount());
+      if (panelRenderer) await act(async () => panelRenderer!.unmount());
+      reg.dispose();
+    }
+  });
+
+  it("hides reorder actions for background bots and skips hidden neighbors when moving visible bots in all scope", async () => {
+    setPlatformOs("web");
+    resetSidebarPreferencesForTests();
+    updateSidebarPreferences({
+      botDockScopeFilter: "all",
+      botWorkbenchUi: { showHiddenBots: true },
+      pinnedBotKeys: [],
+      botOrder: ["host-a:bot-bg", "host-a:bot-a", "host-a:bot-b"],
+    });
+
+    const makeBot = (id: string, name: string, hidden: boolean): BotRuntimeSummary => ({
+      ...SAMPLE_BOT_SUMMARY,
+      hostId: "host-a",
+      canEdit: true,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id,
+        name,
+        shortName: name,
+        scope: "team",
+        hidden,
+      },
+      status: "idle",
+      unreadCount: 0,
+      needsInputCount: 0,
+      unreadThreadCount: 0,
+      pendingEvolutionCount: 0,
+      driftAlertTaskCount: 0,
+      threads: [],
+    });
+
+    const botBg = makeBot("bot-bg", "BG", true);
+    const botA = makeBot("bot-a", "Alpha", false);
+    const botB = makeBot("bot-b", "Beta", false);
+
+    const reg = registerTeamCollabHost({
+      hostId: "host-a",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({ hostId: "host-a", bots: [botBg, botA, botB] }),
+    });
+
+    const findMenuButtons = (root: TestRenderer.ReactTestInstance) =>
+      root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.accessibilityLabel === "bots.tileActionsA11y" &&
+          n.parent?.props?.accessibilityLabel !== "bots.tileActionsA11y",
+      );
+
+    let dockRenderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        dockRenderer = TestRenderer.create(
+          <BotDock theme={TEST_THEME} actorMemberId="jerry" isCompactOrTouch={false} />,
+        );
+        await new Promise((r) => setTimeout(r, 40));
+      });
+
+      // (a) Background bot ⋯ menu hides Pin / Move Left / Move Right while keeping Workbench & Edit
+      const initialMenuBtns = findMenuButtons(dockRenderer!.root);
+      expect(initialMenuBtns).toHaveLength(3); // Alpha, Beta, then BG in background group
+      await act(async () => {
+        initialMenuBtns[2]!.props.onPress();
+      });
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-menu-pin-bot-bg"),
+      ).toHaveLength(0);
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-menu-move-left-bot-bg"),
+      ).toHaveLength(0);
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-menu-move-right-bot-bg"),
+      ).toHaveLength(0);
+      const bgMenuText = collectTextContent(dockRenderer!.root).join(" ");
+      expect(bgMenuText).toContain("bots.menuOpenWorkbench");
+      expect(bgMenuText).toContain("bots.menuEdit");
+
+      // Dismiss BG menu via its modal onOpenChange or opening Alpha menu directly
+      await act(async () => {
+        findMenuButtons(dockRenderer!.root)[0]!.props.onPress();
+      });
+
+      // (b1) With botOrder [bg, a, b], Move Left on Alpha does NOT swap with adjacent hidden BG
+      const moveLeftAlpha = dockRenderer!.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" && n.props?.testID === "bot-menu-move-left-bot-a",
+      )[0]!;
+      await act(async () => {
+        moveLeftAlpha.props.onPress();
+      });
+      expect(getSidebarPreferences().botOrder).toEqual([
+        "host-a:bot-bg",
+        "host-a:bot-a",
+        "host-a:bot-b",
+      ]);
+
+      // Move Left on Beta swaps Beta before Alpha while keeping BG at index 0
+      await act(async () => {
+        findMenuButtons(dockRenderer!.root)[1]!.props.onPress();
+      });
+      const moveLeftBeta1 = dockRenderer!.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" && n.props?.testID === "bot-menu-move-left-bot-b",
+      )[0]!;
+      await act(async () => {
+        moveLeftBeta1.props.onPress();
+      });
+      expect(getSidebarPreferences().botOrder).toEqual([
+        "host-a:bot-bg",
+        "host-a:bot-b",
+        "host-a:bot-a",
+      ]);
+
+      // (b2) With botOrder [a, bg, b], Move Left on Beta skips hidden BG in one click
+      await act(async () => {
+        updateSidebarPreferences({
+          botOrder: ["host-a:bot-a", "host-a:bot-bg", "host-a:bot-b"],
+        });
+      });
+      await act(async () => {
+        findMenuButtons(dockRenderer!.root)[1]!.props.onPress();
+      });
+      const moveLeftBeta2 = dockRenderer!.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" && n.props?.testID === "bot-menu-move-left-bot-b",
+      )[0]!;
+      await act(async () => {
+        moveLeftBeta2.props.onPress();
+      });
+      expect(getSidebarPreferences().botOrder).toEqual([
+        "host-a:bot-b",
+        "host-a:bot-a",
+        "host-a:bot-bg",
+      ]);
+    } finally {
+      if (dockRenderer) await act(async () => dockRenderer!.unmount());
+      reg.dispose();
+    }
+  });
 });

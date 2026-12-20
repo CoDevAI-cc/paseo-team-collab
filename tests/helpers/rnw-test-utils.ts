@@ -237,6 +237,7 @@ export const SAMPLE_BOT_SUMMARY: BotRuntimeSummary = {
       unattendedChildModeGuard: "coerce",
     },
     planGateEnabled: true,
+    hidden: false,
     createdAt: "2026-12-15T00:00:00.000Z",
     updatedAt: "2026-12-15T00:00:00.000Z",
   },

@@ -755,12 +755,41 @@ export function BotTopologyView({
                       theme={theme}
                     />
                     <View style={{ flex: 1, gap: 2 }}>
-                      <Text
-                        numberOfLines={1}
-                        style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}
-                      >
-                        {b.name}
-                      </Text>
+                      <View style={styles.botTitleRow}>
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            fontSize: 12,
+                            fontWeight: "600",
+                            color: theme.colors.foreground,
+                            flexShrink: 1,
+                          }}
+                        >
+                          {b.name}
+                        </Text>
+                        {b.hidden ? (
+                          <View
+                            testID={`graph-bot-hidden-badge-${b.botId}`}
+                            style={[
+                              styles.hiddenBadge,
+                              {
+                                backgroundColor: theme.colors.surface0,
+                                borderColor: theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 10,
+                                fontWeight: "600",
+                                color: theme.colors.foregroundMuted,
+                              }}
+                            >
+                              {t("bots.hiddenBadge")}
+                            </Text>
+                          </View>
+                        ) : null}
+                      </View>
                       <Text
                         numberOfLines={1}
                         style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
@@ -1123,12 +1152,41 @@ export function BotTopologyView({
                       theme={theme}
                     />
                     <View style={{ flex: 1 }}>
-                      <Text
-                        numberOfLines={1}
-                        style={{ fontSize: 12, fontWeight: "700", color: theme.colors.foreground }}
-                      >
-                        {b.name}
-                      </Text>
+                      <View style={styles.botTitleRow}>
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            fontSize: 12,
+                            fontWeight: "700",
+                            color: theme.colors.foreground,
+                            flexShrink: 1,
+                          }}
+                        >
+                          {b.name}
+                        </Text>
+                        {b.hidden ? (
+                          <View
+                            testID={`graph-bot-hidden-badge-${b.botId}`}
+                            style={[
+                              styles.hiddenBadge,
+                              {
+                                backgroundColor: theme.colors.surface0,
+                                borderColor: theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 10,
+                                fontWeight: "600",
+                                color: theme.colors.foregroundMuted,
+                              }}
+                            >
+                              {t("bots.hiddenBadge")}
+                            </Text>
+                          </View>
+                        ) : null}
+                      </View>
                       <Text
                         numberOfLines={1}
                         style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
@@ -1588,5 +1646,18 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 3,
+  },
+  botTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    minWidth: 0,
+  },
+  hiddenBadge: {
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 4,
+    borderWidth: 1,
+    flexShrink: 0,
   },
 });
