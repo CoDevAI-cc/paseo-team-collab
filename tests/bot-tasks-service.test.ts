@@ -24,7 +24,9 @@ import {
   BotTaskRecordSchema,
   DEFAULT_BOT_GUARDRAILS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
+  TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
   TEAM_COLLAB_TASK_ID_META_KEY,
   isBotTaskLinkFailureRuntimeStatus,
@@ -186,7 +188,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       const verifyDb = new DatabaseSync(path.join(storeV0.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(7);
+      ).toBe(8);
       const tables = (
         verifyDb
           .prepare(`SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`)
@@ -279,7 +281,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       const verifyDb = new DatabaseSync(path.join(storeP1.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(7);
+      ).toBe(8);
       const disCols = (
         verifyDb.prepare(`PRAGMA table_info(bot_dispatches)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -394,7 +396,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       const verifyV4Db = new DatabaseSync(path.join(storeV4.botsRootDir, "bots.sqlite"));
       expect(
         (verifyV4Db.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(7);
+      ).toBe(8);
       const v4Tables = (
         verifyV4Db
           .prepare(`SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`)
@@ -948,9 +950,10 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       paseo: mockPaseo as never,
       nowMs: t0 + 16_000,
     });
-    expect(driftIdle.tasks[0]?.driftState).toBe("needs_review");
+    expect(driftIdle.tasks[0]?.driftState).toBe("pending_confirm");
     expect(driftIdle.tasks[0]?.driftReason).toBe("execution_finished_unconfirmed");
-    expect(driftIdle.counts.driftAlert).toBe(1);
+    expect(driftIdle.counts.driftAlert).toBe(0);
+    expect(driftIdle.counts.pendingConfirm).toBe(1);
 
     // When bot thread is actively running -> grace window expands to 60s
     botStatus = "running";
@@ -968,7 +971,8 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       paseo: mockPaseo as never,
       nowMs: t0 + 61_000,
     });
-    expect(driftRunning.tasks[0]?.driftState).toBe("needs_review");
+    expect(driftRunning.tasks[0]?.driftState).toBe("pending_confirm");
+    expect(driftRunning.tasks[0]?.driftReason).toBe("execution_finished_unconfirmed");
 
     // Failure while bot thread idle -> immediate needs_review even at +1s
     botStatus = "idle";
@@ -1443,7 +1447,8 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       Date.parse("2026-12-18T12:00:00.000Z"),
     );
     expect(countsMap.get(batchBot.id)?.activeTaskCount).toBe(205);
-    expect(countsMap.get(batchBot.id)?.driftAlertTaskCount).toBe(expectedDriftCount);
+    expect(countsMap.get(batchBot.id)?.driftAlertTaskCount).toBe(0);
+    expect(countsMap.get(batchBot.id)?.pendingConfirmTaskCount).toBe(expectedDriftCount);
 
     const driftOnlyList = await taskService.listTasksForMember({
       actorMemberId: "alice",
@@ -1453,8 +1458,20 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       paseo: { agents: { list: async () => ({ entries: [] }) } } as never,
       nowMs: Date.parse("2026-12-18T12:00:00.000Z"),
     });
-    expect(driftOnlyList.counts.driftAlert).toBe(expectedDriftCount);
-    expect(driftOnlyList.tasks).toHaveLength(expectedDriftCount);
+    expect(driftOnlyList.counts.driftAlert).toBe(0);
+    expect(driftOnlyList.counts.pendingConfirm).toBe(expectedDriftCount);
+    expect(driftOnlyList.tasks).toHaveLength(0);
+
+    const reviewList = await taskService.listTasksForMember({
+      actorMemberId: "alice",
+      botId: batchBot.id,
+      driftStates: ["needs_review", "pending_confirm"],
+      includeWaitingPermission: true,
+      limit: 50,
+      paseo: { agents: { list: async () => ({ entries: [] }) } } as never,
+      nowMs: Date.parse("2026-12-18T12:00:00.000Z"),
+    });
+    expect(reviewList.tasks).toHaveLength(expectedDriftCount);
 
     // LOW #12: deleteBotData atomically soft-cancels open tasks and clears bot tables
     memoryStore.deleteBotData(batchBot.id);
@@ -2513,7 +2530,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
     });
     for (const id of [closedTask.taskId, archivedTask.taskId]) {
       const row = afterGrace.tasks.find((t) => t.taskId === id)!;
-      expect(row.driftState).toBe("needs_review");
+      expect(row.driftState).toBe("pending_confirm");
       expect(row.driftReason).toBe("execution_finished_unconfirmed");
     }
   });
@@ -3088,5 +3105,543 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
     );
     expect(rejectedLabelOnlyRes).toEqual({ captured: false, taskId: null, autoCreated: false });
     expect(setMetadataCalls).toEqual([]);
+  });
+
+  it("tiers pending_confirm, needs_review, and waitingPermission across counts, filters, prompt injection, and bot_task_list", async () => {
+    const t0 = Date.parse("2026-12-20T10:00:00.000Z");
+    const botThread = {
+      threadId: "thr_tier_1",
+      botId: teamBot.id,
+      agentId: "ag_conductor",
+      title: "Main",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: new Date(t0 - 120_000).toISOString(),
+      lastActivityAt: new Date(t0 - 60_000).toISOString(),
+    };
+    memoryStore.upsertThread(botThread);
+
+    const permTask = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: teamBot.id,
+      title: "Waiting permission task",
+      status: "in_progress",
+      sourceThreadId: botThread.threadId,
+    });
+    await taskService.linkTaskForMember({
+      actorMemberId: "alice",
+      taskId: permTask.task.taskId,
+      kind: "agent",
+      targetId: "ag_perm_wait",
+      relation: "executes",
+    });
+
+    const failedTask = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: teamBot.id,
+      title: "Failed execution task",
+      status: "in_progress",
+      sourceThreadId: botThread.threadId,
+    });
+    await taskService.linkTaskForMember({
+      actorMemberId: "alice",
+      taskId: failedTask.task.taskId,
+      kind: "agent",
+      targetId: "ag_failed_exec",
+      relation: "executes",
+    });
+
+    const confirmTask = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: teamBot.id,
+      title: "Clean finished task",
+      status: "in_progress",
+      sourceThreadId: botThread.threadId,
+    });
+    await taskService.linkTaskForMember({
+      actorMemberId: "alice",
+      taskId: confirmTask.task.taskId,
+      kind: "agent",
+      targetId: "ag_clean_exec",
+      relation: "executes",
+    });
+
+    const mockPaseo = {
+      agents: {
+        list: async () => ({
+          entries: [
+            { id: "ag_conductor", status: "idle" },
+            {
+              id: "ag_perm_wait",
+              status: "running",
+              pendingPermissions: [{ id: "p1", kind: "tool", name: "Bash" }],
+            },
+            {
+              id: "ag_failed_exec",
+              status: "error",
+              lastError: "boom",
+              updatedAt: new Date(t0 - 10_000).toISOString(),
+            },
+            {
+              id: "ag_clean_exec",
+              status: "idle",
+              updatedAt: new Date(t0 - 30_000).toISOString(),
+            },
+          ],
+          pageInfo: { hasMore: false },
+        }),
+      },
+    };
+
+    const onlyDrift = await taskService.listTasksForMember({
+      actorMemberId: "alice",
+      botId: teamBot.id,
+      onlyDriftAlert: true,
+      paseo: mockPaseo as never,
+      nowMs: t0,
+    });
+    expect(onlyDrift.counts.driftAlert).toBe(1);
+    expect(onlyDrift.counts.pendingConfirm).toBe(1);
+    expect(onlyDrift.counts.waitingPermission).toBe(1);
+    expect(onlyDrift.tasks.map((t) => t.taskId)).toEqual([failedTask.task.taskId]);
+
+    const reviewCombined = await taskService.listTasksForMember({
+      actorMemberId: "alice",
+      botId: teamBot.id,
+      driftStates: ["needs_review", "pending_confirm"],
+      includeWaitingPermission: true,
+      paseo: mockPaseo as never,
+      nowMs: t0,
+    });
+    expect(reviewCombined.tasks.map((t) => t.taskId)).toEqual([
+      permTask.task.taskId,
+      failedTask.task.taskId,
+      confirmTask.task.taskId,
+    ]);
+
+    const summaryCounts = await taskService.getBotTaskSummaryCountsMap(
+      [teamBot.id],
+      mockPaseo as never,
+      t0,
+    );
+    expect(summaryCounts.get(teamBot.id)).toEqual({
+      activeTaskCount: 3,
+      driftAlertTaskCount: 1,
+      pendingConfirmTaskCount: 1,
+      waitingPermissionTaskCount: 1,
+    });
+
+    const promptBlock = await taskService.buildActiveTasksPromptBlock(
+      teamBot.id,
+      botThread.threadId,
+      mockPaseo as never,
+    );
+    expect(promptBlock).toContain("[current_thread, NEEDS_REVIEW]");
+    expect(promptBlock).toContain("[current_thread, PENDING_CONFIRM]");
+    expect(promptBlock).toContain("pending_permissions=1");
+    expect(promptBlock!.indexOf(failedTask.task.taskId)).toBeLessThan(
+      promptBlock!.indexOf(confirmTask.task.taskId),
+    );
+
+    const tools = createBotTaskTools({
+      bot: teamBot,
+      botStore,
+      botTaskService: taskService,
+      sourceThreadId: botThread.threadId,
+    });
+    const listTool = tools.find((tool) => tool.name === "bot_task_list")!;
+    const toolRes = await listTool.execute({ scope: "mine", includeClosed: false, limit: 20 }, {
+      paseo: mockPaseo,
+    } as never);
+    expect(toolRes.text).toContain("[in_progress [NEEDS_REVIEW]");
+    expect(toolRes.text).toContain("[in_progress [PENDING_CONFIRM]");
+    expect(toolRes.text).toContain("pending_permissions=1");
+  });
+
+  it("detects terminal lingering sub-agents and enforces all 4 protection boundaries + live_unavailable", async () => {
+    const botThread = {
+      threadId: "thr_linger_1",
+      botId: teamBot.id,
+      agentId: "ag_linger_bot_thread",
+      title: "Main",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-20T09:50:00.000Z",
+      lastActivityAt: "2026-12-20T09:55:00.000Z",
+    };
+    memoryStore.upsertThread(botThread);
+    const confirmBot = botStore.upsertBot({
+      ...teamBot,
+      id: "confirm-linger-bot",
+      guardrails: { ...teamBot.guardrails, writePolicy: "confirm" },
+    });
+
+    const parent = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: teamBot.id,
+      title: "Parent Closing",
+      status: "in_progress",
+    });
+    const otherActive = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: teamBot.id,
+      title: "Other Active Task",
+      status: "in_progress",
+    });
+    const confirmTask = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: confirmBot.id,
+      title: "Confirm Policy Task",
+      status: "in_progress",
+    });
+
+    const archivedIds: string[] = [];
+    const liveAgents = new Map<string, Record<string, unknown>>([
+      [
+        "ag_perm_wait",
+        {
+          id: "ag_perm_wait",
+          title: "Perm Waiter",
+          status: "running",
+          workspaceId: "ws-1",
+          parentAgentId: botThread.agentId,
+          metadata: { [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: teamBot.id },
+          pendingPermissions: [{ id: "p1", kind: "tool", name: "bash" }],
+        },
+      ],
+      [
+        "ag_self",
+        {
+          id: "ag_self",
+          title: "Self Agent",
+          status: "running",
+          workspaceId: "ws-1",
+          parentAgentId: botThread.agentId,
+          pendingPermissions: [],
+        },
+      ],
+      [
+        "ag_shared",
+        {
+          id: "ag_shared",
+          title: "Shared Agent",
+          status: "running",
+          workspaceId: "ws-1",
+          parentAgentId: botThread.agentId,
+          pendingPermissions: [],
+        },
+      ],
+      [
+        botThread.agentId,
+        {
+          id: botThread.agentId,
+          title: "Bot Thread",
+          status: "running",
+          workspaceId: "bot:team-bot",
+          pendingPermissions: [],
+        },
+      ],
+      [
+        "ag_confirm_run",
+        {
+          id: "ag_confirm_run",
+          title: "Confirm Child",
+          status: "running",
+          workspaceId: "ws-1",
+          metadata: { [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: confirmBot.id },
+          pendingPermissions: [],
+        },
+      ],
+    ]);
+
+    memoryStore.addTaskLink({
+      taskId: parent.task.taskId,
+      kind: "agent",
+      targetId: "ag_perm_wait",
+      relation: "executes",
+    });
+    memoryStore.addTaskLink({
+      taskId: parent.task.taskId,
+      kind: "agent",
+      targetId: "ag_self",
+      relation: "executes",
+    });
+    memoryStore.addTaskLink({
+      taskId: parent.task.taskId,
+      kind: "agent",
+      targetId: "ag_shared",
+      relation: "executes",
+    });
+    memoryStore.addTaskLink({
+      taskId: parent.task.taskId,
+      kind: "agent",
+      targetId: botThread.agentId,
+      relation: "executes",
+    });
+    memoryStore.addTaskLink({
+      taskId: otherActive.task.taskId,
+      kind: "agent",
+      targetId: "ag_shared",
+      relation: "executes",
+    });
+    memoryStore.addTaskLink({
+      taskId: confirmTask.task.taskId,
+      kind: "agent",
+      targetId: "ag_confirm_run",
+      relation: "executes",
+    });
+
+    const mockPaseo = {
+      agents: {
+        list: async () => ({
+          entries: Array.from(liveAgents.values()),
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: (id: string) => ({
+          current: () => liveAgents.get(id) ?? null,
+          archive: async () => {
+            archivedIds.push(id);
+            return { archivedAt: new Date().toISOString() };
+          },
+        }),
+      },
+    };
+
+    const botRes = await taskService.updateTaskForBotTool({
+      callerBot: teamBot,
+      taskId: parent.task.taskId,
+      status: "done",
+      callerAgentId: "ag_self",
+      archiveLingeringAgents: true,
+      paseo: mockPaseo as never,
+    });
+    expect(archivedIds).toEqual(["ag_perm_wait"]);
+    expect(botRes.lingeringAgents?.[0]?.agentId).toBe("ag_perm_wait");
+    expect(botRes.lingeringAgents?.[0]?.archived).toBe(true);
+    expect(botRes.lingeringAgents?.find((a) => a.agentId === "ag_self")?.protectedReason).toBe(
+      "self_agent",
+    );
+    expect(botRes.lingeringAgents?.find((a) => a.agentId === "ag_shared")?.protectedReason).toBe(
+      "shared_with_active_task",
+    );
+    expect(
+      botRes.lingeringAgents?.find((a) => a.agentId === botThread.agentId)?.protectedReason,
+    ).toBe("managed_bot_thread");
+
+    const confirmRes = await taskService.updateTaskForBotTool({
+      callerBot: confirmBot,
+      taskId: confirmTask.task.taskId,
+      status: "cancelled",
+      archiveLingeringAgents: true,
+      paseo: mockPaseo as never,
+    });
+    expect(
+      confirmRes.lingeringAgents?.find((a) => a.agentId === "ag_confirm_run")?.protectedReason,
+    ).toBe("policy_denied");
+    expect(archivedIds).toEqual(["ag_perm_wait"]);
+
+    // live_unavailable when agents.ref is absent
+    const noRefTask = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: teamBot.id,
+      title: "No Ref Task",
+      status: "in_progress",
+    });
+    memoryStore.addTaskLink({
+      taskId: noRefTask.task.taskId,
+      kind: "agent",
+      targetId: "ag_perm_wait",
+      relation: "executes",
+    });
+    const noRefRes = await taskService.updateTaskForMember({
+      actorMemberId: "alice",
+      taskId: noRefTask.task.taskId,
+      status: "done",
+      archiveLingeringAgents: true,
+      paseo: {
+        agents: {
+          list: async () => ({
+            entries: Array.from(liveAgents.values()),
+            pageInfo: { hasNextPage: false, endCursor: null },
+          }),
+        },
+      } as never,
+    });
+    expect(
+      noRefRes.lingeringAgents?.find((a) => a.agentId === "ag_perm_wait")?.protectedReason,
+    ).toBe("live_unavailable");
+  });
+
+  it("enforces lingering archive ownership, projectDisplayName allowlist, agents.list metadata fallback, and liveMap===null contract", async () => {
+    const botWithAllowlist = botStore.upsertBot({
+      ...teamBot,
+      id: "allowlist-linger-bot",
+      maintainerMemberIds: ["alice", "bob"],
+      guardrails: {
+        ...teamBot.guardrails,
+        writePolicy: "safe-auto",
+        allowedProjectKeys: ["paseo-team-collab"],
+      },
+    });
+    const task = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: botWithAllowlist.id,
+      title: "Ownership Guard Task",
+      status: "in_progress",
+    });
+
+    const archivedIds: string[] = [];
+    const liveAgents = new Map<string, Record<string, unknown>>([
+      // Member A's human session (not spawned by bot)
+      [
+        "ag_alice_private",
+        {
+          id: "ag_alice_private",
+          title: "Alice Private",
+          status: "running",
+          workspaceId: "ws-alice",
+          cwd: "/repos/alice-app",
+          metadata: {
+            [TEAM_COLLAB_OWNER_META_KEY]: { kind: "member", id: "alice", name: "Alice" },
+          },
+          pendingPermissions: [],
+        },
+      ],
+      // Bot-dispatched worktree child whose cwd slug differs from projectDisplayName
+      [
+        "ag_worktree_child",
+        {
+          id: "ag_worktree_child",
+          title: "Worktree Child",
+          status: "running",
+          workspaceId: "ws-wt-1",
+          cwd: "/worktrees/feat-hygiene",
+          metadata: { [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: botWithAllowlist.id },
+          pendingPermissions: [],
+        },
+      ],
+      // Uncached managed bot thread (ref.current() === null, only agents.list() carries metadata)
+      [
+        "ag_uncached_bot",
+        {
+          id: "ag_uncached_bot",
+          title: "Uncached Bot",
+          status: "running",
+          workspaceId: "bot:other",
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "other-bot" },
+          pendingPermissions: [],
+        },
+      ],
+    ]);
+
+    for (const agentId of ["ag_alice_private", "ag_worktree_child", "ag_uncached_bot"]) {
+      memoryStore.addTaskLink({
+        taskId: task.task.taskId,
+        kind: "agent",
+        targetId: agentId,
+        relation: "executes",
+      });
+    }
+
+    const mockPaseo = {
+      agents: {
+        list: async () => ({
+          entries: Array.from(liveAgents.values()),
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: (id: string) => ({
+          // Simulate uncached handle returning null so detection must rely on agents.list() metadata
+          current: () => null,
+          archive: async () => {
+            archivedIds.push(id);
+            return { archivedAt: new Date().toISOString() };
+          },
+        }),
+      },
+      workspaces: {
+        ref: (wsId: string) => ({
+          refresh: async () => {
+            if (wsId === "ws-wt-1") {
+              return {
+                id: "ws-wt-1",
+                projectId: "proj-ptc",
+                projectDisplayName: "paseo-team-collab",
+                workspaceDirectory: "/worktrees/feat-hygiene",
+                metadata: {},
+              };
+            }
+            return {
+              id: wsId,
+              metadata: {
+                [TEAM_COLLAB_OWNER_META_KEY]: { kind: "member", id: "alice", name: "Alice" },
+              },
+            };
+          },
+          current: () => null,
+        }),
+      },
+    };
+
+    // 1. Member B cannot archive Member A's private session; uncached bot metadata is protected
+    const bobRes = await taskService.updateTaskForMember({
+      actorMemberId: "bob",
+      taskId: task.task.taskId,
+      status: "done",
+      archiveLingeringAgents: true,
+      paseo: mockPaseo as never,
+    });
+    expect(
+      bobRes.lingeringAgents?.find((a) => a.agentId === "ag_alice_private")?.protectedReason,
+    ).toBe("policy_denied");
+    expect(
+      bobRes.lingeringAgents?.find((a) => a.agentId === "ag_uncached_bot")?.protectedReason,
+    ).toBe("managed_bot_thread");
+    expect(bobRes.lingeringAgents?.find((a) => a.agentId === "ag_worktree_child")?.archived).toBe(
+      true,
+    );
+    expect(archivedIds).toEqual(["ag_worktree_child"]);
+
+    // 2. Bot cannot archive Member A's non-dispatched session, and projectDisplayName allows worktree child
+    archivedIds.length = 0;
+    const botRes = await taskService.updateTaskForBotTool({
+      callerBot: botWithAllowlist,
+      taskId: task.task.taskId,
+      archiveLingeringAgents: true,
+      paseo: mockPaseo as never,
+    });
+    expect(
+      botRes.lingeringAgents?.find((a) => a.agentId === "ag_alice_private")?.protectedReason,
+    ).toBe("policy_denied");
+    expect(botRes.lingeringAgents?.find((a) => a.agentId === "ag_worktree_child")?.archived).toBe(
+      true,
+    );
+    expect(archivedIds).toEqual(["ag_worktree_child"]);
+
+    // 3. When agents.list throws (liveMap === null) and archiveLingeringAgents=true, return live_unavailable rows
+    archivedIds.length = 0;
+    const downRes = await taskService.updateTaskForMember({
+      actorMemberId: "alice",
+      taskId: task.task.taskId,
+      archiveLingeringAgents: true,
+      paseo: {
+        agents: {
+          list: async () => {
+            throw new Error("daemon offline");
+          },
+          ref: () => ({
+            archive: async () => {
+              archivedIds.push("should-not-happen");
+            },
+          }),
+        },
+      } as never,
+    });
+    expect(archivedIds).toEqual([]);
+    expect(downRes.lingeringAgents).toHaveLength(3);
+    for (const item of downRes.lingeringAgents ?? []) {
+      expect(item.runtimeStatus).toBe("unknown");
+      expect(item.archived).toBe(false);
+      expect(item.protectedReason).toBe("live_unavailable");
+    }
   });
 });

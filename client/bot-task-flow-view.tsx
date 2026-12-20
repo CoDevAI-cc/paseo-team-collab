@@ -82,7 +82,8 @@ export function BotTaskFlowView({
 
   const renderTaskCardContent = (task: BotGraphTaskFlowNode) => {
     const statusColor = getBotTaskStatusTone(task.status, theme);
-    const isDrift = task.driftState === "needs_review";
+    const isDriftAlert = task.driftState === "needs_review";
+    const isPendingConfirm = task.driftState === "pending_confirm";
     return (
       <>
         <Pressable
@@ -116,11 +117,22 @@ export function BotTaskFlowView({
           </Text>
 
           <View style={styles.pillRow}>
-            {isDrift ? (
+            {isDriftAlert ? (
               <View style={[styles.miniPill, { borderColor: theme.colors.statusDanger }]}>
                 <Icon name="AlertTriangle" size={10} color={theme.colors.statusDanger} />
                 <Text style={{ fontSize: 10, fontWeight: "700", color: theme.colors.statusDanger }}>
                   {t("botGraph.driftBadge")}
+                </Text>
+              </View>
+            ) : null}
+            {isPendingConfirm ? (
+              <View
+                testID={`bot-flow-pending-confirm-${task.taskId}`}
+                style={[styles.miniPill, { borderColor: theme.colors.border }]}
+              >
+                <Icon name="Clock" size={10} color={theme.colors.foregroundMuted} />
+                <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                  {t("botGraph.pendingConfirmBadge")}
                 </Text>
               </View>
             ) : null}
@@ -398,12 +410,15 @@ export function BotTaskFlowView({
 
               {dagLayout.nodeRects.map((rect) => {
                 const task = rect.node;
-                const isDrift = task.driftState === "needs_review";
+                const isDriftAlert = task.driftState === "needs_review";
+                const hasPendingPerm = task.mountedAgents.some(
+                  (a) => a.pendingPermissions.length > 0,
+                );
                 const isSelected = selectedTaskId === task.taskId;
                 let borderColor = theme.colors.border;
                 if (isSelected) {
                   borderColor = theme.colors.accent;
-                } else if (isDrift || task.status === "blocked") {
+                } else if (isDriftAlert || hasPendingPerm || task.status === "blocked") {
                   borderColor = theme.colors.statusDanger;
                 } else if (task.unmetDependencies.length > 0) {
                   borderColor = theme.colors.statusWarning;
@@ -438,12 +453,15 @@ export function BotTaskFlowView({
           {[...flow.tasks]
             .sort((a, b) => a.columnIndex - b.columnIndex || a.treeRowIndex - b.treeRowIndex)
             .map((task) => {
-              const isDrift = task.driftState === "needs_review";
+              const isDriftAlert = task.driftState === "needs_review";
+              const hasPendingPerm = task.mountedAgents.some(
+                (a) => a.pendingPermissions.length > 0,
+              );
               const isSelected = selectedTaskId === task.taskId;
               let borderColor = theme.colors.border;
               if (isSelected) {
                 borderColor = theme.colors.accent;
-              } else if (isDrift || task.status === "blocked") {
+              } else if (isDriftAlert || hasPendingPerm || task.status === "blocked") {
                 borderColor = theme.colors.statusDanger;
               }
               return (

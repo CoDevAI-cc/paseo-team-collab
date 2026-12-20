@@ -1294,7 +1294,12 @@ export class BotRuntime {
     actorMemberId: string | null | undefined,
     paseo: PaseoApi | null | undefined,
     agentStates?: Map<string, LiveAgentState>,
-    precomputedTaskCounts?: { activeTaskCount: number; driftAlertTaskCount: number },
+    precomputedTaskCounts?: {
+      activeTaskCount: number;
+      driftAlertTaskCount: number;
+      pendingConfirmTaskCount?: number;
+      waitingPermissionTaskCount?: number;
+    },
   ): Promise<BotRuntimeSummary> {
     const rawThreads = this.memoryStore.listThreads(bot.id);
     const alignedBot = this.alignBotPrimaryAgentId(bot, rawThreads);
@@ -1334,6 +1339,12 @@ export class BotRuntime {
         ? {
             activeTaskCount: taskCounts.activeTaskCount,
             driftAlertTaskCount: taskCounts.driftAlertTaskCount,
+            ...(taskCounts.pendingConfirmTaskCount !== undefined
+              ? { pendingConfirmTaskCount: taskCounts.pendingConfirmTaskCount }
+              : {}),
+            ...(taskCounts.waitingPermissionTaskCount !== undefined
+              ? { waitingPermissionTaskCount: taskCounts.waitingPermissionTaskCount }
+              : {}),
           }
         : {}),
       threads: evaluated.threads,

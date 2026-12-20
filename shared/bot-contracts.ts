@@ -7,6 +7,7 @@ import {
   BotTaskIdSchema,
   BotTaskLinkKindSchema,
   BotTaskLinkRelationSchema,
+  BotTaskLingeringAgentSchema,
   BotTaskListCountsSchema,
   BotTaskPrioritySchema,
   BotTaskRecordSchema,
@@ -886,6 +887,11 @@ export const teamCollabBotsTasksListRpc = defineRpc({
       botId: BotIdSchema.optional(),
       statuses: z.array(BotTaskStatusSchema).max(6).optional(),
       onlyDriftAlert: z.boolean().optional(),
+      driftStates: z
+        .array(z.enum(["pending_confirm", "needs_review"]))
+        .max(2)
+        .optional(),
+      includeWaitingPermission: z.boolean().optional(),
       rootTaskId: BotTaskIdSchema.optional(),
       sourceThreadId: z.string().trim().min(1).max(128).optional(),
       search: z.string().trim().max(200).optional(),
@@ -962,10 +968,12 @@ export const teamCollabBotsTaskUpdateRpc = defineRpc({
     acceptanceCriteria: z.array(z.string().trim().min(1).max(300)).max(20).optional(),
     deliverablesAdd: z.array(BotTaskDeliverableInputSchema).max(10).optional(),
     deliverablesRemoveIds: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
+    archiveLingeringAgents: z.boolean().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
     task: BotTaskRecordSchema,
+    lingeringAgents: z.array(BotTaskLingeringAgentSchema).optional(),
   }),
 });
 export type TeamCollabBotsTaskUpdateInput = z.infer<typeof teamCollabBotsTaskUpdateRpc.input>;

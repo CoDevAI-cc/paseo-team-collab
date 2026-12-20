@@ -3,7 +3,9 @@ import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Loading, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
+  countBotTaskPendingPermissions,
   type BotDefinition,
+  type BotTaskLingeringAgent,
   type BotTaskListCounts,
   type BotTaskRecord,
 } from "../shared/contracts.js";
@@ -42,6 +44,8 @@ const EMPTY_COUNTS: BotTaskListCounts = {
   done: 0,
   cancelled: 0,
   driftAlert: 0,
+  pendingConfirm: 0,
+  waitingPermission: 0,
 };
 
 const POLL_INTERVAL_MS = 10_000;
@@ -76,9 +80,16 @@ export function BotTasksPanel({
   const [editingTask, setEditingTask] = useState<BotTaskRecord | null>(null);
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
   const [openMenuTaskId, setOpenMenuTaskId] = useState<string | null>(null);
+  const [lingeringNotice, setLingeringNotice] = useState<{
+    taskId: string;
+    taskTitle: string;
+    agents: BotTaskLingeringAgent[];
+  } | null>(null);
+  const [archivingLingering, setArchivingLingering] = useState(false);
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
+  const lingeringSeqRef = useRef(0);
   const selfNotifyRef = useRef(false);
   const prevBotIdRef = useRef(bot.id);
 
@@ -92,12 +103,16 @@ export function BotTasksPanel({
   useEffect(() => {
     if (prevBotIdRef.current !== bot.id) {
       prevBotIdRef.current = bot.id;
+      lingeringSeqRef.current += 1;
       setFilter("active");
       setSearchDraft("");
       setSearchQuery("");
       setConfirmForceDispatchId(null);
       setHighlightedTaskId(null);
       setOpenMenuTaskId(null);
+      setLingeringNotice(null);
+      setArchivingLingering(false);
+      setMutatingTaskId(null);
     }
   }, [bot.id]);
 
@@ -132,7 +147,11 @@ export function BotTasksPanel({
       try {
         let filterParams: Partial<Parameters<NonNullable<TeamCollabHostEntry["listBotTasks"]>>[0]>;
         if (filter === "drift") {
-          filterParams = { onlyDriftAlert: true, includeClosed: false };
+          filterParams = {
+            driftStates: ["needs_review", "pending_confirm"],
+            includeWaitingPermission: true,
+            includeClosed: false,
+          };
         } else if (filter === "closed") {
           filterParams = { statuses: ["done", "cancelled"], includeClosed: true };
         } else {
@@ -194,22 +213,44 @@ export function BotTasksPanel({
     nextStatus: "done" | "blocked" | "cancelled" | "pending",
   ) => {
     if (!canEdit || !actorMemberId || !hostEntry.updateBotTask || mutatingTaskId) return;
+    const seq = ++lingeringSeqRef.current;
+    const capturedBotId = bot.id;
+    const isCurrent = () =>
+      mountedRef.current &&
+      seq === lingeringSeqRef.current &&
+      prevBotIdRef.current === capturedBotId;
     setMutatingTaskId(task.taskId);
     try {
-      await hostEntry.updateBotTask({
+      const res = await hostEntry.updateBotTask({
         actorMemberId,
         taskId: task.taskId,
         status: nextStatus,
       });
-      toast.show(t("bots.tasksToastSaved"), { variant: "success" });
+      if (!isCurrent()) {
+        return;
+      }
+      if (res.lingeringAgents && res.lingeringAgents.length > 0) {
+        setLingeringNotice({
+          taskId: res.task.taskId,
+          taskTitle: res.task.title,
+          agents: res.lingeringAgents,
+        });
+        toast.show(t("bots.tasksToastSavedWithLingering", { count: res.lingeringAgents.length }), {
+          variant: "warning",
+        });
+      } else {
+        toast.show(t("bots.tasksToastSaved"), { variant: "success" });
+      }
       emitChanged();
       await loadTasks({ silent: true });
     } catch (error) {
-      toast.error(
-        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
-      );
+      if (isCurrent()) {
+        toast.error(
+          t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+        );
+      }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && prevBotIdRef.current === capturedBotId) {
         setMutatingTaskId(null);
       }
     }
@@ -286,6 +327,9 @@ export function BotTasksPanel({
     [actorMemberId, hostEntry],
   );
 
+  const urgentReviewCount = counts.driftAlert + (counts.waitingPermission ?? 0);
+  const totalReviewCount = urgentReviewCount + (counts.pendingConfirm ?? 0);
+
   const filterChips = useMemo(
     () => [
       {
@@ -298,13 +342,13 @@ export function BotTasksPanel({
       {
         id: "drift" as const,
         label:
-          counts.driftAlert > 0
-            ? `${t("bots.tasksFilterDrift")} (${counts.driftAlert})`
+          totalReviewCount > 0
+            ? `${t("bots.tasksFilterDrift")} (${totalReviewCount})`
             : t("bots.tasksFilterDrift"),
       },
       { id: "closed" as const, label: t("bots.tasksFilterClosed") },
     ],
-    [counts.active, counts.driftAlert, t],
+    [counts.active, totalReviewCount, t],
   );
 
   const showSearchBox = tasks.length > 5 || searchDraft.length > 0 || searchQuery.length > 0;
@@ -315,8 +359,8 @@ export function BotTasksPanel({
         <View style={styles.filterGroup}>
           {filterChips.map((chip) => {
             const active = filter === chip.id;
-            const isDriftWarn = chip.id === "drift" && counts.driftAlert > 0;
-            const isQuietDrift = chip.id === "drift" && counts.driftAlert === 0 && !active;
+            const isDriftWarn = chip.id === "drift" && urgentReviewCount > 0;
+            const isQuietDrift = chip.id === "drift" && totalReviewCount === 0 && !active;
             let chipBorderColor = theme.colors.border;
             if (isDriftWarn) {
               chipBorderColor = theme.colors.statusDanger;
@@ -449,6 +493,180 @@ export function BotTasksPanel({
         </View>
       ) : null}
 
+      {lingeringNotice && lingeringNotice.agents.length > 0 ? (
+        <View
+          testID="bot-tasks-lingering-banner"
+          style={[
+            styles.driftBox,
+            {
+              backgroundColor: lingeringNotice.agents.some(
+                (a) => a.runtimeStatus === "waiting_permission",
+              )
+                ? `${theme.colors.statusDanger}14`
+                : `${theme.colors.statusWarning}14`,
+              borderColor: lingeringNotice.agents.some(
+                (a) => a.runtimeStatus === "waiting_permission",
+              )
+                ? theme.colors.statusDanger
+                : theme.colors.statusWarning,
+            },
+          ]}
+        >
+          <View style={styles.driftTitleRow}>
+            <Icon
+              name="AlertTriangle"
+              size={13}
+              color={
+                lingeringNotice.agents.some((a) => a.runtimeStatus === "waiting_permission")
+                  ? theme.colors.statusDanger
+                  : theme.colors.statusWarning
+              }
+            />
+            <Text
+              numberOfLines={2}
+              style={{
+                flex: 1,
+                fontSize: 11,
+                fontWeight: "600",
+                color: theme.colors.foreground,
+              }}
+            >
+              {t("bots.tasksLingeringBannerTitle", {
+                title: lingeringNotice.taskTitle,
+                count: lingeringNotice.agents.length,
+              })}
+            </Text>
+            <Pressable
+              testID="bot-tasks-lingering-dismiss-btn"
+              accessibilityRole="button"
+              accessibilityLabel={t("bots.tasksLingeringDismissAction")}
+              hitSlop={4}
+              onPress={() => {
+                lingeringSeqRef.current += 1;
+                setLingeringNotice(null);
+                setArchivingLingering(false);
+              }}
+            >
+              <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          </View>
+          <View style={{ gap: 2 }}>
+            {lingeringNotice.agents.slice(0, 5).map((agent) => {
+              const details = [
+                agent.runtimeStatus,
+                ...(agent.protectedReason ? [agent.protectedReason] : []),
+                ...(agent.error ? [agent.error] : []),
+              ].join(", ");
+              return (
+                <Text
+                  key={agent.agentId}
+                  numberOfLines={1}
+                  style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+                >
+                  {`• ${agent.title || agent.agentId} (${details})`}
+                </Text>
+              );
+            })}
+          </View>
+          {(() => {
+            const eligibleCount = lingeringNotice.agents.filter(
+              (a) => a.protectedReason === null && !a.archived,
+            ).length;
+            if (!canEdit || !actorMemberId || !hostEntry.updateBotTask || eligibleCount === 0) {
+              return null;
+            }
+            return (
+              <View style={styles.actionRow}>
+                <Pressable
+                  testID="bot-tasks-lingering-archive-btn"
+                  accessibilityRole="button"
+                  disabled={archivingLingering || Boolean(mutatingTaskId)}
+                  onPress={() => {
+                    if (!hostEntry.updateBotTask || !actorMemberId || archivingLingering) return;
+                    const seq = ++lingeringSeqRef.current;
+                    const capturedBotId = bot.id;
+                    const targetTaskId = lingeringNotice.taskId;
+                    const targetTaskTitle = lingeringNotice.taskTitle;
+                    const isCurrent = () =>
+                      mountedRef.current &&
+                      seq === lingeringSeqRef.current &&
+                      prevBotIdRef.current === capturedBotId;
+                    setArchivingLingering(true);
+                    void hostEntry
+                      .updateBotTask({
+                        actorMemberId,
+                        taskId: targetTaskId,
+                        archiveLingeringAgents: true,
+                      })
+                      .then((res) => {
+                        if (!isCurrent()) return;
+                        const returned = res.lingeringAgents ?? [];
+                        const remaining = returned.filter((a) => !a.archived);
+                        const archivedCount = returned.filter((a) => a.archived).length;
+                        const failedOrUnavailable = remaining.filter(
+                          (a) => Boolean(a.error) || a.protectedReason === "live_unavailable",
+                        );
+                        if (archivedCount > 0) {
+                          toast.show(
+                            t("bots.tasksLingeringArchivedToast", { count: archivedCount }),
+                            { variant: "success" },
+                          );
+                        } else if (failedOrUnavailable.length > 0) {
+                          toast.error(
+                            t("bots.tasksLingeringArchiveFailedToast", {
+                              count: failedOrUnavailable.length,
+                              reason:
+                                failedOrUnavailable[0]!.error ||
+                                failedOrUnavailable[0]!.protectedReason ||
+                                "live_unavailable",
+                            }),
+                          );
+                        }
+                        if (remaining.length > 0) {
+                          setLingeringNotice({
+                            taskId: targetTaskId,
+                            taskTitle: targetTaskTitle,
+                            agents: remaining,
+                          });
+                        } else {
+                          setLingeringNotice(null);
+                        }
+                        emitChanged();
+                        void loadTasks({ silent: true });
+                      })
+                      .catch((error) => {
+                        if (!isCurrent()) return;
+                        toast.error(
+                          t("bots.toastError", {
+                            error: error instanceof Error ? error.message : String(error),
+                          }),
+                        );
+                      })
+                      .finally(() => {
+                        if (isCurrent()) {
+                          setArchivingLingering(false);
+                        }
+                      });
+                  }}
+                  style={[
+                    styles.actionBtn,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon name="Archive" size={11} color={theme.colors.foreground} />
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
+                    {t("bots.tasksLingeringArchiveAction", { count: eligibleCount })}
+                  </Text>
+                </Pressable>
+              </View>
+            );
+          })()}
+        </View>
+      ) : null}
+
       {loading && tasks.length === 0 ? <Loading /> : null}
 
       {!loading && tasks.length === 0 && filter === "active" && !searchQuery ? (
@@ -515,7 +733,10 @@ export function BotTasksPanel({
 
       {tasks.map((task) => {
         const isClosed = task.status === "done" || task.status === "cancelled";
-        const isDrift = !isClosed && task.driftState === "needs_review";
+        const isDriftAlert = !isClosed && task.driftState === "needs_review";
+        const isPendingConfirm = !isClosed && task.driftState === "pending_confirm";
+        const totalPendingPerms = !isClosed ? countBotTaskPendingPermissions(task) : 0;
+        const hasPendingPermission = totalPendingPerms > 0;
         const isFocused = highlightedTaskId === task.taskId;
         const isBusy = mutatingTaskId === task.taskId;
         const isConfirmingForce = confirmForceDispatchId === task.taskId;
@@ -524,14 +745,14 @@ export function BotTasksPanel({
         const showBlocker =
           (task.status === "blocked" || task.status === "waiting") && Boolean(task.blockedReason);
         let cardBorderColor = theme.colors.border;
-        if (isDrift) {
+        if (isDriftAlert || hasPendingPermission) {
           cardBorderColor = theme.colors.statusDanger;
         } else if (isFocused) {
           cardBorderColor = theme.colors.accent;
         }
 
         const renderPrimaryAction = () => {
-          if (isDrift || isClosed) return null;
+          if (isDriftAlert || isPendingConfirm || hasPendingPermission || isClosed) return null;
 
           if (task.status === "pending") {
             if (!canEdit || !hostEntry.dispatchBotTask) return null;
@@ -815,7 +1036,77 @@ export function BotTasksPanel({
               </Text>
             ) : null}
 
-            {isDrift ? (
+            {hasPendingPermission ? (
+              <View
+                testID={`bot-task-permission-alert-${task.taskId}`}
+                style={[
+                  styles.driftBox,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.statusDanger,
+                  },
+                ]}
+              >
+                <View style={styles.driftTitleRow}>
+                  <Icon name="AlertTriangle" size={13} color={theme.colors.statusDanger} />
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: "600",
+                      color: theme.colors.statusDanger,
+                      flex: 1,
+                    }}
+                  >
+                    {translateCount(
+                      t,
+                      totalPendingPerms,
+                      "bots.tasksPendingPermissionTitleOne",
+                      "bots.tasksPendingPermissionTitle",
+                    )}
+                  </Text>
+                </View>
+                <View style={styles.actionRow}>
+                  {task.sourceThreadId && onSwitchToThread ? (
+                    <Pressable
+                      testID={`bot-task-open-thread-${task.taskId}`}
+                      accessibilityRole="button"
+                      onPress={() => onSwitchToThread(task.sourceThreadId!)}
+                      style={[
+                        styles.actionBtn,
+                        {
+                          backgroundColor: theme.colors.statusDanger,
+                          borderColor: theme.colors.statusDanger,
+                        },
+                      ]}
+                    >
+                      <Icon name="ExternalLink" size={11} color="#ffffff" />
+                      <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>
+                        {t("bots.tasksOpenThreadAction")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  <Pressable
+                    testID={`bot-task-perm-flow-${task.taskId}`}
+                    accessibilityRole="button"
+                    onPress={() => handleOpenTaskFlow(task)}
+                    style={[
+                      styles.actionBtn,
+                      {
+                        backgroundColor: theme.colors.surface1,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Icon name="GitBranch" size={11} color={theme.colors.foreground} />
+                    <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                      {t("bots.tasksOpenFlowAction")}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : null}
+
+            {isDriftAlert ? (
               <View
                 testID={`bot-task-drift-alert-${task.taskId}`}
                 style={[
@@ -878,6 +1169,77 @@ export function BotTasksPanel({
                     >
                       <Icon name="ExternalLink" size={11} color={theme.colors.foreground} />
                       <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                        {t("bots.tasksOpenThreadAction")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </View>
+            ) : null}
+
+            {isPendingConfirm && !hasPendingPermission ? (
+              <View
+                testID={`bot-task-pending-confirm-${task.taskId}`}
+                style={[
+                  styles.driftBox,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <View style={styles.driftTitleRow}>
+                  <Icon name="Clock" size={13} color={theme.colors.foregroundMuted} />
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: "500",
+                      color: theme.colors.foregroundMuted,
+                      flex: 1,
+                    }}
+                  >
+                    {t("bots.tasksPendingConfirmTitle")}
+                  </Text>
+                </View>
+                <View style={styles.actionRow}>
+                  {canEdit && hostEntry.updateBotTask ? (
+                    <Pressable
+                      testID={`bot-task-confirm-done-${task.taskId}`}
+                      accessibilityRole="button"
+                      disabled={isBusy}
+                      onPress={() => void runTaskStatusUpdate(task, "done")}
+                      style={[
+                        styles.actionBtn,
+                        {
+                          backgroundColor: theme.colors.surface1,
+                          borderColor: theme.colors.border,
+                          opacity: isBusy ? 0.5 : 1,
+                        },
+                      ]}
+                    >
+                      <Icon name="Check" size={11} color={theme.colors.statusSuccess} />
+                      <Text
+                        style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}
+                      >
+                        {t("bots.tasksMarkDoneAction")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  {task.sourceThreadId && onSwitchToThread ? (
+                    <Pressable
+                      testID={`bot-task-open-thread-${task.taskId}`}
+                      accessibilityRole="button"
+                      onPress={() => onSwitchToThread(task.sourceThreadId!)}
+                      style={[
+                        styles.actionBtn,
+                        {
+                          backgroundColor: theme.colors.surface1,
+                          borderColor: theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Icon name="ExternalLink" size={11} color={theme.colors.foregroundMuted} />
+                      <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
                         {t("bots.tasksOpenThreadAction")}
                       </Text>
                     </Pressable>
@@ -958,6 +1320,19 @@ export function BotTasksPanel({
           editingTask={editingTask}
           sourceThreadId={sourceThreadId}
           onSaved={(savedTask, meta) => {
+            if (
+              savedTask.ownerBotId === bot.id &&
+              prevBotIdRef.current === bot.id &&
+              meta?.lingeringAgents &&
+              meta.lingeringAgents.length > 0
+            ) {
+              lingeringSeqRef.current += 1;
+              setLingeringNotice({
+                taskId: savedTask.taskId,
+                taskTitle: savedTask.title,
+                agents: meta.lingeringAgents,
+              });
+            }
             emitChanged();
             void loadTasks({ silent: true });
             if (meta?.dispatchedThreadId && onSwitchToThread && savedTask.ownerBotId === bot.id) {

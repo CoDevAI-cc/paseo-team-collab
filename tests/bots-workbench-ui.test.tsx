@@ -2900,6 +2900,8 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
           done: 0,
           cancelled: 0,
           driftAlert: 0,
+          pendingConfirm: 0,
+          waitingPermission: 0,
         },
         nextCursor: null,
       }),
