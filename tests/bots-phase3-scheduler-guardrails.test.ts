@@ -1257,4 +1257,222 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(botStore.getBot(botCId)?.schedules[0]?.prompt).toBe(customPrompt);
     expect(sentPrompts[sentPrompts.length - 1]).toContain(customPrompt);
   });
+
+  it("auto-notifies configured members on scheduled run settlement and deduplicates by runId", async () => {
+    const notifySpy = vi.spyOn(botNotifier, "notifyTeammates");
+    let createdAgentSeq = 0;
+    const schedPaseo = {
+      ...mockPaseo,
+      agents: {
+        ...mockPaseo.agents,
+        create: async () => ({ id: `ag_bot_sched_${++createdAgentSeq}` }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const created = await runtime.createBot(
+      {
+        id: "sched-notify-bot",
+        name: "Ops Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "daily-report",
+            name: "Daily Report",
+            kind: "interval",
+            intervalMinutes: 60,
+            prompt: "Summarize service status",
+            threadMode: "dedicated",
+            notifyMemberIds: ["jerry", "alice"],
+            notifySeverity: "warning",
+            enabled: true,
+          },
+          {
+            id: "silent-check",
+            name: "Silent Check",
+            kind: "interval",
+            intervalMinutes: 10080,
+            prompt: "Check silently",
+            threadMode: "dedicated",
+            notifyMemberIds: [],
+            enabled: true,
+          },
+        ],
+      },
+      schedPaseo,
+    );
+    const botId = created.summary.bot.id;
+
+    // 1. Success settlement -> notifies once with schedule name, bot name, status, truncated summary & thread ref
+    const t0 = new Date(2026, 11, 20, 9, 0, 0, 0).getTime();
+    const runs1 = await scheduler.tick(schedPaseo, t0);
+    const dailyRun = runs1.find((r) => r.triggerId === "daily-report")!;
+    expect(dailyRun.status).toBe("queued");
+    const silentRun = runs1.find((r) => r.triggerId === "silent-check")!;
+    expect(silentRun.status).toBe("queued");
+
+    const trackedDaily = memoryStore.getScheduleRunExecution(dailyRun.runId)!;
+    expect(trackedDaily.threadId).toBeTruthy();
+    const longSummary = "A".repeat(360);
+    const settleOk = await runtime.handleScheduledRunTurnAfter({
+      botId,
+      botAgentId: trackedDaily.agentId!,
+      threadId: trackedDaily.threadId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultSummary: longSummary,
+    });
+    expect(settleOk).toEqual({ settledRunId: dailyRun.runId, notified: true });
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    const okCall = notifySpy.mock.calls[0]![0];
+    expect(okCall.title).toContain("「Daily Report」Ops Bot · 成功");
+    expect(okCall.severity).toBe("warning");
+    expect(okCall.targetMemberIds).toEqual(["jerry", "alice"]);
+    expect(okCall.agentId).toBe(trackedDaily.agentId);
+    expect(okCall.threadId).toBe(trackedDaily.threadId);
+    const [summaryLine, threadLine] = okCall.body.split("\n");
+    expect(summaryLine!.length).toBeLessThanOrEqual(300);
+    expect(summaryLine!.endsWith("...")).toBe(true);
+    expect(threadLine).toContain(trackedDaily.threadId!);
+    expect(notifications).toHaveLength(1);
+
+    // 2. Empty notifyMemberIds -> no notification
+    const trackedSilent = memoryStore.getScheduleRunExecution(silentRun.runId)!;
+    const settleSilent = await runtime.settleScheduledRun({
+      runId: silentRun.runId,
+      botId,
+      scheduleId: "silent-check",
+      source: "schedule",
+      status: "completed",
+      resultSummary: "All good",
+      threadId: trackedSilent.threadId,
+      agentId: trackedSilent.agentId,
+    });
+    expect(settleSilent).toEqual({ notified: false });
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+
+    // 3. Duplicate settlement for same runId -> only notifies once
+    const dupRes = await runtime.settleScheduledRun({
+      runId: dailyRun.runId,
+      botId,
+      scheduleId: "daily-report",
+      source: "schedule",
+      status: "completed",
+      resultSummary: "Retried settlement",
+      threadId: trackedDaily.threadId,
+      agentId: trackedDaily.agentId,
+    });
+    expect(dupRes).toEqual({ notified: false });
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+
+    // 4. Failure settlement (turn failed) -> notifies once with 失败
+    const t1 = t0 + 61 * 60_000;
+    const runs2 = await scheduler.tick(schedPaseo, t1);
+    const failRun = runs2.find((r) => r.triggerId === "daily-report")!;
+    const trackedFail = memoryStore.getScheduleRunExecution(failRun.runId)!;
+    const settleFail = await runtime.handleScheduledRunTurnAfter({
+      botId,
+      botAgentId: trackedFail.agentId!,
+      threadId: trackedFail.threadId,
+      outcomeKind: "failed",
+      stopKind: "failed",
+      asksUser: false,
+      errorMessage: "upstream timeout",
+    });
+    expect(settleFail).toEqual({ settledRunId: failRun.runId, notified: true });
+    expect(notifySpy).toHaveBeenCalledTimes(2);
+    expect(notifySpy.mock.calls[1]![0].title).toContain("「Daily Report」Ops Bot · 失败");
+    expect(notifySpy.mock.calls[1]![0].body).toContain("upstream timeout");
+
+    // 5. needs_input settlement -> notifies once with 需介入
+    const t2 = t1 + 61 * 60_000;
+    const runs3 = await scheduler.tick(schedPaseo, t2);
+    const needsInputRun = runs3.find((r) => r.triggerId === "daily-report")!;
+    const trackedNeedsInput = memoryStore.getScheduleRunExecution(needsInputRun.runId)!;
+    const settleNeedsInput = await runtime.handleScheduledRunTurnAfter({
+      botId,
+      botAgentId: trackedNeedsInput.agentId!,
+      threadId: trackedNeedsInput.threadId,
+      outcomeKind: "completed",
+      stopKind: "asks_user",
+      asksUser: true,
+      resultSummary: "Need approval for rollback",
+    });
+    expect(settleNeedsInput).toEqual({ settledRunId: needsInputRun.runId, notified: true });
+    expect(notifySpy).toHaveBeenCalledTimes(3);
+    expect(notifySpy.mock.calls[2]![0].title).toContain("「Daily Report」Ops Bot · 需介入");
+
+    // 6. waiting_permission followed by completed -> notifies once on waiting_permission, not again on completed
+    const t3 = t2 + 61 * 60_000;
+    const runs4 = await scheduler.tick(schedPaseo, t3);
+    const permRun = runs4.find((r) => r.triggerId === "daily-report")!;
+    const trackedPerm = memoryStore.getScheduleRunExecution(permRun.runId)!;
+    const permNotify = await runtime.handleScheduledRunPermissionRequested(
+      trackedPerm.agentId!,
+      "Permission 'bash' requested",
+    );
+    expect(permNotify).toEqual({ settledRunId: permRun.runId, notified: true });
+    expect(notifySpy).toHaveBeenCalledTimes(4);
+    expect(notifySpy.mock.calls[3]![0].title).toContain("「Daily Report」Ops Bot · 等待权限");
+
+    const afterPermComplete = await runtime.handleScheduledRunTurnAfter({
+      botId,
+      botAgentId: trackedPerm.agentId!,
+      threadId: trackedPerm.threadId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultSummary: "Completed after permission approval",
+    });
+    expect(afterPermComplete).toEqual({ settledRunId: permRun.runId, notified: false });
+    expect(notifySpy).toHaveBeenCalledTimes(4);
+
+    // 7. Dispatch failure during scheduler.tick -> notifies once with 失败
+    const failingPaseo = {
+      ...schedPaseo,
+      agents: {
+        ...schedPaseo.agents,
+        ref: () => ({
+          send: async () => {
+            throw new Error("dispatch socket closed");
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    const t4 = t3 + 61 * 60_000;
+    const runs5 = await scheduler.tick(failingPaseo, t4);
+    expect(runs5.find((r) => r.triggerId === "daily-report")?.status).toBe("failed");
+    expect(notifySpy).toHaveBeenCalledTimes(5);
+    expect(notifySpy.mock.calls[4]![0].title).toContain("「Daily Report」Ops Bot · 失败");
+    expect(notifySpy.mock.calls[4]![0].body).toContain("dispatch socket closed");
+
+    // 8. Manual trigger (source === "manual") -> never emits native schedule notification
+    await scheduler.triggerManualRun(
+      { botId, scheduleId: "daily-report", actorMemberId: "jerry" },
+      schedPaseo,
+      t4 + 10_000,
+    );
+    const afterManual = await runtime.handleScheduledRunTurnAfter({
+      botId,
+      botAgentId: trackedDaily.agentId!,
+      threadId: trackedDaily.threadId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultSummary: "Manual result",
+    });
+    expect(afterManual).toEqual({ settledRunId: null, notified: false });
+    const directManual = await runtime.settleScheduledRun({
+      runId: "run_manual_direct",
+      botId,
+      scheduleId: "daily-report",
+      source: "manual",
+      status: "completed",
+      resultSummary: "Direct manual",
+    });
+    expect(directManual).toEqual({ notified: false });
+    expect(notifySpy).toHaveBeenCalledTimes(5);
+  });
 });

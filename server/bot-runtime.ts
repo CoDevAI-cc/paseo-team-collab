@@ -162,11 +162,10 @@ function buildScheduledRunNotificationBody(params: {
   const cleaned = params.rawSummary
     ? redactSecrets(params.rawSummary).replace(/\s+/g, " ").trim()
     : "";
-  const summary = cleaned
-    ? cleaned.length > 300
-      ? `${cleaned.slice(0, 297)}...`
-      : cleaned
-    : params.fallbackLabel;
+  let summary = params.fallbackLabel;
+  if (cleaned) {
+    summary = cleaned.length > 300 ? `${cleaned.slice(0, 297)}...` : cleaned;
+  }
   const threadTitle = params.threadTitle?.trim() || "";
   const threadId = params.threadId?.trim() || "";
   let threadRef = "";

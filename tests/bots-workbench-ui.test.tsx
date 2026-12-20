@@ -3038,4 +3038,137 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       resetTeamCollabHostRegistry();
     }
   });
+
+  it("renders schedule notify summary and submits selected notifyMemberIds and notifySeverity in BotSkillsTriggersPanels", async () => {
+    resetTeamCollabHostRegistry();
+    const updateBotCalls: Array<Record<string, unknown>> = [];
+    const snapshot = {
+      hostId: "m4",
+      members: [
+        {
+          id: "jerry",
+          name: "Jerry",
+          email: "jerry@acme.example",
+          teams: ["core"],
+          enabled: true,
+        },
+        {
+          id: "alice",
+          name: "Alice",
+          email: "alice@acme.example",
+          teams: ["core"],
+          enabled: true,
+        },
+      ],
+      policies: {
+        enforceWorktreeOnCreate: true,
+        blockUnclaimedGitCommitPush: true,
+        allowSharedLocalCheckoutCommit: false,
+        retentionDays: 90,
+      },
+      memberToday: [],
+      workspaceUsage: [],
+      workspaceGuards: [],
+    };
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      latestSnapshot: snapshot,
+      assignWorkspace: async (wsId) => ({
+        workspaceId: wsId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => snapshot,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      updateBot: async (input) => {
+        updateBotCalls.push(input as unknown as Record<string, unknown>);
+        return { ok: true, summary: SAMPLE_BOT_SUMMARY };
+      },
+    });
+    const collectLocalText = (node: ReactTestInstance): string =>
+      node.children.map((c) => (typeof c === "string" ? c : collectLocalText(c))).join(" ");
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(BotSkillsTriggersPanels, {
+            activeTab: "triggers",
+            theme: TEST_THEME,
+            hostEntry: reg.entry,
+            bot: {
+              ...SAMPLE_BOT_SUMMARY.bot,
+              schedules: [
+                {
+                  id: "morning-patrol",
+                  name: "Morning Patrol",
+                  kind: "cron",
+                  intervalMinutes: 60,
+                  cronExpr: "0 9 * * 1-5",
+                  prompt: "Patrol status",
+                  threadMode: "dedicated",
+                  notifyMemberIds: ["jerry"],
+                  notifySeverity: "warning",
+                  enabled: true,
+                },
+              ],
+            },
+            actorMemberId: "jerry",
+            canEdit: true,
+            skills: [],
+            configuredSecretKeys: [],
+            recentRuns: [],
+            onRefreshBrain: async () => {},
+          }),
+        );
+      });
+
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+      expect(collectLocalText(renderer!.root)).toContain("bots.scheduleNotifySummary");
+
+      const findBtn = (label: string) =>
+        renderer!.root
+          .findAll((n) => n.type === Pressable && typeof n.props?.onPress === "function")
+          .find((n) => collectLocalText(n).includes(label));
+      const findInputByPlaceholder = (placeholder: string) =>
+        renderer!.root.find(
+          (n) => typeof n.props?.onChangeText === "function" && n.props.placeholder === placeholder,
+        );
+
+      await act(async () => {
+        findBtn("Jerry (@jerry)")!.props.onPress();
+        findBtn("Alice (@alice)")!.props.onPress();
+        findBtn("bots.scheduleNotifySeverityUrgent")!.props.onPress();
+        findInputByPlaceholder("bots.scheduleIdPlaceholder").props.onChangeText("alert-patrol");
+        findInputByPlaceholder("bots.scheduleNamePlaceholder").props.onChangeText("Alert Patrol");
+        findInputByPlaceholder("bots.schedulePromptPlaceholder").props.onChangeText("Check alerts");
+      });
+
+      await act(async () => {
+        await findBtn("bots.addScheduleAction")!.props.onPress();
+      });
+
+      expect(updateBotCalls).toHaveLength(1);
+      const savedSchedules = updateBotCalls[0]!.schedules as Array<{
+        id: string;
+        notifyMemberIds?: string[];
+        notifySeverity?: string;
+      }>;
+      const added = savedSchedules.find((s) => s.id === "alert-patrol");
+      expect(added).toEqual(
+        expect.objectContaining({
+          id: "alert-patrol",
+          notifyMemberIds: ["jerry", "alice"],
+          notifySeverity: "urgent",
+        }),
+      );
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+    }
+  });
 });

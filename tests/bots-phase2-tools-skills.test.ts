@@ -788,6 +788,8 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
         kind: "cron",
         cron: "0 9 * * *",
         prompt: "Inspect host",
+        notifyMemberIds: ["jerry", "alice"],
+        notifySeverity: "urgent",
         confirmed: true,
       },
       ctx,
@@ -795,6 +797,21 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     expect(schedUpsert.isError).toBeUndefined();
     expect(botStore.getBot("ops-guard")?.schedules).toHaveLength(1);
     expect(botStore.getBot("ops-guard")?.schedules[0]?.cronExpr).toBe("0 9 * * *");
+    expect(botStore.getBot("ops-guard")?.schedules[0]?.notifyMemberIds).toEqual(["jerry", "alice"]);
+    expect(botStore.getBot("ops-guard")?.schedules[0]?.notifySeverity).toBe("urgent");
+
+    const schedUpdateLabelOnly = await byName.get("bot_manage_schedule")!.execute(
+      {
+        action: "upsert",
+        scheduleId: "daily-host",
+        label: "Daily Check Renamed",
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(schedUpdateLabelOnly.isError).toBeUndefined();
+    expect(botStore.getBot("ops-guard")?.schedules[0]?.notifyMemberIds).toEqual(["jerry", "alice"]);
+    expect(botStore.getBot("ops-guard")?.schedules[0]?.notifySeverity).toBe("urgent");
 
     await byName
       .get("bot_manage_schedule")!
@@ -809,7 +826,26 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     const schedList = await byName
       .get("bot_manage_schedule")!
       .execute({ action: "list", confirmed: false }, ctx);
-    expect((schedList.structuredContent as { schedules: unknown[] }).schedules).toHaveLength(1);
+    const listedSchedules = (
+      schedList.structuredContent as {
+        schedules: Array<{ notifyMemberIds?: string[]; notifySeverity?: string }>;
+      }
+    ).schedules;
+    expect(listedSchedules).toHaveLength(1);
+    expect(listedSchedules[0]?.notifyMemberIds).toEqual(["jerry", "alice"]);
+    expect(listedSchedules[0]?.notifySeverity).toBe("urgent");
+
+    const schedClearNotify = await byName.get("bot_manage_schedule")!.execute(
+      {
+        action: "upsert",
+        scheduleId: "daily-host",
+        notifyMemberIds: null,
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(schedClearNotify.isError).toBeUndefined();
+    expect(botStore.getBot("ops-guard")?.schedules[0]?.notifyMemberIds).toBeUndefined();
 
     await byName
       .get("bot_manage_schedule")!

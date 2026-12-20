@@ -1922,6 +1922,10 @@ export function BotSkillsTriggersPanels({
               {SCHEDULE_NOTIFY_SEVERITIES.map((sev) => {
                 const active = newSchedNotifySeverity === sev;
                 const sevColor = getScheduleNotifySeverityColor(sev, theme);
+                let textColor = theme.colors.foregroundMuted;
+                if (active) {
+                  textColor = sev === "info" ? theme.colors.foreground : sevColor;
+                }
                 return (
                   <Pressable
                     key={sev}
@@ -1938,12 +1942,7 @@ export function BotSkillsTriggersPanels({
                   >
                     <Text
                       style={{
-                        color:
-                          active && sev !== "info"
-                            ? sevColor
-                            : active
-                              ? theme.colors.foreground
-                              : theme.colors.foregroundMuted,
+                        color: textColor,
                         fontSize: 11,
                         fontWeight: active ? "600" : "400",
                       }}
