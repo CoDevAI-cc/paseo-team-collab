@@ -129,7 +129,7 @@ paseo plugin ls
 
 各项操作的完整交互说明、策略默认值及宿主机/设备级数据归属请参阅 [用户指南](./docs/guide.zh-CN.md)。
 
-- **插件设置页**：`Settings → Plugins → Team Collab & Bots`（插件 ID：`team-collab`），配置当前终端设备偏好（`sidebar-device-prefs`，含默认成员身份与 **插件界面语言** 覆盖 `languageOverride`：`auto` | `zh-CN` | `en`），并维护成员名录、职能团队标识（如 `fe`、`be`、`qa`）、Git/SSH 凭据、保留天数、日预算阈值、任务完结线程自动归档冷却时长（`botThreadTaskAutoArchiveHours`，默认 `24`，设为 `0` 关闭）与防护策略开关（`enforceWorktreeOnCreate`、`blockUnclaimedGitCommitPush`、`allowSharedLocalCheckoutCommit`）。
+- **插件设置页**：`Settings → Plugins → Team Collab & Bots`（插件 ID：`team-collab`），配置当前终端设备偏好（`sidebar-device-prefs`，含默认成员身份、**插件界面语言** 覆盖 `languageOverride`：`auto` | `zh-CN` | `en`，以及默认关闭的 **在顶栏显示 Bot Tasks 快捷入口** 开关 `showTasksHeaderButton`，其纯图标徽标仅统计需介入项与漂移告警任务），并维护成员名录、职能团队标识（如 `fe`、`be`、`qa`）、Git/SSH 凭据、保留天数、日预算阈值、任务完结线程自动归档冷却时长（`botThreadTaskAutoArchiveHours`，默认 `24`，设为 `0` 关闭）与防护策略开关（`enforceWorktreeOnCreate`、`blockUnclaimedGitCommitPush`、`allowSharedLocalCheckoutCommit`）。
 - **侧边栏视图与 BotDock**：在 `Settings → Sidebar → Sidebar view` 中启用 **Team Collab & Bots** 侧边栏视图（`team-collab-workspaces`），即可在顶部使用 `BotDock` 并管理多节点工作区。
 - **工作区斜杠命令**：
   - `/bot [list | <名称或 ID> [消息]]`：在任意工作区列出、打开或直接唤醒自主 Team Bots。

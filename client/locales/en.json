@@ -223,6 +223,8 @@
     "sidebarTitleLines3": "3 lines",
     "sidebarStickyHeadersLabel": "Sticky group headers",
     "sidebarStickyHeadersHint": "Pin the active group heading to the top while scrolling",
+    "sidebarTasksHeaderButtonLabel": "Show Bot Tasks button in header",
+    "sidebarTasksHeaderButtonHint": "Adds an icon-only Bot Tasks shortcut to the workspace header; its badge counts only interventions and drift-alert tasks",
     "sidebarManualOrderLabel": "Manual workspace order",
     "sidebarManualOrderHint": "Reorder workspaces via drag handle or move controls while keeping section grouping",
     "sidebarTextSizeLabel": "Row text size",
@@ -314,7 +316,18 @@
     "pendingTeamTitle": "Pending team pool: @team:{{team}} — claim or inspect handoff",
     "pendingTeamLabel": "@team:{{team}}",
     "migratedOutTitle": "Workspace moved to {{host}} — read-only source",
-    "migratedOutLabel": "Moved · {{host}}"
+    "migratedOutLabel": "Moved · {{host}}",
+    "tasksButtonTitle": "Bot Tasks",
+    "tasksButtonTitleWithCountOne": "Bot Tasks ({{count}} item needs attention)",
+    "tasksButtonTitleWithCount": "Bot Tasks ({{count}} items need attention)",
+    "tasksBadgeA11yOne": "{{count}} item needs attention",
+    "tasksBadgeA11y": "{{count}} items need attention",
+    "tasksPopoverTitle": "Bot Tasks",
+    "tasksPopoverInterventionsGroup": "Needs intervention ({{count}})",
+    "tasksPopoverDriftGroup": "Drift alerts ({{count}})",
+    "tasksPopoverEmpty": "No interventions or drift alerts right now.",
+    "tasksPopoverOpenAll": "Open all",
+    "tasksPopoverMore": "+{{count}} more"
   },
   "composer": {
     "claimTitle": "Claim Git author for this workspace",

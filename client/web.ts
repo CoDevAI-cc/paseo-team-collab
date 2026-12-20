@@ -95,6 +95,7 @@ export interface SidebarPreferences {
   syncedPrefsMemberId: string | null;
   offlineMemberPrefsStash: Record<string, OfflineMemberPrefsStashEntry>;
   botGraphShowHistory30d: boolean;
+  showTasksHeaderButton: boolean;
   languageOverride: LanguageOverride;
 }
 
@@ -169,6 +170,7 @@ export const DEFAULT_SIDEBAR_PREFERENCES: Readonly<SidebarPreferences> = Object.
   syncedPrefsMemberId: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.syncedPrefsMemberId,
   offlineMemberPrefsStash: {},
   botGraphShowHistory30d: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botGraphShowHistory30d,
+  showTasksHeaderButton: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.showTasksHeaderButton,
 });
 
 export interface DevicePrefsSettingsBridge {
@@ -493,6 +495,7 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     syncedPrefsMemberId: prefs.syncedPrefsMemberId,
     offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(prefs.offlineMemberPrefsStash),
     botGraphShowHistory30d: prefs.botGraphShowHistory30d,
+    showTasksHeaderButton: prefs.showTasksHeaderButton,
     languageOverride: prefs.languageOverride,
   };
 }
@@ -845,6 +848,10 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
       typeof obj.botGraphShowHistory30d === "boolean"
         ? obj.botGraphShowHistory30d
         : DEFAULT_SIDEBAR_PREFERENCES.botGraphShowHistory30d,
+    showTasksHeaderButton:
+      typeof obj.showTasksHeaderButton === "boolean"
+        ? obj.showTasksHeaderButton
+        : DEFAULT_SIDEBAR_PREFERENCES.showTasksHeaderButton,
     languageOverride: isLanguageOverride(obj.languageOverride)
       ? obj.languageOverride
       : DEFAULT_SIDEBAR_PREFERENCES.languageOverride,
@@ -954,6 +961,7 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     a.syncedPrefsMemberId === b.syncedPrefsMemberId &&
     deepJsonEqual(a.offlineMemberPrefsStash, b.offlineMemberPrefsStash) &&
     a.botGraphShowHistory30d === b.botGraphShowHistory30d &&
+    a.showTasksHeaderButton === b.showTasksHeaderButton &&
     a.languageOverride === b.languageOverride
   );
 }
@@ -1093,6 +1101,9 @@ function diffSidebarPreferences(
   }
   if (prev.botGraphShowHistory30d !== next.botGraphShowHistory30d) {
     diff.botGraphShowHistory30d = next.botGraphShowHistory30d;
+  }
+  if (prev.showTasksHeaderButton !== next.showTasksHeaderButton) {
+    diff.showTasksHeaderButton = next.showTasksHeaderButton;
   }
   if (prev.languageOverride !== next.languageOverride) {
     diff.languageOverride = next.languageOverride;

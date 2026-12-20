@@ -7,6 +7,7 @@ import type {
 } from "@getpaseo/plugin/client";
 import {
   BotTaskTimelineCardDataSchema,
+  computeBotDockAlertSummary,
   CrossHostAgentCarryoverTimelineDataSchema,
   HostSoundAlertSettingsSchema,
   isInternalBotAgentRecord,
@@ -138,13 +139,20 @@ import {
 } from "./client/handoff-panel.js";
 import {
   emitNamingCommandFeedback,
+  getSharedBotSummaries,
+  getSharedBotSummariesUpdatedAtMs,
   getTeamCollabHostEntry,
   getTeamCollabHosts,
   notifyBotTasksChanged,
   notifyTeamBotsChanged,
   placeTeamCollabSidebar,
+  refreshSharedBotSummaries,
   registerTeamCollabHost,
   requestFocusBotTask,
+  subscribeBotTasksChanged,
+  subscribeSharedBotSummaries,
+  subscribeTeamBotsChanged,
+  subscribeTeamCollabHosts,
   TEAM_COLLAB_SIDEBAR_FEATURE_VERSION,
 } from "./client/host-registry.js";
 import {
@@ -169,6 +177,11 @@ import {
 import { TeamCollabSettingsScreen } from "./client/settings-screen.js";
 import { TeamCollabSidebar } from "./client/sidebar-view.js";
 import {
+  computeTasksHeaderBadgeCount,
+  createTasksHeaderButtonController,
+} from "./client/tasks-header-badge.js";
+import { TasksHeaderButtonIcon, TasksHeaderPopover } from "./client/tasks-header-popover.js";
+import {
   handleIncomingSoundAlertEvent,
   registerHostSoundRuntime,
   setHostNotificationFilterCache,
@@ -178,9 +191,11 @@ import { TeamSidebarFooterItem, TeamUsageScreen } from "./client/usage-screen.js
 import {
   getDefaultMemberId,
   getDeviceReaderId,
+  getSidebarPreferences,
   readLocalHostIds,
   setDefaultMemberId,
   setSoundDndMinutes,
+  subscribeSidebarPreferences,
   toggleSoundMuted,
   updateDeviceSoundPreferences,
 } from "./client/web.js";
@@ -2125,6 +2140,122 @@ export default function contribute(client: PluginClientContext) {
     pendingPills.set(agent.id, { timer, agent });
   };
 
+  const resolveTasksHeaderTitleAndSignature = (): { title: PluginText; signature: string } => {
+    const languageOverride = getSidebarPreferences().languageOverride;
+    const alertSummary = computeBotDockAlertSummary(getSharedBotSummaries());
+    const badgeCount = computeTasksHeaderBadgeCount(alertSummary);
+    const signature = `${badgeCount}:${languageOverride}`;
+
+    let key:
+      | "header.tasksButtonTitle"
+      | "header.tasksButtonTitleWithCountOne"
+      | "header.tasksButtonTitleWithCount" = "header.tasksButtonTitleWithCount";
+    if (badgeCount <= 0) {
+      key = "header.tasksButtonTitle";
+    } else if (badgeCount === 1) {
+      key = "header.tasksButtonTitleWithCountOne";
+    }
+    const params = badgeCount > 0 ? { count: badgeCount } : undefined;
+
+    if (languageOverride === "auto") {
+      let title: PluginText;
+      if (badgeCount <= 0) {
+        title = messages.message("header.tasksButtonTitle");
+      } else if (badgeCount === 1) {
+        title = messages.message("header.tasksButtonTitleWithCountOne", { count: 1 });
+      } else {
+        title = messages.message("header.tasksButtonTitleWithCount", { count: badgeCount });
+      }
+      return {
+        title,
+        signature,
+      };
+    }
+
+    const hostTranslate =
+      typeof client.i18n?.t === "function"
+        ? (k: string, p?: Record<string, string | number>) =>
+            client.i18n.t(messages, k as never, p as never)
+        : null;
+    return {
+      title: translateWithLanguageOverride(hostTranslate, key, params, languageOverride),
+      signature,
+    };
+  };
+
+  const tasksHeaderController = createTasksHeaderButtonController({
+    addHeaderButton:
+      typeof client.addHeaderButton === "function"
+        ? (contribution) => client.addHeaderButton(contribution)
+        : undefined,
+    isEnabled: () => getSidebarPreferences().showTasksHeaderButton === true,
+    getTitleAndSignature: resolveTasksHeaderTitleAndSignature,
+    icon: TasksHeaderButtonIcon,
+    Content: TasksHeaderPopover,
+  });
+
+  const TASKS_HEADER_POLL_MS = 10_000;
+  const TASKS_HEADER_FRESH_MS = 4_500;
+  const TASKS_HEADER_EVENT_DEBOUNCE_MS = 150;
+  let lastTasksHeaderActorMemberId = getDefaultMemberId();
+  let tasksHeaderPollTimer: ReturnType<typeof setInterval> | null = null;
+  let tasksHeaderDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearTasksHeaderTimers = () => {
+    if (tasksHeaderPollTimer !== null) {
+      clearInterval(tasksHeaderPollTimer);
+      tasksHeaderPollTimer = null;
+    }
+    if (tasksHeaderDebounceTimer !== null) {
+      clearTimeout(tasksHeaderDebounceTimer);
+      tasksHeaderDebounceTimer = null;
+    }
+  };
+
+  const refreshTasksHeaderSummaries = (force: boolean) => {
+    if (stopped || getSidebarPreferences().showTasksHeaderButton !== true) {
+      return;
+    }
+    if (!force && Date.now() - getSharedBotSummariesUpdatedAtMs() < TASKS_HEADER_FRESH_MS) {
+      return;
+    }
+    void refreshSharedBotSummaries({
+      actorMemberId: getDefaultMemberId(),
+      force,
+      staleAfterMs: TASKS_HEADER_FRESH_MS,
+    });
+  };
+
+  const scheduleTasksHeaderRefresh = () => {
+    if (stopped || getSidebarPreferences().showTasksHeaderButton !== true) {
+      return;
+    }
+    if (tasksHeaderDebounceTimer !== null) {
+      clearTimeout(tasksHeaderDebounceTimer);
+    }
+    tasksHeaderDebounceTimer = setTimeout(() => {
+      tasksHeaderDebounceTimer = null;
+      refreshTasksHeaderSummaries(true);
+    }, TASKS_HEADER_EVENT_DEBOUNCE_MS);
+  };
+
+  const syncTasksHeaderButton = () => {
+    if (stopped) {
+      return;
+    }
+    const enabled = getSidebarPreferences().showTasksHeaderButton === true;
+    tasksHeaderController.syncAll(knownWorkspaceIds);
+    const shouldPoll = enabled && knownWorkspaceIds.size > 0;
+    if (shouldPoll && tasksHeaderPollTimer === null) {
+      refreshTasksHeaderSummaries(false);
+      tasksHeaderPollTimer = setInterval(() => {
+        refreshTasksHeaderSummaries(false);
+      }, TASKS_HEADER_POLL_MS);
+    } else if (!shouldPoll) {
+      clearTasksHeaderTimers();
+    }
+  };
+
   const reconcileAll = () => {
     if (stopped) return;
     for (const wsId of Array.from(headerButtons.keys())) {
@@ -2135,6 +2266,7 @@ export default function contribute(client: PluginClientContext) {
     for (const wsId of knownWorkspaceIds) {
       syncHeaderButton(wsId);
     }
+    syncTasksHeaderButton();
     for (const agentId of Array.from(unclaimedPills.keys())) {
       if (!knownAgents.has(agentId)) {
         removeAgentPill(agentId);
@@ -2147,6 +2279,29 @@ export default function contribute(client: PluginClientContext) {
 
   const unsubLiveStore = subscribeLiveWorkspaces(() => {
     reconcileAll();
+  });
+  const unsubSidebarPrefs = subscribeSidebarPreferences(() => {
+    syncTasksHeaderButton();
+    const nextActor = getDefaultMemberId();
+    if (nextActor !== lastTasksHeaderActorMemberId) {
+      lastTasksHeaderActorMemberId = nextActor;
+      scheduleTasksHeaderRefresh();
+    }
+  });
+  const unsubSharedBotSummaries = subscribeSharedBotSummaries(() => {
+    syncTasksHeaderButton();
+  });
+  const unsubHostsForTasksHeader = subscribeTeamCollabHosts(() => {
+    syncTasksHeaderButton();
+    if (getSidebarPreferences().showTasksHeaderButton === true && knownWorkspaceIds.size > 0) {
+      scheduleTasksHeaderRefresh();
+    }
+  });
+  const unsubBotChangesForTasksHeader = subscribeTeamBotsChanged(() => {
+    scheduleTasksHeaderRefresh();
+  });
+  const unsubTaskChangesForTasksHeader = subscribeBotTasksChanged(() => {
+    scheduleTasksHeaderRefresh();
   });
 
   type SubscriptionHandle = { close?: () => unknown; release?: () => unknown };
@@ -2301,6 +2456,13 @@ export default function contribute(client: PluginClientContext) {
     soundEventsSub?.();
     tasksEventsSub?.();
     unsubLiveStore();
+    unsubSidebarPrefs();
+    unsubSharedBotSummaries();
+    unsubHostsForTasksHeader();
+    unsubBotChangesForTasksHeader();
+    unsubTaskChangesForTasksHeader();
+    clearTasksHeaderTimers();
+    tasksHeaderController.dispose();
     workspaceUnsub?.();
     agentUnsub?.();
     releaseSubscriptionHandle(workspaceSubHandle);

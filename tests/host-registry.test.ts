@@ -665,6 +665,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
       botGraphShowHistory30d: true,
+      showTasksHeaderButton: false,
       languageOverride: "auto",
     });
 
@@ -1166,6 +1167,7 @@ describe("multi-host coordinator, sidebar placement election, history stack & we
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
       botGraphShowHistory30d: true,
+      showTasksHeaderButton: false,
       languageOverride: "auto",
     };
     const saveHistory: Array<{ revision: string; memberId: string | null | undefined }> = [];

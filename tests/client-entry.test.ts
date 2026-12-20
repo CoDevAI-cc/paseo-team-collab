@@ -6,7 +6,10 @@ vi.mock("@getpaseo/plugin/client", () => {
   const noop = () => {};
   const noopAsync = async () => {};
   return {
-    defineTranslations: <T>(config: T) => config,
+    defineTranslations: <T>(config: T) => ({
+      ...config,
+      message: (key: string, params?: Record<string, unknown>) => ({ key, params }),
+    }),
     getPaseoClient: () => null,
     openExternalUrl: noopAsync,
     useAgents: () => [],
@@ -50,10 +53,16 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 });
 
 import contributeClient from "../index.client.js";
-import { getTeamCollabHostEntry, resetTeamCollabHostRegistry } from "../client/host-registry.js";
+import {
+  getTeamCollabHostEntry,
+  publishSharedBotSummaries,
+  resetTeamCollabHostRegistry,
+} from "../client/host-registry.js";
 import { TEAM_BOT_WORKBENCH_SCREEN_ID } from "../client/messages.js";
-import { resetSidebarPreferencesForTests } from "../client/web.js";
+import { TASKS_HEADER_BUTTON_ID } from "../client/tasks-header-badge.js";
+import { resetSidebarPreferencesForTests, updateSidebarPreferences } from "../client/web.js";
 import { DEFAULT_TEAM_COLLAB_SETTINGS, teamCollabSidebarSnapshotRpc } from "../shared/contracts.js";
+import { makeBotRuntimeSummary } from "./helpers/bot-fixtures.js";
 
 type NotificationOpenHandler = Parameters<
   NonNullable<PluginClientContext["onNotificationOpen"]>
@@ -244,5 +253,104 @@ describe("index.client.tsx entry wiring", () => {
     } finally {
       cleanup();
     }
+  });
+
+  it("wires showTasksHeaderButton independently alongside team-collab-owner header button", async () => {
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+
+    const handles = new Map<
+      string,
+      { update: ReturnType<typeof vi.fn>; remove: ReturnType<typeof vi.fn> }
+    >();
+    const addHeaderButton = vi.fn(
+      (contribution: { id: string; workspaceId: string; button: unknown }) => {
+        const handle = { update: vi.fn(), remove: vi.fn() };
+        handles.set(`${contribution.id}:${contribution.workspaceId}`, handle);
+        return handle;
+      },
+    );
+
+    const mockClient = {
+      addHeaderButton,
+      rpc: vi.fn(async (contract: { name?: string }) => {
+        if (contract.name === teamCollabSidebarSnapshotRpc.name) {
+          return {
+            hostId: "srv_test",
+            members: [],
+            policies: {
+              enforceWorktreeOnCreate: DEFAULT_TEAM_COLLAB_SETTINGS.enforceWorktreeOnCreate,
+              blockUnclaimedGitCommitPush: DEFAULT_TEAM_COLLAB_SETTINGS.blockUnclaimedGitCommitPush,
+              allowSharedLocalCheckoutCommit:
+                DEFAULT_TEAM_COLLAB_SETTINGS.allowSharedLocalCheckoutCommit,
+              retentionDays: DEFAULT_TEAM_COLLAB_SETTINGS.retentionDays,
+            },
+            memberToday: [],
+            workspaceUsage: [],
+            workspaceGuards: [],
+            labelColors: [],
+            savedViews: [],
+          };
+        }
+        if (contract.name?.startsWith("settings.")) {
+          return { status: "missing" };
+        }
+        return {};
+      }),
+      openScreen: vi.fn(),
+      openSettings: vi.fn(),
+      openPanel: vi.fn(),
+      paseo: {
+        workspaces: {
+          list: vi.fn(async () => ({
+            entries: [{ id: "ws_alpha", workspaceKind: "worktree" }],
+            subscription: { subscribe: () => () => {}, close: async () => {} },
+          })),
+        },
+      },
+    } as unknown as PluginClientContext;
+
+    const cleanup = contributeClient(mockClient);
+    try {
+      await vi.waitFor(() => {
+        expect(handles.has("team-collab-owner:ws_alpha")).toBe(true);
+      });
+      // Default off: tasks header button must not be registered
+      expect(handles.has(`${TASKS_HEADER_BUTTON_ID}:ws_alpha`)).toBe(false);
+
+      // Flipping preference on registers icon-only button alongside owner button
+      updateSidebarPreferences({ showTasksHeaderButton: true });
+      const tasksHandle = handles.get(`${TASKS_HEADER_BUTTON_ID}:ws_alpha`);
+      expect(tasksHandle).toBeDefined();
+      const tasksCall = addHeaderButton.mock.calls.find((c) => c[0].id === TASKS_HEADER_BUTTON_ID);
+      expect(tasksCall).toBeDefined();
+      expect("label" in (tasksCall![0].button as Record<string, unknown>)).toBe(false);
+
+      // Updating intervention / drift counts updates title in place without removing or re-adding
+      const initialTasksCalls = addHeaderButton.mock.calls.filter(
+        (c) => c[0].id === TASKS_HEADER_BUTTON_ID,
+      ).length;
+      publishSharedBotSummaries([
+        makeBotRuntimeSummary({
+          hostId: "srv_test",
+          status: "needs_input",
+          needsInputCount: 1,
+          driftAlertTaskCount: 2,
+          threads: [],
+        }),
+      ]);
+      expect(
+        addHeaderButton.mock.calls.filter((c) => c[0].id === TASKS_HEADER_BUTTON_ID).length,
+      ).toBe(initialTasksCalls);
+      expect(tasksHandle!.update).toHaveBeenCalledTimes(1);
+
+      // Flipping preference off removes immediately while keeping owner button intact
+      updateSidebarPreferences({ showTasksHeaderButton: false });
+      expect(tasksHandle!.remove).toHaveBeenCalledTimes(1);
+      expect(handles.get("team-collab-owner:ws_alpha")!.remove).not.toHaveBeenCalled();
+    } finally {
+      cleanup();
+    }
+    expect(handles.get("team-collab-owner:ws_alpha")!.remove).toHaveBeenCalledTimes(1);
   });
 });
