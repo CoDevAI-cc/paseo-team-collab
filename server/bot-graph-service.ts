@@ -1,8 +1,10 @@
 import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import {
+  BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT,
   BOT_GRAPH_HISTORY_WINDOW_DAYS,
   computeTaskFlowDagLayers,
+  deriveBotTaskThreadLifecycleState,
   filterTopologyEdgesByHistoryToggle,
   foldArchivedAgentsByWorkspace,
   isBotTaskActiveStatus,
@@ -10,8 +12,12 @@ import {
   isBotTaskLinkFailureRuntimeStatus,
   isBotTaskLinkTerminalRuntimeStatus,
   mergeDynamicBotToBotEdges,
+  pickLaterIsoTimestamp,
+  resolveBotThreadKind,
+  sortBotGraphThreadSummaries,
   summarizeMemberBotLifecycle,
   type BotDefinition,
+  type BotGraphBotThreadSummary,
   type BotGraphEdgeItemSummary,
   type BotGraphPendingPermissionEntry,
   type BotGraphRootTaskChoice,
@@ -657,6 +663,19 @@ export class BotGraphService {
       });
 
     // Build Tier 1 Bot Nodes
+    const allActiveVisibleThreadIds: string[] = [];
+    for (const bot of visibleBots) {
+      for (const thr of threadsByVisibleBot.get(bot.id) ?? []) {
+        if (!thr.archivedAt) {
+          allActiveVisibleThreadIds.push(thr.threadId);
+        }
+      }
+    }
+    const threadClosures =
+      allActiveVisibleThreadIds.length > 0
+        ? this.memoryStore.queryThreadTaskClosures(allActiveVisibleThreadIds)
+        : new Map<string, { totalCount: number; allTasksTerminal: boolean }>();
+
     const botNodes: BotGraphTopologyBotNode[] = [];
     for (const bot of visibleBots) {
       const threads = threadsByVisibleBot.get(bot.id) ?? [];
@@ -670,6 +689,76 @@ export class BotGraphService {
       ).length;
       const avatarDataUri =
         bot.avatar.kind === "image" ? this.botStore.readAvatarDataUri(bot.id) : null;
+
+      const activeThreads = threads.filter((thr) => !thr.archivedAt);
+      const rawThreadSummaries: BotGraphBotThreadSummary[] = activeThreads.map((thr) => {
+        const kind = resolveBotThreadKind(thr);
+        const closure = threadClosures.get(thr.threadId);
+        const lifecycleState = deriveBotTaskThreadLifecycleState({
+          thread: { ...thr, kind },
+          allTasksTerminal: Boolean(closure && closure.totalCount > 0 && closure.allTasksTerminal),
+        });
+        const live = liveMap?.get(thr.agentId);
+        const hasWaitingPerm =
+          (live?.pendingPermissionSummaries?.length ?? 0) > 0 ||
+          Boolean(live?.requiresAttention && live.attentionReason === "permission");
+        const hasRunning = Boolean(
+          live && (live.status === "running" || live.waitingOn > 0 || live.localWaitingOn > 0),
+        );
+        const hasNeedsInput = Boolean(
+          thr.lastTurnAsksUser ||
+          thr.lastTurnStopKind === "asks_user" ||
+          (live?.requiresAttention &&
+            (live.attentionReason === "question" ||
+              live.attentionReason === "asks_user" ||
+              live.attentionReason === "input")),
+        );
+        const hasError = Boolean(
+          live?.error ||
+          live?.status === "error" ||
+          thr.lastTurnStopKind === "failed" ||
+          thr.lastTurnStopKind === "quota",
+        );
+
+        let runtimeStatus: BotRuntimeStatus = "idle";
+        if (hasWaitingPerm) {
+          runtimeStatus = "waiting_permission";
+        } else if (hasRunning) {
+          runtimeStatus = "running";
+        } else if (hasNeedsInput) {
+          runtimeStatus = "needs_input";
+        } else if (hasError) {
+          runtimeStatus = "error";
+        }
+
+        const needsReply = runtimeStatus === "needs_input";
+        const isWaiting = runtimeStatus === "waiting_permission" || runtimeStatus === "needs_input";
+        const waitingSince = isWaiting
+          ? (thr.lastTurnCompletedAt ?? live?.lastActivityAt ?? thr.lastActivityAt)
+          : null;
+        const parsedWaitingMs = waitingSince ? Date.parse(waitingSince) : Number.NaN;
+        const waitingDurationMs = Number.isFinite(parsedWaitingMs)
+          ? Math.max(0, nowMs - parsedWaitingMs)
+          : null;
+        const lastActivityAt =
+          pickLaterIsoTimestamp(thr.lastActivityAt, live?.lastActivityAt) ?? thr.lastActivityAt;
+
+        return {
+          threadId: thr.threadId,
+          botId: thr.botId,
+          agentId: thr.agentId,
+          title: thr.title,
+          kind,
+          lifecycleState,
+          runtimeStatus,
+          isPrimary: thr.isPrimary,
+          needsReply,
+          waitingSince,
+          waitingDurationMs,
+          lastActivityAt,
+        };
+      });
+      const sortedThreads = sortBotGraphThreadSummaries(rawThreadSummaries);
 
       botNodes.push({
         nodeKey: `bot:${bot.id}`,
@@ -685,6 +774,13 @@ export class BotGraphService {
         driftAlertTaskCount,
         pendingConfirmTaskCount,
         waitingPermissionCount: evalState.waitingPermissionCount,
+        activeThreadCount: sortedThreads.length,
+        needsReplyThreadCount: sortedThreads.filter((item) => item.needsReply).length,
+        threadSummaries: sortedThreads.slice(0, BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT),
+        extraThreads: sortedThreads.slice(
+          BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT,
+          BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT + 45,
+        ),
         primaryThreadId: evalState.primaryThreadId,
         primaryAgentId: evalState.primaryAgentId,
         pendingPermissions: evalState.pendingPermissions,

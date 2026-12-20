@@ -5,6 +5,8 @@ import {
   BotRuntimeStatusSchema,
   BotScopeSchema,
   BotTaskThreadBriefSchema,
+  BotTaskThreadLifecycleStateSchema,
+  BotThreadKindSchema,
   DEFAULT_BOT_AVATAR,
 } from "./bots.js";
 import {
@@ -22,6 +24,7 @@ import {
 import { TriagePermissionSummarySchema } from "./permission-view.js";
 
 export const BOT_GRAPH_HISTORY_WINDOW_DAYS = 30 as const;
+export const BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT = 5 as const;
 
 export const BotGraphSeveritySchema = z.enum(["normal", "warning", "danger"]);
 export type BotGraphSeverity = z.infer<typeof BotGraphSeveritySchema>;
@@ -121,6 +124,83 @@ export const BotGraphPendingPermissionEntrySchema = z.object({
 });
 export type BotGraphPendingPermissionEntry = z.infer<typeof BotGraphPendingPermissionEntrySchema>;
 
+export const BotGraphBotThreadSummarySchema = z.object({
+  threadId: z.string().min(1),
+  botId: z.string().min(1),
+  agentId: z.string().min(1),
+  title: z.string().min(1),
+  kind: BotThreadKindSchema.catch("human").default("human"),
+  lifecycleState: BotTaskThreadLifecycleStateSchema.catch("active").default("active"),
+  runtimeStatus: BotRuntimeStatusSchema.catch("idle").default("idle"),
+  isPrimary: z.boolean().default(false),
+  needsReply: z.boolean().default(false),
+  waitingSince: z.string().nullable().default(null),
+  waitingDurationMs: z.number().nonnegative().nullable().default(null),
+  lastActivityAt: z.string().min(1),
+});
+export type BotGraphBotThreadSummary = z.infer<typeof BotGraphBotThreadSummarySchema>;
+
+function threadSummaryPriorityRank(thread: BotGraphBotThreadSummary): number {
+  if (thread.runtimeStatus === "waiting_permission") return 0;
+  if (thread.needsReply || thread.runtimeStatus === "needs_input") return 1;
+  if (thread.runtimeStatus === "error") return 2;
+  if (thread.runtimeStatus === "running") return 3;
+  if (thread.lifecycleState === "ready_to_archive") return 5;
+  return 4;
+}
+
+export function sortBotGraphThreadSummaries(
+  threads: readonly BotGraphBotThreadSummary[],
+): BotGraphBotThreadSummary[] {
+  return [...threads].sort((a, b) => {
+    const rankA = threadSummaryPriorityRank(a);
+    const rankB = threadSummaryPriorityRank(b);
+    if (rankA !== rankB) return rankA - rankB;
+
+    if (rankA <= 1) {
+      const waitA = a.waitingSince ? Date.parse(a.waitingSince) : Number.NaN;
+      const waitB = b.waitingSince ? Date.parse(b.waitingSince) : Number.NaN;
+      const validA = Number.isFinite(waitA);
+      const validB = Number.isFinite(waitB);
+      if (validA && validB && waitA !== waitB) {
+        return waitA - waitB;
+      }
+      if (validA !== validB) {
+        return validA ? -1 : 1;
+      }
+      const actCmp = b.lastActivityAt.localeCompare(a.lastActivityAt);
+      if (actCmp !== 0) return actCmp;
+      return a.threadId.localeCompare(b.threadId);
+    }
+
+    const actCmp = b.lastActivityAt.localeCompare(a.lastActivityAt);
+    if (actCmp !== 0) return actCmp;
+    if (a.isPrimary !== b.isPrimary) {
+      return a.isPrimary ? -1 : 1;
+    }
+    return a.threadId.localeCompare(b.threadId);
+  });
+}
+
+export function resolveThreadWaitingDurationMs(
+  thread: Pick<BotGraphBotThreadSummary, "waitingSince" | "waitingDurationMs">,
+  referenceIso?: string | null,
+): number | null {
+  if (
+    typeof thread.waitingDurationMs === "number" &&
+    Number.isFinite(thread.waitingDurationMs) &&
+    thread.waitingDurationMs >= 0
+  ) {
+    return thread.waitingDurationMs;
+  }
+  if (!thread.waitingSince) return null;
+  const startMs = Date.parse(thread.waitingSince);
+  if (!Number.isFinite(startMs)) return null;
+  const refMs = referenceIso ? Date.parse(referenceIso) : Date.now();
+  if (!Number.isFinite(refMs)) return null;
+  return Math.max(0, refMs - startMs);
+}
+
 export const BotGraphTopologyBotNodeSchema = z.object({
   nodeKey: z.string().min(1),
   botId: BotIdSchema,
@@ -137,6 +217,13 @@ export const BotGraphTopologyBotNodeSchema = z.object({
   driftAlertTaskCount: z.number().int().nonnegative().default(0),
   pendingConfirmTaskCount: z.number().int().nonnegative().catch(0).optional(),
   waitingPermissionCount: z.number().int().nonnegative().default(0),
+  activeThreadCount: z.number().int().nonnegative().default(0),
+  needsReplyThreadCount: z.number().int().nonnegative().default(0),
+  threadSummaries: z
+    .array(BotGraphBotThreadSummarySchema)
+    .max(BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT)
+    .default([]),
+  extraThreads: z.array(BotGraphBotThreadSummarySchema).default([]),
   primaryThreadId: z.string().nullable().default(null),
   primaryAgentId: z.string().nullable().default(null),
   pendingPermissions: z.array(TriagePermissionSummarySchema).default([]),
@@ -640,9 +727,15 @@ function buildArrowPoints(tipX: number, tipY: number, fromX: number, fromY: numb
   return `${tipX.toFixed(1)},${tipY.toFixed(1)} ${leftX.toFixed(1)},${leftY.toFixed(1)} ${rightX.toFixed(1)},${rightY.toFixed(1)}`;
 }
 
+export const BOT_GRAPH_TOPOLOGY_BOT_CARD_COLLAPSED_HEIGHT = 94 as const;
+
 export function computeTopologyCanvasLayout(
   payload: BotGraphTopologyPayload,
-  options: { width?: number; showHistory30d: boolean },
+  options: {
+    width?: number;
+    showHistory30d: boolean;
+    expandedBotKeys?: ReadonlySet<string>;
+  },
 ): TopologyCanvasLayout {
   const totalWidth = Math.max(920, Math.round(options.width ?? 1040));
   const padX = 18;
@@ -699,13 +792,28 @@ export function computeTopologyCanvasLayout(
   // Tier 1: Bots
   let y1 = topY;
   for (const bot of payload.bots) {
+    const visibleThreads = bot.threadSummaries ?? [];
+    const extraThreads = bot.extraThreads ?? [];
+    const totalThreads = Math.max(
+      bot.activeThreadCount ?? 0,
+      visibleThreads.length + extraThreads.length,
+    );
+    const overflowCount = Math.max(0, totalThreads - visibleThreads.length);
+    const isExpanded =
+      Boolean(options.expandedBotKeys?.has(bot.nodeKey)) && visibleThreads.length > 0;
+    const height = isExpanded
+      ? BOT_GRAPH_TOPOLOGY_BOT_CARD_COLLAPSED_HEIGHT +
+        10 +
+        visibleThreads.length * 44 +
+        (overflowCount > 0 ? 30 : 0)
+      : BOT_GRAPH_TOPOLOGY_BOT_CARD_COLLAPSED_HEIGHT;
     const rect: TopologyNodeRect = {
       nodeKey: bot.nodeKey,
       tier: 1,
       x: tier1X,
       y: y1,
       width: tier1W,
-      height: 82,
+      height,
     };
     botRects.push(rect);
     rectByKey.set(rect.nodeKey, rect);
@@ -763,6 +871,11 @@ export function computeTopologyCanvasLayout(
   const edgePaths: TopologyCanvasEdgePath[] = [];
   let botArcIndex = 0;
 
+  const getAnchorY = (rect: TopologyNodeRect): number =>
+    rect.tier === 1
+      ? rect.y + Math.min(rect.height / 2, BOT_GRAPH_TOPOLOGY_BOT_CARD_COLLAPSED_HEIGHT / 2)
+      : rect.y + rect.height / 2;
+
   for (const edge of visibleEdges) {
     const fromRect = rectByKey.get(edge.fromNodeKey);
     const toRect = rectByKey.get(edge.toNodeKey);
@@ -776,10 +889,9 @@ export function computeTopologyCanvasLayout(
       botArcIndex += 1;
       const laneOffset = 34 + (slot % 4) * 26;
       const startX = fromRect.x + fromRect.width;
-      const startY =
-        fromRect.y + fromRect.height / 2 + (edge.kind === "bot_bot_history_30d" ? 8 : -8);
+      const startY = getAnchorY(fromRect) + (edge.kind === "bot_bot_history_30d" ? 8 : -8);
       const endX = toRect.x + toRect.width;
-      const endY = toRect.y + toRect.height / 2 + (edge.kind === "bot_bot_history_30d" ? 8 : -8);
+      const endY = getAnchorY(toRect) + (edge.kind === "bot_bot_history_30d" ? 8 : -8);
       const ctrlX = Math.max(startX, endX) + laneOffset;
       const d = `M ${startX} ${startY} C ${ctrlX} ${startY}, ${ctrlX} ${endY}, ${endX} ${endY}`;
       const midX = 0.125 * startX + 0.75 * ctrlX + 0.125 * endX;
@@ -800,9 +912,9 @@ export function computeTopologyCanvasLayout(
     }
 
     const startX = fromRect.x + fromRect.width;
-    const startY = fromRect.y + fromRect.height / 2;
+    const startY = getAnchorY(fromRect);
     const endX = toRect.x;
-    const endY = toRect.y + toRect.height / 2;
+    const endY = getAnchorY(toRect);
     const dx = Math.abs(endX - startX);
     let c1x = startX + Math.max(36, dx * 0.45);
     let c2x = endX - Math.max(36, dx * 0.45);

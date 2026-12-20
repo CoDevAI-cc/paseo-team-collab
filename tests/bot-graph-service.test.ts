@@ -1246,4 +1246,173 @@ describe("Team Bots Phase 3: BotGraphService", () => {
       idleBots: 0,
     });
   });
+
+  it("populates sorted, capped threadSummaries and extraThreads while filtering archived threads", async () => {
+    const bot = makeTeamBot("bot-threads", "Threaded Bot", "alice");
+    botStore.upsertBot(bot);
+
+    const nowIso = "2026-12-18T12:00:00.000Z";
+    const nowMs = Date.parse(nowIso);
+
+    // 1 archived thread (must be filtered out)
+    memoryStore.upsertThread({
+      threadId: "thr_archived",
+      botId: bot.id,
+      agentId: "ag_archived",
+      title: "Archived Thread",
+      isPrimary: false,
+      kind: "human",
+      archivedAt: "2026-12-18T10:00:00.000Z",
+      archivedReason: "tasks_completed",
+      createdByMemberId: "alice",
+      createdAt: "2026-12-18T09:00:00.000Z",
+      lastActivityAt: "2026-12-18T10:00:00.000Z",
+    });
+
+    // 7 active/ready threads
+    memoryStore.upsertThread({
+      threadId: "thr_perm",
+      botId: bot.id,
+      agentId: "ag_perm",
+      title: "Permission Thread",
+      isPrimary: false,
+      kind: "delegation",
+      createdByMemberId: "alice",
+      createdAt: "2026-12-18T09:00:00.000Z",
+      lastActivityAt: "2026-12-18T11:50:00.000Z",
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_reply_old",
+      botId: bot.id,
+      agentId: "ag_reply_old",
+      title: "Needs Reply Oldest",
+      isPrimary: false,
+      kind: "human",
+      lastTurnAsksUser: true,
+      lastTurnStopKind: "asks_user",
+      lastTurnCompletedAt: "2026-12-18T11:10:00.000Z",
+      createdByMemberId: "alice",
+      createdAt: "2026-12-18T09:00:00.000Z",
+      lastActivityAt: "2026-12-18T11:10:00.000Z",
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_reply_new",
+      botId: bot.id,
+      agentId: "ag_reply_new",
+      title: "Needs Reply Newer",
+      isPrimary: false,
+      kind: "human",
+      lastTurnAsksUser: true,
+      lastTurnStopKind: "asks_user",
+      lastTurnCompletedAt: "2026-12-18T11:45:00.000Z",
+      createdByMemberId: "alice",
+      createdAt: "2026-12-18T09:00:00.000Z",
+      lastActivityAt: "2026-12-18T11:45:00.000Z",
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_running",
+      botId: bot.id,
+      agentId: "ag_running",
+      title: "Running Thread",
+      isPrimary: true,
+      kind: "human",
+      createdByMemberId: "alice",
+      createdAt: "2026-12-18T09:00:00.000Z",
+      lastActivityAt: "2026-12-18T11:30:00.000Z",
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_active_new",
+      botId: bot.id,
+      agentId: "ag_active_new",
+      title: "Active Schedule",
+      isPrimary: false,
+      kind: "schedule",
+      createdByMemberId: "alice",
+      createdAt: "2026-12-18T09:00:00.000Z",
+      lastActivityAt: "2026-12-18T11:40:00.000Z",
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_active_old",
+      botId: bot.id,
+      agentId: "ag_active_old",
+      title: "Active Older",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "alice",
+      createdAt: "2026-12-18T09:00:00.000Z",
+      lastActivityAt: "2026-12-18T10:30:00.000Z",
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_ready",
+      botId: bot.id,
+      agentId: "ag_ready",
+      title: "Ready To Archive",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "alice",
+      createdAt: "2026-12-18T09:00:00.000Z",
+      lastActivityAt: "2026-12-18T11:55:00.000Z",
+    });
+    memoryStore.createTask({
+      taskId: "tsk_ready_done",
+      title: "Done task for ready thread",
+      ownerBotId: bot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      sourceThreadId: "thr_ready",
+      status: "done",
+      nowIso: "2026-12-18T11:50:00.000Z",
+    });
+
+    const graphService = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [],
+    });
+
+    const topo = await graphService.getTopology({
+      actorMemberId: "alice",
+      nowMs,
+      paseo: {
+        agents: {
+          list: async () => ({
+            entries: [
+              {
+                id: "ag_perm",
+                title: "Perm Agent",
+                status: "idle",
+                pendingPermissions: [{ id: "perm_1", kind: "tool", name: "Bash", title: "Run" }],
+              },
+              { id: "ag_running", title: "Running Agent", status: "running" },
+            ],
+          }),
+        },
+      },
+    });
+
+    const botNode = topo.bots.find((b) => b.botId === bot.id)!;
+    expect(botNode.activeThreadCount).toBe(7);
+    expect(botNode.needsReplyThreadCount).toBe(2);
+    expect(botNode.threadSummaries).toHaveLength(5);
+    expect(botNode.extraThreads).toHaveLength(2);
+    expect(botNode.threadSummaries.map((t) => t.threadId)).toEqual([
+      "thr_perm",
+      "thr_reply_old",
+      "thr_reply_new",
+      "thr_running",
+      "thr_active_new",
+    ]);
+    expect(botNode.extraThreads.map((t) => t.threadId)).toEqual(["thr_active_old", "thr_ready"]);
+    expect(botNode.extraThreads[1]?.lifecycleState).toBe("ready_to_archive");
+    expect(
+      [...botNode.threadSummaries, ...botNode.extraThreads].some(
+        (t) => t.threadId === "thr_archived",
+      ),
+    ).toBe(false);
+    expect(botNode.threadSummaries[1]?.waitingDurationMs).toBe(50 * 60_000);
+    expect(botNode.threadSummaries[2]?.waitingDurationMs).toBe(15 * 60_000);
+  });
 });

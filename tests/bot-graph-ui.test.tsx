@@ -869,4 +869,162 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     expect(drawerText).not.toContain("botGraph.activeTasksCountOne");
     await act(async () => drawerTree.unmount());
   });
+
+  it("renders bot thread summary, expands subrows with kind/lifecycle/waiting duration, routes Needs reply click, and expands +N overflow in detail drawer", async () => {
+    setPlatformOs("web");
+    const openWorkbenchMock = vi.fn();
+    const reg = registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: async () => ({ ok: true, workspaceId: "ws", owner: null }) as never,
+      fetchSnapshot: async () => ({}) as never,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      openBotWorkbench: openWorkbenchMock,
+    });
+
+    const topo = buildShowcaseBotTopology("mac-studio-01");
+    const mkExtra = (id: string, title: string, idx: number) => ({
+      threadId: id,
+      botId: "release-conductor",
+      agentId: `ag-${id}`,
+      title,
+      kind: "human" as const,
+      lifecycleState: "active" as const,
+      runtimeStatus: "idle" as const,
+      isPrimary: false,
+      needsReply: false,
+      waitingSince: null,
+      waitingDurationMs: null,
+      lastActivityAt: `2026-12-18T10:0${idx}:00.000Z`,
+    });
+    const baseBot = topo.bots.find((b) => b.botId === "release-conductor")!;
+    const expandedTopo = {
+      ...topo,
+      bots: topo.bots.map((b) =>
+        b.botId !== "release-conductor"
+          ? b
+          : {
+              ...baseBot,
+              activeThreadCount: 7,
+              needsReplyThreadCount: 1,
+              threadSummaries: [
+                ...baseBot.threadSummaries.slice(0, 3),
+                mkExtra("thr-cond-4", "Canary Metrics Check", 4),
+                mkExtra("thr-cond-5", "EU Rollout Sync", 5),
+              ],
+              extraThreads: [
+                mkExtra("thr-cond-6", "Post-Deploy Audit", 2),
+                mkExtra("thr-cond-7", "Rollback Runbook Review", 1),
+              ],
+            },
+      ),
+    };
+
+    const layout = { compact: false, platform: "web" as const, width: 1280, height: 820 } as never;
+    const host = { id: "mac-studio-01", label: "mac-studio-01" } as never;
+    let screenTree!: TestRenderer.ReactTestRenderer;
+    const regTopo = registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: async () => ({ ok: true, workspaceId: "ws", owner: null }) as never,
+      fetchSnapshot: async () => ({}) as never,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      openBotWorkbench: openWorkbenchMock,
+      getBotTopology: async () => expandedTopo,
+    });
+
+    await act(async () => {
+      screenTree = TestRenderer.create(
+        <BotGraphScreen
+          theme={TEST_THEME}
+          host={host}
+          layout={layout}
+          params={{ hostId: "mac-studio-01", tab: "topology", actorMemberId: "alice" }}
+        />,
+      );
+      await flush();
+    });
+    const screenRoot = findByTestIdUnique(screenTree.root, "bot-graph-screen");
+    await act(async () => {
+      (
+        screenRoot.props as {
+          onLayout: (e: { nativeEvent: { layout: { width: number; height: number } } }) => void;
+        }
+      ).onLayout({ nativeEvent: { layout: { width: 1280, height: 820 } } });
+      await flush();
+    });
+
+    const toggleBtn = findByTestIdUnique(
+      screenTree.root,
+      "bot-card-threads-toggle-release-conductor",
+    );
+    expect(collectTextContent(toggleBtn).join(" ")).toContain("botGraph.botThreadsCount");
+
+    // Needs reply pill opens the waiting thread directly
+    const needsReplyBtn = findByTestIdUnique(
+      screenTree.root,
+      "bot-card-needs-reply-release-conductor",
+    );
+    expect(collectTextContent(needsReplyBtn).join(" ")).toContain(
+      "botGraph.botThreadsNeedsReplyOne",
+    );
+    await act(async () => {
+      (needsReplyBtn.props as { onPress: () => void }).onPress();
+    });
+    expect(openWorkbenchMock).toHaveBeenCalledWith({
+      hostId: "mac-studio-01",
+      botId: "release-conductor",
+      threadId: "thr-conductor-apple-pay",
+      actorMemberId: "alice",
+    });
+
+    // Expand thread subrows
+    await act(async () => {
+      (toggleBtn.props as { onPress: () => void }).onPress();
+      await flush();
+    });
+    const subList = findByTestIdUnique(screenTree.root, "bot-card-threads-list-release-conductor");
+    const subText = collectTextContent(subList).join(" ");
+    expect(subText).toContain("v2.4 Checkout Cutover");
+    expect(subText).toContain("bots.threadKindHuman");
+    expect(subText).toContain("bots.threadLifecycleActive");
+    expect(subText).toContain("18m");
+    expect(subText).toContain("bots.threadLifecycleReady");
+
+    // Overflow +2 button opens Bot detail drawer listing all 7 threads
+    const overflowBtn = findByTestIdUnique(
+      screenTree.root,
+      "bot-card-threads-overflow-release-conductor",
+    );
+    expect(collectTextContent(overflowBtn).join(" ")).toContain("botGraph.botThreadsOverflow");
+    await act(async () => {
+      (overflowBtn.props as { onPress: () => void }).onPress();
+      await flush();
+    });
+
+    const drawerThreads = findByTestIdUnique(screenTree.root, "bot-graph-drawer-bot-threads");
+    const drawerThreadsText = collectTextContent(drawerThreads).join(" ");
+    expect(drawerThreadsText).toContain("v2.4 Checkout Cutover");
+    expect(drawerThreadsText).toContain("Post-Deploy Audit");
+    expect(drawerThreadsText).toContain("Rollback Runbook Review");
+
+    openWorkbenchMock.mockClear();
+    const openExtraBtn = findByTestIdUnique(
+      screenTree.root,
+      "bot-graph-drawer-open-bot-thread-thr-cond-7",
+    );
+    await act(async () => {
+      (openExtraBtn.props as { onPress: () => void }).onPress();
+    });
+    expect(openWorkbenchMock).toHaveBeenCalledWith({
+      hostId: "mac-studio-01",
+      botId: "release-conductor",
+      threadId: "thr-cond-7",
+      actorMemberId: "alice",
+    });
+
+    await act(async () => screenTree.unmount());
+    regTopo.dispose();
+    reg.dispose();
+  });
 });

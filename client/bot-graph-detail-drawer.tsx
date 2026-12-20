@@ -8,6 +8,7 @@ import {
 import { copyText, Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import {
   formatTaskDurationCompact,
+  resolveThreadWaitingDurationMs,
   SYSTEM_BOT_DEFAULT_EMAIL,
   type BotGraphPendingPermissionEntry,
   type BotGraphTaskFlowNode,
@@ -23,7 +24,11 @@ import {
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
 import { BotAvatar } from "./bot-avatars.js";
-import { buildMemberLifecycleSegments } from "./bot-topology-view.js";
+import {
+  buildMemberLifecycleSegments,
+  getGraphThreadKindLabelKey,
+  getGraphThreadLifecycleLabelKey,
+} from "./bot-topology-view.js";
 import {
   getAgentRuntimeStatusLabelKey,
   getAnyBotOrTaskStatusLabelKey,
@@ -423,6 +428,136 @@ export function BotGraphDetailDrawer({
               }));
             }
             return renderPermissionEntries(botPermissionEntries, null, botOwner);
+          })()}
+
+          {(() => {
+            const allBotThreads = [...(b.threadSummaries ?? []), ...(b.extraThreads ?? [])];
+            const threadSectionCount = Math.max(b.activeThreadCount ?? 0, allBotThreads.length);
+            return (
+              <View testID="bot-graph-drawer-bot-threads" style={styles.sectionBlock}>
+                <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+                  {t("botGraph.botThreadsSection", { count: threadSectionCount })}
+                </Text>
+                {allBotThreads.length === 0 ? (
+                  <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                    {t("botGraph.botThreadsEmptyHint")}
+                  </Text>
+                ) : (
+                  allBotThreads.map((thr) => {
+                    const waitMs = resolveThreadWaitingDurationMs(thr, topology?.generatedAt);
+                    let statusHint: string | null = null;
+                    let statusColor = theme.colors.foregroundMuted;
+                    if (thr.runtimeStatus === "waiting_permission") {
+                      statusHint = t("botGraph.runtimeStatusWaitingPermission");
+                      statusColor = theme.colors.statusDanger;
+                    } else if (thr.needsReply || thr.runtimeStatus === "needs_input") {
+                      statusHint = t("botGraph.runtimeStatusNeedsInput");
+                      statusColor = theme.colors.statusWarning;
+                    }
+                    const lifecycleColor =
+                      thr.lifecycleState === "ready_to_archive"
+                        ? theme.colors.statusWarning
+                        : theme.colors.accent;
+                    return (
+                      <View
+                        key={thr.threadId}
+                        style={[
+                          styles.itemCard,
+                          {
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: thr.needsReply
+                              ? theme.colors.statusWarning
+                              : theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <View style={styles.rowBetween}>
+                          <View
+                            style={{ flexDirection: "row", alignItems: "center", gap: 5, flex: 1 }}
+                          >
+                            <Icon name="MessageSquare" size={11} color={lifecycleColor} />
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                fontSize: 12,
+                                fontWeight: "500",
+                                color: theme.colors.foreground,
+                                flex: 1,
+                              }}
+                            >
+                              {thr.title}
+                            </Text>
+                          </View>
+                          {thr.isPrimary ? (
+                            <View
+                              style={[
+                                styles.pill,
+                                {
+                                  borderColor: theme.colors.border,
+                                  backgroundColor: theme.colors.surface1,
+                                },
+                              ]}
+                            >
+                              <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                                {t("botGraph.botThreadPrimaryBadge")}
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
+                        <View style={styles.rowBetween}>
+                          <View style={{ flex: 1, gap: 2 }}>
+                            <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                              {t(getGraphThreadKindLabelKey(thr.kind))} ·{" "}
+                              <Text style={{ fontSize: 11, color: lifecycleColor }}>
+                                {t(getGraphThreadLifecycleLabelKey(thr.lifecycleState))}
+                              </Text>
+                              {statusHint ? (
+                                <Text style={{ fontSize: 11, color: statusColor }}>
+                                  {" "}
+                                  · {statusHint}
+                                </Text>
+                              ) : null}
+                            </Text>
+                            {waitMs !== null ? (
+                              <Text style={{ fontSize: 10, color: statusColor }}>
+                                {t("botGraph.botThreadWaitingFor", {
+                                  duration: formatTaskDurationCompact(waitMs),
+                                })}
+                              </Text>
+                            ) : null}
+                          </View>
+                          <Pressable
+                            testID={`bot-graph-drawer-open-bot-thread-${thr.threadId}`}
+                            accessibilityRole="button"
+                            hitSlop={4}
+                            onPress={() =>
+                              openHostBotWorkbench({
+                                hostId,
+                                botId: b.botId,
+                                threadId: thr.threadId,
+                                ...(actorMemberId ? { actorMemberId } : {}),
+                              })
+                            }
+                            style={[
+                              styles.smallBtn,
+                              {
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface1,
+                              },
+                            ]}
+                          >
+                            <Icon name="ExternalLink" size={11} color={theme.colors.accent} />
+                            <Text style={{ fontSize: 11, color: theme.colors.accent }}>
+                              {t("botGraph.openThreadAction")}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+                    );
+                  })
+                )}
+              </View>
+            );
           })()}
 
           {relatedRoots.length > 0 ? (

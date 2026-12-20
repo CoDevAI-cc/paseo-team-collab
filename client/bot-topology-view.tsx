@@ -6,6 +6,9 @@ import {
   computeTopologyCanvasLayout,
   computeTopologyHighlightSubgraph,
   filterTopologyEdgesByHistoryToggle,
+  formatTaskDurationCompact,
+  resolveThreadWaitingDurationMs,
+  type BotGraphBotThreadSummary,
   type BotGraphSeverity,
   type BotGraphTopologyAgentSummary,
   type BotGraphTopologyBotNode,
@@ -21,6 +24,7 @@ import {
   getAgentRuntimeStatusLabelKey,
   getBotRuntimeStatusLabelKey,
 } from "./bot-task-timeline-card.js";
+import { openHostBotWorkbench } from "./host-registry.js";
 import {
   translateCount,
   useTeamCollabTranslation,
@@ -112,6 +116,22 @@ export function buildMemberLifecycleSegments(
   return segments;
 }
 
+export function getGraphThreadKindLabelKey(
+  kind: BotGraphBotThreadSummary["kind"],
+): "bots.threadKindHuman" | "bots.threadKindDelegation" | "bots.threadKindSchedule" {
+  if (kind === "delegation") return "bots.threadKindDelegation";
+  if (kind === "schedule") return "bots.threadKindSchedule";
+  return "bots.threadKindHuman";
+}
+
+export function getGraphThreadLifecycleLabelKey(
+  lifecycleState: BotGraphBotThreadSummary["lifecycleState"],
+): "bots.threadLifecycleActive" | "bots.threadLifecycleReady" | "bots.threadLifecycleArchived" {
+  if (lifecycleState === "ready_to_archive") return "bots.threadLifecycleReady";
+  if (lifecycleState === "archived") return "bots.threadLifecycleArchived";
+  return "bots.threadLifecycleActive";
+}
+
 export interface BotTopologyViewProps {
   topology: BotGraphTopologyPayload;
   showHistory30d: boolean;
@@ -121,6 +141,7 @@ export interface BotTopologyViewProps {
   containerWidth: number;
   theme: PluginHostProps["theme"];
   onSelect(selection: BotGraphSelection): void;
+  onOpenThread?(botId: string, threadId: string): void;
   onClearFocus(): void;
 }
 
@@ -189,12 +210,34 @@ export function BotTopologyView({
   containerWidth,
   theme,
   onSelect,
+  onOpenThread,
   onClearFocus,
 }: BotTopologyViewProps) {
   const { t } = useTeamCollabTranslation();
   const [tier0Open, setTier0Open] = useState(true);
   const [tier1Open, setTier1Open] = useState(true);
   const [tier2Open, setTier2Open] = useState(true);
+  const [expandedBotKeys, setExpandedBotKeys] = useState<ReadonlySet<string>>(() => new Set());
+
+  const handleOpenThread = (botId: string, threadId: string) => {
+    if (onOpenThread) {
+      onOpenThread(botId, threadId);
+      return;
+    }
+    openHostBotWorkbench({ hostId: topology.hostId, botId, threadId });
+  };
+
+  const toggleBotThreads = (nodeKey: string) => {
+    setExpandedBotKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(nodeKey)) {
+        next.delete(nodeKey);
+      } else {
+        next.add(nodeKey);
+      }
+      return next;
+    });
+  };
 
   const visibleEdges = useMemo(
     () => filterTopologyEdgesByHistoryToggle(topology.edges, showHistory30d),
@@ -214,9 +257,10 @@ export function BotTopologyView({
         ? computeTopologyCanvasLayout(topology, {
             width: Math.max(920, containerWidth - 24),
             showHistory30d,
+            expandedBotKeys,
           })
         : null,
-    [isWideCanvas, topology, containerWidth, showHistory30d],
+    [isWideCanvas, topology, containerWidth, showHistory30d, expandedBotKeys],
   );
 
   const memberByKey = useMemo(
@@ -275,6 +319,204 @@ export function BotTopologyView({
   const nodeOpacity = (nodeKey: string): number => {
     if (!focus.active) return 1;
     return focus.highlightedNodeKeys.has(nodeKey) ? 1 : 0.3;
+  };
+
+  const renderBotCardThreads = (b: BotGraphTopologyBotNode) => {
+    const visibleThreads = b.threadSummaries ?? [];
+    const extraThreads = b.extraThreads ?? [];
+    const totalThreads = Math.max(
+      b.activeThreadCount ?? 0,
+      visibleThreads.length + extraThreads.length,
+    );
+    const overflowCount = Math.max(0, totalThreads - visibleThreads.length);
+    const needsReplyCount = b.needsReplyThreadCount ?? 0;
+    const isExpanded = expandedBotKeys.has(b.nodeKey) && visibleThreads.length > 0;
+    const needsReplyTarget =
+      visibleThreads.find((item) => item.needsReply) ??
+      extraThreads.find((item) => item.needsReply) ??
+      null;
+    const targetThreadId = needsReplyTarget?.threadId ?? b.primaryThreadId ?? null;
+
+    return (
+      <>
+        <View style={styles.botThreadSummaryRow}>
+          {visibleThreads.length > 0 ? (
+            <Pressable
+              testID={`bot-card-threads-toggle-${b.botId}`}
+              accessibilityRole="button"
+              accessibilityLabel={t("botGraph.expandThreadsA11y")}
+              accessibilityState={{ expanded: isExpanded }}
+              onPress={() => toggleBotThreads(b.nodeKey)}
+              style={[
+                styles.threadToggleBtn,
+                {
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface0,
+                },
+              ]}
+            >
+              <Icon
+                name={isExpanded ? "ChevronDown" : "ChevronRight"}
+                size={11}
+                color={theme.colors.foregroundMuted}
+              />
+              <Icon name="MessageSquare" size={11} color={theme.colors.foregroundMuted} />
+              <Text
+                numberOfLines={1}
+                style={{ fontSize: 10, fontWeight: "600", color: theme.colors.foreground }}
+              >
+                {translateCount(
+                  t,
+                  totalThreads,
+                  "botGraph.botThreadsCountOne",
+                  "botGraph.botThreadsCount",
+                )}
+              </Text>
+            </Pressable>
+          ) : (
+            <View style={styles.threadStaticCount}>
+              <Icon name="MessageSquare" size={11} color={theme.colors.foregroundMuted} />
+              <Text numberOfLines={1} style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                {translateCount(
+                  t,
+                  totalThreads,
+                  "botGraph.botThreadsCountOne",
+                  "botGraph.botThreadsCount",
+                )}
+              </Text>
+            </View>
+          )}
+
+          {needsReplyCount > 0 ? (
+            <Pressable
+              testID={`bot-card-needs-reply-${b.botId}`}
+              accessibilityRole="button"
+              onPress={() => {
+                if (targetThreadId) {
+                  handleOpenThread(b.botId, targetThreadId);
+                } else {
+                  onSelect({ kind: "bot", bot: b });
+                }
+              }}
+              style={[
+                styles.needsReplyPill,
+                {
+                  borderColor: theme.colors.statusWarning,
+                  backgroundColor: theme.colors.surface0,
+                },
+              ]}
+            >
+              <Text
+                numberOfLines={1}
+                style={{ fontSize: 10, fontWeight: "700", color: theme.colors.statusWarning }}
+              >
+                {translateCount(
+                  t,
+                  needsReplyCount,
+                  "botGraph.botThreadsNeedsReplyOne",
+                  "botGraph.botThreadsNeedsReply",
+                )}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+
+        {isExpanded ? (
+          <View
+            testID={`bot-card-threads-list-${b.botId}`}
+            style={[styles.expandedThreadsWrap, { borderTopColor: theme.colors.border }]}
+          >
+            {visibleThreads.map((thr) => {
+              const waitMs = resolveThreadWaitingDurationMs(thr, topology.generatedAt);
+              let statusHint: string | null = null;
+              let statusColor = theme.colors.foregroundMuted;
+              if (thr.runtimeStatus === "waiting_permission") {
+                statusHint = t("botGraph.runtimeStatusWaitingPermission");
+                statusColor = theme.colors.statusDanger;
+              } else if (thr.needsReply || thr.runtimeStatus === "needs_input") {
+                statusHint = t("botGraph.runtimeStatusNeedsInput");
+                statusColor = theme.colors.statusWarning;
+              }
+              const lifecycleColor =
+                thr.lifecycleState === "ready_to_archive"
+                  ? theme.colors.statusWarning
+                  : theme.colors.foregroundMuted;
+
+              return (
+                <Pressable
+                  key={thr.threadId}
+                  testID={`bot-card-thread-row-${thr.threadId}`}
+                  accessibilityRole="button"
+                  onPress={() => handleOpenThread(b.botId, thr.threadId)}
+                  style={[
+                    styles.botThreadSubRow,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: thr.needsReply
+                        ? theme.colors.statusWarning
+                        : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <View style={styles.botThreadSubTop}>
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: 11,
+                        fontWeight: "600",
+                        color: theme.colors.foreground,
+                        flex: 1,
+                      }}
+                    >
+                      {thr.title}
+                    </Text>
+                    {waitMs !== null ? (
+                      <View style={styles.inlineAlertBadge}>
+                        <Icon name="Clock" size={10} color={statusColor} />
+                        <Text style={{ fontSize: 10, fontWeight: "600", color: statusColor }}>
+                          {formatTaskDurationCompact(waitMs)}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  <Text
+                    numberOfLines={1}
+                    style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+                  >
+                    {t(getGraphThreadKindLabelKey(thr.kind))} ·{" "}
+                    <Text style={{ fontSize: 10, color: lifecycleColor }}>
+                      {t(getGraphThreadLifecycleLabelKey(thr.lifecycleState))}
+                    </Text>
+                    {statusHint ? (
+                      <Text style={{ fontSize: 10, color: statusColor }}> · {statusHint}</Text>
+                    ) : null}
+                  </Text>
+                </Pressable>
+              );
+            })}
+
+            {overflowCount > 0 ? (
+              <Pressable
+                testID={`bot-card-threads-overflow-${b.botId}`}
+                accessibilityRole="button"
+                onPress={() => onSelect({ kind: "bot", bot: b })}
+                style={[
+                  styles.overflowThreadsBtn,
+                  {
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+              >
+                <Text style={{ fontSize: 10, fontWeight: "600", color: theme.colors.accent }}>
+                  {t("botGraph.botThreadsOverflow", { count: overflowCount })}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+      </>
+    );
   };
 
   if (
@@ -468,13 +710,10 @@ export function BotTopologyView({
                 sev = "warning";
               }
               return (
-                <Pressable
+                <View
                   key={b.nodeKey}
-                  testID={`graph-node-${b.nodeKey}`}
-                  accessibilityRole="button"
-                  onPress={() => onSelect({ kind: "bot", bot: b })}
                   style={[
-                    styles.compactCard,
+                    styles.compactBotCard,
                     {
                       backgroundColor: theme.colors.surface1,
                       borderColor: resolveSeverityBorderColor(
@@ -486,47 +725,69 @@ export function BotTopologyView({
                     },
                   ]}
                 >
-                  <BotAvatar
-                    avatar={b.avatar}
-                    avatarDataUri={b.avatarDataUri}
-                    size={28}
-                    status={b.status}
-                    scope={b.scope}
-                    showBadges={false}
-                    theme={theme}
-                  />
-                  <View style={{ flex: 1, gap: 2 }}>
-                    <Text
-                      style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}
-                    >
-                      {b.name}
-                    </Text>
-                    <View style={styles.inlineMetaRow}>
-                      <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                  <Pressable
+                    testID={`graph-node-${b.nodeKey}`}
+                    accessibilityRole="button"
+                    onPress={() => onSelect({ kind: "bot", bot: b })}
+                    style={styles.cardTopRow}
+                  >
+                    <BotAvatar
+                      avatar={b.avatar}
+                      avatarDataUri={b.avatarDataUri}
+                      size={28}
+                      status={b.status}
+                      scope={b.scope}
+                      showBadges={false}
+                      theme={theme}
+                    />
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text
+                        numberOfLines={1}
+                        style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}
+                      >
+                        {b.name}
+                      </Text>
+                      <Text
+                        numberOfLines={1}
+                        style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+                      >
+                        {b.scope === "team" ? t("botGraph.scopeTeam") : t("botGraph.scopePersonal")}{" "}
+                        · {t(getBotRuntimeStatusLabelKey(b.status))}
+                      </Text>
+                    </View>
+                    {b.waitingPermissionCount > 0 ? (
+                      <View style={styles.inlineAlertBadge}>
+                        <Icon name="AlertTriangle" size={10} color={theme.colors.statusDanger} />
+                        <Text
+                          style={{
+                            fontSize: 10,
+                            fontWeight: "700",
+                            color: theme.colors.statusDanger,
+                          }}
+                        >
+                          {b.waitingPermissionCount}
+                        </Text>
+                      </View>
+                    ) : null}
+                    {b.waitingPermissionCount === 0 && b.driftAlertTaskCount > 0 ? (
+                      <Text
+                        style={{
+                          fontSize: 10,
+                          fontWeight: "700",
+                          color: theme.colors.statusDanger,
+                        }}
+                      >
                         {translateCount(
                           t,
-                          b.activeTaskCount,
-                          "botGraph.activeTasksCountOne",
-                          "botGraph.activeTasksCount",
+                          b.driftAlertTaskCount,
+                          "botGraph.driftAlertCountOne",
+                          "botGraph.driftAlertCount",
                         )}
                       </Text>
-                      {b.waitingPermissionCount > 0 ? (
-                        <View style={styles.inlineAlertBadge}>
-                          <Icon name="AlertTriangle" size={10} color={theme.colors.statusDanger} />
-                          <Text
-                            style={{
-                              fontSize: 10,
-                              fontWeight: "700",
-                              color: theme.colors.statusDanger,
-                            }}
-                          >
-                            {b.waitingPermissionCount}
-                          </Text>
-                        </View>
-                      ) : null}
-                    </View>
-                  </View>
-                </Pressable>
+                    ) : null}
+                  </Pressable>
+                  {renderBotCardThreads(b)}
+                </View>
               );
             })}
 
@@ -813,13 +1074,10 @@ export function BotTopologyView({
                 sev = "warning";
               }
               return (
-                <Pressable
+                <View
                   key={rect.nodeKey}
-                  testID={`graph-node-${rect.nodeKey}`}
-                  accessibilityRole="button"
-                  onPress={() => onSelect({ kind: "bot", bot: b })}
                   style={[
-                    styles.absCard,
+                    styles.absBotCard,
                     {
                       left: rect.x,
                       top: rect.y,
@@ -835,7 +1093,12 @@ export function BotTopologyView({
                     },
                   ]}
                 >
-                  <View style={styles.cardTopRow}>
+                  <Pressable
+                    testID={`graph-node-${rect.nodeKey}`}
+                    accessibilityRole="button"
+                    onPress={() => onSelect({ kind: "bot", bot: b })}
+                    style={styles.cardTopRow}
+                  >
                     <BotAvatar
                       avatar={b.avatar}
                       avatarDataUri={b.avatarDataUri}
@@ -860,16 +1123,6 @@ export function BotTopologyView({
                         · {t(getBotRuntimeStatusLabelKey(b.status))}
                       </Text>
                     </View>
-                  </View>
-                  <View style={styles.cardBottomRow}>
-                    <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                      {translateCount(
-                        t,
-                        b.activeTaskCount,
-                        "botGraph.activeTasksCountOne",
-                        "botGraph.activeTasksCount",
-                      )}
-                    </Text>
                     {b.waitingPermissionCount > 0 ? (
                       <View style={styles.inlineAlertBadge}>
                         <Icon name="AlertTriangle" size={10} color={theme.colors.statusDanger} />
@@ -900,8 +1153,9 @@ export function BotTopologyView({
                         )}
                       </Text>
                     ) : null}
-                  </View>
-                </Pressable>
+                  </Pressable>
+                  {renderBotCardThreads(b)}
+                </View>
               );
             })}
 
@@ -1125,16 +1379,80 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
     justifyContent: "space-between",
   },
-  cardTopRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 7,
+  absBotCard: {
+    position: "absolute",
+    borderWidth: 1,
+    borderRadius: 9,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 8,
+    overflow: "hidden",
   },
-  cardBottomRow: {
+  compactBotCard: {
+    borderWidth: 1,
+    borderRadius: 8,
+    padding: 9,
+    gap: 8,
+  },
+  botThreadSummaryRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 6,
+  },
+  threadToggleBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 3,
+  },
+  threadStaticCount: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 2,
+    paddingVertical: 3,
+  },
+  needsReplyPill: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  expandedThreadsWrap: {
+    borderTopWidth: 1,
+    paddingTop: 6,
+    gap: 4,
+  },
+  botThreadSubRow: {
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+    height: 40,
+    justifyContent: "center",
+    gap: 2,
+  },
+  botThreadSubTop: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  overflowThreadsBtn: {
+    borderWidth: 1,
+    borderRadius: 6,
+    height: 24,
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: 2,
+  },
+  cardTopRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
   },
   absWorkspaceBox: {
     position: "absolute",
