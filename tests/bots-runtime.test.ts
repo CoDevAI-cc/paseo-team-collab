@@ -3472,7 +3472,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       expect(blockedEvo.isError).toBe(true);
     }
 
-    // 7. All 4 BotEvolutionTarget (soul, agents, private_skill reference, knowledge) + reject anti-pref
+    // 7. All 5 BotEvolutionTarget (soul, agents, user_override, private_skill reference, knowledge) + reject anti-pref
     const evoPayloads = [
       {
         target: "soul" as const,
@@ -3485,6 +3485,12 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         title: "Agents v2",
         rationale: "Check lint",
         proposedMarkdown: "# AGENTS v2\nRun check:agent.",
+      },
+      {
+        target: "user_override" as const,
+        title: "User Override v2",
+        rationale: "Bot-specific concise summary preference; does not duplicate shared profile.",
+        proposedMarkdown: "# USER Override\nAlways summarize PR risk in 3 bullets.",
       },
       {
         target: "private_skill" as const,
@@ -3507,6 +3513,8 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       expect(queued.isError).toBeUndefined();
       const proposalId = (queued.structuredContent as { proposal: { proposalId: string } }).proposal
         .proposalId;
+      // Confirm SQLite round-trip preserves exact target (including user_override)
+      expect(memoryStore.getEvolutionProposal(proposalId)?.target).toBe(payload.target);
       runtime.resolveEvolutionProposal({
         botId: teamBot.id,
         proposalId,
@@ -3516,12 +3524,86 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     }
     expect(botStore.readSoul(teamBot.id)).toContain("Stay brief.");
     expect(botStore.readAgents(teamBot.id).content).toContain("Run check:agent.");
+    expect(botStore.readUserOverride(teamBot.id)).toContain(
+      "Always summarize PR risk in 3 bullets.",
+    );
     expect(
       botStore.readPrivateSkillReference(teamBot.id, "deploy-check", "references/checklist.md"),
     ).toContain("Keep rollback tag.");
     expect(
       botStore.readKnowledgeDoc("bot", "knowledge/evolved-runbook.md", teamBot.id)?.content,
     ).toContain("Run diagnose.");
+
+    // user_override: shared profile path refusal, no-op, dedupe, and reject anti-pref
+    const blockedProfileOverride = await primaryTools.get("bot_propose_evolution")!.execute(
+      {
+        target: "user_override",
+        targetPath: "profiles/members/jerry.md",
+        title: "Shared profile blocked",
+        rationale: "Must be refused",
+        proposedMarkdown: "# Shared\nBlocked.",
+      },
+      toolCtx,
+    );
+    expect(blockedProfileOverride.isError).toBe(true);
+
+    const noopUserOverride = await primaryTools.get("bot_propose_evolution")!.execute(
+      {
+        target: "user_override",
+        title: "No-op User Override",
+        rationale: "Matches current USER.md",
+        proposedMarkdown: "# USER Override\r\nAlways summarize PR risk in 3 bullets.\n",
+      },
+      toolCtx,
+    );
+    expect(noopUserOverride.isError).toBe(true);
+    expect(noopUserOverride.text).toContain("No-op proposal");
+
+    const dupUserOverrideA = await primaryTools.get("bot_propose_evolution")!.execute(
+      {
+        target: "user_override",
+        title: "User Override v3",
+        rationale: "Bot-specific preference only",
+        proposedMarkdown: "# USER Override\nUse UTC timestamps in deploy alerts.",
+      },
+      toolCtx,
+    );
+    expect(dupUserOverrideA.isError).toBeUndefined();
+    const dupUserOverrideAId = (
+      dupUserOverrideA.structuredContent as { proposal: { proposalId: string } }
+    ).proposal.proposalId;
+    const dupUserOverrideB = await primaryTools.get("bot_propose_evolution")!.execute(
+      {
+        target: "user_override",
+        title: "User Override v3 retry",
+        rationale: "Duplicate check",
+        proposedMarkdown: "# USER Override\r\nUse UTC timestamps in deploy alerts.\n",
+      },
+      toolCtx,
+    );
+    expect(dupUserOverrideB.isError).toBeUndefined();
+    expect(
+      (
+        dupUserOverrideB.structuredContent as {
+          deduplicated?: boolean;
+          proposal: { proposalId: string };
+        }
+      ).deduplicated,
+    ).toBe(true);
+    expect(
+      (dupUserOverrideB.structuredContent as { proposal: { proposalId: string } }).proposal
+        .proposalId,
+    ).toBe(dupUserOverrideAId);
+    runtime.resolveEvolutionProposal({
+      botId: teamBot.id,
+      proposalId: dupUserOverrideAId,
+      decision: "reject",
+      decisionNote: "Prefer Asia/Shanghai",
+      actorMemberId: "jerry",
+    });
+    expect(botStore.readArchiveMemory(teamBot.id, "memory/anti-preferences.md")?.content).toContain(
+      'Avoid user_override proposal "User Override v3"',
+    );
 
     const rejectQueued = await primaryTools.get("bot_propose_evolution")!.execute(
       {

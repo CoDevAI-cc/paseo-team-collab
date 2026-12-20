@@ -389,10 +389,16 @@ interface BotEvolutionRow {
 }
 
 function parseEvolutionTarget(raw: string): BotEvolutionTarget {
-  if (raw === "agents" || raw === "private_skill" || raw === "knowledge") {
-    return raw;
+  switch (raw) {
+    case "soul":
+    case "agents":
+    case "user_override":
+    case "private_skill":
+    case "knowledge":
+      return raw;
+    default:
+      return "soul";
   }
-  return "soul";
 }
 
 function mapBotThreadRow(row: BotThreadRow): BotThreadSummary {

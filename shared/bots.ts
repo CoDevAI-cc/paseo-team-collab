@@ -692,7 +692,13 @@ export const BotThreadSummarySchema = z.object({
 });
 export type BotThreadSummary = z.infer<typeof BotThreadSummarySchema>;
 
-export const BotEvolutionTargetSchema = z.enum(["soul", "agents", "private_skill", "knowledge"]);
+export const BotEvolutionTargetSchema = z.enum([
+  "soul",
+  "agents",
+  "user_override",
+  "private_skill",
+  "knowledge",
+]);
 export type BotEvolutionTarget = z.infer<typeof BotEvolutionTargetSchema>;
 
 export const BotEvolutionStatusSchema = z.enum(["pending", "accepted", "rejected"]);
@@ -872,9 +878,18 @@ export function normalizeBotInspectorTab(
 export function resolveEvolutionInspectorTab(
   target: BotEvolutionTarget | string | null | undefined,
 ): BotCanonicalInspectorTab {
-  if (target === "knowledge") return "knowledge";
-  if (target === "private_skill") return "capabilities";
-  return "setup";
+  switch (target) {
+    case "knowledge":
+      return "knowledge";
+    case "private_skill":
+      return "capabilities";
+    case "soul":
+    case "agents":
+    case "user_override":
+      return "setup";
+    default:
+      return "setup";
+  }
 }
 
 export const TeamBotsSettingsSchema = z.object({

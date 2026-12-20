@@ -916,6 +916,9 @@ export function BotInspectorPanels({
   const pendingAgentsProposals = evolutionProposals.filter(
     (p) => p.status === "pending" && p.target === "agents",
   );
+  const pendingUserOverrideProposals = evolutionProposals.filter(
+    (p) => p.status === "pending" && p.target === "user_override",
+  );
 
   const renderMcpSection = () => (
     <View style={styles.section}>
@@ -1457,7 +1460,10 @@ export function BotInspectorPanels({
                     ? `${t("bots.setupSegAgents")} (${pendingAgentsProposals.length})`
                     : t("bots.setupSegAgents");
               } else if (sub === "profile") {
-                subLabel = t("bots.setupSegProfile");
+                subLabel =
+                  pendingUserOverrideProposals.length > 0
+                    ? `${t("bots.setupSegProfile")} (${pendingUserOverrideProposals.length})`
+                    : t("bots.setupSegProfile");
               }
               return (
                 <Pressable
@@ -1619,6 +1625,14 @@ export function BotInspectorPanels({
 
           {setupSubTab === "profile" ? (
             <>
+              <BotEvolutionProposalsCard
+                theme={theme}
+                proposals={pendingUserOverrideProposals}
+                canEdit={canEdit}
+                busy={saving}
+                onResolve={(proposal, decision) => void handleResolveEvolution(proposal, decision)}
+              />
+
               <View
                 style={[
                   styles.card,

@@ -2793,26 +2793,40 @@ export class BotRuntime {
     const nowIso = new Date().toISOString();
     if (input.decision === "accept") {
       const finalMarkdown = input.editedMarkdown ?? existing.proposedMarkdown;
-      if (existing.target === "soul") {
-        this.botStore.writeSoul(bot.id, finalMarkdown);
-      } else if (existing.target === "agents") {
-        this.botStore.writeAgents(bot.id, finalMarkdown);
-      } else if (existing.target === "knowledge") {
-        const targetPath = existing.targetPath || "knowledge/evolved-note.md";
-        this.botStore.writeKnowledgeDoc("bot", targetPath, finalMarkdown, bot.id);
-      } else {
-        if (!existing.skillId) {
-          throw new Error(`Evolution proposal '${input.proposalId}' is missing skillId`);
+      switch (existing.target) {
+        case "soul":
+          this.botStore.writeSoul(bot.id, finalMarkdown);
+          break;
+        case "agents":
+          this.botStore.writeAgents(bot.id, finalMarkdown);
+          break;
+        case "user_override":
+          this.botStore.writeUserOverride(bot.id, finalMarkdown);
+          break;
+        case "knowledge": {
+          const targetPath = existing.targetPath || "knowledge/evolved-note.md";
+          this.botStore.writeKnowledgeDoc("bot", targetPath, finalMarkdown, bot.id);
+          break;
         }
-        if (existing.targetPath && existing.targetPath !== "SKILL.md") {
-          this.botStore.writePrivateSkillReference(
-            bot.id,
-            existing.skillId,
-            existing.targetPath,
-            finalMarkdown,
-          );
-        } else {
-          this.botStore.writePrivateSkill(bot.id, existing.skillId, finalMarkdown);
+        case "private_skill": {
+          if (!existing.skillId) {
+            throw new Error(`Evolution proposal '${input.proposalId}' is missing skillId`);
+          }
+          if (existing.targetPath && existing.targetPath !== "SKILL.md") {
+            this.botStore.writePrivateSkillReference(
+              bot.id,
+              existing.skillId,
+              existing.targetPath,
+              finalMarkdown,
+            );
+          } else {
+            this.botStore.writePrivateSkill(bot.id, existing.skillId, finalMarkdown);
+          }
+          break;
+        }
+        default: {
+          const _exhaustive: never = existing.target;
+          throw new Error(`Unsupported evolution target '${String(_exhaustive)}'`);
         }
       }
       const resolved = this.memoryStore.resolveEvolutionProposal({

@@ -46,18 +46,33 @@ export function BotEvolutionProposalsCard({
       </Text>
       {proposals.map((proposal) => {
         let targetLabel = t("bots.evolutionTargetSoul");
-        if (proposal.target === "agents") {
-          targetLabel = t("bots.evolutionTargetAgents");
-        } else if (proposal.target === "knowledge") {
-          targetLabel = t("bots.evolutionTargetKnowledge", {
-            path: proposal.targetPath ?? "knowledge/note.md",
-          });
-        } else if (proposal.target === "private_skill") {
-          const suffix =
-            proposal.targetPath && proposal.targetPath !== "SKILL.md"
-              ? `${proposal.skillId ?? "skill"}/${proposal.targetPath}`
-              : (proposal.skillId ?? "skill");
-          targetLabel = t("bots.evolutionTargetSkill", { skillId: suffix });
+        switch (proposal.target) {
+          case "soul":
+            targetLabel = t("bots.evolutionTargetSoul");
+            break;
+          case "agents":
+            targetLabel = t("bots.evolutionTargetAgents");
+            break;
+          case "user_override":
+            targetLabel = t("bots.evolutionTargetUserOverride");
+            break;
+          case "knowledge":
+            targetLabel = t("bots.evolutionTargetKnowledge", {
+              path: proposal.targetPath ?? "knowledge/note.md",
+            });
+            break;
+          case "private_skill": {
+            const suffix =
+              proposal.targetPath && proposal.targetPath !== "SKILL.md"
+                ? `${proposal.skillId ?? "skill"}/${proposal.targetPath}`
+                : (proposal.skillId ?? "skill");
+            targetLabel = t("bots.evolutionTargetSkill", { skillId: suffix });
+            break;
+          }
+          default: {
+            const _exhaustive: never = proposal.target;
+            void _exhaustive;
+          }
         }
         const isLongMarkdown =
           proposal.proposedMarkdown.length > 180 ||
