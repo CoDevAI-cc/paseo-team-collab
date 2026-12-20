@@ -1027,4 +1027,184 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     regTopo.dispose();
     reg.dispose();
   });
+
+  it("handles legacy empty lifecycleSummary without Idle, 0-thread static card/empty drawer, >50 thread truncation notice, and host-scoped expansion reset", async () => {
+    setPlatformOs("web");
+    const layout = { compact: false, platform: "web" as const, width: 1280, height: 820 } as never;
+    const baseTopo = buildShowcaseBotTopology("mac-studio-01");
+
+    // 1. Legacy member with activeBotCount: 2 and lifecycleSummary.totalBots === 0 skips Idle
+    const legacyTopo = {
+      ...baseTopo,
+      members: [
+        {
+          nodeKey: "member:legacy",
+          memberId: "legacy",
+          name: "Legacy Owner",
+          activeBotCount: 2,
+          lifecycleSummary: {
+            totalBots: 0,
+            runningBots: 0,
+            needsReplyBots: 0,
+            waitingPermissionBots: 0,
+            errorBots: 0,
+            pausedBots: 0,
+            idleBots: 0,
+          },
+        },
+      ],
+      bots: baseTopo.bots.map((b) =>
+        b.botId !== "alice-messenger"
+          ? b
+          : {
+              ...b,
+              activeThreadCount: 0,
+              needsReplyThreadCount: 0,
+              threadSummaries: [],
+              extraThreads: [],
+            },
+      ),
+    };
+
+    let topoTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      topoTree = TestRenderer.create(
+        <BotTopologyView
+          topology={legacyTopo}
+          showHistory30d
+          focusRootTaskId={null}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    const legacyMemberCard = findByTestIdUnique(topoTree.root, "graph-node-member:legacy");
+    const legacyMemberText = collectTextContent(legacyMemberCard).join(" ");
+    expect(legacyMemberText).toContain("botGraph.memberBotsCount");
+    expect(legacyMemberText).not.toContain("botGraph.runtimeStatusIdle");
+
+    // 2. 0-thread bot card is static (no toggle or needs-reply button)
+    expect(
+      topoTree.root.findAll((n) => n.props?.testID === "bot-card-threads-toggle-alice-messenger"),
+    ).toHaveLength(0);
+    expect(
+      topoTree.root.findAll((n) => n.props?.testID === "bot-card-needs-reply-alice-messenger"),
+    ).toHaveLength(0);
+
+    // 3. Expanding release-conductor on host A then switching topology.hostId collapses it cleanly
+    const toggleBtn = findByTestIdUnique(
+      topoTree.root,
+      "bot-card-threads-toggle-release-conductor",
+    );
+    await act(async () => {
+      (toggleBtn.props as { onPress: () => void }).onPress();
+      await flush();
+    });
+    expect(
+      findByTestIdUnique(topoTree.root, "bot-card-threads-list-release-conductor"),
+    ).toBeDefined();
+
+    await act(async () => {
+      topoTree.update(
+        <BotTopologyView
+          topology={{ ...legacyTopo, hostId: "linux-runner-eu" }}
+          showHistory30d
+          focusRootTaskId={null}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(
+      topoTree.root.findAll((n) => n.props?.testID === "bot-card-threads-list-release-conductor"),
+    ).toHaveLength(0);
+    await act(async () => topoTree.unmount());
+
+    // 4. Bot detail drawer shows empty hint for 0 threads
+    const emptyBot = legacyTopo.bots.find((b) => b.botId === "alice-messenger")!;
+    let emptyDrawer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      emptyDrawer = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot", bot: emptyBot }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={legacyTopo}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(collectTextContent(emptyDrawer.root).join(" ")).toContain(
+      "botGraph.botThreadsEmptyHint",
+    );
+    await act(async () => emptyDrawer.unmount());
+
+    // 5. Bot detail drawer displays truncation notice when activeThreadCount > shown threads (e.g. 55 > 50)
+    const mkThread = (id: string) => ({
+      threadId: id,
+      botId: "release-conductor",
+      agentId: `ag-${id}`,
+      title: `Thread ${id}`,
+      kind: "human" as const,
+      lifecycleState: "active" as const,
+      runtimeStatus: "idle" as const,
+      isPrimary: false,
+      needsReply: false,
+      waitingSince: null,
+      waitingDurationMs: null,
+      lastActivityAt: "2026-12-18T10:00:00.000Z",
+    });
+    const baseBot = baseTopo.bots.find((b) => b.botId === "release-conductor")!;
+    const truncatedBot = {
+      ...baseBot,
+      activeThreadCount: 55,
+      threadSummaries: Array.from({ length: 5 }, (_, idx) => mkThread(`s-${idx}`)),
+      extraThreads: Array.from({ length: 45 }, (_, idx) => mkThread(`e-${idx}`)),
+    };
+    let truncDrawer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      truncDrawer = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot", bot: truncatedBot }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={baseTopo}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={layout}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    const truncHint = findByTestIdUnique(
+      truncDrawer.root,
+      "bot-graph-drawer-bot-threads-truncated",
+    );
+    expect(collectTextContent(truncHint).join(" ")).toContain("botGraph.botThreadsTruncatedHint");
+    await act(async () => truncDrawer.unmount());
+  });
 });

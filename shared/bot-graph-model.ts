@@ -91,7 +91,9 @@ export const BotGraphTopologyMemberNodeSchema = z.object({
   memberId: z.string().min(1),
   name: z.string().min(1),
   activeBotCount: z.number().int().nonnegative().default(0),
-  lifecycleSummary: BotGraphMemberLifecycleSummarySchema.default(createEmptyMemberLifecycleSummary),
+  lifecycleSummary: BotGraphMemberLifecycleSummarySchema.catch(
+    createEmptyMemberLifecycleSummary,
+  ).default(createEmptyMemberLifecycleSummary),
 });
 export type BotGraphTopologyMemberNode = z.infer<typeof BotGraphTopologyMemberNodeSchema>;
 
@@ -217,13 +219,14 @@ export const BotGraphTopologyBotNodeSchema = z.object({
   driftAlertTaskCount: z.number().int().nonnegative().default(0),
   pendingConfirmTaskCount: z.number().int().nonnegative().catch(0).optional(),
   waitingPermissionCount: z.number().int().nonnegative().default(0),
-  activeThreadCount: z.number().int().nonnegative().default(0),
-  needsReplyThreadCount: z.number().int().nonnegative().default(0),
+  activeThreadCount: z.number().int().nonnegative().catch(0).default(0),
+  needsReplyThreadCount: z.number().int().nonnegative().catch(0).default(0),
   threadSummaries: z
     .array(BotGraphBotThreadSummarySchema)
     .max(BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT)
+    .catch([])
     .default([]),
-  extraThreads: z.array(BotGraphBotThreadSummarySchema).default([]),
+  extraThreads: z.array(BotGraphBotThreadSummarySchema).catch([]).default([]),
   primaryThreadId: z.string().nullable().default(null),
   primaryAgentId: z.string().nullable().default(null),
   pendingPermissions: z.array(TriagePermissionSummarySchema).default([]),

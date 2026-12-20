@@ -100,7 +100,7 @@ export function buildMemberLifecycleSegments(
     });
   }
   if (
-    totalBots > 0 &&
+    (ls?.totalBots ?? 0) > 0 &&
     runningBots === 0 &&
     waitingPermissionBots === 0 &&
     needsReplyBots === 0 &&
@@ -217,7 +217,20 @@ export function BotTopologyView({
   const [tier0Open, setTier0Open] = useState(true);
   const [tier1Open, setTier1Open] = useState(true);
   const [tier2Open, setTier2Open] = useState(true);
-  const [expandedBotKeys, setExpandedBotKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [expandedScopedKeys, setExpandedScopedKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+
+  const expandedBotKeys = useMemo(() => {
+    const prefix = `${topology.hostId}:`;
+    const scoped = new Set<string>();
+    for (const key of expandedScopedKeys) {
+      if (key.startsWith(prefix)) {
+        scoped.add(key.slice(prefix.length));
+      }
+    }
+    return scoped;
+  }, [expandedScopedKeys, topology.hostId]);
 
   const handleOpenThread = (botId: string, threadId: string) => {
     if (onOpenThread) {
@@ -228,12 +241,13 @@ export function BotTopologyView({
   };
 
   const toggleBotThreads = (nodeKey: string) => {
-    setExpandedBotKeys((prev) => {
+    const scopedKey = `${topology.hostId}:${nodeKey}`;
+    setExpandedScopedKeys((prev) => {
       const next = new Set(prev);
-      if (next.has(nodeKey)) {
-        next.delete(nodeKey);
+      if (next.has(scopedKey)) {
+        next.delete(scopedKey);
       } else {
-        next.add(nodeKey);
+        next.add(scopedKey);
       }
       return next;
     });

@@ -1590,4 +1590,45 @@ describe("Team Bots Phase 3: BotGraphService", () => {
     expect(schEdge?.items.map((item) => item.id)).toContain("run_real_sch");
     expect(evtEdge?.items.map((item) => item.id)).toContain("run_real_evt");
   });
+
+  it("caps extraThreads at 45 for >50 active threads and falls back blank thread titles to threadId", async () => {
+    const bot = makeTeamBot("bot-many-threads", "Many Threads Bot", "alice");
+    botStore.upsertBot(bot);
+
+    const baseMs = Date.parse("2026-12-18T10:00:00.000Z");
+    for (let i = 0; i < 55; i += 1) {
+      const ts = new Date(baseMs + i * 1000).toISOString();
+      memoryStore.upsertThread({
+        threadId: `thr_many_${i}`,
+        botId: bot.id,
+        agentId: `ag_many_${i}`,
+        title: i === 54 ? "   " : `Thread #${i}`,
+        isPrimary: i === 0,
+        kind: "human",
+        createdByMemberId: "alice",
+        createdAt: ts,
+        lastActivityAt: ts,
+      });
+    }
+
+    const graphService = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [],
+    });
+
+    const topo = await graphService.getTopology({
+      actorMemberId: "alice",
+      nowMs: baseMs + 120_000,
+    });
+    const botNode = topo.bots.find((b) => b.botId === bot.id)!;
+    expect(botNode.activeThreadCount).toBe(55);
+    expect(botNode.threadSummaries).toHaveLength(5);
+    expect(botNode.extraThreads).toHaveLength(45);
+    expect(botNode.threadSummaries[0]?.threadId).toBe("thr_many_54");
+    expect(botNode.threadSummaries[0]?.title).toBe("thr_many_54");
+  });
 });

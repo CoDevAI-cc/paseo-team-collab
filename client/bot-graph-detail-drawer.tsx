@@ -433,6 +433,7 @@ export function BotGraphDetailDrawer({
           {(() => {
             const allBotThreads = [...(b.threadSummaries ?? []), ...(b.extraThreads ?? [])];
             const threadSectionCount = Math.max(b.activeThreadCount ?? 0, allBotThreads.length);
+            const truncatedCount = Math.max(0, threadSectionCount - allBotThreads.length);
             return (
               <View testID="bot-graph-drawer-bot-threads" style={styles.sectionBlock}>
                 <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
@@ -556,6 +557,17 @@ export function BotGraphDetailDrawer({
                     );
                   })
                 )}
+                {truncatedCount > 0 ? (
+                  <Text
+                    testID="bot-graph-drawer-bot-threads-truncated"
+                    style={{ fontSize: 11, color: theme.colors.foregroundMuted }}
+                  >
+                    {t("botGraph.botThreadsTruncatedHint", {
+                      shown: allBotThreads.length,
+                      total: threadSectionCount,
+                    })}
+                  </Text>
+                ) : null}
               </View>
             );
           })()}

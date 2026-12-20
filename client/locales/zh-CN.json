@@ -2479,6 +2479,7 @@
     "botThreadsNeedsReply": "{{count}} 待回复",
     "botThreadsOverflow": "+{{count}} 更多",
     "botThreadsSection": "活跃线程（{{count}}）",
+    "botThreadsTruncatedHint": "当前展示前 {{shown}} / {{total}} 条活跃线程，打开 Bot 工作台可查看全部。",
     "botThreadsEmptyHint": "暂无活跃线程",
     "botThreadPrimaryBadge": "主线程",
     "botThreadWaitingFor": "已等待 {{duration}}",

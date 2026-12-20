@@ -2479,6 +2479,7 @@
     "botThreadsNeedsReply": "{{count}} needs reply",
     "botThreadsOverflow": "+{{count}} more",
     "botThreadsSection": "Active Threads ({{count}})",
+    "botThreadsTruncatedHint": "Showing top {{shown}} of {{total}} active threads. Open the Bot Workbench to view all.",
     "botThreadsEmptyHint": "No active threads",
     "botThreadPrimaryBadge": "Primary",
     "botThreadWaitingFor": "Waiting {{duration}}",

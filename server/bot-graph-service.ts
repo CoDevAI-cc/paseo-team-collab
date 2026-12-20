@@ -750,7 +750,7 @@ export class BotGraphService {
           threadId: thr.threadId,
           botId: thr.botId,
           agentId: thr.agentId,
-          title: thr.title,
+          title: thr.title.trim() || thr.threadId,
           kind,
           lifecycleState,
           runtimeStatus,

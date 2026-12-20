@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import {
+  BotGraphTopologyPayloadSchema,
   computeTaskFlowCanvasLayout,
   computeTaskFlowDagLayers,
   computeTopologyCanvasLayout,
@@ -706,6 +707,11 @@ describe("shared/bot-graph-model", () => {
         lastActivityAt: "2026-12-18T11:20:00.000Z",
       }),
       mkThread({
+        threadId: "thr-error",
+        runtimeStatus: "error",
+        lastActivityAt: "2026-12-18T10:15:00.000Z",
+      }),
+      mkThread({
         threadId: "thr-reply-newer",
         runtimeStatus: "needs_input",
         needsReply: true,
@@ -728,6 +734,7 @@ describe("shared/bot-graph-model", () => {
       "thr-perm",
       "thr-reply-oldest",
       "thr-reply-newer",
+      "thr-error",
       "thr-run",
       "thr-active-new",
       "thr-active-old",
@@ -802,5 +809,59 @@ describe("shared/bot-graph-model", () => {
     expect(expanded.botRects[0]!.y + expanded.botRects[0]!.height).toBeLessThanOrEqual(
       expanded.botRects[1]!.y,
     );
+  });
+
+  it("parses legacy topology payloads with missing or null lifecycleSummary and thread fields safely", () => {
+    const emptyLifecycle = {
+      totalBots: 0,
+      runningBots: 0,
+      needsReplyBots: 0,
+      waitingPermissionBots: 0,
+      errorBots: 0,
+      pausedBots: 0,
+      idleBots: 0,
+    };
+
+    const parsedMissing = BotGraphTopologyPayloadSchema.parse({
+      hostId: "legacy-host",
+      generatedAt: "2026-12-18T12:00:00.000Z",
+      members: [{ nodeKey: "member:alice", memberId: "alice", name: "Alice", activeBotCount: 2 }],
+      bots: [{ nodeKey: "bot:b1", botId: "b1", name: "Legacy Bot" }],
+    });
+    expect(parsedMissing.members[0]?.lifecycleSummary).toEqual(emptyLifecycle);
+    expect(parsedMissing.bots[0]?.activeThreadCount).toBe(0);
+    expect(parsedMissing.bots[0]?.needsReplyThreadCount).toBe(0);
+    expect(parsedMissing.bots[0]?.threadSummaries).toEqual([]);
+    expect(parsedMissing.bots[0]?.extraThreads).toEqual([]);
+
+    const parsedNull = BotGraphTopologyPayloadSchema.parse({
+      hostId: "legacy-host",
+      generatedAt: "2026-12-18T12:00:00.000Z",
+      members: [
+        {
+          nodeKey: "member:bob",
+          memberId: "bob",
+          name: "Bob",
+          activeBotCount: 1,
+          lifecycleSummary: null,
+        },
+      ],
+      bots: [
+        {
+          nodeKey: "bot:b2",
+          botId: "b2",
+          name: "Null Fields Bot",
+          activeThreadCount: null,
+          needsReplyThreadCount: null,
+          threadSummaries: null,
+          extraThreads: null,
+        },
+      ],
+    });
+    expect(parsedNull.members[0]?.lifecycleSummary).toEqual(emptyLifecycle);
+    expect(parsedNull.bots[0]?.activeThreadCount).toBe(0);
+    expect(parsedNull.bots[0]?.needsReplyThreadCount).toBe(0);
+    expect(parsedNull.bots[0]?.threadSummaries).toEqual([]);
+    expect(parsedNull.bots[0]?.extraThreads).toEqual([]);
   });
 });
