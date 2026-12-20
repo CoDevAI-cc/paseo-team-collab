@@ -163,7 +163,8 @@ describe("vitest host env and plugin-data isolation", () => {
       }
     }
 
-    expect(scannedCallCount).toBeGreaterThanOrEqual(28);
+    // 合法增删 contribute 调用点时同步更新
+    expect(scannedCallCount).toBeGreaterThanOrEqual(29);
     expect(violations).toEqual([]);
   });
 });
