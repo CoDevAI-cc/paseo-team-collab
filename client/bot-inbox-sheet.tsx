@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Loading, Modal } from "@getpaseo/plugin/client/ui";
 import {
@@ -25,6 +25,7 @@ import {
   type BotWorkbenchInspectorTab,
 } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
+import { setWebElementTitle } from "./web.js";
 
 export interface BotInboxSheetProps {
   open: boolean;
@@ -877,13 +878,45 @@ export function BotInboxSheet({
                         },
                       ]}
                     >
-                      <View style={styles.inboxCardTop}>
-                        <Text
-                          numberOfLines={1}
-                          style={[styles.cardPrimary, { color: theme.colors.foreground }]}
-                        >
-                          {act.botName}
-                        </Text>
+                      <View style={[styles.inboxCardTop, styles.activityCardTop]}>
+                        <View style={styles.activityTitleRow}>
+                          <Text
+                            numberOfLines={1}
+                            style={[styles.activityBotName, { color: theme.colors.foreground }]}
+                          >
+                            {act.botName}
+                          </Text>
+                          {act.delivery === "primary_fallback" ? (
+                            <View
+                              ref={
+                                Platform.OS === "web"
+                                  ? (node) => setWebElementTitle(node, act.fallbackReason)
+                                  : undefined
+                              }
+                              testID={`bot-inbox-activity-fallback-${act.id}`}
+                              accessibilityLabel={t("bots.deliveryPrimaryFallback")}
+                              {...(act.fallbackReason
+                                ? { accessibilityHint: act.fallbackReason }
+                                : {})}
+                              {...(Platform.OS === "web" && act.fallbackReason
+                                ? ({ title: act.fallbackReason } as Record<string, unknown>)
+                                : {})}
+                              style={[
+                                styles.statusBadge,
+                                { borderColor: theme.colors.statusWarning },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.statusBadgeText,
+                                  { color: theme.colors.statusWarning },
+                                ]}
+                              >
+                                {t("bots.deliveryPrimaryFallback")}
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
                         <Text style={[styles.cardMeta, { color: theme.colors.foregroundMuted }]}>
                           {kindLabel} · {act.status} · {formatShortTime(act.at)}
                         </Text>
@@ -973,6 +1006,23 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
+  },
+  activityCardTop: {
+    flexWrap: "wrap",
+    rowGap: 4,
+  },
+  activityTitleRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  activityBotName: {
+    fontSize: 12,
+    fontWeight: "600",
+    flexShrink: 1,
   },
   cardPrimary: {
     fontSize: 12,

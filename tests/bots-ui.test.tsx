@@ -46,6 +46,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 import { BOT_PRESET_SVGS, BotAvatar } from "../client/bot-avatars.js";
 import { BotDock } from "../client/bot-dock.js";
 import { BotEditorModal } from "../client/bot-editor-modal.js";
+import { BotInboxSheet } from "../client/bot-inbox-sheet.js";
 import { BotSkillsTriggersPanels } from "../client/bot-skills-triggers-panels.js";
 import { BotWorkbenchScreen } from "../client/bot-workbench-screen.js";
 import {
@@ -2194,6 +2195,195 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
         await act(async () => renderer!.unmount());
       }
       resetSidebarPreferencesForTests();
+      reg.dispose();
+    }
+  });
+
+  it("renders primary_fallback badge with tooltip on web and native-safe accessibilityHint on iOS in BotInboxSheet and BotSkillsTriggersPanels", async () => {
+    expect(zhCNMessages.bots.deliveryPrimaryFallback).toBe("回落主线程");
+    expect(enMessages.bots.deliveryPrimaryFallback).toBe("Fallback · primary thread");
+
+    const fallbackReason = "Provider quota exceeded";
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (ws) => ({
+        workspaceId: ws,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({
+        hostId: "m4",
+        bots: [SAMPLE_BOT_SUMMARY],
+        memberRoster: [],
+      }),
+      getBotInbox: async () => ({
+        hostId: "m4",
+        needsInput: [],
+        pendingEvolution: [],
+        activities: [
+          {
+            id: "act_fb",
+            botId: "conductor-1",
+            botName: "Conductor",
+            kind: "schedule",
+            status: "queued",
+            summary: "Queued scheduled run 'Morning Patrol'",
+            delivery: "primary_fallback",
+            fallbackReason,
+            at: "2026-12-20T09:00:00.000Z",
+            threadId: null,
+            triggerRunId: "run_fb",
+          },
+          {
+            id: "act_ded",
+            botId: "conductor-1",
+            botName: "Conductor",
+            kind: "schedule",
+            status: "queued",
+            summary: "Queued scheduled run 'Evening Check'",
+            delivery: "dedicated",
+            at: "2026-12-20T08:00:00.000Z",
+            threadId: "thr_sched_1",
+            triggerRunId: "run_ded",
+          },
+        ],
+      }),
+    });
+
+    const sampleRuns = [
+      {
+        runId: "run_fb",
+        botId: "conductor-1",
+        source: "schedule" as const,
+        triggerId: "patrol",
+        status: "queued" as const,
+        summary: "Queued scheduled run 'Morning Patrol'",
+        delivery: "primary_fallback" as const,
+        fallbackReason,
+        createdAt: "2026-12-20T09:00:00.000Z",
+      },
+      {
+        runId: "run_ded",
+        botId: "conductor-1",
+        source: "schedule" as const,
+        triggerId: "evening",
+        status: "queued" as const,
+        summary: "Queued scheduled run 'Evening Check'",
+        delivery: "dedicated" as const,
+        createdAt: "2026-12-20T08:00:00.000Z",
+      },
+    ];
+
+    try {
+      for (const os of ["web", "ios"] as const) {
+        setPlatformOs(os);
+        const setAttrSpy = vi.fn();
+        const nodeMock = () => ({
+          setAttribute: setAttrSpy,
+          removeAttribute: vi.fn(),
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        });
+
+        let inboxRenderer: TestRenderer.ReactTestRenderer | null = null;
+        let triggersRenderer: TestRenderer.ReactTestRenderer | null = null;
+        try {
+          await act(async () => {
+            inboxRenderer = TestRenderer.create(
+              <BotInboxSheet
+                open
+                onOpenChange={() => {}}
+                theme={TEST_THEME}
+                actorMemberId="jerry"
+                summaries={[SAMPLE_BOT_SUMMARY]}
+                pinnedBotKeys={[]}
+                botOrder={[]}
+                activeBot={null}
+                scopeFilter="all"
+                onChangeScopeFilter={() => {}}
+                alertSignature="sig_1"
+                onOpenTarget={() => {}}
+                onTogglePin={() => {}}
+                onMoveBot={() => {}}
+                onOpenMenu={() => {}}
+                onCreateBot={() => {}}
+              />,
+              { createNodeMock: nodeMock },
+            );
+            await new Promise((r) => setTimeout(r, 25));
+          });
+
+          const inboxFallbackBadges = inboxRenderer!.root.findAll(
+            (n) =>
+              n.props?.testID === "bot-inbox-activity-fallback-act_fb" &&
+              n.parent?.props?.testID !== "bot-inbox-activity-fallback-act_fb",
+          );
+          expect(inboxFallbackBadges).toHaveLength(1);
+          expect(
+            inboxRenderer!.root.findAll(
+              (n) => n.props?.testID === "bot-inbox-activity-fallback-act_ded",
+            ),
+          ).toHaveLength(0);
+          expect(inboxFallbackBadges[0]!.props.accessibilityHint).toBe(fallbackReason);
+
+          await act(async () => {
+            triggersRenderer = TestRenderer.create(
+              <BotSkillsTriggersPanels
+                activeTab="triggers"
+                theme={TEST_THEME}
+                hostEntry={reg.entry}
+                bot={SAMPLE_BOT_SUMMARY.bot}
+                actorMemberId="jerry"
+                canEdit
+                skills={[]}
+                configuredSecretKeys={[]}
+                recentRuns={sampleRuns}
+                onRefreshBrain={async () => {}}
+              />,
+              { createNodeMock: nodeMock },
+            );
+          });
+
+          const runFallbackBadges = triggersRenderer!.root.findAll(
+            (n) =>
+              n.props?.testID === "bot-run-fallback-badge-run_fb" &&
+              n.parent?.props?.testID !== "bot-run-fallback-badge-run_fb",
+          );
+          expect(runFallbackBadges).toHaveLength(1);
+          expect(
+            triggersRenderer!.root.findAll(
+              (n) => n.props?.testID === "bot-run-fallback-badge-run_ded",
+            ),
+          ).toHaveLength(0);
+          expect(runFallbackBadges[0]!.props.accessibilityHint).toBe(fallbackReason);
+
+          if (os === "web") {
+            expect(inboxFallbackBadges[0]!.props.title).toBe(fallbackReason);
+            expect(runFallbackBadges[0]!.props.title).toBe(fallbackReason);
+            expect(setAttrSpy).toHaveBeenCalledWith("title", fallbackReason);
+          } else {
+            expect(inboxFallbackBadges[0]!.props.title).toBeUndefined();
+            expect(runFallbackBadges[0]!.props.title).toBeUndefined();
+            expect(setAttrSpy).not.toHaveBeenCalled();
+            expect(collectNativeViolations(inboxRenderer!.root)).toEqual([]);
+            expect(collectNativeViolations(triggersRenderer!.root)).toEqual([]);
+          }
+        } finally {
+          if (inboxRenderer) {
+            await act(async () => inboxRenderer!.unmount());
+          }
+          if (triggersRenderer) {
+            await act(async () => triggersRenderer!.unmount());
+          }
+        }
+      }
+    } finally {
       reg.dispose();
     }
   });
