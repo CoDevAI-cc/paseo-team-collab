@@ -2603,4 +2603,151 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       reg.dispose();
     }
   });
+
+  it("hides reorder actions for background bots and skips hidden neighbors when moving visible bots in all scope", async () => {
+    setPlatformOs("web");
+    resetSidebarPreferencesForTests();
+    updateSidebarPreferences({
+      botDockScopeFilter: "all",
+      botWorkbenchUi: { showHiddenBots: true },
+      pinnedBotKeys: [],
+      botOrder: ["host-a:bot-bg", "host-a:bot-a", "host-a:bot-b"],
+    });
+
+    const makeBot = (id: string, name: string, hidden: boolean): BotRuntimeSummary => ({
+      ...SAMPLE_BOT_SUMMARY,
+      hostId: "host-a",
+      canEdit: true,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id,
+        name,
+        shortName: name,
+        scope: "team",
+        hidden,
+      },
+      status: "idle",
+      unreadCount: 0,
+      needsInputCount: 0,
+      unreadThreadCount: 0,
+      pendingEvolutionCount: 0,
+      driftAlertTaskCount: 0,
+      threads: [],
+    });
+
+    const botBg = makeBot("bot-bg", "BG", true);
+    const botA = makeBot("bot-a", "Alpha", false);
+    const botB = makeBot("bot-b", "Beta", false);
+
+    const reg = registerTeamCollabHost({
+      hostId: "host-a",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({ hostId: "host-a", bots: [botBg, botA, botB] }),
+    });
+
+    const findMenuButtons = (root: TestRenderer.ReactTestInstance) =>
+      root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.accessibilityLabel === "bots.tileActionsA11y" &&
+          n.parent?.props?.accessibilityLabel !== "bots.tileActionsA11y",
+      );
+
+    let dockRenderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        dockRenderer = TestRenderer.create(
+          <BotDock theme={TEST_THEME} actorMemberId="jerry" isCompactOrTouch={false} />,
+        );
+        await new Promise((r) => setTimeout(r, 40));
+      });
+
+      // (a) Background bot ⋯ menu hides Pin / Move Left / Move Right while keeping Workbench & Edit
+      const initialMenuBtns = findMenuButtons(dockRenderer!.root);
+      expect(initialMenuBtns).toHaveLength(3); // Alpha, Beta, then BG in background group
+      await act(async () => {
+        initialMenuBtns[2]!.props.onPress();
+      });
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-menu-pin-bot-bg"),
+      ).toHaveLength(0);
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-menu-move-left-bot-bg"),
+      ).toHaveLength(0);
+      expect(
+        dockRenderer!.root.findAll((n) => n.props?.testID === "bot-menu-move-right-bot-bg"),
+      ).toHaveLength(0);
+      const bgMenuText = collectTextContent(dockRenderer!.root).join(" ");
+      expect(bgMenuText).toContain("bots.menuOpenWorkbench");
+      expect(bgMenuText).toContain("bots.menuEdit");
+
+      // Dismiss BG menu via its modal onOpenChange or opening Alpha menu directly
+      await act(async () => {
+        findMenuButtons(dockRenderer!.root)[0]!.props.onPress();
+      });
+
+      // (b1) With botOrder [bg, a, b], Move Left on Alpha does NOT swap with adjacent hidden BG
+      const moveLeftAlpha = dockRenderer!.root.findAll(
+        (n) => typeof n.props?.onPress === "function" && n.props?.testID === "bot-menu-move-left-bot-a",
+      )[0]!;
+      await act(async () => {
+        moveLeftAlpha.props.onPress();
+      });
+      expect(getSidebarPreferences().botOrder).toEqual([
+        "host-a:bot-bg",
+        "host-a:bot-a",
+        "host-a:bot-b",
+      ]);
+
+      // Move Left on Beta swaps Beta before Alpha while keeping BG at index 0
+      await act(async () => {
+        findMenuButtons(dockRenderer!.root)[1]!.props.onPress();
+      });
+      const moveLeftBeta1 = dockRenderer!.root.findAll(
+        (n) => typeof n.props?.onPress === "function" && n.props?.testID === "bot-menu-move-left-bot-b",
+      )[0]!;
+      await act(async () => {
+        moveLeftBeta1.props.onPress();
+      });
+      expect(getSidebarPreferences().botOrder).toEqual([
+        "host-a:bot-bg",
+        "host-a:bot-b",
+        "host-a:bot-a",
+      ]);
+
+      // (b2) With botOrder [a, bg, b], Move Left on Beta skips hidden BG in one click
+      await act(async () => {
+        updateSidebarPreferences({
+          botOrder: ["host-a:bot-a", "host-a:bot-bg", "host-a:bot-b"],
+        });
+      });
+      await act(async () => {
+        findMenuButtons(dockRenderer!.root)[1]!.props.onPress();
+      });
+      const moveLeftBeta2 = dockRenderer!.root.findAll(
+        (n) => typeof n.props?.onPress === "function" && n.props?.testID === "bot-menu-move-left-bot-b",
+      )[0]!;
+      await act(async () => {
+        moveLeftBeta2.props.onPress();
+      });
+      expect(getSidebarPreferences().botOrder).toEqual([
+        "host-a:bot-b",
+        "host-a:bot-a",
+        "host-a:bot-bg",
+      ]);
+    } finally {
+      if (dockRenderer) await act(async () => dockRenderer!.unmount());
+      reg.dispose();
+    }
+  });
 });

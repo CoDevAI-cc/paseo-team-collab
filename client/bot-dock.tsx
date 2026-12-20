@@ -8,6 +8,7 @@ import {
   computeBotDockDragDrop,
   computeBotDockReorder,
   computeBotDockTogglePin,
+  isBotFrontstageVisible,
   makeBotDockKey,
   partitionBotsByVisibility,
   pickQuickJumpThreads,
@@ -632,7 +633,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
   const handleTogglePin = useCallback(
     (item: BotRuntimeSummary) => {
       const targetKey = makeBotDockKey(item.hostId, item.bot.id);
-      if (targetKey === selectedPrimaryDockKey) {
+      if (targetKey === selectedPrimaryDockKey || !isBotFrontstageVisible(item)) {
         setMenuTarget(null);
         return;
       }
@@ -651,24 +652,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
   const handleMoveBot = useCallback(
     (item: BotRuntimeSummary, delta: -1 | 1) => {
       const targetKey = makeBotDockKey(item.hostId, item.bot.id);
-      if (targetKey === selectedPrimaryDockKey) {
-        setMenuTarget(null);
-        return;
-      }
-      if (scopeFilter === "all") {
-        const idx = reorderableSortedKeys.indexOf(targetKey);
-        const nextIdx = idx + delta;
-        if (idx === -1 || nextIdx < 0 || nextIdx >= reorderableSortedKeys.length) {
-          return;
-        }
-        const next = computeBotDockReorder({
-          sortedKeys: reorderableSortedKeys,
-          pinnedKeys: pinnedBotKeys,
-          existingOrder: botOrder,
-          targetKey,
-          targetIndex: nextIdx,
-        });
-        updateBotDockOrder(next.pinnedBotKeys, next.botOrder);
+      if (targetKey === selectedPrimaryDockKey || !isBotFrontstageVisible(item)) {
         setMenuTarget(null);
         return;
       }
@@ -690,14 +674,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
       updateBotDockOrder(next.pinnedBotKeys, next.botOrder);
       setMenuTarget(null);
     },
-    [
-      botOrder,
-      pinnedBotKeys,
-      reorderableFilteredKeys,
-      reorderableSortedKeys,
-      scopeFilter,
-      selectedPrimaryDockKey,
-    ],
+    [botOrder, pinnedBotKeys, reorderableFilteredKeys, reorderableSortedKeys, selectedPrimaryDockKey],
   );
 
   const handleDropBot = useCallback(
@@ -1172,6 +1149,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
     const isMenuPrimary = menuTarget
       ? makeBotDockKey(menuTarget.hostId, menuTarget.bot.id) === selectedPrimaryDockKey
       : false;
+    const isMenuFrontstageVisible = menuTarget ? isBotFrontstageVisible(menuTarget) : false;
     return (
       <>
         <BotInboxSheet
@@ -1470,7 +1448,7 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
                   </Text>
                 </Pressable>
 
-                {!isMenuPrimary ? (
+                {!isMenuPrimary && isMenuFrontstageVisible ? (
                   <>
                     <Pressable
                       testID={`bot-menu-pin-${menuTarget.bot.id}`}
