@@ -36,6 +36,6 @@
 
 ## Batch 5: Docs, Preview Showcase, Screenshots & Final Verification
 
-- [ ] Update `preview/showcase.ts`, `docs/host-runtime-deltas.md`, `docs/team-bots-2026-architecture.md`, `docs/guide*.md`, `README*.md`, and `OVERVIEW*.md`.
-- [ ] Run `npm run preview:verify` and refresh sanitized screenshots via `npm run screenshots` if needed.
-- [ ] Run `openspec validate bot-task-hygiene-and-guardrails --strict`, `npm run check:agent`, and `npm run preview:verify`.
+- [x] Update `preview/showcase.ts`, `docs/host-runtime-deltas.md`, `docs/team-bots-2026-architecture.md`, `docs/guide*.md`, `README*.md`, and `OVERVIEW*.md`.
+- [x] Run `npm run preview:verify` and refresh sanitized screenshots via `npm run screenshots` if needed.
+- [x] Run `openspec validate bot-task-hygiene-and-guardrails --strict`, `npm run check:agent`, and `npm run preview:verify`.

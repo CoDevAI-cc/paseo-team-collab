@@ -2107,7 +2107,9 @@ export const SHOWCASE_BOTS: BotRuntimeSummary[] = [
     activeThreadCount: 2,
     delegatedRunningCount: 1,
     activeTaskCount: 3,
-    driftAlertTaskCount: 1,
+    driftAlertTaskCount: 0,
+    pendingConfirmTaskCount: 1,
+    waitingPermissionTaskCount: 0,
     canEdit: true,
     threads: [
       {
@@ -2467,7 +2469,7 @@ export const SHOWCASE_BOT_TASKS: BotTaskRecord[] = [
         },
       ],
     },
-    driftState: "needs_review",
+    driftState: "pending_confirm",
     driftReason: "execution_finished_unconfirmed",
   },
   {
@@ -2915,7 +2917,8 @@ export function buildShowcaseBotTopology(
         avatarDataUri: null,
         status: "running",
         activeTaskCount: 3,
-        driftAlertTaskCount: 1,
+        driftAlertTaskCount: 0,
+        pendingConfirmTaskCount: 1,
         waitingPermissionCount: 0,
         primaryThreadId: conductor.threads[0]?.threadId ?? null,
         primaryAgentId: conductor.bot.primaryAgentId ?? null,
@@ -3073,7 +3076,8 @@ export function buildShowcaseBotTopology(
         totalTasks: 4,
         activeTasks: 3,
         blockedTasks: 1,
-        driftAlertTasks: 1,
+        driftAlertTasks: 0,
+        pendingConfirmTasks: 1,
         updatedAt: agoIso(2),
       },
       {
@@ -3183,7 +3187,7 @@ export function buildShowcaseBotTaskFlow(
       priority: "urgent",
       ownerBotId: "release-conductor",
       ownerBotName: "Release Conductor",
-      driftState: "needs_review",
+      driftState: "pending_confirm",
       driftReason: "execution_finished_unconfirmed",
       blockedReason: null,
       unmetDependencies: [],

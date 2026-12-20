@@ -18,6 +18,11 @@
    - Always read/refresh providers via `readProviderCatalogFromApi` and `extractProviderSnapshotEntries` in `shared/bot-model-picker.ts` (enforced by `tests/paseo-runtime-invariants.test.ts`), never accessing raw `snap?.entries` or calling `providers.refresh()` directly.
 6. **`WorkspaceSnapshot.projectDisplayName` vs `projectName`**
    - Live Paseo `WorkspaceSnapshot` objects carry `projectDisplayName` rather than `projectName`; project allowlists and filters must check `projectDisplayName`, `projectName`, `projectId`, `workspaceDirectory`, and basename.
+7. **`agent.create.before` Runtime Fields & `PluginHookAgent` Lacking `labels`**
+   - `@getpaseo/plugin@0.18.1` `PluginHookAgent` contains `{ id, workspaceId, parentAgentId, provider, cwd, title, background, metadata }` and **no `labels`**. `agent.create.after` must rely on `agent.create.before` bridging validated `labels["team-collab.task-id"]` into `metadata["team-collab.task-id"]` (covered by `tests/host-payload-contracts.test.ts`).
+   - Live `0.21+` `agent.create.before` requests carry runtime fields beyond `0.18.1` `.d.ts`: `labels`, `parentAgentId`, `callerAgentId`, `background`, `internal`, and `agentId`. Guardrails for managed-bot children must run before the `background === true` early return.
+8. **`providers.snapshot()` `modes[].isUnattended`**
+   - Live `0.21+` provider snapshots include optional boolean `isUnattended` on mode entries (e.g. `antigravity` returns `full-access: isUnattended=true`, `auto: isUnattended=false`), omitted in `@getpaseo/protocol@0.18.x`. Parse via `extractProviderModeCapabilities` in `shared/bot-model-picker.ts` and prioritize `isUnattended === true` before rank-based fallback.
 
 ## Confirmed Host Boundaries (Not Available to Plugins)
 
