@@ -11,7 +11,7 @@ import { BotNotifier } from "./server/bot-notifier.js";
 import { BotRuntime } from "./server/bot-runtime.js";
 import { BotScheduler } from "./server/bot-scheduler.js";
 import { BotStore } from "./server/bot-store.js";
-import { BotTaskService } from "./server/bot-task-service.js";
+import { BotTaskService, pickTaskIdFromMetaAndLabels } from "./server/bot-task-service.js";
 import { BotTextOptimizer } from "./server/bot-text-optimizer.js";
 import { CacheWarmthInspector } from "./server/cache-warmth.js";
 import { collectBranchChangedFiles } from "./server/cross-host-git.js";
@@ -150,6 +150,7 @@ import {
   teamCollabUsageExportRpc,
   teamCollabUsageQueryRpc,
   teamCollabWorkspaceAssignRpc,
+  TEAM_COLLAB_TASK_ID_META_KEY,
   type TeamCollabPolicies,
   type TeamCollabSettings,
   type TeamCollabSidebarSnapshotOutput,
@@ -2471,7 +2472,6 @@ export default function contribute(
     capturePaseo(ctx?.paseo);
     const reqRec = payload.request as Record<string, unknown>;
     if (
-      reqRec.background === true ||
       reqRec.internal === true ||
       isInternalOptimizerAgentRecord({
         labels: reqRec.labels,
@@ -2489,6 +2489,28 @@ export default function contribute(
     ) {
       if (typeof reqRec.agentId === "string" && reqRec.agentId.trim()) {
         namingManager.registerInternalAgent(reqRec.agentId);
+      }
+      return;
+    }
+    const bridgedTaskId = pickTaskIdFromMetaAndLabels(payload.request.metadata, reqRec.labels);
+    const rawMetaTaskId =
+      payload.request.metadata && typeof payload.request.metadata === "object"
+        ? (payload.request.metadata as Record<string, unknown>)[TEAM_COLLAB_TASK_ID_META_KEY]
+        : undefined;
+    const needsTaskIdBridge = Boolean(bridgedTaskId && rawMetaTaskId !== bridgedTaskId);
+    if (reqRec.background === true) {
+      if (typeof reqRec.agentId === "string" && reqRec.agentId.trim()) {
+        namingManager.registerInternalAgent(reqRec.agentId);
+      }
+      if (needsTaskIdBridge && bridgedTaskId) {
+        return {
+          config: payload.request.config,
+          ...(payload.request.env ? { env: payload.request.env } : {}),
+          metadata: {
+            ...payload.request.metadata,
+            [TEAM_COLLAB_TASK_ID_META_KEY]: bridgedTaskId,
+          },
+        };
       }
       return;
     }
@@ -2511,7 +2533,28 @@ export default function contribute(
       { request: afterNamingRequest },
       ctx,
     );
-    return delegationResult ?? namingResult ?? guardResult;
+    const baseResult = delegationResult ?? namingResult ?? guardResult;
+    if (needsTaskIdBridge && bridgedTaskId) {
+      if (baseResult) {
+        return {
+          ...baseResult,
+          metadata: {
+            ...payload.request.metadata,
+            ...baseResult.metadata,
+            [TEAM_COLLAB_TASK_ID_META_KEY]: bridgedTaskId,
+          },
+        };
+      }
+      return {
+        config: payload.request.config,
+        ...(payload.request.env ? { env: payload.request.env } : {}),
+        metadata: {
+          ...payload.request.metadata,
+          [TEAM_COLLAB_TASK_ID_META_KEY]: bridgedTaskId,
+        },
+      };
+    }
+    return baseResult;
   });
   const removeAgentCreateAfter = server.addHook("agent.create.after", async (payload, ctx) => {
     capturePaseo(ctx?.paseo);
