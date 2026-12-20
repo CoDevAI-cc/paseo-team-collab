@@ -271,6 +271,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     threadMutationSeqRef.current += 1;
     summaryEpochRef.current += 1;
     setThreadBusy(false);
+    setUnhiding(false);
     setSelectedThreadId(requestedThreadId);
     setViewingArchivedThreadId(null);
   }, [targetKey, requestedThreadId]);
@@ -1349,7 +1350,7 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         );
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && activeTargetKeyRef.current === capturedTargetKey) {
         setUnhiding(false);
       }
     }
