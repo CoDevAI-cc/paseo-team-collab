@@ -408,12 +408,19 @@ export default function contribute(
     getPaseo: () => latestPaseo,
     getHostTaskAutoArchiveHours: () => cachedSettings.botThreadTaskAutoArchiveHours,
   });
+  const daemonStartedAtMs = Date.now();
+  let botDelegationRef: BotDelegationCoordinator | null = null;
   const capturePaseo = (paseo: PluginHookContext["paseo"] | null | undefined) => {
     if (!paseo) return;
     const wasMissing = !latestPaseo;
     latestPaseo = paseo;
     if (wasMissing && botScheduler) {
       void botScheduler.flushBufferedEvents(paseo).catch(() => {});
+    }
+    if (wasMissing && botDelegationRef) {
+      void botDelegationRef.sweepActiveDelegations(paseo).catch((err) => {
+        console.warn("[TeamCollab] Startup delegation sweep failed:", err);
+      });
     }
   };
   let serverDisposed = false;
@@ -1019,6 +1026,11 @@ export default function contribute(
       } catch (err) {
         console.warn("[TeamCollab] Delegation callback retry failed:", err);
       }
+      try {
+        await botDelegation.sweepActiveDelegations(paseo, nowMs);
+      } catch (err) {
+        console.warn("[TeamCollab] Delegation active sweep failed:", err);
+      }
       if (
         lastStaleSweepMs === 0 ||
         nowMs - lastStaleSweepMs >= STALE_DELEGATION_SWEEP_INTERVAL_MS
@@ -1057,11 +1069,29 @@ export default function contribute(
     usageLedger,
     attributionGuard,
     botNotifier,
+    daemonStartedAtMs,
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
   });
+  botDelegationRef = botDelegation;
   botRuntime.setBeforeDeleteBotHook((botId, paseo) => {
     botDelegation.cancelDelegationsForBot(botId, paseo);
+  });
+  botRuntime.setDispatchWakeupHooks({
+    onQueued: (threadId, dispatchId, nowIso) => {
+      botDelegation.notifyDispatchWakeupQueued(threadId, dispatchId, nowIso);
+    },
+    onCleared: (threadId, dispatchId) => {
+      botDelegation.clearDispatchWakeupQueued(threadId, dispatchId);
+    },
+    onUnavailable: (dispatch, reason, paseo, nowIso) =>
+      botDelegation.handleDispatchWakeupUnavailable(dispatch, reason, paseo, nowIso),
+  });
+  botTaskService.setDelegationTaskTransitionHook(async (params) => {
+    await botDelegation.handleDelegatedTaskStatusChanged({
+      ...params,
+      paseo: params.paseo as PluginHookContext["paseo"] | null | undefined,
+    });
   });
   botTaskService.setDispatchSender(
     ({ botId, threadId, actorMemberId, message, paseo, allowArchivedFallback }) =>
@@ -3431,6 +3461,7 @@ export default function contribute(
         null;
       const isAutomatedSend = botRuntime.consumeRecentAutomatedSend(agent.id);
       if (managedBot && activeThreadId && !isChildSubagent) {
+        botDelegation.handleBotTurnBefore(activeThreadId);
         try {
           const targetThread = threadByAgent ?? botMemoryStore.getThread(activeThreadId);
           if (

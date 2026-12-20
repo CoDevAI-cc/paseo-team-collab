@@ -59,6 +59,7 @@ interface MockAgentState {
   title: string | null;
   status: "idle" | "running" | "error";
   background?: boolean;
+  lastActivityAt?: string;
   labels: Record<string, string>;
   metadata: Record<string, unknown>;
   pendingPermissions: Array<{ id: string }>;
@@ -120,6 +121,7 @@ function createMockPaseoHarness(options?: { failReloadAgentIds?: Set<string> }) 
     title: ag.title,
     status: ag.status,
     background: Boolean(ag.background),
+    lastActivityAt: ag.lastActivityAt ?? null,
     labels: ag.labels,
     metadata: ag.metadata,
     pendingPermissions: ag.pendingPermissions,
@@ -4443,6 +4445,686 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
     } finally {
       warnSpy.mockRestore();
       retryCoordinator.dispose();
+    }
+  });
+
+  it("defers delegation settlement across active bot_dispatches and fast-worker queued wakeups until final turn, and converges on wakeup failure", async () => {
+    const harness = createMockPaseoHarness();
+    const localCoord = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getScheduler: () => scheduler,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    runtime.setDispatchWakeupHooks({
+      onQueued: (threadId, dispatchId, nowIso) => {
+        localCoord.notifyDispatchWakeupQueued(threadId, dispatchId, nowIso);
+      },
+      onCleared: (threadId, dispatchId) => {
+        localCoord.clearDispatchWakeupQueued(threadId, dispatchId);
+      },
+      onUnavailable: (dispatch, reason, paseo, nowIso) =>
+        localCoord.handleDispatchWakeupUnavailable(dispatch, reason, paseo, nowIso),
+    });
+    try {
+      await runtime.createBot(
+        {
+          id: "cto-dispatch-bot",
+          name: "CTO Bot",
+          templateId: "conductor",
+          scope: "team",
+          actorMemberId: "jerry",
+        },
+        harness.paseo,
+      );
+      const callerId = "ag_caller_dsp";
+      harness.registerAgent({
+        id: callerId,
+        workspaceId: "ws_1",
+        cwd: "/tmp/ws_1",
+        title: "Caller",
+        status: "idle",
+        labels: { owner: "jerry" },
+        metadata: {},
+        pendingPermissions: [],
+      });
+      const workerId = "ag_worker_dsp_1";
+      harness.registerAgent({
+        id: workerId,
+        workspaceId: "ws_1",
+        cwd: "/tmp/ws_1",
+        title: "Worker 1",
+        status: "running",
+        labels: {},
+        metadata: {},
+        pendingPermissions: [],
+      });
+      const thread = await runtime.ensureDelegationThread({
+        bot: botStore.getBot("cto-dispatch-bot")!,
+        callerAgentId: callerId,
+        callerTitle: "Caller",
+        taskSummary: "Ship feature",
+        actorMemberId: "jerry",
+        threadMode: "new_thread",
+        paseo: harness.paseo,
+      });
+      const nowIso = "2026-12-20T12:00:00.000Z";
+      memoryStore.createDelegation({
+        delegationId: "del_dsp_1",
+        callerAgentId: callerId,
+        callerWorkspaceId: "ws_1",
+        callerTitle: "Caller",
+        botId: "cto-dispatch-bot",
+        botName: "CTO Bot",
+        botThreadId: thread.threadId,
+        botAgentId: thread.agentId,
+        actorMemberId: "jerry",
+        taskSummary: "Ship feature",
+        intent: "review_changes",
+        mode: "async",
+        status: "running",
+        verdict: null,
+        resultSummary: null,
+        callbackDelivered: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        completedAt: null,
+      });
+
+      // Active notifyOnComplete=true dispatch suspends turn 1 settlement
+      const dsp = memoryStore.createBotDispatch({
+        sourceBotId: "cto-dispatch-bot",
+        sourceThreadId: thread.threadId,
+        targetAgentId: workerId,
+        workspaceId: "ws_1",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Implement patch",
+      });
+      await localCoord.handleBotTurnAfter({
+        botAgentId: thread.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Dispatched worker 1",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation("del_dsp_1")?.status).toBe("running");
+      expect(memoryStore.getDelegation("del_dsp_1")?.resultSummary).toBe("Dispatched worker 1");
+      expect(harness.sentMessages.filter((m) => m.agentId === callerId)).toHaveLength(0);
+
+      // Fast worker finishes BEFORE bot turn finishes -> queued wakeup keeps delegation running until turn 2 consumes it
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: workerId,
+        workspaceId: "ws_1",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: "Patch ready",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getBotDispatch(dsp.dispatchId)?.status).toBe("completed");
+      await localCoord.handleBotTurnAfter({
+        botAgentId: thread.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Still waiting to read wakeup",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation("del_dsp_1")?.status).toBe("running");
+      expect(harness.sentMessages.filter((m) => m.agentId === callerId)).toHaveLength(0);
+
+      // Turn 2 starts (consumes queued wakeup) and finishes with VERDICT: APPROVE -> delivers exactly once
+      localCoord.handleBotTurnBefore(thread.threadId);
+      await localCoord.handleBotTurnAfter({
+        botAgentId: thread.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Re-review clean.\nVERDICT: APPROVE",
+        paseo: harness.paseo,
+      });
+      const callbacks = harness.sentMessages.filter((m) => m.agentId === callerId);
+      expect(callbacks).toHaveLength(1);
+      expect(callbacks[0]?.text).toContain("Re-review clean.");
+      expect(callbacks[0]?.text).toContain("VERDICT: APPROVE");
+      expect(memoryStore.getDelegation("del_dsp_1")?.verdict).toBe("approve");
+
+      // notifyOnComplete=false does NOT block settlement
+      const thread2 = await runtime.ensureDelegationThread({
+        bot: botStore.getBot("cto-dispatch-bot")!,
+        callerAgentId: callerId,
+        callerTitle: "Caller",
+        taskSummary: "Fire and forget",
+        actorMemberId: "jerry",
+        threadMode: "new_thread",
+        paseo: harness.paseo,
+      });
+      memoryStore.createDelegation({
+        delegationId: "del_dsp_nonotify",
+        callerAgentId: callerId,
+        callerWorkspaceId: "ws_1",
+        callerTitle: "Caller",
+        botId: "cto-dispatch-bot",
+        botName: "CTO Bot",
+        botThreadId: thread2.threadId,
+        botAgentId: thread2.agentId,
+        actorMemberId: "jerry",
+        taskSummary: "Fire and forget",
+        intent: "task",
+        mode: "async",
+        status: "running",
+        verdict: null,
+        resultSummary: null,
+        callbackDelivered: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        completedAt: null,
+      });
+      memoryStore.createBotDispatch({
+        sourceBotId: "cto-dispatch-bot",
+        sourceThreadId: thread2.threadId,
+        targetAgentId: "ag_worker_silent",
+        workspaceId: "ws_1",
+        action: "create",
+        notifyOnComplete: false,
+        promptPreview: "No callback",
+      });
+      await localCoord.handleBotTurnAfter({
+        botAgentId: thread2.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Done immediately",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation("del_dsp_nonotify")?.status).toBe("completed");
+
+      // Guardrail-blocked wakeup converges suspended delegation immediately to failed
+      const thread3 = await runtime.ensureDelegationThread({
+        bot: botStore.getBot("cto-dispatch-bot")!,
+        callerAgentId: callerId,
+        callerTitle: "Caller",
+        taskSummary: "Blocked wakeup",
+        actorMemberId: "jerry",
+        threadMode: "new_thread",
+        paseo: harness.paseo,
+      });
+      memoryStore.createDelegation({
+        delegationId: "del_dsp_blocked",
+        callerAgentId: callerId,
+        callerWorkspaceId: "ws_1",
+        callerTitle: "Caller",
+        botId: "cto-dispatch-bot",
+        botName: "CTO Bot",
+        botThreadId: thread3.threadId,
+        botAgentId: thread3.agentId,
+        actorMemberId: "jerry",
+        taskSummary: "Blocked wakeup",
+        intent: "task",
+        mode: "async",
+        status: "running",
+        verdict: null,
+        resultSummary: "Dispatched worker 3",
+        callbackDelivered: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        completedAt: null,
+      });
+      memoryStore.createBotDispatch({
+        sourceBotId: "cto-dispatch-bot",
+        sourceThreadId: thread3.threadId,
+        targetAgentId: "ag_worker_blocked",
+        workspaceId: "ws_1",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Run check",
+      });
+      const botDef = botStore.getBot("cto-dispatch-bot")!;
+      botStore.upsertBot({
+        ...botDef,
+        guardrails: { ...botDef.guardrails, pausedByGuardrail: true },
+      });
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: "ag_worker_blocked",
+        workspaceId: "ws_1",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: "Worker finished",
+        paseo: harness.paseo,
+      });
+      const blockedDel = memoryStore.getDelegation("del_dsp_blocked")!;
+      expect(blockedDel.status).toBe("failed");
+      expect(blockedDel.resultSummary).toContain("failed to wake bot thread");
+      expect(blockedDel.callbackDelivered).toBe(true);
+    } finally {
+      runtime.setDispatchWakeupHooks(null);
+      localCoord.dispose();
+    }
+  });
+
+  it("enforces 45m idle-stall failure only with zero active objects, 2h completed TIMEOUT handoff with live worker, and two-branch restart sweep", async () => {
+    const harness = createMockPaseoHarness();
+    const daemonStartMs = Date.parse("2026-12-20T14:00:00.000Z");
+    const localCoord = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getScheduler: () => scheduler,
+      daemonStartedAtMs: daemonStartMs,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    runtime.setDispatchWakeupHooks({
+      onQueued: (threadId, dispatchId, nowIso) => {
+        localCoord.notifyDispatchWakeupQueued(threadId, dispatchId, nowIso);
+      },
+      onCleared: (threadId, dispatchId) => {
+        localCoord.clearDispatchWakeupQueued(threadId, dispatchId);
+      },
+      onUnavailable: (dispatch, reason, paseo, nowIso) =>
+        localCoord.handleDispatchWakeupUnavailable(dispatch, reason, paseo, nowIso),
+    });
+    try {
+      await runtime.createBot(
+        {
+          id: "sweep-bot",
+          name: "Sweep Bot",
+          templateId: "conductor",
+          scope: "team",
+          actorMemberId: "jerry",
+        },
+        harness.paseo,
+      );
+      const callerId = "ag_sweep_caller";
+      harness.registerAgent({
+        id: callerId,
+        workspaceId: "ws_1",
+        cwd: "/tmp/ws_1",
+        title: "Sweep Caller",
+        status: "idle",
+        labels: { owner: "jerry" },
+        metadata: {},
+        pendingPermissions: [],
+      });
+      const makeThreadAndDel = async (
+        id: string,
+        createdAt: string,
+        updatedAt: string,
+        taskId: string | null = null,
+      ) => {
+        const thr = await runtime.ensureDelegationThread({
+          bot: botStore.getBot("sweep-bot")!,
+          callerAgentId: callerId,
+          callerTitle: "Sweep Caller",
+          taskSummary: `Task ${id}`,
+          actorMemberId: "jerry",
+          threadMode: "new_thread",
+          paseo: harness.paseo,
+        });
+        harness.agents.get(thr.agentId)!.status = "idle";
+        memoryStore.createDelegation({
+          delegationId: id,
+          callerAgentId: callerId,
+          callerWorkspaceId: "ws_1",
+          callerTitle: "Sweep Caller",
+          botId: "sweep-bot",
+          botName: "Sweep Bot",
+          botThreadId: thr.threadId,
+          botAgentId: thr.agentId,
+          actorMemberId: "jerry",
+          taskSummary: `Task ${id}`,
+          intent: "task",
+          mode: "async",
+          status: "running",
+          verdict: null,
+          resultSummary: null,
+          callbackDelivered: false,
+          taskId,
+          createdAt,
+          updatedAt,
+          completedAt: null,
+        });
+        return thr;
+      };
+
+      // A. Long running worker past 45m MUST NOT be killed by idle-stall; only 2h cap settles it as completed TIMEOUT
+      const thrLong = await makeThreadAndDel(
+        "del_long_worker",
+        "2026-12-20T14:05:00.000Z",
+        "2026-12-20T14:05:00.000Z",
+        "tsk_long_1",
+      );
+      harness.registerAgent({
+        id: "ag_long_worker",
+        workspaceId: "ws_1",
+        cwd: "/tmp/ws_1",
+        title: "Nightly Suite",
+        status: "running",
+        labels: {},
+        metadata: {},
+        pendingPermissions: [],
+      });
+      memoryStore.createBotDispatch({
+        sourceBotId: "sweep-bot",
+        sourceThreadId: thrLong.threadId,
+        targetAgentId: "ag_long_worker",
+        workspaceId: "ws_1",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Run full suite",
+      });
+      await localCoord.sweepActiveDelegations(
+        harness.paseo,
+        Date.parse("2026-12-20T15:00:00.000Z"),
+      );
+      expect(memoryStore.getDelegation("del_long_worker")?.status).toBe("running");
+
+      await localCoord.sweepActiveDelegations(
+        harness.paseo,
+        Date.parse("2026-12-20T16:10:00.000Z"),
+      );
+      const longAfter2h = memoryStore.getDelegation("del_long_worker")!;
+      expect(longAfter2h.status).toBe("completed");
+      expect(longAfter2h.resultSummary?.startsWith("TIMEOUT: still in progress")).toBe(true);
+      expect(longAfter2h.resultSummary).toContain("tsk_long_1");
+      expect(longAfter2h.resultSummary).toContain("[Bot Task Update]");
+
+      // B. Truly idle delegation with zero active objects past 45m -> settled as failed
+      await makeThreadAndDel(
+        "del_stalled_idle",
+        "2026-12-20T14:10:00.000Z",
+        "2026-12-20T14:10:00.000Z",
+      );
+      // Worker waiting on permission (status="idle" + pendingPermissions) MUST stay alive past 45m
+      const thrPermWait = await makeThreadAndDel(
+        "del_perm_worker",
+        "2026-12-20T14:10:00.000Z",
+        "2026-12-20T14:10:00.000Z",
+      );
+      harness.registerAgent({
+        id: "ag_perm_worker",
+        workspaceId: "ws_1",
+        cwd: "/tmp/ws_1",
+        title: "Approval Worker",
+        status: "idle",
+        labels: {},
+        metadata: {},
+        pendingPermissions: [{ id: "perm_1" }],
+      });
+      memoryStore.createBotDispatch({
+        sourceBotId: "sweep-bot",
+        sourceThreadId: thrPermWait.threadId,
+        targetAgentId: "ag_perm_worker",
+        workspaceId: "ws_1",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Wait for approval",
+      });
+      await localCoord.sweepActiveDelegations(
+        harness.paseo,
+        Date.parse("2026-12-20T15:00:00.000Z"),
+      );
+      expect(memoryStore.getDelegation("del_stalled_idle")?.status).toBe("failed");
+      expect(memoryStore.getDelegation("del_perm_worker")?.status).toBe("running");
+
+      // C. Two-branch restart sweep: (1) missing/closed worker, (2) pre-restart idle worker
+      const thrClosed = await makeThreadAndDel(
+        "del_restart_closed",
+        "2026-12-20T13:30:00.000Z",
+        "2026-12-20T14:01:00.000Z",
+      );
+      const dspClosed = memoryStore.createBotDispatch({
+        sourceBotId: "sweep-bot",
+        sourceThreadId: thrClosed.threadId,
+        targetAgentId: "ag_missing_worker",
+        workspaceId: "ws_1",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Vanished worker",
+      });
+      const thrIdlePre = await makeThreadAndDel(
+        "del_restart_idle",
+        "2026-12-20T13:00:00.000Z",
+        "2026-12-20T14:01:00.000Z",
+      );
+      harness.registerAgent({
+        id: "ag_idle_pre",
+        workspaceId: "ws_1",
+        cwd: "/tmp/ws_1",
+        title: "Pre-restart Worker",
+        status: "idle",
+        lastActivityAt: "2026-12-20T13:45:00.000Z",
+        labels: {},
+        metadata: {},
+        pendingPermissions: [],
+      });
+      const dspPreIdle = memoryStore.createBotDispatch({
+        sourceBotId: "sweep-bot",
+        sourceThreadId: thrIdlePre.threadId,
+        targetAgentId: "ag_idle_pre",
+        workspaceId: "ws_1",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Finished before restart",
+        createdAt: "2026-12-20T13:10:00.000Z",
+      });
+
+      await localCoord.sweepActiveDelegations(
+        harness.paseo,
+        Date.parse("2026-12-20T14:05:00.000Z"),
+      );
+      expect(memoryStore.getBotDispatch(dspClosed.dispatchId)?.status).toBe("closed");
+      expect(memoryStore.getBotDispatch(dspPreIdle.dispatchId)?.status).toBe("completed");
+      expect(
+        harness.sentMessages.some(
+          (m) => m.agentId === thrClosed.agentId && m.text.includes("[Dispatched Agent Closed]"),
+        ),
+      ).toBe(true);
+      expect(
+        harness.sentMessages.some(
+          (m) => m.agentId === thrIdlePre.agentId && m.text.includes("prior to daemon restart"),
+        ),
+      ).toBe(true);
+    } finally {
+      runtime.setDispatchWakeupHooks(null);
+      localCoord.dispose();
+    }
+  });
+
+  it("notifies caller once per post-settlement task milestone (waiting/blocked/done) with single-column dedup, active-delegation suppression, and loop guards", async () => {
+    const harness = createMockPaseoHarness();
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    const localCoord = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      botTaskService: taskService,
+      getScheduler: () => scheduler,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    taskService.setDelegationTaskTransitionHook(async (params) => {
+      await localCoord.handleDelegatedTaskStatusChanged({
+        ...params,
+        paseo: params.paseo as PluginHookContext["paseo"] | null | undefined,
+      });
+    });
+    try {
+      await runtime.createBot(
+        {
+          id: "milestone-bot",
+          name: "Milestone Bot",
+          templateId: "conductor",
+          scope: "team",
+          actorMemberId: "jerry",
+        },
+        harness.paseo,
+      );
+      const bot = botStore.getBot("milestone-bot")!;
+      const callerId = "ag_milestone_caller";
+      harness.registerAgent({
+        id: callerId,
+        workspaceId: "ws_1",
+        cwd: "/tmp/ws_1",
+        title: "Milestone Caller",
+        status: "idle",
+        labels: { owner: "jerry" },
+        metadata: {},
+        pendingPermissions: [],
+      });
+      const thr = await runtime.ensureDelegationThread({
+        bot,
+        callerAgentId: callerId,
+        callerTitle: "Milestone Caller",
+        taskSummary: "PR flow",
+        actorMemberId: "jerry",
+        threadMode: "new_thread",
+        paseo: harness.paseo,
+      });
+      const task = memoryStore.createTask({
+        title: "Ship PR #48",
+        status: "in_progress",
+        ownerBotId: bot.id,
+        requesterKind: "member",
+        requesterId: "jerry",
+        sourceThreadId: thr.threadId,
+        autoCreated: false,
+      });
+      const nowIso = "2026-12-20T16:00:00.000Z";
+      memoryStore.createDelegation({
+        delegationId: "del_ms_1",
+        callerAgentId: callerId,
+        callerWorkspaceId: "ws_1",
+        callerTitle: "Milestone Caller",
+        botId: bot.id,
+        botName: bot.name,
+        botThreadId: thr.threadId,
+        botAgentId: thr.agentId,
+        actorMemberId: "jerry",
+        taskSummary: "PR flow",
+        intent: "task",
+        mode: "async",
+        status: "running",
+        verdict: null,
+        resultSummary: null,
+        callbackDelivered: false,
+        taskId: task.taskId,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        completedAt: null,
+      });
+
+      // 1. Active delegation suppresses [Bot Task Update]
+      await taskService.updateTaskForBotTool({
+        callerBot: bot,
+        taskId: task.taskId,
+        status: "waiting",
+        paseo: harness.paseo,
+      });
+      expect(
+        harness.sentMessages.filter(
+          (m) => m.agentId === callerId && m.text.includes("[Bot Task Update"),
+        ),
+      ).toHaveLength(0);
+
+      // 2. Settlement stamps current milestone ('waiting') so immediate repeat doesn't spam
+      await localCoord.handleBotTurnAfter({
+        botAgentId: thr.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Waiting for CI",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation("del_ms_1")?.lastNotifiedTaskStatus).toBe("waiting");
+      await taskService.updateTaskForBotTool({
+        callerBot: bot,
+        taskId: task.taskId,
+        status: "waiting",
+        paseo: harness.paseo,
+      });
+      expect(
+        harness.sentMessages.filter(
+          (m) => m.agentId === callerId && m.text.includes("[Bot Task Update"),
+        ),
+      ).toHaveLength(0);
+
+      // 3. waiting -> blocked -> waiting -> done are real transitions and each notifies once
+      await taskService.updateTaskForBotTool({
+        callerBot: bot,
+        taskId: task.taskId,
+        status: "blocked",
+        blockedReason: "CI flaky",
+        paseo: harness.paseo,
+      });
+      await taskService.updateTaskForBotTool({
+        callerBot: bot,
+        taskId: task.taskId,
+        status: "waiting",
+        paseo: harness.paseo,
+      });
+      await taskService.updateTaskForMember({
+        actorMemberId: "jerry",
+        taskId: task.taskId,
+        status: "done",
+        paseo: harness.paseo,
+      });
+      const updates = harness.sentMessages.filter(
+        (m) => m.agentId === callerId && m.text.includes("[Bot Task Update"),
+      );
+      expect(updates).toHaveLength(3);
+      expect(updates[0]?.text).toContain("waiting -> blocked");
+      expect(updates[0]?.text).toContain("CI flaky");
+      expect(updates[1]?.text).toContain("blocked -> waiting");
+      expect(updates[2]?.text).toContain("waiting -> done");
+
+      // 4. New active follow-up delegation suppresses notifications from old settled delegation
+      memoryStore.createDelegation({
+        delegationId: "del_ms_followup",
+        callerAgentId: callerId,
+        callerWorkspaceId: "ws_1",
+        callerTitle: "Milestone Caller",
+        botId: bot.id,
+        botName: bot.name,
+        botThreadId: thr.threadId,
+        botAgentId: thr.agentId,
+        actorMemberId: "jerry",
+        taskSummary: "Re-open follow-up",
+        intent: "task",
+        mode: "async",
+        status: "running",
+        verdict: null,
+        resultSummary: null,
+        callbackDelivered: false,
+        taskId: task.taskId,
+        createdAt: "2026-12-20T16:10:00.000Z",
+        updatedAt: "2026-12-20T16:10:00.000Z",
+        completedAt: null,
+      });
+      await taskService.updateTaskForMember({
+        actorMemberId: "jerry",
+        taskId: task.taskId,
+        status: "blocked",
+        paseo: harness.paseo,
+      });
+      expect(
+        harness.sentMessages.filter(
+          (m) => m.agentId === callerId && m.text.includes("[Bot Task Update"),
+        ),
+      ).toHaveLength(3);
+    } finally {
+      taskService.setDelegationTaskTransitionHook(null);
+      localCoord.dispose();
     }
   });
 });

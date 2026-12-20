@@ -1623,4 +1623,166 @@ describe("Team Bots Phase 2: Primary Personal Bot & Controlled Bot-to-Bot Delega
     expect(harness.wsCreateCalls[0]?.workspaceId).toBe("ws_app");
     expect(harness.wsCreateCalls[0]?.background).toBe(false);
   });
+
+  it("preserves depth<=2 chain deferred settlement when leaf bot dispatches workspace worker", async () => {
+    const harness = createPhase2Harness();
+    await runtime.createBot(
+      {
+        id: "chain-leaf",
+        name: "Chain Leaf",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        allowedDelegateBotIds: [],
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "chain-mid",
+        name: "Chain Mid",
+        templateId: "conductor",
+        scope: "team",
+        actorMemberId: "jerry",
+        allowedDelegateBotIds: ["chain-leaf"],
+      },
+      harness.paseo,
+    );
+    const session: MockAgentState = {
+      id: "ag_chain_session",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Chain Session",
+      status: "running",
+      labels: { owner: "jerry" },
+      metadata: { [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["chain-mid"] },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(session);
+
+    const openSess = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: session.id,
+          workspaceId: session.workspaceId,
+          cwd: session.cwd,
+          reason: "create",
+          purpose: "interactive",
+          title: session.title,
+          background: false,
+          labels: session.labels,
+          metadata: session.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo } as never,
+    );
+    const sessDelegate = (
+      openSess as { tools: Array<{ name: string; execute: Function }> }
+    ).tools.find((t) => t.name === "team_bot_delegate")!;
+
+    await sessDelegate.execute(
+      { botId: "chain-mid", task: "Orchestrate fix", mode: "async" },
+      makeToolCtx(session, harness.paseo),
+    );
+    const midDel = memoryStore.listDelegationsForCaller(session.id)[0]!;
+    expect(midDel.depth).toBe(1);
+
+    const midOpen = await coordinator.handleManagedBotOpenBefore(
+      {
+        request: {
+          agentId: midDel.botAgentId,
+          cwd: botStore.resolveBotDir("chain-mid"),
+          purpose: "interactive",
+          tools: [],
+          metadata: {
+            [TEAM_COLLAB_BOT_ID_META_KEY]: "chain-mid",
+            [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: midDel.botThreadId,
+          },
+          capabilities: { tools: true },
+        },
+      } as never,
+      undefined,
+      { paseo: harness.paseo } as never,
+    );
+    const midDelegate = (
+      midOpen as { tools: Array<{ name: string; execute: Function }> }
+    ).tools.find((t) => t.name === "team_bot_delegate")!;
+
+    await midDelegate.execute(
+      { botId: "chain-leaf", task: "Dispatch worker fix", mode: "async" },
+      makeToolCtx(harness.agents.get(midDel.botAgentId)!, harness.paseo),
+    );
+    const leafDel = memoryStore.listDelegationsForCaller(midDel.botAgentId)[0]!;
+    expect(leafDel.depth).toBe(2);
+
+    // Leaf bot dispatches a workspace worker and finishes turn 1 -> stays running (mid also stays running)
+    memoryStore.createBotDispatch({
+      sourceBotId: "chain-leaf",
+      sourceThreadId: leafDel.botThreadId,
+      targetAgentId: "ag_chain_worker",
+      workspaceId: "ws_app",
+      action: "create",
+      notifyOnComplete: true,
+      promptPreview: "Apply patch",
+    });
+    await coordinator.handleBotTurnAfter({
+      botAgentId: leafDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "Worker dispatched",
+      paseo: harness.paseo,
+    });
+    await coordinator.handleBotTurnAfter({
+      botAgentId: midDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "Waiting for leaf",
+      paseo: harness.paseo,
+    });
+    expect(memoryStore.getDelegation(leafDel.delegationId)?.status).toBe("running");
+    expect(memoryStore.getDelegation(midDel.delegationId)?.status).toBe("running");
+    expect(harness.sentMessages.filter((m) => m.agentId === session.id)).toHaveLength(0);
+
+    // Worker completes -> leaf settles -> mid settles -> session receives final result
+    await runtime.handleDispatchedAgentTurnAfter({
+      agentId: "ag_chain_worker",
+      workspaceId: "ws_app",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultSummary: "Patch green",
+      paseo: harness.paseo,
+    });
+    await coordinator.handleBotTurnAfter({
+      botAgentId: leafDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "Leaf verified patch green",
+      paseo: harness.paseo,
+    });
+    expect(memoryStore.getDelegation(leafDel.delegationId)?.status).toBe("completed");
+    expect(memoryStore.getDelegation(midDel.delegationId)?.status).toBe("running");
+
+    await coordinator.handleBotTurnAfter({
+      botAgentId: midDel.botAgentId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      resultText: "Chain complete: patch green",
+      paseo: harness.paseo,
+    });
+    expect(memoryStore.getDelegation(midDel.delegationId)?.status).toBe("completed");
+    expect(
+      harness.sentMessages.some(
+        (m) => m.agentId === session.id && m.text.includes("Chain complete: patch green"),
+      ),
+    ).toBe(true);
+  });
 });

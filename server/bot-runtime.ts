@@ -9,6 +9,7 @@ import {
   buildBotPromptInstructions,
   BotMemoryStore,
   type BotAttachedMcpSummary,
+  type BotDispatchRecord,
   type BotMemoryAccessContext,
   type BotTrackedTriggerRunRow,
   type ThreadTaskClosureRecord,
@@ -603,11 +604,36 @@ export class BotRuntime {
   private beforeDeleteBotHook:
     | ((botId: string, paseo: PaseoApi | null | undefined) => void)
     | null = null;
+  private dispatchWakeupHooks: {
+    onQueued?: (threadId: string, dispatchId: string, nowIso: string) => void;
+    onCleared?: (threadId: string, dispatchId: string) => void;
+    onUnavailable?: (
+      dispatch: BotDispatchRecord,
+      reason: string,
+      paseo: PaseoApi | null | undefined,
+      nowIso: string,
+    ) => Promise<void> | void;
+  } | null = null;
 
   setBeforeDeleteBotHook(
     hook: ((botId: string, paseo: PaseoApi | null | undefined) => void) | null,
   ): void {
     this.beforeDeleteBotHook = hook;
+  }
+
+  setDispatchWakeupHooks(
+    hooks: {
+      onQueued?: (threadId: string, dispatchId: string, nowIso: string) => void;
+      onCleared?: (threadId: string, dispatchId: string) => void;
+      onUnavailable?: (
+        dispatch: BotDispatchRecord,
+        reason: string,
+        paseo: PaseoApi | null | undefined,
+        nowIso: string,
+      ) => Promise<void> | void;
+    } | null,
+  ): void {
+    this.dispatchWakeupHooks = hooks;
   }
 
   setBotTaskService(service: BotTaskService | undefined): void {
@@ -4269,17 +4295,32 @@ export class BotRuntime {
     const rawSummary = params.resultSummary?.trim() || params.errorMessage?.trim() || null;
 
     for (const dispatch of active) {
-      this.memoryStore.updateBotDispatchStatus(dispatch.dispatchId, {
+      const updatedDispatch = this.memoryStore.updateBotDispatchStatus(dispatch.dispatchId, {
         status: nextStatus,
         resultSummary: rawSummary,
         completedAt: nowIso,
         updatedAt: nowIso,
-      });
-      if (!dispatch.notifyOnComplete || !params.paseo?.agents?.ref) {
+      }) ?? { ...dispatch, status: nextStatus, resultSummary: rawSummary };
+      if (!dispatch.notifyOnComplete) {
+        continue;
+      }
+      if (!params.paseo?.agents?.ref) {
+        await this.dispatchWakeupHooks?.onUnavailable?.(
+          updatedDispatch,
+          "Paseo agents API is unavailable",
+          params.paseo,
+          nowIso,
+        );
         continue;
       }
       const bot = this.botStore.getBot(dispatch.sourceBotId);
       if (!bot) {
+        await this.dispatchWakeupHooks?.onUnavailable?.(
+          updatedDispatch,
+          `Source bot '${dispatch.sourceBotId}' was not found`,
+          params.paseo,
+          nowIso,
+        );
         continue;
       }
       const triggerId = `dispatch:${dispatch.dispatchId}`;
@@ -4287,9 +4328,21 @@ export class BotRuntime {
       if (scheduler) {
         const blocked = scheduler.checkAutoRunGuardrailsForSource(bot, "event", triggerId, nowMs);
         if (blocked) {
+          await this.dispatchWakeupHooks?.onUnavailable?.(
+            updatedDispatch,
+            blocked.summary || `Blocked by guardrail (${blocked.status})`,
+            params.paseo,
+            nowIso,
+          );
           continue;
         }
       } else if (bot.guardrails.pausedByGuardrail) {
+        await this.dispatchWakeupHooks?.onUnavailable?.(
+          updatedDispatch,
+          `Bot '${bot.id}' is paused by guardrail`,
+          params.paseo,
+          nowIso,
+        );
         continue;
       }
       if (!this.memoryStore.claimBotDispatchDelivery(dispatch.dispatchId, nowIso)) {
@@ -4308,6 +4361,9 @@ export class BotRuntime {
         ...(filesList.length > 0 ? [`Changed Files: ${filesList.join(", ")}`] : []),
         `Summary:\n${(rawSummary ?? "(no summary)").slice(0, 1200)}`,
       ];
+      if (dispatch.sourceThreadId) {
+        this.dispatchWakeupHooks?.onQueued?.(dispatch.sourceThreadId, dispatch.dispatchId, nowIso);
+      }
       try {
         await this.sendAutomatedMessage(
           bot.id,
@@ -4331,16 +4387,26 @@ export class BotRuntime {
           createdAt: nowIso,
         });
       } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (dispatch.sourceThreadId) {
+          this.dispatchWakeupHooks?.onCleared?.(dispatch.sourceThreadId, dispatch.dispatchId);
+        }
         this.memoryStore.recordTriggerRun({
           runId: `run_${crypto.randomBytes(6).toString("hex")}`,
           botId: bot.id,
           source: "event",
           triggerId,
           status: "failed",
-          summary: (err instanceof Error ? err.message : String(err)).slice(0, 240),
+          summary: errMsg.slice(0, 240),
           ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
           createdAt: nowIso,
         });
+        await this.dispatchWakeupHooks?.onUnavailable?.(
+          updatedDispatch,
+          errMsg,
+          params.paseo,
+          nowIso,
+        );
       }
     }
   }
@@ -4356,16 +4422,31 @@ export class BotRuntime {
     }
     const nowIso = new Date(nowMs).toISOString();
     for (const dispatch of active) {
-      this.memoryStore.updateBotDispatchStatus(dispatch.dispatchId, {
+      const updatedDispatch = this.memoryStore.updateBotDispatchStatus(dispatch.dispatchId, {
         status: "closed",
         completedAt: nowIso,
         updatedAt: nowIso,
-      });
-      if (!dispatch.notifyOnComplete || !paseo?.agents?.ref) {
+      }) ?? { ...dispatch, status: "closed" as const };
+      if (!dispatch.notifyOnComplete) {
+        continue;
+      }
+      if (!paseo?.agents?.ref) {
+        await this.dispatchWakeupHooks?.onUnavailable?.(
+          updatedDispatch,
+          "Paseo agents API is unavailable",
+          paseo,
+          nowIso,
+        );
         continue;
       }
       const bot = this.botStore.getBot(dispatch.sourceBotId);
       if (!bot) {
+        await this.dispatchWakeupHooks?.onUnavailable?.(
+          updatedDispatch,
+          `Source bot '${dispatch.sourceBotId}' was not found`,
+          paseo,
+          nowIso,
+        );
         continue;
       }
       const triggerId = `dispatch:${dispatch.dispatchId}`;
@@ -4373,9 +4454,21 @@ export class BotRuntime {
       if (scheduler) {
         const blocked = scheduler.checkAutoRunGuardrailsForSource(bot, "event", triggerId, nowMs);
         if (blocked) {
+          await this.dispatchWakeupHooks?.onUnavailable?.(
+            updatedDispatch,
+            blocked.summary || `Blocked by guardrail (${blocked.status})`,
+            paseo,
+            nowIso,
+          );
           continue;
         }
       } else if (bot.guardrails.pausedByGuardrail) {
+        await this.dispatchWakeupHooks?.onUnavailable?.(
+          updatedDispatch,
+          `Bot '${bot.id}' is paused by guardrail`,
+          paseo,
+          nowIso,
+        );
         continue;
       }
       if (!this.memoryStore.claimBotDispatchDelivery(dispatch.dispatchId, nowIso)) {
@@ -4390,6 +4483,9 @@ export class BotRuntime {
         "Status: closed",
         "Summary: Target agent was closed or archived before completing its active turn.",
       ];
+      if (dispatch.sourceThreadId) {
+        this.dispatchWakeupHooks?.onQueued?.(dispatch.sourceThreadId, dispatch.dispatchId, nowIso);
+      }
       try {
         await this.sendAutomatedMessage(
           bot.id,
@@ -4410,15 +4506,21 @@ export class BotRuntime {
           createdAt: nowIso,
         });
       } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (dispatch.sourceThreadId) {
+          this.dispatchWakeupHooks?.onCleared?.(dispatch.sourceThreadId, dispatch.dispatchId);
+        }
         this.memoryStore.recordTriggerRun({
           runId: `run_${crypto.randomBytes(6).toString("hex")}`,
           botId: bot.id,
           source: "event",
           triggerId,
           status: "failed",
-          summary: (err instanceof Error ? err.message : String(err)).slice(0, 240),
+          summary: errMsg.slice(0, 240),
+          ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
           createdAt: nowIso,
         });
+        await this.dispatchWakeupHooks?.onUnavailable?.(updatedDispatch, errMsg, paseo, nowIso);
       }
     }
   }

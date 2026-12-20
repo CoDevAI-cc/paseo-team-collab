@@ -76,6 +76,7 @@ type BotDelegationRow = {
   callback_delivered: number;
   callback_attempts: number | null;
   callback_last_error: string | null;
+  last_notified_task_status: string | null;
   task_id: string | null;
   created_at: string;
   updated_at: string;
@@ -86,7 +87,7 @@ const DELEGATION_SELECT_COLS = `delegation_id, caller_agent_id, caller_workspace
                 caller_bot_id, depth, delegation_chain,
                 bot_id, bot_name, bot_thread_id, bot_agent_id, actor_member_id,
                 task_summary, intent, mode, status, verdict, result_summary, callback_delivered,
-                callback_attempts, callback_last_error,
+                callback_attempts, callback_last_error, last_notified_task_status,
                 task_id, created_at, updated_at, completed_at`;
 import { BotStore, normalizeArchiveMemoryRelPath } from "./bot-store.js";
 
@@ -599,6 +600,7 @@ export class BotMemoryStore {
         callback_delivered INTEGER NOT NULL DEFAULT 0,
         callback_attempts INTEGER NOT NULL DEFAULT 0,
         callback_last_error TEXT,
+        last_notified_task_status TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         completed_at TEXT
@@ -782,6 +784,9 @@ export class BotMemoryStore {
     if (!existingDelegationCols.has("callback_last_error")) {
       this.db.exec(`ALTER TABLE bot_delegations ADD COLUMN callback_last_error TEXT`);
     }
+    if (!existingDelegationCols.has("last_notified_task_status")) {
+      this.db.exec(`ALTER TABLE bot_delegations ADD COLUMN last_notified_task_status TEXT`);
+    }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_bot_delegations_task_id
         ON bot_delegations(task_id) WHERE task_id IS NOT NULL;
@@ -798,9 +803,15 @@ export class BotMemoryStore {
       this.db.exec(`ALTER TABLE bot_dispatches ADD COLUMN task_id TEXT`);
       addedTaskCols = true;
     }
+    if (!existingDispatchCols.has("source_thread_id")) {
+      this.db.exec(`ALTER TABLE bot_dispatches ADD COLUMN source_thread_id TEXT`);
+    }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_bot_dispatches_task_id
         ON bot_dispatches(task_id) WHERE task_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_dispatches_source_thread
+        ON bot_dispatches(source_thread_id, status, created_at ASC)
+        WHERE source_thread_id IS NOT NULL;
     `);
 
     const existingTriggerRunCols = new Set(
@@ -2575,6 +2586,29 @@ export class BotMemoryStore {
     return rows.map((row) => this.mapBotDispatchRow(row));
   }
 
+  listRunningDispatchesBySourceThreadId(
+    threadId: string,
+    options?: { notifyOnCompleteOnly?: boolean },
+  ): BotDispatchRecord[] {
+    if (this.closed || !threadId.trim()) return [];
+    const rows = options?.notifyOnCompleteOnly
+      ? (this.db
+          .prepare(
+            `SELECT * FROM bot_dispatches
+             WHERE source_thread_id = ? AND status = 'running' AND notify_on_complete = 1
+             ORDER BY created_at ASC`,
+          )
+          .all(threadId.trim()) as Record<string, unknown>[])
+      : (this.db
+          .prepare(
+            `SELECT * FROM bot_dispatches
+             WHERE source_thread_id = ? AND status = 'running'
+             ORDER BY created_at ASC`,
+          )
+          .all(threadId.trim()) as Record<string, unknown>[]);
+    return rows.map((row) => this.mapBotDispatchRow(row));
+  }
+
   updateBotDispatchStatus(
     dispatchId: string,
     patch: {
@@ -3241,6 +3275,7 @@ export class BotMemoryStore {
       callbackDelivered: row.callback_delivered === 1,
       callbackAttempts: Number(row.callback_attempts ?? 0),
       callbackLastError: row.callback_last_error ?? null,
+      lastNotifiedTaskStatus: row.last_notified_task_status ?? null,
       ...(row.task_id ? { taskId: row.task_id } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -3398,6 +3433,85 @@ export class BotMemoryStore {
       )
       .all(botId) as BotDelegationRow[];
     return rows.map((row) => this.mapDelegationRow(row));
+  }
+
+  listAllActiveDelegations(limit = 200): BotDelegationRecord[] {
+    if (this.closed) return [];
+    const bounded = Math.max(1, Math.min(500, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT ${DELEGATION_SELECT_COLS}
+         FROM bot_delegations
+         WHERE status IN ('running', 'waiting_permission', 'needs_input')
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT ?`,
+      )
+      .all(bounded) as BotDelegationRow[];
+    return rows.map((row) => this.mapDelegationRow(row));
+  }
+
+  hasActiveDelegationForTask(taskId: string): boolean {
+    if (this.closed || !taskId.trim()) return false;
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS hit
+         FROM bot_delegations
+         WHERE task_id = ? AND status IN ('running', 'waiting_permission', 'needs_input')
+         LIMIT 1`,
+      )
+      .get(taskId.trim()) as { hit?: number } | undefined;
+    return Boolean(row?.hit);
+  }
+
+  getLatestSettledDelegationForTask(taskId: string): BotDelegationRecord | null {
+    if (this.closed || !taskId.trim()) return null;
+    const row = this.db
+      .prepare(
+        `SELECT ${DELEGATION_SELECT_COLS}
+         FROM bot_delegations
+         WHERE task_id = ? AND status IN ('completed', 'failed')
+         ORDER BY COALESCE(completed_at, updated_at, created_at) DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(taskId.trim()) as BotDelegationRow | undefined;
+    return row ? this.mapDelegationRow(row) : null;
+  }
+
+  setDelegationLastNotifiedTaskStatus(delegationId: string, status: string): void {
+    if (this.closed || !delegationId.trim()) return;
+    this.db
+      .prepare(`UPDATE bot_delegations SET last_notified_task_status = ? WHERE delegation_id = ?`)
+      .run(status, delegationId.trim());
+  }
+
+  claimDelegationTaskMilestoneNotification(
+    delegationId: string,
+    nextStatus: string,
+    updatedAt: string = new Date().toISOString(),
+  ): boolean {
+    if (this.closed || !delegationId.trim()) return false;
+    const res = this.db
+      .prepare(
+        `UPDATE bot_delegations
+         SET last_notified_task_status = ?, updated_at = ?
+         WHERE delegation_id = ? AND COALESCE(last_notified_task_status, '') != ?`,
+      )
+      .run(nextStatus, updatedAt, delegationId.trim(), nextStatus);
+    return Number(res.changes) > 0;
+  }
+
+  touchActiveDelegationUpdatedAtByThread(
+    threadId: string,
+    updatedAt: string = new Date().toISOString(),
+  ): void {
+    if (this.closed || !threadId.trim()) return;
+    this.db
+      .prepare(
+        `UPDATE bot_delegations
+         SET updated_at = ?
+         WHERE bot_thread_id = ? AND status = 'running'`,
+      )
+      .run(updatedAt, threadId.trim());
   }
 
   updateDelegationStatus(

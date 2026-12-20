@@ -344,6 +344,7 @@ export const BotDelegationRecordSchema = z.object({
   callbackDelivered: z.boolean().default(false),
   callbackAttempts: z.number().int().min(0).catch(0).optional(),
   callbackLastError: z.string().nullable().catch(null).optional(),
+  lastNotifiedTaskStatus: z.string().nullable().catch(null).optional(),
   taskId: z.string().nullable().catch(null).optional(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),

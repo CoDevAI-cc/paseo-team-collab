@@ -1807,8 +1807,23 @@ describe("BotStore and BotMemoryStore", () => {
       const delCols = (
         checkDb.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
-      expect(delCols).toEqual(expect.arrayContaining(["callback_attempts", "callback_last_error"]));
+      expect(delCols).toEqual(
+        expect.arrayContaining([
+          "callback_attempts",
+          "callback_last_error",
+          "last_notified_task_status",
+        ]),
+      );
       expect(delCols).not.toContain("callback_next_retry_at");
+      expect(delCols).not.toContain("task_milestone_notify_count");
+      const dspIndexes = (
+        checkDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'bot_dispatches'`,
+          )
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      expect(dspIndexes).toContain("idx_bot_dispatches_source_thread");
       checkDb.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
