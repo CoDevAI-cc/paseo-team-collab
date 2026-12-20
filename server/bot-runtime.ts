@@ -337,6 +337,9 @@ const AUTOMATED_SEND_MARKER_TTL_MS = 30_000;
 const AUTOMATED_SEND_MARKER_PRUNE_MS = 60_000;
 export const DELEGATION_AUTO_STALE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
+export const DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON =
+  "宿主不支持创建专属线程，已回落主线程";
+
 export function formatScheduleFallbackReason(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? "");
   const firstLine =
@@ -3411,7 +3414,20 @@ export class BotRuntime {
       if (useDedicated) {
         try {
           thread = await this.ensureDedicatedScheduleThread(bot, options.schedule!, paseo);
-          delivery = "dedicated";
+          if (thread.isPrimary) {
+            fallbackReason = DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON;
+            console.warn(
+              `[TeamCollab] Dedicated schedule thread returned primary thread for bot '${bot.id}' schedule '${options.schedule!.name}' (${options.schedule!.id}); marking as primary fallback: ${fallbackReason}`,
+            );
+            delivery = "primary_fallback";
+            outboundText = applyScheduleFallbackPrefix(
+              text,
+              fallbackReason,
+              options.schedule!.name,
+            );
+          } else {
+            delivery = "dedicated";
+          }
         } catch (err) {
           fallbackReason = formatScheduleFallbackReason(err);
           console.warn(

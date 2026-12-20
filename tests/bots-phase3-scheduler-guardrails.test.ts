@@ -6,7 +6,12 @@ import type { PluginHookContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotNotifier } from "../server/bot-notifier.js";
-import { applyScheduleFallbackPrefix, BotRuntime } from "../server/bot-runtime.js";
+import {
+  applyScheduleFallbackPrefix,
+  BotRuntime,
+  DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON,
+  formatScheduleFallbackReason,
+} from "../server/bot-runtime.js";
 import { BotScheduler, matchesSimpleCronParts } from "../server/bot-scheduler.js";
 import { BotStore } from "../server/bot-store.js";
 import { createBotBuiltinTools } from "../server/bot-tools.js";
@@ -105,6 +110,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     scheduler.dispose();
     usageLedger.close();
     memoryStore.close();
@@ -1321,6 +1327,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       },
       fallbackPaseo,
     );
+    const primaryThreadId = created.summary.threads[0]!.threadId;
     const primaryAgentId = created.summary.bot.primaryAgentId!;
 
     // Verify helper preserves [Manual Run] prefix placement
@@ -1330,153 +1337,351 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
 
     const notifySpy = vi.spyOn(botNotifier, "notifyTeammates");
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // 1. Manual trigger fallback
+      const dedicatedErrSpy = vi
+        .spyOn(runtime, "ensureDedicatedScheduleThread")
+        .mockRejectedValueOnce(new Error("Provider quota exceeded"));
+      const t0 = new Date(2026, 11, 20, 8, 30, 0, 0).getTime();
+      const manualRes = await scheduler.triggerManualRun(
+        { botId: "sched-fb-bot", actorMemberId: "jerry", scheduleId: "patrol" },
+        fallbackPaseo,
+        t0,
+      );
+      expect(manualRes.ok).toBe(true);
+      expect(manualRes.run.status).toBe("queued");
+      expect(manualRes.run.delivery).toBe("primary_fallback");
+      expect(manualRes.run.fallbackReason).toBe("Provider quota exceeded");
+      expect(sentByAgent.get(primaryAgentId)).toEqual([
+        "[Scheduled: Morning Patrol] [FALLBACK · 专属线程创建失败，本次回落主线程: Provider quota exceeded] Run daily check",
+      ]);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Morning Patrol"));
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Provider quota exceeded"));
+      expect(notifySpy).toHaveBeenCalledTimes(1);
+      expect(notifySpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          severity: "warning",
+          targetMemberIds: ["jerry"],
+          title: expect.stringContaining("Morning Patrol"),
+          body: expect.stringMatching(/Provider quota exceeded.*已回落主线程执行/),
+        }),
+      );
 
-    // 1. Manual trigger fallback
-    const dedicatedErrSpy = vi
-      .spyOn(runtime, "ensureDedicatedScheduleThread")
-      .mockRejectedValueOnce(new Error("Provider quota exceeded"));
+      const runsAfterManual = memoryStore.listTriggerRuns("sched-fb-bot", 10);
+      expect(runsAfterManual[0]?.delivery).toBe("primary_fallback");
+      expect(runsAfterManual[0]?.fallbackReason).toBe("Provider quota exceeded");
+      const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(t0 + 60_000);
+      try {
+        const inboxAfterManual = await runtime.getBotInbox(
+          { actorMemberId: "jerry", sinceHours: 24 },
+          fallbackPaseo,
+        );
+        const manualActivity = inboxAfterManual.activities.find(
+          (a) => a.triggerRunId === manualRes.run.runId,
+        );
+        expect(manualActivity?.delivery).toBe("primary_fallback");
+        expect(manualActivity?.fallbackReason).toBe("Provider quota exceeded");
+        expect(manualActivity?.threadId).toBe(primaryThreadId);
+      } finally {
+        dateNowSpy.mockRestore();
+      }
+
+      // 2. Scheduled tick fallback (patrol fails dedicated, primary-sync uses primary normally)
+      notifySpy.mockClear();
+      warnSpy.mockClear();
+      dedicatedErrSpy.mockRejectedValueOnce(new Error("Agent spawn timed out"));
+      const t0900 = new Date(2026, 11, 20, 9, 0, 5, 0).getTime();
+      const tickRuns = await scheduler.tick(fallbackPaseo, t0900);
+      const patrolTickRun = tickRuns.find((r) => r.triggerId === "patrol")!;
+      const primaryTickRun = tickRuns.find((r) => r.triggerId === "primary-sync")!;
+      expect(patrolTickRun.status).toBe("queued");
+      expect(patrolTickRun.delivery).toBe("primary_fallback");
+      expect(patrolTickRun.fallbackReason).toBe("Agent spawn timed out");
+      expect(sentByAgent.get(primaryAgentId)).toContain(
+        "[Scheduled: Morning Patrol] [FALLBACK · 专属线程创建失败，本次回落主线程: Agent spawn timed out] Run daily check",
+      );
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Morning Patrol"));
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Agent spawn timed out"));
+      expect(notifySpy).toHaveBeenCalledTimes(1);
+      expect(notifySpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          severity: "warning",
+          targetMemberIds: ["jerry"],
+          title: expect.stringContaining("Morning Patrol"),
+          body: expect.stringMatching(/Agent spawn timed out.*已回落主线程执行/),
+        }),
+      );
+      // Normal threadMode="primary" keeps delivery undefined, no prefix, no alert
+      expect(primaryTickRun.status).toBe("queued");
+      expect(primaryTickRun.delivery).toBeUndefined();
+      expect(primaryTickRun.fallbackReason).toBeUndefined();
+      expect(sentByAgent.get(primaryAgentId)).toContain(
+        "[Scheduled: Primary Sync] Sync in primary",
+      );
+
+      // 3. Normal dedicated path (both tick and manual trigger)
+      dedicatedErrSpy.mockRestore();
+      notifySpy.mockClear();
+      warnSpy.mockClear();
+      const tNextDay0900 = new Date(2026, 11, 21, 9, 0, 5, 0).getTime();
+      const normalTickRuns = await scheduler.tick(fallbackPaseo, tNextDay0900);
+      const normalPatrolTick = normalTickRuns.find((r) => r.triggerId === "patrol")!;
+      expect(normalPatrolTick.status).toBe("queued");
+      expect(normalPatrolTick.delivery).toBe("dedicated");
+      expect(normalPatrolTick.fallbackReason).toBeUndefined();
+
+      const patrolThread = memoryStore
+        .listThreads("sched-fb-bot")
+        .find((t) => t.title === "Auto · Morning Patrol")!;
+      expect(patrolThread).toBeDefined();
+      expect(sentByAgent.get(patrolThread.agentId)).toEqual([
+        "[Scheduled: Morning Patrol] Run daily check",
+      ]);
+
+      const normalManual = await scheduler.triggerManualRun(
+        { botId: "sched-fb-bot", actorMemberId: "jerry", scheduleId: "patrol" },
+        fallbackPaseo,
+        tNextDay0900 + 60_000,
+      );
+      expect(normalManual.ok).toBe(true);
+      expect(normalManual.run.delivery).toBe("dedicated");
+      expect(normalManual.run.fallbackReason).toBeUndefined();
+      expect(sentByAgent.get(patrolThread.agentId)).toEqual([
+        "[Scheduled: Morning Patrol] Run daily check",
+        "[Scheduled: Morning Patrol] Run daily check",
+      ]);
+      expect(notifySpy).not.toHaveBeenCalled();
+
+      // Verify getBotInbox routes fallback schedule activity to primary thread even after dedicated thread exists
+      const inboxNowSpy = vi.spyOn(Date, "now").mockReturnValue(tNextDay0900 + 120_000);
+      try {
+        const inboxAfterNormal = await runtime.getBotInbox(
+          { actorMemberId: "jerry", sinceHours: 48 },
+          fallbackPaseo,
+        );
+        const fallbackSchedAct = inboxAfterNormal.activities.find(
+          (a) => a.triggerRunId === patrolTickRun.runId,
+        );
+        expect(fallbackSchedAct?.delivery).toBe("primary_fallback");
+        expect(fallbackSchedAct?.fallbackReason).toBe("Agent spawn timed out");
+        expect(fallbackSchedAct?.threadId).toBe(primaryThreadId);
+
+        const dedicatedSchedAct = inboxAfterNormal.activities.find(
+          (a) => a.triggerRunId === normalPatrolTick.runId,
+        );
+        expect(dedicatedSchedAct?.delivery).toBe("dedicated");
+        expect(dedicatedSchedAct?.threadId).toBe(patrolThread.threadId);
+      } finally {
+        inboxNowSpy.mockRestore();
+      }
+
+      // 4. Double failure on tick (dedicated fails + primary send fails) -> status="failed", zero notifications
+      notifySpy.mockClear();
+      failPrimarySend = true;
+      const doubleFailSpy = vi
+        .spyOn(runtime, "ensureDedicatedScheduleThread")
+        .mockRejectedValueOnce(new Error("Dedicated down"));
+      const tDay3 = new Date(2026, 11, 22, 9, 0, 5, 0).getTime();
+      const failTickRuns = await scheduler.tick(fallbackPaseo, tDay3);
+      const failPatrol = failTickRuns.find((r) => r.triggerId === "patrol")!;
+      expect(failPatrol.status).toBe("failed");
+      expect(notifySpy).not.toHaveBeenCalled();
+      doubleFailSpy.mockRestore();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("sanitizes paths, stack traces, and code-point bounds in formatScheduleFallbackReason", () => {
+    const unixErr = new Error(
+      "EACCES: permission denied, mkdir '/Users/alice/.paseo/plugin-data/team-collab'",
+    );
+    const unixOut = formatScheduleFallbackReason(unixErr);
+    expect(unixOut).toContain("<path>");
+    expect(unixOut).not.toContain("/Users/alice");
+
+    const winErr = new Error("ENOENT: open 'C:\\Users\\bob\\secrets\\cfg.json'");
+    const winOut = formatScheduleFallbackReason(winErr);
+    expect(winOut).toContain("<path>");
+    expect(winOut).not.toContain("C:\\Users\\bob");
+
+    const fileUrlOut = formatScheduleFallbackReason(
+      new Error("Failed at file:///Users/alice/app.ts"),
+    );
+    expect(fileUrlOut).toContain("<path>");
+    expect(fileUrlOut).not.toContain("/Users/alice");
+
+    const homePathOut = formatScheduleFallbackReason(
+      new Error("SQLite locked ~/.paseo/bots/bots.sqlite"),
+    );
+    expect(homePathOut).toContain("<path>");
+    expect(homePathOut).not.toContain("~/.paseo");
+
+    const urlOut = formatScheduleFallbackReason(
+      new Error("Upstream https://user:pass@api.example.com/v1/agents 503"),
+    );
+    expect(urlOut).toContain("https://[REDACTED]@api.example.com/v1/agents");
+    expect(urlOut).not.toContain("user:pass");
+    expect(urlOut).not.toContain("<path>");
+
+    const multilineStack = formatScheduleFallbackReason(
+      new Error(
+        "\n  Spawn failed  \n    at ensureIsolatedNamedThread (/Users/alice/app.ts:10:2)\n    at async tick (/Users/alice/scheduler.ts:500:5)",
+      ),
+    );
+    expect(multilineStack).toBe("Spawn failed");
+    expect(multilineStack).not.toMatch(/[\r\n]/);
+    expect(multilineStack).not.toContain("at ");
+
+    const inlineStack = formatScheduleFallbackReason(
+      new Error("Spawn failed at ensureIsolatedNamedThread (/Users/alice/app.ts:10:2)"),
+    );
+    expect(inlineStack).toBe("Spawn failed");
+    expect(inlineStack).not.toContain("/Users/alice");
+
+    const emojiOut = formatScheduleFallbackReason(new Error("🚀".repeat(250)));
+    expect(Array.from(emojiOut).length).toBeLessThanOrEqual(200);
+    expect(emojiOut).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    expect(emojiOut).not.toMatch(/[\r\n]/);
+
+    const cjkOut = formatScheduleFallbackReason(new Error("错误".repeat(120)));
+    expect(Array.from(cjkOut).length).toBeLessThanOrEqual(200);
+    expect(cjkOut).not.toMatch(/[\r\n]/);
+  });
+
+  it("catches silent primary fallback when createManagedThreadAgent returns no id, ignores requestedThreadId on fallback, and isolates notify failures", async () => {
+    let agentSeq = 0;
+    let createReturnsEmptyId = false;
+    const sentByAgent = new Map<string, string[]>();
+    const mockHost = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => {
+          if (createReturnsEmptyId) {
+            return {};
+          }
+          agentSeq += 1;
+          return { id: `ag_silent_${agentSeq}` };
+        },
+        list: async () => ({ entries: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            const list = sentByAgent.get(agentId) ?? [];
+            list.push(text);
+            sentByAgent.set(agentId, list);
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const created = await runtime.createBot(
+      {
+        id: "silent-fb-bot",
+        name: "Silent Fallback Bot",
+        templateId: "ops",
+        scope: "personal",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "patrol",
+            name: "Silent Patrol",
+            kind: "cron",
+            intervalMinutes: 1440,
+            cronExpr: "0 9 * * *",
+            prompt: "Run patrol",
+            threadMode: "dedicated",
+            enabled: true,
+          },
+        ],
+      },
+      mockHost,
+    );
+    const primaryThreadId = created.summary.threads[0]!.threadId;
+    const primaryAgentId = created.summary.bot.primaryAgentId!;
+    const secondary = await runtime.createThread(
+      { botId: "silent-fb-bot", actorMemberId: "jerry", title: "Secondary Topic" },
+      mockHost,
+    );
+
+    const notifySpy = vi.spyOn(botNotifier, "notifyTeammates");
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    // M2: Real ensureDedicatedScheduleThread -> ensureIsolatedNamedThread -> ensureThreadAgent returns primary thread silently
+    createReturnsEmptyId = true;
     const t0 = new Date(2026, 11, 20, 8, 30, 0, 0).getTime();
-    const manualRes = await scheduler.triggerManualRun(
-      { botId: "sched-fb-bot", actorMemberId: "jerry", scheduleId: "patrol" },
-      fallbackPaseo,
+    const manualSilent = await scheduler.triggerManualRun(
+      { botId: "silent-fb-bot", actorMemberId: "jerry", scheduleId: "patrol" },
+      mockHost,
       t0,
     );
-    expect(manualRes.ok).toBe(true);
-    expect(manualRes.run.status).toBe("queued");
-    expect(manualRes.run.delivery).toBe("primary_fallback");
-    expect(manualRes.run.fallbackReason).toBe("Provider quota exceeded");
+    expect(manualSilent.ok).toBe(true);
+    expect(manualSilent.run.status).toBe("queued");
+    expect(manualSilent.run.delivery).toBe("primary_fallback");
+    expect(manualSilent.run.fallbackReason).toBe(DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON);
     expect(sentByAgent.get(primaryAgentId)).toEqual([
-      "[Scheduled: Morning Patrol] [FALLBACK · 专属线程创建失败，本次回落主线程: Provider quota exceeded] Run daily check",
+      `[Scheduled: Silent Patrol] [FALLBACK · 专属线程创建失败，本次回落主线程: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}] Run patrol`,
     ]);
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Morning Patrol"));
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Provider quota exceeded"));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Silent Patrol"));
     expect(notifySpy).toHaveBeenCalledTimes(1);
     expect(notifySpy).toHaveBeenCalledWith(
       expect.objectContaining({
         severity: "warning",
         targetMemberIds: ["jerry"],
-        title: expect.stringContaining("Morning Patrol"),
-        body: expect.stringMatching(/Provider quota exceeded.*已回落主线程执行/),
+        body: expect.stringContaining(DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON),
       }),
     );
 
-    const runsAfterManual = memoryStore.listTriggerRuns("sched-fb-bot", 10);
-    expect(runsAfterManual[0]?.delivery).toBe("primary_fallback");
-    expect(runsAfterManual[0]?.fallbackReason).toBe("Provider quota exceeded");
-    const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(t0 + 60_000);
-    try {
-      const inboxAfterManual = await runtime.getBotInbox(
-        { actorMemberId: "jerry", sinceHours: 24 },
-        fallbackPaseo,
-      );
-      const manualActivity = inboxAfterManual.activities.find(
-        (a) => a.triggerRunId === manualRes.run.runId,
-      );
-      expect(manualActivity?.delivery).toBe("primary_fallback");
-      expect(manualActivity?.fallbackReason).toBe("Provider quota exceeded");
-      expect(manualActivity?.threadId).toBeNull();
-    } finally {
-      dateNowSpy.mockRestore();
-    }
-
-    // 2. Scheduled tick fallback (patrol fails dedicated, primary-sync uses primary normally)
+    // M2 on scheduled tick path
     notifySpy.mockClear();
     warnSpy.mockClear();
-    dedicatedErrSpy.mockRejectedValueOnce(new Error("Agent spawn timed out"));
     const t0900 = new Date(2026, 11, 20, 9, 0, 5, 0).getTime();
-    const tickRuns = await scheduler.tick(fallbackPaseo, t0900);
-    const patrolTickRun = tickRuns.find((r) => r.triggerId === "patrol")!;
-    const primaryTickRun = tickRuns.find((r) => r.triggerId === "primary-sync")!;
-    expect(patrolTickRun.status).toBe("queued");
-    expect(patrolTickRun.delivery).toBe("primary_fallback");
-    expect(patrolTickRun.fallbackReason).toBe("Agent spawn timed out");
-    expect(sentByAgent.get(primaryAgentId)).toContain(
-      "[Scheduled: Morning Patrol] [FALLBACK · 专属线程创建失败，本次回落主线程: Agent spawn timed out] Run daily check",
+    const tickSilentRuns = await scheduler.tick(mockHost, t0900);
+    const tickSilent = tickSilentRuns.find((r) => r.triggerId === "patrol")!;
+    expect(tickSilent.status).toBe("queued");
+    expect(tickSilent.delivery).toBe("primary_fallback");
+    expect(tickSilent.fallbackReason).toBe(DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON);
+    expect(sentByAgent.get(primaryAgentId)?.[1]).toBe(
+      `[Scheduled: Silent Patrol] [FALLBACK · 专属线程创建失败，本次回落主线程: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}] Run patrol`,
     );
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Morning Patrol"));
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Agent spawn timed out"));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Silent Patrol"));
     expect(notifySpy).toHaveBeenCalledTimes(1);
-    expect(notifySpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        severity: "warning",
-        targetMemberIds: ["jerry"],
-        title: expect.stringContaining("Morning Patrol"),
-        body: expect.stringMatching(/Agent spawn timed out.*已回落主线程执行/),
-      }),
-    );
-    // Normal threadMode="primary" keeps delivery undefined, no prefix, no alert
-    expect(primaryTickRun.status).toBe("queued");
-    expect(primaryTickRun.delivery).toBeUndefined();
-    expect(primaryTickRun.fallbackReason).toBeUndefined();
-    expect(sentByAgent.get(primaryAgentId)).toContain("[Scheduled: Primary Sync] Sync in primary");
 
-    // 3. Normal dedicated path (both tick and manual trigger)
-    dedicatedErrSpy.mockRestore();
-    notifySpy.mockClear();
+    // L4: Fallback catch branch ignores requestedThreadId and always delivers to primary thread
+    vi.spyOn(runtime, "ensureDedicatedScheduleThread").mockRejectedValueOnce(
+      new Error("Dedicated unavailable"),
+    );
+    const l4Res = await runtime.sendAutomatedMessage(
+      "silent-fb-bot",
+      "[Scheduled: Silent Patrol] Run patrol",
+      mockHost,
+      {
+        schedule: botStore.getBot("silent-fb-bot")!.schedules[0]!,
+        threadId: secondary.thread.threadId,
+      },
+    );
+    expect(l4Res.delivery).toBe("primary_fallback");
+    expect(l4Res.threadId).toBe(primaryThreadId);
+    expect(l4Res.agentId).toBe(primaryAgentId);
+    expect(sentByAgent.get(secondary.thread.agentId)).toBeUndefined();
+
+    // L5: notifyTeammates rejecting during fallback tick does not break tick()
     warnSpy.mockClear();
-    const tNextDay0900 = new Date(2026, 11, 21, 9, 0, 5, 0).getTime();
-    const normalTickRuns = await scheduler.tick(fallbackPaseo, tNextDay0900);
-    const normalPatrolTick = normalTickRuns.find((r) => r.triggerId === "patrol")!;
-    expect(normalPatrolTick.status).toBe("queued");
-    expect(normalPatrolTick.delivery).toBe("dedicated");
-    expect(normalPatrolTick.fallbackReason).toBeUndefined();
-
-    const patrolThread = memoryStore
-      .listThreads("sched-fb-bot")
-      .find((t) => t.title === "Auto · Morning Patrol")!;
-    expect(patrolThread).toBeDefined();
-    expect(sentByAgent.get(patrolThread.agentId)).toEqual([
-      "[Scheduled: Morning Patrol] Run daily check",
-    ]);
-
-    const normalManual = await scheduler.triggerManualRun(
-      { botId: "sched-fb-bot", actorMemberId: "jerry", scheduleId: "patrol" },
-      fallbackPaseo,
-      tNextDay0900 + 60_000,
+    notifySpy.mockRejectedValueOnce(new Error("Notify channel down"));
+    const tNextDay = new Date(2026, 11, 21, 9, 0, 5, 0).getTime();
+    const notifyFailRuns = await scheduler.tick(mockHost, tNextDay);
+    const notifyFailRun = notifyFailRuns.find((r) => r.triggerId === "patrol")!;
+    expect(notifyFailRun.status).toBe("queued");
+    expect(notifyFailRun.delivery).toBe("primary_fallback");
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining("Failed to notify owner for schedule fallback"),
+      expect.any(Error),
     );
-    expect(normalManual.ok).toBe(true);
-    expect(normalManual.run.delivery).toBe("dedicated");
-    expect(normalManual.run.fallbackReason).toBeUndefined();
-    expect(sentByAgent.get(patrolThread.agentId)).toEqual([
-      "[Scheduled: Morning Patrol] Run daily check",
-      "[Scheduled: Morning Patrol] Run daily check",
-    ]);
-    expect(notifySpy).not.toHaveBeenCalled();
-
-    // Verify getBotInbox keeps fallback schedule activity threadId=null even after dedicated thread exists
-    const inboxNowSpy = vi.spyOn(Date, "now").mockReturnValue(tNextDay0900 + 120_000);
-    try {
-      const inboxAfterNormal = await runtime.getBotInbox(
-        { actorMemberId: "jerry", sinceHours: 48 },
-        fallbackPaseo,
-      );
-      const fallbackSchedAct = inboxAfterNormal.activities.find(
-        (a) => a.triggerRunId === patrolTickRun.runId,
-      );
-      expect(fallbackSchedAct?.delivery).toBe("primary_fallback");
-      expect(fallbackSchedAct?.fallbackReason).toBe("Agent spawn timed out");
-      expect(fallbackSchedAct?.threadId).toBeNull();
-
-      const dedicatedSchedAct = inboxAfterNormal.activities.find(
-        (a) => a.triggerRunId === normalPatrolTick.runId,
-      );
-      expect(dedicatedSchedAct?.delivery).toBe("dedicated");
-      expect(dedicatedSchedAct?.threadId).toBe(patrolThread.threadId);
-    } finally {
-      inboxNowSpy.mockRestore();
-    }
-
-    // 4. Double failure on tick (dedicated fails + primary send fails) -> status="failed", zero notifications
-    notifySpy.mockClear();
-    failPrimarySend = true;
-    const doubleFailSpy = vi
-      .spyOn(runtime, "ensureDedicatedScheduleThread")
-      .mockRejectedValueOnce(new Error("Dedicated down"));
-    const tDay3 = new Date(2026, 11, 22, 9, 0, 5, 0).getTime();
-    const failTickRuns = await scheduler.tick(fallbackPaseo, tDay3);
-    const failPatrol = failTickRuns.find((r) => r.triggerId === "patrol")!;
-    expect(failPatrol.status).toBe("failed");
-    expect(notifySpy).not.toHaveBeenCalled();
-    doubleFailSpy.mockRestore();
   });
 });

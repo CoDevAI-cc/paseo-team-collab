@@ -29,6 +29,7 @@ import type { BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
 import {
   applyScheduleFallbackPrefix,
+  DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON,
   formatScheduleFallbackReason,
   type BotRuntime,
 } from "./bot-runtime.js";
@@ -792,7 +793,16 @@ export class BotScheduler {
           paseo,
         );
         targetThreadId = dedicatedThread.threadId;
-        delivery = "dedicated";
+        if (dedicatedThread.isPrimary) {
+          fallbackReason = DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON;
+          console.warn(
+            `[TeamCollab] Dedicated schedule thread returned primary thread for bot '${bot.id}' schedule '${schedule.name}' (${schedule.id}); marking as primary fallback: ${fallbackReason}`,
+          );
+          delivery = "primary_fallback";
+          formatted = applyScheduleFallbackPrefix(baseText, fallbackReason, schedule.name);
+        } else {
+          delivery = "dedicated";
+        }
       } catch (err) {
         fallbackReason = formatScheduleFallbackReason(err);
         console.warn(
