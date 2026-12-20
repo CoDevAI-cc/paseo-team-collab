@@ -517,6 +517,9 @@ export class BotRuntime {
   ) => Promise<AddWorkspaceHandoffAnnotationOutput>;
   private readonly recentAutomatedSendAtByAgent = new Map<string, number>();
   private readonly inFlightDelegationThreadById = new Map<string, Promise<BotThreadSummary>>();
+  private readonly activeRunThreadIds = new Set<string>();
+  private readonly activeRunAgentIds = new Set<string>();
+  private activeRunTargetsHydrated = false;
   private beforeDeleteBotHook:
     | ((botId: string, paseo: PaseoApi | null | undefined) => void)
     | null = null;
@@ -3790,6 +3793,72 @@ export class BotRuntime {
     }
   }
 
+  private ensureActiveRunTargetsHydrated(nowMs: number): void {
+    if (this.activeRunTargetsHydrated) {
+      return;
+    }
+    const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
+    const targets = this.memoryStore.listActiveRunTargetsSince(sinceIso);
+    for (const target of targets) {
+      const threadId = target.threadId?.trim();
+      if (threadId) {
+        this.activeRunThreadIds.add(threadId);
+      }
+      const agentId = target.agentId?.trim();
+      if (agentId) {
+        this.activeRunAgentIds.add(agentId);
+      }
+    }
+    this.activeRunTargetsHydrated = true;
+  }
+
+  registerActiveRunTarget(threadId?: string | null, agentId?: string | null): void {
+    const trimmedThread = threadId?.trim();
+    if (trimmedThread) {
+      this.activeRunThreadIds.add(trimmedThread);
+    }
+    const trimmedAgent = agentId?.trim();
+    if (trimmedAgent) {
+      this.activeRunAgentIds.add(trimmedAgent);
+    }
+  }
+
+  refreshActiveRunTarget(
+    threadId?: string | null,
+    agentId?: string | null,
+    nowMs: number = Date.now(),
+  ): void {
+    const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
+    const trimmedThread = threadId?.trim();
+    if (trimmedThread) {
+      if (this.memoryStore.hasActiveScheduleRunForThread(trimmedThread, sinceIso)) {
+        this.activeRunThreadIds.add(trimmedThread);
+      } else {
+        this.activeRunThreadIds.delete(trimmedThread);
+      }
+    }
+    const trimmedAgent = agentId?.trim();
+    if (trimmedAgent) {
+      if (this.memoryStore.hasActiveScheduleRunForAgent(trimmedAgent, sinceIso)) {
+        this.activeRunAgentIds.add(trimmedAgent);
+      } else {
+        this.activeRunAgentIds.delete(trimmedAgent);
+      }
+    }
+  }
+
+  private hasActiveRunTarget(
+    threadId: string | null,
+    agentId: string | null,
+    nowMs: number,
+  ): boolean {
+    this.ensureActiveRunTargetsHydrated(nowMs);
+    return Boolean(
+      (threadId && this.activeRunThreadIds.has(threadId)) ||
+      (agentId && this.activeRunAgentIds.has(agentId)),
+    );
+  }
+
   async settleScheduledRun(params: {
     runId: string;
     botId: string;
@@ -3866,8 +3935,27 @@ export class BotRuntime {
           ...(isTerminal ? { settledAt: nowIso } : {}),
         });
         if (!updated) {
+          if (isTerminal) {
+            this.refreshActiveRunTarget(resolvedThreadId, resolvedAgentId, nowMs);
+          }
           return { notified: false };
         }
+      }
+    }
+
+    if (!isTerminal) {
+      this.registerActiveRunTarget(resolvedThreadId, resolvedAgentId);
+    } else {
+      this.refreshActiveRunTarget(resolvedThreadId, resolvedAgentId, nowMs);
+      if (
+        (existingRun?.threadId && existingRun.threadId !== resolvedThreadId) ||
+        (existingRun?.agentId && existingRun.agentId !== resolvedAgentId)
+      ) {
+        this.refreshActiveRunTarget(
+          existingRun?.threadId !== resolvedThreadId ? existingRun?.threadId : null,
+          existingRun?.agentId !== resolvedAgentId ? existingRun?.agentId : null,
+          nowMs,
+        );
       }
     }
 
@@ -3974,6 +4062,7 @@ export class BotRuntime {
   }): Promise<{ settledRunId: string | null; notified: boolean }> {
     const trimmedPrompt = typeof params.promptText === "string" ? params.promptText.trim() : "";
     const trimmedThreadId = params.threadId?.trim() || "";
+    const trimmedAgentId = params.botAgentId.trim();
     const nowMs = params.nowMs ?? Date.now();
     const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
     let matched: BotTrackedTriggerRunRow | null = null;
@@ -3983,20 +4072,26 @@ export class BotRuntime {
       if (!trimmedThreadId) {
         return { settledRunId: null, notified: false };
       }
+      this.ensureActiveRunTargetsHydrated(nowMs);
+      if (!this.activeRunThreadIds.has(trimmedThreadId)) {
+        return { settledRunId: null, notified: false };
+      }
       const threadCandidates = this.memoryStore.listActiveScheduleRunsByThreadId(
         trimmedThreadId,
         sinceIso,
       );
+      if (threadCandidates.length === 0) {
+        this.refreshActiveRunTarget(trimmedThreadId, null, nowMs);
+        return { settledRunId: null, notified: false };
+      }
       const dedicatedCandidate =
         threadCandidates.find(
           (row) => row.threadId === trimmedThreadId && row.delivery === "dedicated",
         ) ?? null;
       if (!dedicatedCandidate || !dedicatedCandidate.triggerId) {
-        if (threadCandidates.length > 0) {
-          console.warn(
-            `[TeamCollab] Turn on thread '${trimmedThreadId}' missing promptText; refusing to claim non-dedicated active run(s).`,
-          );
-        }
+        console.warn(
+          `[TeamCollab] Turn on thread '${trimmedThreadId}' missing promptText; refusing to claim non-dedicated active run(s).`,
+        );
         return { settledRunId: null, notified: false };
       }
       matched = dedicatedCandidate;
@@ -4008,6 +4103,9 @@ export class BotRuntime {
     } else {
       const tag = parseLeadingTriggerPromptTag(trimmedPrompt);
       if (!tag) {
+        return { settledRunId: null, notified: false };
+      }
+      if (!this.hasActiveRunTarget(trimmedThreadId || null, trimmedAgentId || null, nowMs)) {
         return { settledRunId: null, notified: false };
       }
       const expectedSource: "schedule" | "manual" =
@@ -4038,6 +4136,10 @@ export class BotRuntime {
           expectedSource,
         ),
       );
+      if (candidates.length === 0) {
+        this.refreshActiveRunTarget(trimmedThreadId || null, trimmedAgentId || null, nowMs);
+        return { settledRunId: null, notified: false };
+      }
 
       for (const candidate of candidates) {
         if (candidate.source !== expectedSource || !candidate.triggerId) {
@@ -4095,10 +4197,19 @@ export class BotRuntime {
     summary?: string | null,
     nowMs: number = Date.now(),
   ): Promise<{ settledRunId: string | null; notified: boolean }> {
+    const trimmedAgentId = botAgentId.trim();
+    if (!trimmedAgentId) {
+      return { settledRunId: null, notified: false };
+    }
+    this.ensureActiveRunTargetsHydrated(nowMs);
+    if (!this.activeRunAgentIds.has(trimmedAgentId)) {
+      return { settledRunId: null, notified: false };
+    }
     const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
     const active =
-      this.memoryStore.listActiveScheduleRunsByAgentId(botAgentId, sinceIso)[0] ?? null;
+      this.memoryStore.listActiveScheduleRunsByAgentId(trimmedAgentId, sinceIso)[0] ?? null;
     if (!active || !active.triggerId) {
+      this.refreshActiveRunTarget(null, trimmedAgentId, nowMs);
       return { settledRunId: null, notified: false };
     }
     const res = await this.settleScheduledRun({
@@ -4110,7 +4221,7 @@ export class BotRuntime {
       resultSummary: summary ?? "Scheduled run is waiting for permission approval.",
       threadId: active.threadId,
       threadTitle: active.threadTitle,
-      agentId: botAgentId,
+      agentId: trimmedAgentId,
       nowMs,
     });
     return { settledRunId: active.runId, notified: res.notified };
@@ -4120,8 +4231,20 @@ export class BotRuntime {
     botAgentId: string,
     nowMs: number = Date.now(),
   ): Promise<void> {
+    const trimmedAgentId = botAgentId.trim();
+    if (!trimmedAgentId) {
+      return;
+    }
+    this.ensureActiveRunTargetsHydrated(nowMs);
+    if (!this.activeRunAgentIds.has(trimmedAgentId)) {
+      return;
+    }
     const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
-    const activeRuns = this.memoryStore.listActiveScheduleRunsByAgentId(botAgentId, sinceIso);
+    const activeRuns = this.memoryStore.listActiveScheduleRunsByAgentId(trimmedAgentId, sinceIso);
+    if (activeRuns.length === 0) {
+      this.refreshActiveRunTarget(null, trimmedAgentId, nowMs);
+      return;
+    }
     for (const run of activeRuns) {
       if (!run.triggerId) {
         continue;
@@ -4135,7 +4258,7 @@ export class BotRuntime {
         errorMessage: "Bot agent closed or archived before scheduled run completed.",
         threadId: run.threadId,
         threadTitle: run.threadTitle,
-        agentId: botAgentId,
+        agentId: trimmedAgentId,
         nowMs,
       });
     }

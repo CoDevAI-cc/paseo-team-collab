@@ -539,6 +539,7 @@ export class BotScheduler {
             settlementStatus: "queued",
             settledAt: null,
           });
+          this.botRuntime.registerActiveRunTarget(resolvedThreadId, resolvedAgentId);
           persistedQueuedRow = true;
           sent = await this.botRuntime.sendAutomatedMessage(bot.id, messageText, paseo, {
             schedule: activeSchedule,
@@ -551,6 +552,7 @@ export class BotScheduler {
               threadId: sent.threadId,
               agentId: sent.agentId,
             });
+            this.botRuntime.registerActiveRunTarget(sent.threadId, sent.agentId);
           }
           results.push(rec);
         } catch (err) {
@@ -583,6 +585,7 @@ export class BotScheduler {
               agentId,
               delivery: resolvedDelivery,
             });
+            this.botRuntime.refreshActiveRunTarget(threadId, agentId, nowMs);
           } else {
             this.memoryStore.recordTriggerRun(rec, {
               threadId,
@@ -841,6 +844,7 @@ export class BotScheduler {
       settlementStatus: "queued",
       settledAt: null,
     });
+    this.botRuntime.registerActiveRunTarget(target.thread.threadId, target.thread.agentId);
     try {
       const sent = await this.botRuntime.sendMessage(
         {
@@ -856,6 +860,7 @@ export class BotScheduler {
           threadId: sent.threadId,
           agentId: sent.agentId,
         });
+        this.botRuntime.registerActiveRunTarget(sent.threadId, sent.agentId);
       }
       return { ok: true, run: rec };
     } catch (err) {
@@ -873,6 +878,7 @@ export class BotScheduler {
         agentId: target.thread.agentId,
         delivery: target.delivery,
       });
+      this.botRuntime.refreshActiveRunTarget(target.thread.threadId, target.thread.agentId, nowMs);
       throw err;
     }
   }

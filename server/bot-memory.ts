@@ -2329,6 +2329,60 @@ export class BotMemoryStore {
     return rows.map((row) => this.mapTrackedTriggerRunRow(row));
   }
 
+  listActiveRunTargetsSince(
+    sinceIso: string,
+  ): Array<{ threadId: string | null; agentId: string | null }> {
+    if (this.closed) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT thread_id, agent_id
+         FROM bot_trigger_runs
+         WHERE settlement_status IS NOT NULL
+           AND settled_at IS NULL
+           AND source IN ('schedule', 'manual')
+           AND created_at > ?`,
+      )
+      .all(sinceIso) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      threadId: typeof row.thread_id === "string" ? row.thread_id : null,
+      agentId: typeof row.agent_id === "string" ? row.agent_id : null,
+    }));
+  }
+
+  hasActiveScheduleRunForThread(threadId: string, sinceIso: string): boolean {
+    if (this.closed || !threadId.trim()) return false;
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS found
+         FROM bot_trigger_runs
+         WHERE thread_id = ?
+           AND settlement_status IS NOT NULL
+           AND settled_at IS NULL
+           AND source IN ('schedule', 'manual')
+           AND created_at > ?
+         LIMIT 1`,
+      )
+      .get(threadId.trim(), sinceIso) as { found?: number } | undefined;
+    return Boolean(row?.found);
+  }
+
+  hasActiveScheduleRunForAgent(agentId: string, sinceIso: string): boolean {
+    if (this.closed || !agentId.trim()) return false;
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS found
+         FROM bot_trigger_runs
+         WHERE agent_id = ?
+           AND settlement_status IS NOT NULL
+           AND settled_at IS NULL
+           AND source IN ('schedule', 'manual')
+           AND created_at > ?
+         LIMIT 1`,
+      )
+      .get(agentId.trim(), sinceIso) as { found?: number } | undefined;
+    return Boolean(row?.found);
+  }
+
   patchTriggerRunDispatch(
     runId: string,
     patch: {

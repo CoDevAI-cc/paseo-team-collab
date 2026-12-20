@@ -2127,6 +2127,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
           settledAt: null,
         },
       );
+      runtime.registerActiveRunTarget("thr_fallback_test", "ag_fallback_test");
       const fallbackEmpty = await runtime.handleScheduledRunTurnAfter({
         botId,
         botAgentId: "ag_fallback_test",
@@ -2354,6 +2355,123 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
         mockPaseo,
       ),
     ).rejects.toThrow(/ownerMemberId/i);
+  });
+
+  it("short-circuits non-scheduled hooks in memory and lazily hydrates active runs after restart", async () => {
+    const t0 = new Date(2026, 11, 20, 12, 0, 0, 0).getTime();
+    const hydrateSpy = vi.spyOn(memoryStore, "listActiveRunTargetsSince");
+    const byAgentSpy = vi.spyOn(memoryStore, "listActiveScheduleRunsByAgentId");
+    const byThreadSpy = vi.spyOn(memoryStore, "listActiveScheduleRunsByThreadId");
+
+    // 1. Human prompt skips BOTH hydration and active-run queries
+    expect(
+      await runtime.handleScheduledRunTurnAfter({
+        botId: "unmanaged-bot",
+        botAgentId: "ag_unmanaged",
+        threadId: "thr_unmanaged",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        promptText: "Regular human chat",
+        nowMs: t0,
+      }),
+    ).toEqual({ settledRunId: null, notified: false });
+    expect(hydrateSpy).toHaveBeenCalledTimes(0);
+    expect(byAgentSpy).toHaveBeenCalledTimes(0);
+    expect(byThreadSpy).toHaveBeenCalledTimes(0);
+
+    // 2. Non-scheduled agent close/permission/empty-prompt short-circuit after single hydration
+    expect(await runtime.handleScheduledRunPermissionRequested("ag_unmanaged", "bash", t0)).toEqual(
+      { settledRunId: null, notified: false },
+    );
+    expect(hydrateSpy).toHaveBeenCalledTimes(1);
+    await runtime.handleScheduledRunAgentClosedOrArchived("ag_unmanaged", t0);
+    expect(
+      await runtime.handleScheduledRunTurnAfter({
+        botId: "unmanaged-bot",
+        botAgentId: "ag_unmanaged",
+        threadId: "thr_unmanaged",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        promptText: "",
+        nowMs: t0,
+      }),
+    ).toEqual({ settledRunId: null, notified: false });
+    expect(hydrateSpy).toHaveBeenCalledTimes(1);
+    expect(byAgentSpy).toHaveBeenCalledTimes(0);
+    expect(byThreadSpy).toHaveBeenCalledTimes(0);
+
+    // 3. Cold restart: pre-existing active run in SQLite is lazily hydrated by a fresh BotRuntime
+    const notifySpy = vi.spyOn(botNotifier, "notifyTeammates");
+    await runtime.createBot(
+      {
+        id: "restart-bot",
+        name: "Restart Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "restart-job",
+            name: "Restart Job",
+            kind: "interval",
+            intervalMinutes: 60,
+            prompt: "Run across restart",
+            notifyMemberIds: ["jerry"],
+            enabled: true,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+    memoryStore.recordTriggerRun(
+      {
+        runId: "run_pre_restart",
+        botId: "restart-bot",
+        source: "schedule",
+        triggerId: "restart-job",
+        status: "queued",
+        summary: "Queued before restart",
+        createdAt: new Date(t0 + 1000).toISOString(),
+      },
+      {
+        threadId: "thr_pre_restart",
+        threadTitle: "Auto · Restart Job",
+        agentId: "ag_pre_restart",
+        delivery: "dedicated",
+        settlementStatus: "queued",
+        settledAt: null,
+      },
+    );
+
+    const restartedRuntime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      usageLedger,
+      botNotifier,
+      getScheduler: () => scheduler,
+    });
+    hydrateSpy.mockClear();
+    byAgentSpy.mockClear();
+    byThreadSpy.mockClear();
+
+    await restartedRuntime.handleScheduledRunAgentClosedOrArchived("ag_pre_restart", t0 + 2000);
+    expect(hydrateSpy).toHaveBeenCalledTimes(1);
+    expect(byAgentSpy).toHaveBeenCalledTimes(1);
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    expect(memoryStore.getTriggerRunTracking("run_pre_restart")?.settlementStatus).toBe("failed");
+    expect(memoryStore.getTriggerRunTracking("run_pre_restart")?.settledAt).toBeTruthy();
+
+    // After settlement, agent is evicted from active set so subsequent close makes 0 DB run queries
+    byAgentSpy.mockClear();
+    await restartedRuntime.handleScheduledRunAgentClosedOrArchived("ag_pre_restart", t0 + 3000);
+    expect(byAgentSpy).toHaveBeenCalledTimes(0);
   });
 
   it("isolates handleScheduledRunTurnAfter exceptions inside agent.turn.after hook", async () => {
