@@ -438,11 +438,29 @@ describe("BotStore and BotMemoryStore", () => {
 
       reopened.close();
 
-      // Verify PRAGMA user_version = 6 (Phase 1 primary thread unique constraint + Phase 2 task schema)
+      // Verify PRAGMA user_version = 7 (Phase 1 primary thread unique constraint + Phase 2 task schema + schedule settlement columns)
       const checkVerDb = new DatabaseSync(path.join(m2Store.botsRootDir, "bots.sqlite"));
       expect(
         (checkVerDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(6);
+      ).toBe(7);
+      const triggerRunCols = (
+        checkVerDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(triggerRunCols).toEqual(
+        expect.arrayContaining([
+          "thread_id",
+          "thread_title",
+          "agent_id",
+          "settlement_status",
+          "settled_at",
+          "notified_at",
+        ]),
+      );
+      expect(
+        checkVerDb
+          .prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='bot_schedule_runs'`)
+          .get(),
+      ).toBeUndefined();
       const delegationCols = (
         checkVerDb.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -538,7 +556,7 @@ describe("BotStore and BotMemoryStore", () => {
       const afterDb = new DatabaseSync(path.join(crashStore.botsRootDir, "bots.sqlite"));
       expect(
         (afterDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(6);
+      ).toBe(7);
       afterDb.close();
     } finally {
       fs.rmSync(crashDir, { recursive: true, force: true });
@@ -624,7 +642,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(6);
+      ).toBe(7);
       expect(() =>
         verifyDb
           .prepare(

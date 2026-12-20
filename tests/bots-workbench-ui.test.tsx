@@ -3140,6 +3140,50 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         findBtn("Jerry (@jerry)")!.props.onPress();
         findBtn("Alice (@alice)")!.props.onPress();
         findBtn("bots.scheduleNotifySeverityUrgent")!.props.onPress();
+      });
+
+      // Same bot.id refresh preserves in-progress notify draft
+      await act(async () => {
+        renderer!.update(
+          React.createElement(BotSkillsTriggersPanels, {
+            activeTab: "triggers",
+            theme: TEST_THEME,
+            hostEntry: reg.entry,
+            bot: {
+              ...SAMPLE_BOT_SUMMARY.bot,
+              updatedAt: "2026-12-20T01:00:00.000Z",
+              schedules: [
+                {
+                  id: "morning-patrol",
+                  name: "Morning Patrol",
+                  kind: "cron",
+                  intervalMinutes: 60,
+                  cronExpr: "0 9 * * 1-5",
+                  prompt: "Patrol status",
+                  threadMode: "dedicated",
+                  notifyMemberIds: ["jerry"],
+                  notifySeverity: "warning",
+                  enabled: true,
+                },
+              ],
+            },
+            actorMemberId: "jerry",
+            canEdit: true,
+            skills: [],
+            configuredSecretKeys: [],
+            recentRuns: [],
+            onRefreshBrain: async () => {},
+          }),
+        );
+      });
+
+      expect(findBtn("Jerry (@jerry)")!.props.accessibilityState?.selected).toBe(true);
+      expect(findBtn("Alice (@alice)")!.props.accessibilityState?.selected).toBe(true);
+      expect(findBtn("bots.scheduleNotifySeverityUrgent")!.props.accessibilityState?.selected).toBe(
+        true,
+      );
+
+      await act(async () => {
         findInputByPlaceholder("bots.scheduleIdPlaceholder").props.onChangeText("alert-patrol");
         findInputByPlaceholder("bots.scheduleNamePlaceholder").props.onChangeText("Alert Patrol");
         findInputByPlaceholder("bots.schedulePromptPlaceholder").props.onChangeText("Check alerts");
@@ -3162,6 +3206,45 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
           notifyMemberIds: ["jerry", "alice"],
           notifySeverity: "urgent",
         }),
+      );
+
+      // Switching to a different bot.id resets notify draft
+      await act(async () => {
+        findBtn("Jerry (@jerry)")!.props.onPress();
+        findBtn("bots.scheduleNotifySeverityWarning")!.props.onPress();
+      });
+      expect(findBtn("Jerry (@jerry)")!.props.accessibilityState?.selected).toBe(true);
+      expect(
+        findBtn("bots.scheduleNotifySeverityWarning")!.props.accessibilityState?.selected,
+      ).toBe(true);
+
+      await act(async () => {
+        renderer!.update(
+          React.createElement(BotSkillsTriggersPanels, {
+            activeTab: "triggers",
+            theme: TEST_THEME,
+            hostEntry: reg.entry,
+            bot: {
+              ...SAMPLE_BOT_SUMMARY.bot,
+              id: "other-bot",
+              name: "Other Bot",
+              schedules: [],
+            },
+            actorMemberId: "jerry",
+            canEdit: true,
+            skills: [],
+            configuredSecretKeys: [],
+            recentRuns: [],
+            onRefreshBrain: async () => {},
+          }),
+        );
+      });
+      expect(findBtn("Jerry (@jerry)")!.props.accessibilityState?.selected).toBe(false);
+      expect(
+        findBtn("bots.scheduleNotifySeverityWarning")!.props.accessibilityState?.selected,
+      ).toBe(false);
+      expect(findBtn("bots.scheduleNotifySeverityInfo")!.props.accessibilityState?.selected).toBe(
+        true,
       );
     } finally {
       if (renderer) {
