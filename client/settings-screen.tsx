@@ -2552,7 +2552,8 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
             if (members.length === 0) {
               rosterRows.push(<SettingsRow key="empty-roster" label={t("settings.emptyRoster")} />);
             } else {
-              for (const member of members) {
+              // Hermes disables ES6BlockScoping by default; use .forEach so deferred JSX callbacks get per-iteration closure slots.
+              members.forEach((member) => {
                 const isDeviceDefault = defaultMemberId === member.id;
                 const platformMetaBadges = buildMemberPlatformMetaBadges(member);
                 const credentialBadges = buildMemberCredentialBadges(
@@ -2689,7 +2690,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                     </View>
                   </View>,
                 );
-              }
+              });
             }
 
             return rosterRows;

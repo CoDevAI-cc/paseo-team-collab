@@ -417,4 +417,38 @@ describe("iOS sidebar group toggle regression", () => {
       /for\s*\(\s*let\s+idx\s*=\s*0;\s*idx\s*<\s*(topGroups|ungroupedProjects|sections)\.length/,
     );
   });
+
+  it("uses per-iteration function scopes (forEach) for linkedIssues and ports chips in sidebar-row.tsx", () => {
+    const sourceText = readFileSync(path.join(repoRoot, "client/sidebar-row.tsx"), "utf8");
+    const linkNodesAnchor = sourceText.indexOf("const linkNodes: React.ReactNode[] = [];");
+    expect(linkNodesAnchor).toBeGreaterThan(-1);
+    const start = sourceText.indexOf(
+      "if (placements.linkedIssues === targetLine && visibleIssues.length > 0)",
+      linkNodesAnchor,
+    );
+    expect(start).toBeGreaterThan(linkNodesAnchor);
+    const end = sourceText.indexOf(
+      "// Auto-collapse when no fields on this line produce content",
+      start,
+    );
+    expect(end).toBeGreaterThan(start);
+    const block = sourceText.slice(start, end);
+
+    expect(block).toContain("visibleIssues.forEach(");
+    expect(block).not.toMatch(/for\s*\(\s*const\s+issue\s+of\s+visibleIssues\s*\)/);
+    expect(block).toContain("visiblePorts.forEach(");
+    expect(block).not.toMatch(/for\s*\(\s*const\s+svc\s+of\s+visiblePorts\s*\)/);
+  });
+
+  it("uses per-iteration function scope (forEach) for member roster rows in settings-screen.tsx", () => {
+    const sourceText = readFileSync(path.join(repoRoot, "client/settings-screen.tsx"), "utf8");
+    const start = sourceText.indexOf('rosterRows.push(<SettingsRow key="empty-roster"');
+    expect(start).toBeGreaterThan(-1);
+    const end = sourceText.indexOf("return rosterRows;", start);
+    expect(end).toBeGreaterThan(start);
+    const block = sourceText.slice(start, end);
+
+    expect(block).toContain("members.forEach(");
+    expect(block).not.toMatch(/for\s*\(\s*const\s+member\s+of\s+members\s*\)/);
+  });
 });
