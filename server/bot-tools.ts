@@ -252,13 +252,50 @@ async function resolveDefaultDispatchProvider(
   return "claude";
 }
 
+export function normalizeNotifyMemberIds(ids: readonly string[] | undefined): string[] {
+  if (!ids || ids.length === 0) {
+    return [];
+  }
+  return Array.from(new Set(ids.map((id) => id.trim()).filter((id) => id.length > 0))).slice(0, 20);
+}
+
+export function sameNotifyMemberIds(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): boolean {
+  const na = normalizeNotifyMemberIds(a);
+  const nb = normalizeNotifyMemberIds(b);
+  if (na.length !== nb.length) {
+    return false;
+  }
+  const setB = new Set(nb);
+  return na.every((id) => setB.has(id));
+}
+
 export function assertValidScheduleNotifyMemberIds(
   notifyMemberIds: readonly string[] | undefined,
   roster: readonly TeamMemberProfile[],
   scheduleId: string,
+  botContext?: { scope: "personal" | "team"; ownerMemberId?: string | null },
 ): void {
   if (!notifyMemberIds || notifyMemberIds.length === 0) {
     return;
+  }
+  if (botContext?.scope === "personal") {
+    const ownerId = botContext.ownerMemberId?.trim() ?? "";
+    if (!ownerId) {
+      throw new Error(
+        `Personal bot without ownerMemberId cannot configure notifyMemberIds for schedule '${scheduleId}'.`,
+      );
+    }
+    for (const rawId of notifyMemberIds) {
+      const memberId = rawId.trim();
+      if (memberId !== ownerId) {
+        throw new Error(
+          `Personal bot schedule '${scheduleId}' can only notify its owner '${ownerId}', not '${rawId}'.`,
+        );
+      }
+    }
   }
   const enabledMemberIds = new Set(
     roster
@@ -414,19 +451,23 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           if (input.notifyMemberIds === null) {
             resolvedNotifyMemberIds = undefined;
           } else if (input.notifyMemberIds !== undefined) {
-            const normalized = Array.from(
-              new Set(input.notifyMemberIds.map((id) => id.trim()).filter((id) => id.length > 0)),
-            ).slice(0, 20);
+            const normalized = normalizeNotifyMemberIds(input.notifyMemberIds);
             resolvedNotifyMemberIds = normalized.length > 0 ? normalized : undefined;
           }
+          const notifyChanged = !sameNotifyMemberIds(
+            existing?.notifyMemberIds,
+            resolvedNotifyMemberIds,
+          );
           const resolvedNotifySeverity = input.notifySeverity ?? existing?.notifySeverity;
-          if (resolvedNotifyMemberIds && resolvedNotifyMemberIds.length > 0) {
-            const liveEnabledGroups = new Set(liveBot.enabledBuiltinToolGroups);
-            if (!liveEnabledGroups.has("notify")) {
-              return {
-                text: "notify tool group is disabled for this bot.",
-                isError: true,
-              };
+          if (resolvedNotifyMemberIds && resolvedNotifyMemberIds.length > 0 && notifyChanged) {
+            if (input.notifyMemberIds !== undefined) {
+              const liveEnabledGroups = new Set(liveBot.enabledBuiltinToolGroups);
+              if (!liveEnabledGroups.has("notify")) {
+                return {
+                  text: "notify tool group is disabled for this bot.",
+                  isError: true,
+                };
+              }
             }
             if (typeof getRosterMembers === "function") {
               try {
@@ -434,10 +475,22 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                   resolvedNotifyMemberIds,
                   getRosterMembers(),
                   resolvedId,
+                  { scope: liveBot.scope, ownerMemberId: liveBot.ownerMemberId },
                 );
               } catch (err) {
                 return {
                   text: err instanceof Error ? err.message : String(err),
+                  isError: true,
+                };
+              }
+            } else if (liveBot.scope === "personal") {
+              const ownerId = liveBot.ownerMemberId?.trim() ?? "";
+              const invalid = resolvedNotifyMemberIds.find((id) => id !== ownerId);
+              if (!ownerId || invalid) {
+                return {
+                  text: ownerId
+                    ? `Personal bot schedule '${resolvedId}' can only notify its owner '${ownerId}', not '${invalid}'.`
+                    : `Personal bot without ownerMemberId cannot configure notifyMemberIds for schedule '${resolvedId}'.`,
                   isError: true,
                 };
               }

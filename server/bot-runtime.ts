@@ -19,7 +19,11 @@ import type { BotScheduler } from "./bot-scheduler.js";
 import { resolveBotSkills } from "./bot-skills.js";
 import { createBotTaskTools } from "./bot-task-tools.js";
 import type { BotTaskService } from "./bot-task-service.js";
-import { assertValidScheduleNotifyMemberIds, createBotBuiltinTools } from "./bot-tools.js";
+import {
+  assertValidScheduleNotifyMemberIds,
+  createBotBuiltinTools,
+  sameNotifyMemberIds,
+} from "./bot-tools.js";
 import type {
   AddWorkspaceHandoffAnnotationInput,
   AddWorkspaceHandoffAnnotationOutput,
@@ -587,8 +591,20 @@ export class BotRuntime {
       timezone?: string;
       notifyMemberIds?: readonly string[];
     }>,
+    options?: {
+      existingSchedules?: ReadonlyArray<{ id: string; notifyMemberIds?: readonly string[] }>;
+      scope?: "personal" | "team";
+      existingScope?: "personal" | "team";
+      ownerMemberId?: string | null;
+    },
   ): void {
     const roster = this.getRosterMembers();
+    const existingById = new Map((options?.existingSchedules ?? []).map((s) => [s.id, s]));
+    const transitioningToPersonal =
+      options?.scope === "personal" && options?.existingScope !== "personal";
+    const botContext = options?.scope
+      ? { scope: options.scope, ownerMemberId: options.ownerMemberId }
+      : undefined;
     for (const sched of schedules ?? []) {
       if (sched.kind === "cron") {
         const expr = sched.cronExpr?.trim() ?? "";
@@ -604,7 +620,15 @@ export class BotRuntime {
           );
         }
       }
-      assertValidScheduleNotifyMemberIds(sched.notifyMemberIds, roster, sched.id);
+      const existingSched = existingById.get(sched.id);
+      if (
+        existingSched &&
+        !transitioningToPersonal &&
+        sameNotifyMemberIds(existingSched.notifyMemberIds, sched.notifyMemberIds)
+      ) {
+        continue;
+      }
+      assertValidScheduleNotifyMemberIds(sched.notifyMemberIds, roster, sched.id, botContext);
     }
   }
 
@@ -1566,7 +1590,10 @@ export class BotRuntime {
       throw new Error(`Bot '${botId}' already exists`);
     }
 
-    this.assertValidSchedules(input.schedules);
+    this.assertValidSchedules(input.schedules, {
+      scope: input.scope,
+      ownerMemberId: actorMemberId,
+    });
 
     const template = getBotStarterTemplate(input.templateId);
     const now = new Date().toISOString();
@@ -1703,7 +1730,16 @@ export class BotRuntime {
       throw new Error(`Bot '${input.botId}' not found`);
     }
     this.assertCanEdit(existing, input.actorMemberId);
-    this.assertValidSchedules(input.schedules);
+    const nextScope = input.scope ?? existing.scope;
+    const schedulesToValidate =
+      input.schedules ??
+      (nextScope === "personal" && existing.scope !== "personal" ? existing.schedules : undefined);
+    this.assertValidSchedules(schedulesToValidate, {
+      existingSchedules: existing.schedules,
+      scope: nextScope,
+      existingScope: existing.scope,
+      ownerMemberId: existing.ownerMemberId,
+    });
 
     this.saveBotSecretsMap(input.inlineSecretValues, `bot:${existing.id}:`);
 
@@ -1711,7 +1747,6 @@ export class BotRuntime {
       this.botStore.saveAvatarDataUri(existing.id, null);
     }
 
-    const nextScope = input.scope ?? existing.scope;
     const candidateTeamSlug = input.teamSlug !== undefined ? input.teamSlug : existing.teamSlug;
     const nextTeamSlug = nextScope === "team" ? candidateTeamSlug : null;
     let nextIsPrimaryPersonalBot = false;

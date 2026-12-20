@@ -837,6 +837,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     const notifyBot = botStore.upsertBot({
       ...bot,
       id: "ops-notify",
+      scope: "team",
       enabledBuiltinToolGroups: ["orchestration", "ops", "notify"],
       schedules: [],
     });
@@ -943,6 +944,105 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     );
     expect(clearedNotify.isError).toBeUndefined();
     expect(botStore.getBot("ops-notify")?.schedules[0]?.notifyMemberIds).toBeUndefined();
+
+    // 1c. MEDIUM-3: notify group disabled allows omitting notifyMemberIds on rename/toggle preserving existing targets,
+    //     while rejecting explicitly passing a different non-empty list
+    await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "daily-notify",
+        notifyMemberIds: ["jerry"],
+        confirmed: true,
+      },
+      ctx,
+    );
+    const liveNotifyBot = botStore.getBot("ops-notify")!;
+    botStore.upsertBot({ ...liveNotifyBot, enabledBuiltinToolGroups: [] });
+    const renameWithoutNotifyGroup = await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "daily-notify",
+        label: "Renamed With Group Off",
+        enabled: false,
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(renameWithoutNotifyGroup.isError).toBeUndefined();
+    expect(botStore.getBot("ops-notify")?.schedules[0]?.name).toBe("Renamed With Group Off");
+    expect(botStore.getBot("ops-notify")?.schedules[0]?.enabled).toBe(false);
+    expect(botStore.getBot("ops-notify")?.schedules[0]?.notifyMemberIds).toEqual(["jerry"]);
+
+    const changeWithNotifyGroupOff = await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "daily-notify",
+        notifyMemberIds: ["alice"],
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(changeWithNotifyGroupOff.isError).toBe(true);
+    expect(changeWithNotifyGroupOff.text).toMatch(/notify tool group is disabled/i);
+
+    // 1d. MEDIUM-3: personal bot only allows notifying ownerMemberId
+    const personalBot = botStore.getBot("ops-notify")!;
+    botStore.upsertBot({
+      ...personalBot,
+      scope: "personal",
+      ownerMemberId: "jerry",
+      enabledBuiltinToolGroups: ["notify"],
+    });
+    const personalAllowOwner = await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "personal-ok",
+        label: "Personal Ok",
+        kind: "interval",
+        intervalMinutes: 60,
+        prompt: "Check personal",
+        notifyMemberIds: ["jerry"],
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(personalAllowOwner.isError).toBeUndefined();
+    const personalRejectOther = await manageNotifySched.execute(
+      {
+        action: "upsert",
+        scheduleId: "personal-bad",
+        label: "Personal Bad",
+        kind: "interval",
+        intervalMinutes: 60,
+        prompt: "Check personal",
+        notifyMemberIds: ["alice"],
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(personalRejectOther.isError).toBe(true);
+    expect(personalRejectOther.text).toMatch(/owner/i);
+    const noOwnerBot = { ...botStore.getBot("ops-notify")!, ownerMemberId: "" };
+    const getBotSpy = vi.spyOn(botStore, "getBot").mockReturnValue(noOwnerBot);
+    try {
+      const personalRejectNoOwner = await manageNotifySched.execute(
+        {
+          action: "upsert",
+          scheduleId: "personal-no-owner",
+          label: "Personal No Owner",
+          kind: "interval",
+          intervalMinutes: 60,
+          prompt: "Check personal",
+          notifyMemberIds: ["jerry"],
+          confirmed: true,
+        },
+        ctx,
+      );
+      expect(personalRejectNoOwner.isError).toBe(true);
+      expect(personalRejectNoOwner.text).toMatch(/ownerMemberId/i);
+    } finally {
+      getBotSpy.mockRestore();
+    }
 
     // 2. bot_create_workspace blocks managed bot dir & out-of-scope projects, resolves projectId allowlist & assigns owner
     const botDirRejected = await byName.get("bot_create_workspace")!.execute(

@@ -11,7 +11,7 @@ import { BotNotifier } from "../server/bot-notifier.js";
 import { BotRuntime } from "../server/bot-runtime.js";
 import { BotScheduler, matchesSimpleCronParts } from "../server/bot-scheduler.js";
 import { BotStore } from "../server/bot-store.js";
-import { createBotBuiltinTools } from "../server/bot-tools.js";
+import { assertValidScheduleNotifyMemberIds, createBotBuiltinTools } from "../server/bot-tools.js";
 import { SecretStore } from "../server/secret-store.js";
 import { UsageLedger } from "../server/usage-ledger.js";
 import {
@@ -2164,6 +2164,196 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(dedEmpty).toEqual({ settledRunId: dedRun.runId, notified: true });
     expect(notifySpy).toHaveBeenCalledTimes(2);
     expect(notifySpy.mock.calls[1]![0].body).toContain("dedicated boom");
+  });
+
+  it("scopes schedule notify validation on updateBot and restricts personal bots to ownerMemberId", async () => {
+    let aliceEnabled = true;
+    const scopedRuntime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+        {
+          id: "alice",
+          name: "Alice",
+          email: "alice@acme.example",
+          teams: ["core"],
+          enabled: aliceEnabled,
+        },
+        { id: "bob", name: "Bob", email: "bob@acme.example", teams: ["core"], enabled: false },
+      ],
+      usageLedger,
+      botNotifier,
+      getScheduler: () => scheduler,
+    });
+
+    // Existing team schedule with alice enabled, then alice gets disabled
+    await scopedRuntime.createBot(
+      {
+        id: "scoped-team-bot",
+        name: "Scoped Team Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "team-sched",
+            name: "Team Sched",
+            kind: "interval",
+            intervalMinutes: 60,
+            prompt: "Check team",
+            notifyMemberIds: ["jerry", "alice"],
+            enabled: true,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+
+    aliceEnabled = false;
+    // Unchanged notifyMemberIds stays editable/toggleable even though alice is now disabled
+    const toggled = await scopedRuntime.updateBot(
+      {
+        botId: "scoped-team-bot",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "team-sched",
+            name: "Team Sched Renamed",
+            kind: "interval",
+            intervalMinutes: 60,
+            prompt: "Check team",
+            notifyMemberIds: ["alice", "jerry"],
+            enabled: false,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+    expect(toggled.summary.bot.schedules[0]?.enabled).toBe(false);
+    expect(toggled.summary.bot.schedules[0]?.name).toBe("Team Sched Renamed");
+
+    // Changing notifyMemberIds to include a disabled member is rejected
+    await expect(
+      scopedRuntime.updateBot(
+        {
+          botId: "scoped-team-bot",
+          actorMemberId: "jerry",
+          schedules: [
+            {
+              id: "team-sched",
+              name: "Team Sched Renamed",
+              kind: "interval",
+              intervalMinutes: 60,
+              prompt: "Check team",
+              notifyMemberIds: ["jerry", "bob"],
+              enabled: false,
+            },
+          ],
+        },
+        mockPaseo,
+      ),
+    ).rejects.toThrow(/bob/);
+
+    // Personal bot allows notifying ownerMemberId, rejects non-owner, and rejects non-empty when ownerMemberId is empty
+    const personalCreated = await scopedRuntime.createBot(
+      {
+        id: "scoped-personal-bot",
+        name: "Scoped Personal Bot",
+        templateId: "ops",
+        scope: "personal",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "owner-sched",
+            name: "Owner Sched",
+            kind: "interval",
+            intervalMinutes: 60,
+            prompt: "Check owner",
+            notifyMemberIds: ["jerry"],
+            enabled: true,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+    expect(personalCreated.summary.bot.schedules[0]?.notifyMemberIds).toEqual(["jerry"]);
+
+    aliceEnabled = true;
+    await expect(
+      scopedRuntime.updateBot(
+        {
+          botId: "scoped-personal-bot",
+          actorMemberId: "jerry",
+          schedules: [
+            {
+              id: "owner-sched",
+              name: "Owner Sched",
+              kind: "interval",
+              intervalMinutes: 60,
+              prompt: "Check owner",
+              notifyMemberIds: ["alice"],
+              enabled: true,
+            },
+          ],
+        },
+        mockPaseo,
+      ),
+    ).rejects.toThrow(/owner/i);
+
+    // Transitioning team -> personal without passing schedules rejects non-owner notifyMemberIds
+    await expect(
+      scopedRuntime.updateBot(
+        {
+          botId: "scoped-team-bot",
+          actorMemberId: "jerry",
+          scope: "personal",
+        },
+        mockPaseo,
+      ),
+    ).rejects.toThrow(/owner/i);
+
+    // Personal bot with empty ownerMemberId allows [] but rejects non-empty
+    const roster = [
+      { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+    ];
+    expect(() =>
+      assertValidScheduleNotifyMemberIds([], roster, "owner-sched", {
+        scope: "personal",
+        ownerMemberId: "",
+      }),
+    ).not.toThrow();
+    expect(() =>
+      assertValidScheduleNotifyMemberIds(["jerry"], roster, "owner-sched", {
+        scope: "personal",
+        ownerMemberId: "",
+      }),
+    ).toThrow(/ownerMemberId/i);
+    await expect(
+      scopedRuntime.createBot(
+        {
+          id: "empty-owner-personal",
+          name: "Empty Owner",
+          templateId: "ops",
+          scope: "personal",
+          actorMemberId: "   ",
+          schedules: [
+            {
+              id: "s1",
+              name: "S1",
+              kind: "interval",
+              intervalMinutes: 60,
+              prompt: "p",
+              notifyMemberIds: ["jerry"],
+              enabled: true,
+            },
+          ],
+        },
+        mockPaseo,
+      ),
+    ).rejects.toThrow(/ownerMemberId/i);
   });
 
   it("isolates handleScheduledRunTurnAfter exceptions inside agent.turn.after hook", async () => {
