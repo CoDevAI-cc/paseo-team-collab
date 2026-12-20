@@ -3458,6 +3458,15 @@ export function isLegacyDefaultLearningPrompt(prompt: string | null | undefined)
   );
 }
 
+export function detectLegacyLearningPromptVersion(prompt: string | null | undefined): string {
+  const trimmed = typeof prompt === "string" ? prompt.trim() : "";
+  const match = /^Run a focused periodic learning cycle \(v(\d+)\) for bot '/.exec(trimmed);
+  if (match?.[1]) {
+    return `v${match[1]}`;
+  }
+  return "v1";
+}
+
 export function refreshLegacyLearningSchedule(
   bot: Pick<BotDefinition, "id" | "name" | "scope" | "schedules">,
   locale?: string,

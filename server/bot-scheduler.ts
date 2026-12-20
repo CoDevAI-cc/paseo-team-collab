@@ -2,8 +2,10 @@ import crypto from "node:crypto";
 import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import {
+  BOT_LEARNING_PROMPT_VERSION,
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
   canMemberEditBot,
+  detectLegacyLearningPromptVersion,
   formatIsoWithOffsetInTimeZone,
   getCronDatePartsInTimeZone,
   isLegacyDefaultLearningPrompt,
@@ -443,13 +445,39 @@ export class BotScheduler {
       return schedule;
     }
     const latestBot = this.botStore.getBot(bot.id) ?? bot;
+    const prevSchedule = latestBot.schedules.find(
+      (s) => s.id === BOT_PERIODIC_LEARNING_SCHEDULE_ID && isLegacyDefaultLearningPrompt(s.prompt),
+    );
     const { schedules, refreshed } = refreshLegacyLearningSchedule(latestBot);
     if (refreshed) {
+      const nowIso = new Date().toISOString();
+      const fromVersion = detectLegacyLearningPromptVersion(prevSchedule?.prompt);
+      const toVersion = `v${BOT_LEARNING_PROMPT_VERSION}`;
       this.botStore.upsertBot({
         ...latestBot,
         schedules,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
       });
+      try {
+        this.usageLedger?.recordAuditEvent({
+          timestamp: nowIso,
+          category: "policy_change",
+          action: "bot.schedule.auto_refresh",
+          riskLevel: "info",
+          actorSource: "system",
+          actorId: "system",
+          targetOwnerId: latestBot.ownerMemberId,
+          summary: `Auto-refreshed periodic-learning schedule for bot '${latestBot.id}' (${fromVersion} -> ${toVersion})`,
+          detail: JSON.stringify({
+            botId: latestBot.id,
+            scheduleId: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+            fromVersion,
+            toVersion,
+          }),
+        });
+      } catch {
+        // Ignore audit persistence failure
+      }
       return schedules.find((s) => s.id === schedule.id) ?? schedule;
     }
     return schedule;

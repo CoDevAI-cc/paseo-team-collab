@@ -14,6 +14,7 @@ import { BotStore } from "../server/bot-store.js";
 import { BotTaskService } from "../server/bot-task-service.js";
 import { BotTextOptimizer } from "../server/bot-text-optimizer.js";
 import { SecretStore } from "../server/secret-store.js";
+import { UsageLedger } from "../server/usage-ledger.js";
 import {
   BOT_LEARNING_PROMPT_VERSION,
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
@@ -5714,5 +5715,182 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(singleSoul.ok).toBe(true);
     expect(singleSoul.proposal.status).toBe("accepted");
     expect(botStore.readSoul(teamBot.id)).toBe("# Live Soul v2");
+  });
+
+  it("writes bot.schedule.auto_refresh system audit events only when refreshLegacyLearningSchedules rewrites a bot", async () => {
+    const ledger = new UsageLedger({ dataDir: tmpDir });
+    try {
+      const auditedRuntime = new BotRuntime({
+        botStore,
+        memoryStore,
+        secretStore,
+        usageLedger: ledger,
+        getHostId: () => "m4",
+        getRosterMembers: () => [
+          {
+            id: "jerry",
+            name: "Jerry",
+            email: "jerry@acme.example",
+            teams: ["core"],
+            enabled: true,
+          },
+        ],
+      });
+      const mockPaseo = {
+        agents: {
+          create: async () => ({ id: "ag_aud_unused" }),
+          list: async () => ({ entries: [] }),
+          ref: () => ({ send: async () => {}, refresh: async () => ({ agent: null }) }),
+        },
+      } as unknown as PluginHookContext["paseo"];
+
+      const v3Prompt = [
+        "Run a focused periodic learning cycle (v3) for bot 'Legacy V3' (legacy-v3).",
+        "1. Call bot_recent_work_digest(days=7).",
+        "5. route it to the single right layer via bot_propose_evolution target='agents' (AGENTS.md)",
+      ].join("\n");
+      const v1Prompt = [
+        "Run a focused periodic learning cycle for bot 'Legacy V1' (legacy-v1).",
+        "1. Call bot_recent_work_digest(days=7).",
+        "Save digest to memory/digest-<YYYY-MM-DD>.md",
+      ].join("\n");
+
+      const v3Bot = (
+        await auditedRuntime.createBot(
+          {
+            id: "legacy-v3",
+            name: "Legacy V3",
+            templateId: "ops",
+            scope: "personal",
+            actorMemberId: "jerry",
+          },
+          mockPaseo,
+        )
+      ).summary.bot;
+      botStore.upsertBot({
+        ...v3Bot,
+        schedules: [
+          {
+            id: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+            name: "Digest",
+            kind: "cron",
+            intervalMinutes: 1440,
+            cronExpr: "0 23 * * 1-5",
+            threadMode: "dedicated",
+            enabled: true,
+            prompt: v3Prompt,
+          },
+        ],
+      });
+
+      const v1Bot = (
+        await auditedRuntime.createBot(
+          {
+            id: "legacy-v1",
+            name: "Legacy V1",
+            templateId: "ops",
+            scope: "personal",
+            actorMemberId: "jerry",
+          },
+          mockPaseo,
+        )
+      ).summary.bot;
+      botStore.upsertBot({
+        ...v1Bot,
+        schedules: [
+          {
+            id: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+            name: "Digest",
+            kind: "cron",
+            intervalMinutes: 1440,
+            cronExpr: "0 23 * * 1-5",
+            threadMode: "dedicated",
+            enabled: false,
+            prompt: v1Prompt,
+          },
+        ],
+      });
+
+      const v4Bot = (
+        await auditedRuntime.createBot(
+          {
+            id: "current-v4",
+            name: "Current V4",
+            templateId: "ops",
+            scope: "personal",
+            actorMemberId: "jerry",
+            enablePeriodicLearning: true,
+          },
+          mockPaseo,
+        )
+      ).summary.bot;
+      expect(v4Bot.schedules).toHaveLength(1);
+
+      const customBot = (
+        await auditedRuntime.createBot(
+          {
+            id: "custom-prompt",
+            name: "Custom Prompt",
+            templateId: "ops",
+            scope: "personal",
+            actorMemberId: "jerry",
+          },
+          mockPaseo,
+        )
+      ).summary.bot;
+      botStore.upsertBot({
+        ...customBot,
+        schedules: [
+          {
+            id: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+            name: "Custom",
+            kind: "cron",
+            intervalMinutes: 1440,
+            cronExpr: "0 20 * * *",
+            threadMode: "dedicated",
+            enabled: true,
+            prompt: "My completely custom learning prompt.",
+          },
+        ],
+      });
+
+      await auditedRuntime.createBot(
+        {
+          id: "no-sched",
+          name: "No Sched",
+          templateId: "custom",
+          scope: "personal",
+          actorMemberId: "jerry",
+        },
+        mockPaseo,
+      );
+
+      const firstCount = auditedRuntime.refreshLegacyLearningSchedules();
+      expect(firstCount).toBe(2);
+
+      const eventsAfterFirst = ledger
+        .queryAuditEvents({ category: "policy_change", limit: 20 })
+        .events.filter((e) => e.action === "bot.schedule.auto_refresh");
+      expect(eventsAfterFirst).toHaveLength(2);
+      for (const ev of eventsAfterFirst) {
+        expect(ev.action).toBe("bot.schedule.auto_refresh");
+        expect(ev.actorSource).toBe("system");
+        expect(ev.actorId).toBe("system");
+      }
+      const v3Ev = eventsAfterFirst.find((e) => e.summary.includes("legacy-v3"));
+      const v1Ev = eventsAfterFirst.find((e) => e.summary.includes("legacy-v1"));
+      expect(v3Ev?.summary).toContain("v3 -> v4");
+      expect(v1Ev?.summary).toContain("v1 -> v4");
+
+      // Re-running with nothing to rewrite must not emit extra audit events
+      const secondCount = auditedRuntime.refreshLegacyLearningSchedules();
+      expect(secondCount).toBe(0);
+      const eventsAfterSecond = ledger
+        .queryAuditEvents({ category: "policy_change", limit: 20 })
+        .events.filter((e) => e.action === "bot.schedule.auto_refresh");
+      expect(eventsAfterSecond).toHaveLength(2);
+    } finally {
+      ledger.close();
+    }
   });
 });

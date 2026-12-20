@@ -38,6 +38,8 @@ import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
 import { redactSecrets, truncateCodePoints } from "../shared/turn-classifier.js";
 import {
   BOT_ID_PATTERN,
+  BOT_LEARNING_PROMPT_VERSION,
+  BOT_PERIODIC_LEARNING_SCHEDULE_ID,
   buildDefaultLearningSchedule,
   canMemberEditBot,
   canMemberViewBot,
@@ -49,12 +51,14 @@ import {
   DEFAULT_BOT_MEMORY_POLICY,
   DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   deriveBotTaskThreadLifecycleState,
+  detectLegacyLearningPromptVersion,
   formatAutoThreadTitleFromMessage,
   formatBotTeamAttributedMessage,
   formatDelegationThreadTitle,
   getBotStarterTemplate,
   getDefaultAgentsMarkdown,
   isBotThreadPlaceholderTitle,
+  isLegacyDefaultLearningPrompt,
   isThreadTaskCooldownElapsed,
   isValidIanaTimeZone,
   isValidSimpleCronExpr,
@@ -5805,16 +5809,42 @@ export class BotRuntime {
   refreshLegacyLearningSchedules(locale?: string): number {
     let refreshedCount = 0;
     const nowIso = new Date().toISOString();
+    const toVersion = `v${BOT_LEARNING_PROMPT_VERSION}`;
     for (const bot of this.botStore.listBots()) {
+      const prevSchedule = bot.schedules.find(
+        (s) =>
+          s.id === BOT_PERIODIC_LEARNING_SCHEDULE_ID && isLegacyDefaultLearningPrompt(s.prompt),
+      );
       const { schedules, refreshed } = refreshLegacyLearningSchedule(bot, locale);
       if (!refreshed) {
         continue;
       }
+      const fromVersion = detectLegacyLearningPromptVersion(prevSchedule?.prompt);
       this.botStore.upsertBot({
         ...bot,
         schedules,
         updatedAt: nowIso,
       });
+      try {
+        this.usageLedger?.recordAuditEvent({
+          timestamp: nowIso,
+          category: "policy_change",
+          action: "bot.schedule.auto_refresh",
+          riskLevel: "info",
+          actorSource: "system",
+          actorId: "system",
+          targetOwnerId: bot.ownerMemberId,
+          summary: `Auto-refreshed periodic-learning schedule for bot '${bot.id}' (${fromVersion} -> ${toVersion})`,
+          detail: JSON.stringify({
+            botId: bot.id,
+            scheduleId: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+            fromVersion,
+            toVersion,
+          }),
+        });
+      } catch {
+        // Ignore audit persistence failure
+      }
       refreshedCount += 1;
     }
     return refreshedCount;
