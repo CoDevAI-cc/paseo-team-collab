@@ -342,6 +342,8 @@ export const BotDelegationRecordSchema = z.object({
   verdict: BotReviewVerdictSchema.nullable().catch(null).optional(),
   resultSummary: z.string().nullable().default(null),
   callbackDelivered: z.boolean().default(false),
+  callbackAttempts: z.number().int().min(0).catch(0).optional(),
+  callbackLastError: z.string().nullable().catch(null).optional(),
   taskId: z.string().nullable().catch(null).optional(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),

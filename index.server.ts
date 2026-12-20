@@ -1014,6 +1014,11 @@ export default function contribute(
     getHostId: () => cachedHostId ?? "local",
     onTick: async (paseo, nowMs) => {
       await checkPendingPermissionWaiting(paseo, nowMs);
+      try {
+        await botDelegation.retryPendingCallbacks(paseo, nowMs);
+      } catch (err) {
+        console.warn("[TeamCollab] Delegation callback retry failed:", err);
+      }
       if (
         lastStaleSweepMs === 0 ||
         nowMs - lastStaleSweepMs >= STALE_DELEGATION_SWEEP_INTERVAL_MS

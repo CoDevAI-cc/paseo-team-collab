@@ -4230,4 +4230,219 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
     );
     expect(delRes.isError).not.toBe(true);
   });
+
+  it("logs warning, releases callback claim for backoff retry, keeps callbackDelivered=false when exhausted, and prevents concurrent duplicate delivery", async () => {
+    const harness = createMockPaseoHarness();
+    const auditEvents: Array<{ action: string; detail?: string | null; summary: string }> = [];
+    const retryCoordinator = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getScheduler: () => scheduler,
+      usageLedger: {
+        recordAuditEvent: (evt: { action: string; detail?: string | null; summary: string }) => {
+          auditEvents.push(evt);
+        },
+      } as never,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    await runtime.createBot(
+      {
+        id: "retry-bot",
+        name: "Retry Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+
+    const callerId = "ag_retry_caller";
+    harness.registerAgent({
+      id: callerId,
+      workspaceId: "ws_1",
+      cwd: "/tmp/ws_1",
+      title: "Retry Caller",
+      status: "idle",
+      labels: { owner: "jerry" },
+      metadata: {},
+      pendingPermissions: [],
+    });
+
+    const baseMs = Date.parse("2026-12-20T10:00:00.000Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(baseMs);
+
+    const seedDel = (id: string) => {
+      const iso = new Date(Date.now()).toISOString();
+      memoryStore.createDelegation({
+        delegationId: id,
+        callerAgentId: callerId,
+        callerWorkspaceId: "ws_1",
+        callerTitle: "Retry Caller",
+        botId: "retry-bot",
+        botName: "Retry Bot",
+        botThreadId: `thr_${id}`,
+        botAgentId: `ag_${id}`,
+        actorMemberId: "jerry",
+        taskSummary: `Task ${id}`,
+        intent: "task",
+        mode: "async",
+        status: "running",
+        verdict: null,
+        resultSummary: null,
+        callbackDelivered: false,
+        createdAt: iso,
+        updatedAt: iso,
+        completedAt: null,
+      });
+    };
+
+    const origRef = harness.paseo.agents.ref.bind(harness.paseo.agents);
+    let mode: "transient" | "permanent" | "succeed" | "slow_succeed" = "transient";
+    let sendCallCount = 0;
+    let releaseSlowSend: (() => void) | null = null;
+    const triggerReleaseSlowSend = () => {
+      releaseSlowSend?.();
+    };
+    vi.spyOn(harness.paseo.agents, "ref").mockImplementation((id) => {
+      const handle = origRef(id);
+      if (id !== callerId) return handle;
+      return {
+        ...handle,
+        send: async (text: string, options?: unknown) => {
+          sendCallCount += 1;
+          if (mode === "transient") {
+            throw new Error("Temporary network reset");
+          }
+          if (mode === "permanent") {
+            throw new Error("Agent is closed");
+          }
+          if (mode === "slow_succeed") {
+            await new Promise<void>((resolve) => {
+              releaseSlowSend = resolve;
+            });
+          }
+          harness.sentMessages.push({ agentId: id, text, options });
+        },
+      };
+    });
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // 1. Transient failure releases claim, logs warning + audit, then backs off 30s -> 60s -> succeeds
+      seedDel("del_retry_ok");
+      await retryCoordinator.handleBotTurnAfter({
+        botAgentId: "ag_del_retry_ok",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Retryable output",
+        paseo: harness.paseo,
+      });
+      const afterFirstFail = memoryStore.getDelegation("del_retry_ok")!;
+      expect(afterFirstFail.callbackDelivered).toBe(false);
+      expect(afterFirstFail.callbackAttempts).toBe(1);
+      expect(afterFirstFail.callbackLastError).toBe("Temporary network reset");
+      expect(
+        warnSpy.mock.calls.some((args) => {
+          const line = String(args[0] ?? "");
+          return (
+            line.includes("del_retry_ok") &&
+            line.includes(callerId) &&
+            line.includes("Temporary network reset")
+          );
+        }),
+      ).toBe(true);
+      expect(auditEvents.some((e) => e.action === "bot.delegation.callback_failed")).toBe(true);
+
+      // Before 30s backoff: no retry
+      vi.setSystemTime(baseMs + 29_000);
+      expect(await retryCoordinator.retryPendingCallbacks(harness.paseo, Date.now())).toEqual({
+        retried: 0,
+        delivered: 0,
+      });
+
+      // At 30s: attempt 2 fails
+      vi.setSystemTime(baseMs + 30_000);
+      expect(await retryCoordinator.retryPendingCallbacks(harness.paseo, Date.now())).toEqual({
+        retried: 1,
+        delivered: 0,
+      });
+      expect(memoryStore.getDelegation("del_retry_ok")?.callbackAttempts).toBe(2);
+      expect(memoryStore.getDelegation("del_retry_ok")?.callbackDelivered).toBe(false);
+
+      // At +60s (90s total): concurrent calls deliver exactly once
+      vi.setSystemTime(baseMs + 90_000);
+      mode = "slow_succeed";
+      const beforeConcurrent = sendCallCount;
+      const p1 = retryCoordinator.retryPendingCallbacks(harness.paseo, Date.now());
+      const p2 = retryCoordinator.retryPendingCallbacks(harness.paseo, Date.now());
+      await Promise.resolve();
+      await Promise.resolve();
+      triggerReleaseSlowSend();
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(r1.delivered + r2.delivered).toBe(1);
+      expect(sendCallCount - beforeConcurrent).toBe(1);
+      const deliveredDel = memoryStore.getDelegation("del_retry_ok")!;
+      expect(deliveredDel.callbackDelivered).toBe(true);
+      expect(deliveredDel.callbackAttempts).toBe(3);
+      expect(deliveredDel.callbackLastError).toBeNull();
+      expect(harness.sentMessages.filter((m) => m.agentId === callerId)).toHaveLength(1);
+
+      // 2. Permanent error keeps callbackDelivered=false and is skipped on future retries
+      mode = "permanent";
+      seedDel("del_retry_perm");
+      await retryCoordinator.handleBotTurnAfter({
+        botAgentId: "ag_del_retry_perm",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Permanent fail output",
+        paseo: harness.paseo,
+      });
+      const permDel = memoryStore.getDelegation("del_retry_perm")!;
+      expect(permDel.callbackDelivered).toBe(false);
+      expect(permDel.callbackAttempts).toBe(1);
+      expect(permDel.callbackLastError).toContain("[permanent]");
+      vi.setSystemTime(baseMs + 10 * 60_000);
+      expect(await retryCoordinator.retryPendingCallbacks(harness.paseo, Date.now())).toEqual({
+        retried: 0,
+        delivered: 0,
+      });
+
+      // 3. Exhausting 5 transient attempts leaves callbackDelivered=false and stops retrying
+      mode = "transient";
+      let exhaustNow = baseMs + 20 * 60_000;
+      vi.setSystemTime(exhaustNow);
+      seedDel("del_retry_exhaust");
+      await retryCoordinator.handleBotTurnAfter({
+        botAgentId: "ag_del_retry_exhaust",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Exhaust output",
+        paseo: harness.paseo,
+      });
+      const backoffs = [30_000, 60_000, 180_000, 600_000];
+      for (const delta of backoffs) {
+        exhaustNow += delta;
+        vi.setSystemTime(exhaustNow);
+        await retryCoordinator.retryPendingCallbacks(harness.paseo, exhaustNow);
+      }
+      const exhausted = memoryStore.getDelegation("del_retry_exhaust")!;
+      expect(exhausted.callbackDelivered).toBe(false);
+      expect(exhausted.callbackAttempts).toBe(5);
+      exhaustNow += 60 * 60_000;
+      vi.setSystemTime(exhaustNow);
+      expect(await retryCoordinator.retryPendingCallbacks(harness.paseo, exhaustNow)).toEqual({
+        retried: 0,
+        delivered: 0,
+      });
+    } finally {
+      warnSpy.mockRestore();
+      retryCoordinator.dispose();
+    }
+  });
 });

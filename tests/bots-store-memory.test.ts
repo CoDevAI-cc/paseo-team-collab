@@ -438,11 +438,11 @@ describe("BotStore and BotMemoryStore", () => {
 
       reopened.close();
 
-      // Verify PRAGMA user_version = 9 (Phase 1 primary thread unique constraint + Phase 2 task schema + PR #41 schedule settlement columns + PR #43 reconcile cols + PR #44 human auto-archive index)
+      // Verify PRAGMA user_version = 10 (Phase 1 primary thread unique constraint + Phase 2 task schema + PR #41 schedule settlement columns + PR #43 reconcile cols + PR #44 human auto-archive index + v10 delegation callback retry columns)
       const checkVerDb = new DatabaseSync(path.join(m2Store.botsRootDir, "bots.sqlite"));
       expect(
         (checkVerDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(9);
+      ).toBe(10);
       const triggerRunCols = (
         checkVerDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -558,7 +558,7 @@ describe("BotStore and BotMemoryStore", () => {
       const afterDb = new DatabaseSync(path.join(crashStore.botsRootDir, "bots.sqlite"));
       expect(
         (afterDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(9);
+      ).toBe(10);
       afterDb.close();
     } finally {
       fs.rmSync(crashDir, { recursive: true, force: true });
@@ -644,7 +644,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(9);
+      ).toBe(10);
       expect(() =>
         verifyDb
           .prepare(
@@ -920,7 +920,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(9);
+      ).toBe(10);
       const taskCols = (
         verifyDb.prepare(`PRAGMA table_info(bot_tasks)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -1054,7 +1054,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(dbPath);
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(9);
+      ).toBe(10);
       const taskCols = (
         verifyDb.prepare(`PRAGMA table_info(bot_tasks)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -1128,7 +1128,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verDb = new DatabaseSync(path.join(dbPath));
       expect(
         (verDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(9);
+      ).toBe(10);
       verDb.close();
 
       mem.recordTriggerRun({
@@ -1265,7 +1265,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(9);
+      ).toBe(10);
       const indexes = (
         checkDb
           .prepare(
@@ -1434,7 +1434,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(9);
+      ).toBe(10);
       const indexes = (
         checkDb
           .prepare(
@@ -1729,5 +1729,89 @@ describe("BotStore and BotMemoryStore", () => {
     });
     expect(memoryStore.hasActiveTaskInSubtree(subRoot.taskId)).toBe(true);
     expect(memoryStore.hasActiveTaskInSubtree(activeChild.taskId)).toBe(true);
+  });
+
+  it("upgrades v9 bots.sqlite idempotently to v10 with callback_attempts and callback_last_error only", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-mig-v9-v10-"));
+    try {
+      const s = new BotStore({ dataDir: dir });
+      fs.mkdirSync(s.botsRootDir, { recursive: true });
+      const dbPath = path.join(s.botsRootDir, "bots.sqlite");
+      const raw = new DatabaseSync(dbPath);
+      raw.exec(`
+        CREATE TABLE bot_delegations (
+          delegation_id TEXT PRIMARY KEY,
+          caller_agent_id TEXT NOT NULL,
+          caller_workspace_id TEXT,
+          caller_title TEXT,
+          caller_bot_id TEXT,
+          depth INTEGER NOT NULL DEFAULT 0,
+          delegation_chain TEXT NOT NULL DEFAULT '[]',
+          bot_id TEXT NOT NULL,
+          bot_name TEXT NOT NULL,
+          bot_thread_id TEXT NOT NULL,
+          bot_agent_id TEXT NOT NULL,
+          actor_member_id TEXT,
+          task_summary TEXT NOT NULL,
+          intent TEXT NOT NULL DEFAULT 'task',
+          mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          verdict TEXT,
+          result_summary TEXT,
+          callback_delivered INTEGER NOT NULL DEFAULT 0,
+          task_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        INSERT INTO bot_delegations (
+          delegation_id, caller_agent_id, bot_id, bot_name, bot_thread_id, bot_agent_id,
+          task_summary, intent, mode, status, result_summary, callback_delivered,
+          created_at, updated_at, completed_at
+        ) VALUES (
+          'del_v9_keep', 'ag_c', 'b1', 'Bot 1', 'thr_1', 'ag_b1',
+          'Legacy v9 delegation', 'task', 'async', 'completed', 'Done', 0,
+          '2026-12-20T00:00:00.000Z', '2026-12-20T00:01:00.000Z', '2026-12-20T00:01:00.000Z'
+        );
+        PRAGMA user_version = 9;
+      `);
+      raw.close();
+
+      const mem1 = new BotMemoryStore(s);
+      const legacy = mem1.getDelegation("del_v9_keep");
+      expect(legacy?.taskSummary).toBe("Legacy v9 delegation");
+      expect(legacy?.callbackAttempts).toBe(0);
+      expect(legacy?.callbackLastError).toBeNull();
+      expect(mem1.claimDelegationDelivery("del_v9_keep", "2026-12-20T00:02:00.000Z")).toBe(true);
+      expect(
+        mem1.releaseDelegationDeliveryForRetry("del_v9_keep", {
+          attempts: 1,
+          lastError: "Transient timeout",
+          updatedAt: "2026-12-20T00:02:01.000Z",
+        }),
+      ).toBe(true);
+      const undelivered = mem1.listUndeliveredTerminalDelegations({ maxAttempts: 5, limit: 10 });
+      expect(undelivered.map((d) => d.delegationId)).toEqual(["del_v9_keep"]);
+      mem1.close();
+
+      const mem2 = new BotMemoryStore(s);
+      expect(mem2.getDelegation("del_v9_keep")?.callbackDelivered).toBe(false);
+      expect(mem2.getDelegation("del_v9_keep")?.callbackAttempts).toBe(1);
+      expect(mem2.getDelegation("del_v9_keep")?.callbackLastError).toBe("Transient timeout");
+      mem2.close();
+
+      const checkDb = new DatabaseSync(dbPath);
+      expect(
+        (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(10);
+      const delCols = (
+        checkDb.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(delCols).toEqual(expect.arrayContaining(["callback_attempts", "callback_last_error"]));
+      expect(delCols).not.toContain("callback_next_retry_at");
+      checkDb.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
