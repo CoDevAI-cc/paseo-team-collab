@@ -276,13 +276,13 @@ sequenceDiagram
 
 ### 12.2 Phase 1 范围与 Hub 依赖矩阵
 
-| 能力项 | Hub 依赖 | 当前状态 |
-| :-- | :-- | :-- |
-| 惰性读取 `~/.cdah/env-credential.json` / `CDAH_ENV_CREDENTIAL` | 无 Hub 依赖 | 可开工（缺省即 Standalone） |
-| `BotHubBindingSchema` | 无 Hub 依赖 | 可开工（仅存无密钥元数据与已应用基线 digest 快照） |
-| `sync_baseline` 摘要 diff | H3a `GET /api/agent-hub/env-daemon/team-bots/baseline` | Hub 分支已实现，未合入 / 未部署 |
-| `sync_baseline` 蓝图正文三方合并 | H3a-detail `GET /api/agent-hub/env-daemon/team-bots/blueprints/:blueprintId` | Hub 未实现，阻塞 |
-| `promote_skill` | H3b `POST /api/agent-hub/env-daemon/team-bots/skills/promote` | Hub 未实现，阻塞 |
+| 能力项                                                         | Hub 依赖                                                                     | 当前状态                                           |
+| :------------------------------------------------------------- | :--------------------------------------------------------------------------- | :------------------------------------------------- |
+| 惰性读取 `~/.cdah/env-credential.json` / `CDAH_ENV_CREDENTIAL` | 无 Hub 依赖                                                                  | 可开工（缺省即 Standalone）                        |
+| `BotHubBindingSchema`                                          | 无 Hub 依赖                                                                  | 可开工（仅存无密钥元数据与已应用基线 digest 快照） |
+| `sync_baseline` 摘要 diff                                      | H3a `GET /api/agent-hub/env-daemon/team-bots/baseline`                       | Hub 分支已实现，未合入 / 未部署                    |
+| `sync_baseline` 蓝图正文三方合并                               | H3a-detail `GET /api/agent-hub/env-daemon/team-bots/blueprints/:blueprintId` | Hub 未实现，阻塞                                   |
+| `promote_skill`                                                | H3b `POST /api/agent-hub/env-daemon/team-bots/skills/promote`                | Hub 未实现，阻塞                                   |
 
 ### 12.3 Backlog（不阻塞 Phase 1/2）
 
