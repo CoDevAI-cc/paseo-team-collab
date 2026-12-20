@@ -130,6 +130,11 @@
 - **跨层 AI 文本优化与定期进化（v4）**：
   - **跨层感知 AI 文本优化（`AgentTextAssist`）**：优化 `SOUL.md`、`AGENTS.md`、共享/局部画像（通过 `profileTarget` 区分共享画像与 `USER.md` 局部覆写 `bot_user_override`）、`knowledge/*.md`、`MEMORY.md`、`memory/*.md`、`SKILL.md` 及定时/事件提示词时，服务端自动注入关联认知层并按层防重复，保持各层职责正交。Bot 编辑器同步内置可折叠的「作业规程 (`AGENTS.md`)」及 AI 优化入口。
   - **定期复盘（v4）与 5 目标进化提案**：内置 `periodic-learning` 日程（v4）先按七步路由顺序分流（共享画像人写禁提案 -> `user_override` -> `MEMORY.md` / `memory/` -> `soul` -> `agents` -> `private_skill` -> `knowledge`），并对 `knowledge` 启用 3 条正向触发规则（同周期 >=2 次重复查证稳定事实、`bot_recent_work_digest` 稳定环境事实、`memory/daily|topics` 中被 >=2 次引用且 30 天未变的段落升级并在原处留指针）。受保护层通过 `bot_propose_evolution` 提交完整替换 Markdown 待人工确认（`user_override` 提案在工作台「设定 -> 画像」子 tab 审批）；服务端拦截空改动与重复待审提案，并硬拒 `scripts/` 与共享 `profiles/`。未修改的 v1/v2/v3 旧版默认学习模板会在守护进程启动与调度触发时自动升级（保留 `enabled` 与自定义提示词），也可在「记忆」面板点击「升级进化模板」一键升级；长提案支持「展开全文 / 收起」。
+- **审核学习提案**：
+  - 新建 Bot 弹窗「记忆策略」区块下提供「启用定时复盘学习（工作日 23:00，产出待审提案）」复选框，默认不勾选，勾选后在创建时自动挂载 `periodic-learning` 日程；修改已有 Bot 时不在弹窗内暴露该选项。
+  - 可从命令中心搜索「学习提案 / learning」或在 `InboxSheet` 进化区标题右侧点击「查看全部」进入顶级「学习提案」页面（`team-collab.bots.learning`）。
+  - 页面跨宿主机、跨 Bot 聚合待审提案，顶部角标显示待审总数，空态提示下次定时学习时间（23:00）。列表按 Bot 分组并在组内按风险升序排列：`knowledge`（低风险）→ `private_skill`（中风险）→ `user_override` / `agents` / `soul`（高风险）。
+  - 仅 `knowledge` 子组提供「全部同意」，服务端整批校验确认全部为 `knowledge` 后才执行写入；中/高风险提案不提供批量入口，必须先展开对比查看当前内容与提案差异后再点击「采纳」，驳回不受此限制。
 - **Skills 挂载、内置工具组与外发 Webhook**：
   - 可一键勾选宿主机 `~/.agents/skills` / `~/.claude/skills` 等目录下的 `SKILL.md` 技能，或在 Bot 目录下的 `skills/<id>/SKILL.md` 编辑私有技能。
   - 按需开启 `orchestration`（工作区/Agent 列表、前台任务派发 `bot_dispatch_agent` 在 `action="create"` 时强制传 `background: false`、交接）、`ops`（实时分诊、用量/审计查询）、`notify`（站内定向推送 + 提示音联动 + **飞书加签 / 钉钉 / 企微 / Slack / 通用 JSON** 外发 Webhook）。
