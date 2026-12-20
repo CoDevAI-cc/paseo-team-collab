@@ -1623,11 +1623,17 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   );
 
   const sortDirectionOptions: readonly { value: SidebarSortDirection; label: string }[] = useMemo(
-    () => [
-      { value: "asc", label: t("sidebarView.sortDirectionAsc") },
-      { value: "desc", label: t("sidebarView.sortDirectionDesc") },
-    ],
-    [t],
+    () =>
+      prefs.sortBy === "name"
+        ? [
+            { value: "asc", label: t("sidebarView.sortDirectionAZ") },
+            { value: "desc", label: t("sidebarView.sortDirectionZA") },
+          ]
+        : [
+            { value: "asc", label: t("sidebarView.sortDirectionNewestFirst") },
+            { value: "desc", label: t("sidebarView.sortDirectionOldestFirst") },
+          ],
+    [prefs.sortBy, t],
   );
 
   const densityOptions: readonly { value: SidebarDensityMode; label: string }[] = useMemo(
@@ -3810,6 +3816,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
                   }}
                 />
               ))}
+              <View style={[styles.dropdownDivider, { backgroundColor: theme.colors.border }]} />
               {sortDirectionOptions.map((opt) => (
                 <DropdownChoiceItem
                   key={opt.value}
