@@ -252,6 +252,30 @@ async function resolveDefaultDispatchProvider(
   return "claude";
 }
 
+export function assertValidScheduleNotifyMemberIds(
+  notifyMemberIds: readonly string[] | undefined,
+  roster: readonly TeamMemberProfile[],
+  scheduleId: string,
+): void {
+  if (!notifyMemberIds || notifyMemberIds.length === 0) {
+    return;
+  }
+  const enabledMemberIds = new Set(
+    roster
+      .filter((m) => m.enabled !== false)
+      .map((m) => m.id.trim())
+      .filter((id) => id.length > 0),
+  );
+  for (const rawId of notifyMemberIds) {
+    const memberId = rawId.trim();
+    if (!memberId || !enabledMemberIds.has(memberId)) {
+      throw new Error(
+        `Unknown or disabled team member '${rawId}' in notifyMemberIds for schedule '${scheduleId}'.`,
+      );
+    }
+  }
+}
+
 export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToolDefinition[] {
   const {
     bot,
@@ -396,6 +420,29 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             resolvedNotifyMemberIds = normalized.length > 0 ? normalized : undefined;
           }
           const resolvedNotifySeverity = input.notifySeverity ?? existing?.notifySeverity;
+          if (resolvedNotifyMemberIds && resolvedNotifyMemberIds.length > 0) {
+            const liveEnabledGroups = new Set(liveBot.enabledBuiltinToolGroups);
+            if (!liveEnabledGroups.has("notify")) {
+              return {
+                text: "notify tool group is disabled for this bot.",
+                isError: true,
+              };
+            }
+            if (typeof getRosterMembers === "function") {
+              try {
+                assertValidScheduleNotifyMemberIds(
+                  resolvedNotifyMemberIds,
+                  getRosterMembers(),
+                  resolvedId,
+                );
+              } catch (err) {
+                return {
+                  text: err instanceof Error ? err.message : String(err),
+                  isError: true,
+                };
+              }
+            }
+          }
           const candidate: Record<string, unknown> = {
             id: resolvedId,
             name: input.label?.trim() || existing?.name || "Scheduled Check",

@@ -26,7 +26,7 @@ import {
 export { matchesSimpleCron, matchesSimpleCronParts, type SimpleCronDateParts };
 import type { BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
-import type { BotRuntime } from "./bot-runtime.js";
+import { formatSettledTriggerRunSummary, type BotRuntime } from "./bot-runtime.js";
 import type { BotStore } from "./bot-store.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
@@ -504,25 +504,14 @@ export class BotScheduler {
         this.inFlightTriggerKeys.add(lockKey);
         const runId = makeRunId();
         let activeSchedule = schedule;
+        let sent: { ok: boolean; threadId: string; agentId: string } | null = null;
         try {
           activeSchedule = this.resolveUpToDateSchedule(currentBot, schedule);
           const messageText = `[Scheduled: ${activeSchedule.name}] ${activeSchedule.prompt}`;
-          const sent = await this.botRuntime.sendAutomatedMessage(bot.id, messageText, paseo, {
+          sent = await this.botRuntime.sendAutomatedMessage(bot.id, messageText, paseo, {
             schedule: activeSchedule,
           });
           const threadTitle = this.memoryStore.getThread(sent.threadId)?.title ?? null;
-          this.memoryStore.recordScheduleRunExecution({
-            runId,
-            botId: bot.id,
-            scheduleId: activeSchedule.id,
-            scheduleName: activeSchedule.name,
-            source: "schedule",
-            threadId: sent.threadId,
-            threadTitle,
-            agentId: sent.agentId,
-            status: "queued",
-            createdAt: nowIso,
-          });
           const rec: BotTriggerRunRecord = {
             runId,
             botId: bot.id,
@@ -532,20 +521,37 @@ export class BotScheduler {
             summary: `Queued scheduled run '${schedule.name}'`,
             createdAt: nowIso,
           };
-          this.memoryStore.recordTriggerRun(rec);
+          this.memoryStore.recordTriggerRun(rec, {
+            threadId: sent.threadId,
+            threadTitle,
+            agentId: sent.agentId,
+            settlementStatus: "queued",
+            settledAt: null,
+          });
           results.push(rec);
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
+          const threadId = sent?.threadId ?? null;
+          const threadTitle = threadId
+            ? (this.memoryStore.getThread(threadId)?.title ?? null)
+            : null;
+          const agentId = sent?.agentId ?? null;
           const rec: BotTriggerRunRecord = {
             runId,
             botId: bot.id,
             source: "schedule",
             triggerId: schedule.id,
             status: "failed",
-            summary: errMsg.slice(0, 240),
+            summary: formatSettledTriggerRunSummary(activeSchedule.name, "failed", errMsg),
             createdAt: nowIso,
           };
-          this.memoryStore.recordTriggerRun(rec);
+          this.memoryStore.recordTriggerRun(rec, {
+            threadId,
+            threadTitle,
+            agentId,
+            settlementStatus: "failed",
+            settledAt: nowIso,
+          });
           await this.botRuntime
             .settleScheduledRun({
               runId,
@@ -555,6 +561,10 @@ export class BotScheduler {
               source: "schedule",
               status: "failed",
               errorMessage: errMsg,
+              threadId,
+              threadTitle,
+              agentId,
+              alreadyPersisted: true,
               nowMs,
             })
             .catch(() => {});

@@ -3349,17 +3349,21 @@ export default function contribute(
           errorMessage: outcomeErrorMessage,
           paseo: context.paseo,
         });
-        await botRuntime.handleScheduledRunTurnAfter({
-          botId: managedBot.id,
-          botAgentId: agent.id,
-          threadId: activeThreadId,
-          workspaceId: agent.workspaceId ?? null,
-          outcomeKind,
-          stopKind: classification.stopKind,
-          asksUser: classification.asksUser,
-          resultSummary: artifacts.assistantText || artifacts.resultSummary,
-          errorMessage: outcomeErrorMessage,
-        });
+        try {
+          await botRuntime.handleScheduledRunTurnAfter({
+            botId: managedBot.id,
+            botAgentId: agent.id,
+            threadId: activeThreadId,
+            outcomeKind,
+            stopKind: classification.stopKind,
+            asksUser: classification.asksUser,
+            promptText: artifacts.promptExtractText ?? artifacts.promptPreview,
+            resultSummary: artifacts.assistantText || artifacts.resultSummary,
+            errorMessage: outcomeErrorMessage,
+          });
+        } catch (error) {
+          console.error("[TeamCollab] Failed to settle scheduled run after turn:", error);
+        }
       }
       void botScheduler.evaluatePostTurnBudget(managedBot.id).catch(() => {});
     }

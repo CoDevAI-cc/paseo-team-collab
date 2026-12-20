@@ -10,6 +10,7 @@ import {
   BotMemoryStore,
   type BotAttachedMcpSummary,
   type BotMemoryAccessContext,
+  type BotTrackedTriggerRunRow,
 } from "./bot-memory.js";
 import { probeMcpServer, type ProviderMcpServerConfig } from "./bot-mcp-probe.js";
 import type { BotNotifier } from "./bot-notifier.js";
@@ -17,7 +18,7 @@ import type { BotScheduler } from "./bot-scheduler.js";
 import { resolveBotSkills } from "./bot-skills.js";
 import { createBotTaskTools } from "./bot-task-tools.js";
 import type { BotTaskService } from "./bot-task-service.js";
-import { createBotBuiltinTools } from "./bot-tools.js";
+import { assertValidScheduleNotifyMemberIds, createBotBuiltinTools } from "./bot-tools.js";
 import type {
   AddWorkspaceHandoffAnnotationInput,
   AddWorkspaceHandoffAnnotationOutput,
@@ -29,7 +30,7 @@ import type { UsageLedger } from "./usage-ledger.js";
 
 type PaseoApi = PluginHookContext["paseo"];
 import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
-import { redactSecrets } from "../shared/turn-classifier.js";
+import { redactSecrets, truncateCodePoints } from "../shared/turn-classifier.js";
 import {
   BOT_ID_PATTERN,
   canMemberEditBot,
@@ -138,6 +139,20 @@ export type ScheduledRunSettlementStatus =
   | "waiting_permission"
   | "canceled";
 
+const SCHEDULE_RUN_ACTIVE_WINDOW_MS = 24 * 60 * 60_000;
+
+export function formatSettledTriggerRunSummary(
+  scheduleName: string,
+  status: ScheduledRunSettlementStatus,
+  detail?: string | null,
+): string {
+  const cleaned = detail ? redactSecrets(detail).replace(/\s+/g, " ").trim() : "";
+  const prefix = `Scheduled run '${scheduleName}' · ${status}`;
+  return cleaned
+    ? truncateCodePoints(`${prefix}: ${cleaned}`, 400)
+    : truncateCodePoints(prefix, 400);
+}
+
 function formatScheduledRunStatusLabel(status: ScheduledRunSettlementStatus): string {
   switch (status) {
     case "completed":
@@ -153,30 +168,79 @@ function formatScheduledRunStatusLabel(status: ScheduledRunSettlementStatus): st
   }
 }
 
+function truncateWithEllipsis(text: string, maxCodePoints: number, maxUtf16Units: number): string {
+  if (maxCodePoints <= 0 || maxUtf16Units <= 0) {
+    return "";
+  }
+  const chars = Array.from(text);
+  if (chars.length <= maxCodePoints && text.length <= maxUtf16Units) {
+    return text;
+  }
+  const ellipsis = "...";
+  if (maxCodePoints <= ellipsis.length || maxUtf16Units <= ellipsis.length) {
+    const out: string[] = [];
+    let units = 0;
+    for (const ch of chars) {
+      if (out.length >= maxCodePoints || units + ch.length > maxUtf16Units) break;
+      out.push(ch);
+      units += ch.length;
+    }
+    return out.join("");
+  }
+  const out: string[] = [];
+  let units = 0;
+  const limitCp = maxCodePoints - ellipsis.length;
+  const limitUnits = maxUtf16Units - ellipsis.length;
+  for (const ch of chars) {
+    if (out.length >= limitCp || units + ch.length > limitUnits) break;
+    out.push(ch);
+    units += ch.length;
+  }
+  return `${out.join("")}${ellipsis}`;
+}
+
 function buildScheduledRunNotificationBody(params: {
   rawSummary?: string | null;
   fallbackLabel: string;
   threadTitle?: string | null;
   threadId?: string | null;
+  targetMemberIds: readonly string[];
 }): string {
-  const cleaned = params.rawSummary
-    ? redactSecrets(params.rawSummary).replace(/\s+/g, " ").trim()
-    : "";
-  let summary = params.fallbackLabel;
-  if (cleaned) {
-    summary = cleaned.length > 300 ? `${cleaned.slice(0, 297)}...` : cleaned;
-  }
+  const targetPrefixLen =
+    params.targetMemberIds.length > 0
+      ? params.targetMemberIds.map((id) => `@${id}`).join(" ").length + 3
+      : 0;
+  const bodyBudget = Math.max(0, 400 - targetPrefixLen);
+
   const threadTitle = params.threadTitle?.trim() || "";
   const threadId = params.threadId?.trim() || "";
   let threadRef = "";
   if (threadTitle && threadId) {
-    threadRef = `线程：${threadTitle} (${threadId})`;
+    threadRef = `Thread: ${threadTitle} (${threadId})`;
   } else if (threadTitle) {
-    threadRef = `线程：${threadTitle}`;
+    threadRef = `Thread: ${threadTitle}`;
   } else if (threadId) {
-    threadRef = `线程：${threadId}`;
+    threadRef = `Thread: ${threadId}`;
   }
-  return threadRef ? `${summary}\n${threadRef}` : summary;
+  if (threadRef.length > bodyBudget) {
+    threadRef = truncateWithEllipsis(threadRef, bodyBudget, bodyBudget);
+  }
+
+  const tailCost = threadRef ? threadRef.length + 1 : 0;
+  const summaryUtf16Budget = Math.max(0, bodyBudget - tailCost);
+  const summaryCodePointBudget = Math.min(300, summaryUtf16Budget);
+  const cleaned = params.rawSummary
+    ? redactSecrets(params.rawSummary).replace(/\s+/g, " ").trim()
+    : "";
+  const summary = truncateWithEllipsis(
+    cleaned || params.fallbackLabel,
+    summaryCodePointBudget,
+    summaryUtf16Budget,
+  );
+  if (!threadRef) {
+    return summary;
+  }
+  return summary ? `${summary}\n${threadRef}` : threadRef;
 }
 
 export interface BotRuntimeOptions {
@@ -480,8 +544,15 @@ export class BotRuntime {
   }
 
   private assertValidSchedules(
-    schedules?: ReadonlyArray<{ id: string; kind: string; cronExpr?: string; timezone?: string }>,
+    schedules?: ReadonlyArray<{
+      id: string;
+      kind: string;
+      cronExpr?: string;
+      timezone?: string;
+      notifyMemberIds?: readonly string[];
+    }>,
   ): void {
+    const roster = this.getRosterMembers();
     for (const sched of schedules ?? []) {
       if (sched.kind === "cron") {
         const expr = sched.cronExpr?.trim() ?? "";
@@ -497,6 +568,7 @@ export class BotRuntime {
           );
         }
       }
+      assertValidScheduleNotifyMemberIds(sched.notifyMemberIds, roster, sched.id);
     }
   }
 
@@ -3609,7 +3681,7 @@ export class BotRuntime {
     threadId?: string | null;
     threadTitle?: string | null;
     agentId?: string | null;
-    workspaceId?: string | null;
+    alreadyPersisted?: boolean;
     nowMs?: number;
   }): Promise<{ notified: boolean }> {
     if (params.source !== "schedule" || !params.runId.trim()) {
@@ -3618,82 +3690,124 @@ export class BotRuntime {
     const nowMs = params.nowMs ?? Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const isTerminal = params.status !== "waiting_permission";
-    const existingRun = this.memoryStore.getScheduleRunExecution(params.runId);
+    const existingRun = this.memoryStore.getTriggerRunTracking(params.runId);
     const bot = this.botStore.getBot(params.botId);
     const schedule = bot?.schedules.find((s) => s.id === params.scheduleId);
-    const scheduleName =
-      schedule?.name?.trim() ||
-      params.scheduleName?.trim() ||
-      existingRun?.scheduleName ||
-      params.scheduleId;
-    const resolvedThreadId = params.threadId?.trim() || existingRun?.threadId || null;
+    const scheduleName = schedule?.name?.trim() || params.scheduleName?.trim() || params.scheduleId;
+    let resolvedThreadId = params.threadId?.trim() || existingRun?.threadId || null;
+    if (!resolvedThreadId && (schedule?.threadMode ?? "dedicated") === "dedicated") {
+      const deterministicId = computeDedicatedScheduleThreadId(params.botId, params.scheduleId);
+      resolvedThreadId = this.memoryStore.getThread(deterministicId)?.threadId ?? null;
+    }
     const thread = resolvedThreadId ? this.memoryStore.getThread(resolvedThreadId) : null;
     const resolvedThreadTitle =
       params.threadTitle?.trim() || thread?.title?.trim() || existingRun?.threadTitle || null;
     const resolvedAgentId =
       params.agentId?.trim() || existingRun?.agentId || thread?.agentId || null;
-    const rawWs = params.workspaceId?.trim() ?? "";
-    const resolvedWorkspaceId = rawWs && !rawWs.startsWith("bot:") ? rawWs : null;
+    const rawSummary =
+      params.status === "failed"
+        ? params.errorMessage?.trim() || params.resultSummary?.trim() || null
+        : params.resultSummary?.trim() || params.errorMessage?.trim() || null;
+    const settledSummary = formatSettledTriggerRunSummary(scheduleName, params.status, rawSummary);
 
-    this.memoryStore.recordScheduleRunExecution({
-      runId: params.runId,
-      botId: params.botId,
-      scheduleId: params.scheduleId,
-      scheduleName,
-      source: params.source,
-      threadId: resolvedThreadId,
-      threadTitle: resolvedThreadTitle,
-      agentId: resolvedAgentId,
-      status: params.status,
-      createdAt: existingRun?.createdAt ?? nowIso,
-      updatedAt: nowIso,
-      settledAt: isTerminal ? nowIso : null,
-    });
-    this.memoryStore.updateScheduleRunStatus(params.runId, {
-      status: params.status,
-      threadId: resolvedThreadId,
-      threadTitle: resolvedThreadTitle,
-      agentId: resolvedAgentId,
-      ...(isTerminal ? { settledAt: nowIso } : {}),
-      updatedAt: nowIso,
-    });
+    if (!params.alreadyPersisted) {
+      if (!existingRun) {
+        this.memoryStore.recordTriggerRun(
+          {
+            runId: params.runId,
+            botId: params.botId,
+            source: params.source,
+            triggerId: params.scheduleId,
+            status: params.status === "failed" ? "failed" : "queued",
+            summary: settledSummary,
+            createdAt: nowIso,
+          },
+          {
+            threadId: resolvedThreadId,
+            threadTitle: resolvedThreadTitle,
+            agentId: resolvedAgentId,
+            settlementStatus: params.status,
+            settledAt: isTerminal ? nowIso : null,
+          },
+        );
+      } else {
+        const updated = this.memoryStore.updateTriggerRunSettlement(params.runId, {
+          settlementStatus: params.status,
+          summary: settledSummary,
+          threadId: resolvedThreadId,
+          threadTitle: resolvedThreadTitle,
+          agentId: resolvedAgentId,
+          ...(isTerminal ? { settledAt: nowIso } : {}),
+        });
+        if (!updated) {
+          return { notified: false };
+        }
+      }
+    }
+
+    if (!isTerminal) {
+      return { notified: false };
+    }
 
     if (!bot || !schedule || !this.botNotifier) {
       return { notified: false };
     }
+    const enabledRosterIds = new Set(
+      this.getRosterMembers()
+        .filter((m) => m.enabled !== false)
+        .map((m) => m.id.trim())
+        .filter((id) => id.length > 0),
+    );
     const targetMemberIds = Array.from(
       new Set(
-        (schedule.notifyMemberIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0),
+        (schedule.notifyMemberIds ?? [])
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0 && enabledRosterIds.has(id)),
       ),
     ).slice(0, 20);
     if (targetMemberIds.length === 0) {
       return { notified: false };
     }
-    if (!this.memoryStore.claimScheduleRunNotification(params.runId, nowIso)) {
+    if (!this.memoryStore.claimTriggerRunNotification(params.runId, nowIso)) {
       return { notified: false };
     }
 
     const statusLabel = formatScheduledRunStatusLabel(params.status);
-    const title = `「${scheduleName}」${bot.name} · ${statusLabel}`.slice(0, 120);
+    const title = truncateCodePoints(`「${scheduleName}」 · ${statusLabel}`, 120);
     const body = buildScheduledRunNotificationBody({
-      rawSummary: params.resultSummary?.trim() || params.errorMessage?.trim() || null,
+      rawSummary,
       fallbackLabel: statusLabel,
       threadTitle: resolvedThreadTitle,
       threadId: resolvedThreadId,
+      targetMemberIds,
     });
     const severity = schedule.notifySeverity ?? "info";
 
-    const res = await this.botNotifier.notifyTeammates({
-      bot,
-      hostId: this.getHostId(),
-      title,
-      body,
-      severity,
-      targetMemberIds,
-      threadId: resolvedThreadId,
-      workspaceId: resolvedWorkspaceId,
-      agentId: resolvedAgentId,
-    });
+    let inAppSent = false;
+    let webhookCount = 0;
+    try {
+      const res = await this.botNotifier.notifyTeammates({
+        bot,
+        hostId: this.getHostId(),
+        title,
+        body,
+        severity,
+        targetMemberIds,
+        threadId: resolvedThreadId,
+      });
+      inAppSent = res.inAppSent;
+      webhookCount = res.webhookResults.length;
+      if (!inAppSent) {
+        console.warn(
+          `[TeamCollab] Scheduled run '${params.runId}' notification was not delivered in-app.`,
+        );
+      }
+    } catch (error) {
+      console.error(
+        `[TeamCollab] Failed to deliver scheduled run '${params.runId}' notification:`,
+        error,
+      );
+    }
     try {
       this.usageLedger?.recordAuditEvent({
         timestamp: nowIso,
@@ -3703,8 +3817,6 @@ export class BotRuntime {
         actorSource: "system",
         actorId: `bot:${bot.id}`,
         actorName: bot.name,
-        workspaceId: resolvedWorkspaceId,
-        agentId: resolvedAgentId,
         summary: `Scheduled run '${params.runId}' (${scheduleName}) notified teammates: ${statusLabel}`,
         detail: JSON.stringify({
           runId: params.runId,
@@ -3712,34 +3824,67 @@ export class BotRuntime {
           status: params.status,
           severity,
           targetMemberIds,
-          inAppSent: res.inAppSent,
-          webhookCount: res.webhookResults.length,
+          inAppSent,
+          webhookCount,
         }),
       });
     } catch {
       // Ignore audit persistence failure
     }
-    return { notified: true };
+    return { notified: inAppSent };
   }
 
   async handleScheduledRunTurnAfter(params: {
     botId?: string | null;
     botAgentId: string;
     threadId?: string | null;
-    workspaceId?: string | null;
     outcomeKind: string;
     stopKind: string;
     asksUser: boolean;
+    promptText?: string | null;
     resultSummary?: string | null;
     errorMessage?: string | null;
     nowMs?: number;
   }): Promise<{ settledRunId: string | null; notified: boolean }> {
-    const active =
-      this.memoryStore.getOldestActiveScheduleRunByAgentId(params.botAgentId) ??
-      (params.threadId
-        ? this.memoryStore.getOldestActiveScheduleRunByThreadId(params.threadId)
-        : null);
-    if (!active) {
+    const trimmedPrompt = typeof params.promptText === "string" ? params.promptText.trim() : "";
+    if (!trimmedPrompt) {
+      return { settledRunId: null, notified: false };
+    }
+    const nowMs = params.nowMs ?? Date.now();
+    const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
+    const candidates: BotTrackedTriggerRunRow[] = [];
+    const seenRunIds = new Set<string>();
+    const addCandidates = (rows: readonly BotTrackedTriggerRunRow[]) => {
+      for (const row of rows) {
+        if (!seenRunIds.has(row.runId)) {
+          seenRunIds.add(row.runId);
+          candidates.push(row);
+        }
+      }
+    };
+    const trimmedThreadId = params.threadId?.trim() || "";
+    if (trimmedThreadId) {
+      addCandidates(this.memoryStore.listActiveScheduleRunsByThreadId(trimmedThreadId, sinceIso));
+    }
+    addCandidates(this.memoryStore.listActiveScheduleRunsByAgentId(params.botAgentId, sinceIso));
+
+    let matched: BotTrackedTriggerRunRow | null = null;
+    let matchedScheduleName: string | null = null;
+    for (const candidate of candidates) {
+      if (!candidate.triggerId) {
+        continue;
+      }
+      const schedule = this.botStore
+        .getBot(candidate.botId)
+        ?.schedules.find((s) => s.id === candidate.triggerId);
+      const name = schedule?.name?.trim() ?? "";
+      if (name && trimmedPrompt.startsWith(`[Scheduled: ${name}]`)) {
+        matched = candidate;
+        matchedScheduleName = name;
+        break;
+      }
+    }
+    if (!matched || !matched.triggerId) {
       return { settledRunId: null, notified: false };
     }
     let status: ScheduledRunSettlementStatus = "failed";
@@ -3751,37 +3896,37 @@ export class BotRuntime {
       status = "canceled";
     }
     const res = await this.settleScheduledRun({
-      runId: active.runId,
-      botId: active.botId,
-      scheduleId: active.scheduleId,
-      scheduleName: active.scheduleName,
-      source: active.source,
+      runId: matched.runId,
+      botId: matched.botId,
+      scheduleId: matched.triggerId,
+      scheduleName: matchedScheduleName,
+      source: matched.source,
       status,
       resultSummary: params.resultSummary,
       errorMessage: params.errorMessage,
-      threadId: params.threadId ?? active.threadId,
-      threadTitle: active.threadTitle,
+      threadId: trimmedThreadId || matched.threadId,
+      threadTitle: matched.threadTitle,
       agentId: params.botAgentId,
-      workspaceId: params.workspaceId ?? null,
-      nowMs: params.nowMs,
+      nowMs,
     });
-    return { settledRunId: active.runId, notified: res.notified };
+    return { settledRunId: matched.runId, notified: res.notified };
   }
 
   async handleScheduledRunPermissionRequested(
     botAgentId: string,
     summary?: string | null,
-    nowMs?: number,
+    nowMs: number = Date.now(),
   ): Promise<{ settledRunId: string | null; notified: boolean }> {
-    const active = this.memoryStore.getOldestActiveScheduleRunByAgentId(botAgentId);
-    if (!active) {
+    const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
+    const active =
+      this.memoryStore.listActiveScheduleRunsByAgentId(botAgentId, sinceIso)[0] ?? null;
+    if (!active || !active.triggerId) {
       return { settledRunId: null, notified: false };
     }
     const res = await this.settleScheduledRun({
       runId: active.runId,
       botId: active.botId,
-      scheduleId: active.scheduleId,
-      scheduleName: active.scheduleName,
+      scheduleId: active.triggerId,
       source: active.source,
       status: "waiting_permission",
       resultSummary: summary ?? "Scheduled run is waiting for permission approval.",
@@ -3793,14 +3938,20 @@ export class BotRuntime {
     return { settledRunId: active.runId, notified: res.notified };
   }
 
-  async handleScheduledRunAgentClosedOrArchived(botAgentId: string, nowMs?: number): Promise<void> {
-    const activeRuns = this.memoryStore.listActiveScheduleRunsByAgentId(botAgentId);
+  async handleScheduledRunAgentClosedOrArchived(
+    botAgentId: string,
+    nowMs: number = Date.now(),
+  ): Promise<void> {
+    const sinceIso = new Date(nowMs - SCHEDULE_RUN_ACTIVE_WINDOW_MS).toISOString();
+    const activeRuns = this.memoryStore.listActiveScheduleRunsByAgentId(botAgentId, sinceIso);
     for (const run of activeRuns) {
+      if (!run.triggerId) {
+        continue;
+      }
       await this.settleScheduledRun({
         runId: run.runId,
         botId: run.botId,
-        scheduleId: run.scheduleId,
-        scheduleName: run.scheduleName,
+        scheduleId: run.triggerId,
         source: run.source,
         status: "failed",
         errorMessage: "Bot agent closed or archived before scheduled run completed.",
