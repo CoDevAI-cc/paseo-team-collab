@@ -110,12 +110,26 @@
 - **个人与团队作用域隔离**：
   - **个人 Bot（`personal`）**：仅创建者（`ownerMemberId`）可见并对话，用量归属该成员。
   - **团队 Bot（`team`）**：支持全宿主机或按 `teamSlug` 限定团队可见；共享主会话发言自动标注 `[from @memberId]`，修改配置与触发器仅限创建者与 `maintainerMemberIds`。
-- **五层认知资产、双模记忆与 MCP 注册表**：
-  - 将 Bot 配置拆分为五层正交资产：`SOUL.md`（人设、语气与边界）、`AGENTS.md`（作业规程、启动例程与协作/工具规则）、继承的成员/团队画像与可选局部补充 `USER.md`、只读 `knowledge/*.md`（含 `when_to_use` 索引），以及基于 SQLite FTS5 的分层记忆 `MEMORY.md` + `memory/{daily,topics,private}`（提供 `bot_memory_read` / `bot_memory_write` / `bot_memory_search`）。
+- **七层认知资产分界、双模记忆与 MCP 注册表**：
+  - 将 Bot 配置拆分为七层正交资产（共享画像与 `USER.md` 局部补充、分层记忆、`SOUL.md`、`AGENTS.md`、私有技能与只读知识库）：
+
+    | 层                                  | 存储                                                   | 作用域             | 谁能改                                                    | 自动优化 | 存什么（正例）                                         | 反例（不放这里）                                     |
+    | :---------------------------------- | :----------------------------------------------------- | :----------------- | :-------------------------------------------------------- | :------- | :----------------------------------------------------- | :--------------------------------------------------- |
+    | 共享画像（成员/团队）               | `profiles/members/<id>.md`、`profiles/teams/<slug>.md` | 跨 Bot 共享        | 仅本人/团队成员在 UI 手动                                 | 禁止提案 | owner 身份、时区、语言、决策与协作偏好、交付基线       | Bot 人设、操作规程、会话事实                         |
+    | `USER.md`（`user_override`）        | `<bot>/USER.md`                                        | 单 Bot 私有        | 本人手动 + `bot_propose_evolution target='user_override'` | 支持     | 仅本 Bot 对共享画像的私有补充/覆写                     | 重复共享画像已有事实；Bot 自身规程                   |
+    | `MEMORY.md`（+ `daily` / `topics`） | `<bot>/MEMORY.md`、`memory/*.md`                       | 单 Bot             | 本人手动 + `bot_memory_write` 直写（免审批）              | 自动直写 | 活跃上下文、项目快照、偏好去重合并、每日/专题日志      | 静态规则（升 soul/agents）；稳定参考（升 knowledge） |
+    | `SOUL.md`（`soul`）                 | `<bot>/SOUL.md`                                        | 单 Bot             | 手动 + `target='soul'`                                    | 支持     | 角色身份、沟通风格、价值观、判断立场、红线             | 启动例程、工具清单、SOP、会话事实、owner 事实        |
+    | `AGENTS.md`（`agents`）             | `<bot>/AGENTS.md`                                      | 单 Bot             | 手动 + `target='agents'`                                  | 支持     | 启动例程、协作/委派协议、工具约定、验证门禁、输出格式  | 人设、owner 事实、静态参考、单类任务 SOP             |
+    | `private_skill`                     | `<bot>/skills/<id>/SKILL.md` + `references/*.md`       | 单 Bot             | 手动 + `target='private_skill'`                           | 支持     | 可复用多步 SOP / playbook                              | 一次性任务步骤；全局政策；静态事实                   |
+    | `knowledge`                         | `<bot>/knowledge/<slug>.md`                            | 单 Bot（按需加载） | 手动 + `target='knowledge'`                               | 打通触发 | 稳定只读参考：架构事实、运行手册、表结构/命令/路径速查 | 易变日志（`memory/`）；人设/规程                     |
+
   - 支持 `local` / `mcp`（外部 Memory MCP）/ `hybrid` 三种记忆模式；宿主机共享 MCP 模板的敏感密钥隔离存入 `secrets.json`（`botSecrets`），绝不明文下发给客户端。
-- **五层 AI 文本优化与定期进化机制**：
+
+- **一句话建 Bot（MVP）**：
+  - 在新建 Bot 弹窗（创建模式）中，`SOUL.md` 上方提供「一句话描述这个 Bot」输入框与「生成 SOUL 与 AGENTS」按钮。点击后并发生成 `SOUL.md` 与 `AGENTS.md` 草稿，自动展开作业规程区并标注「AI 草稿」徽标；任一草稿生成失败时保留对应原内容并提示错误。该入口仅生成草稿，不自动创建，也不修改 provider/model、MCP 或 `USER.md`，原有逐项 `Agent 优化` 按钮保留不变。
+- **跨层 AI 文本优化与定期进化（v4）**：
   - **跨层感知 AI 文本优化（`AgentTextAssist`）**：优化 `SOUL.md`、`AGENTS.md`、共享/局部画像（通过 `profileTarget` 区分共享画像与 `USER.md` 局部覆写 `bot_user_override`）、`knowledge/*.md`、`MEMORY.md`、`memory/*.md`、`SKILL.md` 及定时/事件提示词时，服务端自动注入关联认知层并按层防重复，保持各层职责正交。Bot 编辑器同步内置可折叠的「作业规程 (`AGENTS.md`)」及 AI 优化入口。
-  - **定期复盘（v3）与 4 目标进化提案**：内置 `periodic-learning` 日程（v3）按五层基线审计近期会话，自动合并偏好至 `MEMORY.md`，并通过 `bot_propose_evolution` 将结构化改动精准路由至单一受保护层（`soul` / `agents` / `private_skill` / `knowledge`）提交完整替换 Markdown 待人工确认；服务端拦截与现行文件或默认 `AGENTS.md` 模板一致的空改动，并对相同待审提案自动去重。未修改的旧版默认学习模板会在守护进程启动与调度触发时自动升级（自定义提示词原样保留），也可在工作台「记忆」面板点击「升级进化模板」一键升级；长提案支持「展开全文 / 收起」后再采纳或拒绝。
+  - **定期复盘（v4）与 5 目标进化提案**：内置 `periodic-learning` 日程（v4）先按七步路由顺序分流（共享画像人写禁提案 -> `user_override` -> `MEMORY.md` / `memory/` -> `soul` -> `agents` -> `private_skill` -> `knowledge`），并对 `knowledge` 启用 3 条正向触发规则（同周期 >=2 次重复查证稳定事实、`bot_recent_work_digest` 稳定环境事实、`memory/daily|topics` 中被 >=2 次引用且 30 天未变的段落升级并在原处留指针）。受保护层通过 `bot_propose_evolution` 提交完整替换 Markdown 待人工确认（`user_override` 提案在工作台「设定 -> 画像」子 tab 审批）；服务端拦截空改动与重复待审提案，并硬拒 `scripts/` 与共享 `profiles/`。未修改的 v1/v2/v3 旧版默认学习模板会在守护进程启动与调度触发时自动升级（保留 `enabled` 与自定义提示词），也可在「记忆」面板点击「升级进化模板」一键升级；长提案支持「展开全文 / 收起」。
 - **Skills 挂载、内置工具组与外发 Webhook**：
   - 可一键勾选宿主机 `~/.agents/skills` / `~/.claude/skills` 等目录下的 `SKILL.md` 技能，或在 Bot 目录下的 `skills/<id>/SKILL.md` 编辑私有技能。
   - 按需开启 `orchestration`（工作区/Agent 列表、前台任务派发 `bot_dispatch_agent` 在 `action="create"` 时强制传 `background: false`、交接）、`ops`（实时分诊、用量/审计查询）、`notify`（站内定向推送 + 提示音联动 + **飞书加签 / 钉钉 / 企微 / Slack / 通用 JSON** 外发 Webhook）。
