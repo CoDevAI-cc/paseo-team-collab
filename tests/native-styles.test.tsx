@@ -287,7 +287,11 @@ import { useGroups } from "../client/groups.js";
 import { MoveGroupModal, MoveProjectModal } from "../client/move-project.js";
 import { ProjectMenuModal } from "../client/project-menu.js";
 import { TeamCollabSettingsScreen } from "../client/settings-screen.js";
-import { computeSidebarOverlayBounds, TeamCollabSidebar } from "../client/sidebar-view.js";
+import {
+  computeSidebarOverlayBounds,
+  computeToolbarDropdownTop,
+  TeamCollabSidebar,
+} from "../client/sidebar-view.js";
 import { TriageView } from "../client/triage-view.js";
 import { StatusSpinner } from "../client/ui-primitives.js";
 import { TeamUsageScreen } from "../client/usage-screen.js";
@@ -1730,11 +1734,55 @@ describe("native-safe styles across all client UI surfaces", () => {
         });
       };
 
-      // Open perspective dropdown: verify menu maxWidth/minWidth and bounded ScrollView maxHeight
+      // Open perspective dropdown: verify menu maxWidth/minWidth, bounded ScrollView maxHeight,
+      // and structural overlay layering (backdrop before overlayLayer, overlayLayer as last non-Modal child)
       await pressButtonByLabel((label) =>
         label.startsWith(enMessages.sidebarView.perspectivePickerLabel),
       );
       assertNativeSafeTree(sidebarTree.root, `TeamCollabSidebar[perspective](${platform})`);
+      const backdropNode = sidebarTree.root.find(
+        (n) => (n.props as { testID?: string }).testID === "sidebar-overlay-backdrop",
+      );
+      const overlayNode = sidebarTree.root.find(
+        (n) => (n.props as { testID?: string }).testID === "sidebar-overlay-layer",
+      );
+      expect(overlayNode.parent).toBe(backdropNode.parent);
+      const perspectiveRootChildren = backdropNode.parent!.children.filter(
+        (child): child is ReactTestInstance => typeof child !== "string",
+      );
+      const backdropIdx = perspectiveRootChildren.indexOf(backdropNode);
+      const overlayIdx = perspectiveRootChildren.indexOf(overlayNode);
+      expect(backdropIdx).toBeGreaterThan(-1);
+      expect(overlayIdx).toBe(backdropIdx + 1);
+      const resolveCompName = (node: ReactTestInstance): string => {
+        if (typeof node.type === "function") {
+          return (
+            (node.type as { displayName?: string; name?: string }).displayName ??
+            node.type.name ??
+            ""
+          );
+        }
+        if (node.type && typeof node.type === "object") {
+          const inner = node.type as {
+            displayName?: string;
+            type?: { displayName?: string; name?: string };
+          };
+          return inner.displayName ?? inner.type?.displayName ?? inner.type?.name ?? "";
+        }
+        return String(node.type);
+      };
+      const trailingSiblings = perspectiveRootChildren.slice(overlayIdx + 1);
+      expect(trailingSiblings.length).toBeGreaterThan(0);
+      for (const sibling of trailingSiblings) {
+        expect(resolveCompName(sibling)).toContain("Modal");
+      }
+      for (const node of sidebarTree.root.findAll((n) => typeof n.type !== "string")) {
+        const flat = StyleSheet.flatten((node.props as { style?: unknown }).style as never) as
+          | Record<string, unknown>
+          | undefined;
+        expect(flat?.zIndex).not.toBe(200);
+      }
+
       const perspectiveMenu = sidebarTree.root.find(
         (n) => (n.props as { accessibilityRole?: string }).accessibilityRole === "menu",
       );
@@ -1749,7 +1797,7 @@ describe("native-safe styles across all client UI surfaces", () => {
       ) as Record<string, unknown>;
       expect(perspectiveScrollStyle.maxHeight).toBe(236);
 
-      // Open viewOptions dropdown: single ScrollView bounded by available height
+      // Open viewOptions dropdown: single ScrollView bounded by available height, and sortDirection options work
       await pressButtonByLabel((label) => label.startsWith("View options · "));
       assertNativeSafeTree(sidebarTree.root, `TeamCollabSidebar[viewOptions](${platform})`);
       const viewOptionsMenu = sidebarTree.root.find(
@@ -1761,6 +1809,32 @@ describe("native-safe styles across all client UI surfaces", () => {
         (viewOptionsScrolls[0]!.props as { style?: unknown }).style as never,
       ) as Record<string, unknown>;
       expect(viewOptionsScrollStyle.maxHeight).toBe(236);
+      const descChoice = viewOptionsMenu.find(
+        (n) =>
+          (n.props as { accessibilityRole?: string }).accessibilityRole === "menuitem" &&
+          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+            enMessages.sidebarView.sortDirectionDesc,
+      );
+      await act(async () => {
+        (descChoice.props as { onPress: () => void }).onPress();
+      });
+      expect(getSidebarPreferences().sortDirection).toBe("desc");
+
+      // Re-open perspective dropdown and verify pressing backdrop dismisses it
+      await pressButtonByLabel((label) =>
+        label.startsWith(enMessages.sidebarView.perspectivePickerLabel),
+      );
+      const dismissBackdrop = sidebarTree.root.find(
+        (n) => (n.props as { testID?: string }).testID === "sidebar-overlay-backdrop",
+      );
+      await act(async () => {
+        (dismissBackdrop.props as { onPress: () => void }).onPress();
+      });
+      expect(
+        sidebarTree.root.findAll(
+          (n) => (n.props as { testID?: string }).testID === "sidebar-overlay-layer",
+        ),
+      ).toHaveLength(0);
 
       // Open filter sheet: verify scroll maxHeight and flexShrink: 1 container
       await pressButtonByLabel((label) => label.startsWith(enMessages.sidebarView.moreFilters));
@@ -1787,4 +1861,84 @@ describe("native-safe styles across all client UI surfaces", () => {
       expect(sheetContainerStyle.minHeight).toBe(0);
     },
   );
+
+  it("computes toolbar dropdown root-relative top from trigger measurements with fallback", () => {
+    expect(
+      computeToolbarDropdownTop({
+        triggerRect: { y: 120, height: 26 },
+        rootRect: { y: 80, height: 500 },
+        topChromeHeight: 74,
+        rootHeight: 500,
+      }),
+    ).toBe(70);
+    expect(
+      computeToolbarDropdownTop({
+        triggerRect: null,
+        rootRect: null,
+        topChromeHeight: 74,
+        rootHeight: 500,
+      }),
+    ).toBe(78);
+  });
+
+  it("renders desktop row floating menu inside root overlay layer without zIndex 200 or 1000", async () => {
+    setPlatformOs("web");
+    vi.spyOn(AccessibilityInfo, "isReduceMotionEnabled").mockResolvedValue(false);
+    vi.spyOn(AccessibilityInfo, "addEventListener").mockReturnValue({
+      remove: vi.fn(),
+    } as unknown as ReturnType<typeof AccessibilityInfo.addEventListener>);
+    resetTeamCollabHostRegistry();
+    previewHost.initShowcaseHostRegistry();
+    resetSidebarPreferencesForTests();
+
+    const sidebarTree = await renderAndFlush(
+      <TeamCollabSidebar
+        theme={previewHost.theme}
+        layout={makeLayout("web", false)}
+        active={{ workspace: null, agent: null }}
+        navigation={{
+          openWorkspace: () => {},
+          openAgent: () => {},
+          openTerminal: () => {},
+          openProject: () => {},
+        }}
+        dismiss={() => {}}
+      />,
+    );
+
+    const hoverableRow = sidebarTree.root.findAll(
+      (n) => typeof (n.props as { onPointerEnter?: unknown }).onPointerEnter === "function",
+    )[0]!;
+    await act(async () => {
+      (hoverableRow.props as { onPointerEnter: () => void }).onPointerEnter();
+    });
+
+    const kebabBtn = sidebarTree.root.find(
+      (n) =>
+        n.type === Pressable &&
+        (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+          enMessages.sidebarRow.moreActions,
+    );
+    await act(async () => {
+      (kebabBtn.props as { onPress: () => void }).onPress();
+    });
+
+    const overlayLayer = sidebarTree.root.find(
+      (n) => (n.props as { testID?: string }).testID === "sidebar-overlay-layer",
+    );
+    const menuInOverlay = overlayLayer.find(
+      (n) => (n.props as { accessibilityRole?: string }).accessibilityRole === "menu",
+    );
+    expect(menuInOverlay).toBeDefined();
+
+    for (const node of sidebarTree.root.findAll((n) => typeof n.type !== "string")) {
+      const flat = StyleSheet.flatten((node.props as { style?: unknown }).style as never) as
+        | Record<string, unknown>
+        | undefined;
+      expect(flat?.zIndex).not.toBe(200);
+      expect(flat?.zIndex).not.toBe(1000);
+    }
+
+    resetSidebarPreferencesForTests();
+  });
 });

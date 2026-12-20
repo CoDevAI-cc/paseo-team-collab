@@ -66,7 +66,12 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   };
 });
 
-import { computeFloatingMenuPlacement, SidebarWorkspaceRow } from "../client/sidebar-row.js";
+import {
+  computeFloatingMenuPlacement,
+  computeRowOverlayPlacement,
+  createRowMenuPortalStore,
+  SidebarWorkspaceRow,
+} from "../client/sidebar-row.js";
 
 const MOCK_THEME = {
   colors: {
@@ -703,5 +708,35 @@ describe("SidebarWorkspaceRow status rail and leading indicator priorities", () 
     });
     mounted.push(ownerGroupCompact);
     expect(collectTextContent(ownerGroupCompact.root)).not.toContain("Conductor");
+  });
+
+  it("computes root-relative row overlay placement and publishes/clears via RowMenuPortalStore", () => {
+    const downward = computeRowOverlayPlacement({
+      rowRect: { x: 8, y: 120, width: 264, height: 48 },
+      rootRect: { x: 0, y: 0, width: 280, height: 500 },
+      topChromeHeight: 72,
+    });
+    expect(downward.top).toBe(152);
+    expect(downward.bottom).toBeNull();
+    expect(downward.right).toBe(16);
+    expect(downward.maxHeight).toBe(330);
+
+    const upward = computeRowOverlayPlacement({
+      rowRect: { x: 8, y: 420, width: 264, height: 48 },
+      rootRect: { x: 0, y: 0, width: 280, height: 500 },
+      topChromeHeight: 72,
+    });
+    expect(upward.top).toBeNull();
+    expect(upward.bottom).toBe(84);
+    expect(upward.right).toBe(16);
+
+    const portal = createRowMenuPortalStore();
+    expect(portal.getSnapshot()).toBeNull();
+    portal.publish({ menuKey: "sec:1", node: "menu-node" });
+    expect(portal.getSnapshot()?.menuKey).toBe("sec:1");
+    portal.clear("sec:other");
+    expect(portal.getSnapshot()?.menuKey).toBe("sec:1");
+    portal.clear("sec:1");
+    expect(portal.getSnapshot()).toBeNull();
   });
 });

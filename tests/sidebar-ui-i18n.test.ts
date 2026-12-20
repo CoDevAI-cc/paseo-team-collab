@@ -611,5 +611,9 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     expect(zhCN.botGraph.runtimeStatusWaitingPermission).toBeTruthy();
     expect(en.bots.tasksEmptyActive).toBeTruthy();
     expect(zhCN.bots.tasksEmptyActive).toBeTruthy();
+    expect(en.sidebarView.sortDirectionAsc).toBeTruthy();
+    expect(en.sidebarView.sortDirectionDesc).toBeTruthy();
+    expect(zhCN.sidebarView.sortDirectionAsc).toBeTruthy();
+    expect(zhCN.sidebarView.sortDirectionDesc).toBeTruthy();
   });
 });

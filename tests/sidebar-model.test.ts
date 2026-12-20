@@ -14,6 +14,8 @@ import {
 } from "../shared/contracts.js";
 import {
   applyStoredOrder,
+  buildPinnedSection,
+  buildProjectGroupTree,
   computeMemberTriageCounts,
   computeQuickFilterCounts,
   computeSecondaryAlertCount,
@@ -2265,5 +2267,90 @@ describe("sidebar contracts & pure domain model", () => {
         actingMemberTeams: ["release"],
       }),
     ).toBeNull();
+  });
+
+  it("reverses item order under sortDirection='desc' while keeping sortDirection='asc' identical to default", () => {
+    const alice = makeMemberOwner("alice", "Alice");
+    const wsA = makeItem({
+      workspaceId: "ws_a",
+      title: "Alpha",
+      projectName: "Repo",
+      owner: alice,
+      createdAtMs: 1_000,
+      lastActivityAtMs: 2_000,
+      lastInteractionAtMs: 2_000,
+    });
+    const wsB = makeItem({
+      workspaceId: "ws_b",
+      title: "Beta",
+      projectName: "Repo",
+      owner: alice,
+      createdAtMs: 3_000,
+      lastActivityAtMs: 5_000,
+      lastInteractionAtMs: 5_000,
+    });
+    const wsC = makeItem({
+      workspaceId: "ws_c",
+      title: "Gamma",
+      projectName: "Repo",
+      owner: alice,
+      createdAtMs: 2_000,
+      lastActivityAtMs: 3_500,
+      lastInteractionAtMs: 3_500,
+    });
+    const items = [wsA, wsB, wsC];
+
+    for (const sortBy of ["recent", "name", "newest"] as const) {
+      const defaultOrder = sortSidebarItems(items, sortBy).map((i) => i.workspaceId);
+      const ascOrder = sortSidebarItems(items, sortBy, "asc").map((i) => i.workspaceId);
+      const descOrder = sortSidebarItems(items, sortBy, "desc").map((i) => i.workspaceId);
+      expect(ascOrder).toEqual(defaultOrder);
+      expect(descOrder).toEqual([...defaultOrder].reverse());
+    }
+
+    const groupedAsc = groupSidebarItems({
+      items,
+      groupBy: "owner",
+      sortBy: "name",
+      sortDirection: "asc",
+      actingMemberId: "alice",
+    });
+    const groupedDesc = groupSidebarItems({
+      items,
+      groupBy: "owner",
+      sortBy: "name",
+      sortDirection: "desc",
+      actingMemberId: "alice",
+    });
+    expect(groupedAsc[0]?.items.map((i) => i.workspaceId)).toEqual(["ws_a", "ws_b", "ws_c"]);
+    expect(groupedDesc[0]?.items.map((i) => i.workspaceId)).toEqual(["ws_c", "ws_b", "ws_a"]);
+
+    const pinnedItems = [
+      makeItem({ ...wsA, pinned: true }),
+      makeItem({ ...wsB, pinned: true }),
+      makeItem({ ...wsC, pinned: true }),
+    ];
+    expect(
+      buildPinnedSection(pinnedItems, "recent", undefined, "asc").pinnedSection?.items.map(
+        (i) => i.workspaceId,
+      ),
+    ).toEqual(["ws_b", "ws_c", "ws_a"]);
+    expect(
+      buildPinnedSection(pinnedItems, "recent", undefined, "desc").pinnedSection?.items.map(
+        (i) => i.workspaceId,
+      ),
+    ).toEqual(["ws_a", "ws_c", "ws_b"]);
+
+    const treeDesc = buildProjectGroupTree({
+      items,
+      groupsDoc: { groups: [], membership: {}, projectOrder: [] },
+      sortBy: "newest",
+      sortDirection: "desc",
+    });
+    expect(treeDesc.ungroupedProjects[0]?.items.map((i) => i.workspaceId)).toEqual([
+      "ws_a",
+      "ws_c",
+      "ws_b",
+    ]);
   });
 });
