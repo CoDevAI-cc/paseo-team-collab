@@ -61,8 +61,13 @@ import {
 import { TEAM_BOT_WORKBENCH_SCREEN_ID } from "../client/messages.js";
 import { TASKS_HEADER_BUTTON_ID } from "../client/tasks-header-badge.js";
 import { resetSidebarPreferencesForTests, updateSidebarPreferences } from "../client/web.js";
-import { DEFAULT_TEAM_COLLAB_SETTINGS, teamCollabSidebarSnapshotRpc } from "../shared/contracts.js";
+import {
+  DEFAULT_TEAM_COLLAB_SETTINGS,
+  teamCollabBotsListRpc,
+  teamCollabSidebarSnapshotRpc,
+} from "../shared/contracts.js";
 import { makeBotRuntimeSummary } from "./helpers/bot-fixtures.js";
+import { SAMPLE_BOT_SUMMARY } from "./helpers/rnw-test-utils.js";
 
 type NotificationOpenHandler = Parameters<
   NonNullable<PluginClientContext["onNotificationOpen"]>
@@ -352,5 +357,155 @@ describe("index.client.tsx entry wiring", () => {
       cleanup();
     }
     expect(handles.get("team-collab-owner:ws_alpha")!.remove).toHaveBeenCalledTimes(1);
+  });
+
+  it("excludes hidden bots from /bot slash command and prefers non-hidden bot in open-bots command with all-hidden fallback", async () => {
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+
+    const capturedCommands = new Map<
+      string,
+      { onSelect: (ctx: { openScreen: ReturnType<typeof vi.fn> }) => Promise<void> }
+    >();
+    const capturedSlash = new Map<
+      string,
+      {
+        onSubmit: (ctx: {
+          args: string;
+          workspace: { id: string; name?: string };
+          rpc: ReturnType<typeof vi.fn>;
+        }) => Promise<void>;
+      }
+    >();
+
+    const hiddenBot = {
+      ...SAMPLE_BOT_SUMMARY,
+      hostId: "srv_test",
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id: "hidden-bg",
+        name: "Hidden BG",
+        shortName: "hbg",
+        hidden: true,
+      },
+    };
+    const visibleBot = {
+      ...SAMPLE_BOT_SUMMARY,
+      hostId: "srv_test",
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id: "visible-fg",
+        name: "Visible FG",
+        shortName: "vfg",
+        hidden: false,
+      },
+    };
+    let rpcBots = [hiddenBot, visibleBot];
+
+    const openScreenSpy = vi.fn();
+    const rpcSpy = vi.fn(async (contract: { name?: string }) => {
+      if (contract.name === teamCollabSidebarSnapshotRpc.name) {
+        return {
+          hostId: "srv_test",
+          members: [],
+          policies: {
+            enforceWorktreeOnCreate: DEFAULT_TEAM_COLLAB_SETTINGS.enforceWorktreeOnCreate,
+            blockUnclaimedGitCommitPush: DEFAULT_TEAM_COLLAB_SETTINGS.blockUnclaimedGitCommitPush,
+            allowSharedLocalCheckoutCommit:
+              DEFAULT_TEAM_COLLAB_SETTINGS.allowSharedLocalCheckoutCommit,
+            retentionDays: DEFAULT_TEAM_COLLAB_SETTINGS.retentionDays,
+          },
+          memberToday: [],
+          workspaceUsage: [],
+          workspaceGuards: [],
+          labelColors: [],
+          savedViews: [],
+        };
+      }
+      if (contract.name === teamCollabBotsListRpc.name) {
+        return { hostId: "srv_test", bots: rpcBots };
+      }
+      if (contract.name?.startsWith("settings.")) {
+        return { status: "missing" };
+      }
+      return {};
+    });
+
+    const mockClient = {
+      rpc: rpcSpy,
+      openScreen: openScreenSpy,
+      openSettings: vi.fn(),
+      openPanel: vi.fn(),
+      addCommandCenterItem: vi.fn((item: { id: string; onSelect: never }) => {
+        capturedCommands.set(item.id, item);
+        return () => {};
+      }),
+      addSlashCommand: vi.fn((cmd: { name: string; onSubmit: never }) => {
+        capturedSlash.set(cmd.name, cmd);
+        return () => {};
+      }),
+    } as unknown as PluginClientContext;
+
+    const cleanup = contributeClient(mockClient);
+    try {
+      await vi.waitFor(() => {
+        expect(getTeamCollabHostEntry("srv_test")).toBeDefined();
+      });
+
+      const botSlash = capturedSlash.get("bot")!;
+      const openBotsCmd = capturedCommands.get("team-collab-open-bots")!;
+
+      // 1. /bot "" opens first visible bot (skips hiddenBot at index 0)
+      await botSlash.onSubmit({
+        args: "",
+        workspace: { id: "ws_1", name: "Demo" },
+        rpc: rpcSpy,
+      });
+      expect(openScreenSpy).toHaveBeenLastCalledWith({
+        screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+        params: { hostId: "srv_test", botId: "visible-fg" },
+      });
+
+      // 2. /bot list also opens first visible bot
+      await botSlash.onSubmit({
+        args: "list",
+        workspace: { id: "ws_1", name: "Demo" },
+        rpc: rpcSpy,
+      });
+      expect(openScreenSpy).toHaveBeenLastCalledWith({
+        screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+        params: { hostId: "srv_test", botId: "visible-fg" },
+      });
+
+      // 3. /bot hbg (query targeting hidden bot) does NOT open hidden bot
+      openScreenSpy.mockClear();
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      await botSlash.onSubmit({
+        args: "hbg",
+        workspace: { id: "ws_1", name: "Demo" },
+        rpc: rpcSpy,
+      });
+      expect(openScreenSpy).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("not found"));
+
+      // 4. open-bots command prefers visible-fg over hidden-bg
+      const cmdOpenSpy = vi.fn();
+      await openBotsCmd.onSelect({ openScreen: cmdOpenSpy });
+      expect(cmdOpenSpy).toHaveBeenCalledWith({
+        screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+        params: { hostId: "srv_test", botId: "visible-fg" },
+      });
+
+      // 5. When all bots are hidden, open-bots falls back to first hidden bot
+      rpcBots = [hiddenBot];
+      cmdOpenSpy.mockClear();
+      await openBotsCmd.onSelect({ openScreen: cmdOpenSpy });
+      expect(cmdOpenSpy).toHaveBeenCalledWith({
+        screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
+        params: { hostId: "srv_test", botId: "hidden-bg" },
+      });
+    } finally {
+      cleanup();
+    }
   });
 });

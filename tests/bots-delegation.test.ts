@@ -4132,4 +4132,102 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       localCoordinator.dispose();
     }
   });
+
+  it("exposes hidden bots and hidden field in team_bot_list and still delegates to hidden bots", async () => {
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "bg-attached",
+        name: "BG Attached",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        hidden: true,
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "bg-unattached",
+        name: "BG Unattached",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        hidden: true,
+      },
+      harness.paseo,
+    );
+    await runtime.createBot(
+      {
+        id: "caller-chief",
+        name: "Caller Chief",
+        templateId: "conductor",
+        scope: "personal",
+        actorMemberId: "jerry",
+        isPrimaryPersonalBot: true,
+        allowedDelegateBotIds: ["bg-attached"],
+      },
+      harness.paseo,
+    );
+
+    const humanCaller: MockAgentState = {
+      id: "ag_human_hidden_list",
+      workspaceId: "ws_1",
+      cwd: "/tmp/ws_1",
+      title: "Human Hidden List Caller",
+      status: "running",
+      labels: { owner: "jerry" },
+      metadata: {
+        "team-collab.owner": {
+          id: "jerry",
+          name: "Jerry",
+          email: "jerry@acme.example",
+          kind: "member",
+          assignedAt: "2026-12-15T00:00:00.000Z",
+        },
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["bg-attached"],
+      },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(humanCaller);
+    const openHuman = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: humanCaller.id,
+          workspaceId: humanCaller.workspaceId,
+          cwd: humanCaller.cwd,
+          reason: "create",
+          purpose: "interactive",
+          title: humanCaller.title,
+          background: false,
+          labels: humanCaller.labels,
+          metadata: humanCaller.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo, signal: new AbortController().signal } as never,
+    );
+    const listTool = openHuman!.tools!.find((t) => t.name === "team_bot_list")!;
+    const delegateTool = openHuman!.tools!.find((t) => t.name === "team_bot_delegate")!;
+    const listRes = await listTool.execute(
+      {},
+      makeToolContext(humanCaller, harness.paseo) as never,
+    );
+    const struct = listRes.structuredContent as {
+      bots: Array<{ id: string; hidden: boolean }>;
+      availableUnattachedBots: Array<{ id: string; hidden: boolean }>;
+    };
+    expect(struct.bots.find((b) => b.id === "bg-attached")?.hidden).toBe(true);
+    expect(struct.availableUnattachedBots.find((b) => b.id === "bg-unattached")?.hidden).toBe(true);
+    expect(listRes.text).toContain("hidden=true");
+
+    const delRes = await delegateTool.execute(
+      { botId: "bg-attached", task: "Run background check", mode: "async" },
+      makeToolContext(humanCaller, harness.paseo) as never,
+    );
+    expect(delRes.isError).not.toBe(true);
+  });
 });

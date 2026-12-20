@@ -3850,4 +3850,119 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       resetSidebarPreferencesForTests();
     }
   });
+
+  it("shows hidden bot banner in BotWorkbenchScreen, unhides via updateBot(hidden=false), and hides action for read-only viewers", async () => {
+    resetSidebarPreferencesForTests();
+    let currentBotHidden = true;
+    const updateCalls: Array<Record<string, unknown>> = [];
+    const makeSummary = (hidden: boolean, canEdit: boolean): BotRuntimeSummary => ({
+      ...SAMPLE_BOT_SUMMARY,
+      canEdit,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id: "bg-wb-bot",
+        name: "BG Workbench Bot",
+        scope: "team",
+        hidden,
+      },
+    });
+    let canEditMode = true;
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => ({ found: true, summary: makeSummary(currentBotHidden, canEditMode) }),
+      readBotBrain: async () => ({
+        bot: makeSummary(currentBotHidden, canEditMode).bot,
+        hostId: "m4",
+        canEdit: canEditMode,
+        soulMarkdown: "# Soul",
+        coreMemoryMarkdown: "",
+        coreMemoryBytes: 0,
+        memoryDocs: [],
+        mcpTemplates: [],
+        configuredSecretKeys: [],
+        threads: SAMPLE_BOT_SUMMARY.threads,
+        archivedThreads: [],
+        evolutionProposals: [],
+        skills: [],
+        recentRuns: [],
+      }),
+      updateBot: async (input) => {
+        updateCalls.push(input as unknown as Record<string, unknown>);
+        if (input.hidden !== undefined) {
+          currentBotHidden = Boolean(input.hidden);
+        }
+        return { ok: true, summary: makeSummary(currentBotHidden, canEditMode) };
+      },
+    });
+
+    let wbRenderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: false, width: 1280, height: 800, platform: "web" } as never}
+            host={{ id: "m4", label: "m4" } as never}
+            params={{ hostId: "m4", botId: "bg-wb-bot", actorMemberId: "jerry" }}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 40));
+      });
+
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-hidden-banner").length,
+      ).toBeGreaterThan(0);
+      const unhideBtn = wbRenderer!.root.findAll(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-unhide-btn",
+      )[0]!;
+      await act(async () => {
+        await unhideBtn.props.onPress();
+      });
+
+      expect(updateCalls).toEqual([{ botId: "bg-wb-bot", actorMemberId: "jerry", hidden: false }]);
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-hidden-banner"),
+      ).toHaveLength(0);
+
+      // Read-only viewer sees banner WITHOUT unhide button
+      await act(async () => wbRenderer!.unmount());
+      wbRenderer = null;
+      currentBotHidden = true;
+      canEditMode = false;
+      await act(async () => {
+        wbRenderer = TestRenderer.create(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: false, width: 1280, height: 800, platform: "web" } as never}
+            host={{ id: "m4", label: "m4" } as never}
+            params={{ hostId: "m4", botId: "bg-wb-bot", actorMemberId: "alice" }}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-hidden-banner").length,
+      ).toBeGreaterThan(0);
+      expect(
+        wbRenderer!.root.findAll((n) => n.props?.testID === "bot-workbench-unhide-btn"),
+      ).toHaveLength(0);
+    } finally {
+      if (wbRenderer) await act(async () => wbRenderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      resetSidebarPreferencesForTests();
+    }
+  });
 });
