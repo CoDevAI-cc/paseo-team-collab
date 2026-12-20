@@ -103,6 +103,8 @@ export const WorkspaceOwnerPopover = memo(function WorkspaceOwnerPopover({
   const getHostSourceLabel = useCallback(
     (source: DiscoveredHostAccount["source"]): string => {
       switch (source) {
+        case "gt":
+          return t("popover.sourceGt");
         case "tea":
           return t("popover.sourceTea");
         case "gh":

@@ -125,8 +125,14 @@ describe("shared/live-issue", () => {
 
     // Known polling command silent for 12m -> exempt; silent for 50m -> stuck
     expect(isLongWaitOrPollingCommand("gh run watch 12345")).toBe(true);
+    expect(isLongWaitOrPollingCommand("gt run watch 34")).toBe(true);
+    expect(isLongWaitOrPollingCommand("gt -R o/r run watch 34")).toBe(true);
+    expect(isLongWaitOrPollingCommand("gt pr checks 13 --required --watch")).toBe(true);
+    expect(isLongWaitOrPollingCommand("gt workflow run ci.yml --follow")).toBe(true);
     expect(isLongWaitOrPollingCommand("tail -f /var/log/app.log")).toBe(true);
     expect(isLongWaitOrPollingCommand("npm test")).toBe(false);
+    expect(isLongWaitOrPollingCommand("gt pr list")).toBe(false);
+    expect(isLongWaitOrPollingCommand("gt pr checks 13")).toBe(false);
 
     const polling12m = detectLiveIssue({
       entries: [

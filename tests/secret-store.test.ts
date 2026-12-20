@@ -1,10 +1,18 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import contribute from "../index.server.js";
-import { discoverHostAccounts, discoverHostSshKeys } from "../server/host-discovery.js";
+import {
+  computeGtCredentialFileHash,
+  discoverHostAccounts,
+  discoverHostAccountsWithSecrets,
+  discoverHostSshKeys,
+  findHostTeaLoginByNameAsync,
+  getDefaultHostGtConfigDirs,
+  readHostGitGlobalIdentity,
+} from "../server/host-discovery.js";
 import { maskSecret, SecretStore } from "../server/secret-store.js";
 import {
   DEFAULT_TEAM_COLLAB_SETTINGS,
@@ -1611,6 +1619,450 @@ describe("SecretStore & maskSecret", () => {
     expect(attached.discoveredAccounts.find((a) => a.loginName === "github.com")).toMatchObject({
       alreadyInRoster: true,
       boundMemberId: "jerry",
+    });
+  });
+
+  it("discovers gt file/keyring/ssh logins, deduplicates UI against tea, upgrades legacy tea:<user> bindings to gt, and falls back after tea removal", async () => {
+    const gtConfigDir = path.join(tempDir, "gt-cfg");
+    const gtCredDir = path.join(gtConfigDir, "credentials");
+    fs.mkdirSync(gtCredDir, { recursive: true, mode: 0o700 });
+
+    const sshKeyFile = path.join(tempDir, "id_ed25519_gt");
+    fs.writeFileSync(sshKeyFile, "DUMMY SSH KEY", { mode: 0o600 });
+
+    const primaryHost = "https://git.ezcloud.cc";
+    const secondaryHost = "https://git.corp.local/sub";
+    const aliceHash = computeGtCredentialFileHash(primaryHost, "alice");
+    fs.writeFileSync(
+      path.join(gtCredDir, `${aliceHash}.json`),
+      JSON.stringify({ access_token: "gta_gt_file_alice_9001" }),
+      { mode: 0o600 },
+    );
+
+    fs.writeFileSync(
+      path.join(gtConfigDir, "config.yml"),
+      ['version: "1"', `default_host: ${primaryHost}`, ""].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(gtConfigDir, "hosts.yml"),
+      [
+        'version: "1"',
+        "hosts:",
+        `    ${primaryHost}:`,
+        "        user: alice",
+        "        users:",
+        "            alice:",
+        "                auth_method: token",
+        "                credential_store: file",
+        "            bob:",
+        "                auth_method: token",
+        "                credential_store: keyring",
+        `    ${secondaryHost}:`,
+        "        user: carol",
+        "        users:",
+        "            carol:",
+        "                auth_method: ssh",
+        `                ssh_key: ${sshKeyFile}`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const teaConfigPath = path.join(tempDir, "tea-dual.yml");
+    fs.writeFileSync(
+      teaConfigPath,
+      [
+        "logins:",
+        "- name: ezcloud-alias",
+        `  url: ${primaryHost}/`,
+        "  token: gta_tea_stale_1111",
+        "  default: true",
+        "  user: alice",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const readGtTokenAsync = async ({
+      hostUrl,
+      username,
+    }: {
+      configDir: string;
+      hostUrl: string;
+      username: string;
+    }) => {
+      if (hostUrl === primaryHost && username === "bob") {
+        return "gta_gt_keyring_bob_2222";
+      }
+      return null;
+    };
+
+    const discovered = await discoverHostAccounts({
+      hostGtConfigDirs: [gtConfigDir],
+      hostTeaConfigPaths: [teaConfigPath],
+      readGtTokenAsync,
+      gitGlobalIdentity: { name: "Alice", email: "alice@ezcloud.cc" },
+      skipNetworkFetch: true,
+    });
+
+    // UI deduplicates same (baseUrl, username) in favor of gt
+    expect(discovered.filter((a) => a.giteaUsername === "alice")).toHaveLength(1);
+    expect(discovered.find((a) => a.giteaUsername === "alice")).toMatchObject({
+      source: "gt",
+      loginName: "alice@git.ezcloud.cc",
+      giteaUrl: primaryHost,
+      tokenPreview: "••••9001",
+      isDefault: true,
+    });
+    expect(discovered.find((a) => a.giteaUsername === "bob")).toMatchObject({
+      source: "gt",
+      loginName: "bob@git.ezcloud.cc",
+      tokenPreview: "••••2222",
+      isDefault: false,
+    });
+    expect(discovered.find((a) => a.giteaUsername === "carol")).toMatchObject({
+      source: "gt",
+      loginName: "carol@git.corp.local",
+      giteaUrl: secondaryHost,
+      hasToken: false,
+      hasSshKey: true,
+    });
+
+    // CTO Revision 2: un-deduplicated lookup upgrades legacy tea:<alias> to matching gt token
+    const upgraded = await findHostTeaLoginByNameAsync("tea:ezcloud-alias", [teaConfigPath], {
+      hostGtConfigDirs: [gtConfigDir],
+      readGtTokenAsync,
+    });
+    expect(upgraded).toMatchObject({
+      source: "gt",
+      token: "gta_gt_file_alice_9001",
+      giteaUrl: primaryHost,
+      giteaUsername: "alice",
+    });
+
+    const store = new SecretStore({
+      dataDir: path.join(tempDir, "gt-dual-data"),
+      hostDiscovery: {
+        hostGtConfigDirs: [gtConfigDir],
+        hostTeaConfigPaths: [teaConfigPath],
+        readGtTokenAsync,
+        skipNetworkFetch: true,
+      },
+    });
+    const bound = await store.upsertMemberAsync(
+      {
+        id: "alice",
+        name: "Alice",
+        email: "alice@ezcloud.cc",
+        giteaUsername: "alice",
+        enabled: true,
+      },
+      { useDiscoveredTeaLogin: "tea:ezcloud-alias" },
+    );
+    expect(bound.credentials.giteaTokenPreview).toBe("••••9001");
+    expect(store.getMemberSecrets("alice")?.giteaToken).toBe("gta_gt_file_alice_9001");
+
+    // Legacy tea:<alias> in syncHostAccounts works against gt even when hidden in UI
+    const syncedLegacyAlias = await store.syncHostAccounts({
+      loginNames: ["tea:ezcloud-alias"],
+      overwriteExistingCredentials: true,
+    });
+    expect(syncedLegacyAlias.importedIds).toEqual(["alice"]);
+    expect(
+      syncedLegacyAlias.discoveredAccounts.filter((a) => a.giteaUsername === "alice"),
+    ).toHaveLength(1);
+
+    // Deleting tea/config.yml still falls back to gt via fallbackHint or username
+    fs.rmSync(teaConfigPath);
+    const fallbackResolved = await findHostTeaLoginByNameAsync(
+      "tea:ezcloud-alias",
+      [teaConfigPath],
+      {
+        hostGtConfigDirs: [gtConfigDir],
+        readGtTokenAsync,
+        fallbackHint: { serverUrl: primaryHost, username: "alice" },
+      },
+    );
+    expect(fallbackResolved).toMatchObject({
+      source: "gt",
+      token: "gta_gt_file_alice_9001",
+      giteaUsername: "alice",
+    });
+
+    // Auto-seeding prioritizes gt default over tea default
+    const seedStore = new SecretStore({
+      dataDir: path.join(tempDir, "gt-seed-priority"),
+      hostDiscovery: {
+        hostGtConfigDirs: [gtConfigDir],
+        hostTeaConfigPaths: [],
+        readGtTokenAsync,
+        gitGlobalIdentity: { name: "Alice", email: "alice@ezcloud.cc" },
+        skipNetworkFetch: true,
+      },
+    });
+    const seeded = await seedStore.seedHostAccountsIfNeeded();
+    expect(seeded.importedIds).toEqual(["alice"]);
+    expect(seedStore.getMemberSecrets("alice")?.platformCredentials?.[0]?.token).toBe(
+      "gta_gt_file_alice_9001",
+    );
+  });
+
+  it("degrades gt keyring lookup asynchronously on timeout/non-zero exit and isolates empty hostTeaConfigPaths", async () => {
+    const gtConfigDir = path.join(tempDir, "gt-timeout-cfg");
+    fs.mkdirSync(gtConfigDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(gtConfigDir, "hosts.yml"),
+      [
+        'version: "1"',
+        "hosts:",
+        "    https://git.timeout.local:",
+        "        user: slowuser",
+        "        users:",
+        "            slowuser:",
+        "                auth_method: token",
+        "                credential_store: keyring",
+        "            failuser:",
+        "                auth_method: token",
+        "                credential_store: keyring",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const fakeGtBin = path.join(tempDir, "fake-gt.sh");
+    fs.writeFileSync(
+      fakeGtBin,
+      [
+        "#!/bin/sh",
+        'if [ -n "${GITEA_TOKEN+SET}" ] || [ -n "${GITEA_INSTANCE_URL+SET}" ] || [ -n "${GITEA_CLI_HOST+SET}" ] || [ -n "${GITEA_CLI_USER+SET}" ]; then',
+        '  echo "env_leaked" >&2',
+        "  exit 9",
+        "fi",
+        'if [ "$6" = "okuser" ]; then',
+        '  echo "gta_real_gt_ok_8888"',
+        "  exit 0",
+        "fi",
+        'if [ "$6" = "failuser" ]; then',
+        "  exit 4",
+        "fi",
+        "sleep 5",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const prevToken = process.env.GITEA_TOKEN;
+    const prevHost = process.env.GITEA_INSTANCE_URL;
+    const prevCliHost = process.env.GITEA_CLI_HOST;
+    const prevCliUser = process.env.GITEA_CLI_USER;
+    process.env.GITEA_TOKEN = "should_be_stripped";
+    process.env.GITEA_INSTANCE_URL = "https://wrong.host";
+    process.env.GITEA_CLI_HOST = "https://wrong-cli.host";
+    process.env.GITEA_CLI_USER = "wrong_user";
+    try {
+      const startMs = Date.now();
+      const accounts = await discoverHostAccounts({
+        hostGtConfigDirs: [gtConfigDir],
+        hostTeaConfigPaths: [],
+        realGtBin: fakeGtBin,
+        timeoutMs: 400,
+        skipNetworkFetch: true,
+        gitGlobalIdentity: { name: null, email: null },
+      });
+      expect(Date.now() - startMs).toBeLessThan(2000);
+      expect(accounts).toHaveLength(2);
+      expect(accounts.every((a) => a.hasToken === false)).toBe(true);
+
+      // Verify clean env stripping succeeds with real child process execution
+      const okDir = path.join(tempDir, "gt-ok-cfg");
+      fs.mkdirSync(okDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(okDir, "hosts.yml"),
+        [
+          'version: "1"',
+          "hosts:",
+          "    https://git.timeout.local:",
+          "        user: okuser",
+          "        users:",
+          "            okuser:",
+          "                auth_method: token",
+          "                credential_store: keyring",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const okAccounts = await discoverHostAccounts({
+        hostGtConfigDirs: [okDir],
+        hostTeaConfigPaths: [],
+        realGtBin: fakeGtBin,
+        timeoutMs: 1500,
+        skipNetworkFetch: true,
+        gitGlobalIdentity: { name: null, email: null },
+      });
+      expect(okAccounts).toHaveLength(1);
+      expect(okAccounts[0]).toMatchObject({
+        source: "gt",
+        hasToken: true,
+        tokenPreview: "••••8888",
+      });
+    } finally {
+      if (prevToken === undefined) delete process.env.GITEA_TOKEN;
+      else process.env.GITEA_TOKEN = prevToken;
+      if (prevHost === undefined) delete process.env.GITEA_INSTANCE_URL;
+      else process.env.GITEA_INSTANCE_URL = prevHost;
+      if (prevCliHost === undefined) delete process.env.GITEA_CLI_HOST;
+      else process.env.GITEA_CLI_HOST = prevCliHost;
+      if (prevCliUser === undefined) delete process.env.GITEA_CLI_USER;
+      else process.env.GITEA_CLI_USER = prevCliUser;
+    }
+
+    // Passing hostTeaConfigPaths: [] with neither homeDir nor hostGtConfigDirs must not scan host gt config
+    const prevCfgDir = process.env.GITEA_CLI_CONFIG_DIR;
+    process.env.GITEA_CLI_CONFIG_DIR = gtConfigDir;
+    try {
+      const isolated = await discoverHostAccounts({
+        hostTeaConfigPaths: [],
+        skipNetworkFetch: true,
+        gitGlobalIdentity: { name: null, email: null },
+      });
+      expect(isolated).toEqual([]);
+
+      // Exclude plugin dataDir/xdg/ from default host gt config dirs
+      const pluginDataDir = path.join(tempDir, "plugin-data");
+      const ownXdgGtDir = path.join(pluginDataDir, "xdg", "alice", "gitea-cli");
+      fs.mkdirSync(ownXdgGtDir, { recursive: true });
+      process.env.GITEA_CLI_CONFIG_DIR = ownXdgGtDir;
+      const defaultDirs = getDefaultHostGtConfigDirs(process.env, tempDir, pluginDataDir);
+      expect(defaultDirs).not.toContain(path.resolve(ownXdgGtDir));
+    } finally {
+      if (prevCfgDir === undefined) delete process.env.GITEA_CLI_CONFIG_DIR;
+      else process.env.GITEA_CLI_CONFIG_DIR = prevCfgDir;
+    }
+
+    // Confirm zero execFileSync usage in discovery & secret store
+    const discoverySrc = fs.readFileSync(path.resolve("server/host-discovery.ts"), "utf8");
+    const storeSrc = fs.readFileSync(path.resolve("server/secret-store.ts"), "utf8");
+    expect(discoverySrc).not.toContain("execFileSync");
+    expect(storeSrc).not.toContain("execFileSync");
+  });
+
+  it("preserves already-resolved gt keyring tokens when another account exceeds the Stage A budget", async () => {
+    const gtConfigDir = path.join(tempDir, "gt-partial-cfg");
+    fs.mkdirSync(gtConfigDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(gtConfigDir, "hosts.yml"),
+      [
+        'version: "1"',
+        "hosts:",
+        "    https://git.partial.local:",
+        "        user: fastuser",
+        "        users:",
+        "            fastuser:",
+        "                auth_method: token",
+        "                credential_store: keyring",
+        "            slowuser:",
+        "                auth_method: token",
+        "                credential_store: keyring",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const accounts = await discoverHostAccountsWithSecrets({
+      hostGtConfigDirs: [gtConfigDir],
+      hostTeaConfigPaths: [],
+      timeoutMs: 120,
+      skipNetworkFetch: true,
+      gitGlobalIdentity: { name: null, email: null },
+      readGtTokenAsync: async ({ username, signal }) => {
+        if (username === "fastuser") {
+          return "gta_fast_partial_1234";
+        }
+        return new Promise<string | null>((resolve) => {
+          const timer = setTimeout(() => resolve("gta_slow_never_9999"), 2000);
+          signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve(null);
+            },
+            { once: true },
+          );
+        });
+      },
+    });
+
+    expect(accounts).toHaveLength(2);
+    const fast = accounts.find((a) => a.publicAccount.giteaUsername === "fastuser");
+    const slow = accounts.find((a) => a.publicAccount.giteaUsername === "slowuser");
+    expect(fast).toBeDefined();
+    expect(fast?.rawToken).toBe("gta_fast_partial_1234");
+    expect(fast?.publicAccount).toMatchObject({
+      hasToken: true,
+      tokenPreview: "••••1234",
+    });
+    expect(slow).toBeDefined();
+    expect(slow?.rawToken).toBeNull();
+    expect(slow?.publicAccount).toMatchObject({
+      hasToken: false,
+      tokenPreview: null,
+    });
+  });
+
+  it("skips Stage B without spawning git config or profile fetches when Stage A exhausts budget, and honors AbortSignal in readHostGitGlobalIdentity", async () => {
+    const gtConfigDir = path.join(tempDir, "gt-exhaust-cfg");
+    fs.mkdirSync(gtConfigDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(gtConfigDir, "hosts.yml"),
+      [
+        'version: "1"',
+        "hosts:",
+        "    https://git.exhaust.local:",
+        "        user: slowuser",
+        "        users:",
+        "            slowuser:",
+        "                auth_method: token",
+        "                credential_store: keyring",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const gitGlobalSpy = vi.fn(async () => ({
+      name: "Should Not Run",
+      email: "nope@example.com",
+    }));
+    const fetchProfileSpy = vi.fn(async () => null);
+
+    const accounts = await discoverHostAccounts({
+      hostGtConfigDirs: [gtConfigDir],
+      hostTeaConfigPaths: [],
+      timeoutMs: 80,
+      gitGlobalIdentity: gitGlobalSpy,
+      fetchUserProfile: fetchProfileSpy,
+      readGtTokenAsync: async ({ signal }) =>
+        new Promise<string | null>((resolve) => {
+          const timer = setTimeout(() => resolve("gta_slow_never_0000"), 2000);
+          signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve(null);
+            },
+            { once: true },
+          );
+        }),
+    });
+
+    expect(accounts).toHaveLength(1);
+    expect(gitGlobalSpy).toHaveBeenCalledTimes(0);
+    expect(fetchProfileSpy).toHaveBeenCalledTimes(0);
+
+    const ac = new AbortController();
+    ac.abort();
+    expect(await readHostGitGlobalIdentity({ signal: ac.signal })).toEqual({
+      name: null,
+      email: null,
     });
   });
 });

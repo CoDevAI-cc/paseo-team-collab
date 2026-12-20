@@ -10,6 +10,7 @@ import {
 import { z } from "zod";
 import {
   BotDelegationIntentSchema,
+  BotDelegationThreadModeSchema,
   BotIdSchema,
   BotTaskIdSchema,
   canBotDelegateToTarget,
@@ -41,6 +42,7 @@ import {
   type BotDelegationMode,
   type BotDelegationRecord,
   type BotDelegationStatus,
+  type BotDelegationThreadMode,
   type BotReviewVerdict,
   type TeamCollabAgentBotsGetInput,
   type TeamCollabAgentBotsGetOutput,
@@ -53,10 +55,10 @@ import { redactSecrets } from "../shared/turn-classifier.js";
 import type { AttributionGuard } from "./attribution-guard.js";
 import type { BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
-import { computeDelegationThreadId, type BotRuntime } from "./bot-runtime.js";
+import type { BotRuntime } from "./bot-runtime.js";
 import type { BotScheduler } from "./bot-scheduler.js";
 import type { BotStore } from "./bot-store.js";
-import type { BotTaskService } from "./bot-task-service.js";
+import { generateBotTaskId, type BotTaskService } from "./bot-task-service.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
 type PaseoApi = PluginHookContext["paseo"];
@@ -748,6 +750,7 @@ export class BotDelegationCoordinator {
       "[Authorized Downstream Bots]",
       `Caller Bot: ${callerBot.name} (${callerBot.id}) · currentDepth=${currentDepth}/${MAX_BOT_DELEGATION_DEPTH} · chain=[${currentChain.join(" -> ")}]`,
       scopeLine,
+      "- Thread isolation: Bot->Bot delegations default to an isolated per-task thread so independent tasks to the same bot run in parallel. To follow up or request revisions on an existing task in its original thread, pass the `taskId` returned in `[Bot Result]` (or set `threadMode` explicitly).",
     ];
     for (const target of downstreamBots) {
       const desc = target.description?.trim() ? ` — ${target.description.trim()}` : "";
@@ -990,7 +993,7 @@ export class BotDelegationCoordinator {
       name: "team_bot_delegate",
       title: "Delegate Task to Attached Team Bot",
       description:
-        "Delegate a self-contained task, plan review, change review, or decision request to an attached Team Collab bot. The bot runs in its own isolated thread with its own Soul, Memory, MCPs, and guardrails.",
+        "Delegate a self-contained task, plan review, change review, or decision request to an attached Team Collab bot. The bot runs in its own isolated thread with its own Soul, Memory, MCPs, and guardrails (Bot->Bot and taskId-bound delegations default to per-task isolated threads; human agents without taskId reuse one caller thread).",
       input: z.object({
         botId: BotIdSchema.describe("ID of an attached bot"),
         task: z.string().trim().min(1).max(16000).describe("Clear task instructions for the bot"),
@@ -1010,8 +1013,13 @@ export class BotDelegationCoordinator {
           .describe(
             "auto/sync wait briefly then fall back to async callback; async returns at once",
           ),
+        threadMode: BotDelegationThreadModeSchema.optional()
+          .default("auto")
+          .describe(
+            "Thread routing: auto (default: reuse_caller for human agents without taskId; per_task when taskId is provided or caller is a bot), reuse_caller (one thread per caller), per_task (isolated thread per taskId; pass returned Task ID on follow-ups to resume it), or new_thread (always start a fresh thread)",
+          ),
         taskId: BotTaskIdSchema.optional().describe(
-          "Existing task ID to bind or spawn subtask from",
+          "Existing task ID to bind or follow up on; pass the Task ID returned by [Bot Result] to resume the exact same per-task thread on follow-up or rework (if owned by another bot without parentTaskId, spawns an isolated child task)",
         ),
         parentTaskId: BotTaskIdSchema.optional().describe(
           "Optional parent task ID when delegating a subtask across bots",
@@ -1214,15 +1222,17 @@ export class BotDelegationCoordinator {
         }
 
         const taskSummary = rawInput.task.trim().replace(/\s+/g, " ").slice(0, 240);
+        let spawnsChild = false;
         if (this.botTaskService && (rawInput.taskId || rawInput.parentTaskId)) {
           try {
-            this.botTaskService.validateDelegationTaskRefs({
+            const refPlan = this.botTaskService.validateDelegationTaskRefs({
               callerBot,
               actorMemberId,
               targetBotId: bot.id,
               requestedTaskId: rawInput.taskId,
               requestedParentTaskId: rawInput.parentTaskId,
             });
+            spawnsChild = refPlan.spawnsChild;
           } catch (err) {
             return {
               text: err instanceof Error ? err.message : String(err),
@@ -1230,13 +1240,38 @@ export class BotDelegationCoordinator {
             };
           }
         }
-        const expectedThreadId = computeDelegationThreadId(bot.id, context.agent.id);
+        const requestedThreadMode: BotDelegationThreadMode = rawInput.threadMode ?? "auto";
+        const cleanRequestedTaskId = rawInput.taskId?.trim() || null;
+        let resolvedThreadMode: "reuse_caller" | "per_task" | "new_thread";
+        if (requestedThreadMode === "reuse_caller" || requestedThreadMode === "new_thread") {
+          resolvedThreadMode = requestedThreadMode;
+        } else if (
+          requestedThreadMode === "per_task" ||
+          cleanRequestedTaskId ||
+          callerBotId !== null
+        ) {
+          resolvedThreadMode = "per_task";
+        } else {
+          resolvedThreadMode = "reuse_caller";
+        }
+
+        let preallocatedTaskId: string | null = null;
+        let threadTaskKey: string | null = null;
+        if (resolvedThreadMode === "per_task") {
+          if (cleanRequestedTaskId && !spawnsChild) {
+            threadTaskKey = cleanRequestedTaskId;
+          } else {
+            preallocatedTaskId = generateBotTaskId();
+            threadTaskKey = preallocatedTaskId;
+          }
+        }
+
         let createdActualThreadId: string | null = null;
-        this.pendingOpenContextByThreadId.set(expectedThreadId, {
+        const pendingEntry = {
           actorMemberId,
           depth: nextDepth,
           delegationChain: nextChain,
-        });
+        };
         let thread!: Awaited<ReturnType<BotRuntime["ensureDelegationThread"]>>;
         let delegationCreated = false;
         let intent!: BotDelegationIntent;
@@ -1251,13 +1286,11 @@ export class BotDelegationCoordinator {
             callerTitle,
             taskSummary,
             actorMemberId,
+            threadMode: resolvedThreadMode,
+            taskId: threadTaskKey,
             paseo: context.paseo,
             onBeforeCreateThreadAgent: (actualThreadId) => {
-              this.pendingOpenContextByThreadId.set(actualThreadId, {
-                actorMemberId,
-                depth: nextDepth,
-                delegationChain: nextChain,
-              });
+              this.pendingOpenContextByThreadId.set(actualThreadId, pendingEntry);
               createdActualThreadId = actualThreadId;
             },
           });
@@ -1318,8 +1351,10 @@ export class BotDelegationCoordinator {
           delegationCreated = true;
           this.memoryStore.setThreadDelegationSettled(thread.threadId, null);
         } finally {
-          this.pendingOpenContextByThreadId.delete(expectedThreadId);
-          if (createdActualThreadId && createdActualThreadId !== expectedThreadId) {
+          if (
+            createdActualThreadId &&
+            this.pendingOpenContextByThreadId.get(createdActualThreadId) === pendingEntry
+          ) {
             this.pendingOpenContextByThreadId.delete(createdActualThreadId);
           }
         }
@@ -1340,6 +1375,7 @@ export class BotDelegationCoordinator {
               taskSummary,
               requestedTaskId: rawInput.taskId,
               requestedParentTaskId: rawInput.parentTaskId,
+              preallocatedTaskId,
               paseo: context.paseo as never,
             });
             taskId = taskRes.taskId;
@@ -1355,6 +1391,34 @@ export class BotDelegationCoordinator {
             });
             this.memoryStore.claimDelegationDelivery(delegationId, failedAt);
             this.markThreadSettledIfIdle(thread.threadId, thread.agentId, failedAt);
+            const isUnreachableFreshThread =
+              createdActualThreadId !== null &&
+              createdActualThreadId === thread.threadId &&
+              (preallocatedTaskId !== null || resolvedThreadMode === "new_thread");
+            if (isUnreachableFreshThread) {
+              const agentRef = context.paseo?.agents?.ref?.(thread.agentId) as
+                | { archive?: () => Promise<unknown> }
+                | undefined;
+              let archivedViaPaseo = false;
+              if (typeof agentRef?.archive === "function") {
+                try {
+                  await agentRef.archive();
+                  archivedViaPaseo = true;
+                } catch {
+                  archivedViaPaseo = false;
+                }
+              }
+              if (archivedViaPaseo) {
+                this.botRuntime.handleManagedAgentArchived(thread.agentId, failedAt);
+              } else {
+                this.memoryStore.archiveThreadWithPrimaryFallback({
+                  botId: bot.id,
+                  threadId: thread.threadId,
+                  reason: "auto_stale",
+                  timestamp: failedAt,
+                });
+              }
+            }
             this.recordTriggerAudit({
               botId: bot.id,
               callerAgentId: context.agent.id,
@@ -1455,6 +1519,7 @@ export class BotDelegationCoordinator {
             detail: JSON.stringify({
               delegationId,
               threadId: thread.threadId,
+              threadMode: resolvedThreadMode,
               mode,
               callerBotId,
               depth: nextDepth,
@@ -1502,6 +1567,7 @@ export class BotDelegationCoordinator {
               botName: bot.name,
               threadId: thread.threadId,
               threadTitle: thread.title,
+              threadMode: resolvedThreadMode,
               intent,
               status: "running",
               mode: "async",
@@ -1524,6 +1590,7 @@ export class BotDelegationCoordinator {
               botName: bot.name,
               threadId: thread.threadId,
               threadTitle: thread.title,
+              threadMode: resolvedThreadMode,
               intent,
               status: outcome.status,
               verdict: outcome.verdict,
@@ -1547,6 +1614,7 @@ export class BotDelegationCoordinator {
               botName: bot.name,
               threadId: thread.threadId,
               threadTitle: thread.title,
+              threadMode: resolvedThreadMode,
               intent,
               status: outcome.status,
               resultSummary: outcome.resultSummary,
@@ -1563,6 +1631,7 @@ export class BotDelegationCoordinator {
             botName: bot.name,
             threadId: thread.threadId,
             threadTitle: thread.title,
+            threadMode: resolvedThreadMode,
             intent,
             status: "running",
             mode: "async_fallback",
@@ -2366,6 +2435,7 @@ export class BotDelegationCoordinator {
       callerTitle: params.agent.title ?? null,
       taskSummary: `Plan Gate: ${rawPlanTitle}`,
       actorMemberId,
+      threadMode: "reuse_caller",
       paseo: params.paseo,
     });
     const blockedPending = this.memoryStore

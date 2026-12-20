@@ -476,14 +476,19 @@ export function classifyTurnStop(input: ClassifyTurnStopInput): TurnStopClassifi
   };
 }
 
-const PR_URL_RE = /https?:\/\/[^\s)>"'`]+\/(?:pull|pulls|-\/merge_requests|merge_requests)\/\d+\b/i;
+const PR_URL_GLOBAL_RE =
+  /https?:\/\/[^\s)>"'`]+\/(?:pull|pulls|-\/merge_requests|merge_requests)\/\d+\b/gi;
+const PLACEHOLDER_PR_URL_RE =
+  /\/OWNER\/REPO\/(?:pull|pulls|-\/merge_requests|merge_requests)\/\d+\b/;
 
 export function extractFirstPrUrl(texts: readonly (string | null | undefined)[]): string | null {
   for (const raw of texts) {
     if (!raw) continue;
-    const match = raw.match(PR_URL_RE);
-    if (match) {
+    for (const match of raw.matchAll(PR_URL_GLOBAL_RE)) {
       const cleaned = match[0].replace(/[.,;:!?]+$/, "");
+      if (PLACEHOLDER_PR_URL_RE.test(cleaned)) {
+        continue;
+      }
       return redactSecrets(cleaned);
     }
   }
@@ -590,7 +595,8 @@ export function extractTurnArtifacts(
 
   let latestUserText: string | null = null;
   const assistantTexts: string[] = [];
-  const prCandidateTexts: string[] = [];
+  const shellPrCandidateTexts: string[] = [];
+  const assistantPrCandidateTexts: string[] = [];
   let errorMessage: string | null = null;
 
   let toolCallCount = 0;
@@ -614,7 +620,7 @@ export function extractTurnArtifacts(
       const text = extractMessageText(item);
       if (text) {
         assistantTexts.push(text);
-        prCandidateTexts.push(text);
+        assistantPrCandidateTexts.push(text);
       }
       continue;
     }
@@ -636,7 +642,7 @@ export function extractTurnArtifacts(
       if (detailType === "shell" || toolName === "bash" || toolName === "shell") {
         shellCount += 1;
         if (typeof detail?.output === "string") {
-          prCandidateTexts.push(detail.output);
+          shellPrCandidateTexts.push(detail.output);
         }
       } else if (
         detailType === "edit" ||
@@ -681,7 +687,7 @@ export function extractTurnArtifacts(
     changedFiles,
     toolCallCount,
     hasAssistantMessage: assistantTexts.length > 0,
-    prUrl: extractFirstPrUrl(prCandidateTexts),
+    prUrl: extractFirstPrUrl(shellPrCandidateTexts) ?? extractFirstPrUrl(assistantPrCandidateTexts),
     errorMessage,
   };
 }

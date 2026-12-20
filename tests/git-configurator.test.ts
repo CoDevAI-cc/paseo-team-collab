@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginHookContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { AttributionGuard } from "../server/attribution-guard.js";
 import { buildSshCommand, GitConfigurator } from "../server/git-configurator.js";
+import { computeGtCredentialFileHash } from "../server/host-discovery.js";
 import { SecretStore } from "../server/secret-store.js";
 import { DEFAULT_TEAM_COLLAB_SETTINGS, TEAM_COLLAB_OWNER_META_KEY } from "../shared/contracts.js";
 
@@ -948,5 +949,212 @@ describe("GitConfigurator (real git init + git worktree)", () => {
     expect(callsAfterRecovery).toBeGreaterThan(callsBeforeRecovery);
     await configurator.inspectGitDirectory(worktreeDir);
     expect(runGitSpy.mock.calls.length).toBe(callsAfterRecovery);
+  });
+
+  it("generates isolated gitea-cli config (0600), prunes stale credential files, falls back to host gt config, and truly unsets conflicting env for multi-instance --host/-R", () => {
+    const fakeGtConfigDir = path.join(tempRoot, "host-gt-config");
+    fs.mkdirSync(fakeGtConfigDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeGtConfigDir, "config.yml"),
+      ['version: "1"', "default_host: https://primary.gt.local", ""].join("\n"),
+      "utf8",
+    );
+
+    const fakeRealGt = path.join(tempRoot, "fake-real-gt.sh");
+    fs.writeFileSync(
+      fakeRealGt,
+      [
+        "#!/bin/sh",
+        'echo "CFG=$GITEA_CLI_CONFIG_DIR TOK=${GITEA_TOKEN+SET} INST=${GITEA_INSTANCE_URL+SET} HOST=${GITEA_CLI_HOST+SET} ARGS=$*"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const frank = {
+      id: "frank",
+      name: "Frank Lin",
+      email: "frank@gt.local",
+      giteaUsername: "frank",
+      enabled: true,
+    };
+
+    const configurator = new GitConfigurator({
+      secretStore: store,
+      hostGtConfigDirs: [fakeGtConfigDir],
+      hostTeaConfigPaths: [],
+      realGtBin: fakeRealGt,
+    });
+
+    // Fallback resolves from host gt config when tea config is absent
+    expect(configurator.resolveEffectiveGiteaUrl(null, "gitea")).toBe("https://primary.gt.local");
+
+    // 1. Multi-instance member creates config/hosts/credentials and unsets env on foreign --host/-R
+    store.upsertMember(frank, {
+      platformCredentials: [
+        {
+          id: "gitea-primary",
+          provider: "gitea",
+          serverUrl: "https://primary.gt.local",
+          username: "frank",
+          token: "gta_frank_primary_1111",
+        },
+        {
+          id: "gitea-secondary",
+          provider: "gitea",
+          serverUrl: "https://secondary.gt.local/sub",
+          username: "frank2",
+          token: "gta_frank_secondary_2222",
+        },
+      ],
+    });
+
+    const shims = configurator.ensureMemberShims(frank, store.getMemberSecrets("frank"));
+    const expectedGtDir = path.join(dataDir, "xdg", "frank", "gitea-cli");
+    const expectedCredDir = path.join(expectedGtDir, "credentials");
+    expect(shims.gtConfigDir).toBe(expectedGtDir);
+    expect(shims.cliShimDir).toBe(path.join(dataDir, "shims", "frank"));
+    expect(shims.gtShimBin).toBe(path.join(dataDir, "shims", "frank", "gt"));
+    expect(fs.statSync(expectedGtDir).mode & 0o777).toBe(0o700);
+    expect(fs.statSync(path.join(expectedGtDir, "config.yml")).mode & 0o777).toBe(0o600);
+    expect(fs.statSync(path.join(expectedGtDir, "hosts.yml")).mode & 0o777).toBe(0o600);
+    expect(fs.statSync(shims.gtShimBin!).mode & 0o777).toBe(0o700);
+
+    const primaryHash = computeGtCredentialFileHash("https://primary.gt.local", "frank");
+    const secondaryHash = computeGtCredentialFileHash("https://secondary.gt.local/sub", "frank2");
+    expect(fs.statSync(path.join(expectedCredDir, `${primaryHash}.json`)).mode & 0o777).toBe(0o600);
+    expect(
+      JSON.parse(fs.readFileSync(path.join(expectedCredDir, `${primaryHash}.json`), "utf8")),
+    ).toEqual({ access_token: "gta_frank_primary_1111" });
+    expect(
+      JSON.parse(fs.readFileSync(path.join(expectedCredDir, `${secondaryHash}.json`), "utf8")),
+    ).toEqual({ access_token: "gta_frank_secondary_2222" });
+
+    // Same host keeps env vars set
+    const sameHostOut = execFileSync(
+      shims.gtShimBin!,
+      ["--host", "https://primary.gt.local", "api", "user"],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GITEA_TOKEN: "gta_frank_primary_1111",
+          GITEA_INSTANCE_URL: "https://primary.gt.local",
+          GITEA_CLI_HOST: "https://primary.gt.local",
+        },
+      },
+    ).trim();
+    expect(sameHostOut).toBe(
+      `CFG=${expectedGtDir} TOK=SET INST=SET HOST=SET ARGS=--host https://primary.gt.local api user`,
+    );
+
+    // Secondary --host truly UNSETS (not empty string!) conflicting vars
+    const diffHostOut = execFileSync(
+      shims.gtShimBin!,
+      ["--host", "https://secondary.gt.local/sub", "api", "user"],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GITEA_TOKEN: "gta_frank_primary_1111",
+          GITEA_INSTANCE_URL: "https://primary.gt.local",
+          GITEA_CLI_HOST: "https://primary.gt.local",
+        },
+      },
+    ).trim();
+    expect(diffHostOut).toBe(
+      `CFG=${expectedGtDir} TOK= INST= HOST= ARGS=--host https://secondary.gt.local/sub api user`,
+    );
+
+    // Foreign -R host/owner/repo also truly UNSETS conflicting vars
+    const diffRepoOut = execFileSync(
+      shims.gtShimBin!,
+      ["pr", "list", "-R", "secondary.gt.local/sub/org/repo"],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GITEA_TOKEN: "gta_frank_primary_1111",
+          GITEA_INSTANCE_URL: "https://primary.gt.local",
+          GITEA_CLI_HOST: "https://primary.gt.local",
+        },
+      },
+    ).trim();
+    expect(diffRepoOut).toBe(
+      `CFG=${expectedGtDir} TOK= INST= HOST= ARGS=pr list -R secondary.gt.local/sub/org/repo`,
+    );
+
+    // Attached no-space -R<host/owner/repo> also unsets foreign host and preserves same host
+    const diffAttachedRepoOut = execFileSync(
+      shims.gtShimBin!,
+      ["pr", "list", "-Rsecondary.gt.local/sub/org/repo"],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GITEA_TOKEN: "gta_frank_primary_1111",
+          GITEA_INSTANCE_URL: "https://primary.gt.local",
+          GITEA_CLI_HOST: "https://primary.gt.local",
+        },
+      },
+    ).trim();
+    expect(diffAttachedRepoOut).toBe(
+      `CFG=${expectedGtDir} TOK= INST= HOST= ARGS=pr list -Rsecondary.gt.local/sub/org/repo`,
+    );
+
+    const sameAttachedRepoOut = execFileSync(
+      shims.gtShimBin!,
+      ["pr", "list", "-Rprimary.gt.local/org/repo"],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GITEA_TOKEN: "gta_frank_primary_1111",
+          GITEA_INSTANCE_URL: "https://primary.gt.local",
+          GITEA_CLI_HOST: "https://primary.gt.local",
+        },
+      },
+    ).trim();
+    expect(sameAttachedRepoOut).toBe(
+      `CFG=${expectedGtDir} TOK=SET INST=SET HOST=SET ARGS=pr list -Rprimary.gt.local/org/repo`,
+    );
+
+    // 2. Removing secondary instance prunes its stale credentials/<hash>.json file
+    store.upsertMember(frank, {
+      platformCredentials: [
+        {
+          id: "gitea-primary",
+          provider: "gitea",
+          serverUrl: "https://primary.gt.local",
+          username: "frank",
+          token: "gta_frank_primary_1111",
+        },
+      ],
+    });
+    configurator.ensureMemberShims(frank, store.getMemberSecrets("frank"));
+    expect(fs.readdirSync(expectedCredDir)).toEqual([`${primaryHash}.json`]);
+
+    // 3. Non-Gitea member skips both gt and tea shims
+    const gitlabOnly = {
+      id: "gina",
+      name: "Gina",
+      email: "gina@gitlab.local",
+      gitProvider: "gitlab" as const,
+      enabled: true,
+    };
+    store.upsertMember(gitlabOnly, {
+      platformCredentials: [
+        {
+          provider: "gitlab",
+          serverUrl: "https://gitlab.local",
+          token: "glpat_gina_1234",
+        },
+      ],
+    });
+    const gitlabShims = configurator.ensureMemberShims(gitlabOnly, store.getMemberSecrets("gina"));
+    expect(gitlabShims.gtShimBin).toBeNull();
+    expect(gitlabShims.gtConfigDir).toBeNull();
+    expect(gitlabShims.cliShimDir).toBeNull();
+    expect(gitlabShims.teaShimDir).toBeNull();
   });
 });

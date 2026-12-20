@@ -20,20 +20,20 @@
 - **Member ID**：小写标识，匹配 `/^[a-z0-9][a-z0-9._-]{0,63}$/`（用于 `/iam` 认领、Worktree 隔离及 SQLite 用量台账归因）。
 - **Name & Email**：认领工作区时写入该 Worktree 局部的 Git `user.name` 与 `user.email`。
 - **职能团队（Teams）**：逗号分隔的团队标识（如 `fe`、`be`、`qa`、`ops`），用于 `@team:<slug>` 团队待领池交接与流转看板分组。
-- **Git 凭据（`secrets.json`，权限 `0600`）**：可为成员配置独立的 SSH 私钥路径（`core.sshCommand`）与只写 GitHub / Gitea / GitLab Token（在 `agent.open.before` 时注入 `GH_TOKEN`、`GITEA_TOKEN`、`GITLAB_TOKEN` 与成员专属 `tea` CLI 包装器 `PATH`）。所有读取 RPC 仅返回掩码预览，不回传明文。
-- **从宿主机导入账号**：自动扫描宿主机 `~/.ssh/*`、本机 `gh`/`tea` 配置及 `~/.gitconfig`，辅助快速录入成员信息。
+- **Git 凭据（`secrets.json`，权限 `0600`）**：可为成员配置独立的 SSH 私钥路径（`core.sshCommand`）与只写 GitHub / Gitea / GitLab Token（在 `agent.open.before` 时注入 `GH_TOKEN`、`GITEA_TOKEN`、`GITEA_INSTANCE_URL`、`GITEA_CLI_CONFIG_DIR`、`GITLAB_TOKEN` 与成员专属 `gt`/`tea` CLI 包装器 `PATH`）。所有读取 RPC 仅返回掩码预览，不回传明文。
+- **从宿主机导入账号**：自动扫描宿主机 `~/.ssh/*`、本机 `gt`（`gitea-cli/{config.yml,hosts.yml}`，`file` 存储或异步 `gt auth token` keyring 读取）、兼容旧版 `tea`、`gh` 配置及 `~/.gitconfig`，辅助快速录入成员信息。
 
 ### 防护与台账策略开关
 
-| 配置项                           | 默认值  | 行为说明                                                                                              |
-| :------------------------------- | :------ | :---------------------------------------------------------------------------------------------------- |
-| `enforceWorktreeOnCreate`        | `true`  | 对已有提交的本地 Git 主检出目录创建工作区时，自动强制转换为独立 `worktree` 分支。                     |
-| `blockUnclaimedGitCommitPush`    | `true`  | 在未认领工作区的交互会话追加守护提示，并在权限阶段拦截 `git commit`、`git push`、`gh/tea pr create`。 |
-| `allowSharedLocalCheckoutCommit` | `false` | 默认禁止在非 Worktree 的 Git 主检出目录直接提交或推送，需显式开启才放行。                             |
-| `retentionDays`                  | `90`    | 成员用量台账（`turn_events`）保留天数（7–3650 天）。                                                  |
-| `auditRetentionDays`             | `180`   | 安全与权限治理审计日志（`audit_events`）保留天数（7–3650 天）。                                       |
-| `dailyMemberBudgetUsd`           | `0`     | 单成员每日费用告警阈值（USD，`0` 表示关闭）。                                                         |
-| `dailyWorkspaceBudgetUsd`        | `0`     | 单工作区每日费用告警阈值（USD，`0` 表示关闭）。                                                       |
+| 配置项                           | 默认值  | 行为说明                                                                                                                |
+| :------------------------------- | :------ | :---------------------------------------------------------------------------------------------------------------------- |
+| `enforceWorktreeOnCreate`        | `true`  | 对已有提交的本地 Git 主检出目录创建工作区时，自动强制转换为独立 `worktree` 分支。                                       |
+| `blockUnclaimedGitCommitPush`    | `true`  | 在未认领工作区的交互会话追加守护提示，并在权限阶段拦截 `git commit`、`git push`、`gh/gt/tea pr create` 及 `gt pr new`。 |
+| `allowSharedLocalCheckoutCommit` | `false` | 默认禁止在非 Worktree 的 Git 主检出目录直接提交或推送，需显式开启才放行。                                               |
+| `retentionDays`                  | `90`    | 成员用量台账（`turn_events`）保留天数（7–3650 天）。                                                                    |
+| `auditRetentionDays`             | `180`   | 安全与权限治理审计日志（`audit_events`）保留天数（7–3650 天）。                                                         |
+| `dailyMemberBudgetUsd`           | `0`     | 单成员每日费用告警阈值（USD，`0` 表示关闭）。                                                                           |
+| `dailyWorkspaceBudgetUsd`        | `0`     | 单工作区每日费用告警阈值（USD，`0` 表示关闭）。                                                                         |
 
 ## 2. 工作区认领与 Worktree 隔离
 
@@ -131,7 +131,8 @@
   - 启用周级 Harness 评测与提案闭环时，在 `BotDock` 新建团队 Bot（开启 `orchestration`、`ops`、`notify` 工具组；跨 Bot 巡检可保持 `allowedProjectKeys: []`），将 `server/bot-templates/harness-curator/` 下的 `SOUL.md`、`AGENTS.md` 与 `skills/`（含 `trace-diagnosis`、`harness-propose`、`regression-eval` 36 题回归集与 checkers、`pareto-select`）复制到 `<PASEO_HOME>/plugin-data/team-collab/bots/<botId>/`，再通过 `bot_manage_schedule` 配置每周定时巡检即可。
 - **手动切换 Primary、结构化任务清单（`Tasks` Tab）与协同拓扑图（`team-collab-bot-graph`）**：
   - **手动切换 Primary 与路由边界**：任意活跃 `human` 话题均可在 `ThreadPicker` 行级 `⋯` 菜单或工作台顶栏 `⋯` 菜单中手动**设为 Primary**（个人 Bot 仅创建者、团队 Bot 仅创建者与 `maintainerMemberIds` 可操作）。切换时同 Bot 下原子降级旧 Primary 并保持唯一索引约束（`idx_bot_threads_single_primary`）；已归档或已删除话题禁止设为 Primary；当当前 Primary 被归档或删除时，自动回退到最近活跃的普通 `human` 话题（若无则为空）。打开 Bot 默认按 `显式 threadId → Primary 线程 → lastThreadByBot → 紧急 → 首个活跃` 顺序进入（手动设为 Primary 后同步更新 `lastThreadByBot`）。无指定 `threadId` 的新入站默认路由到 Primary；在途多 Bot 委派与 `bot_dispatch_agent` 派发任务严格按原 `threadId` 回传，不会因 Primary 切换而串台。团队 Bot 私有话题升为 Primary 后，下一次 `bot_memory_*` 工具调用立即按共享话题隔离私有记忆。
-  - **Bot Task List（`Tasks` Tab 与 `bot_task_*` 工具）**：工作台默认首 Tab 为 `Tasks`，集中展示该 Bot 的结构化任务（业务态与实时 Agent 执行态分离，执行已结束但业务仍为进行中时显示红色待验收告警）。单轮简单问答不建单；多步需求或调用 `bot_dispatch_agent`、`bot_handoff_workspace`、`team_bot_delegate` 及受管 Bot 调起原生子 Agent（`agent.create.after`）未传 `taskId` 时自动补建并同步渲染线程单行卡片（`BotTaskTimelineCard`）；每次会话注入至多 12 条 / 2048 bytes 精简活跃任务摘要；人工可随时在面板新建、编辑、转派、结单或点击「立即派给 Bot 执行」。
+  - **委派线程隔离（`threadMode` 与 `taskId`）**：`team_bot_delegate` 支持 `threadMode?: "auto" | "reuse_caller" | "per_task" | "new_thread"`（默认 `"auto"`）。人类开发 Agent 未传 `taskId` 时维持 `reuse_caller`（`thr_del_<hash(bot:caller)>`），保证多轮评审连贯；显式传入 `taskId` 以及 Bot→Bot 委派默认走 `per_task`（`thr_del_tsk_<hash(bot:task)>`），允许上游 Bot 并行派发多件独立任务给同一目标 Bot 且不再互相撞 `bot_busy`，追问或返工时带回 `[Bot Result]` 中的 `Task ID` 即可回到原专属线程。`new_thread` 强制新建随机 `thr_del_<12hex>` 线程，且 `reuse_caller` 不会误匹配 `thr_del_tsk_*` 或 `new_thread` 线程。服务端已移除标题兜底匹配，避免不同调用方的同名 Plan Gate 或委派串台；`thr_del_tsk_*` 沿用 7 天 `auto_stale` 归档与自动复活策略（若底层 Paseo Agent 已删除或已归档则跳过复活并另建替代线程）。
+  - **Bot Task List（`Tasks` Tab 与 `bot_task_*` 工具）**：工作台默认首 Tab 为 `Tasks`，集中展示该 Bot 的结构化任务（业务态与实时 Agent 执行态分离：仅 `failed`/`aborted`/`canceled` 计为失败红灯，`closed`/`archived` 子 Agent 计为已结束并在宽限期后提示 `execution_finished_unconfirmed`）。单轮简单问答不建单；多步需求或调用 `bot_dispatch_agent`、`bot_handoff_workspace`、`team_bot_delegate` 及受管 Bot 调起原生子 Agent（`agent.create.after`）未传 `taskId` 时自动补建并同步渲染线程单行卡片（`BotTaskTimelineCard`）。为减少重复建单：`agent.create.before` 将校验合法的 `labels["team-collab.task-id"]`（兼容键名首尾多余引号）透传到 `metadata`，`agent.create.after` 在缺 `task-id` 或缺 `parentAgentId` 时非阻塞回退读取 `agents.ref(id).current().labels`，不放宽越权校验并在拒绝无权 `explicitTaskId` 后显式清除残留元数据；`bot_dispatch_agent` 复用目标 Agent 上同 Bot 的活跃任务（优先手动任务，再按 `updatedAt` 降序），`agent.create.after` 仅在未传显式 `task-id` 时（显式无效或越权 ID 绝不回落猜绑）复用同 Workspace 下同 Bot 的唯一活跃任务（存在 1 条手动 + >=1 条自动活跃任务时优先复用唯一手动任务，无手动且仅 1 条自动时复用该任务，0 条或 >=2 条歧义才自动建单）。父任务从非终态进入 `done`/`cancelled` 时逐层校验并剪枝：仅在无执行链接或全部执行链接明确终态时（`liveMap === null` 或含 `unknown` 一律 fail-closed 不误关）级联收口同 Bot 的 `autoCreated` 子孙任务，且不穿透跨 Bot、活跃手动或未关闭的活跃自动中间子树。每次会话注入至多 12 条 / 2048 bytes 精简活跃任务摘要；人工可随时在面板新建、编辑、转派、结单或点击「立即派给 Bot 执行」。
   - **全局协同拓扑图与任务推进图（`team-collab-bot-graph`）**：可从 `BotDock`、Bot `Tasks` 工具栏、`team-usage` 顶栏或命令中心（`team-collab-open-bot-graph`）打开。**全局协同拓扑图**按三层（成员与触发器 → Bots → 工作区与 Agents）展示纯动态双层 `Bot ↔ Bot` 协作连线（当前活跃实线 + 可一键开关并设备级持久化 `botGraphShowHistory30d` 的近 30 天历史虚线），自动将已归档 Agent 折叠为 `+N 已归档` 计数徽章，点击可在右侧抽屉原地处理 `pending permission` 审批并直跳会话或工作区；**任务推进图**按单根任务切换 Bot 泳道或 DAG 树，清晰呈现子任务拆解、依赖满足情况、耗时、阻塞原因与交付物，并与拓扑子图双向联动。图谱接口严格按调用成员过滤私有 Bot 隐私边界。
   - **工作台状态记忆**：设备偏好 `sidebar-device-prefs` 自动记住每个 Bot 上次活跃话题、未发送草稿（LRU-50）、Inspector Tab、桌面分栏宽度以及 `botGraphShowHistory30d` 开关。
   - 当前会话的模型与权限切换直接使用内嵌原生 `<AgentChat>` 控件，Bot 默认配置在顶栏模型徽标或 Inspector 中调整，并可通过 `⋯` 菜单一键跳转原生 Agent 会话（`+ Bot` 挂载仅用于人类 Agent 会话）。

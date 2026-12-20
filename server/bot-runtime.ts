@@ -163,6 +163,26 @@ export function computeDelegationThreadId(botId: string, callerAgentId: string):
     .slice(0, 12)}`;
 }
 
+export function computeTaskDelegationThreadId(botId: string, taskId: string): string {
+  return `thr_del_tsk_${crypto
+    .createHash("sha256")
+    .update(`${botId}:task:${taskId}`)
+    .digest("hex")
+    .slice(0, 12)}`;
+}
+
+export function isTaskDelegationThreadId(threadId: string): boolean {
+  return threadId.startsWith("thr_del_tsk_");
+}
+
+function extractTaskKeyFromSourceAgentRef(ref: string | null | undefined): string | null {
+  if (!ref) return null;
+  const idx = ref.lastIndexOf("|task:");
+  if (idx === -1) return null;
+  const key = ref.slice(idx + "|task:".length).trim();
+  return key || null;
+}
+
 function slugifyBotId(rawName: string, templateId?: string): string {
   const base = rawName
     .trim()
@@ -342,6 +362,7 @@ export class BotRuntime {
     paseo: PaseoApi,
   ) => Promise<AddWorkspaceHandoffAnnotationOutput>;
   private readonly recentAutomatedSendAtByAgent = new Map<string, number>();
+  private readonly inFlightDelegationThreadById = new Map<string, Promise<BotThreadSummary>>();
   private beforeDeleteBotHook:
     | ((botId: string, paseo: PaseoApi | null | undefined) => void)
     | null = null;
@@ -2488,6 +2509,16 @@ export class BotRuntime {
     return this.resolveBotMcpServers(bot).attachedMcpServers.map((item) => item.name || item.id);
   }
 
+  private generateUniqueThreadId(prefix: string): string {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const candidate = `${prefix}_${crypto.randomBytes(6).toString("hex")}`;
+      if (!this.memoryStore.getThread(candidate)) {
+        return candidate;
+      }
+    }
+    throw new Error(`Failed to allocate unique thread ID with prefix '${prefix}' after 8 attempts`);
+  }
+
   private async ensureIsolatedNamedThread(params: {
     bot: BotDefinition;
     deterministicId: string;
@@ -2506,7 +2537,7 @@ export class BotRuntime {
     }
     const existingRow = this.memoryStore.getThread(params.deterministicId);
     const threadId = existingRow
-      ? `${params.randomPrefix}_${crypto.randomBytes(6).toString("hex")}`
+      ? this.generateUniqueThreadId(params.randomPrefix)
       : params.deterministicId;
     params.onBeforeCreateThreadAgent?.(threadId);
     const createdAgentId = await this.createManagedThreadAgent({
@@ -2570,75 +2601,153 @@ export class BotRuntime {
     callerTitle?: string | null;
     taskSummary?: string | null;
     actorMemberId?: string | null;
+    threadMode?: "reuse_caller" | "per_task" | "new_thread";
+    taskId?: string | null;
     paseo: PaseoApi | null | undefined;
     onBeforeCreateThreadAgent?: (threadId: string) => void;
   }): Promise<BotThreadSummary> {
     const { bot, callerAgentId, callerTitle, taskSummary, actorMemberId, paseo } = params;
+    const resolvedMode = params.threadMode ?? "reuse_caller";
+    const cleanTaskId = params.taskId?.trim() || null;
+    if (resolvedMode === "per_task" && !cleanTaskId) {
+      throw new Error(
+        "ensureDelegationThread with threadMode='per_task' requires a non-empty taskId",
+      );
+    }
     const label = callerTitle?.trim() || callerAgentId.slice(0, 8);
     const delegationTitle = formatDelegationThreadTitle(label, taskSummary);
-    const sourceAgentRef = `${this.getHostId()}:${callerAgentId}`;
-    const deterministicId = computeDelegationThreadId(bot.id, callerAgentId);
-    const activeThreads = this.memoryStore.listThreads(bot.id);
-    const matchedThread = activeThreads.find(
-      (t) =>
-        t.threadId === deterministicId ||
-        (t.sourceAgentRef &&
-          t.sourceAgentRef === sourceAgentRef &&
-          resolveBotThreadKind(t) === "delegation") ||
-        (t.title === delegationTitle && resolveBotThreadKind(t) === "delegation"),
-    );
-    if (matchedThread) {
-      this.memoryStore.setThreadDelegationSettled(matchedThread.threadId, null);
-      return this.memoryStore.getThread(matchedThread.threadId) ?? matchedThread;
+    const baseCallerRef = `${this.getHostId()}:${callerAgentId}`;
+    const createdByMemberId = actorMemberId?.trim() || bot.ownerMemberId;
+
+    if (resolvedMode === "new_thread") {
+      const threadId = this.generateUniqueThreadId("thr_del");
+      const sourceAgentRef = `${baseCallerRef}|new`;
+      params.onBeforeCreateThreadAgent?.(threadId);
+      const createdAgentId = await this.createManagedThreadAgent({
+        bot,
+        threadId,
+        title: delegationTitle,
+        paseo,
+      });
+      if (!createdAgentId) {
+        return this.ensureThreadAgent({
+          bot,
+          actorMemberId: createdByMemberId,
+          paseo,
+        });
+      }
+      const now = new Date().toISOString();
+      const record: BotThreadSummary = {
+        threadId,
+        botId: bot.id,
+        agentId: createdAgentId,
+        title: delegationTitle,
+        isPrimary: false,
+        kind: "delegation",
+        sourceAgentRef,
+        titleSource: "auto",
+        createdByMemberId,
+        createdAt: now,
+        lastActivityAt: now,
+      };
+      this.memoryStore.upsertThread(record);
+      return record;
     }
 
-    const existingRow = this.memoryStore.getThread(deterministicId);
-    if (existingRow?.archivedAt && existingRow.archivedReason === "auto_stale") {
-      let agentArchived = false;
-      if (paseo?.agents?.ref) {
-        const refreshed = await paseo.agents
-          .ref(existingRow.agentId)
-          .refresh()
-          .catch(() => null);
-        const hostArchivedAt = refreshed?.agent?.archivedAt ?? null;
-        if (typeof hostArchivedAt === "string" && hostArchivedAt.trim().length > 0) {
-          this.handleManagedAgentArchived(existingRow.agentId, hostArchivedAt);
+    const deterministicId =
+      resolvedMode === "per_task"
+        ? computeTaskDelegationThreadId(bot.id, cleanTaskId!)
+        : computeDelegationThreadId(bot.id, callerAgentId);
+    const sourceAgentRef =
+      resolvedMode === "per_task" ? `${baseCallerRef}|task:${cleanTaskId!}` : baseCallerRef;
+    const flightKey = `${bot.id}:${deterministicId}`;
+    const existingFlight = this.inFlightDelegationThreadById.get(flightKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
+
+    const promise = (async (): Promise<BotThreadSummary> => {
+      const activeThreads = this.memoryStore.listThreads(bot.id);
+      const matchedThread =
+        resolvedMode === "per_task"
+          ? (activeThreads.find((t) => t.threadId === deterministicId) ??
+            activeThreads.find(
+              (t) =>
+                resolveBotThreadKind(t) === "delegation" &&
+                isTaskDelegationThreadId(t.threadId) &&
+                extractTaskKeyFromSourceAgentRef(t.sourceAgentRef) === cleanTaskId,
+            ))
+          : (activeThreads.find((t) => t.threadId === deterministicId) ??
+            activeThreads.find(
+              (t) =>
+                resolveBotThreadKind(t) === "delegation" &&
+                !isTaskDelegationThreadId(t.threadId) &&
+                t.sourceAgentRef === sourceAgentRef,
+            ));
+      if (matchedThread) {
+        this.memoryStore.setThreadDelegationSettled(matchedThread.threadId, null);
+        return this.memoryStore.getThread(matchedThread.threadId) ?? matchedThread;
+      }
+
+      const existingRow = this.memoryStore.getThread(deterministicId);
+      if (existingRow?.archivedAt && existingRow.archivedReason === "auto_stale") {
+        let agentArchived = false;
+        const refreshState = await this.inspectManagedAgentRefreshState(existingRow.agentId, paseo);
+        if (refreshState.deleted || refreshState.archivedAt) {
+          this.handleManagedAgentArchived(
+            existingRow.agentId,
+            refreshState.archivedAt ?? new Date().toISOString(),
+          );
           agentArchived = true;
         }
-      }
-      if (!agentArchived) {
-        const revived = this.memoryStore.reviveAutoStaleThread(existingRow.threadId, {
-          title: delegationTitle,
-          sourceAgentRef,
-          timestamp: new Date().toISOString(),
-        });
-        if (revived) {
-          if (paseo?.agents?.ref) {
-            const ref = paseo.agents.ref(revived.agentId) as {
-              setTitle?: (title: string) => Promise<unknown>;
-            };
-            if (typeof ref?.setTitle === "function") {
-              await ref.setTitle(delegationTitle).catch(() => {});
+        if (!agentArchived) {
+          const revived = this.memoryStore.reviveAutoStaleThread(existingRow.threadId, {
+            title: delegationTitle,
+            sourceAgentRef,
+            timestamp: new Date().toISOString(),
+          });
+          if (revived) {
+            if (paseo?.agents?.ref) {
+              const ref = paseo.agents.ref(revived.agentId) as {
+                setTitle?: (title: string) => Promise<unknown>;
+              };
+              if (typeof ref?.setTitle === "function") {
+                await ref.setTitle(delegationTitle).catch(() => {});
+              }
             }
+            return revived;
           }
-          return revived;
+          const current = this.memoryStore.getThread(existingRow.threadId);
+          if (current && !current.archivedAt) {
+            this.memoryStore.setThreadDelegationSettled(current.threadId, null);
+            return this.memoryStore.getThread(current.threadId) ?? current;
+          }
         }
       }
-    }
 
-    return this.ensureIsolatedNamedThread({
-      bot,
-      deterministicId,
-      title: delegationTitle,
-      randomPrefix: "thr_del",
-      kind: "delegation",
-      sourceAgentRef,
-      titleSource: "auto",
-      createdByMemberId: actorMemberId?.trim() || bot.ownerMemberId,
-      matchedThread,
-      paseo,
-      onBeforeCreateThreadAgent: params.onBeforeCreateThreadAgent,
-    });
+      return this.ensureIsolatedNamedThread({
+        bot,
+        deterministicId,
+        title: delegationTitle,
+        randomPrefix: resolvedMode === "per_task" ? "thr_del_tsk" : "thr_del",
+        kind: "delegation",
+        sourceAgentRef,
+        titleSource: "auto",
+        createdByMemberId,
+        matchedThread,
+        paseo,
+        onBeforeCreateThreadAgent: params.onBeforeCreateThreadAgent,
+      });
+    })();
+
+    this.inFlightDelegationThreadById.set(flightKey, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlightDelegationThreadById.get(flightKey) === promise) {
+        this.inFlightDelegationThreadById.delete(flightKey);
+      }
+    }
   }
 
   async createThread(

@@ -651,7 +651,7 @@ export type RosterMemberStatus = Omit<z.infer<typeof RosterMemberStatusSchema>, 
 };
 
 export const DiscoveredHostAccountSchema = z.object({
-  source: z.enum(["tea", "gh", "glab", "git-global"]),
+  source: z.enum(["gt", "tea", "gh", "glab", "git-global"]),
   gitProvider: GitProviderKindSchema.default("gitea"),
   loginName: z.string(),
   suggestedId: TeamMemberIdSchema,
