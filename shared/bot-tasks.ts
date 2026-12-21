@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { BotIdSchema, BotTaskThreadBriefSchema } from "./bots.js";
+import {
+  BotDelegationRecordSchema,
+  BotIdSchema,
+  BotReviewVerdictSchema,
+  BotTaskThreadBriefSchema,
+} from "./bots.js";
 
 export const TEAM_COLLAB_TASK_ID_META_KEY = "team-collab.task-id" as const;
 export const TEAM_COLLAB_BOT_TASK_TIMELINE_KIND = "team-collab-bot-task-card" as const;
@@ -44,11 +49,24 @@ export type BotTaskRequesterKind = z.infer<typeof BotTaskRequesterKindSchema>;
 export const BotTaskAutoCreateSourceSchema = z.enum([
   "dispatch",
   "delegation",
+  "delegation_caller_backfill",
   "handoff",
   "native_create_agent_hook",
   "schedule",
 ]);
 export type BotTaskAutoCreateSource = z.infer<typeof BotTaskAutoCreateSourceSchema>;
+
+export const BotTaskExecutorKindSchema = z.enum(["self", "bot", "agent", "member"]);
+export type BotTaskExecutorKind = z.infer<typeof BotTaskExecutorKindSchema>;
+
+export const BotTaskOutboundGroupKindSchema = z.enum(["root", "unattached_legacy"]);
+export type BotTaskOutboundGroupKind = z.infer<typeof BotTaskOutboundGroupKindSchema>;
+
+export const BotTaskDelegationRunSchema = BotDelegationRecordSchema.extend({
+  attemptIndex: z.number().int().positive(),
+  durationMs: z.number().nonnegative().nullable().catch(null).default(null),
+});
+export type BotTaskDelegationRun = z.infer<typeof BotTaskDelegationRunSchema>;
 
 export const BotTaskLinkKindSchema = z.enum([
   "agent",
@@ -249,6 +267,16 @@ export const BotTaskRecordSchema = z.object({
   driftReason: BotTaskDriftReasonSchema.nullable().default(null),
   sourceThread: BotTaskThreadBriefSchema.nullable().optional(),
   linkedThreads: z.array(BotTaskThreadBriefSchema).optional(),
+  executorKind: BotTaskExecutorKindSchema.catch("self").optional(),
+  executorKinds: z.array(BotTaskExecutorKindSchema).optional(),
+  executorTargetLabel: z.string().trim().max(160).nullable().catch(null).optional(),
+  delegationRunCount: z.number().int().nonnegative().catch(0).optional(),
+  latestDelegationVerdict: BotReviewVerdictSchema.nullable().catch(null).optional(),
+  delegationDepth: z.number().int().min(0).max(8).catch(0).optional(),
+  delegationDepthLimitReached: z.boolean().catch(false).optional(),
+  reopenCount: z.number().int().nonnegative().catch(0).optional(),
+  outboundGroupKind: BotTaskOutboundGroupKindSchema.catch("root").optional(),
+  rootTaskTitle: z.string().trim().max(160).nullable().catch(null).optional(),
 });
 export type BotTaskRecord = z.infer<typeof BotTaskRecordSchema>;
 
@@ -266,6 +294,8 @@ export const BotTaskDetailSchema = z.object({
   events: z.array(BotTaskEventSchema).default([]),
   parentTask: BotTaskSiblingSummarySchema.nullable().default(null),
   childTasks: z.array(BotTaskSiblingSummarySchema).default([]),
+  delegations: z.array(BotTaskDelegationRunSchema).optional(),
+  outboundDelegations: z.array(BotTaskDelegationRunSchema).optional(),
 });
 export type BotTaskDetail = z.infer<typeof BotTaskDetailSchema>;
 
@@ -404,6 +434,107 @@ export function hasBotTaskPendingPermission(
   task: Pick<BotTaskRecord, "status" | "executionSummary">,
 ): boolean {
   return countBotTaskPendingPermissions(task) > 0;
+}
+
+export interface DeriveBotTaskExecutorKindTaskInput {
+  readonly ownerBotId: string;
+  readonly links?: ReadonlyArray<
+    Pick<BotTaskLink, "kind" | "relation" | "targetId" | "targetBotId">
+  >;
+  readonly executionSummary?: {
+    readonly links?: ReadonlyArray<
+      Pick<BotTaskExecutionLinkSummary, "kind" | "relation" | "targetId" | "targetBotId">
+    >;
+  } | null;
+}
+
+export interface DeriveBotTaskExecutorKindContext {
+  readonly childTasks?: ReadonlyArray<{ readonly ownerBotId: string }>;
+  readonly ownerBotManagedAgentIds?: ReadonlySet<string> | readonly string[];
+}
+
+export interface DeriveBotTaskExecutorKindResult {
+  readonly executorKind: BotTaskExecutorKind;
+  readonly executorKinds: BotTaskExecutorKind[];
+}
+
+/**
+ * Derives the primary and composite executor kinds for a task strictly from its outbound
+ * links and direct child tasks (`member > bot > agent > self`), orthogonal to `requesterKind`.
+ * Inbound delegations (`targetBotId === ownerBotId`) and the owner bot's own managed thread
+ * agents do not count as outbound delegation or dispatched agents.
+ */
+export function deriveBotTaskExecutorKind(
+  task: DeriveBotTaskExecutorKindTaskInput,
+  ctx?: DeriveBotTaskExecutorKindContext,
+): DeriveBotTaskExecutorKindResult {
+  const cleanOwnerBotId = task.ownerBotId.trim();
+  const managedAgentIdSet = new Set<string>();
+  if (ctx?.ownerBotManagedAgentIds) {
+    for (const agentId of ctx.ownerBotManagedAgentIds) {
+      const cleanId = agentId.trim();
+      if (cleanId) managedAgentIdSet.add(cleanId);
+    }
+  }
+
+  let hasMember = false;
+  let hasBot = false;
+  let hasAgent = false;
+
+  const linkLists: Array<
+    ReadonlyArray<Pick<BotTaskLink, "kind" | "relation" | "targetId" | "targetBotId">>
+  > = [];
+  if (task.links && task.links.length > 0) {
+    linkLists.push(task.links);
+  }
+  if (task.executionSummary?.links && task.executionSummary.links.length > 0) {
+    linkLists.push(task.executionSummary.links);
+  }
+
+  for (let listIdx = 0; listIdx < linkLists.length; listIdx += 1) {
+    const list = linkLists[listIdx]!;
+    for (let i = 0; i < list.length; i += 1) {
+      const link = list[i]!;
+      if (link.relation === "hands_off" && (link.kind === "handoff" || link.kind === "workspace")) {
+        hasMember = true;
+      } else if (link.kind === "delegation" && link.relation === "delegates") {
+        const cleanTargetBotId =
+          typeof link.targetBotId === "string" ? link.targetBotId.trim() : "";
+        if (cleanTargetBotId !== "" && cleanTargetBotId !== cleanOwnerBotId) {
+          hasBot = true;
+        }
+      } else if (link.relation === "executes") {
+        if (link.kind === "dispatch") {
+          hasAgent = true;
+        } else if (link.kind === "agent") {
+          const cleanTargetId = link.targetId.trim();
+          if (cleanTargetId !== "" && !managedAgentIdSet.has(cleanTargetId)) {
+            hasAgent = true;
+          }
+        }
+      }
+    }
+  }
+
+  if (!hasBot && ctx?.childTasks) {
+    for (let i = 0; i < ctx.childTasks.length; i += 1) {
+      const childOwnerBotId = ctx.childTasks[i]!.ownerBotId.trim();
+      if (childOwnerBotId !== "" && childOwnerBotId !== cleanOwnerBotId) {
+        hasBot = true;
+        break;
+      }
+    }
+  }
+
+  const executorKinds: BotTaskExecutorKind[] = [];
+  if (hasMember) executorKinds.push("member");
+  if (hasBot) executorKinds.push("bot");
+  if (hasAgent) executorKinds.push("agent");
+
+  if (executorKinds.length === 0) {
+    return { executorKind: "self", executorKinds: ["self"] };
+  }
+  return { executorKind: executorKinds[0]!, executorKinds };
 }
 
 /**

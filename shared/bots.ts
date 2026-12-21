@@ -326,6 +326,8 @@ export const BotDelegationRecordSchema = z.object({
   callerWorkspaceId: z.string().nullable().default(null),
   callerTitle: z.string().nullable().default(null),
   callerBotId: BotIdSchema.nullable().catch(null).optional(),
+  callerThreadId: z.string().trim().min(1).nullable().catch(null).optional(),
+  callerTaskId: z.string().trim().min(1).nullable().catch(null).optional(),
   depth: z.number().int().min(0).max(8).catch(0).optional(),
   delegationChain: z
     .array(BotIdSchema)

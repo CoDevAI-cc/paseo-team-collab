@@ -22,7 +22,13 @@ import {
   BOT_TASK_MAX_TREE_DEPTH,
   BOT_TASK_PROMPT_MAX_BYTES,
   BOT_TASK_PROMPT_MAX_ITEMS,
+  BotTaskAutoCreateSourceSchema,
+  BotTaskDelegationRunSchema,
+  BotTaskDetailSchema,
+  BotTaskExecutorKindSchema,
+  BotTaskOutboundGroupKindSchema,
   BotTaskRecordSchema,
+  deriveBotTaskExecutorKind,
   DEFAULT_BOT_GUARDRAILS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   TEAM_COLLAB_BOT_ID_META_KEY,
@@ -189,7 +195,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       const verifyDb = new DatabaseSync(path.join(storeV0.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(12);
+      ).toBe(13);
       const tables = (
         verifyDb
           .prepare(`SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`)
@@ -282,7 +288,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       const verifyDb = new DatabaseSync(path.join(storeP1.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(12);
+      ).toBe(13);
       const disCols = (
         verifyDb.prepare(`PRAGMA table_info(bot_dispatches)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -397,7 +403,7 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       const verifyV4Db = new DatabaseSync(path.join(storeV4.botsRootDir, "bots.sqlite"));
       expect(
         (verifyV4Db.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(12);
+      ).toBe(13);
       const v4Tables = (
         verifyV4Db
           .prepare(`SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`)
@@ -4703,5 +4709,236 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       }),
     ).rejects.toThrow(/returned no agent ID/i);
     expect(sentByAgent.get("ag_disp_pri")).toBeUndefined();
+  });
+});
+
+describe("Batch 1 outbound ledger contracts and deriveBotTaskExecutorKind", () => {
+  it("re-exports new schemas from shared/contracts and keeps legacy records backward-compatible", () => {
+    expect(BotTaskAutoCreateSourceSchema.parse("delegation_caller_backfill")).toBe(
+      "delegation_caller_backfill",
+    );
+    expect(BotTaskExecutorKindSchema.options).toEqual(["self", "bot", "agent", "member"]);
+    expect(BotTaskOutboundGroupKindSchema.options).toEqual(["root", "unattached_legacy"]);
+
+    const legacyTask = BotTaskRecordSchema.parse({
+      taskId: "tsk_legacy_1",
+      rootTaskId: "tsk_legacy_1",
+      title: "Legacy task",
+      ownerBotId: "bot-a",
+      createdAt: "2026-12-20T00:00:00.000Z",
+      updatedAt: "2026-12-20T00:00:00.000Z",
+    });
+    expect(legacyTask.executorKind).toBeUndefined();
+    expect(legacyTask.delegationRunCount).toBeUndefined();
+
+    const run = BotTaskDelegationRunSchema.parse({
+      delegationId: "del_run_1",
+      callerAgentId: "ag_caller",
+      callerBotId: "bot-a",
+      callerThreadId: "thr_caller",
+      callerTaskId: "tsk_parent",
+      botId: "bot-b",
+      botName: "Bot B",
+      botThreadId: "thr_b",
+      botAgentId: "ag_b",
+      taskSummary: "Review API",
+      mode: "async",
+      status: "completed",
+      verdict: "approve",
+      callbackDelivered: true,
+      callbackAttempts: 2,
+      callbackLastError: null,
+      lastNotifiedTaskStatus: "done",
+      taskId: "tsk_child",
+      attemptIndex: 1,
+      durationMs: 1500,
+      createdAt: "2026-12-20T00:00:00.000Z",
+      updatedAt: "2026-12-20T00:00:02.000Z",
+      completedAt: "2026-12-20T00:00:01.500Z",
+    });
+    expect(run.attemptIndex).toBe(1);
+    expect(run.durationMs).toBe(1500);
+    expect(run.callbackAttempts).toBe(2);
+    expect(run.lastNotifiedTaskStatus).toBe("done");
+    expect(run.callerThreadId).toBe("thr_caller");
+    expect(run.callerTaskId).toBe("tsk_parent");
+
+    const detail = BotTaskDetailSchema.parse({
+      task: legacyTask,
+      delegations: [run],
+      outboundDelegations: [],
+    });
+    expect(detail.delegations).toHaveLength(1);
+    expect(detail.outboundDelegations).toEqual([]);
+  });
+
+  it("handles all 7 executorKind boundary cases with strict member > bot > agent > self priority", () => {
+    // 1. Empty links -> self
+    expect(
+      deriveBotTaskExecutorKind({
+        ownerBotId: "bot-a",
+        links: [],
+        executionSummary: { links: [] },
+      }),
+    ).toEqual({ executorKind: "self", executorKinds: ["self"] });
+
+    // 2. Inbound delegation only (targetBotId === ownerBotId) -> self
+    expect(
+      deriveBotTaskExecutorKind({
+        ownerBotId: "bot-b",
+        links: [
+          {
+            kind: "delegation",
+            relation: "delegates",
+            targetId: "del_inbound",
+            targetBotId: "bot-b",
+          },
+        ],
+      }),
+    ).toEqual({ executorKind: "self", executorKinds: ["self"] });
+
+    // 3. Outbound delegation (targetBotId !== ownerBotId) and cross-bot direct child task -> bot
+    expect(
+      deriveBotTaskExecutorKind({
+        ownerBotId: "bot-a",
+        links: [
+          {
+            kind: "delegation",
+            relation: "delegates",
+            targetId: "del_outbound",
+            targetBotId: "bot-b",
+          },
+        ],
+      }),
+    ).toEqual({ executorKind: "bot", executorKinds: ["bot"] });
+    expect(
+      deriveBotTaskExecutorKind(
+        { ownerBotId: "bot-a", links: [] },
+        { childTasks: [{ ownerBotId: "bot-a" }, { ownerBotId: "bot-b" }] },
+      ),
+    ).toEqual({ executorKind: "bot", executorKinds: ["bot"] });
+
+    // 4. Dispatch / non-managed agent -> agent; owner bot's own managed agent excluded -> self
+    expect(
+      deriveBotTaskExecutorKind(
+        {
+          ownerBotId: "bot-a",
+          links: [
+            {
+              kind: "agent",
+              relation: "executes",
+              targetId: "ag_bot_self_thread",
+              targetBotId: "bot-a",
+            },
+          ],
+        },
+        { ownerBotManagedAgentIds: new Set(["ag_bot_self_thread"]) },
+      ),
+    ).toEqual({ executorKind: "self", executorKinds: ["self"] });
+    expect(
+      deriveBotTaskExecutorKind({
+        ownerBotId: "bot-a",
+        links: [
+          {
+            kind: "dispatch",
+            relation: "executes",
+            targetId: "dsp_1",
+            targetBotId: "bot-a",
+          },
+        ],
+      }),
+    ).toEqual({ executorKind: "agent", executorKinds: ["agent"] });
+
+    // 5. Handoff / workspace hands_off -> member (takes precedence over bot and agent)
+    expect(
+      deriveBotTaskExecutorKind({
+        ownerBotId: "bot-a",
+        links: [
+          {
+            kind: "handoff",
+            relation: "hands_off",
+            targetId: "hoff_1",
+            targetBotId: null,
+          },
+          {
+            kind: "delegation",
+            relation: "delegates",
+            targetId: "del_out_2",
+            targetBotId: "bot-b",
+          },
+          {
+            kind: "dispatch",
+            relation: "executes",
+            targetId: "dsp_2",
+            targetBotId: "bot-a",
+          },
+        ],
+      }),
+    ).toEqual({ executorKind: "member", executorKinds: ["member", "bot", "agent"] });
+    expect(
+      deriveBotTaskExecutorKind({
+        ownerBotId: "bot-a",
+        links: [
+          {
+            kind: "workspace",
+            relation: "hands_off",
+            targetId: "ws_1",
+            targetBotId: null,
+          },
+        ],
+      }),
+    ).toEqual({ executorKind: "member", executorKinds: ["member"] });
+
+    // 6. Hybrid Bot + Agent -> primary "bot" with executorKinds ["bot", "agent"]
+    expect(
+      deriveBotTaskExecutorKind({
+        ownerBotId: "bot-a",
+        links: [
+          {
+            kind: "delegation",
+            relation: "delegates",
+            targetId: "del_mix",
+            targetBotId: "bot-c",
+          },
+        ],
+        executionSummary: {
+          links: [
+            {
+              kind: "agent",
+              relation: "executes",
+              targetId: "ag_worker_1",
+              targetBotId: "bot-a",
+            },
+          ],
+        },
+      }),
+    ).toEqual({ executorKind: "bot", executorKinds: ["bot", "agent"] });
+
+    // 7. Schedule requesterKind stays orthogonal to executorKind
+    const scheduledTask = BotTaskRecordSchema.parse({
+      taskId: "tsk_sched_1",
+      rootTaskId: "tsk_sched_1",
+      title: "Scheduled audit",
+      ownerBotId: "bot-a",
+      requesterKind: "schedule",
+      requesterId: "sched_daily",
+      links: [
+        {
+          linkId: "tlk_dsp_1",
+          taskId: "tsk_sched_1",
+          kind: "dispatch",
+          targetId: "dsp_sched",
+          relation: "executes",
+          createdAt: "2026-12-20T00:00:00.000Z",
+        },
+      ],
+      createdAt: "2026-12-20T00:00:00.000Z",
+      updatedAt: "2026-12-20T00:00:00.000Z",
+    });
+    expect(scheduledTask.requesterKind).toBe("schedule");
+    expect(deriveBotTaskExecutorKind(scheduledTask)).toEqual({
+      executorKind: "agent",
+      executorKinds: ["agent"],
+    });
   });
 });
