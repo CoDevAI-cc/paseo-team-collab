@@ -4,10 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BotMemoryStore } from "../server/bot-memory.js";
+import { BotRuntime } from "../server/bot-runtime.js";
 import { BotStore } from "../server/bot-store.js";
 import { createBotBuiltinTools } from "../server/bot-tools.js";
+import { SecretStore } from "../server/secret-store.js";
 import { UsageLedger } from "../server/usage-ledger.js";
-import { BotDefinitionSchema } from "../shared/contracts.js";
+import { BotDefinitionSchema, BotHubBindingSchema } from "../shared/contracts.js";
 import { makeBotDefinition } from "./helpers/bot-fixtures.js";
 
 const FAKE_CRED = "cdah_env_integration_secret_abc123";
@@ -612,6 +615,293 @@ describe("Bot Hub binding tools and state machine", () => {
 
     for (const spy of [logSpy, infoSpy, warnSpy, errorSpy]) {
       expect(JSON.stringify(spy.mock.calls)).not.toContain(FAKE_CRED);
+    }
+  });
+
+  it("parses Phase 1 hubBinding without detail digest fields as null defaults", () => {
+    const parsed = BotHubBindingSchema.parse({
+      hubUrl: "https://hub.example.test/",
+      envId: 9,
+      envSlug: "mac-m4",
+      blueprintId: "42",
+      state: "attached",
+      lastSyncedDigest: "sha_bp_legacy",
+      lastSeenDigest: "sha_bp_legacy",
+      lastSeenAt: "2026-12-20T00:00:00.000Z",
+    });
+    expect(parsed.lastSyncedDigest).toBe("sha_bp_legacy");
+    expect(parsed.lastSyncedDetailDigest).toBeNull();
+    expect(parsed.lastSyncedAt).toBeNull();
+  });
+
+  it("unconditionally gates bot_hub_apply_blueprint and bot_hub_promote_skill even under auto writePolicy", async () => {
+    const bot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "auto-policy-bot",
+        scope: "team",
+        ownerMemberId: "owner-jerry",
+        teamSlug: "core",
+        guardrails: {
+          dailyBudgetUsd: 5,
+          maxAutoRunsPerHour: 12,
+          eventCooldownSec: 120,
+          writePolicy: "auto",
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce",
+        },
+        hubBinding: {
+          hubUrl: "https://hub.example.test",
+          envId: 9,
+          envSlug: "mac-m4",
+          blueprintId: "42",
+          state: "attached",
+          lastSyncedDigest: null,
+          lastSyncedDetailDigest: null,
+          lastSyncedAt: null,
+          lastSeenDigest: null,
+          lastSeenAt: null,
+        },
+      }),
+    );
+    botStore.ensureBotDir(bot.id, "", "# Mem\n");
+    botStore.writePrivateSkill(bot.id, "safe-skill", "# Safe Skill\n");
+    writeCredFile();
+
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const toolsList = createBotBuiltinTools({
+      bot,
+      hostId: "test-host",
+      botStore,
+      usageLedger,
+      triggeredByMemberId: "alice",
+    });
+    const tools = new Map(toolsList.map((t) => [t.name, t]));
+    const ctx = makeToolCtx();
+
+    // Unconfirmed calls MUST return confirmationRequired even when writePolicy === "auto"
+    const applyBlocked = await tools
+      .get("bot_hub_apply_blueprint")!
+      .execute({ expectedDetailDigest: "sha_d1", confirmed: false }, ctx);
+    expect(applyBlocked.structuredContent).toEqual({ confirmationRequired: true });
+
+    const promoteBlocked = await tools
+      .get("bot_hub_promote_skill")!
+      .execute({ skillId: "safe-skill", confirmed: false }, ctx);
+    expect(promoteBlocked.structuredContent).toEqual({ confirmationRequired: true });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Diff tool is read-only and uses triggeredByMemberId ("alice")
+    const detailBody = {
+      id: 42,
+      slug: "ops-bp",
+      name: "Ops BP",
+      role_description: null,
+      updated_at: "2026-12-21T00:00:00.000Z",
+      content_sha256: "sha_d1",
+      blueprint_content_sha256: "sha_bp1",
+      style_content_sha256: null,
+      soul: "# Hub Soul",
+      agents: "# Hub Agents",
+      style: null,
+      skills: [],
+      knowledge_loadout: {
+        code_graph_ids: [],
+        wiki_ids: [],
+        auto_mount_mcp: false,
+        inject_index_summary: false,
+      },
+      memory_policy: {
+        capture_mode: "auto",
+        read_scopes: ["team"],
+        write_scope: "private",
+        auto_mount_mcp: false,
+        inject_core_profile: true,
+      },
+      capability_intent: {},
+    };
+    fetchMock.mockResolvedValueOnce(jsonResponse(detailBody));
+    const diffRes = await tools.get("bot_hub_diff_blueprint")!.execute({}, ctx);
+    expect(diffRes.structuredContent).toMatchObject({
+      status: "ok",
+      expectedDetailDigest: "sha_d1",
+    });
+    expect(fetchMock.mock.calls[0]?.[0]).toContain("?memberId=alice");
+
+    // Confirmed apply succeeds
+    fetchMock.mockResolvedValueOnce(jsonResponse(detailBody));
+    const applyOk = await tools
+      .get("bot_hub_apply_blueprint")!
+      .execute({ expectedDetailDigest: "sha_d1", confirmed: true }, ctx);
+    expect(applyOk.structuredContent).toMatchObject({ status: "ok", applied: true });
+    expect(botStore.readSoul(bot.id)).toBe("# Hub Soul");
+
+    // Confirmed promote sends memberId=alice and never leaks credential
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        {
+          ok: true,
+          status: "staged_hub_local",
+          deduplicated: false,
+          candidate_id: "msc_1",
+          staged_skill_id: "sk_1",
+          skill_slug: "safe-skill",
+          content_hash: "sha_s1",
+          source_id: null,
+          branch: null,
+          commit_sha: null,
+          pr_url: null,
+          pr_number: null,
+          manual_hint: null,
+          warnings: [],
+        },
+        202,
+      ),
+    );
+    const promoteOk = await tools
+      .get("bot_hub_promote_skill")!
+      .execute({ skillId: "safe-skill", confirmed: true }, ctx);
+    expect(promoteOk.structuredContent).toMatchObject({
+      status: "ok",
+      promoteStatus: "staged_hub_local",
+    });
+    const reqBody = JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body)) as Record<
+      string,
+      unknown
+    >;
+    expect(reqBody.memberId).toBe("alice");
+    expect("publish_mode" in reqBody).toBe(false);
+    expect(JSON.stringify(promoteOk)).not.toContain(FAKE_CRED);
+  });
+
+  it("enforces BotRuntime authorization before network or disk access on Phase 1.5 RPCs", async () => {
+    const memoryStore = new BotMemoryStore(botStore);
+    const secretStore = new SecretStore({ dataDir: tmpDir });
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "test-host",
+      getRosterMembers: () => [
+        {
+          id: "owner-a",
+          name: "Owner A",
+          email: "owner@example.com",
+          enabled: true,
+          teams: ["alpha"],
+        },
+        {
+          id: "viewer-a",
+          name: "Viewer A",
+          email: "viewer@example.com",
+          enabled: true,
+          teams: ["alpha"],
+        },
+        {
+          id: "outsider",
+          name: "Outsider",
+          email: "out@example.com",
+          enabled: true,
+          teams: ["beta"],
+        },
+      ],
+      usageLedger,
+    });
+
+    try {
+      const bot = botStore.upsertBot(
+        makeBotDefinition({
+          id: "auth-team-bot",
+          scope: "team",
+          teamSlug: "alpha",
+          ownerMemberId: "owner-a",
+          maintainerMemberIds: [],
+          hubBinding: {
+            hubUrl: "https://hub.example.test",
+            envId: 9,
+            envSlug: "mac-m4",
+            blueprintId: "42",
+            state: "attached",
+            lastSyncedDigest: null,
+            lastSyncedDetailDigest: null,
+            lastSyncedAt: null,
+            lastSeenDigest: null,
+            lastSeenAt: null,
+          },
+        }),
+      );
+      botStore.ensureBotDir(bot.id, "# Soul", "# Mem");
+      botStore.writePrivateSkill(bot.id, "auth-skill", "# Skill\n");
+      writeCredFile();
+
+      const fetchMock = vi.fn<typeof fetch>(async () =>
+        jsonResponse({
+          id: 42,
+          slug: "ops-bp",
+          name: "Ops BP",
+          role_description: null,
+          updated_at: "2026-12-21T00:00:00.000Z",
+          content_sha256: "sha_auth",
+          blueprint_content_sha256: "sha_bp_auth",
+          style_content_sha256: null,
+          soul: "# Hub Soul",
+          agents: "# Hub Agents",
+          style: null,
+          skills: [],
+          knowledge_loadout: {
+            code_graph_ids: [],
+            wiki_ids: [],
+            auto_mount_mcp: false,
+            inject_index_summary: false,
+          },
+          memory_policy: {
+            capture_mode: "auto",
+            read_scopes: ["team"],
+            write_scope: "private",
+            auto_mount_mcp: false,
+            inject_core_profile: true,
+          },
+          capability_intent: {},
+        }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+
+      // Outsider rejected on preview before any fetch
+      await expect(
+        runtime.previewHubBlueprint({ botId: bot.id, actorMemberId: "outsider" }),
+      ).rejects.toThrow(/Permission denied/);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // Viewer can preview (read-only)
+      const viewerPreview = await runtime.previewHubBlueprint({
+        botId: bot.id,
+        actorMemberId: "viewer-a",
+      });
+      expect(viewerPreview.status).toBe("ok");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Viewer (non-editor) rejected on apply and promote BEFORE any fetch or disk write
+      fetchMock.mockClear();
+      await expect(
+        runtime.applyHubBlueprint({
+          botId: bot.id,
+          actorMemberId: "viewer-a",
+          expectedDetailDigest: "sha_auth",
+        }),
+      ).rejects.toThrow(/Permission denied/);
+      await expect(
+        runtime.promoteHubSkill({
+          botId: bot.id,
+          actorMemberId: "viewer-a",
+          skillId: "auth-skill",
+        }),
+      ).rejects.toThrow(/Permission denied/);
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      memoryStore.close();
     }
   });
 });

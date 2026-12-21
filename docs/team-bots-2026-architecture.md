@@ -289,19 +289,19 @@ sequenceDiagram
 
 ### 12.2 Phase 1 范围与 Hub 依赖矩阵
 
-| 能力项                                                         | Hub 依赖                                                                     | 当前状态                                                 |
-| :------------------------------------------------------------- | :--------------------------------------------------------------------------- | :------------------------------------------------------- |
-| 惰性读取 `~/.cdah/env-credential.json` / `CDAH_ENV_CREDENTIAL` | 无 Hub 依赖                                                                  | 已完成（`server/hub-credentials.ts`，缺省即 Standalone） |
-| `BotHubBindingSchema`                                          | 无 Hub 依赖                                                                  | 已完成（`shared/bots.ts`，可选字段、无密钥元数据）       |
-| `sync_baseline` 摘要 diff                                      | H3a `GET /api/agent-hub/env-daemon/team-bots/baseline`                       | 客户端与 4 个工具已完成；Hub 分支已实现，未合入 / 未部署 |
-| `sync_baseline` 蓝图正文三方合并                               | H3a-detail `GET /api/agent-hub/env-daemon/team-bots/blueprints/:blueprintId` | Hub 未实现，阻塞                                         |
-| `promote_skill`                                                | H3b `POST /api/agent-hub/env-daemon/team-bots/skills/promote`                | Hub 未实现，阻塞                                         |
+| 能力项                                                         | Hub 依赖                                                                     | 当前状态                                                                                                                     |
+| :------------------------------------------------------------- | :--------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------- |
+| 惰性读取 `~/.cdah/env-credential.json` / `CDAH_ENV_CREDENTIAL` | 无 Hub 依赖                                                                  | 已完成（`server/hub-credentials.ts`，缺省即 Standalone）                                                                     |
+| `BotHubBindingSchema`                                          | 无 Hub 依赖                                                                  | 已完成（`shared/bots.ts`，可选字段、无密钥元数据）                                                                           |
+| `sync_baseline` 摘要 diff                                      | H3a `GET /api/agent-hub/env-daemon/team-bots/baseline`                       | 客户端与 4 个工具已完成；Hub 分支已实现，未合入 / 未部署                                                                     |
+| `sync_baseline` 蓝图正文三方合并                               | H3a-detail `GET /api/agent-hub/env-daemon/team-bots/blueprints/:blueprintId` | Phase 1.5 后端 / RPC / Tools 已完成（`server/hub-blueprint-sync.ts`、`shared/hub-three-way-merge.ts`）；UI 拆单至 Phase 1.5b |
+| `promote_skill`                                                | H3b `POST /api/agent-hub/env-daemon/team-bots/skills/promote`                | Phase 1.5 后端 / RPC / Tools 已完成（`shared/hub-skill-preflight.ts`、`server/hub-skill-promoter.ts`）；UI 拆单至 Phase 1.5b |
 
 ### 12.3 Backlog（不阻塞 Phase 1/2）
 
 - `cdah_env_*` rotate / 过期能力（现状：无独立 rotate、无过期字段，archive 即吊销）。
 - Hub `baseline` 去 `403 ENV_OWNER_REQUIRED` 的 owner 强依赖（改机器视图：全局资产 + `shared_group_id` 组共享）。
-- H3a-detail、H3b 的 Hub 侧实现。
+- Phase 1.5b 前端 UI 入口：Blueprint 差异预览/冲突解决面板与 Skill 一键提 PR 入口（复用 Phase 1.5 RPC）。
 - Hub 侧规格见 `codevai-hub` 仓库 `openspec/changes/team-bots-ephemeral-lease/`。
 
 ### 12.4 Phase 1 本地实现（仅元数据与摘要比对）
@@ -321,3 +321,13 @@ sequenceDiagram
 
 - **Standalone 回落语义**：无凭据（`no_credentials`）、凭据格式/URL 非法或文件不可读（`invalid_credentials`）、未绑定（`no_binding`）、已脱离（`detached`）或当前凭据 `(hubUrl, envId, envSlug)` 与本地绑定不一致（`binding_mismatch`，不自动重绑）时均返回 `standalone`，不发网络请求。
 - **本轮不做**：UI、三方合并、蓝图正文拉取（H3a-detail）、自动覆盖本地 `SOUL.md`/`AGENTS.md`/skills/knowledge/memory、`promote_skill`、定时同步、凭据 rotate。
+
+### 12.5 Phase 1.5 实现（H3a-detail 三方合并与 H3b PR-only 技能回流）
+
+- **摘要分离与本地快照**：`BotHubBindingSchema` 新增 `lastSyncedDetailDigest`（存 H3a-detail `content_sha256`，用于 `If-None-Match` ETag 与 `expectedDetailDigest` 乐观锁）与 `lastSyncedAt`；`lastSyncedDigest` 保持存 `blueprint_content_sha256` 对齐 Phase 1 `baseline`。`<botDir>/hub-baseline-snapshot.json` 由 `BotStore` 以 `0o600` 原子写入并拒绝 symlink/非法 JSON，不存凭据或私有层内容。
+- **下行三方合并（`shared/hub-three-way-merge.ts`、`server/hub-blueprint-sync.ts`）**：纯 JS/TS LCS diff3（`\r\n` 统一、首次同步非空本地报显式冲突、行对超 `2_000_000` 退化整文件冲突、`hasUnresolvedConflictMarkers` 忽略 Setext `=======`）。`previewBlueprintForBot` 严格只读（仅在存在匹配快照且 `!forceRefresh` 时发 `If-None-Match`）；`applyBlueprintForBot` 校验 `expectedDetailDigest`、拒写未解决冲突、落盘前二次校验 `hubBinding` 防并发 detach/rebind、仅写变化的 `SOUL.md`/`AGENTS.md` 并记 `bot.hub.blueprint_apply` 审计。`USER.md`、`MEMORY.md`、`memory/`、`profiles/`、`writePolicy`、`allowedProjectKeys`、`guardrails` 永不被改动。
+- **上行脱敏预检与 PR 回流（`shared/hub-skill-preflight.ts`、`server/hub-skill-promoter.ts`）**：纯 JS/TS `preflightSkillBundle` 对齐 Hub `team-bots-skill-gate.ts`（数量/体积/深度/白名单/禁止私有路径/二进制与 UTF-8/秘密/PII/内网域名与 IP/`scripts/` 确认与 6 类高危模式），零原文回显。`promoteSkillForBot` 仅接受已采纳的 `private_skill`/`knowledge` 提案或本地 `skillId`，防 symlink，**先预检再读凭据与发 HTTP**，请求体严格匹配 Hub `.strict()`（只用 `memberId`，仅在传 `sourceId` 时带 `publish_mode: "pull_request"`，禁止 `direct_push`），对 `422` 诊断与 `200/202` 提示过滤凭据，记 `bot.hub.skill_promote` 元数据审计，不挂载任何自动调度或自动采纳路径。
+- **3 个 RPC 与 3 个 Bot 工具**：
+  - `team_collab.bots.hub_blueprint_preview.request`（`assertCanView`）、`team_collab.bots.hub_blueprint_apply.request`（先 `assertCanEdit` 再网络/写盘）、`team_collab.bots.hub_promote_skill.request`（先 `assertCanEdit` 再读盘/预检/网络）。
+  - `bot_hub_diff_blueprint`（只读免确认）、`bot_hub_apply_blueprint`（**无论 `writePolicy` 为何值均强要求 `confirmed: true` + `expectedDetailDigest`**）、`bot_hub_promote_skill`（**无论 `writePolicy` 为何值均强要求 `confirmed: true`**，无 `direct_push` 参数）。`memberId` 优先取显式参数，其次 `triggeredByMemberId`（团队 Bot 取触发线程 `createdByMemberId`），最后回落 `bot.ownerMemberId`。
+- **Phase 1.5b 后续拆单边界**：本轮不改动 `client/`。前端 Blueprint 差异预览/冲突编辑抽屉、Hub 状态徽章及私有 Skill / 进化提案一键提 PR 按钮拆单至后续 Phase 1.5b 直接复用上述 3 个 RPC。
