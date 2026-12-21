@@ -3460,23 +3460,30 @@ export default function contribute(
           : null) ??
         null;
       const isAutomatedSend = botRuntime.consumeRecentAutomatedSend(agent.id);
-      if (managedBot && activeThreadId && !isChildSubagent) {
-        botDelegation.handleBotTurnBefore(activeThreadId);
-        try {
-          const targetThread = threadByAgent ?? botMemoryStore.getThread(activeThreadId);
-          if (
-            !isAutomatedSend &&
-            targetThread?.archivedAt &&
-            targetThread.archivedReason !== "paseo_archived"
-          ) {
-            botRuntime.reopenSoftArchivedThreadOnLiveTurn(managedBot.id, activeThreadId);
+      if (managedBot && !isChildSubagent) {
+        botDelegation.bindTurnToPendingDelegation(agent.id, turnId ?? null, isAutomatedSend);
+        if (activeThreadId) {
+          botDelegation.handleBotTurnBefore(activeThreadId);
+          try {
+            const targetThread = threadByAgent ?? botMemoryStore.getThread(activeThreadId);
+            if (
+              !isAutomatedSend &&
+              targetThread?.archivedAt &&
+              targetThread.archivedReason !== "paseo_archived"
+            ) {
+              botRuntime.reopenSoftArchivedThreadOnLiveTurn(managedBot.id, activeThreadId);
+            }
+            botMemoryStore.clearThreadTurnStop(activeThreadId);
+            if (!isAutomatedSend && managedBot.scope === "personal") {
+              botMemoryStore.markThreadRead(
+                managedBot.id,
+                managedBot.ownerMemberId,
+                activeThreadId,
+              );
+            }
+          } catch {
+            // Ignore thread turn-start state update errors
           }
-          botMemoryStore.clearThreadTurnStop(activeThreadId);
-          if (!isAutomatedSend && managedBot.scope === "personal") {
-            botMemoryStore.markThreadRead(managedBot.id, managedBot.ownerMemberId, activeThreadId);
-          }
-        } catch {
-          // Ignore thread turn-start state update errors
         }
       }
     } else {
@@ -3797,6 +3804,8 @@ export default function contribute(
           asksUser: classification.asksUser,
           resultText: artifacts.assistantText || artifacts.resultSummary,
           errorMessage: outcomeErrorMessage,
+          turnId: turnId ?? null,
+          turnStartedAtMs: recordedStartMs ?? null,
           paseo: context.paseo,
         });
         try {

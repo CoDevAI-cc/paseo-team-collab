@@ -472,6 +472,28 @@ function toNonNegCount(val: unknown): number {
   return typeof val === "number" && Number.isFinite(val) && val > 0 ? Math.floor(val) : 0;
 }
 
+export function isLiveAgentBusy(
+  state:
+    | {
+        status?: string | null;
+        waitingOn?: number;
+        localWaitingOn?: number;
+        backgroundWorkCount?: number;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!state) return false;
+  const waitingOnCount = Math.max(
+    toNonNegCount(state.waitingOn),
+    toNonNegCount(state.localWaitingOn),
+    toNonNegCount(state.backgroundWorkCount),
+  );
+  const normalizedStatus =
+    typeof state.status === "string" ? state.status.trim().toLowerCase() : "";
+  return normalizedStatus === "running" || waitingOnCount > 0;
+}
+
 function resolveBotReaderKey(
   bot: Pick<BotDefinition, "scope" | "ownerMemberId">,
   actorMemberId: string | null | undefined,
@@ -1425,7 +1447,7 @@ export class BotRuntime {
         st?.localWaitingOn ?? 0,
         st?.backgroundWorkCount ?? 0,
       );
-      const isLiveRunning = st?.status === "running" || waitingOnCount > 0;
+      const isLiveRunning = isLiveAgentBusy(st);
       const isLiveError = Boolean(st?.error);
       const isCompletedUnread = isIsoAfter(
         thread.lastTurnCompletedAt ?? null,
@@ -5009,6 +5031,62 @@ export class BotRuntime {
         agentId: trimmedAgentId,
         nowMs,
       });
+    }
+  }
+
+  async inspectLiveAgentBusyState(
+    agentId: string,
+    paseo: PaseoApi | null | undefined,
+  ): Promise<{ available: boolean; busy: boolean; status: string | null; waitingOn: number }> {
+    const cleanId = agentId.trim();
+    if (!cleanId || !paseo?.agents?.ref) {
+      return { available: false, busy: false, status: null, waitingOn: 0 };
+    }
+    try {
+      const ref = paseo.agents.ref(cleanId) as {
+        refresh?: () => Promise<unknown>;
+        current?: () => unknown;
+      };
+      let raw: unknown = null;
+      if (typeof ref?.refresh === "function") {
+        const refreshed = await ref.refresh().catch(() => null);
+        if (refreshed && typeof refreshed === "object") {
+          raw = "agent" in refreshed ? (refreshed as { agent?: unknown }).agent : refreshed;
+        }
+      }
+      if (!raw && typeof ref?.current === "function") {
+        raw = ref.current();
+      }
+      if (!raw || typeof raw !== "object") {
+        return { available: false, busy: false, status: null, waitingOn: 0 };
+      }
+      const ag = raw as {
+        status?: unknown;
+        waitingOn?: unknown;
+        localWaitingOn?: unknown;
+        backgroundWork?: unknown;
+      };
+      const backgroundWorkCount =
+        ag.backgroundWork && typeof ag.backgroundWork === "object"
+          ? toNonNegCount((ag.backgroundWork as { count?: unknown }).count)
+          : 0;
+      const status =
+        typeof ag.status === "string" && ag.status.trim().length > 0
+          ? ag.status.trim().toLowerCase()
+          : null;
+      const waitingOn = Math.max(
+        toNonNegCount(ag.waitingOn),
+        toNonNegCount(ag.localWaitingOn),
+        backgroundWorkCount,
+      );
+      return {
+        available: true,
+        busy: isLiveAgentBusy({ status, waitingOn }),
+        status,
+        waitingOn,
+      };
+    } catch {
+      return { available: false, busy: false, status: null, waitingOn: 0 };
     }
   }
 
