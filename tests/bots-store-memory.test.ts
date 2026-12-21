@@ -438,11 +438,11 @@ describe("BotStore and BotMemoryStore", () => {
 
       reopened.close();
 
-      // Verify PRAGMA user_version = 11 (Phase 1 primary thread unique constraint + Phase 2 task schema + PR #41 schedule settlement columns + PR #43 reconcile cols + PR #44 human auto-archive index + v10 delegation callback retry columns + v11 trigger cooldown_key column)
+      // Verify PRAGMA user_version = 12 (Phase 1 primary thread unique constraint + Phase 2 task schema + PR #41 schedule settlement columns + PR #43 reconcile cols + PR #44 human auto-archive index + v10 delegation callback retry columns + v11 trigger cooldown_key column + v12 bot_emitted_pr_events table)
       const checkVerDb = new DatabaseSync(path.join(m2Store.botsRootDir, "bots.sqlite"));
       expect(
         (checkVerDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(11);
+      ).toBe(12);
       const triggerRunCols = (
         checkVerDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -558,7 +558,7 @@ describe("BotStore and BotMemoryStore", () => {
       const afterDb = new DatabaseSync(path.join(crashStore.botsRootDir, "bots.sqlite"));
       expect(
         (afterDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(11);
+      ).toBe(12);
       afterDb.close();
     } finally {
       fs.rmSync(crashDir, { recursive: true, force: true });
@@ -644,7 +644,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(11);
+      ).toBe(12);
       expect(() =>
         verifyDb
           .prepare(
@@ -920,7 +920,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(11);
+      ).toBe(12);
       const taskCols = (
         verifyDb.prepare(`PRAGMA table_info(bot_tasks)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -1054,7 +1054,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(dbPath);
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(11);
+      ).toBe(12);
       const taskCols = (
         verifyDb.prepare(`PRAGMA table_info(bot_tasks)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -1128,7 +1128,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verDb = new DatabaseSync(path.join(dbPath));
       expect(
         (verDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(11);
+      ).toBe(12);
       verDb.close();
 
       mem.recordTriggerRun({
@@ -1265,7 +1265,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(11);
+      ).toBe(12);
       const indexes = (
         checkDb
           .prepare(
@@ -1434,7 +1434,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(11);
+      ).toBe(12);
       const indexes = (
         checkDb
           .prepare(
@@ -1803,7 +1803,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(11);
+      ).toBe(12);
       const delCols = (
         checkDb.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -1890,7 +1890,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(11);
+      ).toBe(12);
       const trigCols = (
         checkDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -1911,6 +1911,116 @@ describe("BotStore and BotMemoryStore", () => {
           .all() as Array<{ name: string }>
       ).map((r) => r.name);
       expect(dspIndexes).toContain("idx_bot_dispatches_running");
+      checkDb.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("migrates v11 bots.sqlite cleanly to v12 with bot_emitted_pr_events and enforces cross-restart idempotency and 90-day retention", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-mem-v11-v12-"));
+    try {
+      const s = new BotStore({ dataDir: dir });
+      fs.mkdirSync(s.botsRootDir, { recursive: true });
+      const dbPath = path.join(s.botsRootDir, "bots.sqlite");
+      const raw = new DatabaseSync(dbPath);
+      raw.exec(`
+        CREATE TABLE bot_trigger_runs (
+          run_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          source TEXT NOT NULL,
+          trigger_id TEXT,
+          status TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          cooldown_key TEXT,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO bot_trigger_runs (
+          run_id, bot_id, source, trigger_id, status, summary, cooldown_key, created_at
+        ) VALUES (
+          'run_v11_keep', 'b1', 'event', 'sub_pr', 'queued', 'Legacy v11 event', 'pr:git.team.local:org/app#1', '2026-12-20T00:00:00.000Z'
+        );
+        PRAGMA user_version = 11;
+      `);
+      raw.close();
+
+      const mem1 = new BotMemoryStore(s);
+      expect(mem1.listTriggerRuns("b1", 10)[0]?.runId).toBe("run_v11_keep");
+      expect(mem1.hasEmittedPrEvent("git.team.local:org/app#62")).toBe(false);
+
+      const t0 = "2026-12-21T10:00:00.000Z";
+      expect(
+        mem1.claimEmittedPrEvent({
+          prKey: "GIT.TEAM.LOCAL:Org/App#62",
+          canonicalUrl: "https://git.team.local/Org/App/pulls/62",
+          workspaceId: "ws_1",
+          agentId: "ag_1",
+          turnId: "t_1",
+          nowIso: t0,
+        }),
+      ).toBe(true);
+      expect(mem1.hasEmittedPrEvent("git.team.local:org/app#62")).toBe(true);
+      expect(
+        mem1.claimEmittedPrEvent({
+          prKey: "git.team.local:org/app#62",
+          canonicalUrl: "https://git.team.local/Org/App/pulls/62",
+          workspaceId: "ws_2",
+          agentId: "ag_2",
+          turnId: "t_2",
+          nowIso: "2026-12-21T11:00:00.000Z",
+        }),
+      ).toBe(false);
+      mem1.close();
+
+      // Simulate daemon / plugin reload by reopening the same SQLite file
+      const mem2 = new BotMemoryStore(new BotStore({ dataDir: dir }));
+      expect(mem2.hasEmittedPrEvent("git.team.local:org/app#62")).toBe(true);
+      expect(
+        mem2.claimEmittedPrEvent({
+          prKey: "git.team.local:org/app#62",
+          canonicalUrl: "https://git.team.local/Org/App/pulls/62",
+          nowIso: "2027-01-10T00:00:00.000Z",
+        }),
+      ).toBe(false);
+
+      // 89 days later: still deduplicated
+      expect(
+        mem2.claimEmittedPrEvent({
+          prKey: "git.team.local:org/app#62",
+          canonicalUrl: "https://git.team.local/Org/App/pulls/62",
+          nowIso: new Date(Date.parse(t0) + 89 * 86_400_000).toISOString(),
+        }),
+      ).toBe(false);
+
+      // 91 days later: expired row is pruned automatically and can be reclaimed
+      expect(
+        mem2.claimEmittedPrEvent({
+          prKey: "git.team.local:org/app#62",
+          canonicalUrl: "https://git.team.local/Org/App/pulls/62",
+          nowIso: new Date(Date.parse(t0) + 91 * 86_400_000).toISOString(),
+        }),
+      ).toBe(true);
+
+      // Explicit prune removes entries strictly before cutoff
+      const pruned = mem2.pruneExpiredEmittedPrEvents(
+        new Date(Date.parse(t0) + 92 * 86_400_000).toISOString(),
+      );
+      expect(pruned).toBe(1);
+      expect(mem2.hasEmittedPrEvent("git.team.local:org/app#62")).toBe(false);
+      mem2.close();
+
+      const checkDb = new DatabaseSync(dbPath);
+      expect(
+        (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(12);
+      const prIndexes = (
+        checkDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'bot_emitted_pr_events'`,
+          )
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      expect(prIndexes).toContain("idx_bot_emitted_pr_events_created_at");
       checkDb.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

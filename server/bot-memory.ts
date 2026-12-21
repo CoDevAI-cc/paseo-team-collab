@@ -114,6 +114,16 @@ export interface BotTriggerRunSettlementMeta {
   cooldownKey?: string | null;
 }
 
+export interface ClaimEmittedPrEventInput {
+  prKey: string;
+  canonicalUrl: string;
+  workspaceId?: string | null;
+  agentId?: string | null;
+  turnId?: string | null;
+  nowIso?: string;
+  retentionDays?: number;
+}
+
 export interface BotTrackedTriggerRunRow {
   runId: string;
   botId: string;
@@ -482,7 +492,7 @@ function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefine
   return undefined;
 }
 
-const BOT_MEMORY_SCHEMA_VERSION = 11;
+const BOT_MEMORY_SCHEMA_VERSION = 12;
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -886,6 +896,17 @@ export class BotMemoryStore {
         WHERE settlement_status IS NOT NULL AND settled_at IS NULL;
       CREATE INDEX IF NOT EXISTS idx_bot_trigger_runs_cooldown
         ON bot_trigger_runs(bot_id, trigger_id, cooldown_key, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS bot_emitted_pr_events (
+        pr_key TEXT PRIMARY KEY,
+        canonical_url TEXT NOT NULL,
+        workspace_id TEXT,
+        agent_id TEXT,
+        turn_id TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_emitted_pr_events_created_at
+        ON bot_emitted_pr_events(created_at);
     `);
 
     const existingCols = new Set(
@@ -3792,6 +3813,64 @@ export class BotMemoryStore {
           )
           .get(botId, triggerId) as { created_at?: string | null } | undefined);
     return typeof row?.created_at === "string" ? row.created_at : null;
+  }
+
+  pruneExpiredEmittedPrEvents(cutoffIso: string): number {
+    if (this.closed) return 0;
+    const cutoffMs = Date.parse(cutoffIso);
+    if (!Number.isFinite(cutoffMs)) {
+      return 0;
+    }
+    const normalizedCutoff = new Date(cutoffMs).toISOString();
+    const res = this.db
+      .prepare(`DELETE FROM bot_emitted_pr_events WHERE created_at < ?`)
+      .run(normalizedCutoff);
+    return Number(res.changes ?? 0);
+  }
+
+  hasEmittedPrEvent(prKey: string): boolean {
+    if (this.closed) return false;
+    const normalizedKey = prKey.trim().toLowerCase();
+    if (!normalizedKey) return false;
+    const row = this.db
+      .prepare(`SELECT 1 FROM bot_emitted_pr_events WHERE pr_key = ? LIMIT 1`)
+      .get(normalizedKey);
+    return Boolean(row);
+  }
+
+  claimEmittedPrEvent(input: ClaimEmittedPrEventInput): boolean {
+    if (this.closed) return false;
+    const normalizedKey = input.prKey.trim().toLowerCase();
+    const normalizedUrl = input.canonicalUrl.trim();
+    if (!normalizedKey || !normalizedUrl) {
+      return false;
+    }
+    const parsedNowMs = input.nowIso ? Date.parse(input.nowIso) : Number.NaN;
+    const effectiveNowMs = Number.isFinite(parsedNowMs) ? parsedNowMs : Date.now();
+    const createdAt = new Date(effectiveNowMs).toISOString();
+    const retentionDays = input.retentionDays ?? 90;
+
+    return this.runInImmediateTx(() => {
+      if (Number.isFinite(retentionDays) && retentionDays > 0) {
+        const cutoffIso = new Date(effectiveNowMs - retentionDays * 86_400_000).toISOString();
+        this.db.prepare(`DELETE FROM bot_emitted_pr_events WHERE created_at < ?`).run(cutoffIso);
+      }
+      const res = this.db
+        .prepare(
+          `INSERT OR IGNORE INTO bot_emitted_pr_events (
+             pr_key, canonical_url, workspace_id, agent_id, turn_id, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          normalizedKey,
+          normalizedUrl,
+          input.workspaceId?.trim() || null,
+          input.agentId?.trim() || null,
+          input.turnId?.trim() || null,
+          createdAt,
+        );
+      return Number(res.changes ?? 0) > 0;
+    });
   }
 
   listPendingEvolutionProposalsForBots(
