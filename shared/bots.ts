@@ -17,7 +17,7 @@ export const TEAM_COLLAB_ATTACHED_BOTS_SYNC_META_KEY = "team-collab.attached-bot
 export const TEAM_COLLAB_AGENT_BOTS_PANEL_ID = "team-collab-agent-bots" as const;
 export const TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE = "text-optimizer" as const;
 export const TEAM_BOT_WORKBENCH_SCREEN_ID = "team-collab-bot-workbench" as const;
-export const TEAM_BOT_LEARNING_SCREEN_ID = "team-collab.bots.learning" as const;
+export const TEAM_BOT_LEARNING_SCREEN_ID = "team-collab-bot-learning" as const;
 export const BOT_PERIODIC_LEARNING_SCHEDULE_ID = "periodic-learning" as const;
 export const BOT_LEARNING_PROMPT_VERSION = 4 as const;
 

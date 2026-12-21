@@ -509,7 +509,7 @@ describe("index.client.tsx entry wiring", () => {
     }
   });
 
-  it("registers team-collab.bots.learning screen and command center entry", async () => {
+  it("registers team-collab-bot-learning screen and command center entry", async () => {
     resetTeamCollabHostRegistry();
     resetSidebarPreferencesForTests();
 
@@ -567,8 +567,12 @@ describe("index.client.tsx entry wiring", () => {
         expect(getTeamCollabHostEntry("srv_test")).toBeDefined();
       });
 
-      expect(TEAM_BOT_LEARNING_SCREEN_ID).toBe("team-collab.bots.learning");
+      expect(TEAM_BOT_LEARNING_SCREEN_ID).toBe("team-collab-bot-learning");
       expect(capturedScreens.has(TEAM_BOT_LEARNING_SCREEN_ID)).toBe(true);
+      // Paseo enforces CONTRIBUTION_ID = /^[a-z][a-z0-9-]*$/ on addScreen / addCommandCenterItem IDs.
+      for (const id of [...capturedScreens.keys(), ...capturedCommands.keys()]) {
+        expect(id).toMatch(/^[a-z][a-z0-9-]*$/);
+      }
       const learningCmd = capturedCommands.get("team-collab-open-bot-learning");
       expect(learningCmd).toBeDefined();
       expect(learningCmd?.keywords).toEqual(
