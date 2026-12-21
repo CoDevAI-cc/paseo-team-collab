@@ -376,6 +376,36 @@ export class BotStore {
     return valid;
   }
 
+  patchBot(
+    botId: string,
+    updater: (current: BotDefinition) => BotDefinition,
+  ): BotDefinition | null {
+    const validId = BotIdSchema.safeParse(botId);
+    if (!validId.success) {
+      return null;
+    }
+    const current = this.readRegistry();
+    const idx = current.bots.findIndex((b) => b.id === validId.data);
+    if (idx === -1) {
+      return null;
+    }
+    const existing = current.bots[idx]!;
+    const candidate = updater(existing);
+    const parsed = BotDefinitionSchema.parse({ ...candidate, id: existing.id });
+    const normalized =
+      parsed.scope === "team" && parsed.isPrimaryPersonalBot
+        ? BotDefinitionSchema.parse({ ...parsed, isPrimaryPersonalBot: false })
+        : parsed;
+    const valid =
+      normalized.isPrimaryPersonalBot && normalized.hidden
+        ? BotDefinitionSchema.parse({ ...normalized, hidden: false })
+        : normalized;
+    const nextBots = [...current.bots];
+    nextBots[idx] = valid;
+    this.writeRegistry(nextBots, current.mcpTemplates);
+    return valid;
+  }
+
   upsertBotWithPrimaryExclusivity(bot: BotDefinition): {
     bot: BotDefinition;
     demotedBotIds: string[];

@@ -15,6 +15,7 @@ import {
 import {
   AuditCategorySchema,
   BotEvolutionTargetSchema,
+  BotHubBindingSchema,
   BotIdSchema,
   BotScheduleSchema,
   BotTaskIdSchema,
@@ -57,6 +58,8 @@ import {
   type AddWorkspaceHandoffAnnotationOutput,
   type ExecuteWorkspaceHandoffInput,
 } from "./handoff-executor.js";
+import { doesHubMatchBinding, syncBaselineForBot } from "./hub-baseline-client.js";
+import { loadHubCredentials, toHubIdentitySummary } from "./hub-credentials.js";
 import type { TriageMonitor } from "./triage-monitor.js";
 import { formatLocalDate, type UsageLedger } from "./usage-ledger.js";
 
@@ -649,6 +652,264 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
     });
 
     tools.push(manageScheduleTool);
+
+    const hubStatusTool = defineAgentTool({
+      name: "bot_hub_status",
+      title: "Inspect Bot Hub Binding Status",
+      description:
+        "Inspect this bot's local Hub binding state and lazy credential availability without making any network requests or exposing credentials.",
+      input: z.object({}),
+      execute: async () => {
+        const liveBot = botStore.getBot(bot.id) ?? bot;
+        const binding = liveBot.hubBinding ?? null;
+        const cred = loadHubCredentials();
+        if (!cred.ok) {
+          const payload = {
+            mode: "standalone" as const,
+            reason: cred.reason === "file_missing" ? "no_credentials" : "invalid_credentials",
+            hub: null,
+            binding,
+          };
+          return {
+            text: JSON.stringify(payload, null, 2),
+            structuredContent: payload,
+          };
+        }
+        const hub = toHubIdentitySummary(cred.hub);
+        if (!binding) {
+          const payload = {
+            mode: "standalone" as const,
+            reason: "no_binding" as const,
+            hub,
+            binding: null,
+          };
+          return {
+            text: JSON.stringify(payload, null, 2),
+            structuredContent: payload,
+          };
+        }
+        if (binding.state === "detached") {
+          const payload = {
+            mode: "detached" as const,
+            hub,
+            binding,
+          };
+          return {
+            text: JSON.stringify(payload, null, 2),
+            structuredContent: payload,
+          };
+        }
+        if (!doesHubMatchBinding(cred.hub, binding)) {
+          const payload = {
+            mode: "standalone" as const,
+            reason: "binding_mismatch" as const,
+            hub,
+            binding,
+          };
+          return {
+            text: JSON.stringify(payload, null, 2),
+            structuredContent: payload,
+          };
+        }
+        const payload = {
+          mode: "attached" as const,
+          hub,
+          binding,
+        };
+        return {
+          text: JSON.stringify(payload, null, 2),
+          structuredContent: payload,
+        };
+      },
+    });
+
+    const hubAttachTool = defineAgentTool({
+      name: "bot_hub_attach",
+      title: "Attach Bot to Hub Blueprint",
+      description:
+        "Attach this bot's local metadata to a Hub blueprint ID using the locally configured environment credential. Local metadata write only; makes no network request and never stores credentials.",
+      input: z.object({
+        blueprintId: z.string().trim().min(1).max(128),
+        confirmed: z.boolean().default(false),
+      }),
+      execute: async (input) => {
+        const liveBot = botStore.getBot(bot.id);
+        if (!liveBot) {
+          return {
+            text: `Bot '${bot.id}' not found.`,
+            isError: true,
+          };
+        }
+        const gateErr = getConfirmGateError(liveBot, input.confirmed === true, botStore);
+        if (gateErr) {
+          return gateErr;
+        }
+        const cred = loadHubCredentials();
+        if (!cred.ok) {
+          const reason = cred.reason === "file_missing" ? "no_credentials" : "invalid_credentials";
+          return {
+            text: `Cannot attach Hub blueprint: ${reason}.`,
+            isError: true,
+            structuredContent: { ok: false, reason },
+          };
+        }
+        const binding = BotHubBindingSchema.parse({
+          hubUrl: cred.hub.hubUrl,
+          envId: cred.hub.envId,
+          envSlug: cred.hub.envSlug,
+          blueprintId: input.blueprintId,
+          state: "attached",
+          lastSyncedDigest: null,
+          lastSeenDigest: null,
+          lastSeenAt: null,
+        });
+        const updated = botStore.patchBot(liveBot.id, (current) => ({
+          ...current,
+          hubBinding: binding,
+          updatedAt: new Date().toISOString(),
+        }));
+        if (!updated?.hubBinding) {
+          return {
+            text: `Bot '${bot.id}' not found.`,
+            isError: true,
+          };
+        }
+        recordBotAudit(usageLedger, liveBot, {
+          category: "policy_change",
+          action: "bot.hub.attach",
+          riskLevel: "info",
+          summary: `Bot '${liveBot.id}' attached to Hub blueprint '${updated.hubBinding.blueprintId}'`,
+          detail: JSON.stringify({
+            hubUrl: updated.hubBinding.hubUrl,
+            envId: updated.hubBinding.envId,
+            envSlug: updated.hubBinding.envSlug,
+            blueprintId: updated.hubBinding.blueprintId,
+          }),
+        });
+        const payload = { ok: true as const, binding: updated.hubBinding };
+        return {
+          text: JSON.stringify(payload, null, 2),
+          structuredContent: payload,
+        };
+      },
+    });
+
+    const hubDetachTool = defineAgentTool({
+      name: "bot_hub_detach",
+      title: "Detach Bot from Hub Blueprint",
+      description:
+        "Detach this bot's Hub binding metadata without deleting or overwriting local SOUL.md, AGENTS.md, skills, knowledge, or memory files. Idempotent.",
+      input: z.object({
+        confirmed: z.boolean().default(false),
+      }),
+      execute: async (input) => {
+        const liveBot = botStore.getBot(bot.id);
+        if (!liveBot) {
+          return {
+            text: `Bot '${bot.id}' not found.`,
+            isError: true,
+          };
+        }
+        const gateErr = getConfirmGateError(liveBot, input.confirmed === true, botStore);
+        if (gateErr) {
+          return gateErr;
+        }
+        if (!liveBot.hubBinding) {
+          const payload = { ok: true as const, detached: false, binding: null };
+          return {
+            text: JSON.stringify(payload, null, 2),
+            structuredContent: payload,
+          };
+        }
+        if (liveBot.hubBinding.state === "detached") {
+          const payload = {
+            ok: true as const,
+            detached: true,
+            alreadyDetached: true,
+            binding: liveBot.hubBinding,
+          };
+          return {
+            text: JSON.stringify(payload, null, 2),
+            structuredContent: payload,
+          };
+        }
+        const updated = botStore.patchBot(liveBot.id, (current) => {
+          if (!current.hubBinding) {
+            return current;
+          }
+          return {
+            ...current,
+            hubBinding: {
+              ...current.hubBinding,
+              state: "detached",
+            },
+            updatedAt: new Date().toISOString(),
+          };
+        });
+        if (!updated) {
+          return {
+            text: `Bot '${bot.id}' not found.`,
+            isError: true,
+          };
+        }
+        recordBotAudit(usageLedger, liveBot, {
+          category: "policy_change",
+          action: "bot.hub.detach",
+          riskLevel: "info",
+          summary: `Bot '${liveBot.id}' detached from Hub blueprint binding`,
+          detail: updated.hubBinding
+            ? JSON.stringify({
+                hubUrl: updated.hubBinding.hubUrl,
+                envId: updated.hubBinding.envId,
+                envSlug: updated.hubBinding.envSlug,
+                blueprintId: updated.hubBinding.blueprintId,
+              })
+            : null,
+        });
+        const payload = {
+          ok: true as const,
+          detached: true,
+          alreadyDetached: false,
+          binding: updated.hubBinding ?? null,
+        };
+        return {
+          text: JSON.stringify(payload, null, 2),
+          structuredContent: payload,
+        };
+      },
+    });
+
+    const syncBaselineTool = defineAgentTool({
+      name: "bot_sync_baseline",
+      title: "Check Hub Blueprint Baseline Digest",
+      description:
+        "Fetch read-only Hub baseline summary digests for this bot's attached blueprint and update lastSeenDigest/lastSeenAt only. Intentionally does not require writePolicy confirmation (read-only fetch plus lastSeen* metadata write); never modifies SOUL.md, AGENTS.md, skills, knowledge, memory, or lastSyncedDigest.",
+      input: z.object({
+        memberId: z.string().trim().min(1).max(64).optional(),
+      }),
+      execute: async (input, context) => {
+        const liveBot = botStore.getBot(bot.id);
+        if (!liveBot) {
+          return {
+            text: `Bot '${bot.id}' not found.`,
+            isError: true,
+          };
+        }
+        const resolvedMemberId = input.memberId?.trim() || liveBot.ownerMemberId;
+        const result = await syncBaselineForBot({
+          botId: liveBot.id,
+          botStore,
+          memberId: resolvedMemberId,
+          signal: context?.signal,
+        });
+        return {
+          text: JSON.stringify(result, null, 2),
+          structuredContent: result,
+        };
+      },
+    });
+
+    tools.push(hubStatusTool, hubAttachTool, hubDetachTool, syncBaselineTool);
   }
 
   if (enabledGroups.has("orchestration")) {

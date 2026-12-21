@@ -5839,6 +5839,7 @@ export function buildBotPromptInstructions(params: {
       "- Workspaces & ownership: ALWAYS use bot_create_workspace / bot_assign_workspace / bot_handoff_workspace (when enabled) instead of manually writing team-collab.* metadata.",
       "- Cross-session learning: Use bot_recent_work_digest (when available) to review recent user-agent Q&A, repeated corrections/failures, and permission patterns within your permitted scope.",
       "- Evolution & read-only protection: NEVER directly modify SOUL.md, AGENTS.md, private USER.md, shared profiles/, knowledge/, skill scripts/; submit soul / agents / user_override / private_skill / knowledge via bot_propose_evolution. Shared profiles (profiles/members|teams) are human-owned — never propose them.",
+      "- Hub baseline metadata: Use bot_hub_status / bot_hub_attach / bot_hub_detach / bot_sync_baseline (when available) to inspect or manage optional Hub blueprint bindings; credentials are loaded lazily locally, never printed, and bot_sync_baseline checks digest diffs only without overwriting local SOUL.md/AGENTS.md/skills/knowledge/memory.",
       "- MCP discovery: Check attached MCP server tools and any MCP aliases noted in SOUL.md, AGENTS.md, or MEMORY.md before scanning host config files.",
     ].join("\n"),
   );
