@@ -268,8 +268,9 @@ export class BotScheduler {
     source: "schedule" | "event",
     triggerId: string,
     nowMs: number = Date.now(),
+    options?: { skipHourlyRateLimit?: boolean },
   ): BotTriggerRunRecord | null {
-    return this.checkAutoRunGuardrails(bot, source, triggerId, nowMs);
+    return this.checkAutoRunGuardrails(bot, source, triggerId, nowMs, options);
   }
 
   linkTriggerRunToTask(runId: string, taskId: string | null): void {
@@ -337,6 +338,7 @@ export class BotScheduler {
     source: "schedule" | "event",
     triggerId: string,
     nowMs: number,
+    options?: { skipHourlyRateLimit?: boolean },
   ): BotTriggerRunRecord | null {
     const nowIso = new Date(nowMs).toISOString();
     if (bot.guardrails.pausedByGuardrail) {
@@ -370,7 +372,10 @@ export class BotScheduler {
       return rec;
     }
 
-    if (status.autoRunsLastHour >= status.maxAutoRunsPerHour) {
+    if (
+      options?.skipHourlyRateLimit !== true &&
+      status.autoRunsLastHour >= status.maxAutoRunsPerHour
+    ) {
       const reason = `Hourly auto-run limit reached (${status.autoRunsLastHour}/${status.maxAutoRunsPerHour})`;
       this.pauseBotByGuardrail(bot, reason, nowIso);
       const rec: BotTriggerRunRecord = {

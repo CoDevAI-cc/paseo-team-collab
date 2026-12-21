@@ -4580,7 +4580,9 @@ export class BotRuntime {
     const triggerId = `dispatch:${dispatch.dispatchId}`;
     const scheduler = this.getScheduler?.();
     if (scheduler) {
-      const blocked = scheduler.checkAutoRunGuardrailsForSource(bot, "event", triggerId, nowMs);
+      const blocked = scheduler.checkAutoRunGuardrailsForSource(bot, "event", triggerId, nowMs, {
+        skipHourlyRateLimit: true,
+      });
       if (blocked) {
         await this.dispatchWakeupHooks?.onUnavailable?.(
           updatedDispatch,
@@ -4705,7 +4707,9 @@ export class BotRuntime {
       const triggerId = `dispatch:${dispatch.dispatchId}`;
       const scheduler = this.getScheduler?.();
       if (scheduler) {
-        const blocked = scheduler.checkAutoRunGuardrailsForSource(bot, "event", triggerId, nowMs);
+        const blocked = scheduler.checkAutoRunGuardrailsForSource(bot, "event", triggerId, nowMs, {
+          skipHourlyRateLimit: true,
+        });
         if (blocked) {
           await this.dispatchWakeupHooks?.onUnavailable?.(
             updatedDispatch,

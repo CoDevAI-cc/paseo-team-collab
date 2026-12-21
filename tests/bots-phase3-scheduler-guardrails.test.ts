@@ -432,6 +432,254 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(brainAfter.recentRuns.some((r) => r.status === "blocked_budget")).toBe(true);
   });
 
+  it("decouples dispatch callbacks from maxAutoRunsPerHour while keeping budget and paused guardrails enforced", async () => {
+    const sentMessages: Array<{ agentId: string; text: string }> = [];
+    const unavailableReasons: Array<{ dispatchId: string; reason: string }> = [];
+    const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => ({ id: "ag_cb_primary" }),
+        list: async () => ({ entries: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            sentMessages.push({ agentId, text });
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+          refresh: async () => ({
+            agent: { id: agentId, status: "idle", archivedAt: null },
+          }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const botId = "cb-decouple-bot";
+    await runtime.createBot(
+      {
+        id: botId,
+        name: "Callback Decouple Bot",
+        templateId: "conductor",
+        scope: "personal",
+        actorMemberId: "jerry",
+        guardrails: {
+          dailyBudgetUsd: 1.0,
+          maxAutoRunsPerHour: 2,
+          eventCooldownSec: 0,
+          writePolicy: "auto",
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce",
+        },
+        eventSubscriptions: [
+          {
+            id: "normal-fail-watch",
+            eventKind: "turn.failed",
+            promptTemplate: "Analyze: {summary}",
+            enabled: true,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+    const primaryThread = memoryStore.listThreads(botId)[0]!;
+    runtime.setDispatchWakeupHooks({
+      onUnavailable: (dispatch, reason) => {
+        unavailableReasons.push({ dispatchId: dispatch.dispatchId, reason });
+      },
+    });
+
+    try {
+      const t0 = Date.parse("2026-12-21T10:00:00.000Z");
+      const oneHourAgoIso = new Date(t0 - 3_600_000).toISOString();
+
+      // A. Delivering > maxAutoRunsPerHour consecutive dispatch callbacks (turn-after & closed/archived)
+      //    keeps countAutoRunsSince at 0, does not pause bot, delivers every callback, and never calls onUnavailable.
+      for (let i = 1; i <= 3; i += 1) {
+        const dsp = memoryStore.createBotDispatch({
+          sourceBotId: botId,
+          sourceThreadId: primaryThread.threadId,
+          targetAgentId: `ag_cb_worker_${i}`,
+          workspaceId: "ws_cb",
+          action: "create",
+          notifyOnComplete: true,
+          promptPreview: `Task ${i}`,
+          createdAt: new Date(t0 + i * 1000).toISOString(),
+        });
+        if (i < 3) {
+          await runtime.handleDispatchedAgentTurnAfter({
+            agentId: dsp.targetAgentId,
+            workspaceId: "ws_cb",
+            outcomeKind: "completed",
+            stopKind: "completed",
+            asksUser: false,
+            resultSummary: `Done ${i}`,
+            paseo: mockPaseo,
+            nowMs: t0 + i * 1000 + 500,
+          });
+        } else {
+          await runtime.handleDispatchedAgentClosedOrArchived(
+            dsp.targetAgentId,
+            mockPaseo,
+            t0 + i * 1000 + 500,
+          );
+        }
+      }
+
+      expect(memoryStore.countAutoRunsSince(botId, oneHourAgoIso)).toBe(0);
+      expect(botStore.getBot(botId)?.guardrails.pausedByGuardrail).toBe(false);
+      expect(sentMessages).toHaveLength(3);
+      expect(unavailableReasons).toEqual([]);
+      expect(
+        memoryStore
+          .listTriggerRuns(botId, 20)
+          .filter((r) => r.triggerId?.startsWith("dispatch:") && r.status === "queued"),
+      ).toHaveLength(3);
+
+      // B. When regular events have already consumed maxAutoRunsPerHour (= 2) without pausing,
+      //    dispatch callbacks still deliver without tripping pausedByGuardrail.
+      const ev1 = await scheduler.handlePluginEvent(
+        { kind: "turn.failed", hostId: "m4", summary: "Err 1" },
+        mockPaseo,
+        t0 + 10_000,
+      );
+      const ev2 = await scheduler.handlePluginEvent(
+        { kind: "turn.failed", hostId: "m4", summary: "Err 2" },
+        mockPaseo,
+        t0 + 11_000,
+      );
+      expect(ev1[0]?.status).toBe("queued");
+      expect(ev2[0]?.status).toBe("queued");
+      expect(memoryStore.countAutoRunsSince(botId, oneHourAgoIso)).toBe(2);
+      expect(botStore.getBot(botId)?.guardrails.pausedByGuardrail).toBe(false);
+
+      const dspAtCap = memoryStore.createBotDispatch({
+        sourceBotId: botId,
+        sourceThreadId: primaryThread.threadId,
+        targetAgentId: "ag_cb_worker_at_cap",
+        workspaceId: "ws_cb",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Task at cap",
+        createdAt: new Date(t0 + 12_000).toISOString(),
+      });
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: dspAtCap.targetAgentId,
+        workspaceId: "ws_cb",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: "Completed at cap",
+        paseo: mockPaseo,
+        nowMs: t0 + 12_500,
+      });
+      expect(memoryStore.countAutoRunsSince(botId, oneHourAgoIso)).toBe(2);
+      expect(botStore.getBot(botId)?.guardrails.pausedByGuardrail).toBe(false);
+      expect(
+        sentMessages.some(
+          (m) => m.agentId === primaryThread.agentId && m.text.includes(dspAtCap.dispatchId),
+        ),
+      ).toBe(true);
+      expect(unavailableReasons).toEqual([]);
+
+      // C. Exceeding dailyBudgetUsd still blocks dispatch callback with blocked_budget + onUnavailable
+      usageLedger.recordTurnEnd({
+        agentId: primaryThread.agentId,
+        turnId: "turn_cb_budget_over",
+        finishedAt: new Date(t0 + 15_000),
+        owner: {
+          kind: "member",
+          id: "jerry",
+          name: "Jerry",
+          email: "jerry@acme.example",
+          assignedAt: new Date(t0).toISOString(),
+        },
+        workspaceId: `bot:${botId}`,
+        provider: "claude",
+        model: "claude-opus-4-5",
+        currentUsage: { totalCostUsd: 1.5, inputTokens: 1000, outputTokens: 500 },
+        outcome: "completed",
+      });
+      const dspBudget = memoryStore.createBotDispatch({
+        sourceBotId: botId,
+        sourceThreadId: primaryThread.threadId,
+        targetAgentId: "ag_cb_worker_budget",
+        workspaceId: "ws_cb",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Task over budget",
+        createdAt: new Date(t0 + 16_000).toISOString(),
+      });
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: dspBudget.targetAgentId,
+        workspaceId: "ws_cb",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: "Should be blocked by budget",
+        paseo: mockPaseo,
+        nowMs: t0 + 16_500,
+      });
+      expect(botStore.getBot(botId)?.guardrails.pausedByGuardrail).toBe(true);
+      expect(
+        memoryStore
+          .listTriggerRuns(botId, 20)
+          .some(
+            (r) =>
+              r.triggerId === `dispatch:${dspBudget.dispatchId}` && r.status === "blocked_budget",
+          ),
+      ).toBe(true);
+      expect(unavailableReasons).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            dispatchId: dspBudget.dispatchId,
+            reason: expect.stringMatching(/budget/i),
+          }),
+        ]),
+      );
+
+      // D. Already pausedByGuardrail still blocks dispatch callback (closed/archived path) with blocked_paused + onUnavailable
+      const dspPaused = memoryStore.createBotDispatch({
+        sourceBotId: botId,
+        sourceThreadId: primaryThread.threadId,
+        targetAgentId: "ag_cb_worker_paused",
+        workspaceId: "ws_cb",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Task while paused",
+        createdAt: new Date(t0 + 17_000).toISOString(),
+      });
+      await runtime.handleDispatchedAgentClosedOrArchived(
+        dspPaused.targetAgentId,
+        mockPaseo,
+        t0 + 17_500,
+      );
+      expect(
+        memoryStore
+          .listTriggerRuns(botId, 20)
+          .some(
+            (r) =>
+              r.triggerId === `dispatch:${dspPaused.dispatchId}` && r.status === "blocked_paused",
+          ),
+      ).toBe(true);
+      expect(unavailableReasons).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            dispatchId: dspPaused.dispatchId,
+            reason: expect.stringMatching(/paused/i),
+          }),
+        ]),
+      );
+    } finally {
+      runtime.setDispatchWakeupHooks(null);
+    }
+  });
+
   it("isolates dedicated scheduled checks from primary user thread while honoring threadMode='primary'", async () => {
     let agentSeq = 0;
     const sentByAgent = new Map<string, string[]>();

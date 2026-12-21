@@ -3275,6 +3275,7 @@ export class BotMemoryStore {
          WHERE bot_id = ?
            AND source IN ('schedule', 'event', 'delegation')
            AND status = 'queued'
+           AND (trigger_id IS NULL OR trigger_id NOT LIKE 'dispatch:%')
            AND created_at >= ?`,
       )
       .get(botId, sinceIso) as { cnt?: number | null } | undefined;
