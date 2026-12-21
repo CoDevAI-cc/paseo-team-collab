@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { z } from "zod";
 import {
   BOT_AVATAR_MAX_BYTES,
   BOT_CORE_MEMORY_DEFAULT_MAX_BYTES,
@@ -7,6 +8,7 @@ import {
   BotIdSchema,
   BotMcpServerEntrySchema,
   classifyMemoryRelPath,
+  normalizeHubBaseUrl,
   type BotDefinition,
   type BotKnowledgeDocSummary,
   type BotKnowledgeScope,
@@ -39,6 +41,58 @@ interface CachedRegistry {
   size: number;
   payload: BotRegistryFilePayload;
 }
+
+const HUB_BASELINE_SNAPSHOT_FILENAME = "hub-baseline-snapshot.json";
+
+export const HubBaselineSnapshotSkillSchema = z.object({
+  skill_id: z.string().nullable().default(null),
+  skill_name: z.string(),
+  version_policy: z.string(),
+  pinned_version: z.string().nullable().default(null),
+  resolved_version: z.string().nullable().default(null),
+  source: z.string().nullable().default(null),
+});
+export type HubBaselineSnapshotSkill = z.infer<typeof HubBaselineSnapshotSkillSchema>;
+
+export const HubBaselineSnapshotKnowledgeLoadoutSchema = z.object({
+  code_graph_ids: z.array(z.string()).default([]),
+  wiki_ids: z.array(z.string()).default([]),
+  auto_mount_mcp: z.boolean().default(false),
+  inject_index_summary: z.boolean().default(false),
+});
+export type HubBaselineSnapshotKnowledgeLoadout = z.infer<
+  typeof HubBaselineSnapshotKnowledgeLoadoutSchema
+>;
+
+export const HubBaselineSnapshotSchema = z.object({
+  version: z.literal(1),
+  hubUrl: z
+    .string()
+    .trim()
+    .max(1024)
+    .refine((val) => normalizeHubBaseUrl(val) !== null, "Invalid Hub URL")
+    .transform((val) => normalizeHubBaseUrl(val)!),
+  envId: z.number().int().positive(),
+  envSlug: z.string().trim().min(1).max(64),
+  blueprintId: z.string().trim().min(1).max(128),
+  resolvedBlueprintId: z.number().int().positive(),
+  blueprintSlug: z.string().trim().min(1).max(128),
+  blueprintName: z.string().trim().min(1).max(200),
+  blueprintContentSha256: z.string().trim().min(1).max(128),
+  detailContentSha256: z.string().trim().min(1).max(128),
+  styleContentSha256: z.string().trim().min(1).max(128).nullable().catch(null).default(null),
+  syncedAt: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .refine((val) => !Number.isNaN(Date.parse(val)), "Invalid ISO timestamp"),
+  soul: z.string(),
+  agents: z.string(),
+  skills: z.array(HubBaselineSnapshotSkillSchema).default([]),
+  knowledgeLoadout: HubBaselineSnapshotKnowledgeLoadoutSchema,
+});
+export type HubBaselineSnapshot = z.infer<typeof HubBaselineSnapshotSchema>;
 
 function assertSubpathInside(rootDir: string, candidatePath: string): string {
   const resolvedRoot = path.resolve(rootDir);
@@ -1170,5 +1224,39 @@ export class BotStore {
     }
     fs.rmSync(targetFile, { force: true });
     return true;
+  }
+
+  readHubBaselineSnapshot(botId: string): HubBaselineSnapshot | null {
+    const validId = BotIdSchema.safeParse(botId);
+    if (!validId.success) {
+      return null;
+    }
+    const botDir = this.resolveBotDir(validId.data);
+    const snapshotPath = assertSubpathInside(
+      botDir,
+      path.join(botDir, HUB_BASELINE_SNAPSHOT_FILENAME),
+    );
+    try {
+      const lstat = fs.lstatSync(snapshotPath);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        return null;
+      }
+      const rawJson: unknown = JSON.parse(fs.readFileSync(snapshotPath, "utf8"));
+      const parsed = HubBaselineSnapshotSchema.safeParse(rawJson);
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  writeHubBaselineSnapshot(botId: string, snapshot: HubBaselineSnapshot): HubBaselineSnapshot {
+    const parsed = HubBaselineSnapshotSchema.parse(snapshot);
+    const botDir = this.ensureBotDir(botId);
+    const snapshotPath = assertSubpathInside(
+      botDir,
+      path.join(botDir, HUB_BASELINE_SNAPSHOT_FILENAME),
+    );
+    writeFileAtomicSecure(snapshotPath, `${JSON.stringify(parsed, null, 2)}\n`, 0o600);
+    return parsed;
   }
 }

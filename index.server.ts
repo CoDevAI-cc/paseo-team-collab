@@ -75,6 +75,9 @@ import {
   teamCollabBotsEvolutionResolveRpc,
   teamCollabBotsGetRpc,
   teamCollabBotsGuardrailResetRpc,
+  teamCollabBotsHubBlueprintApplyRpc,
+  teamCollabBotsHubBlueprintPreviewRpc,
+  teamCollabBotsHubPromoteSkillRpc,
   teamCollabBotsInboxRpc,
   teamCollabBotsKnowledgeDeleteRpc,
   teamCollabBotsKnowledgeReadRpc,
@@ -2459,6 +2462,18 @@ export default function contribute(
   server.handle(teamCollabBotsEvolutionResolveRpc, async (input) => {
     await initialSettingsReady;
     return botRuntime.resolveEvolutionProposal(input);
+  });
+  server.handle(teamCollabBotsHubBlueprintPreviewRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.previewHubBlueprint(input);
+  });
+  server.handle(teamCollabBotsHubBlueprintApplyRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.applyHubBlueprint(input);
+  });
+  server.handle(teamCollabBotsHubPromoteSkillRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.promoteHubSkill(input);
   });
   server.handle(teamCollabTextOptimizeRpc, async (input, { paseo }) => {
     capturePaseo(paseo);

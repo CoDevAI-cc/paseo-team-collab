@@ -38,6 +38,13 @@ import type {
   AddWorkspaceHandoffAnnotationOutput,
   ExecuteWorkspaceHandoffInput,
 } from "./handoff-executor.js";
+import {
+  applyBlueprintForBot,
+  previewBlueprintForBot,
+  type ApplyBlueprintForBotResult,
+  type PreviewBlueprintForBotResult,
+} from "./hub-blueprint-sync.js";
+import { promoteSkillForBot, type PromoteSkillForBotResult } from "./hub-skill-promoter.js";
 import type { SecretStore } from "./secret-store.js";
 import type { TriageMonitor } from "./triage-monitor.js";
 import type { UsageLedger } from "./usage-ledger.js";
@@ -3103,6 +3110,96 @@ export class BotRuntime {
       accepted,
       proposals: this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
     };
+  }
+
+  async previewHubBlueprint(input: {
+    botId: string;
+    actorMemberId?: string | null;
+    memberId?: string;
+    forceRefresh?: boolean;
+  }): Promise<PreviewBlueprintForBotResult> {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    this.assertCanView(bot, input.actorMemberId);
+    return previewBlueprintForBot({
+      botId: bot.id,
+      botStore: this.botStore,
+      memberId: input.memberId?.trim() || input.actorMemberId?.trim() || bot.ownerMemberId,
+      forceRefresh: input.forceRefresh,
+    });
+  }
+
+  async applyHubBlueprint(input: {
+    botId: string;
+    actorMemberId: string;
+    memberId?: string;
+    expectedDetailDigest: string;
+    soulStrategy?: "merge" | "keep_local" | "use_remote";
+    agentsStrategy?: "merge" | "keep_local" | "use_remote";
+    resolvedSoulMarkdown?: string;
+    resolvedAgentsMarkdown?: string;
+  }): Promise<ApplyBlueprintForBotResult> {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    // Enforce editor authorization strictly before any network request or disk write.
+    this.assertCanEdit(bot, input.actorMemberId);
+    return applyBlueprintForBot({
+      botId: bot.id,
+      botStore: this.botStore,
+      usageLedger: this.usageLedger,
+      actorMemberId: input.actorMemberId,
+      memberId: input.memberId?.trim() || input.actorMemberId.trim() || bot.ownerMemberId,
+      expectedDetailDigest: input.expectedDetailDigest,
+      soulStrategy: input.soulStrategy,
+      agentsStrategy: input.agentsStrategy,
+      resolvedSoulMarkdown: input.resolvedSoulMarkdown,
+      resolvedAgentsMarkdown: input.resolvedAgentsMarkdown,
+    });
+  }
+
+  async promoteHubSkill(input: {
+    botId: string;
+    actorMemberId: string;
+    memberId?: string;
+    proposalId?: string;
+    skillId?: string;
+    skillSlug?: string;
+    title?: string;
+    summary?: string;
+    sourceId?: number | null;
+    confirmScripts?: boolean;
+    prTitle?: string;
+    prBody?: string;
+    idempotencyKey?: string;
+  }): Promise<PromoteSkillForBotResult> {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    // Enforce editor authorization strictly before any disk read, preflight, credential load, or network call.
+    this.assertCanEdit(bot, input.actorMemberId);
+    return promoteSkillForBot({
+      botId: bot.id,
+      botStore: this.botStore,
+      memoryStore: this.memoryStore,
+      usageLedger: this.usageLedger,
+      actorMemberId: input.actorMemberId,
+      memberId: input.memberId?.trim() || input.actorMemberId.trim() || bot.ownerMemberId,
+      proposalId: input.proposalId,
+      skillId: input.skillId,
+      skillSlug: input.skillSlug,
+      title: input.title,
+      summary: input.summary,
+      sourceId: input.sourceId,
+      confirmScripts: input.confirmScripts,
+      prTitle: input.prTitle,
+      prBody: input.prBody,
+      idempotencyKey: input.idempotencyKey,
+    });
   }
 
   resolveEvolutionProposal(
@@ -6398,6 +6495,12 @@ export class BotRuntime {
           .filter((tool) => !disabledTools.has(tool.name))
       : [];
 
+    const sourceThread = sourceThreadId ? this.memoryStore.getThread(sourceThreadId) : null;
+    const triggeredByMemberId =
+      bot.scope === "team"
+        ? sourceThread?.createdByMemberId?.trim() || null
+        : bot.ownerMemberId?.trim() || null;
+
     const builtinTools = allowTools
       ? createBotBuiltinTools({
           bot,
@@ -6413,6 +6516,7 @@ export class BotRuntime {
           getPolicies: this.getPolicies,
           onWorkspaceAssigned: this.onWorkspaceAssigned,
           sourceThreadId,
+          triggeredByMemberId,
           executeWorkspaceHandoff: this.executeWorkspaceHandoff,
           addWorkspaceHandoffAnnotation: this.addWorkspaceHandoffAnnotation,
           disabledTools,

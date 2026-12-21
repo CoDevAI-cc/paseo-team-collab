@@ -4,7 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotStore } from "../server/bot-store.js";
-import { fetchTeamBotsBaseline, syncBaselineForBot } from "../server/hub-baseline-client.js";
+import {
+  fetchTeamBotBlueprintDetail,
+  fetchTeamBotsBaseline,
+  syncBaselineForBot,
+} from "../server/hub-baseline-client.js";
 import type { HubCredentials } from "../server/hub-credentials.js";
 import { makeBotDefinition } from "./helpers/bot-fixtures.js";
 
@@ -54,6 +58,8 @@ describe("hub-baseline-client", () => {
           blueprintId: overrides?.blueprintId ?? "42",
           state: overrides?.state ?? "attached",
           lastSyncedDigest: overrides?.lastSyncedDigest ?? null,
+          lastSyncedDetailDigest: null,
+          lastSyncedAt: null,
           lastSeenDigest: null,
           lastSeenAt: null,
         },
@@ -302,5 +308,113 @@ describe("hub-baseline-client", () => {
     expect(after?.hubBinding?.state).toBe("detached");
     expect(after?.hubBinding?.lastSeenDigest).toBeNull();
     expect(after?.hubBinding?.lastSyncedDigest).toBe("sha_old");
+  });
+
+  it("fetchTeamBotBlueprintDetail rejects invalid blueprintId before making any request", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
+
+    for (const badId of ["", "   ", "a/b", "a\\b", "../secret", "bp..1"]) {
+      const res = await fetchTeamBotBlueprintDetail({
+        hub: TEST_HUB,
+        blueprintId: badId,
+        memberId: "jerry",
+      });
+      expect(res).toEqual({ kind: "invalid_blueprint_id" });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("fetchTeamBotBlueprintDetail sends If-None-Match and returns not_modified on 304", async () => {
+    const fetchMock = vi.fn<typeof fetch>(
+      async () =>
+        new Response(null, {
+          status: 304,
+          headers: { ETag: '"sha_detail_v1"' },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await fetchTeamBotBlueprintDetail({
+      hub: TEST_HUB,
+      blueprintId: "ops-assistant",
+      memberId: "jerry+ops",
+      ifNoneMatch: "sha_detail_v1",
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe(
+      "https://hub.example.test/api/agent-hub/env-daemon/team-bots/blueprints/ops-assistant?memberId=jerry%2Bops",
+    );
+    const headers = init?.headers as Record<string, string>;
+    expect(headers.Authorization).toBe(`Bearer ${FAKE_SECRET}`);
+    expect(headers["If-None-Match"]).toBe('"sha_detail_v1"');
+    expect(init?.redirect).toBe("error");
+    expect(res).toEqual({ kind: "not_modified", status: 304, etag: "sha_detail_v1" });
+    expect(JSON.stringify(res)).not.toContain(FAKE_SECRET);
+  });
+
+  it("fetchTeamBotBlueprintDetail parses 200 payload and strips credential-bearing error codes", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(
+        async () =>
+          new Response(
+            JSON.stringify({
+              id: 42,
+              slug: "ops-assistant",
+              name: "Ops Assistant",
+              role_description: "Handles ops",
+              updated_at: "2026-12-21T00:00:00.000Z",
+              content_sha256: "sha_detail_v2",
+              blueprint_content_sha256: "sha_bp_v2",
+              style_content_sha256: null,
+              soul: "# Soul\nBe concise.",
+              agents: "# Agents\nCheck logs.",
+              style: null,
+              skills: [],
+              knowledge_loadout: {
+                code_graph_ids: [],
+                wiki_ids: [],
+                auto_mount_mcp: false,
+                inject_index_summary: false,
+              },
+              memory_policy: {
+                capture_mode: "auto",
+                read_scopes: ["team"],
+                write_scope: "private",
+                auto_mount_mcp: false,
+                inject_core_profile: true,
+              },
+              capability_intent: { readOnly: false },
+            }),
+            { status: 200, headers: { ETag: `"sha_detail_v2_${FAKE_SECRET}"` } },
+          ),
+      ),
+    );
+    const okRes = await fetchTeamBotBlueprintDetail({
+      hub: TEST_HUB,
+      blueprintId: "42",
+      memberId: "jerry",
+    });
+    expect(okRes.kind).toBe("ok");
+    if (okRes.kind === "ok") {
+      expect(okRes.body.blueprint_content_sha256).toBe("sha_bp_v2");
+      expect(okRes.etag).toBeNull();
+    }
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async () =>
+        jsonResponse({ error: "bad", code: `err_${FAKE_SECRET}` }, 403),
+      ),
+    );
+    const errRes = await fetchTeamBotBlueprintDetail({
+      hub: TEST_HUB,
+      blueprintId: "42",
+      memberId: "jerry",
+    });
+    expect(errRes).toEqual({ kind: "http", status: 403 });
   });
 });

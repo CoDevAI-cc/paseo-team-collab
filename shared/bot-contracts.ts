@@ -1114,3 +1114,331 @@ export const teamCollabBotsTaskFlowRpc = defineRpc({
 });
 export type TeamCollabBotsTaskFlowInput = z.infer<typeof teamCollabBotsTaskFlowRpc.input>;
 export type TeamCollabBotsTaskFlowOutput = z.infer<typeof teamCollabBotsTaskFlowRpc.output>;
+
+export const HubBlueprintMergeStrategySchema = z.enum(["merge", "keep_local", "use_remote"]);
+export type HubBlueprintMergeStrategyContract = z.infer<typeof HubBlueprintMergeStrategySchema>;
+
+export const HubStandaloneReasonSchema = z.enum([
+  "no_credentials",
+  "invalid_credentials",
+  "no_binding",
+  "detached",
+  "binding_mismatch",
+]);
+
+const HubDiffLineSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("context"), text: z.string() }),
+  z.object({ kind: z.literal("add"), text: z.string() }),
+  z.object({ kind: z.literal("remove"), text: z.string() }),
+  z.object({ kind: z.literal("ellipsis"), hiddenCount: z.number().int().nonnegative() }),
+]);
+
+const HubThreeWayMergeConflictSchema = z.object({
+  index: z.number().int().nonnegative(),
+  baseLines: z.array(z.string()),
+  localLines: z.array(z.string()),
+  remoteLines: z.array(z.string()),
+  startLineInMerged: z.number().int().positive(),
+});
+
+const HubThreeWayMergeResultSchema = z.object({
+  status: z.enum(["unchanged", "clean", "conflict"]),
+  merged: z.string(),
+  changedFromLocal: z.boolean(),
+  hasConflicts: z.boolean(),
+  conflicts: z.array(HubThreeWayMergeConflictSchema),
+  diffFromLocal: z.array(HubDiffLineSchema),
+});
+
+const HubBlueprintSkillAdvisoryItemSchema = z.object({
+  skill_id: z.string().nullable(),
+  skill_name: z.string(),
+  version_policy: z.string(),
+  pinned_version: z.string().nullable(),
+  resolved_version: z.string().nullable(),
+  source: z.string().nullable(),
+});
+
+const HubBlueprintKnowledgeLoadoutContractSchema = z.object({
+  code_graph_ids: z.array(z.string()),
+  wiki_ids: z.array(z.string()),
+  auto_mount_mcp: z.boolean(),
+  inject_index_summary: z.boolean(),
+});
+
+const HubBlueprintMemoryPolicyContractSchema = z.object({
+  capture_mode: z.string(),
+  read_scopes: z.array(z.string()),
+  write_scope: z.string(),
+  auto_mount_mcp: z.boolean(),
+  inject_core_profile: z.boolean(),
+});
+
+const HubBlueprintCapabilityIntentContractSchema = z.object({
+  readOnly: z.boolean().optional(),
+  canDispatch: z.boolean().optional(),
+  canMutateWorkspace: z.boolean().optional(),
+  needsNotify: z.boolean().optional(),
+  approvalGated: z.boolean().optional(),
+});
+
+const HubBlueprintErrorBranches = [
+  z.object({ status: z.literal("standalone"), reason: HubStandaloneReasonSchema }),
+  z.object({
+    status: z.literal("error"),
+    reason: z.enum([
+      "bot_not_found",
+      "member_id_required",
+      "invalid_blueprint_id",
+      "expected_detail_digest_required",
+      "binding_changed",
+    ]),
+  }),
+  z.object({ status: z.literal("hub_unreachable"), reason: z.enum(["network", "timeout"]) }),
+  z.object({ status: z.literal("invalid_response") }),
+  z.object({ status: z.literal("unauthorized"), httpStatus: z.literal(401) }),
+  z.object({
+    status: z.literal("env_owner_required"),
+    httpStatus: z.literal(403),
+    code: z.literal("ENV_OWNER_REQUIRED"),
+  }),
+  z.object({
+    status: z.literal("forbidden"),
+    httpStatus: z.literal(403),
+    code: z.string().optional(),
+  }),
+  z.object({
+    status: z.literal("blueprint_not_found"),
+    httpStatus: z.literal(404),
+    code: z.literal("NOT_FOUND"),
+  }),
+  z.object({ status: z.literal("hub_not_deployed"), httpStatus: z.literal(404) }),
+  z.object({
+    status: z.literal("http_error"),
+    httpStatus: z.number().int(),
+    code: z.string().optional(),
+  }),
+] as const;
+
+export const teamCollabBotsHubBlueprintPreviewRpc = defineRpc({
+  name: "team_collab.bots.hub_blueprint_preview.request",
+  input: z.object({
+    botId: BotIdSchema,
+    actorMemberId: ActorMemberIdInput,
+    memberId: z.string().trim().min(1).max(64).optional(),
+    forceRefresh: z.boolean().optional(),
+  }),
+  output: z.union([
+    ...HubBlueprintErrorBranches,
+    z.object({
+      status: z.literal("ok"),
+      notModified: z.boolean(),
+      httpStatus: z.union([z.literal(200), z.literal(304)]),
+      blueprintId: z.string(),
+      resolvedBlueprintId: z.number().int().positive(),
+      blueprintSlug: z.string(),
+      blueprintName: z.string(),
+      expectedDetailDigest: z.string(),
+      blueprintContentSha256: z.string(),
+      styleContentSha256: z.string().nullable(),
+      hasBaseSnapshot: z.boolean(),
+      localChangedFromBase: z.boolean(),
+      hasConflicts: z.boolean(),
+      soul: HubThreeWayMergeResultSchema,
+      agents: HubThreeWayMergeResultSchema,
+      skills: z.object({
+        added: z.array(HubBlueprintSkillAdvisoryItemSchema),
+        removed: z.array(HubBlueprintSkillAdvisoryItemSchema),
+        changed: z.array(
+          z.object({
+            before: HubBlueprintSkillAdvisoryItemSchema,
+            after: HubBlueprintSkillAdvisoryItemSchema,
+          }),
+        ),
+        remote: z.array(HubBlueprintSkillAdvisoryItemSchema),
+      }),
+      knowledgeLoadout: z.object({
+        changed: z.boolean(),
+        base: HubBlueprintKnowledgeLoadoutContractSchema.nullable(),
+        remote: HubBlueprintKnowledgeLoadoutContractSchema,
+      }),
+      style: z.object({
+        changed: z.boolean(),
+        baseStyleSha256: z.string().nullable(),
+        remoteStyleSha256: z.string().nullable(),
+        name: z.string().nullable(),
+        slug: z.string().nullable(),
+      }),
+      memoryPolicy: HubBlueprintMemoryPolicyContractSchema.nullable(),
+      capabilityIntent: HubBlueprintCapabilityIntentContractSchema.nullable(),
+    }),
+  ]),
+});
+export type TeamCollabBotsHubBlueprintPreviewInput = z.infer<
+  typeof teamCollabBotsHubBlueprintPreviewRpc.input
+>;
+export type TeamCollabBotsHubBlueprintPreviewOutput = z.infer<
+  typeof teamCollabBotsHubBlueprintPreviewRpc.output
+>;
+
+export const teamCollabBotsHubBlueprintApplyRpc = defineRpc({
+  name: "team_collab.bots.hub_blueprint_apply.request",
+  input: z.object({
+    botId: BotIdSchema,
+    actorMemberId: z.string().trim().min(1).max(64),
+    memberId: z.string().trim().min(1).max(64).optional(),
+    expectedDetailDigest: z.string().trim().min(1).max(128),
+    soulStrategy: HubBlueprintMergeStrategySchema.optional().default("merge"),
+    agentsStrategy: HubBlueprintMergeStrategySchema.optional().default("merge"),
+    resolvedSoulMarkdown: z.string().max(131072).optional(),
+    resolvedAgentsMarkdown: z.string().max(131072).optional(),
+  }),
+  output: z.union([
+    ...HubBlueprintErrorBranches,
+    z.object({
+      status: z.literal("stale_preview"),
+      expectedDetailDigest: z.string(),
+      actualDetailDigest: z.string(),
+    }),
+    z.object({
+      status: z.literal("conflict"),
+      expectedDetailDigest: z.string(),
+      reason: z.enum(["merge_conflict", "unresolved_conflict_markers"]),
+      soul: HubThreeWayMergeResultSchema,
+      agents: HubThreeWayMergeResultSchema,
+    }),
+    z.object({
+      status: z.literal("ok"),
+      applied: z.boolean(),
+      notModified: z.boolean(),
+      httpStatus: z.union([z.literal(200), z.literal(304)]),
+      blueprintId: z.string(),
+      resolvedBlueprintId: z.number().int().positive(),
+      blueprintSlug: z.string(),
+      blueprintName: z.string(),
+      blueprintContentSha256: z.string(),
+      detailContentSha256: z.string(),
+      styleContentSha256: z.string().nullable(),
+      syncedAt: z.string(),
+      soulUpdated: z.boolean(),
+      agentsUpdated: z.boolean(),
+      soulStrategy: z.enum(["merge", "keep_local", "use_remote", "resolved"]),
+      agentsStrategy: z.enum(["merge", "keep_local", "use_remote", "resolved"]),
+    }),
+  ]),
+});
+export type TeamCollabBotsHubBlueprintApplyInput = z.infer<
+  typeof teamCollabBotsHubBlueprintApplyRpc.input
+>;
+export type TeamCollabBotsHubBlueprintApplyOutput = z.infer<
+  typeof teamCollabBotsHubBlueprintApplyRpc.output
+>;
+
+const HubSkillDiagnosticContractSchema = z.object({
+  file: z.string(),
+  path: z.string(),
+  code: z.string(),
+  category: z.string(),
+  line: z.number().int().positive().optional(),
+  message: z.string(),
+});
+
+export const teamCollabBotsHubPromoteSkillRpc = defineRpc({
+  name: "team_collab.bots.hub_promote_skill.request",
+  input: z
+    .object({
+      botId: BotIdSchema,
+      actorMemberId: z.string().trim().min(1).max(64),
+      memberId: z.string().trim().min(1).max(64).optional(),
+      proposalId: z.string().trim().min(1).max(64).optional(),
+      skillId: BotIdSchema.optional(),
+      skillSlug: z.string().trim().min(1).max(128).optional(),
+      title: z.string().trim().max(200).optional(),
+      summary: z.string().trim().max(2000).optional(),
+      sourceId: z.number().int().positive().nullable().optional(),
+      confirmScripts: z.boolean().default(false),
+      prTitle: z.string().trim().max(256).optional(),
+      prBody: z.string().trim().max(16000).optional(),
+      idempotencyKey: z.string().trim().min(1).max(128).optional(),
+    })
+    .refine((v) => Boolean(v.proposalId) !== Boolean(v.skillId), {
+      message: "Provide exactly one of proposalId or skillId",
+    }),
+  output: z.union([
+    z.object({ status: z.literal("standalone"), reason: HubStandaloneReasonSchema }),
+    z.object({
+      status: z.literal("error"),
+      reason: z.enum(["bot_not_found", "member_id_required"]),
+    }),
+    z.object({
+      status: z.literal("blocked_local"),
+      code: z.string(),
+      error: z.string(),
+      diagnostics: z.array(HubSkillDiagnosticContractSchema),
+      categories: z.array(z.string()),
+      scriptPaths: z.array(z.string()),
+    }),
+    z.object({ status: z.literal("hub_unreachable"), reason: z.enum(["network", "timeout"]) }),
+    z.object({ status: z.literal("invalid_response") }),
+    z.object({ status: z.literal("unauthorized"), httpStatus: z.literal(401) }),
+    z.object({
+      status: z.literal("env_owner_required"),
+      httpStatus: z.literal(403),
+      code: z.literal("ENV_OWNER_REQUIRED"),
+    }),
+    z.object({
+      status: z.literal("forbidden"),
+      httpStatus: z.literal(403),
+      code: z.string().optional(),
+    }),
+    z.object({ status: z.literal("not_found"), httpStatus: z.literal(404), code: z.string() }),
+    z.object({ status: z.literal("hub_not_deployed"), httpStatus: z.literal(404) }),
+    z.object({
+      status: z.literal("payload_too_large"),
+      httpStatus: z.literal(413),
+      code: z.string().optional(),
+    }),
+    z.object({
+      status: z.literal("conflict"),
+      httpStatus: z.literal(409),
+      code: z.string().optional(),
+      candidateId: z.string().optional(),
+      stagedSkillId: z.string().optional(),
+    }),
+    z.object({
+      status: z.literal("rejected_hub"),
+      httpStatus: z.literal(422),
+      code: z.string().optional(),
+      candidateId: z.string().optional(),
+      diagnostics: z.array(HubSkillDiagnosticContractSchema),
+    }),
+    z.object({
+      status: z.literal("http_error"),
+      httpStatus: z.number().int(),
+      code: z.string().optional(),
+    }),
+    z.object({
+      status: z.literal("ok"),
+      httpStatus: z.union([z.literal(200), z.literal(202)]),
+      promoteStatus: z.string(),
+      deduplicated: z.boolean(),
+      candidateId: z.string(),
+      stagedSkillId: z.string().nullable(),
+      skillSlug: z.string(),
+      contentHash: z.string(),
+      sourceId: z.number().int().positive().nullable(),
+      branch: z.string().nullable(),
+      commitSha: z.string().nullable(),
+      prUrl: z.string().nullable(),
+      prNumber: z.number().int().nullable(),
+      manualHint: z.string().nullable(),
+      warnings: z.array(z.string()),
+    }),
+  ]),
+});
+export type TeamCollabBotsHubPromoteSkillInput = z.infer<
+  typeof teamCollabBotsHubPromoteSkillRpc.input
+>;
+export type TeamCollabBotsHubPromoteSkillOutput = z.infer<
+  typeof teamCollabBotsHubPromoteSkillRpc.output
+>;

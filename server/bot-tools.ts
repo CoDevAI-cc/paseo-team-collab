@@ -59,7 +59,9 @@ import {
   type ExecuteWorkspaceHandoffInput,
 } from "./handoff-executor.js";
 import { doesHubMatchBinding, syncBaselineForBot } from "./hub-baseline-client.js";
+import { applyBlueprintForBot, previewBlueprintForBot } from "./hub-blueprint-sync.js";
 import { loadHubCredentials, toHubIdentitySummary } from "./hub-credentials.js";
+import { promoteSkillForBot } from "./hub-skill-promoter.js";
 import type { TriageMonitor } from "./triage-monitor.js";
 import { formatLocalDate, type UsageLedger } from "./usage-ledger.js";
 
@@ -86,6 +88,7 @@ export interface BotBuiltinToolsOptions {
   getPolicies?: () => { enforceWorktreeOnCreate: boolean };
   onWorkspaceAssigned?: (workspaceId: string, paseo: PaseoApi | null | undefined) => void;
   sourceThreadId?: string | null;
+  triggeredByMemberId?: string | null;
   executeWorkspaceHandoff?: (
     input: ExecuteWorkspaceHandoffInput,
     paseo: PaseoApi,
@@ -760,6 +763,8 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           blueprintId: input.blueprintId,
           state: "attached",
           lastSyncedDigest: null,
+          lastSyncedDetailDigest: null,
+          lastSyncedAt: null,
           lastSeenDigest: null,
           lastSeenAt: null,
         });
@@ -895,7 +900,8 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             isError: true,
           };
         }
-        const resolvedMemberId = input.memberId?.trim() || liveBot.ownerMemberId;
+        const resolvedMemberId =
+          input.memberId?.trim() || options.triggeredByMemberId?.trim() || liveBot.ownerMemberId;
         const result = await syncBaselineForBot({
           botId: liveBot.id,
           botStore,
@@ -909,7 +915,163 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       },
     });
 
-    tools.push(hubStatusTool, hubAttachTool, hubDetachTool, syncBaselineTool);
+    const hubDiffBlueprintTool = defineAgentTool({
+      name: "bot_hub_diff_blueprint",
+      title: "Preview Hub Blueprint 3-Way Merge",
+      description:
+        "Fetch Hub H3a-detail blueprint content and preview a read-only three-way merge against local SOUL.md and AGENTS.md without writing any files or updating registry metadata.",
+      input: z.object({
+        memberId: z.string().trim().min(1).max(64).optional(),
+        forceRefresh: z.boolean().optional(),
+      }),
+      execute: async (input, context) => {
+        const liveBot = botStore.getBot(bot.id);
+        if (!liveBot) {
+          return {
+            text: `Bot '${bot.id}' not found.`,
+            isError: true,
+          };
+        }
+        const resolvedMemberId =
+          input.memberId?.trim() || options.triggeredByMemberId?.trim() || liveBot.ownerMemberId;
+        const result = await previewBlueprintForBot({
+          botId: liveBot.id,
+          botStore,
+          memberId: resolvedMemberId,
+          forceRefresh: input.forceRefresh,
+          signal: context?.signal,
+        });
+        return {
+          text: JSON.stringify(result, null, 2),
+          structuredContent: result,
+        };
+      },
+    });
+
+    const hubApplyBlueprintTool = defineAgentTool({
+      name: "bot_hub_apply_blueprint",
+      title: "Apply Hub Blueprint Merge",
+      description:
+        "Apply a previewed Hub blueprint to local SOUL.md and/or AGENTS.md and update the baseline snapshot. ALWAYS requires confirmed=true and expectedDetailDigest regardless of writePolicy. Never touches USER.md, MEMORY.md, memory/, profiles/, or guardrails.",
+      input: z.object({
+        expectedDetailDigest: z.string().trim().min(1).max(128),
+        soulStrategy: z.enum(["merge", "keep_local", "use_remote"]).default("merge"),
+        agentsStrategy: z.enum(["merge", "keep_local", "use_remote"]).default("merge"),
+        resolvedSoulMarkdown: z.string().max(131072).optional(),
+        resolvedAgentsMarkdown: z.string().max(131072).optional(),
+        memberId: z.string().trim().min(1).max(64).optional(),
+        confirmed: z.boolean().default(false),
+      }),
+      execute: async (input, context) => {
+        if (input.confirmed !== true) {
+          return {
+            text: "Confirmation required: bot_hub_apply_blueprint ALWAYS requires explicit human confirmation (confirmed=true) after reviewing bot_hub_diff_blueprint.",
+            structuredContent: { confirmationRequired: true },
+          };
+        }
+        const liveBot = botStore.getBot(bot.id);
+        if (!liveBot) {
+          return {
+            text: `Bot '${bot.id}' not found.`,
+            isError: true,
+          };
+        }
+        const resolvedMemberId =
+          input.memberId?.trim() || options.triggeredByMemberId?.trim() || liveBot.ownerMemberId;
+        const result = await applyBlueprintForBot({
+          botId: liveBot.id,
+          botStore,
+          usageLedger,
+          memberId: resolvedMemberId,
+          actorMemberId: options.triggeredByMemberId?.trim() || null,
+          expectedDetailDigest: input.expectedDetailDigest,
+          soulStrategy: input.soulStrategy,
+          agentsStrategy: input.agentsStrategy,
+          resolvedSoulMarkdown: input.resolvedSoulMarkdown,
+          resolvedAgentsMarkdown: input.resolvedAgentsMarkdown,
+          signal: context?.signal,
+        });
+        return {
+          text: JSON.stringify(result, null, 2),
+          structuredContent: result,
+        };
+      },
+    });
+
+    const hubPromoteSkillTool = defineAgentTool({
+      name: "bot_hub_promote_skill",
+      title: "Promote Bot Skill to Hub (PR-only)",
+      description:
+        "Run local secret/PII preflight and promote an accepted private_skill/knowledge evolution proposal or local private skill to Hub (pull_request-only, never direct_push). ALWAYS requires confirmed=true regardless of writePolicy.",
+      input: z
+        .object({
+          proposalId: z.string().trim().min(1).max(64).optional(),
+          skillId: BotIdSchema.optional(),
+          skillSlug: z.string().trim().min(1).max(128).optional(),
+          title: z.string().trim().max(200).optional(),
+          summary: z.string().trim().max(2000).optional(),
+          sourceId: z.number().int().positive().nullable().optional(),
+          confirmScripts: z.boolean().default(false),
+          prTitle: z.string().trim().max(256).optional(),
+          prBody: z.string().trim().max(16000).optional(),
+          idempotencyKey: z.string().trim().min(1).max(128).optional(),
+          memberId: z.string().trim().min(1).max(64).optional(),
+          confirmed: z.boolean().default(false),
+        })
+        .refine((v) => Boolean(v.proposalId) !== Boolean(v.skillId), {
+          message: "Provide exactly one of proposalId or skillId",
+        }),
+      execute: async (input, context) => {
+        if (input.confirmed !== true) {
+          return {
+            text: "Confirmation required: bot_hub_promote_skill ALWAYS requires explicit human confirmation (confirmed=true) before running promotion.",
+            structuredContent: { confirmationRequired: true },
+          };
+        }
+        const liveBot = botStore.getBot(bot.id);
+        if (!liveBot) {
+          return {
+            text: `Bot '${bot.id}' not found.`,
+            isError: true,
+          };
+        }
+        const resolvedMemberId =
+          input.memberId?.trim() || options.triggeredByMemberId?.trim() || liveBot.ownerMemberId;
+        const result = await promoteSkillForBot({
+          botId: liveBot.id,
+          botStore,
+          memoryStore: options.memoryStore,
+          usageLedger,
+          memberId: resolvedMemberId,
+          actorMemberId: options.triggeredByMemberId?.trim() || null,
+          proposalId: input.proposalId,
+          skillId: input.skillId,
+          skillSlug: input.skillSlug,
+          title: input.title,
+          summary: input.summary,
+          sourceId: input.sourceId,
+          confirmScripts: input.confirmScripts,
+          prTitle: input.prTitle,
+          prBody: input.prBody,
+          idempotencyKey: input.idempotencyKey,
+          signal: context?.signal,
+        });
+        return {
+          text: JSON.stringify(result, null, 2),
+          structuredContent: result,
+        };
+      },
+    });
+
+    tools.push(
+      hubStatusTool,
+      hubAttachTool,
+      hubDetachTool,
+      syncBaselineTool,
+      hubDiffBlueprintTool,
+      hubApplyBlueprintTool,
+      hubPromoteSkillTool,
+    );
   }
 
   if (enabledGroups.has("orchestration")) {
