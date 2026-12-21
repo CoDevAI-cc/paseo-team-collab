@@ -1220,7 +1220,7 @@ describe("Team Bots Phase 2: Primary Personal Bot & Controlled Bot-to-Bot Delega
         return {
           ...handle,
           send: async () => {
-            throw new Error("Parent agent closed unexpectedly");
+            throw new Error("Parent agent was archived");
           },
         };
       }

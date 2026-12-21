@@ -1264,4 +1264,145 @@ describe("index.server.ts entry point", () => {
     expect(verifyAfterMissing.getThread("thr_del_preempt")?.lastTurnStopKind).not.toBe("silent");
     verifyAfterMissing.close();
   });
+
+  it("does not cancel active delegations on agent.close.after and cancels them on agent.archive.after", async () => {
+    const seedStore = new BotStore({ dataDir: tmpDir });
+    seedStore.upsertBot(
+      makeBotDefinition({
+        id: "hook-bot",
+        name: "Hook Bot",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+        primaryAgentId: "ag_hook_pri",
+      }),
+    );
+    const seedMemory = new BotMemoryStore(seedStore);
+    seedMemory.upsertThread({
+      threadId: "thr_hook_caller",
+      botId: "hook-bot",
+      agentId: "ag_hook_caller_bot",
+      title: "Delegate · Hook Caller",
+      kind: "delegation",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-20T00:00:00.000Z",
+      lastActivityAt: "2026-12-20T00:00:00.000Z",
+    });
+    seedMemory.upsertThread({
+      threadId: "thr_hook_bot",
+      botId: "hook-bot",
+      agentId: "ag_hook_bot",
+      title: "Delegate · Hook Bot",
+      kind: "delegation",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-20T00:00:00.000Z",
+      lastActivityAt: "2026-12-20T00:00:00.000Z",
+    });
+    seedMemory.createDelegation({
+      delegationId: "del_hook_caller",
+      callerAgentId: "ag_hook_caller",
+      callerWorkspaceId: "ws-hook",
+      callerTitle: "Hook Caller",
+      botId: "hook-bot",
+      botName: "Hook Bot",
+      botThreadId: "thr_hook_caller",
+      botAgentId: "ag_hook_caller_bot",
+      actorMemberId: "alice",
+      taskSummary: "Caller lifecycle",
+      intent: "task",
+      mode: "async",
+      status: "running",
+      verdict: null,
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: "2026-12-20T00:00:00.000Z",
+      updatedAt: "2026-12-20T00:00:00.000Z",
+      completedAt: null,
+    });
+    seedMemory.createDelegation({
+      delegationId: "del_hook_bot",
+      callerAgentId: "ag_hook_other",
+      callerWorkspaceId: "ws-hook",
+      callerTitle: "Hook Other Caller",
+      botId: "hook-bot",
+      botName: "Hook Bot",
+      botThreadId: "thr_hook_bot",
+      botAgentId: "ag_hook_bot",
+      actorMemberId: "alice",
+      taskSummary: "Bot lifecycle",
+      intent: "task",
+      mode: "async",
+      status: "running",
+      verdict: null,
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: "2026-12-20T00:00:00.000Z",
+      updatedAt: "2026-12-20T00:00:00.000Z",
+      completedAt: null,
+    });
+    seedMemory.close();
+
+    const mock = createMockServer();
+    teardown = contribute(mock.server, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+
+    const closeHook = mock.registeredHooks.get("agent.close.after")?.[0];
+    const archiveHook = mock.registeredHooks.get("agent.archive.after")?.[0];
+    expect(closeHook).toBeTypeOf("function");
+    expect(archiveHook).toBeTypeOf("function");
+
+    const sent: Array<{ agentId: string; text: string }> = [];
+    const ctx = {
+      paseo: {
+        agents: {
+          ref: (id: string) => ({
+            id,
+            current: () => ({ id, cwd: path.join(tmpDir, "bots", "hook-bot"), metadata: {} }),
+            send: async (text: string) => {
+              sent.push({ agentId: id, text });
+            },
+          }),
+        },
+      },
+      signal: new AbortController().signal,
+    };
+
+    // 1. agent.close.after leaves both delegations running and sends nothing
+    await closeHook!({ agent: { id: "ag_hook_caller" } }, ctx);
+    await closeHook!({ agent: { id: "ag_hook_bot" } }, ctx);
+    const afterCloseMem = new BotMemoryStore(new BotStore({ dataDir: tmpDir }));
+    expect(afterCloseMem.getDelegation("del_hook_caller")?.status).toBe("running");
+    expect(afterCloseMem.getDelegation("del_hook_caller")?.callbackDelivered).toBe(false);
+    expect(afterCloseMem.getDelegation("del_hook_bot")?.status).toBe("running");
+    expect(afterCloseMem.getDelegation("del_hook_bot")?.callbackDelivered).toBe(false);
+    afterCloseMem.close();
+    expect(sent).toHaveLength(0);
+
+    // 2. agent.archive.after cancels caller's active delegation without sending callback back to archived caller
+    await archiveHook!(
+      { agent: { id: "ag_hook_caller" }, archivedAt: "2026-12-20T01:00:00.000Z" },
+      ctx,
+    );
+    const afterCallerArchive = new BotMemoryStore(new BotStore({ dataDir: tmpDir }));
+    expect(afterCallerArchive.getDelegation("del_hook_caller")?.status).toBe("canceled");
+    expect(afterCallerArchive.getDelegation("del_hook_caller")?.callbackDelivered).toBe(true);
+    expect(afterCallerArchive.getDelegation("del_hook_bot")?.status).toBe("running");
+    afterCallerArchive.close();
+    expect(sent.filter((m) => m.agentId === "ag_hook_caller")).toHaveLength(0);
+
+    // 3. agent.archive.after cancels bot thread's active delegation and notifies caller
+    await archiveHook!(
+      { agent: { id: "ag_hook_bot" }, archivedAt: "2026-12-20T01:01:00.000Z" },
+      ctx,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const afterBotArchive = new BotMemoryStore(new BotStore({ dataDir: tmpDir }));
+    expect(afterBotArchive.getDelegation("del_hook_bot")?.status).toBe("canceled");
+    afterBotArchive.close();
+    const otherMsgs = sent.filter((m) => m.agentId === "ag_hook_other");
+    expect(otherMsgs).toHaveLength(1);
+    expect(otherMsgs[0]?.text).toContain("Status: canceled");
+  });
 });
