@@ -866,6 +866,7 @@ export class BotDelegationCoordinator {
       completedAt: nowIso,
       updatedAt: nowIso,
     });
+    this.clearTurnOwnershipForDelegation(parentDel.botAgentId, parentDel.delegationId);
     this.markThreadSettledIfIdle(parentDel.botThreadId, parentDel.botAgentId, nowIso);
     this.resumeAncestorsIfUnblocked(parentDel, nowIso);
 
@@ -2206,7 +2207,14 @@ export class BotDelegationCoordinator {
     this.clearPendingIfMatches(agentId, delegationId);
     const owner = this.turnOwnerByAgentId.get(agentId);
     if (owner?.delegationId === delegationId) {
-      this.turnOwnerByAgentId.delete(agentId);
+      if (owner.turnId !== null) {
+        this.turnOwnerByAgentId.set(agentId, {
+          turnId: owner.turnId,
+          delegationId: null,
+        });
+      } else {
+        this.turnOwnerByAgentId.delete(agentId);
+      }
     }
   }
 
@@ -2237,6 +2245,9 @@ export class BotDelegationCoordinator {
         });
         return;
       } else {
+        // shortcut: automated-send marker TTL is 30s (server/bot-runtime.ts AUTOMATED_SEND_MARKER_TTL_MS);
+        // if a delegated turn's before hook arrives >30s after dispatch, it is treated as non-automated
+        // and degrades to sweep/timeout, which is acceptable.
         this.turnOwnerByAgentId.set(cleanAgentId, {
           turnId: normalizedTurnId,
           delegationId: null,
