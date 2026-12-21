@@ -417,6 +417,437 @@ describe("shared/turn-classifier", () => {
         }).stopKind,
       ).toBe("silent");
     });
+
+    it("gates createdPrUrl strictly on successful real PR/MR creation tool calls while keeping prUrl backward-compatible", () => {
+      // Historical PR #88 in assistant prose & git log -> createdPrUrl MUST stay null
+      const historicalOnly = {
+        entries: [
+          {
+            turnId: "t_hist",
+            item: {
+              type: "tool_call",
+              callId: "c_log",
+              name: "bash",
+              status: "completed",
+              error: null,
+              detail: {
+                type: "shell",
+                command: "git log -n 5 --oneline",
+                output: "Merge PR #88 https://git.team.local/org/real/pulls/88",
+                exitCode: 0,
+              },
+            },
+          },
+          {
+            turnId: "t_hist",
+            item: {
+              type: "assistant_message",
+              text: "Based on historical PR #88 (https://git.team.local/org/real/pulls/88), done.",
+            },
+          },
+        ],
+      };
+      const histArtifacts = extractTurnArtifacts(historicalOnly, "t_hist");
+      expect(histArtifacts.prUrl).toBe("https://git.team.local/org/real/pulls/88");
+      expect(histArtifacts.createdPrUrl).toBeNull();
+      expect(histArtifacts.createdPrKey).toBeNull();
+
+      // Non-create CLI commands, help flags, non-POST / comment curl, and quoted strings -> null
+      const nonCreateCommands = [
+        "git show HEAD",
+        "git push origin feat/x",
+        "gh pr view 88",
+        "gh pr edit 88 --title foo",
+        "gh pr list",
+        "gh pr merge 88",
+        "gh pr checks 88",
+        "gh pr comment 88 -b hi",
+        "gh pr status",
+        "gt pr view 88",
+        "gt pulls list",
+        "tea pr edit 88",
+        "glab mr view 12",
+        "glab mr update 12",
+        "glab mr list",
+        "glab mr merge 12",
+        "gt pr create --help",
+        "gt pr create --dry-run",
+        "curl -X GET https://git.team.local/api/v1/repos/org/real/pulls",
+        "curl -X PATCH https://git.team.local/api/v1/repos/org/real/pulls/12",
+        "curl -X POST https://git.team.local/api/v1/repos/org/real/pulls/12/comments",
+        'git commit -m "gh pr create"',
+      ];
+      for (const command of nonCreateCommands) {
+        const res = extractTurnArtifacts(
+          {
+            entries: [
+              {
+                turnId: "t_nc",
+                item: {
+                  type: "tool_call",
+                  callId: "c1",
+                  name: "bash",
+                  status: "completed",
+                  error: null,
+                  detail: {
+                    type: "shell",
+                    command,
+                    output: "https://git.team.local/org/real/pulls/88",
+                    exitCode: 0,
+                  },
+                },
+              },
+            ],
+          },
+          "t_nc",
+        );
+        expect(res.createdPrUrl, command).toBeNull();
+        expect(res.createdPrKey, command).toBeNull();
+      }
+
+      // Failed create calls must never emit createdPrUrl
+      const failedCases = [
+        {
+          status: "failed",
+          error: "boom",
+          detail: {
+            type: "shell",
+            command: "gh pr create",
+            output: "https://github.com/acme/app/pull/1",
+            exitCode: 0,
+          },
+        },
+        {
+          status: "error",
+          error: null,
+          detail: {
+            type: "shell",
+            command: "gh pr create",
+            output: "https://github.com/acme/app/pull/1",
+            exitCode: 0,
+          },
+        },
+        {
+          status: "completed",
+          error: null,
+          isError: true,
+          detail: {
+            type: "shell",
+            command: "gh pr create",
+            output: "https://github.com/acme/app/pull/1",
+            exitCode: 0,
+          },
+        },
+        {
+          status: "completed",
+          error: null,
+          detail: {
+            type: "shell",
+            command: "gh pr create",
+            output: "https://github.com/acme/app/pull/1",
+            exitCode: 1,
+          },
+        },
+        {
+          status: "completed",
+          error: "stderr err",
+          detail: {
+            type: "shell",
+            command: "gh pr create",
+            output: "https://github.com/acme/app/pull/1",
+            exitCode: 0,
+          },
+        },
+      ];
+      for (const tc of failedCases) {
+        const res = extractTurnArtifacts(
+          {
+            entries: [
+              { turnId: "t_fail", item: { type: "tool_call", callId: "c", name: "bash", ...tc } },
+            ],
+          },
+          "t_fail",
+        );
+        expect(res.createdPrUrl).toBeNull();
+      }
+    });
+
+    it("extracts canonical createdPrUrl & createdPrKey from CLI, API POST JSON, nested shells, and MCP create tools while enforcing remote filtering", () => {
+      const cliCases: Array<{
+        command: string;
+        output: string;
+        expectedUrl: string;
+        expectedKey: string;
+      }> = [
+        {
+          command: "gh pr create --fill",
+          output: "https://github.com/CoDevAI-cc/paseo-team-collab/pull/63\n",
+          expectedUrl: "https://github.com/CoDevAI-cc/paseo-team-collab/pull/63",
+          expectedKey: "github.com:codevai-cc/paseo-team-collab#63",
+        },
+        {
+          command: "gt -R org/app pr create --title test",
+          output: "Created https://git.team.local/org/app/pulls/12/files\n",
+          expectedUrl: "https://git.team.local/org/app/pulls/12",
+          expectedKey: "git.team.local:org/app#12",
+        },
+        {
+          command: "gt pulls create",
+          output: "https://git.team.local/org/app/pulls/14",
+          expectedUrl: "https://git.team.local/org/app/pulls/14",
+          expectedKey: "git.team.local:org/app#14",
+        },
+        {
+          command: "tea pr create --title fix",
+          output: "https://git.team.local/org/app/pulls/15",
+          expectedUrl: "https://git.team.local/org/app/pulls/15",
+          expectedKey: "git.team.local:org/app#15",
+        },
+        {
+          command: "glab mr create --yes",
+          output: "https://gitlab.internal:8443/group/sub/app/-/merge_requests/22",
+          expectedUrl: "https://gitlab.internal:8443/group/sub/app/-/merge_requests/22",
+          expectedKey: "gitlab.internal:8443:group/sub/app#22",
+        },
+        {
+          command: '/bin/zsh -lc "cd /repo && git log -1 && gt pr create --fill"',
+          output:
+            "Old https://git.team.local/org/app/pulls/88\nNew https://git.team.local/org/app/pulls/99\n",
+          expectedUrl: "https://git.team.local/org/app/pulls/99",
+          expectedKey: "git.team.local:org/app#99",
+        },
+        {
+          command:
+            'curl -s -X POST -H "Content-Type: application/json" https://git.team.local/api/v1/repos/org/app/pulls -d \'{"title":"x"}\'',
+          output: JSON.stringify({
+            id: 1,
+            body: "Follow-up to https://git.team.local/org/app/pulls/88",
+            html_url: "https://git.team.local/org/app/pulls/100",
+          }),
+          expectedUrl: "https://git.team.local/org/app/pulls/100",
+          expectedKey: "git.team.local:org/app#100",
+        },
+        {
+          command: "gh api --method=POST repos/CoDevAI-cc/paseo-team-collab/pulls",
+          output: JSON.stringify({
+            url: "https://api.github.com/repos/CoDevAI-cc/paseo-team-collab/pulls/64",
+          }),
+          expectedUrl: "https://github.com/CoDevAI-cc/paseo-team-collab/pull/64",
+          expectedKey: "github.com:codevai-cc/paseo-team-collab#64",
+        },
+        {
+          command: "glab api -X POST projects/group%2Fsub%2Fapp/merge_requests",
+          output: JSON.stringify({
+            web_url:
+              "https://gitlab.internal:8443/api/v4/projects/group%2Fsub%2Fapp/merge_requests/23",
+          }),
+          expectedUrl: "https://gitlab.internal:8443/group/sub/app/-/merge_requests/23",
+          expectedKey: "gitlab.internal:8443:group/sub/app#23",
+        },
+      ];
+      for (const c of cliCases) {
+        const res = extractTurnArtifacts(
+          {
+            entries: [
+              {
+                turnId: "t_cli",
+                item: {
+                  type: "tool_call",
+                  callId: "c1",
+                  name: "bash",
+                  status: "completed",
+                  error: null,
+                  detail: { type: "shell", command: c.command, output: c.output, exitCode: 0 },
+                },
+              },
+            ],
+          },
+          "t_cli",
+        );
+        expect(res.createdPrUrl, c.command).toBe(c.expectedUrl);
+        expect(res.createdPrKey, c.command).toBe(c.expectedKey);
+      }
+
+      // Structured JSON response containing ONLY body reference to #88 must NOT hijack
+      const bodyOnlyJson = extractTurnArtifacts(
+        {
+          entries: [
+            {
+              turnId: "t_body_json",
+              item: {
+                type: "tool_call",
+                callId: "c1",
+                name: "bash",
+                status: "completed",
+                error: null,
+                detail: {
+                  type: "shell",
+                  command: "curl -X POST https://git.team.local/api/v1/repos/org/app/pulls",
+                  output: JSON.stringify({
+                    id: 1,
+                    body: "Refs https://git.team.local/org/app/pulls/88",
+                  }),
+                  exitCode: 0,
+                },
+              },
+            },
+          ],
+        },
+        "t_body_json",
+      );
+      expect(bodyOnlyJson.createdPrUrl).toBeNull();
+
+      // MCP create tools accepted; read/comment/edit MCP tools rejected
+      const mcpAccepted = ["mcp__gitea__create_pull_request", "create_merge_request", "create_pr"];
+      for (const name of mcpAccepted) {
+        const res = extractTurnArtifacts(
+          {
+            entries: [
+              {
+                turnId: "t_mcp",
+                item: {
+                  type: "tool_call",
+                  callId: "c1",
+                  name,
+                  status: "completed",
+                  error: null,
+                  detail: {
+                    type: "unknown",
+                    input: { title: "x" },
+                    output: {
+                      content: [
+                        {
+                          type: "text",
+                          text: JSON.stringify({
+                            html_url: "https://git.team.local/org/app/pulls/55",
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            ],
+          },
+          "t_mcp",
+        );
+        expect(res.createdPrUrl, name).toBe("https://git.team.local/org/app/pulls/55");
+        expect(res.createdPrKey, name).toBe("git.team.local:org/app#55");
+      }
+
+      const mcpRejected = [
+        "mcp__gitea__get_pull_request",
+        "create_pull_request_comment",
+        "edit_pull_request",
+        "update_merge_request",
+        "merge_pull_request",
+        "list_pull_requests",
+      ];
+      for (const name of mcpRejected) {
+        const res = extractTurnArtifacts(
+          {
+            entries: [
+              {
+                turnId: "t_mcp_no",
+                item: {
+                  type: "tool_call",
+                  callId: "c1",
+                  name,
+                  status: "completed",
+                  error: null,
+                  detail: {
+                    type: "unknown",
+                    input: {},
+                    output: { html_url: "https://git.team.local/org/app/pulls/55" },
+                  },
+                },
+              },
+            ],
+          },
+          "t_mcp_no",
+        );
+        expect(res.createdPrUrl, name).toBeNull();
+      }
+
+      // Workspace remote filtering
+      const timeline = {
+        entries: [
+          {
+            turnId: "t_rem",
+            item: {
+              type: "tool_call",
+              callId: "c1",
+              name: "bash",
+              status: "completed",
+              error: null,
+              detail: {
+                type: "shell",
+                command: "gt pr create --fill",
+                output: "Created https://git.team.local/org/app/pulls/70",
+                exitCode: 0,
+              },
+            },
+          },
+        ],
+      };
+      expect(
+        extractTurnArtifacts(timeline, "t_rem", "/ws", {
+          workspaceRemoteUrls: ["git@git.team.local:org/app.git"],
+        }).createdPrUrl,
+      ).toBe("https://git.team.local/org/app/pulls/70");
+      expect(
+        extractTurnArtifacts(timeline, "t_rem", "/ws", {
+          workspaceRemoteUrls: [
+            "git@git.team.local:fork/app.git",
+            "https://git.team.local/org/app.git",
+          ],
+        }).createdPrUrl,
+      ).toBe("https://git.team.local/org/app/pulls/70");
+      expect(
+        extractTurnArtifacts(timeline, "t_rem", "/ws", {
+          workspaceRemoteUrls: ["git@git.team.local:other/repo.git"],
+        }).createdPrUrl,
+      ).toBeNull();
+      expect(
+        extractTurnArtifacts(timeline, "t_rem", "/ws", {
+          workspaceRemoteUrls: [],
+        }).createdPrUrl,
+      ).toBe("https://git.team.local/org/app/pulls/70");
+
+      // Placeholder URLs rejected in both prUrl and createdPrUrl
+      for (const badUrl of [
+        "https://gitea.com/OWNER/REPO/pulls/13",
+        "https://gitea.com/owner/repo/pulls/13",
+        "https://example.com/acme/app/pull/1",
+        "https://git.corp.invalid/acme/app/pulls/2",
+      ]) {
+        const res = extractTurnArtifacts(
+          {
+            entries: [
+              {
+                turnId: "t_bad",
+                item: {
+                  type: "tool_call",
+                  callId: "c1",
+                  name: "bash",
+                  status: "completed",
+                  error: null,
+                  detail: {
+                    type: "shell",
+                    command: "gt pr create",
+                    output: badUrl,
+                    exitCode: 0,
+                  },
+                },
+              },
+            ],
+          },
+          "t_bad",
+        );
+        expect(res.prUrl, badUrl).toBeNull();
+        expect(res.createdPrUrl, badUrl).toBeNull();
+      }
+    });
   });
 
   describe("buildStopIssueKey, escapeCsvCell & compareIsoTimestamps", () => {
