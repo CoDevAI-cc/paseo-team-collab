@@ -4566,8 +4566,6 @@ export class BotRuntime {
       (options.schedule.threadMode ?? "dedicated") === "dedicated";
     let thread: BotThreadSummary;
     let delivery: BotTriggerRunDelivery | undefined;
-    let fallbackReason: string | undefined;
-    let outboundText = text;
     if (options?.strictThreadId && options.threadId) {
       const matched = this.memoryStore
         .listThreads(bot.id)
@@ -4601,7 +4599,7 @@ export class BotRuntime {
         });
       }
     }
-    await this.sendMarkedTextWithQueueFallback(thread.agentId, outboundText, paseo);
+    await this.sendMarkedTextWithQueueFallback(thread.agentId, text, paseo);
 
     const now = new Date().toISOString();
     this.memoryStore.clearThreadTurnStop(thread.threadId, now);
@@ -4610,7 +4608,6 @@ export class BotRuntime {
       threadId: thread.threadId,
       agentId: thread.agentId,
       ...(delivery ? { delivery } : {}),
-      ...(fallbackReason ? { fallbackReason } : {}),
     };
   }
 

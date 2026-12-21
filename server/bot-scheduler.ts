@@ -1233,17 +1233,20 @@ export class BotScheduler {
     }
 
     const adHocDedicated = !schedule && input.threadMode === "dedicated";
-    const triggerId = schedule
-      ? schedule.id
-      : adHocDedicated
-        ? input.dedicatedTriggerId?.trim() || "manual"
-        : "manual";
-    const effectiveTitle = schedule
-      ? schedule.name
-      : adHocDedicated
-        ? input.dedicatedTitle?.trim() ||
-          (triggerId === BOT_PERIODIC_LEARNING_SCHEDULE_ID ? "Periodic Learning Digest" : triggerId)
-        : null;
+    let triggerId = "manual";
+    if (schedule) {
+      triggerId = schedule.id;
+    } else if (adHocDedicated) {
+      triggerId = input.dedicatedTriggerId?.trim() || "manual";
+    }
+    let effectiveTitle: string | null = null;
+    if (schedule) {
+      effectiveTitle = schedule.name;
+    } else if (adHocDedicated) {
+      effectiveTitle =
+        input.dedicatedTitle?.trim() ||
+        (triggerId === BOT_PERIODIC_LEARNING_SCHEDULE_ID ? "Periodic Learning Digest" : triggerId);
+    }
     const nowIso = new Date(nowMs).toISOString();
     const guardrail = this.getGuardrailStatus(bot, nowMs);
 
