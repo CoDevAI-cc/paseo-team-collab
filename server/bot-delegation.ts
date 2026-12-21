@@ -3575,16 +3575,19 @@ export class BotDelegationCoordinator {
     }
   }
 
+  // Intentionally keep pendingDispatchByAgentId and turnOwnerByAgentId across idle runtime close:
+  // active delegations survive idle close (PR #52), bindTurnToPendingDelegation re-checks pending
+  // liveness and overwrites owner on the next turn, and handleAgentArchived clears both.
   releaseAgentRuntimeState(agentId: string): void {
     this.openedSignatureByAgent.delete(agentId);
     this.pendingReloadAgents.delete(agentId);
     this.planGateReviseCountByAgent.delete(agentId);
-    this.turnOwnerByAgentId.delete(agentId);
   }
 
   handleAgentArchived(agentId: string, paseo?: PaseoApi | null): void {
     this.releaseAgentRuntimeState(agentId);
     this.pendingDispatchByAgentId.delete(agentId);
+    this.turnOwnerByAgentId.delete(agentId);
     for (const [reqId, gate] of Array.from(this.activePlanGatesByRequestId.entries())) {
       if (gate.callerAgentId === agentId) {
         this.handleCallerPermissionResolved(reqId);
