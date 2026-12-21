@@ -2774,7 +2774,17 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
     }> = [];
     const reg = registerTeamCollabHost({
       hostId: "m4",
-      hostLabel: "M4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
       updateBot: async (input) => {
         updateBotCalls.push({
           eventSubscriptions: input.eventSubscriptions?.map((e) => ({

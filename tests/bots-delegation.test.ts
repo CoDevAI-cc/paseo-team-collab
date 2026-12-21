@@ -1695,6 +1695,7 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       callerAgentId: "ag_reuse_caller",
       callerTitle: "Refactor Auth",
       actorMemberId: "jerry",
+      threadMode: "reuse_caller",
       paseo: harness.paseo,
     });
     memoryStore.markThreadArchivedByAgentId(th1.agentId, new Date().toISOString());
@@ -1704,6 +1705,7 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       callerAgentId: "ag_reuse_caller",
       callerTitle: "Refactor Auth",
       actorMemberId: "jerry",
+      threadMode: "reuse_caller",
       paseo: harness.paseo,
     });
     expect(th2.threadId).not.toBe(th1.threadId);
@@ -1714,6 +1716,7 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       callerAgentId: "ag_reuse_caller",
       callerTitle: "Refactor Auth",
       actorMemberId: "jerry",
+      threadMode: "reuse_caller",
       paseo: harness.paseo,
     });
     expect(th3.threadId).toBe(th2.threadId);
@@ -7156,6 +7159,130 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       }
     } finally {
       localCoord.dispose();
+    }
+  });
+
+  it("throws instead of falling back to primary when isolated/delegation thread creation fails, and escalates Plan Gate safely", async () => {
+    const harness = createMockPaseoHarness();
+    let allowCreate = true;
+    const origCreate = harness.paseo.agents.create!;
+    const wrappedPaseo = {
+      ...harness.paseo,
+      agents: {
+        ...harness.paseo.agents,
+        create: async (input: Parameters<typeof origCreate>[0]) => {
+          if (!allowCreate) {
+            return {};
+          }
+          return origCreate(input);
+        },
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const localLedger = new UsageLedger({
+      dataDir: tmpDir,
+      getRetentionDays: () => 30,
+      getAuditRetentionDays: () => 90,
+    });
+    const localCoord = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      usageLedger: localLedger,
+      getScheduler: () => scheduler,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+
+    try {
+      const created = await runtime.createBot(
+        {
+          id: "no-pri-del-bot",
+          name: "No Primary Del Bot",
+          templateId: "ops",
+          scope: "team",
+          actorMemberId: "jerry",
+          planGateEnabled: true,
+          defaultAttachmentRole: "approver",
+        },
+        wrappedPaseo,
+      );
+      const bot = created.summary.bot;
+      const primaryThread = created.summary.threads[0]!;
+
+      allowCreate = false;
+      // Direct ensureDelegationThread throws on all three modes when agents.create returns no id
+      for (const mode of ["reuse_caller", "per_task", "new_thread"] as const) {
+        await expect(
+          runtime.ensureDelegationThread({
+            bot,
+            callerAgentId: "ag_caller_fail",
+            callerTitle: "Caller",
+            taskSummary: `Fail ${mode}`,
+            actorMemberId: "jerry",
+            threadMode: mode,
+            ...(mode === "per_task" ? { taskId: "tsk_del_fail_1" } : {}),
+            paseo: wrappedPaseo,
+          }),
+        ).rejects.toThrow(/returned no agent ID/i);
+      }
+
+      // team_bot_delegate returns isError=true and never sends to primary
+      const callerId = "ag_caller_tool_fail";
+      const callerAgent: MockAgentState = {
+        id: callerId,
+        title: "Tool Caller",
+        workspaceId: "ws_app",
+        cwd: "/repos/paseo-app",
+        status: "running",
+        labels: { owner: "jerry" },
+        metadata: {
+          [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: [bot.id],
+          [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: { [bot.id]: "approver" },
+        },
+        pendingPermissions: [],
+      };
+      harness.registerAgent(callerAgent);
+      const tools = (
+        localCoord as unknown as {
+          createAgentDelegationTools(): Array<{
+            name: string;
+            execute(
+              input: unknown,
+              ctx: unknown,
+            ): Promise<{ text: string; isError?: boolean }>;
+          }>;
+        }
+      ).createAgentDelegationTools();
+      const delegateTool = tools.find((t) => t.name === "team_bot_delegate")!;
+      const toolRes = await delegateTool.execute(
+        { botId: bot.id, task: "Do isolated task", mode: "async", threadMode: "new_thread" },
+        makeToolContext(callerAgent, wrappedPaseo),
+      );
+      expect(toolRes.isError).toBe(true);
+      expect(toolRes.text).toMatch(/Failed to create delegation thread/i);
+      expect(harness.sentMessages.filter((m) => m.agentId === primaryThread.agentId)).toEqual([]);
+
+      // Plan Gate catches thread creation error, escalates to human (returns false), and never touches primary
+      const gateRes = await localCoord.handleCallerPermissionBefore({
+        agent: callerAgent,
+        request: {
+          id: "req_pg_fail_1",
+          kind: "plan",
+          name: "ExitPlanMode",
+          title: "Refactor auth",
+          description: "Migrate tokens",
+        },
+        paseo: wrappedPaseo,
+        blockedByGuard: false,
+      });
+      expect(gateRes).toBe(false);
+      expect(harness.sentMessages.filter((m) => m.agentId === primaryThread.agentId)).toEqual([]);
+      const audits = localLedger.queryAuditEvents({ limit: 20 }).events;
+      expect(audits.some((e) => e.action === "bot.plan_gate.escalate")).toBe(true);
+    } finally {
+      localCoord.dispose();
+      localLedger.close();
     }
   });
 });
