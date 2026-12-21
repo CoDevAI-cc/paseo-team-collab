@@ -135,6 +135,8 @@ import {
   type TeamCollabBotsEvolutionListPendingOutput,
   type TeamCollabBotsEvolutionResolveInput,
   type TeamCollabBotsEvolutionResolveOutput,
+  type TeamCollabBotsHubDetachInput,
+  type TeamCollabBotsHubDetachOutput,
   type TeamCollabBotsInboxInput,
   type TeamCollabBotsInboxOutput,
   type TeamCollabBotsKnowledgeDeleteInput,
@@ -3140,6 +3142,7 @@ export class BotRuntime {
     agentsStrategy?: "merge" | "keep_local" | "use_remote";
     resolvedSoulMarkdown?: string;
     resolvedAgentsMarkdown?: string;
+    confirmed?: true;
   }): Promise<ApplyBlueprintForBotResult> {
     const bot = this.botStore.getBot(input.botId);
     if (!bot) {
@@ -3161,6 +3164,65 @@ export class BotRuntime {
     });
   }
 
+  detachHubBinding(input: TeamCollabBotsHubDetachInput): TeamCollabBotsHubDetachOutput {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    this.assertCanEdit(bot, input.actorMemberId);
+
+    if (!bot.hubBinding) {
+      return { ok: true, detached: false, alreadyDetached: false, binding: null };
+    }
+    if (bot.hubBinding.state === "detached") {
+      return { ok: true, detached: true, alreadyDetached: true, binding: bot.hubBinding };
+    }
+
+    const nowIso = new Date().toISOString();
+    const updated = this.botStore.patchBot(bot.id, (current) => {
+      if (!current.hubBinding) {
+        return current;
+      }
+      return {
+        ...current,
+        hubBinding: {
+          ...current.hubBinding,
+          state: "detached",
+        },
+        updatedAt: nowIso,
+      };
+    });
+    if (!updated) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    if (!updated.hubBinding) {
+      return { ok: true, detached: false, alreadyDetached: false, binding: null };
+    }
+
+    try {
+      this.usageLedger?.recordAuditEvent({
+        timestamp: nowIso,
+        category: "policy_change",
+        action: "bot.hub.detach",
+        riskLevel: "info",
+        actorSource: "plugin_rpc",
+        actorId: input.actorMemberId,
+        actorName: bot.name,
+        summary: `Detached Hub blueprint binding for bot '${bot.id}'`,
+        detail: JSON.stringify({
+          hubUrl: updated.hubBinding.hubUrl,
+          envId: updated.hubBinding.envId,
+          envSlug: updated.hubBinding.envSlug,
+          blueprintId: updated.hubBinding.blueprintId,
+        }),
+      });
+    } catch {
+      // Ignore audit persistence failure
+    }
+
+    return { ok: true, detached: true, alreadyDetached: false, binding: updated.hubBinding };
+  }
+
   async promoteHubSkill(input: {
     botId: string;
     actorMemberId: string;
@@ -3175,6 +3237,7 @@ export class BotRuntime {
     prTitle?: string;
     prBody?: string;
     idempotencyKey?: string;
+    confirmed?: true;
   }): Promise<PromoteSkillForBotResult> {
     const bot = this.botStore.getBot(input.botId);
     if (!bot) {

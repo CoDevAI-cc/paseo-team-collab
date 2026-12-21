@@ -77,6 +77,7 @@ import {
   teamCollabBotsGuardrailResetRpc,
   teamCollabBotsHubBlueprintApplyRpc,
   teamCollabBotsHubBlueprintPreviewRpc,
+  teamCollabBotsHubDetachRpc,
   teamCollabBotsHubPromoteSkillRpc,
   teamCollabBotsInboxRpc,
   teamCollabBotsKnowledgeDeleteRpc,
@@ -2470,6 +2471,10 @@ export default function contribute(
   server.handle(teamCollabBotsHubBlueprintApplyRpc, async (input) => {
     await initialSettingsReady;
     return botRuntime.applyHubBlueprint(input);
+  });
+  server.handle(teamCollabBotsHubDetachRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.detachHubBinding(input);
   });
   server.handle(teamCollabBotsHubPromoteSkillRpc, async (input) => {
     await initialSettingsReady;

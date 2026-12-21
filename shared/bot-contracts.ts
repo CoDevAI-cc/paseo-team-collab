@@ -34,6 +34,7 @@ import {
   BotEvolutionTargetSchema,
   BotGuardrailStatusSchema,
   BotGuardrailsSchema,
+  BotHubBindingSchema,
   BotIdSchema,
   BotInboxActivityItemSchema,
   BotInboxEvolutionItemSchema,
@@ -1308,6 +1309,7 @@ export const teamCollabBotsHubBlueprintApplyRpc = defineRpc({
     agentsStrategy: HubBlueprintMergeStrategySchema.optional().default("merge"),
     resolvedSoulMarkdown: z.string().max(131072).optional(),
     resolvedAgentsMarkdown: z.string().max(131072).optional(),
+    confirmed: z.literal(true).optional(),
   }),
   output: z.union([
     ...HubBlueprintErrorBranches,
@@ -1350,6 +1352,23 @@ export type TeamCollabBotsHubBlueprintApplyOutput = z.infer<
   typeof teamCollabBotsHubBlueprintApplyRpc.output
 >;
 
+export const teamCollabBotsHubDetachRpc = defineRpc({
+  name: "team_collab.bots.hub_detach.request",
+  input: z.object({
+    botId: BotIdSchema,
+    actorMemberId: z.string().trim().min(1).max(64),
+    confirmed: z.literal(true),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    detached: z.boolean(),
+    alreadyDetached: z.boolean().default(false),
+    binding: BotHubBindingSchema.nullable().default(null),
+  }),
+});
+export type TeamCollabBotsHubDetachInput = z.infer<typeof teamCollabBotsHubDetachRpc.input>;
+export type TeamCollabBotsHubDetachOutput = z.infer<typeof teamCollabBotsHubDetachRpc.output>;
+
 const HubSkillDiagnosticContractSchema = z.object({
   file: z.string(),
   path: z.string(),
@@ -1376,6 +1395,7 @@ export const teamCollabBotsHubPromoteSkillRpc = defineRpc({
       prTitle: z.string().trim().max(256).optional(),
       prBody: z.string().trim().max(16000).optional(),
       idempotencyKey: z.string().trim().min(1).max(128).optional(),
+      confirmed: z.literal(true).optional(),
     })
     .refine((v) => Boolean(v.proposalId) !== Boolean(v.skillId), {
       message: "Provide exactly one of proposalId or skillId",
