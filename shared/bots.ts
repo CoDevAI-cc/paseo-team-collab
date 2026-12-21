@@ -437,6 +437,54 @@ export const DEFAULT_BOT_GUARDRAILS: BotGuardrails = {
   unattendedChildModeGuard: "coerce",
 };
 
+export function normalizeHubBaseUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("?") || trimmed.includes("#")) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  if (!parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return null;
+  }
+  return parsed.toString().replace(/\/+$/, "");
+}
+
+export const BotHubBindingStateSchema = z.enum(["attached", "detached"]);
+export type BotHubBindingState = z.infer<typeof BotHubBindingStateSchema>;
+
+export const BotHubBindingSchema = z.object({
+  hubUrl: z
+    .string()
+    .trim()
+    .max(1024)
+    .refine((val) => normalizeHubBaseUrl(val) !== null, "Invalid Hub URL")
+    .transform((val) => normalizeHubBaseUrl(val)!),
+  envId: z.number().int().positive(),
+  envSlug: z.string().trim().min(1).max(64),
+  blueprintId: z.string().trim().min(1).max(128),
+  state: BotHubBindingStateSchema.catch("attached").default("attached"),
+  lastSyncedDigest: z.string().trim().min(1).max(128).nullable().catch(null).default(null),
+  lastSeenDigest: z.string().trim().min(1).max(128).nullable().catch(null).default(null),
+  lastSeenAt: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .refine((val) => !Number.isNaN(Date.parse(val)), "Invalid ISO timestamp")
+    .nullable()
+    .catch(null)
+    .default(null),
+});
+export type BotHubBinding = z.infer<typeof BotHubBindingSchema>;
+
 export const BotDefinitionSchema = z.object({
   id: BotIdSchema,
   name: z.string().trim().min(1).max(80),
@@ -500,6 +548,7 @@ export const BotDefinitionSchema = z.object({
     .max(MAX_ALLOWED_DELEGATE_BOT_IDS)
     .catch(() => [])
     .optional(),
+  hubBinding: BotHubBindingSchema.optional(),
   createdAt: z.string().trim().min(1),
   updatedAt: z.string().trim().min(1),
 });
