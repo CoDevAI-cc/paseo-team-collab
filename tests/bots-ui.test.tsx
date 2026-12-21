@@ -2766,4 +2766,81 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       reg.dispose();
     }
   });
+
+  it("renders Event Subscription threadMode selector, defaults to dedicated, and toggles existing subscription mode safely", async () => {
+    setPlatformOs("ios");
+    const updateBotCalls: Array<{
+      eventSubscriptions?: Array<{ id: string; threadMode?: string }>;
+    }> = [];
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      hostLabel: "M4",
+      updateBot: async (input) => {
+        updateBotCalls.push({
+          eventSubscriptions: input.eventSubscriptions?.map((e) => ({
+            id: e.id,
+            threadMode: e.threadMode,
+          })),
+        });
+        return { ok: true, summary: SAMPLE_BOT_SUMMARY };
+      },
+    });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(BotSkillsTriggersPanels, {
+            activeTab: "triggers",
+            theme: TEST_THEME,
+            hostEntry: reg.entry,
+            bot: {
+              ...SAMPLE_BOT_SUMMARY.bot,
+              eventSubscriptions: [
+                {
+                  id: "watch-issue",
+                  eventKind: "triage.live_issue",
+                  promptTemplate: "Check {workspace}",
+                  enabled: true,
+                },
+              ],
+            },
+            actorMemberId: "jerry",
+            canEdit: true,
+            skills: [],
+            configuredSecretKeys: [],
+            recentRuns: [],
+            onRefreshBrain: async () => {},
+          }),
+        );
+      });
+      expect(collectNativeViolations(renderer.root)).toEqual([]);
+      const toggleBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.testID === "bot-event-thread-mode-watch-issue",
+      )[0]!;
+      expect(toggleBtn).toBeDefined();
+      await act(async () => {
+        await toggleBtn.props.onPress();
+      });
+      expect(updateBotCalls[0]?.eventSubscriptions).toEqual([
+        { id: "watch-issue", threadMode: "primary" },
+      ]);
+      const newDedBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.testID === "bot-new-event-thread-mode-dedicated",
+      )[0];
+      const newPriBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.testID === "bot-new-event-thread-mode-primary",
+      )[0];
+      expect(newDedBtn).toBeDefined();
+      expect(newPriBtn).toBeDefined();
+    } finally {
+      if (renderer) await act(async () => renderer.unmount());
+      reg.dispose();
+    }
+  });
 });

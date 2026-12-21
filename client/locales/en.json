@@ -2084,6 +2084,8 @@
     "openTriggersAction": "Triggers",
     "scheduleThreadDedicated": "Dedicated auto thread",
     "scheduleThreadPrimary": "Share primary thread",
+    "eventThreadDedicated": "Dedicated event thread",
+    "eventThreadPrimary": "Share primary thread",
     "scheduleNotifyMembersLabel": "Notify members on completion",
     "scheduleNotifyMembersEmpty": "No team members available (leave empty to disable)",
     "scheduleNotifySeverityLabel": "Notification severity",

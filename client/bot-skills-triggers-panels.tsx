@@ -181,6 +181,7 @@ export function BotSkillsTriggersPanels({
   // Event subscription draft
   const [newEvtId, setNewEvtId] = useState("");
   const [newEvtKind, setNewEvtKind] = useState<BotEventKind>("triage.live_issue");
+  const [newEvtThreadMode, setNewEvtThreadMode] = useState<BotScheduleThreadMode>("dedicated");
   const [newEvtFilter, setNewEvtFilter] = useState("");
   const [newEvtTemplate, setNewEvtTemplate] = useState(
     "Inspect {workspace} ({agent}) triggered by {member}: {summary}",
@@ -199,6 +200,7 @@ export function BotSkillsTriggersPanels({
   useEffect(() => {
     setNewSchedNotifyMemberIds([]);
     setNewSchedNotifySeverity("info");
+    setNewEvtThreadMode("dedicated");
   }, [bot.id]);
 
   const memberNameById = useMemo(() => {
@@ -589,6 +591,7 @@ export function BotSkillsTriggersPanels({
       eventKind: newEvtKind,
       promptTemplate,
       ...(newEvtFilter.trim() ? { projectFilter: newEvtFilter.trim() } : {}),
+      threadMode: newEvtThreadMode,
       enabled: true,
     };
 
@@ -601,6 +604,7 @@ export function BotSkillsTriggersPanels({
       });
       setNewEvtId("");
       setNewEvtFilter("");
+      setNewEvtThreadMode("dedicated");
       setEvtResetNonce((n) => n + 1);
       toast.show(t("bots.toastTriggerSaved"), { variant: "success" });
       await onRefreshBrain();
@@ -620,6 +624,26 @@ export function BotSkillsTriggersPanels({
     try {
       await hostEntry.updateBot({ botId: bot.id, actorMemberId, eventSubscriptions: next });
       await onRefreshBrain();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleEventSubThreadMode = async (
+    subId: string,
+    threadMode: BotScheduleThreadMode,
+  ) => {
+    if (!canEdit || !actorMemberId || !hostEntry.updateBot) return;
+    const next = bot.eventSubscriptions.map((e) => (e.id === subId ? { ...e, threadMode } : e));
+    setBusy(true);
+    try {
+      await hostEntry.updateBot({ botId: bot.id, actorMemberId, eventSubscriptions: next });
+      toast.show(t("bots.toastTriggerSaved"), { variant: "success" });
+      await onRefreshBrain();
+    } catch (error) {
+      toast.error(
+        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+      );
     } finally {
       setBusy(false);
     }
@@ -2083,43 +2107,70 @@ export function BotSkillsTriggersPanels({
         </Text>
       ) : (
         <View style={styles.list}>
-          {bot.eventSubscriptions.map((sub) => (
-            <View
-              key={sub.id}
-              style={[
-                styles.docRow,
-                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-              ]}
-            >
-              <View style={styles.flexCol}>
-                <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
-                  {sub.eventKind} ({sub.id})
-                </Text>
-                <Text
-                  numberOfLines={2}
-                  style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
-                >
-                  {sub.promptTemplate}
-                </Text>
-              </View>
-              {canEdit ? (
-                <View style={styles.rowActions}>
-                  <Switch
-                    value={sub.enabled}
-                    onValueChange={(val) => void handleToggleEventSub(sub.id, val)}
-                  />
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={busy}
-                    onPress={() => void handleDeleteEventSub(sub.id)}
-                    style={styles.iconBtn}
+          {bot.eventSubscriptions.map((sub) => {
+            const subThreadMode: BotScheduleThreadMode = sub.threadMode ?? "dedicated";
+            const nextThreadMode: BotScheduleThreadMode =
+              subThreadMode === "dedicated" ? "primary" : "dedicated";
+            return (
+              <View
+                key={sub.id}
+                style={[
+                  styles.docRow,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                ]}
+              >
+                <View style={styles.flexCol}>
+                  <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                    {sub.eventKind} ({sub.id})
+                  </Text>
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                    {sub.projectFilter ? `${sub.projectFilter} · ` : ""}
+                    {subThreadMode === "dedicated"
+                      ? t("bots.eventThreadDedicated")
+                      : t("bots.eventThreadPrimary")}
+                  </Text>
+                  <Text
+                    numberOfLines={2}
+                    style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
                   >
-                    <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
-                  </Pressable>
+                    {sub.promptTemplate}
+                  </Text>
                 </View>
-              ) : null}
-            </View>
-          ))}
+                {canEdit ? (
+                  <View style={styles.rowActions}>
+                    <Pressable
+                      testID={`bot-event-thread-mode-${sub.id}`}
+                      accessibilityRole="button"
+                      disabled={busy}
+                      onPress={() => void handleToggleEventSubThreadMode(sub.id, nextThreadMode)}
+                      style={[
+                        styles.chipBtn,
+                        { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                      ]}
+                    >
+                      <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                        {nextThreadMode === "dedicated"
+                          ? t("bots.eventThreadDedicated")
+                          : t("bots.eventThreadPrimary")}
+                      </Text>
+                    </Pressable>
+                    <Switch
+                      value={sub.enabled}
+                      onValueChange={(val) => void handleToggleEventSub(sub.id, val)}
+                    />
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={busy}
+                      onPress={() => void handleDeleteEventSub(sub.id)}
+                      style={styles.iconBtn}
+                    >
+                      <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
+                    </Pressable>
+                  </View>
+                ) : null}
+              </View>
+            );
+          })}
         </View>
       )}
 
@@ -2150,6 +2201,32 @@ export function BotSkillsTriggersPanels({
                   ]}
                 >
                   <Text style={{ color: theme.colors.foreground, fontSize: 10 }}>{kind}</Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          <View style={styles.chipRow}>
+            {(["dedicated", "primary"] as const).map((tm) => {
+              const active = newEvtThreadMode === tm;
+              return (
+                <Pressable
+                  key={tm}
+                  testID={`bot-new-event-thread-mode-${tm}`}
+                  accessibilityRole="button"
+                  onPress={() => setNewEvtThreadMode(tm)}
+                  style={[
+                    styles.chipBtn,
+                    {
+                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
+                      borderColor: active ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                    {tm === "dedicated"
+                      ? t("bots.eventThreadDedicated")
+                      : t("bots.eventThreadPrimary")}
+                  </Text>
                 </Pressable>
               );
             })}

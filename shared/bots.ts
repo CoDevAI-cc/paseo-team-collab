@@ -1,7 +1,7 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import type { ProviderModeCapabilities } from "./bot-model-picker.js";
-import { IDENTITY_COLOR_NAMES, type IdentityColorName } from "./identity-palette.js";
+import { fnv1aHash, IDENTITY_COLOR_NAMES, type IdentityColorName } from "./identity-palette.js";
 import { TEAM_COLLAB_INTERNAL_META_KEY } from "./naming.js";
 import { redactSecrets } from "./turn-classifier.js";
 
@@ -268,6 +268,7 @@ export const BotEventSubscriptionSchema = z.object({
   eventKind: BotEventKindSchema,
   promptTemplate: z.string().trim().min(1).max(4000),
   projectFilter: z.string().trim().max(120).optional(),
+  threadMode: BotScheduleThreadModeSchema.catch("dedicated").optional(),
   enabled: z.boolean().catch(true).default(true),
 });
 export type BotEventSubscription = z.infer<typeof BotEventSubscriptionSchema>;
@@ -376,6 +377,7 @@ export const BotTriggerRunRecordSchema = z.object({
   summary: z.string().max(400),
   delivery: BotTriggerRunDeliverySchema.optional(),
   fallbackReason: z.string().max(400).optional(),
+  threadId: z.string().nullable().catch(null).optional(),
   taskId: z.string().nullable().catch(null).optional(),
   createdAt: z.string().min(1),
 });
@@ -2482,6 +2484,12 @@ export function pickQuickJumpThreads(
     .slice(0, bounded);
 }
 
+export function computeDedicatedEventThreadId(botId: string, subId: string): string {
+  const h1 = fnv1aHash(`${botId}:${subId}`).toString(16).padStart(8, "0");
+  const h2 = fnv1aHash(`evt:${botId}\0${subId}`).toString(16).padStart(8, "0");
+  return `thr_evt_${(h1 + h2).slice(0, 12)}`;
+}
+
 /**
  * Resolve thread kind cleanly from explicit column or legacy deterministic ID/title prefixes.
  */
@@ -2494,7 +2502,12 @@ export function resolveBotThreadKind(
   if (thread.threadId.startsWith("thr_del_") || thread.title.startsWith("Delegate · ")) {
     return "delegation";
   }
-  if (thread.threadId.startsWith("thr_sched_") || thread.title.startsWith("Auto · ")) {
+  if (
+    thread.threadId.startsWith("thr_sched_") ||
+    thread.threadId.startsWith("thr_evt_") ||
+    thread.title.startsWith("Auto · ") ||
+    thread.title.startsWith("Event · ")
+  ) {
     return "schedule";
   }
   return "human";

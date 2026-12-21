@@ -1121,6 +1121,7 @@ export function BotEditorModal({
             id: preset.id,
             eventKind: preset.eventKind,
             promptTemplate: preset.promptTemplate,
+            threadMode: "dedicated" as const,
             enabled: true,
           }));
         const res = await targetHostEntry.createBot({

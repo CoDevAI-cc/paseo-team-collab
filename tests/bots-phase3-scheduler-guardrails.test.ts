@@ -24,10 +24,13 @@ import { UsageLedger } from "../server/usage-ledger.js";
 import {
   BOT_LEARNING_PROMPT_VERSION,
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+  BotEventSubscriptionSchema,
+  computeDedicatedEventThreadId,
   computeScheduleNextRunAt,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   isWithinQuietHours,
   matchesSimpleCron,
+  resolveBotThreadKind,
   TEAM_BOT_WORKBENCH_SCREEN_ID,
   TEAM_COLLAB_BOT_ID_META_KEY,
 } from "../shared/contracts.js";
@@ -5238,5 +5241,311 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     const runs = await scheduler.tick(mockPaseo, t0900);
     expect(runs.some((r) => r.botId === "harness-curator-bg" && r.status === "queued")).toBe(true);
     expect(sentPrompts.some((p) => p.includes("Run nightly harness audit"))).toBe(true);
+  });
+
+  it("routes event subscriptions to deterministic thr_evt_ dedicated threads by default, honors threadMode='primary', preserves cooldownKey, and uses per-thread skip on tick()", async () => {
+    // Schema & pure helpers
+    const parsedLegacy = BotEventSubscriptionSchema.parse({
+      id: "legacy-sub",
+      eventKind: "turn.failed",
+      promptTemplate: "Check {summary}",
+    });
+    expect(parsedLegacy.threadMode).toBeUndefined();
+    const evtIdA = computeDedicatedEventThreadId("evt-bot", "sub-a");
+    const evtIdB = computeDedicatedEventThreadId("evt-bot", "sub-b");
+    expect(evtIdA).toBe(computeDedicatedEventThreadId("evt-bot", "sub-a"));
+    expect(evtIdA.startsWith("thr_evt_")).toBe(true);
+    expect(evtIdA).not.toBe(evtIdB);
+    expect(resolveBotThreadKind({ threadId: evtIdA, title: "Plain" })).toBe("schedule");
+    expect(resolveBotThreadKind({ threadId: "thr_x", title: "Event · sub-a (turn.failed)" })).toBe(
+      "schedule",
+    );
+
+    const sentByAgent = new Map<string, string[]>();
+    const liveAgents = new Map<string, Record<string, unknown>>();
+    let agentSeq = 0;
+    const evtPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => {
+          const id = `ag_evt_${++agentSeq}`;
+          liveAgents.set(id, {
+            id,
+            status: "idle",
+            pendingPermissions: [],
+            waitingOn: 0,
+            localWaitingOn: 0,
+            backgroundWork: { count: 0 },
+          });
+          return { id };
+        },
+        list: async () => ({
+          entries: Array.from(liveAgents.values()),
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            const list = sentByAgent.get(agentId) ?? [];
+            list.push(text);
+            sentByAgent.set(agentId, list);
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      getPaseo: () => evtPaseo,
+    });
+    let evtScheduler!: BotScheduler;
+    const evtRuntime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      usageLedger,
+      botNotifier,
+      getScheduler: () => evtScheduler,
+    });
+    evtScheduler = new BotScheduler({
+      botStore,
+      memoryStore,
+      botRuntime: evtRuntime,
+      botTaskService: taskService,
+      usageLedger,
+      botNotifier,
+      getHostId: () => "m4",
+    });
+
+    try {
+      const created = await evtRuntime.createBot(
+        {
+          id: "evt-iso-bot",
+          name: "Event Iso Bot",
+          templateId: "ops",
+          scope: "team",
+          actorMemberId: "jerry",
+          guardrails: {
+            dailyBudgetUsd: 0,
+            maxAutoRunsPerHour: 20,
+            eventCooldownSec: 120,
+            writePolicy: "auto",
+            allowedProjectKeys: [],
+            pausedByGuardrail: false,
+            taskReconcileGraceMinutes: 10,
+            unattendedChildModeGuard: "coerce",
+          },
+          eventSubscriptions: [
+            {
+              id: "sub-ded",
+              eventKind: "turn.failed",
+              promptTemplate: "Ded {summary}",
+              enabled: true,
+            },
+            {
+              id: "sub-pri",
+              eventKind: "handoff.claim",
+              promptTemplate: "Pri {summary}",
+              threadMode: "primary",
+              enabled: true,
+            },
+          ],
+        },
+        evtPaseo,
+      );
+      const primaryThread = created.summary.threads[0]!;
+      liveAgents.set(primaryThread.agentId, {
+        id: primaryThread.agentId,
+        status: "idle",
+        pendingPermissions: [],
+        waitingOn: 0,
+        localWaitingOn: 0,
+        backgroundWork: { count: 0 },
+      });
+
+      const t0 = Date.parse("2026-12-20T10:00:00.000Z");
+      // 1. Default event subscription routes to deterministic thr_evt_ thread, never primary
+      const dedRuns = await evtScheduler.handlePluginEvent(
+        { kind: "turn.failed", hostId: "m4", workspaceId: "ws_1", summary: "Boom" },
+        evtPaseo,
+        t0,
+      );
+      const expectedEvtThreadId = computeDedicatedEventThreadId("evt-iso-bot", "sub-ded");
+      expect(dedRuns[0]?.status).toBe("queued");
+      expect(dedRuns[0]?.delivery).toBe("dedicated");
+      expect(dedRuns[0]?.threadId).toBe(expectedEvtThreadId);
+      const evtThread = memoryStore.getThread(expectedEvtThreadId)!;
+      expect(evtThread).toBeDefined();
+      expect(evtThread.isPrimary).toBe(false);
+      expect(evtThread.kind).toBe("schedule");
+      expect(evtThread.title).toBe("Event · sub-ded (turn.failed)");
+      expect(sentByAgent.get(evtThread.agentId)).toEqual(["[Event: turn.failed] Ded Boom"]);
+      expect(sentByAgent.get(primaryThread.agentId)).toBeUndefined();
+
+      // cooldownKey persisted on queued row
+      const dedDup = await evtScheduler.handlePluginEvent(
+        { kind: "turn.failed", hostId: "m4", workspaceId: "ws_1", summary: "Boom again" },
+        evtPaseo,
+        t0 + 10_000,
+      );
+      expect(dedDup[0]?.status).toBe("skipped_cooldown");
+
+      // 2. Explicit threadMode='primary' delivers to primary thread
+      const priRuns = await evtScheduler.handlePluginEvent(
+        { kind: "handoff.claim", hostId: "m4", workspaceId: "ws_2", summary: "Claimed" },
+        evtPaseo,
+        t0 + 20_000,
+      );
+      expect(priRuns[0]?.status).toBe("queued");
+      expect(priRuns[0]?.delivery).toBe("primary");
+      expect(priRuns[0]?.threadId).toBe(primaryThread.threadId);
+      expect(sentByAgent.get(primaryThread.agentId)).toEqual(["[Event: handoff.claim] Pri Claimed"]);
+
+      // 3. Dedicated event failure preserves cooldownKey, emits in-app warning, never hits primary
+      const rawSpy = vi
+        .spyOn(evtRuntime, "ensureDedicatedEventThread")
+        .mockRejectedValueOnce(new Error("Quota exhausted"));
+      const failRuns = await evtScheduler.handlePluginEvent(
+        { kind: "turn.failed", hostId: "m4", workspaceId: "ws_fail", summary: "Fail event" },
+        evtPaseo,
+        t0 + 30_000,
+      );
+      expect(failRuns[0]?.status).toBe("failed");
+      expect(failRuns[0]?.delivery).toBe("dedicated");
+      expect(notifications.some((n) => n.title.includes("sub-ded"))).toBe(true);
+      expect(sentByAgent.get(primaryThread.agentId)).toHaveLength(1);
+      // Verify cooldownKey persisted on the failed row in SQLite
+      const checkDb = new DatabaseSync(path.join(botStore.botsRootDir, "bots.sqlite"));
+      try {
+        const failedRow = checkDb
+          .prepare(`SELECT status, cooldown_key FROM bot_trigger_runs WHERE run_id = ?`)
+          .get(failRuns[0]!.runId) as { status: string; cooldown_key: string | null } | undefined;
+        expect(failedRow).toEqual({ status: "failed", cooldown_key: "ws:ws_fail" });
+      } finally {
+        checkDb.close();
+      }
+      rawSpy.mockRestore();
+
+      // 4. getBotInbox prefers persisted run.threadId and falls back to thr_evt_ for legacy rows without thread_id
+      const legacyRunId = "run_legacy_evt_no_tid";
+      memoryStore.recordTriggerRun(
+        {
+          runId: legacyRunId,
+          botId: "evt-iso-bot",
+          source: "event",
+          triggerId: "sub-ded",
+          status: "queued",
+          summary: "Legacy event run",
+          createdAt: new Date(t0 + 40_000).toISOString(),
+        },
+        { cooldownKey: "ws:legacy" },
+      );
+      const dateSpy = vi.spyOn(Date, "now").mockReturnValue(t0 + 50_000);
+      try {
+        const inbox = await evtRuntime.getBotInbox(
+          { actorMemberId: "jerry", sinceHours: 24 },
+          evtPaseo,
+        );
+        expect(inbox.activities.find((a) => a.triggerRunId === dedRuns[0]!.runId)?.threadId).toBe(
+          expectedEvtThreadId,
+        );
+        expect(inbox.activities.find((a) => a.triggerRunId === legacyRunId)?.threadId).toBe(
+          expectedEvtThreadId,
+        );
+      } finally {
+        dateSpy.mockRestore();
+      }
+
+      // 5. tick() flushBufferedEvents adds run.threadId to wokenThreadIds (NOT wokenBotIds),
+      //    so idle reconciliation on another thread of the same bot still runs!
+      const idleHumanId = "thr_evt_other_idle";
+      memoryStore.upsertThread({
+        threadId: idleHumanId,
+        botId: "evt-iso-bot",
+        agentId: "ag_evt_other_idle",
+        title: "Other Idle Topic",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: new Date(t0).toISOString(),
+        lastActivityAt: new Date(t0).toISOString(),
+      });
+      liveAgents.set("ag_evt_other_idle", {
+        id: "ag_evt_other_idle",
+        status: "idle",
+        pendingPermissions: [],
+        waitingOn: 0,
+        localWaitingOn: 0,
+        backgroundWork: { count: 0 },
+      });
+      const recTask = memoryStore.createTask({
+        title: "Needs reconcile on sibling thread",
+        status: "in_progress",
+        ownerBotId: "evt-iso-bot",
+        requesterKind: "member",
+        requesterId: "jerry",
+        sourceThreadId: idleHumanId,
+      });
+      const termIso = new Date(t0).toISOString();
+      memoryStore.addTaskLink({
+        taskId: recTask.taskId,
+        kind: "agent",
+        targetId: "ag_worker_evt_idle",
+        relation: "executes",
+        label: "worker",
+      });
+      memoryStore.markTaskLinksTerminalAt("agent", "ag_worker_evt_idle", termIso);
+      liveAgents.set("ag_worker_evt_idle", {
+        id: "ag_worker_evt_idle",
+        status: "idle",
+        updatedAt: termIso,
+        pendingPermissions: [],
+        waitingOn: 0,
+        localWaitingOn: 0,
+      });
+      const dsp = memoryStore.createBotDispatch({
+        sourceBotId: "evt-iso-bot",
+        sourceThreadId: idleHumanId,
+        targetAgentId: "ag_worker_evt_idle",
+        workspaceId: "ws_rec",
+        action: "create",
+        notifyOnComplete: false,
+        promptPreview: "worker",
+        taskId: recTask.taskId,
+      });
+      memoryStore.updateBotDispatchStatus(dsp.dispatchId, {
+        status: "completed",
+        completedAt: termIso,
+      });
+      await evtScheduler.handlePluginEvent(
+        { kind: "turn.failed", hostId: "m4", workspaceId: "ws_buf_1", summary: "Buffered" },
+        null,
+        t0 + 25 * 60_000,
+      );
+      const tickRes = await evtScheduler.tick(evtPaseo, t0 + 26 * 60_000);
+      expect(tickRes.some((r) => r.triggerId === "sub-ded" && r.threadId === expectedEvtThreadId)).toBe(
+        true,
+      );
+      expect(
+        sentByAgent.get("ag_evt_other_idle")?.some((msg) => msg.includes(recTask.taskId)),
+      ).toBe(true);
+    } finally {
+      evtScheduler.dispose();
+    }
   });
 });

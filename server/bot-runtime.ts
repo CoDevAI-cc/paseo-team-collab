@@ -53,6 +53,7 @@ import {
   canMemberEditBot,
   canMemberViewBot,
   classifyMemoryRelPath,
+  computeDedicatedEventThreadId,
   computeThreadAutoArchiveAt,
   DEFAULT_BOT_AVATAR,
   DEFAULT_BOT_GUARDRAILS,
@@ -93,6 +94,7 @@ import {
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
   type BotAvatar,
   type BotDefinition,
+  type BotEventSubscription,
   type BotEvolutionPendingItem,
   type BotEvolutionProposal,
   type BotInboxActivityItem,
@@ -1948,10 +1950,13 @@ export class BotRuntime {
       }
 
       let resolvedThreadId: string | null = null;
-      if (run.delivery === "primary_fallback") {
-        resolvedThreadId = pickPrimaryBotThreadId(activeThreadsByBot.get(run.botId) ?? []) ?? null;
+      const activeIds = activeThreadIdSetByBot.get(run.botId);
+      const botThreads = activeThreadsByBot.get(run.botId) ?? [];
+      if (run.threadId && activeIds?.has(run.threadId)) {
+        resolvedThreadId = run.threadId;
+      } else if (run.delivery === "primary_fallback") {
+        resolvedThreadId = pickPrimaryBotThreadId(botThreads) ?? null;
       } else if (kind === "schedule" && run.triggerId) {
-        const botThreads = activeThreadsByBot.get(run.botId) ?? [];
         const sched = bot?.schedules.find((s) => s.id === run.triggerId);
         const usesDedicated = !sched || (sched.threadMode ?? "dedicated") === "dedicated";
         if (usesDedicated) {
@@ -1961,6 +1966,23 @@ export class BotRuntime {
             (thr) =>
               thr.threadId === deterministicId ||
               (dedicatedTitle !== null && thr.title === dedicatedTitle),
+          );
+          if (matched) {
+            resolvedThreadId = matched.threadId;
+          }
+        }
+      } else if (kind === "event" && run.triggerId) {
+        const sub = bot?.eventSubscriptions.find((s) => s.id === run.triggerId);
+        const usesDedicated = !sub || (sub.threadMode ?? "dedicated") === "dedicated";
+        if (usesDedicated) {
+          const deterministicId = computeDedicatedEventThreadId(run.botId, run.triggerId);
+          const dedicatedTitle = sub ? `Event · ${sub.id} (${sub.eventKind})`.slice(0, 120) : null;
+          const matched = botThreads.find(
+            (thr) =>
+              thr.threadId === deterministicId ||
+              (dedicatedTitle !== null &&
+                resolveBotThreadKind(thr) === "schedule" &&
+                thr.title === dedicatedTitle),
           );
           if (matched) {
             resolvedThreadId = matched.threadId;
@@ -3412,6 +3434,32 @@ export class BotRuntime {
     });
   }
 
+  async ensureDedicatedEventThread(
+    bot: BotDefinition,
+    sub: BotEventSubscription,
+    paseo: PaseoApi | null | undefined,
+  ): Promise<BotThreadSummary> {
+    const dedicatedTitle = `Event · ${sub.id} (${sub.eventKind})`.slice(0, 120);
+    const deterministicId = computeDedicatedEventThreadId(bot.id, sub.id);
+    const activeThreads = this.memoryStore.listThreads(bot.id);
+    const matchedThread = activeThreads.find(
+      (t) =>
+        t.threadId === deterministicId ||
+        (resolveBotThreadKind(t) === "schedule" && t.title === dedicatedTitle),
+    );
+    return this.ensureIsolatedNamedThread({
+      bot,
+      deterministicId,
+      title: dedicatedTitle,
+      randomPrefix: "thr_evt",
+      kind: "schedule",
+      titleSource: "auto",
+      createdByMemberId: bot.ownerMemberId,
+      matchedThread,
+      paseo,
+    });
+  }
+
   async ensureDelegationThread(params: {
     bot: BotDefinition;
     callerAgentId: string;
@@ -4336,6 +4384,32 @@ export class BotRuntime {
         });
         return { thread: fallback, delivery: "primary_fallback", fallbackReason };
       }
+    }
+    const thread = await this.ensureThreadAgent({
+      bot,
+      actorMemberId: bot.ownerMemberId,
+      paseo,
+    });
+    return { thread, delivery: "primary" };
+  }
+
+  async resolveEventTargetThread(
+    bot: BotDefinition,
+    sub: BotEventSubscription,
+    paseo: PaseoApi,
+  ): Promise<{
+    thread: BotThreadSummary;
+    delivery: "dedicated" | "primary";
+  }> {
+    const useDedicated = (sub.threadMode ?? "dedicated") === "dedicated";
+    if (useDedicated) {
+      const thread = await this.ensureDedicatedEventThread(bot, sub, paseo);
+      if (thread.isPrimary) {
+        throw new Error(
+          `Dedicated event thread creation for bot '${bot.id}' subscription '${sub.id}' (${sub.eventKind}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
+        );
+      }
+      return { thread, delivery: "dedicated" };
     }
     const thread = await this.ensureThreadAgent({
       bot,

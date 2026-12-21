@@ -1023,7 +1023,12 @@ export class BotMemoryStore {
             UPDATE bot_threads
             SET kind = 'schedule'
             WHERE kind = 'human'
-              AND (thread_id LIKE 'thr_sched_%' OR title LIKE 'Auto · %');
+              AND (
+                thread_id LIKE 'thr_sched_%'
+                OR thread_id LIKE 'thr_evt_%'
+                OR title LIKE 'Auto · %'
+                OR title LIKE 'Event · %'
+              );
 
             UPDATE bot_threads
             SET delegation_settled_at = (
@@ -2921,7 +2926,7 @@ export class BotMemoryStore {
         record.taskId ?? null,
         meta?.cooldownKey ?? null,
         record.createdAt,
-        meta?.threadId ?? null,
+        record.threadId ?? meta?.threadId ?? null,
         meta?.threadTitle ?? null,
         meta?.agentId ?? null,
         meta?.settlementStatus ?? null,
@@ -3264,7 +3269,7 @@ export class BotMemoryStore {
     const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
     const rows = this.db
       .prepare(
-        `SELECT run_id, bot_id, source, trigger_id, status, summary, delivery, fallback_reason, task_id, created_at
+        `SELECT run_id, bot_id, source, trigger_id, status, summary, delivery, fallback_reason, thread_id, task_id, created_at
          FROM bot_trigger_runs
          WHERE bot_id = ?
          ORDER BY created_at DESC, rowid DESC
@@ -3279,6 +3284,7 @@ export class BotMemoryStore {
       summary: string;
       delivery: string | null;
       fallback_reason: string | null;
+      thread_id: string | null;
       task_id: string | null;
       created_at: string;
     }>;
@@ -3294,6 +3300,7 @@ export class BotMemoryStore {
         summary: row.summary,
         ...(delivery ? { delivery } : {}),
         ...(row.fallback_reason ? { fallbackReason: row.fallback_reason } : {}),
+        ...(row.thread_id ? { threadId: row.thread_id } : {}),
         ...(row.task_id ? { taskId: row.task_id } : {}),
         createdAt: row.created_at,
       };
@@ -3900,7 +3907,7 @@ export class BotMemoryStore {
     const placeholders = botIds.map(() => "?").join(", ");
     const rows = this.db
       .prepare(
-        `SELECT run_id, bot_id, source, trigger_id, status, summary, delivery, fallback_reason, task_id, created_at
+        `SELECT run_id, bot_id, source, trigger_id, status, summary, delivery, fallback_reason, thread_id, task_id, created_at
          FROM bot_trigger_runs
          WHERE bot_id IN (${placeholders})
            AND source != 'delegation'
@@ -3919,6 +3926,7 @@ export class BotMemoryStore {
       summary: string;
       delivery: string | null;
       fallback_reason: string | null;
+      thread_id: string | null;
       task_id: string | null;
       created_at: string;
     }>;
@@ -3934,6 +3942,7 @@ export class BotMemoryStore {
         summary: row.summary,
         ...(delivery ? { delivery } : {}),
         ...(row.fallback_reason ? { fallbackReason: row.fallback_reason } : {}),
+        ...(row.thread_id ? { threadId: row.thread_id } : {}),
         ...(row.task_id ? { taskId: row.task_id } : {}),
         createdAt: row.created_at,
       };
