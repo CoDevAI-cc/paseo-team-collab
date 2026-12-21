@@ -5521,4 +5521,163 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       localCoord.dispose();
     }
   });
+
+  it("preserves active Plan Gate on releaseAgentRuntimeState and cancels it on handleAgentArchived", async () => {
+    const harness = createMockPaseoHarness();
+    const permissionCalls: Array<{
+      agentId: string;
+      requestId: string;
+      response: { behavior: string; message?: string };
+    }> = [];
+    const wrappedPaseo = {
+      ...harness.paseo,
+      agents: {
+        ...harness.paseo.agents,
+        ref: (agentId: string) => ({
+          ...harness.paseo.agents.ref(agentId),
+          respondToPermission: async (opts: {
+            requestId: string;
+            response: { behavior: string; message?: string };
+          }) => {
+            permissionCalls.push({
+              agentId,
+              requestId: opts.requestId,
+              response: opts.response,
+            });
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const gateCoordinator = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getScheduler: () => scheduler,
+      planGateTimeoutMs: 5_000,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    try {
+      await runtime.createBot(
+        {
+          id: "pg-gc-approver",
+          name: "PG GC Approver",
+          templateId: "conductor",
+          scope: "team",
+          actorMemberId: "jerry",
+          planGateEnabled: true,
+          defaultAttachmentRole: "approver",
+        },
+        wrappedPaseo,
+      );
+      const callerApprover: MockAgentState = {
+        id: "ag_pg_gc_caller",
+        workspaceId: "ws_app",
+        cwd: "/repos/paseo-app",
+        title: "PG GC Caller",
+        status: "running",
+        labels: { owner: "jerry" },
+        metadata: {
+          [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["pg-gc-approver"],
+          [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: { "pg-gc-approver": "approver" },
+        },
+        pendingPermissions: [],
+      };
+      harness.registerAgent(callerApprover);
+
+      const waitForNewDelegation = async (agentId: string, prevCount: number) => {
+        for (let i = 0; i < 40; i += 1) {
+          const list = memoryStore.listDelegationsForCaller(agentId, 50);
+          if (list.length > prevCount) {
+            return list[0]!;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 2));
+        }
+        throw new Error(`Timed out waiting for plan gate delegation on ${agentId}`);
+      };
+
+      const activeGates = (
+        gateCoordinator as unknown as {
+          activePlanGatesByRequestId: Map<string, { cancelled: boolean; delegationId: string }>;
+        }
+      ).activePlanGatesByRequestId;
+
+      // (a) releaseAgentRuntimeState keeps active Plan Gate, delegation callbackDelivered=false, and waiter unsettled
+      const pClose = gateCoordinator.handleCallerPermissionBefore({
+        agent: callerApprover,
+        request: {
+          id: "perm_close_survive",
+          kind: "plan",
+          name: "ExitPlanMode",
+          title: "Close Survive Plan",
+          input: "Step 1",
+        },
+        paseo: wrappedPaseo,
+        blockedByGuard: false,
+      });
+      let closeSettled = false;
+      void pClose.then(() => {
+        closeSettled = true;
+      });
+      const delClose = await waitForNewDelegation(callerApprover.id, 0);
+
+      gateCoordinator.releaseAgentRuntimeState(callerApprover.id);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const survivingGate = activeGates.get("perm_close_survive");
+      expect(survivingGate).toBeDefined();
+      expect(survivingGate?.cancelled).toBe(false);
+      expect(memoryStore.getDelegation(delClose.delegationId)?.status).toBe("running");
+      expect(memoryStore.getDelegation(delClose.delegationId)?.callbackDelivered).toBe(false);
+      expect(closeSettled).toBe(false);
+
+      await gateCoordinator.handleBotTurnAfter({
+        botAgentId: delClose.botAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Approved after idle close.\nVERDICT: APPROVE",
+        paseo: wrappedPaseo,
+      });
+      expect(await pClose).toBe(true);
+      expect(permissionCalls).toEqual([
+        {
+          agentId: callerApprover.id,
+          requestId: "perm_close_survive",
+          response: { behavior: "allow" },
+        },
+      ]);
+
+      // (b) handleAgentArchived cancels active Plan Gate, claims callback delivery, and resolves waiter cancelled
+      const pArch = gateCoordinator.handleCallerPermissionBefore({
+        agent: callerApprover,
+        request: {
+          id: "perm_archive_cancel",
+          kind: "plan",
+          name: "ExitPlanMode",
+          title: "Archive Cancel Plan",
+          input: "Step 2",
+        },
+        paseo: wrappedPaseo,
+        blockedByGuard: false,
+      });
+      const delArch = await waitForNewDelegation(callerApprover.id, 1);
+      const gateRef = activeGates.get("perm_archive_cancel")!;
+      expect(gateRef).toBeDefined();
+
+      const archivedStartMs = Date.now();
+      gateCoordinator.handleAgentArchived(callerApprover.id, wrappedPaseo);
+      expect(activeGates.has("perm_archive_cancel")).toBe(false);
+      expect(gateRef.cancelled).toBe(true);
+      expect(memoryStore.getDelegation(delArch.delegationId)?.callbackDelivered).toBe(true);
+      expect(memoryStore.getDelegation(delArch.delegationId)?.status).toBe("canceled");
+      expect(await pArch).toBe(true);
+      expect(Date.now() - archivedStartMs).toBeLessThan(1_000);
+      expect(permissionCalls.filter((c) => c.requestId === "perm_archive_cancel")).toHaveLength(0);
+    } finally {
+      gateCoordinator.dispose();
+    }
+  });
 });

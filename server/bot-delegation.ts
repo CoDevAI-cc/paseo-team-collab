@@ -3427,15 +3427,15 @@ export class BotDelegationCoordinator {
     this.openedSignatureByAgent.delete(agentId);
     this.pendingReloadAgents.delete(agentId);
     this.planGateReviseCountByAgent.delete(agentId);
+  }
+
+  handleAgentArchived(agentId: string, paseo?: PaseoApi | null): void {
+    this.releaseAgentRuntimeState(agentId);
     for (const [reqId, gate] of Array.from(this.activePlanGatesByRequestId.entries())) {
       if (gate.callerAgentId === agentId) {
         this.handleCallerPermissionResolved(reqId);
       }
     }
-  }
-
-  handleAgentArchived(agentId: string, paseo?: PaseoApi | null): void {
-    this.releaseAgentRuntimeState(agentId);
     for (const callerDel of this.memoryStore.listDelegationsForCaller(agentId, 50)) {
       if (
         callerDel.status !== "running" &&

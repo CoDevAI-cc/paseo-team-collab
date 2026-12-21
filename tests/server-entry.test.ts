@@ -8,6 +8,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import contribute from "../index.server.js";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotStore } from "../server/bot-store.js";
+import {
+  TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY,
+  TEAM_COLLAB_ATTACHED_BOTS_META_KEY,
+} from "../shared/bots.js";
 import * as Contracts from "../shared/contracts.js";
 import {
   appearanceSettings,
@@ -1275,6 +1279,8 @@ describe("index.server.ts entry point", () => {
         ownerMemberId: "alice",
         teamSlug: null,
         primaryAgentId: "ag_hook_pri",
+        planGateEnabled: true,
+        defaultAttachmentRole: "approver",
       }),
     );
     const seedMemory = new BotMemoryStore(seedStore);
@@ -1350,20 +1356,117 @@ describe("index.server.ts entry point", () => {
 
     const closeHook = mock.registeredHooks.get("agent.close.after")?.[0];
     const archiveHook = mock.registeredHooks.get("agent.archive.after")?.[0];
+    const permissionBeforeHook = mock.registeredHooks.get("agent.permission.before")?.[0];
+    const turnAfterHook = mock.registeredHooks.get("agent.turn.after")?.[0];
     expect(closeHook).toBeTypeOf("function");
     expect(archiveHook).toBeTypeOf("function");
+    expect(permissionBeforeHook).toBeTypeOf("function");
+    expect(turnAfterHook).toBeTypeOf("function");
 
     const sent: Array<{ agentId: string; text: string }> = [];
+    const permissionCalls: Array<{
+      agentId: string;
+      requestId: string;
+      response: { behavior: string; message?: string };
+    }> = [];
+    const createdAgents = new Map<
+      string,
+      {
+        id: string;
+        cwd: string;
+        provider: string;
+        title: string | null;
+        status: "idle" | "running";
+        labels: Record<string, string>;
+        metadata: Record<string, unknown>;
+      }
+    >();
+    createdAgents.set("ag_hook_gate_caller", {
+      id: "ag_hook_gate_caller",
+      cwd: path.join(tmpDir, "ws-hook"),
+      provider: "codex",
+      title: "Hook Gate Caller",
+      status: "running",
+      labels: { owner: "alice" },
+      metadata: {
+        [TEAM_COLLAB_OWNER_META_KEY]: {
+          id: "alice",
+          name: "Alice",
+          email: "alice@example.com",
+          kind: "member",
+          assignedAt: "2026-12-20T00:00:00.000Z",
+        },
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["hook-bot"],
+        [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: { "hook-bot": "approver" },
+      },
+    });
+    let agentSeq = 1;
+    const makeRef = (id: string) => ({
+      id,
+      current: () =>
+        createdAgents.get(id) ?? {
+          id,
+          cwd: path.join(tmpDir, "bots", "hook-bot"),
+          provider: "codex",
+          metadata: {},
+        },
+      refresh: async () => ({
+        agent: createdAgents.get(id) ?? {
+          id,
+          cwd: path.join(tmpDir, "bots", "hook-bot"),
+          provider: "codex",
+          metadata: {},
+        },
+      }),
+      send: async (text: string) => {
+        sent.push({ agentId: id, text });
+      },
+      respondToPermission: async (opts: {
+        requestId: string;
+        response: { behavior: string; message?: string };
+      }) => {
+        permissionCalls.push({
+          agentId: id,
+          requestId: opts.requestId,
+          response: opts.response,
+        });
+      },
+      timeline: {
+        refetch: async () => ({
+          entries: [
+            { turnId: "t_pg_approve", item: { type: "user_message", text: "Review plan" } },
+            {
+              turnId: "t_pg_approve",
+              item: { type: "assistant_message", text: "LGTM.\nVERDICT: APPROVE" },
+            },
+          ],
+        }),
+      },
+    });
     const ctx = {
       paseo: {
+        host: { get: async () => ({ id: "h_hook", label: "Hook Host" }) },
         agents: {
-          ref: (id: string) => ({
-            id,
-            current: () => ({ id, cwd: path.join(tmpDir, "bots", "hook-bot"), metadata: {} }),
-            send: async (text: string) => {
-              sent.push({ agentId: id, text });
-            },
-          }),
+          create: async (input: {
+            cwd?: string;
+            provider?: string;
+            title?: string;
+            labels?: Record<string, string>;
+            metadata?: Record<string, unknown>;
+          }) => {
+            const id = `ag_hook_spawn_${agentSeq++}`;
+            createdAgents.set(id, {
+              id,
+              cwd: input.cwd ?? path.join(tmpDir, "bots", "hook-bot"),
+              provider: input.provider ?? "codex",
+              title: input.title ?? null,
+              status: "idle",
+              labels: input.labels ?? {},
+              metadata: input.metadata ?? {},
+            });
+            return makeRef(id);
+          },
+          ref: makeRef,
         },
       },
       signal: new AbortController().signal,
@@ -1404,5 +1507,92 @@ describe("index.server.ts entry point", () => {
     const otherMsgs = sent.filter((m) => m.agentId === "ag_hook_other");
     expect(otherMsgs).toHaveLength(1);
     expect(otherMsgs[0]?.text).toContain("Status: canceled");
+
+    // 4. Plan Gate: agent.close.after preserves active gate, agent.archive.after cancels it
+    const gateCaller = createdAgents.get("ag_hook_gate_caller")!;
+    const waitForPlanGateDel = async (prevCount: number) => {
+      for (let i = 0; i < 100; i += 1) {
+        const mem = new BotMemoryStore(new BotStore({ dataDir: tmpDir }));
+        const list = mem
+          .listDelegationsForCaller(gateCaller.id, 20)
+          .filter((d) => d.taskSummary.startsWith("Plan Gate:"));
+        mem.close();
+        if (list.length > prevCount) {
+          return list[0]!;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      throw new Error("Timed out waiting for Plan Gate delegation");
+    };
+
+    await permissionBeforeHook!(
+      {
+        agent: gateCaller,
+        request: {
+          id: "perm_hook_gate_close",
+          kind: "plan",
+          name: "ExitPlanMode",
+          title: "Close Gate Plan",
+          input: "Step A",
+        },
+      },
+      ctx,
+    );
+    const gateDelClose = await waitForPlanGateDel(0);
+    await closeHook!({ agent: { id: gateCaller.id } }, ctx);
+    const afterGateCloseMem = new BotMemoryStore(new BotStore({ dataDir: tmpDir }));
+    expect(afterGateCloseMem.getDelegation(gateDelClose.delegationId)?.status).toBe("running");
+    expect(afterGateCloseMem.getDelegation(gateDelClose.delegationId)?.callbackDelivered).toBe(
+      false,
+    );
+    afterGateCloseMem.close();
+
+    const gateCloseBot = createdAgents.get(gateDelClose.botAgentId)!;
+    await turnAfterHook!(
+      { agent: gateCloseBot, turnId: "t_pg_approve", outcome: { kind: "completed" } },
+      ctx,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(
+      permissionCalls.some(
+        (c) =>
+          c.agentId === gateCaller.id &&
+          c.requestId === "perm_hook_gate_close" &&
+          c.response.behavior === "allow",
+      ),
+    ).toBe(true);
+
+    await permissionBeforeHook!(
+      {
+        agent: gateCaller,
+        request: {
+          id: "perm_hook_gate_archive",
+          kind: "plan",
+          name: "ExitPlanMode",
+          title: "Archive Gate Plan",
+          input: "Step B",
+        },
+      },
+      ctx,
+    );
+    const gateDelArchive = await waitForPlanGateDel(1);
+    await archiveHook!(
+      { agent: { id: gateCaller.id }, archivedAt: "2026-12-20T01:02:00.000Z" },
+      ctx,
+    );
+    const afterGateArchiveMem = new BotMemoryStore(new BotStore({ dataDir: tmpDir }));
+    expect(afterGateArchiveMem.getDelegation(gateDelArchive.delegationId)?.status).toBe("canceled");
+    expect(afterGateArchiveMem.getDelegation(gateDelArchive.delegationId)?.callbackDelivered).toBe(
+      true,
+    );
+    afterGateArchiveMem.close();
+
+    const gateArchiveBot = createdAgents.get(gateDelArchive.botAgentId)!;
+    await turnAfterHook!(
+      { agent: gateArchiveBot, turnId: "t_pg_approve", outcome: { kind: "completed" } },
+      ctx,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(permissionCalls.some((c) => c.requestId === "perm_hook_gate_archive")).toBe(false);
   });
 });
