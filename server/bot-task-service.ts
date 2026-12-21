@@ -8,6 +8,7 @@ import {
   BOT_TASK_RECONCILE_DEFAULT_GRACE_MINUTES,
   BOT_TASK_RECONCILE_MAX_LOOKBACK_MS,
   BOT_TASK_RECONCILE_MAX_TASKS_PER_MESSAGE,
+  BOT_TASK_RECONCILE_MAX_THREADS_PER_BOT_PER_TICK,
   BotTaskIdSchema,
   DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   TEAM_COLLAB_BOT_TASK_TIMELINE_KIND,
@@ -144,6 +145,7 @@ export interface LiveAgentMeta {
 export interface IdleReconcileTaskItem {
   readonly taskId: string;
   readonly title: string;
+  readonly driftState: "pending_confirm" | "needs_review";
   readonly lastTerminalAt: string;
   readonly terminalFingerprint: string;
   readonly linkSummaries: readonly string[];
@@ -4868,14 +4870,17 @@ export class BotTaskService {
   // ==================== Idle Auto-Reconciliation ====================
 
   /**
-   * Finds `in_progress` tasks stuck in `pending_confirm` beyond the bot's configured grace period
-   * (default 10m, capped to 24h lookback) using exclusively trusted terminal timestamps (never
-   * `link.createdAt`). Returns at most one batched target thread per idle, unpaused, non-quiet bot.
+   * Finds `in_progress` tasks stuck in `pending_confirm` or `needs_review` beyond the bot's
+   * configured grace period (default 10m, capped to 24h lookback) using exclusively trusted
+   * terminal timestamps (never `link.createdAt`). Evaluates busyness per target thread and
+   * returns up to `maxThreadsPerBot` (default 3) idle target threads per bot per tick.
    */
   async collectIdleReconcileCandidates(params: {
     paseo: PaseoApi | null | undefined;
     nowMs?: number;
     skipBotIds?: ReadonlySet<string>;
+    skipThreadIds?: ReadonlySet<string>;
+    maxThreadsPerBot?: number;
   }): Promise<IdleReconcileBatch[]> {
     const nowMs = params.nowMs ?? Date.now();
     const nowDate = new Date(nowMs);
@@ -4883,6 +4888,10 @@ export class BotTaskService {
     if (!liveMap) {
       return [];
     }
+    const maxThreadsPerBot = Math.max(
+      1,
+      Math.floor(params.maxThreadsPerBot ?? BOT_TASK_RECONCILE_MAX_THREADS_PER_BOT_PER_TICK),
+    );
 
     const batches: IdleReconcileBatch[] = [];
     for (const bot of this.botStore.listBots()) {
@@ -4905,22 +4914,6 @@ export class BotTaskService {
       if (activeThreads.length === 0) {
         continue;
       }
-      const botIsBusy = activeThreads.some((thr) => {
-        const live = liveMap.get(thr.agentId);
-        if (!live) return false;
-        return (
-          live.status === "running" ||
-          live.status === "initializing" ||
-          live.pendingPermissions > 0 ||
-          live.waitingOn > 0 ||
-          live.localWaitingOn > 0 ||
-          (live.backgroundWorkCount ?? 0) > 0 ||
-          (live.requiresAttention && live.attentionReason === "permission")
-        );
-      });
-      if (botIsBusy) {
-        continue;
-      }
 
       const inProgressRows = this.listAllInProgressTasksForBots([bot.id]);
       if (inProgressRows.length === 0) {
@@ -4940,20 +4933,34 @@ export class BotTaskService {
       for (const task of hydrated) {
         if (
           task.status !== "in_progress" ||
-          task.driftState !== "pending_confirm" ||
-          task.driftReason !== "execution_finished_unconfirmed" ||
           task.executionSummary.activeCount > 0 ||
-          task.executionSummary.terminalCount === 0 ||
-          task.executionSummary.failedCount > 0
+          task.executionSummary.terminalCount === 0
         ) {
           continue;
         }
+        const isPendingConfirm =
+          task.driftState === "pending_confirm" &&
+          task.driftReason === "execution_finished_unconfirmed" &&
+          task.executionSummary.failedCount === 0;
+        const isNeedsReview =
+          task.driftState === "needs_review" &&
+          task.driftReason === "execution_failed_or_closed" &&
+          task.executionSummary.failedCount > 0;
+        if (!isPendingConfirm && !isNeedsReview) {
+          continue;
+        }
+        const reconcileDriftState: "pending_confirm" | "needs_review" = isNeedsReview
+          ? "needs_review"
+          : "pending_confirm";
 
         // Resolve target thread: never wake archived sourceThreadId or cross-route to Primary.
         const targetThread = task.sourceThreadId
           ? (this.memoryStore.getThread(task.sourceThreadId) ?? null)
           : primaryThread;
         if (!targetThread || targetThread.archivedAt || targetThread.botId !== bot.id) {
+          continue;
+        }
+        if (params.skipThreadIds?.has(targetThread.threadId)) {
           continue;
         }
         if (targetThread.lastTurnAsksUser || targetThread.lastTurnStopKind === "asks_user") {
@@ -4970,7 +4977,8 @@ export class BotTaskService {
           targetLive.localWaitingOn > 0 ||
           (targetLive.backgroundWorkCount ?? 0) > 0 ||
           (targetLive.requiresAttention &&
-            (targetLive.attentionReason === "question" ||
+            (targetLive.attentionReason === "permission" ||
+              targetLive.attentionReason === "question" ||
               targetLive.attentionReason === "asks_user" ||
               targetLive.attentionReason === "input"))
         ) {
@@ -5024,7 +5032,7 @@ export class BotTaskService {
         fingerprintParts.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
         const terminalFingerprint = crypto
           .createHash("sha256")
-          .update(fingerprintParts.map((p) => p.part).join("|"))
+          .update(`${reconcileDriftState}|${fingerprintParts.map((p) => p.part).join("|")}`)
           .digest("hex")
           .slice(0, 16);
 
@@ -5034,22 +5042,59 @@ export class BotTaskService {
         }
 
         const list = tasksByThread.get(targetThread.threadId) ?? [];
-        if (list.length < BOT_TASK_RECONCILE_MAX_TASKS_PER_MESSAGE) {
-          list.push({
-            taskId: task.taskId,
-            title: task.title,
-            lastTerminalAt: new Date(maxTrustedMs).toISOString(),
-            terminalFingerprint,
-            linkSummaries: fingerprintParts.map((p) => p.summary).slice(0, 4),
-          });
-          tasksByThread.set(targetThread.threadId, list);
-        }
+        list.push({
+          taskId: task.taskId,
+          title: task.title,
+          driftState: reconcileDriftState,
+          lastTerminalAt: new Date(maxTrustedMs).toISOString(),
+          terminalFingerprint,
+          linkSummaries: fingerprintParts.map((p) => p.summary).slice(0, 4),
+        });
+        tasksByThread.set(targetThread.threadId, list);
       }
 
-      const firstEntry = tasksByThread.entries().next().value;
-      if (firstEntry) {
-        const [targetThreadId, tasks] = firstEntry;
-        batches.push({ bot, targetThreadId, tasks });
+      const sortedThreads = Array.from(tasksByThread.entries())
+        .map(([targetThreadId, allTasks]) => {
+          const orderedTasks = [...allTasks]
+            .sort((a, b) => {
+              const aPri = a.driftState === "needs_review" ? 0 : 1;
+              const bPri = b.driftState === "needs_review" ? 0 : 1;
+              if (aPri !== bPri) return aPri - bPri;
+              const cmpTime = a.lastTerminalAt.localeCompare(b.lastTerminalAt);
+              if (cmpTime !== 0) return cmpTime;
+              return a.taskId.localeCompare(b.taskId);
+            })
+            .slice(0, BOT_TASK_RECONCILE_MAX_TASKS_PER_MESSAGE);
+          const hasNeedsReview = orderedTasks.some((t) => t.driftState === "needs_review");
+          let earliestTerminalAt = orderedTasks[0]?.lastTerminalAt ?? "";
+          for (const item of orderedTasks) {
+            if (item.lastTerminalAt < earliestTerminalAt) {
+              earliestTerminalAt = item.lastTerminalAt;
+            }
+          }
+          return {
+            targetThreadId,
+            tasks: orderedTasks,
+            hasNeedsReview,
+            earliestTerminalAt,
+          };
+        })
+        .sort((a, b) => {
+          const aPri = a.hasNeedsReview ? 0 : 1;
+          const bPri = b.hasNeedsReview ? 0 : 1;
+          if (aPri !== bPri) return aPri - bPri;
+          const cmpTime = a.earliestTerminalAt.localeCompare(b.earliestTerminalAt);
+          if (cmpTime !== 0) return cmpTime;
+          return a.targetThreadId.localeCompare(b.targetThreadId);
+        })
+        .slice(0, maxThreadsPerBot);
+
+      for (const entry of sortedThreads) {
+        batches.push({
+          bot,
+          targetThreadId: entry.targetThreadId,
+          tasks: entry.tasks,
+        });
       }
     }
 

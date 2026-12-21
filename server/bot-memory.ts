@@ -111,6 +111,7 @@ export interface BotTriggerRunSettlementMeta {
   fallbackReason?: string | null;
   settlementStatus?: BotScheduleRunSettlementStatus | null;
   settledAt?: string | null;
+  cooldownKey?: string | null;
 }
 
 export interface BotTrackedTriggerRunRow {
@@ -481,7 +482,7 @@ function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefine
   return undefined;
 }
 
-const BOT_MEMORY_SCHEMA_VERSION = 10;
+const BOT_MEMORY_SCHEMA_VERSION = 11;
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -581,6 +582,7 @@ export class BotMemoryStore {
         delivery TEXT,
         fallback_reason TEXT,
         task_id TEXT,
+        cooldown_key TEXT,
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_bot_trigger_runs_bot_created
@@ -639,6 +641,9 @@ export class BotMemoryStore {
         ON bot_dispatches(target_agent_id, status, created_at ASC);
       CREATE INDEX IF NOT EXISTS idx_bot_dispatches_source_bot
         ON bot_dispatches(source_bot_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_bot_dispatches_running
+        ON bot_dispatches(status, created_at ASC)
+        WHERE status = 'running';
 
       CREATE TABLE IF NOT EXISTS bot_tasks (
         task_id TEXT PRIMARY KEY,
@@ -828,6 +833,9 @@ export class BotMemoryStore {
       CREATE INDEX IF NOT EXISTS idx_bot_dispatches_source_thread
         ON bot_dispatches(source_thread_id, status, created_at ASC)
         WHERE source_thread_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_dispatches_running
+        ON bot_dispatches(status, created_at ASC)
+        WHERE status = 'running';
     `);
 
     const existingTriggerRunCols = new Set(
@@ -861,6 +869,14 @@ export class BotMemoryStore {
         addedScheduleSettlementCols = true;
       }
     }
+    if (!existingTriggerRunCols.has("trigger_id")) {
+      this.db.exec(`ALTER TABLE bot_trigger_runs ADD COLUMN trigger_id TEXT`);
+    }
+    let addedCooldownCol = false;
+    if (!existingTriggerRunCols.has("cooldown_key")) {
+      this.db.exec(`ALTER TABLE bot_trigger_runs ADD COLUMN cooldown_key TEXT`);
+      addedCooldownCol = true;
+    }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_bot_trigger_runs_active_agent
         ON bot_trigger_runs(agent_id)
@@ -868,6 +884,8 @@ export class BotMemoryStore {
       CREATE INDEX IF NOT EXISTS idx_bot_trigger_runs_active_thread
         ON bot_trigger_runs(thread_id)
         WHERE settlement_status IS NOT NULL AND settled_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_trigger_runs_cooldown
+        ON bot_trigger_runs(bot_id, trigger_id, cooldown_key, created_at DESC);
     `);
 
     const existingCols = new Set(
@@ -986,6 +1004,7 @@ export class BotMemoryStore {
       addedTaskCols ||
       addedReconcileCols ||
       addedScheduleSettlementCols ||
+      addedCooldownCol ||
       currentUserVersion < BOT_MEMORY_SCHEMA_VERSION
     ) {
       this.db.exec("BEGIN IMMEDIATE");
@@ -2616,6 +2635,20 @@ export class BotMemoryStore {
     return rows.map((row) => this.mapBotDispatchRow(row));
   }
 
+  listAllRunningDispatches(limit = 200): BotDispatchRecord[] {
+    if (this.closed) return [];
+    const bounded = Number.isFinite(limit) ? Math.max(1, Math.min(500, Math.floor(limit))) : 200;
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_dispatches
+         WHERE status = 'running'
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT ?`,
+      )
+      .all(bounded) as Record<string, unknown>[];
+    return rows.map((row) => this.mapBotDispatchRow(row));
+  }
+
   bindNextActiveDispatchToTurn(targetAgentId: string, turnId: string): BotDispatchRecord | null {
     const cleanAgentId = targetAgentId.trim();
     const cleanTurnId = turnId.trim();
@@ -2873,8 +2906,8 @@ export class BotMemoryStore {
       .prepare(
         `INSERT INTO bot_trigger_runs (
            run_id, bot_id, source, trigger_id, status, summary, delivery, fallback_reason,
-           task_id, created_at, thread_id, thread_title, agent_id, settlement_status, settled_at, notified_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+           task_id, cooldown_key, created_at, thread_id, thread_title, agent_id, settlement_status, settled_at, notified_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       )
       .run(
         record.runId,
@@ -2886,6 +2919,7 @@ export class BotMemoryStore {
         record.delivery ?? meta?.delivery ?? null,
         fallbackReason ? truncateCodePoints(fallbackReason, 400) : null,
         record.taskId ?? null,
+        meta?.cooldownKey ?? null,
         record.createdAt,
         meta?.threadId ?? null,
         meta?.threadTitle ?? null,
@@ -3275,6 +3309,7 @@ export class BotMemoryStore {
          WHERE bot_id = ?
            AND source IN ('schedule', 'event', 'delegation')
            AND status = 'queued'
+           AND (trigger_id IS NULL OR trigger_id NOT LIKE 'dispatch:%')
            AND created_at >= ?`,
       )
       .get(botId, sinceIso) as { cnt?: number | null } | undefined;
@@ -3727,6 +3762,35 @@ export class BotMemoryStore {
          LIMIT 1`,
       )
       .get(botId, triggerId) as { created_at?: string | null } | undefined;
+    return typeof row?.created_at === "string" ? row.created_at : null;
+  }
+
+  getLastTriggerRunAtForCooldown(
+    botId: string,
+    triggerId: string,
+    cooldownKey: string | null,
+  ): string | null {
+    if (this.closed) return null;
+    const normalizedKey = cooldownKey?.trim() || null;
+    const row = normalizedKey
+      ? (this.db
+          .prepare(
+            `SELECT created_at
+             FROM bot_trigger_runs
+             WHERE bot_id = ? AND trigger_id = ? AND cooldown_key = ? AND status = 'queued'
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1`,
+          )
+          .get(botId, triggerId, normalizedKey) as { created_at?: string | null } | undefined)
+      : (this.db
+          .prepare(
+            `SELECT created_at
+             FROM bot_trigger_runs
+             WHERE bot_id = ? AND trigger_id = ? AND cooldown_key IS NULL AND status = 'queued'
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1`,
+          )
+          .get(botId, triggerId) as { created_at?: string | null } | undefined);
     return typeof row?.created_at === "string" ? row.created_at : null;
   }
 

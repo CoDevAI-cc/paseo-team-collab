@@ -51,8 +51,74 @@ export interface BotPluginEventInput {
   agentId?: string | null;
   memberId?: string | null;
   summary: string;
+  prUrl?: string | null;
+  entityKey?: string | null;
   isBotOrigin?: boolean;
   originBotId?: string | null;
+}
+
+const MAX_COOLDOWN_KEY_LEN = 200;
+
+function compactCooldownKey(prefix: string, rawValue: string): string {
+  const key = `${prefix}:${rawValue}`;
+  if (key.length <= MAX_COOLDOWN_KEY_LEN) {
+    return key;
+  }
+  const digest = crypto.createHash("sha256").update(rawValue).digest("hex").slice(0, 24);
+  return `${prefix}:sha256:${digest}`;
+}
+
+function normalizeCooldownPrUrl(rawUrl: string): string | null {
+  const cleaned = rawUrl.trim().replace(/[.,;)]+$/, "");
+  if (!cleaned) {
+    return null;
+  }
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    const protocol = parsed.protocol.toLowerCase();
+    const host = parsed.host.toLowerCase();
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    return `${protocol}//${host}${pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveEventCooldownEntityKey(event: BotPluginEventInput): string | null {
+  const explicit = event.entityKey?.trim();
+  if (explicit) {
+    return compactCooldownKey("entity", explicit);
+  }
+  if (event.kind === "turn.pr_created") {
+    const rawCandidate =
+      event.prUrl?.trim() || event.summary.match(/https?:\/\/[^\s)>\]"']+/)?.[0] || "";
+    if (rawCandidate) {
+      const normalized = normalizeCooldownPrUrl(rawCandidate);
+      if (normalized) {
+        return compactCooldownKey("pr", normalized);
+      }
+    }
+  }
+  const workspaceId = event.workspaceId?.trim();
+  if (workspaceId) {
+    return compactCooldownKey("ws", workspaceId);
+  }
+  const agentId = event.agentId?.trim();
+  if (agentId) {
+    return compactCooldownKey("agent", agentId);
+  }
+  const memberId = event.memberId?.trim();
+  if (memberId) {
+    return compactCooldownKey("member", memberId);
+  }
+  const projectKey = event.projectKey?.trim();
+  if (projectKey) {
+    return compactCooldownKey("project", projectKey);
+  }
+  return null;
 }
 
 const MAX_BUFFERED_EVENTS = 50;
@@ -268,8 +334,9 @@ export class BotScheduler {
     source: "schedule" | "event",
     triggerId: string,
     nowMs: number = Date.now(),
+    options?: { skipHourlyRateLimit?: boolean },
   ): BotTriggerRunRecord | null {
-    return this.checkAutoRunGuardrails(bot, source, triggerId, nowMs);
+    return this.checkAutoRunGuardrails(bot, source, triggerId, nowMs, options);
   }
 
   linkTriggerRunToTask(runId: string, taskId: string | null): void {
@@ -337,6 +404,7 @@ export class BotScheduler {
     source: "schedule" | "event",
     triggerId: string,
     nowMs: number,
+    options?: { skipHourlyRateLimit?: boolean },
   ): BotTriggerRunRecord | null {
     const nowIso = new Date(nowMs).toISOString();
     if (bot.guardrails.pausedByGuardrail) {
@@ -370,7 +438,10 @@ export class BotScheduler {
       return rec;
     }
 
-    if (status.autoRunsLastHour >= status.maxAutoRunsPerHour) {
+    if (
+      options?.skipHourlyRateLimit !== true &&
+      status.autoRunsLastHour >= status.maxAutoRunsPerHour
+    ) {
       const reason = `Hourly auto-run limit reached (${status.autoRunsLastHour}/${status.maxAutoRunsPerHour})`;
       this.pauseBotByGuardrail(bot, reason, nowIso);
       const rec: BotTriggerRunRecord = {
@@ -512,13 +583,25 @@ export class BotScheduler {
 
   async tick(paseo: PaseoApi | null, nowMs: number = Date.now()): Promise<BotTriggerRunRecord[]> {
     if (this.disposed || !paseo) return [];
+    const orphanSweepCountBeforeOnTick = this.botRuntime.getOrphanSweepCount();
     try {
       await this.onTick?.(paseo, nowMs);
     } catch {
       // Ignore optional onTick callback errors
     }
+    const ranOrphanSweepInOnTick =
+      this.botRuntime.getOrphanSweepCount() !== orphanSweepCountBeforeOnTick &&
+      this.botRuntime.getLastOrphanSweepMs() === nowMs;
+    if (!ranOrphanSweepInOnTick) {
+      try {
+        await this.botRuntime.sweepOrphanRunningDispatches(paseo, nowMs);
+      } catch (err) {
+        console.warn("[TeamCollab] Orphan dispatch sweep failed:", err);
+      }
+    }
     const results: BotTriggerRunRecord[] = [...(await this.flushBufferedEvents(paseo, nowMs))];
     const wokenBotIds = new Set<string>();
+    const wokenThreadIds = new Set<string>();
     for (const run of results) {
       if (run.status === "queued") {
         wokenBotIds.add(run.botId);
@@ -636,7 +719,11 @@ export class BotScheduler {
             strictThreadId: true,
             alreadyPersisted: true,
           });
-          wokenBotIds.add(bot.id);
+          if (sent.threadId) {
+            wokenThreadIds.add(sent.threadId);
+          } else {
+            wokenBotIds.add(bot.id);
+          }
           const finalDelivery = sent.delivery ?? resolvedDelivery;
           const finalFallbackReason = sent.fallbackReason ?? resolvedFallbackReason;
           if (
@@ -740,6 +827,7 @@ export class BotScheduler {
       try {
         const reconcileRuns = await this.reconcilePendingConfirmTasks(paseo, nowMs, {
           skipBotIds: wokenBotIds,
+          skipThreadIds: wokenThreadIds,
         });
         results.push(...reconcileRuns);
       } catch (err) {
@@ -753,7 +841,7 @@ export class BotScheduler {
   async reconcilePendingConfirmTasks(
     paseo: PaseoApi | null,
     nowMs: number = Date.now(),
-    options?: { skipBotIds?: ReadonlySet<string> },
+    options?: { skipBotIds?: ReadonlySet<string>; skipThreadIds?: ReadonlySet<string> },
   ): Promise<BotTriggerRunRecord[]> {
     if (this.disposed || !paseo || !this.botTaskService) {
       return [];
@@ -762,6 +850,7 @@ export class BotScheduler {
       paseo,
       nowMs,
       ...(options?.skipBotIds ? { skipBotIds: options.skipBotIds } : {}),
+      ...(options?.skipThreadIds ? { skipThreadIds: options.skipThreadIds } : {}),
     });
     if (batches.length === 0) {
       return [];
@@ -770,7 +859,10 @@ export class BotScheduler {
     const nowIso = new Date(nowMs).toISOString();
     const runs: BotTriggerRunRecord[] = [];
     for (const batch of batches) {
-      if (options?.skipBotIds?.has(batch.bot.id)) {
+      if (
+        options?.skipBotIds?.has(batch.bot.id) ||
+        options?.skipThreadIds?.has(batch.targetThreadId)
+      ) {
         continue;
       }
       const lockKey = `reconcile:${batch.bot.id}:${batch.targetThreadId}`;
@@ -801,16 +893,32 @@ export class BotScheduler {
           continue;
         }
 
-        const lines = [
-          "[Task Reconciliation Reminder]",
-          "The linked execution(s) below finished cleanly and this thread is idle, while the task status is still in_progress:",
-          ...claimed.map((task) => {
-            const linksText =
-              task.linkSummaries.length > 0 ? ` | links: ${task.linkSummaries.join(", ")}` : "";
-            return `- ${task.taskId}: ${task.title} (lastTerminalAt=${task.lastTerminalAt}${linksText})`;
-          }),
-          'Please verify deliverables and close or update each task with bot_task_update(taskId="...", status="done" | "blocked" | "waiting" | "cancelled"), or dispatch follow-up work if needed.',
-        ];
+        const hasNeedsReview = claimed.some((task) => task.driftState === "needs_review");
+        const lines = hasNeedsReview
+          ? [
+              "[Task Reconciliation Reminder]",
+              "The linked execution(s) below reached a terminal state (including failure/closure requiring review) and this thread is idle, while the task status is still in_progress:",
+              ...claimed.map((task) => {
+                const linksText =
+                  task.linkSummaries.length > 0 ? ` | links: ${task.linkSummaries.join(", ")}` : "";
+                const stateTag =
+                  task.driftState === "needs_review"
+                    ? "[needs_review: failed/closed]"
+                    : "[pending_confirm]";
+                return `- ${stateTag} ${task.taskId}: ${task.title} (lastTerminalAt=${task.lastTerminalAt}${linksText})`;
+              }),
+              'Please inspect the failure/closure cause and deliverables, then retry or settle each task with bot_task_update(taskId="...", status="blocked" | "waiting" | "cancelled" | "done").',
+            ]
+          : [
+              "[Task Reconciliation Reminder]",
+              "The linked execution(s) below finished cleanly and this thread is idle, while the task status is still in_progress:",
+              ...claimed.map((task) => {
+                const linksText =
+                  task.linkSummaries.length > 0 ? ` | links: ${task.linkSummaries.join(", ")}` : "";
+                return `- ${task.taskId}: ${task.title} (lastTerminalAt=${task.lastTerminalAt}${linksText})`;
+              }),
+              'Please verify deliverables and close or update each task with bot_task_update(taskId="...", status="done" | "blocked" | "waiting" | "cancelled"), or dispatch follow-up work if needed.',
+            ];
 
         try {
           await this.botRuntime.sendAutomatedMessage(batch.bot.id, lines.join("\n"), paseo, {
@@ -825,6 +933,7 @@ export class BotScheduler {
               actorId: "bot-scheduler",
               summary: "Sent idle reconciliation reminder",
               detailJson: JSON.stringify({
+                driftState: task.driftState,
                 fingerprint: task.terminalFingerprint,
                 targetThreadId: batch.targetThreadId,
                 lastTerminalAt: task.lastTerminalAt,
@@ -933,14 +1042,19 @@ export class BotScheduler {
         if (!this.matchesEventSubscription(bot, sub, event)) {
           continue;
         }
-        const lockKey = `${bot.id}:${sub.id}`;
+        const cooldownKey = resolveEventCooldownEntityKey(event);
+        const lockKey = cooldownKey ? `${bot.id}:${sub.id}:${cooldownKey}` : `${bot.id}:${sub.id}`;
         if (this.inFlightTriggerKeys.has(lockKey)) {
           continue;
         }
 
         const cooldownSec = bot.guardrails.eventCooldownSec;
         if (cooldownSec > 0) {
-          const lastIso = this.memoryStore.getLastTriggerRunAt(bot.id, sub.id);
+          const lastIso = this.memoryStore.getLastTriggerRunAtForCooldown(
+            bot.id,
+            sub.id,
+            cooldownKey,
+          );
           if (lastIso) {
             const lastMs = Date.parse(lastIso);
             if (Number.isFinite(lastMs) && nowMs - lastMs < cooldownSec * 1000) {
@@ -953,7 +1067,7 @@ export class BotScheduler {
                 summary: `Skipped ${event.kind} due to ${cooldownSec}s cooldown`,
                 createdAt: nowIso,
               };
-              this.memoryStore.recordTriggerRun(skipped);
+              this.memoryStore.recordTriggerRun(skipped, { cooldownKey });
               results.push(skipped);
               continue;
             }
@@ -985,7 +1099,7 @@ export class BotScheduler {
             summary: `Queued on ${event.kind}: ${event.summary}`.slice(0, 240),
             createdAt: nowIso,
           };
-          this.memoryStore.recordTriggerRun(rec);
+          this.memoryStore.recordTriggerRun(rec, { cooldownKey });
           results.push(rec);
         } catch (err) {
           const rec: BotTriggerRunRecord = {
@@ -997,7 +1111,7 @@ export class BotScheduler {
             summary: err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240),
             createdAt: nowIso,
           };
-          this.memoryStore.recordTriggerRun(rec);
+          this.memoryStore.recordTriggerRun(rec, { cooldownKey });
           results.push(rec);
         } finally {
           this.inFlightTriggerKeys.delete(lockKey);

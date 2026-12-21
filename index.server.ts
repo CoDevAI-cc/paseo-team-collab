@@ -940,6 +940,7 @@ export default function contribute(
     triageMonitor,
     attributionGuard,
     botNotifier,
+    daemonStartedAtMs,
     getScheduler: () => botScheduler ?? null,
     getPolicies,
     onWorkspaceAssigned: (workspaceId, paseo) => {
@@ -3958,6 +3959,7 @@ export default function contribute(
               agentId: agent.id,
               memberId: effectiveOwner?.id ?? null,
               summary: `Created PR: ${artifacts.prUrl}`,
+              prUrl: artifacts.prUrl,
               isBotOrigin: false,
             },
             context.paseo,

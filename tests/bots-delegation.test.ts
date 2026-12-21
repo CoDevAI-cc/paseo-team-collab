@@ -6767,4 +6767,395 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       localCoord.dispose();
     }
   });
+
+  it("sweeps orphan running bot_dispatches across all threads with zero running delegations, short prefix matching, silent convergence, uncertain skips, and exact dispatchId scoping", async () => {
+    const harness = createMockPaseoHarness();
+    const daemonStartedAtMs = Date.parse("2026-12-20T14:00:00.000Z");
+    const sweepNowMs = Date.parse("2026-12-20T14:10:00.000Z");
+    const sweepNowIso = new Date(sweepNowMs).toISOString();
+
+    const orphanBot = (
+      await runtime.createBot(
+        {
+          id: "orphan-sweep-bot",
+          name: "Orphan Sweep Bot",
+          templateId: "ops",
+          scope: "team",
+          actorMemberId: "jerry",
+        },
+        harness.paseo,
+      )
+    ).summary.bot;
+    const primaryThread = memoryStore.listThreads(orphanBot.id)[0]!;
+    harness.registerAgent({
+      id: primaryThread.agentId,
+      workspaceId: "ws_1",
+      cwd: "/tmp/ws_1",
+      title: "Orphan Primary",
+      status: "idle",
+      labels: {},
+      metadata: {},
+      pendingPermissions: [],
+    });
+
+    const localCoord = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getScheduler: () => scheduler,
+      daemonStartedAtMs,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+
+    try {
+      // 1. Settled parent delegation (unarchived delegation thread) -> silent convergence
+      const delThreadOpen = await runtime.ensureDelegationThread({
+        bot: orphanBot,
+        callerAgentId: "ag_caller_settled_1",
+        callerTitle: "Settled Caller",
+        taskSummary: "Already settled",
+        actorMemberId: "jerry",
+        threadMode: "new_thread",
+        paseo: harness.paseo,
+      });
+      memoryStore.createDelegation({
+        delegationId: "del_already_settled",
+        callerAgentId: "ag_caller_settled_1",
+        callerWorkspaceId: "ws_1",
+        callerTitle: "Settled Caller",
+        botId: orphanBot.id,
+        botName: orphanBot.name,
+        botThreadId: delThreadOpen.threadId,
+        botAgentId: delThreadOpen.agentId,
+        actorMemberId: "jerry",
+        taskSummary: "Already settled",
+        intent: "task",
+        mode: "async",
+        status: "completed",
+        verdict: null,
+        resultSummary: "Done",
+        callbackDelivered: true,
+        createdAt: "2026-12-20T12:00:00.000Z",
+        updatedAt: "2026-12-20T12:30:00.000Z",
+        completedAt: "2026-12-20T12:30:00.000Z",
+      });
+      const dspDelOrphan = memoryStore.createBotDispatch({
+        sourceBotId: orphanBot.id,
+        sourceThreadId: delThreadOpen.threadId,
+        targetAgentId: "ag_del_orphan_dead",
+        workspaceId: "ws_1",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Orphan under settled delegation",
+        createdAt: "2026-12-20T12:10:00.000Z",
+      });
+      const taskForDelOrphan = memoryStore.createTask({
+        title: "Del Orphan Task",
+        status: "in_progress",
+        ownerBotId: orphanBot.id,
+        requesterKind: "member",
+        requesterId: "jerry",
+        sourceThreadId: delThreadOpen.threadId,
+      });
+      memoryStore.addTaskLink({
+        taskId: taskForDelOrphan.taskId,
+        kind: "dispatch",
+        targetId: dspDelOrphan.dispatchId,
+        relation: "executes",
+        label: "Del Orphan",
+      });
+
+      // 2a. Archived human thread + 8-char short prefix missing ("No matching agent") -> silent closed, no Primary cross-route, no failed trigger run
+      const archHuman = (
+        await runtime.createThread(
+          { botId: orphanBot.id, actorMemberId: "jerry", title: "Archived Human" },
+          harness.paseo,
+        )
+      ).thread;
+      memoryStore.setThreadArchived(archHuman.threadId, true, "user");
+      const dspShortMissing = memoryStore.createBotDispatch({
+        sourceBotId: orphanBot.id,
+        sourceThreadId: archHuman.threadId,
+        targetAgentId: "a4ac9bcc",
+        workspaceId: "ws_1",
+        action: "send",
+        notifyOnComplete: true,
+        promptPreview: "Short prefix missing",
+        createdAt: "2026-12-20T12:15:00.000Z",
+      });
+
+      // 2b. Archived human thread + 8-char short prefix uniquely matching a live full ID (closed) -> silent closed
+      harness.registerAgent({
+        id: "b7ef1234-full-uuid-0001",
+        workspaceId: "ws_1",
+        cwd: "/tmp/ws_1",
+        title: "Short Prefix Full Agent",
+        status: "closed",
+        labels: {},
+        metadata: {},
+        pendingPermissions: [],
+      });
+      const dspShortMatch = memoryStore.createBotDispatch({
+        sourceBotId: orphanBot.id,
+        sourceThreadId: archHuman.threadId,
+        targetAgentId: "b7ef1234",
+        workspaceId: "ws_1",
+        action: "send",
+        notifyOnComplete: true,
+        promptPreview: "Short prefix unique match",
+        createdAt: "2026-12-20T12:16:00.000Z",
+      });
+
+      // 3. Live human thread + pre-restart idle worker (null lastActivityAt) -> completed & wakes source thread once
+      const liveHuman = (
+        await runtime.createThread(
+          { botId: orphanBot.id, actorMemberId: "jerry", title: "Live Human" },
+          harness.paseo,
+        )
+      ).thread;
+      harness.registerAgent({
+        id: liveHuman.agentId,
+        workspaceId: "ws_1",
+        cwd: "/tmp/ws_1",
+        title: "Live Human Agent",
+        status: "idle",
+        labels: {},
+        metadata: {},
+        pendingPermissions: [],
+      });
+      harness.registerAgent({
+        id: "ag_worker_pre_idle_orphan",
+        workspaceId: "ws_1",
+        cwd: "/tmp/ws_1",
+        title: "Pre-restart Idle Worker",
+        status: "idle",
+        labels: {},
+        metadata: {},
+        pendingPermissions: [],
+      });
+      const dspLivePreIdle = memoryStore.createBotDispatch({
+        sourceBotId: orphanBot.id,
+        sourceThreadId: liveHuman.threadId,
+        targetAgentId: "ag_worker_pre_idle_orphan",
+        workspaceId: "ws_1",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Finished before restart",
+        createdAt: "2026-12-20T13:10:00.000Z",
+      });
+
+      // 4. notifyOnComplete=false orphan -> silent convergence
+      const dspSilentFlag = memoryStore.createBotDispatch({
+        sourceBotId: orphanBot.id,
+        sourceThreadId: liveHuman.threadId,
+        targetAgentId: "ag_worker_no_notify",
+        workspaceId: "ws_1",
+        action: "create",
+        notifyOnComplete: false,
+        promptPreview: "No notify",
+        createdAt: "2026-12-20T13:20:00.000Z",
+      });
+
+      // 5a. Transient refresh error on target -> skipped (remains running)
+      const dspTargetUncertain = memoryStore.createBotDispatch({
+        sourceBotId: orphanBot.id,
+        sourceThreadId: liveHuman.threadId,
+        targetAgentId: "ag_target_uncertain",
+        workspaceId: "ws_1",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Target refresh timeout",
+        createdAt: "2026-12-20T13:25:00.000Z",
+      });
+
+      // 5b. Transient refresh error on source agent -> skipped (wakeup NOT silently discarded)
+      const srcUncertainHuman = (
+        await runtime.createThread(
+          { botId: orphanBot.id, actorMemberId: "jerry", title: "Source Uncertain" },
+          harness.paseo,
+        )
+      ).thread;
+      const dspSourceUncertain = memoryStore.createBotDispatch({
+        sourceBotId: orphanBot.id,
+        sourceThreadId: srcUncertainHuman.threadId,
+        targetAgentId: "ag_dead_for_uncertain_src",
+        workspaceId: "ws_1",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Source refresh timeout",
+        createdAt: "2026-12-20T13:26:00.000Z",
+      });
+
+      // 6. Multiple dispatches sharing the same targetAgentId -> exact dispatchId closes ONLY one
+      const sharedTargetId = "ag_shared_target_multi";
+      const dspSharedKeep = memoryStore.createBotDispatch({
+        sourceBotId: orphanBot.id,
+        sourceThreadId: liveHuman.threadId,
+        targetAgentId: sharedTargetId,
+        workspaceId: "ws_1",
+        action: "send",
+        notifyOnComplete: true,
+        promptPreview: "Keep this dispatch running",
+        createdAt: "2026-12-20T13:30:00.000Z",
+      });
+      const dspSharedClose = memoryStore.createBotDispatch({
+        sourceBotId: orphanBot.id,
+        sourceThreadId: archHuman.threadId,
+        targetAgentId: sharedTargetId,
+        workspaceId: "ws_1",
+        action: "send",
+        notifyOnComplete: true,
+        promptPreview: "Close only this dispatch",
+        createdAt: "2026-12-20T13:31:00.000Z",
+      });
+
+      // Wrap Paseo to omit certain agents from list and throw exact error strings on refresh
+      const wrappedPaseo = {
+        ...harness.paseo,
+        agents: {
+          ...harness.paseo.agents,
+          list: async (input?: unknown) => {
+            const base = (await harness.paseo.agents.list(input as never)) as unknown as {
+              entries: Array<{ agent?: { id?: string }; id?: string }>;
+              pageInfo: unknown;
+            };
+            return {
+              ...base,
+              entries: base.entries.filter(
+                (e) => (e.agent?.id ?? e.id) !== srcUncertainHuman.agentId,
+              ),
+            };
+          },
+          ref: (agentId: string) => {
+            if (agentId === "a4ac9bcc") {
+              return {
+                refresh: async () => {
+                  throw new Error("No matching agent for a4ac9bcc");
+                },
+              };
+            }
+            if (agentId === "ag_target_uncertain" || agentId === srcUncertainHuman.agentId) {
+              return {
+                refresh: async () => {
+                  throw new Error("ECONNRESET transient socket error");
+                },
+              };
+            }
+            return harness.paseo.agents.ref(agentId);
+          },
+        },
+      } as unknown as PluginHookContext["paseo"];
+
+      // First verify exact dispatchId close leaves sibling untouched
+      await runtime.handleDispatchedAgentClosedOrArchived(
+        sharedTargetId,
+        wrappedPaseo,
+        sweepNowMs,
+        {
+          dispatchId: dspSharedClose.dispatchId,
+        },
+      );
+      expect(memoryStore.getBotDispatch(dspSharedClose.dispatchId)?.status).toBe("closed");
+      expect(memoryStore.getBotDispatch(dspSharedKeep.dispatchId)?.status).toBe("running");
+
+      // Now sweep with ZERO running delegations via sweepActiveDelegations
+      expect(memoryStore.listAllActiveDelegations(200)).toEqual([]);
+      const res = await localCoord.sweepActiveDelegations(wrappedPaseo, sweepNowMs);
+      expect(res.swept).toBe(0);
+      expect(res.settled).toBe(0);
+      expect(res.recoveredOrphanDispatches).toBe(6);
+      expect(res.recoveredDispatches).toBe(6);
+
+      // Verify outcomes
+      expect(memoryStore.getBotDispatch(dspDelOrphan.dispatchId)?.status).toBe("closed");
+      expect(memoryStore.getBotDispatch(dspDelOrphan.dispatchId)?.callbackDelivered).toBe(true);
+      expect(
+        memoryStore
+          .listTaskLinks(taskForDelOrphan.taskId)
+          .find((l) => l.targetId === dspDelOrphan.dispatchId)?.lastTerminalAt,
+      ).toBe(sweepNowIso);
+
+      expect(memoryStore.getBotDispatch(dspShortMissing.dispatchId)?.status).toBe("closed");
+      expect(memoryStore.getBotDispatch(dspShortMissing.dispatchId)?.callbackDelivered).toBe(true);
+      expect(memoryStore.getBotDispatch(dspShortMatch.dispatchId)?.status).toBe("closed");
+      expect(memoryStore.getBotDispatch(dspShortMatch.dispatchId)?.callbackDelivered).toBe(true);
+
+      expect(memoryStore.getBotDispatch(dspSilentFlag.dispatchId)?.status).toBe("closed");
+      expect(memoryStore.getBotDispatch(dspSilentFlag.dispatchId)?.callbackDelivered).toBe(true);
+
+      // Live human thread woke up once for pre-restart idle worker & closed shared target
+      expect(memoryStore.getBotDispatch(dspLivePreIdle.dispatchId)?.status).toBe("completed");
+      expect(memoryStore.getBotDispatch(dspLivePreIdle.dispatchId)?.callbackDelivered).toBe(true);
+      expect(memoryStore.getBotDispatch(dspSharedKeep.dispatchId)?.status).toBe("closed");
+      expect(memoryStore.getBotDispatch(dspSharedKeep.dispatchId)?.callbackDelivered).toBe(true);
+
+      // Uncertain target and source stayed running (no false close, no discarded wakeup)
+      expect(memoryStore.getBotDispatch(dspTargetUncertain.dispatchId)?.status).toBe("running");
+      expect(memoryStore.getBotDispatch(dspSourceUncertain.dispatchId)?.status).toBe("running");
+
+      // Zero noise to Primary, zero failed trigger runs for silent orphans, zero wakeup to settled delegation/archived human
+      expect(harness.sentMessages.filter((m) => m.agentId === primaryThread.agentId)).toEqual([]);
+      expect(harness.sentMessages.filter((m) => m.agentId === delThreadOpen.agentId)).toEqual([]);
+      expect(harness.sentMessages.filter((m) => m.agentId === archHuman.agentId)).toEqual([]);
+      expect(
+        harness.sentMessages.filter(
+          (m) => m.agentId === liveHuman.agentId && m.text.includes(dspLivePreIdle.dispatchId),
+        ),
+      ).toHaveLength(1);
+      expect(
+        harness.sentMessages.filter(
+          (m) => m.agentId === liveHuman.agentId && m.text.includes(dspSharedKeep.dispatchId),
+        ),
+      ).toHaveLength(1);
+      const triggerRuns = memoryStore.listTriggerRuns(orphanBot.id, 50);
+      expect(
+        triggerRuns.some(
+          (r) =>
+            (r.triggerId === `dispatch:${dspDelOrphan.dispatchId}` ||
+              r.triggerId === `dispatch:${dspShortMissing.dispatchId}` ||
+              r.triggerId === `dispatch:${dspShortMatch.dispatchId}` ||
+              r.triggerId === `dispatch:${dspSilentFlag.dispatchId}`) &&
+            r.status === "failed",
+        ),
+      ).toBe(false);
+
+      // Verify standalone scheduler.tick sweeps orphans even without BotDelegationCoordinator
+      const dspSchedulerOrphan = memoryStore.createBotDispatch({
+        sourceBotId: orphanBot.id,
+        sourceThreadId: archHuman.threadId,
+        targetAgentId: "ag_scheduler_orphan_missing",
+        workspaceId: "ws_1",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Scheduler sweep orphan",
+        createdAt: "2026-12-20T13:40:00.000Z",
+      });
+      await scheduler.tick(wrappedPaseo, sweepNowMs + 60_000);
+      expect(memoryStore.getBotDispatch(dspSchedulerOrphan.dispatchId)?.status).toBe("closed");
+      expect(memoryStore.getBotDispatch(dspSchedulerOrphan.dispatchId)?.callbackDelivered).toBe(
+        true,
+      );
+
+      // Verify zero duplicate sweep when onTick already ran sweepActiveDelegations at the same nowMs
+      const countBeforeDedupTick = runtime.getOrphanSweepCount();
+      const dedupScheduler = new BotScheduler({
+        botStore,
+        memoryStore,
+        botRuntime: runtime,
+        getHostId: () => "m4",
+        onTick: async (paseo, tickNowMs) => {
+          await localCoord.sweepActiveDelegations(paseo, tickNowMs);
+        },
+      });
+      try {
+        await dedupScheduler.tick(wrappedPaseo, sweepNowMs + 120_000);
+        expect(runtime.getOrphanSweepCount() - countBeforeDedupTick).toBe(1);
+      } finally {
+        dedupScheduler.dispose();
+      }
+    } finally {
+      localCoord.dispose();
+    }
+  });
 });

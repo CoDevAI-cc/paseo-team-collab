@@ -438,11 +438,11 @@ describe("BotStore and BotMemoryStore", () => {
 
       reopened.close();
 
-      // Verify PRAGMA user_version = 10 (Phase 1 primary thread unique constraint + Phase 2 task schema + PR #41 schedule settlement columns + PR #43 reconcile cols + PR #44 human auto-archive index + v10 delegation callback retry columns)
+      // Verify PRAGMA user_version = 11 (Phase 1 primary thread unique constraint + Phase 2 task schema + PR #41 schedule settlement columns + PR #43 reconcile cols + PR #44 human auto-archive index + v10 delegation callback retry columns + v11 trigger cooldown_key column)
       const checkVerDb = new DatabaseSync(path.join(m2Store.botsRootDir, "bots.sqlite"));
       expect(
         (checkVerDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(10);
+      ).toBe(11);
       const triggerRunCols = (
         checkVerDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -558,7 +558,7 @@ describe("BotStore and BotMemoryStore", () => {
       const afterDb = new DatabaseSync(path.join(crashStore.botsRootDir, "bots.sqlite"));
       expect(
         (afterDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(10);
+      ).toBe(11);
       afterDb.close();
     } finally {
       fs.rmSync(crashDir, { recursive: true, force: true });
@@ -644,7 +644,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(10);
+      ).toBe(11);
       expect(() =>
         verifyDb
           .prepare(
@@ -920,7 +920,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(10);
+      ).toBe(11);
       const taskCols = (
         verifyDb.prepare(`PRAGMA table_info(bot_tasks)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -1054,7 +1054,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(dbPath);
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(10);
+      ).toBe(11);
       const taskCols = (
         verifyDb.prepare(`PRAGMA table_info(bot_tasks)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -1128,7 +1128,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verDb = new DatabaseSync(path.join(dbPath));
       expect(
         (verDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(10);
+      ).toBe(11);
       verDb.close();
 
       mem.recordTriggerRun({
@@ -1265,7 +1265,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(10);
+      ).toBe(11);
       const indexes = (
         checkDb
           .prepare(
@@ -1434,7 +1434,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(10);
+      ).toBe(11);
       const indexes = (
         checkDb
           .prepare(
@@ -1803,7 +1803,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(10);
+      ).toBe(11);
       const delCols = (
         checkDb.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -1824,6 +1824,93 @@ describe("BotStore and BotMemoryStore", () => {
           .all() as Array<{ name: string }>
       ).map((r) => r.name);
       expect(dspIndexes).toContain("idx_bot_dispatches_source_thread");
+      expect(dspIndexes).toContain("idx_bot_dispatches_running");
+      checkDb.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("migrates v10 bots.sqlite cleanly to v11 with cooldown_key, idx_bot_trigger_runs_cooldown, and idx_bot_dispatches_running", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-mem-v10-v11-"));
+    try {
+      const s = new BotStore({ dataDir: dir });
+      fs.mkdirSync(s.botsRootDir, { recursive: true });
+      const dbPath = path.join(s.botsRootDir, "bots.sqlite");
+      const raw = new DatabaseSync(dbPath);
+      raw.exec(`
+        CREATE TABLE bot_trigger_runs (
+          run_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          source TEXT NOT NULL,
+          trigger_id TEXT,
+          status TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          delivery TEXT,
+          fallback_reason TEXT,
+          task_id TEXT,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO bot_trigger_runs (
+          run_id, bot_id, source, trigger_id, status, summary, created_at
+        ) VALUES (
+          'run_v10_keep', 'b1', 'event', 'sub_pr', 'queued', 'Legacy v10 event', '2026-12-20T00:00:00.000Z'
+        );
+        CREATE TABLE bot_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          source_bot_id TEXT NOT NULL,
+          source_thread_id TEXT,
+          target_agent_id TEXT NOT NULL,
+          workspace_id TEXT,
+          action TEXT NOT NULL,
+          status TEXT NOT NULL,
+          notify_on_complete INTEGER NOT NULL DEFAULT 1,
+          callback_delivered INTEGER NOT NULL DEFAULT 0,
+          prompt_preview TEXT NOT NULL DEFAULT '',
+          result_summary TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        PRAGMA user_version = 10;
+      `);
+      raw.close();
+
+      const mem = new BotMemoryStore(s);
+      const runs = mem.listTriggerRuns("b1", 10);
+      expect(runs).toHaveLength(1);
+      expect(runs[0]?.runId).toBe("run_v10_keep");
+      expect(runs[0]?.triggerId).toBe("sub_pr");
+      expect(mem.getLastTriggerRunAtForCooldown("b1", "sub_pr", null)).toBe(
+        "2026-12-20T00:00:00.000Z",
+      );
+      expect(mem.getLastTriggerRunAtForCooldown("b1", "sub_pr", "ws:ws_1")).toBeNull();
+      mem.close();
+
+      const checkDb = new DatabaseSync(dbPath);
+      expect(
+        (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
+      ).toBe(11);
+      const trigCols = (
+        checkDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(trigCols).toContain("cooldown_key");
+      const trigIndexes = (
+        checkDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'bot_trigger_runs'`,
+          )
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      expect(trigIndexes).toContain("idx_bot_trigger_runs_cooldown");
+      const dspIndexes = (
+        checkDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'bot_dispatches'`,
+          )
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      expect(dspIndexes).toContain("idx_bot_dispatches_running");
       checkDb.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

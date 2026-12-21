@@ -314,6 +314,223 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(sentPrompts).toHaveLength(2);
   });
 
+  it("deduplicates eventCooldownSec per event entity (PR URL normalization, workspace/agent/null fallback, >200 char compaction) without splitting triggerId", async () => {
+    const sentPrompts: string[] = [];
+    const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => ({ id: "ag_cd_entity" }),
+        ref: () => ({
+          send: async (text: string) => {
+            sentPrompts.push(text);
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const botId = "entity-cooldown-bot";
+    await runtime.createBot(
+      {
+        id: botId,
+        name: "Entity Cooldown Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        guardrails: {
+          dailyBudgetUsd: 0,
+          maxAutoRunsPerHour: 20,
+          eventCooldownSec: 120,
+          writePolicy: "auto",
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce",
+        },
+        eventSubscriptions: [
+          {
+            id: "pr-watch",
+            eventKind: "turn.pr_created",
+            promptTemplate: "Review {summary}",
+            enabled: true,
+          },
+          {
+            id: "fail-watch",
+            eventKind: "turn.failed",
+            promptTemplate: "Investigate {summary}",
+            enabled: true,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+
+    const t0 = Date.parse("2026-12-21T12:00:00.000Z");
+
+    // 1. Distinct PR URLs within 120s (via prUrl and summary-only) both queue
+    const pr1 = await scheduler.handlePluginEvent(
+      {
+        kind: "turn.pr_created",
+        hostId: "m4",
+        workspaceId: "ws_pr",
+        prUrl: "https://git.acme.example/team/repo/pulls/101",
+        summary: "Created PR #101",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0,
+    );
+    const pr2 = await scheduler.handlePluginEvent(
+      {
+        kind: "turn.pr_created",
+        hostId: "m4",
+        workspaceId: "ws_pr",
+        summary: "Opened https://git.acme.example/team/repo/pulls/102).",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0 + 5_000,
+    );
+    expect(pr1[0]?.status).toBe("queued");
+    expect(pr2[0]?.status).toBe("queued");
+
+    // 2. Same PR URL variants (uppercase host, trailing slash, ?query/#hash, trailing punct) hit cooldown
+    const pr1Variant = await scheduler.handlePluginEvent(
+      {
+        kind: "turn.pr_created",
+        hostId: "m4",
+        workspaceId: "ws_pr_other",
+        summary: "Dup https://GIT.ACME.EXAMPLE/team/repo/pulls/101/?tab=files#diff;",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0 + 30_000,
+    );
+    expect(pr1Variant[0]?.status).toBe("skipped_cooldown");
+
+    // 3. Same PR URL after 120s queues again
+    const pr1After = await scheduler.handlePluginEvent(
+      {
+        kind: "turn.pr_created",
+        hostId: "m4",
+        workspaceId: "ws_pr",
+        prUrl: "https://git.acme.example/team/repo/pulls/101",
+        summary: "Re-opened PR #101",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0 + 125_000,
+    );
+    expect(pr1After[0]?.status).toBe("queued");
+
+    // 4. turn.failed: distinct workspaceIds do not block; same workspaceId (omitting agentId) hits cooldown
+    const fWsA1 = await scheduler.handlePluginEvent(
+      {
+        kind: "turn.failed",
+        hostId: "m4",
+        workspaceId: "ws_a",
+        agentId: "ag_1",
+        summary: "Fail A1",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0,
+    );
+    const fWsB1 = await scheduler.handlePluginEvent(
+      {
+        kind: "turn.failed",
+        hostId: "m4",
+        workspaceId: "ws_b",
+        agentId: "ag_2",
+        summary: "Fail B1",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0 + 1_000,
+    );
+    const fWsA2 = await scheduler.handlePluginEvent(
+      {
+        kind: "turn.failed",
+        hostId: "m4",
+        workspaceId: "ws_a",
+        summary: "Fail A2 without agentId",
+        isBotOrigin: false,
+      },
+      mockPaseo,
+      t0 + 2_000,
+    );
+    expect(fWsA1[0]?.status).toBe("queued");
+    expect(fWsB1[0]?.status).toBe("queued");
+    expect(fWsA2[0]?.status).toBe("skipped_cooldown");
+
+    // 5. Without workspaceId -> deduplicates by agentId
+    const fAg1 = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", agentId: "ag_only", summary: "Ag 1" },
+      mockPaseo,
+      t0,
+    );
+    const fAg2 = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", agentId: "ag_other", summary: "Ag other" },
+      mockPaseo,
+      t0 + 1_000,
+    );
+    const fAg1Dup = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", agentId: "ag_only", summary: "Ag 1 dup" },
+      mockPaseo,
+      t0 + 2_000,
+    );
+    expect(fAg1[0]?.status).toBe("queued");
+    expect(fAg2[0]?.status).toBe("queued");
+    expect(fAg1Dup[0]?.status).toBe("skipped_cooldown");
+
+    // 6. No entity fields -> subscription-level cooldown (cooldown_key IS NULL)
+    const fNull1 = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", summary: "Bare 1" },
+      mockPaseo,
+      t0,
+    );
+    const fNull2 = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", summary: "Bare 2" },
+      mockPaseo,
+      t0 + 2_000,
+    );
+    expect(fNull1[0]?.status).toBe("queued");
+    expect(fNull2[0]?.status).toBe("skipped_cooldown");
+
+    // 7. Over 200-char entity key compacts deterministically via :sha256:
+    const longId = "x".repeat(250);
+    const fLong1 = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", entityKey: longId, summary: "Long 1" },
+      mockPaseo,
+      t0,
+    );
+    const fLong2 = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", entityKey: longId, summary: "Long 2" },
+      mockPaseo,
+      t0 + 2_000,
+    );
+    const fLongDiff = await scheduler.handlePluginEvent(
+      { kind: "turn.failed", hostId: "m4", entityKey: `${longId}y`, summary: "Long diff" },
+      mockPaseo,
+      t0 + 3_000,
+    );
+    expect(fLong1[0]?.status).toBe("queued");
+    expect(fLong2[0]?.status).toBe("skipped_cooldown");
+    expect(fLongDiff[0]?.status).toBe("queued");
+
+    // 8. triggerId remains strictly sub.id so Bot Graph nodes never split
+    const allRuns = memoryStore.listTriggerRuns(botId, 50);
+    expect(allRuns.every((r) => r.triggerId === "pr-watch" || r.triggerId === "fail-watch")).toBe(
+      true,
+    );
+  });
+
   it("enforces daily USD budget and hourly auto-run circuit breakers with manual resume", async () => {
     await runtime.createBot(
       {
@@ -430,6 +647,254 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(brainAfter.guardrailStatus?.pausedByGuardrail).toBe(true);
     expect(brainAfter.guardrailStatus?.dailySpentUsd).toBeCloseTo(1.35, 2);
     expect(brainAfter.recentRuns.some((r) => r.status === "blocked_budget")).toBe(true);
+  });
+
+  it("decouples dispatch callbacks from maxAutoRunsPerHour while keeping budget and paused guardrails enforced", async () => {
+    const sentMessages: Array<{ agentId: string; text: string }> = [];
+    const unavailableReasons: Array<{ dispatchId: string; reason: string }> = [];
+    const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => ({ id: "ag_cb_primary" }),
+        list: async () => ({ entries: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            sentMessages.push({ agentId, text });
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+          refresh: async () => ({
+            agent: { id: agentId, status: "idle", archivedAt: null },
+          }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const botId = "cb-decouple-bot";
+    await runtime.createBot(
+      {
+        id: botId,
+        name: "Callback Decouple Bot",
+        templateId: "conductor",
+        scope: "personal",
+        actorMemberId: "jerry",
+        guardrails: {
+          dailyBudgetUsd: 1.0,
+          maxAutoRunsPerHour: 2,
+          eventCooldownSec: 0,
+          writePolicy: "auto",
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce",
+        },
+        eventSubscriptions: [
+          {
+            id: "normal-fail-watch",
+            eventKind: "turn.failed",
+            promptTemplate: "Analyze: {summary}",
+            enabled: true,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+    const primaryThread = memoryStore.listThreads(botId)[0]!;
+    runtime.setDispatchWakeupHooks({
+      onUnavailable: (dispatch, reason) => {
+        unavailableReasons.push({ dispatchId: dispatch.dispatchId, reason });
+      },
+    });
+
+    try {
+      const t0 = Date.parse("2026-12-21T10:00:00.000Z");
+      const oneHourAgoIso = new Date(t0 - 3_600_000).toISOString();
+
+      // A. Delivering > maxAutoRunsPerHour consecutive dispatch callbacks (turn-after & closed/archived)
+      //    keeps countAutoRunsSince at 0, does not pause bot, delivers every callback, and never calls onUnavailable.
+      for (let i = 1; i <= 3; i += 1) {
+        const dsp = memoryStore.createBotDispatch({
+          sourceBotId: botId,
+          sourceThreadId: primaryThread.threadId,
+          targetAgentId: `ag_cb_worker_${i}`,
+          workspaceId: "ws_cb",
+          action: "create",
+          notifyOnComplete: true,
+          promptPreview: `Task ${i}`,
+          createdAt: new Date(t0 + i * 1000).toISOString(),
+        });
+        if (i < 3) {
+          await runtime.handleDispatchedAgentTurnAfter({
+            agentId: dsp.targetAgentId,
+            workspaceId: "ws_cb",
+            outcomeKind: "completed",
+            stopKind: "completed",
+            asksUser: false,
+            resultSummary: `Done ${i}`,
+            paseo: mockPaseo,
+            nowMs: t0 + i * 1000 + 500,
+          });
+        } else {
+          await runtime.handleDispatchedAgentClosedOrArchived(
+            dsp.targetAgentId,
+            mockPaseo,
+            t0 + i * 1000 + 500,
+          );
+        }
+      }
+
+      expect(memoryStore.countAutoRunsSince(botId, oneHourAgoIso)).toBe(0);
+      expect(botStore.getBot(botId)?.guardrails.pausedByGuardrail).toBe(false);
+      expect(sentMessages).toHaveLength(3);
+      expect(unavailableReasons).toEqual([]);
+      expect(
+        memoryStore
+          .listTriggerRuns(botId, 20)
+          .filter((r) => r.triggerId?.startsWith("dispatch:") && r.status === "queued"),
+      ).toHaveLength(3);
+
+      // B. When regular events have already consumed maxAutoRunsPerHour (= 2) without pausing,
+      //    dispatch callbacks still deliver without tripping pausedByGuardrail.
+      const ev1 = await scheduler.handlePluginEvent(
+        { kind: "turn.failed", hostId: "m4", summary: "Err 1" },
+        mockPaseo,
+        t0 + 10_000,
+      );
+      const ev2 = await scheduler.handlePluginEvent(
+        { kind: "turn.failed", hostId: "m4", summary: "Err 2" },
+        mockPaseo,
+        t0 + 11_000,
+      );
+      expect(ev1[0]?.status).toBe("queued");
+      expect(ev2[0]?.status).toBe("queued");
+      expect(memoryStore.countAutoRunsSince(botId, oneHourAgoIso)).toBe(2);
+      expect(botStore.getBot(botId)?.guardrails.pausedByGuardrail).toBe(false);
+
+      const dspAtCap = memoryStore.createBotDispatch({
+        sourceBotId: botId,
+        sourceThreadId: primaryThread.threadId,
+        targetAgentId: "ag_cb_worker_at_cap",
+        workspaceId: "ws_cb",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Task at cap",
+        createdAt: new Date(t0 + 12_000).toISOString(),
+      });
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: dspAtCap.targetAgentId,
+        workspaceId: "ws_cb",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: "Completed at cap",
+        paseo: mockPaseo,
+        nowMs: t0 + 12_500,
+      });
+      expect(memoryStore.countAutoRunsSince(botId, oneHourAgoIso)).toBe(2);
+      expect(botStore.getBot(botId)?.guardrails.pausedByGuardrail).toBe(false);
+      expect(
+        sentMessages.some(
+          (m) => m.agentId === primaryThread.agentId && m.text.includes(dspAtCap.dispatchId),
+        ),
+      ).toBe(true);
+      expect(unavailableReasons).toEqual([]);
+
+      // C. Exceeding dailyBudgetUsd still blocks dispatch callback with blocked_budget + onUnavailable
+      usageLedger.recordTurnEnd({
+        agentId: primaryThread.agentId,
+        turnId: "turn_cb_budget_over",
+        finishedAt: new Date(t0 + 15_000),
+        owner: {
+          kind: "member",
+          id: "jerry",
+          name: "Jerry",
+          email: "jerry@acme.example",
+          assignedAt: new Date(t0).toISOString(),
+        },
+        workspaceId: `bot:${botId}`,
+        provider: "claude",
+        model: "claude-opus-4-5",
+        currentUsage: { totalCostUsd: 1.5, inputTokens: 1000, outputTokens: 500 },
+        outcome: "completed",
+      });
+      const dspBudget = memoryStore.createBotDispatch({
+        sourceBotId: botId,
+        sourceThreadId: primaryThread.threadId,
+        targetAgentId: "ag_cb_worker_budget",
+        workspaceId: "ws_cb",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Task over budget",
+        createdAt: new Date(t0 + 16_000).toISOString(),
+      });
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: dspBudget.targetAgentId,
+        workspaceId: "ws_cb",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: "Should be blocked by budget",
+        paseo: mockPaseo,
+        nowMs: t0 + 16_500,
+      });
+      expect(botStore.getBot(botId)?.guardrails.pausedByGuardrail).toBe(true);
+      expect(
+        memoryStore
+          .listTriggerRuns(botId, 20)
+          .some(
+            (r) =>
+              r.triggerId === `dispatch:${dspBudget.dispatchId}` && r.status === "blocked_budget",
+          ),
+      ).toBe(true);
+      expect(unavailableReasons).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            dispatchId: dspBudget.dispatchId,
+            reason: expect.stringMatching(/budget/i),
+          }),
+        ]),
+      );
+
+      // D. Already pausedByGuardrail still blocks dispatch callback (closed/archived path) with blocked_paused + onUnavailable
+      const dspPaused = memoryStore.createBotDispatch({
+        sourceBotId: botId,
+        sourceThreadId: primaryThread.threadId,
+        targetAgentId: "ag_cb_worker_paused",
+        workspaceId: "ws_cb",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Task while paused",
+        createdAt: new Date(t0 + 17_000).toISOString(),
+      });
+      await runtime.handleDispatchedAgentClosedOrArchived(
+        dspPaused.targetAgentId,
+        mockPaseo,
+        t0 + 17_500,
+      );
+      expect(
+        memoryStore
+          .listTriggerRuns(botId, 20)
+          .some(
+            (r) =>
+              r.triggerId === `dispatch:${dspPaused.dispatchId}` && r.status === "blocked_paused",
+          ),
+      ).toBe(true);
+      expect(unavailableReasons).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            dispatchId: dspPaused.dispatchId,
+            reason: expect.stringMatching(/paused/i),
+          }),
+        ]),
+      );
+    } finally {
+      runtime.setDispatchWakeupHooks(null);
+    }
   });
 
   it("isolates dedicated scheduled checks from primary user thread while honoring threadMode='primary'", async () => {
@@ -1617,16 +2082,16 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(sentPrompts).toEqual([]);
     botStore.upsertBot(origBot);
 
-    // Bot busy via backgroundWorkCount > 0 -> silent skip
-    liveAgents.set(primaryThread.agentId, {
-      ...liveAgents.get(primaryThread.agentId)!,
+    // Target thread busy via backgroundWorkCount > 0 -> silent skip
+    liveAgents.set(secondaryThread.agentId, {
+      ...liveAgents.get(secondaryThread.agentId)!,
       backgroundWork: { count: 1 },
     });
     taskService.invalidateLiveAgentCache();
     expect(await reconcileScheduler.tick(reconcilePaseo, tAfter11m)).toEqual([]);
     expect(sentPrompts).toEqual([]);
-    liveAgents.set(primaryThread.agentId, {
-      ...liveAgents.get(primaryThread.agentId)!,
+    liveAgents.set(secondaryThread.agentId, {
+      ...liveAgents.get(secondaryThread.agentId)!,
       backgroundWork: { count: 0 },
     });
 
@@ -1641,9 +2106,19 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(sentPrompts).toEqual([]);
     memoryStore.clearThreadTurnStop(secondaryThread.threadId, tTerminalIso);
 
-    // Eligible tick: batches BOTH eligible tasks into ONE reminder on secondaryThread
+    // Another thread on the same bot being busy (backgroundWorkCount > 0 / running) does NOT block idle secondaryThread
+    liveAgents.set(primaryThread.agentId, {
+      ...liveAgents.get(primaryThread.agentId)!,
+      status: "running",
+      backgroundWork: { count: 1 },
+    });
     taskService.invalidateLiveAgentCache();
     const firstRuns = await reconcileScheduler.tick(reconcilePaseo, tAfter11m);
+    liveAgents.set(primaryThread.agentId, {
+      ...liveAgents.get(primaryThread.agentId)!,
+      status: "idle",
+      backgroundWork: { count: 0 },
+    });
     expect(firstRuns).toHaveLength(1);
     expect(firstRuns[0]?.status).toBe("queued");
     expect(sentPrompts).toHaveLength(1);
@@ -1747,6 +2222,404 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
 
     restartedScheduler.dispose();
     restartedMemory.close();
+  });
+
+  it("reconciles up to 3 idle threads per bot per tick while skipping busy thread, sends one-shot needs_review reminders, and skips only the woken dedicated schedule thread", async () => {
+    const liveAgents = new Map<
+      string,
+      {
+        id: string;
+        status: string;
+        updatedAt?: string;
+        pendingPermissions?: unknown[];
+        waitingOn?: number;
+        localWaitingOn?: number;
+        backgroundWork?: { count: number };
+      }
+    >();
+    const sentMessages: Array<{ agentId: string; text: string }> = [];
+    let seq = 0;
+    const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => {
+          seq += 1;
+          const id = `ag_mt_rec_${seq}`;
+          liveAgents.set(id, {
+            id,
+            status: "idle",
+            pendingPermissions: [],
+            waitingOn: 0,
+            localWaitingOn: 0,
+            backgroundWork: { count: 0 },
+          });
+          return { id };
+        },
+        list: async () => ({
+          entries: Array.from(liveAgents.values()).map((a) => ({ agent: a })),
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: (id: string) => ({
+          current: () => liveAgents.get(id) ?? null,
+          send: async (text: string) => {
+            sentMessages.push({ agentId: id, text });
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+          refresh: async () => ({ agent: liveAgents.get(id) ?? null }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      getPaseo: () => null,
+    });
+    let mtScheduler: BotScheduler;
+    const mtRuntime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      usageLedger,
+      botNotifier,
+      getScheduler: () => mtScheduler,
+    });
+    mtScheduler = new BotScheduler({
+      botStore,
+      memoryStore,
+      botRuntime: mtRuntime,
+      botTaskService: taskService,
+      usageLedger,
+      botNotifier,
+      getHostId: () => "m4",
+    });
+
+    try {
+      const botId = "mt-reconcile-bot";
+      await mtRuntime.createBot(
+        {
+          id: botId,
+          name: "Multi-Thread Reconcile Bot",
+          templateId: "ops",
+          scope: "team",
+          actorMemberId: "jerry",
+          guardrails: {
+            dailyBudgetUsd: 0,
+            maxAutoRunsPerHour: 20,
+            eventCooldownSec: 0,
+            writePolicy: "auto",
+            allowedProjectKeys: [],
+            pausedByGuardrail: false,
+            taskReconcileGraceMinutes: 10,
+            unattendedChildModeGuard: "coerce",
+          },
+        },
+        mockPaseo,
+      );
+
+      const mkThread = (id: string, agentId: string, title: string, isPrimary = false) => {
+        memoryStore.upsertThread({
+          threadId: id,
+          botId,
+          agentId,
+          title,
+          isPrimary,
+          kind: "human",
+          createdByMemberId: "jerry",
+          createdAt: "2026-12-14T09:00:00.000Z",
+          lastActivityAt: "2026-12-14T09:00:00.000Z",
+        });
+        liveAgents.set(agentId, {
+          id: agentId,
+          status: "idle",
+          pendingPermissions: [],
+          waitingOn: 0,
+          localWaitingOn: 0,
+          backgroundWork: { count: 0 },
+        });
+      };
+
+      const thrA = "thr_mt_a";
+      const thrB = "thr_mt_b";
+      const thrC = "thr_mt_c";
+      const thrD = "thr_mt_d";
+      const thrE = "thr_mt_e";
+      mkThread(thrA, "ag_mt_a", "Thread A Busy");
+      mkThread(thrB, "ag_mt_b", "Thread B Needs Review");
+      mkThread(thrC, "ag_mt_c", "Thread C Earliest Pending");
+      mkThread(thrD, "ag_mt_d", "Thread D Second Pending");
+      mkThread(thrE, "ag_mt_e", "Thread E Deferred Pending");
+      liveAgents.get("ag_mt_a")!.status = "running";
+
+      const tBase = Date.parse("2026-12-14T10:00:00.000Z");
+      const mkExecTask = (opts: {
+        title: string;
+        threadId: string;
+        agentId: string;
+        status: "completed" | "failed";
+        terminalIso: string;
+      }) => {
+        const task = memoryStore.createTask({
+          title: opts.title,
+          status: "in_progress",
+          ownerBotId: botId,
+          requesterKind: "member",
+          requesterId: "jerry",
+          sourceThreadId: opts.threadId,
+        });
+        memoryStore.addTaskLink({
+          taskId: task.taskId,
+          kind: "agent",
+          targetId: opts.agentId,
+          relation: "executes",
+          label: opts.title,
+        });
+        memoryStore.markTaskLinksTerminalAt("agent", opts.agentId, opts.terminalIso);
+        liveAgents.set(opts.agentId, {
+          id: opts.agentId,
+          status: "idle",
+          updatedAt: opts.terminalIso,
+          pendingPermissions: [],
+          waitingOn: 0,
+          localWaitingOn: 0,
+        });
+        const dsp = memoryStore.createBotDispatch({
+          sourceBotId: botId,
+          sourceThreadId: opts.threadId,
+          targetAgentId: opts.agentId,
+          workspaceId: "ws_mt",
+          action: "create",
+          notifyOnComplete: false,
+          promptPreview: opts.title,
+          taskId: task.taskId,
+        });
+        memoryStore.updateBotDispatchStatus(dsp.dispatchId, {
+          status: opts.status,
+          completedAt: opts.terminalIso,
+        });
+        return task;
+      };
+
+      mkExecTask({
+        title: "Task on Busy A",
+        threadId: thrA,
+        agentId: "ag_w_mt_a",
+        status: "completed",
+        terminalIso: new Date(tBase).toISOString(),
+      });
+      const taskB = mkExecTask({
+        title: "Failed Task on B",
+        threadId: thrB,
+        agentId: "ag_w_mt_b",
+        status: "failed",
+        terminalIso: new Date(tBase + 3 * 60_000).toISOString(),
+      });
+      const taskC = mkExecTask({
+        title: "Pending Task on C",
+        threadId: thrC,
+        agentId: "ag_w_mt_c",
+        status: "completed",
+        terminalIso: new Date(tBase).toISOString(),
+      });
+      const taskD = mkExecTask({
+        title: "Pending Task on D",
+        threadId: thrD,
+        agentId: "ag_w_mt_d",
+        status: "completed",
+        terminalIso: new Date(tBase + 60_000).toISOString(),
+      });
+      const taskE = mkExecTask({
+        title: "Pending Task on E",
+        threadId: thrE,
+        agentId: "ag_w_mt_e",
+        status: "completed",
+        terminalIso: new Date(tBase + 2 * 60_000).toISOString(),
+      });
+
+      // Inside grace period for B (tBase + 12m is only 9m after B's failure at tBase + 3m):
+      // B must NOT be nudged yet; C, D, E are all >10m past terminal so C, D, E get nudged first.
+      // Wait: test B's grace period in isolation first before tBase + 15m!
+      const tCheckGrace = tBase + 10 * 60_000 + 30_000;
+      // C is at 10.5m (eligible), D at 9.5m (grace), E at 8.5m (grace), B at 7.5m (grace)
+      const graceCheckRuns = await mtScheduler.tick(mockPaseo, tCheckGrace);
+      expect(graceCheckRuns).toHaveLength(1);
+      expect(sentMessages).toHaveLength(1);
+      expect(sentMessages[0]?.agentId).toBe("ag_mt_c");
+      expect(sentMessages[0]?.text).not.toContain("[needs_review: failed/closed]");
+      expect(sentMessages[0]?.text).toContain(taskC.taskId);
+
+      // Re-create a fresh eligible task on C so B/C/D/E all compete at tBase + 20m (max 3 threads per tick: B first because needs_review!)
+      const taskC2 = mkExecTask({
+        title: "Second Pending Task on C",
+        threadId: thrC,
+        agentId: "ag_w_mt_c2",
+        status: "completed",
+        terminalIso: new Date(tBase).toISOString(),
+      });
+      sentMessages.length = 0;
+
+      const tAllEligible = tBase + 20 * 60_000;
+      const tick1Runs = await mtScheduler.tick(mockPaseo, tAllEligible);
+      expect(tick1Runs).toHaveLength(3);
+      expect(sentMessages.map((m) => m.agentId)).toEqual(["ag_mt_b", "ag_mt_c", "ag_mt_d"]);
+      expect(sentMessages[0]?.text).toContain("[Task Reconciliation Reminder]");
+      expect(sentMessages[0]?.text).toContain("[needs_review: failed/closed]");
+      expect(sentMessages[0]?.text).toContain(taskB.taskId);
+      expect(sentMessages[0]?.text).toContain("bot_task_update");
+      expect(sentMessages[1]?.text).toContain(taskC2.taskId);
+      expect(sentMessages[2]?.text).toContain(taskD.taskId);
+      expect(
+        memoryStore
+          .listTaskEvents(taskB.taskId)
+          .some((ev) => ev.detailJson?.includes('"driftState":"needs_review"')),
+      ).toBe(true);
+
+      // Subsequent tick picks up E (deferred) and does NOT re-nudge B/C/D
+      sentMessages.length = 0;
+      const tick2Runs = await mtScheduler.tick(mockPaseo, tAllEligible + 60_000);
+      expect(tick2Runs).toHaveLength(1);
+      expect(sentMessages.map((m) => m.agentId)).toEqual(["ag_mt_e"]);
+      expect(sentMessages[0]?.text).toContain(taskE.taskId);
+
+      // Restart with same SQLite file -> B is still suppressed (same fingerprint)
+      const restartedMemory = new BotMemoryStore(botStore);
+      const restartedTaskService = new BotTaskService({
+        botStore,
+        memoryStore: restartedMemory,
+        getHostId: () => "m4",
+        getRosterMembers: () => [
+          {
+            id: "jerry",
+            name: "Jerry",
+            email: "jerry@acme.example",
+            teams: ["core"],
+            enabled: true,
+          },
+        ],
+        getPaseo: () => null,
+      });
+      let restartedScheduler: BotScheduler;
+      const restartedRuntime = new BotRuntime({
+        botStore,
+        memoryStore: restartedMemory,
+        secretStore,
+        getHostId: () => "m4",
+        getRosterMembers: () => [
+          {
+            id: "jerry",
+            name: "Jerry",
+            email: "jerry@acme.example",
+            teams: ["core"],
+            enabled: true,
+          },
+        ],
+        usageLedger,
+        botNotifier,
+        getScheduler: () => restartedScheduler,
+      });
+      restartedScheduler = new BotScheduler({
+        botStore,
+        memoryStore: restartedMemory,
+        botRuntime: restartedRuntime,
+        botTaskService: restartedTaskService,
+        usageLedger,
+        botNotifier,
+        getHostId: () => "m4",
+      });
+      try {
+        sentMessages.length = 0;
+        expect(await restartedScheduler.tick(mockPaseo, tAllEligible + 120_000)).toEqual([]);
+        expect(sentMessages).toEqual([]);
+
+        // Changing terminal timestamp on B's failed execution changes fingerprint -> reminds once more
+        const tNewFailIso = new Date(tAllEligible + 180_000).toISOString();
+        restartedMemory.markTaskLinksTerminalAt("agent", "ag_w_mt_b", tNewFailIso);
+        restartedTaskService.invalidateLiveAgentCache();
+        const rerunB = await restartedScheduler.tick(mockPaseo, tAllEligible + 14 * 60_000);
+        expect(rerunB).toHaveLength(1);
+        expect(sentMessages.map((m) => m.agentId)).toEqual(["ag_mt_b"]);
+        expect(sentMessages[0]?.text).toContain("[needs_review: failed/closed]");
+      } finally {
+        restartedScheduler.dispose();
+        restartedMemory.close();
+      }
+
+      // Same-tick dedicated schedule waking thread X does NOT block idle thread Y, while skipping X itself
+      const schedBot = botStore.getBot(botId)!;
+      botStore.upsertBot({
+        ...schedBot,
+        schedules: [
+          {
+            id: "ded-check",
+            name: "Ded Check",
+            kind: "interval",
+            intervalMinutes: 5,
+            prompt: "Run dedicated check",
+            threadMode: "dedicated",
+            enabled: true,
+          },
+        ],
+      });
+      const tSchedTick = tAllEligible + 30 * 60_000;
+      const schedTerminalIso = new Date(tSchedTick - 15 * 60_000).toISOString();
+      const targetSched = await mtRuntime.resolveScheduleTargetThread(
+        botStore.getBot(botId)!,
+        botStore.getBot(botId)!.schedules[0]!,
+        mockPaseo,
+      );
+      liveAgents.set(targetSched.thread.agentId, {
+        id: targetSched.thread.agentId,
+        status: "idle",
+        pendingPermissions: [],
+        waitingOn: 0,
+        localWaitingOn: 0,
+        backgroundWork: { count: 0 },
+      });
+      const taskOnSchedX = mkExecTask({
+        title: "Task on Woken Sched X",
+        threadId: targetSched.thread.threadId,
+        agentId: "ag_w_sched_x",
+        status: "completed",
+        terminalIso: schedTerminalIso,
+      });
+      const taskOnIdleY = mkExecTask({
+        title: "Task on Idle Y",
+        threadId: thrE,
+        agentId: "ag_w_idle_y",
+        status: "completed",
+        terminalIso: schedTerminalIso,
+      });
+      sentMessages.length = 0;
+      const mixedRuns = await mtScheduler.tick(mockPaseo, tSchedTick);
+      expect(mixedRuns.some((r) => r.source === "schedule" && r.status === "queued")).toBe(true);
+      expect(
+        sentMessages.some((m) => m.agentId === "ag_mt_e" && m.text.includes(taskOnIdleY.taskId)),
+      ).toBe(true);
+      expect(
+        sentMessages.some(
+          (m) =>
+            m.agentId === targetSched.thread.agentId &&
+            m.text.includes("[Task Reconciliation Reminder]") &&
+            m.text.includes(taskOnSchedX.taskId),
+        ),
+      ).toBe(false);
+    } finally {
+      mtScheduler.dispose();
+    }
   });
 
   it("skips reconciliation for bots woken in the same tick and force-refreshes liveMap bypassing 2s cache", async () => {
