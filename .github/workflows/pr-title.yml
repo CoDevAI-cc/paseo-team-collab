@@ -1,0 +1,51 @@
+name: PR Title
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  validate:
+    name: Validate PR title
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check Conventional Commits PR title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          title = os.environ.get("PR_TITLE", "").strip()
+          errors = []
+          pattern = re.compile(
+              r"^(feat|fix|perf|refactor|test|docs|chore)(\([a-z0-9-]+\))?: "
+              r"(\[[a-z0-9-]+ [0-9]+/[0-9]+\] )?[A-Za-z0-9].*$"
+          )
+          if not pattern.match(title):
+              errors.append(
+                  "Expected `<type>(<scope>): <imperative summary>` "
+                  "(types: feat|fix|perf|refactor|test|docs|chore; optional `[series k/n]` prefix)."
+              )
+          if len(title) > 72:
+              errors.append(f"Title length is {len(title)} chars (max 72).")
+          if re.search(r"[\u4e00-\u9fff]", title):
+              errors.append("Title must be in English (no CJK characters).")
+          if title.endswith("."):
+              errors.append("Title must not end with a period.")
+          if "—" in title:
+              errors.append("Avoid em-dash stuffing in title; keep one focused subject.")
+          if re.search(r"\[P[0-3]\b|hotfix|re-open of #", title, re.IGNORECASE):
+              errors.append("Remove ad-hoc status/process tags (`[P0]`, `Hotfix`, `re-open of #...`) from title.")
+
+          if errors:
+              print(f"Invalid PR title: {title!r}", file=sys.stderr)
+              for err in errors:
+                  print(f"- {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Valid PR title ({len(title)} chars): {title}")
+          PY

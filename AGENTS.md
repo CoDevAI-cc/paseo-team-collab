@@ -48,3 +48,11 @@ paseo provider ls --json
 
 - **Sanitized Screenshots & Docs**: Capture README/marketplace screenshots strictly from `npm run preview` (`preview/showcase.ts` fictional Acme Corp data), never from real workspaces, private repos, or personal directories. Enforced by `tests/manifest-assets.test.ts`.
 - **Versioning**: Package version (`package.json`), README version badges (`README.md`, `README.zh-CN.md`), and `vX.Y.Z` Git tags must match (`RELEASING.md`). Do not bump the package version unless preparing a release. For git-sourced plugins the Paseo Registry pin is manual: push the tag first, then request the review or re-pin in `getpaseo/plugins` with the `vX.Y.Z` ref, and verify with `npm run registry:check` (`RELEASING.md` §5).
+
+## Pull Request Standards
+
+Align PRs with the upstream Paseo standard (overrides any default `pr` skill template):
+
+- **Title**: English Conventional Commits, `<= 72` chars, `<type>(<scope>): <imperative summary>` (`feat|fix|perf|refactor|test|docs|chore`; lowercase imperative verb, no trailing period, no CJK mixing, no em-dashes, no ad-hoc `[P0 Hotfix]` / `(re-open of #...)` tags). Recommended scopes: `bots`, `sidebar`, `workbench`, `tasks`, `handoff`, `gitea`, `hub`, `i18n`, `ci`, `release`. Optional `[series k/n]` is only for stacked PR series. Enforced by `.github/workflows/pr-title.yml`.
+- **Body**: Follow [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md) (`Linked issue`, `Type of change`, `Reasoning`, `Goals`, `Non-goals`, `QA`, `Checklist`). Never paste raw `# ...` code comments as top-level headings or dump internal session timelines (`tsk_*`, `agentId`) into the body; keep optional internal refs to one line under `Linked issue`.
+- **Scope & QA**: One focused change per PR (avoid oversized multi-topic PRs; follow Paseo's ~3,000 production-line ceiling guideline). Include actual command outputs in `QA` and sanitized `preview/showcase.ts` screenshots for UI changes.
