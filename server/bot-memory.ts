@@ -639,6 +639,9 @@ export class BotMemoryStore {
         ON bot_dispatches(target_agent_id, status, created_at ASC);
       CREATE INDEX IF NOT EXISTS idx_bot_dispatches_source_bot
         ON bot_dispatches(source_bot_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_bot_dispatches_running
+        ON bot_dispatches(status, created_at ASC)
+        WHERE status = 'running';
 
       CREATE TABLE IF NOT EXISTS bot_tasks (
         task_id TEXT PRIMARY KEY,
@@ -828,6 +831,9 @@ export class BotMemoryStore {
       CREATE INDEX IF NOT EXISTS idx_bot_dispatches_source_thread
         ON bot_dispatches(source_thread_id, status, created_at ASC)
         WHERE source_thread_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_dispatches_running
+        ON bot_dispatches(status, created_at ASC)
+        WHERE status = 'running';
     `);
 
     const existingTriggerRunCols = new Set(
@@ -2613,6 +2619,20 @@ export class BotMemoryStore {
          ORDER BY created_at ASC, rowid ASC`,
       )
       .all(targetAgentId.trim()) as Record<string, unknown>[];
+    return rows.map((row) => this.mapBotDispatchRow(row));
+  }
+
+  listAllRunningDispatches(limit = 200): BotDispatchRecord[] {
+    if (this.closed) return [];
+    const bounded = Number.isFinite(limit) ? Math.max(1, Math.min(500, Math.floor(limit))) : 200;
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_dispatches
+         WHERE status = 'running'
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT ?`,
+      )
+      .all(bounded) as Record<string, unknown>[];
     return rows.map((row) => this.mapBotDispatchRow(row));
   }
 

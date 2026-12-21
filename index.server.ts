@@ -940,6 +940,7 @@ export default function contribute(
     triageMonitor,
     attributionGuard,
     botNotifier,
+    daemonStartedAtMs,
     getScheduler: () => botScheduler ?? null,
     getPolicies,
     onWorkspaceAssigned: (workspaceId, paseo) => {

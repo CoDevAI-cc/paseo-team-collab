@@ -517,10 +517,21 @@ export class BotScheduler {
 
   async tick(paseo: PaseoApi | null, nowMs: number = Date.now()): Promise<BotTriggerRunRecord[]> {
     if (this.disposed || !paseo) return [];
+    const orphanSweepCountBeforeOnTick = this.botRuntime.getOrphanSweepCount();
     try {
       await this.onTick?.(paseo, nowMs);
     } catch {
       // Ignore optional onTick callback errors
+    }
+    const ranOrphanSweepInOnTick =
+      this.botRuntime.getOrphanSweepCount() !== orphanSweepCountBeforeOnTick &&
+      this.botRuntime.getLastOrphanSweepMs() === nowMs;
+    if (!ranOrphanSweepInOnTick) {
+      try {
+        await this.botRuntime.sweepOrphanRunningDispatches(paseo, nowMs);
+      } catch (err) {
+        console.warn("[TeamCollab] Orphan dispatch sweep failed:", err);
+      }
     }
     const results: BotTriggerRunRecord[] = [...(await this.flushBufferedEvents(paseo, nowMs))];
     const wokenBotIds = new Set<string>();

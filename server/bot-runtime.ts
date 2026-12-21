@@ -18,6 +18,14 @@ import { probeMcpServer, type ProviderMcpServerConfig } from "./bot-mcp-probe.js
 import type { BotNotifier } from "./bot-notifier.js";
 import type { BotScheduler } from "./bot-scheduler.js";
 import { resolveBotSkills } from "./bot-skills.js";
+import {
+  confirmMissingAgentForSweep,
+  isAgentNotFoundError,
+  isIsoBeforeMs,
+  isLiveAgentActive,
+  listLiveAgentsForSweep,
+  type SweepLiveAgentInfo,
+} from "./bot-sweep-helpers.js";
 import { createBotTaskTools } from "./bot-task-tools.js";
 import type { BotTaskService } from "./bot-task-service.js";
 import {
@@ -322,6 +330,7 @@ export interface BotRuntimeOptions {
   attributionGuard?: AttributionGuard;
   botNotifier?: BotNotifier;
   hostSkillRoots?: readonly string[];
+  daemonStartedAtMs?: number;
   getScheduler?: () => BotScheduler | null;
   getPolicies?: () => {
     enforceWorktreeOnCreate: boolean;
@@ -447,11 +456,6 @@ function isUnsupportedActiveTurnBehaviorError(err: unknown): boolean {
     msg.includes("unsupported") ||
     msg.includes("Invalid")
   );
-}
-
-function isAgentNotFoundError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /\b(?:not\s*found|404|does\s+not\s+exist|unknown\s+agent)\b/i.test(msg);
 }
 
 function pickNonEmptyString(...values: unknown[]): string | null {
@@ -637,6 +641,10 @@ export class BotRuntime {
   private readonly activeRunThreadIds = new Set<string>();
   private readonly activeRunAgentIds = new Set<string>();
   private activeRunTargetsHydrated = false;
+  private readonly daemonStartedAtMs: number;
+  private orphanDispatchSweepInFlight = false;
+  private lastOrphanSweepMs = 0;
+  private orphanSweepCount = 0;
   private beforeDeleteBotHook:
     | ((botId: string, paseo: PaseoApi | null | undefined) => void)
     | null = null;
@@ -688,6 +696,7 @@ export class BotRuntime {
     this.attributionGuard = options.attributionGuard;
     this.botNotifier = options.botNotifier;
     this.hostSkillRoots = options.hostSkillRoots;
+    this.daemonStartedAtMs = options.daemonStartedAtMs ?? Date.now();
     this.getScheduler = options.getScheduler;
     this.getPolicies = options.getPolicies;
     this.onWorkspaceAssigned = options.onWorkspaceAssigned;
@@ -4666,12 +4675,25 @@ export class BotRuntime {
     }
   }
 
+  getLastOrphanSweepMs(): number {
+    return this.lastOrphanSweepMs;
+  }
+
+  getOrphanSweepCount(): number {
+    return this.orphanSweepCount;
+  }
+
   async handleDispatchedAgentClosedOrArchived(
     agentId: string,
     paseo: PaseoApi | null | undefined,
     nowMs: number = Date.now(),
+    options?: { dispatchId?: string | null },
   ): Promise<void> {
-    const active = this.memoryStore.listActiveDispatchesByTargetAgentId(agentId);
+    const normalizedDispatchId = options?.dispatchId?.trim() || null;
+    const allActive = this.memoryStore.listActiveDispatchesByTargetAgentId(agentId);
+    const active = normalizedDispatchId
+      ? allActive.filter((d) => d.dispatchId === normalizedDispatchId)
+      : allActive;
     if (active.length === 0) {
       return;
     }
@@ -4779,6 +4801,189 @@ export class BotRuntime {
         });
         await this.dispatchWakeupHooks?.onUnavailable?.(updatedDispatch, errMsg, paseo, nowIso);
       }
+    }
+  }
+
+  async sweepOrphanRunningDispatches(
+    paseo: PaseoApi | null | undefined,
+    nowMs: number = Date.now(),
+    options?: {
+      liveMap?: Map<string, SweepLiveAgentInfo>;
+      excludeDispatchIds?: ReadonlySet<string>;
+      activeDelegationThreadIds?: ReadonlySet<string>;
+      daemonStartedAtMs?: number;
+    },
+  ): Promise<{ scanned: number; recovered: number; silent: number; notified: number }> {
+    if (this.orphanDispatchSweepInFlight || !paseo || (!options?.liveMap && !paseo.agents?.list)) {
+      return { scanned: 0, recovered: 0, silent: 0, notified: 0 };
+    }
+
+    this.orphanDispatchSweepInFlight = true;
+    try {
+      this.lastOrphanSweepMs = nowMs;
+      this.orphanSweepCount += 1;
+
+      const effectiveActiveDelegationThreadIds =
+        options?.activeDelegationThreadIds ??
+        new Set(this.memoryStore.listAllActiveDelegations(200).map((d) => d.botThreadId));
+      const allRunning = this.memoryStore.listAllRunningDispatches(200);
+      const candidates = allRunning.filter((dsp) => {
+        if (options?.excludeDispatchIds?.has(dsp.dispatchId)) {
+          return false;
+        }
+        if (dsp.sourceThreadId && effectiveActiveDelegationThreadIds.has(dsp.sourceThreadId)) {
+          return false;
+        }
+        return true;
+      });
+      if (candidates.length === 0) {
+        return { scanned: 0, recovered: 0, silent: 0, notified: 0 };
+      }
+
+      const liveMap =
+        options?.liveMap ?? (await listLiveAgentsForSweep(paseo, "Orphan dispatch sweep"));
+      if (!liveMap) {
+        return { scanned: candidates.length, recovered: 0, silent: 0, notified: 0 };
+      }
+
+      const effectiveDaemonStartedAtMs = options?.daemonStartedAtMs ?? this.daemonStartedAtMs;
+      const nowIso = new Date(nowMs).toISOString();
+      let recovered = 0;
+      let silent = 0;
+      let notified = 0;
+
+      for (const dsp of candidates) {
+        let liveTarget = liveMap.get(dsp.targetAgentId);
+        if (!liveTarget && dsp.targetAgentId.length >= 6) {
+          let prefixMatch: SweepLiveAgentInfo | undefined;
+          let matchCount = 0;
+          for (const [id, info] of liveMap) {
+            if (id.startsWith(dsp.targetAgentId)) {
+              prefixMatch = info;
+              matchCount += 1;
+              if (matchCount > 1) break;
+            }
+          }
+          if (matchCount === 1 && prefixMatch) {
+            liveTarget = prefixMatch;
+          }
+        }
+        if (!liveTarget) {
+          const confirmed = await confirmMissingAgentForSweep(
+            dsp.targetAgentId,
+            paseo,
+            "Orphan dispatch sweep",
+          );
+          if (confirmed.kind === "uncertain") {
+            continue;
+          }
+          if (confirmed.kind === "alive") {
+            liveTarget = confirmed.info;
+            liveMap.set(dsp.targetAgentId, confirmed.info);
+          }
+        }
+
+        let targetTerminalKind: "closed" | "completed" | null = null;
+        if (!liveTarget || liveTarget.archivedAt || liveTarget.status === "closed") {
+          targetTerminalKind = "closed";
+        } else if (
+          liveTarget.status === "idle" &&
+          !isLiveAgentActive(liveTarget) &&
+          isIsoBeforeMs(dsp.createdAt, effectiveDaemonStartedAtMs) &&
+          (!liveTarget.lastActivityAt ||
+            isIsoBeforeMs(liveTarget.lastActivityAt, effectiveDaemonStartedAtMs))
+        ) {
+          targetTerminalKind = "completed";
+        }
+        if (!targetTerminalKind) {
+          continue;
+        }
+
+        const sourceBot = this.botStore.getBot(dsp.sourceBotId);
+        const sourceThread = dsp.sourceThreadId
+          ? (this.memoryStore.getThread(dsp.sourceThreadId) ?? null)
+          : null;
+        let shouldSilentClose =
+          !dsp.notifyOnComplete ||
+          !sourceBot ||
+          !dsp.sourceThreadId ||
+          !sourceThread ||
+          sourceThread.archivedAt != null ||
+          sourceThread.botId !== dsp.sourceBotId ||
+          sourceThread.kind === "delegation";
+
+        if (!shouldSilentClose && sourceThread) {
+          let liveSource = liveMap.get(sourceThread.agentId);
+          if (!liveSource) {
+            const confirmedSource = await confirmMissingAgentForSweep(
+              sourceThread.agentId,
+              paseo,
+              "Orphan dispatch sweep",
+            );
+            if (confirmedSource.kind === "uncertain") {
+              continue;
+            }
+            if (confirmedSource.kind === "alive") {
+              liveSource = confirmedSource.info;
+              liveMap.set(sourceThread.agentId, confirmedSource.info);
+            } else {
+              shouldSilentClose = true;
+            }
+          }
+          if (liveSource?.archivedAt) {
+            shouldSilentClose = true;
+          }
+        }
+
+        if (shouldSilentClose) {
+          const resultSummary =
+            targetTerminalKind === "closed"
+              ? "Orphan dispatch target agent was closed, archived, or missing; silently reconciled."
+              : "Orphan dispatch target agent finished prior to daemon restart; silently reconciled.";
+          this.memoryStore.updateBotDispatchStatus(dsp.dispatchId, {
+            status: targetTerminalKind,
+            resultSummary,
+            completedAt: nowIso,
+            updatedAt: nowIso,
+          });
+          this.memoryStore.claimBotDispatchDelivery(dsp.dispatchId, nowIso);
+          this.memoryStore.markTaskLinksTerminalAt("dispatch", dsp.dispatchId, nowIso);
+          recovered += 1;
+          silent += 1;
+          continue;
+        }
+
+        if (targetTerminalKind === "closed") {
+          await this.handleDispatchedAgentClosedOrArchived(dsp.targetAgentId, paseo, nowMs, {
+            dispatchId: dsp.dispatchId,
+          });
+        } else {
+          await this.handleDispatchedAgentTurnAfter({
+            agentId: dsp.targetAgentId,
+            dispatchId: dsp.dispatchId,
+            workspaceId: dsp.workspaceId,
+            outcomeKind: "completed",
+            stopKind: "completed",
+            asksUser: false,
+            resultSummary:
+              "Dispatched agent finished prior to daemon restart; inspect workspace/thread for full output.",
+            paseo,
+            nowMs,
+          });
+        }
+        const after = this.memoryStore.getBotDispatch(dsp.dispatchId);
+        if (after && after.status !== "running") {
+          this.memoryStore.markTaskLinksTerminalAt("dispatch", dsp.dispatchId, nowIso);
+          recovered += 1;
+          if (after.callbackDelivered) {
+            notified += 1;
+          }
+        }
+      }
+
+      return { scanned: candidates.length, recovered, silent, notified };
+    } finally {
+      this.orphanDispatchSweepInFlight = false;
     }
   }
 
