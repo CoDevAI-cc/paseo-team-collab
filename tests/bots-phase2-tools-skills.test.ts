@@ -1747,12 +1747,17 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
       expect(fs.existsSync(path.join(repoDir, ".paseo", "HANDOFF.md"))).toBe(true);
       expect(localTriage.getRevision()).not.toBe(revBefore);
 
-      // Flush async handlePluginEvent microtasks
-      await Promise.resolve();
-      await Promise.resolve();
+      // Flush async handlePluginEvent dedicated thread creation + send
+      await new Promise((r) => setTimeout(r, 15));
       expect(receivedOriginBotIds).toEqual(["conductor"]);
       expect(sentToBots.some((m) => m.agentId === conductorAgentId)).toBe(false);
-      expect(sentToBots.some((m) => m.agentId === messengerAgentId)).toBe(true);
+      const messengerEvtThread = memoryStore
+        .listThreads("messenger")
+        .find((t) => t.threadId.startsWith("thr_evt_"));
+      expect(messengerEvtThread).toBeDefined();
+      expect(messengerEvtThread?.isPrimary).toBe(false);
+      expect(sentToBots.some((m) => m.agentId === messengerEvtThread!.agentId)).toBe(true);
+      expect(sentToBots.some((m) => m.agentId === messengerAgentId)).toBe(false);
     } finally {
       localScheduler.dispose();
     }

@@ -1097,7 +1097,15 @@ export default function contribute(
     });
   });
   botTaskService.setDispatchSender(
-    ({ botId, threadId, actorMemberId, message, paseo, allowArchivedFallback }) =>
+    ({
+      botId,
+      threadId,
+      actorMemberId,
+      message,
+      paseo,
+      allowArchivedFallback,
+      fallbackThreadTitle,
+    }) =>
       botRuntime.sendMessage(
         {
           botId,
@@ -1105,6 +1113,7 @@ export default function contribute(
           actorMemberId,
           text: message,
           ...(allowArchivedFallback !== undefined ? { allowArchivedFallback } : {}),
+          ...(fallbackThreadTitle ? { fallbackThreadTitle } : {}),
         },
         (paseo ?? latestPaseo) as PluginHookContext["paseo"],
       ),

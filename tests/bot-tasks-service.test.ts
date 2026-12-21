@@ -5,6 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotMemoryStore } from "../server/bot-memory.js";
+import { BotRuntime } from "../server/bot-runtime.js";
 import { BotStore } from "../server/bot-store.js";
 import { BotTaskService, pickTaskIdFromMetaAndLabels } from "../server/bot-task-service.js";
 import { createBotTaskTools } from "../server/bot-task-tools.js";
@@ -4555,5 +4556,152 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       expect(item.archived).toBe(false);
       expect(item.protectedReason).toBe("live_unavailable");
     }
+  });
+
+  it("creates a non-primary replacement topic (syncing task sourceThreadId and origin link) when dispatchTaskToBot hits an archived un-reopenable source thread, and throws on create failure", async () => {
+    const sentByAgent = new Map<string, string[]>();
+    let seq = 0;
+    let failCreate = false;
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => roster,
+      usageLedger,
+      botNotifier,
+    });
+    const mockPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => {
+          if (failCreate) return {};
+          return { id: `ag_disp_repl_${++seq}` };
+        },
+        list: async () => ({ entries: [], pageInfo: { hasNextPage: false, endCursor: null } }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            const list = sentByAgent.get(agentId) ?? [];
+            list.push(text);
+            sentByAgent.set(agentId, list);
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    };
+    const ts = "2026-12-20T00:00:00.000Z";
+    const priThr = "thr_disp_pri";
+    memoryStore.upsertThread({
+      threadId: priThr,
+      botId: teamBot.id,
+      agentId: "ag_disp_pri",
+      title: "Primary",
+      isPrimary: true,
+      kind: "human",
+      createdByMemberId: "alice",
+      createdAt: ts,
+      lastActivityAt: ts,
+    });
+    for (const reason of ["user", "paseo_archived", "auto_stale"] as const) {
+      const archId = `thr_disp_arch_${reason}`;
+      memoryStore.upsertThread({
+        threadId: archId,
+        botId: teamBot.id,
+        agentId: `ag_${archId}`,
+        title: `Archived ${reason}`,
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "alice",
+        createdAt: ts,
+        lastActivityAt: ts,
+        archivedAt: ts,
+        archivedReason: reason,
+      });
+    }
+    taskService.setDispatchSender(
+      ({
+        botId,
+        threadId,
+        actorMemberId,
+        message,
+        paseo,
+        allowArchivedFallback,
+        fallbackThreadTitle,
+      }) =>
+        runtime.sendMessage(
+          {
+            botId,
+            ...(threadId ? { threadId } : {}),
+            actorMemberId,
+            text: message,
+            ...(allowArchivedFallback !== undefined ? { allowArchivedFallback } : {}),
+            ...(fallbackThreadTitle ? { fallbackThreadTitle } : {}),
+          },
+          paseo as never,
+        ),
+    );
+
+    for (const reason of ["user", "paseo_archived", "auto_stale"] as const) {
+      const archId = `thr_disp_arch_${reason}`;
+      const task = await taskService.createTaskForMember({
+        actorMemberId: "alice",
+        ownerBotId: teamBot.id,
+        title: `Dispatch after ${reason}`,
+        status: "pending",
+      });
+      memoryStore.updateTask(task.task.taskId, {
+        sourceThreadId: archId,
+        eventActorKind: "member",
+        eventActorId: "alice",
+      });
+      const res = await taskService.dispatchTaskToBot({
+        actorMemberId: "alice",
+        taskId: task.task.taskId,
+        paseo: mockPaseo,
+      });
+      const newThreadId = res.task.sourceThreadId!;
+      expect(newThreadId).not.toBe(archId);
+      expect(newThreadId).not.toBe(priThr);
+      const newThr = memoryStore.getThread(newThreadId)!;
+      expect(newThr.isPrimary).toBe(false);
+      expect(newThr.kind).toBe("human");
+      expect(newThr.title).toBe(`Dispatch after ${reason}`);
+      expect(
+        memoryStore
+          .listTaskLinks(task.task.taskId)
+          .some(
+            (l) => l.kind === "thread" && l.relation === "origin" && l.targetId === newThreadId,
+          ),
+      ).toBe(true);
+      expect(sentByAgent.get("ag_disp_pri")).toBeUndefined();
+    }
+
+    // Replacement creation failure throws loudly without touching primary
+    failCreate = true;
+    const failTask = await taskService.createTaskForMember({
+      actorMemberId: "alice",
+      ownerBotId: teamBot.id,
+      title: "Dispatch fail create",
+      status: "pending",
+    });
+    memoryStore.updateTask(failTask.task.taskId, {
+      sourceThreadId: "thr_disp_arch_user",
+      eventActorKind: "member",
+      eventActorId: "alice",
+    });
+    await expect(
+      taskService.dispatchTaskToBot({
+        actorMemberId: "alice",
+        taskId: failTask.task.taskId,
+        paseo: mockPaseo,
+      }),
+    ).rejects.toThrow(/returned no agent ID/i);
+    expect(sentByAgent.get("ag_disp_pri")).toBeUndefined();
   });
 });

@@ -30,7 +30,7 @@ export { matchesSimpleCron, matchesSimpleCronParts, type SimpleCronDateParts };
 import type { BotMemoryStore } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
 import {
-  applyScheduleFallbackPrefix,
+  formatScheduleFallbackReason,
   formatSettledTriggerRunSummary,
   type BotRuntime,
 } from "./bot-runtime.js";
@@ -554,30 +554,28 @@ export class BotScheduler {
     return schedule;
   }
 
-  private async notifyScheduleDedicatedFallback(
-    bot: BotDefinition,
-    schedule: BotSchedule,
-    fallbackReason: string,
-    threadId?: string | null,
-  ): Promise<void> {
+  private async notifyDedicatedThreadFailure(params: {
+    bot: BotDefinition;
+    title: string;
+    body: string;
+    threadId?: string | null;
+    contextLabel: string;
+  }): Promise<void> {
     if (!this.botNotifier) {
       return;
     }
     try {
       await this.botNotifier.notifyTeammates({
-        bot,
+        bot: params.bot,
         hostId: this.getHostId(),
-        title: `定时任务「${schedule.name}」回落主线程`,
-        body: `专属线程创建失败（${fallbackReason}），已回落主线程执行。`,
+        title: params.title,
+        body: params.body,
         severity: "warning",
-        targetMemberIds: [bot.ownerMemberId],
-        ...(threadId ? { threadId } : {}),
+        targetMemberIds: [params.bot.ownerMemberId],
+        ...(params.threadId ? { threadId: params.threadId } : {}),
       });
     } catch (notifyErr) {
-      console.warn(
-        `[TeamCollab] Failed to notify owner for schedule fallback '${schedule.name}' (${schedule.id}):`,
-        notifyErr,
-      );
+      console.warn(`[TeamCollab] Failed to notify owner for ${params.contextLabel}:`, notifyErr);
     }
   }
 
@@ -604,7 +602,11 @@ export class BotScheduler {
     const wokenThreadIds = new Set<string>();
     for (const run of results) {
       if (run.status === "queued") {
-        wokenBotIds.add(run.botId);
+        if (run.threadId) {
+          wokenThreadIds.add(run.threadId);
+        } else {
+          wokenBotIds.add(run.botId);
+        }
       }
     }
     const bots = this.botStore.listBots();
@@ -661,8 +663,8 @@ export class BotScheduler {
         let resolvedThreadTitle: string | null = null;
         let resolvedAgentId: string | null = null;
         let resolvedDelivery: BotTriggerRunDelivery | null = null;
-        let resolvedFallbackReason: string | undefined;
         let persistedQueuedRow = false;
+        let dedicatedResolveFailed = false;
         let sent: {
           ok: boolean;
           threadId: string;
@@ -672,25 +674,26 @@ export class BotScheduler {
         } | null = null;
         try {
           activeSchedule = this.resolveUpToDateSchedule(currentBot, schedule);
-          const baseMessageText = `[Scheduled: ${activeSchedule.name}] ${activeSchedule.prompt}`;
-          const target = await this.botRuntime.resolveScheduleTargetThread(
-            currentBot,
-            activeSchedule,
-            paseo,
-          );
+          const useDedicated = (activeSchedule.threadMode ?? "dedicated") === "dedicated";
+          resolvedDelivery = useDedicated ? "dedicated" : "primary";
+          const messageText = `[Scheduled: ${activeSchedule.name}] ${activeSchedule.prompt}`;
+          let target: Awaited<ReturnType<BotRuntime["resolveScheduleTargetThread"]>>;
+          try {
+            target = await this.botRuntime.resolveScheduleTargetThread(
+              currentBot,
+              activeSchedule,
+              paseo,
+            );
+          } catch (resolveErr) {
+            if (useDedicated) {
+              dedicatedResolveFailed = true;
+            }
+            throw resolveErr;
+          }
           resolvedThreadId = target.thread.threadId;
           resolvedThreadTitle = target.thread.title ?? null;
           resolvedAgentId = target.thread.agentId;
           resolvedDelivery = target.delivery;
-          resolvedFallbackReason = target.fallbackReason;
-          const messageText =
-            resolvedDelivery === "primary_fallback" && resolvedFallbackReason
-              ? applyScheduleFallbackPrefix(
-                  baseMessageText,
-                  resolvedFallbackReason,
-                  activeSchedule.name,
-                )
-              : baseMessageText;
           const rec: BotTriggerRunRecord = {
             runId,
             botId: bot.id,
@@ -699,7 +702,7 @@ export class BotScheduler {
             status: "queued",
             summary: `Queued scheduled run '${schedule.name}'`,
             ...(resolvedDelivery ? { delivery: resolvedDelivery } : {}),
-            ...(resolvedFallbackReason ? { fallbackReason: resolvedFallbackReason } : {}),
+            ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
             createdAt: nowIso,
           };
           this.memoryStore.recordTriggerRun(rec, {
@@ -707,7 +710,7 @@ export class BotScheduler {
             threadTitle: resolvedThreadTitle,
             agentId: resolvedAgentId,
             delivery: resolvedDelivery,
-            fallbackReason: resolvedFallbackReason ?? null,
+            fallbackReason: null,
             settlementStatus: "queued",
             settledAt: null,
           });
@@ -725,34 +728,21 @@ export class BotScheduler {
             wokenBotIds.add(bot.id);
           }
           const finalDelivery = sent.delivery ?? resolvedDelivery;
-          const finalFallbackReason = sent.fallbackReason ?? resolvedFallbackReason;
           if (
             sent.agentId !== resolvedAgentId ||
             sent.threadId !== resolvedThreadId ||
-            finalDelivery !== resolvedDelivery ||
-            finalFallbackReason !== resolvedFallbackReason
+            finalDelivery !== resolvedDelivery
           ) {
             this.memoryStore.patchTriggerRunDispatch(runId, {
               threadId: sent.threadId,
               agentId: sent.agentId,
               ...(finalDelivery ? { delivery: finalDelivery } : {}),
-              ...(finalFallbackReason ? { fallbackReason: finalFallbackReason } : {}),
             });
             this.botRuntime.registerActiveRunTarget(sent.threadId, sent.agentId);
             if (finalDelivery) {
               rec.delivery = finalDelivery;
             }
-            if (finalFallbackReason) {
-              rec.fallbackReason = finalFallbackReason;
-            }
-          }
-          if (finalDelivery === "primary_fallback" && finalFallbackReason) {
-            await this.notifyScheduleDedicatedFallback(
-              currentBot,
-              activeSchedule,
-              finalFallbackReason,
-              sent.threadId,
-            );
+            rec.threadId = sent.threadId;
           }
           results.push(rec);
         } catch (err) {
@@ -775,7 +765,7 @@ export class BotScheduler {
             status: "failed",
             summary: failedSummary,
             ...(resolvedDelivery ? { delivery: resolvedDelivery } : {}),
-            ...(resolvedFallbackReason ? { fallbackReason: resolvedFallbackReason } : {}),
+            ...(threadId ? { threadId } : {}),
             createdAt: nowIso,
           };
           if (persistedQueuedRow) {
@@ -786,7 +776,7 @@ export class BotScheduler {
               threadTitle,
               agentId,
               delivery: resolvedDelivery,
-              fallbackReason: resolvedFallbackReason ?? null,
+              fallbackReason: null,
             });
             this.botRuntime.refreshActiveRunTarget(threadId, agentId, nowMs);
           } else {
@@ -795,9 +785,17 @@ export class BotScheduler {
               threadTitle,
               agentId,
               delivery: resolvedDelivery,
-              fallbackReason: resolvedFallbackReason ?? null,
+              fallbackReason: null,
               settlementStatus: "failed",
               settledAt: nowIso,
+            });
+          }
+          if (dedicatedResolveFailed) {
+            await this.notifyDedicatedThreadFailure({
+              bot: currentBot,
+              title: `定时任务「${activeSchedule.name}」专属线程创建失败`,
+              body: `专属线程创建失败（${formatScheduleFallbackReason(err)}），本次执行已中止，未回落至主线程。`,
+              contextLabel: `schedule dedicated thread '${activeSchedule.name}' (${activeSchedule.id})`,
             });
           }
           await this.botRuntime
@@ -1086,33 +1084,123 @@ export class BotScheduler {
         }
 
         this.inFlightTriggerKeys.add(lockKey);
+        const runId = makeRunId();
+        const currentBot = this.botStore.getBot(bot.id) ?? bot;
+        const useDedicated = (sub.threadMode ?? "dedicated") === "dedicated";
+        let resolvedThreadId: string | null = null;
+        let resolvedThreadTitle: string | null = null;
+        let resolvedAgentId: string | null = null;
+        let resolvedDelivery: "dedicated" | "primary" = useDedicated ? "dedicated" : "primary";
+        let persistedQueuedRow = false;
+        let dedicatedResolveFailed = false;
         try {
           const rendered = interpolateEventTemplate(sub.promptTemplate, event);
           const messageText = `[Event: ${event.kind}] ${rendered}`;
-          await this.botRuntime.sendAutomatedMessage(bot.id, messageText, paseo);
+          let target: {
+            thread: { threadId: string; title?: string; agentId: string };
+            delivery: "dedicated" | "primary";
+          };
+          try {
+            target = await this.botRuntime.resolveEventTargetThread(currentBot, sub, paseo);
+          } catch (resolveErr) {
+            if (useDedicated) {
+              dedicatedResolveFailed = true;
+            }
+            throw resolveErr;
+          }
+          resolvedThreadId = target.thread.threadId;
+          resolvedThreadTitle = target.thread.title ?? null;
+          resolvedAgentId = target.thread.agentId;
+          resolvedDelivery = target.delivery;
           const rec: BotTriggerRunRecord = {
-            runId: makeRunId(),
+            runId,
             botId: bot.id,
             source: "event",
             triggerId: sub.id,
             status: "queued",
             summary: `Queued on ${event.kind}: ${event.summary}`.slice(0, 240),
+            delivery: resolvedDelivery,
+            threadId: resolvedThreadId,
             createdAt: nowIso,
           };
-          this.memoryStore.recordTriggerRun(rec, { cooldownKey });
+          this.memoryStore.recordTriggerRun(rec, {
+            threadId: resolvedThreadId,
+            threadTitle: resolvedThreadTitle,
+            agentId: resolvedAgentId,
+            delivery: resolvedDelivery,
+            settlementStatus: "queued",
+            settledAt: null,
+            cooldownKey,
+          });
+          this.botRuntime.registerActiveRunTarget(resolvedThreadId, resolvedAgentId);
+          persistedQueuedRow = true;
+          const sent = await this.botRuntime.sendAutomatedMessage(bot.id, messageText, paseo, {
+            threadId: resolvedThreadId,
+            strictThreadId: true,
+            alreadyPersisted: true,
+          });
+          if (sent.agentId !== resolvedAgentId || sent.threadId !== resolvedThreadId) {
+            this.memoryStore.patchTriggerRunDispatch(runId, {
+              threadId: sent.threadId,
+              agentId: sent.agentId,
+              delivery: resolvedDelivery,
+            });
+            this.botRuntime.registerActiveRunTarget(sent.threadId, sent.agentId);
+            rec.threadId = sent.threadId;
+          }
           results.push(rec);
         } catch (err) {
-          const rec: BotTriggerRunRecord = {
-            runId: makeRunId(),
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const failedSummary = errMsg.slice(0, 240);
+          const failedRec: BotTriggerRunRecord = {
+            runId,
             botId: bot.id,
             source: "event",
             triggerId: sub.id,
             status: "failed",
-            summary: err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240),
+            summary: failedSummary,
+            delivery: resolvedDelivery,
+            ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
             createdAt: nowIso,
           };
-          this.memoryStore.recordTriggerRun(rec, { cooldownKey });
-          results.push(rec);
+          if (persistedQueuedRow) {
+            this.memoryStore.markTriggerRunDispatchFailed(runId, {
+              summary: failedSummary,
+              settledAt: nowIso,
+              threadId: resolvedThreadId,
+              threadTitle: resolvedThreadTitle,
+              agentId: resolvedAgentId,
+              delivery: resolvedDelivery,
+            });
+            this.botRuntime.refreshActiveRunTarget(resolvedThreadId, resolvedAgentId, nowMs);
+          } else {
+            this.memoryStore.recordTriggerRun(failedRec, {
+              threadId: null,
+              threadTitle: null,
+              agentId: null,
+              delivery: resolvedDelivery,
+              settlementStatus: "failed",
+              settledAt: nowIso,
+              cooldownKey,
+            });
+          }
+          if (dedicatedResolveFailed) {
+            await this.notifyDedicatedThreadFailure({
+              bot: currentBot,
+              title: `事件订阅「${sub.id}」专属线程创建失败`,
+              body: `事件 ${sub.eventKind} 专属线程创建失败（${formatScheduleFallbackReason(err)}），本次执行已中止，未回落至主线程。`,
+              contextLabel: `event subscription '${sub.id}' (${sub.eventKind})`,
+            });
+          } else {
+            await this.notifyDedicatedThreadFailure({
+              bot: currentBot,
+              title: `事件订阅「${sub.id}」投递失败`,
+              body: `事件 ${sub.eventKind} 投递失败（${formatScheduleFallbackReason(err)}），未回落至主线程。`,
+              ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+              contextLabel: `event subscription '${sub.id}' (${sub.eventKind})`,
+            });
+          }
+          results.push(failedRec);
         } finally {
           this.inFlightTriggerKeys.delete(lockKey);
         }
@@ -1144,7 +1232,21 @@ export class BotScheduler {
       throw new Error("A non-empty prompt or valid scheduleId is required");
     }
 
-    const triggerId = schedule ? schedule.id : "manual";
+    const adHocDedicated = !schedule && input.threadMode === "dedicated";
+    let triggerId = "manual";
+    if (schedule) {
+      triggerId = schedule.id;
+    } else if (adHocDedicated) {
+      triggerId = input.dedicatedTriggerId?.trim() || "manual";
+    }
+    let effectiveTitle: string | null = null;
+    if (schedule) {
+      effectiveTitle = schedule.name;
+    } else if (adHocDedicated) {
+      effectiveTitle =
+        input.dedicatedTitle?.trim() ||
+        (triggerId === BOT_PERIODIC_LEARNING_SCHEDULE_ID ? "Periodic Learning Digest" : triggerId);
+    }
     const nowIso = new Date(nowMs).toISOString();
     const guardrail = this.getGuardrailStatus(bot, nowMs);
 
@@ -1181,20 +1283,63 @@ export class BotScheduler {
     if (!paseo?.agents?.ref) {
       throw new Error("Paseo agents API is unavailable on this host");
     }
-    const baseText = schedule
-      ? `[Manual Run · ${schedule.name}] ${rawPrompt}`
+    const baseText = effectiveTitle
+      ? `[Manual Run · ${effectiveTitle}] ${rawPrompt}`
       : `[Manual Run] ${rawPrompt}`;
-    const target = await this.botRuntime.resolveManualRunTargetThread(
-      bot,
-      schedule,
-      input.actorMemberId,
-      paseo,
-    );
-    const formatted =
-      target.delivery === "primary_fallback" && target.fallbackReason
-        ? applyScheduleFallbackPrefix(baseText, target.fallbackReason, schedule?.name)
-        : baseText;
     const runId = makeRunId();
+    const expectsDedicated = schedule
+      ? (input.threadMode ?? schedule.threadMode ?? "dedicated") === "dedicated"
+      : input.threadMode === "dedicated";
+    let target: Awaited<ReturnType<BotRuntime["resolveManualRunTargetThread"]>>;
+    try {
+      target = await this.botRuntime.resolveManualRunTargetThread(
+        bot,
+        schedule,
+        input.actorMemberId,
+        paseo,
+        {
+          ...(input.threadMode ? { threadMode: input.threadMode } : {}),
+          ...(input.dedicatedTriggerId ? { dedicatedTriggerId: input.dedicatedTriggerId } : {}),
+          ...(input.dedicatedTitle ? { dedicatedTitle: input.dedicatedTitle } : {}),
+        },
+      );
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const failedSummary = formatSettledTriggerRunSummary(
+        effectiveTitle ?? "manual",
+        "failed",
+        errMsg,
+        "manual",
+      );
+      const failedRec: BotTriggerRunRecord = {
+        runId,
+        botId: bot.id,
+        source: "manual",
+        triggerId,
+        status: "failed",
+        summary: failedSummary,
+        delivery: expectsDedicated ? "dedicated" : "primary",
+        createdAt: nowIso,
+      };
+      this.memoryStore.recordTriggerRun(failedRec, {
+        threadId: null,
+        threadTitle: null,
+        agentId: null,
+        delivery: expectsDedicated ? "dedicated" : "primary",
+        fallbackReason: null,
+        settlementStatus: "failed",
+        settledAt: nowIso,
+      });
+      if (expectsDedicated) {
+        await this.notifyDedicatedThreadFailure({
+          bot,
+          title: `手动触发「${effectiveTitle ?? triggerId}」专属线程创建失败`,
+          body: `专属线程创建失败（${formatScheduleFallbackReason(err)}），本次执行已中止，未回落至主线程。`,
+          contextLabel: `manual run dedicated thread '${effectiveTitle ?? triggerId}' (${triggerId})`,
+        });
+      }
+      throw err;
+    }
     const rec: BotTriggerRunRecord = {
       runId,
       botId: bot.id,
@@ -1205,7 +1350,7 @@ export class BotScheduler {
         ? `Manually ran schedule '${schedule.name}'`
         : `Manually ran prompt (${rawPrompt.slice(0, 80)})`,
       delivery: target.delivery,
-      ...(target.fallbackReason ? { fallbackReason: target.fallbackReason } : {}),
+      threadId: target.thread.threadId,
       createdAt: nowIso,
     };
     this.memoryStore.recordTriggerRun(rec, {
@@ -1213,7 +1358,7 @@ export class BotScheduler {
       threadTitle: target.thread.title ?? null,
       agentId: target.thread.agentId,
       delivery: target.delivery,
-      fallbackReason: target.fallbackReason ?? null,
+      fallbackReason: null,
       settlementStatus: "queued",
       settledAt: null,
     });
@@ -1224,7 +1369,8 @@ export class BotScheduler {
           botId: bot.id,
           threadId: target.thread.threadId,
           actorMemberId: input.actorMemberId,
-          text: formatted,
+          text: baseText,
+          strictThreadId: target.delivery === "dedicated",
         },
         paseo,
       );
@@ -1234,14 +1380,7 @@ export class BotScheduler {
           agentId: sent.agentId,
         });
         this.botRuntime.registerActiveRunTarget(sent.threadId, sent.agentId);
-      }
-      if (schedule && target.delivery === "primary_fallback" && target.fallbackReason) {
-        await this.notifyScheduleDedicatedFallback(
-          bot,
-          schedule,
-          target.fallbackReason,
-          sent.threadId,
-        );
+        rec.threadId = sent.threadId;
       }
       return { ok: true, run: rec };
     } catch (err) {
@@ -1258,7 +1397,7 @@ export class BotScheduler {
         threadTitle: target.thread.title ?? null,
         agentId: target.thread.agentId,
         delivery: target.delivery,
-        fallbackReason: target.fallbackReason ?? null,
+        fallbackReason: null,
       });
       this.botRuntime.refreshActiveRunTarget(target.thread.threadId, target.thread.agentId, nowMs);
       throw err;

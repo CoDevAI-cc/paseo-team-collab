@@ -24,10 +24,13 @@ import { UsageLedger } from "../server/usage-ledger.js";
 import {
   BOT_LEARNING_PROMPT_VERSION,
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+  BotEventSubscriptionSchema,
+  computeDedicatedEventThreadId,
   computeScheduleNextRunAt,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   isWithinQuietHours,
   matchesSimpleCron,
+  resolveBotThreadKind,
   TEAM_BOT_WORKBENCH_SCREEN_ID,
   TEAM_COLLAB_BOT_ID_META_KEY,
 } from "../shared/contracts.js";
@@ -4212,55 +4215,35 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     const notifySpy = vi.spyOn(botNotifier, "notifyTeammates");
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      // 1. Manual trigger fallback
+      // 1. Manual trigger fails closed when dedicated thread creation fails (zero primary leak)
       const dedicatedErrSpy = vi
         .spyOn(runtime, "ensureDedicatedScheduleThread")
         .mockRejectedValueOnce(new Error("Provider quota exceeded"));
       const t0 = new Date(2026, 11, 20, 8, 30, 0, 0).getTime();
-      const manualRes = await scheduler.triggerManualRun(
-        { botId: "sched-fb-bot", actorMemberId: "jerry", scheduleId: "patrol" },
-        fallbackPaseo,
-        t0,
-      );
-      expect(manualRes.ok).toBe(true);
-      expect(manualRes.run.status).toBe("queued");
-      expect(manualRes.run.delivery).toBe("primary_fallback");
-      expect(manualRes.run.fallbackReason).toBe("Provider quota exceeded");
-      expect(sentByAgent.get(primaryAgentId)).toEqual([
-        "[Manual Run · Morning Patrol] [FALLBACK · 专属线程创建失败，本次回落主线程: Provider quota exceeded] Run daily check",
-      ]);
-      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Morning Patrol"));
-      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Provider quota exceeded"));
+      await expect(
+        scheduler.triggerManualRun(
+          { botId: "sched-fb-bot", actorMemberId: "jerry", scheduleId: "patrol" },
+          fallbackPaseo,
+          t0,
+        ),
+      ).rejects.toThrow(/Provider quota exceeded/);
+      expect(sentByAgent.get(primaryAgentId)).toBeUndefined();
       expect(notifySpy).toHaveBeenCalledTimes(1);
       expect(notifySpy).toHaveBeenCalledWith(
         expect.objectContaining({
           severity: "warning",
           targetMemberIds: ["jerry"],
           title: expect.stringContaining("Morning Patrol"),
-          body: expect.stringMatching(/Provider quota exceeded.*已回落主线程执行/),
+          body: expect.stringMatching(/Provider quota exceeded.*未回落至主线程/),
         }),
       );
 
       const runsAfterManual = memoryStore.listTriggerRuns("sched-fb-bot", 10);
-      expect(runsAfterManual[0]?.delivery).toBe("primary_fallback");
-      expect(runsAfterManual[0]?.fallbackReason).toBe("Provider quota exceeded");
-      const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(t0 + 60_000);
-      try {
-        const inboxAfterManual = await runtime.getBotInbox(
-          { actorMemberId: "jerry", sinceHours: 24 },
-          fallbackPaseo,
-        );
-        const manualActivity = inboxAfterManual.activities.find(
-          (a) => a.triggerRunId === manualRes.run.runId,
-        );
-        expect(manualActivity?.delivery).toBe("primary_fallback");
-        expect(manualActivity?.fallbackReason).toBe("Provider quota exceeded");
-        expect(manualActivity?.threadId).toBe(primaryThreadId);
-      } finally {
-        dateNowSpy.mockRestore();
-      }
+      expect(runsAfterManual[0]?.status).toBe("failed");
+      expect(runsAfterManual[0]?.delivery).toBe("dedicated");
+      expect(runsAfterManual[0]?.summary).toContain("Provider quota exceeded");
 
-      // 2. Scheduled tick fallback (patrol fails dedicated, primary-sync uses primary normally)
+      // 2. Scheduled tick fails closed when dedicated fails (primary-sync still uses primary normally)
       notifySpy.mockClear();
       warnSpy.mockClear();
       dedicatedErrSpy.mockRejectedValueOnce(new Error("Agent spawn timed out"));
@@ -4268,30 +4251,25 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       const tickRuns = await scheduler.tick(fallbackPaseo, t0900);
       const patrolTickRun = tickRuns.find((r) => r.triggerId === "patrol")!;
       const primaryTickRun = tickRuns.find((r) => r.triggerId === "primary-sync")!;
-      expect(patrolTickRun.status).toBe("queued");
-      expect(patrolTickRun.delivery).toBe("primary_fallback");
-      expect(patrolTickRun.fallbackReason).toBe("Agent spawn timed out");
-      expect(sentByAgent.get(primaryAgentId)).toContain(
-        "[Scheduled: Morning Patrol] [FALLBACK · 专属线程创建失败，本次回落主线程: Agent spawn timed out] Run daily check",
-      );
-      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Morning Patrol"));
-      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Agent spawn timed out"));
+      expect(patrolTickRun.status).toBe("failed");
+      expect(patrolTickRun.delivery).toBe("dedicated");
+      expect(patrolTickRun.summary).toContain("Agent spawn timed out");
       expect(notifySpy).toHaveBeenCalledTimes(1);
       expect(notifySpy).toHaveBeenCalledWith(
         expect.objectContaining({
           severity: "warning",
           targetMemberIds: ["jerry"],
           title: expect.stringContaining("Morning Patrol"),
-          body: expect.stringMatching(/Agent spawn timed out.*已回落主线程执行/),
+          body: expect.stringMatching(/Agent spawn timed out.*未回落至主线程/),
         }),
       );
-      // Normal threadMode="primary" records delivery="primary", no fallback prefix, no alert
+      // Normal threadMode="primary" delivers to primary with zero fallback notice or alert
       expect(primaryTickRun.status).toBe("queued");
       expect(primaryTickRun.delivery).toBe("primary");
       expect(primaryTickRun.fallbackReason).toBeUndefined();
-      expect(sentByAgent.get(primaryAgentId)).toContain(
+      expect(sentByAgent.get(primaryAgentId)).toEqual([
         "[Scheduled: Primary Sync] Sync in primary",
-      );
+      ]);
 
       // 3. Normal dedicated path (both tick and manual trigger)
       dedicatedErrSpy.mockRestore();
@@ -4326,7 +4304,25 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       ]);
       expect(notifySpy).not.toHaveBeenCalled();
 
-      // Verify getBotInbox routes fallback schedule activity to primary thread even after dedicated thread exists
+      // Verify getBotInbox still routes historical primary_fallback records to primary thread
+      const historicalFallbackRunId = "run_historical_fb_1";
+      memoryStore.recordTriggerRun(
+        {
+          runId: historicalFallbackRunId,
+          botId: "sched-fb-bot",
+          source: "schedule",
+          triggerId: "patrol",
+          status: "queued",
+          summary: "Historical fallback run",
+          delivery: "primary_fallback",
+          fallbackReason: "Legacy timeout",
+          createdAt: new Date(tNextDay0900 + 90_000).toISOString(),
+        },
+        {
+          delivery: "primary_fallback",
+          fallbackReason: "Legacy timeout",
+        },
+      );
       const inboxNowSpy = vi.spyOn(Date, "now").mockReturnValue(tNextDay0900 + 120_000);
       try {
         const inboxAfterNormal = await runtime.getBotInbox(
@@ -4334,10 +4330,10 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
           fallbackPaseo,
         );
         const fallbackSchedAct = inboxAfterNormal.activities.find(
-          (a) => a.triggerRunId === patrolTickRun.runId,
+          (a) => a.triggerRunId === historicalFallbackRunId,
         );
         expect(fallbackSchedAct?.delivery).toBe("primary_fallback");
-        expect(fallbackSchedAct?.fallbackReason).toBe("Agent spawn timed out");
+        expect(fallbackSchedAct?.fallbackReason).toBe("Legacy timeout");
         expect(fallbackSchedAct?.threadId).toBe(primaryThreadId);
 
         const dedicatedSchedAct = inboxAfterNormal.activities.find(
@@ -4349,7 +4345,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
         inboxNowSpy.mockRestore();
       }
 
-      // 4. Double failure on tick (dedicated fails + primary send fails) -> status="failed", zero notifications
+      // 4. Dedicated send failure on tick -> status="failed", no primary fallback
       notifySpy.mockClear();
       failPrimarySend = true;
       const doubleFailSpy = vi
@@ -4359,7 +4355,7 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       const failTickRuns = await scheduler.tick(fallbackPaseo, tDay3);
       const failPatrol = failTickRuns.find((r) => r.triggerId === "patrol")!;
       expect(failPatrol.status).toBe("failed");
-      expect(notifySpy).not.toHaveBeenCalled();
+      expect(notifySpy).toHaveBeenCalledTimes(1);
       doubleFailSpy.mockRestore();
     } finally {
       vi.restoreAllMocks();
@@ -4506,75 +4502,77 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     const notifySpy = vi.spyOn(botNotifier, "notifyTeammates");
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
-    // M2: Real ensureDedicatedScheduleThread -> ensureIsolatedNamedThread -> ensureThreadAgent returns primary thread silently
+    // Dedicated thread creation fails loudly when createManagedThreadAgent returns no id (never falls back to primary)
     createReturnsEmptyId = true;
     const t0 = new Date(2026, 11, 20, 8, 30, 0, 0).getTime();
-    const manualSilent = await scheduler.triggerManualRun(
-      { botId: "silent-fb-bot", actorMemberId: "jerry", scheduleId: "patrol" },
-      mockHost,
-      t0,
-    );
-    expect(manualSilent.ok).toBe(true);
-    expect(manualSilent.run.status).toBe("queued");
-    expect(manualSilent.run.delivery).toBe("primary_fallback");
+    await expect(
+      scheduler.triggerManualRun(
+        { botId: "silent-fb-bot", actorMemberId: "jerry", scheduleId: "patrol" },
+        mockHost,
+        t0,
+      ),
+    ).rejects.toThrow(/returned no agent ID/i);
+    expect(sentByAgent.get(primaryAgentId)).toBeUndefined();
     expect(DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON).toBe("宿主不支持创建专属线程");
-    expect(manualSilent.run.fallbackReason).toBe(DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON);
-    expect(sentByAgent.get(primaryAgentId)?.[0]).toBe(
-      `[Manual Run · Silent Patrol] [FALLBACK · 专属线程创建失败，本次回落主线程: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}] Run patrol`,
-    );
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Silent Patrol"));
     expect(notifySpy).toHaveBeenCalledTimes(1);
     expect(notifySpy).toHaveBeenCalledWith(
       expect.objectContaining({
         severity: "warning",
         targetMemberIds: ["jerry"],
-        body: "专属线程创建失败（宿主不支持创建专属线程），已回落主线程执行。",
+        body: expect.stringMatching(/未回落至主线程/),
       }),
     );
 
-    // M2 on scheduled tick path
+    // Same fail-closed guarantee on scheduled tick path
     notifySpy.mockClear();
     warnSpy.mockClear();
     const t0900 = new Date(2026, 11, 20, 9, 0, 5, 0).getTime();
     const tickSilentRuns = await scheduler.tick(mockHost, t0900);
     const tickSilent = tickSilentRuns.find((r) => r.triggerId === "patrol")!;
-    expect(tickSilent.status).toBe("queued");
-    expect(tickSilent.delivery).toBe("primary_fallback");
-    expect(tickSilent.fallbackReason).toBe(DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON);
-    expect(sentByAgent.get(primaryAgentId)?.[1]).toBe(
-      `[Scheduled: Silent Patrol] [FALLBACK · 专属线程创建失败，本次回落主线程: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}] Run patrol`,
-    );
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Silent Patrol"));
+    expect(tickSilent.status).toBe("failed");
+    expect(tickSilent.delivery).toBe("dedicated");
+    expect(sentByAgent.get(primaryAgentId)).toBeUndefined();
     expect(notifySpy).toHaveBeenCalledTimes(1);
 
-    // L4: Fallback catch branch ignores requestedThreadId and always delivers to primary thread
+    // sendAutomatedMessage fails closed when dedicated thread creation fails or unexpectedly returns primary
     vi.spyOn(runtime, "ensureDedicatedScheduleThread").mockRejectedValueOnce(
       new Error("Dedicated unavailable"),
     );
-    const l4Res = await runtime.sendAutomatedMessage(
-      "silent-fb-bot",
-      "[Scheduled: Silent Patrol] Run patrol",
-      mockHost,
-      {
-        schedule: botStore.getBot("silent-fb-bot")!.schedules[0]!,
-        threadId: secondary.thread.threadId,
-      },
-    );
-    expect(l4Res.delivery).toBe("primary_fallback");
-    expect(l4Res.threadId).toBe(primaryThreadId);
-    expect(l4Res.agentId).toBe(primaryAgentId);
+    await expect(
+      runtime.sendAutomatedMessage(
+        "silent-fb-bot",
+        "[Scheduled: Silent Patrol] Run patrol",
+        mockHost,
+        {
+          schedule: botStore.getBot("silent-fb-bot")!.schedules[0]!,
+          threadId: secondary.thread.threadId,
+        },
+      ),
+    ).rejects.toThrow(/Dedicated unavailable/);
+    expect(sentByAgent.get(primaryAgentId)).toBeUndefined();
     expect(sentByAgent.get(secondary.thread.agentId)).toBeUndefined();
 
-    // L5: notifyTeammates rejecting during fallback tick does not break tick()
+    vi.spyOn(runtime, "ensureDedicatedScheduleThread").mockResolvedValueOnce(
+      memoryStore.getThread(primaryThreadId)!,
+    );
+    await expect(
+      runtime.resolveScheduleTargetThread(
+        botStore.getBot("silent-fb-bot")!,
+        botStore.getBot("silent-fb-bot")!.schedules[0]!,
+        mockHost,
+      ),
+    ).rejects.toThrow(/primary thread/i);
+
+    // notifyTeammates rejecting during failure tick does not break tick()
     warnSpy.mockClear();
     notifySpy.mockRejectedValueOnce(new Error("Notify channel down"));
     const tNextDay = new Date(2026, 11, 21, 9, 0, 5, 0).getTime();
     const notifyFailRuns = await scheduler.tick(mockHost, tNextDay);
     const notifyFailRun = notifyFailRuns.find((r) => r.triggerId === "patrol")!;
-    expect(notifyFailRun.status).toBe("queued");
-    expect(notifyFailRun.delivery).toBe("primary_fallback");
+    expect(notifyFailRun.status).toBe("failed");
+    expect(notifyFailRun.delivery).toBe("dedicated");
     expect(warnSpy).toHaveBeenCalledWith(
-      expect.stringContaining("Failed to notify owner for schedule fallback"),
+      expect.stringContaining("Failed to notify owner for schedule dedicated thread"),
       expect.any(Error),
     );
   });
@@ -4643,39 +4641,64 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     const primaryAgentId = created.summary.bot.primaryAgentId!;
 
     const notifySpy = vi.spyOn(botNotifier, "notifyTeammates");
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       const t0 = new Date(2026, 11, 20, 14, 0, 0, 0).getTime();
-      // Active concurrent scheduled run on primary thread (e.g. from an earlier fallback)
-      const dedicatedSpy = vi
-        .spyOn(runtime, "ensureDedicatedScheduleThread")
-        .mockRejectedValueOnce(new Error("dedicated down 1"));
-      const [schedFallback] = await scheduler.tick(hostPaseo, t0);
-      expect(schedFallback!.delivery).toBe("primary_fallback");
-      expect(notifySpy).toHaveBeenCalledTimes(1);
-
-      // triggerManualRun falls back to the same primary thread
-      dedicatedSpy.mockRejectedValueOnce(new Error("dedicated down 2"));
-      const manualOut = await scheduler.triggerManualRun(
-        { botId, actorMemberId: "jerry", scheduleId: "check-x" },
-        hostPaseo,
-        t0 + 500,
+      // Historical primary_fallback runs remain readable and settle accurately without stealing each other
+      const histSchedRunId = "run_hist_sched_fb";
+      const histManualRunId = "run_hist_manual_fb";
+      memoryStore.recordTriggerRun(
+        {
+          runId: histSchedRunId,
+          botId,
+          source: "schedule",
+          triggerId: "check-x",
+          status: "queued",
+          summary: "Historical scheduled fallback",
+          delivery: "primary_fallback",
+          fallbackReason: "dedicated down 1",
+          createdAt: new Date(t0).toISOString(),
+        },
+        {
+          threadId: primaryThreadId,
+          threadTitle: "Primary",
+          agentId: primaryAgentId,
+          delivery: "primary_fallback",
+          fallbackReason: "dedicated down 1",
+          settlementStatus: "queued",
+          settledAt: null,
+        },
       );
-      expect(manualOut.ok).toBe(true);
-      expect(manualOut.run.source).toBe("manual");
-      expect(manualOut.run.delivery).toBe("primary_fallback");
-      expect(manualOut.run.fallbackReason).toBe("dedicated down 2");
-
-      const emittedManualPrompt = sentByAgent.get(primaryAgentId)?.at(-1) ?? "";
-      expect(emittedManualPrompt).toBe(
-        "[from @jerry] [Manual Run · Check X] [FALLBACK · 专属线程创建失败，本次回落主线程: dedicated down 2] Run X",
+      memoryStore.recordTriggerRun(
+        {
+          runId: histManualRunId,
+          botId,
+          source: "manual",
+          triggerId: "check-x",
+          status: "queued",
+          summary: "Historical manual fallback",
+          delivery: "primary_fallback",
+          fallbackReason: "dedicated down 2",
+          createdAt: new Date(t0 + 500).toISOString(),
+        },
+        {
+          threadId: primaryThreadId,
+          threadTitle: "Primary",
+          agentId: primaryAgentId,
+          delivery: "primary_fallback",
+          fallbackReason: "dedicated down 2",
+          settlementStatus: "queued",
+          settledAt: null,
+        },
       );
+      runtime.registerActiveRunTarget(primaryThreadId, primaryAgentId);
+
+      const emittedManualPrompt =
+        "[from @jerry] [Manual Run · Check X] [FALLBACK · 专属线程创建失败，本次回落主线程: dedicated down 2] Run X";
       expect(parseLeadingTriggerPromptTag(emittedManualPrompt)).toEqual({
         kind: "manual",
         name: "Check X",
       });
 
-      const callsAfterFallbackWarn = notifySpy.mock.calls.length;
       const settleManual = await runtime.handleScheduledRunTurnAfter({
         botId,
         botAgentId: primaryAgentId,
@@ -4687,9 +4710,9 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
         resultSummary: "Manual fallback completed",
         nowMs: t0 + 1500,
       });
-      expect(settleManual).toEqual({ settledRunId: manualOut.run.runId, notified: false });
-      expect(notifySpy).toHaveBeenCalledTimes(callsAfterFallbackWarn);
-      const trackedManual = memoryStore.getTriggerRunTracking(manualOut.run.runId)!;
+      expect(settleManual).toEqual({ settledRunId: histManualRunId, notified: false });
+      expect(notifySpy).not.toHaveBeenCalled();
+      const trackedManual = memoryStore.getTriggerRunTracking(histManualRunId)!;
       expect(trackedManual.source).toBe("manual");
       expect(trackedManual.delivery).toBe("primary_fallback");
       expect(trackedManual.fallbackReason).toBe("dedicated down 2");
@@ -4698,10 +4721,11 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       expect(trackedManual.notifiedAt).toBeNull();
 
       // Concurrent scheduled fallback run must remain unsettled
-      expect(memoryStore.getTriggerRunTracking(schedFallback!.runId)?.settledAt).toBeNull();
+      expect(memoryStore.getTriggerRunTracking(histSchedRunId)?.settledAt).toBeNull();
 
       // Subsequent scheduled fallback turn settles the scheduled run and notifies once
-      const emittedSchedPrompt = sentByAgent.get(primaryAgentId)![0]!;
+      const emittedSchedPrompt =
+        "[Scheduled: Check X] [FALLBACK · 专属线程创建失败，本次回落主线程: dedicated down 1] Run X";
       const settleSched = await runtime.handleScheduledRunTurnAfter({
         botId,
         botAgentId: primaryAgentId,
@@ -4713,10 +4737,10 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
         resultSummary: "Scheduled fallback completed",
         nowMs: t0 + 2500,
       });
-      expect(settleSched).toEqual({ settledRunId: schedFallback!.runId, notified: true });
-      expect(notifySpy).toHaveBeenCalledTimes(callsAfterFallbackWarn + 1);
+      expect(settleSched).toEqual({ settledRunId: histSchedRunId, notified: true });
+      expect(notifySpy).toHaveBeenCalledTimes(1);
     } finally {
-      warnSpy.mockRestore();
+      vi.restoreAllMocks();
     }
   });
 
@@ -4892,8 +4916,10 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       { id: "ag_thr_attn", status: "idle", requiresAttention: true, archivedAt: null },
     ];
 
+    let replacementSeq = 0;
     const sweepPaseo = {
       agents: {
+        create: async () => ({ id: `ag_sweep_repl_${++replacementSeq}` }),
         list: async () => ({
           entries: liveEntries,
           pageInfo: { hasNextPage: false, endCursor: null },
@@ -5059,10 +5085,14 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       expect(memoryStore.getThread("thr_ready_due")?.archivedReason).toBe("paseo_archived");
 
       // Implicit dispatch fallback on user-archived thread does NOT reopen user-archived thread
+      // and spawns a dedicated non-primary human thread (never falling back to primary)
       addThr("thr_user_impl", "sweep-bot", {
         archivedAt: oldIso,
         archivedReason: "user",
       });
+      const sweepPrimaryId = memoryStore
+        .listThreads("sweep-bot")
+        .find((t) => t.isPrimary)?.threadId;
       const implRes = await sweepRuntime.sendMessage(
         {
           botId: "sweep-bot",
@@ -5070,11 +5100,38 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
           actorMemberId: "jerry",
           text: "Implicit dispatch",
           allowArchivedFallback: true,
+          fallbackThreadTitle: "Follow-up Task",
         },
         sweepPaseo,
       );
       expect(implRes.threadId).not.toBe("thr_user_impl");
+      expect(implRes.threadId).not.toBe(sweepPrimaryId);
+      const replThr = memoryStore.getThread(implRes.threadId)!;
+      expect(replThr.isPrimary).toBe(false);
+      expect(replThr.kind).toBe("human");
+      expect(replThr.title).toBe("Follow-up Task");
       expect(memoryStore.getThread("thr_user_impl")?.archivedReason).toBe("user");
+
+      // Replacement thread creation failure throws loudly instead of falling back to primary
+      const brokenCreatePaseo = {
+        agents: {
+          create: async () => ({}),
+          ref: () => ({ send: async () => {} }),
+        },
+      } as unknown as PluginHookContext["paseo"];
+      await expect(
+        sweepRuntime.sendMessage(
+          {
+            botId: "sweep-bot",
+            threadId: "thr_user_impl",
+            actorMemberId: "jerry",
+            text: "Should fail",
+            allowArchivedFallback: true,
+            fallbackThreadTitle: "Broken Task",
+          },
+          brokenCreatePaseo,
+        ),
+      ).rejects.toThrow(/returned no agent ID/i);
     } finally {
       warnSpy.mockRestore();
     }
@@ -5238,5 +5295,761 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     const runs = await scheduler.tick(mockPaseo, t0900);
     expect(runs.some((r) => r.botId === "harness-curator-bg" && r.status === "queued")).toBe(true);
     expect(sentPrompts.some((p) => p.includes("Run nightly harness audit"))).toBe(true);
+  });
+
+  it("routes event subscriptions to deterministic thr_evt_ dedicated threads by default, honors threadMode='primary', preserves cooldownKey, and uses per-thread skip on tick()", async () => {
+    // Schema & pure helpers
+    const parsedLegacy = BotEventSubscriptionSchema.parse({
+      id: "legacy-sub",
+      eventKind: "turn.failed",
+      promptTemplate: "Check {summary}",
+    });
+    expect(parsedLegacy.threadMode).toBeUndefined();
+    const evtIdA = computeDedicatedEventThreadId("evt-bot", "sub-a");
+    const evtIdB = computeDedicatedEventThreadId("evt-bot", "sub-b");
+    expect(evtIdA).toBe(computeDedicatedEventThreadId("evt-bot", "sub-a"));
+    expect(evtIdA.startsWith("thr_evt_")).toBe(true);
+    expect(evtIdA).not.toBe(evtIdB);
+    expect(resolveBotThreadKind({ threadId: evtIdA, title: "Plain" })).toBe("schedule");
+    expect(resolveBotThreadKind({ threadId: "thr_x", title: "Event · sub-a (turn.failed)" })).toBe(
+      "schedule",
+    );
+
+    const sentByAgent = new Map<string, string[]>();
+    const liveAgents = new Map<string, Record<string, unknown>>();
+    let agentSeq = 0;
+    const evtPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => {
+          const id = `ag_evt_${++agentSeq}`;
+          liveAgents.set(id, {
+            id,
+            status: "idle",
+            pendingPermissions: [],
+            waitingOn: 0,
+            localWaitingOn: 0,
+            backgroundWork: { count: 0 },
+          });
+          return { id };
+        },
+        list: async () => ({
+          entries: Array.from(liveAgents.values()),
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            const list = sentByAgent.get(agentId) ?? [];
+            list.push(text);
+            sentByAgent.set(agentId, list);
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      getPaseo: () => evtPaseo,
+    });
+    let evtScheduler!: BotScheduler;
+    const evtRuntime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      usageLedger,
+      botNotifier,
+      getScheduler: () => evtScheduler,
+    });
+    evtScheduler = new BotScheduler({
+      botStore,
+      memoryStore,
+      botRuntime: evtRuntime,
+      botTaskService: taskService,
+      usageLedger,
+      botNotifier,
+      getHostId: () => "m4",
+    });
+
+    try {
+      const created = await evtRuntime.createBot(
+        {
+          id: "evt-iso-bot",
+          name: "Event Iso Bot",
+          templateId: "ops",
+          scope: "team",
+          actorMemberId: "jerry",
+          guardrails: {
+            dailyBudgetUsd: 0,
+            maxAutoRunsPerHour: 20,
+            eventCooldownSec: 120,
+            writePolicy: "auto",
+            allowedProjectKeys: [],
+            pausedByGuardrail: false,
+            taskReconcileGraceMinutes: 10,
+            unattendedChildModeGuard: "coerce",
+          },
+          eventSubscriptions: [
+            {
+              id: "sub-ded",
+              eventKind: "turn.failed",
+              promptTemplate: "Ded {summary}",
+              enabled: true,
+            },
+            {
+              id: "sub-pri",
+              eventKind: "handoff.claim",
+              promptTemplate: "Pri {summary}",
+              threadMode: "primary",
+              enabled: true,
+            },
+          ],
+        },
+        evtPaseo,
+      );
+      const primaryThread = created.summary.threads[0]!;
+      liveAgents.set(primaryThread.agentId, {
+        id: primaryThread.agentId,
+        status: "idle",
+        pendingPermissions: [],
+        waitingOn: 0,
+        localWaitingOn: 0,
+        backgroundWork: { count: 0 },
+      });
+
+      const t0 = Date.parse("2026-12-20T10:00:00.000Z");
+      // 1. Default event subscription routes to deterministic thr_evt_ thread, never primary
+      const dedRuns = await evtScheduler.handlePluginEvent(
+        { kind: "turn.failed", hostId: "m4", workspaceId: "ws_1", summary: "Boom" },
+        evtPaseo,
+        t0,
+      );
+      const expectedEvtThreadId = computeDedicatedEventThreadId("evt-iso-bot", "sub-ded");
+      expect(dedRuns[0]?.status).toBe("queued");
+      expect(dedRuns[0]?.delivery).toBe("dedicated");
+      expect(dedRuns[0]?.threadId).toBe(expectedEvtThreadId);
+      const evtThread = memoryStore.getThread(expectedEvtThreadId)!;
+      expect(evtThread).toBeDefined();
+      expect(evtThread.isPrimary).toBe(false);
+      expect(evtThread.kind).toBe("schedule");
+      expect(evtThread.title).toBe("Event · sub-ded (turn.failed)");
+      expect(sentByAgent.get(evtThread.agentId)).toEqual(["[Event: turn.failed] Ded Boom"]);
+      expect(sentByAgent.get(primaryThread.agentId)).toBeUndefined();
+
+      // cooldownKey persisted on queued row
+      const dedDup = await evtScheduler.handlePluginEvent(
+        { kind: "turn.failed", hostId: "m4", workspaceId: "ws_1", summary: "Boom again" },
+        evtPaseo,
+        t0 + 10_000,
+      );
+      expect(dedDup[0]?.status).toBe("skipped_cooldown");
+
+      // 2. Explicit threadMode='primary' delivers to primary thread
+      const priRuns = await evtScheduler.handlePluginEvent(
+        { kind: "handoff.claim", hostId: "m4", workspaceId: "ws_2", summary: "Claimed" },
+        evtPaseo,
+        t0 + 20_000,
+      );
+      expect(priRuns[0]?.status).toBe("queued");
+      expect(priRuns[0]?.delivery).toBe("primary");
+      expect(priRuns[0]?.threadId).toBe(primaryThread.threadId);
+      expect(sentByAgent.get(primaryThread.agentId)).toEqual([
+        "[Event: handoff.claim] Pri Claimed",
+      ]);
+
+      // 3. Dedicated event failure preserves cooldownKey, emits in-app warning, never hits primary
+      const rawSpy = vi
+        .spyOn(evtRuntime, "ensureDedicatedEventThread")
+        .mockRejectedValueOnce(new Error("Quota exhausted"));
+      const failRuns = await evtScheduler.handlePluginEvent(
+        { kind: "turn.failed", hostId: "m4", workspaceId: "ws_fail", summary: "Fail event" },
+        evtPaseo,
+        t0 + 30_000,
+      );
+      expect(failRuns[0]?.status).toBe("failed");
+      expect(failRuns[0]?.delivery).toBe("dedicated");
+      expect(notifications.some((n) => n.title.includes("sub-ded"))).toBe(true);
+      expect(sentByAgent.get(primaryThread.agentId)).toHaveLength(1);
+      // Verify cooldownKey persisted on the failed row in SQLite
+      const checkDb = new DatabaseSync(path.join(botStore.botsRootDir, "bots.sqlite"));
+      try {
+        const failedRow = checkDb
+          .prepare(`SELECT status, cooldown_key FROM bot_trigger_runs WHERE run_id = ?`)
+          .get(failRuns[0]!.runId) as { status: string; cooldown_key: string | null } | undefined;
+        expect(failedRow).toEqual({ status: "failed", cooldown_key: "ws:ws_fail" });
+      } finally {
+        checkDb.close();
+      }
+      rawSpy.mockRestore();
+
+      // 4. getBotInbox prefers persisted run.threadId and falls back to thr_evt_ for legacy rows without thread_id
+      const legacyRunId = "run_legacy_evt_no_tid";
+      memoryStore.recordTriggerRun(
+        {
+          runId: legacyRunId,
+          botId: "evt-iso-bot",
+          source: "event",
+          triggerId: "sub-ded",
+          status: "queued",
+          summary: "Legacy event run",
+          createdAt: new Date(t0 + 40_000).toISOString(),
+        },
+        { cooldownKey: "ws:legacy" },
+      );
+      const dateSpy = vi.spyOn(Date, "now").mockReturnValue(t0 + 50_000);
+      try {
+        const inbox = await evtRuntime.getBotInbox(
+          { actorMemberId: "jerry", sinceHours: 24 },
+          evtPaseo,
+        );
+        expect(inbox.activities.find((a) => a.triggerRunId === dedRuns[0]!.runId)?.threadId).toBe(
+          expectedEvtThreadId,
+        );
+        expect(inbox.activities.find((a) => a.triggerRunId === legacyRunId)?.threadId).toBe(
+          expectedEvtThreadId,
+        );
+      } finally {
+        dateSpy.mockRestore();
+      }
+
+      // 5. tick() flushBufferedEvents adds run.threadId to wokenThreadIds (NOT wokenBotIds),
+      //    so idle reconciliation on another thread of the same bot still runs!
+      const idleHumanId = "thr_evt_other_idle";
+      memoryStore.upsertThread({
+        threadId: idleHumanId,
+        botId: "evt-iso-bot",
+        agentId: "ag_evt_other_idle",
+        title: "Other Idle Topic",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: new Date(t0).toISOString(),
+        lastActivityAt: new Date(t0).toISOString(),
+      });
+      liveAgents.set("ag_evt_other_idle", {
+        id: "ag_evt_other_idle",
+        status: "idle",
+        pendingPermissions: [],
+        waitingOn: 0,
+        localWaitingOn: 0,
+        backgroundWork: { count: 0 },
+      });
+      const recTask = memoryStore.createTask({
+        title: "Needs reconcile on sibling thread",
+        status: "in_progress",
+        ownerBotId: "evt-iso-bot",
+        requesterKind: "member",
+        requesterId: "jerry",
+        sourceThreadId: idleHumanId,
+      });
+      const termIso = new Date(t0).toISOString();
+      memoryStore.addTaskLink({
+        taskId: recTask.taskId,
+        kind: "agent",
+        targetId: "ag_worker_evt_idle",
+        relation: "executes",
+        label: "worker",
+      });
+      memoryStore.markTaskLinksTerminalAt("agent", "ag_worker_evt_idle", termIso);
+      liveAgents.set("ag_worker_evt_idle", {
+        id: "ag_worker_evt_idle",
+        status: "idle",
+        updatedAt: termIso,
+        pendingPermissions: [],
+        waitingOn: 0,
+        localWaitingOn: 0,
+      });
+      const dsp = memoryStore.createBotDispatch({
+        sourceBotId: "evt-iso-bot",
+        sourceThreadId: idleHumanId,
+        targetAgentId: "ag_worker_evt_idle",
+        workspaceId: "ws_rec",
+        action: "create",
+        notifyOnComplete: false,
+        promptPreview: "worker",
+        taskId: recTask.taskId,
+      });
+      memoryStore.updateBotDispatchStatus(dsp.dispatchId, {
+        status: "completed",
+        completedAt: termIso,
+      });
+      await evtScheduler.handlePluginEvent(
+        { kind: "turn.failed", hostId: "m4", workspaceId: "ws_buf_1", summary: "Buffered" },
+        null,
+        t0 + 25 * 60_000,
+      );
+      const tickRes = await evtScheduler.tick(evtPaseo, t0 + 26 * 60_000);
+      expect(
+        tickRes.some((r) => r.triggerId === "sub-ded" && r.threadId === expectedEvtThreadId),
+      ).toBe(true);
+      expect(
+        sentByAgent.get("ag_evt_other_idle")?.some((msg) => msg.includes(recTask.taskId)),
+      ).toBe(true);
+    } finally {
+      evtScheduler.dispose();
+    }
+  });
+
+  it("recovers missing dispatch sourceThreadId from task.sourceThreadId or active same-bot origin link, and fails closed otherwise", async () => {
+    const sentByAgent = new Map<string, string[]>();
+    const unavailableEvents: Array<{ dispatchId: string; reason: string }> = [];
+    const cbPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => ({ id: "ag_cb_primary" }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            const list = sentByAgent.get(agentId) ?? [];
+            list.push(text);
+            sentByAgent.set(agentId, list);
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const created = await runtime.createBot(
+      {
+        id: "cb-recover-bot",
+        name: "CB Recover Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      cbPaseo,
+    );
+    const botId = created.summary.bot.id;
+    const primaryAgentId = created.summary.bot.primaryAgentId!;
+
+    const nowIso = "2026-12-20T12:00:00.000Z";
+    const mkThread = (threadId: string, ownerBotId: string, archivedAt: string | null = null) => {
+      memoryStore.upsertThread({
+        threadId,
+        botId: ownerBotId,
+        agentId: `ag_${threadId}`,
+        title: threadId,
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: nowIso,
+        lastActivityAt: nowIso,
+        archivedAt,
+        archivedReason: archivedAt ? "user" : null,
+      });
+    };
+    mkThread("thr_cb_task_src", botId);
+    mkThread("thr_cb_origin_arch", botId, nowIso);
+    mkThread("thr_cb_origin_other_bot", "other-bot");
+    mkThread("thr_cb_origin_live", botId);
+
+    runtime.setDispatchWakeupHooks({
+      onUnavailable: (dsp, reason) => {
+        unavailableEvents.push({ dispatchId: dsp.dispatchId, reason });
+      },
+    });
+    try {
+      // 1. Turn-after recovers from task.sourceThreadId
+      const task1 = memoryStore.createTask({
+        title: "Recover via sourceThreadId",
+        status: "in_progress",
+        ownerBotId: botId,
+        requesterKind: "member",
+        requesterId: "jerry",
+        sourceThreadId: "thr_cb_task_src",
+      });
+      const dsp1 = memoryStore.createBotDispatch({
+        sourceBotId: botId,
+        sourceThreadId: null,
+        targetAgentId: "ag_w_cb_1",
+        workspaceId: "ws_cb",
+        action: "create",
+        notifyOnComplete: true,
+        taskId: task1.taskId,
+        createdAt: nowIso,
+      });
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: dsp1.targetAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: "Recovered 1",
+        paseo: cbPaseo,
+      });
+      expect(sentByAgent.get("ag_thr_cb_task_src")?.some((t) => t.includes(dsp1.dispatchId))).toBe(
+        true,
+      );
+      expect(sentByAgent.get(primaryAgentId)).toBeUndefined();
+
+      // 2. Closed callback skips archived & cross-bot origin links and recovers active same-bot origin link
+      const task2 = memoryStore.createTask({
+        title: "Recover via origin link",
+        status: "in_progress",
+        ownerBotId: botId,
+        requesterKind: "member",
+        requesterId: "jerry",
+        sourceThreadId: null,
+      });
+      memoryStore.addTaskLink({
+        taskId: task2.taskId,
+        kind: "thread",
+        targetId: "thr_cb_origin_arch",
+        relation: "origin",
+        label: "Archived",
+      });
+      memoryStore.addTaskLink({
+        taskId: task2.taskId,
+        kind: "thread",
+        targetId: "thr_cb_origin_other_bot",
+        relation: "origin",
+        label: "Other bot",
+      });
+      memoryStore.addTaskLink({
+        taskId: task2.taskId,
+        kind: "thread",
+        targetId: "thr_cb_origin_live",
+        relation: "origin",
+        label: "Live origin",
+      });
+      const dsp2 = memoryStore.createBotDispatch({
+        sourceBotId: botId,
+        sourceThreadId: null,
+        targetAgentId: "ag_w_cb_2",
+        workspaceId: "ws_cb",
+        action: "create",
+        notifyOnComplete: true,
+        taskId: task2.taskId,
+        createdAt: nowIso,
+      });
+      await runtime.handleDispatchedAgentClosedOrArchived(dsp2.targetAgentId, cbPaseo);
+      expect(
+        sentByAgent.get("ag_thr_cb_origin_live")?.some((t) => t.includes(dsp2.dispatchId)),
+      ).toBe(true);
+      expect(sentByAgent.get("ag_thr_cb_origin_arch")).toBeUndefined();
+      expect(sentByAgent.get("ag_thr_cb_origin_other_bot")).toBeUndefined();
+      expect(sentByAgent.get(primaryAgentId)).toBeUndefined();
+
+      // 3. Missing recoverable thread fails closed on BOTH turn-after and closed callbacks
+      const dspMissTurn = memoryStore.createBotDispatch({
+        sourceBotId: botId,
+        sourceThreadId: null,
+        targetAgentId: "ag_w_cb_miss_1",
+        workspaceId: "ws_cb",
+        action: "create",
+        notifyOnComplete: true,
+        createdAt: nowIso,
+      });
+      const dspMissClose = memoryStore.createBotDispatch({
+        sourceBotId: botId,
+        sourceThreadId: null,
+        targetAgentId: "ag_w_cb_miss_2",
+        workspaceId: "ws_cb",
+        action: "create",
+        notifyOnComplete: true,
+        createdAt: nowIso,
+      });
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: dspMissTurn.targetAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: "Should fail closed",
+        paseo: cbPaseo,
+      });
+      await runtime.handleDispatchedAgentClosedOrArchived(dspMissClose.targetAgentId, cbPaseo);
+
+      expect(sentByAgent.get(primaryAgentId)).toBeUndefined();
+      expect(
+        memoryStore
+          .listTriggerRuns(botId, 20)
+          .some(
+            (r) => r.triggerId === `dispatch:${dspMissTurn.dispatchId}` && r.status === "failed",
+          ),
+      ).toBe(true);
+      expect(
+        memoryStore
+          .listTriggerRuns(botId, 20)
+          .some(
+            (r) => r.triggerId === `dispatch:${dspMissClose.dispatchId}` && r.status === "failed",
+          ),
+      ).toBe(true);
+      expect(notifications.some((n) => n.title.includes(dspMissTurn.dispatchId))).toBe(true);
+      expect(notifications.some((n) => n.title.includes(dspMissClose.dispatchId))).toBe(true);
+      expect(unavailableEvents.map((e) => e.dispatchId)).toEqual(
+        expect.arrayContaining([dspMissTurn.dispatchId, dspMissClose.dispatchId]),
+      );
+    } finally {
+      runtime.setDispatchWakeupHooks(null);
+    }
+  });
+
+  it("never falls back to primary in collectIdleReconcileCandidates and supports ad-hoc dedicated periodic-learning runs", async () => {
+    const liveAgents = new Map<string, Record<string, unknown>>();
+    const sentByAgent = new Map<string, string[]>();
+    let seq = 0;
+    let failCreate = false;
+    const localPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => {
+          if (failCreate) return {};
+          const id = `ag_s4_${++seq}`;
+          liveAgents.set(id, {
+            id,
+            status: "idle",
+            pendingPermissions: [],
+            waitingOn: 0,
+            localWaitingOn: 0,
+            backgroundWork: { count: 0 },
+          });
+          return { id };
+        },
+        list: async () => ({
+          entries: Array.from(liveAgents.values()),
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            const list = sentByAgent.get(agentId) ?? [];
+            list.push(text);
+            sentByAgent.set(agentId, list);
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      getPaseo: () => localPaseo,
+    });
+
+    const botRes = await runtime.createBot(
+      {
+        id: "stage4-bot",
+        name: "Stage 4 Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        guardrails: {
+          dailyBudgetUsd: 0,
+          maxAutoRunsPerHour: 20,
+          eventCooldownSec: 0,
+          writePolicy: "auto",
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce",
+        },
+      },
+      localPaseo,
+    );
+    const botId = botRes.summary.bot.id;
+    const primaryThread = botRes.summary.threads[0]!;
+    const tBase = Date.parse("2026-12-20T10:00:00.000Z");
+    const termIso = new Date(tBase).toISOString();
+
+    const originThr = "thr_s4_origin";
+    const archThr = "thr_s4_arch";
+    memoryStore.upsertThread({
+      threadId: originThr,
+      botId,
+      agentId: "ag_s4_origin",
+      title: "Origin Topic",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: termIso,
+      lastActivityAt: termIso,
+    });
+    memoryStore.upsertThread({
+      threadId: archThr,
+      botId,
+      agentId: "ag_s4_arch",
+      title: "Archived Origin",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: termIso,
+      lastActivityAt: termIso,
+      archivedAt: termIso,
+      archivedReason: "user",
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_s4_other_bot",
+      botId: "other-bot",
+      agentId: "ag_s4_other_bot",
+      title: "Other Bot Topic",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: termIso,
+      lastActivityAt: termIso,
+    });
+    liveAgents.set("ag_s4_origin", {
+      id: "ag_s4_origin",
+      status: "idle",
+      pendingPermissions: [],
+      waitingOn: 0,
+      localWaitingOn: 0,
+      backgroundWork: { count: 0 },
+    });
+
+    const addDoneWorkerTask = (opts: {
+      title: string;
+      agentId: string;
+      originLinks?: string[];
+    }) => {
+      const task = memoryStore.createTask({
+        title: opts.title,
+        status: "in_progress",
+        ownerBotId: botId,
+        requesterKind: "member",
+        requesterId: "jerry",
+        sourceThreadId: null,
+      });
+      for (const tid of opts.originLinks ?? []) {
+        memoryStore.addTaskLink({
+          taskId: task.taskId,
+          kind: "thread",
+          targetId: tid,
+          relation: "origin",
+          label: tid,
+        });
+      }
+      memoryStore.addTaskLink({
+        taskId: task.taskId,
+        kind: "agent",
+        targetId: opts.agentId,
+        relation: "executes",
+        label: opts.title,
+      });
+      memoryStore.markTaskLinksTerminalAt("agent", opts.agentId, termIso);
+      liveAgents.set(opts.agentId, {
+        id: opts.agentId,
+        status: "idle",
+        updatedAt: termIso,
+        pendingPermissions: [],
+        waitingOn: 0,
+        localWaitingOn: 0,
+      });
+      const dsp = memoryStore.createBotDispatch({
+        sourceBotId: botId,
+        sourceThreadId: null,
+        targetAgentId: opts.agentId,
+        workspaceId: "ws_s4",
+        action: "create",
+        notifyOnComplete: false,
+        taskId: task.taskId,
+      });
+      memoryStore.updateBotDispatchStatus(dsp.dispatchId, {
+        status: "completed",
+        completedAt: termIso,
+      });
+      return task;
+    };
+
+    // (a) No sourceThreadId and no valid origin link -> skipped (never routed to primary)
+    addDoneWorkerTask({ title: "Orphan no origin", agentId: "ag_w_s4_none" });
+    addDoneWorkerTask({
+      title: "Bad origin only",
+      agentId: "ag_w_s4_bad",
+      originLinks: [archThr, "thr_s4_other_bot"],
+    });
+    const taskWithOrigin = addDoneWorkerTask({
+      title: "Valid origin link",
+      agentId: "ag_w_s4_ok",
+      originLinks: [archThr, "thr_s4_other_bot", originThr],
+    });
+    const batches = await taskService.collectIdleReconcileCandidates({
+      paseo: localPaseo,
+      nowMs: tBase + 20 * 60_000,
+    });
+    expect(batches).toHaveLength(1);
+    expect(batches[0]?.targetThreadId).toBe(originThr);
+    expect(batches[0]?.tasks.map((t) => t.taskId)).toEqual([taskWithOrigin.taskId]);
+
+    // (b) Ad-hoc periodic-learning run without scheduleId routes to dedicated thr_sched_ thread & fails closed
+    failCreate = true;
+    await expect(
+      scheduler.triggerManualRun(
+        {
+          botId,
+          actorMemberId: "jerry",
+          prompt: "Run learning now",
+          threadMode: "dedicated",
+          dedicatedTriggerId: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+          dedicatedTitle: "Periodic Learning Digest",
+        },
+        localPaseo,
+        tBase + 25 * 60_000,
+      ),
+    ).rejects.toThrow(/returned no agent ID/i);
+    expect(sentByAgent.get(primaryThread.agentId)).toBeUndefined();
+    expect(notifications.some((n) => n.title.includes("Periodic Learning Digest"))).toBe(true);
+
+    failCreate = false;
+    const learnRes = await scheduler.triggerManualRun(
+      {
+        botId,
+        actorMemberId: "jerry",
+        prompt: "Run learning now",
+        threadMode: "dedicated",
+        dedicatedTriggerId: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+        dedicatedTitle: "Periodic Learning Digest",
+      },
+      localPaseo,
+      tBase + 26 * 60_000,
+    );
+    expect(learnRes.ok).toBe(true);
+    expect(learnRes.run.delivery).toBe("dedicated");
+    expect(learnRes.run.triggerId).toBe(BOT_PERIODIC_LEARNING_SCHEDULE_ID);
+    expect(learnRes.run.threadId?.startsWith("thr_sched_")).toBe(true);
+    expect(learnRes.run.threadId).not.toBe(primaryThread.threadId);
+    expect(sentByAgent.get(primaryThread.agentId)).toBeUndefined();
+    const learnThr = memoryStore.getThread(learnRes.run.threadId!)!;
+    const settleLearn = await runtime.handleScheduledRunTurnAfter({
+      botId,
+      botAgentId: learnThr.agentId,
+      threadId: learnThr.threadId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      promptText: "[from @jerry] [Manual Run · Periodic Learning Digest] Run learning now",
+      resultSummary: "Learning complete",
+      nowMs: tBase + 27 * 60_000,
+    });
+    expect(settleLearn.settledRunId).toBe(learnRes.run.runId);
   });
 });

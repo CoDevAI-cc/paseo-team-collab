@@ -1477,20 +1477,34 @@ export class BotDelegationCoordinator {
         let taskId: string | null = null;
         let taskAutoCreated = false;
         try {
-          thread = await this.botRuntime.ensureDelegationThread({
-            bot,
-            callerAgentId: context.agent.id,
-            callerTitle,
-            taskSummary,
-            actorMemberId,
-            threadMode: resolvedThreadMode,
-            taskId: threadTaskKey,
-            paseo: context.paseo,
-            onBeforeCreateThreadAgent: (actualThreadId) => {
-              this.pendingOpenContextByThreadId.set(actualThreadId, pendingEntry);
-              createdActualThreadId = actualThreadId;
-            },
-          });
+          try {
+            thread = await this.botRuntime.ensureDelegationThread({
+              bot,
+              callerAgentId: context.agent.id,
+              callerTitle,
+              taskSummary,
+              actorMemberId,
+              threadMode: resolvedThreadMode,
+              taskId: threadTaskKey,
+              paseo: context.paseo,
+              onBeforeCreateThreadAgent: (actualThreadId) => {
+                this.pendingOpenContextByThreadId.set(actualThreadId, pendingEntry);
+                createdActualThreadId = actualThreadId;
+              },
+            });
+          } catch (threadErr) {
+            const msg = threadErr instanceof Error ? threadErr.message : String(threadErr);
+            this.recordTriggerAudit({
+              botId: bot.id,
+              callerAgentId: context.agent.id,
+              status: "failed",
+              summary: `Delegation thread creation failed: ${msg}`.slice(0, 240),
+            });
+            return {
+              text: `Failed to create delegation thread for bot '${bot.id}': ${msg}`,
+              isError: true,
+            };
+          }
 
           const checkActiveConflict = () => {
             const existingActive = this.memoryStore.listActiveDelegationsByBotAgentId(
@@ -3567,15 +3581,24 @@ export class BotDelegationCoordinator {
     }
 
     const rawPlanTitle = params.request.title?.trim() || "Implementation Plan Approval";
-    const thread = await this.botRuntime.ensureDelegationThread({
-      bot: approverBot,
-      callerAgentId: params.agent.id,
-      callerTitle: params.agent.title ?? null,
-      taskSummary: `Plan Gate: ${rawPlanTitle}`,
-      actorMemberId,
-      threadMode: "reuse_caller",
-      paseo: params.paseo,
-    });
+    let thread!: Awaited<ReturnType<BotRuntime["ensureDelegationThread"]>>;
+    try {
+      thread = await this.botRuntime.ensureDelegationThread({
+        bot: approverBot,
+        callerAgentId: params.agent.id,
+        callerTitle: params.agent.title ?? null,
+        taskSummary: `Plan Gate: ${rawPlanTitle}`,
+        actorMemberId,
+        threadMode: "reuse_caller",
+        paseo: params.paseo,
+      });
+    } catch (threadErr) {
+      const msg = threadErr instanceof Error ? threadErr.message : String(threadErr);
+      escalateEarly(
+        `Approver bot '${approverBot.id}' failed to create delegation thread for plan gate (${msg}); awaiting human plan approval.`,
+      );
+      return false;
+    }
     const blockedPending = this.memoryStore
       .listActiveDelegationsByBotAgentId(thread.agentId)
       .find((item) => item.status === "waiting_permission" || item.status === "needs_input");
