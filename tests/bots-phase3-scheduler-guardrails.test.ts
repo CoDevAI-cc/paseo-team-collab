@@ -4914,8 +4914,10 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       { id: "ag_thr_attn", status: "idle", requiresAttention: true, archivedAt: null },
     ];
 
+    let replacementSeq = 0;
     const sweepPaseo = {
       agents: {
+        create: async () => ({ id: `ag_sweep_repl_${++replacementSeq}` }),
         list: async () => ({
           entries: liveEntries,
           pageInfo: { hasNextPage: false, endCursor: null },
@@ -5081,10 +5083,12 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       expect(memoryStore.getThread("thr_ready_due")?.archivedReason).toBe("paseo_archived");
 
       // Implicit dispatch fallback on user-archived thread does NOT reopen user-archived thread
+      // and spawns a dedicated non-primary human thread (never falling back to primary)
       addThr("thr_user_impl", "sweep-bot", {
         archivedAt: oldIso,
         archivedReason: "user",
       });
+      const sweepPrimaryId = memoryStore.listThreads("sweep-bot").find((t) => t.isPrimary)?.threadId;
       const implRes = await sweepRuntime.sendMessage(
         {
           botId: "sweep-bot",
@@ -5092,11 +5096,38 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
           actorMemberId: "jerry",
           text: "Implicit dispatch",
           allowArchivedFallback: true,
+          fallbackThreadTitle: "Follow-up Task",
         },
         sweepPaseo,
       );
       expect(implRes.threadId).not.toBe("thr_user_impl");
+      expect(implRes.threadId).not.toBe(sweepPrimaryId);
+      const replThr = memoryStore.getThread(implRes.threadId)!;
+      expect(replThr.isPrimary).toBe(false);
+      expect(replThr.kind).toBe("human");
+      expect(replThr.title).toBe("Follow-up Task");
       expect(memoryStore.getThread("thr_user_impl")?.archivedReason).toBe("user");
+
+      // Replacement thread creation failure throws loudly instead of falling back to primary
+      const brokenCreatePaseo = {
+        agents: {
+          create: async () => ({}),
+          ref: () => ({ send: async () => {} }),
+        },
+      } as unknown as PluginHookContext["paseo"];
+      await expect(
+        sweepRuntime.sendMessage(
+          {
+            botId: "sweep-bot",
+            threadId: "thr_user_impl",
+            actorMemberId: "jerry",
+            text: "Should fail",
+            allowArchivedFallback: true,
+            fallbackThreadTitle: "Broken Task",
+          },
+          brokenCreatePaseo,
+        ),
+      ).rejects.toThrow(/returned no agent ID/i);
     } finally {
       warnSpy.mockRestore();
     }
@@ -5762,5 +5793,251 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     } finally {
       runtime.setDispatchWakeupHooks(null);
     }
+  });
+
+  it("never falls back to primary in collectIdleReconcileCandidates and supports ad-hoc dedicated periodic-learning runs", async () => {
+    const liveAgents = new Map<string, Record<string, unknown>>();
+    const sentByAgent = new Map<string, string[]>();
+    let seq = 0;
+    let failCreate = false;
+    const localPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => {
+          if (failCreate) return {};
+          const id = `ag_s4_${++seq}`;
+          liveAgents.set(id, {
+            id,
+            status: "idle",
+            pendingPermissions: [],
+            waitingOn: 0,
+            localWaitingOn: 0,
+            backgroundWork: { count: 0 },
+          });
+          return { id };
+        },
+        list: async () => ({
+          entries: Array.from(liveAgents.values()),
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            const list = sentByAgent.get(agentId) ?? [];
+            list.push(text);
+            sentByAgent.set(agentId, list);
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      getPaseo: () => localPaseo,
+    });
+
+    const botRes = await runtime.createBot(
+      {
+        id: "stage4-bot",
+        name: "Stage 4 Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        guardrails: {
+          dailyBudgetUsd: 0,
+          maxAutoRunsPerHour: 20,
+          eventCooldownSec: 0,
+          writePolicy: "auto",
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce",
+        },
+      },
+      localPaseo,
+    );
+    const botId = botRes.summary.bot.id;
+    const primaryThread = botRes.summary.threads[0]!;
+    const tBase = Date.parse("2026-12-20T10:00:00.000Z");
+    const termIso = new Date(tBase).toISOString();
+
+    const originThr = "thr_s4_origin";
+    const archThr = "thr_s4_arch";
+    memoryStore.upsertThread({
+      threadId: originThr,
+      botId,
+      agentId: "ag_s4_origin",
+      title: "Origin Topic",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: termIso,
+      lastActivityAt: termIso,
+    });
+    memoryStore.upsertThread({
+      threadId: archThr,
+      botId,
+      agentId: "ag_s4_arch",
+      title: "Archived Origin",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: termIso,
+      lastActivityAt: termIso,
+      archivedAt: termIso,
+      archivedReason: "user",
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_s4_other_bot",
+      botId: "other-bot",
+      agentId: "ag_s4_other_bot",
+      title: "Other Bot Topic",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: termIso,
+      lastActivityAt: termIso,
+    });
+    liveAgents.set("ag_s4_origin", {
+      id: "ag_s4_origin",
+      status: "idle",
+      pendingPermissions: [],
+      waitingOn: 0,
+      localWaitingOn: 0,
+      backgroundWork: { count: 0 },
+    });
+
+    const addDoneWorkerTask = (opts: { title: string; agentId: string; originLinks?: string[] }) => {
+      const task = memoryStore.createTask({
+        title: opts.title,
+        status: "in_progress",
+        ownerBotId: botId,
+        requesterKind: "member",
+        requesterId: "jerry",
+        sourceThreadId: null,
+      });
+      for (const tid of opts.originLinks ?? []) {
+        memoryStore.addTaskLink({
+          taskId: task.taskId,
+          kind: "thread",
+          targetId: tid,
+          relation: "origin",
+          label: tid,
+        });
+      }
+      memoryStore.addTaskLink({
+        taskId: task.taskId,
+        kind: "agent",
+        targetId: opts.agentId,
+        relation: "executes",
+        label: opts.title,
+      });
+      memoryStore.markTaskLinksTerminalAt("agent", opts.agentId, termIso);
+      liveAgents.set(opts.agentId, {
+        id: opts.agentId,
+        status: "idle",
+        updatedAt: termIso,
+        pendingPermissions: [],
+        waitingOn: 0,
+        localWaitingOn: 0,
+      });
+      const dsp = memoryStore.createBotDispatch({
+        sourceBotId: botId,
+        sourceThreadId: null,
+        targetAgentId: opts.agentId,
+        workspaceId: "ws_s4",
+        action: "create",
+        notifyOnComplete: false,
+        taskId: task.taskId,
+      });
+      memoryStore.updateBotDispatchStatus(dsp.dispatchId, {
+        status: "completed",
+        completedAt: termIso,
+      });
+      return task;
+    };
+
+    // (a) No sourceThreadId and no valid origin link -> skipped (never routed to primary)
+    addDoneWorkerTask({ title: "Orphan no origin", agentId: "ag_w_s4_none" });
+    addDoneWorkerTask({
+      title: "Bad origin only",
+      agentId: "ag_w_s4_bad",
+      originLinks: [archThr, "thr_s4_other_bot"],
+    });
+    const taskWithOrigin = addDoneWorkerTask({
+      title: "Valid origin link",
+      agentId: "ag_w_s4_ok",
+      originLinks: [archThr, "thr_s4_other_bot", originThr],
+    });
+    const batches = await taskService.collectIdleReconcileCandidates({
+      paseo: localPaseo,
+      nowMs: tBase + 20 * 60_000,
+    });
+    expect(batches).toHaveLength(1);
+    expect(batches[0]?.targetThreadId).toBe(originThr);
+    expect(batches[0]?.tasks.map((t) => t.taskId)).toEqual([taskWithOrigin.taskId]);
+
+    // (b) Ad-hoc periodic-learning run without scheduleId routes to dedicated thr_sched_ thread & fails closed
+    failCreate = true;
+    await expect(
+      scheduler.triggerManualRun(
+        {
+          botId,
+          actorMemberId: "jerry",
+          prompt: "Run learning now",
+          threadMode: "dedicated",
+          dedicatedTriggerId: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+          dedicatedTitle: "Periodic Learning Digest",
+        },
+        localPaseo,
+        tBase + 25 * 60_000,
+      ),
+    ).rejects.toThrow(/returned no agent ID/i);
+    expect(sentByAgent.get(primaryThread.agentId)).toBeUndefined();
+    expect(notifications.some((n) => n.title.includes("Periodic Learning Digest"))).toBe(true);
+
+    failCreate = false;
+    const learnRes = await scheduler.triggerManualRun(
+      {
+        botId,
+        actorMemberId: "jerry",
+        prompt: "Run learning now",
+        threadMode: "dedicated",
+        dedicatedTriggerId: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+        dedicatedTitle: "Periodic Learning Digest",
+      },
+      localPaseo,
+      tBase + 26 * 60_000,
+    );
+    expect(learnRes.ok).toBe(true);
+    expect(learnRes.run.delivery).toBe("dedicated");
+    expect(learnRes.run.triggerId).toBe(BOT_PERIODIC_LEARNING_SCHEDULE_ID);
+    expect(learnRes.run.threadId?.startsWith("thr_sched_")).toBe(true);
+    expect(learnRes.run.threadId).not.toBe(primaryThread.threadId);
+    expect(sentByAgent.get(primaryThread.agentId)).toBeUndefined();
+    const learnThr = memoryStore.getThread(learnRes.run.threadId!)!;
+    const settleLearn = await runtime.handleScheduledRunTurnAfter({
+      botId,
+      botAgentId: learnThr.agentId,
+      threadId: learnThr.threadId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      promptText: "[from @jerry] [Manual Run · Periodic Learning Digest] Run learning now",
+      resultSummary: "Learning complete",
+      nowMs: tBase + 27 * 60_000,
+    });
+    expect(settleLearn.settledRunId).toBe(learnRes.run.runId);
   });
 });

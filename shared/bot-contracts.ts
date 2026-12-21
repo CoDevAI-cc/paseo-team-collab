@@ -42,6 +42,7 @@ import {
   BotProfileScopeSchema,
   BotRuntimeSummarySchema,
   BotScheduleSchema,
+  BotScheduleThreadModeSchema,
   BotScopeSchema,
   BotSkillSummarySchema,
   BotTemplateIdSchema,
@@ -487,6 +488,9 @@ export const teamCollabBotsTriggerRunRpc = defineRpc({
     actorMemberId: z.string().trim().min(1).max(64),
     scheduleId: BotIdSchema.optional(),
     prompt: z.string().trim().min(1).max(4000).optional(),
+    threadMode: BotScheduleThreadModeSchema.optional(),
+    dedicatedTriggerId: BotIdSchema.optional(),
+    dedicatedTitle: z.string().trim().min(1).max(100).optional(),
   }),
   output: z.object({
     ok: z.boolean(),

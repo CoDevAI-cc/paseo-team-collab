@@ -862,11 +862,18 @@ export function BotInspectorPanels({
     if (!canEdit || !actorMemberId || !hostEntry.triggerBotRun) return;
     setSaving(true);
     try {
-      const prompt = learningSchedule?.prompt ?? buildDefaultLearningSchedule(bot, locale).prompt;
+      const defaultLearning = learningSchedule ? null : buildDefaultLearningSchedule(bot, locale);
       const res = await hostEntry.triggerBotRun({
         botId: bot.id,
         actorMemberId,
-        ...(learningSchedule ? { scheduleId: learningSchedule.id } : { prompt }),
+        ...(learningSchedule
+          ? { scheduleId: learningSchedule.id }
+          : {
+              prompt: defaultLearning!.prompt,
+              threadMode: "dedicated",
+              dedicatedTriggerId: BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+              dedicatedTitle: defaultLearning!.name,
+            }),
       });
       if (res.ok) {
         toast.show(t("bots.toastRunQueued"), { variant: "success" });

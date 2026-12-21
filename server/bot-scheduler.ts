@@ -1232,7 +1232,18 @@ export class BotScheduler {
       throw new Error("A non-empty prompt or valid scheduleId is required");
     }
 
-    const triggerId = schedule ? schedule.id : "manual";
+    const adHocDedicated = !schedule && input.threadMode === "dedicated";
+    const triggerId = schedule
+      ? schedule.id
+      : adHocDedicated
+        ? input.dedicatedTriggerId?.trim() || "manual"
+        : "manual";
+    const effectiveTitle = schedule
+      ? schedule.name
+      : adHocDedicated
+        ? input.dedicatedTitle?.trim() ||
+          (triggerId === BOT_PERIODIC_LEARNING_SCHEDULE_ID ? "Periodic Learning Digest" : triggerId)
+        : null;
     const nowIso = new Date(nowMs).toISOString();
     const guardrail = this.getGuardrailStatus(bot, nowMs);
 
@@ -1269,13 +1280,13 @@ export class BotScheduler {
     if (!paseo?.agents?.ref) {
       throw new Error("Paseo agents API is unavailable on this host");
     }
-    const baseText = schedule
-      ? `[Manual Run · ${schedule.name}] ${rawPrompt}`
+    const baseText = effectiveTitle
+      ? `[Manual Run · ${effectiveTitle}] ${rawPrompt}`
       : `[Manual Run] ${rawPrompt}`;
     const runId = makeRunId();
     const expectsDedicated = schedule
-      ? (schedule.threadMode ?? "dedicated") === "dedicated"
-      : false;
+      ? (input.threadMode ?? schedule.threadMode ?? "dedicated") === "dedicated"
+      : input.threadMode === "dedicated";
     let target: Awaited<ReturnType<BotRuntime["resolveManualRunTargetThread"]>>;
     try {
       target = await this.botRuntime.resolveManualRunTargetThread(
@@ -1283,11 +1294,16 @@ export class BotScheduler {
         schedule,
         input.actorMemberId,
         paseo,
+        {
+          ...(input.threadMode ? { threadMode: input.threadMode } : {}),
+          ...(input.dedicatedTriggerId ? { dedicatedTriggerId: input.dedicatedTriggerId } : {}),
+          ...(input.dedicatedTitle ? { dedicatedTitle: input.dedicatedTitle } : {}),
+        },
       );
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       const failedSummary = formatSettledTriggerRunSummary(
-        schedule?.name ?? "manual",
+        effectiveTitle ?? "manual",
         "failed",
         errMsg,
         "manual",
@@ -1314,9 +1330,9 @@ export class BotScheduler {
       if (expectsDedicated) {
         await this.notifyDedicatedThreadFailure({
           bot,
-          title: `手动触发「${schedule?.name ?? triggerId}」专属线程创建失败`,
+          title: `手动触发「${effectiveTitle ?? triggerId}」专属线程创建失败`,
           body: `专属线程创建失败（${formatScheduleFallbackReason(err)}），本次执行已中止，未回落至主线程。`,
-          contextLabel: `manual run dedicated thread '${schedule?.name ?? triggerId}' (${triggerId})`,
+          contextLabel: `manual run dedicated thread '${effectiveTitle ?? triggerId}' (${triggerId})`,
         });
       }
       throw err;

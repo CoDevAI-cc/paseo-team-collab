@@ -47,6 +47,7 @@ import { BOT_PRESET_SVGS, BotAvatar } from "../client/bot-avatars.js";
 import { BotDock } from "../client/bot-dock.js";
 import { BotEditorModal } from "../client/bot-editor-modal.js";
 import { BotInboxSheet } from "../client/bot-inbox-sheet.js";
+import { BotInspectorPanels } from "../client/bot-inspector-panels.js";
 import { BotSkillsTriggersPanels } from "../client/bot-skills-triggers-panels.js";
 import { BotWorkbenchScreen } from "../client/bot-workbench-screen.js";
 import {
@@ -2848,6 +2849,93 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       )[0];
       expect(newDedBtn).toBeDefined();
       expect(newPriBtn).toBeDefined();
+    } finally {
+      if (renderer) await act(async () => renderer.unmount());
+      reg.dispose();
+    }
+  });
+
+  it("sends threadMode='dedicated' with periodic-learning triggerId when running learning ad-hoc without an existing schedule", async () => {
+    setPlatformOs("ios");
+    const triggerCalls: Array<Record<string, unknown>> = [];
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      triggerBotRun: async (input) => {
+        triggerCalls.push({ ...input });
+        return {
+          ok: true,
+          run: {
+            runId: "run_learn_1",
+            botId: input.botId,
+            source: "manual",
+            triggerId: input.dedicatedTriggerId ?? "manual",
+            status: "queued",
+            summary: "Queued",
+            delivery: "dedicated",
+            createdAt: "2026-12-20T10:00:00.000Z",
+          },
+        };
+      },
+    });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(BotInspectorPanels, {
+            activeTab: "memory",
+            theme: TEST_THEME,
+            hostEntry: reg.entry,
+            bot: {
+              ...SAMPLE_BOT_SUMMARY.bot,
+              schedules: [],
+            },
+            actorMemberId: "jerry",
+            canEdit: true,
+            soulMarkdown: "",
+            coreMemoryMarkdown: "",
+            coreMemoryBytes: 0,
+            memoryDocs: [],
+            mcpTemplates: [],
+            configuredSecretKeys: [],
+            skills: [],
+            onRefreshBrain: async () => {},
+          }),
+        );
+      });
+      const runBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.findAll(
+            (c) =>
+              Array.isArray(c.children) && c.children.includes("bots.learningRunNowAction"),
+          ).length > 0,
+      )[0]!;
+      expect(runBtn).toBeDefined();
+      await act(async () => {
+        await runBtn.props.onPress();
+      });
+      expect(triggerCalls).toHaveLength(1);
+      expect(triggerCalls[0]).toEqual(
+        expect.objectContaining({
+          botId: SAMPLE_BOT_SUMMARY.bot.id,
+          actorMemberId: "jerry",
+          threadMode: "dedicated",
+          dedicatedTriggerId: "periodic-learning",
+        }),
+      );
+      expect(triggerCalls[0]?.scheduleId).toBeUndefined();
+      expect(typeof triggerCalls[0]?.dedicatedTitle).toBe("string");
     } finally {
       if (renderer) await act(async () => renderer.unmount());
       reg.dispose();

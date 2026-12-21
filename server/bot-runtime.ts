@@ -106,6 +106,7 @@ import {
   type BotRuntimeStatus,
   type BotRuntimeSummary,
   type BotSchedule,
+  type BotScheduleThreadMode,
   type BotThreadArchivedReason,
   type BotThreadAutoArchivePauseReason,
   type BotThreadSummary,
@@ -1289,6 +1290,59 @@ export class BotRuntime {
     }
   }
 
+  private async createReplacementHumanThread(params: {
+    bot: BotDefinition;
+    actorMemberId: string | null | undefined;
+    title?: string;
+    paseo: PaseoApi | null | undefined;
+    reasonContext: string;
+  }): Promise<BotThreadSummary> {
+    const activeThreads = this.memoryStore.listThreads(params.bot.id);
+    const allThreads = this.memoryStore.listThreads(params.bot.id, { includeArchived: true });
+    const threadId = this.generateUniqueThreadId("thr");
+    const explicitTitle = typeof params.title === "string" ? params.title.trim() : "";
+    const baseTitle = explicitTitle || `${params.bot.name} · #${allThreads.length + 1}`;
+    const activeTitleKeys = new Set(activeThreads.map((t) => t.title.trim().toLowerCase()));
+    let title = baseTitle.slice(0, 120);
+    if (activeTitleKeys.has(title.toLowerCase())) {
+      let suffix = 2;
+      const formatTagged = (n: number): string => {
+        const tag = ` #${n}`;
+        return `${baseTitle.slice(0, 120 - tag.length)}${tag}`;
+      };
+      while (activeTitleKeys.has(formatTagged(suffix).toLowerCase())) {
+        suffix += 1;
+      }
+      title = formatTagged(suffix);
+    }
+    const createdAgentId = await this.createManagedThreadAgent({
+      bot: params.bot,
+      threadId,
+      title,
+      paseo: params.paseo,
+    });
+    if (!createdAgentId) {
+      throw new Error(
+        `Failed to create replacement thread '${title}' (${threadId}) for bot '${params.bot.id}' (${params.reasonContext}): Paseo agents.create returned no agent ID`,
+      );
+    }
+    const now = new Date().toISOString();
+    const record: BotThreadSummary = {
+      threadId,
+      botId: params.bot.id,
+      agentId: createdAgentId,
+      title,
+      isPrimary: false,
+      kind: "human",
+      titleSource: explicitTitle ? "user" : "auto",
+      createdByMemberId: params.actorMemberId ?? params.bot.ownerMemberId,
+      createdAt: now,
+      lastActivityAt: now,
+    };
+    this.memoryStore.upsertThread(record);
+    return record;
+  }
+
   private async ensureThreadAgent(params: {
     bot: BotDefinition;
     requestedThreadId?: string;
@@ -1296,6 +1350,7 @@ export class BotRuntime {
     paseo: PaseoApi | null | undefined;
     reopenSoftArchived?: boolean;
     allowArchivedFallback?: boolean;
+    fallbackThreadTitle?: string;
     strictThreadId?: boolean;
   }): Promise<BotThreadSummary> {
     const { bot, requestedThreadId, actorMemberId, paseo } = params;
@@ -1306,39 +1361,52 @@ export class BotRuntime {
         return matched;
       }
       const archived = this.memoryStore.getThread(requestedThreadId);
-      if (archived && archived.botId === bot.id && archived.archivedAt) {
-        if (archived.archivedReason === "paseo_archived") {
-          if (!params.allowArchivedFallback) {
-            throw new Error(
-              `Cannot send message to thread '${archived.threadId}' because its underlying Paseo agent was archived; open a new thread instead.`,
-            );
-          }
-        } else if (params.reopenSoftArchived) {
-          if (params.allowArchivedFallback) {
-            // Implicit dispatch reusing old sourceThreadId: only auto-reopen tasks_completed,
-            // and fall back cleanly on user-archived or failed/dead probes.
-            if (archived.archivedReason === "tasks_completed") {
-              const reopenRes = await this.reopenThreadIfSoftArchived({
-                threadIds: [archived.threadId],
-                expectedBotId: bot.id,
-                allowedReasons: ["tasks_completed"],
-                mode: "system",
-                paseo,
-              });
-              if (reopenRes.reopenedThreadIds.includes(archived.threadId)) {
-                return this.memoryStore.getThread(archived.threadId) ?? archived;
-              }
-            }
-          } else {
-            await this.reopenThreadIfSoftArchived({
-              threadIds: [archived.threadId],
-              expectedBotId: bot.id,
-              allowedReasons: ["tasks_completed", "user", "auto_stale"],
-              mode: "explicit",
-              paseo,
-            });
+      if (params.allowArchivedFallback) {
+        if (
+          archived &&
+          archived.botId === bot.id &&
+          archived.archivedAt &&
+          archived.archivedReason === "tasks_completed" &&
+          params.reopenSoftArchived
+        ) {
+          const reopenRes = await this.reopenThreadIfSoftArchived({
+            threadIds: [archived.threadId],
+            expectedBotId: bot.id,
+            allowedReasons: ["tasks_completed"],
+            mode: "system",
+            paseo,
+          });
+          if (reopenRes.reopenedThreadIds.includes(archived.threadId)) {
             return this.memoryStore.getThread(archived.threadId) ?? archived;
           }
+        }
+        const reasonContext =
+          archived && archived.botId === bot.id
+            ? `source thread '${requestedThreadId}' archived (${archived.archivedReason ?? "unknown"})`
+            : `source thread '${requestedThreadId}' unavailable`;
+        return this.createReplacementHumanThread({
+          bot,
+          actorMemberId,
+          title: params.fallbackThreadTitle?.trim() || archived?.title?.trim(),
+          paseo,
+          reasonContext,
+        });
+      }
+      if (archived && archived.botId === bot.id && archived.archivedAt) {
+        if (archived.archivedReason === "paseo_archived") {
+          throw new Error(
+            `Cannot send message to thread '${archived.threadId}' because its underlying Paseo agent was archived; open a new thread instead.`,
+          );
+        }
+        if (params.reopenSoftArchived) {
+          await this.reopenThreadIfSoftArchived({
+            threadIds: [archived.threadId],
+            expectedBotId: bot.id,
+            allowedReasons: ["tasks_completed", "user", "auto_stale"],
+            mode: "explicit",
+            paseo,
+          });
+          return this.memoryStore.getThread(archived.threadId) ?? archived;
         }
       }
       if (params.strictThreadId) {
@@ -4225,7 +4293,11 @@ export class BotRuntime {
   }
 
   async sendMessage(
-    input: TeamCollabBotsSendInput & { allowArchivedFallback?: boolean; strictThreadId?: boolean },
+    input: TeamCollabBotsSendInput & {
+      allowArchivedFallback?: boolean;
+      fallbackThreadTitle?: string;
+      strictThreadId?: boolean;
+    },
     paseo: PaseoApi | null | undefined,
   ): Promise<{ ok: boolean; threadId: string; agentId: string }> {
     const bot = this.botStore.getBot(input.botId);
@@ -4244,6 +4316,7 @@ export class BotRuntime {
       paseo,
       reopenSoftArchived: true,
       allowArchivedFallback: input.allowArchivedFallback,
+      fallbackThreadTitle: input.fallbackThreadTitle,
       strictThreadId: input.strictThreadId,
     });
 
@@ -4421,16 +4494,36 @@ export class BotRuntime {
     schedule: BotSchedule | null,
     actorMemberId: string | null | undefined,
     paseo: PaseoApi,
+    options?: {
+      threadMode?: BotScheduleThreadMode;
+      dedicatedTriggerId?: string | null;
+      dedicatedTitle?: string | null;
+    },
   ): Promise<{
     thread: BotThreadSummary;
     delivery: BotTriggerRunDelivery;
     fallbackReason?: string;
   }> {
-    if (schedule && (schedule.threadMode ?? "dedicated") === "dedicated") {
-      const thread = await this.ensureDedicatedScheduleThread(bot, schedule, paseo);
+    if (schedule) {
+      const effectiveMode = options?.threadMode ?? schedule.threadMode ?? "dedicated";
+      if (effectiveMode === "dedicated") {
+        const thread = await this.ensureDedicatedScheduleThread(bot, schedule, paseo);
+        if (thread.isPrimary) {
+          throw new Error(
+            `Dedicated schedule thread creation for bot '${bot.id}' schedule '${schedule.name}' (${schedule.id}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
+          );
+        }
+        return { thread, delivery: "dedicated" };
+      }
+    } else if (options?.threadMode === "dedicated") {
+      const triggerId = options.dedicatedTriggerId?.trim() || "manual";
+      const name =
+        options.dedicatedTitle?.trim() ||
+        (triggerId === BOT_PERIODIC_LEARNING_SCHEDULE_ID ? "Periodic Learning Digest" : triggerId);
+      const thread = await this.ensureDedicatedScheduleThread(bot, { id: triggerId, name }, paseo);
       if (thread.isPrimary) {
         throw new Error(
-          `Dedicated schedule thread creation for bot '${bot.id}' schedule '${schedule.name}' (${schedule.id}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
+          `Dedicated manual run thread creation for bot '${bot.id}' trigger '${name}' (${triggerId}) unexpectedly returned the primary thread: ${DEDICATED_SCHEDULE_UNSUPPORTED_FALLBACK_REASON}`,
         );
       }
       return { thread, delivery: "dedicated" };
@@ -5487,7 +5580,10 @@ export class BotRuntime {
         const schedule = this.botStore
           .getBot(candidate.botId)
           ?.schedules.find((s) => s.id === candidate.triggerId);
-        const name = schedule?.name?.trim() ?? "";
+        let name = schedule?.name?.trim() ?? "";
+        if (!name && candidate.source === "manual" && candidate.threadTitle?.startsWith("Auto · ")) {
+          name = candidate.threadTitle.slice("Auto · ".length).trim();
+        }
         if (name && name === tag.name) {
           matched = candidate;
           matchedScheduleName = name;

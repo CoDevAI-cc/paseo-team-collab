@@ -170,6 +170,7 @@ export type TaskDispatchSender = (params: {
   paseo?: unknown;
   forceNewThread?: boolean;
   allowArchivedFallback?: boolean;
+  fallbackThreadTitle?: string;
 }) => Promise<{ ok: boolean; threadId: string; agentId: string }>;
 
 export type TaskThreadReopener = (params: {
@@ -3053,6 +3054,9 @@ export class BotTaskService {
       message: lines.join("\n"),
       paseo: params.paseo,
       allowArchivedFallback: !hasExplicitThread,
+      ...(!hasExplicitThread && existing.title.trim()
+        ? { fallbackThreadTitle: existing.title.trim() }
+        : {}),
     });
     if (!sendRes?.ok || !sendRes.threadId) {
       throw new Error(`Failed to dispatch task '${existing.taskId}' to bot '${ownerBot.id}'.`);
@@ -4926,7 +4930,13 @@ export class BotTaskService {
         nowMs,
       });
 
-      const primaryThread = activeThreads.find((t) => t.isPrimary && !t.archivedAt) ?? null;
+      const missingSourceTaskIds = hydrated
+        .filter((t) => !t.sourceThreadId)
+        .map((t) => t.taskId);
+      const linksByTaskId =
+        missingSourceTaskIds.length > 0
+          ? this.memoryStore.listTaskLinksForTasks(missingSourceTaskIds)
+          : new Map<string, ReturnType<BotMemoryStore["listTaskLinks"]>>();
       const tasksByThread = new Map<string, IdleReconcileTaskItem[]>();
       const graceMs = graceMinutes * 60_000;
 
@@ -4953,10 +4963,23 @@ export class BotTaskService {
           ? "needs_review"
           : "pending_confirm";
 
-        // Resolve target thread: never wake archived sourceThreadId or cross-route to Primary.
-        const targetThread = task.sourceThreadId
+        // Resolve target thread: never wake archived sourceThreadId or fall back to Primary.
+        let targetThread = task.sourceThreadId
           ? (this.memoryStore.getThread(task.sourceThreadId) ?? null)
-          : primaryThread;
+          : null;
+        if (!task.sourceThreadId) {
+          const links = linksByTaskId.get(task.taskId) ?? [];
+          for (const link of links) {
+            if (link.kind !== "thread" || link.relation !== "origin") {
+              continue;
+            }
+            const candidate = this.memoryStore.getThread(link.targetId) ?? null;
+            if (candidate && !candidate.archivedAt && candidate.botId === bot.id) {
+              targetThread = candidate;
+              break;
+            }
+          }
+        }
         if (!targetThread || targetThread.archivedAt || targetThread.botId !== bot.id) {
           continue;
         }
