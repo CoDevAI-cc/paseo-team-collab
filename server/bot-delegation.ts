@@ -133,6 +133,51 @@ interface SweepLiveAgentInfo {
   localWaitingOn: number;
 }
 
+function isAgentNotFoundError(err: unknown): boolean {
+  if (!err) return false;
+  let msg = "";
+  if (err instanceof Error) {
+    msg = err.message;
+  } else if (typeof err === "string") {
+    msg = err;
+  } else if (
+    typeof err === "object" &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string"
+  ) {
+    msg = (err as { message: string }).message;
+  } else {
+    msg = String(err);
+  }
+  return /\b(?:not\s*found|404|does\s+not\s+exist|unknown\s+agent)\b/i.test(msg);
+}
+
+function parseSweepLiveAgentInfo(raw: unknown): SweepLiveAgentInfo | null {
+  if (!raw || typeof raw !== "object") return null;
+  const unwrapped = (raw as { agent?: unknown }).agent;
+  const ag = (unwrapped && typeof unwrapped === "object" ? unwrapped : raw) as {
+    id?: unknown;
+    status?: unknown;
+    archivedAt?: unknown;
+    lastActivityAt?: unknown;
+    pendingPermissions?: unknown;
+    waitingOn?: unknown;
+    localWaitingOn?: unknown;
+  };
+  if (typeof ag.id !== "string" || !ag.id.trim()) return null;
+  return {
+    id: ag.id,
+    status: typeof ag.status === "string" ? ag.status.toLowerCase() : "unknown",
+    archivedAt: typeof ag.archivedAt === "string" && ag.archivedAt.trim() ? ag.archivedAt : null,
+    lastActivityAt: typeof ag.lastActivityAt === "string" ? ag.lastActivityAt : null,
+    pendingPermissions: Array.isArray(ag.pendingPermissions)
+      ? ag.pendingPermissions.length
+      : Number(ag.pendingPermissions ?? 0),
+    waitingOn: Number(ag.waitingOn ?? 0),
+    localWaitingOn: Number(ag.localWaitingOn ?? 0),
+  };
+}
+
 function isLiveAgentActive(live: SweepLiveAgentInfo | undefined): boolean {
   if (!live || live.archivedAt || live.status === "closed") {
     return false;
@@ -2350,34 +2395,15 @@ export class BotDelegationCoordinator {
       for (let page = 0; page < 20; page += 1) {
         const res = await paseo.agents.list(
           cursor
-            ? ({ page: { limit: 200, cursor } } as never)
-            : ({ page: { limit: 200 } } as never),
+            ? ({ includeBackground: true, page: { limit: 200, cursor } } as never)
+            : ({ includeBackground: true, page: { limit: 200 } } as never),
         );
         const entries = (res as { entries?: unknown[] })?.entries ?? [];
         for (const raw of entries) {
-          if (!raw || typeof raw !== "object") continue;
-          const unwrapped = (raw as { agent?: unknown }).agent;
-          const ag = (unwrapped && typeof unwrapped === "object" ? unwrapped : raw) as {
-            id?: unknown;
-            status?: unknown;
-            archivedAt?: unknown;
-            lastActivityAt?: unknown;
-            pendingPermissions?: unknown;
-            waitingOn?: unknown;
-            localWaitingOn?: unknown;
-          };
-          if (typeof ag.id !== "string" || !ag.id.trim()) continue;
-          out.set(ag.id, {
-            id: ag.id,
-            status: typeof ag.status === "string" ? ag.status.toLowerCase() : "unknown",
-            archivedAt: typeof ag.archivedAt === "string" ? ag.archivedAt : null,
-            lastActivityAt: typeof ag.lastActivityAt === "string" ? ag.lastActivityAt : null,
-            pendingPermissions: Array.isArray(ag.pendingPermissions)
-              ? ag.pendingPermissions.length
-              : Number(ag.pendingPermissions ?? 0),
-            waitingOn: Number(ag.waitingOn ?? 0),
-            localWaitingOn: Number(ag.localWaitingOn ?? 0),
-          });
+          const info = parseSweepLiveAgentInfo(raw);
+          if (info) {
+            out.set(info.id, info);
+          }
         }
         const pageInfo = (
           res as {
@@ -2404,6 +2430,49 @@ export class BotDelegationCoordinator {
       );
       return null;
     }
+  }
+
+  private async confirmMissingAgentForSweep(
+    agentId: string,
+    paseo: PaseoApi,
+  ): Promise<
+    | { kind: "alive"; info: SweepLiveAgentInfo }
+    | { kind: "dead"; archivedAt: string | null }
+    | { kind: "uncertain" }
+  > {
+    const ref = paseo?.agents?.ref?.(agentId) as { refresh?: () => Promise<unknown> } | undefined;
+    if (typeof ref?.refresh !== "function") {
+      return { kind: "uncertain" };
+    }
+    let refreshed: unknown = null;
+    try {
+      refreshed = await ref.refresh();
+    } catch (err) {
+      if (isAgentNotFoundError(err)) {
+        return { kind: "dead", archivedAt: null };
+      }
+      console.warn(
+        `[TeamCollab] Delegation sweep refresh probe failed for agent ${agentId}; skipping:`,
+        err instanceof Error ? err.message : String(err),
+      );
+      return { kind: "uncertain" };
+    }
+    if (
+      refreshed == null ||
+      (typeof refreshed === "object" &&
+        "agent" in refreshed &&
+        !(refreshed as { agent?: unknown }).agent)
+    ) {
+      return { kind: "dead", archivedAt: null };
+    }
+    const info = parseSweepLiveAgentInfo(refreshed);
+    if (!info) {
+      return { kind: "uncertain" };
+    }
+    if (info.archivedAt) {
+      return { kind: "dead", archivedAt: info.archivedAt };
+    }
+    return { kind: "alive", info };
   }
 
   private async settleDelegationFromSweep(
@@ -2476,7 +2545,17 @@ export class BotDelegationCoordinator {
         for (const dsp of dispatches) {
           if (seenDispatchIds.has(dsp.dispatchId)) continue;
           seenDispatchIds.add(dsp.dispatchId);
-          const liveTarget = liveMap.get(dsp.targetAgentId);
+          let liveTarget = liveMap.get(dsp.targetAgentId);
+          if (!liveTarget) {
+            const confirmed = await this.confirmMissingAgentForSweep(dsp.targetAgentId, paseo);
+            if (confirmed.kind === "uncertain") {
+              continue;
+            }
+            if (confirmed.kind === "alive") {
+              liveTarget = confirmed.info;
+              liveMap.set(dsp.targetAgentId, confirmed.info);
+            }
+          }
           if (!liveTarget || liveTarget.archivedAt || liveTarget.status === "closed") {
             recoveredDispatches += 1;
             await this.botRuntime.handleDispatchedAgentClosedOrArchived(
@@ -2520,8 +2599,20 @@ export class BotDelegationCoordinator {
         );
         const hasQueuedWakeup =
           (this.pendingWakeupDispatchIdsByThread.get(del.botThreadId)?.size ?? 0) > 0;
-        const liveBot = liveMap.get(del.botAgentId);
-        const botMissingOrArchived = !liveBot || Boolean(liveBot.archivedAt);
+        let liveBot = liveMap.get(del.botAgentId);
+        let botMissingOrArchived = Boolean(liveBot?.archivedAt);
+        if (!liveBot) {
+          const confirmed = await this.confirmMissingAgentForSweep(del.botAgentId, paseo);
+          if (confirmed.kind === "uncertain") {
+            continue;
+          }
+          if (confirmed.kind === "dead") {
+            botMissingOrArchived = true;
+          } else {
+            liveBot = confirmed.info;
+            liveMap.set(del.botAgentId, confirmed.info);
+          }
+        }
         const botIsIdle = Boolean(
           liveBot &&
           !liveBot.archivedAt &&

@@ -59,6 +59,7 @@ interface MockAgentState {
   title: string | null;
   status: "idle" | "running" | "error" | "closed";
   background?: boolean;
+  archivedAt?: string | null;
   lastActivityAt?: string;
   labels: Record<string, string>;
   metadata: Record<string, unknown>;
@@ -121,6 +122,7 @@ function createMockPaseoHarness(options?: { failReloadAgentIds?: Set<string> }) 
     title: ag.title,
     status: ag.status,
     background: Boolean(ag.background),
+    archivedAt: ag.archivedAt ?? null,
     lastActivityAt: ag.lastActivityAt ?? null,
     labels: ag.labels,
     metadata: ag.metadata,
@@ -225,8 +227,10 @@ function createMockPaseoHarness(options?: { failReloadAgentIds?: Set<string> }) 
         const ag = agents.get(id);
         return ag ? { agent: toAgentObj(ag) } : null;
       },
-      list: async () => ({
-        entries: Array.from(agents.values()).map((ag) => ({ agent: toAgentObj(ag) })),
+      list: async (opts?: { includeBackground?: boolean }) => ({
+        entries: Array.from(agents.values())
+          .filter((ag) => opts?.includeBackground === true || !ag.background)
+          .map((ag) => ({ agent: toAgentObj(ag) })),
         pageInfo: { hasNextPage: false, endCursor: null },
       }),
       ref: (id: string) => makeRef(id),
@@ -5517,6 +5521,248 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         (m) => m.agentId === callerId && m.text.includes("Status: failed"),
       );
       expect(failedMsgs).toHaveLength(1);
+    } finally {
+      localCoord.dispose();
+    }
+  });
+
+  it("passes includeBackground: true during sweepActiveDelegations and double-checks missing agents via ref().refresh()", async () => {
+    const harness = createMockPaseoHarness();
+    const listCalls: Array<Record<string, unknown> | undefined> = [];
+    const omittedFromList = new Set<string>();
+    const transientRefreshErrors = new Set<string>();
+
+    const wrappedPaseo = {
+      ...harness.paseo,
+      agents: {
+        ...harness.paseo.agents,
+        list: async (opts?: { includeBackground?: boolean; page?: unknown }) => {
+          listCalls.push(opts as Record<string, unknown> | undefined);
+          const res = (await harness.paseo.agents.list(opts as never)) as unknown as {
+            entries: Array<{ agent: { id: string } }>;
+            pageInfo: { hasNextPage: boolean; endCursor: string | null };
+          };
+          return {
+            ...res,
+            entries: res.entries.filter((entry) => !omittedFromList.has(entry.agent.id)),
+          };
+        },
+        ref: (agentId: string) => {
+          const baseRef = harness.paseo.agents.ref(agentId);
+          return {
+            ...baseRef,
+            refresh: async () => {
+              if (transientRefreshErrors.has(agentId)) {
+                throw new Error("ETIMEDOUT: transient Paseo RPC failure");
+              }
+              return baseRef.refresh();
+            },
+          };
+        },
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const localCoord = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getScheduler: () => scheduler,
+      daemonStartedAtMs: Date.parse("2026-12-20T10:00:00.000Z"),
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    try {
+      await runtime.createBot(
+        {
+          id: "bg-sweep-bot",
+          name: "BG Sweep Bot",
+          templateId: "conductor",
+          scope: "team",
+          actorMemberId: "jerry",
+        },
+        wrappedPaseo,
+      );
+      const bot = botStore.getBot("bg-sweep-bot")!;
+      const callerId = "ag_bg_caller";
+      harness.registerAgent({
+        id: callerId,
+        workspaceId: "ws_app",
+        cwd: "/repos/paseo-app",
+        title: "BG Caller",
+        status: "idle",
+        labels: { owner: "jerry" },
+        metadata: {},
+        pendingPermissions: [],
+      });
+
+      const createRunningDel = async (delId: string, createdAt: string) => {
+        const thr = await runtime.ensureDelegationThread({
+          bot,
+          callerAgentId: callerId,
+          callerTitle: "BG Caller",
+          taskSummary: `Task ${delId}`,
+          actorMemberId: "jerry",
+          threadMode: "new_thread",
+          paseo: wrappedPaseo,
+        });
+        expect(harness.agents.get(thr.agentId)?.background).toBe(true);
+        harness.agents.get(thr.agentId)!.status = "running";
+        memoryStore.createDelegation({
+          delegationId: delId,
+          callerAgentId: callerId,
+          callerWorkspaceId: "ws_app",
+          callerTitle: "BG Caller",
+          botId: bot.id,
+          botName: bot.name,
+          botThreadId: thr.threadId,
+          botAgentId: thr.agentId,
+          actorMemberId: "jerry",
+          taskSummary: `Task ${delId}`,
+          intent: "task",
+          mode: "async",
+          status: "running",
+          verdict: null,
+          resultSummary: null,
+          callbackDelivered: false,
+          createdAt,
+          updatedAt: createdAt,
+          completedAt: null,
+        });
+        return thr;
+      };
+
+      // Verify mock Paseo agents.list genuinely filters background: true unless includeBackground: true
+      const thrBgAlive = await createRunningDel("del_bg_alive", "2026-12-20T10:11:46.000Z");
+      const defaultListed = (await harness.paseo.agents.list()) as {
+        entries: Array<{ agent: { id: string } }>;
+      };
+      expect(defaultListed.entries.some((e) => e.agent.id === thrBgAlive.agentId)).toBe(false);
+
+      // Background worker dispatch linked to thrBgAlive
+      harness.registerAgent({
+        id: "ag_bg_worker",
+        workspaceId: "ws_app",
+        cwd: "/repos/paseo-app",
+        title: "BG Worker",
+        status: "running",
+        background: true,
+        labels: {},
+        metadata: {},
+        pendingPermissions: [],
+      });
+      const dspBg = memoryStore.createBotDispatch({
+        sourceBotId: bot.id,
+        sourceThreadId: thrBgAlive.threadId,
+        targetAgentId: "ag_bg_worker",
+        workspaceId: "ws_app",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Background worker task",
+      });
+
+      // 1. Background bot thread + background worker stay running across sweep (includeBackground: true)
+      // 2. Omitted from liveMap (pagination truncation) but ref().refresh() confirms alive -> stays running
+      const thrTruncated = await createRunningDel("del_list_truncated", "2026-12-20T10:11:46.000Z");
+      omittedFromList.add(thrTruncated.agentId);
+      harness.registerAgent({
+        id: "ag_bg_worker_truncated",
+        workspaceId: "ws_app",
+        cwd: "/repos/paseo-app",
+        title: "BG Worker Truncated",
+        status: "running",
+        background: true,
+        labels: {},
+        metadata: {},
+        pendingPermissions: [],
+      });
+      omittedFromList.add("ag_bg_worker_truncated");
+      const dspTruncated = memoryStore.createBotDispatch({
+        sourceBotId: bot.id,
+        sourceThreadId: thrTruncated.threadId,
+        targetAgentId: "ag_bg_worker_truncated",
+        workspaceId: "ws_app",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Truncated worker task",
+      });
+
+      // 3. Omitted from liveMap + ref().refresh() throws transient error -> conservatively skipped
+      const thrTransient = await createRunningDel(
+        "del_refresh_transient",
+        "2026-12-20T10:11:46.000Z",
+      );
+      omittedFromList.add(thrTransient.agentId);
+      transientRefreshErrors.add(thrTransient.agentId);
+      harness.registerAgent({
+        id: "ag_bg_worker_transient",
+        workspaceId: "ws_app",
+        cwd: "/repos/paseo-app",
+        title: "BG Worker Transient",
+        status: "running",
+        background: true,
+        labels: {},
+        metadata: {},
+        pendingPermissions: [],
+      });
+      omittedFromList.add("ag_bg_worker_transient");
+      transientRefreshErrors.add("ag_bg_worker_transient");
+      const dspTransient = memoryStore.createBotDispatch({
+        sourceBotId: bot.id,
+        sourceThreadId: thrBgAlive.threadId,
+        targetAgentId: "ag_bg_worker_transient",
+        workspaceId: "ws_app",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Transient worker task",
+      });
+
+      const firstSweep = await localCoord.sweepActiveDelegations(
+        wrappedPaseo,
+        Date.parse("2026-12-20T10:12:00.000Z"),
+      );
+      expect(listCalls.at(-1)).toEqual(expect.objectContaining({ includeBackground: true }));
+      expect(firstSweep.settled).toBe(0);
+      expect(firstSweep.recoveredDispatches).toBe(0);
+      expect(memoryStore.getDelegation("del_bg_alive")?.status).toBe("running");
+      expect(memoryStore.getBotDispatch(dspBg.dispatchId)?.status).toBe("running");
+      expect(memoryStore.getBotDispatch(dspTruncated.dispatchId)?.status).toBe("running");
+      expect(memoryStore.getBotDispatch(dspTransient.dispatchId)?.status).toBe("running");
+      expect(memoryStore.getDelegation("del_list_truncated")?.status).toBe("running");
+      expect(memoryStore.getDelegation("del_refresh_transient")?.status).toBe("running");
+
+      // 4a. Truly archived (with archivedAt populated in liveMap) -> settled as failed
+      const thrArchivedInList = await createRunningDel(
+        "del_archived_in_list",
+        "2026-12-20T10:11:46.000Z",
+      );
+      harness.agents.get(thrArchivedInList.agentId)!.archivedAt = "2026-12-20T10:12:10.000Z";
+      harness.agents.get(thrArchivedInList.agentId)!.status = "closed";
+
+      // 4b. Missing from liveMap AND ref().refresh() confirms archivedAt -> settled as failed
+      const thrArchivedRefresh = await createRunningDel(
+        "del_archived_refresh",
+        "2026-12-20T10:11:46.000Z",
+      );
+      omittedFromList.add(thrArchivedRefresh.agentId);
+      harness.agents.get(thrArchivedRefresh.agentId)!.archivedAt = "2026-12-20T10:12:10.000Z";
+      harness.agents.get(thrArchivedRefresh.agentId)!.status = "closed";
+
+      const secondSweep = await localCoord.sweepActiveDelegations(
+        wrappedPaseo,
+        Date.parse("2026-12-20T10:12:15.000Z"),
+      );
+      expect(secondSweep.settled).toBe(2);
+      expect(memoryStore.getDelegation("del_archived_in_list")?.status).toBe("failed");
+      expect(memoryStore.getDelegation("del_archived_in_list")?.resultSummary).toContain(
+        "archived or missing during sweep",
+      );
+      expect(memoryStore.getDelegation("del_archived_refresh")?.status).toBe("failed");
+      expect(memoryStore.getDelegation("del_archived_refresh")?.resultSummary).toContain(
+        "archived or missing during sweep",
+      );
+      expect(memoryStore.getDelegation("del_bg_alive")?.status).toBe("running");
+      expect(memoryStore.getDelegation("del_list_truncated")?.status).toBe("running");
+      expect(memoryStore.getDelegation("del_refresh_transient")?.status).toBe("running");
     } finally {
       localCoord.dispose();
     }
