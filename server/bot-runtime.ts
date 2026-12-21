@@ -4521,6 +4521,67 @@ export class BotRuntime {
     };
   }
 
+  private resolveDispatchCallbackThread(
+    bot: BotDefinition,
+    dispatch: BotDispatchRecord,
+  ): { kind: "explicit" | "recovered"; threadId: string } | { kind: "missing" } {
+    const explicitThreadId = dispatch.sourceThreadId?.trim();
+    if (explicitThreadId) {
+      return { kind: "explicit", threadId: explicitThreadId };
+    }
+    const cleanTaskId = dispatch.taskId?.trim();
+    if (cleanTaskId) {
+      const task = this.memoryStore.getTask(cleanTaskId);
+      const taskSourceThreadId = task?.sourceThreadId?.trim();
+      if (taskSourceThreadId) {
+        const thr = this.memoryStore.getThread(taskSourceThreadId);
+        if (thr && thr.botId === bot.id && !thr.archivedAt) {
+          return { kind: "recovered", threadId: thr.threadId };
+        }
+      }
+      const links = this.memoryStore.listTaskLinks(cleanTaskId);
+      for (const link of links) {
+        if (link.kind !== "thread" || link.relation !== "origin") {
+          continue;
+        }
+        const candidateId = link.targetId?.trim();
+        if (!candidateId) {
+          continue;
+        }
+        const thr = this.memoryStore.getThread(candidateId);
+        if (thr && thr.botId === bot.id && !thr.archivedAt) {
+          return { kind: "recovered", threadId: thr.threadId };
+        }
+      }
+    }
+    return { kind: "missing" };
+  }
+
+  private async notifyMissingDispatchCallbackThread(
+    bot: BotDefinition,
+    dispatch: BotDispatchRecord,
+    errMsg: string,
+  ): Promise<void> {
+    if (!this.botNotifier) {
+      return;
+    }
+    try {
+      await this.botNotifier.notifyTeammates({
+        bot,
+        hostId: this.getHostId(),
+        title: `派发回调「${dispatch.dispatchId}」缺少目标线程`,
+        body: errMsg,
+        severity: "warning",
+        targetMemberIds: [bot.ownerMemberId],
+      });
+    } catch (notifyErr) {
+      console.warn(
+        `[TeamCollab] Failed to notify owner for missing dispatch callback thread '${dispatch.dispatchId}':`,
+        notifyErr,
+      );
+    }
+  }
+
   async handleDispatchedAgentTurnAfter(params: {
     agentId: string;
     workspaceId?: string | null;
@@ -4660,18 +4721,38 @@ export class BotRuntime {
       ...(filesList.length > 0 ? [`Changed Files: ${filesList.join(", ")}`] : []),
       `Summary:\n${(rawSummary ?? "(no summary)").slice(0, 1200)}`,
     ];
-    if (dispatch.sourceThreadId) {
-      this.dispatchWakeupHooks?.onQueued?.(dispatch.sourceThreadId, dispatch.dispatchId, nowIso);
-    }
-    try {
-      await this.sendAutomatedMessage(
-        bot.id,
-        lines.join("\n"),
-        params.paseo,
-        dispatch.sourceThreadId
-          ? { threadId: dispatch.sourceThreadId, strictThreadId: true }
-          : undefined,
+    const callbackTarget = this.resolveDispatchCallbackThread(bot, dispatch);
+    if (callbackTarget.kind === "missing") {
+      const errMsg = `Dispatch callback '${dispatch.dispatchId}' for agent '${dispatch.targetAgentId}' is missing an active source thread; refusing to fall back to primary thread.`;
+      this.memoryStore.recordTriggerRun(
+        {
+          runId: `run_${crypto.randomBytes(6).toString("hex")}`,
+          botId: bot.id,
+          source: "event",
+          triggerId,
+          status: "failed",
+          summary: errMsg.slice(0, 240),
+          ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
+          createdAt: nowIso,
+        },
+        { settlementStatus: "failed", settledAt: nowIso },
       );
+      await this.notifyMissingDispatchCallbackThread(bot, dispatch, errMsg);
+      await this.dispatchWakeupHooks?.onUnavailable?.(
+        updatedDispatch,
+        errMsg,
+        params.paseo,
+        nowIso,
+      );
+      return;
+    }
+    const callbackThreadId = callbackTarget.threadId;
+    this.dispatchWakeupHooks?.onQueued?.(callbackThreadId, dispatch.dispatchId, nowIso);
+    try {
+      await this.sendAutomatedMessage(bot.id, lines.join("\n"), params.paseo, {
+        threadId: callbackThreadId,
+        strictThreadId: true,
+      });
       this.memoryStore.recordTriggerRun({
         runId: `run_${crypto.randomBytes(6).toString("hex")}`,
         botId: bot.id,
@@ -4682,14 +4763,13 @@ export class BotRuntime {
           0,
           240,
         ),
+        threadId: callbackThreadId,
         ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
         createdAt: nowIso,
       });
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
-      if (dispatch.sourceThreadId) {
-        this.dispatchWakeupHooks?.onCleared?.(dispatch.sourceThreadId, dispatch.dispatchId);
-      }
+      this.dispatchWakeupHooks?.onCleared?.(callbackThreadId, dispatch.dispatchId);
       this.memoryStore.recordTriggerRun({
         runId: `run_${crypto.randomBytes(6).toString("hex")}`,
         botId: bot.id,
@@ -4697,11 +4777,12 @@ export class BotRuntime {
         triggerId,
         status: "failed",
         summary: errMsg.slice(0, 240),
+        threadId: callbackThreadId,
         ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
         createdAt: nowIso,
       });
       await this.dispatchWakeupHooks?.onUnavailable?.(
-        updatedDispatch,
+        { ...updatedDispatch, sourceThreadId: callbackThreadId },
         errMsg,
         params.paseo,
         nowIso,
@@ -4796,18 +4877,33 @@ export class BotRuntime {
         "Status: closed",
         "Summary: Target agent was closed or archived before completing its active turn.",
       ];
-      if (dispatch.sourceThreadId) {
-        this.dispatchWakeupHooks?.onQueued?.(dispatch.sourceThreadId, dispatch.dispatchId, nowIso);
-      }
-      try {
-        await this.sendAutomatedMessage(
-          bot.id,
-          lines.join("\n"),
-          paseo,
-          dispatch.sourceThreadId
-            ? { threadId: dispatch.sourceThreadId, strictThreadId: true }
-            : undefined,
+      const callbackTarget = this.resolveDispatchCallbackThread(bot, dispatch);
+      if (callbackTarget.kind === "missing") {
+        const errMsg = `Dispatch close callback '${dispatch.dispatchId}' for agent '${dispatch.targetAgentId}' is missing an active source thread; refusing to fall back to primary thread.`;
+        this.memoryStore.recordTriggerRun(
+          {
+            runId: `run_${crypto.randomBytes(6).toString("hex")}`,
+            botId: bot.id,
+            source: "event",
+            triggerId,
+            status: "failed",
+            summary: errMsg.slice(0, 240),
+            ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
+            createdAt: nowIso,
+          },
+          { settlementStatus: "failed", settledAt: nowIso },
         );
+        await this.notifyMissingDispatchCallbackThread(bot, dispatch, errMsg);
+        await this.dispatchWakeupHooks?.onUnavailable?.(updatedDispatch, errMsg, paseo, nowIso);
+        continue;
+      }
+      const callbackThreadId = callbackTarget.threadId;
+      this.dispatchWakeupHooks?.onQueued?.(callbackThreadId, dispatch.dispatchId, nowIso);
+      try {
+        await this.sendAutomatedMessage(bot.id, lines.join("\n"), paseo, {
+          threadId: callbackThreadId,
+          strictThreadId: true,
+        });
         this.memoryStore.recordTriggerRun({
           runId: `run_${crypto.randomBytes(6).toString("hex")}`,
           botId: bot.id,
@@ -4815,14 +4911,13 @@ export class BotRuntime {
           triggerId,
           status: "queued",
           summary: `Dispatched agent ${dispatch.targetAgentId} closed/archived`.slice(0, 240),
+          threadId: callbackThreadId,
           ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
           createdAt: nowIso,
         });
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
-        if (dispatch.sourceThreadId) {
-          this.dispatchWakeupHooks?.onCleared?.(dispatch.sourceThreadId, dispatch.dispatchId);
-        }
+        this.dispatchWakeupHooks?.onCleared?.(callbackThreadId, dispatch.dispatchId);
         this.memoryStore.recordTriggerRun({
           runId: `run_${crypto.randomBytes(6).toString("hex")}`,
           botId: bot.id,
@@ -4830,10 +4925,16 @@ export class BotRuntime {
           triggerId,
           status: "failed",
           summary: errMsg.slice(0, 240),
+          threadId: callbackThreadId,
           ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
           createdAt: nowIso,
         });
-        await this.dispatchWakeupHooks?.onUnavailable?.(updatedDispatch, errMsg, paseo, nowIso);
+        await this.dispatchWakeupHooks?.onUnavailable?.(
+          { ...updatedDispatch, sourceThreadId: callbackThreadId },
+          errMsg,
+          paseo,
+          nowIso,
+        );
       }
     }
   }

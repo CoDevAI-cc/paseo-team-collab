@@ -5567,4 +5567,200 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       evtScheduler.dispose();
     }
   });
+
+  it("recovers missing dispatch sourceThreadId from task.sourceThreadId or active same-bot origin link, and fails closed otherwise", async () => {
+    const sentByAgent = new Map<string, string[]>();
+    const unavailableEvents: Array<{ dispatchId: string; reason: string }> = [];
+    const cbPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => ({ id: "ag_cb_primary" }),
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            const list = sentByAgent.get(agentId) ?? [];
+            list.push(text);
+            sentByAgent.set(agentId, list);
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const created = await runtime.createBot(
+      {
+        id: "cb-recover-bot",
+        name: "CB Recover Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      cbPaseo,
+    );
+    const botId = created.summary.bot.id;
+    const primaryAgentId = created.summary.bot.primaryAgentId!;
+
+    const nowIso = "2026-12-20T12:00:00.000Z";
+    const mkThread = (threadId: string, ownerBotId: string, archivedAt: string | null = null) => {
+      memoryStore.upsertThread({
+        threadId,
+        botId: ownerBotId,
+        agentId: `ag_${threadId}`,
+        title: threadId,
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: nowIso,
+        lastActivityAt: nowIso,
+        archivedAt,
+        archivedReason: archivedAt ? "user" : null,
+      });
+    };
+    mkThread("thr_cb_task_src", botId);
+    mkThread("thr_cb_origin_arch", botId, nowIso);
+    mkThread("thr_cb_origin_other_bot", "other-bot");
+    mkThread("thr_cb_origin_live", botId);
+
+    runtime.setDispatchWakeupHooks({
+      onUnavailable: (dsp, reason) => {
+        unavailableEvents.push({ dispatchId: dsp.dispatchId, reason });
+      },
+    });
+    try {
+      // 1. Turn-after recovers from task.sourceThreadId
+      const task1 = memoryStore.createTask({
+        title: "Recover via sourceThreadId",
+        status: "in_progress",
+        ownerBotId: botId,
+        requesterKind: "member",
+        requesterId: "jerry",
+        sourceThreadId: "thr_cb_task_src",
+      });
+      const dsp1 = memoryStore.createBotDispatch({
+        sourceBotId: botId,
+        sourceThreadId: null,
+        targetAgentId: "ag_w_cb_1",
+        workspaceId: "ws_cb",
+        action: "create",
+        notifyOnComplete: true,
+        taskId: task1.taskId,
+        createdAt: nowIso,
+      });
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: dsp1.targetAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: "Recovered 1",
+        paseo: cbPaseo,
+      });
+      expect(sentByAgent.get("ag_thr_cb_task_src")?.some((t) => t.includes(dsp1.dispatchId))).toBe(
+        true,
+      );
+      expect(sentByAgent.get(primaryAgentId)).toBeUndefined();
+
+      // 2. Closed callback skips archived & cross-bot origin links and recovers active same-bot origin link
+      const task2 = memoryStore.createTask({
+        title: "Recover via origin link",
+        status: "in_progress",
+        ownerBotId: botId,
+        requesterKind: "member",
+        requesterId: "jerry",
+        sourceThreadId: null,
+      });
+      memoryStore.addTaskLink({
+        taskId: task2.taskId,
+        kind: "thread",
+        targetId: "thr_cb_origin_arch",
+        relation: "origin",
+        label: "Archived",
+      });
+      memoryStore.addTaskLink({
+        taskId: task2.taskId,
+        kind: "thread",
+        targetId: "thr_cb_origin_other_bot",
+        relation: "origin",
+        label: "Other bot",
+      });
+      memoryStore.addTaskLink({
+        taskId: task2.taskId,
+        kind: "thread",
+        targetId: "thr_cb_origin_live",
+        relation: "origin",
+        label: "Live origin",
+      });
+      const dsp2 = memoryStore.createBotDispatch({
+        sourceBotId: botId,
+        sourceThreadId: null,
+        targetAgentId: "ag_w_cb_2",
+        workspaceId: "ws_cb",
+        action: "create",
+        notifyOnComplete: true,
+        taskId: task2.taskId,
+        createdAt: nowIso,
+      });
+      await runtime.handleDispatchedAgentClosedOrArchived(dsp2.targetAgentId, cbPaseo);
+      expect(
+        sentByAgent.get("ag_thr_cb_origin_live")?.some((t) => t.includes(dsp2.dispatchId)),
+      ).toBe(true);
+      expect(sentByAgent.get("ag_thr_cb_origin_arch")).toBeUndefined();
+      expect(sentByAgent.get("ag_thr_cb_origin_other_bot")).toBeUndefined();
+      expect(sentByAgent.get(primaryAgentId)).toBeUndefined();
+
+      // 3. Missing recoverable thread fails closed on BOTH turn-after and closed callbacks
+      const dspMissTurn = memoryStore.createBotDispatch({
+        sourceBotId: botId,
+        sourceThreadId: null,
+        targetAgentId: "ag_w_cb_miss_1",
+        workspaceId: "ws_cb",
+        action: "create",
+        notifyOnComplete: true,
+        createdAt: nowIso,
+      });
+      const dspMissClose = memoryStore.createBotDispatch({
+        sourceBotId: botId,
+        sourceThreadId: null,
+        targetAgentId: "ag_w_cb_miss_2",
+        workspaceId: "ws_cb",
+        action: "create",
+        notifyOnComplete: true,
+        createdAt: nowIso,
+      });
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: dspMissTurn.targetAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: "Should fail closed",
+        paseo: cbPaseo,
+      });
+      await runtime.handleDispatchedAgentClosedOrArchived(dspMissClose.targetAgentId, cbPaseo);
+
+      expect(sentByAgent.get(primaryAgentId)).toBeUndefined();
+      expect(
+        memoryStore
+          .listTriggerRuns(botId, 20)
+          .some((r) => r.triggerId === `dispatch:${dspMissTurn.dispatchId}` && r.status === "failed"),
+      ).toBe(true);
+      expect(
+        memoryStore
+          .listTriggerRuns(botId, 20)
+          .some(
+            (r) => r.triggerId === `dispatch:${dspMissClose.dispatchId}` && r.status === "failed",
+          ),
+      ).toBe(true);
+      expect(notifications.some((n) => n.title.includes(dspMissTurn.dispatchId))).toBe(true);
+      expect(notifications.some((n) => n.title.includes(dspMissClose.dispatchId))).toBe(true);
+      expect(unavailableEvents.map((e) => e.dispatchId)).toEqual(
+        expect.arrayContaining([dspMissTurn.dispatchId, dspMissClose.dispatchId]),
+      );
+    } finally {
+      runtime.setDispatchWakeupHooks(null);
+    }
+  });
 });
