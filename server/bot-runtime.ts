@@ -4488,6 +4488,9 @@ export class BotRuntime {
     errorMessage?: string | null;
     prUrl?: string | null;
     changedFiles?: readonly string[];
+    turnId?: string | null;
+    turnStartedAtMs?: number | null;
+    dispatchId?: string | null;
     paseo: PaseoApi | null | undefined;
     nowMs?: number;
   }): Promise<void> {
@@ -4496,6 +4499,43 @@ export class BotRuntime {
       return;
     }
     if (params.asksUser || params.stopKind === "asks_user") {
+      return;
+    }
+
+    const normalizedDispatchId = params.dispatchId?.trim() || null;
+    const normalizedTurnId = params.turnId?.trim() || null;
+    let dispatch: BotDispatchRecord | undefined;
+    if (normalizedDispatchId) {
+      dispatch = active.find((d) => d.dispatchId === normalizedDispatchId);
+    } else {
+      if (normalizedTurnId) {
+        dispatch = active.find((d) => d.turnId === normalizedTurnId);
+      }
+      if (!dispatch) {
+        const eligible = active.filter((d) => {
+          if (normalizedTurnId && d.queuedBehindTurnId === normalizedTurnId) {
+            return false;
+          }
+          if (normalizedTurnId && d.turnId && d.turnId !== normalizedTurnId) {
+            return false;
+          }
+          if (
+            !d.turnId &&
+            d.action === "send" &&
+            typeof params.turnStartedAtMs === "number" &&
+            Number.isFinite(params.turnStartedAtMs)
+          ) {
+            const createdMs = Date.parse(d.createdAt);
+            if (Number.isFinite(createdMs) && params.turnStartedAtMs < createdMs) {
+              return false;
+            }
+          }
+          return true;
+        });
+        dispatch = eligible[0];
+      }
+    }
+    if (!dispatch) {
       return;
     }
 
@@ -4509,120 +4549,118 @@ export class BotRuntime {
     }
     const rawSummary = params.resultSummary?.trim() || params.errorMessage?.trim() || null;
 
-    for (const dispatch of active) {
-      const updatedDispatch = this.memoryStore.updateBotDispatchStatus(dispatch.dispatchId, {
-        status: nextStatus,
-        resultSummary: rawSummary,
-        completedAt: nowIso,
-        updatedAt: nowIso,
-      }) ?? { ...dispatch, status: nextStatus, resultSummary: rawSummary };
-      if (!dispatch.notifyOnComplete) {
-        continue;
-      }
-      if (!params.paseo?.agents?.ref) {
+    const updatedDispatch = this.memoryStore.updateBotDispatchStatus(dispatch.dispatchId, {
+      status: nextStatus,
+      resultSummary: rawSummary,
+      completedAt: nowIso,
+      updatedAt: nowIso,
+    }) ?? { ...dispatch, status: nextStatus, resultSummary: rawSummary };
+    if (!dispatch.notifyOnComplete) {
+      return;
+    }
+    if (!params.paseo?.agents?.ref) {
+      await this.dispatchWakeupHooks?.onUnavailable?.(
+        updatedDispatch,
+        "Paseo agents API is unavailable",
+        params.paseo,
+        nowIso,
+      );
+      return;
+    }
+    const bot = this.botStore.getBot(dispatch.sourceBotId);
+    if (!bot) {
+      await this.dispatchWakeupHooks?.onUnavailable?.(
+        updatedDispatch,
+        `Source bot '${dispatch.sourceBotId}' was not found`,
+        params.paseo,
+        nowIso,
+      );
+      return;
+    }
+    const triggerId = `dispatch:${dispatch.dispatchId}`;
+    const scheduler = this.getScheduler?.();
+    if (scheduler) {
+      const blocked = scheduler.checkAutoRunGuardrailsForSource(bot, "event", triggerId, nowMs);
+      if (blocked) {
         await this.dispatchWakeupHooks?.onUnavailable?.(
           updatedDispatch,
-          "Paseo agents API is unavailable",
+          blocked.summary || `Blocked by guardrail (${blocked.status})`,
           params.paseo,
           nowIso,
         );
-        continue;
+        return;
       }
-      const bot = this.botStore.getBot(dispatch.sourceBotId);
-      if (!bot) {
-        await this.dispatchWakeupHooks?.onUnavailable?.(
-          updatedDispatch,
-          `Source bot '${dispatch.sourceBotId}' was not found`,
-          params.paseo,
-          nowIso,
-        );
-        continue;
-      }
-      const triggerId = `dispatch:${dispatch.dispatchId}`;
-      const scheduler = this.getScheduler?.();
-      if (scheduler) {
-        const blocked = scheduler.checkAutoRunGuardrailsForSource(bot, "event", triggerId, nowMs);
-        if (blocked) {
-          await this.dispatchWakeupHooks?.onUnavailable?.(
-            updatedDispatch,
-            blocked.summary || `Blocked by guardrail (${blocked.status})`,
-            params.paseo,
-            nowIso,
-          );
-          continue;
-        }
-      } else if (bot.guardrails.pausedByGuardrail) {
-        await this.dispatchWakeupHooks?.onUnavailable?.(
-          updatedDispatch,
-          `Bot '${bot.id}' is paused by guardrail`,
-          params.paseo,
-          nowIso,
-        );
-        continue;
-      }
-      if (!this.memoryStore.claimBotDispatchDelivery(dispatch.dispatchId, nowIso)) {
-        continue;
-      }
-      const filesList = (params.changedFiles ?? []).slice(0, 8);
-      const workspaceId = params.workspaceId ?? dispatch.workspaceId;
-      const lines = [
-        "[Dispatched Agent Result]",
-        `Dispatch ID: ${dispatch.dispatchId}`,
-        ...(dispatch.taskId ? [`Task ID: ${dispatch.taskId}`] : []),
-        `Agent ID: ${dispatch.targetAgentId}`,
-        ...(workspaceId ? [`Workspace ID: ${workspaceId}`] : []),
-        `Status: ${nextStatus}`,
-        ...(params.prUrl ? [`PR: ${params.prUrl}`] : []),
-        ...(filesList.length > 0 ? [`Changed Files: ${filesList.join(", ")}`] : []),
-        `Summary:\n${(rawSummary ?? "(no summary)").slice(0, 1200)}`,
-      ];
+    } else if (bot.guardrails.pausedByGuardrail) {
+      await this.dispatchWakeupHooks?.onUnavailable?.(
+        updatedDispatch,
+        `Bot '${bot.id}' is paused by guardrail`,
+        params.paseo,
+        nowIso,
+      );
+      return;
+    }
+    if (!this.memoryStore.claimBotDispatchDelivery(dispatch.dispatchId, nowIso)) {
+      return;
+    }
+    const filesList = (params.changedFiles ?? []).slice(0, 8);
+    const workspaceId = params.workspaceId ?? dispatch.workspaceId;
+    const lines = [
+      "[Dispatched Agent Result]",
+      `Dispatch ID: ${dispatch.dispatchId}`,
+      ...(dispatch.taskId ? [`Task ID: ${dispatch.taskId}`] : []),
+      `Agent ID: ${dispatch.targetAgentId}`,
+      ...(workspaceId ? [`Workspace ID: ${workspaceId}`] : []),
+      `Status: ${nextStatus}`,
+      ...(params.prUrl ? [`PR: ${params.prUrl}`] : []),
+      ...(filesList.length > 0 ? [`Changed Files: ${filesList.join(", ")}`] : []),
+      `Summary:\n${(rawSummary ?? "(no summary)").slice(0, 1200)}`,
+    ];
+    if (dispatch.sourceThreadId) {
+      this.dispatchWakeupHooks?.onQueued?.(dispatch.sourceThreadId, dispatch.dispatchId, nowIso);
+    }
+    try {
+      await this.sendAutomatedMessage(
+        bot.id,
+        lines.join("\n"),
+        params.paseo,
+        dispatch.sourceThreadId
+          ? { threadId: dispatch.sourceThreadId, strictThreadId: true }
+          : undefined,
+      );
+      this.memoryStore.recordTriggerRun({
+        runId: `run_${crypto.randomBytes(6).toString("hex")}`,
+        botId: bot.id,
+        source: "event",
+        triggerId,
+        status: "queued",
+        summary: `Dispatch callback for agent ${dispatch.targetAgentId} (${nextStatus})`.slice(
+          0,
+          240,
+        ),
+        ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
+        createdAt: nowIso,
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
       if (dispatch.sourceThreadId) {
-        this.dispatchWakeupHooks?.onQueued?.(dispatch.sourceThreadId, dispatch.dispatchId, nowIso);
+        this.dispatchWakeupHooks?.onCleared?.(dispatch.sourceThreadId, dispatch.dispatchId);
       }
-      try {
-        await this.sendAutomatedMessage(
-          bot.id,
-          lines.join("\n"),
-          params.paseo,
-          dispatch.sourceThreadId
-            ? { threadId: dispatch.sourceThreadId, strictThreadId: true }
-            : undefined,
-        );
-        this.memoryStore.recordTriggerRun({
-          runId: `run_${crypto.randomBytes(6).toString("hex")}`,
-          botId: bot.id,
-          source: "event",
-          triggerId,
-          status: "queued",
-          summary: `Dispatch callback for agent ${dispatch.targetAgentId} (${nextStatus})`.slice(
-            0,
-            240,
-          ),
-          ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
-          createdAt: nowIso,
-        });
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        if (dispatch.sourceThreadId) {
-          this.dispatchWakeupHooks?.onCleared?.(dispatch.sourceThreadId, dispatch.dispatchId);
-        }
-        this.memoryStore.recordTriggerRun({
-          runId: `run_${crypto.randomBytes(6).toString("hex")}`,
-          botId: bot.id,
-          source: "event",
-          triggerId,
-          status: "failed",
-          summary: errMsg.slice(0, 240),
-          ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
-          createdAt: nowIso,
-        });
-        await this.dispatchWakeupHooks?.onUnavailable?.(
-          updatedDispatch,
-          errMsg,
-          params.paseo,
-          nowIso,
-        );
-      }
+      this.memoryStore.recordTriggerRun({
+        runId: `run_${crypto.randomBytes(6).toString("hex")}`,
+        botId: bot.id,
+        source: "event",
+        triggerId,
+        status: "failed",
+        summary: errMsg.slice(0, 240),
+        ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
+        createdAt: nowIso,
+      });
+      await this.dispatchWakeupHooks?.onUnavailable?.(
+        updatedDispatch,
+        errMsg,
+        params.paseo,
+        nowIso,
+      );
     }
   }
 
