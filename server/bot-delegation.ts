@@ -111,7 +111,7 @@ const MAX_RESPONDED_PLAN_GATE_HISTORY = 500;
 const MAX_CALLBACK_DELIVERY_ATTEMPTS = 5;
 const CALLBACK_RETRY_BACKOFF_MS = [30_000, 60_000, 180_000, 600_000] as const;
 const PERMANENT_CALLBACK_ERROR_RE =
-  /\b(?:(?:unknown|invalid)\s+agent(?:\s+id)?|agent_not_found|(?:agent|thread)(?:\s+(?:['"`][^\s'"`]+['"`]|(?=[a-z0-9_.:-]*[\d_-])[a-z0-9_.:-]+))?\s+(?:(?:is|was|has\s+been)\s+)?(?:not\s+found|does\s+not\s+exist|closed|archived|deleted))\b/i;
+  /\b(?:(?:unknown|invalid)\s+agent(?:\s+id)?|agent_not_found|(?:agent|thread)(?:\s+(?:['"`][^\s'"`]+['"`]|(?=[a-z0-9_.:-]*[\d_-])[a-z0-9_.:-]+))?\s+(?:(?:is|was|has\s+been)\s+)?(?:not\s+found|does\s+not\s+exist|archived|deleted))\b/i;
 const PERMANENT_ERROR_PREFIX = "[permanent] ";
 const DELEGATION_SUSPEND_STALL_TTL_MS = 45 * 60_000;
 const DELEGATION_MAX_LIFETIME_MS = 2 * 60 * 60_000;
@@ -2521,12 +2521,17 @@ export class BotDelegationCoordinator {
         const hasQueuedWakeup =
           (this.pendingWakeupDispatchIdsByThread.get(del.botThreadId)?.size ?? 0) > 0;
         const liveBot = liveMap.get(del.botAgentId);
-        const botMissingOrClosed =
-          !liveBot || Boolean(liveBot.archivedAt) || liveBot.status === "closed";
+        const botMissingOrArchived = !liveBot || Boolean(liveBot.archivedAt);
         const botIsIdle = Boolean(
           liveBot &&
           !liveBot.archivedAt &&
           liveBot.status === "idle" &&
+          !isLiveAgentActive(liveBot),
+        );
+        const botIsIdleOrClosed = Boolean(
+          liveBot &&
+          !liveBot.archivedAt &&
+          (liveBot.status === "idle" || liveBot.status === "closed") &&
           !isLiveAgentActive(liveBot),
         );
         const hasAliveActiveDispatch = runningDispatches.some((d) =>
@@ -2535,11 +2540,11 @@ export class BotDelegationCoordinator {
         const createdMs = Date.parse(del.createdAt);
         const updatedMs = Date.parse(del.updatedAt);
 
-        if (botMissingOrClosed) {
+        if (botMissingOrArchived) {
           const summary = sanitizeSummary(
             del.resultSummary?.trim()
-              ? `Delegated bot thread was closed or missing during sweep.\n\nLast progress:\n${del.resultSummary.trim()}`
-              : "Delegated bot thread was closed or missing during sweep.",
+              ? `Delegated bot thread was archived or missing during sweep.\n\nLast progress:\n${del.resultSummary.trim()}`
+              : "Delegated bot thread was archived or missing during sweep.",
           );
           await this.settleDelegationFromSweep(del, "failed", summary, nowIso, paseo);
           settled += 1;
@@ -2573,7 +2578,7 @@ export class BotDelegationCoordinator {
           activeChildDels.length === 0 &&
           !hasAliveActiveDispatch &&
           !hasQueuedWakeup &&
-          botIsIdle
+          botIsIdleOrClosed
         ) {
           const lines = [
             "Delegation stalled with no active workers, child delegations, or queued wakeups for over 45 minutes.",
@@ -3570,12 +3575,16 @@ export class BotDelegationCoordinator {
     }
   }
 
-  handleAgentClosedOrArchived(agentId: string, paseo?: PaseoApi | null): void {
+  releaseAgentRuntimeState(agentId: string): void {
     this.openedSignatureByAgent.delete(agentId);
     this.pendingReloadAgents.delete(agentId);
     this.planGateReviseCountByAgent.delete(agentId);
-    this.pendingDispatchByAgentId.delete(agentId);
     this.turnOwnerByAgentId.delete(agentId);
+  }
+
+  handleAgentArchived(agentId: string, paseo?: PaseoApi | null): void {
+    this.releaseAgentRuntimeState(agentId);
+    this.pendingDispatchByAgentId.delete(agentId);
     for (const [reqId, gate] of Array.from(this.activePlanGatesByRequestId.entries())) {
       if (gate.callerAgentId === agentId) {
         this.handleCallerPermissionResolved(reqId);
@@ -3591,7 +3600,7 @@ export class BotDelegationCoordinator {
       }
       this.cancelDelegationRecord(
         callerDel,
-        "Caller agent closed or archived before completion.",
+        "Caller agent archived before completion.",
         paseo,
         true,
       );
@@ -3600,7 +3609,7 @@ export class BotDelegationCoordinator {
     for (const active of activeByBotAgent) {
       this.cancelDelegationRecord(
         active,
-        "Delegated bot thread was closed or archived before completion.",
+        "Delegated bot thread was archived before completion.",
         paseo,
       );
     }

@@ -172,6 +172,7 @@ export function BotEditorModal({
   } | null>(null);
   const [providerCatalogError, setProviderCatalogError] = useState<string | null>(null);
   const [memoryMode, setMemoryMode] = useState<BotMemoryMode>("local");
+  const [enablePeriodicLearning, setEnablePeriodicLearning] = useState(false);
   const [soulMarkdown, setSoulMarkdown] = useState("");
   const [agentsMarkdown, setAgentsMarkdown] = useState("");
   const [showAgentsEditor, setShowAgentsEditor] = useState(false);
@@ -224,6 +225,7 @@ export function BotEditorModal({
       setRefreshingProviders(false);
       setProviderCatalogError(null);
       setSameHostBots([]);
+      setEnablePeriodicLearning(false);
       setShowAgentsEditor(false);
       setOneLinePrompt("");
       setOneLineGenerating(false);
@@ -254,6 +256,7 @@ export function BotEditorModal({
     setShowLegacyModels(false);
     setShowUnavailableProviders(false);
     setShowManualModelInput(false);
+    setEnablePeriodicLearning(false);
     setShowAgentsEditor(false);
     setOneLinePrompt("");
     setOneLineGenerating(false);
@@ -1144,6 +1147,7 @@ export function BotEditorModal({
           },
           mcpBindings,
           enabledBuiltinToolGroups: selectedToolGroups,
+          ...(enablePeriodicLearning ? { enablePeriodicLearning: true } : {}),
           ...(eventSubscriptions.length > 0 ? { eventSubscriptions } : {}),
           autoAttachToAgents,
           defaultAttachmentRole,
@@ -2577,6 +2581,32 @@ export function BotEditorModal({
 
           {!isEditing ? (
             <>
+              <Pressable
+                testID="bot-editor-periodic-learning-toggle"
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: enablePeriodicLearning }}
+                onPress={() => setEnablePeriodicLearning((prev) => !prev)}
+                style={styles.checkboxRow}
+              >
+                <View
+                  style={[
+                    styles.checkboxBox,
+                    {
+                      borderColor: enablePeriodicLearning
+                        ? theme.colors.accent
+                        : theme.colors.border,
+                      backgroundColor: enablePeriodicLearning
+                        ? theme.colors.accent
+                        : theme.colors.surface1,
+                    },
+                  ]}
+                >
+                  {enablePeriodicLearning ? <Icon name="Check" size={11} color="#ffffff" /> : null}
+                </View>
+                <Text style={{ color: theme.colors.foreground, fontSize: 12, flex: 1 }}>
+                  {t("bots.enablePeriodicLearningCheckbox")}
+                </Text>
+              </Pressable>
               {targetHostEntry?.optimizeText ? (
                 <View
                   style={[
@@ -2958,6 +2988,20 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 7,
     borderRadius: 6,
+  },
+  checkboxRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingVertical: 4,
+  },
+  checkboxBox: {
+    width: 16,
+    height: 16,
+    borderRadius: 4,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
   },
   footerRow: {
     flexDirection: "row",

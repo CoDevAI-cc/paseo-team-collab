@@ -97,6 +97,15 @@ async function prepareOneLineBotCreateShot() {
   }
 }
 
+async function prepareBotLearningTabShot() {
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const toggle = document.querySelector('[data-testid="evolution-diff-toggle-prop-acme-agents-1"]');
+  if (toggle && typeof toggle.click === "function") {
+    toggle.click();
+  }
+  await new Promise((resolve) => setTimeout(resolve, 200));
+}
+
 const SHOTS = [
   { query: "view=sidebar", file: "sidebar.png", width: 390, height: 860 },
   {
@@ -111,6 +120,13 @@ const SHOTS = [
     width: 720,
     height: 860,
     beforeCapture: prepareOneLineBotCreateShot,
+  },
+  {
+    query: "view=bot-learning",
+    file: "bot-learning-tab.png",
+    width: 1080,
+    height: 860,
+    beforeCapture: prepareBotLearningTabShot,
   },
   {
     query: "view=bots&inspectorTab=runtime",
@@ -182,6 +198,13 @@ const VERIFY_SHOTS = [
     width: 720,
     height: 860,
     beforeCapture: prepareOneLineBotCreateShot,
+  },
+  {
+    query: "view=bot-learning",
+    file: "bot-learning-tab-dark.png",
+    width: 1080,
+    height: 860,
+    beforeCapture: prepareBotLearningTabShot,
   },
   {
     query: "view=bots&botId=nightly-curator",

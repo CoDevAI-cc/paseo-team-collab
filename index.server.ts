@@ -70,6 +70,8 @@ import {
   teamCollabBotsCreateRpc,
   teamCollabBotsDeleteRpc,
   teamCollabBotsEnsurePrimaryRpc,
+  teamCollabBotsEvolutionBatchAcceptRpc,
+  teamCollabBotsEvolutionListPendingRpc,
   teamCollabBotsEvolutionResolveRpc,
   teamCollabBotsGetRpc,
   teamCollabBotsGuardrailResetRpc,
@@ -2433,6 +2435,17 @@ export default function contribute(
     await resolveHostIdentity(paseo);
     return botRuntime.batchArchiveThreads(input, paseo);
   });
+  server.handle(teamCollabBotsEvolutionListPendingRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(paseo);
+    reconcileInitialMemberPrimaryBotsIfReady();
+    return botRuntime.listPendingEvolutionProposals(input);
+  });
+  server.handle(teamCollabBotsEvolutionBatchAcceptRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.batchAcceptEvolutionProposals(input);
+  });
   server.handle(teamCollabBotsEvolutionResolveRpc, async (input) => {
     await initialSettingsReady;
     return botRuntime.resolveEvolutionProposal(input);
@@ -4012,7 +4025,7 @@ export default function contribute(
     attributionGuard.forgetAgent(agent.id);
     namingManager.forgetAgent(agent.id);
     usageLedger.forgetAgent(agent.id);
-    botDelegation.handleAgentClosedOrArchived(agent.id, ctx?.paseo ?? latestPaseo);
+    botDelegation.releaseAgentRuntimeState(agent.id);
     void botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id).catch(() => {});
     void botRuntime
       .handleDispatchedAgentClosedOrArchived(agent.id, ctx?.paseo ?? latestPaseo)
@@ -4032,7 +4045,7 @@ export default function contribute(
       namingManager.forgetAgent(agent.id);
       usageLedger.forgetAgent(agent.id);
       botRuntime.handleManagedAgentArchived(agent.id, archivedAt);
-      botDelegation.handleAgentClosedOrArchived(agent.id, ctx?.paseo ?? latestPaseo);
+      botDelegation.handleAgentArchived(agent.id, ctx?.paseo ?? latestPaseo);
       void botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id).catch(() => {});
       void botRuntime
         .handleDispatchedAgentClosedOrArchived(agent.id, ctx?.paseo ?? latestPaseo)

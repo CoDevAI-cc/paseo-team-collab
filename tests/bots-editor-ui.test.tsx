@@ -2210,4 +2210,112 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
       Platform.OS = ORIGINAL_PLATFORM_OS;
     }
   });
+
+  it("renders periodic-learning opt-in checkbox unchecked by default in create mode, submits flag when checked, and hides it in edit mode", async () => {
+    setPlatformOs("ios");
+    const createCalls: Array<Record<string, unknown>> = [];
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listProviders: async () => [],
+      createBot: async (input) => {
+        createCalls.push(input as unknown as Record<string, unknown>);
+        return { ok: true, summary: SAMPLE_BOT_SUMMARY };
+      },
+    });
+
+    const getByTestId = (root: ReactTestInstance, testID: string) =>
+      root.findAll((n) => n.props?.testID === testID && n.parent?.props?.testID !== testID);
+    const findCreateBtn = (root: ReactTestInstance) =>
+      root.findAll(
+        (n) =>
+          n.type === Pressable && collectTextContent(n).join(" ").includes("bots.createAction"),
+      )[0];
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            initialTemplateId="custom"
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      const nameInput = renderer!.root.findAll(
+        (n) =>
+          String(n.type) === "MockTextInput" && n.props?.placeholder === "bots.namePlaceholder",
+      )[0];
+      expect(nameInput).toBeDefined();
+      await act(async () => {
+        nameInput!.props.onChangeText("Learning Toggle Bot");
+      });
+
+      const checkbox = getByTestId(renderer!.root, "bot-editor-periodic-learning-toggle")[0];
+      expect(checkbox).toBeDefined();
+      expect(checkbox!.props.accessibilityState).toEqual({ checked: false });
+      expect(collectTextContent(checkbox!).join(" ")).toContain(
+        "bots.enablePeriodicLearningCheckbox",
+      );
+      expect(collectNativeViolations(renderer!.root)).toEqual([]);
+
+      await act(async () => {
+        await findCreateBtn(renderer!.root)!.props.onPress();
+      });
+      expect(createCalls).toHaveLength(1);
+      expect(createCalls[0]!.enablePeriodicLearning).toBeUndefined();
+
+      await act(async () => {
+        checkbox!.props.onPress();
+      });
+      const checkedBox = getByTestId(renderer!.root, "bot-editor-periodic-learning-toggle")[0]!;
+      expect(checkedBox.props.accessibilityState).toEqual({ checked: true });
+
+      await act(async () => {
+        await findCreateBtn(renderer!.root)!.props.onPress();
+      });
+      expect(createCalls).toHaveLength(2);
+      expect(createCalls[1]!.enablePeriodicLearning).toBe(true);
+
+      await act(async () => renderer!.unmount());
+      renderer = null;
+
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotEditorModal
+            open
+            onOpenChange={() => {}}
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            defaultHostId="m4"
+            editingSummary={SAMPLE_BOT_SUMMARY}
+          />,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(getByTestId(renderer!.root, "bot-editor-periodic-learning-toggle")).toHaveLength(0);
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
+      reg.dispose();
+      resetTeamCollabHostRegistry();
+      Platform.OS = ORIGINAL_PLATFORM_OS;
+    }
+  });
 });

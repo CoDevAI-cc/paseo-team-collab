@@ -57,7 +57,7 @@ interface MockAgentState {
   provider?: string;
   cwd: string;
   title: string | null;
-  status: "idle" | "running" | "error";
+  status: "idle" | "running" | "error" | "closed";
   background?: boolean;
   lastActivityAt?: string;
   labels: Record<string, string>;
@@ -1037,10 +1037,10 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
     expect(secondRateLimited.isError).toBe(true);
     expect(secondRateLimited.text).toMatch(/rate|limit|hour|guardrail/i);
 
-    // Closing caller agent cancels active delegation and suppresses future caller delivery
+    // Archiving caller agent cancels active delegation and suppresses future caller delivery
     const activeDel = memoryStore.listDelegationsForCaller(callerAllowed.id)[0]!;
     expect(activeDel.status).toBe("running");
-    coordinator.handleAgentClosedOrArchived(callerAllowed.id, harness.paseo);
+    coordinator.handleAgentArchived(callerAllowed.id, harness.paseo);
     const canceledByCaller = memoryStore.getDelegation(activeDel.delegationId);
     expect(canceledByCaller?.status).toBe("canceled");
     expect(canceledByCaller?.callbackDelivered).toBe(true);
@@ -1094,7 +1094,7 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       makeToolContext(botArchiveCaller, harness.paseo) as never,
     );
     const botDel = memoryStore.listDelegationsForCaller(botArchiveCaller.id)[0]!;
-    coordinator.handleAgentClosedOrArchived(botDel.botAgentId, harness.paseo);
+    coordinator.handleAgentArchived(botDel.botAgentId, harness.paseo);
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(memoryStore.getDelegation(botDel.delegationId)?.status).toBe("canceled");
     const archiveCallbacks = harness.sentMessages.filter((m) => m.agentId === botArchiveCaller.id);
@@ -2615,7 +2615,7 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
     expect(secondDel.delegationId).not.toBe(firstDel.delegationId);
     expect(memoryStore.getThread(secondDel.botThreadId)?.delegationSettledAt).toBeNull();
 
-    coordinator.handleAgentClosedOrArchived(caller.id, harness.paseo);
+    coordinator.handleAgentArchived(caller.id, harness.paseo);
     expect(memoryStore.getThread(secondDel.botThreadId)?.delegationSettledAt).toBeTruthy();
   });
 
@@ -4319,7 +4319,7 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
             throw new Error("Temporary network reset");
           }
           if (mode === "permanent") {
-            throw new Error("Agent is closed");
+            throw new Error("Agent ag_retry_caller was archived");
           }
           if (mode === "slow_succeed") {
             await new Promise<void>((resolve) => {
@@ -4578,11 +4578,14 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         };
       });
 
-      // 1. Transport / tool errors are retryable and must NOT kill parent delegation
+      // 1. Transport / tool / idle-close errors are retryable and must NOT kill parent delegation
       for (const [suffix, message] of [
         ["conn", "connection closed"],
         ["sock", "socket closed"],
         ["file", "file not found"],
+        ["ag_closed", "Agent ag_x is closed"],
+        ["not_live", "Agent is not live: ag_x"],
+        ["msg_closed", "Agent message delivery is closed"],
       ] as const) {
         const { parentThr, childThr } = await seedPair(suffix);
         errByAgentId.set(parentThr.agentId, message);
@@ -4602,23 +4605,28 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         expect(memoryStore.getDelegation(`del_parent_${suffix}`)?.status).toBe("running");
       }
 
-      // 2. Anchored "Agent not found" is permanent and fails deferred parent immediately
-      const { parentThr: permParentThr, childThr: permChildThr } = await seedPair("perm");
-      errByAgentId.set(permParentThr.agentId, "Agent not found");
-      await localCoord.handleBotTurnAfter({
-        botAgentId: permChildThr.agentId,
-        outcomeKind: "completed",
-        stopKind: "completed",
-        asksUser: false,
-        resultText: "Done perm",
-        paseo: harness.paseo,
-      });
-      const permChildRec = memoryStore.getDelegation("del_child_perm")!;
-      expect(permChildRec.callbackDelivered).toBe(false);
-      expect(permChildRec.callbackLastError).toContain("[permanent]");
-      const permParentRec = memoryStore.getDelegation("del_parent_perm")!;
-      expect(permParentRec.status).toBe("failed");
-      expect(permParentRec.callbackDelivered).toBe(true);
+      // 2. Anchored "Agent not found" and "Agent <id> was archived" are permanent and fail deferred parent immediately
+      for (const [suffix, message] of [
+        ["perm", "Agent not found"],
+        ["perm_arch", "Agent ag_x was archived"],
+      ] as const) {
+        const { parentThr: permParentThr, childThr: permChildThr } = await seedPair(suffix);
+        errByAgentId.set(permParentThr.agentId, message);
+        await localCoord.handleBotTurnAfter({
+          botAgentId: permChildThr.agentId,
+          outcomeKind: "completed",
+          stopKind: "completed",
+          asksUser: false,
+          resultText: `Done ${suffix}`,
+          paseo: harness.paseo,
+        });
+        const permChildRec = memoryStore.getDelegation(`del_child_${suffix}`)!;
+        expect(permChildRec.callbackDelivered).toBe(false);
+        expect(permChildRec.callbackLastError).toContain("[permanent]");
+        const permParentRec = memoryStore.getDelegation(`del_parent_${suffix}`)!;
+        expect(permParentRec.status).toBe("failed");
+        expect(permParentRec.callbackDelivered).toBe(true);
+      }
     } finally {
       warnSpy.mockRestore();
       localCoord.dispose();
@@ -5302,6 +5310,374 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
     } finally {
       taskService.setDelegationTaskTransitionHook(null);
       localCoord.dispose();
+    }
+  });
+
+  it("keeps delegations alive when caller or bot thread is closed by idle GC and delivers callback to closed caller", async () => {
+    const harness = createMockPaseoHarness();
+    const localCoord = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getScheduler: () => scheduler,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    try {
+      await runtime.createBot(
+        {
+          id: "gc-bot",
+          name: "GC Bot",
+          templateId: "ops",
+          scope: "team",
+          actorMemberId: "jerry",
+        },
+        harness.paseo,
+      );
+      const bot = botStore.getBot("gc-bot")!;
+      const callerId = "ag_gc_caller";
+      harness.registerAgent({
+        id: callerId,
+        workspaceId: "ws_1",
+        cwd: "/tmp/ws_1",
+        title: "GC Caller",
+        status: "idle",
+        labels: { owner: "jerry" },
+        metadata: {},
+        pendingPermissions: [],
+      });
+
+      // 4a. Idle close only releases runtime state; delegation stays running and callback delivers to closed caller
+      const thrDelivery = await runtime.ensureDelegationThread({
+        bot,
+        callerAgentId: callerId,
+        callerTitle: "GC Caller",
+        taskSummary: "Survive idle GC",
+        actorMemberId: "jerry",
+        threadMode: "new_thread",
+        paseo: harness.paseo,
+      });
+      const createdIso = "2026-12-20T10:00:00.000Z";
+      memoryStore.createDelegation({
+        delegationId: "del_gc_caller_close",
+        callerAgentId: callerId,
+        callerWorkspaceId: "ws_1",
+        callerTitle: "GC Caller",
+        botId: bot.id,
+        botName: bot.name,
+        botThreadId: thrDelivery.threadId,
+        botAgentId: thrDelivery.agentId,
+        actorMemberId: "jerry",
+        taskSummary: "Survive idle GC",
+        intent: "task",
+        mode: "async",
+        status: "running",
+        verdict: null,
+        resultSummary: null,
+        callbackDelivered: false,
+        createdAt: createdIso,
+        updatedAt: createdIso,
+        completedAt: null,
+      });
+      localCoord.releaseAgentRuntimeState(callerId);
+      const afterClose = memoryStore.getDelegation("del_gc_caller_close")!;
+      expect(afterClose.status).toBe("running");
+      expect(afterClose.callbackDelivered).toBe(false);
+      expect(harness.sentMessages.filter((m) => m.agentId === callerId)).toHaveLength(0);
+
+      // Simulate caller agent runtime closed in Paseo before bot finishes
+      harness.agents.get(callerId)!.status = "closed";
+      expect(harness.paseo.agents.ref(callerId).current()?.status).toBe("closed");
+
+      await localCoord.handleBotTurnAfter({
+        botAgentId: thrDelivery.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Final answer",
+        paseo: harness.paseo,
+      });
+      const afterTurn = memoryStore.getDelegation("del_gc_caller_close")!;
+      expect(afterTurn.status).toBe("completed");
+      expect(afterTurn.callbackDelivered).toBe(true);
+      expect(afterTurn.callbackAttempts).toBe(1);
+      expect(afterTurn.callbackLastError).toBeNull();
+      const deliveredMsgs = harness.sentMessages.filter((m) => m.agentId === callerId);
+      expect(deliveredMsgs).toHaveLength(1);
+      expect(deliveredMsgs[0]?.text).toContain("Final answer");
+
+      // 4c. Sweep with closed bot thread:
+      // (i) live running worker -> untouched past 45m
+      const thrClosedWithWorker = await runtime.ensureDelegationThread({
+        bot,
+        callerAgentId: callerId,
+        callerTitle: "GC Caller",
+        taskSummary: "Closed bot with live worker",
+        actorMemberId: "jerry",
+        threadMode: "new_thread",
+        paseo: harness.paseo,
+      });
+      harness.agents.get(thrClosedWithWorker.agentId)!.status = "closed";
+      harness.registerAgent({
+        id: "ag_gc_live_worker",
+        workspaceId: "ws_1",
+        cwd: "/tmp/ws_1",
+        title: "Live Worker",
+        status: "running",
+        labels: {},
+        metadata: {},
+        pendingPermissions: [],
+      });
+      memoryStore.createDelegation({
+        delegationId: "del_gc_closed_worker",
+        callerAgentId: callerId,
+        callerWorkspaceId: "ws_1",
+        callerTitle: "GC Caller",
+        botId: bot.id,
+        botName: bot.name,
+        botThreadId: thrClosedWithWorker.threadId,
+        botAgentId: thrClosedWithWorker.agentId,
+        actorMemberId: "jerry",
+        taskSummary: "Closed bot with live worker",
+        intent: "task",
+        mode: "async",
+        status: "running",
+        verdict: null,
+        resultSummary: null,
+        callbackDelivered: false,
+        createdAt: createdIso,
+        updatedAt: createdIso,
+        completedAt: null,
+      });
+      memoryStore.createBotDispatch({
+        sourceBotId: bot.id,
+        sourceThreadId: thrClosedWithWorker.threadId,
+        targetAgentId: "ag_gc_live_worker",
+        workspaceId: "ws_1",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Long task",
+      });
+      const sweepAt50m = await localCoord.sweepActiveDelegations(
+        harness.paseo,
+        Date.parse("2026-12-20T10:50:00.000Z"),
+      );
+      expect(sweepAt50m.settled).toBe(0);
+      expect(memoryStore.getDelegation("del_gc_closed_worker")?.status).toBe("running");
+
+      // (ii) zero active objects + <45m -> untouched; (iii) >=45m -> failed and notifies caller
+      const thrClosedIdle = await runtime.ensureDelegationThread({
+        bot,
+        callerAgentId: callerId,
+        callerTitle: "GC Caller",
+        taskSummary: "Closed bot zero active",
+        actorMemberId: "jerry",
+        threadMode: "new_thread",
+        paseo: harness.paseo,
+      });
+      harness.agents.get(thrClosedIdle.agentId)!.status = "closed";
+      memoryStore.createDelegation({
+        delegationId: "del_gc_closed_idle",
+        callerAgentId: callerId,
+        callerWorkspaceId: "ws_1",
+        callerTitle: "GC Caller",
+        botId: bot.id,
+        botName: bot.name,
+        botThreadId: thrClosedIdle.threadId,
+        botAgentId: thrClosedIdle.agentId,
+        actorMemberId: "jerry",
+        taskSummary: "Closed bot zero active",
+        intent: "task",
+        mode: "async",
+        status: "running",
+        verdict: null,
+        resultSummary: null,
+        callbackDelivered: false,
+        createdAt: createdIso,
+        updatedAt: createdIso,
+        completedAt: null,
+      });
+
+      const sweepAt44m = await localCoord.sweepActiveDelegations(
+        harness.paseo,
+        Date.parse("2026-12-20T10:44:00.000Z"),
+      );
+      expect(sweepAt44m.settled).toBe(0);
+      expect(memoryStore.getDelegation("del_gc_closed_idle")?.status).toBe("running");
+
+      const sweepAt46m = await localCoord.sweepActiveDelegations(
+        harness.paseo,
+        Date.parse("2026-12-20T10:46:00.000Z"),
+      );
+      expect(sweepAt46m.settled).toBe(1);
+      const stalledClosed = memoryStore.getDelegation("del_gc_closed_idle")!;
+      expect(stalledClosed.status).toBe("failed");
+      expect(stalledClosed.callbackDelivered).toBe(true);
+      const failedMsgs = harness.sentMessages.filter(
+        (m) => m.agentId === callerId && m.text.includes("Status: failed"),
+      );
+      expect(failedMsgs).toHaveLength(1);
+    } finally {
+      localCoord.dispose();
+    }
+  });
+
+  it("preserves active Plan Gate on releaseAgentRuntimeState and cancels it on handleAgentArchived", async () => {
+    const harness = createMockPaseoHarness();
+    const permissionCalls: Array<{
+      agentId: string;
+      requestId: string;
+      response: { behavior: string; message?: string };
+    }> = [];
+    const wrappedPaseo = {
+      ...harness.paseo,
+      agents: {
+        ...harness.paseo.agents,
+        ref: (agentId: string) => ({
+          ...harness.paseo.agents.ref(agentId),
+          respondToPermission: async (opts: {
+            requestId: string;
+            response: { behavior: string; message?: string };
+          }) => {
+            permissionCalls.push({
+              agentId,
+              requestId: opts.requestId,
+              response: opts.response,
+            });
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const gateCoordinator = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getScheduler: () => scheduler,
+      planGateTimeoutMs: 5_000,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    try {
+      await runtime.createBot(
+        {
+          id: "pg-gc-approver",
+          name: "PG GC Approver",
+          templateId: "conductor",
+          scope: "team",
+          actorMemberId: "jerry",
+          planGateEnabled: true,
+          defaultAttachmentRole: "approver",
+        },
+        wrappedPaseo,
+      );
+      const callerApprover: MockAgentState = {
+        id: "ag_pg_gc_caller",
+        workspaceId: "ws_app",
+        cwd: "/repos/paseo-app",
+        title: "PG GC Caller",
+        status: "running",
+        labels: { owner: "jerry" },
+        metadata: {
+          [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["pg-gc-approver"],
+          [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: { "pg-gc-approver": "approver" },
+        },
+        pendingPermissions: [],
+      };
+      harness.registerAgent(callerApprover);
+
+      const waitForNewDelegation = async (agentId: string, prevCount: number) => {
+        for (let i = 0; i < 40; i += 1) {
+          const list = memoryStore.listDelegationsForCaller(agentId, 50);
+          if (list.length > prevCount) {
+            return list[0]!;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 2));
+        }
+        throw new Error(`Timed out waiting for plan gate delegation on ${agentId}`);
+      };
+
+      const activeGates = (
+        gateCoordinator as unknown as {
+          activePlanGatesByRequestId: Map<string, { cancelled: boolean; delegationId: string }>;
+        }
+      ).activePlanGatesByRequestId;
+
+      // (a) releaseAgentRuntimeState keeps active Plan Gate, delegation callbackDelivered=false, and waiter unsettled
+      const pClose = gateCoordinator.handleCallerPermissionBefore({
+        agent: callerApprover,
+        request: {
+          id: "perm_close_survive",
+          kind: "plan",
+          name: "ExitPlanMode",
+          title: "Close Survive Plan",
+          input: "Step 1",
+        },
+        paseo: wrappedPaseo,
+        blockedByGuard: false,
+      });
+      let closeSettled = false;
+      void pClose.then(() => {
+        closeSettled = true;
+      });
+      const delClose = await waitForNewDelegation(callerApprover.id, 0);
+
+      gateCoordinator.releaseAgentRuntimeState(callerApprover.id);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const survivingGate = activeGates.get("perm_close_survive");
+      expect(survivingGate).toBeDefined();
+      expect(survivingGate?.cancelled).toBe(false);
+      expect(memoryStore.getDelegation(delClose.delegationId)?.status).toBe("running");
+      expect(memoryStore.getDelegation(delClose.delegationId)?.callbackDelivered).toBe(false);
+      expect(closeSettled).toBe(false);
+
+      await gateCoordinator.handleBotTurnAfter({
+        botAgentId: delClose.botAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Approved after idle close.\nVERDICT: APPROVE",
+        paseo: wrappedPaseo,
+      });
+      expect(await pClose).toBe(true);
+      expect(permissionCalls).toEqual([
+        {
+          agentId: callerApprover.id,
+          requestId: "perm_close_survive",
+          response: { behavior: "allow" },
+        },
+      ]);
+
+      // (b) handleAgentArchived cancels active Plan Gate, claims callback delivery, and resolves waiter cancelled
+      const pArch = gateCoordinator.handleCallerPermissionBefore({
+        agent: callerApprover,
+        request: {
+          id: "perm_archive_cancel",
+          kind: "plan",
+          name: "ExitPlanMode",
+          title: "Archive Cancel Plan",
+          input: "Step 2",
+        },
+        paseo: wrappedPaseo,
+        blockedByGuard: false,
+      });
+      const delArch = await waitForNewDelegation(callerApprover.id, 1);
+      const gateRef = activeGates.get("perm_archive_cancel")!;
+      expect(gateRef).toBeDefined();
+
+      const archivedStartMs = Date.now();
+      gateCoordinator.handleAgentArchived(callerApprover.id, wrappedPaseo);
+      expect(activeGates.has("perm_archive_cancel")).toBe(false);
+      expect(gateRef.cancelled).toBe(true);
+      expect(memoryStore.getDelegation(delArch.delegationId)?.callbackDelivered).toBe(true);
+      expect(memoryStore.getDelegation(delArch.delegationId)?.status).toBe("canceled");
+      expect(await pArch).toBe(true);
+      expect(Date.now() - archivedStartMs).toBeLessThan(1_000);
+      expect(permissionCalls.filter((c) => c.requestId === "perm_archive_cancel")).toHaveLength(0);
+    } finally {
+      gateCoordinator.dispose();
     }
   });
 
