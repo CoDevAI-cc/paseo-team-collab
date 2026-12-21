@@ -5666,4 +5666,192 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       dispatchSpy.mockRestore();
     }
   });
+
+  it("does not settle a newer delegation when the turn owner belonged to a canceled delegation (both public cancel and stale-owner paths)", async () => {
+    const harness = createMockPaseoHarness();
+    await runtime.createBot(
+      {
+        id: "canceled-owner-bot",
+        name: "Canceled Owner Bot",
+        templateId: "conductor",
+        scope: "team",
+        teamSlug: "core",
+        actorMemberId: "jerry",
+      },
+      harness.paseo,
+    );
+    const bot = botStore.getBot("canceled-owner-bot")!;
+    const callerAgent: MockAgentState = {
+      id: "ag_canceled_owner_caller",
+      workspaceId: "ws_app",
+      cwd: "/repos/paseo-app",
+      title: "Canceled Owner Caller",
+      status: "idle",
+      labels: {},
+      metadata: {
+        [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER_META,
+        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: [bot.id],
+      },
+      pendingPermissions: [],
+    };
+    harness.registerAgent(callerAgent);
+
+    const opened = await coordinator.handleAgentOpenBefore(
+      {
+        request: {
+          agentId: callerAgent.id,
+          workspaceId: callerAgent.workspaceId,
+          cwd: callerAgent.cwd,
+          reason: "open",
+          purpose: "interactive",
+          title: callerAgent.title,
+          background: false,
+          labels: callerAgent.labels,
+          metadata: callerAgent.metadata,
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: { tools: true },
+        },
+      } as never,
+      { paseo: harness.paseo } as never,
+    );
+    const delegateTool = opened!.tools!.find((t) => t.name === "team_bot_delegate")!;
+    const dispatchSpy = vi.spyOn(runtime, "dispatchDelegatedTurn").mockResolvedValue(undefined);
+    try {
+      // Part A: public cancel path (clearTurnOwnershipForDelegation preserves t_old as non-delegation owner)
+      const oldRes = await delegateTool.execute(
+        { botId: bot.id, task: "Old delegation to cancel", mode: "async" },
+        makeToolContext(callerAgent, harness.paseo) as never,
+      );
+      expect(oldRes.isError).not.toBe(true);
+      const oldDelId = (oldRes.structuredContent as { delegationId: string }).delegationId;
+      const oldDel = memoryStore.getDelegation(oldDelId)!;
+      coordinator.bindTurnToPendingDelegation(oldDel.botAgentId, "t_old", true);
+
+      coordinator.cancelDelegationsForBot(bot.id, harness.paseo);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(memoryStore.getDelegation(oldDelId)?.status).toBe("canceled");
+      const beforeNewCallbacks = harness.sentMessages.filter(
+        (m) => m.agentId === callerAgent.id,
+      ).length;
+
+      const newRes = await delegateTool.execute(
+        { botId: bot.id, task: "New delegation after cancel", mode: "async" },
+        makeToolContext(callerAgent, harness.paseo) as never,
+      );
+      expect(newRes.isError).not.toBe(true);
+      const newDelId = (newRes.structuredContent as { delegationId: string }).delegationId;
+      const newDel = memoryStore.getDelegation(newDelId)!;
+      expect(newDel.botAgentId).toBe(oldDel.botAgentId);
+
+      // Omit turnStartedAtMs to guarantee ownership resolution uses the owner branch, not timestamp anchor.
+      await coordinator.handleBotTurnAfter({
+        botAgentId: oldDel.botAgentId,
+        turnId: "t_old",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Stale canceled turn reply",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation(newDelId)?.status).toBe("running");
+      expect(memoryStore.getDelegation(newDelId)?.resultSummary).toBeNull();
+      expect(harness.sentMessages.filter((m) => m.agentId === callerAgent.id)).toHaveLength(
+        beforeNewCallbacks,
+      );
+
+      coordinator.bindTurnToPendingDelegation(newDel.botAgentId, "t_new", true);
+      await coordinator.handleBotTurnAfter({
+        botAgentId: newDel.botAgentId,
+        turnId: "t_new",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Fresh D_new reply",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation(newDelId)?.status).toBe("completed");
+      expect(memoryStore.getDelegation(newDelId)?.resultSummary).toBe("Fresh D_new reply");
+      const afterNewCallbacks = harness.sentMessages.filter((m) => m.agentId === callerAgent.id);
+      expect(afterNewCallbacks).toHaveLength(beforeNewCallbacks + 1);
+      expect(afterNewCallbacks[afterNewCallbacks.length - 1]!.text).toContain("Fresh D_new reply");
+      expect(afterNewCallbacks[afterNewCallbacks.length - 1]!.text).not.toContain(
+        "Stale canceled turn reply",
+      );
+
+      // Part B: symmetric stale-owner path (owner still points at an inactive/canceled delegation)
+      const staleOldRes = await delegateTool.execute(
+        { botId: bot.id, task: "Stale owner old delegation", mode: "async" },
+        makeToolContext(callerAgent, harness.paseo) as never,
+      );
+      expect(staleOldRes.isError).not.toBe(true);
+      const staleOldId = (staleOldRes.structuredContent as { delegationId: string }).delegationId;
+      const staleOld = memoryStore.getDelegation(staleOldId)!;
+      coordinator.bindTurnToPendingDelegation(staleOld.botAgentId, "t_stale_old", true);
+
+      // Mark canceled directly in DB so turnOwnerByAgentId retains { turnId: "t_stale_old", delegationId: staleOldId }.
+      const cancelIso = new Date().toISOString();
+      memoryStore.updateDelegationStatus(staleOldId, {
+        status: "canceled",
+        completedAt: cancelIso,
+        updatedAt: cancelIso,
+      });
+      const beforeStaleNewCallbacks = harness.sentMessages.filter(
+        (m) => m.agentId === callerAgent.id,
+      ).length;
+
+      const staleNewRes = await delegateTool.execute(
+        { botId: bot.id, task: "Stale owner new delegation", mode: "async" },
+        makeToolContext(callerAgent, harness.paseo) as never,
+      );
+      expect(staleNewRes.isError).not.toBe(true);
+      const staleNewId = (staleNewRes.structuredContent as { delegationId: string }).delegationId;
+      const staleNew = memoryStore.getDelegation(staleNewId)!;
+      expect(staleNew.botAgentId).toBe(staleOld.botAgentId);
+
+      // Omit turnStartedAtMs to verify the inactive owned delegation branch drops t_stale_old.
+      await coordinator.handleBotTurnAfter({
+        botAgentId: staleOld.botAgentId,
+        turnId: "t_stale_old",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Should be dropped by inactive owner",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation(staleNewId)?.status).toBe("running");
+      expect(memoryStore.getDelegation(staleNewId)?.resultSummary).toBeNull();
+      expect(harness.sentMessages.filter((m) => m.agentId === callerAgent.id)).toHaveLength(
+        beforeStaleNewCallbacks,
+      );
+
+      coordinator.bindTurnToPendingDelegation(staleNew.botAgentId, "t_stale_new", true);
+      await coordinator.handleBotTurnAfter({
+        botAgentId: staleNew.botAgentId,
+        turnId: "t_stale_new",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Settled D_stale_new reply",
+        paseo: harness.paseo,
+      });
+      expect(memoryStore.getDelegation(staleNewId)?.status).toBe("completed");
+      expect(memoryStore.getDelegation(staleNewId)?.resultSummary).toBe(
+        "Settled D_stale_new reply",
+      );
+      const afterStaleNewCallbacks = harness.sentMessages.filter(
+        (m) => m.agentId === callerAgent.id,
+      );
+      expect(afterStaleNewCallbacks).toHaveLength(beforeStaleNewCallbacks + 1);
+      expect(afterStaleNewCallbacks[afterStaleNewCallbacks.length - 1]!.text).toContain(
+        "Settled D_stale_new reply",
+      );
+      expect(afterStaleNewCallbacks[afterStaleNewCallbacks.length - 1]!.text).not.toContain(
+        "Should be dropped by inactive owner",
+      );
+    } finally {
+      dispatchSpy.mockRestore();
+    }
+  });
 });
