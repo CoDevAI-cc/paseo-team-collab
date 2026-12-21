@@ -2668,7 +2668,8 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
         );
       }
       if (placements.linkedIssues === targetLine && visibleIssues.length > 0) {
-        for (const issue of visibleIssues) {
+        // Hermes disables ES6BlockScoping by default; use .forEach so deferred JSX callbacks get per-iteration closure slots.
+        visibleIssues.forEach((issue) => {
           if (issue.url) {
             linkNodes.push(
               <InteractiveLinkChip
@@ -2685,10 +2686,11 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
               />,
             );
           }
-        }
+        });
       }
       if (placements.ports === targetLine && visiblePorts.length > 0) {
-        for (const svc of visiblePorts) {
+        // Hermes disables ES6BlockScoping by default; use .forEach so deferred JSX callbacks get per-iteration closure slots.
+        visiblePorts.forEach((svc) => {
           if (svc.proxyUrl) {
             let portColor = theme.colors.accent;
             if (svc.status === "healthy") {
@@ -2713,7 +2715,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
               />,
             );
           }
-        }
+        });
       }
     }
 

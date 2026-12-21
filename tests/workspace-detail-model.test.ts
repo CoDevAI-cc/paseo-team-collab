@@ -406,4 +406,60 @@ describe("buildWorkspaceDetailModel", () => {
       "Old Bot (deleted) (initial)",
     );
   });
+
+  it("invokes each detail issue and service port onPress callback with its own URL", () => {
+    const openUrl = vi.fn();
+    const model = buildWorkspaceDetailModel({
+      item: makeItem({
+        linkedIssues: [
+          { kind: "issue", number: 1, label: "#1", url: "https://git.acme.dev/issues/1" },
+          { kind: "issue", number: 2, label: "#2", url: "https://git.acme.dev/issues/2" },
+          { kind: "issue", number: 3, label: "#3", url: "https://git.acme.dev/issues/3" },
+          { kind: "issue", number: 4, label: "#4", url: "https://git.acme.dev/issues/4" },
+          { kind: "issue", number: 5, label: "#5", url: "https://git.acme.dev/issues/5" },
+        ],
+        servicePorts: [
+          { scriptName: "web", port: 5173, proxyUrl: "https://web.acme.dev", status: "healthy" },
+          { scriptName: "api", port: 8080, proxyUrl: "https://api.acme.dev", status: "running" },
+          { scriptName: "docs", port: 4000, proxyUrl: "https://docs.acme.dev", status: "error" },
+        ],
+      }),
+      showHostBadge: false,
+      densityMode: "standard",
+      nowMs: 61_000,
+      colors: TEST_COLORS,
+      t: lookupMessage,
+      formatDuration: (ms) => `${Math.floor(ms / 1000)}s`,
+      formatCompactNumber: (n) => String(n),
+      formatUsd: (v) => `$${v.toFixed(2)}`,
+      onOpenUrl: openUrl,
+    });
+
+    const linksRow = model.rows.find((r) => r.id === "links")!;
+    expect(linksRow.links?.map((l) => l.id)).toEqual(["issue:issue:4", "issue:issue:5"]);
+    for (const link of linksRow.links ?? []) {
+      link.onPress();
+    }
+    expect(openUrl.mock.calls.map(([url]) => url)).toEqual([
+      "https://git.acme.dev/issues/4",
+      "https://git.acme.dev/issues/5",
+    ]);
+
+    openUrl.mockClear();
+
+    const portsRow = model.rows.find((r) => r.id === "ports")!;
+    expect(portsRow.links?.map((l) => l.id)).toEqual([
+      "port:web:5173",
+      "port:api:8080",
+      "port:docs:4000",
+    ]);
+    for (const link of portsRow.links ?? []) {
+      link.onPress();
+    }
+    expect(openUrl.mock.calls.map(([url]) => url)).toEqual([
+      "https://web.acme.dev",
+      "https://api.acme.dev",
+      "https://docs.acme.dev",
+    ]);
+  });
 });
