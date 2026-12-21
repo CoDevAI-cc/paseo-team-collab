@@ -291,13 +291,13 @@ sequenceDiagram
 
 ### 12.2 Phase 1 范围与 Hub 依赖矩阵
 
-| 能力项                                                         | Hub 依赖                                                                     | 当前状态                                           |
-| :------------------------------------------------------------- | :--------------------------------------------------------------------------- | :------------------------------------------------- |
-| 惰性读取 `~/.cdah/env-credential.json` / `CDAH_ENV_CREDENTIAL` | 无 Hub 依赖                                                                  | 可开工（缺省即 Standalone）                        |
-| `BotHubBindingSchema`                                          | 无 Hub 依赖                                                                  | 可开工（仅存无密钥元数据与已应用基线 digest 快照） |
-| `sync_baseline` 摘要 diff                                      | H3a `GET /api/agent-hub/env-daemon/team-bots/baseline`                       | Hub 分支已实现，未合入 / 未部署                    |
-| `sync_baseline` 蓝图正文三方合并                               | H3a-detail `GET /api/agent-hub/env-daemon/team-bots/blueprints/:blueprintId` | Hub 未实现，阻塞                                   |
-| `promote_skill`                                                | H3b `POST /api/agent-hub/env-daemon/team-bots/skills/promote`                | Hub 未实现，阻塞                                   |
+| 能力项                                                         | Hub 依赖                                                                     | 当前状态                                                 |
+| :------------------------------------------------------------- | :--------------------------------------------------------------------------- | :------------------------------------------------------- |
+| 惰性读取 `~/.cdah/env-credential.json` / `CDAH_ENV_CREDENTIAL` | 无 Hub 依赖                                                                  | 已完成（`server/hub-credentials.ts`，缺省即 Standalone） |
+| `BotHubBindingSchema`                                          | 无 Hub 依赖                                                                  | 已完成（`shared/bots.ts`，可选字段、无密钥元数据）       |
+| `sync_baseline` 摘要 diff                                      | H3a `GET /api/agent-hub/env-daemon/team-bots/baseline`                       | 客户端与 4 个工具已完成；Hub 分支已实现，未合入 / 未部署 |
+| `sync_baseline` 蓝图正文三方合并                               | H3a-detail `GET /api/agent-hub/env-daemon/team-bots/blueprints/:blueprintId` | Hub 未实现，阻塞                                         |
+| `promote_skill`                                                | H3b `POST /api/agent-hub/env-daemon/team-bots/skills/promote`                | Hub 未实现，阻塞                                         |
 
 ### 12.3 Backlog（不阻塞 Phase 1/2）
 
@@ -305,3 +305,21 @@ sequenceDiagram
 - Hub `baseline` 去 `403 ENV_OWNER_REQUIRED` 的 owner 强依赖（改机器视图：全局资产 + `shared_group_id` 组共享）。
 - H3a-detail、H3b 的 Hub 侧实现。
 - Hub 侧规格见 `codevai-hub` 仓库 `openspec/changes/team-bots-ephemeral-lease/`。
+
+### 12.4 Phase 1 本地实现（仅元数据与摘要比对）
+
+- **模块边界**：
+  - `server/hub-credentials.ts`：无缓存、无模块级副作用惰性读取 `CDAH_ENV_CREDENTIAL`（优先）或 `~/.cdah/env-credential.json`，支持 `CDAH_HUB_URL` 覆盖；校验 `cdah_env_` 前缀、正整数 `envId`（兼容纯数字字符串）、1–64 字符 `envSlug` 与无 userinfo/query/hash 的 `http`/`https` `hubUrl`。凭据仅留在函数局部变量中，不落盘到 Bot 配置、不进日志/审计/RPC 返回值。
+  - `shared/bots.ts`：`BotDefinitionSchema` 新增可选字段 `hubBinding`（旧配置缺字段原样解析）；`BotHubBindingSchema` 仅保存 `hubUrl`、`envId`、`envSlug`、`blueprintId`、`state`（`attached` / `detached`）、`lastSyncedDigest`、`lastSeenDigest`、`lastSeenAt`，自动剥离未知键。
+  - `server/hub-baseline-client.ts`：请求 `GET {hubUrl}/api/agent-hub/env-daemon/team-bots/baseline?memberId=...`（`Authorization: Bearer <envCredential>`，默认超时 10s，兼容 numeric `id` 与 `slug` 匹配），异常返回可区分结果对象且不携带请求头。
+- **4 个 Bot 工具（`server/bot-tools.ts`）**：仅限操作当前 Bot 自身（传入其他 `botId` 直接拒绝）；`writePolicy: "confirm"` 时 `bot_hub_attach` / `bot_hub_detach` 需 `confirmed=true`。
+
+| 工具名              | 入参                                  | 网络请求 | 行为与结果枚举                                                                                                                                                                                                                                                                                                                                                                   |
+| :------------------ | :------------------------------------ | :------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bot_hub_status`    | `{ botId? }`                          | 否       | 返回 `{ mode: "standalone" \| "attached" \| "detached", reason?: "no_credentials" \| "invalid_credentials" \| "no_binding" \| "binding_mismatch", hub, binding }`（`hub` 不含 `envCredential`）                                                                                                                                                                                  |
+| `bot_hub_attach`    | `{ botId?, blueprintId, confirmed? }` | 否       | 需有效本地凭据；通过 `patchBot` 写入 `hubBinding`（`state: "attached"`，三个摘要字段置 `null`）                                                                                                                                                                                                                                                                                  |
+| `bot_hub_detach`    | `{ botId?, confirmed? }`              | 否       | 将 `state` 置为 `"detached"`，幂等返回，不改动任何本地模板/记忆文件                                                                                                                                                                                                                                                                                                              |
+| `bot_sync_baseline` | `{ botId?, memberId? }`               | 是       | `memberId` 显式参数优先，省略时回落 `bot.ownerMemberId`；返回 `standalone`（5 类 reason）、`hub_unreachable`（`network`/`timeout`）、`invalid_response`、`unauthorized`、`env_owner_required`、`forbidden`、`hub_not_deployed`、`http_error` 或 `ok`（`in_sync` / `update_available` / `never_synced` / `blueprint_missing`）。命中蓝图时仅更新 `lastSeenDigest` 与 `lastSeenAt` |
+
+- **Standalone 回落语义**：无凭据（`no_credentials`）、凭据格式/URL 非法（`invalid_credentials`）、未绑定（`no_binding`）、已脱离（`detached`）或当前凭据 `(hubUrl, envId, envSlug)` 与本地绑定不一致（`binding_mismatch`，不自动重绑）时均返回 `standalone`，不发网络请求。
+- **本轮不做**：UI、三方合并、蓝图正文拉取（H3a-detail）、自动覆盖本地 `SOUL.md`/`AGENTS.md`/skills/knowledge/memory、`promote_skill`、定时同步、凭据 rotate。
