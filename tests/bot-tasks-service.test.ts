@@ -7,7 +7,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotRuntime } from "../server/bot-runtime.js";
 import { BotStore } from "../server/bot-store.js";
-import { BotTaskService, pickTaskIdFromMetaAndLabels } from "../server/bot-task-service.js";
+import {
+  BotTaskService,
+  DelegationTaskRefError,
+  pickTaskIdFromMetaAndLabels,
+} from "../server/bot-task-service.js";
 import { createBotTaskTools } from "../server/bot-task-tools.js";
 import { createBotBuiltinTools } from "../server/bot-tools.js";
 import { GitConfigurator } from "../server/git-configurator.js";
@@ -1941,7 +1945,12 @@ describe("Team Bots Phase 2: Tasks SQLite Migration, Service, Tools, & Hooks", (
       targetBotId: secBot.id,
       requestedTaskId: parent.taskId,
     });
-    expect(crossBotRef).toEqual({ spawnsChild: true, existingTaskId: parent.taskId });
+    expect(crossBotRef).toEqual({
+      spawnsChild: true,
+      existingTaskId: parent.taskId,
+      nextDepth: 1,
+      nextChain: ["conductor-1", "sec-bot"],
+    });
 
     const freshPreallocated = "tsk_1122334455667788";
     const freshOut = await taskService.ensureTaskForDelegation({
@@ -4940,5 +4949,174 @@ describe("Batch 1 outbound ledger contracts and deriveBotTaskExecutorKind", () =
       executorKind: "agent",
       executorKinds: ["agent"],
     });
+  });
+});
+
+describe("Batch 2: validateDelegationTaskRefs cross-bot depth/cycle guards & owner-isolated thread candidates", () => {
+  let tmpDir: string;
+  let botStore: BotStore;
+  let memoryStore: BotMemoryStore;
+  let taskService: BotTaskService;
+  const roster = [
+    {
+      id: "alice",
+      name: "Alice",
+      email: "alice@example.com",
+      role: "admin" as const,
+      teams: ["core"],
+    },
+  ];
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-tasks-batch2-"));
+    botStore = new BotStore({ dataDir: tmpDir });
+    memoryStore = new BotMemoryStore(botStore);
+    taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => roster,
+    });
+  });
+
+  afterEach(() => {
+    memoryStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const makeLocalBot = (id: string, allowed: string[] = []) =>
+    botStore.upsertBot(
+      makeBot({
+        id,
+        name: id,
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: "core",
+        maintainerMemberIds: ["alice"],
+        allowedDelegateBotIds: allowed,
+        primaryAgentId: `ag_${id}`,
+      }),
+    );
+
+  it("isolates listActiveTasksForBotThread strictly to caller bot owner", () => {
+    const botA = makeLocalBot("bot-iso-a");
+    const botB = makeLocalBot("bot-iso-b");
+    const tA1 = memoryStore.createTask({
+      title: "A source task",
+      ownerBotId: botA.id,
+      sourceThreadId: "thr_shared",
+      status: "in_progress",
+    });
+    const tA2 = memoryStore.createTask({
+      title: "A linked task",
+      ownerBotId: botA.id,
+      status: "waiting",
+      initialLinks: [
+        { kind: "thread", targetId: "thr_shared", targetBotId: botA.id, relation: "origin" },
+      ],
+    });
+    memoryStore.createTask({
+      title: "A closed task",
+      ownerBotId: botA.id,
+      sourceThreadId: "thr_shared",
+      status: "done",
+    });
+    memoryStore.createTask({
+      title: "B leaked task",
+      ownerBotId: botB.id,
+      sourceThreadId: "thr_shared",
+      status: "in_progress",
+      initialLinks: [
+        { kind: "thread", targetId: "thr_shared", targetBotId: botB.id, relation: "origin" },
+      ],
+    });
+    const rows = taskService.listActiveTasksForBotThread(botA.id, "thr_shared");
+    expect(rows.map((r) => r.taskId).sort()).toEqual([tA1.taskId, tA2.taskId].sort());
+  });
+
+  it("blocks cross-bot 3rd hop and A->B->A cycles across parentTaskId ancestry for managed and human callers", () => {
+    makeLocalBot("bot-d");
+    const botC = makeLocalBot("bot-c", ["bot-d", "bot-a"]);
+    const botB = makeLocalBot("bot-b", ["bot-c", "bot-a"]);
+    const botA = makeLocalBot("bot-a", ["bot-b"]);
+
+    const rootA = memoryStore.createTask({
+      title: "Root A",
+      ownerBotId: botA.id,
+      status: "in_progress",
+    });
+    const childB = memoryStore.createTask({
+      title: "Child B",
+      parentTaskId: rootA.taskId,
+      ownerBotId: botB.id,
+      status: "in_progress",
+    });
+    const childC = memoryStore.createTask({
+      title: "Child C",
+      parentTaskId: childB.taskId,
+      ownerBotId: botC.id,
+      status: "in_progress",
+    });
+
+    // Managed Bot B -> Bot A forms A -> B -> A cycle even with callerCurrentDepth=0
+    try {
+      taskService.validateDelegationTaskRefs({
+        callerBot: botB,
+        actorMemberId: "alice",
+        actorTeams: ["core"],
+        targetBotId: botA.id,
+        requestedParentTaskId: childB.taskId,
+        callerCurrentDepth: 0,
+        callerCurrentChain: [botB.id],
+      });
+      expect.unreachable("Expected cycle_detected");
+    } catch (err) {
+      expect(err).toBeInstanceOf(DelegationTaskRefError);
+      expect((err as DelegationTaskRefError).errorCode).toBe("cycle_detected");
+    }
+
+    // Managed Bot C -> Bot D forms 3rd cross-bot hop (depth 3 > 2)
+    try {
+      taskService.validateDelegationTaskRefs({
+        callerBot: botC,
+        actorMemberId: "alice",
+        actorTeams: ["core"],
+        targetBotId: "bot-d",
+        requestedParentTaskId: childC.taskId,
+        callerCurrentDepth: 0,
+        callerCurrentChain: [botC.id],
+      });
+      expect.unreachable("Expected depth_limit_exceeded");
+    } catch (err) {
+      expect(err).toBeInstanceOf(DelegationTaskRefError);
+      expect((err as DelegationTaskRefError).errorCode).toBe("depth_limit_exceeded");
+    }
+
+    // Human caller (callerBot=null) also blocked on cycle & depth > 2
+    try {
+      taskService.validateDelegationTaskRefs({
+        callerBot: null,
+        actorMemberId: "alice",
+        targetBotId: botA.id,
+        requestedParentTaskId: childB.taskId,
+      });
+      expect.unreachable("Expected human cycle_detected");
+    } catch (err) {
+      expect(err).toBeInstanceOf(DelegationTaskRefError);
+      expect((err as DelegationTaskRefError).errorCode).toBe("cycle_detected");
+    }
+
+    try {
+      taskService.validateDelegationTaskRefs({
+        callerBot: null,
+        actorMemberId: "alice",
+        targetBotId: "bot-d",
+        requestedParentTaskId: childC.taskId,
+      });
+      expect.unreachable("Expected human depth_limit_exceeded");
+    } catch (err) {
+      expect(err).toBeInstanceOf(DelegationTaskRefError);
+      expect((err as DelegationTaskRefError).errorCode).toBe("depth_limit_exceeded");
+    }
   });
 });

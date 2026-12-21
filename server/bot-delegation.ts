@@ -56,6 +56,7 @@ import {
   type BotReviewVerdict,
   type BotTaskRecord,
   type BotTaskStatus,
+  type BotThreadSummary,
   type TeamCollabAgentBotsGetInput,
   type TeamCollabAgentBotsGetOutput,
   type TeamCollabAgentBotsSetInput,
@@ -70,7 +71,12 @@ import type { BotNotifier } from "./bot-notifier.js";
 import type { BotRuntime } from "./bot-runtime.js";
 import type { BotScheduler } from "./bot-scheduler.js";
 import type { BotStore } from "./bot-store.js";
-import { generateBotTaskId, type BotTaskService } from "./bot-task-service.js";
+import {
+  DelegationTaskRefError,
+  generateBotTaskId,
+  type BotTaskService,
+  type CallerTaskResolution,
+} from "./bot-task-service.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
 type PaseoApi = PluginHookContext["paseo"];
@@ -225,6 +231,11 @@ export class BotDelegationCoordinator {
     string,
     { turnId: string | null; delegationId: string | null }
   >();
+  private static readonly ACTIVE_TURN_MUTATED_TASK_TTL_MS = 30 * 60 * 1000;
+  private readonly activeTurnMutatedTaskIdsByAgent = new Map<
+    string,
+    { taskIds: Set<string>; turnStartedAt: number }
+  >();
   private readonly daemonStartedAtMs: number;
   private delegationSweepInFlight = false;
 
@@ -244,6 +255,54 @@ export class BotDelegationCoordinator {
     this.daemonStartedAtMs = options.daemonStartedAtMs ?? Date.now();
     this.getHostId = options.getHostId;
     this.getRosterMembers = options.getRosterMembers;
+    this.botTaskService?.setBotTaskTurnMutatedHook((agentId, taskId) => {
+      this.recordTurnMutatedTask(agentId, taskId);
+    });
+  }
+
+  beginTurnMutatedTaskTracking(agentId: string, nowMs: number = Date.now()): void {
+    const cleanAgentId = agentId.trim();
+    if (!cleanAgentId) return;
+    this.activeTurnMutatedTaskIdsByAgent.set(cleanAgentId, {
+      taskIds: new Set<string>(),
+      turnStartedAt: nowMs,
+    });
+  }
+
+  recordTurnMutatedTask(agentId: string, taskId: string, nowMs: number = Date.now()): void {
+    const cleanAgentId = agentId.trim();
+    const cleanTaskId = taskId.trim();
+    if (!cleanAgentId || !cleanTaskId) return;
+    const existing = this.activeTurnMutatedTaskIdsByAgent.get(cleanAgentId);
+    if (
+      !existing ||
+      nowMs - existing.turnStartedAt > BotDelegationCoordinator.ACTIVE_TURN_MUTATED_TASK_TTL_MS
+    ) {
+      this.activeTurnMutatedTaskIdsByAgent.set(cleanAgentId, {
+        taskIds: new Set<string>([cleanTaskId]),
+        turnStartedAt: nowMs,
+      });
+      return;
+    }
+    existing.taskIds.add(cleanTaskId);
+  }
+
+  getTurnMutatedTaskIds(agentId: string, nowMs: number = Date.now()): Set<string> {
+    const cleanAgentId = agentId.trim();
+    if (!cleanAgentId) return new Set<string>();
+    const entry = this.activeTurnMutatedTaskIdsByAgent.get(cleanAgentId);
+    if (!entry) return new Set<string>();
+    if (nowMs - entry.turnStartedAt > BotDelegationCoordinator.ACTIVE_TURN_MUTATED_TASK_TTL_MS) {
+      this.activeTurnMutatedTaskIdsByAgent.delete(cleanAgentId);
+      return new Set<string>();
+    }
+    return new Set<string>(entry.taskIds);
+  }
+
+  clearTurnMutatedTasks(agentId: string): void {
+    const cleanAgentId = agentId.trim();
+    if (!cleanAgentId) return;
+    this.activeTurnMutatedTaskIdsByAgent.delete(cleanAgentId);
   }
 
   private getMemberTeams(memberId: string | null | undefined): string[] {
@@ -756,6 +815,8 @@ export class BotDelegationCoordinator {
     | {
         ok: true;
         callerBot: BotDefinition;
+        callerThreadId: string | null;
+        callerThread: BotThreadSummary | null;
         parentDel: BotDelegationRecord | null;
         actorMemberId: string | null;
         actorTeams: string[];
@@ -775,11 +836,25 @@ export class BotDelegationCoordinator {
     if (!callerBot) {
       return { ok: false, reason: `Caller bot '${botId}' was not found on this host.` };
     }
-    const parentDel = this.memoryStore.getOldestActiveDelegationByBotAgentId(params.agentId);
+    const turnOwner = this.turnOwnerByAgentId.get(params.agentId);
+    const ownedDel = turnOwner?.delegationId
+      ? this.memoryStore.getDelegation(turnOwner.delegationId)
+      : null;
+    const activeOwnedDel =
+      ownedDel && this.isActiveDelegationStatus(ownedDel.status) ? ownedDel : null;
+    const activeParentDel =
+      activeOwnedDel ?? this.memoryStore.getOldestActiveDelegationByBotAgentId(params.agentId);
     const resolvedThreadId = thread?.threadId ?? meta?.threadId ?? null;
     const pendingCtx = resolvedThreadId
       ? this.pendingOpenContextByThreadId.get(resolvedThreadId)
       : undefined;
+    const settledDelegationFallback =
+      !activeParentDel && !pendingCtx && thread && resolveBotThreadKind(thread) === "delegation"
+        ? ((resolvedThreadId
+            ? this.memoryStore.getLatestDelegationByBotThreadId(resolvedThreadId)
+            : null) ?? this.memoryStore.getLatestDelegationByBotAgentId(params.agentId))
+        : null;
+    const parentDel = activeParentDel ?? settledDelegationFallback;
 
     let actorMemberId: string | null = null;
     if (callerBot.scope === "personal") {
@@ -809,7 +884,7 @@ export class BotDelegationCoordinator {
     }
 
     const actorTeams = this.getMemberTeams(actorMemberId);
-    const activeCtx = parentDel ?? pendingCtx ?? null;
+    const activeCtx = activeParentDel ?? pendingCtx ?? settledDelegationFallback ?? null;
     const currentDepth = activeCtx?.depth ?? 0;
     const currentChain =
       activeCtx?.delegationChain && activeCtx.delegationChain.length > 0
@@ -818,6 +893,8 @@ export class BotDelegationCoordinator {
     return {
       ok: true,
       callerBot,
+      callerThreadId: resolvedThreadId,
+      callerThread: thread ?? null,
       parentDel,
       actorMemberId,
       actorTeams,
@@ -1235,6 +1312,12 @@ export class BotDelegationCoordinator {
 
         let bot: BotDefinition | null = null;
         let callerBot: BotDefinition | null = null;
+        let callerThreadId: string | null = null;
+        let callerThread: BotThreadSummary | null = null;
+        let callerParentDel: BotDelegationRecord | null = null;
+        let callerTeams: string[] = [];
+        let callerCurrentDepth = 0;
+        let callerCurrentChain: string[] = [];
         let actorMemberId: string | null = null;
         let callerTitle: string | null = context.agent.title ?? null;
         let callerWorkspaceId: string | null = context.agent.workspaceId ?? null;
@@ -1288,6 +1371,12 @@ export class BotDelegationCoordinator {
           botRole = resolveBotDefaultAttachmentRole(bot);
           callerBot = callerCtx.callerBot;
           callerBotId = callerCtx.callerBot.id;
+          callerThreadId = callerCtx.callerThreadId;
+          callerThread = callerCtx.callerThread;
+          callerParentDel = callerCtx.parentDel;
+          callerTeams = callerCtx.actorTeams;
+          callerCurrentDepth = callerCtx.currentDepth;
+          callerCurrentChain = callerCtx.currentChain;
           nextDepth = check.nextDepth;
           nextChain = check.nextChain;
           auditActorSource = "system";
@@ -1419,26 +1508,172 @@ export class BotDelegationCoordinator {
         }
 
         const taskSummary = rawInput.task.trim().replace(/\s+/g, " ").slice(0, 240);
-        let spawnsChild = false;
-        if (this.botTaskService && (rawInput.taskId || rawInput.parentTaskId)) {
-          try {
-            const refPlan = this.botTaskService.validateDelegationTaskRefs({
-              callerBot,
-              actorMemberId,
-              targetBotId: bot.id,
-              requestedTaskId: rawInput.taskId,
-              requestedParentTaskId: rawInput.parentTaskId,
-            });
-            spawnsChild = refPlan.spawnsChild;
-          } catch (err) {
-            return {
-              text: err instanceof Error ? err.message : String(err),
-              isError: true,
-            };
-          }
-        }
+        const normalizedTaskSummary = taskSummary.toLowerCase();
+        const plannedIntent: BotDelegationIntent =
+          rawInput.intent ?? (botRole === "approver" ? "review_plan" : "task");
         const requestedThreadMode: BotDelegationThreadMode = rawInput.threadMode ?? "auto";
         const cleanRequestedTaskId = rawInput.taskId?.trim() || null;
+        const cleanRequestedParentTaskId = rawInput.parentTaskId?.trim() || null;
+        let spawnsChild = false;
+        let resolvedCallerTaskId: string | null = null;
+        let effectiveParentTaskId: string | null = cleanRequestedParentTaskId;
+        let callerTaskResolution: CallerTaskResolution | undefined;
+        let backfillCallerTask = false;
+        let ambiguousCandidateTaskIds: string[] = [];
+        let explicitReuseTaskId: string | null = null;
+        let dedupTaskId: string | null = null;
+
+        if (this.botTaskService) {
+          if (cleanRequestedTaskId || cleanRequestedParentTaskId) {
+            try {
+              const refPlan = this.botTaskService.validateDelegationTaskRefs({
+                callerBot,
+                actorMemberId,
+                targetBotId: bot.id,
+                requestedTaskId: cleanRequestedTaskId,
+                requestedParentTaskId: cleanRequestedParentTaskId,
+                callerCurrentDepth,
+                callerCurrentChain,
+                actorTeams: callerTeams,
+              });
+              spawnsChild = refPlan.spawnsChild;
+              if (refPlan.nextDepth !== undefined) nextDepth = refPlan.nextDepth;
+              if (refPlan.nextChain !== undefined) nextChain = refPlan.nextChain;
+            } catch (err) {
+              if (err instanceof DelegationTaskRefError) {
+                return {
+                  text: err.message,
+                  isError: true,
+                  structuredContent: {
+                    errorCode: err.errorCode,
+                    botId: bot.id,
+                    currentDepth: err.currentDepth ?? callerCurrentDepth,
+                    delegationChain: err.delegationChain ?? callerCurrentChain,
+                  },
+                };
+              }
+              return {
+                text: err instanceof Error ? err.message : String(err),
+                isError: true,
+              };
+            }
+            if (cleanRequestedParentTaskId) {
+              effectiveParentTaskId = cleanRequestedParentTaskId;
+              callerTaskResolution = "explicit_parent";
+              if (
+                callerBot &&
+                this.memoryStore.getTask(cleanRequestedParentTaskId)?.ownerBotId === callerBot.id
+              ) {
+                resolvedCallerTaskId = cleanRequestedParentTaskId;
+              }
+            } else if (cleanRequestedTaskId && spawnsChild) {
+              effectiveParentTaskId = cleanRequestedTaskId;
+              callerTaskResolution = "explicit_task_parent";
+              if (
+                callerBot &&
+                this.memoryStore.getTask(cleanRequestedTaskId)?.ownerBotId === callerBot.id
+              ) {
+                resolvedCallerTaskId = cleanRequestedTaskId;
+              }
+            } else if (cleanRequestedTaskId) {
+              explicitReuseTaskId = cleanRequestedTaskId;
+              callerTaskResolution = "reuse_target_task";
+              if (callerBot) {
+                const targetTaskRow = this.memoryStore.getTask(cleanRequestedTaskId);
+                if (
+                  targetTaskRow?.parentTaskId &&
+                  this.memoryStore.getTask(targetTaskRow.parentTaskId)?.ownerBotId === callerBot.id
+                ) {
+                  resolvedCallerTaskId = targetTaskRow.parentTaskId;
+                } else if (callerThreadId) {
+                  const candidates = this.botTaskService.listActiveTasksForBotThread(
+                    callerBot.id,
+                    callerThreadId,
+                  );
+                  const mutatedSet = this.getTurnMutatedTaskIds(context.agent.id);
+                  const turnMatches = candidates.filter((t) => mutatedSet.has(t.taskId));
+                  if (turnMatches.length === 1) {
+                    resolvedCallerTaskId = turnMatches[0]!.taskId;
+                  } else if (candidates.length === 1) {
+                    resolvedCallerTaskId = candidates[0]!.taskId;
+                  }
+                }
+              }
+            }
+          } else if (callerBot && callerThreadId) {
+            const candidates = this.botTaskService.listActiveTasksForBotThread(
+              callerBot.id,
+              callerThreadId,
+            );
+            const mutatedSet = this.getTurnMutatedTaskIds(context.agent.id);
+            const turnMatches = candidates.filter((t) => mutatedSet.has(t.taskId));
+            if (turnMatches.length === 1) {
+              resolvedCallerTaskId = turnMatches[0]!.taskId;
+              effectiveParentTaskId = resolvedCallerTaskId;
+              callerTaskResolution = "matched_current_turn";
+            } else if (candidates.length === 1) {
+              resolvedCallerTaskId = candidates[0]!.taskId;
+              effectiveParentTaskId = resolvedCallerTaskId;
+              callerTaskResolution = "matched_single_active";
+            } else {
+              backfillCallerTask = true;
+              callerTaskResolution =
+                candidates.length === 0 ? "auto_backfilled_empty" : "auto_backfilled_ambiguous";
+              if (candidates.length > 1) {
+                ambiguousCandidateTaskIds = candidates.slice(0, 5).map((t) => t.taskId);
+              }
+            }
+            if (effectiveParentTaskId) {
+              try {
+                const refPlan = this.botTaskService.validateDelegationTaskRefs({
+                  callerBot,
+                  actorMemberId,
+                  targetBotId: bot.id,
+                  requestedParentTaskId: effectiveParentTaskId,
+                  callerCurrentDepth,
+                  callerCurrentChain,
+                  actorTeams: callerTeams,
+                });
+                if (refPlan.nextDepth !== undefined) nextDepth = refPlan.nextDepth;
+                if (refPlan.nextChain !== undefined) nextChain = refPlan.nextChain;
+              } catch (err) {
+                if (err instanceof DelegationTaskRefError) {
+                  return {
+                    text: err.message,
+                    isError: true,
+                    structuredContent: {
+                      errorCode: err.errorCode,
+                      botId: bot.id,
+                      currentDepth: err.currentDepth ?? callerCurrentDepth,
+                      delegationChain: err.delegationChain ?? callerCurrentChain,
+                    },
+                  };
+                }
+                return {
+                  text: err instanceof Error ? err.message : String(err),
+                  isError: true,
+                };
+              }
+            }
+          }
+
+          if (
+            !cleanRequestedTaskId &&
+            requestedThreadMode !== "new_thread" &&
+            !explicitReuseTaskId
+          ) {
+            const dupRow = this.botTaskService.findRecentDuplicateDelegationTask({
+              effectiveParentTaskId,
+              targetBotId: bot.id,
+              normalizedTaskSummary,
+              intent: plannedIntent,
+            });
+            if (dupRow) {
+              dedupTaskId = dupRow.taskId;
+            }
+          }
+        }
+
         let resolvedThreadMode: "reuse_caller" | "per_task" | "new_thread";
         if (requestedThreadMode === "reuse_caller" || requestedThreadMode === "new_thread") {
           resolvedThreadMode = requestedThreadMode;
@@ -1457,6 +1692,8 @@ export class BotDelegationCoordinator {
         if (resolvedThreadMode === "per_task") {
           if (cleanRequestedTaskId && !spawnsChild) {
             threadTaskKey = cleanRequestedTaskId;
+          } else if (dedupTaskId) {
+            threadTaskKey = dedupTaskId;
           } else {
             preallocatedTaskId = generateBotTaskId();
             threadTaskKey = preallocatedTaskId;
@@ -1561,7 +1798,7 @@ export class BotDelegationCoordinator {
             return postAwaitConflict;
           }
 
-          intent = rawInput.intent ?? (botRole === "approver" ? "review_plan" : "task");
+          intent = plannedIntent;
           delegationId = `del_${crypto.randomBytes(6).toString("hex")}`;
           const nowIso = new Date().toISOString();
           mode = rawInput.mode ?? "auto";
@@ -1572,6 +1809,8 @@ export class BotDelegationCoordinator {
             callerWorkspaceId,
             callerTitle,
             callerBotId,
+            callerThreadId,
+            callerTaskId: resolvedCallerTaskId,
             depth: nextDepth,
             delegationChain: nextChain,
             botId: bot.id,
@@ -1616,12 +1855,26 @@ export class BotDelegationCoordinator {
               actorMemberId,
               taskSummary,
               requestedTaskId: rawInput.taskId,
-              requestedParentTaskId: rawInput.parentTaskId,
+              requestedParentTaskId: spawnsChild
+                ? cleanRequestedParentTaskId
+                : effectiveParentTaskId,
               preallocatedTaskId,
+              callerThreadId,
+              callerThread,
+              callerParentDel,
+              callerTaskId: resolvedCallerTaskId,
+              backfillCallerTask,
+              callerTaskResolution,
+              ambiguousCandidateTaskIds,
+              reuseTargetTaskId: explicitReuseTaskId ?? dedupTaskId,
+              onCallerTaskCreated: (createdCallerTaskId) => {
+                this.recordTurnMutatedTask(context.agent.id, createdCallerTaskId);
+              },
               paseo: context.paseo as never,
             });
             taskId = taskRes.taskId;
             taskAutoCreated = taskRes.autoCreated;
+            resolvedCallerTaskId = taskRes.callerTaskId ?? resolvedCallerTaskId;
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             const failedAt = new Date().toISOString();
@@ -1697,6 +1950,7 @@ export class BotDelegationCoordinator {
               (timer as { unref: () => void }).unref();
             }
             onAbort = () => {
+              this.clearTurnMutatedTasks(context.agent.id);
               clearTimeout(timer);
               cleanup();
               resolve({ kind: "aborted" });
@@ -1804,12 +2058,26 @@ export class BotDelegationCoordinator {
           };
         }
 
+        const reparentHint =
+          callerTaskResolution === "auto_backfilled_ambiguous" && resolvedCallerTaskId
+            ? `Multiple active caller tasks found; created ${resolvedCallerTaskId} without guessing. Use bot_task_update(taskId="${resolvedCallerTaskId}", parentTaskId="<candidateId>") to reparent if needed.`
+            : null;
+        const callerMeta = {
+          ...(resolvedCallerTaskId ? { callerTaskId: resolvedCallerTaskId } : {}),
+          ...(callerTaskResolution ? { callerTaskResolution } : {}),
+          ...(callerTaskResolution === "auto_backfilled_ambiguous"
+            ? { ambiguousCandidateTaskIds, reparentHint }
+            : {}),
+        };
+        const reparentSuffix = reparentHint ? `\nNote: ${reparentHint}` : "";
+
         if (!waiterPromise) {
           return {
-            text: `Delegated task to ${bot.name} (${bot.id}) in thread '${thread.title}' (delegationId=${delegationId}${taskId ? `, taskId=${taskId}` : ""}, intent=${intent}). Running asynchronously; the result will be sent back here automatically when complete.`,
+            text: `Delegated task to ${bot.name} (${bot.id}) in thread '${thread.title}' (delegationId=${delegationId}${taskId ? `, taskId=${taskId}` : ""}, intent=${intent}). Running asynchronously; the result will be sent back here automatically when complete.${reparentSuffix}`,
             structuredContent: {
               delegationId,
               ...(taskId ? { taskId, taskAutoCreated } : {}),
+              ...callerMeta,
               botId: bot.id,
               botName: bot.name,
               threadId: thread.threadId,
@@ -1828,11 +2096,12 @@ export class BotDelegationCoordinator {
           const summaryText = outcome.resultSummary?.trim() || "(no text output)";
           const verdictPart = outcome.verdict ? ` · verdict=${outcome.verdict.toUpperCase()}` : "";
           return {
-            text: `[Bot Result · ${bot.name} (${bot.id})${taskId ? ` · Task ID: ${taskId}` : ""} · status=${outcome.status}${verdictPart}]\n${summaryText}`,
+            text: `[Bot Result · ${bot.name} (${bot.id})${taskId ? ` · Task ID: ${taskId}` : ""} · status=${outcome.status}${verdictPart}]\n${summaryText}${reparentSuffix}`,
             isError: isFailed,
             structuredContent: {
               delegationId,
               ...(taskId ? { taskId, taskAutoCreated } : {}),
+              ...callerMeta,
               botId: bot.id,
               botName: bot.name,
               threadId: thread.threadId,
@@ -1853,10 +2122,11 @@ export class BotDelegationCoordinator {
               : "waiting for user reply";
           const extra = outcome.resultSummary ? `\nBot note: ${outcome.resultSummary}` : "";
           return {
-            text: `Bot ${bot.name} (${bot.id}) is currently ${reasonLabel} in thread '${thread.title}' (delegationId=${delegationId}${taskId ? `, taskId=${taskId}` : ""}). Ask the user to respond in the Bots panel or Bot workbench; once resumed and completed, the final result will be delivered back here automatically.${extra}`,
+            text: `Bot ${bot.name} (${bot.id}) is currently ${reasonLabel} in thread '${thread.title}' (delegationId=${delegationId}${taskId ? `, taskId=${taskId}` : ""}). Ask the user to respond in the Bots panel or Bot workbench; once resumed and completed, the final result will be delivered back here automatically.${extra}${reparentSuffix}`,
             structuredContent: {
               delegationId,
               ...(taskId ? { taskId, taskAutoCreated } : {}),
+              ...callerMeta,
               botId: bot.id,
               botName: bot.name,
               threadId: thread.threadId,
@@ -1870,10 +2140,11 @@ export class BotDelegationCoordinator {
         }
 
         return {
-          text: `Bot ${bot.name} (${bot.id}) is still working on delegationId=${delegationId}${taskId ? ` (taskId=${taskId})` : ""} in thread '${thread.title}'. Continuing asynchronously; the result will be sent back here automatically when it finishes (or check via team_bot_delegation_status).`,
+          text: `Bot ${bot.name} (${bot.id}) is still working on delegationId=${delegationId}${taskId ? ` (taskId=${taskId})` : ""} in thread '${thread.title}'. Continuing asynchronously; the result will be sent back here automatically when it finishes (or check via team_bot_delegation_status).${reparentSuffix}`,
           structuredContent: {
             delegationId,
             ...(taskId ? { taskId, taskAutoCreated } : {}),
+            ...callerMeta,
             botId: bot.id,
             botName: bot.name,
             threadId: thread.threadId,
@@ -2513,7 +2784,14 @@ export class BotDelegationCoordinator {
     if (!sourceThreadId) return;
     const thread = this.memoryStore.getThread(sourceThreadId);
     if (!thread) return;
-    const del = this.memoryStore.getOldestActiveDelegationByBotAgentId(thread.agentId);
+    const turnOwner = this.turnOwnerByAgentId.get(thread.agentId);
+    const ownedDel = turnOwner?.delegationId
+      ? this.memoryStore.getDelegation(turnOwner.delegationId)
+      : null;
+    const del =
+      ownedDel && this.isActiveDelegationStatus(ownedDel.status)
+        ? ownedDel
+        : this.memoryStore.getOldestActiveDelegationByBotAgentId(thread.agentId);
     if (!del || del.status !== "running") return;
     const nativeChildren = await this.inspectActiveNativeChildrenForDelegation(del, paseo);
     if (
@@ -3074,6 +3352,24 @@ export class BotDelegationCoordinator {
   }
 
   async handleBotTurnAfter(params: {
+    botAgentId: string;
+    outcomeKind: string;
+    stopKind: string;
+    asksUser: boolean;
+    resultText: string | null | undefined;
+    errorMessage?: string | null;
+    turnId?: string | null;
+    turnStartedAtMs?: number | null;
+    paseo: PaseoApi | null | undefined;
+  }): Promise<void> {
+    try {
+      await this.handleBotTurnAfterInner(params);
+    } finally {
+      this.clearTurnMutatedTasks(params.botAgentId);
+    }
+  }
+
+  private async handleBotTurnAfterInner(params: {
     botAgentId: string;
     outcomeKind: string;
     stopKind: string;
@@ -3908,6 +4204,7 @@ export class BotDelegationCoordinator {
     this.openedSignatureByAgent.delete(agentId);
     this.pendingReloadAgents.delete(agentId);
     this.planGateReviseCountByAgent.delete(agentId);
+    this.activeTurnMutatedTaskIdsByAgent.delete(agentId);
   }
 
   handleAgentArchived(agentId: string, paseo?: PaseoApi | null): void {
@@ -3960,6 +4257,7 @@ export class BotDelegationCoordinator {
     this.suspendedNativeChildrenByDelegation.clear();
     this.pendingDispatchByAgentId.clear();
     this.turnOwnerByAgentId.clear();
+    this.activeTurnMutatedTaskIdsByAgent.clear();
   }
 
   async getAgentBots(

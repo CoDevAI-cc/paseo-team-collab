@@ -260,6 +260,7 @@ export interface BotTaskCreateDbInput {
   eventActorKind?: BotTaskActorKind;
   eventActorId?: string | null;
   eventSummary?: string;
+  eventDetailJson?: string | null;
   nowIso?: string;
 }
 
@@ -293,6 +294,7 @@ export interface BotTaskUpdateDbPatch {
   eventActorKind?: BotTaskActorKind;
   eventActorId?: string | null;
   eventSummary?: string;
+  eventDetailJson?: string | null;
   nowIso?: string;
 }
 
@@ -5290,6 +5292,7 @@ export class BotMemoryStore {
         summary:
           input.eventSummary ??
           (input.autoCreated ? `Auto-created task: ${title}` : `Created task: ${title}`),
+        detailJson: input.eventDetailJson ?? null,
         createdAt: nowIso,
       });
 
@@ -5779,6 +5782,7 @@ export class BotMemoryStore {
         fromBotId: existing.ownerBotId,
         toBotId: nextOwnerBotId,
         summary: eventSummary,
+        detailJson: patch.eventDetailJson ?? null,
         createdAt: nowIso,
       });
 

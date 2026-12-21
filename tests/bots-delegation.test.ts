@@ -7282,4 +7282,448 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       localLedger.close();
     }
   });
+
+  it("handles Batch 2 caller disambiguation, backfill, fan-out, TTL/lifecycle cleanup, bot_busy ordering, reopen & 60s dedup", async () => {
+    const harness = createMockPaseoHarness();
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    const reopenedThreadCalls: Array<string[]> = [];
+    taskService.setThreadReopener(async ({ threadIds, allowedReasons }) => {
+      reopenedThreadCalls.push([...threadIds]);
+      const reopenedThreadIds: string[] = [];
+      const reopenedBotIds: string[] = [];
+      for (const tid of threadIds) {
+        const thr = memoryStore.getThread(tid);
+        if (thr && thr.archivedReason && allowedReasons.includes(thr.archivedReason)) {
+          memoryStore.reopenSoftArchivedThread(tid, { allowedReasons });
+          reopenedThreadIds.push(tid);
+          reopenedBotIds.push(thr.botId);
+        }
+      }
+      return { reopenedThreadIds, reopenedBotIds, paseoArchivedThreadIds: [] };
+    });
+
+    const localCoord = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      botTaskService: taskService,
+      getScheduler: () => scheduler,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+      planGateTimeoutMs: 50,
+    });
+
+    try {
+      const botB = (
+        await runtime.createBot(
+          {
+            id: "worker-b2",
+            name: "Worker B2",
+            templateId: "ops",
+            scope: "team",
+            teamSlug: "core",
+            actorMemberId: "jerry",
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+      const botC = (
+        await runtime.createBot(
+          {
+            id: "worker-c2",
+            name: "Worker C2",
+            templateId: "ops",
+            scope: "team",
+            teamSlug: "core",
+            actorMemberId: "jerry",
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+      const botOther = (
+        await runtime.createBot(
+          {
+            id: "other-b2",
+            name: "Other B2",
+            templateId: "ops",
+            scope: "team",
+            teamSlug: "core",
+            actorMemberId: "jerry",
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+      const callerBot = (
+        await runtime.createBot(
+          {
+            id: "caller-b2",
+            name: "Caller B2",
+            templateId: "conductor",
+            scope: "personal",
+            actorMemberId: "jerry",
+            allowedDelegateBotIds: [botB.id, botC.id],
+          },
+          harness.paseo,
+        )
+      ).summary.bot;
+
+      const callerThread = memoryStore.listThreads(callerBot.id)[0]!;
+      const callerAgent = harness.agents.get(callerThread.agentId)!;
+      const openCaller = await localCoord.handleManagedBotOpenBefore(
+        {
+          request: {
+            agentId: callerAgent.id,
+            workspaceId: null,
+            cwd: callerAgent.cwd,
+            reason: "resume",
+            purpose: "interactive",
+            title: callerAgent.title,
+            background: false,
+            labels: callerAgent.labels,
+            metadata: callerAgent.metadata,
+            tools: [],
+            env: {},
+            mcpServers: {},
+            capabilities: { tools: true },
+          },
+        } as never,
+        undefined,
+        { paseo: harness.paseo } as never,
+      );
+      const delegateTool = openCaller!.tools!.find((t) => t.name === "team_bot_delegate")!;
+      const callerCtx = makeToolContext(callerAgent, harness.paseo) as never;
+
+      // 1. Zero candidates -> auto_backfilled_empty + sequential fan-out shares ONE caller task P
+      const fan1 = (await delegateTool.execute(
+        { botId: botB.id, task: "Audit nginx config", mode: "async" },
+        callerCtx,
+      )) as {
+        isError?: boolean;
+        structuredContent: {
+          delegationId: string;
+          taskId: string;
+          callerTaskId: string;
+          callerTaskResolution: string;
+        };
+      };
+      expect(fan1.isError).not.toBe(true);
+      expect(fan1.structuredContent.callerTaskResolution).toBe("auto_backfilled_empty");
+      const pTaskId = fan1.structuredContent.callerTaskId;
+      const pTask = memoryStore.getTask(pTaskId)!;
+      expect(pTask.autoCreated).toBe(true);
+      expect(pTask.autoCreateSource).toBe("delegation_caller_backfill");
+      expect(pTask.status).toBe("in_progress");
+      expect(memoryStore.getDelegation(fan1.structuredContent.delegationId)?.callerThreadId).toBe(
+        callerThread.threadId,
+      );
+      expect(memoryStore.getDelegation(fan1.structuredContent.delegationId)?.callerTaskId).toBe(
+        pTaskId,
+      );
+      const pLinks = memoryStore.listTaskLinks(pTaskId);
+      expect(
+        pLinks.some(
+          (l) =>
+            l.kind === "thread" && l.targetId === callerThread.threadId && l.relation === "origin",
+        ),
+      ).toBe(true);
+      expect(
+        pLinks.some(
+          (l) =>
+            l.kind === "delegation" &&
+            l.targetId === fan1.structuredContent.delegationId &&
+            l.relation === "delegates",
+        ),
+      ).toBe(true);
+
+      const fan2 = (await delegateTool.execute(
+        { botId: botC.id, task: "Audit firewall rules", mode: "async" },
+        callerCtx,
+      )) as {
+        isError?: boolean;
+        structuredContent: {
+          delegationId: string;
+          taskId: string;
+          callerTaskId: string;
+          callerTaskResolution: string;
+        };
+      };
+      expect(fan2.isError).not.toBe(true);
+      expect(fan2.structuredContent.callerTaskResolution).toBe("matched_current_turn");
+      expect(fan2.structuredContent.callerTaskId).toBe(pTaskId);
+      expect(memoryStore.getTask(fan1.structuredContent.taskId)?.rootTaskId).toBe(pTask.rootTaskId);
+      expect(memoryStore.getTask(fan2.structuredContent.taskId)?.rootTaskId).toBe(pTask.rootTaskId);
+
+      // 60s duplicate retry on Bot B without taskId reuses target child task row downstream of bot_busy
+      const fan1Del = memoryStore.getDelegation(fan1.structuredContent.delegationId)!;
+      // Busy while running -> rejected by bot_busy (never bypasses guard!)
+      const busyRetry = (await delegateTool.execute(
+        { botId: botB.id, task: "Audit nginx config", mode: "async" },
+        callerCtx,
+      )) as { isError?: boolean; structuredContent?: { errorCode?: string } };
+      expect(busyRetry.isError).toBe(true);
+      expect(busyRetry.structuredContent?.errorCode).toBe("bot_busy");
+
+      // Settle fan1 -> retry within 60s reuses existing taskId; new_thread bypasses dedup
+      await localCoord.handleBotTurnAfter({
+        botAgentId: fan1Del.botAgentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "nginx ok",
+        paseo: harness.paseo,
+      });
+      // Backfilled P MUST remain in_progress (never auto-closed to done)
+      expect(memoryStore.getTask(pTaskId)?.status).toBe("in_progress");
+
+      const dedupRetry = (await delegateTool.execute(
+        { botId: botB.id, task: "Audit   nginx config", mode: "async" },
+        callerCtx,
+      )) as {
+        isError?: boolean;
+        structuredContent: { delegationId: string; taskId: string; taskAutoCreated: boolean };
+      };
+      expect(dedupRetry.isError).not.toBe(true);
+      expect(dedupRetry.structuredContent.taskId).toBe(fan1.structuredContent.taskId);
+      expect(dedupRetry.structuredContent.taskAutoCreated).toBe(false);
+      expect(dedupRetry.structuredContent.delegationId).not.toBe(
+        fan1.structuredContent.delegationId,
+      );
+
+      const newThreadBypass = (await delegateTool.execute(
+        { botId: botB.id, task: "Audit nginx config", threadMode: "new_thread", mode: "async" },
+        callerCtx,
+      )) as {
+        isError?: boolean;
+        structuredContent: { taskId: string; taskAutoCreated: boolean };
+      };
+      expect(newThreadBypass.isError).not.toBe(true);
+      expect(newThreadBypass.structuredContent.taskId).not.toBe(fan1.structuredContent.taskId);
+      expect(newThreadBypass.structuredContent.taskAutoCreated).toBe(true);
+
+      // 2. Follow-up on terminal target task reopens with { reopen: true, delegationId }
+      //    and revives tasks_completed ancestor thread while keeping user-archived thread closed
+      const ancestorTaskCompleted = memoryStore.createTask({
+        title: "Completed Ancestor",
+        ownerBotId: callerBot.id,
+        status: "done",
+      });
+      const childTermTask = memoryStore.createTask({
+        title: "Terminal Child",
+        parentTaskId: ancestorTaskCompleted.taskId,
+        ownerBotId: botB.id,
+        requesterKind: "bot",
+        requesterId: `bot:${callerBot.id}`,
+        status: "done",
+      });
+      memoryStore.upsertThread({
+        threadId: "thr_anc_tc",
+        botId: callerBot.id,
+        agentId: "ag_anc_tc",
+        title: "TC Ancestor",
+        isPrimary: false,
+        createdByMemberId: "jerry",
+        kind: "human",
+        archivedAt: "2026-12-20T00:00:00.000Z",
+        archivedReason: "tasks_completed",
+        createdAt: "2026-12-19T00:00:00.000Z",
+        lastActivityAt: "2026-12-19T01:00:00.000Z",
+      });
+      memoryStore.upsertThread({
+        threadId: "thr_anc_user",
+        botId: callerBot.id,
+        agentId: "ag_anc_user",
+        title: "User Archived Ancestor",
+        isPrimary: false,
+        createdByMemberId: "jerry",
+        kind: "human",
+        archivedAt: "2026-12-20T00:00:00.000Z",
+        archivedReason: "user",
+        createdAt: "2026-12-19T00:00:00.000Z",
+        lastActivityAt: "2026-12-19T01:00:00.000Z",
+      });
+      memoryStore.addTaskLink({
+        taskId: ancestorTaskCompleted.taskId,
+        kind: "thread",
+        targetId: "thr_anc_tc",
+        targetBotId: callerBot.id,
+        relation: "origin",
+      });
+      memoryStore.addTaskLink({
+        taskId: ancestorTaskCompleted.taskId,
+        kind: "thread",
+        targetId: "thr_anc_user",
+        targetBotId: callerBot.id,
+        relation: "origin",
+      });
+
+      reopenedThreadCalls.length = 0;
+      const reopenRes = (await delegateTool.execute(
+        {
+          botId: botB.id,
+          task: "Rework terminal child",
+          taskId: childTermTask.taskId,
+          mode: "async",
+        },
+        callerCtx,
+      )) as { isError?: boolean; structuredContent: { delegationId: string; taskId: string } };
+      expect(reopenRes.isError).not.toBe(true);
+      expect(reopenRes.structuredContent.taskId).toBe(childTermTask.taskId);
+      expect(memoryStore.getTask(childTermTask.taskId)?.status).toBe("in_progress");
+      const reopenEvent = memoryStore
+        .listTaskEvents(childTermTask.taskId, 20)
+        .find((e) => e.eventKind === "status_changed" && e.detailJson?.includes('"reopen":true'));
+      expect(reopenEvent?.detailJson).toContain(reopenRes.structuredContent.delegationId);
+      expect(memoryStore.getThread("thr_anc_tc")?.archivedAt).toBeNull();
+      expect(memoryStore.getThread("thr_anc_user")?.archivedReason).toBe("user");
+
+      // Busy guard prevents reopening a terminal task when the target thread is already running
+      const reopenBusyRes = (await delegateTool.execute(
+        {
+          botId: botB.id,
+          task: "Should fail busy",
+          taskId: childTermTask.taskId,
+          mode: "async",
+        },
+        callerCtx,
+      )) as { isError?: boolean; structuredContent?: { errorCode?: string } };
+      expect(reopenBusyRes.isError).toBe(true);
+      expect(reopenBusyRes.structuredContent?.errorCode).toBe("bot_busy");
+
+      // 3. Multi-active ambiguous thread without C_turn -> auto_backfilled_ambiguous
+      //    and ambiguousCandidateTaskIds excludes another bot's active task on the same thread!
+      localCoord.clearTurnMutatedTasks(callerAgent.id);
+      const foreignTask = memoryStore.createTask({
+        title: "Other bot task on same thread",
+        ownerBotId: botOther.id,
+        sourceThreadId: callerThread.threadId,
+        status: "in_progress",
+      });
+      const callerCand1 = memoryStore.createTask({
+        title: "Caller cand 1",
+        ownerBotId: callerBot.id,
+        sourceThreadId: callerThread.threadId,
+        status: "in_progress",
+      });
+      // pTaskId is already active in callerThread -> >= 2 candidates owned by callerBot
+      const ambigRes = (await delegateTool.execute(
+        { botId: botC.id, task: "Ambiguous check", mode: "async" },
+        callerCtx,
+      )) as {
+        isError?: boolean;
+        text: string;
+        structuredContent: {
+          callerTaskId: string;
+          callerTaskResolution: string;
+          ambiguousCandidateTaskIds?: string[];
+          reparentHint?: string;
+        };
+      };
+      expect(ambigRes.isError).not.toBe(true);
+      expect(ambigRes.structuredContent.callerTaskResolution).toBe("auto_backfilled_ambiguous");
+      expect(ambigRes.structuredContent.callerTaskId).not.toBe(pTaskId);
+      expect(ambigRes.structuredContent.callerTaskId).not.toBe(callerCand1.taskId);
+      expect(ambigRes.structuredContent.ambiguousCandidateTaskIds).toContain(callerCand1.taskId);
+      expect(ambigRes.structuredContent.ambiguousCandidateTaskIds).not.toContain(
+        foreignTask.taskId,
+      );
+      expect(ambigRes.text).toContain("bot_task_update");
+      expect(ambigRes.structuredContent.reparentHint).toContain(
+        ambigRes.structuredContent.callerTaskId,
+      );
+
+      // 4. Turn mutation tracking picks unique C_turn even with multiple active tasks,
+      //    and satisfies all 4 cleanup paths (normal turn end, TTL 30m expiry, release/archive, abort)
+      const nowBase = Date.now();
+      localCoord.beginTurnMutatedTaskTracking(callerAgent.id, nowBase);
+      await taskService.updateTaskForBotTool({
+        callerBot,
+        taskId: callerCand1.taskId,
+        summary: "Updated this turn",
+        callerAgentId: callerAgent.id,
+        paseo: harness.paseo,
+      });
+      expect(
+        localCoord.getTurnMutatedTaskIds(callerAgent.id, nowBase + 1_000).has(callerCand1.taskId),
+      ).toBe(true);
+
+      const cTurnRes = (await delegateTool.execute(
+        { botId: botC.id, task: "Uses current turn task", threadMode: "new_thread", mode: "async" },
+        callerCtx,
+      )) as {
+        isError?: boolean;
+        structuredContent: { callerTaskId: string; callerTaskResolution: string };
+      };
+      expect(cTurnRes.isError).not.toBe(true);
+      expect(cTurnRes.structuredContent.callerTaskResolution).toBe("matched_current_turn");
+      expect(cTurnRes.structuredContent.callerTaskId).toBe(callerCand1.taskId);
+
+      // TTL 30m expiry lazy cleanup
+      localCoord.beginTurnMutatedTaskTracking("ag_ttl_test", nowBase);
+      localCoord.recordTurnMutatedTask("ag_ttl_test", "tsk_ttl_1", nowBase + 5_000);
+      expect(
+        localCoord.getTurnMutatedTaskIds("ag_ttl_test", nowBase + 29 * 60_000).has("tsk_ttl_1"),
+      ).toBe(true);
+      expect(localCoord.getTurnMutatedTaskIds("ag_ttl_test", nowBase + 31 * 60_000).size).toBe(0);
+
+      // Normal turn-after cleanup & close/archive cleanup
+      localCoord.recordTurnMutatedTask(callerAgent.id, "tsk_clear_after", nowBase);
+      await localCoord.handleBotTurnAfter({
+        botAgentId: callerAgent.id,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "done",
+        paseo: harness.paseo,
+      });
+      expect(localCoord.getTurnMutatedTaskIds(callerAgent.id).size).toBe(0);
+
+      localCoord.recordTurnMutatedTask("ag_release_test", "tsk_rel_1", nowBase);
+      localCoord.releaseAgentRuntimeState("ag_release_test");
+      expect(localCoord.getTurnMutatedTaskIds("ag_release_test").size).toBe(0);
+
+      // Single active task resolution on a fresh thread
+      memoryStore.upsertThread({
+        threadId: "thr_single_active",
+        botId: callerBot.id,
+        agentId: "ag_single_active",
+        title: "Single active thread",
+        isPrimary: false,
+        createdByMemberId: "jerry",
+        kind: "human",
+        createdAt: "2026-12-21T00:00:00.000Z",
+        lastActivityAt: "2026-12-21T00:00:00.000Z",
+      });
+      const singleTask = memoryStore.createTask({
+        title: "Only active task",
+        ownerBotId: callerBot.id,
+        sourceThreadId: "thr_single_active",
+        status: "in_progress",
+      });
+      const singleAgent = {
+        ...callerAgent,
+        id: "ag_single_active",
+        metadata: {
+          ...(callerAgent.metadata as Record<string, unknown>),
+          "team-collab.bot-thread-id": "thr_single_active",
+        },
+      };
+      const singleRes = (await delegateTool.execute(
+        { botId: botC.id, task: "Single active delegate", threadMode: "new_thread", mode: "async" },
+        makeToolContext(singleAgent as never, harness.paseo) as never,
+      )) as {
+        isError?: boolean;
+        structuredContent: { callerTaskId: string; callerTaskResolution: string };
+      };
+      expect(singleRes.isError).not.toBe(true);
+      expect(singleRes.structuredContent.callerTaskResolution).toBe("matched_single_active");
+      expect(singleRes.structuredContent.callerTaskId).toBe(singleTask.taskId);
+    } finally {
+      localCoord.dispose();
+    }
+  });
 });

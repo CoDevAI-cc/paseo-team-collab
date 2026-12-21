@@ -188,7 +188,11 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
     }),
     execute: async (input, context) => {
       try {
-        const callerAgentId = (context as { agentId?: string | null }).agentId ?? null;
+        const callerAgentId =
+          sourceAgentId ??
+          context.agent?.id ??
+          (context as { agentId?: string | null }).agentId ??
+          null;
         const res = await botTaskService.updateTaskForBotTool({
           callerBot: getLiveBot(),
           taskId: input.taskId,
