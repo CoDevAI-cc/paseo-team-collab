@@ -4448,6 +4448,183 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
     }
   });
 
+  it("treats transport errors like connection closed as retryable without failing parent delegation, while anchored agent not found fails parent immediately", async () => {
+    const harness = createMockPaseoHarness();
+    const localCoord = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getScheduler: () => scheduler,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await runtime.createBot(
+        {
+          id: "err-parent-bot",
+          name: "Err Parent",
+          templateId: "conductor",
+          scope: "team",
+          actorMemberId: "jerry",
+          allowedDelegateBotIds: ["err-child-bot"],
+        },
+        harness.paseo,
+      );
+      await runtime.createBot(
+        {
+          id: "err-child-bot",
+          name: "Err Child",
+          templateId: "ops",
+          scope: "team",
+          actorMemberId: "jerry",
+        },
+        harness.paseo,
+      );
+      const rootCallerId = "ag_err_root_caller";
+      harness.registerAgent({
+        id: rootCallerId,
+        workspaceId: "ws_1",
+        cwd: "/tmp/ws_1",
+        title: "Root Caller",
+        status: "idle",
+        labels: { owner: "jerry" },
+        metadata: {},
+        pendingPermissions: [],
+      });
+
+      const seedPair = async (suffix: string) => {
+        const parentThr = await runtime.ensureDelegationThread({
+          bot: botStore.getBot("err-parent-bot")!,
+          callerAgentId: rootCallerId,
+          callerTitle: "Root Caller",
+          taskSummary: `Parent ${suffix}`,
+          actorMemberId: "jerry",
+          threadMode: "new_thread",
+          paseo: harness.paseo,
+        });
+        const childThr = await runtime.ensureDelegationThread({
+          bot: botStore.getBot("err-child-bot")!,
+          callerAgentId: parentThr.agentId,
+          callerTitle: "Err Parent",
+          taskSummary: `Child ${suffix}`,
+          actorMemberId: "jerry",
+          threadMode: "new_thread",
+          paseo: harness.paseo,
+        });
+        const iso = "2026-12-20T18:00:00.000Z";
+        memoryStore.createDelegation({
+          delegationId: `del_parent_${suffix}`,
+          callerAgentId: rootCallerId,
+          callerWorkspaceId: "ws_1",
+          callerTitle: "Root Caller",
+          botId: "err-parent-bot",
+          botName: "Err Parent",
+          botThreadId: parentThr.threadId,
+          botAgentId: parentThr.agentId,
+          actorMemberId: "jerry",
+          taskSummary: `Parent ${suffix}`,
+          intent: "task",
+          mode: "async",
+          status: "running",
+          verdict: null,
+          resultSummary: null,
+          callbackDelivered: false,
+          createdAt: iso,
+          updatedAt: iso,
+          completedAt: null,
+        });
+        memoryStore.createDelegation({
+          delegationId: `del_child_${suffix}`,
+          callerAgentId: parentThr.agentId,
+          callerWorkspaceId: "ws_1",
+          callerTitle: "Err Parent",
+          callerBotId: "err-parent-bot",
+          depth: 2,
+          delegationChain: ["err-parent-bot", "err-child-bot"],
+          botId: "err-child-bot",
+          botName: "Err Child",
+          botThreadId: childThr.threadId,
+          botAgentId: childThr.agentId,
+          actorMemberId: "jerry",
+          taskSummary: `Child ${suffix}`,
+          intent: "task",
+          mode: "async",
+          status: "running",
+          verdict: null,
+          resultSummary: null,
+          callbackDelivered: false,
+          createdAt: iso,
+          updatedAt: iso,
+          completedAt: null,
+        });
+        return { parentThr, childThr };
+      };
+
+      const errByAgentId = new Map<string, string>();
+      const origRef = harness.paseo.agents.ref.bind(harness.paseo.agents);
+      vi.spyOn(harness.paseo.agents, "ref").mockImplementation((id) => {
+        const agentId = typeof id === "string" ? id : id.id;
+        const handle = origRef(id);
+        return {
+          ...handle,
+          send: async (text: string, options?: unknown) => {
+            const errMsg = errByAgentId.get(agentId);
+            if (errMsg) {
+              throw new Error(errMsg);
+            }
+            harness.sentMessages.push({ agentId, text, options });
+          },
+        };
+      });
+
+      // 1. Transport / tool errors are retryable and must NOT kill parent delegation
+      for (const [suffix, message] of [
+        ["conn", "connection closed"],
+        ["sock", "socket closed"],
+        ["file", "file not found"],
+      ] as const) {
+        const { parentThr, childThr } = await seedPair(suffix);
+        errByAgentId.set(parentThr.agentId, message);
+        await localCoord.handleBotTurnAfter({
+          botAgentId: childThr.agentId,
+          outcomeKind: "completed",
+          stopKind: "completed",
+          asksUser: false,
+          resultText: `Done ${suffix}`,
+          paseo: harness.paseo,
+        });
+        const childRec = memoryStore.getDelegation(`del_child_${suffix}`)!;
+        expect(childRec.callbackDelivered).toBe(false);
+        expect(childRec.callbackAttempts).toBe(1);
+        expect(childRec.callbackLastError).toBe(message);
+        expect(childRec.callbackLastError).not.toContain("[permanent]");
+        expect(memoryStore.getDelegation(`del_parent_${suffix}`)?.status).toBe("running");
+      }
+
+      // 2. Anchored "Agent not found" is permanent and fails deferred parent immediately
+      const { parentThr: permParentThr, childThr: permChildThr } = await seedPair("perm");
+      errByAgentId.set(permParentThr.agentId, "Agent not found");
+      await localCoord.handleBotTurnAfter({
+        botAgentId: permChildThr.agentId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Done perm",
+        paseo: harness.paseo,
+      });
+      const permChildRec = memoryStore.getDelegation("del_child_perm")!;
+      expect(permChildRec.callbackDelivered).toBe(false);
+      expect(permChildRec.callbackLastError).toContain("[permanent]");
+      const permParentRec = memoryStore.getDelegation("del_parent_perm")!;
+      expect(permParentRec.status).toBe("failed");
+      expect(permParentRec.callbackDelivered).toBe(true);
+    } finally {
+      warnSpy.mockRestore();
+      localCoord.dispose();
+    }
+  });
+
   it("defers delegation settlement across active bot_dispatches and fast-worker queued wakeups until final turn, and converges on wakeup failure", async () => {
     const harness = createMockPaseoHarness();
     const localCoord = new BotDelegationCoordinator({

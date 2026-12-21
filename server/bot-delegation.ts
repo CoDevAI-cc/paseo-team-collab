@@ -111,7 +111,7 @@ const MAX_RESPONDED_PLAN_GATE_HISTORY = 500;
 const MAX_CALLBACK_DELIVERY_ATTEMPTS = 5;
 const CALLBACK_RETRY_BACKOFF_MS = [30_000, 60_000, 180_000, 600_000] as const;
 const PERMANENT_CALLBACK_ERROR_RE =
-  /not found|archived|closed|deleted|does not exist|invalid agent/i;
+  /\b(?:(?:unknown|invalid)\s+agent(?:\s+id)?|agent_not_found|(?:agent|thread)(?:\s+(?:['"`][^\s'"`]+['"`]|(?=[a-z0-9_.:-]*[\d_-])[a-z0-9_.:-]+))?\s+(?:(?:is|was|has\s+been)\s+)?(?:not\s+found|does\s+not\s+exist|closed|archived|deleted))\b/i;
 const PERMANENT_ERROR_PREFIX = "[permanent] ";
 const DELEGATION_SUSPEND_STALL_TTL_MS = 45 * 60_000;
 const DELEGATION_MAX_LIFETIME_MS = 2 * 60 * 60_000;
