@@ -1,6 +1,7 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
+  BotTaskAcceptanceCriterionInputSchema,
   BotTaskChangeEventSchema,
   BotTaskDelegationRunSchema,
   BotTaskDeliverableInputSchema,
@@ -1000,7 +1001,7 @@ export const teamCollabBotsTaskCreateRpc = defineRpc({
     dependsOn: z.array(BotTaskIdSchema).max(20).optional(),
     openspecRef: z.string().trim().max(240).nullable().optional(),
     blockedReason: z.string().trim().max(500).nullable().optional(),
-    acceptanceCriteria: z.array(z.string().trim().min(1).max(300)).max(20).optional(),
+    acceptanceCriteria: z.array(BotTaskAcceptanceCriterionInputSchema).max(20).optional(),
     sourceThreadId: z.string().trim().min(1).max(128).nullable().optional(),
     sourceAgentId: z.string().trim().min(1).max(128).nullable().optional(),
   }),
@@ -1027,7 +1028,8 @@ export const teamCollabBotsTaskUpdateRpc = defineRpc({
     blockedReason: z.string().trim().max(500).nullable().optional(),
     openspecRef: z.string().trim().max(240).nullable().optional(),
     sourceThreadId: z.string().trim().min(1).max(128).nullable().optional(),
-    acceptanceCriteria: z.array(z.string().trim().min(1).max(300)).max(20).optional(),
+    acceptanceCriteria: z.array(BotTaskAcceptanceCriterionInputSchema).max(20).optional(),
+    progressNote: z.string().trim().min(1).max(2000).optional(),
     deliverablesAdd: z.array(BotTaskDeliverableInputSchema).max(10).optional(),
     deliverablesRemoveIds: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
     archiveLingeringAgents: z.boolean().optional(),

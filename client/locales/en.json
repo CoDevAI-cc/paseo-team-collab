@@ -2481,6 +2481,7 @@
     "taskCardActionReassigned": "Reassigned",
     "taskCardActionDeliverableAdded": "Deliverable",
     "taskCardActionDispatched": "Dispatched",
+    "taskCardActionProgressNote": "Progress",
     "openGraphAction": "Collaboration Graph",
     "tasksOpenFlowAction": "View Task Flow"
   },

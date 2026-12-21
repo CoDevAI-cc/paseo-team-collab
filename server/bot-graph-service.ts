@@ -2029,7 +2029,8 @@ export class BotGraphService {
     const foldedThreadCount = threadNodes.filter((t) => !t.isExpanded).length;
     const foldedTaskCount = taskNodes.filter((t) => !t.isExpanded).length;
 
-    // Root Task Choices for the Task Flow dropdown & focus selector
+    // Root Task Choices for the Task Flow dropdown & focus selector (unified computeTaskProgress rollup)
+    const treeProgressCache = this.taskService.createTreeProgressCacheForGraph();
     const tasksByRoot = new Map<string, BotTaskRecord[]>();
     for (const task of hydratedTaskById.values()) {
       const list = tasksByRoot.get(task.rootTaskId) ?? [];
@@ -2048,14 +2049,17 @@ export class BotGraphService {
         groupTasks[0];
       if (!root) continue;
       const safeChoiceRootId = toSafeRootId(rootId) ?? root.taskId;
-      let activeTasks = 0;
-      let blockedTasks = 0;
+      const unified = this.taskService.computeRootChoiceProgressForGraph({
+        rootTaskId: rootId,
+        entryTask: root,
+        liveMap,
+        canViewTask: canViewTopologyTask,
+        treeProgressCache,
+      });
       let driftAlertTasks = 0;
       let pendingConfirmTasks = 0;
       let latestUpdatedAt = root.updatedAt;
       for (const gt of groupTasks) {
-        if (isBotTaskActiveStatus(gt.status)) activeTasks += 1;
-        if (gt.status === "blocked") blockedTasks += 1;
         if (gt.driftState === "needs_review") driftAlertTasks += 1;
         else if (gt.driftState === "pending_confirm") pendingConfirmTasks += 1;
         if (gt.updatedAt > latestUpdatedAt) latestUpdatedAt = gt.updatedAt;
@@ -2068,12 +2072,13 @@ export class BotGraphService {
         ownerBotId: root.ownerBotId,
         ownerBotName:
           root.ownerBotName ?? visibleBotMap.get(root.ownerBotId)?.name ?? root.ownerBotId,
-        totalTasks: groupTasks.length,
-        activeTasks,
-        blockedTasks,
+        totalTasks: unified.totalTasks,
+        activeTasks: unified.activeTasks,
+        blockedTasks: unified.blockedTasks,
         driftAlertTasks,
         pendingConfirmTasks,
         updatedAt: latestUpdatedAt,
+        progress: unified.progress,
       });
     }
     rootTaskChoices.sort((a, b) => {
@@ -2607,6 +2612,7 @@ export class BotGraphService {
           delegationDepth: task.delegationDepth,
           delegationDepthLimitReached: task.delegationDepthLimitReached,
           reopenCount: task.reopenCount,
+          progress: task.progress,
         };
       });
 

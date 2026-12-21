@@ -12,6 +12,7 @@ import {
   isBotTaskActiveStatus,
   isBotTaskTerminalStatus,
   isThreadTaskCooldownElapsed,
+  normalizeAcceptanceCriteria,
   pickLaterIsoTimestamp,
   resolveBotThreadKind,
   validateTaskParentReparenting,
@@ -30,6 +31,8 @@ import {
   type BotMemoryScope,
   type BotReviewVerdict,
   type BotScope,
+  type BotTaskAcceptanceCriterion,
+  type BotTaskAcceptanceCriterionInput,
   type BotTaskActorKind,
   type BotTaskAutoCreateSource,
   type BotTaskDeliverable,
@@ -42,7 +45,9 @@ import {
   type BotTaskLinkRelation,
   type BotTaskListCounts,
   type BotTaskPriority,
+  type BotTaskProgressLastNote,
   type BotTaskRequesterKind,
+  type ValidateTaskReparentResult,
   type BotTaskStatus,
   type BotThreadArchivedReason,
   type BotThreadKind,
@@ -217,7 +222,7 @@ export interface BotTaskDbRow {
   sourceTriggerRunId: string | null;
   openspecRef: string | null;
   blockedReason: string | null;
-  acceptanceCriteria: string[];
+  acceptanceCriteria: BotTaskAcceptanceCriterion[];
   autoCreated: boolean;
   autoCreateSource: BotTaskAutoCreateSource | null;
   startedAt: string | null;
@@ -244,7 +249,7 @@ export interface BotTaskCreateDbInput {
   sourceTriggerRunId?: string | null;
   openspecRef?: string | null;
   blockedReason?: string | null;
-  acceptanceCriteria?: readonly string[];
+  acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[];
   autoCreated?: boolean;
   autoCreateSource?: BotTaskAutoCreateSource | null;
   dependsOn?: readonly string[];
@@ -287,7 +292,8 @@ export interface BotTaskUpdateDbPatch {
   dependsOn?: readonly string[];
   blockedReason?: string | null;
   openspecRef?: string | null;
-  acceptanceCriteria?: readonly string[];
+  acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[];
+  progressNote?: string;
   deliverablesAdd?: ReadonlyArray<BotTaskDeliverableInput & { createdBy?: string | null }>;
   deliverablesRemoveIds?: readonly string[];
   eventKind?: BotTaskEventKind;
@@ -4823,13 +4829,13 @@ export class BotMemoryStore {
   }
 
   private mapBotTaskRow(row: Record<string, unknown>): BotTaskDbRow {
-    let acceptanceCriteria: string[] = [];
+    let acceptanceCriteria: BotTaskAcceptanceCriterion[] = [];
     if (typeof row.acceptance_criteria_json === "string" && row.acceptance_criteria_json.trim()) {
       try {
         const parsed = JSON.parse(row.acceptance_criteria_json) as unknown;
         if (Array.isArray(parsed)) {
-          acceptanceCriteria = parsed.filter(
-            (item): item is string => typeof item === "string" && item.trim().length > 0,
+          acceptanceCriteria = normalizeAcceptanceCriteria(
+            parsed as BotTaskAcceptanceCriterionInput[],
           );
         }
       } catch {
@@ -5214,10 +5220,10 @@ export class BotMemoryStore {
       const completedAt = isBotTaskTerminalStatus(status) ? nowIso : null;
       const title = input.title.trim().slice(0, 160);
       const summary = (input.summary ?? "").slice(0, 4000);
-      const criteria = (input.acceptanceCriteria ?? [])
-        .map((c) => c.trim())
-        .filter(Boolean)
-        .slice(0, 20);
+      const criteria = normalizeAcceptanceCriteria(input.acceptanceCriteria, {
+        actorId: input.eventActorId ?? input.requesterId ?? null,
+        nowIso,
+      });
 
       this.db
         .prepare(
@@ -5529,6 +5535,27 @@ export class BotMemoryStore {
     return counts;
   }
 
+  validateTaskReparent(taskId: string, newParentTaskId: string | null): ValidateTaskReparentResult {
+    if (this.closed) {
+      throw new Error("BotMemoryStore is closed");
+    }
+    const cleanTaskId = taskId.trim();
+    const cleanParentId = newParentTaskId === null ? null : newParentTaskId.trim() || null;
+    if (cleanParentId !== null && !this.getTaskInner(cleanParentId)) {
+      return {
+        ok: false,
+        error: `Parent task '${cleanParentId}' not found`,
+      };
+    }
+    return validateTaskParentReparenting({
+      taskId: cleanTaskId,
+      newParentTaskId: cleanParentId,
+      getParentId: this.getParentIdInner,
+      getChildIds: this.getChildIdsInner,
+      maxDepth: BOT_TASK_MAX_TREE_DEPTH,
+    });
+  }
+
   updateTask(
     taskId: string,
     patch: BotTaskUpdateDbPatch,
@@ -5561,9 +5588,13 @@ export class BotMemoryStore {
       let nextParentTaskId = existing.parentTaskId;
       let reparentedSubtreeCount = 0;
 
-      if (patch.parentTaskId !== undefined && patch.parentTaskId !== existing.parentTaskId) {
-        const cleanParentId =
+      let normalizedPatchParent: string | null | undefined;
+      if (patch.parentTaskId !== undefined) {
+        normalizedPatchParent =
           patch.parentTaskId === null ? null : patch.parentTaskId.trim() || null;
+      }
+      if (normalizedPatchParent !== undefined && normalizedPatchParent !== existing.parentTaskId) {
+        const cleanParentId = normalizedPatchParent;
         if (cleanParentId !== null && !this.getTaskInner(cleanParentId)) {
           throw new Error(`Parent task '${cleanParentId}' not found`);
         }
@@ -5636,11 +5667,29 @@ export class BotMemoryStore {
       }
       const nextCriteria =
         patch.acceptanceCriteria !== undefined
-          ? patch.acceptanceCriteria
-              .map((c) => c.trim())
-              .filter(Boolean)
-              .slice(0, 20)
+          ? normalizeAcceptanceCriteria(patch.acceptanceCriteria, {
+              existing: existing.acceptanceCriteria,
+              actorId: patch.eventActorId ?? null,
+              nowIso,
+            })
           : existing.acceptanceCriteria;
+      const toggledCriteria: Array<{ id: string; done: boolean }> = [];
+      if (patch.acceptanceCriteria !== undefined) {
+        const prevDoneById = new Map<string, boolean>();
+        for (const prevItem of existing.acceptanceCriteria) {
+          prevDoneById.set(prevItem.id, prevItem.done);
+        }
+        for (const nextItem of nextCriteria) {
+          const prevDone = prevDoneById.get(nextItem.id);
+          if (prevDone !== undefined && prevDone !== nextItem.done) {
+            toggledCriteria.push({ id: nextItem.id, done: nextItem.done });
+          }
+        }
+      }
+      const cleanProgressNote =
+        typeof patch.progressNote === "string" && patch.progressNote.trim()
+          ? patch.progressNote.trim().slice(0, 2000)
+          : null;
 
       const nextStartedAt = existing.startedAt ?? (nextStatus === "in_progress" ? nowIso : null);
       let nextCompletedAt: string | null = null;
@@ -5750,6 +5799,21 @@ export class BotMemoryStore {
       } else if (addedDeliverables > 0) {
         defaultEventKind = "deliverable_added";
       }
+      const hasOtherChanges =
+        statusChanged ||
+        reassigned ||
+        sourceThreadChanged ||
+        reparentedSubtreeCount > 0 ||
+        nextParentTaskId !== existing.parentTaskId ||
+        addedDeliverables > 0 ||
+        (patch.deliverablesRemoveIds?.length ?? 0) > 0 ||
+        patch.title !== undefined ||
+        patch.summary !== undefined ||
+        patch.priority !== undefined ||
+        patch.dependsOn !== undefined ||
+        patch.blockedReason !== undefined ||
+        patch.openspecRef !== undefined ||
+        patch.acceptanceCriteria !== undefined;
       const summaryParts: string[] = [];
       if (statusChanged) {
         summaryParts.push(`status ${existing.status} -> ${nextStatus}`);
@@ -5772,19 +5836,104 @@ export class BotMemoryStore {
           ? `Updated task: ${summaryParts.join(", ")}`
           : `Updated task '${nextTitle}'`);
 
-      this.insertTaskEventInner({
-        taskId,
-        eventKind: defaultEventKind,
-        actorKind: patch.eventActorKind ?? "system",
-        actorId: patch.eventActorId ?? null,
-        fromStatus: existing.status,
-        toStatus: nextStatus,
-        fromBotId: existing.ownerBotId,
-        toBotId: nextOwnerBotId,
-        summary: eventSummary,
-        detailJson: patch.eventDetailJson ?? null,
-        createdAt: nowIso,
-      });
+      if (cleanProgressNote && !hasOtherChanges && !patch.eventKind) {
+        this.insertTaskEventInner({
+          taskId,
+          eventKind: "progress_note",
+          actorKind: patch.eventActorKind ?? "system",
+          actorId: patch.eventActorId ?? null,
+          fromStatus: existing.status,
+          toStatus: nextStatus,
+          fromBotId: existing.ownerBotId,
+          toBotId: nextOwnerBotId,
+          summary: cleanProgressNote.slice(0, 500),
+          detailJson: JSON.stringify({ kind: "progress_note", text: cleanProgressNote }),
+          createdAt: nowIso,
+        });
+      } else if (toggledCriteria.length > 0 && !patch.eventKind && summaryParts.length === 0) {
+        for (const toggled of toggledCriteria) {
+          this.insertTaskEventInner({
+            taskId,
+            eventKind: "updated",
+            actorKind: patch.eventActorKind ?? "system",
+            actorId: patch.eventActorId ?? null,
+            fromStatus: existing.status,
+            toStatus: nextStatus,
+            fromBotId: existing.ownerBotId,
+            toBotId: nextOwnerBotId,
+            summary: `${toggled.done ? "Checked" : "Unchecked"} acceptance criterion ${toggled.id}`,
+            detailJson: JSON.stringify({
+              kind: "acceptance",
+              id: toggled.id,
+              done: toggled.done,
+            }),
+            createdAt: nowIso,
+          });
+        }
+        if (cleanProgressNote) {
+          this.insertTaskEventInner({
+            taskId,
+            eventKind: "progress_note",
+            actorKind: patch.eventActorKind ?? "system",
+            actorId: patch.eventActorId ?? null,
+            fromStatus: nextStatus,
+            toStatus: nextStatus,
+            fromBotId: nextOwnerBotId,
+            toBotId: nextOwnerBotId,
+            summary: cleanProgressNote.slice(0, 500),
+            detailJson: JSON.stringify({ kind: "progress_note", text: cleanProgressNote }),
+            createdAt: nowIso,
+          });
+        }
+      } else {
+        this.insertTaskEventInner({
+          taskId,
+          eventKind: defaultEventKind,
+          actorKind: patch.eventActorKind ?? "system",
+          actorId: patch.eventActorId ?? null,
+          fromStatus: existing.status,
+          toStatus: nextStatus,
+          fromBotId: existing.ownerBotId,
+          toBotId: nextOwnerBotId,
+          summary: eventSummary,
+          detailJson: patch.eventDetailJson ?? null,
+          createdAt: nowIso,
+        });
+        for (const toggled of toggledCriteria) {
+          this.insertTaskEventInner({
+            taskId,
+            eventKind: "updated",
+            actorKind: patch.eventActorKind ?? "system",
+            actorId: patch.eventActorId ?? null,
+            fromStatus: nextStatus,
+            toStatus: nextStatus,
+            fromBotId: nextOwnerBotId,
+            toBotId: nextOwnerBotId,
+            summary: `${toggled.done ? "Checked" : "Unchecked"} acceptance criterion ${toggled.id}`,
+            detailJson: JSON.stringify({
+              kind: "acceptance",
+              id: toggled.id,
+              done: toggled.done,
+            }),
+            createdAt: nowIso,
+          });
+        }
+        if (cleanProgressNote) {
+          this.insertTaskEventInner({
+            taskId,
+            eventKind: "progress_note",
+            actorKind: patch.eventActorKind ?? "system",
+            actorId: patch.eventActorId ?? null,
+            fromStatus: nextStatus,
+            toStatus: nextStatus,
+            fromBotId: nextOwnerBotId,
+            toBotId: nextOwnerBotId,
+            summary: cleanProgressNote.slice(0, 500),
+            detailJson: JSON.stringify({ kind: "progress_note", text: cleanProgressNote }),
+            createdAt: nowIso,
+          });
+        }
+      }
 
       return {
         task: this.getTaskInner(taskId)!,
@@ -6049,6 +6198,85 @@ export class BotMemoryStore {
       )
       .all(taskId.trim(), bounded) as Record<string, unknown>[];
     return rows.map((r) => this.mapTaskEventRow(r)).reverse();
+  }
+
+  listLatestProgressNotesForTasks(
+    taskIds: readonly string[],
+  ): Map<string, BotTaskProgressLastNote> {
+    const out = new Map<string, BotTaskProgressLastNote>();
+    if (this.closed || taskIds.length === 0) return out;
+    const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
+    for (let offset = 0; offset < unique.length; offset += 400) {
+      const chunk = unique.slice(offset, offset + 400);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT task_id, actor_id, summary, detail_json, created_at
+           FROM (
+             SELECT task_id, actor_id, summary, detail_json, created_at,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY task_id
+                      ORDER BY created_at DESC, rowid DESC
+                    ) AS rn
+             FROM bot_task_events
+             WHERE task_id IN (${placeholders}) AND event_kind = 'progress_note'
+           )
+           WHERE rn = 1`,
+        )
+        .all(...chunk) as Array<{
+        task_id: string;
+        actor_id: string | null;
+        summary: string;
+        detail_json: string | null;
+        created_at: string;
+      }>;
+      for (const row of rows) {
+        let text = row.summary;
+        if (row.detail_json) {
+          try {
+            const parsed = JSON.parse(row.detail_json) as { text?: unknown };
+            if (typeof parsed.text === "string" && parsed.text.trim()) {
+              text = parsed.text.trim();
+            }
+          } catch {
+            // Fall back to summary text
+          }
+        }
+        out.set(row.task_id, {
+          at: row.created_at,
+          by: row.actor_id ?? null,
+          text,
+        });
+      }
+    }
+    return out;
+  }
+
+  listLatestReopenAtForTasks(taskIds: readonly string[]): Map<string, string> {
+    const out = new Map<string, string>();
+    if (this.closed || taskIds.length === 0) return out;
+    const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
+    for (let offset = 0; offset < unique.length; offset += 400) {
+      const chunk = unique.slice(offset, offset + 400);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT task_id, MAX(created_at) AS reopened_at
+           FROM bot_task_events
+           WHERE task_id IN (${placeholders})
+             AND event_kind = 'status_changed'
+             AND from_status IN ('done', 'cancelled')
+             AND to_status IN ('pending', 'in_progress', 'waiting', 'blocked')
+           GROUP BY task_id`,
+        )
+        .all(...chunk) as Array<{ task_id: string; reopened_at: string | null }>;
+      for (const row of rows) {
+        if (typeof row.reopened_at === "string" && row.reopened_at.trim()) {
+          out.set(row.task_id, row.reopened_at);
+        }
+      }
+    }
+    return out;
   }
 
   listTasksByRootTaskId(rootTaskId: string, limit = 500): BotTaskDbRow[] {

@@ -20,6 +20,7 @@ import {
   BotTaskLinkRuntimeStatusSchema,
   BotTaskLinkSchema,
   BotTaskPrioritySchema,
+  BotTaskProgressSchema,
   BotTaskStatusSchema,
   BotTaskUnmetDependencySchema,
 } from "./bot-tasks.js";
@@ -439,6 +440,7 @@ export const BotGraphRootTaskChoiceSchema = z.object({
   driftAlertTasks: z.number().int().nonnegative().default(0),
   pendingConfirmTasks: z.number().int().nonnegative().catch(0).optional(),
   updatedAt: z.string(),
+  progress: BotTaskProgressSchema.optional(),
 });
 export type BotGraphRootTaskChoice = z.infer<typeof BotGraphRootTaskChoiceSchema>;
 
@@ -513,6 +515,7 @@ export const BotGraphTaskFlowNodeSchema = z.object({
   delegationDepth: z.number().int().min(0).max(8).catch(0).optional(),
   delegationDepthLimitReached: z.boolean().catch(false).optional(),
   reopenCount: z.number().int().nonnegative().catch(0).optional(),
+  progress: BotTaskProgressSchema.optional(),
 });
 export type BotGraphTaskFlowNode = z.infer<typeof BotGraphTaskFlowNodeSchema>;
 

@@ -1007,7 +1007,15 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       dependsOn: ["tsk_dep_a"],
       blockedReason: "Waiting approval",
       openspecRef: "feat-alpha",
-      acceptanceCriteria: ["Passes CI"],
+      acceptanceCriteria: [
+        {
+          id: "ac_ci",
+          text: "Passes CI",
+          done: true,
+          doneAt: "2026-12-20T10:00:00.000Z",
+          doneBy: "jerry",
+        },
+      ],
     });
     await act(async () => {
       modalRenderer!.update(

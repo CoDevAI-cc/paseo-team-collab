@@ -31,6 +31,7 @@ import {
   DEFAULT_BOT_THREAD_TASK_AUTO_ARCHIVE_HOURS,
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
   mergeMemberSyncedPreferences,
+  normalizeAcceptanceCriteria,
   normalizeMemberPrefsKey,
   parsePrimaryBotDockKey,
   pickLaterIsoTimestamp,
@@ -1750,7 +1751,7 @@ export function initShowcaseHostRegistry(): void {
           sourceTriggerRunId: null,
           openspecRef: input.openspecRef ?? null,
           blockedReason: input.blockedReason ?? null,
-          acceptanceCriteria: input.acceptanceCriteria ?? [],
+          acceptanceCriteria: normalizeAcceptanceCriteria(input.acceptanceCriteria),
           autoCreated: false,
           autoCreateSource: null,
           startedAt: null,
@@ -1827,7 +1828,12 @@ export function initShowcaseHostRegistry(): void {
           blockedReason:
             input.blockedReason !== undefined ? input.blockedReason : existing.blockedReason,
           openspecRef: input.openspecRef !== undefined ? input.openspecRef : existing.openspecRef,
-          acceptanceCriteria: input.acceptanceCriteria ?? existing.acceptanceCriteria,
+          acceptanceCriteria:
+            input.acceptanceCriteria !== undefined
+              ? normalizeAcceptanceCriteria(input.acceptanceCriteria, {
+                  existing: existing.acceptanceCriteria,
+                })
+              : existing.acceptanceCriteria,
           links: nextLinks,
           deliverables: [
             ...existing.deliverables.filter((d) => !removeIds.has(d.deliverableId)),

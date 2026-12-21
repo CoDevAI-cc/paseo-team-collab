@@ -2,6 +2,7 @@ import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/serv
 import { z } from "zod";
 import {
   BotIdSchema,
+  BotTaskAcceptanceCriterionInputSchema,
   BotTaskDeliverableInputSchema,
   BotTaskIdSchema,
   BotTaskLinkKindSchema,
@@ -135,7 +136,7 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
       dependsOn: z.array(BotTaskIdSchema).max(20).optional(),
       openspecRef: z.string().trim().max(240).nullable().optional(),
       blockedReason: z.string().trim().max(500).nullable().optional(),
-      acceptanceCriteria: z.array(z.string().trim().min(1).max(300)).max(20).optional(),
+      acceptanceCriteria: z.array(BotTaskAcceptanceCriterionInputSchema).max(20).optional(),
     }),
     execute: async (input, context) => {
       try {
@@ -182,7 +183,8 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
       dependsOn: z.array(BotTaskIdSchema).max(20).optional(),
       blockedReason: z.string().trim().max(500).nullable().optional(),
       openspecRef: z.string().trim().max(240).nullable().optional(),
-      acceptanceCriteria: z.array(z.string().trim().min(1).max(300)).max(20).optional(),
+      acceptanceCriteria: z.array(BotTaskAcceptanceCriterionInputSchema).max(20).optional(),
+      progressNote: z.string().trim().min(1).max(2000).optional(),
       deliverablesAdd: z.array(BotTaskDeliverableInputSchema).max(10).optional(),
       archiveLingeringAgents: z.boolean().optional().default(false),
     }),
@@ -207,6 +209,7 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
           blockedReason: input.blockedReason,
           openspecRef: input.openspecRef,
           acceptanceCriteria: input.acceptanceCriteria,
+          progressNote: input.progressNote,
           deliverablesAdd: input.deliverablesAdd,
           archiveLingeringAgents: input.archiveLingeringAgents,
           callerAgentId,
