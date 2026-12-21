@@ -117,6 +117,7 @@ export type ExecuteCrossHostHandoffResult =
       readonly branchResolution: CrossHostBranchResolution;
       readonly sourceCommitted: boolean;
       readonly sourceArchived: boolean;
+      readonly archiveWarnings?: string[];
       readonly migratedTo: MigratedToMetadata | null;
       readonly launchedAgentId: string | null;
       readonly launchedAgentIds?: readonly string[];
@@ -681,6 +682,11 @@ export async function executeCrossHostHandoff(
 
     emitProgress({ channel, phase: "succeeded", transferId, progress: 1 });
 
+    const archiveWarnings =
+      commitRes.archiveWarnings && commitRes.archiveWarnings.length > 0
+        ? commitRes.archiveWarnings
+        : undefined;
+
     return {
       ok: true,
       channel,
@@ -694,6 +700,7 @@ export async function executeCrossHostHandoff(
       branchResolution: importResult.branchResolution,
       sourceCommitted: true,
       sourceArchived: commitRes.archived,
+      ...(archiveWarnings ? { archiveWarnings } : {}),
       migratedTo: commitRes.migratedTo ?? null,
       launchedAgentId: importResult.launchedAgentId ?? null,
       ...(importResult.launchedAgentIds ? { launchedAgentIds: importResult.launchedAgentIds } : {}),
@@ -861,6 +868,8 @@ export async function executeCrossHostHandoff(
             jobStatus.importResult?.launchedAgentProvider ?? tr.launchedAgentProvider ?? undefined;
           const launchAgentWarning =
             jobStatus.importResult?.launchAgentWarning ?? tr.launchAgentWarning ?? undefined;
+          const archiveWarnings =
+            tr.archiveWarnings && tr.archiveWarnings.length > 0 ? tr.archiveWarnings : undefined;
 
           return {
             ok: true,
@@ -875,6 +884,7 @@ export async function executeCrossHostHandoff(
             branchResolution: tr.branchResolution,
             sourceCommitted: tr.sourceCommitted,
             sourceArchived: tr.sourceArchived,
+            ...(archiveWarnings ? { archiveWarnings } : {}),
             migratedTo: tr.migratedTo ?? null,
             launchedAgentId:
               jobStatus.importResult?.launchedAgentId ??

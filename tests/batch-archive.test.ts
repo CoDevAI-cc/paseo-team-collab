@@ -1,8 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  archiveWorkspaceWithOptions,
   buildMergedPrDismissKey,
   classifyBatchArchiveCandidate,
   evaluateAuthoritativeMergeTransition,
+  extractWorkspaceArchiveWarnings,
   filterMergedPrPromptsByNotificationFilter,
   reconcileAuthoritativeMergeTransitions,
   selectIdleOverDaysKeys,
@@ -442,5 +444,74 @@ describe("shared/batch-archive — lazy authoritative PR merge baseline & batch 
     expect(
       filterMergedPrPromptsByNotificationFilter(candidates, filters).map((c) => c.item.workspaceId),
     ).toEqual(["ws_jerry", "ws_unclaimed", "ws_bot", "ws_bob"]);
+  });
+
+  it("extracts soft-block archive warnings with code fallback and forwards options cleanly via archiveWorkspaceWithOptions", async () => {
+    expect(
+      verifyWorkspaceArchiveResult({
+        archivedAt: null,
+        error: null,
+        warnings: [{ message: "Workspace has uncommitted changes" }],
+      }),
+    ).toEqual({
+      ok: false,
+      error: "Workspace has uncommitted changes",
+      warnings: ["Workspace has uncommitted changes"],
+    });
+
+    expect(
+      extractWorkspaceArchiveWarnings({
+        warnings: [
+          { message: "  Unpushed commits  ", code: "unpushed" },
+          { message: "   ", code: "dirty_worktree" },
+          { message: 123, code: "  hook_blocked " },
+          { message: "", code: "  " },
+          null as unknown as { message?: unknown },
+        ],
+      }),
+    ).toEqual(["Unpushed commits", "dirty_worktree", "hook_blocked"]);
+
+    expect(
+      verifyWorkspaceArchiveResult({
+        archivedAt: null,
+        error: null,
+        warnings: [{ message: "First warning" }, { code: "second_code" }],
+      }),
+    ).toEqual({
+      ok: false,
+      error: "First warning; second_code",
+      warnings: ["First warning", "second_code"],
+    });
+
+    const directArchive = vi.fn(async (_id: string, _opts?: { force?: boolean }) => ({
+      archivedAt: "2026-12-21T00:00:00.000Z",
+    }));
+    const directResWithOpts = await archiveWorkspaceWithOptions(
+      { archive: directArchive },
+      "ws_1",
+      { force: true },
+    );
+    expect(directResWithOpts).toEqual({ archivedAt: "2026-12-21T00:00:00.000Z" });
+    expect(directArchive.mock.calls[0]).toEqual(["ws_1", { force: true }]);
+
+    directArchive.mockClear();
+    await archiveWorkspaceWithOptions({ archive: directArchive }, "ws_1");
+    expect(directArchive.mock.calls[0]).toEqual(["ws_1"]);
+    expect(directArchive.mock.calls[0]).toHaveLength(1);
+
+    const refArchive = vi.fn(async (_opts?: { force?: boolean }) => ({
+      archivedAt: "2026-12-21T00:00:01.000Z",
+    }));
+    const refApi = { ref: (_id: string) => ({ archive: refArchive }) };
+    const refRes = await archiveWorkspaceWithOptions(refApi, "ws_2", { force: true });
+    expect(refRes).toEqual({ archivedAt: "2026-12-21T00:00:01.000Z" });
+    expect(refArchive.mock.calls[0]).toEqual([{ force: true }]);
+
+    refArchive.mockClear();
+    await archiveWorkspaceWithOptions(refApi, "ws_2");
+    expect(refArchive.mock.calls[0]).toEqual([]);
+
+    expect(await archiveWorkspaceWithOptions(null, "ws_3")).toBeUndefined();
+    expect(await archiveWorkspaceWithOptions({}, "ws_3")).toBeUndefined();
   });
 });
