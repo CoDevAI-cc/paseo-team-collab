@@ -62,6 +62,9 @@ export type BotTaskExecutorKind = z.infer<typeof BotTaskExecutorKindSchema>;
 export const BotTaskOutboundGroupKindSchema = z.enum(["root", "unattached_legacy"]);
 export type BotTaskOutboundGroupKind = z.infer<typeof BotTaskOutboundGroupKindSchema>;
 
+export const BotTaskListDirectionSchema = z.enum(["received", "outbound", "all"]);
+export type BotTaskListDirection = z.infer<typeof BotTaskListDirectionSchema>;
+
 export const BotTaskDelegationRunSchema = BotDelegationRecordSchema.extend({
   attemptIndex: z.number().int().positive(),
   durationMs: z.number().nonnegative().nullable().catch(null).default(null),
@@ -311,6 +314,8 @@ export const BotTaskListCountsSchema = z.object({
   driftAlert: z.number().int().nonnegative().default(0),
   pendingConfirm: z.number().int().nonnegative().catch(0).default(0),
   waitingPermission: z.number().int().nonnegative().catch(0).default(0),
+  receivedActive: z.number().int().nonnegative().catch(0).optional(),
+  outboundActive: z.number().int().nonnegative().catch(0).optional(),
 });
 export type BotTaskListCounts = z.infer<typeof BotTaskListCountsSchema>;
 

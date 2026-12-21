@@ -2540,6 +2540,7 @@ export default function contribute(
       actorMemberId: input.actorMemberId ?? null,
       includeHistory30d: input.includeHistory30d,
       focusRootTaskId: input.focusRootTaskId ?? null,
+      focusRootTaskIds: input.focusRootTaskIds,
       paseo,
     });
   });
@@ -2550,6 +2551,7 @@ export default function contribute(
     return botGraphService.getTaskFlow({
       actorMemberId: input.actorMemberId ?? null,
       rootTaskId: input.rootTaskId,
+      rootTaskIds: input.rootTaskIds,
       paseo,
     });
   });

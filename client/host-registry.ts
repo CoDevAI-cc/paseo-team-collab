@@ -42,6 +42,7 @@ import type {
   TeamCollabBotsInboxInput,
   TeamCollabBotsInboxOutput,
   BotGraphViewMode,
+  BotTaskListDirection,
   BotWorkbenchInspectorTab,
   TeamCollabBotsKnowledgeDeleteInput,
   TeamCollabBotsKnowledgeDeleteOutput,
@@ -391,12 +392,14 @@ export interface TeamCollabHostEntry {
     threadId?: string;
     actorMemberId?: string;
     inspectorTab?: BotWorkbenchInspectorTab;
+    tasksDirection?: BotTaskListDirection;
     focusTaskId?: string;
   }): void;
   openBotGraph?(params: {
     hostId?: string | null;
     tab?: BotGraphViewMode;
     rootTaskId?: string;
+    rootTaskIds?: string[];
     taskId?: string;
     focusBotId?: string;
     actorMemberId?: string;
@@ -618,12 +621,14 @@ export interface RegisterTeamCollabHostInput {
     threadId?: string;
     actorMemberId?: string;
     inspectorTab?: BotWorkbenchInspectorTab;
+    tasksDirection?: BotTaskListDirection;
     focusTaskId?: string;
   }): void;
   openBotGraph?(params: {
     hostId?: string | null;
     tab?: BotGraphViewMode;
     rootTaskId?: string;
+    rootTaskIds?: string[];
     taskId?: string;
     focusBotId?: string;
     actorMemberId?: string;
@@ -2322,6 +2327,7 @@ export function openHostBotWorkbench(params: {
   threadId?: string;
   actorMemberId?: string;
   inspectorTab?: BotWorkbenchInspectorTab;
+  tasksDirection?: BotTaskListDirection;
   focusTaskId?: string;
 }): boolean {
   const entry = getTeamCollabHostEntry(params.hostId);
@@ -2341,6 +2347,7 @@ export function openHostBotGraph(params: {
   hostId?: string | null;
   tab?: BotGraphViewMode;
   rootTaskId?: string;
+  rootTaskIds?: string[];
   taskId?: string;
   focusBotId?: string;
   actorMemberId?: string;

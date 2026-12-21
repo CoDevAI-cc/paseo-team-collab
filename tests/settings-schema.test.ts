@@ -109,7 +109,8 @@ describe("persisted settings schemas & evolution guards", () => {
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
-      botGraphShowHistory30d: true,
+      botGraphShowHistory30d: false,
+      botGraphLastRootTaskIdsByHost: {},
       showTasksHeaderButton: false,
       languageOverride: "auto",
     });
@@ -334,7 +335,8 @@ describe("persisted settings schemas & evolution guards", () => {
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
-      botGraphShowHistory30d: true,
+      botGraphShowHistory30d: false,
+      botGraphLastRootTaskIdsByHost: {},
       showTasksHeaderButton: false,
       languageOverride: "auto",
     });
@@ -342,11 +344,33 @@ describe("persisted settings schemas & evolution guards", () => {
     const parsedFallbackGraph = SidebarDevicePreferencesSchema.parse({
       botGraphShowHistory30d: "invalid",
     });
-    expect(parsedFallbackGraph.botGraphShowHistory30d).toBe(true);
+    expect(parsedFallbackGraph.botGraphShowHistory30d).toBe(false);
+    const parsedEnabledGraph = SidebarDevicePreferencesSchema.parse({
+      botGraphShowHistory30d: true,
+    });
+    expect(parsedEnabledGraph.botGraphShowHistory30d).toBe(true);
     const parsedDisabledGraph = SidebarDevicePreferencesSchema.parse({
       botGraphShowHistory30d: false,
     });
     expect(parsedDisabledGraph.botGraphShowHistory30d).toBe(false);
+
+    expect(
+      SidebarDevicePreferencesSchema.parse({
+        botGraphLastRootTaskIdsByHost: { "host-1": ["r1", "r2", "r3"] },
+      }).botGraphLastRootTaskIdsByHost,
+    ).toEqual({ "host-1": ["r1", "r2", "r3"] });
+    expect(
+      SidebarDevicePreferencesSchema.parse({
+        botGraphLastRootTaskIdsByHost: {
+          "host-1": ["r1", "r2", "r3", "r4", "r5", "r6", "r7"],
+        },
+      }).botGraphLastRootTaskIdsByHost,
+    ).toEqual({});
+    expect(
+      SidebarDevicePreferencesSchema.parse({
+        botGraphLastRootTaskIdsByHost: "invalid",
+      }).botGraphLastRootTaskIdsByHost,
+    ).toEqual({});
 
     expect(SidebarDevicePreferencesSchema.parse({}).showTasksHeaderButton).toBe(false);
     expect(
@@ -406,6 +430,7 @@ describe("persisted settings schemas & evolution guards", () => {
       primaryBotUpdatedAt: null,
       syncedPrefsMemberId: null,
       offlineMemberPrefsStash: {},
+      botGraphLastRootTaskIdsByHost: {},
       showTasksHeaderButton: false,
       languageOverride: "auto",
     });

@@ -2,6 +2,7 @@ import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
   BotTaskChangeEventSchema,
+  BotTaskDelegationRunSchema,
   BotTaskDeliverableInputSchema,
   BotTaskDetailSchema,
   BotTaskIdSchema,
@@ -9,11 +10,16 @@ import {
   BotTaskLinkRelationSchema,
   BotTaskLingeringAgentSchema,
   BotTaskListCountsSchema,
+  BotTaskListDirectionSchema,
   BotTaskPrioritySchema,
   BotTaskRecordSchema,
   BotTaskStatusSchema,
 } from "./bot-tasks.js";
-import { BotGraphTaskFlowPayloadSchema, BotGraphTopologyPayloadSchema } from "./bot-graph-model.js";
+import {
+  BOT_GRAPH_TASK_FLOW_MAX_ROOTS,
+  BotGraphTaskFlowPayloadSchema,
+  BotGraphTopologyPayloadSchema,
+} from "./bot-graph-model.js";
 import {
   BotAttachmentRoleSchema,
   BotAutoAttachModeSchema,
@@ -938,6 +944,7 @@ export const teamCollabBotsTasksListRpc = defineRpc({
     .object({
       actorMemberId: ActorMemberIdInput,
       botId: BotIdSchema.optional(),
+      direction: BotTaskListDirectionSchema.optional(),
       statuses: z.array(BotTaskStatusSchema).max(6).optional(),
       onlyDriftAlert: z.boolean().optional(),
       driftStates: z
@@ -958,6 +965,7 @@ export const teamCollabBotsTasksListRpc = defineRpc({
     hostId: z.string(),
     tasks: z.array(BotTaskRecordSchema),
     counts: BotTaskListCountsSchema,
+    legacyUnlinkedDelegations: z.array(BotTaskDelegationRunSchema).optional(),
     nextCursor: z.string().nullable().optional(),
   }),
 });
@@ -1094,11 +1102,12 @@ export const teamCollabBotsTopologyRpc = defineRpc({
   input: z
     .object({
       actorMemberId: ActorMemberIdInput,
-      includeHistory30d: z.boolean().optional().default(true),
+      includeHistory30d: z.boolean().optional().default(false),
       focusRootTaskId: BotTaskIdSchema.nullable().optional(),
+      focusRootTaskIds: z.array(BotTaskIdSchema).max(BOT_GRAPH_TASK_FLOW_MAX_ROOTS).optional(),
     })
     .optional()
-    .default({ includeHistory30d: true }),
+    .default({ includeHistory30d: false }),
   output: BotGraphTopologyPayloadSchema,
 });
 export type TeamCollabBotsTopologyInput = z.input<typeof teamCollabBotsTopologyRpc.input>;
@@ -1106,10 +1115,15 @@ export type TeamCollabBotsTopologyOutput = z.infer<typeof teamCollabBotsTopology
 
 export const teamCollabBotsTaskFlowRpc = defineRpc({
   name: "team_collab.bots.task_flow.request",
-  input: z.object({
-    actorMemberId: ActorMemberIdInput,
-    rootTaskId: BotTaskIdSchema,
-  }),
+  input: z
+    .object({
+      actorMemberId: ActorMemberIdInput,
+      rootTaskId: BotTaskIdSchema.optional(),
+      rootTaskIds: z.array(BotTaskIdSchema).min(1).max(BOT_GRAPH_TASK_FLOW_MAX_ROOTS).optional(),
+    })
+    .refine((val) => Boolean(val.rootTaskId?.trim()) || (val.rootTaskIds?.length ?? 0) > 0, {
+      message: "Either rootTaskId or rootTaskIds must be provided.",
+    }),
   output: BotGraphTaskFlowPayloadSchema,
 });
 export type TeamCollabBotsTaskFlowInput = z.infer<typeof teamCollabBotsTaskFlowRpc.input>;

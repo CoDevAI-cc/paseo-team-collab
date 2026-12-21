@@ -1182,7 +1182,11 @@ export const SidebarDevicePreferencesSchema = z.object({
   primaryBotUpdatedAt: z.string().min(1).nullable().catch(null).default(null),
   syncedPrefsMemberId: z.string().min(1).nullable().catch(null).default(null),
   offlineMemberPrefsStash: OfflineMemberPrefsStashSchema,
-  botGraphShowHistory30d: z.boolean().catch(true).default(true),
+  botGraphShowHistory30d: z.boolean().catch(false).default(false),
+  botGraphLastRootTaskIdsByHost: z
+    .record(z.string(), z.array(z.string()).max(6))
+    .catch(() => ({}))
+    .default(() => ({})),
   showTasksHeaderButton: z.boolean().catch(false).default(false),
   languageOverride: LanguageOverrideSchema.catch("auto").default("auto"),
 });
@@ -1229,7 +1233,8 @@ export const DEFAULT_SIDEBAR_DEVICE_PREFERENCES: Readonly<SidebarDevicePreferenc
     primaryBotUpdatedAt: null,
     syncedPrefsMemberId: null,
     offlineMemberPrefsStash: {},
-    botGraphShowHistory30d: true,
+    botGraphShowHistory30d: false,
+    botGraphLastRootTaskIdsByHost: {},
     showTasksHeaderButton: false,
     languageOverride: "auto",
   },

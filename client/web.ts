@@ -95,6 +95,7 @@ export interface SidebarPreferences {
   syncedPrefsMemberId: string | null;
   offlineMemberPrefsStash: Record<string, OfflineMemberPrefsStashEntry>;
   botGraphShowHistory30d: boolean;
+  botGraphLastRootTaskIdsByHost: Record<string, string[]>;
   showTasksHeaderButton: boolean;
   languageOverride: LanguageOverride;
 }
@@ -113,6 +114,7 @@ export type SidebarPreferencesPatch = Partial<
     | "soundPrefs"
     | "offlineMemberPrefsStash"
     | "botWorkbenchUi"
+    | "botGraphLastRootTaskIdsByHost"
   >
 > & {
   customFields?: Partial<SidebarCustomFields>;
@@ -122,6 +124,7 @@ export type SidebarPreferencesPatch = Partial<
   soundPrefs?: SoundPreferencesPatch;
   offlineMemberPrefsStash?: Record<string, OfflineMemberPrefsStashEntry>;
   botWorkbenchUi?: Partial<BotWorkbenchUiPreferences>;
+  botGraphLastRootTaskIdsByHost?: Record<string, string[]>;
 };
 
 export type SidebarPreferencesUpdater =
@@ -170,6 +173,7 @@ export const DEFAULT_SIDEBAR_PREFERENCES: Readonly<SidebarPreferences> = Object.
   syncedPrefsMemberId: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.syncedPrefsMemberId,
   offlineMemberPrefsStash: {},
   botGraphShowHistory30d: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.botGraphShowHistory30d,
+  botGraphLastRootTaskIdsByHost: {},
   showTasksHeaderButton: DEFAULT_SIDEBAR_DEVICE_PREFERENCES.showTasksHeaderButton,
 });
 
@@ -495,6 +499,7 @@ function cloneSidebarPreferences(prefs: Readonly<SidebarPreferences>): SidebarPr
     syncedPrefsMemberId: prefs.syncedPrefsMemberId,
     offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(prefs.offlineMemberPrefsStash),
     botGraphShowHistory30d: prefs.botGraphShowHistory30d,
+    botGraphLastRootTaskIdsByHost: cloneWorkspaceOrder(prefs.botGraphLastRootTaskIdsByHost),
     showTasksHeaderButton: prefs.showTasksHeaderButton,
     languageOverride: prefs.languageOverride,
   };
@@ -851,6 +856,9 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
       typeof obj.botGraphShowHistory30d === "boolean"
         ? obj.botGraphShowHistory30d
         : DEFAULT_SIDEBAR_PREFERENCES.botGraphShowHistory30d,
+    botGraphLastRootTaskIdsByHost: normalizeBotGraphLastRootTaskIdsByHost(
+      obj.botGraphLastRootTaskIdsByHost,
+    ),
     showTasksHeaderButton:
       typeof obj.showTasksHeaderButton === "boolean"
         ? obj.showTasksHeaderButton
@@ -859,6 +867,33 @@ function normalizeSidebarPreferences(raw: unknown): SidebarPreferences {
       ? obj.languageOverride
       : DEFAULT_SIDEBAR_PREFERENCES.languageOverride,
   };
+}
+
+function normalizeBotGraphLastRootTaskIdsByHost(raw: unknown): Record<string, string[]> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const out: Record<string, string[]> = {};
+  const entries = Object.entries(raw as Record<string, unknown>);
+  for (let i = 0; i < entries.length; i += 1) {
+    const [rawHostKey, rawList] = entries[i]!;
+    const hostKey = rawHostKey.trim();
+    if (!hostKey || !Array.isArray(rawList)) continue;
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (let j = 0; j < rawList.length && ids.length < 6; j += 1) {
+      const item = rawList[j];
+      if (typeof item !== "string") continue;
+      const clean = item.trim();
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      ids.push(clean);
+    }
+    if (ids.length > 0) {
+      out[hostKey] = ids;
+    }
+  }
+  return out;
 }
 
 function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
@@ -964,6 +999,7 @@ function sidebarPreferencesEqual(a: SidebarPreferences, b: SidebarPreferences): 
     a.syncedPrefsMemberId === b.syncedPrefsMemberId &&
     deepJsonEqual(a.offlineMemberPrefsStash, b.offlineMemberPrefsStash) &&
     a.botGraphShowHistory30d === b.botGraphShowHistory30d &&
+    workspaceOrderEqual(a.botGraphLastRootTaskIdsByHost, b.botGraphLastRootTaskIdsByHost) &&
     a.showTasksHeaderButton === b.showTasksHeaderButton &&
     a.languageOverride === b.languageOverride
   );
@@ -1129,6 +1165,11 @@ function diffSidebarPreferences(
   if (prev.botGraphShowHistory30d !== next.botGraphShowHistory30d) {
     diff.botGraphShowHistory30d = next.botGraphShowHistory30d;
   }
+  if (
+    !workspaceOrderEqual(prev.botGraphLastRootTaskIdsByHost, next.botGraphLastRootTaskIdsByHost)
+  ) {
+    diff.botGraphLastRootTaskIdsByHost = cloneWorkspaceOrder(next.botGraphLastRootTaskIdsByHost);
+  }
   if (prev.showTasksHeaderButton !== next.showTasksHeaderButton) {
     diff.showTasksHeaderButton = next.showTasksHeaderButton;
   }
@@ -1231,6 +1272,13 @@ function mergePendingLocalPatch(
       ...(incoming.sectionOrder
         ? { sectionOrder: cloneWorkspaceOrder(incoming.sectionOrder) }
         : {}),
+      ...(incoming.botGraphLastRootTaskIdsByHost
+        ? {
+            botGraphLastRootTaskIdsByHost: cloneWorkspaceOrder(
+              incoming.botGraphLastRootTaskIdsByHost,
+            ),
+          }
+        : {}),
       ...(incoming.offlineMemberPrefsStash
         ? {
             offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(incoming.offlineMemberPrefsStash),
@@ -1276,6 +1324,8 @@ function mergePendingLocalPatch(
       : undefined;
   const nextWorkspaceOrder = incoming.workspaceOrder ?? existing.workspaceOrder;
   const nextSectionOrder = incoming.sectionOrder ?? existing.sectionOrder;
+  const nextBotGraphLastRootTaskIdsByHost =
+    incoming.botGraphLastRootTaskIdsByHost ?? existing.botGraphLastRootTaskIdsByHost;
   const nextOfflineStash = incoming.offlineMemberPrefsStash ?? existing.offlineMemberPrefsStash;
   const mergedBotWorkbenchUi: Partial<BotWorkbenchUiPreferences> | undefined =
     existing.botWorkbenchUi || incoming.botWorkbenchUi
@@ -1291,6 +1341,11 @@ function mergePendingLocalPatch(
     ...(mergedFieldPlacements ? { fieldPlacements: mergedFieldPlacements } : {}),
     ...(nextWorkspaceOrder ? { workspaceOrder: cloneWorkspaceOrder(nextWorkspaceOrder) } : {}),
     ...(nextSectionOrder ? { sectionOrder: cloneWorkspaceOrder(nextSectionOrder) } : {}),
+    ...(nextBotGraphLastRootTaskIdsByHost
+      ? {
+          botGraphLastRootTaskIdsByHost: cloneWorkspaceOrder(nextBotGraphLastRootTaskIdsByHost),
+        }
+      : {}),
     ...(nextOfflineStash
       ? { offlineMemberPrefsStash: cloneOfflineMemberPrefsStash(nextOfflineStash) }
       : {}),

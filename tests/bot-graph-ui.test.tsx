@@ -136,13 +136,23 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     const drawer = findByTestIdUnique(tree.root, "bot-graph-detail-drawer");
     expect(collectTextContent(drawer).join(" ")).toContain("Pay Canary Run #417");
 
-    // 30d History toggle hides history_30d edge & persists preference
+    // 30d History toggle defaults to hidden; toggling on shows history_30d edge & persists preference
     const histEdgeBefore = tree.root.findAll(
       (n) => n.props?.testID === "graph-edge-bot_bot_history_30d:qa-triage->release-conductor",
     );
-    expect(histEdgeBefore.length).toBeGreaterThan(0);
+    expect(histEdgeBefore).toHaveLength(0);
 
     const histToggle = findByTestIdUnique(tree.root, "bot-graph-history-toggle");
+    await act(async () => {
+      (histToggle.props as { onPress: () => void }).onPress();
+      await flush();
+    });
+    expect(getSidebarPreferences().botGraphShowHistory30d).toBe(true);
+    const histEdgeShown = tree.root.findAll(
+      (n) => n.props?.testID === "graph-edge-bot_bot_history_30d:qa-triage->release-conductor",
+    );
+    expect(histEdgeShown.length).toBeGreaterThan(0);
+
     await act(async () => {
       (histToggle.props as { onPress: () => void }).onPress();
       await flush();
